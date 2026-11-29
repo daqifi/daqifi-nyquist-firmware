@@ -18,21 +18,56 @@ which parses two of them (`LOG:LEVel`'s acknowledgement is its return value,
 and the SD paths match `No SD Card Detected`), so the allowlist below is the
 population at the time of writing, not an endorsement of it.
 
-## What this gate claims
+## What this gate is: a TRIPWIRE, NOT A PROOF
 
-For every entry in the command table whose pattern has no `?`, the registered
-callback must not reach a response-stream write -- `scpi_printf`,
-`SCPI_Result*`, `SCPI_Write*` (called, OR named without a call, since a sink
-whose address is taken is a sink that will be called), or a `->write(...)`
-transport call -- directly or through any call chain inside our own sources
-AND libscpi's.
+It catches the DIRECT and COMMON forms of a non-query command writing to the
+response stream. It is not a proof that no such command exists, and a pass
+does not mean none writes: the "Known misses" list below is a set of shapes
+that pass while the command writes, and an audit may find more.
+
+What it does check: for every entry in the command table whose pattern has no
+`?`, it follows the registered callback through a textual call graph over our
+sources AND libscpi's, and reports a callback that reaches a response-stream
+write -- `scpi_printf`, `SCPI_Result*`, `SCPI_Write*` (called, OR named without
+a call, since a sink whose address is taken is a sink that will be called), or
+a `->write(...)` transport call. Where it meets an indirection it does not
+recognise, it tries to refuse rather than skip (best effort, see below).
+
+## Known misses (each one fails SILENT: the gate passes while the command writes)
+
+There are EIGHT. Each is a deliberate limit of a textual tripwire, accepted by
+the operator's round-5 ruling ("1277: narrow") rather than chased with another
+matcher:
+
+1. A member store whose right side is a `?:` or a cast, and member-to-member
+   copies (`h.run = 1 ? Writer : Quiet;`, `h.run = (cb_t)Writer;`,
+   `h.run = g.run;`).
+2. A local function pointer that shares a name with a file-scope function
+   (`void (*Quiet)(scpi_t *) = Writer; Quiet(context);` resolves to the
+   unrelated `Quiet`).
+3. Context passed through a call the tool resolved INDIRECTLY
+   (`fp = Relay; fp(context);`): Relay's parameter is not treated as carrying
+   the context.
+4. An identifier ending in `_t` is assumed to be a type (`hook_t(context)`,
+   with `hook_t` a function pointer, is not refused).
+5. A parenthesised context alias (`void *alias = (context);`) is read as a
+   cast and dropped.
+6. A function that RETURNS its context argument is not treated as an alias.
+7. Stores through a struct's own address (`memcpy(&s, ...)`, a union) are not
+   treated as member stores.
+8. A call through a named but unresolved pointer that receives NO context is
+   not refused.
+
+(A ninth shape, the NULL-sentinel prefix `.pattern = NULL ? "X" : "SYST:AUDIT"`,
+is FIXED in round 5: the sentinel must now be a bare `NULL` followed by `,` or
+`}`, so the completeness guard refuses that entry. It is not a miss.)
 
 The allowlist is **shrink-only**: an entry that no longer writes FAILS the
 gate. Otherwise the list rots quietly as stage 3 lands, and a file of stale
 exemptions reads exactly like a file of live ones. Same both-directions rule
 as `log_budget.py`.
 
-## What it does NOT claim
+## What it does NOT claim (no control flow and no preprocessor over-approximate: a false positive, not a miss)
 
 - **Nothing about reachability of a branch.** A write behind a condition that
   can never be true still counts. This is a textual call graph with no control
@@ -97,14 +132,16 @@ registration. A call to a parser entry point may therefore be declared in
 `scpi_nonquery_write-indirect.txt`; a declaration naming any other callee is
 refused, so the list cannot be used to cut an ordinary writer.
 
-## Why an unnamed callee that receives the context is REFUSED (round 3)
+## Why an unnamed callee that receives the context is refused (round 3, best effort)
 
-A call that resolves to nothing used to be a silent leaf. That is sound only
+A call that resolves to nothing used to be a silent leaf. That is only safe
 for a callee that cannot reach the stream, and the one thing that lets a
-callee reach the stream is the context. So a call whose arguments mention a
-context -- an identifier declared `scpi_t`, or a parameter some caller binds
-to one, followed through macros and helpers -- and whose target this graph
-cannot name is REFUSED. Before refusing, three things are tried, in order:
+callee reach the stream is the context. So a call whose arguments visibly
+mention a context -- an identifier declared `scpi_t`, or a parameter some
+caller binds to one, followed through macros and helpers where the tool can
+see it -- and whose target this graph cannot name is refused. This is a
+heuristic: see the Known misses above for the shapes it does not see. Before
+refusing, three things are tried, in order:
 
 * `(f)(x)`, `(*f)(x)`, `((f))(x)` are normalised to `f(x)` (a cast such as
   `(uint32_t)(x)` is left alone), so a parenthesised callee is followed --
@@ -131,19 +168,21 @@ set the call is followed and the line is reported stale.
 callback that writes. An edge rule keyed on "identifier followed by `(`" never
 sees it, and the resulting miss is a FALSE NEGATIVE -- the gate reports a pass
 on a command that writes. So an argument that resolves to a known function
-becomes an edge, and an indirection this file cannot resolve is REFUSED
-(reported, gate fails) rather than assumed harmless. A refusal costs a human
-five minutes; a silent miss is the defect shipping.
+becomes an edge, and an indirection this file recognises as unresolvable is
+refused (reported, gate fails) rather than assumed harmless. A refusal costs a
+human five minutes; a silent miss is the defect shipping.
 
-## Round 4: accept what is understood, refuse the rest
+## Round 4: prefer refusing what is not understood (best effort)
 
 Rounds 2 and 3 each added matchers for the shapes an audit had reproduced,
-and each next audit found more (r2: 4, r3: 9 in 5 classes). So the rule is
-inverted. Inside the examined closure a call is accepted only as one of the
-forms this file positively understands -- a NAMED callee that resolves (into
+and each next audit found more (r2: 4, r3: 9 in 5 classes). Round 4 leaned the
+other way: inside the examined closure a call is treated as understood when it
+has one of the forms this file recognises -- a NAMED callee that resolves (into
 our sources or libscpi's), a sink, a word on `_NOT_CALLEES`, a cast, a local
-or parameter pointer whose every value is named, a declared sourceless
-callee -- and the remaining forms are refused by CLASS, not by shape:
+or parameter pointer whose values the tool can name, a declared sourceless
+callee -- and several other forms are refused by CLASS, not by shape. This is a
+heuristic that reduces misses, not a guarantee of refusal (the round-4 audit
+reproduced eight shapes it does not catch; they are the Known misses above):
 
 * **Macro uses.** Every macro a function body NAMES is followed, called or
   not: `AUDIT_ACK;` and `REPLY;` (a `do {} while (0)` body) expand in place
@@ -154,17 +193,19 @@ callee -- and the remaining forms are refused by CLASS, not by shape:
   `hooks[i](...)`, `get()(...)`, `(a ? f : g)(...)` -- is REFUSED, with or
   without a context argument (a global context needs none). The real tree
   has none.
-* **Members.** A member call is followed through every function assigned to
-  that member, and is resolved only when EVERY value it can hold is named:
-  each store and designated initialiser names a function, NULL, a constant
-  or another complete member; its address is never taken; a struct or union
-  declaring it is in the scan set; and no POSITIONAL initialiser (or compound
-  literal) of such a type, or of one embedding it, names anything. Otherwise
-  it is an indirection, declared or refused as before.
+* **Members.** A member call is followed through the functions the tool finds
+  assigned to that member (plain stores and designated initialisers), and is
+  treated as resolved when each of those names a function, NULL, a constant
+  or another member; its address is never taken; a struct or union declaring
+  it is in the scan set; and no POSITIONAL initialiser (or compound literal)
+  of such a type, or of one embedding it, names anything. Otherwise it is an
+  indirection, declared or refused as before. Stores it does not parse (Known
+  miss 1) are not seen.
 * **Aliases.** An lvalue assigned or initialised from the context itself (a
-  name, or a member/element chain ending in one, under casts, `&`, `*` and
-  `?:`) carries it, to a flow-insensitive fixed point, so `c2 = c1; c1 =
-  context; fp(c2);` is refused like `fp(context)`.
+  name, or a member/element chain ending in one, under `&`, `*` and `?:`)
+  is treated as carrying it, iterated to a fixed point, so `c2 = c1; c1 =
+  context; fp(c2);` is refused like `fp(context)`. Best effort: Known misses
+  3, 5 and 6 are aliasing shapes it does not follow.
 
 Measured on the real tree at 74131e64 + E, the inversion adds ZERO
 refusals and the same 15 allowlisted writers remain. Its first draft added
@@ -173,12 +214,9 @@ alias; 2 from reading `&&` as address-of; 1 from a same-named `bool active`
 being assigned `false`); each was a defect of the draft, not of the tree,
 and was narrowed in a way that cannot hide a function value.
 
-What it still does NOT claim (each is a stated residual, not a silent one):
-a function that RETURNS its context argument is not an alias; a struct
-reached through its own address (`memcpy(&s, buf, n)`, a union) is not
-treated as a store to its members; and a call through a named but
-unresolved pointer that receives NO context is not refused (round 3's scope,
-unchanged -- computed callees are the exception above).
+The residuals from this round (a function that RETURNS its context argument,
+stores through a struct's own address, a named unresolved pointer receiving NO
+context) are Known misses 6, 7 and 8 above, and they fail SILENT.
 
 ## Why a definition the grammar misreads is refused
 
@@ -1782,8 +1820,29 @@ def evaluate(findings, refusals, stats, allow, indirect_allow,
     return bad
 
 
+_EPILOG = """\
+Tripwire, not a proof. It catches the direct and common forms of a non-query
+command writing to the response stream. Eight shapes pass SILENTLY while the
+command writes (see the module docstring, "Known misses"):
+  1. member store with a ?: or cast right side, or a member-to-member copy
+  2. local function pointer sharing a name with a file-scope function
+  3. context passed through a call resolved indirectly (fp = Relay; fp(ctx))
+  4. an identifier ending in _t is assumed to be a type
+  5. a parenthesised context alias (void *a = (context);) read as a cast
+  6. a function that returns its context argument is not an alias
+  7. stores through a struct's own address (memcpy(&s, ...), a union)
+  8. a call through a named, unresolved pointer that receives no context
+A NULL-prefixed pattern (.pattern = NULL ? "X" : "Y") is refused by the
+completeness guard since round 5; it is not a miss.
+Also not claimed (these over-approximate): control flow, the preprocessor.
+"""
+
+
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_EPILOG)
     ap.add_argument("--root", default="firmware/src",
                     help="source root to scan (default: firmware/src)")
     ap.add_argument("--scpi",
