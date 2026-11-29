@@ -10773,6 +10773,28 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
     return SCPI_RES_OK;
 }
 
+/* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply, every number at its
+ * 10-digit maximum and both rings full, plus the NUL:
+ *   the eleven #589/#925/#930/#1262 fields                         241
+ *   ,WincAddExhTx= ,WincAddExhRx= (24 each)                         48
+ *   ,WincAddExhLastMs=                                              28
+ *   ,WincAddExhMs=  14 + 16 values + 15 ';'                        189
+ *   ,WincAddRetryMax= 27  ,SdLongHolds= 23  ,SdLongHoldMaxMs= 27    77
+ *   ,SdLongHoldsMs= 15 + 16 x "start/dur" (21) + 15 ';'            366
+ *   ,SdLockHeldForMs= 27  ,NowMs= 17                                44
+ *   NUL                                                              1
+ * = 994. Recompute this if a field is added. The reply is built below
+ * SPIBUS_STATS_SNAP_OFFSET and the two snapshots above it. */
+#define SPIBUS_STATS_MAX_LEN      994U
+#define SPIBUS_STATS_SNAP_OFFSET  1024U
+#define SPIBUS_STATS_EXH_SLOT     \
+    ((sizeof(WDRV_WINC_SPI_EXHAUST_STATS) + 7U) & ~(size_t)7U)
+_Static_assert(SPIBUS_STATS_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
+               "SPIBus:STATs? reply overlaps its snapshots");
+_Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
+               sizeof(DRV_SPI_LOCK_TIMING) <= SCPI_RESPONSE_BUF_SIZE,
+               "SPIBus:STATs? snapshots do not fit the shared buffer");
+
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {
     extern void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
@@ -10800,27 +10822,85 @@ static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
      * corruption #1262 traced to an SD card still driving MISO. */
     uint32_t rspErr = nm_spi_rsp_state_errors();
 
-    /* 248: the worst case is 241 characters plus the NUL (242).
-     * Field-by-field, with every counter at its 10-digit maximum --
-     * RejStale 20, RejExclusive 24, RejLock 19, RejQueueFull 24,
-     * ExclusiveHeld 16, ExclusiveDepth 26, ExclusiveHolder 25,
-     * SdHoldsBus 13, SdBusRecoveries 27, SdBusHoldMaxMs 26, WincRspErr 21
-     * (no trailing comma, it is last). Recompute this if a field is added. Stays a stack local rather than the
-     * shared response buffer because it is under the 256 B threshold
-     * that rule applies to. */
-    char out[248];
-    snprintf(out, sizeof(out),
+    /* #1234: WINC add-retry give-ups and shared-bus lock timing, so a WiFi
+     * stall can be lined up against the SD hold behind it. All *Ms values are
+     * milliseconds since boot from the 32-bit tick and wrap every ~49.7 days;
+     * NowMs is sampled with them so a host can map them to its own clock. */
+    WDRV_WINC_SPI_EXHAUST_STATS* exh;
+    DRV_SPI_LOCK_TIMING* lt;
+
+    /* The reply no longer fits a stack buffer (the WifiTask stack rule, #347),
+     * so it is built in the shared response buffer. That buffer is guarded by
+     * gScpiRespMutex (SCPI_ResponseBuf_Take/Give), so the USB and TCP SCPI
+     * tasks cannot build into it at the same time; it is held across
+     * SCPI_ResultText, which writes the text out before returning. The two
+     * snapshots sit in the buffer's upper half, past the longest reply, to
+     * keep ~230 B of structs off the same stack. */
+    uint8_t* buf = SCPI_ResponseBuf_Take();
+    if (buf == NULL) {
+        return SCPI_RES_ERR;
+    }
+    char* out = (char*)buf;
+    exh = (WDRV_WINC_SPI_EXHAUST_STATS*)(void*)(buf + SPIBUS_STATS_SNAP_OFFSET);
+    lt = (DRV_SPI_LOCK_TIMING*)(void*)(buf + SPIBUS_STATS_SNAP_OFFSET +
+                                       SPIBUS_STATS_EXH_SLOT);
+    WDRV_WINC_SPI_GetExhaustStats(exh);
+    DRV_SPI_GetLockTiming(lt);
+    const uint32_t nowMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+    /* Worst case: see SPIBUS_STATS_MAX_LEN. Each append is bounded by the
+     * space left, and an over-length reply is an error, never a cut-off one. */
+    size_t cap = SPIBUS_STATS_SNAP_OFFSET;
+    int n = snprintf(out, cap,
              "RejStale=%lu,RejExclusive=%lu,RejLock=%lu,RejQueueFull=%lu,"
              "ExclusiveHeld=%u,ExclusiveDepth=%lu,ExclusiveHolder=%08lx,"
              "SdHoldsBus=%u,SdBusRecoveries=%lu,SdBusHoldMaxMs=%lu,"
-             "WincRspErr=%lu",
+             "WincRspErr=%lu,"
+             "WincAddExhTx=%lu,WincAddExhRx=%lu,WincAddExhLastMs=%lu,"
+             "WincAddExhMs=",
              (unsigned long)st, (unsigned long)ex, (unsigned long)lk,
              (unsigned long)qf,
              (unsigned)(held ? 1U : 0U), (unsigned long)depth,
              (unsigned long)holder,
              (unsigned)(sdHolds ? 1U : 0U), (unsigned long)recovered,
-             (unsigned long)holdMaxMs, (unsigned long)rspErr);
+             (unsigned long)holdMaxMs, (unsigned long)rspErr,
+             (unsigned long)exh->tx, (unsigned long)exh->rx,
+             (unsigned long)exh->lastMs);
+    size_t len = (n < 0) ? cap : (size_t)n;
+    uint32_t i;
+    for (i = 0; (i < exh->ringCount) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%lu" : ";%lu",
+                     (unsigned long)exh->ringMs[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len < cap) {
+        n = snprintf(out + len, cap - len,
+                     ",WincAddRetryMax=%lu,SdLongHolds=%lu,SdLongHoldMaxMs=%lu,"
+                     "SdLongHoldsMs=",
+                     (unsigned long)exh->retryMax, (unsigned long)lt->longHolds,
+                     (unsigned long)lt->longHoldMaxMs);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    for (i = 0; (i < lt->ringCount) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%lu/%lu" : ";%lu/%lu",
+                     (unsigned long)lt->ring[i].startMs,
+                     (unsigned long)lt->ring[i].durMs);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len < cap) {
+        n = snprintf(out + len, cap - len, ",SdLockHeldForMs=%lu,NowMs=%lu",
+                     (unsigned long)lt->heldForMs, (unsigned long)nowMs);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len >= cap) {
+        SCPI_ResponseBuf_Give();
+        LOG_E("SPIBus:STATs? reply over %u B; SPIBUS_STATS_MAX_LEN is stale",
+              (unsigned)cap);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
     SCPI_ResultText(context, out);
+    SCPI_ResponseBuf_Give();
     return SCPI_RES_OK;
 }
 
