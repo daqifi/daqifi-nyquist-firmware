@@ -28,7 +28,8 @@ that pass while the command writes, and an audit may find more.
 What it does check: for every entry in the command table whose pattern has no
 `?`, it follows the registered callback through a textual call graph over our
 sources AND libscpi's, and reports a callback that reaches a response-stream
-write -- `scpi_printf`, `SCPI_Result*`, `SCPI_Write*` (called, OR named without
+write -- `scpi_printf`, `SCPI_Result*`, `SCPI_Write*`, `UsbCdc_WriteToBuffer`
+(the USB response queue; called, OR named without
 a call, since a sink whose address is taken is a sink that will be called), or
 a `->write(...)` transport call. Where it meets an indirection it does not
 recognise, it tries to refuse rather than skip (best effort, see below).
@@ -62,12 +63,24 @@ matcher:
    as resolved but its callback edge is never added, because macro bodies are
    not read for member targets.
 
-FIXED, and so not misses (listed so the count above is checkable):
-- the NULL-sentinel prefix `.pattern = NULL ? "X" : "SYST:AUDIT"` (round 5):
-  the sentinel must be a bare `NULL` followed by `,` or `}`.
-- a POSITIONAL registration `{"SYST:AUDIT", Writer},` (round 6): the
-  completeness guard now counts the table's top-level `{ ... }` initializers
-  by structure, and each must be a parsed registration or the terminator.
+The command-table allowlist (round 7) supersedes the round-5 and round-6
+table fixes (NULL-prefixed pattern, positional registration): every table
+shape they refused is also refused by the rule below, which is not a list of
+shapes.
+
+## The table rule (round 7)
+
+Every item of EVERY `scpi_command_t <name>[] = { ... };` array must be
+exactly one designated `.pattern = "<one string literal>"` plus
+`.callback = <identifier>` (either order, one of each, nothing else), or, as
+the LAST item of its array, the terminator (`.pattern = NULL` with a
+`.callback`, or `{0}`). Anything else fails the gate, naming the array and the
+item: a preprocessor directive line inside the array, a macro element, a
+positional entry, a repeated or missing designator, an extra field, a
+non-literal pattern, a cast, a NULL pattern that is not last, text between
+items. The registrations the rest of the gate examines are the items this
+rule accepted, so nothing accepted can bypass analysis. The older `.pattern`
+text count and structural count are kept as a second opinion.
 
 The allowlist is **shrink-only**: an entry that no longer writes FAILS the
 gate. Otherwise the list rots quietly as stage 3 lands, and a file of stale
@@ -2087,9 +2100,10 @@ command writes (see the module docstring, "Known misses"):
   8. a call through a named, unresolved pointer that receives no context
   9. a designated initializer inside a macro (#define INIT { .run = W }):
      the member counts as resolved but its callback edge is never added
-Fixed, not misses: a NULL-prefixed pattern (.pattern = NULL ? "X" : "Y"),
-round 5; a positional registration ({"SYST:AUDIT", W},), round 6 -- the table
-is counted by structure and each initializer must parse or fail the gate.
+Table rule (round 7; supersedes the round-5/round-6 fixes): every item of
+every scpi_command_t array must be exactly one designated .pattern string +
+.callback identifier, or the last-item terminator; anything else fails the
+gate.
 Also not claimed: control flow (over-approximates) and the preprocessor
 (macro bodies are not read for member targets: under-approximates, miss 9).
 """
