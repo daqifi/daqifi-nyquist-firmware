@@ -275,7 +275,7 @@ _ONE_LITERAL = re.compile(r'"([^"]*)"')
 # `fp = SCPI_ResultInt32; fp(context, 7);` and `Runner(context,
 # SCPI_ResultText)` name the sink without a `(` after it, and a sink whose
 # address is taken is a sink that will be called (round 3).
-_SINK_NAMES = r"(?:SCPI_Result\w*|SCPI_Write\w*|scpi_printf)"
+_SINK_NAMES = r"(?:SCPI_Result\w*|SCPI_Write\w*|scpi_printf|UsbCdc_WriteToBuffer)"
 _SINK = re.compile(r"\b" + _SINK_NAMES + r"\b|(?:->|\.)\s*write\s*\(")
 _SINK_NAME = re.compile(_SINK_NAMES + r"\Z")
 
@@ -2201,6 +2201,23 @@ static scpi_result_t CbDirect(scpi_t * context) {
     return SCPI_RES_OK;
 }
 '''), ["SYST:THING"]),
+
+    # r7 (audit r6 finding 2): UsbCdc_WriteToBuffer is the USB response
+    # stream's own sink -- the SCPI USB interface's write ends there -- so a
+    # non-query callback calling it directly is a response write. A quiet
+    # non-query row sits beside it as the control.
+    ("a direct UsbCdc_WriteToBuffer call in a non-query callback is REFUSED",
+     _case('    {.pattern = "SYST:USBW", .callback = CbUsbW,},\n'
+           '    {.pattern = "SYST:QUIET", .callback = CbQuiet,},',
+           '''
+static scpi_result_t CbUsbW(scpi_t * context) {
+    UsbCdc_WriteToBuffer(NULL, "done\\n", 5);
+    return SCPI_RES_OK;
+}
+static scpi_result_t CbQuiet(scpi_t * context) {
+    return SCPI_RES_OK;
+}
+'''), ["SYST:USBW"]),
 
     ("a write through a HELPER is REFUSED",
      _case('    {.pattern = "SYST:VIA", .callback = CbVia,},',

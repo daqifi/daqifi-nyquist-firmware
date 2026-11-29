@@ -15,8 +15,11 @@
 # assignment names a function. Verified by hand at 4ec4f91c: the only two
 # registered targets are CircularBufferToSDWrite (sd_card_manager.c) and
 # UsbCdc_Wrapper_Write (UsbCdc.c), and NEITHER reaches scpi_printf,
-# SCPI_Result*, SCPI_Write* or a ->write() call. They move bytes to the SD
-# card and to the USB DMA buffer, which are not the SCPI response stream.
+# SCPI_Result*, SCPI_Write*, UsbCdc_WriteToBuffer or a ->write() call. They
+# move bytes to the SD card and to the USB DMA buffer. (UsbCdc_WriteToBuffer
+# IS a sink: it is where the SCPI USB response bytes are queued, so a direct
+# call to it from a non-query callback is reported. These two targets do
+# not call it.)
 # The pointer-argument rule also edges from each registration site, so a
 # response write added to either target would still be reported there.
 Util/CircularBuffer.c	CircularBuf_ProcessBytes	process_callback	#1274
