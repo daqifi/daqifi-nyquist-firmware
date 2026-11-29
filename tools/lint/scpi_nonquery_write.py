@@ -214,7 +214,10 @@ _REGISTRATION = re.compile(
     r'\.pattern\s*=\s*((?:"[^"]*"\s*)+),\s*\.callback\s*=\s*([A-Za-z_]\w*)'
     r'(?=\s*[,}])')   # r4: ANCHORED -- `cond ? A : B` must not parse as `cond`
 _PATTERN_FIELD = re.compile(r"\.pattern\s*=")
-_NULL_SENTINEL = re.compile(r"\.pattern\s*=\s*NULL\b")
+# r5: the sentinel is the COMPLETE initializer -- a bare NULL followed by `,`
+# or `}`. `.pattern = NULL ? "X" : "SYST:AUDIT"` merely STARTS with NULL; it is
+# a live command, is not a sentinel, and must fail the completeness guard.
+_NULL_SENTINEL = re.compile(r"\.pattern\s*=\s*NULL\s*(?=[,}])")
 _ONE_LITERAL = re.compile(r'"([^"]*)"')
 
 # The response-stream sinks. `SCPI_Result` and `SCPI_Write` are matched as
@@ -2686,6 +2689,59 @@ def self_test():
                                     registered(scpi_c), [("SYST:A", "CbA")]))
             except SystemExit:
                 failures.append("anchored form %r must parse" % end)
+
+    # r5 (audit r4 finding 3): the NULL sentinel must be the COMPLETE
+    # initializer. `.pattern = NULL ? "IGNORED" : "SYST:AUDIT"` begins with
+    # the sentinel but is a live command; it used to be subtracted from the
+    # completeness count and so vanished without a refusal.
+    for why, entry in (
+            ("a NULL-prefixed ternary pattern",
+             '{.pattern = NULL ? "IGNORED" : "SYST:AUDIT", .callback = CbAudit,},'),
+            ("a NULL-prefixed ternary pattern, spaced",
+             '{ .pattern = NULL  ?  "IGNORED" : "SYST:AUDIT", .callback = CbAudit },'),
+            ("a NULL-prefixed expression pattern",
+             '{.pattern = NULL + 0, .callback = CbAudit,},')):
+        with tempfile.TemporaryDirectory() as td:
+            d = os.path.join(td, "services", "SCPI")
+            os.makedirs(d)
+            scpi_c = os.path.join(d, "SCPIInterface.c")
+            with open(scpi_c, "w") as fh:
+                # A genuine live row is present so the ZERO-rows guard cannot
+                # satisfy this case; only the completeness guard can.
+                fh.write('const scpi_command_t c[] = {\n'
+                         '    {.pattern = "SYST:A", .callback = CbA,},\n'
+                         '    %s\n'
+                         '    {.pattern = NULL, .callback = NULL,},\n};\n' % entry)
+            checks += 1
+            try:
+                registered(scpi_c)
+                failures.append("%s must exit as an unparsed registration, "
+                                "not be subtracted as a sentinel" % why)
+            except SystemExit:
+                pass
+    # ...control: genuine terminators, in each legal spelling, still accepted.
+    for why, term in (("terminator with trailing comma",
+                       "{.pattern = NULL, .callback = NULL,},"),
+                      ("terminator, spaced, no trailing comma",
+                       "{ .pattern = NULL, .callback = NULL }"),
+                      ("terminator, pattern last",
+                       "{ .callback = NULL, .pattern = NULL }"),
+                      ("terminator, newline after NULL",
+                       "{.pattern = NULL\n, .callback = NULL}")):
+        with tempfile.TemporaryDirectory() as td:
+            d = os.path.join(td, "services", "SCPI")
+            os.makedirs(d)
+            scpi_c = os.path.join(d, "SCPIInterface.c")
+            with open(scpi_c, "w") as fh:
+                fh.write('const scpi_command_t c[] = {\n'
+                         '    {.pattern = "SYST:A", .callback = CbA,},\n'
+                         '    %s\n};\n' % term)
+            checks += 1
+            try:
+                failures.extend(_ck("%s still accepted" % why,
+                                    registered(scpi_c), [("SYST:A", "CbA")]))
+            except SystemExit:
+                failures.append("%s must be accepted" % why)
 
     # The allowlist's own rules.
     with tempfile.TemporaryDirectory() as td:
