@@ -339,6 +339,75 @@ def joined_text(raw):
     return "".join(out)
 
 
+_TABLE_OPEN = re.compile(r"\bscpi_command_t\s+\w+\s*\[\s*\]\s*=\s*\{")
+
+
+def _structural_check(live_src):
+    """(unparsed, entries, parsed, terminators) for the command table.
+
+    Walks `scpi_commands[] = { ... }` brace-depth aware, skipping string and
+    character literals (a `}` inside a string is not a brace), over the
+    comment-blanked view. Each top-level `{ ... }` is one initializer; it must
+    contain exactly one parsed registration, or be the bare-NULL terminator.
+    Anything else -- including a top-level element that is not a brace at all
+    (a macro such as `CMD("X", Cb),`) -- is returned in `unparsed`.
+    """
+    m = _TABLE_OPEN.search(live_src)
+    if not m:
+        return ["<no scpi_command_t table found>"], 0, 0, 0
+    text, n = live_src, len(live_src)
+    i = m.end()
+    depth = 1
+    start = None
+    entries = []          # initializer bodies, braces excluded
+    loose = []            # top-level text that is not inside a brace pair
+    cur = []
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch in ('"', "'"):
+            j = literal_end(text, i, already_spliced=True)
+            if depth == 1:
+                cur.append(text[i:j])
+            i = j
+            continue
+        if ch == "{":
+            if depth == 1:
+                start = i + 1
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 1 and start is not None:
+                entries.append(text[start:i])
+                start = None
+            elif depth == 0:
+                break
+        elif depth == 1:
+            cur.append(ch)
+        i += 1
+    for tok in "".join(cur).split(","):
+        t = tok.strip()
+        if t and not t.startswith("#"):
+            loose.append(t)
+    unparsed, parsed, term = [], 0, 0
+    for body in entries:
+        flat = " ".join(body.split())
+        # The closing brace is not in `body`; the anchored patterns need the
+        # `,`/`}` that ends the initializer, so put one back.
+        closed = body + "}"
+        regs = _REGISTRATION.findall(closed)
+        fields = len(_PATTERN_FIELD.findall(closed))
+        if len(regs) == 1 and fields == 1:
+            parsed += 1
+        elif not regs and fields == 1 and _NULL_SENTINEL.search(closed):
+            term += 1
+        else:
+            unparsed.append("{" + flat + "}")
+    for t in loose:
+        unparsed.append(" ".join(t.split()))
+    return unparsed, len(entries) + len(loose), parsed, term
+
+
+
 def registered(scpi_c):
     """[(pattern, callback)] in table order, with a completeness guard."""
     if not os.path.exists(scpi_c):
@@ -360,6 +429,21 @@ def registered(scpi_c):
                  "reported. Extend _REGISTRATION in "
                  "tools/lint/scpi_nonquery_write.py."
                  % (scpi_c, declared, len(rows)))
+    # r6 (audit r5 findings 0/2): the count above comes from the `.pattern`
+    # TEXT, so a positional entry `{"SYST:AUDIT", Writer},` has no `.pattern`
+    # to count and `declared == rows` still held. Count from the table's
+    # STRUCTURE instead: every top-level initializer must be a parsed
+    # registration or the NULL terminator.
+    unparsed, n_entries, n_parsed, n_term = _structural_check(live_src)
+    if unparsed:
+        sys.exit("error: %r has %d initializer(s) in the command table that "
+                 "are neither a parsed registration nor the NULL terminator "
+                 "(the table has %d top-level entries: %d parsed, %d "
+                 "terminator). Unparsed registration(s), never examined by "
+                 "this gate: %s. Extend _REGISTRATION in "
+                 "tools/lint/scpi_nonquery_write.py."
+                 % (scpi_c, len(unparsed), n_entries, n_parsed, n_term,
+                    "; ".join(repr(u) for u in unparsed)))
     if not rows:
         sys.exit("error: %r parsed ZERO command registrations. The gate would "
                  "examine nothing and report a pass." % scpi_c)
@@ -2799,6 +2883,70 @@ def self_test():
             try:
                 failures.extend(_ck("%s still accepted" % why,
                                     registered(scpi_c), [("SYST:A", "CbA")]))
+            except SystemExit:
+                failures.append("%s must be accepted" % why)
+
+    # r6 (audit r5 findings 0/2): the completeness count must come from the
+    # table's STRUCTURE. A POSITIONAL registration has no `.pattern` text, so
+    # a count of that text still balanced and the command was never examined.
+    # Each case keeps a live designated row so the zero-rows guard cannot
+    # satisfy it; only the structural guard can.
+    for why, entry in (
+            ("a positional registration",
+             '{"SYST:AUDIT", CbAudit},'),
+            ("a positional registration with a nested brace",
+             '{"SYST:AUDIT", {CbAudit}},'),
+            ("a positional registration whose string contains a brace",
+             '{"SYST:AUD}IT{", CbAudit},'),
+            ("a positional registration, trailing comma, spaced",
+             '{ "SYST:AUDIT" , CbAudit , },'),
+            ("a macro-expanded registration (no brace at all)",
+             'CMD("SYST:AUDIT", CbAudit),')):
+        with tempfile.TemporaryDirectory() as td:
+            d = os.path.join(td, "services", "SCPI")
+            os.makedirs(d)
+            scpi_c = os.path.join(d, "SCPIInterface.c")
+            with open(scpi_c, "w") as fh:
+                fh.write('const scpi_command_t scpi_commands[] = {\n'
+                         '    {.pattern = "SYST:A", .callback = CbA,},\n'
+                         '    %s\n'
+                         '    {.pattern = NULL, .callback = NULL,},\n};\n'
+                         % entry)
+            checks += 1
+            try:
+                registered(scpi_c)
+                failures.append("%s must exit as an unparsed registration"
+                                % why)
+            except SystemExit as exc:
+                if "SYST:AUD" not in str(exc) and "CMD(" not in str(exc):
+                    failures.append("%s exited without naming the entry"
+                                    % why)
+    # ...control: designated rows + the NULL terminator still pass, with and
+    # without trailing commas, and a `}` inside a pattern string is no brace.
+    for why, body in (
+            ("designated rows and the terminator",
+             '{.pattern = "SYST:A", .callback = CbA,},\n'
+             '    {.pattern = "SYST:B", .callback = CbB,},\n'
+             '    {.pattern = NULL, .callback = NULL,},'),
+            ("rows without trailing commas, spaced terminator",
+             '{ .pattern = "SYST:A", .callback = CbA },\n'
+             '    { .pattern = "SYST:B", .callback = CbB },\n'
+             '    { .pattern = NULL, .callback = NULL }'),
+            ("a brace inside a pattern string",
+             '{.pattern = "SYST:A}", .callback = CbA,},\n'
+             '    {.pattern = "SYST:B", .callback = CbB,},\n'
+             '    {.pattern = NULL, .callback = NULL,},')):
+        with tempfile.TemporaryDirectory() as td:
+            d = os.path.join(td, "services", "SCPI")
+            os.makedirs(d)
+            scpi_c = os.path.join(d, "SCPIInterface.c")
+            with open(scpi_c, "w") as fh:
+                fh.write('const scpi_command_t scpi_commands[] = {\n'
+                         '    %s\n};\n' % body)
+            checks += 1
+            try:
+                got = registered(scpi_c)
+                failures.extend(_ck("%s still accepted" % why, len(got), 2))
             except SystemExit:
                 failures.append("%s must be accepted" % why)
 
