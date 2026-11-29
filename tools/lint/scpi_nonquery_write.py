@@ -406,9 +406,12 @@ def _structural_check(live_src):
         closed = body + "}"
         regs = _REGISTRATION.findall(closed)
         fields = len(_PATTERN_FIELD.findall(closed))
-        if len(regs) == 1 and fields == 1:
+        # r7: `.callback` first, and `{0}`, are legal spellings (see the
+        # allowlist below); this older reading must not refuse them.
+        if (len(regs) == 1 and fields == 1) or _ITEM_ROW.match(body):
             parsed += 1
-        elif not regs and fields == 1 and _NULL_SENTINEL.search(closed):
+        elif (not regs and fields == 1 and _NULL_SENTINEL.search(closed)) \
+                or _ITEM_ZERO.match(body):
             term += 1
         else:
             unparsed.append("{" + flat + "}")
@@ -416,6 +419,154 @@ def _structural_check(live_src):
         unparsed.append(" ".join(t.split()))
     return unparsed, len(entries) + len(loose), parsed, term
 
+
+# r7 (coordinator ruling: ONE positive rule instead of a fourth refusal list).
+# Three audit rounds running found a hole in what the table check REFUSED
+# (a directive-wrapped macro, a decoy array ahead of the real one, a repeated
+# designator). The rule below inverts it: every item of EVERY
+# `scpi_command_t <name>[] = {...}` array must be exactly
+#     { .pattern = "<one string literal>", .callback = <identifier> [,] }
+# (the two designators in either order, one of each, nothing else), or, as
+# the LAST item of its array, the terminator
+#     { .pattern = NULL, .callback = <identifier> [,] }   or   {0}
+# Anything else fails the gate by name. The registrations the rest of the gate
+# examines are taken from the items this rule accepted, so nothing accepted
+# can bypass analysis.
+_LITERAL = r'"[^"\\\n]*"'
+_IDENT_RE = r"[A-Za-z_]\w*"
+_PAT_F = r"\.pattern\s*=\s*(?P<pat>%s)" % _LITERAL
+_CB_F = r"\.callback\s*=\s*(?P<cb>%s)" % _IDENT_RE
+_ITEM_ROW = re.compile(
+    r"\A\s*(?:%s\s*,\s*%s|%s\s*,\s*%s)\s*,?\s*\Z"
+    % (_PAT_F, _CB_F,
+       _CB_F.replace("?P<cb>", "?P<cb2>"),
+       _PAT_F.replace("?P<pat>", "?P<pat2>")))
+_NULL_PAT_F = r"\.pattern\s*=\s*NULL"
+_ITEM_TERM = re.compile(
+    r"\A\s*(?:%s\s*,\s*%s|%s\s*,\s*%s)\s*,?\s*\Z"
+    % (_NULL_PAT_F, _CB_F,
+       _CB_F.replace("?P<cb>", "?P<cb2>"), _NULL_PAT_F))
+_ITEM_ZERO = re.compile(r"\A\s*0\s*\Z")
+
+
+def _brief(text, limit=70):
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[:limit] + "..."
+
+
+def _array_items(text, body_start):
+    """(items, problems) for the array whose `{` precedes body_start.
+
+    `items` is the inner text of each top-level brace group, in order.
+    Anything at the top level that is not one brace group, or a comma between
+    groups, is returned in `problems` as its (truncated) text -- including
+    every preprocessor directive line, which is refused regardless of content.
+    """
+    n = len(text)
+    i = body_start
+    items, problems = [], []
+    expect_sep = False        # a brace group was just read
+    line_start = True         # only whitespace since the last newline
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            line_start = True
+            i += 1
+            continue
+        if ch in _WS:
+            i += 1
+            continue
+        if ch == "}":
+            return items, problems
+        if ch == ",":
+            if not expect_sep:
+                problems.append("stray ',' (empty item)")
+            expect_sep = False
+            line_start = False
+            i += 1
+            continue
+        if ch == "#" and line_start:
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            problems.append("preprocessor directive %r" % _brief(text[i:end]))
+            i = end
+            continue
+        if ch == "{" and not expect_sep:
+            depth, j = 1, i + 1
+            while j < n and depth:
+                c = text[j]
+                if c in ('"', "'"):
+                    j = literal_end(text, j, already_spliced=True)
+                    continue
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                j += 1
+            if depth:
+                problems.append("unterminated item %r"
+                                % _brief(text[i:i + 70]))
+                return items, problems
+            items.append(text[i + 1:j - 1])
+            expect_sep = True
+            line_start = False
+            i = j
+            continue
+        # Anything else at the top level: read to the next top-level comma
+        # or the array's closing brace, so the report names the whole text.
+        j, depth = i, 0
+        while j < n:
+            c = text[j]
+            if c in ('"', "'"):
+                j = literal_end(text, j, already_spliced=True)
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif c == "," and depth == 0:
+                break
+            j += 1
+        problems.append("non-initializer text %r" % _brief(text[i:j]))
+        expect_sep = False
+        line_start = False
+        i = j
+    problems.append("array is not closed")
+    return items, problems
+
+
+def _table_allowlist(live_src):
+    """(rows, problems): the r7 rule applied to every command array.
+
+    `rows` is [(pattern, callback)] from the ACCEPTED designated items only.
+    """
+    rows, problems = [], []
+    opens = list(_TABLE_OPEN.finditer(live_src))
+    if not opens:
+        return rows, ["<no scpi_command_t array found>"]
+    for m in opens:
+        name = re.search(r"scpi_command_t\s+(\w+)", m.group(0)).group(1)
+        items, bad = _array_items(live_src, m.end())
+        problems.extend("%s[]: %s" % (name, b) for b in bad)
+        for k, inner in enumerate(items):
+            last = k == len(items) - 1
+            row = _ITEM_ROW.match(inner)
+            if row:
+                pat = row.group("pat") or row.group("pat2")
+                cb = row.group("cb") or row.group("cb2")
+                rows.append((pat[1:-1], cb))
+                continue
+            if _ITEM_ZERO.match(inner) or _ITEM_TERM.match(inner):
+                if not last:
+                    problems.append("%s[]: terminator %r is not the last "
+                                    "item" % (name, _brief(inner)))
+                continue
+            problems.append("%s[]: item %r is not exactly one designated "
+                            ".pattern string + .callback identifier, or the "
+                            "last-item terminator" % (name, _brief(inner)))
+    return rows, problems
 
 
 def registered(scpi_c):
@@ -427,8 +578,16 @@ def registered(scpi_c):
     with open(scpi_c, encoding="utf-8", errors="replace") as fh:
         raw = fh.read()
     live_src = joined_text(raw)
-    rows = [(_joined_literal(g), cb)
-            for g, cb in _REGISTRATION.findall(live_src)]
+    # r7: the positive rule over EVERY array comes first, and ITS rows are
+    # what the gate examines. The older checks below are kept as a second
+    # opinion over the same text.
+    rows, bad = _table_allowlist(live_src)
+    if bad:
+        sys.exit("error: %r: the command table does not satisfy the "
+                 "allowlist (every item of every scpi_command_t array must "
+                 "be exactly one designated .pattern string + .callback "
+                 "identifier, or the last-item terminator): %s."
+                 % (scpi_c, "; ".join(bad)))
     declared = (len(_PATTERN_FIELD.findall(live_src))
                 - len(_NULL_SENTINEL.findall(live_src)))
     if declared != len(rows):
@@ -2729,6 +2888,86 @@ def check_r3_row(row, patterns, problems):
     return bad
 
 
+_R7_LIVE = '    {.pattern = "SYST:A", .callback = CbA,},\n'
+_R7_END = '    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n};\n'
+_R7_OPEN = 'const scpi_command_t scpi_commands[] = {\n'
+
+# (why, source, None for an ACCEPTED control with `want` rows, or the text the
+# refusal must contain). Every row has a live designated row beside the
+# subject, so the zero-rows guard cannot satisfy a refusal.
+_R7_ROWS = [
+    ("a directive-wrapped macro entry is REFUSED (r6 finding 0/3)",
+     '#define AUDIT_ENTRY {"SYST:AUDIT", W}\n' + _R7_OPEN + _R7_LIVE
+     + '#if 1\n    AUDIT_ENTRY,\n#endif\n' + _R7_END,
+     "preprocessor directive", None),
+    ("a decoy array ahead of the real one does not hide a positional "
+     "entry (r6 finding 1)",
+     'const scpi_command_t diag[] = {{.pattern = NULL, .callback = NULL}};\n'
+     + _R7_OPEN + _R7_LIVE + '    {"SYST:AUDIT", W},\n' + _R7_END,
+     "SYST:AUDIT", None),
+    ("a repeated .callback designator is REFUSED (r6 finding 4)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:AUDIT", .callback = Quiet, .callback = W},\n'
+     + _R7_END, ".callback = Quiet, .callback = W", None),
+    ("a NULL-pattern item that is not last is REFUSED",
+     _R7_OPEN + _R7_LIVE + '    {.pattern = NULL, .callback = NULL},\n'
+     + '    {.pattern = "SYST:B", .callback = CbB,},\n' + _R7_END,
+     "not the last", None),
+    ("an extra field is REFUSED",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:B", .callback = CbB, .tag = 1},\n' + _R7_END,
+     ".tag = 1", None),
+    ("a bare #if 0 / #endif pair inside the table is REFUSED",
+     _R7_OPEN + _R7_LIVE + '#if 0\n#endif\n' + _R7_END,
+     "preprocessor directive", None),
+    ("designated rows plus the real-style terminator are accepted",
+     _R7_OPEN + _R7_LIVE + '    {.pattern = "SYST:B", .callback = CbB,},\n'
+     + _R7_END, None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("`.callback` before `.pattern` is accepted",
+     _R7_OPEN + _R7_LIVE + '    {.callback = CbB, .pattern = "SYST:B"},\n'
+     + _R7_END, None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("no trailing commas anywhere is accepted",
+     _R7_OPEN + '    { .pattern = "SYST:A", .callback = CbA },\n'
+     '    { .pattern = "SYST:B", .callback = CbB },\n'
+     '    { .pattern = NULL, .callback = NULL }\n};\n',
+     None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("a `}` inside a pattern string is accepted",
+     _R7_OPEN + '    {.pattern = "SYST:A}", .callback = CbA,},\n'
+     '    {.pattern = "SYST:B", .callback = CbB,},\n' + _R7_END,
+     None, [("SYST:A}", "CbA"), ("SYST:B", "CbB")]),
+    ("a `{0}` terminator is accepted",
+     _R7_OPEN + _R7_LIVE + '    {0}\n};\n', None, [("SYST:A", "CbA")]),
+]
+
+
+def run_r7_rows(registered_fn):
+    """-> [failure]: the r7 rows judged by `registered_fn` (the real
+    `registered`, or another revision's, or a mutant's)."""
+    import tempfile
+    bad = []
+    for why, source, refusal, want in _R7_ROWS:
+        with tempfile.TemporaryDirectory() as td:
+            d = os.path.join(td, "services", "SCPI")
+            os.makedirs(d)
+            scpi_c = os.path.join(d, "SCPIInterface.c")
+            with open(scpi_c, "w") as fh:
+                fh.write(source)
+            try:
+                got = registered_fn(scpi_c)
+            except SystemExit as exc:
+                if refusal is None:
+                    bad.append("%s: must be accepted, exited %s"
+                               % (why, str(exc)[:160]))
+                elif refusal not in str(exc):
+                    bad.append("%s: exited without naming %r" % (why, refusal))
+                continue
+            if refusal is not None:
+                bad.append("%s: must exit, was accepted as %r" % (why, got))
+            elif got != want:
+                bad.append("%s: accepted rows %r, want %r" % (why, got, want))
+    return bad
+
+
 def self_test():
     import tempfile
     failures, checks = [], 0
@@ -2837,7 +3076,7 @@ def self_test():
             scpi_c = os.path.join(d, "SCPIInterface.c")
             with open(scpi_c, "w") as fh:
                 fh.write('const scpi_command_t c[] = {\n'
-                         '    {.pattern = "SYST:A", .callback = CbA%s}\n'
+                         '    {.pattern = "SYST:A", .callback = CbA%s},\n'
                          '    {.pattern = NULL, .callback = NULL,},\n};\n'
                          % (end if end != "}" else "}" + ","))
             checks += 1
@@ -2963,6 +3202,10 @@ def self_test():
                 failures.extend(_ck("%s still accepted" % why, len(got), 2))
             except SystemExit:
                 failures.append("%s must be accepted" % why)
+
+    # r7: the table allowlist, by behaviour.
+    checks += len(_R7_ROWS)
+    failures.extend(run_r7_rows(registered))
 
     # The allowlist's own rules.
     with tempfile.TemporaryDirectory() as td:
