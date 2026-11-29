@@ -35,7 +35,7 @@ recognise, it tries to refuse rather than skip (best effort, see below).
 
 ## Known misses (each one fails SILENT: the gate passes while the command writes)
 
-There are EIGHT. Each is a deliberate limit of a textual tripwire, accepted by
+There are NINE. Each is a deliberate limit of a textual tripwire, accepted by
 the operator's round-5 ruling ("1277: narrow") rather than chased with another
 matcher:
 
@@ -57,26 +57,36 @@ matcher:
    treated as member stores.
 8. A call through a named but unresolved pointer that receives NO context is
    not refused.
+9. A designated initializer inside a MACRO (`#define INIT { .run = Writer }`,
+   `static struct Hook h = INIT;`, `h.run(context);`): the member is treated
+   as resolved but its callback edge is never added, because macro bodies are
+   not read for member targets.
 
-(A ninth shape, the NULL-sentinel prefix `.pattern = NULL ? "X" : "SYST:AUDIT"`,
-is FIXED in round 5: the sentinel must now be a bare `NULL` followed by `,` or
-`}`, so the completeness guard refuses that entry. It is not a miss.)
+FIXED, and so not misses (listed so the count above is checkable):
+- the NULL-sentinel prefix `.pattern = NULL ? "X" : "SYST:AUDIT"` (round 5):
+  the sentinel must be a bare `NULL` followed by `,` or `}`.
+- a POSITIONAL registration `{"SYST:AUDIT", Writer},` (round 6): the
+  completeness guard now counts the table's top-level `{ ... }` initializers
+  by structure, and each must be a parsed registration or the terminator.
 
 The allowlist is **shrink-only**: an entry that no longer writes FAILS the
 gate. Otherwise the list rots quietly as stage 3 lands, and a file of stale
 exemptions reads exactly like a file of live ones. Same both-directions rule
 as `log_budget.py`.
 
-## What it does NOT claim (no control flow and no preprocessor over-approximate: a false positive, not a miss)
+## What it does NOT claim (no control flow over-approximates; macro bodies are not read for member targets, which under-approximates: Known miss 9)
 
 - **Nothing about reachability of a branch.** A write behind a condition that
   can never be true still counts. This is a textual call graph with no control
   flow, the same stated limit as `scpi_claim_path.py` (#896).
 - **Nothing about the preprocessor.** `cdef`'s view blanks directives but does
   not evaluate them, so a call inside `#if 0` still counts, and a macro
-  defined twice under `#if`/`#else` contributes BOTH bodies. Over-approximating
-  here produces a FALSE POSITIVE, which costs an argument; the opposite costs
-  a missed defect.
+  defined twice under `#if`/`#else` contributes BOTH bodies. For control flow
+  that over-approximates, which produces a FALSE POSITIVE and costs an
+  argument. It does NOT over-approximate everywhere: macro bodies are not read
+  for member targets, so a designated initializer inside a macro is a missed
+  edge (Known miss 9), and the opposite of a false positive costs a missed
+  defect.
 - **Nothing about `**ERROR` lines.** Every queued error also prints one, from
   the transport error callbacks (`SCPI_USB_Error`, `SCPI_TCP_Error`). That is
   broader than these commands: it fires for every queued error, on any
@@ -182,7 +192,7 @@ our sources or libscpi's), a sink, a word on `_NOT_CALLEES`, a cast, a local
 or parameter pointer whose values the tool can name, a declared sourceless
 callee -- and several other forms are refused by CLASS, not by shape. This is a
 heuristic that reduces misses, not a guarantee of refusal (the round-4 audit
-reproduced eight shapes it does not catch; they are the Known misses above):
+reproduced eight shapes it does not catch; the Known misses above now number nine):
 
 * **Macro uses.** Every macro a function body NAMES is followed, called or
   not: `AUDIT_ACK;` and `REPLY;` (a `do {} while (0)` body) expand in place
@@ -1906,7 +1916,7 @@ def evaluate(findings, refusals, stats, allow, indirect_allow,
 
 _EPILOG = """\
 Tripwire, not a proof. It catches the direct and common forms of a non-query
-command writing to the response stream. Eight shapes pass SILENTLY while the
+command writing to the response stream. Nine shapes pass SILENTLY while the
 command writes (see the module docstring, "Known misses"):
   1. member store with a ?: or cast right side, or a member-to-member copy
   2. local function pointer sharing a name with a file-scope function
@@ -1916,9 +1926,13 @@ command writes (see the module docstring, "Known misses"):
   6. a function that returns its context argument is not an alias
   7. stores through a struct's own address (memcpy(&s, ...), a union)
   8. a call through a named, unresolved pointer that receives no context
-A NULL-prefixed pattern (.pattern = NULL ? "X" : "Y") is refused by the
-completeness guard since round 5; it is not a miss.
-Also not claimed (these over-approximate): control flow, the preprocessor.
+  9. a designated initializer inside a macro (#define INIT { .run = W }):
+     the member counts as resolved but its callback edge is never added
+Fixed, not misses: a NULL-prefixed pattern (.pattern = NULL ? "X" : "Y"),
+round 5; a positional registration ({"SYST:AUDIT", W},), round 6 -- the table
+is counted by structure and each initializer must parse or fail the gate.
+Also not claimed: control flow (over-approximates) and the preprocessor
+(macro bodies are not read for member targets: under-approximates, miss 9).
 """
 
 
