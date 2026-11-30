@@ -10798,13 +10798,14 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  *   ,WincAddExhLastMs=                                              28
  *   ,WincAddExhMs=  14 + 16 values + 15 ';'                        189
  *   ,WincAddRetryMax= 27  ,SdLongHolds= 23  ,SdLongHoldMaxMs= 27    77
- *   ,SdLongHoldsMs= 15 + 16 x "start/dur" (21) + 15 ';'            366
+ *   ,SdLongHoldsMs= 15 + 16 x "start/dur/busy" (32) + 15 ';'       542
  *   ,SdLockHeldForMs= 27  ,NowMs= 17                                44
+ *   ,SdHoldTotalMs= 25  ,SdBusyTotalMs= 25                          50
  *   NUL                                                              1
- * = 994. Recompute this if a field is added. The reply is built below
+ * = 1220. Recompute this if a field is added. The reply is built below
  * SPIBUS_STATS_SNAP_OFFSET and the two snapshots above it. */
-#define SPIBUS_STATS_MAX_LEN      994U
-#define SPIBUS_STATS_SNAP_OFFSET  1024U
+#define SPIBUS_STATS_MAX_LEN      1220U
+#define SPIBUS_STATS_SNAP_OFFSET  1280U
 #define SPIBUS_STATS_EXH_SLOT     \
     ((sizeof(WDRV_WINC_SPI_EXHAUST_STATS) + 7U) & ~(size_t)7U)
 _Static_assert(SPIBUS_STATS_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
@@ -10900,14 +10901,17 @@ static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
         len = (n < 0) ? cap : len + (size_t)n;
     }
     for (i = 0; (i < lt->ringCount) && (len < cap); i++) {
-        n = snprintf(out + len, cap - len, (i == 0U) ? "%lu/%lu" : ";%lu/%lu",
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%lu/%lu/%lu" : ";%lu/%lu/%lu",
                      (unsigned long)lt->ring[i].startMs,
-                     (unsigned long)lt->ring[i].durMs);
+                     (unsigned long)lt->ring[i].durMs,
+                     (unsigned long)lt->ring[i].busyMs);
         len = (n < 0) ? cap : len + (size_t)n;
     }
     if (len < cap) {
-        n = snprintf(out + len, cap - len, ",SdLockHeldForMs=%lu,NowMs=%lu",
-                     (unsigned long)lt->heldForMs, (unsigned long)nowMs);
+        n = snprintf(out + len, cap - len, ",SdLockHeldForMs=%lu,NowMs=%lu,"
+                     "SdHoldTotalMs=%lu,SdBusyTotalMs=%lu",
+                     (unsigned long)lt->heldForMs, (unsigned long)nowMs,
+                     (unsigned long)lt->holdTotalMs, (unsigned long)lt->busyTotalMs);
         len = (n < 0) ? cap : len + (size_t)n;
     }
     if (len >= cap) {

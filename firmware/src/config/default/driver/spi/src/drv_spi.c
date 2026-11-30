@@ -93,6 +93,9 @@ static bool             gSpiHoldActive = false;
 static TickType_t       gSpiHoldStart = 0;
 static uint32_t         gSpiLongHolds = 0;
 static uint32_t         gSpiLongHoldMaxMs = 0;
+static uint32_t         gSpiHoldBusyMs = 0;     /* busy credited to the hold in progress */
+static uint32_t         gSpiHoldTotalMs = 0;
+static uint32_t         gSpiBusyTotalMs = 0;
 static DRV_SPI_HOLD_REC gSpiLongRing[DRV_SPI_LONG_HOLD_RING_LEN];
 
 /* Each reads the tick INSIDE its critical section: the tick ISR is masked
@@ -104,6 +107,7 @@ static void lDRV_SPI_HoldBegin(void)
     taskENTER_CRITICAL();
     gSpiHoldStart = xTaskGetTickCount();
     gSpiHoldActive = true;
+    gSpiHoldBusyMs = 0;
     taskEXIT_CRITICAL();
 }
 
@@ -114,16 +118,29 @@ static void lDRV_SPI_HoldEnd(void)
     /* Unsigned subtraction: right across the tick wrap. */
     const uint32_t durMs = (uint32_t)(now - gSpiHoldStart) * portTICK_PERIOD_MS;
     gSpiHoldActive = false;
+    gSpiHoldTotalMs += durMs;
+    gSpiBusyTotalMs += gSpiHoldBusyMs;
     if (durMs >= DRV_SPI_LONG_HOLD_MS)
     {
         DRV_SPI_HOLD_REC* rec = &gSpiLongRing[gSpiLongHolds % DRV_SPI_LONG_HOLD_RING_LEN];
         rec->startMs = (uint32_t)gSpiHoldStart * portTICK_PERIOD_MS;
         rec->durMs = durMs;
+        rec->busyMs = gSpiHoldBusyMs;
         gSpiLongHolds++;
         if (durMs > gSpiLongHoldMaxMs)
         {
             gSpiLongHoldMaxMs = durMs;
         }
+    }
+    taskEXIT_CRITICAL();
+}
+
+void DRV_SPI_HoldAddBusyMs( uint32_t ms )
+{
+    taskENTER_CRITICAL();
+    if (gSpiHoldActive)
+    {
+        gSpiHoldBusyMs += ms;
     }
     taskEXIT_CRITICAL();
 }
@@ -151,6 +168,8 @@ void DRV_SPI_GetLockTiming( DRV_SPI_LOCK_TIMING* const out )
         out->ring[i] = gSpiLongRing[(first + i) % DRV_SPI_LONG_HOLD_RING_LEN];
     }
     out->ringCount = n;
+    out->holdTotalMs = gSpiHoldTotalMs;
+    out->busyTotalMs = gSpiBusyTotalMs;
     taskEXIT_CRITICAL();
 }
 
@@ -163,10 +182,14 @@ void DRV_SPI_LockTimingReset( void )
     gSpiHoldStart = 0;
     gSpiLongHolds = 0;
     gSpiLongHoldMaxMs = 0;
+    gSpiHoldBusyMs = 0;
+    gSpiHoldTotalMs = 0;
+    gSpiBusyTotalMs = 0;
     for (i = 0; i < DRV_SPI_LONG_HOLD_RING_LEN; i++)
     {
         gSpiLongRing[i].startMs = 0;
         gSpiLongRing[i].durMs = 0;
+        gSpiLongRing[i].busyMs = 0;
     }
     taskEXIT_CRITICAL();
 }

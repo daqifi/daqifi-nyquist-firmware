@@ -49,6 +49,8 @@
 #include "drv_sdspi_driver_interface.h"
 #include "drv_sdspi_crc.h"
 #include "driver/spi/drv_spi.h"
+#include "FreeRTOS.h"   /* #1234 measure: xTaskGetTickCount */
+#include "task.h"
 
 /* DAQiFi patch (#WINC-recovery, 2026-07-02): shared-SPI-bus lock hygiene.
  * See DRV_SDSPI_ReleaseBus, the CHK_FOR_CARD lock rollback, and the
@@ -793,6 +795,17 @@ static void lDRV_SDSPI_WriteResyncSubmitRefused(DRV_SDSPI_OBJ* dObj)
 {
     dObj->resyncRxUnscanned = false;
     lDRV_SDSPI_WriteResyncEnd(dObj, false);
+}
+
+/* #1234 measurement: write-busy time inside an exclusive hold, credited to the
+ * hold through DRV_SPI_HoldAddBusyMs. Starts at the first busy byte seen (the
+ * write timer arms there), ends when the card answers non-busy or the timer
+ * expires. Single SD instance, SD task only. */
+static TickType_t lSdBusyStart = 0;
+
+static void lDRV_SDSPI_NoteBusyEnd(void)
+{
+    DRV_SPI_HoldAddBusyMs((uint32_t)(xTaskGetTickCount() - lSdBusyStart) * portTICK_PERIOD_MS);
 }
 
 static void lDRV_SDSPI_WriteResyncBusyRead(DRV_SDSPI_OBJ* dObj)
@@ -3121,10 +3134,12 @@ static void lDRV_SDSPI_BufferIOTasks
                         break;
                     }
                     dObj->timerFlag = true;
+                    lSdBusyStart = xTaskGetTickCount();   /* #1234 measure */
                 }
 
                 if (dObj->timerExpired == true)
                 {
+                    lDRV_SDSPI_NoteBusyEnd();   /* #1234 measure */
                     dObj->timerFlag = false;
                     /* Abort the write operation as the card has failed to complete the operation
                        in time. */
@@ -3138,6 +3153,10 @@ static void lDRV_SDSPI_BufferIOTasks
             else
             {
                 /* The card is out of the busy state. Stop the timer */
+                if (dObj->timerFlag == true)
+                {
+                    lDRV_SDSPI_NoteBusyEnd();   /* #1234 measure */
+                }
                 (void) DRV_SDSPI_TimerStop(dObj);
                 dObj->timerFlag = false;
                 dObj->taskBufferIOState = DRV_SDSPI_TASK_WRITE_COMPLETE_CHECK;
@@ -3249,10 +3268,12 @@ static void lDRV_SDSPI_BufferIOTasks
                         break;
                     }
                     dObj->timerFlag = true;
+                    lSdBusyStart = xTaskGetTickCount();   /* #1234 measure */
                 }
 
                 if (dObj->timerExpired == true)
                 {
+                    lDRV_SDSPI_NoteBusyEnd();   /* #1234 measure */
                     dObj->timerFlag = false;
                     /* Abort the write operation as the card has failed to complete the operation
                        in time. */
@@ -3266,6 +3287,10 @@ static void lDRV_SDSPI_BufferIOTasks
             else
             {
                 /* The card is out of the busy state. Stop the timer */
+                if (dObj->timerFlag == true)
+                {
+                    lDRV_SDSPI_NoteBusyEnd();   /* #1234 measure */
+                }
                 (void) DRV_SDSPI_TimerStop(dObj);
                 dObj->timerFlag = false;
                 /* #1217: the stop token was taken and programming finished. */

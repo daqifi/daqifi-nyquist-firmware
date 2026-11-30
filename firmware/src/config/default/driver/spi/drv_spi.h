@@ -1328,6 +1328,7 @@ typedef struct
 {
     uint32_t startMs;
     uint32_t durMs;
+    uint32_t busyMs;   /* of durMs, ms the SD card spent write-busy (DRV_SPI_HoldAddBusyMs) */
 } DRV_SPI_HOLD_REC;
 typedef struct
 {
@@ -1335,9 +1336,14 @@ typedef struct
     uint32_t         longHoldMaxMs;  /* longest of those, 0 if none */
     uint32_t         heldForMs;      /* age of the hold in progress, 0 if free */
     uint32_t         ringCount;      /* valid entries in ring[] */
+    uint32_t         holdTotalMs;    /* sum of every hold's length since boot */
+    uint32_t         busyTotalMs;    /* sum of the busy time reported inside them */
     DRV_SPI_HOLD_REC ring[DRV_SPI_LONG_HOLD_RING_LEN];
 } DRV_SPI_LOCK_TIMING;
 void DRV_SPI_GetLockTiming( DRV_SPI_LOCK_TIMING* const out );
+/* The lock holder reports time it spent waiting out an SD card's write busy,
+ * credited to the hold in progress. Task context only. */
+void DRV_SPI_HoldAddBusyMs( uint32_t ms );
 /* Zero the above. Call once before the scheduler starts: .bss is not zeroed
  * on every reset (#409). */
 void DRV_SPI_LockTimingReset( void );
