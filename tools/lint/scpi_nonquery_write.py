@@ -25,8 +25,9 @@ response stream. It is not a proof that no such command exists, and a pass
 does not mean none writes: the "Known misses" list below is a set of shapes
 that pass while the command writes, and an audit may find more.
 
-What it does check: for every entry in the command table whose pattern has no
-`?`, it follows the registered callback through a textual call graph over our
+What it does check: for every entry in the command table whose pattern does not
+END in `?` (libscpi's rule, utils.c:522; fixed in round 8, so an optional
+`[?]` suffix is a non-query), it follows the registered callback through a textual call graph over our
 sources AND libscpi's, and reports a callback that reaches a response-stream
 write -- `scpi_printf`, `SCPI_Result*`, `SCPI_Write*`, `UsbCdc_WriteToBuffer`
 (the USB response queue; called, OR named without
@@ -36,7 +37,8 @@ recognise, it tries to refuse rather than skip (best effort, see below).
 
 ## Known misses (each one fails SILENT: the gate passes while the command writes)
 
-There are NINE. Each is a deliberate limit of a textual tripwire, accepted by
+There are ELEVEN. Round 8 is the FINAL round: later findings are tracked as
+tooling leftovers in daqifi/daqifi-nyquist-firmware#1352. Each is a deliberate limit of a textual tripwire, accepted by
 the operator's round-5 ruling ("1277: narrow") rather than chased with another
 matcher:
 
@@ -62,6 +64,13 @@ matcher:
    `static struct Hook h = INIT;`, `h.run(context);`): the member is treated
    as resolved but its callback edge is never added, because macro bodies are
    not read for member targets.
+10. The table rule below covers arrays declared `scpi_command_t <name>[] = {`
+   (EMPTY brackets). An explicitly sized array (`scpi_command_t t[3] = {...}`)
+   is neither checked nor refused.
+11. A direct `wifi_tcp_server_WriteBuffer` call is not treated as a sink. The
+   round-8 attempt to add it as a sink moved the real tree from 15 to 16
+   writers (new: `SYSTem:POWer:STATe` / `SCPI_SetPowerState`, which reaches
+   it via `microrl_echo`), so it was reverted and not allowlisted.
 
 The command-table allowlist (round 7) supersedes the round-5 and round-6
 table fixes (NULL-prefixed pattern, positional registration): every table
@@ -70,7 +79,8 @@ shapes.
 
 ## The table rule (round 7)
 
-Every item of EVERY `scpi_command_t <name>[] = { ... };` array must be
+The rule applies to arrays declared `scpi_command_t <name>[] = {` (empty
+brackets); a sized array is Known miss 10. Every item of EVERY such array must be
 exactly one designated `.pattern = "<one string literal>"` plus
 `.callback = <identifier>` (either order, one of each, nothing else), or, as
 the LAST item of its array, the terminator (`.pattern = NULL` with a
@@ -205,7 +215,7 @@ our sources or libscpi's), a sink, a word on `_NOT_CALLEES`, a cast, a local
 or parameter pointer whose values the tool can name, a declared sourceless
 callee -- and several other forms are refused by CLASS, not by shape. This is a
 heuristic that reduces misses, not a guarantee of refusal (the round-4 audit
-reproduced eight shapes it does not catch; the Known misses above now number nine):
+reproduced eight shapes it does not catch; the Known misses above now number eleven):
 
 * **Macro uses.** Every macro a function body NAMES is followed, called or
   not: `AUDIT_ACK;` and `REPLY;` (a `do {} while (0)` body) expand in place
@@ -2090,7 +2100,10 @@ def evaluate(findings, refusals, stats, allow, indirect_allow,
 
 _EPILOG = """\
 Tripwire, not a proof. It catches the direct and common forms of a non-query
-command writing to the response stream. Nine shapes pass SILENTLY while the
+command writing to the response stream. Round 8 is the FINAL round (later
+findings: daqifi/daqifi-nyquist-firmware#1352). Fixed in r8: a query is
+classified by the pattern's LAST character, as libscpi does. Eleven shapes
+pass SILENTLY while the
 command writes (see the module docstring, "Known misses"):
   1. member store with a ?: or cast right side, or a member-to-member copy
   2. local function pointer sharing a name with a file-scope function
@@ -2102,10 +2115,14 @@ command writes (see the module docstring, "Known misses"):
   8. a call through a named, unresolved pointer that receives no context
   9. a designated initializer inside a macro (#define INIT { .run = W }):
      the member counts as resolved but its callback edge is never added
+  10. an explicitly sized array (scpi_command_t t[3] = {...}) is neither
+     checked nor refused by the table rule
+  11. a direct wifi_tcp_server_WriteBuffer call is not treated as a sink
+     (adding it moved the real tree from 15 to 16 writers; reverted)
 Table rule (round 7; supersedes the round-5/round-6 fixes): every item of
-every scpi_command_t array must be exactly one designated .pattern string +
-.callback identifier, or the last-item terminator; anything else fails the
-gate.
+every scpi_command_t <name>[] = { array (empty brackets; sized arrays are
+miss 10) must be exactly one designated .pattern string + .callback
+identifier, or the last-item terminator; anything else fails the gate.
 Also not claimed: control flow (over-approximates) and the preprocessor
 (macro bodies are not read for member targets: under-approximates, miss 9).
 """
