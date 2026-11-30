@@ -715,7 +715,8 @@ static void sd_get_end_before_data(sd_get_end_t why) {
 
 /* READ_FROM_FILE for a tagged GET: the transfer, the end line, and the same
  * teardown the untagged normal exit performs (close, priority, mutex, mode,
- * state), in the same order. */
+ * state), in the same order, minus its sd_wait_usb_drain() (the USB ring is
+ * FIFO, so the end line cannot overtake the data). */
 static void sd_get_read_tagged(TaskHandle_t task, UBaseType_t prio,
                                size_t maxRead) {
     sd_get_ctx_t c;

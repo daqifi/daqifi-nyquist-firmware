@@ -1362,7 +1362,10 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     scpi_parameter_t tagTok;
     if (SCPI_Parameter(context, &tagTok, FALSE)) {
         haveTag = true;
-        if (!SCPI_ParamIsNumber(&tagTok, FALSE)) {
+        /* Plain decimal only. SCPI_ParamIsNumber would also pass #H/#B/#Q
+         * tokens, and libscpi hands those over WITHOUT their prefix (lexer.c,
+         * `token->ptr += 2`), so `#H10` would be echoed as tag 10, not 16. */
+        if (tagTok.type != SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA) {
             SCPI_ErrorPush(context, SCPI_ERROR_DATA_TYPE_ERROR);
             result = SCPI_RES_ERR;
             goto __exit_point;
@@ -1378,6 +1381,14 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         case SD_GET_TAG_MALFORMED:
         default:
             SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        /* A 3rd parameter would be left unread, and libscpi would push -108
+         * AFTER this handler armed the transfer, onto the same transport. */
+        scpi_parameter_t extraTok;
+        if (SCPI_Parameter(context, &extraTok, FALSE)) {
+            SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);
             result = SCPI_RES_ERR;
             goto __exit_point;
         }

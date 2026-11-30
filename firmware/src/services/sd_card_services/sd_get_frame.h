@@ -16,7 +16,8 @@
  *   digits of `<n>`, `<n>` is the file size measured at open. The host reads
  *   exactly `<n>` bytes without looking at them.
  * - The end line is written by the SD task right after the block, always from
- *   sd_get_finish(), on EVERY exit path:
+ *   sd_get_finish(), on every exit path except one: when the transport stops
+ *   accepting bytes there is nothing to write it into, and none is written:
  *       __END_OF_FILE__ OK <n>
  *       __END_OF_FILE__ FAILED read  <k>   short read or read error
  *       __END_OF_FILE__ FAILED size  <k>   the file's size changed (or cannot
@@ -228,7 +229,6 @@ static inline bool sd_get_finish(const sd_get_ops_t *o, uint32_t tag,
                                  uint32_t real, sd_get_end_t end) {
     char line[96];
     size_t off = 0u;
-    size_t n;
 
     /* Padded bytes NEVER yield OK: OK is only true when a header went out and
      * exactly `declared` real bytes were sent. Enforced here, in the one
@@ -266,7 +266,7 @@ static inline bool sd_get_finish(const sd_get_ops_t *o, uint32_t tag,
     if (m == 0u) {
         return false;
     }
-    n = off + m;
+    const size_t n = off + m;
     return o->emit(o->ctx, (const uint8_t *) line, n) == n;
 }
 

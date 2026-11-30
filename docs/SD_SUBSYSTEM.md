@@ -187,11 +187,15 @@ SYST:STOR:SD:GET "f.csv",20451
 ```
 
 - **The tag** is chosen by the host: a plain decimal `0`..`4294967295` (`0` is a
-  real tag; an optional leading `+` is accepted). A negative, malformed,
-  leading-zero, `#H`/`#B` or out-of-range tag is refused at the command boundary
-  with `-224` (`-222` out of range, `-104` not a number) and nothing is armed. It
-  is parsed from the token's text (`sd_get_tag_parse`) because libscpi's integer
-  conversion saturates and reports success.
+  real tag; an optional leading `+` is accepted). Anything else is refused at the
+  command boundary and nothing is armed: `-104` for a token that is not a plain
+  decimal (a string, a number with a suffix such as `5V` or `7abc`, or a
+  `#H`/`#B`/`#Q` form), `-224` for a negative tag, leading zeros or an exponent
+  or fraction (`1e9`, `1.5`), `-222` above 4294967295, `-108` for a third
+  parameter, and libscpi's own error for a
+  token that does not lex at all. The token's text is parsed by
+  `sd_get_tag_parse`, because libscpi's integer conversion saturates and reports
+  success.
 - **The header** is `#SDGET <tag>` CRLF. Everything the host receives before it
   (echo, prompt, another connection's leftovers) is skipped unread. Use a fresh
   tag for each request so a reply cannot be mistaken for an earlier one's.
@@ -221,6 +225,10 @@ SYST:STOR:SD:GET "f.csv",20451
 - **A failure before any data** (open, buffer, unframeable size) is one message:
   `#SDGET <tag>` CRLF, the empty block `#10`, then `FAILED <reason>`. A host that
   skips to its own header reads a header, zero block bytes and a verdict.
+- **`SYST:STOR:SD:ABORt` does not stop a tagged transfer early.** It ends the
+  reads, then the block is padded to `<n>` and the end line says `FAILED abort
+  <k>`; the host must still read the remaining `<n>-<k>` bytes. Sending ABORt on
+  the same transport also breaks the quiet contract below.
 - **If the transport stops accepting bytes** (the host stopped reading, or the
   connection is gone) the transfer ends with **no end line**: one written into a
   block known to be short would be read as file data. The shim gives up after
@@ -233,8 +241,10 @@ inside the block. A host should also treat a tagged GET that sends no header
 within its own timeout as failed: exits before the READ state (a card that will
 not mount, a power-down) do not write an end line, as for an untagged GET.
 
-**A tagged GET is refused while a stream is running** (`-221 Settings
-conflict`, no SD activity: nothing is claimed, opened or written): a running
+**A tagged GET is refused while a USB stream is running** (`-221 Settings
+conflict`, no SD activity: nothing is claimed, opened or written; over a WiFi
+stream and while an SD-logging stream holds the SD write mode the existing
+`-200` refusals come first, tagged or not): a running
 stream writes to the same transport unprompted and would land inside the block.
 A stream that is started after a tagged GET was admitted is not caught; stopping
 streaming before the GET is the host's part of the contract. An **untagged** GET

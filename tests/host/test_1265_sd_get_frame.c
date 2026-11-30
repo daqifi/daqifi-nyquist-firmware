@@ -137,7 +137,6 @@ typedef struct {
     uint32_t tag;
     uint32_t n;
     const uint8_t *block;
-    size_t blockLen;        /* bytes between the block prefix and the end line */
     bool blockExact;        /* the end line starts exactly n bytes after it */
     char end[96];           /* the end line, without CRLF */
     bool endTerminated;
@@ -177,7 +176,6 @@ static parsed_t parse(void) {
     if (off + r.n <= len && memcmp(&s[off + r.n], marker, ml) == 0) {
         r.blockExact = true;
     }
-    r.blockLen = r.n;
     size_t e = off + r.n;
     if (e > len) {
         e = len;

@@ -41,6 +41,8 @@ typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
 #define SCPI_ERROR_SETTINGS_CONFLICT (-221)
 #define SCPI_TOKEN_UNKNOWN 0
 #define SCPI_TOKEN_PROGRAM_MNEMONIC 1
+#define SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA 2
+#define SCPI_ERROR_PARAMETER_NOT_ALLOWED (-108)
 #define TRUE 1
 #define FALSE 0
 #include "../../firmware/src/services/sd_card_services/sd_get_frame.h"

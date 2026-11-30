@@ -40,7 +40,9 @@ typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
 #define SCPI_ERROR_DATA_TYPE_ERROR (-104)
 #define SCPI_TOKEN_UNKNOWN 0
 #define SCPI_TOKEN_PROGRAM_MNEMONIC 1
-#define SCPI_TOKEN_DECIMAL 2
+#define SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA 2
+#define SCPI_TOKEN_HEXNUM 3
+#define SCPI_ERROR_PARAMETER_NOT_ALLOWED (-108)
 #define TRUE 1
 #define FALSE 0
 typedef struct scpi_t scpi_t;
@@ -85,7 +87,6 @@ static int gArms;         /* SD_ArmOrRefuse                         */
 static int gReleases;     /* sd_card_manager_ReleaseClaim           */
 static int gErrorPushes;  /* SCPI_ErrorPush                         */
 static int gLastError;
-static int gRestores;     /* SCPI_RestoreIdleSdBuffers              */
 static bool gArmAccepts;
 static bool gStreamLive;
 
@@ -94,11 +95,14 @@ typedef enum {
     TAG_ABSENT,        /* no 2nd parameter                           */
     TAG_TEXT,          /* a numeric token with gTagText              */
     TAG_NON_NUMERIC,   /* a token that is not a number (a mnemonic)  */
-    TAG_UNLEXABLE      /* the 2nd parameter would not lex            */
+    TAG_UNLEXABLE,     /* the 2nd parameter would not lex            */
+    TAG_RADIX          /* #H10: libscpi gives "10" with type HEXNUM   */
 } tag_kind_t;
 static tag_kind_t gTagKind;
 static const char *gTagText;
 static const char *gFileParam;
+static int gParamCalls;   /* SCPI_Parameter calls this command           */
+static bool gExtraParam;  /* a 3rd parameter is present                  */
 
 static sd_card_manager_settings_t gCfg;
 static size_t gWriteStub(scpi_t *c, const char *d, size_t l) { (void)c; (void)d; return l; }
@@ -114,7 +118,7 @@ STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return false; }
 STUB uint32_t wifi_tcp_server_GetConnGeneration(void) { return 0u; }
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
-STUB bool SCPI_RestoreIdleSdBuffers(void) { gRestores++; return true; }
+STUB bool SCPI_RestoreIdleSdBuffers(void) { return true; }
 STUB bool SD_ValidatePathParam(const char *p, size_t n) { (void)p; (void)n; return true; }
 STUB const char *SD_StripConfiguredDir(const char *p, size_t *n, const char *dir) {
     (void)n; (void)dir;
@@ -145,11 +149,19 @@ STUB int SCPI_ParamCharacters(scpi_t *c, const char **buf, size_t *len, int mand
 /* What libscpi's SCPI_Parameter(..., FALSE) returns, per its source
  * (libscpi/src/parser.c): no parameter left -> FALSE, nothing pushed, token
  * PROGRAM_MNEMONIC; a parameter that lexes -> TRUE; one that does not -> FALSE,
- * token UNKNOWN, and libscpi pushes its own error (modelled by the caller of
- * this stand-in not seeing a push from the handler). */
+ * token UNKNOWN, and libscpi pushes its own error (which this stand-in does not
+ * model: the case asserts the HANDLER pushes none of its own). */
 STUB int SCPI_Parameter(scpi_t *c, scpi_parameter_t *p, int mandatory) {
     (void)c; (void)mandatory;
     p->ptr = NULL; p->len = 0; p->type = SCPI_TOKEN_UNKNOWN;
+    if (gParamCalls++ >= 1) {          /* the probe for a 3rd parameter */
+        if (gExtraParam) {
+            p->ptr = "6"; p->len = 1; p->type = SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA;
+            return 1;
+        }
+        p->type = SCPI_TOKEN_PROGRAM_MNEMONIC;
+        return 0;
+    }
     switch (gTagKind) {
     case TAG_ABSENT:
         p->type = SCPI_TOKEN_PROGRAM_MNEMONIC;
@@ -162,13 +174,16 @@ STUB int SCPI_Parameter(scpi_t *c, scpi_parameter_t *p, int mandatory) {
     case TAG_TEXT:
     default:
         p->ptr = gTagText; p->len = (int) strlen(gTagText);
-        p->type = SCPI_TOKEN_DECIMAL;
+        p->type = SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA;
+        return 1;
+    case TAG_RADIX:
+        p->ptr = "10"; p->len = 2; p->type = SCPI_TOKEN_HEXNUM;
         return 1;
     }
 }
 STUB int SCPI_ParamIsNumber(scpi_parameter_t *p, int suffix) {
     (void)suffix;
-    return p->type == SCPI_TOKEN_DECIMAL;
+    return p->type == SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA || p->type == SCPI_TOKEN_HEXNUM;
 }
 
 /* ======================= REAL TEXT, extracted verbatim ===================== */
@@ -176,10 +191,12 @@ STUB int SCPI_ParamIsNumber(scpi_parameter_t *p, int suffix) {
 
 /* ============================== the cases ================================== */
 static void reset(void) {
-    gClaims = gArms = gReleases = gErrorPushes = gLastError = gRestores = 0;
+    gClaims = gArms = gReleases = gErrorPushes = gLastError = 0;
     gArmAccepts = true;
     gStreamLive = false;
     gTagKind = TAG_ABSENT;
+    gParamCalls = 0;
+    gExtraParam = false;
     gTagText = "";
     gFileParam = "f.csv";
     memset(&gCfg, 0, sizeof gCfg);
@@ -262,7 +279,7 @@ TEST(negative_tag_is_refused_at_the_command_boundary) {
 }
 
 TEST(malformed_tags_are_refused_at_the_command_boundary) {
-    static const char *const bad[] = { "7abc", "007", "#H10", "1e9", "1.5", "+" };
+    static const char *const bad[] = { "007", "1e9", "1.5", "+" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         reset();
         expect_refused(get_with_tag(bad[i]), SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
@@ -280,6 +297,18 @@ TEST(a_non_numeric_tag_is_a_type_error) {
     reset();
     gTagKind = TAG_NON_NUMERIC;
     expect_refused(SCPI_StorageSDGetData(&gCtx), SCPI_ERROR_DATA_TYPE_ERROR);
+}
+
+TEST(a_radix_tag_is_refused_not_echoed_as_the_wrong_number) {
+    reset();
+    gTagKind = TAG_RADIX;
+    expect_refused(SCPI_StorageSDGetData(&gCtx), SCPI_ERROR_DATA_TYPE_ERROR);
+}
+
+TEST(a_third_parameter_is_refused_before_anything_is_armed) {
+    reset();
+    gExtraParam = true;
+    expect_refused(get_with_tag("5"), SCPI_ERROR_PARAMETER_NOT_ALLOWED);
 }
 
 TEST(an_unlexable_tag_is_refused_not_downgraded_to_untagged) {
@@ -335,6 +364,8 @@ int main(void) {
     RUN(malformed_tags_are_refused_at_the_command_boundary);
     RUN(out_of_range_tag_is_refused_not_saturated);
     RUN(a_non_numeric_tag_is_a_type_error);
+    RUN(a_radix_tag_is_refused_not_echoed_as_the_wrong_number);
+    RUN(a_third_parameter_is_refused_before_anything_is_armed);
     RUN(an_unlexable_tag_is_refused_not_downgraded_to_untagged);
     RUN(tagged_get_is_refused_while_streaming_with_no_sd_activity);
     RUN(tagged_get_zero_is_refused_while_streaming_too);

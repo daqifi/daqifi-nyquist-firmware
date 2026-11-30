@@ -124,7 +124,7 @@ def main(argv):
             os.remove(out_exe)
     with open(HDR, "r", encoding="utf-8", newline="") as fh:
         text = fh.read()
-    # The header is LF today; a CRLF checkout must not defeat the "\n" patterns.
+    # .gitattributes checks *.h out as CRLF; the "\n" patterns need LF.
     norm = text.replace("\r\n", "\n")
     with tempfile.TemporaryDirectory(prefix="t1265_") as wd:
         base_hdr = os.path.join(wd, "sd_get_frame.h")
