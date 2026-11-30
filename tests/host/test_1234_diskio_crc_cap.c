@@ -7,7 +7,10 @@
  * This compiles the REAL diskio.c against stubs/diskio_1234/ and records every
  * SYS_FS_MEDIA_MANAGER_SectorWrite request, so it fails on the uncapped code
  * (one request of 128 sectors with CRC on) and pins that CRC off (PROTect 0,
- * one CMD25) is NOT capped.
+ * one CMD25) is NOT capped. Between CRC-on requests disk_write sleeps a tick:
+ * the SD task outranks both WiFi tasks and polls the driver without
+ * blocking, so without it they never run in the gaps. The fakes log requests
+ * and sleeps in one sequence so the test can check where each sleep falls.
  */
 #include <stdio.h>
 #include <string.h>
@@ -38,6 +41,12 @@ static uint32_t g_track_sectors;
 static bool     g_track_ok;
 static bool     g_track_aligned;
 static uint8_t  g_last_copy[SYS_FS_FAT_ALIGNED_BUFFER_LEN];
+/* 'W' per SectorWrite, 'D' per vTaskDelay, in call order */
+static char     g_seq[2 * MAX_REQ + 1];
+static unsigned g_nseq;
+static unsigned g_delay_ticks_bad;  /* delays of anything but 1 tick */
+
+static void seq_add(char c) { if (g_nseq < sizeof g_seq - 1U) { g_seq[g_nseq++] = c; g_seq[g_nseq] = 0; } }
 
 void diskEventHandler(SYS_FS_MEDIA_BLOCK_EVENT event,
                       SYS_FS_MEDIA_BLOCK_COMMAND_HANDLE commandHandle,
@@ -49,6 +58,17 @@ static void reset(bool crcOn, bool kva0)
     g_nreq = 0; g_fail_at = -1; g_crc_on = crcOn; g_crc_queries = 0;
     g_crc_object = 99; g_track_calls = 0; g_track_sectors = 0;
     g_track_ok = false; g_track_aligned = false; g_stub_is_kva0 = kva0;
+    memset(g_seq, 0, sizeof g_seq); g_nseq = 0; g_delay_ticks_bad = 0;
+}
+
+/* "WDWD...W": n requests with one sleep between each pair */
+static bool seq_interleaved(unsigned n)
+{
+    if (g_nseq != 2U * n - 1U) { return false; }
+    for (unsigned i = 0; i < g_nseq; i++) {
+        if (g_seq[i] != ((i % 2U) ? 'D' : 'W')) { return false; }
+    }
+    return true;
 }
 
 SYS_FS_MEDIA_BLOCK_COMMAND_HANDLE SYS_FS_MEDIA_MANAGER_SectorWrite(uint16_t diskNo,
@@ -64,6 +84,7 @@ SYS_FS_MEDIA_BLOCK_COMMAND_HANDLE SYS_FS_MEDIA_MANAGER_SectorWrite(uint16_t disk
         memcpy(g_last_copy, buffer, noSectors * SYS_FS_FAT_MAX_SS);
     }
     g_nreq++;
+    seq_add('W');
     return (SYS_FS_MEDIA_BLOCK_COMMAND_HANDLE)g_nreq;
 }
 
@@ -86,6 +107,7 @@ SYS_FS_MEDIA_BLOCK_COMMAND_HANDLE SYS_FS_MEDIA_MANAGER_SectorRead(uint16_t diskN
 void SYS_FS_MEDIA_MANAGER_RegisterTransferHandler(const void *eventHandler) { (void)eventHandler; }
 SYS_FS_MEDIA_GEOMETRY *SYS_FS_MEDIA_MANAGER_GetMediaGeometry(uint16_t diskNum) { (void)diskNum; return NULL; }
 TickType_t xTaskGetTickCount(void) { return 0; }
+void vTaskDelay(TickType_t ticks) { if (ticks != 1U) { g_delay_ticks_bad++; } seq_add('D'); }
 
 void sd_card_manager_TrackWrite(uint32_t sectors, bool ok, uint32_t ms, bool alignedCopy)
 {
@@ -136,6 +158,21 @@ TEST(crc_on_128_sectors_go_out_as_32_requests_of_4)
     ASSERT_EQ(g_crc_object, (uintptr_t)0);      /* DRV_SDSPI_INDEX_0 */
 }
 
+TEST(crc_on_sleeps_one_tick_between_requests_never_after_the_last)
+{
+    reset(true, false); fill();
+    ASSERT_EQ(disk_write(0, g_buf, 1000, SECTORS), RES_OK);
+    ASSERT_TRUE(seq_interleaved(32U));
+    ASSERT_EQ(g_delay_ticks_bad, 0U);
+}
+
+TEST(crc_off_never_sleeps)
+{
+    reset(false, false); fill();
+    ASSERT_EQ(disk_write(0, g_buf, 1000, SECTORS), RES_OK);
+    ASSERT_TRUE(seq_interleaved(1U));
+}
+
 TEST(crc_off_is_one_request_unchanged)
 {
     reset(false, false); fill();
@@ -162,6 +199,7 @@ TEST(crc_on_single_sector_is_one_request)
     ASSERT_EQ(g_nreq, 1U);
     ASSERT_EQ(g_req[0].n, 1U);
     ASSERT_EQ(g_req[0].lba, 42U);
+    ASSERT_TRUE(seq_interleaved(1U));
 }
 
 TEST(crc_on_exactly_the_cap_is_one_request)
@@ -178,6 +216,7 @@ TEST(crc_on_failed_request_ends_the_write)
     g_fail_at = 2;                         /* the third request fails */
     ASSERT_EQ(disk_write(0, g_buf, 1000, SECTORS), RES_ERROR);
     ASSERT_EQ(g_nreq, 3U);                 /* nothing submitted after it */
+    ASSERT_TRUE(seq_interleaved(3U));      /* no sleep after the failure */
     ASSERT_TRUE(requests_tile(1000, g_buf, 12));
     ASSERT_EQ(g_track_calls, 1U);          /* metrics once per disk_write */
     ASSERT_EQ(g_track_sectors, SECTORS);
@@ -218,6 +257,8 @@ int main(void)
 {
     printf("test_1234_diskio_crc_cap\n");
     RUN(crc_on_128_sectors_go_out_as_32_requests_of_4);
+    RUN(crc_on_sleeps_one_tick_between_requests_never_after_the_last);
+    RUN(crc_off_never_sleeps);
     RUN(crc_off_is_one_request_unchanged);
     RUN(crc_on_remainder_is_its_own_short_request);
     RUN(crc_on_single_sector_is_one_request);

@@ -353,6 +353,16 @@ DRESULT disk_write
             remaining -= nSectors;
             src       += nSectors * SYS_FS_FAT_MAX_SS;
             lba       += nSectors;
+
+            /* The SD task outranks WifiTask and the WINC task, and
+             * disk_checkCommandStatus polls without blocking, so the next
+             * request would take the bus again before either could run. A
+             * tick's sleep lets them in. Only CRC-on writes get here with
+             * sectors left: with CRC off one request carries them all. */
+            if (remaining > 0U)
+            {
+                vTaskDelay(1);
+            }
         }
     }
 
