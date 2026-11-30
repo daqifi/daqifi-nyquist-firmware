@@ -802,10 +802,52 @@ static void lDRV_SDSPI_WriteResyncSubmitRefused(DRV_SDSPI_OBJ* dObj)
  * write timer arms there), ends when the card answers non-busy or the timer
  * expires. Single SD instance, SD task only. */
 static TickType_t lSdBusyStart = 0;
+static TickType_t lSdBusyFirst = 0;   /* first busy byte of this busy period */
 
 static void lDRV_SDSPI_NoteBusyEnd(void)
 {
     DRV_SPI_HoldAddBusyMs((uint32_t)(xTaskGetTickCount() - lSdBusyStart) * portTICK_PERIOD_MS);
+}
+
+/* #1234: may this busy wait give the shared bus up? Only once the card has been
+ * busy for DRV_SDSPI_BUSY_RELEASE_AFTER_MS (ordinary block busy is shorter and
+ * stays as it was), only when the request's own lock is the only one held (no
+ * nested phase such as a resync), and only with no transfer of this client
+ * still queued in DRV_SPI (the test the CS hold uses), so nothing of ours can
+ * run on the bus while it is released. Called after a completed busy poll. */
+static bool lDRV_SDSPI_BusyMayRelease(DRV_SDSPI_OBJ* const dObj)
+{
+    const uint32_t busyMs = (uint32_t)(xTaskGetTickCount() - lSdBusyFirst) * portTICK_PERIOD_MS;
+    return (dObj->timerFlag == true) &&
+           (busyMs >= DRV_SDSPI_BUSY_RELEASE_AFTER_MS) &&
+           (dObj->csLockDepth == 1U) &&
+           !DRV_SPI_ClientHasPending(dObj->spiDrvHandle);
+}
+
+/* #1234: release the shared bus in the middle of a write busy wait. The SD
+ * Physical Layer Simplified Specification v9.10, 7.2.4: "While the card is
+ * busy, resetting the CS signal will not terminate the programming process.
+ * The card will release the DataOut line (tri-state) and continue with
+ * programming. If the card is reselected before the programming is finished,
+ * the DataOut line will be forced back to low". DRV_SDSPI_SPIExclusiveAccess
+ * raises CS, clocks the #1262 release byte with CS high (the card keeps
+ * driving DataOut until it sees a clock) and drops the lock. The request keeps
+ * the card: sdState stays CARD_COMMAND, so no other request can start, and the
+ * write timer keeps running, so DRV_SDSPI_WRITE_TIMEOUT_IN_MS still bounds the
+ * whole busy period. resume is the busy poll to go back to. */
+static void lDRV_SDSPI_BusyRelease(DRV_SDSPI_OBJ* const dObj,
+                                   DRV_SDSPI_BUFFER_IO_TASK_STATES resume)
+{
+    lDRV_SDSPI_NoteBusyEnd();
+    dObj->busyResumeState = resume;
+    dObj->busyReleases++;
+    (void) DRV_SDSPI_SPIExclusiveAccess(dObj, false);
+    dObj->taskBufferIOState = DRV_SDSPI_TASK_WR_BUSY_RELEASED;
+}
+
+uint32_t DRV_SDSPI_BusyReleaseCount(void)
+{
+    return gDrvSDSPIObj[0].busyReleases;
 }
 
 static void lDRV_SDSPI_WriteResyncBusyRead(DRV_SDSPI_OBJ* dObj)
@@ -3135,6 +3177,7 @@ static void lDRV_SDSPI_BufferIOTasks
                     }
                     dObj->timerFlag = true;
                     lSdBusyStart = xTaskGetTickCount();   /* #1234 measure */
+                    lSdBusyFirst = lSdBusyStart;
                 }
 
                 if (dObj->timerExpired == true)
@@ -3144,6 +3187,10 @@ static void lDRV_SDSPI_BufferIOTasks
                     /* Abort the write operation as the card has failed to complete the operation
                        in time. */
                     lDRV_SDSPI_IoAbort(dObj, DRV_SDSPI_ABORT_BUSY);
+                }
+                else if (lDRV_SDSPI_BusyMayRelease(dObj))
+                {
+                    lDRV_SDSPI_BusyRelease(dObj, DRV_SDSPI_TASK_WR_CHK_BSY);   /* #1234 */
                 }
                 else
                 {
@@ -3269,6 +3316,7 @@ static void lDRV_SDSPI_BufferIOTasks
                     }
                     dObj->timerFlag = true;
                     lSdBusyStart = xTaskGetTickCount();   /* #1234 measure */
+                    lSdBusyFirst = lSdBusyStart;
                 }
 
                 if (dObj->timerExpired == true)
@@ -3278,6 +3326,10 @@ static void lDRV_SDSPI_BufferIOTasks
                     /* Abort the write operation as the card has failed to complete the operation
                        in time. */
                     lDRV_SDSPI_IoAbort(dObj, DRV_SDSPI_ABORT_BUSY);
+                }
+                else if (lDRV_SDSPI_BusyMayRelease(dObj))
+                {
+                    lDRV_SDSPI_BusyRelease(dObj, DRV_SDSPI_TASK_WR_STP_TRAN_CHK_BSY);   /* #1234 */
                 }
                 else
                 {
@@ -3297,6 +3349,37 @@ static void lDRV_SDSPI_BufferIOTasks
                 dObj->writeInDoubt = DRV_SDSPI_WRITE_IN_DOUBT_NONE;
                 dObj->taskBufferIOState = DRV_SDSPI_TASK_PROCESS_NEXT;
             }
+            break;
+
+        case DRV_SDSPI_TASK_WR_BUSY_RELEASED:
+            /* #1234: the card is still programming with the bus released
+             * (lDRV_SDSPI_BusyRelease). BLOCK here, do not spin: a write is
+             * driven to completion by diskio's disk_checkCommandStatus, which
+             * calls this function in a loop with no yield, and the SD task
+             * (priority 5) outranks WifiTask (2) and the WINC task (1). A
+             * released bus is no use to them unless they get the CPU too.
+             * Then take the bus back and poll busy again: reselected, a card
+             * still programming drives DataOut low (7.2.4). This state never
+             * aborts: an abort (write timer, transfer error) comes only from
+             * the busy poll, which runs with the lock held again, so the
+             * #1217 resync and re-send always start owning the bus. */
+            vTaskDelay(pdMS_TO_TICKS(DRV_SDSPI_BUSY_REPOLL_MS));
+            if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == false)
+            {
+                break;
+            }
+            /* The CS hold as DRV_SDSPI_TASK_PROCESS_QUEUE applies it. */
+            if (DRV_SPI_ClientHasPending(dObj->spiDrvHandle))
+            {
+                dObj->csHoldSkips++;
+            }
+            else
+            {
+                DRV_SPI_ChipSelectHold(dObj->spiDrvHandle, true);
+                dObj->csHeld = true;
+            }
+            lSdBusyStart = xTaskGetTickCount();   /* #1234 measure: busy credited per hold */
+            dObj->taskBufferIOState = dObj->busyResumeState;
             break;
 
         case DRV_SDSPI_TASK_READ_WRITE_ABORT:

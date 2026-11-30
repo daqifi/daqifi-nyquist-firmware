@@ -104,6 +104,11 @@
  * (2026-07-04). This is an abort ceiling, not a wait: healthy cards are
  * unaffected. */
 #define DRV_SDSPI_WRITE_TIMEOUT_IN_MS             (500)
+/* #1234: release the shared bus during a write busy wait once it has lasted
+ * DRV_SDSPI_BUSY_RELEASE_AFTER_MS, and re-poll the card every
+ * DRV_SDSPI_BUSY_REPOLL_MS while released (DRV_SDSPI_TASK_WR_BUSY_RELEASED). */
+#define DRV_SDSPI_BUSY_RELEASE_AFTER_MS           (2U)
+#define DRV_SDSPI_BUSY_REPOLL_MS                  (5U)
 
 /* #567: hard timeout for the SPI bus-completion (DMA) waits. A single block
  * or command-byte DRV_SPI transfer completes in well under 1 ms; the only way
@@ -623,7 +628,12 @@ typedef enum
     DRV_SDSPI_TASK_PROCESS_NEXT,
 
     /* Something went wrong on read/write */
-    DRV_SDSPI_TASK_READ_WRITE_ABORT
+    DRV_SDSPI_TASK_READ_WRITE_ABORT,
+
+    /* #1234: a write's busy wait with the shared bus released (CS high, lock
+     * dropped). Appended so the values logged for the states above keep their
+     * meaning. */
+    DRV_SDSPI_TASK_WR_BUSY_RELEASED
 
 } DRV_SDSPI_BUFFER_IO_TASK_STATES;
 
@@ -1582,6 +1592,12 @@ typedef struct
     volatile bool                                   csHeld;   /* read by the SPI event handler (ISR) */
     uint32_t                                        csTrailTimeouts;
     uint32_t                                        csHoldSkips;
+
+    /* #1234: bus release during a write's busy wait (DRV_SDSPI_TASK_WR_BUSY_RELEASED).
+     * busyResumeState is the busy poll to go back to (WR_CHK_BSY or
+     * WR_STP_TRAN_CHK_BSY); busyReleases counts releases since boot. */
+    DRV_SDSPI_BUFFER_IO_TASK_STATES                 busyResumeState;
+    uint32_t                                        busyReleases;
 
     uint32_t                                        pollingIntervalMs;
 

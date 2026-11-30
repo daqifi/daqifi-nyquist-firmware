@@ -10801,10 +10801,11 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  *   ,SdLongHoldsMs= 15 + 16 x "start/dur/busy" (32) + 15 ';'       542
  *   ,SdLockHeldForMs= 27  ,NowMs= 17                                44
  *   ,SdHoldTotalMs= 25  ,SdBusyTotalMs= 25                          50
+ *   ,SdBusyReleases= 26                                             26
  *   NUL                                                              1
- * = 1220. Recompute this if a field is added. The reply is built below
+ * = 1246. Recompute this if a field is added. The reply is built below
  * SPIBUS_STATS_SNAP_OFFSET and the two snapshots above it. */
-#define SPIBUS_STATS_MAX_LEN      1220U
+#define SPIBUS_STATS_MAX_LEN      1246U
 #define SPIBUS_STATS_SNAP_OFFSET  1280U
 #define SPIBUS_STATS_EXH_SLOT     \
     ((sizeof(WDRV_WINC_SPI_EXHAUST_STATS) + 7U) & ~(size_t)7U)
@@ -10819,6 +10820,7 @@ static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
     extern void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
                                           uint32_t *lockFail, uint32_t *queueFull);
     extern uint32_t nm_spi_rsp_state_errors(void);   /* nmspi.h; #1262 */
+    extern uint32_t DRV_SDSPI_BusyReleaseCount(void); /* drv_sdspi.c; #1234 */
     uint32_t st, ex, lk, qf;
     DRV_SPI_GetRejectCounters(&st, &ex, &lk, &qf);
 
@@ -10909,9 +10911,10 @@ static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
     }
     if (len < cap) {
         n = snprintf(out + len, cap - len, ",SdLockHeldForMs=%lu,NowMs=%lu,"
-                     "SdHoldTotalMs=%lu,SdBusyTotalMs=%lu",
+                     "SdHoldTotalMs=%lu,SdBusyTotalMs=%lu,SdBusyReleases=%lu",
                      (unsigned long)lt->heldForMs, (unsigned long)nowMs,
-                     (unsigned long)lt->holdTotalMs, (unsigned long)lt->busyTotalMs);
+                     (unsigned long)lt->holdTotalMs, (unsigned long)lt->busyTotalMs,
+                     (unsigned long)DRV_SDSPI_BusyReleaseCount());
         len = (n < 0) ? cap : len + (size_t)n;
     }
     if (len >= cap) {
