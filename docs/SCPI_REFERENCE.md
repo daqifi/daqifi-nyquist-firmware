@@ -23,6 +23,45 @@ The streaming start/stop/query commands consolidated into the `SYST:STR:*` names
 
 New code, docs, and the wiki should use the canonical forms. Existing client libraries (`daqifi-python-core`, `daqifi-core` (.NET), `daqifi-java-api`, etc.) continue to work without changes; migrate them on their own schedule. The legacy aliases will not be removed without a separate, scheduled deprecation cycle (months out, with explicit comm to client maintainers).
 
+#### Mid-stream command gate (#1353)
+
+While a session is live (`IsEnabled`, `Running`, or START's own pre-arm
+window), every command is refused with **`-221 Settings conflict`** unless its
+table row is tagged:
+
+| tag | rows | behaviour |
+|---|---|---|
+| `SCPI_TAG_STREAM_OK` | queries that touch no bus, heap or SD path; the two stop spellings; the output writes (DIO `DIRection`/`STATe`, PWM, `SOURce:VOLTage:LEVel`, `CONFigure:DAC:UPDATE`); `STATS:CLEar` | always runs |
+| `SCPI_TAG_SESSION` | `SYSTem:STReam:START`, `SYSTem:StartStreamData`, `SYSTem:STReam:THRoughput`, `SYSTem:STReam:WIFI:FINd?` | runs; `Streaming_BeginSessionStart` decides (a restart is allowed) |
+| (none) | everything else, `SYSTem:REboot` and the rename/save setters included | refused mid-stream; when idle, runs and is counted in flight |
+
+- **Where:** `SCPI_DispatchEnter` / `SCPI_DispatchExit` (`SCPIInterface.c`),
+  called from libscpi's `processCommand` (a vendored patch, see
+  `BUILD_AND_TOOLCHAIN.md`). The tag is read from `context->param_list.cmd`,
+  so the table is the only list.
+- **Atomicity:** the test (no session live) and the in-flight increment are one
+  critical section (`Streaming_TryEnterGatedCommand`). `Streaming_BeginSessionStart`
+  refuses `BUSY` while the in-flight count is non-zero, so a START on the other
+  transport cannot arm a session around a running setter. The per-command
+  claims (`Streaming_BeginConfigChange` and friends) stay; the gate is the
+  uniform front door, not a substitute for them.
+- **Visibility:** the refusal goes on the issuing transport's error queue
+  (`SYSTem:ERRor?`), the first one per session is logged
+  (`SYSTem:LOG?`), and all are counted in `SYST:STR:STATS?`'s
+  `MidStreamRefusals`. `SCPI_RejectCfgClaim` answers `-221` too (it was
+  `-200`).
+- **Quiet in-band errors:** while a transport carries the stream (USB for
+  `USB`/`UsbAndSd`, TCP for `WiFi`), its `.error` callback does not write the
+  `**ERROR` line into the data stream; the queue, ESR and `SYSTem:ERRor?` are
+  unchanged, and idle behaviour is unchanged.
+- **Pinned by** `tools/lint/scpi_stream_gate.py` (CI: `scpi-stream-gate.yml`):
+  the tag sets in both directions, that no non-stop `STREAM_OK` callback
+  reaches `pvPortMalloc`, `uxTaskGetSystemState`, `WDRV_*`, `m2m_*`,
+  `BQ24297_*` or `sd_card_manager_*` (a few struct-read accessors exempt and
+  re-verified each run), the hook's placement in `processCommand`, and the
+  quiet-error predicates. `tools/lint/scpi_wiki_sync.py` compares the wiki's
+  "Allowed while streaming" table with the tags.
+
 #### `SYSTem:MEMory:*` claim-path gate
 
 `tools/lint/scpi_claim_path.py` (CI: `.github/workflows/scpi-claim-path.yml`)
