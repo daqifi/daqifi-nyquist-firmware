@@ -474,6 +474,9 @@ on:
       # keep one copy, whichever PR merges second (see the #1001/#1017 note
       # above for the precedent).
       - 'firmware/src/libraries/scpi/**'
+      # fw#1265 round 4: $(MICRORL1265_BIN) compiles the real microrl.c and
+      # reads the console registration in UsbCdc.c / wifi_tcp_server.c.
+      - 'firmware/src/libraries/microrl/**'
       - 'firmware/src/services/sd_card_services/sd_card_manager.c'
       - 'firmware/src/services/sd_card_services/sd_card_manager.h'
       # #1142: test_1141_hex_record_upper_panel_error.c's Makefile target
@@ -644,6 +647,9 @@ on:
       - 'firmware/src/Util/CoherentPool.c'
       - 'firmware/src/Util/StreamingBufferPool.h'
       - 'firmware/src/libraries/scpi/**'
+      # fw#1265 round 4: $(MICRORL1265_BIN) compiles the real microrl.c and
+      # reads the console registration in UsbCdc.c / wifi_tcp_server.c.
+      - 'firmware/src/libraries/microrl/**'
       - 'firmware/src/services/sd_card_services/sd_card_manager.c'
       - 'firmware/src/services/sd_card_services/sd_card_manager.h'
       # #1142: see the matching entry under pull_request above.

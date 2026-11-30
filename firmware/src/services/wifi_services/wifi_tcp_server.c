@@ -373,6 +373,20 @@ static int microrl_commandComplete(microrl_t* context, size_t commandLen, const 
     return -1;
 }
 
+/**
+ * fw#1265 round 4: the command line is over -- microrl has run the line's
+ * execute callback and written the next prompt. TCP prints the prompt too
+ * (echoOn is 0, and the prompt gate is `echoOn > -1`, microrl.c
+ * terminal_print_line), so this is the same release point as USB's. Releases
+ * a TAGGED SD:GET that armed as pending on this line.
+ */
+static void microrl_lineDone(microrl_t* context) {
+    wifi_tcp_server_clientContext_t* client = microrl_GetClient(context);
+    if (client != NULL) {
+        SCPI_StorageSDGetLineEnd(&client->scpiContext);
+    }
+}
+
 static int CircularBufferToTcpWrite(uint8_t* buf, uint32_t len) {
     // Validate context pointer to prevent null dereference
     if (gpServerData == NULL) {
@@ -429,6 +443,7 @@ void wifi_tcp_server_Initialize(wifi_tcp_server_context_t *pServerData) {
         // Passing -1 would disable echo, a wire change for every TCP host (#1268).
         microrl_set_echo(&gpServerData->client.console, 0);
         microrl_set_execute_callback(&gpServerData->client.console, microrl_commandComplete);
+        microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);
         gpServerData->client.scpiContext = CreateSCPIContext(&scpi_interface,
                                                              &gpServerData->client,
                                                              &gTcpScpiStorage);

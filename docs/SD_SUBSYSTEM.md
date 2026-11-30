@@ -175,6 +175,123 @@ failed:
   queue tells them apart. A tool that reports "0 bytes, no error" without
   having read `SYST:ERR?` has not established that the file was empty.
 
+### Tagged SD:GET: a start and an end the host can find (#1265)
+
+`SYST:STOR:SD:GET "<file>",<tag>` answers with explicit framing instead of
+leaving the host to guess where the file begins and ends. **Without a tag the
+command behaves exactly as above**, byte for byte; a host opts in by passing one.
+
+```
+SYST:STOR:SD:GET "f.csv",20451
+#SDGET 20451\r\n#6177582<177582 bytes>__END_OF_FILE__ OK 177582\r\n
+```
+
+- **The tag** is chosen by the host: a plain decimal `0`..`4294967295` (`0` is a
+  real tag; an optional leading `+` is accepted). Anything else is refused at the
+  command boundary and nothing is armed: `-104` for a token that is not a plain
+  decimal (a string, a number with a suffix such as `5V` or `7abc`, or a
+  `#H`/`#B`/`#Q` form), `-224` for a negative tag, leading zeros or an exponent
+  or fraction (`1e9`, `1.5`), `-222` above 4294967295, `-108` for a third
+  parameter, and `-151` for a parameter list libscpi cannot tokenize as a whole
+  (`"f.csv",5,` or `"f.csv",`, a trailing comma): libscpi hands the handler such a
+  list as an EMPTY one, which would otherwise read as "no filename, no tag" and
+  arm an untagged GET of the configured default file. The `-151` also applies to
+  a malformed UNTAGGED line (it used to read the default file); a well-formed
+  line and a bare `SYST:STOR:SD:GET` are unchanged. The token's text is parsed by
+  `sd_get_tag_parse`, because libscpi's integer conversion saturates and reports
+  success.
+- **The header** is `#SDGET <tag>` CRLF. Everything the host receives before it
+  (echo, prompt, another connection's leftovers) is skipped unread. Use a fresh
+  tag for each request so a reply cannot be mistaken for an earlier one's.
+- **The transfer starts when the command LINE has ended, not when the GET is
+  parsed.** A tagged GET arms as *pending*: the handler claims the SD manager,
+  fills the operands and records the request, but writes no `mode`, so the SD
+  task has nothing to start. The issuing transport finishes the line first (the
+  line's other replies, then the `DAQIFI> ` prompt microrl prints after the
+  line's execute callback returns) and only then starts the transfer:
+  `microrl.c` `new_line_handler` runs execute, `microrl_clear` (the prompt), then
+  the new `line_done` callback, which `UsbCdc.c` and `wifi_tcp_server.c` point at
+  `SCPI_StorageSDGetLineEnd`. So `*IDN?;:SYST:STOR:SD:GET "f.bin",7` answers
+  `*IDN?`, prints the prompt, and then sends `#SDGET 7`; the line's own output
+  never lands inside the block. Both transports print the prompt (TCP's `echoOn`
+  is 0 and the gate is `echoOn > -1`), so both release at the same point. An
+  untagged GET is armed inside the handler exactly as before and has no pending
+  state.
+- **The pending request always resolves, exactly once, whatever the rest of the
+  line did.** A later command that failed does not matter: the transfer starts.
+  If it can no longer start the claim is released, nothing is armed and an SCPI
+  error is recorded: `-221` when a stream was started meanwhile (on this line
+  or by the other transport; the refusal the handler gives), `-200` when the
+  requesting transport is gone (a TCP connection that changed or closed, USB no
+  longer configured) or when the SD task refused the arm. No header is
+  emitted in those cases, because the SD task never saw the request; the
+  `FAILED <reason>` vocabulary belongs to a transfer the SD task started.
+  Another SD command sent while the request is pending (a second GET on the
+  same line, or from the other transport) meets the held claim and is refused
+  as busy, `-200`.
+- **The block** is an IEEE 488.2 definite-length block `#<d><n>`: `<d>` is the
+  number of digits of `<n>`, `<n>` the file size measured when the file was
+  opened. The host reads exactly `<n>` bytes without looking at them. A file of
+  1,000,000,000 bytes or more cannot be framed and ends `FAILED size 0`.
+- **The end line** is written by the SD task right after the block, on every exit
+  path, from one function (`sd_get_finish`, `sd_get_frame.h`). It keeps the bare
+  `__END_OF_FILE__` token as its prefix.
+
+  | End line | Meaning |
+  |---|---|
+  | `__END_OF_FILE__ OK <n>` | exactly `<n>` real file bytes were sent |
+  | `__END_OF_FILE__ FAILED read <k>` | a read error or a short read; `<k>` real bytes were sent |
+  | `__END_OF_FILE__ FAILED size <k>` | the file's size changed between open and the end (or it cannot be framed, `<k>` = 0) |
+  | `__END_OF_FILE__ FAILED abort <k>` | `SYST:STOR:SD:ABORt`; `<k>` real bytes were sent |
+  | `__END_OF_FILE__ FAILED open` | the file could not be opened (the `-256`/`-257`/`-250` deferred error is latched as above) |
+  | `__END_OF_FILE__ FAILED buffer` | no usable read buffer |
+
+- **Padding keeps the framing exact; the end line makes it identifiable.** When
+  fewer than `<n>` real bytes were sent, the block is zero-padded up to `<n>` so
+  the host's blind read still lands on the end line, and the end line says
+  `FAILED`. Padded bytes never yield `OK`. There is deliberately no wall-clock
+  budget on the padding: a budget cannot tell a stopped reader from a slow one,
+  and a slow reader cut off mid-block would read the end line as file data.
+- **A failure before any data** (open, buffer, unframeable size) is one message:
+  `#SDGET <tag>` CRLF, the empty block `#10`, then `FAILED <reason>`. A host that
+  skips to its own header reads a header, zero block bytes and a verdict.
+- **`SYST:STOR:SD:ABORt` does not stop a tagged transfer early.** It ends the
+  reads, then the block is padded to `<n>` and the end line says `FAILED abort
+  <k>`; the host must still read the remaining `<n>-<k>` bytes. Sending ABORt on
+  the same transport also breaks the quiet contract below.
+- **If the transport stops accepting bytes** (the host stopped reading, or the
+  connection is gone) the transfer ends with **no end line**: one written into a
+  block known to be short would be read as file data. The shim gives up after
+  about 10 s without progress and the SD task goes idle.
+
+**The contract: the host must stay quiet from sending a tagged GET until it has
+read the end line.** The firmware holds no output and queues no verdict, so
+anything sent in the meantime behaves as it does for an untagged GET and may land
+inside the block. A host should also treat a tagged GET that sends no header
+within its own timeout as failed: exits before the READ state (a card that will
+not mount, a power-down) do not write an end line, as for an untagged GET.
+
+**A tagged GET is refused while a USB stream is running** (`-221 Settings
+conflict`, no SD activity: nothing is claimed, opened or written; over a WiFi
+stream and while an SD-logging stream holds the SD write mode the existing
+`-200` refusals come first, tagged or not): a running
+stream writes to the same transport unprompted and would land inside the block.
+A stream started between the GET and the end of its own command line is caught
+at the end of the line (the same `-221`, nothing armed, no header); a stream
+started after the transfer began is not, and stopping streaming before the GET
+remains the host's part of the contract. An **untagged** GET
+during a stream is unchanged: it is refused over a WiFi stream
+(`SD_RefuseIfSuspended`, `-200`) and while an SD-logging stream holds the SD
+write mode (`sd_card_manager_IsBusy`, `-200`), and otherwise runs and shares the
+transport with the stream.
+
+Tests: `tests/host/test_1265_sd_get_frame.c` (the real header and the pending
+record), `tests/host/check_1265_sd_get_handler.py` (the real handler and
+`SCPI_StorageSDGetLineEnd` text against stand-ins, every resolve path),
+`tests/host/check_1265_sd_get_parse.py` (the same text behind the real libscpi
+parser, with compound lines) and `tests/host/check_1265_microrl.py` (the real
+`microrl.c` order and the registration in each transport), all with mutants.
+
 **CSV Headers:** ⚠️ **every split file carries its own header, including
 continuations.** The bullet here used to say "Split files: Data rows only (no
 headers) - simplifies merging". That is wrong and has been for some time —

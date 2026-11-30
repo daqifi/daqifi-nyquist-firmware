@@ -8,6 +8,7 @@
 #include "Util/CoherentPool.h"
 #include "Util/StreamingBufferPool.h"
 #include "sd_card_manager.h"
+#include "sd_get_frame.h"   /* fw#1265: tagged SD:GET framing + transfer loop */
 #include "services/UsbCdc/UsbCdc.h"
 #include "Util/CRC32.h"   /* #306 */
 #include "services/streaming.h"  // Streaming_GetSdFileHeader / Streaming_ReportSdDiscard
@@ -626,6 +627,127 @@ static const char eofMarker[] = "__END_OF_FILE__";
  * by the marker. */
 static const char transferErrorMarker[] = "__TRANSFER_ERROR__";
 
+/* ===== fw#1265: the TAGGED SD:GET, glue between the state machine and
+ * sd_get_frame.h ========================================================
+ *
+ * An UNTAGGED GET never reaches any of this: every entry below is behind
+ * `opGetTagValid`, and the untagged statements in OPEN_FILE and
+ * READ_FROM_FILE are unchanged (the diff against main differs from them only
+ * in indentation). The wire format, the padding rule and the end line live in
+ * sd_get_frame.h, which tests/host compiles directly.
+ *
+ * The file size is measured when the file is opened and framed from then on:
+ * the claim (#829) stops another SD command touching the file in between, and
+ * the end of the transfer re-reads the size to notice a change anyway. */
+static int32_t gSdGetDeclared = -1;
+
+typedef struct {
+    TickType_t lastYield;
+} sd_get_ctx_t;
+
+static size_t sd_get_op_emit(void *ctx, const uint8_t *p, size_t n) {
+    (void) ctx;
+    return sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
+                                       (uint8_t *) p, n);
+}
+
+static int32_t sd_get_op_file_size(void *ctx) {
+    (void) ctx;
+    if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
+        return -1;
+    }
+    return (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle);
+}
+
+static int32_t sd_get_op_read(void *ctx, uint8_t *buf, size_t max) {
+    (void) ctx;
+    if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
+        LOG_E("[SD] Transfer ABORTED: file handle invalid");
+        return -1;
+    }
+    const size_t r = SYS_FS_FileRead(gSDCardData.fileHandle, buf, max);
+    if (r == (size_t) -1) {
+        LOG_E("[SD] Transfer ERROR: tagged GET read failed");
+        return -1;
+    }
+    return (int32_t) r;
+}
+
+/* Consumes the request, as the untagged loop does. */
+static bool sd_get_op_abort(void *ctx) {
+    (void) ctx;
+    if (gTransferAbortRequested) {
+        gTransferAbortRequested = false;
+        LOG_E("[SD] Transfer ABORTED (tagged GET)");
+        return true;
+    }
+    return false;
+}
+
+/* The untagged loop's once-a-second yield, so a long download still lets lower
+ * priority tasks run. */
+static void sd_get_op_yield(void *ctx) {
+    sd_get_ctx_t *c = (sd_get_ctx_t *) ctx;
+    if ((xTaskGetTickCount() - c->lastYield) >= pdMS_TO_TICKS(1000)) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+        c->lastYield = xTaskGetTickCount();
+    }
+}
+
+static void sd_get_ops_fill(sd_get_ops_t *o, sd_get_ctx_t *c) {
+    c->lastYield = xTaskGetTickCount();
+    o->ctx = c;
+    o->emit = sd_get_op_emit;
+    o->file_size = sd_get_op_file_size;
+    o->read = sd_get_op_read;
+    o->abort_requested = sd_get_op_abort;
+    o->yield = sd_get_op_yield;
+}
+
+/* A failure BEFORE any data (the file would not open, ...): header, empty
+ * block and end line in one message. */
+static void sd_get_end_before_data(sd_get_end_t why) {
+    sd_get_ctx_t c;
+    sd_get_ops_t o;
+    sd_get_ops_fill(&o, &c);
+    (void) sd_get_finish(&o, gpSDCardSettings->opGetTag, false, 0u, 0u, why);
+}
+
+/* READ_FROM_FILE for a tagged GET: the transfer, the end line, and the same
+ * teardown the untagged normal exit performs (close, priority, mutex, mode,
+ * state), in the same order, minus its sd_wait_usb_drain() (the USB ring is
+ * FIFO, so the end line cannot overtake the data). */
+static void sd_get_read_tagged(TaskHandle_t task, UBaseType_t prio,
+                               size_t maxRead) {
+    sd_get_ctx_t c;
+    sd_get_ops_t o;
+    sd_get_ops_fill(&o, &c);
+
+    if (maxRead == 0U) {
+        LOG_E("[SD] Buffer too small for read (%u < %u) - aborting GET",
+              (unsigned)gSdSharedBufferSize, (unsigned)SD_READ_ALIGNMENT_SIZE);
+    }
+    gTransferAbortRequested = false;
+    (void) sd_get_run(&o, gpSDCardSettings->opGetTag, gSdGetDeclared,
+                      gSdSharedBuffer, maxRead);
+    /* A transport that gave up requested an abort; it is consumed here. */
+    gTransferAbortRequested = false;
+
+    if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
+        if (SYS_FS_FileClose(gSDCardData.fileHandle) == SYS_FS_RES_FAILURE) {
+            LOG_E("[SD] Failed to close file after read complete, error=%d",
+                  SYS_FS_Error());
+        }
+        gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+    }
+    vTaskPrioritySet(task, prio);
+    if (gSDOpMutex) {
+        xSemaphoreGive(gSDOpMutex);
+    }
+    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
+}
+
 /* #914: per-transport, one-deep latch for a failure the SD TASK detects AFTER
  * the SCPI handler that armed the operation has already returned SCPI_RES_OK
  * (e.g. a GET whose file will not open). The SD task owns no scpi_t and must
@@ -748,8 +870,8 @@ static int32_t SdAsyncErrorForFsError(SYS_FS_ERROR fsErr) {
     }
 }
 
-void __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
-
+size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
+    return 0u;
 }
 
 static int SDCardWrite() {
@@ -3439,6 +3561,13 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_COMPUTE_CRC;
                 } else {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_READ_FROM_FILE;
+                    /* fw#1265: a tagged GET frames the size measured here. */
+                    if (gpSDCardSettings->opGetTagValid) {
+                        gSdGetDeclared =
+                                (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID)
+                                ? (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle)
+                                : -1;
+                    }
                 }
 
                 if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
@@ -3584,8 +3713,15 @@ void sd_card_manager_ProcessState() {
                         sd_card_manager_LatchAsyncError(
                                 SdAsyncErrorForFsError(openFsError),
                                 replyTarget, replyGeneration);
-                        sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
-                                (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
+                        if (gpSDCardSettings->opGetTagValid) {
+                            /* fw#1265: a tagged GET answers `#SDGET <tag>`,
+                             * an empty block and `FAILED open`, from the one
+                             * end-line function. */
+                            sd_get_end_before_data(SD_GET_END_OPEN);
+                        } else {
+                            sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
+                                    (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
+                        }
                     }
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
@@ -4187,6 +4323,14 @@ void sd_card_manager_ProcessState() {
             size_t maxRead = gSdSharedBufferSize;
             if (maxRead > SD_READ_MAX_CHUNK_SIZE) maxRead = SD_READ_MAX_CHUNK_SIZE;
             maxRead = (maxRead / SD_READ_ALIGNMENT_SIZE) * SD_READ_ALIGNMENT_SIZE;
+
+            /* fw#1265: a TAGGED GET runs its own transfer (sd_get_frame.h) and
+             * the same teardown, and never reaches the untagged code below. */
+            if (gpSDCardSettings->opGetTagValid) {
+                sd_get_read_tagged(currentTask, originalPriority, maxRead);
+                break;
+            }
+
             if (maxRead == 0U) {
                 /* #703: terminal, host-safe bail. This path previously skipped
                  * the mode=NONE reset (SD subsystem latched busy — every later

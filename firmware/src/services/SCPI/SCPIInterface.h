@@ -115,6 +115,16 @@ extern "C" {
     void SCPI_DrainDeferredSdError(scpi_t *context);
 
     /**
+     * @brief fw#1265 round 4: a transport's command line is over (its execute
+     *        callback returned and the next prompt is written). Starts a TAGGED
+     *        SD:GET that armed as pending on THIS context, or resolves it with
+     *        an SCPI error if it can no longer start. No-op when nothing is
+     *        pending for this context -- every untagged line.
+     * @param context The transport's own SCPI context.
+     */
+    void SCPI_StorageSDGetLineEnd(scpi_t *context);
+
+    /**
      * @brief #1279: re-partition to the idle layout if a stream that SD did
      *        not consume left the SD circular / DMA write buffer small.
      *        Takes the streaming config-change claim; call from SCPI task

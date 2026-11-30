@@ -882,6 +882,79 @@ def _format_problems(text):
     return problems, retraction
 
 
+# ---- the deferred GET arm (fw#1265 round 4) -------------------------------
+# A TAGGED SD:GET claims the manager in SCPI_StorageSDGetData, fills the operands,
+# and records a PENDING request instead of arming; the transport's end-of-line step
+# (SCPI_StorageSDGetLineEnd) takes that record and arms. So the arm is NOT in the
+# function that holds the claim -- which is the one thing property 1 below reads
+# per function. The claim IS taken before the arm; it is held across the command
+# line. This function checks that claim the way the property means it, across the
+# pair: the arm takes the pending record first, with its verdict consumed, and
+# the record is only ever set by the handler AFTER the suspension refusal and the
+# claim. Nothing else is exempted: LineEnd is still examined for arming exactly
+# once, and the handler is still examined as an ordinary arm site (it keeps the
+# untagged arm).
+DEFERRED_ARM_FN = "SCPI_StorageSDGetLineEnd"
+DEFERRED_SET_FN = "SCPI_StorageSDGetData"
+DEFERRED_TAKE = "sd_get_pending_take"
+DEFERRED_SET = "sd_get_pending_set"
+
+
+def _deferred_arm_problems(text, body, arms):
+    """-> problems for the deferred arm site `DEFERRED_ARM_FN` (`arms` are its
+    arm offsets inside `body`)."""
+    probs = []
+    if len(arms) != 1:
+        probs.append(
+            "%s() arms %d times; expected exactly one. Both helpers release the "
+            "claim on BOTH of their paths, so a second arm in one function runs "
+            "with no claim held." % (DEFERRED_ARM_FN, len(arms)))
+    takes = _call_positions(body, DEFERRED_TAKE)
+    if len(takes) != 1:
+        probs.append(
+            "%s() calls %s() %d times; expected exactly one. The pending record "
+            "is what carries the handler's claim to this arm, so an arm that does "
+            "not take it first has no claim to hand over (#829)."
+            % (DEFERRED_ARM_FN, DEFERRED_TAKE, len(takes)))
+    else:
+        if any(a < takes[0] for a in arms):
+            probs.append(
+                "%s() arms before it takes the pending record with %s()."
+                % (DEFERRED_ARM_FN, DEFERRED_TAKE))
+        kind, _v, _p = _arm_verdict(body, takes[0], DEFERRED_TAKE,
+                                    _if_statements(body))
+        if kind not in ("inline", "captured"):
+            probs.append(
+                "%s() does not CONSUME %s()'s verdict (%s): a request that was "
+                "not pending for this transport would be armed anyway."
+                % (DEFERRED_ARM_FN, DEFERRED_TAKE, kind))
+    hbody = function_body(text, DEFERRED_SET_FN)
+    if hbody is None:
+        probs.append("%s() not found, so who sets the pending record could not "
+                     "be checked." % DEFERRED_SET_FN)
+        return probs
+    sets = _call_positions(hbody, DEFERRED_SET)
+    claims = _call_positions(hbody, CLAIM_TAKER)
+    guards = _call_positions(hbody, SUSPEND_GUARD)
+    if len(sets) != 1:
+        probs.append(
+            "%s() calls %s() %d times; expected exactly one. %s() arms a record "
+            "nobody set, or one set twice."
+            % (DEFERRED_SET_FN, DEFERRED_SET, len(sets), DEFERRED_ARM_FN))
+    else:
+        if len(claims) != 1 or claims[0] > sets[0]:
+            probs.append(
+                "%s() sets the pending record without calling %s() exactly once "
+                "BEFORE it: the arm in %s() would hand over a claim nobody took."
+                % (DEFERRED_SET_FN, CLAIM_TAKER, DEFERRED_ARM_FN))
+        if not guards or min(guards) > sets[0]:
+            probs.append(
+                "%s() sets the pending record without consulting %s() before "
+                "it, so %s() could arm against a suspended SD task (#589)."
+                % (DEFERRED_SET_FN, SUSPEND_GUARD, DEFERRED_ARM_FN))
+    return probs
+
+
 def _census_problems(text, spans):
     """Property 3, plus property 1 (the claim precedes the arm) for the
     six `SCPIStorageSD.c` sites -- `_stream_arm_problems` asserts property 1
@@ -1129,6 +1202,11 @@ def _census_problems(text, spans):
         base = next(s for n, s, _e in spans if n == fn)
         takers = _call_positions(body, CLAIM_TAKER)
         arms = [pos - base for f, pos, _ in sites if f == fn]
+        if fn == DEFERRED_ARM_FN:
+            # fw#1265 round 4: claimed in the handler, armed here -- see
+            # _deferred_arm_problems for what is checked instead.
+            problems.extend(_deferred_arm_problems(text, body, arms))
+            continue
         if len(arms) != 1:
             # ONE arm per function, counted -- not a claim about which branch
             # either arm is in. Both helpers RELEASE the claim on both of
@@ -1934,10 +2012,101 @@ def _ck(name, got, want):
         print("  self-test FAIL: %s: got %r want %r" % (name, got, want))
 
 
+# fw#1265 round 4: the deferred GET arm -- a handler that claims and records a
+# pending request, and the end-of-line step that takes it and arms.
+_DEFERRED = '''
+scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
+    sd_card_manager_settings_t* pCfg = BoardRunTimeConfig_Get(BOARDRUNTIME_SD);
+    bool haveTag = true;
+    if (SD_RefuseIfSuspended(context, "GET")) {
+        return SCPI_RES_ERR;
+    }
+    if (!SD_ClaimOrRefuse(context, "GET")) {
+        return SCPI_RES_ERR;
+    }
+    if (haveTag) {
+        sd_get_pending_set(&gSdGetPending, context, false, 0u);
+        return SCPI_RES_OK;
+    }
+    pCfg->mode = SD_CARD_MANAGER_MODE_READ;
+    if (!SD_ArmOrRefuse(context, "GET", pCfg)) {
+        return SCPI_RES_ERR;
+    }
+    return SCPI_RES_OK;
+}
+
+void SCPI_StorageSDGetLineEnd(scpi_t * context) {
+    bool overTcp = false;
+    uint32_t generation = 0u;
+    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {
+        return;
+    }
+    sd_card_manager_settings_t* pCfg = BoardRunTimeConfig_Get(BOARDRUNTIME_SD);
+    pCfg->mode = SD_CARD_MANAGER_MODE_READ;
+    if (!SD_ArmOrRefuse(context, "GET", pCfg)) {
+        return;
+    }
+}
+'''
+
+
 def self_test():
     global KNOWN_PLAIN_ARM_SITES
     saved, KNOWN_PLAIN_ARM_SITES = KNOWN_PLAIN_ARM_SITES, 1
     try:
+        # ---- fw#1265 round 4: the deferred GET arm ------------------------
+        _D = _GOOD + _DEFERRED
+        _ck("a compliant deferred arm is clean", check(_D)[0], [])
+        _ck("the deferred arm is examined as a site too", check(_D)[1], 4)
+        # the deferred arm with NO claim, no guard and no take of its own is
+        # only valid because of the pairing; each half of it is load-bearing
+        _noset = _D.replace(
+            "        sd_get_pending_set(&gSdGetPending, context, false, 0u);\n", "", 1)
+        _ck("a deferred arm nobody sets a record for is refused",
+            any("expected exactly one" in x and "sd_get_pending_set" in x
+                for x in check(_noset)[0]), True)
+        _notake = _D.replace(
+            "    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {\n"
+            "        return;\n    }\n", "", 1)
+        _ck("a deferred arm that never takes the record is refused",
+            any("sd_get_pending_take" in x and "expected exactly one" in x
+                for x in check(_notake)[0]), True)
+        _bare = _D.replace(
+            "    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {\n"
+            "        return;\n    }\n",
+            "    sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation);\n", 1)
+        _ck("a deferred arm that discards the take's verdict is refused",
+            any("does not CONSUME" in x for x in check(_bare)[0]), True)
+        _setfirst = _D.replace(
+            "    if (!SD_ClaimOrRefuse(context, \"GET\")) {\n        return SCPI_RES_ERR;\n    }\n", "", 1)
+        _ck("a pending record set with no claim before it is refused",
+            any("without calling SD_ClaimOrRefuse() exactly once" in x
+                for x in check(_setfirst)[0]), True)
+        _noguard = _D.replace(
+            "    if (SD_RefuseIfSuspended(context, \"GET\")) {\n        return SCPI_RES_ERR;\n    }\n", "", 1)
+        _ck("a pending record set with no suspension refusal is refused",
+            any("without consulting SD_RefuseIfSuspended" in x
+                for x in check(_noguard)[0]), True)
+        _armfirst = _D.replace(
+            "    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {\n"
+            "        return;\n    }\n", "", 1).replace(
+            "    pCfg->mode = SD_CARD_MANAGER_MODE_READ;\n    if (!SD_ArmOrRefuse(context, \"GET\", pCfg)) {\n        return;\n    }\n}\n",
+            "    pCfg->mode = SD_CARD_MANAGER_MODE_READ;\n    if (!SD_ArmOrRefuse(context, \"GET\", pCfg)) {\n        return;\n    }\n"
+            "    sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation);\n}\n", 1)
+        _ck("a deferred arm that takes the record only AFTER arming is refused",
+            any("arms before it takes" in x for x in check(_armfirst)[0]), True)
+        _twoarms = _D.replace(
+            "    if (!SD_ArmOrRefuse(context, \"GET\", pCfg)) {\n        return;\n    }\n}\n",
+            "    if (!SD_ArmOrRefuse(context, \"GET\", pCfg)) {\n        return;\n    }\n"
+            "    if (!SD_ArmOrRefuse(context, \"GET\", pCfg)) {\n        return;\n    }\n}\n", 1)
+        _ck("a deferred arm that arms twice is refused",
+            any("arms 2 times" in x for x in check(_twoarms)[0]), True)
+        # the exemption names ONE function: the same body under another name is
+        # an ordinary arm site again and needs its own claim
+        _renamed = _D.replace("void SCPI_StorageSDGetLineEnd(", "void SCPI_StorageSDOther(", 1)
+        _ck("the same arm under another name is not exempt",
+            any("SCPI_StorageSDOther() calls SD_ClaimOrRefuse() 0 times" in x
+                for x in check(_renamed)[0]), True)
         probs, n = check(_GOOD)
         _ck("a compliant file is clean", probs, [])
         _ck("both arm sites are examined", n, 2)

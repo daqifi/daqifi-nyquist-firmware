@@ -1372,6 +1372,19 @@ static int microrl_commandComplete(microrl_t* context, size_t commandLen, const 
     return -1;
 }
 
+/**
+ * fw#1265 round 4: the command line is over -- microrl has run the line's
+ * execute callback and written the next prompt (microrl.c new_line_handler).
+ * Releases a TAGGED SD:GET that armed as pending on this line, so its
+ * `#SDGET` header cannot land before the prompt, inside the declared block.
+ * Runs on the USB task, the task that wrote the prompt, so the prompt is
+ * already in the write ring ahead of anything the SD task queues.
+ */
+static void microrl_lineDone(microrl_t* context) {
+    UNUSED(context);
+    SCPI_StorageSDGetLineEnd(&gRunTimeUsbSttings.scpiContext);
+}
+
 UsbCdcData_t* UsbCdc_GetSettings() {
     return &gRunTimeUsbSttings;
 }
@@ -1406,6 +1419,9 @@ void UsbCdc_Initialize() {
     microrl_set_execute_callback(
             &gRunTimeUsbSttings.console,
             microrl_commandComplete);
+    microrl_set_line_done_callback(
+            &gRunTimeUsbSttings.console,
+            microrl_lineDone);
     gRunTimeUsbSttings.scpiContext = CreateSCPIContext(&scpi_interface,
                                                        &gRunTimeUsbSttings,
                                                        &gUsbScpiStorage);
