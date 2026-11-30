@@ -459,11 +459,19 @@ _LITERAL = r'"[^"\\\n]*"'
 _IDENT_RE = r"[A-Za-z_]\w*"
 _PAT_F = r"\.pattern\s*=\s*(?P<pat>%s)" % _LITERAL
 _CB_F = r"\.callback\s*=\s*(?P<cb>%s)" % _IDENT_RE
+# #1353: an optional THIRD designator, `.tag`, read by the mid-stream command
+# gate (SCPIInterface.h, SCPI_TAG_*). It must come LAST, at most once, and its
+# value must be one or more SCPI_TAG_* names joined by `|` -- never a number or
+# another macro, so "an extra field is REFUSED" still holds for anything else
+# (`.tag = 1` included). The rule stays positive: a tag spelling this does not
+# name fails the gate by item, exactly like an unknown field.
+_TAG_F = r"\.tag\s*=\s*(?P<tag>SCPI_TAG_[A-Z_]+(?:\s*\|\s*SCPI_TAG_[A-Z_]+)*)"
 _ITEM_ROW = re.compile(
-    r"\A\s*(?:%s\s*,\s*%s|%s\s*,\s*%s)\s*,?\s*\Z"
+    r"\A\s*(?:%s\s*,\s*%s|%s\s*,\s*%s)(?:\s*,\s*%s)?\s*,?\s*\Z"
     % (_PAT_F, _CB_F,
        _CB_F.replace("?P<cb>", "?P<cb2>"),
-       _PAT_F.replace("?P<pat>", "?P<pat2>")))
+       _PAT_F.replace("?P<pat>", "?P<pat2>"),
+       _TAG_F))
 _NULL_PAT_F = r"\.pattern\s*=\s*NULL"
 _ITEM_TERM = re.compile(
     r"\A\s*(?:%s\s*,\s*%s|%s\s*,\s*%s)\s*,?\s*\Z"
@@ -3004,6 +3012,29 @@ _R7_ROWS = [
      None, [("SYST:A}", "CbA"), ("SYST:B", "CbB")]),
     ("a `{0}` terminator is accepted",
      _R7_OPEN + _R7_LIVE + '    {0}\n};\n', None, [("SYST:A", "CbA")]),
+    # #1353: the mid-stream gate's `.tag` field.
+    ("a trailing `.tag = SCPI_TAG_<NAME>` is accepted (#1353)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:B", .callback = CbB, .tag = SCPI_TAG_STREAM_OK,},\n'
+     + _R7_END, None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("a `.tag` of two names joined by `|` is accepted (#1353)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.callback = CbB, .pattern = "SYST:B", '
+     '.tag = SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION},\n'
+     + _R7_END, None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("a repeated `.tag` is REFUSED (#1353)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:B", .callback = CbB, .tag = SCPI_TAG_SESSION, '
+     '.tag = SCPI_TAG_STREAM_OK},\n' + _R7_END,
+     ".tag = SCPI_TAG_SESSION, .tag", None),
+    ("a `.tag` ahead of the pattern is REFUSED (#1353)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.tag = SCPI_TAG_SESSION, .pattern = "SYST:B", .callback = CbB},\n'
+     + _R7_END, ".tag = SCPI_TAG_SESSION, .pattern", None),
+    ("a `.tag` that is not a SCPI_TAG_ name is REFUSED (#1353)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:B", .callback = CbB, .tag = OTHER_FLAG},\n'
+     + _R7_END, ".tag = OTHER_FLAG", None),
 ]
 
 
