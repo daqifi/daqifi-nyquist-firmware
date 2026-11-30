@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Pin the #1353 mid-stream command gate to its declared shape.
+
+#1353 refuses every SCPI command not tagged in the command table while a
+streaming session is live (SCPI_DispatchEnter, SCPIInterface.c), through one
+hook the vendored libscpi parser calls around every callback. The gate is a
+small amount of code over a large table, so it can be weakened by editing the
+TABLE, which looks like routine maintenance. This checker holds what the
+operator ruled and the design recorded (#1353, "outputs allowed, quiet
+errors"):
+
+  1. TAGS. A row tagged SCPI_TAG_STREAM_OK is a query, or one of a DECLARED
+     set of non-queries (the two stop spellings, the output-write class, and
+     STATS:CLEar). A row tagged SCPI_TAG_SESSION is exactly the start family.
+     Both sets are compared in BOTH directions, so adding a non-query to the
+     allowlist, or dropping a stop spelling from it, fails here by name.
+     No other SCPI_TAG_* name exists, and no row carries both.
+  2. REACH. No STREAM_OK row other than a stop reaches a call the design
+     rules out mid-stream: pvPortMalloc, uxTaskGetSystemState, WDRV_*,
+     m2m_* (except m2m_wifi_get_state, a struct read), BQ24297_* (I2C) or
+     sd_card_manager_* (SPI4, shared with the WINC). Walked over #1277's call
+     graph (scpi_nonquery_write.Graph), stopping at libscpi -- whose only way
+     back into our code is the transport write that every reply takes.
+  3. HOOK. processCommand calls SCPI_DispatchEnter before cmd->callback, the
+     callback is not reachable on the refusing branch, and SCPI_DispatchExit
+     follows the callback. The hooks' prototypes in parser.c match their
+     definitions in SCPIInterface.c (parser.c declares them itself, and C does
+     not check a declaration against a definition in another file).
+  4. QUIET ERRORS. SCPI_USB_Error and SCPI_TCP_Error consult their transport's
+     carries-the-stream predicate, and UsbCdc.c's local prototype of that
+     predicate matches streaming.h's declaration.
+
+NOT claimed: that a STREAM_OK query is cheap, only that it reaches none of the
+named calls; that the gate refuses at runtime (the regression test in
+daqifi-python-test-suite does that, on hardware); or anything about a call the
+graph cannot resolve (a member call is followed through every assignment the
+graph found, as #1277 does).
+
+Run from the repository root:
+    python3 tools/lint/scpi_stream_gate.py --self-test
+    python3 tools/lint/scpi_stream_gate.py
+"""
+
+import argparse
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import scpi_nonquery_write as nqw              # noqa: E402
+from cdef import AmbiguousDefinition           # noqa: E402
+
+TAG_STREAM_OK = "SCPI_TAG_STREAM_OK"
+TAG_SESSION = "SCPI_TAG_SESSION"
+KNOWN_TAGS = frozenset((TAG_STREAM_OK, TAG_SESSION))
+
+# The non-query rows allowed mid-stream, as the table spells them. A query
+# needs no entry here -- it is allowed by being one -- but every NON-query on
+# this list is a decision, and adding one is meant to fail until this list
+# (and the wiki's "allowed while streaming" column) says so.
+STOP_PATTERNS = frozenset((
+    "SYSTem:STReam:STOP",
+    "SYSTem:StopStreamData",
+))
+OUTPUT_WRITE_PATTERNS = frozenset((
+    "DIO:PORt:DIRection",
+    "DIO:PORt:STATe",
+    "PWM:CHannel:ENable",
+    "PWM:CHannel:FREQuency",
+    "PWM:CHannel:DUTY",
+    "SOURce:VOLTage:LEVel",
+    "CONFigure:DAC:UPDATE",
+))
+OTHER_NONQUERY_PATTERNS = frozenset((
+    "SYSTem:STReam:STATS:CLEar",
+))
+STREAM_OK_NONQUERY = STOP_PATTERNS | OUTPUT_WRITE_PATTERNS | \
+    OTHER_NONQUERY_PATTERNS
+
+# The start family: passes the gate and is not counted as in flight, because
+# a running session's own START is a restart (Streaming_BeginSessionStart
+# decides it), not a command racing one.
+SESSION_PATTERNS = frozenset((
+    "SYSTem:STReam:START",
+    "SYSTem:StartStreamData",
+    "SYSTem:STReam:THRoughput",
+    "SYSTem:STReam:WIFI:FINd?",
+))
+
+# A floor, so a table that lost its tags (a bad merge, a regex no longer
+# matching) is red rather than "every tagged row is fine".
+MIN_STREAM_OK_QUERIES = 20
+
+FORBIDDEN = re.compile(
+    r"\A(?:pvPortMalloc|uxTaskGetSystemState|WDRV_\w+|m2m_\w+|BQ24297_\w+"
+    r"|sd_card_manager_\w+)\Z")
+# Accessors whose NAME is in a forbidden class but whose body was read and is
+# a state read: no call at all beyond a critical section or a memset. Each is
+# re-verified on every run (check_exempt): an exempt accessor that grows any
+# other call fails, so an exemption cannot outlive the reading it rests on.
+# Paths are relative to firmware/src. m2m_wifi_get_state is the design's own
+# exemption (`return gu8WifiState;`).
+EXEMPT = {
+    "m2m_wifi_get_state":
+        "config/default/driver/winc/drv/driver/m2m_wifi.c",
+    "WDRV_WINC_Status": "config/default/driver/winc/wdrv_winc.c",
+    "WDRV_WINC_OperatingModeGet": "config/default/driver/winc/wdrv_winc.c",
+    "sd_card_manager_IsIdle":
+        "services/sd_card_services/sd_card_manager.c",
+    "sd_card_manager_StartupDiskFull":
+        "services/sd_card_services/sd_card_manager.c",
+    "sd_card_manager_StartupDirFull":
+        "services/sd_card_services/sd_card_manager.c",
+    "sd_card_manager_GetWriteMetricsSnapshot":
+        "services/sd_card_services/sd_card_manager.c",
+    "sd_card_manager_ResetWriteMetrics":
+        "services/sd_card_services/sd_card_manager.c",
+}
+EXEMPT_BODY_CALLS = frozenset(("taskENTER_CRITICAL", "taskEXIT_CRITICAL",
+                               "memset", "sizeof"))
+
+SCPI_C = "firmware/src/services/SCPI/SCPIInterface.c"
+PARSER_C = "firmware/src/libraries/scpi/libscpi/src/parser.c"
+USBCDC_C = "firmware/src/services/UsbCdc/UsbCdc.c"
+WIFI_TCP_C = "firmware/src/services/wifi_services/wifi_tcp_server.c"
+STREAMING_H = "firmware/src/services/streaming.h"
+
+_TAG_NAME = re.compile(r"SCPI_TAG_[A-Z_]+")
+
+
+def _strip_comments(text):
+    """Comments blanked to spaces (offsets kept), strings left intact."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"' or c == "'":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(re.sub(r"[^\n]", " ", text[i:j]))
+            i = j
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _block(text, open_brace):
+    """Index just past the `}` matching text[open_brace] == '{'."""
+    depth = 0
+    for k in range(open_brace, len(text)):
+        if text[k] == "{":
+            depth += 1
+        elif text[k] == "}":
+            depth -= 1
+            if depth == 0:
+                return k + 1
+    return -1
+
+
+def function_body(text, name):
+    """(start, end) of `name`'s definition body in comment-stripped text, or
+    None. Refuses (returns None) on a second definition."""
+    hits = [m for m in re.finditer(
+        r"\b%s\s*\([^;{)]*\)\s*\{" % re.escape(name), text)]
+    if len(hits) != 1:
+        return None
+    start = hits[0].end() - 1
+    end = _block(text, start)
+    return None if end < 0 else (start, end)
+
+
+# ---------------------------------------------------------------------------
+# 1. tags
+# ---------------------------------------------------------------------------
+def table_rows(scpi_src):
+    """([(pattern, callback, frozenset(tags))], problems)."""
+    live = nqw.joined_text(scpi_src)
+    rows, problems = [], []
+    opens = list(nqw._TABLE_OPEN.finditer(live))
+    if not opens:
+        return [], ["no scpi_command_t array found in %s" % SCPI_C]
+    for m in opens:
+        items, bad = nqw._array_items(live, m.end())
+        problems.extend(bad)
+        for inner in items:
+            row = nqw._ITEM_ROW.match(inner)
+            if not row:
+                continue        # terminator, or refused by #1277's own gate
+            pat = (row.group("pat") or row.group("pat2"))[1:-1]
+            cb = row.group("cb") or row.group("cb2")
+            tags = frozenset(_TAG_NAME.findall(row.group("tag") or ""))
+            rows.append((pat, cb, tags))
+    if not rows:
+        problems.append("the command table parsed to ZERO rows -- this "
+                        "checker would examine nothing")
+    return rows, problems
+
+
+def check_tags(rows):
+    problems = []
+    stream_ok, session, queries = set(), set(), 0
+    for pat, cb, tags in rows:
+        unknown = tags - KNOWN_TAGS
+        if unknown:
+            problems.append("%s: unknown tag(s) %s -- the gate knows only %s"
+                            % (pat, ", ".join(sorted(unknown)),
+                               ", ".join(sorted(KNOWN_TAGS))))
+        if TAG_STREAM_OK in tags and TAG_SESSION in tags:
+            problems.append("%s: tagged both STREAM_OK and SESSION" % pat)
+        if TAG_SESSION in tags:
+            session.add(pat)
+        if TAG_STREAM_OK in tags:
+            if pat.endswith("?"):
+                queries += 1
+            else:
+                stream_ok.add(pat)
+    for pat in sorted(stream_ok - STREAM_OK_NONQUERY):
+        problems.append(
+            "%s: a NON-query tagged SCPI_TAG_STREAM_OK that is not a stop, an "
+            "output write or STATS:CLEar. Allowing a setter mid-stream is a "
+            "decision (#1353): add it to this checker's declared set and the "
+            "wiki's 'allowed while streaming' column, or remove the tag" % pat)
+    for pat in sorted(STREAM_OK_NONQUERY - stream_ok):
+        why = ("a stop spelling -- stopping must always work"
+               if pat in STOP_PATTERNS else "declared allowed mid-stream")
+        problems.append("%s: declared allowed mid-stream (%s) but not tagged "
+                        "SCPI_TAG_STREAM_OK in the table (or not registered)"
+                        % (pat, why))
+    for pat in sorted(session - SESSION_PATTERNS):
+        problems.append("%s: tagged SCPI_TAG_SESSION but is not the start "
+                        "family -- SESSION bypasses the gate AND the in-flight "
+                        "count" % pat)
+    for pat in sorted(SESSION_PATTERNS - session):
+        problems.append("%s: the start family must be tagged SCPI_TAG_SESSION "
+                        "(untagged it is refused mid-stream, which turns a "
+                        "restart into -221)" % pat)
+    if queries < MIN_STREAM_OK_QUERIES:
+        problems.append("only %d queries are tagged SCPI_TAG_STREAM_OK (floor "
+                        "%d) -- the tags were probably lost, not trimmed"
+                        % (queries, MIN_STREAM_OK_QUERIES))
+    return problems, queries, len(stream_ok), len(session)
+
+
+# ---------------------------------------------------------------------------
+# 2. reach
+# ---------------------------------------------------------------------------
+def build_graph(root):
+    g = nqw.Graph()
+    refusals = []
+    for path in nqw.source_files(root) + nqw.libscpi_files(root):
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            try:
+                g.add_file(rel, fh.read())
+            except AmbiguousDefinition as exc:
+                refusals.append("%s: %s" % (rel, exc))
+    g.build()
+    return g, refusals
+
+
+def forbidden_reach(g, callback):
+    """[(chain, call)] for each forbidden call reachable from `callback`.
+
+    Breadth-first, so the chain reported is a shortest one. libscpi nodes are
+    not entered: libscpi reaches our code only through the transport's write
+    member, which every reply takes and which is the stream's own path.
+    """
+    defs = g.by_name.get(callback, ())
+    if not defs:
+        return None
+    starts = [n for n in defs if not nqw._is_libscpi(n[0])]
+    if not starts:
+        return []           # a libscpi built-in (*IDN?, SYSTem:ERRor?)
+    seen = {n: None for n in starts}
+    queue = list(starts)
+    hits = []
+    while queue:
+        node = queue.pop(0)
+        for name, _, _, _ in nqw._calls(g.bodies.get(node, "")):
+            if FORBIDDEN.match(name) and name not in EXEMPT:
+                chain, k = [], node
+                while k is not None:
+                    chain.append(k[1])
+                    k = seen[k]
+                hits.append((" -> ".join(reversed(chain)), name))
+        for callee in sorted(g.edges(node)):
+            if callee in seen or nqw._is_libscpi(callee[0]):
+                continue
+            seen[callee] = node
+            queue.append(callee)
+    return hits
+
+
+def check_reach(g, rows):
+    """(problems, walked, builtins)."""
+    problems, examined, builtins = [], 0, 0
+    for pat, cb, tags in rows:
+        if TAG_STREAM_OK not in tags or pat in STOP_PATTERNS:
+            continue
+        hits = forbidden_reach(g, cb)
+        if hits is None:
+            problems.append("%s: callback %s has no definition in the scan "
+                            "set, so what it reaches is unknown" % (pat, cb))
+            continue
+        if all(nqw._is_libscpi(n[0]) for n in g.by_name.get(cb, ())):
+            builtins += 1
+        else:
+            examined += 1
+        for chain, call in sorted(set(hits)):
+            problems.append("%s is allowed mid-stream but reaches %s() via %s"
+                            % (pat, call, chain))
+    return problems, examined, builtins
+
+
+def check_exempt(src_root):
+    """Each EXEMPT accessor's body must still make no call beyond
+    EXEMPT_BODY_CALLS."""
+    problems = []
+    for name, rel in sorted(EXEMPT.items()):
+        path = os.path.join(src_root, rel)
+        if not os.path.exists(path):
+            problems.append("exempt accessor %s: %s not found" % (name, rel))
+            continue
+        t = _strip_comments(_read(path))
+        span = function_body(t, name)
+        if span is None:
+            problems.append("exempt accessor %s: no single definition in %s"
+                            % (name, rel))
+            continue
+        body = t[span[0] + 1:span[1] - 1]
+        calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body))
+        calls -= EXEMPT_BODY_CALLS | {"if", "while", "for", "switch",
+                                      "return"}
+        if calls:
+            problems.append("exempt accessor %s (%s) now calls %s -- it was "
+                            "exempted as a pure state read; re-read it and "
+                            "either drop the exemption or the new call"
+                            % (name, rel, ", ".join(sorted(calls))))
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# 3. hook
+# ---------------------------------------------------------------------------
+_PROTO = r"%s\s*\(([^;{)]*)\)\s*;"
+
+
+def _norm(sig):
+    return re.sub(r"\s*\*\s*", " * ", " ".join(sig.split())).strip()
+
+
+def check_hook(parser_src, scpi_src):
+    problems = []
+    p = _strip_comments(parser_src)
+    span = function_body(p, "processCommand")
+    if span is None:
+        return ["processCommand() not found exactly once in %s" % PARSER_C]
+    body = p[span[0]:span[1]]
+    enter = list(re.finditer(r"if\s*\(\s*!\s*SCPI_DispatchEnter\s*\(\s*"
+                             r"context\s*\)\s*\)\s*\{", body))
+    calls = list(re.finditer(r"\bcmd\s*->\s*callback\s*\(", body))
+    exits = list(re.finditer(r"\bSCPI_DispatchExit\s*\(\s*context\s*\)",
+                             body))
+    if len(enter) != 1:
+        problems.append("processCommand() must contain exactly one "
+                        "`if (!SCPI_DispatchEnter(context)) {` (found %d)"
+                        % len(enter))
+    if len(calls) != 1:
+        problems.append("processCommand() must call cmd->callback exactly "
+                        "once (found %d)" % len(calls))
+    if len(exits) != 1:
+        problems.append("processCommand() must call "
+                        "SCPI_DispatchExit(context) exactly once (found %d)"
+                        % len(exits))
+    if not problems:
+        e, c, x = enter[0], calls[0], exits[0]
+        refuse_end = _block(body, e.end() - 1)
+        tail = body[refuse_end:]
+        m = re.match(r"\s*else\s*\{", tail)
+        if c.start() < e.start():
+            problems.append("processCommand() calls cmd->callback BEFORE the "
+                            "gate")
+        elif c.start() < refuse_end:
+            problems.append("processCommand() calls cmd->callback inside the "
+                            "gate's REFUSING branch")
+        elif m is None:
+            problems.append("processCommand(): the gate's refusing branch must "
+                            "be followed directly by the `else` that holds the "
+                            "callback -- otherwise a refused command still "
+                            "runs")
+        else:
+            else_end = _block(body, refuse_end + m.end() - 1)
+            if not (refuse_end < c.start() < else_end):
+                problems.append("processCommand(): cmd->callback is not inside "
+                                "the gate's `else` branch")
+            if not (c.start() < x.start() < else_end):
+                problems.append("processCommand(): SCPI_DispatchExit must "
+                                "follow cmd->callback inside the same `else` "
+                                "branch, or the in-flight count leaks")
+    s = _strip_comments(scpi_src)
+    for name, ret in (("SCPI_DispatchEnter", "scpi_bool_t"),
+                      ("SCPI_DispatchExit", "void")):
+        decl = re.findall(r"\b%s\s+" % ret + _PROTO % name, p)
+        defn = re.findall(r"\b%s\s+%s\s*\(([^;{)]*)\)\s*\{" % (ret, name), s)
+        if len(decl) != 1 or len(defn) != 1:
+            problems.append("%s: expected one `%s %s(...)` prototype in "
+                            "parser.c and one definition in SCPIInterface.c "
+                            "(found %d and %d)" % (name, ret, name, len(decl),
+                                                    len(defn)))
+        elif _norm(decl[0]) != _norm(defn[0]):
+            problems.append("%s: parser.c declares (%s) but SCPIInterface.c "
+                            "defines (%s) -- C will link the mismatch silently"
+                            % (name, _norm(decl[0]), _norm(defn[0])))
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# 4. quiet in-band errors
+# ---------------------------------------------------------------------------
+def check_quiet(usb_src, tcp_src, streaming_h):
+    problems = []
+    for path, src, fn, pred in (
+            (USBCDC_C, usb_src, "SCPI_USB_Error", "Streaming_UsbCarriesSession"),
+            (WIFI_TCP_C, tcp_src, "SCPI_TCP_Error",
+             "Streaming_WifiCarriesSession")):
+        t = _strip_comments(src)
+        span = function_body(t, fn)
+        if span is None:
+            problems.append("%s() not found exactly once in %s" % (fn, path))
+            continue
+        body = t[span[0]:span[1]]
+        g = re.search(r"\bif\s*\(\s*%s\s*\(\s*\)\s*\)" % pred, body)
+        if g is None:
+            problems.append("%s() no longer gates its in-band write on %s() "
+                            "-- a refusal mid-stream would put an **ERROR line "
+                            "into the data stream (#1353)" % (fn, pred))
+            continue
+        w = re.search(r"\b(?:snprintf|\w*[Ww]rite\w*)\s*\(", body)
+        if w is not None and w.start() < g.start():
+            problems.append("%s(): its in-band write (%s) comes BEFORE the %s() "
+                            "check" % (fn, w.group(0).rstrip("("), pred))
+    h = _strip_comments(streaming_h)
+    u = _strip_comments(usb_src)
+    hd = re.findall(r"\bbool\s+" + _PROTO % "Streaming_UsbCarriesSession", h)
+    ud = re.findall(r"\bbool\s+" + _PROTO % "Streaming_UsbCarriesSession", u)
+    if len(hd) != 1 or len(ud) != 1:
+        problems.append("Streaming_UsbCarriesSession: expected one `bool ...` "
+                        "declaration in streaming.h and one local prototype in "
+                        "UsbCdc.c (found %d and %d)" % (len(hd), len(ud)))
+    elif _norm(hd[0]) != _norm(ud[0]):
+        problems.append("Streaming_UsbCarriesSession: UsbCdc.c's local "
+                        "prototype (%s) differs from streaming.h (%s)"
+                        % (_norm(ud[0]), _norm(hd[0])))
+    return problems
+
+
+# ---------------------------------------------------------------------------
+def _read(path):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def run(repo, graph=None):
+    """(problems, summary)."""
+    scpi = _read(os.path.join(repo, SCPI_C))
+    rows, problems = table_rows(scpi)
+    tp, nq, nn, ns = check_tags(rows)
+    problems += tp
+    if graph is None:
+        graph, refusals = build_graph(os.path.join(repo, "firmware/src"))
+        problems += ["graph: %s" % r for r in refusals]
+    rp, examined, builtins = check_reach(graph, rows)
+    problems += rp
+    problems += check_exempt(os.path.join(repo, "firmware/src"))
+    problems += check_hook(_read(os.path.join(repo, PARSER_C)), scpi)
+    problems += check_quiet(_read(os.path.join(repo, USBCDC_C)),
+                            _read(os.path.join(repo, WIFI_TCP_C)),
+                            _read(os.path.join(repo, STREAMING_H)))
+    summary = ("%d STREAM_OK queries + %d declared non-queries, %d SESSION "
+               "rows; %d non-stop STREAM_OK callbacks walked clear of %s (%d "
+               "more are libscpi built-ins); "
+               "processCommand gates before the callback; both transports "
+               "keep refusals out of the stream"
+               % (nq, nn, ns, examined, "pvPortMalloc/uxTaskGetSystemState/"
+                  "WDRV_*/m2m_*/BQ24297_*/sd_card_manager_*", builtins))
+    return problems, summary
+
+
+# ---------------------------------------------------------------------------
+_CHECKS = []
+
+
+def _ck(name, got, want):
+    ok = got == want
+    _CHECKS.append(ok)
+    if not ok:
+        print("  self-test FAIL: %s: got %r want %r" % (name, got, want))
+
+
+def _any(problems, needle):
+    return any(needle in p for p in problems)
+
+
+def self_test(repo):
+    """Each check must be GREEN on the real tree and RED on a mutant of it.
+
+    The mutants are applied to the real files' text in memory, so a check
+    whose pattern drifted from the code it pins fails the green half here
+    instead of passing vacuously in CI.
+    """
+    scpi = _read(os.path.join(repo, SCPI_C))
+    parser = _read(os.path.join(repo, PARSER_C))
+    usb = _read(os.path.join(repo, USBCDC_C))
+    tcp = _read(os.path.join(repo, WIFI_TCP_C))
+    sh = _read(os.path.join(repo, STREAMING_H))
+
+    def tags_of(src):
+        rows, probs = table_rows(src)
+        return probs + check_tags(rows)[0]
+
+    def sub(src, old, new, count=1):
+        assert src.count(old) >= 1, "self-test anchor missing: %r" % old
+        return src.replace(old, new, count)
+
+    _ck("tags: the real table is clean", tags_of(scpi), [])
+
+    # A setter given the tag.
+    m = re.search(r'\{\s*\.pattern\s*=\s*"SYSTem:REboot"\s*,\s*'
+                  r'\.callback\s*=\s*\w+\s*,?\s*\}', scpi)
+    assert m, "self-test anchor missing: SYSTem:REboot row"
+    row = m.group(0)
+    mut = scpi.replace(row, row[:-1].rstrip().rstrip(",")
+                       + ", .tag = SCPI_TAG_STREAM_OK}")
+    _ck("tags: a setter tagged STREAM_OK is refused by name",
+        _any(tags_of(mut), "SYSTem:REboot: a NON-query"), True)
+    mut = scpi.replace(row, row[:-1].rstrip().rstrip(",")
+                       + ", .tag = SCPI_TAG_SESSION}")
+    _ck("tags: a non-start row tagged SESSION is refused",
+        _any(tags_of(mut), "SYSTem:REboot: tagged SCPI_TAG_SESSION"), True)
+    mut = scpi.replace(row, row[:-1].rstrip().rstrip(",")
+                       + ", .tag = SCPI_TAG_ANYTIME}")
+    _ck("tags: an unknown tag name is refused",
+        _any(tags_of(mut), "unknown tag(s) SCPI_TAG_ANYTIME"), True)
+
+    def untag(src, pattern, tag):
+        m = re.search(r'(\{\s*\.pattern\s*=\s*"%s"\s*,\s*\.callback\s*=\s*\w+)'
+                      r'\s*,\s*\.tag\s*=\s*%s' % (re.escape(pattern), tag), src)
+        assert m, "self-test anchor missing: tagged %s" % pattern
+        return src[:m.start()] + m.group(1) + src[m.end():]
+
+    _ck("tags: an untagged stop spelling is refused",
+        _any(tags_of(untag(scpi, "SYSTem:StopStreamData", TAG_STREAM_OK)),
+             "SYSTem:StopStreamData: declared allowed mid-stream (a stop"),
+        True)
+    _ck("tags: an untagged START is refused",
+        _any(tags_of(untag(scpi, "SYSTem:STReam:START", TAG_SESSION)),
+             "SYSTem:STReam:START: the start family must be tagged"), True)
+    both = sub(scpi, '.tag = SCPI_TAG_SESSION',
+               '.tag = SCPI_TAG_SESSION | SCPI_TAG_STREAM_OK')
+    _ck("tags: a row with both tags is refused",
+        _any(tags_of(both), "tagged both STREAM_OK and SESSION"), True)
+    stripped = re.sub(r"\s*,\s*\.tag\s*=\s*SCPI_TAG_STREAM_OK", "", scpi)
+    _ck("tags: a table that lost its tags is refused (floor)",
+        _any(tags_of(stripped), "the tags were probably lost"), True)
+
+    # Hook.
+    _ck("hook: the real parser is clean", check_hook(parser, scpi), [])
+    _ck("hook: the gate removed is refused",
+        _any(check_hook(sub(parser, "if (!SCPI_DispatchEnter(context)) {",
+                            "if (0) {"), scpi),
+             "exactly one `if (!SCPI_DispatchEnter(context)) {`"), True)
+    _ck("hook: Exit removed is refused",
+        _any(check_hook(sub(parser, "SCPI_DispatchExit(context);", ";"),
+                        scpi), "SCPI_DispatchExit(context) exactly once"),
+        True)
+    mism = sub(scpi, "void SCPI_DispatchExit(const scpi_t * context) {",
+               "void SCPI_DispatchExit(scpi_t * context, int x) {")
+    _ck("hook: a prototype/definition mismatch is refused",
+        _any(check_hook(parser, mism), "C will link the mismatch"), True)
+    pb = _strip_comments(parser)
+    e = pb.index("if (!SCPI_DispatchEnter(context)) {")
+    blk = _block(pb, pb.index("{", e))
+    m = re.match(r"\s*else\s*\{", pb[blk:])
+    assert m, "self-test anchor missing: the gate's else"
+    noelse = parser[:blk] + parser[blk:].replace(m.group(0), "\n    {", 1)
+    _ck("hook: a refusing branch that falls through to the callback is "
+        "refused", _any(check_hook(noelse, scpi), "followed directly by the "
+                        "`else`"), True)
+
+    # Quiet errors.
+    _ck("quiet: the real transports are clean", check_quiet(usb, tcp, sh), [])
+    _ck("quiet: USB's predicate check removed is refused",
+        _any(check_quiet(sub(usb, "if (Streaming_UsbCarriesSession())",
+                             "if (0)"), tcp, sh),
+             "SCPI_USB_Error() no longer gates"), True)
+    _ck("quiet: TCP's predicate check removed is refused",
+        _any(check_quiet(usb, sub(tcp, "if (Streaming_WifiCarriesSession())",
+                                  "if (0)"), sh),
+             "SCPI_TCP_Error() no longer gates"), True)
+    _ck("quiet: a drifted local prototype is refused",
+        _any(check_quiet(sub(usb, "bool Streaming_UsbCarriesSession(void);",
+                             "bool Streaming_UsbCarriesSession(int x);"),
+                         tcp, sh), "differs from streaming.h"), True)
+
+    # Reach, on a fixture graph: the walker must find a forbidden call two
+    # hops down, honour the m2m_wifi_get_state exemption, and not enter
+    # libscpi.
+    g = nqw.Graph()
+    g.add_file("services/a.c",
+               "static void leaf(void) { BQ24297_Read_I2C(1); }\n"
+               "static void mid(void) { leaf(); }\n"
+               "void SCPI_BadQ(void) { mid(); }\n"
+               "void SCPI_OkQ(void) { m2m_wifi_get_state(); SCPI_ResultInt32(0); }\n")
+    g.add_file("libraries/scpi/libscpi/src/x.c",
+               "int SCPI_ResultInt32(int v) { pvPortMalloc(4); return v; }\n")
+    g.build()
+    bad = forbidden_reach(g, "SCPI_BadQ")
+    _ck("reach: a forbidden call two hops down is found, with its chain",
+        bad, [("SCPI_BadQ -> mid -> leaf", "BQ24297_Read_I2C")])
+    _ck("reach: the exemption holds and libscpi is not entered",
+        forbidden_reach(g, "SCPI_OkQ"), [])
+    rows = [("SYSTem:BAD?", "SCPI_BadQ", frozenset((TAG_STREAM_OK,))),
+            ("SYSTem:STReam:STOP", "SCPI_BadQ", frozenset((TAG_STREAM_OK,))),
+            ("SYSTem:GONE?", "SCPI_Nowhere", frozenset((TAG_STREAM_OK,)))]
+    rp, _, _ = check_reach(g, rows)
+    _ck("reach: a tagged query reaching a forbidden call is refused",
+        _any(rp, "SYSTem:BAD? is allowed mid-stream but reaches "
+             "BQ24297_Read_I2C()"), True)
+    _ck("reach: a stop is not walked", _any(rp, "SYSTem:STReam:STOP"), False)
+    _ck("reach: an unresolvable callback is refused, not passed",
+        _any(rp, "SCPI_Nowhere has no definition"), True)
+
+    # Exemptions: green on the real tree; an exempt accessor that grows a
+    # call is refused. Mutated in a scratch copy of the one file.
+    import shutil
+    import tempfile
+    src_root = os.path.join(repo, "firmware/src")
+    _ck("exempt: every exempt accessor is still a pure read",
+        check_exempt(src_root), [])
+    rel = EXEMPT["sd_card_manager_IsIdle"]
+    with tempfile.TemporaryDirectory() as td:
+        for r in set(EXEMPT.values()):
+            os.makedirs(os.path.dirname(os.path.join(td, r)), exist_ok=True)
+            shutil.copy(os.path.join(src_root, r), os.path.join(td, r))
+        path = os.path.join(td, rel)
+        text = _read(path)
+        m = re.search(r"bool sd_card_manager_IsIdle\s*\([^)]*\)\s*\{", text)
+        assert m, "self-test anchor missing: sd_card_manager_IsIdle"
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text[:m.end()] + " SYS_FS_FileSync(0);" + text[m.end():])
+        _ck("exempt: an exempt accessor that grows a call is refused",
+            _any(check_exempt(td), "sd_card_manager_IsIdle (%s) now calls "
+                 "SYS_FS_FileSync" % rel), True)
+
+    print("self-test: %d/%d checks passed" % (sum(_CHECKS), len(_CHECKS)))
+    return 0 if all(_CHECKS) else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--repo", default=".", help="repository root")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test(args.repo)
+    problems, summary = run(args.repo)
+    if problems:
+        print("FAIL: #1353 mid-stream command gate")
+        for p in problems:
+            print("  - %s" % p)
+        return 1
+    print("OK: %s" % summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
