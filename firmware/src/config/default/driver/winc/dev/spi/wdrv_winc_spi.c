@@ -92,8 +92,9 @@ static volatile bool gWincSpiRxBusy = false;
  * of it above busy=true or sink a use below busy=false. Single core, so a
  * compiler barrier is sufficient. */
 #define WINC_SPI_BUSY_BARRIER() __asm__ __volatile__("" ::: "memory")
-// Capped fail-path logging — a rejected transfer here cascades into
-// M2M_ERR_BUS_FAIL wedges that used to be completely silent (#WINC-recovery).
+// Capped fail-path logging for the buffer guards — a rejected transfer here
+// cascades into M2M_ERR_BUS_FAIL wedges that used to be completely silent
+// (#WINC-recovery). The add-fail lines are rate-limited instead (#1234).
 static uint8_t gWincSpiFailLogs = 0;
 
 // DRV_SPI_*TransferAdd rejects transfers while the SD card client holds the
@@ -108,6 +109,113 @@ static bool WincSpiAddRetryDelay(uint32_t attempt)
     }
     vTaskDelay(pdMS_TO_TICKS(1));
     return true;
+}
+
+/* #1234: give-up statistics, read by SYSTem:DIAGnostic:SPIBus:STATs?.
+ * Updated only off the first-try path: after a retried add, or after the
+ * budget ran out. Every update is a short critical section, so the counters
+ * stay right even if two tasks ever reached SPISend/SPIReceive at once (today
+ * nmspi.c's s_spiLock serialises them), and a reader's snapshot never tears.
+ * gWincAddExhSeq counts every give-up; it also picks the ring slot. Not
+ * volatile: every access is inside a critical section. */
+static uint32_t gWincAddExhTx = 0;
+static uint32_t gWincAddExhRx = 0;
+static uint32_t gWincAddExhLastMs = 0;
+static uint32_t gWincAddRetryMax = 0;
+static uint32_t gWincAddExhSeq = 0;
+static uint32_t gWincAddExhRing[WDRV_WINC_SPI_EXH_RING_LEN];
+
+/* #1234: the add-fail log line is rate-limited rather than capped per boot,
+ * so a stall late in a run still leaves a line. Logging state is touched only
+ * by the transferring task; a race between two would at worst add or drop one
+ * line, never corrupt the counters above. */
+#define WINC_SPI_ADD_FAIL_LOG_MS    1000U
+static bool       gWincAddFailLogged = false;
+static TickType_t gWincAddFailLogTick = 0;
+static uint32_t   gWincAddFailSkipped = 0;
+
+static void WincSpiNoteRetried(uint32_t retries)
+{
+    taskENTER_CRITICAL();
+    if (retries > gWincAddRetryMax) {
+        gWincAddRetryMax = retries;
+    }
+    taskEXIT_CRITICAL();
+}
+
+static void WincSpiNoteGiveUp(bool isTx, size_t sz)
+{
+    const TickType_t now = xTaskGetTickCount();
+    const uint32_t nowMs = (uint32_t)now * portTICK_PERIOD_MS;
+    uint32_t total;
+
+    taskENTER_CRITICAL();
+    if (isTx) {
+        gWincAddExhTx++;
+    } else {
+        gWincAddExhRx++;
+    }
+    gWincAddExhRing[gWincAddExhSeq % WDRV_WINC_SPI_EXH_RING_LEN] = nowMs;
+    gWincAddExhSeq++;
+    gWincAddExhLastMs = nowMs;
+    total = gWincAddExhSeq;
+    taskEXIT_CRITICAL();
+
+    if (gWincAddFailLogged &&
+            ((now - gWincAddFailLogTick) < pdMS_TO_TICKS(WINC_SPI_ADD_FAIL_LOG_MS))) {
+        gWincAddFailSkipped++;
+        return;
+    }
+    /* log_budget: max=2 */
+    LOG_E("WSPI %s add fail: drvHandle=%08lx sz=%u n=%lu +%lu unlogged",
+          isTx ? "tx" : "rx", (unsigned long)spiDcpt.spiHandle, (unsigned)sz,
+          (unsigned long)total, (unsigned long)gWincAddFailSkipped);
+    gWincAddFailLogged = true;
+    gWincAddFailLogTick = now;
+    gWincAddFailSkipped = 0;
+}
+
+void WDRV_WINC_SPI_GetExhaustStats(WDRV_WINC_SPI_EXHAUST_STATS* const out)
+{
+    uint32_t seq, n, first, i;
+
+    if (out == NULL) {
+        return;
+    }
+    /* A fixed 16-word copy with interrupts masked: well under a microsecond,
+     * and only when SPIBus:STATs? is queried, never on the transfer path. */
+    taskENTER_CRITICAL();
+    out->tx = gWincAddExhTx;
+    out->rx = gWincAddExhRx;
+    out->lastMs = gWincAddExhLastMs;
+    out->retryMax = gWincAddRetryMax;
+    seq = gWincAddExhSeq;
+    n = (seq < WDRV_WINC_SPI_EXH_RING_LEN) ? seq : WDRV_WINC_SPI_EXH_RING_LEN;
+    first = seq - n;                       /* sequence number of the oldest kept */
+    for (i = 0; i < n; i++) {
+        out->ringMs[i] = gWincAddExhRing[(first + i) % WDRV_WINC_SPI_EXH_RING_LEN];
+    }
+    out->ringCount = n;
+    taskEXIT_CRITICAL();
+}
+
+void WDRV_WINC_SPI_ExhaustStatsReset(void)
+{
+    uint32_t i;
+
+    taskENTER_CRITICAL();
+    gWincAddExhTx = 0;
+    gWincAddExhRx = 0;
+    gWincAddExhLastMs = 0;
+    gWincAddRetryMax = 0;
+    gWincAddExhSeq = 0;
+    for (i = 0; i < WDRV_WINC_SPI_EXH_RING_LEN; i++) {
+        gWincAddExhRing[i] = 0;
+    }
+    gWincAddFailLogged = false;
+    gWincAddFailLogTick = 0;
+    gWincAddFailSkipped = 0;
+    taskEXIT_CRITICAL();
 }
 
 void WDRV_WINC_SPI_SetBuffer(uint8_t* buf, uint32_t size) {
@@ -208,12 +316,11 @@ bool WDRV_WINC_SPISend(void* pTransmitData, size_t txSize)
 
     if (DRV_SPI_TRANSFER_HANDLE_INVALID == spiDcpt.transferTxHandle)
     {
-        if (gWincSpiFailLogs < 8) {
-            gWincSpiFailLogs++;
-            LOG_E("WSPI tx add fail: drvHandle=%08lx sz=%u",
-                  (unsigned long)spiDcpt.spiHandle, (unsigned)txSize);
-        }
+        WincSpiNoteGiveUp(true, txSize);
         goto done;
+    }
+    if (attempt > 0U) {
+        WincSpiNoteRetried(attempt);
     }
 
     while (OSAL_RESULT_FALSE == OSAL_SEM_Pend(&spiDcpt.txSyncSem, OSAL_WAIT_FOREVER))
@@ -267,12 +374,11 @@ bool WDRV_WINC_SPIReceive(void* pReceiveData, size_t rxSize)
 
     if (DRV_SPI_TRANSFER_HANDLE_INVALID == spiDcpt.transferRxHandle)
     {
-        if (gWincSpiFailLogs < 8) {
-            gWincSpiFailLogs++;
-            LOG_E("WSPI rx add fail: drvHandle=%08lx sz=%u",
-                  (unsigned long)spiDcpt.spiHandle, (unsigned)rxSize);
-        }
+        WincSpiNoteGiveUp(false, rxSize);
         goto done;
+    }
+    if (attempt > 0U) {
+        WincSpiNoteRetried(attempt);
     }
 
     while (OSAL_RESULT_FALSE == OSAL_SEM_Pend(&spiDcpt.rxSyncSem, OSAL_WAIT_FOREVER))
