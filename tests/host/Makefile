@@ -748,6 +748,16 @@ $(GROW1349_BIN): test_1349_queue_grow_contiguous.c test_framework.h \
 	       rm -f $(GROW1349_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(GROW1349_BIN) test_1349_queue_grow_contiguous.c
 
+# #1353: SYSTem:POWer:STATe passes the mid-stream gate only with the value 0.
+# Compiles the REAL decision (SCPIGateValue.h, included as-is) and drives it
+# with 0, 1, 2 and the spellings that must not slip through.
+STANDBY1353_BIN := run_1353_standby_tests
+STANDBY1353_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
+
+$(STANDBY1353_BIN): test_1353_standby_value.c test_framework.h \
+                    $(STANDBY1353_HDR) $(RECIPES)
+	$(CC) $(CFLAGS) -o $(STANDBY1353_BIN) test_1353_standby_value.c
+
 # #1279: SD operations restore the idle SD buffers a non-SD stream shrank.
 #
 # The REAL sizing (Streaming_ComputeAutoBuffers, streaming.c) and the REAL
@@ -3078,6 +3088,11 @@ $(REPLYBUF_BIN): test_1098_scpi_reply_buffer_pairing.c test_framework.h \
 	        exit 1; }
 	$(CC) $(CFLAGS) -o $(REPLYBUF_BIN) test_1098_scpi_reply_buffer_pairing.c
 
+# #1353: the vendored parser.c calls SCPI_DispatchEnter/Exit around every
+# callback. A harness that links the real parser.c without SCPIInterface.c
+# links this pass-through (pre-#1353 dispatch, not a test of the gate).
+SCPI_DISPATCH_STUB := stubs/scpi_dispatch_passthrough.c
+
 SCPI999_WIRING_GUARD := check_999_createscpicontext_wiring.sh
 SCPI999_ARG_EXTRACTOR := extract_call_args.pl
 SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
@@ -3085,7 +3100,8 @@ SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
 $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(SCPI999_WIRING_GUARD) \
-                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES)
+                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES) \
+                $(SCPI_DISPATCH_STUB)
 	@# extract_call_args.pl decides whether the caller checks below and
 	@# check_999_createscpicontext_wiring.sh's check (c) can fail at all: they
 	@# ask it for a call's own arguments and then require EQUALITY of one whole
@@ -3234,7 +3250,8 @@ $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
 	       exit 1; }
 	@bash check_999_createscpicontext_wiring.sh $(SCPI_INTERFACE_C)
 	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
-	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) -lm
+	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) \
+	    $(SCPI_DISPATCH_STUB) -lm
 
 # Every suite, and every one of the seven binaries. Third merge around this
 # same block (fw#961 JSONESC_BIN, fw#983 SUSPEND_BIN, fw#913 SPI913_BIN --
@@ -5652,7 +5669,7 @@ $(SDGETHANDLER_BIN): check_1265_sd_get_handler.py test_1265_sd_get_handler.scaff
 # the handler arms. check_1265_sd_get_parse.py publishes it only after all of
 # its mutants are killed.
 SDGETPARSE_BIN := run_1265_parse_tests
-$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
+$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES) $(SCPI_DISPATCH_STUB)
 	python3 check_1265_sd_get_parse.py --out $(SDGETPARSE_BIN)
 
 # fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport
@@ -5840,7 +5857,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -5899,6 +5916,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
 	./$(GROW1349_BIN)
+	./$(STANDBY1353_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
@@ -6505,7 +6523,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(GROW1349_BIN) $(GROW1349_GEN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

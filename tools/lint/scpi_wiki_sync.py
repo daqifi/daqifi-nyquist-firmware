@@ -603,6 +603,134 @@ def wiki_rows(wiki_dir):
     return rows
 
 
+# #1353: the commands the mid-stream gate lets through are documented in ONE
+# wiki table whose header's first cell is this text, second cell the tag:
+#   | Allowed while streaming | Tag | Notes |
+#   | SYSTem:STReam:STOP      | STREAM_OK | ... |
+# One table rather than a column on all ~30 command tables: a client asking
+# "what may I send during a stream?" reads one list, and the comparison below
+# is exact in both directions either way. Its header is not "SCPI Command", so
+# wiki_rows() does not read it and it cannot vouch for a command's own row.
+STREAM_TABLE_HEADER = "allowed while streaming"
+STREAM_TAGS = ("STREAM_OK", "SESSION")
+_TAG_AFTER = re.compile(r"\s*,\s*\.tag\s*=\s*((?:SCPI_TAG_[A-Z_]+\s*\|?\s*)+)")
+
+
+def registered_stream_tags(scpi_c):
+    """{pattern: tag} for every live row carrying a .tag, tag without the
+    SCPI_TAG_ prefix. A row with more than one tag maps to "+"-joined names,
+    which matches no wiki tag and so is reported rather than guessed."""
+    with open(scpi_c, encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+    raw, _omap = splice(raw)
+    live_src = strip_c_comments(raw, spliced=True)
+    out = {}
+    for m in _REGISTRATION.finditer(live_src):
+        t = _TAG_AFTER.match(live_src, m.end())
+        if t is None:
+            continue
+        names = sorted(n[len("SCPI_TAG_"):]
+                       for n in re.findall(r"SCPI_TAG_[A-Z_]+", t.group(1)))
+        out[_joined(m.group(1))] = "+".join(names)
+    return out
+
+
+def wiki_stream_rows(wiki_dir):
+    """[(command, tag, line)] from every "Allowed while streaming" table."""
+    rows = []
+    for path in sorted(glob.glob(os.path.join(wiki_dir, "*.md"))):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+        inside = False
+        for line in body.split("\n"):
+            if not line.lstrip().startswith("|"):
+                inside = False
+                continue
+            cells = split_row(line)
+            if cells and cells[0].lower() == STREAM_TABLE_HEADER:
+                inside = True
+                continue
+            if not inside or not cells or set(cells[0]) <= set("-: "):
+                continue
+            cmd = clean_cell(cells[0])
+            tag = (cells[1].replace("`", "").strip().upper()
+                   if len(cells) > 1 else "")
+            if cmd:
+                rows.append((cmd, tag, line))
+    return rows
+
+
+def stream_table_drift(tags, wiki_rows_):
+    """(missing, wrong_tag, ghosts) between the table's tags and the wiki.
+
+    missing   -- tagged in firmware, no wiki row names it;
+    wrong_tag -- (pattern, firmware tag, wiki tag) where they disagree;
+    ghosts    -- wiki rows naming no tagged pattern (a command the gate
+                 REFUSES mid-stream, documented as allowed)."""
+    missing, wrong = [], []
+    for pat in sorted(tags):
+        hits = [(c, t) for c, t, _ in wiki_rows_ if is_form_of(c, pat)]
+        if not hits:
+            missing.append(pat)
+        else:
+            for _c, t in hits:
+                if t != tags[pat]:
+                    wrong.append((pat, tags[pat], t))
+    ghosts = sorted({c for c, _t, _l in wiki_rows_
+                     if not any(is_form_of(c, p) for p in tags)})
+    return missing, wrong, ghosts
+
+
+def _self_test_stream_table():
+    """The #1353 table comparison, both directions, on synthetic inputs."""
+    import tempfile
+    cases = failures = 0
+    tbl = ("{\n"
+           '    {.pattern = "SYSTem:STReam:STOP", .callback = Stop, '
+           ".tag = SCPI_TAG_STREAM_OK,},\n"
+           '    {.pattern = "SYSTem:STReam:START", .callback = Start, '
+           ".tag = SCPI_TAG_SESSION,},\n"
+           '    /* {.pattern = "SYSTem:DEAD?", .callback = D, '
+           ".tag = SCPI_TAG_STREAM_OK,}, */\n"
+           '    {.pattern = "SYSTem:REboot", .callback = Reboot,},\n'
+           "    {.pattern = NULL, .callback = NULL,},\n}\n")
+    good_wiki = ("| Allowed while streaming | Tag | Notes |\n"
+                 "|---|---|---|\n"
+                 "| `SYST:STR:STOP` | `STREAM_OK` | stop |\n"
+                 "| SYSTem:STReam:START | SESSION | restart |\n")
+    def run(wiki):
+        with tempfile.TemporaryDirectory() as td:
+            sc = os.path.join(td, "t.c")
+            with open(sc, "w") as fh:
+                fh.write(tbl)
+            os.mkdir(os.path.join(td, "w"))
+            with open(os.path.join(td, "w", "p.md"), "w") as fh:
+                fh.write(wiki)
+            return stream_table_drift(registered_stream_tags(sc),
+                                      wiki_stream_rows(os.path.join(td, "w")))
+    for why, wiki, want in (
+            ("agreeing table (short form accepted, comment ignored)",
+             good_wiki, ([], [], [])),
+            ("a tagged command with no row is missing",
+             good_wiki.replace("| SYSTem:STReam:START | SESSION | restart |\n",
+                               ""), (["SYSTem:STReam:START"], [], [])),
+            ("a wrong tag is reported",
+             good_wiki.replace("| SESSION |", "| STREAM_OK |"),
+             ([], [("SYSTem:STReam:START", "SESSION", "STREAM_OK")], [])),
+            ("a refused command documented as allowed is a ghost",
+             good_wiki + "| SYSTem:REboot | STREAM_OK | no |\n",
+             ([], [], ["SYSTem:REboot"])),
+            ("no table at all: every tagged command is missing",
+             "| SCPI Command | Description |\n|---|---|\n",
+             (["SYSTem:STReam:START", "SYSTem:STReam:STOP"], [], []))):
+        cases += 1
+        got = run(wiki)
+        if got != want:
+            failures += 1
+            print(f"  FAIL stream table: {why}: got {got!r} want {want!r}")
+    return cases, failures
+
+
 def load_allowlist(path):
     if not path or not os.path.exists(path):
         return set()
@@ -1365,6 +1493,8 @@ def self_test():
     failures += wiki_failures
     stdout_cases, stdout_failures = _self_test_diagnostics_stdout()
     failures += stdout_failures
+    stream_cases, stream_failures = _self_test_stream_table()
+    failures += stream_failures
     if failures:
         print(f"\n::error::{failures} self-test(s) failed")
         return 1
@@ -1375,7 +1505,8 @@ def self_test():
           f"{domain_cases}/{domain_cases} domain-guard cases + "
           f"{entry_cases}/{entry_cases} style-only entry cases + "
           f"{wiki_cases}/{wiki_cases} wiki-entry cases + "
-          f"{stdout_cases}/{stdout_cases} diagnostics-stdout cases pass")
+          f"{stdout_cases}/{stdout_cases} diagnostics-stdout cases + "
+          f"{stream_cases}/{stream_cases} stream-table cases pass")
     return 0
 
 
@@ -1725,8 +1856,32 @@ def main():
     print(f"wiki command rows        : {len(rows)}")
     print(f"house-style allowlist    : {len(STYLE_ALLOWLIST)} pattern(s)")
 
+    # #1353: the "Allowed while streaming" table against the table's tags.
+    s_missing, s_wrong, s_ghosts = stream_table_drift(
+        registered_stream_tags(args.scpi), wiki_stream_rows(args.wiki))
+    print(f"allowed while streaming  : {len(registered_stream_tags(args.scpi))} "
+          f"tagged, {len(wiki_stream_rows(args.wiki))} wiki row(s)")
+    stream_fatal = bool(s_missing or s_wrong
+                        or (s_ghosts and not args.ghosts_warn_only))
+    if s_missing or s_wrong:
+        print(f"\n::error::the wiki's 'Allowed while streaming' table "
+              f"disagrees with the command table's tags (#1353):")
+        for pat in s_missing:
+            print(f"    {pat}: allowed mid-stream, no row in the table")
+        for pat, fw, wk in s_wrong:
+            print(f"    {pat}: tagged {fw}, the wiki says {wk or '(blank)'}")
+    if s_ghosts:
+        # Same ordering trap as `ghosts` below: the wiki is pushed before the
+        # PR that tags a command merges.
+        level = "warning" if args.ghosts_warn_only else "error"
+        print(f"\n::{level}::{len(s_ghosts)} command(s) the wiki lists as "
+              f"allowed while streaming are REFUSED mid-stream (-221):")
+        for cmd in s_ghosts:
+            print(f"    {cmd}")
+
     fatal_ghosts = ghosts and not args.ghosts_warn_only
-    if not undocumented and not ghosts and not style_violated:
+    if not undocumented and not ghosts and not style_violated \
+            and not s_missing and not s_wrong and not s_ghosts:
         print("\nOK: the wiki and the command table agree, and the #907 "
               "house-style gate is clean.")
         return 0
@@ -1758,7 +1913,8 @@ def main():
         print("  with the reason. If the command was RENAMED, update the row to")
         print("  the new name instead of leaving the old one behind.")
 
-    return 1 if (undocumented or fatal_ghosts or style_violated) else 0
+    return 1 if (undocumented or fatal_ghosts or style_violated
+                 or stream_fatal) else 0
 
 
 if __name__ == "__main__":

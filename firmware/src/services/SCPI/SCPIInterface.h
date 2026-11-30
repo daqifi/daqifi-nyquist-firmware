@@ -334,6 +334,11 @@ extern "C" {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     }
 
+    /* #1353: the command-table tags (SCPI_TAG_STREAM_OK, SCPI_TAG_SESSION,
+     * SCPI_TAG_STANDBY) and the gate's value check live in SCPIGateValue.h,
+     * so tests/host can compile the real decision. */
+    #include "services/SCPI/SCPIGateValue.h"
+
     /**
      * #847: report a refused streaming config-change claim.
      *
@@ -341,7 +346,7 @@ extern "C" {
      * take the claim BEFORE it looks at its arguments, and must report every
      * outcome from inside it. Mid-stream that makes the refusal independent of
      * the argument: `CONF:ADC:SAMC:DEDicated 99999` and `CONF:ADC:SAMC:DEDicated 5`
-     * both answer -200, and a client reading the error queue learns the one
+     * both answer -221 (-200 before #1353), and a client reading the error queue learns the one
      * fact it can act on -- the device is streaming -- instead of being sent to
      * re-check a value that was never going to be applied.
      *
@@ -417,7 +422,13 @@ extern "C" {
             LOG_E("%s rejected: streaming is active (stop streaming first)",
                   what);
         }
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        /* #1353: -221 "Settings conflict", not -200. The mid-stream command
+         * gate (SCPI_DispatchEnter, SCPIInterface.c) refuses a command that
+         * is not allowed during a session with -221, so this claim -- which
+         * still refuses the same setter during a transition the gate cannot
+         * see -- answers with the same code. One setter, one refusal code,
+         * whichever layer refused it. */
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
         return SCPI_RES_ERR;
     }
 
