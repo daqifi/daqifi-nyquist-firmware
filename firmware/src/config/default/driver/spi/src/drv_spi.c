@@ -95,19 +95,22 @@ static uint32_t         gSpiLongHolds = 0;
 static uint32_t         gSpiLongHoldMaxMs = 0;
 static DRV_SPI_HOLD_REC gSpiLongRing[DRV_SPI_LONG_HOLD_RING_LEN];
 
+/* Each reads the tick INSIDE its critical section: the tick ISR is masked
+ * there, so the tick and the hold state belong to one instant. Read before
+ * entering, a lock taken in between would leave now < gSpiHoldStart and the
+ * unsigned age would wrap to ~4.29e9 ms. */
 static void lDRV_SPI_HoldBegin(void)
 {
-    const TickType_t now = xTaskGetTickCount();
     taskENTER_CRITICAL();
-    gSpiHoldStart = now;
+    gSpiHoldStart = xTaskGetTickCount();
     gSpiHoldActive = true;
     taskEXIT_CRITICAL();
 }
 
 static void lDRV_SPI_HoldEnd(void)
 {
-    const TickType_t now = xTaskGetTickCount();
     taskENTER_CRITICAL();
+    const TickType_t now = xTaskGetTickCount();
     /* Unsigned subtraction: right across the tick wrap. */
     const uint32_t durMs = (uint32_t)(now - gSpiHoldStart) * portTICK_PERIOD_MS;
     gSpiHoldActive = false;
@@ -133,10 +136,10 @@ void DRV_SPI_GetLockTiming( DRV_SPI_LOCK_TIMING* const out )
     {
         return;
     }
-    const TickType_t now = xTaskGetTickCount();
     /* A fixed 32-word copy with interrupts masked: about a microsecond, and
      * only when SPIBus:STATs? is queried, never at a lock edge. */
     taskENTER_CRITICAL();
+    const TickType_t now = xTaskGetTickCount();
     out->longHolds = gSpiLongHolds;
     out->longHoldMaxMs = gSpiLongHoldMaxMs;
     out->heldForMs = gSpiHoldActive ?
