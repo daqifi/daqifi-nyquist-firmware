@@ -34,7 +34,7 @@ table row is tagged:
 | `SCPI_TAG_STREAM_OK` | queries that touch no bus, heap or SD path (the #670 threshold, DIO counter/event, `PRECision?`, status-event and SD/echo/cal state reads among them); the two stop spellings; the output writes (DIO `DIRection`/`STATe`, PWM, `SOURce:VOLTage:LEVel`, `CONFigure:DAC:UPDATE`); the live-measurement clears (`STATS:CLEar`, `CONFigure:ADC:THREshold:CLEar`, `DIO:COUNter:CLEar`) | always runs |
 | `SCPI_TAG_SESSION` | `SYSTem:STReam:START`, `SYSTem:StartStreamData`, `SYSTem:STReam:THRoughput`, `SYSTem:STReam:WIFI:FINd?` | runs; `Streaming_BeginSessionStart` decides. A START while streaming is allowed only as a restart |
 | `SCPI_TAG_STANDBY` | `SYSTem:POWer:STATe` | value `0` (standby) runs mid-stream, uncounted, like a stop; `1` and `2` behave as untagged. Value-checked by `SCPI_GatePassesUncounted` (`SCPIGateValue.h`) |
-| (none) | everything else: `SYSTem:REboot`, the rename/save setters, every SD command but `ENAble?`/`MAXSize?`, and the `CONFigure:VOLTage:PRECision` setter (stop first; it was allowed mid-stream before #1353) | refused mid-stream; when idle, runs and is counted in flight |
+| (none) | everything else: `SYSTem:REboot`, the rename/save setters, every SD command but `ENAble?`/`MAXSize?`, and the `CONFigure:VOLTage:PRECision` setter (stop first; the #832 config claim already refused it mid-stream with `-200`, and the gate now refuses it first with `-221`) | refused mid-stream; when idle, runs and is counted in flight |
 
 - **Where:** `SCPI_DispatchEnter` / `SCPI_DispatchExit` (`SCPIInterface.c`),
   called from libscpi's `processCommand` (a vendored patch, see
