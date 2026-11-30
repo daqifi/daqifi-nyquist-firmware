@@ -15,8 +15,19 @@
 
 #include "sys/kmem.h"
 #include "services/sd_card_services/sd_card_manager.h"
+#include "driver/sdspi/drv_sdspi.h"
 
 #define CACHE_ALIGN_CHECK  (CACHE_LINE_SIZE - 1)
+
+/* #1234: most sectors one write request carries while the card checks CRC
+ * (SYST:STOR:SD:PROTect 1). The SD driver holds the shared SPI bus for a
+ * whole request, and with CRC on it writes every block as its own CMD24, so
+ * a 64 KB write (128 blocks) held the bus 1.0-2.3 s on the bench, past the
+ * WINC driver's ~100 ms add-retry budget. Four sectors keep a typical hold
+ * to tens of ms and match the aligned-copy path below, which already submits
+ * SYS_FS_FAT_ALIGNED_BUFFER_LEN (2048 B) at a time. With CRC off (PROTect 0)
+ * a request goes out as one CMD25 and stays uncapped. */
+#define DISKIO_CRC_WRITE_MAX_SECTORS  4U
 
 /* Format progress tracking - read by sd_card_manager via extern */
 volatile uint32_t gDiskFormatSectorsWritten = 0;
@@ -300,17 +311,49 @@ DRESULT disk_write
     }
     else
     {
-        gSysFsDiskData[pdrv].commandStatus = SYS_FS_MEDIA_COMMAND_IN_PROGRESS;
+        /* #1234: with CRC on, split the write into requests of at most
+         * DISKIO_CRC_WRITE_MAX_SECTORS so the bus is free between them; see
+         * the define. pdrv 0 is the only medium (SYS_FS_MEDIA_NUMBER) and is
+         * SD driver instance DRV_SDSPI_INDEX_0. crcEnabled is what the card
+         * runs with, written only by the SD task, which is also the task
+         * running this write. A failed request ends the write, as in the
+         * aligned-copy path; the sectors before it stay written. */
+        bool crcOn = false;
+        if (pdrv == 0U)
+        {
+            DRV_SDSPI_GetCrcStats(DRV_SDSPI_INDEX_0, &crcOn, NULL);
+        }
+        const uint32_t maxPerRequest = crcOn ? DISKIO_CRC_WRITE_MAX_SECTORS : count;
+        const uint8_t *src = buff;
+        uint32_t lba = sector;
+        uint32_t remaining = count;
 
-        gSysFsDiskData[pdrv].commandHandle = SYS_FS_MEDIA_BLOCK_COMMAND_HANDLE_INVALID;
+        /* count is 1..128 (FatFs), so the loop runs at least once */
+        while (remaining > 0U)
+        {
+            const uint32_t nSectors = (remaining > maxPerRequest) ? maxPerRequest : remaining;
 
-        /* Submit the write request to media */
-        gSysFsDiskData[pdrv].commandHandle = SYS_FS_MEDIA_MANAGER_SectorWrite(pdrv /* DISK Number */ ,
-                sector /* Destination Sector*/,
-                (uint8_t *)buff /* Source Buffer */,
-                count /* Number of Sectors */);
+            gSysFsDiskData[pdrv].commandStatus = SYS_FS_MEDIA_COMMAND_IN_PROGRESS;
 
-        result = disk_checkCommandStatus(pdrv);
+            gSysFsDiskData[pdrv].commandHandle = SYS_FS_MEDIA_BLOCK_COMMAND_HANDLE_INVALID;
+
+            /* Submit the write request to media */
+            gSysFsDiskData[pdrv].commandHandle = SYS_FS_MEDIA_MANAGER_SectorWrite(pdrv /* DISK Number */ ,
+                    lba /* Destination Sector*/,
+                    (uint8_t *)src /* Source Buffer */,
+                    nSectors /* Number of Sectors */);
+
+            result = disk_checkCommandStatus(pdrv);
+
+            if (result != RES_OK)
+            {
+                break;
+            }
+
+            remaining -= nSectors;
+            src       += nSectors * SYS_FS_FAT_MAX_SS;
+            lba       += nSectors;
+        }
     }
 
     /* Track write metrics via sd_card_manager hook */
