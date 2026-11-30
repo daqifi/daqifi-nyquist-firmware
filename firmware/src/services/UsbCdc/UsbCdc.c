@@ -48,7 +48,8 @@ void UsbCdc_Profile_ResetPendingStamp(void) {
  * this file avoids (see the note at its first includes). Defined in
  * streaming.c, declared there too; the signature is pinned by
  * tools/lint/scpi_stream_gate.py. */
-bool Streaming_UsbCarriesSession(void);
+bool Streaming_BeginUsbErrorEcho(bool* pCounted);
+void Streaming_ExitGatedCommand(void);
 
 // services
 #include "services/SCPI/SCPIInterface.h"
@@ -1273,15 +1274,19 @@ static int SCPI_USB_Error(scpi_t * context, int_fast16_t err) {
         if (err_str == NULL) {
             err_str = "Unknown";
         }
-        /* #1353: while USB carries the stream, write no in-band line. The
-         * error is already on this transport's queue (libscpi queues before it
-         * calls this), so SYSTem:ERRor? still reports it; only the echo into
-         * the data stream is dropped, where it corrupted a frame parser that
-         * has no text handling. Idle, the line is written exactly as before:
-         * clients read it as the refusal of the command they just sent.
+        /* #1353: while the line could land inside a USB stream, write none.
+         * The error is already on this transport's queue (libscpi queues
+         * before it calls this), so SYSTem:ERRor? still reports it; only the
+         * echo into the data stream is dropped, where it corrupted a frame
+         * parser that has no text handling. Idle, the line is written exactly
+         * as before: clients read it as the refusal of the command they just
+         * sent. The check and the write are serialized against a START arming
+         * (Streaming_BeginErrorEcho, streaming.c): when *counted* comes back
+         * true, a START is refused BUSY until the exit below.
          * Logged once per session rather than per error, so a client retrying
          * a refused command cannot flood SYSTem:LOG?. */
-        if (Streaming_UsbCarriesSession()) {
+        bool counted = false;
+        if (!Streaming_BeginUsbErrorEcho(&counted)) {
             LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
                           "SCPI Error %d: %.48s (not echoed: USB carries the stream)",
                           (int32_t) err, err_str);
@@ -1293,6 +1298,9 @@ static int SCPI_USB_Error(scpi_t * context, int_fast16_t err) {
         if (written != len) {
             // Write error occurred, but we can't do much about it in error handler
             // The error has been formatted, partial write is better than none
+        }
+        if (counted) {
+            Streaming_ExitGatedCommand();
         }
         // Also log to our Logger so errors appear in SYST:LOG?
         LOG_E("SCPI Error %d: %s\r\n", (int32_t) err, err_str);

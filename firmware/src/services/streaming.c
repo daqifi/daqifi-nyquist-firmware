@@ -4829,6 +4829,24 @@ static volatile uint32_t gSessionStartBusy = 0u;
  * the .map placement is re-checked for this symbol too. */
 static volatile uint32_t gGatedCommandsInFlight = 0u;
 
+/* #1353 (audit r1): the task that holds the session-start claim. Written only
+ * inside Streaming_BeginSessionStart's critical section, together with
+ * gSessionStartBusy, through Streaming_RecordSessionStartOwnerLocked(); read
+ * only by Streaming_BeginErrorEcho, and only while gSessionStartBusy is set --
+ * so a stale value after Streaming_EndSessionStart is never consulted and
+ * needs no clearing. It tells a START's OWN error (raised by the task that is
+ * starting, which cannot arm while it is busy writing) from an error on the
+ * OTHER transport, which could be overtaken by the arm. */
+static TaskHandle_t volatile gSessionStartOwner = NULL;
+
+/* Kept out of Streaming_BeginSessionStart's body on purpose: that body is the
+ * claim, and tools/lint/scpi_claim_path.py discovers the claim flag from the
+ * file-scope names it mentions. The owner is not a claim flag. Caller holds the
+ * critical section. */
+static inline void Streaming_RecordSessionStartOwnerLocked(void) {
+    gSessionStartOwner = xTaskGetCurrentTaskHandle();
+}
+
 /* --- #977: the two claims INTERLOCK --------------------------------------
  *
  * Both Begins test BOTH flags, inside the one critical section they already
@@ -5015,13 +5033,14 @@ StreamingStartClaim Streaming_BeginSessionStart(void) {
         cfgHeld = true;
     } else {
         gSessionStartBusy = 1u;
+        Streaming_RecordSessionStartOwnerLocked();
         result = STREAM_START_CLAIM_OK;
     }
     taskEXIT_CRITICAL();
 
     if (gatedInFlight) {
-        LOG_E("Streaming session start refused (#1353): a command not allowed "
-              "mid-stream is running on the other transport. Retry.");
+        LOG_E("Streaming session start refused (#1353): the other transport "
+              "is running a gated command or writing an error. Retry.");
     }
     if (cfgHeld) {
         /* 114 characters; see the length note on the twin in
@@ -5090,35 +5109,64 @@ uint32_t Streaming_GetMidStreamRefusals(void) {
     return gMidStreamRefusals;
 }
 
-/* One read of the live flags and the interface, in one section, so the two
- * describe the same session. */
-static bool Streaming_LiveOnInterface(bool* pUsb, bool* pWifi) {
+/* #1353: may this transport write its in-band "**ERROR" line now?
+ *
+ * The line must never land inside a stream on the same transport. A check of
+ * "is a session armed on me?" alone is not enough (audit r1): it reads false in
+ * a START's pre-arm window, and the START -- on the other transport -- can then
+ * arm before the line is written. So the decision and the write are serialized
+ * against arming, all in one critical section here:
+ *
+ *  - another task holds the session-start claim: QUIET. Its session is about
+ *    to arm, or is re-arming as a restart, and the interface it will use is
+ *    not settled yet (SCPI_StartStreamingClaimed writes ActiveInterface before
+ *    it arms), so no transport can be ruled out.
+ *  - a session is armed or running on this transport: QUIET.
+ *  - this task holds the claim (a START's own error): WRITE. The same task
+ *    does the arming, so it cannot arm while it is writing.
+ *  - otherwise (idle, or armed on the other transport): WRITE, counted in
+ *    flight like a gated command, so Streaming_BeginSessionStart refuses BUSY
+ *    until the caller calls Streaming_ExitGatedCommand() after its write. With
+ *    no claim held, ActiveInterface cannot change: its setter is gated, and
+ *    the only other writer runs inside the claim.
+ *
+ * Returns true when the caller may write; *pCounted then says whether it must
+ * call Streaming_ExitGatedCommand() once the write is done. */
+static bool Streaming_BeginErrorEcho(bool wifiTransport, bool* pCounted) {
     const StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_STREAMING_CONFIGURATION);
-    bool live;
-    StreamingInterface active;
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    bool mayWrite;
 
+    *pCounted = false;
     taskENTER_CRITICAL();
-    live = pStreamCfg->IsEnabled || (pStreamCfg->Running != 0u);
-    active = pStreamCfg->ActiveInterface;
+    const bool armed = pStreamCfg->IsEnabled || (pStreamCfg->Running != 0u);
+    const StreamingInterface active = pStreamCfg->ActiveInterface;
+    const bool onMe = wifiTransport
+            ? (active == StreamingInterface_WiFi)
+            : ((active == StreamingInterface_USB) ||
+               (active == StreamingInterface_UsbAndSd));
+    if ((gSessionStartBusy != 0u) && (gSessionStartOwner != self)) {
+        mayWrite = false;
+    } else if (armed && onMe) {
+        mayWrite = false;
+    } else if (gSessionStartBusy != 0u) {
+        mayWrite = true;
+    } else {
+        gGatedCommandsInFlight++;
+        *pCounted = true;
+        mayWrite = true;
+    }
     taskEXIT_CRITICAL();
-
-    *pUsb  = live && ((active == StreamingInterface_USB) ||
-                      (active == StreamingInterface_UsbAndSd));
-    *pWifi = live && (active == StreamingInterface_WiFi);
-    return live;
+    return mayWrite;
 }
 
-bool Streaming_UsbCarriesSession(void) {
-    bool usb, wifi;
-    (void)Streaming_LiveOnInterface(&usb, &wifi);
-    return usb;
+bool Streaming_BeginUsbErrorEcho(bool* pCounted) {
+    return Streaming_BeginErrorEcho(false, pCounted);
 }
 
-bool Streaming_WifiCarriesSession(void) {
-    bool usb, wifi;
-    (void)Streaming_LiveOnInterface(&usb, &wifi);
-    return wifi;
+bool Streaming_BeginWifiErrorEcho(bool* pCounted) {
+    return Streaming_BeginErrorEcho(true, pCounted);
 }
 
 /* #730: the rate the hardware ACTUALLY runs, in millihertz.

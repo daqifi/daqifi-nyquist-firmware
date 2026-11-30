@@ -29,9 +29,11 @@ errors"):
      follows the callback. The hooks' prototypes in parser.c match their
      definitions in SCPIInterface.c (parser.c declares them itself, and C does
      not check a declaration against a definition in another file).
-  4. QUIET ERRORS. SCPI_USB_Error and SCPI_TCP_Error consult their transport's
-     carries-the-stream predicate, and UsbCdc.c's local prototype of that
-     predicate matches streaming.h's declaration.
+  4. QUIET ERRORS. SCPI_USB_Error and SCPI_TCP_Error ask their transport's
+     Streaming_Begin*ErrorEcho before any write and return without writing when
+     it says no; after the write, a counted echo is released with
+     Streaming_ExitGatedCommand (left out, every later START answers BUSY). The
+     local prototypes in UsbCdc.c match streaming.h's declarations.
 
 NOT claimed: that a STREAM_OK query is cheap, only that it reaches none of the
 named calls; that the gate refuses at runtime (the regression test in
@@ -471,39 +473,61 @@ def check_hook(parser_src, scpi_src):
 # 4. quiet in-band errors
 # ---------------------------------------------------------------------------
 def check_quiet(usb_src, tcp_src, streaming_h):
+    """The in-band error line is decided by Streaming_Begin*ErrorEcho, which
+    serializes the decision against a START arming (audit r1 of #1353), and a
+    counted echo is released after the write. Positions are checked in the
+    comment-stripped body of each error callback."""
     problems = []
     for path, src, fn, pred in (
-            (USBCDC_C, usb_src, "SCPI_USB_Error", "Streaming_UsbCarriesSession"),
+            (USBCDC_C, usb_src, "SCPI_USB_Error", "Streaming_BeginUsbErrorEcho"),
             (WIFI_TCP_C, tcp_src, "SCPI_TCP_Error",
-             "Streaming_WifiCarriesSession")):
+             "Streaming_BeginWifiErrorEcho")):
         t = _strip_comments(src)
         span = function_body(t, fn)
         if span is None:
             problems.append("%s() not found exactly once in %s" % (fn, path))
             continue
         body = t[span[0]:span[1]]
-        g = re.search(r"\bif\s*\(\s*%s\s*\(\s*\)\s*\)" % pred, body)
+        g = re.search(r"\bif\s*\(\s*!\s*%s\s*\(\s*&\s*(\w+)\s*\)\s*\)\s*\{"
+                      % pred, body)
         if g is None:
-            problems.append("%s() no longer gates its in-band write on %s() "
-                            "-- a refusal mid-stream would put an **ERROR line "
-                            "into the data stream (#1353)" % (fn, pred))
+            problems.append("%s() no longer gates its in-band write on "
+                            "`if (!%s(&flag))` -- a refusal mid-stream would put "
+                            "an **ERROR line into the data stream (#1353)"
+                            % (fn, pred))
             continue
-        w = re.search(r"\b(?:snprintf|\w*[Ww]rite\w*)\s*\(", body)
-        if w is not None and w.start() < g.start():
+        flag = g.group(1)
+        blk_end = _block(body, g.end() - 1)
+        if not re.search(r"\breturn\b", body[g.end():blk_end]):
+            problems.append("%s(): the `if (!%s(...))` branch does not return, so "
+                            "the write below it still runs" % (fn, pred))
+        writes = list(re.finditer(r"\b(?:snprintf|\w*[Ww]rite\w*)\s*\(", body))
+        if writes and writes[0].start() < g.start():
             problems.append("%s(): its in-band write (%s) comes BEFORE the %s() "
-                            "check" % (fn, w.group(0).rstrip("("), pred))
+                            "check" % (fn, writes[0].group(0).rstrip("("), pred))
+        x = re.search(r"\bif\s*\(\s*%s\s*\)\s*\{\s*Streaming_ExitGatedCommand"
+                      r"\s*\(\s*\)\s*;\s*\}" % re.escape(flag), body)
+        if x is None:
+            problems.append("%s(): a counted echo is never released -- no `if (%s) "
+                            "{ Streaming_ExitGatedCommand(); }`, so every START "
+                            "after the first idle error answers BUSY" % (fn, flag))
+        elif writes and x.start() < writes[-1].start():
+            problems.append("%s(): Streaming_ExitGatedCommand() runs BEFORE the "
+                            "last write (%s), so a START can arm under the line"
+                            % (fn, writes[-1].group(0).rstrip("(")))
     h = _strip_comments(streaming_h)
     u = _strip_comments(usb_src)
-    hd = re.findall(r"\bbool\s+" + _PROTO % "Streaming_UsbCarriesSession", h)
-    ud = re.findall(r"\bbool\s+" + _PROTO % "Streaming_UsbCarriesSession", u)
-    if len(hd) != 1 or len(ud) != 1:
-        problems.append("Streaming_UsbCarriesSession: expected one `bool ...` "
-                        "declaration in streaming.h and one local prototype in "
-                        "UsbCdc.c (found %d and %d)" % (len(hd), len(ud)))
-    elif _norm(hd[0]) != _norm(ud[0]):
-        problems.append("Streaming_UsbCarriesSession: UsbCdc.c's local "
-                        "prototype (%s) differs from streaming.h (%s)"
-                        % (_norm(ud[0]), _norm(hd[0])))
+    for ret, name in (("bool", "Streaming_BeginUsbErrorEcho"),
+                      ("void", "Streaming_ExitGatedCommand")):
+        hd = re.findall(r"\b%s\s+" % ret + _PROTO % name, h)
+        ud = re.findall(r"\b%s\s+" % ret + _PROTO % name, u)
+        if len(hd) != 1 or len(ud) != 1:
+            problems.append("%s: expected one `%s ...` declaration in streaming.h "
+                            "and one local prototype in UsbCdc.c (found %d and %d)"
+                            % (name, ret, len(hd), len(ud)))
+        elif _norm(hd[0]) != _norm(ud[0]):
+            problems.append("%s: UsbCdc.c's local prototype (%s) differs from "
+                            "streaming.h (%s)" % (name, _norm(ud[0]), _norm(hd[0])))
     return problems
 
 
@@ -644,16 +668,36 @@ def self_test(repo):
     # Quiet errors.
     _ck("quiet: the real transports are clean", check_quiet(usb, tcp, sh), [])
     _ck("quiet: USB's predicate check removed is refused",
-        _any(check_quiet(sub(usb, "if (Streaming_UsbCarriesSession())",
-                             "if (0)"), tcp, sh),
+        _any(check_quiet(sub(usb, "if (!Streaming_BeginUsbErrorEcho(&counted)) {",
+                             "if (0) {"), tcp, sh),
              "SCPI_USB_Error() no longer gates"), True)
     _ck("quiet: TCP's predicate check removed is refused",
-        _any(check_quiet(usb, sub(tcp, "if (Streaming_WifiCarriesSession())",
-                                  "if (0)"), sh),
+        _any(check_quiet(usb, sub(tcp,
+                                  "if (!Streaming_BeginWifiErrorEcho(&counted)) {",
+                                  "if (0) {"), sh),
              "SCPI_TCP_Error() no longer gates"), True)
+    fall = re.sub(r"(if \(!Streaming_BeginWifiErrorEcho\(&counted\)\) \{.*?)"
+                  r"return 0;", r"\1(void)0;", tcp, count=1, flags=re.S)
+    assert fall != tcp, "self-test anchor missing: TCP quiet return"
+    _ck("quiet: a quiet branch that falls through to the write is refused",
+        _any(check_quiet(usb, fall, sh), "does not return"), True)
+    _ck("quiet: USB's release of a counted echo removed is refused",
+        _any(check_quiet(sub(usb, "            Streaming_ExitGatedCommand();\n",
+                             ""), tcp, sh), "never released"), True)
+    rel = ("        if (counted) {\n"
+           "            Streaming_ExitGatedCommand();\n"
+           "        }\n")
+    moved = sub(sub(tcp, rel, ""), "        context->interface->write(",
+                rel + "        context->interface->write(")
+    _ck("quiet: TCP's release moved above the write is refused",
+        _any(check_quiet(usb, moved, sh), "BEFORE the last write"), True)
     _ck("quiet: a drifted local prototype is refused",
-        _any(check_quiet(sub(usb, "bool Streaming_UsbCarriesSession(void);",
-                             "bool Streaming_UsbCarriesSession(int x);"),
+        _any(check_quiet(sub(usb, "bool Streaming_BeginUsbErrorEcho(bool* pCounted);",
+                             "bool Streaming_BeginUsbErrorEcho(int x);"),
+                         tcp, sh), "differs from streaming.h"), True)
+    _ck("quiet: a drifted ExitGatedCommand prototype is refused",
+        _any(check_quiet(sub(usb, "void Streaming_ExitGatedCommand(void);",
+                             "void Streaming_ExitGatedCommand(int x);"),
                          tcp, sh), "differs from streaming.h"), True)
 
     # Reach, on a fixture graph: the walker must find a forbidden call two

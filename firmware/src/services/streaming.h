@@ -1202,15 +1202,19 @@ bool Streaming_TryEnterGatedCommand(void);
 void Streaming_ExitGatedCommand(void);
 
 /**
- * True when a session is armed or running AND its data goes out over USB
- * (interface USB or USB+SD) / over WiFi. Read by the SCPI transports' error
- * callbacks (SCPI_USB_Error, SCPI_TCP_Error), which write no in-band
- * "**ERROR" line on a transport that is carrying the stream (#1353); the error
- * still goes on the queue. No-argument so UsbCdc.c can declare it without
- * pulling in this header (see the note at its includes).
+ * For the SCPI transports' error callbacks (SCPI_USB_Error, SCPI_TCP_Error):
+ * may this transport write its in-band "**ERROR" line now? False while the
+ * line could land inside a stream on this transport -- a session armed or
+ * running on it, or a session being started by the other task, whose interface
+ * is not settled yet (#1353). The error stays on the queue either way.
+ * @param pCounted set true when the caller MUST call
+ *        Streaming_ExitGatedCommand() after its write: the write is counted in
+ *        flight so a START cannot arm underneath it.
+ * @return true when the caller may write. Plain types so UsbCdc.c can declare
+ *         it without including this header (see the note at its includes).
  */
-bool Streaming_UsbCarriesSession(void);
-bool Streaming_WifiCarriesSession(void);
+bool Streaming_BeginUsbErrorEcho(bool* pCounted);
+bool Streaming_BeginWifiErrorEcho(bool* pCounted);
 
 /** Count one command refused by the mid-stream gate (SCPI_DispatchEnter). */
 void Streaming_NoteMidStreamRefusal(void);

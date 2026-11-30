@@ -53,13 +53,20 @@ table row is tagged:
 - **Quiet in-band errors:** while a transport carries the stream (USB for
   `USB`/`UsbAndSd`, TCP for `WiFi`), its `.error` callback does not write the
   `**ERROR` line into the data stream; the queue, ESR and `SYSTem:ERRor?` are
-  unchanged, and idle behaviour is unchanged.
+  unchanged, and idle behaviour is unchanged. The decision and the write are
+  serialized against a START arming (`Streaming_BeginErrorEcho`): a line that
+  is written is counted in flight, so a START on the other transport answers
+  `BUSY` until it is out. While the OTHER transport holds the session-start
+  claim, no line is written on either transport, because the interface that
+  session will use is not settled until it arms. A START's own errors are
+  still written on its own transport, before it arms.
 - **Pinned by** `tools/lint/scpi_stream_gate.py` (CI: `scpi-stream-gate.yml`):
   the tag sets in both directions, that no non-stop `STREAM_OK` callback
   reaches `pvPortMalloc`, `uxTaskGetSystemState`, `WDRV_*`, `m2m_*`,
   `BQ24297_*` or `sd_card_manager_*` (a few struct-read accessors exempt and
-  re-verified each run), the hook's placement in `processCommand`, and the
-  quiet-error predicates. `tools/lint/scpi_wiki_sync.py` compares the wiki's
+  re-verified each run), the hook's placement in `processCommand`, and that
+  each error callback asks `Streaming_Begin*ErrorEcho` before writing and
+  releases a counted echo after. `tools/lint/scpi_wiki_sync.py` compares the wiki's
   "Allowed while streaming" table with the tags.
 
 #### `SYSTem:MEMory:*` claim-path gate
