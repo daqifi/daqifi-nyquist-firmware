@@ -151,6 +151,18 @@ SDSPI_LOCAL_HDR := ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi_
 SDSPI_PUBLIC_HDR := ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
 SDWRITE_INCLUDES := -Istubs/sdspi_1217 -I../../firmware/src/config/default
 SDWRITE_STUBS := $(wildcard stubs/sdspi_1217/*.h stubs/sdspi_1217/*/*.h stubs/sdspi_1217/*/*/*.h)
+
+# #1234: disk_write caps a CRC-on (SD:PROTect 1) write at 4 sectors per
+# media-manager request. Compiles the REAL diskio.c against stubs/diskio_1234/
+# and records every SectorWrite; fails on the uncapped code. diskio.c is
+# vendored glue, built with warnings off and on its own.
+DISKIO1234_BIN := run_1234_diskio_crc_cap_tests
+DISKIO1234_OBJ := run_1234_diskio_uut.o
+DISKIO_DIR := ../../firmware/src/config/default/system/fs/fat_fs/hardware_access
+DISKIO_SRC := ../../firmware/src/config/default/system/fs/fat_fs/hardware_access/diskio.c
+DISKIO_HDR := ../../firmware/src/config/default/system/fs/fat_fs/hardware_access/diskio.h
+DISKIO1234_STUBS := $(wildcard stubs/diskio_1234/*.h stubs/diskio_1234/*/*.h stubs/diskio_1234/*/*/*.h)
+DISKIO1234_INCLUDES := -Istubs/diskio_1234 -I$(DISKIO_DIR)
 SD_ARM_HELPER := SD_ArmOrRefuseWithCleanup
 SD_ARM_HELPER_SHA := 48fc182fdf552b9a5cb860d7dc16821212874f734d9504d68fd110c75c97ee9f
 
@@ -1866,6 +1878,10 @@ $(SDWRITE_BIN): test_1217_abandoned_write.c test_1217_driver_uut.c test_framewor
 	  || { python3 check_1235_rx_buffer_writes.py; exit 1; }
 	$(CC) -std=c11 -w -O0 -g $(SDWRITE_INCLUDES) -I$(SDSPI_SRC_DIR) -c test_1217_driver_uut.c -o $(SDWRITE_UUT_OBJ)
 	$(CC) $(CFLAGS) $(SDWRITE_INCLUDES) -o $(SDWRITE_BIN) test_1217_abandoned_write.c $(SDWRITE_UUT_OBJ)
+
+$(DISKIO1234_BIN): test_1234_diskio_crc_cap.c test_framework.h $(DISKIO_SRC) $(DISKIO_HDR) $(DISKIO1234_STUBS)
+	$(CC) -std=c11 -w -O0 -g $(DISKIO1234_INCLUDES) -c $(DISKIO_SRC) -o $(DISKIO1234_OBJ)
+	$(CC) $(CFLAGS) $(DISKIO1234_INCLUDES) -o $(DISKIO1234_BIN) test_1234_diskio_crc_cap.c $(DISKIO1234_OBJ)
 
 $(ARM_BIN): test_971_sd_arm_refusal_order.c test_framework.h $(SD_BENCH_SRC) hash_function.py $(CDEF) $(RECIPES)
 	@python3 hash_function.py --find $(SD_BENCH_SRC) $(SD_ARM_HELPER) >/dev/null 2>&1 \
@@ -5843,7 +5859,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
-     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(DISKIO1234_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN)
@@ -5855,6 +5871,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(LOGRING1248_BIN)
 	./$(SDCRC_BIN)
 	./$(SDWRITE_BIN)
+	./$(DISKIO1234_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
 	./$(SDGETFRAME_BIN)
@@ -6497,6 +6514,7 @@ clean:
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
 	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ)
+	rm -f $(DISKIO1234_BIN) $(DISKIO1234_OBJ)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
