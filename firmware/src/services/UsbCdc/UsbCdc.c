@@ -62,7 +62,11 @@ uint64_t UsbCdc_GetWireBytesSent(void)
 }
 
 /* #1234: ms since boot when the #525 write-stall latch was last set from
- * clear. Written by the USB task only, just before it sets the latch. */
+ * clear, written just before the latch is set by whichever task sets it: the
+ * USB task, or a SCPI task flushing through UsbCdc_FlushWriteBuffer (a stream
+ * stop over TCP runs on the WiFi task). Two such writers racing only skew the
+ * age; the latch itself is unchanged. Reads 0 for up to one tick after the
+ * latch is set. */
 static volatile uint32_t gUsbWriteStalledSinceMs = 0;
 
 #include "Util/StreamingBufferPool.h"
