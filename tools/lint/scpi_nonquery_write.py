@@ -1845,7 +1845,9 @@ def analyse(root, scpi_c, declared_indirect=frozenset()):
         # libscpi's own table callbacks resolve (it is indexed), so a callback
         # landing here is defined NOWHERE we read -- and is refused unless
         # declared against a checked reason.
-        if not nodes and "?" not in pattern:
+        # r8: a query is a pattern whose LAST character is '?' (libscpi
+        # utils.c:522, matchCommand); `SYST:OPTIONAL[?]` is not one.
+        if not nodes and not pattern.endswith("?"):
             unresolved.add((pattern, cb))
             continue
         hit = next((n for n in nodes if n in reaches), None)
@@ -1853,7 +1855,7 @@ def analyse(root, scpi_c, declared_indirect=frozenset()):
             continue
         route = reaches[hit]
         where = "directly" if route == hit else "via %s" % route[1]
-        if "?" in pattern:
+        if pattern.endswith("?"):
             qwrites.append((pattern, cb, where))
         else:
             findings.append((pattern, cb, where))
@@ -1862,7 +1864,7 @@ def analyse(root, scpi_c, declared_indirect=frozenset()):
     # a non-query callback can reach. Elsewhere an unresolved indirection
     # cannot change this gate's verdict, and refusing on it would be noise.
     examined = set()
-    frontier = [n for p, cb in rows if "?" not in p
+    frontier = [n for p, cb in rows if not p.endswith("?")
                 for n in g.by_name.get(cb, [])]
     while frontier:
         node = frontier.pop()
@@ -1883,7 +1885,7 @@ def analyse(root, scpi_c, declared_indirect=frozenset()):
     stats = {"files": len(files), "libscpi_files": len(lib),
              "functions": len(g.bodies) - len(g.macros),
              "macros": len(g.macros), "registrations": len(rows),
-             "non_query": sum(1 for p, _ in rows if "?" not in p),
+             "non_query": sum(1 for p, _ in rows if not p.endswith("?")),
              "writers": len(g.writes), "examined": len(examined),
              "indirect": sorted(indirect), "unresolved": sorted(unresolved),
              "external": sorted(external)}
@@ -2283,6 +2285,23 @@ static scpi_result_t CbQuery(scpi_t * context) {
     return SCPI_RES_OK;
 }
 '''), []),
+
+    # r8 (audit r7 finding 2): libscpi (utils.c:522) treats a pattern as a
+    # query only when its LAST character is '?', so an optional `[?]` suffix
+    # is a NON-query. The plain `SYST:X?` writer beside it is the control.
+    ("a writer on a pattern with an optional [?] suffix is REFUSED",
+     _case('    {.pattern = "SYST:OPTIONAL[?]", .callback = CbOpt,},\n'
+           '    {.pattern = "SYST:X?", .callback = CbXq,},',
+           '''
+static scpi_result_t CbOpt(scpi_t * context) {
+    SCPI_ResultInt(context, 7);
+    return SCPI_RES_OK;
+}
+static scpi_result_t CbXq(scpi_t * context) {
+    SCPI_ResultInt(context, 8);
+    return SCPI_RES_OK;
+}
+'''), ["SYST:OPTIONAL[?]"]),
 
     ("a non-query callback that writes NOTHING passes",
      _case('    {.pattern = "SYST:QUIET", .callback = CbQuiet,},',
