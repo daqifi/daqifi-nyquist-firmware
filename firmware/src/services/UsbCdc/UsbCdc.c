@@ -61,6 +61,10 @@ uint64_t UsbCdc_GetWireBytesSent(void)
     return v;
 }
 
+/* #1234: ms since boot when the #525 write-stall latch was last set from
+ * clear. Written by the USB task only, just before it sets the latch. */
+static volatile uint32_t gUsbWriteStalledSinceMs = 0;
+
 #include "Util/StreamingBufferPool.h"
 #include "Util/CoherentPool.h"
 #include "HAL/BQ24297/BQ24297.h"
@@ -74,6 +78,28 @@ uint64_t UsbCdc_GetWireBytesSent(void)
  * Finalizes a write operation by clearing the buffer for additional content 
  */
 static UsbCdcData_t gRunTimeUsbSttings __attribute__((coherent));
+
+/* #1234: USB write state for SYST:STR:STATS?, so a client on another
+ * transport (TCP) can tell, while USB is not answering, whether the #525
+ * write-stall latch is set (stalled), whether a transfer is still waiting for
+ * its WRITE_COMPLETE (inFlight; UsbCdc_BeginWrite sends nothing new, a SCPI
+ * reply included, until it completes), and how long the latch has been set
+ * (ageMs, 0 when clear). The latch clears on that WRITE_COMPLETE
+ * (UsbCdc_FinalizeWrite) or on a DTR assert (SET_CONTROL_LINE_STATE). One
+ * critical section, the same guard UsbCdc_GetWireBytesSent uses against the
+ * WRITE_COMPLETE ISR. */
+void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs)
+{
+    taskENTER_CRITICAL();
+    const bool st = gRunTimeUsbSttings.writeStalled;
+    const bool fl = (gRunTimeUsbSttings.writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID);
+    const uint32_t since = gUsbWriteStalledSinceMs;
+    const uint32_t nowMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+    taskEXIT_CRITICAL();
+    *stalled = st;
+    *inFlight = fl;
+    *ageMs = st ? (nowMs - since) : 0U;
+}
 static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
 
 /* A write DMA that hasn't completed within this long means the host has
@@ -705,6 +731,9 @@ static bool UsbCdc_WaitForWrite(UsbCdcData_t* client) {
         // stays responsive, and new stream data is dropped+counted meanwhile.
         // The connection is never disrupted (throttle-and-drop, not close).
         if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(USBCDC_WRITE_STALL_MS)) {
+            if (!client->writeStalled) {   // #1234: time the latch from clear
+                gUsbWriteStalledSinceMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+            }
             client->writeStalled = true;  // #525: latch — see field doc
             LOG_E_ONCE(LOG_ONCE_USB_WRITE_STUCK,
                        "USB write stalled (host not reading) - dropping until drained");
@@ -1142,6 +1171,9 @@ bool UsbCdc_FlushWriteBuffer(void) {
                 // #525: host stopped draining — bail without blocking/cancel.
                 // The in-flight transfer completes when the host resumes; the
                 // task stays responsive and the connection is preserved.
+                if (!client->writeStalled) {   // #1234: time the latch from clear
+                    gUsbWriteStalledSinceMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+                }
                 client->writeStalled = true;  // #525: latch — see field doc
                 LOG_E_ONCE(LOG_ONCE_USB_FLUSH_STUCK,
                            "USB flush: host not reading - deferring");
