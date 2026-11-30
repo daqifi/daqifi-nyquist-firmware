@@ -29,6 +29,7 @@
 #include "services/streaming.h"
 #include "SCPIInterface.h"
 #include "../sd_card_services/sd_card_manager.h"
+#include "../sd_card_services/sd_get_frame.h"  /* fw#1265: sd_get_tag_parse */
 #include "../wifi_services/wifi_tcp_server.h"  /* #598 ContextIsTcp */
 #include "../wifi_services/wifi_manager.h"     /* #589 FW-update owner */
 #include "app_freertos.h"                       /* #589 live SPI-owner test */
@@ -1245,6 +1246,33 @@ scpi_result_t SCPI_StorageSDCrcGet(scpi_t * context) {
     return SCPI_RES_ERR;
 }
 
+/* Defined further down with the #854 reasoning; the tagged-GET refusal below
+ * asks the same question. */
+static bool SD_StreamingIsLive(void);
+
+/* SYSTem:STORage:SD:GET "<file>"[,<tag>]
+ *
+ * fw#1265: with a tag the SD task answers `#SDGET <tag>\r\n`, an IEEE 488.2
+ * definite-length block of the file's `<n>` bytes, then `__END_OF_FILE__ OK <n>`
+ * or `__END_OF_FILE__ FAILED <reason>` (docs/SD_SUBSYSTEM.md has the grammar;
+ * sd_get_frame.h is the implementation). Without a tag it behaves exactly as it
+ * did before #1265.
+ *
+ * THE CONTRACT (this is the command's help text: this firmware stores no
+ * per-command help, and HELP only lists the patterns). THE HOST MUST STAY QUIET
+ * from sending a tagged GET until it has read the end line. The firmware holds
+ * no output and queues no verdict, so anything sent in the meantime behaves as
+ * it does for an untagged GET and may land inside the block. A host should
+ * also pick a fresh tag for every request, so a reply cannot be mistaken for an
+ * earlier one's.
+ *
+ * Tag: a plain decimal 0..4294967295 (0 is a real tag). A negative, malformed or
+ * out-of-range tag is refused here, before anything is claimed or armed.
+ *
+ * A TAGGED GET IS REFUSED (-221, no SD activity) while a stream is running:
+ * a stream writes to the same transport unprompted, and would land inside the
+ * block. An UNTAGGED GET during a stream is unchanged (see the PR for what that
+ * does on each interface). */
 scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     /* #747: NULL, not indeterminate. SCPI_ParamCharacters(..., mandatory=false)
      * leaves pBuff untouched when the argument is omitted, and the operand
@@ -1314,6 +1342,70 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
      * prefix the device itself emitted. */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
 
+    /* fw#1265: the OPTIONAL tag, the 2nd parameter. Whether one was given is
+     * its own flag: tag 0 is a real tag.
+     *
+     * With no 2nd parameter SCPI_Parameter(..., FALSE) returns FALSE, pushes
+     * nothing and leaves the token PROGRAM_MNEMONIC (libscpi parser.c, the
+     * `state->pos >= buffer + len` branch), so an untagged GET passes through
+     * here unchanged. FALSE with token type UNKNOWN is the other kind of FALSE,
+     * a 2nd parameter that would not lex: libscpi has already pushed its error,
+     * and the GET is refused rather than silently downgraded to an untagged
+     * one the host would then wait on for a header that never comes.
+     *
+     * The token's TEXT is parsed by sd_get_tag_parse and not converted by
+     * SCPI_ParamToInt32, which saturates and reports success. All of this runs
+     * before the #829 claim and before anything is armed, so a refusal costs
+     * one error and no transfer. */
+    bool haveTag = false;
+    uint32_t tagValue = 0u;
+    scpi_parameter_t tagTok;
+    if (SCPI_Parameter(context, &tagTok, FALSE)) {
+        haveTag = true;
+        if (!SCPI_ParamIsNumber(&tagTok, FALSE)) {
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_TYPE_ERROR);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        switch (sd_get_tag_parse(tagTok.ptr, (size_t) tagTok.len, &tagValue)) {
+        case SD_GET_TAG_OK:
+            break;
+        case SD_GET_TAG_RANGE:
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        case SD_GET_TAG_NEGATIVE:
+        case SD_GET_TAG_MALFORMED:
+        default:
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+    } else if (tagTok.type == SCPI_TOKEN_UNKNOWN) {
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+
+    /* fw#1265: a TAGGED GET is refused while a stream is running, with no SD
+     * activity (nothing claimed, opened or written). A tagged transfer
+     * promises the bytes between its header and end line are the file; a
+     * running stream writes to the same transport unprompted, from another
+     * task, and would land inside the block. -221 "Settings conflict": the
+     * request conflicts with the stream, and unlike the -200 this handler uses
+     * for "SD busy" a host can tell the two apart.
+     *
+     * An UNTAGGED GET makes no such promise and is not refused here; see the
+     * PR for what it does today. A stream that STARTS after this check is not
+     * caught (no hook in the streaming start, by design): it is the host's
+     * part of the contract above. */
+    if (haveTag && SD_StreamingIsLive()) {
+        LOG_E("[SD] GET tag %u refused: streaming is live - SYST:STR:STOP first",
+              (unsigned) tagValue);
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+
     /* #829: claim before the operand and replyTarget writes below. replyTarget
      * decides which interface this file is delivered to, so a lost race here
      * sends a client's file to the OTHER transport. The two validation paths
@@ -1345,6 +1437,12 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         snprintf(pSDCardRuntimeConfig->opFile, sizeof(pSDCardRuntimeConfig->opFile),
                  "%s", pSDCardRuntimeConfig->file);
     }
+    /* fw#1265: BOTH fields on every armed GET, under the claim, so a previous
+     * tagged GET cannot leak its tag into this one. The earlier bails release
+     * the claim and return before arming, so `mode` never becomes READ on those
+     * paths and the fields are never read stale. */
+    pSDCardRuntimeConfig->opGetTag = haveTag ? tagValue : 0u;
+    pSDCardRuntimeConfig->opGetTagValid = haveTag;
     /* #598: route the async file data back to the interface that asked.
      * #599: capture the requesting TCP connection's generation so the SD
      * reply can't leak into a different client that later inherits the slot. */

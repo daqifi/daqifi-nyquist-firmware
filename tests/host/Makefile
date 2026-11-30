@@ -5613,8 +5613,35 @@ $(ARMREFUSE_BIN): test_936_bench_arm_refusal.c test_framework.h $(SD_BENCH_SRC) 
 # extraction, the mutants and the per-region sha256 drift pin all live there, so
 # there is ONE extraction rule and it fails loudly (exit 2 = REFUSED, never a pass).
 ARMEXIT_BIN := run_1160_tests
-$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES)
+# fw#1265: defined HERE, ahead of its first use as a prerequisite (see the
+# README on why a later definition would silently drop the dependency). The
+# #1160 scaffold includes this header for the handler's tag parser.
+SDGETFRAME_HDR := ../../firmware/src/services/sd_card_services/sd_get_frame.h
+$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES) $(SDGETFRAME_HDR)
 	python3 check_1160_arm_exit.py --out $(ARMEXIT_BIN)
+
+# fw#1265: the TAGGED SD:GET. Two binaries, both published only after every one
+# of their mutants is killed (a case that cannot fail is not a case).
+#  - SDGETFRAME_BIN: the REAL sd_get_frame.h (header-only, no firmware
+#    dependencies) driven by a scripted file and transport: header and block
+#    framing, exact length, zero padding on a short read ending
+#    `FAILED read <k>`, `FAILED size <k>` on a size change, the OK path, the
+#    open/buffer failures, abort, a transport that stops, and tag parsing (0,
+#    negative, malformed, out of range). check_1265_mutants.py recompiles it
+#    against 16 mutants of the header.
+#  - SDGETHANDLER_BIN: the REAL text of SCPI_StorageSDGetData, extracted from
+#    SCPIStorageSD.c, against host stand-ins: the tag at the command boundary,
+#    absent = untagged, tag 0 a real tag, the tagged-GET refusal while a stream
+#    runs (no claim, no arm), an untagged GET during a stream unchanged.
+#    10 mutants of the handler text.
+# Neither covers the SD task's glue in sd_card_manager.c (FreeRTOS + FatFs); the
+# untagged statements there are unchanged, and the diff shows it.
+SDGETFRAME_BIN := run_1265_frame_tests
+SDGETHANDLER_BIN := run_1265_handler_tests
+$(SDGETFRAME_BIN): check_1265_mutants.py test_1265_sd_get_frame.c test_framework.h $(SDGETFRAME_HDR) $(RECIPES)
+	python3 check_1265_mutants.py --out $(SDGETFRAME_BIN)
+$(SDGETHANDLER_BIN): check_1265_sd_get_handler.py test_1265_sd_get_handler.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(RECIPES)
+	python3 check_1265_sd_get_handler.py --out $(SDGETHANDLER_BIN)
 
 # #1248: SYSTem:LOG? must not lose a record to a short write. Two layers of
 # REAL code: LogRing.h is included unchanged, and LogMessageDump is spliced
@@ -5791,7 +5818,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN)
 	./$(HIF881_BIN)
@@ -5804,6 +5831,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(SDWRITE_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
+	./$(SDGETFRAME_BIN)
+	./$(SDGETHANDLER_BIN)
 	./$(NVM1153_BIN)
 	./$(NVM1206_BIN)
 	./$(SEQ908_BIN)
@@ -6453,7 +6482,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders

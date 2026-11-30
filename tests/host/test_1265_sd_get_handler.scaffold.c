@@ -1,0 +1,344 @@
+/* ==========================================================================
+ * test_1265_sd_get_handler.scaffold.c -- host stand-ins and cases for the REAL
+ * text of SCPI_StorageSDGetData (fw#1265).
+ *
+ * NOT compiled directly. `check_1265_sd_get_handler.py` fills the
+ * `@@FUNCS@@` placeholder with the handler EXTRACTED VERBATIM from
+ * SCPIStorageSD.c, compiles it against these stand-ins and runs it, then does
+ * the same for each mutant of that text.
+ *
+ * WHAT THIS ESTABLISHES, by running the shipped handler:
+ *   - tag parsing at the command boundary: tag 0 is a real tag, negative /
+ *     malformed / out-of-range / non-numeric tags are refused with nothing
+ *     claimed or armed, an absent tag is an untagged GET;
+ *   - the tagged-GET refusal while a stream runs: -221, and NO SD activity (no
+ *     claim, no arm, `mode` untouched);
+ *   - an untagged GET during a stream is NOT refused (unchanged from main);
+ *   - the tag and its validity flag are written on every armed GET, so a tagged
+ *     GET cannot leak its tag into the next untagged one.
+ *
+ * WHAT IT DOES NOT ESTABLISH: libscpi's own lexing (the stand-in for
+ * SCPI_Parameter replays what libscpi's source says it returns), the SD task,
+ * and anything on the wire -- that is test_1265_sd_get_frame.c and hardware.
+ * ========================================================================== */
+#include "test_framework.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define STUB __attribute__((unused)) static
+
+/* ---- libscpi / firmware types, minimal ---------------------------------- */
+typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
+#define SCPI_ERROR_EXECUTION_ERROR (-200)
+#define SCPI_ERROR_SETTINGS_CONFLICT (-221)
+#define SCPI_ERROR_DATA_OUT_OF_RANGE (-222)
+#define SCPI_ERROR_ILLEGAL_PARAMETER_VALUE (-224)
+#define SCPI_ERROR_DATA_TYPE_ERROR (-104)
+#define SCPI_TOKEN_UNKNOWN 0
+#define SCPI_TOKEN_PROGRAM_MNEMONIC 1
+#define SCPI_TOKEN_DECIMAL 2
+#define TRUE 1
+#define FALSE 0
+typedef struct scpi_t scpi_t;
+struct scpi_interface_t {
+    size_t (*write)(scpi_t *context, const char *data, size_t len);
+};
+struct scpi_t {
+    struct scpi_interface_t *interface;
+};
+typedef struct { const char *ptr; int len; int type; } scpi_parameter_t;
+
+#include "../../firmware/src/services/sd_card_services/sd_get_frame.h"
+
+#define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63
+#define SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX 63
+typedef enum {
+    SD_CARD_MANAGER_MODE_NONE = 0,
+    SD_CARD_MANAGER_MODE_READ,
+} sd_card_manager_mode_t;
+typedef enum { SD_CARD_REPLY_USB = 0, SD_CARD_REPLY_WIFI_TCP = 1 } sd_card_reply_t;
+typedef struct {
+    bool enable;
+    sd_card_manager_mode_t mode;
+    sd_card_reply_t replyTarget;
+    uint32_t replyGeneration;
+    char directory[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1];
+    char file[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+    char opFile[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+    uint32_t opGetTag;
+    bool opGetTagValid;
+} sd_card_manager_settings_t;
+
+#define BOARDRUNTIME_SD_CARD_SETTINGS 1
+#define SD_CARD_NOT_ENABLED_ERROR_MSG "\r\nError !! Please Enabled SD Card\r\n"
+#define LOG_E(...) ((void)0)
+#define LOG_D(...) ((void)0)
+#define LOG_SD_BUSY(cmd) ((void)0)
+
+/* ---- observation --------------------------------------------------------- */
+static int gClaims;       /* SD_ClaimOrRefuse                       */
+static int gArms;         /* SD_ArmOrRefuse                         */
+static int gReleases;     /* sd_card_manager_ReleaseClaim           */
+static int gErrorPushes;  /* SCPI_ErrorPush                         */
+static int gLastError;
+static int gRestores;     /* SCPI_RestoreIdleSdBuffers              */
+static bool gArmAccepts;
+static bool gStreamLive;
+
+/* the scripted parameter list */
+typedef enum {
+    TAG_ABSENT,        /* no 2nd parameter                           */
+    TAG_TEXT,          /* a numeric token with gTagText              */
+    TAG_NON_NUMERIC,   /* a token that is not a number (a mnemonic)  */
+    TAG_UNLEXABLE      /* the 2nd parameter would not lex            */
+} tag_kind_t;
+static tag_kind_t gTagKind;
+static const char *gTagText;
+static const char *gFileParam;
+
+static sd_card_manager_settings_t gCfg;
+static size_t gWriteStub(scpi_t *c, const char *d, size_t l) { (void)c; (void)d; return l; }
+static struct scpi_interface_t gIface = { gWriteStub };
+static scpi_t gCtx = { &gIface };
+
+STUB void *BoardRunTimeConfig_Get(int which) { (void)which; return &gCfg; }
+STUB void SCPI_ErrorPush(scpi_t *c, int e) { (void)c; gErrorPushes++; gLastError = e; }
+STUB void sd_card_manager_ReleaseClaim(void) { gReleases++; }
+STUB bool sd_card_manager_IsBusy(void) { return false; }
+STUB bool sd_card_manager_ReadBufferReady(void) { return true; }
+STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return false; }
+STUB uint32_t wifi_tcp_server_GetConnGeneration(void) { return 0u; }
+STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
+STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
+STUB bool SCPI_RestoreIdleSdBuffers(void) { gRestores++; return true; }
+STUB bool SD_ValidatePathParam(const char *p, size_t n) { (void)p; (void)n; return true; }
+STUB const char *SD_StripConfiguredDir(const char *p, size_t *n, const char *dir) {
+    (void)n; (void)dir;
+    return p;
+}
+STUB bool SD_StreamingIsLive(void) { return gStreamLive; }
+STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) { (void)c; (void)cmd; gClaims++; return true; }
+STUB bool SD_ArmOrRefuse(scpi_t *c, const char *cmd, sd_card_manager_settings_t *cfg) {
+    (void)c; (void)cmd;
+    gArms++;
+    if (!gArmAccepts) {
+        cfg->mode = SD_CARD_MANAGER_MODE_NONE;
+        return false;
+    }
+    return true;
+}
+
+STUB int SCPI_ParamCharacters(scpi_t *c, const char **buf, size_t *len, int mandatory) {
+    (void)c; (void)mandatory;
+    if (gFileParam == NULL) {
+        return 0;
+    }
+    *buf = gFileParam;
+    *len = strlen(gFileParam);
+    return 1;
+}
+
+/* What libscpi's SCPI_Parameter(..., FALSE) returns, per its source
+ * (libscpi/src/parser.c): no parameter left -> FALSE, nothing pushed, token
+ * PROGRAM_MNEMONIC; a parameter that lexes -> TRUE; one that does not -> FALSE,
+ * token UNKNOWN, and libscpi pushes its own error (modelled by the caller of
+ * this stand-in not seeing a push from the handler). */
+STUB int SCPI_Parameter(scpi_t *c, scpi_parameter_t *p, int mandatory) {
+    (void)c; (void)mandatory;
+    p->ptr = NULL; p->len = 0; p->type = SCPI_TOKEN_UNKNOWN;
+    switch (gTagKind) {
+    case TAG_ABSENT:
+        p->type = SCPI_TOKEN_PROGRAM_MNEMONIC;
+        return 0;
+    case TAG_UNLEXABLE:
+        return 0;
+    case TAG_NON_NUMERIC:
+        p->ptr = "abc"; p->len = 3; p->type = SCPI_TOKEN_PROGRAM_MNEMONIC;
+        return 1;
+    case TAG_TEXT:
+    default:
+        p->ptr = gTagText; p->len = (int) strlen(gTagText);
+        p->type = SCPI_TOKEN_DECIMAL;
+        return 1;
+    }
+}
+STUB int SCPI_ParamIsNumber(scpi_parameter_t *p, int suffix) {
+    (void)suffix;
+    return p->type == SCPI_TOKEN_DECIMAL;
+}
+
+/* ======================= REAL TEXT, extracted verbatim ===================== */
+/*@@FUNCS@@*/
+
+/* ============================== the cases ================================== */
+static void reset(void) {
+    gClaims = gArms = gReleases = gErrorPushes = gLastError = gRestores = 0;
+    gArmAccepts = true;
+    gStreamLive = false;
+    gTagKind = TAG_ABSENT;
+    gTagText = "";
+    gFileParam = "f.csv";
+    memset(&gCfg, 0, sizeof gCfg);
+    gCfg.enable = true;
+}
+
+static scpi_result_t get_with_tag(const char *tag) {
+    gTagKind = TAG_TEXT;
+    gTagText = tag;
+    return SCPI_StorageSDGetData(&gCtx);
+}
+
+/* a refusal at the command boundary: error, and NOTHING claimed, armed or
+ * released -- the transfer never started. */
+static void expect_refused(scpi_result_t r, int code) {
+    ASSERT_EQ(r, SCPI_RES_ERR);
+    ASSERT_EQ(gLastError, code);
+    ASSERT_EQ(gErrorPushes, 1);
+    ASSERT_EQ(gClaims, 0);
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gReleases, 0);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+}
+
+TEST(untagged_get_arms_an_untagged_read) {
+    reset();
+    gCfg.opGetTag = 99u;           /* stale values from an earlier GET */
+    gCfg.opGetTagValid = true;
+    ASSERT_EQ(SCPI_StorageSDGetData(&gCtx), SCPI_RES_OK);
+    ASSERT_EQ(gErrorPushes, 0);
+    ASSERT_EQ(gClaims, 1);
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+    ASSERT_FALSE(gCfg.opGetTagValid);   /* absent = untagged, not tag 0 */
+    ASSERT_EQ(gCfg.opGetTag, 0);
+    ASSERT_TRUE(strcmp(gCfg.opFile, "f.csv") == 0);
+}
+
+TEST(tagged_get_arms_with_the_tag) {
+    reset();
+    ASSERT_EQ(get_with_tag("20451"), SCPI_RES_OK);
+    ASSERT_EQ(gErrorPushes, 0);
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+    ASSERT_TRUE(gCfg.opGetTagValid);
+    ASSERT_EQ(gCfg.opGetTag, 20451);
+}
+
+TEST(tag_zero_is_a_tag_not_an_absence) {
+    reset();
+    gCfg.opGetTag = 99u;
+    ASSERT_EQ(get_with_tag("0"), SCPI_RES_OK);
+    ASSERT_TRUE(gCfg.opGetTagValid);
+    ASSERT_EQ(gCfg.opGetTag, 0);
+}
+
+TEST(plus_sign_and_the_full_uint32_range_are_accepted) {
+    reset();
+    ASSERT_EQ(get_with_tag("+5"), SCPI_RES_OK);
+    ASSERT_EQ(gCfg.opGetTag, 5);
+    reset();
+    ASSERT_EQ(get_with_tag("4294967295"), SCPI_RES_OK);
+    ASSERT_EQ((long long) gCfg.opGetTag, 4294967295LL);
+}
+
+TEST(a_tagged_get_does_not_leak_its_tag_into_the_next_untagged_get) {
+    reset();
+    ASSERT_EQ(get_with_tag("77"), SCPI_RES_OK);
+    ASSERT_TRUE(gCfg.opGetTagValid);
+    gCfg.mode = SD_CARD_MANAGER_MODE_NONE;       /* the SD task finished it */
+    gTagKind = TAG_ABSENT;
+    ASSERT_EQ(SCPI_StorageSDGetData(&gCtx), SCPI_RES_OK);
+    ASSERT_FALSE(gCfg.opGetTagValid);
+    ASSERT_EQ(gCfg.opGetTag, 0);
+}
+
+TEST(negative_tag_is_refused_at_the_command_boundary) {
+    reset();
+    expect_refused(get_with_tag("-1"), SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+}
+
+TEST(malformed_tags_are_refused_at_the_command_boundary) {
+    static const char *const bad[] = { "7abc", "007", "#H10", "1e9", "1.5", "+" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        reset();
+        expect_refused(get_with_tag(bad[i]), SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+    }
+}
+
+TEST(out_of_range_tag_is_refused_not_saturated) {
+    reset();
+    expect_refused(get_with_tag("4294967296"), SCPI_ERROR_DATA_OUT_OF_RANGE);
+    reset();
+    expect_refused(get_with_tag("99999999999999999999"), SCPI_ERROR_DATA_OUT_OF_RANGE);
+}
+
+TEST(a_non_numeric_tag_is_a_type_error) {
+    reset();
+    gTagKind = TAG_NON_NUMERIC;
+    expect_refused(SCPI_StorageSDGetData(&gCtx), SCPI_ERROR_DATA_TYPE_ERROR);
+}
+
+TEST(an_unlexable_tag_is_refused_not_downgraded_to_untagged) {
+    reset();
+    gTagKind = TAG_UNLEXABLE;
+    scpi_result_t r = SCPI_StorageSDGetData(&gCtx);
+    ASSERT_EQ(r, SCPI_RES_ERR);
+    ASSERT_EQ(gClaims, 0);
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_EQ(gErrorPushes, 0);   /* libscpi already pushed the specific error */
+}
+
+TEST(tagged_get_is_refused_while_streaming_with_no_sd_activity) {
+    reset();
+    gStreamLive = true;
+    gCfg.opGetTagValid = false;
+    expect_refused(get_with_tag("5"), SCPI_ERROR_SETTINGS_CONFLICT);
+    ASSERT_FALSE(gCfg.opGetTagValid);   /* nothing was stored either */
+}
+
+TEST(tagged_get_zero_is_refused_while_streaming_too) {
+    reset();
+    gStreamLive = true;
+    expect_refused(get_with_tag("0"), SCPI_ERROR_SETTINGS_CONFLICT);
+}
+
+TEST(untagged_get_during_a_stream_is_not_refused_unchanged_from_main) {
+    reset();
+    gStreamLive = true;
+    ASSERT_EQ(SCPI_StorageSDGetData(&gCtx), SCPI_RES_OK);
+    ASSERT_EQ(gErrorPushes, 0);
+    ASSERT_EQ(gClaims, 1);
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+}
+
+TEST(tagged_get_is_admitted_when_no_stream_runs) {
+    reset();
+    gStreamLive = false;
+    ASSERT_EQ(get_with_tag("5"), SCPI_RES_OK);
+    ASSERT_EQ(gClaims, 1);
+    ASSERT_EQ(gArms, 1);
+}
+
+int main(void) {
+    RUN(untagged_get_arms_an_untagged_read);
+    RUN(tagged_get_arms_with_the_tag);
+    RUN(tag_zero_is_a_tag_not_an_absence);
+    RUN(plus_sign_and_the_full_uint32_range_are_accepted);
+    RUN(a_tagged_get_does_not_leak_its_tag_into_the_next_untagged_get);
+    RUN(negative_tag_is_refused_at_the_command_boundary);
+    RUN(malformed_tags_are_refused_at_the_command_boundary);
+    RUN(out_of_range_tag_is_refused_not_saturated);
+    RUN(a_non_numeric_tag_is_a_type_error);
+    RUN(an_unlexable_tag_is_refused_not_downgraded_to_untagged);
+    RUN(tagged_get_is_refused_while_streaming_with_no_sd_activity);
+    RUN(tagged_get_zero_is_refused_while_streaming_too);
+    RUN(untagged_get_during_a_stream_is_not_refused_unchanged_from_main);
+    RUN(tagged_get_is_admitted_when_no_stream_runs);
+    return TEST_SUMMARY();
+}

@@ -175,6 +175,78 @@ failed:
   queue tells them apart. A tool that reports "0 bytes, no error" without
   having read `SYST:ERR?` has not established that the file was empty.
 
+### Tagged SD:GET: a start and an end the host can find (#1265)
+
+`SYST:STOR:SD:GET "<file>",<tag>` answers with explicit framing instead of
+leaving the host to guess where the file begins and ends. **Without a tag the
+command behaves exactly as above**, byte for byte; a host opts in by passing one.
+
+```
+SYST:STOR:SD:GET "f.csv",20451
+#SDGET 20451\r\n#6177582<177582 bytes>__END_OF_FILE__ OK 177582\r\n
+```
+
+- **The tag** is chosen by the host: a plain decimal `0`..`4294967295` (`0` is a
+  real tag; an optional leading `+` is accepted). A negative, malformed,
+  leading-zero, `#H`/`#B` or out-of-range tag is refused at the command boundary
+  with `-224` (`-222` out of range, `-104` not a number) and nothing is armed. It
+  is parsed from the token's text (`sd_get_tag_parse`) because libscpi's integer
+  conversion saturates and reports success.
+- **The header** is `#SDGET <tag>` CRLF. Everything the host receives before it
+  (echo, prompt, another connection's leftovers) is skipped unread. Use a fresh
+  tag for each request so a reply cannot be mistaken for an earlier one's.
+- **The block** is an IEEE 488.2 definite-length block `#<d><n>`: `<d>` is the
+  number of digits of `<n>`, `<n>` the file size measured when the file was
+  opened. The host reads exactly `<n>` bytes without looking at them. A file of
+  1,000,000,000 bytes or more cannot be framed and ends `FAILED size 0`.
+- **The end line** is written by the SD task right after the block, on every exit
+  path, from one function (`sd_get_finish`, `sd_get_frame.h`). It keeps the bare
+  `__END_OF_FILE__` token as its prefix.
+
+  | End line | Meaning |
+  |---|---|
+  | `__END_OF_FILE__ OK <n>` | exactly `<n>` real file bytes were sent |
+  | `__END_OF_FILE__ FAILED read <k>` | a read error or a short read; `<k>` real bytes were sent |
+  | `__END_OF_FILE__ FAILED size <k>` | the file's size changed between open and the end (or it cannot be framed, `<k>` = 0) |
+  | `__END_OF_FILE__ FAILED abort <k>` | `SYST:STOR:SD:ABORt`; `<k>` real bytes were sent |
+  | `__END_OF_FILE__ FAILED open` | the file could not be opened (the `-256`/`-257`/`-250` deferred error is latched as above) |
+  | `__END_OF_FILE__ FAILED buffer` | no usable read buffer |
+
+- **Padding keeps the framing exact; the end line makes it identifiable.** When
+  fewer than `<n>` real bytes were sent, the block is zero-padded up to `<n>` so
+  the host's blind read still lands on the end line, and the end line says
+  `FAILED`. Padded bytes never yield `OK`. There is deliberately no wall-clock
+  budget on the padding: a budget cannot tell a stopped reader from a slow one,
+  and a slow reader cut off mid-block would read the end line as file data.
+- **A failure before any data** (open, buffer, unframeable size) is one message:
+  `#SDGET <tag>` CRLF, the empty block `#10`, then `FAILED <reason>`. A host that
+  skips to its own header reads a header, zero block bytes and a verdict.
+- **If the transport stops accepting bytes** (the host stopped reading, or the
+  connection is gone) the transfer ends with **no end line**: one written into a
+  block known to be short would be read as file data. The shim gives up after
+  about 10 s without progress and the SD task goes idle.
+
+**The contract: the host must stay quiet from sending a tagged GET until it has
+read the end line.** The firmware holds no output and queues no verdict, so
+anything sent in the meantime behaves as it does for an untagged GET and may land
+inside the block. A host should also treat a tagged GET that sends no header
+within its own timeout as failed: exits before the READ state (a card that will
+not mount, a power-down) do not write an end line, as for an untagged GET.
+
+**A tagged GET is refused while a stream is running** (`-221 Settings
+conflict`, no SD activity: nothing is claimed, opened or written): a running
+stream writes to the same transport unprompted and would land inside the block.
+A stream that is started after a tagged GET was admitted is not caught; stopping
+streaming before the GET is the host's part of the contract. An **untagged** GET
+during a stream is unchanged: it is refused over a WiFi stream
+(`SD_RefuseIfSuspended`, `-200`) and while an SD-logging stream holds the SD
+write mode (`sd_card_manager_IsBusy`, `-200`), and otherwise runs and shares the
+transport with the stream.
+
+Tests: `tests/host/test_1265_sd_get_frame.c` (the real header),
+`tests/host/check_1265_sd_get_handler.py` (the real handler text), both with
+mutants.
+
 **CSV Headers:** ⚠️ **every split file carries its own header, including
 continuations.** The bullet here used to say "Split files: Data rows only (no
 headers) - simplifies merging". That is wrong and has been for some time —
