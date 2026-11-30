@@ -5652,7 +5652,7 @@ $(SDGETHANDLER_BIN): check_1265_sd_get_handler.py test_1265_sd_get_handler.scaff
 # the handler arms. check_1265_sd_get_parse.py publishes it only after all of
 # its mutants are killed.
 SDGETPARSE_BIN := run_1265_parse_tests
-$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
+$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
 	python3 check_1265_sd_get_parse.py --out $(SDGETPARSE_BIN)
 
 # #1248: SYSTem:LOG? must not lose a record to a short write. Two layers of
