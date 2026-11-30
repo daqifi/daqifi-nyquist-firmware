@@ -23,9 +23,9 @@
  * (SYST:STOR:SD:PROTect 1). The SD driver holds the shared SPI bus for a
  * whole request, and with CRC on it writes every block as its own CMD24, so
  * a 64 KB write (128 blocks) held the bus 1.0-2.3 s on the bench, past the
- * WINC driver's ~100 ms add-retry budget. Four sectors keep a typical hold
- * to tens of ms and match the aligned-copy path below, which already submits
- * SYS_FS_FAT_ALIGNED_BUFFER_LEN (2048 B) at a time. With CRC off (PROTect 0)
+ * WINC driver's ~100 ms add-retry budget. A 4-sector request is four
+ * CMD24s, a thirty-second of that, and matches the aligned-copy path below,
+ * which already submits SYS_FS_FAT_ALIGNED_BUFFER_LEN (2048 B) at a time. With CRC off (PROTect 0)
  * a request goes out as one CMD25 and stays uncapped. */
 #define DISKIO_CRC_WRITE_MAX_SECTORS  4U
 
