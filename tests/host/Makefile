@@ -3078,6 +3078,11 @@ $(REPLYBUF_BIN): test_1098_scpi_reply_buffer_pairing.c test_framework.h \
 	        exit 1; }
 	$(CC) $(CFLAGS) -o $(REPLYBUF_BIN) test_1098_scpi_reply_buffer_pairing.c
 
+# #1353: the vendored parser.c calls SCPI_DispatchEnter/Exit around every
+# callback. A harness that links the real parser.c without SCPIInterface.c
+# links this pass-through (pre-#1353 dispatch, not a test of the gate).
+SCPI_DISPATCH_STUB := stubs/scpi_dispatch_passthrough.c
+
 SCPI999_WIRING_GUARD := check_999_createscpicontext_wiring.sh
 SCPI999_ARG_EXTRACTOR := extract_call_args.pl
 SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
@@ -3085,7 +3090,8 @@ SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
 $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(SCPI999_WIRING_GUARD) \
-                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES)
+                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES) \
+                $(SCPI_DISPATCH_STUB)
 	@# extract_call_args.pl decides whether the caller checks below and
 	@# check_999_createscpicontext_wiring.sh's check (c) can fail at all: they
 	@# ask it for a call's own arguments and then require EQUALITY of one whole
@@ -3234,7 +3240,8 @@ $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
 	       exit 1; }
 	@bash check_999_createscpicontext_wiring.sh $(SCPI_INTERFACE_C)
 	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
-	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) -lm
+	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) \
+	    $(SCPI_DISPATCH_STUB) -lm
 
 # Every suite, and every one of the seven binaries. Third merge around this
 # same block (fw#961 JSONESC_BIN, fw#983 SUSPEND_BIN, fw#913 SPI913_BIN --
@@ -5652,7 +5659,7 @@ $(SDGETHANDLER_BIN): check_1265_sd_get_handler.py test_1265_sd_get_handler.scaff
 # the handler arms. check_1265_sd_get_parse.py publishes it only after all of
 # its mutants are killed.
 SDGETPARSE_BIN := run_1265_parse_tests
-$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
+$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES) $(SCPI_DISPATCH_STUB)
 	python3 check_1265_sd_get_parse.py --out $(SDGETPARSE_BIN)
 
 # fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport

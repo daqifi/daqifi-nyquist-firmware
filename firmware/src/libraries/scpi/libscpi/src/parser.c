@@ -131,7 +131,7 @@ static size_t writeSemicolon(scpi_t * context) {
  * callback returns, on every outcome of the callback.
  * Recorded with the other vendored patches in docs/BUILD_AND_TOOLCHAIN.md. */
 scpi_bool_t SCPI_DispatchEnter(scpi_t * context);
-void SCPI_DispatchExit(scpi_t * context);
+void SCPI_DispatchExit(const scpi_t * context);
 
 /**
  * Process command

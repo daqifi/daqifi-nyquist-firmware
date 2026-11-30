@@ -34,6 +34,10 @@ LIBSCPI = os.path.join(FW, "libraries", "scpi", "libscpi")
 LIBSCPI_SRCS = [os.path.join(LIBSCPI, "src", n) for n in (
     "error.c", "fifo.c", "ieee488.c", "minimal.c", "parser.c", "units.c",
     "utils.c", "lexer.c", "expression.c")]
+# #1353: parser.c calls SCPI_DispatchEnter/Exit around every callback; this
+# harness links the real parser.c without SCPIInterface.c, so it links the
+# pass-through (pre-#1353 dispatch, not a test of the gate).
+DISPATCH_STUB = os.path.join(HERE, "stubs", "scpi_dispatch_passthrough.c")
 FUNC = "SCPI_StorageSDGetData"
 FUNC_LINE_END = "SCPI_StorageSDGetLineEnd"
 # A revision with no end-of-line release (origin/main, or the round-3 head
@@ -151,7 +155,7 @@ def compile_run(text, workdir, tag):
     cmd = [cc, "-std=gnu11", "-O0", "-g", "-Werror=unused-function",
            "-DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0",
            "-I", HERE, "-I", os.path.join(LIBSCPI, "inc"),
-           "-o", exe, src] + LIBSCPI_SRCS + ["-lm"]
+           "-o", exe, src] + LIBSCPI_SRCS + [DISPATCH_STUB, "-lm"]
     if tag != "base":
         cmd.insert(1, "-w")
     cp = subprocess.run(cmd, capture_output=True, text=True)

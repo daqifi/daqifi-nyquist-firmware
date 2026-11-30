@@ -5053,7 +5053,7 @@ static bool Streaming_SessionLiveLocked(const StreamingRuntimeConfig* pStreamCfg
 }
 
 bool Streaming_TryEnterGatedCommand(void) {
-    StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
+    const StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_STREAMING_CONFIGURATION);
     bool entered;
 
@@ -5093,7 +5093,7 @@ uint32_t Streaming_GetMidStreamRefusals(void) {
 /* One read of the live flags and the interface, in one section, so the two
  * describe the same session. */
 static bool Streaming_LiveOnInterface(bool* pUsb, bool* pWifi) {
-    StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
+    const StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_STREAMING_CONFIGURATION);
     bool live;
     StreamingInterface active;

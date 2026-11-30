@@ -11648,7 +11648,7 @@ scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
     return FALSE;
 }
 
-void SCPI_DispatchExit(scpi_t * context) {
+void SCPI_DispatchExit(const scpi_t * context) {
     /* Only an untagged row was counted by Enter, and Exit is called only when
      * Enter returned TRUE -- so this lowers exactly what Enter raised. */
     if ((context->param_list.cmd->tag &
