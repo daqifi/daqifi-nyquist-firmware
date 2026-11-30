@@ -192,8 +192,12 @@ SYST:STOR:SD:GET "f.csv",20451
   decimal (a string, a number with a suffix such as `5V` or `7abc`, or a
   `#H`/`#B`/`#Q` form), `-224` for a negative tag, leading zeros or an exponent
   or fraction (`1e9`, `1.5`), `-222` above 4294967295, `-108` for a third
-  parameter, and libscpi's own error for a
-  token that does not lex at all. The token's text is parsed by
+  parameter, and `-151` for a parameter list libscpi cannot tokenize as a whole
+  (`"f.csv",5,` or `"f.csv",`, a trailing comma): libscpi hands the handler such a
+  list as an EMPTY one, which would otherwise read as "no filename, no tag" and
+  arm an untagged GET of the configured default file. The `-151` also applies to
+  a malformed UNTAGGED line (it used to read the default file); a well-formed
+  line and a bare `SYST:STOR:SD:GET` are unchanged. The token's text is parsed by
   `sd_get_tag_parse`, because libscpi's integer conversion saturates and reports
   success.
 - **The header** is `#SDGET <tag>` CRLF. Everything the host receives before it

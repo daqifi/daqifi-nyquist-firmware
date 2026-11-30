@@ -5643,6 +5643,18 @@ $(SDGETFRAME_BIN): check_1265_mutants.py test_1265_sd_get_frame.c test_framework
 $(SDGETHANDLER_BIN): check_1265_sd_get_handler.py test_1265_sd_get_handler.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(RECIPES)
 	python3 check_1265_sd_get_handler.py --out $(SDGETHANDLER_BIN)
 
+# fw#1265 round 2: the same handler text behind the REAL libscpi lexer and
+# parser. The stand-in SCPI_Parameter above replays what libscpi's source says;
+# it could not show that a trailing comma (`"f.csv",5,`) collapses the whole
+# parameter list so that both optional reads report "absent" (the r1 audit
+# finding). This binary feeds LITERAL lines through SCPI_Input -> SCPI_Parse
+# (LIBSCPI_SRCS, the list and the defines SCPI999_BIN uses) and observes what
+# the handler arms. check_1265_sd_get_parse.py publishes it only after all of
+# its mutants are killed.
+SDGETPARSE_BIN := run_1265_parse_tests
+$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
+	python3 check_1265_sd_get_parse.py --out $(SDGETPARSE_BIN)
+
 # #1248: SYSTem:LOG? must not lose a record to a short write. Two layers of
 # REAL code: LogRing.h is included unchanged, and LogMessageDump is spliced
 # out of Logger.c (not host-includable: FreeRTOS + libscpi + xc.h) and compiled
@@ -5818,7 +5830,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN)
 	./$(HIF881_BIN)
@@ -5833,6 +5845,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(ARMEXIT_BIN)
 	./$(SDGETFRAME_BIN)
 	./$(SDGETHANDLER_BIN)
+	./$(SDGETPARSE_BIN)
 	./$(NVM1153_BIN)
 	./$(NVM1206_BIN)
 	./$(SEQ908_BIN)
@@ -6482,7 +6495,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders

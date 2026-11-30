@@ -1336,6 +1336,46 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         goto __exit_point;
     }
 
+    /* fw#1265 round 2: a parameter list libscpi's PRELIMINARY parser could not
+     * tokenize reaches this handler as an EMPTY list, not as an error. For
+     * `"f.csv",5,` (a trailing comma) scpiParser_parseAllProgramData
+     * (libscpi parser.c:1459-1489) hits a token it cannot lex, sets the
+     * program-data token to UNKNOWN with length 0 and
+     * `numberOfParameters = -1` (parser.c:1477-1479), and SCPI_Parse points
+     * param_list.lex_state at that zero-length data (parser.c:221-223). Every
+     * optional read below then takes SCPI_Parameter's `pos >= buffer + len`
+     * exit (parser.c:711-718): FALSE, nothing pushed, token PROGRAM_MNEMONIC,
+     * exactly what an ABSENT parameter returns. So both the filename and the tag
+     * read as absent, and the handler would arm an UNTAGGED GET of the
+     * configured default file while the host waits for a `#SDGET` header that
+     * never comes. The field is `context->parser_state.numberOfParameters`
+     * (types.h:260), re-derived for every program unit
+     * (parser.c:1505-1512); it is 0 for a command with no parameters and
+     * never negative for a list that has parameters. ONE well-formed line also
+     * reports -1: a header followed by whitespace and nothing else
+     * (`SYST:STOR:SD:GET ` + CRLF), because parseProgramData finds no token in
+     * the empty remainder. That line has no parameters, not a malformed one, and
+     * on main it reads the default file, so it must stay byte-identical: the
+     * program-data token's `ptr` (set to the first byte after the header's
+     * whitespace, parser.c:1467) tells the two apart, since in the empty case it
+     * points at the line terminator. SCPI_Input NUL-terminates the buffer it
+     * hands to SCPI_Parse (parser.c:322, :338), so the byte is always readable.
+     * -151 is the code libscpi itself raises for a parameter that does not lex
+     * (parser.c:746-748). Before anything is claimed or armed.
+     *
+     * This applies to an UNTAGGED line too, on purpose: the collapse hides
+     * whether the host asked for a tag, and `"f.csv",` on main (4c340b1c) armed
+     * the default file the same way. A WELL-FORMED line is unaffected. */
+    if (context->parser_state.numberOfParameters < 0) {
+        const char *rest = context->parser_state.programData.ptr;
+        if (rest == NULL ||
+            (*rest != '\0' && *rest != '\r' && *rest != '\n' && *rest != ';')) {
+            SCPI_ErrorPush(context, SCPI_ERROR_INVALID_STRING_DATA);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+    }
+
     SCPI_ParamCharacters(context, &pBuff, &fileLen, false);
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. Before the
      * length check, so a max-length name is not rejected for carrying the

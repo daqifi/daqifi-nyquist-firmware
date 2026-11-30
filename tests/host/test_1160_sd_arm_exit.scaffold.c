@@ -43,6 +43,7 @@ typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
 #define SCPI_TOKEN_PROGRAM_MNEMONIC 1
 #define SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA 2
 #define SCPI_ERROR_PARAMETER_NOT_ALLOWED (-108)
+#define SCPI_ERROR_INVALID_STRING_DATA (-151)
 #define TRUE 1
 #define FALSE 0
 #include "../../firmware/src/services/sd_card_services/sd_get_frame.h"
@@ -52,6 +53,9 @@ struct scpi_interface_t {
 };
 struct scpi_t {
     struct scpi_interface_t *interface;
+    /* fw#1265 r2: the preliminary parser's result the GET handler reads
+     * (libscpi types.h scpi_parser_state_t). Zero = a well-formed line. */
+    struct { struct { const char *ptr; } programData; int numberOfParameters; } parser_state;
 };
 
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63

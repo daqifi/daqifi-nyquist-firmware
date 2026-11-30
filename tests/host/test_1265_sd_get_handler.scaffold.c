@@ -43,6 +43,7 @@ typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
 #define SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA 2
 #define SCPI_TOKEN_HEXNUM 3
 #define SCPI_ERROR_PARAMETER_NOT_ALLOWED (-108)
+#define SCPI_ERROR_INVALID_STRING_DATA (-151)
 #define TRUE 1
 #define FALSE 0
 typedef struct scpi_t scpi_t;
@@ -51,6 +52,9 @@ struct scpi_interface_t {
 };
 struct scpi_t {
     struct scpi_interface_t *interface;
+    /* fw#1265 r2: the preliminary parser's result the GET handler reads
+     * (libscpi types.h scpi_parser_state_t). Zero = a well-formed line. */
+    struct { struct { const char *ptr; } programData; int numberOfParameters; } parser_state;
 };
 typedef struct { const char *ptr; int len; int type; } scpi_parameter_t;
 
