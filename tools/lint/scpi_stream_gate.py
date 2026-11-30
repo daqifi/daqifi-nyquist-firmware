@@ -21,6 +21,9 @@ errors"):
      sd_card_manager_* (SPI4, shared with the WINC). Walked over #1277's call
      graph (scpi_nonquery_write.Graph), stopping at libscpi -- whose only way
      back into our code is the transport write that every reply takes.
+     Also: every row whose callback reaches Streaming_BeginSessionStart is
+     tagged SESSION -- untagged, the gate counts it in flight and the claim
+     then refuses it BUSY on every call.
   3. HOOK. processCommand calls SCPI_DispatchEnter before cmd->callback, the
      callback is not reachable on the refusing branch, and SCPI_DispatchExit
      follows the callback. The hooks' prototypes in parser.c match their
@@ -352,6 +355,43 @@ def check_exempt(src_root):
     return problems
 
 
+START_CLAIM = "Streaming_BeginSessionStart"
+
+
+def check_session_claimers(g, rows):
+    """Every row whose callback reaches Streaming_BeginSessionStart must be
+    tagged SCPI_TAG_SESSION.
+
+    An UNTAGGED row is counted in flight by the gate while its callback runs,
+    and Streaming_BeginSessionStart refuses BUSY while that count is non-zero
+    -- so an untagged command that takes the session-start claim would refuse
+    ITSELF, every time. Today only the start family takes it; this keeps a new
+    launcher from shipping that way."""
+    problems = []
+    claim = set(g.by_name.get(START_CLAIM, ()))
+    if not claim:
+        return ["%s() not found in the call graph" % START_CLAIM]
+    for pat, cb, tags in rows:
+        if TAG_SESSION in tags:
+            continue
+        starts = [n for n in g.by_name.get(cb, ())
+                  if not nqw._is_libscpi(n[0])]
+        seen, queue = set(starts), list(starts)
+        while queue:
+            node = queue.pop(0)
+            if node in claim:
+                problems.append(
+                    "%s (%s) reaches %s() but is not tagged SCPI_TAG_SESSION: "
+                    "the gate would count it in flight and the claim would "
+                    "then refuse it BUSY on every call" % (pat, cb, START_CLAIM))
+                break
+            for callee in g.edges(node):
+                if callee not in seen and not nqw._is_libscpi(callee[0]):
+                    seen.add(callee)
+                    queue.append(callee)
+    return problems
+
+
 # ---------------------------------------------------------------------------
 # 3. hook
 # ---------------------------------------------------------------------------
@@ -485,6 +525,7 @@ def run(repo, graph=None):
     rp, examined, builtins = check_reach(graph, rows)
     problems += rp
     problems += check_exempt(os.path.join(repo, "firmware/src"))
+    problems += check_session_claimers(graph, rows)
     problems += check_hook(_read(os.path.join(repo, PARSER_C)), scpi)
     problems += check_quiet(_read(os.path.join(repo, USBCDC_C)),
                             _read(os.path.join(repo, WIFI_TCP_C)),
@@ -642,6 +683,23 @@ def self_test(repo):
     _ck("reach: a stop is not walked", _any(rp, "SYSTem:STReam:STOP"), False)
     _ck("reach: an unresolvable callback is refused, not passed",
         _any(rp, "SCPI_Nowhere has no definition"), True)
+
+    # Session claimers: an untagged row reaching the start claim is refused;
+    # the same row tagged SESSION is not.
+    g2 = nqw.Graph()
+    g2.add_file("services/s.c",
+                "int Streaming_BeginSessionStart(void) { return 0; }\n"
+                "static void launch(void) { Streaming_BeginSessionStart(); }\n"
+                "void SCPI_Launcher(void) { launch(); }\n")
+    g2.build()
+    _ck("claimers: an untagged row reaching the start claim is refused",
+        _any(check_session_claimers(
+            g2, [("SYSTem:NEW:LAUNch", "SCPI_Launcher", frozenset())]),
+            "SYSTem:NEW:LAUNch (SCPI_Launcher) reaches"), True)
+    _ck("claimers: the same row tagged SESSION passes",
+        check_session_claimers(
+            g2, [("SYSTem:NEW:LAUNch", "SCPI_Launcher",
+                  frozenset((TAG_SESSION,)))]), [])
 
     # Exemptions: green on the real tree; an exempt accessor that grows a
     # call is refused. Mutated in a scratch copy of the one file.
