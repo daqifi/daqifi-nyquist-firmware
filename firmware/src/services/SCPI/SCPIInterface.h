@@ -334,30 +334,10 @@ extern "C" {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     }
 
-    /**
-     * #1353: command-table tags read by the mid-stream command gate
-     * (SCPI_DispatchEnter, SCPIInterface.c), set in each row's `.tag` field.
-     *
-     * A row with NEITHER bit is refused with -221 "Settings conflict" while a
-     * session is live in any phase (armed, running, starting, stopping), and
-     * has no effect. That is the default on purpose: a command added to the
-     * table without thinking about streaming is refused mid-stream, never
-     * silently allowed.
-     *
-     * SCPI_TAG_STREAM_OK: allowed during a session. Reserved for queries whose
-     *   callbacks touch no shared bus, heap or task walk; the stop commands;
-     *   the output writes the operator allowed (DIO state/direction, PWM, DAC
-     *   level/update, and their queries); and STATS:CLEar, whose mid-session
-     *   use is intended (Streaming_ClearStats). tools/lint/scpi_stream_gate.py
-     *   pins which rows may carry it.
-     * SCPI_TAG_SESSION: the commands that START a session (START and its alias,
-     *   and the two benchmark launchers). They pass the gate because their own
-     *   claims arbitrate them (Streaming_BeginSessionStart), and they are not
-     *   counted as in flight, because the in-flight count exists to refuse
-     *   them.
-     */
-    #define SCPI_TAG_STREAM_OK  0x1
-    #define SCPI_TAG_SESSION    0x2
+    /* #1353: the command-table tags (SCPI_TAG_STREAM_OK, SCPI_TAG_SESSION,
+     * SCPI_TAG_STANDBY) and the gate's value check live in SCPIGateValue.h,
+     * so tests/host can compile the real decision. */
+    #include "services/SCPI/SCPIGateValue.h"
 
     /**
      * #847: report a refused streaming config-change claim.

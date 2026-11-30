@@ -31,9 +31,10 @@ table row is tagged:
 
 | tag | rows | behaviour |
 |---|---|---|
-| `SCPI_TAG_STREAM_OK` | queries that touch no bus, heap or SD path; the two stop spellings; the output writes (DIO `DIRection`/`STATe`, PWM, `SOURce:VOLTage:LEVel`, `CONFigure:DAC:UPDATE`); `STATS:CLEar` | always runs |
-| `SCPI_TAG_SESSION` | `SYSTem:STReam:START`, `SYSTem:StartStreamData`, `SYSTem:STReam:THRoughput`, `SYSTem:STReam:WIFI:FINd?` | runs; `Streaming_BeginSessionStart` decides (a restart is allowed) |
-| (none) | everything else, `SYSTem:REboot` and the rename/save setters included | refused mid-stream; when idle, runs and is counted in flight |
+| `SCPI_TAG_STREAM_OK` | queries that touch no bus, heap or SD path (the #670 threshold, DIO counter/event, `PRECision?`, status-event and SD/echo/cal state reads among them); the two stop spellings; the output writes (DIO `DIRection`/`STATe`, PWM, `SOURce:VOLTage:LEVel`, `CONFigure:DAC:UPDATE`); the live-measurement clears (`STATS:CLEar`, `CONFigure:ADC:THREshold:CLEar`, `DIO:COUNter:CLEar`) | always runs |
+| `SCPI_TAG_SESSION` | `SYSTem:STReam:START`, `SYSTem:StartStreamData`, `SYSTem:STReam:THRoughput`, `SYSTem:STReam:WIFI:FINd?` | runs; `Streaming_BeginSessionStart` decides. A START while streaming is allowed only as a restart |
+| `SCPI_TAG_STANDBY` | `SYSTem:POWer:STATe` | value `0` (standby) runs mid-stream, uncounted, like a stop; `1` and `2` behave as untagged. Value-checked by `SCPI_GatePassesUncounted` (`SCPIGateValue.h`) |
+| (none) | everything else: `SYSTem:REboot`, the rename/save setters, every SD command but `ENAble?`/`MAXSize?`, and the `CONFigure:VOLTage:PRECision` setter (stop first; it was allowed mid-stream before #1353) | refused mid-stream; when idle, runs and is counted in flight |
 
 - **Where:** `SCPI_DispatchEnter` / `SCPI_DispatchExit` (`SCPIInterface.c`),
   called from libscpi's `processCommand` (a vendored patch, see
@@ -61,7 +62,9 @@ table row is tagged:
   session will use is not settled until it arms. A START's own errors are
   still written on its own transport, before it arms.
 - **Pinned by** `tools/lint/scpi_stream_gate.py` (CI: `scpi-stream-gate.yml`):
-  the tag sets in both directions, that no non-stop `STREAM_OK` callback
+  the tag sets in both directions (and that only `POW:STAT` carries
+  `STANDBY`, value-checked, with Enter and Exit sharing one predicate), that
+  no non-stop `STREAM_OK` callback
   reaches `pvPortMalloc`, `uxTaskGetSystemState`, `WDRV_*`, `m2m_*`,
   `BQ24297_*` or `sd_card_manager_*` (a few struct-read accessors exempt and
   re-verified each run), the hook's placement in `processCommand`, and that

@@ -11,10 +11,14 @@ errors"):
 
   1. TAGS. A row tagged SCPI_TAG_STREAM_OK is a query, or one of a DECLARED
      set of non-queries (the two stop spellings, the output-write class, and
-     STATS:CLEar). A row tagged SCPI_TAG_SESSION is exactly the start family.
-     Both sets are compared in BOTH directions, so adding a non-query to the
+     the live-measurement clears). A row tagged SCPI_TAG_SESSION is exactly
+     the start family, and SCPI_TAG_STANDBY is exactly SYSTem:POWer:STATe.
+     All sets are compared in BOTH directions, so adding a non-query to the
      allowlist, or dropping a stop spelling from it, fails here by name.
-     No other SCPI_TAG_* name exists, and no row carries both.
+     No other SCPI_TAG_* name exists, and no row carries two.
+     The STANDBY exemption is VALUE-checked: Enter and Exit share one
+     predicate, which passes a STANDBY row only through
+     SCPI_GateProgramDataIsZero over the whole program data.
   2. REACH. No STREAM_OK row other than a stop reaches a call the design
      rules out mid-stream: pvPortMalloc, uxTaskGetSystemState, WDRV_*,
      m2m_* (except m2m_wifi_get_state, a struct read), BQ24297_* (I2C) or
@@ -59,7 +63,8 @@ from cdef import AmbiguousDefinition           # noqa: E402
 
 TAG_STREAM_OK = "SCPI_TAG_STREAM_OK"
 TAG_SESSION = "SCPI_TAG_SESSION"
-KNOWN_TAGS = frozenset((TAG_STREAM_OK, TAG_SESSION))
+TAG_STANDBY = "SCPI_TAG_STANDBY"
+KNOWN_TAGS = frozenset((TAG_STREAM_OK, TAG_SESSION, TAG_STANDBY))
 
 # The non-query rows allowed mid-stream, as the table spells them. A query
 # needs no entry here -- it is allowed by being one -- but every NON-query on
@@ -78,11 +83,22 @@ OUTPUT_WRITE_PATTERNS = frozenset((
     "SOURce:VOLTage:LEVel",
     "CONFigure:DAC:UPDATE",
 ))
-OTHER_NONQUERY_PATTERNS = frozenset((
+# Live-measurement clears: each resets a counter or latch the running
+# session keeps, and clearing it mid-session is the point (the coordinator's
+# ruling on #1353 widened the operator's "status and stop" by exactly these).
+LIVE_CLEAR_PATTERNS = frozenset((
     "SYSTem:STReam:STATS:CLEar",
+    "CONFigure:ADC:THREshold:CLEar",
+    "DIO:COUNter:CLEar",
 ))
 STREAM_OK_NONQUERY = STOP_PATTERNS | OUTPUT_WRITE_PATTERNS | \
-    OTHER_NONQUERY_PATTERNS
+    LIVE_CLEAR_PATTERNS
+
+# SCPI_TAG_STANDBY: passes mid-stream only with the value 0 (standby ends the
+# session); 1 and 2 are refused like an untagged row.
+STANDBY_PATTERNS = frozenset((
+    "SYSTem:POWer:STATe",
+))
 
 # The start family: passes the gate and is not counted as in flight, because
 # a running session's own START is a restart (Streaming_BeginSessionStart
@@ -131,6 +147,7 @@ PARSER_C = "firmware/src/libraries/scpi/libscpi/src/parser.c"
 USBCDC_C = "firmware/src/services/UsbCdc/UsbCdc.c"
 WIFI_TCP_C = "firmware/src/services/wifi_services/wifi_tcp_server.c"
 STREAMING_H = "firmware/src/services/streaming.h"
+GATE_VALUE_H = "firmware/src/services/SCPI/SCPIGateValue.h"
 
 _TAG_NAME = re.compile(r"SCPI_TAG_[A-Z_]+")
 
@@ -216,15 +233,18 @@ def table_rows(scpi_src):
 
 def check_tags(rows):
     problems = []
-    stream_ok, session, queries = set(), set(), 0
+    stream_ok, session, standby, queries = set(), set(), set(), 0
     for pat, cb, tags in rows:
         unknown = tags - KNOWN_TAGS
         if unknown:
             problems.append("%s: unknown tag(s) %s -- the gate knows only %s"
                             % (pat, ", ".join(sorted(unknown)),
                                ", ".join(sorted(KNOWN_TAGS))))
-        if TAG_STREAM_OK in tags and TAG_SESSION in tags:
-            problems.append("%s: tagged both STREAM_OK and SESSION" % pat)
+        if len(tags & KNOWN_TAGS) > 1:
+            problems.append("%s: carries more than one gate tag (%s)"
+                            % (pat, ", ".join(sorted(tags & KNOWN_TAGS))))
+        if TAG_STANDBY in tags:
+            standby.add(pat)
         if TAG_SESSION in tags:
             session.add(pat)
         if TAG_STREAM_OK in tags:
@@ -235,7 +255,8 @@ def check_tags(rows):
     for pat in sorted(stream_ok - STREAM_OK_NONQUERY):
         problems.append(
             "%s: a NON-query tagged SCPI_TAG_STREAM_OK that is not a stop, an "
-            "output write or STATS:CLEar. Allowing a setter mid-stream is a "
+            "output write or a live-measurement clear. Allowing a setter "
+            "mid-stream is a "
             "decision (#1353): add it to this checker's declared set and the "
             "wiki's 'allowed while streaming' column, or remove the tag" % pat)
     for pat in sorted(STREAM_OK_NONQUERY - stream_ok):
@@ -252,6 +273,14 @@ def check_tags(rows):
         problems.append("%s: the start family must be tagged SCPI_TAG_SESSION "
                         "(untagged it is refused mid-stream, which turns a "
                         "restart into -221)" % pat)
+    for pat in sorted(standby - STANDBY_PATTERNS):
+        problems.append("%s: tagged SCPI_TAG_STANDBY, which only "
+                        "SYSTem:POWer:STATe may carry -- its value-0 exemption "
+                        "means nothing for another command" % pat)
+    for pat in sorted(STANDBY_PATTERNS - standby):
+        problems.append("%s: must be tagged SCPI_TAG_STANDBY (untagged, "
+                        "standby is refused mid-stream; STREAM_OK would let 1 "
+                        "and 2 through)" % pat)
     if queries < MIN_STREAM_OK_QUERIES:
         problems.append("only %d queries are tagged SCPI_TAG_STREAM_OK (floor "
                         "%d) -- the tags were probably lost, not trimmed"
@@ -472,6 +501,74 @@ def check_hook(parser_src, scpi_src):
 # ---------------------------------------------------------------------------
 # 4. quiet in-band errors
 # ---------------------------------------------------------------------------
+def check_value_gate(scpi_src, gate_h):
+    """The STANDBY exemption is value-checked, and Enter/Exit agree on it."""
+    problems = []
+    s = _strip_comments(scpi_src)
+    h = _strip_comments(gate_h)
+    span = function_body(h, "SCPI_GatePassesUncounted")
+    if span is None:
+        problems.append("SCPI_GatePassesUncounted() not found exactly once in %s"
+                        % GATE_VALUE_H)
+    else:
+        body = h[span[0]:span[1]]
+        if not re.search(r"\(\s*tag\s*&\s*SCPI_TAG_STANDBY\s*\)\s*!=\s*0\s*\)"
+                         r"\s*&&\s*SCPI_GateProgramDataIsZero\s*\(\s*data\s*,"
+                         r"\s*len\s*\)", body):
+            problems.append("SCPI_GatePassesUncounted(): a STANDBY row must pass "
+                            "only as `((tag & SCPI_TAG_STANDBY) != 0) && "
+                            "SCPI_GateProgramDataIsZero(data, len)` -- otherwise "
+                            "POW:STAT 1/2 pass mid-stream")
+        first = re.search(r"\(\s*tag\s*&\s*\(([^)]*)\)\s*\)\s*!=\s*0", body)
+        if first is None or "SCPI_TAG_STANDBY" in first.group(1):
+            problems.append("SCPI_GatePassesUncounted(): its unconditional pass "
+                            "must name only SCPI_TAG_STREAM_OK and "
+                            "SCPI_TAG_SESSION")
+    zspan = function_body(h, "SCPI_GateProgramDataIsZero")
+    if zspan is None:
+        problems.append("SCPI_GateProgramDataIsZero() not found exactly once in "
+                        "%s" % GATE_VALUE_H)
+    elif not re.search(r"return\s+digit\s*&&\s*\(\s*i\s*==\s*len\s*\)\s*;",
+                       h[zspan[0]:zspan[1]]):
+        problems.append("SCPI_GateProgramDataIsZero() no longer ends `return "
+                        "digit && (i == len);` -- it must consume the WHOLE "
+                        "program data, or `0,1` and `01` would pass")
+    uspan = function_body(s, "SCPI_DispatchUncounted")
+    if uspan is None:
+        problems.append("SCPI_DispatchUncounted() not found exactly once in %s"
+                        % SCPI_C)
+    else:
+        ub = s[uspan[0]:uspan[1]]
+        if not re.search(r"SCPI_GatePassesUncounted\s*\(\s*context\s*->\s*"
+                         r"param_list\s*\.\s*cmd\s*->\s*tag\s*,\s*lex\s*->\s*"
+                         r"buffer\s*,", ub):
+            problems.append("SCPI_DispatchUncounted() must pass the row's tag and "
+                            "lex->buffer (the START of the program data -- the "
+                            "read position has moved by the time Exit runs)")
+    for fn, shape, why in (
+            ("SCPI_DispatchEnter",
+             r"\{[^{}]*?\bif\s*\(\s*SCPI_DispatchUncounted\s*\(\s*context"
+             r"\s*\)\s*\)\s*\{\s*return\s+TRUE\s*;\s*\}",
+             "must begin by passing `if (SCPI_DispatchUncounted(context)) "
+             "{ return TRUE; }`"),
+            ("SCPI_DispatchExit",
+             r"\bif\s*\(\s*!\s*SCPI_DispatchUncounted\s*\(\s*context\s*\)\s*\)"
+             r"\s*\{\s*Streaming_ExitGatedCommand\s*\(\s*\)\s*;\s*\}",
+             "must lower the count as `if (!SCPI_DispatchUncounted(context)) "
+             "{ Streaming_ExitGatedCommand(); }` -- the same predicate as Enter, "
+             "or the in-flight count drifts")):
+        span = function_body(s, fn)
+        if span is None:
+            problems.append("%s() not found exactly once in %s" % (fn, SCPI_C))
+            continue
+        body = s[span[0]:span[1]]
+        hit = (re.match(shape, body, re.S) if fn == "SCPI_DispatchEnter"
+               else re.search(shape, body, re.S))
+        if hit is None:
+            problems.append("%s() %s" % (fn, why))
+    return problems
+
+
 def check_quiet(usb_src, tcp_src, streaming_h):
     """The in-band error line is decided by Streaming_Begin*ErrorEcho, which
     serializes the decision against a START arming (audit r1 of #1353), and a
@@ -551,11 +648,12 @@ def run(repo, graph=None):
     problems += check_exempt(os.path.join(repo, "firmware/src"))
     problems += check_session_claimers(graph, rows)
     problems += check_hook(_read(os.path.join(repo, PARSER_C)), scpi)
+    problems += check_value_gate(scpi, _read(os.path.join(repo, GATE_VALUE_H)))
     problems += check_quiet(_read(os.path.join(repo, USBCDC_C)),
                             _read(os.path.join(repo, WIFI_TCP_C)),
                             _read(os.path.join(repo, STREAMING_H)))
     summary = ("%d STREAM_OK queries + %d declared non-queries, %d SESSION "
-               "rows; %d non-stop STREAM_OK callbacks walked clear of %s (%d "
+               "rows, SYSTem:POWer:STATe passing value 0 only; %d non-stop STREAM_OK callbacks walked clear of %s (%d "
                "more are libscpi built-ins); "
                "processCommand gates before the callback; both transports "
                "keep refusals out of the stream"
@@ -636,7 +734,7 @@ def self_test(repo):
     both = sub(scpi, '.tag = SCPI_TAG_SESSION',
                '.tag = SCPI_TAG_SESSION | SCPI_TAG_STREAM_OK')
     _ck("tags: a row with both tags is refused",
-        _any(tags_of(both), "tagged both STREAM_OK and SESSION"), True)
+        _any(tags_of(both), "carries more than one gate tag"), True)
     stripped = re.sub(r"\s*,\s*\.tag\s*=\s*SCPI_TAG_STREAM_OK", "", scpi)
     _ck("tags: a table that lost its tags is refused (floor)",
         _any(tags_of(stripped), "the tags were probably lost"), True)
@@ -664,6 +762,54 @@ def self_test(repo):
     _ck("hook: a refusing branch that falls through to the callback is "
         "refused", _any(check_hook(noelse, scpi), "followed directly by the "
                         "`else`"), True)
+
+    # Tags: STANDBY and the live clears.
+    gh = _read(os.path.join(repo, GATE_VALUE_H))
+    _ck("standby: the real gate is clean", check_value_gate(scpi, gh), [])
+    pstat = '{.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState'
+    _ck("standby: POW:STAT untagged is refused",
+        _any(tags_of(sub(scpi, pstat + ", .tag = SCPI_TAG_STANDBY,}",
+                         pstat + ",}")), "must be tagged SCPI_TAG_STANDBY"),
+        True)
+    _ck("standby: POW:STAT tagged STREAM_OK instead is refused",
+        _any(tags_of(sub(scpi, pstat + ", .tag = SCPI_TAG_STANDBY,}",
+                         pstat + ", .tag = SCPI_TAG_STREAM_OK,}")),
+             "must be tagged SCPI_TAG_STANDBY"), True)
+    _ck("standby: the tag on another row is refused",
+        _any(tags_of(sub(scpi,
+                         '{.pattern = "SYSTem:REboot", .callback = SCPI_Reset,}',
+                         '{.pattern = "SYSTem:REboot", .callback = SCPI_Reset, '
+                         '.tag = SCPI_TAG_STANDBY,}')),
+             "which only SYSTem:POWer:STATe may carry"), True)
+    _ck("standby: the value check removed is refused",
+        _any(check_value_gate(scpi, sub(gh, "SCPI_GateProgramDataIsZero(data, len);",
+                                        "true;")), "must pass only as"), True)
+    _ck("standby: STANDBY folded into the unconditional pass is refused",
+        _any(check_value_gate(scpi, sub(gh,
+                                        "(SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION)) != 0) {",
+                                        "(SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION | "
+                                        "SCPI_TAG_STANDBY)) != 0) {")),
+             "must name only"), True)
+    _ck("standby: a prefix-only zero test is refused",
+        _any(check_value_gate(scpi, sub(gh, "return digit && (i == len);",
+                                        "return digit;")),
+             "consume the WHOLE"), True)
+    _ck("standby: Exit reading the moved read position is refused",
+        _any(check_value_gate(sub(scpi, "lex->buffer, len);", "lex->pos, len);"),
+                              gh), "lex->buffer"), True)
+    _ck("standby: Exit on a different predicate than Enter is refused",
+        _any(check_value_gate(sub(scpi,
+                                  "    if (!SCPI_DispatchUncounted(context)) {\n"
+                                  "        Streaming_ExitGatedCommand();",
+                                  "    if ((context->param_list.cmd->tag & 3) == 0) {\n"
+                                  "        Streaming_ExitGatedCommand();"), gh),
+             "the same predicate as Enter"), True)
+    _ck("tags: a live clear left untagged is refused",
+        _any(tags_of(sub(scpi,
+                         '"DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear, '
+                         '.tag = SCPI_TAG_STREAM_OK,}',
+                         '"DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear,}')),
+             "DIO:COUNter:CLEar: declared allowed mid-stream"), True)
 
     # Quiet errors.
     _ck("quiet: the real transports are clean", check_quiet(usb, tcp, sh), [])

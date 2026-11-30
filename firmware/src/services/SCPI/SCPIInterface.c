@@ -11014,8 +11014,8 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:ERRor:NEXT?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:VERSion?", .callback = SCPI_SystemVersionQ,},
-    {.pattern = "STATus:QUEStionable?", .callback = SCPI_QuesEventQ,},
-    {.pattern = "STATus:QUEStionable:EVENt?", .callback = SCPI_QuesEventQ,},
+    {.pattern = "STATus:QUEStionable?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "STATus:QUEStionable:EVENt?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "STATus:QUEStionable:ENABle", .callback = SCPI_StatusQuestionableEnable,},
     {.pattern = "STATus:QUEStionable:ENABle?", .callback = SCPI_StatusQuestionableEnableQ,},
     {.pattern = "STATus:PRESet", .callback = SCPI_StatusPreset,},
@@ -11033,7 +11033,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:LOG:LEVel:ALL", .callback = SCPI_SysLogLevelAllSet,},
     {.pattern = "SYSTem:LOG:CMDHistory?", .callback = SCPI_GetCommandHistory,},
     {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho,},
-    {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho,},
+    {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:IDENtify", .callback = SCPI_SetIdentify,},
     {.pattern = "SYSTem:IDENtify?", .callback = SCPI_GetIdentify,},
     //    {.pattern = "SYSTem:NVMRead?", .callback = SCPI_NVMRead, },  
@@ -11048,8 +11048,8 @@ static const scpi_command_t scpi_commands[] = {
     // Operation status registers (library-provided, returns 0 until firmware sets condition bits)
     // Per SCPI standard, bare "STATus:OPERation?" defaults to the Event register (clears on read).
     // See libscpi test_parser.c: pattern "STATus:OPERation[:EVENt]?" -> SCPI_StatusOperationEventQ
-    {.pattern = "STATus:OPERation?", .callback = SCPI_OperEventQ,},
-    {.pattern = "STATus:OPERation:EVENt?", .callback = SCPI_OperEventQ,},
+    {.pattern = "STATus:OPERation?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "STATus:OPERation:EVENt?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "STATus:OPERation:CONDition?", .callback = SCPI_OperConditionQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "STATus:OPERation:ENABle", .callback = SCPI_StatusOperationEnable,},
     {.pattern = "STATus:OPERation:ENABle?", .callback = SCPI_StatusOperationEnableQ,},
@@ -11061,7 +11061,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:POWer:SOURce?", .callback = SCPI_PowerSourceGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:BAT:LEVel?", .callback = SCPI_BatteryLevelGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:POWer:STATe?", .callback = SCPI_GetPowerState, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState,},
+    {.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState, .tag = SCPI_TAG_STANDBY,},
     {.pattern = "SYSTem:POWer:AUTO:EXTernal?", .callback = SCPI_GetAutoExtPower,},
     {.pattern = "SYSTem:POWer:AUTO:EXTernal", .callback = SCPI_SetAutoExtPower,},
     {.pattern = "SYSTem:POWer:AUTOOn", .callback = SCPI_SetAutoPowerOnUsb,},      // #454
@@ -11087,18 +11087,18 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "DIO:PORt:STATe", .callback = SCPI_GPIOStateSet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:PORt:STATe?", .callback = SCPI_GPIOStateGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:PORt:ENAble", .callback = SCPI_GPIOEnableSet,},
-    {.pattern = "DIO:PORt:ENAble?", .callback = SCPI_GPIOEnableGet,},
+    {.pattern = "DIO:PORt:ENAble?", .callback = SCPI_GPIOEnableGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:CLOCk:CONFig", .callback = SCPI_DioClockConfig,},
     {.pattern = "DIO:CLOCk:ENAble", .callback = SCPI_DioClockEnable,},
     {.pattern = "DIO:CLOCk?", .callback = SCPI_DioClockGet,},
     {.pattern = "DIO:EVENt:ENAble", .callback = SCPI_DioEventEnable,},
-    {.pattern = "DIO:EVENt:ENAble?", .callback = SCPI_DioEventEnableGet,},
-    {.pattern = "DIO:EVENt:COUNt?", .callback = SCPI_DioEventCount,},
-    {.pattern = "DIO:EVENt:NEXT?", .callback = SCPI_DioEventNext,},
+    {.pattern = "DIO:EVENt:ENAble?", .callback = SCPI_DioEventEnableGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:EVENt:COUNt?", .callback = SCPI_DioEventCount, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:EVENt:NEXT?", .callback = SCPI_DioEventNext, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:COUNter:ENAble", .callback = SCPI_DioCounterEnable,},
-    {.pattern = "DIO:COUNter:ENAble?", .callback = SCPI_DioCounterEnableGet,},
-    {.pattern = "DIO:COUNter?", .callback = SCPI_DioCounterGet,},
-    {.pattern = "DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear,},
+    {.pattern = "DIO:COUNter:ENAble?", .callback = SCPI_DioCounterEnableGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:COUNter?", .callback = SCPI_DioCounterGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:MEASure:FREQuency?", .callback = SCPI_DioMeasFrequency,},
     {.pattern = "DIO:MEASure:PERiod?", .callback = SCPI_DioMeasPeriod,},
     {.pattern = "DIO:MEASure:PWIDth?", .callback = SCPI_DioMeasPulseWidth,},
@@ -11239,8 +11239,8 @@ static const scpi_command_t scpi_commands[] = {
     // last character, and a short form is always a prefix).
     {.pattern = "CONFigure:ADC:CHANCALM", .callback = SCPI_ADCChanCalmSet,},
     {.pattern = "CONFigure:ADC:CHANCALB", .callback = SCPI_ADCChanCalbSet,},
-    {.pattern = "CONFigure:ADC:CHANCALM?", .callback = SCPI_ADCChanCalmGet,},
-    {.pattern = "CONFigure:ADC:CHANCALB?", .callback = SCPI_ADCChanCalbGet,},
+    {.pattern = "CONFigure:ADC:CHANCALM?", .callback = SCPI_ADCChanCalmGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "CONFigure:ADC:CHANCALB?", .callback = SCPI_ADCChanCalbGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "CONFigure:ADC:SAVEcal", .callback = SCPI_ADCCalSave,},
     {.pattern = "CONFigure:ADC:SAVEFcal", .callback = SCPI_ADCCalFSave,},
     {.pattern = "CONFigure:ADC:LOADcal", .callback = SCPI_ADCCalLoad,},
@@ -11250,8 +11250,8 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "CONFigure:ADC:OBDiag", .callback = SCPI_ADCOnboardDiagSet,},
     {.pattern = "CONFigure:ADC:OBDiag?", .callback = SCPI_ADCOnboardDiagGet,},
     {.pattern = "CONFigure:ADC:THREshold", .callback = SCPI_ADCThresholdSet,},
-    {.pattern = "CONFigure:ADC:THREshold?", .callback = SCPI_ADCThresholdGet,},
-    {.pattern = "CONFigure:ADC:THREshold:CLEar", .callback = SCPI_ADCThresholdClear,},
+    {.pattern = "CONFigure:ADC:THREshold?", .callback = SCPI_ADCThresholdGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "CONFigure:ADC:THREshold:CLEar", .callback = SCPI_ADCThresholdClear, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "CONFigure:ADC:SAMC:DEDicated", .callback = SCPI_ADCSamcDedicatedSet,},
     {.pattern = "CONFigure:ADC:SAMC:DEDicated?", .callback = SCPI_ADCSamcDedicatedGet,},
     {.pattern = "CONFigure:ADC:SAMC:SHARed", .callback = SCPI_ADCSamcSharedSet,},
@@ -11259,7 +11259,7 @@ static const scpi_command_t scpi_commands[] = {
     //
     // Voltage output precision
     {.pattern = "CONFigure:VOLTage:PRECision", .callback = SCPI_SetDataPrecision,},
-    {.pattern = "CONFigure:VOLTage:PRECision?", .callback = SCPI_GetDataPrecision,},
+    {.pattern = "CONFigure:VOLTage:PRECision?", .callback = SCPI_GetDataPrecision, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "CONFigure:VOLTage:SAVE", .callback = SCPI_SaveDataPrecision,},
     {.pattern = "CONFigure:VOLTage:LOAD", .callback = SCPI_LoadDataPrecision,},
     {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_SetDeviceName,},          // #14
@@ -11372,10 +11372,10 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet,},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:MISOFight?", .callback = SCPI_DiagSpiBusMisoFightGet,},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet,},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet,},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:DIAGnostic:ADC?", .callback = SCPI_DiagADCGet,},
     {.pattern = "SYSTem:STORage:SD:ENAble", .callback = SCPI_StorageSDEnableSet},
-    {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet},
+    {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet, .tag = SCPI_TAG_STREAM_OK,},
     /* #981: BENCH/TEST-ONLY fault injection -- arms a one-shot that forces
      * ONE SD write, issued during the NEXT teardown drain, to fail (gated on
      * currentProcessState == UNMOUNT_DISK; an ordinary or rotation-drain
@@ -11392,7 +11392,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:DIRectory", .callback = SCPI_StorageSDDirectorySet},   /* #799 */
     {.pattern = "SYSTem:STORage:SD:DIRectory?", .callback = SCPI_StorageSDDirectoryGet},  /* #799 */
     {.pattern = "SYSTem:STORage:SD:MAXSize", .callback = SCPI_StorageSDMaxSizeSet},
-    {.pattern = "SYSTem:STORage:SD:MAXSize?", .callback = SCPI_StorageSDMaxSizeGet},
+    {.pattern = "SYSTem:STORage:SD:MAXSize?", .callback = SCPI_StorageSDMaxSizeGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STORage:SD:MINFree", .callback = SCPI_StorageSDMinFreeSet},   // #498
     {.pattern = "SYSTem:STORage:SD:MINFree?", .callback = SCPI_StorageSDMinFreeGet},  // #498
     {.pattern = "SYSTem:STORage:SD:SPACe?", .callback = SCPI_StorageSDSpaceGet},
@@ -11615,11 +11615,14 @@ size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
  * before every command callback, on both transports, and SCPI_DispatchExit
  * after it when Enter returned TRUE.
  *
- * A row tagged SCPI_TAG_STREAM_OK or SCPI_TAG_SESSION (SCPIInterface.h) always
- * passes. Any other row passes only when no session is live, and is then
- * counted as in flight until Exit, so a START on the other transport refuses
- * BUSY instead of beginning a session around it (Streaming_BeginSessionStart).
- * The test-and-count is one critical section (Streaming_TryEnterGatedCommand).
+ * A row tagged SCPI_TAG_STREAM_OK or SCPI_TAG_SESSION (SCPIGateValue.h) always
+ * passes, and so does SYSTem:POWer:STATe (SCPI_TAG_STANDBY) when its value is
+ * 0: standby ends the session, like a stop. Those pass uncounted. Any other
+ * row -- POW:STAT 1 and 2 included -- passes only when no session is live, and
+ * is then counted as in flight until Exit, so a START on the other transport
+ * refuses BUSY instead of beginning a session around it
+ * (Streaming_BeginSessionStart). The test-and-count is one critical section
+ * (Streaming_TryEnterGatedCommand).
  *
  * A refused command gets -221 "Settings conflict" on its own transport's error
  * queue and does nothing else. The first refusal of a session is logged (one
@@ -11631,10 +11634,21 @@ size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
  * This is a CHECK, not a substitute for the per-command claims behind it
  * (Streaming_BeginConfigChange and friends). Those are the atomic guarantee
  * against a session arming under a setter; this is the uniform front door. */
+/* The one predicate both halves use, so Exit lowers the count exactly when
+ * Enter raised it. The program data is read from the start of the buffer, not
+ * from the read position, which the callback advances. */
+static bool SCPI_DispatchUncounted(const scpi_t * context) {
+    const lex_state_t * const lex = &context->param_list.lex_state;
+    const size_t len = (lex->len > 0) ? (size_t)lex->len : 0u;
+
+    return SCPI_GatePassesUncounted(context->param_list.cmd->tag,
+                                    lex->buffer, len);
+}
+
 scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
     const scpi_command_t * const cmd = context->param_list.cmd;
 
-    if ((cmd->tag & (SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION)) != 0) {
+    if (SCPI_DispatchUncounted(context)) {
         return TRUE;
     }
     if (Streaming_TryEnterGatedCommand()) {
@@ -11649,10 +11663,10 @@ scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
 }
 
 void SCPI_DispatchExit(const scpi_t * context) {
-    /* Only an untagged row was counted by Enter, and Exit is called only when
-     * Enter returned TRUE -- so this lowers exactly what Enter raised. */
-    if ((context->param_list.cmd->tag &
-         (SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION)) == 0) {
+    /* Enter counted exactly the dispatches this predicate calls counted, and
+     * Exit is called only when Enter returned TRUE -- so this lowers exactly
+     * what Enter raised. */
+    if (!SCPI_DispatchUncounted(context)) {
         Streaming_ExitGatedCommand();
     }
 }
