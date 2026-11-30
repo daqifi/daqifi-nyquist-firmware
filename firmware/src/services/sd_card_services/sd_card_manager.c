@@ -3561,10 +3561,11 @@ void sd_card_manager_ProcessState() {
                 } else {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_READ_FROM_FILE;
                     /* fw#1265: a tagged GET frames the size measured here. */
-                    gSdGetDeclared = -1;
-                    if (gpSDCardSettings->opGetTagValid &&
-                            (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID)) {
-                        gSdGetDeclared = (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle);
+                    if (gpSDCardSettings->opGetTagValid) {
+                        gSdGetDeclared =
+                                (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID)
+                                ? (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle)
+                                : -1;
                     }
                 }
 
