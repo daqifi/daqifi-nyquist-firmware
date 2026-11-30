@@ -5181,6 +5181,21 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
     }
     scpi_printf(context, "UsbBytesSent=%llu\r\n", (unsigned long long)UsbCdc_GetWireBytesSent());
+    {
+        /* #1234: USB write state, readable over TCP while USB is not
+         * answering. UsbWriteStalled=1: a write waited past its timeout (the
+         * #525 latch), so later waits return at once. UsbWriteInFlight=1: a
+         * transfer is still waiting for its WRITE_COMPLETE, and nothing new,
+         * a SCPI reply included, goes out until it completes. That
+         * completion, or a DTR assert, clears the latch.
+         * UsbWriteStallAgeMs: how long the latch has been set, 0 while clear. */
+        bool usbStalled = false, usbInFlight = false;
+        uint32_t usbStallAgeMs = 0U;
+        UsbCdc_GetWriteStallState(&usbStalled, &usbInFlight, &usbStallAgeMs);
+        scpi_printf(context, "UsbWriteStalled=%u\r\n", (unsigned)(usbStalled ? 1U : 0U));
+        scpi_printf(context, "UsbWriteInFlight=%u\r\n", (unsigned)(usbInFlight ? 1U : 0U));
+        scpi_printf(context, "UsbWriteStallAgeMs=%lu\r\n", (unsigned long)usbStallAgeMs);
+    }
     scpi_printf(context, "SdDroppedBytes=%u\r\n", (unsigned)s.sdDroppedBytes);
     scpi_printf(context, "SdDroppedBytesSteady=%u\r\n", (unsigned)s.sdDroppedBytesSteady);
     {
