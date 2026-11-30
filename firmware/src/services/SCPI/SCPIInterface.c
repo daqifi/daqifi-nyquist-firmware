@@ -5328,6 +5328,8 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         ? (uint32_t)((totalDroppedBytes * 100ULL) / s.totalBytesStreamed) : 0;
     scpi_printf(context, "ByteLossPercent=%u\r\n", (unsigned)byteLoss);
     scpi_printf(context, "WindowLossPercent=%u\r\n", (unsigned)s.windowLossPercent);
+    // #1353: commands refused by the mid-stream gate since START / STATS:CLEar.
+    scpi_printf(context, "MidStreamRefusals=%u\r\n", (unsigned)Streaming_GetMidStreamRefusals());
 
     // Sync QUES bits from streaming engine to SCPI registers on each stats query
     SCPI_SyncQuesBits();
@@ -10996,7 +10998,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "*ESE", .callback = SCPI_CoreEse,},
     {.pattern = "*ESE?", .callback = SCPI_CoreEseQ,},
     {.pattern = "*ESR?", .callback = SCPI_CoreEsrQ,},
-    {.pattern = "*IDN?", .callback = SCPI_CoreIdnQ,},
+    {.pattern = "*IDN?", .callback = SCPI_CoreIdnQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "*OPC", .callback = SCPI_CoreOpc,},
     {.pattern = "*OPC?", .callback = SCPI_CoreOpcQ,},
     // *RST → SCPI_Reset directly. libscpi's SCPI_CoreRst dispatches to
@@ -11008,9 +11010,9 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "*STB?", .callback = SCPI_CoreStbQ,},
     {.pattern = "*TST?", .callback = SCPI_CoreTstQ,},
     {.pattern = "*WAI", .callback = SCPI_CoreWai,},
-    {.pattern = "SYSTem:ERRor?", .callback = SCPI_SystemErrorNextQ,},
-    {.pattern = "SYSTem:ERRor:NEXT?", .callback = SCPI_SystemErrorNextQ,},
-    {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ,},
+    {.pattern = "SYSTem:ERRor?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:ERRor:NEXT?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:VERSion?", .callback = SCPI_SystemVersionQ,},
     {.pattern = "STATus:QUEStionable?", .callback = SCPI_QuesEventQ,},
     {.pattern = "STATus:QUEStionable:EVENt?", .callback = SCPI_QuesEventQ,},
@@ -11023,7 +11025,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "HELP", .callback = SCPI_Help,},
     {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet,},
     {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet,},
-    {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet,},
+    {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:LOG:TEST", .callback = SCPI_SysLogTest,},
     {.pattern = "SYSTem:LOG:CLEar", .callback = SCPI_SysLogClear,},
     {.pattern = "SYSTem:LOG:LEVel", .callback = SCPI_SysLogLevelSet,},
@@ -11048,17 +11050,17 @@ static const scpi_command_t scpi_commands[] = {
     // See libscpi test_parser.c: pattern "STATus:OPERation[:EVENt]?" -> SCPI_StatusOperationEventQ
     {.pattern = "STATus:OPERation?", .callback = SCPI_OperEventQ,},
     {.pattern = "STATus:OPERation:EVENt?", .callback = SCPI_OperEventQ,},
-    {.pattern = "STATus:OPERation:CONDition?", .callback = SCPI_OperConditionQ,},
+    {.pattern = "STATus:OPERation:CONDition?", .callback = SCPI_OperConditionQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "STATus:OPERation:ENABle", .callback = SCPI_StatusOperationEnable,},
     {.pattern = "STATus:OPERation:ENABle?", .callback = SCPI_StatusOperationEnableQ,},
     // Questionable status condition (completes the set already registered above)
-    {.pattern = "STATus:QUEStionable:CONDition?", .callback = SCPI_QuesConditionQ,},
+    {.pattern = "STATus:QUEStionable:CONDition?", .callback = SCPI_QuesConditionQ, .tag = SCPI_TAG_STREAM_OK,},
     //    {.pattern = "SYSTem:COMMunication:TCPIP:CONTROL?", .callback = SCPI_NotImplemented, },
 
     // Power
-    {.pattern = "SYSTem:POWer:SOURce?", .callback = SCPI_PowerSourceGet,},
-    {.pattern = "SYSTem:BAT:LEVel?", .callback = SCPI_BatteryLevelGet,},
-    {.pattern = "SYSTem:POWer:STATe?", .callback = SCPI_GetPowerState,},
+    {.pattern = "SYSTem:POWer:SOURce?", .callback = SCPI_PowerSourceGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:BAT:LEVel?", .callback = SCPI_BatteryLevelGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:POWer:STATe?", .callback = SCPI_GetPowerState, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState,},
     {.pattern = "SYSTem:POWer:AUTO:EXTernal?", .callback = SCPI_GetAutoExtPower,},
     {.pattern = "SYSTem:POWer:AUTO:EXTernal", .callback = SCPI_SetAutoExtPower,},
@@ -11080,10 +11082,10 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:FORce5V5POWer:STATe", .callback = SCPI_Force5v5PowerStateSet},
 
     // DIO
-    {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet,},
-    {.pattern = "DIO:PORt:DIRection?", .callback = SCPI_GPIODirectionGet,},
-    {.pattern = "DIO:PORt:STATe", .callback = SCPI_GPIOStateSet,},
-    {.pattern = "DIO:PORt:STATe?", .callback = SCPI_GPIOStateGet,},
+    {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:PORt:DIRection?", .callback = SCPI_GPIODirectionGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:PORt:STATe", .callback = SCPI_GPIOStateSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:PORt:STATe?", .callback = SCPI_GPIOStateGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:PORt:ENAble", .callback = SCPI_GPIOEnableSet,},
     {.pattern = "DIO:PORt:ENAble?", .callback = SCPI_GPIOEnableGet,},
     {.pattern = "DIO:CLOCk:CONFig", .callback = SCPI_DioClockConfig,},
@@ -11101,25 +11103,25 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "DIO:MEASure:PERiod?", .callback = SCPI_DioMeasPeriod,},
     {.pattern = "DIO:MEASure:PWIDth?", .callback = SCPI_DioMeasPulseWidth,},
     {.pattern = "DIO:MEASure:DUTY?", .callback = SCPI_DioMeasDuty,},
-    {.pattern = "PWM:CHannel:ENable", .callback = SCPI_PWMChannelEnableSet,},
-    {.pattern = "PWM:CHannel:ENable?", .callback = SCPI_PWMChannelEnableGet,},
-    {.pattern = "PWM:CHannel:FREQuency", .callback = SCPI_PWMChannelFrequencySet,},
-    {.pattern = "PWM:CHannel:FREQuency?", .callback = SCPI_PWMChannelFrequencyGet,},
-    {.pattern = "PWM:CHannel:DUTY", .callback = SCPI_PWMChannelDUTYSet,},
-    {.pattern = "PWM:CHannel:DUTY?", .callback = SCPI_PWMChannelDUTYGet,},
+    {.pattern = "PWM:CHannel:ENable", .callback = SCPI_PWMChannelEnableSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:ENable?", .callback = SCPI_PWMChannelEnableGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:FREQuency", .callback = SCPI_PWMChannelFrequencySet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:FREQuency?", .callback = SCPI_PWMChannelFrequencyGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:DUTY", .callback = SCPI_PWMChannelDUTYSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:DUTY?", .callback = SCPI_PWMChannelDUTYGet, .tag = SCPI_TAG_STREAM_OK,},
     //    // Wifi
-    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled?", .callback = SCPI_LANEnabledGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled?", .callback = SCPI_LANEnabledGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:ENAbled", .callback = SCPI_LANEnabledSet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:POWer?", .callback = SCPI_LANPowerGet,},  // #334
+    {.pattern = "SYSTem:COMMunicate:LAN:POWer?", .callback = SCPI_LANPowerGet, .tag = SCPI_TAG_STREAM_OK,},  // #334
     {.pattern = "SYSTem:COMMunicate:LAN:POWer", .callback = SCPI_LANPowerSet,},   // #334
-    {.pattern = "SYSTem:COMMunicate:LAN:NETType?", .callback = SCPI_LANNetModeGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:NETType?", .callback = SCPI_LANNetModeGet, .tag = SCPI_TAG_STREAM_OK,},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvNETType?", .callback = SCPI_LANAVNetTypeGet, },
     {.pattern = "SYSTem:COMMunicate:LAN:NETType", .callback = SCPI_LANNetModeSet,},
     {.pattern = "SYSTem:COMMunicate:LAN:HIDden?", .callback = SCPI_LANHiddenGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:HIDden", .callback = SCPI_LANHiddenSet,},
     //    {.pattern = "SYSTem:COMMunicate:LAN:IPV6?", .callback = SCPI_LANIpv6Get, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:IPV6", .callback = SCPI_LANIpv6Set, },
-    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess?", .callback = SCPI_LANAddrGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess?", .callback = SCPI_LANAddrGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:ADDRess", .callback = SCPI_LANAddrSet,},
     {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:ADDRess?", .callback = SCPI_LANConfAddrGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:MASK?", .callback = SCPI_LANMaskGet,},
@@ -11150,14 +11152,14 @@ static const scpi_command_t scpi_commands[] = {
      * WiFi disabled/deinitialised is refused with -200 by the shared LAN-getter
      * ready gate rather than reported, as with every other LAN getter. Full
      * contract: SCPI_LANConnectedGet in SCPILAN.c, and the wiki. */
-    {.pattern = "SYSTem:COMMunicate:LAN:CONnected?", .callback = SCPI_LANConnectedGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:CONnected?", .callback = SCPI_LANConnectedGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:HOST?", .callback = SCPI_LANHostnameGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:HOST", .callback = SCPI_NotImplemented,},
     {.pattern = "SYSTem:COMMunicate:LAN:FWUpdate", .callback = SCPI_LANFwUpdate,},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSIDScan", .callback = SCPI_LANAVSsidScan, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSID?", .callback = SCPI_LANAVSsidGet, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSIDStr?", .callback = SCPI_LANAVSsidStrengthGet, },
-    {.pattern = "SYSTem:COMMunicate:LAN:SSID?", .callback = SCPI_LANSsidGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:SSID?", .callback = SCPI_LANSsidGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:SSIDStr?", .callback = SCPI_LANSsidStrengthGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:SSID", .callback = SCPI_LANSsidSet,},
     {.pattern = "SYSTem:COMMunicate:LAN:SECurity?", .callback = SCPI_LANSecurityGet,},
@@ -11266,8 +11268,8 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DEVice:NAME:LOAD", .callback = SCPI_LoadDeviceName,},
     //
     // DAC
-    {.pattern = "SOURce:VOLTage:LEVel", .callback = SCPI_DACVoltageSet,},
-    {.pattern = "SOURce:VOLTage:LEVel?", .callback = SCPI_DACVoltageGet,},
+    {.pattern = "SOURce:VOLTage:LEVel", .callback = SCPI_DACVoltageSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SOURce:VOLTage:LEVel?", .callback = SCPI_DACVoltageGet, .tag = SCPI_TAG_STREAM_OK,},
     // #919: DAC calibration family was never implemented (getters fabricated
     // 1.0/0.0, setters/NVM ops silently no-opped). NOT IMPLEMENTED decision:
     // DAC7718 is NQ3-only hardware, not available to validate an implementation.
@@ -11297,7 +11299,7 @@ static const scpi_command_t scpi_commands[] = {
     // available on this bench to validate a real implementation.
     {.pattern = "CONFigure:DAC:USECal", .callback = SCPI_NotImplemented,},
     {.pattern = "CONFigure:DAC:USECal?", .callback = SCPI_NotImplemented,},
-    {.pattern = "CONFigure:DAC:UPDATE", .callback = SCPI_DACUpdate,},
+    {.pattern = "CONFigure:DAC:UPDATE", .callback = SCPI_DACUpdate, .tag = SCPI_TAG_STREAM_OK,},
     //
     //    // SPI
     //    {.pattern = "OUTPut:SPI:WRIte", .callback = SCPI_NotImplemented, },
@@ -11305,19 +11307,19 @@ static const scpi_command_t scpi_commands[] = {
     // Streaming control — new SYST:STR:* namespace forms are canonical; legacy
     // SYSTem:Start/Stop/StreamData aliases kept for back-compat with existing
     // client libraries and user scripts (#311 round 3).
-    {.pattern = "SYSTem:STReam:START", .callback = SCPI_StartStreaming,},
-    {.pattern = "SYSTem:STReam:START?", .callback = SCPI_GetStreamRate,}, // #1007: readback for the stored rate; STOP does not revert it (deliberately, see the callback)
-    {.pattern = "SYSTem:STReam:STOP", .callback = SCPI_StopStreaming,},
-    {.pattern = "SYSTem:STReam:DATA?", .callback = SCPI_IsStreaming,},
-    {.pattern = "SYSTem:StartStreamData", .callback = SCPI_StartStreaming,},
-    {.pattern = "SYSTem:StopStreamData", .callback = SCPI_StopStreaming,},
-    {.pattern = "SYSTem:StreamData?", .callback = SCPI_IsStreaming,},
+    {.pattern = "SYSTem:STReam:START", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION,},
+    {.pattern = "SYSTem:STReam:START?", .callback = SCPI_GetStreamRate, .tag = SCPI_TAG_STREAM_OK,}, // #1007: readback for the stored rate; STOP does not revert it (deliberately, see the callback)
+    {.pattern = "SYSTem:STReam:STOP", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:STReam:DATA?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:StartStreamData", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION,},
+    {.pattern = "SYSTem:StopStreamData", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:StreamData?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STReam:FORmat", .callback = SCPI_SetStreamFormat,}, // 0 = pb = default, 1 = text (json)
-    {.pattern = "SYSTem:STReam:FORmat?", .callback = SCPI_GetStreamFormat,},
+    {.pattern = "SYSTem:STReam:FORmat?", .callback = SCPI_GetStreamFormat, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STReam:INTerface", .callback = SCPI_SetStreamInterface,}, // 0=USB, 1=WiFi, 2=SD, 3=USB+SD
-    {.pattern = "SYSTem:STReam:INTerface?", .callback = SCPI_GetStreamInterface,},
-    {.pattern = "SYSTem:STReam:STATS?", .callback = SCPI_GetStreamStats,},
-    {.pattern = "SYSTem:STReam:STATS:CLEar", .callback = SCPI_ClearStreamStats,},
+    {.pattern = "SYSTem:STReam:INTerface?", .callback = SCPI_GetStreamInterface, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:STReam:STATS?", .callback = SCPI_GetStreamStats, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:STReam:STATS:CLEar", .callback = SCPI_ClearStreamStats, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STReam:LOSS:THREshold", .callback = SCPI_SetLossThreshold,},
     {.pattern = "SYSTem:STReam:LOSS:THREshold?", .callback = SCPI_GetLossThreshold,},
     {.pattern = "SYSTem:STReam:LOSS:WINDow", .callback = SCPI_SetFlowWindow,},
@@ -11330,8 +11332,8 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STReam:TEST:PATtern?", .callback = SCPI_GetTestPattern,},
     {.pattern = "SYSTem:STReam:BENCHmark", .callback = SCPI_SetBenchmarkMode,}, // 0=normal, 1=nocap, 2=pipeline (skip ADC)
     {.pattern = "SYSTem:STReam:BENCHmark?", .callback = SCPI_GetBenchmarkMode,},
-    {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench,}, // <freq>,<duration_sec> — self-contained benchmark
-    {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate,}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
+    {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench, .tag = SCPI_TAG_SESSION,}, // <freq>,<duration_sec> — self-contained benchmark
+    {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate, .tag = SCPI_TAG_SESSION,}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
     // #377 iperf2 wire-rate benchmarks (TCP + UDP).  Refuse if streaming.
     {.pattern = "SYSTem:WIFI:IPERF:TCPServer", .callback = SCPI_Iperf2_TcpServer,}, // [port=5001]
     {.pattern = "SYSTem:WIFI:IPERF:TXBLast", .callback = SCPI_Iperf2_TxBlast,}, // <port>,<duration_s>  #399 workaround
@@ -11605,6 +11607,54 @@ size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
         retries--;
     }
     return written;
+}
+
+/* --- #1353: the mid-stream command gate ------------------------------------
+ *
+ * libscpi's processCommand (parser.c, DAQiFi patch) calls SCPI_DispatchEnter
+ * before every command callback, on both transports, and SCPI_DispatchExit
+ * after it when Enter returned TRUE.
+ *
+ * A row tagged SCPI_TAG_STREAM_OK or SCPI_TAG_SESSION (SCPIInterface.h) always
+ * passes. Any other row passes only when no session is live, and is then
+ * counted as in flight until Exit, so a START on the other transport refuses
+ * BUSY instead of beginning a session around it (Streaming_BeginSessionStart).
+ * The test-and-count is one critical section (Streaming_TryEnterGatedCommand).
+ *
+ * A refused command gets -221 "Settings conflict" on its own transport's error
+ * queue and does nothing else. The first refusal of a session is logged (one
+ * session bit, so later refusals are counted in MidStreamRefusals, not logged),
+ * and while that transport carries the stream the error is not echoed in-band
+ * (SCPI_USB_Error / SCPI_TCP_Error). Pushing the error sets cmd_error, which is
+ * what keeps processCommand's unread-parameter check from adding -108.
+ *
+ * This is a CHECK, not a substitute for the per-command claims behind it
+ * (Streaming_BeginConfigChange and friends). Those are the atomic guarantee
+ * against a session arming under a setter; this is the uniform front door. */
+scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
+    const scpi_command_t * const cmd = context->param_list.cmd;
+
+    if ((cmd->tag & (SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION)) != 0) {
+        return TRUE;
+    }
+    if (Streaming_TryEnterGatedCommand()) {
+        return TRUE;
+    }
+    Streaming_NoteMidStreamRefusal();
+    LOG_E_SESSION(LOG_SESSION_MIDSTREAM_REFUSED,
+                  "%.40s refused: not allowed mid-stream (stop first)",
+                  cmd->pattern);
+    SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+    return FALSE;
+}
+
+void SCPI_DispatchExit(scpi_t * context) {
+    /* Only an untagged row was counted by Enter, and Exit is called only when
+     * Enter returned TRUE -- so this lowers exactly what Enter raised. */
+    if ((context->param_list.cmd->tag &
+         (SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION)) == 0) {
+        Streaming_ExitGatedCommand();
+    }
 }
 
 scpi_t CreateSCPIContext(scpi_interface_t* interface, void* user_context,

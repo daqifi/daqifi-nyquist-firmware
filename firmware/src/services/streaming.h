@@ -1180,6 +1180,45 @@ StreamingStartClaim Streaming_BeginSessionStart(void);
 /** Release a claim taken by Streaming_BeginSessionStart(). */
 void Streaming_EndSessionStart(void);
 
+/* --- #1353: the mid-stream command gate ------------------------------------
+ * The gate itself is SCPI_DispatchEnter in SCPIInterface.c, called by libscpi's
+ * processCommand before every command callback. These are its streaming-side
+ * halves.
+ */
+
+/**
+ * For a command that is NOT allowed during a session (its table row carries
+ * neither SCPI_TAG_STREAM_OK nor SCPI_TAG_SESSION). In ONE critical section:
+ * refuse if a session is live in any phase -- armed, running, starting
+ * (session-start claim held, which includes the benchmark launchers) or
+ * stopping (Running not yet cleared) -- otherwise count the command as in
+ * flight.
+ * @return true when entered -- and ONLY then must the caller call
+ *         Streaming_ExitGatedCommand() once the command's callback returns.
+ */
+bool Streaming_TryEnterGatedCommand(void);
+
+/** Lower the count raised by a successful Streaming_TryEnterGatedCommand(). */
+void Streaming_ExitGatedCommand(void);
+
+/**
+ * True when a session is armed or running AND its data goes out over USB
+ * (interface USB or USB+SD) / over WiFi. Read by the SCPI transports' error
+ * callbacks (SCPI_USB_Error, SCPI_TCP_Error), which write no in-band
+ * "**ERROR" line on a transport that is carrying the stream (#1353); the error
+ * still goes on the queue. No-argument so UsbCdc.c can declare it without
+ * pulling in this header (see the note at its includes).
+ */
+bool Streaming_UsbCarriesSession(void);
+bool Streaming_WifiCarriesSession(void);
+
+/** Count one command refused by the mid-stream gate (SCPI_DispatchEnter). */
+void Streaming_NoteMidStreamRefusal(void);
+
+/** MidStreamRefusals for SYSTem:STReam:STATS?: refusals since the last
+ *  Streaming_ClearStats (START or STATS:CLEar). */
+uint32_t Streaming_GetMidStreamRefusals(void);
+
 /*! Initializes the streaming component
  * @param[in] pStreamingConfigInit Streaming configuration
  * @param[out] pStreamingRuntimeConfigInit Streaming configuration in runtime

@@ -3606,6 +3606,14 @@ void Streaming_GetStats(StreamingStats* out) {
     taskEXIT_CRITICAL();
 }
 
+/* #1353: commands the mid-stream gate refused, reported by SYSTem:STReam:STATS?
+ * as MidStreamRefusals. Zeroed with the other session counters by
+ * Streaming_ClearStats (at START, and by STATS:CLEar), so after a stop it reads
+ * the session just ended. One consequence, accepted: a refusal during START's
+ * own pre-arm window lands before START's clear and is not counted. Incremented
+ * from both SCPI transports, so the increment is in a critical section. */
+static volatile uint32_t gMidStreamRefusals = 0u;
+
 void Streaming_ClearStats(void) {
     // Defensive: this function uses taskENTER_CRITICAL which is not safe
     // from ISR context. All current callers (SCPI handlers, Streaming_Start)
@@ -3636,6 +3644,8 @@ void Streaming_ClearStats(void) {
      *
      * It also carried a stated tradeoff ("a summary rescued this way may
      * undercount SD loss"). That tradeoff is retired rather than accepted. */
+
+    gMidStreamRefusals = 0u;  // #1353: a single aligned 32-bit store
 
     // Mid-session clearing is intentionally allowed: callers may want to
     // measure throughput over a sub-window without restarting the stream
@@ -4795,6 +4805,30 @@ static volatile uint32_t gCfgChangeBusy = 0u;
  */
 static volatile uint32_t gSessionStartBusy = 0u;
 
+/* #1353: how many commands that are NOT allowed during a session are executing
+ * right now, on either transport. Raised and lowered by the mid-stream command
+ * gate (SCPI_DispatchEnter / SCPI_DispatchExit, SCPIInterface.c) through
+ * Streaming_TryEnterGatedCommand / Streaming_ExitGatedCommand below, and read
+ * by Streaming_BeginSessionStart, which refuses while it is non-zero.
+ *
+ * Why it exists: the gate refuses such a command while a session is live, but
+ * a command that passed the gate while the device was idle keeps running after
+ * a START on the other transport begins -- the gate is a check at entry, not a
+ * hold. Counting those commands and refusing the START while any is in flight
+ * closes that window from the other side. The test-and-raise in
+ * Streaming_TryEnterGatedCommand and the test in Streaming_BeginSessionStart are
+ * each one critical section, so a command and a START cannot both pass.
+ *
+ * A COUNT, not a flag: USB and TCP each run at most one command at a time, but
+ * one of each can be in flight together.
+ *
+ * Same width, atomicity and retained-RAM argument as gSessionStartBusy above:
+ * small enough to be GP-relative, so it lands in `.sbss` inside
+ * [_bss_begin,_bss_end] and crt0 zeroes it on every reset. A count that
+ * survived a reset non-zero would refuse every START until a power cycle, so
+ * the .map placement is re-checked for this symbol too. */
+static volatile uint32_t gGatedCommandsInFlight = 0u;
+
 /* --- #977: the two claims INTERLOCK --------------------------------------
  *
  * Both Begins test BOTH flags, inside the one critical section they already
@@ -4956,9 +4990,19 @@ StreamingStartClaim Streaming_BeginSessionStart(void) {
      * be outside the critical section. */
     bool cfgHeld = false;
 
+    bool gatedInFlight = false;
+
     taskENTER_CRITICAL();
     if (gSessionStartBusy != 0u) {
         result = STREAM_START_CLAIM_BUSY;
+    } else if (gGatedCommandsInFlight != 0u) {
+        /* #1353: a command that is refused during a session passed the gate
+         * while the device was idle and is still executing (on the other
+         * transport -- a transport runs one command at a time). Starting now
+         * would put that command inside the session the gate exists to keep
+         * it out of. Same remedy as the other BUSY arms: retry. */
+        result = STREAM_START_CLAIM_BUSY;
+        gatedInFlight = true;
     } else if (gCfgChangeBusy != 0u) {
         /* #977: the interlock. A guarded config change holds the other claim,
          * and both families reach PrepareStreamingBuffers.
@@ -4975,6 +5019,10 @@ StreamingStartClaim Streaming_BeginSessionStart(void) {
     }
     taskEXIT_CRITICAL();
 
+    if (gatedInFlight) {
+        LOG_E("Streaming session start refused (#1353): a command not allowed "
+              "mid-stream is running on the other transport. Retry.");
+    }
     if (cfgHeld) {
         /* 114 characters; see the length note on the twin in
          * Streaming_BeginConfigChange. */
@@ -4990,6 +5038,87 @@ void Streaming_EndSessionStart(void) {
      * write, so no critical section is needed. It is also the ONLY writer of 0,
      * and only the holder ever calls it. Mirrors Streaming_EndConfigChange. */
     gSessionStartBusy = 0u;
+}
+
+/* --- #1353: the mid-stream command gate's two halves --------------------- */
+
+/* True while a session is live in any phase: armed or running (IsEnabled ||
+ * Running -- the same pair Streaming_BeginConfigChange refuses on, which also
+ * covers the stop window until Running clears), or starting (the session-start
+ * claim is held, which covers START's pre-arm window and both benchmark
+ * launchers). Caller holds the critical section. */
+static bool Streaming_SessionLiveLocked(const StreamingRuntimeConfig* pStreamCfg) {
+    return pStreamCfg->IsEnabled || (pStreamCfg->Running != 0u) ||
+           (gSessionStartBusy != 0u);
+}
+
+bool Streaming_TryEnterGatedCommand(void) {
+    StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
+            BOARDRUNTIME_STREAMING_CONFIGURATION);
+    bool entered;
+
+    taskENTER_CRITICAL();
+    if (Streaming_SessionLiveLocked(pStreamCfg)) {
+        entered = false;
+    } else {
+        gGatedCommandsInFlight++;
+        entered = true;
+    }
+    taskEXIT_CRITICAL();
+    return entered;
+}
+
+void Streaming_ExitGatedCommand(void) {
+    /* A read-modify-write, so it needs the section the store-only releases of
+     * the two claims do not. Guarded against underflow: an unmatched exit is a
+     * bug in the caller, and a count wrapped to 0xFFFFFFFF would refuse every
+     * START until reset, which is a far worse failure than the bug itself. */
+    taskENTER_CRITICAL();
+    if (gGatedCommandsInFlight != 0u) {
+        gGatedCommandsInFlight--;
+    }
+    taskEXIT_CRITICAL();
+}
+
+void Streaming_NoteMidStreamRefusal(void) {
+    taskENTER_CRITICAL();
+    gMidStreamRefusals++;
+    taskEXIT_CRITICAL();
+}
+
+uint32_t Streaming_GetMidStreamRefusals(void) {
+    return gMidStreamRefusals;
+}
+
+/* One read of the live flags and the interface, in one section, so the two
+ * describe the same session. */
+static bool Streaming_LiveOnInterface(bool* pUsb, bool* pWifi) {
+    StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
+            BOARDRUNTIME_STREAMING_CONFIGURATION);
+    bool live;
+    StreamingInterface active;
+
+    taskENTER_CRITICAL();
+    live = pStreamCfg->IsEnabled || (pStreamCfg->Running != 0u);
+    active = pStreamCfg->ActiveInterface;
+    taskEXIT_CRITICAL();
+
+    *pUsb  = live && ((active == StreamingInterface_USB) ||
+                      (active == StreamingInterface_UsbAndSd));
+    *pWifi = live && (active == StreamingInterface_WiFi);
+    return live;
+}
+
+bool Streaming_UsbCarriesSession(void) {
+    bool usb, wifi;
+    (void)Streaming_LiveOnInterface(&usb, &wifi);
+    return usb;
+}
+
+bool Streaming_WifiCarriesSession(void) {
+    bool usb, wifi;
+    (void)Streaming_LiveOnInterface(&usb, &wifi);
+    return wifi;
 }
 
 /* #730: the rate the hardware ACTUALLY runs, in millihertz.

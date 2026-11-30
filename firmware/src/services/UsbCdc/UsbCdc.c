@@ -44,6 +44,12 @@ void UsbCdc_Profile_ResetPendingStamp(void) {
 #include "libraries/microrl/src/microrl.h"
 #include "libraries/scpi/libscpi/inc/scpi/scpi.h"
 
+/* #1353: declared here rather than by including services/streaming.h, which
+ * this file avoids (see the note at its first includes). Defined in
+ * streaming.c, declared there too; the signature is pinned by
+ * tools/lint/scpi_stream_gate.py. */
+bool Streaming_UsbCarriesSession(void);
+
 // services
 #include "services/SCPI/SCPIInterface.h"
 #include "services/SCPI/SCPICmdGate.h"
@@ -1266,6 +1272,20 @@ static int SCPI_USB_Error(scpi_t * context, int_fast16_t err) {
         const char *err_str = SCPI_ErrorTranslate(err);
         if (err_str == NULL) {
             err_str = "Unknown";
+        }
+        /* #1353: while USB carries the stream, write no in-band line. The
+         * error is already on this transport's queue (libscpi queues before it
+         * calls this), so SYSTem:ERRor? still reports it; only the echo into
+         * the data stream is dropped, where it corrupted a frame parser that
+         * has no text handling. Idle, the line is written exactly as before:
+         * clients read it as the refusal of the command they just sent.
+         * Logged once per session rather than per error, so a client retrying
+         * a refused command cannot flood SYSTem:LOG?. */
+        if (Streaming_UsbCarriesSession()) {
+            LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
+                          "SCPI Error %d: %.48s (not echoed: USB carries the stream)",
+                          (int32_t) err, err_str);
+            return 0;
         }
         snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
         size_t len = strlen(ip);

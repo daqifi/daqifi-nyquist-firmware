@@ -4,6 +4,7 @@
 #include "services/SCPI/SCPIInterface.h"
 #include "Util/Logger.h"
 #include "Util/StreamingBufferPool.h"
+#include "services/streaming.h"  // #1353: Streaming_WifiCarriesSession
 #include "socket.h"
 
 #ifndef min
@@ -286,6 +287,15 @@ static int SCPI_TCP_Error(scpi_t * context, int_fast16_t err) {
         const char *err_str = SCPI_ErrorTranslate(err);
         if (err_str == NULL) {
             err_str = "Unknown";
+        }
+        /* #1353: the WiFi twin of SCPI_USB_Error's rule -- while this TCP
+         * connection carries the stream, the error stays on the queue and is
+         * not echoed into the data. See SCPI_USB_Error for the reasoning. */
+        if (Streaming_WifiCarriesSession()) {
+            LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
+                          "SCPI Error %d: %.48s (not echoed: WiFi carries the stream)",
+                          (int32_t) err, err_str);
+            return 0;
         }
         snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
         context->interface->write(context, ip, strlen(ip));

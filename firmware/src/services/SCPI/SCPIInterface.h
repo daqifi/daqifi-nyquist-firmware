@@ -335,13 +335,38 @@ extern "C" {
     }
 
     /**
+     * #1353: command-table tags read by the mid-stream command gate
+     * (SCPI_DispatchEnter, SCPIInterface.c), set in each row's `.tag` field.
+     *
+     * A row with NEITHER bit is refused with -221 "Settings conflict" while a
+     * session is live in any phase (armed, running, starting, stopping), and
+     * has no effect. That is the default on purpose: a command added to the
+     * table without thinking about streaming is refused mid-stream, never
+     * silently allowed.
+     *
+     * SCPI_TAG_STREAM_OK: allowed during a session. Reserved for queries whose
+     *   callbacks touch no shared bus, heap or task walk; the stop commands;
+     *   the output writes the operator allowed (DIO state/direction, PWM, DAC
+     *   level/update, and their queries); and STATS:CLEar, whose mid-session
+     *   use is intended (Streaming_ClearStats). tools/lint/scpi_stream_gate.py
+     *   pins which rows may carry it.
+     * SCPI_TAG_SESSION: the commands that START a session (START and its alias,
+     *   and the two benchmark launchers). They pass the gate because their own
+     *   claims arbitrate them (Streaming_BeginSessionStart), and they are not
+     *   counted as in flight, because the in-flight count exists to refuse
+     *   them.
+     */
+    #define SCPI_TAG_STREAM_OK  0x1
+    #define SCPI_TAG_SESSION    0x2
+
+    /**
      * #847: report a refused streaming config-change claim.
      *
      * ORDERING CONTRACT (#862). A setter that can be refused by the claim must
      * take the claim BEFORE it looks at its arguments, and must report every
      * outcome from inside it. Mid-stream that makes the refusal independent of
      * the argument: `CONF:ADC:SAMC:DEDicated 99999` and `CONF:ADC:SAMC:DEDicated 5`
-     * both answer -200, and a client reading the error queue learns the one
+     * both answer -221 (-200 before #1353), and a client reading the error queue learns the one
      * fact it can act on -- the device is streaming -- instead of being sent to
      * re-check a value that was never going to be applied.
      *
@@ -417,7 +442,13 @@ extern "C" {
             LOG_E("%s rejected: streaming is active (stop streaming first)",
                   what);
         }
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        /* #1353: -221 "Settings conflict", not -200. The mid-stream command
+         * gate (SCPI_DispatchEnter, SCPIInterface.c) refuses a command that
+         * is not allowed during a session with -221, so this claim -- which
+         * still refuses the same setter during a transition the gate cannot
+         * see -- answers with the same code. One setter, one refusal code,
+         * whichever layer refused it. */
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
         return SCPI_RES_ERR;
     }
 
