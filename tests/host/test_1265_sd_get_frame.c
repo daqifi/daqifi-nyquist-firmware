@@ -484,7 +484,36 @@ TEST(end_line_the_transport_did_not_take_is_not_reported_as_written) {
     ASSERT_TRUE(!sd_get_run(&o, 42u, 100, buf, sizeof(buf)));
 }
 
+/* ---- round 4: the pending record behind the end-of-line release --------- */
+TEST(a_pending_release_is_taken_exactly_once_and_only_by_its_owner) {
+    sd_get_pending_t p;
+    int mine = 0, other = 0;
+    bool tcp = false;
+    uint32_t gen = 0u;
+    memset(&p, 0, sizeof p);
+    /* nothing pending: no owner can take anything, NULL included */
+    ASSERT_TRUE(!sd_get_pending_take(&p, &mine, &tcp, &gen));
+    ASSERT_TRUE(!sd_get_pending_take(&p, NULL, &tcp, &gen));
+    sd_get_pending_set(&p, &mine, true, 7u);
+    /* another transport's end of line does not take it, nor disturb it */
+    ASSERT_TRUE(!sd_get_pending_take(&p, &other, &tcp, &gen));
+    ASSERT_TRUE(!sd_get_pending_take(&p, NULL, &tcp, &gen));
+    ASSERT_TRUE(p.owner == &mine);
+    /* the owner takes it, with what was recorded... */
+    ASSERT_TRUE(sd_get_pending_take(&p, &mine, &tcp, &gen));
+    ASSERT_TRUE(tcp);
+    ASSERT_EQ(gen, 7u);
+    /* ...and only once: the release fires exactly once */
+    ASSERT_TRUE(!sd_get_pending_take(&p, &mine, &tcp, &gen));
+    ASSERT_TRUE(p.owner == NULL);
+    /* it can be set again afterwards (the next GET) */
+    sd_get_pending_set(&p, &other, false, 0u);
+    ASSERT_TRUE(sd_get_pending_take(&p, &other, &tcp, &gen));
+    ASSERT_TRUE(!tcp);
+}
+
 int main(void) {
+    RUN(a_pending_release_is_taken_exactly_once_and_only_by_its_owner);
     RUN(tag_parse_accepts_plain_decimal_including_zero);
     RUN(tag_parse_refuses_negative_malformed_and_out_of_range);
     RUN(header_framing_is_exact);

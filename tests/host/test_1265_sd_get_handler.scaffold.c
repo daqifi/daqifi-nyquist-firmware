@@ -15,7 +15,13 @@
  *     claim, no arm, `mode` untouched);
  *   - an untagged GET during a stream is NOT refused (unchanged from main);
  *   - the tag and its validity flag are written on every armed GET, so a tagged
- *     GET cannot leak its tag into the next untagged one.
+ *     GET cannot leak its tag into the next untagged one;
+ *   - (round 4) a TAGGED GET arms as PENDING and is started only by
+ *     SCPI_StorageSDGetLineEnd, the transport's end-of-line step: nothing is
+ *     armed when the handler returns, and the release resolves on every path
+ *     (starts; a stream began; the transport is gone; the arm refused), exactly
+ *     once, and only for the transport that issued it. An untagged GET is armed
+ *     at once and LineEnd is a no-op for it.
  *
  * WHAT IT DOES NOT ESTABLISH: libscpi's own lexing (the stand-in for
  * SCPI_Parameter replays what libscpi's source says it returns), the SD task,
@@ -93,6 +99,11 @@ static int gErrorPushes;  /* SCPI_ErrorPush                         */
 static int gLastError;
 static bool gArmAccepts;
 static bool gStreamLive;
+static bool gUsbConfigured;   /* UsbCdc_IsConfigured                    */
+static bool gTcpCurrent;      /* wifi_tcp_server_ConnIsCurrent          */
+static bool gOverTcp;         /* wifi_tcp_server_ContextIsTcp           */
+/* the real header's record; the real file declares it just above the handler */
+static sd_get_pending_t gSdGetPending;
 
 /* the scripted parameter list */
 typedef enum {
@@ -112,14 +123,18 @@ static sd_card_manager_settings_t gCfg;
 static size_t gWriteStub(scpi_t *c, const char *d, size_t l) { (void)c; (void)d; return l; }
 static struct scpi_interface_t gIface = { gWriteStub };
 static scpi_t gCtx = { &gIface };
+static scpi_t gOtherCtx = { &gIface };   /* the OTHER transport's context */
 
 STUB void *BoardRunTimeConfig_Get(int which) { (void)which; return &gCfg; }
 STUB void SCPI_ErrorPush(scpi_t *c, int e) { (void)c; gErrorPushes++; gLastError = e; }
+STUB int SCPI_ErrorCount(scpi_t *c) { (void)c; return gErrorPushes; }  /* a mutant's probe */
 STUB void sd_card_manager_ReleaseClaim(void) { gReleases++; }
 STUB bool sd_card_manager_IsBusy(void) { return false; }
 STUB bool sd_card_manager_ReadBufferReady(void) { return true; }
-STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return false; }
-STUB uint32_t wifi_tcp_server_GetConnGeneration(void) { return 0u; }
+STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return gOverTcp; }
+STUB uint32_t wifi_tcp_server_GetConnGeneration(void) { return 7u; }
+STUB bool wifi_tcp_server_ConnIsCurrent(uint32_t g) { (void)g; return gTcpCurrent; }
+STUB bool UsbCdc_IsConfigured(void) { return gUsbConfigured; }
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
 STUB bool SCPI_RestoreIdleSdBuffers(void) { return true; }
@@ -198,6 +213,10 @@ static void reset(void) {
     gClaims = gArms = gReleases = gErrorPushes = gLastError = 0;
     gArmAccepts = true;
     gStreamLive = false;
+    gUsbConfigured = true;
+    gTcpCurrent = true;
+    gOverTcp = false;
+    memset(&gSdGetPending, 0, sizeof gSdGetPending);
     gTagKind = TAG_ABSENT;
     gParamCalls = 0;
     gExtraParam = false;
@@ -213,6 +232,17 @@ static scpi_result_t get_with_tag(const char *tag) {
     return SCPI_StorageSDGetData(&gCtx);
 }
 
+/* What UsbCdc.c / wifi_tcp_server.c microrl_lineDone call once the command line
+ * is over and the prompt is written. */
+static void line_ends(void) { SCPI_StorageSDGetLineEnd(&gCtx); }
+
+/* a tagged GET as one whole command line: handler, then the end of the line */
+static scpi_result_t get_tagged_line(const char *tag) {
+    scpi_result_t r = get_with_tag(tag);
+    line_ends();
+    return r;
+}
+
 /* a refusal at the command boundary: error, and NOTHING claimed, armed or
  * released -- the transfer never started. */
 static void expect_refused(scpi_result_t r, int code) {
@@ -223,6 +253,10 @@ static void expect_refused(scpi_result_t r, int code) {
     ASSERT_EQ(gArms, 0);
     ASSERT_EQ(gReleases, 0);
     ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);   /* nothing left pending */
+    line_ends();                                /* and the line's end is a no-op */
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gReleases, 0);
 }
 
 TEST(untagged_get_arms_an_untagged_read) {
@@ -241,7 +275,7 @@ TEST(untagged_get_arms_an_untagged_read) {
 
 TEST(tagged_get_arms_with_the_tag) {
     reset();
-    ASSERT_EQ(get_with_tag("20451"), SCPI_RES_OK);
+    ASSERT_EQ(get_tagged_line("20451"), SCPI_RES_OK);
     ASSERT_EQ(gErrorPushes, 0);
     ASSERT_EQ(gArms, 1);
     ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
@@ -252,23 +286,23 @@ TEST(tagged_get_arms_with_the_tag) {
 TEST(tag_zero_is_a_tag_not_an_absence) {
     reset();
     gCfg.opGetTag = 99u;
-    ASSERT_EQ(get_with_tag("0"), SCPI_RES_OK);
+    ASSERT_EQ(get_tagged_line("0"), SCPI_RES_OK);
     ASSERT_TRUE(gCfg.opGetTagValid);
     ASSERT_EQ(gCfg.opGetTag, 0);
 }
 
 TEST(plus_sign_and_the_full_uint32_range_are_accepted) {
     reset();
-    ASSERT_EQ(get_with_tag("+5"), SCPI_RES_OK);
+    ASSERT_EQ(get_tagged_line("+5"), SCPI_RES_OK);
     ASSERT_EQ(gCfg.opGetTag, 5);
     reset();
-    ASSERT_EQ(get_with_tag("4294967295"), SCPI_RES_OK);
+    ASSERT_EQ(get_tagged_line("4294967295"), SCPI_RES_OK);
     ASSERT_EQ((long long) gCfg.opGetTag, 4294967295LL);
 }
 
 TEST(a_tagged_get_does_not_leak_its_tag_into_the_next_untagged_get) {
     reset();
-    ASSERT_EQ(get_with_tag("77"), SCPI_RES_OK);
+    ASSERT_EQ(get_tagged_line("77"), SCPI_RES_OK);
     ASSERT_TRUE(gCfg.opGetTagValid);
     gCfg.mode = SD_CARD_MANAGER_MODE_NONE;       /* the SD task finished it */
     gTagKind = TAG_ABSENT;
@@ -353,8 +387,157 @@ TEST(untagged_get_during_a_stream_is_not_refused_unchanged_from_main) {
 TEST(tagged_get_is_admitted_when_no_stream_runs) {
     reset();
     gStreamLive = false;
-    ASSERT_EQ(get_with_tag("5"), SCPI_RES_OK);
+    ASSERT_EQ(get_tagged_line("5"), SCPI_RES_OK);
     ASSERT_EQ(gClaims, 1);
+    ASSERT_EQ(gArms, 1);
+}
+
+/* ===== round 4: the pending release ========================================
+ * The repro of the r3 blind finding is `*IDN?;:SYST:STOR:SD:GET "f.bin",7`: the
+ * handler runs in the MIDDLE of a line, and the SD task must not be able to start
+ * before the line's end. Observable here as: nothing armed, `mode` untouched, the
+ * claim held, until the transport's end-of-line step runs. */
+TEST(a_tagged_get_arms_nothing_until_its_command_line_has_ended) {
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    /* the handler has returned; the line (and its prompt) are not over */
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);    /* the SD task has nothing to start */
+    ASSERT_EQ(gClaims, 1);
+    ASSERT_EQ(gReleases, 0);                            /* claim still held */
+    ASSERT_TRUE(gSdGetPending.owner == &gCtx);
+    ASSERT_TRUE(gCfg.opGetTagValid);                    /* operands already filled */
+    ASSERT_EQ(gCfg.opGetTag, 7);
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+    ASSERT_EQ(gErrorPushes, 0);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);
+}
+
+TEST(an_untagged_get_is_armed_at_once_and_the_line_end_is_a_no_op) {
+    reset();
+    ASSERT_EQ(SCPI_StorageSDGetData(&gCtx), SCPI_RES_OK);
+    ASSERT_EQ(gArms, 1);                                /* byte-identical to main */
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);           /* no pending state */
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gReleases, 0);
+    ASSERT_EQ(gErrorPushes, 0);
+}
+
+/* (b) a later command on the same line that fails or errors changes nothing:
+ * the transfer was requested and the line ending starts it. */
+TEST(a_later_command_that_errors_does_not_stop_the_transfer_starting) {
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    SCPI_ErrorPush(&gCtx, -113);               /* `;:NOSUCH:CMD` after the GET */
+    int before = gErrorPushes;
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+    ASSERT_EQ(gErrorPushes, before);           /* the release added no error */
+}
+
+/* (c) the requesting transport is gone by the end of the line */
+TEST(usb_no_longer_configured_resolves_the_pending_get_with_an_error) {
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    gUsbConfigured = false;
+    line_ends();
+    ASSERT_EQ(gArms, 0);                               /* no header can be sent */
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_EQ(gReleases, 1);                           /* never stuck armed */
+    ASSERT_EQ(gErrorPushes, 1);
+    ASSERT_EQ(gLastError, SCPI_ERROR_EXECUTION_ERROR);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);
+    ASSERT_FALSE(gCfg.opGetTagValid);
+}
+
+TEST(a_tcp_connection_that_changed_resolves_the_pending_get_with_an_error) {
+    reset();
+    gOverTcp = true;
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    ASSERT_EQ(gCfg.replyGeneration, 7u);               /* the generation was captured */
+    gTcpCurrent = false;
+    line_ends();
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_EQ(gReleases, 1);
+    ASSERT_EQ(gErrorPushes, 1);
+    ASSERT_EQ(gLastError, SCPI_ERROR_EXECUTION_ERROR);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);
+}
+
+TEST(a_live_tcp_connection_starts_the_pending_get) {
+    reset();
+    gOverTcp = true;
+    gUsbConfigured = false;     /* USB being unconfigured must not matter for TCP */
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.replyTarget, SD_CARD_REPLY_WIFI_TCP);
+}
+
+/* (d) a stream started while the GET was pending (on this line or the other
+ * transport): the same -221 refusal as the handler's, no header, nothing armed */
+TEST(a_stream_started_while_pending_resolves_with_the_221_refusal) {
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    gStreamLive = true;                                /* `;:SYST:STR:START` */
+    line_ends();
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_EQ(gReleases, 1);
+    ASSERT_EQ(gErrorPushes, 1);
+    ASSERT_EQ(gLastError, SCPI_ERROR_SETTINGS_CONFLICT);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);
+    ASSERT_FALSE(gCfg.opGetTagValid);
+}
+
+/* (e) exactly once */
+TEST(the_release_fires_exactly_once) {
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    line_ends();
+    line_ends();
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gReleases, 0);
+    /* and a refused resolution is once too */
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    gStreamLive = true;
+    line_ends();
+    line_ends();
+    ASSERT_EQ(gReleases, 1);
+    ASSERT_EQ(gErrorPushes, 1);
+}
+
+/* the other transport finishing ITS line must not start (or resolve) this one's */
+TEST(another_transports_line_end_leaves_the_pending_get_alone) {
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    SCPI_StorageSDGetLineEnd(&gOtherCtx);
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gReleases, 0);
+    ASSERT_TRUE(gSdGetPending.owner == &gCtx);
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+}
+
+/* the arm itself can be refused at the line end (SD task suspended): the real
+ * SD_ArmOrRefuse clears `mode` and releases the claim, and nothing stays pending */
+TEST(an_arm_refused_at_the_line_end_leaves_nothing_pending) {
+    reset();
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    gArmAccepts = false;
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);
+    line_ends();
     ASSERT_EQ(gArms, 1);
 }
 
@@ -375,5 +558,15 @@ int main(void) {
     RUN(tagged_get_zero_is_refused_while_streaming_too);
     RUN(untagged_get_during_a_stream_is_not_refused_unchanged_from_main);
     RUN(tagged_get_is_admitted_when_no_stream_runs);
+    RUN(a_tagged_get_arms_nothing_until_its_command_line_has_ended);
+    RUN(an_untagged_get_is_armed_at_once_and_the_line_end_is_a_no_op);
+    RUN(a_later_command_that_errors_does_not_stop_the_transfer_starting);
+    RUN(usb_no_longer_configured_resolves_the_pending_get_with_an_error);
+    RUN(a_tcp_connection_that_changed_resolves_the_pending_get_with_an_error);
+    RUN(a_live_tcp_connection_starts_the_pending_get);
+    RUN(a_stream_started_while_pending_resolves_with_the_221_refusal);
+    RUN(the_release_fires_exactly_once);
+    RUN(another_transports_line_end_leaves_the_pending_get_alone);
+    RUN(an_arm_refused_at_the_line_end_leaves_nothing_pending);
     return TEST_SUMMARY();
 }

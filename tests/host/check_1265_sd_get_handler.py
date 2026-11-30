@@ -29,6 +29,13 @@ SD_SRC = os.path.join(HERE, "..", "..", "firmware", "src", "services", "SCPI",
                       "SCPIStorageSD.c")
 SCAFFOLD = os.path.join(HERE, "test_1265_sd_get_handler.scaffold.c")
 FUNC = "SCPI_StorageSDGetData"
+FUNC_LINE_END = "SCPI_StorageSDGetLineEnd"
+# For a revision with no end-of-line release (origin/main, or the round-3 head
+# 19b8a965) the scaffold still has to compile, so the round-4 cases RUN and go red
+# instead of dying at the compiler: a transport that has no release step does
+# nothing at the end of a line.
+LINE_END_FALLBACK = ("static void %s(scpi_t *context) { (void) context; }\n"
+                     % FUNC_LINE_END)
 
 # (name, old text, new text, case that must go red). Each `old` must occur
 # exactly once in the handler.
@@ -42,8 +49,8 @@ MUTANTS = (
      "if (SD_StreamingIsLive()) {",
      "untagged_get_during_a_stream_is_not_refused_unchanged_from_main"),
     ("stream_refusal_wrong_code",
-     "SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);",
-     "SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);",
+     "(unsigned) tagValue);\n        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);",
+     "(unsigned) tagValue);\n        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);",
      "tagged_get_is_refused_while_streaming_with_no_sd_activity"),
     ("tag_zero_read_as_absent",
      "pSDCardRuntimeConfig->opGetTagValid = haveTag;",
@@ -81,6 +88,60 @@ MUTANTS = (
      "switch (sd_get_tag_parse(tagTok.ptr, (size_t) tagTok.len, &tagValue)) {",
      "switch (SD_GET_TAG_OK + 0 * (int) sd_get_tag_parse(tagTok.ptr, (size_t) tagTok.len, &tagValue)) {",
      "negative_tag_is_refused_at_the_command_boundary"),
+    # ---- round 4: the pending release ---------------------------------------
+    ("tagged_handler_arms_at_once",
+     "    if (haveTag) {\n        /* fw#1265 round 4: DO NOT arm yet.",
+     "    if (0) {\n        /* fw#1265 round 4: DO NOT arm yet.",
+     "a_tagged_get_arms_nothing_until_its_command_line_has_ended"),
+    ("pending_never_recorded",
+     "sd_get_pending_set(&gSdGetPending, context, getOverTcp,",
+     "(void) (getOverTcp); (void) (",
+     "a_tagged_get_arms_nothing_until_its_command_line_has_ended"),
+    ("line_end_never_arms",
+     "if (!SD_ArmOrRefuse(context, \"GET\", pSDCardRuntimeConfig)) {\n        /* fw#1265 r4: refused",
+     "if (0) {\n        /* fw#1265 r4: refused",
+     "a_tagged_get_arms_nothing_until_its_command_line_has_ended"),
+    ("line_end_does_not_write_mode",
+     "pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_READ;  /* #829: LAST write */\n    if (!SD_ArmOrRefuse(context, \"GET\", pSDCardRuntimeConfig)) {\n        /* fw#1265 r4: refused",
+     "if (!SD_ArmOrRefuse(context, \"GET\", pSDCardRuntimeConfig)) {\n        /* fw#1265 r4: refused",
+     "a_tagged_get_arms_nothing_until_its_command_line_has_ended"),
+    ("line_end_error_stops_the_transfer",
+     "    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {\n        return;\n    }\n",
+     "    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {\n        return;\n    }\n"
+     "    if (SCPI_ErrorCount(context) > 0) {\n        return;\n    }\n",
+     "a_later_command_that_errors_does_not_stop_the_transfer_starting"),
+    ("line_end_stream_check_removed",
+     "    if (SD_StreamingIsLive()) {\n        pSDCardRuntimeConfig->opGetTagValid = false;",
+     "    if (0) {\n        pSDCardRuntimeConfig->opGetTagValid = false;",
+     "a_stream_started_while_pending_resolves_with_the_221_refusal"),
+    ("line_end_stream_refusal_wrong_code",
+     "SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);\n        return;",
+     "SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n        return;",
+     "a_stream_started_while_pending_resolves_with_the_221_refusal"),
+    ("line_end_stream_refusal_keeps_the_claim",
+     "        sd_card_manager_ReleaseClaim();\n        LOG_E(\"[SD] tagged GET dropped at end of line: a stream started\");",
+     "        LOG_E(\"[SD] tagged GET dropped at end of line: a stream started\");",
+     "a_stream_started_while_pending_resolves_with_the_221_refusal"),
+    ("line_end_transport_check_removed",
+     "if (overTcp ? !wifi_tcp_server_ConnIsCurrent(generation) : !UsbCdc_IsConfigured()) {",
+     "if (0) {",
+     "usb_no_longer_configured_resolves_the_pending_get_with_an_error"),
+    ("line_end_tcp_generation_ignored",
+     "if (overTcp ? !wifi_tcp_server_ConnIsCurrent(generation) : !UsbCdc_IsConfigured()) {",
+     "if (!UsbCdc_IsConfigured()) {",
+     "a_tcp_connection_that_changed_resolves_the_pending_get_with_an_error"),
+    ("line_end_checks_usb_for_tcp_too",
+     "if (overTcp ? !wifi_tcp_server_ConnIsCurrent(generation) : !UsbCdc_IsConfigured()) {",
+     "if (!wifi_tcp_server_ConnIsCurrent(generation) || !UsbCdc_IsConfigured()) {",
+     "a_live_tcp_connection_starts_the_pending_get"),
+    ("line_end_transport_refusal_keeps_the_claim",
+     "        sd_card_manager_ReleaseClaim();\n        LOG_E(\"[SD] tagged GET dropped at end of line: its transport is gone\");",
+     "        LOG_E(\"[SD] tagged GET dropped at end of line: its transport is gone\");",
+     "usb_no_longer_configured_resolves_the_pending_get_with_an_error"),
+    ("line_end_transport_refusal_silent",
+     "SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n        return;",
+     "return;",
+     "usb_no_longer_configured_resolves_the_pending_get_with_an_error"),
 )
 
 
@@ -94,7 +155,11 @@ def handler_text(path):
     body = hf.extract(src, "x %s(" % FUNC)
     if body is None:
         raise Refused("no definition of %s in %s" % (FUNC, path))
-    return body
+    line_end = hf.extract(src, "x %s(" % FUNC_LINE_END)
+    if line_end is None:
+        print("note: %s has no %s; using the no-op stand-in" % (path, FUNC_LINE_END))
+        line_end = LINE_END_FALLBACK
+    return body + "\n\n" + line_end
 
 
 def render(body):

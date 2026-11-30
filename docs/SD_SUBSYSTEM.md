@@ -203,6 +203,32 @@ SYST:STOR:SD:GET "f.csv",20451
 - **The header** is `#SDGET <tag>` CRLF. Everything the host receives before it
   (echo, prompt, another connection's leftovers) is skipped unread. Use a fresh
   tag for each request so a reply cannot be mistaken for an earlier one's.
+- **The transfer starts when the command LINE has ended, not when the GET is
+  parsed.** A tagged GET arms as *pending*: the handler claims the SD manager,
+  fills the operands and records the request, but writes no `mode`, so the SD
+  task has nothing to start. The issuing transport finishes the line first (the
+  line's other replies, then the `DAQIFI> ` prompt microrl prints after the
+  line's execute callback returns) and only then starts the transfer:
+  `microrl.c` `new_line_handler` runs execute, `microrl_clear` (the prompt), then
+  the new `line_done` callback, which `UsbCdc.c` and `wifi_tcp_server.c` point at
+  `SCPI_StorageSDGetLineEnd`. So `*IDN?;:SYST:STOR:SD:GET "f.bin",7` answers
+  `*IDN?`, prints the prompt, and then sends `#SDGET 7`; the line's own output
+  never lands inside the block. Both transports print the prompt (TCP's `echoOn`
+  is 0 and the gate is `echoOn > -1`), so both release at the same point. An
+  untagged GET is armed inside the handler exactly as before and has no pending
+  state.
+- **The pending request always resolves, exactly once, whatever the rest of the
+  line did.** A later command that failed does not matter: the transfer starts.
+  If it can no longer start the claim is released, nothing is armed and an SCPI
+  error is recorded: `-221` when a stream was started meanwhile (on this line
+  or by the other transport; the refusal the handler gives), `-200` when the
+  requesting transport is gone (a TCP connection that changed or closed, USB no
+  longer configured) or when the SD task refused the arm. No header is
+  emitted in those cases, because the SD task never saw the request; the
+  `FAILED <reason>` vocabulary belongs to a transfer the SD task started.
+  Another SD command sent while the request is pending (a second GET on the
+  same line, or from the other transport) meets the held claim and is refused
+  as busy, `-200`.
 - **The block** is an IEEE 488.2 definite-length block `#<d><n>`: `<d>` is the
   number of digits of `<n>`, `<n>` the file size measured when the file was
   opened. The host reads exactly `<n>` bytes without looking at them. A file of
@@ -250,16 +276,21 @@ conflict`, no SD activity: nothing is claimed, opened or written; over a WiFi
 stream and while an SD-logging stream holds the SD write mode the existing
 `-200` refusals come first, tagged or not): a running
 stream writes to the same transport unprompted and would land inside the block.
-A stream that is started after a tagged GET was admitted is not caught; stopping
-streaming before the GET is the host's part of the contract. An **untagged** GET
+A stream started between the GET and the end of its own command line is caught
+at the end of the line (the same `-221`, nothing armed, no header); a stream
+started after the transfer began is not, and stopping streaming before the GET
+remains the host's part of the contract. An **untagged** GET
 during a stream is unchanged: it is refused over a WiFi stream
 (`SD_RefuseIfSuspended`, `-200`) and while an SD-logging stream holds the SD
 write mode (`sd_card_manager_IsBusy`, `-200`), and otherwise runs and shares the
 transport with the stream.
 
-Tests: `tests/host/test_1265_sd_get_frame.c` (the real header),
-`tests/host/check_1265_sd_get_handler.py` (the real handler text), both with
-mutants.
+Tests: `tests/host/test_1265_sd_get_frame.c` (the real header and the pending
+record), `tests/host/check_1265_sd_get_handler.py` (the real handler and
+`SCPI_StorageSDGetLineEnd` text against stand-ins, every resolve path),
+`tests/host/check_1265_sd_get_parse.py` (the same text behind the real libscpi
+parser, with compound lines) and `tests/host/check_1265_microrl.py` (the real
+`microrl.c` order and the registration in each transport), all with mutants.
 
 **CSV Headers:** ⚠️ **every split file carries its own header, including
 continuations.** The bullet here used to say "Split files: Data rows only (no

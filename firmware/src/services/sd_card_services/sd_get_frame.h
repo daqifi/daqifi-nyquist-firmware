@@ -189,6 +189,45 @@ static inline size_t sd_get_format_end(char *out, size_t cap, sd_get_end_t end,
     return (size_t) w;
 }
 
+/* ---- the pending release (fw#1265 round 4) ------------------------------ */
+
+/* A TAGGED GET arms as PENDING and is started by the issuing transport once
+ * that transport has FINISHED the command line (see SCPI_StorageSDGetLineEnd).
+ * Until then the SD task has nothing to do, so the `#SDGET` header cannot
+ * reach the write ring before the line's own replies and prompt.
+ *
+ * `owner` is the issuing transport's SCPI context; NULL means nothing is
+ * pending. The record is written under the #829 claim, by the claim owner's
+ * task, and taken by that same task at the end of its line, so the two never
+ * race; another transport's end-of-line sees a different owner and leaves it
+ * alone. TAKE clears it, so the release fires exactly once. */
+typedef struct {
+    const void *volatile owner;
+    volatile bool overTcp;
+    volatile uint32_t generation;
+} sd_get_pending_t;
+
+static inline void sd_get_pending_set(sd_get_pending_t *p, const void *owner,
+                                      bool overTcp, uint32_t generation)
+{
+    p->overTcp = overTcp;
+    p->generation = generation;
+    p->owner = owner;
+}
+
+/* @return true exactly once per set(), and only for the owner that set it. */
+static inline bool sd_get_pending_take(sd_get_pending_t *p, const void *owner,
+                                       bool *overTcp, uint32_t *generation)
+{
+    if ((owner == NULL) || (p->owner != owner)) {
+        return false;
+    }
+    *overTcp = p->overTcp;
+    *generation = p->generation;
+    p->owner = NULL;
+    return true;
+}
+
 /* ---- the transfer ------------------------------------------------------- */
 
 typedef struct {

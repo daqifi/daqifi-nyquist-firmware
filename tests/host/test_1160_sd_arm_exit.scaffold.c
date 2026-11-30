@@ -85,6 +85,9 @@ typedef struct {
     uint64_t minFreeBytes;
 } sd_card_manager_settings_t;
 typedef struct { const char *ptr; int len; int type; } scpi_parameter_t;
+/* fw#1265 r4: the tagged-GET pending record the handler text references (the real
+ * file declares it above the handler); an untagged GET never touches it. */
+static sd_get_pending_t gSdGetPending;
 
 #define BOARDRUNTIME_SD_CARD_SETTINGS 1
 #define SCPI_SD_LIST_TIMEOUT_MS 10000

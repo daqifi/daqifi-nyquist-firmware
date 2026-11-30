@@ -1250,6 +1250,10 @@ scpi_result_t SCPI_StorageSDCrcGet(scpi_t * context) {
  * asks the same question. */
 static bool SD_StreamingIsLive(void);
 
+/* fw#1265 round 4: the tagged GET that is armed-but-not-started, see
+ * sd_get_pending_t and SCPI_StorageSDGetLineEnd. */
+static sd_get_pending_t gSdGetPending;
+
 /* SYSTem:STORage:SD:GET "<file>"[,<tag>]
  *
  * fw#1265: with a tag the SD task answers `#SDGET <tag>\r\n`, an IEEE 488.2
@@ -1265,6 +1269,13 @@ static bool SD_StreamingIsLive(void);
  * it does for an untagged GET and may land inside the block. A host should
  * also pick a fresh tag for every request, so a reply cannot be mistaken for an
  * earlier one's.
+ *
+ * A tagged GET does not START when this handler returns: it arms as pending
+ * and SCPI_StorageSDGetLineEnd starts it once the transport has finished the
+ * command LINE (the line's other replies and the next prompt are already
+ * queued). So `*IDN?;:SYST:STOR:SD:GET "f.bin",7` answers `*IDN?`, prints the
+ * prompt, and only then sends `#SDGET 7`; the line's own output never lands
+ * inside the block.
  *
  * Tag: a plain decimal 0..4294967295 (0 is a real tag). A negative, malformed or
  * out-of-range tag is refused here, before anything is claimed or armed.
@@ -1446,9 +1457,11 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
      * for "SD busy" a host can tell the two apart.
      *
      * An UNTAGGED GET makes no such promise and is not refused here; see the
-     * PR for what it does today. A stream that STARTS after this check is not
-     * caught (no hook in the streaming start, by design): it is the host's
-     * part of the contract above. */
+     * PR for what it does today. A stream that STARTS between this check and
+     * the end of the command line is caught again by SCPI_StorageSDGetLineEnd
+     * (same -221); one that starts after the transfer began is not (no hook in
+     * the streaming start, by design): it is the host's part of the contract
+     * above. */
     if (haveTag && SD_StreamingIsLive()) {
         LOG_E("[SD] GET tag %u refused: streaming is live - SYST:STR:STOP first",
               (unsigned) tagValue);
@@ -1502,6 +1515,24 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
             ? SD_CARD_REPLY_WIFI_TCP : SD_CARD_REPLY_USB;
     pSDCardRuntimeConfig->replyGeneration =
             getOverTcp ? wifi_tcp_server_GetConnGeneration() : 0u;
+    if (haveTag) {
+        /* fw#1265 round 4: DO NOT arm yet. The claim is held, the operands are
+         * filled, and `mode` is still MODE_NONE -- so the SD task has nothing to
+         * start (a written `mode` IS what starts it, see the #829 comment on
+         * sd_card_manager_TryClaim). The issuing transport finishes this command
+         * LINE first (the line's other replies, then the prompt microrl writes
+         * after execute returns) and then calls SCPI_StorageSDGetLineEnd, which
+         * writes `mode` and arms. Arming here let the SD task queue the header
+         * and bytes while the epilogue's flush was still blocked, and the prompt
+         * then landed INSIDE the declared block (r3 audit, blind leg).
+         *
+         * The pending record always resolves: LineEnd either arms or releases
+         * the claim with an SCPI error. An untagged GET never reaches here. */
+        sd_get_pending_set(&gSdGetPending, context, getOverTcp,
+                           pSDCardRuntimeConfig->replyGeneration);
+        result = SCPI_RES_OK;
+        goto __exit_point;
+    }
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_READ;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "GET", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim. */
@@ -1511,6 +1542,62 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     result = SCPI_RES_OK;
 __exit_point:
     return result;
+}
+
+/* fw#1265 round 4: start (or resolve) the TAGGED GET this transport armed as
+ * pending on the command line that just ended.
+ *
+ * Called by the transport AFTER microrl has run the line's execute callback and
+ * written the next prompt (microrl.c new_line_handler: execute, microrl_clear,
+ * line_done), on the transport's own task: UsbCdc.c microrl_lineDone and
+ * wifi_tcp_server.c microrl_lineDone. The prompt is therefore already in the
+ * write ring ahead of anything the SD task queues from here on. Every untagged
+ * line returns at the first statement.
+ *
+ * It always RESOLVES, whatever the rest of the line did (a later command that
+ * failed does not matter: the transfer was requested and is started):
+ *  - normally: write `mode` LAST and arm, which hands the claim to `mode`;
+ *  - a stream started meanwhile (`...GET "f",7;:SYST:STR:START` on this line,
+ *    or the other transport): -221, the same refusal the handler gives, and no
+ *    header was emitted;
+ *  - the requesting transport is gone (a TCP connection that changed or
+ *    closed, USB no longer configured): nothing can be delivered, so the claim
+ *    is released and -200 recorded;
+ *  - the arm itself refused (SD task suspended): SD_ArmOrRefuse's own -200.
+ * Every refusal releases the claim and leaves `mode` MODE_NONE, so nothing is
+ * ever left armed-but-waiting. No header is emitted on a refusal (the SD task
+ * never saw the request), so no `FAILED <reason>` end line exists for it: that
+ * vocabulary (read, size, open, buffer, abort) belongs to a transfer the SD
+ * task started. */
+void SCPI_StorageSDGetLineEnd(scpi_t * context) {
+    bool overTcp = false;
+    uint32_t generation = 0u;
+    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {
+        return;
+    }
+    sd_card_manager_settings_t* pSDCardRuntimeConfig = (sd_card_manager_settings_t*) BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+    if (SD_StreamingIsLive()) {
+        pSDCardRuntimeConfig->opGetTagValid = false;
+        sd_card_manager_ReleaseClaim();
+        LOG_E("[SD] tagged GET dropped at end of line: a stream started");
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+        return;
+    }
+    if (overTcp ? !wifi_tcp_server_ConnIsCurrent(generation) : !UsbCdc_IsConfigured()) {
+        pSDCardRuntimeConfig->opGetTagValid = false;
+        sd_card_manager_ReleaseClaim();
+        LOG_E("[SD] tagged GET dropped at end of line: its transport is gone");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return;
+    }
+    pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_READ;  /* #829: LAST write */
+    if (!SD_ArmOrRefuse(context, "GET", pSDCardRuntimeConfig)) {
+        /* fw#1265 r4: refused. `mode` was cleared and the claim released inside
+         * SD_ArmOrRefuse (#955), which also pushed the -200 (SD task suspended).
+         * Nothing is left pending and nothing is armed, so there is nothing more
+         * to resolve here. */
+        return;
+    }
 }
 
 scpi_result_t SCPI_StorageSDListDir(scpi_t * context){

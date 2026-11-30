@@ -35,6 +35,12 @@ LIBSCPI_SRCS = [os.path.join(LIBSCPI, "src", n) for n in (
     "error.c", "fifo.c", "ieee488.c", "minimal.c", "parser.c", "units.c",
     "utils.c", "lexer.c", "expression.c")]
 FUNC = "SCPI_StorageSDGetData"
+FUNC_LINE_END = "SCPI_StorageSDGetLineEnd"
+# A revision with no end-of-line release (origin/main, or the round-3 head
+# 19b8a965): the scaffold still has to compile so the round-4 cases RUN and go
+# red. A transport with no release step does nothing at the end of a line.
+LINE_END_FALLBACK = ("static void %s(scpi_t *context) { (void) context; }\n"
+                     % FUNC_LINE_END)
 
 GUARD = "if (context->parser_state.numberOfParameters < 0) {"
 GUARD_BODY = ("SCPI_ErrorPush(context, SCPI_ERROR_INVALID_STRING_DATA);\n"
@@ -77,6 +83,31 @@ MUTANTS = (
      "if (SCPI_Parameter(context, &extraTok, FALSE)) {",
      "if (0) {",
      "a_third_parameter_is_still_refused_with_minus_108"),
+    # ---- round 4: compound lines through the real parser ----------------------
+    ("tagged_handler_arms_at_once",
+     "    if (haveTag) {\n        /* fw#1265 round 4: DO NOT arm yet.",
+     "    if (0) {\n        /* fw#1265 round 4: DO NOT arm yet.",
+     "a_tagged_get_in_the_middle_of_a_line_starts_only_after_the_prompt"),
+    ("line_end_never_arms",
+     "if (!SD_ArmOrRefuse(context, \"GET\", pSDCardRuntimeConfig)) {\n        /* fw#1265 r4: refused",
+     "if (0) {\n        /* fw#1265 r4: refused",
+     "a_tagged_get_in_the_middle_of_a_line_starts_only_after_the_prompt"),
+    ("line_end_ignores_a_stream_started_on_the_line",
+     "    if (SD_StreamingIsLive()) {\n        pSDCardRuntimeConfig->opGetTagValid = false;",
+     "    if (0) {\n        pSDCardRuntimeConfig->opGetTagValid = false;",
+     "a_stream_started_later_on_the_line_resolves_the_tagged_get_with_221"),
+    ("line_end_ignores_a_lost_transport",
+     "if (overTcp ? !wifi_tcp_server_ConnIsCurrent(generation) : !UsbCdc_IsConfigured()) {",
+     "if (0) {",
+     "a_transport_lost_later_on_the_line_resolves_the_tagged_get_with_an_error"),
+    ("line_end_refusal_keeps_the_claim",
+     "        sd_card_manager_ReleaseClaim();\n        LOG_E(\"[SD] tagged GET dropped at end of line: its transport is gone\");",
+     "        LOG_E(\"[SD] tagged GET dropped at end of line: its transport is gone\");",
+     "a_transport_lost_later_on_the_line_resolves_the_tagged_get_with_an_error"),
+    ("untagged_get_made_pending",
+     "    if (haveTag) {\n        /* fw#1265 round 4: DO NOT arm yet.",
+     "    if (1) {\n        /* fw#1265 round 4: DO NOT arm yet.",
+     "an_untagged_get_in_a_compound_line_is_armed_inside_the_line_as_on_main"),
 )
 
 
@@ -90,7 +121,11 @@ def handler_text(path):
     body = hf.extract(src, "x %s(" % FUNC)
     if body is None:
         raise Refused("no definition of %s in %s" % (FUNC, path))
-    return body
+    line_end = hf.extract(src, "x %s(" % FUNC_LINE_END)
+    if line_end is None:
+        print("note: %s has no %s; using the no-op stand-in" % (path, FUNC_LINE_END))
+        line_end = LINE_END_FALLBACK
+    return body + "\n\n" + line_end
 
 
 def render(body):
