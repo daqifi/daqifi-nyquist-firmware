@@ -710,6 +710,44 @@ $(CLAMP1231_BIN): test_1231_clamp_report_latch.c test_framework.h \
 	fi
 	$(CC) $(CFLAGS) -o $(CLAMP1231_BIN) test_1231_clamp_report_latch.c
 
+# #1349: the sample-queue grow needs a contiguous fit, decided before the delete.
+#
+# QueueGrowFits() is spliced verbatim out of AInSample.c. The second half
+# proves the call site: the decision must be MADE with the largest free block
+# and must come BEFORE vQueueDelete, which no host test can see.
+GROW1349_BIN := run_1349_tests
+GROW1349_GEN := gen_1349_queue_grow.h
+GROW1349_SRC := ../../firmware/src/state/data/AInSample.c
+
+$(GROW1349_BIN): test_1349_queue_grow_contiguous.c test_framework.h \
+                 $(GROW1349_SRC) $(RECIPES)
+	@sed -n '/^static inline bool QueueGrowFits(size_t slots, size_t slotBytes,/,/^}/p' \
+	     $(GROW1349_SRC) | tr -d '\r' > $(GROW1349_GEN)
+	@lines=`wc -l < $(GROW1349_GEN) | tr -d ' '`; \
+	 last=`tail -1 $(GROW1349_GEN) | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 4 && test "$$lines" -le 20 && test "$$last" = "}" \
+	  || { echo "ERROR: could not splice QueueGrowFits() out of"; \
+	       echo "       $(GROW1349_SRC): got $$lines line(s) ending in '$$last'."; \
+	       rm -f $(GROW1349_GEN); exit 1; }
+	@# Call-site pin, comment-stripped via the compiler. Scoped to the body of
+	@# AInSampleList_InitializeExternal (another function also deletes a queue),
+	@# whitespace and line breaks tolerated. In that body: the ARGUMENTS of
+	@# QueueGrowFits (3rd freeHeap, 4th the largest free block), a
+	@# vPortGetHeapStats(&heapStats) BEFORE the guard, and the ONE
+	@# vQueueDelete(analogInputsQueue) AFTER it.
+	@body=`$(CC) -fpreprocessed -E $(GROW1349_SRC) 2>/dev/null | tr -d '\r' \
+	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' \
+	   | tr -s '[:space:]' ' '`; \
+	 deletes=`echo "$$body" | grep -o 'vQueueDelete' | wc -l | tr -d ' '`; \
+	 test "$$deletes" = 1 \
+	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *analogInputsQueue *\)' \
+	  || { echo "FAIL: #1349 -- AInSampleList_InitializeExternal no longer decides on"; \
+	       echo "      QueueGrowFits(maxSize, .., freeHeap, heapStats.xSizeOfLargestFreeBlockInBytes)"; \
+	       echo "      after vPortGetHeapStats(&heapStats) and before its single vQueueDelete"; \
+	       echo "      (vQueueDelete count in the function: $$deletes)."; \
+	       rm -f $(GROW1349_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(GROW1349_BIN) test_1349_queue_grow_contiguous.c
+
 # #1279: SD operations restore the idle SD buffers a non-SD stream shrank.
 #
 # The REAL sizing (Streaming_ComputeAutoBuffers, streaming.c) and the REAL
@@ -5749,9 +5787,9 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -5803,6 +5841,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(LOGONCE_BIN)
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
+	./$(GROW1349_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
@@ -6409,7 +6448,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(GROW1349_BIN) $(GROW1349_GEN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
@@ -6432,6 +6471,21 @@ check-885-savecal-claim: check_885_savecal_claim_guard.py \
                    $(SCPIADC_SRC) $(SCPI_IFACE_SRC) $(RECIPES)
 	@python3 check_885_savecal_claim_guard.py >/dev/null \
 	  || { python3 check_885_savecal_claim_guard.py; exit 1; }
+
+# #1266: the "MAC suffix applied" flag must be cleared everywhere the suffix
+# stops being in force (BootInit, and the DEINIT that closes the WINC), and
+# set only where it is applied. wifi_manager.c is not host-includable, so this
+# pins the COMPLETE WRITER SET in the real source (comments stripped) and
+# proves its own mutants: dropping either clear, dropping the set, adding a
+# fourth writer.
+.PHONY: check-1266-suffix-flag
+check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
+	@python3 check_1266_default_suffix_flag.py --self-test >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --self-test; exit 1; }
+	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC); exit 1; }
+	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants; exit 1; }
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \
