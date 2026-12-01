@@ -35,4 +35,5 @@ void DRV_SPI_ChipSelectHold(DRV_HANDLE h, bool hold);                      /* #1
 bool DRV_SPI_ClientHasPending(DRV_HANDLE h);                               /* #1255 */
 void DRV_SPI_WriteTransferAddNoCs(DRV_HANDLE h, void* buf, size_t n,
                                   DRV_SPI_TRANSFER_HANDLE* out);           /* #1255 */
+void DRV_SPI_HoldAddBusyMs(uint32_t ms);                                   /* #1234 */
 #endif

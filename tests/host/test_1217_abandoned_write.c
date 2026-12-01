@@ -26,6 +26,7 @@
 #include "configuration.h"
 #include "driver/sdspi/drv_sdspi.h"
 #include "test_framework.h"
+#include "task.h"   /* #1234: stubs/sdspi_1217 */
 
 /* ---- the card -------------------------------------------------------------- */
 
@@ -1249,11 +1250,46 @@ static void onEvent(SYS_MEDIA_BLOCK_EVENT event, SYS_MEDIA_BLOCK_COMMAND_HANDLE 
     gEventsSeen++;
 }
 
+/* One millisecond of the world outside the driver: the clock, the timers,
+ * and the card's programming, which goes on whether it is selected or not. */
+static void tickOnce(void);
+
 /* One pass of the SD task's loop, about a millisecond apart. */
 static void pass(void)
 {
     DRV_SDSPI_Tasks(0);
     spiRun();
+    tickOnce();
+}
+
+/* #1234: the FreeRTOS calls of the busy-period bus release. The tick is the
+ * pass clock. vTaskDelay is the release's park: time passes with the driver
+ * blocked, and the WINC uses the bus meanwhile (64 bytes a millisecond, with
+ * the SD card deselected, so a card that honours CS never sees them). Each
+ * park records whether the SD lock or a selected card was left over it. */
+static unsigned gParks, gParkMs, gParkWithLock, gParkSelected, gParkWithQueued;
+static uint32_t gBusyMsReported;
+
+TickType_t xTaskGetTickCount(void) { return gNowMs; }
+
+void DRV_SPI_HoldAddBusyMs(uint32_t ms) { gBusyMsReported += ms; }
+
+void vTaskDelay(TickType_t ticks)
+{
+    gParks++;
+    gParkMs += ticks;
+    if (gLockDepth > 0U) { gParkWithLock++; }
+    if (!gCsHigh) { gParkSelected++; }
+    if (gQueueCount > 0U) { gParkWithQueued++; }
+    for (TickType_t i = 0U; i < ticks; i++)
+    {
+        wincTraffic(64U);
+        tickOnce();
+    }
+}
+
+static void tickOnce(void)
+{
     gNowMs++;
     for (uint32_t i = 0U; i < TIMERS; i++)
     {
@@ -1288,6 +1324,8 @@ static void resetAll(void)
     card.nextWriteR1 = -1;
     card.programBusy = 3U;
     card.diesOnMultiReject = true;
+    gParks = gParkMs = gParkWithLock = gParkSelected = gParkWithQueued = 0U;
+    gBusyMsReported = 0U;
     for (unsigned s = 0U; s < SECTORS; s++)
     {
         memset(card.sector[s], (int)(0xA0U + s), BLOCK);
@@ -3004,6 +3042,107 @@ TEST(mode_change_is_not_pending_without_a_card)
     ASSERT_EQ(cmdCount(59), 1); /* one protected init, no extra re-init */
 }
 
+/* #1234: a write busy wait longer than DRV_SDSPI_BUSY_RELEASE_AFTER_MS gives
+ * the shared bus up -- CS high, lock dropped, nothing of ours queued -- and
+ * blocks, then takes the bus back and polls again (SD Physical Layer
+ * Simplified Specification v9.10, 7.2.4: deselecting a busy card does not end
+ * programming; reselected, it shows busy again). WINC traffic during the park
+ * must not reach the card, and the write must land. Fails on main, which
+ * never parks. */
+extern uint32_t DRV_SDSPI_BusyReleaseCount(void);
+
+TEST(long_write_busy_releases_the_bus_and_the_write_lands)
+{
+    uint8_t data[BLOCK * 3U];
+
+    bootCard();
+    fill(data, sizeof(data), 0x71U);
+    card.programBusy = 60U;   /* ~30 ms: two busy bytes a millisecond */
+    const uint32_t rel0 = DRV_SDSPI_BusyReleaseCount();
+    ASSERT_EQ(writeBlocks(20U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_EQ(writeBlocks(21U, data, 3U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(20U, data));
+    ASSERT_TRUE(sectorIs(21U, &data[0U]));
+    ASSERT_TRUE(sectorIs(23U, &data[2U * BLOCK]));
+    ASSERT_TRUE(gParks >= 4U);                     /* every one of the four blocks parked */
+    ASSERT_TRUE(DRV_SDSPI_BusyReleaseCount() - rel0 >= 4U);
+    ASSERT_EQ(gParkWithLock, 0);
+    ASSERT_EQ(gParkSelected, 0);
+    ASSERT_EQ(gParkWithQueued, 0);
+    ASSERT_EQ(gNoCsWhileSelected, 0);
+    ASSERT_EQ(gUnlockMisoDriven, 0);               /* each release clocked the card off MISO */
+    ASSERT_EQ(cmdCount(EV_BLOCK_REJECTED), 0);
+    ASSERT_EQ(cmdCount(24), 4);                    /* no re-send */
+    ASSERT_TRUE(gBusyMsReported > 0U);
+    card.programBusy = 3U;
+    assertCardHealthy(24U);
+}
+
+/* #1234, fast mode: a CMD25 parks between blocks and after its stop token, and
+ * still goes out once, whole, with every block landing. */
+TEST(fast_mode_cmd25_parks_between_blocks_and_after_stop_tran)
+{
+    uint8_t data[BLOCK * 4U];
+
+    resetAll();
+    gUseDriverDefault = true;
+    startDriver();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    fill(data, sizeof(data), 0x72U);
+    card.programBusy = 60U;
+    ASSERT_EQ(writeBlocks(30U, data, 4U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    for (unsigned b = 0U; b < 4U; b++)
+    {
+        ASSERT_TRUE(sectorIs(30U + b, &data[b * BLOCK]));
+    }
+    ASSERT_EQ(cmdCount(25), 1);                    /* not re-sent */
+    ASSERT_TRUE(gParks >= 5U);                     /* four blocks and the stop token */
+    ASSERT_EQ(gParkWithLock, 0);
+    ASSERT_EQ(gParkSelected, 0);
+    ASSERT_EQ(gParkWithQueued, 0);
+    ASSERT_EQ(gNoCsWhileSelected, 0);
+    ASSERT_FALSE(logged("write in doubt", NULL));
+    card.programBusy = 3U;
+    assertCardHealthy(34U);
+}
+
+/* #1234: ordinary short busy keeps the bus, as before: no park at all. */
+TEST(short_write_busy_does_not_release_the_bus)
+{
+    uint8_t data[BLOCK * 3U];
+
+    bootCard();
+    fill(data, sizeof(data), 0x73U);
+    card.programBusy = 1U;
+    ASSERT_EQ(writeBlocks(40U, data, 3U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(42U, &data[2U * BLOCK]));
+    ASSERT_EQ(gParks, 0);
+}
+
+/* #1234: a card that stays busy past the write timer while the bus is
+ * released is still aborted, and the abort runs with the bus held again (the
+ * park never aborts by itself): no park ever leaves the lock or the card
+ * selected, the write is reported failed with cause=busy, and the lock is back
+ * at depth 0. */
+TEST(busy_timeout_across_parks_aborts_owning_the_bus)
+{
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x74U);
+    card.programBusy = 1000000U;   /* accepted, then busy far past the 500 ms timer */
+    ASSERT_EQ(writeBlocks(44U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_TRUE(gParks > 0U);
+    ASSERT_EQ(gParkWithLock, 0);
+    ASSERT_EQ(gParkSelected, 0);
+    ASSERT_TRUE(logged("write in doubt", "cause=busy"));
+    ASSERT_EQ(gLockDepth, 0);
+    card.programBusy = 3U;
+    card.busyLeft = 0U;
+    ASSERT_TRUE(runUntilAttached(20000U));
+    assertCardHealthy(45U);
+}
+
 TEST(stuck_busy_card_gets_no_commands_and_never_pins_the_bus)
 {
     uint8_t data[BLOCK];
@@ -4072,5 +4211,9 @@ int main(void)
     RUN(resync_block_accepted_on_a_byte_addressed_card_names_the_block);
     RUN(resync_block_rejected_after_a_partial_capture_is_not_reported);
     RUN(fast_mode_resync_block_programmed_after_a_partial_capture_is_not_reported);
+    RUN(long_write_busy_releases_the_bus_and_the_write_lands);
+    RUN(fast_mode_cmd25_parks_between_blocks_and_after_stop_tran);
+    RUN(short_write_busy_does_not_release_the_bus);
+    RUN(busy_timeout_across_parks_aborts_owning_the_bus);
     return TEST_SUMMARY();
 }
