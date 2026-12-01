@@ -173,6 +173,7 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
 #define SD_SECTOR_SIZE_BYTES        512U    // FAT sector size (must match ffconf.h FF_MIN_SS/FF_MAX_SS)
+#define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
 #define SD_DEBUG_MUTEX_TIMEOUT_MS   30000U  // 30 seconds - mutex acquisition
 
@@ -4589,15 +4590,34 @@ void sd_card_manager_ProcessState() {
         {
             LOG_D("[SD] Formatting SD card at '%s'\r\n", SD_CARD_MANAGER_DISK_MOUNT_NAME);
 
+            // Work buffer for the format (512 bytes required: one sector).
+            static uint8_t formatWorkBuffer[512];
+
+            /* #1359: the format re-partitions the WHOLE card, sized from the
+             * CSD capacity. Refuse before touching the card if that capacity
+             * is unavailable -- re-partitioning from a missing or zero size
+             * is exactly what must not happen. */
+            uint64_t cardBytes = 0;
+            if (!sd_card_manager_GetCardCapacityBytes(&cardBytes)) {
+                LOG_E("[SD] Format refused: card capacity (CSD) unavailable; card not touched");
+                gSDCardData.lastOperationSuccess = false;
+                gFormatStatus = -1;  // Failed
+                gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
+                xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                break;
+            }
+
             // Estimate total sector writes for progress tracking
             // f_mkfs writes: VBR + FSINFO (4 sectors) + 1 FAT table + root dir cluster
             // FatFS defaults to n_fat=1 when SYS_FS_FORMAT_PARAM.n_fat is 0
             // Cluster size auto-selected by f_mkfs: sz_vol/0x20000 indexes cst32 table
             {
-                uint32_t totalSec = 0, freeSec = 0;
-                if (SYS_FS_DriveSectorGet(SD_CARD_MANAGER_DISK_MOUNT_NAME,
-                                           &totalSec, &freeSec) == SYS_FS_RES_SUCCESS
-                    && totalSec > 0) {
+                /* #1359: size it from the card, which is what the new
+                 * partition spans -- not the old volume (SYS_FS_DriveSectorGet),
+                 * which may be a fraction of it. */
+                uint32_t totalSec = (uint32_t)(cardBytes / SD_SECTOR_SIZE_BYTES);
+                if (totalSec > 0) {
                     // Replicate f_mkfs auto-selection: n = sz_vol / 0x20000
                     // cst32[] = {1, 2, 4, 8, 16, 32, 0}, pau starts at 1 and doubles
                     uint32_t n = totalSec / 0x20000;
@@ -4622,17 +4642,46 @@ void sd_card_manager_ProcessState() {
             gDiskFormatTracking = true;
             gFormatStatus = 1;  // In progress
 
+            /* #1359: format the WHOLE card as one new partition. The media
+             * manager binds the volume to the FIRST USED MBR entry
+             * (sys_fs_media_manager.c PopulateVolume: pt = partitionNum + 1),
+             * and f_mkfs with pt != 0 formats INSIDE that entry at its
+             * existing size (ff.c f_mkfs, the `ipart != 0` branch), so a card
+             * that arrived with a small partition stayed small. With pt = 0,
+             * f_mkfs sizes the volume from GET_SECTOR_COUNT -- diskio's media
+             * geometry, i.e. the CSD capacity checked above -- and, only after
+             * the filesystem is written, replaces the MBR with one entry
+             * spanning the card (create_partition, the `else` branch at its
+             * end). A failure before that point leaves the old table intact,
+             * so the old binding is restored on failure. On success the card
+             * has exactly one entry, in slot 1, which is what PopulateVolume
+             * would bind on the next attach. FF_VOLUMES is 1 and the format
+             * path maps the mount to logical drive 0 (FATFS_mkfs). */
+            const BYTE savedPt = VolToPart[0].pt;
+            VolToPart[0].pt = 0u;
             // Format the drive using FAT filesystem
             // Use SYS_FS_FORMAT_ANY to auto-select FAT16/FAT32 based on card size
             SYS_FS_FORMAT_PARAM opt = {
                 .fmt = SYS_FS_FORMAT_ANY,
+                /* #1359: on cards of 1 GiB and up, align the data area to
+                 * 4 MiB (8192 sectors), an SD allocation-unit boundary; f_mkfs
+                 * aligns the ABSOLUTE data-area LBA (ff.c: `b_data` rounded to
+                 * sz_blk), so it holds although the partition starts at sector
+                 * 63. Smaller cards keep alignment 1, the previous behaviour:
+                 * there a 4 MiB alignment costs a large share of the card and
+                 * can push f_mkfs to FAT12, which MOUNT_DISK refuses. Without
+                 * a value sz_blk is 1 anyway: diskio.c does not answer
+                 * GET_BLOCK_SIZE. */
+                .align = (cardBytes >= SD_FORMAT_ALIGN_MIN_BYTES) ? 8192u : 1u,
                 .au_size = 0  // Auto-select allocation unit size
             };
+            const bool formatted =
+                (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt,
+                                    formatWorkBuffer, sizeof(formatWorkBuffer))
+                 == SYS_FS_RES_SUCCESS);
+            VolToPart[0].pt = formatted ? 1u : savedPt;
 
-            // Work buffer for format operation (512 bytes required)
-            static uint8_t formatWorkBuffer[512];
-
-            if (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt, formatWorkBuffer, sizeof(formatWorkBuffer)) == SYS_FS_RES_SUCCESS) {
+            if (formatted) {
                 LOG_D("[SD] Format completed successfully\r\n");
                 /* #689: a format destroys every bucket directory, so the
                  * bucketing state must go back to 0 rather than describe
@@ -4653,8 +4702,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.lastOperationSuccess = true;
                 gFormatStatus = 2;  // Success
             } else {
-                SYS_FS_ERROR err = SYS_FS_Error();
-                LOG_E("[SD] Format failed, error=%d\r\n", err);
+                LOG_E("[SD] Format failed, error=%d\r\n", SYS_FS_Error());
                 gSDCardData.lastOperationSuccess = false;
                 gFormatStatus = -1;  // Failed
             }
@@ -5391,6 +5439,25 @@ void sd_card_manager_InvalidateCrcResult(void) {
     taskENTER_CRITICAL();
     gSDCardData.crcResultValid = false;
     taskEXIT_CRITICAL();
+}
+
+bool sd_card_manager_GetCardCapacityBytes(uint64_t *capacityBytes) {
+    /* #1359: the media manager's cached geometry pointer for the SD card
+     * (media index 0; SYS_FS_MEDIA_NUMBER is 1). It is NULL while the card is
+     * detached. The driver fills every table entry with numBlocks =
+     * discCapacity (CSD-derived, 512-byte blocks) at card init, and zeroes
+     * discCapacity when init fails, so 0 here means "no usable CSD". The
+     * table is written only at attach, so two plain 32-bit reads suffice. */
+    uint64_t bytes = 0;
+    const SYS_FS_MEDIA_GEOMETRY *geo = SYS_FS_MEDIA_MANAGER_GetMediaGeometry(0);
+    if (geo != NULL && geo->geometryTable != NULL) {
+        bytes = (uint64_t)geo->geometryTable[0].numBlocks *
+                (uint64_t)geo->geometryTable[0].blockSize;
+    }
+    if (capacityBytes != NULL) {
+        *capacityBytes = bytes;
+    }
+    return bytes != 0u;
 }
 
 bool sd_card_manager_GetCrcResult(uint32_t *crc32, uint64_t *length) {

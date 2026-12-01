@@ -3732,10 +3732,11 @@ scpi_result_t SCPI_StorageSDFormatQuery(scpi_t * context) {
 /**
  * @brief SCPI handler for SYST:STOR:SD:INFO?
  *
- * Returns SD card identification from the CID register:
- *   MID,OEM,ProductName,Revision,SerialNumber,MfgDate
+ * Returns SD card identification from the CID register, then two #1217
+ * driver fields and the #1359 CSD capacity:
+ *   MID,OEM,ProductName,Revision,SerialNumber,MfgDate,CrcOn,Resyncs,CapacityBytes
  *
- * Example response: 27,"SM","EC2QT",8.0,1234567890,2023-07
+ * Example response: 27,"SM","EC2QT",8.0,1234567890,2023-07,0,0,31914983424
  */
 scpi_result_t SCPI_StorageSDInfo(scpi_t * context) {
     uint8_t cid[16];
@@ -3837,13 +3838,21 @@ scpi_result_t SCPI_StorageSDInfo(scpi_t * context) {
     bool crcOn = false;
     uint32_t resyncs = 0U;
     DRV_SDSPI_GetCrcStats(0, &crcOn, &resyncs);
+    /* #1359: one more trailing field -- the card's physical capacity in bytes,
+     * from its CSD (0 if unavailable). SD:SPACe? reports the mounted VOLUME,
+     * which is only as large as its partition; this is the whole card, the
+     * size SD:FORmat now partitions to. Appended, so existing fields keep
+     * their places. */
+    uint64_t capBytes = 0;
+    (void)sd_card_manager_GetCardCapacityBytes(&capBytes);
     int len = snprintf(result, SCPI_RESPONSE_BUF_SIZE,
-                       "%u,\"%s\",\"%s\",%u.%u,%lu,%u-%02u,%u,%lu",
+                       "%u,\"%s\",\"%s\",%u.%u,%lu,%u-%02u,%u,%lu,%llu",
                        mid, oid, pnm,
                        prv_major, prv_minor,
                        (unsigned long)psn,
                        mdt_year, mdt_month,
-                       crcOn ? 1u : 0u, (unsigned long)resyncs);
+                       crcOn ? 1u : 0u, (unsigned long)resyncs,
+                       (unsigned long long)capBytes);
 
     if (len < 0 || (size_t)len >= SCPI_RESPONSE_BUF_SIZE) {
         /* Released before the log/push: nothing below reads `result`, and

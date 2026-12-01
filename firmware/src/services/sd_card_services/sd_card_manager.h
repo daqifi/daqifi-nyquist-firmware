@@ -591,6 +591,20 @@ bool sd_card_manager_WriteIsStreamingLog(void);
     bool sd_card_manager_GetSpaceInfo(uint64_t *freeBytes, uint64_t *totalBytes);
 
     /**
+     * @brief The card's physical capacity, from its CSD register (#1359).
+     *
+     * This is the whole card, not the mounted volume: SD:SPACe? reports the
+     * volume, which is only as large as the partition it lives in. The value
+     * is the SDSPI driver's media geometry (computed from the CSD at card
+     * init), the same number FatFs's GET_SECTOR_COUNT uses to size a new
+     * partition table.
+     *
+     * @param[out] capacityBytes  capacity in bytes; 0 on failure
+     * @return false if no card is attached or its CSD gave no capacity
+     */
+    bool sd_card_manager_GetCardCapacityBytes(uint64_t *capacityBytes);
+
+    /**
      * @brief Gets the result of the last COMPUTE_CRC operation (#306).
      *
      * Call after sd_card_manager_WaitForCompletion() (or poll while
