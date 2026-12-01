@@ -173,6 +173,7 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
 #define SD_SECTOR_SIZE_BYTES        512U    // FAT sector size (must match ffconf.h FF_MIN_SS/FF_MAX_SS)
+#define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
 #define SD_DEBUG_MUTEX_TIMEOUT_MS   30000U  // 30 seconds - mutex acquisition
 
@@ -4589,8 +4590,7 @@ void sd_card_manager_ProcessState() {
         {
             LOG_D("[SD] Formatting SD card at '%s'\r\n", SD_CARD_MANAGER_DISK_MOUNT_NAME);
 
-            // Work buffer for the partition rewrite and the format (512 bytes
-            // required: one sector).
+            // Work buffer for the format (512 bytes required: one sector).
             static uint8_t formatWorkBuffer[512];
 
             /* #1359: the format re-partitions the WHOLE card, sized from the
@@ -4642,42 +4642,44 @@ void sd_card_manager_ProcessState() {
             gDiskFormatTracking = true;
             gFormatStatus = 1;  // In progress
 
-            /* #1359: rebuild the MBR as ONE partition covering the whole card.
-             * FF_MULTI_PARTITION is 1 and the media manager binds the volume
-             * to partition 1, so f_mkfs alone reuses that partition's existing
-             * MBR entry and size (ff.c f_mkfs, the `ipart != 0` branch): a
-             * card that arrived with a small partition stayed small. f_fdisk
-             * (via SYS_FS_DrivePartition) with {100} is "100% of the drive",
-             * sized by create_partition from GET_SECTOR_COUNT, i.e. the same
-             * CSD capacity checked above. f_mkfs below then reads the new
-             * entry and formats the whole of it. */
-            static const uint32_t wholeCard[4] = {100u, 0u, 0u, 0u};
-            bool formatted = false;
-            if (SYS_FS_DrivePartition(SD_CARD_MANAGER_DISK_MOUNT_NAME, wholeCard,
-                                      formatWorkBuffer) != SYS_FS_RES_SUCCESS) {
-                LOG_E("[SD] Format failed: partition table rewrite error=%d",
-                      (int)SYS_FS_Error());
-            } else {
-                // Format the drive using FAT filesystem
-                // Use SYS_FS_FORMAT_ANY to auto-select FAT16/FAT32 based on card size
-                SYS_FS_FORMAT_PARAM opt = {
-                    .fmt = SYS_FS_FORMAT_ANY,
-                    /* #1359: align the data area to 4 MiB (8192 sectors), an
-                     * SD allocation-unit boundary. f_mkfs aligns the ABSOLUTE
-                     * data-area LBA (ff.c: `b_data` rounded to sz_blk), so this
-                     * holds even though create_partition starts the partition
-                     * at sector 63. Without it sz_blk falls back to 1:
-                     * diskio.c does not answer GET_BLOCK_SIZE. */
-                    .align = 8192u,
-                    .au_size = 0  // Auto-select allocation unit size
-                };
-                formatted = (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt,
-                                                formatWorkBuffer, sizeof(formatWorkBuffer))
-                             == SYS_FS_RES_SUCCESS);
-                if (!formatted) {
-                    LOG_E("[SD] Format failed, error=%d\r\n", SYS_FS_Error());
-                }
-            }
+            /* #1359: format the WHOLE card as one new partition. The media
+             * manager binds the volume to the FIRST USED MBR entry
+             * (sys_fs_media_manager.c PopulateVolume: pt = partitionNum + 1),
+             * and f_mkfs with pt != 0 formats INSIDE that entry at its
+             * existing size (ff.c f_mkfs, the `ipart != 0` branch), so a card
+             * that arrived with a small partition stayed small. With pt = 0,
+             * f_mkfs sizes the volume from GET_SECTOR_COUNT -- diskio's media
+             * geometry, i.e. the CSD capacity checked above -- and, only after
+             * the filesystem is written, replaces the MBR with one entry
+             * spanning the card (create_partition, the `else` branch at its
+             * end). A failure before that point leaves the old table intact,
+             * so the old binding is restored on failure. On success the card
+             * has exactly one entry, in slot 1, which is what PopulateVolume
+             * would bind on the next attach. FF_VOLUMES is 1 and the format
+             * path maps the mount to logical drive 0 (FATFS_mkfs). */
+            const BYTE savedPt = VolToPart[0].pt;
+            VolToPart[0].pt = 0u;
+            // Format the drive using FAT filesystem
+            // Use SYS_FS_FORMAT_ANY to auto-select FAT16/FAT32 based on card size
+            SYS_FS_FORMAT_PARAM opt = {
+                .fmt = SYS_FS_FORMAT_ANY,
+                /* #1359: on cards of 1 GiB and up, align the data area to
+                 * 4 MiB (8192 sectors), an SD allocation-unit boundary; f_mkfs
+                 * aligns the ABSOLUTE data-area LBA (ff.c: `b_data` rounded to
+                 * sz_blk), so it holds although the partition starts at sector
+                 * 63. Smaller cards keep alignment 1, the previous behaviour:
+                 * there a 4 MiB alignment costs a large share of the card and
+                 * can push f_mkfs to FAT12, which MOUNT_DISK refuses. Without
+                 * a value sz_blk is 1 anyway: diskio.c does not answer
+                 * GET_BLOCK_SIZE. */
+                .align = (cardBytes >= SD_FORMAT_ALIGN_MIN_BYTES) ? 8192u : 1u,
+                .au_size = 0  // Auto-select allocation unit size
+            };
+            const bool formatted =
+                (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt,
+                                    formatWorkBuffer, sizeof(formatWorkBuffer))
+                 == SYS_FS_RES_SUCCESS);
+            VolToPart[0].pt = formatted ? 1u : savedPt;
 
             if (formatted) {
                 LOG_D("[SD] Format completed successfully\r\n");
@@ -4700,7 +4702,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.lastOperationSuccess = true;
                 gFormatStatus = 2;  // Success
             } else {
-                // The cause was logged where it happened (partition or format).
+                LOG_E("[SD] Format failed, error=%d\r\n", SYS_FS_Error());
                 gSDCardData.lastOperationSuccess = false;
                 gFormatStatus = -1;  // Failed
             }
