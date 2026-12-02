@@ -29,6 +29,7 @@
 #include "services/streaming.h"
 #include "SCPIInterface.h"
 #include "../sd_card_services/sd_card_manager.h"
+#include "../sd_card_services/sd_get_frame.h"  /* fw#1265: sd_get_tag_parse */
 #include "../wifi_services/wifi_tcp_server.h"  /* #598 ContextIsTcp */
 #include "../wifi_services/wifi_manager.h"     /* #589 FW-update owner */
 #include "app_freertos.h"                       /* #589 live SPI-owner test */
@@ -1129,8 +1130,28 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
     }
+    // #888: no second SCPI_ErrorPush here -- the -224 that used to sit on this
+    // branch queued a SECOND code on top of the one libscpi had already
+    // pushed, so a client that DRAINS SYST:ERR? saw two errors for one command
+    // and the last one it read was the wrong one. Same remedy and the same
+    // safety argument as #885's in SCPIADC.c (ADCChanRangeSetClaimed): removing
+    // a push is only safe if the callee always queues, and with mandatory=TRUE
+    // SCPI_ParamCharacters does -- its ONLY FALSE exits are the !value/!len
+    // -310 (unreachable, we pass two real addresses) and SCPI_Parameter
+    // returning FALSE, which queues on every one of ITS reachable exits:
+    // absent -109 (parser.c:713), bad separator -103 (:723), unusable token
+    // type -150 (:746). Note the shape differs from the integer parsers: once
+    // SCPI_Parameter succeeds, SCPI_ParamCharacters cannot fail (parser.c:
+    // 1182-1196 has no failing arm), so an unquoted token like BANANA parses
+    // as a filename rather than reaching this branch at all.
+    //
+    // Evidence status: source-level only. This branch could NOT be exercised
+    // on the #888 bench run -- with no card inserted the sd_card_manager_IsBusy
+    // guard above returns -200 first (`SD:CRC - SD card busy, state=DEINIT`,
+    // COM7 2026-09-18), so the parse is never reached. The four sibling sites
+    // that ARE reachable without a card were measured going from two queue
+    // entries to one; this one and SD:BENCHmark below rest on the argument.
     if (!SCPI_ParamCharacters(context, &pBuff, &fileLen, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. */
@@ -1225,6 +1246,44 @@ scpi_result_t SCPI_StorageSDCrcGet(scpi_t * context) {
     return SCPI_RES_ERR;
 }
 
+/* Defined further down with the #854 reasoning; the tagged-GET refusal below
+ * asks the same question. */
+static bool SD_StreamingIsLive(void);
+
+/* fw#1265 round 4: the tagged GET that is armed-but-not-started, see
+ * sd_get_pending_t and SCPI_StorageSDGetLineEnd. */
+static sd_get_pending_t gSdGetPending;
+
+/* SYSTem:STORage:SD:GET "<file>"[,<tag>]
+ *
+ * fw#1265: with a tag the SD task answers `#SDGET <tag>\r\n`, an IEEE 488.2
+ * definite-length block of the file's `<n>` bytes, then `__END_OF_FILE__ OK <n>`
+ * or `__END_OF_FILE__ FAILED <reason>` (docs/SD_SUBSYSTEM.md has the grammar;
+ * sd_get_frame.h is the implementation). Without a tag it behaves exactly as it
+ * did before #1265.
+ *
+ * THE CONTRACT (this is the command's help text: this firmware stores no
+ * per-command help, and HELP only lists the patterns). THE HOST MUST STAY QUIET
+ * from sending a tagged GET until it has read the end line. The firmware holds
+ * no output and queues no verdict, so anything sent in the meantime behaves as
+ * it does for an untagged GET and may land inside the block. A host should
+ * also pick a fresh tag for every request, so a reply cannot be mistaken for an
+ * earlier one's.
+ *
+ * A tagged GET does not START when this handler returns: it arms as pending
+ * and SCPI_StorageSDGetLineEnd starts it once the transport has finished the
+ * command LINE (the line's other replies and the next prompt are already
+ * queued). So `*IDN?;:SYST:STOR:SD:GET "f.bin",7` answers `*IDN?`, prints the
+ * prompt, and only then sends `#SDGET 7`; the line's own output never lands
+ * inside the block.
+ *
+ * Tag: a plain decimal 0..4294967295 (0 is a real tag). A negative, malformed or
+ * out-of-range tag is refused here, before anything is claimed or armed.
+ *
+ * A TAGGED GET IS REFUSED (-221, no SD activity) while a stream is running:
+ * a stream writes to the same transport unprompted, and would land inside the
+ * block. An UNTAGGED GET during a stream is unchanged (see the PR for what that
+ * does on each interface). */
 scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     /* #747: NULL, not indeterminate. SCPI_ParamCharacters(..., mandatory=false)
      * leaves pBuff untouched when the argument is omitted, and the operand
@@ -1288,11 +1347,128 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         goto __exit_point;
     }
 
+    /* fw#1265 round 2: a parameter list libscpi's PRELIMINARY parser could not
+     * tokenize reaches this handler as an EMPTY list, not as an error. For
+     * `"f.csv",5,` (a trailing comma) scpiParser_parseAllProgramData
+     * (libscpi parser.c:1459-1489) hits a token it cannot lex, sets the
+     * program-data token to UNKNOWN with length 0 and
+     * `numberOfParameters = -1` (parser.c:1477-1479), and SCPI_Parse points
+     * param_list.lex_state at that zero-length data (parser.c:221-223). Every
+     * optional read below then takes SCPI_Parameter's `pos >= buffer + len`
+     * exit (parser.c:711-718): FALSE, nothing pushed, token PROGRAM_MNEMONIC,
+     * exactly what an ABSENT parameter returns. So both the filename and the tag
+     * read as absent, and the handler would arm an UNTAGGED GET of the
+     * configured default file while the host waits for a `#SDGET` header that
+     * never comes. The field is `context->parser_state.numberOfParameters`
+     * (types.h:260), re-derived for every program unit
+     * (parser.c:1505-1512); it is 0 for a command with no parameters and
+     * never negative for a list that has parameters. ONE well-formed line also
+     * reports -1: a header followed by whitespace and nothing else
+     * (`SYST:STOR:SD:GET ` + CRLF), because parseProgramData finds no token in
+     * the empty remainder. That line has no parameters, not a malformed one, and
+     * on main it reads the default file, so it must stay byte-identical: the
+     * program-data token's `ptr` (set to the first byte after the header's
+     * whitespace, parser.c:1467) tells the two apart, since in the empty case it
+     * points at the line terminator. SCPI_Input NUL-terminates the buffer it
+     * hands to SCPI_Parse (parser.c:322, :338), so the byte is always readable.
+     * -151 is the code libscpi itself raises for a parameter that does not lex
+     * (parser.c:746-748). Before anything is claimed or armed.
+     *
+     * This applies to an UNTAGGED line too, on purpose: the collapse hides
+     * whether the host asked for a tag, and `"f.csv",` on main (4c340b1c) armed
+     * the default file the same way. A WELL-FORMED line is unaffected. */
+    if (context->parser_state.numberOfParameters < 0) {
+        const char *rest = context->parser_state.programData.ptr;
+        if (rest == NULL ||
+            (*rest != '\0' && *rest != '\r' && *rest != '\n' && *rest != ';')) {
+            SCPI_ErrorPush(context, SCPI_ERROR_INVALID_STRING_DATA);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+    }
+
     SCPI_ParamCharacters(context, &pBuff, &fileLen, false);
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. Before the
      * length check, so a max-length name is not rejected for carrying the
      * prefix the device itself emitted. */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+
+    /* fw#1265: the OPTIONAL tag, the 2nd parameter. Whether one was given is
+     * its own flag: tag 0 is a real tag.
+     *
+     * With no 2nd parameter SCPI_Parameter(..., FALSE) returns FALSE, pushes
+     * nothing and leaves the token PROGRAM_MNEMONIC (libscpi parser.c, the
+     * `state->pos >= buffer + len` branch), so an untagged GET passes through
+     * here unchanged. FALSE with token type UNKNOWN is the other kind of FALSE,
+     * a 2nd parameter that would not lex: libscpi has already pushed its error,
+     * and the GET is refused rather than silently downgraded to an untagged
+     * one the host would then wait on for a header that never comes.
+     *
+     * The token's TEXT is parsed by sd_get_tag_parse and not converted by
+     * SCPI_ParamToInt32, which saturates and reports success. All of this runs
+     * before the #829 claim and before anything is armed, so a refusal costs
+     * one error and no transfer. */
+    bool haveTag = false;
+    uint32_t tagValue = 0u;
+    scpi_parameter_t tagTok;
+    if (SCPI_Parameter(context, &tagTok, FALSE)) {
+        haveTag = true;
+        /* Plain decimal only. SCPI_ParamIsNumber would also pass #H/#B/#Q
+         * tokens, and libscpi hands those over WITHOUT their prefix (lexer.c,
+         * `token->ptr += 2`), so `#H10` would be echoed as tag 10, not 16. */
+        if (tagTok.type != SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA) {
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_TYPE_ERROR);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        switch (sd_get_tag_parse(tagTok.ptr, (size_t) tagTok.len, &tagValue)) {
+        case SD_GET_TAG_OK:
+            break;
+        case SD_GET_TAG_RANGE:
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        case SD_GET_TAG_NEGATIVE:
+        case SD_GET_TAG_MALFORMED:
+        default:
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        /* A 3rd parameter would be left unread, and libscpi would push -108
+         * AFTER this handler armed the transfer, onto the same transport. */
+        scpi_parameter_t extraTok;
+        if (SCPI_Parameter(context, &extraTok, FALSE)) {
+            SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+    } else if (tagTok.type == SCPI_TOKEN_UNKNOWN) {
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+
+    /* fw#1265: a TAGGED GET is refused while a stream is running, with no SD
+     * activity (nothing claimed, opened or written). A tagged transfer
+     * promises the bytes between its header and end line are the file; a
+     * running stream writes to the same transport unprompted, from another
+     * task, and would land inside the block. -221 "Settings conflict": the
+     * request conflicts with the stream, and unlike the -200 this handler uses
+     * for "SD busy" a host can tell the two apart.
+     *
+     * An UNTAGGED GET makes no such promise and is not refused here; see the
+     * PR for what it does today. A stream that STARTS between this check and
+     * the end of the command line is caught again by SCPI_StorageSDGetLineEnd
+     * (same -221); one that starts after the transfer began is not (no hook in
+     * the streaming start, by design): it is the host's part of the contract
+     * above. */
+    if (haveTag && SD_StreamingIsLive()) {
+        LOG_E("[SD] GET tag %u refused: streaming is live - SYST:STR:STOP first",
+              (unsigned) tagValue);
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
 
     /* #829: claim before the operand and replyTarget writes below. replyTarget
      * decides which interface this file is delivered to, so a lost race here
@@ -1325,6 +1501,12 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         snprintf(pSDCardRuntimeConfig->opFile, sizeof(pSDCardRuntimeConfig->opFile),
                  "%s", pSDCardRuntimeConfig->file);
     }
+    /* fw#1265: BOTH fields on every armed GET, under the claim, so a previous
+     * tagged GET cannot leak its tag into this one. The earlier bails release
+     * the claim and return before arming, so `mode` never becomes READ on those
+     * paths and the fields are never read stale. */
+    pSDCardRuntimeConfig->opGetTag = haveTag ? tagValue : 0u;
+    pSDCardRuntimeConfig->opGetTagValid = haveTag;
     /* #598: route the async file data back to the interface that asked.
      * #599: capture the requesting TCP connection's generation so the SD
      * reply can't leak into a different client that later inherits the slot. */
@@ -1333,6 +1515,24 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
             ? SD_CARD_REPLY_WIFI_TCP : SD_CARD_REPLY_USB;
     pSDCardRuntimeConfig->replyGeneration =
             getOverTcp ? wifi_tcp_server_GetConnGeneration() : 0u;
+    if (haveTag) {
+        /* fw#1265 round 4: DO NOT arm yet. The claim is held, the operands are
+         * filled, and `mode` is still MODE_NONE -- so the SD task has nothing to
+         * start (a written `mode` IS what starts it, see the #829 comment on
+         * sd_card_manager_TryClaim). The issuing transport finishes this command
+         * LINE first (the line's other replies, then the prompt microrl writes
+         * after execute returns) and then calls SCPI_StorageSDGetLineEnd, which
+         * writes `mode` and arms. Arming here let the SD task queue the header
+         * and bytes while the epilogue's flush was still blocked, and the prompt
+         * then landed INSIDE the declared block (r3 audit, blind leg).
+         *
+         * The pending record always resolves: LineEnd either arms or releases
+         * the claim with an SCPI error. An untagged GET never reaches here. */
+        sd_get_pending_set(&gSdGetPending, context, getOverTcp,
+                           pSDCardRuntimeConfig->replyGeneration);
+        result = SCPI_RES_OK;
+        goto __exit_point;
+    }
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_READ;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "GET", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim. */
@@ -1342,6 +1542,62 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     result = SCPI_RES_OK;
 __exit_point:
     return result;
+}
+
+/* fw#1265 round 4: start (or resolve) the TAGGED GET this transport armed as
+ * pending on the command line that just ended.
+ *
+ * Called by the transport AFTER microrl has run the line's execute callback and
+ * written the next prompt (microrl.c new_line_handler: execute, microrl_clear,
+ * line_done), on the transport's own task: UsbCdc.c microrl_lineDone and
+ * wifi_tcp_server.c microrl_lineDone. The prompt is therefore already in the
+ * write ring ahead of anything the SD task queues from here on. Every untagged
+ * line returns at the first statement.
+ *
+ * It always RESOLVES, whatever the rest of the line did (a later command that
+ * failed does not matter: the transfer was requested and is started):
+ *  - normally: write `mode` LAST and arm, which hands the claim to `mode`;
+ *  - a stream started meanwhile (`...GET "f",7;:SYST:STR:START` on this line,
+ *    or the other transport): -221, the same refusal the handler gives, and no
+ *    header was emitted;
+ *  - the requesting transport is gone (a TCP connection that changed or
+ *    closed, USB no longer configured): nothing can be delivered, so the claim
+ *    is released and -200 recorded;
+ *  - the arm itself refused (SD task suspended): SD_ArmOrRefuse's own -200.
+ * Every refusal releases the claim and leaves `mode` MODE_NONE, so nothing is
+ * ever left armed-but-waiting. No header is emitted on a refusal (the SD task
+ * never saw the request), so no `FAILED <reason>` end line exists for it: that
+ * vocabulary (read, size, open, buffer, abort) belongs to a transfer the SD
+ * task started. */
+void SCPI_StorageSDGetLineEnd(scpi_t * context) {
+    bool overTcp = false;
+    uint32_t generation = 0u;
+    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {
+        return;
+    }
+    sd_card_manager_settings_t* pSDCardRuntimeConfig = (sd_card_manager_settings_t*) BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+    if (SD_StreamingIsLive()) {
+        pSDCardRuntimeConfig->opGetTagValid = false;
+        sd_card_manager_ReleaseClaim();
+        LOG_E("[SD] tagged GET dropped at end of line: a stream started");
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+        return;
+    }
+    if (overTcp ? !wifi_tcp_server_ConnIsCurrent(generation) : !UsbCdc_IsConfigured()) {
+        pSDCardRuntimeConfig->opGetTagValid = false;
+        sd_card_manager_ReleaseClaim();
+        LOG_E("[SD] tagged GET dropped at end of line: its transport is gone");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return;
+    }
+    pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_READ;  /* #829: LAST write */
+    if (!SD_ArmOrRefuse(context, "GET", pSDCardRuntimeConfig)) {
+        /* fw#1265 r4: refused. `mode` was cleared and the claim released inside
+         * SD_ArmOrRefuse (#955), which also pushed the -200 (SD task suspended).
+         * Nothing is left pending and nothing is armed, so there is nothing more
+         * to resolve here. */
+        return;
+    }
 }
 
 scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
@@ -1641,8 +1897,21 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     }
 
     // Get test size parameter (required)
+    //
+    // #888: no second SCPI_ErrorPush here. The -109 that used to sit here was
+    // not just redundant but usually WRONG: `SD:BENCHmark BANANA` would report
+    // -104 followed by a spurious -109 "Missing parameter" when the parameter
+    // was present. Safe to delete because SCPI_ParamInt32 -> ParamSignUInt32
+    // queues on every reachable failure exit -- the walk is written out in
+    // full on ADCChanRangeSetClaimed (SCPIADC.c) and applies verbatim here.
+    //
+    // Evidence status: source-level only, like the SD:CRC site above. With no
+    // card inserted SCPI_CheckSDCardPresent returns first ("Error !! No SD
+    // Card Detected", -200, COM7 2026-09-18), so the #888 bench run could not
+    // reach this parse either way -- which is why the "would report" above is
+    // conditional rather than a measurement.
+    // The goto stays exactly as it was.
     if (!SCPI_ParamInt32(context, &testSizeKB, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_MISSING_PARAMETER);
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
@@ -3060,8 +3329,15 @@ scpi_result_t SCPI_StorageSDMaxSizeSet(scpi_t * context) {
     sd_card_manager_settings_t* pSDCardRuntimeConfig = BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
 
     int64_t maxSizeBytes;
+    // #888: no second SCPI_ErrorPush here -- `SD:MAXSize BANANA` reported -104
+    // (libscpi's, correct) followed by a spurious -224, and the bare command
+    // reported -109 then that same -224 (bench A/B 2026-09-18). Safe because
+    // SCPI_ParamInt64 -> ParamSignUInt64 -> ParamSignToUInt64 is structurally
+    // identical to the 32-bit pair whose exits ADCChanRangeSetClaimed
+    // (SCPIADC.c) walks in full -- same arms, same codes, and the #880
+    // whole-token patch is applied to both decimal arms there too
+    // (parser.c:869-878) -- so that proof carries over unchanged.
     if (!SCPI_ParamInt64(context, &maxSizeBytes, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         goto __exit_point;
     }
 
@@ -3305,8 +3581,10 @@ scpi_result_t SCPI_StorageSDMinFreeSet(scpi_t * context) {
     // Parse as uint64 directly — storage is uint64; SCPI_ParamInt64
     // would reject values above INT64_MAX.
     uint64_t minFreeBytes;
+    // #888: no second SCPI_ErrorPush here -- same defect and same argument as
+    // the SD:MAXSize setter above; SCPI_ParamUInt64 reaches the same
+    // ParamSignUInt64 / ParamSignToUInt64 pair, differing only in `sign`.
     if (!SCPI_ParamUInt64(context, &minFreeBytes, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
     // 64-bit shared write needs critical section per docs/MCU_REFERENCE.md
@@ -3454,10 +3732,11 @@ scpi_result_t SCPI_StorageSDFormatQuery(scpi_t * context) {
 /**
  * @brief SCPI handler for SYST:STOR:SD:INFO?
  *
- * Returns SD card identification from the CID register:
- *   MID,OEM,ProductName,Revision,SerialNumber,MfgDate
+ * Returns SD card identification from the CID register, then two #1217
+ * driver fields and the #1359 CSD capacity:
+ *   MID,OEM,ProductName,Revision,SerialNumber,MfgDate,CrcOn,Resyncs,CapacityBytes
  *
- * Example response: 27,"SM","EC2QT",8.0,1234567890,2023-07
+ * Example response: 27,"SM","EC2QT",8.0,1234567890,2023-07,0,0,31914983424
  */
 scpi_result_t SCPI_StorageSDInfo(scpi_t * context) {
     uint8_t cid[16];
@@ -3559,13 +3838,21 @@ scpi_result_t SCPI_StorageSDInfo(scpi_t * context) {
     bool crcOn = false;
     uint32_t resyncs = 0U;
     DRV_SDSPI_GetCrcStats(0, &crcOn, &resyncs);
+    /* #1359: one more trailing field -- the card's physical capacity in bytes,
+     * from its CSD (0 if unavailable). SD:SPACe? reports the mounted VOLUME,
+     * which is only as large as its partition; this is the whole card, the
+     * size SD:FORmat now partitions to. Appended, so existing fields keep
+     * their places. */
+    uint64_t capBytes = 0;
+    (void)sd_card_manager_GetCardCapacityBytes(&capBytes);
     int len = snprintf(result, SCPI_RESPONSE_BUF_SIZE,
-                       "%u,\"%s\",\"%s\",%u.%u,%lu,%u-%02u,%u,%lu",
+                       "%u,\"%s\",\"%s\",%u.%u,%lu,%u-%02u,%u,%lu,%llu",
                        mid, oid, pnm,
                        prv_major, prv_minor,
                        (unsigned long)psn,
                        mdt_year, mdt_month,
-                       crcOn ? 1u : 0u, (unsigned long)resyncs);
+                       crcOn ? 1u : 0u, (unsigned long)resyncs,
+                       (unsigned long long)capBytes);
 
     if (len < 0 || (size_t)len >= SCPI_RESPONSE_BUF_SIZE) {
         /* Released before the log/push: nothing below reads `result`, and

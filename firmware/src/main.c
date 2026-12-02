@@ -45,6 +45,12 @@ int main ( void )
      * previous image's value. Published below once the fingerprint exists. */
     CrashRecord_SetImageId ( 0U );
 
+    /* #1234: the SPIBus:STATs? give-up and lock-hold statistics live in .bss,
+     * which is not zeroed on every reset (#409). Zero them before anything can
+     * take the bus. */
+    WDRV_WINC_SPI_ExhaustStatsReset ( );
+    DRV_SPI_LockTimingReset ( );
+
     /* Initialize all modules */
     SYS_Initialize ( NULL );
 

@@ -710,6 +710,54 @@ $(CLAMP1231_BIN): test_1231_clamp_report_latch.c test_framework.h \
 	fi
 	$(CC) $(CFLAGS) -o $(CLAMP1231_BIN) test_1231_clamp_report_latch.c
 
+# #1349: the sample-queue grow needs a contiguous fit, decided before the delete.
+#
+# QueueGrowFits() is spliced verbatim out of AInSample.c. The second half
+# proves the call site: the decision must be MADE with the largest free block
+# and must come BEFORE vQueueDelete, which no host test can see.
+GROW1349_BIN := run_1349_tests
+GROW1349_GEN := gen_1349_queue_grow.h
+GROW1349_SRC := ../../firmware/src/state/data/AInSample.c
+
+$(GROW1349_BIN): test_1349_queue_grow_contiguous.c test_framework.h \
+                 $(GROW1349_SRC) $(RECIPES)
+	@sed -n '/^static inline bool QueueGrowFits(size_t slots, size_t slotBytes,/,/^}/p' \
+	     $(GROW1349_SRC) | tr -d '\r' > $(GROW1349_GEN)
+	@lines=`wc -l < $(GROW1349_GEN) | tr -d ' '`; \
+	 last=`tail -1 $(GROW1349_GEN) | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 4 && test "$$lines" -le 20 && test "$$last" = "}" \
+	  || { echo "ERROR: could not splice QueueGrowFits() out of"; \
+	       echo "       $(GROW1349_SRC): got $$lines line(s) ending in '$$last'."; \
+	       rm -f $(GROW1349_GEN); exit 1; }
+	@# Call-site pin, comment-stripped via the compiler. Scoped to the body of
+	@# AInSampleList_InitializeExternal (another function also deletes a queue),
+	@# whitespace and line breaks tolerated. In that body: the ARGUMENTS of
+	@# QueueGrowFits (3rd freeHeap, 4th the largest free block), a
+	@# vPortGetHeapStats(&heapStats) BEFORE the guard, and the ONE
+	@# vQueueDelete(analogInputsQueue) AFTER it.
+	@body=`$(CC) -fpreprocessed -E $(GROW1349_SRC) 2>/dev/null | tr -d '\r' \
+	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' \
+	   | tr -s '[:space:]' ' '`; \
+	 deletes=`echo "$$body" | grep -o 'vQueueDelete' | wc -l | tr -d ' '`; \
+	 test "$$deletes" = 1 \
+	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *analogInputsQueue *\)' \
+	  || { echo "FAIL: #1349 -- AInSampleList_InitializeExternal no longer decides on"; \
+	       echo "      QueueGrowFits(maxSize, .., freeHeap, heapStats.xSizeOfLargestFreeBlockInBytes)"; \
+	       echo "      after vPortGetHeapStats(&heapStats) and before its single vQueueDelete"; \
+	       echo "      (vQueueDelete count in the function: $$deletes)."; \
+	       rm -f $(GROW1349_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(GROW1349_BIN) test_1349_queue_grow_contiguous.c
+
+# #1353: SYSTem:POWer:STATe passes the mid-stream gate only with the value 0.
+# Compiles the REAL decision (SCPIGateValue.h, included as-is) and drives it
+# with 0, 1, 2 and the spellings that must not slip through.
+STANDBY1353_BIN := run_1353_standby_tests
+STANDBY1353_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
+
+$(STANDBY1353_BIN): test_1353_standby_value.c test_framework.h \
+                    $(STANDBY1353_HDR) $(RECIPES)
+	$(CC) $(CFLAGS) -o $(STANDBY1353_BIN) test_1353_standby_value.c
+
 # #1279: SD operations restore the idle SD buffers a non-SD stream shrank.
 #
 # The REAL sizing (Streaming_ComputeAutoBuffers, streaming.c) and the REAL
@@ -1423,17 +1471,20 @@ $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
 	       echo "       ZERO means the pattern or the path is broken, not that"; \
 	       echo "       the code is clean."; exit 1; }
 	@# ⛔ PIN 9 -- r4: THE TEARDOWN MARKER SURVIVES MainState ENTRY.
-	@# ResetAllEventFlags() is a memset of the whole flag word, so without an
-	@# explicit preserve the marker dies on the fresh-init fall-through -- and
-	@# that falsifies r3's central claim that the disconnect is re-attempted on
-	@# every REINIT pass. It is re-attempted ONCE, then the marker is erased.
-	@# Checked as the file's own idiom: read into a local BEFORE the reset and
-	@# re-set AFTER, the same shape the firmware-update request uses.
+	@# ENTRY clears the whole flag word on the fresh-init fall-through, so
+	@# without an explicit preserve the marker dies there -- and that falsifies
+	@# r3's central claim that the disconnect is re-attempted on every REINIT
+	@# pass. It is re-attempted ONCE, then the marker is erased.
+	@# #1182: the reset is ONE atomic keep-mask step (ResetEventFlagsExcept),
+	@# and the marker must be in that mask. The behaviour of the helper is
+	@# driven by test_1182_event_flag_atomic; this pin only says the ENTRY call
+	@# names the marker (and the firmware-update request) in its mask.
 	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
 	 case "$$pp" in \
-	   *"bool teardownPending = GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);"*) ;; \
+	   *"ResetEventFlagsExcept(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED | WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);"*) ;; \
 	   *) echo "ERROR: MainState ENTRY does not preserve the #1060 teardown"; \
-	      echo "       marker across ResetAllEventFlags() (r4). That memset"; \
+	      echo "       marker across its flag reset (r4, #1182). A reset that"; \
+	      echo "       does not keep TEARDOWN_PENDING in its mask"; \
 	      echo "       erases the whole flag word, so a FAILED REINIT-side"; \
 	      echo "       retry -- which falls through to fresh-init and re-enters"; \
 	      echo "       MainState -- loses the marker and the disconnect is"; \
@@ -1444,11 +1495,11 @@ $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
 	@# ⛔ PIN 10 -- ⭐ EVERY write of the marker is inside a CRITICAL SECTION,
 	@# counted and positional, per PIN 8's lesson.
 	@#
-	@# Set/ResetEventFlag are plain read-modify-writes on one shared 16-bit word
-	@# ($(WIFI_MGR_SRC):948 and :952). A higher-priority USB-task
-	@# SYST:COMM:LAN:FWUpdate setting WIFI_FW_UPDATE_REQUESTED between a load
-	@# and its store is ERASED. This PR already documented that and took the
-	@# lock for two writes, and r3 then added three more without it.
+	@# Since #1182 each Set/ResetEventFlag is atomic on its own, so these
+	@# caller-side sections are no longer what protects the flag word. What this
+	@# pin still checks is the shape the code has: every write of the marker is
+	@# bracketed by a critical section, and there are exactly this many of them,
+	@# so a marker write that is added unbracketed, or removed, is noticed.
 	@#
 	@# ⛔ NOT A DEPTH COUNTER. A depth counter is the wrong MODEL of this file:
 	@# critical sections here have MULTIPLE EXIT PATHS (an early return inside
@@ -1474,12 +1525,13 @@ $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
 	         {prev=$$0} \
 	         END{printf "%d %d\n", n+0, bad+0}' > /tmp/.p1060cs.$$$$; \
 	 read n bad < /tmp/.p1060cs.$$$$; rm -f /tmp/.p1060cs.$$$$; \
-	 test "$$n" -eq 10 \
+	 test "$$n" -eq 9 \
 	  || { echo "ERROR: found $$n write(s) of the #1060 teardown marker,"; \
-	       echo "       expected 10: a set+clear PAIR at each of the four"; \
+	       echo "       expected 9: a set+clear PAIR at each of the four"; \
 	       echo "       BSSDisconnect sites (AP->STA, STA-reconfigure, disable,"; \
-	       echo "       STA->AP), plus the clear in the REINIT retry and the"; \
-	       echo "       ENTRY restore. A different count means this pin is no"; \
+	       echo "       STA->AP), plus the clear in the REINIT retry (the ENTRY"; \
+	       echo "       restore became a keep-mask in #1182). A different count"; \
+	       echo "       means this pin is no"; \
 	       echo "       longer looking at the writes it was written for --"; \
 	       echo "       which is a failure, not a pass."; \
 	       echo "       (4 before r7, 6 after it, 10 after r8. Each step added"; \
@@ -1489,11 +1541,9 @@ $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
 	       exit 1; }; \
 	 test "$$bad" -eq 0 \
 	  || { echo "ERROR: $$bad write(s) of the #1060 teardown marker are OUTSIDE"; \
-	       echo "       a critical section. Set/ResetEventFlag are plain"; \
-	       echo "       read-modify-writes on one shared 16-bit word, so a"; \
-	       echo "       higher-priority task's flag write in that window is"; \
-	       echo "       silently erased -- including the FWUpdate request this"; \
-	       echo "       file already preserves by hand."; exit 1; }
+	       echo "       a critical section. Each Set/ResetEventFlag is atomic on"; \
+	       echo "       its own since #1182, but the marker writes here are"; \
+	       echo "       expected to stay bracketed as #1060 r4 left them."; exit 1; }
 	@# ⛔⛔⛔ #1186 r6 PIN -- THE ACTIVE MODE IS DERIVED LIVE. NO CACHED STATE.
 	@#
 	@# This replaces five rounds of pins (r2-r5) that each guarded one way a
@@ -1567,6 +1617,32 @@ $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
 	       echo "       live STA with WiFi stopped. Under-report instead."; \
 	       exit 1; }
 	$(CC) $(CFLAGS) -o $(APSTA1060_BIN) test_1060_apsta_disconnect_retry.c
+
+# #1182: SetEventFlag / ResetEventFlag / ResetEventFlagsExcept are spliced
+# VERBATIM out of wifi_manager.c and run against a recording critical-section
+# stub. ResetEventFlagsExcept does not exist on a tree without the fix, so the
+# splice count fails the build there. The `{ *\r*$$` anchor skips the forward
+# declarations (which end in `;`).
+EVTFLAG1182_BIN := run_1182_event_flag_tests
+EVTFLAG1182_HELPERS := gen_1182_helpers.h
+EVTFLAG1182_FLAGS := gen_1182_flags.h
+$(EVTFLAG1182_BIN): test_1182_event_flag_atomic.c test_framework.h $(WIFI_MGR_SRC) $(RECIPES)
+	@for fn in SetEventFlag ResetEventFlag ResetEventFlagsExcept; do \
+	   sed -n "/^static .* $$fn(.*{ *\r*$$/,/^}/p" $(WIFI_MGR_SRC) | tr -d '\r' > $(EVTFLAG1182_HELPERS).$$fn; \
+	   test "`grep -c '^}' $(EVTFLAG1182_HELPERS).$$fn`" = 1 \
+	   || { echo "ERROR: #1182 -- could not splice $$fn out of $(WIFI_MGR_SRC)"; \
+	        echo "       (expected exactly one definition; absent on a tree without the fix)."; \
+	        rm -f $(EVTFLAG1182_HELPERS).*; exit 1; }; \
+	 done; \
+	 cat $(EVTFLAG1182_HELPERS).SetEventFlag $(EVTFLAG1182_HELPERS).ResetEventFlag \
+	     $(EVTFLAG1182_HELPERS).ResetEventFlagsExcept > $(EVTFLAG1182_HELPERS); \
+	 rm -f $(EVTFLAG1182_HELPERS).SetEventFlag $(EVTFLAG1182_HELPERS).ResetEventFlag \
+	       $(EVTFLAG1182_HELPERS).ResetEventFlagsExcept
+	@sed -n '/enum app_eventFlag {/,/} wifi_manager_stateFlag_t;/p' $(WIFI_MGR_SRC) \
+	   | tr -d '\r' | sed '$$d' > $(EVTFLAG1182_FLAGS); \
+	 test "`grep -c 'WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING' $(EVTFLAG1182_FLAGS)`" -ge 1 \
+	 || { echo "ERROR: #1182 -- could not splice the flag enum out of $(WIFI_MGR_SRC)"; exit 1; }
+	$(CC) $(CFLAGS) -o $@ test_1182_event_flag_atomic.c
 
 $(BIN): test_circularbuffer.c test_framework.h stubs/Logger.h stubs/osal/osal.h $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h $(RECIPES)
 	cp $(FW_UTIL)/CircularBuffer.c $(UUT)
@@ -1817,9 +1893,15 @@ $(SDCRC_BIN): test_1217_sd_crc.c test_framework.h $(SDSPI_CRC_HDR) $(RECIPES)
 # the build if any handler loses its half. Read its docstring before editing.
 $(SDWRITE_BIN): test_1217_abandoned_write.c test_1217_driver_uut.c test_framework.h \
                 $(SDSPI_DRV_SRC) $(SDSPI_IFACE_SRC) $(SDSPI_CRC_HDR) $(SDSPI_LOCAL_HDR) $(SDSPI_PUBLIC_HDR) \
-                $(SDWRITE_STUBS) check_1217_mount_gate.py $(SD_BENCH_SRC) $(RECIPES)
+                $(SDWRITE_STUBS) check_1217_mount_gate.py check_1235_rx_buffer_writes.py $(SD_BENCH_SRC) $(RECIPES)
 	@python3 check_1217_mount_gate.py --source $(SD_BENCH_SRC) >/dev/null \
 	  || { python3 check_1217_mount_gate.py --source $(SD_BENCH_SRC); exit 1; }
+	@# #1235 r5: every write into the resync's receive buffer goes through the
+	@# guarded helper (scan what an aborted/late transfer left, THEN clear).
+	@python3 check_1235_rx_buffer_writes.py --self-test >/dev/null \
+	  || { python3 check_1235_rx_buffer_writes.py --self-test; exit 1; }
+	@python3 check_1235_rx_buffer_writes.py >/dev/null \
+	  || { python3 check_1235_rx_buffer_writes.py; exit 1; }
 	$(CC) -std=c11 -w -O0 -g $(SDWRITE_INCLUDES) -I$(SDSPI_SRC_DIR) -c test_1217_driver_uut.c -o $(SDWRITE_UUT_OBJ)
 	$(CC) $(CFLAGS) $(SDWRITE_INCLUDES) -o $(SDWRITE_BIN) test_1217_abandoned_write.c $(SDWRITE_UUT_OBJ)
 
@@ -3034,6 +3116,11 @@ $(REPLYBUF_BIN): test_1098_scpi_reply_buffer_pairing.c test_framework.h \
 	        exit 1; }
 	$(CC) $(CFLAGS) -o $(REPLYBUF_BIN) test_1098_scpi_reply_buffer_pairing.c
 
+# #1353: the vendored parser.c calls SCPI_DispatchEnter/Exit around every
+# callback. A harness that links the real parser.c without SCPIInterface.c
+# links this pass-through (pre-#1353 dispatch, not a test of the gate).
+SCPI_DISPATCH_STUB := stubs/scpi_dispatch_passthrough.c
+
 SCPI999_WIRING_GUARD := check_999_createscpicontext_wiring.sh
 SCPI999_ARG_EXTRACTOR := extract_call_args.pl
 SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
@@ -3041,7 +3128,8 @@ SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
 $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(SCPI999_WIRING_GUARD) \
-                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES)
+                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES) \
+                $(SCPI_DISPATCH_STUB)
 	@# extract_call_args.pl decides whether the caller checks below and
 	@# check_999_createscpicontext_wiring.sh's check (c) can fail at all: they
 	@# ask it for a call's own arguments and then require EQUALITY of one whole
@@ -3190,7 +3278,8 @@ $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
 	       exit 1; }
 	@bash check_999_createscpicontext_wiring.sh $(SCPI_INTERFACE_C)
 	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
-	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) -lm
+	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) \
+	    $(SCPI_DISPATCH_STUB) -lm
 
 # Every suite, and every one of the seven binaries. Third merge around this
 # same block (fw#961 JSONESC_BIN, fw#983 SUSPEND_BIN, fw#913 SPI913_BIN --
@@ -3596,6 +3685,18 @@ $(LOGCEIL_BIN): test_1039_log_message_ceiling.c test_framework.h \
 # count) are compared to the expected block as a single whole-block string
 # equality -- not a per-line or substring containment match, so an insert,
 # delete, duplicate, or edit of any one line inside the block fails it.
+#
+# #888 split MSG2's literal in two without changing a single emitted byte:
+# SCPIADC.c's nine channel-resolve sites now share one AdcChannelResolve
+# helper, so the format lives on the helper's LOG_E ("%s: channel %d not
+# addressable%s") and CONFigure:ADC:CHANnel's own text is passed in as the
+# cmd and hint arguments. MSG2_FORMAT is still exactly what the device
+# emits -- that is what this suite measures -- but it is now assembled from
+# two places, so it takes TWO block checks. Both are needed and neither is
+# sufficient: want2a alone would not notice the hint being dropped from the
+# call, and want2b alone would not notice the helper's format changing
+# around it. The hint exists precisely because converging nine sites onto
+# one message must not silently delete the remedy #1039 sized for this one.
 	@check_log_block() { \
 	  f="$$1"; open_re="$$2"; n="$$3"; want="$$4"; label="$$5"; fmtname="$$6"; testfile="$$7"; \
 	  count=$$(grep -cE "$$open_re" "$$f"); \
@@ -3626,13 +3727,23 @@ $(LOGCEIL_BIN): test_1039_log_message_ceiling.c test_framework.h \
 	  '^[[:space:]]*LOG_E\("Clock mismatch \(#716\): PBCLK3 %u Hz, built for %u Hz - "[[:space:]]*$$' \
 	  2 "$$want1" "the #716 clock-mismatch LOG_E" MSG1_FORMAT test_1039_log_message_ceiling.c \
 	  || exit 1; \
-	want2=$$(printf '%s\n%s\n%s' \
-	  'LOG_E("CONFigure:ADC:CHANnel: channel %d not addressable; "' \
-	  '"two-arg form is <channel>,<state>, one-arg form is a "' \
-	  '"<mask>.",'); \
+	want2a=$$(printf '%s\n%s' \
+	  'LOG_E("%s: channel %d not addressable%s", cmd, channel,' \
+	  '(hint != NULL) ? hint : "");'); \
 	check_log_block $(LOGCEIL_SRC2) \
-	  '^[[:space:]]*LOG_E\("CONFigure:ADC:CHANnel: channel %d not addressable; "[[:space:]]*$$' \
-	  3 "$$want2" "the not-addressable-channel LOG_E" MSG2_FORMAT test_1039_log_message_ceiling.c \
+	  '^[[:space:]]*LOG_E\("%s: channel %d not addressable%s", cmd, channel,[[:space:]]*$$' \
+	  2 "$$want2a" "AdcChannelResolve's shared not-addressable LOG_E" \
+	  "MSG2_FORMAT's format half" test_1039_log_message_ceiling.c \
+	  || exit 1; \
+	want2b=$$(printf '%s\n%s\n%s\n%s' \
+	  'if (!AdcChannelResolve(context, param1, "CONFigure:ADC:CHANnel",' \
+	  '"; two-arg form is <channel>,<state>, "' \
+	  '"one-arg form is a <mask>.",' \
+	  '&channelIndex)) {'); \
+	check_log_block $(LOGCEIL_SRC2) \
+	  '^[[:space:]]*if \(!AdcChannelResolve\(context, param1, "CONFigure:ADC:CHANnel",[[:space:]]*$$' \
+	  4 "$$want2b" "the CONFigure:ADC:CHANnel cmd+hint arguments" \
+	  "MSG2_FORMAT's substituted half" test_1039_log_message_ceiling.c \
 	  || exit 1
 	@grep -qF 'LOG_E("WiFi down and an SD card IS present on the shared bus - likely bus-incompatible; remove it (wiki: SD-Card-Compatibility)");' $(LOGCEIL_SRC3) \
 	  || { echo "ERROR: the SD-present LOG_E hint in $(LOGCEIL_SRC3) no longer matches"; \
@@ -5621,8 +5732,61 @@ $(ARMREFUSE_BIN): test_936_bench_arm_refusal.c test_framework.h $(SD_BENCH_SRC) 
 # extraction, the mutants and the per-region sha256 drift pin all live there, so
 # there is ONE extraction rule and it fails loudly (exit 2 = REFUSED, never a pass).
 ARMEXIT_BIN := run_1160_tests
-$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES)
+# fw#1265: defined HERE, ahead of its first use as a prerequisite (see the
+# README on why a later definition would silently drop the dependency). The
+# #1160 scaffold includes this header for the handler's tag parser.
+SDGETFRAME_HDR := ../../firmware/src/services/sd_card_services/sd_get_frame.h
+$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES) $(SDGETFRAME_HDR)
 	python3 check_1160_arm_exit.py --out $(ARMEXIT_BIN)
+
+# fw#1265: the TAGGED SD:GET. Two binaries, both published only after every one
+# of their mutants is killed (a case that cannot fail is not a case).
+#  - SDGETFRAME_BIN: the REAL sd_get_frame.h (header-only, no firmware
+#    dependencies) driven by a scripted file and transport: header and block
+#    framing, exact length, zero padding on a short read ending
+#    `FAILED read <k>`, `FAILED size <k>` on a size change, the OK path, the
+#    open/buffer failures, abort, a transport that stops, and tag parsing (0,
+#    negative, malformed, out of range). check_1265_mutants.py recompiles it
+#    against 16 mutants of the header.
+#  - SDGETHANDLER_BIN: the REAL text of SCPI_StorageSDGetData, extracted from
+#    SCPIStorageSD.c, against host stand-ins: the tag at the command boundary,
+#    absent = untagged, tag 0 a real tag, the tagged-GET refusal while a stream
+#    runs (no claim, no arm), an untagged GET during a stream unchanged.
+#    10 mutants of the handler text.
+# Neither covers the SD task's glue in sd_card_manager.c (FreeRTOS + FatFs); the
+# untagged statements there are unchanged, and the diff shows it.
+SDGETFRAME_BIN := run_1265_frame_tests
+SDGETHANDLER_BIN := run_1265_handler_tests
+$(SDGETFRAME_BIN): check_1265_mutants.py test_1265_sd_get_frame.c test_framework.h $(SDGETFRAME_HDR) $(RECIPES)
+	python3 check_1265_mutants.py --out $(SDGETFRAME_BIN)
+$(SDGETHANDLER_BIN): check_1265_sd_get_handler.py test_1265_sd_get_handler.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(RECIPES)
+	python3 check_1265_sd_get_handler.py --out $(SDGETHANDLER_BIN)
+
+# fw#1265 round 2: the same handler text behind the REAL libscpi lexer and
+# parser. The stand-in SCPI_Parameter above replays what libscpi's source says;
+# it could not show that a trailing comma (`"f.csv",5,`) collapses the whole
+# parameter list so that both optional reads report "absent" (the r1 audit
+# finding). This binary feeds LITERAL lines through SCPI_Input -> SCPI_Parse
+# (LIBSCPI_SRCS, the list and the defines SCPI999_BIN uses) and observes what
+# the handler arms. check_1265_sd_get_parse.py publishes it only after all of
+# its mutants are killed.
+SDGETPARSE_BIN := run_1265_parse_tests
+$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES) $(SCPI_DISPATCH_STUB)
+	python3 check_1265_sd_get_parse.py --out $(SDGETPARSE_BIN)
+
+# fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport
+# starts it when its command LINE has ended, so the header cannot land inside
+# the line's own output (the r3 audit's prompt-inside-the-block finding). Two
+# halves, both in the handler/parse binaries above (the pending record, the
+# release and every resolve path, with compound lines through the real libscpi
+# parser), and this one: the REAL microrl.c, whose order (execute, the prompt,
+# line_done) and once-per-line behaviour the release depends on, plus the
+# registration in each transport. check_1265_microrl.py reads microrl.c/.h,
+# config.h, UsbCdc.c and wifi_tcp_server.c, so each is a prerequisite.
+MICRORL_SRC_DIR := ../../firmware/src/libraries/microrl/src
+MICRORL1265_BIN := run_1265_microrl_tests
+$(MICRORL1265_BIN): check_1265_microrl.py test_1265_microrl_line_done.c test_framework.h hash_function.py $(CDEF) $(MICRORL_SRC_DIR)/microrl.c $(MICRORL_SRC_DIR)/microrl.h $(MICRORL_SRC_DIR)/config.h ../../firmware/src/services/UsbCdc/UsbCdc.c ../../firmware/src/services/wifi_services/wifi_tcp_server.c $(RECIPES)
+	python3 check_1265_microrl.py --out $(MICRORL1265_BIN)
 
 # #1248: SYSTem:LOG? must not lose a record to a short write. Two layers of
 # REAL code: LogRing.h is included unchanged, and LogMessageDump is spliced
@@ -5747,14 +5911,60 @@ $(SDLEAF1187_BIN): test_1187_sd_leaf_extension.c test_framework.h $(SD_MGR_SRC) 
 	 done; rm -f $(SDLEAF1187_GEN).part
 	$(CC) $(CFLAGS) -o $@ test_1187_sd_leaf_extension.c
 
+# #62: PB streaming analog_in_data_mask (tag 76). The REAL
+# encode_streaming_fields() and the PB_*/STREAMING_MSG_MAX_SIZE block are
+# spliced verbatim out of NanoPB_Encoder.c and linked against the REAL nanopb
+# encoder/decoder and the REAL generated DaqifiOutMessage.pb.c, so the test
+# reads actual wire bytes. On a tree without the fix the splice still succeeds
+# but the test does not compile (the new parameters and tag macro are absent).
+#
+# The mask itself is computed in Nanopb_EncodeStreamingFast, which needs the
+# sample pool and FreeRTOS and so is not host-compilable. Two pins hold that
+# call site still, scoped to that ONE function (a file-scoped grep would match
+# the encode_streaming_fields definition and pass on a tree where the caller
+# was reverted): it must capture the mask BEFORE the list returns to the pool
+# and must pass it together with the enabled count (chCount).
+PBMASK62_BIN := run_62_tests
+PBMASK62_DEFS := gen_62_defs.h
+PBMASK62_FIELDS := gen_62_fields.h
+PBMASK62_SRC := ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c
+PBMASK62_PB := ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.c
+PBMASK62_NANOPB := ../../firmware/src/libraries/nanopb
+
+$(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SRC) \
+                 $(PBMASK62_PB) ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
+                 $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+                 $(PBMASK62_NANOPB)/pb_common.c $(RECIPES)
+	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PBMASK62_DEFS)
+	@sed -n '/^static bool encode_streaming_fields(/,/^}/p' $(PBMASK62_SRC) | tr -d '\r' > $(PBMASK62_FIELDS)
+	@d=`wc -l < $(PBMASK62_DEFS) | tr -d ' '`; f=`wc -l < $(PBMASK62_FIELDS) | tr -d ' '`; \
+	 lf=`tail -1 $(PBMASK62_FIELDS) | tr -d '[:space:]'`; \
+	 if [ "$$d" -lt 8 ] || [ "$$d" -gt 40 ] || [ "$$f" -lt 20 ] || [ "$$f" -gt 200 ] || [ "$$lf" != "}" ]; then \
+	   echo "ERROR: #62 -- could not splice the PB streaming encoder out of $(PBMASK62_SRC):"; \
+	   echo "       defs block $$d line(s), encode_streaming_fields $$f line(s) ending in '$$lf'."; \
+	   rm -f $(PBMASK62_DEFS) $(PBMASK62_FIELDS); exit 1; \
+	 fi
+	@fn=`sed -n '/^size_t Nanopb_EncodeStreamingFast(/,/^}/p' $(PBMASK62_SRC) | tr -d '\r'`; \
+	 echo "$$fn" | grep -q 'validMaskForMsg, chCount' \
+	   || { echo "ERROR: #62 -- Nanopb_EncodeStreamingFast no longer passes the valid mask and the"; \
+	        echo "       enabled count (validMaskForMsg, chCount) to encode_streaming_msg_delimited."; exit 1; }; \
+	 pool=`echo "$$fn" | grep -n 'AInSampleList_FreeToPool' | head -1 | cut -d: -f1`; \
+	 cap=`echo "$$fn" | grep -n 'validMaskForMsg =' | head -1 | cut -d: -f1`; \
+	 { [ -n "$$pool" ] && [ -n "$$cap" ] && [ "$$cap" -lt "$$pool" ]; } \
+	   || { echo "ERROR: #62 -- validMaskForMsg must be captured BEFORE AInSampleList_FreeToPool"; \
+	        echo "       (cap line '$$cap', pool-free line '$$pool')."; exit 1; }
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB -I$(PBMASK62_NANOPB) $(INCLUDES) -o $@ \
+	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
+	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
+
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) \
-     $(CMDHIST_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
+     $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
@@ -5766,11 +5976,17 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(SDWRITE_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
+	./$(SDGETFRAME_BIN)
+	./$(SDGETHANDLER_BIN)
+	./$(SDGETPARSE_BIN)
+	./$(MICRORL1265_BIN)
 	./$(NVM1153_BIN)
 	./$(NVM1206_BIN)
 	./$(SEQ908_BIN)
 	./$(CMDHIST_BIN)
+	./$(PBMASK62_BIN)
 	./$(APSTA1060_BIN)
+	./$(EVTFLAG1182_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
 	./$(SUMBUDGET_BIN)
@@ -5803,6 +6019,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(LOGONCE_BIN)
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
+	./$(GROW1349_BIN)
+	./$(STANDBY1353_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
@@ -5813,6 +6031,10 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	@# that can no longer fail is caught before it is trusted.
 	@bash check_1158_no_ad7609_rate_override.sh --self-test
 	@bash check_1158_no_ad7609_rate_override.sh $(SCPISD_START_SRC)
+	@# #1227: Streaming_Start() must not clear the encoder buffer on the STOP
+	@# path (streaming.c is not host-compilable; see the script's header).
+	@$(PYTHON) check_1227_stop_no_buffer_clear.py --self-test >/dev/null
+	@$(PYTHON) check_1227_stop_no_buffer_clear.py ../../firmware/src/services/streaming.c
 	./$(USECALTYPE_BIN)
 	./$(DACREINIT_BIN)
 	./$(CALFINITE_BIN)
@@ -6401,18 +6623,18 @@ clean:
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)
 	rm -f $(SEQ908_BIN) \
-	      $(CMDHIST_BIN)
+	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
 	rm -f $(TEAR904_BIN)
 	rm -f $(CRASH1190_BIN)
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
@@ -6430,6 +6652,21 @@ check-885-savecal-claim: check_885_savecal_claim_guard.py \
                    $(SCPIADC_SRC) $(SCPI_IFACE_SRC) $(RECIPES)
 	@python3 check_885_savecal_claim_guard.py >/dev/null \
 	  || { python3 check_885_savecal_claim_guard.py; exit 1; }
+
+# #1266: the "MAC suffix applied" flag must be cleared everywhere the suffix
+# stops being in force (BootInit, and the DEINIT that closes the WINC), and
+# set only where it is applied. wifi_manager.c is not host-includable, so this
+# pins the COMPLETE WRITER SET in the real source (comments stripped) and
+# proves its own mutants: dropping either clear, dropping the set, adding a
+# fourth writer.
+.PHONY: check-1266-suffix-flag
+check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
+	@python3 check_1266_default_suffix_flag.py --self-test >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --self-test; exit 1; }
+	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC); exit 1; }
+	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants; exit 1; }
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \

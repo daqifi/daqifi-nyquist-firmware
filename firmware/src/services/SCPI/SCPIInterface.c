@@ -3381,13 +3381,30 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 //                        never cleared on a streak reset. Read it as a
 //                        recommendation only when recommendedHz > 0 (#1239).
 //   reason             = START_REFUSED | START_FAIL | NO_LINK | NO_CLEAN_SOAK |
-//                        BENCH_CAP | LINK_SATURATED | HIT_MAX
+//                        BENCH_CAP | LINK_SATURATED | HIT_MAX | NO_SAMPLES
 //                        #895 splits what used to be one START_FAIL token in
 //                        two: START_REFUSED = the sweep never measured
 //                        anything, its FIRST step's arm was withheld;
 //                        START_FAIL = a LATER step's was, so the reply
 //                        describes a partial sweep. Same five fields either
 //                        way; a first-step refusal reads 0,0,START_REFUSED,0,0.
+//                        NO_LINK is "no step was sustainable" (lastGoodHz == 0).
+//                        NO_SAMPLES (#1339, appended; the tokens above and
+//                        their conditions are unchanged) = every measured step
+//                        delivered nothing and its scans weren't completing.
+//                        It is the one case of NO_LINK where the cause is
+//                        known: NO arm was refused, lastGoodHz is 0, and EVERY
+//                        step that ran was DRY (zero samples, no queue drop,
+//                        at least one stale scan tick). A zero-sample step is
+//                        never scored clean either way, so the climb trips
+//                        twice at the start rate. A sweep with a mix of dry
+//                        and lossy steps, any step that streamed a sample, or
+//                        a zero-sample step without that evidence (labelled
+//                        LOSSY), keeps NO_LINK. A sweep that streamed clean
+//                        steps first and ran dry only higher up reads as the
+//                        usual saturation tokens, since a dry step is a trip.
+//                        The per-step cause is also in SYSTem:LOG? (a dry
+//                        step line ends in NO_SAMPLES, samp=0).
 //   ceilingHz/KBps     = raw arc/refine ceiling (the pre-soak, pre-clamp
 //                        overestimate) — kept unclamped for diagnostics/testing.
 //
@@ -3416,7 +3433,12 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 // Reported rate = highest rate whose pool stayed below full, minus a margin
 // (FIND_BACKOFF).  Structure mirrors SCPI_RunThroughputBench.
 #define FIND_DEFAULT_START_HZ   1000u   // conservative baseline
-#define FIND_DEFAULT_MAX_HZ     20000u  // backstop; further clamped to the ADC cap
+#define FIND_DEFAULT_MAX_HZ     20000u  // backstop; not clamped to the ADC caps
+/* #939: highest startHz/maxHz accepted. It is the largest rate an existing
+ * caller sends (test_891), NOT a measured hang boundary. FINd? 40000,40000 hung
+ * the board with and without a TCP client; 25000,25000 without one answered
+ * (AIN0, n = 1 each); nothing between was measured. */
+#define FIND_ARG_MAX_HZ         25000
 #define FIND_SETTLE_MS          500u    // prime + let the pipeline reach steady state
 #define FIND_DWELL_MS           3000u   // observation window — long enough for the
                                         // buffer to actually fill at a near-ceiling
@@ -3500,6 +3522,11 @@ typedef struct {
 // `basis` is the sweep's #868 channel-mapping provenance and is required --
 // the sole caller passes the address of its own local, so it is never NULL and
 // is not tested for it.
+// *outDry (#1339) is true when the step was DRY: zero samples, no queue drop,
+// at least one stale scan tick. It is meaningful only when the step was scored
+// (not *outStartFailed). The caller folds it into "did any scored step NOT
+// read dry" to pick NO_SAMPLES over NO_LINK. A zero-sample step is never
+// scored clean whether or not it is dry.
 // *outStopRequested (#965) is set true only when the failure's cause was
 // specifically a stop -- the #938 pin at the arm, or (#1201) the same test
 // repeated at the end of the observation, which discards a measurement a stop
@@ -3515,8 +3542,9 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
                             const FindStepBasis* basis, uint32_t clkFreq,
                             uint32_t wRingCap, uint32_t freq, uint32_t obsMs,
                             uint32_t* outKBps, bool* outStartFailed,
-                            bool* outStopRequested) {
+                            bool* outStopRequested, bool* outDry) {
     *outStopRequested = false;
+    *outDry = false;   /* #1339: set at the end, only for a scored step */
     /* #938: THE STOP PIN IS THE SWEEP'S, NOT THIS STEP'S. It is taken once,
      * under one critical section, where the caller builds `basis` -- the same
      * place, and for the same reason, as the #868 channel-mapping provenance
@@ -3912,6 +3940,46 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     // the grace semantics already used for wifiDroppedBytesSteady).
     bool lossy = (s.queueDroppedSamplesSteady > 0) ||
                  (s.wifiDroppedBytesSteady > 0) || (s.windowLossPercent > 0);
+    /* #1339: a step that streamed NO sample measured nothing and must not be
+     * scored clean. `s` was snapshotted before the teardown, i.e. before
+     * Streaming_Stop() derives WindowLossPercent=100 for a never-completed
+     * scan (#1301), and a tick before the first scan completes is a dry tick
+     * kept out of the queue/WiFi drop counters (#745). So with no sample
+     * streamed every term of `lossy` above can read zero and the step would
+     * come out OK. Count it as lossy: a rate that carried no data is not
+     * evidence it is sustainable.
+     * Only a DRY step is CALLED dry (label, LOG_E_ONCE, NO_SAMPLES token):
+     * zero samples, queueDroppedSamples == 0 and scanStaleDropped > 0, all
+     * from the one snapshot. STATS:CLEar may run mid-step and zero every
+     * counter in ONE critical section (Streaming_ClearStats), the same section
+     * Streaming_GetStats reads under, so zero samples alone cannot tell a dry
+     * step from a cleared one. A dry tick frees its pool slot and is never
+     * booked as a drop, so a really dry step has no queue drop; a few drops
+     * after a clear mean the stream was running. The stale count moves in the
+     * timer ISR on each tick whose scan did not complete (from the 2nd tick);
+     * it is the RAW count (the Steady one is gated on grace and
+     * gScanFeedsUser). Zero samples without that evidence is LOSSY, NO_LINK.
+     * Limit: all-or-nothing. A step that streamed even one sample is not
+     * caught, because the count a healthy step reaches depends on the rate,
+     * the dwell and the channel count, so no fixed minimum separates a sparse
+     * step from a dry one at every rate.
+     *
+     * Logged at LOG_E like the other step causes (a STATIC message: LOG_E_ONCE
+     * passes only the format on its ISR path, so it takes no arguments; the
+     * rate is in the LOG_I step line), but ONCE per SYST:LOG? cycle
+     * (LOG_E_ONCE): the per-step line below is LOG_I and carries NO_SAMPLES for
+     * every dry step, so one error entry makes the cause findable without a
+     * dry-heavy sweep filling the 64-entry ring with one LOG_E per step. */
+    bool noSamples = (s.totalSamplesStreamed == 0);
+    bool dry = noSamples && (s.scanStaleDropped > 0) &&
+               (s.queueDroppedSamples == 0);
+    if (dry) {
+        LOG_E_ONCE(LOG_ONCE_FIND_NO_SAMPLES,
+                   "WIFI:FIND: a step streamed 0 samples - not scored clean; "
+                   "see samp= in the step lines (#1339)");
+    }
+    lossy = lossy || noSamples;   /* a zero-sample step is never clean */
+    *outDry = dry;
     bool tripped = poolFull || lossy;
 
     // Use the ACTUAL observed dwell (stepTicks may round up vs obsMs/N) so the
@@ -3930,7 +3998,7 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
           (unsigned)poolPeak, (unsigned)poolCap,
           (unsigned)s.queueDroppedSamples,
           (unsigned)s.wifiDroppedBytesSteady, (unsigned)s.windowLossPercent,
-          (!tripped ? "OK" : (lossy ? "LOSSY" : "BUF_FULL")));
+          (!tripped ? "OK" : (dry ? "NO_SAMPLES" : (lossy ? "LOSSY" : "BUF_FULL"))));
 
     return tripped;
 }
@@ -3999,6 +4067,14 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         SCPI_OptionalParamInt32(context, &maxArg) == SCPI_OPT_BAD) {
         return SCPI_RES_ERR;
     }
+    // #939: reject before anything is read or changed. 0 stays the default.
+    if (startArg < 0 || startArg > FIND_ARG_MAX_HZ ||
+        maxArg < 0 || maxArg > FIND_ARG_MAX_HZ) {
+        LOG_E("SYST:STR:WIFI:FIND: startHz/maxHz must be 0 (default) or 1..%d (#939)",
+              FIND_ARG_MAX_HZ);
+        SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+        return SCPI_RES_ERR;
+    }
 
     StreamingRuntimeConfig* cfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_STREAMING_CONFIGURATION);
@@ -4029,8 +4105,18 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         return SCPI_RES_ERR;
     }
 
-    // RAW-throughput finder: the climb is bounded only by a sane backstop, NOT
-    // by the ADC-accuracy caps (T2 1000 Hz muxed-scan limit, ISR ceiling, etc.).
+    // #939: with no client, a sweep whose climb steps score clean soaks until the
+    // transport auto-stop (#1072), up to 12 times, holding the sending port for
+    // ~12 min (measured). A TCP caller is its own client, so it passes. This sees
+    // a socket, not a reader: a client that stops reading or leaves mid-sweep is
+    // not caught.
+    if (!wifi_tcp_server_HasActiveClient()) {
+        SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: connect a TCP client first");
+        return SCPI_RES_ERR;
+    }
+
+    // RAW-throughput finder: the climb is bounded by FIND_ARG_MAX_HZ, NOT by the
+    // ADC-accuracy caps (T2 1000 Hz muxed-scan limit, ISR ceiling, etc.).
     // Those caps are a separate ADC-sampling-accuracy layer — the finder's job
     // is to measure what the WiFi transport can actually push for this packet
     // size.  The usable streaming rate is set downstream from the finder result
@@ -4126,6 +4212,9 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
      * this is deliberately not `lastGoodHz > 0`, which would misreport a
      * refusal following the debounce's first trip as "never started". */
     bool anyStepMeasured = false;
+    /* #1339: has ANY scored step NOT read dry? Together with anyStepMeasured it
+     * separates NO_SAMPLES (every scored step dry) from NO_LINK. */
+    bool anyStepNotDry = false;
     bool saturated = false;
     bool confirmTrip = false;   // debounce: require 2 consecutive trips to lock
 
@@ -4140,7 +4229,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         uint32_t kbps = 0;
         bool sf = false;
         bool stopHit = false;
-        bool sat = FindMeasureStep(cfg, &basis, clkFreq, wRingCap, freq, FIND_DWELL_MS, &kbps, &sf, &stopHit);
+        bool dry = false;
+        bool sat = FindMeasureStep(cfg, &basis, clkFreq, wRingCap, freq, FIND_DWELL_MS, &kbps, &sf, &stopHit, &dry);
         if (sf) { startFailed = true; startFailedByStop = stopHit; break; }
         /* #895: past the refusal test, so this step measured.  Set at ALL
          * THREE call sites even though sites 2 and 3 cannot reach it with the
@@ -4150,6 +4240,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
          * treating one call site as special is how the twin gets left behind
          * when the gating on 2/3 is next changed. */
         anyStepMeasured = true;
+        anyStepNotDry = anyStepNotDry || !dry;   /* #1339, all three sites */
 
         if (!sat) {
             confirmTrip = false;   // clean step clears any pending debounce
@@ -4190,7 +4281,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
             uint32_t kbps = 0;
             bool sf = false;
             bool stopHit = false;
-            bool sat = FindMeasureStep(cfg, &basis, clkFreq, wRingCap, mid, FIND_DWELL_MS, &kbps, &sf, &stopHit);
+            bool dry = false;
+            bool sat = FindMeasureStep(cfg, &basis, clkFreq, wRingCap, mid, FIND_DWELL_MS, &kbps, &sf, &stopHit, &dry);
             if (sf) {
                 /* #868: PROPAGATE, don't just leave the loop. This branch used
                  * to break with startFailed still false ("keep coarse
@@ -4213,6 +4305,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
                 break;
             }
             anyStepMeasured = true;   /* #895, see site 1 */
+            anyStepNotDry = anyStepNotDry || !dry;   /* #1339 */
             if (sat) {
                 hi = mid;
             } else {
@@ -4239,9 +4332,11 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         for (uint32_t it = 0; it < FIND_SOAK_MAX_ITERS && cand >= FIND_SOAK_MIN_HZ; it++) {
             uint32_t kbps = 0; bool sf = false;
             bool stopHit = false;
-            bool sat = FindMeasureStep(cfg, &basis, clkFreq, wRingCap, cand, FIND_SOAK_MS, &kbps, &sf, &stopHit);
+            bool dry = false;
+            bool sat = FindMeasureStep(cfg, &basis, clkFreq, wRingCap, cand, FIND_SOAK_MS, &kbps, &sf, &stopHit, &dry);
             if (sf) { startFailed = true; startFailedByStop = stopHit; break; }   /* #965, see site 1 */
             anyStepMeasured = true;   /* #895, see site 1 */
+            anyStepNotDry = anyStepNotDry || !dry;   /* #1339 */
             if (!sat) {                       // a clean 60 s soak
                 streak++;
                 recommendedKBps = kbps;       // track the clean rate's wire rate
@@ -4326,7 +4421,9 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     if (startFailed && !anyStepMeasured)
                                 reason = "START_REFUSED"; // refused at the first arm — nothing was measured
     else if (startFailed)       reason = "START_FAIL";    // refused mid-sweep — the fields are a partial sweep
-    else if (lastGoodHz == 0)   reason = "NO_LINK";        // nothing sustainable, even the start freq
+    else if (lastGoodHz == 0)   reason = (anyStepMeasured && !anyStepNotDry)
+                                    ? "NO_SAMPLES"            // #1339: every measured step was dry (0 samples + stale scans)
+                                    : "NO_LINK";              // nothing sustainable, even the start freq
     else if (!soakClean)        reason = "NO_CLEAN_SOAK";  // walked to floor without a clean 20 s — link unstable
     else if (benchClamped)      reason = "BENCH_CAP";      // soak clean but clamped to bench wire ceiling
     else if (saturated)         reason = "LINK_SATURATED"; // confirmed ceiling + clean soak
@@ -4490,8 +4587,23 @@ static bool Iperf2_ParseClientArgs(scpi_t * context, char* ipBuf,
     size_t ipLen = 0;
     *port = IPERF2_DEFAULT_PORT;
     *duration_sec = 10;
+    // #888: no second SCPI_ErrorPush here. The -109 that used to sit here
+    // queued a second, usually wrong code on top of libscpi's: an unquoted
+    // host argument reported -104 followed by a spurious "Missing parameter"
+    // when the parameter was present. Safe to delete because SCPI_ParamCopyText
+    // queues on every reachable failure exit with mandatory=TRUE -- the
+    // !buffer/!copy_len -310 is unreachable (both are real addresses here),
+    // SCPI_Parameter queues on each of its own reachable exits (-109 absent,
+    // parser.c:713; -103 bad separator, :723; -150 unusable token, :746), and
+    // the one remaining arm, a token that is not a quoted string, pushes -104
+    // itself (:1267). See #885's fuller walk on ADCChanRangeSetClaimed
+    // (SCPIADC.c) for why this property is the precondition for removing a push.
+    //
+    // The two OPTIONAL parses below are a different class: absent keeps the
+    // default, and present-but-unparseable is rejected through
+    // SCPI_OptionalParamInt32 (#876, merged from main), so they push exactly
+    // one error themselves.
     if (!SCPI_ParamCopyText(context, ipBuf, ipBufLen, &ipLen, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_MISSING_PARAMETER);
         return false;
     }
     // #876: unparseable port/duration rejects instead of arming on a default
@@ -5069,6 +5181,21 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
     }
     scpi_printf(context, "UsbBytesSent=%llu\r\n", (unsigned long long)UsbCdc_GetWireBytesSent());
+    {
+        /* #1234: USB write state, readable over TCP while USB is not
+         * answering. UsbWriteStalled=1: a write waited past its timeout (the
+         * #525 latch), so later waits return at once. UsbWriteInFlight=1: a
+         * transfer is still waiting for its WRITE_COMPLETE, and nothing new,
+         * a SCPI reply included, goes out until it completes. That
+         * completion, or a DTR assert, clears the latch.
+         * UsbWriteStallAgeMs: how long the latch has been set, 0 while clear. */
+        bool usbStalled = false, usbInFlight = false;
+        uint32_t usbStallAgeMs = 0U;
+        UsbCdc_GetWriteStallState(&usbStalled, &usbInFlight, &usbStallAgeMs);
+        scpi_printf(context, "UsbWriteStalled=%u\r\n", (unsigned)(usbStalled ? 1U : 0U));
+        scpi_printf(context, "UsbWriteInFlight=%u\r\n", (unsigned)(usbInFlight ? 1U : 0U));
+        scpi_printf(context, "UsbWriteStallAgeMs=%lu\r\n", (unsigned long)usbStallAgeMs);
+    }
     scpi_printf(context, "SdDroppedBytes=%u\r\n", (unsigned)s.sdDroppedBytes);
     scpi_printf(context, "SdDroppedBytesSteady=%u\r\n", (unsigned)s.sdDroppedBytesSteady);
     {
@@ -5201,6 +5328,8 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         ? (uint32_t)((totalDroppedBytes * 100ULL) / s.totalBytesStreamed) : 0;
     scpi_printf(context, "ByteLossPercent=%u\r\n", (unsigned)byteLoss);
     scpi_printf(context, "WindowLossPercent=%u\r\n", (unsigned)s.windowLossPercent);
+    // #1353: commands refused by the mid-stream gate since START / STATS:CLEar.
+    scpi_printf(context, "MidStreamRefusals=%u\r\n", (unsigned)Streaming_GetMidStreamRefusals());
 
     // Sync QUES bits from streaming engine to SCPI registers on each stats query
     SCPI_SyncQuesBits();
@@ -8078,9 +8207,12 @@ static scpi_result_t SCPI_SetDeviceName(scpi_t * context) {
     size_t nameLen = 0;
     // maxLen excludes the NUL terminator so SCPI_ParamCopyText's write at
     // index nameLen stays inside nameBuf.
+    // #888: no second SCPI_ErrorPush here -- `SYST:DEVice:NAME BANANA` (an
+    // unquoted name) reported -104 and then a spurious -109 "Missing
+    // parameter". Same SCPI_ParamCopyText always-queues argument as the iperf2
+    // client-arg parser above.
     if (!SCPI_ParamCopyText(context, nameBuf, sizeof(nameBuf), &nameLen,
             TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_MISSING_PARAMETER);
         return SCPI_RES_ERR;
     }
     // #625: reject control chars, non-ASCII, and the JSON-structural
@@ -8865,7 +8997,8 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
     /* #828: the partition and the queue can disagree. StreamingBufferPool_Partition
      * carves as many slots as the pool fits (`samplePoolCount == 0` means maximize),
      * but AInSampleList_InitializeExternal refuses to GROW the FreeRTOS sample queue
-     * unless freeHeap >= needed + 1024 -- and on a clamp it keeps the old queue size.
+     * unless freeHeap >= needed + 1024 AND the largest free heap block holds the new
+     * queue's whole block (#1349) -- and on a clamp it keeps the old queue size.
      * SamplePoolCount above is the USABLE depth; without the two fields below the
      * shortfall was announced only in a LOG_E line, so a host saw a depth that
      * silently disagreed with the partition. Clamped > 0 is NOT by itself a fault
@@ -9022,8 +9155,9 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
         return false;
     }
 
-    /* #1279: UsbCdc_SetWriteBuffer and wifi_tcp_server_SetWriteBuffer below
-     * reset their rings, discarding any reply still queued in them. An idle
+    /* #1279: UsbCdc_SetWriteBuffer below resets its ring, discarding any reply
+     * still queued in it (the WiFi swap re-queues its ring's bytes since #1223,
+     * but only as many as fit its staging buffer and the new slice). An idle
      * restore runs from inside an SD command, and libscpi writes each reply
      * into the ring as it is produced and flushes only at the end of the
      * message, so `*IDN?;:SYST:STOR:SD:GET "x"` (or the command's own echo)
@@ -9039,7 +9173,7 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * here; a live stream is excluded by the config claim; SD reply writers by
      * the buffer lock just taken. The gate is what closes the check-then-act
      * window across this function's waits (SD idle, the TCP
-     * in-flight wait inside wifi_tcp_server_SetWriteBuffer) -- holding both
+     * in-flight wait inside wifi_tcp_server_BeginWriteBufferSwap) -- holding both
      * wMutexes across them would block the WINC driver's own drain. The guard
      * fails closed: an idle caller that never raised the gate refuses.
      * wifi_serial_bridge also writes the USB ring outside any command; it runs
@@ -9106,7 +9240,14 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     // NOTE: the coherent DMA buffers were swapped above (all-or-nothing, #1279
     // r3); the circular-pool pointers are applied together here, after the
     // partition is known good.
-
+    //
+    // #1223: the WiFi ring's queued output (this command's own echo, when it
+    // came in over TCP) is staged out of the pool BEFORE the USB swap, which
+    // can hand USB the bytes it sits in, and the WiFi write lock stays held
+    // until the WiFi swap re-queues it. No return may come between the two.
+    // No abort path needs undoing: every one is above, before anything in the
+    // rings moved.
+    wifi_tcp_server_BeginWriteBufferSwap();
     UsbCdc_SetWriteBuffer(usbBuf, usbLen);
     wifi_tcp_server_SetWriteBuffer(wifiBuf, wifiLen);
     Streaming_SetEncoderBuffer(encBuf, encLen);
@@ -10650,6 +10791,28 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
     return SCPI_RES_OK;
 }
 
+/* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply, every number at its
+ * 10-digit maximum and both rings full, plus the NUL:
+ *   the eleven #589/#925/#930/#1262 fields                         241
+ *   ,WincAddExhTx= ,WincAddExhRx= (24 each)                         48
+ *   ,WincAddExhLastMs=                                              28
+ *   ,WincAddExhMs=  14 + 16 values + 15 ';'                        189
+ *   ,WincAddRetryMax= 27  ,SdLongHolds= 23  ,SdLongHoldMaxMs= 27    77
+ *   ,SdLongHoldsMs= 15 + 16 x "start/dur" (21) + 15 ';'            366
+ *   ,SdLockHeldForMs= 27  ,NowMs= 17                                44
+ *   NUL                                                              1
+ * = 994. Recompute this if a field is added. The reply is built below
+ * SPIBUS_STATS_SNAP_OFFSET and the two snapshots above it. */
+#define SPIBUS_STATS_MAX_LEN      994U
+#define SPIBUS_STATS_SNAP_OFFSET  1024U
+#define SPIBUS_STATS_EXH_SLOT     \
+    ((sizeof(WDRV_WINC_SPI_EXHAUST_STATS) + 7U) & ~(size_t)7U)
+_Static_assert(SPIBUS_STATS_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
+               "SPIBus:STATs? reply overlaps its snapshots");
+_Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
+               sizeof(DRV_SPI_LOCK_TIMING) <= SCPI_RESPONSE_BUF_SIZE,
+               "SPIBus:STATs? snapshots do not fit the shared buffer");
+
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {
     extern void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
@@ -10677,27 +10840,85 @@ static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
      * corruption #1262 traced to an SD card still driving MISO. */
     uint32_t rspErr = nm_spi_rsp_state_errors();
 
-    /* 248: the worst case is 241 characters plus the NUL (242).
-     * Field-by-field, with every counter at its 10-digit maximum --
-     * RejStale 20, RejExclusive 24, RejLock 19, RejQueueFull 24,
-     * ExclusiveHeld 16, ExclusiveDepth 26, ExclusiveHolder 25,
-     * SdHoldsBus 13, SdBusRecoveries 27, SdBusHoldMaxMs 26, WincRspErr 21
-     * (no trailing comma, it is last). Recompute this if a field is added. Stays a stack local rather than the
-     * shared response buffer because it is under the 256 B threshold
-     * that rule applies to. */
-    char out[248];
-    snprintf(out, sizeof(out),
+    /* #1234: WINC add-retry give-ups and shared-bus lock timing, so a WiFi
+     * stall can be lined up against the SD hold behind it. All *Ms values are
+     * milliseconds since boot from the 32-bit tick and wrap every ~49.7 days;
+     * NowMs is sampled with them so a host can map them to its own clock. */
+    WDRV_WINC_SPI_EXHAUST_STATS* exh;
+    DRV_SPI_LOCK_TIMING* lt;
+
+    /* The reply no longer fits a stack buffer (the WifiTask stack rule, #347),
+     * so it is built in the shared response buffer. That buffer is guarded by
+     * gScpiRespMutex (SCPI_ResponseBuf_Take/Give), so the USB and TCP SCPI
+     * tasks cannot build into it at the same time; it is held across
+     * SCPI_ResultText, which writes the text out before returning. The two
+     * snapshots sit in the buffer's upper half, past the longest reply, to
+     * keep ~230 B of structs off the same stack. */
+    uint8_t* buf = SCPI_ResponseBuf_Take();
+    if (buf == NULL) {
+        return SCPI_RES_ERR;
+    }
+    char* out = (char*)buf;
+    exh = (WDRV_WINC_SPI_EXHAUST_STATS*)(void*)(buf + SPIBUS_STATS_SNAP_OFFSET);
+    lt = (DRV_SPI_LOCK_TIMING*)(void*)(buf + SPIBUS_STATS_SNAP_OFFSET +
+                                       SPIBUS_STATS_EXH_SLOT);
+    WDRV_WINC_SPI_GetExhaustStats(exh);
+    DRV_SPI_GetLockTiming(lt);
+    const uint32_t nowMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+    /* Worst case: see SPIBUS_STATS_MAX_LEN. Each append is bounded by the
+     * space left, and an over-length reply is an error, never a cut-off one. */
+    size_t cap = SPIBUS_STATS_SNAP_OFFSET;
+    int n = snprintf(out, cap,
              "RejStale=%lu,RejExclusive=%lu,RejLock=%lu,RejQueueFull=%lu,"
              "ExclusiveHeld=%u,ExclusiveDepth=%lu,ExclusiveHolder=%08lx,"
              "SdHoldsBus=%u,SdBusRecoveries=%lu,SdBusHoldMaxMs=%lu,"
-             "WincRspErr=%lu",
+             "WincRspErr=%lu,"
+             "WincAddExhTx=%lu,WincAddExhRx=%lu,WincAddExhLastMs=%lu,"
+             "WincAddExhMs=",
              (unsigned long)st, (unsigned long)ex, (unsigned long)lk,
              (unsigned long)qf,
              (unsigned)(held ? 1U : 0U), (unsigned long)depth,
              (unsigned long)holder,
              (unsigned)(sdHolds ? 1U : 0U), (unsigned long)recovered,
-             (unsigned long)holdMaxMs, (unsigned long)rspErr);
+             (unsigned long)holdMaxMs, (unsigned long)rspErr,
+             (unsigned long)exh->tx, (unsigned long)exh->rx,
+             (unsigned long)exh->lastMs);
+    size_t len = (n < 0) ? cap : (size_t)n;
+    uint32_t i;
+    for (i = 0; (i < exh->ringCount) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%lu" : ";%lu",
+                     (unsigned long)exh->ringMs[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len < cap) {
+        n = snprintf(out + len, cap - len,
+                     ",WincAddRetryMax=%lu,SdLongHolds=%lu,SdLongHoldMaxMs=%lu,"
+                     "SdLongHoldsMs=",
+                     (unsigned long)exh->retryMax, (unsigned long)lt->longHolds,
+                     (unsigned long)lt->longHoldMaxMs);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    for (i = 0; (i < lt->ringCount) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%lu/%lu" : ";%lu/%lu",
+                     (unsigned long)lt->ring[i].startMs,
+                     (unsigned long)lt->ring[i].durMs);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len < cap) {
+        n = snprintf(out + len, cap - len, ",SdLockHeldForMs=%lu,NowMs=%lu",
+                     (unsigned long)lt->heldForMs, (unsigned long)nowMs);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len >= cap) {
+        SCPI_ResponseBuf_Give();
+        LOG_E("SPIBus:STATs? reply over %u B; SPIBUS_STATS_MAX_LEN is stale",
+              (unsigned)cap);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
     SCPI_ResultText(context, out);
+    SCPI_ResponseBuf_Give();
     return SCPI_RES_OK;
 }
 
@@ -10777,7 +10998,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "*ESE", .callback = SCPI_CoreEse,},
     {.pattern = "*ESE?", .callback = SCPI_CoreEseQ,},
     {.pattern = "*ESR?", .callback = SCPI_CoreEsrQ,},
-    {.pattern = "*IDN?", .callback = SCPI_CoreIdnQ,},
+    {.pattern = "*IDN?", .callback = SCPI_CoreIdnQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "*OPC", .callback = SCPI_CoreOpc,},
     {.pattern = "*OPC?", .callback = SCPI_CoreOpcQ,},
     // *RST → SCPI_Reset directly. libscpi's SCPI_CoreRst dispatches to
@@ -10789,12 +11010,12 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "*STB?", .callback = SCPI_CoreStbQ,},
     {.pattern = "*TST?", .callback = SCPI_CoreTstQ,},
     {.pattern = "*WAI", .callback = SCPI_CoreWai,},
-    {.pattern = "SYSTem:ERRor?", .callback = SCPI_SystemErrorNextQ,},
-    {.pattern = "SYSTem:ERRor:NEXT?", .callback = SCPI_SystemErrorNextQ,},
-    {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ,},
+    {.pattern = "SYSTem:ERRor?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:ERRor:NEXT?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:VERSion?", .callback = SCPI_SystemVersionQ,},
-    {.pattern = "STATus:QUEStionable?", .callback = SCPI_QuesEventQ,},
-    {.pattern = "STATus:QUEStionable:EVENt?", .callback = SCPI_QuesEventQ,},
+    {.pattern = "STATus:QUEStionable?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "STATus:QUEStionable:EVENt?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "STATus:QUEStionable:ENABle", .callback = SCPI_StatusQuestionableEnable,},
     {.pattern = "STATus:QUEStionable:ENABle?", .callback = SCPI_StatusQuestionableEnableQ,},
     {.pattern = "STATus:PRESet", .callback = SCPI_StatusPreset,},
@@ -10804,7 +11025,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "HELP", .callback = SCPI_Help,},
     {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet,},
     {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet,},
-    {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet,},
+    {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:LOG:TEST", .callback = SCPI_SysLogTest,},
     {.pattern = "SYSTem:LOG:CLEar", .callback = SCPI_SysLogClear,},
     {.pattern = "SYSTem:LOG:LEVel", .callback = SCPI_SysLogLevelSet,},
@@ -10812,7 +11033,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:LOG:LEVel:ALL", .callback = SCPI_SysLogLevelAllSet,},
     {.pattern = "SYSTem:LOG:CMDHistory?", .callback = SCPI_GetCommandHistory,},
     {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho,},
-    {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho,},
+    {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:IDENtify", .callback = SCPI_SetIdentify,},
     {.pattern = "SYSTem:IDENtify?", .callback = SCPI_GetIdentify,},
     //    {.pattern = "SYSTem:NVMRead?", .callback = SCPI_NVMRead, },  
@@ -10827,20 +11048,20 @@ static const scpi_command_t scpi_commands[] = {
     // Operation status registers (library-provided, returns 0 until firmware sets condition bits)
     // Per SCPI standard, bare "STATus:OPERation?" defaults to the Event register (clears on read).
     // See libscpi test_parser.c: pattern "STATus:OPERation[:EVENt]?" -> SCPI_StatusOperationEventQ
-    {.pattern = "STATus:OPERation?", .callback = SCPI_OperEventQ,},
-    {.pattern = "STATus:OPERation:EVENt?", .callback = SCPI_OperEventQ,},
-    {.pattern = "STATus:OPERation:CONDition?", .callback = SCPI_OperConditionQ,},
+    {.pattern = "STATus:OPERation?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "STATus:OPERation:EVENt?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "STATus:OPERation:CONDition?", .callback = SCPI_OperConditionQ, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "STATus:OPERation:ENABle", .callback = SCPI_StatusOperationEnable,},
     {.pattern = "STATus:OPERation:ENABle?", .callback = SCPI_StatusOperationEnableQ,},
     // Questionable status condition (completes the set already registered above)
-    {.pattern = "STATus:QUEStionable:CONDition?", .callback = SCPI_QuesConditionQ,},
+    {.pattern = "STATus:QUEStionable:CONDition?", .callback = SCPI_QuesConditionQ, .tag = SCPI_TAG_STREAM_OK,},
     //    {.pattern = "SYSTem:COMMunication:TCPIP:CONTROL?", .callback = SCPI_NotImplemented, },
 
     // Power
-    {.pattern = "SYSTem:POWer:SOURce?", .callback = SCPI_PowerSourceGet,},
-    {.pattern = "SYSTem:BAT:LEVel?", .callback = SCPI_BatteryLevelGet,},
-    {.pattern = "SYSTem:POWer:STATe?", .callback = SCPI_GetPowerState,},
-    {.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState,},
+    {.pattern = "SYSTem:POWer:SOURce?", .callback = SCPI_PowerSourceGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:BAT:LEVel?", .callback = SCPI_BatteryLevelGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:POWer:STATe?", .callback = SCPI_GetPowerState, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState, .tag = SCPI_TAG_STANDBY,},
     {.pattern = "SYSTem:POWer:AUTO:EXTernal?", .callback = SCPI_GetAutoExtPower,},
     {.pattern = "SYSTem:POWer:AUTO:EXTernal", .callback = SCPI_SetAutoExtPower,},
     {.pattern = "SYSTem:POWer:AUTOOn", .callback = SCPI_SetAutoPowerOnUsb,},      // #454
@@ -10861,46 +11082,46 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:FORce5V5POWer:STATe", .callback = SCPI_Force5v5PowerStateSet},
 
     // DIO
-    {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet,},
-    {.pattern = "DIO:PORt:DIRection?", .callback = SCPI_GPIODirectionGet,},
-    {.pattern = "DIO:PORt:STATe", .callback = SCPI_GPIOStateSet,},
-    {.pattern = "DIO:PORt:STATe?", .callback = SCPI_GPIOStateGet,},
+    {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:PORt:DIRection?", .callback = SCPI_GPIODirectionGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:PORt:STATe", .callback = SCPI_GPIOStateSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:PORt:STATe?", .callback = SCPI_GPIOStateGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:PORt:ENAble", .callback = SCPI_GPIOEnableSet,},
-    {.pattern = "DIO:PORt:ENAble?", .callback = SCPI_GPIOEnableGet,},
+    {.pattern = "DIO:PORt:ENAble?", .callback = SCPI_GPIOEnableGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:CLOCk:CONFig", .callback = SCPI_DioClockConfig,},
     {.pattern = "DIO:CLOCk:ENAble", .callback = SCPI_DioClockEnable,},
     {.pattern = "DIO:CLOCk?", .callback = SCPI_DioClockGet,},
     {.pattern = "DIO:EVENt:ENAble", .callback = SCPI_DioEventEnable,},
-    {.pattern = "DIO:EVENt:ENAble?", .callback = SCPI_DioEventEnableGet,},
-    {.pattern = "DIO:EVENt:COUNt?", .callback = SCPI_DioEventCount,},
-    {.pattern = "DIO:EVENt:NEXT?", .callback = SCPI_DioEventNext,},
+    {.pattern = "DIO:EVENt:ENAble?", .callback = SCPI_DioEventEnableGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:EVENt:COUNt?", .callback = SCPI_DioEventCount, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:EVENt:NEXT?", .callback = SCPI_DioEventNext, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:COUNter:ENAble", .callback = SCPI_DioCounterEnable,},
-    {.pattern = "DIO:COUNter:ENAble?", .callback = SCPI_DioCounterEnableGet,},
-    {.pattern = "DIO:COUNter?", .callback = SCPI_DioCounterGet,},
-    {.pattern = "DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear,},
+    {.pattern = "DIO:COUNter:ENAble?", .callback = SCPI_DioCounterEnableGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:COUNter?", .callback = SCPI_DioCounterGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "DIO:MEASure:FREQuency?", .callback = SCPI_DioMeasFrequency,},
     {.pattern = "DIO:MEASure:PERiod?", .callback = SCPI_DioMeasPeriod,},
     {.pattern = "DIO:MEASure:PWIDth?", .callback = SCPI_DioMeasPulseWidth,},
     {.pattern = "DIO:MEASure:DUTY?", .callback = SCPI_DioMeasDuty,},
-    {.pattern = "PWM:CHannel:ENable", .callback = SCPI_PWMChannelEnableSet,},
-    {.pattern = "PWM:CHannel:ENable?", .callback = SCPI_PWMChannelEnableGet,},
-    {.pattern = "PWM:CHannel:FREQuency", .callback = SCPI_PWMChannelFrequencySet,},
-    {.pattern = "PWM:CHannel:FREQuency?", .callback = SCPI_PWMChannelFrequencyGet,},
-    {.pattern = "PWM:CHannel:DUTY", .callback = SCPI_PWMChannelDUTYSet,},
-    {.pattern = "PWM:CHannel:DUTY?", .callback = SCPI_PWMChannelDUTYGet,},
+    {.pattern = "PWM:CHannel:ENable", .callback = SCPI_PWMChannelEnableSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:ENable?", .callback = SCPI_PWMChannelEnableGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:FREQuency", .callback = SCPI_PWMChannelFrequencySet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:FREQuency?", .callback = SCPI_PWMChannelFrequencyGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:DUTY", .callback = SCPI_PWMChannelDUTYSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "PWM:CHannel:DUTY?", .callback = SCPI_PWMChannelDUTYGet, .tag = SCPI_TAG_STREAM_OK,},
     //    // Wifi
-    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled?", .callback = SCPI_LANEnabledGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled?", .callback = SCPI_LANEnabledGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:ENAbled", .callback = SCPI_LANEnabledSet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:POWer?", .callback = SCPI_LANPowerGet,},  // #334
+    {.pattern = "SYSTem:COMMunicate:LAN:POWer?", .callback = SCPI_LANPowerGet, .tag = SCPI_TAG_STREAM_OK,},  // #334
     {.pattern = "SYSTem:COMMunicate:LAN:POWer", .callback = SCPI_LANPowerSet,},   // #334
-    {.pattern = "SYSTem:COMMunicate:LAN:NETType?", .callback = SCPI_LANNetModeGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:NETType?", .callback = SCPI_LANNetModeGet, .tag = SCPI_TAG_STREAM_OK,},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvNETType?", .callback = SCPI_LANAVNetTypeGet, },
     {.pattern = "SYSTem:COMMunicate:LAN:NETType", .callback = SCPI_LANNetModeSet,},
     {.pattern = "SYSTem:COMMunicate:LAN:HIDden?", .callback = SCPI_LANHiddenGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:HIDden", .callback = SCPI_LANHiddenSet,},
     //    {.pattern = "SYSTem:COMMunicate:LAN:IPV6?", .callback = SCPI_LANIpv6Get, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:IPV6", .callback = SCPI_LANIpv6Set, },
-    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess?", .callback = SCPI_LANAddrGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess?", .callback = SCPI_LANAddrGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:ADDRess", .callback = SCPI_LANAddrSet,},
     {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:ADDRess?", .callback = SCPI_LANConfAddrGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:MASK?", .callback = SCPI_LANMaskGet,},
@@ -10931,14 +11152,14 @@ static const scpi_command_t scpi_commands[] = {
      * WiFi disabled/deinitialised is refused with -200 by the shared LAN-getter
      * ready gate rather than reported, as with every other LAN getter. Full
      * contract: SCPI_LANConnectedGet in SCPILAN.c, and the wiki. */
-    {.pattern = "SYSTem:COMMunicate:LAN:CONnected?", .callback = SCPI_LANConnectedGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:CONnected?", .callback = SCPI_LANConnectedGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:HOST?", .callback = SCPI_LANHostnameGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:HOST", .callback = SCPI_NotImplemented,},
     {.pattern = "SYSTem:COMMunicate:LAN:FWUpdate", .callback = SCPI_LANFwUpdate,},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSIDScan", .callback = SCPI_LANAVSsidScan, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSID?", .callback = SCPI_LANAVSsidGet, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSIDStr?", .callback = SCPI_LANAVSsidStrengthGet, },
-    {.pattern = "SYSTem:COMMunicate:LAN:SSID?", .callback = SCPI_LANSsidGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:SSID?", .callback = SCPI_LANSsidGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:COMMunicate:LAN:SSIDStr?", .callback = SCPI_LANSsidStrengthGet,},
     {.pattern = "SYSTem:COMMunicate:LAN:SSID", .callback = SCPI_LANSsidSet,},
     {.pattern = "SYSTem:COMMunicate:LAN:SECurity?", .callback = SCPI_LANSecurityGet,},
@@ -11018,8 +11239,8 @@ static const scpi_command_t scpi_commands[] = {
     // last character, and a short form is always a prefix).
     {.pattern = "CONFigure:ADC:CHANCALM", .callback = SCPI_ADCChanCalmSet,},
     {.pattern = "CONFigure:ADC:CHANCALB", .callback = SCPI_ADCChanCalbSet,},
-    {.pattern = "CONFigure:ADC:CHANCALM?", .callback = SCPI_ADCChanCalmGet,},
-    {.pattern = "CONFigure:ADC:CHANCALB?", .callback = SCPI_ADCChanCalbGet,},
+    {.pattern = "CONFigure:ADC:CHANCALM?", .callback = SCPI_ADCChanCalmGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "CONFigure:ADC:CHANCALB?", .callback = SCPI_ADCChanCalbGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "CONFigure:ADC:SAVEcal", .callback = SCPI_ADCCalSave,},
     {.pattern = "CONFigure:ADC:SAVEFcal", .callback = SCPI_ADCCalFSave,},
     {.pattern = "CONFigure:ADC:LOADcal", .callback = SCPI_ADCCalLoad,},
@@ -11029,8 +11250,8 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "CONFigure:ADC:OBDiag", .callback = SCPI_ADCOnboardDiagSet,},
     {.pattern = "CONFigure:ADC:OBDiag?", .callback = SCPI_ADCOnboardDiagGet,},
     {.pattern = "CONFigure:ADC:THREshold", .callback = SCPI_ADCThresholdSet,},
-    {.pattern = "CONFigure:ADC:THREshold?", .callback = SCPI_ADCThresholdGet,},
-    {.pattern = "CONFigure:ADC:THREshold:CLEar", .callback = SCPI_ADCThresholdClear,},
+    {.pattern = "CONFigure:ADC:THREshold?", .callback = SCPI_ADCThresholdGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "CONFigure:ADC:THREshold:CLEar", .callback = SCPI_ADCThresholdClear, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "CONFigure:ADC:SAMC:DEDicated", .callback = SCPI_ADCSamcDedicatedSet,},
     {.pattern = "CONFigure:ADC:SAMC:DEDicated?", .callback = SCPI_ADCSamcDedicatedGet,},
     {.pattern = "CONFigure:ADC:SAMC:SHARed", .callback = SCPI_ADCSamcSharedSet,},
@@ -11038,7 +11259,7 @@ static const scpi_command_t scpi_commands[] = {
     //
     // Voltage output precision
     {.pattern = "CONFigure:VOLTage:PRECision", .callback = SCPI_SetDataPrecision,},
-    {.pattern = "CONFigure:VOLTage:PRECision?", .callback = SCPI_GetDataPrecision,},
+    {.pattern = "CONFigure:VOLTage:PRECision?", .callback = SCPI_GetDataPrecision, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "CONFigure:VOLTage:SAVE", .callback = SCPI_SaveDataPrecision,},
     {.pattern = "CONFigure:VOLTage:LOAD", .callback = SCPI_LoadDataPrecision,},
     {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_SetDeviceName,},          // #14
@@ -11047,8 +11268,8 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DEVice:NAME:LOAD", .callback = SCPI_LoadDeviceName,},
     //
     // DAC
-    {.pattern = "SOURce:VOLTage:LEVel", .callback = SCPI_DACVoltageSet,},
-    {.pattern = "SOURce:VOLTage:LEVel?", .callback = SCPI_DACVoltageGet,},
+    {.pattern = "SOURce:VOLTage:LEVel", .callback = SCPI_DACVoltageSet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SOURce:VOLTage:LEVel?", .callback = SCPI_DACVoltageGet, .tag = SCPI_TAG_STREAM_OK,},
     // #919: DAC calibration family was never implemented (getters fabricated
     // 1.0/0.0, setters/NVM ops silently no-opped). NOT IMPLEMENTED decision:
     // DAC7718 is NQ3-only hardware, not available to validate an implementation.
@@ -11078,7 +11299,7 @@ static const scpi_command_t scpi_commands[] = {
     // available on this bench to validate a real implementation.
     {.pattern = "CONFigure:DAC:USECal", .callback = SCPI_NotImplemented,},
     {.pattern = "CONFigure:DAC:USECal?", .callback = SCPI_NotImplemented,},
-    {.pattern = "CONFigure:DAC:UPDATE", .callback = SCPI_DACUpdate,},
+    {.pattern = "CONFigure:DAC:UPDATE", .callback = SCPI_DACUpdate, .tag = SCPI_TAG_STREAM_OK,},
     //
     //    // SPI
     //    {.pattern = "OUTPut:SPI:WRIte", .callback = SCPI_NotImplemented, },
@@ -11086,19 +11307,19 @@ static const scpi_command_t scpi_commands[] = {
     // Streaming control — new SYST:STR:* namespace forms are canonical; legacy
     // SYSTem:Start/Stop/StreamData aliases kept for back-compat with existing
     // client libraries and user scripts (#311 round 3).
-    {.pattern = "SYSTem:STReam:START", .callback = SCPI_StartStreaming,},
-    {.pattern = "SYSTem:STReam:START?", .callback = SCPI_GetStreamRate,}, // #1007: readback for the stored rate; STOP does not revert it (deliberately, see the callback)
-    {.pattern = "SYSTem:STReam:STOP", .callback = SCPI_StopStreaming,},
-    {.pattern = "SYSTem:STReam:DATA?", .callback = SCPI_IsStreaming,},
-    {.pattern = "SYSTem:StartStreamData", .callback = SCPI_StartStreaming,},
-    {.pattern = "SYSTem:StopStreamData", .callback = SCPI_StopStreaming,},
-    {.pattern = "SYSTem:StreamData?", .callback = SCPI_IsStreaming,},
+    {.pattern = "SYSTem:STReam:START", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION,},
+    {.pattern = "SYSTem:STReam:START?", .callback = SCPI_GetStreamRate, .tag = SCPI_TAG_STREAM_OK,}, // #1007: readback for the stored rate; STOP does not revert it (deliberately, see the callback)
+    {.pattern = "SYSTem:STReam:STOP", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:STReam:DATA?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:StartStreamData", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION,},
+    {.pattern = "SYSTem:StopStreamData", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:StreamData?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STReam:FORmat", .callback = SCPI_SetStreamFormat,}, // 0 = pb = default, 1 = text (json)
-    {.pattern = "SYSTem:STReam:FORmat?", .callback = SCPI_GetStreamFormat,},
+    {.pattern = "SYSTem:STReam:FORmat?", .callback = SCPI_GetStreamFormat, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STReam:INTerface", .callback = SCPI_SetStreamInterface,}, // 0=USB, 1=WiFi, 2=SD, 3=USB+SD
-    {.pattern = "SYSTem:STReam:INTerface?", .callback = SCPI_GetStreamInterface,},
-    {.pattern = "SYSTem:STReam:STATS?", .callback = SCPI_GetStreamStats,},
-    {.pattern = "SYSTem:STReam:STATS:CLEar", .callback = SCPI_ClearStreamStats,},
+    {.pattern = "SYSTem:STReam:INTerface?", .callback = SCPI_GetStreamInterface, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:STReam:STATS?", .callback = SCPI_GetStreamStats, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:STReam:STATS:CLEar", .callback = SCPI_ClearStreamStats, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STReam:LOSS:THREshold", .callback = SCPI_SetLossThreshold,},
     {.pattern = "SYSTem:STReam:LOSS:THREshold?", .callback = SCPI_GetLossThreshold,},
     {.pattern = "SYSTem:STReam:LOSS:WINDow", .callback = SCPI_SetFlowWindow,},
@@ -11111,8 +11332,8 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STReam:TEST:PATtern?", .callback = SCPI_GetTestPattern,},
     {.pattern = "SYSTem:STReam:BENCHmark", .callback = SCPI_SetBenchmarkMode,}, // 0=normal, 1=nocap, 2=pipeline (skip ADC)
     {.pattern = "SYSTem:STReam:BENCHmark?", .callback = SCPI_GetBenchmarkMode,},
-    {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench,}, // <freq>,<duration_sec> — self-contained benchmark
-    {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate,}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
+    {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench, .tag = SCPI_TAG_SESSION,}, // <freq>,<duration_sec> — self-contained benchmark
+    {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate, .tag = SCPI_TAG_SESSION,}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
     // #377 iperf2 wire-rate benchmarks (TCP + UDP).  Refuse if streaming.
     {.pattern = "SYSTem:WIFI:IPERF:TCPServer", .callback = SCPI_Iperf2_TcpServer,}, // [port=5001]
     {.pattern = "SYSTem:WIFI:IPERF:TXBLast", .callback = SCPI_Iperf2_TxBlast,}, // <port>,<duration_s>  #399 workaround
@@ -11151,10 +11372,10 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet,},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:MISOFight?", .callback = SCPI_DiagSpiBusMisoFightGet,},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet,},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet,},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:DIAGnostic:ADC?", .callback = SCPI_DiagADCGet,},
     {.pattern = "SYSTem:STORage:SD:ENAble", .callback = SCPI_StorageSDEnableSet},
-    {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet},
+    {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet, .tag = SCPI_TAG_STREAM_OK,},
     /* #981: BENCH/TEST-ONLY fault injection -- arms a one-shot that forces
      * ONE SD write, issued during the NEXT teardown drain, to fail (gated on
      * currentProcessState == UNMOUNT_DISK; an ordinary or rotation-drain
@@ -11171,7 +11392,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:DIRectory", .callback = SCPI_StorageSDDirectorySet},   /* #799 */
     {.pattern = "SYSTem:STORage:SD:DIRectory?", .callback = SCPI_StorageSDDirectoryGet},  /* #799 */
     {.pattern = "SYSTem:STORage:SD:MAXSize", .callback = SCPI_StorageSDMaxSizeSet},
-    {.pattern = "SYSTem:STORage:SD:MAXSize?", .callback = SCPI_StorageSDMaxSizeGet},
+    {.pattern = "SYSTem:STORage:SD:MAXSize?", .callback = SCPI_StorageSDMaxSizeGet, .tag = SCPI_TAG_STREAM_OK,},
     {.pattern = "SYSTem:STORage:SD:MINFree", .callback = SCPI_StorageSDMinFreeSet},   // #498
     {.pattern = "SYSTem:STORage:SD:MINFree?", .callback = SCPI_StorageSDMinFreeGet},  // #498
     {.pattern = "SYSTem:STORage:SD:SPACe?", .callback = SCPI_StorageSDSpaceGet},
@@ -11386,6 +11607,68 @@ size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
         retries--;
     }
     return written;
+}
+
+/* --- #1353: the mid-stream command gate ------------------------------------
+ *
+ * libscpi's processCommand (parser.c, DAQiFi patch) calls SCPI_DispatchEnter
+ * before every command callback, on both transports, and SCPI_DispatchExit
+ * after it when Enter returned TRUE.
+ *
+ * A row tagged SCPI_TAG_STREAM_OK or SCPI_TAG_SESSION (SCPIGateValue.h) always
+ * passes, and so does SYSTem:POWer:STATe (SCPI_TAG_STANDBY) when its value is
+ * 0: standby ends the session, like a stop. Those pass uncounted. Any other
+ * row -- POW:STAT 1 and 2 included -- passes only when no session is live, and
+ * is then counted as in flight until Exit, so a START on the other transport
+ * refuses BUSY instead of beginning a session around it
+ * (Streaming_BeginSessionStart). The test-and-count is one critical section
+ * (Streaming_TryEnterGatedCommand).
+ *
+ * A refused command gets -221 "Settings conflict" on its own transport's error
+ * queue and does nothing else. The first refusal of a session is logged (one
+ * session bit, so later refusals are counted in MidStreamRefusals, not logged),
+ * and while that transport carries the stream the error is not echoed in-band
+ * (SCPI_USB_Error / SCPI_TCP_Error). Pushing the error sets cmd_error, which is
+ * what keeps processCommand's unread-parameter check from adding -108.
+ *
+ * This is a CHECK, not a substitute for the per-command claims behind it
+ * (Streaming_BeginConfigChange and friends). Those are the atomic guarantee
+ * against a session arming under a setter; this is the uniform front door. */
+/* The one predicate both halves use, so Exit lowers the count exactly when
+ * Enter raised it. The program data is read from the start of the buffer, not
+ * from the read position, which the callback advances. */
+static bool SCPI_DispatchUncounted(const scpi_t * context) {
+    const lex_state_t * const lex = &context->param_list.lex_state;
+    const size_t len = (lex->len > 0) ? (size_t)lex->len : 0u;
+
+    return SCPI_GatePassesUncounted(context->param_list.cmd->tag,
+                                    lex->buffer, len);
+}
+
+scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
+    const scpi_command_t * const cmd = context->param_list.cmd;
+
+    if (SCPI_DispatchUncounted(context)) {
+        return TRUE;
+    }
+    if (Streaming_TryEnterGatedCommand()) {
+        return TRUE;
+    }
+    Streaming_NoteMidStreamRefusal();
+    LOG_E_SESSION(LOG_SESSION_MIDSTREAM_REFUSED,
+                  "%.40s refused: not allowed mid-stream (stop first)",
+                  cmd->pattern);
+    SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+    return FALSE;
+}
+
+void SCPI_DispatchExit(const scpi_t * context) {
+    /* Enter counted exactly the dispatches this predicate calls counted, and
+     * Exit is called only when Enter returned TRUE -- so this lowers exactly
+     * what Enter raised. */
+    if (!SCPI_DispatchUncounted(context)) {
+        Streaming_ExitGatedCommand();
+    }
 }
 
 scpi_t CreateSCPIContext(scpi_interface_t* interface, void* user_context,

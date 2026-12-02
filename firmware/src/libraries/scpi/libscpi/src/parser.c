@@ -119,6 +119,20 @@ static size_t writeSemicolon(scpi_t * context) {
     }
 }
 
+/* DAQiFi patch (#1353): the mid-stream command gate.
+ *
+ * Every command reaches its callback through processCommand below, from both
+ * transports, so this is the one place a "refuse while streaming" rule can be
+ * applied to the whole command set. The firmware defines both hooks
+ * (SCPIInterface.c). SCPI_DispatchEnter returns FALSE to refuse the command; it
+ * has then already pushed the error, which also sets context->cmd_error, so the
+ * unread-parameters check below stays quiet and the command has no effect.
+ * When it returns TRUE, SCPI_DispatchExit is called exactly once after the
+ * callback returns, on every outcome of the callback.
+ * Recorded with the other vendored patches in docs/BUILD_AND_TOOLCHAIN.md. */
+scpi_bool_t SCPI_DispatchEnter(scpi_t * context);
+void SCPI_DispatchExit(const scpi_t * context);
+
 /**
  * Process command
  * @param context
@@ -141,19 +155,25 @@ static scpi_bool_t processCommand(scpi_t * context) {
 
     /* if callback exists - call command callback */
     if (cmd->callback != NULL) {
-        if ((cmd->callback(context) != SCPI_RES_OK)) {
-            if (!context->cmd_error) {
-                SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-            }
+        if (!SCPI_DispatchEnter(context)) {
+            /* DAQiFi #1353: refused by the mid-stream gate (see above). */
             result = FALSE;
         } else {
-            if (context->cmd_error) {
+            if ((cmd->callback(context) != SCPI_RES_OK)) {
+                if (!context->cmd_error) {
+                    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                }
                 result = FALSE;
             } else {
-                if(context->first_output && is_query) {
-                    context->first_output = FALSE;
+                if (context->cmd_error) {
+                    result = FALSE;
+                } else {
+                    if(context->first_output && is_query) {
+                        context->first_output = FALSE;
+                    }
                 }
             }
+            SCPI_DispatchExit(context);
         }
     }
 

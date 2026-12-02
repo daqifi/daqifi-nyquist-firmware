@@ -36,13 +36,26 @@
 typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
 #define SCPI_ERROR_EXECUTION_ERROR (-200)
 #define SCPI_ERROR_ILLEGAL_PARAMETER_VALUE (-224)
+#define SCPI_ERROR_DATA_TYPE_ERROR (-104)
+#define SCPI_ERROR_DATA_OUT_OF_RANGE (-222)
+#define SCPI_ERROR_SETTINGS_CONFLICT (-221)
+#define SCPI_TOKEN_UNKNOWN 0
+#define SCPI_TOKEN_PROGRAM_MNEMONIC 1
+#define SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA 2
+#define SCPI_ERROR_PARAMETER_NOT_ALLOWED (-108)
+#define SCPI_ERROR_INVALID_STRING_DATA (-151)
 #define TRUE 1
+#define FALSE 0
+#include "../../firmware/src/services/sd_card_services/sd_get_frame.h"
 typedef struct scpi_t scpi_t;
 struct scpi_interface_t {
     size_t (*write)(scpi_t *context, const char *data, size_t len);
 };
 struct scpi_t {
     struct scpi_interface_t *interface;
+    /* fw#1265 r2: the preliminary parser's result the GET handler reads
+     * (libscpi types.h scpi_parser_state_t). Zero = a well-formed line. */
+    struct { struct { const char *ptr; } programData; int numberOfParameters; } parser_state;
 };
 
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63
@@ -67,8 +80,14 @@ typedef struct {
     char opDirectory[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1];
     char file[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
     char opFile[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+    uint32_t opGetTag;       /* fw#1265 */
+    bool opGetTagValid;      /* fw#1265 */
     uint64_t minFreeBytes;
 } sd_card_manager_settings_t;
+typedef struct { const char *ptr; int len; int type; } scpi_parameter_t;
+/* fw#1265 r4: the tagged-GET pending record the handler text references (the real
+ * file declares it above the handler); an untagged GET never touches it. */
+static sd_get_pending_t gSdGetPending;
 
 #define BOARDRUNTIME_SD_CARD_SETTINGS 1
 #define SCPI_SD_LIST_TIMEOUT_MS 10000
@@ -143,6 +162,17 @@ STUB int SCPI_ParamCharacters(scpi_t *c, const char **buf, size_t *len, int mand
     *len = strlen(gParam);
     return 1;
 }
+/* fw#1265: the optional 2nd parameter (the tag) is ABSENT here -- an untagged GET,
+ * which is what this file's refusal cases are about. libscpi's absent answer is
+ * FALSE with the token left PROGRAM_MNEMONIC and nothing pushed; the tagged
+ * paths are test_1265's. */
+STUB int SCPI_Parameter(scpi_t *c, scpi_parameter_t *p, int mandatory) {
+    (void)c; (void)mandatory;
+    p->ptr = NULL; p->len = 0; p->type = SCPI_TOKEN_PROGRAM_MNEMONIC;
+    return 0;
+}
+STUB int SCPI_ParamIsNumber(scpi_parameter_t *p, int suffix) { (void)p; (void)suffix; return 1; }
+STUB bool SD_StreamingIsLive(void) { return false; }
 STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return true; }
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
