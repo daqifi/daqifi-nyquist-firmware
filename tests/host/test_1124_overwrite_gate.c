@@ -126,6 +126,13 @@ typedef struct {
      * a directory the scan reads as a bucket child. Opening it would hit
      * FF_FS_LOCK and FAULT. */
     bool     ownManifestInScannedChild;
+    /* r40 finding 1: the manifest at the target's manifest name is THIS
+     * session's, closed by #1031's error recovery (handle invalid, session
+     * continuing). `ownedManifestSizeMatches` is whether the file is still the
+     * size this session wrote -- false models a card swapped during recovery
+     * or a record a failed close left short. */
+    bool     manifestOursClosedByRecovery;
+    bool     ownedManifestSizeMatches;
     /* observations */
     bool    opened;          /* the WRITE_PLUS open happened (truncating) */
     bool    manifestRemoved; /* something was unlinked */
@@ -208,6 +215,14 @@ typedef struct {
      * scan FAULTED -- killing our own capture. A false refusal, not a bypass,
      * which is why it needs its own flag rather than riding on a scan flag. */
     bool excludesOwnManifestByFullPath;
+    /* ⛔⛔ r40 finding 1 (audit r39 HIGH :4089/:5092): THIS SESSION'S manifest
+     * is recognised by OWNERSHIP, not only by a live handle. #1031's error
+     * recovery closes it and unmounts (invalidating the handle), then
+     * continues the SAME session; through r39 the gate then read it as
+     * somebody else's -- refused by default, DELETED with the grant. r40 keeps
+     * `manifestOwnedBySession` and claims the file only when its size equals
+     * the bytes this session wrote; anything else refuses, grant or not. */
+    bool ownershipOutlivesHandle;
 } Shape;
 
 static const Shape SHAPE_R18 = { true,  false, false, false, false, false,
@@ -276,7 +291,8 @@ static const Shape SHAPE_C   = { false, true,  true,  true,  true,  true,
                                  true,  true,  
                                  true,  true, true,
                                          true,  true,
-                                         /* r30: */ true, true };
+                                         /* r30: */ true, true,
+                                         /* r40: */ true };
 /* r21 with the scan's fail-closed arm removed: the one-line mistake that makes
  * an unparseable manifest read as empty. Everything else intact. */
 static const Shape SHAPE_C_SCAN_SKIPS = { false, true, true, true, true, true,
@@ -524,6 +540,17 @@ static void model_open_target(World *w, Shape s) {
     }
     if (w->manifestAtName == FS_UNREADABLE) {
         w->refusal = REFUSE_TARGET_UNREADABLE;   /* fail closed */
+        return;
+    }
+    /* r40 finding 1: ours, closed by recovery -- AFTER the stat, as in the
+     * firmware, so an unreadable name still fails closed first. */
+    if (s.ownershipOutlivesHandle && w->manifestOursClosedByRecovery
+            && (w->manifestAtName == FS_FILE)) {
+        if (w->ownedManifestSizeMatches) {
+            w->opened = true;        /* ours: continue, untouched */
+            return;
+        }
+        w->refusal = REFUSE_MANIFEST_NOT_OURS;   /* not provably ours */
         return;
     }
     if (w->manifestAtName == FS_FILE || w->manifestAtName == FS_DIR) {
@@ -1499,6 +1526,71 @@ TEST(a_bucket_named_directory_scans_both_its_parent_and_its_children) {
     ASSERT_EQ(plain.refusal, REFUSE_NONE);
 }
 
+/* ==== r40 finding 1: the manifest after #1031's error recovery ============ */
+
+/* The world: the session wrote, an error recovery closed its manifest and
+ * unmounted, and it now opens the NEXT part (absent) -- the manifest at the
+ * session's manifest name is its own, but no handle is live. */
+static World recovery_world(bool asked, bool sizeMatches) {
+    World w = world(FS_ABSENT, FS_FILE, false, asked);
+    w.manifestOursClosedByRecovery = true;
+    w.ownedManifestSizeMatches = sizeMatches;
+    return w;
+}
+static Shape shape_r39(void) {
+    Shape s = SHAPE_C;
+    s.ownershipOutlivesHandle = false;   /* the audited head, a15f8e45 */
+    return s;
+}
+
+TEST(r39_refused_its_own_manifest_after_error_recovery) {
+    World w = recovery_world(false, true);
+    model_open_target(&w, shape_r39());
+    ASSERT_FALSE(w.opened);
+    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_NOT_OURS);
+}
+
+TEST(r39_deleted_its_own_manifest_after_recovery_with_the_grant) {
+    World w = recovery_world(true, true);
+    model_open_target(&w, shape_r39());
+    ASSERT_TRUE(w.manifestRemoved);
+}
+
+TEST(r40_continues_after_recovery_and_leaves_its_manifest_alone) {
+    unsigned asked;
+    for (asked = 0u; asked < 2u; asked++) {
+        World w = recovery_world(asked != 0u, true);
+        model_open_target(&w, SHAPE_C);
+        ASSERT_TRUE(w.opened);
+        ASSERT_EQ(w.refusal, REFUSE_NONE);
+        ASSERT_FALSE(w.manifestRemoved);
+    }
+}
+
+TEST(r40_a_resized_owned_manifest_is_refused_and_never_removed) {
+    unsigned asked;
+    for (asked = 0u; asked < 2u; asked++) {
+        World w = recovery_world(asked != 0u, false);
+        model_open_target(&w, SHAPE_C);
+        ASSERT_FALSE(w.opened);
+        ASSERT_EQ(w.refusal, REFUSE_MANIFEST_NOT_OURS);
+        ASSERT_FALSE(w.manifestRemoved);
+    }
+}
+
+/* Control: ownership is not a wildcard. A manifest at the name that this
+ * session did NOT create is still refused by default and still removable only
+ * with the grant, exactly as before r40. */
+TEST(r40_a_manifest_this_session_did_not_create_is_treated_as_before) {
+    World a = world(FS_ABSENT, FS_FILE, false, false);
+    World b = world(FS_ABSENT, FS_FILE, false, true);
+    model_open_target(&a, SHAPE_C);
+    model_open_target(&b, SHAPE_C);
+    ASSERT_EQ(a.refusal, REFUSE_MANIFEST_NOT_OURS);
+    ASSERT_TRUE(b.opened);
+    ASSERT_TRUE(b.manifestRemoved);
+}
+
 int main(void) {
     RUN(r18_truncates_an_existing_target_without_being_asked);
     RUN(c_refuses_an_existing_target);
@@ -1569,5 +1661,10 @@ int main(void) {
     RUN(the_audited_r24_missed_a_collision_above_the_bitset_range);
     RUN(an_index_above_the_bitset_range_routes_to_the_exact_check);
     RUN(an_over_limit_record_still_arms_when_our_counter_is_in_range);
+    RUN(r39_refused_its_own_manifest_after_error_recovery);
+    RUN(r39_deleted_its_own_manifest_after_recovery_with_the_grant);
+    RUN(r40_continues_after_recovery_and_leaves_its_manifest_alone);
+    RUN(r40_a_resized_owned_manifest_is_refused_and_never_removed);
+    RUN(r40_a_manifest_this_session_did_not_create_is_treated_as_before);
     return TEST_SUMMARY();
 }

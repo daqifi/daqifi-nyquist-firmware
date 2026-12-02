@@ -261,7 +261,12 @@ SD1124_CANON := 10
 # every caller was a join, and this is where the proxy stops holding. If a
 # future edit makes joins EXCEED the accessor count, that is still the defect.
 # 10 -> 11 at r30, the accessor call in that same join -- see SD1124_CANON.
-SD1124_ACC   := 11
+# 11 -> 12 at r40 (finding 2): sd_ScanTargetDirsLessOneBucket takes the
+# configured directory's canonical length to locate its OWN bucket component
+# ("<dir>/" is dirLen + 1 bytes) and formats nothing from it -- the r22 class,
+# accessor +1, joins +0. Its paths come from sd_BuildBucketPath, which is
+# already one of the counted canonical joins.
+SD1124_ACC   := 12
 
 # #981 (post-audit): compiles and RUNS the ENTIRE real SDCardWrite() --
 # signature through closing brace, extracted verbatim from $(SD_MANAGER_SRC)
@@ -729,6 +734,17 @@ RECIPES := Makefile
 # BUILD rather than being left to the bench.
 MANIFEST_BIN := run_924_tests
 GATE1124_BIN := run_1124_tests
+# #1124 r40 findings 2 and 3: the REAL scan-directory enumeration and the
+# rotation-suffix parse, spliced verbatim out of $(SD_MANAGER_SRC) by
+# splice_c_funcs.py and run against host filesystem stand-ins -- behaviour,
+# not a model and not a text pin. See test_1124_r40_real_scan.c.
+REALSCAN1124_BIN := run_1124_r40_real_scan
+REALSCAN1124_GEN := gen_1124_r40_splice.h
+REALSCAN1124_FUNCS := sd_leafExtension sd_BuildBucketPath sd_DirLeafIsBucket \
+                      sd_NameSubdirChainLen sd_ScanBaseAndNameSubdir \
+                      sd_BuildTargetDir sd_ScanTargetDirsLessOneBucket \
+                      sd_ScanForeignManifests \
+                      sd_NameIsRotationPartOfExistingManifest
 # #1124 r11 finding 4: the bucket-name prefix the test's guard must match, read
 # out of the REAL sd_card_manager.h at parse time. A hand-copied constant that
 # drifts keeps PASSING while checking nothing -- and this guard's correctness is
@@ -3030,13 +3046,24 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	      echo "       scanned."; \
 	      exit 1;; \
 	 esac; \
+	 case "$$pp" in \
+	   *"if (!sd_BuildTargetDir(tdir, sizeof(tdir), dir, b, file, chainLen)) {"*"const sd_InspectResult out = sd_ScanOneDirectory(tdir, needle);"*) ;; \
+	   *) echo "ERROR: #1124 r40 PIN 26e: the target-directory scan no longer"; \
+	      echo "       reads a directory built WITH the name's subdirectory chain."; \
+	      echo "       sd_ScanTargetDirsLessOneBucket is the one direct caller of"; \
+	      echo "       sd_ScanOneDirectory outside the wrapper, and that is only"; \
+	      echo "       correct because sd_BuildTargetDir has already appended the"; \
+	      echo "       chain; routing it through the wrapper would append it twice."; \
+	      exit 1;; \
+	 esac; \
 	 n1=`printf '%s\n' "$$pp" | grep -o 'sd_ScanOneDirectory(' | wc -l`; \
 	 n2=`printf '%s\n' "$$pp" | grep -o 'sd_ScanBaseAndNameSubdir(' | wc -l`; \
-	 test "$$n1" -eq 3 && test "$$n2" -eq 4 \
+	 test "$$n1" -eq 4 && test "$$n2" -eq 4 \
 	  || { echo "ERROR: #1124 r30 PIN 26d: a scan base BYPASSES the configured"; \
 	       echo "       name's subdirectory chain."; \
-	       echo "         sd_ScanOneDirectory( occurrences:      $$n1 (expect 3:"; \
-	       echo "           the definition plus the TWO calls inside the wrapper)"; \
+	       echo "         sd_ScanOneDirectory( occurrences:      $$n1 (expect 4:"; \
+	       echo "           the definition, the TWO calls inside the wrapper, and"; \
+	       echo "           r40's target-directory scan, pinned by 26e)"; \
 	       echo "         sd_ScanBaseAndNameSubdir( occurrences:  $$n2 (expect 4:"; \
 	       echo "           the definition plus the THREE bases)"; \
 	       echo "       Every base must go through sd_ScanBaseAndNameSubdir, or"; \
@@ -3880,15 +3907,21 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# r28 alias read directly above and the r14 delimiter guard -- the question
 	@# is whether a byte with a given value appears ANYWHERE, and stripping a
 	@# trailing or doubled separator can neither add nor remove one.
+	@# 23 -> 24 at #1124 r40 (finding 2): sd_ScanTargetDirsLessOneBucket reads
+	@# the configured directory once. CLASSIFICATION: canonicalisation-DEPENDENT
+	@# and callee-canonicalised at BOTH uses -- SdManifest_CanonicalDirLen()
+	@# directly (for the offset of our own bucket component), and
+	@# sd_BuildBucketPath(), which applies the same accessor before it formats
+	@# (verified by reading it). No raw join is formed from it.
 	@# CLASSIFICATION: the rest are the ordinary canonicalisation-DEPENDENT
 	@# join shape, already routed through SdManifest_CanonicalDirLen(). A NET
 	@# would let a future edit add one read and drop an unrelated one unseen,
 	@# which is the one thing a count ledger exists to notice.
 	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
 	    | grep -oE '(gpSDCardSettings|cfg)->(directory|opDirectory)' | wc -l`; \
-	 test "$$n" -eq 23 \
+	 test "$$n" -eq 24 \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) now has $$n raw reads of ->directory /"; \
-	       echo "       ->opDirectory, not the 23 classified in this recipe (#1124)."; \
+	       echo "       ->opDirectory, not the 24 classified in this recipe (#1124)."; \
 	       echo "       The canonicalisation invariant is about every USE, not just"; \
 	       echo "       every join: a read can reach a callee that neither joins nor"; \
 	       echo "       canonicalises, and no join-keyed check sees it. (Until r13 the"; \
@@ -5824,6 +5857,17 @@ $(FAILNEXT_BIN): test_981_sd_failnext_hook.c test_framework.h $(SD_MANAGER_SRC) 
 	       echo "       this being a plain store; re-verify it before changing either."; \
 	       exit 1; }
 	$(CC) $(CFLAGS) -o $(FAILNEXT_BIN) test_981_sd_failnext_hook.c
+
+# #1124 r40: regenerated whenever the source or the splicer changes, so the
+# binary always runs the functions as they are in the tree. The splicer FAILS
+# (and so does the build) when a listed function is renamed, duplicated or
+# loses its column-0 closing brace.
+$(REALSCAN1124_GEN): splice_c_funcs.py $(SD_MANAGER_SRC) $(RECIPES)
+	python3 splice_c_funcs.py $(SD_MANAGER_SRC) $@ $(REALSCAN1124_FUNCS)
+
+$(REALSCAN1124_BIN): test_1124_r40_real_scan.c test_framework.h $(REALSCAN1124_GEN) \
+                     $(FW_UTIL)/SdManifest.h $(FW_UTIL)/CRC32.h
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $@ test_1124_r40_real_scan.c
 
 # #981 (post-audit): the BEHAVIOURAL half -- see FAILNEXT_REAL_BIN's comment
 # above. Extracts the whole real SDCardWrite() verbatim, splices it between
@@ -8951,11 +8995,12 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
-     $(SDLEAF1187_BIN) $(CRASH1190_BIN)
+     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN)
+	./$(REALSCAN1124_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
 	./$(WIFI881_BIN)
@@ -9607,6 +9652,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
 	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ)
@@ -9648,6 +9694,15 @@ check-885-savecal-claim: check_885_savecal_claim_guard.py \
 # pins the COMPLETE WRITER SET in the real source (comments stripped) and
 # proves its own mutants: dropping either clear, dropping the set, adding a
 # fourth writer.
+# #1124 r40 finding 1: the structure test_1124_overwrite_gate.c's
+# `ownershipOutlivesHandle` model rests on, pinned against the real source
+# (comments stripped). --self-test first: each pin must kill its mutant.
+.PHONY: check-1124-r40-ownership
+check-1124-r40-ownership: check_1124_r40_ownership.py $(SD_MANAGER_SRC) $(RECIPES)
+	@python3 check_1124_r40_ownership.py --self-test $(SD_MANAGER_SRC) >/dev/null \
+	  || { python3 check_1124_r40_ownership.py --self-test $(SD_MANAGER_SRC); exit 1; }
+	@python3 check_1124_r40_ownership.py $(SD_MANAGER_SRC)
+
 .PHONY: check-1266-suffix-flag
 check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
 	@python3 check_1266_default_suffix_flag.py --self-test >/dev/null \

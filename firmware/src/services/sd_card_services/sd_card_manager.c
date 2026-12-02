@@ -1044,6 +1044,31 @@ typedef struct {
      * Same single-task ownership as fileCrcRunning above. */
     SYS_FS_HANDLE manifestHandle;
     bool manifestOpenAttempted;
+    /* ⛔⛔ #1124 r40 finding 1: OWNERSHIP OUTLIVES THE HANDLE.
+     *
+     * The gate used to recognise this session's manifest only by its LIVE
+     * handle. #1031's error recovery closes the manifest, unmounts (which
+     * invalidates the handle) and continues the SAME session in the next part
+     * -- so the continuation saw its own manifest as somebody else's: refused
+     * by default, and with the overwrite grant DELETED as stale, after which
+     * manifestOpenAttempted stopped it ever being recreated.
+     *
+     *   manifestOwnedBySession  this session CREATED the manifest at its
+     *                           manifest path (set on the successful create
+     *                           only; cleared where manifestOpenAttempted is);
+     *   manifestBytes           bytes that landed in it -- the identity check
+     *                           a reopen must pass, so a file that is not the
+     *                           one we wrote (a card swapped during recovery,
+     *                           a manifest a failed close left short) is never
+     *                           claimed or appended to;
+     *   manifestResumePending   recovery closed it mid-session; the next
+     *                           stream-file open reopens it for APPEND rather
+     *                           than through the create path, which truncates.
+     *
+     * Same single-task ownership as manifestHandle. */
+    bool manifestOwnedBySession;
+    bool manifestResumePending;
+    uint32_t manifestBytes;
     uint32_t manifestLines;      // lines appended this session (diagnostics)
     /* ⛔ #1124 r11 finding 1: set when a short write left an UNTERMINATED
      * fragment in the manifest and the newline that would have closed it also
@@ -2281,6 +2306,9 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * widened into an unrelated change.) */
     gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
     gSDCardData.manifestOpenAttempted = false;
+    gSDCardData.manifestOwnedBySession = false;
+    gSDCardData.manifestResumePending = false;
+    gSDCardData.manifestBytes = 0;
     gSDCardData.manifestLines = 0;
     gSDCardData.manifestFragmentPending = false;
     /* ⛔⛔ #1124 r21: THE OVERWRITE AUTHORISATION IS RETAINED-RAM TOO, and was
@@ -3092,10 +3120,19 @@ static sd_InspectResult sd_NameIsRotationPartOfExistingManifest(const char *name
     char owner[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX
                + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX
                + sizeof(SD_MANIFEST_EXT) + 2u];
-    const char *dot = strrchr(name, '.');
+    /* ⛔ #1124 r40 finding 3: THE LEAF ONLY, for both the extension and the
+     * "-N". strrchr over the whole name took a dot in a DIRECTORY component
+     * ("sub-1.csv/exp") as the extension, read "sub-1" as part 1 of "sub", and
+     * refused a fresh capture as MANIFEST_NOT_OURS -- and missed the real
+     * owner of "a.b/exp-1". generateFilename and extractBaseFilename take the
+     * extension through sd_leafExtension (#1187); this parse must split the
+     * name the way they built it, so it calls the same function. */
+    const char *slash = strrchr(name, '/');
+    const char *leaf = (slash != NULL) ? (slash + 1) : name;
+    const char *dot = sd_leafExtension(name);
     const char *end = (dot != NULL) ? dot : (name + strlen(name));
     const char *dash = NULL;
-    for (const char *q = name; q < end; q++) {
+    for (const char *q = leaf; q < end; q++) {
         if (*q == '-') { dash = q; }
     }
     if (dash == NULL || (dash + 1) >= end) {
@@ -3680,6 +3717,12 @@ static bool sd_DirLeafIsBucket(const char *dir, size_t dirLen, size_t *cutOut) {
 /* ⛔⛔ #1124 r23 AUDIT HIGH (:2980) + r22 (:2930): THE SCAN COVERS EVERY PLACE
  * #689 PUTS A MANIFEST, WHICH IS THREE AND ONLY THREE.
  *
+ * ⛔ #1124 r40 finding 2 REFUTES "ONLY THREE" BELOW: a bucket component can
+ * sit ANYWHERE in the configured directory or the name's chain, not just at
+ * D's leaf, and the owner then lives where that component is removed. See
+ * sd_ScanTargetDirsLessOneBucket, which covers the general case; the text
+ * below is kept as the history of the three cases it started from.
+ *
  * A manifest is only ever created at sd_SessionManifestPath(), i.e. in whatever
  * directory that session had CONFIGURED. #689 then puts that session's DATA in
  * the configured directory and in its immediate `P###` children, never deeper
@@ -3802,6 +3845,101 @@ static sd_InspectResult sd_ScanBaseAndNameSubdir(const char *base,
     return out;
 }
 
+/* ⛔⛔ #1124 r40 finding 2: THE OWNER OF A PATH CAN SIT WHERE ANY ONE BUCKET
+ * COMPONENT OF THAT PATH IS DELETED -- not only where the configured
+ * directory's LEAF is a bucket.
+ *
+ * Every data path is `<Dp> / [P###] / <chain_p> / <leaf>` for the session
+ * that wrote it, and that session's manifest is at `<Dp>/<chain_p>`. Reading
+ * a path we are about to write, the split between Dp and chain_p is unknown,
+ * so the owning manifest's directory is the path's directory either as it
+ * stands (scanned already) or with exactly ONE bucket-named component taken
+ * out -- at ANY position. r39's case: a session at D with name "sub/exp.csv"
+ * writes D/P001/sub/exp-5.csv and records it in D/sub. A session configured
+ * at D/P001/sub never looked at D/sub: its leaf "sub" is not a bucket, so the
+ * one-level look-up did not fire, and a deleted recorded part was recreated
+ * under the old record.
+ *
+ * `tdir` is rebuilt for every candidate and compacted IN PLACE, so the whole
+ * enumeration costs one static path buffer, not two: RAM here is paid from
+ * the streaming pool (see SD_TASK_SCRATCH). The component at offset `keep` is
+ * this session's own rotation bucket; removing it yields <dir>/<chain>, which
+ * sd_ScanBaseAndNameSubdir(dir) already read.
+ *
+ * ⚠ The first component is never removed: sd_DirLeafIsBucket answers false
+ * for a single-component prefix, and a producing session's Dp is a configured
+ * directory, which is never empty.
+ *
+ * ⚠ BOUNDED: only bucket-named components cost I/O. A layout with none --
+ * every ordinary one -- reads nothing more than it did. The string walk is
+ * repeated per bucket index, which is arithmetic, not filesystem access. */
+static bool sd_BuildTargetDir(char *out, size_t outLen, const char *dir,
+                              uint32_t bucket, const char *file,
+                              size_t chainLen) {
+    if (!sd_BuildBucketPath(out, outLen, dir, bucket)) {
+        return false;
+    }
+    if (chainLen > 0u) {
+        const size_t used = strlen(out);
+        const int w = snprintf(out + used, outLen - used, "/%.*s",
+                               (int)chainLen, file);
+        if (w < 0 || (size_t)w >= (outLen - used)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static sd_InspectResult __attribute__((noinline))
+sd_ScanTargetDirsLessOneBucket(const char *needle) {
+    const char *dir = gpSDCardSettings->directory;
+    const char *file = gpSDCardSettings->file;
+    const size_t chainLen = sd_NameSubdirChainLen(file);
+    const size_t dirLen = SdManifest_CanonicalDirLen(dir);
+    uint32_t b;
+
+    for (b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
+        SD_TASK_SCRATCH char tdir[SD_SCAN_SUBDIR_PATH_MAX];
+        /* Our own bucket component starts right after "<dir>/". */
+        const size_t keep = (b == 0u) ? (size_t)-1 : (dirLen + 1u);
+        size_t from = 1u;
+        for (;;) {
+            size_t len;
+            size_t end;
+            size_t cut = 0u;
+            if (!sd_BuildTargetDir(tdir, sizeof(tdir), dir, b, file,
+                                   chainLen)) {
+                /* UNREACHABLE: SD_SCAN_SUBDIR_PATH_MAX is sized for a bucket
+                 * path plus the chain (see its definition). Fail CLOSED all
+                 * the same -- an unbuilt path is an unscanned directory. */
+                return SD_INSPECT_FAULT;
+            }
+            len = strlen(tdir);
+            for (end = from; end <= len; end++) {
+                if ((end == len || tdir[end] == '/')
+                        && sd_DirLeafIsBucket(tdir, end, &cut)
+                        && (cut != keep)) {
+                    break;
+                }
+            }
+            if (end > len) {
+                break;                  /* no further bucket component */
+            }
+            from = end + 1u;
+            /* Drop "/<component>": tdir[cut-1] is its separator, and cut >= 1
+             * because sd_DirLeafIsBucket refuses a leading component. */
+            memmove(tdir + (cut - 1u), tdir + end, (len - end) + 1u);
+            {
+                const sd_InspectResult out = sd_ScanOneDirectory(tdir, needle);
+                if (out != SD_INSPECT_CLEAR) {
+                    return out;
+                }
+            }
+        }
+    }
+    return SD_INSPECT_CLEAR;
+}
+
 static sd_InspectResult sd_ScanForeignManifests(const char *needle) {
     const char *dir = gpSDCardSettings->directory;
     const size_t dirLen = SdManifest_CanonicalDirLen(dir);
@@ -3885,6 +4023,14 @@ static sd_InspectResult sd_ScanForeignManifests(const char *needle) {
              * absent bucket is CLEAR, not a fault -- see sd_ScanOneDirectory. */
             out = sd_ScanBaseAndNameSubdir(child, needle);
         }
+    }
+    /* r40 finding 2: and every directory that is one of our target
+     * directories with a single bucket component removed. This overlaps the
+     * one-level look-up above when the configured leaf is a bucket (both read
+     * <parent>/<chain>); the look-up also reads the bare parent, and is left
+     * as it was rather than folded in here. */
+    if (out == SD_INSPECT_CLEAR) {
+        out = sd_ScanTargetDirsLessOneBucket(needle);
     }
     return out;
 }
@@ -4127,6 +4273,27 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
             return false;
         }
         return true;                    /* no manifest at that name */
+    }
+
+    /* ⛔⛔ #1124 r40 finding 1: OURS BUT CLOSED -- recognised by OWNERSHIP, not
+     * by the handle. After #1031's error recovery the manifest is closed and
+     * the handle invalid, yet the session continues; without this the
+     * continuation refused its own manifest, or with the grant DELETED it.
+     *
+     * Claimed only when the file is the size we wrote. Anything else is not
+     * provably the file we wrote -- a card swapped during recovery, or a
+     * record a failed close left short -- so it is refused, and refused
+     * WITH the grant too: removing it would destroy whatever it is on the
+     * strength of a name match, which is the defect this gate exists for. */
+    if (gSDCardData.manifestOwnedBySession) {
+        if (((mst.fattrib & SYS_FS_ATTR_DIR) == 0u)
+                && (mst.fsize == gSDCardData.manifestBytes)) {
+            return true;                /* ours, closed by recovery */
+        }
+        gSDCardData.writeRefuseReason = SD_REFUSE_MANIFEST_NOT_OURS;
+        /* log_budget: max=86 -- a manifest path, as for `mfst` above. */
+        LOG_E("[SD1124] notours resumed '%s'", target);
+        return false;
     }
 
     /* A manifest exists at this target's manifest name and it is not ours.
@@ -4514,6 +4681,9 @@ static void sd_OpenSessionManifest(void) {
      * leaves a valid handle -- so a second identical check is dead text, and
      * dead text is what the next reader reasons from. */
     gSDCardData.manifestLines = 0;
+    /* #1124 r40: created, so ours -- and empty, so zero bytes are ours. */
+    gSDCardData.manifestOwnedBySession = true;
+    gSDCardData.manifestBytes = 0;
     /* #1124 r11 finding 1: the fragment latch is a property of the OPEN FILE,
      * not of the session, so a successful open clears it. A later open cannot
      * inherit a fragment from an earlier file it never wrote to. The two
@@ -4521,6 +4691,51 @@ static void sd_OpenSessionManifest(void) {
      * happen later than a session start. */
     gSDCardData.manifestFragmentPending = false;
     LOG_D("[SD] #924 manifest '%s' open\r\n", path);
+}
+
+/* ⛔⛔ #1124 r40 finding 1: REOPEN THIS SESSION'S MANIFEST AFTER #1031's
+ * ERROR RECOVERY, for append.
+ *
+ * NOT through sd_OpenSessionManifest: that opens SYS_FS_FILE_OPEN_WRITE,
+ * which truncates (FA_CREATE_ALWAYS), and would erase every record the
+ * session made before the error. READ_PLUS opens an EXISTING file only, so a
+ * manifest that has vanished is not silently recreated without its earlier
+ * records either.
+ *
+ * The size must equal manifestBytes, the same identity test the gate applies;
+ * a mismatch means this is not provably the file we wrote, so nothing is
+ * appended to it. Both failures leave the rest of the session unrecorded and
+ * say so -- the parts it does record stay correct, which is the property a
+ * manifest exists for.
+ *
+ * manifestFragmentPending is deliberately NOT cleared (unlike the create):
+ * this is the same file, so an unterminated fragment in it is still there.
+ *
+ * noinline: called from ProcessState, and inlined there its path buffer would
+ * join ProcessState's own frame and so the deepest chain of the SD task. */
+static void __attribute__((noinline)) sd_ResumeSessionManifest(void) {
+    char path[SD_SESSION_MANIFEST_PATH_MAX];
+    if (gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID
+            || !sd_SessionManifestPath(path, sizeof(path))) {
+        return;
+    }
+    const SYS_FS_HANDLE h = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ_PLUS);
+    if (h == SYS_FS_HANDLE_INVALID) {
+        LOG_E("[SD] #924 manifest not reopened after recovery (err=%d) - "
+              "later parts unrecorded", (int)SYS_FS_Error());
+        return;
+    }
+    const int32_t size = SYS_FS_FileSize(h);
+    if ((size < 0) || ((uint32_t)size != gSDCardData.manifestBytes)
+            || (SYS_FS_FileSeek(h, 0, SYS_FS_SEEK_END) < 0)) {
+        (void)SYS_FS_FileClose(h);
+        LOG_E("[SD] #924 manifest changed during recovery (%ld of %lu B) - "
+              "later parts unrecorded", (long)size,
+              (unsigned long)gSDCardData.manifestBytes);
+        return;
+    }
+    gSDCardData.manifestHandle = h;
+    LOG_D("[SD] #924 manifest '%s' reopened\r\n", path);
 }
 
 
@@ -4597,6 +4812,7 @@ static void sd_AppendManifestLine(void) {
             break;      /* error or no progress: retrying cannot help */
         }
         off += (size_t)wrote;
+        gSDCardData.manifestBytes += (uint32_t)wrote;   /* #1124 r40 */
         tries++;
     }
 
@@ -4636,6 +4852,9 @@ static void sd_AppendManifestLine(void) {
             terminated = ((int)SYS_FS_FileWrite(gSDCardData.manifestHandle,
                                                 (const void*)&nl,
                                                 sizeof(nl)) == (int)sizeof(nl));
+            if (terminated) {
+                gSDCardData.manifestBytes += (uint32_t)sizeof(nl); /* r40 */
+            }
         }
         if (!terminated) {
             gSDCardData.manifestFragmentPending = true;
@@ -5194,6 +5413,13 @@ void sd_card_manager_ProcessState() {
                     }
                     gSDCardData.currentFileBytes = 0;
                     gSDCardData.resumingAfterError = true;
+                    /* #1124 r40 finding 1: the manifest was closed above and
+                     * the unmount invalidated its handle, but it is still this
+                     * session's. Reopen it for append at the next stream-file
+                     * open; manifestOpenAttempted stays set, so the create
+                     * path -- which truncates -- is never taken twice. */
+                    gSDCardData.manifestResumePending =
+                            gSDCardData.manifestOwnedBySession;
                     LOG_E("[SD] write failed - session continues in part %u, earlier data kept",
                           (unsigned)gSDCardData.fileCounter);
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_INIT;
@@ -5220,6 +5446,9 @@ void sd_card_manager_ProcessState() {
                  * open a manifest of its own, and what stopped THIS one from
                  * retrying a failed create at every rotation. */
                 gSDCardData.manifestOpenAttempted = false;
+                gSDCardData.manifestOwnedBySession = false;
+                gSDCardData.manifestResumePending = false;
+                gSDCardData.manifestBytes = 0;
                 gSDCardData.manifestLines = 0;
                 gSDCardData.manifestFragmentPending = false;
                 memset(gSDCardData.baseFilename, 0, sizeof(gSDCardData.baseFilename));
@@ -6653,6 +6882,13 @@ void sd_card_manager_ProcessState() {
                         && !gSDCardData.manifestOpenAttempted) {
                         gSDCardData.manifestOpenAttempted = true;
                         sd_OpenSessionManifest();
+                    } else if (gSDCardData.manifestResumePending
+                               && openIsStreamingLog) {
+                        /* #1124 r40 finding 1: the continuation of a session
+                         * whose manifest recovery closed. Once, like the
+                         * create: a failed reopen is not retried per part. */
+                        gSDCardData.manifestResumePending = false;
+                        sd_ResumeSessionManifest();
                     }
                 }
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ ||
