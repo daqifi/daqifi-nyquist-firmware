@@ -1180,6 +1180,49 @@ StreamingStartClaim Streaming_BeginSessionStart(void);
 /** Release a claim taken by Streaming_BeginSessionStart(). */
 void Streaming_EndSessionStart(void);
 
+/* --- #1353: the mid-stream command gate ------------------------------------
+ * The gate itself is SCPI_DispatchEnter in SCPIInterface.c, called by libscpi's
+ * processCommand before every command callback. These are its streaming-side
+ * halves.
+ */
+
+/**
+ * For a command that is NOT allowed during a session (its table row carries
+ * neither SCPI_TAG_STREAM_OK nor SCPI_TAG_SESSION). In ONE critical section:
+ * refuse if a session is live in any phase -- armed, running, starting
+ * (session-start claim held, which includes the benchmark launchers) or
+ * stopping (Running not yet cleared) -- otherwise count the command as in
+ * flight.
+ * @return true when entered -- and ONLY then must the caller call
+ *         Streaming_ExitGatedCommand() once the command's callback returns.
+ */
+bool Streaming_TryEnterGatedCommand(void);
+
+/** Lower the count raised by a successful Streaming_TryEnterGatedCommand(). */
+void Streaming_ExitGatedCommand(void);
+
+/**
+ * For the SCPI transports' error callbacks (SCPI_USB_Error, SCPI_TCP_Error):
+ * may this transport write its in-band "**ERROR" line now? False while the
+ * line could land inside a stream on this transport -- a session armed or
+ * running on it, or a session being started by the other task, whose interface
+ * is not settled yet (#1353). The error stays on the queue either way.
+ * @param pCounted set true when the caller MUST call
+ *        Streaming_ExitGatedCommand() after its write: the write is counted in
+ *        flight so a START cannot arm underneath it.
+ * @return true when the caller may write. Plain types so UsbCdc.c can declare
+ *         it without including this header (see the note at its includes).
+ */
+bool Streaming_BeginUsbErrorEcho(bool* pCounted);
+bool Streaming_BeginWifiErrorEcho(bool* pCounted);
+
+/** Count one command refused by the mid-stream gate (SCPI_DispatchEnter). */
+void Streaming_NoteMidStreamRefusal(void);
+
+/** MidStreamRefusals for SYSTem:STReam:STATS?: refusals since the last
+ *  Streaming_ClearStats (START or STATS:CLEar). */
+uint32_t Streaming_GetMidStreamRefusals(void);
+
 /*! Initializes the streaming component
  * @param[in] pStreamingConfigInit Streaming configuration
  * @param[out] pStreamingRuntimeConfigInit Streaming configuration in runtime

@@ -226,6 +226,10 @@ extern "C" {
  *  SdBytesWritten. */
 uint64_t UsbCdc_GetWireBytesSent(void);
 
+/** #1234: the #525 write-stall latch, its in-flight transfer and the latch's
+ *  age in ms (0 when clear), read in one critical section. */
+void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs);
+
     /**
      * Runtime USB settings structure
      * Used for monitoring USB enumeration state

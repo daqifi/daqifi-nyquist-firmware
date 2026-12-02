@@ -52,6 +52,9 @@ TESTS = $(addprefix $(TESTDIR)/, \
 
 TESTS_OBJS = $(TESTS:.c=.o)
 TESTS_BINS = $(TESTS_OBJS:.o=.test)
+# DAQiFi #1353: parser.c calls SCPI_DispatchEnter/Exit, defined by the
+# firmware. The test binaries link this pass-through instead.
+TEST_STUB = $(TESTDIR)/dispatch_stub.o
 
 .PHONY: all clean static shared test install
 
@@ -62,7 +65,7 @@ static: $(DISTDIR)/$(STATICLIB)
 shared: $(DISTDIR)/$(SHAREDLIBVER)
 
 clean:
-	$(RM) -r $(OBJDIR) $(DISTDIR) $(TESTS_BINS) $(TESTS_OBJS)
+	$(RM) -r $(OBJDIR) $(DISTDIR) $(TESTS_BINS) $(TESTS_OBJS) $(TEST_STUB)
 
 test: $(TESTS_BINS)
 	$(TESTS_BINS:.test=.test &&) true
@@ -100,8 +103,8 @@ $(DISTDIR)/$(SHAREDLIBVER): $(OBJS_SHARED) | $(DISTDIR)
 $(TESTDIR)/%.o: $(TESTDIR)/%.c
 	$(CC) -c $(TESTCFLAGS) $(CPPFLAGS) -o $@ $<
 
-$(TESTDIR)/%.test: $(TESTDIR)/%.o $(DISTDIR)/$(STATICLIB)
-	$(CC) $< -o $@ $(DISTDIR)/$(STATICLIB) $(TESTLDFLAGS)
+$(TESTDIR)/%.test: $(TESTDIR)/%.o $(TEST_STUB) $(DISTDIR)/$(STATICLIB)
+	$(CC) $< $(TEST_STUB) -o $@ $(DISTDIR)/$(STATICLIB) $(TESTLDFLAGS)
 
 
 

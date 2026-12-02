@@ -85,6 +85,92 @@ static inline void lDRV_SPI_CountReject(volatile uint32_t *ctr)
     taskEXIT_CRITICAL();
 }
 
+/* DAQiFi addition (#1234): see drv_spi.h. Instance 0 only (the shared bus).
+ * Written at the lock's two edges in DRV_SPI_ExclusiveUse, each in a short
+ * critical section, so GetLockTiming's snapshot never tears. gSpiLongHolds
+ * also picks the ring slot. */
+static bool             gSpiHoldActive = false;
+static TickType_t       gSpiHoldStart = 0;
+static uint32_t         gSpiLongHolds = 0;
+static uint32_t         gSpiLongHoldMaxMs = 0;
+static DRV_SPI_HOLD_REC gSpiLongRing[DRV_SPI_LONG_HOLD_RING_LEN];
+
+/* Each reads the tick INSIDE its critical section: the tick ISR is masked
+ * there, so the tick and the hold state belong to one instant. Read before
+ * entering, a lock taken in between would leave now < gSpiHoldStart and the
+ * unsigned age would wrap to ~4.29e9 ms. */
+static void lDRV_SPI_HoldBegin(void)
+{
+    taskENTER_CRITICAL();
+    gSpiHoldStart = xTaskGetTickCount();
+    gSpiHoldActive = true;
+    taskEXIT_CRITICAL();
+}
+
+static void lDRV_SPI_HoldEnd(void)
+{
+    taskENTER_CRITICAL();
+    const TickType_t now = xTaskGetTickCount();
+    /* Unsigned subtraction: right across the tick wrap. */
+    const uint32_t durMs = (uint32_t)(now - gSpiHoldStart) * portTICK_PERIOD_MS;
+    gSpiHoldActive = false;
+    if (durMs >= DRV_SPI_LONG_HOLD_MS)
+    {
+        DRV_SPI_HOLD_REC* rec = &gSpiLongRing[gSpiLongHolds % DRV_SPI_LONG_HOLD_RING_LEN];
+        rec->startMs = (uint32_t)gSpiHoldStart * portTICK_PERIOD_MS;
+        rec->durMs = durMs;
+        gSpiLongHolds++;
+        if (durMs > gSpiLongHoldMaxMs)
+        {
+            gSpiLongHoldMaxMs = durMs;
+        }
+    }
+    taskEXIT_CRITICAL();
+}
+
+void DRV_SPI_GetLockTiming( DRV_SPI_LOCK_TIMING* const out )
+{
+    uint32_t n, first, i;
+
+    if (out == NULL)
+    {
+        return;
+    }
+    /* A fixed 32-word copy with interrupts masked: about a microsecond, and
+     * only when SPIBus:STATs? is queried, never at a lock edge. */
+    taskENTER_CRITICAL();
+    const TickType_t now = xTaskGetTickCount();
+    out->longHolds = gSpiLongHolds;
+    out->longHoldMaxMs = gSpiLongHoldMaxMs;
+    out->heldForMs = gSpiHoldActive ?
+            (uint32_t)(now - gSpiHoldStart) * portTICK_PERIOD_MS : 0U;
+    n = (gSpiLongHolds < DRV_SPI_LONG_HOLD_RING_LEN) ? gSpiLongHolds : DRV_SPI_LONG_HOLD_RING_LEN;
+    first = gSpiLongHolds - n;             /* sequence number of the oldest kept */
+    for (i = 0; i < n; i++)
+    {
+        out->ring[i] = gSpiLongRing[(first + i) % DRV_SPI_LONG_HOLD_RING_LEN];
+    }
+    out->ringCount = n;
+    taskEXIT_CRITICAL();
+}
+
+void DRV_SPI_LockTimingReset( void )
+{
+    uint32_t i;
+
+    taskENTER_CRITICAL();
+    gSpiHoldActive = false;
+    gSpiHoldStart = 0;
+    gSpiLongHolds = 0;
+    gSpiLongHoldMaxMs = 0;
+    for (i = 0; i < DRV_SPI_LONG_HOLD_RING_LEN; i++)
+    {
+        gSpiLongRing[i].startMs = 0;
+        gSpiLongRing[i].durMs = 0;
+    }
+    taskEXIT_CRITICAL();
+}
+
 void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
                                uint32_t *lockFail, uint32_t *queueFull)
 {
@@ -865,6 +951,10 @@ static bool DRV_SPI_ExclusiveUse( const DRV_HANDLE handle, bool useExclusive )
                     dObj->exclusiveUseClientHandle = handle;
                     dObj->exclusiveUseCntr++;
                     isSuccess = true;
+                    if (clientObj->drvIndex == DRV_SPI_INDEX_0)
+                    {
+                        lDRV_SPI_HoldBegin();   /* #1234: free -> held */
+                    }
                 }
             }
         }
@@ -879,6 +969,10 @@ static bool DRV_SPI_ExclusiveUse( const DRV_HANDLE handle, bool useExclusive )
                     {
                         dObj->exclusiveUseClientHandle = DRV_HANDLE_INVALID;
                         dObj->drvInExclusiveMode = false;
+                        if (clientObj->drvIndex == DRV_SPI_INDEX_0)
+                        {
+                            lDRV_SPI_HoldEnd();   /* #1234: held -> free */
+                        }
 
                         (void) OSAL_MUTEX_Unlock( &dObj->mutexExclusiveUse);
                     }
@@ -1276,6 +1370,10 @@ void DRV_SPI_Close( DRV_HANDLE handle )
     /* Release the mutex if the client being closed was using the driver in exclusive mode */
     if (dObj->exclusiveUseClientHandle == handle)
     {
+        if (dObj->drvInExclusiveMode && (clientObj->drvIndex == DRV_SPI_INDEX_0))
+        {
+            lDRV_SPI_HoldEnd();   /* #1234: held -> free, by close */
+        }
         dObj->drvInExclusiveMode = false;
         dObj->exclusiveUseCntr = 0;
         dObj->exclusiveUseClientHandle = DRV_HANDLE_INVALID;

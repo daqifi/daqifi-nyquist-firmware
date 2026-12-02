@@ -193,6 +193,7 @@ extern "C" {
         LOG_ONCE_SD_WBUF_SUBSECTOR,       /**< sd_card_manager.c: SD DMA write buffer below one sector, so the sector-aligned drain can extract nothing (#738); unreachable with the current 512-byte floor, one-shot so a broken floor can't flood the drain loop */
         LOG_ONCE_SD_CMD59_REJECTED,       /**< drv_sdspi.c: card refused CRC checking, so it is not mounted (#1217); media init retries about once a second, one-shot so that can't flood */
         LOG_ONCE_SD_WRITE_RESYNC_FAIL,    /**< drv_sdspi.c: a resync attempt failed and will retry (#1217); a stuck-busy card would otherwise log per attempt */
+        LOG_ONCE_FIND_NO_SAMPLES,         /**< SCPIInterface.c: a WIFI:FIND? step streamed no sample and was not scored clean (#1339); one-shot so a dry-heavy sweep can't fill the log ring */
         /* Add new entries above this line */
         LOG_ONCE_COUNT                     /**< Must be <= 32 */
     } LogOnceBit_t;
@@ -264,6 +265,8 @@ extern "C" {
         LOG_SESSION_XPORT_UNDELIVERABLE,   /**< streaming.c: encoded packet is larger than a transport ring's TOTAL capacity, so no amount of draining can make the all-or-nothing write fit (#1021) */
         LOG_SESSION_CSV_SAMPLE_TOO_LARGE,  /**< csv_encoder.c: row cannot fit the encoder buffer (#978) */
         LOG_SESSION_PB_DIO_DESTROYED,      /**< NanoPB_Encoder.c: standalone DIO encode produced 0 bytes, sample destroyed (#970). Its OWN bit, not LOG_SESSION_NANOPB_FAIL: encode_streaming_msg_delimited latches that one at all three of its own zero-return exits before the caller can reach this site, so sharing it made this message dead on arrival in every session. */
+        LOG_SESSION_MIDSTREAM_REFUSED,     /**< SCPIInterface.c: first command the #1353 mid-stream gate refused this session */
+        LOG_SESSION_INBAND_ERROR_QUIET,    /**< UsbCdc.c / wifi_tcp_server.c: first SCPI error not written in-band because the transport carries the stream (#1353) */
         /* Add new entries above this line */
         LOG_SESSION_COUNT                  /**< Must be <= 32 */
     } LogSessionBit_t;

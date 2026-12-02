@@ -190,6 +190,12 @@ CLAIM_READER = "Streaming_ConfigChangeInProgress"
 # #977: the OTHER claim in the same file, which this one must interlock with.
 START_BEGIN = "Streaming_BeginSessionStart"
 START_END = "Streaming_EndSessionStart"
+# #1353: the mid-stream gate's in-flight count is read by START_BEGIN (a start
+# refuses BUSY while a gated command runs on the other transport) and released
+# by this function's decrement. It is a COUNT, not a claim flag, so it is
+# subtracted from the session-start candidates by this handle -- see
+# session_start_flag.
+GATE_EXIT = "Streaming_ExitGatedCommand"
 TASK_ENTER = "taskENTER_CRITICAL"
 TASK_EXIT = "taskEXIT_CRITICAL"
 # The namespace, as NODES rather than one spelling. libscpi gives each node
@@ -818,6 +824,19 @@ def session_start_flag(text, cfg_flag):
             "claim SYSTem:STReam:START, SYST:STR:THRoughput and "
             "SYST:STR:WIFI:FINd? take, and #977 requires it to interlock with "
             "%s() -- neither could be checked." % (START_BEGIN, CLAIM_BEGIN))
+    # #1353: the gate's in-flight COUNT, identified by what GATE_EXIT does to
+    # it -- a decrement. By name, through a named function, like the config
+    # flag above: a counter START_BEGIN reads that GATE_EXIT does NOT
+    # decrement (the function renamed, gutted, or switched to a different
+    # variable) stays a candidate and the ambiguity refusal below fires --
+    # loud, never a silently picked flag.
+    decremented_by_gate = set()
+    gate_exit = function_body(text, GATE_EXIT)
+    if gate_exit is not None:
+        for m in re.finditer(
+                r"(?:\b([A-Za-z_]\w*)\s*(?:--|-=)|--\s*([A-Za-z_]\w*)\b)",
+                _blank(gate_exit)):
+            decremented_by_gate.add(m.group(1) or m.group(2))
     released_by_cfg = set()
     cfg_end = function_body(text, CLAIM_END)
     if cfg_end is not None:
@@ -831,6 +850,8 @@ def session_start_flag(text, cfg_flag):
             continue          # the interlock read, not this claim's own flag
         if name in released_by_cfg:
             continue          # the config claim's flag, by its other handle
+        if name in decremented_by_gate:
+            continue          # #1353's in-flight count, not a claim flag
         if re.search(_STATIC_VOLATILE % re.escape(name), text):
             cands.add(name)
     if len(cands) != 1:
@@ -1065,6 +1086,7 @@ _GOOD_STREAM = '''
 static volatile bool gSomethingElse = false;
 static volatile uint32_t gCfgChangeBusy = 0u;
 static volatile uint32_t gSessionStartBusy = 0u;
+static volatile uint32_t gGatedCommandsInFlight = 0u;
 
 StreamingCfgClaim Streaming_BeginConfigChange(void) {
     StreamingRuntimeConfig* pCfg = BoardRunTimeConfig_Get(BOARDRUNTIME_STREAM);
@@ -1104,6 +1126,8 @@ StreamingStartClaim Streaming_BeginSessionStart(void) {
     } else if (gCfgChangeBusy != 0u) {
         result = STREAM_START_CLAIM_BUSY;
         cfgHeld = true;
+    } else if (gGatedCommandsInFlight != 0u) {
+        result = STREAM_START_CLAIM_BUSY;
     } else {
         gSessionStartBusy = 1u;
         result = STREAM_START_CLAIM_OK;
@@ -1115,6 +1139,14 @@ StreamingStartClaim Streaming_BeginSessionStart(void) {
 
 void Streaming_EndSessionStart(void) {
     gSessionStartBusy = 0u;
+}
+
+void Streaming_ExitGatedCommand(void) {
+    taskENTER_CRITICAL();
+    if (gGatedCommandsInFlight != 0u) {
+        gGatedCommandsInFlight--;
+    }
+    taskEXIT_CRITICAL();
 }
 '''
 
@@ -1666,6 +1698,40 @@ static scpi_result_t decoy(scpi_t * c) {
         _ck("two candidate session-start flags are refused, not guessed",
             any("needs exactly one to follow the session-start claim" in p
                 for p in check_streaming(ambiguous)[0]), True)
+
+        # #1353: the gate's in-flight count is excluded ONLY through
+        # GATE_EXIT's decrement. Gut the decrement and the count is a second
+        # candidate again -- refused, not silently picked.
+        gate_gutted = _GOOD_STREAM.replace(
+            "        gGatedCommandsInFlight--;\n", "")
+        assert gate_gutted != _GOOD_STREAM
+        _ck("an in-flight count GATE_EXIT no longer decrements is refused",
+            any("needs exactly one to follow the session-start claim" in p
+                for p in check_streaming(gate_gutted)[0]), True)
+        gate_renamed = _GOOD_STREAM.replace(
+            "void Streaming_ExitGatedCommand(void)",
+            "void Streaming_LeaveGatedCommand(void)")
+        assert gate_renamed != _GOOD_STREAM
+        _ck("a renamed GATE_EXIT is refused, not followed by guesswork",
+            any("needs exactly one to follow the session-start claim" in p
+                for p in check_streaming(gate_renamed)[0]), True)
+        # And the prefix form counts as a decrement too.
+        gate_prefix = _GOOD_STREAM.replace(
+            "        gGatedCommandsInFlight--;\n",
+            "        --gGatedCommandsInFlight;\n")
+        assert gate_prefix != _GOOD_STREAM
+        _ck("a prefix decrement in GATE_EXIT is recognised",
+            check_streaming(gate_prefix)[0], [])
+        # The real flag must not be excludable by decrementing it in
+        # GATE_EXIT... it would then be invisible; pin that this is NOT a
+        # silent pass: with the flag excluded no candidate remains -> refused.
+        flag_decremented = _GOOD_STREAM.replace(
+            "        gGatedCommandsInFlight--;\n",
+            "        gGatedCommandsInFlight--;\n        gSessionStartBusy--;\n")
+        assert flag_decremented != _GOOD_STREAM
+        _ck("decrementing the start flag in GATE_EXIT does not hide it silently",
+            any("needs exactly one to follow the session-start claim" in p
+                for p in check_streaming(flag_decremented)[0]), True)
 
         # A rename of EITHER flag must be followed, not reported.
         _ck("renaming the session-start flag is followed, not flagged",

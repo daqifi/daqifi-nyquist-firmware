@@ -71,6 +71,9 @@ struct s_microrl_t;
 typedef int (*MicrorlExecuteFxn)(struct s_microrl_t* pThis, size_t dataLen, const char * data);
 typedef char** (*MicrorlCompleteFxn)(struct s_microrl_t* pThis, int argc, const char * const * argv);
 typedef void (*MicrorlPrintFxn)(struct s_microrl_t* pThis, size_t dataLen, const char * data);
+// DAQiFi modification (fw#1265 round 4): called once per completed command line, AFTER
+// the line's execute callback has returned AND the next prompt has been printed.
+typedef void (*MicrorlLineDoneFxn)(struct s_microrl_t* pThis);
 
 
 // microrl struct, contain internal library data
@@ -98,6 +101,7 @@ typedef struct s_microrl_t {
 	int dataCursor;                    // The current index into cmdline.
     
 	MicrorlExecuteFxn execute; // ptr to 'execute' callback
+	MicrorlLineDoneFxn line_done; // ptr to 'line done' callback (DAQiFi, fw#1265)
 	MicrorlCompleteFxn get_completion; // ptr to 'completion' callback
 	MicrorlPrintFxn print;                // ptr to 'print' callback
     
@@ -134,6 +138,10 @@ void microrl_set_complete_callback (microrl_t* pThis, MicrorlCompleteFxn get_com
 // pointer to callback func, that called when user press 'Enter'
 // execute func param: argc - argument count, argv - pointer array to token string
 void microrl_set_execute_callback (microrl_t* pThis, MicrorlExecuteFxn execute);
+
+// DAQiFi modification (fw#1265 round 4): callback run at the very end of a completed
+// command line, after execute() and after the next prompt has been written. NULL = none.
+void microrl_set_line_done_callback (microrl_t* pThis, MicrorlLineDoneFxn line_done);
 
 // set callback for Ctrl+C terminal signal
 #ifdef _USE_CTLR_C

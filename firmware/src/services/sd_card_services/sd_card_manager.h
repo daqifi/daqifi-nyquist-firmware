@@ -87,6 +87,15 @@ extern "C" {
          * just-referenced file. The READ/CRC/DELETE path construction and the INIT
          * filename validation use this field for those modes; WRITE uses `file`. */
         char opFile[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+        /* fw#1265: the OPTIONAL host-chosen tag of
+         * `SYSTem:STORage:SD:GET "f.bin",<tag>`, and whether one was given.
+         * `opGetTagValid` is a separate flag because tag 0 is a real tag: "0
+         * means absent" would hand a host that asked for framing the untagged
+         * wire format. Both are written under the #829 claim on every ARMED
+         * GET (see SCPI_StorageSDGetData), so a tagged GET cannot leak its tag
+         * into a later untagged one. */
+        uint32_t opGetTag;
+        bool opGetTagValid;
         uint64_t maxFileSizeBytes;  // Max file size before auto-split (0 = unlimited)
         // Pre-start free-space floor (#498).  When > 0, SYST:STR:START
         // for SD-output sessions runs a SYS_FS_DriveSectorGet() check
@@ -582,6 +591,20 @@ bool sd_card_manager_WriteIsStreamingLog(void);
     bool sd_card_manager_GetSpaceInfo(uint64_t *freeBytes, uint64_t *totalBytes);
 
     /**
+     * @brief The card's physical capacity, from its CSD register (#1359).
+     *
+     * This is the whole card, not the mounted volume: SD:SPACe? reports the
+     * volume, which is only as large as the partition it lives in. The value
+     * is the SDSPI driver's media geometry (computed from the CSD at card
+     * init), the same number FatFs's GET_SECTOR_COUNT uses to size a new
+     * partition table.
+     *
+     * @param[out] capacityBytes  capacity in bytes; 0 on failure
+     * @return false if no card is attached or its CSD gave no capacity
+     */
+    bool sd_card_manager_GetCardCapacityBytes(uint64_t *capacityBytes);
+
+    /**
      * @brief Gets the result of the last COMPUTE_CRC operation (#306).
      *
      * Call after sd_card_manager_WaitForCompletion() (or poll while
@@ -659,8 +682,15 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      *
      * @note This function is called from the context of the SD card manager's state machine.
      *       Processing within this callback should be kept minimal to prevent blocking the state machine.
+     *
+     * @return the number of bytes the transport ACCEPTED: dataLen, or fewer
+     *         when it gave up (peer stopped reading, or the requesting
+     *         connection is gone), possibly 0. It was `void`; fw#1265's tagged
+     *         GET needs it to know whether its padding and end line were
+     *         actually taken. The untagged callers ignore it, so their path is
+     *         unchanged.
      */
-    void sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen);
+    size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen);
 
     /**
      * @brief SD write metrics for diagnosing performance and errors.
