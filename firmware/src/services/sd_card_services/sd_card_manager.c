@@ -8,6 +8,7 @@
 #include "Util/CoherentPool.h"
 #include "Util/StreamingBufferPool.h"
 #include "sd_card_manager.h"
+#include "sd_get_frame.h"   /* fw#1265: tagged SD:GET framing + transfer loop */
 #include "services/UsbCdc/UsbCdc.h"
 #include "Util/CRC32.h"   /* #306 */
 #include "Util/SdManifest.h"   /* #924: manifest line + relative-name rendering */
@@ -579,6 +580,7 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
 #define SD_SECTOR_SIZE_BYTES        512U    // FAT sector size (must match ffconf.h FF_MIN_SS/FF_MAX_SS)
+#define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
 #define SD_DEBUG_MUTEX_TIMEOUT_MS   30000U  // 30 seconds - mutex acquisition
 
@@ -753,6 +755,13 @@ static volatile bool gWriteSessionIsStreamingLog = false; /* latched at arm */
  * exist. "Recoverable" is true only of the SESSION (SYST:STOR:SD:ENAble re-arms
  * logging); the bytes are gone.
  *
+ * ⚠ #1031 UPDATE: the remount described here no longer truncates. An
+ * ERROR-driven unmount of a still-enabled write session now keeps the session's
+ * split state and reopens in its NEXT part, so a failed write costs the bytes
+ * in flight (counted in SdDroppedBytes), not the file. This gate is kept as-is
+ * so FAILNext 1 behaves exactly as before; FAILNext 2 is the arm for the
+ * live-session sites (gFailNextSessionWrite).
+ *
  * That truncate-on-remount is PRE-EXISTING behaviour -- reachable today by a
  * real transient SYS_FS_FileWrite failure with no hook in the tree, and worth
  * its own ticket rather than a drive-by change here. What an ungated hook adds
@@ -830,6 +839,17 @@ static volatile bool gWriteSessionIsStreamingLog = false; /* latched at arm */
  * critical section -- same reasoning as the gWriteSessionIsStreamingLog latch
  * above. volatile because the writing and reading contexts differ. */
 static volatile bool gFailNextWrite = false;
+
+/* #1031: SYST:STOR:SD:FAILNext 2 -- a second, separate one-shot that fails the
+ * next write of a LIVE session (state WRITE_TO_FILE: the ordinary write or a
+ * rotation drain). gFailNextWrite above is gated away from exactly those sites
+ * because their failure used to truncate the log; #1031 made that failure
+ * continue the session in its next part instead, which is what this arm exists
+ * to regression-test. Kept as its own flag so gFailNextWrite's consume site,
+ * which tests/host pins by shape, is untouched. Same rails: one-shot
+ * test-and-clear under a critical section, scrubbed on every reset, USB-only
+ * to arm, LOG_E on arm, disarm and fire. */
+static volatile bool gFailNextSessionWrite = false;
 
 /* #824: what a sd_UpdateSettingsImpl() caller is doing. See the three public
  * wrappers in sd_card_manager.h for why this is a parameter and not something
@@ -920,6 +940,20 @@ typedef struct {
     uint32_t fileCounter;        // Current file number (1, 2, 3, ...)
     uint64_t currentFileBytes;   // Bytes written to current file
     bool fileSplittingEnabled;   // True if maxFileSizeBytes > 0
+    /* #1031: set when the ERROR state sends a write session to UNMOUNT,
+     * consumed by that unmount. Tells it to keep the session's split state and
+     * move to the next part instead of re-deriving (and truncating) the file
+     * that already holds the session's data. Cleared by DEINIT, which every
+     * deliberate teardown passes through. */
+    bool errorRemountPending;
+    /* #1031: set by that unmount when it continued the session; consumed by
+     * the next OPEN_FILE, which counts the bytes the failure stranded. */
+    bool resumingAfterError;
+    /* #1031: a write of this session's data has been issued (SDCardWrite in
+     * WRITE_TO_FILE). Data exists only once the encoder has run, so this also
+     * means the streaming header cache belongs to THIS session. Cleared by
+     * DEINIT, which every session start and deliberate teardown passes. */
+    bool sessionWriteIssued;
 
     /* #924: running CRC-32 over every byte written to the CURRENT stream
      * file, the write-path twin of currentFileBytes above.
@@ -1153,6 +1187,127 @@ static const char eofMarker[] = "__END_OF_FILE__";
  * by the marker. */
 static const char transferErrorMarker[] = "__TRANSFER_ERROR__";
 
+/* ===== fw#1265: the TAGGED SD:GET, glue between the state machine and
+ * sd_get_frame.h ========================================================
+ *
+ * An UNTAGGED GET never reaches any of this: every entry below is behind
+ * `opGetTagValid`, and the untagged statements in OPEN_FILE and
+ * READ_FROM_FILE are unchanged (the diff against main differs from them only
+ * in indentation). The wire format, the padding rule and the end line live in
+ * sd_get_frame.h, which tests/host compiles directly.
+ *
+ * The file size is measured when the file is opened and framed from then on:
+ * the claim (#829) stops another SD command touching the file in between, and
+ * the end of the transfer re-reads the size to notice a change anyway. */
+static int32_t gSdGetDeclared = -1;
+
+typedef struct {
+    TickType_t lastYield;
+} sd_get_ctx_t;
+
+static size_t sd_get_op_emit(void *ctx, const uint8_t *p, size_t n) {
+    (void) ctx;
+    return sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
+                                       (uint8_t *) p, n);
+}
+
+static int32_t sd_get_op_file_size(void *ctx) {
+    (void) ctx;
+    if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
+        return -1;
+    }
+    return (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle);
+}
+
+static int32_t sd_get_op_read(void *ctx, uint8_t *buf, size_t max) {
+    (void) ctx;
+    if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
+        LOG_E("[SD] Transfer ABORTED: file handle invalid");
+        return -1;
+    }
+    const size_t r = SYS_FS_FileRead(gSDCardData.fileHandle, buf, max);
+    if (r == (size_t) -1) {
+        LOG_E("[SD] Transfer ERROR: tagged GET read failed");
+        return -1;
+    }
+    return (int32_t) r;
+}
+
+/* Consumes the request, as the untagged loop does. */
+static bool sd_get_op_abort(void *ctx) {
+    (void) ctx;
+    if (gTransferAbortRequested) {
+        gTransferAbortRequested = false;
+        LOG_E("[SD] Transfer ABORTED (tagged GET)");
+        return true;
+    }
+    return false;
+}
+
+/* The untagged loop's once-a-second yield, so a long download still lets lower
+ * priority tasks run. */
+static void sd_get_op_yield(void *ctx) {
+    sd_get_ctx_t *c = (sd_get_ctx_t *) ctx;
+    if ((xTaskGetTickCount() - c->lastYield) >= pdMS_TO_TICKS(1000)) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+        c->lastYield = xTaskGetTickCount();
+    }
+}
+
+static void sd_get_ops_fill(sd_get_ops_t *o, sd_get_ctx_t *c) {
+    c->lastYield = xTaskGetTickCount();
+    o->ctx = c;
+    o->emit = sd_get_op_emit;
+    o->file_size = sd_get_op_file_size;
+    o->read = sd_get_op_read;
+    o->abort_requested = sd_get_op_abort;
+    o->yield = sd_get_op_yield;
+}
+
+/* A failure BEFORE any data (the file would not open, ...): header, empty
+ * block and end line in one message. */
+static void sd_get_end_before_data(sd_get_end_t why) {
+    sd_get_ctx_t c;
+    sd_get_ops_t o;
+    sd_get_ops_fill(&o, &c);
+    (void) sd_get_finish(&o, gpSDCardSettings->opGetTag, false, 0u, 0u, why);
+}
+
+/* READ_FROM_FILE for a tagged GET: the transfer, the end line, and the same
+ * teardown the untagged normal exit performs (close, priority, mutex, mode,
+ * state), in the same order, minus its sd_wait_usb_drain() (the USB ring is
+ * FIFO, so the end line cannot overtake the data). */
+static void sd_get_read_tagged(TaskHandle_t task, UBaseType_t prio,
+                               size_t maxRead) {
+    sd_get_ctx_t c;
+    sd_get_ops_t o;
+    sd_get_ops_fill(&o, &c);
+
+    if (maxRead == 0U) {
+        LOG_E("[SD] Buffer too small for read (%u < %u) - aborting GET",
+              (unsigned)gSdSharedBufferSize, (unsigned)SD_READ_ALIGNMENT_SIZE);
+    }
+    gTransferAbortRequested = false;
+    (void) sd_get_run(&o, gpSDCardSettings->opGetTag, gSdGetDeclared,
+                      gSdSharedBuffer, maxRead);
+    /* A transport that gave up requested an abort; it is consumed here. */
+    gTransferAbortRequested = false;
+
+    if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
+        if (SYS_FS_FileClose(gSDCardData.fileHandle) == SYS_FS_RES_FAILURE) {
+            LOG_E("[SD] Failed to close file after read complete, error=%d",
+                  SYS_FS_Error());
+        }
+        gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+    }
+    vTaskPrioritySet(task, prio);
+    if (gSDOpMutex) {
+        xSemaphoreGive(gSDOpMutex);
+    }
+    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
+}
+
 /* #914: per-transport, one-deep latch for a failure the SD TASK detects AFTER
  * the SCPI handler that armed the operation has already returned SCPI_RES_OK
  * (e.g. a GET whose file will not open). The SD task owns no scpi_t and must
@@ -1275,14 +1430,19 @@ static int32_t SdAsyncErrorForFsError(SYS_FS_ERROR fsErr) {
     }
 }
 
-void __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
-
+size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
+    return 0u;
 }
 
 static int SDCardWrite() {
     int writeLen = -1;
     if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
         goto __exit;
+    }
+    /* #1031: see sessionWriteIssued. */
+    if (gSDCardData.currentProcessState ==
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE) {
+        gSDCardData.sessionWriteIssued = true;
     }
 
     /* #981: test/bench hook -- see gFailNextWrite above. Consume the arm and
@@ -1346,7 +1506,7 @@ static int SDCardWrite() {
      * what this comment is a correction of: it guarantees the hook cannot
      * CAUSE a truncating teardown, not that no truncation can accompany one.
      * An UNMOUNT_DISK reached from a REAL error while `mode` is still WRITE
-     * remounts and truncates on the pre-existing path regardless -- that was
+     * remounts (and, before #1031, truncated) on that path regardless -- that was
      * already in motion before the arm was taken, and the arm neither started
      * it nor changed its outcome. On the ordinary stop this test uses, SCPI
      * has cleared `mode`, so INIT does not remount and nothing is truncated.
@@ -1370,6 +1530,7 @@ static int SDCardWrite() {
      * SYS_FS_FileWrite itself reports a real failure with, and accounts for
      * nothing on its own -- the callers' accounting IS the thing under test. */
     bool injectWriteFailure = false;
+    bool injectSessionWriteFailure = false;
     taskENTER_CRITICAL();
     if (gFailNextWrite &&
             gSDCardData.currentProcessState ==
@@ -1377,7 +1538,20 @@ static int SDCardWrite() {
         gFailNextWrite = false;
         injectWriteFailure = true;
     }
+    if (!injectWriteFailure && gFailNextSessionWrite &&
+            gSDCardData.currentProcessState ==
+                    SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE) {
+        gFailNextSessionWrite = false;
+        injectSessionWriteFailure = true;
+    }
     taskEXIT_CRITICAL();
+    if (injectSessionWriteFailure) {
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 2 consumed - %u-byte "
+              "session write forced to FAIL. NOT a card fault.",
+              (unsigned)gSDCardData.writeBufferLength);
+        writeLen = -1;
+        goto __exit;
+    }
     if (injectWriteFailure) {
         /* Worst case 118 bytes (108 literal + 10 for an unbounded %u), 7 under
          * Logger's 125-byte ceiling. Was 174 worst case and truncated MID-WORD
@@ -2107,6 +2281,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * can always reach depending on where the linker happened to place the
      * flag. Scrubbed here, a reset of any kind disarms it. */
     gFailNextWrite = false;
+    gFailNextSessionWrite = false;  /* #1031: same #409 scrub */
 
     static bool isInitDone = false;
     if (!isInitDone) {
@@ -2149,8 +2324,20 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
         gSDCardData.fileCounter = 0;
         gSDCardData.currentFileBytes = 0;
         gSDCardData.fileSplittingEnabled = false;
+        gSDCardData.errorRemountPending = false;
+        gSDCardData.resumingAfterError = false;
+        gSDCardData.sessionWriteIssued = false;
     }
     return true;
+}
+
+/* #1187: the extension is taken from the LEAF only. A dot in a subdirectory
+ * name ("sub.dir/exp") is not an extension; both extractBaseFilename and
+ * generateFilename must derive it here so they cannot disagree. */
+static const char* sd_leafExtension(const char* path) {
+    const char* slash = strrchr(path, '/');
+    const char* leaf = (slash != NULL) ? slash + 1 : path;
+    return strrchr(leaf, '.');
 }
 
 /**
@@ -2164,10 +2351,10 @@ static void extractBaseFilename(const char* filename) {
     strncpy(gSDCardData.baseFilename, filename, sizeof(gSDCardData.baseFilename) - 1);
     gSDCardData.baseFilename[sizeof(gSDCardData.baseFilename) - 1] = '\0';
 
-    // Find last dot for extension
-    char* ext = strrchr(gSDCardData.baseFilename, '.');
+    // Find last dot of the leaf for the extension
+    const char* ext = sd_leafExtension(gSDCardData.baseFilename);
     if (ext != NULL) {
-        *ext = '\0';  // Remove extension from base filename
+        gSDCardData.baseFilename[ext - gSDCardData.baseFilename] = '\0';  // Remove extension from base filename
     }
 }
 
@@ -2307,7 +2494,7 @@ static void generateFilename(char* outPath, size_t maxLen, uint32_t counter,
                              const char* directory, const char* baseFilename,
                              const char* originalFilename) {
     // Extract extension (includes leading dot if present)
-    const char* ext = strrchr(originalFilename, '.');
+    const char* ext = sd_leafExtension(originalFilename);
     const char* useExt = (ext != NULL) ? ext : "";
 
     /* #1124: the CANONICAL length, so the budget check below and the
@@ -3712,7 +3899,6 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
     char target[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX
                 + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX
                 + sizeof(SD_MANIFEST_EXT) + 2u];
-    char live[sizeof(target)];
     bool overwriteAsked;
 
     /* ⛔ #1124 / RULING V=A: the SESSION'S authorisation, not the staged one.
@@ -3871,6 +4057,7 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
      * logged. Compared the way the filesystem does, because FatFs's
      * duplicate-open lock is case-insensitive. */
     if (gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID) {
+        char live[sizeof(target)];
         if (sd_SessionManifestPath(live, sizeof(live))
             && SdManifest_PathsEqualCaseInsensitive(target, live)) {
             return true;                /* ours, and open: leave it alone */
@@ -4947,6 +5134,41 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             } else {
                 gSDCardData.unmountRetryCount = 0;
+                /* #1031: an ERROR-driven unmount of a write session that is
+                 * still enabled is NOT the end of the session -- INIT below
+                 * remounts and reopens straight away. Resetting the split state
+                 * here sent that reopen back to the session's FIRST filename,
+                 * opened WRITE_PLUS, which truncated everything recorded so far.
+                 * Keep the session's base name and continue in the next part,
+                 * so a write failure costs the bytes in flight, not the file.
+                 *
+                 * Only after this session has issued a write (sessionWriteIssued):
+                 * a failure before that -- a failed first open, a mount that
+                 * keeps failing -- is an ordinary restart of a session that
+                 * recorded nothing. The counter advances only when the current
+                 * part holds something, so repeated errors cannot run it up.
+                 * Keyed on the session, NOT on baseFilename being non-empty: a
+                 * name like ".csv" has an empty stem and still needs this
+                 * (#1224 audit r3; it continues as "-1.csv"). A deliberate
+                 * teardown always clears errorRemountPending in DEINIT first,
+                 * so a new session still starts at its first file, and still
+                 * overwrites it as before. */
+                bool continueSession = gSDCardData.errorRemountPending &&
+                        gSDCardData.sessionWriteIssued &&
+                        gpSDCardSettings->enable &&
+                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE;
+                gSDCardData.errorRemountPending = false;
+                if (continueSession) {
+                    if (gSDCardData.currentFileBytes > 0) {
+                        gSDCardData.fileCounter++;
+                    }
+                    gSDCardData.currentFileBytes = 0;
+                    gSDCardData.resumingAfterError = true;
+                    LOG_E("[SD] write failed - session continues in part %u, earlier data kept",
+                          (unsigned)gSDCardData.fileCounter);
+                    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_INIT;
+                    break;
+                }
                 // Reset file splitting state for next session
                 /* #689: curBucket/bucketPath are left alone here, and that is
                  * harmless rather than deliberate -- resetting fileCounter is
@@ -5561,16 +5783,38 @@ void sd_card_manager_ProcessState() {
                  * earlier revision of this fix shipped the race. There is also no
                  * bucket-advance available at this point to sidestep it.
                  *
-                 * So the current behaviour is: if no candidate is verified ABSENT
-                 * within the bound -- now 65 candidates rather than 17, see the
-                 * UNIQUE_TARGET_MAX definition -- or the card cannot answer, open
-                 * the last EXAMINED candidate and say so in the log. That is a knowing
-                 * trade of a possible user file against reopening a concurrency
-                 * defect, and it is the OPERATOR's call rather than this comment's
-                 * -- which is why the reason is stated plainly instead of being
-                 * dressed up as harmless. An adversarial audit asks for the
-                 * refusal (both legs, `high`/data_loss); that request is live and
-                 * unresolved, not dismissed. */
+                 * So the current behaviour is ASYMMETRIC, deliberately, and the
+                 * two halves are decided differently:
+                 *
+                 * - EXHAUSTION -- every candidate within the bound was EXAMINED and
+                 *   found occupied: open the last examined candidate and say so in
+                 *   the log. The bound is SD_CARD_MANAGER_UNIQUE_TARGET_MAX, which
+                 *   is now the bucket ceiling rather than the old fixed 17; the
+                 *   value is deliberately NOT restated here, because a number
+                 *   written beside the macro that defines it goes stale the moment
+                 *   the macro changes and nothing fails.
+                 *   That is a knowing trade of a possible user file against
+                 *   reopening a concurrency defect. Refusing instead would wedge
+                 *   SD:BENCHmark on any card holding a full bucket of old benchmark
+                 *   files until someone cleared it by hand.
+                 * - THE CARD CANNOT ANSWER -- a stat fault, so the candidate is
+                 *   UNKNOWN: REFUSE. See the statFault arm further down, which sets
+                 *   SD_REFUSE_BUCKET_UNREADABLE and logs "#958 '<leaf>' unverifiable
+                 *   - refusing, retry or clear card". Refuse what you cannot verify;
+                 *   proceed on what you can.
+                 *
+                 * DECIDED (operator, 2026-11-05) for the UNVERIFIABLE half only: the
+                 * refusal STAYS, and the proposal to make it log-and-proceed is
+                 * withdrawn. The decision was taken with the retraction above in
+                 * view -- the bytes at risk may be a USER RECORDING, and in the
+                 * unverifiable case we cannot know which, because the refusal fires
+                 * precisely when the card could not tell us.
+                 *
+                 * The adversarial audit asked for the refusal in BOTH legs
+                 * (`high`/data_loss). It is granted for the unverifiable half and
+                 * NOT for exhaustion, which keeps the trade described above. The
+                 * exhaustion half was not put to the operator and is not re-opened
+                 * by this note; do not read the decision as wider than it is. */
                 if (bucketOk && uniqueTargetAtOpen) {
                     /* WALK THE CANDIDATES. A codex audit found TWO defects here
                      * -- in BOTH legs independently, the blind one running with
@@ -5931,6 +6175,26 @@ void sd_card_manager_ProcessState() {
                  * is gone -- the header is written straight into the file
                  * below, so there is no ordering to arrange through the
                  * buffer and nothing to reset. */
+                /* #1031: resuming after a write failure. What is still pending
+                 * in the write buffer is the write that failed, and the ring
+                 * holds what the encoder accepted during the remount; both are
+                 * dropped below. Count them, so the gap the failure leaves in
+                 * the recording is visible in SdDroppedBytes. The pending
+                 * write may have partly landed before it failed, so this is
+                 * an upper bound. */
+                const bool resumedAfterError = gSDCardData.resumingAfterError;
+                if (resumedAfterError) {
+                    gSDCardData.resumingAfterError = false;
+                    size_t stranded;
+                    SD_TakeMutexDebug(gSDCardData.wMutex, "resume_count_stranded");
+                    stranded = (gSDCardData.sdCardWritePending ?
+                                gSDCardData.writeBufferLength : 0u) +
+                               CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf);
+                    xSemaphoreGive(gSDCardData.wMutex);
+                    if (stranded > 0u) {
+                        Streaming_ReportSdDiscard(stranded);
+                    }
+                }
                 if (!gSdRotating) {
                     /* #757: reset the buffer's BOOKKEEPING, not its bytes.
                      *
@@ -6073,7 +6337,16 @@ void sd_card_manager_ProcessState() {
                  * gSdRotating excludes the session's first file, and
                  * gWriteSessionIsStreamingLog excludes a NON-streaming write
                  * session entirely, rotations included (see its definition). */
-                bool openNeedsStreamHeader = gSdRotating
+                /* #1031: a file opened to continue a session after a write
+                 * failure needs the header too -- the encoder sent it once, at
+                 * session start, so without this the part cannot be decoded on
+                 * its own. That includes a resumed FIRST file, whose inline
+                 * header went out in the very write that failed (#1224 audit
+                 * r3). The cache is current: a resume only follows an issued
+                 * write (sessionWriteIssued), and data exists only once the
+                 * encoder has run and rebuilt it -- so the previous session's
+                 * header cannot land here (#1224 audit r2). */
+                bool openNeedsStreamHeader = (gSdRotating || resumedAfterError)
                                           && gWriteSessionIsStreamingLog;
                 /* #1124 r11: and snapshot the latch ON ITS OWN, for the #924
                  * manifest gate further down.
@@ -6217,8 +6490,8 @@ void sd_card_manager_ProcessState() {
                      *     because SCPI_StartStreaming waits for it, so the
                      *     SD-only header block never fired for file 1. Under
                      *     CSV/JSON the encoder's inline header lands there
-                     *     instead; under protobuf file 1 carries no
-                     *     sd_metadata, a pre-existing #196 gap left untouched.
+                     *     instead; under protobuf the streaming task writes
+                     *     file 1's sd_metadata ahead of its first data (#1177).
                      *   - and a NON-STREAMING write session is excluded by
                      *     the second half of the predicate, because this state
                      *     also serves SYST:STOR:SD:BENCHmark. An unconditional
@@ -6387,6 +6660,13 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_COMPUTE_CRC;
                 } else {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_READ_FROM_FILE;
+                    /* fw#1265: a tagged GET frames the size measured here. */
+                    if (gpSDCardSettings->opGetTagValid) {
+                        gSdGetDeclared =
+                                (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID)
+                                ? (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle)
+                                : -1;
+                    }
                 }
 
                 if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
@@ -6532,8 +6812,15 @@ void sd_card_manager_ProcessState() {
                         sd_card_manager_LatchAsyncError(
                                 SdAsyncErrorForFsError(openFsError),
                                 replyTarget, replyGeneration);
-                        sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
-                                (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
+                        if (gpSDCardSettings->opGetTagValid) {
+                            /* fw#1265: a tagged GET answers `#SDGET <tag>`,
+                             * an empty block and `FAILED open`, from the one
+                             * end-line function. */
+                            sd_get_end_before_data(SD_GET_END_OPEN);
+                        } else {
+                            sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
+                                    (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
+                        }
                     }
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
@@ -7147,6 +7434,14 @@ void sd_card_manager_ProcessState() {
             size_t maxRead = gSdSharedBufferSize;
             if (maxRead > SD_READ_MAX_CHUNK_SIZE) maxRead = SD_READ_MAX_CHUNK_SIZE;
             maxRead = (maxRead / SD_READ_ALIGNMENT_SIZE) * SD_READ_ALIGNMENT_SIZE;
+
+            /* fw#1265: a TAGGED GET runs its own transfer (sd_get_frame.h) and
+             * the same teardown, and never reaches the untagged code below. */
+            if (gpSDCardSettings->opGetTagValid) {
+                sd_get_read_tagged(currentTask, originalPriority, maxRead);
+                break;
+            }
+
             if (maxRead == 0U) {
                 /* #703: terminal, host-safe bail. This path previously skipped
                  * the mode=NONE reset (SD subsystem latched busy — every later
@@ -7405,15 +7700,34 @@ void sd_card_manager_ProcessState() {
         {
             LOG_D("[SD] Formatting SD card at '%s'\r\n", SD_CARD_MANAGER_DISK_MOUNT_NAME);
 
+            // Work buffer for the format (512 bytes required: one sector).
+            static uint8_t formatWorkBuffer[512];
+
+            /* #1359: the format re-partitions the WHOLE card, sized from the
+             * CSD capacity. Refuse before touching the card if that capacity
+             * is unavailable -- re-partitioning from a missing or zero size
+             * is exactly what must not happen. */
+            uint64_t cardBytes = 0;
+            if (!sd_card_manager_GetCardCapacityBytes(&cardBytes)) {
+                LOG_E("[SD] Format refused: card capacity (CSD) unavailable; card not touched");
+                gSDCardData.lastOperationSuccess = false;
+                gFormatStatus = -1;  // Failed
+                gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
+                xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                break;
+            }
+
             // Estimate total sector writes for progress tracking
             // f_mkfs writes: VBR + FSINFO (4 sectors) + 1 FAT table + root dir cluster
             // FatFS defaults to n_fat=1 when SYS_FS_FORMAT_PARAM.n_fat is 0
             // Cluster size auto-selected by f_mkfs: sz_vol/0x20000 indexes cst32 table
             {
-                uint32_t totalSec = 0, freeSec = 0;
-                if (SYS_FS_DriveSectorGet(SD_CARD_MANAGER_DISK_MOUNT_NAME,
-                                           &totalSec, &freeSec) == SYS_FS_RES_SUCCESS
-                    && totalSec > 0) {
+                /* #1359: size it from the card, which is what the new
+                 * partition spans -- not the old volume (SYS_FS_DriveSectorGet),
+                 * which may be a fraction of it. */
+                uint32_t totalSec = (uint32_t)(cardBytes / SD_SECTOR_SIZE_BYTES);
+                if (totalSec > 0) {
                     // Replicate f_mkfs auto-selection: n = sz_vol / 0x20000
                     // cst32[] = {1, 2, 4, 8, 16, 32, 0}, pau starts at 1 and doubles
                     uint32_t n = totalSec / 0x20000;
@@ -7438,17 +7752,46 @@ void sd_card_manager_ProcessState() {
             gDiskFormatTracking = true;
             gFormatStatus = 1;  // In progress
 
+            /* #1359: format the WHOLE card as one new partition. The media
+             * manager binds the volume to the FIRST USED MBR entry
+             * (sys_fs_media_manager.c PopulateVolume: pt = partitionNum + 1),
+             * and f_mkfs with pt != 0 formats INSIDE that entry at its
+             * existing size (ff.c f_mkfs, the `ipart != 0` branch), so a card
+             * that arrived with a small partition stayed small. With pt = 0,
+             * f_mkfs sizes the volume from GET_SECTOR_COUNT -- diskio's media
+             * geometry, i.e. the CSD capacity checked above -- and, only after
+             * the filesystem is written, replaces the MBR with one entry
+             * spanning the card (create_partition, the `else` branch at its
+             * end). A failure before that point leaves the old table intact,
+             * so the old binding is restored on failure. On success the card
+             * has exactly one entry, in slot 1, which is what PopulateVolume
+             * would bind on the next attach. FF_VOLUMES is 1 and the format
+             * path maps the mount to logical drive 0 (FATFS_mkfs). */
+            const BYTE savedPt = VolToPart[0].pt;
+            VolToPart[0].pt = 0u;
             // Format the drive using FAT filesystem
             // Use SYS_FS_FORMAT_ANY to auto-select FAT16/FAT32 based on card size
             SYS_FS_FORMAT_PARAM opt = {
                 .fmt = SYS_FS_FORMAT_ANY,
+                /* #1359: on cards of 1 GiB and up, align the data area to
+                 * 4 MiB (8192 sectors), an SD allocation-unit boundary; f_mkfs
+                 * aligns the ABSOLUTE data-area LBA (ff.c: `b_data` rounded to
+                 * sz_blk), so it holds although the partition starts at sector
+                 * 63. Smaller cards keep alignment 1, the previous behaviour:
+                 * there a 4 MiB alignment costs a large share of the card and
+                 * can push f_mkfs to FAT12, which MOUNT_DISK refuses. Without
+                 * a value sz_blk is 1 anyway: diskio.c does not answer
+                 * GET_BLOCK_SIZE. */
+                .align = (cardBytes >= SD_FORMAT_ALIGN_MIN_BYTES) ? 8192u : 1u,
                 .au_size = 0  // Auto-select allocation unit size
             };
+            const bool formatted =
+                (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt,
+                                    formatWorkBuffer, sizeof(formatWorkBuffer))
+                 == SYS_FS_RES_SUCCESS);
+            VolToPart[0].pt = formatted ? 1u : savedPt;
 
-            // Work buffer for format operation (512 bytes required)
-            static uint8_t formatWorkBuffer[512];
-
-            if (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt, formatWorkBuffer, sizeof(formatWorkBuffer)) == SYS_FS_RES_SUCCESS) {
+            if (formatted) {
                 LOG_D("[SD] Format completed successfully\r\n");
                 /* #689: a format destroys every bucket directory, so the
                  * bucketing state must go back to 0 rather than describe
@@ -7469,8 +7812,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.lastOperationSuccess = true;
                 gFormatStatus = 2;  // Success
             } else {
-                SYS_FS_ERROR err = SYS_FS_Error();
-                LOG_E("[SD] Format failed, error=%d\r\n", err);
+                LOG_E("[SD] Format failed, error=%d\r\n", SYS_FS_Error());
                 gSDCardData.lastOperationSuccess = false;
                 gFormatStatus = -1;  // Failed
             }
@@ -7645,9 +7987,15 @@ void sd_card_manager_ProcessState() {
             }
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+            /* #1031: a deliberate teardown ends the session; never continue it. */
+            gSDCardData.errorRemountPending = false;
+            gSDCardData.resumingAfterError = false;
+            gSDCardData.sessionWriteIssued = false;
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_ERROR:
+            gSDCardData.errorRemountPending =
+                    (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE);
             gSDCardData.lastOperationSuccess = false;
             xSemaphoreGive(gSDCardData.opCompleteSemaphore);
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
@@ -7666,6 +8014,44 @@ void sd_card_manager_SetWriteBuffer(uint8_t* buf, uint32_t size) {
     gSDCardData.writeBufferSize = size;
     gSDCardData.writeBufferLength = 0;
     gSDCardData.sdCardWriteBufferOffset = 0;
+    xSemaphoreGive(gSDCardData.wMutex);
+}
+
+/* #1279 r4: SD side of the coherent-DMA swap; same contract as the USB one
+ * (UsbCdc_DmaSwapAcquire): scheduler suspended, never blocks.
+ *
+ * The SD write DMA reads writeBuffer inside SYS_FS_FileWrite, which is
+ * synchronous in the SD task (disk_write spins to completion), and that
+ * happens in WRITE_TO_FILE / UNMOUNT_DISK. So the region is idle when the
+ * state machine is IDLE/INIT and no WRITE is armed (mode != WRITE; only the
+ * write path touches writeBuffer, and a stale READ/LIST/DELETE mode must not
+ * refuse a restore) -- a write is armed by a handler setting mode WRITE, and
+ * handlers run on tasks, none of which runs suspended. The wMutex try-take proves no task is mid-copy into
+ * writeBuffer (CircularBufferToSDWrite runs under it). */
+bool sd_card_manager_DmaSwapAcquire(void) {
+    if (xSemaphoreTake(gSDCardData.wMutex, 0) != pdTRUE) {
+        return false;
+    }
+    bool idle = (gSDCardData.currentProcessState == SD_CARD_MANAGER_PROCESS_STATE_IDLE ||
+                 gSDCardData.currentProcessState == SD_CARD_MANAGER_PROCESS_STATE_INIT) &&
+                gpSDCardSettings != NULL &&
+                gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE;
+    if (!idle) {
+        xSemaphoreGive(gSDCardData.wMutex);
+        return false;
+    }
+    return true;                       /* wMutex stays held until Commit/Release */
+}
+
+void sd_card_manager_DmaSwapCommitAndRelease(uint8_t* buf, uint32_t size) {
+    gSDCardData.writeBuffer = buf;
+    gSDCardData.writeBufferSize = size;
+    gSDCardData.writeBufferLength = 0;
+    gSDCardData.sdCardWriteBufferOffset = 0;
+    xSemaphoreGive(gSDCardData.wMutex);
+}
+
+void sd_card_manager_DmaSwapRelease(void) {
     xSemaphoreGive(gSDCardData.wMutex);
 }
 
@@ -7851,15 +8237,13 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
      * disabled is far longer than this section needs to be held, and nothing
      * about the derivation needs the lock: it reads only fields the caller
      * owns and writes only this stack buffer. */
-    char armManifest[SD_SESSION_MANIFEST_PATH_MAX];
-    bool armManifestOk = false;
     if (pSettings != NULL) {
-        armManifestOk = sd_ManifestPathFor(armManifest, sizeof(armManifest),
-                                           pSettings->directory,
-                                           pSettings->file);
-    }
+        char armManifest[SD_SESSION_MANIFEST_PATH_MAX];
+        bool armManifestOk = sd_ManifestPathFor(armManifest,
+                                                sizeof(armManifest),
+                                                pSettings->directory,
+                                                pSettings->file);
 
-    if (pSettings != NULL) {
         taskENTER_CRITICAL();
         if (arm == SD_WRITE_ARM_STREAMING) {
             gWriteSessionIsStreamingLog = true;
@@ -8332,6 +8716,14 @@ void sd_card_manager_SetFailNextWrite(bool arm) {
     gFailNextWrite = arm;
 }
 
+void sd_card_manager_SetFailNextSessionWrite(bool arm) {
+    gFailNextSessionWrite = arm;
+}
+
+bool sd_card_manager_FailNextSessionWriteArmed(void) {
+    return gFailNextSessionWrite;
+}
+
 bool sd_card_manager_FailNextWriteArmed(void) {
     /* #981: true only while an arm is outstanding. It self-clears the moment a
      * teardown-drain write consumes it (the only writes that may -- see the
@@ -8345,6 +8737,25 @@ void sd_card_manager_InvalidateCrcResult(void) {
     taskENTER_CRITICAL();
     gSDCardData.crcResultValid = false;
     taskEXIT_CRITICAL();
+}
+
+bool sd_card_manager_GetCardCapacityBytes(uint64_t *capacityBytes) {
+    /* #1359: the media manager's cached geometry pointer for the SD card
+     * (media index 0; SYS_FS_MEDIA_NUMBER is 1). It is NULL while the card is
+     * detached. The driver fills every table entry with numBlocks =
+     * discCapacity (CSD-derived, 512-byte blocks) at card init, and zeroes
+     * discCapacity when init fails, so 0 here means "no usable CSD". The
+     * table is written only at attach, so two plain 32-bit reads suffice. */
+    uint64_t bytes = 0;
+    const SYS_FS_MEDIA_GEOMETRY *geo = SYS_FS_MEDIA_MANAGER_GetMediaGeometry(0);
+    if (geo != NULL && geo->geometryTable != NULL) {
+        bytes = (uint64_t)geo->geometryTable[0].numBlocks *
+                (uint64_t)geo->geometryTable[0].blockSize;
+    }
+    if (capacityBytes != NULL) {
+        *capacityBytes = bytes;
+    }
+    return bytes != 0u;
 }
 
 bool sd_card_manager_GetCrcResult(uint32_t *crc32, uint64_t *length) {
@@ -8518,6 +8929,12 @@ bool sd_card_manager_IsBufferAccepting(void) {
  * see. The floor fix keeps this true; this is the host-visible fail-loud guard. */
 bool sd_card_manager_ReadBufferReady(void) {
     return gSdSharedBufferSize >= SD_READ_ALIGNMENT_SIZE;
+}
+
+/* #1279: a 32-bit aligned scalar, so a plain load is atomic on PIC32MZ; its
+ * only writers are sd_card_manager_SetWriteBuffer (under wMutex) and init. */
+uint32_t sd_card_manager_GetWriteBufferSize(void) {
+    return gSDCardData.writeBufferSize;
 }
 
 /* #703: is an async SD op in flight that touches a STREAMING-POOL buffer the

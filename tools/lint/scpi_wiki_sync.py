@@ -113,6 +113,11 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Translation phase 2 (backslash-newline splicing) is done once, in cdef, for
+# every lint that reads C text (#1066).
+from cdef import line_comment_end, literal_end, splice  # noqa: E402
+
 NOT_IMPLEMENTED_MARK = "not implemented"
 
 # The #324 legacy camelCase aliases (CLAUDE.md "Stream-control namespace
@@ -163,8 +168,7 @@ _CODE_OR_COMMENT = re.compile(
     r"|//(?:\\\n|[^\n])*",     # line comment (incl. spliced continuations) -- dropped
     re.S)
 
-
-def strip_c_comments(text):
+def strip_c_comments(text, spliced=False):
     """Remove C comments, leaving string and character literals intact.
 
     Single-pass rather than "strip block comments, then line comments". The
@@ -200,9 +204,40 @@ def strip_c_comments(text):
     (#976 audit round 6 -- the same defect this docstring already names
     for `hash_function.py`'s separate stripper, reached here through this
     file's own, independent one).
+
+    `spliced=True` is for text that already went through `splice()`: it drops
+    the continuation branch so phase 2 is not applied a second time (a line
+    comment ending in two backslashes + newline + a blank line ends at the
+    blank line, as GCC reads it). The default stays for raw callers.
     """
-    return _CODE_OR_COMMENT.sub(
-        lambda m: m.group(0) if m.group(0)[0] in "\"'" else " ", text)
+    if not spliced:
+        return _CODE_OR_COMMENT.sub(
+            lambda m: m.group(0) if m.group(0)[0] in "\"'" else " ", text)
+    # Already-spliced text: walk it with cdef's audited boundary finders, as
+    # `cdef.mask()` does, rather than a second hand-written lexer. A regex
+    # literal alternative runs an unterminated literal (`#define U "x` plus
+    # two backslashes, in an `#if 0` block) on past the newline;
+    # `literal_end` ends it there, as the compiler does. Literals are copied
+    # VERBATIM (the patterns live in them).
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in ('"', "'"):
+            end = literal_end(text, i, already_spliced=True)
+            out.append(text[i:end])
+            i = end
+        elif c == "/" and text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            out.append(" ")
+        elif c == "/" and text.startswith("//", i):
+            i = line_comment_end(text, i, already_spliced=True)
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 # `.pattern = "A" "B", .callback = X` is legal C -- adjacent string literals
@@ -249,7 +284,13 @@ def registered_patterns(scpi_c):
                  f".github/workflows/scpi-wiki-sync.yml.")
     with open(scpi_c, encoding="utf-8", errors="replace") as fh:
         raw = fh.read()
-    live_src = strip_c_comments(raw)
+    # Phase 2 BEFORE comment recognition, as the compiler does (#1066): a
+    # splice can CREATE a comment marker (`/` + backslash-newline + `/` is
+    # `//`) or END a block comment early (`*` + backslash-newline + `/`),
+    # shapes `_CODE_OR_COMMENT` cannot see on raw text. A `.pattern` entry
+    # deleted that way used to stay in `live`.
+    raw, _omap = splice(raw)
+    live_src = strip_c_comments(raw, spliced=True)
     every = {_joined(g) for g, _ in _REGISTRATION.findall(raw)}
     live_list = [_joined(g) for g, _ in _REGISTRATION.findall(live_src)]
     live = set(live_list)
@@ -560,6 +601,134 @@ def wiki_rows(wiki_dir):
             if first:
                 rows.append((first, line))
     return rows
+
+
+# #1353: the commands the mid-stream gate lets through are documented in ONE
+# wiki table whose header's first cell is this text, second cell the tag:
+#   | Allowed while streaming | Tag | Notes |
+#   | SYSTem:STReam:STOP      | STREAM_OK | ... |
+# One table rather than a column on all ~30 command tables: a client asking
+# "what may I send during a stream?" reads one list, and the comparison below
+# is exact in both directions either way. Its header is not "SCPI Command", so
+# wiki_rows() does not read it and it cannot vouch for a command's own row.
+STREAM_TABLE_HEADER = "allowed while streaming"
+STREAM_TAGS = ("STREAM_OK", "SESSION")
+_TAG_AFTER = re.compile(r"\s*,\s*\.tag\s*=\s*((?:SCPI_TAG_[A-Z_]+\s*\|?\s*)+)")
+
+
+def registered_stream_tags(scpi_c):
+    """{pattern: tag} for every live row carrying a .tag, tag without the
+    SCPI_TAG_ prefix. A row with more than one tag maps to "+"-joined names,
+    which matches no wiki tag and so is reported rather than guessed."""
+    with open(scpi_c, encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+    raw, _omap = splice(raw)
+    live_src = strip_c_comments(raw, spliced=True)
+    out = {}
+    for m in _REGISTRATION.finditer(live_src):
+        t = _TAG_AFTER.match(live_src, m.end())
+        if t is None:
+            continue
+        names = sorted(n[len("SCPI_TAG_"):]
+                       for n in re.findall(r"SCPI_TAG_[A-Z_]+", t.group(1)))
+        out[_joined(m.group(1))] = "+".join(names)
+    return out
+
+
+def wiki_stream_rows(wiki_dir):
+    """[(command, tag, line)] from every "Allowed while streaming" table."""
+    rows = []
+    for path in sorted(glob.glob(os.path.join(wiki_dir, "*.md"))):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            body = fh.read()
+        inside = False
+        for line in body.split("\n"):
+            if not line.lstrip().startswith("|"):
+                inside = False
+                continue
+            cells = split_row(line)
+            if cells and cells[0].lower() == STREAM_TABLE_HEADER:
+                inside = True
+                continue
+            if not inside or not cells or set(cells[0]) <= set("-: "):
+                continue
+            cmd = clean_cell(cells[0])
+            tag = (cells[1].replace("`", "").strip().upper()
+                   if len(cells) > 1 else "")
+            if cmd:
+                rows.append((cmd, tag, line))
+    return rows
+
+
+def stream_table_drift(tags, wiki_rows_):
+    """(missing, wrong_tag, ghosts) between the table's tags and the wiki.
+
+    missing   -- tagged in firmware, no wiki row names it;
+    wrong_tag -- (pattern, firmware tag, wiki tag) where they disagree;
+    ghosts    -- wiki rows naming no tagged pattern (a command the gate
+                 REFUSES mid-stream, documented as allowed)."""
+    missing, wrong = [], []
+    for pat in sorted(tags):
+        hits = [(c, t) for c, t, _ in wiki_rows_ if is_form_of(c, pat)]
+        if not hits:
+            missing.append(pat)
+        else:
+            for _c, t in hits:
+                if t != tags[pat]:
+                    wrong.append((pat, tags[pat], t))
+    ghosts = sorted({c for c, _t, _l in wiki_rows_
+                     if not any(is_form_of(c, p) for p in tags)})
+    return missing, wrong, ghosts
+
+
+def _self_test_stream_table():
+    """The #1353 table comparison, both directions, on synthetic inputs."""
+    import tempfile
+    cases = failures = 0
+    tbl = ("{\n"
+           '    {.pattern = "SYSTem:STReam:STOP", .callback = Stop, '
+           ".tag = SCPI_TAG_STREAM_OK,},\n"
+           '    {.pattern = "SYSTem:STReam:START", .callback = Start, '
+           ".tag = SCPI_TAG_SESSION,},\n"
+           '    /* {.pattern = "SYSTem:DEAD?", .callback = D, '
+           ".tag = SCPI_TAG_STREAM_OK,}, */\n"
+           '    {.pattern = "SYSTem:REboot", .callback = Reboot,},\n'
+           "    {.pattern = NULL, .callback = NULL,},\n}\n")
+    good_wiki = ("| Allowed while streaming | Tag | Notes |\n"
+                 "|---|---|---|\n"
+                 "| `SYST:STR:STOP` | `STREAM_OK` | stop |\n"
+                 "| SYSTem:STReam:START | SESSION | restart |\n")
+    def run(wiki):
+        with tempfile.TemporaryDirectory() as td:
+            sc = os.path.join(td, "t.c")
+            with open(sc, "w") as fh:
+                fh.write(tbl)
+            os.mkdir(os.path.join(td, "w"))
+            with open(os.path.join(td, "w", "p.md"), "w") as fh:
+                fh.write(wiki)
+            return stream_table_drift(registered_stream_tags(sc),
+                                      wiki_stream_rows(os.path.join(td, "w")))
+    for why, wiki, want in (
+            ("agreeing table (short form accepted, comment ignored)",
+             good_wiki, ([], [], [])),
+            ("a tagged command with no row is missing",
+             good_wiki.replace("| SYSTem:STReam:START | SESSION | restart |\n",
+                               ""), (["SYSTem:STReam:START"], [], [])),
+            ("a wrong tag is reported",
+             good_wiki.replace("| SESSION |", "| STREAM_OK |"),
+             ([], [("SYSTem:STReam:START", "SESSION", "STREAM_OK")], [])),
+            ("a refused command documented as allowed is a ghost",
+             good_wiki + "| SYSTem:REboot | STREAM_OK | no |\n",
+             ([], [], ["SYSTem:REboot"])),
+            ("no table at all: every tagged command is missing",
+             "| SCPI Command | Description |\n|---|---|\n",
+             (["SYSTem:STReam:START", "SYSTem:STReam:STOP"], [], []))):
+        cases += 1
+        got = run(wiki)
+        if got != want:
+            failures += 1
+            print(f"  FAIL stream table: {why}: got {got!r} want {want!r}")
+    return cases, failures
 
 
 def load_allowlist(path):
@@ -1324,6 +1493,8 @@ def self_test():
     failures += wiki_failures
     stdout_cases, stdout_failures = _self_test_diagnostics_stdout()
     failures += stdout_failures
+    stream_cases, stream_failures = _self_test_stream_table()
+    failures += stream_failures
     if failures:
         print(f"\n::error::{failures} self-test(s) failed")
         return 1
@@ -1334,7 +1505,8 @@ def self_test():
           f"{domain_cases}/{domain_cases} domain-guard cases + "
           f"{entry_cases}/{entry_cases} style-only entry cases + "
           f"{wiki_cases}/{wiki_cases} wiki-entry cases + "
-          f"{stdout_cases}/{stdout_cases} diagnostics-stdout cases pass")
+          f"{stdout_cases}/{stdout_cases} diagnostics-stdout cases + "
+          f"{stream_cases}/{stream_cases} stream-table cases pass")
     return 0
 
 
@@ -1347,7 +1519,7 @@ def _self_test_end_to_end():
     pinned here rather than trusted to stay fixed.
     """
     import tempfile
-    cases, failures = 4, 0
+    cases, failures = 11, 0
     src = ('const scpi_command_t scpi_commands[] = {\n'
            '    {.pattern = "SYSTem:WIFI:" "DEBUG?", .callback = SCPI_A,},\n'
            '    {.pattern = "SYSTem:POWer:OTG", .callback = SCPI_B,},\n'
@@ -1429,6 +1601,92 @@ def _self_test_end_to_end():
                   "`//` comment by a trailing backslash was not correctly "
                   "classified as dead -- the compiler never builds it")
             failures += 1
+
+        # (5) #1066: a splice that CREATES (or ENDS) a comment marker. `/` +
+        # backslash-newline + `/` is `//` to the compiler, so the
+        # registration after it is dead; likewise a splice-made `/*`. A
+        # splice-made `*/` closes a block comment early, so the registration
+        # after it is LIVE, which a raw reader hid. A live neighbour keeps
+        # each case non-vacuous.
+        bs = "\\"
+        for label, body, dead in (
+                ("`//`", "    /" + bs + "\n/ {.pattern = \"SYSTem:SPLICE:OPEN\","
+                 " .callback = SCPI_C,},\n", True),
+                ("`/*`", "    /" + bs + "\n* {.pattern = \"SYSTem:SPLICE:OPEN\","
+                 " .callback = SCPI_C,}, */\n", True),
+                ("`*/`", "    /* x *" + bs + "\n/ {.pattern = \"SYSTem:SPLICE:OPEN\","
+                 " .callback = SCPI_C,},\n    /* y */\n", False)):
+            src3 = ("const scpi_command_t scpi_commands[] = {\n" + body +
+                    "    {.pattern = \"SYSTem:LIVE:ONE\", .callback = SCPI_C,},\n"
+                    "    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n};\n")
+            c3 = os.path.join(d, "spliced_open.c")
+            with open(c3, "w", encoding="utf-8") as fh:
+                fh.write(src3)
+            live3, commented3, _ll3 = registered_patterns(c3)
+            if dead:
+                ok = ("SYSTem:SPLICE:OPEN" not in live3
+                      and "SYSTem:SPLICE:OPEN" in commented3
+                      and "SYSTem:LIVE:ONE" in live3)
+            else:
+                ok = ("SYSTem:SPLICE:OPEN" in live3
+                      and "SYSTem:LIVE:ONE" in live3)
+            if not ok:
+                print("  FAIL end-to-end: a splice-made " + label + " marker "
+                      "was misread -- the compiler reads the joined text")
+                failures += 1
+
+        # (6)/(7) Phase 2 must run ONCE. `// note ` + two backslashes +
+        # newline + a blank line: the splice consumes the second backslash and
+        # the newline, the first survives as plain text, and the comment ends
+        # at the blank line -- so the registration after it is LIVE. A
+        # scanner that re-applies the continuation swallowed it.
+        for label, pats in (("registration", ("SYSTem:HIDDEN",)),
+                            ("duplicate", ("SYSTem:HIDDEN", "SYSTem:HIDDEN"))):
+            body = "".join('    {.pattern = "' + q + '", .callback = SCPI_C,},\n'
+                           for q in pats)
+            src4 = ("const scpi_command_t scpi_commands[] = {\n"
+                    "    // note " + bs + bs + "\n\n" + body +
+                    "    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n};\n")
+            c4 = os.path.join(d, "double_splice.c")
+            with open(c4, "w", encoding="utf-8") as fh:
+                fh.write(src4)
+            live4, _c4, ll4 = registered_patterns(c4)
+            if label == "registration":
+                ok = "SYSTem:HIDDEN" in live4
+            else:
+                ok = (ll4.count("SYSTem:HIDDEN") == 2
+                      and bool(duplicate_pattern_violations(ll4)))
+            if not ok:
+                print("  FAIL end-to-end: a hidden " + label + " after a "
+                      "double-backslash line comment + blank line was "
+                      "swallowed -- phase 2 ran twice")
+                failures += 1
+
+        # (8)/(9) An unterminated literal inside `#if 0` ends at its newline
+        # (as the compiler reads it), it does not run on to the next quote.
+        # `#define UNUSED "x` + two backslashes ends the line, then a lone
+        # quote line: a scanner that lets the literal swallow newlines pairs
+        # the quotes across the `#endif` and reads the commented GHOST
+        # registration as live.
+        for q in ('"', "'"):
+            src5 = ("const scpi_command_t scpi_commands[] = {\n"
+                    "#if 0\n"
+                    "#define UNUSED " + q + "x" + bs + bs + "\n" + q + "\n"
+                    "#endif\n"
+                    "    // {.pattern = \"SYSTem:GHOST\", .callback = SCPI_A,},\n"
+                    "    {.pattern = \"SYSTem:LIVE\", .callback = SCPI_A,},\n"
+                    "    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n};\n"
+                    "#define LATER " + q + "y" + q + "\n")
+            c5 = os.path.join(d, "open_literal.c")
+            with open(c5, "w", encoding="utf-8") as fh:
+                fh.write(src5)
+            live5, commented5, _l5 = registered_patterns(c5)
+            if not ("SYSTem:GHOST" in commented5 and "SYSTem:GHOST" not in live5
+                    and "SYSTem:LIVE" in live5):
+                print("  FAIL end-to-end: an unterminated " + q + " literal "
+                      "in `#if 0` ran past its newline and flipped a "
+                      "commented registration to live")
+                failures += 1
     return cases, failures
 
 
@@ -1598,8 +1856,32 @@ def main():
     print(f"wiki command rows        : {len(rows)}")
     print(f"house-style allowlist    : {len(STYLE_ALLOWLIST)} pattern(s)")
 
+    # #1353: the "Allowed while streaming" table against the table's tags.
+    s_missing, s_wrong, s_ghosts = stream_table_drift(
+        registered_stream_tags(args.scpi), wiki_stream_rows(args.wiki))
+    print(f"allowed while streaming  : {len(registered_stream_tags(args.scpi))} "
+          f"tagged, {len(wiki_stream_rows(args.wiki))} wiki row(s)")
+    stream_fatal = bool(s_missing or s_wrong
+                        or (s_ghosts and not args.ghosts_warn_only))
+    if s_missing or s_wrong:
+        print(f"\n::error::the wiki's 'Allowed while streaming' table "
+              f"disagrees with the command table's tags (#1353):")
+        for pat in s_missing:
+            print(f"    {pat}: allowed mid-stream, no row in the table")
+        for pat, fw, wk in s_wrong:
+            print(f"    {pat}: tagged {fw}, the wiki says {wk or '(blank)'}")
+    if s_ghosts:
+        # Same ordering trap as `ghosts` below: the wiki is pushed before the
+        # PR that tags a command merges.
+        level = "warning" if args.ghosts_warn_only else "error"
+        print(f"\n::{level}::{len(s_ghosts)} command(s) the wiki lists as "
+              f"allowed while streaming are REFUSED mid-stream (-221):")
+        for cmd in s_ghosts:
+            print(f"    {cmd}")
+
     fatal_ghosts = ghosts and not args.ghosts_warn_only
-    if not undocumented and not ghosts and not style_violated:
+    if not undocumented and not ghosts and not style_violated \
+            and not s_missing and not s_wrong and not s_ghosts:
         print("\nOK: the wiki and the command table agree, and the #907 "
               "house-style gate is clean.")
         return 0
@@ -1631,7 +1913,8 @@ def main():
         print("  with the reason. If the command was RENAMED, update the row to")
         print("  the new name instead of leaving the old one behind.")
 
-    return 1 if (undocumented or fatal_ghosts or style_violated) else 0
+    return 1 if (undocumented or fatal_ghosts or style_violated
+                 or stream_fatal) else 0
 
 
 if __name__ == "__main__":

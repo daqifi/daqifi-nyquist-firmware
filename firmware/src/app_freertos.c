@@ -25,6 +25,7 @@
 #include "services/UsbCdc/UsbCdc.h"
 #include "services/wifi_services/wifi_tcp_server.h"
 #include "services/wifi_services/iperf2/iperf2.h"
+#include "HAL/NVM/nvm.h"   /* #1153: nvm_MutexInit() */
 
 /*
  * SPI Coordination Framework for Future Extensibility
@@ -73,17 +74,20 @@
 #if (DRV_SDSPI_SPEED_HZ_IDX0 != SPI0_STANDARDIZED_FREQUENCY_HZ)
 #error "SPI frequency mismatch detected! When coordination disabled, standardize frequencies or enable coordination (SPI0_COORDINATION_ENABLED=1)."
 #endif
+// #1278: the WINC client's rate (wdrvWincSpiInitData.baudRateInHz). Before
+// #1278 it had none, so this guard described a WiFi rate nothing applied.
+#if (DRV_WINC_SPI_SPEED_HZ_IDX0 != SPI0_STANDARDIZED_FREQUENCY_HZ)
+#error "WiFi SPI frequency mismatch! DRV_WINC_SPI_SPEED_HZ_IDX0 must equal the SD rate: different SPI4 rates broke SD writes (#380)."
+#endif
 #else
 // When coordination enabled, validate SD card configuration matches our managed frequency
 #if (DRV_SDSPI_SPEED_HZ_IDX0 != SPI0_SD_FREQUENCY_HZ)
 #error "SD card frequency mismatch! DRV_SDSPI_SPEED_HZ_IDX0 must match SPI0_SD_FREQUENCY_HZ when coordination enabled."
 #endif
+#if (DRV_WINC_SPI_SPEED_HZ_IDX0 != SPI0_WIFI_FREQUENCY_HZ)
+#error "WiFi SPI frequency mismatch! DRV_WINC_SPI_SPEED_HZ_IDX0 must match SPI0_WIFI_FREQUENCY_HZ when coordination enabled."
 #endif
-
-// Future validation: Add WiFi frequency check when configurable
-// #if defined(DRV_WIFI_SPI_SPEED_HZ) && (DRV_WIFI_SPI_SPEED_HZ != SPI0_STANDARDIZED_FREQUENCY_HZ) && (SPI0_COORDINATION_ENABLED == 0)
-// #error "WiFi SPI frequency mismatch! Enable SPI coordination or standardize frequencies."
-// #endif
+#endif
 
 // SPI0 bus clients for identification and future coordination
 typedef enum {
@@ -146,7 +150,7 @@ static tBoardData * gpBoardData;
 static tBoardRuntimeConfig * gpBoardRuntimeConfig;
 static tBoardConfig * gpBoardConfig;
 extern const NanopbFlagsArray fields_discovery;
-extern void CrashCapture_Init(void);   /* #552 crash-capture globals scrub (exceptions.c) */
+extern void CrashCapture_Init(void);   /* #552/#1190 crash record: validate, clear only if invalid (exceptions.c) */
 
 // USB transfer constants for SD card callback
 // Clamp chunk size to USB buffer capacity with underflow protection
@@ -216,10 +220,13 @@ static size_t sd_reply_write_tcp(const char* data, size_t len)
     return wifi_tcp_server_WriteBuffer(data, len);
 }
 
-void sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
+/* fw#1265: returns the number of bytes the transport accepted (see the
+ * declaration). Every `return` below only reports what already happened; no
+ * write, retry or abort decision changed. */
+size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
     // Defensive checks
     if (pDataBuff == NULL || dataLen == 0) {
-        return;
+        return 0u;
     }
 
     const sd_card_manager_settings_t* pSet =
@@ -238,7 +245,7 @@ void sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff
         sd_card_manager_AbortTransfer();
         LOG_E("[SD reply] TCP client changed/gone (gen %u) - reply aborted",
               (unsigned)pSet->replyGeneration);
-        return;
+        return 0u;
     }
 
     size_t (*writeFn)(const char*, size_t) = toTcp ? sd_reply_write_tcp : sd_reply_write_usb;
@@ -305,6 +312,7 @@ void sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff
         LOG_E("[USB] Incomplete transfer: sent %u/%u bytes",
               (unsigned)transferredLength, (unsigned)dataLen);
     }
+    return transferredLength;
 }
 
 static void app_USBDeviceTask(void* p_arg) {
@@ -366,6 +374,7 @@ static void app_WifiTask(void* p_arg) {
  * declaration for the file, so the two consumers below cannot drift apart. */
 extern void DRV_SDSPI_ReleaseBus(SYS_MODULE_OBJ object);
 extern bool DRV_SDSPI_HoldsBus(SYS_MODULE_OBJ object);
+extern void DRV_SDSPI_MediaPowerCycled(SYS_MODULE_OBJ object);  /* #756 */
 
 /**
  * Gracefully shut down SD card operations from within the SD task context.
@@ -668,6 +677,14 @@ static void app_SDCardTask(void* p_arg) {
                 if (pPowerState != NULL &&
                     (pPowerState->powerState == POWERED_UP ||
                      pPowerState->powerState == POWERED_UP_EXT_DOWN)) {
+                    /* #756: every way into this state is boot or a power
+                     * drop, and every power drop got here through
+                     * app_SDCard_GracefulShutdown, which released the bus. The
+                     * card has just been re-powered, so tell the driver now,
+                     * before it runs again: it re-detects the card at once
+                     * rather than one poll to notice the detach plus one more
+                     * to re-attach. A no-op at boot. */
+                    DRV_SDSPI_MediaPowerCycled(sysObj.drvSDSPI0);
                     state = APP_SD_STATE_PROCESS;
                 } else {
                     vTaskDelay(pdMS_TO_TICKS(100));
@@ -910,11 +927,34 @@ void app_PowerAndUITask(void) {
     }
 }
 
+/* #1153: app_SystemInit()'s boot-time "load this record; if that failed,
+ * fall back to factory defaults and persist them" sequence, below, for
+ * BOTH TopLevelSettings and Wifi -- identical shape, parameterized by
+ * which type to fall back to. Routed through daqifi_settings_Update() like
+ * every other load-modify-save site in this PR, even though boot runs
+ * single-threaded (before app_TasksCreate()) and is therefore never
+ * actually contended: the point is to not carve out an exception to the
+ * pattern, not to close a race that exists here today. */
+static DaqifiSettingsUpdateDecision BootLoadOrFactoryDefaultFn(
+        DaqifiSettings* settings, bool loaded, void* context) {
+    if (loaded) {
+        return DAQIFI_SETTINGS_UPDATE_OK_NO_SAVE;
+    }
+    DaqifiSettingsType* pType = (DaqifiSettingsType*)context;
+    daqifi_settings_LoadFactoryDeafult(*pType, settings);
+    return DAQIFI_SETTINGS_UPDATE_SAVE;
+}
+
 void app_SystemInit() {
     // #347 / #350: init the shared SCPI response-buffer mutex before any
     // transport creates its SCPI context or dispatches a callback.
     SCPI_ResponseBuf_Init();
     SCPI_StatusLock_Init();   /* #852: OPER/QUES status-register lock */
+    /* #1153: the recursive NVM mutex, before the very first settings
+     * load/save sequence a few lines below (and before any transport task
+     * is created further down this function). Explicit rather than lazy --
+     * see nvm_MutexInit()'s own doc comment for why. */
+    nvm_MutexInit();
 
     // Initialize SPI coordination framework (currently disabled)
     // Note: Coordination disabled (SPI0_COORDINATION_ENABLED=0) - no runtime overhead
@@ -944,12 +984,13 @@ void app_SystemInit() {
     memset(&tmpSettings, 0, sizeof (tmpSettings));
 
 
-    // Try to load TopLevelSettings from NVM - if this fails, store default 
+    // Try to load TopLevelSettings from NVM - if this fails, store default
     // settings to NVM (first run after a program)
-    if (!daqifi_settings_LoadFromNvm(DaqifiSettings_TopLevelSettings, &tmpTopLevelSettings)) {
-        // Get board variant and cal param type from TopLevelSettings NVM 
-        daqifi_settings_LoadFactoryDeafult(DaqifiSettings_TopLevelSettings, &tmpTopLevelSettings);
-        daqifi_settings_SaveToNvm(&tmpTopLevelSettings);
+    {
+        DaqifiSettingsType topLevelType = DaqifiSettings_TopLevelSettings;
+        daqifi_settings_Update(DaqifiSettings_TopLevelSettings,
+                &tmpTopLevelSettings, BootLoadOrFactoryDefaultFn,
+                &topLevelType);
     }
 
     /* #909: the bootloader now preserves the settings pages across an in-app
@@ -1035,13 +1076,10 @@ void app_SystemInit() {
 
     // Try to load WiFiSettings from NVM - if this fails, store default
     // settings to NVM (first run after a program)
-
-
-    tmpSettings.type = DaqifiSettings_Wifi;
-    if (!daqifi_settings_LoadFromNvm(DaqifiSettings_Wifi, &tmpSettings)) {
-        // Get board wifi settings from Wifi NVM variable
-        daqifi_settings_LoadFactoryDeafult(DaqifiSettings_Wifi, &tmpSettings);
-        daqifi_settings_SaveToNvm(&tmpSettings);
+    {
+        DaqifiSettingsType wifiType = DaqifiSettings_Wifi;
+        daqifi_settings_Update(DaqifiSettings_Wifi, &tmpSettings,
+                BootLoadOrFactoryDefaultFn, &wifiType);
     }
     // Move temp variable to global variables.
     // #29: the old force-false of the deprecated FW-update flag is gone — that
@@ -1070,6 +1108,9 @@ void app_SystemInit() {
         LOG_E("Factory ADC calibration is missing or invalid; the factory "
               "baseline defaults to identity until CONF:ADC:SAVEFcal is run.");
     }
+    /* #1185: say WHY (blank vs populated-but-invalid) in CONF:CAP:JSON?'s
+     * identity.cal.factory_slot. Read-only: it touches no coefficients. */
+    daqifi_settings_ProbeFactoryCalSlot();
     // If calVals has been set to 1 (user cal params), overwrite with user 
     // calibration parameters
     if (tmpTopLevelSettings.settings.topLevelSettings.calVals) {
@@ -1083,7 +1124,7 @@ void app_SystemInit() {
      * kseg1). crt0 does not zero those; without these calls the
      * statics retain values across MCLR / IPE flash. See #409. */
     wifi_manager_BootInit();
-    CrashCapture_Init();   /* #552: zero gCrash* crash-capture globals (retained RAM) */
+    CrashCapture_Init();   /* #1190: validate the persistent crash record (survives reset); zero it ONLY if invalid */
 
     // Power initialization - enables 3.3V rail by default - other power
     // functions are in power task

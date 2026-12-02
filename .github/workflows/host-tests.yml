@@ -136,6 +136,17 @@ name: host-tests
 #     in its own hunk further down each list. Whichever merges second should
 #     keep ONE copy of each path -- a duplicate is harmless to Actions but is
 #     noise, and the two comments explaining it are then redundant too.
+#   - test_995_cmdhistory_write_abort.c: greps SCPIInterface.c for three
+#     constants (the two shared SCPI_WriteWithRetry retry constants plus the
+#     new per-callback SCPI_CMDHISTORY_WRITE_BUDGET_MS) -- already covered by
+#     the existing 'firmware/src/services/SCPI/**' entry above. It ALSO greps
+#     firmware/src/config/default/FreeRTOSConfig.h for the 1000 Hz tick rate
+#     and 32-bit TickType_t width its millisecond arithmetic assumes (the
+#     same assumption test_943_bench_stall_bound.c makes in prose only,
+#     undocumented in this file's trigger list until now) -- that file is
+#     NOT matched by any entry above, so it gets its own line. Without it a
+#     tick-config change could silently invalidate this host test's timing
+#     model while CI stayed green.
 #   - test_1004_help_write_abort.c (#1004): the Makefile target's recipe greps
 #     firmware/src/config/default/FreeRTOSConfig.h for configTICK_RATE_HZ and
 #     configTICK_TYPE_WIDTH_IN_BITS -- the test derives its milliseconds<->tick
@@ -360,12 +371,26 @@ on:
       - 'firmware/src/Util/CircularBuffer.c'
       - 'firmware/src/Util/CircularBuffer.h'
       - 'firmware/src/Util/FixedPointFmt.h'
+      - 'firmware/src/Util/DoubleFmt.h'
+      - 'firmware/src/Util/LogRing.h'
+      - 'firmware/src/Util/SampleEmit.h'
+      # #1300: a header reached through a Makefile -I directory is named by no
+      # recipe, so no per-file entry can be complete (five were missing). Cover
+      # the four -I roots host-test sources reach with whole-directory globs.
+      - 'firmware/src/HAL/**'
+      - 'firmware/src/Util/**'
+      - 'firmware/src/services/**'
+      - 'firmware/src/config/default/**'
       # #1000: the generated log-budget fixture reads the ceiling out of both
       # of these -- the constant from the .h, the two reservations that make
       # it effective from the .c.
       - 'firmware/src/Util/Logger.h'
       - 'firmware/src/Util/Logger.c'
       - 'firmware/src/services/SCPI/**'
+      # #1202: test_1202_cap_json_streaming_input.c extracts two functions
+      # from Capabilities.c and includes the real Capabilities.h.
+      - 'firmware/src/services/Capabilities.c'
+      - 'firmware/src/services/Capabilities.h'
       # #1039: test_1039_log_message_ceiling.c (PR #1116) greps these two for
       # the shipped format strings it hardcodes (SCPIADC.c is already covered
       # by the entry above). Also #1039/#1110's test_1039_log_message_budget.c
@@ -432,6 +457,11 @@ on:
       - 'firmware/src/HAL/Power/PowerApi.c'
       - 'firmware/src/HAL/UI/UI.c'
       - 'firmware/src/HAL/BQ24297/BQ24297.c'
+      # #1153: run_1153_tests greps nvm.c for the recursive mutex and its
+      # three write/erase entry points' lock/unlock bracket. #1206:
+      # run_1206_tests COMPILES nvm.c (with nvm.h and config/default's
+      # clock_config.h, both matched by the globs above).
+      - 'firmware/src/HAL/NVM/nvm.c'
       - 'firmware/src/services/sd_card_services/sd_card_manager.h'
       - 'firmware/src/config/default/FreeRTOSConfig.h'
       # #1056: the shared wait loop test_1056_wait_loop.c compiles, plus its
@@ -441,6 +471,7 @@ on:
       - 'firmware/src/HAL/UserSpi/UserSpi.c'
       - 'firmware/src/HAL/UserUart/UserUart.c'
       - 'firmware/src/HAL/UserI2c/UserI2c.c'
+      - 'firmware/src/services/wifi_services/wifi_manager.c'
       # #1004: the ms<->tick assumptions test_1004_help_write_abort.c derives
       # are grepped straight out of this file (configTICK_RATE_HZ,
       # configTICK_TYPE_WIDTH_IN_BITS).
@@ -451,6 +482,15 @@ on:
       # to one transport queued no job.
       - 'firmware/src/services/UsbCdc/UsbCdc.c'
       - 'firmware/src/services/wifi_services/wifi_tcp_server.c'
+      # #1279: run_1279_tests reads USBCDC_DMA_WBUFFER_MIN out of this header
+      # (the spliced Streaming_ComputeAutoBuffers floors USB DMA with it).
+      - 'firmware/src/services/UsbCdc/UsbCdc.h'
+      # #1279: run_1279_tests #includes both of these directly (it takes the
+      # COHERENT_POOL_DEFAULT_SIZE and STREAMING_*_MIN it sizes against from
+      # them), so a change confined to either must queue the job.
+      - 'firmware/src/Util/CoherentPool.h'
+      - 'firmware/src/Util/CoherentPool.c'
+      - 'firmware/src/Util/StreamingBufferPool.h'
       # #1118: same target ($(SCPI999_BIN)) also links the vendored libscpi
       # sources (LIBSCPI_SRCS/LIBSCPI_HDRS) that #1115 adds a second consumer
       # of ($(SCPI1003_BIN)) -- #1115 adds this same entry for its own reason;
@@ -464,6 +504,9 @@ on:
       - 'firmware/src/Util/SdManifest.h'
       - 'firmware/src/Util/CRC32.c'
       - 'firmware/src/Util/CRC32.h'
+      # fw#1265 round 4: $(MICRORL1265_BIN) compiles the real microrl.c and
+      # reads the console registration in UsbCdc.c / wifi_tcp_server.c.
+      - 'firmware/src/libraries/microrl/**'
       - 'firmware/src/services/sd_card_services/sd_card_manager.c'
       # #1124 r21: PIN 13 READS FF_FS_REENTRANT OUT OF ffconf.h, and refuses
       # to pass on an unread or non-zero value. The pin asserts WHERE the
@@ -494,6 +537,12 @@ on:
       # tests/host/Makefile) for the Timestamp field the fix adds; no entry
       # above matches firmware/src/state/data/.
       - 'firmware/src/state/data/AOutSample.h'
+      # #1231: test_1231_clamp_report_latch.c's Makefile target SPLICES
+      # ClampReportDue() out of this file and grep-guards that the resize-skip
+      # LOG_E is still behind it. Without this entry a change to the predicate
+      # or its call site would not trigger this job, and the gate guarding them
+      # would never run -- "a green gate constrains only what the gate runs".
+      - 'firmware/src/state/data/AInSample.c'
       - 'firmware/src/services/streaming.c'
       - 'firmware/src/services/DaqifiPB/NanoPB_Encoder.c'
       - 'firmware/src/services/streaming.h'
@@ -502,6 +551,17 @@ on:
       # driver for the detect-force gate's shape, so a DRIVER-ONLY PR must run
       # the guard. Without this the pin existed and CI never reached it.
       - 'firmware/src/config/default/driver/sdspi/src/drv_sdspi.c'
+      # #1217: test_1217_abandoned_write.c compiles this driver for real, and
+      # test_1217_sd_crc.c its CRC header. Whole directory: the driver's headers
+      # are part of what gets compiled.
+      - 'firmware/src/config/default/driver/sdspi/**'
+      # #881: test_881_hif_rx_done.c and test_881_spi_socket.c compile the WINC
+      # driver's m2m_hif.c, nmbus.c, nmspi.c and socket.c for real, against its
+      # headers, so a DRIVER-ONLY change must run them.
+      - 'firmware/src/config/default/driver/winc/**'
+      # #881: test_881_wifi_reset.c splices Iperf2_Stop()/MaybeAutoReset() out
+      # of this file (iperf2's auto-reset is one of the hard-reset callers).
+      - 'firmware/src/services/wifi_services/iperf2/iperf2.c'
   push:
     branches: [main]
     paths:
@@ -516,12 +576,26 @@ on:
       - 'firmware/src/Util/CircularBuffer.c'
       - 'firmware/src/Util/CircularBuffer.h'
       - 'firmware/src/Util/FixedPointFmt.h'
+      - 'firmware/src/Util/DoubleFmt.h'
+      - 'firmware/src/Util/LogRing.h'
+      - 'firmware/src/Util/SampleEmit.h'
+      # #1300: a header reached through a Makefile -I directory is named by no
+      # recipe, so no per-file entry can be complete (five were missing). Cover
+      # the four -I roots host-test sources reach with whole-directory globs.
+      - 'firmware/src/HAL/**'
+      - 'firmware/src/Util/**'
+      - 'firmware/src/services/**'
+      - 'firmware/src/config/default/**'
       # #1000: the generated log-budget fixture reads the ceiling out of both
       # of these -- the constant from the .h, the two reservations that make
       # it effective from the .c.
       - 'firmware/src/Util/Logger.h'
       - 'firmware/src/Util/Logger.c'
       - 'firmware/src/services/SCPI/**'
+      # #1202: test_1202_cap_json_streaming_input.c extracts two functions
+      # from Capabilities.c and includes the real Capabilities.h.
+      - 'firmware/src/services/Capabilities.c'
+      - 'firmware/src/services/Capabilities.h'
       # #1039: test_1039_log_message_ceiling.c (PR #1116) greps these two for
       # the shipped format strings it hardcodes (SCPIADC.c is already covered
       # by the entry above). Also #1039/#1110's test_1039_log_message_budget.c
@@ -584,6 +658,11 @@ on:
       - 'firmware/src/HAL/Power/PowerApi.c'
       - 'firmware/src/HAL/UI/UI.c'
       - 'firmware/src/HAL/BQ24297/BQ24297.c'
+      # #1153: run_1153_tests greps nvm.c for the recursive mutex and its
+      # three write/erase entry points' lock/unlock bracket. #1206:
+      # run_1206_tests COMPILES nvm.c (with nvm.h and config/default's
+      # clock_config.h, both matched by the globs above).
+      - 'firmware/src/HAL/NVM/nvm.c'
       - 'firmware/src/services/sd_card_services/sd_card_manager.h'
       - 'firmware/src/config/default/FreeRTOSConfig.h'
       # #1056: the shared wait loop test_1056_wait_loop.c compiles, plus its
@@ -593,6 +672,7 @@ on:
       - 'firmware/src/HAL/UserSpi/UserSpi.c'
       - 'firmware/src/HAL/UserUart/UserUart.c'
       - 'firmware/src/HAL/UserI2c/UserI2c.c'
+      - 'firmware/src/services/wifi_services/wifi_manager.c'
       # #1004: the ms<->tick assumptions test_1004_help_write_abort.c derives
       # are grepped straight out of this file (configTICK_RATE_HZ,
       # configTICK_TYPE_WIDTH_IN_BITS).
@@ -600,11 +680,19 @@ on:
       # #1118: see the matching entries under pull_request above.
       - 'firmware/src/services/UsbCdc/UsbCdc.c'
       - 'firmware/src/services/wifi_services/wifi_tcp_server.c'
+      # #1279: see the matching entry under pull_request above.
+      - 'firmware/src/services/UsbCdc/UsbCdc.h'
+      - 'firmware/src/Util/CoherentPool.h'
+      - 'firmware/src/Util/CoherentPool.c'
+      - 'firmware/src/Util/StreamingBufferPool.h'
       - 'firmware/src/libraries/scpi/**'
       # #924: see the matching entries under pull_request above.
       - 'firmware/src/Util/SdManifest.h'
       - 'firmware/src/Util/CRC32.c'
       - 'firmware/src/Util/CRC32.h'
+      # fw#1265 round 4: $(MICRORL1265_BIN) compiles the real microrl.c and
+      # reads the console registration in UsbCdc.c / wifi_tcp_server.c.
+      - 'firmware/src/libraries/microrl/**'
       - 'firmware/src/services/sd_card_services/sd_card_manager.c'
       # #1124 r21: PIN 13 READS FF_FS_REENTRANT OUT OF ffconf.h, and refuses
       # to pass on an unread or non-zero value. The pin asserts WHERE the
@@ -625,6 +713,8 @@ on:
       - 'firmware/src/Util/CRC32.h'
       # #1034: see the matching entry under pull_request above.
       - 'firmware/src/state/data/AOutSample.h'
+      # #1231: see the matching entry under pull_request above.
+      - 'firmware/src/state/data/AInSample.c'
       - 'firmware/src/services/streaming.c'
       - 'firmware/src/services/DaqifiPB/NanoPB_Encoder.c'
       - 'firmware/src/services/streaming.h'
@@ -633,6 +723,17 @@ on:
       # driver for the detect-force gate's shape, so a DRIVER-ONLY PR must run
       # the guard. Without this the pin existed and CI never reached it.
       - 'firmware/src/config/default/driver/sdspi/src/drv_sdspi.c'
+      # #1217: test_1217_abandoned_write.c compiles this driver for real, and
+      # test_1217_sd_crc.c its CRC header. Whole directory: the driver's headers
+      # are part of what gets compiled.
+      - 'firmware/src/config/default/driver/sdspi/**'
+      # #881: test_881_hif_rx_done.c and test_881_spi_socket.c compile the WINC
+      # driver's m2m_hif.c, nmbus.c, nmspi.c and socket.c for real, against its
+      # headers, so a DRIVER-ONLY change must run them.
+      - 'firmware/src/config/default/driver/winc/**'
+      # #881: test_881_wifi_reset.c splices Iperf2_Stop()/MaybeAutoReset() out
+      # of this file (iperf2's auto-reset is one of the hard-reset callers).
+      - 'firmware/src/services/wifi_services/iperf2/iperf2.c'
 
 permissions:
   contents: read   # checkout + gcc build + run only, no writes

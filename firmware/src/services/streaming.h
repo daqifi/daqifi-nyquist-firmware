@@ -1180,6 +1180,49 @@ StreamingStartClaim Streaming_BeginSessionStart(void);
 /** Release a claim taken by Streaming_BeginSessionStart(). */
 void Streaming_EndSessionStart(void);
 
+/* --- #1353: the mid-stream command gate ------------------------------------
+ * The gate itself is SCPI_DispatchEnter in SCPIInterface.c, called by libscpi's
+ * processCommand before every command callback. These are its streaming-side
+ * halves.
+ */
+
+/**
+ * For a command that is NOT allowed during a session (its table row carries
+ * neither SCPI_TAG_STREAM_OK nor SCPI_TAG_SESSION). In ONE critical section:
+ * refuse if a session is live in any phase -- armed, running, starting
+ * (session-start claim held, which includes the benchmark launchers) or
+ * stopping (Running not yet cleared) -- otherwise count the command as in
+ * flight.
+ * @return true when entered -- and ONLY then must the caller call
+ *         Streaming_ExitGatedCommand() once the command's callback returns.
+ */
+bool Streaming_TryEnterGatedCommand(void);
+
+/** Lower the count raised by a successful Streaming_TryEnterGatedCommand(). */
+void Streaming_ExitGatedCommand(void);
+
+/**
+ * For the SCPI transports' error callbacks (SCPI_USB_Error, SCPI_TCP_Error):
+ * may this transport write its in-band "**ERROR" line now? False while the
+ * line could land inside a stream on this transport -- a session armed or
+ * running on it, or a session being started by the other task, whose interface
+ * is not settled yet (#1353). The error stays on the queue either way.
+ * @param pCounted set true when the caller MUST call
+ *        Streaming_ExitGatedCommand() after its write: the write is counted in
+ *        flight so a START cannot arm underneath it.
+ * @return true when the caller may write. Plain types so UsbCdc.c can declare
+ *         it without including this header (see the note at its includes).
+ */
+bool Streaming_BeginUsbErrorEcho(bool* pCounted);
+bool Streaming_BeginWifiErrorEcho(bool* pCounted);
+
+/** Count one command refused by the mid-stream gate (SCPI_DispatchEnter). */
+void Streaming_NoteMidStreamRefusal(void);
+
+/** MidStreamRefusals for SYSTem:STReam:STATS?: refusals since the last
+ *  Streaming_ClearStats (START or STATS:CLEar). */
+uint32_t Streaming_GetMidStreamRefusals(void);
+
 /*! Initializes the streaming component
  * @param[in] pStreamingConfigInit Streaming configuration
  * @param[out] pStreamingRuntimeConfigInit Streaming configuration in runtime
@@ -1326,11 +1369,21 @@ typedef struct {
      * from a zero return: the same zero is produced after 0 pops (buffer merely
      * full, retried) and after N (all-invalid validMask, consumed but carrying
      * no channel data), so deriving it re-counted still-queued samples every
-     * tick. Only Json_Encode reports today (its oversize-sample drop arm);
-     * csv_Encode destroys nothing on any zero-return path, and
-     * Nanopb_EncodeStreamingFast reports too, at both paths that destroy an
-     * already-popped sample: the AIN-message encode failure and the
-     * standalone-DIO fallback. Note that the first of those returns a NON-ZERO
+     * tick. ALL THREE encoders report. Json_Encode from its oversize-sample
+     * drop arm; csv_Encode from its row-eviction arm -- ⛔ #1200: this used to
+     * say "csv_Encode destroys nothing on any zero-return path", which was
+     * stale from the moment #970/#991 added that booking, and it is listed
+     * here because a reader checking which encoders book would have been told
+     * CSV does not; and Nanopb_EncodeStreamingFast at both paths that destroy
+     * an already-popped sample: the AIN-message encode failure and the
+     * standalone-DIO fallback.
+     *
+     * The UNIT is samples, i.e. POPPED QUEUE ENTRIES, not rows or messages. A
+     * discarded row carrying both an AIN and a DIO entry books TWO. #1200
+     * brought csv_Encode into line: it booked one per row, so it under-
+     * reported exactly this case against the other two.
+     *
+     * Note that the PB AIN path returns a NON-ZERO
      * bufferOffset when an earlier message succeeded, so it books loss WITHOUT
      * bumping encoderFailures -- which is why Streaming_Stop's hadDrops gate
      * has to test this counter directly rather than infer it. */

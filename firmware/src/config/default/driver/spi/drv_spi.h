@@ -1278,6 +1278,70 @@ void DRV_SPI_GetExclusiveState(const SYS_MODULE_INDEX drvIndex,
                                uint32_t *depth);
 bool DRV_SPI_IsExclusiveHolder( const DRV_HANDLE handle );
 
+/* DAQiFi addition (#1217): true iff `xfer` is still an allocated transfer of
+ * the instance `handle` belongs to -- queued or in progress, so its completion
+ * event can still be delivered. False once the completion path has freed it
+ * (DRV_SPI frees the object BEFORE calling the client's event handler).
+ * Unlocked scan of the transfer pool: call it with the DMA completion
+ * interrupt masked (OSAL_CRIT_TYPE_HIGH) when the answer must not change
+ * before the caller acts on it. */
+bool DRV_SPI_TransferIsPending( const DRV_HANDLE handle, const DRV_SPI_TRANSFER_HANDLE xfer );
+
+/* DAQiFi addition (#1255): hold == true keeps this client's chip select
+ * asserted across transfer completions (each transfer still asserts it at its
+ * start), so a multi-transfer transaction stays selected end to end; hold ==
+ * false clears the hold and raises chip select now. A client that holds CS
+ * must also hold DRV_SPI's exclusive lock for the whole hold, so no other
+ * client's transfer can run while its CS is low. Release only when none of its
+ * transfers is in progress: raising CS under a live transfer cuts it short. */
+void DRV_SPI_ChipSelectHold( const DRV_HANDLE handle, bool hold );
+
+/* DAQiFi addition (#1255): DRV_SPI_WriteTransferAdd for a transfer that neither
+ * asserts nor deasserts the client's chip select, whenever it starts. For
+ * clocking a device with its chip select high (the SD card releases MISO only
+ * on a clock after CS rises). Unlike changing the client setup, the property
+ * belongs to the transfer, so it holds however long the transfer waits in the
+ * queue. */
+/* DAQiFi addition (#1255): true while any transfer this client submitted is
+ * still queued or running. Unlocked scan of the transfer pool, like
+ * DRV_SPI_TransferIsPending: a transfer may finish right after it answers true,
+ * but none can appear unless this client submits one. */
+bool DRV_SPI_ClientHasPending( const DRV_HANDLE handle );
+
+void DRV_SPI_WriteTransferAddNoCs( const DRV_HANDLE handle, void* pTransmitData,
+                                   size_t txSize, DRV_SPI_TRANSFER_HANDLE* const transferHandle );
+
+/* DAQiFi addition (#1234): timing of the shared bus's exclusive lock (instance
+ * 0; the SD driver is its only user). Recorded only at the two edges, free ->
+ * held and held -> free, in DRV_SPI_ExclusiveUse (and the release a
+ * DRV_SPI_Close of the holder performs). A hold of at least
+ * DRV_SPI_LONG_HOLD_MS -- half the WINC driver's ~100 ms add-retry budget --
+ * is counted, and its start and length go into a ring, so a WiFi stall can be
+ * lined up against the SD hold that caused it.
+ *
+ * Times are milliseconds since boot from the 32-bit tick (1 kHz), so they
+ * wrap every 2^32 ms, about 49.7 days. ring[] is oldest first and holds
+ * ringCount valid entries. Task context only. */
+#define DRV_SPI_LONG_HOLD_MS          50U
+#define DRV_SPI_LONG_HOLD_RING_LEN    16U
+typedef struct
+{
+    uint32_t startMs;
+    uint32_t durMs;
+} DRV_SPI_HOLD_REC;
+typedef struct
+{
+    uint32_t         longHolds;      /* holds >= DRV_SPI_LONG_HOLD_MS since boot */
+    uint32_t         longHoldMaxMs;  /* longest of those, 0 if none */
+    uint32_t         heldForMs;      /* age of the hold in progress, 0 if free */
+    uint32_t         ringCount;      /* valid entries in ring[] */
+    DRV_SPI_HOLD_REC ring[DRV_SPI_LONG_HOLD_RING_LEN];
+} DRV_SPI_LOCK_TIMING;
+void DRV_SPI_GetLockTiming( DRV_SPI_LOCK_TIMING* const out );
+/* Zero the above. Call once before the scheduler starts: .bss is not zeroed
+ * on every reset (#409). */
+void DRV_SPI_LockTimingReset( void );
+
 /* MISRAC 2012 deviation block end */
 //DOM-IGNORE-BEGIN
 #ifdef __cplusplus

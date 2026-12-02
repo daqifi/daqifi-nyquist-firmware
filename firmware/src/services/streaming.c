@@ -153,7 +153,8 @@ static volatile uint8_t gSdHeaderEnc = 0;     // StreamingEncoding it was built 
  * the cache is always rebuilt for the live session well before any file that
  * consumes it. The session's FIRST file needs no header from here: under
  * CSV/JSON the encoder's own inline header lands at its byte 0, and under
- * protobuf it has never had one (a pre-existing #196 gap).
+ * protobuf the streaming task writes it ahead of the first SD data (#1177,
+ * gSdFirstFileHeaderPending).
  *
  * An intermediate revision used a session EPOCH bumped before the SD arm.
  * That worked for the race but made the gate global, and the audit found two
@@ -163,6 +164,25 @@ static volatile uint8_t gSdHeaderEnc = 0;     // StreamingEncoding it was built 
  * its claim, invalidating a running session's cache mid-rotation. Gating on
  * the rotation itself removes the need for the epoch entirely. */
 static volatile bool gSdHeaderValid = false;
+
+/* #1177: the session's FIRST protobuf file still owes its sd_metadata.
+ *
+ * Only a rotation's open writes the cached header (sd_card_manager.c
+ * OPEN_FILE), and file 1 is opened by SCPI_StartStreaming before the encoder
+ * has built anything. CSV and JSON cover file 1 with the encoder's inline
+ * header; protobuf had nothing, so every session's first file -- the only
+ * file of a session that never rotates -- had no timestamp_freq, port counts
+ * or device identity. Set when the header is built for a protobuf session;
+ * cleared when Streaming_WriteSdFirstFileHeader puts the header in the SD
+ * ring ahead of the session's first data, or by Streaming_SdFirstDataWritten
+ * when data landed first and the header can no longer go ahead of it. The
+ * first data written is file 1's, because a rotation needs MAXSize bytes of
+ * output first.
+ *
+ * Streaming task only (set in Streaming_BuildSdFileHeader, consumed in the
+ * encoder loop, cleared at session start in Streaming_Start), so it needs no
+ * volatile and no lock. */
+static bool gSdFirstFileHeaderPending = false;
 
 // Per-session streaming statistics.
 // Written by: deferred ISR task (queueDroppedSamples, poolExhaustedSamples,
@@ -380,6 +400,22 @@ static volatile uint32_t gDryTicks = 0;
  * stats immediately after START still gets the protection, which resetting the
  * flag would have silently removed (Qodo #746). */
 static volatile bool gPrimingPending = false;
+
+/* #1319: latched TRUE at Streaming_Start when at least one ENABLED USER channel
+ * takes its value from the shared MODULE7 scan (same count as gPrimingPending),
+ * and FALSE when the scan carries only OBDiag monitoring channels. Unlike
+ * gPrimingPending it is NOT cleared on the first scan: it answers "does a
+ * scan that fails to complete freeze USER data?" for the whole session.
+ *
+ * Gates only the STEADY stale counter (the one the session-end summary books
+ * as sample loss). The raw ScanStaleDropped still counts every tick whose scan
+ * did not complete, because that is a true statement about the scan. But in a
+ * T1-only OBDiag=1 session the user's channels are read directly via ARDY, so
+ * nothing the user streams is stale; booking those ticks as lost samples made
+ * the summary read 142% (E: 5xT1, benchmark 1, 30 kHz, ScanStaleDropped =
+ * TimerISRCalls - 1 with 51k samples streamed). Written by Streaming_Start
+ * while the timer is stopped; read by the timer ISR (byte, atomic). */
+static volatile bool gScanFeedsUser = false;
 
 /* #691: was SD logging expected when this session STARTED?
  *
@@ -1796,7 +1832,10 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
                 /* #1018: gate lives INSIDE the stale branch, not beside it —
                  * staleness is ~0 with the cap in place, so the extra tick
                  * read costs nothing on the normal (non-frozen) path. */
-                if (Streaming_PastStartupGraceFromISR()) {
+                /* #1319: ...and only when a USER channel rides the scan; a
+                 * monitoring-only scan (T1-only, OBDiag=1) freezes no streamed
+                 * sample, so it is not loss. Raw counter above is unchanged. */
+                if (gScanFeedsUser && Streaming_PastStartupGraceFromISR()) {
                     gScanStaleDroppedSteady++;
                 }
             }
@@ -2262,8 +2301,19 @@ static void Streaming_Start(void) {
             gStreamStartTick = xTaskGetTickCount();
         }
 
-        // Clear encoding buffer once to prevent stale data artifacts in SD files
-        if (buffer != NULL) memset(buffer, 0, bufferSize);
+        /* Clear encoding buffer once to prevent stale data artifacts in SD files.
+         *
+         * #1227: START path only. Streaming_UpdateState() is Stop-then-Start
+         * unconditionally, so this function also runs on the STOP path
+         * (IsEnabled == false), reached from a task above streaming_Task's
+         * priority (USB SCPI 7, PowerAndUITask 7). An unguarded clear there can
+         * land after streaming_Task has encoded a packet into `buffer` but
+         * before Streaming_WriteWithRetry sends it, so the final packet goes out
+         * as packetSize zero bytes and corrupts protobuf framing. A stop needs no
+         * clear: the next session's START performs it before its first encode. */
+        if (gpRuntimeConfigStream->IsEnabled && buffer != NULL) {
+            memset(buffer, 0, bufferSize);
+        }
 
         /* #824: a STARTING session gets its own header.
          *
@@ -2284,6 +2334,7 @@ static void Streaming_Start(void) {
          * time. */
         if (gpRuntimeConfigStream->IsEnabled) {
             gSdHeaderValid = false;
+            gSdFirstFileHeaderPending = false;  // #1177: re-armed by the build
         }
 
         TimerApi_Initialize(gpStreamingConfig->TimerIndex);
@@ -2339,6 +2390,7 @@ static void Streaming_Start(void) {
                  * excluded, no registers written (pure count). */
                 gPrimingPending =
                         (MC12b_ComputeScanList(true, false, NULL, NULL) > 0u);
+                gScanFeedsUser = gPrimingPending;   /* #1319 */
                 /* #691: decide the SD expectation ONCE, here, from what this
                  * session actually asked for.
                  *
@@ -2405,9 +2457,28 @@ static void Streaming_Start(void) {
             // could otherwise observe Running=0 for a few cycles while
             // the timer is already ticking, producing inconsistent
             // hardware-state reads.
-            gpRuntimeConfigStream->Running = 1;
-            TimerApi_InterruptEnable(gpStreamingConfig->TimerIndex);
-            TimerApi_Start(gpStreamingConfig->TimerIndex);
+            //
+            // #1226 audit r6: a stop can clear IsEnabled after the check
+            // above. Its Streaming_Stop() then sees Running == false and
+            // tears nothing down, so publishing Running unconditionally left
+            // the hardware armed for a session nobody owns ("already
+            // streaming" after the next power-up). Re-check and commit in one
+            // critical section: a stop that cleared IsEnabled first is
+            // honoured here; one that clears it after sees Running and tears
+            // down. Register writes only, so the section is short.
+            bool committed = false;
+            taskENTER_CRITICAL();
+            if (gpRuntimeConfigStream->IsEnabled) {
+                gpRuntimeConfigStream->Running = 1;
+                TimerApi_InterruptEnable(gpStreamingConfig->TimerIndex);
+                TimerApi_Start(gpStreamingConfig->TimerIndex);
+                committed = true;
+            }
+            taskEXIT_CRITICAL();
+            if (!committed) {
+                MC12b_ConfigureHardwareTrigger(false, false);
+                MC12b_RestoreIdleScanList();
+            }
         }
     }
 }
@@ -2448,7 +2519,15 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
     }
 
     if (wantWifi) {
-        if (wifi_manager_IsWiFiConnected()) {
+        /* #1072: WiFi streaming is only delivered while a TCP client holds the
+         * slot. Association alone said "healthy" after the client vanished (a
+         * killed app, a phone out of range), so this timer never started and
+         * the device streamed into nothing until the pool was exhausted, for
+         * as long as nobody noticed. The client slot is freed when the WINC
+         * reports the socket closed -- a FIN/RST at once, a peer that just
+         * went silent once TCP gives up on it -- and the grace window below
+         * then still lets a client that reconnects in time keep the session. */
+        if (wifi_manager_IsWiFiConnected() && wifi_tcp_server_HasActiveClient()) {
             if (gTransportDownSinceWifi != 0) {
                 LOG_I("Streaming: WiFi transport recovered");
                 gTransportDownSinceWifi = 0;
@@ -2645,6 +2724,15 @@ static void Streaming_Stop(void) {
         TimerApi_Stop(gpStreamingConfig->TimerIndex);
         TimerApi_InterruptDisable(gpStreamingConfig->TimerIndex);
 
+        /* #1301: latch "no scan ever completed this session" BEFORE the idle
+         * scan list is restored -- Streaming_NoteEosFired() is called from the
+         * ADC EOS ISR for idle/monitoring scans too, so a later EOS would bump
+         * gScanEosSeq and hide the condition. Dry ticks only accrue while
+         * gPrimingPending (an enabled user T2 channel), and gScanEosSeq == 1 is
+         * the EOS ISR's own "no scan completed" signal, so T1-only sessions and
+         * a normal priming window (EOS arrives within a few ticks) never set it. */
+        const bool noScanEver = (gDryTicks > 0u) && (gScanEosSeq == 1u);
+
         // Revert ADC to software triggering so non-streaming reads
         // (ADC_Tasks polling) still work.
         MC12b_ConfigureHardwareTrigger(false, false);
@@ -2700,6 +2788,22 @@ static void Streaming_Stop(void) {
         taskENTER_CRITICAL();
         gQuesBits &= (QUES_BIT_TRANSPORT_DOWN | QUES_BIT_SPI_BUS_FAULT);
         taskEXIT_CRITICAL();
+
+        /* #1301: a session whose shared scan never completed streamed nothing
+         * and booked every tick as a dry tick, which #745 deliberately keeps
+         * out of the loss counters -- so every loss figure read 0%. Report it
+         * as total loss in the window figure, set BEFORE the session snapshot
+         * so the SCPI read and the deferred summary both see it. The queue-only
+         * fields (SampleLossPercent/PPM) and the TimerISRCalls invariant are
+         * unchanged. */
+        if (noScanEver) {
+            uint32_t dryTicks = gDryTicks;
+            taskENTER_CRITICAL();
+            gStreamStats.windowLossPercent = 100u;
+            taskEXIT_CRITICAL();
+            LOG_E("Stream end: no scan completed; %u ticks emitted nothing",
+                  (unsigned)dryTicks);
+        }
 
         /* #982: do NOT decide hadDrops or print here. The stop-time SD
          * teardown (SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK,
@@ -2971,13 +3075,32 @@ static void Streaming_EmitSessionSummaryImpl(bool recordDying) {
         // loss total, unlike eosOverruns (task-behind-but-fresh, excluded).
         // #1018: the Steady subset, matching hadDrops above — see that
         // term's comment.
-        uint32_t totalSampleLoss = snap.queueDroppedSamplesSteady +
+        /* #1319: queueDropped and scanStale are both counted in AIN TICKS,
+         * the unit of totalAttempted (streamed + queueDropped ==
+         * TimerISRCalls), and they can OVERLAP: a stale tick either streamed
+         * frozen data or was also queue-dropped, and which is not recorded.
+         * Their raw sum could therefore exceed the ticks (E: 127444/89494 =
+         * 142%). Cap only that pair at the ticks -- a cap rather than a
+         * subtraction because the overlap is unknown.
+         *
+         * The encoder and DIO terms are NOT in tick units (the encoder counts
+         * one per popped queue entry, so an evicted AIN+DIO row is 2), and
+         * they do not overlap the pair, so they are added after the cap and
+         * never reduced by it: clamping the whole sum would hide real
+         * encoder losses. In that (encoder-dominated) case the percentage can
+         * still exceed 100%, which is a unit mix this fix does not change. */
+        uint64_t tickLoss = (uint64_t)snap.queueDroppedSamplesSteady +
+                            snap.scanStaleDroppedSteady;
+        if (totalAttempted > 0 && tickLoss > totalAttempted) {
+            tickLoss = totalAttempted;
+        }
+        uint32_t totalSampleLoss = (uint32_t)tickLoss +
                                   snap.encoderDroppedSamplesSteady +
-                                  snap.dioDroppedSamplesSteady +
-                                  snap.scanStaleDroppedSteady;
+                                  snap.dioDroppedSamplesSteady;
+        /* #1301: nothing attempted but stale ticks booked is total loss, not 0%. */
         uint32_t lossPercent = totalAttempted > 0
             ? (uint32_t)((totalSampleLoss * 100ULL) / totalAttempted)
-            : 0;
+            : (totalSampleLoss > 0 ? 100u : 0u);
         // #982: by construction this runs after the stop-time SD teardown
         // has had its chance to call Streaming_ReportSdDiscard(), so
         // sdDroppedBytesSteady here already reflects any stop-time drain
@@ -3020,10 +3143,72 @@ static void Streaming_EmitSessionSummaryImpl(bool recordDying) {
               (unsigned)snap.usbDroppedBytesSteady,
               (unsigned)snap.wifiDroppedBytesSteady,
               (unsigned)snap.sdDroppedBytesSteady);
-        LOG_E("Stream end (post-grace) samples lost: encFail=%u encDrop=%u dioDrop=%u",
-              (unsigned)snap.encoderFailuresSteady,
+        /* ⛔ #1018: encFail IS NOT A LOSS, and printing it under this heading
+         * said it was. It is the SAME DEFECT the #1055 comment above describes
+         * for eos -- one line further down, and left behind by the fix that
+         * identified the class: a quantity this function deliberately EXCLUDES
+         * from totalSampleLoss must not appear beneath a "samples lost"
+         * heading, because it contradicts the arithmetic three lines above it.
+         *
+         * V, and the firmware already says it twice. totalSampleLoss (above)
+         * sums queueDropped + encoderDropped + dioDropped + scanStale --
+         * encoderFailures is NOT a term. Streaming_ReportEncoderSampleLoss's
+         * contract: "the batch loop books only the EVENT (encoderFailures) and
+         * an encoder that knows it destroyed a sample books the sample here",
+         * and "A site that merely RETAINS a sample (buffer full this tick,
+         * re-encoded next call) must NOT: nothing was lost." Under #520
+         * backpressure the encoder HOLDS samples while the WiFi ring is full,
+         * so a large encFail on a healthy run is the EXPECTED state.
+         *
+         * ⚠ BUT encFail IS NOT PURELY RETRIES, and an earlier revision of this
+         * line claimed it was ("retried, not lost"), which was false (#1233
+         * r1 audit). JSON_Encoder.c has a DROP arm -- an oversized sample at
+         * full capacity with nothing emitted -- which pops it, frees it, books
+         * Streaming_ReportEncoderSampleLoss(1), and returns 0 bytes; the zero
+         * return then increments encoderFailures HERE as well. So encFail
+         * mixes retry events with destructive drops.
+         *
+         * ⭐ THE ARITHMETIC IS STILL RIGHT AND ONLY THE LABEL WAS WRONG:
+         * those drops are already in the total through encoderDroppedSamples,
+         * so adding encFail would DOUBLE-COUNT them. Keeping it out prevents
+         * that; it does not make every encFail a retry. The wording now says
+         * where the drops are rather than mischaracterising the counter.
+         *
+         * E, measured on an NQ1: a cleanly completing 5 s run at 5 kHz printed
+         *     lost 0/24999 samples (0%)
+         *     samples lost: encFail=10001 encDrop=0 dioDrop=0
+         * consecutively -- ~40% of the run announced as lost by a run that
+         * lost nothing. Identical across three runs on each of two images.
+         *
+         * It is not cosmetic. #371's rule is that numbers from a
+         * mis-accounting tool are unreliable FULL STOP, not "the baseline
+         * minus a bug", so a cap or threshold fitted while reading this line
+         * is fitted to a mislabel. And it destroys a real diagnostic: #539
+         * records that its defect "surfaces as ~100% EncoderFailures", which
+         * is unreadable once a healthy run already shows ~40%.
+         *
+         * A FOURTH LINE rather than a longer one, deliberately: the comment
+         * above records that this print was split into three because a single
+         * message was 212 bytes against Logger's 125-byte ceiling and Logger
+         * truncates the TAIL. Worst cases here are 75 and 75 of 125.
+         *
+         * ⚠ NOT FIXED HERE, and still open: #1018 also observes that
+         * scanStaleDropped is inside totalSampleLoss while being described as
+         * "(all post-grace)", and that queueDropped and scanStale are in the
+         * total but absent from this breakdown. Both are about which
+         * quantities the TOTAL should contain; this change is only about which
+         * heading encFail sits under, and widening it would be a different
+         * argument needing a different decision. */
+        LOG_E("Stream end (post-grace) samples lost: encDrop=%u dioDrop=%u",
               (unsigned)snap.encoderDroppedSamplesSteady,
               (unsigned)snap.dioDroppedSamplesSteady);
+        /* ⚠ THE LABEL STAYS `encFail=`. Only the HEADING was wrong, so
+         * renaming the token would be a gratuitous break for anything that
+         * greps the log for it -- and test_1055 already asserts every label
+         * from the pre-split message survives somewhere, which is what
+         * caught the rename. Worst case 96 of Logger's 125. */
+        LOG_E("Stream end (post-grace) encoder events: encFail=%u (drops already counted in loss above)",
+              (unsigned)snap.encoderFailuresSteady);
     }
 }
 
@@ -3049,6 +3234,7 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gBenchmarkMode = BENCHMARK_OFF;
     gSdHeaderLen = 0;
     gSdHeaderValid = false;
+    gSdFirstFileHeaderPending = false;
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
@@ -3062,6 +3248,7 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gClipLiveMask = 0;
     gDryTicks = 0;
     gPrimingPending = false;
+    gScanFeedsUser = false;  // #1319
     gScanEosSeq = 1u;       // #557/#563: prime seq one ahead of "seen" so the
     gScanEosSeqSeen = 0u;   // first post-start tick (no scan completed yet) reads fresh
     memset(gFlowWindow, 0, sizeof(gFlowWindow));
@@ -3272,8 +3459,60 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
      * pessimising every byte access that survived. */
     gSdHeaderEnc = (uint8_t)encoding;
     gSdHeaderLen = (uint32_t)len;
+    /* #1177: protobuf has no inline header, so file 1 gets this one from the
+     * first SD write. CSV/JSON must not: their inline header is already at
+     * byte 0 of file 1. */
+    gSdFirstFileHeaderPending = (encoding == Streaming_ProtoBuffer && len > 0u);
     __asm__ volatile ("" ::: "memory");
     gSdHeaderValid = true;
+}
+
+/* #1177: write the session's sd_metadata at the head of file 1, once.
+ *
+ * Called from the encoder loop's SD branch, before that iteration's data, so
+ * the header lands ahead of the session's first SD bytes.
+ *
+ * The header goes in only when the ring has room for it AND the batch that
+ * follows (`sdFree`, read at the top of this iteration, is a lower bound: this
+ * task is the ring's only producer and the SD task only frees space). Without
+ * that check the header could take the room the first batch needed, and that
+ * all-or-nothing write would then be dropped, or would stall solo-SD for its
+ * 10 s retry, on a healthy card (audit round 1). The batch is sized with the
+ * header's bytes reserved (sdHdrReserve), so the two normally fit.
+ *
+ * Returns true once the header is in the ring, and only then clears the
+ * pending flag. When it is not written the flag stays set, so a later
+ * iteration tries again -- correct as long as no DATA has reached the ring
+ * yet, which is why Streaming_SdFirstDataWritten() gives up on the header the
+ * moment a batch lands without it (audit round 2). */
+static bool Streaming_WriteSdFirstFileHeader(size_t sdFree, size_t dataLen) {
+    if (!gSdHeaderValid || gSdHeaderLen == 0u) {
+        gSdFirstFileHeaderPending = false;
+        return false;
+    }
+    size_t len = (size_t)gSdHeaderLen;
+    if (sdFree < dataLen || sdFree - dataLen < len) {
+        return false;
+    }
+    if (sd_card_manager_WriteToBuffer((const char*)gSdHeaderBytes, len) != len) {
+        return false;
+    }
+    gSdFirstFileHeaderPending = false;
+    return true;
+}
+
+/* #1177: a batch reached the SD ring while file 1's header was still owed.
+ * Anything written after this would land behind data, so the header is given
+ * up and the miss is logged: the file is valid protobuf without metadata, as
+ * every file 1 was before #1177. */
+static void Streaming_SdFirstDataWritten(size_t sdFree, size_t dataLen) {
+    if (!gSdFirstFileHeaderPending) {
+        return;
+    }
+    gSdFirstFileHeaderPending = false;
+    LOG_E("SD: first file's protobuf metadata not written (%u B free, "
+          "%u B data) - that file has no sd_metadata (#1177)",
+          (unsigned)sdFree, (unsigned)dataLen);
 }
 
 /* #824: hand the SD task the bytes to write at the head of a newly opened
@@ -3297,7 +3536,8 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
  *     header is itself what lands at byte 0 of such a file, so writing here as
  *     well would duplicate it. Protobuf has no inline header and so no such
  *     predicate; every protobuf file from the first ROTATION onward carries
- *     its sd_metadata. */
+ *     its sd_metadata from here, and file 1 gets it from the streaming task
+ *     (#1177, Streaming_WriteSdFirstFileHeader). */
 size_t Streaming_GetSdFileHeader(const uint8_t** ppHeader) {
     if (ppHeader == NULL || !gSdHeaderValid) {
         return 0;
@@ -3366,6 +3606,14 @@ void Streaming_GetStats(StreamingStats* out) {
     taskEXIT_CRITICAL();
 }
 
+/* #1353: commands the mid-stream gate refused, reported by SYSTem:STReam:STATS?
+ * as MidStreamRefusals. Zeroed with the other session counters by
+ * Streaming_ClearStats (at START, and by STATS:CLEar), so after a stop it reads
+ * the session just ended. One consequence, accepted: a refusal during START's
+ * own pre-arm window lands before START's clear and is not counted. Incremented
+ * from both SCPI transports, so the increment is in a critical section. */
+static volatile uint32_t gMidStreamRefusals = 0u;
+
 void Streaming_ClearStats(void) {
     // Defensive: this function uses taskENTER_CRITICAL which is not safe
     // from ISR context. All current callers (SCPI handlers, Streaming_Start)
@@ -3396,6 +3644,8 @@ void Streaming_ClearStats(void) {
      *
      * It also carried a stated tradeoff ("a summary rescued this way may
      * undercount SD loss"). That tradeoff is retired rather than accepted. */
+
+    gMidStreamRefusals = 0u;  // #1353: a single aligned 32-bit store
 
     // Mid-session clearing is intentionally allowed: callers may want to
     // measure throughput over a sub-window without restarting the stream
@@ -3827,9 +4077,9 @@ void streaming_Task(void) {
          * had a separately-written one: the old gSdFileWasReady latch was
          * initialised from IsWriteReady() precisely so the SD-only header
          * block skipped it. For CSV/JSON that is right (the encoder's inline
-         * header lands there instead); for protobuf it means file 1 carries
-         * no sd_metadata, which is a pre-existing #196 gap this change
-         * deliberately does not alter. */
+         * header lands there instead); for protobuf, file 1 gets it from
+         * Streaming_WriteSdFirstFileHeader ahead of the session's first SD
+         * data (#1177). */
         if (!gSdHeaderValid && gSdExpectedThisSession) {
             Streaming_BuildSdFileHeader(pRunTimeStreamConf->Encoding);
         }
@@ -3973,6 +4223,14 @@ void streaming_Task(void) {
                 batchXportCap = sdCap;
             }
         }
+        /* #1177: while file 1's header is still owed, keep its bytes free in
+         * the SD ring when sizing this batch -- the first encode and the
+         * append test below both use it -- so the header and the batch fit
+         * together (audit rounds 2-4). batchXportCap itself is left alone: it
+         * also decides which packets can NEVER be written, and that verdict
+         * must not shrink. */
+        size_t sdHdrReserve = (hasSD && gSdFirstFileHeaderPending)
+                            ? (size_t)gSdHeaderLen : 0u;
         packetSize = 0;
         for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
             bool ainNow = !AInSampleList_IsEmpty();
@@ -4011,15 +4269,32 @@ void streaming_Task(void) {
              * min). The capped room is therefore never below
              * STREAMING_BATCH_MIN_ROOM: the same 1,024 B floor an encode on
              * this path is given today. */
+            /* #1177 (audit round 3): the FIRST encode can pack many samples --
+             * the protobuf fast path fills whatever room it gets -- so the
+             * header's reservation must bound it too, not only the appends
+             * below. Applied only while the header is owed (protobuf only, so
+             * JSON's full-capacity test is never affected) and only when the
+             * bounded room keeps the usual STREAMING_BATCH_MIN_ROOM floor, so
+             * the queue is never starved; below that the header is given up
+             * rather than the data. Bounded by the SD ring's own free space,
+             * not batchXportFree: that is a min over every active ring, so a
+             * full USB ring would read 0 and switch the bound off (audit
+             * round 4). */
+            if (batchIdx == 0 && sdHdrReserve > 0u &&
+                sdSize >= sdHdrReserve + STREAMING_BATCH_MIN_ROOM &&
+                sdSize - sdHdrReserve < encRoom) {
+                encRoom = sdSize - sdHdrReserve;
+            }
             if (batchIdx > 0) {
                 if (encRoom < STREAMING_BATCH_MIN_ROOM) {
                     break;                   // no encoder-buffer room
                 }
-                if ((packetSize + STREAMING_BATCH_MIN_ROOM) > batchXportFree) {
+                if ((packetSize + STREAMING_BATCH_MIN_ROOM + sdHdrReserve) >
+                        batchXportFree) {
                     break;                   // would overflow the smallest active ring
                 }
-                size_t ringRoom = (batchXportCap > packetSize)
-                                ? (batchXportCap - packetSize) : 0;
+                size_t ringRoom = (batchXportCap > packetSize + sdHdrReserve)
+                                ? (batchXportCap - packetSize - sdHdrReserve) : 0;
                 if (ringRoom < encRoom) {
                     encRoom = ringRoom;
                 }
@@ -4271,6 +4546,9 @@ void streaming_Task(void) {
                 //       STREAM_WRITE_RETURN_STOPPED (stop-abort, no bookkeeping).
             }
             if (hasSD) {
+                if (gSdFirstFileHeaderPending) {
+                    (void)Streaming_WriteSdFirstFileHeader(sdSize, packetSize);
+                }
                 if (pRunTimeStreamConf->ActiveInterface != StreamingInterface_SD) {
                     /* #534: multi-output — a stalled SD must never block the
                      * (healthy) USB path through this shared encoder loop.
@@ -4290,8 +4568,11 @@ void streaming_Task(void) {
                      * drop+count, mirroring the USB side of this branch.
                      * Solo-SD keeps the blocking backpressure below
                      * (#520: pool absorbs the burst; single drop point). */
-                    if (sd_card_manager_WriteToBuffer((const char*)buffer,
-                                                      packetSize) != packetSize) {
+                    size_t sdWr = sd_card_manager_WriteToBuffer(
+                            (const char*)buffer, packetSize);
+                    if (sdWr == packetSize) {
+                        Streaming_SdFirstDataWritten(sdSize, packetSize);
+                    } else {
                         /* Skip the bookkeeping when streaming was stopped
                          * mid-iteration — mirrors WriteWithRetry's STOPPED
                          * path: a non-write during the stop transition (file
@@ -4314,8 +4595,10 @@ void streaming_Task(void) {
                         LOG_E_SESSION(LOG_SESSION_SD_DROP,
                             "Streaming: SD write gave up - interface dead (10 s) or packet larger than the SD ring (#1021)");
                     }
-                    /* else: wr == packetSize (success) or
-                     *       wr == STREAM_WRITE_RETURN_STOPPED (stop-abort,
+                    else if (wr == packetSize) {
+                        Streaming_SdFirstDataWritten(sdSize, packetSize);
+                    }
+                    /* else: wr == STREAM_WRITE_RETURN_STOPPED (stop-abort,
                      *       intentional, no bookkeeping). */
                 }
             }
@@ -4522,6 +4805,48 @@ static volatile uint32_t gCfgChangeBusy = 0u;
  */
 static volatile uint32_t gSessionStartBusy = 0u;
 
+/* #1353: how many commands that are NOT allowed during a session are executing
+ * right now, on either transport. Raised and lowered by the mid-stream command
+ * gate (SCPI_DispatchEnter / SCPI_DispatchExit, SCPIInterface.c) through
+ * Streaming_TryEnterGatedCommand / Streaming_ExitGatedCommand below, and read
+ * by Streaming_BeginSessionStart, which refuses while it is non-zero.
+ *
+ * Why it exists: the gate refuses such a command while a session is live, but
+ * a command that passed the gate while the device was idle keeps running after
+ * a START on the other transport begins -- the gate is a check at entry, not a
+ * hold. Counting those commands and refusing the START while any is in flight
+ * closes that window from the other side. The test-and-raise in
+ * Streaming_TryEnterGatedCommand and the test in Streaming_BeginSessionStart are
+ * each one critical section, so a command and a START cannot both pass.
+ *
+ * A COUNT, not a flag: USB and TCP each run at most one command at a time, but
+ * one of each can be in flight together.
+ *
+ * Same width, atomicity and retained-RAM argument as gSessionStartBusy above:
+ * small enough to be GP-relative, so it lands in `.sbss` inside
+ * [_bss_begin,_bss_end] and crt0 zeroes it on every reset. A count that
+ * survived a reset non-zero would refuse every START until a power cycle, so
+ * the .map placement is re-checked for this symbol too. */
+static volatile uint32_t gGatedCommandsInFlight = 0u;
+
+/* #1353 (audit r1): the task that holds the session-start claim. Written only
+ * inside Streaming_BeginSessionStart's critical section, together with
+ * gSessionStartBusy, through Streaming_RecordSessionStartOwnerLocked(); read
+ * only by Streaming_BeginErrorEcho, and only while gSessionStartBusy is set --
+ * so a stale value after Streaming_EndSessionStart is never consulted and
+ * needs no clearing. It tells a START's OWN error (raised by the task that is
+ * starting, which cannot arm while it is busy writing) from an error on the
+ * OTHER transport, which could be overtaken by the arm. */
+static TaskHandle_t volatile gSessionStartOwner = NULL;
+
+/* Kept out of Streaming_BeginSessionStart's body on purpose: that body is the
+ * claim, and tools/lint/scpi_claim_path.py discovers the claim flag from the
+ * file-scope names it mentions. The owner is not a claim flag. Caller holds the
+ * critical section. */
+static inline void Streaming_RecordSessionStartOwnerLocked(void) {
+    gSessionStartOwner = xTaskGetCurrentTaskHandle();
+}
+
 /* --- #977: the two claims INTERLOCK --------------------------------------
  *
  * Both Begins test BOTH flags, inside the one critical section they already
@@ -4683,9 +5008,19 @@ StreamingStartClaim Streaming_BeginSessionStart(void) {
      * be outside the critical section. */
     bool cfgHeld = false;
 
+    bool gatedInFlight = false;
+
     taskENTER_CRITICAL();
     if (gSessionStartBusy != 0u) {
         result = STREAM_START_CLAIM_BUSY;
+    } else if (gGatedCommandsInFlight != 0u) {
+        /* #1353: a command that is refused during a session passed the gate
+         * while the device was idle and is still executing (on the other
+         * transport -- a transport runs one command at a time). Starting now
+         * would put that command inside the session the gate exists to keep
+         * it out of. Same remedy as the other BUSY arms: retry. */
+        result = STREAM_START_CLAIM_BUSY;
+        gatedInFlight = true;
     } else if (gCfgChangeBusy != 0u) {
         /* #977: the interlock. A guarded config change holds the other claim,
          * and both families reach PrepareStreamingBuffers.
@@ -4698,10 +5033,15 @@ StreamingStartClaim Streaming_BeginSessionStart(void) {
         cfgHeld = true;
     } else {
         gSessionStartBusy = 1u;
+        Streaming_RecordSessionStartOwnerLocked();
         result = STREAM_START_CLAIM_OK;
     }
     taskEXIT_CRITICAL();
 
+    if (gatedInFlight) {
+        LOG_E("Streaming session start refused (#1353): the other transport "
+              "is running a gated command or writing an error. Retry.");
+    }
     if (cfgHeld) {
         /* 114 characters; see the length note on the twin in
          * Streaming_BeginConfigChange. */
@@ -4717,6 +5057,116 @@ void Streaming_EndSessionStart(void) {
      * write, so no critical section is needed. It is also the ONLY writer of 0,
      * and only the holder ever calls it. Mirrors Streaming_EndConfigChange. */
     gSessionStartBusy = 0u;
+}
+
+/* --- #1353: the mid-stream command gate's two halves --------------------- */
+
+/* True while a session is live in any phase: armed or running (IsEnabled ||
+ * Running -- the same pair Streaming_BeginConfigChange refuses on, which also
+ * covers the stop window until Running clears), or starting (the session-start
+ * claim is held, which covers START's pre-arm window and both benchmark
+ * launchers). Caller holds the critical section. */
+static bool Streaming_SessionLiveLocked(const StreamingRuntimeConfig* pStreamCfg) {
+    return pStreamCfg->IsEnabled || (pStreamCfg->Running != 0u) ||
+           (gSessionStartBusy != 0u);
+}
+
+bool Streaming_TryEnterGatedCommand(void) {
+    const StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
+            BOARDRUNTIME_STREAMING_CONFIGURATION);
+    bool entered;
+
+    taskENTER_CRITICAL();
+    if (Streaming_SessionLiveLocked(pStreamCfg)) {
+        entered = false;
+    } else {
+        gGatedCommandsInFlight++;
+        entered = true;
+    }
+    taskEXIT_CRITICAL();
+    return entered;
+}
+
+void Streaming_ExitGatedCommand(void) {
+    /* A read-modify-write, so it needs the section the store-only releases of
+     * the two claims do not. Guarded against underflow: an unmatched exit is a
+     * bug in the caller, and a count wrapped to 0xFFFFFFFF would refuse every
+     * START until reset, which is a far worse failure than the bug itself. */
+    taskENTER_CRITICAL();
+    if (gGatedCommandsInFlight != 0u) {
+        gGatedCommandsInFlight--;
+    }
+    taskEXIT_CRITICAL();
+}
+
+void Streaming_NoteMidStreamRefusal(void) {
+    taskENTER_CRITICAL();
+    gMidStreamRefusals++;
+    taskEXIT_CRITICAL();
+}
+
+uint32_t Streaming_GetMidStreamRefusals(void) {
+    return gMidStreamRefusals;
+}
+
+/* #1353: may this transport write its in-band "**ERROR" line now?
+ *
+ * The line must never land inside a stream on the same transport. A check of
+ * "is a session armed on me?" alone is not enough (audit r1): it reads false in
+ * a START's pre-arm window, and the START -- on the other transport -- can then
+ * arm before the line is written. So the decision and the write are serialized
+ * against arming, all in one critical section here:
+ *
+ *  - another task holds the session-start claim: QUIET. Its session is about
+ *    to arm, or is re-arming as a restart, and the interface it will use is
+ *    not settled yet (SCPI_StartStreamingClaimed writes ActiveInterface before
+ *    it arms), so no transport can be ruled out.
+ *  - a session is armed or running on this transport: QUIET.
+ *  - this task holds the claim (a START's own error): WRITE. The same task
+ *    does the arming, so it cannot arm while it is writing.
+ *  - otherwise (idle, or armed on the other transport): WRITE, counted in
+ *    flight like a gated command, so Streaming_BeginSessionStart refuses BUSY
+ *    until the caller calls Streaming_ExitGatedCommand() after its write. With
+ *    no claim held, ActiveInterface cannot change: its setter is gated, and
+ *    the only other writer runs inside the claim.
+ *
+ * Returns true when the caller may write; *pCounted then says whether it must
+ * call Streaming_ExitGatedCommand() once the write is done. */
+static bool Streaming_BeginErrorEcho(bool wifiTransport, bool* pCounted) {
+    const StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
+            BOARDRUNTIME_STREAMING_CONFIGURATION);
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    bool mayWrite;
+
+    *pCounted = false;
+    taskENTER_CRITICAL();
+    const bool armed = pStreamCfg->IsEnabled || (pStreamCfg->Running != 0u);
+    const StreamingInterface active = pStreamCfg->ActiveInterface;
+    const bool onMe = wifiTransport
+            ? (active == StreamingInterface_WiFi)
+            : ((active == StreamingInterface_USB) ||
+               (active == StreamingInterface_UsbAndSd));
+    if ((gSessionStartBusy != 0u) && (gSessionStartOwner != self)) {
+        mayWrite = false;
+    } else if (armed && onMe) {
+        mayWrite = false;
+    } else if (gSessionStartBusy != 0u) {
+        mayWrite = true;
+    } else {
+        gGatedCommandsInFlight++;
+        *pCounted = true;
+        mayWrite = true;
+    }
+    taskEXIT_CRITICAL();
+    return mayWrite;
+}
+
+bool Streaming_BeginUsbErrorEcho(bool* pCounted) {
+    return Streaming_BeginErrorEcho(false, pCounted);
+}
+
+bool Streaming_BeginWifiErrorEcho(bool* pCounted) {
+    return Streaming_BeginErrorEcho(true, pCounted);
 }
 
 /* #730: the rate the hardware ACTUALLY runs, in millihertz.

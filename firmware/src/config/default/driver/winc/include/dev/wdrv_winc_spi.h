@@ -42,7 +42,8 @@ Microchip or any third party.
 
 // DAQiFi patch sentinel — build fails if Harmony/MCC overwrites this file.
 // Re-apply patches from: https://github.com/daqifi/daqifi-nyquist-firmware/wiki/Harmony-Driver-Patches
-// Changes: static alignedBuffer[] → CoherentPool pointer, added SetBuffer/WaitIdle
+// Changes: static alignedBuffer[] → CoherentPool pointer, added SetBuffer/IdleForSwap + per-direction busy flags (#1279);
+//          add-retry give-up statistics (#1234)
 #define DAQIFI_WINC_SPI_PATCHED 1
 
 #include "system/ports/sys_ports.h"
@@ -255,23 +256,42 @@ void WDRV_WINC_SPI_SetBuffer(uint8_t* buf, uint32_t size);
 //*******************************************************************************
 /*
   Function:
-    bool WDRV_WINC_SPI_WaitIdle(uint32_t timeout_ms)
+    bool WDRV_WINC_SPI_IdleForSwap(void)
 
   Summary:
-    Waits until no SPI DMA transfers are in flight.
+    True when no SPISend/SPIReceive is using the DMA staging buffer.
 
   Description:
-    Polls the SPI transfer handles until both TX and RX are idle.
-    Must be called before CoherentPool_Reset() to prevent DMA
-    corruption from in-flight WINC1500 control-plane transfers.
-
-  Parameters:
-    timeout_ms - Maximum time to wait in milliseconds
-
-  Returns:
-    true if idle, false if timeout
+    #1279 (DAQiFi). Meaningful ONLY with the scheduler suspended (or in a
+    critical section), and only if WDRV_WINC_SPI_SetBuffer runs before it
+    resumes: transfers start from several tasks at any time, so "idle" is true
+    only at the instant it is read. Covers the whole use of the buffer,
+    including the copy before the SPI transfer handle is set and the copy
+    after the DMA completes.
  */
 
-bool WDRV_WINC_SPI_WaitIdle(uint32_t timeout_ms);
+bool WDRV_WINC_SPI_IdleForSwap(void);
+
+/* DAQiFi addition (#1234): how often a WINC transfer gave up after the whole
+ * DRV_SPI add-retry budget (the bus stayed locked by another client), and how
+ * close the successful adds came to it.
+ *
+ * Times are milliseconds since boot from the 32-bit tick (1 kHz), so they wrap
+ * every 2^32 ms, about 49.7 days. ringMs[] is oldest first and holds ringCount
+ * valid entries. Task context only. */
+#define WDRV_WINC_SPI_EXH_RING_LEN    16U
+typedef struct
+{
+    uint32_t tx;         /* send give-ups since boot */
+    uint32_t rx;         /* receive give-ups since boot */
+    uint32_t lastMs;     /* time of the latest give-up, 0 if none */
+    uint32_t retryMax;   /* most retries a SUCCESSFUL add needed */
+    uint32_t ringCount;  /* valid entries in ringMs[] */
+    uint32_t ringMs[WDRV_WINC_SPI_EXH_RING_LEN];
+} WDRV_WINC_SPI_EXHAUST_STATS;
+void WDRV_WINC_SPI_GetExhaustStats(WDRV_WINC_SPI_EXHAUST_STATS* const out);
+/* Zero the above. Call once before the scheduler starts: .bss is not zeroed
+ * on every reset (#409). */
+void WDRV_WINC_SPI_ExhaustStatsReset(void);
 
 #endif /* WDRV_WINC_SPI_H */
