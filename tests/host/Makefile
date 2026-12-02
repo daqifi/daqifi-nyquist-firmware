@@ -261,7 +261,7 @@ SD1124_CANON := 10
 # every caller was a join, and this is where the proxy stops holding. If a
 # future edit makes joins EXCEED the accessor count, that is still the defect.
 # 10 -> 11 at r30, the accessor call in that same join -- see SD1124_CANON.
-# 11 -> 12 at r40 (finding 2): sd_ScanTargetDirsLessOneBucket takes the
+# 11 -> 12 at r40 (finding 2): sd_NextTargetDirLessOneBucket takes the
 # configured directory's canonical length to locate its OWN bucket component
 # ("<dir>/" is dirLen + 1 bytes) and formats nothing from it -- the r22 class,
 # accessor +1, joins +0. Its paths come from sd_BuildBucketPath, which is
@@ -742,7 +742,8 @@ REALSCAN1124_BIN := run_1124_r40_real_scan
 REALSCAN1124_GEN := gen_1124_r40_splice.h
 REALSCAN1124_FUNCS := sd_leafExtension sd_BuildBucketPath sd_DirLeafIsBucket \
                       sd_NameSubdirChainLen sd_ScanBaseAndNameSubdir \
-                      sd_BuildTargetDir sd_ScanTargetDirsLessOneBucket \
+                      sd_BuildTargetDir typedef:sd_LessOneBucketCursor \
+                      sd_NextTargetDirLessOneBucket \
                       sd_ScanForeignManifests \
                       sd_NameIsRotationPartOfExistingManifest
 # #1124 r11 finding 4: the bucket-name prefix the test's guard must match, read
@@ -3059,12 +3060,13 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	      exit 1;; \
 	 esac; \
 	 case "$$pp" in \
-	   *"if (!sd_BuildTargetDir(tdir, sizeof(tdir), dir, b, file, chainLen)) {"*"const sd_InspectResult out = sd_ScanOneDirectory(tdir, needle);"*) ;; \
+	   *"if (!sd_BuildTargetDir(out, outLen, dir, c->bucket, file, chainLen)) {"*"out = sd_ScanOneDirectory(tdir, needle);"*) ;; \
 	   *) echo "ERROR: #1124 r40 PIN 26e: the target-directory scan no longer"; \
 	      echo "       reads a directory built WITH the name's subdirectory chain."; \
-	      echo "       sd_ScanTargetDirsLessOneBucket is the one direct caller of"; \
-	      echo "       sd_ScanOneDirectory outside the wrapper, and that is only"; \
-	      echo "       correct because sd_BuildTargetDir has already appended the"; \
+	      echo "       sd_ScanForeignManifests reads each directory that"; \
+	      echo "       sd_NextTargetDirLessOneBucket yields -- the one direct call"; \
+	      echo "       outside the wrapper, correct only because sd_BuildTargetDir"; \
+	      echo "       has already appended the"; \
 	      echo "       chain; routing it through the wrapper would append it twice."; \
 	      exit 1;; \
 	 esac; \
@@ -3919,7 +3921,7 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# r28 alias read directly above and the r14 delimiter guard -- the question
 	@# is whether a byte with a given value appears ANYWHERE, and stripping a
 	@# trailing or doubled separator can neither add nor remove one.
-	@# 23 -> 24 at #1124 r40 (finding 2): sd_ScanTargetDirsLessOneBucket reads
+	@# 23 -> 24 at #1124 r40 (finding 2): sd_NextTargetDirLessOneBucket reads
 	@# the configured directory once. CLASSIFICATION: canonicalisation-DEPENDENT
 	@# and callee-canonicalised at BOTH uses -- SdManifest_CanonicalDirLen()
 	@# directly (for the offset of our own bucket component), and

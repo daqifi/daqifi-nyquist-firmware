@@ -184,19 +184,25 @@ TEST(a_leading_bucket_component_is_not_removed) {
     ASSERT_FALSE(visited("D"));
 }
 
-/* A FAULT from a directory read stops the scan and is reported as a FAULT,
- * not converted into CLEAR by the new pass. */
+/* The new pass stops at the first non-CLEAR verdict and reports it as is:
+ * the owning directory is the LAST one read, nothing after it. */
 TEST(the_new_pass_propagates_the_first_non_clear_verdict) {
     reset_world("D/P001/sub", "exp-5.csv");
     gOwnerDir = "D/sub";
-    {
-        const unsigned before = gVisitedN;
-        ASSERT_EQ(sd_ScanTargetDirsLessOneBucket(NULL), SD_INSPECT_HAZARD);
-        /* One assertion, short-circuited: on a scan that read nothing the
-         * index below would be gVisited[-1]. */
-        ASSERT_TRUE((gVisitedN > before)
-                    && (strcmp(gVisited[gVisitedN - 1], "D/sub") == 0));
-    }
+    ASSERT_EQ(sd_ScanForeignManifests(NULL), SD_INSPECT_HAZARD);
+    /* One assertion, short-circuited: on a scan that read nothing the index
+     * below would be gVisited[-1]. */
+    ASSERT_TRUE((gVisitedN > 0u)
+                && (strcmp(gVisited[gVisitedN - 1], "D/sub") == 0));
+}
+
+/* The iterator yields each candidate once: for an inner bucket component the
+ * same "<dir less it>/<chain>" is not produced again per bucket index other
+ * than through our own buckets' distinct paths. */
+TEST(the_iterator_yields_d_sub_exactly_once) {
+    reset_world("D/P001/sub", "exp-5.csv");
+    ASSERT_EQ(sd_ScanForeignManifests(NULL), SD_INSPECT_CLEAR);
+    ASSERT_EQ(visited_count("D/sub"), 1u);
 }
 
 /* ---- finding 3 ----------------------------------------------------------- */
@@ -258,6 +264,7 @@ int main(void) {
     RUN(the_removal_is_applied_inside_our_own_buckets);
     RUN(a_leading_bucket_component_is_not_removed);
     RUN(the_new_pass_propagates_the_first_non_clear_verdict);
+    RUN(the_iterator_yields_d_sub_exactly_once);
     RUN(r39_a_dotted_directory_is_not_read_as_a_rotation_part);
     RUN(r39_a_dotted_directory_no_longer_hides_a_real_owner);
     RUN(an_ordinary_part_name_still_finds_its_owner);

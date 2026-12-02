@@ -3720,7 +3720,7 @@ static bool sd_DirLeafIsBucket(const char *dir, size_t dirLen, size_t *cutOut) {
  * ⛔ #1124 r40 finding 2 REFUTES "ONLY THREE" BELOW: a bucket component can
  * sit ANYWHERE in the configured directory or the name's chain, not just at
  * D's leaf, and the owner then lives where that component is removed. See
- * sd_ScanTargetDirsLessOneBucket, which covers the general case; the text
+ * sd_NextTargetDirLessOneBucket, which covers the general case; the text
  * below is kept as the history of the three cases it started from.
  *
  * A manifest is only ever created at sd_SessionManifestPath(), i.e. in whatever
@@ -3890,54 +3890,62 @@ static bool sd_BuildTargetDir(char *out, size_t outLen, const char *dir,
     return true;
 }
 
-static sd_InspectResult __attribute__((noinline))
-sd_ScanTargetDirsLessOneBucket(const char *needle) {
+/* The enumeration state, one cursor per pass. SD_TASK_SCRATCH for the same
+ * reason as the buffers: single task, no recursion. */
+typedef struct {
+    uint32_t bucket;    /* target directory: <dir>/[P<bucket>]/<chain> */
+    size_t   from;      /* where the next bucket component search starts */
+} sd_LessOneBucketCursor;
+
+/* Write the next directory to read into `out`: 1 = written, 0 = enumeration
+ * finished, -1 = a target directory could not be built (UNREACHABLE: see
+ * below; the caller fails CLOSED on it).
+ *
+ * ⚠ AN ITERATOR, NOT A SCANNER, AND THAT IS A STACK DECISION. The SD task's
+ * deepest static chain runs ProcessState -> sd_ScanForeignManifests ->
+ * <scan helper> -> sd_ScanOneDirectory -> FatFs. A helper that called
+ * sd_ScanOneDirectory itself would put its own frame on that chain (80 B at
+ * -O3, measured, against 56 B for sd_ScanBaseAndNameSubdir, the frame it
+ * would sit beside) and deepen the worst case by 24 B. This one returns before
+ * the directory is read, so its frame is never live under FatFs; noinline
+ * keeps it that way. */
+static int __attribute__((noinline))
+sd_NextTargetDirLessOneBucket(sd_LessOneBucketCursor *c, char *out,
+                              size_t outLen) {
     const char *dir = gpSDCardSettings->directory;
     const char *file = gpSDCardSettings->file;
     const size_t chainLen = sd_NameSubdirChainLen(file);
     const size_t dirLen = SdManifest_CanonicalDirLen(dir);
-    uint32_t b;
 
-    for (b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
-        SD_TASK_SCRATCH char tdir[SD_SCAN_SUBDIR_PATH_MAX];
+    for (; c->bucket <= SD_CARD_MANAGER_MAX_BUCKET; c->bucket++, c->from = 1u) {
         /* Our own bucket component starts right after "<dir>/". */
-        const size_t keep = (b == 0u) ? (size_t)-1 : (dirLen + 1u);
-        size_t from = 1u;
-        for (;;) {
-            size_t len;
-            size_t end;
-            size_t cut = 0u;
-            if (!sd_BuildTargetDir(tdir, sizeof(tdir), dir, b, file,
-                                   chainLen)) {
-                /* UNREACHABLE: SD_SCAN_SUBDIR_PATH_MAX is sized for a bucket
-                 * path plus the chain (see its definition). Fail CLOSED all
-                 * the same -- an unbuilt path is an unscanned directory. */
-                return SD_INSPECT_FAULT;
-            }
-            len = strlen(tdir);
-            for (end = from; end <= len; end++) {
-                if ((end == len || tdir[end] == '/')
-                        && sd_DirLeafIsBucket(tdir, end, &cut)
-                        && (cut != keep)) {
-                    break;
-                }
-            }
-            if (end > len) {
-                break;                  /* no further bucket component */
-            }
-            from = end + 1u;
-            /* Drop "/<component>": tdir[cut-1] is its separator, and cut >= 1
-             * because sd_DirLeafIsBucket refuses a leading component. */
-            memmove(tdir + (cut - 1u), tdir + end, (len - end) + 1u);
-            {
-                const sd_InspectResult out = sd_ScanOneDirectory(tdir, needle);
-                if (out != SD_INSPECT_CLEAR) {
-                    return out;
-                }
+        const size_t keep = (c->bucket == 0u) ? (size_t)-1 : (dirLen + 1u);
+        size_t len;
+        size_t end;
+        size_t cut = 0u;
+        if (!sd_BuildTargetDir(out, outLen, dir, c->bucket, file, chainLen)) {
+            /* UNREACHABLE: SD_SCAN_SUBDIR_PATH_MAX is sized for a bucket path
+             * plus the chain (see its definition). An unbuilt path is an
+             * unscanned directory, so the caller fails CLOSED. */
+            return -1;
+        }
+        len = strlen(out);
+        for (end = c->from; end <= len; end++) {
+            if ((end == len || out[end] == '/')
+                    && sd_DirLeafIsBucket(out, end, &cut)
+                    && (cut != keep)) {
+                break;
             }
         }
+        if (end <= len) {
+            c->from = end + 1u;
+            /* Drop "/<component>": out[cut-1] is its separator, and cut >= 1
+             * because sd_DirLeafIsBucket refuses a leading component. */
+            memmove(out + (cut - 1u), out + end, (len - end) + 1u);
+            return 1;
+        }
     }
-    return SD_INSPECT_CLEAR;
+    return 0;
 }
 
 static sd_InspectResult sd_ScanForeignManifests(const char *needle) {
@@ -4030,7 +4038,21 @@ static sd_InspectResult sd_ScanForeignManifests(const char *needle) {
      * <parent>/<chain>); the look-up also reads the bare parent, and is left
      * as it was rather than folded in here. */
     if (out == SD_INSPECT_CLEAR) {
-        out = sd_ScanTargetDirsLessOneBucket(needle);
+        SD_TASK_SCRATCH char tdir[SD_SCAN_SUBDIR_PATH_MAX];
+        SD_TASK_SCRATCH sd_LessOneBucketCursor cur;
+        int more;
+        cur.bucket = 0u;
+        cur.from = 1u;
+        while ((more = sd_NextTargetDirLessOneBucket(&cur, tdir,
+                                                     sizeof(tdir))) > 0) {
+            out = sd_ScanOneDirectory(tdir, needle);
+            if (out != SD_INSPECT_CLEAR) {
+                return out;
+            }
+        }
+        if (more < 0) {
+            out = SD_INSPECT_FAULT;
+        }
     }
     return out;
 }
