@@ -23,6 +23,55 @@ The streaming start/stop/query commands consolidated into the `SYST:STR:*` names
 
 New code, docs, and the wiki should use the canonical forms. Existing client libraries (`daqifi-python-core`, `daqifi-core` (.NET), `daqifi-java-api`, etc.) continue to work without changes; migrate them on their own schedule. The legacy aliases will not be removed without a separate, scheduled deprecation cycle (months out, with explicit comm to client maintainers).
 
+#### Mid-stream command gate (#1353)
+
+While a session is live (`IsEnabled`, `Running`, or START's own pre-arm
+window), every command is refused with **`-221 Settings conflict`** unless its
+table row is tagged:
+
+| tag | rows | behaviour |
+|---|---|---|
+| `SCPI_TAG_STREAM_OK` | queries that touch no bus, heap or SD path (the #670 threshold, DIO counter/event, `PRECision?`, status-event and SD/echo/cal state reads among them); the two stop spellings; the output writes (DIO `DIRection`/`STATe`, PWM, `SOURce:VOLTage:LEVel`, `CONFigure:DAC:UPDATE`); the live-measurement clears (`STATS:CLEar`, `CONFigure:ADC:THREshold:CLEar`, `DIO:COUNter:CLEar`) | always runs |
+| `SCPI_TAG_SESSION` | `SYSTem:STReam:START`, `SYSTem:StartStreamData`, `SYSTem:STReam:THRoughput`, `SYSTem:STReam:WIFI:FINd?` | runs; `Streaming_BeginSessionStart` decides. A START while streaming is allowed only as a restart |
+| `SCPI_TAG_STANDBY` | `SYSTem:POWer:STATe` | value `0` (standby) runs mid-stream, uncounted, like a stop; `1` and `2` behave as untagged. Value-checked by `SCPI_GatePassesUncounted` (`SCPIGateValue.h`) |
+| (none) | everything else: `SYSTem:REboot`, the rename/save setters, every SD command but `ENAble?`/`MAXSize?`, and the `CONFigure:VOLTage:PRECision` setter (stop first; the #832 config claim already refused it mid-stream with `-200`, and the gate now refuses it first with `-221`) | refused mid-stream; when idle, runs and is counted in flight |
+
+- **Where:** `SCPI_DispatchEnter` / `SCPI_DispatchExit` (`SCPIInterface.c`),
+  called from libscpi's `processCommand` (a vendored patch, see
+  `BUILD_AND_TOOLCHAIN.md`). The tag is read from `context->param_list.cmd`,
+  so the table is the only list.
+- **Atomicity:** the test (no session live) and the in-flight increment are one
+  critical section (`Streaming_TryEnterGatedCommand`). `Streaming_BeginSessionStart`
+  refuses `BUSY` while the in-flight count is non-zero, so a START on the other
+  transport cannot arm a session around a running setter. The per-command
+  claims (`Streaming_BeginConfigChange` and friends) stay; the gate is the
+  uniform front door, not a substitute for them.
+- **Visibility:** the refusal goes on the issuing transport's error queue
+  (`SYSTem:ERRor?`), the first one per session is logged
+  (`SYSTem:LOG?`), and all are counted in `SYST:STR:STATS?`'s
+  `MidStreamRefusals`. `SCPI_RejectCfgClaim` answers `-221` too (it was
+  `-200`).
+- **Quiet in-band errors:** while a transport carries the stream (USB for
+  `USB`/`UsbAndSd`, TCP for `WiFi`), its `.error` callback does not write the
+  `**ERROR` line into the data stream; the queue, ESR and `SYSTem:ERRor?` are
+  unchanged, and idle behaviour is unchanged. The decision and the write are
+  serialized against a START arming (`Streaming_BeginErrorEcho`): a line that
+  is written is counted in flight, so a START on the other transport answers
+  `BUSY` until it is out. While the OTHER transport holds the session-start
+  claim, no line is written on either transport, because the interface that
+  session will use is not settled until it arms. A START's own errors are
+  still written on its own transport, before it arms.
+- **Pinned by** `tools/lint/scpi_stream_gate.py` (CI: `scpi-stream-gate.yml`):
+  the tag sets in both directions (and that only `POW:STAT` carries
+  `STANDBY`, value-checked, with Enter and Exit sharing one predicate), that
+  no non-stop `STREAM_OK` callback
+  reaches `pvPortMalloc`, `uxTaskGetSystemState`, `WDRV_*`, `m2m_*`,
+  `BQ24297_*` or `sd_card_manager_*` (a few struct-read accessors exempt and
+  re-verified each run), the hook's placement in `processCommand`, and that
+  each error callback asks `Streaming_Begin*ErrorEcho` before writing and
+  releases a counted echo after. `tools/lint/scpi_wiki_sync.py` compares the wiki's
+  "Allowed while streaming" table with the tags.
+
 #### `SYSTem:MEMory:*` claim-path gate
 
 `tools/lint/scpi_claim_path.py` (CI: `.github/workflows/scpi-claim-path.yml`)

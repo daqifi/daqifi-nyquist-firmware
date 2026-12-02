@@ -51,6 +51,12 @@
 /* ---- FreeRTOS stand-ins ---- */
 typedef uint32_t TickType_t;
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+#define portTICK_PERIOD_MS 1U
+/* The driver's #1234 give-up statistics use short critical sections. They
+ * never block, so they are not violations; single-threaded here, they are
+ * no-ops. */
+#define taskENTER_CRITICAL() ((void)0)
+#define taskEXIT_CRITICAL()  ((void)0)
 static TickType_t gTick;
 static int gSuspendDepth;
 static int gViolations;          /* something that may block ran while suspended */

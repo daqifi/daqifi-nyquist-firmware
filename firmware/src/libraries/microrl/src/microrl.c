@@ -424,6 +424,7 @@ void microrl_init (microrl_t * pThis, MicrorlPrintFxn print)
     pThis->terminalPos = 0;
 
 	pThis->execute = NULL;
+	pThis->line_done = NULL;  // DAQiFi (fw#1265)
 	pThis->get_completion = NULL;
 #ifdef _USE_CTLR_C
 	pThis->sigint = NULL;
@@ -452,6 +453,13 @@ void microrl_set_complete_callback (microrl_t * pThis, MicrorlCompleteFxn get_co
 void microrl_set_execute_callback (microrl_t * pThis, MicrorlExecuteFxn execute)
 {
 	pThis->execute = execute;
+}
+
+//*****************************************************************************
+// DAQiFi modification (fw#1265 round 4)
+void microrl_set_line_done_callback (microrl_t * pThis, MicrorlLineDoneFxn line_done)
+{
+	pThis->line_done = line_done;
 }
 #ifdef _USE_CTLR_C
 //*****************************************************************************
@@ -648,6 +656,13 @@ void new_line_handler(microrl_t * pThis){
     
     // Start the next line
     microrl_clear(pThis);
+
+    // DAQiFi modification (fw#1265 round 4): the command line is over, its
+    // replies are queued and the next prompt is written. Exactly once per line.
+    if (pThis->line_done != NULL)
+    {
+        pThis->line_done(pThis);
+    }
 }
 
 //*****************************************************************************
