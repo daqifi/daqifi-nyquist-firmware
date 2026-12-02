@@ -239,6 +239,36 @@ _Static_assert(SD_BUCKET_PATH_MAX <= SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1u,
 _Static_assert(SD_SCAN_SUBDIR_PATH_MAX <= SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1u,
                "#1124: the subdir-path bound grew past the old buffer");
 
+/* #1124 STACK: SD_TASK_SCRATCH puts a buffer in static storage instead of on
+ * the SD task's stack. The manifest gate's scan chain (ProcessState ->
+ * sd_TargetSafeToOpenForWrite -> sd_ScanForeignManifests ->
+ * sd_ScanBaseAndNameSubdir -> sd_ScanOneDirectory -> sd_ManifestRecordsName)
+ * carried ~1.5 KB of path, line and SYS_FS_FSTAT buffers on top of FatFs, and
+ * left SDCardTask 8 words of headroom on the bench (main: 448).
+ *
+ * ONLY the buffers that set a frame on the deepest chains carry it, chosen by
+ * measuring the -O3 frames (-fstack-usage) with each group reverted, because
+ * every one costs its full size in RAM permanently while saving stack only if
+ * it is on the worst chain. Two groups measured as not paying and stay on the
+ * stack. sd_TargetSafeToOpenForWrite's own buffers: it calls the two
+ * stale-manifest helpers, so their stat buffers nest inside its frame once all
+ * three are inlined into ProcessState (1360 B with both sets automatic); making
+ * EITHER set static brings it to 1040-1072 B, so only the smaller set -- the
+ * helpers' two SYS_FS_FSTATs -- is static. And sd_EnterBucket/CountDirEntries:
+ * 336 B, the same frame main has. The RAM is paid for in StreamingBufferPool.c.
+ *
+ * Valid ONLY because every function that uses it is reached solely from
+ * sd_card_manager_ProcessState(), whose two callers are both app_SDCardTask
+ * (its loop and app_SDCard_GracefulShutdown -- "we ARE the SD task"), and
+ * because none of those functions recurses or is entered twice on one stack:
+ * each buffer belongs to exactly one function, so a caller's buffer handed to
+ * a callee (e.g. `sub` -> sd_ScanOneDirectory's `dir`) is never the callee's
+ * own. Before using it in a new function, or calling one of these functions
+ * from anything but the SD task, check both properties -- a second task here
+ * would share the buffer. Every declaration that relied on stack contents
+ * still writes before it reads, as it had to when the buffer was automatic. */
+#define SD_TASK_SCRATCH static
+
 #define SD_SESSION_MANIFEST_PATH_MAX \
         (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX \
          + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX \
@@ -2830,7 +2860,7 @@ typedef enum {
 /* #1124 r21: the out-param is gone -- see sd_InspectResult above. CLEAR means
  * "ours to destroy", HAZARD "something else is there", FAULT "could not tell". */
 static sd_InspectResult sd_InspectManifestPathOverwritable(const char *path) {
-    SYS_FS_FSTAT st;
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
     if (SYS_FS_FileStat(path, &st) != SYS_FS_RES_SUCCESS) {
         SYS_FS_ERROR e = SYS_FS_Error();
@@ -2860,7 +2890,7 @@ static sd_InspectResult sd_InspectManifestPathOverwritable(const char *path) {
         return SD_INSPECT_CLEAR;    /* nothing there to be destroyed either way */
     }
 
-    char peek[SD_MANIFEST_LINE_MAX];
+    SD_TASK_SCRATCH char peek[SD_MANIFEST_LINE_MAX];
     SYS_FS_HANDLE probeHandle = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ);
     size_t peekRead;
 
@@ -2945,7 +2975,7 @@ static sd_InspectResult sd_InspectManifestPathOverwritable(const char *path) {
  * would truncate the tail -- the part that says what went wrong.
  */
 static sd_InspectResult sd_RemoveStaleManifestAt(const char *path) {
-    SYS_FS_FSTAT st;
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
     if (SYS_FS_FileStat(path, &st) != SYS_FS_RES_SUCCESS) {
         /* ⛔ #1124 r20 (:2246): A STAT FAULT IS NOT AN ABSENCE. This returned
@@ -3115,7 +3145,7 @@ static sd_InspectResult sd_NameIsRotationPartOfExistingManifest(const char *name
          * already exceed their own documented limits. */
         return SD_INSPECT_CLEAR;
     }
-    SYS_FS_FSTAT st;
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
     if (SYS_FS_FileStat(owner, &st) == SYS_FS_RES_SUCCESS) {
         return SD_INSPECT_HAZARD;       /* an existing manifest owns this base */
@@ -3227,8 +3257,8 @@ static sd_InspectResult sd_ManifestRecordsName(const char *manifestPath,
      * because this runs on app_SDCardTask, whose stack is 1024 words with a
      * profiled 468-word peak (app_freertos.c) -- 256 + SD_MANIFEST_LINE_MAX
      * keeps the addition well inside that margin. */
-    char chunk[SD_MANIFEST_PEEK_CHUNK];
-    char line[SD_MANIFEST_LINE_MAX];
+    SD_TASK_SCRATCH char chunk[SD_MANIFEST_PEEK_CHUNK];
+    SD_TASK_SCRATCH char line[SD_MANIFEST_LINE_MAX];
     size_t lineLen = 0u;
     uint32_t lines = 0u;
     uint32_t bytesRead = 0u;
@@ -3477,12 +3507,12 @@ static sd_InspectResult sd_ScanOneDirectory(const char *dir,
      * this firmware can write. Only `path` receives a foreign leaf, so only
      * `path` is sized from the filesystem's capacity (#1124 r36) -- widening
      * both would have cost twice the stack for no reach. */
-    char ownPath[SD_SESSION_MANIFEST_PATH_MAX];
-    char path[SD_SCAN_PATH_MAX];
+    SD_TASK_SCRATCH char ownPath[SD_SESSION_MANIFEST_PATH_MAX];
+    SD_TASK_SCRATCH char path[SD_SCAN_PATH_MAX];
     const size_t dirLen = SdManifest_CanonicalDirLen(dir);
     uint32_t scanned = 0u;
     sd_InspectResult out = SD_INSPECT_CLEAR;
-    SYS_FS_FSTAT st;
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
 
     if (!sd_SessionManifestPath(ownPath, sizeof(ownPath))) {
         /* Cannot name our own manifest, so nothing read below could be
@@ -3744,7 +3774,7 @@ static sd_InspectResult sd_ScanBaseAndNameSubdir(const char *base,
         return out;
     }
     {
-        char sub[SD_SCAN_SUBDIR_PATH_MAX];
+        SD_TASK_SCRATCH char sub[SD_SCAN_SUBDIR_PATH_MAX];
         const size_t baseLen = SdManifest_CanonicalDirLen(base);
         const int w = snprintf(sub, sizeof(sub), "%.*s/%.*s",
                                (int)baseLen, base, (int)chainLen, file);
@@ -3807,7 +3837,7 @@ static sd_InspectResult sd_ScanForeignManifests(const char *needle) {
     if (sd_DirLeafIsBucket(dir, dirLen, &cut)) {
         /* Look UP: a session configured at the parent wrote into this bucket
          * and recorded it from up there. */
-        char parent[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u];
+        SD_TASK_SCRATCH char parent[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u];
         const size_t parentLen = cut - 1u;      /* drop the separator */
         /* #1124 r38: parentLen < dirLen <= the settings field's capacity, and
          * parent[] is that capacity + 1, so this is always true -- see the
@@ -3832,7 +3862,7 @@ static sd_InspectResult sd_ScanForeignManifests(const char *needle) {
         uint32_t b;
         for (b = 1u; (b <= SD_CARD_MANAGER_MAX_BUCKET)
                      && (out == SD_INSPECT_CLEAR); b++) {
-            char child[SD_BUCKET_PATH_MAX];
+            SD_TASK_SCRATCH char child[SD_BUCKET_PATH_MAX];
             if (!sd_BuildBucketPath(child, sizeof(child), dir, b)) {
                 /* ⛔ #1124 r38: UNREACHABLE BY CONSTRUCTION, and the earlier
                  * comment here ("cannot name it: nothing to read") stated the
@@ -4530,7 +4560,7 @@ static void sd_AppendManifestLine(void) {
      *
      * SdManifest_RelativeName() had no other caller and is gone. */
     uint32_t crc = CRC32_Finalize(gSDCardData.fileCrcRunning);
-    char line[SD_MANIFEST_LINE_MAX];
+    SD_TASK_SCRATCH char line[SD_MANIFEST_LINE_MAX];
     int lineLen = SdManifest_FormatLine(line, sizeof(line),
                                         gSDCardData.filePath,
                                         gSDCardData.currentFileBytes, crc,
