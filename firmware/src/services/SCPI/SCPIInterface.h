@@ -115,9 +115,29 @@ extern "C" {
     void SCPI_DrainDeferredSdError(scpi_t *context);
 
     /**
+     * @brief fw#1265 round 4: a transport's command line is over (its execute
+     *        callback returned and the next prompt is written). Starts a TAGGED
+     *        SD:GET that armed as pending on THIS context, or resolves it with
+     *        an SCPI error if it can no longer start. No-op when nothing is
+     *        pending for this context -- every untagged line.
+     * @param context The transport's own SCPI context.
+     */
+    void SCPI_StorageSDGetLineEnd(scpi_t *context);
+
+    /**
+     * @brief #1279: re-partition to the idle layout if a stream that SD did
+     *        not consume left the SD circular / DMA write buffer small.
+     *        Takes the streaming config-change claim; call from SCPI task
+     *        context only, before arming an SD operation.
+     * @return true if the SD buffers are at idle size (already or now),
+     *         false if they are small and could not be restored.
+     */
+    bool SCPI_RestoreIdleSdBuffers(void);
+
+    /**
      * Size of the shared SCPI response scratch buffer. Sized to hold the
-     * largest known SCPI response (DaqifiOutMessage protobuf, currently
-     * 2008 bytes). All callers that need ≥256 B of scratch should use this
+     * largest known SCPI response (DaqifiOutMessage protobuf; see
+     * DaqifiOutMessage_size, asserted against this in SCPIInterface.c). All callers that need ≥256 B of scratch should use this
      * buffer rather than stack-allocating, especially those reachable on
      * the TCP path where WifiTask stack is tight (see #347).
      */
@@ -314,6 +334,11 @@ extern "C" {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     }
 
+    /* #1353: the command-table tags (SCPI_TAG_STREAM_OK, SCPI_TAG_SESSION,
+     * SCPI_TAG_STANDBY) and the gate's value check live in SCPIGateValue.h,
+     * so tests/host can compile the real decision. */
+    #include "services/SCPI/SCPIGateValue.h"
+
     /**
      * #847: report a refused streaming config-change claim.
      *
@@ -321,7 +346,7 @@ extern "C" {
      * take the claim BEFORE it looks at its arguments, and must report every
      * outcome from inside it. Mid-stream that makes the refusal independent of
      * the argument: `CONF:ADC:SAMC:DEDicated 99999` and `CONF:ADC:SAMC:DEDicated 5`
-     * both answer -200, and a client reading the error queue learns the one
+     * both answer -221 (-200 before #1353), and a client reading the error queue learns the one
      * fact it can act on -- the device is streaming -- instead of being sent to
      * re-check a value that was never going to be applied.
      *
@@ -397,7 +422,13 @@ extern "C" {
             LOG_E("%s rejected: streaming is active (stop streaming first)",
                   what);
         }
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        /* #1353: -221 "Settings conflict", not -200. The mid-stream command
+         * gate (SCPI_DispatchEnter, SCPIInterface.c) refuses a command that
+         * is not allowed during a session with -221, so this claim -- which
+         * still refuses the same setter during a transition the gate cannot
+         * see -- answers with the same code. One setter, one refusal code,
+         * whichever layer refused it. */
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
         return SCPI_RES_ERR;
     }
 

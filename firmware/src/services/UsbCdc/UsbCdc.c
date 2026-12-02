@@ -44,8 +44,16 @@ void UsbCdc_Profile_ResetPendingStamp(void) {
 #include "libraries/microrl/src/microrl.h"
 #include "libraries/scpi/libscpi/inc/scpi/scpi.h"
 
+/* #1353: declared here rather than by including services/streaming.h, which
+ * this file avoids (see the note at its first includes). Defined in
+ * streaming.c, declared there too; the signature is pinned by
+ * tools/lint/scpi_stream_gate.py. */
+bool Streaming_BeginUsbErrorEcho(bool* pCounted);
+void Streaming_ExitGatedCommand(void);
+
 // services
 #include "services/SCPI/SCPIInterface.h"
+#include "services/SCPI/SCPICmdGate.h"
 #include "Util/Logger.h"
 
 /* #511: bytes confirmed transferred by the USB peripheral (WRITE_COMPLETE),
@@ -60,6 +68,15 @@ uint64_t UsbCdc_GetWireBytesSent(void)
     return v;
 }
 
+/* #1234: ms since boot when the #525 write-stall latch was last set from
+ * clear, written just before the latch is set by whichever task sets it: the
+ * USB task, or a SCPI task flushing through UsbCdc_FlushWriteBuffer (a stream
+ * stop over TCP runs on the WiFi task). Each write is one aligned 32-bit
+ * store, which is atomic on this MCU, so a reader never sees a torn value;
+ * two writers racing only skew the age, and the latch itself is unchanged.
+ * The age reads 0 for up to one tick after the latch is set. */
+static volatile uint32_t gUsbWriteStalledSinceMs = 0;
+
 #include "Util/StreamingBufferPool.h"
 #include "Util/CoherentPool.h"
 #include "HAL/BQ24297/BQ24297.h"
@@ -73,6 +90,28 @@ uint64_t UsbCdc_GetWireBytesSent(void)
  * Finalizes a write operation by clearing the buffer for additional content 
  */
 static UsbCdcData_t gRunTimeUsbSttings __attribute__((coherent));
+
+/* #1234: USB write state for SYST:STR:STATS?, so a client on another
+ * transport (TCP) can tell, while USB is not answering, whether the #525
+ * write-stall latch is set (stalled), whether a transfer is still waiting for
+ * its WRITE_COMPLETE (inFlight; UsbCdc_BeginWrite sends nothing new, a SCPI
+ * reply included, until it completes), and how long the latch has been set
+ * (ageMs, 0 when clear). The latch clears on that WRITE_COMPLETE
+ * (UsbCdc_FinalizeWrite) or on a DTR assert (SET_CONTROL_LINE_STATE). One
+ * critical section, the same guard UsbCdc_GetWireBytesSent uses against the
+ * WRITE_COMPLETE ISR. */
+void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs)
+{
+    taskENTER_CRITICAL();
+    const bool st = gRunTimeUsbSttings.writeStalled;
+    const bool fl = (gRunTimeUsbSttings.writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID);
+    const uint32_t since = gUsbWriteStalledSinceMs;
+    const uint32_t nowMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+    taskEXIT_CRITICAL();
+    *stalled = st;
+    *inFlight = fl;
+    *ageMs = st ? (nowMs - since) : 0U;
+}
 static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
 
 /* A write DMA that hasn't completed within this long means the host has
@@ -704,6 +743,9 @@ static bool UsbCdc_WaitForWrite(UsbCdcData_t* client) {
         // stays responsive, and new stream data is dropped+counted meanwhile.
         // The connection is never disrupted (throttle-and-drop, not close).
         if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(USBCDC_WRITE_STALL_MS)) {
+            if (!client->writeStalled) {   // #1234: time the latch from clear
+                gUsbWriteStalledSinceMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+            }
             client->writeStalled = true;  // #525: latch — see field doc
             LOG_E_ONCE(LOG_ONCE_USB_WRITE_STUCK,
                        "USB write stalled (host not reading) - dropping until drained");
@@ -1141,6 +1183,9 @@ bool UsbCdc_FlushWriteBuffer(void) {
                 // #525: host stopped draining — bail without blocking/cancel.
                 // The in-flight transfer completes when the host resumes; the
                 // task stays responsive and the connection is preserved.
+                if (!client->writeStalled) {   // #1234: time the latch from clear
+                    gUsbWriteStalledSinceMs = (uint32_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
+                }
                 client->writeStalled = true;  // #525: latch — see field doc
                 LOG_E_ONCE(LOG_ONCE_USB_FLUSH_STUCK,
                            "USB flush: host not reading - deferring");
@@ -1229,12 +1274,33 @@ static int SCPI_USB_Error(scpi_t * context, int_fast16_t err) {
         if (err_str == NULL) {
             err_str = "Unknown";
         }
+        /* #1353: while the line could land inside a USB stream, write none.
+         * The error is already on this transport's queue (libscpi queues
+         * before it calls this), so SYSTem:ERRor? still reports it; only the
+         * echo into the data stream is dropped, where it corrupted a frame
+         * parser that has no text handling. Idle, the line is written exactly
+         * as before: clients read it as the refusal of the command they just
+         * sent. The check and the write are serialized against a START arming
+         * (Streaming_BeginErrorEcho, streaming.c): when *counted* comes back
+         * true, a START is refused BUSY until the exit below.
+         * Logged once per session rather than per error, so a client retrying
+         * a refused command cannot flood SYSTem:LOG?. */
+        bool counted = false;
+        if (!Streaming_BeginUsbErrorEcho(&counted)) {
+            LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
+                          "SCPI Error %d: %.48s (not echoed: USB carries the stream)",
+                          (int32_t) err, err_str);
+            return 0;
+        }
         snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
         size_t len = strlen(ip);
         size_t written = context->interface->write(context, ip, len);
         if (written != len) {
             // Write error occurred, but we can't do much about it in error handler
             // The error has been formatted, partial write is better than none
+        }
+        if (counted) {
+            Streaming_ExitGatedCommand();
         }
         // Also log to our Logger so errors appear in SYST:LOG?
         LOG_E("SCPI Error %d: %s\r\n", (int32_t) err, err_str);
@@ -1334,6 +1400,19 @@ static int microrl_commandComplete(microrl_t* context, size_t commandLen, const 
     return -1;
 }
 
+/**
+ * fw#1265 round 4: the command line is over -- microrl has run the line's
+ * execute callback and written the next prompt (microrl.c new_line_handler).
+ * Releases a TAGGED SD:GET that armed as pending on this line, so its
+ * `#SDGET` header cannot land before the prompt, inside the declared block.
+ * Runs on the USB task, the task that wrote the prompt, so the prompt is
+ * already in the write ring ahead of anything the SD task queues.
+ */
+static void microrl_lineDone(microrl_t* context) {
+    UNUSED(context);
+    SCPI_StorageSDGetLineEnd(&gRunTimeUsbSttings.scpiContext);
+}
+
 UsbCdcData_t* UsbCdc_GetSettings() {
     return &gRunTimeUsbSttings;
 }
@@ -1368,6 +1447,9 @@ void UsbCdc_Initialize() {
     microrl_set_execute_callback(
             &gRunTimeUsbSttings.console,
             microrl_commandComplete);
+    microrl_set_line_done_callback(
+            &gRunTimeUsbSttings.console,
+            microrl_lineDone);
     gRunTimeUsbSttings.scpiContext = CreateSCPIContext(&scpi_interface,
                                                        &gRunTimeUsbSttings,
                                                        &gUsbScpiStorage);
@@ -1466,8 +1548,13 @@ void UsbCdc_ProcessState() {
             // If a write operation is not in progress
             if (gRunTimeUsbSttings.readTransferHandle ==
                     USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
-                // Process any input
-                UsbCdc_FinalizeRead(&gRunTimeUsbSttings);
+                // Process any input. #1279: deferred (not dropped) while an idle
+                // SD-buffer restore on the TCP task holds the command gate; the
+                // bytes stay in readBuffer and the host is NAKed until it lowers.
+                if (ScpiCmdGate_TryEnter(SCPI_CMD_GATE_USB)) {
+                    UsbCdc_FinalizeRead(&gRunTimeUsbSttings);
+                    ScpiCmdGate_Exit(SCPI_CMD_GATE_USB);
+                }
 
                 // Schedule the next read
                 if (!UsbCdc_BeginRead(&gRunTimeUsbSttings)) {
@@ -1595,8 +1682,87 @@ void UsbCdc_SetWriteBuffer(uint8_t* buf, uint32_t size) {
 }
 
 
-void UsbCdc_SetDmaWriteBuffer(uint8_t* buf, uint32_t size) {
-    if (buf == NULL || size == 0) return;
+/* #1279: bytes queued in the write circular buffer that UsbCdc_SetWriteBuffer
+ * would discard. Read under wMutex, the lock every producer and the consumer
+ * hold, so the count is never torn against an AddBytes/ProcessBytes.
+ *
+ * 0 outside PROCESS: an unconfigured or closed CDC has no host to deliver to,
+ * and counting there would make an idle re-partition wait on bytes nobody can
+ * ever drain. */
+uint32_t UsbCdc_PendingWriteBytes(void) {
+    if (gRunTimeUsbSttings.state != USB_CDC_STATE_PROCESS) {
+        return 0u;
+    }
+    xSemaphoreTake(gRunTimeUsbSttings.wMutex, portMAX_DELAY);
+    uint32_t n = CircularBuf_NumBytesAvailable(&gRunTimeUsbSttings.wCirbuf);
+    xSemaphoreGive(gRunTimeUsbSttings.wMutex);
+    return n;
+}
+
+/* #1279: is the caller app_USBDeviceTask, the USB SCPI task? */
+bool UsbCdc_CallerIsUsbTask(void) {
+    return (gUsbCdcTaskHandle != NULL) &&
+           (xTaskGetCurrentTaskHandle() == gUsbCdcTaskHandle);
+}
+
+/* #1279 r4: the USB side of the coherent-DMA swap. SCPI_SwapCoherentDmaBuffers
+ * calls these ONLY with the scheduler suspended, so nothing here may block,
+ * yield or log; the mutex take is the zero-wait kind, which FreeRTOS allows
+ * suspended (the blocking-with-ticks form is what it asserts against).
+ *
+ * WHAT MAKES THE USB DMA STAGING REGION "IDLE", and why each term is needed:
+ *  - writeInProgress / writeTransferHandle: UsbCdc_Wrapper_Write claims
+ *    writeInProgress under a critical section BEFORE it copies into
+ *    dmaWriteBuffer and submits, and UsbCdc_FinalizeWrite (WRITE_COMPLETE ISR)
+ *    releases it, so the pair covers copy, submit and transfer. The only call
+ *    to USB_DEVICE_CDC_Write is in that function, reached only through
+ *    CircularBuf_ProcessBytes from UsbCdc_BeginWrite, in task context; the ISR
+ *    paths only clear or flip state, they never submit. So with the scheduler
+ *    suspended and these clear, nothing can start a transfer from the old
+ *    region until resume.
+ *  - wMutex taken (zero wait): UsbCdc_BeginWrite holds it across
+ *    ProcessBytes -> Wrapper_Write. A task preempted there has read
+ *    dmaWriteBufferSize as its length cap but not yet claimed writeInProgress;
+ *    committing a SMALLER buffer under it would let the copy overflow. Holding
+ *    the mutex proves no such task exists.
+ *  - queued ring bytes: a WAIT (DTR low) ring is not drained, but DTR going
+ *    high flips the state straight to PROCESS and the USB task then delivers
+ *    it (the r4 finding). So an idle restore that must keep queued output
+ *    (keepDeliverable) is refused while a PROCESS ring holds bytes -- the
+ *    caller retries until it drains -- and bytes that can NOT be delivered now
+ *    (non-PROCESS) are discarded at commit, atomically with the swap, so
+ *    nothing is torn between the check and the reset. */
+static bool gUsbSwapDiscardRing;
+
+bool UsbCdc_DmaSwapAcquire(bool keepDeliverable, uint32_t *discardBytes) {
+    *discardBytes = 0u;
+    if (xSemaphoreTake(gRunTimeUsbSttings.wMutex, 0) != pdTRUE) {
+        return false;
+    }
+    uint32_t q = CircularBuf_NumBytesAvailable(&gRunTimeUsbSttings.wCirbuf);
+    bool deliverable = (gRunTimeUsbSttings.state == USB_CDC_STATE_PROCESS);
+    if (gRunTimeUsbSttings.writeInProgress ||
+        gRunTimeUsbSttings.writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID ||
+        (keepDeliverable && deliverable && q != 0u)) {
+        xSemaphoreGive(gRunTimeUsbSttings.wMutex);
+        return false;
+    }
+    gUsbSwapDiscardRing = keepDeliverable && q != 0u;
+    *discardBytes = gUsbSwapDiscardRing ? q : 0u;
+    return true;                       /* wMutex stays held until Commit/Release */
+}
+
+void UsbCdc_DmaSwapCommitAndRelease(uint8_t* buf, uint32_t size) {
+    if (gUsbSwapDiscardRing) {
+        CircularBuf_Reset(&gRunTimeUsbSttings.wCirbuf);
+    }
     gRunTimeUsbSttings.dmaWriteBuffer = buf;
     gRunTimeUsbSttings.dmaWriteBufferSize = size;
+    gUsbSwapDiscardRing = false;
+    xSemaphoreGive(gRunTimeUsbSttings.wMutex);
+}
+
+void UsbCdc_DmaSwapRelease(void) {
+    gUsbSwapDiscardRing = false;
+    xSemaphoreGive(gRunTimeUsbSttings.wMutex);
 }

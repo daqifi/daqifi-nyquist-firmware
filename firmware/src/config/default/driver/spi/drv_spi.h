@@ -1311,6 +1311,37 @@ bool DRV_SPI_ClientHasPending( const DRV_HANDLE handle );
 void DRV_SPI_WriteTransferAddNoCs( const DRV_HANDLE handle, void* pTransmitData,
                                    size_t txSize, DRV_SPI_TRANSFER_HANDLE* const transferHandle );
 
+/* DAQiFi addition (#1234): timing of the shared bus's exclusive lock (instance
+ * 0; the SD driver is its only user). Recorded only at the two edges, free ->
+ * held and held -> free, in DRV_SPI_ExclusiveUse (and the release a
+ * DRV_SPI_Close of the holder performs). A hold of at least
+ * DRV_SPI_LONG_HOLD_MS -- half the WINC driver's ~100 ms add-retry budget --
+ * is counted, and its start and length go into a ring, so a WiFi stall can be
+ * lined up against the SD hold that caused it.
+ *
+ * Times are milliseconds since boot from the 32-bit tick (1 kHz), so they
+ * wrap every 2^32 ms, about 49.7 days. ring[] is oldest first and holds
+ * ringCount valid entries. Task context only. */
+#define DRV_SPI_LONG_HOLD_MS          50U
+#define DRV_SPI_LONG_HOLD_RING_LEN    16U
+typedef struct
+{
+    uint32_t startMs;
+    uint32_t durMs;
+} DRV_SPI_HOLD_REC;
+typedef struct
+{
+    uint32_t         longHolds;      /* holds >= DRV_SPI_LONG_HOLD_MS since boot */
+    uint32_t         longHoldMaxMs;  /* longest of those, 0 if none */
+    uint32_t         heldForMs;      /* age of the hold in progress, 0 if free */
+    uint32_t         ringCount;      /* valid entries in ring[] */
+    DRV_SPI_HOLD_REC ring[DRV_SPI_LONG_HOLD_RING_LEN];
+} DRV_SPI_LOCK_TIMING;
+void DRV_SPI_GetLockTiming( DRV_SPI_LOCK_TIMING* const out );
+/* Zero the above. Call once before the scheduler starts: .bss is not zeroed
+ * on every reset (#409). */
+void DRV_SPI_LockTimingReset( void );
+
 /* MISRAC 2012 deviation block end */
 //DOM-IGNORE-BEGIN
 #ifdef __cplusplus
