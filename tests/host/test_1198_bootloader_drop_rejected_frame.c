@@ -135,6 +135,7 @@ TEST(unknown_command_returns_to_get_command)
         ASSERT_EQ(t1198_HexCalls(), 0);
         ASSERT_EQ(t1198_EraseCalls(), 0);
         ASSERT_EQ(t1198_ResetCalls(), 0);
+        ASSERT_EQ(t1198_FlushCalls(), 0);
     }
 }
 
@@ -188,6 +189,10 @@ TEST(other_commands_keep_their_transitions)
     t1198_ProcessOnce();
     ASSERT_EQ(t1198_State(), t1198_ST_CLOSE_DATASTREAM);
     ASSERT_EQ(t1198_ResetCalls(), 1);
+    /* A host that never sent END_OF_FILE: the deferred reset quad-word is
+     * programmed on JMP_TO_APP, once, and before the reset. */
+    ASSERT_EQ(t1198_FlushCalls(), 1);
+    ASSERT_EQ(t1198_ResetCallsAtFirstFlush(), 0);
 }
 
 TEST(no_command_byte_is_dispatched_twice)

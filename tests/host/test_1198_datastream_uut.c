@@ -9,8 +9,8 @@
  * What is NOT the real code here, and why:
  *  - bootloaderData and its buffer: defined in bootloader.c, which pulls in
  *    the NVM/USB PLIBs and is not host-compilable.
- *  - APP_ProgramHexRecord / APP_FlashErase (nvm.c) and APP_CalculateCrc
- *    (bootloader.c): stubs. The record parser is #1141's test's subject; here
+ *  - APP_ProgramHexRecord / APP_FlashErase / APP_FlushDeferredResetVector
+ *    (nvm.c) and APP_CalculateCrc (bootloader.c): stubs. The record parser is #1141's test's subject; here
  *    only its RESULT matters, which is what datastream.c branches on.
  *  - Bootloader_Tasks' transitions around Bootloader_ProcessBuffer
  *    (t1198_EnterGetCommand, t1198_DeliverWire's WAIT_FOR_DONE step,
@@ -31,6 +31,8 @@ static const uint8_t *lastHexRecord;
 static int32_t lastHexLen;
 static unsigned eraseCalls;
 static unsigned resetCalls;
+static unsigned flushCalls;
+static int resetCallsAtFirstFlush;
 
 const int t1198_ST_GET_COMMAND = BOOTLOADER_GET_COMMAND;
 const int t1198_ST_PROCESS_COMMAND = BOOTLOADER_PROCESS_COMMAND;
@@ -65,6 +67,17 @@ char APP_ProgramHexRecord(uint8_t *HexRecord, int32_t totalLen)
 void APP_FlashErase(void)
 {
     eraseCalls++;
+}
+
+/* Records whether the reset had already happened when it ran: JMP_TO_APP must
+ * program the deferred reset quad-word BEFORE it resets. */
+char APP_FlushDeferredResetVector(void)
+{
+    if (flushCalls++ == 0u)
+    {
+        resetCallsAtFirstFlush = (int)resetCalls;
+    }
+    return HEX_REC_NORMAL;
 }
 
 void SYS_RESET_SoftwareReset(void)
@@ -111,6 +124,8 @@ void t1198_Reset(void)
     lastHexLen = -1;
     eraseCalls = 0u;
     resetCalls = 0u;
+    flushCalls = 0u;
+    resetCallsAtFirstFlush = -1;
 }
 
 void t1198_SetHexResult(int result)
@@ -186,3 +201,5 @@ const uint8_t *t1198_LastHexRecord(void) { return lastHexRecord; }
 int32_t t1198_LastHexLen(void) { return lastHexLen; }
 unsigned t1198_EraseCalls(void) { return eraseCalls; }
 unsigned t1198_ResetCalls(void) { return resetCalls; }
+unsigned t1198_FlushCalls(void) { return flushCalls; }
+int t1198_ResetCallsAtFirstFlush(void) { return resetCallsAtFirstFlush; }

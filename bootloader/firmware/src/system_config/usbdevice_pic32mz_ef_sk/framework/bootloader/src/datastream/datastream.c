@@ -241,6 +241,13 @@ void Bootloader_ProcessBuffer( BOOTLOADER_DATA *handle )
             break;
 
         case JMP_TO_APP:
+            /* A host that never sent the image's END_OF_FILE record still
+             * gets a bootable image when it asks to run it: program the
+             * reset quad-word now if the load left it captured (nvm.c). No
+             * reply exists for JMP_TO_APP, so a failure cannot be reported;
+             * it leaves the reset word erased or unverified, and app.c then
+             * decides from that word as before. */
+            (void)APP_FlushDeferredResetVector();
             handle->currentState = BOOTLOADER_CLOSE_DATASTREAM;
 #if(BOOTLOADER_LIVE_UPDATE_STATE_SAVE != 1)
             SYS_RESET_SoftwareReset();

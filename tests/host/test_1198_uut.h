@@ -82,5 +82,9 @@ const uint8_t *t1198_LastHexRecord(void);
 int32_t t1198_LastHexLen(void);
 unsigned t1198_EraseCalls(void);
 unsigned t1198_ResetCalls(void);
+/* APP_FlushDeferredResetVector calls, and how many resets had happened when
+ * the first one ran (-1 if it never ran). */
+unsigned t1198_FlushCalls(void);
+int t1198_ResetCallsAtFirstFlush(void);
 
 #endif

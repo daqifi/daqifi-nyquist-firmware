@@ -46,6 +46,8 @@ SUBSTITUTE GOODS, TECHNOLOGY, SERVICES, OR ANY CLAIMS BY THIRD PARTIES
 #include "system/devcon/sys_devcon.h"
 #include "peripheral/int/plib_int.h"
 #include <sys/kmem.h>
+#include <stdbool.h>
+#include <string.h>
 
 typedef struct
 {
@@ -57,6 +59,155 @@ typedef struct
     uint32_t ExtSegAddress;
     uint32_t ExtLinAddress;
 }T_HEX_RECORD;
+
+/* Last-written application validity.
+ *
+ * The bootloader decides "is there an application?" from ONE word: app.c
+ * enters the application unless *(uint32_t *)APP_RESET_ADDRESS reads
+ * 0xFFFFFFFF. Every host sends the image in file order, and in an XC32 image
+ * the record covering APP_RESET_ADDRESS is the first data record. So an
+ * update cut off by a power loss or a reset at ANY point after that record
+ * left an image whose reset word was programmed and whose remainder was
+ * blank, and the next boot jumped into it.
+ *
+ * So the quad-word at APP_RESET_ADDRESS (16 bytes, 0x9D000000-0x9D00000F) is
+ * not programmed when its record arrives. It is captured here and programmed
+ * once, as one quad-word operation, when the image's END_OF_FILE record
+ * arrives (APP_ProgramHexRecord), or, if a host never sends one, on
+ * JMP_TO_APP (datastream.c). Until that single operation completes, the reset
+ * word stays erased and the board stays in the bootloader. EOF and not
+ * READ_CRC: every host sends EOF as its last PROGRAM_FLASH and before any
+ * READ_CRC; some hosts never send READ_CRC at all.
+ *
+ * One quad-word write rather than four word writes: this build runs with
+ * FECCCON = OFF_UNLOCKED (system_init.c), where both are legal, but with ECC
+ * enabled a quad-word may only be programmed as a unit (FRM DS60001193B
+ * section 52.6, Table 52-2), and one operation is the smallest window either
+ * way.
+ *
+ * Disabled in a BOOTLOADER_LIVE_UPDATE_STATE_SAVE build, which writes the
+ * image into the other panel, where this word is not the boot predicate. */
+#if !defined(BOOTLOADER_LIVE_UPDATE_STATE_SAVE)
+#define DEFER_RESET_QUAD 1
+#else
+#define DEFER_RESET_QUAD 0
+#endif
+
+#define RESET_QUAD_BYTES 16u
+
+void APP_NVMQuadWordWrite(void* address, uint32_t* data);   /* defined below */
+
+#if DEFER_RESET_QUAD
+static uint32_t deferredResetQuad[RESET_QUAD_BYTES / 4u];
+static bool deferredResetPending = false;
+
+static void DeferredResetQuad_Clear(void)
+{
+    memset(deferredResetQuad, 0xFF, sizeof(deferredResetQuad));
+    deferredResetPending = false;
+}
+
+/* Merge one word into the shadow the way flash would merge a second program
+ * of the same word: programming only clears bits. */
+static void DeferredResetQuad_Merge(uint32_t index, uint32_t word)
+{
+    if (!deferredResetPending)
+    {
+        memset(deferredResetQuad, 0xFF, sizeof(deferredResetQuad));
+        deferredResetPending = true;
+    }
+    deferredResetQuad[index] &= word;
+}
+
+static void HexRecord_Advance(T_HEX_RECORD *rec, uint32_t n)
+{
+    rec->Address += n;
+    rec->Data += n;
+    rec->RecDataLen = (rec->RecDataLen > n) ? (uint8_t)(rec->RecDataLen - n) : 0;
+}
+
+/* If the next chunk of `rec` (the same 16- or 4-byte chunk the write path
+ * below would program at `ProgAddress`) falls in the reset quad-word, capture
+ * it, advance `rec` past it exactly as the write path would, and return true:
+ * the caller then skips the write. Otherwise touch nothing and return false. */
+static bool DeferredResetQuad_Capture(void *ProgAddress, T_HEX_RECORD *rec)
+{
+    uint32_t addr = (uint32_t)ProgAddress;
+    uint32_t base = (uint32_t)APP_RESET_ADDRESS;
+    uint32_t i;
+
+    if (addr < base || addr >= base + RESET_QUAD_BYTES)
+    {
+        return false;
+    }
+#if (USE_QUAD_WORD_WRITE)
+    /* Same test as the quad-word branch in APP_ProgramHexRecord. */
+    if (PLIB_NVM_ExistsProvideQuadData(NVM_ID_0) && (rec->RecDataLen >= 16) &&
+            (0 == (addr & 0xF)))
+    {
+        uint32_t quad[RESET_QUAD_BYTES / 4u];
+        memcpy(quad, rec->Data, sizeof(quad));
+        for (i = 0; i < RESET_QUAD_BYTES / 4u; i++)
+        {
+            DeferredResetQuad_Merge(i, quad[i]);
+        }
+        HexRecord_Advance(rec, 16);
+        return true;
+    }
+#endif
+    {
+        /* Same word the word branch would build, 0xFF-padded when short. */
+        uint32_t word = 0xFFFFFFFF;
+        memcpy(&word, rec->Data, (rec->RecDataLen < 4) ? rec->RecDataLen : 4);
+        DeferredResetQuad_Merge((addr - base) >> 2, word);
+        HexRecord_Advance(rec, 4);
+        return true;
+    }
+}
+#endif /* DEFER_RESET_QUAD */
+
+/* Program the captured reset quad-word, if any, as one quad-word operation,
+ * and read it back. -> HEX_REC_NORMAL, or HEX_REC_PGM_ERROR if the operation
+ * failed or the read-back differs. The capture is consumed either way: a
+ * failed program leaves the quad-word in an unknown state, and programming it
+ * again without an erase is not allowed, so a retry must start from
+ * ERASE_FLASH. The failing END_OF_FILE is not ACKed; if the host re-sends it,
+ * nothing is pending any more and the re-send is ACKed, so a host that
+ * verifies then fails on READ_CRC, and one that does not finds the board still
+ * in the bootloader unless the word did land. */
+char APP_FlushDeferredResetVector(void)
+{
+#if DEFER_RESET_QUAD
+    uint32_t quad[RESET_QUAD_BYTES / 4u];
+    volatile const uint32_t *readback;
+    uint32_t i;
+
+    if (!deferredResetPending)
+    {
+        return HEX_REC_NORMAL;
+    }
+    memcpy(quad, deferredResetQuad, sizeof(quad));
+    DeferredResetQuad_Clear();
+
+    APP_NVMQuadWordWrite((void *)APP_RESET_ADDRESS, quad);
+    while (!PLIB_NVM_FlashWriteCycleHasCompleted(NVM_ID_0));
+    if (PLIB_NVM_WriteOperationHasTerminated(NVM_ID_0))
+    {
+        APP_NVMClearError();
+        return HEX_REC_PGM_ERROR;
+    }
+    /* Uncached, as READ_CRC reads flash (datastream.c). */
+    readback = (volatile const uint32_t *)PA_TO_KVA1(KVA_TO_PA((uint32_t)APP_RESET_ADDRESS));
+    for (i = 0; i < RESET_QUAD_BYTES / 4u; i++)
+    {
+        if (readback[i] != quad[i])
+        {
+            return HEX_REC_PGM_ERROR;
+        }
+    }
+#endif
+    return HEX_REC_NORMAL;
+}
 
 void APP_NVMOperation(uint32_t nvmop)
 {
@@ -103,6 +254,11 @@ bool _BTL_IsPageBlank(unsigned int address)
 
 void APP_FlashErase( void )
 {
+#if DEFER_RESET_QUAD
+    /* A new load starts here: forget a reset quad-word captured by an earlier
+     * one that never reached END_OF_FILE. */
+    DeferredResetQuad_Clear();
+#endif
 #if (USE_PAGE_ERASE)
     unsigned int flashAddr = APP_FLASH_BASE_ADDRESS;
 
@@ -317,6 +473,14 @@ char APP_ProgramHexRecord(uint8_t* HexRecord, int32_t totalLen)
                         // Make sure we are not writing boot area and device configuration bits.
                         if(((ProgAddress >= (void *)APP_FLASH_BASE_ADDRESS) && (ProgAddress <= (void *)APP_FLASH_END_ADDRESS)))
                         {
+#if DEFER_RESET_QUAD
+                            /* The reset quad-word is programmed last, at
+                             * END_OF_FILE (see DeferredResetQuad_Capture). */
+                            if (DeferredResetQuad_Capture(ProgAddress, &HexRecordSt))
+                            {
+                                continue;
+                            }
+#endif
 #if (USE_QUAD_WORD_WRITE)
                             /* Determine if we can do this with a quad-word write */
                             if (PLIB_NVM_ExistsProvideQuadData(NVM_ID_0) &&
@@ -437,6 +601,13 @@ char APP_ProgramHexRecord(uint8_t* HexRecord, int32_t totalLen)
                 case END_OF_FILE_RECORD:  //Record Type 01, defines the end of file record.
                     HexRecordSt.ExtSegAddress = 0;
                     HexRecordSt.ExtLinAddress = 0;
+                    /* Every record of the image has been programmed: now,
+                     * and only now, program the reset quad-word, which makes
+                     * the image bootable. A failure is not ACKed. */
+                    if (APP_FlushDeferredResetVector() != HEX_REC_NORMAL)
+                    {
+                        return HEX_REC_PGM_ERROR;
+                    }
                     break;
                 default:
                     HexRecordSt.ExtSegAddress = 0;
