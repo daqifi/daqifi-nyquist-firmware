@@ -1768,7 +1768,9 @@ TEST(r42_a_recovery_opened_part_that_received_data_advances) {
 }
 
 /* Exhaustive over every 4-step sequence of {write, fail, fail-with-drain,
- * rotate}: under r42 no name is ever recorded twice, and a session ends ONLY
+ * rotate}, modelled WITHOUT a ",1" grant (asked=false; with one, the same-name
+ * reopen is authorized and re-records that name -- #1124 r43, documented in
+ * sd_card_manager.c): under r42 no name is ever recorded twice, and a session ends ONLY
  * when a failure finds nothing landed since the previous failure (the part it
  * would close was opened by that recovery and is empty; a drain lands in the
  * part BEFORE the reopen, so it does not count). Under the old rule some

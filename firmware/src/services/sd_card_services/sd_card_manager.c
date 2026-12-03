@@ -5463,17 +5463,25 @@ void sd_card_manager_ProcessState() {
                      * Advancing instead keeps the card and the manifest
                      * consistent: the empty part exists, the unmount above
                      * recorded it at 0 bytes (a true record), and the session
-                     * continues under a NEW name, so no name is ever recorded
-                     * twice. Reopening the same name would have produced a
-                     * stale 0-byte record followed by a second one.
+                     * continues under a NEW name. Reopening the same name
+                     * would have produced a stale 0-byte record followed by a
+                     * second one.
                      *
                      * BOUNDED, which is what the old byte test was for: an
                      * empty part that was ITSELF opened by a recovery means two
                      * failures with nothing landing between them. That one is
                      * not advanced past, so a card failing every write cannot
                      * run the counter up; it takes the old same-name path, as
-                     * it did before r42. At most one empty part per stretch of
-                     * failures. */
+                     * it did before r42. WITHOUT A ",1" GRANT the gate refuses
+                     * that reopen and the session ends, so no name is recorded
+                     * twice and a stretch of failures leaves at most one empty
+                     * part. (#1124 r43) WITH a ",1" grant the session's
+                     * overwrite authorization still holds, so the same empty
+                     * name is reopened and recorded again on each such
+                     * failure: the counter stays bounded, but the manifest can
+                     * carry a stale 0-byte record for that name, which fails
+                     * verification. This is the pre-r42 behaviour, narrowed
+                     * by r42, not introduced by it. */
                     if ((gSDCardData.currentFileBytes > 0)
                             || !gSDCardData.partOpenedByRecovery) {
                         gSDCardData.fileCounter++;
