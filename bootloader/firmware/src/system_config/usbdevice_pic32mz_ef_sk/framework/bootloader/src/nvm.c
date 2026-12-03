@@ -98,23 +98,36 @@ typedef struct
 void APP_NVMQuadWordWrite(void* address, uint32_t* data);   /* defined below */
 
 #if DEFER_RESET_QUAD
+typedef enum
+{
+    RESET_QUAD_NONE = 0,    /* nothing captured since ERASE_FLASH */
+    RESET_QUAD_PENDING,     /* captured, not yet programmed */
+    RESET_QUAD_FAILED       /* programming it failed: stays so until ERASE_FLASH */
+} RESET_QUAD_STATE;
+
 static uint32_t deferredResetQuad[RESET_QUAD_BYTES / 4u];
-static bool deferredResetPending = false;
+static RESET_QUAD_STATE deferredResetState = RESET_QUAD_NONE;
 
 static void DeferredResetQuad_Clear(void)
 {
     memset(deferredResetQuad, 0xFF, sizeof(deferredResetQuad));
-    deferredResetPending = false;
+    deferredResetState = RESET_QUAD_NONE;
 }
 
 /* Merge one word into the shadow the way flash would merge a second program
- * of the same word: programming only clears bits. */
+ * of the same word: programming only clears bits. After a failed flush the
+ * load can no longer succeed, so a record re-sent then is dropped here (still
+ * not programmed) and the failure stands. */
 static void DeferredResetQuad_Merge(uint32_t index, uint32_t word)
 {
-    if (!deferredResetPending)
+    if (deferredResetState == RESET_QUAD_FAILED)
+    {
+        return;
+    }
+    if (deferredResetState == RESET_QUAD_NONE)
     {
         memset(deferredResetQuad, 0xFF, sizeof(deferredResetQuad));
-        deferredResetPending = true;
+        deferredResetState = RESET_QUAD_PENDING;
     }
     deferredResetQuad[index] &= word;
 }
@@ -168,13 +181,15 @@ static bool DeferredResetQuad_Capture(void *ProgAddress, T_HEX_RECORD *rec)
 
 /* Program the captured reset quad-word, if any, as one quad-word operation,
  * and read it back. -> HEX_REC_NORMAL, or HEX_REC_PGM_ERROR if the operation
- * failed or the read-back differs. The capture is consumed either way: a
- * failed program leaves the quad-word in an unknown state, and programming it
- * again without an erase is not allowed, so a retry must start from
- * ERASE_FLASH. The failing END_OF_FILE is not ACKed; if the host re-sends it,
- * nothing is pending any more and the re-send is ACKed, so a host that
- * verifies then fails on READ_CRC, and one that does not finds the board still
- * in the bootloader unless the word did land. */
+ * failed or the read-back differs.
+ *
+ * A failure is STICKY until ERASE_FLASH: a failed program leaves the
+ * quad-word in an unknown state and programming it again without an erase is
+ * not allowed, so this load cannot succeed any more. Every later call --
+ * a re-sent END_OF_FILE, JMP_TO_APP -- returns HEX_REC_PGM_ERROR without
+ * touching flash, so a host never gets an ACK for an image whose reset
+ * quad-word did not land. A success consumes the capture: a later call has
+ * nothing to do. */
 char APP_FlushDeferredResetVector(void)
 {
 #if DEFER_RESET_QUAD
@@ -182,12 +197,18 @@ char APP_FlushDeferredResetVector(void)
     volatile const uint32_t *readback;
     uint32_t i;
 
-    if (!deferredResetPending)
+    if (deferredResetState == RESET_QUAD_FAILED)
+    {
+        return HEX_REC_PGM_ERROR;
+    }
+    if (deferredResetState != RESET_QUAD_PENDING)
     {
         return HEX_REC_NORMAL;
     }
     memcpy(quad, deferredResetQuad, sizeof(quad));
     DeferredResetQuad_Clear();
+    /* Failed until the read-back below proves otherwise. */
+    deferredResetState = RESET_QUAD_FAILED;
 
     APP_NVMQuadWordWrite((void *)APP_RESET_ADDRESS, quad);
     while (!PLIB_NVM_FlashWriteCycleHasCompleted(NVM_ID_0));
@@ -205,6 +226,7 @@ char APP_FlushDeferredResetVector(void)
             return HEX_REC_PGM_ERROR;
         }
     }
+    deferredResetState = RESET_QUAD_NONE;
 #endif
     return HEX_REC_NORMAL;
 }

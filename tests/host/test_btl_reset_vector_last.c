@@ -22,9 +22,10 @@
  * The REAL nvm.c is compiled on the host (test_btl_rvl_nvm_uut.c) against
  * stub PLIB headers whose operations act on a fake flash array and are
  * logged. Records are fed to the real APP_ProgramHexRecord as the binary
- * records datastream.c hands it. The Makefile also builds four mutants of
+ * records datastream.c hands it. The Makefile also builds five mutants of
  * nvm.c -- capture removed, EOF flush removed, erase-time clear removed,
- * read-back removed -- and requires this test to FAIL against each.
+ * read-back removed, failure not sticky -- and requires this test to FAIL
+ * against each.
  * ========================================================================== */
 #include <stdio.h>
 #include <string.h>
@@ -308,9 +309,31 @@ TEST(a_failed_flush_is_reported_and_clears_the_controller)
     ASSERT_EQ(rvl_OpCode(from), rvl_OP_QUAD);
     ASSERT_EQ(rvl_OpCode(from + 1), rvl_OP_NONE);
     ASSERT_TRUE(reset_quad_blank());
-    /* Consumed: a retry has to start from ERASE_FLASH. */
-    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);
-    ASSERT_EQ(rvl_OpCount(), from + 2);
+}
+
+/* The host re-sends a frame it got no ACK for. After a failed flush that must
+ * NOT turn into an ACK: the reset quad-word never landed, and a host that does
+ * not verify would report a finished update for a board that stays in the
+ * bootloader. The failure stands until ERASE_FLASH starts a new load. */
+TEST(a_failed_flush_stays_failed_until_erase)
+{
+    uint8_t d[16];
+    fresh_load();
+    ASSERT_EQ(send_data(0x00, 16, d), rvl_HEX_NORMAL);
+    rvl_FailNextProgramAt(rvl_RESET_PA);
+    ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);
+    const int from = rvl_OpCount();
+    ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);              /* re-sent EOF */
+    ASSERT_EQ(rvl_Flush(), rvl_HEX_PGM_ERROR);              /* JMP_TO_APP */
+    ASSERT_EQ(send_data(0x00, 16, NULL), rvl_HEX_NORMAL);   /* re-sent record */
+    ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);
+    ASSERT_EQ(rvl_OpCount(), from);                         /* flash untouched */
+
+    /* A new load recovers. */
+    rvl_Erase();
+    ASSERT_EQ(send_data(0x00, 16, d), rvl_HEX_NORMAL);
+    ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
+    ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(d));
 }
 
 TEST(a_flush_that_does_not_read_back_is_reported)
@@ -320,6 +343,7 @@ TEST(a_flush_that_does_not_read_back_is_reported)
     rvl_DropNextProgramAt(rvl_RESET_PA);
     ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);
     ASSERT_TRUE(reset_quad_blank());
+    ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);              /* sticky here too */
 }
 
 int main(void)
@@ -337,6 +361,7 @@ int main(void)
     RUN(eof_with_nothing_captured_programs_nothing);
     RUN(a_direct_flush_without_eof_programs_once);
     RUN(a_failed_flush_is_reported_and_clears_the_controller);
+    RUN(a_failed_flush_stays_failed_until_erase);
     RUN(a_flush_that_does_not_read_back_is_reported);
     return test_summary();
 }

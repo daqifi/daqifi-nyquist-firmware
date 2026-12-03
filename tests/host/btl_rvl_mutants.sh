@@ -61,6 +61,9 @@ rvl_mutant eof_flush \
 rvl_mutant erase_clear \
     '/^void APP_FlashErase/,/^}/s/DeferredResetQuad_Clear();/(void)0;/' \
     "that ERASE_FLASH discards an abandoned load's capture"
+rvl_mutant sticky_failure \
+    's/^\([[:space:]]*\)deferredResetState = RESET_QUAD_FAILED;/\1(void)0;/' \
+    "that a failed flush keeps failing until ERASE_FLASH (no ACK for a re-sent EOF)"
 rvl_mutant readback \
     's/if (readback\[i\] != quad\[i\])/if (0 \&\& readback[i] != quad[i])/' \
     "that the programmed reset quad-word is read back"
