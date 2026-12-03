@@ -1348,25 +1348,20 @@ else
 fi
 restore
 
-echo "== R67 (PIN 31): a foreign name too long for the path buffer ABANDONS    =="
-echo "==      the rest of the directory instead of skipping that one entry.    =="
-echo "==      One 100-character *.mfst then hides every manifest filed after   =="
-echo "==      it -- a silent MISS, which is the failure direction this row     =="
-echo "==      exists to prevent.                                               =="
-echo "==      ⚠ Re-aimed at r30. It used to insert a FAULT, which PIN 21's new  =="
-echo "==      fault-source COUNT now catches FIRST -- correctly, but with a    =="
-echo "==      generic diagnostic, leaving PIN 31 itself unexercised. `break`    =="
-echo "==      keeps the fault count at 4 so this arm fails for PIN 31's own    =="
-echo "==      reason. Two pins catching one mutant is fine; a mutant that      =="
-echo "==      proves only the backstop is not.                                 =="
-if sub "$F" '            continue;
-        }
-        /* ⛔ r30 (:3141): OUR OWN MANIFEST, BY FULL PATH, AFTER THE PATH EXISTS.' \
-            '            break;
-        }
-        /* ⛔ r30 (:3141): OUR OWN MANIFEST, BY FULL PATH, AFTER THE PATH EXISTS.'; then
-    expect "R67 an unconstructable name is skipped" \
-           "PIN 31: a foreign manifest name that will not"
+echo "== R67 (PIN 31a): size the scan's path buffer from OUR OWN manifest    =="
+echo "==      bound again. An over-long foreign *.mfst name then cannot be     =="
+echo "==      represented, so the scan either skips it (a silent missed        =="
+echo "==      collision, r36) or faults it (one name disarms the directory,   =="
+echo "==      r23) -- both were shipped once.                                 =="
+echo "==      RE-AIMED at r40: the old arm turned a 'continue' into 'break',   =="
+echo "==      but r36 replaced that skip with a fail-closed, unreachable      =="
+echo "==      FAULT, so its anchor had been absent since r36 and the arm was  =="
+echo "==      lost. PIN 31 was re-keyed to the buffer's SIZE at r36; this arm =="
+echo "==      now mutates exactly that.                                       =="
+if sub "$F" '    SD_TASK_SCRATCH char path[SD_SCAN_PATH_MAX];' \
+            '    SD_TASK_SCRATCH char path[SD_SESSION_MANIFEST_PATH_MAX];'; then
+    expect "R67 the scan buffer is sized from the reader's capacity" \
+           "PIN 31(a): sd_ScanOneDirectory's path buffer is"
 else
     echo "  FAIL R67 anchor absent."; fail=$((fail+1))
 fi

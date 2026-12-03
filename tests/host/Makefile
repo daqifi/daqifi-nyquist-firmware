@@ -9014,7 +9014,6 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN)
-	./$(REALSCAN1124_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
 	./$(WIFI881_BIN)
@@ -9064,6 +9063,11 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(STARTARM_BIN)
 	./$(START_BIN)
 	./$(MANIFEST_BIN)
+	@# r40: AFTER test_924 on purpose -- pin1124_mutate R82 asserts that
+	@# test_924 is the FIRST to catch a leading-zero parser, and this binary
+	@# (a_padded_suffix_is_still_not_a_part) catches it too. Two catchers is
+	@# fine; running this one first made the arm prove only the backstop.
+	./$(REALSCAN1124_BIN)
 	./$(GATE1124_BIN)
 	./$(REPLYBUF_BIN)
 	./$(HEXWIN_BIN)
