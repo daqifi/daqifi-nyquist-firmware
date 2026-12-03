@@ -427,10 +427,20 @@ static inline bool SdManifest_NameReservedForManifests(const char *name)
  * was rejected: the table would have to track whatever FF_CODE_PAGE is set to
  * and would go silently wrong if that moved.
  *
- * ⚠ READ/CRC/DELETE ARE UNAFFECTED, deliberately -- as with '~'. Refusing to
- * read back or delete a file that already exists on the card would strand it,
- * which is worse than the hazard. The at-use check sits under
- * `!usesOperandName` for that reason.
+ * ⚠ READ/CRC/DELETE OF AN OPERAND NAME ARE UNAFFECTED, deliberately -- as
+ * with '~'. Refusing to read back or delete a file that already exists on the
+ * card would strand it, which is worse than the hazard. The at-use check sits
+ * under `!usesOperandName` for that reason.
+ *
+ * ⛔ CORRECTED at #1124 r41 (r40 audit HIGH): that is NOT true of a file whose
+ * DIRECTORY carries '~' or a non-ASCII byte. GET/CRC/DELETE always resolve
+ * their operand under the CONFIGURED directory and refuse absolute paths and
+ * "..", and SYST:STOR:SD:DIRectory refuses such a directory -- so a file that
+ * older firmware (or a PC) wrote into, say, "TRIAL~1" cannot be downloaded,
+ * checksummed or deleted over SCPI after this check, unless that directory
+ * was already configured and is restored from NVM (the at-use refusal is
+ * write-only). Remove it with the card in a PC. ACCEPTED by the operator as a
+ * residual of #1124 (2026-12-02).
  *
  * ASCII here means printable ASCII, 0x20..0x7E: the control range and 0x7F are
  * already refused by SD_ValidatePathParam, and treating them as "ASCII" here

@@ -2664,6 +2664,22 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     pSDCardRuntimeConfig->file[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX] = '\0';
     /* #958: set with the name it qualifies, in the same critical section. */
     pSDCardRuntimeConfig->uniqueTarget = true;
+    /* ⛔ #1124 r40 AUDIT HIGH: SWAPPING THE NAME WITHDRAWS THE OVERWRITE GRANT,
+     * as SD:DIRectory's change has done since r19 (see its RULING V=A block).
+     * A ",1" staged by SD:FILE authorises the name it was given with. Left
+     * set here, this arm consumes it and binds it to the benchmark's own
+     * name: the scratch file is unique-suffixed, but the gate checks the
+     * UNSUFFIXED manifest, so an earlier capture's benchmark_<t>_<n>.dat.mfst
+     * would be removed under a grant given for a different file. Same
+     * critical section as the name write, so no reader sees the benchmark
+     * name carrying the old grant. A user who wanted that grant re-issues
+     * SD:FILE ... ,1 -- the same cost the per-session consume already has.
+     * The exit restore below clears it again, which is a no-op today (SD:FILE
+     * is refused while benchmark owns the target, so nothing can stage a
+     * grant in between); it is there so that EVERY write of the target name
+     * decides the grant in the same critical section, which
+     * tests/host/check_1124_r41_name_grant.py pins without exemptions. */
+    pSDCardRuntimeConfig->overwriteExisting = false;
     taskEXIT_CRITICAL();
     logFileClobbered = true;   /* #728: restore the logging target on exit */
 
@@ -3576,6 +3592,8 @@ __exit_point:
                     SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1) == 0) {
             memcpy(pSDCardRuntimeConfig->file, savedLogFile, sizeof(savedLogFile));
             pSDCardRuntimeConfig->file[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX] = '\0';
+            /* #1124 r41: the restored name carries no grant (see the swap). */
+            pSDCardRuntimeConfig->overwriteExisting = false;
         }
         /* #958: cleared unconditionally -- the rule belongs to the scratch
          * name, not to whatever replaced it, so a target someone else set on

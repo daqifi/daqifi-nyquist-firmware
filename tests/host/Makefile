@@ -9009,7 +9009,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9721,6 +9721,16 @@ check-1124-r40-ownership: check_1124_r40_ownership.py $(SD_MANAGER_SRC) $(RECIPE
 	@python3 check_1124_r40_ownership.py --self-test $(SD_MANAGER_SRC) >/dev/null \
 	  || { python3 check_1124_r40_ownership.py --self-test $(SD_MANAGER_SRC); exit 1; }
 	@python3 check_1124_r40_ownership.py $(SD_MANAGER_SRC)
+
+# #1124 r41: every write of the SD target NAME in SCPIStorageSD.c decides the
+# overwrite grant in the same critical section (the r40 SD:BENCHmark HIGH: a
+# ",1" staged for one name transferred to the benchmark's). Self-test first,
+# so a check that has stopped seeing its subject cannot pass.
+.PHONY: check-1124-r41-name-grant
+check-1124-r41-name-grant: check_1124_r41_name_grant.py $(SD_BENCH_SRC) $(RECIPES)
+	@python3 check_1124_r41_name_grant.py --self-test $(SD_BENCH_SRC) >/dev/null \
+	  || { python3 check_1124_r41_name_grant.py --self-test $(SD_BENCH_SRC); exit 1; }
+	@python3 check_1124_r41_name_grant.py $(SD_BENCH_SRC)
 
 .PHONY: check-1266-suffix-flag
 check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
