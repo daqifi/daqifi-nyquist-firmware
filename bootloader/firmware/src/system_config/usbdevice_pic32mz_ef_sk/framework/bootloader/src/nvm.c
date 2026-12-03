@@ -77,7 +77,9 @@ typedef struct
  * JMP_TO_APP (datastream.c). Until that single operation completes, the reset
  * word stays erased and the board stays in the bootloader. EOF and not
  * READ_CRC: every host sends EOF as its last PROGRAM_FLASH and before any
- * READ_CRC; some hosts never send READ_CRC at all.
+ * READ_CRC; some hosts never send READ_CRC at all. A host that skips EOF but
+ * verifies before it jumps gets the quad programmed by a READ_CRC whose range
+ * includes it (APP_FlushDeferredResetVectorForCrc).
  *
  * One quad-word write rather than four word writes: this build runs with
  * FECCCON = OFF_UNLOCKED (system_init.c), where both are legal, but with ECC
@@ -256,6 +258,41 @@ char APP_FlushDeferredResetVector(void)
     deferredResetState = RESET_QUAD_COMMITTED;
 #endif
     return HEX_REC_NORMAL;
+}
+
+/* READ_CRC over a range that includes the reset quad-word, from a host that
+ * never sent END_OF_FILE: program the quad first, so the CRC covers what was
+ * loaded and not erased flash, which a host verifying before JMP_TO_APP would
+ * reject. The CRC still reads flash, so a failed flush reaches the host as a
+ * CRC mismatch. A range that misses the quad leaves the capture deferred. */
+void APP_FlushDeferredResetVectorForCrc(uint32_t address, uint32_t length)
+{
+#if DEFER_RESET_QUAD
+    const uint32_t start = KVA_TO_PA(address);
+    const uint32_t quad = KVA_TO_PA((uint32_t)APP_RESET_ADDRESS);
+    bool covers;
+
+    if (length == 0u)
+    {
+        return;
+    }
+    /* Differences, not end addresses: start + length can wrap. */
+    if (start <= quad)
+    {
+        covers = (quad - start) < length;
+    }
+    else
+    {
+        covers = (start - quad) < RESET_QUAD_BYTES;
+    }
+    if (covers)
+    {
+        (void)APP_FlushDeferredResetVector();
+    }
+#else
+    (void)address;
+    (void)length;
+#endif
 }
 
 void APP_NVMOperation(uint32_t nvmop)

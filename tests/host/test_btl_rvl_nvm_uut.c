@@ -190,6 +190,7 @@ int rvl_Program(const uint8_t *records, int len)
 }
 
 int rvl_Flush(void) { return (int)APP_FlushDeferredResetVector(); }
+void rvl_FlushForCrc(uint32_t address, uint32_t length) { APP_FlushDeferredResetVectorForCrc(address, length); }
 
 uint32_t rvl_Word(uint32_t pa) { return *FakeWord(pa); }
 

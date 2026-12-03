@@ -136,6 +136,7 @@ TEST(unknown_command_returns_to_get_command)
         ASSERT_EQ(t1198_EraseCalls(), 0);
         ASSERT_EQ(t1198_ResetCalls(), 0);
         ASSERT_EQ(t1198_FlushCalls(), 0);
+        ASSERT_EQ(t1198_CrcFlushCalls(), 0);
     }
 }
 
@@ -179,10 +180,23 @@ TEST(other_commands_keep_their_transitions)
     ASSERT_EQ(t1198_EraseCalls(), 1);
 
     t1198_Reset();
-    t1198_LoadFrame(frame, build_frame(frame, (uint8_t)t1198_CMD_READ_CRC, zeros, 8));
+    {
+        /* Address 0x9D000000, length 16, little-endian as hosts send them. */
+        const uint8_t range[8] = { 0x00, 0x00, 0x00, 0x9D, 0x10, 0x00, 0x00, 0x00 };
+        t1198_LoadFrame(frame, build_frame(frame, (uint8_t)t1198_CMD_READ_CRC, range, 8));
+    }
     t1198_ProcessOnce();
     ASSERT_EQ(t1198_State(), t1198_ST_SEND_RESPONSE);
     ASSERT_EQ(t1198_ResponseSize(), 3);
+    /* A host that skipped END_OF_FILE: READ_CRC hands its range to nvm.c,
+     * once, before it reads flash, so an included reset quad-word is
+     * programmed before the CRC covers it. */
+    ASSERT_EQ(t1198_CrcFlushCalls(), 1);
+    ASSERT_EQ(t1198_CrcFlushAddress(), 0x9D000000u);
+    ASSERT_EQ(t1198_CrcFlushLength(), 16u);
+    ASSERT_EQ(t1198_FlashCrcReadsAtFirstCrcFlush(), 0);
+    ASSERT_EQ(t1198_FlashCrcReads(), 1);
+    ASSERT_EQ(t1198_FlushCalls(), 0);
 
     t1198_Reset();
     t1198_LoadFrame(frame, build_frame(frame, (uint8_t)t1198_CMD_JMP_TO_APP, zeros, 0));
@@ -193,6 +207,7 @@ TEST(other_commands_keep_their_transitions)
      * programmed on JMP_TO_APP, once, and before the reset. */
     ASSERT_EQ(t1198_FlushCalls(), 1);
     ASSERT_EQ(t1198_ResetCallsAtFirstFlush(), 0);
+    ASSERT_EQ(t1198_CrcFlushCalls(), 0);
 }
 
 TEST(no_command_byte_is_dispatched_twice)

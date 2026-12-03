@@ -232,6 +232,9 @@ void Bootloader_ProcessBuffer( BOOTLOADER_DATA *handle )
             crc = APP_CalculateCrc((uint8_t *)KVA0_TO_KVA1(Address + 
                     ((APP_FLASH_END_ADDRESS - APP_FLASH_BASE_ADDRESS) + 1)), Length);
 #else            
+            /* A host that skipped END_OF_FILE must not verify an erased reset
+             * quad-word: program it first if this range includes it (nvm.c). */
+            APP_FlushDeferredResetVectorForCrc(Address, Length);
             crc = APP_CalculateCrc((uint8_t *)KVA0_TO_KVA1(Address), Length);
 #endif
             memcpy(&handle->data->buffers.buff1[1], &crc, 2);

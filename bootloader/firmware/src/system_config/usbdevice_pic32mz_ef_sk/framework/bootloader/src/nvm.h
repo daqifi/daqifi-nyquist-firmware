@@ -74,6 +74,7 @@ char APP_ProgramHexRecord(uint8_t* HexRecord, int32_t totalLen);
 void APP_FlashErase(void);
 /* Program the reset quad-word captured during the load (see nvm.c). */
 char APP_FlushDeferredResetVector(void);
+void APP_FlushDeferredResetVectorForCrc(uint32_t address, uint32_t length);
 void APP_NVMClearError(void);
 
 /* NVM Flash Memory programming

@@ -27,6 +27,7 @@ void rvl_Reset(void);
 void rvl_Erase(void);                               /* APP_FlashErase */
 int rvl_Program(const uint8_t *records, int len);   /* APP_ProgramHexRecord */
 int rvl_Flush(void);                                /* APP_FlushDeferredResetVector */
+void rvl_FlushForCrc(uint32_t address, uint32_t length); /* ...ForCrc (READ_CRC) */
 
 /* One word of fake flash at a physical address. */
 uint32_t rvl_Word(uint32_t pa);

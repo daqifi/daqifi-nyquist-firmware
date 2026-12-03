@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Mutants for test_btl_reset_vector_last.c and test_1198's JMP_TO_APP flush.
+# Mutants for test_btl_reset_vector_last.c and test_1198's JMP_TO_APP and
+# READ_CRC flushes.
 #
 # Each mutant is a COPY of the real nvm.c or datastream.c with one line
 # disabled, put first on the include path, so the source tree is never
@@ -73,6 +74,18 @@ rvl_mutant committed_kept \
 rvl_mutant committed_compare \
     's/if (DeferredResetQuad_MatchesFlash())/if (1)/' \
     "that a record changing a committed reset quad-word fails the next EOF"
+rvl_mutant crc_flush \
+    '/^void APP_FlushDeferredResetVectorForCrc/,/^}/s/(void)APP_FlushDeferredResetVector();/(void)0;/' \
+    "that a READ_CRC over the reset quad-word programs it (a host that skipped EOF)"
+rvl_mutant crc_below \
+    's/covers = (quad - start) < length;/covers = (quad - start) <= length;/' \
+    "that a READ_CRC range ending below the reset quad-word leaves it deferred"
+rvl_mutant crc_above \
+    's/covers = (start - quad) < RESET_QUAD_BYTES;/covers = (start - quad) <= RESET_QUAD_BYTES;/' \
+    "that a READ_CRC range starting above the reset quad-word leaves it deferred"
+rvl_mutant crc_empty \
+    '/^void APP_FlushDeferredResetVectorForCrc/,/^}/s/if (length == 0u)/if (0)/' \
+    "that an empty READ_CRC range leaves the reset quad-word deferred"
 
 # datastream.c: JMP_TO_APP must flush. test_1198_datastream_uut.c includes
 # "datastream/datastream.c", so the copy goes in a datastream/ subdirectory.
@@ -81,5 +94,11 @@ mutate "$DS" "$d/datastream/datastream.c" 's/^\([[:space:]]*\)(void)APP_FlushDef
 "$CC" -std=c11 -w -O0 -g -I"$d" $B1198_INC -I"$SRC/datastream" -c test_1198_datastream_uut.c -o "$d/uut.o" || exit 1
 "$CC" -std=c11 -w -O0 -g -o "$d/t" test_1198_bootloader_drop_rejected_frame.c "$d/uut.o" || exit 1
 expect_fail jmp_flush "$d/t" "that JMP_TO_APP programs the reset quad-word"
+
+d="$OUT/crc_handoff"
+mutate "$DS" "$d/datastream/datastream.c" 's/^\([[:space:]]*\)APP_FlushDeferredResetVectorForCrc(Address, Length);/\1(void)0;/'
+"$CC" -std=c11 -w -O0 -g -I"$d" $B1198_INC -I"$SRC/datastream" -c test_1198_datastream_uut.c -o "$d/uut.o" || exit 1
+"$CC" -std=c11 -w -O0 -g -o "$d/t" test_1198_bootloader_drop_rejected_frame.c "$d/uut.o" || exit 1
+expect_fail crc_handoff "$d/t" "that READ_CRC hands its range to nvm.c before it reads flash"
 
 exit $fail

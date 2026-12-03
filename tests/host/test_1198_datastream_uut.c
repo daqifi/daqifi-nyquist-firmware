@@ -9,7 +9,7 @@
  * What is NOT the real code here, and why:
  *  - bootloaderData and its buffer: defined in bootloader.c, which pulls in
  *    the NVM/USB PLIBs and is not host-compilable.
- *  - APP_ProgramHexRecord / APP_FlashErase / APP_FlushDeferredResetVector
+ *  - APP_ProgramHexRecord / APP_FlashErase / APP_FlushDeferredResetVector[ForCrc]
  *    (nvm.c) and APP_CalculateCrc (bootloader.c): stubs. The record parser is #1141's test's subject; here
  *    only its RESULT matters, which is what datastream.c branches on.
  *  - Bootloader_Tasks' transitions around Bootloader_ProcessBuffer
@@ -33,6 +33,11 @@ static unsigned eraseCalls;
 static unsigned resetCalls;
 static unsigned flushCalls;
 static int resetCallsAtFirstFlush;
+static unsigned crcFlushCalls;
+static uint32_t crcFlushAddress;
+static uint32_t crcFlushLength;
+static unsigned flashCrcReads;
+static int flashCrcReadsAtFirstCrcFlush;
 
 const int t1198_ST_GET_COMMAND = BOOTLOADER_GET_COMMAND;
 const int t1198_ST_PROCESS_COMMAND = BOOTLOADER_PROCESS_COMMAND;
@@ -80,6 +85,18 @@ char APP_FlushDeferredResetVector(void)
     return HEX_REC_NORMAL;
 }
 
+/* Records its range and whether READ_CRC had already read flash when it ran:
+ * the deferred quad-word must be programmed BEFORE the CRC is computed. */
+void APP_FlushDeferredResetVectorForCrc(uint32_t address, uint32_t length)
+{
+    if (crcFlushCalls++ == 0u)
+    {
+        flashCrcReadsAtFirstCrcFlush = (int)flashCrcReads;
+    }
+    crcFlushAddress = address;
+    crcFlushLength = length;
+}
+
 void SYS_RESET_SoftwareReset(void)
 {
     resetCalls++;
@@ -105,6 +122,7 @@ uint32_t APP_CalculateCrc(uint8_t *data, uint32_t len)
     const uintptr_t p = (uintptr_t)data;
     if ((p < lo) || (p >= hi) || (len > (uint32_t)(hi - p)))
     {
+        flashCrcReads++;
         return 0u;
     }
     return t1198_Crc(data, len);
@@ -126,6 +144,11 @@ void t1198_Reset(void)
     resetCalls = 0u;
     flushCalls = 0u;
     resetCallsAtFirstFlush = -1;
+    crcFlushCalls = 0u;
+    crcFlushAddress = 0u;
+    crcFlushLength = 0u;
+    flashCrcReads = 0u;
+    flashCrcReadsAtFirstCrcFlush = -1;
 }
 
 void t1198_SetHexResult(int result)
@@ -203,3 +226,8 @@ unsigned t1198_EraseCalls(void) { return eraseCalls; }
 unsigned t1198_ResetCalls(void) { return resetCalls; }
 unsigned t1198_FlushCalls(void) { return flushCalls; }
 int t1198_ResetCallsAtFirstFlush(void) { return resetCallsAtFirstFlush; }
+unsigned t1198_CrcFlushCalls(void) { return crcFlushCalls; }
+uint32_t t1198_CrcFlushAddress(void) { return crcFlushAddress; }
+uint32_t t1198_CrcFlushLength(void) { return crcFlushLength; }
+unsigned t1198_FlashCrcReads(void) { return flashCrcReads; }
+int t1198_FlashCrcReadsAtFirstCrcFlush(void) { return flashCrcReadsAtFirstCrcFlush; }

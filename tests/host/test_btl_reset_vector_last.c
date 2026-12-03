@@ -402,6 +402,61 @@ TEST(a_flush_that_does_not_read_back_is_reported)
     ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);              /* sticky here too */
 }
 
+/* A host that skips END_OF_FILE but verifies before it jumps: a READ_CRC
+ * whose range includes the reset quad-word programs it first, so the CRC
+ * covers the loaded image. (Audit round 4's finding.) */
+TEST(a_read_crc_over_the_quad_programs_it_without_eof)
+{
+    uint8_t d[16];
+    const uint32_t resetKva0 = rvl_RESET_PA | 0x80000000u;
+    fresh_load();
+    ASSERT_EQ(send_data(0x00, 16, d), rvl_HEX_NORMAL);
+    ASSERT_TRUE(reset_quad_blank());
+    rvl_FlushForCrc(resetKva0, 0x1000u);
+    ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(d));
+    ASSERT_EQ(rvl_Word(rvl_RESET_PA + 12u), le32(d + 12));
+    ASSERT_EQ(reset_quad_ops(0), 1);
+    /* Programmed once: the JMP_TO_APP flush and a late EOF only compare. */
+    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);
+    ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
+    ASSERT_EQ(reset_quad_ops(0), 1);
+}
+
+/* Only a range that includes at least one byte of the quad-word flushes; any
+ * other READ_CRC leaves the capture deferred. */
+TEST(a_read_crc_flushes_only_when_its_range_includes_the_quad)
+{
+    const uint32_t r = rvl_RESET_PA | 0x80000000u;      /* KSEG0, as hosts send */
+    const struct { uint32_t address; uint32_t length; int flushes; } cases[] = {
+        { r - 4u,  4u,           0 },   /* ends just below the quad */
+        { r - 4u,  5u,           1 },   /* reaches its first byte */
+        { r,       16u,          1 },
+        { r + 15u, 1u,           1 },   /* its last byte */
+        { r + 16u, 1u,           0 },   /* starts just above it */
+        { r + 16u, 0x10000u,     0 },
+        { r,       0u,           0 },   /* empty range */
+        { r + 4u,  0u,           0 },   /* empty range starting inside it */
+        { rvl_RESET_PA | 0xA0000000u, 16u, 1 },   /* the same bytes via KSEG1 */
+        { r - 4u,  0xFFFFFFFFu,  1 },   /* start + length wraps */
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        fresh_load();
+        ASSERT_EQ(send_data(0x00, 16, NULL), rvl_HEX_NORMAL);
+        rvl_FlushForCrc(cases[i].address, cases[i].length);
+        ASSERT_EQ(reset_quad_ops(0), cases[i].flushes);
+        ASSERT_EQ(reset_quad_blank(), cases[i].flushes == 0);
+    }
+}
+
+TEST(a_read_crc_with_nothing_captured_programs_nothing)
+{
+    fresh_load();
+    rvl_FlushForCrc(rvl_RESET_PA | 0x80000000u, 16u);
+    ASSERT_EQ(rvl_OpCount(), 1);                        /* the erase */
+    ASSERT_TRUE(reset_quad_blank());
+}
+
 int main(void)
 {
     printf("bootloader: the application reset quad-word is programmed last\n");
@@ -421,5 +476,8 @@ int main(void)
     RUN(a_retried_final_frame_after_success_is_acked);
     RUN(a_conflicting_record_after_success_fails_the_next_eof);
     RUN(a_flush_that_does_not_read_back_is_reported);
+    RUN(a_read_crc_over_the_quad_programs_it_without_eof);
+    RUN(a_read_crc_flushes_only_when_its_range_includes_the_quad);
+    RUN(a_read_crc_with_nothing_captured_programs_nothing);
     return test_summary();
 }

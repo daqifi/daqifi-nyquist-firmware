@@ -86,5 +86,12 @@ unsigned t1198_ResetCalls(void);
  * the first one ran (-1 if it never ran). */
 unsigned t1198_FlushCalls(void);
 int t1198_ResetCallsAtFirstFlush(void);
+/* APP_FlushDeferredResetVectorForCrc calls, the range of the last one, and
+ * how many flash CRC reads had happened when the first one ran (-1: never). */
+unsigned t1198_CrcFlushCalls(void);
+uint32_t t1198_CrcFlushAddress(void);
+uint32_t t1198_CrcFlushLength(void);
+unsigned t1198_FlashCrcReads(void);
+int t1198_FlashCrcReadsAtFirstCrcFlush(void);
 
 #endif
