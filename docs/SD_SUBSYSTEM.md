@@ -526,6 +526,14 @@ The session's **last** file is recorded by `UNMOUNT_DISK`, not by the rotation
 path (it is never rotated), which is also why a session that never rotates
 still produces a one-line manifest.
 
+**Accepted limitations (operator, #1124, 2026-12-02).** These are known and accepted as residuals; they are not defects waiting for a fix in this PR:
+
+- **The foreign-manifest scan can outlast START's 5 s wait.** The scan that stops a session from creating or truncating a file another manifest records runs synchronously inside the session's first open. On a card with a very large manifest history it can take longer than `SYST:STReam:START` waits. START then logs `SD file not ready after 5000 ms` and fails with `-200`, but the open still completes once the scan finishes. That can leave a 0-byte file behind, and with `SD:FILE "<name>",1` it can truncate the named target. No manifest is created. A follow-up ticket tracks it.
+- **The scan result is kept across an error-recovery remount.** The scan runs once per session, and #1031's recovery (unmount, remount, continue in the next part) does not repeat it. So a card swapped during a session is not rescanned.
+- **Files in a `~` or non-ASCII directory are unreachable over SCPI** (see `Util/SdManifest.h`). Remove them with the card in a PC.
+
+**A first write that fails before any byte lands still continues (#1124 r42).** The recovery advances past an empty part that a session start or a rotation opened. That part stays on the card, recorded at 0 bytes, and the session continues in the next part. An empty part that a recovery itself opened is NOT advanced past, so a card that fails every write stops after one empty part. It does not mint a new file per failure.
+
 **Companion test:** `test_306b_sd_manifest.py` (daqifi-python-test-suite).
 **Host test:** `tests/host/test_924_sd_manifest.c` compiles the real
 `Util/SdManifest.h` and `Util/CRC32.c`, and its Makefile target fails the

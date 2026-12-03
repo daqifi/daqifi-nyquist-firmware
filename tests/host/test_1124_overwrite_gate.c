@@ -1590,6 +1590,225 @@ TEST(r40_a_manifest_this_session_did_not_create_is_treated_as_before) {
     ASSERT_TRUE(b.opened);
     ASSERT_TRUE(b.manifestRemoved);
 }
+/* ------------------------------------------------------------------------
+ * #1124 r42 (r41 audit HIGH, blind leg): #1031's error recovery over an
+ * EMPTY part.
+ *
+ * The recovery's unmount used to advance the part counter only when the part
+ * held bytes, and otherwise reopen the SAME name. Since this PR's gate that
+ * reopen meets the session's own empty file as an existing target, so a first
+ * write that fails before any byte lands (with nothing for the drain to write)
+ * was refused and the capture ENDED. r42 advances once past an empty part that
+ * a session start or rotation opened, and keeps the old rule for an empty part
+ * a recovery opened, so a card failing every write cannot run the counter up.
+ *
+ * The sequence model drives the SAME gate model as every test above
+ * (model_open_target, SHAPE_C) for each open, so the refusal is the gate's,
+ * not a stand-in.
+ * ------------------------------------------------------------------------ */
+typedef enum { ADV_BYTES_ONLY, ADV_R42 } AdvanceRule;
+enum { SEQ_MAX_PARTS = 16, SEQ_MAX_RECORDS = 32 };
+typedef struct {
+    AdvanceRule rule;
+    unsigned counter;                 /* gSDCardData.fileCounter */
+    unsigned bytes;                   /* currentFileBytes */
+    bool     openedByRecovery;        /* partOpenedByRecovery */
+    bool     exists[SEQ_MAX_PARTS];   /* part files on the card */
+    unsigned records[SEQ_MAX_RECORDS];/* manifest records, by part index */
+    unsigned nRecords;
+    bool     ended;                   /* the session stopped (refused) */
+    Refusal  refusal;
+} Seq;
+
+static void seq_open(Seq *q, bool byRecovery) {
+    World w = byRecovery ? recovery_world(false, true)
+                         : world(FS_ABSENT, FS_ABSENT, false, false);
+    w.dataFile = q->exists[q->counter] ? FS_FILE : FS_ABSENT;
+    model_open_target(&w, SHAPE_C);
+    if (!w.opened) {
+        q->ended = true;
+        q->refusal = w.refusal;
+        return;
+    }
+    q->exists[q->counter] = true;
+    q->bytes = 0u;
+    q->openedByRecovery = byRecovery;   /* = resumedAfterError at OPEN_FILE */
+}
+static void seq_start(Seq *q, AdvanceRule rule) {
+    memset(q, 0, sizeof(*q));
+    q->rule = rule;
+    seq_open(q, false);
+}
+static void seq_record(Seq *q) {
+    if (q->nRecords < SEQ_MAX_RECORDS) {
+        q->records[q->nRecords++] = q->counter;
+    }
+}
+static void seq_write(Seq *q, unsigned n) {
+    if (!q->ended) {
+        q->bytes += n;
+    }
+}
+/* A forced write failure: the unmount drains `drained` buffered bytes into the
+ * current part, records it (even at 0 B), then continueSession decides the
+ * counter and OPEN_FILE reopens as a recovery. */
+static void seq_fail(Seq *q, unsigned drained) {
+    if (q->ended) {
+        return;
+    }
+    q->bytes += drained;
+    seq_record(q);
+    if ((q->bytes > 0u)
+            || ((q->rule == ADV_R42) && !q->openedByRecovery)) {
+        q->counter++;
+    }
+    seq_open(q, true);
+}
+static void seq_rotate(Seq *q) {
+    if (q->ended) {
+        return;
+    }
+    seq_record(q);
+    q->counter++;
+    seq_open(q, false);
+}
+static void seq_stop(Seq *q) {
+    if (!q->ended) {
+        seq_record(q);
+    }
+}
+static bool seq_records_a_name_twice(const Seq *q) {
+    unsigned i, j;
+    for (i = 0u; i < q->nRecords; i++) {
+        for (j = i + 1u; j < q->nRecords; j++) {
+            if (q->records[i] == q->records[j]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+TEST(r41_refused_its_own_empty_part_after_a_failed_first_write) {
+    Seq q;
+    seq_start(&q, ADV_BYTES_ONLY);
+    seq_fail(&q, 0u);
+    ASSERT_TRUE(q.ended);
+    ASSERT_EQ(q.refusal, REFUSE_TARGET_EXISTS);
+    ASSERT_EQ(q.counter, 0u);
+}
+
+TEST(r42_continues_in_part_1_after_a_failed_first_write) {
+    Seq q;
+    seq_start(&q, ADV_R42);
+    seq_fail(&q, 0u);
+    ASSERT_FALSE(q.ended);
+    ASSERT_EQ(q.counter, 1u);
+    seq_write(&q, 100u);
+    seq_stop(&q);
+    ASSERT_FALSE(q.ended);
+    ASSERT_EQ(q.nRecords, 2u);
+    ASSERT_EQ(q.records[0], 0u);   /* the empty part 0, recorded at 0 B */
+    ASSERT_EQ(q.records[1], 1u);
+}
+
+TEST(r42_advances_past_an_empty_part_a_rotation_opened) {
+    Seq q;
+    seq_start(&q, ADV_R42);
+    seq_write(&q, 10u);
+    seq_rotate(&q);
+    seq_fail(&q, 0u);
+    ASSERT_FALSE(q.ended);
+    ASSERT_EQ(q.counter, 2u);
+}
+
+TEST(r42_advances_when_bytes_landed_as_before) {
+    unsigned rule;
+    for (rule = 0u; rule < 2u; rule++) {
+        Seq a, b;
+        seq_start(&a, (AdvanceRule)rule);
+        seq_write(&a, 5u);
+        seq_fail(&a, 0u);
+        ASSERT_FALSE(a.ended);
+        ASSERT_EQ(a.counter, 1u);
+        seq_start(&b, (AdvanceRule)rule);      /* the r40 HW shape: the */
+        seq_fail(&b, 518u);                    /* drain lands the bytes */
+        ASSERT_FALSE(b.ended);
+        ASSERT_EQ(b.counter, 1u);
+    }
+}
+
+/* The bound the old byte test existed for: an empty part a RECOVERY opened is
+ * not advanced past, so a card failing every write stops at part 1 instead of
+ * minting a new empty file per failure. */
+TEST(r42_does_not_advance_past_an_empty_part_a_recovery_opened) {
+    Seq q;
+    unsigned i;
+    seq_start(&q, ADV_R42);
+    for (i = 0u; i < 10u; i++) {
+        seq_fail(&q, 0u);
+    }
+    ASSERT_TRUE(q.ended);
+    ASSERT_EQ(q.refusal, REFUSE_TARGET_EXISTS);
+    ASSERT_EQ(q.counter, 1u);
+    ASSERT_FALSE(seq_records_a_name_twice(&q));
+}
+
+TEST(r42_a_recovery_opened_part_that_received_data_advances) {
+    Seq q;
+    seq_start(&q, ADV_R42);
+    seq_fail(&q, 0u);
+    seq_write(&q, 7u);
+    seq_fail(&q, 0u);
+    ASSERT_FALSE(q.ended);
+    ASSERT_EQ(q.counter, 2u);
+    seq_fail(&q, 0u);              /* empty AND recovery-opened: bounded */
+    ASSERT_TRUE(q.ended);
+    ASSERT_EQ(q.counter, 2u);
+}
+
+/* Exhaustive over every 4-step sequence of {write, fail, fail-with-drain,
+ * rotate}: under r42 no name is ever recorded twice, and a session ends ONLY
+ * when a failure finds nothing landed since the previous failure (the part it
+ * would close was opened by that recovery and is empty; a drain lands in the
+ * part BEFORE the reopen, so it does not count). Under the old rule some
+ * sequence without that shape ends -- so the table discriminates. */
+TEST(r42_never_records_a_name_twice_and_ends_only_on_back_to_back_empties) {
+    unsigned code, oldEndedWithoutBackToBack = 0u;
+    for (code = 0u; code < 256u; code++) {
+        unsigned rule;
+        for (rule = 0u; rule < 2u; rule++) {
+            Seq q;
+            unsigned step, c = code;
+            bool backToBack = false, lastWasFail = false;
+            seq_start(&q, (AdvanceRule)rule);
+            for (step = 0u; step < 4u; step++, c >>= 2) {
+                switch (c & 3u) {
+                case 0u: seq_write(&q, 3u); lastWasFail = false; break;
+                case 1u:
+                    if (lastWasFail) {
+                        backToBack = true;
+                    }
+                    seq_fail(&q, 0u);
+                    lastWasFail = true;
+                    break;
+                case 2u: seq_fail(&q, 4u); lastWasFail = true; break;
+                default: seq_rotate(&q); lastWasFail = false; break;
+                }
+            }
+            seq_stop(&q);
+            if (rule == ADV_R42) {
+                ASSERT_FALSE(seq_records_a_name_twice(&q));
+                ASSERT_EQ(q.ended, backToBack);
+                ASSERT_TRUE(q.counter < SEQ_MAX_PARTS);
+            } else if (q.ended && !backToBack) {
+                oldEndedWithoutBackToBack++;
+            }
+        }
+    }
+    ASSERT_TRUE(oldEndedWithoutBackToBack > 0u);
+}
+
 
 int main(void) {
     RUN(r18_truncates_an_existing_target_without_being_asked);
@@ -1666,5 +1885,12 @@ int main(void) {
     RUN(r40_continues_after_recovery_and_leaves_its_manifest_alone);
     RUN(r40_a_resized_owned_manifest_is_refused_and_never_removed);
     RUN(r40_a_manifest_this_session_did_not_create_is_treated_as_before);
+    RUN(r41_refused_its_own_empty_part_after_a_failed_first_write);
+    RUN(r42_continues_in_part_1_after_a_failed_first_write);
+    RUN(r42_advances_past_an_empty_part_a_rotation_opened);
+    RUN(r42_advances_when_bytes_landed_as_before);
+    RUN(r42_does_not_advance_past_an_empty_part_a_recovery_opened);
+    RUN(r42_a_recovery_opened_part_that_received_data_advances);
+    RUN(r42_never_records_a_name_twice_and_ends_only_on_back_to_back_empties);
     return TEST_SUMMARY();
 }

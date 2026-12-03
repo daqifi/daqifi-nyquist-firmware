@@ -979,6 +979,12 @@ typedef struct {
     /* #1031: set by that unmount when it continued the session; consumed by
      * the next OPEN_FILE, which counts the bytes the failure stranded. */
     bool resumingAfterError;
+    /* #1124 r42: the CURRENT stream part was opened by an error recovery
+     * (resumingAfterError was set at its OPEN_FILE), not by a session start or
+     * a rotation. Read by the recovery's continueSession branch to bound the
+     * advance past an EMPTY part to once per stretch of failures -- see there.
+     * Written at every OPEN_FILE; cleared with resumingAfterError. */
+    bool partOpenedByRecovery;
     /* #1031: a write of this session's data has been issued (SDCardWrite in
      * WRITE_TO_FILE). Data exists only once the encoder has run, so this also
      * means the streaming header cache belongs to THIS session. Cleared by
@@ -2384,6 +2390,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
         gSDCardData.fileSplittingEnabled = false;
         gSDCardData.errorRemountPending = false;
         gSDCardData.resumingAfterError = false;
+        gSDCardData.partOpenedByRecovery = false;
         gSDCardData.sessionWriteIssued = false;
     }
     return true;
@@ -4143,7 +4150,17 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
      * file; ANY session can CREATE one at a recorded-but-deleted name, and
      * both leave that manifest asserting a size and CRC32 over bytes it never
      * recorded. The truncation case needs the grant; the creation case does
-     * not, so neither does this check. */
+     * not, so neither does this check.
+     *
+     * ⚠ TWO ACCEPTED LIMITATIONS of this scan (operator, #1124, 2026-12-02;
+     * docs/SD_SUBSYSTEM.md "Accepted limitations"):
+     *  - It is SYNCHRONOUS and runs inside the first open, so on a card with a
+     *    very large manifest history it can outlast START's 5 s wait. START
+     *    then fails with -200, but the open still completes afterwards: it can
+     *    leave a 0-byte file and, with ",1", truncate the named target.
+     *  - The bits it fills are kept for the whole session, including across
+     *    #1031's error-recovery remount, so a card swapped mid-session is not
+     *    rescanned. */
     if (gSDCardData.foreignScanPending) {
         /* The index pass, once per session. It reads every foreign manifest in
          * the directory and fills gForeignPartBits. Cleared FIRST so a FAULT
@@ -5416,8 +5433,10 @@ void sd_card_manager_ProcessState() {
                  * Only after this session has issued a write (sessionWriteIssued):
                  * a failure before that -- a failed first open, a mount that
                  * keeps failing -- is an ordinary restart of a session that
-                 * recorded nothing. The counter advances only when the current
-                 * part holds something, so repeated errors cannot run it up.
+                 * recorded nothing. The counter advances when the current part
+                 * holds something, or once past an empty part that a session
+                 * start or rotation opened (#1124 r42, below), so repeated
+                 * errors cannot run it up.
                  * Keyed on the session, NOT on baseFilename being non-empty: a
                  * name like ".csv" has an empty stem and still needs this
                  * (#1224 audit r3; it continues as "-1.csv"). A deliberate
@@ -5430,7 +5449,33 @@ void sd_card_manager_ProcessState() {
                         gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE;
                 gSDCardData.errorRemountPending = false;
                 if (continueSession) {
-                    if (gSDCardData.currentFileBytes > 0) {
+                    /* ⛔ #1124 r42 (r41 audit HIGH, blind leg): ADVANCE PAST AN
+                     * EMPTY PART THAT A SESSION START OR ROTATION OPENED.
+                     *
+                     * This used to advance only when the part held bytes, and
+                     * otherwise reopen the SAME name. Since #1124's gate, that
+                     * reopen meets the session's own (empty) file as an
+                     * existing target: without a ",1" it is refused, and the
+                     * capture ENDS instead of continuing -- a first write that
+                     * fails before any byte lands (and a drain with nothing to
+                     * write) turned #1031's recovery into a stop.
+                     *
+                     * Advancing instead keeps the card and the manifest
+                     * consistent: the empty part exists, the unmount above
+                     * recorded it at 0 bytes (a true record), and the session
+                     * continues under a NEW name, so no name is ever recorded
+                     * twice. Reopening the same name would have produced a
+                     * stale 0-byte record followed by a second one.
+                     *
+                     * BOUNDED, which is what the old byte test was for: an
+                     * empty part that was ITSELF opened by a recovery means two
+                     * failures with nothing landing between them. That one is
+                     * not advanced past, so a card failing every write cannot
+                     * run the counter up; it takes the old same-name path, as
+                     * it did before r42. At most one empty part per stretch of
+                     * failures. */
+                    if ((gSDCardData.currentFileBytes > 0)
+                            || !gSDCardData.partOpenedByRecovery) {
                         gSDCardData.fileCounter++;
                     }
                     gSDCardData.currentFileBytes = 0;
@@ -6464,6 +6509,7 @@ void sd_card_manager_ProcessState() {
                  * write may have partly landed before it failed, so this is
                  * an upper bound. */
                 const bool resumedAfterError = gSDCardData.resumingAfterError;
+                gSDCardData.partOpenedByRecovery = resumedAfterError;
                 if (resumedAfterError) {
                     gSDCardData.resumingAfterError = false;
                     size_t stranded;
@@ -8278,6 +8324,7 @@ void sd_card_manager_ProcessState() {
             /* #1031: a deliberate teardown ends the session; never continue it. */
             gSDCardData.errorRemountPending = false;
             gSDCardData.resumingAfterError = false;
+            gSDCardData.partOpenedByRecovery = false;
             gSDCardData.sessionWriteIssued = false;
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             break;
