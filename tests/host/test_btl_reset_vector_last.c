@@ -13,16 +13,17 @@
  *
  * nvm.c now captures the quad-word at APP_RESET_ADDRESS (16 bytes) instead of
  * programming it, and programs it as ONE quad-word operation, read back, when
- * the END_OF_FILE record arrives -- or when APP_FlushDeferredResetVector is
- * called directly, which datastream.c does on JMP_TO_APP for a host that never
- * sent EOF (test_1198 pins that call and its order against the reset).
+ * the END_OF_FILE record arrives, and at no other time: not on JMP_TO_APP,
+ * which a host can send to a board whose previous load was cut off (the flush
+ * is static in nvm.c, so datastream.c cannot call it), and not on READ_CRC,
+ * which reads the captured bytes instead (APP_ReadFlashCrc).
  *
  * HOW
  *
  * The REAL nvm.c is compiled on the host (test_btl_rvl_nvm_uut.c) against
  * stub PLIB headers whose operations act on a fake flash array and are
  * logged. Records are fed to the real APP_ProgramHexRecord as the binary
- * records datastream.c hands it. The Makefile also builds seven mutants of
+ * records datastream.c hands it. The Makefile also builds mutants of
  * nvm.c (see btl_rvl_mutants.sh) and requires this test to FAIL against each.
  * ========================================================================== */
 #include <stdio.h>
@@ -280,19 +281,24 @@ TEST(eof_with_nothing_captured_programs_nothing)
     const int from = rvl_OpCount();
     ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
     ASSERT_EQ(rvl_OpCount(), from);
-    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);
+    ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
     ASSERT_EQ(rvl_OpCount(), from);
 }
 
-TEST(a_direct_flush_without_eof_programs_once)
+/* A load cut off before EOF -- a host that crashed, with the board still
+ * powered -- leaves the reset quad-word erased however much of the image
+ * arrived, and READ_CRC does not change that. Only EOF programs it, once. */
+TEST(a_load_without_eof_leaves_the_reset_word_erased)
 {
-    uint8_t d[16];
+    uint8_t d[32];
     fresh_load();
-    ASSERT_EQ(send_data(0x00, 16, d), rvl_HEX_NORMAL);
-    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);                 /* JMP_TO_APP */
-    ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(d));
-    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);                 /* consumed */
+    ASSERT_EQ(send_data(0x00, 32, d), rvl_HEX_NORMAL);
+    ASSERT_EQ(send_data(0x20, 32, NULL), rvl_HEX_NORMAL);
+    (void)rvl_ReadCrc(rvl_RESET_PA | 0x80000000u, 64u);
+    ASSERT_EQ(reset_quad_ops(0), 0);
+    ASSERT_TRUE(reset_quad_blank());
     ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
+    ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(d));
     ASSERT_EQ(reset_quad_ops(0), 1);
 }
 
@@ -322,7 +328,6 @@ TEST(a_failed_flush_stays_failed_until_erase)
     ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);
     const int from = rvl_OpCount();
     ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);              /* re-sent EOF */
-    ASSERT_EQ(rvl_Flush(), rvl_HEX_PGM_ERROR);              /* JMP_TO_APP */
     ASSERT_EQ(send_data(0x00, 16, NULL), rvl_HEX_NORMAL);   /* re-sent record */
     ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);
     ASSERT_EQ(rvl_OpCount(), from);                         /* flash untouched */
@@ -366,7 +371,6 @@ TEST(a_retried_final_frame_after_success_is_acked)
         const int from = rvl_OpCount();
         ASSERT_EQ(send_data_and_eof((uint32_t)splits[c][0], splits[c][1], NULL), rvl_HEX_NORMAL);
         ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
-        ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);                 /* JMP_TO_APP */
         ASSERT_EQ(rvl_OpCount(), from);
         ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(head));
         ASSERT_EQ(rvl_Word(rvl_RESET_PA + 12u), le32(tail + splits[c][1] - 4));
@@ -417,8 +421,8 @@ static void flash_bytes(uint32_t pa, uint8_t *out, uint32_t n)
 }
 
 /* Before EOF, READ_CRC reads the captured bytes in place of the unprogrammed
- * quad-word, and programs nothing. (Audit round 4: a host that verifies before
- * it jumps, without EOF, read erased flash.) */
+ * quad-word, and programs nothing. (Audit round 4: a host verifying before EOF
+ * read erased flash.) */
 TEST(a_read_crc_during_a_load_covers_the_captured_quad_and_programs_nothing)
 {
     uint8_t d[16];
@@ -428,8 +432,8 @@ TEST(a_read_crc_during_a_load_covers_the_captured_quad_and_programs_nothing)
     ASSERT_EQ(rvl_ReadCrc(RESET_KVA0 | 0x20000000u, 16), rvl_Crc(d, 16));   /* KSEG1 */
     ASSERT_EQ(reset_quad_ops(0), 0);
     ASSERT_TRUE(reset_quad_blank());
-    /* The JMP_TO_APP fallback still programs it, once. */
-    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);
+    /* EOF still programs it, once. */
+    ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
     ASSERT_EQ(reset_quad_ops(0), 1);
     ASSERT_EQ(rvl_ReadCrc(RESET_KVA0, 16), rvl_Crc(d, 16));
 }
@@ -505,7 +509,7 @@ int main(void)
     RUN(a_resent_reset_record_is_idempotent);
     RUN(erase_forgets_a_capture_from_an_abandoned_load);
     RUN(eof_with_nothing_captured_programs_nothing);
-    RUN(a_direct_flush_without_eof_programs_once);
+    RUN(a_load_without_eof_leaves_the_reset_word_erased);
     RUN(a_failed_flush_is_reported_and_clears_the_controller);
     RUN(a_failed_flush_stays_failed_until_erase);
     RUN(a_retried_final_frame_after_success_is_acked);

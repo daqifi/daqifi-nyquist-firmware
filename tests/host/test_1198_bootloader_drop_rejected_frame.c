@@ -135,7 +135,6 @@ TEST(unknown_command_returns_to_get_command)
         ASSERT_EQ(t1198_HexCalls(), 0);
         ASSERT_EQ(t1198_EraseCalls(), 0);
         ASSERT_EQ(t1198_ResetCalls(), 0);
-        ASSERT_EQ(t1198_FlushCalls(), 0);
         ASSERT_EQ(t1198_ReadCrcCalls(), 0);
     }
 }
@@ -190,23 +189,18 @@ TEST(other_commands_keep_their_transitions)
     ASSERT_EQ(t1198_ResponseSize(), 3);
     /* The CRC comes from nvm.c's APP_ReadFlashCrc, once, for the host's
      * range -- it reads a still-deferred reset quad-word from the capture --
-     * and READ_CRC programs nothing. */
+     * not the raw flash read READ_CRC used to do. */
     ASSERT_EQ(t1198_ReadCrcCalls(), 1);
     ASSERT_EQ(t1198_ReadCrcAddress(), 0x9D000000u);
     ASSERT_EQ(t1198_ReadCrcLength(), 16u);
     ASSERT_EQ(t1198_ResponseByte(1), t1198_READ_CRC_VALUE & 0xFF);
     ASSERT_EQ(t1198_ResponseByte(2), t1198_READ_CRC_VALUE >> 8);
-    ASSERT_EQ(t1198_FlushCalls(), 0);
 
     t1198_Reset();
     t1198_LoadFrame(frame, build_frame(frame, (uint8_t)t1198_CMD_JMP_TO_APP, zeros, 0));
     t1198_ProcessOnce();
     ASSERT_EQ(t1198_State(), t1198_ST_CLOSE_DATASTREAM);
     ASSERT_EQ(t1198_ResetCalls(), 1);
-    /* A host that never sent END_OF_FILE: the deferred reset quad-word is
-     * programmed on JMP_TO_APP, once, and before the reset. */
-    ASSERT_EQ(t1198_FlushCalls(), 1);
-    ASSERT_EQ(t1198_ResetCallsAtFirstFlush(), 0);
     ASSERT_EQ(t1198_ReadCrcCalls(), 0);
 }
 

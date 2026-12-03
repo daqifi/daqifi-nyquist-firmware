@@ -9,8 +9,7 @@
  * What is NOT the real code here, and why:
  *  - bootloaderData and its buffer: defined in bootloader.c, which pulls in
  *    the NVM/USB PLIBs and is not host-compilable.
- *  - APP_ProgramHexRecord / APP_FlashErase / APP_FlushDeferredResetVector /
- *    APP_ReadFlashCrc
+ *  - APP_ProgramHexRecord / APP_FlashErase / APP_ReadFlashCrc
  *    (nvm.c) and APP_CalculateCrc (bootloader.c): stubs. The record parser is #1141's test's subject; here
  *    only its RESULT matters, which is what datastream.c branches on.
  *  - Bootloader_Tasks' transitions around Bootloader_ProcessBuffer
@@ -32,8 +31,6 @@ static const uint8_t *lastHexRecord;
 static int32_t lastHexLen;
 static unsigned eraseCalls;
 static unsigned resetCalls;
-static unsigned flushCalls;
-static int resetCallsAtFirstFlush;
 static unsigned readCrcCalls;
 static uint32_t readCrcAddress;
 static uint32_t readCrcLength;
@@ -71,17 +68,6 @@ char APP_ProgramHexRecord(uint8_t *HexRecord, int32_t totalLen)
 void APP_FlashErase(void)
 {
     eraseCalls++;
-}
-
-/* Records whether the reset had already happened when it ran: JMP_TO_APP must
- * program the deferred reset quad-word BEFORE it resets. */
-char APP_FlushDeferredResetVector(void)
-{
-    if (flushCalls++ == 0u)
-    {
-        resetCallsAtFirstFlush = (int)resetCalls;
-    }
-    return HEX_REC_NORMAL;
 }
 
 /* READ_CRC's CRC must come from nvm.c, which reads a still-deferred reset
@@ -139,8 +125,6 @@ void t1198_Reset(void)
     lastHexLen = -1;
     eraseCalls = 0u;
     resetCalls = 0u;
-    flushCalls = 0u;
-    resetCallsAtFirstFlush = -1;
     readCrcCalls = 0u;
     readCrcAddress = 0u;
     readCrcLength = 0u;
@@ -220,8 +204,6 @@ const uint8_t *t1198_LastHexRecord(void) { return lastHexRecord; }
 int32_t t1198_LastHexLen(void) { return lastHexLen; }
 unsigned t1198_EraseCalls(void) { return eraseCalls; }
 unsigned t1198_ResetCalls(void) { return resetCalls; }
-unsigned t1198_FlushCalls(void) { return flushCalls; }
-int t1198_ResetCallsAtFirstFlush(void) { return resetCallsAtFirstFlush; }
 unsigned t1198_ReadCrcCalls(void) { return readCrcCalls; }
 uint32_t t1198_ReadCrcAddress(void) { return readCrcAddress; }
 uint32_t t1198_ReadCrcLength(void) { return readCrcLength; }

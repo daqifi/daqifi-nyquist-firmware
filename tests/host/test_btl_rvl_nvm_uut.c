@@ -189,7 +189,6 @@ int rvl_Program(const uint8_t *records, int len)
     return (int)APP_ProgramHexRecord(buf, len);
 }
 
-int rvl_Flush(void) { return (int)APP_FlushDeferredResetVector(); }
 uint16_t rvl_ReadCrc(uint32_t address, uint32_t length) { return APP_ReadFlashCrc(address, length); }
 
 /* bootloader.c is not host-compilable, so the CRC is a stand-in: any running

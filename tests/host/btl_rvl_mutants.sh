@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Mutants for test_btl_reset_vector_last.c and test_1198's JMP_TO_APP flush
-# and READ_CRC source.
+# Mutants for test_btl_reset_vector_last.c and test_1198's READ_CRC source.
 #
 # Each mutant is a COPY of the real nvm.c or datastream.c with one line
 # disabled, put first on the include path, so the source tree is never
@@ -90,14 +89,9 @@ rvl_mutant crc_tail \
     's/return APP_CalculateCrcFrom(crc, flash + before + n, length - before - n);/return crc;/' \
     "that a range running past the quad-word reads flash for the rest"
 
-# datastream.c: JMP_TO_APP must flush. test_1198_datastream_uut.c includes
-# "datastream/datastream.c", so the copy goes in a datastream/ subdirectory.
-d="$OUT/jmp_flush"
-mutate "$DS" "$d/datastream/datastream.c" 's/^\([[:space:]]*\)(void)APP_FlushDeferredResetVector();/\1(void)0;/'
-"$CC" -std=c11 -w -O0 -g -I"$d" $B1198_INC -I"$SRC/datastream" -c test_1198_datastream_uut.c -o "$d/uut.o" || exit 1
-"$CC" -std=c11 -w -O0 -g -o "$d/t" test_1198_bootloader_drop_rejected_frame.c "$d/uut.o" || exit 1
-expect_fail jmp_flush "$d/t" "that JMP_TO_APP programs the reset quad-word"
-
+# datastream.c: READ_CRC must take its CRC from nvm.c. test_1198_datastream_uut.c
+# includes "datastream/datastream.c", so the copy goes in a datastream/
+# subdirectory.
 d="$OUT/crc_source"
 mutate "$DS" "$d/datastream/datastream.c" 's/^\([[:space:]]*\)crc = APP_ReadFlashCrc(Address, Length);/\1crc = APP_CalculateCrc((uint8_t *)KVA0_TO_KVA1(Address), Length);/'
 "$CC" -std=c11 -w -O0 -g -I"$d" $B1198_INC -I"$SRC/datastream" -c test_1198_datastream_uut.c -o "$d/uut.o" || exit 1

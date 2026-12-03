@@ -83,10 +83,6 @@ const uint8_t *t1198_LastHexRecord(void);
 int32_t t1198_LastHexLen(void);
 unsigned t1198_EraseCalls(void);
 unsigned t1198_ResetCalls(void);
-/* APP_FlushDeferredResetVector calls, and how many resets had happened when
- * the first one ran (-1 if it never ran). */
-unsigned t1198_FlushCalls(void);
-int t1198_ResetCallsAtFirstFlush(void);
 /* APP_ReadFlashCrc calls, the range of the last one, and the value the stub
  * returns. */
 unsigned t1198_ReadCrcCalls(void);

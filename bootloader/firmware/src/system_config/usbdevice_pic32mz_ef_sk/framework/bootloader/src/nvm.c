@@ -73,14 +73,20 @@ typedef struct
  * So the quad-word at APP_RESET_ADDRESS (16 bytes, 0x9D000000-0x9D00000F) is
  * not programmed when its record arrives. It is captured here and programmed
  * once, as one quad-word operation, when the image's END_OF_FILE record
- * arrives (APP_ProgramHexRecord), or, if a host never sends one, on
- * JMP_TO_APP (datastream.c). Until that single operation completes, the reset
- * word stays erased and the board stays in the bootloader. EOF and not
- * READ_CRC: every host sends EOF as its last PROGRAM_FLASH and before any
- * READ_CRC; some hosts never send READ_CRC at all. A READ_CRC before then
- * reads the captured bytes in place of the unprogrammed quad-word
- * (APP_ReadFlashCrc), so a host that verifies before EOF, or never sends EOF,
- * gets the CRC of the image it sent.
+ * arrives (APP_ProgramHexRecord), and at no other time. Until that single
+ * operation completes, the reset word stays erased and the board stays in
+ * the bootloader. EOF and not READ_CRC: every host sends EOF as its last
+ * PROGRAM_FLASH and before any READ_CRC; some hosts never send READ_CRC at
+ * all. A READ_CRC before EOF reads the captured bytes in place of the
+ * unprogrammed quad-word (APP_ReadFlashCrc), so a host that verifies before
+ * EOF gets the CRC of the image it sent.
+ *
+ * Not JMP_TO_APP: a host that crashed mid-load leaves the capture pending in
+ * RAM while the board stays powered, and the next host's first command can be
+ * a JMP_TO_APP (a library's soft-reset recovery, or a "reset bootloader"
+ * action, sent before any erase). Programming the capture then would boot the
+ * partial image. A host that never sends EOF therefore leaves the board in
+ * the bootloader, and an update that does send it recovers.
  *
  * One quad-word write rather than four word writes: this build runs with
  * FECCCON = OFF_UNLOCKED (system_init.c), where both are legal, but with ECC
@@ -210,17 +216,16 @@ static bool DeferredResetQuad_Capture(void *ProgAddress, T_HEX_RECORD *rec)
  *
  * A failure is STICKY until ERASE_FLASH: a failed program leaves the
  * quad-word in an unknown state and programming it again without an erase is
- * not allowed, so this load cannot succeed any more. Every later call --
- * a re-sent END_OF_FILE, JMP_TO_APP -- returns HEX_REC_PGM_ERROR without
- * touching flash, so a host never gets an ACK for an image whose reset
- * quad-word did not land.
+ * not allowed, so this load cannot succeed any more. Every later call -- a
+ * re-sent END_OF_FILE -- returns HEX_REC_PGM_ERROR without touching flash, so
+ * a host never gets an ACK for an image whose reset quad-word did not land.
  *
  * A success keeps the shadow (COMMITTED) and never programs the quad-word
- * again: a later call -- a re-sent final frame, JMP_TO_APP -- only compares
+ * again: a later call -- a re-sent final frame -- only compares
  * flash with the shadow, which re-sent records of the same image leave
  * unchanged. A re-sent record that would change it cannot be programmed
  * without an erase, so it fails the same way. */
-char APP_FlushDeferredResetVector(void)
+static char APP_FlushDeferredResetVector(void)
 {
 #if DEFER_RESET_QUAD
     uint32_t quad[RESET_QUAD_BYTES / 4u];
