@@ -4400,7 +4400,7 @@ $(BTL1198_BIN): test_1198_bootloader_drop_rejected_frame.c test_1198_datastream_
 #
 # Unlike #1141 (a model), this compiles the REAL nvm.c: stubs/btl_rvl/ replaces
 # the PLIB/XC32 headers with ones that drive a fake flash array (see its
-# README). btl_rvl_mutants.sh then rebuilds against five one-line mutants of
+# README). btl_rvl_mutants.sh then rebuilds against seven one-line mutants of
 # nvm.c and one of datastream.c (the JMP_TO_APP flush, which test_1198
 # asserts) and fails the build if any of them survives.
 BTLRVL_BIN := run_btl_rvl_tests

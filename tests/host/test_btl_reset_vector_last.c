@@ -22,10 +22,8 @@
  * The REAL nvm.c is compiled on the host (test_btl_rvl_nvm_uut.c) against
  * stub PLIB headers whose operations act on a fake flash array and are
  * logged. Records are fed to the real APP_ProgramHexRecord as the binary
- * records datastream.c hands it. The Makefile also builds five mutants of
- * nvm.c -- capture removed, EOF flush removed, erase-time clear removed,
- * read-back removed, failure not sticky -- and requires this test to FAIL
- * against each.
+ * records datastream.c hands it. The Makefile also builds seven mutants of
+ * nvm.c (see btl_rvl_mutants.sh) and requires this test to FAIL against each.
  * ========================================================================== */
 #include <stdio.h>
 #include <string.h>
@@ -336,6 +334,64 @@ TEST(a_failed_flush_stays_failed_until_erase)
     ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(d));
 }
 
+/* One PROGRAM_FLASH frame: ELA, `n` bytes at offset `off`, then EOF. */
+static int send_data_and_eof(uint32_t off, int n, uint8_t *dataOut)
+{
+    uint8_t buf[128];
+    uint8_t data[64];
+    int len = put_ela(buf, rvl_RESET_PA);
+    pattern(data, off, n);
+    if (dataOut)
+    {
+        memcpy(dataOut, data, (size_t)n);
+    }
+    len += put_record(buf + len, 0, (uint16_t)((rvl_RESET_PA + off) & 0xFFFFu), data, n);
+    len += put_eof(buf + len);
+    return rvl_Program(buf, len);
+}
+
+/* The host lost the ACK of the image's final frame and re-sends it. The
+ * frame holds only PART of the reset quad-word; the rest came earlier. The
+ * re-send must be ACKed and program nothing. */
+TEST(a_retried_final_frame_after_success_is_acked)
+{
+    const int splits[][2] = { { 8, 8 }, { 12, 4 } };
+    for (unsigned c = 0; c < sizeof(splits) / sizeof(splits[0]); c++)
+    {
+        uint8_t head[16];
+        uint8_t tail[16];
+        fresh_load();
+        ASSERT_EQ(send_data(0x00, splits[c][0], head), rvl_HEX_NORMAL);
+        ASSERT_EQ(send_data_and_eof((uint32_t)splits[c][0], splits[c][1], tail), rvl_HEX_NORMAL);
+        const int from = rvl_OpCount();
+        ASSERT_EQ(send_data_and_eof((uint32_t)splits[c][0], splits[c][1], NULL), rvl_HEX_NORMAL);
+        ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
+        ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);                 /* JMP_TO_APP */
+        ASSERT_EQ(rvl_OpCount(), from);
+        ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(head));
+        ASSERT_EQ(rvl_Word(rvl_RESET_PA + 12u), le32(tail + splits[c][1] - 4));
+    }
+}
+
+/* After a successful flush, a record that would CHANGE the reset quad-word
+ * cannot be programmed without an erase: the next EOF fails, not ACKs. */
+TEST(a_conflicting_record_after_success_fails_the_next_eof)
+{
+    uint8_t other[16];
+    fresh_load();
+    ASSERT_EQ(send_data(0x00, 16, NULL), rvl_HEX_NORMAL);
+    ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
+    const int from = rvl_OpCount();
+    uint8_t buf[64];
+    memset(other, 0x00, sizeof(other));
+    int len = put_ela(buf, rvl_RESET_PA);
+    len += put_record(buf + len, 0, (uint16_t)(rvl_RESET_PA & 0xFFFFu), other, 16);
+    ASSERT_EQ(rvl_Program(buf, len), rvl_HEX_NORMAL);
+    ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);
+    ASSERT_EQ(rvl_OpCount(), from);                             /* nothing programmed */
+    ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);                   /* and it stays failed */
+}
+
 TEST(a_flush_that_does_not_read_back_is_reported)
 {
     fresh_load();
@@ -362,6 +418,8 @@ int main(void)
     RUN(a_direct_flush_without_eof_programs_once);
     RUN(a_failed_flush_is_reported_and_clears_the_controller);
     RUN(a_failed_flush_stays_failed_until_erase);
+    RUN(a_retried_final_frame_after_success_is_acked);
+    RUN(a_conflicting_record_after_success_fails_the_next_eof);
     RUN(a_flush_that_does_not_read_back_is_reported);
     return test_summary();
 }

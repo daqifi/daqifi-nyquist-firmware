@@ -102,6 +102,7 @@ typedef enum
 {
     RESET_QUAD_NONE = 0,    /* nothing captured since ERASE_FLASH */
     RESET_QUAD_PENDING,     /* captured, not yet programmed */
+    RESET_QUAD_COMMITTED,   /* programmed and verified; the shadow is kept */
     RESET_QUAD_FAILED       /* programming it failed: stays so until ERASE_FLASH */
 } RESET_QUAD_STATE;
 
@@ -117,7 +118,10 @@ static void DeferredResetQuad_Clear(void)
 /* Merge one word into the shadow the way flash would merge a second program
  * of the same word: programming only clears bits. After a failed flush the
  * load can no longer succeed, so a record re-sent then is dropped here (still
- * not programmed) and the failure stands. */
+ * not programmed) and the failure stands. After a successful one the shadow
+ * holds what was programmed, and a re-sent record (a host retrying a frame
+ * whose ACK it lost) merges into it: the next flush then only has to confirm
+ * that flash still matches. */
 static void DeferredResetQuad_Merge(uint32_t index, uint32_t word)
 {
     if (deferredResetState == RESET_QUAD_FAILED)
@@ -130,6 +134,24 @@ static void DeferredResetQuad_Merge(uint32_t index, uint32_t word)
         deferredResetState = RESET_QUAD_PENDING;
     }
     deferredResetQuad[index] &= word;
+}
+
+/* Does the reset quad-word in flash equal the shadow? Read uncached, as
+ * READ_CRC reads flash (datastream.c). */
+static bool DeferredResetQuad_MatchesFlash(void)
+{
+    volatile const uint32_t *flash =
+        (volatile const uint32_t *)PA_TO_KVA1(KVA_TO_PA((uint32_t)APP_RESET_ADDRESS));
+    uint32_t i;
+
+    for (i = 0; i < RESET_QUAD_BYTES / 4u; i++)
+    {
+        if (flash[i] != deferredResetQuad[i])
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void HexRecord_Advance(T_HEX_RECORD *rec, uint32_t n)
@@ -188,28 +210,38 @@ static bool DeferredResetQuad_Capture(void *ProgAddress, T_HEX_RECORD *rec)
  * not allowed, so this load cannot succeed any more. Every later call --
  * a re-sent END_OF_FILE, JMP_TO_APP -- returns HEX_REC_PGM_ERROR without
  * touching flash, so a host never gets an ACK for an image whose reset
- * quad-word did not land. A success consumes the capture: a later call has
- * nothing to do. */
+ * quad-word did not land.
+ *
+ * A success keeps the shadow (COMMITTED) and never programs the quad-word
+ * again: a later call -- a re-sent final frame, JMP_TO_APP -- only compares
+ * flash with the shadow, which re-sent records of the same image leave
+ * unchanged. A re-sent record that would change it cannot be programmed
+ * without an erase, so it fails the same way. */
 char APP_FlushDeferredResetVector(void)
 {
 #if DEFER_RESET_QUAD
     uint32_t quad[RESET_QUAD_BYTES / 4u];
-    volatile const uint32_t *readback;
-    uint32_t i;
 
-    if (deferredResetState == RESET_QUAD_FAILED)
+    switch (deferredResetState)
     {
+    case RESET_QUAD_NONE:
+        return HEX_REC_NORMAL;
+    case RESET_QUAD_COMMITTED:
+        if (DeferredResetQuad_MatchesFlash())
+        {
+            return HEX_REC_NORMAL;
+        }
+        deferredResetState = RESET_QUAD_FAILED;
+        return HEX_REC_PGM_ERROR;
+    case RESET_QUAD_PENDING:
+        break;
+    default:    /* RESET_QUAD_FAILED */
         return HEX_REC_PGM_ERROR;
     }
-    if (deferredResetState != RESET_QUAD_PENDING)
-    {
-        return HEX_REC_NORMAL;
-    }
-    memcpy(quad, deferredResetQuad, sizeof(quad));
-    DeferredResetQuad_Clear();
+
     /* Failed until the read-back below proves otherwise. */
     deferredResetState = RESET_QUAD_FAILED;
-
+    memcpy(quad, deferredResetQuad, sizeof(quad));
     APP_NVMQuadWordWrite((void *)APP_RESET_ADDRESS, quad);
     while (!PLIB_NVM_FlashWriteCycleHasCompleted(NVM_ID_0));
     if (PLIB_NVM_WriteOperationHasTerminated(NVM_ID_0))
@@ -217,16 +249,11 @@ char APP_FlushDeferredResetVector(void)
         APP_NVMClearError();
         return HEX_REC_PGM_ERROR;
     }
-    /* Uncached, as READ_CRC reads flash (datastream.c). */
-    readback = (volatile const uint32_t *)PA_TO_KVA1(KVA_TO_PA((uint32_t)APP_RESET_ADDRESS));
-    for (i = 0; i < RESET_QUAD_BYTES / 4u; i++)
+    if (!DeferredResetQuad_MatchesFlash())
     {
-        if (readback[i] != quad[i])
-        {
-            return HEX_REC_PGM_ERROR;
-        }
+        return HEX_REC_PGM_ERROR;
     }
-    deferredResetState = RESET_QUAD_NONE;
+    deferredResetState = RESET_QUAD_COMMITTED;
 #endif
     return HEX_REC_NORMAL;
 }

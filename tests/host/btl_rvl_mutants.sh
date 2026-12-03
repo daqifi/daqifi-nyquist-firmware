@@ -62,11 +62,17 @@ rvl_mutant erase_clear \
     '/^void APP_FlashErase/,/^}/s/DeferredResetQuad_Clear();/(void)0;/' \
     "that ERASE_FLASH discards an abandoned load's capture"
 rvl_mutant sticky_failure \
-    's/^\([[:space:]]*\)deferredResetState = RESET_QUAD_FAILED;/\1(void)0;/' \
+    '/Failed until the read-back/{n;s/deferredResetState = RESET_QUAD_FAILED;/(void)0;/;}' \
     "that a failed flush keeps failing until ERASE_FLASH (no ACK for a re-sent EOF)"
 rvl_mutant readback \
-    's/if (readback\[i\] != quad\[i\])/if (0 \&\& readback[i] != quad[i])/' \
+    's/if (!DeferredResetQuad_MatchesFlash())/if (0)/' \
     "that the programmed reset quad-word is read back"
+rvl_mutant committed_kept \
+    's/deferredResetState = RESET_QUAD_COMMITTED;/deferredResetState = RESET_QUAD_NONE;/' \
+    "that a successful flush keeps its shadow, so a re-sent final frame is ACKed"
+rvl_mutant committed_compare \
+    's/if (DeferredResetQuad_MatchesFlash())/if (1)/' \
+    "that a record changing a committed reset quad-word fails the next EOF"
 
 # datastream.c: JMP_TO_APP must flush. test_1198_datastream_uut.c includes
 # "datastream/datastream.c", so the copy goes in a datastream/ subdirectory.
