@@ -402,59 +402,94 @@ TEST(a_flush_that_does_not_read_back_is_reported)
     ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);              /* sticky here too */
 }
 
-/* A host that skips END_OF_FILE but verifies before it jumps: a READ_CRC
- * whose range includes the reset quad-word programs it first, so the CRC
- * covers the loaded image. (Audit round 4's finding.) */
-TEST(a_read_crc_over_the_quad_programs_it_without_eof)
-{
-    uint8_t d[16];
-    const uint32_t resetKva0 = rvl_RESET_PA | 0x80000000u;
-    fresh_load();
-    ASSERT_EQ(send_data(0x00, 16, d), rvl_HEX_NORMAL);
-    ASSERT_TRUE(reset_quad_blank());
-    rvl_FlushForCrc(resetKva0, 0x1000u);
-    ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(d));
-    ASSERT_EQ(rvl_Word(rvl_RESET_PA + 12u), le32(d + 12));
-    ASSERT_EQ(reset_quad_ops(0), 1);
-    /* Programmed once: the JMP_TO_APP flush and a late EOF only compare. */
-    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);
-    ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
-    ASSERT_EQ(reset_quad_ops(0), 1);
-}
+/* ---- READ_CRC (APP_ReadFlashCrc) ----------------------------------------- */
 
-/* Only a range that includes at least one byte of the quad-word flushes; any
- * other READ_CRC leaves the capture deferred. */
-TEST(a_read_crc_flushes_only_when_its_range_includes_the_quad)
+#define RESET_KVA0 (rvl_RESET_PA | 0x80000000u)     /* as hosts send it */
+
+/* `n` bytes of fake flash from physical address `pa`, as READ_CRC reads them. */
+static void flash_bytes(uint32_t pa, uint8_t *out, uint32_t n)
 {
-    const uint32_t r = rvl_RESET_PA | 0x80000000u;      /* KSEG0, as hosts send */
-    const struct { uint32_t address; uint32_t length; int flushes; } cases[] = {
-        { r - 4u,  4u,           0 },   /* ends just below the quad */
-        { r - 4u,  5u,           1 },   /* reaches its first byte */
-        { r,       16u,          1 },
-        { r + 15u, 1u,           1 },   /* its last byte */
-        { r + 16u, 1u,           0 },   /* starts just above it */
-        { r + 16u, 0x10000u,     0 },
-        { r,       0u,           0 },   /* empty range */
-        { r + 4u,  0u,           0 },   /* empty range starting inside it */
-        { rvl_RESET_PA | 0xA0000000u, 16u, 1 },   /* the same bytes via KSEG1 */
-        { r - 4u,  0xFFFFFFFFu,  1 },   /* start + length wraps */
-    };
-    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    for (uint32_t i = 0; i < n; i++)
     {
-        fresh_load();
-        ASSERT_EQ(send_data(0x00, 16, NULL), rvl_HEX_NORMAL);
-        rvl_FlushForCrc(cases[i].address, cases[i].length);
-        ASSERT_EQ(reset_quad_ops(0), cases[i].flushes);
-        ASSERT_EQ(reset_quad_blank(), cases[i].flushes == 0);
+        const uint32_t w = rvl_Word((pa + i) & ~3u);
+        out[i] = (uint8_t)(w >> (8u * ((pa + i) & 3u)));
     }
 }
 
-TEST(a_read_crc_with_nothing_captured_programs_nothing)
+/* Before EOF, READ_CRC reads the captured bytes in place of the unprogrammed
+ * quad-word, and programs nothing. (Audit round 4: a host that verifies before
+ * it jumps, without EOF, read erased flash.) */
+TEST(a_read_crc_during_a_load_covers_the_captured_quad_and_programs_nothing)
 {
+    uint8_t d[16];
     fresh_load();
-    rvl_FlushForCrc(rvl_RESET_PA | 0x80000000u, 16u);
-    ASSERT_EQ(rvl_OpCount(), 1);                        /* the erase */
+    ASSERT_EQ(send_data(0x00, 16, d), rvl_HEX_NORMAL);
+    ASSERT_EQ(rvl_ReadCrc(RESET_KVA0, 16), rvl_Crc(d, 16));
+    ASSERT_EQ(rvl_ReadCrc(RESET_KVA0 | 0x20000000u, 16), rvl_Crc(d, 16));   /* KSEG1 */
+    ASSERT_EQ(reset_quad_ops(0), 0);
     ASSERT_TRUE(reset_quad_blank());
+    /* The JMP_TO_APP fallback still programs it, once. */
+    ASSERT_EQ(rvl_Flush(), rvl_HEX_NORMAL);
+    ASSERT_EQ(reset_quad_ops(0), 1);
+    ASSERT_EQ(rvl_ReadCrc(RESET_KVA0, 16), rvl_Crc(d, 16));
+}
+
+/* Audit round 5: verifying the first half of the quad-word before the second
+ * half has arrived must not seal it. The second half still lands at EOF. */
+TEST(a_read_crc_of_part_of_the_quad_does_not_seal_the_rest)
+{
+    uint8_t lo[8], hi[8], all[16];
+    fresh_load();
+    ASSERT_EQ(send_data(0x00, 8, lo), rvl_HEX_NORMAL);
+    ASSERT_EQ(rvl_ReadCrc(RESET_KVA0, 8), rvl_Crc(lo, 8));
+    ASSERT_EQ(send_data(0x08, 8, hi), rvl_HEX_NORMAL);
+    ASSERT_EQ(rvl_ReadCrc(RESET_KVA0 + 8u, 8), rvl_Crc(hi, 8));
+    ASSERT_EQ(send_eof(), rvl_HEX_NORMAL);
+    memcpy(all, lo, 8);
+    memcpy(all + 8, hi, 8);
+    ASSERT_EQ(rvl_Word(rvl_RESET_PA), le32(all));
+    ASSERT_EQ(rvl_Word(rvl_RESET_PA + 12u), le32(all + 12));
+    ASSERT_EQ(reset_quad_ops(0), 1);
+}
+
+/* A range that starts inside the quad-word, ends inside it, or runs past it
+ * takes exactly the captured bytes it covers and flash for the rest. */
+TEST(a_read_crc_splices_exactly_the_covered_captured_bytes)
+{
+    uint8_t d[32], img[48];
+    fresh_load();
+    ASSERT_EQ(send_data(0x00, 32, d), rvl_HEX_NORMAL);  /* 16 captured, 16 programmed */
+    ASSERT_TRUE(reset_quad_blank());
+    flash_bytes(rvl_RESET_PA, img, sizeof(img));
+    memcpy(img, d, 16);                                 /* the image as it will be */
+    const struct { uint32_t off; uint32_t len; } cases[] = {
+        { 0, 48 }, { 0, 16 }, { 0, 1 }, { 4, 8 }, { 4, 20 }, { 15, 1 }, { 15, 2 },
+        { 16, 4 }, { 17, 31 }, { 3, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        ASSERT_EQ(rvl_ReadCrc(RESET_KVA0 + cases[i].off, cases[i].len),
+                  rvl_Crc(img + cases[i].off, cases[i].len));
+    }
+    ASSERT_EQ(reset_quad_ops(0), 0);
+}
+
+/* Once the quad-word is programmed or has failed, READ_CRC reads flash as it
+ * is: a failed program reaches the host as a CRC mismatch. */
+TEST(a_read_crc_after_the_flush_reads_flash_as_it_is)
+{
+    uint8_t d[16], blank[16];
+    memset(blank, 0xFF, sizeof(blank));
+
+    fresh_load();                                       /* nothing captured */
+    ASSERT_EQ(rvl_ReadCrc(RESET_KVA0, 16), rvl_Crc(blank, 16));
+
+    fresh_load();
+    ASSERT_EQ(send_data(0x00, 16, d), rvl_HEX_NORMAL);
+    rvl_FailNextProgramAt(rvl_RESET_PA);
+    ASSERT_EQ(send_eof(), rvl_HEX_PGM_ERROR);
+    ASSERT_EQ(rvl_ReadCrc(RESET_KVA0, 16), rvl_Crc(blank, 16));
+    ASSERT_TRUE(rvl_ReadCrc(RESET_KVA0, 16) != rvl_Crc(d, 16));
 }
 
 int main(void)
@@ -476,8 +511,9 @@ int main(void)
     RUN(a_retried_final_frame_after_success_is_acked);
     RUN(a_conflicting_record_after_success_fails_the_next_eof);
     RUN(a_flush_that_does_not_read_back_is_reported);
-    RUN(a_read_crc_over_the_quad_programs_it_without_eof);
-    RUN(a_read_crc_flushes_only_when_its_range_includes_the_quad);
-    RUN(a_read_crc_with_nothing_captured_programs_nothing);
+    RUN(a_read_crc_during_a_load_covers_the_captured_quad_and_programs_nothing);
+    RUN(a_read_crc_of_part_of_the_quad_does_not_seal_the_rest);
+    RUN(a_read_crc_splices_exactly_the_covered_captured_bytes);
+    RUN(a_read_crc_after_the_flush_reads_flash_as_it_is);
     return test_summary();
 }

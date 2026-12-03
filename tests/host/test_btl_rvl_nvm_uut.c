@@ -190,7 +190,21 @@ int rvl_Program(const uint8_t *records, int len)
 }
 
 int rvl_Flush(void) { return (int)APP_FlushDeferredResetVector(); }
-void rvl_FlushForCrc(uint32_t address, uint32_t length) { APP_FlushDeferredResetVectorForCrc(address, length); }
+uint16_t rvl_ReadCrc(uint32_t address, uint32_t length) { return APP_ReadFlashCrc(address, length); }
+
+/* bootloader.c is not host-compilable, so the CRC is a stand-in: any running
+ * state over the bytes in order will do, because what is under test is which
+ * bytes APP_ReadFlashCrc feeds it, and in what order. */
+uint16_t APP_CalculateCrcFrom(uint16_t crc, const uint8_t *data, uint32_t len)
+{
+    while (len--)
+    {
+        crc = (uint16_t)(((crc << 3) | (crc >> 13)) ^ *data++ ^ 0x2D);
+    }
+    return crc;
+}
+
+uint16_t rvl_Crc(const uint8_t *data, uint32_t len) { return APP_CalculateCrcFrom(0, data, len); }
 
 uint32_t rvl_Word(uint32_t pa) { return *FakeWord(pa); }
 

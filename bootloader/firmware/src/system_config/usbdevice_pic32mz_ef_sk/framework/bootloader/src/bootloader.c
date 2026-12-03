@@ -263,9 +263,17 @@ static const uint16_t crc_table[16] =
 ********************************************************************/
 uint32_t APP_CalculateCrc(uint8_t *data, uint32_t len)
 {
+    return APP_CalculateCrcFrom(0, data, len);
+}
+
+/* The same CRC continued from `crc`, so a range can be computed in pieces:
+ * APP_CalculateCrcFrom(APP_CalculateCrcFrom(0, a, n), b, m) is the CRC of a
+ * followed by b. READ_CRC uses it to read the reset quad-word from the
+ * deferred capture (nvm.c). */
+uint16_t APP_CalculateCrcFrom(uint16_t crc, const uint8_t *data, uint32_t len)
+{
     uint32_t i;
-    uint16_t crc = 0;
-    
+
     while(len--)
     {
         i = (crc >> 12) ^ (*data >> 4);

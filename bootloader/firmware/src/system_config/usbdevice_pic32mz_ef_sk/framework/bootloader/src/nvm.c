@@ -77,9 +77,10 @@ typedef struct
  * JMP_TO_APP (datastream.c). Until that single operation completes, the reset
  * word stays erased and the board stays in the bootloader. EOF and not
  * READ_CRC: every host sends EOF as its last PROGRAM_FLASH and before any
- * READ_CRC; some hosts never send READ_CRC at all. A host that skips EOF but
- * verifies before it jumps gets the quad programmed by a READ_CRC whose range
- * includes it (APP_FlushDeferredResetVectorForCrc).
+ * READ_CRC; some hosts never send READ_CRC at all. A READ_CRC before then
+ * reads the captured bytes in place of the unprogrammed quad-word
+ * (APP_ReadFlashCrc), so a host that verifies before EOF, or never sends EOF,
+ * gets the CRC of the image it sent.
  *
  * One quad-word write rather than four word writes: this build runs with
  * FECCCON = OFF_UNLOCKED (system_init.c), where both are legal, but with ECC
@@ -260,39 +261,43 @@ char APP_FlushDeferredResetVector(void)
     return HEX_REC_NORMAL;
 }
 
-/* READ_CRC over a range that includes the reset quad-word, from a host that
- * never sent END_OF_FILE: program the quad first, so the CRC covers what was
- * loaded and not erased flash, which a host verifying before JMP_TO_APP would
- * reject. The CRC still reads flash, so a failed flush reaches the host as a
- * CRC mismatch. A range that misses the quad leaves the capture deferred. */
-void APP_FlushDeferredResetVectorForCrc(uint32_t address, uint32_t length)
+/* READ_CRC: the CRC of `length` bytes from `address`, read uncached as
+ * READ_CRC always read them. While the reset quad-word is captured but not
+ * yet programmed, its bytes are taken from the capture, so the CRC is the one
+ * the image will have, and the one READ_CRC returned before the quad-word was
+ * deferred. Nothing is programmed here: a host may verify part of the
+ * quad-word before the rest of it has arrived, and programming it early
+ * would leave the rest unprogrammable without an erase. Once the quad-word
+ * is programmed (or failed), flash is read as it is, so a failed program
+ * shows up as a CRC mismatch. */
+uint16_t APP_ReadFlashCrc(uint32_t address, uint32_t length)
 {
+    const uint8_t *flash = (const uint8_t *)KVA0_TO_KVA1(address);
 #if DEFER_RESET_QUAD
-    const uint32_t start = KVA_TO_PA(address);
-    const uint32_t quad = KVA_TO_PA((uint32_t)APP_RESET_ADDRESS);
-    bool covers;
+    if (deferredResetState == RESET_QUAD_PENDING)
+    {
+        /* Differences, not end addresses: address + length can wrap. */
+        const uint32_t start = KVA_TO_PA(address);
+        const uint32_t quad = KVA_TO_PA((uint32_t)APP_RESET_ADDRESS);
+        const uint32_t before = (start < quad) ? (quad - start) : 0u;
+        const uint32_t offset = (start < quad) ? 0u : (start - quad);
 
-    if (length == 0u)
-    {
-        return;
+        if ((before < length) && (offset < RESET_QUAD_BYTES))
+        {
+            uint32_t n = RESET_QUAD_BYTES - offset;
+            uint16_t crc;
+
+            if (n > length - before)
+            {
+                n = length - before;
+            }
+            crc = APP_CalculateCrcFrom(0, flash, before);
+            crc = APP_CalculateCrcFrom(crc, (const uint8_t *)deferredResetQuad + offset, n);
+            return APP_CalculateCrcFrom(crc, flash + before + n, length - before - n);
+        }
     }
-    /* Differences, not end addresses: start + length can wrap. */
-    if (start <= quad)
-    {
-        covers = (quad - start) < length;
-    }
-    else
-    {
-        covers = (start - quad) < RESET_QUAD_BYTES;
-    }
-    if (covers)
-    {
-        (void)APP_FlushDeferredResetVector();
-    }
-#else
-    (void)address;
-    (void)length;
 #endif
+    return APP_CalculateCrcFrom(0, flash, length);
 }
 
 void APP_NVMOperation(uint32_t nvmop)

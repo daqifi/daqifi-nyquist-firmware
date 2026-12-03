@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Mutants for test_btl_reset_vector_last.c and test_1198's JMP_TO_APP and
-# READ_CRC flushes.
+# Mutants for test_btl_reset_vector_last.c and test_1198's JMP_TO_APP flush
+# and READ_CRC source.
 #
 # Each mutant is a COPY of the real nvm.c or datastream.c with one line
 # disabled, put first on the include path, so the source tree is never
@@ -74,18 +74,21 @@ rvl_mutant committed_kept \
 rvl_mutant committed_compare \
     's/if (DeferredResetQuad_MatchesFlash())/if (1)/' \
     "that a record changing a committed reset quad-word fails the next EOF"
-rvl_mutant crc_flush \
-    '/^void APP_FlushDeferredResetVectorForCrc/,/^}/s/(void)APP_FlushDeferredResetVector();/(void)0;/' \
-    "that a READ_CRC over the reset quad-word programs it (a host that skipped EOF)"
-rvl_mutant crc_below \
-    's/covers = (quad - start) < length;/covers = (quad - start) <= length;/' \
-    "that a READ_CRC range ending below the reset quad-word leaves it deferred"
-rvl_mutant crc_above \
-    's/covers = (start - quad) < RESET_QUAD_BYTES;/covers = (start - quad) <= RESET_QUAD_BYTES;/' \
-    "that a READ_CRC range starting above the reset quad-word leaves it deferred"
-rvl_mutant crc_empty \
-    '/^void APP_FlushDeferredResetVectorForCrc/,/^}/s/if (length == 0u)/if (0)/' \
-    "that an empty READ_CRC range leaves the reset quad-word deferred"
+rvl_mutant crc_capture_ignored \
+    '/^uint16_t APP_ReadFlashCrc/,/^}/s/if (deferredResetState == RESET_QUAD_PENDING)/if (0)/' \
+    "that READ_CRC reads a pending reset quad-word from the capture"
+rvl_mutant crc_capture_after_flush \
+    '/^uint16_t APP_ReadFlashCrc/,/^}/s/if (deferredResetState == RESET_QUAD_PENDING)/if (deferredResetState != RESET_QUAD_NONE)/' \
+    "that READ_CRC reads flash once the quad-word is programmed or failed"
+rvl_mutant crc_offset \
+    's/(const uint8_t \*)deferredResetQuad + offset, n)/(const uint8_t *)deferredResetQuad, n)/' \
+    "that a range starting inside the quad-word takes the bytes at its offset"
+rvl_mutant crc_clamp \
+    's/            if (n > length - before)/            if (0)/' \
+    "that a range ending inside the quad-word takes only the bytes it covers"
+rvl_mutant crc_tail \
+    's/return APP_CalculateCrcFrom(crc, flash + before + n, length - before - n);/return crc;/' \
+    "that a range running past the quad-word reads flash for the rest"
 
 # datastream.c: JMP_TO_APP must flush. test_1198_datastream_uut.c includes
 # "datastream/datastream.c", so the copy goes in a datastream/ subdirectory.
@@ -95,10 +98,10 @@ mutate "$DS" "$d/datastream/datastream.c" 's/^\([[:space:]]*\)(void)APP_FlushDef
 "$CC" -std=c11 -w -O0 -g -o "$d/t" test_1198_bootloader_drop_rejected_frame.c "$d/uut.o" || exit 1
 expect_fail jmp_flush "$d/t" "that JMP_TO_APP programs the reset quad-word"
 
-d="$OUT/crc_handoff"
-mutate "$DS" "$d/datastream/datastream.c" 's/^\([[:space:]]*\)APP_FlushDeferredResetVectorForCrc(Address, Length);/\1(void)0;/'
+d="$OUT/crc_source"
+mutate "$DS" "$d/datastream/datastream.c" 's/^\([[:space:]]*\)crc = APP_ReadFlashCrc(Address, Length);/\1crc = APP_CalculateCrc((uint8_t *)KVA0_TO_KVA1(Address), Length);/'
 "$CC" -std=c11 -w -O0 -g -I"$d" $B1198_INC -I"$SRC/datastream" -c test_1198_datastream_uut.c -o "$d/uut.o" || exit 1
 "$CC" -std=c11 -w -O0 -g -o "$d/t" test_1198_bootloader_drop_rejected_frame.c "$d/uut.o" || exit 1
-expect_fail crc_handoff "$d/t" "that READ_CRC hands its range to nvm.c before it reads flash"
+expect_fail crc_source "$d/t" "that READ_CRC takes its CRC from nvm.c, which reads a deferred quad-word from the capture"
 
 exit $fail

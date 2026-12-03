@@ -74,6 +74,7 @@ int t1198_State(void);
 int t1198_PrevState(void);
 int t1198_ResponseSize(void);       /* bootloaderData.bufferSize */
 int t1198_ResponseByte0(void);      /* buff1[0], the response's command echo */
+int t1198_ResponseByte(int i);      /* buff1[i] */
 int t1198_CmdBufferLength(void);
 const uint8_t *t1198_CmdBuffer(void);  /* buff2 */
 
@@ -86,12 +87,11 @@ unsigned t1198_ResetCalls(void);
  * the first one ran (-1 if it never ran). */
 unsigned t1198_FlushCalls(void);
 int t1198_ResetCallsAtFirstFlush(void);
-/* APP_FlushDeferredResetVectorForCrc calls, the range of the last one, and
- * how many flash CRC reads had happened when the first one ran (-1: never). */
-unsigned t1198_CrcFlushCalls(void);
-uint32_t t1198_CrcFlushAddress(void);
-uint32_t t1198_CrcFlushLength(void);
-unsigned t1198_FlashCrcReads(void);
-int t1198_FlashCrcReadsAtFirstCrcFlush(void);
+/* APP_ReadFlashCrc calls, the range of the last one, and the value the stub
+ * returns. */
+unsigned t1198_ReadCrcCalls(void);
+uint32_t t1198_ReadCrcAddress(void);
+uint32_t t1198_ReadCrcLength(void);
+extern const uint16_t t1198_READ_CRC_VALUE;
 
 #endif
