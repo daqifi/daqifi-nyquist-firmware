@@ -229,7 +229,13 @@ if a not in t:
 open(p, "w").write(t.replace(a, b, 1))' "$1" "$2" "$3"
 }
 
-GATE_LINE="                if (!sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {"
+# #1366 (#1373) widened the gate to two lines: its own refusal is checked
+# first, then the target. Anchoring on the old one-line form left R21, R22
+# and R24 reporting "anchor absent" on main after #1373 merged (found and
+# fixed in #1367). The mutants below now edit only the sd_TargetSafeToOpen-
+# ForWrite term and leave #1366's refusal in place.
+GATE_LINE="                if (defaultNameRefused
+                        || !sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {"
 
 echo "== setup: the baseline must be clean, or every result below is noise =="
 expect "baseline" CLEAN
@@ -271,7 +277,7 @@ restore
 echo "== R21 (#1124 r18): drop the invalidation call, keeping the open. Counts  =="
 echo "==        are unchanged and the manifest still opens fine; only PIN A sees =="
 echo "==        that a truncated data file keeps a previous session's record.    =="
-if sub "$F" "$GATE_LINE" '                if (false) {'; then
+if sub "$F" "$GATE_LINE" '                if (defaultNameRefused) {'; then
     expect "R21 invalidation present" "is not invalidated BEFORE the data file"
 else
     echo "  FAIL R21 anchor absent -- source drifted from this harness."; fail=$((fail+1))
@@ -284,7 +290,8 @@ echo "==      it as healthy. It would delete the record of data just written, so
 echo "==      only the ORDER arm of PIN A can see it.                            =="
 if sub "$F" "$GATE_LINE" '                gSDCardData.fileHandle = SYS_FS_FileOpen(gSDCardData.filePath,
                         (SYS_FS_FILE_OPEN_WRITE_PLUS));
-                if (!sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {'; then
+                if (defaultNameRefused
+                        || !sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {'; then
     expect "R22 invalidation ORDER" "is not invalidated BEFORE the data file"
 else
     echo "  FAIL R22 anchors absent -- source drifted from this harness."; fail=$((fail+1))
@@ -309,9 +316,9 @@ echo "== R24: put a FIRST-OPEN GATE back on the invalidation. That is exactly   
 echo "==      r17's defect: rotation reaches the same open, and its target can    =="
 echo "==      be a previous session's first file with a manifest of its own.      =="
 echo "==      Order and presence both still pass; only PIN A2 sees the gate.      =="
-if sub "$F" '                if (!sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {' \
-            '                if (isSessionFirstOpen)
-                if (!sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {'; then
+if sub "$F" '                        || !sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {' \
+            '                        || (isSessionFirstOpen
+                            && !sd_TargetSafeToOpenForWrite(gSDCardData.filePath))) {'; then
     expect "R24 no first-open gate" "is not keyed on the TARGET path"
 else
     echo "  FAIL R24 anchor absent -- source drifted from this harness."; fail=$((fail+1))
