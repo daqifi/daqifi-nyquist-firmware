@@ -1,6 +1,7 @@
 /*
  * DoubleFmt.h — shortest decimal rendering of a double that reads back
- * EXACTLY, for libscpi's SCPIDEFINE_doubleToStr (#1156).
+ * EXACTLY, for libscpi's SCPIDEFINE_doubleToStr (#1156) and for the
+ * calibration numbers in CONF:CAP:JSON? (CapJsonDouble, #1364).
  *
  * THE DEFECT. libscpi formatted every double with "%.15lg". A double carries
  * up to 17 significant digits, so a coefficient needing 16 or 17 could not be
