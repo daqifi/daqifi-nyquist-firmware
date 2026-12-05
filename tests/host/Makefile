@@ -272,7 +272,13 @@ SD1124_CANON := 8
 # joins (see SD1124_CANON) and its two join-free length uses (r22's parent
 # walk in sd_ScanForeignManifests, r40's sd_NextTargetDirLessOneBucket). Joins
 # and accessor calls are equal again.
-SD1124_ACC   := 8
+# 8 -> 9 later in #1367: the ",1" foreign-part test at the truncating open
+# (sd_TargetSafeToOpenForWrite) passes the configured directory's canonical
+# length to SdPartGuard_Check, which only COMPARES it with the target's
+# directory and formats nothing from it -- the r22 class, accessor +1, joins
+# +0. The named-target path beside it is built by generateFilename, already
+# one of the counted canonical joins.
+SD1124_ACC   := 9
 
 # #981 (post-audit): compiles and RUNS the ENTIRE real SDCardWrite() --
 # signature through closing brace, extracted verbatim from $(SD_MANAGER_SRC)
@@ -3190,15 +3196,22 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# formats). CLASSIFICATION: callee-canonicalised, the sd_EnterBucket class;
 	@# the data-file path is then joined by generateFilename()'s canonical
 	@# "%.*s/", so the join counters did not move. No raw join is formed.
+	@# 24 -> 26 later in #1367: (1) sd_PartScan reads the configured directory
+	@# once per bucket into sd_BuildBucketPath(), which applies
+	@# SdManifest_CanonicalDirLen() before it formats; (2) the ",1"
+	@# foreign-part test in sd_TargetSafeToOpenForWrite reads it once into
+	@# generateFilename() (canonical "%.*s/" join) and SdManifest_CanonicalDirLen(),
+	@# whose length SdPartGuard_Check only COMPARES. CLASSIFICATION: both
+	@# callee-canonicalised, the sd_EnterBucket class. No raw join is formed.
 	@# CLASSIFICATION: the rest are the ordinary canonicalisation-DEPENDENT
 	@# join shape, already routed through SdManifest_CanonicalDirLen(). A NET
 	@# would let a future edit add one read and drop an unrelated one unseen,
 	@# which is the one thing a count ledger exists to notice.
 	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
 	    | grep -oE '(gpSDCardSettings|cfg)->(directory|opDirectory)' | wc -l`; \
-	 test "$$n" -eq 24 \
+	 test "$$n" -eq 26 \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) now has $$n raw reads of ->directory /"; \
-	       echo "       ->opDirectory, not the 24 classified in this recipe (#1124)."; \
+	       echo "       ->opDirectory, not the 26 classified in this recipe (#1124)."; \
 	       echo "       The canonicalisation invariant is about every USE, not just"; \
 	       echo "       every join: a read can reach a callee that neither joins nor"; \
 	       echo "       canonicalises, and no join-keyed check sees it. (Until r13 the"; \

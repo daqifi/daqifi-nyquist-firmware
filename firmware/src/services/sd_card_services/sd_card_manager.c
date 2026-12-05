@@ -3339,9 +3339,12 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
             SD_TASK_SCRATCH char guardPath[SD_PARTGUARD_PATH_MAX];
             const char *gDir = gpSDCardSettings->directory;
             const size_t gDirLen = SdManifest_CanonicalDirLen(gDir);
-            const int w = snprintf(guardPath, sizeof(guardPath), "%.*s/%s",
-                                   (int)gDirLen, gDir, gpSDCardSettings->file);
-            const bool isNamedTarget = (w >= 0) && ((size_t)w < sizeof(guardPath))
+            /* The named target's path, built by the writer that built
+             * dataPath (counter 0 is "<dir>/<file>"); empty if it cannot be
+             * formed, which then compares unequal and the test runs. */
+            generateFilename(guardPath, sizeof(guardPath), 0u, gDir,
+                             gpSDCardSettings->file, gpSDCardSettings->file);
+            const bool isNamedTarget = (guardPath[0] != '\0')
                     && SdManifest_PathsEqualCaseInsensitive(dataPath, guardPath);
             if (!isNamedTarget) {
                 const SdPartGuard g = SdPartGuard_Check(
