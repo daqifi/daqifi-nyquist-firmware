@@ -33,6 +33,7 @@
 #include "state/board/BoardConfig.h"
 #include "services/daqifi_settings.h"
 #include "Util/CRC32.h"
+#include "Util/DoubleFmt.h"   /* #1364: CapJsonDouble renders through it */
 #include "state/runtime/BoardRuntimeConfig.h"
 #include "state/board/AInConfig.h"  // For MAX_AIN_PUBLIC_CHANNELS
 #include "peripheral/gpio/plib_gpio.h"
@@ -9727,22 +9728,33 @@ static scpi_result_t SCPI_CapabilitiesApiVersionGet(scpi_t * context) {
  * has no JSON spelling. See the #1144 note at the calibration emission for
  * why both halves are load-bearing.
  *
- * %.17g, NOT %.6g. The precision here is a client-visible contract: these
- * are calibration coefficients, and a client converts raw counts to volts
- * with them. %.6g keeps six SIGNIFICANT digits, which is fine for a slope
- * like 0.0012207 but silently degrades one like 123.456789 to 123.457 --
- * strictly WORSE than the %.6f it replaced for any value >= 1. 17
- * significant digits is the round-trip width of an IEEE-754 double, and it
- * is still bounded: the widest %.17g result is like
+ * FULL PRECISION, NOT %.6g. The precision here is a client-visible
+ * contract: these are calibration coefficients, and a client converts raw
+ * counts to volts with them. %.6g keeps six SIGNIFICANT digits, which is fine
+ * for a slope like 0.0012207 but silently degrades one like 123.456789 to
+ * 123.457 -- strictly WORSE than the %.6f it replaced for any value >= 1.
+ * Up to 17 significant digits is the round-trip width of an IEEE-754 double,
+ * and it is still bounded: the widest result is like
  * "-1.2345678901234567e-308", 24 characters.
  *
- * MEASURED, so the contract is not overstated: 123.456789, 0.0012207031 and
- * 1.000123 all round-trip through this exactly. 1e300 does NOT -- it comes
- * back 9.999999999999998e+299. That is the same conversion inaccuracy #1144
- * documents for %f at extreme magnitudes, it is a property of the library
- * rather than of the format specifier, and no precision here can fix it.
- * The document stays VALID, which is what this function is for; a
- * coefficient of 1e300 is not a calibration anyone is relying on.
+ * ⛔ BUT NOT A FIXED "%.17g" (#1364). That was this function until #1364, and
+ * on this toolchain "%.17g" is not safe to emit. Measured on an NQ1: 0.09,
+ * 0.13, 0.16 and even 0.5 came out as "<digits>/<digits>", for example
+ * "0.09/99999999999999". The '/' is '0' - 1, a borrow the digit generation
+ * dropped. That is not a JSON number, so json.loads rejected the WHOLE
+ * document. 0.11 came out as "0.10999999999999999", which is valid JSON but
+ * a different double. So the rendering is now daqifi_double_to_str
+ * (Util/DoubleFmt.h), the libscpi getters' formatter. It tries the narrowest
+ * width first (15, then 16, then 17), keeps the first one that reads back as
+ * exactly `v`, and never returns text that is not a plain decimal number.
+ * The value a client parses is unchanged wherever the old text was correct.
+ * The text is often shorter (0.1, not 0.10000000000000001), which a JSON
+ * client cannot tell apart.
+ *
+ * 1e300 is the documented limit. This toolchain's own conversion is
+ * unfaithful at extreme magnitudes (#1144), so a value like that may come
+ * back inexact. The document stays VALID, which is what this function is
+ * for. A coefficient of 1e300 is not a calibration anyone is relying on.
  *
  * CAPJSON_DOUBLE_MIN is the smallest buffer that holds every output this
  * function can produce. Below it the function still emits valid JSON while
@@ -9768,19 +9780,23 @@ static void CapJsonDouble(char* out, size_t outLen, double v) {
         return;
     }
 
-    /* Below CAPJSON_DOUBLE_MIN a long number cannot fit, but "null" can, so
-     * the truncation check below turns it into null rather than garbage. */
-    int n = isfinite(v) ? snprintf(out, outLen, "%.17g", v) : -1;
+    /* daqifi_double_to_str returns 0 when it wrote nothing: no width fits
+     * outLen, or no width rendered as a plain number (#1364). For a finite
+     * value, anything it does write is a complete JSON number. It is never
+     * truncated and never mangled. So 0 is the one case to map to null.
+     * Non-finite values never reach it: "inf"/"nan" are not JSON at any
+     * width, and that function deliberately still writes them for the
+     * libscpi getters. */
+    size_t n = isfinite(v) ? daqifi_double_to_str(v, out, outLen) : 0u;
 
-    /* The conversion's return IS checked, rather than cast away, because a
-     * half-written number is precisely the defect this function exists to
-     * prevent -- silently emitting one would reintroduce #1144 inside its
-     * own fix. With outLen >= CAPJSON_DOUBLE_MIN this cannot trigger for a
-     * finite value; it is the non-finite path and a guard against a future
-     * caller, not a live truncation path. Either way the answer is the
-     * same: if no number was written in full, there is no number to print,
-     * and "null" is valid JSON where a truncated literal is not. */
-    if (n < 0 || (size_t)n >= outLen) {
+    /* The result IS checked, rather than cast away, because a half-written or
+     * mangled number is precisely the defect this function exists to
+     * prevent -- emitting one would reintroduce #1144 (or #1364) inside its
+     * own fix. With outLen >= CAPJSON_DOUBLE_MIN a finite value reaches null
+     * only if every width was mangled. Either way the answer is the same: if
+     * no number was written in full, there is no number to print, and
+     * "null" is valid JSON where a broken literal is not. */
+    if (n == 0u) {
         (void)snprintf(out, outLen, "null");
     }
 }
@@ -9892,11 +9908,12 @@ static void EmitAinChannelJson(scpi_t* context,
      *   is not JSON at any width. This one needs no truncation at all; the
      *   blob comes back SHORTER than clean and still will not parse.
      *
-     * So bounding the width alone is not enough. %.17g caps it (1e+300 is
-     * 7 characters, 24 worst case) while preserving the full round-trip
-     * precision of a double -- see CapJsonDouble, where the choice of 17
-     * over 6 significant digits is a client-visible contract, not a
-     * formatting preference -- and a non-finite value emits JSON null: the
+     * So bounding the width alone is not enough. CapJsonDouble caps it
+     * (1e+300 is 6 characters, 24 worst case) while preserving the full
+     * round-trip precision of a double -- see CapJsonDouble, where full
+     * precision over 6 significant digits is a client-visible contract, not
+     * a formatting preference, and where #1364 is why the width is chosen
+     * by reading the text back -- and a non-finite value emits JSON null: the
      * field stays present for
      * clients that index it, and null is the honest spelling for "no
      * representable value here". Emitting a number we cannot spell, or
