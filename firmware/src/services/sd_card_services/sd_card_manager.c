@@ -506,6 +506,9 @@ _Static_assert(SD_SCAN_PATH_MAX > SD_SESSION_MANIFEST_PATH_MAX,
  *   - the rotation path advances it to at most MAX_SPLIT_FILES; and
  *   - the #958 discriminator probe loop can add up to UNIQUE_TARGET_MAX more
  *     within a single open, and is NOT gated by the split limit.
+ * #1031's error recovery is a third writer, missed here until #1365 (#1124
+ * Residual 9): it now advances only while fileCounter < MAX_SPLIT_FILES and
+ * ends the session otherwise, so it adds nothing to the range.
  *
  * ⭐ WHY THIS MATTERS AND IS NOT COSMETIC. At 4161 a LEGITIMATE long session
  * reaches indices the bitset cannot hold, so r25's above-limit route fires and
@@ -5448,6 +5451,42 @@ void sd_card_manager_ProcessState() {
                         gpSDCardSettings->enable &&
                         gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE;
                 gSDCardData.errorRemountPending = false;
+                /* #1365: RECOVERY HONOURS THE ROTATION CEILING.
+                 *
+                 * Rotation opens a next part only while
+                 * fileCounter < SD_CARD_MANAGER_MAX_SPLIT_FILES (WRITE_TO_FILE's
+                 * willRotate), so the last part a session can open is part
+                 * MAX_SPLIT_FILES. Recovery used to advance with no such
+                 * bound, and past part 10063 it reached indices that the
+                 * foreign-record check (SD_FOREIGN_PART_LIMIT, the parser's
+                 * SDMANIFEST_PART_INDEX_MAX) no longer covers, so a ",1"
+                 * grant could truncate a part that another capture's manifest
+                 * records (#1124 Residual 9).
+                 *
+                 * Same rule here: a failure at or past the ceiling ends the
+                 * session instead of continuing. This tests the COUNTER, not
+                 * r42's advance decision below: a part at the ceiling is the
+                 * session's last, so there is no next part to continue in,
+                 * and reopening it would only repeat r42's bounded same-name
+                 * case. The unmount above already recorded the part.
+                 *
+                 * mode = NONE is what makes the stop terminal. Falling
+                 * through to the reset with mode still WRITE would let INIT
+                 * remount and start over at part 0 -- the session's own first
+                 * part, which a ",1" grant lets it truncate. The gate's
+                 * refusal at OPEN_FILE ends a session the same way. ERROR
+                 * already set lastOperationSuccess = false and gave
+                 * opCompleteSemaphore. The recovery flags left set here are
+                 * cleared by the DEINIT that every later arm or teardown
+                 * passes through (sd_card_manager_UpdateSettings), and with
+                 * mode NONE an ERROR cannot set errorRemountPending again. */
+                if (continueSession
+                        && gSDCardData.fileCounter >= SD_CARD_MANAGER_MAX_SPLIT_FILES) {
+                    LOG_E("[SD] write failed in part %u, the last part allowed - session ends, earlier data kept",
+                          (unsigned)gSDCardData.fileCounter);
+                    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                    continueSession = false;
+                }
                 if (continueSession) {
                     /* ⛔ #1124 r42 (r41 audit HIGH, blind leg): ADVANCE PAST AN
                      * EMPTY PART THAT A SESSION START OR ROTATION OPENED.

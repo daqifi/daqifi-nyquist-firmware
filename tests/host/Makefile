@@ -9109,7 +9109,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9847,6 +9847,16 @@ check-1124-r42-empty-part: check_1124_r42_empty_part.py $(SD_MANAGER_SRC) $(RECI
 	@python3 check_1124_r42_empty_part.py --self-test $(SD_MANAGER_SRC) >/dev/null \
 	  || { python3 check_1124_r42_empty_part.py --self-test $(SD_MANAGER_SRC); exit 1; }
 	@python3 check_1124_r42_empty_part.py $(SD_MANAGER_SRC)
+
+# #1365: #1031's recovery ends the session at the rotation ceiling
+# (fileCounter >= SD_CARD_MANAGER_MAX_SPLIT_FILES) instead of advancing past
+# it, out of the foreign-record range (#1124 Residual 9). Pins the firmware to
+# test_1124_overwrite_gate.c's model, including the ceiling's value.
+.PHONY: check-1365-recovery-ceiling
+check-1365-recovery-ceiling: check_1365_recovery_ceiling.py $(SD_MANAGER_SRC) test_1124_overwrite_gate.c $(RECIPES)
+	@python3 check_1365_recovery_ceiling.py --self-test $(SD_MANAGER_SRC) test_1124_overwrite_gate.c >/dev/null \
+	  || { python3 check_1365_recovery_ceiling.py --self-test $(SD_MANAGER_SRC) test_1124_overwrite_gate.c; exit 1; }
+	@python3 check_1365_recovery_ceiling.py $(SD_MANAGER_SRC) test_1124_overwrite_gate.c
 
 .PHONY: check-1266-suffix-flag
 check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
