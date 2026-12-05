@@ -96,7 +96,7 @@ TEST(classify_part_names_of_the_base_and_its_successors) {
 
 TEST(classify_refuses_names_no_session_of_this_family_writes) {
     unsigned c = 0; uint32_t p = 0;
-    ASSERT_EQ(cls("exp.csv", &c, &p), SDPARTSCAN_NONE);        /* the base data itself */
+    ASSERT_EQ(cls("exp_000.csv", &c, &p), SDPARTSCAN_NONE);    /* "_000" is never a candidate */
     ASSERT_EQ(cls("exp-01.csv", &c, &p), SDPARTSCAN_NONE);     /* padded: "%u" never pads */
     ASSERT_EQ(cls("exp-0.csv", &c, &p), SDPARTSCAN_NONE);      /* counter 0 is unsuffixed */
     ASSERT_EQ(cls("exp-10064.csv", &c, &p), SDPARTSCAN_NONE);  /* past the index ceiling */
@@ -125,55 +125,119 @@ TEST(classify_a_base_with_no_extension) {
               SDPARTSCAN_BASE_MANIFEST);
     ASSERT_EQ(SdPartScan_Classify("run-4.csv", "run", 3u, "", MAXCAND, &c, &p),
               SDPARTSCAN_NONE);
+    ASSERT_EQ(SdPartScan_Classify("run", "run", 3u, "", MAXCAND, &c, &p),
+              SDPARTSCAN_BASE_DATA);
+    ASSERT_EQ(SdPartScan_Classify("run_007", "run", 3u, "", MAXCAND, &c, &p),
+              SDPARTSCAN_BASE_DATA);
+    ASSERT_EQ(c, 7u);
 }
 
-TEST(fold_marks_a_candidate_for_data_and_part_manifests_only) {
-    uint64_t m = 0;
-    m = SdPartScan_Fold(m, SDPARTSCAN_PART_DATA, 0u);
-    ASSERT_EQ(m, (uint64_t)1u);
-    m = SdPartScan_Fold(m, SDPARTSCAN_PART_MANIFEST, 3u);
-    ASSERT_EQ(m, (uint64_t)0x9u);
-    m = SdPartScan_Fold(m, SDPARTSCAN_BASE_MANIFEST, 5u);   /* the walk asks that */
-    m = SdPartScan_Fold(m, SDPARTSCAN_NONE, 6u);
-    ASSERT_EQ(m, (uint64_t)0x9u);
-    m = SdPartScan_Fold(m, SDPARTSCAN_PART_DATA, 63u);
-    ASSERT_EQ(m, (uint64_t)0x8000000000000009ull);
-    m = SdPartScan_Fold(m, SDPARTSCAN_PART_DATA, 64u);      /* no bit: ignored */
-    ASSERT_EQ(m, (uint64_t)0x8000000000000009ull);
+TEST(classify_the_candidates_own_data_file) {
+    unsigned c = 99; uint32_t p = 0;
+    ASSERT_EQ(SdPartScan_Classify("exp.csv", "exp", 3u, ".csv", MAXCAND, &c, &p),
+              SDPARTSCAN_BASE_DATA);
+    ASSERT_EQ(c, 0u);
+    ASSERT_EQ(SdPartScan_Classify("EXP_002.CSV", "exp", 3u, ".csv", MAXCAND, &c, &p),
+              SDPARTSCAN_BASE_DATA);
+    ASSERT_EQ(c, 2u);
+    /* not the candidate: another extension, a longer stem, a padded index */
+    ASSERT_EQ(SdPartScan_Classify("exp.bin", "exp", 3u, ".csv", MAXCAND, &c, &p),
+              SDPARTSCAN_NONE);
+    ASSERT_EQ(SdPartScan_Classify("expx.csv", "exp", 3u, ".csv", MAXCAND, &c, &p),
+              SDPARTSCAN_NONE);
+    ASSERT_EQ(SdPartScan_Classify("exp_0002.csv", "exp", 3u, ".csv", MAXCAND, &c, &p),
+              SDPARTSCAN_NONE);
+    ASSERT_EQ(SdPartScan_Classify("exp_064.csv", "exp", 3u, ".csv", MAXCAND, &c, &p),
+              SDPARTSCAN_NONE);    /* past the walk's 64 candidates */
+}
+
+TEST(fold_splits_part_names_from_the_candidate_itself) {
+    SdPartScan_Masks m = { 0u, 0u };
+    SdPartScan_Fold(&m, SDPARTSCAN_PART_DATA, 0u, false);
+    ASSERT_EQ(m.part, (uint64_t)1u);
+    SdPartScan_Fold(&m, SDPARTSCAN_PART_MANIFEST, 3u, true);   /* any directory */
+    ASSERT_EQ(m.part, (uint64_t)0x9u);
+    ASSERT_EQ(m.base, (uint64_t)0u);
+    SdPartScan_Fold(&m, SDPARTSCAN_BASE_DATA, 4u, true);       /* data: any bucket */
+    SdPartScan_Fold(&m, SDPARTSCAN_BASE_MANIFEST, 5u, false);  /* configured dir */
+    ASSERT_EQ(m.base, (uint64_t)0x30u);
+    /* a manifest in a BUCKET is not the candidate's: manifests live at
+     * "<configured dir>/<name>.mfst" */
+    SdPartScan_Fold(&m, SDPARTSCAN_BASE_MANIFEST, 6u, true);
+    SdPartScan_Fold(&m, SDPARTSCAN_NONE, 7u, false);
+    ASSERT_EQ(m.base, (uint64_t)0x30u);
+    ASSERT_EQ(m.part, (uint64_t)0x9u);
+    SdPartScan_Fold(&m, SDPARTSCAN_PART_DATA, 63u, false);
+    ASSERT_EQ(m.part, (uint64_t)0x8000000000000009ull);
+    SdPartScan_Fold(&m, SDPARTSCAN_PART_DATA, 64u, false);     /* no bit: ignored */
+    SdPartScan_Fold(&m, SDPARTSCAN_BASE_DATA, 64u, false);
+    ASSERT_EQ(m.part, (uint64_t)0x8000000000000009ull);
+    ASSERT_EQ(m.base, (uint64_t)0x30u);
 }
 
 /* ---- the walk with the mask folded in ------------------------------------ */
 
-static SdDefName_Stat no_q_manifest(const char *c, void *x) { (void)c; (void)x; return SDDEFNAME_STAT_ABSENT; }
-static SdDefName_Stat no_q_bucket(unsigned b, void *x) { (void)b; (void)x; return SDDEFNAME_STAT_ABSENT; }
-static SdDefName_Stat no_q_rot(const char *c, void *x) { (void)c; (void)x; return SDDEFNAME_STAT_ABSENT; }
-/* "exp_002.csv" exists as data in bucket 0; nothing else does */
-static SdDefName_Stat q_data(unsigned b, const char *c, void *x) {
+/* The probe must ask ONLY rotationPart: the other three are what the scan
+ * replaced, and asking them is the ~0.93 s-per-candidate cost (#1367). */
+static unsigned gAskedOther, gAskedRot;
+static const char *gRotPresent, *gRotFault;
+static SdDefName_Stat no_q_manifest(const char *c, void *x) { (void)c; (void)x; gAskedOther++; return SDDEFNAME_STAT_ABSENT; }
+static SdDefName_Stat no_q_bucket(unsigned b, void *x) { (void)b; (void)x; gAskedOther++; return SDDEFNAME_STAT_ABSENT; }
+static SdDefName_Stat no_q_data(unsigned b, const char *c, void *x) { (void)b; (void)c; (void)x; gAskedOther++; return SDDEFNAME_STAT_ABSENT; }
+static SdDefName_Stat q_rot(const char *c, void *x) {
     (void)x;
-    return (b == 0u && strcmp(c, "exp_002.csv") == 0) ? SDDEFNAME_STAT_PRESENT
-                                                      : SDDEFNAME_STAT_ABSENT;
+    gAskedRot++;
+    if (gRotFault != NULL && strcmp(c, gRotFault) == 0) { return SDDEFNAME_STAT_FAULT; }
+    if (gRotPresent != NULL && strcmp(c, gRotPresent) == 0) { return SDDEFNAME_STAT_PRESENT; }
+    return SDDEFNAME_STAT_ABSENT;
 }
 static const SdDefName_Checks kChecks = {
-    no_q_manifest, no_q_bucket, q_data, no_q_rot, 0u, NULL
+    no_q_manifest, no_q_bucket, no_q_data, q_rot, 0u, NULL
 };
+static void probe_reset(void) { gAskedOther = gAskedRot = 0u; gRotPresent = gRotFault = NULL; }
 
 TEST(a_part_collision_advances_the_base_to_the_first_wholly_free_name) {
     char out[NAME_CAP];
     unsigned tried = 0;
-    /* exp-1.csv exists (bit 0) and exp_001-1.csv exists (bit 1); exp_002.csv
-     * exists as data: the first wholly free name is exp_003.csv. */
-    SdPartScan_ProbeCtx pc = { &kChecks, 0x3u, 0u };
+    probe_reset();
+    /* exp-1.csv exists (bit 0), exp_001-1.csv exists (bit 1), and exp_002.csv
+     * exists as data (bit 2, from the base mask): the first wholly free name
+     * is exp_003.csv. */
+    SdPartScan_ProbeCtx pc = { &kChecks, 0x7u, 0u };
     ASSERT_EQ(SdDefName_WalkSequence("exp.csv", MAXCAND, SdPartScan_Probe, &pc,
                                      out, sizeof out, &tried), SDDEFNAME_WALK_FREE);
     ASSERT_TRUE(strcmp(out, "exp_003.csv") == 0);
     ASSERT_EQ(tried, 4u);
     /* the counter IS the candidate index: one probe per candidate, in order */
     ASSERT_EQ(pc.next, tried);
+    /* masked candidates ask nothing; the free one asks rotationPart only */
+    ASSERT_EQ(gAskedRot, 1u);
+    ASSERT_EQ(gAskedOther, 0u);
+}
+
+TEST(probe_rotation_part_answer_is_kept) {
+    char out[NAME_CAP];
+    probe_reset();
+    gRotPresent = "exp_001.csv";        /* a recorded part of some session */
+    SdPartScan_ProbeCtx pc = { &kChecks, 0x1u, 0u };
+    ASSERT_EQ(SdDefName_WalkSequence("exp.csv", MAXCAND, SdPartScan_Probe, &pc,
+                                     out, sizeof out, NULL), SDDEFNAME_WALK_FREE);
+    ASSERT_TRUE(strcmp(out, "exp_002.csv") == 0);
+    probe_reset();
+    gRotFault = "exp_001.csv";          /* cannot answer: stop, never skip */
+    SdPartScan_ProbeCtx pf = { &kChecks, 0x1u, 0u };
+    ASSERT_EQ(SdDefName_WalkSequence("exp.csv", MAXCAND, SdPartScan_Probe, &pf,
+                                     out, sizeof out, NULL), SDDEFNAME_WALK_FAULT);
+    ASSERT_EQ(gAskedOther, 0u);
+    const SdDefName_Checks noRot = { no_q_manifest, no_q_bucket, no_q_data, NULL, 0u, NULL };
+    SdPartScan_ProbeCtx pn = { &noRot, 0u, 0u };
+    ASSERT_EQ(SdPartScan_Probe("exp.csv", &pn), SDDEFNAME_CAND_FAULT);
 }
 
 TEST(no_part_collision_keeps_the_base) {
     char out[NAME_CAP];
     unsigned tried = 0;
+    probe_reset();
     SdPartScan_ProbeCtx pc = { &kChecks, 0x2u, 0u };   /* only exp_001's parts */
     ASSERT_EQ(SdDefName_WalkSequence("exp.csv", MAXCAND, SdPartScan_Probe, &pc,
                                      out, sizeof out, &tried), SDDEFNAME_WALK_FREE);
@@ -196,13 +260,14 @@ static const SdPartScan_Query kNoGrant = { "exp", 3u, ".csv", MAXCAND, false };
 
 static SdPartScan_DirVerdict scan_dir(const SdPartScan_Query *q, bool inBucket,
                                       const char *dirPath, const char *const *names,
-                                      unsigned n, Fs *f, uint64_t *maskOut) {
+                                      unsigned n, Fs *f, SdPartScan_Masks *maskOut) {
     SdPartScan_Dir d;
-    SdPartScan_DirBegin(&d, 0u, inBucket);
+    const SdPartScan_Masks none = { 0u, 0u };
+    SdPartScan_DirBegin(&d, none, inBucket);
     for (unsigned i = 0; i < n; i++) {
         SdPartScan_DirFeed(&d, q, names[i], strcmp(names[i], "P001") == 0);
     }
-    if (maskOut != NULL) { *maskOut = d.mask; }
+    if (maskOut != NULL) { *maskOut = d.masks; }
     char scratch[128];
     return SdPartScan_DirFinish(&d, q, dirPath, fs_stat, f, scratch, sizeof scratch);
 }
@@ -211,9 +276,10 @@ TEST(scan_dir_grant_i_part_manifest_with_its_data_is_foreign) {
     const char *names[] = { "exp.csv", "exp.csv.mfst", "exp-1.csv", "exp-2.csv",
                             "exp-2.csv.mfst", "P001" };
     Fs f = { .exists = { "DAQiFi/exp-2.csv" }, .n = 1 };
-    uint64_t m = 0;
+    SdPartScan_Masks m = { 0u, 0u };
     ASSERT_EQ(scan_dir(&kGrant, false, "DAQiFi", names, 6, &f, &m), SDPARTSCAN_DIR_FOREIGN);
-    ASSERT_EQ(m, (uint64_t)1u);
+    ASSERT_EQ(m.part, (uint64_t)1u);
+    ASSERT_EQ(m.base, (uint64_t)1u);      /* exp.csv and exp.csv.mfst */
     ASSERT_TRUE(was_asked(&f, "DAQiFi/exp-2.csv"));
 }
 
@@ -255,10 +321,11 @@ TEST(scan_dir_grant_stat_fault_and_overflow_are_faults) {
 TEST(scan_dir_without_grant_only_builds_the_mask) {
     const char *names[] = { "exp-2.csv.mfst", "exp.csv.mfst", "exp_001-1.csv" };
     Fs f = { .exists = { "DAQiFi/exp-2.csv" }, .n = 1 };
-    uint64_t m = 0;
+    SdPartScan_Masks m = { 0u, 0u };
     ASSERT_EQ(scan_dir(&kNoGrant, true, "DAQiFi/P001", names, 3, &f, &m),
               SDPARTSCAN_DIR_CLEAR);
-    ASSERT_EQ(m, (uint64_t)0x3u);
+    ASSERT_EQ(m.part, (uint64_t)0x3u);
+    ASSERT_EQ(m.base, (uint64_t)0u);      /* exp.csv.mfst in a BUCKET */
     ASSERT_EQ(f.nAsked, 0u);   /* name-only: no stat at all without a grant */
 }
 
@@ -345,6 +412,117 @@ TEST(guard_refuses_what_it_cannot_form) {
                                 &f, scratch, sizeof scratch), SDPARTGUARD_FAULT);
 }
 
+TEST(a_directory_named_like_the_candidate_takes_it_but_is_never_a_part) {
+    SdPartScan_Dir d;
+    const SdPartScan_Masks none = { 0u, 0u };
+    SdPartScan_DirBegin(&d, none, false);
+    SdPartScan_DirFeed(&d, &kGrant, "exp_002.csv", true);
+    SdPartScan_DirFeed(&d, &kGrant, "exp_003.csv.mfst", true);
+    SdPartScan_DirFeed(&d, &kGrant, "exp-1.csv", true);
+    SdPartScan_DirFeed(&d, &kGrant, "exp-2.csv.mfst", true);
+    SdPartScan_DirFeed(&d, &kGrant, ".", true);
+    ASSERT_EQ(d.masks.base, (uint64_t)0xCu);
+    ASSERT_EQ(d.masks.part, (uint64_t)0u);
+    ASSERT_EQ(d.nPending, 0u);
+    ASSERT_TRUE(!d.sawBasePart);
+}
+
+/* ---- the scan + probe answer what SdDefName_CheckCandidate answers --------
+ *
+ * The mask-complete walk replaced CheckCandidate's per-candidate stats with
+ * one directory scan. On a fake card of random names (files AND directories,
+ * in the configured directory and in contiguous buckets), for EVERY candidate:
+ * the probe over the BASE mask alone must give exactly CheckCandidate's
+ * answer. (The PART mask is what #1367 adds on top: names CheckCandidate never
+ * asked about.) The card's buckets are contiguous, as #689 creates them; with
+ * a gap the scan reads past it and CheckCandidate stops, so the scan can only
+ * be stricter there, never laxer. */
+#define EQ_DIRS 4u
+#define EQ_MAX 24u
+typedef struct {
+    unsigned nDirs;                      /* 1 = configured dir only */
+    const char *name[EQ_DIRS][EQ_MAX];
+    bool isDir[EQ_DIRS][EQ_MAX];
+    unsigned n[EQ_DIRS];
+} EqCard;
+
+static SdDefName_Stat eq_in(const EqCard *c, unsigned b, const char *name) {
+    if (b >= c->nDirs) { return SDDEFNAME_STAT_ABSENT; }
+    for (unsigned i = 0; i < c->n[b]; i++) {
+        if (eq_fold(c->name[b][i], name)) { return SDDEFNAME_STAT_PRESENT; }
+    }
+    return SDDEFNAME_STAT_ABSENT;
+}
+static SdDefName_Stat eq_manifest(const char *cand, void *x) {
+    char m[64];
+    snprintf(m, sizeof m, "%s.mfst", cand);
+    return eq_in(x, 0u, m);
+}
+static SdDefName_Stat eq_bucket(unsigned b, void *x) {
+    return b < ((const EqCard *)x)->nDirs ? SDDEFNAME_STAT_PRESENT : SDDEFNAME_STAT_ABSENT;
+}
+static SdDefName_Stat eq_data(unsigned b, const char *cand, void *x) { return eq_in(x, b, cand); }
+static SdDefName_Stat eq_rot(const char *cand, void *x) { (void)cand; (void)x; return SDDEFNAME_STAT_ABSENT; }
+
+TEST(scan_masks_and_probe_agree_with_the_full_check_on_every_candidate) {
+    static const char *const pool[] = {
+        "exp.csv", "exp.csv.mfst", "EXP.CSV", "exp_001.csv", "exp_001.csv.mfst",
+        "exp_002.csv", "EXP_003.CSV", "exp_003.csv.mfst", "exp_063.csv",
+        "exp_064.csv", "exp_000.csv", "exp_0002.csv", "exp_004.bin",
+        "exp_005.csv.mfst", "expx.csv", "exp-1.csv", "exp-2.csv.mfst",
+        "exp_001-1.csv", "exp_007-3.csv.mfst", "other.csv", "exp", "exp_009",
+        "exp.csv.mfst.mfst", "P001",
+    };
+    const unsigned npool = (unsigned)(sizeof pool / sizeof pool[0]);
+    uint32_t seed = 0x1367u;
+    unsigned compared = 0, taken = 0, free_ = 0;
+    for (unsigned trial = 0; trial < 3000u; trial++) {
+        EqCard card;
+        memset(&card, 0, sizeof card);
+        seed = seed * 1103515245u + 12345u;
+        card.nDirs = 1u + (seed >> 16) % EQ_DIRS;
+        for (unsigned b = 0; b < card.nDirs; b++) {
+            seed = seed * 1103515245u + 12345u;
+            const unsigned want = (seed >> 16) % 8u;
+            for (unsigned i = 0; i < want && card.n[b] < EQ_MAX; i++) {
+                seed = seed * 1103515245u + 12345u;
+                card.name[b][card.n[b]] = pool[(seed >> 16) % npool];
+                card.isDir[b][card.n[b]] = ((seed >> 8) % 5u) == 0u;
+                card.n[b]++;
+            }
+        }
+        SdPartScan_Masks m = { 0u, 0u };
+        for (unsigned b = 0; b < card.nDirs; b++) {
+            SdPartScan_Dir d;
+            SdPartScan_DirBegin(&d, m, b != 0u);
+            for (unsigned i = 0; i < card.n[b]; i++) {
+                SdPartScan_DirFeed(&d, &kGrant, card.name[b][i], card.isDir[b][i]);
+            }
+            m = d.masks;
+        }
+        const SdDefName_Checks full = { eq_manifest, eq_bucket, eq_data, eq_rot,
+                                        EQ_DIRS - 1u, &card };
+        for (unsigned k = 0; k < MAXCAND; k++) {
+            char cand[NAME_CAP];
+            ASSERT_TRUE(SdDefName_Candidate(cand, sizeof cand, "exp.csv", k));
+            SdPartScan_ProbeCtx pc = { &full, m.base, k };
+            const SdDefName_Cand got = SdPartScan_Probe(cand, &pc);
+            const SdDefName_Cand want = SdDefName_CheckCandidate(cand, &full);
+            if (got != want) {
+                printf("    trial %u candidate %s: scan %d, full check %d\n",
+                       trial, cand, (int)got, (int)want);
+            }
+            ASSERT_EQ(got, want);
+            compared++;
+            if (want == SDDEFNAME_CAND_TAKEN) { taken++; } else { free_++; }
+        }
+    }
+    /* the comparison is not vacuous: both answers occur, many times */
+    ASSERT_TRUE(compared == 3000u * MAXCAND);
+    ASSERT_TRUE(taken > 1000u);
+    ASSERT_TRUE(free_ > 1000u);
+}
+
 TEST(mode_a_grant_never_walks_and_a_user_name_may_advance) {
     /* onDefault, firstOpen, granted, bench, resuming, rotating */
     ASSERT_EQ(SdName_ModeFor(false, true, true, false, false, false), SDNAME_MODE_GRANT_CHECK);
@@ -358,7 +536,11 @@ int main(void) {
     RUN(classify_part_names_of_the_base_and_its_successors);
     RUN(classify_refuses_names_no_session_of_this_family_writes);
     RUN(classify_a_base_with_no_extension);
-    RUN(fold_marks_a_candidate_for_data_and_part_manifests_only);
+    RUN(classify_the_candidates_own_data_file);
+    RUN(fold_splits_part_names_from_the_candidate_itself);
+    RUN(a_directory_named_like_the_candidate_takes_it_but_is_never_a_part);
+    RUN(probe_rotation_part_answer_is_kept);
+    RUN(scan_masks_and_probe_agree_with_the_full_check_on_every_candidate);
     RUN(a_part_collision_advances_the_base_to_the_first_wholly_free_name);
     RUN(no_part_collision_keeps_the_base);
     RUN(every_candidate_part_taken_is_exhausted_not_a_reuse);

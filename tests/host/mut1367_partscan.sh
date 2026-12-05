@@ -150,11 +150,47 @@ mutant classify_accepts_000 \
             return SDPARTSCAN_NONE;
         }'
 mutant fold_ignores_part_manifests \
-'    if ((kind == SDPARTSCAN_PART_DATA || kind == SDPARTSCAN_PART_MANIFEST)' \
-'    if ((kind == SDPARTSCAN_PART_DATA)'
+'    if (kind == SDPARTSCAN_PART_DATA || kind == SDPARTSCAN_PART_MANIFEST) {' \
+'    if (kind == SDPARTSCAN_PART_DATA) {'
+mutant fold_ignores_base_data \
+'    } else if (kind == SDPARTSCAN_BASE_DATA
+               || (kind == SDPARTSCAN_BASE_MANIFEST && !inBucket)) {' \
+'    } else if ((kind == SDPARTSCAN_BASE_MANIFEST && !inBucket)) {'
+mutant fold_ignores_base_manifest \
+'    } else if (kind == SDPARTSCAN_BASE_DATA
+               || (kind == SDPARTSCAN_BASE_MANIFEST && !inBucket)) {' \
+'    } else if (kind == SDPARTSCAN_BASE_DATA) {'
+mutant fold_base_manifest_in_a_bucket \
+'               || (kind == SDPARTSCAN_BASE_MANIFEST && !inBucket)) {' \
+'               || (kind == SDPARTSCAN_BASE_MANIFEST)) {'
+mutant classify_base_data_as_none \
+'        kind = isMfst ? SDPARTSCAN_BASE_MANIFEST : SDPARTSCAN_BASE_DATA;' \
+'        kind = isMfst ? SDPARTSCAN_BASE_MANIFEST : SDPARTSCAN_NONE;'
+mutant feed_skips_directories \
+'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST) {
+            SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
+        }' \
+'        if (0) {
+            SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
+        }'
+mutant feed_directory_is_a_part \
+'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST) {
+            SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
+        }' \
+'        {
+            SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
+        }'
 mutant probe_ignores_mask \
-'    if (k < SDPARTSCAN_MASK_BITS && ((c->mask >> k) & 1u) != 0u) {' \
+'    if (k < SDPARTSCAN_MASK_BITS && ((c->taken >> k) & 1u) != 0u) {' \
 '    if (0) {'
+mutant probe_skips_rotation_part \
+'    return SdDefName_Fold(SDDEFNAME_CAND_FREE,
+                          c->checks->rotationPart(candidate, c->checks->ctx));' \
+'    return SDDEFNAME_CAND_FREE;'
+mutant probe_asks_the_full_check \
+'    return SdDefName_Fold(SDDEFNAME_CAND_FREE,
+                          c->checks->rotationPart(candidate, c->checks->ctx));' \
+'    return SdDefName_CheckCandidate(candidate, c->checks);'
 
 # --- the mode ------------------------------------------------------------------
 mutant mode_grant_walks \

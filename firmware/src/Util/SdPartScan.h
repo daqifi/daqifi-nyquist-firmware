@@ -11,8 +11,12 @@
  *        <stem>[_NNN]-<N><ext>.mfst    a rotation-part NAME that is itself a
  *                                      session's manifest (a separate capture)
  *        <stem>[_NNN]<ext>.mfst        a manifest with the candidate's own name
- *     The START-time scan folds these into a 64-bit taken-mask (one bit per
- *     candidate) in ONE name-only pass: no manifest body is read.
+ *        <stem>[_NNN]<ext>             the candidate's own data file
+ *     The START-time scan folds these into two 64-bit masks (one bit per
+ *     candidate) in ONE name-only pass: no manifest body is read, and the walk
+ *     then asks no per-candidate stats. Measured on a card filled to the
+ *     #689 ceiling (65 directories, ~4,150 names): the pass costs ~0.61 s,
+ *     while #1366's per-candidate check cost ~0.93 s EACH (about 66 stats).
  *
  *  2. SdPartGuard_Check: the ",1" foreign-part test at the truncating open.
  *     A part is FOREIGN when it is the first file of another session. Every
@@ -59,7 +63,8 @@ typedef enum {
     SDPARTSCAN_NONE = 0,         /* not a name this session family can collide with */
     SDPARTSCAN_PART_DATA,        /* <stem>[_NNN]-<N><ext> */
     SDPARTSCAN_PART_MANIFEST,    /* <stem>[_NNN]-<N><ext>.mfst */
-    SDPARTSCAN_BASE_MANIFEST     /* <stem>[_NNN]<ext>.mfst */
+    SDPARTSCAN_BASE_MANIFEST,    /* <stem>[_NNN]<ext>.mfst */
+    SDPARTSCAN_BASE_DATA         /* <stem>[_NNN]<ext> */
 } SdPartScan_Kind;
 
 /* What a session's open does about its name (sd_ChooseSessionName):
@@ -170,9 +175,9 @@ static inline SdPartScan_Kind SdPartScan_Classify(const char *entry,
             *partOut = part;
         }
         kind = isMfst ? SDPARTSCAN_PART_MANIFEST : SDPARTSCAN_PART_DATA;
-    } else if (isMfst && (size_t)(body - p) == strlen(ext)
+    } else if ((size_t)(body - p) == strlen(ext)
                && SdPartScan_EqFold(p, ext, (size_t)(body - p))) {
-        kind = SDPARTSCAN_BASE_MANIFEST;
+        kind = isMfst ? SDPARTSCAN_BASE_MANIFEST : SDPARTSCAN_BASE_DATA;
     }
     if (kind != SDPARTSCAN_NONE) {
         *candOut = cand;
@@ -180,17 +185,33 @@ static inline SdPartScan_Kind SdPartScan_Classify(const char *entry,
     return kind;
 }
 
-/* Fold one classified entry into the taken-mask: a candidate is taken when any
- * rotation-part name of it -- data or a manifest at that name -- exists. A
- * BASE_MANIFEST is not folded: the walk's own manifest check asks that, for
- * the configured directory, where it means something. */
-static inline uint64_t SdPartScan_Fold(uint64_t mask, SdPartScan_Kind kind,
-                                       unsigned cand) {
-    if ((kind == SDPARTSCAN_PART_DATA || kind == SDPARTSCAN_PART_MANIFEST)
-            && cand < SDPARTSCAN_MASK_BITS) {
-        mask |= ((uint64_t)1u << cand);
+/* The scan's answer, one bit per candidate:
+ *   part  a rotation-part name of the candidate exists -- data, or a manifest
+ *         at that name -- in any directory read;
+ *   base  the candidate itself is taken, exactly as SdDefName_CheckCandidate's
+ *         stats would say: its data file in the configured directory or any
+ *         bucket (dataInBucket), or its manifest in the CONFIGURED directory
+ *         (manifest -- a manifest lives at "<configured dir>/<name>.mfst", so
+ *         one in a bucket is not this candidate's and is not folded).
+ * The two are kept apart because a chosen name advances only on a PART
+ * collision; its base being taken is the gate's TARGET_EXISTS, as before. */
+typedef struct {
+    uint64_t part;
+    uint64_t base;
+} SdPartScan_Masks;
+
+static inline void SdPartScan_Fold(SdPartScan_Masks *m, SdPartScan_Kind kind,
+                                   unsigned cand, bool inBucket) {
+    if (cand >= SDPARTSCAN_MASK_BITS) {
+        return;
     }
-    return mask;
+    const uint64_t bit = ((uint64_t)1u << cand);
+    if (kind == SDPARTSCAN_PART_DATA || kind == SDPARTSCAN_PART_MANIFEST) {
+        m->part |= bit;
+    } else if (kind == SDPARTSCAN_BASE_DATA
+               || (kind == SDPARTSCAN_BASE_MANIFEST && !inBucket)) {
+        m->base |= bit;
+    }
 }
 
 /* ---- one directory of the START-time scan --------------------------------
@@ -213,7 +234,7 @@ typedef struct {
 } SdPartScan_Query;
 
 typedef struct {
-    uint64_t mask;            /* carried across directories */
+    SdPartScan_Masks masks;   /* carried across directories */
     bool inBucket;            /* this directory is not the configured one */
     uint32_t pending[SDPARTSCAN_PENDING_MAX];
     unsigned nPending;
@@ -222,24 +243,30 @@ typedef struct {
     bool sawBasePart;         /* (ii): a "<stem>-<N><ext>" here */
 } SdPartScan_Dir;
 
-static inline void SdPartScan_DirBegin(SdPartScan_Dir *d, uint64_t mask,
+static inline void SdPartScan_DirBegin(SdPartScan_Dir *d, SdPartScan_Masks masks,
                                        bool inBucket) {
     memset(d, 0, sizeof(*d));
-    d->mask = mask;
+    d->masks = masks;
     d->inBucket = inBucket;
 }
 
 static inline void SdPartScan_DirFeed(SdPartScan_Dir *d, const SdPartScan_Query *q,
                                       const char *entry, bool isDirectory) {
-    if (isDirectory) {
-        return;                         /* buckets, ".", ".." */
-    }
     unsigned cand = 0u;
     uint32_t part = 0u;
     const SdPartScan_Kind kind = SdPartScan_Classify(entry, q->stem, q->stemLen,
                                                      q->ext, q->maxCand, &cand,
                                                      &part);
-    d->mask = SdPartScan_Fold(d->mask, kind, cand);
+    if (isDirectory) {
+        /* Buckets, ".", "..": a DIRECTORY named like the candidate still
+         * takes it -- the stats this scan replaces match directories too --
+         * but a directory is never a session's part. */
+        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST) {
+            SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
+        }
+        return;
+    }
+    SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
     /* The ",1" bookkeeping below is recorded whether or not a grant is held:
      * SdPartScan_DirFinish is the one place that decides, and it ignores all
      * of it without a grant. (A second grant test here was an equivalent
@@ -310,14 +337,19 @@ static inline SdPartScan_DirVerdict SdPartScan_DirFinish(const SdPartScan_Dir *d
 }
 
 /* The walk's probe with the scan folded in: candidate k is TAKEN when bit k
- * of `mask` is set, and otherwise answers as SdDefName_CheckCandidate does.
+ * of `taken` (the two masks OR'd) is set. Otherwise the only question left of
+ * SdDefName_CheckCandidate's is `rotationPart` -- "is this name a recorded
+ * part of an existing session?", which the name-only scan cannot answer. It
+ * parses the name first and stats only when it ends in "-<digits><ext>", so
+ * for a "_NNN" candidate it asks nothing. The manifest and data-in-bucket
+ * stats are not asked: the scan read every directory they would, and a scan
+ * that could not is a FAULT before the walk runs.
  * SdDefName_WalkSequence probes candidates 0, 1, 2 ... in order, exactly once
  * each, so `next` IS the candidate index -- tests/host pins that the walk and
- * this counter agree. The mask is asked first: it is free, and TAKEN beats
- * FAULT in SdDefName_Fold too. */
+ * this counter agree. */
 typedef struct {
     const SdDefName_Checks *checks;
-    uint64_t mask;
+    uint64_t taken;
     unsigned next;
 } SdPartScan_ProbeCtx;
 
@@ -327,10 +359,14 @@ static inline SdDefName_Cand SdPartScan_Probe(const char *candidate, void *ctx) 
         return SDDEFNAME_CAND_FAULT;
     }
     const unsigned k = c->next++;
-    if (k < SDPARTSCAN_MASK_BITS && ((c->mask >> k) & 1u) != 0u) {
+    if (k < SDPARTSCAN_MASK_BITS && ((c->taken >> k) & 1u) != 0u) {
         return SDDEFNAME_CAND_TAKEN;
     }
-    return SdDefName_CheckCandidate(candidate, c->checks);
+    if (c->checks == NULL || c->checks->rotationPart == NULL) {
+        return SDDEFNAME_CAND_FAULT;
+    }
+    return SdDefName_Fold(SDDEFNAME_CAND_FREE,
+                          c->checks->rotationPart(candidate, c->checks->ctx));
 }
 
 /* ---- the ",1" foreign-part test at the truncating open ------------------ */

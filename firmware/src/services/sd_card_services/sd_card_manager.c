@@ -2986,9 +2986,17 @@ static const SdDefName_Checks sd_DefNameChecks = {   /* const: flash, not RAM */
  * as Windows does, rather than a refusal -- in the subset that is safe while
  * no shipped client reads SD:FILE? (see sd_ChooseSessionName). Before a
  * session's first open this reads the NAMES in the configured directory and
- * in each existing #689 bucket, once, and answers two questions:
+ * in each existing #689 bucket, once, and answers three questions:
  *   - which candidates (the base and its _001.._063 successors) already have a
- *     rotation-part name on the card -- the 64-bit taken-mask;
+ *     rotation-part name on the card -- the PART mask;
+ *   - which candidates are themselves taken -- a file or directory of that
+ *     name anywhere, or its manifest in the configured directory -- the BASE
+ *     mask. That is what SdDefName_CheckCandidate's manifest and
+ *     data-in-bucket stats asked one candidate at a time, ~0.93 s per
+ *     candidate on a card at the bucket ceiling (measured, #1367 PR body);
+ *     the walk now asks only rotationPart, which stats nothing for a "_NNN"
+ *     name, and tests/host pins that scan + probe give CheckCandidate's
+ *     answer on every candidate;
  *   - under a ",1" grant, whether a part name of the base is ANOTHER
  *     session's file (SdPartScan.h, cases (i) and (ii)).
  * No manifest body is read. Any readdir or stat fault is a FAULT and START is
@@ -3022,10 +3030,19 @@ static SdDefName_Stat sd_PartGuardStat(const char *path, void *ctx) {
 /* Scan one directory. ABSENT: it does not exist. PRESENT: read to the end
  * (and *foreign set if the ",1" check found a foreign part). FAULT: could not
  * be read to the end, or the check after it could not answer. The decisions
- * are SdPartScan_DirFeed / SdPartScan_DirFinish's; this is only the I/O. */
-static SdDefName_Stat sd_PartScanDir(const char *dirPath, bool inBucket,
-                                     const SdPartScan_Query *q,
-                                     uint64_t *mask, bool *foreign) {
+ * are SdPartScan_DirFeed / SdPartScan_DirFinish's; this is only the I/O.
+ *
+ * Both of an entry's names are fed: `fname` (the long name) and, when it
+ * differs, `altname` (the 8.3 name), because the stats the scan replaces
+ * (sd_DefaultNameStat -> SYS_FS_FileStat) match either.
+ *
+ * noinline: SYS_FS_FSTAT carries a 256-byte name, and inlined into
+ * sd_ChooseSessionName it sat in that frame for the whole walk, stacked on
+ * the walk's own stat chain (-fstack-usage: 800 B frame). Out of line it is
+ * live only while a directory is read. */
+static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
+        const char *dirPath, bool inBucket, const SdPartScan_Query *q,
+        SdPartScan_Masks *masks, bool *foreign) {
     SYS_FS_HANDLE dh = SYS_FS_DirOpen(dirPath);
     if (dh == SYS_FS_HANDLE_INVALID) {
         const SYS_FS_ERROR e = SYS_FS_Error();
@@ -3036,7 +3053,7 @@ static SdDefName_Stat sd_PartScanDir(const char *dirPath, bool inBucket,
         return SDDEFNAME_STAT_FAULT;
     }
     SdPartScan_Dir d;
-    SdPartScan_DirBegin(&d, *mask, inBucket);
+    SdPartScan_DirBegin(&d, *masks, inBucket);
     bool readOk = true;
     SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
@@ -3055,13 +3072,20 @@ static SdDefName_Stat sd_PartScanDir(const char *dirPath, bool inBucket,
         if (st.fname[0] == '\0') {
             break;                                  /* end of directory */
         }
-        SdPartScan_DirFeed(&d, q, st.fname, (st.fattrib & SYS_FS_ATTR_DIR) != 0);
+        const bool isDir = (st.fattrib & SYS_FS_ATTR_DIR) != 0;
+        SdPartScan_DirFeed(&d, q, st.fname, isDir);
+        st.altname[sizeof(st.altname) - 1u] = '\0';
+        const size_t altLen = strlen(st.altname);
+        if (altLen != 0u && (altLen != strlen(st.fname)
+                             || !SdPartScan_EqFold(st.altname, st.fname, altLen))) {
+            SdPartScan_DirFeed(&d, q, st.altname, isDir);
+        }
     }
     (void)SYS_FS_DirClose(dh);
     if (!readOk) {
         return SDDEFNAME_STAT_FAULT;
     }
-    *mask = d.mask;
+    *masks = d.masks;
     /* No stat runs under an open directory handle: DirFinish is after close. */
     const SdPartScan_DirVerdict v = SdPartScan_DirFinish(
             &d, q, dirPath, sd_PartGuardStat, NULL,
@@ -3079,17 +3103,18 @@ static SdDefName_Stat sd_PartScanDir(const char *dirPath, bool inBucket,
 
 /* The configured directory, then buckets 1.. up to the first absent one.
  * Returns FAULT, or PRESENT when every directory that exists was read. */
-static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, uint64_t *mask,
+static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *masks,
                                   bool *foreign) {
     char *dirPath = gSDCardData.filePath;
-    *mask = 0u;
+    masks->part = 0u;
+    masks->base = 0u;
     *foreign = false;
     for (uint32_t b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
         if (!sd_BuildBucketPath(dirPath, SD_DEFNAME_SCRATCH_HALF,
                                 gpSDCardSettings->directory, b)) {
             return SDDEFNAME_STAT_FAULT;
         }
-        const SdDefName_Stat s = sd_PartScanDir(dirPath, (b != 0u), q, mask,
+        const SdDefName_Stat s = sd_PartScanDir(dirPath, (b != 0u), q, masks,
                                                 foreign);
         if (s == SDDEFNAME_STAT_FAULT) {
             return s;
@@ -3151,9 +3176,9 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
     if (q.stemLen == 0u) {
         return SD_REFUSE_NONE;
     }
-    uint64_t mask = 0u;
+    SdPartScan_Masks masks = { 0u, 0u };
     bool foreign = false;
-    if (sd_PartScan(&q, &mask, &foreign) == SDDEFNAME_STAT_FAULT) {
+    if (sd_PartScan(&q, &masks, &foreign) == SDDEFNAME_STAT_FAULT) {
         LOG_E("[SD] #1367 '%.40s' part names unverifiable - refusing", base);
         return SD_REFUSE_TARGET_UNREADABLE;
     }
@@ -3161,10 +3186,14 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
         return foreign ? SD_REFUSE_FOREIGN_PART : SD_REFUSE_NONE;
     }
     if (!onDefaultName) {
-        if ((mask & 1u) == 0u) {
+        if ((masks.part & 1u) == 0u) {
             return SD_REFUSE_NONE;          /* no part name: today's behaviour */
         }
-        const SdDefName_Cand c0 = SdDefName_CheckCandidate(base, &sd_DefNameChecks);
+        if ((masks.base & 1u) != 0u) {
+            return SD_REFUSE_NONE;          /* the gate refuses it, as before */
+        }
+        const SdDefName_Cand c0 = SdDefName_Fold(
+                SDDEFNAME_CAND_FREE, sd_DefNameChecks.rotationPart(base, sd_DefNameChecks.ctx));
         if (c0 == SDDEFNAME_CAND_TAKEN) {
             return SD_REFUSE_NONE;          /* the gate refuses it, as before */
         }
@@ -3179,7 +3208,7 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
     _Static_assert(sizeof(gSDCardData.baseFilename) == sizeof(gpSDCardSettings->file),
                    "#1366: the walk's candidate buffer must match the name it "
                    "is committed to");
-    SdPartScan_ProbeCtx probe = { &sd_DefNameChecks, mask, 0u };
+    SdPartScan_ProbeCtx probe = { &sd_DefNameChecks, masks.part | masks.base, 0u };
     unsigned tried = 0u;
     const SdDefName_Walk walk = SdDefName_WalkSequence(
             base, SD_CARD_MANAGER_DEFAULT_NAME_MAX, SdPartScan_Probe, &probe,
