@@ -3092,6 +3092,8 @@ static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *m
     masks->part = 0u;
     masks->base = 0u;
     *foreign = false;
+    SdPartScan_Home home;           /* (i)'s carry: see SdPartScan_Home */
+    memset(&home, 0, sizeof(home));
     for (uint32_t b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
         if (!sd_BuildBucketPath(dirPath, SD_DEFNAME_SCRATCH_HALF,
                                 gpSDCardSettings->directory, b)) {
@@ -3099,6 +3101,9 @@ static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *m
         }
         SdPartScan_Dir d;
         SdPartScan_DirBegin(&d, *masks, (b != 0u));
+        if (b != 0u) {
+            SdPartScan_DirSetHome(&d, &home);
+        }
         const SdDefName_Stat s = sd_PartScanDir(dirPath, q, &d);
         if (s == SDDEFNAME_STAT_FAULT) {
             return s;
@@ -3119,6 +3124,9 @@ static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *m
             LOG_E("[SD] #1367 ',1' foreign part in '%.50s'", dirPath);
             *foreign = true;
             break;              /* the answer is known */
+        }
+        if (b == 0u) {
+            SdPartScan_HomeFrom(&home, &d);
         }
     }
     return SDDEFNAME_STAT_PRESENT;
@@ -3354,8 +3362,8 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
         /* #1367: THE ",1" FOREIGN-PART TEST, AT THE TRUNCATING OPEN ITSELF.
          * The grant covers the named file and the session's own parts; it
          * cannot cover another capture's file that happens to sit at a name
-         * this session writes. SdPartGuard_Check asks the two questions that
-         * decide that (Util/SdPartScan.h, cases (i) and (ii)). Asked for every
+         * this session writes. SdPartGuard_Check asks the three questions that
+         * decide that (Util/SdPartScan.h, cases (i), (iii) and (ii)). Asked for every
          * existing target EXCEPT "<configured dir>/<file>", whose "<T>.mfst"
          * is this session's own manifest: that covers rotation parts in the
          * configured directory and in buckets, AND a first file that #689

@@ -192,6 +192,37 @@ mutant probe_asks_the_full_check \
                           c->checks->rotationPart(candidate, c->checks->ctx));' \
 '    return SdDefName_CheckCandidate(candidate, c->checks);'
 
+# --- (i) across directories and (iii): the bucket-placed first file ----------
+mutant dir_home_hit_ignored \
+'    if (d->homeHit) {
+        return SDPARTSCAN_DIR_FOREIGN;
+    }' \
+'    if (0) {
+        return SDPARTSCAN_DIR_FOREIGN;
+    }'
+mutant feed_home_never_matches \
+'                if (d->home->idx[i] == part) {' \
+'                if (0) {'
+mutant home_from_carries_nothing \
+'        h->idx[h->n++] = d->pending[i];' \
+'        (void)0;'
+mutant guard_iii_present_ignored \
+'                     (int)dirLen, configuredDir, leaf);
+        if (w < 0 || (size_t)w >= scratchLen) {
+            return SDPARTGUARD_FAULT;
+        }
+        s = stat(scratch, ctx);
+        if (s == SDDEFNAME_STAT_PRESENT) {' \
+'                     (int)dirLen, configuredDir, leaf);
+        if (w < 0 || (size_t)w >= scratchLen) {
+            return SDPARTGUARD_FAULT;
+        }
+        s = stat(scratch, ctx);
+        if (0) {'
+mutant guard_iii_own_name_not_skipped \
+'    if (!(leafLen == strlen(file) && SdPartScan_EqFold(leaf, file, leafLen))) {' \
+'    if (1) {'
+
 # --- the mode ------------------------------------------------------------------
 mutant mode_grant_walks \
 '    if (overwriteGranted) {

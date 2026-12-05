@@ -233,6 +233,18 @@ typedef struct {
     bool granted;             /* ",1": look for foreign parts too */
 } SdPartScan_Query;
 
+/* (i) across directories: the part indices N whose "<stem>-<N><ext>.mfst"
+ * is in the CONFIGURED directory. A session's manifest always lives there
+ * ("<configured dir>/<file>.mfst"), but #689 can place its FIRST file in a
+ * bucket when the configured directory is full -- so a session named after
+ * part N may have its data file "<stem>-<N><ext>" in any bucket. The
+ * configured directory is scanned first; its pending list is carried into
+ * every bucket, and a part data file there with a carried N is foreign. */
+typedef struct {
+    uint32_t idx[SDPARTSCAN_PENDING_MAX];
+    unsigned n;
+} SdPartScan_Home;
+
 typedef struct {
     SdPartScan_Masks masks;   /* carried across directories */
     bool inBucket;            /* this directory is not the configured one */
@@ -241,6 +253,8 @@ typedef struct {
     bool pendingOverflow;
     bool sawBaseManifest;     /* (ii): "<stem><ext>.mfst" here, in a bucket */
     bool sawBasePart;         /* (ii): a "<stem>-<N><ext>" here */
+    const SdPartScan_Home *home;  /* (i) carried from the configured dir */
+    bool homeHit;             /* (i): a carried part's data file is here */
 } SdPartScan_Dir;
 
 static inline void SdPartScan_DirBegin(SdPartScan_Dir *d, SdPartScan_Masks masks,
@@ -248,6 +262,20 @@ static inline void SdPartScan_DirBegin(SdPartScan_Dir *d, SdPartScan_Masks masks
     memset(d, 0, sizeof(*d));
     d->masks = masks;
     d->inBucket = inBucket;
+}
+
+/* After the configured directory's read: what (i) carries into the buckets.
+ * Its overflow is not carried -- SdPartScan_DirFinish already refused it. */
+static inline void SdPartScan_HomeFrom(SdPartScan_Home *h, const SdPartScan_Dir *d) {
+    memset(h, 0, sizeof(*h));
+    for (unsigned i = 0u; i < d->nPending && i < SDPARTSCAN_PENDING_MAX; i++) {
+        h->idx[h->n++] = d->pending[i];
+    }
+}
+
+/* Before a BUCKET's read (after SdPartScan_DirBegin). */
+static inline void SdPartScan_DirSetHome(SdPartScan_Dir *d, const SdPartScan_Home *h) {
+    d->home = h;
 }
 
 static inline void SdPartScan_DirFeed(SdPartScan_Dir *d, const SdPartScan_Query *q,
@@ -284,6 +312,15 @@ static inline void SdPartScan_DirFeed(SdPartScan_Dir *d, const SdPartScan_Query 
         d->sawBaseManifest = true;
     } else if (kind == SDPARTSCAN_PART_DATA) {
         d->sawBasePart = true;
+        /* home is set only on buckets (SdPartScan_DirSetHome); an inBucket
+         * test here was an equivalent mutant, so it is not kept. */
+        if (d->home != NULL) {
+            for (unsigned i = 0u; i < d->home->n; i++) {
+                if (d->home->idx[i] == part) {
+                    d->homeHit = true;
+                }
+            }
+        }
     }
 }
 
@@ -295,7 +332,11 @@ typedef SdDefName_Stat (*SdPartScan_StatFn)(const char *path, void *ctx);
  *   (ii) "<stem><ext>.mfst" in a BUCKET is a session configured there with our
  *        name, and its parts sit beside it;
  *   (i)  "<stem>-<N><ext>.mfst" is a session named after part N, foreign when
- *        its data file is beside it. */
+ *        its data file is beside it -- or, for a manifest in the configured
+ *        directory, in any bucket (SdPartScan_Home: #689 may have placed
+ *        that session's first file there). That can also refuse this
+ *        session's own old part N in a bucket when the other session's data
+ *        file is gone: loud, and nothing is lost. */
 typedef enum {
     SDPARTSCAN_DIR_CLEAR = 0,
     SDPARTSCAN_DIR_FOREIGN,
@@ -312,6 +353,9 @@ static inline SdPartScan_DirVerdict SdPartScan_DirFinish(const SdPartScan_Dir *d
         return SDPARTSCAN_DIR_CLEAR;
     }
     if (d->sawBaseManifest && d->sawBasePart) {
+        return SDPARTSCAN_DIR_FOREIGN;
+    }
+    if (d->homeHit) {
         return SDPARTSCAN_DIR_FOREIGN;
     }
     if (stat == NULL || scratch == NULL || scratchLen == 0u) {
@@ -416,6 +460,29 @@ static inline SdPartGuard SdPartGuard_Check(const char *target,
     const size_t tDirLen = (size_t)(slash - target);
     if (tDirLen == dirLen && SdPartScan_EqFold(target, configuredDir, dirLen)) {
         return SDPARTGUARD_ALLOW;
+    }
+    /* (iii) also only outside the configured directory: a session named after
+     * the target's LEAF keeps its manifest in the configured directory even
+     * when #689 placed its first file in this bucket -- manifests always live
+     * at "<configured dir>/<file>.mfst". Inside the configured directory this
+     * is the same path as (i). Skipped when the leaf IS the configured name:
+     * that is this session's own first file placed in a bucket, and
+     * "<configured dir>/<file>.mfst" is this session's own manifest. */
+    const char *leaf = slash + 1;
+    const size_t leafLen = strlen(leaf);
+    if (!(leafLen == strlen(file) && SdPartScan_EqFold(leaf, file, leafLen))) {
+        w = snprintf(scratch, scratchLen, "%.*s/%s" SDPARTSCAN_MFST_EXT,
+                     (int)dirLen, configuredDir, leaf);
+        if (w < 0 || (size_t)w >= scratchLen) {
+            return SDPARTGUARD_FAULT;
+        }
+        s = stat(scratch, ctx);
+        if (s == SDDEFNAME_STAT_PRESENT) {
+            return SDPARTGUARD_FOREIGN;
+        }
+        if (s != SDDEFNAME_STAT_ABSENT) {
+            return SDPARTGUARD_FAULT;
+        }
     }
     w = snprintf(scratch, scratchLen, "%.*s/%s" SDPARTSCAN_MFST_EXT,
                  (int)tDirLen, target, file);

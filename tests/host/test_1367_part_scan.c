@@ -523,6 +523,97 @@ TEST(scan_masks_and_probe_agree_with_the_full_check_on_every_candidate) {
     ASSERT_TRUE(free_ > 1000u);
 }
 
+/* ---- (i) across directories: a session named after part N whose FIRST file
+ * #689 placed in a bucket (audit r2, blind leg). Its manifest is
+ * "<configured dir>/exp-N.csv.mfst"; its data file is in the bucket. ------- */
+
+static SdPartScan_DirVerdict scan_card(const SdPartScan_Query *q,
+                                       const char *const *home, unsigned nHome,
+                                       const char *const *bucket, unsigned nBucket,
+                                       bool carry, Fs *f) {
+    char scratch[128];
+    const SdPartScan_Masks none = { 0u, 0u };
+    SdPartScan_Dir d0;
+    SdPartScan_DirBegin(&d0, none, false);
+    for (unsigned i = 0; i < nHome; i++) { SdPartScan_DirFeed(&d0, q, home[i], false); }
+    const SdPartScan_DirVerdict v0 = SdPartScan_DirFinish(&d0, q, "DAQiFi", fs_stat, f,
+                                                          scratch, sizeof scratch);
+    if (v0 != SDPARTSCAN_DIR_CLEAR) { return v0; }
+    SdPartScan_Home h;
+    SdPartScan_HomeFrom(&h, &d0);
+    SdPartScan_Dir d1;
+    SdPartScan_DirBegin(&d1, d0.masks, true);
+    if (carry) { SdPartScan_DirSetHome(&d1, &h); }
+    for (unsigned i = 0; i < nBucket; i++) { SdPartScan_DirFeed(&d1, q, bucket[i], false); }
+    return SdPartScan_DirFinish(&d1, q, "DAQiFi/P001", fs_stat, f, scratch, sizeof scratch);
+}
+
+TEST(scan_grant_i_first_file_of_a_part_named_session_in_a_bucket_is_foreign) {
+    const char *home[] = { "exp-2.csv.mfst", "other.csv" };
+    const char *bucket[] = { "exp-2.csv" };
+    Fs f = { .n = 0 };   /* DAQiFi/exp-2.csv is absent: the data is in P001 */
+    ASSERT_EQ(scan_card(&kGrant, home, 2, bucket, 1, true, &f), SDPARTSCAN_DIR_FOREIGN);
+    ASSERT_TRUE(was_asked(&f, "DAQiFi/exp-2.csv"));   /* same-dir (i) still asked */
+}
+
+TEST(scan_grant_i_carry_matches_only_the_carried_part_and_only_under_a_grant) {
+    const char *home[] = { "exp-2.csv.mfst" };
+    const char *other[] = { "exp-3.csv", "exp_001-2.csv", "exp-2.bin" };
+    Fs f = { .n = 0 };
+    ASSERT_EQ(scan_card(&kGrant, home, 1, other, 3, true, &f), SDPARTSCAN_DIR_CLEAR);
+    const char *bucket[] = { "EXP-2.CSV" };            /* FAT folds case */
+    Fs g = { .n = 0 };
+    ASSERT_EQ(scan_card(&kGrant, home, 1, bucket, 1, true, &g), SDPARTSCAN_DIR_FOREIGN);
+    Fs h = { .n = 0 };
+    ASSERT_EQ(scan_card(&kNoGrant, home, 1, bucket, 1, true, &h), SDPARTSCAN_DIR_CLEAR);
+    /* the carry is what finds it: without it the bucket alone is clear */
+    Fs k = { .n = 0 };
+    ASSERT_EQ(scan_card(&kGrant, home, 1, bucket, 1, false, &k), SDPARTSCAN_DIR_CLEAR);
+}
+
+TEST(scan_home_carries_the_configured_dirs_part_manifests_only) {
+    SdPartScan_Dir d;
+    const SdPartScan_Masks none = { 0u, 0u };
+    SdPartScan_DirBegin(&d, none, false);
+    SdPartScan_DirFeed(&d, &kGrant, "exp-4.csv.mfst", false);
+    SdPartScan_DirFeed(&d, &kGrant, "exp-9.csv.mfst", false);
+    SdPartScan_DirFeed(&d, &kGrant, "exp_002-5.csv.mfst", false);   /* a successor's */
+    SdPartScan_Home h;
+    SdPartScan_HomeFrom(&h, &d);
+    ASSERT_EQ(h.n, 2u);
+    ASSERT_EQ(h.idx[0], 4u);
+    ASSERT_EQ(h.idx[1], 9u);
+}
+
+TEST(row_L3_iii_first_file_of_a_part_named_session_in_a_bucket_is_foreign) {
+    /* a session named exp-1.csv in DAQiFi: manifest DAQiFi/exp-1.csv.mfst,
+     * first file placed in P001. Our ",1" rotation reaches DAQiFi/P001/exp-1.csv. */
+    Fs f = { .exists = { "DAQiFi/exp-1.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard(&f, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_FOREIGN);
+    ASSERT_TRUE(was_asked(&f, "DAQiFi/P001/exp-1.csv.mfst"));   /* (i) first */
+    ASSERT_TRUE(was_asked(&f, "DAQiFi/exp-1.csv.mfst"));        /* then (iii) */
+    Fs g = { .exists = { "daqifi/EXP-1.CSV.MFST" }, .n = 1 };   /* FAT folds case */
+    ASSERT_EQ(guard(&g, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_FOREIGN);
+    Fs k = { .faultPath = "DAQiFi/exp-1.csv.mfst" };
+    ASSERT_EQ(guard(&k, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_FAULT);
+}
+
+TEST(row_L3_iii_own_first_file_in_a_bucket_is_not_its_own_foreign) {
+    /* our ",1" re-run: our first file was placed in P001 and our manifest is
+     * DAQiFi/exp.csv.mfst -- (iii) must not read our own manifest as foreign */
+    Fs f = { .exists = { "DAQiFi/exp.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard(&f, "DAQiFi/P001/exp.csv"), SDPARTGUARD_ALLOW);
+    ASSERT_TRUE(!was_asked(&f, "DAQiFi/exp.csv.mfst"));        /* own manifest never read */
+    Fs g = { .exists = { "DAQiFi/exp.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard(&g, "DAQiFi/P001/EXP.CSV"), SDPARTGUARD_ALLOW);
+}
+
+TEST(row_L1_iii_is_not_asked_in_the_configured_dir) {
+    Fs f = { .n = 0 };
+    ASSERT_EQ(guard(&f, "DAQiFi/exp-3.csv"), SDPARTGUARD_ALLOW);
+    ASSERT_EQ(f.nAsked, 1u);                  /* (i) only: (iii) would repeat it */
+}
+
 TEST(mode_a_grant_never_walks_and_a_user_name_may_advance) {
     /* onDefault, firstOpen, granted, bench, resuming, rotating */
     ASSERT_EQ(SdName_ModeFor(false, true, true, false, false, false), SDNAME_MODE_GRANT_CHECK);
@@ -559,6 +650,12 @@ int main(void) {
     RUN(row_manifest_less_foreign_file_is_truncated_as_on_main);
     RUN(row_stat_fault_is_unreadable_never_allow);
     RUN(guard_refuses_what_it_cannot_form);
+    RUN(scan_grant_i_first_file_of_a_part_named_session_in_a_bucket_is_foreign);
+    RUN(scan_grant_i_carry_matches_only_the_carried_part_and_only_under_a_grant);
+    RUN(scan_home_carries_the_configured_dirs_part_manifests_only);
+    RUN(row_L3_iii_first_file_of_a_part_named_session_in_a_bucket_is_foreign);
+    RUN(row_L3_iii_own_first_file_in_a_bucket_is_not_its_own_foreign);
+    RUN(row_L1_iii_is_not_asked_in_the_configured_dir);
     RUN(mode_a_grant_never_walks_and_a_user_name_may_advance);
     return TEST_SUMMARY();
 }
