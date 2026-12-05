@@ -3027,10 +3027,10 @@ static SdDefName_Stat sd_PartGuardStat(const char *path, void *ctx) {
     return sd_DefaultNameStat(path);
 }
 
-/* Scan one directory. ABSENT: it does not exist. PRESENT: read to the end
- * (and *foreign set if the ",1" check found a foreign part). FAULT: could not
- * be read to the end, or the check after it could not answer. The decisions
- * are SdPartScan_DirFeed / SdPartScan_DirFinish's; this is only the I/O.
+/* Read one directory's names into `d` (SdPartScan_DirBegin already run).
+ * ABSENT: it does not exist. PRESENT: read to the end. FAULT: could not be
+ * read to the end. The decisions are SdPartScan_DirFeed's; this is only the
+ * I/O. The ",1" check after the read (SdPartScan_DirFinish) is the caller's.
  *
  * Both of an entry's names are fed: `fname` (the long name) and, when it
  * differs, `altname` (the 8.3 name), because the stats the scan replaces
@@ -3039,10 +3039,11 @@ static SdDefName_Stat sd_PartGuardStat(const char *path, void *ctx) {
  * noinline: SYS_FS_FSTAT carries a 256-byte name, and inlined into
  * sd_ChooseSessionName it sat in that frame for the whole walk, stacked on
  * the walk's own stat chain (-fstack-usage: 800 B frame). Out of line it is
- * live only while a directory is read. */
+ * live only while a directory is read -- which is also why DirFinish, whose
+ * stat reaches sd_DefaultNameStat's own 320 B frame, runs in the caller after
+ * this returns rather than under this frame. */
 static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
-        const char *dirPath, bool inBucket, const SdPartScan_Query *q,
-        SdPartScan_Masks *masks, bool *foreign) {
+        const char *dirPath, const SdPartScan_Query *q, SdPartScan_Dir *d) {
     SYS_FS_HANDLE dh = SYS_FS_DirOpen(dirPath);
     if (dh == SYS_FS_HANDLE_INVALID) {
         const SYS_FS_ERROR e = SYS_FS_Error();
@@ -3052,8 +3053,6 @@ static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
         LOG_E("[SD] #1367 scan open '%.50s' e=%d", dirPath, (int)e);
         return SDDEFNAME_STAT_FAULT;
     }
-    SdPartScan_Dir d;
-    SdPartScan_DirBegin(&d, *masks, inBucket);
     bool readOk = true;
     SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
@@ -3073,32 +3072,16 @@ static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
             break;                                  /* end of directory */
         }
         const bool isDir = (st.fattrib & SYS_FS_ATTR_DIR) != 0;
-        SdPartScan_DirFeed(&d, q, st.fname, isDir);
+        SdPartScan_DirFeed(d, q, st.fname, isDir);
         st.altname[sizeof(st.altname) - 1u] = '\0';
         const size_t altLen = strlen(st.altname);
         if (altLen != 0u && (altLen != strlen(st.fname)
                              || !SdPartScan_EqFold(st.altname, st.fname, altLen))) {
-            SdPartScan_DirFeed(&d, q, st.altname, isDir);
+            SdPartScan_DirFeed(d, q, st.altname, isDir);
         }
     }
     (void)SYS_FS_DirClose(dh);
-    if (!readOk) {
-        return SDDEFNAME_STAT_FAULT;
-    }
-    *masks = d.masks;
-    /* No stat runs under an open directory handle: DirFinish is after close. */
-    const SdPartScan_DirVerdict v = SdPartScan_DirFinish(
-            &d, q, dirPath, sd_PartGuardStat, NULL,
-            gSDCardData.filePath + SD_DEFNAME_SCRATCH_HALF, SD_DEFNAME_SCRATCH_HALF);
-    if (v == SDPARTSCAN_DIR_FAULT) {
-        LOG_E("[SD] #1367 ',1' check in '%.50s' unverifiable", dirPath);
-        return SDDEFNAME_STAT_FAULT;
-    }
-    if (v == SDPARTSCAN_DIR_FOREIGN) {
-        LOG_E("[SD] #1367 ',1' foreign part in '%.50s'", dirPath);
-        *foreign = true;
-    }
-    return SDDEFNAME_STAT_PRESENT;
+    return readOk ? SDDEFNAME_STAT_PRESENT : SDDEFNAME_STAT_FAULT;
 }
 
 /* The configured directory, then buckets 1.. up to the first absent one.
@@ -3114,13 +3097,28 @@ static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *m
                                 gpSDCardSettings->directory, b)) {
             return SDDEFNAME_STAT_FAULT;
         }
-        const SdDefName_Stat s = sd_PartScanDir(dirPath, (b != 0u), q, masks,
-                                                foreign);
+        SdPartScan_Dir d;
+        SdPartScan_DirBegin(&d, *masks, (b != 0u));
+        const SdDefName_Stat s = sd_PartScanDir(dirPath, q, &d);
         if (s == SDDEFNAME_STAT_FAULT) {
             return s;
         }
-        if (s == SDDEFNAME_STAT_ABSENT || *foreign) {
-            break;              /* no later bucket, or the answer is known */
+        if (s == SDDEFNAME_STAT_ABSENT) {
+            break;              /* no later bucket */
+        }
+        *masks = d.masks;
+        /* No stat runs under an open directory handle: the read closed it. */
+        const SdPartScan_DirVerdict v = SdPartScan_DirFinish(
+                &d, q, dirPath, sd_PartGuardStat, NULL,
+                gSDCardData.filePath + SD_DEFNAME_SCRATCH_HALF, SD_DEFNAME_SCRATCH_HALF);
+        if (v == SDPARTSCAN_DIR_FAULT) {
+            LOG_E("[SD] #1367 ',1' check in '%.50s' unverifiable", dirPath);
+            return SDDEFNAME_STAT_FAULT;
+        }
+        if (v == SDPARTSCAN_DIR_FOREIGN) {
+            LOG_E("[SD] #1367 ',1' foreign part in '%.50s'", dirPath);
+            *foreign = true;
+            break;              /* the answer is known */
         }
     }
     return SDDEFNAME_STAT_PRESENT;
