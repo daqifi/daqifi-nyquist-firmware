@@ -1,0 +1,399 @@
+/*
+ * #1367 (operator direction, 2026-12-05): "always add a _2 if we ever come
+ * across a duplicate name, like Windows does" -- the subset that is safe while
+ * no shipped client reads SYSTem:STORage:SD:FILE?.
+ *
+ * Two pure pieces, header-only so tests/host drives them against a fake card:
+ *
+ *  1. SdPartScan_Classify: what one directory entry is, relative to a session
+ *     base "<stem><ext>" and its _NNN successors (Util/SdDefaultName.h):
+ *        <stem>[_NNN]-<N><ext>         a rotation-part data file
+ *        <stem>[_NNN]-<N><ext>.mfst    a rotation-part NAME that is itself a
+ *                                      session's manifest (a separate capture)
+ *        <stem>[_NNN]<ext>.mfst        a manifest with the candidate's own name
+ *     The START-time scan folds these into a 64-bit taken-mask (one bit per
+ *     candidate) in ONE name-only pass: no manifest body is read.
+ *
+ *  2. SdPartGuard_Check: the ",1" foreign-part test at the truncating open.
+ *     A part is FOREIGN when it is the first file of another session. Every
+ *     session writes exactly one manifest, at "<its dir>/<its name>.mfst", and
+ *     rotation parts never get one of their own, so:
+ *       (i)  "<T>.mfst" exists                       -> T is a session's first
+ *                                                        file;
+ *       (ii) T is not in the configured directory, and
+ *            "<dirname(T)>/<configured name>.mfst"
+ *            exists                                  -> T is part N of another
+ *                                                        session with OUR name,
+ *                                                        configured in T's
+ *                                                        bucket directory.
+ *     These are the only two shapes in which a manifest other than our own can
+ *     record T, given the ",1" narrowings (no '/' in the name, no bucket
+ *     component in the configured directory -- SCPIStorageSD.c). The
+ *     derivation is in docs/SD_SUBSYSTEM.md, "#1367 cross-layout table".
+ *     Both are existence tests, so (ii) can over-refuse our own old part that
+ *     shares a bucket with such a session: loud and safe.
+ *
+ * Matching follows the writers it must agree with: the extension is the last
+ * '.' of the leaf (sd_leafExtension, which generateFilename uses), case is
+ * folded (FAT), and a part index is whatever SdManifest_ParsePartIndexDigits
+ * accepts -- the same parser the open gate's rotation-part check uses.
+ */
+#ifndef UTIL_SD_PART_SCAN_H
+#define UTIL_SD_PART_SCAN_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "SdManifest.h"
+#include "SdDefaultName.h"
+
+#define SDPARTSCAN_MFST_EXT ".mfst"
+
+/* The mask has one bit per candidate, so the candidate bound must fit it. */
+#define SDPARTSCAN_MASK_BITS 64u
+
+typedef enum {
+    SDPARTSCAN_NONE = 0,         /* not a name this session family can collide with */
+    SDPARTSCAN_PART_DATA,        /* <stem>[_NNN]-<N><ext> */
+    SDPARTSCAN_PART_MANIFEST,    /* <stem>[_NNN]-<N><ext>.mfst */
+    SDPARTSCAN_BASE_MANIFEST     /* <stem>[_NNN]<ext>.mfst */
+} SdPartScan_Kind;
+
+/* What a session's open does about its name (sd_ChooseSessionName):
+ *   NONE         not the session's first open (a rotation part or an error
+ *                recovery keeps the session's name), or SD:BENCHmark's scratch
+ *                name, which has its own walk (#958);
+ *   GRANT_CHECK  a ",1" grant: the name never moves (overwrite means
+ *                overwrite), but a foreign part name refuses START;
+ *   DEFAULT_WALK on the boot default name: #1366's walk, part names included;
+ *   USER_ADVANCE a chosen name: advance only past a part-name collision. */
+typedef enum {
+    SDNAME_MODE_NONE = 0,
+    SDNAME_MODE_GRANT_CHECK,
+    SDNAME_MODE_DEFAULT_WALK,
+    SDNAME_MODE_USER_ADVANCE
+} SdName_Mode;
+
+static inline SdName_Mode SdName_ModeFor(bool onDefaultName, bool sessionFirstOpen,
+                                         bool overwriteGranted, bool benchScratch,
+                                         bool resumingAfterError, bool rotating) {
+    if (!sessionFirstOpen || benchScratch || resumingAfterError || rotating) {
+        return SDNAME_MODE_NONE;
+    }
+    if (overwriteGranted) {
+        return SDNAME_MODE_GRANT_CHECK;
+    }
+    return onDefaultName ? SDNAME_MODE_DEFAULT_WALK : SDNAME_MODE_USER_ADVANCE;
+}
+
+/* Case-folded "does s[0..n) equal t[0..n)". */
+static inline bool SdPartScan_EqFold(const char *s, const char *t, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (SdManifest_FoldChar(s[i]) != SdManifest_FoldChar(t[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Does [p, end) end with the folded suffix `suf`? On true, *cut is where the
+ * suffix starts. */
+static inline bool SdPartScan_EndsWithFold(const char *p, const char *end,
+                                           const char *suf, const char **cut) {
+    const size_t n = strlen(suf);
+    if ((size_t)(end - p) < n) {
+        return false;
+    }
+    if (!SdPartScan_EqFold(end - n, suf, n)) {
+        return false;
+    }
+    *cut = end - n;
+    return true;
+}
+
+/* Classify one directory entry `entry` (a leaf name, no '/') against the base
+ * whose stem is stem[0..stemLen) and whose extension is `ext` ("" when the
+ * base has none). `maxCand` bounds the candidate index, as the walk does.
+ * *candOut receives the candidate index (0 = the base itself) on any kind but
+ * NONE; *partOut (optional) the part index N for the two PART kinds. An
+ * index past maxCand, or a "_NNN" the candidate builder would not emit, is
+ * NONE: no candidate the walk tries can collide with it. */
+static inline SdPartScan_Kind SdPartScan_Classify(const char *entry,
+                                                  const char *stem, size_t stemLen,
+                                                  const char *ext, unsigned maxCand,
+                                                  unsigned *candOut,
+                                                  uint32_t *partOut) {
+    if (entry == NULL || stem == NULL || ext == NULL || candOut == NULL) {
+        return SDPARTSCAN_NONE;
+    }
+    const size_t len = strlen(entry);
+    if (len < stemLen || !SdPartScan_EqFold(entry, stem, stemLen)) {
+        return SDPARTSCAN_NONE;
+    }
+    const char *p = entry + stemLen;
+    const char *end = entry + len;
+    unsigned cand = 0u;
+    /* "_NNN": exactly the three digits SdDefName_Candidate's "%03u" emits for
+     * an index in 1..999, never 000. */
+    if (p < end && *p == '_') {
+        if ((end - p) < 4 || p[1] < '0' || p[1] > '9' || p[2] < '0' || p[2] > '9'
+                || p[3] < '0' || p[3] > '9') {
+            return SDPARTSCAN_NONE;
+        }
+        cand = (unsigned)((p[1] - '0') * 100 + (p[2] - '0') * 10 + (p[3] - '0'));
+        if (cand == 0u) {
+            return SDPARTSCAN_NONE;
+        }
+        p += 4;
+    }
+    if (cand >= maxCand) {
+        return SDPARTSCAN_NONE;
+    }
+    const char *cut = NULL;
+    const bool isMfst = SdPartScan_EndsWithFold(p, end, SDPARTSCAN_MFST_EXT, &cut);
+    const char *body = isMfst ? cut : end;     /* the name without ".mfst" */
+    SdPartScan_Kind kind = SDPARTSCAN_NONE;
+    if (p < body && *p == '-') {
+        /* "-<N><ext>": the digits run up to where the extension starts. */
+        const char *extAt = NULL;
+        if (!SdPartScan_EndsWithFold(p + 1, body, ext, &extAt)) {
+            return SDPARTSCAN_NONE;
+        }
+        const uint32_t part = SdManifest_ParsePartIndexDigits(p + 1, extAt);
+        if (part == SDMANIFEST_PART_NONE) {
+            return SDPARTSCAN_NONE;
+        }
+        if (partOut != NULL) {
+            *partOut = part;
+        }
+        kind = isMfst ? SDPARTSCAN_PART_MANIFEST : SDPARTSCAN_PART_DATA;
+    } else if (isMfst && (size_t)(body - p) == strlen(ext)
+               && SdPartScan_EqFold(p, ext, (size_t)(body - p))) {
+        kind = SDPARTSCAN_BASE_MANIFEST;
+    }
+    if (kind != SDPARTSCAN_NONE) {
+        *candOut = cand;
+    }
+    return kind;
+}
+
+/* Fold one classified entry into the taken-mask: a candidate is taken when any
+ * rotation-part name of it -- data or a manifest at that name -- exists. A
+ * BASE_MANIFEST is not folded: the walk's own manifest check asks that, for
+ * the configured directory, where it means something. */
+static inline uint64_t SdPartScan_Fold(uint64_t mask, SdPartScan_Kind kind,
+                                       unsigned cand) {
+    if ((kind == SDPARTSCAN_PART_DATA || kind == SDPARTSCAN_PART_MANIFEST)
+            && cand < SDPARTSCAN_MASK_BITS) {
+        mask |= ((uint64_t)1u << cand);
+    }
+    return mask;
+}
+
+/* ---- one directory of the START-time scan --------------------------------
+ *
+ * The firmware reads a directory's entries and feeds each one here; nothing
+ * in this block touches the filesystem except through `stat` in
+ * SdPartScan_DirFinish, which runs after the directory is closed. */
+
+/* ",1": part-name manifests of the base in one directory, whose data file is
+ * checked after the directory is closed. More separate captures named
+ * "<stem>-<N><ext>" in one directory than this is a FAULT, not a skip. */
+#define SDPARTSCAN_PENDING_MAX 8u
+
+typedef struct {
+    const char *stem;
+    size_t stemLen;
+    const char *ext;          /* "" when the base has no extension */
+    unsigned maxCand;
+    bool granted;             /* ",1": look for foreign parts too */
+} SdPartScan_Query;
+
+typedef struct {
+    uint64_t mask;            /* carried across directories */
+    bool inBucket;            /* this directory is not the configured one */
+    uint32_t pending[SDPARTSCAN_PENDING_MAX];
+    unsigned nPending;
+    bool pendingOverflow;
+    bool sawBaseManifest;     /* (ii): "<stem><ext>.mfst" here, in a bucket */
+    bool sawBasePart;         /* (ii): a "<stem>-<N><ext>" here */
+} SdPartScan_Dir;
+
+static inline void SdPartScan_DirBegin(SdPartScan_Dir *d, uint64_t mask,
+                                       bool inBucket) {
+    memset(d, 0, sizeof(*d));
+    d->mask = mask;
+    d->inBucket = inBucket;
+}
+
+static inline void SdPartScan_DirFeed(SdPartScan_Dir *d, const SdPartScan_Query *q,
+                                      const char *entry, bool isDirectory) {
+    if (isDirectory) {
+        return;                         /* buckets, ".", ".." */
+    }
+    unsigned cand = 0u;
+    uint32_t part = 0u;
+    const SdPartScan_Kind kind = SdPartScan_Classify(entry, q->stem, q->stemLen,
+                                                     q->ext, q->maxCand, &cand,
+                                                     &part);
+    d->mask = SdPartScan_Fold(d->mask, kind, cand);
+    /* The ",1" bookkeeping below is recorded whether or not a grant is held:
+     * SdPartScan_DirFinish is the one place that decides, and it ignores all
+     * of it without a grant. (A second grant test here was an equivalent
+     * mutant -- removing it changed nothing -- so it is not kept.) */
+    if (cand != 0u) {
+        return;
+    }
+    if (kind == SDPARTSCAN_PART_MANIFEST) {
+        if (d->nPending < SDPARTSCAN_PENDING_MAX) {
+            d->pending[d->nPending++] = part;
+        } else {
+            d->pendingOverflow = true;
+        }
+    } else if (kind == SDPARTSCAN_BASE_MANIFEST && d->inBucket) {
+        d->sawBaseManifest = true;
+    } else if (kind == SDPARTSCAN_PART_DATA) {
+        d->sawBasePart = true;
+    }
+}
+
+typedef SdDefName_Stat (*SdPartScan_StatFn)(const char *path, void *ctx);
+
+/* After the directory is read to the end: under ",1", is a part name of the
+ * base here another capture's file? FOREIGN, CLEAR, or FAULT (a stat could not
+ * answer, a path did not fit, or too many part-named captures to check).
+ *   (ii) "<stem><ext>.mfst" in a BUCKET is a session configured there with our
+ *        name, and its parts sit beside it;
+ *   (i)  "<stem>-<N><ext>.mfst" is a session named after part N, foreign when
+ *        its data file is beside it. */
+typedef enum {
+    SDPARTSCAN_DIR_CLEAR = 0,
+    SDPARTSCAN_DIR_FOREIGN,
+    SDPARTSCAN_DIR_FAULT
+} SdPartScan_DirVerdict;
+
+static inline SdPartScan_DirVerdict SdPartScan_DirFinish(const SdPartScan_Dir *d,
+                                                         const SdPartScan_Query *q,
+                                                         const char *dirPath,
+                                                         SdPartScan_StatFn stat,
+                                                         void *ctx, char *scratch,
+                                                         size_t scratchLen) {
+    if (!q->granted) {
+        return SDPARTSCAN_DIR_CLEAR;
+    }
+    if (d->sawBaseManifest && d->sawBasePart) {
+        return SDPARTSCAN_DIR_FOREIGN;
+    }
+    if (stat == NULL || scratch == NULL || scratchLen == 0u) {
+        return (d->nPending == 0u && !d->pendingOverflow) ? SDPARTSCAN_DIR_CLEAR
+                                                          : SDPARTSCAN_DIR_FAULT;
+    }
+    for (unsigned i = 0u; i < d->nPending; i++) {
+        const int w = snprintf(scratch, scratchLen, "%s/%.*s-%u%s", dirPath,
+                               (int)q->stemLen, q->stem, (unsigned)d->pending[i],
+                               q->ext);
+        if (w < 0 || (size_t)w >= scratchLen) {
+            return SDPARTSCAN_DIR_FAULT;
+        }
+        const SdDefName_Stat s = stat(scratch, ctx);
+        if (s == SDDEFNAME_STAT_PRESENT) {
+            return SDPARTSCAN_DIR_FOREIGN;
+        }
+        if (s != SDDEFNAME_STAT_ABSENT) {
+            return SDPARTSCAN_DIR_FAULT;
+        }
+    }
+    return d->pendingOverflow ? SDPARTSCAN_DIR_FAULT : SDPARTSCAN_DIR_CLEAR;
+}
+
+/* The walk's probe with the scan folded in: candidate k is TAKEN when bit k
+ * of `mask` is set, and otherwise answers as SdDefName_CheckCandidate does.
+ * SdDefName_WalkSequence probes candidates 0, 1, 2 ... in order, exactly once
+ * each, so `next` IS the candidate index -- tests/host pins that the walk and
+ * this counter agree. The mask is asked first: it is free, and TAKEN beats
+ * FAULT in SdDefName_Fold too. */
+typedef struct {
+    const SdDefName_Checks *checks;
+    uint64_t mask;
+    unsigned next;
+} SdPartScan_ProbeCtx;
+
+static inline SdDefName_Cand SdPartScan_Probe(const char *candidate, void *ctx) {
+    SdPartScan_ProbeCtx *c = (SdPartScan_ProbeCtx *)ctx;
+    if (c == NULL) {
+        return SDDEFNAME_CAND_FAULT;
+    }
+    const unsigned k = c->next++;
+    if (k < SDPARTSCAN_MASK_BITS && ((c->mask >> k) & 1u) != 0u) {
+        return SDDEFNAME_CAND_TAKEN;
+    }
+    return SdDefName_CheckCandidate(candidate, c->checks);
+}
+
+/* ---- the ",1" foreign-part test at the truncating open ------------------ */
+
+typedef enum {
+    SDPARTGUARD_ALLOW = 0,   /* neither test found a manifest owning the target */
+    SDPARTGUARD_FOREIGN,     /* the target is another session's file: refuse */
+    SDPARTGUARD_FAULT        /* a test could not answer: refuse as unreadable */
+} SdPartGuard;
+
+typedef SdDefName_Stat (*SdPartGuard_StatFn)(const char *path, void *ctx);
+
+/* Is the existing target `target` ("<dir>/<leaf>", as generateFilename builds
+ * it) safe to truncate under a ",1" grant? Asked only for a ROTATION PART that
+ * EXISTS -- a session's first file IS the named target, and its "<T>.mfst" is
+ * the session's own manifest. `configuredDir` is the canonical configured
+ * directory (dirLen bytes, no trailing '/'), `file` the configured name.
+ * `scratch` holds one path; a path that does not fit is a FAULT, never an
+ * absence. */
+static inline SdPartGuard SdPartGuard_Check(const char *target,
+                                            const char *configuredDir, size_t dirLen,
+                                            const char *file,
+                                            SdPartGuard_StatFn stat, void *ctx,
+                                            char *scratch, size_t scratchLen) {
+    if (target == NULL || configuredDir == NULL || file == NULL || stat == NULL
+            || scratch == NULL || scratchLen == 0u) {
+        return SDPARTGUARD_FAULT;
+    }
+    /* (i) "<T>.mfst": T is the first file of a session named after it. */
+    int w = snprintf(scratch, scratchLen, "%s" SDPARTSCAN_MFST_EXT, target);
+    if (w < 0 || (size_t)w >= scratchLen) {
+        return SDPARTGUARD_FAULT;
+    }
+    SdDefName_Stat s = stat(scratch, ctx);
+    if (s == SDDEFNAME_STAT_PRESENT) {
+        return SDPARTGUARD_FOREIGN;
+    }
+    if (s != SDDEFNAME_STAT_ABSENT) {
+        return SDPARTGUARD_FAULT;
+    }
+    /* (ii) only outside the configured directory: there, "<dir>/<file>.mfst"
+     * is OUR OWN manifest. */
+    const char *slash = strrchr(target, '/');
+    if (slash == NULL) {
+        return SDPARTGUARD_FAULT;      /* generateFilename always joins a dir */
+    }
+    const size_t tDirLen = (size_t)(slash - target);
+    if (tDirLen == dirLen && SdPartScan_EqFold(target, configuredDir, dirLen)) {
+        return SDPARTGUARD_ALLOW;
+    }
+    w = snprintf(scratch, scratchLen, "%.*s/%s" SDPARTSCAN_MFST_EXT,
+                 (int)tDirLen, target, file);
+    if (w < 0 || (size_t)w >= scratchLen) {
+        return SDPARTGUARD_FAULT;
+    }
+    s = stat(scratch, ctx);
+    if (s == SDDEFNAME_STAT_PRESENT) {
+        return SDPARTGUARD_FOREIGN;
+    }
+    if (s != SDDEFNAME_STAT_ABSENT) {
+        return SDPARTGUARD_FAULT;
+    }
+    return SDPARTGUARD_ALLOW;
+}
+
+#endif /* UTIL_SD_PART_SCAN_H */

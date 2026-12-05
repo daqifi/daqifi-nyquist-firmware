@@ -479,6 +479,13 @@ extern "C" {
          * (SD_CARD_MANAGER_DEFAULT_NAME_MAX in sd_card_manager.c) is taken.
          * Appended at the END; these values cross the SCPI boundary. */
         SD_REFUSE_DEFAULT_NAMES_EXHAUSTED,
+        /* #1367: under a ",1" grant, a rotation-part name of the configured
+         * name is another session's file -- the first file of a session named
+         * after it, or a part of a same-named session configured in that
+         * bucket -- so the grant cannot cover truncating it. Refused at START
+         * by the part-name scan, and at the truncating open by
+         * SdPartGuard_Check. Appended at the END. */
+        SD_REFUSE_FOREIGN_PART,
     } SdWriteRefuseReason;
 
     SdWriteRefuseReason sd_card_manager_WriteRefuseReason(void);

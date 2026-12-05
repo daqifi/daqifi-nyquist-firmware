@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# #1367: mutation proof for tests/host/test_1367_part_scan.c.
+#
+# Each mutant removes ONE refusal term (or one matching rule) from the REAL
+# firmware/src/Util/SdPartScan.h, compiles test_1367_part_scan.c against the
+# mutated copy, and requires the test to FAIL. A mutant whose pattern does not
+# match exactly once is a harness error, never a pass: an edit that silently
+# applies nowhere proves nothing.
+#
+# Usage: bash tests/host/mut1367_partscan.sh   (from anywhere; exit 0 = all killed)
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+util="$here/../../firmware/src/Util"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cc="${CC:-cc}"
+cflags="-std=c11 -Wall -Wextra -O0"
+pass=0; fail=0
+
+mutant() {   # name, python-literal old, python-literal new
+    local name="$1" old="$2" new="$3"
+    mkdir -p "$work/$name"
+    if ! python3 - "$util/SdPartScan.h" "$work/$name/SdPartScan.h" "$old" "$new" <<'PY'
+import sys
+src, dst, old, new = sys.argv[1:5]
+s = open(src).read()
+n = s.count(old)
+if n != 1:
+    print("pattern matched %d times" % n)
+    sys.exit(2)
+open(dst, "w").write(s.replace(old, new))
+PY
+    then
+        echo "HARNESS ERROR  $name: pattern did not match exactly once"
+        fail=$((fail+1)); return
+    fi
+    if ! $cc $cflags -I"$work/$name" -I"$util" -I"$here" -o "$work/$name/t" \
+            "$here/test_1367_part_scan.c" 2>"$work/$name/cc.log"; then
+        echo "HARNESS ERROR  $name: mutant does not compile"; sed -n 1,5p "$work/$name/cc.log"
+        fail=$((fail+1)); return
+    fi
+    if "$work/$name/t" >/dev/null 2>&1; then
+        echo "SURVIVED       $name"; fail=$((fail+1))
+    else
+        echo "killed         $name"; pass=$((pass+1))
+    fi
+}
+
+# --- SdPartGuard_Check: each refusal term on its own ---------------------------
+mutant guard_i_present_ignored \
+'    SdDefName_Stat s = stat(scratch, ctx);
+    if (s == SDDEFNAME_STAT_PRESENT) {
+        return SDPARTGUARD_FOREIGN;
+    }' \
+'    SdDefName_Stat s = stat(scratch, ctx);
+    if (0) {
+        return SDPARTGUARD_FOREIGN;
+    }'
+mutant guard_i_fault_ignored \
+'    if (s != SDDEFNAME_STAT_ABSENT) {
+        return SDPARTGUARD_FAULT;
+    }
+    /* (ii) only outside' \
+'    if (0) {
+        return SDPARTGUARD_FAULT;
+    }
+    /* (ii) only outside'
+mutant guard_ii_asked_in_configured_dir \
+'    if (tDirLen == dirLen && SdPartScan_EqFold(target, configuredDir, dirLen)) {' \
+'    if (0) {'
+mutant guard_configured_dir_case_sensitive \
+'    if (tDirLen == dirLen && SdPartScan_EqFold(target, configuredDir, dirLen)) {' \
+'    if (tDirLen == dirLen && memcmp(target, configuredDir, dirLen) == 0) {'
+mutant guard_ii_present_ignored \
+'    s = stat(scratch, ctx);
+    if (s == SDDEFNAME_STAT_PRESENT) {
+        return SDPARTGUARD_FOREIGN;
+    }' \
+'    s = stat(scratch, ctx);
+    if (0) {
+        return SDPARTGUARD_FOREIGN;
+    }'
+mutant guard_ii_fault_ignored \
+'    if (s != SDDEFNAME_STAT_ABSENT) {
+        return SDPARTGUARD_FAULT;
+    }
+    return SDPARTGUARD_ALLOW;
+}' \
+'    if (0) {
+        return SDPARTGUARD_FAULT;
+    }
+    return SDPARTGUARD_ALLOW;
+}'
+mutant guard_unformable_path_allows \
+'    if (slash == NULL) {
+        return SDPARTGUARD_FAULT;      /* generateFilename always joins a dir */' \
+'    if (slash == NULL) {
+        return SDPARTGUARD_ALLOW;      /* generateFilename always joins a dir */'
+
+# --- SdPartScan_DirFinish: each ",1" START term on its own ---------------------
+mutant dir_ii_dropped \
+'    if (d->sawBaseManifest && d->sawBasePart) {' \
+'    if (0) {'
+mutant dir_ii_bucket_condition_dropped \
+'    } else if (kind == SDPARTSCAN_BASE_MANIFEST && d->inBucket) {' \
+'    } else if (kind == SDPARTSCAN_BASE_MANIFEST) {'
+mutant dir_i_present_ignored \
+'        const SdDefName_Stat s = stat(scratch, ctx);
+        if (s == SDDEFNAME_STAT_PRESENT) {
+            return SDPARTSCAN_DIR_FOREIGN;
+        }' \
+'        const SdDefName_Stat s = stat(scratch, ctx);
+        if (0) {
+            return SDPARTSCAN_DIR_FOREIGN;
+        }'
+mutant dir_i_fault_ignored \
+'        if (s != SDDEFNAME_STAT_ABSENT) {
+            return SDPARTSCAN_DIR_FAULT;
+        }
+    }' \
+'        if (0) {
+            return SDPARTSCAN_DIR_FAULT;
+        }
+    }'
+mutant dir_overflow_is_clear \
+'    return d->pendingOverflow ? SDPARTSCAN_DIR_FAULT : SDPARTSCAN_DIR_CLEAR;' \
+'    return SDPARTSCAN_DIR_CLEAR;'
+mutant dir_finish_ignores_grant \
+'    if (!q->granted) {
+        return SDPARTSCAN_DIR_CLEAR;
+    }
+    if (d->sawBaseManifest' \
+'    if (0) {
+        return SDPARTSCAN_DIR_CLEAR;
+    }
+    if (d->sawBaseManifest'
+
+# --- the scan's matching rules and the mask -----------------------------------
+mutant classify_case_sensitive \
+'        if (SdManifest_FoldChar(s[i]) != SdManifest_FoldChar(t[i])) {' \
+'        if (s[i] != t[i]) {'
+mutant classify_accepts_padded_index \
+'        const uint32_t part = SdManifest_ParsePartIndexDigits(p + 1, extAt);' \
+'        const uint32_t part = (uint32_t)(extAt - (p + 1));'
+mutant classify_accepts_000 \
+'        if (cand == 0u) {
+            return SDPARTSCAN_NONE;
+        }' \
+'        if (0) {
+            return SDPARTSCAN_NONE;
+        }'
+mutant fold_ignores_part_manifests \
+'    if ((kind == SDPARTSCAN_PART_DATA || kind == SDPARTSCAN_PART_MANIFEST)' \
+'    if ((kind == SDPARTSCAN_PART_DATA)'
+mutant probe_ignores_mask \
+'    if (k < SDPARTSCAN_MASK_BITS && ((c->mask >> k) & 1u) != 0u) {' \
+'    if (0) {'
+
+# --- the mode ------------------------------------------------------------------
+mutant mode_grant_walks \
+'    if (overwriteGranted) {
+        return SDNAME_MODE_GRANT_CHECK;
+    }' \
+'    if (0) {
+        return SDNAME_MODE_GRANT_CHECK;
+    }'
+
+echo "---- $pass killed, $fail survived or harness errors"
+[ "$fail" -eq 0 ]
