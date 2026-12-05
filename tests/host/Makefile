@@ -781,6 +781,14 @@ SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 # BUILD on exactly the source changes this binary exists to catch by RUNNING
 # the code, turning a behavioural verdict back into a text-shape one (the #981
 # lesson, which cost two review rounds there).
+# #1366: the default-name walk. Compiles the REAL Util/SdDefaultName.h, the
+# header sd_card_manager.c's open path calls; only the four filesystem
+# questions are faked. Header-only, so no generated extract and no pin.
+DEFNAME1366_BIN := run_1366_tests
+
+$(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefaultName.h $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DEFNAME1366_BIN) test_1366_default_name.c
+
 CLAMP1231_BIN := run_1231_tests
 CLAMP1231_GEN := gen_1231_clamp_latch.h
 CLAMP1231_SRC := ../../firmware/src/state/data/AInSample.c
@@ -1985,7 +1993,12 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	@# Scoped to the refusal branch itself, because `mode = MODE_NONE` appears
 	@# at ten other sites in this file and a file-wide grep could not tell them
 	@# apart.
-	@awk '/if \(!sd_TargetSafeToOpenForWrite\(gSDCardData.filePath\)\)/{f=1} f{print} f&&/\} else \{/{exit}' \
+	@# #1366: the refusal branch is also entered when the default-name walk
+	@# refused (`if (defaultNameRefused || !sd_TargetSafe...`), so the start
+	@# anchor accepts the check as an `||` operand as well as the first one.
+	@# Only `||` is accepted: an extra `||` operand can only ADD refusals,
+	@# while an `&&` one could skip the check, and that form still fails here.
+	@awk '/(if \(|\|\| )!sd_TargetSafeToOpenForWrite\(gSDCardData.filePath\)\)/{f=1} f{print} f&&/\} else \{/{exit}' \
 	     $(SD_MANAGER_SRC) > /tmp/.g1124c.$$$$; \
 	 test -s /tmp/.g1124c.$$$$ \
 	  || { echo "ERROR: could not extract the #1124 refusal branch from"; \
@@ -3795,7 +3808,7 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# un-stripped length. Two defects cancelling; fixing one exposed the other.
 	@#
 	@# So: an ALLOWLIST BY COUNT over every raw read of the field. A new read
-	@# changes the number and forces the author to classify it here. The 24 in
+	@# changes the number and forces the author to classify it here. The 27 in
 	@# the current head, all read and classified once:
 	@#   4  the accessor's own argument                              canonical
 	@#   8  "%.*s/" join operands                                    canonical
@@ -3927,15 +3940,23 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# directly (for the offset of our own bucket component), and
 	@# sd_BuildBucketPath(), which applies the same accessor before it formats
 	@# (verified by reading it). No raw join is formed from it.
+	@# 24 -> 27 at #1366: the default-name walk's three filesystem questions
+	@# each read the configured directory once -- sd_DefNameManifest into
+	@# sd_ManifestPathFor() (whose "%.*s/" operand is
+	@# SdManifest_CanonicalDirLen()), sd_DefNameBucketDir and
+	@# sd_DefNameDataInBucket into sd_BuildBucketPath() (same accessor before it
+	@# formats). CLASSIFICATION: callee-canonicalised, the sd_EnterBucket class;
+	@# the data-file path is then joined by generateFilename()'s canonical
+	@# "%.*s/", so the join counters did not move. No raw join is formed.
 	@# CLASSIFICATION: the rest are the ordinary canonicalisation-DEPENDENT
 	@# join shape, already routed through SdManifest_CanonicalDirLen(). A NET
 	@# would let a future edit add one read and drop an unrelated one unseen,
 	@# which is the one thing a count ledger exists to notice.
 	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
 	    | grep -oE '(gpSDCardSettings|cfg)->(directory|opDirectory)' | wc -l`; \
-	 test "$$n" -eq 24 \
+	 test "$$n" -eq 27 \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) now has $$n raw reads of ->directory /"; \
-	       echo "       ->opDirectory, not the 24 classified in this recipe (#1124)."; \
+	       echo "       ->opDirectory, not the 27 classified in this recipe (#1124)."; \
 	       echo "       The canonicalisation invariant is about every USE, not just"; \
 	       echo "       every join: a read can reach a callee that neither joins nor"; \
 	       echo "       canonicalises, and no join-keyed check sees it. (Until r13 the"; \
@@ -4616,7 +4637,9 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# a stale record. The refusal works by leaving the handle INVALID so the
 	@# existing failed-open arm runs, so what is pinned is that the INVALID
 	@# assignment sits between the check and the open.
-	@awk '/if \(!sd_TargetSafeToOpenForWrite/{a=NR} \
+	@# #1366: as PIN 6, the check may be an `||` operand after the default-name
+	@# walk's refusal flag; an `&&` operand (which could skip it) does not match.
+	@awk '/(if \(|\|\| )!sd_TargetSafeToOpenForWrite/{a=NR} \
 	      /gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;/{if(a&&!b)b=NR} \
 	      /\(SYS_FS_FILE_OPEN_WRITE_PLUS\)\)/{if(a&&!c)c=NR} \
 	      END{print a" "b" "c}' $(SD_MANAGER_SRC) > /tmp/.sd1124_ref.$$$$; \
@@ -9107,7 +9130,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -9176,6 +9199,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(LOGONCE_BIN)
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
+	./$(DEFNAME1366_BIN)
 	./$(GROW1349_BIN)
 	./$(STANDBY1353_BIN)
 	./$(SDIDLE1279_BIN)
@@ -9789,7 +9813,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

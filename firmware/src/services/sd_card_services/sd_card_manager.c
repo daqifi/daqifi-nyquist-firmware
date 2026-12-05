@@ -12,6 +12,7 @@
 #include "services/UsbCdc/UsbCdc.h"
 #include "Util/CRC32.h"   /* #306 */
 #include "Util/SdManifest.h"   /* #924: manifest line + relative-name rendering */
+#include "Util/SdDefaultName.h"   /* #1366: next free default session name */
 #include "services/streaming.h"  // Streaming_GetSdFileHeader / Streaming_ReportSdDiscard
 #include <stddef.h>
 #include "ff.h"   /* #810: FILINFO, for the layout assert below */
@@ -487,6 +488,14 @@ _Static_assert(SD_SCAN_PATH_MAX > SD_SESSION_MANIFEST_PATH_MAX,
  * #689's bucketing is what keeps the directory small enough for that to be
  * cheap; the two mechanisms are deliberately sized off the same constant. */
 #define SD_CARD_MANAGER_UNIQUE_TARGET_MAX  SD_CARD_MANAGER_MAX_DIR_FILES
+
+/* #1366: how many default session names (default.bin, default_001.bin, ...)
+ * START may try before refusing with SD_REFUSE_DEFAULT_NAMES_EXHAUSTED. Same
+ * bound and same cost argument as #958's walk above: each candidate is a few
+ * SYS_FS_FileStat calls (its manifest, then its data file in each existing
+ * bucket), once per session start. A client that keeps more default sessions
+ * than this on one card is told to name its logs or delete old ones. */
+#define SD_CARD_MANAGER_DEFAULT_NAME_MAX  SD_CARD_MANAGER_UNIQUE_TARGET_MAX
 
 /* ⛔⛔⛔ #1124 r27: THE BITSET'S RANGE, DERIVED FROM EVERY WRITER OF
  * fileCounter -- WHICH IS WHAT I FAILED TO DO TWICE.
@@ -3206,6 +3215,94 @@ static sd_InspectResult sd_NameIsRotationPartOfExistingManifest(const char *name
     return SD_INSPECT_CLEAR;
 }
 
+/* #1366: what one SYS_FS_FileStat says about one path, for the default-name
+ * walk. Anything but "no such file / no such path" from a failed stat is a
+ * fault, never an absence -- the same rule every existence check here uses. */
+static SdDefName_Stat sd_DefaultNameStat(const char *path) {
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
+    memset(&st, 0, sizeof(st));
+    if (SYS_FS_FileStat(path, &st) == SYS_FS_RES_SUCCESS) {
+        return SDDEFNAME_STAT_PRESENT;
+    }
+    const SYS_FS_ERROR e = SYS_FS_Error();
+    if (e == SYS_FS_ERROR_NO_FILE || e == SYS_FS_ERROR_NO_PATH) {
+        return SDDEFNAME_STAT_ABSENT;
+    }
+    LOG_E("[SD] #1366 stat '%.60s' failed e=%d", path, (int)e);
+    return SDDEFNAME_STAT_FAULT;
+}
+
+/* #1366: the four filesystem questions behind SdDefName_CheckCandidate
+ * (Util/SdDefaultName.h), which owns the order they are asked in and what the
+ * answers add up to. Each is one stat in the configured directory. A path that
+ * does not fit is a FAULT, never an absence. */
+static SdDefName_Stat sd_DefNameManifest(const char *candidate, void *ctx) {
+    (void)ctx;
+    SD_TASK_SCRATCH char path[SD_SESSION_MANIFEST_PATH_MAX];
+    if (!sd_ManifestPathFor(path, sizeof(path), gpSDCardSettings->directory,
+                            candidate)) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    return sd_DefaultNameStat(path);
+}
+
+static SdDefName_Stat sd_DefNameBucketDir(unsigned bucket, void *ctx) {
+    (void)ctx;
+    SD_TASK_SCRATCH char path[SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1];
+    if (!sd_BuildBucketPath(path, sizeof(path), gpSDCardSettings->directory,
+                            (uint32_t)bucket)) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    bool fsError = false;
+    const bool present = sd_BucketDirExists(path, &fsError);
+    if (fsError) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    return present ? SDDEFNAME_STAT_PRESENT : SDDEFNAME_STAT_ABSENT;
+}
+
+static SdDefName_Stat sd_DefNameDataInBucket(unsigned bucket, const char *candidate,
+                                             void *ctx) {
+    (void)ctx;
+    SD_TASK_SCRATCH char bucketPath[SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1];
+    SD_TASK_SCRATCH char path[SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1];
+    if (!sd_BuildBucketPath(bucketPath, sizeof(bucketPath),
+                            gpSDCardSettings->directory, (uint32_t)bucket)) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    /* Part 0's name, built the way sd_TargetExistsInBucketPath builds it: a
+     * canonical "<bucket>/<name>" join, empty when it does not fit. */
+    generateFilename(path, sizeof(path), 0u, bucketPath, candidate, candidate);
+    if (path[0] == '\0') {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    return sd_DefaultNameStat(path);
+}
+
+/* Generated names never end in "-<digits>", so this answers ABSENT for every
+ * candidate today; it is asked anyway so the rule does not depend on the
+ * naming scheme. A recorded part of a FOREIGN manifest is not one of these
+ * questions: sd_TargetSafeToOpenForWrite still runs on the chosen name and
+ * refuses it, so that case fails safe as a refusal. */
+static SdDefName_Stat sd_DefNameRotationPart(const char *candidate, void *ctx) {
+    (void)ctx;
+    switch (sd_NameIsRotationPartOfExistingManifest(candidate)) {
+        case SD_INSPECT_HAZARD: return SDDEFNAME_STAT_PRESENT;
+        case SD_INSPECT_FAULT:  return SDDEFNAME_STAT_FAULT;
+        case SD_INSPECT_CLEAR:
+        default:                return SDDEFNAME_STAT_ABSENT;
+    }
+}
+
+static SdDefName_Checks sd_DefNameChecks = {   /* non-const: passed through the walk's void * context */
+    .manifest = sd_DefNameManifest,
+    .bucketDir = sd_DefNameBucketDir,
+    .dataInBucket = sd_DefNameDataInBucket,
+    .rotationPart = sd_DefNameRotationPart,
+    .maxBucket = SD_CARD_MANAGER_MAX_BUCKET,
+    .ctx = NULL,
+};
+
 /* ⛔⛔⛔ #1124 r21 / ITEM 3: THE FOREIGN-RECORD GUARD.
  *
  * THE HOLE. The overwrite opt-in authorises truncating THIS session's target.
@@ -5880,7 +5977,71 @@ void sd_card_manager_ProcessState() {
                  * the session is reusing a name -- the case it exists for. Measured the
                  * increment at the probe loop before relying on this. */
                 const bool isSessionFirstOpen = (gSDCardData.fileCounter == 0);
+                /* #1366: set when the default-name walk below refuses the
+                 * session. Routed into the gate's refusal at the open, so the
+                 * session ends through the one policy-refusal path. */
+                bool defaultNameRefused = false;
                 if (isSessionFirstOpen) {
+                    /* #1366: ON THE DEFAULT NAME, TAKE THE FIRST FREE SESSION
+                     * NAME instead of refusing an existing file. Only for the
+                     * session's first open -- never a rotation or an error
+                     * recovery, which must keep the session's name -- and never
+                     * with a ",1" grant (overwrite means overwrite) or for
+                     * SD:BENCHmark's scratch name (uniqueTarget, #958). The
+                     * name is chosen HERE, before extractBaseFilename and before
+                     * anything derives the manifest path, so the data file, its
+                     * rotation parts and its manifest all follow it. */
+                    bool onDefaultName;
+                    bool benchScratch;
+                    bool grantedAtOpen;
+                    taskENTER_CRITICAL();
+                    onDefaultName = gpSDCardSettings->fileIsDefault;
+                    benchScratch = gpSDCardSettings->uniqueTarget;
+                    grantedAtOpen = gSDCardData.overwriteAuthorizedForSession;
+                    taskEXIT_CRITICAL();
+                    if (SdDefName_ShouldWalk(onDefaultName, isSessionFirstOpen,
+                                             grantedAtOpen, benchScratch,
+                                             gSDCardData.resumingAfterError,
+                                             gSdRotating)) {
+                        SD_TASK_SCRATCH char chosen[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+                        unsigned tried = 0u;
+                        const SdDefName_Walk walk = SdDefName_WalkSequence(
+                                SD_CARD_MANAGER_DEFAULT_FILE,
+                                SD_CARD_MANAGER_DEFAULT_NAME_MAX,
+                                SdDefName_ProbeWithChecks,
+                                &sd_DefNameChecks,
+                                chosen, sizeof(chosen), &tried);
+                        if (walk == SDDEFNAME_WALK_FREE) {
+                            /* Commit under the SD:FILE name lock, and only if
+                             * no SD:FILE committed a name meanwhile: a name
+                             * the user chose wins over the one we picked. */
+                            bool committed = false;
+                            taskENTER_CRITICAL();
+                            if (gpSDCardSettings->fileIsDefault) {
+                                memcpy(gpSDCardSettings->file, chosen, sizeof(chosen));
+                                committed = true;
+                            }
+                            taskEXIT_CRITICAL();
+                            if (committed && tried > 1u) {
+                                LOG_I("[SD] #1366 default name taken - logging as '%.40s'",
+                                      chosen);
+                            }
+                        } else {
+                            defaultNameRefused = true;
+                            gSDCardData.writeRefuseReason =
+                                    (walk == SDDEFNAME_WALK_EXHAUSTED)
+                                    ? SD_REFUSE_DEFAULT_NAMES_EXHAUSTED
+                                    : SD_REFUSE_TARGET_UNREADABLE;
+                            if (walk == SDDEFNAME_WALK_EXHAUSTED) {
+                                LOG_E("[SD] #1366 all %u default names taken - "
+                                      "set SD:FILE or delete old logs",
+                                      (unsigned)SD_CARD_MANAGER_DEFAULT_NAME_MAX);
+                            } else {
+                                LOG_E("[SD] #1366 '%.40s' unverifiable - refusing",
+                                      chosen);
+                            }
+                        }
+                    }
                     // First time opening - extract base filename
                     extractBaseFilename(gpSDCardSettings->file);
                     /* #689: ALWAYS scan from bucket 0. An earlier revision
@@ -6578,7 +6739,8 @@ void sd_card_manager_ProcessState() {
                  * which also abandons the rotation window (#757) -- one refusal path
                  * rather than a second one written here. The generic "Failed to open"
                  * line fires too, and that is accurate: we did not open the file. */
-                if (!sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {
+                if (defaultNameRefused
+                        || !sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {
                     /* ⛔ #1124 L=C: A POLICY REFUSAL IS TERMINAL, NOT
                      * TRANSIENT, AND MUST END THE SESSION.
                      *
@@ -9005,6 +9167,10 @@ const char* sd_card_manager_WriteRefuseText(void) {
             return "the configured logging name ends in '" SD_MANIFEST_EXT
                    "', which is the manifest extension - a data file by that "
                    "name is another session's integrity record";
+        case SD_REFUSE_DEFAULT_NAMES_EXHAUSTED:
+            return "every default logging name (" SD_CARD_MANAGER_DEFAULT_FILE
+                   " and its numbered successors) is taken - name the log with "
+                   "SYSTem:STORage:SD:FILE, or delete old default logs";
         case SD_REFUSE_NONE:
         default:
             /* The enum documents NONE as "not refused", so returning a refusal
