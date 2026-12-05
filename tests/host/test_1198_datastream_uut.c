@@ -9,8 +9,8 @@
  * What is NOT the real code here, and why:
  *  - bootloaderData and its buffer: defined in bootloader.c, which pulls in
  *    the NVM/USB PLIBs and is not host-compilable.
- *  - APP_ProgramHexRecord / APP_FlashErase (nvm.c) and APP_CalculateCrc
- *    (bootloader.c): stubs. The record parser is #1141's test's subject; here
+ *  - APP_ProgramHexRecord / APP_FlashErase / APP_ReadFlashCrc
+ *    (nvm.c) and APP_CalculateCrc (bootloader.c): stubs. The record parser is #1141's test's subject; here
  *    only its RESULT matters, which is what datastream.c branches on.
  *  - Bootloader_Tasks' transitions around Bootloader_ProcessBuffer
  *    (t1198_EnterGetCommand, t1198_DeliverWire's WAIT_FOR_DONE step,
@@ -31,6 +31,9 @@ static const uint8_t *lastHexRecord;
 static int32_t lastHexLen;
 static unsigned eraseCalls;
 static unsigned resetCalls;
+static unsigned readCrcCalls;
+static uint32_t readCrcAddress;
+static uint32_t readCrcLength;
 
 const int t1198_ST_GET_COMMAND = BOOTLOADER_GET_COMMAND;
 const int t1198_ST_PROCESS_COMMAND = BOOTLOADER_PROCESS_COMMAND;
@@ -65,6 +68,17 @@ char APP_ProgramHexRecord(uint8_t *HexRecord, int32_t totalLen)
 void APP_FlashErase(void)
 {
     eraseCalls++;
+}
+
+/* READ_CRC's CRC must come from nvm.c, which reads a still-deferred reset
+ * quad-word from the capture; records the range and returns a known value. */
+const uint16_t t1198_READ_CRC_VALUE = 0xC3A5u;
+uint16_t APP_ReadFlashCrc(uint32_t address, uint32_t length)
+{
+    readCrcCalls++;
+    readCrcAddress = address;
+    readCrcLength = length;
+    return t1198_READ_CRC_VALUE;
 }
 
 void SYS_RESET_SoftwareReset(void)
@@ -111,6 +125,9 @@ void t1198_Reset(void)
     lastHexLen = -1;
     eraseCalls = 0u;
     resetCalls = 0u;
+    readCrcCalls = 0u;
+    readCrcAddress = 0u;
+    readCrcLength = 0u;
 }
 
 void t1198_SetHexResult(int result)
@@ -178,6 +195,7 @@ int t1198_State(void) { return (int)bootloaderData.currentState; }
 int t1198_PrevState(void) { return (int)bootloaderData.prevState; }
 int t1198_ResponseSize(void) { return (int)bootloaderData.bufferSize; }
 int t1198_ResponseByte0(void) { return (int)uutBuffer.buffers.buff1[0]; }
+int t1198_ResponseByte(int i) { return (int)uutBuffer.buffers.buff1[i]; }
 int t1198_CmdBufferLength(void) { return bootloaderData.cmdBufferLength; }
 const uint8_t *t1198_CmdBuffer(void) { return uutBuffer.buffers.buff2; }
 
@@ -186,3 +204,6 @@ const uint8_t *t1198_LastHexRecord(void) { return lastHexRecord; }
 int32_t t1198_LastHexLen(void) { return lastHexLen; }
 unsigned t1198_EraseCalls(void) { return eraseCalls; }
 unsigned t1198_ResetCalls(void) { return resetCalls; }
+unsigned t1198_ReadCrcCalls(void) { return readCrcCalls; }
+uint32_t t1198_ReadCrcAddress(void) { return readCrcAddress; }
+uint32_t t1198_ReadCrcLength(void) { return readCrcLength; }

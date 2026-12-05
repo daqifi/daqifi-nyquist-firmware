@@ -135,6 +135,7 @@ TEST(unknown_command_returns_to_get_command)
         ASSERT_EQ(t1198_HexCalls(), 0);
         ASSERT_EQ(t1198_EraseCalls(), 0);
         ASSERT_EQ(t1198_ResetCalls(), 0);
+        ASSERT_EQ(t1198_ReadCrcCalls(), 0);
     }
 }
 
@@ -178,16 +179,29 @@ TEST(other_commands_keep_their_transitions)
     ASSERT_EQ(t1198_EraseCalls(), 1);
 
     t1198_Reset();
-    t1198_LoadFrame(frame, build_frame(frame, (uint8_t)t1198_CMD_READ_CRC, zeros, 8));
+    {
+        /* Address 0x9D000000, length 16, little-endian as hosts send them. */
+        const uint8_t range[8] = { 0x00, 0x00, 0x00, 0x9D, 0x10, 0x00, 0x00, 0x00 };
+        t1198_LoadFrame(frame, build_frame(frame, (uint8_t)t1198_CMD_READ_CRC, range, 8));
+    }
     t1198_ProcessOnce();
     ASSERT_EQ(t1198_State(), t1198_ST_SEND_RESPONSE);
     ASSERT_EQ(t1198_ResponseSize(), 3);
+    /* The CRC comes from nvm.c's APP_ReadFlashCrc, once, for the host's
+     * range -- it reads a still-deferred reset quad-word from the capture --
+     * not the raw flash read READ_CRC used to do. */
+    ASSERT_EQ(t1198_ReadCrcCalls(), 1);
+    ASSERT_EQ(t1198_ReadCrcAddress(), 0x9D000000u);
+    ASSERT_EQ(t1198_ReadCrcLength(), 16u);
+    ASSERT_EQ(t1198_ResponseByte(1), t1198_READ_CRC_VALUE & 0xFF);
+    ASSERT_EQ(t1198_ResponseByte(2), t1198_READ_CRC_VALUE >> 8);
 
     t1198_Reset();
     t1198_LoadFrame(frame, build_frame(frame, (uint8_t)t1198_CMD_JMP_TO_APP, zeros, 0));
     t1198_ProcessOnce();
     ASSERT_EQ(t1198_State(), t1198_ST_CLOSE_DATASTREAM);
     ASSERT_EQ(t1198_ResetCalls(), 1);
+    ASSERT_EQ(t1198_ReadCrcCalls(), 0);
 }
 
 TEST(no_command_byte_is_dispatched_twice)

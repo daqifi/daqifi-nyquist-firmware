@@ -262,6 +262,9 @@ name: host-tests
 #     bootloader datastream.c and pins a case in bootloader.c, both under the
 #     bootloader/.../usbdevice_pic32mz_ef_sk/** entry #1142 added below, so it
 #     needs no new path entry.
+#   - test_btl_reset_vector_last.c: compiles the REAL bootloader nvm.c (and,
+#     through btl_rvl_mutants.sh, mutants of nvm.c and datastream.c), all under
+#     that same bootloader/** entry, so it needs no new path entry either.
 #   - test_1152_usecal_type_trust.c (PR #1152): CONF:ADC:USECal must not hand
 #     the STORED settings type to daqifi_settings_SaveToNvm. Its target
 #     ($(USECALTYPE_BIN)) reads THREE firmware areas, and only one of them was

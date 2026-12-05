@@ -4403,6 +4403,32 @@ $(BTL1198_BIN): test_1198_bootloader_drop_rejected_frame.c test_1198_datastream_
 	$(CC) -std=c11 -w -O0 -g $(BTL1198_INCLUDES) -c test_1198_datastream_uut.c -o $(BTL1198_UUT_OBJ)
 	$(CC) $(CFLAGS) -o $(BTL1198_BIN) test_1198_bootloader_drop_rejected_frame.c $(BTL1198_UUT_OBJ)
 
+# Bootloader: the application's reset quad-word (APP_RESET_ADDRESS, 16 bytes)
+# is programmed LAST -- captured during the load and programmed as one
+# quad-word operation, read back, on the END_OF_FILE record (or on JMP_TO_APP
+# for a host that never sent one). app.c boots the application unless that
+# word reads 0xFFFFFFFF, so an update cut off part-way now leaves the board in
+# the bootloader instead of jumping into a partial image.
+#
+# Unlike #1141 (a model), this compiles the REAL nvm.c: stubs/btl_rvl/ replaces
+# the PLIB/XC32 headers with ones that drive a fake flash array (see its
+# README). btl_rvl_mutants.sh then rebuilds against seven one-line mutants of
+# nvm.c and one of datastream.c (the JMP_TO_APP flush, which test_1198
+# asserts) and fails the build if any of them survives.
+BTLRVL_BIN := run_btl_rvl_tests
+BTLRVL_UUT_OBJ := run_btl_rvl_nvm_uut.o
+BTLRVL_INCLUDES := -Istubs/btl_rvl -I$(BTL_SYSCFG_DIR) -I$(BTL_SRC_DIR)
+BTLRVL_STUBS := stubs/btl_rvl/sys/kmem.h stubs/btl_rvl/peripheral/nvm/plib_nvm.h \
+                stubs/btl_rvl/peripheral/int/plib_int.h stubs/btl_rvl/system/devcon/sys_devcon.h
+
+$(BTLRVL_BIN): test_btl_reset_vector_last.c test_btl_rvl_nvm_uut.c test_btl_rvl_uut.h \
+               btl_rvl_mutants.sh test_framework.h $(BTLRVL_STUBS) $(BTL_NVM_SRC) $(BTL_NVM_H) \
+               $(BTL_SYSCFG_H) $(BTL_DATASTREAM_SRC) test_1198_bootloader_drop_rejected_frame.c \
+               test_1198_datastream_uut.c test_1198_uut.h $(BTL1198_STUBS) $(RECIPES)
+	bash btl_rvl_mutants.sh $(CC) $(BTL_SRC_DIR) $(BTL_SYSCFG_DIR)
+	$(CC) -std=c11 -w -O0 -g $(BTLRVL_INCLUDES) -c test_btl_rvl_nvm_uut.c -o $(BTLRVL_UUT_OBJ)
+	$(CC) $(CFLAGS) -o $(BTLRVL_BIN) test_btl_reset_vector_last.c $(BTLRVL_UUT_OBJ)
+
 # Every suite, and every one of the binaries named in `run` below. Additive
 # collisions in this block as a LINEAGE rather than an ordinal -- main replaced the
 # ordinal deliberately, because each branch numbered its own collisions, the ordinals
@@ -5971,7 +5997,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -6029,6 +6055,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(REPLYBUF_BIN)
 	./$(HEXWIN_BIN)
 	./$(BTL1198_BIN)
+	./$(BTLRVL_BIN)
 	./$(LOGONCE_BIN)
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
@@ -6635,6 +6662,8 @@ clean:
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)
+	rm -f $(BTLRVL_BIN) $(BTLRVL_UUT_OBJ)
+	rm -rf run_btl_rvl_mutant
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
 	rm -f $(TEAR904_BIN)

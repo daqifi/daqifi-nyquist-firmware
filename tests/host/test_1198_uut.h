@@ -74,6 +74,7 @@ int t1198_State(void);
 int t1198_PrevState(void);
 int t1198_ResponseSize(void);       /* bootloaderData.bufferSize */
 int t1198_ResponseByte0(void);      /* buff1[0], the response's command echo */
+int t1198_ResponseByte(int i);      /* buff1[i] */
 int t1198_CmdBufferLength(void);
 const uint8_t *t1198_CmdBuffer(void);  /* buff2 */
 
@@ -82,5 +83,11 @@ const uint8_t *t1198_LastHexRecord(void);
 int32_t t1198_LastHexLen(void);
 unsigned t1198_EraseCalls(void);
 unsigned t1198_ResetCalls(void);
+/* APP_ReadFlashCrc calls, the range of the last one, and the value the stub
+ * returns. */
+unsigned t1198_ReadCrcCalls(void);
+uint32_t t1198_ReadCrcAddress(void);
+uint32_t t1198_ReadCrcLength(void);
+extern const uint16_t t1198_READ_CRC_VALUE;
 
 #endif
