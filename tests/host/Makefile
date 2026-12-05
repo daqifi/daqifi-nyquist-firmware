@@ -739,9 +739,6 @@ GATE1124_BIN := run_1124_tests
 # splice_c_funcs.py and run against host filesystem stand-ins -- behaviour,
 # not a model and not a text pin. See test_1124_r40_real_scan.c.
 REALSCAN1124_BIN := run_1124_r40_real_scan
-# #1368: the stale-manifest inspector, run for real (see test_1368_inspector_real.c).
-INSP1368_GEN := gen_1368_inspector_splice.h
-INSP1368_BIN := run_1368_inspector_real
 REALSCAN1124_GEN := gen_1124_r40_splice.h
 REALSCAN1124_FUNCS := sd_leafExtension sd_BuildBucketPath sd_DirLeafIsBucket \
                       sd_NameSubdirChainLen sd_ScanBaseAndNameSubdir \
@@ -749,6 +746,9 @@ REALSCAN1124_FUNCS := sd_leafExtension sd_BuildBucketPath sd_DirLeafIsBucket \
                       sd_NextTargetDirLessOneBucket \
                       sd_ScanForeignManifests \
                       sd_NameIsRotationPartOfExistingManifest
+# #1368: the stale-manifest inspector, run for real (see test_1368_inspector_real.c).
+INSP1368_GEN := gen_1368_inspector_splice.h
+INSP1368_BIN := run_1368_inspector_real
 # #1124 r11 finding 4: the bucket-name prefix the test's guard must match, read
 # out of the REAL sd_card_manager.h at parse time. A hand-copied constant that
 # drifts keeps PASSING while checking nothing -- and this guard's correctness is
