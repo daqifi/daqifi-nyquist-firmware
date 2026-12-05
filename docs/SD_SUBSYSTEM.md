@@ -530,10 +530,10 @@ still produces a one-line manifest.
 
 - **Files in a `~` or non-ASCII directory are unreachable over SCPI** (see `Util/SdManifest.h`). Remove them with the card in a PC.
 
-**No check against other captures' manifests (#1367).** #1124 scanned every manifest on the card before a session's first open and refused to create or truncate a file that another manifest recorded. #1367 removed that scan: it could outlast START's 5 s wait, it was not repeated after an error-recovery remount, and it was the largest single cost in the SD manager. Two cases are therefore no longer refused. Each shows up instead as a **failed verification** of the other capture's record (wrong length or CRC), which is a false corruption report, never a false clean result:
+**No check against other captures' manifests (#1367).** #1124 scanned every manifest on the card before a session's first open and refused to create or truncate a file that another manifest recorded. #1367 removed that scan: it could outlast START's 5 s wait, it was not repeated after an error-recovery remount, and it was the largest single cost in the SD manager. Two cases are therefore no longer refused. In both, the other capture's record **fails verification** (wrong length or CRC); neither can produce a false clean result:
 
-- creating a file at a name that another manifest records, after that data file was deleted and its manifest kept; and
-- truncating, under a `SD:FILE "<name>",1` grant, a file that another manifest also records.
+- **Creating** a file at a name that another manifest records, after that data file was deleted and its manifest kept. Nothing is lost: the old record now fails against bytes it never described, which is a false corruption report.
+- **Truncating**, under a `SD:FILE "<name>",1` grant, a file that another manifest also records. That capture's data **is lost**, and its record's failure is a true report. The grant covers every file the session writes, including its rotation parts: a `,1` session named `exp.csv` that rotates onto an existing `exp-1.csv` truncates it, even when `exp-1.csv` is a separate capture with its own `exp-1.csv.mfst`.
 
 Everything else the gate refused still refuses: an existing target without a `,1` grant, a target that cannot be inspected, a grant whose resolved path moved, a rotated part that the manifest at the target's manifest name already records, a manifest at that name the session cannot prove is its own, and the name checks (a `~`, non-ASCII bytes, or a name ending in `.mfst`). The `,1` opt-in's narrowings in `SCPIStorageSD.c` (no `/` in the name, no empty name, canonical directory form, no bucket directory) were added for the scan and are kept, so the setter's behaviour does not change.
 

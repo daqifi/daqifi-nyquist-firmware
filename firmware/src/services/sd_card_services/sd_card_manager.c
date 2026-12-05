@@ -2930,12 +2930,17 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
      * manifest the session's directory layout could reach and refused a target
      * any of them recorded; #1367 removed that scan (its cost and its accepted
      * residuals outweighed what it covered). Two cases are therefore no longer
-     * refused, and instead show up as a FAILED VERIFICATION of the other
-     * capture's record (wrong length or CRC) -- a false corruption report,
-     * never a false clean result:
+     * refused. In both, the other capture's record FAILS VERIFICATION (wrong
+     * length or CRC), never a false clean result:
      *  - creating a file at a name another manifest records, after that data
-     *    file was deleted and its manifest kept; and
+     *    file was deleted and its manifest kept. Nothing is lost; the record
+     *    is a false corruption report against bytes it never described.
      *  - truncating, under a ",1" grant, a file another manifest also records.
+     *    That capture's data IS lost, and its record's failure is true. The
+     *    grant covers every file this session writes, including rotation
+     *    parts: a ",1" session named exp.csv that rotates onto an existing
+     *    exp-1.csv truncates it, even when exp-1.csv is a separate capture
+     *    with its own manifest.
      * Everything below still refuses as before. */
 
     /* ---- 1. the DATA file ------------------------------------------------
