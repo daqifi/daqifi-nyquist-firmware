@@ -18,6 +18,12 @@
 #define SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX 40
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 40
 
+/* #1366: the logging name a fresh boot starts on. While the session is still
+ * on it (settings.fileIsDefault), START advances to the first free name in
+ * default.bin, default_001.bin, ... instead of refusing an existing file.
+ * See Util/SdDefaultName.h. */
+#define SD_CARD_MANAGER_DEFAULT_FILE "default.bin"
+
 /* #689 rotation-bucket directory name prefix: buckets are
  * "<prefix><%03u>" ("P001", "P002", ...). Deliberately 8.3-clean so FatFs
  * stores each as ONE directory entry; the full rationale sits with the
@@ -158,6 +164,17 @@ extern "C" {
          * each could be cited as the specification. The ruling settled it in
          * favour of this text, and the code now matches. */
         bool overwriteExisting;
+        /* #1366: true while the logging name is still the boot default, i.e.
+         * no SYSTem:STORage:SD:FILE has committed a name since boot. While it
+         * is true, the first open of a session picks the first FREE name in
+         * default.bin, default_001.bin, ... (Util/SdDefaultName.h) and commits
+         * it to `file`, so SD:FILE? reports the name the session used.
+         * Cleared by any SD:FILE that commits a name -- including an explicit
+         * "default.bin" -- so a name the user chose keeps the #1124
+         * refuse-by-default rule exactly. Not cleared by SD:BENCHmark's
+         * temporary scratch name; that path sets uniqueTarget, which the walk
+         * skips. Written under the same critical section as `file`. */
+        bool fileIsDefault;
         /* #1217: SD:PROTect. true = CRC checking on and every block written
          * as its own CMD24 (a stray block is refused, ~1/3 the throughput);
          * false = CRC off, CMD25 multi-block (fast, a stray block is
@@ -458,6 +475,10 @@ extern "C" {
          * path too, not only for the opt-in: creation is what manufactures the
          * alias. Appended at the END; these values cross the SCPI boundary. */
         SD_REFUSE_NAME_NOT_ASCII,
+        /* #1366: on the default name, every candidate up to the bound
+         * (SD_CARD_MANAGER_DEFAULT_NAME_MAX in sd_card_manager.c) is taken.
+         * Appended at the END; these values cross the SCPI boundary. */
+        SD_REFUSE_DEFAULT_NAMES_EXHAUSTED,
     } SdWriteRefuseReason;
 
     SdWriteRefuseReason sd_card_manager_WriteRefuseReason(void);

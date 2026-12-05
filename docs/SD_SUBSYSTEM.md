@@ -547,6 +547,25 @@ Everything else the gate refused still refuses: an existing target without a `,1
 *build* if `sd_card_manager.c` stops folding the CRC or stops rendering lines
 through `SdManifest_FormatLine`.
 
+### A default-name session takes the next free name (#1366)
+
+Since #1124 a session will not truncate an existing file unless the client grants it with `SYST:STOR:SD:FILE "<name>",1`. On the boot default name, `default.bin`, that refused every session after the first. So while the session is **on the default name**, `SYST:STReam:START` picks the first free name from a fixed sequence instead:
+
+```
+default.bin, default_001.bin, default_002.bin, ... default_063.bin
+```
+
+- **"On the default name"** is a runtime flag (`fileIsDefault`) that starts true at boot and is cleared by any `SD:FILE` that commits a name. An explicit `SD:FILE "default.bin"` counts as a chosen name, so it keeps the #1124 refuse-by-default rule. The flag is not saved to NVM; after a reboot the session is on the default name again.
+- **Only a session's first open walks.** Rotation parts and error recovery keep the session's name. A `,1` grant means overwrite, so it does not walk. `SD:BENCHmark`'s scratch name has its own walk (#958) and does not use this one.
+- **A candidate is free** when it has no manifest (`<dir>/<candidate>.mfst`), no file of that name in bucket 0 or in any existing #689 bucket (`P001`... up to the first missing one), and is not a recorded rotation part of another session.
+- **The session name advances, never the part index.** `<stem>-<N><ext>` already names part N of a session, so a generated name uses `_` and never ends in `-<digits>`. Its manifest and its rotation parts follow it (`default_001.bin.mfst`, `default_001-1.bin`, ...).
+- **Three outcomes, as #958's walk:** a free name is committed to the runtime settings before the data and manifest paths are derived, so `SYST:STOR:SD:FILE?` reports it (and a `LOG_I` names it when it is not `default.bin`). If all 64 names are taken, START is refused with `SD_REFUSE_DEFAULT_NAMES_EXHAUSTED` (name the log with `SD:FILE`, or delete old default logs). If a check cannot answer, the walk stops there and START is refused as unreadable rather than skipping to a later name. Both refusals end the session through the #1124 refusal path.
+- **Known gap, fail-safe.** The walk does not ask whether a candidate is recorded in another session's manifest under a *different* name. The #1124 open gate still asks, so such a name is refused, not truncated.
+
+The walk and the per-candidate rule are header-only in `Util/SdDefaultName.h`; `tests/host/test_1366_default_name.c` runs them against a fake card. Only the individual filesystem questions (`sd_DefName*` in `sd_card_manager.c`) are device-side.
+
+**Companion test:** `test_924_sd_manifest.py` (daqifi-python-test-suite): a second default session gets `default_001.bin` with the first session's files untouched, a third gets `default_002.bin`, and an explicit `SD:FILE "default.bin"` still refuses.
+
 ### SD Card Sector-Aligned Writes
 
 The WRITE_TO_FILE state extracts data from the circular buffer in 512-byte sector-aligned chunks. This allows FatFS to use its fast path (`disk_write()` directly from the user buffer) instead of the per-sector `memcpy` + dirty-flag path. Measured improvement: ~55% throughput gain on SPI-mode SD cards (~500 KB/s vs ~320 KB/s with same benchmark method).

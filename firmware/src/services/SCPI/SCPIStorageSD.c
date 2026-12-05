@@ -1474,6 +1474,12 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         if (!benchOwnsTarget && !dirMoved) {
             memcpy(pSDCardRuntimeConfig->file, pBuff, fileLen);
             pSDCardRuntimeConfig->file[fileLen] = '\0';
+            /* #1366: a committed name is a chosen name -- including an
+             * explicit "default.bin" -- so the session no longer walks to a
+             * free default name and the #1124 refuse-by-default rule applies.
+             * Same critical section as the name, so the SD task never sees
+             * the new name with the old flag. */
+            pSDCardRuntimeConfig->fileIsDefault = false;
             /* #1124: written under the SAME critical section as the name, so
              * no reader can ever observe this name with the other name's
              * authorisation. They are one decision and must be one write. */
