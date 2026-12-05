@@ -536,7 +536,7 @@ still produces a one-line manifest.
 
 **Recovery stops at the same part as rotation (#1365).** Rotation opens a next part only while the part counter is below `SD_CARD_MANAGER_MAX_SPLIT_FILES` (9999), so part 9999 is the last a session opens. A write failure in a part at or past that ceiling now ends the session instead of continuing in the next part. The failed part is kept and recorded, as on any recovery. Before this, recovery had no ceiling, and after 10,064 failures in one session it could open part indices that the foreign-record check does not cover (#1124 Residual 9).
 
-**Companion test:** `test_306b_sd_manifest.py` (daqifi-python-test-suite).
+**Companion test:** `test_924_sd_manifest.py` (daqifi-python-test-suite).
 **Host test:** `tests/host/test_924_sd_manifest.c` compiles the real
 `Util/SdManifest.h` and `Util/CRC32.c`, and its Makefile target fails the
 *build* if `sd_card_manager.c` stops folding the CRC or stops rendering lines
