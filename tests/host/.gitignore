@@ -87,3 +87,4 @@ gen_*.h.tmp
 !gen_*.py
 run_1124_r40_real_scan
 gen_1124_r40_splice.h
+gen_1368_inspector_splice.h
