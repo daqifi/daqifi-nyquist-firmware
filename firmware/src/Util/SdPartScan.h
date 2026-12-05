@@ -19,23 +19,41 @@
  *     while #1366's per-candidate check cost ~0.93 s EACH (about 66 stats).
  *
  *  2. SdPartGuard_Check: the ",1" foreign-part test at the truncating open.
- *     A part is FOREIGN when it is the first file of another session. Every
- *     session writes exactly one manifest, at "<its dir>/<its name>.mfst", and
- *     rotation parts never get one of their own, so:
- *       (i)  "<T>.mfst" exists                       -> T is a session's first
- *                                                        file;
- *       (ii) T is not in the configured directory, and
- *            "<dirname(T)>/<configured name>.mfst"
- *            exists                                  -> T is part N of another
- *                                                        session with OUR name,
- *                                                        configured in T's
- *                                                        bucket directory.
- *     These are the only two shapes in which a manifest other than our own can
- *     record T, given the ",1" narrowings (no '/' in the name, no bucket
- *     component in the configured directory -- SCPIStorageSD.c). The
- *     derivation is in docs/SD_SUBSYSTEM.md, "#1367 cross-layout table".
- *     Both are existence tests, so (ii) can over-refuse our own old part that
- *     shares a bucket with such a session: loud and safe.
+ *     Every session writes exactly one manifest, at "<its configured dir>/
+ *     <its name>.mfst"; its data lands in that directory or one of its #689
+ *     buckets; and rotation parts never get a manifest of their own. So a
+ *     manifest that records an existing target T = "<X>/<leaf>" is at
+ *     "<Q>/<F>.mfst", where Q is T's directory X or the directory X is a
+ *     bucket of, and F is the leaf itself (T is that session's first file) or
+ *     OWNER(leaf) -- "<stem><ext>" when the leaf parses as "<stem>-<N><ext>"
+ *     (T is that session's part N). The ",1" narrowings (no '/' in the name,
+ *     no bucket component in the configured directory -- SCPIStorageSD.c) put
+ *     X at the configured directory C or a bucket C/Pk, which leaves four
+ *     paths. For T in a bucket:
+ *       (i)   "<C/Pk>/<leaf>.mfst"          -> T is the first file of a
+ *                                              session configured in Pk;
+ *       (iii) "<C>/<leaf>.mfst"             -> T is the first file of a
+ *                                              session configured in C that
+ *                                              #689 placed in Pk (skipped
+ *                                              when leaf is OUR name: that is
+ *                                              our own manifest);
+ *       (ii)  "<C/Pk>/<OWNER(leaf)>.mfst"   -> T is part N of a session
+ *                                              configured in Pk. For our own
+ *                                              part that is "<configured
+ *                                              name>.mfst" in Pk; for our own
+ *                                              first file whose name parses as
+ *                                              a part, its owner's (audit r3);
+ *       "<C>/<OWNER(leaf)>.mfst"            -> for our parts, our OWN
+ *                                              manifest, so never asked here;
+ *                                              for our first file, the open
+ *                                              gate's rotation-part check
+ *                                              (sd_NameIsRotationPartOf-
+ *                                              ExistingManifest) asks it.
+ *     For T in C only (i) applies, and it is skipped for "<C>/<name>", whose
+ *     "<T>.mfst" is our own manifest. The derivation is in
+ *     docs/SD_SUBSYSTEM.md, "#1367 cross-layout table". All are existence
+ *     tests, so (ii) can over-refuse our own old part that shares a bucket
+ *     with such a session: loud and safe.
  *
  * Matching follows the writers it must agree with: the extension is the last
  * '.' of the leaf (sd_leafExtension, which generateFilename uses), case is
@@ -424,9 +442,10 @@ typedef enum {
 typedef SdDefName_Stat (*SdPartGuard_StatFn)(const char *path, void *ctx);
 
 /* Is the existing target `target` ("<dir>/<leaf>", as generateFilename builds
- * it) safe to truncate under a ",1" grant? Asked only for a ROTATION PART that
- * EXISTS -- a session's first file IS the named target, and its "<T>.mfst" is
- * the session's own manifest. `configuredDir` is the canonical configured
+ * it) safe to truncate under a ",1" grant? Asked for every existing target
+ * except "<configured dir>/<configured name>", whose "<T>.mfst" is the
+ * session's own manifest: rotation parts, and a first file #689 placed in a
+ * bucket. `configuredDir` is the canonical configured
  * directory (dirLen bytes, no trailing '/'), `file` the configured name.
  * `scratch` holds one path; a path that does not fit is a FAULT, never an
  * absence. */
@@ -484,8 +503,29 @@ static inline SdPartGuard SdPartGuard_Check(const char *target,
             return SDPARTGUARD_FAULT;
         }
     }
-    w = snprintf(scratch, scratchLen, "%.*s/%s" SDPARTSCAN_MFST_EXT,
-                 (int)tDirLen, target, file);
+    /* (ii) a session configured in THIS bucket whose part N the target is:
+     * its manifest is "<bucket>/<OWNER(leaf)>.mfst". The leaf is split the way
+     * generateFilename built it -- the extension is the leaf's last '.', the
+     * index follows the leaf's last '-' before it, and the index is whatever
+     * SdManifest_ParsePartIndexDigits accepts (the open gate's rotation-part
+     * check parses with the same rule). For our own part the owner is our
+     * configured name. A leaf that is not a part name is our own first file,
+     * and "<bucket>/<leaf>.mfst" was (i). */
+    const char *extAt = strrchr(leaf, '.');
+    const char *stemEnd = (extAt != NULL) ? extAt : (leaf + leafLen);
+    const char *dash = NULL;
+    for (const char *q = leaf; q < stemEnd; q++) {
+        if (*q == '-') {
+            dash = q;
+        }
+    }
+    if (dash == NULL || (dash + 1) >= stemEnd
+            || SdManifest_ParsePartIndexDigits(dash + 1, stemEnd) == SDMANIFEST_PART_NONE) {
+        return SDPARTGUARD_ALLOW;
+    }
+    w = snprintf(scratch, scratchLen, "%.*s/%.*s%s" SDPARTSCAN_MFST_EXT,
+                 (int)tDirLen, target, (int)(dash - leaf), leaf,
+                 (extAt != NULL) ? extAt : "");
     if (w < 0 || (size_t)w >= scratchLen) {
         return SDPARTGUARD_FAULT;
     }

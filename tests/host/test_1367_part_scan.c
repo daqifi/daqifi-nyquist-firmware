@@ -60,10 +60,14 @@ static bool was_asked(const Fs *f, const char *path) {
     return false;
 }
 
-static SdPartGuard guard(Fs *f, const char *target) {
+static SdPartGuard guard_named(Fs *f, const char *target, const char *file) {
     char scratch[128];
-    return SdPartGuard_Check(target, "DAQiFi", 6u, "exp.csv", fs_stat, f,
+    return SdPartGuard_Check(target, "DAQiFi", 6u, file, fs_stat, f,
                              scratch, sizeof scratch);
+}
+
+static SdPartGuard guard(Fs *f, const char *target) {
+    return guard_named(f, target, "exp.csv");
 }
 
 /* ---- SdPartScan_Classify ------------------------------------------------- */
@@ -604,6 +608,7 @@ TEST(row_L3_iii_own_first_file_in_a_bucket_is_not_its_own_foreign) {
     Fs f = { .exists = { "DAQiFi/exp.csv.mfst" }, .n = 1 };
     ASSERT_EQ(guard(&f, "DAQiFi/P001/exp.csv"), SDPARTGUARD_ALLOW);
     ASSERT_TRUE(!was_asked(&f, "DAQiFi/exp.csv.mfst"));        /* own manifest never read */
+    ASSERT_EQ(f.nAsked, 1u);          /* (i) only: "exp" is not a part name, so no (ii) */
     Fs g = { .exists = { "DAQiFi/exp.csv.mfst" }, .n = 1 };
     ASSERT_EQ(guard(&g, "DAQiFi/P001/EXP.CSV"), SDPARTGUARD_ALLOW);
 }
@@ -612,6 +617,44 @@ TEST(row_L1_iii_is_not_asked_in_the_configured_dir) {
     Fs f = { .n = 0 };
     ASSERT_EQ(guard(&f, "DAQiFi/exp-3.csv"), SDPARTGUARD_ALLOW);
     ASSERT_EQ(f.nAsked, 1u);                  /* (i) only: (iii) would repeat it */
+}
+
+TEST(row_L3_ii_first_file_that_is_a_part_of_a_session_configured_in_its_bucket) {
+    /* audit r3: a session configured at DAQiFi/P001 named exp.csv rotated once,
+     * leaving DAQiFi/P001/exp-1.csv recorded in DAQiFi/P001/exp.csv.mfst. Our
+     * ",1" session named exp-1.csv has its first file placed in P001: (i) and
+     * (iii) both miss, and the owner of the leaf is exp.csv. */
+    Fs f = { .exists = { "DAQiFi/P001/exp.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard_named(&f, "DAQiFi/P001/exp-1.csv", "exp-1.csv"), SDPARTGUARD_FOREIGN);
+    ASSERT_TRUE(was_asked(&f, "DAQiFi/P001/exp.csv.mfst"));
+    Fs g = { .exists = { "daqifi/p001/EXP.CSV.MFST" }, .n = 1 };   /* FAT folds case */
+    ASSERT_EQ(guard_named(&g, "DAQiFi/P001/exp-1.csv", "exp-1.csv"), SDPARTGUARD_FOREIGN);
+    Fs k = { .faultPath = "DAQiFi/P001/exp.csv.mfst" };
+    ASSERT_EQ(guard_named(&k, "DAQiFi/P001/exp-1.csv", "exp-1.csv"), SDPARTGUARD_FAULT);
+    Fs n = { .exists = { "DAQiFi/P001/exp.mfst" }, .n = 1 };       /* no extension */
+    ASSERT_EQ(guard_named(&n, "DAQiFi/P001/exp-1", "exp-1"), SDPARTGUARD_FOREIGN);
+    Fs d = { .exists = { "DAQiFi/P001/a.b.csv.mfst" }, .n = 1 };   /* dot in the stem */
+    ASSERT_EQ(guard_named(&d, "DAQiFi/P001/a.b-2.csv", "a.b-2.csv"), SDPARTGUARD_FOREIGN);
+    Fs m = { .exists = { "DAQiFi/P001/exp.c-v.mfst" }, .n = 1 };   /* '-' in the extension */
+    ASSERT_EQ(guard_named(&m, "DAQiFi/P001/exp-3.c-v", "exp-3.c-v"), SDPARTGUARD_FOREIGN);
+}
+
+TEST(row_L3_ii_splits_the_leaf_at_its_last_dash_and_only_on_an_emitted_index) {
+    /* our own part 2 of exp-1.csv: its owner is exp-1.csv, never exp.csv */
+    Fs f = { .exists = { "DAQiFi/P001/exp.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard_named(&f, "DAQiFi/P001/exp-1-2.csv", "exp-1.csv"), SDPARTGUARD_ALLOW);
+    ASSERT_TRUE(was_asked(&f, "DAQiFi/P001/exp-1.csv.mfst"));
+    ASSERT_FALSE(was_asked(&f, "DAQiFi/P001/exp.csv.mfst"));
+    /* no session emits a padded, zero, or empty index, so these leaves have no
+     * owner and only (i) is asked */
+    const char *notParts[] = { "exp-01.csv", "exp-0.csv", "exp-.csv", "exp-1x.csv" };
+    for (unsigned i = 0; i < sizeof notParts / sizeof notParts[0]; i++) {
+        char t[64];
+        snprintf(t, sizeof t, "DAQiFi/P001/%s", notParts[i]);
+        Fs g = { .exists = { "DAQiFi/P001/exp.csv.mfst" }, .n = 1 };
+        ASSERT_EQ(guard_named(&g, t, notParts[i]), SDPARTGUARD_ALLOW);
+        ASSERT_EQ(g.nAsked, 1u);
+    }
 }
 
 TEST(mode_a_grant_never_walks_and_a_user_name_may_advance) {
@@ -656,6 +699,8 @@ int main(void) {
     RUN(row_L3_iii_first_file_of_a_part_named_session_in_a_bucket_is_foreign);
     RUN(row_L3_iii_own_first_file_in_a_bucket_is_not_its_own_foreign);
     RUN(row_L1_iii_is_not_asked_in_the_configured_dir);
+    RUN(row_L3_ii_first_file_that_is_a_part_of_a_session_configured_in_its_bucket);
+    RUN(row_L3_ii_splits_the_leaf_at_its_last_dash_and_only_on_an_emitted_index);
     RUN(mode_a_grant_never_walks_and_a_user_name_may_advance);
     return TEST_SUMMARY();
 }

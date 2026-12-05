@@ -96,6 +96,29 @@ mutant guard_unformable_path_allows \
         return SDPARTGUARD_FAULT;      /* generateFilename always joins a dir */' \
 '    if (slash == NULL) {
         return SDPARTGUARD_ALLOW;      /* generateFilename always joins a dir */'
+# audit r3: (ii) asks for the OWNER of the leaf, not the configured name
+mutant guard_ii_owner_is_the_configured_name \
+'                 (int)tDirLen, target, (int)(dash - leaf), leaf,
+                 (extAt != NULL) ? extAt : "");' \
+'                 (int)tDirLen, target, (int)strlen(file), file, "");'
+mutant guard_ii_split_at_the_first_dash \
+'        if (*q == '"'"'-'"'"') {
+            dash = q;
+        }' \
+'        if (*q == '"'"'-'"'"' && dash == NULL) {
+            dash = q;
+        }'
+mutant guard_ii_accepts_any_index \
+'    if (dash == NULL || (dash + 1) >= stemEnd
+            || SdManifest_ParsePartIndexDigits(dash + 1, stemEnd) == SDMANIFEST_PART_NONE) {' \
+'    if (dash == NULL || (dash + 1) >= stemEnd) {'
+mutant guard_ii_skipped \
+'    if (dash == NULL || (dash + 1) >= stemEnd
+            || SdManifest_ParsePartIndexDigits(dash + 1, stemEnd) == SDMANIFEST_PART_NONE) {' \
+'    if (1) {'
+mutant guard_ii_extension_dropped \
+'                 (extAt != NULL) ? extAt : "");' \
+'                 "");'
 
 # --- SdPartScan_DirFinish: each ",1" START term on its own ---------------------
 mutant dir_ii_dropped \
