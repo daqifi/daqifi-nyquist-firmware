@@ -745,12 +745,12 @@ TEST(first_line_check_rejects_near_misses)
 /* ======================================================================
  * #1124 r38 -- OUTCOME PINS for the truncated-first-line give-up site.
  *
- * sd_ScanForeignManifests() reads the first chunk of a candidate manifest and
- * asks SdManifest_FirstLineLooksLikeManifest(). That returns false for TWO
- * reasons, and r37 finding (a) was that the call site collapsed them: a real
- * manifest whose first record is longer than the read buffer was skipped as
- * CLEAR, so its recorded names set no foreign bit and rotation could truncate
- * a file the manifest had recorded.
+ * SdManifest_FirstLineLooksLikeManifest() returns false for TWO reasons, and
+ * r37 finding (a) was that a call site collapsed them: a real manifest whose
+ * first record is longer than the read buffer was treated as CLEAR. These pins
+ * were written for #1124's foreign-manifest scan; #1367 removed that scan, and
+ * the caller today is the #1368 inspector (sd_InspectManifestPathOverwritable),
+ * which refuses on the same FAULT answer.
  *
  * These are OUTCOME pins, not structural ones: the discriminator the site now
  * calls is exercised here directly, with the real inputs, so a regression that

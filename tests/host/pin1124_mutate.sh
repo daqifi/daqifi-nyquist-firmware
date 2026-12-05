@@ -820,8 +820,8 @@ fi
 restore
 
 echo "== R45 (PIN 17): restore the token form conv-ts found broken -- a comma   =="
-echo "==      attached to the reason token. An exact token match for `refuse`    =="
-echo "==      then MISSES this line, i.e. fails open, and `refuse` is shared by  =="
+echo "==      attached to the reason token. An exact token match for 'refuse'    =="
+echo "==      then MISSES this line, i.e. fails open, and 'refuse' is shared by  =="
 echo "==      three reasons anyway. The message is still present, still tagged,  =="
 echo "==      still leads with [SD1124], so PIN 4 passes and only PIN 17 sees   =="
 echo "==      that the line no longer identifies WHICH refusal it reports.      =="
@@ -1104,7 +1104,7 @@ fi
 restore
 
 echo "== R71 (PIN 32): use SIGNED chars for the ASCII range test. Every high   =="
-echo "==      byte then compares as negative, so `> 0x7E` is false and the     =="
+echo "==      byte then compares as negative, so '> 0x7E' is false and the     =="
 echo "==      check passes exactly the input it exists to catch -- present,    =="
 echo "==      plausible, and inert.                                            =="
 echo "==      ⚠ Needle updated at the AT round: PIN 32 was re-keyed across     =="
