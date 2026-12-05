@@ -3215,11 +3215,35 @@ static sd_InspectResult sd_NameIsRotationPartOfExistingManifest(const char *name
     return SD_INSPECT_CLEAR;
 }
 
+/* #1366 RAM: THE WALK ADDS NO STATIC BUFFERS. BSS is at its ceiling on this
+ * target (see sd_TargetExistsInBucketPath): the first version of this walk
+ * gave each callback its own SD_TASK_SCRATCH path, ~1.9 KB in all, and the link
+ * failed with "Not enough memory for stack". So, as sd_TargetExistsInBucketPath
+ * does, the paths are built in gSDCardData.filePath, split in two halves so
+ * sd_DefNameDataInBucket can hold a bucket path and the joined path at once;
+ * the stat buffer is automatic, as in sd_BucketDirExists, the same depth the
+ * open path's #689 pre-walk already reaches; and the candidate itself lives in
+ * gSDCardData.baseFilename (see the walk's call site).
+ *
+ * Safe for the same reason, and only in the same window: filePath is memset at
+ * OPEN_FILE entry, the walk runs in the session's first open before the
+ * pre-walk, and generateFilename writes the real path over it before anything
+ * reads it. None of the walk's callees reads gSDCardData. */
+#define SD_DEFNAME_SCRATCH_HALF (sizeof(gSDCardData.filePath) / 2u)
+#define SD_DEFNAME_BUCKET_PATH_MAX \
+        (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u \
+         + (sizeof(SD_CARD_MANAGER_BUCKET_PREFIX) - 1u) + 3u + 1u)
+_Static_assert(SD_DEFNAME_SCRATCH_HALF >= SD_SESSION_MANIFEST_PATH_MAX,
+               "#1366: half of filePath must hold a session manifest path");
+_Static_assert(SD_DEFNAME_SCRATCH_HALF
+               >= SD_DEFNAME_BUCKET_PATH_MAX + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1u,
+               "#1366: half of filePath must hold a bucket path joined to a name");
+
 /* #1366: what one SYS_FS_FileStat says about one path, for the default-name
  * walk. Anything but "no such file / no such path" from a failed stat is a
  * fault, never an absence -- the same rule every existence check here uses. */
 static SdDefName_Stat sd_DefaultNameStat(const char *path) {
-    SD_TASK_SCRATCH SYS_FS_FSTAT st;
+    SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
     if (SYS_FS_FileStat(path, &st) == SYS_FS_RES_SUCCESS) {
         return SDDEFNAME_STAT_PRESENT;
@@ -3238,9 +3262,9 @@ static SdDefName_Stat sd_DefaultNameStat(const char *path) {
  * does not fit is a FAULT, never an absence. */
 static SdDefName_Stat sd_DefNameManifest(const char *candidate, void *ctx) {
     (void)ctx;
-    SD_TASK_SCRATCH char path[SD_SESSION_MANIFEST_PATH_MAX];
-    if (!sd_ManifestPathFor(path, sizeof(path), gpSDCardSettings->directory,
-                            candidate)) {
+    char *path = gSDCardData.filePath;
+    if (!sd_ManifestPathFor(path, SD_DEFNAME_SCRATCH_HALF,
+                            gpSDCardSettings->directory, candidate)) {
         return SDDEFNAME_STAT_FAULT;
     }
     return sd_DefaultNameStat(path);
@@ -3248,9 +3272,9 @@ static SdDefName_Stat sd_DefNameManifest(const char *candidate, void *ctx) {
 
 static SdDefName_Stat sd_DefNameBucketDir(unsigned bucket, void *ctx) {
     (void)ctx;
-    SD_TASK_SCRATCH char path[SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1];
-    if (!sd_BuildBucketPath(path, sizeof(path), gpSDCardSettings->directory,
-                            (uint32_t)bucket)) {
+    char *path = gSDCardData.filePath;
+    if (!sd_BuildBucketPath(path, SD_DEFNAME_SCRATCH_HALF,
+                            gpSDCardSettings->directory, (uint32_t)bucket)) {
         return SDDEFNAME_STAT_FAULT;
     }
     bool fsError = false;
@@ -3264,15 +3288,16 @@ static SdDefName_Stat sd_DefNameBucketDir(unsigned bucket, void *ctx) {
 static SdDefName_Stat sd_DefNameDataInBucket(unsigned bucket, const char *candidate,
                                              void *ctx) {
     (void)ctx;
-    SD_TASK_SCRATCH char bucketPath[SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1];
-    SD_TASK_SCRATCH char path[SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1];
-    if (!sd_BuildBucketPath(bucketPath, sizeof(bucketPath),
+    char *bucketPath = gSDCardData.filePath;
+    char *path = gSDCardData.filePath + SD_DEFNAME_SCRATCH_HALF;
+    if (!sd_BuildBucketPath(bucketPath, SD_DEFNAME_SCRATCH_HALF,
                             gpSDCardSettings->directory, (uint32_t)bucket)) {
         return SDDEFNAME_STAT_FAULT;
     }
     /* Part 0's name, built the way sd_TargetExistsInBucketPath builds it: a
      * canonical "<bucket>/<name>" join, empty when it does not fit. */
-    generateFilename(path, sizeof(path), 0u, bucketPath, candidate, candidate);
+    generateFilename(path, SD_DEFNAME_SCRATCH_HALF, 0u, bucketPath, candidate,
+                     candidate);
     if (path[0] == '\0') {
         return SDDEFNAME_STAT_FAULT;
     }
@@ -3294,7 +3319,7 @@ static SdDefName_Stat sd_DefNameRotationPart(const char *candidate, void *ctx) {
     }
 }
 
-static SdDefName_Checks sd_DefNameChecks = {   /* non-const: passed through the walk's void * context */
+static const SdDefName_Checks sd_DefNameChecks = {   /* const: flash, not RAM */
     .manifest = sd_DefNameManifest,
     .bucketDir = sd_DefNameBucketDir,
     .dataInBucket = sd_DefNameDataInBucket,
@@ -6003,14 +6028,23 @@ void sd_card_manager_ProcessState() {
                                              grantedAtOpen, benchScratch,
                                              gSDCardData.resumingAfterError,
                                              gSdRotating)) {
-                        SD_TASK_SCRATCH char chosen[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+                        /* The candidate is built in baseFilename, which
+                         * extractBaseFilename overwrites just below whatever
+                         * the walk decides -- no static buffer (#1366 RAM, at
+                         * sd_DefaultNameStat). Same size as the name field. */
+                        char *chosen = gSDCardData.baseFilename;
+                        _Static_assert(sizeof(gSDCardData.baseFilename)
+                                       == sizeof(gpSDCardSettings->file),
+                                       "#1366: the walk's candidate buffer must "
+                                       "match the name it is committed to");
                         unsigned tried = 0u;
                         const SdDefName_Walk walk = SdDefName_WalkSequence(
                                 SD_CARD_MANAGER_DEFAULT_FILE,
                                 SD_CARD_MANAGER_DEFAULT_NAME_MAX,
                                 SdDefName_ProbeWithChecks,
-                                &sd_DefNameChecks,
-                                chosen, sizeof(chosen), &tried);
+                                (void *)&sd_DefNameChecks,
+                                chosen, sizeof(gSDCardData.baseFilename),
+                                &tried);
                         if (walk == SDDEFNAME_WALK_FREE) {
                             /* Commit under the SD:FILE name lock, and only if
                              * no SD:FILE committed a name meanwhile: a name
@@ -6018,7 +6052,8 @@ void sd_card_manager_ProcessState() {
                             bool committed = false;
                             taskENTER_CRITICAL();
                             if (gpSDCardSettings->fileIsDefault) {
-                                memcpy(gpSDCardSettings->file, chosen, sizeof(chosen));
+                                memcpy(gpSDCardSettings->file, chosen,
+                                       sizeof(gpSDCardSettings->file));
                                 committed = true;
                             }
                             taskEXIT_CRITICAL();
