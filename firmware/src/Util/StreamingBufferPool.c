@@ -182,8 +182,20 @@
  * Cost, on the same rule: 2560/74 = ~35 slots at 16 channels in every column,
  * and USABLE slots in the two pool-bound columns (WiFi-only, USB+SD). USB-only
  * recomputes exactly to (190464 - 79224)/74 = 1503. The other columns are
- * derived, not measured -- see docs/MEMORY_ARCHITECTURE.md. */
-#define STATIC_POOL_SIZE ((194U * 1024U) - 1024U - 512U - 512U - 512U - 2048U - 512U - 512U - 2560U)
+ * derived, not measured -- see docs/MEMORY_ARCHITECTURE.md.
+ *
+ * Trimmed a further 512 B (#1368) to pay for one more SD_TASK_SCRATCH buffer:
+ * sd_InspectManifestPathOverwritable's `peek` grew from SD_MANIFEST_LINE_MAX
+ * (136) to SD_MANIFEST_PEEK_CHUNK (256), +120 B of .bss, so that its new
+ * "first line not fully visible" FAULT can never fire on a record this
+ * firmware wrote. Measured (E): on main 4a0de594 plus that change and no
+ * payment, the link fails "Not enough memory for stack (8208 bytes needed,
+ * 8152 bytes available)"; with -512U it links (see the PR for the map
+ * figures). 512 B is the smallest quantum above the 56 B shortfall, the
+ * same quantum #824/#925/#958/#956/#914 used; the link, not that arithmetic,
+ * showed it suffices. Cost on this file's rule: 512/74 = ~7 slots at 16
+ * channels, USABLE slots in the two pool-bound columns. */
+#define STATIC_POOL_SIZE ((194U * 1024U) - 1024U - 512U - 512U - 512U - 2048U - 512U - 512U - 2560U - 512U)
 static uint8_t gPoolStorage[STATIC_POOL_SIZE];
 
 /* The overcommit fallback below carves these four minimums and expects the

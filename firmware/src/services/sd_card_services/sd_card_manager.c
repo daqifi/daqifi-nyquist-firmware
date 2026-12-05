@@ -2928,7 +2928,14 @@ static sd_InspectResult sd_InspectManifestPathOverwritable(const char *path) {
         return SD_INSPECT_CLEAR;    /* nothing there to be destroyed either way */
     }
 
-    SD_TASK_SCRATCH char peek[SD_MANIFEST_LINE_MAX];
+    /* #1368: SD_MANIFEST_PEEK_CHUNK, not SD_MANIFEST_LINE_MAX. The verdict
+     * below is only trusted when the whole first line was visible, and
+     * the _Static_assert tying SD_MANIFEST_LINE_MAX < SD_MANIFEST_PEEK_CHUNK
+     * is what makes that check unable to fire on a record we wrote: at
+     * SD_MANIFEST_LINE_MAX a maximum-length record of ours would sit at
+     * the buffer's edge. Static (SD_TASK_SCRATCH), so +120 B of RAM, not
+     * stack. */
+    SD_TASK_SCRATCH char peek[SD_MANIFEST_PEEK_CHUNK];
     SYS_FS_HANDLE probeHandle = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ);
     size_t peekRead;
 
@@ -2961,6 +2968,20 @@ static sd_InspectResult sd_InspectManifestPathOverwritable(const char *path) {
     if (peekRead == (size_t)-1) {
         LOG_E("[SD] #924 could not read the file at the manifest path - "
               "refusing to risk it");
+        return SD_INSPECT_FAULT;
+    }
+    /* #1368 (#1124 Residual 12): "not a manifest" and "could not see the
+     * first line" are different answers, the same split the foreign scan
+     * makes. A first line with no terminator in a FULL read was never
+     * inspected, so it is FAULT, not HAZARD: HAZARD tells
+     * sd_RemoveStaleManifestAt to leave the file and let the truncation
+     * proceed, which kept a stale size/CRC beside the new data. FAULT
+     * refuses the truncation there, and at sd_OpenSessionManifest it is
+     * the same "no sidecar" outcome HAZARD already had. */
+    if (!SdManifest_FirstLineFullyVisible(peek, peekRead, sizeof(peek))) {
+        /* log_budget: max=87 */
+        LOG_E("[SD1124] unparsable manifest-path first line exceeds %u bytes",
+              (unsigned)sizeof(peek));
         return SD_INSPECT_FAULT;
     }
     return SdManifest_FirstLineLooksLikeManifest(peek, peekRead)

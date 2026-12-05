@@ -746,6 +746,9 @@ REALSCAN1124_FUNCS := sd_leafExtension sd_BuildBucketPath sd_DirLeafIsBucket \
                       sd_NextTargetDirLessOneBucket \
                       sd_ScanForeignManifests \
                       sd_NameIsRotationPartOfExistingManifest
+# #1368: the stale-manifest inspector, run for real (see test_1368_inspector_real.c).
+INSP1368_GEN := gen_1368_inspector_splice.h
+INSP1368_BIN := run_1368_inspector_real
 # #1124 r11 finding 4: the bucket-name prefix the test's guard must match, read
 # out of the REAL sd_card_manager.h at parse time. A hand-copied constant that
 # drifts keeps PASSING while checking nothing -- and this guard's correctness is
@@ -1132,6 +1135,15 @@ EVICT996_BIN := run_996_tests
 # whether the getter can read a finite one back exactly.
 SCPI_CONFIG_H := ../../firmware/src/libraries/scpi/libscpi/inc/scpi/config.h
 FMT1156_BIN := run_1156_tests
+
+# #1364: the same header can be fed MANGLED conversions. This toolchain's
+# "%.17g" wrote 0.09 as "0.09/99999999999999", and the round-trip check above
+# accepted it because strtod stops at the '/'. The host libc's %g is correct,
+# so this binary defines DAQIFI_DOUBLE_FMT_SNPRINTF to a fake that writes what
+# the device wrote. check_1364_capjson_wiring.py runs in the recipe and pins
+# CONF:CAP:JSON?'s CapJsonDouble to the formatter.
+SCPI_IFACE_C := ../../firmware/src/services/SCPI/SCPIInterface.c
+TEXT1364_BIN := run_1364_tests
 
 # #1100: DAC_EnsureHardwareInitialized()'s caller-level power check missed the
 # 5/10V rail's own commanded enable (PowerWriteVars.EN_5_10V_Val) -- the same
@@ -1785,6 +1797,11 @@ $(FMT1156_BIN): test_1156_double_fmt.c test_framework.h $(FW_UTIL)/DoubleFmt.h c
 	@python3 check_1156_doublefmt_wiring.py >/dev/null \
 	  || { python3 check_1156_doublefmt_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(FMT1156_BIN) test_1156_double_fmt.c -lm
+
+$(TEXT1364_BIN): test_1364_double_text.c test_framework.h $(FW_UTIL)/DoubleFmt.h check_1364_capjson_wiring.py $(SCPI_IFACE_C) $(RECIPES)
+	@python3 check_1364_capjson_wiring.py >/dev/null \
+	  || { python3 check_1364_capjson_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(TEXT1364_BIN) test_1364_double_text.c -lm
 
 $(EVICT996_BIN): test_996_csv_eviction_permanence.c test_framework.h \
                  check_996_eviction_permanence.py $(CSV_ENC_SRC) $(RECIPES)
@@ -5883,6 +5900,30 @@ $(REALSCAN1124_BIN): test_1124_r40_real_scan.c test_framework.h $(REALSCAN1124_G
                      $(FW_UTIL)/SdManifest.h $(FW_UTIL)/CRC32.h
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $@ test_1124_r40_real_scan.c
 
+# #1368: the inspector and its one stale-manifest caller, copied verbatim with
+# the REAL SD_MANIFEST_LINE_MAX / SD_MANIFEST_PEEK_CHUNK definitions, so the
+# harness reads the buffer size the firmware reads. Each definition must be
+# found exactly once or the build stops (a renamed macro must not leave the
+# test compiling against nothing).
+$(INSP1368_GEN): splice_c_funcs.py $(SD_MANAGER_SRC) $(RECIPES)
+	@test `grep -c '^#define SD_MANIFEST_LINE_MAX ' $(SD_MANAGER_SRC)` = 1 \
+	  && test `grep -c '^#define SD_MANIFEST_PEEK_CHUNK ' $(SD_MANAGER_SRC)` = 1 \
+	  || { echo "ERROR: #1368: SD_MANIFEST_LINE_MAX / SD_MANIFEST_PEEK_CHUNK not each"; \
+	       echo "       defined exactly once in $(SD_MANAGER_SRC)"; exit 1; }
+	@# CR stripped first: .gitattributes checks *.c out CRLF, and with a
+	@# trailing \r every line "ends in a non-backslash", so the range below
+	@# stopped after the macro's FIRST line and swallowed the next #define
+	@# into the continuation (CI, first push of #1368).
+	@{ tr -d '\r' < $(SD_MANAGER_SRC) | sed -n '/^#define SD_MANIFEST_LINE_MAX /,/[^\\]$$/p'; \
+	   tr -d '\r' < $(SD_MANAGER_SRC) | grep '^#define SD_MANIFEST_PEEK_CHUNK '; } > $@.defs
+	python3 splice_c_funcs.py $(SD_MANAGER_SRC) $@.funcs \
+	  sd_InspectManifestPathOverwritable sd_RemoveStaleManifestAt
+	@cat $@.defs $@.funcs > $@ && rm -f $@.defs $@.funcs
+
+$(INSP1368_BIN): test_1368_inspector_real.c test_framework.h $(INSP1368_GEN) \
+                 $(FW_UTIL)/SdManifest.h
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $@ test_1368_inspector_real.c
+
 # #981 (post-audit): the BEHAVIOURAL half -- see FAILNEXT_REAL_BIN's comment
 # above. Extracts the whole real SDCardWrite() verbatim, splices it between
 # the checked-in head/tail scaffolding, compiles the result, and RUNS it; a
@@ -9109,11 +9150,11 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
-     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN)
+     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
 	./$(WIFI881_BIN)
@@ -9144,6 +9185,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(STAGE1347_BIN)
 	./$(EVICT996_BIN)
 	./$(FMT1156_BIN)
+	./$(TEXT1364_BIN)
 	./$(AD7609_BIN)
 	./$(BENCH_BIN)
 	./$(ARM_BIN)
@@ -9168,6 +9210,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	@# (a_padded_suffix_is_still_not_a_part) catches it too. Two catchers is
 	@# fine; running this one first made the arm prove only the backstop.
 	./$(REALSCAN1124_BIN)
+	./$(INSP1368_BIN)
 	./$(GATE1124_BIN)
 	./$(REPLYBUF_BIN)
 	./$(HEXWIN_BIN)
@@ -9774,6 +9817,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 
 clean:
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
+	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
 	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ)
@@ -9794,7 +9838,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
@@ -9857,6 +9901,15 @@ check-1365-recovery-ceiling: check_1365_recovery_ceiling.py $(SD_MANAGER_SRC) te
 	@python3 check_1365_recovery_ceiling.py --self-test $(SD_MANAGER_SRC) test_1124_overwrite_gate.c >/dev/null \
 	  || { python3 check_1365_recovery_ceiling.py --self-test $(SD_MANAGER_SRC) test_1124_overwrite_gate.c; exit 1; }
 	@python3 check_1365_recovery_ceiling.py $(SD_MANAGER_SRC) test_1124_overwrite_gate.c
+
+# #1368: sd_InspectManifestPathOverwritable peeks SD_MANIFEST_PEEK_CHUNK and
+# returns FAULT when the first line was not fully visible, before it
+# classifies. Self-test first: each pin must kill its mutant.
+.PHONY: check-1368-inspector-visible
+check-1368-inspector-visible: check_1368_inspector_visible.py $(SD_MANAGER_SRC) $(RECIPES)
+	@python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC) >/dev/null \
+	  || { python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC); exit 1; }
+	@python3 check_1368_inspector_visible.py $(SD_MANAGER_SRC)
 
 .PHONY: check-1266-suffix-flag
 check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
