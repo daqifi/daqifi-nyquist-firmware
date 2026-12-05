@@ -36,7 +36,7 @@
  *
  * WHAT THIS SUITE CANNOT SEE, stated plainly so nobody reads it as more than
  * it is: it does not prove the firmware CALLS these in the right places. That
- * is the bench test's job (test_306b_sd_manifest.py in
+ * is the bench test's job (test_924_sd_manifest.py in
  * daqifi-python-test-suite) plus the Makefile's grep guards, which fail the
  * BUILD if sd_card_manager.c stops folding the CRC in its single write funnel
  * or stops rendering lines through SdManifest_FormatLine.

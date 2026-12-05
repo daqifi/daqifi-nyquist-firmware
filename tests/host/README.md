@@ -896,7 +896,7 @@ Makefile target therefore grep-guards `sd_card_manager.c` and fails the
 **build** if that file stops folding the running CRC in `SDCardWrite()` — its
 single write funnel — or stops rendering lines through
 `SdManifest_FormatLine` / `SdManifest_RelativeName`. The rest is the bench
-test's job (`test_306b_sd_manifest.py` in `daqifi-python-test-suite`).
+test's job (`test_924_sd_manifest.py` in `daqifi-python-test-suite`).
 
 `test_998_start_streaming_claimed_order.c` covers the claim/arm/refusal/poll
 order of `SCPI_StartStreamingClaimed()`'s SD-logging arm in
