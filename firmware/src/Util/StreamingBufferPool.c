@@ -165,8 +165,25 @@
  * USB+SD was already below it. So this payment costs ~7 USABLE slots in each of two
  * columns, not "nil in practice" as the older #824/#925 paragraphs claim. It remains
  * the right trade -- burst absorption against a link that fails to build -- but it is
- * a trade, and there is no longer a column with headroom. */
-#define STATIC_POOL_SIZE ((194U * 1024U) - 1024U - 512U - 512U - 512U - 2048U - 512U - 512U)
+ * a trade, and there is no longer a column with headroom.
+ *
+ * Trimmed a further 2560 B (#1124) to pay for the SD task's manifest-scan
+ * buffers, moved from its stack to static storage (SD_TASK_SCRATCH in
+ * sd_card_manager.c: 13 buffers, ~2.4 KB) because the manifest gate's scan
+ * chain left SDCardTask 8 words of stack headroom on the bench, against 448 on
+ * main. Measured the same way as #999 (E): with the buffers static and no
+ * payment, the link fails "Not enough memory for stack (8208 bytes needed,
+ * 5816 bytes available)"; with -2560U it links and the map reserves 8360 B for
+ * the stack (152 B over the 8208). 2560 is the smallest 512 B multiple above
+ * the 2392 B shortfall; the link, not that arithmetic, is what showed it
+ * suffices. Only the buffers that measurably set a frame on the deepest chain
+ * were moved (the rest stayed on the stack), to keep this payment small.
+ *
+ * Cost, on the same rule: 2560/74 = ~35 slots at 16 channels in every column,
+ * and USABLE slots in the two pool-bound columns (WiFi-only, USB+SD). USB-only
+ * recomputes exactly to (190464 - 79224)/74 = 1503. The other columns are
+ * derived, not measured -- see docs/MEMORY_ARCHITECTURE.md. */
+#define STATIC_POOL_SIZE ((194U * 1024U) - 1024U - 512U - 512U - 512U - 2048U - 512U - 512U - 2560U)
 static uint8_t gPoolStorage[STATIC_POOL_SIZE];
 
 /* The overcommit fallback below carves these four minimums and expects the

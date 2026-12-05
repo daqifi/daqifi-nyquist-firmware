@@ -17,6 +17,10 @@
 #define LOG_E(...) ((void)0)
 static struct { char baseFilename[65]; } gSDCardData;
 
+/* #924 (merged with #1124): generateFilename now canonicalises the directory
+ * through SdManifest_CanonicalDirLen, so the REAL helper header comes in too
+ * -- the same header run_924_tests compiles, not a copy of it. */
+#include "SdManifest.h"
 #include "gen_1187_leaf.h"
 
 static void rotate(const char* name, uint32_t n, char* out, size_t len) {

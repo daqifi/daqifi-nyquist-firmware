@@ -138,7 +138,7 @@ STUB bool UsbCdc_IsConfigured(void) { return gUsbConfigured; }
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
 STUB bool SCPI_RestoreIdleSdBuffers(void) { return true; }
-STUB bool SD_ValidatePathParam(const char *p, size_t n) { (void)p; (void)n; return true; }
+STUB bool SD_ValidatePathParam(const char *p, size_t n, bool isFileName) { (void)p; (void)n; (void)isFileName; return true; }
 STUB const char *SD_StripConfiguredDir(const char *p, size_t *n, const char *dir) {
     (void)n; (void)dir;
     return p;
