@@ -60,6 +60,23 @@
  * `firmware/src`; `SCPI_ResultDouble`'s own buffer is 32 bytes, and the
  * widest rendering is 24, so it always fits there.
  *
+ * ⛔ AND A RENDERING THAT IS NOT A NUMBER IS NEVER RETURNED (#1364). This
+ * toolchain's `%g` can produce text that is NOT A NUMERAL at all. Its digit
+ * generation can drop a borrow and write '0' - 1, which is '/'. Measured on
+ * an NQ1 at "%.17g": 0.09 came out as "0.09/99999999999999", and 0.13, 0.16
+ * and 0.5 came out in the same shape. 0.11 came out as "0.10999999999999999", which is well formed
+ * but a different double. The round-trip check used to read that text back
+ * with `strtod(s, NULL)`. strtod stops at the '/', so "0.09/9..." read back
+ * as exactly 0.09 and PASSED. The check that was meant to vouch for the text
+ * vouched for its prefix only. So the read-back now has a precondition:
+ * the whole string must be a plain decimal number (the JSON number grammar,
+ * `daqifi_double_text_is_number`), which strtod then reads to its end, so the
+ * value compared is the value of all of it. A rendering that fails the
+ * grammar is not eligible at any width. It is not even kept as the
+ * fallback, because a fallback that is not a number is corrupt
+ * output, not approximate output. If no width is eligible, the result is the
+ * empty string, by the same rule as the short-buffer case below.
+ *
  * Header-only and dependency-free, for the same reason as FixedPointFmt.h and
  * SampleEmit.h beside it: the behaviour at the 15/16/17-digit boundaries, at
  * the non-finite values, and in a short buffer can then be checked
@@ -72,6 +89,7 @@
 #ifndef DAQIFI_UTIL_DOUBLEFMT_H
 #define DAQIFI_UTIL_DOUBLEFMT_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -88,9 +106,70 @@
  * this a 32-byte buffer, so the widest rendering always fits there. */
 #define DAQIFI_DOUBLE_FMT_MIN_BUFFER 25
 
+/* The conversion used to render a candidate. This is a seam for the host test,
+ * which cannot reproduce #1364 any other way: the host libc's `%g` is correct,
+ * so the test substitutes a conversion that writes what the device wrote. The
+ * firmware never defines it. */
+#ifndef DAQIFI_DOUBLE_FMT_SNPRINTF
+#define DAQIFI_DOUBLE_FMT_SNPRINTF snprintf
+#endif
+
+/**
+ * Is `s` a plain decimal number, the whole string and nothing else?
+ *
+ * The grammar is JSON's (RFC 8259 section 6):
+ * `-? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?`. Every finite value
+ * a correct `%g` writes matches it. So does every value a SCPI client can
+ * parse. "inf", "nan", "0x1p3", " 1" and "0.09/9" do not.
+ */
+static inline bool daqifi_double_text_is_number(const char *s)
+{
+    if (s == NULL) {
+        return false;
+    }
+    if (*s == '-') {
+        s++;
+    }
+    if (*s == '0') {
+        s++;
+    } else if (*s >= '1' && *s <= '9') {
+        while (*s >= '0' && *s <= '9') {
+            s++;
+        }
+    } else {
+        return false;
+    }
+    if (*s == '.') {
+        s++;
+        if (!(*s >= '0' && *s <= '9')) {
+            return false;
+        }
+        while (*s >= '0' && *s <= '9') {
+            s++;
+        }
+    }
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        if (*s == '+' || *s == '-') {
+            s++;
+        }
+        if (!(*s >= '0' && *s <= '9')) {
+            return false;
+        }
+        while (*s >= '0' && *s <= '9') {
+            s++;
+        }
+    }
+    return *s == '\0';
+}
+
 /**
  * Render `v` into `s` using the narrowest of 15/16/17 significant digits that
  * reads back as exactly `v` and fits in `len`.
+ *
+ * For a finite `v`, the result is always a plain decimal number
+ * (`daqifi_double_text_is_number`) or the empty string. It is never text the
+ * conversion mangled (#1364).
  *
  * @return strlen of what was written (0 if nothing could be).
  */
@@ -104,11 +183,29 @@ static inline size_t daqifi_double_to_str(double v, char *s, size_t len)
     }
     s[0] = '\0';
 
+    if (!isfinite(v)) {
+        /* "inf" and "nan" are not numbers by the grammar above, so they
+         * cannot go through the loop's eligibility test. Every width renders
+         * a non-finite identically, so one attempt gives exactly what
+         * "%.15lg" gave before #1156. The SCPI layer's non-finite handling
+         * is #1149's, not this file's. */
+        char probe[DAQIFI_DOUBLE_FMT_MIN_BUFFER + 8];
+        int n = DAQIFI_DOUBLE_FMT_SNPRINTF(probe, sizeof probe, "%.*lg",
+                                           DAQIFI_DOUBLE_FMT_MIN_DIGITS, v);
+
+        if (n < 0 || (size_t) n >= sizeof probe || (size_t) n >= len) {
+            return 0;
+        }
+        memcpy(s, probe, (size_t) n + 1u);
+        return (size_t) n;
+    }
+
     for (digits = DAQIFI_DOUBLE_FMT_MIN_DIGITS;
          digits <= DAQIFI_DOUBLE_FMT_MAX_DIGITS;
          digits++) {
         char probe[DAQIFI_DOUBLE_FMT_MIN_BUFFER + 8];
-        int n = snprintf(probe, sizeof probe, "%.*lg", digits, v);
+        int n = DAQIFI_DOUBLE_FMT_SNPRINTF(probe, sizeof probe, "%.*lg",
+                                           digits, v);
 
         if (n < 0 || (size_t) n >= sizeof probe || (size_t) n >= len) {
             /* ⛔ This width does not fit, but a WIDER ONE STILL MIGHT, so
@@ -123,14 +220,23 @@ static inline size_t daqifi_double_to_str(double v, char *s, size_t len)
              * shorter exact rendering was available one width up. */
             continue;
         }
+
+        /* ⛔ #1364: the text must be a number IN FULL before it is eligible,
+         * even as the fallback. `strtod(s, NULL) == v` alone accepted
+         * "0.09/99999999999999" for 0.09, because strtod stops at the '/'
+         * and the prefix it did read is exactly 0.09. Measured on the
+         * device. Passing the grammar is the full-consumption check: strtod
+         * reads every string the grammar accepts to its end, so the value
+         * compared below is the value of the WHOLE text. A separate end
+         * pointer test would be redundant after it, and no input could make
+         * it fail on its own. */
+        if (!daqifi_double_text_is_number(probe)) {
+            continue;
+        }
+
         memcpy(s, probe, (size_t) n + 1u);
         best = (size_t) n;
 
-        /* strtod of "nan" does NOT equal the NaN it came from (no NaN equals
-         * itself), so a non-finite value walks all three widths and keeps the
-         * last. That is harmless: every width renders a non-finite
-         * identically, so the output matches the old "%.15lg" exactly. The
-         * SCPI layer's non-finite handling is #1149's, not this file's. */
         if (strtod(s, NULL) == v) {
             break;
         }

@@ -141,9 +141,10 @@ TEST(round_trip_holds_across_the_ordinary_calibration_range)
 
 TEST(a_non_finite_renders_exactly_as_it_did_before)
 {
-    /* strtod("nan") does not equal NaN, so a NaN walks all three widths and
-     * keeps the last. Every width renders a non-finite identically, so the
-     * OUTPUT must be unchanged -- the extra attempts are invisible. The SCPI
+    /* A non-finite value is rendered once, at 15 digits (#1364: "inf" and
+     * "nan" fail the number grammar, so they cannot use the width loop).
+     * Every width renders a non-finite identically, so the OUTPUT must be
+     * unchanged from the old "%.15lg". The SCPI
      * layer's non-finite policy is #1149's, not this file's. */
     char now[64], before[64];
 
