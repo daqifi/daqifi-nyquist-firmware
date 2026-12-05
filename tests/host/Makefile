@@ -5896,8 +5896,12 @@ $(INSP1368_GEN): splice_c_funcs.py $(SD_MANAGER_SRC) $(RECIPES)
 	  && test `grep -c '^#define SD_MANIFEST_PEEK_CHUNK ' $(SD_MANAGER_SRC)` = 1 \
 	  || { echo "ERROR: #1368: SD_MANIFEST_LINE_MAX / SD_MANIFEST_PEEK_CHUNK not each"; \
 	       echo "       defined exactly once in $(SD_MANAGER_SRC)"; exit 1; }
-	@{ sed -n '/^#define SD_MANIFEST_LINE_MAX /,/[^\\]$$/p' $(SD_MANAGER_SRC); \
-	   grep '^#define SD_MANIFEST_PEEK_CHUNK ' $(SD_MANAGER_SRC); } > $@.defs
+	@# CR stripped first: .gitattributes checks *.c out CRLF, and with a
+	@# trailing \r every line "ends in a non-backslash", so the range below
+	@# stopped after the macro's FIRST line and swallowed the next #define
+	@# into the continuation (CI, first push of #1368).
+	@{ tr -d '\r' < $(SD_MANAGER_SRC) | sed -n '/^#define SD_MANIFEST_LINE_MAX /,/[^\\]$$/p'; \
+	   tr -d '\r' < $(SD_MANAGER_SRC) | grep '^#define SD_MANIFEST_PEEK_CHUNK '; } > $@.defs
 	python3 splice_c_funcs.py $(SD_MANAGER_SRC) $@.funcs \
 	  sd_InspectManifestPathOverwritable sd_RemoveStaleManifestAt
 	@cat $@.defs $@.funcs > $@ && rm -f $@.defs $@.funcs
