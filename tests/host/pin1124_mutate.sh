@@ -65,12 +65,7 @@ S="$W/firmware/src/services/SCPI/SCPIStorageSD.c"
 H="$W/firmware/src/services/sd_card_services/sd_card_manager.h"
 # #1124 r23: SdManifest.h is a mutation target now -- PIN 27 reads it.
 U="$W/firmware/src/Util/SdManifest.h"
-# #1124 r21: PIN 13 re-reads FF_FS_REENTRANT out of this header, because the
-# foreign-record scan's TASK placement is a consequence of that setting rather
-# than a style choice. An arm that reads a value must be mutable here, or the
-# arm is pinned by nothing but its own prose.
-C="$W/firmware/src/config/default/system/fs/fat_fs/file_system/ffconf.h"
-for f in "$F" "$G" "$M" "$S" "$H" "$C" "$U"; do
+for f in "$F" "$G" "$M" "$S" "$H" "$U"; do
     [ -f "$f" ] || { echo "FATAL: $f missing."; exit 2; }
 done
 
@@ -78,7 +73,7 @@ echo "################################################################"
 echo "# OPERATING ON: $W"
 echo "#   HEAD $(git -C "$W" rev-parse HEAD 2>/dev/null | cut -c1-9)  branch $(git -C "$W" rev-parse --abbrev-ref HEAD 2>/dev/null)"
 echo "################################################################"
-if [ -n "$(git -C "$W" status --porcelain -- "$F" "$G" "$M" "$S" "$H" "$C" "$U" 2>/dev/null)" ]; then
+if [ -n "$(git -C "$W" status --porcelain -- "$F" "$G" "$M" "$S" "$H" "$U" 2>/dev/null)" ]; then
     echo "FATAL: uncommitted changes in the files this mutates. Commit or set them"
     echo "       aside first -- restore here is a byte copy and will not arbitrate."
     exit 2
@@ -101,15 +96,15 @@ fi
 # filesystems, and a silently short backup is exactly the case that survives
 # until restore. Nothing is trapped until all four are proven good, so an
 # abort here leaves the tree untouched by definition.
-BF=""; BG=""; BS=""; BH=""; BC=""; BU=""
+BF=""; BG=""; BS=""; BH=""; BU=""
 backup_failed() {
     echo "FATAL: $1"
     echo "       Nothing has been mutated and no trap is installed, so the"
     echo "       worktree is untouched. Fix the backup location and re-run."
-    rm -f "$BF" "$BG" "$BS" "$BH" "$BC" "$BU"
+    rm -f "$BF" "$BG" "$BS" "$BH" "$BU"
     exit 2
 }
-for v in BF BG BS BH BC BU; do
+for v in BF BG BS BH BU; do
     tmp=$(mktemp 2>/dev/null) \
       || backup_failed "mktemp failed while creating backup $v"
     [ -n "$tmp" ] && [ -f "$tmp" ] \
@@ -125,11 +120,10 @@ back_up_one "$F" "$BF"
 back_up_one "$G" "$BG"
 back_up_one "$S" "$BS"
 back_up_one "$H" "$BH"
-back_up_one "$C" "$BC"
 back_up_one "$U" "$BU"
 restore() { cp "$BF" "$F"; cp "$BG" "$G"; cp "$BS" "$S"; cp "$BH" "$H"; \
-            cp "$BC" "$C"; cp "$BU" "$U"; }
-cleanup() { restore; rm -f "$BF" "$BG" "$BS" "$BH" "$BC" "$BU"; }
+            cp "$BU" "$U"; }
+cleanup() { restore; rm -f "$BF" "$BG" "$BS" "$BH" "$BU"; }
 # ⛔ #1124 r12 finding 3. `trap '...' EXIT INT TERM` was NOT equivalent to
 # this. On INT or TERM bash runs the handler and then RESUMES the script --
 # it does not exit for you -- so the handler restored the tree and the run
@@ -749,7 +743,7 @@ if sub "$F" 'const bool granted = pSettings->overwriteExisting;
             pSettings->overwriteExisting = false;' \
             'const bool granted = pSettings->overwriteExisting;
             gSDCardData.overwriteAuthorizedForSession = granted;
-            gSDCardData.foreignManifestsPresent = false;
+            (void)gSDCardData.fileCounter;
             pSettings->overwriteExisting = false;'; then
     expect "R36 the consume is one transition" "is not consumed as one"
 else
@@ -771,16 +765,16 @@ else
 fi
 restore
 
-echo "== R38 (PIN 11 tail): move the scan flag OUT of the critical section.    =="
+echo "== R38 (PIN 11 tail): unlock and relock just before the SUBJECT write. =="
 echo "==      Both writes still happen, in the same order, with the same        =="
-echo "==      values -- just no longer atomically with the grant.              =="
-if sub "$F" '            gSDCardData.foreignScanPending = true;' \
-            '        }
-        taskEXIT_CRITICAL();
-        if ((arm == SD_WRITE_ARM_STREAMING) || (arm == SD_WRITE_ARM_PLAIN)) {
-            gSDCardData.foreignScanPending = true;'; then
+echo "==      values -- just no longer atomically with the grant. (#1367: the  =="
+echo "==      scan flag this used to move is gone; the subject is what is left.)=="
+if sub "$F" '            if (granted && armManifestOk) {' \
+            '            taskEXIT_CRITICAL();
+            taskENTER_CRITICAL();
+            if (granted && armManifestOk) {'; then
     expect "R38 the arm block ends under the lock" \
-           "the grant, its subject and the scan flag are"
+           "the grant and its subject are"
 else
     echo "  FAIL R38 anchor absent."; fail=$((fail+1))
 fi
@@ -797,43 +791,6 @@ if sub "$F" '|| !SdManifest_PathsEqualCaseInsensitive(
            "the open no longer refuses when the"
 else
     echo "  FAIL R39 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R40 (PIN 13 count): add a THIRD call site for the scan, in the ARM    =="
-echo "==      path -- i.e. FatFs driven from the SCPI task while the SD task   =="
-echo "==      may be inside it. FF_FS_REENTRANT is 0, so this is a real data   =="
-echo "==      race, and NOTHING else in this suite can see it.                 =="
-if sub "$F" '            gSDCardData.foreignScanPending = true;' \
-            '            (void)sd_ScanForeignManifests(NULL);
-            gSDCardData.foreignScanPending = true;'; then
-    expect "R40 the scan has exactly two call sites" "expected 3 mentions of"
-else
-    echo "  FAIL R40 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R41 (PIN 13 premise): turn FatFs reentrancy ON. The firmware is       =="
-echo "==      unchanged and correct for the OLD premise; the pin must notice    =="
-echo "==      that the premise behind the scan placement has moved, rather     =="
-echo "==      than keep passing because the code still looks the same.         =="
-if sub "$C" '#define FF_FS_REENTRANT	0' \
-            '#define FF_FS_REENTRANT	1'; then
-    expect "R41 the reentrancy premise is re-read" "FF_FS_REENTRANT is now"
-else
-    echo "  FAIL R41 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R42 (PIN 14): make the unparseable-line arm SKIP instead of refuse --  =="
-echo "==      the attractive wrong parser. A corrupt manifest then reads as    =="
-echo "==      one recording NOTHING, which is the permissive answer over       =="
-echo "==      exactly the input that must refuse.                              =="
-if sub "$F" '            if (sep == NULL || sep == line) {' \
-            '            if (false) {'; then
-    expect "R42 an unparseable line refuses" "the manifest parser lost a bound"
-else
-    echo "  FAIL R42 anchor absent."; fail=$((fail+1))
 fi
 restore
 
@@ -877,85 +834,9 @@ else
 fi
 restore
 
-echo "== R46 (PIN 18): make the BIT the decision -- delete the exact scan and   =="
-echo "==      refuse on the bit. The tempting simplification: it removes a      =="
-echo "==      whole second pass, and EVERY refusal test still passes, because   =="
-echo "==      the refusal still happens in the cases they cover. What it adds   =="
-echo "==      is refusals of CORRECT sessions, because the part index does not  =="
-echo "==      determine the path -- the bucket is unknown when the bits are     =="
-echo "==      built. Only PIN 18 sees it.                                       =="
-echo "==      \u26d4 KEEPS THE CALL and discards its result. Deleting the call drops  =="
-echo "==      PIN 13's mention count 3 -> 2, so that arm fires first with its    =="
-echo "==      own diagnostic and this one proves nothing about PIN 18 -- the     =="
-echo "==      same trap R23 fell into twice.                                     =="
-if sub "$F" '        const sd_InspectResult rec = sd_ScanForeignManifests(dataPath);' \
-            '        (void)sd_ScanForeignManifests(dataPath);
-        const sd_InspectResult rec = SD_INSPECT_HAZARD;'; then
-    expect "R46 the bit only gates an exact scan" \
-           "no longer gates"
-else
-    echo "  FAIL R46 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R47 (PIN 19): restore the PREFILTER early exit, so the index pass      =="
-echo "==      stops at the first foreign manifest. Correct for the old          =="
-echo "==      presence check, wrong now: the bitset becomes a PARTIAL record    =="
-echo "==      of which indices are claimed, so a collision recorded in a later  =="
-echo "==      manifest is never checked. Silent -- every test with ONE foreign  =="
-echo "==      manifest still passes.                                            =="
-if sub "$F" '        const int w = snprintf(path, sizeof(path), "%.*s/%s",' \
-            '        if (needle == NULL) { out = SD_INSPECT_HAZARD; break; }
-        const int w = snprintf(path, sizeof(path), "%.*s/%s",'; then
-    expect "R47 the index pass reads every manifest" "stops at the FIRST"
-else
-    echo "  FAIL R47 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R48 (PIN 20): leave a FAULTED pass's half-filled bits in place. This   =="
-echo "==      open still refuses, so nothing visible changes -- and a retry     =="
-echo "==      then reads a PARTIAL set as a complete answer.                    =="
-if sub "$F" '        if (pass != SD_INSPECT_CLEAR) {
-            sd_ForeignBitsClear();' \
-            '        if (pass != SD_INSPECT_CLEAR) {'; then
-    expect "R48 a faulted pass clears the bits" "no longer clears"
-else
-    echo "  FAIL R48 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R49 (PIN 21): bring the manifest-COUNT cap back -- the audit HIGH.    =="
-echo "==      Re-anchored at r30: the counter it used to mutate was deleted    =="
-echo "==      as dead code, so the cap is INSERTED instead.                     =="
-echo "==      A FAULT is a refusal, so 17 short sessions in one directory      =="
-echo "==      (34 files, under MAX_DIR_FILES) disarm every later capture,      =="
-echo "==      opt-in or not. Nothing else notices: the scan still works, the   =="
-echo "==      bits are still exact, every refusal test still passes.           =="
-if sub "$F" '        out = sd_ManifestRecordsName(path, needle);' \
-            '        { static uint32_t mfc; if (++mfc > 16u) { out = SD_INSPECT_FAULT; break; } }
-        out = sd_ManifestRecordsName(path, needle);'; then
-    expect "R49 no manifest-count cap" "FAULT sources"
-else
-    echo "  FAIL R49 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R50 (PIN 22): identify a .mfst by its EXTENSION again, so a legal     =="
-echo "==      DATA file called old.mfst is parsed as a manifest, FAULTs, and   =="
-echo "==      blocks every later capture in that directory.                    =="
-if sub "$F" '            if (!SdManifest_FirstLineLooksLikeManifest(chunk, got)) {' \
-            '            if (false) {'; then
-    expect "R50 a manifest is identified by content" "no longer identifies a"
-else
-    echo "  FAIL R50 anchor absent."; fail=$((fail+1))
-fi
-restore
-
 echo "== R51 (PIN 23a): accept \",1\" for a name containing '/'. The manifest    =="
-echo "==      for sub/exp.csv lives in <dir>/sub, which the scan never reads,  =="
-echo "==      so the only check protecting it is blind. This is the state the  =="
-echo "==      audit MEASURED as accepted.                                      =="
+echo "==      for sub/exp.csv lives in <dir>/sub. (#1367 removed the scan this =="
+echo "==      once protected; the narrowing is kept so behaviour is unchanged.) =="
 echo "==      r22: the fileLen>0 guard moved OUT of this condition -- an empty    =="
 echo "==      operand is now refused earlier, by PIN 23c's rule -- so the       =="
 echo "==      anchor is the bare memchr test.                                   =="
@@ -969,7 +850,8 @@ fi
 restore
 
 echo "== R52 (PIN 23b): accept \",1\" while SD:DIR is a rotation bucket. The     =="
-echo "==      manifest owning the records in D/P001 lives in D, unscanned.    =="
+echo "==      manifest owning the records in D/P001 lives in D. (Kept after   =="
+echo "==      #1367 removed the scan it was introduced for.)                   =="
 if sub "$S" '        if (SD_DirHasBucketComponent(pSDCardRuntimeConfig->directory)) {' \
             '        if (false) {'; then
     expect "R52 the opt-in refuses a bucket directory" \
@@ -1002,66 +884,6 @@ if sub "$S" """        gSdDirGeneration++;""" \
            "PIN 24 lost: pSDCardRuntimeConfig->directory[pathLen]"
 else
     echo "  FAIL R54 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R55 (PIN 21): THE SAME CAP UNDER A DIFFERENT VARIABLE NAME. This is  =="
-echo "==      the arm that forced PIN 21 to be re-keyed twice in one round: my  =="
-echo "==      first rewrite asserted the IDENTIFIER 'manifests' was absent, and =="
-echo "==      a cap called 'nFound' walked straight past it with the whole      =="
-echo "==      defect intact. The pin now counts the scan's FAULT SOURCES, which =="
-echo "==      no rename can hide. R49 and this differ ONLY in the name.         =="
-if sub "$F" '        if (SdManifest_PathsEqualCaseInsensitive(path, ownPath)) {' \
-            '        { static uint32_t nFound; if (++nFound > 16u) { out = SD_INSPECT_FAULT; break; } }
-        if (SdManifest_PathsEqualCaseInsensitive(path, ownPath)) {'; then
-    expect "R55 a cap under any name is still caught" "FAULT sources"
-else
-    echo "  FAIL R55 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R56 (PIN 18, the above-limit term): drop the OPEN-side half of the    =="
-echo "==      r25 fix -- the index pass still records the flag, the bit arm    =="
-echo "==      still works, and only a counter past the bitset stops consulting =="
-echo "==      the exact check. The false negative returns, silently.           =="
-echo "==      r25: re-pointed. Its old target (the pre-r25 skip) no longer     =="
-echo "==      exists, and a mutant for the index-pass side would be            =="
-echo "==      indistinguishable from R68 -- so this takes the OTHER side.      =="
-if sub "$F" '            && (sd_ForeignBitTest(gSDCardData.fileCounter)
-                || ((gSDCardData.fileCounter >= SD_FOREIGN_PART_LIMIT)
-                    && gSDCardData.foreignAboveLimitRecord))) {' \
-            '            && sd_ForeignBitTest(gSDCardData.fileCounter)) {'; then
-    expect "R56 the open consults the above-limit flag" "PIN 18: a set foreign-part bit no"
-else
-    echo "  FAIL R56 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R57 (PIN 26): drop the PARENT walk, so a DEFAULT session logging into =="
-echo "==      a bucket can recreate a part the parent's manifest still         =="
-echo "==      records. No opt-in involved, so every opt-in test passes.        =="
-if sub "$F" '            out = sd_ScanBaseAndNameSubdir(parent, needle);' \
-            '            (void)parent;'; then
-    expect "R57 a bucket dir scans its parent" "PIN 26a: the PARENT walk is gone"
-else
-    echo "  FAIL R57 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R58 (PIN 26b): REGRESS THE EXCLUSION FROM FULL PATH BACK TO LEAF.    =="
-echo "==      Retargeted at r30: the old arm flipped the isOwnDir flag, which  =="
-echo "==      no longer exists -- the exclusion is unconditional and keyed on  =="
-echo "==      the full path. Comparing the LEAF again reintroduces BOTH        =="
-echo "==      defects at once: it skips a same-leaf manifest in the PARENT     =="
-echo "==      (the record :2930 went there to find) AND it stops matching our  =="
-echo "==      own manifest in a scanned bucket, which is the FR_LOCKED fault   =="
-echo "==      that killed the capture at :3141.                                =="
-if sub "$F" '        if (SdManifest_PathsEqualCaseInsensitive(path, ownPath)) {' \
-            '        if (SdManifest_PathsEqualCaseInsensitive(st.fname, ownPath)) {'; then
-    expect "R58 the exclusion is by full path, not leaf" \
-           "PIN 26b: our own manifest is no longer excluded"
-else
-    echo "  FAIL R58 anchor absent."; fail=$((fail+1))
 fi
 restore
 
@@ -1104,7 +926,7 @@ echo "==      named exp.csv.mfst writes exp.csv.mfst.mfst and leaves its data  =
 echo "==      file occupying a later exp.csv session's manifest name -- and    =="
 echo "==      the bare \".mfst\" targets '-1.mfst' with an empty stem (r29).     =="
 echo "==      Anchor renamed at r29: the setter now asks the WRITE-path        =="
-echo "==      question, not the SCAN's. See R85 for the other direction.       =="
+echo "==      question. (#1367 removed the scan's separate question.)         =="
 if sub "$S" "        if (SdManifest_NameReservedForManifestsLen(pBuff, fileLen)) {" \
             "        if (false) {"; then
     expect "R79 the setter refuses a .mfst name" "the FILE setter no longer refuses a name"
@@ -1148,7 +970,7 @@ fi
 restore
 
 echo "== R83 (test_924): restore the OLD uint32_t ceiling in the in-loop guard, =="
-echo "==      so a foreign name with an absurd suffix maps onto an index no    =="
+echo "==      so a name with an absurd suffix maps onto an index no            =="
 echo "==      session can write. Targets the line that ENFORCES: a first draft =="
 echo "==      of this arm neutered a final range test instead, the whole suite =="
 echo "==      still passed, and that is how the dead guard was found.          =="
@@ -1157,20 +979,6 @@ if sub "$U" "        if (idx > ((SDMANIFEST_PART_INDEX_MAX - (uint32_t)(*d - '0'
     expect "R83 the parser bounds its index" "[FAIL] part_suffix_parser_bounds_the_index_to_what_a_session_can_write"
 else
     echo "  FAIL R83 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R85 (PIN 23g): UNIFY the two manifest-name questions by pointing the =="
-echo "==      foreign SCAN at the WRITE path's predicate. This is the one     =="
-echo "==      direction PINs 23d and 23f are structurally blind to -- they    =="
-echo "==      only inspect the write path -- and it is the direction that      =="
-echo "==      breaks the SCAN: a bare \".mfst\" would then be read AS a manifest, =="
-echo "==      letting its CONTENTS decide a refusal.                           =="
-if sub "$F" "        if (!SdManifest_NameHasManifestExt(st.fname)) {" \
-            "        if (!SdManifest_NameReservedForManifests(st.fname)) {"; then
-    expect "R85 each consumer asks its own question" "a manifest-name consumer is asking the"
-else
-    echo "  FAIL R85 anchor absent."; fail=$((fail+1))
 fi
 restore
 
@@ -1239,12 +1047,14 @@ else
 fi
 restore
 
-echo "== R84 (PIN 37): remove the _Static_assert tying the parser's ceiling to =="
-echo "==      SD_FOREIGN_PART_LIMIT. Without it the header's literal is a      =="
-echo "==      SECOND source of truth and a drift is silent in every other      =="
-echo "==      instrument -- the host suite never compiles that .c file.        =="
-if sub "$F" "_Static_assert(SDMANIFEST_PART_INDEX_MAX == (SD_FOREIGN_PART_LIMIT - 1u)," \
-            "_Static_assert(1 == 1,"; then
+echo "== R84 (PIN 37): defeat the _Static_assert tying the parser's ceiling to  =="
+echo "==      the rotation ceiling + probe span. Without it the header's       =="
+echo "==      literal is a SECOND source of truth and a drift is silent in     =="
+echo "==      every other instrument -- the host suite never compiles that .c. =="
+if sub "$F" "_Static_assert(SDMANIFEST_PART_INDEX_MAX
+               == (SD_CARD_MANAGER_MAX_SPLIT_FILES" \
+            "_Static_assert(1 || SDMANIFEST_PART_INDEX_MAX
+               == (SD_CARD_MANAGER_MAX_SPLIT_FILES"; then
     expect "R84 the ceiling is cross-tied" "PIN 37"
 else
     echo "  FAIL R84 anchor absent."; fail=$((fail+1))
@@ -1259,76 +1069,6 @@ if sub "$S" '        if (SD_DirHasNonCanonicalForm(pSDCardRuntimeConfig->directo
     expect "R61 the opt-in refuses a non-canonical dir" "accepts a NON-CANONICAL"
 else
     echo "  FAIL R61 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R62 (PIN 27): bring the FAULT back for an overflowing index -- the    =="
-echo "==      r23 audit MEDIUM. A foreign file called exp-4294967296.csv then  =="
-echo "==      disarms every capture in that directory. Keeps the 3-arg call,   =="
-echo "==      so only the header arm sees it.                                  =="
-if sub "$U" 'static inline bool SdManifest_NameHasManifestExt(const char *name)' \
-            'static inline uint32_t SdManifest_PartIndexOf2(const char *name,
-                                                const char *dir,
-                                                const char *file,
-                                                bool *fault)
-{
-    (void)dir; (void)file;
-    if (fault != NULL) { *fault = (name == NULL); }
-    return 0u;
-}
-
-static inline bool SdManifest_NameHasManifestExt(const char *name)'; then
-    expect "R62 no fault out-param in the header" "declares a fault out-param"
-else
-    echo "  FAIL R62 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R63 (PIN 28b): drop the DOWNWARD scan, so a manifest written INSIDE a =="
-echo "==      bucket child is never read. No opt-in involved, so every opt-in  =="
-echo "==      arm passes, and the UPWARD scan still works so PIN 28a passes.   =="
-echo "==      ⚠ Rescans `dir` rather than deleting the call, so the per-base    =="
-echo "==      COUNT stays intact and PIN 26d does not fire first -- this arm    =="
-echo "==      must fail for 28b's reason, not for a count it also happens to    =="
-echo "==      break. One invariant per mutant.                                  =="
-if sub "$F" '            out = sd_ScanBaseAndNameSubdir(child, needle);' \
-            '            out = sd_ScanBaseAndNameSubdir(dir, needle); (void)child;'; then
-    expect "R63 the downward scan exists" "PIN 28b: the DOWNWARD scan is gone"
-else
-    echo "  FAIL R63 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R64 (PIN 28c): stop the downward probe at the first ABSENT bucket.     =="
-echo "==      Correct on a conforming card (#689 creates them in order), and a =="
-echo "==      user who deleted one intermediate directory then has every later =="
-echo "==      bucket skipped -- a missed collision, silently.                  =="
-if sub "$F" '        for (b = 1u; (b <= SD_CARD_MANAGER_MAX_BUCKET)
-                     && (out == SD_INSPECT_CLEAR); b++) {' \
-            '        for (b = 1u; (b <= 1u)
-                     && (out == SD_INSPECT_CLEAR); b++) {'; then
-    expect "R64 every bucket index is probed" "no longer probes EVERY"
-else
-    echo "  FAIL R64 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R65 (PIN 29): gate index 0 on !inBucket again -- the r24 audit HIGH.   =="
-echo "==      An unsuffixed FIRST file inside a bucket (which happens whenever =="
-echo "==      the configured directory is already full) then sets no bit, so   =="
-echo "==      the exact check never runs. Fail-OPEN, and it reads as a          =="
-echo "==      deliberate scoping choice.                                       =="
-echo "==      r28: re-pointed -- fix 2 renamed the operands to fileLeaf/        =="
-echo "==      fileLeafLen and the variable to bucketPresent.                    =="
-if sub "$U" '    if (SdManifest_SegmentsEqual(leaf, leafLen, fileLeaf, fileLeafLen)) {
-        return 0u;
-    }' \
-            '    if (!bucketPresent && SdManifest_SegmentsEqual(leaf, leafLen, fileLeaf, fileLeafLen)) {
-        return 0u;
-    }'; then
-    expect "R65 index 0 is not gated on the bucket" "index 0 is gated on the bucket again"
-else
-    echo "  FAIL R65 anchor absent."; fail=$((fail+1))
 fi
 restore
 
@@ -1348,54 +1088,10 @@ else
 fi
 restore
 
-echo "== R67 (PIN 31a): size the scan's path buffer from OUR OWN manifest    =="
-echo "==      bound again. An over-long foreign *.mfst name then cannot be     =="
-echo "==      represented, so the scan either skips it (a silent missed        =="
-echo "==      collision, r36) or faults it (one name disarms the directory,   =="
-echo "==      r23) -- both were shipped once.                                 =="
-echo "==      RE-AIMED at r40: the old arm turned a 'continue' into 'break',   =="
-echo "==      but r36 replaced that skip with a fail-closed, unreachable      =="
-echo "==      FAULT, so its anchor had been absent since r36 and the arm was  =="
-echo "==      lost. PIN 31 was re-keyed to the buffer's SIZE at r36; this arm =="
-echo "==      now mutates exactly that.                                       =="
-if sub "$F" '    SD_TASK_SCRATCH char path[SD_SCAN_PATH_MAX];' \
-            '    SD_TASK_SCRATCH char path[SD_SESSION_MANIFEST_PATH_MAX];'; then
-    expect "R67 the scan buffer is sized from the reader's capacity" \
-           "PIN 31(a): sd_ScanOneDirectory's path buffer is"
-else
-    echo "  FAIL R67 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R68 (PIN 25): SKIP an above-limit index again -- the r25 audit HIGH,  =="
-echo "==      and the only FALSE NEGATIVE this row has produced. The session   =="
-echo "==      still arms, still logs, still refuses every other collision; it  =="
-echo "==      simply stops seeing one, silently. Nothing else notices.         =="
-if sub "$F" '                        gSDCardData.foreignAboveLimitRecord = true;' \
-            '                        (void)0;'; then
-    expect "R68 an above-limit index routes to the exact check" \
-           "PIN 25: an index past SD_FOREIGN_PART_LIMIT no"
-else
-    echo "  FAIL R68 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R69 (PIN 18): widen the gate but drop the exact scan behind it, so    =="
-echo "==      the above-limit route REFUSES on the flag alone. Over-refuses    =="
-echo "==      correct sessions; the bit arm still looks right.                 =="
-if sub "$F" '        const sd_InspectResult rec = sd_ScanForeignManifests(dataPath);' \
-            '        (void)sd_ScanForeignManifests(dataPath);
-        const sd_InspectResult rec = SD_INSPECT_HAZARD;'; then
-    expect "R69 the widened gate still ends in the exact scan" "no longer gates"
-else
-    echo "  FAIL R69 anchor absent."; fail=$((fail+1))
-fi
-restore
-
 echo "== R70 (PIN 32a): drop the DIRECTORY ASCII refusal. A non-ASCII dir      =="
 echo "==      component then gets the opt-in, and FatFs folds it by code page  =="
-echo "==      while we fold ASCII only -- so a foreign record naming our file  =="
-echo "==      is not matched. The filename arm still passes.                   =="
+echo "==      while we fold ASCII only, so its name comparisons disagree.     =="
+echo "==      The filename arm still passes.                                   =="
 if sub "$S" '            if ((u[i] < 0x20u) || (u[i] > 0x7Eu)) {
                 return true;
             }' '            if (false) {
@@ -1420,80 +1116,6 @@ if sub "$S" '        const unsigned char *u = (const unsigned char *)dir;' \
     expect "R71 the ASCII test uses unsigned bytes" "an ASCII range check is not on UNSIGNED"
 else
     echo "  FAIL R71 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R72 (PIN 33): bring the manifest LINE cap back -- the r26 audit        =="
-echo "==      MEDIUM, and the 4th wrong-dimension bound. A manifest this       =="
-echo "==      firmware itself can produce then disarms the next capture in     =="
-echo "==      that directory. The byte bound still works, so the read is still =="
-echo "==      bounded and nothing else notices.                                =="
-if sub "$F" '            lines++;    /* counted for the diagnostics below, never a cap */' \
-            '            if (++lines > 4161u) { out = SD_INSPECT_FAULT; break; }'; then
-    expect "R72 no manifest line cap" "the line counter is no longer a plain"
-else
-    echo "  FAIL R72 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R73 (PIN 33): drop the BYTE bound, so a non-terminating manifest is   =="
-echo "==      unbounded work on the SD task. The line counter is untouched, so =="
-echo "==      the no-cap arms all pass.                                        =="
-if sub "$F" '        if (got > (size_t)(SD_FOREIGN_SCAN_MAX_BYTES - bytesRead)) {' \
-            '        if (false) {'; then
-    expect "R73 the read is bounded by bytes" "the byte bound on the manifest read is"
-else
-    echo "  FAIL R73 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R74 (PIN 33, the COMPARISON arm): keep the plain `lines++` AND add a  =="
-echo "==      cap beside it. Arm 1 is satisfied -- the increment still stands   =="
-echo "==      alone -- so only the arm forbidding a relational test on the      =="
-echo "==      counter can see the refusal come back.                            =="
-echo "==      \u26a0 SECOND time this pair has been needed (PIN 25/R49/R55 was the   =="
-echo "==      first): a pin with a plain-increment arm AND a never-compared arm =="
-echo "==      needs TWO mutants, because removing the increment answers arm 1   =="
-echo "==      and never reaches arm 2.                                          =="
-if sub "$F" '            lines++;    /* counted for the diagnostics below, never a cap */' \
-            '            lines++;    /* counted for the diagnostics below, never a cap */
-            if (lines > 4161u) { out = SD_INSPECT_FAULT; break; }'; then
-    expect "R74 the manifest line count is never compared" \
-           "the manifest LINE count is compared"
-else
-    echo "  FAIL R74 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R75 (PIN 35): treat the configured name as ONE segment again -- the   =="
-echo "==      r28 audit HIGH. A name containing '/' then goes unmatched, so no =="
-echo "==      bit is set and the exact check never runs. Fail-OPEN even for a  =="
-echo "==      directory the scan DOES read, and every single-segment test      =="
-echo "==      still passes.                                                    =="
-if sub "$U" '    fileSegs = SdManifest_CountSegments(file);' \
-            '    fileSegs = 1u;'; then
-    expect "R75 the configured name is segment-walked" "no longer"
-else
-    echo "  FAIL R75 anchor absent."; fail=$((fail+1))
-fi
-restore
-
-echo "== R76 (PIN 36): return after the UPWARD scan, so a session configured   =="
-echo "==      in a bucket never reads its own bucket children -- where #689 is =="
-echo "==      about to put its parts. The parent scan still works, so PIN 28a  =="
-echo "==      passes.                                                          =="
-echo "==      \u26a0 KEEPS the call, so PIN 28a stays satisfied and only PIN 36      =="
-echo "==      sees the lost fall-through. Converting it to a bare `return`      =="
-echo "==      removes the assignment too and 28a answers first -- the           =="
-echo "==      one-invariant-per-mutant rule again.                              =="
-if sub "$F" '            if (out != SD_INSPECT_CLEAR) {
-                return out;
-            }' \
-            '            return out;'; then
-    expect "R76 the upward scan falls through to the downward" \
-           "no longer falls through"
-else
-    echo "  FAIL R76 anchor absent."; fail=$((fail+1))
 fi
 restore
 

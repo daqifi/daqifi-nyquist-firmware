@@ -1315,568 +1315,12 @@ TEST(a_delimiter_in_the_directory_would_corrupt_the_record)
     ASSERT_TRUE(manifest_guard_refuses("DAQiFi/sub", "exp.csv") == false);
 }
 
-/* ---- #1124 r21: SdManifest_NameHasManifestExt --------------------------
- *
- * A REAL test, not a model: this helper is a pure function in the header, so
- * there is no excuse for asserting against a re-implementation of it.
- *
- * It decides which directory entries the r21 foreign-record scan reads. Both
- * error directions are live:
- *   - too NARROW (e.g. case-sensitive) and a real manifest reads as an
- *     ordinary file, so the scan inspects nothing and the guard silently
- *     passes everything;
- *   - too WIDE and the scan opens and parses arbitrary files, where an
- *     unparseable one is a FAULT and refuses a session that was fine.
- */
-TEST(the_manifest_extension_test_accepts_what_we_write) {
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv" SD_MANIFEST_EXT));
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("a" SD_MANIFEST_EXT));
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv.mfst"));
-}
-
-/* FAT does not distinguish case, so an entry reaching us upper-cased is the
- * same file. A case-SENSITIVE test here would make the scan read nothing on a
- * card whose entries come back as 8.3 aliases -- a guard that inspects no
- * manifests passes every session, which is the silent-permissive direction. */
-TEST(the_manifest_extension_test_ignores_case) {
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("EXP.CSV.MFST"));
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv.MFST"));
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv.MfSt"));
-}
-
-TEST(the_manifest_extension_test_rejects_everything_else) {
-    ASSERT_FALSE(SdManifest_NameHasManifestExt("exp.csv"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt("exp.mfs"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt("exp.mfstx"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt("mfst"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(""));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(NULL));
-    /* ⚠ The bare extension with no stem. Every manifest this firmware creates
-     * is <something>.mfst, so a file called exactly ".mfst" is somebody
-     * else's; reading it as a manifest would let its contents decide a
-     * refusal. */
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(SD_MANIFEST_EXT));
-}
-
-/* ⭐ The property that actually matters at the call site: whatever name the
- * manifest construction produces, this test must accept its final segment.
- * Keyed off SdManifest_FormatLine's own extension macro rather than a literal,
- * so renaming the extension cannot leave the two disagreeing. */
-TEST(the_extension_test_agrees_with_the_manifest_construction) {
-    char path[128];
-    const char *files[] = { "exp.csv", "log.txt", "a", "sub/exp.csv" };
-    for (unsigned i = 0; i < 4; i++) {
-        int n = snprintf(path, sizeof(path), "%s" SD_MANIFEST_EXT, files[i]);
-        ASSERT_TRUE(n > 0 && (size_t)n < sizeof(path));
-        ASSERT_TRUE(SdManifest_NameHasManifestExt(path));
-    }
-}
-
-/* ---- #1124 r21: SdManifest_PartIndexOf -------------------------------------
- *
- * The pure half of the foreign-record guard, and the reason the expensive
- * question is asked once per session instead of once per rotation. Real tests,
- * not a model: it depends on nothing but <string.h>.
- *
- * Both error directions are live, and they are NOT symmetric:
- *   - a MISS (returning NONE for a name that really is one of our parts) means
- *     the bit is never set, the exact check never runs, and a foreign record is
- *     silently invalidated. Fails OPEN.
- *   - a false HIT only costs one exact scan, which then decides correctly.
- * So the tests below lean on the miss direction.
- */
-TEST(part_index_recognises_the_names_a_session_writes) {
-    /* index 0 is the configured name itself, directly in the directory */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp.csv", "DAQiFi", "exp.csv"), 0u);
-    /* rotation parts, bucket 0 (the directory itself) and a bucket */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1.csv", "DAQiFi", "exp.csv"), 1u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-65.csv", "DAQiFi", "exp.csv"), 65u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/P001/exp-65.csv", "DAQiFi", "exp.csv"), 65u);
-    /* a trailing slash on the directory must not change the answer */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-7.csv", "DAQiFi/", "exp.csv"), 7u);
-    /* a name with no extension at all */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/log-3", "DAQiFi", "log"), 3u);
-}
-
-/* FAT is case-insensitive, so a record reaching us upper-cased is the same
- * file. A case-SENSITIVE match here would MISS it -- the fail-open direction. */
-TEST(part_index_folds_case_on_both_sides) {
-    ASSERT_EQ(SdManifest_PartIndexOf("daqifi/EXP-1.CSV", "DAQiFi", "exp.csv"), 1u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQIFI/exp-1.csv", "daqifi", "EXP.CSV"), 1u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/Exp.Csv", "DAQiFi", "exp.csv"), 0u);
-}
-
-TEST(part_index_rejects_names_this_session_cannot_write) {
-    /* another capture entirely */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/other.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* right stem, wrong extension */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1.txt", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* not an index */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-x.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* no index at all */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* a different directory */
-    ASSERT_EQ(SdManifest_PartIndexOf("OTHER/exp-1.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* deeper than we ever write */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/a/b/exp-1.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* a padded index is not what "%u" emits, so it is a name we can never
-     * open -- NONE. */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-05.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* ⛔⛔ #1124 r28 AUDIT MEDIUM, BOTH LEGS: THIS LINE USED TO REQUIRE THE
-     * DEFECT, and the comment above it argued for the defect.
-     *
-     * It asserted `exp-0.csv` -> 0u, reasoned as "a bare 0 is legal digits
-     * (and still not index 0's name)". The parenthetical is false. 0 IS index
-     * 0 everywhere it matters -- it is the bit the scan sets for the
-     * UNSUFFIXED target -- so returning it for `exp-0.csv` claimed a foreign
-     * record named this session's `exp.csv`. And no session can write
-     * "<stem>-0<ext>" at any counter value, because generateFilename's
-     * counter==0 arm emits the unsuffixed name.
-     *
-     * The same misreading in the other consumer was the live half of the
-     * finding: sd_NameIsRotationPartOfExistingManifest stripped "-0" and
-     * refused a perfectly fresh `exp-0.csv` capture over an unrelated
-     * `exp.csv.mfst`, with no opt-in able to override it.
-     *
-     * ⚠ So this assertion was changed because it was WRONG, not because the
-     * fix was inconvenient -- the distinction this row has had to make before.
-     * The old value is recorded here so the flip is auditable rather than
-     * silent. */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-0.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-}
-
-/* ⛔⛔ #1124 r23 AUDIT MEDIUM (:424): AN OVERFLOWING INDEX IS SKIPPED, NOT
- * FAULTED -- and the function no longer has a fault return at all.
- *
- * It used to set a `bool *fault` here, which the caller turned into a refusal,
- * so a foreign file called `exp-4294967296.csv` disarmed every capture in the
- * directory. The old reasoning was that an unrepresentable index means "we
- * cannot tell whether it is one of ours". We can tell, and the answer is no:
- * one session produces at most (MAX_BUCKET + 1) * MAX_DIR_FILES = 4160 parts,
- * so a value that does not fit a uint32_t is nowhere near a name we open.
- *
- * ⭐ THE INVARIANT this now encodes: A FOREIGN NAME CAN NEVER FAULT THE SCAN.
- * Only unreadable or unparseable manifest CONTENT may. A name is an INPUT --
- * its length, digits and spelling are the outside world's choice, and none of
- * them is an error condition for us. Three rounds produced three violations of
- * exactly this. */
-TEST(part_index_skips_an_overflowing_index_rather_than_faulting) {
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-99999999999.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-4294967296.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* the sentinel value itself, which cannot be returned as a real index */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-4294967295.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* and absurd digit counts, which are just long strings */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-000000000000000000001.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* ⛔ r28: THE BOUNDARY MOVED FROM uint32_t's TO OURS, and this assertion
-     * moved with it. It used to require 4294967294u -- "the boundary stays a
-     * NUMBER on the representable side" -- which was the right INVARIANT
-     * (never a fault) expressed against the wrong ceiling. uint32_t is not a
-     * property of this firmware; SDMANIFEST_PART_INDEX_MAX is, and it is
-     * cross-tied by a _Static_assert to the highest index a session can write.
-     *
-     * ⭐ THE INVARIANT THIS TEST EXISTS FOR IS UNCHANGED AND STILL ASSERTED:
-     * an out-of-range index is SKIPPED (NONE), never a fault, and the function
-     * still has no fault channel to use. What changed is only where "out of
-     * range" begins -- and narrowing it cannot lose a collision, because a
-     * session whose own counter passes the limit falls back to the per-open
-     * exact content scan (sd_card_manager.c's above-limit route). */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-4294967294.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* the real boundary, both sides, by the one constant that defines it */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-10063.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_INDEX_MAX);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-10064.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-}
-
-TEST(part_index_is_null_safe) {
-    ASSERT_EQ(SdManifest_PartIndexOf(NULL, "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1.csv", NULL, "exp.csv"), SDMANIFEST_PART_NONE);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1.csv", "DAQiFi", NULL), SDMANIFEST_PART_NONE);
-}
-
-/* ⭐⭐ THE ROUND TRIP, and the only arm that ties this parser to the FORMATTER.
- *
- * Every other test above encodes my belief about what generateFilename emits.
- * This one builds the name the same way it does -- "%.*s/%s-%u%s" for a part
- * and "%.*s/%s" for index 0 -- and requires the parser to recover the index.
- * If the formatter is ever changed, THIS is the arm that notices; a pin on the
- * format string would only notice an edit to the string it names.
- *
- * Checked across bucket 0 and a bucket, and over index boundaries where an
- * unpadded "%u" changes width. */
-TEST(part_index_round_trips_the_filename_formatter) {
-    const uint32_t idxs[] = { 1u, 2u, 9u, 10u, 11u, 64u, 65u, 99u, 100u, 999u,
-                              1000u, 4096u, 4160u };
-    const char *dir = "DAQiFi";
-    const char *file = "exp.csv";
-    const char *stem = "exp";
-    const char *ext = ".csv";
-    char path[128];
-    unsigned i;
-    int n;
-
-    /* index 0 lands directly in the directory */
-    n = snprintf(path, sizeof(path), "%s/%s", dir, file);
-    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(path));
-    ASSERT_EQ(SdManifest_PartIndexOf(path, dir, file), 0u);
-
-    for (i = 0; i < (sizeof(idxs) / sizeof(idxs[0])); i++) {
-        /* bucket 0: the bucket path IS the directory */
-        n = snprintf(path, sizeof(path), "%s/%s-%u%s", dir, stem,
-                     (unsigned)idxs[i], ext);
-        ASSERT_TRUE(n > 0 && (size_t)n < sizeof(path));
-        ASSERT_EQ(SdManifest_PartIndexOf(path, dir, file), idxs[i]);
-        /* bucket n: "<dir>/P%03u" */
-        n = snprintf(path, sizeof(path), "%s/P%03u/%s-%u%s", dir, 1u, stem,
-                     (unsigned)idxs[i], ext);
-        ASSERT_TRUE(n > 0 && (size_t)n < sizeof(path));
-        ASSERT_EQ(SdManifest_PartIndexOf(path, dir, file), idxs[i]);
-    }
-}
-
-/* ⛔ THE COLLISION THAT MOTIVATES THE WHOLE GUARD, as a test rather than prose.
- *
- * A foreign session configured "exp-1.csv" records exactly that name, in
- * exp-1.csv.mfst -- a DIFFERENT manifest from ours, so neither the
- * manifest-name check nor r20's recorded-part check can see it -- and it is
- * OUR part 1. This is the record whose index must be recognised. */
-TEST(a_foreign_base_name_that_is_one_of_our_parts_is_recognised) {
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1.csv", "DAQiFi", "exp.csv"), 1u);
-    /* ...and symmetrically, OUR base name is THEIR part 1, which is the case
-     * r20's sd_NameIsRotationPartOfExistingManifest covers from the other
-     * side. Both directions exist; neither subsumes the other. */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1-1.csv", "DAQiFi", "exp-1.csv"), 1u);
-}
-
-/* ⛔⛔ #1124 r21 AUDIT HIGH (:378): THE INVERSE PROPERTY, OVER A SET OF
- * (stem, N, ext) THAT INCLUDES AN EMPTY STEM.
- *
- * The audit's finding: PartIndexOf returned NONE for an empty stem, while the
- * setter accepts ".csv" and the generator emits "-1.csv". So the function was
- * not the generator's inverse, a real part name read as "not one of ours", the
- * bit was never set and the collision went unseen -- the fail-OPEN direction.
- *
- * The earlier round_trips test used one stem and could not see this. This one
- * is the property the audit asked for, stated over a SET: for every (stem, N,
- * ext) the generator can produce, PartIndexOf(generate(...)) == N. An empty
- * stem and an empty extension are in the set because the setter admits both.
- */
-TEST(part_index_inverts_the_generator_over_a_set_of_stems_and_extensions) {
-    struct { const char *stem; const char *ext; } cases[] = {
-        { "exp",  ".csv" },
-        { "e",    ".csv" },
-        { "",     ".csv" },   /* ⛔ the audit's case: SD:FILE ".csv" */
-        { "log",  ".txt" },
-        { "log",  ""     },   /* no extension at all */
-        { "",     ".p"   },
-        { "a.b",  ".csv" },   /* a dot inside the stem */
-    };
-    const uint32_t idxs[] = { 1u, 9u, 10u, 64u, 65u, 999u, 1000u, 4160u };
-    const char *dir = "DAQiFi";
-    char file[64], path[160];
-    unsigned c, i;
-
-    for (c = 0; c < (sizeof(cases) / sizeof(cases[0])); c++) {
-        /* the configured name is exactly stem + ext */
-        int fn = snprintf(file, sizeof(file), "%s%s", cases[c].stem, cases[c].ext);
-        ASSERT_TRUE(fn > 0 && (size_t)fn < sizeof(file));
-
-        /* index 0: generateFilename's counter==0 arm is "<dir>/<file>" */
-        ASSERT_TRUE(snprintf(path, sizeof(path), "%s/%s", dir, file) > 0);
-        ASSERT_EQ(SdManifest_PartIndexOf(path, dir, file), 0u);
-
-        for (i = 0; i < (sizeof(idxs) / sizeof(idxs[0])); i++) {
-            /* parts: "%.*s/%s-%u%s" over the bucket path, bucket 0 and bucket n */
-            ASSERT_TRUE(snprintf(path, sizeof(path), "%s/%s-%u%s", dir,
-                                 cases[c].stem, (unsigned)idxs[i],
-                                 cases[c].ext) > 0);
-            ASSERT_EQ(SdManifest_PartIndexOf(path, dir, file), idxs[i]);
-
-            ASSERT_TRUE(snprintf(path, sizeof(path), "%s/P%03u/%s-%u%s", dir, 2u,
-                                 cases[c].stem, (unsigned)idxs[i],
-                                 cases[c].ext) > 0);
-            ASSERT_EQ(SdManifest_PartIndexOf(path, dir, file), idxs[i]);
-        }
-    }
-}
-
-/* ⭐ The other half of the audit's property: a NEAR MISS must be NONE. Without
- * this the inverse property above is satisfied by a function that says "yes,
- * index N" to everything, which would refuse every session for no reason. */
-TEST(part_index_says_none_to_a_near_miss) {
-    /* empty stem, and these are the near misses that matter for it */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/.csv", "DAQiFi", ".csv"), 0u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/-1.csv", "DAQiFi", ".csv"), 1u);
-    /* ...but a stem where the empty-stem session expects none */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/x-1.csv", "DAQiFi", ".csv"), SDMANIFEST_PART_NONE);
-    /* wrong extension against an empty stem */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/-1.txt", "DAQiFi", ".csv"), SDMANIFEST_PART_NONE);
-    /* the separator itself missing */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/1.csv", "DAQiFi", ".csv"), SDMANIFEST_PART_NONE);
-    /* a no-extension session must not swallow an extended name */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/log-1.csv", "DAQiFi", "log"), SDMANIFEST_PART_NONE);
-    /* ...and vice versa */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/log-1", "DAQiFi", "log.csv"), SDMANIFEST_PART_NONE);
-    /* a stem that is a PREFIX of ours is not ours */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/ex-1.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* ...nor one that EXTENDS ours */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/expx-1.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-}
-
-/* ⛔⛔ #1124 r22 AUDIT MEDIUM (:2871): A LARGE INDEX IS A NUMBER, NOT A FAULT.
- *
- * The parser knows nothing about any session's part LIMIT, and must not: a
- * foreign session is entitled to a file called exp-5000.csv, and r21 FAULTed
- * on one -- which, FAULT being a refusal, disarmed every capture in that
- * directory. The parser's job is to say which index the name encodes; deciding
- * that an index is out of OUR range belongs to the caller, as a skip.
- *
- * So: a big index parses cleanly, and only an UNREPRESENTABLE one faults. The
- * boundary cases around the firmware's own limit (4161) are here to make the
- * separation of concerns explicit rather than incidental. */
-TEST(part_index_treats_a_large_index_as_a_number_not_a_fault) {
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-5000.csv", "DAQiFi", "exp.csv"), 5000u);
-    /* at, and either side of, the OLD 4160 part limit -- all just numbers, and
-     * all still well inside the real ceiling */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-4160.csv", "DAQiFi", "exp.csv"), 4160u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-4161.csv", "DAQiFi", "exp.csv"), 4161u);
-    /* ⛔ r28: 999999 is now out of range, so it is SKIPPED rather than
-     * returned. The test's name is still exactly right -- it is a NUMBER, not
-     * a FAULT -- and that is what this asserts: a value past the ceiling comes
-     * back as NONE through the ordinary return, with no fault channel involved
-     * and no refusal caused. Only the ceiling changed, from uint32_t's to the
-     * firmware's own (SDMANIFEST_PART_INDEX_MAX). */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-999999.csv", "DAQiFi", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* ...and in a bucket, which is where a long foreign session's parts live */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/P078/exp-5000.csv", "DAQiFi", "exp.csv"), 5000u);
-}
-
-/* ⛔⛔ #1124 r22 FOLLOW-UP: THE TWO STAGES OF THE GATE MUST AGREE.
- *
- * The guard is bit-then-compare: SdManifest_PartIndexOf decides whether
- * SdManifest_PathsEqualCaseInsensitive is ever consulted. So the prefilter must
- * recognise every spelling the comparator considers equal, or the careful stage
- * is simply skipped and the guard's strength collapses to the cheap one's.
- *
- * ⭐ THIS IS THE PROPERTY, not a list of cases: for each spelling the
- * COMPARATOR calls equal to the canonical path, the PREFILTER must return the
- * SAME index. Both halves are asserted on every row, so the test cannot pass by
- * the comparator and the prefilter being wrong together -- and a future
- * equivalence added to one and not the other fails here.
- */
-TEST(the_prefilter_recognises_every_spelling_the_comparator_calls_equal) {
-    const char *canonical = "DAQiFi/exp-1.csv";
-    const char *spellings[] = {
-        "DAQiFi/exp-1.csv",         /* the canonical form itself */
-        "DAQiFi//exp-1.csv",        /* E2 duplicated separator */
-        "/DAQiFi/exp-1.csv",        /* E4 leading separator */
-        "DAQiFi/exp-1.csv/",        /* E3 terminating separator */
-        "DAQiFi/exp-1.csv.",        /* E1 trailing dot */
-        "DAQiFi/exp-1.csv ",        /* E1 trailing space */
-        "DAQiFi./exp-1.csv",        /* E1 on the DIRECTORY segment */
-        "DAQIFI/EXP-1.CSV",         /* E5 case */
-        "//DAQiFi///exp-1.csv//",   /* all of them at once */
-    };
-    unsigned i;
-
-    for (i = 0; i < (sizeof(spellings) / sizeof(spellings[0])); i++) {
-        /* the comparator calls it the same path... */
-        ASSERT_TRUE(SdManifest_PathsEqualCaseInsensitive(spellings[i], canonical));
-        /* ...so the prefilter must give it the same index */
-        ASSERT_EQ(SdManifest_PartIndexOf(spellings[i], "DAQiFi", "exp.csv"), 1u);
-    }
-}
-
-/* The same agreement with the DIRECTORY spelled oddly, which is the half r21
- * got wrong by comparing the configured directory as one string. */
-TEST(the_prefilter_agrees_however_the_configured_directory_is_spelled) {
-    const char *dirs[] = { "DAQiFi", "DAQiFi/", "DAQiFi//", "/DAQiFi", "DAQiFi." };
-    unsigned i;
-    for (i = 0; i < (sizeof(dirs) / sizeof(dirs[0])); i++) {
-        ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1.csv", dirs[i], "exp.csv"), 1u);
-        ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp.csv", dirs[i], "exp.csv"), 0u);
-        ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/P003/exp-9.csv", dirs[i], "exp.csv"), 9u);
-    }
-    /* and the configured NAME spelled with a trailing dot is the same name */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp-1.csv", "DAQiFi", "exp.csv."), 1u);
-}
-
-/* ⭐ THE CONTROL. Normalising must not make UNRELATED names match -- otherwise
- * the two arms above are satisfied by a prefilter that says "index 1" to
- * everything, which would refuse ordinary sessions. Each row here is a name the
- * comparator also calls DIFFERENT from the canonical one. */
-TEST(normalisation_does_not_make_unrelated_names_match) {
-    const char *canonical = "DAQiFi/exp-1.csv";
-    const char *others[] = {
-        "DAQiFi/other.csv.",
-        "DAQiFi//other-1.csv",
-        "OTHER/exp-1.csv",
-        "DAQiFi/sub/other/exp-1.csv",   /* deeper than we write */
-        "DAQiFi/exp-1.txt",
-    };
-    unsigned i;
-    for (i = 0; i < (sizeof(others) / sizeof(others[0])); i++) {
-        ASSERT_FALSE(SdManifest_PathsEqualCaseInsensitive(others[i], canonical));
-        ASSERT_EQ(SdManifest_PartIndexOf(others[i], "DAQiFi", "exp.csv"),
-                  SDMANIFEST_PART_NONE);
-    }
-}
-
-/* ⛔ #1124 r23 AUDIT HIGH (:346): A DOUBLED SEPARATOR INSIDE A MULTI-SEGMENT
- * DIRECTORY -- "D//sub" -- which is the exact shape the audit named.
- *
- * The r22-follow-up rows cover a doubled separator between the directory and
- * the leaf; this covers one BETWEEN TWO DIRECTORY SEGMENTS, which the
- * segment-wise walk handles by the same mechanism but which no existing row
- * exercised. Asserted the same way: the comparator calls it the same path, so
- * the prefilter must give it the same index. */
-TEST(a_doubled_separator_inside_the_directory_is_recognised) {
-    const char *canonical = "DAQiFi/sub/exp-1.csv";
-    const char *spellings[] = {
-        "DAQiFi//sub/exp-1.csv",        /* the audit's shape */
-        "DAQiFi/sub//exp-1.csv",
-        "DAQiFi//sub//exp-1.csv",
-        "/DAQiFi//sub/exp-1.csv/",
-        "DAQiFi/./sub/exp-1.csv",       /* NOT equivalent -- see below */
-    };
-    unsigned i;
-    /* the first four are the same path to the comparator AND to the prefilter */
-    for (i = 0; i < 4; i++) {
-        ASSERT_TRUE(SdManifest_PathsEqualCaseInsensitive(spellings[i], canonical));
-        ASSERT_EQ(SdManifest_PartIndexOf(spellings[i], "DAQiFi/sub", "exp.csv"), 1u);
-    }
-    /* ⚠ A '.' COMPONENT IS NOT HANDLED, by either stage, and that is
-     * deliberate and consistent: FatFs's create_name() does not collapse it,
-     * the comparator's enumerated equivalences (E1-E5) do not include it, and
-     * the overwrite opt-in is REFUSED outright for a configured directory
-     * containing one (SD_DirHasNonCanonicalForm). So both stages agree it is a
-     * different path, which is the property that matters -- the two stages
-     * never disagree, whatever the answer. */
-    ASSERT_FALSE(SdManifest_PathsEqualCaseInsensitive(spellings[4], canonical));
-    ASSERT_EQ(SdManifest_PartIndexOf(spellings[4], "DAQiFi/sub", "exp.csv"),
-              SDMANIFEST_PART_NONE);
-
-    /* and the directory given with the doubled separator instead */
-    ASSERT_EQ(SdManifest_PartIndexOf(canonical, "DAQiFi//sub", "exp.csv"), 1u);
-    ASSERT_EQ(SdManifest_PartIndexOf(canonical, "DAQiFi/sub/", "exp.csv"), 1u);
-}
-
-/* ⛔⛔ #1124 r24 AUDIT HIGH (:479): AN UNSUFFIXED FIRST FILE CAN LIVE IN A
- * BUCKET, and I had asserted the opposite.
- *
- * The removed row above read: "index 0 ONLY directly in the directory --
- * generateFilename's counter==0 arm runs exactly once, while bucket 0 IS the
- * directory". The first clause is true; the conclusion does not follow. It
- * confuses "the counter is 0 only once" with "the counter is 0 only in bucket
- * 0".
- *
- * MEASURED at sd_card_manager.c: the bucket-advance loop runs BEFORE
- * generateFilename and advances whenever the current bucket is full, including
- * on the session's FIRST file. A configured directory already holding
- * MAX_DIR_FILES files makes the session start in P001 and write
- * `D/P001/exp.csv`.
- *
- * ⚠ So the test ENCODED MY WRONG BELIEF and defended it. A fixture asserting
- * that a real behaviour cannot happen is worse than no fixture: it makes the
- * fail-open look deliberate to the next reader, which is exactly how this
- * survived a round. */
-TEST(an_unsuffixed_first_file_inside_a_bucket_is_index_zero) {
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/P001/exp.csv", "DAQiFi", "exp.csv"), 0u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/P064/exp.csv", "DAQiFi", "exp.csv"), 0u);
-    /* still index 0 directly in the directory, which is the common case */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/exp.csv", "DAQiFi", "exp.csv"), 0u);
-    /* and the normalised spellings of the bucketed form agree, as everywhere */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi//P001/exp.csv", "DAQiFi", "exp.csv"), 0u);
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/P001/exp.csv.", "DAQiFi", "exp.csv"), 0u);
-    /* ⭐ the control: a DIFFERENT name in a bucket is still not ours */
-    ASSERT_EQ(SdManifest_PartIndexOf("DAQiFi/P001/other.csv", "DAQiFi", "exp.csv"),
-              SDMANIFEST_PART_NONE);
-    /* ...and the two stages still agree about the bucketed form */
-    ASSERT_TRUE(SdManifest_PathsEqualCaseInsensitive("DAQiFi//P001/exp.csv",
-                                                     "DAQiFi/P001/exp.csv"));
-}
-
-/* ⛔⛔ #1124 r28 AUDIT HIGH (:469): THE CONFIGURED NAME MAY CONTAIN SEPARATORS.
- *
- * SD:FILE accepts "P001/exp.csv" (the setter permits '/'), and generateFilename
- * strips only the last extension for baseFilename, so the session writes
- *     <dir> / [bucket] / <file's own directories> / <leaf>
- * -- note the BUCKET COMES FIRST, before the name's own subdirectory, because
- * generateFilename joins onto bucketPath.
- *
- * r27 treated `file` as ONE segment, so every one of these was NONE: names the
- * session WRITES, unmatched, no bit set, exact check never run. Fail-OPEN, and
- * independent of where the foreign manifest lived -- this failed even for a
- * directory the scan DOES read, which is why it is a bug and not the
- * subdirectory residual. */
-TEST(a_configured_name_containing_separators_is_matched) {
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P001/exp.csv", "D", "P001/exp.csv"), 0u);
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P001/exp-1.csv", "D", "P001/exp.csv"), 1u);
-    /* the bucket sits BEFORE the name's own directory */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P002/P001/exp-7.csv", "D", "P001/exp.csv"), 7u);
-    /* deeper configured names, and a two-level one */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/a/b/exp-3.csv", "D", "a/b/exp.csv"), 3u);
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P005/a/b/exp.csv", "D", "a/b/exp.csv"), 0u);
-    /* and the normalised spellings still agree */
-    ASSERT_EQ(SdManifest_PartIndexOf("D//P001/exp-1.csv", "D", "P001/exp.csv"), 1u);
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P001/exp-1.csv", "D", "P001//exp.csv"), 1u);
-}
-
-/* ⭐ THE CONTROLS. Without these the fix above is satisfied by a matcher that
- * ignores the directory part of the name entirely. */
-TEST(a_configured_name_with_separators_still_rejects_near_misses) {
-    /* right leaf, WRONG intermediate directory */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P002/exp-1.csv", "D", "P001/exp.csv"),
-              SDMANIFEST_PART_NONE);
-    /* the name's directory missing altogether */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/exp-1.csv", "D", "P001/exp.csv"),
-              SDMANIFEST_PART_NONE);
-    /* a different leaf under the right directory */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P001/other.csv", "D", "P001/exp.csv"),
-              SDMANIFEST_PART_NONE);
-    /* TWO intermediate segments where only one bucket is possible */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P002/P003/P001/exp-1.csv", "D", "P001/exp.csv"),
-              SDMANIFEST_PART_NONE);
-    /* ⚠ AND THE ROW THAT WAS HERE WAS WRONG, caught by its own failure.
-     * I asserted PartIndexOf("D/P001/exp-1.csv", "D", "exp.csv") == NONE on
-     * the idea that a single-segment configured name admits no intermediate
-     * directory. It admits exactly one -- the ROTATION BUCKET -- so that name
-     * IS our part 1 in P001, and the code was right.
-     *
-     * Second time this round's lesson has caught me: a test asserting that a
-     * real behaviour cannot happen (r24 :479 was the first). Keeping the
-     * correct expectation here, and the genuine near-miss below it. */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P001/exp-1.csv", "D", "exp.csv"), 1u);
-    /* TWO intermediate segments, where only one bucket is possible */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P002/P003/exp-1.csv", "D", "exp.csv"),
-              SDMANIFEST_PART_NONE);
-}
-
-/* ⛔ #1124 r28 AUDIT MEDIUM (:2728): A PADDED SUFFIX IS NOT OUR PART.
- * generateFilename uses "%u", which never pads, so `exp-01.csv` is a name this
- * firmware cannot produce. PartIndexOf has rejected it since r21; this asserts
- * it stays rejected, because the sibling consumer in sd_card_manager.c did NOT
- * have the rule and refused a fresh exp-01.csv over an unrelated exp.csv.mfst. */
-TEST(a_padded_index_is_never_one_of_our_parts) {
-    ASSERT_EQ(SdManifest_PartIndexOf("D/exp-01.csv", "D", "exp.csv"), SDMANIFEST_PART_NONE);
-    ASSERT_EQ(SdManifest_PartIndexOf("D/exp-007.csv", "D", "exp.csv"), SDMANIFEST_PART_NONE);
-    ASSERT_EQ(SdManifest_PartIndexOf("D/P001/exp-01.csv", "D", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* ⛔ r28: "-0" JOINS THE PADDED CASES RATHER THAN BEING THE EXCEPTION TO
-     * THEM. This line used to assert 0u, under "but a bare 0 ... is fine". It
-     * is not fine: counter 0 emits the UNSUFFIXED name, so no session writes
-     * "<stem>-0<ext>", and returning 0 handed a foreign record the index of
-     * this session's own unsuffixed target. One leading-zero test now covers
-     * both, which is also why the shared parser tests `d[0] == '0'` alone
-     * instead of the old `d[0] == '0' && run > 1`. */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/exp-0.csv", "D", "exp.csv"), SDMANIFEST_PART_NONE);
-    /* ...ordinary indices are unaffected */
-    ASSERT_EQ(SdManifest_PartIndexOf("D/exp-10.csv", "D", "exp.csv"), 10u);
-}
-
 /* ⛔⛔⛔ #1124 r28: THE SHARED PART-SUFFIX PARSER, TESTED AS ITSELF.
  *
- * It is tested directly as well as through SdManifest_PartIndexOf because it
- * now has TWO consumers and the second one (the manager's recorded-part check)
- * is not host-includable. Testing it here is the only place both consumers'
- * shared behaviour can be pinned by value rather than by grep. */
+ * Its consumer, the manager's recorded-part check, is not host-includable, so
+ * testing it here is the only place its behaviour can be pinned by value
+ * rather than by grep. (Its other consumer, SdManifest_PartIndexOf, left with
+ * the foreign-manifest scan in #1367.) */
 TEST(part_suffix_parser_accepts_only_what_the_formatter_emits) {
     const char *d = "1";
     ASSERT_EQ(SdManifest_ParsePartIndexDigits(d, d + 1), 1u);
@@ -1959,13 +1403,13 @@ TEST(the_length_taking_predicates_stop_at_the_length) {
     ASSERT_FALSE(SdManifest_PathHasAliasRiskLen(raw, 0u));
     ASSERT_FALSE(SdManifest_PathHasAliasRiskLen(NULL, 4u));
 
-    /* the manifest extension, bounded the same way: the first 8 bytes of
+    /* the reserved-name predicate, bounded the same way: the first 8 bytes of
      * "exp.mfst.csv" ARE a manifest name, the whole 12 are not */
-    ASSERT_TRUE(SdManifest_NameHasManifestExtLen("exp.mfst.csv", 8u));
-    ASSERT_FALSE(SdManifest_NameHasManifestExtLen("exp.mfst.csv", 12u));
+    ASSERT_TRUE(SdManifest_NameReservedForManifestsLen("exp.mfst.csv", 8u));
+    ASSERT_FALSE(SdManifest_NameReservedForManifestsLen("exp.mfst.csv", 12u));
     /* and a name whose extension lies PAST the length is not matched */
-    ASSERT_FALSE(SdManifest_NameHasManifestExtLen("exp.csv.mfst", 7u));
-    ASSERT_TRUE(SdManifest_NameHasManifestExtLen("exp.csv.mfst", 12u));
+    ASSERT_FALSE(SdManifest_NameReservedForManifestsLen("exp.csv.mfst", 7u));
+    ASSERT_TRUE(SdManifest_NameReservedForManifestsLen("exp.csv.mfst", 12u));
 }
 
 /* ⛔⛔⛔ #1124 r28 AUDIT HIGH (sd_card_manager.c:3894): A DATA FILE MAY NOT BEAR
@@ -1976,69 +1420,48 @@ TEST(the_length_taking_predicates_stop_at_the_length) {
  * manifest while that record survives, asserting a dead capture's size and
  * CRC over bytes it never saw.
  *
- * ⭐ The refusal also makes an EXISTING invariant true rather than assumed: the
- * foreign scan identifies manifests by name AND by first-line content, and
- * those two can only agree while no data file carries the extension. */
+ * (The bare-extension case is the next test.) */
 TEST(the_manifest_extension_is_recognised_whatever_its_case) {
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv.mfst"));
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv.MFST"));
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv.MfSt"));
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("sub/exp.csv.mfst"));
+    ASSERT_TRUE(SdManifest_NameReservedForManifests("exp.csv.mfst"));
+    ASSERT_TRUE(SdManifest_NameReservedForManifests("exp.csv.MFST"));
+    ASSERT_TRUE(SdManifest_NameReservedForManifests("exp.csv.MfSt"));
+    ASSERT_TRUE(SdManifest_NameReservedForManifests("sub/exp.csv.mfst"));
     /* a session named "exp.csv.mfst" would produce THIS, which is the
      * manifest-of-a-manifest the refusal exists to prevent */
-    ASSERT_TRUE(SdManifest_NameHasManifestExt("exp.csv.mfst.mfst"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt("exp.csv"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt("exp.mfst.csv"));
-    /* the bare extension is NOT a manifest -- every writer emits
-     * <something>.mfst, so a file called ".mfst" is some other file and
-     * reading it as a manifest would let its contents decide a refusal */
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(".mfst"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(""));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(NULL));
+    ASSERT_TRUE(SdManifest_NameReservedForManifests("exp.csv.mfst.mfst"));
+    ASSERT_FALSE(SdManifest_NameReservedForManifests("exp.csv"));
+    ASSERT_FALSE(SdManifest_NameReservedForManifests("exp.mfst.csv"));
+    ASSERT_FALSE(SdManifest_NameReservedForManifests(""));
+    ASSERT_FALSE(SdManifest_NameReservedForManifests(NULL));
 }
 
-/* ⛔⛔⛔ #1124 r29 AUDIT HIGH (:232): TWO QUESTIONS ABOUT ONE STRING, WITH
- * OPPOSITE CORRECT ANSWERS FOR THE BARE EXTENSION.
+/* ⛔⛔⛔ #1124 r29 AUDIT HIGH (:232): THE BARE EXTENSION IS RESERVED.
  *
  * r28 refused a logging name whose TAIL is the manifest extension by reusing
- * the foreign scan's predicate. That predicate deliberately answers NO for a
- * name that IS exactly ".mfst" -- every writer emits <something>.mfst, so a
- * bare extension is some other file and reading it as a manifest would let its
- * contents decide a refusal. The setter needed YES for the same string:
- * `SD:FILE ".mfst"` gave extractBaseFilename an empty stem, rotation targeted
- * "-1.mfst", and with the grant that truncated the manifest of a session named
- * "-1".
- *
- * ⭐⭐ THIS TEST ASSERTS BOTH ANSWERS SIDE BY SIDE, which is the only shape
- * that defends the split. Each predicate tested alone passes after a
- * well-meaning "unification" that breaks the other; asserting the PAIR on the
- * same input makes the disagreement itself the thing under test. The bare
- * extension is the ONLY input where they differ, and that is asserted too --
- * so this also fails if the split is widened into a general divergence. */
-TEST(the_two_manifest_name_questions_disagree_only_on_the_bare_extension) {
-    /* THE discriminating input: reserved as a logging target, NOT a manifest
-     * to read. */
+ * the foreign scan's predicate, which deliberately answered NO for a name that
+ * IS exactly ".mfst". The setter needs YES: `SD:FILE ".mfst"` gave
+ * extractBaseFilename an empty stem, rotation targeted "-1.mfst", and with the
+ * grant that truncated the manifest of a session named "-1". (#1367 removed
+ * the scan and its predicate; this asserts the setter's answer by value.) */
+TEST(the_bare_manifest_extension_is_reserved) {
     ASSERT_TRUE(SdManifest_NameReservedForManifests(".mfst"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(".mfst"));
-    /* case-folded, same disagreement */
     ASSERT_TRUE(SdManifest_NameReservedForManifests(".MFST"));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(".MFST"));
 
-    /* EVERYWHERE ELSE THEY MUST AGREE. A divergence beyond the bare extension
-     * would mean the scan and the setter disagree about ordinary names, which
-     * is a different defect from the one being fixed. */
-    const char *const agree[] = {
+    const char *const reserved[] = {
         "exp.csv.mfst", "exp.csv.MFST", "exp.csv.MfSt", "sub/exp.csv.mfst",
         "exp.csv.mfst.mfst", "a.mfst",
+    };
+    const char *const ordinary[] = {
         "exp.csv", "exp.mfst.csv", "exp", "", "mfst", ".mfs", "x.mfs",
     };
     size_t i;
-    for (i = 0u; i < sizeof(agree) / sizeof(agree[0]); i++) {
-        ASSERT_EQ(SdManifest_NameReservedForManifests(agree[i]) ? 1 : 0,
-                  SdManifest_NameHasManifestExt(agree[i]) ? 1 : 0);
+    for (i = 0u; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        ASSERT_TRUE(SdManifest_NameReservedForManifests(reserved[i]));
+    }
+    for (i = 0u; i < sizeof(ordinary) / sizeof(ordinary[0]); i++) {
+        ASSERT_FALSE(SdManifest_NameReservedForManifests(ordinary[i]));
     }
     ASSERT_FALSE(SdManifest_NameReservedForManifests(NULL));
-    ASSERT_FALSE(SdManifest_NameHasManifestExt(NULL));
 
     /* the length-taking form stops at the length, same as its sibling */
     ASSERT_TRUE(SdManifest_NameReservedForManifestsLen("exp.mfst.csv", 8u));
@@ -2153,7 +1576,7 @@ int main(void)
 {
     printf("=== #924 SD session integrity manifest ===\n");
     RUN(non_ascii_is_detected_in_a_name_or_a_directory);
-    RUN(the_two_manifest_name_questions_disagree_only_on_the_bare_extension);
+    RUN(the_bare_manifest_extension_is_reserved);
     RUN(a_session_whose_extension_is_not_the_manifest_one_can_never_write_a_reserved_name);
     RUN(part_suffix_parser_accepts_only_what_the_formatter_emits);
     RUN(part_suffix_parser_bounds_the_index_to_what_a_session_can_write);
@@ -2194,28 +1617,6 @@ int main(void)
     RUN(the_manifest_name_is_usable_however_the_file_is_spelled);
     RUN(a_recorded_name_retrieves_the_file_it_describes);
     RUN(a_delimiter_in_the_directory_would_corrupt_the_record);
-    RUN(the_manifest_extension_test_accepts_what_we_write);
-    RUN(the_manifest_extension_test_ignores_case);
-    RUN(the_manifest_extension_test_rejects_everything_else);
-    RUN(the_extension_test_agrees_with_the_manifest_construction);
-    RUN(part_index_recognises_the_names_a_session_writes);
-    RUN(part_index_folds_case_on_both_sides);
-    RUN(part_index_rejects_names_this_session_cannot_write);
-    RUN(part_index_skips_an_overflowing_index_rather_than_faulting);
-    RUN(part_index_is_null_safe);
-    RUN(part_index_round_trips_the_filename_formatter);
-    RUN(a_foreign_base_name_that_is_one_of_our_parts_is_recognised);
-    RUN(part_index_inverts_the_generator_over_a_set_of_stems_and_extensions);
-    RUN(part_index_says_none_to_a_near_miss);
-    RUN(part_index_treats_a_large_index_as_a_number_not_a_fault);
-    RUN(the_prefilter_recognises_every_spelling_the_comparator_calls_equal);
-    RUN(the_prefilter_agrees_however_the_configured_directory_is_spelled);
-    RUN(normalisation_does_not_make_unrelated_names_match);
-    RUN(a_doubled_separator_inside_the_directory_is_recognised);
-    RUN(an_unsuffixed_first_file_inside_a_bucket_is_index_zero);
-    RUN(a_configured_name_containing_separators_is_matched);
-    RUN(a_configured_name_with_separators_still_rejects_near_misses);
-    RUN(a_padded_index_is_never_one_of_our_parts);
 
     /* #1124 r38: outcome pins for the truncated-first-line give-up site. */
     RUN(r38_truncated_first_line_is_not_fully_visible);

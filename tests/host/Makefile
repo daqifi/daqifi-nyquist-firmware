@@ -234,7 +234,7 @@ SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 #   POLICY         we determined the answer, and it is a refusal
 SD1124_TOK_NOTE   := note
 SD1124_TOK_FAULT  := unparsable unreadable
-SD1124_TOK_POLICY := alias authpath exists foreign mfstname nonascii notafile notours ourpart scope
+SD1124_TOK_POLICY := alias authpath exists mfstname nonascii notafile notours ourpart scope
 
 # ⛔ 9 -> 10 at #1124 r30 (RESIDUAL 2 CLOSED, audit HIGH :3311 x3 rounds):
 # sd_ScanBaseAndNameSubdir builds `<base>/<the configured name's subdirectory
@@ -243,7 +243,9 @@ SD1124_TOK_POLICY := alias authpath exists foreign mfstname nonascii notafile no
 # already correct -- it takes SdManifest_CanonicalDirLen(base) and formats
 # "%.*s/%.*s", so it is the ordinary canonical-join class and moves BOTH
 # counters, which is what this ledger expects of a well-formed new site.
-SD1124_CANON := 10
+# 10 -> 8 at #1367: the foreign scan's two joins left with it
+# (sd_ScanOneDirectory's manifest path and r30's sd_ScanBaseAndNameSubdir).
+SD1124_CANON := 8
 # ⛔⛔ r22: THE TWO COUNTERS NOW LEGITIMATELY DIVERGE, and that needs saying
 # out loud because this ledger's whole premise was that they move TOGETHER --
 # "a new site moving only ONE of them is the defect this pin exists to catch".
@@ -266,7 +268,11 @@ SD1124_CANON := 10
 # ("<dir>/" is dirLen + 1 bytes) and formats nothing from it -- the r22 class,
 # accessor +1, joins +0. Its paths come from sd_BuildBucketPath, which is
 # already one of the counted canonical joins.
-SD1124_ACC   := 12
+# 12 -> 8 at #1367: the scan's four accessor calls left with it -- its two
+# joins (see SD1124_CANON) and its two join-free length uses (r22's parent
+# walk in sd_ScanForeignManifests, r40's sd_NextTargetDirLessOneBucket). Joins
+# and accessor calls are equal again.
+SD1124_ACC   := 8
 
 # #981 (post-audit): compiles and RUNS the ENTIRE real SDCardWrite() --
 # signature through closing brace, extracted verbatim from $(SD_MANAGER_SRC)
@@ -734,18 +740,14 @@ RECIPES := Makefile
 # BUILD rather than being left to the bench.
 MANIFEST_BIN := run_924_tests
 GATE1124_BIN := run_1124_tests
-# #1124 r40 findings 2 and 3: the REAL scan-directory enumeration and the
-# rotation-suffix parse, spliced verbatim out of $(SD_MANAGER_SRC) by
-# splice_c_funcs.py and run against host filesystem stand-ins -- behaviour,
-# not a model and not a text pin. See test_1124_r40_real_scan.c.
+# #1124 r40 finding 3: the REAL rotation-suffix parse, spliced verbatim out of
+# $(SD_MANAGER_SRC) by splice_c_funcs.py and run against a host filesystem
+# stand-in -- behaviour, not a model and not a text pin. See
+# test_1124_r40_real_scan.c. (Finding 2's scan-directory functions left with
+# the foreign-manifest scan, #1367.)
 REALSCAN1124_BIN := run_1124_r40_real_scan
 REALSCAN1124_GEN := gen_1124_r40_splice.h
-REALSCAN1124_FUNCS := sd_leafExtension sd_BuildBucketPath sd_DirLeafIsBucket \
-                      sd_NameSubdirChainLen sd_ScanBaseAndNameSubdir \
-                      sd_BuildTargetDir typedef:sd_LessOneBucketCursor \
-                      sd_NextTargetDirLessOneBucket \
-                      sd_ScanForeignManifests \
-                      sd_NameIsRotationPartOfExistingManifest
+REALSCAN1124_FUNCS := sd_leafExtension sd_NameIsRotationPartOfExistingManifest
 # #1368: the stale-manifest inspector, run for real (see test_1368_inspector_real.c).
 INSP1368_GEN := gen_1368_inspector_splice.h
 INSP1368_BIN := run_1368_inspector_real
@@ -2145,7 +2147,9 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	@# sequence EXISTS cannot see something inserted EARLIER; the mutant came
 	@# back <<NO ERROR>>, i.e. the pin was present and not effective.
 	@#
-	@# So the invariant is expressed as what it actually is: these three writes
+	@# (#1367 removed the scan flag; the grant and its subject remain.)
+	@#
+	@# So the invariant is expressed as what it actually is: these writes
 	@# must fall inside the FIRST critical section after the arm. The slice runs
 	@# from the arm-kind branch to the first taskEXIT_CRITICAL(), and every
 	@# write must be in it. An early unlock truncates the slice and the writes
@@ -2160,13 +2164,12 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	 ok=1; \
 	 test -s /tmp/.sd1124_cs.$$$$ || ok=0; \
 	 for w in 'gSDCardData.overwriteAuthorizedForSession = granted;' \
-	          'gSDCardData.overwriteAuthorizedManifest' \
-	          'gSDCardData.foreignScanPending = true;'; do \
+	          'gSDCardData.overwriteAuthorizedManifest'; do \
 	   grep -qF -- "$$w" /tmp/.sd1124_cs.$$$$ || ok=0; \
 	 done; \
 	 rm -f /tmp/.sd1124_cs.$$$$; \
 	 test "$$ok" -eq 1 \
-	  || { echo "ERROR: #1124 r21: the grant, its subject and the scan flag are"; \
+	  || { echo "ERROR: #1124 r21: the grant and its subject are"; \
 	       echo "       no longer all inside the FIRST critical section after the"; \
 	       echo "       arm, so they are not one atomic transition. A reader can"; \
 	       echo "       then observe a grant whose subject is still the previous"; \
@@ -2194,69 +2197,10 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	   *) echo "ERROR: #1124 r21: the subject-mismatch refusal reason is gone."; \
 	      exit 1;; \
 	 esac
-	@# ⛔⛔ PIN 13 -- r21 ITEM 3: THE SCAN MUST NOT RUN AT THE ARM.
-	@#
-	@# FF_FS_REENTRANT is 0, so FatFs is NOT thread-safe, and the arm runs on
-	@# the SCPI/streaming task while every other filesystem access in this
-	@# module runs on app_SDCardTask. Calling the scan from the arm would race
-	@# the SD task inside FatFs -- a defect no test on either side would show,
-	@# because each side is individually correct.
-	@#
-	@# A COUNT, not a file-wide absence: the scan has two legitimate call sites
-	@# (the prefilter and the per-open decision) and both are in
-	@# sd_TargetSafeToOpenForWrite, so "does not appear" is the wrong assertion
-	@# and would fire on correct code. The count is the invariant, and the
-	@# reentrancy premise is re-read from ffconf.h rather than trusted, because
-	@# the whole argument collapses if someone turns it on.
-	@ffr=`sed -n 's/^[[:space:]]*#define[[:space:]]\{1,\}FF_FS_REENTRANT[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' ../../firmware/src/config/default/system/fs/fat_fs/file_system/ffconf.h | head -1`; \
-	 if [ -z "$$ffr" ]; then \
-	   echo "ERROR: #1124 r21 PIN 13 could not read FF_FS_REENTRANT from"; \
-	   echo "       ffconf.h. The premise behind running the scan on the SD"; \
-	   echo "       task is unverified; refusing to pass on an unread value."; \
-	   exit 1; \
-	 fi; \
-	 if [ "$$ffr" != "0" ]; then \
-	   echo "ERROR: #1124 r21 PIN 13: FF_FS_REENTRANT is now $$ffr, not 0."; \
-	   echo "       FatFs reentrancy changed, so re-derive where the"; \
-	   echo "       foreign-record scan may run. This pin exists because the"; \
-	   echo "       placement is a CONSEQUENCE of that setting, not a style"; \
-	   echo "       choice -- do not simply update the number."; \
-	   exit 1; \
-	 fi; \
-	 n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | grep -c 'sd_ScanForeignManifests('`; \
-	 if [ "$$n" != "3" ]; then \
-	   echo "ERROR: #1124 r21 PIN 13: expected 3 mentions of"; \
-	   echo "       sd_ScanForeignManifests (1 definition + 2 call sites, both"; \
-	   echo "       in sd_TargetSafeToOpenForWrite), found $$n. A new call site"; \
-	   echo "       is the thing this pin is for: if it is in the arm path, it"; \
-	   echo "       runs FatFs from the wrong task (FF_FS_REENTRANT is 0)."; \
-	   exit 1; \
-	 fi
-	@# ⛔ PIN 14 -- r21 ITEM 3, CONSTRAINT (b): THE PARSER NEVER TRUSTS THE
-	@# MANIFEST. Every doubt is FAULT, which the caller turns into a refusal.
-	@# The failure this guards is the attractive one: "skip the unparseable
-	@# line and carry on", which makes a corrupt manifest read as one recording
-	@# NOTHING -- a clean-bill generator over exactly the input that should
-	@# refuse. Each bound is pinned by its own diagnostic so a dropped one
-	@# names itself.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 for probe in \
-	   "if (got == (size_t)-1) {" \
-	   "if (lineLen >= (sizeof(line) - 1u)) {" \
-	   "if (sep == NULL || sep == line) {" \
-	 ; do \
-	   case "$$pp" in \
-	     *"$$probe"*) ;; \
-	     *) echo "ERROR: #1124 r21 PIN 14: the manifest parser lost a bound."; \
-	        echo "       Missing: $$probe"; \
-	        echo "       Every one of these must REFUSE (SD_INSPECT_FAULT), not"; \
-	        echo "       skip. A manifest that cannot be parsed is not a"; \
-	        echo "       manifest that records nothing."; \
-	        exit 1;; \
-	   esac; \
-	 done
-	@# ⛔⛔ PIN 15 -- r21 CONSTRAINT (c): SINGLE-SESSION EXCLUSIVITY, THE
-	@# PREMISE THE ONCE-PER-SESSION PREFILTER RESTS ON.
+	@# ⛔⛔ PIN 15 -- r21 CONSTRAINT (c): SINGLE-SESSION EXCLUSIVITY. Written
+	@# for the foreign scan's once-per-session prefilter (removed by #1367);
+	@# kept because the overwrite grant's path binding cites it as its first
+	@# line of defence (sd_TargetSafeToOpenForWrite).
 	@#
 	@# The prefilter is paid once and latched, which is only sound if no FOREIGN
 	@# manifest can appear mid-session. Nothing creates a manifest except a
@@ -2274,32 +2218,29 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	   *) echo "ERROR: #1124 r21 PIN 15: sd_card_manager_TryClaim no longer"; \
 	      echo "       decides the claim from BOTH the claim flag and the busy"; \
 	      echo "       predicate inside one critical section (#829)."; \
-	      echo "       Single-session exclusivity is the premise that lets the"; \
-	      echo "       r21 foreign-manifest prefilter run ONCE per session and"; \
-	      echo "       latch its answer. Weaken this and that answer goes stale"; \
-	      echo "       with no symptom: a manifest appearing mid-session is"; \
-	      echo "       never seen, and its records can be truncated."; \
+	      echo "       Single-session exclusivity is what stops a concurrent"; \
+	      echo "       SD:FILE/SD:DIR moving a running session's name, and the"; \
+	      echo "       overwrite grant's path binding relies on it."; \
 	      exit 1;; \
 	 esac; \
 	 case "$$pp" in \
 	   *"if (gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_NONE) { return true; }"*) ;; \
 	   *) echo "ERROR: #1124 r21 PIN 15: sd_card_manager_IsBusyLocked no longer"; \
 	      echo "       reports busy on an active mode, so a second session could"; \
-	      echo "       arm while one is running. See the note above: this is the"; \
-	      echo "       premise behind latching the prefilter answer."; \
+	      echo "       arm while one is running."; \
 	      exit 1;; \
 	 esac
 	@# ⛔ PIN 16 -- r21: THE AUTHORISATION IS ON THE #409 RETAINED-RAM SCRUB
 	@# LIST. gSDCardData does not get its compile-time zero across an MCLR or an
 	@# IPE flash (the #924 paragraph in sd_card_manager_Init says so), so the
 	@# flag that decides whether an existing file is DESTROYED can come up set
-	@# with no client having asked. All four fields are pinned together: the
-	@# grant, its subject, and both scan flags.
+	@# with no client having asked. Both fields are pinned together: the
+	@# grant and its subject. (#1367 removed the two scan flags.)
 	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
 	 case "$$pp" in \
-	   *"gSDCardData.overwriteAuthorizedForSession = false; gSDCardData.overwriteAuthorizedManifest[0] = '\\0'; gSDCardData.foreignScanPending = false; gSDCardData.foreignManifestsPresent = false;"*) ;; \
+	   *"gSDCardData.overwriteAuthorizedForSession = false; gSDCardData.overwriteAuthorizedManifest[0] = '\\0';"*) ;; \
 	   *) echo "ERROR: #1124 r21 PIN 16: the overwrite authorisation and its"; \
-	      echo "       scan state are no longer scrubbed in sd_card_manager_Init."; \
+	      echo "       its subject are no longer scrubbed in sd_card_manager_Init."; \
 	      echo "       They live in gSDCardData, which that function's own #924"; \
 	      echo "       comment says does NOT keep its compile-time zero across"; \
 	      echo "       an MCLR or a flash -- so a device could boot already"; \
@@ -2324,8 +2265,9 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	@#
 	@# Token -> reason: exists=TARGET_EXISTS, unreadable=TARGET_UNREADABLE,
 	@# notours/ourpart=MANIFEST_NOT_OURS, authpath=AUTH_PATH_CHANGED,
-	@# foreign=FOREIGN_RECORD, unparsable=MANIFEST_UNPARSABLE,
-	@# notafile=NAME_NOT_A_FILE, note=not a refusal.
+	@# unparsable=the #1368 inspector's unseen first line (a FAULT),
+	@# notafile=NAME_NOT_A_FILE, note=not a refusal. (foreign=FOREIGN_RECORD
+	@# left with the foreign-manifest scan, #1367.)
 	@# r21 audit: BOTH files are scanned now. The audit's scope fixes put
 	@# [SD1124] lines in SCPIStorageSD.c, and a contract that covers only one
 	@# of the two files a client can see lines from is not a contract.
@@ -2392,219 +2334,6 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	     exit 1; \
 	   fi; \
 	 done
-	@# ⛔⛔ PIN 18 -- THE BIT IS A NECESSARY CONDITION, NEVER THE DECISION.
-	@#
-	@# r25: the GATE widened (an index above the bitset's range also owes the
-	@# exact check -- audit :2890), so the key moved to the gate's TAIL. The
-	@# invariant is unchanged and is what the key still asserts: whatever decides
-	@# that a check is owed, the thing immediately after it is the EXACT scan.
-	@#
-	@# gForeignPartBits is indexed by PART INDEX, and the index does not
-	@# determine the path: a part goes to <bucket>/<stem>-<N><ext>, and which
-	@# bucket depends on how full the buckets are when it is opened, which the
-	@# once-per-session pass cannot know. So `D/exp-1.csv` (a foreign session
-	@# whose BASE name was exp-1.csv) and `D/P001/exp-1.csv` (our part 1 after
-	@# bucket 0 filled) share dir, stem, ext and index and are DIFFERENT FILES.
-	@#
-	@# Refusing on the bit alone would therefore refuse sessions that are fine,
-	@# and it is the tempting simplification -- it deletes the second scan and
-	@# every test of the refusal still passes, because the refusal still happens
-	@# in the cases those tests cover. This pins that the bit only GATES the
-	@# exact comparison, and that the refusal reason is set from the scan's
-	@# result and not from the bit.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"&& gSDCardData.foreignAboveLimitRecord))) { const sd_InspectResult rec = sd_ScanForeignManifests(dataPath);"*) ;; \
-	   *) echo "ERROR: #1124 r21 PIN 18: a set foreign-part bit no longer gates"; \
-	      echo "       an EXACT scan of the real target path. The bit is only a"; \
-	      echo "       necessary condition -- the part index does not determine"; \
-	      echo "       the path, because the bucket is not known when the bits"; \
-	      echo "       are built. Refusing on the bit alone refuses sessions"; \
-	      echo "       that are correct, and every refusal test still passes."; \
-	      exit 1;; \
-	 esac
-	@# ⛔⛔ PIN 19 -- THE INDEX PASS READS EVERY FOREIGN MANIFEST.
-	@#
-	@# The pass this replaced was a PREFILTER and stopped at the first foreign
-	@# manifest, because one was enough to answer "is a content read owed?".
-	@# The index pass answers a different question -- WHICH indices are claimed
-	@# -- so stopping early leaves the bitset a partial record of what is
-	@# claimed. That is a MISSED COLLISION, not a slow scan, and it is silent:
-	@# every test with one foreign manifest still passes.
-	@#
-	@# Pinned as the ABSENCE of the old early exit in the walker, plus the
-	@# presence of the loop's own terminator, so the arm cannot pass by having
-	@# nothing to look at.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"if (needle == NULL) { out = SD_INSPECT_HAZARD; break; }"*) \
-	      echo "ERROR: #1124 r21 PIN 19: the index pass stops at the FIRST"; \
-	      echo "       foreign manifest again. That was correct for the old"; \
-	      echo "       presence prefilter and is wrong now: the bitset would be"; \
-	      echo "       a PARTIAL record of which part indices are claimed, so a"; \
-	      echo "       collision recorded in a later manifest is never checked."; \
-	      echo "       Silent -- every test with one foreign manifest passes."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"out = sd_ManifestRecordsName(path, needle); }"*) ;; \
-	   *) echo "ERROR: #1124 r21 PIN 19: the walker no longer ends its loop by"; \
-	      echo "       scanning each manifest, so the absence arm above is"; \
-	      echo "       checking a loop that may not exist."; \
-	      exit 1;; \
-	 esac
-	@# ⛔ PIN 20 -- A FAULTED PASS LEAVES NO BITS BEHIND. A pass that gave up
-	@# half way has recorded SOME indices and not others, and those bits are
-	@# indistinguishable from a complete answer. Using them would turn one
-	@# refused open into a session that silently checks only part of what is
-	@# claimed, so the bits are cleared on the fault path as well as before the
-	@# pass.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"if (pass != SD_INSPECT_CLEAR) { sd_ForeignBitsClear();"*) ;; \
-	   *) echo "ERROR: #1124 r21 PIN 20: a FAULTED index pass no longer clears"; \
-	      echo "       the bitset, so a partially-filled set could be read as a"; \
-	      echo "       complete answer."; \
-	      exit 1;; \
-	 esac
-	@# ⛔⛔ PIN 21 -- r21 AUDIT HIGH (:2915): NO CAP ON THE MANIFEST COUNT.
-	@#
-	@# This is the INVERSE of a pin: it asserts an absence, because the bound it
-	@# forbids is one PIN 14 used to require. r21 shipped
-	@# SD_FOREIGN_SCAN_MAX_MANIFESTS = 16 with a FAULT past it, and a FAULT is a
-	@# refusal -- so after 17 short sessions in ONE directory (34 files, well
-	@# under MAX_DIR_FILES) every later capture was disarmed, opt-in or not. The
-	@# guard meant to protect ordinary logging broke it.
-	@#
-	@# ⭐ THE RULE: A COUNT OF PRE-EXISTING WORK MUST NEVER REFUSE A NEW
-	@# SESSION. Using more of the card is not a fault condition. The cost is
-	@# bounded by the per-manifest line/byte caps and by the directory itself,
-	@# which #689 rolls at MAX_DIR_FILES entries -- neither of which refuses in
-	@# the ordinary case, which is exactly what the deleted cap lacked.
-	@#
-	@# ⚠ PINNED ON THE PROPERTY, NOT ON THE MACRO NAME -- mutant R49 is why.
-	@# The first version only counted mentions of
-	@# SD_FOREIGN_SCAN_MAX_MANIFESTS, so a cap written with a LITERAL
-	@# (`if (++manifests > 16u)`) reintroduced the whole defect and the pin
-	@# passed clean. The name is incidental; what matters is that the counter
-	@# is never COMPARED. So: the increment must stand alone as a statement,
-	@# and the counter must appear in no relational test at all.
-	@# ⛔⛔⛔ r30 RE-KEYED THIS PIN TWICE IN ONE ROUND, AND THE SECOND TIME IS
-	@# THE INTERESTING ONE.
-	@#
-	@# The counter was deleted (declared, incremented, never read, with a
-	@# comment claiming a log that did not exist), so the old arm -- which
-	@# required `manifests++;` to exist -- failed on a correct change. My first
-	@# rewrite asserted the IDENTIFIER's ABSENCE instead. Mutants R49/R55 then
-	@# showed that is still a SYMBOL key: a cap written with any other variable
-	@# name (`if (++nFound > 16u)`) passes an absence check on `manifests`
-	@# cleanly, and the whole defect is back.
-	@#
-	@# ⭐ THE QUESTION IS "CAN A COUNT OF PRE-EXISTING WORK REFUSE A SESSION?",
-	@# and in this scan a refusal is a FAULT. So the key is the scan's FAULT
-	@# SOURCES, enumerated and counted -- any new one, under any variable name,
-	@# moves the number. That is the property; the identifier never was.
-	@#
-	@# FIVE, in sd_ScanOneDirectory, and each is a filesystem fault rather than
-	@# a quantity:
-	@#   1. our own manifest path cannot be built  (return)
-	@#   2. SYS_FS_DirOpen failed, not absent      (return)
-	@#   3. the directory did not terminate within SD_FOREIGN_SCAN_MAX_DIR_ENTRIES
-	@#   4. SYS_FS_DirRead failed
-	@#   5. a candidate's path exceeds SD_SCAN_PATH_MAX                (r36)
-	@# ⚠ 3 IS A COUNT, and it is the exception that proves the rule: it bounds
-	@# ENTRIES READ, not work pre-existing on the card, and at 65536 a directory
-	@# that has not ended is a filesystem fault. If a sixth appears, decide
-	@# which kind it is before raising this number -- r21 shipped a cap of 16
-	@# manifests with a FAULT past it, so 17 short sessions in one directory
-	@# disarmed every later capture (audit :2915).
-	@#
-	@# ⭐ 5 WAS ADDED AT r36 AND IS THE KIND THIS PIN ALLOWS. It replaced a
-	@# SILENT SKIP: an over-long foreign *.mfst name did not fit the old 88-byte
-	@# buffer, was skipped, set no foreign bit, and rotation then truncated a
-	@# file that manifest had recorded. It is NOT a cap on pre-existing work --
-	@# adding files to the card can never trigger it, because `path` is now
-	@# sized from SYS_FS_FSTAT.fname's own capacity, which makes the branch
-	@# UNREACHABLE BY CONSTRUCTION (two _Static_asserts at SD_SCAN_PATH_MAX's
-	@# definition hold that). It is a fail-closed belt: if the bound is ever
-	@# broken, the scan must refuse loudly rather than under-report a collision.
-	@# ⚠ So this pin now counts a fault source that cannot fire. That is
-	@# deliberate -- the pin's question is "can a COUNT refuse a session?", and
-	@# an unreachable representation fault answers no -- but it means the number
-	@# alone no longer tells you how many faults are REACHABLE.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
-	 body=`printf '%s\n' "$$pp" | awk '/static sd_InspectResult sd_ScanOneDirectory/,/^static sd_InspectResult sd_ScanBaseAndNameSubdir/'`; \
-	 nb=`printf '%s\n' "$$body" | grep -c .`; \
-	 nf=`printf '%s\n' "$$body" | grep -cE 'SD_INSPECT_FAULT'`; \
-	 if [ "$$nb" -lt 20 ]; then \
-	   echo "ERROR: #1124 r30 PIN 21: could not slice sd_ScanOneDirectory's body"; \
-	   echo "       ($$nb lines) -- the pin cannot evaluate its invariant, which"; \
-	   echo "       is a FAILURE, not a pass. Did the function or the one after"; \
-	   echo "       it get renamed?"; \
-	   exit 1; \
-	 fi; \
-	 test "$$nf" -eq 5 \
-	  || { echo "ERROR: #1124 r30 PIN 21: the foreign scan has $$nf FAULT sources,"; \
-	       echo "       not the 5 enumerated in this recipe."; \
-	       echo "       A FAULT here IS a refusal, and the rule is that A COUNT"; \
-	       echo "       OF PRE-EXISTING WORK MUST NEVER REFUSE A NEW SESSION."; \
-	       echo "       r21 shipped a cap of 16 manifests with a FAULT past it,"; \
-	       echo "       so 17 short sessions in one directory disarmed every"; \
-	       echo "       later capture (audit :2915)."; \
-	       echo "       ⛔ Keyed on the FAULT COUNT, not on a variable name: an"; \
-	       echo "       earlier version of this pin asserted that the identifier"; \
-	       echo "       'manifests' was absent, and a cap under any other name"; \
-	       echo "       walked straight past it (mutants R49/R55)."; \
-	       echo "       If you added a legitimate filesystem fault, enumerate it"; \
-	       echo "       above and raise the number. If you added a cap on work"; \
-	       echo "       already on the card, do not."; \
-	       exit 1; }
-	@# The old identifier arm is kept as a cheap second signal: the deleted
-	@# counter must not come back by name either.
-	 case "$$pp" in \
-	   *"manifests >"*|*"manifests <"*|*"manifests =="*|*"manifests !="*) \
-	      echo "ERROR: #1124 r21 PIN 21: the manifest COUNT is compared, so it"; \
-	      echo "       can refuse a session. FAULT is a refusal, so a cap here"; \
-	      echo "       disarms every capture in a directory that has simply"; \
-	      echo "       been used a lot -- 17 short sessions, 34 files, and the"; \
-	      echo "       card stops logging (audit :2915). Bound the BYTES per"; \
-	      echo "       manifest; the directory already bounds the count."; \
-	      exit 1;; \
-	 esac
-	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
-	    | grep -c 'SD_FOREIGN_SCAN_MAX_MANIFESTS'`; \
-	 if [ "$$n" != "0" ]; then \
-	   echo "ERROR: #1124 r21 PIN 21: the manifest-count MACRO is back ($$n"; \
-	   echo "       mention(s) of SD_FOREIGN_SCAN_MAX_MANIFESTS)."; \
-	   echo "       A count of pre-existing manifests must never refuse a"; \
-	   echo "       session: FAULT is a refusal, so a cap here disarms every"; \
-	   echo "       capture in a directory that has simply been used a lot."; \
-	   echo "       That was audit finding :2915 -- 17 short sessions, 34 files,"; \
-	   echo "       and the card stops logging. Bound the BYTES per manifest"; \
-	   echo "       instead; the directory already bounds the count."; \
-	   exit 1; \
-	 fi
-	@# ⛔⛔ PIN 22 -- r21 AUDIT MEDIUM (:2909): A .mfst IS IDENTIFIED BY
-	@# CONTENT, NOT BY ITS EXTENSION. `old.mfst` is a legal DATA filename; parsed
-	@# as a manifest it fails, FAULTs, and blocks every later capture in that
-	@# directory, so one ordinarily-named user file became a brick.
-	@#
-	@# ⚠ AND NOT BY PAIRING WITH `X` EITHER, which the audit offered as an
-	@# alternative. A manifest whose data file was DELETED while the manifest
-	@# survived is precisely the stale record this scan was widened to catch, so
-	@# existence-pairing would have skipped it -- fixing the MEDIUM by silently
-	@# reopening the HIGH. The content test is the one the create path already
-	@# trusts for the same question, so there is one notion of "looks like a
-	@# manifest" rather than two free to disagree.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"if (!SdManifest_FirstLineLooksLikeManifest(chunk, got)) {"*) ;; \
-	   *) echo "ERROR: #1124 r21 PIN 22: the foreign scan no longer identifies a"; \
-	      echo "       manifest by its CONTENT before parsing it, so a data file"; \
-	      echo "       named *.mfst FAULTs and disarms every later capture in"; \
-	      echo "       that directory (audit :2909)."; \
-	      exit 1;; \
-	 esac
 	@# ⛔⛔ PIN 23 -- r21 AUDIT HIGH (:2874 / :2905): THE OPT-IN'S SCOPE IS
 	@# NARROWED SO THE SCAN STAYS SOUND.
 	@#
@@ -2874,53 +2603,31 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	   echo "       applies to the read/CRC/delete operands too."; \
 	   exit 1; \
 	 fi
-	@# ⛔⛔⛔ PIN 23g -- r29 AUDIT HIGH (:232): THE TWO MANIFEST-NAME QUESTIONS
-	@# MUST STAY TWO PREDICATES, AND EACH CONSUMER MUST USE ITS OWN.
-	@#
-	@# One string, two questions, OPPOSITE correct answers for the bare
-	@# extension ".mfst":
-	@#   the foreign SCAN  "is this FILE a manifest to READ?"      -> NO
-	@#   the WRITE path    "is this name RESERVED for manifests?"  -> YES
-	@#
-	@# r28 refused a logging name by reusing the SCAN's predicate, whose length
-	@# carve-out answers NO for the bare extension -- so `SD:FILE ".mfst"` was
-	@# accepted, extractBaseFilename gave an empty stem, rotation targeted
-	@# "-1.mfst", and the grant truncated another capture's manifest.
-	@#
-	@# ⭐ AND THE SHARED PREDICATE COULD NOT BE TIGHTENED: dropping the carve-out
-	@# fixes the setter and breaks the scan, which must keep answering NO. So the
-	@# failure mode this pin exists for is a future "unification" that looks like
-	@# a cleanup. Counted PER FILE AND PER PREDICATE, because a single total
-	@# cannot see one consumer switching to the other's question.
+	@# ⛔⛔⛔ PIN 23g -- r29 AUDIT HIGH (:232): EACH WRITE-PATH CONSUMER ASKS
+	@# "IS THIS NAME RESERVED FOR MANIFESTS?", whose answer for the bare
+	@# extension ".mfst" is YES. r28 refused a logging name by reusing the
+	@# foreign scan's predicate, whose length carve-out answered NO for it -- so
+	@# `SD:FILE ".mfst"` was accepted, extractBaseFilename gave an empty stem,
+	@# rotation targeted "-1.mfst", and the grant truncated another capture's
+	@# manifest. (#1367 removed the scan and its predicate.) Counted PER FILE.
 	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
 	 bp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null`; \
-	 mgr_scan=`printf '%s\n' "$$pp" | grep -c 'SdManifest_NameHasManifestExt('`; \
 	 mgr_write=`printf '%s\n' "$$pp" | grep -c 'SdManifest_NameReservedForManifests('`; \
-	 scpi_scan=`printf '%s\n' "$$bp" | grep -c 'SdManifest_NameHasManifestExt'`; \
 	 scpi_write=`printf '%s\n' "$$bp" | grep -c 'SdManifest_NameReservedForManifestsLen('`; \
 	 hdr=`$(CC) -fpreprocessed -E -I$(FW_UTIL) $(FW_UTIL)/SdManifest.h 2>/dev/null \
 	      | grep -c 'SdManifest_NameReservedForManifestsLen('`; \
 	 ok=1; \
-	 test "$$mgr_scan" -eq 1 || ok=0; \
 	 test "$$mgr_write" -eq 1 || ok=0; \
-	 test "$$scpi_scan" -eq 0 || ok=0; \
 	 test "$$scpi_write" -eq 1 || ok=0; \
 	 test "$$hdr" -ge 2 || ok=0; \
 	 test "$$ok" -eq 1 \
-	  || { echo "ERROR: #1124 r29 PIN 23g: a manifest-name consumer is asking the"; \
-	       echo "       WRONG question, or the two predicates were unified."; \
-	       echo "         manager, SCAN predicate  (NameHasManifestExt):      $$mgr_scan (expect 1)"; \
-	       echo "         manager, WRITE predicate (NameReservedForManifests): $$mgr_write (expect 1)"; \
-	       echo "         SCPI,    SCAN predicate  (must not appear):          $$scpi_scan (expect 0)"; \
-	       echo "         SCPI,    WRITE predicate (…Len, the setter):         $$scpi_write (expect 1)"; \
-	       echo "         header, definition + use of the WRITE predicate:     $$hdr (expect >= 2)"; \
-	       echo "       They differ on exactly one input -- the bare \".mfst\" --"; \
-	       echo "       and that input is the r29 HIGH: reserved as a logging"; \
-	       echo "       target, NOT a manifest to read. Tightening the scan's"; \
-	       echo "       predicate to fix the setter BREAKS the scan, which must"; \
-	       echo "       keep answering NO (its contents would otherwise decide a"; \
-	       echo "       refusal). Two questions, two predicates, named after the"; \
-	       echo "       questions so the next reader cannot pick the wrong one."; \
+	  || { echo "ERROR: #1124 r29 PIN 23g: a write-path consumer stopped asking"; \
+	       echo "       whether a name is RESERVED for manifests."; \
+	       echo "         manager (NameReservedForManifests):          $$mgr_write (expect 1)"; \
+	       echo "         SCPI    (NameReservedForManifestsLen, setter): $$scpi_write (expect 1)"; \
+	       echo "         header, definition + use:                    $$hdr (expect >= 2)"; \
+	       echo "       The bare \".mfst\" must be refused as a logging target:"; \
+	       echo "       its empty stem makes rotation write \"-1.mfst\"."; \
 	       exit 1; }
 	@# ⛔⛔ PIN 24 -- r21 AUDIT HIGH (:972): THE DIRECTORY GENERATION IS
 	@# SNAPSHOTTED BEFORE THE RESOLUTION AND RE-CHECKED AT THE COMMIT.
@@ -2954,277 +2661,6 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	        exit 1;; \
 	   esac; \
 	 done
-	@# ⛔⛔ PIN 25 -- r22 AUDIT MEDIUM (:2871): AN INDEX PAST OUR PART LIMIT IS
-	@# SKIPPED, NOT FAULTED.
-	@#
-	@# r21 asserted-and-FAULTed, reasoning that this session cannot produce such
-	@# an index so a recorded one "cannot occur". The premise was right and the
-	@# conclusion backwards: the record is not OURS, and a foreign session is
-	@# entitled to a file called exp-5000.csv. FAULT is a refusal, so one such
-	@# record disarmed every capture in the directory.
-	@#
-	@# ⛔⛔ r25 REWROTE THIS PIN, BECAUSE ITS FIRST FORM PINNED A DEFECT. It
-	@# asserted "an over-limit index is SKIPPED" as exact text -- and r25 found
-	@# that to be a FALSE NEGATIVE: fileCounter is NOT bounded by bucket
-	@# capacity (the existing-target reopen path suppresses the roll and the
-	@# count that drives it), so an index above the bitset CAN be ours, and
-	@# skipping it misses the collision silently.
-	@#
-	@# ⭐ So this pin was DEFENDING the bug, exactly as test_924's "index 0
-	@# cannot be in a bucket" row did one round earlier. A guard written at the
-	@# same time as the code it guards inherits that code's wrong premise and
-	@# then makes it look deliberate. The surviving half of the invariant is the
-	@# half that was always right: an over-limit index must not FAULT.
-	@#
-	@# ⭐ THE GENERAL RULE, and the reason this is pinned rather than just
-	@# fixed: "this cannot happen, so assert" is only safe when the impossible
-	@# thing is OURS TO PRODUCE. For anything a FOREIGN file may legitimately be,
-	@# the fail-closed branch is a denial of service. Second instance in two
-	@# rounds (the manifest-count cap was the first).
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"gSDCardData.foreignAboveLimitRecord = true;"*) ;; \
-	   *) echo "ERROR: #1124 r25 PIN 25: an index past SD_FOREIGN_PART_LIMIT no"; \
-	      echo "       longer routes to the exact check. Skipping it is a FALSE"; \
-	      echo "       NEGATIVE (audit :2890) -- fileCounter is not bounded by"; \
-	      echo "       bucket capacity, because the reopen path suppresses the"; \
-	      echo "       roll and the count that drives it, so such an index CAN be"; \
-	      echo "       ours. Faulting on it is also wrong (audit :2871). It must"; \
-	      echo "       set foreignAboveLimitRecord and let the open decide."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"if (idx < SD_FOREIGN_PART_LIMIT) { sd_ForeignBitSet(idx); } else {"*) ;; \
-	   *) echo "ERROR: #1124 r25 PIN 25: the index pass no longer splits in-range"; \
-	      echo "       from above-range indices. In-range sets a bit; above-range"; \
-	      echo "       must be remembered, not dropped and not faulted."; \
-	      exit 1;; \
-	 esac
-	@# ⛔⛔ PIN 26 -- r22 AUDIT MEDIUM (:2930): A BUCKET-SHAPED CONFIGURED
-	@# DIRECTORY ALSO SCANS ITS PARENT, FOR EVERY SESSION.
-	@#
-	@# r21 narrowed the OPT-IN away from this layout, which closed truncation and
-	@# left CREATION open -- and creation needs no opt-in. With SD:DIR = D/P001, a
-	@# part that a session configured at D wrote into the bucket has its owner
-	@# manifest in D; delete the part, log ordinarily into the bucket, and the
-	@# parent's record starts describing our bytes with nothing having refused.
-	@#
-	@# Both halves are pinned with SEPARATE diagnostics (26a / 26b): the parent
-	@# walk EXISTS, and it passes isOwnDir FALSE. One message for both would
-	@# make a mutant that drops the walk and a mutant that mis-sets the flag
-	@# indistinguishable, and the second would then prove nothing the first did
-	@# not -- the PIN 23a/23b lesson.
-	@# ⛔⛔⛔ r30 REWROTE ALL THREE ARMS, because all three keyed on the
-	@# `isOwnDir` FLAG and the flag is DELETED.
-	@#
-	@# The flag selected whether the own-manifest exclusion ran, and the
-	@# exclusion compared the manifest LEAF. r30 audit HIGH (:3141) showed both
-	@# keys wrong: SD:FILE "P001/exp.csv" puts our manifest in `D/P001`, which
-	@# is scanned as a BUCKET CHILD with the flag false, so our own write-open
-	@# manifest was opened, FatFs returned FR_LOCKED (FF_FS_LOCK is 10) and the
-	@# capture was killed. The exclusion is now by FULL PATH, which is correct
-	@# in every directory and needs no flag -- so the flag is gone rather than
-	@# fixed.
-	@#
-	@# ⭐ These are arms 3, 4 and 5 of this row's pins to fire on a CORRECT
-	@# change, every one of them keyed on a symbol rather than on the question.
-	@# The questions, which is what they now assert:
-	@#   26a  is the PARENT scanned at all?            (audit :2930)
-	@#   26b  is our own manifest excluded by FULL PATH, with no flag able to
-	@#        select a weaker comparison?               (audit :3141)
-	@#   26c  is the CONFIGURED directory scanned?
-	@#   26d  does EVERY base also get the configured name's subdirectory
-	@#        chain?                                    (audit :3311, x3 rounds)
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"sd_ScanBaseAndNameSubdir(parent,"*) ;; \
-	   *) echo "ERROR: #1124 r22 PIN 26a: the PARENT walk is gone."; \
-	      echo "       A bucket-shaped configured directory must also scan its"; \
-	      echo "       parent (audit :2930), or the DEFAULT path can recreate a"; \
-	      echo "       part the parent's manifest still records -- no opt-in"; \
-	      echo "       involved, so no opt-in test can see it."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"if (SdManifest_PathsEqualCaseInsensitive(path, ownPath)) { continue; }"*) ;; \
-	   *) echo "ERROR: #1124 r30 PIN 26b: our own manifest is no longer excluded"; \
-	      echo "       by FULL PATH. Expected, on the flattened text:"; \
-	      echo "         if (SdManifest_PathsEqualCaseInsensitive(path, ownPath))"; \
-	      echo "       A LEAF comparison is not equivalent: with SD:FILE"; \
-	      echo "       \"P001/exp.csv\" our manifest sits in a scanned BUCKET, and"; \
-	      echo "       opening it returns FR_LOCKED (FF_FS_LOCK is 10), which"; \
-	      echo "       FAULTS the scan and kills our own capture (audit :3141)."; \
-	      echo "       A full path also still reads a same-leaf manifest in the"; \
-	      echo "       PARENT, which is the record :2930 scans the parent FOR --"; \
-	      echo "       so the two invariants are satisfied by ONE comparison and"; \
-	      echo "       need no flag to choose between them."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"static sd_InspectResult sd_ScanOneDirectory(const char *dir, const char *needle)"*) ;; \
-	   *) echo "ERROR: #1124 r30 PIN 26b: sd_ScanOneDirectory's SIGNATURE grew a"; \
-	      echo "       parameter again. Pinned by signature, the way PIN 27 pins"; \
-	      echo "       PartIndexOf's missing fault channel: a flag that selects"; \
-	      echo "       between a correct and an incorrect comparison is an"; \
-	      echo "       invitation to pass the wrong one, so the correct version"; \
-	      echo "       must be the ONLY one reachable."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"sd_ScanBaseAndNameSubdir(dir, needle)"*) ;; \
-	   *) echo "ERROR: #1124 r22 PIN 26c: the configured directory is no longer"; \
-	      echo "       scanned."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"if (!sd_BuildTargetDir(out, outLen, dir, c->bucket, file, chainLen)) {"*"out = sd_ScanOneDirectory(tdir, needle);"*) ;; \
-	   *) echo "ERROR: #1124 r40 PIN 26e: the target-directory scan no longer"; \
-	      echo "       reads a directory built WITH the name's subdirectory chain."; \
-	      echo "       sd_ScanForeignManifests reads each directory that"; \
-	      echo "       sd_NextTargetDirLessOneBucket yields -- the one direct call"; \
-	      echo "       outside the wrapper, correct only because sd_BuildTargetDir"; \
-	      echo "       has already appended the"; \
-	      echo "       chain; routing it through the wrapper would append it twice."; \
-	      exit 1;; \
-	 esac; \
-	 n1=`printf '%s\n' "$$pp" | grep -o 'sd_ScanOneDirectory(' | wc -l`; \
-	 n2=`printf '%s\n' "$$pp" | grep -o 'sd_ScanBaseAndNameSubdir(' | wc -l`; \
-	 test "$$n1" -eq 4 && test "$$n2" -eq 4 \
-	  || { echo "ERROR: #1124 r30 PIN 26d: a scan base BYPASSES the configured"; \
-	       echo "       name's subdirectory chain."; \
-	       echo "         sd_ScanOneDirectory( occurrences:      $$n1 (expect 4:"; \
-	       echo "           the definition, the TWO calls inside the wrapper, and"; \
-	       echo "           r40's target-directory scan, pinned by 26e)"; \
-	       echo "         sd_ScanBaseAndNameSubdir( occurrences:  $$n2 (expect 4:"; \
-	       echo "           the definition plus the THREE bases)"; \
-	       echo "       Every base must go through sd_ScanBaseAndNameSubdir, or"; \
-	       echo "       that base misses <base>/<name's subdirectory chain> --"; \
-	       echo "       where a session configured with SD:FILE \"sub/exp.csv\""; \
-	       echo "       actually keeps its manifest. That gap was reported HIGH"; \
-	       echo "       in THREE consecutive rounds (r28 :3113, r29 and r30"; \
-	       echo "       :3311, both legs each time) while it sat in the PR as a"; \
-	       echo "       documented residual, which is why it is now closed and"; \
-	       echo "       pinned per-base rather than per-call-site."; \
-	       exit 1; }
-	@# ⛔⛔ PIN 27 -- r23 AUDIT MEDIUM (:424): A FOREIGN NAME CANNOT FAULT THE
-	@# SCAN. SdManifest_PartIndexOf has NO fault return, by signature.
-	@#
-	@# It had a `bool *fault` out-param, set when an index would not fit a
-	@# uint32_t, and the caller turned that into a refusal -- so a foreign file
-	@# called exp-4294967296.csv disarmed every capture in the directory. The
-	@# parameter is REMOVED rather than left always-false, because an out-param
-	@# that can never be true still invites the next reader to add a case to it.
-	@#
-	@# ⭐ THE PROPERTY, pinned by SIGNATURE so it cannot be re-added quietly: a
-	@# NAME is an INPUT. Its length, its digits and its spelling are the outside
-	@# world's choice, and none of them is an error condition for us. Only
-	@# unreadable or unparseable manifest CONTENT may fault. Three consecutive
-	@# rounds produced three violations (a manifest COUNT cap, an over-limit
-	@# index, an overflowing index), every one a fail-closed branch reasoning
-	@# about someone else's name using our own limits.
-	@# ⚠ Both arms read COMMENT-STRIPPED text. The signature arm always did;
-	@# the header arm did not, and fired immediately on this pin's own
-	@# explanation of the parameter it forbids -- a pin tripped BY prose, the
-	@# mirror of a pin satisfied by it. Same remedy either way: measure the
-	@# translation unit, not the file.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"SdManifest_PartIndexOf( line, gpSDCardSettings->directory, gpSDCardSettings->file);"*) ;; \
-	   *) echo "ERROR: #1124 r23 PIN 27: the index pass no longer calls"; \
-	      echo "       SdManifest_PartIndexOf with exactly three arguments, so a"; \
-	      echo "       fault channel may have come back (audit :424). A foreign"; \
-	      echo "       NAME must never fault the scan -- only unreadable or"; \
-	      echo "       unparseable CONTENT may."; \
-	      exit 1;; \
-	 esac; \
-	 n=`$(CC) -fpreprocessed -E $(FW_UTIL)/SdManifest.h 2>/dev/null \
-	    | grep -c 'bool \*fault'`; \
-	 if [ "$$n" != "0" ]; then \
-	   echo "ERROR: #1124 r23 PIN 27: SdManifest.h declares a fault out-param"; \
-	   echo "       again ($$n occurrence(s)). An index that does not fit, or"; \
-	   echo "       exceeds our part range, means NOT OURS -- skip it. One"; \
-	   echo "       session produces at most"; \
-	   echo "       (MAX_BUCKET + 1) * MAX_DIR_FILES = 4160 parts."; \
-	   exit 1; \
-	 fi
-	@# ⛔⛔ PIN 28 -- r23 AUDIT HIGH (:2980) + r22 (:2930): THE SCAN COVERS EVERY
-	@# PLACE #689 PUTS A MANIFEST, AND BOTH DIRECTIONS ARE PINNED.
-	@#
-	@# A manifest is only created in the directory its session had CONFIGURED,
-	@# and #689 puts data in that directory and in its immediate P### children,
-	@# never deeper and never nested. So a manifest that could name one of OUR
-	@# files lives in exactly three places: our directory, its PARENT when ours
-	@# is a bucket, or our immediate bucket CHILDREN. 2 and 3 are mirrors and
-	@# only one can apply -- if we are in a bucket we look up, else we look down.
-	@# That exhausts the layout instead of adding a case to a list, which is what
-	@# separates this from the four naming rules rounds 16-19 produced.
-	@#
-	@# Separate diagnostics per direction, so a mutant that drops one is not
-	@# indistinguishable from one that drops the other.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"out = sd_ScanBaseAndNameSubdir(parent, needle);"*) ;; \
-	   *) echo "ERROR: #1124 PIN 28a: the UPWARD scan is gone. A session whose"; \
-	      echo "       configured directory IS a bucket must read the parent,"; \
-	      echo "       which owns the records written into that bucket"; \
-	      echo "       (audit :2930)."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"out = sd_ScanBaseAndNameSubdir(child, needle);"*) ;; \
-	   *) echo "ERROR: #1124 PIN 28b: the DOWNWARD scan is gone. A session at the"; \
-	      echo "       top of a bucket set must read its immediate P### children,"; \
-	      echo "       where a session configured THERE recorded files our own"; \
-	      echo "       rotation will write to (audit :2980)."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"for (b = 1u; (b <= SD_CARD_MANAGER_MAX_BUCKET) && (out == SD_INSPECT_CLEAR); b++)"*) ;; \
-	   *) echo "ERROR: #1124 PIN 28c: the downward scan no longer probes EVERY"; \
-	      echo "       bucket index up to SD_CARD_MANAGER_MAX_BUCKET. An early"; \
-	      echo "       stop at the first absent bucket would skip every later one"; \
-	      echo "       if a user deleted an intermediate directory, and a skipped"; \
-	      echo "       bucket is a MISSED COLLISION."; \
-	      exit 1;; \
-	 esac
-	@# ⛔⛔ PIN 29 -- r24 AUDIT HIGH (:479): INDEX 0 IS NOT GATED ON THE BUCKET.
-	@#
-	@# I had `if (!inBucket && ...) return 0u;` on the reasoning that the counter
-	@# is 0 exactly once and bucket 0 IS the directory. True clause, invalid
-	@# conclusion: the bucket-advance loop runs BEFORE generateFilename and
-	@# advances on a full bucket even for the session's FIRST file, so a
-	@# directory already holding MAX_DIR_FILES files makes the session write
-	@# `D/P001/exp.csv` -- unsuffixed, inside a bucket. My restriction rejected a
-	@# name this firmware really writes, so no bit was set and the exact check
-	@# never ran. Fail-OPEN.
-	@#
-	@# Pinned as the ABSENCE of the conjunction, because that is the defect's
-	@# exact shape and it reads as a deliberate scoping choice.
-	@#
-	@# r28: the variable is `bucketPresent` since the configured name became
-	@# segment-walked, and the index-0 test compares the name's last segment
-	@# against the FILE'S LAST SEGMENT (fileLeaf) rather than the whole
-	@# configured name. Both spellings of the forbidden conjunction are listed,
-	@# old and new -- a negative arm keyed on a variable that no longer exists
-	@# is inert, which is how a guard quietly stops guarding.
-	@pp=`$(CC) -fpreprocessed -E $(FW_UTIL)/SdManifest.h 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"if (!bucketPresent && SdManifest_SegmentsEqual"*|*"if (bucketPresent == false"*|*"if (!inBucket && SdManifest_SegmentsEqual"*) \
-	      echo "ERROR: #1124 r24 PIN 29: index 0 is gated on the bucket again"; \
-	      echo "       (audit :479). An unsuffixed FIRST file lands inside a"; \
-	      echo "       bucket whenever the configured directory is already full"; \
-	      echo "       -- the bucket-advance loop runs before generateFilename."; \
-	      echo "       Gating it there sets no bit for a name we really write,"; \
-	      echo "       so the exact check never runs: fail-OPEN."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"if (SdManifest_SegmentsEqual(leaf, leafLen, fileLeaf, fileLeafLen)) { return 0u; }"*) ;; \
-	   *) echo "ERROR: #1124 r24 PIN 29: the index-0 test is gone or reshaped."; \
-	      echo "       The configured name itself must map to index 0, in the"; \
-	      echo "       directory OR in a bucket."; \
-	      exit 1;; \
-	 esac
 	@# ⛔⛔ PIN 30 -- r24 AUDIT HIGH (:1111): '~' IS REFUSED IN THE DIRECTORY TOO.
 	@#
 	@# r22 refused the opt-in for a '~' in the FILENAME, because a FatFs 8.3
@@ -3241,82 +2677,6 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	      echo "       alias in a directory component diverges from its long name"; \
 	      echo "       exactly as one in the filename does; the guard compares"; \
 	      echo "       whole paths."; \
-	      exit 1;; \
-	 esac
-	@# ⛔⛔⛔ PIN 31 -- RE-KEYED AT r36. IT USED TO REQUIRE THE DEFECT.
-	@#
-	@# HISTORY, because this pin has now been wrong once in each direction.
-	@# r23 made an unconstructable foreign name a FAULT, so one over-long
-	@# *.mfst in a directory refused every capture there. r24 made it a SKIP and
-	@# pinned the literal statement `{ continue; }` here, justified like this:
-	@# "Nothing is lost by skipping ... the buffer is sized for the LONGEST path
-	@# this firmware can construct, so a name that does not fit is one no
-	@# session of ours could have written, and its records cannot be about our
-	@# files."
-	@#
-	@# ⛔ THAT JUSTIFICATION IS FALSE, and r36 found the consequence: a
-	@# manifest's own FILENAME LENGTH says nothing about the filenames in its
-	@# RECORDS. `<95 chars>.mfst` recording `exp.csv` was skipped, set no
-	@# foreign bit, and rotation truncated a recorded file. r24 conflated "we
-	@# could not have WRITTEN this manifest" with "it cannot be ABOUT our
-	@# files" -- ownership versus subject.
-	@#
-	@# ⭐⭐ SO THE FIX MADE THIS PIN FAIL, AND THE PIN WAS WHAT WAS WRONG. The
-	@# tell was "my correct change breaks a pin"; the arbiter is the RULE both
-	@# artifacts cite, not the pin that encoded one round's reading of it.
-	@#
-	@# ⭐ WHAT IS PINNED NOW IS THE PROPERTY THAT MAKES BOTH RULES HOLD AT ONCE,
-	@# not either arm of a choice that should never have been made: `path` is
-	@# sized from what the FILESYSTEM can hand us, so no leaf the directory
-	@# reader can return is unrepresentable. Then nothing is skipped (r36's
-	@# concern) and no foreign name faults the scan (PIN 27's / r23's), because
-	@# the branch cannot be reached at all. A pin on `continue` or on FAULT keys
-	@# the arm; this keys the reason the arm is dead.
-	@#
-	@# ⚠ Three things must hold together, and any one of them regressing brings
-	@# a small buffer back under a different spelling:
-	@#   a. the declaration uses SD_SCAN_PATH_MAX, not our own manifest bound;
-	@#   b. SD_SCAN_PATH_MAX is derived from SYS_FS_FILE_NAME_LEN, so it tracks
-	@#      the reader's capacity rather than our configuration;
-	@#   c. a _Static_assert ties that to SYS_FS_FSTAT.fname, which is the only
-	@#      thing that can falsify (b) silently.
-	@# (a) is checked on the preprocessed stream; (b) and (c) must be checked on
-	@# the RAW source, because the recipe below strips `#` lines and that would
-	@# take the #define and the assert with them.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | grep -v '^#' \
-	    | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"char path[SD_SCAN_PATH_MAX]"*) ;; \
-	   *) echo "ERROR: #1124 r36 PIN 31(a): sd_ScanOneDirectory's path buffer is"; \
-	      echo "       no longer declared SD_SCAN_PATH_MAX. Sized from anything"; \
-	      echo "       WE can write, an over-long foreign *.mfst name becomes"; \
-	      echo "       unrepresentable again -- and then it is either SKIPPED (a"; \
-	      echo "       silent missed collision, r36) or FAULTED (one filename"; \
-	      echo "       disarms the directory, r23). Both were shipped once."; \
-	      exit 1;; \
-	 esac; \
-	 raw=`cat $(SD_MANAGER_SRC)`; \
-	 case "$$raw" in \
-	   *"define SD_SCAN_PATH_MAX"*) ;; \
-	   *) echo "ERROR: #1124 r36 PIN 31(b): SD_SCAN_PATH_MAX is gone."; \
-	      exit 1;; \
-	 esac; \
-	 bound=`printf '%s\n' "$$raw" | grep -A3 'define SD_SCAN_PATH_MAX'`; \
-	 case "$$bound" in \
-	   *SYS_FS_FILE_NAME_LEN*) ;; \
-	   *) echo "ERROR: #1124 r36 PIN 31(b): SD_SCAN_PATH_MAX no longer derives"; \
-	      echo "       from SYS_FS_FILE_NAME_LEN, so it has stopped tracking the"; \
-	      echo "       directory reader's capacity. A bound derived from OUR"; \
-	      echo "       configuration cannot cover a name a PC chose."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$raw" in \
-	   *"sizeof(((SYS_FS_FSTAT *)0)->fname) == SYS_FS_FILE_NAME_LEN"*) ;; \
-	   *) echo "ERROR: #1124 r36 PIN 31(c): the _Static_assert tying the scan's"; \
-	      echo "       leaf bound to SYS_FS_FSTAT.fname is gone. Without it,"; \
-	      echo "       SYS_FS_FILE_NAME_LEN and the struct it describes can"; \
-	      echo "       drift apart and the no-overflow claim fails SILENTLY --"; \
-	      echo "       which is the only way (b) stops being true."; \
 	      exit 1;; \
 	 esac
 	@# ⛔⛔ PIN 32 -- r25 AUDIT HIGH (SdManifest.h:258): THE GRANT REQUIRES
@@ -3401,156 +2761,6 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	      echo "       only checks the refusal is still WIRED UP."; \
 	      exit 1;; \
 	 esac
-	@# ⛔⛔ PIN 33 -- r26 AUDIT MEDIUM (:2862): NO LINE CAP ON A MANIFEST.
-	@#
-	@# SD_FOREIGN_SCAN_MAX_LINES was ((MAX_BUCKET + 1) * MAX_DIR_FILES) + 1 =
-	@# 4161, and FAULT is a refusal -- so a manifest THIS FIRMWARE CAN PRODUCE
-	@# disarmed the next fresh capture in that directory.
-	@#
-	@# ⛔⛔ THE SAME PREMISE r25 HAD ALREADY DISPROVED. r25 established that
-	@# fileCounter is not bounded by bucket capacity (the reopen path suppresses
-	@# the roll and the count that drives it); I fixed the bitset logic the
-	@# finding named and left THIS constant, derived from the identical
-	@# arithmetic, standing. And the reopen path appends a RECORD per re-open of
-	@# an already-recorded name, so a manifest's line count follows the ROTATION
-	@# count, not the file count, and is effectively unbounded.
-	@#
-	@# ⭐ WHEN A PREMISE IS DISPROVED, ENUMERATE EVERYTHING DERIVED FROM IT. A
-	@# finding names one consumer; the premise may have several. This is the
-	@# fourth member of the wrong-dimension-bound family, and the second time
-	@# this exact arithmetic has been wrong.
-	@#
-	@# Pinned BY NAME so the constant cannot return, and by the presence of the
-	@# byte bound that replaced it -- a bound on how much we READ, not on how
-	@# much the user may have LOGGED.
-	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
-	    | grep -c 'SD_FOREIGN_SCAN_MAX_LINES'`; \
-	 if [ "$$n" != "0" ]; then \
-	   echo "ERROR: #1124 r26 PIN 33: the manifest LINE cap is back ($$n"; \
-	   echo "       mention(s) of SD_FOREIGN_SCAN_MAX_LINES). A line count is a"; \
-	   echo "       SESSION bound, and FAULT is a refusal, so it disarms the next"; \
-	   echo "       capture over a manifest this firmware itself produced"; \
-	   echo "       (audit :2862). Bound the BYTES READ instead."; \
-	   exit 1; \
-	 fi; \
-	 pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"if (got > (size_t)(SD_FOREIGN_SCAN_MAX_BYTES - bytesRead)) {"*) ;; \
-	   *) echo "ERROR: #1124 r26 PIN 33: the byte bound on the manifest read is"; \
-	      echo "       gone, so a non-terminating file is unbounded work. It must"; \
-	      echo "       bound the READ (a corruption bound), not the number of"; \
-	      echo "       records the user may have logged."; \
-	      echo "       NOTE the subtraction form: computing bytesRead + got first"; \
-	      echo "       can WRAP and pass the check it exists to make."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"lines++;"*) ;; \
-	   *) echo "ERROR: #1124 r26 PIN 33: the line counter is no longer a plain"; \
-	      echo "       increment, so it is being USED for something. It exists"; \
-	      echo "       for the diagnostics only -- never as a cap."; \
-	      exit 1;; \
-	 esac; \
-	 case "$$pp" in \
-	   *"lines >"*|*"lines <"*) \
-	      echo "ERROR: #1124 r26 PIN 33: the manifest LINE count is compared, so"; \
-	      echo "       it can refuse a session over its length (audit :2862)."; \
-	      exit 1;; \
-	 esac
-	@# ⛔⛔⛔ PIN 34 -- r27: THE BITSET'S RANGE IS DERIVED FROM EVERY WRITER OF
-	@# fileCounter, NOT FROM BUCKET CAPACITY.
-	@#
-	@# It was ((MAX_BUCKET + 1) * MAX_DIR_FILES) + 1 = 4161. r25 showed bucket
-	@# capacity does not bound the counter (the reopen path suppresses the roll),
-	@# and I then reported "no ceiling below 2^32" -- WRONG. The r25/r26 findings'
-	@# 9999 was right: rotation is gated on
-	@#     willRotate = (fileCounter < SD_CARD_MANAGER_MAX_SPLIT_FILES)
-	@# so the counter stops there. I missed it because I enumerated the counter's
-	@# WRITES and the bucket arithmetic, while the ceiling lives in a READ against
-	@# a differently-named macro -- the very enumeration failure I had just named
-	@# as r26's lesson.
-	@#
-	@# ⭐ NOT COSMETIC: at 4161 a LEGITIMATE long session reaches indices the
-	@# bitset cannot hold, so r25's above-limit route fires and every open past
-	@# part 4161 does an exact content scan -- the per-open re-read that option B
-	@# existed to remove. Correctness was never at risk; the COST guarantee was.
-	@#
-	@# Pinned on BOTH terms, so a future edit cannot quietly re-derive the range
-	@# from one writer again, and pinned AGAINST the bucket arithmetic by name.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 for probe in \
-	   "SD_CARD_MANAGER_MAX_SPLIT_FILES" \
-	   "SD_CARD_MANAGER_UNIQUE_TARGET_MAX" \
-	 ; do \
-	   case "$$pp" in \
-	     *"$$probe"*) ;; \
-	     *) echo "ERROR: #1124 r27 PIN 34: the bitset range no longer mentions"; \
-	        echo "       $$probe. It must be derived from EVERY writer of"; \
-	        echo "       fileCounter -- the rotation ceiling AND the discriminator"; \
-	        echo "       probe loop -- not from bucket capacity, which r25 showed"; \
-	        echo "       does not bound it."; \
-	        exit 1;; \
-	   esac; \
-	 done; \
-	 case "$$pp" in \
-	   *"SD_FOREIGN_PART_LIMIT (((SD_CARD_MANAGER_MAX_BUCKET"*) \
-	      echo "ERROR: #1124 r27 PIN 34: the bitset range is derived from BUCKET"; \
-	      echo "       CAPACITY again. r25 disproved that premise: the reopen path"; \
-	      echo "       suppresses the roll and the count that drives it, so the"; \
-	      echo "       counter passes 4161 in ordinary long sessions and every"; \
-	      echo "       open beyond it falls back to a per-open content scan."; \
-	      exit 1;; \
-	 esac
-	@# ⛔⛔ PIN 35 -- r28 AUDIT HIGH (:469): THE CONFIGURED NAME IS WALKED AS
-	@# SEGMENTS, AND THE MATCH IS ANCHORED AT BOTH ENDS.
-	@#
-	@# SD:FILE permits '/', and generateFilename strips only the last extension
-	@# for baseFilename, so a session writes <dir>/[bucket]/<file's own dirs>/
-	@# <leaf> -- the BUCKET FIRST, before the name's own subdirectory. r27 treated
-	@# `file` as one segment, so names the session WRITES went unmatched: no bit,
-	@# no exact check, fail-OPEN, and independent of where the manifest lived.
-	@#
-	@# Anchoring at both ends is what makes it decidable: left-to-right cannot
-	@# tell the bucket `P001` from the name's own `P001`. Pinned on the segment
-	@# COUNT arithmetic, which is where the shape is decided.
-	@pp=`$(CC) -fpreprocessed -E $(FW_UTIL)/SdManifest.h 2>/dev/null | grep -v '^#' | tr '\n' ' ' | tr -s ' '`; \
-	 for probe in \
-	   "fileSegs = SdManifest_CountSegments(file);" \
-	   "if (nameSegs == (dirSegs + fileSegs)) { bucketPresent = false; }" \
-	   "else if (nameSegs == (dirSegs + fileSegs + 1u)) { bucketPresent = true;" \
-	 ; do \
-	   case "$$pp" in \
-	     *"$$probe"*) ;; \
-	     *) echo "ERROR: #1124 r28 PIN 35: the configured name is no longer"; \
-	        echo "       walked as SEGMENTS with the shape anchored at both ends"; \
-	        echo "       (audit :469). Missing: $$probe"; \
-	        echo "       A name containing '/' then goes unmatched, which is"; \
-	        echo "       fail-OPEN even for a directory the scan does read."; \
-	        exit 1;; \
-	   esac; \
-	 done
-	@# ⛔⛔ PIN 36 -- r28 AUDIT HIGH (:3234): BOTH SCAN DIRECTIONS, NOT ONE.
-	@#
-	@# sd_BuildBucketPath formats `<CONFIGURED dir>/P%03u`, so a session
-	@# configured at D/P001 has #689 create D/P001/P001 for its OWN rotation. It
-	@# therefore needs the PARENT (whose session wrote into D/P001) AND its own
-	@# CHILDREN. r27 returned after the parent, and my "mutually exclusive" claim
-	@# was false -- it also made me document nested buckets as "a layout #689
-	@# never creates", which is why that residual is WITHDRAWN rather than
-	@# reworded.
-	@#
-	@# Pinned as the ABSENCE of the early return: the upward branch must fall
-	@# through to the downward loop, not return.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | grep -v '^#' | tr '\n' ' ' | tr -s ' '`; \
-	 case "$$pp" in \
-	   *"out = sd_ScanBaseAndNameSubdir(parent, needle); if (out != SD_INSPECT_CLEAR) { return out; } } }"*) ;; \
-	   *) echo "ERROR: #1124 r28 PIN 36: the upward scan no longer falls through"; \
-	      echo "       to the downward one (audit :3234). A session configured in"; \
-	      echo "       a bucket must ALSO read its own bucket children, where"; \
-	      echo "       #689 is about to put its parts. Returning after the"; \
-	      echo "       parent skips them silently."; \
-	      exit 1;; \
-	 esac
 	@# ⛔ PIN 37 -- r28 AUDIT MEDIUM (:2728): ONLY A CANONICAL UNPADDED SUFFIX.
 	@#
 	@# generateFilename emits "%u", never padded, so `exp-01.csv` is a name this
@@ -3559,11 +2769,10 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	@# opt-in. 4th instance of a FOREIGN name tripping a refusal.
 	@#
 	@# ⚠ The rule already existed in SdManifest_PartIndexOf since r21 and was
-	@# never propagated here. Enumerated this round by BEHAVIOUR: the part-suffix
-	@# rule has exactly two consumers, and the two other digit loops over names
-	@# (sd_DirLeafIsBucket, SD_DirHasBucketComponent) must do the OPPOSITE --
-	@# buckets are "P%03u" and `P001` is padded by design. Adding the rule to all
-	@# four would have broken bucket matching.
+	@# never propagated here. (#1367 removed PartIndexOf with the foreign scan,
+	@# so the recorded-part check is now the parser's only consumer.) The
+	@# bucket-name digit loop (SD_DirHasBucketComponent) must do the OPPOSITE --
+	@# buckets are "P%03u" and `P001` is padded by design.
 	@# ⛔⛔⛔ REWRITTEN AT r28's SECOND PASS: THE RULE IS NO LONGER WRITTEN HERE
 	@# AT ALL, SO PINNING ITS TEXT HERE WOULD PIN A COPY.
 	@#
@@ -3582,31 +2791,29 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	@# the freshly-copied rule still wrong in both. So the pin counts
 	@# IMPLEMENTATIONS, not spellings.
 	@#
-	@# ⚠ ARM 2 IS THE OPPOSITE DIRECTION, and it is why "fix every consumer"
-	@# needed care: sd_DirLeafIsBucket and SD_DirHasBucketComponent are digit
-	@# loops over names that must NOT get this rule, because buckets are
-	@# "P%03u" and `P001` is padded BY DESIGN. If either ever calls the shared
+	@# ⚠ ARM 2 IS THE OPPOSITE DIRECTION: SD_DirHasBucketComponent is a digit
+	@# loop over names that must NOT get this rule, because buckets are
+	@# "P%03u" and `P001` is padded BY DESIGN. If it ever calls the shared
 	@# parser, bucket matching breaks silently -- so that is pinned to zero.
 	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
 	 ncall=`printf '%s\n' "$$pp" | grep -c 'SdManifest_ParsePartIndexDigits('`; \
 	 nold=`printf '%s\n' "$$pp" | grep -c "dash\[1\] == '0'"`; \
 	 hp=`$(CC) -fpreprocessed -E -I$(FW_UTIL) $(FW_UTIL)/SdManifest.h 2>/dev/null \
 	     | grep -c 'SdManifest_ParsePartIndexDigits('`; \
-	 lbucket=`printf '%s\n' "$$pp" | grep -n 'sd_DirLeafIsBucket' | head -1 | cut -d: -f1`; \
 	 nassert=`printf '%s\n' "$$pp" | grep -c '_Static_assert(SDMANIFEST_PART_INDEX_MAX'`; \
 	 ok=1; \
 	 test "$$ncall" -eq 1 || ok=0; \
 	 test "$$nold" -eq 0 || ok=0; \
-	 test "$$hp" -ge 2 || ok=0; \
+	 test "$$hp" -eq 1 || ok=0; \
 	 test "$$nassert" -eq 1 || ok=0; \
 	 test "$$ok" -eq 1 \
 	  || { echo "ERROR: #1124 r28 PIN 37: the part-suffix rule is not SHARED."; \
 	       echo "         SdManifest_ParsePartIndexDigits( calls in the manager:"; \
 	       echo "           $$ncall (expected exactly 1 -- the recorded-part check)"; \
 	       echo "         re-implemented \`dash[1] == '0'\` tests: $$nold (expected 0)"; \
-	       echo "         definition + use in the header: $$hp (expected >= 2)"; \
-	       echo "         _Static_assert tying the ceiling to"; \
-	       echo "           SD_FOREIGN_PART_LIMIT: $$nassert (expected 1)"; \
+	       echo "         mentions in the header: $$hp (expected 1, the definition)"; \
+	       echo "         _Static_assert tying the ceiling to the rotation"; \
+	       echo "           ceiling + probe span: $$nassert (expected 1)"; \
 	       echo "       This predicate has cost THREE rounds, and every time the"; \
 	       echo "       defect was a COPY of the rule rather than the rule:"; \
 	       echo "         r21  PartIndexOf learns to reject a padded suffix;"; \
@@ -3618,22 +2825,13 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	       echo "       re-inline the condition here, even 'temporarily'."; \
 	       exit 1; }
 	@# ARM 2 -- the OPPOSITE rule, pinned to zero. Buckets are "P%03u" and
-	@# `P001` is padded BY DESIGN, so the two bucket-name digit loops must never
-	@# adopt the part-suffix rule. Giving all four sites one rule was the
-	@# enumeration trap this row recorded; this is what stops it.
-	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
-	 sl=`printf '%s\n' "$$pp" | grep -n 'sd_DirLeafIsBucket' | head -1 | cut -d: -f1`; \
-	 if [ -n "$$sl" ]; then \
-	   bad=`printf '%s\n' "$$pp" | sed -n "$$sl,$$((sl+40))p" \
-	        | grep -c 'SdManifest_ParsePartIndexDigits('`; \
-	 else bad=0; fi; \
-	 bp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null \
+	@# `P001` is padded BY DESIGN, so the bucket-name digit loop must never
+	@# adopt the part-suffix rule.
+	@bp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null \
 	     | grep -c 'SdManifest_ParsePartIndexDigits('`; \
-	 test "$$bad" -eq 0 && test "$$bp" -eq 0 \
+	 test "$$bp" -eq 0 \
 	  || { echo "ERROR: #1124 r28 PIN 37 ARM 2: a BUCKET-name check adopted the"; \
-	       echo "       part-suffix rule."; \
-	       echo "         in sd_DirLeafIsBucket: $$bad (must be 0)"; \
-	       echo "         in $(SD_BENCH_SRC):    $$bp (must be 0)"; \
+	       echo "       part-suffix rule: $$bp call(s) in $(SD_BENCH_SRC) (must be 0)."; \
 	       echo "       Buckets are \"P%03u\" -- 'P001' is PADDED BY DESIGN, and"; \
 	       echo "       the part-suffix parser rejects padding. Adopting it here"; \
 	       echo "       makes every bucket stop matching, silently."; \
@@ -3944,15 +3142,19 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# directly (for the offset of our own bucket component), and
 	@# sd_BuildBucketPath(), which applies the same accessor before it formats
 	@# (verified by reading it). No raw join is formed from it.
+	@# 24 -> 21 at #1367: the foreign scan's three reads left with it -- the
+	@# r21 index pass's SdManifest_PartIndexOf() argument in
+	@# sd_ManifestRecordsName, sd_ScanForeignManifests' own read of the
+	@# directory it walks, and r40's sd_NextTargetDirLessOneBucket.
 	@# CLASSIFICATION: the rest are the ordinary canonicalisation-DEPENDENT
 	@# join shape, already routed through SdManifest_CanonicalDirLen(). A NET
 	@# would let a future edit add one read and drop an unrelated one unseen,
 	@# which is the one thing a count ledger exists to notice.
 	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
 	    | grep -oE '(gpSDCardSettings|cfg)->(directory|opDirectory)' | wc -l`; \
-	 test "$$n" -eq 24 \
+	 test "$$n" -eq 21 \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) now has $$n raw reads of ->directory /"; \
-	       echo "       ->opDirectory, not the 24 classified in this recipe (#1124)."; \
+	       echo "       ->opDirectory, not the 21 classified in this recipe (#1124)."; \
 	       echo "       The canonicalisation invariant is about every USE, not just"; \
 	       echo "       every join: a read can reach a callee that neither joins nor"; \
 	       echo "       canonicalises, and no join-keyed check sees it. (Until r13 the"; \

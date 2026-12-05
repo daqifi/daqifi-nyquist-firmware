@@ -194,97 +194,18 @@ static inline bool SdManifest_NameIsUsable(const char *name)
     return name[len - 1u] != '/';
 }
 
-/* #1124 r21: does `name` end in the manifest extension?
+/* ⛔⛔⛔ #1124 r29 AUDIT HIGH: IS THIS NAME RESERVED FOR MANIFESTS, so a logging
+ * session may not take it? I.e. "would configuring this name put this
+ * session's own files on a manifest name?"
  *
- * Case-INSENSITIVELY, because FAT does not distinguish case: a manifest whose
- * 8.3 alias reaches us as "EXP.MFS"/"exp.mfst" is the same file either way, and
- * a case-sensitive test would read a real manifest as an ordinary file and so
- * scan nothing. ASCII only, for the reason SdManifest_PathsEqualCaseInsensitive
- * gives at length: strcasecmp is not used anywhere else in this firmware, so
- * do not assume the XC32 newlib exposes it.
- *
- * A name that is EXACTLY the extension with no stem (".mfst") is NOT a
- * manifest: SdManifest_FormatLine's callers always write <something>.mfst, so
- * a bare extension is some other file and reading it as a manifest would make
- * its contents decide a refusal. */
-/* ⛔ #1124 r28: THE LENGTH-TAKING CORE EXISTS BECAUSE THE SCPI SETTER HAS NO
- * TERMINATOR. SCPI_ParamCharacters hands back a pointer INTO the command
- * buffer plus a length, not a C string -- which is why SD_ValidatePathParam
- * takes a length and why the '~' check this fix generalises was written with
- * memchr. A strlen-based predicate called on that operand reads past the
- * operand into the rest of the command line.
- *
- * So the rule has one body and two entry points, rather than a bounded copy at
- * the setter and a terminated copy at use. A second implementation of "does
- * this end in the manifest extension" is precisely the shape that cost this
- * row three rounds on the part-suffix rule. */
-static inline bool SdManifest_NameHasManifestExtLen(const char *name,
-                                                     size_t nameLen)
-{
-    const size_t extLen = sizeof(SD_MANIFEST_EXT) - 1u;
-    const char *tail;
-    const char *ext = SD_MANIFEST_EXT;
-    size_t i;
-
-    if (name == NULL) {
-        return false;
-    }
-    if (nameLen <= extLen) {
-        return false;
-    }
-    tail = name + (nameLen - extLen);
-    for (i = 0u; i < extLen; i++) {
-        char a = tail[i];
-        char b = ext[i];
-        if ((a >= 'A') && (a <= 'Z')) { a = (char)(a - 'A' + 'a'); }
-        if ((b >= 'A') && (b <= 'Z')) { b = (char)(b - 'A' + 'a'); }
-        if (a != b) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static inline bool SdManifest_NameHasManifestExt(const char *name)
-{
-    if (name == NULL) {
-        return false;
-    }
-    return SdManifest_NameHasManifestExtLen(name, strlen(name));
-}
-
-/* ⛔⛔⛔ #1124 r29 AUDIT HIGH (:232): THE SECOND QUESTION, WHICH NEEDS THE
- * OPPOSITE ANSWER FOR THE BARE EXTENSION — SO IT NEEDS ITS OWN PREDICATE.
- *
- * "Is this name RESERVED for manifests, so a logging session may not take it?"
- * That is NOT the question SdManifest_NameHasManifestExt answers, and r29
- * found the difference the hard way. The two consumers:
- *
- *   the foreign SCAN   "is this FILE on the card a manifest I should READ?"
- *                      bare ".mfst" -> NO. Every writer emits
- *                      <something>.mfst, so a bare extension is some other
- *                      file, and reading it as a manifest would let its
- *                      CONTENTS decide a refusal. The carve-out is correct
- *                      and deliberate.
- *   this one           "would configuring this name put this session's own
- *                      files on a manifest name?"
- *                      bare ".mfst" -> YES, and it is the worst case of all.
- *
- * ⛔ WHAT r28's FIX MISSED, because it reused the scan's predicate: with
- * SD:FILE ".mfst" the length carve-out accepted the name, extractBaseFilename
- * produced an EMPTY stem, and rotation targeted "-1.mfst" -- the manifest of
- * any session named "-1". With the overwrite grant that TRUNCATES another
- * capture's integrity record. r28's refusal checked the TAIL and a bare
- * extension has no tail to check.
- *
- * ⭐⭐ AND THE SHARED PREDICATE COULD NOT SIMPLY BE TIGHTENED. Dropping the
- * length carve-out would have fixed this caller and broken the scan, which
- * must keep answering NO for the same string. Two consumers, one spelling,
- * OPPOSITE correct answers -- so the discriminator is the QUESTION, not the
- * text, and the only sound fix is two predicates. They are deliberately named
- * after their questions rather than their mechanism, because two names
- * describing the same string operation is how the next reader picks the wrong
- * one. Pinned in tests/host/Makefile so they cannot be unified.
+ * A bare ".mfst" is the worst case of all, and is why the length-taking core
+ * below has no "must have a stem" carve-out: with SD:FILE ".mfst",
+ * extractBaseFilename produces an EMPTY stem, and rotation targets "-1.mfst" --
+ * the manifest of any session named "-1". With the overwrite grant that
+ * TRUNCATES another capture's integrity record. (#1124 also had the opposite
+ * predicate, SdManifest_NameHasManifestExt -- "is this FILE a manifest the
+ * foreign scan should READ?", bare ".mfst" -> NO. #1367 removed the scan and
+ * that predicate with it.)
  *
  * ⭐ WHY THE EXTENSION TEST IS SUFFICIENT, which is what makes this a complete
  * fix rather than a patch for one spelling: a session's files are the
@@ -295,12 +216,9 @@ static inline bool SdManifest_NameHasManifestExt(const char *name)
  * name this session could place on a manifest path, at any counter value and
  * in any bucket.
  *
- * ⚠ AN EMPTY BASE IS NOT REFUSED, deliberately, and it was checked rather than
- * assumed: SD:FILE ".csv" gives parts "-1.csv" and
- * SdManifest_PartIndexOf("D/-1.csv", "D", ".csv") returns 1, while
- * ("D/.csv", "D", ".csv") returns 0 -- so the foreign-record guard already
- * matches them and there is no hazard to refuse. Restricting it anyway would
- * cost input for no demonstrated failure. */
+ * An empty base with an ordinary extension is NOT refused: SD:FILE ".csv"
+ * gives parts "-1.csv", which are ordinary names that pass through the same
+ * target checks as any other (sd_TargetSafeToOpenForWrite). */
 static inline bool SdManifest_NameReservedForManifestsLen(const char *name,
                                                            size_t nameLen)
 {
@@ -312,8 +230,7 @@ static inline bool SdManifest_NameReservedForManifestsLen(const char *name,
         return false;
     }
     /* `<` not `<=`: a name that IS exactly the extension is the case r29
-     * found, and it is reserved. This one character is the whole difference
-     * from the scan's predicate. */
+     * found, and it is reserved. */
     if (nameLen < extLen) {
         return false;
     }
@@ -354,9 +271,10 @@ static inline bool SdManifest_NameReservedForManifests(const char *name)
  * anywhere in a configured path breaks the comparison in BOTH directions:
  *
  *   - the SESSION names the alias, a record holds the long name
- *     (r28 main :1119): PartIndexOf compares "LongDirectoryName/exp-1.csv"
- *     against a configured "LONGDI~1" prefix, returns NONE, no bit is set and
- *     the exact check never runs -- so rotation truncates a recorded file.
+ *     (r28 main :1119): the foreign-record check of the time (removed by
+ *     #1367) compared "LongDirectoryName/exp-1.csv" against a configured
+ *     "LONGDI~1" prefix, did not match, and let rotation truncate a recorded
+ *     file.
  *   - the SESSION names the long form, a record holds the alias
  *     (r28 blind :501): the record was written by an EARLIER session that was
  *     configured by alias, so it is a device-written record this firmware
@@ -404,9 +322,9 @@ static inline bool SdManifest_NameReservedForManifests(const char *name)
  *      there is NO "~N" tail: the stored alias is a clean `E.CSV`;
  *   3. `SD:FILE "E.csv",1` is PURE ASCII, so the opt-in's ASCII restriction
  *      passes and the grant is given;
- *   4. PartIndexOf compares `E.csv` against the record's 0x82 name, does not
- *      match, no foreign check runs, and FatFs resolves `E.csv` through the
- *      stored alias and TRUNCATES the original capture.
+ *   4. no textual comparison relates `E.csv` to the original's 0x82 name, yet
+ *      FatFs resolves `E.csv` through the stored alias and TRUNCATES the
+ *      original capture under that grant.
  *
  * ⭐ NOT ONE UNLUCKY CHARACTER: 18 of the 128 high CP437 bytes produce a
  * pure-ASCII SFN character -- 0x82/0x88/0x89/0x8A->'E', 0x83/0x85/0xA0->'A',
@@ -519,32 +437,12 @@ static inline bool SdManifest_SegmentEqualFolded(const char *a, const char *b,
     return true;
 }
 
-/* ⛔⛔ #1124 r22 AUDIT FOLLOW-UP: ONE DEFINITION OF "THE NEXT PATH SEGMENT".
- *
- * These exist so SdManifest_PartIndexOf and
- * SdManifest_PathsEqualCaseInsensitive normalise IDENTICALLY, because they are
- * two stages of ONE gate and the cheaper stage decides whether the careful one
- * runs at all.
- *
- * ⛔ WHY, measured: r21 put a once-per-session bitset prefilter in front of the
- * exact comparison to cut cost. The comparator models five FatFs equivalences
- * (E1-E5, enumerated against ff.c in its own header below). The prefilter
- * modelled NONE of them -- it compared whole strings with a plain case-folded
- * byte compare. Since a clear bit SKIPS the comparator, the guard's real
- * strength silently became the prefilter's: a record spelled `D//exp-1.csv` or
- * `D/exp-1.csv.` set no bit, the careful comparator was never consulted, and
- * the collision was missed.
- *
- * ⭐ ADDING A CHEAP STAGE IN FRONT OF A CAPABLE ONE DOES NOT INHERIT ITS
- * CAPABILITY -- IT CAPS IT. The guard is min(stages). It was invisible to every
- * test, because the tests used names OUR code produces, which are canonical by
- * construction; the gap only opens for a sidecar written by something else.
- *
- * Extracted rather than reimplemented, deliberately: a second normalisation
- * would be the fifth naming rule, and this row has four consecutive rounds of
- * evidence about what that costs. The comparator's behaviour is unchanged -- it
- * calls these instead of inlining the same steps, and its existing equivalence
- * tests are the proof. */
+/* #1124 r22: ONE DEFINITION OF "THE NEXT PATH SEGMENT", used by
+ * SdManifest_PathsEqualCaseInsensitive below. Extracted at r22 so the foreign
+ * scan's part-index prefilter (removed by #1367) normalised identically: a
+ * cheap stage in front of a capable one does not inherit its capability, it
+ * caps it. The comparator's equivalence tests (E1-E5) are the proof that the
+ * extraction did not change its behaviour. */
 
 /* Trailing SPACES and DOTS are not part of a segment (E1, ff.c:2895-2899). */
 static inline size_t SdManifest_SegmentTrimmedLen(const char *s, size_t len)
@@ -595,95 +493,12 @@ static inline bool SdManifest_SegmentsEqual(const char *a, size_t la,
     return SdManifest_SegmentEqualFolded(a, b, la);
 }
 
-/* ⛔⛔ #1124 r21 / THE PURE HALF OF THE FOREIGN-RECORD GUARD.
- *
- * Given a name RECORDED in some manifest, decide which part index of a session
- * based at `dir` + `file` that name could be -- i.e. "is this one of the names
- * that session will itself write, and if so, which one?"
- *
- * This exists so the expensive question is asked ONCE PER SESSION instead of
- * once per rotation. The caller reads each foreign manifest a single time at
- * the session's first open, maps every record through this function, and sets
- * a bit per index; each later open then tests one bit. See the cost note at
- * sd_ScanForeignManifests.
- *
- * ⭐ A BIT IS A NECESSARY CONDITION, NOT A SUFFICIENT ONE, and the caller must
- * treat it that way. The index does NOT determine the path: a part is written
- * to <bucket>/<stem>-<N><ext>, and which bucket depends on how full the
- * buckets are when that part is opened, which is not known at scan time. So a
- * record and a part can share dir, stem, ext and N and still be different
- * files -- `D/exp-1.csv` (a foreign session whose BASE name was exp-1.csv)
- * versus `D/P001/exp-1.csv` (our part 1, after bucket 0 filled). A set bit
- * therefore means "an exact check is owed for this index", never "refuse".
- *
- * Returns the index, or SDMANIFEST_PART_NONE when the name cannot be one of
- * that session's own names.
- *
- * ⛔⛔ THERE IS NO FAULT RETURN, AND THAT IS THE INVARIANT (r23 audit :424).
- * It had a `bool *fault` out-param, set when an index would not fit a
- * uint32_t. The caller turned that into a refusal, so a foreign file called
- * `exp-4294967296.csv` disarmed every capture in the directory. Removing the
- * parameter rather than leaving it always-false is deliberate: an out-param
- * that can never be true still invites the next reader to add a case to it,
- * and the property worth making un-addable is
- *
- *     A FOREIGN NAME CAN NEVER FAULT THE SCAN.
- *
- * Only unreadable or unparseable manifest CONTENT may do that. A name is an
- * INPUT: its length, its digits and its spelling are things the outside world
- * chooses, and none of them is an error condition for us. Three rounds
- * produced three violations of this (a manifest COUNT cap, an over-limit
- * index, an overflowing index), all of them a fail-closed branch reasoning
- * about someone else's name using our own limits.
- *
- * DELIBERATELY A SUPERSET in one respect: any single intermediate segment is
- * accepted as a possible bucket, rather than matching "P%03u" exactly, so this
- * header needs no dependency on sd_card_manager.h. Over-matching only costs an
- * extra exact check; under-matching would miss a collision, so the slack is on
- * the safe side.
- *
- * ⚠ LIMITATION, stated rather than papered over: the comparison is TEXTUAL
- * (case-folded). Every record this firmware writes comes from its own
- * canonical construction, so an exact textual match is sound for them. A
- * hand-edited or third-party .mfst could hold a name that is FatFs-EQUAL to a
- * part but textually different -- a trailing dot or space, a duplicated
- * separator, an 8.3 alias -- and this would not match it. Chasing the full
- * FatFs equivalence set here is the naming-rule treadmill that cost rounds
- * 16-19.
- *
- * ⛔⛔ AND THE SENTENCE THAT USED TO END THIS PARAGRAPH WAS FALSE, which is
- * worth more than the limitation itself. It read: "the exposure is narrow:
- * without the overwrite opt-in the per-open existence check still refuses an
- * existing target, so it takes a granted session AND a hand-edited manifest to
- * reach." Both halves failed on r28:
- *
- *   - "a granted session" -- no. A session ROTATES without any grant, and
- *     generateFilename derives each part name from the configured stem, so an
- *     unmatched record's name is recreated by ordinary refuse-by-default
- *     logging whenever its data file was deleted while the record was kept.
- *     The per-open existence check cannot refuse what does not exist.
- *   - "a hand-edited manifest" -- no. SYST:STOR:SD:DIR accepted "LONGDI~1"
- *     with no opt-in, and manifest paths are built from the configured
- *     directory TEXT, so this firmware WROTE alias-bearing records itself.
- *
- * Both are now closed at the configuration rather than argued away:
- * SdManifest_PathHasAliasRisk is applied in both SCPI setters and again at
- * use, so a '~' never enters a configured path. What remains is a record
- * written by something else -- a third party, or a build predating that check
- * -- which no string rule can resolve; it needs directory-entry identity.
- *
- * ⭐ THE GENERAL LESSON, because this is the second residual in this row
- * retracted for the same reason (the other was "nested buckets cannot arise"):
- * A RESIDUAL JUSTIFIED BY "THIS FIRMWARE CANNOT PRODUCE THAT" IS ONLY AS GOOD
- * AS THE CODE THAT REFUSES TO PRODUCE IT. If nothing enforces the premise, the
- * residual is not narrow -- it is unmeasured.
- */
+/* SdManifest_ParsePartIndexDigits' "not a part index" answer. */
 #define SDMANIFEST_PART_NONE  0xFFFFFFFFu
 
 /* ⛔⛔⛔ #1124 r28 AUDIT MEDIUM, BOTH LEGS (:2752): THE HIGHEST PART INDEX A
  * SESSION CAN EVER WRITE. Cross-tied by a _Static_assert in sd_card_manager.c
- * to SD_FOREIGN_PART_LIMIT - 1, which is where the number comes from: the
- * rotation ceiling (SD_CARD_MANAGER_MAX_SPLIT_FILES) plus the #958
+ * to where the number comes from: the rotation ceiling (SD_CARD_MANAGER_MAX_SPLIT_FILES) plus the #958
  * discriminator's probe span (SD_CARD_MANAGER_UNIQUE_TARGET_MAX). It is
  * spelled literally here because this header is host-includable and must not
  * depend on the manager's; the assert is what keeps that from being a second
@@ -700,7 +515,8 @@ static inline bool SdManifest_SegmentsEqual(const char *a, size_t la,
  *
  * ⛔ WHY ONE FUNCTION AND NOT ONE RULE WRITTEN TWICE, measured over r21-r28:
  *
- *   r21  PartIndexOf learns to reject a PADDED suffix ("-01").
+ *   r21  SdManifest_PartIndexOf (the foreign scan's parser, removed by
+ *        #1367) learns to reject a PADDED suffix ("-01").
  *   r28  sd_NameIsRotationPartOfExistingManifest, one file away, is found
  *        still accepting it -- written at r20, never updated. Fixed by
  *        COPYING the rule across.
@@ -719,29 +535,21 @@ static inline bool SdManifest_SegmentsEqual(const char *a, size_t la,
  *     counter==0 arm writes "<stem><ext>" -- so "<stem>-0<ext>" is a name no
  *     session can produce at any counter value. This is the r28 finding: the
  *     r21 rule tested `d[0]=='0' && run > 1`, which lets a LONE '0' through,
- *     and the two consumers then disagreed about what index 0 meant --
- *     PartIndexOf returned 0, the index reserved for the unsuffixed name, so a
- *     foreign `D/exp-0.csv` claimed to be our `D/exp.csv`.
+ *     and the two consumers then disagreed about what index 0 meant.
  *  3. OUT OF RANGE (> SDMANIFEST_PART_INDEX_MAX, which includes anything that
- *     would not fit a uint32_t). No session reaches such a counter, and the
- *     bitset has no bit for it -- sd_ForeignBitTest already returns false
- *     above the limit, and a session whose own counter passes the limit falls
- *     back to the per-open exact content scan, so bounding here cannot lose a
- *     collision.
+ *     would not fit a uint32_t). No session reaches such a counter, so such a
+ *     name cannot be one of a session's rotation parts.
  *
- * ⛔ ALL THREE ARE "NONE", NEVER A FAULT. Both consumers reason about a name
- * the OUTSIDE WORLD chose: for PartIndexOf a foreign record, for the rotation
- * check a freshly configured filename. The r28 finding is the fourth and fifth
- * instance of a refusal fired by a foreign name -- `exp-0.csv` and
- * `exp-4294967296.csv` are both valid fresh filenames that the predicate
+ * ⛔ ALL THREE ARE "NONE", NEVER A FAULT. The rotation check reasons about a
+ * freshly configured filename, which the OUTSIDE WORLD chose: `exp-0.csv` and
+ * `exp-4294967296.csv` are both valid fresh filenames that the r28 predicate
  * stripped down to an unrelated `exp.csv.mfst` and refused the capture over,
- * with no opt-in able to override it. See PartIndexOf's header: A FOREIGN NAME
- * CAN NEVER FAULT THE SCAN, and by the same argument it can never refuse a
- * capture it does not name.
+ * with no opt-in able to override it. A name can never refuse a capture it
+ * does not name.
  *
  * ⚠ NOT FOR BUCKET NAMES. Buckets are "P%03u" and `P001` is padded BY DESIGN,
- * so sd_DirLeafIsBucket and SD_DirHasBucketComponent need the OPPOSITE rule
- * and must not call this. That is the enumeration trap r28 named: "every
+ * so SD_DirHasBucketComponent needs the OPPOSITE rule and must not call
+ * this. That is the enumeration trap r28 named: "every
  * consumer" means every consumer of THIS rule, not every site that looks
  * similar. The Makefile pins both directions. */
 static inline uint32_t SdManifest_ParsePartIndexDigits(const char *d,
@@ -783,178 +591,6 @@ static inline uint32_t SdManifest_ParsePartIndexDigits(const char *d,
      * reader to weaken a REACHABLE one in the belief that this still catches
      * it. R83 now mutates the in-loop ceiling, which is the line that
      * actually enforces. */
-    return idx;
-}
-
-/* How many FatFs segments does `p` have? Uses the one iterator, so a doubled
- * or trailing separator does not change the count. */
-static inline unsigned SdManifest_CountSegments(const char *p)
-{
-    const char *seg;
-    size_t len = 0u;
-    unsigned n = 0u;
-
-    if (p == NULL) {
-        return 0u;
-    }
-    while (SdManifest_NextSegment(&p, &seg, &len)) {
-        n++;
-    }
-    return n;
-}
-
-static inline uint32_t SdManifest_PartIndexOf(const char *name,
-                                               const char *dir,
-                                               const char *file)
-{
-    const char *np;
-    const char *fp;
-    const char *seg;
-    const char *leaf = NULL;
-    size_t segLen = 0u;
-    size_t leafLen = 0u;
-    size_t stemLen;
-    size_t extLen;
-    const char *fileLeaf = NULL;
-    size_t fileLeafLen = 0u;
-    const char *ext;
-    const char *dot;
-    const char *d;
-    const char *digitsEnd;
-    unsigned nameSegs;
-    unsigned dirSegs;
-    unsigned fileSegs;
-    unsigned i;
-    bool bucketPresent;
-    uint32_t idx = 0u;
-
-    if (name == NULL || dir == NULL || file == NULL) {
-        return SDMANIFEST_PART_NONE;
-    }
-
-    /* ---- 1. the SHAPE, counted before anything is compared ---------------
-     * ⛔⛔ #1124 r28 AUDIT HIGH (:469): THE CONFIGURED NAME MAY ITSELF CONTAIN
-     * SEPARATORS, and r27 treated it as ONE segment.
-     *
-     * SD:FILE accepts "P001/exp.csv" (the setter permits '/'), and
-     * generateFilename then derives baseFilename by stripping only the last
-     * extension -- "P001/exp" -- so the session writes
-     *
-     *     <dir> / [bucket] / <file's own directories> / <leaf>
-     *
-     * e.g. `D/P001/exp.csv` at index 0 and `D/P002/P001/exp-7.csv` for part 7
-     * in bucket 2. Note the BUCKET COMES FIRST, before the name's own
-     * subdirectory, because generateFilename joins onto bucketPath.
-     *
-     * Measured on r27: PartIndexOf("D/P001/exp.csv", "D", "P001/exp.csv") was
-     * NONE -- a name that session WRITES, unmatched, so no bit was set and the
-     * exact check never ran. Fail-OPEN, and independent of where the foreign
-     * manifest lived: this one fails even for a directory we DO scan.
-     *
-     * ⭐ ANCHORED AT BOTH ENDS, which is what makes it unambiguous. `dir`
-     * matches at the front and `file` matches at the back; whatever sits
-     * between them is zero or one bucket segment. Matching left-to-right could
-     * not tell the bucket `P001` from the name's own `P001`. */
-    nameSegs = SdManifest_CountSegments(name);
-    dirSegs  = SdManifest_CountSegments(dir);
-    fileSegs = SdManifest_CountSegments(file);
-    if (fileSegs == 0u) {
-        return SDMANIFEST_PART_NONE;    /* no name to write */
-    }
-    if (nameSegs == (dirSegs + fileSegs)) {
-        bucketPresent = false;
-    } else if (nameSegs == (dirSegs + fileSegs + 1u)) {
-        bucketPresent = true;           /* exactly one rotation bucket */
-    } else {
-        return SDMANIFEST_PART_NONE;    /* not a shape we ever write */
-    }
-
-    /* ---- 2. `dir` must match at the front, segment-wise ------------------ */
-    np = name;
-    {
-        const char *dp = dir;
-        for (i = 0u; i < dirSegs; i++) {
-            const char *dseg;
-            size_t dsegLen = 0u;
-            if (!SdManifest_NextSegment(&dp, &dseg, &dsegLen)
-                    || !SdManifest_NextSegment(&np, &seg, &segLen)
-                    || !SdManifest_SegmentsEqual(seg, segLen, dseg, dsegLen)) {
-                return SDMANIFEST_PART_NONE;
-            }
-        }
-    }
-
-    /* ---- 3. skip the bucket, whatever it is called ----------------------- */
-    if (bucketPresent && !SdManifest_NextSegment(&np, &seg, &segLen)) {
-        return SDMANIFEST_PART_NONE;
-    }
-
-    /* ---- 4. `file`'s own directories must match, then its leaf is the
-     * pattern the last name segment has to satisfy. */
-    fp = file;
-    for (i = 0u; i < fileSegs; i++) {
-        const char *fseg;
-        size_t fsegLen = 0u;
-        if (!SdManifest_NextSegment(&fp, &fseg, &fsegLen)
-                || !SdManifest_NextSegment(&np, &seg, &segLen)) {
-            return SDMANIFEST_PART_NONE;
-        }
-        if (i + 1u < fileSegs) {
-            if (!SdManifest_SegmentsEqual(seg, segLen, fseg, fsegLen)) {
-                return SDMANIFEST_PART_NONE;
-            }
-        } else {
-            leaf = seg;
-            leafLen = segLen;
-            fileLeaf = fseg;
-            fileLeafLen = fsegLen;
-        }
-    }
-    if (leaf == NULL || fileLeaf == NULL || fileLeafLen == 0u) {
-        return SDMANIFEST_PART_NONE;
-    }
-
-    /* ---- 5. index 0 is the configured leaf itself ------------------------
-     * In the directory OR in a bucket (r24 :479): the bucket-advance loop runs
-     * before generateFilename, so a full directory puts the session's FIRST
-     * file inside a bucket. */
-    if (SdManifest_SegmentsEqual(leaf, leafLen, fileLeaf, fileLeafLen)) {
-        return 0u;
-    }
-
-    /* ---- 6. otherwise "<stem>-<N><ext>", N unpadded as "%u" emits -------- */
-    dot = NULL;
-    for (i = 0u; i < (unsigned)fileLeafLen; i++) {
-        if (fileLeaf[i] == '.') {
-            dot = fileLeaf + i;
-        }
-    }
-    stemLen = (dot != NULL) ? (size_t)(dot - fileLeaf) : fileLeafLen;
-    ext = (dot != NULL) ? dot : "";
-    extLen = (dot != NULL) ? (fileLeafLen - stemLen) : 0u;
-
-    if (leafLen < (stemLen + 2u + extLen)) {
-        return SDMANIFEST_PART_NONE;
-    }
-    if (!SdManifest_SegmentEqualFolded(leaf, fileLeaf, stemLen)) {
-        return SDMANIFEST_PART_NONE;
-    }
-    if (leaf[stemLen] != '-') {
-        return SDMANIFEST_PART_NONE;
-    }
-    if (extLen != 0u
-            && !SdManifest_SegmentEqualFolded(leaf + (leafLen - extLen), ext,
-                                               extLen)) {
-        return SDMANIFEST_PART_NONE;
-    }
-    /* ⛔ r28: THE SHARED PARSER, not a second copy of the rule. The padded /
-     * zero / out-of-range reasons and the "never a fault" property are stated
-     * once, in SdManifest_ParsePartIndexDigits, because this and
-     * sd_NameIsRotationPartOfExistingManifest spent three rounds disagreeing
-     * about them. r23's overflow note lives there too. */
-    d = leaf + stemLen + 1u;
-    digitsEnd = leaf + (leafLen - extLen);
-    idx = SdManifest_ParsePartIndexDigits(d, digitsEnd);
     return idx;
 }
 
@@ -1141,11 +777,8 @@ static inline bool SdManifest_PathsEqualCaseInsensitive(const char *a,
      * a nested opener is -Wcomment, which is -Werror in the firmware build.)
      * FR_INVALID_NAME (ff.c:2901) applies only to a segment that is EMPTY
      * AFTER SNIPPING and is not merely a separator run, e.g. "foo/   /bar". */
-    /* ⛔ r22: E1-E5 now come from SdManifest_NextSegment / _SegmentsEqual, so
-     * SdManifest_PartIndexOf -- the prefilter that decides whether this
-     * comparison runs at all -- normalises by the SAME definition. The steps
-     * are unchanged; they moved. See the header on those helpers for the
-     * defect that forced the extraction.
+    /* ⛔ r22: E1-E5 come from SdManifest_NextSegment / _SegmentsEqual. The
+     * steps are unchanged; they moved. See the header on those helpers.
      *
      * ⛔ LOOP TERMINATION still depends on the separator skip, which now lives
      * inside NextSegment: it leaves `*p` past a segment of at least one
@@ -1176,10 +809,10 @@ static inline bool SdManifest_PathsEqualCaseInsensitive(const char *a,
  *
  * ⛔⛔ #1124 r38. SdManifest_FirstLineLooksLikeManifest() returns false for TWO
  * different reasons -- a line that genuinely is not a manifest header, and one
- * it ran out of buffer before finishing. Its caller in the foreign scan treated
- * both as "not a manifest" and SKIPPED the whole file as CLEAR, so a first
- * record longer than the scan's read buffer meant the manifest's records set no
- * foreign bit and rotation truncated a file it had recorded (r37 finding (a)).
+ * it ran out of buffer before finishing. #1124's foreign scan (removed by
+ * #1367) first treated both as "not a manifest" (r37 finding (a)); its caller
+ * now is sd_InspectManifestPathOverwritable (#1368), where an unseen first
+ * line must refuse rather than read as "not ours".
  *
  * This is the discriminator, kept HERE rather than inline at the call site so
  * it is the same code the host tests exercise with real inputs -- an outcome

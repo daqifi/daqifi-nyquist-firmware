@@ -417,15 +417,14 @@ extern "C" {
          * rather than re-interpreted. Appended at the END, as above: these
          * values cross the SCPI boundary. */
         SD_REFUSE_AUTH_PATH_CHANGED,
-        /* ⛔ #1124 r21 item 3: another capture's manifest RECORDS this exact
-         * path, so writing it would leave that manifest asserting a size and a
-         * CRC32 for bytes that are gone. The opt-in cannot authorise it -- the
-         * client named their own target, not someone else's record. */
+        /* RETIRED by #1367, never produced: #1124 r21 item 3's refusal when
+         * another capture's manifest recorded this exact path. The foreign-
+         * manifest scan that raised it was removed; such a write now shows up
+         * as a failed verification of the other record. Kept so the values
+         * after it do not renumber -- they cross the SCPI boundary. */
         SD_REFUSE_FOREIGN_RECORD,
-        /* ⛔ #1124 r21, FAIL CLOSED: a manifest in the logging directory could
-         * not be read, or did not parse within its documented bounds. An
-         * unparseable record is not an empty one; reading it as covering
-         * nothing is what turns a scan into a clean-bill generator. */
+        /* RETIRED by #1367, never produced: a manifest found by that scan
+         * could not be read or parsed. Kept for the same reason. */
         SD_REFUSE_MANIFEST_UNPARSABLE,
         /* ⛔ #1124 r28 AUDIT HIGH, BOTH LEGS (SCPIStorageSD.c:1119 /
          * SdManifest.h:501): the configured directory or name contains '~', so
