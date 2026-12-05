@@ -2014,6 +2014,21 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	       echo "       than the truncation it prevents."; \
 	       rm -f /tmp/.g1124c.$$$$; exit 1; }; \
 	 rm -f /tmp/.g1124c.$$$$
+	@# #1366 (#1373 audit r1): the default-name walk's refusal reason is
+	@# written INSIDE this refusal branch, not at the walk. sd_EnterBucket()
+	@# resets writeRefuseReason to NONE on success and runs between the two, so
+	@# a reason written at the walk reads back as "no refusal recorded".
+	@awk '/(if \(|\|\| )!sd_TargetSafeToOpenForWrite\(gSDCardData.filePath\)\)/{f=1} f{print} f&&/\} else \{/{exit}' \
+	     $(SD_MANAGER_SRC) > /tmp/.g1366r.$$$$; \
+	 test -s /tmp/.g1366r.$$$$ \
+	  || { echo "ERROR: could not extract the refusal branch -- the #1366 pin"; \
+	       echo "       measures nothing."; rm -f /tmp/.g1366r.$$$$; exit 1; }; \
+	 grep -q 'writeRefuseReason = defaultNameRefuseReason;' /tmp/.g1366r.$$$$ \
+	  || { echo "ERROR: the #1366 default-name refusal reason is no longer written"; \
+	       echo "       inside the refusal branch. Written earlier, sd_EnterBucket()"; \
+	       echo "       resets it to NONE and the named reason is lost."; \
+	       rm -f /tmp/.g1366r.$$$$; exit 1; }; \
+	 rm -f /tmp/.g1366r.$$$$
 	@# ⛔ PIN 7 -- r19 finding 1: ONE derivation for the gate AND creation.
 	@# The gate stripped a subdirectory while sd_OpenSessionManifest did not, so
 	@# SD:FILE "sub/exp.csv" made the gate ask about <dir>/exp.csv.mfst -- a

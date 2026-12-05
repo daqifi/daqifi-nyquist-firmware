@@ -6006,6 +6006,12 @@ void sd_card_manager_ProcessState() {
                  * session. Routed into the gate's refusal at the open, so the
                  * session ends through the one policy-refusal path. */
                 bool defaultNameRefused = false;
+                /* Held here, not written to writeRefuseReason at the walk:
+                 * sd_EnterBucket() resets that field to NONE on success, and
+                 * it runs between the walk and the refusal branch, so the
+                 * named reason would be lost (#1373 audit r1). The refusal
+                 * branch below writes it. */
+                SdWriteRefuseReason defaultNameRefuseReason = SD_REFUSE_NONE;
                 if (isSessionFirstOpen) {
                     /* #1366: ON THE DEFAULT NAME, TAKE THE FIRST FREE SESSION
                      * NAME instead of refusing an existing file. Only for the
@@ -6063,7 +6069,7 @@ void sd_card_manager_ProcessState() {
                             }
                         } else {
                             defaultNameRefused = true;
-                            gSDCardData.writeRefuseReason =
+                            defaultNameRefuseReason =
                                     (walk == SDDEFNAME_WALK_EXHAUSTED)
                                     ? SD_REFUSE_DEFAULT_NAMES_EXHAUSTED
                                     : SD_REFUSE_TARGET_UNREADABLE;
@@ -6776,6 +6782,11 @@ void sd_card_manager_ProcessState() {
                  * line fires too, and that is accurate: we did not open the file. */
                 if (defaultNameRefused
                         || !sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {
+                    /* #1366: the walk's reason, written last so nothing on the
+                     * way here could overwrite it. */
+                    if (defaultNameRefused) {
+                        gSDCardData.writeRefuseReason = defaultNameRefuseReason;
+                    }
                     /* ⛔ #1124 L=C: A POLICY REFUSAL IS TERMINAL, NOT
                      * TRANSIENT, AND MUST END THE SESSION.
                      *
