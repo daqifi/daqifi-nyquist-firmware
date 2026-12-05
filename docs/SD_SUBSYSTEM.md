@@ -534,6 +534,8 @@ still produces a one-line manifest.
 
 **A first write that fails before any byte lands still continues (#1124 r42).** The recovery advances past an empty part that a session start or a rotation opened. That part stays on the card, recorded at 0 bytes, and the session continues in the next part. An empty part that a recovery itself opened is NOT advanced past, so a card that fails every write does not mint a new file per failure. Without a `,1` grant, that same-name reopen is refused and the session stops after one empty part. With a `,1` grant (#1124 r43), the session's overwrite authorization still covers the reopen, so the same empty name is reopened and recorded again on each such failure: the file count stays bounded, but the manifest can carry a stale 0-byte record for that name, which fails verification. This is the pre-r42 behaviour, narrowed by r42, not introduced by it.
 
+**Recovery stops at the same part as rotation (#1365).** Rotation opens a next part only while the part counter is below `SD_CARD_MANAGER_MAX_SPLIT_FILES` (9999), so part 9999 is the last a session opens. A write failure in a part at or past that ceiling now ends the session instead of continuing in the next part. The failed part is kept and recorded, as on any recovery. Before this, recovery had no ceiling, and after 10,064 failures in one session it could open part indices that the foreign-record check does not cover (#1124 Residual 9).
+
 **Companion test:** `test_924_sd_manifest.py` (daqifi-python-test-suite).
 **Host test:** `tests/host/test_924_sd_manifest.c` compiles the real
 `Util/SdManifest.h` and `Util/CRC32.c`, and its Makefile target fails the

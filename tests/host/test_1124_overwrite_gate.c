@@ -1606,38 +1606,61 @@ TEST(r40_a_manifest_this_session_did_not_create_is_treated_as_before) {
  * (model_open_target, SHAPE_C) for each open, so the refusal is the gate's,
  * not a stand-in.
  * ------------------------------------------------------------------------ */
-typedef enum { ADV_BYTES_ONLY, ADV_R42 } AdvanceRule;
+/* ADV_1365 is r42's advance plus #1365's ceiling stop (see seq_fail). */
+typedef enum { ADV_BYTES_ONLY, ADV_R42, ADV_1365 } AdvanceRule;
 enum { SEQ_MAX_PARTS = 16, SEQ_MAX_RECORDS = 32 };
+/* SD_CARD_MANAGER_MAX_SPLIT_FILES. check_1365_recovery_ceiling.py fails the
+ * build if the firmware's value and this one differ. */
+#define MODEL_MAX_SPLIT_FILES 9999u
 typedef struct {
     AdvanceRule rule;
+    unsigned base;                    /* part index of exists[0] */
     unsigned counter;                 /* gSDCardData.fileCounter */
+    unsigned maxOpened;               /* highest part index ever opened */
+    bool     outOfModel;              /* counter left exists[]'s window */
     unsigned bytes;                   /* currentFileBytes */
     bool     openedByRecovery;        /* partOpenedByRecovery */
     bool     exists[SEQ_MAX_PARTS];   /* part files on the card */
     unsigned records[SEQ_MAX_RECORDS];/* manifest records, by part index */
     unsigned nRecords;
-    bool     ended;                   /* the session stopped (refused) */
-    Refusal  refusal;
+    bool     ended;                   /* the session stopped */
+    Refusal  refusal;                 /* the gate's reason, if it refused */
+    bool     ceilingStop;             /* ended at the part ceiling */
 } Seq;
 
 static void seq_open(Seq *q, bool byRecovery) {
     World w = byRecovery ? recovery_world(false, true)
                          : world(FS_ABSENT, FS_ABSENT, false, false);
-    w.dataFile = q->exists[q->counter] ? FS_FILE : FS_ABSENT;
+    unsigned slot = q->counter - q->base;
+    if (slot >= SEQ_MAX_PARTS) {
+        q->outOfModel = true;
+        q->ended = true;
+        return;
+    }
+    w.dataFile = q->exists[slot] ? FS_FILE : FS_ABSENT;
     model_open_target(&w, SHAPE_C);
     if (!w.opened) {
         q->ended = true;
         q->refusal = w.refusal;
         return;
     }
-    q->exists[q->counter] = true;
+    q->exists[slot] = true;
+    if (q->counter > q->maxOpened) {
+        q->maxOpened = q->counter;
+    }
     q->bytes = 0u;
     q->openedByRecovery = byRecovery;   /* = resumedAfterError at OPEN_FILE */
 }
-static void seq_start(Seq *q, AdvanceRule rule) {
+/* A session observed from part `first` on; parts before it are not tracked. */
+static void seq_start_at(Seq *q, AdvanceRule rule, unsigned first) {
     memset(q, 0, sizeof(*q));
     q->rule = rule;
+    q->base = first;
+    q->counter = first;
     seq_open(q, false);
+}
+static void seq_start(Seq *q, AdvanceRule rule) {
+    seq_start_at(q, rule, 0u);
 }
 static void seq_record(Seq *q) {
     if (q->nRecords < SEQ_MAX_RECORDS) {
@@ -1658,17 +1681,32 @@ static void seq_fail(Seq *q, unsigned drained) {
     }
     q->bytes += drained;
     seq_record(q);
+    /* #1365: at or past the ceiling the session ends instead of continuing,
+     * whatever r42's advance would decide. */
+    if ((q->rule == ADV_1365) && (q->counter >= MODEL_MAX_SPLIT_FILES)) {
+        q->ended = true;
+        q->ceilingStop = true;
+        return;
+    }
     if ((q->bytes > 0u)
-            || ((q->rule == ADV_R42) && !q->openedByRecovery)) {
+            || ((q->rule != ADV_BYTES_ONLY) && !q->openedByRecovery)) {
         q->counter++;
     }
     seq_open(q, true);
 }
+/* WRITE_TO_FILE's willRotate: a next part only while counter < the ceiling;
+ * at it, the part is closed (and recorded at unmount) and the session stops.
+ * Every rule shares this -- it is the firmware's rotation, unchanged. */
 static void seq_rotate(Seq *q) {
     if (q->ended) {
         return;
     }
     seq_record(q);
+    if (q->counter >= MODEL_MAX_SPLIT_FILES) {
+        q->ended = true;
+        q->ceilingStop = true;
+        return;
+    }
     q->counter++;
     seq_open(q, false);
 }
@@ -1724,7 +1762,7 @@ TEST(r42_advances_past_an_empty_part_a_rotation_opened) {
 
 TEST(r42_advances_when_bytes_landed_as_before) {
     unsigned rule;
-    for (rule = 0u; rule < 2u; rule++) {
+    for (rule = 0u; rule < 3u; rule++) {
         Seq a, b;
         seq_start(&a, (AdvanceRule)rule);
         seq_write(&a, 5u);
@@ -1779,7 +1817,7 @@ TEST(r42_never_records_a_name_twice_and_ends_only_on_back_to_back_empties) {
     unsigned code, oldEndedWithoutBackToBack = 0u;
     for (code = 0u; code < 256u; code++) {
         unsigned rule;
-        for (rule = 0u; rule < 2u; rule++) {
+        for (rule = 0u; rule < 3u; rule++) {
             Seq q;
             unsigned step, c = code;
             bool backToBack = false, lastWasFail = false;
@@ -1799,7 +1837,7 @@ TEST(r42_never_records_a_name_twice_and_ends_only_on_back_to_back_empties) {
                 }
             }
             seq_stop(&q);
-            if (rule == ADV_R42) {
+            if (rule != ADV_BYTES_ONLY) {
                 ASSERT_FALSE(seq_records_a_name_twice(&q));
                 ASSERT_EQ(q.ended, backToBack);
                 ASSERT_TRUE(q.counter < SEQ_MAX_PARTS);
@@ -1809,6 +1847,126 @@ TEST(r42_never_records_a_name_twice_and_ends_only_on_back_to_back_empties) {
         }
     }
     ASSERT_TRUE(oldEndedWithoutBackToBack > 0u);
+}
+
+
+/* ------------------------------------------------------------------------
+ * #1365: #1031's recovery honours the rotation ceiling.
+ *
+ * Rotation opens a next part only while fileCounter < MAX_SPLIT_FILES, so its
+ * last part is MAX_SPLIT_FILES (9999). Recovery advanced with no bound, and
+ * past 10063 the foreign-record check no longer covers the part it opens
+ * (#1124 Residual 9). ADV_R42 is the firmware before #1365; ADV_1365 is after.
+ * The sessions below are observed from part MAX-1 on (seq_start_at); the
+ * parts before it are not tracked, which none of these assertions need.
+ * ------------------------------------------------------------------------ */
+TEST(r42_recovery_ran_past_the_rotation_ceiling) {
+    Seq q;
+    seq_start_at(&q, ADV_R42, MODEL_MAX_SPLIT_FILES - 1u);
+    seq_write(&q, 9u);
+    seq_fail(&q, 0u);
+    seq_write(&q, 9u);
+    seq_fail(&q, 0u);
+    ASSERT_FALSE(q.ended);
+    ASSERT_EQ(q.counter, MODEL_MAX_SPLIT_FILES + 1u);
+    ASSERT_TRUE(q.maxOpened > MODEL_MAX_SPLIT_FILES);
+}
+
+TEST(r1365_a_failure_in_the_last_part_ends_the_session) {
+    Seq q;
+    seq_start_at(&q, ADV_1365, MODEL_MAX_SPLIT_FILES - 1u);
+    seq_write(&q, 9u);
+    seq_fail(&q, 0u);
+    /* Part 9999 is one rotation can open too, so recovery may continue in it. */
+    ASSERT_FALSE(q.ended);
+    ASSERT_EQ(q.counter, MODEL_MAX_SPLIT_FILES);
+    seq_write(&q, 9u);
+    seq_fail(&q, 0u);
+    ASSERT_TRUE(q.ended);
+    ASSERT_TRUE(q.ceilingStop);
+    ASSERT_EQ(q.refusal, REFUSE_NONE);   /* the ceiling, not the gate */
+    ASSERT_EQ(q.counter, MODEL_MAX_SPLIT_FILES);
+    ASSERT_EQ(q.maxOpened, MODEL_MAX_SPLIT_FILES);
+    ASSERT_EQ(q.nRecords, 2u);
+    ASSERT_EQ(q.records[0], MODEL_MAX_SPLIT_FILES - 1u);
+    ASSERT_EQ(q.records[1], MODEL_MAX_SPLIT_FILES);
+    ASSERT_FALSE(seq_records_a_name_twice(&q));
+}
+
+/* r42 advances past an empty part a ROTATION opened. At the ceiling that
+ * advance would be the step past it, so it is the case the cap must catch
+ * even though nothing landed in the part. */
+TEST(r1365_an_empty_last_part_a_rotation_opened_is_not_advanced_past) {
+    Seq old, q;
+    seq_start_at(&old, ADV_R42, MODEL_MAX_SPLIT_FILES - 1u);
+    seq_write(&old, 9u);
+    seq_rotate(&old);
+    seq_fail(&old, 0u);
+    ASSERT_EQ(old.counter, MODEL_MAX_SPLIT_FILES + 1u);
+    seq_start_at(&q, ADV_1365, MODEL_MAX_SPLIT_FILES - 1u);
+    seq_write(&q, 9u);
+    seq_rotate(&q);
+    ASSERT_EQ(q.counter, MODEL_MAX_SPLIT_FILES);
+    seq_fail(&q, 0u);
+    ASSERT_TRUE(q.ended);
+    ASSERT_TRUE(q.ceilingStop);
+    ASSERT_EQ(q.maxOpened, MODEL_MAX_SPLIT_FILES);
+}
+
+TEST(r1365_recovery_and_rotation_stop_at_the_same_part) {
+    Seq rot, rec;
+    seq_start_at(&rot, ADV_1365, MODEL_MAX_SPLIT_FILES - 1u);
+    seq_write(&rot, 9u);
+    seq_rotate(&rot);
+    seq_write(&rot, 9u);
+    seq_rotate(&rot);
+    seq_start_at(&rec, ADV_1365, MODEL_MAX_SPLIT_FILES - 1u);
+    seq_write(&rec, 9u);
+    seq_fail(&rec, 0u);
+    seq_write(&rec, 9u);
+    seq_fail(&rec, 0u);
+    ASSERT_TRUE(rot.ended && rot.ceilingStop);
+    ASSERT_TRUE(rec.ended && rec.ceilingStop);
+    ASSERT_EQ(rot.maxOpened, MODEL_MAX_SPLIT_FILES);
+    ASSERT_EQ(rec.maxOpened, rot.maxOpened);
+}
+
+/* Exhaustive over every 5-step sequence of {write, fail, fail-with-drain,
+ * rotate}, from each of the last four parts below the ceiling and from the
+ * ceiling itself: under ADV_1365 no part past MAX_SPLIT_FILES is ever opened
+ * and no name is recorded twice (no ",1" grant, as in the r42 table). Under
+ * ADV_R42 some sequence opens one, so the table discriminates. */
+TEST(r1365_no_sequence_opens_a_part_past_the_ceiling) {
+    unsigned first, code, oldOpenedPastCeiling = 0u;
+    for (first = MODEL_MAX_SPLIT_FILES - 4u;
+         first <= MODEL_MAX_SPLIT_FILES; first++) {
+        for (code = 0u; code < 1024u; code++) {
+            unsigned rule;
+            for (rule = ADV_R42; rule <= ADV_1365; rule++) {
+                Seq q;
+                unsigned step, c = code;
+                seq_start_at(&q, (AdvanceRule)rule, first);
+                for (step = 0u; step < 5u; step++, c >>= 2) {
+                    switch (c & 3u) {
+                    case 0u: seq_write(&q, 3u); break;
+                    case 1u: seq_fail(&q, 0u); break;
+                    case 2u: seq_fail(&q, 4u); break;
+                    default: seq_rotate(&q); break;
+                    }
+                }
+                seq_stop(&q);
+                ASSERT_FALSE(q.outOfModel);
+                if (rule == ADV_1365) {
+                    ASSERT_TRUE(q.maxOpened <= MODEL_MAX_SPLIT_FILES);
+                    ASSERT_TRUE(q.counter <= MODEL_MAX_SPLIT_FILES);
+                    ASSERT_FALSE(seq_records_a_name_twice(&q));
+                } else if (q.maxOpened > MODEL_MAX_SPLIT_FILES) {
+                    oldOpenedPastCeiling++;
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(oldOpenedPastCeiling > 0u);
 }
 
 
@@ -1894,5 +2052,10 @@ int main(void) {
     RUN(r42_does_not_advance_past_an_empty_part_a_recovery_opened);
     RUN(r42_a_recovery_opened_part_that_received_data_advances);
     RUN(r42_never_records_a_name_twice_and_ends_only_on_back_to_back_empties);
+    RUN(r42_recovery_ran_past_the_rotation_ceiling);
+    RUN(r1365_a_failure_in_the_last_part_ends_the_session);
+    RUN(r1365_an_empty_last_part_a_rotation_opened_is_not_advanced_past);
+    RUN(r1365_recovery_and_rotation_stop_at_the_same_part);
+    RUN(r1365_no_sequence_opens_a_part_past_the_ceiling);
     return TEST_SUMMARY();
 }
