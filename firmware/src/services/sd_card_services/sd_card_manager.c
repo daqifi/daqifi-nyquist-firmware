@@ -5482,7 +5482,7 @@ void sd_card_manager_ProcessState() {
                  * mode NONE an ERROR cannot set errorRemountPending again. */
                 if (continueSession
                         && gSDCardData.fileCounter >= SD_CARD_MANAGER_MAX_SPLIT_FILES) {
-                    LOG_E("[SD] write failed in part %u, the last part allowed - session ends, earlier data kept",
+                    LOG_E("[SD] write failed in part %u, at the part ceiling - session ends, earlier data kept",
                           (unsigned)gSDCardData.fileCounter);
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     continueSession = false;

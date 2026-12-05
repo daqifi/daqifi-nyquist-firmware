@@ -1937,7 +1937,7 @@ TEST(r1365_recovery_and_rotation_stop_at_the_same_part) {
  * and no name is recorded twice (no ",1" grant, as in the r42 table). Under
  * ADV_R42 some sequence opens one, so the table discriminates. */
 TEST(r1365_no_sequence_opens_a_part_past_the_ceiling) {
-    unsigned first, code, oldPassed = 0u;
+    unsigned first, code, oldOpenedPastCeiling = 0u;
     for (first = MODEL_MAX_SPLIT_FILES - 4u;
          first <= MODEL_MAX_SPLIT_FILES; first++) {
         for (code = 0u; code < 1024u; code++) {
@@ -1961,12 +1961,12 @@ TEST(r1365_no_sequence_opens_a_part_past_the_ceiling) {
                     ASSERT_TRUE(q.counter <= MODEL_MAX_SPLIT_FILES);
                     ASSERT_FALSE(seq_records_a_name_twice(&q));
                 } else if (q.maxOpened > MODEL_MAX_SPLIT_FILES) {
-                    oldPassed++;
+                    oldOpenedPastCeiling++;
                 }
             }
         }
     }
-    ASSERT_TRUE(oldPassed > 0u);
+    ASSERT_TRUE(oldOpenedPastCeiling > 0u);
 }
 
 
