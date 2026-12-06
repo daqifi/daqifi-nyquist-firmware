@@ -8586,6 +8586,21 @@ void sd_card_manager_AbortTransfer(void) {
     gTransferAbortRequested = true;
 }
 
+bool sd_card_manager_AbortUsbReply(void) {
+    const sd_card_manager_settings_t* s = gpSDCardSettings;
+    if ((s != NULL) && (s->replyTarget == SD_CARD_REPLY_USB) &&
+        ((s->mode == SD_CARD_MANAGER_MODE_READ) ||
+         (s->mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY))) {
+        gTransferAbortRequested = true;
+        return true;
+    }
+    return false;
+}
+
+bool sd_card_manager_TransferAbortPending(void) {
+    return gTransferAbortRequested;
+}
+
 int sd_card_manager_GetFormatStatus(void) {
     return gFormatStatus;
 }

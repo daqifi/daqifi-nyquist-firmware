@@ -99,6 +99,43 @@ extern "C" {
          * volatile + single-writer-per-context plain bool store (no RMW). */
         volatile bool writeStalled;
 
+        /** fw#1361: a write the host terminated with CLEAR_FEATURE(ENDPOINT_HALT)
+         * is resent from the first byte the host did NOT ACK. Set by the
+         * WRITE_COMPLETE ISR (TERMINATED_BY_HOST, length = delivered bytes, the
+         * driver's accounting); consumed by the USB task, which resubmits
+         * dmaWriteBuffer[resendOffset .. writeBufferLength). writeInProgress
+         * stays claimed across the resend, so no other write can overwrite
+         * dmaWriteBuffer. resendBudget bounds a write to 2 resends. Cleared on
+         * every teardown. */
+        volatile bool resendPending;
+        uint8_t resendBudget;
+        uint32_t resendOffset;
+
+        /** fw#1361: CONFIGURED arrived (a fresh enumeration, possibly while the
+         * old session's state was still set). The USB task discards the stale
+         * read and the undelivered write backlog before the new session. */
+        volatile bool sessionReset;
+
+        /** fw#1361 item 4: DTR went 0 -> 1 (a host opened the port). Set by
+         * the CDC event handler, consumed by the USB task: a USB SD transfer
+         * still running for the previous opener is aborted and the previous
+         * session's in-flight write and queued bytes are dropped, so the new
+         * opener does not receive the old file's tail. */
+        volatile bool dtrOpenEdge;
+
+        /** fw#1361 item 4: the USB task is cancelling the in-flight write to
+         * drop it; its WRITE_COMPLETE (RESULT_ERROR) is counted as delivered
+         * bytes plus dropped bytes. */
+        volatile bool cancelDrop;
+
+        /** fw#1361 item 4: when the in-flight IRP was submitted, and the host
+         * halt-clear count at that moment (the stalled-write cancel trigger). */
+        TickType_t writeSubmitTick;
+        uint32_t writeSubmitHaltClears;
+        /** fw#1361: the stall check found only this write's ZLP owed and left
+         * it alone; it does not look at this write again. Cleared per submit. */
+        bool zlpCancelSkipped;
+
         /** Break data */
         uint16_t breakData;
 
@@ -229,6 +266,21 @@ uint64_t UsbCdc_GetWireBytesSent(void);
 /** #1234: the #525 write-stall latch, its in-flight transfer and the latch's
  *  age in ms (0 when clear), read in one critical section. */
 void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs);
+
+/** fw#1361: undelivered bytes of host-terminated writes that were not resent,
+ *  cumulative since boot. */
+uint64_t UsbCdc_GetWriteDropBytes(void);
+
+/** fw#1361: host CLEAR_FEATURE(ENDPOINT_HALT) requests on an IN endpoint,
+ *  cumulative since boot. */
+uint32_t UsbCdc_GetHostHaltClears(void);
+
+/** fw#1361 item 4: writes cancelled after stalling past USBCDC_WRITE_CANCEL_MS
+ *  while the host kept clearing the halt; port opens (DTR edges) that aborted
+ *  a previous opener's USB SD transfer or dropped its write; and cancels that
+ *  flushed a packet already on the wire (each a probable duplicate at the
+ *  host). */
+void UsbCdc_GetCancelStats(uint32_t* writeCancels, uint32_t* reopenAborts, uint32_t* flushInTransit);
 
     /**
      * Runtime USB settings structure

@@ -68,6 +68,41 @@ uint64_t UsbCdc_GetWireBytesSent(void)
     return v;
 }
 
+/* fw#1361: bytes of host-terminated writes that were NOT delivered and NOT
+ * resent (resend budget spent, session not in PROCESS, or the resubmit
+ * failed), cumulative since boot, so a lost stream span is never silent
+ * (#371). Two writers: the CDC event handler (USB interrupt, cannot be
+ * preempted by the task) and UsbCdc_Resend (task, inside a critical section
+ * that masks the USB interrupt). */
+static volatile uint64_t gUsbWriteDropBytes = 0;
+
+uint64_t UsbCdc_GetWriteDropBytes(void)
+{
+    taskENTER_CRITICAL();
+    uint64_t v = gUsbWriteDropBytes;
+    taskEXIT_CRITICAL();
+    return v;
+}
+
+/* fw#1361: host CLEAR_FEATURE(ENDPOINT_HALT) requests on a bulk/interrupt IN
+ * endpoint, counted by the USBHS driver (vendored patch, drv_usbhs.h). */
+uint32_t UsbCdc_GetHostHaltClears(void)
+{
+    return gDrvUsbhsTxHaltClearCount;   /* aligned 32-bit load: atomic */
+}
+
+/* fw#1361 item 4: the USBHS driver's application cancel
+ * (DRV_USBHS_DEVICE_EndpointTxCancel, vendored patch, drv_usbhs.h). */
+static volatile uint32_t gUsbWriteCancels = 0U;     /* USB task only */
+static volatile uint32_t gUsbReopenAborts = 0U;     /* USB task only */
+void UsbCdc_GetCancelStats(uint32_t* writeCancels, uint32_t* reopenAborts, uint32_t* flushInTransit)
+{
+    *writeCancels = gUsbWriteCancels;
+    *reopenAborts = gUsbReopenAborts;
+    *flushInTransit = gDrvUsbhsTxCancelInTransitCount;
+}
+
+
 /* #1234: ms since boot when the #525 write-stall latch was last set from
  * clear, written just before the latch is set by whichever task sets it: the
  * USB task, or a SCPI task flushing through UsbCdc_FlushWriteBuffer (a stream
@@ -82,6 +117,7 @@ static volatile uint32_t gUsbWriteStalledSinceMs = 0;
 #include "HAL/BQ24297/BQ24297.h"
 #include "state/data/BoardData.h"
 #include "config/default/driver/usb/usbhs/src/plib_usbhs_header.h"
+#include "services/sd_card_services/sd_card_manager.h"   /* fw#1361 item 4 */
 
 #define LOG_LEVEL_LOCAL 'D'
 #define UNUSED(x) (void)(x)
@@ -113,6 +149,13 @@ void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs)
     *ageMs = st ? (nowMs - since) : 0U;
 }
 static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
+/* fw#1361: a write is in flight while its IRP is queued OR while its tail
+ * awaits a resend after a host halt-clear (the handle already reads INVALID). */
+static inline bool UsbCdc_WriteBusy(const UsbCdcData_t* client) {
+    return (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) ||
+           client->resendPending;
+}
+static bool UsbCdc_ServiceResend(UsbCdcData_t* client);
 
 /* A write DMA that hasn't completed within this long means the host has
  * stopped draining the CDC IN endpoint (not a transient hiccup). #525:
@@ -122,6 +165,37 @@ static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
  * We deliberately do NOT cancel/close the transfer: cancelling disrupts the
  * host's open connection (observed as ClearCommError + reconnect). */
 #define USBCDC_WRITE_STALL_MS 1000U
+
+/* fw#1361 item 4: the CDC data IN endpoint (EP2 IN, usb_device_init_data.c
+ * configuration descriptor), and how long an IRP may sit un-ACKed, while the
+ * host keeps clearing the halt, before the USB task cancels and resends it.
+ * Longer than the #525 latch, so a write that is merely slow is never touched;
+ * a host that is simply not reading clears nothing and keeps back-pressure. */
+#define USBCDC_BULK_IN_EP 2U
+#define USBCDC_WRITE_CANCEL_MS 2000U
+
+/* fw#1361 item 4: the driver refuses (BUSY) while a USB-DMA load into the FIFO
+ * is in flight; the DMA ISR arms that packet within microseconds, after which
+ * the cancel can drop it with the documented flush. Retry for up to ~1 ms.
+ * Task context only. */
+static void UsbCdc_StallCancel(UsbCdcData_t* client);
+static uint32_t UsbCdc_TxCancel(bool terminatedByHost) {
+    uint32_t rc = DRV_USBHS_DEVICE_EndpointTxCancel(USBCDC_BULK_IN_EP, terminatedByHost);
+    uint32_t tries = 0U;
+    while ((rc == DRV_USBHS_TX_CANCEL_BUSY) && (tries < 50U)) {
+        uint32_t t0 = _CP0_GET_COUNT();
+        tries++;
+        while ((_CP0_GET_COUNT() - t0) < 2000U) {   /* ~20 us of core timer */
+        }
+        rc = DRV_USBHS_DEVICE_EndpointTxCancel(USBCDC_BULK_IN_EP, terminatedByHost);
+    }
+    if (rc == DRV_USBHS_TX_CANCEL_BUSY) {
+        /* Nothing was touched: the write stays in flight and the next 2 s
+         * stall check (or its own completion) deals with it. */
+        LOG_E("USB cancel: DMA load busy after %lu tries, left to next check", (unsigned long)tries);
+    }
+    return rc;
+}
 
 /* #185: early wake-up for the write waits.
  *
@@ -322,6 +396,13 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
              * for now. */
 
             controlLineStateData = (USB_CDC_CONTROL_LINE_STATE *) pData;
+            {
+                /* fw#1361 item 4: a 0 -> 1 DTR edge is a new opener. */
+                bool dtrWasLow = (pUsbCdcDataObject->controlLineStateData.dtr == 0);
+                if (dtrWasLow && (controlLineStateData->dtr != 0)) {
+                    gRunTimeUsbSttings.dtrOpenEdge = true;
+                }
+            }
             pUsbCdcDataObject->controlLineStateData.dtr = controlLineStateData->dtr;
             pUsbCdcDataObject->controlLineStateData.carrier = controlLineStateData->carrier;
 
@@ -355,7 +436,11 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
         {
             /* This means that the host has sent some data*/
             USB_DEVICE_CDC_EVENT_DATA_READ_COMPLETE* readResult = (USB_DEVICE_CDC_EVENT_DATA_READ_COMPLETE*) pData;
-            pUsbCdcDataObject->readBufferLength = readResult->length;
+            /* fw#1361: a read the stack terminated (bus reset, halt-clear,
+             * abort) reports length = the REQUESTED size; parsing it would run
+             * whatever stale bytes the buffer holds as commands. */
+            pUsbCdcDataObject->readBufferLength =
+                (readResult->status == USB_DEVICE_CDC_RESULT_OK) ? readResult->length : 0U;
             pUsbCdcDataObject->readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
             break;
         }
@@ -378,27 +463,106 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
             /* This means that the data write got completed. We can schedule
              * the next write. */
             USB_DEVICE_CDC_EVENT_DATA_WRITE_COMPLETE val = *(USB_DEVICE_CDC_EVENT_DATA_WRITE_COMPLETE*) (pData);
+            /* fw#1361: this event normally runs in the USB ISR. It ALSO runs
+             * in TASK context, on app_USBDeviceTask, when UsbCdc_TxCancel's
+             * DRV_USBHS_DEVICE_EndpointTxCancel completes the IRP. There the
+             * driver has masked the USB and USB-DMA interrupt sources, but
+             * other tasks still run: a SCPI task reads the 64-bit counters
+             * and can drop a resend (UsbCdc_Resend writes gUsbWriteDropBytes).
+             * So in task context the counter and state updates below run in a
+             * critical section, and the calls that may block or notify
+             * (LOG_E_ONCE takes the log mutex in task context; FinalizeWrite
+             * notifies) run after it. RTOS calls on this path, both contexts:
+             * LOG_E_ONCE and UsbCdc_NotifyWriteComplete branch on
+             * uxInterruptNesting; the PB profile accumulator is compiled out
+             * (PB_PROFILE_COUNTERS 0). Nothing here takes the driver mutex the
+             * cancel holds, and nothing here calls into the driver: a resend
+             * is only marked here (resendPending) and is submitted later by
+             * UsbCdc_ServiceResend from UsbCdc_ProcessState or a flush. Keep
+             * it that way: a submit from this callback would re-enter
+             * IRPSubmit inside the cancel. */
+            const bool inTask = (uxInterruptNesting == 0u);
+            bool finalize = false;
+            bool logDrop = false;
+            bool logMismatch = false;
+            if (inTask) {
+                taskENTER_CRITICAL();
+            }
             if (val.handle == pUsbCdcDataObject->writeTransferHandle) {
+                bool resend = false;
                 /* #511: wire-confirmed bytes. Count ONLY writes the peripheral
                  * actually delivered. val.status==USB_DEVICE_CDC_RESULT_OK means
                  * the IRP COMPLETED (or COMPLETED_SHORT) and val.length is the
-                 * delivered size. On ENDPOINT_HALTED / TERMINATED_BY_HOST / ERROR
-                 * the Harmony CDC layer still reports val.length = irp->size
-                 * (the requested length, not what went on the wire), so counting
-                 * it would over-report on aborted writes (cable pull, host
-                 * clear-feature). Interrupt context, single writer: plain 64-bit
-                 * RMW is safe only because no other context writes this counter
-                 * and this event can't preempt itself; readers snapshot via
-                 * UsbCdc_GetWireBytesSent (critical section for the 64-bit read,
-                 * same pattern as gTimerISRCalls). */
+                 * delivered size. On ENDPOINT_HALTED / ERROR the Harmony CDC
+                 * layer still reports val.length = irp->size (the requested
+                 * length, not what went on the wire), so counting it would
+                 * over-report on aborted writes (cable pull). fw#1361: the one
+                 * TERMINATED_BY_HOST source, the driver's host halt-clear
+                 * (DRV_USBHS_DEVICE_EndpointStallClear), first sets irp->size
+                 * to the bytes the host ACKed, so on that status val.length IS
+                 * the delivered count. Single writer (this event): the 64-bit
+                 * RMW is safe in the ISR because this event can't preempt
+                 * itself, and in task context because of the critical section
+                 * above; readers snapshot via UsbCdc_GetWireBytesSent
+                 * (critical section for the 64-bit read, same pattern as
+                 * gTimerISRCalls). */
+                /* fw#1361: the IRP that completed started at resendOffset
+                 * (0 for the original submit, the resume point for a resend),
+                 * so val.length is relative to it, and the write's delivered
+                 * end is resendOffset + val.length. */
+                uint32_t deliveredEnd = pUsbCdcDataObject->resendOffset + val.length;
                 if (val.status == USB_DEVICE_CDC_RESULT_OK) {
                     gUsbWireBytesSent += val.length;
+                } else if ((val.status == USB_DEVICE_CDC_RESULT_ERROR) && pUsbCdcDataObject->cancelDrop) {
+                    /* fw#1361 item 4: the USB task cancelled this write for a
+                     * new opener (UsbCdc_ReopenRecover); the driver set
+                     * val.length to the bytes the host ACKed. Task context
+                     * (see above). */
+                    pUsbCdcDataObject->cancelDrop = false;
+                    gUsbWireBytesSent += val.length;
+                    if (deliveredEnd < pUsbCdcDataObject->writeBufferLength) {
+                        gUsbWriteDropBytes += (uint64_t)(pUsbCdcDataObject->writeBufferLength - deliveredEnd);
+                    }
+                } else if ((val.status == USB_DEVICE_CDC_RESULT_ERROR_TERMINATED_BY_HOST) &&
+                           (deliveredEnd < pUsbCdcDataObject->writeBufferLength) &&
+                           (pUsbCdcDataObject->resendBudget > 0U) &&
+                           (pUsbCdcDataObject->state == USB_CDC_STATE_PROCESS)) {
+                    /* fw#1361: the host's halt-clear terminated this write; the
+                     * driver dropped the un-ACKed packet and reports in
+                     * val.length the bytes the host DID ACK. Count those, keep
+                     * the claim (writeInProgress) and the buffer, and let the
+                     * USB task resend the rest. No waiter is woken: the write is
+                     * not done. */
+                    gUsbWireBytesSent += val.length;
+                    pUsbCdcDataObject->resendOffset = deliveredEnd;
+                    pUsbCdcDataObject->writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+                    pUsbCdcDataObject->writeStalled = false;   /* #525: the host is alive */
+                    pUsbCdcDataObject->resendPending = true;
+                    resend = true;
+                } else if (val.status == USB_DEVICE_CDC_RESULT_ERROR_TERMINATED_BY_HOST) {
+                    gUsbWireBytesSent += val.length;   /* delivered part only */
+                    if (deliveredEnd < pUsbCdcDataObject->writeBufferLength) {
+                        gUsbWriteDropBytes += (uint64_t)(pUsbCdcDataObject->writeBufferLength - deliveredEnd);
+                        logDrop = true;
+                    }
                 }
-                // Log warning if actual transferred length differs from requested
-                if (val.length != pUsbCdcDataObject->writeBufferLength) {
-                    LOG_E_ONCE(LOG_ONCE_USB_WRITE_MISMATCH, "USB write length mismatch");
+                if (!resend) {
+                    // Log warning if actual transferred length differs from requested
+                    logMismatch = (deliveredEnd != pUsbCdcDataObject->writeBufferLength);
+                    // Always finalize to prevent stuck state, even on partial write
+                    finalize = true;
                 }
-                // Always finalize to prevent stuck state, even on partial write
+            }
+            if (inTask) {
+                taskEXIT_CRITICAL();
+            }
+            if (logDrop) {
+                LOG_E_ONCE(LOG_ONCE_USB_WRITE_MISMATCH, "USB write terminated by host, not resent");
+            }
+            if (logMismatch) {
+                LOG_E_ONCE(LOG_ONCE_USB_WRITE_MISMATCH, "USB write length mismatch");
+            }
+            if (finalize) {
                 UsbCdc_FinalizeWrite(pUsbCdcDataObject);
             }
             break;
@@ -434,6 +598,7 @@ void UsbCdc_EventHandler(USB_DEVICE_EVENT event, void * eventData, uintptr_t con
              * the old handle no longer matches and is harmlessly ignored. */
             gRunTimeUsbSttings.writeInProgress = false;
             gRunTimeUsbSttings.writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+            gRunTimeUsbSttings.resendPending = false;   /* fw#1361: old session */
             if (gRunTimeUsbSttings.deviceHandle != USB_DEVICE_HANDLE_INVALID) {
                 gRunTimeUsbSttings.state = USB_CDC_STATE_BEGIN_CLOSE;
             }
@@ -459,6 +624,16 @@ void UsbCdc_EventHandler(USB_DEVICE_EVENT event, void * eventData, uintptr_t con
                         UsbCdc_CDCEventHandler,
                         (uintptr_t) & gRunTimeUsbSttings);
 
+                /* fw#1361: a CONFIGURED can arrive before the USB task ran the
+                 * BEGIN_CLOSE a preceding RESET requested (this store used to
+                 * overwrite it), so the old session's read/write state and its
+                 * undelivered backlog survived into the new one. The task
+                 * discards them (sessionReset) before entering PROCESS. */
+                gRunTimeUsbSttings.sessionReset = true;
+                gRunTimeUsbSttings.resendPending = false;
+                /* fw#1361 item 4: the first DTR assert of a new enumeration is
+                 * a new opener too. */
+                gRunTimeUsbSttings.controlLineStateData.dtr = 0;
                 /* Mark that the device is now configured */
                 gRunTimeUsbSttings.state = USB_CDC_STATE_WAIT;
                 gRunTimeUsbSttings.isConfigured = true;
@@ -548,6 +723,7 @@ void UsbCdc_EventHandler(USB_DEVICE_EVENT event, void * eventData, uintptr_t con
              * once the interface is re-established. */
             gRunTimeUsbSttings.writeInProgress = false;
             gRunTimeUsbSttings.writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+            gRunTimeUsbSttings.resendPending = false;   /* fw#1361 */
             gRunTimeUsbSttings.state = USB_CDC_STATE_BEGIN_CLOSE;
             break;
         default:
@@ -588,11 +764,16 @@ int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len) {
         return -1;  // Previous write still in progress
     }
     gRunTimeUsbSttings.writeInProgress = true;
+    gRunTimeUsbSttings.resendBudget = 2U;   /* fw#1361 */
+    gRunTimeUsbSttings.resendOffset = 0U;   /* fw#1361: the original IRP starts at 0 */
 
     // Prepare buffer while in atomic section to prevent another task from corrupting it
     memcpy(gRunTimeUsbSttings.dmaWriteBuffer, buf, (size_t)len);
     gRunTimeUsbSttings.writeBufferLength = len;
     gRunTimeUsbSttings.writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+    gRunTimeUsbSttings.writeSubmitTick = xTaskGetTickCount();          /* fw#1361 item 4 */
+    gRunTimeUsbSttings.writeSubmitHaltClears = UsbCdc_GetHostHaltClears();
+    gRunTimeUsbSttings.zlpCancelSkipped = false;
 
     taskEXIT_CRITICAL();
 
@@ -654,7 +835,7 @@ static bool UsbCdc_BeginWrite(UsbCdcData_t* client) {
     }
 
     // make sure there is no write transfer in progress
-    if (client->writeTransferHandle == USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
+    if (!UsbCdc_WriteBusy(client)) {   /* fw#1361: nor a pending resend */
         xSemaphoreTake(client->wMutex, portMAX_DELAY);
         if (CircularBuf_NumBytesAvailable(&client->wCirbuf) > 0) {
 #if PB_PROFILE_COUNTERS
@@ -731,9 +912,19 @@ static bool UsbCdc_WaitForWrite(UsbCdcData_t* client) {
     bool notified = UsbCdc_WriteWaitBegin();
 
     TickType_t start = xTaskGetTickCount();
-    while (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
+    while (UsbCdc_WriteBusy(client)) {   /* fw#1361 */
         if (client->state != USB_CDC_STATE_PROCESS) {
             return false;
+        }
+        /* fw#1361: this wait may run ON the USB task (a USB SCPI reply's
+         * flush), which is the task that would otherwise do the resend, so
+         * waiting here for it would only time out. Submit it from here. A
+         * resend restarts the stall clock: the host just proved it is there. */
+        if (client->resendPending) {
+            if (UsbCdc_ServiceResend(client)) {
+                start = xTaskGetTickCount();
+            }
+            continue;
         }
         // #525: this loop was UNBOUNDED — when the host stops draining the CDC
         // IN endpoint the in-flight DMA never completes, so this blocked
@@ -1175,9 +1366,15 @@ bool UsbCdc_FlushWriteBuffer(void) {
 
     while (true) {
         // Wait for any in-flight DMA transfer to complete.
-        while (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
+        while (UsbCdc_WriteBusy(client)) {   /* fw#1361 */
             if (client->state != USB_CDC_STATE_PROCESS) {
                 return false;
+            }
+            if (client->resendPending) {   /* fw#1361: see UsbCdc_WaitForWrite */
+                if (UsbCdc_ServiceResend(client)) {
+                    start = xTaskGetTickCount();
+                }
+                continue;
             }
             if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(500)) {
                 // #525: host stopped draining — bail without blocking/cancel.
@@ -1521,7 +1718,137 @@ void UsbCdc_PumpWrite(void) {
     (void)UsbCdc_BeginWrite(&gRunTimeUsbSttings);
 }
 
+/* fw#1361: resubmit the undelivered tail of a write the host terminated.
+ * Task context; the claim (writeInProgress) is still held from the original
+ * write, so dmaWriteBuffer is unchanged. Returns false if it was dropped. */
+static bool UsbCdc_Resend(UsbCdcData_t* client) {
+    client->resendPending = false;
+    client->resendBudget--;
+    client->writeSubmitTick = xTaskGetTickCount();          /* fw#1361 item 4 */
+    client->writeSubmitHaltClears = UsbCdc_GetHostHaltClears();
+    client->zlpCancelSkipped = false;
+    USB_DEVICE_CDC_RESULT r = USB_DEVICE_CDC_Write(USB_DEVICE_CDC_INDEX_0,
+            &client->writeTransferHandle,
+            &client->dmaWriteBuffer[client->resendOffset],
+            client->writeBufferLength - client->resendOffset,
+            USB_DEVICE_CDC_TRANSFER_FLAGS_DATA_COMPLETE);
+    if (r != USB_DEVICE_CDC_RESULT_OK) {
+        LOG_E("USB resend after host halt-clear failed: %d", (int)r);
+        taskENTER_CRITICAL();
+        gUsbWriteDropBytes += (uint64_t)(client->writeBufferLength - client->resendOffset);
+        client->writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+        client->writeBufferLength = 0;
+        client->writeInProgress = false;
+        taskEXIT_CRITICAL();
+        UsbCdc_NotifyWriteComplete();
+        return false;
+    }
+    return true;
+}
+
+/* fw#1361: the resend can be reached from the USB task (UsbCdc_ProcessState,
+ * or a USB SCPI reply's flush) and from a SCPI task flushing over TCP. The
+ * first context to see resendPending takes it, atomically, and submits it, so
+ * it is submitted exactly once. Returns true when a resend was submitted. */
+static bool UsbCdc_ServiceResend(UsbCdcData_t* client) {
+    bool take;
+    taskENTER_CRITICAL();
+    take = client->resendPending && (client->state == USB_CDC_STATE_PROCESS);
+    if (take) {
+        client->resendPending = false;
+    }
+    taskEXIT_CRITICAL();
+    return take && UsbCdc_Resend(client);
+}
+
+/* fw#1361 item 4: an IRP the host has not ACKed for USBCDC_WRITE_CANCEL_MS,
+ * while it kept clearing the halt (bench: thousands of clears with the same
+ * packet armed and never taken), is cancelled as TERMINATED_BY_HOST: the
+ * driver reports the ACKed bytes, and the existing resend path re-submits the
+ * rest from the first un-ACKed byte (resendBudget bounds it). A stall with no
+ * halt-clears is a host that is not reading; it keeps back-pressure (#525).
+ * USB task only. */
+static void UsbCdc_StallCancel(UsbCdcData_t* client) {
+    uint32_t rc = UsbCdc_TxCancel(true);
+    if (rc == DRV_USBHS_TX_CANCEL_DONE) {
+        gUsbWriteCancels++;
+    } else if (rc == DRV_USBHS_TX_CANCEL_ZLP_ONLY) {
+        client->zlpCancelSkipped = true;   /* not looked at again this write */
+    } else {
+    }
+}
+
+static void UsbCdc_StallCancelCheck(UsbCdcData_t* client) {
+    if ((client->writeTransferHandle == USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) ||
+        client->resendPending || client->zlpCancelSkipped) {
+        return;
+    }
+    if ((xTaskGetTickCount() - client->writeSubmitTick) <= pdMS_TO_TICKS(USBCDC_WRITE_CANCEL_MS)) {
+        return;
+    }
+    if (UsbCdc_GetHostHaltClears() == client->writeSubmitHaltClears) {
+        return;
+    }
+    client->writeSubmitTick = xTaskGetTickCount();   /* one attempt per window */
+    UsbCdc_StallCancel(client);
+}
+
+/* fw#1361 item 4: a new opener (DTR 0 -> 1). Abort a USB SD transfer still
+ * running for the previous opener, drop that session's in-flight write and
+ * the bytes queued behind it, so the new opener starts clean instead of
+ * receiving the rest of a file it did not ask for (bench: ~1.9 MB on both
+ * images). Nothing is dropped when nothing of the old session is pending.
+ * USB task only. */
+static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
+    bool aborted = sd_card_manager_AbortUsbReply();
+    bool dropped = false;
+    if (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
+        client->cancelDrop = true;
+        dropped = (UsbCdc_TxCancel(false) == DRV_USBHS_TX_CANCEL_DONE);
+        client->cancelDrop = false;
+    } else {
+        bool pend;
+        taskENTER_CRITICAL();
+        pend = client->resendPending;
+        client->resendPending = false;
+        if (pend) {
+            gUsbWriteDropBytes += (uint64_t)(client->writeBufferLength - client->resendOffset);
+        }
+        taskEXIT_CRITICAL();
+        if (pend) {
+            (void) UsbCdc_FinalizeWrite(client);
+            dropped = true;
+        }
+    }
+    if (aborted || dropped) {
+        if (xSemaphoreTake(client->wMutex, portMAX_DELAY) == pdTRUE) {
+            CircularBuf_Reset(&client->wCirbuf);
+            xSemaphoreGive(client->wMutex);
+        }
+        gUsbReopenAborts++;
+    }
+}
+
 void UsbCdc_ProcessState() {
+
+    if (gRunTimeUsbSttings.dtrOpenEdge) {
+        gRunTimeUsbSttings.dtrOpenEdge = false;
+        UsbCdc_ReopenRecover(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
+    }
+
+    if (gRunTimeUsbSttings.sessionReset) {
+        /* fw#1361: a fresh enumeration. Drop the old session's read (its
+         * terminated READ_COMPLETE no longer posts a length) and the backlog
+         * queued while no host was reading, which would otherwise be dumped
+         * into the next session that asserts DTR. */
+        gRunTimeUsbSttings.sessionReset = false;
+        gRunTimeUsbSttings.readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+        gRunTimeUsbSttings.readBufferLength = 0;
+        if (xSemaphoreTake(gRunTimeUsbSttings.wMutex, portMAX_DELAY) == pdTRUE) {
+            CircularBuf_Reset(&gRunTimeUsbSttings.wCirbuf);
+            xSemaphoreGive(gRunTimeUsbSttings.wMutex);
+        }
+    }
 
     switch (gRunTimeUsbSttings.state) {
         case USB_CDC_STATE_INIT:
@@ -1545,6 +1872,7 @@ void UsbCdc_ProcessState() {
 
             break;
         case USB_CDC_STATE_PROCESS:
+            UsbCdc_StallCancelCheck(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
             // If a write operation is not in progress
             if (gRunTimeUsbSttings.readTransferHandle ==
                     USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
@@ -1560,6 +1888,12 @@ void UsbCdc_ProcessState() {
                 if (!UsbCdc_BeginRead(&gRunTimeUsbSttings)) {
                     break;
                 }
+            }
+
+            // fw#1361: a host-terminated write's tail goes before anything new
+            if (gRunTimeUsbSttings.resendPending) {
+                (void) UsbCdc_ServiceResend(&gRunTimeUsbSttings);
+                break;
             }
 
             // I a read operation is not in progress
@@ -1611,6 +1945,7 @@ void UsbCdc_ProcessState() {
              * must not leave writeInProgress stuck true and wedge every write
              * after re-enumeration. */
             gRunTimeUsbSttings.writeInProgress = false;
+            gRunTimeUsbSttings.resendPending = false;   /* fw#1361 */
 
             gRunTimeUsbSttings.state = USB_CDC_STATE_INIT;
 

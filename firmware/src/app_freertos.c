@@ -254,6 +254,11 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
     uint32_t retryCount = 0;
 
     while (transferredLength < dataLen) {
+        /* fw#1361 item 4: a new USB opener aborted this reply; stop writing
+         * the rest of the chunk (the read loop acts on the abort next). */
+        if (!toTcp && sd_card_manager_TransferAbortPending()) {
+            return transferredLength;
+        }
         size_t remaining = dataLen - transferredLength;
         size_t toSend = (remaining < USB_TRANSFER_CHUNK_SIZE) ? remaining : USB_TRANSFER_CHUNK_SIZE;
 

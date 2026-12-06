@@ -778,6 +778,13 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      */
     void sd_card_manager_AbortTransfer(void);
 
+    /** fw#1361 item 4: abort a GET/LIST whose reply goes to USB (a new USB
+     *  opener must not receive it). Returns true if one was running. */
+    bool sd_card_manager_AbortUsbReply(void);
+
+    /** fw#1361 item 4: an abort has been requested and not yet acted on. */
+    bool sd_card_manager_TransferAbortPending(void);
+
     /**
      * @brief Returns the current format operation status.
      *
