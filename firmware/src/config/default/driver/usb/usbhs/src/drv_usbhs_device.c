@@ -2547,68 +2547,11 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStall
 
 }/* End of DRV_USBHS_DEVICE_EndpointStall() */
 
-/* fw#1361 (vendored patch): counts read by the CDC layer for SYST:STR:STATS?.
- * Written only in the USB ISR or with the USB and USB-DMA interrupt sources
- * masked; aligned 32-bit loads are atomic on PIC32MZ.
- * - gDrvUsbhsTxHaltClearCount: host CLEAR_FEATURE(ENDPOINT_HALT) on a TX
- *   endpoint, i.e. the host's pipe recovery (UsbHostHaltClears).
- * - gDrvUsbhsTxCancelInTransitCount: application cancels whose flush found the
- *   armed packet already on the wire (FLUSH still set on the read-back: the
- *   controller finishes that transaction first). The host most likely has
- *   that packet and the CDC resend repeats it, so each is a probable
- *   duplicate. (A packet ACKed after the decision snapshot is not counted: the
- *   flush finds nothing armed and the cancel leaves the write alone.) The device cannot confirm it:
- *   the data toggle is not readable in device mode (DS60001232A Register 51-8,
- *   bit 24 is host-mode only). (UsbCancelFlushInTransit) */
+/* fw#1361 (vendored patch): host CLEAR_FEATURE(ENDPOINT_HALT) on a TX
+ * endpoint that this device had not stalled, i.e. the host's pipe recovery
+ * after transaction errors (SYST:STR:STATS? UsbHostHaltClears). Written only in
+ * the USB ISR; an aligned 32-bit load is atomic on PIC32MZ. */
 volatile uint32_t gDrvUsbhsTxHaltClearCount = 0U;
-volatile uint32_t gDrvUsbhsTxCancelInTransitCount = 0U;
-
-/* fw#1361 (vendored patch): before DRV_USBHS_DEVICE_EndpointTxCancel
- * terminates the TX IRPs, record in irp->size how many bytes the host has
- * actually ACKed, so the CDC layer's WRITE_COMPLETE length is the delivered
- * count instead of the requested one and the application can resend exactly
- * the rest.
- * - Loaded bytes are size - nPendingBytes (nPendingBytes drops when a packet is
- *   loaded, F_DRV_USBHS_ProcessIRPFIFO). The FIFO is single-buffered (TXFIFOSZ
- *   written without DPB), so at most the LAST loaded packet is un-ACKed: it is
- *   when TXPKTRDY or FIFONE is set. (A USB-DMA load still in flight is never
- *   accounted: the caller refuses BUSY instead.)
- * - Packets are maxPacketSize except the IRP's final one, so the un-ACKed
- *   packet is loaded - mps * ((loaded - 1) / mps) bytes. loaded == 0 means
- *   nothing was loaded and nothing is owed back.
- * - ZLP: an IRP whose size is a non-zero multiple of mps and that carries
- *   DATA_COMPLETE gets SEND_ZLP at submit; the TX ISR clears SEND_ZLP when it
- *   arms the ZLP after the last data packet's ACK. So nPendingBytes == 0 with
- *   that IRP shape and SEND_ZLP already clear means the armed packet is the
- *   ZLP and every data byte was ACKed: delivered = size, not size - mps.
- * - Later IRPs in the queue sent nothing.
- * csr is the caller's TXCSRL snapshot, so everything the caller decides is
- * decided from the same FIFO state -- except that an abort passes 0 when the
- * flush found the snapshot's armed packet already ACKed.
- * Runs with the USB and USB-DMA interrupt sources masked (caller). */
-static void F_DRV_USBHS_DEVICE_TxAccount(DRV_USBHS_DEVICE_ENDPOINT_OBJ * endpointObject, uint8_t csr)
-{
-    USB_DEVICE_IRP_LOCAL * irp = endpointObject->irpQueue;
-    if(irp != NULL)
-    {
-        uint16_t mps = endpointObject->maxPacketSize;
-        uint32_t loaded = irp->size - irp->nPendingBytes;
-        bool unacked = ((csr & 0x03U) != 0U);
-        bool zlpArmed = (irp->nPendingBytes == 0U) && (irp->size != 0U) && (mps != 0U)
-                && ((irp->size % mps) == 0U)
-                && ((irp->flags & USB_DEVICE_IRP_FLAG_DATA_COMPLETE) == USB_DEVICE_IRP_FLAG_DATA_COMPLETE)
-                && ((irp->flags & USB_DEVICE_IRP_FLAG_SEND_ZLP) == 0U);
-        if(unacked && (!zlpArmed) && (loaded > 0U) && (mps != 0U))
-        {
-            loaded = (uint32_t)mps * ((loaded - 1U) / mps);
-        }
-        irp->size = loaded;
-        for(irp = irp->next; irp != NULL; irp = irp->next)
-        {
-            irp->size = 0U;
-        }
-    }
-}
 
 /* fw#1361 (vendored patch): start the head of a TX endpoint's IRP queue after
  * a submit deferred behind txSwallowTxIrq. IRPs cancelled while deferred are
@@ -3992,63 +3935,43 @@ void F_DRV_USBHS_DEVICE_Tasks_ISR_USBDMA
  * The shared vendor template is deliberately NOT patched: its other callers
  * (Detach, IRPCancelAll, the USB-DMA ISR, a really-stalled halt-clear) have no
  * swallow, and that interrupt would be read as an ACK of the next IRP.
- * Nothing is written when the FIFO is already empty: the host ACKed the
- * packet (only an ACK or a flush clears TXPKTRDY), and the return says so.
- * Device mode only.
- * Returns true if it flushed, false if it found nothing armed. */
-static bool F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8_t endpoint)
+ * Nothing is written when the FIFO is already empty. Device mode only. */
+static void F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8_t endpoint)
 {
     volatile usbhs_registers_t * regs = (usbhs_registers_t *)usbID;
     uint8_t csr = regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w;
-    if((csr & 0x03U) == 0U)
+    if((csr & 0x03U) != 0U)
     {
-        return false;
+        csr = (uint8_t)((csr | 0x08U | 0xA6U) & (uint8_t)~0x01U);
+        regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
+        regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
     }
-    csr = (uint8_t)((csr | 0x08U | 0xA6U) & (uint8_t)~0x01U);
-    regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
-    regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
-    return true;
 }
 
-/* fw#1361 (vendored patch): terminate a TX endpoint's IRPs on the
- * application's request: UsbCdc's recovery of a write stalled under host
- * halt-clears (terminatedByHost: status TERMINATED_BY_HOST, the CDC layer
- * resends the rest) and its abort of a previous opener's write (ABORTED, the
- * CDC layer drops the rest). Task context only: takes the driver mutex, and
- * masks the USB and USB-DMA interrupt sources (not global interrupts) while
- * it decides and flushes.
- * - One TXCSRL read decides everything below. Separate reads let an ACK land
- *   between them (bench: the ZLP guard saw the last data packet un-ACKed, the
- *   accounting saw it ACKed, and the ZLP was lost in 6 of 39 cancels). The one
- *   exception is the flush's own read: if the armed packet was ACKed after
- *   the snapshot, a host-terminated cancel returns PROGRESSED and leaves the
- *   write untouched (it is moving; its ZLP, if owed, still goes out), and an
- *   abort accounts it as delivered.
- * - BUSY while a USB-DMA channel is loading this endpoint's FIFO: the only
- *   state that could be dropped then is bytes loaded but not armed, which the
- *   documented flush cannot drop (it flushes a packet). Nothing is touched;
- *   the DMA ISR arms the packet within microseconds and the caller retries.
- * - ZLP_ONLY (host-terminated cancels only): every data byte is ACKed and
- *   only the trailing ZLP is owed -- it is armed (the TX ISR clears SEND_ZLP
- *   when it arms it), or the last data packet's ACK is pending in the ISR,
- *   which will arm it (SEND_ZLP set, FIFO empty). Fields: nPendingBytes and
- *   USB_DEVICE_IRP_FLAG_SEND_ZLP, set at submit for a DATA_COMPLETE IRP whose
- *   size is a non-zero multiple of maxPacketSize. Such a write is not wedged:
- *   the ZLP goes out when the host polls, and cancelling it would only leave
- *   the host's read open until the next packet.
- * - Otherwise irp->size becomes the bytes the host ACKed
- *   (F_DRV_USBHS_DEVICE_TxAccount), an armed packet is flushed (erratum-40
- *   flush) and its interrupt marked to be swallowed, and the queue is
+/* fw#1361 (vendored patch): abort a TX endpoint's IRPs on the application's
+ * request -- UsbCdc's drop of a previous opener's in-flight write when a new
+ * host opens the port. The IRPs complete with status ABORTED and nothing is
+ * resent, so no byte accounting is needed: the write is dropped whole.
+ * Task context only: takes the driver mutex, and masks the USB and USB-DMA
+ * interrupt sources (not global interrupts) while it decides and flushes.
+ * - BUSY while a USB-DMA channel is loading this endpoint's FIFO (the only
+ *   state that could leave bytes loaded but not armed, which the documented
+ *   flush cannot drop), or while an earlier abort's interrupt is still to be
+ *   swallowed. Nothing is touched; the caller retries.
+ * - Otherwise a packet armed at the snapshot is flushed (erratum-40 flush). If
+ *   the host ACKed it in the meantime the flush finds nothing armed, which is
+ *   harmless here: the write is dropped either way. In both cases the
+ *   endpoint's TX interrupt (the flush's, or that ACK's) is pending and
+ *   acknowledges no IRP, so it is marked to be swallowed, and the queue is
  *   completed. The mark is given ~40 us (5000 core-timer ticks at 126 MHz,
- *   bench max masked region 591 ticks, ~4.7 us) with the
- *   interrupts unmasked to be consumed by the TX ISR; if it is not, it is
- *   cleared here and the queue started, so a stray interrupt can never be
- *   read later as an ACK of a new IRP.
+ *   bench max masked region 591 ticks, ~4.7 us) with the interrupts unmasked
+ *   to be consumed by the TX ISR; if it is not, it is cleared here and the
+ *   queue started, so a stray interrupt can never be read later as an ACK of
+ *   a new IRP.
  * The IRP callbacks (the CDC layer's WRITE_COMPLETE) run inside the masked
- * region, in this task's context. They must not call back into the driver:
- * the CDC layer submits its resend later, from its task loop.
+ * region, in this task's context. They must not call back into the driver.
  * Returns DRV_USBHS_TX_CANCEL_* (drv_usbhs.h). */
-uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint, bool terminatedByHost)
+uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint)
 {
     DRV_USBHS_OBJ * hDriver = &gDrvUSBObj[0];
     USBHS_MODULE_ID usbID = hDriver->usbDrvCommonObj.usbID;
@@ -4069,11 +3992,8 @@ uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint, bool terminatedByHo
     ied = M_DRV_USBHS_InterruptSourceDisable(hDriver->usbDrvCommonObj.interruptSourceUSBDma);
     if(ep->irpQueue != NULL)
     {
-        USB_DEVICE_IRP_LOCAL * hd = ep->irpQueue;
-        uint16_t mps = ep->maxPacketSize;
         uint8_t csr = PLIB_USBHS_TxEPStatusGet(usbID, endpoint);
         bool dmaBound = false;
-        bool zlpOnly;
         uint8_t ch;
         for(ch = 1U; ch <= (uint8_t)DRV_USBHS_MAX_DMA_CHANNELS; ch++)
         {
@@ -4082,69 +4002,20 @@ uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint, bool terminatedByHo
                 dmaBound = true;
             }
         }
-        zlpOnly = terminatedByHost && (hd->nPendingBytes == 0U) && (hd->size != 0U)
-                && (mps != 0U) && ((hd->size % mps) == 0U)
-                && ((hd->flags & USB_DEVICE_IRP_FLAG_DATA_COMPLETE) == USB_DEVICE_IRP_FLAG_DATA_COMPLETE)
-                && (((hd->flags & USB_DEVICE_IRP_FLAG_SEND_ZLP) == 0U) || ((csr & 0x03U) == 0U));
         if(dmaBound || ep->txSwallowTxIrq)
         {
             rc = DRV_USBHS_TX_CANCEL_BUSY;
         }
-        else if(zlpOnly)
-        {
-            rc = DRV_USBHS_TX_CANCEL_ZLP_ONLY;
-        }
         else
         {
-            uint8_t acct = csr;
-            rc = DRV_USBHS_TX_CANCEL_DONE;
             if((csr & 0x01U) != 0U)
             {
-                /* The packet armed at the snapshot is either flushed here or
-                 * was ACKed since (masking the interrupt does not stop the
-                 * host). */
-                if(F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(usbID, endpoint))
-                {
-                    ep->txSwallowTxIrq = true;
-                    swallow = true;
-                    /* In transit: FLUSH still set on the read-back means the
-                     * controller is finishing a transaction already on the
-                     * wire, and whether the host ACKs it cannot be read (the
-                     * data toggle is host-mode only). The accounting owes that
-                     * packet back, so the resend may repeat it: counted, not
-                     * prevented. An ACK landing between the helper's read and
-                     * its write (one register read and one write) is not
-                     * detectable and not counted. */
-                    if((PLIB_USBHS_TxEPStatusGet(usbID, endpoint) & 0x08U) != 0U)
-                    {
-                        gDrvUsbhsTxCancelInTransitCount++;
-                    }
-                }
-                else if(terminatedByHost)
-                {
-                    /* Nothing armed any more: the host ACKed it since the
-                     * snapshot, so this write is moving, not stalled. Leave it
-                     * whole -- the pending ACK interrupt (taken when the
-                     * sources are unmasked) loads the next packet or arms the
-                     * trailing ZLP, exactly as if this call had not run. */
-                    rc = DRV_USBHS_TX_CANCEL_PROGRESSED;
-                }
-                else
-                {
-                    /* Abort with the packet ACKed since the snapshot: nothing
-                     * is owed back (the write is dropped either way), but that
-                     * ACK's interrupt is pending and must not reach the next
-                     * IRP. */
-                    acct = 0U;
-                    ep->txSwallowTxIrq = true;
-                    swallow = true;
-                }
+                F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(usbID, endpoint);
+                ep->txSwallowTxIrq = true;
+                swallow = true;
             }
-            if(rc == DRV_USBHS_TX_CANCEL_DONE)
-            {
-                F_DRV_USBHS_DEVICE_TxAccount(ep, acct);
-                F_DRV_USBHS_DEVICE_IRPQueueFlush(ep, terminatedByHost ? USB_DEVICE_IRP_STATUS_TERMINATED_BY_HOST : USB_DEVICE_IRP_STATUS_ABORTED);
-            }
+            F_DRV_USBHS_DEVICE_IRPQueueFlush(ep, USB_DEVICE_IRP_STATUS_ABORTED);
+            rc = DRV_USBHS_TX_CANCEL_DONE;
         }
     }
     if(ied) { M_DRV_USBHS_InterruptSourceEnable(hDriver->usbDrvCommonObj.interruptSourceUSBDma); }
