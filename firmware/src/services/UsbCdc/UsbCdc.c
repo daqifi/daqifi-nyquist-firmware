@@ -185,7 +185,7 @@ static uint32_t UsbCdc_TxCancel(bool terminatedByHost) {
     while ((rc == DRV_USBHS_TX_CANCEL_BUSY) && (tries < 50U)) {
         uint32_t t0 = _CP0_GET_COUNT();
         tries++;
-        while ((_CP0_GET_COUNT() - t0) < 2000U) {   /* ~20 us of core timer */
+        while ((_CP0_GET_COUNT() - t0) < 2000U) {   /* ~16 us: core timer is SYSCLK/2 */
         }
         rc = DRV_USBHS_DEVICE_EndpointTxCancel(USBCDC_BULK_IN_EP, terminatedByHost);
     }

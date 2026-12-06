@@ -2735,7 +2735,12 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStallClear
                                  * endpoint): one TXCSRL write with CLRDT set, the
                                  * write-zero-to-clear bits held at 1, and SENDSTALL,
                                  * SENTSTALL, TXPKTRDY and FLUSH written 0. Writing
-                                 * TXPKTRDY 0 never un-arms a packet; the vendor's two
+                                 * TXPKTRDY 0 does not un-arm a packet. Neither the FRM
+                                 * (DS60001232A Register 51-8: software sets it, the core
+                                 * clears it) nor the errata say what a 0 write does, so
+                                 * this is measured: with a packet armed, TXCSRL read 0x03
+                                 * before and after this write in 26 of 26 host
+                                 * halt-clears (fw#1361). The vendor's two
                                  * read-modify-writes write it back as 1, which can re-arm
                                  * an empty FIFO if the host ACKs in between. The IRP
                                  * queue is kept: an armed packet goes out with DATA0 and
@@ -4023,7 +4028,8 @@ static void F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8
  * - Otherwise irp->size becomes the bytes the host ACKed
  *   (F_DRV_USBHS_DEVICE_TxAccount), an armed packet is flushed (erratum-40
  *   flush) and its interrupt marked to be swallowed, and the queue is
- *   completed. The mark is given ~50 us (5000 core-timer ticks) with the
+ *   completed. The mark is given ~40 us (5000 core-timer ticks at 126 MHz,
+ *   bench max masked region 591 ticks, ~4.7 us) with the
  *   interrupts unmasked to be consumed by the TX ISR; if it is not, it is
  *   cleared here and the queue started, so a stray interrupt can never be
  *   read later as an ACK of a new IRP.
