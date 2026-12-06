@@ -62,20 +62,9 @@ typedef enum {
     SDDEFNAME_WALK_FAULT         /* a candidate could not be checked: refuse */
 } SdDefName_Walk;
 
-/* Does this open walk the default-name sequence at all? Only when every one of
- * these holds:
- *   - the session is still on the boot default name (no SD:FILE committed a
- *     name -- an explicit "default.bin" counts as chosen);
- *   - it is the session's first open, not a rotation part or an error
- *     recovery, which must keep the session's name;
- *   - no ",1" overwrite grant: overwrite means overwrite, not advance;
- *   - not SD:BENCHmark's scratch name, which has its own walk (#958). */
-static inline bool SdDefName_ShouldWalk(bool onDefaultName, bool sessionFirstOpen,
-                                        bool overwriteGranted, bool benchScratch,
-                                        bool resumingAfterError, bool rotating) {
-    return onDefaultName && sessionFirstOpen && !overwriteGranted
-           && !benchScratch && !resumingAfterError && !rotating;
-}
+/* Whether, and how, a session's first open chooses its name lives in
+ * SdName_ModeFor (Util/SdPartScan.h, #1367), which generalised this walk from
+ * the default name to every name. */
 
 /* Fold one check into a candidate's running verdict.
  *

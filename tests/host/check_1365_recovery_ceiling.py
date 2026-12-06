@@ -3,8 +3,9 @@
 
 Rotation opens a next part only while
 `fileCounter < SD_CARD_MANAGER_MAX_SPLIT_FILES`. Recovery advanced with no
-bound, so past part 10063 it opened indices the foreign-record check does not
-cover (#1124 Residual 9). The fix ends the session when a failure lands at or
+bound, so past part 10063 it opened indices the part-suffix parser cannot
+represent (#1124 Residual 9; the foreign-record check that parser served was
+later removed by #1367). The fix ends the session when a failure lands at or
 past the ceiling. test_1124_overwrite_gate.c models the sequence; this pins
 the firmware to that model, in the comment-stripped source:
 
@@ -58,7 +59,7 @@ def checks(raw, model):
                      f'fileCounter >= {MACRO})` between `errorRemountPending = '
                      f'false;` and `if (continueSession)` found {len(caps)}x, '
                      'expected 1 -- recovery would advance past the rotation '
-                     'ceiling and out of the foreign-record range')
+                     'ceiling and out of the part-suffix parser\'s range')
     else:
         body = caps[0].group('body')
         if not MODE_NONE.search(body):

@@ -17,6 +17,7 @@
 #include <string.h>
 #include "test_framework.h"
 #include "SdDefaultName.h"
+#include "SdPartScan.h"   /* #1367: SdName_ModeFor replaced SdDefName_ShouldWalk */
 
 #define DEFAULT_BASE "default.bin"
 #define WALK_MAX 64u   /* SD_CARD_MANAGER_DEFAULT_NAME_MAX on the device */
@@ -314,18 +315,22 @@ TEST(missing_question_is_a_fault_not_free) {
 /* ---- when the walk runs at all ------------------------------------------ */
 
 TEST(walk_runs_only_on_default_first_open_without_grant) {
-    /* onDefault, firstOpen, granted, bench, resuming, rotating */
-    ASSERT_TRUE(SdDefName_ShouldWalk(true, true, false, false, false, false));
-    /* explicit SD:FILE (even "default.bin") clears onDefault: no walk, #1124 refusal */
-    ASSERT_FALSE(SdDefName_ShouldWalk(false, true, false, false, false, false));
-    /* ",1" grant: overwrite, not advance */
-    ASSERT_FALSE(SdDefName_ShouldWalk(true, true, true, false, false, false));
+    /* #1367 generalised SdDefName_ShouldWalk into SdName_ModeFor; the #1366
+     * cases keep their meaning: only DEFAULT_WALK walks the default name.
+     * onDefault, firstOpen, granted, bench, resuming, rotating */
+    ASSERT_EQ(SdName_ModeFor(true, true, false, false, false, false), SDNAME_MODE_DEFAULT_WALK);
+    /* explicit SD:FILE (even "default.bin") clears onDefault: not the default walk */
+    ASSERT_EQ(SdName_ModeFor(false, true, false, false, false, false), SDNAME_MODE_USER_ADVANCE);
+    /* ",1" grant: overwrite, never advance */
+    ASSERT_EQ(SdName_ModeFor(true, true, true, false, false, false), SDNAME_MODE_GRANT_CHECK);
+    ASSERT_EQ(SdName_ModeFor(false, true, true, false, false, false), SDNAME_MODE_GRANT_CHECK);
     /* SD:BENCHmark scratch name has its own walk */
-    ASSERT_FALSE(SdDefName_ShouldWalk(true, true, false, true, false, false));
+    ASSERT_EQ(SdName_ModeFor(true, true, false, true, false, false), SDNAME_MODE_NONE);
+    ASSERT_EQ(SdName_ModeFor(false, true, true, true, false, false), SDNAME_MODE_NONE);
     /* rotation part and error recovery keep the session's name */
-    ASSERT_FALSE(SdDefName_ShouldWalk(true, false, false, false, false, false));
-    ASSERT_FALSE(SdDefName_ShouldWalk(true, true, false, false, true, false));
-    ASSERT_FALSE(SdDefName_ShouldWalk(true, true, false, false, false, true));
+    ASSERT_EQ(SdName_ModeFor(true, false, false, false, false, false), SDNAME_MODE_NONE);
+    ASSERT_EQ(SdName_ModeFor(false, true, true, false, true, false), SDNAME_MODE_NONE);
+    ASSERT_EQ(SdName_ModeFor(false, true, true, false, false, true), SDNAME_MODE_NONE);
 }
 
 int main(void) {

@@ -54,25 +54,7 @@ typedef enum {
     /* r21 item 1: the grant named a different resolved path than the one
      * about to be written. */
     REFUSE_AUTH_PATH_CHANGED,
-    /* r21 item 3: another capture's manifest records this exact path. */
-    REFUSE_FOREIGN_RECORD,
-    /* r21 item 3, fail closed: a manifest could not be read or parsed. */
-    REFUSE_MANIFEST_UNPARSABLE,
 } Refusal;
-
-/* r21 item 3: what the OTHER manifests in this directory look like.
- *
- * FOREIGN_PRESENT_ONLY is the control that stops "refuse whenever anyone else
- * logged here" from passing: sharing a directory is ordinary and must not
- * refuse. FOREIGN_UNPARSABLE is the third state -- a manifest that cannot be
- * read is NOT a manifest that records nothing, and reading it as the latter is
- * what turns this scan into a clean-bill generator. */
-typedef enum {
-    FOREIGN_NONE = 0,
-    FOREIGN_PRESENT_ONLY,
-    FOREIGN_RECORDS_TARGET,
-    FOREIGN_UNPARSABLE
-} ForeignKind;
 
 /* r20: whether the target's name is a rotation part of an EXISTING manifest's
  * base -- `exp-1.csv` while `exp.csv.mfst` exists. The opt-in cannot authorise
@@ -93,39 +75,9 @@ typedef struct {
      * the session's identity between the grant and this open. */
     bool    grantSubjectRecorded; /* the grant recorded a subject at all */
     bool    grantSubjectMatches;
-    ForeignKind foreign;     /* r21 item 3 */
-    /* r21 audit: how many foreign manifests sit in the directory, and whether
-     * one of them is actually a DATA file that merely ends in .mfst. */
-    unsigned foreignManifests;
-    bool     mfstNameIsADataFile;
-    bool     realManifestIsDamaged;
-    /* r22 audit: a FOREIGN record whose part index is past this session's own
-     * limit (exp-5000.csv), and the bucket-parent layout. */
-    bool     foreignOverLimitRecord;
-    bool     dirIsBucket;
-    bool     parentRecordsTarget;
-    /* r23 audit (:2980): a manifest INSIDE one of our bucket children, written
-     * by a session configured at `D/P001`. The mirror of the parent case: we
-     * are at the top of the bucket set and must look DOWN. */
-    bool     bucketChildRecordsTarget;
-    /* r23 audit (:424): a foreign record whose index OVERFLOWS the parse. */
-    bool     foreignOverflowRecord;
-    /* r25 audit (:2890): THIS session's own part counter is at or above the
-     * bitset's range. Reachable because the existing-target REOPEN path
-     * suppresses the bucket roll AND the count that feeds it, so the counter
-     * is not bounded by bucket capacity. */
-    bool     counterAboveLimit;
     /* r28 (:2728): the target's name carries a PADDED suffix (exp-01.csv),
      * which "%u" never emits, so it can never be one of our parts. */
     bool     targetHasPaddedSuffix;
-    /* r30 (:3311): the configured filename carries a subdirectory, and a
-     * FOREIGN manifest in `<dir>/sub` records this target. */
-    bool     nameSubdirRecordsTarget;
-    /* r30 (:3141): the configured filename's subdirectory is named like a
-     * bucket (SD:FILE "P001/exp.csv"), so THIS SESSION'S OWN manifest sits in
-     * a directory the scan reads as a bucket child. Opening it would hit
-     * FF_FS_LOCK and FAULT. */
-    bool     ownManifestInScannedChild;
     /* r40 finding 1: the manifest at the target's manifest name is THIS
      * session's, closed by #1031's error recovery (handle invalid, session
      * continuing). `ownedManifestSizeMatches` is whether the file is still the
@@ -163,58 +115,10 @@ typedef struct {
      * and the open refuses on any difference. False = r20, where the grant was
      * a bare yes about whatever the config said by the time it was consumed. */
     bool grantBoundToPath;
-    /* r21 item 3: refuse a target that another capture's manifest records. */
-    bool refuseForeignRecord;
-    /* r21 item 3: a manifest that cannot be parsed REFUSES. False models the
-     * attractive wrong version -- skip the bad line and carry on -- which makes
-     * a corrupt manifest read as recording nothing. */
-    bool scanFaultRefuses;
-    /* r21 audit HIGH (:2915): a COUNT of pre-existing manifests must never
-     * refuse a session. False reproduces what the audit blocked -- a FAULT
-     * past 16 manifests, which disarmed every capture after 17 short sessions
-     * in one directory. */
-    bool countNeverRefuses;
-    /* r21 audit MEDIUM (:2909): a .mfst is identified by CONTENT, so a data
-     * file wearing that name is skipped rather than parsed-and-FAULTed. */
-    bool identifyByContent;
-    /* r22 audit MEDIUM (:2871): an index past our part limit is SKIPPED. False
-     * reproduces r21, which FAULTed -- and FAULT is a refusal, so one foreign
-     * exp-5000.csv disarmed every capture in the directory. */
-    bool overLimitIsSkipped;
-    /* r22 audit MEDIUM (:2930): when the configured directory is itself a
-     * bucket, the PARENT is scanned too -- for every session, not just an
-     * opt-in, because creation alone invalidates a parent's record. */
-    bool scansParentOfBucket;
-    /* r23 audit HIGH (:2980): the immediate bucket CHILDREN are scanned too. */
-    bool scansBucketChildren;
-    /* r23 audit MEDIUM (:424): an overflowing index is SKIPPED. False
-     * reproduces r22, which faulted -- so `exp-4294967296.csv` refused. */
-    bool overflowIsSkipped;
-    /* r25 audit HIGH (:2890): an index the bitset cannot represent routes to
-     * the EXACT comparison. False reproduces r24, which SKIPPED it -- a FALSE
-     * NEGATIVE in the core check, which is a silent miss rather than a loud
-     * refusal and so strictly worse than the faults r22-r24 removed. */
-    bool aboveLimitRoutesToExact;
     /* r28 audit MEDIUM (:2728): a PADDED suffix is not a recorded part of
      * ours, so it must not trip the recorded-part refusal. False reproduces
      * r27, which stripped "-01" and refused over an unrelated exp.csv.mfst. */
     bool paddedSuffixIsNotOurs;
-    /* r28 audit HIGH (:3234): up and down are NOT exclusive -- a bucket-named
-     * configured directory must scan BOTH its parent and its own children. */
-    bool scansBothDirections;
-    /* ⛔ r30 audit HIGH (:3311, reported THREE rounds running): the configured
-     * FILENAME's own subdirectory chain is scanned too. SD:FILE "sub/exp.csv"
-     * keeps this session's manifest in `<dir>/sub`, which none of the three
-     * bucket-shaped locations covers. False reproduces r29, where such a
-     * record was invisible and rotation recreated a recorded part. */
-    bool scansNameSubdir;
-    /* ⛔ r30 audit HIGH (:3141): our own manifest is excluded from the scan by
-     * FULL PATH, not by leaf-and-only-in-the-own-directory. False reproduces
-     * r29, where SD:FILE "P001/exp.csv" put our manifest in a scanned BUCKET
-     * CHILD, the scan opened it, FF_FS_LOCK (10) returned FR_LOCKED, and the
-     * scan FAULTED -- killing our own capture. A false refusal, not a bypass,
-     * which is why it needs its own flag rather than riding on a scan flag. */
-    bool excludesOwnManifestByFullPath;
     /* ⛔⛔ r40 finding 1 (audit r39 HIGH :4089/:5092): THIS SESSION'S manifest
      * is recognised by OWNERSHIP, not only by a live handle. #1031's error
      * recovery closes it and unmounts (invalidating the handle), then
@@ -225,88 +129,56 @@ typedef struct {
     bool ownershipOutlivesHandle;
 } Shape;
 
-static const Shape SHAPE_R18 = { true,  false, false, false, false, false,
-                                 false, false, false, false, false,
-                                 false, false, 
-                                 false, false, false,
-                                         false, false };
+static const Shape SHAPE_R18 = {
+    .deleteThenTruncate = true,
+};
 /* r19 as shipped: refuse-by-default and the disarm, but the gate still derived
  * the manifest name independently, honoured an opt-in on a recorded set's
  * part, let an inspector fault read as permissive, and never consumed. */
-static const Shape SHAPE_R19 = { false, true,  false, false, false, false,
-                                 false, false, false, false, false,
-                                 false, false, 
-                                 false, false, false,
-                                         false, false };
+static const Shape SHAPE_R19 = {
+    .refusalDisarmsSession = true,
+};
 /* r20 as shipped: everything r19 lacked, and none of r21's three. This is the
  * baseline every r21 test is differential against -- without it, "the fix
  * works" would be a claim about a shape nobody ever ran. */
-static const Shape SHAPE_R20 = { false, true,  true,  true,  true,  true,
-                                 false, false, false, false, false,
-                                 false, false, 
-                                 false, false, false,
-                                         false, false };
-/* What the r21 audit BLOCKED: every r21 property, and neither audit fix. This
- * is the baseline the two arms below are differential against. */
-static const Shape SHAPE_R21_AUDITED = { false, true, true, true, true, true,
-                                         true, true, true, false, false,
-                                         false, false, 
-                                         false, false, false,
-                                         false, false };
-/* What the r22 audit BLOCKED: every r21 fix plus both r21-audit fixes, and
- * neither r22-audit fix. The baseline the arms below are differential against. */
-/* What the r23 BLIND leg found at: every fix through r22's audit, and neither
- * r23 fix. (r23's steered leg failed on capacity, so that round is INCOMPLETE
- * coverage -- this baseline is named for what it contains, not for a clean
- * round.) */
-/* What r27's audit found at: every fix through r27, and none of r28's. */
-static const Shape SHAPE_R27_AUDITED = { false, true, true, true, true, true,
-                                         true, true, true, true, true,
-                                         true, true, true, true, true,
-                                         false, false };
-/* What r25's blind leg found at: every fix through r24, and not r25's. */
-static const Shape SHAPE_R24_AUDITED = { false, true, true, true, true, true,
-                                         true, true, true, true, true,
-                                         true, true, true, true, false,
-                                         false, false };
-static const Shape SHAPE_R23_AUDITED = { false, true, true, true, true, true,
-                                         true, true, true, true, true,
-                                         true, true, false, false, false,
-                                         false, false };
-static const Shape SHAPE_R22_AUDITED = { false, true, true, true, true, true,
-                                         true, true, true, true, true,
-                                         false, false, 
-                                         false, false, false,
-                                         false, false };
-/* What the r30 audit BLOCKED: every fix through r29, and NEITHER r30 fix. The
- * two new flags default to false, which is the whole point of appending them
- * -- every historical shape keeps its meaning without being edited. */
-static const Shape SHAPE_R30_AUDITED = { false, true,  true,  true,  true,  true,
-                                 true,  true,  true,  true,  true,
-                                 true,  true,
-                                 true,  true, true,
-                                         true,  true };
-static const Shape SHAPE_C   = { false, true,  true,  true,  true,  true,
-                                 true,  true,  true,  true,  true,
-                                 true,  true,  
-                                 true,  true, true,
-                                         true,  true,
-                                         /* r30: */ true, true,
-                                         /* r40: */ true };
-/* r21 with the scan's fail-closed arm removed: the one-line mistake that makes
- * an unparseable manifest read as empty. Everything else intact. */
-static const Shape SHAPE_C_SCAN_SKIPS = { false, true, true, true, true, true,
-                                          true, true, false, true, true,
-                                          true, true, 
-                                          true, true, true,
-                                         true, true };
+static const Shape SHAPE_R20 = {
+    .refusalDisarmsSession = true,
+    .oneResolvedPath = true,
+    .refusePartOfRecordedSet = true,
+    .inspectorFaultRefuses = true,
+    .consumeAtArm = true,
+};
+/* What r27's audit found at: every fix through r27, and none of r28's. (The
+ * r21-r30 baselines that differed only in foreign-scan flags left with the
+ * scan, #1367.) */
+static const Shape SHAPE_R27_AUDITED = {
+    .refusalDisarmsSession = true,
+    .oneResolvedPath = true,
+    .refusePartOfRecordedSet = true,
+    .inspectorFaultRefuses = true,
+    .consumeAtArm = true,
+    .grantBoundToPath = true,
+};
+static const Shape SHAPE_C = {
+    .refusalDisarmsSession = true,
+    .oneResolvedPath = true,
+    .refusePartOfRecordedSet = true,
+    .inspectorFaultRefuses = true,
+    .consumeAtArm = true,
+    .grantBoundToPath = true,
+    .paddedSuffixIsNotOurs = true,
+    .ownershipOutlivesHandle = true,
+};
 /* C's gate without the disarm: what this PR shipped before conv-ts asked
  * whether a refused session leaves the card usable. */
-static const Shape SHAPE_C_NO_DISARM = { false, false, true, true, true, true,
-                                         true, true, true, true, true,
-                                         true, true, 
-                                         true, true, true,
-                                         true, true };
+static const Shape SHAPE_C_NO_DISARM = {
+    .oneResolvedPath = true,
+    .refusePartOfRecordedSet = true,
+    .inspectorFaultRefuses = true,
+    .consumeAtArm = true,
+    .grantBoundToPath = true,
+    .paddedSuffixIsNotOurs = true,
+};
 
 static World world(FsState data, FsState mfst, bool ours, bool asked) {
     World w;
@@ -324,7 +196,6 @@ static World world(FsState data, FsState mfst, bool ours, bool asked) {
      * whether the code CHECKS them, which lives in Shape. */
     w.grantSubjectRecorded = asked;
     w.grantSubjectMatches = true;
-    w.foreign = FOREIGN_NONE;
     return w;
 }
 
@@ -390,133 +261,18 @@ static void model_open_target(World *w, Shape s) {
             return;
         }
     }
-    /* r21 item 3: no foreign manifest may RECORD this target. OUTSIDE the
-     * opt-in: a granted session can TRUNCATE a recorded file, but ANY session
-     * can CREATE one at a recorded-but-deleted name, and both leave that
-     * manifest describing bytes it never recorded. */
-    /* r21 audit HIGH (:2915): the manifest COUNT. A cap here is a refusal, and
-     * a refusal driven by how much the user has already logged is a brick. */
-    if (s.refuseForeignRecord && !s.countNeverRefuses
-            && (w->foreignManifests > 16u)) {
-        w->refusal = REFUSE_MANIFEST_UNPARSABLE;
-        return;
-    }
-    /* r21 audit MEDIUM (:2909): a DATA file that merely ends in .mfst. Parsed
-     * as a manifest it fails and FAULTs, blocking every later capture; the fix
-     * identifies by content and skips it. A genuinely DAMAGED manifest still
-     * faults -- that distinction is the whole point. */
-    if (s.refuseForeignRecord && w->mfstNameIsADataFile && !s.identifyByContent) {
-        w->refusal = REFUSE_MANIFEST_UNPARSABLE;
-        return;
-    }
-    if (s.refuseForeignRecord && w->realManifestIsDamaged && s.scanFaultRefuses) {
-        w->refusal = REFUSE_MANIFEST_UNPARSABLE;
-        return;
-    }
-    /* r22 audit MEDIUM (:2871): a foreign record whose index is past our own
-     * part limit. It cannot be one of our names, so there is nothing to check
-     * -- skip it. r21 FAULTed, i.e. refused. */
-    if (s.refuseForeignRecord && w->foreignOverLimitRecord
-            && !s.overLimitIsSkipped) {
-        w->refusal = REFUSE_MANIFEST_UNPARSABLE;
-        return;
-    }
+    /* #1367: no check against other captures' manifests -- the foreign scan
+     * (#1124 r21 item 3) was removed, so a target another manifest records is
+     * treated like any other target here. */
     /* r28 audit MEDIUM (:2728): a PADDED suffix (exp-01.csv) is a name "%u"
      * never emits, so it is not one of our parts and must not trip the
      * recorded-part refusal. r27 stripped it and refused over an unrelated
-     * manifest -- a FOREIGN name tripping a refusal, the 4th of that class. */
+     * manifest. */
     if (s.refusePartOfRecordedSet && w->targetHasPaddedSuffix
             && !s.paddedSuffixIsNotOurs) {
         w->refusal = REFUSE_MANIFEST_NOT_OURS;
         return;
     }
-    /* r23 audit MEDIUM (:424): a foreign record whose index overflows the
-     * parse. Same answer as an over-limit one -- it cannot be a name we open,
-     * so skip it. r22 faulted, i.e. refused. */
-    if (s.refuseForeignRecord && w->foreignOverflowRecord
-            && !s.overflowIsSkipped) {
-        w->refusal = REFUSE_MANIFEST_UNPARSABLE;
-        return;
-    }
-    /* ⛔⛔ r25 audit HIGH (:2890): a foreign record ABOVE the bitset's range,
-     * and OUR counter is up there too. The bitset cannot represent it, so
-     * SKIPPING it is a false negative -- it must route to the exact check. */
-    if (s.refuseForeignRecord && w->foreignOverLimitRecord
-            && w->counterAboveLimit) {
-        if (s.aboveLimitRoutesToExact) {
-            w->refusal = REFUSE_FOREIGN_RECORD;
-            return;
-        }
-        /* r24's behaviour: skipped, so the collision went unseen. */
-    }
-    /* r23 audit HIGH (:2980): the record lives in a manifest INSIDE one of our
-     * bucket children, written by a session configured there. The mirror of
-     * the parent case, and it needs no opt-in for the same reason. */
-    /* ⛔ r28 audit HIGH (:3234): the DOWNWARD scan is gated on more than
-     * scansBucketChildren. Through r27 the two directions were treated as
-     * EXCLUSIVE -- a bucket-named configured directory looked UP and returned
-     * -- so its own bucket CHILD went unread. The model has to carry that
-     * gating or the r27 baseline cannot reproduce the defect. */
-    /* ⛔⛔ r30 audit HIGH (:3141): OUR OWN WRITE-OPEN MANIFEST, IN A SCANNED
-     * CHILD. Checked FIRST because it is the scan DYING, not a verdict it
-     * reaches: with SD:FILE "P001/exp.csv" our manifest sits in `D/P001`, the
-     * scan reads that as a bucket child, opens the manifest, and FatFs refuses
-     * the duplicate open with FR_LOCKED (FF_FS_LOCK is 10). sd_ScanOneDirectory
-     * turns a failed open into FAULT, which the caller reports as the
-     * unparsable-manifest refusal -- so the modelled refusal is the same one a
-     * genuinely corrupt manifest produces, which is itself worth knowing: the
-     * operator could not tell the two apart. */
-    if (s.refuseForeignRecord && w->ownManifestInScannedChild
-            && s.scansBucketChildren && !s.excludesOwnManifestByFullPath) {
-        w->refusal = REFUSE_MANIFEST_UNPARSABLE;
-        return;
-    }
-    /* ⛔⛔ r30 audit HIGH (:3311): a FOREIGN manifest in the configured
-     * FILENAME's own subdirectory. Reported three rounds running while it sat
-     * in the PR as a documented residual. */
-    if (s.refuseForeignRecord && w->nameSubdirRecordsTarget) {
-        if (s.scansNameSubdir) {
-            w->refusal = REFUSE_FOREIGN_RECORD;
-            return;
-        }
-        /* r29's behaviour: `<dir>/sub` was never read, so the collision was
-         * missed SILENTLY -- no refusal, and rotation recreates the recorded
-         * part under the old manifest's size and CRC. */
-    }
-    if (s.refuseForeignRecord && w->bucketChildRecordsTarget
-            && (!w->dirIsBucket || s.scansBothDirections)) {
-        if (s.scansBucketChildren) {
-            w->refusal = REFUSE_FOREIGN_RECORD;
-            return;
-        }
-        /* r23's behaviour: the bucket children were never read. */
-    }
-    /* r22 audit MEDIUM (:2930): the configured directory IS a bucket and the
-     * record lives in the parent's manifest. Needs no opt-in: the part was
-     * deleted, so creating it refuses nothing and the parent's record starts
-     * describing our bytes. */
-    if (s.refuseForeignRecord && w->dirIsBucket && w->parentRecordsTarget) {
-        if (s.scansParentOfBucket) {
-            w->refusal = REFUSE_FOREIGN_RECORD;
-            return;
-        }
-        /* r22's behaviour: the parent was never read. */
-    }
-    if (s.refuseForeignRecord) {
-        if (w->foreign == FOREIGN_RECORDS_TARGET) {
-            w->refusal = REFUSE_FOREIGN_RECORD;
-            return;
-        }
-        if (w->foreign == FOREIGN_UNPARSABLE) {
-            if (s.scanFaultRefuses) {
-                w->refusal = REFUSE_MANIFEST_UNPARSABLE;
-                return;
-            }
-            /* The attractive wrong version: the bad line is skipped, so the
-             * manifest reads as recording nothing and the write proceeds. */
-        }
-    }
-
     /* r20: a part of a recorded set -- checked even WITH the opt-in. */
     if (s.refusePartOfRecordedSet && (w->part == PART_OF_RECORDED_SET)) {
         w->refusal = REFUSE_MANIFEST_NOT_OURS;
@@ -978,480 +734,30 @@ TEST(r21_honours_a_grant_for_the_path_it_was_given_for) {
     ASSERT_EQ(w.refusal, REFUSE_NONE);
 }
 
-/* ---- r21 item 3: a foreign manifest's records are off limits ----------- */
-
-TEST(r20_truncated_a_file_another_manifest_records) {
-    World w = world(FS_FILE, FS_ABSENT, false, true);
-    w.foreign = FOREIGN_RECORDS_TARGET;
-    model_arm_session(&w, SHAPE_R20);
-    model_open_target(&w, SHAPE_R20);
-    ASSERT_TRUE(w.opened);  /* that manifest now describes bytes it never saw */
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-TEST(r21_refuses_a_target_another_manifest_records) {
-    World w = world(FS_FILE, FS_ABSENT, false, true);
-    w.foreign = FOREIGN_RECORDS_TARGET;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_FOREIGN_RECORD);
-    ASSERT_FALSE(model_is_busy(&w));
-}
-
-/* ⛔⛔ THE SCOPE CASE, and the one my first design would have missed.
- *
- * No opt-in, and the target does NOT exist -- so nothing is truncated and the
- * existence check never fires. The file was DELETED while its manifest was
- * kept, so creating it fresh makes that manifest assert a size and a CRC32
- * over our bytes. The harm needs no truncation, which is why this check cannot
- * live inside the opt-in. */
-TEST(r21_refuses_a_recorded_name_even_with_no_opt_in) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreign = FOREIGN_RECORDS_TARGET;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_FOREIGN_RECORD);
-}
-
-/* The same world under r20: created, and the foreign record silently became a
- * lie. This is the pair that makes the test above evidence. */
-TEST(r20_created_a_recorded_name_and_invalidated_the_record) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreign = FOREIGN_RECORDS_TARGET;
-    model_arm_session(&w, SHAPE_R20);
-    model_open_target(&w, SHAPE_R20);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-/* ⭐ THE OVER-REFUSAL CONTROL. Sharing a directory with another capture is
- * ordinary. If this fails, the guard has become "refuse whenever anyone else
- * logged here", which would break the common two-captures-one-directory case
- * and would still satisfy every refusal arm above. */
-TEST(a_foreign_manifest_recording_nothing_of_ours_does_not_refuse) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreign = FOREIGN_PRESENT_ONLY;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-/* ---- r21 item 3, constraint (b): the parser never trusts the file ------- */
-
-TEST(r21_refuses_when_a_manifest_cannot_be_parsed) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreign = FOREIGN_UNPARSABLE;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_UNPARSABLE);
-    ASSERT_FALSE(model_is_busy(&w));
-}
-
-/* ⛔ The attractive wrong version, run so the arm above is not a claim about
- * code nobody wrote: skip the unparseable line and carry on. The manifest then
- * reads as recording NOTHING, which is the permissive answer over exactly the
- * input that should refuse. */
-TEST(skipping_an_unparseable_line_would_have_let_it_through) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreign = FOREIGN_UNPARSABLE;
-    model_arm_session(&w, SHAPE_C_SCAN_SKIPS);
-    model_open_target(&w, SHAPE_C_SCAN_SKIPS);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-/* The sweep from the disarm test, re-run across the r21 worlds: every one of
- * the three new reasons must also end the operation, not merely report it.
- * A per-reason arm covering only the headline case is how the two fail-closed
- * wedges survived r19. */
+/* The sweep from the disarm test, re-run across the r21 worlds: the grant's
+ * path binding must also end the operation, not merely report it. */
 TEST(every_r21_refusal_reason_also_disarms_the_session) {
-    const ForeignKind kinds[] = { FOREIGN_NONE, FOREIGN_PRESENT_ONLY,
-                                  FOREIGN_RECORDS_TARGET, FOREIGN_UNPARSABLE };
-    unsigned seenAuth = 0, seenForeign = 0, seenUnparsable = 0;
-    for (unsigned k = 0; k < 4; k++) {
-        for (unsigned asked = 0; asked < 2; asked++) {
-            for (unsigned moved = 0; moved < 2; moved++) {
-                World w = world(FS_ABSENT, FS_ABSENT, false, asked != 0);
-                w.foreign = kinds[k];
-                w.grantSubjectMatches = (moved == 0);
-                model_arm_session(&w, SHAPE_C);
-                model_open_target(&w, SHAPE_C);
-                model_finish_refusal(&w, SHAPE_C);
-                if (w.refusal == REFUSE_NONE) {
-                    ASSERT_TRUE(w.opened);
-                    ASSERT_TRUE(model_is_busy(&w));
-                    continue;
-                }
-                ASSERT_FALSE(w.opened);
-                ASSERT_FALSE(model_is_busy(&w));
-                if (w.refusal == REFUSE_AUTH_PATH_CHANGED)   { seenAuth++; }
-                if (w.refusal == REFUSE_FOREIGN_RECORD)      { seenForeign++; }
-                if (w.refusal == REFUSE_MANIFEST_UNPARSABLE) { seenUnparsable++; }
+    unsigned seenAuth = 0;
+    for (unsigned asked = 0; asked < 2; asked++) {
+        for (unsigned moved = 0; moved < 2; moved++) {
+            World w = world(FS_ABSENT, FS_ABSENT, false, asked != 0);
+            w.grantSubjectMatches = (moved == 0);
+            model_arm_session(&w, SHAPE_C);
+            model_open_target(&w, SHAPE_C);
+            model_finish_refusal(&w, SHAPE_C);
+            if (w.refusal == REFUSE_NONE) {
+                ASSERT_TRUE(w.opened);
+                ASSERT_TRUE(model_is_busy(&w));
+                continue;
             }
+            ASSERT_FALSE(w.opened);
+            ASSERT_FALSE(model_is_busy(&w));
+            if (w.refusal == REFUSE_AUTH_PATH_CHANGED) { seenAuth++; }
         }
     }
-    /* ⭐ NON-VACUITY, per reason. Without these three the sweep passes if the
-     * table stopped producing that refusal at all -- which is the failure mode
-     * a sweep is most prone to, because it still looks busy. */
+    /* ⭐ NON-VACUITY: without this the sweep passes if the table stopped
+     * producing the refusal at all. */
     ASSERT_TRUE(seenAuth > 0u);
-    ASSERT_TRUE(seenForeign > 0u);
-    ASSERT_TRUE(seenUnparsable > 0u);
-}
-
-/* ---- r21 audit HIGH (:2915): a count must never refuse ------------------ */
-
-/* ⛔ What the audit blocked. Seventeen short sessions in one directory -- 34
- * files, well under MAX_DIR_FILES -- and every later capture is disarmed, with
- * or without the opt-in. The guard meant to protect ordinary logging broke it. */
-TEST(the_audited_r21_refused_a_session_after_seventeen_short_sessions) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignManifests = 17u;
-    model_arm_session(&w, SHAPE_R21_AUDITED);
-    model_open_target(&w, SHAPE_R21_AUDITED);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_UNPARSABLE);
-}
-
-/* ⭐ The fix, and the arm the audit asked for by name: 63 manifests in the
- * directory and a fresh session still arms. The number is deliberately just
- * under MAX_DIR_FILES, because that -- not a cap of our own -- is what bounds
- * how many manifests a conforming directory can hold. */
-TEST(a_manifest_count_never_refuses_a_session) {
-    unsigned n;
-    for (n = 0u; n <= 63u; n++) {
-        World w = world(FS_ABSENT, FS_ABSENT, false, false);
-        w.foreignManifests = n;
-        model_arm_session(&w, SHAPE_C);
-        model_open_target(&w, SHAPE_C);
-        model_finish_refusal(&w, SHAPE_C);
-        ASSERT_TRUE(w.opened);
-        ASSERT_EQ(w.refusal, REFUSE_NONE);
-        ASSERT_TRUE(model_is_busy(&w));      /* still armed, still logging */
-    }
-}
-
-/* ---- r21 audit MEDIUM (:2909): .mfst is not proof of being a manifest --- */
-
-TEST(the_audited_r21_faulted_on_a_data_file_named_mfst) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.mfstNameIsADataFile = true;
-    model_arm_session(&w, SHAPE_R21_AUDITED);
-    model_open_target(&w, SHAPE_R21_AUDITED);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_UNPARSABLE);
-}
-
-TEST(a_non_manifest_file_named_mfst_is_skipped_not_faulted) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.mfstNameIsADataFile = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-/* ⭐ THE CONTROL that stops the fix becoming "skip everything that does not
- * parse". A file that IS a manifest and is DAMAGED is a damaged record, not an
- * unrelated file, and must still refuse. Without this arm, identifying by
- * content could degrade into ignoring every manifest it found hard to read --
- * which is the clean-bill generator the whole fail-closed design exists to
- * avoid. */
-TEST(a_damaged_real_manifest_still_refuses) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.realManifestIsDamaged = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_UNPARSABLE);
-    ASSERT_FALSE(model_is_busy(&w));
-}
-
-/* ---- r22 audit MEDIUM (:2871): a big foreign index is not a fault ------- */
-
-TEST(the_audited_r22_faulted_on_a_foreign_record_with_a_large_index) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignOverLimitRecord = true;
-    model_arm_session(&w, SHAPE_R22_AUDITED);
-    model_open_target(&w, SHAPE_R22_AUDITED);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_UNPARSABLE);
-}
-
-/* ⭐ The arm the audit asked for by name: an exp-5000.csv record in the
- * directory, and a fresh exp.csv session still ARMS. */
-TEST(a_foreign_record_with_an_index_past_our_limit_still_arms) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignOverLimitRecord = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-    ASSERT_TRUE(model_is_busy(&w));
-}
-
-/* ---- r22 audit MEDIUM (:2930): the parent of a bucket directory --------- */
-
-/* ⛔ The default path, with NO opt-in. r21 narrowed the opt-in away from this
- * layout, which closed truncation and left creation open. */
-TEST(the_audited_r22_recreated_a_part_recorded_by_the_parents_manifest) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.dirIsBucket = true;
-    w.parentRecordsTarget = true;
-    model_arm_session(&w, SHAPE_R22_AUDITED);
-    model_open_target(&w, SHAPE_R22_AUDITED);
-    ASSERT_TRUE(w.opened);            /* the parent was never read */
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-TEST(a_bucket_directory_scans_its_parent_even_without_the_opt_in) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.dirIsBucket = true;
-    w.parentRecordsTarget = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_FOREIGN_RECORD);
-    ASSERT_FALSE(model_is_busy(&w));
-}
-
-/* ⭐ THE CONTROL: an ordinary directory must not pay for this, and a bucket
- * directory whose parent records nothing of ours must still log. Without these
- * the two arms above are satisfied by "refuse whenever the directory looks
- * like a bucket", which would break ordinary logging into a bucket. */
-TEST(a_bucket_directory_whose_parent_records_nothing_still_logs) {
-    World a = world(FS_ABSENT, FS_ABSENT, false, false);
-    a.dirIsBucket = true;             /* parentRecordsTarget stays false */
-    model_arm_session(&a, SHAPE_C);
-    model_open_target(&a, SHAPE_C);
-    ASSERT_TRUE(a.opened);
-    ASSERT_EQ(a.refusal, REFUSE_NONE);
-
-    World b = world(FS_ABSENT, FS_ABSENT, false, false);
-    b.parentRecordsTarget = true;     /* but the directory is NOT a bucket, so
-                                       * there is no parent to consult */
-    model_arm_session(&b, SHAPE_C);
-    model_open_target(&b, SHAPE_C);
-    ASSERT_TRUE(b.opened);
-    ASSERT_EQ(b.refusal, REFUSE_NONE);
-}
-
-/* ---- r23 audit MEDIUM (:424): an overflowing index skips ---------------- */
-
-TEST(the_audited_r23_faulted_on_a_foreign_record_whose_index_overflows) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignOverflowRecord = true;
-    model_arm_session(&w, SHAPE_R23_AUDITED);
-    model_open_target(&w, SHAPE_R23_AUDITED);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_UNPARSABLE);
-}
-
-TEST(a_foreign_record_whose_index_overflows_still_arms) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignOverflowRecord = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-    ASSERT_TRUE(model_is_busy(&w));
-}
-
-/* ---- r23 audit HIGH (:2980): bucket children, the mirror of the parent --- */
-
-TEST(the_audited_r23_missed_a_manifest_inside_a_bucket_child) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.bucketChildRecordsTarget = true;
-    model_arm_session(&w, SHAPE_R23_AUDITED);
-    model_open_target(&w, SHAPE_R23_AUDITED);
-    ASSERT_TRUE(w.opened);            /* the children were never read */
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-TEST(a_manifest_inside_a_bucket_child_is_found_without_the_opt_in) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.bucketChildRecordsTarget = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_FOREIGN_RECORD);
-    ASSERT_FALSE(model_is_busy(&w));
-}
-
-/* ---- r30 audit HIGH (:3141): our own manifest must not fault the scan ---- */
-
-/* ⛔⛔ THE FALSE REFUSAL, and it is our OWN session we were refusing.
- * SD:FILE "P001/exp.csv" is legal, and it puts this session's manifest in
- * `D/P001` -- which the scan reads as a rotation bucket. The old exclusion was
- * keyed on (leaf, isOwnDir) and the bucket pass sets isOwnDir false, so the
- * scan opened our own write-open manifest. FF_FS_LOCK is 10, so FatFs returns
- * FR_LOCKED, the scan FAULTS, and the capture dies.
- *
- * ⭐ NOTE WHAT THE OPERATOR SAW: the same refusal a genuinely corrupt manifest
- * produces. A false refusal wearing a true refusal's name is worse than a bare
- * failure, because the obvious next step -- go and inspect the "corrupt"
- * manifest -- leads away from the cause. */
-TEST(the_audited_r29_faulted_on_our_own_manifest_in_a_scanned_bucket) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.ownManifestInScannedChild = true;
-    model_arm_session(&w, SHAPE_R30_AUDITED);
-    model_open_target(&w, SHAPE_R30_AUDITED);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_MANIFEST_UNPARSABLE);
-}
-
-TEST(our_own_manifest_in_a_scanned_bucket_no_longer_faults_the_scan) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.ownManifestInScannedChild = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-    ASSERT_TRUE(model_is_busy(&w));
-}
-
-/* ⭐⭐ THE CONTROL THE FIX ACTUALLY NEEDS, and the one a careless version would
- * fail: excluding our own manifest must NOT stop the bucket scan reading a
- * GENUINELY foreign manifest in the same directory. The cheap wrong fix --
- * skip the bucket pass when the name has a subdirectory, or exclude by leaf
- * everywhere -- passes the two tests above and silently disables the scan.
- * Asserted in the SAME shape, so "it no longer faults" cannot be bought by
- * scanning nothing. */
-TEST(excluding_our_own_manifest_does_not_stop_the_bucket_scan) {
-    World own = world(FS_ABSENT, FS_ABSENT, false, false);
-    own.ownManifestInScannedChild = true;
-    model_arm_session(&own, SHAPE_C);
-    model_open_target(&own, SHAPE_C);
-    ASSERT_EQ(own.refusal, REFUSE_NONE);          /* ours: skipped */
-
-    World foreign = world(FS_ABSENT, FS_ABSENT, false, false);
-    foreign.bucketChildRecordsTarget = true;
-    model_arm_session(&foreign, SHAPE_C);
-    model_open_target(&foreign, SHAPE_C);
-    ASSERT_EQ(foreign.refusal, REFUSE_FOREIGN_RECORD);  /* theirs: still read */
-
-    /* and both at once: our own manifest present AND a foreign record in the
-     * same bucket -- the foreign one must still decide the outcome. */
-    World both = world(FS_ABSENT, FS_ABSENT, false, false);
-    both.ownManifestInScannedChild = true;
-    both.bucketChildRecordsTarget = true;
-    model_arm_session(&both, SHAPE_C);
-    model_open_target(&both, SHAPE_C);
-    ASSERT_FALSE(both.opened);
-    ASSERT_EQ(both.refusal, REFUSE_FOREIGN_RECORD);
-}
-
-/* ---- r30 audit HIGH (:3311): the configured name's subdirectory ---------- */
-
-/* ⛔ REPORTED THREE ROUNDS RUNNING (r28 :3113, r29 and r30 :3311, both legs
- * each time) while it sat in the PR as documented Residual 2. These two arms
- * are why it is now closed: the gap was a silent MISS, which is the failure
- * direction this whole row exists to prevent. */
-TEST(the_audited_r29_missed_a_manifest_in_the_names_subdirectory) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.nameSubdirRecordsTarget = true;
-    model_arm_session(&w, SHAPE_R30_AUDITED);
-    model_open_target(&w, SHAPE_R30_AUDITED);
-    ASSERT_TRUE(w.opened);            /* `<dir>/sub` was never read */
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-TEST(a_manifest_in_the_names_subdirectory_is_found_without_the_opt_in) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.nameSubdirRecordsTarget = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_FOREIGN_RECORD);
-    ASSERT_FALSE(model_is_busy(&w));
-}
-
-/* ⭐ BOTH DIRECTIONS, AND THEY ARE EXCLUSIVE. A session inside a bucket looks
- * UP; one at the top of a bucket set looks DOWN. The pair matters because an
- * implementation doing only one passes half the arms above, and because doing
- * both unconditionally would double the scan for every session. The control is
- * the ordinary directory, which must pay for neither. */
-TEST(the_scan_looks_up_from_a_bucket_and_down_from_its_parent) {
-    World up = world(FS_ABSENT, FS_ABSENT, false, false);
-    up.dirIsBucket = true;
-    up.parentRecordsTarget = true;
-    model_open_target(&up, SHAPE_C);
-    ASSERT_EQ(up.refusal, REFUSE_FOREIGN_RECORD);
-
-    World down = world(FS_ABSENT, FS_ABSENT, false, false);
-    down.bucketChildRecordsTarget = true;
-    model_open_target(&down, SHAPE_C);
-    ASSERT_EQ(down.refusal, REFUSE_FOREIGN_RECORD);
-
-    World plain = world(FS_ABSENT, FS_ABSENT, false, false);
-    model_open_target(&plain, SHAPE_C);
-    ASSERT_TRUE(plain.opened);
-    ASSERT_EQ(plain.refusal, REFUSE_NONE);
-}
-
-/* ---- r25 audit HIGH (:2890): a skip that was a FALSE NEGATIVE ----------- */
-
-/* ⛔⛔ THE DIRECTION MATTERS. r22-r24 removed six fail-CLOSED branches, where a
- * foreign name refused a session loudly. This is the opposite and is worse: the
- * collision is missed SILENTLY. Fixing a habit six times is what made me apply
- * it once where its premise did not hold -- fileCounter is NOT bounded by
- * bucket capacity, because the existing-target reopen path suppresses both the
- * bucket roll and the count that drives it. */
-TEST(the_audited_r24_missed_a_collision_above_the_bitset_range) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignOverLimitRecord = true;
-    w.counterAboveLimit = true;
-    model_arm_session(&w, SHAPE_R24_AUDITED);
-    model_open_target(&w, SHAPE_R24_AUDITED);
-    ASSERT_TRUE(w.opened);            /* skipped -- the collision went unseen */
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-TEST(an_index_above_the_bitset_range_routes_to_the_exact_check) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignOverLimitRecord = true;
-    w.counterAboveLimit = true;
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_FALSE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_FOREIGN_RECORD);
-    ASSERT_FALSE(model_is_busy(&w));
-}
-
-/* ⭐ THE CONTROL, and it is the whole reason this is not just "always do the
- * exact check". An over-limit foreign record while OUR counter is in range
- * cannot collide -- different indices -- so it must still ARM, with no scan.
- * Without this row the fix above is satisfied by refusing every session that
- * shares a directory with a long-named foreign record. */
-TEST(an_over_limit_record_still_arms_when_our_counter_is_in_range) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.foreignOverLimitRecord = true;   /* counterAboveLimit stays false */
-    model_arm_session(&w, SHAPE_C);
-    model_open_target(&w, SHAPE_C);
-    model_finish_refusal(&w, SHAPE_C);
-    ASSERT_TRUE(w.opened);
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-    ASSERT_TRUE(model_is_busy(&w));
-
-    /* and the converse: our counter out of range with no such foreign record */
-    World b = world(FS_ABSENT, FS_ABSENT, false, false);
-    b.counterAboveLimit = true;
-    model_open_target(&b, SHAPE_C);
-    ASSERT_TRUE(b.opened);
-    ASSERT_EQ(b.refusal, REFUSE_NONE);
 }
 
 /* ---- r28 audit MEDIUM (:2728): a padded suffix is not our part --------- */
@@ -1485,45 +791,6 @@ TEST(an_unpadded_part_of_a_recorded_set_is_still_refused) {
     model_open_target(&w, SHAPE_C);
     ASSERT_FALSE(w.opened);
     ASSERT_EQ(w.refusal, REFUSE_MANIFEST_NOT_OURS);
-}
-
-/* ---- r28 audit HIGH (:3234): up and down are not exclusive ------------- */
-
-TEST(the_audited_r27_skipped_its_own_bucket_child_when_configured_in_a_bucket) {
-    World w = world(FS_ABSENT, FS_ABSENT, false, false);
-    w.dirIsBucket = true;                 /* SD:DIR "D/P001" */
-    w.bucketChildRecordsTarget = true;    /* a record in D/P001/P001 */
-    model_arm_session(&w, SHAPE_R27_AUDITED);
-    model_open_target(&w, SHAPE_R27_AUDITED);
-    ASSERT_TRUE(w.opened);                /* returned after the parent */
-    ASSERT_EQ(w.refusal, REFUSE_NONE);
-}
-
-TEST(a_bucket_named_directory_scans_both_its_parent_and_its_children) {
-    /* DOWN, from inside a bucket -- the case r27 missed */
-    World down = world(FS_ABSENT, FS_ABSENT, false, false);
-    down.dirIsBucket = true;
-    down.bucketChildRecordsTarget = true;
-    model_arm_session(&down, SHAPE_C);
-    model_open_target(&down, SHAPE_C);
-    model_finish_refusal(&down, SHAPE_C);
-    ASSERT_FALSE(down.opened);
-    ASSERT_EQ(down.refusal, REFUSE_FOREIGN_RECORD);
-    ASSERT_FALSE(model_is_busy(&down));
-
-    /* UP, from inside a bucket -- still works */
-    World up = world(FS_ABSENT, FS_ABSENT, false, false);
-    up.dirIsBucket = true;
-    up.parentRecordsTarget = true;
-    model_open_target(&up, SHAPE_C);
-    ASSERT_EQ(up.refusal, REFUSE_FOREIGN_RECORD);
-
-    /* ⭐ and an ordinary directory with neither still logs */
-    World plain = world(FS_ABSENT, FS_ABSENT, false, false);
-    plain.dirIsBucket = true;             /* bucket-named, nothing recorded */
-    model_open_target(&plain, SHAPE_C);
-    ASSERT_TRUE(plain.opened);
-    ASSERT_EQ(plain.refusal, REFUSE_NONE);
 }
 
 /* ==== r40 finding 1: the manifest after #1031's error recovery ============ */
@@ -1854,9 +1121,10 @@ TEST(r42_never_records_a_name_twice_and_ends_only_on_back_to_back_empties) {
  * #1365: #1031's recovery honours the rotation ceiling.
  *
  * Rotation opens a next part only while fileCounter < MAX_SPLIT_FILES, so its
- * last part is MAX_SPLIT_FILES (9999). Recovery advanced with no bound, and
- * past 10063 the foreign-record check no longer covers the part it opens
- * (#1124 Residual 9). ADV_R42 is the firmware before #1365; ADV_1365 is after.
+ * last part is MAX_SPLIT_FILES (9999). Recovery advanced with no bound, past
+ * the highest index a session is meant to write (#1124 Residual 9, then also
+ * outside the foreign-record check that #1367 later removed). ADV_R42 is the
+ * firmware before #1365; ADV_1365 is after.
  * The sessions below are observed from part MAX-1 on (seq_start_at); the
  * parts before it are not tracked, which none of these assertions need.
  * ------------------------------------------------------------------------ */
@@ -2004,42 +1272,10 @@ int main(void) {
     RUN(r21_refuses_a_grant_whose_resolved_path_moved);
     RUN(r21_refuses_a_grant_that_recorded_no_subject);
     RUN(r21_honours_a_grant_for_the_path_it_was_given_for);
-    RUN(r20_truncated_a_file_another_manifest_records);
-    RUN(r21_refuses_a_target_another_manifest_records);
-    RUN(r21_refuses_a_recorded_name_even_with_no_opt_in);
-    RUN(r20_created_a_recorded_name_and_invalidated_the_record);
-    RUN(a_foreign_manifest_recording_nothing_of_ours_does_not_refuse);
-    RUN(r21_refuses_when_a_manifest_cannot_be_parsed);
-    RUN(skipping_an_unparseable_line_would_have_let_it_through);
     RUN(every_r21_refusal_reason_also_disarms_the_session);
-    RUN(the_audited_r21_refused_a_session_after_seventeen_short_sessions);
-    RUN(a_manifest_count_never_refuses_a_session);
-    RUN(the_audited_r21_faulted_on_a_data_file_named_mfst);
-    RUN(a_non_manifest_file_named_mfst_is_skipped_not_faulted);
-    RUN(a_damaged_real_manifest_still_refuses);
-    RUN(the_audited_r22_faulted_on_a_foreign_record_with_a_large_index);
-    RUN(a_foreign_record_with_an_index_past_our_limit_still_arms);
-    RUN(the_audited_r22_recreated_a_part_recorded_by_the_parents_manifest);
-    RUN(a_bucket_directory_scans_its_parent_even_without_the_opt_in);
-    RUN(a_bucket_directory_whose_parent_records_nothing_still_logs);
-    RUN(the_audited_r23_faulted_on_a_foreign_record_whose_index_overflows);
-    RUN(a_foreign_record_whose_index_overflows_still_arms);
-    RUN(the_audited_r23_missed_a_manifest_inside_a_bucket_child);
-    RUN(a_manifest_inside_a_bucket_child_is_found_without_the_opt_in);
-    RUN(the_audited_r29_faulted_on_our_own_manifest_in_a_scanned_bucket);
-    RUN(our_own_manifest_in_a_scanned_bucket_no_longer_faults_the_scan);
-    RUN(excluding_our_own_manifest_does_not_stop_the_bucket_scan);
-    RUN(the_audited_r29_missed_a_manifest_in_the_names_subdirectory);
-    RUN(a_manifest_in_the_names_subdirectory_is_found_without_the_opt_in);
-    RUN(the_scan_looks_up_from_a_bucket_and_down_from_its_parent);
     RUN(the_audited_r27_refused_a_fresh_file_with_a_padded_suffix);
     RUN(a_padded_suffix_does_not_trip_the_recorded_part_refusal);
     RUN(an_unpadded_part_of_a_recorded_set_is_still_refused);
-    RUN(the_audited_r27_skipped_its_own_bucket_child_when_configured_in_a_bucket);
-    RUN(a_bucket_named_directory_scans_both_its_parent_and_its_children);
-    RUN(the_audited_r24_missed_a_collision_above_the_bitset_range);
-    RUN(an_index_above_the_bitset_range_routes_to_the_exact_check);
-    RUN(an_over_limit_record_still_arms_when_our_counter_is_in_range);
     RUN(r39_refused_its_own_manifest_after_error_recovery);
     RUN(r39_deleted_its_own_manifest_after_recovery_with_the_grant);
     RUN(r40_continues_after_recovery_and_leaves_its_manifest_alone);

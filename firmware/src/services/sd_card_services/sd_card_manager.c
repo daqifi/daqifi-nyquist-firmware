@@ -13,6 +13,7 @@
 #include "Util/CRC32.h"   /* #306 */
 #include "Util/SdManifest.h"   /* #924: manifest line + relative-name rendering */
 #include "Util/SdDefaultName.h"   /* #1366: next free default session name */
+#include "Util/SdPartScan.h"      /* #1367: part-name scan, ",1" foreign-part test */
 #include "services/streaming.h"  // Streaming_GetSdFileHeader / Streaming_ReportSdDiscard
 #include <stddef.h>
 #include "ff.h"   /* #810: FILINFO, for the layout assert below */
@@ -148,322 +149,64 @@ _Static_assert(offsetof(SYS_FS_FSTAT, lfname) >= sizeof(FILINFO),
                                + 8u + 5u + 21u + 12u + 1u \
                                + (sizeof(SD_MANIFEST_PREFIX_MARK) - 1u))
 
-/* #1124 r21: ONE name for the manifest-path buffer size. Four buffers already
- * spelled this sum out longhand and had to be kept in step by hand; a fifth
- * (the r21 authorisation snapshot) is one too many. Expands to 87 for the
- * current 40/40 maxima: dir + '/' + file + ".mfst" + NUL. */
-/* ⛔⛔⛔ THE FOREIGN SCAN'S PATH BUFFERS ARE SIZED FROM THEIR FORMATS, NOT FROM
- * SD_CARD_MANAGER_FILE_PATH_LEN_MAX (510 = SYS_FS_FILE_NAME_LEN*2).
- *
- * WHY: the scan nests four frames on app_SDCardTask, whose stack is 1024 words
- * = 4096 bytes (app_freertos.c), and whose only published profile -- "468
- * words peak, 2x+ margin" -- PREDATES this scan entirely. Two of those frames
- * each carried a 511-byte buffer for paths that cannot exceed 46 and 87 bytes,
- * so ~890 bytes of the budget was spent on headroom the formats can never use.
- * On a 4 KB stack shared with FatFs's own frames under DirRead and FileRead,
- * that is not a rounding error.
- *
- * ⚠ AND THE ASSERTS BELOW ARE LOAD-BEARING, NOT DECORATION. Both call sites
- * handle snprintf overflow by SKIPPING the directory -- deliberately, because
- * a foreign name must never fault the scan. So a buffer that is too small does
- * not overrun and does not crash: it SILENTLY SKIPS A DIRECTORY THE SCAN WAS
- * SUPPOSED TO READ, which is a missed collision. Shrinking a buffer whose
- * overflow path is "skip" turns a sizing mistake into a correctness regression
- * with no symptom, so the size is PROVEN at compile time rather than argued. */
-
 /* ⛔ #1124 r38: THE PEEK CHUNK MUST OUTSIZE THE LONGEST LINE WE CAN WRITE.
  *
- * sd_ManifestRecordsName() refuses with SD_INSPECT_FAULT when the first line
- * does not end inside its first read (r37 finding (a): "not a manifest" and
- * "could not see the first line" are different answers). That refusal must be
- * impossible for a manifest THIS firmware produced, or an ordinary card would
- * disarm every later capture -- the r21 defect, arrived at from the other side.
+ * sd_InspectManifestPathOverwritable() reads one chunk of a manifest and
+ * refuses when the first line does not end inside it (#1368: "not a manifest"
+ * and "could not see the first line" are different answers). That refusal must
+ * be impossible for a manifest THIS firmware produced, or an ordinary card
+ * would refuse its own next session.
  *
  * It is impossible because our own records are bounded by SD_MANIFEST_LINE_MAX
- * and the chunk is strictly larger. Those were two independent literals; this
- * makes them one source, so a chunk shrink (a stack-budget trim is the likely
- * reason anyone would) cannot quietly cross the line. */
+ * and the chunk is strictly larger -- asserted below, so a chunk shrink (a
+ * stack- or RAM-budget trim is the likely reason anyone would) cannot quietly
+ * cross the line. */
 #define SD_MANIFEST_PEEK_CHUNK  256u
 
-/* sd_BuildBucketPath formats <dir> + '/' + prefix + 3 digits + NUL. */
-#define SD_BUCKET_PATH_MAX \
-        (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u \
-         + (sizeof(SD_CARD_MANAGER_BUCKET_PREFIX) - 1u) + 3u + 1u)
-
-/* sd_ScanBaseAndNameSubdir formats <base> + '/' + <chain> + NUL, where the
- * widest base is a bucket path and the chain is at most the configured
- * filename less its leaf. */
-#define SD_SCAN_SUBDIR_PATH_MAX \
-        ((SD_BUCKET_PATH_MAX - 1u) + 1u \
-         + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1u)
-
-/* ⛔⛔ #1124 r38: THE TWO "CANNOT NAME IT" GIVE-UPS IN sd_ScanForeignManifests
- * ARE UNREACHABLE, AND THIS IS WHERE THAT IS PROVEN RATHER THAN ARGUED.
- *
- * That scan has two places where a path it cannot build is simply skipped --
- * the `parentLen < sizeof(parent)` look-up leg, and sd_BuildBucketPath()
- * returning false in the look-down loop. Both leave the verdict CLEAR, i.e.
- * they PERMIT an overwrite on the strength of a directory nobody read. If
- * either could fire, it would be the r37-class defect: a give-up that reports
- * the same thing as a clean scan.
- *
- * They cannot fire, because both buffers are sized from the bound the settings
- * field itself enforces -- but "cannot" was an argument about today's sizes, and
- * the whole r37 finding was that such arguments go stale silently. Following
- * :235's rule, the assert ties the bound to the STRUCT the scan reads from, not
- * to its own definition: widen sd_card_manager_settings_t.directory and this
- * fails at compile time instead of turning two skips live. */
-_Static_assert(sizeof(((sd_card_manager_settings_t *)0)->directory)
-               <= SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u,
-               "#1124 r38: SD_BUCKET_PATH_MAX and sd_ScanForeignManifests' "
-               "parent[] are sized from SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX; "
-               "a wider settings directory makes both give-ups reachable");
-_Static_assert(SD_BUCKET_PATH_MAX
-               >= (sizeof(((sd_card_manager_settings_t *)0)->directory) + 1u
-                   + (sizeof(SD_CARD_MANAGER_BUCKET_PREFIX) - 1u) + 3u),
-               "#1124 r38: the bucket path must hold a full-capacity configured "
-               "directory plus its separator, prefix and 3-digit index");
-
-/* The bucket index is printed with three padded digits, so a ceiling above 999
- * would silently outgrow SD_BUCKET_PATH_MAX. Tied to the ceiling itself. */
 _Static_assert(SD_MANIFEST_LINE_MAX < SD_MANIFEST_PEEK_CHUNK,
                "#1124 r38: a manifest line WE wrote must always terminate "
                "inside the peek chunk, or the truncated-first-line FAULT "
                "would refuse an ordinary card");
 
-_Static_assert(SD_CARD_MANAGER_MAX_BUCKET <= 999u,
-               "#1124: SD_BUCKET_PATH_MAX assumes a 3-digit bucket index");
-/* A shrink must never become a growth: neither bound may exceed the buffer
- * these two sites used before. */
-_Static_assert(SD_BUCKET_PATH_MAX <= SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1u,
-               "#1124: the bucket-path bound grew past the old buffer");
-_Static_assert(SD_SCAN_SUBDIR_PATH_MAX <= SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1u,
-               "#1124: the subdir-path bound grew past the old buffer");
-
 /* #1124 STACK: SD_TASK_SCRATCH puts a buffer in static storage instead of on
- * the SD task's stack. The manifest gate's scan chain (ProcessState ->
- * sd_TargetSafeToOpenForWrite -> sd_ScanForeignManifests ->
- * sd_ScanBaseAndNameSubdir -> sd_ScanOneDirectory -> sd_ManifestRecordsName)
- * carried ~1.5 KB of path, line and SYS_FS_FSTAT buffers on top of FatFs, and
- * left SDCardTask 8 words of headroom on the bench (main: 448).
- *
- * ONLY the buffers that set a frame on the deepest chains carry it, chosen by
- * measuring the -O3 frames (-fstack-usage) with each group reverted, because
- * every one costs its full size in RAM permanently while saving stack only if
- * it is on the worst chain. Two groups measured as not paying and stay on the
- * stack. sd_TargetSafeToOpenForWrite's own buffers: it calls the two
- * stale-manifest helpers, so their stat buffers nest inside its frame once all
- * three are inlined into ProcessState (1360 B with both sets automatic); making
- * EITHER set static brings it to 1040-1072 B, so only the smaller set -- the
- * helpers' two SYS_FS_FSTATs -- is static. And sd_EnterBucket/CountDirEntries:
- * 336 B, the same frame main has. The RAM is paid for in StreamingBufferPool.c.
+ * the SD task's stack. It was introduced for the foreign-manifest scan's
+ * nested frames (removed by #1367); the buffers still using it are the
+ * manifest helpers' SYS_FS_FSTATs and line/peek buffers
+ * (sd_InspectManifestPathOverwritable, sd_RemoveStaleManifestAt,
+ * sd_NameIsRotationPartOfExistingManifest, sd_AppendManifestLine), which
+ * nest inside sd_TargetSafeToOpenForWrite's frame once inlined into
+ * ProcessState. Each costs its full size in RAM permanently.
  *
  * Valid ONLY because every function that uses it is reached solely from
  * sd_card_manager_ProcessState(), whose two callers are both app_SDCardTask
  * (its loop and app_SDCard_GracefulShutdown -- "we ARE the SD task"), and
  * because none of those functions recurses or is entered twice on one stack:
- * each buffer belongs to exactly one function, so a caller's buffer handed to
- * a callee (e.g. `sub` -> sd_ScanOneDirectory's `dir`) is never the callee's
- * own. Before using it in a new function, or calling one of these functions
- * from anything but the SD task, check both properties -- a second task here
- * would share the buffer. Every declaration that relied on stack contents
- * still writes before it reads, as it had to when the buffer was automatic. */
+ * each buffer belongs to exactly one function. Before using it in a new
+ * function, or calling one of these functions from anything but the SD task,
+ * check both properties -- a second task here would share the buffer. Every
+ * declaration that relied on stack contents still writes before it reads, as
+ * it had to when the buffer was automatic. */
 #define SD_TASK_SCRATCH static
 
+/* #1124 r21: ONE name for the manifest-path buffer size. Four buffers already
+ * spelled this sum out longhand and had to be kept in step by hand; a fifth
+ * (the r21 authorisation snapshot) is one too many. Expands to 87 for the
+ * current 40/40 maxima: dir + '/' + file + ".mfst" + NUL. */
 #define SD_SESSION_MANIFEST_PATH_MAX \
         (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX \
          + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX \
          + sizeof(SD_MANIFEST_EXT) + 2u)
 
-/* ⛔⛔ #1124 r36 AUDIT HIGH (:3241): SIZE THE SCAN'S PATH FROM WHAT THE
- * FILESYSTEM CAN HAND US, NOT FROM WHAT WE CAN WRITE.
- *
- * The scan built each candidate path into a SD_SESSION_MANIFEST_PATH_MAX (88 B)
- * buffer and SKIPPED anything that did not fit, justified like this at r24:
- * "the buffer is sized for the LONGEST path this firmware can construct, so a
- * name that does not fit is a name no session of ours could have written, and
- * its records cannot be about our files."
- *
- * ⭐ THE PREMISE IS TRUE AND THE INFERENCE DOES NOT FOLLOW. A manifest's own
- * FILENAME LENGTH says nothing about the filenames inside its RECORDS. A PC can
- * write `<95 chars>.mfst` whose records name `exp.csv` -- one of ours. r24
- * conflated "we could not have WRITTEN this manifest" with "this manifest
- * cannot be ABOUT our files": ownership of the manifest versus subject of its
- * records. The skip then set no foreign bit and rotation truncated a recorded
- * file. Another comment whose load-bearing premise nothing enforced.
- *
- * ⚠ It also cited PIN 27 as the authority for skipping. PIN 27 is narrower than
- * that: it pins SdManifest_PartIndexOf's SIGNATURE (no fault out-param) so a
- * foreign PART INDEX cannot disarm a directory. It is not a blanket licence to
- * skip any foreign name.
- *
- * THE FIX REMOVES THE CHOICE instead of picking a side. Sized from the leaf the
- * directory reader can actually return -- `char fname[SYS_FS_FILE_NAME_LEN + 1]`
- * (sys_fs.h:674) -- no name the filesystem can produce overflows this, so the
- * scan neither faults on a foreign name (PIN 27's concern) nor silently misses
- * one (r36's). The overflow branch survives only as a fail-closed belt and is
- * unreachable by construction; the assert below is what keeps that true if
- * SYS_FS_FILE_NAME_LEN or the scan bases ever grow.
- *
- * The widest `dir` handed to sd_ScanOneDirectory is a bucket plus the
- * configured name's subdirectory chain, i.e. SD_SCAN_SUBDIR_PATH_MAX. */
-#define SD_SCAN_PATH_MAX \
-        ((SD_SCAN_SUBDIR_PATH_MAX - 1u) + 1u + SYS_FS_FILE_NAME_LEN + 1u)
+/* #1367: the ",1" foreign-part test's scratch path. The longest path it builds
+ * is "<dir>/P###/<stem>-<N><ext>.mfst": dir + "/P" + 3 digits + '/' + name +
+ * '-' + up to 10 digits (generateFilename's "%u") + ".mfst" + NUL. A target
+ * longer than that cannot come out of generateFilename; if one did, the test
+ * answers FAULT and the open is refused, never allowed. */
+#define SD_PARTGUARD_PATH_MAX \
+        (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 6u \
+         + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 11u \
+         + sizeof(SD_MANIFEST_EXT))
 
-/* ⚠ The assert that matters is the one tying SD_SCAN_PATH_MAX to the STRUCT the
- * scan reads from, not to its own definition. Restating the macro back to
- * itself (`SD_SCAN_PATH_MAX >= <the same expression>`) is an assertion that
- * cannot fail -- I wrote exactly that first. This form fails if sys_fs.h's
- * fname capacity and SYS_FS_FILE_NAME_LEN ever drift apart, which is the only
- * way the "no filesystem name can overflow" claim above can become false. */
-_Static_assert(sizeof(((SYS_FS_FSTAT *)0)->fname) == SYS_FS_FILE_NAME_LEN + 1u,
-               "#1124 r36: the scan's leaf bound is taken from "
-               "SYS_FS_FILE_NAME_LEN; it must still match SYS_FS_FSTAT.fname");
-_Static_assert(SD_SCAN_PATH_MAX
-               >= (SD_SCAN_SUBDIR_PATH_MAX + sizeof(((SYS_FS_FSTAT *)0)->fname)),
-               "#1124 r36: the scan path must hold the widest base plus a "
-               "full-capacity leaf, its separator and its terminator");
-_Static_assert(SD_SCAN_PATH_MAX > SD_SESSION_MANIFEST_PATH_MAX,
-               "#1124 r36: a foreign leaf can be longer than any name WE can "
-               "write, so the scan path must exceed our own manifest-path bound");
-
-/* ⛔⛔ #1124 r21 AUDIT HIGH (:2915): THERE IS NO CAP ON THE MANIFEST COUNT,
- * and there must not be. This held 16, FAULTed on the 17th, and a FAULT is a
- * refusal -- so after 17 short sessions in one directory (34 files, well under
- * MAX_DIR_FILES) EVERY later capture was disarmed, opt-in or not. A regression
- * in ordinary logging, introduced by the very guard meant to protect it.
- *
- * ⭐ THE RULE THE DEFECT BREAKS: A COUNT OF PRE-EXISTING WORK MUST NEVER
- * REFUSE A NEW SESSION. Using more of the card is not a fault condition, and a
- * bound whose only outcome is "refuse" turns ordinary accumulation into a
- * brick. The same mistake twice over now -- see the two wrong-dimension bounds
- * fixed earlier this round -- and the tell is identical: a cap adopted because
- * a cap felt prudent, without asking what exceeding it would MEAN.
- *
- * The cost is bounded without it, by two things that are already true:
- *   - per manifest, SD_FOREIGN_SCAN_MAX_LINES and SD_MANIFEST_LINE_MAX bound
- *     the bytes read;
- *   - the number of manifests is bounded by the DIRECTORY, which #689 rolls to
- *     a bucket at SD_CARD_MANAGER_MAX_DIR_FILES entries. A manifest and the
- *     data file it describes both occupy entries, so a conforming directory
- *     holds at most ~MAX_DIR_FILES/2 manifests -- and the walk's own
- *     SD_FOREIGN_SCAN_MAX_DIR_ENTRIES corruption guard covers a directory
- *     filled by something other than us.
- * Neither of those is a refusal in the ordinary case, which is the property
- * the deleted cap lacked. */
-/* ⛔⛔ #1124 r21: A CORRUPTION GUARD, NOT A CAPACITY POLICY -- and deliberately
- * NOT CountDirEntries' bound.
- *
- * My first version reused that function's readCap
- * (MAX_DIR_FILES + MAX_BUCKET + 2 = 130) and returned FAULT beyond it, which
- * REFUSED every write session in a directory holding more than 130 entries.
- * That was a regression, and the measurement is what found it: #689's
- * CountDirEntries never reaches its own 130 on plain files, because it exits at
- * `count < cap` (64) and the module then ROLLS TO A BUCKET. So a 500-entry
- * user directory logs fine today, and the prefilter would have refused it.
- *
- * 130 encodes #689's OWN layout -- how many entries this firmware puts in a
- * directory. This walk reads EVERYTHING in the directory and must therefore
- * tolerate whatever a user left there, so it needs a bound of a different
- * kind: one that exists only to stop an unterminated walk on a corrupt
- * filesystem, set far above any plausible real directory. Reusing a number
- * because it was nearby, rather than because it answered this question, is the
- * whole defect. */
-#define SD_FOREIGN_SCAN_MAX_DIR_ENTRIES 65536u
-
-/* ⛔⛔ #1124 r21: THIS CAP WAS WRONG BY ~64x AND THE ERROR WAS A FALSE
- * REFUSAL, found by actually deriving the cost rather than asserting it.
- *
- * It read (SD_CARD_MANAGER_MAX_DIR_FILES + 1u) = 65, which is the cap on files
- * in ONE DIRECTORY. A manifest does not record one directory: it lives in the
- * parent and records the WHOLE SESSION, which #689 spreads across buckets
- * 0..SD_CARD_MANAGER_MAX_BUCKET. So a perfectly ordinary long session produces
- * a manifest of thousands of lines, this cap called it unparsable, and the
- * scan returned FAULT -- refusing a session over a manifest that was entirely
- * well-formed. A bound taken from the wrong dimension is not a conservative
- * bound; it is a bug that only shows up on the longest, most valuable runs.
- *
- * Derived from both dimensions now, so it tracks either macro moving: buckets
- * 0..MAX_BUCKET inclusive, MAX_DIR_FILES files each, plus one. */
-/* ⛔⛔ #1124 r26 AUDIT MEDIUM (:2862): THERE IS NO LINE CAP, BECAUSE A LINE
- * COUNT IS A SESSION BOUND AND THIS HAS TO BE A CORRUPTION BOUND.
- *
- * This read ((MAX_BUCKET + 1) * MAX_DIR_FILES) + 1 = 4161, and FAULT is a
- * refusal -- so a manifest THIS FIRMWARE ITSELF can produce disarmed the next
- * fresh capture in that directory with MANIFEST_UNPARSABLE.
- *
- * ⛔⛔ AND THIS IS THE SAME PREMISE r25 ALREADY DISPROVED. r25 found that
- * fileCounter is NOT bounded by bucket capacity -- the existing-target reopen
- * path suppresses both the bucket roll and the count that drives it -- and I
- * fixed the bitset logic that the finding named while leaving THIS constant,
- * derived from the identical arithmetic, in place. Worse: the reopen path
- * appends a RECORD per re-open of a name already recorded, so a manifest's
- * line count is bounded by the session's ROTATION count, not its file count,
- * and is effectively unbounded.
- *
- * ⭐ THE LESSON, which is bigger than the constant: WHEN A PREMISE IS
- * DISPROVED, ENUMERATE EVERYTHING DERIVED FROM IT. A finding names one
- * consumer; the premise may have several. I had two (the bitset range and this
- * cap) and fixed the one I was pointed at. Fourth member of the
- * wrong-dimension-bound family and the second time this exact arithmetic has
- * been wrong.
- *
- * So the read is bounded by BYTES, at a value no manifest this writer produces
- * can reach, which is what makes exceeding it mean CORRUPTION rather than
- * capacity: at SD_MANIFEST_LINE_MAX (136) bytes per record this is over 61,000
- * records, and a file that long is not terminating.
- *
- * ⚠ r27 CORRECTION to the reasoning above, not to the bound: I justified
- * dropping the line cap partly by "the record count is effectively unbounded".
- * It is NOT -- rotation stops at SD_CARD_MANAGER_MAX_SPLIT_FILES (9999), so a
- * manifest holds at most about that many records. The old 4161 cap was still
- * wrong, which is the finding's point, and a byte bound on the READ is still
- * the right shape; but the record count is bounded and I should not have said
- * otherwise.
- *
- * ⚠ DISCLOSED, not hidden: exceeding it still refuses. That is unavoidable for
- * an unbounded quantity -- the work has to stop somewhere -- but it is now a
- * bound on how much we will READ rather than on how much the user may have
- * LOGGED, and it fails loudly (a visible -200 with [SD1124] unparsable) rather
- * than silently. */
-#define SD_FOREIGN_SCAN_MAX_BYTES  (8u * 1024u * 1024u)
-
-/* ⛔⛔ #1124 r21 / OPTION B: THE EXPENSIVE QUESTION IS ASKED ONCE PER SESSION.
- *
- * The first shape of this guard re-read every foreign manifest at EVERY
- * truncating open, because the target path is only known then. Deriving the
- * cost is what killed that: one foreign manifest at the line cap is ~166 KB,
- * and a session that creates 4161 files would re-read it 4161 times -- about
- * 690 MB. Bounded, correct, and unusable in the tail.
- *
- * So the scan now runs ONCE, at the session's first open, and records WHICH
- * part indices a foreign manifest already claims -- one bit per index, via the
- * pure SdManifest_PartIndexOf(). Each later open tests one bit.
- *
- * ⭐ A SET BIT IS A NECESSARY CONDITION, NOT A SUFFICIENT ONE. The index does
- * not determine the path: a part goes to <bucket>/<stem>-<N><ext>, and which
- * bucket depends on how full the buckets are when that part is opened, which
- * is not known at scan time. `D/exp-1.csv` (a foreign session whose BASE name
- * was exp-1.csv) and `D/P001/exp-1.csv` (our part 1 after bucket 0 filled)
- * share dir, stem, ext and index and are different files. So a set bit means
- * "an exact check is OWED for this index", and the exact content comparison
- * still decides. Treating the bit as the decision would refuse sessions that
- * are fine.
- *
- * Net: a clear bit costs a bit test and no I/O, which is the overwhelmingly
- * common case; a set bit costs one exact scan, and needs a foreign manifest
- * sharing our stem, ext AND a part index to happen at all.
- *
- * ⛔ WHY ONCE IS SOUND: single-session exclusivity. Nothing creates a manifest
- * except a session, and sd_card_manager_TryClaim() decides from both the SCPI
- * claim flag and sd_card_manager_IsBusyLocked() inside one critical section,
- * so no second session can arm while this one holds the manager. That is
- * pinned (tests/host/Makefile, #1124 r21 PIN 15) precisely because this latch
- * rests on it: weaken it and the recorded answer goes stale with no symptom.
- *
- * Sized to the most parts one session can produce, so an index beyond it
- * cannot be one of ours. Static, not on app_SDCardTask's stack (1024 words,
- * 468 profiled peak -- app_freertos.c). 4161 bits = 522 bytes. */
 /* #958: how many scratch-name candidates the collision walk will examine.
  *
  * TIED TO THE BUCKET CEILING, not a number of its own, on an operator ruling
@@ -497,81 +240,25 @@ _Static_assert(SD_SCAN_PATH_MAX > SD_SESSION_MANIFEST_PATH_MAX,
  * than this on one card is told to name its logs or delete old ones. */
 #define SD_CARD_MANAGER_DEFAULT_NAME_MAX  SD_CARD_MANAGER_UNIQUE_TARGET_MAX
 
-/* ⛔⛔⛔ #1124 r27: THE BITSET'S RANGE, DERIVED FROM EVERY WRITER OF
- * fileCounter -- WHICH IS WHAT I FAILED TO DO TWICE.
+/* ⛔ #1124 r28: THE SHARED PART-SUFFIX PARSER'S CEILING IS SET HERE.
  *
- * This was ((MAX_BUCKET + 1) * MAX_DIR_FILES) + 1 = 4161, from bucket capacity.
- * r25 showed bucket capacity does not bound the counter (the reopen path
- * suppresses the roll), and I then told the reviewer there was "no ceiling
- * below 2^32". ⚠ THAT WAS WRONG, and the r25/r26 findings' figure of 9999 was
- * right: rotation is gated on
- *     willRotate = (fileCounter < SD_CARD_MANAGER_MAX_SPLIT_FILES)   // 9999
- * so the counter stops advancing there. I missed it because I enumerated the
- * counter's WRITES and the bucket arithmetic, while the ceiling lives in a READ
- * compared against a differently-named macro -- the exact enumeration failure I
- * had just finished naming as the lesson of r26.
- *
- * Derived now from BOTH writers, so it tracks either one moving:
- *   - the rotation path advances it to at most MAX_SPLIT_FILES; and
+ * SdManifest_ParsePartIndexDigits (sd_NameIsRotationPartOfExistingManifest's
+ * suffix test) bounds the index it will return, so a name carrying an absurd
+ * suffix is not taken for a rotation part. That bound has to be the HIGHEST
+ * INDEX A SESSION CAN WRITE, derived from every writer of fileCounter:
+ *   - rotation advances it only while fileCounter < MAX_SPLIT_FILES
+ *     (WRITE_TO_FILE's willRotate), and #1031's error recovery stops at the
+ *     same ceiling (#1365);
  *   - the #958 discriminator probe loop can add up to UNIQUE_TARGET_MAX more
  *     within a single open, and is NOT gated by the split limit.
- * #1031's error recovery is a third writer, missed here until #1365 (#1124
- * Residual 9): it now advances only while fileCounter < MAX_SPLIT_FILES and
- * ends the session otherwise, so it adds nothing to the range.
- *
- * ⭐ WHY THIS MATTERS AND IS NOT COSMETIC. At 4161 a LEGITIMATE long session
- * reaches indices the bitset cannot hold, so r25's above-limit route fires and
- * every open past part 4161 does an exact content scan -- which is precisely
- * the per-open re-read that option B existed to remove. The r21 cost fix
- * silently stopped working past 4161. Correctness was never at risk (the route
- * is sound); the COST guarantee was.
- *
- * 10064 bits = 1260 bytes static, against 163 KB of free data RAM in the clean
- * build -- 0.45% of headroom, which is what makes this the cheap option the
- * finding said it was. The above-limit route STAYS as the backstop, so if
- * either macro moves the result is a cost change, never a missed collision. */
-#define SD_FOREIGN_PART_LIMIT \
-        (SD_CARD_MANAGER_MAX_SPLIT_FILES + SD_CARD_MANAGER_UNIQUE_TARGET_MAX + 1u)
-
-/* ⛔⛔ #1124 r28: THE SHARED PART-SUFFIX PARSER'S CEILING IS THIS ONE.
- *
- * SdManifest_ParsePartIndexDigits bounds the index it will return, so that a
- * foreign name carrying an absurd suffix is skipped rather than refused. That
- * bound has to be the HIGHEST INDEX A SESSION CAN WRITE, and the number lives
- * here -- the rotation ceiling plus the #958 discriminator's probe span. The
- * header spells it literally because it is host-includable and cannot see this
- * file, and this assert is what stops that from being a second source of
- * truth: move either macro and the build fails here, loudly, instead of the
- * parser silently accepting or skipping an index it should not.
- *
- * MAX rather than LIMIT because the limit is one PAST the last valid index
- * (sd_ForeignBitTest refuses >= LIMIT), and the parser returns an index, not a
- * bound. */
-_Static_assert(SDMANIFEST_PART_INDEX_MAX == (SD_FOREIGN_PART_LIMIT - 1u),
+ * The header spells the number literally because it is host-includable and
+ * cannot see this file; this assert stops that from being a second source of
+ * truth: move either macro and the build fails here. */
+_Static_assert(SDMANIFEST_PART_INDEX_MAX
+               == (SD_CARD_MANAGER_MAX_SPLIT_FILES
+                   + SD_CARD_MANAGER_UNIQUE_TARGET_MAX),
                "#1124: SdManifest_ParsePartIndexDigits' ceiling must be the "
-               "highest index a session can write (SD_FOREIGN_PART_LIMIT - 1)");
-
-#define SD_FOREIGN_BITS_WORDS   ((SD_FOREIGN_PART_LIMIT + 31u) / 32u)
-static uint32_t gForeignPartBits[SD_FOREIGN_BITS_WORDS];
-
-static inline void sd_ForeignBitsClear(void) {
-    memset(gForeignPartBits, 0, sizeof(gForeignPartBits));
-}
-
-static inline void sd_ForeignBitSet(uint32_t idx) {
-    gForeignPartBits[idx >> 5u] |= (uint32_t)1u << (idx & 31u);
-}
-
-static inline bool sd_ForeignBitTest(uint32_t idx) {
-    if (idx >= SD_FOREIGN_PART_LIMIT) {
-        /* No bit exists for it, and none should: this session cannot produce
-         * an index past its own part limit. The index pass skips such a record
-         * for the same reason (r22 audit :2871) rather than faulting on it --
-         * a FOREIGN file may legitimately carry one. */
-        return false;
-    }
-    return (gForeignPartBits[idx >> 5u] & ((uint32_t)1u << (idx & 31u))) != 0u;
-}
+               "highest index a session can write");
 
 
 /* #924: how many SYS_FS_FileWrite calls one manifest line may take. A short
@@ -1182,46 +869,6 @@ typedef struct {
      * "enumerate every writer" is exactly the assumption that has failed in
      * this module four rounds running. */
     char overwriteAuthorizedManifest[SD_SESSION_MANIFEST_PATH_MAX];
-    /* ⛔ #1124 r21 / ITEM 3: the foreign-record scan is OWED but not yet run.
-     *
-     * Set at arm (where the authorisation is granted) and consumed by the SD
-     * task at the session's first truncating open. The decision is made at
-     * arm; the I/O cannot be, because FF_FS_REENTRANT is 0 (ffconf.h:280) so
-     * FatFs is not thread-safe and the arm runs on the SCPI/streaming task
-     * while every other filesystem access in this module runs on
-     * app_SDCardTask. Running the scan where the flag is set would race the
-     * SD task inside FatFs. */
-    volatile bool foreignScanPending;
-    /* #1124 r21 / ITEM 3: the prefilter's answer, latched for the session.
-     * True means another capture's manifest shares this directory, so each
-     * open must ask whether its own target is one of the names that manifest
-     * records. False -- the common case -- means no content read is ever
-     * needed, which is what keeps this off the rotation path. */
-    volatile bool foreignManifestsPresent;
-    /* ⛔⛔ #1124 r25 AUDIT HIGH (:2890): SOME FOREIGN RECORD'S INDEX IS AT OR
-     * ABOVE THE BITSET'S RANGE, so the bitset cannot answer for it.
-     *
-     * r22-r24 established "an index past our part limit cannot be ours, so
-     * SKIP it". That rested on fileCounter being bounded by bucket capacity --
-     * (MAX_BUCKET + 1) * MAX_DIR_FILES = 4160 -- and IT IS NOT. Measured: the
-     * existing-target REOPEN path suppresses BOTH the bucket roll (the
-     * `while (bucketOk && !reopenExisting && ...)` advance) and the
-     * filesInCurBucket++ that feeds it, so a session that keeps re-opening
-     * existing targets advances fileCounter without ever consuming bucket
-     * capacity. fileCounter is a uint32_t and generateFilename budgets TEN
-     * digits for it, so there is no ceiling below 2^32.
-     *
-     * ⭐ SO THE SKIP WAS A FALSE NEGATIVE IN THE CORE CHECK -- the opposite
-     * direction from the faults the last three rounds removed, and worse: a
-     * fault refuses a session loudly, a false negative lets a collision
-     * through silently. Fixing a fail-closed habit six times made me apply it
-     * once where the premise did not hold.
-     *
-     * Sizing the bitset to the true maximum is not available (2^32 bits), so
-     * an index we cannot RECORD routes to the exact comparison instead. The
-     * rule from r23 still holds exactly as written: a foreign name never
-     * FAULTS -- it becomes "check exactly", not "refuse". */
-    volatile bool foreignAboveLimitRecord;
     // #689: bucketing state. curBucket is the subdirectory index currently
     // being filled (0 == the configured directory itself); bucketPath is its
     // full path, rebuilt only when the bucket changes. bucketFileCountAtStart
@@ -2341,15 +1988,10 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * theoretical. #981 is on this list for the weaker reason that it decides
      * whether a write FAILS.
      *
-     * Scrubbed with its r21 subject and scan state, so a reset of any kind
-     * leaves "no authorisation, for no path, nothing scanned" -- the
-     * fail-closed combination. */
+     * Scrubbed with its r21 subject, so a reset of any kind leaves "no
+     * authorisation, for no path" -- the fail-closed combination. */
     gSDCardData.overwriteAuthorizedForSession = false;
     gSDCardData.overwriteAuthorizedManifest[0] = '\0';
-    gSDCardData.foreignScanPending = false;
-    gSDCardData.foreignManifestsPresent = false;
-    gSDCardData.foreignAboveLimitRecord = false;
-    sd_ForeignBitsClear();
     /* #981: and the fault-injection arm, for the same reason plus a stronger
      * one -- this is the line that makes "a reboot always clears it" TRUE.
      * SYST:REBoot is RCON_SoftwareReset(), the same reset class #409 is about,
@@ -2980,8 +2622,8 @@ static sd_InspectResult sd_InspectManifestPathOverwritable(const char *path) {
         return SD_INSPECT_FAULT;
     }
     /* #1368 (#1124 Residual 12): "not a manifest" and "could not see the
-     * first line" are different answers, the same split the foreign scan
-     * makes. A first line with no terminator in a FULL read was never
+     * first line" are different answers. A first line with no terminator
+     * in a FULL read was never
      * inspected, so it is FAULT, not HAZARD: HAZARD tells
      * sd_RemoveStaleManifestAt to leave the file and let the truncation
      * proceed, which kept a stale size/CRC beside the new data. FAULT
@@ -3178,34 +2820,20 @@ static sd_InspectResult sd_NameIsRotationPartOfExistingManifest(const char *name
     if (dash == NULL || (dash + 1) >= end) {
         return SD_INSPECT_CLEAR;        /* no "-N" tail: not a part */
     }
-    /* ⛔⛔⛔ #1124 r28 AUDIT MEDIUM, BOTH LEGS (:2752): ONE PARSER, SHARED WITH
-     * SdManifest_PartIndexOf, BECAUSE COPYING THE RULE IS WHAT KEPT FAILING.
+    /* ⛔⛔ #1124 r28 AUDIT MEDIUM, BOTH LEGS: ONE PARSER, NOT A COPY OF ITS RULE.
      *
      * The suffix must be something generateFilename's "%u" can emit for a real
-     * rotation part. Three rounds of history, and all three rejections now
-     * live in SdManifest_ParsePartIndexDigits rather than here:
+     * rotation part, and that rule lives in SdManifest_ParsePartIndexDigits
+     * rather than here. A local copy was found at r28 still accepting PADDED
+     * suffixes ("-01": it stripped them, found an unrelated `exp.csv.mfst` and
+     * refused a fresh `exp-01.csv` even WITH the opt-in granted), and "-0"
+     * (counter 0 emits the UNSUFFIXED name) and `-4294967296` (cannot fit
+     * fileCounter) were accepted too. (Its other consumer, the foreign scan's
+     * SdManifest_PartIndexOf, was removed by #1367.)
      *
-     *   r21  PartIndexOf learns to reject PADDED ("-01").
-     *   r28  this function -- written r20, one file away -- is found still
-     *        accepting it: it stripped "-01", found an unrelated
-     *        `exp.csv.mfst` and refused a fresh `exp-01.csv` even WITH the
-     *        opt-in granted. Fourth instance of a FOREIGN name tripping a
-     *        refusal.
-     *   r28  and the rule was incomplete in BOTH copies: `exp-0.csv` (counter
-     *        0 emits the UNSUFFIXED name, so "-0" is no part at any counter)
-     *        and `exp-4294967296.csv` (cannot fit fileCounter) were also
-     *        stripped and refused. Fifth and sixth instances.
-     *
-     * Copying it a second time would have been the fourth round of the same
-     * shape, so the body is now singular and this calls it.
-     *
-     * ⚠ ENUMERATED BY BEHAVIOUR, NOT BY NAME: this rule has exactly TWO
-     * consumers (here and PartIndexOf). Two other digit loops over names --
-     * sd_DirLeafIsBucket below and SD_DirHasBucketComponent in SCPIStorageSD.c
-     * -- must do the OPPOSITE, because buckets are "P%03u" and `P001` is
-     * padded BY DESIGN. Giving all four the same rule would have broken bucket
-     * matching, which is why "find every consumer" has to mean every consumer
-     * of THIS rule, not every site that looks similar. */
+     * ⚠ The digit loop in SD_DirHasBucketComponent (SCPIStorageSD.c) must do
+     * the OPPOSITE: buckets are "P%03u", so `P001` is padded BY DESIGN, and
+     * giving it this rule would break bucket matching. */
     if (SdManifest_ParsePartIndexDigits(dash + 1, end) == SDMANIFEST_PART_NONE) {
         return SD_INSPECT_CLEAR;        /* not a suffix any session emits */
     }
@@ -3352,862 +2980,271 @@ static const SdDefName_Checks sd_DefNameChecks = {   /* const: flash, not RAM */
     .ctx = NULL,
 };
 
-/* ⛔⛔⛔ #1124 r21 / ITEM 3: THE FOREIGN-RECORD GUARD.
+/* ---- #1367: the START-time part-name scan -------------------------------
  *
- * THE HOLE. The overwrite opt-in authorises truncating THIS session's target.
- * Once granted, sd_TargetSafeToOpenForWrite()'s step 1 stops refusing existing
- * targets -- that is what the grant buys. But a session rotates, and
- * generateFilename() derives part names from the configured stem; nothing
- * checks whether a part name it is about to truncate is a name that ANOTHER
- * session's manifest still RECORDS. Truncate one and that manifest keeps
- * asserting a size and a CRC32 for bytes that are gone: a record that
- * validates against nothing, which is the failure mode this whole row exists
- * to prevent. r20's sd_NameIsRotationPartOfExistingManifest() catches the
- * converse case (our target is a part of someone's base) and cannot see this
- * one.
+ * Operator direction (2026-12-05): a duplicate name gets a "_NNN" successor,
+ * as Windows does, rather than a refusal -- in the subset that is safe while
+ * no shipped client reads SD:FILE? (see sd_ChooseSessionName). Before a
+ * session's first open this reads the NAMES in the configured directory and
+ * in each existing #689 bucket, once, and answers three questions:
+ *   - which candidates (the base and its _001.._063 successors) already have a
+ *     rotation-part name on the card -- the PART mask;
+ *   - which candidates are themselves taken -- a file or directory of that
+ *     name anywhere, or its manifest in the configured directory -- the BASE
+ *     mask. That is what SdDefName_CheckCandidate's manifest and
+ *     data-in-bucket stats asked one candidate at a time, ~0.93 s per
+ *     candidate on a card at the bucket ceiling (measured, #1367 PR body);
+ *     the walk now asks only rotationPart, which stats nothing for a "_NNN"
+ *     name, and tests/host pins that scan + probe give CheckCandidate's
+ *     answer on every candidate;
+ *   - under a ",1" grant, whether a part name of the base is ANOTHER
+ *     session's file (SdPartScan.h, cases (i) and (ii)).
+ * No manifest body is read. Any readdir or stat fault is a FAULT and START is
+ * refused as unreadable: a scan that could not finish is not a clean scan.
  *
- * ⭐⭐ WHY THERE IS NO PART-NAME GRAMMAR HERE, which is the whole design.
- * The obvious shape is "enumerate this session's part-name space and test each
- * recorded name for membership". I started there and abandoned it: deciding
- * membership means re-implementing how FatFs considers two names equal, and
- * rounds 16, 17, 18 and 19 of this row are four consecutive failures of
- * exactly that -- "THE CODE INFERS FILE IDENTITY FROM A NAME, AND THE
- * FILESYSTEM DOES NOT", as the function below already says. A fifth naming
- * rule would be the fifth instance, and a near-miss in this one fails OPEN:
- * a part name the test failed to recognise is a truncation it failed to
- * refuse.
+ * Bounds: at most SD_CARD_MANAGER_MAX_BUCKET + 1 directories, stopping at the
+ * first absent bucket (as sd_DefNameDataInBucket's walk does), and at most
+ * SD_PARTSCAN_DIR_READ_MAX entries per directory. #689 keeps a directory near
+ * SD_CARD_MANAGER_MAX_DIR_FILES; the read cap is far above that so a
+ * directory filled from a PC is still read, and only one past it -- which
+ * this scan cannot vouch for -- refuses. The timing on a card filled to the
+ * bucket ceiling is in the #1367 PR body.
  *
- * So the comparison is moved to where no grammar is needed. At the open, the
- * target path is known EXACTLY -- it is the string about to be handed to
- * SYS_FS_FileOpen -- so the question becomes "is THIS path recorded?", decided
- * by the one comparator that already models FatFs's equivalences
- * (SdManifest_PathsEqualCaseInsensitive, whose equivalence list is enumerated
- * from follow_path() and create_name() together and has a test per line).
- * Nothing here guesses what a name means.
- *
- * ⭐ WHAT MAKES THAT AFFORDABLE is a cheap exact prefilter. Two facts about
- * this module, both load-bearing:
- *
- *   1. a manifest is only ever created at sd_SessionManifestPath(), i.e. in
- *      the CONFIGURED directory -- never in a rotation bucket (the r12
- *      capacity note above says so explicitly); and
- *   2. since the r13 ruling (issuecomment-6450419546) every record is a FULL
- *      path.
- *
- * Therefore a manifest sitting in this session's directory records paths at or
- * below it, and the mere PRESENCE of a foreign manifest there is a sound,
- * conservative test for "a collision is possible at all" -- one directory
- * enumeration, no file reads, no parsing. The common case (no other manifest
- * in the directory) pays that once per session and nothing afterwards. Only a
- * session that is BOTH granted the opt-in AND sharing a directory with another
- * capture's records pays for content reads, and only then at each open.
- *
- * ⚠ The prefilter is deliberately COARSE and may flag a directory whose
- * foreign manifest records nothing this session would ever write. That costs
- * reads, never a refusal: the refusal is decided by the exact comparison.
- */
-/* ⛔⛔ #1124 r30: sd_SessionManifestLeaf IS DELETED, and its comment is worth
- * keeping as evidence. It read:
- *
- *   "A configured `file` containing a separator ("sub/exp.csv") puts our
- *    manifest at <dir>/sub/exp.csv.mfst, which is NOT in <dir> -- and then no
- *    entry in <dir> is ours, which is exactly what this comparison yields on
- *    its own, because a directory entry name can never contain '/'.
- *    No special case."
- *
- * Every sentence of that is true, and the conclusion is still wrong. "No entry
- * in <dir> is ours" is fine for <dir> -- and says nothing about the OTHER
- * directories the scan reads. With SD:FILE "P001/exp.csv" our manifest lands
- * in `D/P001`, which is scanned as a rotation bucket, where this leaf
- * comparison was not even consulted (the old `isOwnDir` flag was false there).
- * Opening our own write-open manifest then returned FR_LOCKED and killed the
- * capture: r30 audit HIGH (:3141).
- *
- * ⭐ The comment analysed the case it was looking at and generalised from it.
- * The full-path comparison that replaced this needs no such reasoning, which
- * is the point -- it is correct in every directory without a claim about
- * which directories exist. */
+ * Paths are built in gSDCardData.filePath's two halves, for the same reason
+ * and in the same window as the #1366 walk (see SD_DEFNAME_SCRATCH_HALF): the
+ * scan runs before that walk, and generateFilename writes the real path over
+ * both afterwards. The stat buffer is automatic, as in CountDirEntries. */
+#define SD_PARTSCAN_DIR_READ_MAX       2048u
+_Static_assert(SD_CARD_MANAGER_DEFAULT_NAME_MAX <= SDPARTSCAN_MASK_BITS,
+               "#1367: the taken-mask has one bit per candidate");
+_Static_assert(SD_DEFNAME_SCRATCH_HALF
+               >= SD_DEFNAME_BUCKET_PATH_MAX + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 11u,
+               "#1367: half of filePath must hold a bucket path joined to a part name");
 
-/* Read one manifest and report whether it records `needle`.
- *
- * ⛔ CONSTRAINT (b), "never trust a manifest to be well-formed": every bound
- * is explicit and every doubt is a FAULT, which the caller turns into a
- * refusal. A line over SD_MANIFEST_LINE_MAX, a line with no field separator,
- * an empty name field, a read error, or more lines than a conforming manifest
- * can have are all FAULT -- never "skip this line and carry on", which would
- * make an unparseable manifest read as one recording nothing. */
-/* `needle != NULL`: does this manifest record exactly that path?
- * `needle == NULL`: record, in gForeignPartBits, which of THIS session's part
- *                   indices this manifest already claims. */
-static sd_InspectResult sd_ManifestRecordsName(const char *manifestPath,
-                                               const char *needle) {
-    /* SD_MANIFEST_PEEK_CHUNK (256) and not 64: the read count is what this
-     * costs, and a 4x bigger
-     * chunk is 4x fewer SYS_FS_FileRead calls over the same bytes. Not larger,
-     * because this runs on app_SDCardTask, whose stack is 1024 words with a
-     * profiled 468-word peak (app_freertos.c) -- 256 + SD_MANIFEST_LINE_MAX
-     * keeps the addition well inside that margin. */
-    SD_TASK_SCRATCH char chunk[SD_MANIFEST_PEEK_CHUNK];
-    SD_TASK_SCRATCH char line[SD_MANIFEST_LINE_MAX];
-    size_t lineLen = 0u;
-    uint32_t lines = 0u;
-    uint32_t bytesRead = 0u;
-    bool sawEof = false;
-    bool identified = false;
-    sd_InspectResult out = SD_INSPECT_CLEAR;
-
-    SYS_FS_HANDLE h = SYS_FS_FileOpen(manifestPath, SYS_FS_FILE_OPEN_READ);
-    if (h == SYS_FS_HANDLE_INVALID) {
-        /* log_budget: max=87 */
-        LOG_E("[SD1124] unparsable open '%s'", manifestPath);
-        return SD_INSPECT_FAULT;
-    }
-
-    while (out == SD_INSPECT_CLEAR && !sawEof) {
-        const size_t got = SYS_FS_FileRead(h, chunk, sizeof(chunk));
-        if (got == (size_t)-1) {
-            LOG_E("[SD1124] unparsable read");
-            out = SD_INSPECT_FAULT;
-            break;
-        }
-        /* r26 (:2862): a bound on how much we READ, not on how much the user
-         * may have logged. See SD_FOREIGN_SCAN_MAX_BYTES. */
-        if (got > (size_t)(SD_FOREIGN_SCAN_MAX_BYTES - bytesRead)) {
-            LOG_E("[SD1124] unparsable over %u bytes",
-                  (unsigned)SD_FOREIGN_SCAN_MAX_BYTES);
-            out = SD_INSPECT_FAULT;
-            break;
-        }
-        bytesRead += (uint32_t)got;
-        /* ⛔⛔ #1124 r21 AUDIT MEDIUM (:2909): IS THIS ACTUALLY A MANIFEST?
-         *
-         * The extension alone does not say. `old.mfst` is a legal name for a
-         * DATA file, and treating one as a manifest made it fail to parse,
-         * which is a FAULT, which refuses -- so one ordinarily-named user file
-         * disarmed every later capture in that directory. The guard turned a
-         * filename into a brick.
-         *
-         * ⚠ IDENTIFIED BY CONTENT, NOT BY PAIRING WITH `X`. The reviewer
-         * offered either; existence-pairing is wrong HERE, and the reason is
-         * the whole point of this scan. A manifest whose data file has been
-         * DELETED while the manifest survived is exactly the stale record this
-         * guard was widened to catch -- creating a file at a name such a
-         * record still claims makes it describe bytes it never saw. Pairing on
-         * existence would skip precisely that manifest, so the fix for a
-         * MEDIUM would have silently reopened the HIGH.
-         *
-         * The content test is the one the create path already trusts for this
-         * same question (sd_InspectManifestPathOverwritable), so there is one
-         * notion of "looks like a manifest" rather than two free to disagree.
-         *
-         * NOT a manifest -> SKIP it (CLEAR), because it records nothing about
-         * our names. A file that IS one and then fails to parse is still
-         * FAULT: that is a damaged record, not an unrelated file. */
-        if (!identified && got > 0u) {
-            identified = true;
-            if (!SdManifest_FirstLineLooksLikeManifest(chunk, got)) {
-                /* ⛔⛔ #1124 r38: "NOT A MANIFEST" AND "COULD NOT SEE THE FIRST
-                 * LINE" ARE DIFFERENT ANSWERS, AND ONLY ONE OF THEM IS CLEAR.
-                 *
-                 * SdManifest_FirstLineLooksLikeManifest returns false both for
-                 * a line that is genuinely not a manifest header AND for one
-                 * it ran out of buffer before finishing (`i >= len`). The sniff
-                 * sees only this first read -- at most sizeof(chunk) -- so a
-                 * first record longer than that produced "not a manifest", the
-                 * whole file was SKIPPED as CLEAR, its records set no foreign
-                 * bit, and rotation truncated a file it had recorded. That is
-                 * r37 finding (a), and it is the same conflation as r24's
-                 * over-long name: COULD NOT INSPECT reported as NOTHING HERE.
-                 *
-                 * Discriminate on whether the whole first line was actually
-                 * visible. No terminator AND a full buffer means more bytes
-                 * follow that we have not looked at -- we did not inspect it,
-                 * so FAULT. No terminator with a SHORT read means the file
-                 * simply ends there, so the line WAS fully seen and a genuine
-                 * "not a manifest" verdict stands. */
-                if (!SdManifest_FirstLineFullyVisible(chunk, got,
-                                                      sizeof(chunk))) {
-                    /* log_budget: max=87 */
-                    LOG_E("[SD1124] unparsable first line exceeds %u bytes",
-                          (unsigned)sizeof(chunk));
-                    out = SD_INSPECT_FAULT;
-                    break;
-                }
-                /* log_budget: max=87 */
-                LOG_E("[SD1124] note not a manifest: '%s'", manifestPath);
-                break;              /* out stays CLEAR: skipped, not refused */
-            }
-        }
-        if (got == 0u) {
-            sawEof = true;
-            /* A record with no trailing newline means a truncated write. It is
-             * still processed -- dropping it would silently narrow what the
-             * manifest is taken to cover. */
-            if (lineLen == 0u) {
-                break;
-            }
-        }
-        for (size_t i = 0u; i <= got; i++) {
-            const bool atEnd = (i == got);
-            if (atEnd && !sawEof) {
-                break;              /* more chunks to come; keep accumulating */
-            }
-            if (!atEnd && chunk[i] != '\n') {
-                if (lineLen >= (sizeof(line) - 1u)) {
-                    /* Over the longest line this firmware can emit. Refuse
-                     * rather than truncate-and-parse, which would compare a
-                     * PREFIX of a recorded name against the target. */
-                    LOG_E("[SD1124] unparsable line over %u bytes",
-                          (unsigned)(sizeof(line) - 1u));
-                    out = SD_INSPECT_FAULT;
-                    break;
-                }
-                line[lineLen++] = chunk[i];
-                continue;
-            }
-            /* End of a line (or of the file with bytes pending). */
-            line[lineLen] = '\0';
-            if (lineLen == 0u) {
-                lineLen = 0u;
-                if (atEnd) { break; }
-                continue;           /* a blank line records nothing */
-            }
-            lines++;    /* counted for the diagnostics below, never a cap */
-            char *sep = strchr(line, ',');
-            if (sep == NULL || sep == line) {
-                /* No name field, or an empty one. */
-                LOG_E("[SD1124] unparsable line %u", (unsigned)lines);
-                out = SD_INSPECT_FAULT;
-                break;
-            }
-            *sep = '\0';
-            if (needle != NULL) {
-                if (SdManifest_PathsEqualCaseInsensitive(line, needle)) {
-                    out = SD_INSPECT_HAZARD;
-                    break;
-                }
-            } else {
-                /* Index-recording pass. A record that cannot be one of this
-                 * session's own names is irrelevant -- this session can never
-                 * open it -- so it is ignored. A record with the part SHAPE
-                 * whose index cannot be represented is a FAULT: we cannot tell
-                 * whether it is one of ours, and "cannot tell" has to refuse. */
-                /* ⛔ r23 audit :424 -- NO FAULT PATH HERE ANY MORE. A foreign
-                 * NAME cannot fault the scan, whatever its length, digits or
-                 * spelling; only unreadable or unparseable CONTENT can. See
-                 * SdManifest_PartIndexOf's header. */
-                const uint32_t idx = SdManifest_PartIndexOf(
-                        line, gpSDCardSettings->directory,
-                        gpSDCardSettings->file);
-                /* ⛔⛔ #1124 r22 AUDIT MEDIUM (:2871): AN INDEX PAST OUR LIMIT
-                 * IS SKIPPED, NOT A FAULT.
-                 *
-                 * r21 asserted-and-FAULTed here, on the reasoning that this
-                 * session cannot produce an index past its own part limit so a
-                 * recorded one "cannot occur". The premise is right and the
-                 * conclusion was backwards: the record is not OURS, it is
-                 * SOMEONE ELSE'S, and a foreign session is perfectly entitled
-                 * to a file called exp-5000.csv. FAULT is a refusal, so one
-                 * such record disarmed every capture in that directory.
-                 *
-                 * The sound reading of "cannot be one of ours" is: do not set
-                 * a bit for it. There is nothing to check, because this
-                 * session will never open that name.
-                 *
-                 * ⭐ Same shape as the manifest-count cap the previous round
-                 * removed, and worth naming: "this cannot happen, so assert"
-                 * is only safe when the thing that cannot happen is OURS to
-                 * produce. For anything a FOREIGN file can legitimately be,
-                 * the fail-closed branch becomes a denial of service. */
-                if (idx != SDMANIFEST_PART_NONE) {
-                    if (idx < SD_FOREIGN_PART_LIMIT) {
-                        sd_ForeignBitSet(idx);
-                    } else {
-                        /* ⛔ r25 (:2890): NOT a skip. We have no bit for it, so
-                         * we remember that the bitset is incomplete and let the
-                         * exact comparison decide at the open. Skipping here
-                         * was a false negative, because fileCounter is not
-                         * bounded by bucket capacity -- see
-                         * foreignAboveLimitRecord. */
-                        gSDCardData.foreignAboveLimitRecord = true;
-                    }
-                }
-            }
-            lineLen = 0u;
-            if (atEnd) { break; }
-        }
-    }
-
-    if (SYS_FS_FileClose(h) != SYS_FS_RES_SUCCESS) {
-        /* FF_FS_LOCK is 10: a handle that fails to close keeps its lock slot,
-         * and the slot is what some later open needs. Same reasoning, and the
-         * same deliberately path-free message, as the manifest probe above. */
-        LOG_E("[SD1124] note close failed - a FatFs lock slot may stick");
-    }
-    return out;
+/* #1367: the ",1" foreign-part test's and the scan's stat, as the #1366 walk asks it. */
+static SdDefName_Stat sd_PartGuardStat(const char *path, void *ctx) {
+    (void)ctx;
+    return sd_DefaultNameStat(path);
 }
 
-/* The guard proper.
+/* Read one directory's names into `d` (SdPartScan_DirBegin already run).
+ * ABSENT: it does not exist. PRESENT: read to the end. FAULT: could not be
+ * read to the end. The decisions are SdPartScan_DirFeed's; this is only the
+ * I/O. The ",1" check after the read (SdPartScan_DirFinish) is the caller's.
  *
- * `needle == NULL`  -> THE INDEX PASS, run ONCE per session: read every foreign
- *                      manifest and record which of this session's part indices
- *                      they already claim, into gForeignPartBits. CLEAR means
- *                      the bits are now valid, NOT that nothing was found.
- * `needle != NULL`  -> THE DECISION, run only when the bit for this open's
- *                      index is set: does any foreign manifest record exactly
- *                      this path? HAZARD means refuse.
+ * Both of an entry's names are fed: `fname` (the long name) and, when it
+ * differs, `altname` (the 8.3 name), because the stats the scan replaces
+ * (sd_DefaultNameStat -> SYS_FS_FileStat) match either.
  *
- * FAULT always means refuse, in both modes.
- */
-/* One directory's worth of the scan.
- *
- * ⛔⛔⛔ #1124 r30 AUDIT HIGH (:3141): THIS SESSION'S OWN MANIFEST IS EXCLUDED
- * BY **FULL PATH**, AND THE `isOwnDir` FLAG IS GONE.
- *
- * It used to be excluded by LEAF, and only in the directory the caller
- * labelled "own". Both keys were wrong, and r30 showed how:
- *
- *   SD:FILE "P001/exp.csv" with SD:DIR "D" puts this session's manifest at
- *   `D/P001/exp.csv.mfst`. `D/P001` is also scanned as a rotation-bucket
- *   CHILD, with isOwnDir FALSE -- so our own manifest was treated as foreign
- *   and OPENED. FF_FS_LOCK is 10 (ffconf.h), so FatFs refuses the duplicate
- *   open of our write-open manifest with FR_LOCKED, the scan returned FAULT,
- *   and the capture was TERMINATED. A false refusal of our own session.
- *
- * ⛔ The premise that made the flag look sufficient was written in a comment,
- * not checked: "our own manifest is in D, never in a bucket". False whenever
- * the configured FILENAME carries a subdirectory that wears a bucket's name,
- * which SD:FILE permits. Fourth instance on this row of a comment asserting
- * the premise the code should check.
- *
- * ⭐ A FULL-PATH COMPARISON IS STRICTLY MORE CORRECT IN BOTH DIRECTIONS, which
- * is why the flag could be deleted rather than fixed:
- *   - it excludes our manifest WHEREVER it is, so no caller has to know;
- *   - it still does NOT exclude a same-leaf manifest in a DIFFERENT directory
- *     -- `D/exp.csv.mfst` != `D/P001/exp.csv.mfst` -- which is the record r22
- *     finding :2930 scans the parent FOR, and the reason the old comment
- *     insisted the exclusion be conditional. The condition was a workaround
- *     for comparing the wrong thing.
- * Deleting the parameter rather than leaving it always-true is deliberate: a
- * flag that selects between a correct and an incorrect comparison is an
- * invitation to pass the wrong one. */
-static sd_InspectResult sd_ScanOneDirectory(const char *dir,
-                                            const char *needle) {
-    /* ownPath stays at OUR bound: we construct it, so it cannot exceed what
-     * this firmware can write. Only `path` receives a foreign leaf, so only
-     * `path` is sized from the filesystem's capacity (#1124 r36) -- widening
-     * both would have cost twice the stack for no reach. */
-    SD_TASK_SCRATCH char ownPath[SD_SESSION_MANIFEST_PATH_MAX];
-    SD_TASK_SCRATCH char path[SD_SCAN_PATH_MAX];
-    const size_t dirLen = SdManifest_CanonicalDirLen(dir);
-    uint32_t scanned = 0u;
-    sd_InspectResult out = SD_INSPECT_CLEAR;
-    SD_TASK_SCRATCH SYS_FS_FSTAT st;
-
-    if (!sd_SessionManifestPath(ownPath, sizeof(ownPath))) {
-        /* Cannot name our own manifest, so nothing read below could be
-         * distinguished from it. Refuse rather than risk treating our own
-         * live records as a foreign session's, or vice versa.
-         * ⚠ UNCONDITIONAL now: under the old flag this check ran only for the
-         * "own" directory, so a session whose manifest path could not be built
-         * still scanned the parent and the buckets -- reading every manifest
-         * there while unable to recognise its own. */
-        return SD_INSPECT_FAULT;
-    }
-
-    SYS_FS_HANDLE dh = SYS_FS_DirOpen(dir);
+ * noinline: SYS_FS_FSTAT carries a 256-byte name, and inlined into
+ * sd_ChooseSessionName it sat in that frame for the whole walk, stacked on
+ * the walk's own stat chain (-fstack-usage: 800 B frame). Out of line it is
+ * live only while a directory is read -- which is also why DirFinish, whose
+ * stat reaches sd_DefaultNameStat's own 320 B frame, runs in the caller after
+ * this returns rather than under this frame. */
+static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
+        const char *dirPath, const SdPartScan_Query *q, SdPartScan_Dir *d) {
+    SYS_FS_HANDLE dh = SYS_FS_DirOpen(dirPath);
     if (dh == SYS_FS_HANDLE_INVALID) {
         const SYS_FS_ERROR e = SYS_FS_Error();
         if (e == SYS_FS_ERROR_NO_PATH || e == SYS_FS_ERROR_NO_FILE) {
-            return SD_INSPECT_CLEAR;    /* no directory yet: no records in it */
+            return SDDEFNAME_STAT_ABSENT;
         }
-        /* log_budget: max=40 */
-        LOG_E("[SD1124] unparsable diropen e=%d: '%s'", (int)e, dir);
-        return SD_INSPECT_FAULT;
+        LOG_E("[SD] #1367 scan open '%.50s' e=%d", dirPath, (int)e);
+        return SDDEFNAME_STAT_FAULT;
     }
-
-    /* NOT CountDirEntries' bound -- see SD_FOREIGN_SCAN_MAX_DIR_ENTRIES. */
-    const uint32_t readCap = SD_FOREIGN_SCAN_MAX_DIR_ENTRIES;
-    while (out == SD_INSPECT_CLEAR) {
-        if (scanned >= readCap) {
-            /* Not a capacity refusal: at this count the directory is not
-             * terminating, which is a filesystem fault. */
-            LOG_E("[SD1124] unparsable entries over %u", (unsigned)readCap);
-            out = SD_INSPECT_FAULT;
+    bool readOk = true;
+    SYS_FS_FSTAT st;
+    memset(&st, 0, sizeof(st));
+    for (uint32_t read = 0u; ; read++) {
+        if (read >= SD_PARTSCAN_DIR_READ_MAX) {
+            LOG_E("[SD] #1367 scan '%.50s' over %u entries",
+                  dirPath, (unsigned)SD_PARTSCAN_DIR_READ_MAX);
+            readOk = false;
             break;
         }
-        scanned++;
-        memset(&st, 0, sizeof(st));     /* also NULLs the legacy lfname field */
         if (SYS_FS_DirRead(dh, &st) == SYS_FS_RES_FAILURE) {
-            LOG_E("[SD1124] unparsable dirread e=%d", (int)SYS_FS_Error());
-            out = SD_INSPECT_FAULT;
+            LOG_E("[SD] #1367 scan read '%.50s' e=%d", dirPath, (int)SYS_FS_Error());
+            readOk = false;
             break;
         }
         if (st.fname[0] == '\0') {
-            break;                      /* end of directory */
+            break;                                  /* end of directory */
         }
-        if ((st.fattrib & SYS_FS_ATTR_DIR) != 0) {
-            continue;                   /* a bucket, or '.'/'..': holds no
-                                         * manifest -- see fact 1 above */
+        const bool isDir = (st.fattrib & SYS_FS_ATTR_DIR) != 0;
+        SdPartScan_DirFeed(d, q, st.fname, isDir);
+        st.altname[sizeof(st.altname) - 1u] = '\0';
+        const size_t altLen = strlen(st.altname);
+        if (altLen != 0u && (altLen != strlen(st.fname)
+                             || !SdPartScan_EqFold(st.altname, st.fname, altLen))) {
+            SdPartScan_DirFeed(d, q, st.altname, isDir);
         }
-        if (!SdManifest_NameHasManifestExt(st.fname)) {
-            continue;
-        }
-        /* ⛔ NO EARLY EXIT IN THE INDEX PASS. Finding one foreign manifest is
-         * not the answer any more -- every one of them has to be read, or the
-         * bits are a partial record of what is claimed, which is a missed
-         * collision rather than a slow scan. The old prefilter stopped here. */
-        const int w = snprintf(path, sizeof(path), "%.*s/%s",
-                               (int)dirLen, dir, st.fname);
-        if (w < 0 || (size_t)w >= sizeof(path)) {
-            /* ⛔⛔ #1124 r36 AUDIT HIGH: FAIL CLOSED, AND UNREACHABLE.
-             *
-             * HISTORY, because this line has now been wrong in both
-             * directions. r23 made an over-long foreign name a FAULT, so one
-             * such file disarmed every capture in the directory. r24 made it a
-             * SKIP and argued the skip "loses nothing", because the buffer held
-             * the longest path WE can construct, so a name that did not fit
-             * could not be about our files. That inference was false: a
-             * manifest's own filename length says nothing about the filenames
-             * in its RECORDS, so `<95 chars>.mfst` recording `exp.csv` was
-             * skipped, set no foreign bit, and rotation truncated a recorded
-             * file (r36).
-             *
-             * ⭐ Neither skip nor fault is the answer -- the CHOICE was the
-             * defect. `path` is now sized from SYS_FS_FSTAT.fname's own
-             * capacity (SD_SCAN_PATH_MAX, asserted at its definition), so no
-             * leaf the directory reader can return overflows it. This branch is
-             * therefore UNREACHABLE BY CONSTRUCTION, and both rules hold at
-             * once: no foreign name faults the scan, and none is silently
-             * missed.
-             *
-             * It is kept, and kept FAIL-CLOSED, as a belt: if the bound is ever
-             * broken in a way the static asserts do not catch, the scan must
-             * refuse rather than under-report a collision. A refusal is loud
-             * and recoverable; a missed foreign bit truncates a user's file. */
-            /* PIN 17: the SECOND token names the reason and comes from a
-             * closed set, because a client discriminates refusals through
-             * SYSTem:LOG?. `unreadable` is the right member here -- the scan
-             * could not read that manifest -- and `scan`, which this line said
-             * first, is not in the set at all. The pin caught it. */
-            LOG_E("[SD1124] unreadable scanpath w=%d max=%u",
-                  w, (unsigned)sizeof(path));
-            out = SD_INSPECT_FAULT;
-            break;
-        }
-        /* ⛔ r30 (:3141): OUR OWN MANIFEST, BY FULL PATH, AFTER THE PATH EXISTS.
-         * It has to be here rather than beside the name test above, because the
-         * comparison needs the constructed path -- which is exactly why the old
-         * version compared the LEAF and inherited a flag to make that almost
-         * work. Skipping it costs nothing: its records ARE ours. */
-        if (SdManifest_PathsEqualCaseInsensitive(path, ownPath)) {
-            continue;
-        }
-        /* ⛔ r30: THE `manifests` COUNTER IS GONE, and its comment is why it
-         * survived this long. It read "counted for the log only -- never a
-         * refusal", which describes a log that does not exist: the variable
-         * was declared, incremented, and NEVER READ, in any build.
-         *
-         * Found while moving the own-manifest exclusion past the path build.
-         * I first reordered the increment carefully to preserve its meaning,
-         * then looked for the consumer and there was none -- so the careful
-         * reordering was protecting a value nobody observes. Same shape as the
-         * dead range guard a mutant found at r30: the comment asserted a
-         * purpose that nothing realised. Deleted rather than wired to a new
-         * log, because no diagnostic asked for it. */
-        out = sd_ManifestRecordsName(path, needle);
     }
-
     (void)SYS_FS_DirClose(dh);
-    return out;
+    return readOk ? SDDEFNAME_STAT_PRESENT : SDDEFNAME_STAT_FAULT;
 }
 
-/* ⛔⛔ #1124 r22 AUDIT MEDIUM (:2930): WHEN THE CONFIGURED DIRECTORY IS ITSELF
- * A BUCKET, THE PARENT IS SCANNED TOO -- FOR EVERY SESSION, NOT JUST AN OPT-IN.
- *
- * r21 narrowed the OPT-IN away from this layout (SD:FILE ",1" is refused while
- * SD:DIR names a bucket), which closed the truncation case. It did not close
- * the DEFAULT case, and the default case does not need the opt-in:
- *
- *   SD:DIR D/P001, ordinary logging. A part that a session configured at D
- *   wrote into D/P001 has been DELETED; its owner manifest is `D/<name>.mfst`,
- *   in the PARENT. Our session recreates that name -- it is absent, so nothing
- *   refuses -- and the parent's manifest now describes our bytes.
- *
- * Same creation-not-truncation mechanism as the scope correction two rounds
- * ago, one directory level up. Bounded: ONE extra directory, once per session,
- * and only for a configured directory that wears a bucket's name. Ordinary
- * logging in an ordinary directory reads exactly one directory, as before.
- *
- * Only ONE level up, deliberately: #689 creates buckets as immediate children
- * of the configured directory and never nests them, so a bucket's parent is
- * where its owning session was configured. Walking further would be modelling
- * a layout this firmware does not produce. */
-/* Does the last component of `dir` wear a rotation bucket's name? */
-static bool sd_DirLeafIsBucket(const char *dir, size_t dirLen, size_t *cutOut) {
-    size_t cut = dirLen;
-    size_t i;
-    bool looks;
-
-    while (cut > 0u && dir[cut - 1u] != '/') {
-        cut--;
-    }
-    *cutOut = cut;
-    if (cut == 0u) {
-        return false;                   /* single component: no parent */
-    }
-    looks = ((dirLen - cut) >= 2u)
-            && (SdManifest_FoldChar(dir[cut])
-                == SdManifest_FoldChar(SD_CARD_MANAGER_BUCKET_PREFIX[0]));
-    for (i = cut + 1u; looks && (i < dirLen); i++) {
-        if ((dir[i] < '0') || (dir[i] > '9')) {
-            looks = false;
+/* The configured directory, then buckets 1.. up to the first absent one.
+ * Returns FAULT, or PRESENT when every directory that exists was read. */
+static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *masks,
+                                  bool *foreign) {
+    char *dirPath = gSDCardData.filePath;
+    masks->part = 0u;
+    masks->base = 0u;
+    *foreign = false;
+    SdPartScan_Home home;           /* (i)'s carry: see SdPartScan_Home */
+    memset(&home, 0, sizeof(home));
+    for (uint32_t b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
+        if (!sd_BuildBucketPath(dirPath, SD_DEFNAME_SCRATCH_HALF,
+                                gpSDCardSettings->directory, b)) {
+            return SDDEFNAME_STAT_FAULT;
+        }
+        SdPartScan_Dir d;
+        SdPartScan_DirBegin(&d, *masks, (b != 0u));
+        if (b != 0u) {
+            SdPartScan_DirSetHome(&d, &home);
+        }
+        const SdDefName_Stat s = sd_PartScanDir(dirPath, q, &d);
+        if (s == SDDEFNAME_STAT_FAULT) {
+            return s;
+        }
+        if (s == SDDEFNAME_STAT_ABSENT) {
+            break;              /* no later bucket */
+        }
+        *masks = d.masks;
+        /* No stat runs under an open directory handle: the read closed it. */
+        const SdPartScan_DirVerdict v = SdPartScan_DirFinish(
+                &d, q, dirPath, sd_PartGuardStat, NULL,
+                gSDCardData.filePath + SD_DEFNAME_SCRATCH_HALF, SD_DEFNAME_SCRATCH_HALF);
+        if (v == SDPARTSCAN_DIR_FAULT) {
+            LOG_E("[SD] #1367 ',1' check in '%.50s' unverifiable", dirPath);
+            return SDDEFNAME_STAT_FAULT;
+        }
+        if (v == SDPARTSCAN_DIR_FOREIGN) {
+            LOG_E("[SD] #1367 ',1' foreign part in '%.50s'", dirPath);
+            *foreign = true;
+            break;              /* the answer is known */
+        }
+        if (b == 0u) {
+            SdPartScan_HomeFrom(&home, &d);
         }
     }
-    return looks;
+    return SDDEFNAME_STAT_PRESENT;
 }
 
-/* ⛔⛔ #1124 r23 AUDIT HIGH (:2980) + r22 (:2930): THE SCAN COVERS EVERY PLACE
- * #689 PUTS A MANIFEST, WHICH IS THREE AND ONLY THREE.
+/* #1367 + #1366: CHOOSE THE SESSION'S NAME, or say why START must refuse.
+ * Runs once, at the session's first open, before extractBaseFilename and
+ * before anything derives the manifest path. Returns SD_REFUSE_NONE to
+ * proceed (with gpSDCardSettings->file possibly advanced to a "_NNN" name).
  *
- * ⛔ #1124 r40 finding 2 REFUTES "ONLY THREE" BELOW: a bucket component can
- * sit ANYWHERE in the configured directory or the name's chain, not just at
- * D's leaf, and the owner then lives where that component is removed. See
- * sd_NextTargetDirLessOneBucket, which covers the general case; the text
- * below is kept as the history of the three cases it started from.
- *
- * A manifest is only ever created at sd_SessionManifestPath(), i.e. in whatever
- * directory that session had CONFIGURED. #689 then puts that session's DATA in
- * the configured directory and in its immediate `P###` children, never deeper
- * and never nested. So for the session running now, a manifest whose records
- * could name one of OUR files can live in exactly:
- *
- *   1. our configured directory D                     -- always scanned
- *   2. D's PARENT, when D is itself a bucket (r22 :2930) -- a session
- *      configured at the parent wrote into D and recorded it from up there
- *   3. D's immediate BUCKET CHILDREN (r23 :2980)       -- a session configured
- *      at `D/P001` recorded its files from inside the bucket, and our own
- *      rotation will put OUR parts in that same directory
- *
- * 2 and 3 are mirror images, and only one can apply: if D is a bucket we look
- * up, otherwise we look down. That exhausts the layout rather than adding
- * another case to a list, which is the difference between this and the four
- * naming rules rounds 16-19 produced.
- *
- * ⚠ BUCKETS ARE PROBED BY INDEX, NOT BY RECURSING THE WALK. A nested DirOpen
- * inside the outer directory walk would hold a third SYS_FS handle while
- * sd_ManifestRecordsName already opens a file inside that walk, against a pool
- * of SYS_FS_MAX_FILES = 10 (configuration.h) shared by files and directories.
- * Exhausting it mid-scan would FAULT, i.e. refuse -- the failure mode this row
- * keeps producing. Probing after the walk has closed keeps the handle depth
- * exactly as it is today.
- *
- * ⚠ AND EVERY INDEX IS PROBED, with no early stop at the first absent bucket.
- * #689 creates them in ascending order so a conforming card has no gaps, and
- * sd_BucketDirExists' forward search relies on that -- but a user who deleted
- * one intermediate bucket would make an early stop skip every later one, and a
- * skipped bucket is a MISSED COLLISION. Paying MAX_BUCKET directory lookups
- * once per session is the cheaper side of that trade.
- */
-/* ⛔⛔⛔ #1124 r30: RESIDUAL 2 IS CLOSED HERE -- THE CONFIGURED FILENAME'S OWN
- * SUBDIRECTORY CHAIN IS SCANNED TOO.
- *
- * `SYSTem:STORage:SD:FILE` accepts a name containing '/', and every path this
- * session writes is `<dir>/[bucket]/<the name's own directories>/<leaf>`. So a
- * session configured SD:DIR "D" + SD:FILE "sub/exp.csv" keeps its manifest at
- * `D/sub/exp.csv.mfst` -- a directory the scan did not read. A foreign record
- * there was therefore invisible, and rotation recreated a recorded part while
- * its manifest survived with the old size and CRC.
- *
- * ⛔ REPORTED AS A HIGH IN THREE CONSECUTIVE ROUNDS (r28 :3113, r29 :3311,
- * r30 :3311, both legs each time) while it sat in the PR as a documented
- * residual. That is the argument for closing it rather than dispositioning it
- * a fourth time: a residual the auditor rediscovers every round is a residual
- * nobody reads. Residual 2 is withdrawn in the PR body, the same way the
- * nested-bucket one was.
- *
- * ⭐ APPLIED TO EVERY BASE THE SCAN ALREADY VISITS, not just the configured
- * directory, because the same cross product generates the paths: a session
- * configured INTO a bucket with its own filename subdirectory keeps its
- * manifest at `D/P001/sub/exp.csv.mfst`. Doing it per-base is what makes this
- * one rule instead of a fourth place that knows how paths are built.
- *
- * ⚠ BOUNDED, and the bound matters because r30's own Residual 5 is about the
- * scan's duration against START's 5 s deadline: this at most DOUBLES the
- * directory count (one extra open per base), and only when the configured name
- * actually contains '/'. An ordinary name reads exactly what it read before --
- * `chainLen == 0` short-circuits before any path is built.
- *
- * ⚠ AND IT OBEYS THE MODULE'S RULE: the new directories get exactly the same
- * treatment as the others, so an unnameable or absent one is SKIPPED, never a
- * FAULT. A FOREIGN NAME CAN NEVER FAULT THE SCAN, and neither can a
- * subdirectory that does not exist -- which is the ordinary case, since most
- * configured names have no '/' at all. */
-static size_t sd_NameSubdirChainLen(const char *file) {
-    size_t cut = 0u;
-    size_t i;
-
-    if (file == NULL) {
-        return 0u;
+ * The rules, and why each is where it is:
+ *  - ",1" GRANTED: the user named this file and asked to overwrite it, so the
+ *    name never moves -- moving it would leave the OLD file under the name the
+ *    client then downloads, a silent wrong-data result, because no shipped
+ *    client reads SD:FILE?. Instead a foreign part name refuses START with
+ *    SD_REFUSE_FOREIGN_PART, before anything is truncated. The authoritative
+ *    check is SdPartGuard_Check at the truncating open; this is its early,
+ *    loud form.
+ *  - NO GRANT, DEFAULT NAME: #1366's walk, now also skipping a candidate whose
+ *    part names exist.
+ *  - NO GRANT, USER NAME: the name advances ONLY when the name itself and its
+ *    manifest are free but a part name of it exists -- the case where today's
+ *    first rotation is refused mid-session and logging stops. When the named
+ *    file or its manifest exists, nothing changes: the open gate refuses it
+ *    as TARGET_EXISTS, exactly as before. (Advancing there too is operator
+ *    item (a), pending client support for SD:FILE?.)
+ *  - A name containing '/' or with an empty stem is left alone: the feature is
+ *    off for it and the gate decides, as before. */
+static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
+    const bool onDefaultName = (mode == SDNAME_MODE_DEFAULT_WALK);
+    const bool granted = (mode == SDNAME_MODE_GRANT_CHECK);
+    char base[sizeof(gpSDCardSettings->file)];
+    if (onDefaultName) {
+        _Static_assert(sizeof(SD_CARD_MANAGER_DEFAULT_FILE) <= sizeof(base),
+                       "#1367: the default name must fit the name field");
+        memcpy(base, SD_CARD_MANAGER_DEFAULT_FILE, sizeof(SD_CARD_MANAGER_DEFAULT_FILE));
+    } else {
+        taskENTER_CRITICAL();
+        memcpy(base, gpSDCardSettings->file, sizeof(base));
+        taskEXIT_CRITICAL();
+        base[sizeof(base) - 1u] = '\0';
     }
-    for (i = 0u; file[i] != '\0'; i++) {
-        if (file[i] == '/') {
-            cut = i;                    /* last separator wins */
+    if (base[0] == '\0' || strchr(base, '/') != NULL) {
+        return SD_REFUSE_NONE;
+    }
+    const char *dot = strrchr(base, '.');
+    SdPartScan_Query q;
+    q.maxCand = SD_CARD_MANAGER_DEFAULT_NAME_MAX;
+    q.stem = base;
+    q.stemLen = (dot != NULL) ? (size_t)(dot - base) : strlen(base);
+    q.ext = (dot != NULL) ? dot : "";
+    q.granted = granted;
+    if (q.stemLen == 0u) {
+        return SD_REFUSE_NONE;
+    }
+    SdPartScan_Masks masks = { 0u, 0u };
+    bool foreign = false;
+    if (sd_PartScan(&q, &masks, &foreign) == SDDEFNAME_STAT_FAULT) {
+        LOG_E("[SD] #1367 '%.40s' part names unverifiable - refusing", base);
+        return SD_REFUSE_TARGET_UNREADABLE;
+    }
+    if (granted) {
+        return foreign ? SD_REFUSE_FOREIGN_PART : SD_REFUSE_NONE;
+    }
+    if (!onDefaultName) {
+        if ((masks.part & 1u) == 0u) {
+            return SD_REFUSE_NONE;          /* no part name: today's behaviour */
+        }
+        if ((masks.base & 1u) != 0u) {
+            return SD_REFUSE_NONE;          /* the gate refuses it, as before */
+        }
+        const SdDefName_Cand c0 = SdDefName_Fold(
+                SDDEFNAME_CAND_FREE, sd_DefNameChecks.rotationPart(base, sd_DefNameChecks.ctx));
+        if (c0 == SDDEFNAME_CAND_TAKEN) {
+            return SD_REFUSE_NONE;          /* the gate refuses it, as before */
+        }
+        if (c0 != SDDEFNAME_CAND_FREE) {
+            LOG_E("[SD] #1367 '%.40s' unverifiable - refusing", base);
+            return SD_REFUSE_TARGET_UNREADABLE;
         }
     }
-    return cut;                         /* 0 when the name has no directory */
-}
-
-/* Scan `base`, and -- when the configured filename carries one -- the same
- * base with the name's own subdirectory chain appended. */
-static sd_InspectResult sd_ScanBaseAndNameSubdir(const char *base,
-                                                 const char *needle) {
-    const char *file = gpSDCardSettings->file;
-    const size_t chainLen = sd_NameSubdirChainLen(file);
-    sd_InspectResult out = sd_ScanOneDirectory(base, needle);
-
-    if (out != SD_INSPECT_CLEAR || chainLen == 0u) {
-        return out;
-    }
-    {
-        SD_TASK_SCRATCH char sub[SD_SCAN_SUBDIR_PATH_MAX];
-        const size_t baseLen = SdManifest_CanonicalDirLen(base);
-        const int w = snprintf(sub, sizeof(sub), "%.*s/%.*s",
-                               (int)baseLen, base, (int)chainLen, file);
-        if (w < 0 || (size_t)w >= sizeof(sub)) {
-            /* UNREACHABLE BY CONSTRUCTION, and it stands on a compile-time
-             * proof rather than on an argument.
-             *
-             * ⚠ This comment used to end "same reasoning as the over-long
-             * foreign manifest name in sd_ScanOneDirectory". That citation is
-             * withdrawn: the reasoning it pointed at was the r24 error r36
-             * corrected, so this site was leaning on a justification that was
-             * wrong at its source. It does not need it. Every input here is
-             * OURS -- `base` is a path this firmware built and `file` is the
-             * configured name's subdirectory chain -- and SD_SCAN_SUBDIR_PATH_MAX
-             * is derived from those same bounds with a _Static_assert at its
-             * definition, so the formatted result cannot exceed the buffer.
-             *
-             * Kept as a belt only. CLEAR rather than FAULT is right for an
-             * unreachable branch over OUR OWN names: unlike the foreign-leaf
-             * case, there is no outside input here that could trip it. */
-            return SD_INSPECT_CLEAR;
+    /* The candidate is built in baseFilename, which extractBaseFilename
+     * overwrites right after this returns (#1366 RAM). */
+    char *chosen = gSDCardData.baseFilename;
+    _Static_assert(sizeof(gSDCardData.baseFilename) == sizeof(gpSDCardSettings->file),
+                   "#1366: the walk's candidate buffer must match the name it "
+                   "is committed to");
+    SdPartScan_ProbeCtx probe = { &sd_DefNameChecks, masks.part | masks.base, 0u };
+    unsigned tried = 0u;
+    const SdDefName_Walk walk = SdDefName_WalkSequence(
+            base, SD_CARD_MANAGER_DEFAULT_NAME_MAX, SdPartScan_Probe, &probe,
+            chosen, sizeof(gSDCardData.baseFilename), &tried);
+    if (walk == SDDEFNAME_WALK_FREE) {
+        /* Commit under the SD:FILE name lock, and only if no SD:FILE
+         * committed a name meanwhile: a name the user chose wins. */
+        bool committed = false;
+        taskENTER_CRITICAL();
+        if (onDefaultName ? gpSDCardSettings->fileIsDefault
+                          : (!gpSDCardSettings->fileIsDefault
+                             && strncmp(gpSDCardSettings->file, base,
+                                        sizeof(base)) == 0)) {
+            memcpy(gpSDCardSettings->file, chosen, sizeof(gpSDCardSettings->file));
+            committed = true;
         }
-        out = sd_ScanOneDirectory(sub, needle);
-    }
-    return out;
-}
-
-/* ⛔⛔ #1124 r40 finding 2: THE OWNER OF A PATH CAN SIT WHERE ANY ONE BUCKET
- * COMPONENT OF THAT PATH IS DELETED -- not only where the configured
- * directory's LEAF is a bucket.
- *
- * Every data path is `<Dp> / [P###] / <chain_p> / <leaf>` for the session
- * that wrote it, and that session's manifest is at `<Dp>/<chain_p>`. Reading
- * a path we are about to write, the split between Dp and chain_p is unknown,
- * so the owning manifest's directory is the path's directory either as it
- * stands (scanned already) or with exactly ONE bucket-named component taken
- * out -- at ANY position. r39's case: a session at D with name "sub/exp.csv"
- * writes D/P001/sub/exp-5.csv and records it in D/sub. A session configured
- * at D/P001/sub never looked at D/sub: its leaf "sub" is not a bucket, so the
- * one-level look-up did not fire, and a deleted recorded part was recreated
- * under the old record.
- *
- * `tdir` is rebuilt for every candidate and compacted IN PLACE, so the whole
- * enumeration costs one static path buffer, not two: RAM here is paid from
- * the streaming pool (see SD_TASK_SCRATCH). The component at offset `keep` is
- * this session's own rotation bucket; removing it yields <dir>/<chain>, which
- * sd_ScanBaseAndNameSubdir(dir) already read.
- *
- * ⚠ The first component is never removed: sd_DirLeafIsBucket answers false
- * for a single-component prefix, and a producing session's Dp is a configured
- * directory, which is never empty.
- *
- * ⚠ BOUNDED: only bucket-named components cost I/O. A layout with none --
- * every ordinary one -- reads nothing more than it did. The string walk is
- * repeated per bucket index, which is arithmetic, not filesystem access. */
-static bool sd_BuildTargetDir(char *out, size_t outLen, const char *dir,
-                              uint32_t bucket, const char *file,
-                              size_t chainLen) {
-    if (!sd_BuildBucketPath(out, outLen, dir, bucket)) {
-        return false;
-    }
-    if (chainLen > 0u) {
-        const size_t used = strlen(out);
-        const int w = snprintf(out + used, outLen - used, "/%.*s",
-                               (int)chainLen, file);
-        if (w < 0 || (size_t)w >= (outLen - used)) {
-            return false;
+        taskEXIT_CRITICAL();
+        if (committed && tried > 1u) {
+            LOG_I("[SD] #1367 '%.40s' taken - logging as '%.40s'", base, chosen);
         }
+        return SD_REFUSE_NONE;
     }
-    return true;
-}
-
-/* The enumeration state, one cursor per pass. SD_TASK_SCRATCH for the same
- * reason as the buffers: single task, no recursion. */
-typedef struct {
-    uint32_t bucket;    /* target directory: <dir>/[P<bucket>]/<chain> */
-    size_t   from;      /* where the next bucket component search starts */
-} sd_LessOneBucketCursor;
-
-/* Write the next directory to read into `out`: 1 = written, 0 = enumeration
- * finished, -1 = a target directory could not be built (UNREACHABLE: see
- * below; the caller fails CLOSED on it).
- *
- * ⚠ AN ITERATOR, NOT A SCANNER, AND THAT IS A STACK DECISION. The SD task's
- * deepest static chain runs ProcessState -> sd_ScanForeignManifests ->
- * <scan helper> -> sd_ScanOneDirectory -> FatFs. A helper that called
- * sd_ScanOneDirectory itself would put its own frame on that chain (80 B at
- * -O3, measured, against 56 B for sd_ScanBaseAndNameSubdir, the frame it
- * would sit beside) and deepen the worst case by 24 B. This one returns before
- * the directory is read, so its frame is never live under FatFs; noinline
- * keeps it that way. */
-static int __attribute__((noinline))
-sd_NextTargetDirLessOneBucket(sd_LessOneBucketCursor *c, char *out,
-                              size_t outLen) {
-    const char *dir = gpSDCardSettings->directory;
-    const char *file = gpSDCardSettings->file;
-    const size_t chainLen = sd_NameSubdirChainLen(file);
-    const size_t dirLen = SdManifest_CanonicalDirLen(dir);
-
-    for (; c->bucket <= SD_CARD_MANAGER_MAX_BUCKET; c->bucket++, c->from = 1u) {
-        /* Our own bucket component starts right after "<dir>/". */
-        const size_t keep = (c->bucket == 0u) ? (size_t)-1 : (dirLen + 1u);
-        size_t len;
-        size_t end;
-        size_t cut = 0u;
-        if (!sd_BuildTargetDir(out, outLen, dir, c->bucket, file, chainLen)) {
-            /* UNREACHABLE: SD_SCAN_SUBDIR_PATH_MAX is sized for a bucket path
-             * plus the chain (see its definition). An unbuilt path is an
-             * unscanned directory, so the caller fails CLOSED. */
-            return -1;
-        }
-        len = strlen(out);
-        for (end = c->from; end <= len; end++) {
-            if ((end == len || out[end] == '/')
-                    && sd_DirLeafIsBucket(out, end, &cut)
-                    && (cut != keep)) {
-                break;
-            }
-        }
-        if (end <= len) {
-            c->from = end + 1u;
-            /* Drop "/<component>": out[cut-1] is its separator, and cut >= 1
-             * because sd_DirLeafIsBucket refuses a leading component. */
-            memmove(out + (cut - 1u), out + end, (len - end) + 1u);
-            return 1;
-        }
+    if (walk == SDDEFNAME_WALK_EXHAUSTED) {
+        LOG_E("[SD] #1367 '%.40s' and its %u successors taken",
+              base, (unsigned)(SD_CARD_MANAGER_DEFAULT_NAME_MAX - 1u));
+        return onDefaultName ? SD_REFUSE_DEFAULT_NAMES_EXHAUSTED
+                             : SD_REFUSE_TARGET_EXISTS;
     }
-    return 0;
-}
-
-static sd_InspectResult sd_ScanForeignManifests(const char *needle) {
-    const char *dir = gpSDCardSettings->directory;
-    const size_t dirLen = SdManifest_CanonicalDirLen(dir);
-    size_t cut = 0u;
-    sd_InspectResult out = sd_ScanBaseAndNameSubdir(dir, needle);
-
-    if (out != SD_INSPECT_CLEAR) {
-        return out;
-    }
-
-    /* ⛔⛔ #1124 r28 AUDIT HIGH (:3234): UP AND DOWN ARE **NOT** MUTUALLY
-     * EXCLUSIVE, and r27 returned early after looking up.
-     *
-     * My claim was that a session either sits inside a bucket (look up) or at
-     * the top of a bucket set (look down). Measured at source, that is false:
-     * sd_BuildBucketPath formats `<CONFIGURED dir>/P%03u`, so a session
-     * configured at `D/P001` has #689 create `D/P001/P001` for ITS OWN
-     * rotation. Such a session needs BOTH -- the parent `D`, whose session
-     * wrote into `D/P001`, AND its own children `D/P001/P00n`, where its parts
-     * are about to go. r27 scanned only the parent and returned.
-     *
-     * ⛔ THIS ALSO WITHDRAWS A RESIDUAL. My draft listed nested buckets
-     * (`D/P001/P001`) as "a layout #689 never creates". That is wrong -- the
-     * firmware creates it whenever the configured directory is bucket-named,
-     * which SD:DIR permits. The residual's justification was false, so it is
-     * withdrawn rather than reworded, and this is the fix that replaces it.
-     *
-     * ⭐ The lesson is about the shape of the claim, not the layout: "these two
-     * cases are exclusive" is a claim about EVERY input, and I reached it by
-     * thinking about the two inputs I had in mind. Down is now unconditional
-     * (our rotation always goes to a child of the configured directory), and up
-     * is additional. */
-    if (sd_DirLeafIsBucket(dir, dirLen, &cut)) {
-        /* Look UP: a session configured at the parent wrote into this bucket
-         * and recorded it from up there. */
-        SD_TASK_SCRATCH char parent[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u];
-        const size_t parentLen = cut - 1u;      /* drop the separator */
-        /* #1124 r38: parentLen < dirLen <= the settings field's capacity, and
-         * parent[] is that capacity + 1, so this is always true -- see the
-         * _Static_asserts at SD_BUCKET_PATH_MAX. A false here would silently
-         * skip the look-up leg and leave the verdict CLEAR. */
-        if (parentLen < sizeof(parent)) {
-            memcpy(parent, dir, parentLen);
-            parent[parentLen] = '\0';
-            /* r30: no flag any more -- the own-manifest exclusion is by FULL
-             * PATH, so a same-leaf manifest up here is correctly still read.
-             * That record is exactly what r22 :2930 scans the parent FOR. */
-            out = sd_ScanBaseAndNameSubdir(parent, needle);
-            if (out != SD_INSPECT_CLEAR) {
-                return out;
-            }
-        }
-    }
-
-    /* Look DOWN, ALWAYS: #689 puts this session's own rotation parts in
-     * `<configured dir>/P###`, whatever the configured directory is called. */
-    {
-        uint32_t b;
-        for (b = 1u; (b <= SD_CARD_MANAGER_MAX_BUCKET)
-                     && (out == SD_INSPECT_CLEAR); b++) {
-            SD_TASK_SCRATCH char child[SD_BUCKET_PATH_MAX];
-            if (!sd_BuildBucketPath(child, sizeof(child), dir, b)) {
-                /* ⛔ #1124 r38: UNREACHABLE BY CONSTRUCTION, and the earlier
-                 * comment here ("cannot name it: nothing to read") stated the
-                 * refuted reasoning -- a bucket we cannot NAME is a bucket we
-                 * cannot READ, so skipping it would PERMIT on the strength of
-                 * an unscanned directory. child[] is SD_BUCKET_PATH_MAX, sized
-                 * for a full-capacity settings directory plus '/P###', and the
-                 * _Static_asserts beside that macro fail the build if the field
-                 * ever outgrows it. Kept as a skip rather than a FAULT only
-                 * because it cannot happen; if those asserts are ever relaxed,
-                 * this must become SD_INSPECT_FAULT, not a continue. */
-                continue;
-            }
-            /* ⛔ r30 (:3141): THE CLAIM THAT USED TO BE HERE -- "our own
-             * manifest is in D, never in a bucket" -- WAS FALSE. SD:FILE
-             * "P001/exp.csv" puts it at D/P001/exp.csv.mfst, which this loop
-             * scans, and opening our own write-open manifest returns FR_LOCKED
-             * (FF_FS_LOCK is 10), faulting the scan and killing the capture.
-             * The exclusion is by full path now and needs no such claim. An
-             * absent bucket is CLEAR, not a fault -- see sd_ScanOneDirectory. */
-            out = sd_ScanBaseAndNameSubdir(child, needle);
-        }
-    }
-    /* r40 finding 2: and every directory that is one of our target
-     * directories with a single bucket component removed. This overlaps the
-     * one-level look-up above when the configured leaf is a bucket (both read
-     * <parent>/<chain>); the look-up also reads the bare parent, and is left
-     * as it was rather than folded in here. */
-    if (out == SD_INSPECT_CLEAR) {
-        SD_TASK_SCRATCH char tdir[SD_SCAN_SUBDIR_PATH_MAX];
-        SD_TASK_SCRATCH sd_LessOneBucketCursor cur;
-        int more;
-        cur.bucket = 0u;
-        cur.from = 1u;
-        while ((more = sd_NextTargetDirLessOneBucket(&cur, tdir,
-                                                     sizeof(tdir))) > 0) {
-            out = sd_ScanOneDirectory(tdir, needle);
-            if (out != SD_INSPECT_CLEAR) {
-                return out;
-            }
-        }
-        if (more < 0) {
-            out = SD_INSPECT_FAULT;
-        }
-    }
-    return out;
+    LOG_E("[SD] #1367 '%.40s' unverifiable - refusing", chosen);
+    return SD_REFUSE_TARGET_UNREADABLE;
 }
 
 /* ⛔ #1124 / OPERATOR RULING L=C: AN EXISTING TARGET IS REFUSED, NOT
@@ -4289,69 +3326,23 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
         }
     }
 
-    /* ⛔⛔ #1124 r21 / ITEM 3: NO FOREIGN MANIFEST MAY RECORD THIS TARGET.
-     *
-     * OUTSIDE the `overwriteAsked` block above, deliberately -- see the scope
-     * argument at the arm. A granted session can TRUNCATE a foreign-recorded
-     * file; ANY session can CREATE one at a recorded-but-deleted name, and
-     * both leave that manifest asserting a size and CRC32 over bytes it never
-     * recorded. The truncation case needs the grant; the creation case does
-     * not, so neither does this check.
-     *
-     * ⚠ TWO ACCEPTED LIMITATIONS of this scan (operator, #1124, 2026-12-02;
-     * docs/SD_SUBSYSTEM.md "Accepted limitations"):
-     *  - It is SYNCHRONOUS and runs inside the first open, so on a card with a
-     *    very large manifest history it can outlast START's 5 s wait. START
-     *    then fails with -200, but the open still completes afterwards: it can
-     *    leave a 0-byte file and, with ",1", truncate the named target.
-     *  - The bits it fills are kept for the whole session, including across
-     *    #1031's error-recovery remount, so a card swapped mid-session is not
-     *    rescanned. */
-    if (gSDCardData.foreignScanPending) {
-        /* The index pass, once per session. It reads every foreign manifest in
-         * the directory and fills gForeignPartBits. Cleared FIRST so a FAULT
-         * cannot leave the pass owed for ever: this open refuses, and a retry
-         * must not silently reuse half-filled bits either -- hence the clear
-         * on the fault path too. */
-        sd_ForeignBitsClear();
-        gSDCardData.foreignAboveLimitRecord = false;
-        const sd_InspectResult pass = sd_ScanForeignManifests(NULL);
-        taskENTER_CRITICAL();
-        gSDCardData.foreignScanPending = false;
-        gSDCardData.foreignManifestsPresent = (pass == SD_INSPECT_CLEAR);
-        taskEXIT_CRITICAL();
-        if (pass != SD_INSPECT_CLEAR) {
-            sd_ForeignBitsClear();
-            gSDCardData.foreignAboveLimitRecord = false;
-            gSDCardData.writeRefuseReason = SD_REFUSE_MANIFEST_UNPARSABLE;
-            return false;
-        }
-    }
-    /* ⭐ THE BIT IS A NECESSARY CONDITION ONLY -- an exact check is still what
-     * refuses. See the gForeignPartBits header: the index does not determine
-     * the path, because the bucket a part lands in is not known at scan time.
-     * `foreignManifestsPresent` here means "the bits are valid"; without a
-     * completed pass there is nothing to test. */
-    /* ⛔ r25 (:2890): two ways the exact comparison is owed. The bit, as
-     * before; or an index this session may be at which no bit could represent,
-     * when some foreign record also sits up there. The second term costs
-     * nothing in the ordinary case: it needs BOTH a counter past the bitset
-     * (only reachable through the reopen path, which bypasses bucket capacity)
-     * AND a foreign record that far out. */
-    if (gSDCardData.foreignManifestsPresent
-            && (sd_ForeignBitTest(gSDCardData.fileCounter)
-                || ((gSDCardData.fileCounter >= SD_FOREIGN_PART_LIMIT)
-                    && gSDCardData.foreignAboveLimitRecord))) {
-        const sd_InspectResult rec = sd_ScanForeignManifests(dataPath);
-        if (rec != SD_INSPECT_CLEAR) {
-            gSDCardData.writeRefuseReason =
-                    (rec == SD_INSPECT_FAULT) ? SD_REFUSE_MANIFEST_UNPARSABLE
-                                              : SD_REFUSE_FOREIGN_RECORD;
-            /* log_budget: max=87 */
-            LOG_E("[SD1124] foreign '%s'", dataPath);
-            return false;
-        }
-    }
+    /* #1367: NO SCAN OF OTHER CAPTURES' MANIFEST CONTENTS. #1124 read every
+     * manifest the session's directory layout could reach and refused a target
+     * any of them recorded; #1367 removed that scan (its cost and its accepted
+     * residuals outweighed what it covered). Other captures are now found BY
+     * NAME: under ",1", SdPartGuard_Check below asks each existing target's
+     * four derivable owner paths. Two cases are therefore no longer refused.
+     * In both, the other capture's record FAILS VERIFICATION (wrong length or
+     * CRC), never a false clean result:
+     *  - creating a file at a name another manifest records, after that data
+     *    file was deleted and its manifest kept. Nothing is lost; the record
+     *    is a false corruption report against bytes it never described.
+     *  - truncating, under a ",1" grant, a file recorded by a manifest whose
+     *    name is NOT derived from that file -- renamed or moved on a PC (audit
+     *    r4). That capture's data IS lost, and its record's failure is true.
+     *    (A manifest at a derived name -- "<file>.mfst", or its owner's -- is
+     *    refused by the guard.)
+     * Everything below still refuses as before. */
 
     /* ---- 1. the DATA file ------------------------------------------------
      * Checked FIRST and for the actual target, so a rotation part gets the
@@ -4368,6 +3359,42 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
             /* log_budget: max=90 */
             LOG_E("[SD1124] exists '%s'", dataPath);
             return false;
+        }
+        /* #1367: THE ",1" FOREIGN-PART TEST, AT THE TRUNCATING OPEN ITSELF.
+         * The grant covers the named file and the session's own parts; it
+         * cannot cover another capture's file that happens to sit at a name
+         * this session writes. SdPartGuard_Check asks the three questions that
+         * decide that (Util/SdPartScan.h, cases (i), (iii) and (ii)). Asked for every
+         * existing target EXCEPT "<configured dir>/<file>", whose "<T>.mfst"
+         * is this session's own manifest: that covers rotation parts in the
+         * configured directory and in buckets, AND a first file that #689
+         * placed in a bucket. The START-time scan (sd_ChooseSessionName) is
+         * the early form of the same refusal; this one is what holds when the
+         * scan could not have seen it. */
+        {
+            SD_TASK_SCRATCH char guardPath[SD_PARTGUARD_PATH_MAX];
+            const char *gDir = gpSDCardSettings->directory;
+            const size_t gDirLen = SdManifest_CanonicalDirLen(gDir);
+            /* The named target's path, built by the writer that built
+             * dataPath (counter 0 is "<dir>/<file>"); empty if it cannot be
+             * formed, which then compares unequal and the test runs. */
+            generateFilename(guardPath, sizeof(guardPath), 0u, gDir,
+                             gpSDCardSettings->file, gpSDCardSettings->file);
+            const bool isNamedTarget = (guardPath[0] != '\0')
+                    && SdManifest_PathsEqualCaseInsensitive(dataPath, guardPath);
+            if (!isNamedTarget) {
+                const SdPartGuard g = SdPartGuard_Check(
+                        dataPath, gDir, gDirLen, gpSDCardSettings->file,
+                        sd_PartGuardStat, NULL, guardPath, sizeof(guardPath));
+                if (g != SDPARTGUARD_ALLOW) {
+                    gSDCardData.writeRefuseReason = (g == SDPARTGUARD_FOREIGN)
+                            ? SD_REFUSE_FOREIGN_PART
+                            : SD_REFUSE_TARGET_UNREADABLE;
+                    /* log_budget: max=90 -- a data path, as for "exists" above */
+                    LOG_E("[SD1367] foreign? %d '%s'", (int)g, dataPath);
+                    return false;
+                }
+            }
         }
     } else {
         SYS_FS_ERROR e = SYS_FS_Error();
@@ -5600,11 +4627,11 @@ void sd_card_manager_ProcessState() {
                  * fileCounter < SD_CARD_MANAGER_MAX_SPLIT_FILES (WRITE_TO_FILE's
                  * willRotate), so the last part a session can open is part
                  * MAX_SPLIT_FILES. Recovery used to advance with no such
-                 * bound, and past part 10063 it reached indices that the
-                 * foreign-record check (SD_FOREIGN_PART_LIMIT, the parser's
-                 * SDMANIFEST_PART_INDEX_MAX) no longer covers, so a ",1"
-                 * grant could truncate a part that another capture's manifest
-                 * records (#1124 Residual 9).
+                 * bound, so past part 10063 it reached indices above the
+                 * part-suffix parser's ceiling (SDMANIFEST_PART_INDEX_MAX),
+                 * the highest index a session is meant to write. (At the
+                 * time that also put it outside #1124's foreign-record check,
+                 * Residual 9; #1367 removed that check.)
                  *
                  * Same rule here: a failure at or past the ceiling ends the
                  * session instead of continuing. This tests the COUNTER, not
@@ -6073,15 +5100,14 @@ void sd_card_manager_ProcessState() {
                  * branch below writes it. */
                 SdWriteRefuseReason defaultNameRefuseReason = SD_REFUSE_NONE;
                 if (isSessionFirstOpen) {
-                    /* #1366: ON THE DEFAULT NAME, TAKE THE FIRST FREE SESSION
-                     * NAME instead of refusing an existing file. Only for the
-                     * session's first open -- never a rotation or an error
-                     * recovery, which must keep the session's name -- and never
-                     * with a ",1" grant (overwrite means overwrite) or for
-                     * SD:BENCHmark's scratch name (uniqueTarget, #958). The
-                     * name is chosen HERE, before extractBaseFilename and before
-                     * anything derives the manifest path, so the data file, its
-                     * rotation parts and its manifest all follow it. */
+                    /* #1366 + #1367: CHOOSE THE SESSION'S NAME before
+                     * extractBaseFilename and before anything derives the
+                     * manifest path, so the data file, its rotation parts and
+                     * its manifest all follow it. Only for the session's first
+                     * open -- never a rotation or an error recovery, which must
+                     * keep the session's name -- and never for SD:BENCHmark's
+                     * scratch name (uniqueTarget, #958), which has its own
+                     * walk. The rules are at sd_ChooseSessionName. */
                     bool onDefaultName;
                     bool benchScratch;
                     bool grantedAtOpen;
@@ -6090,58 +5116,14 @@ void sd_card_manager_ProcessState() {
                     benchScratch = gpSDCardSettings->uniqueTarget;
                     grantedAtOpen = gSDCardData.overwriteAuthorizedForSession;
                     taskEXIT_CRITICAL();
-                    if (SdDefName_ShouldWalk(onDefaultName, isSessionFirstOpen,
-                                             grantedAtOpen, benchScratch,
-                                             gSDCardData.resumingAfterError,
-                                             gSdRotating)) {
-                        /* The candidate is built in baseFilename, which
-                         * extractBaseFilename overwrites just below whatever
-                         * the walk decides -- no static buffer (#1366 RAM, at
-                         * sd_DefaultNameStat). Same size as the name field. */
-                        char *chosen = gSDCardData.baseFilename;
-                        _Static_assert(sizeof(gSDCardData.baseFilename)
-                                       == sizeof(gpSDCardSettings->file),
-                                       "#1366: the walk's candidate buffer must "
-                                       "match the name it is committed to");
-                        unsigned tried = 0u;
-                        const SdDefName_Walk walk = SdDefName_WalkSequence(
-                                SD_CARD_MANAGER_DEFAULT_FILE,
-                                SD_CARD_MANAGER_DEFAULT_NAME_MAX,
-                                SdDefName_ProbeWithChecks,
-                                (void *)&sd_DefNameChecks,
-                                chosen, sizeof(gSDCardData.baseFilename),
-                                &tried);
-                        if (walk == SDDEFNAME_WALK_FREE) {
-                            /* Commit under the SD:FILE name lock, and only if
-                             * no SD:FILE committed a name meanwhile: a name
-                             * the user chose wins over the one we picked. */
-                            bool committed = false;
-                            taskENTER_CRITICAL();
-                            if (gpSDCardSettings->fileIsDefault) {
-                                memcpy(gpSDCardSettings->file, chosen,
-                                       sizeof(gpSDCardSettings->file));
-                                committed = true;
-                            }
-                            taskEXIT_CRITICAL();
-                            if (committed && tried > 1u) {
-                                LOG_I("[SD] #1366 default name taken - logging as '%.40s'",
-                                      chosen);
-                            }
-                        } else {
-                            defaultNameRefused = true;
-                            defaultNameRefuseReason =
-                                    (walk == SDDEFNAME_WALK_EXHAUSTED)
-                                    ? SD_REFUSE_DEFAULT_NAMES_EXHAUSTED
-                                    : SD_REFUSE_TARGET_UNREADABLE;
-                            if (walk == SDDEFNAME_WALK_EXHAUSTED) {
-                                LOG_E("[SD] #1366 all %u default names taken - "
-                                      "set SD:FILE or delete old logs",
-                                      (unsigned)SD_CARD_MANAGER_DEFAULT_NAME_MAX);
-                            } else {
-                                LOG_E("[SD] #1366 '%.40s' unverifiable - refusing",
-                                      chosen);
-                            }
-                        }
+                    const SdName_Mode nameMode = SdName_ModeFor(
+                            onDefaultName, isSessionFirstOpen, grantedAtOpen,
+                            benchScratch, gSDCardData.resumingAfterError,
+                            gSdRotating);
+                    if (nameMode != SDNAME_MODE_NONE) {
+                        defaultNameRefuseReason = sd_ChooseSessionName(nameMode);
+                        defaultNameRefused =
+                                (defaultNameRefuseReason != SD_REFUSE_NONE);
                     }
                     // First time opening - extract base filename
                     extractBaseFilename(gpSDCardSettings->file);
@@ -8902,65 +7884,6 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
             } else {
                 gSDCardData.overwriteAuthorizedManifest[0] = '\0';
             }
-            /* ⛔ #1124 r21 / ITEM 3: only a GRANTED session owes the
-             * foreign-record scan.
-             *
-             * ⭐ WHY THIS IS THE WHOLE WHITELIST, i.e. the answer to "run it
-             * for every session whose part-stem space can truncate an existing
-             * file, not only ',1' sessions". A session WITHOUT the grant
-             * cannot truncate an existing file at all: every truncating open
-             * in this module passes sd_TargetSafeToOpenForWrite(), whose step
-             * 1 stats the actual target and returns false on
-             * SD_REFUSE_TARGET_EXISTS whenever the grant is absent -- so for a
-             * default session the part-stem space is irrelevant, because any
-             * member of it that already exists ends the session instead of
-             * being overwritten. There is nothing for a scan to prevent.
-             *
-             * And scanning anyway would make things worse, not merely cost
-             * time: a default session's part space is unbounded in N, so a
-             * foreign record matching ANY member would refuse a session that
-             * the per-open check would have let run correctly for hours before
-             * ever reaching the colliding part -- if it ever did. That is a
-             * refusal bought with no safety gained. */
-            /* ⛔⛔ #1124 r21 / ITEM 3, AND THE CORRECTION TO MY OWN FIRST
-             * ANSWER ON SCOPE. Owed by EVERY write session, not only a granted
-             * one -- `true` here, not `granted`.
-             *
-             * I first scoped this to granted sessions, on the argument that a
-             * session without the grant provably cannot truncate an existing
-             * file (sd_TargetSafeToOpenForWrite step 1 refuses on
-             * SD_REFUSE_TARGET_EXISTS), so there was nothing for a scan to
-             * prevent. The truncation half of that is correct and still holds.
-             * It is not the whole invariant:
-             *
-             *   ⚠ A FOREIGN RECORD IS INVALIDATED BY CREATION TOO, WITH NO
-             *     TRUNCATION ANYWHERE. If another capture's manifest records
-             *     DAQiFi/exp-1.csv and that data file has since been DELETED
-             *     while its manifest was kept, then a default session rotating
-             *     onto that name finds it ABSENT, creates it, and the foreign
-             *     manifest now asserts a size and a CRC32 over our bytes. Step
-             *     1 never fires, because there was nothing there to refuse.
-             *
-             * Reachable: a foreign session configured as "exp-1.csv" records
-             * exactly that name, in exp-1.csv.mfst -- a different manifest from
-             * ours, so neither step 3 nor r20's recorded-part check can see it
-             * -- and it is our session's part 1. Narrow, but it needs only an
-             * ordinary name and a user deleting a data file to free space.
-             *
-             * So the question is not "can this session truncate?" but "can
-             * this session make a foreign record describe bytes it did not
-             * record?", and creation answers yes. Cost stays once per session:
-             * the prefilter is a directory enumeration, and content reads
-             * happen only where a foreign manifest actually shares the
-             * directory. */
-            gSDCardData.foreignScanPending = true;
-            /* The previous session's latched answer must not outlive it. It is
-             * only ever READ after the prefilter above has refreshed it, so
-             * this is hygiene rather than a fix -- but a stale `true` sitting
-             * next to a fresh `pending` is the kind of pair a later reader has
-             * to reason about, and clearing it removes the question. */
-            gSDCardData.foreignManifestsPresent = false;
-            gSDCardData.foreignAboveLimitRecord = false;
         }
         taskEXIT_CRITICAL();
     }
@@ -9254,12 +8177,10 @@ const char* sd_card_manager_WriteRefuseText(void) {
                    "directory or filename - re-send SYSTem:STORage:SD:FILE "
                    "naming the file you mean";
         case SD_REFUSE_FOREIGN_RECORD:
-            return "another capture's manifest already records this exact "
-                   "file - overwriting it would invalidate that record; log "
-                   "to a different name or directory";
         case SD_REFUSE_MANIFEST_UNPARSABLE:
-            return "a manifest in this directory could not be read or did not "
-                   "parse - refused rather than assumed to cover nothing";
+            /* Retired by #1367 with the foreign-manifest scan and never set;
+             * kept so the values after them do not renumber. */
+            return "retired refusal reason - not produced by this firmware";
         case SD_REFUSE_NAME_NOT_ASCII:
             return "the configured directory or logging name contains "
                    "non-ASCII bytes - FatFs folds case by code page and can "
@@ -9277,6 +8198,10 @@ const char* sd_card_manager_WriteRefuseText(void) {
             return "every default logging name (" SD_CARD_MANAGER_DEFAULT_FILE
                    " and its numbered successors) is taken - name the log with "
                    "SYSTem:STORage:SD:FILE, or delete old default logs";
+        case SD_REFUSE_FOREIGN_PART:
+            return "overwrite refused: a rotation-part name of the configured "
+                   "logging name is another capture's file (it has its own "
+                   "manifest) - choose another name, or delete that capture";
         case SD_REFUSE_NONE:
         default:
             /* The enum documents NONE as "not refused", so returning a refusal
