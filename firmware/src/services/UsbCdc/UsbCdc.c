@@ -179,6 +179,7 @@ static bool UsbCdc_ServiceResend(UsbCdcData_t* client);
  * the cancel can drop it with the documented flush. Retry for up to ~1 ms.
  * Task context only. */
 static void UsbCdc_StallCancel(UsbCdcData_t* client);
+static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client);
 static uint32_t UsbCdc_TxCancel(bool terminatedByHost) {
     uint32_t rc = DRV_USBHS_DEVICE_EndpointTxCancel(USBCDC_BULK_IN_EP, terminatedByHost);
     uint32_t tries = 0U;
@@ -1721,7 +1722,15 @@ void UsbCdc_PumpWrite(void) {
      * UsbCdc_FlushWriteBuffer), so this adds an instance of a tolerated class,
      * not a new one. Do NOT weaken that locking on the belief that this is
      * single-task. Same-task re-entry is separately clean: over USB the SCPI
-     * callback runs inside FinalizeRead, never with BeginWrite on the stack. */
+     * callback runs inside FinalizeRead, never with BeginWrite on the stack.
+     *
+     * fw#1361: on the USB task, a USB SD:LISt? holds the task here for up to
+     * its 10 s wait, so a port reopen meanwhile must be acted on here too, or
+     * the abandoned listing keeps flowing to the new opener until the handler
+     * returns. Not on another task: the recovery is USB-task-only. */
+    if (UsbCdc_CallerIsUsbTask()) {
+        UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);
+    }
     if (gRunTimeUsbSttings.state != USB_CDC_STATE_PROCESS) {
         return;
     }
