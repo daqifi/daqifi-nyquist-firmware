@@ -163,7 +163,6 @@ static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
  * while a USB-DMA load into the FIFO is in flight; the DMA ISR arms that
  * packet within microseconds, after which the abort can drop it with the
  * erratum-40 flush. Retry for up to ~1 ms. Task context only. */
-static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client, bool inDispatch);
 static uint32_t UsbCdc_TxCancel(void) {
     uint32_t rc = DRV_USBHS_DEVICE_EndpointTxCancel(USBCDC_BULK_IN_EP);
     uint32_t tries = 0U;
@@ -1230,10 +1229,6 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     return bytesAdded;
 }
 
-bool UsbCdc_ScpiDispatchAbandoned(const scpi_t* context) {
-    return (context == &gRunTimeUsbSttings.scpiContext) && gRunTimeUsbSttings.dispatchAbandoned;
-}
-
 size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void)) {
     UsbCdcData_t* client = &gRunTimeUsbSttings;
     if ((len == 0) || (refuse == NULL)) return 0;
@@ -1359,9 +1354,6 @@ static size_t UsbCdc_ScpiWrite(const char* data, size_t len) {
  */
 static size_t SCPI_USB_Write(scpi_t * context, const char* data, size_t len) {
     UNUSED(context);
-    if (gRunTimeUsbSttings.dispatchAbandoned) {
-        return len;   /* fw#1361: the previous opener's output; not sent */
-    }
     return SCPI_WriteWithRetry(UsbCdc_ScpiWrite, data, len);
 }
 
@@ -1468,9 +1460,6 @@ static ScpiContextStorage gUsbScpiStorage;
  */
 static void microrl_echo(microrl_t* context, size_t textLen, const char* text) {
     UNUSED(context);
-    if (gRunTimeUsbSttings.dispatchAbandoned) {
-        return;   /* fw#1361: the previous opener's echo and prompt */
-    }
     UsbCdc_WriteToBuffer(&gRunTimeUsbSttings, text, textLen);
 }
 
@@ -1633,19 +1622,7 @@ void UsbCdc_PumpWrite(void) {
      * UsbCdc_FlushWriteBuffer), so this adds an instance of a tolerated class,
      * not a new one. Do NOT weaken that locking on the belief that this is
      * single-task. Same-task re-entry is separately clean: over USB the SCPI
-     * callback runs inside FinalizeRead, never with BeginWrite on the stack.
-     *
-     * fw#1361: on the USB task, a USB SD:LISt? holds the task here for up to
-     * its 10 s wait, so a port reopen meanwhile must be acted on here too, or
-     * the abandoned listing keeps flowing to the new opener until the handler
-     * returns. Not on another task: the recovery is USB-task-only. Here the
-     * edge lands INSIDE a command dispatched from UsbCdc_FinalizeRead, so the
-     * rest of that read buffer is the previous opener's input too: it is
-     * dropped, or a command queued behind the listing (an SD:GET, say) would
-     * run for the new opener after the recovery. */
-    if (UsbCdc_CallerIsUsbTask()) {
-        UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, gRunTimeUsbSttings.inFinalizeRead);
-    }
+     * callback runs inside FinalizeRead, never with BeginWrite on the stack. */
     if (gRunTimeUsbSttings.state != USB_CDC_STATE_PROCESS) {
         return;
     }
@@ -1703,28 +1680,25 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
 }
 
 /* fw#1361 item 4: act on a latched DTR 0 -> 1 edge. Called at the top of each
- * pass AND immediately before a received command is dispatched: the host's
- * open sets DTR (a control request it waits on) before it writes, so an edge
- * belonging to the new opener is latched by the time its first command has
- * been read. Checking only at the top of the pass let a command read in the
- * same pass run first, and the next pass then cancelled that command's own
- * reply as the previous session's. inDispatch: called from inside a command
- * that UsbCdc_FinalizeRead is running (UsbCdc_PumpWrite while inFinalizeRead,
- * i.e. only ever inside that one call). Everything still to
- * come from that read was the previous opener's: the unprocessed rest of the
- * read buffer is dropped (FinalizeRead's loop re-reads readBufferLength per
- * byte, so it stops after this command), and dispatchAbandoned makes libscpi
- * refuse the rest of a compound line it already holds (`LIST?;:GET ...`) and
- * drops that line's output, error lines and echo. Cleared when FinalizeRead
- * returns. */
-static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client, bool inDispatch) {
+ * pass, immediately before a received command is dispatched, and immediately
+ * after the dispatch returns -- never INSIDE a command. Before dispatch: the
+ * host's open sets DTR (a control request it waits on) before it writes, so an
+ * edge belonging to the new opener is latched by the time its first command
+ * has been read; checking only at the top of the pass let a command read in
+ * the same pass run first, and the next pass then cancelled that command's own
+ * reply as the previous session's. After dispatch: an edge latched while the
+ * previous opener's command ran is acted on before this task submits the next
+ * read or write, so a reply that command armed (an SD:GET, possibly the last
+ * of a compound line) is aborted, and its queued and in-flight bytes are
+ * dropped, before this task sends any of it. It is
+ * deliberately not acted on inside a command: a handler that is still running
+ * (a pumped SD:LISt?, or a GET before it arms) would carry on after the
+ * recovery. The cost is that a USB SD:LISt? still running at the reopen keeps
+ * sending its listing until its handler returns (behaviour main has too). */
+static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;
         UsbCdc_ReopenRecover(client);
-        if (inDispatch) {
-            client->readBufferLength = 0;
-            client->dispatchAbandoned = true;
-        }
     }
 }
 
@@ -1755,7 +1729,7 @@ static void UsbCdc_ServiceSessionReset(UsbCdcData_t* client) {
 
 void UsbCdc_ProcessState() {
 
-    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, false);   /* fw#1361 item 4 */
+    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
     UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
 
     switch (gRunTimeUsbSttings.state) {
@@ -1787,17 +1761,10 @@ void UsbCdc_ProcessState() {
                 // SD-buffer restore on the TCP task holds the command gate; the
                 // bytes stay in readBuffer and the host is NAKed until it lowers.
                 if (ScpiCmdGate_TryEnter(SCPI_CMD_GATE_USB)) {
-                    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, false);   /* fw#1361 */
+                    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 */
                     UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
-                    /* fw#1361: the abandoned-dispatch latch can only be set
-                     * inside this call and is cleared right after it, on every
-                     * return path. The next read is submitted only below, by
-                     * this same task, so no command of a new opener can be
-                     * dispatched while it is set. */
-                    gRunTimeUsbSttings.inFinalizeRead = true;
                     UsbCdc_FinalizeRead(&gRunTimeUsbSttings);
-                    gRunTimeUsbSttings.inFinalizeRead = false;
-                    gRunTimeUsbSttings.dispatchAbandoned = false;
+                    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 */
                     ScpiCmdGate_Exit(SCPI_CMD_GATE_USB);
                 }
 

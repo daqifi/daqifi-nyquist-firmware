@@ -11671,14 +11671,6 @@ static bool SCPI_DispatchUncounted(const scpi_t * context) {
 scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
     const scpi_command_t * const cmd = context->param_list.cmd;
 
-    /* fw#1361: the rest of a compound USB line whose opener left mid-command
-     * (UsbCdc_ScpiDispatchAbandoned): refused, before any gate is counted,
-     * with no error queued or echoed -- the new opener did not send it.
-     * cmd_error keeps processCommand's unread-parameters check quiet. */
-    if (UsbCdc_ScpiDispatchAbandoned(context)) {
-        context->cmd_error = TRUE;
-        return FALSE;
-    }
     if (SCPI_DispatchUncounted(context)) {
         return TRUE;
     }
