@@ -108,7 +108,7 @@ typedef struct s_tcpClientContext
     uint32_t wifiTcpPartialSends;
     /** #367 diagnostics: cumulative byte shortfall (sendSize - sentBytes) across
      *  all partial sends, summed only where the difference is positive
-     *  (wifi_manager.c's `<` test at the increment site silently discards the
+     *  (wifi_tcp_server_SendCompleted's `<` test at the increment site silently discards the
      *  negative direction).  **#935/#956: this is NOT a permanent-loss counter.**
      *  It assumes `inflightSizes[inflightTail]` (popped in SOCKET_MSG_SEND)
      *  always belongs to the completion currently firing; #956 documents two
@@ -242,7 +242,7 @@ typedef struct s_tcpClientContext
      *      slot BEFORE testing the sign, then only increments
      *      wifiTcpSendErrors.  The popped sendSize is added to none of
      *      Confirmed, this field or wifiPartialBytesMissing, although its push
-     *      already added it to Sent (V, wifi_manager.c SOCKET_MSG_SEND
+     *      already added it to Sent (V, wifi_tcp_server_SendCompleted's
      *      else-arm).
      *    - A send OUTSTANDING AT CLIENT TEARDOWN.  The three teardown sites zero
      *      tcpInFlight and the ring but not Sent (wifi_tcp_server.c).  The WINC
