@@ -3086,4 +3086,19 @@ void DRV_USBHS_HOST_ROOT_HUB_Initialize
 */
 
 
+
+/* fw#1361 (vendored patch, not Harmony API): application abort of a device
+ * TX endpoint's IRPs, and the host halt-clear counter, defined in
+ * drv_usbhs_device.c. See the function's comment there for the contract.
+ * Task context only. */
+#define DRV_USBHS_TX_CANCEL_NONE        0U   /* nothing in flight */
+#define DRV_USBHS_TX_CANCEL_DONE        1U   /* IRPs completed ABORTED, armed packet flushed */
+#define DRV_USBHS_TX_CANCEL_BAD_EP      2U   /* endpoint out of range */
+#define DRV_USBHS_TX_CANCEL_MUTEX       3U   /* driver mutex not taken */
+#define DRV_USBHS_TX_CANCEL_BUSY        4U   /* USB-DMA loading the FIFO; retry */
+uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint);
+/* Host CLEAR_FEATURE(ENDPOINT_HALT) requests on a TX endpoint that was not
+ * stalled. Aligned 32-bit: atomic reads. */
+extern volatile uint32_t gDrvUsbhsTxHaltClearCount;
+
 #endif

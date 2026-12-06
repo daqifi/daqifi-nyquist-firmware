@@ -199,11 +199,16 @@ static size_t sd_reply_write_usb(const char* data, size_t len)
      * Measured on the bench: after a 10 s SD-logging session, SD:GET went
      * from 245,464 B (3.7 s) to 0 B, logging
      *     [SD reply] USB timeout: sent 0/16384 bytes after 10000 retries
-     * Clamp below the floor; the caller's loop already handles short writes. */
+     * Clamp below the floor; the caller's loop already handles short writes.
+     *
+     * fw#1361: queued only if the reply has not been abandoned by a new USB
+     * opener, checked under the queue's mutex -- the reopen recovery resets
+     * the queue under that mutex after marking the abandonment, so a chunk
+     * that passed the caller's check cannot land in the new session's queue. */
     if (len > 1024u) {
         len = 1024u;
     }
-    return UsbCdc_WriteToBuffer(NULL, data, len);
+    return UsbCdc_WriteToBufferUnless(data, len, sd_card_manager_UsbReplyAbandoned);
 }
 
 static size_t sd_reply_write_tcp(const char* data, size_t len)
@@ -254,6 +259,15 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
     uint32_t retryCount = 0;
 
     while (transferredLength < dataLen) {
+        /* fw#1361 item 4: a new USB opener abandoned this reply; send nothing
+         * more of it. The short return ends a tagged GET as "transport gone"
+         * (no padding, no end line); the untagged and LIST loops stop on the
+         * abort, re-requested here as #599 does for a TCP reply (a transfer
+         * start clears the first request). */
+        if (!toTcp && sd_card_manager_UsbReplyAbandoned()) {
+            sd_card_manager_AbortTransfer();
+            return transferredLength;
+        }
         size_t remaining = dataLen - transferredLength;
         size_t toSend = (remaining < USB_TRANSFER_CHUNK_SIZE) ? remaining : USB_TRANSFER_CHUNK_SIZE;
 

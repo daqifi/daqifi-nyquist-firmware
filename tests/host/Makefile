@@ -2289,9 +2289,11 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	@# All three terms are pinned. Any one of them weakening turns the latched
 	@# answer into a stale one, and the failure is silent: the session simply
 	@# stops noticing a manifest that appeared after its scan.
+	@# (fw#1361 clears its USB-abandon latch in the same block: a new claim
+	@# means nothing is running, and it adds no path that skips either term.)
 	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
 	 case "$$pp" in \
-	   *"taskENTER_CRITICAL(); got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked(); if (got) { gSdScpiClaim = true; } taskEXIT_CRITICAL();"*) ;; \
+	   *"taskENTER_CRITICAL(); got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked(); if (got) { gSdScpiClaim = true; gUsbReplyAbandoned = false; } taskEXIT_CRITICAL();"*) ;; \
 	   *) echo "ERROR: #1124 r21 PIN 15: sd_card_manager_TryClaim no longer"; \
 	      echo "       decides the claim from BOTH the claim flag and the busy"; \
 	      echo "       predicate inside one critical section (#829)."; \

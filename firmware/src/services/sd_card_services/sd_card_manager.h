@@ -778,6 +778,17 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      */
     void sd_card_manager_AbortTransfer(void);
 
+    /** fw#1361 item 4: abort a GET/LIST whose reply goes to USB (a new USB
+     *  opener must not receive it). Returns true if one was running. The rest
+     *  of that reply is dropped, not padded: a tagged GET ends with no end
+     *  line, as when the transport stops accepting bytes. */
+    bool sd_card_manager_AbortUsbReply(void);
+
+    /** fw#1361 item 4: the USB reply of the current READ/LIST was abandoned
+     *  by a new USB opener; sd_card_manager_DataReadyCB sends nothing more of
+     *  it. */
+    bool sd_card_manager_UsbReplyAbandoned(void);
+
     /**
      * @brief Returns the current format operation status.
      *
