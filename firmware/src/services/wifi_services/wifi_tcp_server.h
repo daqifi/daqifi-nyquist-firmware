@@ -447,6 +447,73 @@ uint32_t wifi_tcp_server_PendingWriteBytes(void);
  */
 bool wifi_tcp_server_TransmitBufferedData(void);
 
+/**
+ * #1388: account one SOCKET_MSG_SEND completion for the client socket, then
+ * re-arm the drain.  wifi_manager's socket callback calls it, and only for the
+ * client's own socket.  `sentBytes` is the WINC's s16SentBytes: < 0 is a send
+ * error.
+ *
+ * The in-flight decrement and the Confirmed / error accounting happen in ONE
+ * critical section.  They used to be two, with the re-arm between them, and a
+ * STATS? snapshot taken in that gap saw the send neither in flight nor
+ * confirmed: a drained-looking reading with Sent > Confirmed.
+ */
+void wifi_tcp_server_SendCompleted(int16_t sentBytes);
+
+/**
+ * #1388: one consistent reading of the TCP send path and the listener
+ * counters, for SYST:STReam:STATS?.  See wifi_tcp_server_GetStats.
+ */
+typedef struct {
+    uint64_t bytesSent;          /* wifiTcpBytesSent */
+    uint64_t bytesConfirmed;     /* wifiTcpBytesConfirmed */
+    uint32_t inFlight;           /* tcpInFlight: sends the WINC still owes a completion for */
+    uint32_t sendErrors;
+    uint32_t partialSends;
+    uint32_t partialMissing;
+    uint32_t overBytesExtra;
+    uint32_t inflightOverflow;
+    uint32_t rejectedCalls;
+    uint32_t rejectedBytes;
+    uint32_t cirbufProduced;
+    uint32_t cirbufConsumed;
+    uint32_t cirbufBufSize;
+    uint32_t socketOpenFails;
+    uint32_t listenFails;
+    uint32_t acceptFails;
+    uint32_t acceptRefused;
+    uint32_t clientForceClosed;
+    uint32_t listenReopens;
+    uint32_t listenHardResets;
+    uint32_t listenState;        /* 0 = closed, 1 = open */
+    uint32_t idleClosed;
+} wifi_tcp_server_stats_t;
+
+/**
+ * #1388: fill `out` (all zero before the server is initialised).
+ *
+ * Every field is read in ONE critical section, taken while holding wMutex.
+ * The lock is what makes `inFlight == 0 && cirbufProduced == cirbufConsumed`
+ * mean that the send path holds no byte:
+ *   - every byte queued for the client is in the ring (produced - consumed),
+ *     in the WINC awaiting a completion (inFlight), or, only during a
+ *     write-buffer swap, parked in the swap's staging buffer, which neither
+ *     count sees.  The swap holds wMutex from staging to re-queueing, so a
+ *     snapshot under wMutex can never fall inside it.
+ *   - a send's ring consume follows its in-flight increment, and its
+ *     completion's decrement shares a critical section with its Confirmed
+ *     update (wifi_tcp_server_SendCompleted), so no snapshot sees a send in
+ *     neither place.
+ * A reset deferred by a close that could not take wMutex (#437) is applied
+ * first, as by every wMutex holder, so a closed connection's discarded bytes
+ * do not read as pending.
+ *
+ * Takes wMutex with no timeout, like wifi_tcp_server_PendingWriteBytes.  Call
+ * it only from a task that holds neither wMutex nor any lock a wMutex holder
+ * waits for (the swap takes the USB write lock while holding this one).
+ */
+void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out);
+
     /* Provide C++ Compatibility */
 #ifdef __cplusplus
 }

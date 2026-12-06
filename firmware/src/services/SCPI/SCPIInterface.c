@@ -5084,51 +5084,24 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
     scpi_printf(context, "WifiDroppedBytes=%u\r\n", (unsigned)s.wifiDroppedBytes);
     scpi_printf(context, "WifiDroppedBytesSteady=%u\r\n", (unsigned)s.wifiDroppedBytesSteady);
     {
-        uint64_t bytesSent = 0, bytesConfirmed = 0;
-        uint32_t sendErrors = 0, partialSends = 0, partialMissing = 0;
-        uint32_t overBytesExtra = 0, inflightOverflow = 0;  // #956
-        uint32_t rejectedCalls = 0, rejectedBytes = 0;
-        uint32_t cirbufProduced = 0, cirbufConsumed = 0, cirbufBufSize = 0;
-        // #560/#475 Opt 0 — listener-health observability
-        uint32_t socketOpenFails = 0, listenFails = 0, acceptFails = 0, acceptRefused = 0;
-        uint32_t clientForceClosed = 0, listenReopens = 0, listenHardResets = 0, listenState = 0;
-        uint32_t idleClosed = 0;  // #676
-        wifi_tcp_server_context_t* pTcp = wifi_manager_GetTcpServerContext();
-        if (pTcp != NULL) {
-            // Atomic snapshot of 64-bit counters (not atomic on 32-bit PIC32MZ)
-            taskENTER_CRITICAL();
-            bytesSent = pTcp->client.wifiTcpBytesSent;
-            bytesConfirmed = pTcp->client.wifiTcpBytesConfirmed;
-            sendErrors = pTcp->client.wifiTcpSendErrors;
-            partialSends = pTcp->client.wifiTcpPartialSends;
-            partialMissing = pTcp->client.wifiPartialBytesMissing;
-            overBytesExtra = pTcp->client.wifiTcpOverBytesExtra;      // #956
-            inflightOverflow = pTcp->client.wifiTcpInflightOverflow;  // #956
-            rejectedCalls = pTcp->client.wifiWriteBufferRejectedCalls;
-            rejectedBytes = pTcp->client.wifiWriteBufferRejectedBytes;
-            cirbufProduced = pTcp->client.wCirbuf.producedBytes;
-            cirbufConsumed = pTcp->client.wCirbuf.consumedBytes;
-            cirbufBufSize  = pTcp->client.wCirbuf.buf_size;
-            // #560/#475 Opt 0 — 32-bit reads (atomic on PIC32MZ), snapshotted
-            // in the same critical section for a consistent view.
-            socketOpenFails = pTcp->socketOpenFails;
-            listenFails = pTcp->listenFails;
-            acceptFails = pTcp->acceptFails;
-            acceptRefused = pTcp->acceptRefused;
-            clientForceClosed = pTcp->clientForceClosed;
-            listenReopens = pTcp->listenReopens;
-            listenHardResets = pTcp->listenHardResets;
-            idleClosed = pTcp->client.idleClosed;  // #676
-            listenState = (pTcp->serverSocket >= 0) ? 1u : 0u;  // 0=closed, 1=open (2=suspect reserved for Opt 2 watchdog)
-            taskEXIT_CRITICAL();
-        }
+        // #1388: one snapshot, under the TCP write lock, of every field below.
+        // wifi_tcp_server_GetStats says why the lock is needed.
+        wifi_tcp_server_stats_t ws;
+        wifi_tcp_server_GetStats(&ws);
         // Always print for consistent response schema
-        scpi_printf(context, "WifiTcpBytesSent=%llu\r\n", (unsigned long long)bytesSent);
-        scpi_printf(context, "WifiTcpBytesConfirmed=%llu\r\n", (unsigned long long)bytesConfirmed);
-        scpi_printf(context, "WifiTcpSendErrors=%u\r\n", (unsigned)sendErrors);
-        scpi_printf(context, "WifiTcpPartialSends=%u\r\n", (unsigned)partialSends);
+        scpi_printf(context, "WifiTcpBytesSent=%llu\r\n", (unsigned long long)ws.bytesSent);
+        scpi_printf(context, "WifiTcpBytesConfirmed=%llu\r\n", (unsigned long long)ws.bytesConfirmed);
+        // #1388: sends handed to the WINC whose completion has not arrived.
+        // From this one reply, WifiTcpInFlight == 0 && WifiCirbufProduced ==
+        // WifiCirbufConsumed means the send path holds no byte, so
+        // Sent - Confirmed is final for the epoch.  A client must read an
+        // absent or unparseable field as NOT JUDGEABLE (older firmware), never
+        // as drained.
+        scpi_printf(context, "WifiTcpInFlight=%u\r\n", (unsigned)ws.inFlight);
+        scpi_printf(context, "WifiTcpSendErrors=%u\r\n", (unsigned)ws.sendErrors);
+        scpi_printf(context, "WifiTcpPartialSends=%u\r\n", (unsigned)ws.partialSends);
         // #367 diag: cumulative byte shortfall across all partial sends
-        scpi_printf(context, "WifiPartialBytesMissing=%u\r\n", (unsigned)partialMissing);
+        scpi_printf(context, "WifiPartialBytesMissing=%u\r\n", (unsigned)ws.partialMissing);
         // #956 diag: the opposite direction of the line above (completion
         // confirmed MORE than the popped slot claimed).  Non-zero = ring
         // mis-pairing, not stream damage.  With both directions counted,
@@ -5141,22 +5114,22 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         // outstanding send the same way.  An earlier revision stated the identity
         // unconditionally, which was false.  The full statement, and the bound
         // that holds with errors: wifiTcpOverBytesExtra in wifi_tcp_server.h.
-        scpi_printf(context, "WifiTcpOverBytesExtra=%u\r\n", (unsigned)overBytesExtra);
+        scpi_printf(context, "WifiTcpOverBytesExtra=%u\r\n", (unsigned)ws.overBytesExtra);
         // #956 diag: flush attempts refused by TcpServerFlush's authoritative
         // in-flight cap check — a count of ring overruns PREVENTED, each one an
         // attempt the pre-fix unlocked cap check would have let through.  The
         // bytes are retried, so this is not loss.  Non-zero under WiFi streaming
         // load is expected (producer contention at the cap); 0 on an idle or
         // control-only channel.
-        scpi_printf(context, "WifiTcpInflightOverflow=%u\r\n", (unsigned)inflightOverflow);
+        scpi_printf(context, "WifiTcpInflightOverflow=%u\r\n", (unsigned)ws.inflightOverflow);
         // #371 diag: WriteBuffer-side rejection counters (should match wifiDroppedBytes)
-        scpi_printf(context, "WifiWriteBufferRejectedCalls=%u\r\n", (unsigned)rejectedCalls);
-        scpi_printf(context, "WifiWriteBufferRejectedBytes=%u\r\n", (unsigned)rejectedBytes);
+        scpi_printf(context, "WifiWriteBufferRejectedCalls=%u\r\n", (unsigned)ws.rejectedCalls);
+        scpi_printf(context, "WifiWriteBufferRejectedBytes=%u\r\n", (unsigned)ws.rejectedBytes);
         // #371 diag: raw circular-buffer SPSC counters — invariant: produced >= consumed,
         // and (produced - consumed) <= buf_size.  If violated, NumBytesFree underflows.
-        scpi_printf(context, "WifiCirbufProduced=%u\r\n", (unsigned)cirbufProduced);
-        scpi_printf(context, "WifiCirbufConsumed=%u\r\n", (unsigned)cirbufConsumed);
-        scpi_printf(context, "WifiCirbufBufSize=%u\r\n", (unsigned)cirbufBufSize);
+        scpi_printf(context, "WifiCirbufProduced=%u\r\n", (unsigned)ws.cirbufProduced);
+        scpi_printf(context, "WifiCirbufConsumed=%u\r\n", (unsigned)ws.cirbufConsumed);
+        scpi_printf(context, "WifiCirbufBufSize=%u\r\n", (unsigned)ws.cirbufBufSize);
         // #475 step 3: how long the TCP listen socket has been continuously
         // open.  0 = currently closed.  Long values combined with the
         // silent-failure log lines from #477 give operators a way to spot
@@ -5170,15 +5143,15 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         // WifiSocketOpenFails (WINC TCP-table exhaustion) / climbing
         // WifiAcceptRefused (PATH-2 zombie) pinpoint the wedge that ADDR?/ping
         // cannot see.
-        scpi_printf(context, "WifiListenState=%u\r\n", (unsigned)listenState);
-        scpi_printf(context, "WifiSocketOpenFails=%u\r\n", (unsigned)socketOpenFails);
-        scpi_printf(context, "WifiListenFails=%u\r\n", (unsigned)listenFails);
-        scpi_printf(context, "WifiAcceptFails=%u\r\n", (unsigned)acceptFails);
-        scpi_printf(context, "WifiAcceptRefused=%u\r\n", (unsigned)acceptRefused);
-        scpi_printf(context, "WifiClientForceClosed=%u\r\n", (unsigned)clientForceClosed);
-        scpi_printf(context, "WifiListenReopens=%u\r\n", (unsigned)listenReopens);
-        scpi_printf(context, "WifiListenHardResets=%u\r\n", (unsigned)listenHardResets);
-        scpi_printf(context, "WifiIdleClosed=%u\r\n", (unsigned)idleClosed);  // #663/#676
+        scpi_printf(context, "WifiListenState=%u\r\n", (unsigned)ws.listenState);
+        scpi_printf(context, "WifiSocketOpenFails=%u\r\n", (unsigned)ws.socketOpenFails);
+        scpi_printf(context, "WifiListenFails=%u\r\n", (unsigned)ws.listenFails);
+        scpi_printf(context, "WifiAcceptFails=%u\r\n", (unsigned)ws.acceptFails);
+        scpi_printf(context, "WifiAcceptRefused=%u\r\n", (unsigned)ws.acceptRefused);
+        scpi_printf(context, "WifiClientForceClosed=%u\r\n", (unsigned)ws.clientForceClosed);
+        scpi_printf(context, "WifiListenReopens=%u\r\n", (unsigned)ws.listenReopens);
+        scpi_printf(context, "WifiListenHardResets=%u\r\n", (unsigned)ws.listenHardResets);
+        scpi_printf(context, "WifiIdleClosed=%u\r\n", (unsigned)ws.idleClosed);  // #663/#676
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
     }
     scpi_printf(context, "UsbBytesSent=%llu\r\n", (unsigned long long)UsbCdc_GetWireBytesSent());
