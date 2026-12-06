@@ -3005,16 +3005,24 @@ static const SdDefName_Checks sd_DefNameChecks = {   /* const: flash, not RAM */
  * Bounds: at most SD_CARD_MANAGER_MAX_BUCKET + 1 directories, stopping at the
  * first absent bucket (as sd_DefNameDataInBucket's walk does), and at most
  * SD_PARTSCAN_DIR_READ_MAX entries per directory. #689 keeps a directory near
- * SD_CARD_MANAGER_MAX_DIR_FILES; the read cap is far above that so a
- * directory filled from a PC is still read, and only one past it -- which
- * this scan cannot vouch for -- refuses. The timing on a card filled to the
- * bucket ceiling is in the #1367 PR body.
+ * SD_CARD_MANAGER_MAX_DIR_FILES, but this walk reads EVERYTHING a user left in
+ * the directory, so its bound is a CORRUPTION GUARD, not a capacity policy:
+ * it exists only to stop an unterminated walk on a corrupt filesystem. It is
+ * the value the removed scan used (SD_FOREIGN_SCAN_MAX_DIR_ENTRIES), and FAT
+ * itself caps a directory at 65,536 32-byte entries. Audit r5: a 2048 cap
+ * refused START in a healthy directory of 2,048 unrelated files, which logged
+ * before #1367. A directory that large is slow to read (about 0.14 ms per
+ * name on the bench card, so ~9 s at the bound, past START's 5 s wait); the
+ * removed scan read the same entries and more. The timing on a card filled to
+ * the bucket ceiling is in the #1367 PR body.
  *
  * Paths are built in gSDCardData.filePath's two halves, for the same reason
  * and in the same window as the #1366 walk (see SD_DEFNAME_SCRATCH_HALF): the
  * scan runs before that walk, and generateFilename writes the real path over
  * both afterwards. The stat buffer is automatic, as in CountDirEntries. */
-#define SD_PARTSCAN_DIR_READ_MAX       2048u
+#define SD_PARTSCAN_DIR_READ_MAX       65536u
+_Static_assert(SD_PARTSCAN_DIR_READ_MAX >= 65536u,
+               "#1367 r5: a corruption guard at FAT's directory limit, never a capacity cap");
 _Static_assert(SD_CARD_MANAGER_DEFAULT_NAME_MAX <= SDPARTSCAN_MASK_BITS,
                "#1367: the taken-mask has one bit per candidate");
 _Static_assert(SD_DEFNAME_SCRATCH_HALF

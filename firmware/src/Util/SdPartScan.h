@@ -309,9 +309,15 @@ static inline void SdPartScan_DirFeed(SdPartScan_Dir *d, const SdPartScan_Query 
                                                      &part);
     if (isDirectory) {
         /* Buckets, ".", "..": a DIRECTORY named like the candidate still
-         * takes it -- the stats this scan replaces match directories too --
-         * but a directory is never a session's part. */
-        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST) {
+         * takes it -- the stats this scan replaces match directories too.
+         * A directory at a rotation-part DATA path takes that part too: the
+         * session's rotation would find the path occupied and stop, which is
+         * exactly what renaming exists to avoid (audit r5). It is never a
+         * capture, so it feeds none of the ",1" bookkeeping below; and a
+         * directory named like a part MANIFEST blocks nothing this session
+         * writes, so it is not folded. */
+        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST
+                || kind == SDPARTSCAN_PART_DATA) {
             SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
         }
         return;

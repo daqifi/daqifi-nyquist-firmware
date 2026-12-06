@@ -206,19 +206,32 @@ mutant classify_base_data_as_none \
 '        kind = isMfst ? SDPARTSCAN_BASE_MANIFEST : SDPARTSCAN_BASE_DATA;' \
 '        kind = isMfst ? SDPARTSCAN_BASE_MANIFEST : SDPARTSCAN_NONE;'
 mutant feed_skips_directories \
-'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST) {
+'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST
+                || kind == SDPARTSCAN_PART_DATA) {
             SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
         }' \
 '        if (0) {
             SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
         }'
 mutant feed_directory_is_a_part \
-'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST) {
+'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST
+                || kind == SDPARTSCAN_PART_DATA) {
             SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
         }' \
 '        {
             SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
         }'
+# audit r5: a directory at a part DATA path takes that part
+mutant feed_directory_never_a_part_path \
+'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST
+                || kind == SDPARTSCAN_PART_DATA) {
+            SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
+        }
+        return;' \
+'        if (kind == SDPARTSCAN_BASE_DATA || kind == SDPARTSCAN_BASE_MANIFEST) {
+            SdPartScan_Fold(&d->masks, kind, cand, d->inBucket);
+        }
+        return;'
 mutant probe_ignores_mask \
 '    if (k < SDPARTSCAN_MASK_BITS && ((c->taken >> k) & 1u) != 0u) {' \
 '    if (0) {'

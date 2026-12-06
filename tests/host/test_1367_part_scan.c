@@ -431,19 +431,37 @@ TEST(guard_refuses_what_it_cannot_form) {
                                 &f, scratch, sizeof scratch), SDPARTGUARD_FAULT);
 }
 
-TEST(a_directory_named_like_the_candidate_takes_it_but_is_never_a_part) {
+TEST(a_directory_takes_a_candidate_or_a_part_data_path_but_is_never_a_capture) {
     SdPartScan_Dir d;
     const SdPartScan_Masks none = { 0u, 0u };
     SdPartScan_DirBegin(&d, none, false);
     SdPartScan_DirFeed(&d, &kGrant, "exp_002.csv", true);
     SdPartScan_DirFeed(&d, &kGrant, "exp_003.csv.mfst", true);
-    SdPartScan_DirFeed(&d, &kGrant, "exp-1.csv", true);
-    SdPartScan_DirFeed(&d, &kGrant, "exp-2.csv.mfst", true);
+    SdPartScan_DirFeed(&d, &kGrant, "exp-1.csv", true);          /* part DATA path */
+    SdPartScan_DirFeed(&d, &kGrant, "exp_004-2.csv.mfst", true); /* blocks nothing */
     SdPartScan_DirFeed(&d, &kGrant, ".", true);
     ASSERT_EQ(d.masks.base, (uint64_t)0xCu);
-    ASSERT_EQ(d.masks.part, (uint64_t)0u);
+    ASSERT_EQ(d.masks.part, (uint64_t)0x1u);
     ASSERT_EQ(d.nPending, 0u);
-    ASSERT_TRUE(!d.sawBasePart);
+    ASSERT_TRUE(!d.sawBasePart);       /* never a capture: no ",1" bookkeeping */
+}
+
+TEST(a_directory_at_a_rotation_path_advances_the_base_past_it) {
+    /* audit r5: file exp-1.csv and DIRECTORY exp_001-1.csv. exp_001.csv's
+     * first rotation would find its path occupied and stop, so the walk must
+     * pass it and take exp_002.csv. */
+    SdPartScan_Dir d;
+    const SdPartScan_Masks none = { 0u, 0u };
+    SdPartScan_DirBegin(&d, none, false);
+    SdPartScan_DirFeed(&d, &kNoGrant, "exp-1.csv", false);
+    SdPartScan_DirFeed(&d, &kNoGrant, "exp_001-1.csv", true);
+    ASSERT_EQ(d.masks.part, (uint64_t)0x3u);
+    char out[NAME_CAP];
+    probe_reset();
+    SdPartScan_ProbeCtx pc = { &kChecks, d.masks.part | d.masks.base, 0u };
+    ASSERT_EQ(SdDefName_WalkSequence("exp.csv", MAXCAND, SdPartScan_Probe, &pc,
+                                     out, sizeof out, NULL), SDDEFNAME_WALK_FREE);
+    ASSERT_TRUE(strcmp(out, "exp_002.csv") == 0);
 }
 
 /* ---- the scan + probe answer what SdDefName_CheckCandidate answers --------
@@ -687,7 +705,8 @@ int main(void) {
     RUN(classify_a_base_with_no_extension);
     RUN(classify_the_candidates_own_data_file);
     RUN(fold_splits_part_names_from_the_candidate_itself);
-    RUN(a_directory_named_like_the_candidate_takes_it_but_is_never_a_part);
+    RUN(a_directory_takes_a_candidate_or_a_part_data_path_but_is_never_a_capture);
+    RUN(a_directory_at_a_rotation_path_advances_the_base_past_it);
     RUN(probe_rotation_part_answer_is_kept);
     RUN(scan_masks_and_probe_agree_with_the_full_check_on_every_candidate);
     RUN(a_part_collision_advances_the_base_to_the_first_wholly_free_name);
