@@ -1789,6 +1789,9 @@ static void UsbCdc_StallCancel(UsbCdcData_t* client) {
     } else if (rc == DRV_USBHS_TX_CANCEL_ZLP_ONLY) {
         client->zlpCancelSkipped = true;   /* not looked at again this write */
     } else {
+        /* PROGRESSED (the host just ACKed a packet: not stalled), BUSY, or
+         * nothing in flight: the write is left alone; the next window looks
+         * again if it is still stuck. */
     }
 }
 
@@ -1818,10 +1821,20 @@ static void UsbCdc_StallCancelCheck(UsbCdcData_t* client) {
  * Order matters: the SD reply is marked abandoned BEFORE the queue is reset
  * under wMutex, and UsbCdc_WriteToBufferUnless checks that mark under the
  * same mutex, so an SD enqueue either lands before the reset or is refused.
+ * The whole decision runs under wMutex: UsbCdc_BeginWrite (which another task
+ * can run, via UsbCdc_FlushWriteBuffer) holds it from taking bytes off the
+ * queue until USB_DEVICE_CDC_Write has published the handle, so a write
+ * mid-submission is seen here as in flight, never as nothing. Lock order is
+ * wMutex then the driver mutex, the same as BeginWrite's submit; nothing on
+ * the cancel's completion path takes wMutex (UsbCdc_FinalizeWrite does not).
  * USB task only. */
 static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
     bool aborted = sd_card_manager_AbortUsbReply();
     bool dropped = false;
+    bool queued = false;
+    if (xSemaphoreTake(client->wMutex, portMAX_DELAY) != pdTRUE) {
+        return;
+    }
     if (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
         client->cancelDrop = true;
         dropped = (UsbCdc_TxCancel(false) == DRV_USBHS_TX_CANCEL_DONE);
@@ -1840,12 +1853,9 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
             dropped = true;
         }
     }
-    bool queued = false;
-    if (xSemaphoreTake(client->wMutex, portMAX_DELAY) == pdTRUE) {
-        queued = (CircularBuf_NumBytesAvailable(&client->wCirbuf) > 0);
-        CircularBuf_Reset(&client->wCirbuf);
-        xSemaphoreGive(client->wMutex);
-    }
+    queued = (CircularBuf_NumBytesAvailable(&client->wCirbuf) > 0);
+    CircularBuf_Reset(&client->wCirbuf);
+    xSemaphoreGive(client->wMutex);
     if (aborted || dropped || queued) {
         gUsbReopenAborts++;
     }
@@ -1865,23 +1875,29 @@ static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
     }
 }
 
+/* fw#1361: a fresh enumeration. Drop the old session's read (its terminated
+ * READ_COMPLETE no longer posts a length) and the backlog queued while no host
+ * was reading, which would otherwise be dumped into the next session that
+ * asserts DTR. Serviced at the top of each pass AND immediately before a read
+ * is submitted: a CONFIGURED that lands while a long command runs must be
+ * acted on before the new enumeration's first read, or the next pass would
+ * zero that read's received command. */
+static void UsbCdc_ServiceSessionReset(UsbCdcData_t* client) {
+    if (client->sessionReset) {
+        client->sessionReset = false;
+        client->readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+        client->readBufferLength = 0;
+        if (xSemaphoreTake(client->wMutex, portMAX_DELAY) == pdTRUE) {
+            CircularBuf_Reset(&client->wCirbuf);
+            xSemaphoreGive(client->wMutex);
+        }
+    }
+}
+
 void UsbCdc_ProcessState() {
 
     UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
-
-    if (gRunTimeUsbSttings.sessionReset) {
-        /* fw#1361: a fresh enumeration. Drop the old session's read (its
-         * terminated READ_COMPLETE no longer posts a length) and the backlog
-         * queued while no host was reading, which would otherwise be dumped
-         * into the next session that asserts DTR. */
-        gRunTimeUsbSttings.sessionReset = false;
-        gRunTimeUsbSttings.readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
-        gRunTimeUsbSttings.readBufferLength = 0;
-        if (xSemaphoreTake(gRunTimeUsbSttings.wMutex, portMAX_DELAY) == pdTRUE) {
-            CircularBuf_Reset(&gRunTimeUsbSttings.wCirbuf);
-            xSemaphoreGive(gRunTimeUsbSttings.wMutex);
-        }
-    }
+    UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
 
     switch (gRunTimeUsbSttings.state) {
         case USB_CDC_STATE_INIT:
@@ -1919,6 +1935,7 @@ void UsbCdc_ProcessState() {
                 }
 
                 // Schedule the next read
+                UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);   /* fw#1361 */
                 if (!UsbCdc_BeginRead(&gRunTimeUsbSttings)) {
                     break;
                 }

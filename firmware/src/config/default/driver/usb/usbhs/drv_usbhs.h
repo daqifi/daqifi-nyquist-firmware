@@ -3096,6 +3096,7 @@ void DRV_USBHS_HOST_ROOT_HUB_Initialize
 #define DRV_USBHS_TX_CANCEL_MUTEX       3U   /* driver mutex not taken */
 #define DRV_USBHS_TX_CANCEL_BUSY        4U   /* USB-DMA loading the FIFO; retry */
 #define DRV_USBHS_TX_CANCEL_ZLP_ONLY    5U   /* only the trailing ZLP owed; untouched */
+#define DRV_USBHS_TX_CANCEL_PROGRESSED  6U   /* host ACKed the armed packet meanwhile; untouched */
 uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint, bool terminatedByHost);
 /* Host CLEAR_FEATURE(ENDPOINT_HALT) requests on a TX endpoint that was not
  * stalled, and cancels whose flush may have dropped a packet already on the

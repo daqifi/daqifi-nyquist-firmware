@@ -2557,7 +2557,7 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStall
  *   controller finishes that transaction first). The host most likely has
  *   that packet and the CDC resend repeats it, so each is a probable
  *   duplicate. (A packet ACKed after the decision snapshot is not counted: the
- *   flush finds nothing armed and the accounting credits it as delivered.) The device cannot confirm it:
+ *   flush finds nothing armed and the cancel leaves the write alone.) The device cannot confirm it:
  *   the data toggle is not readable in device mode (DS60001232A Register 51-8,
  *   bit 24 is host-mode only). (UsbCancelFlushInTransit) */
 volatile uint32_t gDrvUsbhsTxHaltClearCount = 0U;
@@ -2583,8 +2583,8 @@ volatile uint32_t gDrvUsbhsTxCancelInTransitCount = 0U;
  *   ZLP and every data byte was ACKed: delivered = size, not size - mps.
  * - Later IRPs in the queue sent nothing.
  * csr is the caller's TXCSRL snapshot, so everything the caller decides is
- * decided from the same FIFO state -- except that the caller passes 0 when
- * the flush found the snapshot's armed packet already ACKed.
+ * decided from the same FIFO state -- except that an abort passes 0 when the
+ * flush found the snapshot's armed packet already ACKed.
  * Runs with the USB and USB-DMA interrupt sources masked (caller). */
 static void F_DRV_USBHS_DEVICE_TxAccount(DRV_USBHS_DEVICE_ENDPOINT_OBJ * endpointObject, uint8_t csr)
 {
@@ -4021,7 +4021,9 @@ static bool F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8
  *   between them (bench: the ZLP guard saw the last data packet un-ACKed, the
  *   accounting saw it ACKed, and the ZLP was lost in 6 of 39 cancels). The one
  *   exception is the flush's own read: if the armed packet was ACKed after
- *   the snapshot, it is accounted as delivered.
+ *   the snapshot, a host-terminated cancel returns PROGRESSED and leaves the
+ *   write untouched (it is moving; its ZLP, if owed, still goes out), and an
+ *   abort accounts it as delivered.
  * - BUSY while a USB-DMA channel is loading this endpoint's FIFO: the only
  *   state that could be dropped then is bytes loaded but not armed, which the
  *   documented flush cannot drop (it flushes a packet). Nothing is touched;
@@ -4095,35 +4097,54 @@ uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint, bool terminatedByHo
         else
         {
             uint8_t acct = csr;
+            rc = DRV_USBHS_TX_CANCEL_DONE;
             if((csr & 0x01U) != 0U)
             {
                 /* The packet armed at the snapshot is either flushed here or
                  * was ACKed since (masking the interrupt does not stop the
-                 * host). If the flush finds nothing armed, the host has it:
-                 * account it as delivered, or the resend would repeat it. The
-                 * swallow takes the interrupt of whichever happened, the
-                 * flush or that ACK. */
-                if(!F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(usbID, endpoint))
+                 * host). */
+                if(F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(usbID, endpoint))
                 {
-                    acct = 0U;
+                    ep->txSwallowTxIrq = true;
+                    swallow = true;
+                    /* In transit: FLUSH still set on the read-back means the
+                     * controller is finishing a transaction already on the
+                     * wire, and whether the host ACKs it cannot be read (the
+                     * data toggle is host-mode only). The accounting owes that
+                     * packet back, so the resend may repeat it: counted, not
+                     * prevented. An ACK landing between the helper's read and
+                     * its write (one register read and one write) is not
+                     * detectable and not counted. */
+                    if((PLIB_USBHS_TxEPStatusGet(usbID, endpoint) & 0x08U) != 0U)
+                    {
+                        gDrvUsbhsTxCancelInTransitCount++;
+                    }
                 }
-                ep->txSwallowTxIrq = true;
-                swallow = true;
-                /* In transit: FLUSH still set on the read-back means the
-                 * controller is finishing a transaction already on the wire,
-                 * and whether the host ACKs it cannot be read (the data toggle
-                 * is host-mode only). The accounting owes that packet back, so
-                 * the resend may repeat it: counted, not prevented. An ACK
-                 * landing between the helper's read and its write is the same
-                 * case and is not distinguishable. */
-                if((PLIB_USBHS_TxEPStatusGet(usbID, endpoint) & 0x08U) != 0U)
+                else if(terminatedByHost)
                 {
-                    gDrvUsbhsTxCancelInTransitCount++;
+                    /* Nothing armed any more: the host ACKed it since the
+                     * snapshot, so this write is moving, not stalled. Leave it
+                     * whole -- the pending ACK interrupt (taken when the
+                     * sources are unmasked) loads the next packet or arms the
+                     * trailing ZLP, exactly as if this call had not run. */
+                    rc = DRV_USBHS_TX_CANCEL_PROGRESSED;
+                }
+                else
+                {
+                    /* Abort with the packet ACKed since the snapshot: nothing
+                     * is owed back (the write is dropped either way), but that
+                     * ACK's interrupt is pending and must not reach the next
+                     * IRP. */
+                    acct = 0U;
+                    ep->txSwallowTxIrq = true;
+                    swallow = true;
                 }
             }
-            F_DRV_USBHS_DEVICE_TxAccount(ep, acct);
-            F_DRV_USBHS_DEVICE_IRPQueueFlush(ep, terminatedByHost ? USB_DEVICE_IRP_STATUS_TERMINATED_BY_HOST : USB_DEVICE_IRP_STATUS_ABORTED);
-            rc = DRV_USBHS_TX_CANCEL_DONE;
+            if(rc == DRV_USBHS_TX_CANCEL_DONE)
+            {
+                F_DRV_USBHS_DEVICE_TxAccount(ep, acct);
+                F_DRV_USBHS_DEVICE_IRPQueueFlush(ep, terminatedByHost ? USB_DEVICE_IRP_STATUS_TERMINATED_BY_HOST : USB_DEVICE_IRP_STATUS_ABORTED);
+            }
         }
     }
     if(ied) { M_DRV_USBHS_InterruptSourceEnable(hDriver->usbDrvCommonObj.interruptSourceUSBDma); }
