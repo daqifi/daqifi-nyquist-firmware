@@ -360,10 +360,11 @@ absent.
 ### Per-session integrity manifest (#924)
 
 Every SD **streaming** session writes one extra file, `<datafile>.mfst` -- the
-FULL stream filename plus the extension, so `exp.csv` gets `exp.csv.mfst` (#1124
-r17; it was `<base>.mfst` until that round made the name unambiguous) -- in the
-configured directory beside its stream files. It holds one line per stream
-file, appended as that file is closed:
+FULL stream filename plus the extension, so `exp.csv` gets `exp.csv.mfst` (the
+name was `<base>.mfst` until review round r17 of the #1124 pull request, before
+it merged; no released or main firmware ever wrote `<base>.mfst`) -- in the
+configured directory beside its stream files. It holds one line per stream file,
+appended as that file is closed:
 
 ```
 DAQiFi/experiment.csv,20480,0x1A2B3C4D
