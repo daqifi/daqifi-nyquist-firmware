@@ -3,7 +3,9 @@
 
 Usage: splice_c_funcs.py SOURCE OUT NAME [NAME ...]
 
-A NAME of the form typedef:T copies a `typedef struct { ... } T;` block.
+A NAME of the form typedef:T copies a `typedef struct { ... } T;` block. The
+struct may carry a tag (`typedef struct s_tag` + newline + `{`), as
+wifi_tcp_server.h's do (#1388).
 
 For each NAME, finds the single definition -- a line where NAME( begins a
 declarator that is not a prototype (the declaration does not end in ';') --
@@ -55,15 +57,15 @@ def find_definition(lines, name):
 
 
 def find_typedef(lines, name):
-    """A `typedef struct { ... } NAME;` block, column-0 delimited."""
+    """A `typedef struct [tag] { ... } NAME;` block, column-0 delimited."""
     ends = [i for i, l in enumerate(lines) if l.rstrip() == '} ' + name + ';']
     if len(ends) != 1:
         sys.exit(f'splice_c_funcs: typedef {name}: expected exactly 1, found {len(ends)}')
     start = ends[0]
-    while start >= 0 and not lines[start].startswith('typedef struct {'):
+    while start >= 0 and not re.match(r'typedef struct(\s+\w+)?\s*(\{\s*)?$', lines[start]):
         start -= 1
     if start < 0:
-        sys.exit(f'splice_c_funcs: typedef {name}: no opening "typedef struct {{"')
+        sys.exit(f'splice_c_funcs: typedef {name}: no opening "typedef struct [tag] {{"')
     return ''.join(lines[start:ends[0] + 1])
 
 
