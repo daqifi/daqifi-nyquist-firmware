@@ -2554,9 +2554,10 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStall
  *   endpoint, i.e. the host's pipe recovery (UsbHostHaltClears).
  * - gDrvUsbhsTxCancelInTransitCount: application cancels whose flush found the
  *   armed packet already on the wire (FLUSH still set on the read-back: the
- *   controller finishes that transaction first), or found it ACKed after the
- *   decision snapshot. The host most likely has that packet and the CDC resend
- *   repeats it, so each is a probable duplicate. The device cannot confirm it:
+ *   controller finishes that transaction first). The host most likely has
+ *   that packet and the CDC resend repeats it, so each is a probable
+ *   duplicate. (A packet ACKed after the decision snapshot is not counted: the
+ *   flush finds nothing armed and the accounting credits it as delivered.) The device cannot confirm it:
  *   the data toggle is not readable in device mode (DS60001232A Register 51-8,
  *   bit 24 is host-mode only). (UsbCancelFlushInTransit) */
 volatile uint32_t gDrvUsbhsTxHaltClearCount = 0U;
@@ -2582,7 +2583,8 @@ volatile uint32_t gDrvUsbhsTxCancelInTransitCount = 0U;
  *   ZLP and every data byte was ACKed: delivered = size, not size - mps.
  * - Later IRPs in the queue sent nothing.
  * csr is the caller's TXCSRL snapshot, so everything the caller decides is
- * decided from the same FIFO state.
+ * decided from the same FIFO state -- except that the caller passes 0 when
+ * the flush found the snapshot's armed packet already ACKed.
  * Runs with the USB and USB-DMA interrupt sources masked (caller). */
 static void F_DRV_USBHS_DEVICE_TxAccount(DRV_USBHS_DEVICE_ENDPOINT_OBJ * endpointObject, uint8_t csr)
 {
@@ -3990,17 +3992,22 @@ void F_DRV_USBHS_DEVICE_Tasks_ISR_USBDMA
  * The shared vendor template is deliberately NOT patched: its other callers
  * (Detach, IRPCancelAll, the USB-DMA ISR, a really-stalled halt-clear) have no
  * swallow, and that interrupt would be read as an ACK of the next IRP.
- * Nothing is written when the FIFO is already empty. Device mode only. */
-static void F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8_t endpoint)
+ * Nothing is written when the FIFO is already empty: the host ACKed the
+ * packet (only an ACK or a flush clears TXPKTRDY), and the return says so.
+ * Device mode only.
+ * Returns true if it flushed, false if it found nothing armed. */
+static bool F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8_t endpoint)
 {
     volatile usbhs_registers_t * regs = (usbhs_registers_t *)usbID;
     uint8_t csr = regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w;
-    if((csr & 0x03U) != 0U)
+    if((csr & 0x03U) == 0U)
     {
-        csr = (uint8_t)((csr | 0x08U | 0xA6U) & (uint8_t)~0x01U);
-        regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
-        regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
+        return false;
     }
+    csr = (uint8_t)((csr | 0x08U | 0xA6U) & (uint8_t)~0x01U);
+    regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
+    regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
+    return true;
 }
 
 /* fw#1361 (vendored patch): terminate a TX endpoint's IRPs on the
@@ -4012,7 +4019,9 @@ static void F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8
  * it decides and flushes.
  * - One TXCSRL read decides everything below. Separate reads let an ACK land
  *   between them (bench: the ZLP guard saw the last data packet un-ACKed, the
- *   accounting saw it ACKed, and the ZLP was lost in 6 of 39 cancels).
+ *   accounting saw it ACKed, and the ZLP was lost in 6 of 39 cancels). The one
+ *   exception is the flush's own read: if the armed packet was ACKed after
+ *   the snapshot, it is accounted as delivered.
  * - BUSY while a USB-DMA channel is loading this endpoint's FIFO: the only
  *   state that could be dropped then is bytes loaded but not armed, which the
  *   documented flush cannot drop (it flushes a packet). Nothing is touched;
@@ -4085,24 +4094,34 @@ uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint, bool terminatedByHo
         }
         else
         {
-            F_DRV_USBHS_DEVICE_TxAccount(ep, csr);
+            uint8_t acct = csr;
             if((csr & 0x01U) != 0U)
             {
-                uint8_t pre = PLIB_USBHS_TxEPStatusGet(usbID, endpoint);
-                F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(usbID, endpoint);
+                /* The packet armed at the snapshot is either flushed here or
+                 * was ACKed since (masking the interrupt does not stop the
+                 * host). If the flush finds nothing armed, the host has it:
+                 * account it as delivered, or the resend would repeat it. The
+                 * swallow takes the interrupt of whichever happened, the
+                 * flush or that ACK. */
+                if(!F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(usbID, endpoint))
+                {
+                    acct = 0U;
+                }
                 ep->txSwallowTxIrq = true;
                 swallow = true;
-                /* In transit: the flush is deferred behind a transaction on
-                 * the wire (FLUSH still set), or the packet was ACKed after
-                 * the snapshot (nothing armed any more: the flush wrote
-                 * nothing, and the swallow takes that ACK's interrupt).
-                 * Either way the accounting owes back a packet the host most
-                 * likely has. */
-                if(((PLIB_USBHS_TxEPStatusGet(usbID, endpoint) & 0x08U) != 0U) || ((pre & 0x03U) == 0U))
+                /* In transit: FLUSH still set on the read-back means the
+                 * controller is finishing a transaction already on the wire,
+                 * and whether the host ACKs it cannot be read (the data toggle
+                 * is host-mode only). The accounting owes that packet back, so
+                 * the resend may repeat it: counted, not prevented. An ACK
+                 * landing between the helper's read and its write is the same
+                 * case and is not distinguishable. */
+                if((PLIB_USBHS_TxEPStatusGet(usbID, endpoint) & 0x08U) != 0U)
                 {
                     gDrvUsbhsTxCancelInTransitCount++;
                 }
             }
+            F_DRV_USBHS_DEVICE_TxAccount(ep, acct);
             F_DRV_USBHS_DEVICE_IRPQueueFlush(ep, terminatedByHost ? USB_DEVICE_IRP_STATUS_TERMINATED_BY_HOST : USB_DEVICE_IRP_STATUS_ABORTED);
             rc = DRV_USBHS_TX_CANCEL_DONE;
         }

@@ -199,11 +199,16 @@ static size_t sd_reply_write_usb(const char* data, size_t len)
      * Measured on the bench: after a 10 s SD-logging session, SD:GET went
      * from 245,464 B (3.7 s) to 0 B, logging
      *     [SD reply] USB timeout: sent 0/16384 bytes after 10000 retries
-     * Clamp below the floor; the caller's loop already handles short writes. */
+     * Clamp below the floor; the caller's loop already handles short writes.
+     *
+     * fw#1361: queued only if the reply has not been abandoned by a new USB
+     * opener, checked under the queue's mutex -- the reopen recovery resets
+     * the queue under that mutex after marking the abandonment, so a chunk
+     * that passed the caller's check cannot land in the new session's queue. */
     if (len > 1024u) {
         len = 1024u;
     }
-    return UsbCdc_WriteToBuffer(NULL, data, len);
+    return UsbCdc_WriteToBufferUnless(data, len, sd_card_manager_UsbReplyAbandoned);
 }
 
 static size_t sd_reply_write_tcp(const char* data, size_t len)

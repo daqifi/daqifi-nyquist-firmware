@@ -372,9 +372,11 @@ static volatile bool gTransferAbortRequested = false;
  * is set (sd_card_manager_UsbReplyAbandoned), so a tagged GET ends as
  * "transport gone" -- no zero padding, no end line -- instead of padding the
  * block for a host that is gone. Set together with gTransferAbortRequested,
- * which stops the untagged and LIST loops. Cleared only where the SD task
- * picks up the next READ/CRC or LIST request, so it outlives every exit path
- * of the abandoned one and never reaches the next. */
+ * which stops the untagged and LIST loops. Cleared only by a successful
+ * sd_card_manager_TryClaim, which every GET/LIST arming takes and which
+ * succeeds only when no SD operation is running: so it outlives every exit
+ * path of the abandoned request -- including one abandoned after arming but
+ * before the SD task picked it up -- and never reaches the next. */
 static volatile bool gUsbReplyAbandoned = false;
 
 /* #757: true from the instant the old file is closed for a size rotation until
@@ -6278,7 +6280,6 @@ void sd_card_manager_ProcessState() {
                 }
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ ||
                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
-                gUsbReplyAbandoned = false;   /* fw#1361: a new request */
                 // READ/CRC: construct filename directly from settings (no splitting).
                 // #724: open the transient operand (opFile), not the logging target.
                 snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
@@ -6478,7 +6479,6 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
                 }
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY) {
-                gUsbReplyAbandoned = false;   /* fw#1361: a new request */
                 // LIST mode doesn't need to open a file, just list the directory
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_LIST_DIR;
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_DELETE_FILE) {
@@ -8432,6 +8432,7 @@ bool sd_card_manager_TryClaim(void) {
     got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked();
     if (got) {
         gSdScpiClaim = true;
+        gUsbReplyAbandoned = false;   /* fw#1361: nothing is running; a new request */
     }
     taskEXIT_CRITICAL();
     return got;

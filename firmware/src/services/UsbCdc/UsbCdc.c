@@ -1322,6 +1322,20 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     return bytesAdded;
 }
 
+size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void)) {
+    UsbCdcData_t* client = &gRunTimeUsbSttings;
+    if ((len == 0) || (refuse == NULL)) return 0;
+    if (xSemaphoreTake(client->wMutex, 0) != pdTRUE) {
+        return 0;
+    }
+    size_t bytesAdded = 0;
+    if (!refuse() && (CircularBuf_NumBytesFree(&client->wCirbuf) >= len)) {
+        bytesAdded = CircularBuf_AddBytes(&client->wCirbuf, (uint8_t*) data, len);
+    }
+    xSemaphoreGive(client->wMutex);
+    return bytesAdded;
+}
+
 /*
 size_t UsbCdc_WriteDefault(const char* data, size_t len)
 {
@@ -1797,7 +1811,13 @@ static void UsbCdc_StallCancelCheck(UsbCdcData_t* client) {
  * running for the previous opener, drop that session's in-flight write and
  * the bytes queued behind it, so the new opener starts clean instead of
  * receiving the rest of a file it did not ask for (bench: ~1.9 MB on both
- * images). Nothing is dropped when nothing of the old session is pending.
+ * images). Everything pending at the edge is the previous session's: the
+ * caller runs this before any command of the new session is dispatched
+ * (UsbCdc_ServiceReopenEdge). The queue is emptied on every edge, including
+ * when nothing is in flight -- a reply can sit queued, not yet submitted.
+ * Order matters: the SD reply is marked abandoned BEFORE the queue is reset
+ * under wMutex, and UsbCdc_WriteToBufferUnless checks that mark under the
+ * same mutex, so an SD enqueue either lands before the reset or is refused.
  * USB task only. */
 static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
     bool aborted = sd_card_manager_AbortUsbReply();
@@ -1820,21 +1840,34 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
             dropped = true;
         }
     }
-    if (aborted || dropped) {
-        if (xSemaphoreTake(client->wMutex, portMAX_DELAY) == pdTRUE) {
-            CircularBuf_Reset(&client->wCirbuf);
-            xSemaphoreGive(client->wMutex);
-        }
+    bool queued = false;
+    if (xSemaphoreTake(client->wMutex, portMAX_DELAY) == pdTRUE) {
+        queued = (CircularBuf_NumBytesAvailable(&client->wCirbuf) > 0);
+        CircularBuf_Reset(&client->wCirbuf);
+        xSemaphoreGive(client->wMutex);
+    }
+    if (aborted || dropped || queued) {
         gUsbReopenAborts++;
+    }
+}
+
+/* fw#1361 item 4: act on a latched DTR 0 -> 1 edge. Called at the top of each
+ * pass AND immediately before a received command is dispatched: the host's
+ * open sets DTR (a control request it waits on) before it writes, so an edge
+ * belonging to the new opener is latched by the time its first command has
+ * been read. Checking only at the top of the pass let a command read in the
+ * same pass run first, and the next pass then cancelled that command's own
+ * reply as the previous session's. */
+static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
+    if (client->dtrOpenEdge) {
+        client->dtrOpenEdge = false;
+        UsbCdc_ReopenRecover(client);
     }
 }
 
 void UsbCdc_ProcessState() {
 
-    if (gRunTimeUsbSttings.dtrOpenEdge) {
-        gRunTimeUsbSttings.dtrOpenEdge = false;
-        UsbCdc_ReopenRecover(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
-    }
+    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
 
     if (gRunTimeUsbSttings.sessionReset) {
         /* fw#1361: a fresh enumeration. Drop the old session's read (its
@@ -1880,6 +1913,7 @@ void UsbCdc_ProcessState() {
                 // SD-buffer restore on the TCP task holds the command gate; the
                 // bytes stay in readBuffer and the host is NAKed until it lowers.
                 if (ScpiCmdGate_TryEnter(SCPI_CMD_GATE_USB)) {
+                    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 */
                     UsbCdc_FinalizeRead(&gRunTimeUsbSttings);
                     ScpiCmdGate_Exit(SCPI_CMD_GATE_USB);
                 }

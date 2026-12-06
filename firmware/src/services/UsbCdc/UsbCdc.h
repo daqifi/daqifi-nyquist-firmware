@@ -229,6 +229,13 @@ extern "C" {
      */
     size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len);
 
+    /** fw#1361: UsbCdc_WriteToBuffer for the default client, except that
+     *  nothing is queued (returns 0) if refuse() is true when checked under the
+     *  write mutex. The reopen recovery marks an SD reply abandoned before it
+     *  resets the queue under that mutex, so a reply chunk can never be queued
+     *  after the reset. Same all-or-nothing, non-blocking contract. */
+    size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void));
+
     /**
      * Writes to the default (only) client
      * @param data The data to write
