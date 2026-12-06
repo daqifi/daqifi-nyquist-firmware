@@ -27,6 +27,8 @@ typedef struct {
     const char *exists[MAXP];
     unsigned n;
     const char *faultPath;     /* stat of this path faults (NULL = none) */
+    const char *dirs[MAXP];    /* these paths are DIRECTORIES */
+    unsigned nd;
     const char *asked[MAXP];   /* every path stat was asked, in order */
     char askedBuf[MAXP][128];
     unsigned nAsked;
@@ -50,7 +52,22 @@ static SdDefName_Stat fs_stat(const char *path, void *ctx) {
     for (unsigned i = 0; i < f->n; i++) {
         if (eq_fold(f->exists[i], path)) { return SDDEFNAME_STAT_PRESENT; }
     }
+    for (unsigned i = 0; i < f->nd; i++) {    /* a directory occupies its path */
+        if (eq_fold(f->dirs[i], path)) { return SDDEFNAME_STAT_PRESENT; }
+    }
     return SDDEFNAME_STAT_ABSENT;
+}
+
+/* The guard's stat, as sd_PartGuardEntry answers it: the entry's TYPE. */
+static SdPartGuard_Entry fs_entry(const char *path, void *ctx) {
+    Fs *f = ctx;
+    const SdDefName_Stat s = fs_stat(path, ctx);
+    if (s == SDDEFNAME_STAT_FAULT) { return SDPARTGUARD_ENTRY_FAULT; }
+    if (s == SDDEFNAME_STAT_ABSENT) { return SDPARTGUARD_ENTRY_ABSENT; }
+    for (unsigned i = 0; i < f->nd; i++) {
+        if (eq_fold(f->dirs[i], path)) { return SDPARTGUARD_ENTRY_DIR; }
+    }
+    return SDPARTGUARD_ENTRY_FILE;
 }
 
 static bool was_asked(const Fs *f, const char *path) {
@@ -62,7 +79,7 @@ static bool was_asked(const Fs *f, const char *path) {
 
 static SdPartGuard guard_named(Fs *f, const char *target, const char *file) {
     char scratch[128];
-    return SdPartGuard_Check(target, "DAQiFi", 6u, file, fs_stat, f,
+    return SdPartGuard_Check(target, "DAQiFi", 6u, file, fs_entry, f,
                              scratch, sizeof scratch);
 }
 
@@ -420,12 +437,12 @@ TEST(row_stat_fault_is_unreadable_never_allow) {
 TEST(guard_refuses_what_it_cannot_form) {
     char tiny[8];
     Fs f = { .n = 0 };
-    ASSERT_EQ(SdPartGuard_Check("DAQiFi/exp-3.csv", "DAQiFi", 6u, "exp.csv", fs_stat,
+    ASSERT_EQ(SdPartGuard_Check("DAQiFi/exp-3.csv", "DAQiFi", 6u, "exp.csv", fs_entry,
                                 &f, tiny, sizeof tiny), SDPARTGUARD_FAULT);
     char scratch[128];
-    ASSERT_EQ(SdPartGuard_Check("exp-3.csv", "DAQiFi", 6u, "exp.csv", fs_stat, &f,
+    ASSERT_EQ(SdPartGuard_Check("exp-3.csv", "DAQiFi", 6u, "exp.csv", fs_entry, &f,
                                 scratch, sizeof scratch), SDPARTGUARD_FAULT);
-    ASSERT_EQ(SdPartGuard_Check(NULL, "DAQiFi", 6u, "exp.csv", fs_stat, &f,
+    ASSERT_EQ(SdPartGuard_Check(NULL, "DAQiFi", 6u, "exp.csv", fs_entry, &f,
                                 scratch, sizeof scratch), SDPARTGUARD_FAULT);
     ASSERT_EQ(SdPartGuard_Check("DAQiFi/exp-3.csv", "DAQiFi", 6u, "exp.csv", NULL,
                                 &f, scratch, sizeof scratch), SDPARTGUARD_FAULT);
@@ -472,8 +489,8 @@ TEST(a_directory_at_a_rotation_path_advances_the_base_past_it) {
  * the probe over the BASE mask alone must give exactly CheckCandidate's
  * answer. (The PART mask is what #1367 adds on top: names CheckCandidate never
  * asked about.) The card's buckets are contiguous, as #689 creates them; with
- * a gap the scan reads past it and CheckCandidate stops, so the scan can only
- * be stricter there, never laxer. */
+ * a gap the START pass reads past it (SdPartScan_ReadPastAbsent) and
+ * CheckCandidate stops, so the pass can only be stricter there, never laxer. */
 #define EQ_DIRS 4u
 #define EQ_MAX 24u
 typedef struct {
@@ -698,6 +715,39 @@ TEST(mode_a_grant_never_walks_and_a_user_name_may_advance) {
     ASSERT_EQ(SdName_ModeFor(false, false, true, false, false, false), SDNAME_MODE_NONE);
 }
 
+TEST(a_directory_at_a_manifest_path_is_not_a_manifest) {
+    /* audit r6: an empty DIRECTORY named exp-1.csv.mfst beside a ",1"
+     * re-run's own part 1. The START pass ignores it (SdPartScan_DirFeed),
+     * so the guard must too, or the re-run is refused at its first rotation. */
+    Fs f = { .dirs = { "DAQiFi/exp-1.csv.mfst" }, .nd = 1 };
+    ASSERT_EQ(guard(&f, "DAQiFi/exp-1.csv"), SDPARTGUARD_ALLOW);
+    ASSERT_TRUE(was_asked(&f, "DAQiFi/exp-1.csv.mfst"));
+    /* a bucket target: (i), (iii) and (ii) each meet a directory */
+    Fs b = { .dirs = { "DAQiFi/P001/exp-1.csv.mfst", "DAQiFi/exp-1.csv.mfst",
+                       "DAQiFi/P001/exp.csv.mfst" }, .nd = 3 };
+    ASSERT_EQ(guard(&b, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_ALLOW);
+    ASSERT_EQ(b.nAsked, 3u);
+    /* the same three paths as FILES are each a manifest */
+    Fs c1 = { .exists = { "DAQiFi/P001/exp-1.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard(&c1, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_FOREIGN);
+    Fs c2 = { .exists = { "DAQiFi/exp-1.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard(&c2, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_FOREIGN);
+    Fs c3 = { .exists = { "DAQiFi/P001/exp.csv.mfst" }, .n = 1 };
+    ASSERT_EQ(guard(&c3, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_FOREIGN);
+    /* and a fault at any of them is still a fault */
+    Fs k = { .faultPath = "DAQiFi/exp-1.csv.mfst" };
+    ASSERT_EQ(guard(&k, "DAQiFi/P001/exp-1.csv"), SDPARTGUARD_FAULT);
+}
+
+TEST(the_start_pass_reads_past_a_bucket_gap_but_not_past_a_missing_configured_dir) {
+    /* audit r6: stopping at a deleted P001 missed exp_001-2.csv in P002 and
+     * chose exp_001.csv, whose second rotation was then refused. */
+    ASSERT_FALSE(SdPartScan_ReadPastAbsent(0u));
+    for (unsigned b = 1u; b <= 64u; b++) {
+        ASSERT_TRUE(SdPartScan_ReadPastAbsent(b));
+    }
+}
+
 int main(void) {
     printf("=== #1367 part-name scan and ',1' foreign-part test ===\n");
     RUN(classify_part_names_of_the_base_and_its_successors);
@@ -707,6 +757,8 @@ int main(void) {
     RUN(fold_splits_part_names_from_the_candidate_itself);
     RUN(a_directory_takes_a_candidate_or_a_part_data_path_but_is_never_a_capture);
     RUN(a_directory_at_a_rotation_path_advances_the_base_past_it);
+    RUN(a_directory_at_a_manifest_path_is_not_a_manifest);
+    RUN(the_start_pass_reads_past_a_bucket_gap_but_not_past_a_missing_configured_dir);
     RUN(probe_rotation_part_answer_is_kept);
     RUN(scan_masks_and_probe_agree_with_the_full_check_on_every_candidate);
     RUN(a_part_collision_advances_the_base_to_the_first_wholly_free_name);

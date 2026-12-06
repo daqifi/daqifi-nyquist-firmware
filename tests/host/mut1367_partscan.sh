@@ -47,50 +47,48 @@ PY
 }
 
 # --- SdPartGuard_Check: each refusal term on its own ---------------------------
-mutant guard_i_present_ignored \
-'    SdDefName_Stat s = stat(scratch, ctx);
-    if (s == SDDEFNAME_STAT_PRESENT) {
-        return SDPARTGUARD_FOREIGN;
-    }' \
-'    SdDefName_Stat s = stat(scratch, ctx);
-    if (0) {
-        return SDPARTGUARD_FOREIGN;
-    }'
+mutant guard_i_dropped \
+'    SdPartGuard g = SdPartGuard_Ask(scratch, stat, ctx);         /* (i) */' \
+'    SdPartGuard g = SDPARTGUARD_ALLOW;         /* (i) */'
 mutant guard_i_fault_ignored \
-'    if (s != SDDEFNAME_STAT_ABSENT) {
-        return SDPARTGUARD_FAULT;
+'    if (g != SDPARTGUARD_ALLOW) {
+        return g;
     }
     /* (ii) only outside' \
-'    if (0) {
-        return SDPARTGUARD_FAULT;
+'    if (g == SDPARTGUARD_FOREIGN) {
+        return g;
     }
     /* (ii) only outside'
+# audit r6: every path the guard asks goes through SdPartGuard_Ask
+mutant ask_file_allows \
+'        case SDPARTGUARD_ENTRY_FILE:
+            return SDPARTGUARD_FOREIGN;' \
+'        case SDPARTGUARD_ENTRY_FILE:
+            return SDPARTGUARD_ALLOW;'
+mutant ask_dir_is_a_manifest \
+'        case SDPARTGUARD_ENTRY_ABSENT:
+        case SDPARTGUARD_ENTRY_DIR:
+            return SDPARTGUARD_ALLOW;' \
+'        case SDPARTGUARD_ENTRY_DIR:
+            return SDPARTGUARD_FOREIGN;
+        case SDPARTGUARD_ENTRY_ABSENT:
+            return SDPARTGUARD_ALLOW;'
+mutant ask_fault_allows \
+'        case SDPARTGUARD_ENTRY_FAULT:
+        default:
+            return SDPARTGUARD_FAULT;' \
+'        case SDPARTGUARD_ENTRY_FAULT:
+        default:
+            return SDPARTGUARD_ALLOW;'
 mutant guard_ii_asked_in_configured_dir \
 '    if (tDirLen == dirLen && SdPartScan_EqFold(target, configuredDir, dirLen)) {' \
 '    if (0) {'
 mutant guard_configured_dir_case_sensitive \
 '    if (tDirLen == dirLen && SdPartScan_EqFold(target, configuredDir, dirLen)) {' \
 '    if (tDirLen == dirLen && memcmp(target, configuredDir, dirLen) == 0) {'
-mutant guard_ii_present_ignored \
-'    s = stat(scratch, ctx);
-    if (s == SDDEFNAME_STAT_PRESENT) {
-        return SDPARTGUARD_FOREIGN;
-    }' \
-'    s = stat(scratch, ctx);
-    if (0) {
-        return SDPARTGUARD_FOREIGN;
-    }'
-mutant guard_ii_fault_ignored \
-'    if (s != SDDEFNAME_STAT_ABSENT) {
-        return SDPARTGUARD_FAULT;
-    }
-    return SDPARTGUARD_ALLOW;
-}' \
-'    if (0) {
-        return SDPARTGUARD_FAULT;
-    }
-    return SDPARTGUARD_ALLOW;
-}'
+mutant guard_ii_dropped \
+'    return SdPartGuard_Ask(scratch, stat, ctx);                  /* (ii) */' \
+'    return SDPARTGUARD_ALLOW;                  /* (ii) */'
 mutant guard_unformable_path_allows \
 '    if (slash == NULL) {
         return SDPARTGUARD_FAULT;      /* generateFilename always joins a dir */' \
@@ -258,19 +256,23 @@ mutant feed_home_never_matches \
 mutant home_from_carries_nothing \
 '        h->idx[h->n++] = d->pending[i];' \
 '        (void)0;'
-mutant guard_iii_present_ignored \
-'                     (int)dirLen, configuredDir, leaf);
-        if (w < 0 || (size_t)w >= scratchLen) {
-            return SDPARTGUARD_FAULT;
-        }
-        s = stat(scratch, ctx);
-        if (s == SDDEFNAME_STAT_PRESENT) {' \
-'                     (int)dirLen, configuredDir, leaf);
-        if (w < 0 || (size_t)w >= scratchLen) {
-            return SDPARTGUARD_FAULT;
-        }
-        s = stat(scratch, ctx);
-        if (0) {'
+mutant guard_iii_dropped \
+'        g = SdPartGuard_Ask(scratch, stat, ctx);                 /* (iii) */' \
+'        g = SDPARTGUARD_ALLOW;                 /* (iii) */'
+mutant guard_iii_fault_ignored \
+'        if (g != SDPARTGUARD_ALLOW) {
+            return g;
+        }' \
+'        if (g == SDPARTGUARD_FOREIGN) {
+            return g;
+        }'
+# audit r6: the START pass reads past a bucket gap, never past a missing configured dir
+mutant pass_stops_at_a_gap \
+'    return bucket != 0u;' \
+'    return false;'
+mutant pass_reads_past_a_missing_configured_dir \
+'    return bucket != 0u;' \
+'    return true;'
 mutant guard_iii_own_name_not_skipped \
 '    if (!(leafLen == strlen(file) && SdPartScan_EqFold(leaf, file, leafLen))) {' \
 '    if (1) {'

@@ -438,6 +438,15 @@ static inline SdDefName_Cand SdPartScan_Probe(const char *candidate, void *ctx) 
                           c->checks->rotationPart(candidate, c->checks->ctx));
 }
 
+/* The START pass's rule for a directory that is not there. The configured
+ * directory (bucket 0) absent means no bucket can exist under it: stop. An
+ * absent BUCKET is a gap -- one deleted on a PC -- and the pass reads on,
+ * because this session filling the gap makes the buckets past it reachable
+ * by the open-time existing-target search (#1367 audit r6). */
+static inline bool SdPartScan_ReadPastAbsent(unsigned bucket) {
+    return bucket != 0u;
+}
+
 /* ---- the ",1" foreign-part test at the truncating open ------------------ */
 
 typedef enum {
@@ -446,7 +455,36 @@ typedef enum {
     SDPARTGUARD_FAULT        /* a test could not answer: refuse as unreadable */
 } SdPartGuard;
 
-typedef SdDefName_Stat (*SdPartGuard_StatFn)(const char *path, void *ctx);
+/* What is at a manifest path. The guard needs the entry's TYPE, not only
+ * whether something is there: a directory wearing a manifest's name records
+ * nothing, and the START pass already ignores one (SdPartScan_DirFeed). A
+ * stat that answered "present" for it refused a ",1" re-run at its first
+ * rotation (#1367 audit r6). */
+typedef enum {
+    SDPARTGUARD_ENTRY_ABSENT = 0,  /* nothing there */
+    SDPARTGUARD_ENTRY_FILE,        /* a regular file: a manifest */
+    SDPARTGUARD_ENTRY_DIR,         /* a directory: not a manifest */
+    SDPARTGUARD_ENTRY_FAULT        /* the stat could not answer */
+} SdPartGuard_Entry;
+
+typedef SdPartGuard_Entry (*SdPartGuard_StatFn)(const char *path, void *ctx);
+
+/* Ask one manifest path. Only a FILE is a manifest. ALLOW means "keep
+ * asking"; a fault is never an absence. Every path the guard asks goes
+ * through here, so the three cannot disagree about a directory. */
+static inline SdPartGuard SdPartGuard_Ask(const char *path, SdPartGuard_StatFn stat,
+                                          void *ctx) {
+    switch (stat(path, ctx)) {
+        case SDPARTGUARD_ENTRY_FILE:
+            return SDPARTGUARD_FOREIGN;
+        case SDPARTGUARD_ENTRY_ABSENT:
+        case SDPARTGUARD_ENTRY_DIR:
+            return SDPARTGUARD_ALLOW;
+        case SDPARTGUARD_ENTRY_FAULT:
+        default:
+            return SDPARTGUARD_FAULT;
+    }
+}
 
 /* Is the existing target `target` ("<dir>/<leaf>", as generateFilename builds
  * it) safe to truncate under a ",1" grant? Asked for every existing target
@@ -470,12 +508,9 @@ static inline SdPartGuard SdPartGuard_Check(const char *target,
     if (w < 0 || (size_t)w >= scratchLen) {
         return SDPARTGUARD_FAULT;
     }
-    SdDefName_Stat s = stat(scratch, ctx);
-    if (s == SDDEFNAME_STAT_PRESENT) {
-        return SDPARTGUARD_FOREIGN;
-    }
-    if (s != SDDEFNAME_STAT_ABSENT) {
-        return SDPARTGUARD_FAULT;
+    SdPartGuard g = SdPartGuard_Ask(scratch, stat, ctx);         /* (i) */
+    if (g != SDPARTGUARD_ALLOW) {
+        return g;
     }
     /* (ii) only outside the configured directory: there, "<dir>/<file>.mfst"
      * is OUR OWN manifest. */
@@ -502,12 +537,9 @@ static inline SdPartGuard SdPartGuard_Check(const char *target,
         if (w < 0 || (size_t)w >= scratchLen) {
             return SDPARTGUARD_FAULT;
         }
-        s = stat(scratch, ctx);
-        if (s == SDDEFNAME_STAT_PRESENT) {
-            return SDPARTGUARD_FOREIGN;
-        }
-        if (s != SDDEFNAME_STAT_ABSENT) {
-            return SDPARTGUARD_FAULT;
+        g = SdPartGuard_Ask(scratch, stat, ctx);                 /* (iii) */
+        if (g != SDPARTGUARD_ALLOW) {
+            return g;
         }
     }
     /* (ii) a session configured in THIS bucket whose part N the target is:
@@ -536,14 +568,7 @@ static inline SdPartGuard SdPartGuard_Check(const char *target,
     if (w < 0 || (size_t)w >= scratchLen) {
         return SDPARTGUARD_FAULT;
     }
-    s = stat(scratch, ctx);
-    if (s == SDDEFNAME_STAT_PRESENT) {
-        return SDPARTGUARD_FOREIGN;
-    }
-    if (s != SDDEFNAME_STAT_ABSENT) {
-        return SDPARTGUARD_FAULT;
-    }
-    return SDPARTGUARD_ALLOW;
+    return SdPartGuard_Ask(scratch, stat, ctx);                  /* (ii) */
 }
 
 #endif /* UTIL_SD_PART_SCAN_H */

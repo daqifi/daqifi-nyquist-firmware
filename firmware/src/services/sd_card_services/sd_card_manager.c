@@ -2894,10 +2894,14 @@ _Static_assert(SD_DEFNAME_SCRATCH_HALF
 /* #1366: what one SYS_FS_FileStat says about one path, for the default-name
  * walk. Anything but "no such file / no such path" from a failed stat is a
  * fault, never an absence -- the same rule every existence check here uses. */
-static SdDefName_Stat sd_DefaultNameStat(const char *path) {
+/* One SYS_FS_FileStat mapped to absent / present / fault -- the only place
+ * that mapping lives. *isDir says whether a PRESENT entry is a directory. */
+static SdDefName_Stat sd_StatPath(const char *path, bool *isDir) {
     SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
+    *isDir = false;
     if (SYS_FS_FileStat(path, &st) == SYS_FS_RES_SUCCESS) {
+        *isDir = (st.fattrib & SYS_FS_ATTR_DIR) != 0;
         return SDDEFNAME_STAT_PRESENT;
     }
     const SYS_FS_ERROR e = SYS_FS_Error();
@@ -2906,6 +2910,11 @@ static SdDefName_Stat sd_DefaultNameStat(const char *path) {
     }
     LOG_E("[SD] #1366 stat '%.60s' failed e=%d", path, (int)e);
     return SDDEFNAME_STAT_FAULT;
+}
+
+static SdDefName_Stat sd_DefaultNameStat(const char *path) {
+    bool isDir;
+    return sd_StatPath(path, &isDir);
 }
 
 /* #1366: the four filesystem questions behind SdDefName_CheckCandidate
@@ -3002,8 +3011,7 @@ static const SdDefName_Checks sd_DefNameChecks = {   /* const: flash, not RAM */
  * No manifest body is read. Any readdir or stat fault is a FAULT and START is
  * refused as unreadable: a scan that could not finish is not a clean scan.
  *
- * Bounds: at most SD_CARD_MANAGER_MAX_BUCKET + 1 directories, stopping at the
- * first absent bucket (as sd_DefNameDataInBucket's walk does), and at most
+ * Bounds: at most SD_CARD_MANAGER_MAX_BUCKET + 1 directories, and at most
  * SD_PARTSCAN_DIR_READ_MAX entries per directory. #689 keeps a directory near
  * SD_CARD_MANAGER_MAX_DIR_FILES, but this walk reads EVERYTHING a user left in
  * the directory, so its bound is a CORRUPTION GUARD, not a capacity policy:
@@ -3029,10 +3037,28 @@ _Static_assert(SD_DEFNAME_SCRATCH_HALF
                >= SD_DEFNAME_BUCKET_PATH_MAX + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 11u,
                "#1367: half of filePath must hold a bucket path joined to a part name");
 
-/* #1367: the ",1" foreign-part test's and the scan's stat, as the #1366 walk asks it. */
+/* #1367: the START pass's stat of a part manifest's DATA path, as the #1366
+ * walk asks it. A directory there counts as present: it occupies the path. */
 static SdDefName_Stat sd_PartGuardStat(const char *path, void *ctx) {
     (void)ctx;
     return sd_DefaultNameStat(path);
+}
+
+/* #1367 r6: the open-time guard's stat of a MANIFEST path. It reports the
+ * entry's type, because a directory wearing a manifest's name is not a
+ * manifest (SdPartGuard_Ask decides that, where tests/host can pin it). */
+static SdPartGuard_Entry sd_PartGuardEntry(const char *path, void *ctx) {
+    (void)ctx;
+    bool isDir = false;
+    switch (sd_StatPath(path, &isDir)) {
+        case SDDEFNAME_STAT_PRESENT:
+            return isDir ? SDPARTGUARD_ENTRY_DIR : SDPARTGUARD_ENTRY_FILE;
+        case SDDEFNAME_STAT_ABSENT:
+            return SDPARTGUARD_ENTRY_ABSENT;
+        case SDDEFNAME_STAT_FAULT:
+        default:
+            return SDPARTGUARD_ENTRY_FAULT;
+    }
 }
 
 /* Read one directory's names into `d` (SdPartScan_DirBegin already run).
@@ -3092,7 +3118,14 @@ static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
     return readOk ? SDDEFNAME_STAT_PRESENT : SDDEFNAME_STAT_FAULT;
 }
 
-/* The configured directory, then buckets 1.. up to the first absent one.
+/* The configured directory, then EVERY bucket index 1..MAX_BUCKET, reading
+ * past an absent one. #689 creates buckets in ascending order, but a bucket
+ * deleted on a PC leaves a gap, and this session filling it (#689 picks the
+ * first bucket with room) makes the buckets past it reachable by the
+ * open-time existing-target search. Stopping at the gap chose a name whose
+ * part already sat past it, and that session's rotation was then refused
+ * (#1367 audit r6). The removed #1124 scan probed every index for the same
+ * reason; an absent index costs one failed directory open, once per session.
  * Returns FAULT, or PRESENT when every directory that exists was read. */
 static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *masks,
                                   bool *foreign) {
@@ -3117,7 +3150,10 @@ static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *m
             return s;
         }
         if (s == SDDEFNAME_STAT_ABSENT) {
-            break;              /* no later bucket */
+            if (!SdPartScan_ReadPastAbsent(b)) {
+                break;          /* no configured directory: no bucket under it */
+            }
+            continue;           /* a gap: later buckets may still exist */
         }
         *masks = d.masks;
         /* No stat runs under an open directory handle: the read closed it. */
@@ -3393,7 +3429,7 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
             if (!isNamedTarget) {
                 const SdPartGuard g = SdPartGuard_Check(
                         dataPath, gDir, gDirLen, gpSDCardSettings->file,
-                        sd_PartGuardStat, NULL, guardPath, sizeof(guardPath));
+                        sd_PartGuardEntry, NULL, guardPath, sizeof(guardPath));
                 if (g != SDPARTGUARD_ALLOW) {
                     gSDCardData.writeRefuseReason = (g == SDPARTGUARD_FOREIGN)
                             ? SD_REFUSE_FOREIGN_PART
