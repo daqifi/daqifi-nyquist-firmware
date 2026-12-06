@@ -292,10 +292,18 @@ def check(sd_src, iface_src, usb_src=None, wifi_src=None):
 
     # 6. Both command-entry points are gated, and DEFER rather than drop
     u = ws(strip(usb_src))
-    once(u, r"if\(ScpiCmdGate_TryEnter\(SCPI_CMD_GATE_USB\)\)\{"
-            r"UsbCdc_FinalizeRead\(&gRunTimeUsbSttings\);"
-            r"ScpiCmdGate_Exit\(SCPI_CMD_GATE_USB\);\}",
-         "USB: the only command entry is gated")
+    # The gated block may hold other statements (fw#1361 services the port
+    # reopen around FinalizeRead inside the gate). What is pinned: FinalizeRead
+    # sits inside the block (no nested braces, so no inner scope can hide it),
+    # the block ends by exiting the gate, and nothing leaves the block early.
+    g = once(u, r"if\(ScpiCmdGate_TryEnter\(SCPI_CMD_GATE_USB\)\)\{"
+                r"[^{}]*?UsbCdc_FinalizeRead\(&gRunTimeUsbSttings\);"
+                r"[^{}]*?ScpiCmdGate_Exit\(SCPI_CMD_GATE_USB\);\}",
+             "USB: the only command entry is gated")
+    gblk = u[g:u.index("ScpiCmdGate_Exit(SCPI_CMD_GATE_USB);}", g)]
+    if re.search(r"\b(return|break|goto|continue)\b", gblk):
+        raise AssertionError("USB: the gated block must not leave before "
+                             "exiting the gate")
     if len(re.findall(r"\bUsbCdc_FinalizeRead\(&", u)) != 1:
         raise AssertionError("USB: exactly one UsbCdc_FinalizeRead call")
     w = ws(strip(wifi_src))
@@ -424,6 +432,17 @@ def self_test():
     extra = {
         "USB entry ungated": (usb.replace(
             "if (ScpiCmdGate_TryEnter(SCPI_CMD_GATE_USB)) {", "if (1) {", 1), wifi),
+        "USB gate never exited": (usb.replace(
+            "                    ScpiCmdGate_Exit(SCPI_CMD_GATE_USB);\n", "", 1), wifi),
+        "USB FinalizeRead outside the gate": (usb.replace(
+            "                    UsbCdc_FinalizeRead(&gRunTimeUsbSttings);\n", "", 1)
+            .replace("                // Schedule the next read\n",
+                     "                UsbCdc_FinalizeRead(&gRunTimeUsbSttings);\n"
+                     "                // Schedule the next read\n", 1), wifi),
+        "USB gated block leaves early": (usb.replace(
+            "                    UsbCdc_FinalizeRead(&gRunTimeUsbSttings);\n",
+            "                    UsbCdc_FinalizeRead(&gRunTimeUsbSttings);\n"
+            "                    break;\n", 1), wifi),
         "TCP entry ungated": (usb, wifi.replace(
             " && ScpiCmdGate_TryEnter(SCPI_CMD_GATE_TCP)", "", 1)),
         "TCP flag cleared before entry": (usb, wifi.replace(
