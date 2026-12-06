@@ -754,6 +754,134 @@ bool wifi_tcp_server_TransmitBufferedData() {
     return true;
 }
 
+void wifi_tcp_server_SendCompleted(int16_t sentBytes) {
+    if (gpServerData == NULL) return;
+    wifi_tcp_server_clientContext_t* client = &gpServerData->client;
+
+    // #362 Step C: consume one ring slot per callback so partial-send
+    // accounting matches the actual send size, not the most-recently-
+    // queued one.
+    uint16_t sendSize = 0;
+    uint32_t errorCount, partialCount;
+    bool isPartial = false;
+    bool isError = false;
+
+    // #1388: the pop and the counter updates share ONE critical section.  A
+    // STATS? snapshot taken between the decrement and the Confirmed update
+    // read the send as neither in flight nor confirmed, which looks drained
+    // with bytes missing.  The re-arm below used to sit in that gap.
+    taskENTER_CRITICAL();
+    if (client->tcpInFlight > 0) {
+        client->tcpInFlight--;
+        sendSize = client->inflightSizes[client->inflightTail];
+        client->inflightTail =
+            (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;
+    }
+    if (sentBytes >= 0) {
+        client->wifiTcpBytesConfirmed += (uint16_t)sentBytes;
+        if (sendSize > 0 && (uint16_t)sentBytes < sendSize) {
+            client->wifiTcpPartialSends++;
+            // #367 diag: track cumulative shortfall to test the
+            // partial-send-loss hypothesis as the gap source.
+            client->wifiPartialBytesMissing +=
+                (uint32_t)(sendSize - (uint16_t)sentBytes);
+            isPartial = true;
+        } else if ((uint16_t)sentBytes > sendSize) {
+            // #956: the arithmetically-impossible direction.  A
+            // completion cannot confirm more bytes than its own send
+            // offered, so any accrual here means this completion was
+            // paired with the wrong ring slot (or, at sendSize == 0,
+            // with no slot at all — either the ring was reset out from
+            // under an outstanding send, or tcpInFlight was 0 so
+            // nothing was popped).
+            //
+            // Deliberately NOT guarded on sendSize > 0, unlike the
+            // partial arm above.  That guard is a no-op there anyway
+            // (an unsigned `sentBytes < 0` can never hold), while here
+            // it would discard exactly the not-in-flight case — and
+            // discarding it would break the identity this counter
+            // exists to restore:
+            //     BytesSent - BytesConfirmed
+            //         == PartialBytesMissing - OverBytesExtra
+            // which needs every confirmed byte to be matched against
+            // whatever sendSize was popped, zero included.
+            client->wifiTcpOverBytesExtra +=
+                (uint32_t)((uint16_t)sentBytes - sendSize);
+        }
+    } else {
+        // The popped sendSize is deliberately charged to NOTHING
+        // here, so it stays in wifiTcpBytesSent with nothing on the
+        // other side.  That is why the identity above holds only
+        // when wifiTcpSendErrors == 0.  See wifiTcpOverBytesExtra in
+        // wifi_tcp_server.h for the full statement and for why it
+        // is not charged to wifiPartialBytesMissing.
+        client->wifiTcpSendErrors++;
+        isError = true;
+    }
+    errorCount = client->wifiTcpSendErrors;
+    partialCount = client->wifiTcpPartialSends;
+    taskEXIT_CRITICAL();
+
+    // Re-arm AFTER popping sendSize from the ring tail — otherwise the new
+    // send writes to head, which can alias tail when the ring is full at cap.
+    wifi_tcp_server_TransmitBufferedData();
+
+    // Log outside critical section using snapshotted counts
+    if (isPartial && partialCount == 1) {
+        LOG_I("WiFi TCP partial send: %d/%u bytes (~23-26 KB/s band expected #500; shortfall not resent, loss status open #935)", (int)sentBytes, (unsigned)sendSize);
+    } else if (isError && errorCount == 1) {
+        LOG_E("WiFi TCP send error: %d", (int)sentBytes);
+    }
+}
+
+void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out) {
+    memset(out, 0, sizeof(*out));
+    if (gpServerData == NULL) return;
+
+    // #1388: under wMutex, so the snapshot cannot fall inside a write-buffer
+    // swap, whose staged bytes neither the ring nor tcpInFlight counts.  See
+    // the header for the full argument.
+    bool locked = (gpServerData->client.wMutex != NULL);
+    if (locked) {
+        xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
+        DrainPendingBufferReset();
+    }
+
+    // 64-bit counters are not atomic on the 32-bit PIC32MZ, and the WINC
+    // driver task updates the send counters without wMutex, so the copy is
+    // also one critical section.
+    taskENTER_CRITICAL();
+    out->bytesSent = gpServerData->client.wifiTcpBytesSent;
+    out->bytesConfirmed = gpServerData->client.wifiTcpBytesConfirmed;
+    out->inFlight = gpServerData->client.tcpInFlight;
+    out->sendErrors = gpServerData->client.wifiTcpSendErrors;
+    out->partialSends = gpServerData->client.wifiTcpPartialSends;
+    out->partialMissing = gpServerData->client.wifiPartialBytesMissing;
+    out->overBytesExtra = gpServerData->client.wifiTcpOverBytesExtra;      // #956
+    out->inflightOverflow = gpServerData->client.wifiTcpInflightOverflow;  // #956
+    out->rejectedCalls = gpServerData->client.wifiWriteBufferRejectedCalls;
+    out->rejectedBytes = gpServerData->client.wifiWriteBufferRejectedBytes;
+    out->cirbufProduced = gpServerData->client.wCirbuf.producedBytes;
+    out->cirbufConsumed = gpServerData->client.wCirbuf.consumedBytes;
+    out->cirbufBufSize = gpServerData->client.wCirbuf.buf_size;
+    // #560/#475 Opt 0 — 32-bit reads (atomic on PIC32MZ), snapshotted
+    // in the same critical section for a consistent view.
+    out->socketOpenFails = gpServerData->socketOpenFails;
+    out->listenFails = gpServerData->listenFails;
+    out->acceptFails = gpServerData->acceptFails;
+    out->acceptRefused = gpServerData->acceptRefused;
+    out->clientForceClosed = gpServerData->clientForceClosed;
+    out->listenReopens = gpServerData->listenReopens;
+    out->listenHardResets = gpServerData->listenHardResets;
+    out->idleClosed = gpServerData->client.idleClosed;  // #676
+    out->listenState = (gpServerData->serverSocket >= 0) ? 1u : 0u;  // 0=closed, 1=open (2=suspect reserved for Opt 2 watchdog)
+    taskEXIT_CRITICAL();
+
+    if (locked) {
+        xSemaphoreGive(gpServerData->client.wMutex);
+    }
+}
+
 bool wifi_tcp_server_ResizeWriteBuffer(uint32_t newSize) {
     if (gpServerData == NULL) return false;
     if (newSize < WIFI_WBUFFER_SIZE) newSize = WIFI_WBUFFER_SIZE;

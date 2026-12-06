@@ -1027,6 +1027,41 @@ $(WINCSWAP1279_BIN): test_1279_winc_swap.c test_framework.h $(WINC_SPI_SRC) $(WI
 	    -I../../firmware/src/config/default/driver/winc/include/dev \
 	    -DWINC_SPI_SRC='"$(WINC_SPI_SRC)"' -o $@ test_1279_winc_swap.c $(FW_UTIL)/CoherentPool.c
 
+# #1388: the WiFi send path's "drained" reading. The REAL send-path functions of
+# wifi_tcp_server.c and the REAL client/server/stats structs of
+# wifi_tcp_server.h, spliced verbatim, with the REAL CircularBuffer.c, against
+# fakes of FreeRTOS and the WINC. An observer runs the REAL
+# wifi_tcp_server_GetStats at every preemption point. See
+# test_1388_send_path_quiet.c. The sizes come from the real headers, each found
+# exactly once or the build stops. WIFI_TCP_1388_SRC is overridable so
+# pin1388_mutate.sh can point it at a broken copy.
+SENDPATH1388_BIN := run_1388_send_path_tests
+WIFI_TCP_1388_SRC ?= $(WIFI_TCP_SRC)
+WIFI_TCP_1388_H := ../../firmware/src/services/wifi_services/wifi_tcp_server.h
+WINC_SOCKET_H := ../../firmware/src/config/default/driver/winc/include/drv/socket/socket.h
+SENDPATH1388_FUNCS := ResetInflightRing DrainPendingBufferReset TcpServerFlush \
+  CircularBufferToTcpWrite TxSwap_Stage TxSwap_Install wifi_tcp_server_CloseClientSocket \
+  wifi_tcp_server_WriteBuffer wifi_tcp_server_TransmitBufferedData \
+  wifi_tcp_server_SendCompleted wifi_tcp_server_GetStats \
+  wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer
+$(SENDPATH1388_BIN): test_1388_send_path_quiet.c test_framework.h splice_c_funcs.py \
+                     $(WIFI_TCP_1388_SRC) $(WIFI_TCP_1388_H) $(WINC_SOCKET_H) \
+                     $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
+                     stubs/Logger.h stubs/osal/osal.h $(RECIPES)
+	@for d in SOCKET_BUFFER_MAX_LENGTH:$(WINC_SOCKET_H) WIFI_RBUFFER_SIZE:$(WIFI_TCP_1388_H) \
+	          WIFI_WBUFFER_SIZE:$(WIFI_TCP_1388_H) WIFI_TCP_MAX_IN_FLIGHT:$(WIFI_TCP_1388_H); do \
+	   n=$${d%%:*}; f=$${d#*:}; \
+	   test "`tr -d '\r' < $$f | grep -c "^#define $$n "`" = 1 \
+	     || { echo "ERROR: #1388: $$n is not defined exactly once in $$f" >&2; exit 1; }; \
+	   tr -d '\r' < $$f | grep "^#define $$n "; \
+	 done > gen_1388_defs.h
+	python3 splice_c_funcs.py $(WIFI_TCP_1388_H) gen_1388_types.h \
+	  typedef:wifi_tcp_server_clientContext_t typedef:wifi_tcp_server_context_t \
+	  typedef:wifi_tcp_server_stats_t
+	python3 splice_c_funcs.py $(WIFI_TCP_1388_SRC) gen_1388_funcs.h $(SENDPATH1388_FUNCS)
+	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1388_uut.c
+	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1388_send_path_quiet.c CircularBuffer_1388_uut.c
+
 # #970: encoder consume-accounting. Like BENCH_BIN, streaming.c and
 # JSON_Encoder.c are not host-test candidates (FreeRTOS/libscpi/the whole
 # board graph), so this test re-implements the two relevant loop SHAPES
@@ -8411,7 +8446,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -8474,6 +8509,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	@# fine; running this one first made the arm prove only the backstop.
 	./$(REALSCAN1124_BIN)
 	./$(INSP1368_BIN)
+	./$(SENDPATH1388_BIN)
 	./$(GATE1124_BIN)
 	./$(REPLYBUF_BIN)
 	./$(HEXWIN_BIN)
@@ -9082,6 +9118,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 
 clean:
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
+	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)

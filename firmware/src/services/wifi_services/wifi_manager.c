@@ -869,88 +869,10 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
             // belong to us by definition.
             if (gStateMachineContext.pTcpServerContext != NULL && pMessage != NULL &&
                 socket == gStateMachineContext.pTcpServerContext->client.clientSocket) {
-                int16_t sentBytes = *(int16_t*)pMessage;
-                wifi_tcp_server_clientContext_t* client = &gStateMachineContext.pTcpServerContext->client;
-
-                // #362 Step C: consume one ring slot per callback so partial-send
-                // accounting matches the actual send size, not the most-recently-
-                // queued one.  Decrement tcpInFlight + advance ring tail in the
-                // SAME critical section so a re-armed send (TransmitBufferedData
-                // below) writes to a fresh head slot without aliasing the slot
-                // we just snapshotted.
-                uint16_t sendSize = 0;
-                uint32_t errorCount, partialCount;
-                bool isPartial = false;
-                bool isError = false;
-                bool hasInflight;
-
-                taskENTER_CRITICAL();
-                hasInflight = (client->tcpInFlight > 0);
-                if (hasInflight) {
-                    client->tcpInFlight--;
-                    sendSize = client->inflightSizes[client->inflightTail];
-                    client->inflightTail =
-                        (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;
-                }
-                taskEXIT_CRITICAL();
-
-                // Re-arm AFTER snapshotting sendSize from the ring tail —
-                // otherwise the new send writes to head, which can alias
-                // tail when the ring is full at cap.
-                wifi_tcp_server_TransmitBufferedData();
-
-                taskENTER_CRITICAL();
-                if (sentBytes >= 0) {
-                    client->wifiTcpBytesConfirmed += (uint16_t)sentBytes;
-                    if (sendSize > 0 && (uint16_t)sentBytes < sendSize) {
-                        client->wifiTcpPartialSends++;
-                        // #367 diag: track cumulative shortfall to test the
-                        // partial-send-loss hypothesis as the gap source.
-                        client->wifiPartialBytesMissing +=
-                            (uint32_t)(sendSize - (uint16_t)sentBytes);
-                        isPartial = true;
-                    } else if ((uint16_t)sentBytes > sendSize) {
-                        // #956: the arithmetically-impossible direction.  A
-                        // completion cannot confirm more bytes than its own send
-                        // offered, so any accrual here means this completion was
-                        // paired with the wrong ring slot (or, at sendSize == 0,
-                        // with no slot at all — either the ring was reset out from
-                        // under an outstanding send, or tcpInFlight was 0 so
-                        // nothing was popped).
-                        //
-                        // Deliberately NOT guarded on sendSize > 0, unlike the
-                        // partial arm above.  That guard is a no-op there anyway
-                        // (an unsigned `sentBytes < 0` can never hold), while here
-                        // it would discard exactly the not-in-flight case — and
-                        // discarding it would break the identity this counter
-                        // exists to restore:
-                        //     BytesSent - BytesConfirmed
-                        //         == PartialBytesMissing - OverBytesExtra
-                        // which needs every confirmed byte to be matched against
-                        // whatever sendSize was popped, zero included.
-                        client->wifiTcpOverBytesExtra +=
-                            (uint32_t)((uint16_t)sentBytes - sendSize);
-                    }
-                } else {
-                    // The popped sendSize is deliberately charged to NOTHING
-                    // here, so it stays in wifiTcpBytesSent with nothing on the
-                    // other side.  That is why the identity above holds only
-                    // when wifiTcpSendErrors == 0.  See wifiTcpOverBytesExtra in
-                    // wifi_tcp_server.h for the full statement and for why it
-                    // is not charged to wifiPartialBytesMissing.
-                    client->wifiTcpSendErrors++;
-                    isError = true;
-                }
-                errorCount = client->wifiTcpSendErrors;
-                partialCount = client->wifiTcpPartialSends;
-                taskEXIT_CRITICAL();
-
-                // Log outside critical section using snapshotted counts
-                if (isPartial && partialCount == 1) {
-                    LOG_I("WiFi TCP partial send: %d/%u bytes (~23-26 KB/s band expected #500; shortfall not resent, loss status open #935)", (int)sentBytes, (unsigned)sendSize);
-                } else if (isError && errorCount == 1) {
-                    LOG_E("WiFi TCP send error: %d", (int)sentBytes);
-                }
+                // #1388: the ring pop, the counters and the re-arm live in
+                // wifi_tcp_server_SendCompleted, next to the other writers of
+                // tcpInFlight and the snapshot that reads it.
+                wifi_tcp_server_SendCompleted(*(int16_t*)pMessage);
             }
         }
             break;
