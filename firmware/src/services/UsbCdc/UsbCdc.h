@@ -104,6 +104,15 @@ extern "C" {
          * read and the undelivered write backlog before the new session. */
         volatile bool sessionReset;
 
+        /** fw#1361: which enumeration a received command belongs to.
+         * sessionEpoch is incremented by CONFIGURED; readEpoch is stamped by
+         * READ_COMPLETE when it posts a length. Both are written only by those
+         * USB events, so the stamp records whether the data arrived before or
+         * after the latest CONFIGURED. The USB task's session reset discards a
+         * buffered command only when its stamp is older. */
+        volatile uint32_t sessionEpoch;
+        volatile uint32_t readEpoch;
+
         /** fw#1361 item 4: DTR went 0 -> 1 (a host opened the port). Set by
          * the CDC event handler, consumed by the USB task: a USB SD transfer
          * still running for the previous opener is aborted and the previous

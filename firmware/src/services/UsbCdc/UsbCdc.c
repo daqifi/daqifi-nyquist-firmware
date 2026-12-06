@@ -163,7 +163,7 @@ static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
  * while a USB-DMA load into the FIFO is in flight; the DMA ISR arms that
  * packet within microseconds, after which the abort can drop it with the
  * erratum-40 flush. Retry for up to ~1 ms. Task context only. */
-static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client);
+static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client, bool inDispatch);
 static uint32_t UsbCdc_TxCancel(void) {
     uint32_t rc = DRV_USBHS_DEVICE_EndpointTxCancel(USBCDC_BULK_IN_EP);
     uint32_t tries = 0U;
@@ -426,6 +426,9 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
              * whatever stale bytes the buffer holds as commands. */
             pUsbCdcDataObject->readBufferLength =
                 (readResult->status == USB_DEVICE_CDC_RESULT_OK) ? readResult->length : 0U;
+            /* fw#1361: stamp the enumeration this data arrived in (see
+             * UsbCdc_ServiceSessionReset). */
+            pUsbCdcDataObject->readEpoch = pUsbCdcDataObject->sessionEpoch;
             pUsbCdcDataObject->readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
             break;
         }
@@ -545,7 +548,12 @@ void UsbCdc_EventHandler(USB_DEVICE_EVENT event, void * eventData, uintptr_t con
                  * BEGIN_CLOSE a preceding RESET requested (this store used to
                  * overwrite it), so the old session's read/write state and its
                  * undelivered backlog survived into the new one. The task
-                 * discards them (sessionReset) before entering PROCESS. */
+                 * discards them (sessionReset). A read handle of the old
+                 * enumeration is dropped here, in the event, so a read the
+                 * task submits after this point is never mistaken for it; a
+                 * command already received is judged by its epoch stamp. */
+                gRunTimeUsbSttings.sessionEpoch++;
+                gRunTimeUsbSttings.readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
                 gRunTimeUsbSttings.sessionReset = true;
                 /* fw#1361 item 4: the first DTR assert of a new enumeration is
                  * a new opener too. */
@@ -1620,9 +1628,13 @@ void UsbCdc_PumpWrite(void) {
      * fw#1361: on the USB task, a USB SD:LISt? holds the task here for up to
      * its 10 s wait, so a port reopen meanwhile must be acted on here too, or
      * the abandoned listing keeps flowing to the new opener until the handler
-     * returns. Not on another task: the recovery is USB-task-only. */
+     * returns. Not on another task: the recovery is USB-task-only. Here the
+     * edge lands INSIDE a command dispatched from UsbCdc_FinalizeRead, so the
+     * rest of that read buffer is the previous opener's input too: it is
+     * dropped, or a command queued behind the listing (an SD:GET, say) would
+     * run for the new opener after the recovery. */
     if (UsbCdc_CallerIsUsbTask()) {
-        UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);
+        UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, true);
     }
     if (gRunTimeUsbSttings.state != USB_CDC_STATE_PROCESS) {
         return;
@@ -1686,26 +1698,38 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
  * belonging to the new opener is latched by the time its first command has
  * been read. Checking only at the top of the pass let a command read in the
  * same pass run first, and the next pass then cancelled that command's own
- * reply as the previous session's. */
-static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
+ * reply as the previous session's. inDispatch: called from inside a command
+ * that UsbCdc_FinalizeRead is running (UsbCdc_PumpWrite); the unprocessed rest
+ * of that read buffer, read before the edge, is dropped too -- FinalizeRead's
+ * loop re-reads readBufferLength per byte, so it stops after this command. */
+static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client, bool inDispatch) {
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;
         UsbCdc_ReopenRecover(client);
+        if (inDispatch) {
+            client->readBufferLength = 0;
+        }
     }
 }
 
-/* fw#1361: a fresh enumeration. Drop the old session's read (its terminated
- * READ_COMPLETE no longer posts a length) and the backlog queued while no host
- * was reading, which would otherwise be dumped into the next session that
- * asserts DTR. Serviced at the top of each pass AND immediately before a read
- * is submitted: a CONFIGURED that lands while a long command runs must be
- * acted on before the new enumeration's first read, or the next pass would
- * zero that read's received command. */
+/* fw#1361: a fresh enumeration. Drop a command the old enumeration received
+ * but nobody processed, and the backlog queued while no host was reading,
+ * which would otherwise be dumped into the next session that asserts DTR. A
+ * buffered command is dropped only if its epoch stamp predates the latest
+ * CONFIGURED: one the NEW enumeration sent is kept, however the task's pass
+ * interleaves with the event (a CONFIGURED can land while a long command runs,
+ * and the task may then submit and complete the new enumeration's first read
+ * before it gets here). The stamp and the epoch are read together with the USB
+ * interrupt masked. Serviced at the top of each pass and immediately before a
+ * received command is dispatched. */
 static void UsbCdc_ServiceSessionReset(UsbCdcData_t* client) {
     if (client->sessionReset) {
         client->sessionReset = false;
-        client->readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
-        client->readBufferLength = 0;
+        taskENTER_CRITICAL();
+        if (client->readEpoch != client->sessionEpoch) {
+            client->readBufferLength = 0;
+        }
+        taskEXIT_CRITICAL();
         if (xSemaphoreTake(client->wMutex, portMAX_DELAY) == pdTRUE) {
             CircularBuf_Reset(&client->wCirbuf);
             xSemaphoreGive(client->wMutex);
@@ -1715,7 +1739,7 @@ static void UsbCdc_ServiceSessionReset(UsbCdcData_t* client) {
 
 void UsbCdc_ProcessState() {
 
-    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
+    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, false);   /* fw#1361 item 4 */
     UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
 
     switch (gRunTimeUsbSttings.state) {
@@ -1747,13 +1771,13 @@ void UsbCdc_ProcessState() {
                 // SD-buffer restore on the TCP task holds the command gate; the
                 // bytes stay in readBuffer and the host is NAKed until it lowers.
                 if (ScpiCmdGate_TryEnter(SCPI_CMD_GATE_USB)) {
-                    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 */
+                    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, false);   /* fw#1361 */
+                    UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
                     UsbCdc_FinalizeRead(&gRunTimeUsbSttings);
                     ScpiCmdGate_Exit(SCPI_CMD_GATE_USB);
                 }
 
                 // Schedule the next read
-                UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);   /* fw#1361 */
                 if (!UsbCdc_BeginRead(&gRunTimeUsbSttings)) {
                     break;
                 }
