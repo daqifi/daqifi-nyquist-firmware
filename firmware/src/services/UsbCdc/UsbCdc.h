@@ -113,6 +113,18 @@ extern "C" {
         volatile uint32_t sessionEpoch;
         volatile uint32_t readEpoch;
 
+        /** fw#1361: a port reopen was acted on INSIDE a command this USB
+         * session's FinalizeRead is running. Until FinalizeRead returns, the
+         * rest of that input is the previous opener's: libscpi refuses its
+         * remaining commands (SCPI_DispatchEnter) and its output and echo are
+         * dropped. USB task only. Set only while inFinalizeRead is true, and
+         * cleared at FinalizeRead's single call site as soon as it returns,
+         * whatever the return path, before the next read can be submitted. */
+        volatile bool dispatchAbandoned;
+        /** fw#1361: the USB task is inside UsbCdc_FinalizeRead (dispatching
+         * this session's input). USB task only. */
+        bool inFinalizeRead;
+
         /** fw#1361 item 4: DTR went 0 -> 1 (a host opened the port). Set by
          * the CDC event handler, consumed by the USB task: a USB SD transfer
          * still running for the previous opener is aborted and the previous
@@ -313,6 +325,11 @@ uint32_t UsbCdc_GetReopenAborts(void);
 
     /** #1279: true when called on app_USBDeviceTask (the USB SCPI task). */
     bool UsbCdc_CallerIsUsbTask(void);
+
+    /** fw#1361: true for the USB SCPI context while the rest of an abandoned
+     *  dispatch is draining (UsbCdcData_t.dispatchAbandoned): the command is
+     *  the previous opener's and must not run. */
+    bool UsbCdc_ScpiDispatchAbandoned(const scpi_t* context);
 
     /**
      * #1279 r4: USB side of the coherent-DMA swap. ONLY for

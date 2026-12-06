@@ -1230,6 +1230,10 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     return bytesAdded;
 }
 
+bool UsbCdc_ScpiDispatchAbandoned(const scpi_t* context) {
+    return (context == &gRunTimeUsbSttings.scpiContext) && gRunTimeUsbSttings.dispatchAbandoned;
+}
+
 size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void)) {
     UsbCdcData_t* client = &gRunTimeUsbSttings;
     if ((len == 0) || (refuse == NULL)) return 0;
@@ -1355,6 +1359,9 @@ static size_t UsbCdc_ScpiWrite(const char* data, size_t len) {
  */
 static size_t SCPI_USB_Write(scpi_t * context, const char* data, size_t len) {
     UNUSED(context);
+    if (gRunTimeUsbSttings.dispatchAbandoned) {
+        return len;   /* fw#1361: the previous opener's output; not sent */
+    }
     return SCPI_WriteWithRetry(UsbCdc_ScpiWrite, data, len);
 }
 
@@ -1461,6 +1468,9 @@ static ScpiContextStorage gUsbScpiStorage;
  */
 static void microrl_echo(microrl_t* context, size_t textLen, const char* text) {
     UNUSED(context);
+    if (gRunTimeUsbSttings.dispatchAbandoned) {
+        return;   /* fw#1361: the previous opener's echo and prompt */
+    }
     UsbCdc_WriteToBuffer(&gRunTimeUsbSttings, text, textLen);
 }
 
@@ -1634,7 +1644,7 @@ void UsbCdc_PumpWrite(void) {
      * dropped, or a command queued behind the listing (an SD:GET, say) would
      * run for the new opener after the recovery. */
     if (UsbCdc_CallerIsUsbTask()) {
-        UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, true);
+        UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, gRunTimeUsbSttings.inFinalizeRead);
     }
     if (gRunTimeUsbSttings.state != USB_CDC_STATE_PROCESS) {
         return;
@@ -1699,15 +1709,21 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
  * been read. Checking only at the top of the pass let a command read in the
  * same pass run first, and the next pass then cancelled that command's own
  * reply as the previous session's. inDispatch: called from inside a command
- * that UsbCdc_FinalizeRead is running (UsbCdc_PumpWrite); the unprocessed rest
- * of that read buffer, read before the edge, is dropped too -- FinalizeRead's
- * loop re-reads readBufferLength per byte, so it stops after this command. */
+ * that UsbCdc_FinalizeRead is running (UsbCdc_PumpWrite while inFinalizeRead,
+ * i.e. only ever inside that one call). Everything still to
+ * come from that read was the previous opener's: the unprocessed rest of the
+ * read buffer is dropped (FinalizeRead's loop re-reads readBufferLength per
+ * byte, so it stops after this command), and dispatchAbandoned makes libscpi
+ * refuse the rest of a compound line it already holds (`LIST?;:GET ...`) and
+ * drops that line's output, error lines and echo. Cleared when FinalizeRead
+ * returns. */
 static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client, bool inDispatch) {
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;
         UsbCdc_ReopenRecover(client);
         if (inDispatch) {
             client->readBufferLength = 0;
+            client->dispatchAbandoned = true;
         }
     }
 }
@@ -1773,7 +1789,15 @@ void UsbCdc_ProcessState() {
                 if (ScpiCmdGate_TryEnter(SCPI_CMD_GATE_USB)) {
                     UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings, false);   /* fw#1361 */
                     UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
+                    /* fw#1361: the abandoned-dispatch latch can only be set
+                     * inside this call and is cleared right after it, on every
+                     * return path. The next read is submitted only below, by
+                     * this same task, so no command of a new opener can be
+                     * dispatched while it is set. */
+                    gRunTimeUsbSttings.inFinalizeRead = true;
                     UsbCdc_FinalizeRead(&gRunTimeUsbSttings);
+                    gRunTimeUsbSttings.inFinalizeRead = false;
+                    gRunTimeUsbSttings.dispatchAbandoned = false;
                     ScpiCmdGate_Exit(SCPI_CMD_GATE_USB);
                 }
 
