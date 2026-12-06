@@ -88,9 +88,12 @@ When the gate fails:
   regenerate the baseline (`bash tools/lint/cppcheck.sh --write-baseline`) and commit
   the updated `cppcheck-baseline.txt`.
 
-The baseline is **NOT empty**: it records the 231 pre-existing findings
-accepted at #1309 Phase 1 (226 style, 4 warning, 0 error, 1 portability;
-triage tracked in a follow-up issue). Until #1309 the gate silently skipped
+The baseline is **NOT empty**: it records the pre-existing findings accepted
+at #1309 Phase 1, minus those fixed since. The committed
+`tools/lint/cppcheck-baseline.txt` is authoritative; this file deliberately
+keeps no current count, because a count here goes stale with every fix.
+(History: 231 at #1309 Phase 1; #1315 then resolved the 4 warnings and the
+portability finding.) Until #1309 the gate silently skipped
 every FreeRTOS-including file (portmacro.h's FPU `#error` fired without
 `-D__mips_hard_float=1`, and the error was suppressed), so the old empty
 baseline was not evidence of cleanliness. `cppcheck.sh` now passes the define
