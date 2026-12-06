@@ -434,15 +434,14 @@ extern "C" {
          * rather than re-interpreted. Appended at the END, as above: these
          * values cross the SCPI boundary. */
         SD_REFUSE_AUTH_PATH_CHANGED,
-        /* ⛔ #1124 r21 item 3: another capture's manifest RECORDS this exact
-         * path, so writing it would leave that manifest asserting a size and a
-         * CRC32 for bytes that are gone. The opt-in cannot authorise it -- the
-         * client named their own target, not someone else's record. */
+        /* RETIRED by #1367, never produced: #1124 r21 item 3's refusal when
+         * another capture's manifest recorded this exact path. The foreign-
+         * manifest scan that raised it was removed; such a write now shows up
+         * as a failed verification of the other record. Kept so the values
+         * after it do not renumber -- they cross the SCPI boundary. */
         SD_REFUSE_FOREIGN_RECORD,
-        /* ⛔ #1124 r21, FAIL CLOSED: a manifest in the logging directory could
-         * not be read, or did not parse within its documented bounds. An
-         * unparseable record is not an empty one; reading it as covering
-         * nothing is what turns a scan into a clean-bill generator. */
+        /* RETIRED by #1367, never produced: a manifest found by that scan
+         * could not be read or parsed. Kept for the same reason. */
         SD_REFUSE_MANIFEST_UNPARSABLE,
         /* ⛔ #1124 r28 AUDIT HIGH, BOTH LEGS (SCPIStorageSD.c:1119 /
          * SdManifest.h:501): the configured directory or name contains '~', so
@@ -480,6 +479,13 @@ extern "C" {
          * (SD_CARD_MANAGER_DEFAULT_NAME_MAX in sd_card_manager.c) is taken.
          * Appended at the END; these values cross the SCPI boundary. */
         SD_REFUSE_DEFAULT_NAMES_EXHAUSTED,
+        /* #1367: under a ",1" grant, a rotation-part name of the configured
+         * name is another session's file -- the first file of a session named
+         * after it, or a part of a same-named session configured in that
+         * bucket -- so the grant cannot cover truncating it. Refused at START
+         * by the part-name scan, and at the truncating open by
+         * SdPartGuard_Check. Appended at the END. */
+        SD_REFUSE_FOREIGN_PART,
     } SdWriteRefuseReason;
 
     SdWriteRefuseReason sd_card_manager_WriteRefuseReason(void);

@@ -621,9 +621,11 @@ static volatile uint32_t gSdDirGeneration = 0u;
 /* ⛔⛔ #1124 r22 AUDIT HIGH (:2862): does `dir` carry a form where the TEXT
  * and the PATH can diverge?
  *
- * The foreign-record guard compares recorded names textually, and every record
+ * The foreign-record guard compared recorded names textually, and every record
  * this firmware writes is canonical, so that is sound -- while the configured
- * directory is itself canonical. These forms break it, because FatFs resolves
+ * directory is itself canonical. (#1367 removed that guard. This refusal is
+ * kept: the grant-subject compare and the recorded-part check still compare
+ * paths textually, and relaxing it would change what the setter accepts.) These forms break it, because FatFs resolves
  * them and the text does not:
  *   - "D//sub"   a duplicated separator: an empty path component
  *   - "D/./sub"  or "D/../sub": '.' and '..' components
@@ -673,7 +675,7 @@ static bool SD_DirHasNonCanonicalForm(const char *dir)
      * here), where e.g. 0x82 and 0x90 are the same character and our folder
      * leaves them distinct. So two names FatFs considers equal compare unequal
      * to us, which is the same divergence as an 8.3 alias and the same
-     * consequence: a foreign record naming our file is not matched.
+     * consequence: a record naming our file is not matched.
      *
      * ⚠ REFUSE THE FORM; DO NOT MODEL CP437. Teaching the comparator a code
      * page would mean carrying a 128-entry table that has to agree with
@@ -718,6 +720,10 @@ static bool SD_DirHasNonCanonicalForm(const char *dir)
 
 /* ⛔⛔ #1124 r21 AUDIT HIGH (:2874): does any component of `dir` wear a
  * ROTATION BUCKET's name?
+ *
+ * (#1367 removed the foreign-record scan this was written for. The narrowing
+ * is kept so the opt-in's accepted set does not change; the text below is the
+ * original reasoning.)
  *
  * This exists to NARROW the overwrite opt-in rather than widen the
  * foreign-record scan, which is the agreed shape. The scan looks for foreign
@@ -1236,7 +1242,10 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
 
     /* ⛔⛔ #1124 r21 AUDIT HIGH (:2874 / :2905): THE OPT-IN'S SCOPE.
      *
-     * The foreign-record scan reads the CONFIGURED directory, and that is the
+     * (#1367 removed the foreign-record scan. These narrowings are kept so the
+     * opt-in accepts exactly what it did; the reasoning below is #1124's.)
+     *
+     * The foreign-record scan read the CONFIGURED directory, and that is the
      * complete set of places a relevant manifest can live only while the two
      * conditions below hold. Rather than make the scan recursive -- more I/O,
      * and a second naming rule to get wrong -- the destructive opt-in is
@@ -1312,8 +1321,7 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         }
         if (memchr(pBuff, '/', fileLen) != NULL) {
             /* The manifest for `sub/exp.csv` lives in <dir>/sub, which the
-             * scan does not read, so a foreign record there would be
-             * invisible to the one check that protects it. */
+             * #1124 scan did not read (kept after #1367 removed the scan). */
             /* log_budget: max=40 */
             LOG_E("[SD1124] scope name has a separator");
             SCPI_ExecutionError(context,
@@ -1325,7 +1333,8 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         }
         if (SD_DirHasBucketComponent(pSDCardRuntimeConfig->directory)) {
             /* Logging INTO a rotation bucket: the manifest owning records in
-             * it sits in the parent, which the scan does not read. */
+             * it sits in the parent, which the #1124 scan did not read (kept
+             * after #1367 removed the scan). */
             /* log_budget: max=40 */
             LOG_E("[SD1124] scope dir is a bucket");
             SCPI_ExecutionError(context,
@@ -1364,7 +1373,7 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
          *        as a long name while comparing textually unequal to it, and
          *        all record matching here is textual. Without the opt-in a
          *        session still ROTATES, and a rotated part recreates a name
-         *        whose foreign record went unmatched. Worse, a session
+         *        whose record goes unmatched. Worse, a session
          *        configured by alias WRITES records spelled by alias, which no
          *        later long-named session can match -- so the hazard outlives
          *        the session that created it. See SdManifest_PathHasAliasRisk,
@@ -1380,10 +1389,11 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
          *        that does not require the scan to decide which of two
          *        plausible owners a ".mfst.mfst" belongs to.
          *
-         * ⭐ The extension refusal also makes an existing invariant true rather
-         * than assumed: the foreign scan identifies manifests by name AND by
-         * first-line content, and those two can only agree if no data file
-         * bears the manifest extension. Now none can.
+         * ⭐ The extension refusal also makes an invariant true rather than
+         * assumed: a manifest is identified by name AND by first-line content
+         * (the #1368 inspector; #1124's foreign scan did the same before #1367
+         * removed it), and those two can only agree if no data file bears the
+         * manifest extension. Now none can.
          *
          * Refused for the NAME here and for the DIRECTORY in
          * SCPI_StorageSDDirectorySet; both are re-checked AT USE in
