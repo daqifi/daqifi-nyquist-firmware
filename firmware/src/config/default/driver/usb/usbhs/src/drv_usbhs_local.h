@@ -206,6 +206,15 @@ typedef struct
     /* FIFO Start Address */
     uint16_t fifoStartAddress;
 
+    /* fw#1361 (vendored patch): DRV_USBHS_DEVICE_EndpointTxCancel dropped an
+     * armed packet on this TX endpoint with the erratum-40 flush, which raises
+     * the endpoint's TX interrupt (DS60001232A Register 51-8 bit 19;
+     * DS80000663R erratum 40). That interrupt acknowledges no IRP: the TX ISR
+     * swallows it, and a new TX IRP is only queued until it has. Set with the
+     * USB and USB-DMA interrupt sources masked; cleared in the USB ISR or with
+     * them masked. */
+    volatile bool txSwallowTxIrq;
+
 } DRV_USBHS_DEVICE_ENDPOINT_OBJ;
 
 /*********************************************

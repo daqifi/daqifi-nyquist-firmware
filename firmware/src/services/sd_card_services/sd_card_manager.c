@@ -366,6 +366,18 @@ static SemaphoreHandle_t gSDOpMutex = NULL;
 static bool gLoggedUnmountFail = false;
 // gLoggedWriteBufferTimeout removed — WriteToBuffer is now non-blocking
 static volatile bool gTransferAbortRequested = false;
+/* fw#1361: the USB reply of the current READ/LIST was abandoned by a new USB
+ * opener (sd_card_manager_AbortUsbReply). Unlike an SD:ABORt, nothing more of
+ * it may reach USB: sd_card_manager_DataReadyCB refuses USB output while this
+ * is set (sd_card_manager_UsbReplyAbandoned), so a tagged GET ends as
+ * "transport gone" -- no zero padding, no end line -- instead of padding the
+ * block for a host that is gone. Set together with gTransferAbortRequested,
+ * which stops the untagged and LIST loops. Cleared only by a successful
+ * sd_card_manager_TryClaim, which every GET/LIST arming takes and which
+ * succeeds only when no SD operation is running: so it outlives every exit
+ * path of the abandoned request -- including one abandoned after arming but
+ * before the SD task picked it up -- and never reaches the next. */
+static volatile bool gUsbReplyAbandoned = false;
 
 /* #757: true from the instant the old file is closed for a size rotation until
  * the new file's open has resolved. During that window there is no valid file
@@ -956,6 +968,11 @@ static int32_t sd_get_op_read(void *ctx, uint8_t *buf, size_t max) {
 /* Consumes the request, as the untagged loop does. */
 static bool sd_get_op_abort(void *ctx) {
     (void) ctx;
+    if (gUsbReplyAbandoned) {
+        /* fw#1361: not an SD:ABORt. The next emit comes back short and
+         * sd_get_run ends without padding or an end line. */
+        return false;
+    }
     if (gTransferAbortRequested) {
         gTransferAbortRequested = false;
         LOG_E("[SD] Transfer ABORTED (tagged GET)");
@@ -8415,6 +8432,7 @@ bool sd_card_manager_TryClaim(void) {
     got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked();
     if (got) {
         gSdScpiClaim = true;
+        gUsbReplyAbandoned = false;   /* fw#1361: nothing is running; a new request */
     }
     taskEXIT_CRITICAL();
     return got;
@@ -8584,6 +8602,22 @@ void sd_card_manager_UnlockBuffer(void) {
 
 void sd_card_manager_AbortTransfer(void) {
     gTransferAbortRequested = true;
+}
+
+bool sd_card_manager_AbortUsbReply(void) {
+    const sd_card_manager_settings_t* s = gpSDCardSettings;
+    if ((s != NULL) && (s->replyTarget == SD_CARD_REPLY_USB) &&
+        ((s->mode == SD_CARD_MANAGER_MODE_READ) ||
+         (s->mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY))) {
+        gUsbReplyAbandoned = true;
+        gTransferAbortRequested = true;
+        return true;
+    }
+    return false;
+}
+
+bool sd_card_manager_UsbReplyAbandoned(void) {
+    return gUsbReplyAbandoned;
 }
 
 int sd_card_manager_GetFormatStatus(void) {

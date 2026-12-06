@@ -47,6 +47,7 @@
 
 #include "driver/usb/usbhs/src/drv_usbhs_local.h"
 #include "driver/usb/usbhs/drv_usbhs.h"
+#include <xc.h>   /* fw#1361 (vendored patch): _CP0_GET_COUNT */
 
 
 /*****************************************************
@@ -1906,13 +1907,21 @@ USB_ERROR DRV_USBHS_DEVICE_IRPSubmit
                                      * that the queue is empty means there is nothing in the
                                      * queue */
 
-                                   (void) F_DRV_USBHS_ProcessIRPFIFO(hDriver, endpointObj, endpoint, (uint8_t)direction, irp_t, &isDmaUsed, tryDma);
-
-                                    if(isDmaUsed == false)
+                                    /* fw#1361 (vendored patch): an application cancel
+                                     * flushed this FIFO and its TX interrupt is still
+                                     * to come. Leave the IRP queued; the TX ISR swallows
+                                     * that interrupt and starts it
+                                     * (DRV_USBHS_DEVICE_EndpointTxCancel). */
+                                    if(endpointObj->txSwallowTxIrq == false)
                                     {
-                                        /* Set the TX packet Ready bit */
+                                       (void) F_DRV_USBHS_ProcessIRPFIFO(hDriver, endpointObj, endpoint, (uint8_t)direction, irp_t, &isDmaUsed, tryDma);
 
-                                        PLIB_USBHS_DeviceTxEndpointPacketReady(usbID, endpoint);
+                                        if(isDmaUsed == false)
+                                        {
+                                            /* Set the TX packet Ready bit */
+
+                                            PLIB_USBHS_DeviceTxEndpointPacketReady(usbID, endpoint);
+                                        }
                                     }
 
                                     /* The rest of the IRP processing takes place in ISR */
@@ -2538,6 +2547,41 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStall
 
 }/* End of DRV_USBHS_DEVICE_EndpointStall() */
 
+/* fw#1361 (vendored patch): host CLEAR_FEATURE(ENDPOINT_HALT) on a TX
+ * endpoint that this device had not stalled, i.e. the host's pipe recovery
+ * after transaction errors (SYST:STR:STATS? UsbHostHaltClears). Written only in
+ * the USB ISR; an aligned 32-bit load is atomic on PIC32MZ. */
+volatile uint32_t gDrvUsbhsTxHaltClearCount = 0U;
+
+/* fw#1361 (vendored patch): start the head of a TX endpoint's IRP queue after
+ * a submit deferred behind txSwallowTxIrq. IRPs cancelled while deferred are
+ * completed first. Runs in the USB ISR, or with the USB and USB-DMA interrupt
+ * sources masked. */
+static void F_DRV_USBHS_DEVICE_TxStartDeferred(DRV_USBHS_OBJ * hDriver, USBHS_MODULE_ID usbID, uint8_t endpoint, DRV_USBHS_DEVICE_ENDPOINT_OBJ * endpointObject)
+{
+    USB_DEVICE_IRP_LOCAL * irp = endpointObject->irpQueue;
+    bool isDmaUsed = false;
+    while((irp != NULL) && (irp->status == USB_DEVICE_IRP_STATUS_ABORTED))
+    {
+        endpointObject->irpQueue = irp->next;
+        if(irp->callback != NULL)
+        {
+            irp->callback((USB_DEVICE_IRP *) irp);
+        }
+        irp = endpointObject->irpQueue;
+    }
+    if(irp != NULL)
+    {
+        (void) F_DRV_USBHS_ProcessIRPFIFO(hDriver, endpointObject, endpoint, (uint8_t)USB_DATA_DIRECTION_DEVICE_TO_HOST, irp, &isDmaUsed, true);
+        if(isDmaUsed == false)
+        {
+            PLIB_USBHS_TxEPStatusClear(usbID, endpoint, (USBHS_TXEP_ERROR)USBHS_TXEP_UNDERRUN);
+            PLIB_USBHS_DeviceTxEndpointPacketReady(usbID, endpoint);
+        }
+    }
+}
+
+
 // *****************************************************************************
 /* Function:
       USB_ERROR DRV_USBHS_DEVICE_EndpointStallClear
@@ -2620,12 +2664,48 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStallClear
                             interruptWasEnabledUSBDMA = M_DRV_USBHS_InterruptSourceDisable(hDriver->usbDrvCommonObj.interruptSourceUSBDma);
                         }
 
+                        bool keepIrps = false;   /* fw#1361 Design B */
                         if(direction == (int32_t)USB_DATA_DIRECTION_DEVICE_TO_HOST)
                         {
                             /* Clear the stall on the TX direction and the stall
                              * sent bit */
-
-                            PLIB_USBHS_DeviceTxEndpointStallDisable(usbID, endpoint);
+                            DRV_USBHS_DEVICE_ENDPOINT_OBJ * txObj = hDriver->usbDrvCommonObj.endpointTable + (2U * endpoint) + direction;
+                            if((txObj->endpointState & DRV_USBHS_DEVICE_ENDPOINT_STATE_STALLED) == 0U)
+                            {
+                                /* fw#1361 Design B (vendored patch): the HOST reset its
+                                 * pipe on an endpoint this device never halted. USB 2.0
+                                 * 9.4.5 requires only the data toggle back to DATA0, so
+                                 * do just that, the way Linux musb does
+                                 * (musb_gadget_ep0.c, CLEAR_FEATURE ENDPOINT_HALT on an IN
+                                 * endpoint): one TXCSRL write with CLRDT set, the
+                                 * write-zero-to-clear bits held at 1, and SENDSTALL,
+                                 * SENTSTALL, TXPKTRDY and FLUSH written 0. Writing
+                                 * TXPKTRDY 0 does not un-arm a packet. Neither the FRM
+                                 * (DS60001232A Register 51-8: software sets it, the core
+                                 * clears it) nor the errata say what a 0 write does, so
+                                 * this is measured: with a packet armed, TXCSRL read 0x03
+                                 * before and after this write in 26 of 26 host
+                                 * halt-clears (fw#1361). The vendor's two
+                                 * read-modify-writes write it back as 1, which can re-arm
+                                 * an empty FIFO if the host ACKs in between. The IRP
+                                 * queue is kept: an armed packet goes out with DATA0 and
+                                 * the transfer continues exactly as if nothing happened,
+                                 * so nothing is lost, resent or duplicated (except the
+                                 * lost-ACK case, which any design shares). */
+                                volatile usbhs_registers_t * regs = (usbhs_registers_t *)usbID;
+                                uint8_t csr = PLIB_USBHS_TxEPStatusGet(usbID, endpoint);
+                                gDrvUsbhsTxHaltClearCount++;
+                                csr = (uint8_t)((csr | 0x40U | 0xA6U) & (uint8_t)~(0x01U | 0x08U | 0x10U | 0x20U));
+                                regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
+                                keepIrps = true;
+                            }
+                            else
+                            {
+                                /* An endpoint this device really stalled: vendor
+                                 * behaviour, unchanged. (This firmware never stalls a
+                                 * data endpoint.) */
+                                PLIB_USBHS_DeviceTxEndpointStallDisable(usbID, endpoint);
+                            }
                         }
                         else
                         {
@@ -2638,7 +2718,10 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStallClear
                         /* Get the endpoint object */
                         endpointObject = hDriver->usbDrvCommonObj.endpointTable + (2U * endpoint) + direction;
                         endpointObject->endpointState &= ~DRV_USBHS_DEVICE_ENDPOINT_STATE_STALLED; 
-                        F_DRV_USBHS_DEVICE_IRPQueueFlush(endpointObject, USB_DEVICE_IRP_STATUS_TERMINATED_BY_HOST);
+                        if(keepIrps == false)
+                        {
+                            F_DRV_USBHS_DEVICE_IRPQueueFlush(endpointObject, USB_DEVICE_IRP_STATUS_TERMINATED_BY_HOST);
+                        }
 
                         if(hDriver->usbDrvCommonObj.isInInterruptContext == false)
                         {
@@ -3314,7 +3397,16 @@ void F_DRV_USBHS_DEVICE_Tasks_ISR
                     PLIB_USBHS_TxEPStatusClear(usbID, iEndpoint, (USBHS_TXEP_ERROR)USBHS_TXEP_SENTSTALL);
                 }
 
-                if(endpointObjTransmit->irpQueue != NULL)
+                /* fw#1361 (vendored patch): the interrupt an application
+                 * cancel's FIFO flush raised (DS60001232A Register 51-8 bit 19),
+                 * not an ACK. Swallow it and start whatever was queued behind
+                 * the flush. */
+                if(endpointObjTransmit->txSwallowTxIrq)
+                {
+                    endpointObjTransmit->txSwallowTxIrq = false;
+                    F_DRV_USBHS_DEVICE_TxStartDeferred(hDriver, usbID, iEndpoint, endpointObjTransmit);
+                }
+                else if(endpointObjTransmit->irpQueue != NULL)
                 {
                     /* We have a valid IRP at the head
                      * of the queue */
@@ -3828,6 +3920,124 @@ void F_DRV_USBHS_DEVICE_Tasks_ISR_USBDMA
             }
         }
     }
+}
+
+/* fw#1361 (vendored patch): erratum-40 TX FIFO flush, for
+ * DRV_USBHS_DEVICE_EndpointTxCancel only.
+ * The vendor flush (USBHS_EndpointTxFIFOFlush_Default) sets FLUSH with a
+ * bitfield read-modify-write that writes TXPKTRDY back as 1. On this silicon
+ * that does not flush the TX FIFO, does not clear TXPKTRDY and raises no
+ * interrupt (DS80000663R erratum 40, silicon A1/A3/B2/B3). The workaround is
+ * to set FLUSH and clear TXPKTRDY in the same write, twice; the
+ * write-zero-to-clear bits (INCOMPTX, SENTSTALL, UNDERRUN) are held at 1 so
+ * the write leaves them alone. A real flush raises the endpoint's TX interrupt
+ * (DS60001232A Register 51-8 bit 19), which the caller marks to be swallowed.
+ * The shared vendor template is deliberately NOT patched: its other callers
+ * (Detach, IRPCancelAll, the USB-DMA ISR, a really-stalled halt-clear) have no
+ * swallow, and that interrupt would be read as an ACK of the next IRP.
+ * Nothing is written when the FIFO is already empty. Device mode only. */
+static void F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(USBHS_MODULE_ID usbID, uint8_t endpoint)
+{
+    volatile usbhs_registers_t * regs = (usbhs_registers_t *)usbID;
+    uint8_t csr = regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w;
+    if((csr & 0x03U) != 0U)
+    {
+        csr = (uint8_t)((csr | 0x08U | 0xA6U) & (uint8_t)~0x01U);
+        regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
+        regs->EPCSR[endpoint].TXCSRL_DEVICEbits.w = csr;
+    }
+}
+
+/* fw#1361 (vendored patch): abort a TX endpoint's IRPs on the application's
+ * request -- UsbCdc's drop of a previous opener's in-flight write when a new
+ * host opens the port. The IRPs complete with status ABORTED and nothing is
+ * resent, so no byte accounting is needed: the write is dropped whole.
+ * Task context only: takes the driver mutex, and masks the USB and USB-DMA
+ * interrupt sources (not global interrupts) while it decides and flushes.
+ * - BUSY while a USB-DMA channel is loading this endpoint's FIFO (the only
+ *   state that could leave bytes loaded but not armed, which the documented
+ *   flush cannot drop), or while an earlier abort's interrupt is still to be
+ *   swallowed. Nothing is touched; the caller retries.
+ * - Otherwise a packet armed at the snapshot is flushed (erratum-40 flush). If
+ *   the host ACKed it in the meantime the flush finds nothing armed, which is
+ *   harmless here: the write is dropped either way. In both cases the
+ *   endpoint's TX interrupt (the flush's, or that ACK's) is pending and
+ *   acknowledges no IRP, so it is marked to be swallowed, and the queue is
+ *   completed. The mark is given ~40 us (5000 core-timer ticks at 126 MHz,
+ *   bench max masked region 591 ticks, ~4.7 us) with the interrupts unmasked
+ *   to be consumed by the TX ISR; if it is not, it is cleared here and the
+ *   queue started, so a stray interrupt can never be read later as an ACK of
+ *   a new IRP.
+ * The IRP callbacks (the CDC layer's WRITE_COMPLETE) run inside the masked
+ * region, in this task's context. They must not call back into the driver.
+ * Returns DRV_USBHS_TX_CANCEL_* (drv_usbhs.h). */
+uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint)
+{
+    DRV_USBHS_OBJ * hDriver = &gDrvUSBObj[0];
+    USBHS_MODULE_ID usbID = hDriver->usbDrvCommonObj.usbID;
+    DRV_USBHS_DEVICE_ENDPOINT_OBJ * ep;
+    bool ie, ied;
+    bool swallow = false;
+    uint32_t rc = DRV_USBHS_TX_CANCEL_NONE;
+    if((endpoint == 0U) || (endpoint >= (uint8_t)DRV_USBHS_ENDPOINTS_NUMBER))
+    {
+        return DRV_USBHS_TX_CANCEL_BAD_EP;
+    }
+    ep = hDriver->usbDrvCommonObj.endpointTable + (2U * endpoint) + 1U;
+    if(OSAL_MUTEX_Lock(&hDriver->usbDrvCommonObj.mutexID, OSAL_WAIT_FOREVER) != OSAL_RESULT_TRUE)
+    {
+        return DRV_USBHS_TX_CANCEL_MUTEX;
+    }
+    ie = M_DRV_USBHS_InterruptSourceDisable(hDriver->usbDrvCommonObj.interruptSource);
+    ied = M_DRV_USBHS_InterruptSourceDisable(hDriver->usbDrvCommonObj.interruptSourceUSBDma);
+    if(ep->irpQueue != NULL)
+    {
+        uint8_t csr = PLIB_USBHS_TxEPStatusGet(usbID, endpoint);
+        bool dmaBound = false;
+        uint8_t ch;
+        for(ch = 1U; ch <= (uint8_t)DRV_USBHS_MAX_DMA_CHANNELS; ch++)
+        {
+            if(hDriver->usbDrvCommonObj.gDrvUSBDMAPool[ch].inUse && (hDriver->usbDrvCommonObj.gDrvUSBDMAPool[ch].endpointDir == (bool)USB_DATA_DIRECTION_DEVICE_TO_HOST) && (hDriver->usbDrvCommonObj.gDrvUSBDMAPool[ch].iEndpoint == endpoint))
+            {
+                dmaBound = true;
+            }
+        }
+        if(dmaBound || ep->txSwallowTxIrq)
+        {
+            rc = DRV_USBHS_TX_CANCEL_BUSY;
+        }
+        else
+        {
+            if((csr & 0x01U) != 0U)
+            {
+                F_DRV_USBHS_DEVICE_TxFifoFlushErratum40(usbID, endpoint);
+                ep->txSwallowTxIrq = true;
+                swallow = true;
+            }
+            F_DRV_USBHS_DEVICE_IRPQueueFlush(ep, USB_DEVICE_IRP_STATUS_ABORTED);
+            rc = DRV_USBHS_TX_CANCEL_DONE;
+        }
+    }
+    if(ied) { M_DRV_USBHS_InterruptSourceEnable(hDriver->usbDrvCommonObj.interruptSourceUSBDma); }
+    if(ie) { M_DRV_USBHS_InterruptSourceEnable(hDriver->usbDrvCommonObj.interruptSource); }
+    if(swallow)
+    {
+        uint32_t t0 = _CP0_GET_COUNT();
+        while(ep->txSwallowTxIrq && ((_CP0_GET_COUNT() - t0) < 5000U))
+        {
+        }
+        ie = M_DRV_USBHS_InterruptSourceDisable(hDriver->usbDrvCommonObj.interruptSource);
+        ied = M_DRV_USBHS_InterruptSourceDisable(hDriver->usbDrvCommonObj.interruptSourceUSBDma);
+        if(ep->txSwallowTxIrq)
+        {
+            ep->txSwallowTxIrq = false;
+            F_DRV_USBHS_DEVICE_TxStartDeferred(hDriver, usbID, endpoint, ep);
+        }
+        if(ied) { M_DRV_USBHS_InterruptSourceEnable(hDriver->usbDrvCommonObj.interruptSourceUSBDma); }
+        if(ie) { M_DRV_USBHS_InterruptSourceEnable(hDriver->usbDrvCommonObj.interruptSource); }
+    }
+    (void) OSAL_MUTEX_Unlock(&hDriver->usbDrvCommonObj.mutexID);
+    return rc;
 }
 
 /* MISRAC 2012 deviation block end */

@@ -5182,6 +5182,12 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
     }
     scpi_printf(context, "UsbBytesSent=%llu\r\n", (unsigned long long)UsbCdc_GetWireBytesSent());
+    /* fw#1361: host halt-clears on the data IN endpoint (host pipe recovery,
+     * survived without loss); bytes of a previous opener's reply discarded at
+     * a port reopen; and the port opens that discarded one. */
+    scpi_printf(context, "UsbHostHaltClears=%lu\r\n", (unsigned long)UsbCdc_GetHostHaltClears());
+    scpi_printf(context, "UsbWriteDropBytes=%llu\r\n", (unsigned long long)UsbCdc_GetWriteDropBytes());
+    scpi_printf(context, "UsbReopenAborts=%lu\r\n", (unsigned long)UsbCdc_GetReopenAborts());
     {
         /* #1234: USB write state, readable over TCP while USB is not
          * answering. UsbWriteStalled=1: a write waited past its timeout (the
