@@ -551,6 +551,7 @@ still produces a one-line manifest.
 | First file in a bucket that is part N of a session configured in that bucket, e.g. `<bucket>/exp-1.csv` beside `<bucket>/exp.csv.mfst` | refused (open-time check (ii), on the owner of the leaf) |
 | First file the session places in a bucket | covered by (i) and (ii), which apply to every target except `<dir>/<name>` |
 | A foreign file with **no** manifest | **truncated**, as on main before #1367: a pre-existing limitation, unchanged |
+| A foreign file whose manifest is at a name **not derived from it**, i.e. renamed or moved on a PC (audit r4) | **truncated**. Introduced by #1367: the removed scan read every manifest's contents, and a name-only check cannot see a renamed one. The other capture's record then fails verification, truthfully |
 
 **Creating** a file at a name that another manifest records is no longer refused by a manifest scan. Some such names are caught by name anyway. A capture named like a part, for example `rec-1.csv` with its own `rec-1.csv.mfst`, makes `rec-1.csv` a taken part name of `rec.csv`, even after its data file is deleted, so a later `rec.csv` session renames. The target-manifest checks above catch others. Where a session does create such a file, nothing is lost: the old record fails against bytes it never described, which is a false corruption report.
 

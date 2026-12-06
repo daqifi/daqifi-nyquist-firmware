@@ -3326,21 +3326,22 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
         }
     }
 
-    /* #1367: NO CHECK AGAINST OTHER CAPTURES' MANIFESTS. #1124 scanned every
+    /* #1367: NO SCAN OF OTHER CAPTURES' MANIFEST CONTENTS. #1124 read every
      * manifest the session's directory layout could reach and refused a target
      * any of them recorded; #1367 removed that scan (its cost and its accepted
-     * residuals outweighed what it covered). Two cases are therefore no longer
-     * refused. In both, the other capture's record FAILS VERIFICATION (wrong
-     * length or CRC), never a false clean result:
+     * residuals outweighed what it covered). Other captures are now found BY
+     * NAME: under ",1", SdPartGuard_Check below asks each existing target's
+     * four derivable owner paths. Two cases are therefore no longer refused.
+     * In both, the other capture's record FAILS VERIFICATION (wrong length or
+     * CRC), never a false clean result:
      *  - creating a file at a name another manifest records, after that data
      *    file was deleted and its manifest kept. Nothing is lost; the record
      *    is a false corruption report against bytes it never described.
-     *  - truncating, under a ",1" grant, a file another manifest also records.
-     *    That capture's data IS lost, and its record's failure is true. The
-     *    grant covers every file this session writes, including rotation
-     *    parts: a ",1" session named exp.csv that rotates onto an existing
-     *    exp-1.csv truncates it, even when exp-1.csv is a separate capture
-     *    with its own manifest.
+     *  - truncating, under a ",1" grant, a file recorded by a manifest whose
+     *    name is NOT derived from that file -- renamed or moved on a PC (audit
+     *    r4). That capture's data IS lost, and its record's failure is true.
+     *    (A manifest at a derived name -- "<file>.mfst", or its owner's -- is
+     *    refused by the guard.)
      * Everything below still refuses as before. */
 
     /* ---- 1. the DATA file ------------------------------------------------

@@ -308,18 +308,33 @@ TEST(scan_dir_grant_ii_same_name_session_in_a_bucket_is_foreign) {
     ASSERT_EQ(scan_dir(&kGrant, true, "DAQiFi/P001", lone, 1, &g, NULL), SDPARTSCAN_DIR_CLEAR);
 }
 
-TEST(scan_dir_grant_stat_fault_and_overflow_are_faults) {
+TEST(scan_dir_grant_stat_fault_is_a_fault) {
     const char *names[] = { "exp-2.csv.mfst" };
     Fs f = { .n = 0, .faultPath = "DAQiFi/exp-2.csv" };
     ASSERT_EQ(scan_dir(&kGrant, false, "DAQiFi", names, 1, &f, NULL), SDPARTSCAN_DIR_FAULT);
+}
+
+TEST(scan_dir_grant_past_capacity_leaves_the_rest_to_the_open_time_check) {
+    /* audit r4: nine orphan part manifests, no data files, refused START as
+     * unreadable. Past SDPARTSCAN_PENDING_MAX the START pass no longer checks
+     * early; the guard at the truncating open still does. */
     const char *many[] = { "exp-1.csv.mfst", "exp-2.csv.mfst", "exp-3.csv.mfst",
                            "exp-4.csv.mfst", "exp-5.csv.mfst", "exp-6.csv.mfst",
                            "exp-7.csv.mfst", "exp-8.csv.mfst", "exp-9.csv.mfst" };
     Fs g = { .n = 0 };
-    ASSERT_EQ(scan_dir(&kGrant, false, "DAQiFi", many, 9, &g, NULL), SDPARTSCAN_DIR_FAULT);
-    /* ...but a foreign one among the first eight still answers FOREIGN */
+    ASSERT_EQ(scan_dir(&kGrant, false, "DAQiFi", many, 9, &g, NULL), SDPARTSCAN_DIR_CLEAR);
+    ASSERT_EQ(g.nAsked, 8u);              /* the first eight are still checked */
+    /* a foreign one among the first eight still answers FOREIGN */
     Fs h = { .exists = { "DAQiFi/exp-3.csv" }, .n = 1 };
     ASSERT_EQ(scan_dir(&kGrant, false, "DAQiFi", many, 9, &h, NULL), SDPARTSCAN_DIR_FOREIGN);
+    Fs l = { .exists = { "DAQiFi/exp-8.csv" }, .n = 1 };   /* the last one held */
+    ASSERT_EQ(scan_dir(&kGrant, false, "DAQiFi", many, 9, &l, NULL), SDPARTSCAN_DIR_FOREIGN);
+    /* the ninth is not checked at START... */
+    Fs k = { .exists = { "DAQiFi/exp-9.csv" }, .n = 1 };
+    ASSERT_EQ(scan_dir(&kGrant, false, "DAQiFi", many, 9, &k, NULL), SDPARTSCAN_DIR_CLEAR);
+    /* ...and is refused when this session's rotation would truncate it */
+    Fs o = { .exists = { "DAQiFi/exp-9.csv", "DAQiFi/exp-9.csv.mfst" }, .n = 2 };
+    ASSERT_EQ(guard(&o, "DAQiFi/exp-9.csv"), SDPARTGUARD_FOREIGN);
 }
 
 TEST(scan_dir_without_grant_only_builds_the_mask) {
@@ -681,7 +696,8 @@ int main(void) {
     RUN(scan_dir_grant_i_part_manifest_with_its_data_is_foreign);
     RUN(scan_dir_grant_i_part_manifest_without_its_data_is_clear);
     RUN(scan_dir_grant_ii_same_name_session_in_a_bucket_is_foreign);
-    RUN(scan_dir_grant_stat_fault_and_overflow_are_faults);
+    RUN(scan_dir_grant_stat_fault_is_a_fault);
+    RUN(scan_dir_grant_past_capacity_leaves_the_rest_to_the_open_time_check);
     RUN(scan_dir_without_grant_only_builds_the_mask);
     RUN(row_L1_part_in_configured_dir_with_its_own_manifest_is_foreign);
     RUN(row_L1_own_part_in_configured_dir_is_allowed_and_ii_is_not_asked);

@@ -239,8 +239,12 @@ static inline void SdPartScan_Fold(SdPartScan_Masks *m, SdPartScan_Kind kind,
  * SdPartScan_DirFinish, which runs after the directory is closed. */
 
 /* ",1": part-name manifests of the base in one directory, whose data file is
- * checked after the directory is closed. More separate captures named
- * "<stem>-<N><ext>" in one directory than this is a FAULT, not a skip. */
+ * checked after the directory is closed. This START-time check is the EARLY
+ * form of the refusal; SdPartGuard_Check at every truncating open is the one
+ * that holds (it asks each existing target's four owner paths). So past this
+ * many separate captures named "<stem>-<N><ext>" in one directory, the rest
+ * are left to that open-time check rather than refusing START (audit r4: nine
+ * orphan manifests, no foreign data, refused START as unreadable). */
 #define SDPARTSCAN_PENDING_MAX 8u
 
 typedef struct {
@@ -268,7 +272,6 @@ typedef struct {
     bool inBucket;            /* this directory is not the configured one */
     uint32_t pending[SDPARTSCAN_PENDING_MAX];
     unsigned nPending;
-    bool pendingOverflow;
     bool sawBaseManifest;     /* (ii): "<stem><ext>.mfst" here, in a bucket */
     bool sawBasePart;         /* (ii): a "<stem>-<N><ext>" here */
     const SdPartScan_Home *home;  /* (i) carried from the configured dir */
@@ -283,7 +286,8 @@ static inline void SdPartScan_DirBegin(SdPartScan_Dir *d, SdPartScan_Masks masks
 }
 
 /* After the configured directory's read: what (i) carries into the buckets.
- * Its overflow is not carried -- SdPartScan_DirFinish already refused it. */
+ * Only the indices it recorded; any past SDPARTSCAN_PENDING_MAX are left to
+ * the open-time check (iii). */
 static inline void SdPartScan_HomeFrom(SdPartScan_Home *h, const SdPartScan_Dir *d) {
     memset(h, 0, sizeof(*h));
     for (unsigned i = 0u; i < d->nPending && i < SDPARTSCAN_PENDING_MAX; i++) {
@@ -323,8 +327,6 @@ static inline void SdPartScan_DirFeed(SdPartScan_Dir *d, const SdPartScan_Query 
     if (kind == SDPARTSCAN_PART_MANIFEST) {
         if (d->nPending < SDPARTSCAN_PENDING_MAX) {
             d->pending[d->nPending++] = part;
-        } else {
-            d->pendingOverflow = true;
         }
     } else if (kind == SDPARTSCAN_BASE_MANIFEST && d->inBucket) {
         d->sawBaseManifest = true;
@@ -346,7 +348,7 @@ typedef SdDefName_Stat (*SdPartScan_StatFn)(const char *path, void *ctx);
 
 /* After the directory is read to the end: under ",1", is a part name of the
  * base here another capture's file? FOREIGN, CLEAR, or FAULT (a stat could not
- * answer, a path did not fit, or too many part-named captures to check).
+ * answer, or a path did not fit).
  *   (ii) "<stem><ext>.mfst" in a BUCKET is a session configured there with our
  *        name, and its parts sit beside it;
  *   (i)  "<stem>-<N><ext>.mfst" is a session named after part N, foreign when
@@ -377,8 +379,7 @@ static inline SdPartScan_DirVerdict SdPartScan_DirFinish(const SdPartScan_Dir *d
         return SDPARTSCAN_DIR_FOREIGN;
     }
     if (stat == NULL || scratch == NULL || scratchLen == 0u) {
-        return (d->nPending == 0u && !d->pendingOverflow) ? SDPARTSCAN_DIR_CLEAR
-                                                          : SDPARTSCAN_DIR_FAULT;
+        return (d->nPending == 0u) ? SDPARTSCAN_DIR_CLEAR : SDPARTSCAN_DIR_FAULT;
     }
     for (unsigned i = 0u; i < d->nPending; i++) {
         const int w = snprintf(scratch, scratchLen, "%s/%.*s-%u%s", dirPath,
@@ -395,7 +396,7 @@ static inline SdPartScan_DirVerdict SdPartScan_DirFinish(const SdPartScan_Dir *d
             return SDPARTSCAN_DIR_FAULT;
         }
     }
-    return d->pendingOverflow ? SDPARTSCAN_DIR_FAULT : SDPARTSCAN_DIR_CLEAR;
+    return SDPARTSCAN_DIR_CLEAR;
 }
 
 /* The walk's probe with the scan folded in: candidate k is TAKEN when bit k

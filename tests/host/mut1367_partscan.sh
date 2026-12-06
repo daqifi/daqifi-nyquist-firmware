@@ -145,9 +145,25 @@ mutant dir_i_fault_ignored \
             return SDPARTSCAN_DIR_FAULT;
         }
     }'
-mutant dir_overflow_is_clear \
-'    return d->pendingOverflow ? SDPARTSCAN_DIR_FAULT : SDPARTSCAN_DIR_CLEAR;' \
-'    return SDPARTSCAN_DIR_CLEAR;'
+# audit r4: past capacity the START pass leaves the rest to the open-time check
+mutant dir_past_capacity_faults \
+'            return SDPARTSCAN_DIR_FAULT;
+        }
+    }
+    return SDPARTSCAN_DIR_CLEAR;
+}' \
+'            return SDPARTSCAN_DIR_FAULT;
+        }
+    }
+    return (d->nPending == SDPARTSCAN_PENDING_MAX) ? SDPARTSCAN_DIR_FAULT : SDPARTSCAN_DIR_CLEAR;
+}'
+mutant dir_capacity_one_short \
+'        if (d->nPending < SDPARTSCAN_PENDING_MAX) {
+            d->pending[d->nPending++] = part;
+        }' \
+'        if (d->nPending + 1u < SDPARTSCAN_PENDING_MAX) {
+            d->pending[d->nPending++] = part;
+        }'
 mutant dir_finish_ignores_grant \
 '    if (!q->granted) {
         return SDPARTSCAN_DIR_CLEAR;
