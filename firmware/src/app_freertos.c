@@ -254,9 +254,13 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
     uint32_t retryCount = 0;
 
     while (transferredLength < dataLen) {
-        /* fw#1361 item 4: a new USB opener aborted this reply; stop writing
-         * the rest of the chunk (the read loop acts on the abort next). */
-        if (!toTcp && sd_card_manager_TransferAbortPending()) {
+        /* fw#1361 item 4: a new USB opener abandoned this reply; send nothing
+         * more of it. The short return ends a tagged GET as "transport gone"
+         * (no padding, no end line); the untagged and LIST loops stop on the
+         * abort, re-requested here as #599 does for a TCP reply (a transfer
+         * start clears the first request). */
+        if (!toTcp && sd_card_manager_UsbReplyAbandoned()) {
+            sd_card_manager_AbortTransfer();
             return transferredLength;
         }
         size_t remaining = dataLen - transferredLength;

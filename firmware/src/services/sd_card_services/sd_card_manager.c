@@ -366,6 +366,16 @@ static SemaphoreHandle_t gSDOpMutex = NULL;
 static bool gLoggedUnmountFail = false;
 // gLoggedWriteBufferTimeout removed — WriteToBuffer is now non-blocking
 static volatile bool gTransferAbortRequested = false;
+/* fw#1361: the USB reply of the current READ/LIST was abandoned by a new USB
+ * opener (sd_card_manager_AbortUsbReply). Unlike an SD:ABORt, nothing more of
+ * it may reach USB: sd_card_manager_DataReadyCB refuses USB output while this
+ * is set (sd_card_manager_UsbReplyAbandoned), so a tagged GET ends as
+ * "transport gone" -- no zero padding, no end line -- instead of padding the
+ * block for a host that is gone. Set together with gTransferAbortRequested,
+ * which stops the untagged and LIST loops. Cleared only where the SD task
+ * picks up the next READ/CRC or LIST request, so it outlives every exit path
+ * of the abandoned one and never reaches the next. */
+static volatile bool gUsbReplyAbandoned = false;
 
 /* #757: true from the instant the old file is closed for a size rotation until
  * the new file's open has resolved. During that window there is no valid file
@@ -956,6 +966,11 @@ static int32_t sd_get_op_read(void *ctx, uint8_t *buf, size_t max) {
 /* Consumes the request, as the untagged loop does. */
 static bool sd_get_op_abort(void *ctx) {
     (void) ctx;
+    if (gUsbReplyAbandoned) {
+        /* fw#1361: not an SD:ABORt. The next emit comes back short and
+         * sd_get_run ends without padding or an end line. */
+        return false;
+    }
     if (gTransferAbortRequested) {
         gTransferAbortRequested = false;
         LOG_E("[SD] Transfer ABORTED (tagged GET)");
@@ -6263,6 +6278,7 @@ void sd_card_manager_ProcessState() {
                 }
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ ||
                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
+                gUsbReplyAbandoned = false;   /* fw#1361: a new request */
                 // READ/CRC: construct filename directly from settings (no splitting).
                 // #724: open the transient operand (opFile), not the logging target.
                 snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
@@ -6462,6 +6478,7 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
                 }
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY) {
+                gUsbReplyAbandoned = false;   /* fw#1361: a new request */
                 // LIST mode doesn't need to open a file, just list the directory
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_LIST_DIR;
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_DELETE_FILE) {
@@ -8591,14 +8608,15 @@ bool sd_card_manager_AbortUsbReply(void) {
     if ((s != NULL) && (s->replyTarget == SD_CARD_REPLY_USB) &&
         ((s->mode == SD_CARD_MANAGER_MODE_READ) ||
          (s->mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY))) {
+        gUsbReplyAbandoned = true;
         gTransferAbortRequested = true;
         return true;
     }
     return false;
 }
 
-bool sd_card_manager_TransferAbortPending(void) {
-    return gTransferAbortRequested;
+bool sd_card_manager_UsbReplyAbandoned(void) {
+    return gUsbReplyAbandoned;
 }
 
 int sd_card_manager_GetFormatStatus(void) {
