@@ -1,0 +1,65 @@
+name: scpi-stream-gate
+
+# #1353 refuses every SCPI command not tagged in the command table while a
+# streaming session is live, through one hook the vendored libscpi parser
+# calls around every callback (SCPI_DispatchEnter / SCPI_DispatchExit). The
+# code is small and the table is large, so the gate is weakened by editing the
+# TABLE -- tagging one more setter, or dropping a stop spelling -- which reads
+# as routine maintenance. tools/lint/scpi_stream_gate.py holds the shape the
+# operator ruled ("outputs allowed, quiet errors"):
+#
+#   - STREAM_OK rows are queries or a DECLARED set of non-queries (the two stop
+#     spellings, the output writes, STATS:CLEar); SESSION rows are exactly the
+#     start family. Both compared in both directions.
+#   - No non-stop STREAM_OK callback reaches pvPortMalloc,
+#     uxTaskGetSystemState, WDRV_*, m2m_*, BQ24297_* or sd_card_manager_*,
+#     walked over #1277's call graph; the few accessors exempted by name are
+#     re-read every run and must stay call-free.
+#   - processCommand gates before the callback, on a branch the refusal cannot
+#     fall through, and the hook prototypes match their definitions.
+#   - Both transports keep a refusal's **ERROR line out of the data stream.
+#
+# The trigger is the whole source tree for the same reason
+# scpi-nonquery-write.yml gives: the reach verdict depends on the entire call
+# graph, and a bus call added to any helper a STREAM_OK callback reaches
+# changes the answer. config/ is inside firmware/src, so the vendored WINC
+# accessors the exemptions rest on are covered too.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'firmware/src/**'
+      - 'tools/lint/scpi_stream_gate.py'
+      # The checker IMPORTS both: the call graph and the table-row rule from
+      # the first, the definition primitives from the second.
+      - 'tools/lint/scpi_nonquery_write.py'
+      - 'tools/lint/cdef.py'
+      - '.github/workflows/scpi-stream-gate.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'firmware/src/**'
+      - 'tools/lint/scpi_stream_gate.py'
+      - 'tools/lint/scpi_nonquery_write.py'
+      - 'tools/lint/cdef.py'
+      - '.github/workflows/scpi-stream-gate.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  stream-gate:
+    name: The mid-stream command gate keeps its declared shape
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Runs first and separately. Every check is applied green to the real
+      # tree and red to a mutant of it, so a pattern that drifted from the
+      # code it pins fails here instead of passing vacuously below.
+      - name: Self-test the checker
+        run: python3 tools/lint/scpi_stream_gate.py --self-test
+
+      - name: Check the mid-stream command gate
+        run: python3 tools/lint/scpi_stream_gate.py

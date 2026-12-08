@@ -72,6 +72,10 @@ typedef enum
 
 char APP_ProgramHexRecord(uint8_t* HexRecord, int32_t totalLen);
 void APP_FlashErase(void);
+/* READ_CRC's CRC of `length` bytes of flash from `address` (see nvm.c). */
+uint16_t APP_ReadFlashCrc(uint32_t address, uint32_t length);
+/* bootloader.c: the CRC APP_CalculateCrc computes, continued from `crc`. */
+uint16_t APP_CalculateCrcFrom(uint16_t crc, const uint8_t *data, uint32_t len);
 void APP_NVMClearError(void);
 
 /* NVM Flash Memory programming

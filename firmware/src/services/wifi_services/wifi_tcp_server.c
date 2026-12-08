@@ -4,6 +4,7 @@
 #include "services/SCPI/SCPIInterface.h"
 #include "Util/Logger.h"
 #include "Util/StreamingBufferPool.h"
+#include "services/streaming.h"  // #1353: Streaming_BeginWifiErrorEcho
 #include "socket.h"
 
 #ifndef min
@@ -112,6 +113,61 @@ static bool TcpServerFlush(void) {
         gpServerData->client.writeBufferLength = WIFI_WBUFFER_SIZE;
     } else if (gpServerData->client.writeBufferLength == 0) {
         return true;
+    }
+
+    // #956: THE authoritative WIFI_TCP_MAX_IN_FLIGHT check.  It used to live
+    // only in our two callers (wifi_tcp_server_WriteBuffer and
+    // wifi_tcp_server_TransmitBufferedData), as plain unlocked reads taken
+    // before either of them acquired wMutex — so two producers could both
+    // observe tcpInFlight == 3, both proceed, and both push, lapping
+    // inflightHead past inflightTail and mis-pairing every later completion.
+    // Those pre-checks remain, but purely as a fast path; correctness is
+    // decided here and nowhere else.
+    //
+    // Ordering — variant (a) of the two candidates: check BEFORE send(), not in
+    // the critical section that already wraps the post-send push.  Re-validating
+    // after send() would be unsound, because a send() already on the wire cannot
+    // be undone: discovering the cap was blown at that point leaves no correct
+    // action (dropping the push under-counts tcpInFlight and loses the size
+    // forever; pushing anyway is the very overflow being guarded).  Refusing
+    // before the send costs nothing — the bytes are still in wCirbuf and the
+    // next drain retries them, exactly as SOCK_ERR_BUFFER_FULL already does.
+    //
+    // Why a snapshot taken here and used by the push a few lines below is not
+    // itself a TOCTOU:
+    //   * Producers are already mutually exclusive.  TcpServerFlush has exactly
+    //     one live caller — CircularBufferToTcpWrite, the wCirbuf process
+    //     callback — and that only runs from inside
+    //     wifi_tcp_server_TransmitBufferedData's wMutex region.  So no second
+    //     task can push between this check and the push.
+    //   * The only other writer of tcpInFlight is the SOCKET_MSG_SEND consumer,
+    //     which exclusively DECREMENTS.  It can therefore only free capacity we
+    //     already decided we had — never consume it.  A refusal that races a
+    //     completion is merely conservative and is retried.
+    // Task context only (streaming_Task pri 6, app_WifiTask pri 2,
+    // lWDRV_WINC_Tasks pri 1 — no ISR reaches here), so taskENTER_CRITICAL and
+    // not the _FROM_ISR variant is correct.
+    {
+        bool ringFull;
+        taskENTER_CRITICAL();
+        ringFull = (gpServerData->client.tcpInFlight >= WIFI_TCP_MAX_IN_FLIGHT);
+        if (ringFull) {
+            gpServerData->client.wifiTcpInflightOverflow++;
+        }
+        taskEXIT_CRITICAL();
+        if (ringFull) {
+            // Back-pressure, not an error: leave writeBufferLength intact so the
+            // retry re-sends the same bytes, and report failure so
+            // CircularBuf_ProcessBytes consumes nothing.
+            //
+            // NOTE this is a real behaviour change, not only an accounting one.
+            // Pre-fix, the racing 5th send still WENT OUT — only the ring slot
+            // it overwrote was corrupted — so the old cap leaked transient
+            // bursts above WIFI_TCP_MAX_IN_FLIGHT.  It is now actually enforced.
+            // The WiFi transport ceilings were fitted against the leaky cap, so
+            // re-validate them at-cap on hardware before trusting them.
+            return false;
+        }
     }
 
     // Non-blocking send: try once, return immediately if WINC buffer is full
@@ -252,8 +308,22 @@ static int SCPI_TCP_Error(scpi_t * context, int_fast16_t err) {
         if (err_str == NULL) {
             err_str = "Unknown";
         }
+        /* #1353: the WiFi twin of SCPI_USB_Error's rule -- while the line
+         * could land inside a WiFi stream, the error stays on the queue and is
+         * not echoed into the data; otherwise the write is counted in flight
+         * so a START cannot arm under it. See SCPI_USB_Error. */
+        bool counted = false;
+        if (!Streaming_BeginWifiErrorEcho(&counted)) {
+            LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
+                          "SCPI Error %d: %.48s (not echoed: WiFi carries the stream)",
+                          (int32_t) err, err_str);
+            return 0;
+        }
         snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
         context->interface->write(context, ip, strlen(ip));
+        if (counted) {
+            Streaming_ExitGatedCommand();
+        }
         // Also log to our Logger so errors appear in SYST:LOG?
         LOG_E("SCPI Error %d: %s\r\n", (int32_t) err, err_str);
     }
@@ -326,11 +396,30 @@ static int microrl_commandComplete(microrl_t* context, size_t commandLen, const 
     }
 
     if (command != NULL && commandLen > 0) {
+        // #914: drain any deferred SD-task failure into THIS context before
+        // dispatching the next command -- must run before SCPI_Input (see
+        // SCPI_DrainDeferredSdError's own comment for why the ordering
+        // matters).
+        SCPI_DrainDeferredSdError(&client->scpiContext);
         return SCPI_Input(&client->scpiContext, command, commandLen);
     }
 
     SYS_DEBUG_MESSAGE(SYS_ERROR_ERROR, "NULL or zero length command.");
     return -1;
+}
+
+/**
+ * fw#1265 round 4: the command line is over -- microrl has run the line's
+ * execute callback and written the next prompt. TCP prints the prompt too
+ * (echoOn is 0, and the prompt gate is `echoOn > -1`, microrl.c
+ * terminal_print_line), so this is the same release point as USB's. Releases
+ * a TAGGED SD:GET that armed as pending on this line.
+ */
+static void microrl_lineDone(microrl_t* context) {
+    wifi_tcp_server_clientContext_t* client = microrl_GetClient(context);
+    if (client != NULL) {
+        SCPI_StorageSDGetLineEnd(&client->scpiContext);
+    }
 }
 
 static int CircularBufferToTcpWrite(uint8_t* buf, uint32_t len) {
@@ -372,6 +461,8 @@ void wifi_tcp_server_Initialize(wifi_tcp_server_context_t *pServerData) {
         gpServerData->client.tcpInFlight = 0;
         gpServerData->client.pendingBufferReset = false;
         gpServerData->client.wifiPartialBytesMissing = 0;
+        gpServerData->client.wifiTcpOverBytesExtra = 0;      // #956
+        gpServerData->client.wifiTcpInflightOverflow = 0;    // #956
         gpServerData->client.wifiWriteBufferRejectedCalls = 0;
         gpServerData->client.wifiWriteBufferRejectedBytes = 0;
         gpServerData->client.inflightHead = 0;
@@ -382,8 +473,12 @@ void wifi_tcp_server_Initialize(wifi_tcp_server_context_t *pServerData) {
             gpServerData->client.inflightSizes[i] = 0;
         }
         microrl_init(&gpServerData->client.console, microrl_echo);
-        microrl_set_echo(&gpServerData->client.console, false);
+        // 0 = echo ON for microrl (only -1 disables; gates test echoOn > -1, microrl.c:290/:624/:766).
+        // Kept at 0, not removed: SYSTem:ECHO? reports echoOn verbatim and TCP hosts read 0.
+        // Passing -1 would disable echo, a wire change for every TCP host (#1268).
+        microrl_set_echo(&gpServerData->client.console, 0);
         microrl_set_execute_callback(&gpServerData->client.console, microrl_commandComplete);
+        microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);
         gpServerData->client.scpiContext = CreateSCPIContext(&scpi_interface,
                                                              &gpServerData->client,
                                                              &gTcpScpiStorage);
@@ -474,6 +569,7 @@ static inline void ResetInflightRing(void) {
     }
 }
 
+
 void wifi_tcp_server_CloseSocket() {
     // The WINC driver's shutdown() automatically closes the socket
     if (gpServerData->client.clientSocket != -1) {
@@ -561,6 +657,27 @@ uint32_t wifi_tcp_server_GetCircularBufferAvailable(void) {
     return CircularBuf_NumBytesAvailable(&gpServerData->client.wCirbuf);
 }
 
+// #1279: bytes queued in the write circular buffer that a write-buffer swap
+// would have to stage (and may drop, #1223).  Unlike
+// wifi_tcp_server_GetCircularBufferAvailable this reads under wMutex (so it is
+// never torn against a producer or the drain) and counts only DELIVERABLE
+// bytes: with no client connected, or a disconnect's reset still deferred
+// (pendingBufferReset), the bytes can never be sent -- the close path discards
+// them anyway -- so they count as 0 rather than make an idle re-partition wait
+// on a ring nobody can drain.
+uint32_t wifi_tcp_server_PendingWriteBytes(void) {
+    if (gpServerData == NULL || gpServerData->client.wMutex == NULL ||
+        gpServerData->client.clientSocket < 0) {
+        return 0u;
+    }
+    xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
+    DrainPendingBufferReset();
+    uint32_t n = (gpServerData->client.clientSocket >= 0)
+            ? CircularBuf_NumBytesAvailable(&gpServerData->client.wCirbuf) : 0u;
+    xSemaphoreGive(gpServerData->client.wMutex);
+    return n;
+}
+
 size_t wifi_tcp_server_GetWriteBuffFreeSize() {
     if (gpServerData->client.clientSocket < 0) {
         return 0;
@@ -612,6 +729,10 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
     // when zero in-flight. Lets streaming task queue a 2nd send while the
     // first is still being radio-TXed by WINC, instead of waiting for
     // SOCKET_MSG_SEND callback delivery latency between every packet.
+    // #956: unlocked read, kept only as a fast path — it avoids taking wMutex
+    // when the ring is obviously full.  It is NOT load-bearing for correctness
+    // any more; TcpServerFlush re-checks the cap under taskENTER_CRITICAL and
+    // refuses for real.  A stale `true` here costs one wasted mutex round-trip.
     if (shouldFlush && gpServerData->client.tcpInFlight < WIFI_TCP_MAX_IN_FLIGHT) {
         wifi_tcp_server_TransmitBufferedData();
     }
@@ -636,6 +757,8 @@ bool wifi_tcp_server_TransmitBufferedData() {
     // (from streaming_Task WriteBuffer trigger or WDRV_WINC_Tasks
     // SOCKET_MSG_SEND chain) drains one packet per call and increments
     // tcpInFlight in TcpServerFlush — the callback is what decrements it.
+    // #956: as in wifi_tcp_server_WriteBuffer, this unlocked read is a fast path
+    // only.  TcpServerFlush owns the authoritative check.
     if (gpServerData->client.tcpInFlight >= WIFI_TCP_MAX_IN_FLIGHT) {
         return false;
     }
@@ -651,6 +774,134 @@ bool wifi_tcp_server_TransmitBufferedData() {
     return true;
 }
 
+void wifi_tcp_server_SendCompleted(int16_t sentBytes) {
+    if (gpServerData == NULL) return;
+    wifi_tcp_server_clientContext_t* client = &gpServerData->client;
+
+    // #362 Step C: consume one ring slot per callback so partial-send
+    // accounting matches the actual send size, not the most-recently-
+    // queued one.
+    uint16_t sendSize = 0;
+    uint32_t errorCount, partialCount;
+    bool isPartial = false;
+    bool isError = false;
+
+    // #1388: the pop and the counter updates share ONE critical section.  A
+    // STATS? snapshot taken between the decrement and the Confirmed update
+    // read the send as neither in flight nor confirmed, which looks drained
+    // with bytes missing.  The re-arm below used to sit in that gap.
+    taskENTER_CRITICAL();
+    if (client->tcpInFlight > 0) {
+        client->tcpInFlight--;
+        sendSize = client->inflightSizes[client->inflightTail];
+        client->inflightTail =
+            (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;
+    }
+    if (sentBytes >= 0) {
+        client->wifiTcpBytesConfirmed += (uint16_t)sentBytes;
+        if (sendSize > 0 && (uint16_t)sentBytes < sendSize) {
+            client->wifiTcpPartialSends++;
+            // #367 diag: track cumulative shortfall to test the
+            // partial-send-loss hypothesis as the gap source.
+            client->wifiPartialBytesMissing +=
+                (uint32_t)(sendSize - (uint16_t)sentBytes);
+            isPartial = true;
+        } else if ((uint16_t)sentBytes > sendSize) {
+            // #956: the arithmetically-impossible direction.  A
+            // completion cannot confirm more bytes than its own send
+            // offered, so any accrual here means this completion was
+            // paired with the wrong ring slot (or, at sendSize == 0,
+            // with no slot at all — either the ring was reset out from
+            // under an outstanding send, or tcpInFlight was 0 so
+            // nothing was popped).
+            //
+            // Deliberately NOT guarded on sendSize > 0, unlike the
+            // partial arm above.  That guard is a no-op there anyway
+            // (an unsigned `sentBytes < 0` can never hold), while here
+            // it would discard exactly the not-in-flight case — and
+            // discarding it would break the identity this counter
+            // exists to restore:
+            //     BytesSent - BytesConfirmed
+            //         == PartialBytesMissing - OverBytesExtra
+            // which needs every confirmed byte to be matched against
+            // whatever sendSize was popped, zero included.
+            client->wifiTcpOverBytesExtra +=
+                (uint32_t)((uint16_t)sentBytes - sendSize);
+        }
+    } else {
+        // The popped sendSize is deliberately charged to NOTHING
+        // here, so it stays in wifiTcpBytesSent with nothing on the
+        // other side.  That is why the identity above holds only
+        // when wifiTcpSendErrors == 0.  See wifiTcpOverBytesExtra in
+        // wifi_tcp_server.h for the full statement and for why it
+        // is not charged to wifiPartialBytesMissing.
+        client->wifiTcpSendErrors++;
+        isError = true;
+    }
+    errorCount = client->wifiTcpSendErrors;
+    partialCount = client->wifiTcpPartialSends;
+    taskEXIT_CRITICAL();
+
+    // Re-arm AFTER popping sendSize from the ring tail — otherwise the new
+    // send writes to head, which can alias tail when the ring is full at cap.
+    wifi_tcp_server_TransmitBufferedData();
+
+    // Log outside critical section using snapshotted counts
+    if (isPartial && partialCount == 1) {
+        LOG_I("WiFi TCP partial send: %d/%u bytes (~23-26 KB/s band expected #500; shortfall not resent, loss status open #935)", (int)sentBytes, (unsigned)sendSize);
+    } else if (isError && errorCount == 1) {
+        LOG_E("WiFi TCP send error: %d", (int)sentBytes);
+    }
+}
+
+void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out) {
+    memset(out, 0, sizeof(*out));
+    if (gpServerData == NULL) return;
+
+    // #1388: under wMutex, so the snapshot cannot fall inside a write-buffer
+    // swap, whose staged bytes neither the ring nor tcpInFlight counts.  See
+    // the header for the full argument.
+    bool locked = (gpServerData->client.wMutex != NULL);
+    if (locked) {
+        xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
+        DrainPendingBufferReset();
+    }
+
+    // 64-bit counters are not atomic on the 32-bit PIC32MZ, and the WINC
+    // driver task updates the send counters without wMutex, so the copy is
+    // also one critical section.
+    taskENTER_CRITICAL();
+    out->bytesSent = gpServerData->client.wifiTcpBytesSent;
+    out->bytesConfirmed = gpServerData->client.wifiTcpBytesConfirmed;
+    out->inFlight = gpServerData->client.tcpInFlight;
+    out->sendErrors = gpServerData->client.wifiTcpSendErrors;
+    out->partialSends = gpServerData->client.wifiTcpPartialSends;
+    out->partialMissing = gpServerData->client.wifiPartialBytesMissing;
+    out->overBytesExtra = gpServerData->client.wifiTcpOverBytesExtra;      // #956
+    out->inflightOverflow = gpServerData->client.wifiTcpInflightOverflow;  // #956
+    out->rejectedCalls = gpServerData->client.wifiWriteBufferRejectedCalls;
+    out->rejectedBytes = gpServerData->client.wifiWriteBufferRejectedBytes;
+    out->cirbufProduced = gpServerData->client.wCirbuf.producedBytes;
+    out->cirbufConsumed = gpServerData->client.wCirbuf.consumedBytes;
+    out->cirbufBufSize = gpServerData->client.wCirbuf.buf_size;
+    // #560/#475 Opt 0 — 32-bit reads (atomic on PIC32MZ), snapshotted
+    // in the same critical section for a consistent view.
+    out->socketOpenFails = gpServerData->socketOpenFails;
+    out->listenFails = gpServerData->listenFails;
+    out->acceptFails = gpServerData->acceptFails;
+    out->acceptRefused = gpServerData->acceptRefused;
+    out->clientForceClosed = gpServerData->clientForceClosed;
+    out->listenReopens = gpServerData->listenReopens;
+    out->listenHardResets = gpServerData->listenHardResets;
+    out->idleClosed = gpServerData->client.idleClosed;  // #676
+    out->listenState = (gpServerData->serverSocket >= 0) ? 1u : 0u;  // 0=closed, 1=open (2=suspect reserved for Opt 2 watchdog)
+    taskEXIT_CRITICAL();
+
+    if (locked) {
+        xSemaphoreGive(gpServerData->client.wMutex);
+    }
+}
+
 bool wifi_tcp_server_ResizeWriteBuffer(uint32_t newSize) {
     if (gpServerData == NULL) return false;
     if (newSize < WIFI_WBUFFER_SIZE) newSize = WIFI_WBUFFER_SIZE;
@@ -660,8 +911,83 @@ bool wifi_tcp_server_ResizeWriteBuffer(uint32_t newSize) {
     return true;
 }
 
-void wifi_tcp_server_SetWriteBuffer(uint8_t* buf, uint32_t size) {
-    if (gpServerData == NULL || buf == NULL || size == 0) return;
+/* #1223: re-pointing the TX ring at a new pool slice must not discard what it
+ * still holds.  It used to: the swap reset insert/remove and zeroed the
+ * counters, so a reply, prompt or pushed `**ERROR` line queued on this
+ * transport -- most visibly the echo of the very SYSTem:STReam:THRoughput /
+ * WIFI:FINd? that asked for the swap -- never reached the client, and nothing
+ * counted it.
+ *
+ * The swap is TWO calls with wMutex held between them, because the queued
+ * bytes can only be read while the OLD slice is still intact:
+ *
+ *   * StreamingBufferPool_Partition only rewrites the pool's offsets
+ *     (StreamingBufferPool.c), so until a subsystem is pointed at its new slice
+ *     every user still writes inside its old, mutually disjoint, one.
+ *   * The FIRST pointer PrepareStreamingBuffers installs is USB's.  A larger
+ *     USB slice overlaps the start of the old WiFi slice, so once USB writes
+ *     there the old WiFi bytes are gone -- and until USB is moved, a WiFi
+ *     slice that now starts lower overlaps the region USB is still writing.
+ *
+ * So BeginWriteBufferSwap runs before the USB swap: it takes wMutex and moves
+ * the queued bytes out of the pool into client.writeBuffer.  SetWriteBuffer
+ * runs after it: it installs the new slice, re-queues those bytes ahead of
+ * anything written later, and only then releases wMutex.  Every wCirbuf
+ * producer and consumer takes wMutex, so none can touch the ring in between.
+ *
+ * client.writeBuffer is free to borrow while wMutex is held: its only reader
+ * and writer is CircularBufferToTcpWrite -> TcpServerFlush, which runs only as
+ * the ring's process callback inside TransmitBufferedData's wMutex region, and
+ * it refills the buffer from the ring on every call, so nothing in it survives
+ * between calls.  send() does not keep the pointer -- hif_send copies the
+ * payload to the WINC before returning (m2m_hif.c, nm_write_block).  It also
+ * lives in gTcpServerContext, not in the pool, so no slice can overlap it.
+ *
+ * It holds WIFI_WBUFFER_SIZE bytes.  With more queued than that, the oldest
+ * WIFI_WBUFFER_SIZE are kept and the rest dropped, as is anything a smaller
+ * new ring cannot take; either way the count goes to LOG_E, never silently.
+ *
+ * Accessed only by the wMutex holder. */
+static uint32_t gSwapStagedLen = 0;      /* bytes parked in client.writeBuffer */
+static uint32_t gSwapDroppedBytes = 0;   /* queued bytes that did not fit it */
+static uint32_t gSwapConnGeneration = 0; /* connection the staged bytes belong to */
+
+/* Moves every queued byte of `ring` into `stage` (oldest first, at most `cap`)
+ * and leaves the ring empty.  Returns the count staged; `*dropped` receives the
+ * count that did not fit.  Pure: the caller provides the exclusion. */
+static uint32_t TxSwap_Stage(CircularBuf_t* ring, uint8_t* stage, uint32_t cap,
+                             uint32_t* dropped) {
+    int err = 0;
+    uint32_t pending = CircularBuf_NumBytesAvailable(ring);
+    /* Copy mode stitches a wrapped ring into one linear run. */
+    uint32_t staged = CircularBuf_ProcessBytes(ring, stage, cap, &err);
+    *dropped = pending - staged;
+    CircularBuf_Reset(ring);
+    return staged;
+}
+
+/* Points `ring` at (buf, size), empty, then re-queues `staged` bytes of
+ * `stage`.  Returns the count a smaller ring could not take.  The callback and
+ * every other field are left as they are, as the swap always did.  Pure: the
+ * caller provides the exclusion. */
+static uint32_t TxSwap_Install(CircularBuf_t* ring, uint8_t* buf, uint32_t size,
+                               uint8_t* stage, uint32_t staged) {
+    ring->buf_ptr = buf;
+    ring->buf_size = size;
+    ring->insertPtr = buf;
+    ring->removePtr = buf;
+    ring->producedBytes = 0;
+    ring->consumedBytes = 0;
+    ring->_ownsMemory = false;
+    uint32_t fit = (staged < size) ? staged : size;
+    if (fit > 0) {
+        (void)CircularBuf_AddBytes(ring, stage, fit);
+    }
+    return staged - fit;
+}
+
+void wifi_tcp_server_BeginWriteBufferSwap(void) {
+    if (gpServerData == NULL || gpServerData->client.wMutex == NULL) return;
 
     // Wait for any in-flight TCP sends to drain before swapping buffers
     TickType_t start = xTaskGetTickCount();
@@ -674,20 +1000,60 @@ void wifi_tcp_server_SetWriteBuffer(uint8_t* buf, uint32_t size) {
     }
 
     xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
-    // Buffer swap completely replaces wCirbuf state below — any pending
-    // deferred reset is implicitly satisfied.  Clear the flag.
-    gpServerData->client.pendingBufferReset = false;
+    /* A close that could not take wMutex left its reset to us (#437).  Apply
+     * it rather than clearing the flag: those bytes belong to a connection
+     * that is gone, and the reset also zeroes tcpInFlight and the in-flight
+     * ring, which merely clearing the flag -- as the swap used to -- did not. */
+    DrainPendingBufferReset();
+    gSwapConnGeneration = gpServerData->client.connGeneration;
+    gSwapStagedLen = TxSwap_Stage(&gpServerData->client.wCirbuf,
+                                  gpServerData->client.writeBuffer,
+                                  WIFI_WBUFFER_SIZE, &gSwapDroppedBytes);
+    gpServerData->client.writeBufferLength = 0;
+    /* wMutex stays HELD: wifi_tcp_server_SetWriteBuffer releases it. */
+}
+
+void wifi_tcp_server_SetWriteBuffer(uint8_t* buf, uint32_t size) {
+    if (gpServerData == NULL || gpServerData->client.wMutex == NULL) return;
+
+    /* Reliable for "does the CALLING task hold it" (FreeRTOS API reference
+     * for xSemaphoreGetMutexHolder), which is the only question asked. */
+    bool begun = (xSemaphoreGetMutexHolder(gpServerData->client.wMutex) ==
+                  xTaskGetCurrentTaskHandle());
+    if (buf == NULL || size == 0) {
+        if (!begun) return;
+        /* Begun but nothing valid to install: keep the current slice, still
+         * re-queue what was staged, and release wMutex. */
+        buf = gpServerData->client.wCirbuf.buf_ptr;
+        size = gpServerData->client.wCirbuf.buf_size;
+    } else if (!begun) {
+        wifi_tcp_server_BeginWriteBufferSwap();
+    }
+
+    /* A close during the swap could not take wMutex and deferred its reset;
+     * a new connection bumps the generation.  Either way the staged bytes have
+     * no recipient any more, so they are discarded, not lost. */
+    bool connGone = gpServerData->client.pendingBufferReset ||
+                    gpServerData->client.connGeneration != gSwapConnGeneration ||
+                    gpServerData->client.clientSocket < 0;
+    uint32_t staged = connGone ? 0u : gSwapStagedLen;
 
     uint32_t oldSize = gpServerData->client.wCirbuf.buf_size;
-    gpServerData->client.wCirbuf.buf_ptr = buf;
-    gpServerData->client.wCirbuf.buf_size = size;
-    gpServerData->client.wCirbuf.insertPtr = buf;
-    gpServerData->client.wCirbuf.removePtr = buf;
-    gpServerData->client.wCirbuf.producedBytes = 0;
-    gpServerData->client.wCirbuf.consumedBytes = 0;
-    gpServerData->client.wCirbuf._ownsMemory = false;
+    uint32_t notRequeued = TxSwap_Install(&gpServerData->client.wCirbuf, buf, size,
+                                          gpServerData->client.writeBuffer, staged);
+    DrainPendingBufferReset();
+    uint32_t dropped = connGone ? 0u : (gSwapDroppedBytes + notRequeued);
+    uint32_t kept = staged - notRequeued;
+    gSwapStagedLen = 0;
+    gSwapDroppedBytes = 0;
+    gpServerData->client.writeBufferLength = 0;
 
     xSemaphoreGive(gpServerData->client.wMutex);
 
-    LOG_I("WiFi circular buffer: %u -> %u bytes", (unsigned)oldSize, (unsigned)size);
+    if (dropped > 0) {
+        LOG_E("WiFi buffer swap: dropped %u of %u queued TCP bytes (#1223)",
+              (unsigned)dropped, (unsigned)(dropped + kept));
+    }
+    LOG_I("WiFi circular buffer: %u -> %u bytes, %u queued kept",
+          (unsigned)oldSize, (unsigned)size, (unsigned)kept);
 }

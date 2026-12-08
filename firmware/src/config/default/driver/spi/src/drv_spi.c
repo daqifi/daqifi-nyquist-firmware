@@ -85,6 +85,92 @@ static inline void lDRV_SPI_CountReject(volatile uint32_t *ctr)
     taskEXIT_CRITICAL();
 }
 
+/* DAQiFi addition (#1234): see drv_spi.h. Instance 0 only (the shared bus).
+ * Written at the lock's two edges in DRV_SPI_ExclusiveUse, each in a short
+ * critical section, so GetLockTiming's snapshot never tears. gSpiLongHolds
+ * also picks the ring slot. */
+static bool             gSpiHoldActive = false;
+static TickType_t       gSpiHoldStart = 0;
+static uint32_t         gSpiLongHolds = 0;
+static uint32_t         gSpiLongHoldMaxMs = 0;
+static DRV_SPI_HOLD_REC gSpiLongRing[DRV_SPI_LONG_HOLD_RING_LEN];
+
+/* Each reads the tick INSIDE its critical section: the tick ISR is masked
+ * there, so the tick and the hold state belong to one instant. Read before
+ * entering, a lock taken in between would leave now < gSpiHoldStart and the
+ * unsigned age would wrap to ~4.29e9 ms. */
+static void lDRV_SPI_HoldBegin(void)
+{
+    taskENTER_CRITICAL();
+    gSpiHoldStart = xTaskGetTickCount();
+    gSpiHoldActive = true;
+    taskEXIT_CRITICAL();
+}
+
+static void lDRV_SPI_HoldEnd(void)
+{
+    taskENTER_CRITICAL();
+    const TickType_t now = xTaskGetTickCount();
+    /* Unsigned subtraction: right across the tick wrap. */
+    const uint32_t durMs = (uint32_t)(now - gSpiHoldStart) * portTICK_PERIOD_MS;
+    gSpiHoldActive = false;
+    if (durMs >= DRV_SPI_LONG_HOLD_MS)
+    {
+        DRV_SPI_HOLD_REC* rec = &gSpiLongRing[gSpiLongHolds % DRV_SPI_LONG_HOLD_RING_LEN];
+        rec->startMs = (uint32_t)gSpiHoldStart * portTICK_PERIOD_MS;
+        rec->durMs = durMs;
+        gSpiLongHolds++;
+        if (durMs > gSpiLongHoldMaxMs)
+        {
+            gSpiLongHoldMaxMs = durMs;
+        }
+    }
+    taskEXIT_CRITICAL();
+}
+
+void DRV_SPI_GetLockTiming( DRV_SPI_LOCK_TIMING* const out )
+{
+    uint32_t n, first, i;
+
+    if (out == NULL)
+    {
+        return;
+    }
+    /* A fixed 32-word copy with interrupts masked: about a microsecond, and
+     * only when SPIBus:STATs? is queried, never at a lock edge. */
+    taskENTER_CRITICAL();
+    const TickType_t now = xTaskGetTickCount();
+    out->longHolds = gSpiLongHolds;
+    out->longHoldMaxMs = gSpiLongHoldMaxMs;
+    out->heldForMs = gSpiHoldActive ?
+            (uint32_t)(now - gSpiHoldStart) * portTICK_PERIOD_MS : 0U;
+    n = (gSpiLongHolds < DRV_SPI_LONG_HOLD_RING_LEN) ? gSpiLongHolds : DRV_SPI_LONG_HOLD_RING_LEN;
+    first = gSpiLongHolds - n;             /* sequence number of the oldest kept */
+    for (i = 0; i < n; i++)
+    {
+        out->ring[i] = gSpiLongRing[(first + i) % DRV_SPI_LONG_HOLD_RING_LEN];
+    }
+    out->ringCount = n;
+    taskEXIT_CRITICAL();
+}
+
+void DRV_SPI_LockTimingReset( void )
+{
+    uint32_t i;
+
+    taskENTER_CRITICAL();
+    gSpiHoldActive = false;
+    gSpiHoldStart = 0;
+    gSpiLongHolds = 0;
+    gSpiLongHoldMaxMs = 0;
+    for (i = 0; i < DRV_SPI_LONG_HOLD_RING_LEN; i++)
+    {
+        gSpiLongRing[i].startMs = 0;
+        gSpiLongRing[i].durMs = 0;
+    }
+    taskEXIT_CRITICAL();
+}
+
 void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
                                uint32_t *lockFail, uint32_t *queueFull)
 {
@@ -185,6 +271,77 @@ bool DRV_SPI_IsExclusiveHolder(const DRV_HANDLE handle)
     return inExclusive && (holder == (uint32_t)handle);
 }
 
+
+/* DAQiFi addition (#1217): see drv_spi.h. */
+bool DRV_SPI_TransferIsPending(const DRV_HANDLE handle, const DRV_SPI_TRANSFER_HANDLE xfer)
+{
+    const DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+    const DRV_SPI_OBJ* dObj;
+    const DRV_SPI_TRANSFER_OBJ* pool;
+    uint32_t i;
+
+    if ((clientObj == NULL) || (xfer == DRV_SPI_TRANSFER_HANDLE_INVALID))
+    {
+        return false;
+    }
+    dObj = &gDrvSPIObj[clientObj->drvIndex];
+    pool = dObj->transferObjPool;
+    for (i = 0; i < dObj->transferObjPoolSize; i++)
+    {
+        if (pool[i].inUse && (pool[i].transferHandle == xfer))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* DAQiFi addition (#1255): see drv_spi.h. */
+bool DRV_SPI_ClientHasPending(const DRV_HANDLE handle)
+{
+    const DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+    const DRV_SPI_OBJ* dObj;
+    const DRV_SPI_TRANSFER_OBJ* pool;
+    uint32_t i;
+
+    if (clientObj == NULL)
+    {
+        return false;
+    }
+    dObj = &gDrvSPIObj[clientObj->drvIndex];
+    pool = dObj->transferObjPool;
+    for (i = 0; i < dObj->transferObjPoolSize; i++)
+    {
+        if (pool[i].inUse && (pool[i].clientHandle == handle))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* DAQiFi addition (#1255): see drv_spi.h. */
+void DRV_SPI_ChipSelectHold(const DRV_HANDLE handle, bool hold)
+{
+    DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+
+    if (clientObj == NULL)
+    {
+        return;
+    }
+    clientObj->holdCs = hold;
+    if (!hold && (clientObj->setup.chipSelect != SYS_PORT_PIN_NONE))
+    {
+        if (clientObj->setup.csPolarity == DRV_SPI_CS_POLARITY_ACTIVE_LOW)
+        {
+            SYS_PORT_PinSet(clientObj->setup.chipSelect);
+        }
+        else
+        {
+            SYS_PORT_PinClear(clientObj->setup.chipSelect);
+        }
+    }
+}
 
 // *****************************************************************************
 // *****************************************************************************
@@ -398,6 +555,7 @@ static DRV_SPI_TRANSFER_OBJ* lDRV_SPI_FreeTransferObjGet(DRV_SPI_CLIENT_OBJ* cli
         {
             pTransferObj[index].inUse = true;
             pTransferObj[index].next = NULL;
+            pTransferObj[index].noCs = false;
 
             /* Generate a unique buffer handle consisting of an incrementing
              * token counter, driver index and the buffer index.
@@ -653,8 +811,8 @@ static void lDRV_SPI_UpdateTransferSetupAndAssertCS(
         clientObj->setupChanged = false;
     }
 
-    /* Assert chip select if configured */
-    if(clientObj->setup.chipSelect != SYS_PORT_PIN_NONE)
+    /* Assert chip select if configured (#1255: never for a no-CS transfer) */
+    if((clientObj->setup.chipSelect != SYS_PORT_PIN_NONE) && !transferObj->noCs)
     {
         if (clientObj->setup.csPolarity == DRV_SPI_CS_POLARITY_ACTIVE_LOW)
         {
@@ -690,7 +848,7 @@ static void lDRV_SPI_PlibCallbackHandler(uintptr_t contextHandle)
     [transferObj->clientHandle & DRV_SPI_INDEX_MASK];
 
     /* De-assert Chip Select if it is defined by user */
-    if(clientObj->setup.chipSelect != SYS_PORT_PIN_NONE)
+    if((clientObj->setup.chipSelect != SYS_PORT_PIN_NONE) && !clientObj->holdCs && !transferObj->noCs)
     {
         if (clientObj->setup.csPolarity == DRV_SPI_CS_POLARITY_ACTIVE_LOW)
         {
@@ -793,6 +951,10 @@ static bool DRV_SPI_ExclusiveUse( const DRV_HANDLE handle, bool useExclusive )
                     dObj->exclusiveUseClientHandle = handle;
                     dObj->exclusiveUseCntr++;
                     isSuccess = true;
+                    if (clientObj->drvIndex == DRV_SPI_INDEX_0)
+                    {
+                        lDRV_SPI_HoldBegin();   /* #1234: free -> held */
+                    }
                 }
             }
         }
@@ -807,6 +969,10 @@ static bool DRV_SPI_ExclusiveUse( const DRV_HANDLE handle, bool useExclusive )
                     {
                         dObj->exclusiveUseClientHandle = DRV_HANDLE_INVALID;
                         dObj->drvInExclusiveMode = false;
+                        if (clientObj->drvIndex == DRV_SPI_INDEX_0)
+                        {
+                            lDRV_SPI_HoldEnd();   /* #1234: held -> free */
+                        }
 
                         (void) OSAL_MUTEX_Unlock( &dObj->mutexExclusiveUse);
                     }
@@ -893,7 +1059,7 @@ static void lDRV_SPI_RX_DMA_CallbackHandler(
         }
 
         /* Transfer complete. De-assert Chip Select if it is defined by user. */
-        if(clientObj->setup.chipSelect != SYS_PORT_PIN_NONE)
+        if((clientObj->setup.chipSelect != SYS_PORT_PIN_NONE) && !clientObj->holdCs && !transferObj->noCs)
         {
             if (clientObj->setup.csPolarity == DRV_SPI_CS_POLARITY_ACTIVE_LOW)
             {
@@ -1155,6 +1321,7 @@ DRV_HANDLE DRV_SPI_Open(
             clientObj->context              = 0U;
             clientObj->setup.chipSelect     = SYS_PORT_PIN_NONE;
             clientObj->setupChanged         = false;
+            clientObj->holdCs               = false;
             clientObj->drvIndex             = drvIndex;
 
             return clientObj->clientHandle;
@@ -1203,6 +1370,10 @@ void DRV_SPI_Close( DRV_HANDLE handle )
     /* Release the mutex if the client being closed was using the driver in exclusive mode */
     if (dObj->exclusiveUseClientHandle == handle)
     {
+        if (dObj->drvInExclusiveMode && (clientObj->drvIndex == DRV_SPI_INDEX_0))
+        {
+            lDRV_SPI_HoldEnd();   /* #1234: held -> free, by close */
+        }
         dObj->drvInExclusiveMode = false;
         dObj->exclusiveUseCntr = 0;
         dObj->exclusiveUseClientHandle = DRV_HANDLE_INVALID;
@@ -1292,13 +1463,16 @@ bool DRV_SPI_TransferSetup (
     return isSuccess;
 }
 
-void DRV_SPI_WriteReadTransferAdd (
+/* #1255: the body of DRV_SPI_WriteReadTransferAdd, with noCs for
+ * DRV_SPI_WriteTransferAddNoCs. */
+static void lDRV_SPI_TransferAdd (
     const DRV_HANDLE handle,
     void* pTransmitData,
     size_t txSize,
     void* pReceiveData,
     size_t rxSize,
-    DRV_SPI_TRANSFER_HANDLE* const transferHandle
+    DRV_SPI_TRANSFER_HANDLE* const transferHandle,
+    bool noCs
 )
 {
     DRV_SPI_CLIENT_OBJ* clientObj = (DRV_SPI_CLIENT_OBJ*)NULL;
@@ -1354,6 +1528,24 @@ void DRV_SPI_WriteReadTransferAdd (
             return;
         }
 
+        /* #1255: check exclusive use again under the queue lock. The check
+         * above is not atomic with the enqueue: preempted between the two, this
+         * client could queue a transfer after another client took exclusive use
+         * and asserted (and is now holding) its chip select. An exclusive holder
+         * sets drvInExclusiveMode before it queues anything, and queueing takes
+         * this lock, so a transfer admitted here is ahead of all of its. */
+        if ((dObj->drvInExclusiveMode == true) && (dObj->exclusiveUseClientHandle != handle))
+        {
+            lDRV_SPI_CountReject(&gSpiRejExclusive);
+            if (gSpiAddRejectLogs < 8) {
+                gSpiAddRejectLogs++;
+            LOG_E("SPIADD reject: exclusive (recheck) holder=%08lx me=%08lx",
+                          (unsigned long)dObj->exclusiveUseClientHandle, (unsigned long)handle);
+            }
+            lDRV_SPI_ResourceUnlock(dObj);
+            return;
+        }
+
         /* Get a free transfer object */
         transferObj = lDRV_SPI_FreeTransferObjGet(clientObj);
 
@@ -1378,6 +1570,7 @@ void DRV_SPI_WriteReadTransferAdd (
         transferObj->currentState   = DRV_SPI_TRANSFER_OBJ_IS_IN_QUEUE;
         transferObj->event          = DRV_SPI_TRANSFER_EVENT_PENDING;
         transferObj->clientHandle   = handle;
+        transferObj->noCs           = noCs;
 
         if (clientObj->setup.dataBits == DRV_SPI_DATA_BITS_8)
         {
@@ -1423,6 +1616,18 @@ void DRV_SPI_WriteReadTransferAdd (
     }
 }
 
+void DRV_SPI_WriteReadTransferAdd (
+    const DRV_HANDLE handle,
+    void* pTransmitData,
+    size_t txSize,
+    void* pReceiveData,
+    size_t rxSize,
+    DRV_SPI_TRANSFER_HANDLE* const transferHandle
+)
+{
+    lDRV_SPI_TransferAdd(handle, pTransmitData, txSize, pReceiveData, rxSize, transferHandle, false);
+}
+
 void DRV_SPI_WriteTransferAdd (
     const   DRV_HANDLE  handle,
     void*   pTransmitData,
@@ -1431,6 +1636,17 @@ void DRV_SPI_WriteTransferAdd (
 )
 {
     DRV_SPI_WriteReadTransferAdd(handle, pTransmitData, txSize, NULL, 0, transferHandle);
+}
+
+/* DAQiFi addition (#1255): see drv_spi.h. */
+void DRV_SPI_WriteTransferAddNoCs (
+    const   DRV_HANDLE  handle,
+    void*   pTransmitData,
+    size_t  txSize,
+    DRV_SPI_TRANSFER_HANDLE* const transferHandle
+)
+{
+    lDRV_SPI_TransferAdd(handle, pTransmitData, txSize, NULL, 0, transferHandle, true);
 }
 
 void DRV_SPI_ReadTransferAdd (

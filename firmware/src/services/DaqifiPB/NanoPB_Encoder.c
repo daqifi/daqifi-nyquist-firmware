@@ -14,6 +14,7 @@
 #include "encoder.h"
 #include "NanoPB_Encoder.h"
 #include "services/daqifi_settings.h"
+#include "services/wifi_services/wifi_manager.h"
 #include "HAL/TimerApi/TimerApi.h"
 #include "state/board/BoardConfig.h"
 #include "HAL/DIO.h"
@@ -50,7 +51,8 @@
     PB_TAG1_SIZE + PB_VARINT32_MAX +             /* field 2: packed length */ \
     (PB_AIN_MAX_COUNT * PB_VARINT32_MAX) +       /* field 2: sint32 values */\
     PB_TAG1_SIZE + 1 + PB_DIO_DATA_MAX +         /* field 5: digital_data */ \
-    PB_TAG2_SIZE + 1 + PB_DIO_DIR_MAX            /* field 37: port_dir */    \
+    PB_TAG2_SIZE + 1 + PB_DIO_DIR_MAX +          /* field 37: port_dir */    \
+    PB_TAG2_SIZE + PB_VARINT32_MAX               /* field 76: ain mask (#62) */\
 )
 
 /**
@@ -866,7 +868,8 @@ size_t Nanopb_Encode(tBoardData* state,
                 /**
                  * @brief Encodes the resolution of private analog input channels.
                  *
-                 * This tag stores the resolution (in bits) of private analog input channels,
+                 * This tag stores the resolution as a CODE COUNT, not a bit width (the MC12b
+                 * emits 4096 for its 12-bit converter), for private analog input channels,
                  * based on the ADC configuration for the MC12b module.
                  */
 
@@ -1173,7 +1176,9 @@ size_t Nanopb_Encode(tBoardData* state,
             case DaqifiOutMessage_ssid_tag:
             {
                 wifi_manager_settings_t* wifiSettings = &state->wifiSettings;
-                size_t len = min(strlen(wifiSettings->ssid), WDRV_WINC_MAX_SSID_LEN);
+                // #1266: leave the field empty while the MAC suffix is pending.
+                size_t len = wifi_manager_IsDefaultSsidSuffixPending(wifiSettings->ssid) ? 0 :
+                        min(strlen(wifiSettings->ssid), WDRV_WINC_MAX_SSID_LEN);
                 memcpy(message.ssid, wifiSettings->ssid, len);
                 message.ssid[len] = '\0';
 
@@ -1287,11 +1292,13 @@ void int2PBByteArray(const size_t integer,
  *
  * WHY THIS EXISTS:
  * ----------------
- * DaqifiOutMessage has 65 fields, but streaming only uses 4 of them
- * (timestamp, analog data, digital data, digital port direction).
- * The standard nanopb pb_encode_delimited() must iterate ALL 65 field
- * descriptors twice (sizing pass + encoding pass) even when only 4 have
- * data. This took 248us per encode on PIC32MZ@200MHz.
+ * DaqifiOutMessage has dozens of fields (see DaqifiOutMessage.proto), but
+ * streaming only uses 5 of them (timestamp, analog data, the analog
+ * valid-channel mask #62, digital data, digital port direction).
+ * The standard nanopb pb_encode_delimited() must iterate ALL the field
+ * descriptors twice (sizing pass + encoding pass) even when only a few have
+ * data. This took 248us per encode on PIC32MZ@200MHz (measured when the
+ * message had 65 fields).
  *
  * This fast encoder writes protobuf wire-format bytes directly for just
  * the streaming fields, reducing encode time to ~10-20us (~15x speedup).
@@ -1299,8 +1306,8 @@ void int2PBByteArray(const size_t integer,
  * WHY NOT A SEPARATE PROTO MESSAGE:
  * ---------------------------------
  * An alternative would be defining a small `DaqifiStreamMessage` with
- * only the 4 streaming fields. nanopb would iterate 4 descriptors instead
- * of 65, taking ~30-50us. However:
+ * only the streaming fields. nanopb would iterate a handful of descriptors
+ * instead of all of them, taking ~30-50us. However:
  *   - Still requires zero-initializing and populating a struct (~100 bytes)
  *   - Still has per-field function pointer dispatch overhead
  *   - Adds a second message type for clients to handle
@@ -1320,6 +1327,8 @@ void int2PBByteArray(const size_t integer,
  *     [zigzag varint] [zigzag varint]... <- packed sint32 channel values
  *   [0x2A] [varint: len] [bytes]       <- field 5: digital_data (optional)
  *   [0xAA 0x02] [varint: len] [bytes]  <- field 37: digital_port_dir (optional)
+ *   [0xE0 0x04] [varint: mask]         <- field 76: analog_in_data_mask (#62),
+ *                                         ONLY on a short analog_in_data
  *
  * Fields use the same tag numbers as DaqifiOutMessage, so any client
  * decoding DaqifiOutMessage will correctly parse these messages. Fields
@@ -1336,8 +1345,8 @@ void int2PBByteArray(const size_t integer,
  *   - PB_OSTREAM_SIZING  : null stream that counts bytes without writing
  *
  * The two-pass pattern (size then encode) matches how nanopb implements
- * pb_encode_delimited() internally, but only touches 2-4 fields instead
- * of 65.
+ * pb_encode_delimited() internally, but only touches the 2-5 streaming
+ * fields instead of all of them.
  *
  * WHEN TO MODIFY THIS CODE:
  * -------------------------
@@ -1376,7 +1385,11 @@ void int2PBByteArray(const size_t integer,
  * @param stream    nanopb output stream (sizing or buffer-backed)
  * @param timestamp Sample set timestamp (ISR trigger time from hardware timer)
  * @param ainData   Array of raw ADC values (sint32, zigzag-encoded on wire)
- * @param ainCount  Number of values in ainData (= number of enabled channels)
+ * @param ainCount  Number of values in ainData (the VALID channels this tick;
+ *                  equals ainEnabledCount unless a channel missed its sample)
+ * @param ainValidMask  Bit j set = the j-th ENABLED channel is in ainData (#62)
+ * @param ainEnabledCount  Number of enabled channels; tag 76 is emitted only
+ *                  when ainCount differs from it
  * @param dioData   Digital I/O sample bytes (2 bytes, LSB=ch0), or NULL
  * @param dioSize   Size of dioData (0 if no DIO data)
  * @param dioDir    Digital port direction bitmap bytes, or NULL
@@ -1386,6 +1399,7 @@ void int2PBByteArray(const size_t integer,
 static bool encode_streaming_fields(pb_ostream_t *stream,
         uint32_t timestamp,
         const int32_t* ainData, size_t ainCount,
+        uint32_t ainValidMask, size_t ainEnabledCount,
         const uint8_t* dioData, size_t dioSize,
         const uint8_t* dioDir, size_t dioDirSize) {
 
@@ -1427,6 +1441,23 @@ static bool encode_streaming_fields(pb_ostream_t *stream,
         }
     }
 
+    /* Field 76: analog_in_data_mask (uint32, varint) -- #62.
+     * Emitted ONLY when analog_in_data is short (a channel had no valid
+     * sample this tick, e.g. a T1 ARDY miss), so a client can tell WHICH
+     * channels are present instead of misassigning values. A message with a
+     * full analog_in_data omits it, so that wire is byte-for-byte what it was
+     * before this field existed, and a client that has never heard of tag 76
+     * skips it as an unknown field. A message with NO analog_in_data (the
+     * standalone DIO message) carries no tag 76 either. ainCount > 0 with
+     * ainCount != ainEnabledCount implies a non-zero mask: ainCount is the
+     * popcount of ainValidMask by construction in the caller. */
+    if (ainCount > 0 && ainCount != ainEnabledCount) {
+        if (!pb_encode_tag(stream, PB_WT_VARINT, DaqifiOutMessage_analog_in_data_mask_tag))
+            return false;
+        if (!pb_encode_varint(stream, ainValidMask))
+            return false;
+    }
+
     /* Field 5: digital_data (bytes, wire type 2 = length-delimited)
      * 2-byte bitmap: bit N = digital channel N value (LSB = ch0). */
     if (dioData != NULL && dioSize > 0) {
@@ -1465,6 +1496,8 @@ static bool encode_streaming_fields(pb_ostream_t *stream,
  * @param timestamp Sample set timestamp
  * @param ainData   ADC channel values array, or NULL if no AIN data
  * @param ainCount  Number of AIN values (0 if no AIN data)
+ * @param ainValidMask  Valid-channel bitmask (#62); see encode_streaming_fields
+ * @param ainEnabledCount  Number of enabled channels (#62)
  * @param dioData   Digital I/O sample bytes, or NULL
  * @param dioSize   Size of dioData
  * @param dioDir    Digital port direction bytes, or NULL
@@ -1475,13 +1508,15 @@ static size_t encode_streaming_msg_delimited(
         uint8_t* pBuffer, size_t buffSize,
         uint32_t timestamp,
         const int32_t* ainData, size_t ainCount,
+        uint32_t ainValidMask, size_t ainEnabledCount,
         const uint8_t* dioData, size_t dioSize,
         const uint8_t* dioDir, size_t dioDirSize) {
 
     /* Pass 1: calculate inner message size without writing */
     pb_ostream_t sizestream = PB_OSTREAM_SIZING;
     if (!encode_streaming_fields(&sizestream, timestamp,
-            ainData, ainCount, dioData, dioSize, dioDir, dioDirSize)) {
+            ainData, ainCount, ainValidMask, ainEnabledCount,
+            dioData, dioSize, dioDir, dioDirSize)) {
         LOG_E_SESSION(LOG_SESSION_NANOPB_FAIL, "NanoPB: streaming size pass failed");
         return 0;
     }
@@ -1493,7 +1528,8 @@ static size_t encode_streaming_msg_delimited(
         return 0;
     }
     if (!encode_streaming_fields(&stream, timestamp,
-            ainData, ainCount, dioData, dioSize, dioDir, dioDirSize)) {
+            ainData, ainCount, ainValidMask, ainEnabledCount,
+            dioData, dioSize, dioDir, dioDirSize)) {
         LOG_E_SESSION(LOG_SESSION_NANOPB_FAIL, "NanoPB: streaming encode failed");
         return 0;
     }
@@ -1522,7 +1558,10 @@ static size_t encode_streaming_msg_delimited(
  * @param state     Board data (provides DIO sample queue, stream trigger stamp)
  * @param fields    NanopbFlagsArray indicating which field tags to encode
  *                  (typically: msg_time_stamp, analog_in_data, digital_data,
- *                  digital_port_dir — set up in streaming.c)
+ *                  digital_port_dir — set up in streaming.c). Field 76
+ *                  (analog_in_data_mask) is not flag-driven: it is emitted
+ *                  per message, only when that message's analog_in_data is
+ *                  short.
  * @param pBuffer   Output buffer for encoded protobuf messages
  * @param buffSize  Available space in output buffer
  * @return Total bytes written (may contain multiple delimited messages), or 0 on error
@@ -1568,7 +1607,7 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
 
         /* Build port direction bitmap (1=input per channel) */
         uint32_t dirData = 0;
-        for (uint32_t x = 0; x < pBoardConfig->DIOChannels.Size && x < 32; x++) {
+        for (uint32_t x = 0; x < pBoardConfig->DIOChannels.Size && x < MAX_DIO_CHANNEL; x++) {
             dirData |= ((uint32_t)pRuntimeDIOChannels->Data[x].IsInput << x);
         }
         for (size_t y = 0; y < sizeof(dioDir); y++) {
@@ -1586,6 +1625,8 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
     bool dioIncluded = false;
 
     if (hasAIN) {
+        _Static_assert(MAX_AIN_PUBLIC_CHANNELS < 32,
+                       "#62: the valid-mask shift needs chCount < 32");
         uint32_t queueSize = AInSampleList_Size();
         AInPublicSampleList_t *pPublicSampleList;
 
@@ -1630,6 +1671,14 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
                 count++;
             }
 
+            /* #62: capture before the list returns to the pool. Bit j is the
+             * j-th enabled channel; mask off bits at or above chCount so a
+             * stale high bit can never claim a channel that is not enabled.
+             * chCount <= MAX_AIN_PUBLIC_CHANNELS (clamped above), so the
+             * shift below is defined (asserted just before this loop). */
+            uint32_t validMaskForMsg = pPublicSampleList->validMask &
+                    ((1u << chCount) - 1u);
+
             AInSampleList_FreeToPool(pPublicSampleList);
 
             if (count > 0) {
@@ -1643,12 +1692,24 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
                 size_t written = encode_streaming_msg_delimited(
                     pBuffer + bufferOffset, buffSize - bufferOffset,
                     timestamp, values, count,
+                    validMaskForMsg, chCount,
                     dioV, dioS, dioD, dioDS);
 
                 if (written == 0) {
                     LOG_E("[PB] Encode failed: buf=%u off=%u max=%u ch=%u",
                           (unsigned)buffSize, (unsigned)bufferOffset,
                           (unsigned)STREAMING_MSG_MAX_SIZE, (unsigned)count);
+                    /* #970: this message's samples are ALREADY DESTROYED. The
+                     * AIN sample was popped at the top of this iteration and
+                     * freed to the pool above, before the serializer result was
+                     * known, so exactly one AIN sample dies here -- plus the DIO
+                     * sample when this is the message carrying it (dioS > 0).
+                     * Book them, because the caller cannot: this returns a
+                     * NON-ZERO bufferOffset whenever an earlier message
+                     * succeeded, so streaming.c's `encoded == 0` arm is not even
+                     * reached. That is why the removed generic increment was
+                     * never a substitute for reporting here. */
+                    Streaming_ReportEncoderSampleLoss((dioS > 0) ? 2u : 1u);
                     return bufferOffset > 0 ? bufferOffset : 0;
                 }
                 bufferOffset += written;
@@ -1665,11 +1726,18 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
     if (!dioIncluded && dioSize > 0) {
         size_t written = encode_streaming_msg_delimited(
             pBuffer + bufferOffset, buffSize - bufferOffset,
-            dioTimestamp, NULL, 0,
+            dioTimestamp, NULL, 0, 0, 0,
             dioValues, dioSize, dioDir, dioDirSize);
 
         if (written > 0) {
             bufferOffset += written;
+        } else {
+            /* #970: the DIO sample was popped into dioValues at the top of this
+             * function and cannot be put back, so a zero return destroys it.
+             * This arm previously had no else at all: no counter, no log. */
+            Streaming_ReportEncoderSampleLoss(1u);
+            LOG_E_SESSION(LOG_SESSION_PB_DIO_DESTROYED,
+                "PB: standalone DIO encode produced 0 bytes - sample destroyed");
         }
     }
 

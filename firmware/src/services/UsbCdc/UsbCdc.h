@@ -99,6 +99,27 @@ extern "C" {
          * volatile + single-writer-per-context plain bool store (no RMW). */
         volatile bool writeStalled;
 
+        /** fw#1361: CONFIGURED arrived (a fresh enumeration, possibly while the
+         * old session's state was still set). The USB task discards the stale
+         * read and the undelivered write backlog before the new session. */
+        volatile bool sessionReset;
+
+        /** fw#1361: which enumeration a received command belongs to.
+         * sessionEpoch is incremented by CONFIGURED; readEpoch is stamped by
+         * READ_COMPLETE when it posts a length. Both are written only by those
+         * USB events, so the stamp records whether the data arrived before or
+         * after the latest CONFIGURED. The USB task's session reset discards a
+         * buffered command only when its stamp is older. */
+        volatile uint32_t sessionEpoch;
+        volatile uint32_t readEpoch;
+
+        /** fw#1361 item 4: DTR went 0 -> 1 (a host opened the port). Set by
+         * the CDC event handler, consumed by the USB task: a USB SD transfer
+         * still running for the previous opener is aborted and the previous
+         * session's in-flight write and queued bytes are dropped, so the new
+         * opener does not receive the old file's tail. */
+        volatile bool dtrOpenEdge;
+
         /** Break data */
         uint16_t breakData;
 
@@ -192,6 +213,13 @@ extern "C" {
      */
     size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len);
 
+    /** fw#1361: UsbCdc_WriteToBuffer for the default client, except that
+     *  nothing is queued (returns 0) if refuse() is true when checked under the
+     *  write mutex. The reopen recovery marks an SD reply abandoned before it
+     *  resets the queue under that mutex, so a reply chunk can never be queued
+     *  after the reset. Same all-or-nothing, non-blocking contract. */
+    size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void));
+
     /**
      * Writes to the default (only) client
      * @param data The data to write
@@ -225,6 +253,23 @@ extern "C" {
  *  (WRITE_COMPLETE events) since boot - the wire-side twin of
  *  SdBytesWritten. */
 uint64_t UsbCdc_GetWireBytesSent(void);
+
+/** #1234: the #525 write-stall latch, its in-flight transfer and the latch's
+ *  age in ms (0 when clear), read in one critical section. */
+void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs);
+
+/** fw#1361: bytes of a previous opener's reply discarded when a new host
+ *  opened the port (the in-flight write counted whole, plus queued bytes),
+ *  cumulative since boot. */
+uint64_t UsbCdc_GetWriteDropBytes(void);
+
+/** fw#1361: host CLEAR_FEATURE(ENDPOINT_HALT) requests on an IN endpoint,
+ *  cumulative since boot. */
+uint32_t UsbCdc_GetHostHaltClears(void);
+
+/** fw#1361 item 4: port opens (DTR edges) that aborted a previous opener's
+ *  USB SD reply or dropped its write or queued bytes, cumulative since boot. */
+uint32_t UsbCdc_GetReopenAborts(void);
 
     /**
      * Runtime USB settings structure
@@ -260,13 +305,27 @@ uint64_t UsbCdc_GetWireBytesSent(void);
     void UsbCdc_SetWriteBuffer(uint8_t* buf, uint32_t size);
 
     /**
-     * Set the USB CDC DMA write staging buffer.
-     * Called at each stream start to auto-size for active interfaces.
-     * Must only be called when no USB DMA transfer is in flight.
-     * @param buf Pointer to coherent buffer memory
-     * @param size Buffer size in bytes
+     * #1279: bytes queued in the write circular buffer -- what
+     * UsbCdc_SetWriteBuffer would discard. Read under wMutex. 0 unless the
+     * CDC is in PROCESS state (no host to deliver to otherwise).
      */
-    void UsbCdc_SetDmaWriteBuffer(uint8_t* buf, uint32_t size);
+    uint32_t UsbCdc_PendingWriteBytes(void);
+
+    /** #1279: true when called on app_USBDeviceTask (the USB SCPI task). */
+    bool UsbCdc_CallerIsUsbTask(void);
+
+    /**
+     * #1279 r4: USB side of the coherent-DMA swap. ONLY for
+     * SCPI_SwapCoherentDmaBuffers, with the scheduler suspended: never blocks.
+     * Acquire proves the USB DMA staging region idle (no transfer, no task
+     * mid-BeginWrite, and -- when keepDeliverable -- no deliverable queued
+     * output) and returns true with wMutex HELD; the caller then calls exactly
+     * one of Commit (installs the new region, discards an undeliverable ring if
+     * Acquire reported discardBytes) or Release (changes nothing).
+     */
+    bool UsbCdc_DmaSwapAcquire(bool keepDeliverable, uint32_t *discardBytes);
+    void UsbCdc_DmaSwapCommitAndRelease(uint8_t* buf, uint32_t size);
+    void UsbCdc_DmaSwapRelease(void);
 
     /**
      * Flush any pending data in the USB CDC write circular buffer.

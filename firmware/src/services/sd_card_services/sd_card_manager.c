@@ -8,8 +8,12 @@
 #include "Util/CoherentPool.h"
 #include "Util/StreamingBufferPool.h"
 #include "sd_card_manager.h"
+#include "sd_get_frame.h"   /* fw#1265: tagged SD:GET framing + transfer loop */
 #include "services/UsbCdc/UsbCdc.h"
 #include "Util/CRC32.h"   /* #306 */
+#include "Util/SdManifest.h"   /* #924: manifest line + relative-name rendering */
+#include "Util/SdDefaultName.h"   /* #1366: next free default session name */
+#include "Util/SdPartScan.h"      /* #1367: part-name scan, ",1" foreign-part test */
 #include "services/streaming.h"  // Streaming_GetSdFileHeader / Streaming_ReportSdDiscard
 #include <stddef.h>
 #include "ff.h"   /* #810: FILINFO, for the layout assert below */
@@ -71,8 +75,12 @@ _Static_assert(offsetof(SYS_FS_FSTAT, lfname) >= sizeof(FILINFO),
  * The names are deliberately 8.3-clean (uppercase, <=8 chars, no extension)
  * so FatFs stores each as a SINGLE directory entry rather than the 3 an LFN
  * name costs — the parent holds bucket entries too, and they must not become
- * the next O(N) problem. */
-#define SD_CARD_MANAGER_BUCKET_PREFIX      "P"
+ * the next O(N) problem.
+ *
+ * SD_CARD_MANAGER_BUCKET_PREFIX itself now lives in sd_card_manager.h: the
+ * SD:DIR setter has to refuse a configured directory carrying a bucket's name
+ * (#1124 r11 finding 4), and that check must read the SAME string this
+ * machinery names buckets with. */
 /* The parent holds one entry per bucket, so the bucket ceiling IS a bound on
  * the parent's size — get it wrong and creating a late bucket re-enters the
  * very O(N) scan this fix exists to avoid. Worst-case parent entry budget:
@@ -108,7 +116,97 @@ _Static_assert(offsetof(SYS_FS_FSTAT, lfname) >= sizeof(FILINFO),
  * more than the time it saves (see the fileCounter==0 branch for the three
  * ways the stale one went wrong). */
 #define SD_CARD_MANAGER_BUCKET_ADVANCE_MAX (SD_CARD_MANAGER_MAX_BUCKET + 1u)
-/* #958: names the scratch walk tries before settling for the last one. */
+/* #924 (round-5 audit): SD_MANIFEST_EXT moved to Util/SdManifest.h, beside
+ * SD_MANIFEST_PREFIX_MARK. Both are format constants, and the host suite must
+ * be able to see the extension to assert the operand-limit BOUNDARY -- a test
+ * that hardcoded 5 would drift from the real extension exactly as a
+ * hand-written format string drifts from its writer. */
+
+/* #924: worst-case rendered manifest line, DERIVED from the bounds that
+ * actually constrain it rather than picked round:
+ *
+ *   <name>   the file's path relative to the configured directory. The
+ *            longest such path is a #689 bucket prefix + a split part name:
+ *            "P064/" (5) + base+extension, and base+extension together can be
+ *            no longer than settings.file, which the settings struct caps at
+ *            SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX, + "-9999" (5) for the
+ *            split counter (SD_CARD_MANAGER_MAX_SPLIT_FILES is 9999).
+ *   <bytes>  ",18446744073709551615"   uint64_t, 20 digits + comma = 21
+ *   <crc>    ",0xXXXXXXXX\n"           10 + comma + newline         = 12
+ *
+ * 8 rather than 5 for the bucket prefix so that raising
+ * SD_CARD_MANAGER_MAX_BUCKET past 999 (which would widen the %03u) does not
+ * silently make this too small. A line that does not fit is REFUSED by
+ * SdManifest_FormatLine and logged, never truncated -- see that header. */
+/* ⛔ #1124 r13 (item 8 = B): the configured DIRECTORY is now part of every
+ * recorded name, so its worst case is a term here. Without this the line stops
+ * fitting for an ordinary SD:DIR and SdManifest_FormatLine refuses it -- safe
+ * (it refuses rather than truncates) but it would silently cost the sidecar on
+ * exactly the configurations the ruling exists to support. +1u for the '/'
+ * that joins the directory to the rest. 95 -> 136 bytes. */
+#define SD_MANIFEST_LINE_MAX  (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u \
+                               + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX \
+                               + 8u + 5u + 21u + 12u + 1u \
+                               + (sizeof(SD_MANIFEST_PREFIX_MARK) - 1u))
+
+/* ⛔ #1124 r38: THE PEEK CHUNK MUST OUTSIZE THE LONGEST LINE WE CAN WRITE.
+ *
+ * sd_InspectManifestPathOverwritable() reads one chunk of a manifest and
+ * refuses when the first line does not end inside it (#1368: "not a manifest"
+ * and "could not see the first line" are different answers). That refusal must
+ * be impossible for a manifest THIS firmware produced, or an ordinary card
+ * would refuse its own next session.
+ *
+ * It is impossible because our own records are bounded by SD_MANIFEST_LINE_MAX
+ * and the chunk is strictly larger -- asserted below, so a chunk shrink (a
+ * stack- or RAM-budget trim is the likely reason anyone would) cannot quietly
+ * cross the line. */
+#define SD_MANIFEST_PEEK_CHUNK  256u
+
+_Static_assert(SD_MANIFEST_LINE_MAX < SD_MANIFEST_PEEK_CHUNK,
+               "#1124 r38: a manifest line WE wrote must always terminate "
+               "inside the peek chunk, or the truncated-first-line FAULT "
+               "would refuse an ordinary card");
+
+/* #1124 STACK: SD_TASK_SCRATCH puts a buffer in static storage instead of on
+ * the SD task's stack. It was introduced for the foreign-manifest scan's
+ * nested frames (removed by #1367); the buffers still using it are the
+ * manifest helpers' SYS_FS_FSTATs and line/peek buffers
+ * (sd_InspectManifestPathOverwritable, sd_RemoveStaleManifestAt,
+ * sd_NameIsRotationPartOfExistingManifest, sd_AppendManifestLine), which
+ * nest inside sd_TargetSafeToOpenForWrite's frame once inlined into
+ * ProcessState. Each costs its full size in RAM permanently.
+ *
+ * Valid ONLY because every function that uses it is reached solely from
+ * sd_card_manager_ProcessState(), whose two callers are both app_SDCardTask
+ * (its loop and app_SDCard_GracefulShutdown -- "we ARE the SD task"), and
+ * because none of those functions recurses or is entered twice on one stack:
+ * each buffer belongs to exactly one function. Before using it in a new
+ * function, or calling one of these functions from anything but the SD task,
+ * check both properties -- a second task here would share the buffer. Every
+ * declaration that relied on stack contents still writes before it reads, as
+ * it had to when the buffer was automatic. */
+#define SD_TASK_SCRATCH static
+
+/* #1124 r21: ONE name for the manifest-path buffer size. Four buffers already
+ * spelled this sum out longhand and had to be kept in step by hand; a fifth
+ * (the r21 authorisation snapshot) is one too many. Expands to 87 for the
+ * current 40/40 maxima: dir + '/' + file + ".mfst" + NUL. */
+#define SD_SESSION_MANIFEST_PATH_MAX \
+        (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX \
+         + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX \
+         + sizeof(SD_MANIFEST_EXT) + 2u)
+
+/* #1367: the ",1" foreign-part test's scratch path. The longest path it builds
+ * is "<dir>/P###/<stem>-<N><ext>.mfst": dir + "/P" + 3 digits + '/' + name +
+ * '-' + up to 10 digits (generateFilename's "%u") + ".mfst" + NUL. A target
+ * longer than that cannot come out of generateFilename; if one did, the test
+ * answers FAULT and the open is refused, never allowed. */
+#define SD_PARTGUARD_PATH_MAX \
+        (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 6u \
+         + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 11u \
+         + sizeof(SD_MANIFEST_EXT))
+
 /* #958: how many scratch-name candidates the collision walk will examine.
  *
  * TIED TO THE BUCKET CEILING, not a number of its own, on an operator ruling
@@ -133,6 +231,45 @@ _Static_assert(offsetof(SYS_FS_FSTAT, lfname) >= sizeof(FILINFO),
  * #689's bucketing is what keeps the directory small enough for that to be
  * cheap; the two mechanisms are deliberately sized off the same constant. */
 #define SD_CARD_MANAGER_UNIQUE_TARGET_MAX  SD_CARD_MANAGER_MAX_DIR_FILES
+
+/* #1366: how many default session names (default.bin, default_001.bin, ...)
+ * START may try before refusing with SD_REFUSE_DEFAULT_NAMES_EXHAUSTED. Same
+ * bound and same cost argument as #958's walk above: each candidate is a few
+ * SYS_FS_FileStat calls (its manifest, then its data file in each existing
+ * bucket), once per session start. A client that keeps more default sessions
+ * than this on one card is told to name its logs or delete old ones. */
+#define SD_CARD_MANAGER_DEFAULT_NAME_MAX  SD_CARD_MANAGER_UNIQUE_TARGET_MAX
+
+/* ⛔ #1124 r28: THE SHARED PART-SUFFIX PARSER'S CEILING IS SET HERE.
+ *
+ * SdManifest_ParsePartIndexDigits (sd_NameIsRotationPartOfExistingManifest's
+ * suffix test) bounds the index it will return, so a name carrying an absurd
+ * suffix is not taken for a rotation part. That bound has to be the HIGHEST
+ * INDEX A SESSION CAN WRITE, derived from every writer of fileCounter:
+ *   - rotation advances it only while fileCounter < MAX_SPLIT_FILES
+ *     (WRITE_TO_FILE's willRotate), and #1031's error recovery stops at the
+ *     same ceiling (#1365);
+ *   - the #958 discriminator probe loop can add up to UNIQUE_TARGET_MAX more
+ *     within a single open, and is NOT gated by the split limit.
+ * The header spells the number literally because it is host-includable and
+ * cannot see this file; this assert stops that from being a second source of
+ * truth: move either macro and the build fails here. */
+_Static_assert(SDMANIFEST_PART_INDEX_MAX
+               == (SD_CARD_MANAGER_MAX_SPLIT_FILES
+                   + SD_CARD_MANAGER_UNIQUE_TARGET_MAX),
+               "#1124: SdManifest_ParsePartIndexDigits' ceiling must be the "
+               "highest index a session can write");
+
+
+/* #924: how many SYS_FS_FileWrite calls one manifest line may take. A short
+ * write has already put bytes on the card, so abandoning the line leaves a
+ * fragment the NEXT record concatenates onto -- see sd_AppendManifestLine.
+ * Bounded rather than open-ended because this runs inside the rotation window
+ * #757/#822/#824 exist to keep short: three writes with no waiting and no
+ * yielding, then the fragment is terminated and the loss is contained. */
+#define SD_MANIFEST_WRITE_TRIES            3u
+
+/* #958: names the scratch walk tries before settling for the last one. */
 /* #780: how long the pumped wait blocks between USB write pumps. Small enough
  * that a filling circular buffer is serviced promptly, large enough that the
  * wait is not a busy-spin against the SD task.
@@ -172,6 +309,7 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
 #define SD_SECTOR_SIZE_BYTES        512U    // FAT sector size (must match ffconf.h FF_MIN_SS/FF_MAX_SS)
+#define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
 #define SD_DEBUG_MUTEX_TIMEOUT_MS   30000U  // 30 seconds - mutex acquisition
 
@@ -228,6 +366,18 @@ static SemaphoreHandle_t gSDOpMutex = NULL;
 static bool gLoggedUnmountFail = false;
 // gLoggedWriteBufferTimeout removed — WriteToBuffer is now non-blocking
 static volatile bool gTransferAbortRequested = false;
+/* fw#1361: the USB reply of the current READ/LIST was abandoned by a new USB
+ * opener (sd_card_manager_AbortUsbReply). Unlike an SD:ABORt, nothing more of
+ * it may reach USB: sd_card_manager_DataReadyCB refuses USB output while this
+ * is set (sd_card_manager_UsbReplyAbandoned), so a tagged GET ends as
+ * "transport gone" -- no zero padding, no end line -- instead of padding the
+ * block for a host that is gone. Set together with gTransferAbortRequested,
+ * which stops the untagged and LIST loops. Cleared only by a successful
+ * sd_card_manager_TryClaim, which every GET/LIST arming takes and which
+ * succeeds only when no SD operation is running: so it outlives every exit
+ * path of the abandoned request -- including one abandoned after arming but
+ * before the SD task picked it up -- and never reaches the next. */
+static volatile bool gUsbReplyAbandoned = false;
 
 /* #757: true from the instant the old file is closed for a size rotation until
  * the new file's open has resolved. During that window there is no valid file
@@ -346,6 +496,13 @@ static volatile bool gWriteSessionIsStreamingLog = false; /* latched at arm */
  * exist. "Recoverable" is true only of the SESSION (SYST:STOR:SD:ENAble re-arms
  * logging); the bytes are gone.
  *
+ * ⚠ #1031 UPDATE: the remount described here no longer truncates. An
+ * ERROR-driven unmount of a still-enabled write session now keeps the session's
+ * split state and reopens in its NEXT part, so a failed write costs the bytes
+ * in flight (counted in SdDroppedBytes), not the file. This gate is kept as-is
+ * so FAILNext 1 behaves exactly as before; FAILNext 2 is the arm for the
+ * live-session sites (gFailNextSessionWrite).
+ *
  * That truncate-on-remount is PRE-EXISTING behaviour -- reachable today by a
  * real transient SYS_FS_FileWrite failure with no hook in the tree, and worth
  * its own ticket rather than a drive-by change here. What an ungated hook adds
@@ -423,6 +580,17 @@ static volatile bool gWriteSessionIsStreamingLog = false; /* latched at arm */
  * critical section -- same reasoning as the gWriteSessionIsStreamingLog latch
  * above. volatile because the writing and reading contexts differ. */
 static volatile bool gFailNextWrite = false;
+
+/* #1031: SYST:STOR:SD:FAILNext 2 -- a second, separate one-shot that fails the
+ * next write of a LIVE session (state WRITE_TO_FILE: the ordinary write or a
+ * rotation drain). gFailNextWrite above is gated away from exactly those sites
+ * because their failure used to truncate the log; #1031 made that failure
+ * continue the session in its next part instead, which is what this arm exists
+ * to regression-test. Kept as its own flag so gFailNextWrite's consume site,
+ * which tests/host pins by shape, is untouched. Same rails: one-shot
+ * test-and-clear under a critical section, scrubbed on every reset, USB-only
+ * to arm, LOG_E on arm, disarm and fire. */
+static volatile bool gFailNextSessionWrite = false;
 
 /* #824: what a sd_UpdateSettingsImpl() caller is doing. See the three public
  * wrappers in sd_card_manager.h for why this is a parameter and not something
@@ -513,6 +681,128 @@ typedef struct {
     uint32_t fileCounter;        // Current file number (1, 2, 3, ...)
     uint64_t currentFileBytes;   // Bytes written to current file
     bool fileSplittingEnabled;   // True if maxFileSizeBytes > 0
+    /* #1031: set when the ERROR state sends a write session to UNMOUNT,
+     * consumed by that unmount. Tells it to keep the session's split state and
+     * move to the next part instead of re-deriving (and truncating) the file
+     * that already holds the session's data. Cleared by DEINIT, which every
+     * deliberate teardown passes through. */
+    bool errorRemountPending;
+    /* #1031: set by that unmount when it continued the session; consumed by
+     * the next OPEN_FILE, which counts the bytes the failure stranded. */
+    bool resumingAfterError;
+    /* #1124 r42: the CURRENT stream part was opened by an error recovery
+     * (resumingAfterError was set at its OPEN_FILE), not by a session start or
+     * a rotation. Read by the recovery's continueSession branch to bound the
+     * advance past an EMPTY part to once per stretch of failures -- see there.
+     * Written at every OPEN_FILE; cleared with resumingAfterError. */
+    bool partOpenedByRecovery;
+    /* #1031: a write of this session's data has been issued (SDCardWrite in
+     * WRITE_TO_FILE). Data exists only once the encoder has run, so this also
+     * means the streaming header cache belongs to THIS session. Cleared by
+     * DEINIT, which every session start and deliberate teardown passes. */
+    bool sessionWriteIssued;
+
+    /* #924: running CRC-32 over every byte written to the CURRENT stream
+     * file, the write-path twin of currentFileBytes above.
+     *
+     * DISTINCT FROM crcRunning below, which serves SYST:STOR:SD:CRC? and
+     * accumulates over a file READ, on demand, after the fact. This one
+     * accumulates as the bytes go OUT, so the manifest records the file as it
+     * was written rather than as it reads back later -- which is the whole
+     * point of #924. They are never live at the same time (COMPUTE_CRC and
+     * WRITE are different modes), but sharing one field would make that a
+     * coincidence to maintain rather than a property.
+     *
+     * Initialised in OPEN_FILE beside `currentFileBytes = 0`, folded in
+     * SDCardWrite() and at the #824 header write, finalized at the close that
+     * emits this file's manifest line. Touched ONLY by app_SDCardTask (the SD
+     * task): every reader and writer is inside sd_card_manager_ProcessState()
+     * or a helper it calls, so no volatile and no critical section -- exactly
+     * the reasoning the `crcRunning` comment below records. */
+    uint32_t fileCrcRunning;
+    /* #924 (round-3 audit HIGH): true once this file's manifest record can no
+     * longer be claimed to describe the file EXACTLY. Lives inside
+     * gSDCardData, which is already allocated, so this adds NO new static and
+     * needs no STATIC_POOL_SIZE payment -- stated explicitly because a sibling
+     * row's audit finding is exactly an unpaid new BSS object.
+     *
+     * ⚠ #1124 r10 finding 3 BROADENED WHAT THIS MEANS, and the two causes point
+     * in OPPOSITE directions. It was documented as "the record describes a
+     * PREFIX", i.e. the file may be LONGER than the record. That is still true
+     * of the original cause, but not of the new one:
+     *
+     *   a write returned an error (#924)   -> bytes may be on the card that
+     *                                         nothing counted; the FILE MAY BE
+     *                                         LONGER than the record says
+     *   sync or close failed at unmount    -> counted bytes may still be in
+     *     (#1124 r10)                        FatFs's sector cache when the
+     *                                         unmount discards them; the FILE
+     *                                         MAY BE SHORTER than the record
+     *
+     * So the flag now means "record and file may disagree, in EITHER
+     * direction" and SD_MANIFEST_PREFIX_MARK is the single signal for both.
+     * The wire format is unchanged deliberately -- it is a contract with the
+     * companion test's parser, and a second marker would break every reader to
+     * express a distinction no reader acts on. A consumer must treat ",PARTIAL"
+     * as "do not expect an exact match", NOT as "expect a prefix". */
+    bool fileRecordIsPrefix;
+
+    /* #924: the session's manifest. ONE file per streaming session, opened at
+     * the session's first stream-file open and closed in UNMOUNT_DISK, so the
+     * feature costs exactly one extra f_open(CREATE) per session -- NOT one
+     * per rotation, which is the #689 FatFs O(directory) wedge this design was
+     * chosen to avoid (see the issue).
+     *
+     * manifestOpenAttempted is what makes "exactly one" true even when the
+     * open FAILS: without it a failed create would be retried at every
+     * rotation, which is that same O(N) create pattern wearing a different
+     * hat. Both are reset where fileCounter is, in UNMOUNT_DISK.
+     *
+     * Same single-task ownership as fileCrcRunning above. */
+    SYS_FS_HANDLE manifestHandle;
+    bool manifestOpenAttempted;
+    /* ⛔⛔ #1124 r40 finding 1: OWNERSHIP OUTLIVES THE HANDLE.
+     *
+     * The gate used to recognise this session's manifest only by its LIVE
+     * handle. #1031's error recovery closes the manifest, unmounts (which
+     * invalidates the handle) and continues the SAME session in the next part
+     * -- so the continuation saw its own manifest as somebody else's: refused
+     * by default, and with the overwrite grant DELETED as stale, after which
+     * manifestOpenAttempted stopped it ever being recreated.
+     *
+     *   manifestOwnedBySession  this session CREATED the manifest at its
+     *                           manifest path (set on the successful create
+     *                           only; cleared where manifestOpenAttempted is);
+     *   manifestBytes           bytes that landed in it -- the identity check
+     *                           a reopen must pass, so a file that is not the
+     *                           one we wrote (a card swapped during recovery,
+     *                           a manifest a failed close left short) is never
+     *                           claimed or appended to;
+     *   manifestResumePending   recovery closed it mid-session; the next
+     *                           stream-file open reopens it for APPEND rather
+     *                           than through the create path, which truncates.
+     *
+     * Same single-task ownership as manifestHandle. */
+    bool manifestOwnedBySession;
+    bool manifestResumePending;
+    uint32_t manifestBytes;
+    uint32_t manifestLines;      // lines appended this session (diagnostics)
+    /* ⛔ #1124 r11 finding 1: set when a short write left an UNTERMINATED
+     * fragment in the manifest and the newline that would have closed it also
+     * failed. Once set, nothing more is appended this session.
+     *
+     * The alternative -- appending anyway -- is the defect: FatFs does not
+     * latch a write error, so the handle stays usable, and once a truncation
+     * frees clusters the NEXT record is written directly onto the partial
+     * line. The result is one merged record that LOOKS well-formed and is
+     * wrong, which is worse than a manifest that stops early. A reader can see
+     * a missing trailing newline; it cannot see two records fused into one.
+     *
+     * A flag rather than invalidating the handle, because UNMOUNT_DISK calls
+     * sd_CloseSessionManifest() regardless -- the handle is still needed for
+     * that close to flush the directory entry. Lives in gSDCardData, already
+     * allocated, so it adds no new static and needs no STATIC_POOL payment. */
+    bool manifestFragmentPending;
 
     // Operation result tracking
     bool lastOperationSuccess;   // Result of last completed operation
@@ -556,6 +846,41 @@ typedef struct {
      * the flag above (SD task pri 5 writer, SCPI pri 7/2 readers); a 32-bit
      * enum load/store is atomic on PIC32MZ, so no critical section is needed. */
     volatile SdWriteRefuseReason writeRefuseReason;
+    /* ⛔ #1124 / OPERATOR RULING V=A: the overwrite authorisation, CONSUMED.
+     *
+     * The staged flag lives in the runtime config (what SD:FILE sets and
+     * SD:FILE? reports). This is the SESSION'S copy, taken once at arm time
+     * while the staged one is cleared in the same critical section. The gate
+     * reads THIS, which is what keeps the authorisation in force for the
+     * session's own rotation parts while a LATER session needs a fresh ",1".
+     *
+     * Session-owned rather than re-read from the config on every open, because
+     * the config can change under a running session: SD:DIR or SD:FILE from
+     * the other SCPI transport would otherwise move or revoke the
+     * authorisation mid-rotation. */
+    volatile bool overwriteAuthorizedForSession;
+    /* ⛔⛔ #1124 r21 / ITEM 1: THE RESOLVED PATH THE AUTHORISATION IS FOR.
+     *
+     * `overwriteAuthorizedForSession` above is a bare yes. A yes with no
+     * subject is a yes about whatever the configuration happens to say when
+     * the destructive step finally runs, and those are not the same thing:
+     * the opt-in arrives in ONE command naming ONE target, and the open that
+     * consumes it happens later, on another task, after an arbitrary number
+     * of rotations.
+     *
+     * So the grant records WHAT it was granted for -- this session's resolved
+     * manifest path, which is the identity of the whole part-name space (the
+     * configured directory plus name; rotation parts are derived from it and
+     * neither field is rewritten in-module, so it is stable for the session's
+     * life). The open recomputes it and refuses on any difference. Empty
+     * means "no authorisation", which is the fail-closed value.
+     *
+     * ⚠ This is DEFENCE IN DEPTH, not the primary guard -- see the SD:FILE /
+     * SD:DIR claim discussion at the compare site. A backstop is kept anyway
+     * because the primary guard is a property of every CURRENT writer, and
+     * "enumerate every writer" is exactly the assumption that has failed in
+     * this module four rounds running. */
+    char overwriteAuthorizedManifest[SD_SESSION_MANIFEST_PATH_MAX];
     // #689: bucketing state. curBucket is the subdirectory index currently
     // being filled (0 == the configured directory itself); bucketPath is its
     // full path, rebuilt only when the bucket changes. bucketFileCountAtStart
@@ -571,14 +896,290 @@ typedef struct {
 sd_card_manager_context_t gSDCardData;
 sd_card_manager_settings_t *gpSDCardSettings;
 
-void __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
+/* #914: file-scope so the open-failure path (below) and the READ_FROM_FILE
+ * paths (further down) send the identical literal instead of each carrying its
+ * own copy. Flash-resident string literals; safe to hand out from either site
+ * because the reply path COPIES (DataReadyCB hands the pointer to
+ * sd_reply_write_usb/_tcp, which write into their own buffers rather than
+ * DMA-ing from the caller's) -- same reasoning as the SD:LISt? end markers
+ * above.
+ *
+ * eofMarker ends every SD:GET reply that sent either all of its content or
+ * none: a complete file, a genuinely empty file, and -- see the open-failure
+ * block below -- a file that never opened. */
+static const char eofMarker[] = "__END_OF_FILE__";
+/* #725: the MID-TRANSFER failure terminator, and only that. It exists for the
+ * one case where a plain EOF would be a lie with consequences: content has
+ * already streamed, so EOF would hand the host a TRUNCATED file that looks
+ * complete -- on a data-acquisition product, the tail of a measurement lost
+ * silently. It is deliberately NOT sent for an open failure, where nothing has
+ * gone out and that argument has no purchase; see the open-failure block for
+ * why sending it there is actively harmful. WHICH failure occurred is carried
+ * by the SCPI error queue (sd_card_manager_LatchAsyncError) and SYST:LOG?, not
+ * by the marker. */
+static const char transferErrorMarker[] = "__TRANSFER_ERROR__";
 
+/* ===== fw#1265: the TAGGED SD:GET, glue between the state machine and
+ * sd_get_frame.h ========================================================
+ *
+ * An UNTAGGED GET never reaches any of this: every entry below is behind
+ * `opGetTagValid`, and the untagged statements in OPEN_FILE and
+ * READ_FROM_FILE are unchanged (the diff against main differs from them only
+ * in indentation). The wire format, the padding rule and the end line live in
+ * sd_get_frame.h, which tests/host compiles directly.
+ *
+ * The file size is measured when the file is opened and framed from then on:
+ * the claim (#829) stops another SD command touching the file in between, and
+ * the end of the transfer re-reads the size to notice a change anyway. */
+static int32_t gSdGetDeclared = -1;
+
+typedef struct {
+    TickType_t lastYield;
+} sd_get_ctx_t;
+
+static size_t sd_get_op_emit(void *ctx, const uint8_t *p, size_t n) {
+    (void) ctx;
+    return sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
+                                       (uint8_t *) p, n);
+}
+
+static int32_t sd_get_op_file_size(void *ctx) {
+    (void) ctx;
+    if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
+        return -1;
+    }
+    return (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle);
+}
+
+static int32_t sd_get_op_read(void *ctx, uint8_t *buf, size_t max) {
+    (void) ctx;
+    if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
+        LOG_E("[SD] Transfer ABORTED: file handle invalid");
+        return -1;
+    }
+    const size_t r = SYS_FS_FileRead(gSDCardData.fileHandle, buf, max);
+    if (r == (size_t) -1) {
+        LOG_E("[SD] Transfer ERROR: tagged GET read failed");
+        return -1;
+    }
+    return (int32_t) r;
+}
+
+/* Consumes the request, as the untagged loop does. */
+static bool sd_get_op_abort(void *ctx) {
+    (void) ctx;
+    if (gUsbReplyAbandoned) {
+        /* fw#1361: not an SD:ABORt. The next emit comes back short and
+         * sd_get_run ends without padding or an end line. */
+        return false;
+    }
+    if (gTransferAbortRequested) {
+        gTransferAbortRequested = false;
+        LOG_E("[SD] Transfer ABORTED (tagged GET)");
+        return true;
+    }
+    return false;
+}
+
+/* The untagged loop's once-a-second yield, so a long download still lets lower
+ * priority tasks run. */
+static void sd_get_op_yield(void *ctx) {
+    sd_get_ctx_t *c = (sd_get_ctx_t *) ctx;
+    if ((xTaskGetTickCount() - c->lastYield) >= pdMS_TO_TICKS(1000)) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+        c->lastYield = xTaskGetTickCount();
+    }
+}
+
+static void sd_get_ops_fill(sd_get_ops_t *o, sd_get_ctx_t *c) {
+    c->lastYield = xTaskGetTickCount();
+    o->ctx = c;
+    o->emit = sd_get_op_emit;
+    o->file_size = sd_get_op_file_size;
+    o->read = sd_get_op_read;
+    o->abort_requested = sd_get_op_abort;
+    o->yield = sd_get_op_yield;
+}
+
+/* A failure BEFORE any data (the file would not open, ...): header, empty
+ * block and end line in one message. */
+static void sd_get_end_before_data(sd_get_end_t why) {
+    sd_get_ctx_t c;
+    sd_get_ops_t o;
+    sd_get_ops_fill(&o, &c);
+    (void) sd_get_finish(&o, gpSDCardSettings->opGetTag, false, 0u, 0u, why);
+}
+
+/* READ_FROM_FILE for a tagged GET: the transfer, the end line, and the same
+ * teardown the untagged normal exit performs (close, priority, mutex, mode,
+ * state), in the same order, minus its sd_wait_usb_drain() (the USB ring is
+ * FIFO, so the end line cannot overtake the data). */
+static void sd_get_read_tagged(TaskHandle_t task, UBaseType_t prio,
+                               size_t maxRead) {
+    sd_get_ctx_t c;
+    sd_get_ops_t o;
+    sd_get_ops_fill(&o, &c);
+
+    if (maxRead == 0U) {
+        LOG_E("[SD] Buffer too small for read (%u < %u) - aborting GET",
+              (unsigned)gSdSharedBufferSize, (unsigned)SD_READ_ALIGNMENT_SIZE);
+    }
+    gTransferAbortRequested = false;
+    (void) sd_get_run(&o, gpSDCardSettings->opGetTag, gSdGetDeclared,
+                      gSdSharedBuffer, maxRead);
+    /* A transport that gave up requested an abort; it is consumed here. */
+    gTransferAbortRequested = false;
+
+    if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
+        if (SYS_FS_FileClose(gSDCardData.fileHandle) == SYS_FS_RES_FAILURE) {
+            LOG_E("[SD] Failed to close file after read complete, error=%d",
+                  SYS_FS_Error());
+        }
+        gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+    }
+    vTaskPrioritySet(task, prio);
+    if (gSDOpMutex) {
+        xSemaphoreGive(gSDOpMutex);
+    }
+    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
+}
+
+/* #914: per-transport, one-deep latch for a failure the SD TASK detects AFTER
+ * the SCPI handler that armed the operation has already returned SCPI_RES_OK
+ * (e.g. a GET whose file will not open). The SD task owns no scpi_t and must
+ * not touch one directly: SCPI_ErrorPush is two things at once -- an UNLOCKED
+ * mutation of the transport context's error fifo (libscpi/src/fifo.c has no
+ * locking anywhere), and a TRANSPORT WRITE (SCPI_ErrorEmit -> interface->error
+ * -> SCPI_WriteWithRetry's ~1 s retry budget). Called from here that would
+ * race the owning transport task's own queue pushes/pops (the #999 hazard
+ * class) and interleave "**ERROR: ..." into the SD reply this task is itself
+ * streaming.
+ *
+ * So this task only RECORDS the code plus who asked; the transport task drains
+ * it into its OWN context at the next command boundary via
+ * SCPI_DrainDeferredSdError (SCPIInterface.c), called from its UsbCdc.c /
+ * wifi_tcp_server.c command-complete handler, before SCPI_Input.
+ *
+ * ONE SLOT PER TRANSPORT, not one globally. #829 makes the SD manager
+ * single-owner, so only one GET is ever in flight -- but a latched failure
+ * lives until ITS transport's next command boundary, and `mode = NONE` on the
+ * failure path releases the claim immediately, so the other transport is free
+ * to arm and fail its own GET inside that window. A single slot let the second
+ * failure overwrite the first, and the first transport then drained nothing
+ * and read "No error" -- not the wrong code, NO code, which is the exact
+ * silence #914 exists to remove, reintroduced one level down. Two slots make
+ * the transports independent. Newest-wins is still right WITHIN a slot: a
+ * client asks about the failure it just provoked.
+ *
+ * Each slot also carries the TCP connection generation the operation was armed
+ * for (#599's replyGeneration; 0 and meaningless for USB). A client that
+ * disconnects before its next command leaves its slot loaded, and disconnect
+ * clears nothing that would help: wifi_tcp_server_CloseClientSocket() resets
+ * buffers only -- it does not bump the generation, does not reset
+ * client->scpiContext, and does not clear the SCPI error queue (microrl_init /
+ * CreateSCPIContext run once, behind isInitDone). So without the generation
+ * the NEXT client to take the single TCP slot drains the previous client's
+ * error on its first command. This is the same invariant, by the same
+ * mechanism, that sd_card_manager_DataReadyCB already applies to the streamed
+ * reply itself (app_freertos.c).
+ *
+ * Concurrency. Writer: app_SDCardTask ONLY -- sd_card_manager_ProcessState()
+ * is called from exactly two places, app_freertos.c (inside
+ * app_SDCard_GracefulShutdown, "we ARE the SD task") and the task loop, both
+ * on that task. Readers: app_USBDeviceTask (pri 7) for [SD_CARD_REPLY_USB],
+ * app_WifiTask (pri 2) for [SD_CARD_REPLY_WIFI_TCP] -- one reader per slot,
+ * and a reader never touches the other's slot. The critical section stays
+ * anyway, because the take is a read-modify-write over a TWO-field struct:
+ * `volatile` would make each aligned 32-bit field's own load/store atomic
+ * (docs/MCU_REFERENCE.md) and still let a reader pair a new code with an old
+ * generation. */
+#define SD_ASYNC_ERR_SLOT_COUNT  ((int)SD_CARD_REPLY_WIFI_TCP + 1)
+
+typedef struct {
+    int32_t  code;        /* 0 = nothing pending */
+    uint32_t generation;  /* conn generation it was latched for; 0 = USB */
+} sd_async_error_slot_t;
+
+/* Funded by the 512 B #914 trim in StreamingBufferPool.c's STATIC_POOL_SIZE
+ * (16 B of actual BSS; paid at the established 512 B quantum). */
+static sd_async_error_slot_t gSdAsyncError[SD_ASYNC_ERR_SLOT_COUNT];
+
+void sd_card_manager_LatchAsyncError(int32_t scpiError,
+                                     sd_card_manager_reply_target_t target,
+                                     uint32_t generation) {
+    if (((int)target < 0) || ((int)target >= SD_ASYNC_ERR_SLOT_COUNT)) {
+        return;   /* unreachable today; costs nothing and cannot corrupt BSS */
+    }
+    taskENTER_CRITICAL();
+    gSdAsyncError[target].code = scpiError;
+    gSdAsyncError[target].generation = generation;
+    taskEXIT_CRITICAL();
+}
+
+int32_t sd_card_manager_TakeAsyncError(sd_card_manager_reply_target_t target,
+                                       uint32_t generation) {
+    int32_t err = 0;
+    if (((int)target < 0) || ((int)target >= SD_ASYNC_ERR_SLOT_COUNT)) {
+        return 0;
+    }
+    taskENTER_CRITICAL();
+    if (gSdAsyncError[target].code != 0) {
+        if (gSdAsyncError[target].generation == generation) {
+            err = gSdAsyncError[target].code;
+        }
+        /* Cleared either way. A mismatch means the connection that provoked
+         * the failure is gone and this caller is its successor on the single
+         * TCP slot: the error is not ours to report, and it can never match
+         * again (the generation only increases), so holding it would just park
+         * dead state in BSS for the life of the boot. */
+        gSdAsyncError[target].code = 0;
+        gSdAsyncError[target].generation = 0;
+    }
+    taskEXIT_CRITICAL();
+    return err;
+}
+
+/* #914: SYS_FS_Error() -> a SCPI code the host can act on.
+ *
+ * Deliberately three-way, not a FatFs taxonomy. The only distinction a client
+ * can act on is "the name you asked for is not there" (fix the name) vs "the
+ * storage is not usable" (fix the card or the mount); everything else collapses
+ * into the second, and SYST:LOG? still carries the exact SYS_FS_ERROR for
+ * anyone who needs to tell NOT_READY from NO_FILESYSTEM.
+ *
+ * SYS_FS_FileOpen sets errorValue on every path that can return
+ * HANDLE_INVALID -- including `errorValue = (SYS_FS_ERROR)fileStatus` for the
+ * native-FS result (sys_fs.c) -- so the default arm is never reached with a
+ * stale OK in practice; it is defensive. */
+static int32_t SdAsyncErrorForFsError(SYS_FS_ERROR fsErr) {
+    switch (fsErr) {
+    case SYS_FS_ERROR_NO_FILE:      /* FR_NO_FILE  -- the name is not there  */
+    case SYS_FS_ERROR_NO_PATH:      /* FR_NO_PATH  -- the directory is not   */
+        return SD_ASYNC_ERR_FILE_NOT_FOUND;
+    case SYS_FS_ERROR_INVALID_NAME: /* FR_INVALID_NAME / bad volume prefix   */
+        return SD_ASYNC_ERR_FILE_NAME_ERROR;
+    default:
+        /* NOT_READY (no card), NO_FILESYSTEM (unmounted/unformatted),
+         * DISK_ERR, DENIED, LOCKED, TOO_MANY_OPEN_FILES, NOT_ENOUGH_CORE:
+         * the storage, not the name, is the problem. */
+        return SD_ASYNC_ERR_MASS_STORAGE;
+    }
+}
+
+size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen) {
+    return 0u;
 }
 
 static int SDCardWrite() {
     int writeLen = -1;
     if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
         goto __exit;
+    }
+    /* #1031: see sessionWriteIssued. */
+    if (gSDCardData.currentProcessState ==
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE) {
+        gSDCardData.sessionWriteIssued = true;
     }
 
     /* #981: test/bench hook -- see gFailNextWrite above. Consume the arm and
@@ -642,7 +1243,7 @@ static int SDCardWrite() {
      * what this comment is a correction of: it guarantees the hook cannot
      * CAUSE a truncating teardown, not that no truncation can accompany one.
      * An UNMOUNT_DISK reached from a REAL error while `mode` is still WRITE
-     * remounts and truncates on the pre-existing path regardless -- that was
+     * remounts (and, before #1031, truncated) on that path regardless -- that was
      * already in motion before the arm was taken, and the arm neither started
      * it nor changed its outcome. On the ordinary stop this test uses, SCPI
      * has cleared `mode`, so INIT does not remount and nothing is truncated.
@@ -666,6 +1267,7 @@ static int SDCardWrite() {
      * SYS_FS_FileWrite itself reports a real failure with, and accounts for
      * nothing on its own -- the callers' accounting IS the thing under test. */
     bool injectWriteFailure = false;
+    bool injectSessionWriteFailure = false;
     taskENTER_CRITICAL();
     if (gFailNextWrite &&
             gSDCardData.currentProcessState ==
@@ -673,21 +1275,111 @@ static int SDCardWrite() {
         gFailNextWrite = false;
         injectWriteFailure = true;
     }
+    if (!injectWriteFailure && gFailNextSessionWrite &&
+            gSDCardData.currentProcessState ==
+                    SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE) {
+        gFailNextSessionWrite = false;
+        injectSessionWriteFailure = true;
+    }
     taskEXIT_CRITICAL();
+    if (injectSessionWriteFailure) {
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 2 consumed - %u-byte "
+              "session write forced to FAIL. NOT a card fault.",
+              (unsigned)gSDCardData.writeBufferLength);
+        writeLen = -1;
+        goto __exit;
+    }
     if (injectWriteFailure) {
-        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext consumed - forcing this "
-              "teardown-drain write of %u bytes to FAIL. This is NOT a card "
-              "fault; the session was already tearing down.",
+        /* Worst case 118 bytes (108 literal + 10 for an unbounded %u), 7 under
+         * Logger's 125-byte ceiling. Was 174 worst case and truncated MID-WORD
+         * at "This is NOT a card fau", destroying exactly the clause the wiki
+         * row promises -- that SYST:LOG? never reads as a genuine card fault.
+         * "teardown-drain" now carries what "the session was already tearing
+         * down" spelled out, so the remedy survives in full. No max= bound is
+         * asserted on the %u: writeBufferLength is bounded by
+         * SD_CARD_MANAGER_CONF_WBUFFER_SIZE (65536, 5 digits), but the message
+         * fits the unbounded 10-digit worst case anyway, so the fit does not
+         * rest on a bound that would have to be proved and re-proved. */
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext consumed - %u-byte "
+              "teardown-drain write forced to FAIL. NOT a card fault.",
               (unsigned)gSDCardData.writeBufferLength);
         writeLen = -1;
         goto __exit;
     }
 
+    const uint8_t* src = gSDCardData.writeBuffer
+                       + gSDCardData.sdCardWriteBufferOffset;
     TickType_t startTick = xTaskGetTickCount();
-    writeLen = SYS_FS_FileWrite(gSDCardData.fileHandle,
-            (const void *) (gSDCardData.writeBuffer + gSDCardData.sdCardWriteBufferOffset),
+    writeLen = SYS_FS_FileWrite(gSDCardData.fileHandle, (const void *) src,
             gSDCardData.writeBufferLength);
     SD_CheckFsOpDuration(startTick, "FileWrite", writeLen);
+    if (writeLen <= 0) {
+        /* #924 (round-3 audit HIGH): ONE site, deliberately. This is the only
+         * place that knows a real SYS_FS_FileWrite failed, and it is the same
+         * function that owns the "fileCrcRunning covers precisely the bytes in
+         * currentFileBytes" invariant -- so the fault is recorded where the
+         * invariant is maintained rather than in each caller's error arm. The
+         * callers' arms are several and enumerating them is the mistake this
+         * file has already made three times.
+         *
+         * WHY A FLAG AND NOT A CORRECTED COUNT: the committed byte count is
+         * UNKNOWABLE here. FatFs f_write accumulates `*bw` as it writes and
+         * keeps it across ABORT (ff.c:4041), but Harmony overwrites it with
+         * 0xFFFFFFFF on any error (sys_fs.c:2442-2448) before returning. So
+         * bytes may be on the card that nothing can count, and the honest
+         * record is "this CRC covers the first N bytes and the file may be
+         * longer". */
+        gSDCardData.fileRecordIsPrefix = true;
+    }
+
+    /* #924: fold what LANDED into this file's running CRC, HERE, because this
+     * is the one funnel every stream-file byte passes through.
+     *
+     * Eleven call sites downstream do `currentFileBytes += ...` after a
+     * successful write -- WRITE_TO_FILE's steady loop, the rotation's pending
+     * flush and snapshot drain, and UNMOUNT_DISK's two stop-time drains, each
+     * in a full-write and a partial-write arm. Folding at each of them is
+     * eleven chances to miss one and a twelfth waiting for whoever adds the
+     * next drain; folding here is one place that CANNOT drift out of step with
+     * the byte counter. The only stream-file bytes that do NOT come through
+     * here are the #824 per-file header, written straight into the handle at
+     * open, which folds at its own site for the same reason it increments
+     * currentFileBytes there.
+     *
+     * THE CLAMP MAKES THE PARALLEL EXACT. The callers' full-write arm adds
+     * writeBufferLength (not writeLen) when writeLen >= writeBufferLength, and
+     * the partial arm adds writeLen; clamping to writeBufferLength folds
+     * exactly what each of them counts. SYS_FS_FileWrite cannot report more
+     * than it was asked for, so today the clamp is belt-and-braces -- but the
+     * invariant "fileCrcRunning covers precisely the bytes in
+     * currentFileBytes" is what the manifest's CRC means, and it should not
+     * rest on a return-value convention documented elsewhere.
+     *
+     * Cost: the nibble-table CRC32 is ~8-10 cycles/byte (CRC32.c, two table
+     * lookups per byte), and writeBuffer is the COHERENT (KSEG1, uncached)
+     * pool allocation, so each byte load is an uncached read with no cache-
+     * line benefit. At the ~500 KB/s SD ceiling that is single-digit percent
+     * of one core on a task that spends its time waiting on SPI.
+     *
+     * THAT IS AN ESTIMATE, AND THE TEST THAT CHECKS IT IS AN ON-DEVICE A/B,
+     * NOT A COMPARISON AGAINST A NO-MANIFEST IMAGE. #924's acceptance wording
+     * asks for the latter; one firmware image cannot be its own control, so
+     * test_924_sd_manifest.py measures (SdDroppedBytes rotating -
+     * SdDroppedBytes not-rotating) / rotations on one image and compares it
+     * against test_824's 512 B/rotation gate on test_824's shape. The
+     * pre-#924 reference for that figure, measured on NQ1 7E2898F46200E8A7
+     * over two trials, is 0.0-2.1 B/rotation. Do not read this paragraph as a
+     * measurement of the CRC's cost: it bounds what the manifest adds to the
+     * ROTATION window, and the steady-path cost shows up instead as the
+     * arms' streamed-at-rate check. */
+    if (writeLen > 0) {
+        size_t folded = (size_t)writeLen;
+        if (folded > gSDCardData.writeBufferLength) {
+            folded = gSDCardData.writeBufferLength;
+        }
+        gSDCardData.fileCrcRunning =
+                CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
+    }
 __exit:
     return writeLen;
 }
@@ -715,8 +1407,24 @@ static int CircularBufferToSDWrite(uint8_t* buf, uint32_t len) {
  * error, so callers that act on fullness must be able to tell them apart —
  * rolling to a fresh bucket is right for a full directory and wrong for a
  * broken filesystem. pFsError (optional) reports which happened. */
+/* `filesOnly` skips SUBDIRECTORY entries, counting only files.
+ *
+ * #1124 r12 finding 1 needs that distinction and the combined count cannot
+ * give it. The parent directory's entry budget (see MAX_DIR_FILES above) has
+ * two separate terms -- up to MAX_DIR_FILES *files* at 3 FatFs entries each,
+ * plus up to MAX_BUCKET *subdirectories* at 1 each -- and bucket 0 IS the
+ * parent, so by design the parent already holds ~MAX_DIR_FILES entries before
+ * the first bucket is ever created. A guard keyed on the combined count would
+ * therefore refuse from the moment bucketing began, which is not a ceiling,
+ * it is switching the feature off.
+ *
+ * The scan is bounded TWICE: by `cap` on what is counted, and by the total
+ * entries READ, because with filesOnly a directory full of subdirectories
+ * advances the read position without advancing `count`. Exceeding the read
+ * bound means the directory already holds more than the design permits, so it
+ * fails safe (returns `cap`) exactly as the error paths below do. */
 static uint32_t CountDirEntries(const char* dirPath, uint32_t cap,
-                                bool* pFsError) {
+                                bool filesOnly, bool* pFsError) {
     if (pFsError != NULL) {
         *pFsError = false;
     }
@@ -738,9 +1446,25 @@ static uint32_t CountDirEntries(const char* dirPath, uint32_t cap,
         return cap;
     }
     uint32_t count = 0;
+    /* Read bound: the most entries a conforming directory can hold under the
+     * budget -- cap files, MAX_BUCKET subdirectories, and the two dot entries
+     * skipped below. */
+    const uint32_t readCap = cap + SD_CARD_MANAGER_MAX_BUCKET + 2u;
+    uint32_t scanned = 0u;
     SYS_FS_FSTAT st;
     memset(&st, 0, sizeof(st));
     while (count < cap) {
+        if (scanned >= readCap) {
+            /* log_budget: max=40 -- SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX */
+            LOG_E("[SD] CountDirEntries('%s'): over %u entries - failing safe",
+                  dirPath, (unsigned)readCap);
+            (void)SYS_FS_DirClose(dh);
+            if (pFsError != NULL) {
+                *pFsError = true;
+            }
+            return cap;
+        }
+        scanned++;
         if (SYS_FS_DirRead(dh, &st) == SYS_FS_RES_FAILURE) {
             /* #690: a mid-scan read error means the count is untrustworthy —
              * fail safe (refuse) rather than proceed on a partial count. Log
@@ -759,6 +1483,9 @@ static uint32_t CountDirEntries(const char* dirPath, uint32_t cap,
         }
         if (strcmp(st.fname, ".") == 0 || strcmp(st.fname, "..") == 0) {
             continue;                       // skip dot entries
+        }
+        if (filesOnly && (st.fattrib & SYS_FS_ATTR_DIR) != 0) {
+            continue;                       // #1124 r12: subdirectory, not a file
         }
         count++;
     }
@@ -948,7 +1675,12 @@ static ListDirResult ListFilesInDirectoryChunked(const char* dirPath, uint8_t *p
 
     sp = 0;
     gListDirStack[sp].handle = rootHandle;
-    int rootPn = snprintf(gListDirStack[sp].path, sizeof(gListDirStack[sp].path), "%s", dirPath);
+    /* #1124: canonicalise the walk ROOT. Every deeper path is built by joining
+     * onto this frame, so a trailing slash here reaches the join below -- the
+     * reason that join is not the false positive it was first ruled. dirPath
+     * arrives from sd_ListDirTarget(), i.e. opDirectory or directory. */
+    int rootPn = snprintf(gListDirStack[sp].path, sizeof(gListDirStack[sp].path), "%.*s",
+                          (int)SdManifest_CanonicalDirLen(dirPath), dirPath);
     if (rootPn < 0 || (size_t)rootPn >= sizeof(gListDirStack[sp].path)) {
         LOG_E("[SD] ListFiles: Root path too long, aborting list");
         if (SYS_FS_DirClose(rootHandle) == SYS_FS_RES_FAILURE) {
@@ -1066,7 +1798,8 @@ static ListDirResult ListFilesInDirectoryChunked(const char* dirPath, uint8_t *p
             continue;
         }
 
-        int pn = snprintf(newPath, sizeof(newPath), "%s/%s",
+        int pn = snprintf(newPath, sizeof(newPath), "%.*s/%s",
+                          (int)SdManifest_CanonicalDirLen(gListDirStack[sp].path),
                           gListDirStack[sp].path, stat.fname);
         if (pn < 0 || (size_t)pn >= sizeof(newPath)) {
             LOG_E("[SD] ListFiles: Path too long, skipping '%s/%s'",
@@ -1196,8 +1929,8 @@ done:
      * SD lockout #754 was filed for. An aborted listing therefore ends with
      * no marker at all, and that absence is the signal. */
     /* The marker is a flash-resident string literal, like the SD:GET path's
-     * __END_OF_FILE__ a few hundred lines below. That is safe here because
-     * the reply path COPIES: DataReadyCB hands the pointer to
+     * eofMarker / transferErrorMarker at file scope above. That is safe here
+     * because the reply path COPIES: DataReadyCB hands the pointer to
      * sd_reply_write_usb / _tcp, which write into their own buffers rather
      * than DMA-ing from the caller's. */
     if (sendChunk && result != SD_LISTDIR_ABORTED) {
@@ -1242,6 +1975,40 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * section needed. */
     gWriteSessionIsStreamingLog = false;
     gSdRotating = false;
+    /* #924: same #409 reasoning, and OUTSIDE the isInitDone guard for the same
+     * reason the two above are. gSDCardData lands in its own .bss.gSDCardData
+     * section under -fdata-sections, so its compile-time zero is not honoured
+     * across an MCLR or an IPE flash -- and isInitDone is a retained static
+     * too, so a scrub placed under it is skipped in exactly the case it exists
+     * for. A garbage manifestHandle would be treated as a live FatFs handle by
+     * sd_AppendManifestLine and written through; a garbage
+     * manifestOpenAttempted would suppress the first session's manifest
+     * entirely. (fileHandle has the identical exposure and is scrubbed only
+     * inside the guard -- pre-existing, and left alone here rather than
+     * widened into an unrelated change.) */
+    gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
+    gSDCardData.manifestOpenAttempted = false;
+    gSDCardData.manifestOwnedBySession = false;
+    gSDCardData.manifestResumePending = false;
+    gSDCardData.manifestBytes = 0;
+    gSDCardData.manifestLines = 0;
+    gSDCardData.manifestFragmentPending = false;
+    /* ⛔⛔ #1124 r21: THE OVERWRITE AUTHORISATION IS RETAINED-RAM TOO, and was
+     * not on this list. It lives in gSDCardData, which the paragraph above
+     * says in so many words does NOT get its compile-time zero across an MCLR
+     * or an IPE flash -- so the one flag in this module that decides whether
+     * an existing file is DESTROYED could come up set, with no client having
+     * asked. It is written at every WRITE arm, so the window is "a flash, then
+     * an open reached without an intervening arm"; this file sets mode WRITE
+     * from config setters that arm nothing (see gWriteSessionIsStreamingLog's
+     * header), which is the shape that makes the window real rather than
+     * theoretical. #981 is on this list for the weaker reason that it decides
+     * whether a write FAILS.
+     *
+     * Scrubbed with its r21 subject, so a reset of any kind leaves "no
+     * authorisation, for no path" -- the fail-closed combination. */
+    gSDCardData.overwriteAuthorizedForSession = false;
+    gSDCardData.overwriteAuthorizedManifest[0] = '\0';
     /* #981: and the fault-injection arm, for the same reason plus a stronger
      * one -- this is the line that makes "a reboot always clears it" TRUE.
      * SYST:REBoot is RCON_SoftwareReset(), the same reset class #409 is about,
@@ -1249,6 +2016,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * can always reach depending on where the linker happened to place the
      * flag. Scrubbed here, a reset of any kind disarms it. */
     gFailNextWrite = false;
+    gFailNextSessionWrite = false;  /* #1031: same #409 scrub */
 
     static bool isInitDone = false;
     if (!isInitDone) {
@@ -1291,8 +2059,21 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
         gSDCardData.fileCounter = 0;
         gSDCardData.currentFileBytes = 0;
         gSDCardData.fileSplittingEnabled = false;
+        gSDCardData.errorRemountPending = false;
+        gSDCardData.resumingAfterError = false;
+        gSDCardData.partOpenedByRecovery = false;
+        gSDCardData.sessionWriteIssued = false;
     }
     return true;
+}
+
+/* #1187: the extension is taken from the LEAF only. A dot in a subdirectory
+ * name ("sub.dir/exp") is not an extension; both extractBaseFilename and
+ * generateFilename must derive it here so they cannot disagree. */
+static const char* sd_leafExtension(const char* path) {
+    const char* slash = strrchr(path, '/');
+    const char* leaf = (slash != NULL) ? slash + 1 : path;
+    return strrchr(leaf, '.');
 }
 
 /**
@@ -1306,10 +2087,10 @@ static void extractBaseFilename(const char* filename) {
     strncpy(gSDCardData.baseFilename, filename, sizeof(gSDCardData.baseFilename) - 1);
     gSDCardData.baseFilename[sizeof(gSDCardData.baseFilename) - 1] = '\0';
 
-    // Find last dot for extension
-    char* ext = strrchr(gSDCardData.baseFilename, '.');
+    // Find last dot of the leaf for the extension
+    const char* ext = sd_leafExtension(gSDCardData.baseFilename);
     if (ext != NULL) {
-        *ext = '\0';  // Remove extension from base filename
+        gSDCardData.baseFilename[ext - gSDCardData.baseFilename] = '\0';  // Remove extension from base filename
     }
 }
 
@@ -1317,12 +2098,19 @@ static void extractBaseFilename(const char* filename) {
  * a session that never fills one bucket produces exactly the pre-#689 paths. */
 static bool sd_BuildBucketPath(char* out, size_t outLen, const char* dir,
                                uint32_t bucket) {
+    /* #1124: canonicalise HERE, at the source of bucketPath. generateFilename()
+     * joins onto this buffer and never names the settings field, so a trailing
+     * slash surviving this function becomes "dir//file" two hops later --
+     * which is why an identifier-keyed check of the settings field cannot see
+     * it. The bucket == 0 arm is a verbatim copy today and is the propagation
+     * step, so it needs the strip as much as the bucket path does. */
+    const int dirLen = (int)SdManifest_CanonicalDirLen(dir);
     int written;
     if (bucket == 0u) {
-        written = snprintf(out, outLen, "%s", dir);
+        written = snprintf(out, outLen, "%.*s", dirLen, dir);
     } else {
-        written = snprintf(out, outLen, "%s/" SD_CARD_MANAGER_BUCKET_PREFIX "%03u",
-                           dir, (unsigned)bucket);
+        written = snprintf(out, outLen, "%.*s/" SD_CARD_MANAGER_BUCKET_PREFIX "%03u",
+                           dirLen, dir, (unsigned)bucket);
     }
     if (written < 0 || (size_t)written >= outLen) {
         LOG_E("[%s:%d]Bucket path too long: dir='%s' bucket=%u (max %zu)",
@@ -1384,7 +2172,14 @@ static bool sd_EnterBucket(const char* dir, uint32_t bucket) {
                  * (LOG_MESSAGE_SIZE 128, minus vsnprintf's 2-byte and the clamp's
                  * 3-byte reservation) -- the remedy half was cut once the
                  * directory name was long. Shortened text below: 71 fixed bytes,
-                 * worst case 71+45=116, margin 9. */
+                 * worst case 71+45=116, margin 9.
+                 *
+                 * log_budget: max=45 -- the same 45 this comment already
+                 * derived, made machine-readable so log_budget.py charges
+                 * the bound instead of reporting the %s unbounded. It holds
+                 * because SD_CARD_MANAGER_MAX_BUCKET is 64, so the "%03u"
+                 * in sd_BuildBucketPath() emits exactly 3 digits -- that
+                 * clamp, not the format, is what makes 45 a bound. */
                 LOG_E("[SD] #689 bucket '%s' not a dir - rename/remove it "
                       "or use a different dir",
                       gSDCardData.bucketPath);
@@ -1400,8 +2195,11 @@ static bool sd_EnterBucket(const char* dir, uint32_t bucket) {
      * right answer for a broken card. */
     bool fsError = false;
     gSDCardData.bucketFileCountAtStart =
+        /* false: count every entry, exactly as before #1124 r12 added the
+         * mode. A bucket holds only data files, so the two agree there --
+         * passed explicitly rather than relying on that. */
         CountDirEntries(gSDCardData.bucketPath, SD_CARD_MANAGER_MAX_DIR_FILES,
-                        &fsError);
+                        false, &fsError);
     if (fsError) {
         LOG_E("[SD] #689 bucket '%s' unreadable - refusing rather than rolling",
               gSDCardData.bucketPath);
@@ -1432,11 +2230,16 @@ static void generateFilename(char* outPath, size_t maxLen, uint32_t counter,
                              const char* directory, const char* baseFilename,
                              const char* originalFilename) {
     // Extract extension (includes leading dot if present)
-    const char* ext = strrchr(originalFilename, '.');
+    const char* ext = sd_leafExtension(originalFilename);
     const char* useExt = (ext != NULL) ? ext : "";
 
-    // Pre-validate length to avoid truncation
-    size_t dirLen = strlen(directory);
+    /* #1124: the CANONICAL length, so the budget check below and the
+     * construction agree on how many bytes the directory contributes. With
+     * strlen() a trailing slash made the check one byte pessimistic and the
+     * construction emit "dir//file". `directory` is bucketPath here, already
+     * canonical at its source -- this is idempotent, and keeps the site correct
+     * if a future caller passes a raw settings field. */
+    size_t dirLen = SdManifest_CanonicalDirLen(directory);
     size_t baseLen = strlen(baseFilename);
     size_t origLen = strlen(originalFilename);
     if (counter == 0) {
@@ -1457,9 +2260,11 @@ static void generateFilename(char* outPath, size_t maxLen, uint32_t counter,
 
     int written;
     if (counter == 0) {
-        written = snprintf(outPath, maxLen, "%s/%s", directory, originalFilename);
+        written = snprintf(outPath, maxLen, "%.*s/%s", (int)dirLen, directory,
+                           originalFilename);
     } else {
-        written = snprintf(outPath, maxLen, "%s/%s-%u%s", directory, baseFilename, counter, useExt);
+        written = snprintf(outPath, maxLen, "%.*s/%s-%u%s", (int)dirLen, directory,
+                           baseFilename, counter, useExt);
     }
 
     if (written < 0 || (size_t)written >= maxLen) {
@@ -1637,6 +2442,1746 @@ static void sd_AbandonRotationWindow(const char* why) {
         LOG_E("[SD] rotation open abandoned (%s): discarded %u buffered byte(s)",
               why, (unsigned)buffered);
     }
+}
+
+/* ======================================================================
+ * #924: per-session SD integrity manifest.
+ *
+ * One file per SESSION, one line per stream file, `name,bytes,0xCRC`. The
+ * three functions below are the whole mechanism; everything else #924 adds is
+ * the running CRC in SDCardWrite() above.
+ *
+ * ALL THREE RUN ON app_SDCardTask, and that is deliberate rather than
+ * incidental. The issue's step 3 asks for the open/close to live in
+ * streaming.c "beside the #824 header machinery"; they are here instead
+ * because streaming.c runs on the STREAMING task (pri 6) and every SYS_FS_*
+ * call in this firmware is made by the SD task (pri 5) -- which is also the
+ * only task that pumps DRV_SDSPI_Tasks(), so an FS call made anywhere else
+ * has nothing advancing the driver underneath it (docs/SD_SUBSYSTEM.md: SPI4
+ * arbitration between the card and the WINC is at TASK level, not
+ * per-transfer). #824 set exactly this precedent and for exactly this reason:
+ * streaming.c BUILDS the per-file header, the SD task WRITES it.
+ *
+ * Nothing is left for streaming.c to build here -- a manifest line is made of
+ * the file's own name, its byte count and its CRC, all of which are this
+ * task's state -- so the only thing the streaming side could contribute is
+ * "a streaming session started", and gWriteSessionIsStreamingLog (#824's
+ * arm-time latch, set by sd_card_manager_UpdateSettingsForStreamingLog)
+ * already carries precisely that. The issue's substance is unchanged: one
+ * manifest per session, exactly one extra f_open(CREATE), written with direct
+ * SYS_FS_FileWrite calls and never through the SD circular buffer.
+ *
+ * NOT ROUTED THROUGH THE CIRCULAR BUFFER, for the same reason #824 took the
+ * header off it: bytes travelling through the ring across a rotation are
+ * unsaveable (#822/#823), and the ring is drained into the file being RETIRED
+ * -- a manifest line pushed into it would land in a stream file's payload.
+ *
+ * NO PER-LINE FileSync, deliberately. Lines are appended inside the rotation
+ * window, which #757/#822/#824 spent three issues keeping short because the
+ * encoder is filling the ring throughout it; a metadata flush per rotation
+ * would add SD writes to exactly the window whose cost #924's own acceptance
+ * criteria measure. The close at session end flushes everything, and
+ * SYS_FS_FileClose is what makes the manifest durable -- there is no window in
+ * which a cleanly-stopped session leaves it unflushed. The stated consequence
+ * of having no per-line sync is narrower than that: a session
+ * ended by power loss or a card yank can leave a manifest short of its last
+ * line(s) -- the stream files it does name are still fully described, and a
+ * host that wants a CRC for an unnamed file can still ask
+ * SYST:STOR:SD:CRC? for it.
+ * ====================================================================== */
+
+/* #924 (post-merge audit, defect 1, round 2): is `path` safe to hand to
+ * SYS_FS_FILE_OPEN_WRITE, which truncates on open (FatFs FA_CREATE_ALWAYS,
+ * ff.c)?
+ *
+ * "Safe" means: nothing is there yet, or what IS there looks like one of our
+ * own manifests (the module's own accepted model is that reusing a base
+ * filename across sessions overwrites the EARLIER SESSION'S OWN MANIFEST at
+ * this exact path -- deliberate, unchanged by this check). Anything else --
+ * a real data file that landed here some other way -- must not be silently
+ * destroyed.
+ *
+ * FAILS SAFE on an unreadable stat/open/read: a transient card error at
+ * exactly this moment must not be read as "nothing is here", which would
+ * reopen the hole this function exists to close. Mirrors sd_IsExistingSplitPart's
+ * own "failing safe rather than reading it as absent" idiom above -- same
+ * shape, same reasoning, same two error codes that legitimately mean
+ * absent. */
+/* ⛔⛔ #1124 r21 / ITEM 2: THE THREE-STATE INSPECTION RESULT.
+ *
+ * WHY A TYPE AND NOT ANOTHER OUT-PARAM. Rounds 17, 18, 19 and 20 each fixed
+ * one instance of the same defect: a `bool` inspector whose `false` meant
+ * BOTH "I looked, and the hazard is absent" and "I could not look", with a
+ * caller taking the permissive reading. r20's remedy was the out-param
+ * (`bool *fsFault`) that this file already used in three other places. That
+ * remedy is sound at each site and still wrong as a strategy, for one reason:
+ *
+ *   ⚠ AN OUT-PARAM MAKES THE THIRD STATE OPTIONAL TO READ. The fault is in a
+ *     variable the caller may ignore, and nothing -- not the compiler, not a
+ *     reviewer skimming the call -- requires it to be consulted. A caller that
+ *     ignores it is back to exactly the two-valued check the out-param was
+ *     added to fix, and r20's own finding at :2249 was that caller.
+ *
+ * Five instances says the SHAPE is the problem, so the fix is a type that
+ * cannot be collapsed: the fault is IN the value, there is no permissive
+ * default to fall into, and `switch` over it without a FAULT case warns. A
+ * caller that only cares "may I proceed?" writes `== SD_INSPECT_CLEAR`, which
+ * is fail-closed for both other states by construction.
+ *
+ * ⭐ IT ALSO FOUND ONE. Converting sd_NameIsRotationPartOfExistingManifest()
+ * -- written in r20, as part of the fix for this very class -- exposed a live
+ * fail-open: it ended `return (SYS_FS_FileStat(owner, &st) == SUCCESS);`, so
+ * an I/O fault on the owning manifest read as "no owner exists", and with the
+ * opt-in that authorised the truncation the function exists to refuse. r20
+ * fixed the two instances it was looking at and wrote a third.
+ */
+typedef enum {
+    /* Inspected, and the hazard is ABSENT. The only value that permits the
+     * guarded action. */
+    SD_INSPECT_CLEAR = 0,
+    /* Inspected, and the hazard is PRESENT. Refuse -- a known condition. */
+    SD_INSPECT_HAZARD,
+    /* NOT inspected: a stat, open or read failed for a reason that is not
+     * "absent", or a record did not parse. Refuse. An unreadable thing is not
+     * an absent one; that conflation is r18 finding 3. */
+    SD_INSPECT_FAULT
+} sd_InspectResult;
+
+/* ⛔ #1124 r20: `false` MEANT TWO THINGS AND ONE CALLER PICKED THE WRONG ONE.
+ *
+ * This returned false both for "definitely not a manifest" (safe -- leave it
+ * alone) and for "could not determine" (a fault -- must refuse). Its own error
+ * handling was right: every fault path returns false. But
+ * sd_RemoveStaleManifestAt read that as the first meaning, logged "holds a
+ * non-manifest file", and returned TRUE -- permission to truncate. r19
+ * findings at :2246/:2249.
+ *
+ * The fault is now reported separately, through the out-param this file
+ * already uses for exactly this shape (sd_BucketDirExists,
+ * sd_TargetExistsInBucketPath). Callers that refuse on any false are
+ * unaffected; the one that distinguished now has something to distinguish on.
+ * Third instance in this module of a two-valued answer collapsing a third
+ * state onto the permissive value.
+ */
+/* #1124 r21: the out-param is gone -- see sd_InspectResult above. CLEAR means
+ * "ours to destroy", HAZARD "something else is there", FAULT "could not tell". */
+static sd_InspectResult sd_InspectManifestPathOverwritable(const char *path) {
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
+    memset(&st, 0, sizeof(st));
+    if (SYS_FS_FileStat(path, &st) != SYS_FS_RES_SUCCESS) {
+        SYS_FS_ERROR e = SYS_FS_Error();
+        if (e != SYS_FS_ERROR_NO_PATH && e != SYS_FS_ERROR_NO_FILE) {
+            LOG_E("[SD] #924 manifest-path stat failed err=%d - failing "
+                  "safe rather than reading it as absent", (int)e);
+            return SD_INSPECT_FAULT;
+        }
+        return SD_INSPECT_CLEAR;    /* genuinely absent: nothing to overwrite */
+    }
+    /* ⛔ #1124 r17: A DIRECTORY IS NOT OURS TO DESTROY, and this is checked
+     * BEFORE the size shortcut below, because a directory stats with
+     * fsize == 0 and would take it.
+     *
+     * This predicate was written to guard an OPEN-FOR-WRITE, where saying
+     * "yes" about a directory is harmless -- the open simply fails. r16 reused
+     * it to guard an UNLINK, where SYS_FS_FileDirectoryRemove removes
+     * directories too, so the same "yes" authorises deleting one. Reusing a
+     * predicate is only sound where the guarded ACTION is the same, and the
+     * r16 PR argued the reuse was the SAFER choice on precisely the ground
+     * that made it wrong. */
+    if ((st.fattrib & SYS_FS_ATTR_DIR) != 0) {
+        LOG_E("[SD] #924 the manifest path is a DIRECTORY - refusing to touch it");
+        return SD_INSPECT_HAZARD;
+    }
+    if (st.fsize == 0u) {
+        return SD_INSPECT_CLEAR;    /* nothing there to be destroyed either way */
+    }
+
+    /* #1368: SD_MANIFEST_PEEK_CHUNK, not SD_MANIFEST_LINE_MAX. The verdict
+     * below is only trusted when the whole first line was visible, and
+     * the _Static_assert tying SD_MANIFEST_LINE_MAX < SD_MANIFEST_PEEK_CHUNK
+     * is what makes that check unable to fire on a record we wrote: at
+     * SD_MANIFEST_LINE_MAX a maximum-length record of ours would sit at
+     * the buffer's edge. Static (SD_TASK_SCRATCH), so +120 B of RAM, not
+     * stack. */
+    SD_TASK_SCRATCH char peek[SD_MANIFEST_PEEK_CHUNK];
+    SYS_FS_HANDLE probeHandle = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ);
+    size_t peekRead;
+
+    if (probeHandle == SYS_FS_HANDLE_INVALID) {
+        LOG_E("[SD] #924 could not inspect the file at the manifest path "
+              "(err=%d) - refusing to risk it", (int)SYS_FS_Error());
+        return SD_INSPECT_FAULT;
+    }
+    peekRead = SYS_FS_FileRead(probeHandle, peek, sizeof(peek));
+    /* ⛔ #1124 r12 review leg: this close result is NOT cosmetic, which is why
+     * it is no longer discarded. FF_FS_LOCK is 10, so a handle that fails to
+     * close keeps its lock slot -- and the slot is what some LATER open needs.
+     * The failure then surfaces as an apparently spontaneous FR_LOCKED on a
+     * DIFFERENT file, the same class of defect #924's own post-merge audit
+     * found in the manifest/stream-file collision. Nothing here can release
+     * the slot, so the diagnostic IS the remedy: it gives that later
+     * FR_LOCKED a cause in the log instead of leaving it unexplained.
+     *
+     * The path is deliberately not printed: this buffer can be 87 characters
+     * and Logger's content ceiling is 125, so naming it would push the line
+     * over and truncate the TAIL -- losing the lock-slot explanation, which is
+     * the only part worth having. The manifest open logs the path on the very
+     * next line anyway. (Two sibling LOG_Es in this function ARE over that
+     * ceiling at 169 and 199 bytes; they belong to #1110's sweep under the
+     * same ruling that split this work, and are not touched here.) */
+    if (SYS_FS_FileClose(probeHandle) != SYS_FS_RES_SUCCESS) {
+        LOG_E("[SD] #924 manifest probe close failed (err=%d) - a FatFs lock "
+              "slot may stick", (int)SYS_FS_Error());
+    }
+    if (peekRead == (size_t)-1) {
+        LOG_E("[SD] #924 could not read the file at the manifest path - "
+              "refusing to risk it");
+        return SD_INSPECT_FAULT;
+    }
+    /* #1368 (#1124 Residual 12): "not a manifest" and "could not see the
+     * first line" are different answers. A first line with no terminator
+     * in a FULL read was never
+     * inspected, so it is FAULT, not HAZARD: HAZARD tells
+     * sd_RemoveStaleManifestAt to leave the file and let the truncation
+     * proceed, which kept a stale size/CRC beside the new data. FAULT
+     * refuses the truncation there, and at sd_OpenSessionManifest it is
+     * the same "no sidecar" outcome HAZARD already had. */
+    if (!SdManifest_FirstLineFullyVisible(peek, peekRead, sizeof(peek))) {
+        /* log_budget: max=87 */
+        LOG_E("[SD1124] unparsable manifest-path first line exceeds %u bytes",
+              (unsigned)sizeof(peek));
+        return SD_INSPECT_FAULT;
+    }
+    return SdManifest_FirstLineLooksLikeManifest(peek, peekRead)
+            ? SD_INSPECT_CLEAR      /* one of ours */
+            : SD_INSPECT_HAZARD;    /* a real file at this name: not ours */
+}
+
+/* Open this session's manifest. Called AT MOST ONCE per session -- see
+ * manifestOpenAttempted. A failure is logged and the session continues
+ * without a manifest: integrity bookkeeping must never be able to stop a
+ * logging session. */
+/* Remove one stale manifest, or explain why it was left. #1124 r16.
+ *
+ * Only ever removes something sd_ManifestPathSafeToOverwrite() already
+ * considers ours to destroy -- the SAME predicate the create path uses -- so
+ * this can never delete a user file that happens to occupy the manifest name.
+ * Reusing that predicate rather than writing a second one is deliberate: two
+ * predicates for "is this ours" would be free to disagree, and the create path
+ * is the one whose judgement is already trusted.
+ *
+ * Absence is the common case and is NOT an error: the stat is what separates it
+ * from a removal failure, so a session whose predecessor left no manifest logs
+ * nothing at all.
+ *
+ * ⚠ No path in any message here, by this file's own convention: this buffer
+ * reaches 87 characters and Logger's content ceiling is 125, so naming the
+ * file would push the line over and truncate the TAIL -- which is the part
+ * that says what went wrong.
+ */
+/* Remove the manifest at `path`, and say whether the data file it describes is
+ * now SAFE TO TRUNCATE. #1124 r18.
+ *
+ * ⛔ r18 finding 2: this used to return void, so a failed removal was logged
+ * and the caller truncated the data anyway -- a fail-OPEN on the one step that
+ * exists to stop a stale record. The caller now refuses the truncation, so the
+ * worst case is a session that does not log rather than a record that
+ * confidently describes bytes that are gone.
+ *
+ * Only ever removes what sd_ManifestPathSafeToOverwrite() already considers
+ * ours to destroy -- the SAME predicate the create path uses, so the two
+ * cannot disagree about what is ours.
+ *
+ * ⚠ A NON-MANIFEST file at this name returns TRUE, deliberately. It is not a
+ * manifest, so it cannot be mistaken for a correct record of the new data; a
+ * reader gets garbage, which is detectable, rather than a validating lie. The
+ * alternative is deleting a user file, which is strictly worse.
+ *
+ * ⚠ No path in any message, by this file's convention: the buffer reaches 87
+ * characters against Logger's 125-byte content ceiling, so naming the file
+ * would truncate the tail -- the part that says what went wrong.
+ */
+static sd_InspectResult sd_RemoveStaleManifestAt(const char *path) {
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
+    memset(&st, 0, sizeof(st));
+    if (SYS_FS_FileStat(path, &st) != SYS_FS_RES_SUCCESS) {
+        /* ⛔ #1124 r20 (:2246): A STAT FAULT IS NOT AN ABSENCE. This returned
+         * true for EVERY failure, so an unreadable card read as "nothing there
+         * -- nothing stale" and authorised the truncation. */
+        const SYS_FS_ERROR e = SYS_FS_Error();
+        if (e != SYS_FS_ERROR_NO_PATH && e != SYS_FS_ERROR_NO_FILE) {
+            LOG_E("[SD1124] unreadable mfststat e=%d", (int)e);
+            return SD_INSPECT_FAULT;
+        }
+        return SD_INSPECT_CLEAR;        /* genuinely absent -- nothing stale */
+    }
+    switch (sd_InspectManifestPathOverwritable(path)) {
+        case SD_INSPECT_FAULT:
+            /* ⛔ #1124 r20 (:2249): the inspector REFUSED because it could not
+             * tell, and this arm reported that as "holds a non-manifest file"
+             * and returned TRUE -- converting a refusal into permission. The
+             * inspector was right; this caller discarded the distinction.
+             * r21: the distinction is now in the VALUE, so discarding it needs
+             * a `case` that says so rather than an ignored out-param. */
+            LOG_E("[SD1124] unparsable inspect");
+            return SD_INSPECT_FAULT;
+        case SD_INSPECT_HAZARD:
+            /* ⚠ Deliberately CLEAR, as this function's header argues: a
+             * NON-manifest file at this name is not removed, and cannot be
+             * mistaken for a correct record of the new data either. Deleting a
+             * user file would be strictly worse. */
+            LOG_E("[SD1124] note not a manifest - left as is");
+            return SD_INSPECT_CLEAR;
+        case SD_INSPECT_CLEAR:
+        default:
+            break;
+    }
+    if (SYS_FS_FileDirectoryRemove(path) != SYS_FS_RES_SUCCESS) {
+        LOG_E("[SD1124] notours stale not removed e=%d",
+              (int)SYS_FS_Error());
+        return SD_INSPECT_HAZARD;       /* a stale record we could not clear */
+    }
+    LOG_I("[SD] #1124 removed a prior session's manifest for this name");
+    return SD_INSPECT_CLEAR;
+}
+
+/* ⛔ #1124 r20: THE ONE DERIVATION OF THIS SESSION'S MANIFEST PATH.
+ *
+ * r19 finding 1 (and r18's finding 1 before it, which I said I had closed
+ * structurally and had not): the gate derived the manifest name from
+ * basename(dataPath) while sd_OpenSessionManifest derived it from
+ * gpSDCardSettings->file. Those agree only while the configured name contains
+ * no separator. For SD:FILE "sub/exp.csv" creation writes
+ * <dir>/sub/exp.csv.mfst and the gate computed <dir>/exp.csv.mfst -- a
+ * DIFFERENT capture's sidecar, which the gate would then refuse on or, with
+ * the opt-in, delete.
+ *
+ * I had written in the r19 body that one resolved path was used for both. It
+ * was not: I left the basename call in the gate and described the intent
+ * instead of implementing it. So this is now ONE function that both callers
+ * use, which is what makes the agreement structural rather than a property two
+ * call sites have to keep remembering.
+ *
+ * Returns false when the name cannot be formed, which both callers must treat
+ * as "no manifest can exist at that name" -- not as permission to proceed with
+ * a destructive step.
+ */
+/* #1124 r21: the derivation, parameterised. The arm-time authorisation
+ * snapshot (item 1) must resolve the path from the settings the CLIENT just
+ * sent -- `pSettings`, which has not been copied into gpSDCardSettings yet at
+ * that point in sd_UpdateSettingsImpl -- so the one derivation has to be
+ * reachable without reading the globals. Still exactly one snprintf of this
+ * shape in the module: sd_SessionManifestPath now calls through here rather
+ * than formatting a second copy. */
+static bool sd_ManifestPathFor(char *out, size_t outLen,
+                               const char *dir, const char *file) {
+    const int w = snprintf(out, outLen, "%.*s/%s" SD_MANIFEST_EXT,
+                           (int)SdManifest_CanonicalDirLen(dir), dir, file);
+    return (w >= 0) && ((size_t)w < outLen);
+}
+
+static bool sd_SessionManifestPath(char *out, size_t outLen) {
+    return sd_ManifestPathFor(out, outLen, gpSDCardSettings->directory,
+                              gpSDCardSettings->file);
+}
+
+/* ⛔ #1124 r20: does `name` look like a ROTATION PART of some other base?
+ *
+ * r19 finding 2 (r18's finding 2, returning through the opt-in exactly as I
+ * predicted in the r19 body and then did not guard). SD:FILE "exp-1.csv",1
+ * truncates a part that a PREVIOUS session recorded in exp.csv.mfst, and that
+ * manifest is not at this target's manifest name, so nothing above sees it --
+ * the record survives, still claiming bytes that have changed.
+ *
+ * The opt-in cannot authorise this. The user asked to overwrite exp-1.csv;
+ * they did not ask to invalidate exp.csv.mfst, which they may not know exists.
+ * So an opt-in whose target is a rotation part of an EXISTING manifest's base
+ * is refused rather than honoured -- the same principle as everything else
+ * here: refuse what cannot be proved safe, and never destroy a record on a
+ * guess about whose it is.
+ *
+ * Split on the LAST '-' before the extension, because split parts are
+ * "<base>-N<ext>" with N unpadded.
+ */
+/* ⛔⛔ #1124 r21 / ITEM 2 FOUND A LIVE DEFECT HERE. This returned `bool`, and
+ * its last statement was
+ *
+ *     return (SYS_FS_FileStat(owner, &st) == SYS_FS_RES_SUCCESS);
+ *
+ * so EVERY stat failure -- including a genuine I/O fault on the owning
+ * manifest -- read as "there is no owner", the permissive answer, and with the
+ * overwrite opt-in that authorised the very truncation this function exists to
+ * refuse. Written in r20, in the same round whose whole subject was this
+ * class, two functions above the comment explaining it. That is the argument
+ * for the type rather than another out-param: the shape reproduces itself
+ * faster than the instances get fixed. */
+static sd_InspectResult sd_NameIsRotationPartOfExistingManifest(const char *name) {
+    char owner[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX
+               + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX
+               + sizeof(SD_MANIFEST_EXT) + 2u];
+    /* ⛔ #1124 r40 finding 3: THE LEAF ONLY, for both the extension and the
+     * "-N". strrchr over the whole name took a dot in a DIRECTORY component
+     * ("sub-1.csv/exp") as the extension, read "sub-1" as part 1 of "sub", and
+     * refused a fresh capture as MANIFEST_NOT_OURS -- and missed the real
+     * owner of "a.b/exp-1". generateFilename and extractBaseFilename take the
+     * extension through sd_leafExtension (#1187); this parse must split the
+     * name the way they built it, so it calls the same function. */
+    const char *slash = strrchr(name, '/');
+    const char *leaf = (slash != NULL) ? (slash + 1) : name;
+    const char *dot = sd_leafExtension(name);
+    const char *end = (dot != NULL) ? dot : (name + strlen(name));
+    const char *dash = NULL;
+    for (const char *q = leaf; q < end; q++) {
+        if (*q == '-') { dash = q; }
+    }
+    if (dash == NULL || (dash + 1) >= end) {
+        return SD_INSPECT_CLEAR;        /* no "-N" tail: not a part */
+    }
+    /* ⛔⛔ #1124 r28 AUDIT MEDIUM, BOTH LEGS: ONE PARSER, NOT A COPY OF ITS RULE.
+     *
+     * The suffix must be something generateFilename's "%u" can emit for a real
+     * rotation part, and that rule lives in SdManifest_ParsePartIndexDigits
+     * rather than here. A local copy was found at r28 still accepting PADDED
+     * suffixes ("-01": it stripped them, found an unrelated `exp.csv.mfst` and
+     * refused a fresh `exp-01.csv` even WITH the opt-in granted), and "-0"
+     * (counter 0 emits the UNSUFFIXED name) and `-4294967296` (cannot fit
+     * fileCounter) were accepted too. (Its other consumer, the foreign scan's
+     * SdManifest_PartIndexOf, was removed by #1367.)
+     *
+     * ⚠ The digit loop in SD_DirHasBucketComponent (SCPIStorageSD.c) must do
+     * the OPPOSITE: buckets are "P%03u", so `P001` is padded BY DESIGN, and
+     * giving it this rule would break bucket matching. */
+    if (SdManifest_ParsePartIndexDigits(dash + 1, end) == SDMANIFEST_PART_NONE) {
+        return SD_INSPECT_CLEAR;        /* not a suffix any session emits */
+    }
+    /* Rebuild "<base><ext>.mfst" in the configured directory. */
+    const int w = snprintf(owner, sizeof(owner), "%.*s/%.*s%s" SD_MANIFEST_EXT,
+                           (int)SdManifest_CanonicalDirLen(gpSDCardSettings->directory),
+                           gpSDCardSettings->directory,
+                           (int)(dash - name), name,
+                           (dot != NULL) ? dot : "");
+    if (w < 0 || (size_t)w >= sizeof(owner)) {
+        /* Cannot name it, so nothing could have created a manifest there
+         * either: `owner` is sized at the MAXIMUM a configured directory plus
+         * filename can contribute, so an overflow here means the settings
+         * already exceed their own documented limits. */
+        return SD_INSPECT_CLEAR;
+    }
+    SD_TASK_SCRATCH SYS_FS_FSTAT st;
+    memset(&st, 0, sizeof(st));
+    if (SYS_FS_FileStat(owner, &st) == SYS_FS_RES_SUCCESS) {
+        return SD_INSPECT_HAZARD;       /* an existing manifest owns this base */
+    }
+    /* ⛔ r21: THE FIX. Separate "no such manifest" from "could not look". */
+    const SYS_FS_ERROR e = SYS_FS_Error();
+    if (e != SYS_FS_ERROR_NO_PATH && e != SYS_FS_ERROR_NO_FILE) {
+        /* log_budget: max=86 -- a manifest path, as for `mfst` above. The old
+         * bound said 90, and `owner` is now `ownr` so the line fits the
+         * 125-byte ceiling with a full-length path. */
+        LOG_E("[SD1124] unreadable ownr %s e=%d", owner, (int)e);
+        return SD_INSPECT_FAULT;
+    }
+    return SD_INSPECT_CLEAR;
+}
+
+/* #1366 RAM: THE WALK ADDS NO STATIC BUFFERS. BSS is at its ceiling on this
+ * target (see sd_TargetExistsInBucketPath): the first version of this walk
+ * gave each callback its own SD_TASK_SCRATCH path, ~1.9 KB in all, and the link
+ * failed with "Not enough memory for stack". So, as sd_TargetExistsInBucketPath
+ * does, the paths are built in gSDCardData.filePath, split in two halves so
+ * sd_DefNameDataInBucket can hold a bucket path and the joined path at once;
+ * the stat buffer is automatic, as in sd_BucketDirExists, the same depth the
+ * open path's #689 pre-walk already reaches; and the candidate itself lives in
+ * gSDCardData.baseFilename (see the walk's call site).
+ *
+ * Safe for the same reason, and only in the same window: filePath is memset at
+ * OPEN_FILE entry, the walk runs in the session's first open before the
+ * pre-walk, and generateFilename writes the real path over it before anything
+ * reads it. None of the walk's callees reads gSDCardData. */
+#define SD_DEFNAME_SCRATCH_HALF (sizeof(gSDCardData.filePath) / 2u)
+#define SD_DEFNAME_BUCKET_PATH_MAX \
+        (SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1u \
+         + (sizeof(SD_CARD_MANAGER_BUCKET_PREFIX) - 1u) + 3u + 1u)
+_Static_assert(SD_DEFNAME_SCRATCH_HALF >= SD_SESSION_MANIFEST_PATH_MAX,
+               "#1366: half of filePath must hold a session manifest path");
+_Static_assert(SD_DEFNAME_SCRATCH_HALF
+               >= SD_DEFNAME_BUCKET_PATH_MAX + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1u,
+               "#1366: half of filePath must hold a bucket path joined to a name");
+
+/* #1366: what one SYS_FS_FileStat says about one path, for the default-name
+ * walk. Anything but "no such file / no such path" from a failed stat is a
+ * fault, never an absence -- the same rule every existence check here uses. */
+/* One SYS_FS_FileStat mapped to absent / present / fault -- the only place
+ * that mapping lives. *isDir says whether a PRESENT entry is a directory. */
+static SdDefName_Stat sd_StatPath(const char *path, bool *isDir) {
+    SYS_FS_FSTAT st;
+    memset(&st, 0, sizeof(st));
+    *isDir = false;
+    if (SYS_FS_FileStat(path, &st) == SYS_FS_RES_SUCCESS) {
+        *isDir = (st.fattrib & SYS_FS_ATTR_DIR) != 0;
+        return SDDEFNAME_STAT_PRESENT;
+    }
+    const SYS_FS_ERROR e = SYS_FS_Error();
+    if (e == SYS_FS_ERROR_NO_FILE || e == SYS_FS_ERROR_NO_PATH) {
+        return SDDEFNAME_STAT_ABSENT;
+    }
+    LOG_E("[SD] #1366 stat '%.60s' failed e=%d", path, (int)e);
+    return SDDEFNAME_STAT_FAULT;
+}
+
+static SdDefName_Stat sd_DefaultNameStat(const char *path) {
+    bool isDir;
+    return sd_StatPath(path, &isDir);
+}
+
+/* #1366: the four filesystem questions behind SdDefName_CheckCandidate
+ * (Util/SdDefaultName.h), which owns the order they are asked in and what the
+ * answers add up to. Each is one stat in the configured directory. A path that
+ * does not fit is a FAULT, never an absence. */
+static SdDefName_Stat sd_DefNameManifest(const char *candidate, void *ctx) {
+    (void)ctx;
+    char *path = gSDCardData.filePath;
+    if (!sd_ManifestPathFor(path, SD_DEFNAME_SCRATCH_HALF,
+                            gpSDCardSettings->directory, candidate)) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    return sd_DefaultNameStat(path);
+}
+
+static SdDefName_Stat sd_DefNameBucketDir(unsigned bucket, void *ctx) {
+    (void)ctx;
+    char *path = gSDCardData.filePath;
+    if (!sd_BuildBucketPath(path, SD_DEFNAME_SCRATCH_HALF,
+                            gpSDCardSettings->directory, (uint32_t)bucket)) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    bool fsError = false;
+    const bool present = sd_BucketDirExists(path, &fsError);
+    if (fsError) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    return present ? SDDEFNAME_STAT_PRESENT : SDDEFNAME_STAT_ABSENT;
+}
+
+static SdDefName_Stat sd_DefNameDataInBucket(unsigned bucket, const char *candidate,
+                                             void *ctx) {
+    (void)ctx;
+    char *bucketPath = gSDCardData.filePath;
+    char *path = gSDCardData.filePath + SD_DEFNAME_SCRATCH_HALF;
+    if (!sd_BuildBucketPath(bucketPath, SD_DEFNAME_SCRATCH_HALF,
+                            gpSDCardSettings->directory, (uint32_t)bucket)) {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    /* Part 0's name, built the way sd_TargetExistsInBucketPath builds it: a
+     * canonical "<bucket>/<name>" join, empty when it does not fit. */
+    generateFilename(path, SD_DEFNAME_SCRATCH_HALF, 0u, bucketPath, candidate,
+                     candidate);
+    if (path[0] == '\0') {
+        return SDDEFNAME_STAT_FAULT;
+    }
+    return sd_DefaultNameStat(path);
+}
+
+/* Generated names never end in "-<digits>", so this answers ABSENT for every
+ * candidate today; it is asked anyway so the rule does not depend on the
+ * naming scheme. A recorded part of a FOREIGN manifest is not one of these
+ * questions: sd_TargetSafeToOpenForWrite still runs on the chosen name and
+ * refuses it, so that case fails safe as a refusal. */
+static SdDefName_Stat sd_DefNameRotationPart(const char *candidate, void *ctx) {
+    (void)ctx;
+    switch (sd_NameIsRotationPartOfExistingManifest(candidate)) {
+        case SD_INSPECT_HAZARD: return SDDEFNAME_STAT_PRESENT;
+        case SD_INSPECT_FAULT:  return SDDEFNAME_STAT_FAULT;
+        case SD_INSPECT_CLEAR:
+        default:                return SDDEFNAME_STAT_ABSENT;
+    }
+}
+
+static const SdDefName_Checks sd_DefNameChecks = {   /* const: flash, not RAM */
+    .manifest = sd_DefNameManifest,
+    .bucketDir = sd_DefNameBucketDir,
+    .dataInBucket = sd_DefNameDataInBucket,
+    .rotationPart = sd_DefNameRotationPart,
+    .maxBucket = SD_CARD_MANAGER_MAX_BUCKET,
+    .ctx = NULL,
+};
+
+/* ---- #1367: the START-time part-name scan -------------------------------
+ *
+ * Operator direction (2026-12-05): a duplicate name gets a "_NNN" successor,
+ * as Windows does, rather than a refusal -- in the subset that is safe while
+ * no shipped client reads SD:FILE? (see sd_ChooseSessionName). Before a
+ * session's first open this reads the NAMES in the configured directory and
+ * in each existing #689 bucket, once, and answers three questions:
+ *   - which candidates (the base and its _001.._063 successors) already have a
+ *     rotation-part name on the card -- the PART mask;
+ *   - which candidates are themselves taken -- a file or directory of that
+ *     name anywhere, or its manifest in the configured directory -- the BASE
+ *     mask. That is what SdDefName_CheckCandidate's manifest and
+ *     data-in-bucket stats asked one candidate at a time, ~0.93 s per
+ *     candidate on a card at the bucket ceiling (measured, #1367 PR body);
+ *     the walk now asks only rotationPart, which stats nothing for a "_NNN"
+ *     name, and tests/host pins that scan + probe give CheckCandidate's
+ *     answer on every candidate;
+ *   - under a ",1" grant, whether a part name of the base is ANOTHER
+ *     session's file (SdPartScan.h, cases (i) and (ii)).
+ * No manifest body is read. Any readdir or stat fault is a FAULT and START is
+ * refused as unreadable: a scan that could not finish is not a clean scan.
+ *
+ * Bounds: at most SD_CARD_MANAGER_MAX_BUCKET + 1 directories, and at most
+ * SD_PARTSCAN_DIR_READ_MAX entries per directory. #689 keeps a directory near
+ * SD_CARD_MANAGER_MAX_DIR_FILES, but this walk reads EVERYTHING a user left in
+ * the directory, so its bound is a CORRUPTION GUARD, not a capacity policy:
+ * it exists only to stop an unterminated walk on a corrupt filesystem. It is
+ * the value the removed scan used (SD_FOREIGN_SCAN_MAX_DIR_ENTRIES), and FAT
+ * itself caps a directory at 65,536 32-byte entries. Audit r5: a 2048 cap
+ * refused START in a healthy directory of 2,048 unrelated files, which logged
+ * before #1367. A directory that large is slow to read (about 0.14 ms per
+ * name on the bench card, so ~9 s at the bound, past START's 5 s wait); the
+ * removed scan read the same entries and more. The timing on a card filled to
+ * the bucket ceiling is in the #1367 PR body.
+ *
+ * Paths are built in gSDCardData.filePath's two halves, for the same reason
+ * and in the same window as the #1366 walk (see SD_DEFNAME_SCRATCH_HALF): the
+ * scan runs before that walk, and generateFilename writes the real path over
+ * both afterwards. The stat buffer is automatic, as in CountDirEntries. */
+#define SD_PARTSCAN_DIR_READ_MAX       65536u
+_Static_assert(SD_PARTSCAN_DIR_READ_MAX >= 65536u,
+               "#1367 r5: a corruption guard at FAT's directory limit, never a capacity cap");
+_Static_assert(SD_CARD_MANAGER_DEFAULT_NAME_MAX <= SDPARTSCAN_MASK_BITS,
+               "#1367: the taken-mask has one bit per candidate");
+_Static_assert(SD_DEFNAME_SCRATCH_HALF
+               >= SD_DEFNAME_BUCKET_PATH_MAX + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 11u,
+               "#1367: half of filePath must hold a bucket path joined to a part name");
+
+/* #1367: the START pass's stat of a part manifest's DATA path, as the #1366
+ * walk asks it. A directory there counts as present: it occupies the path. */
+static SdDefName_Stat sd_PartGuardStat(const char *path, void *ctx) {
+    (void)ctx;
+    return sd_DefaultNameStat(path);
+}
+
+/* #1367 r6: the open-time guard's stat of a MANIFEST path. It reports the
+ * entry's type, because a directory wearing a manifest's name is not a
+ * manifest (SdPartGuard_Ask decides that, where tests/host can pin it). */
+static SdPartGuard_Entry sd_PartGuardEntry(const char *path, void *ctx) {
+    (void)ctx;
+    bool isDir = false;
+    switch (sd_StatPath(path, &isDir)) {
+        case SDDEFNAME_STAT_PRESENT:
+            return isDir ? SDPARTGUARD_ENTRY_DIR : SDPARTGUARD_ENTRY_FILE;
+        case SDDEFNAME_STAT_ABSENT:
+            return SDPARTGUARD_ENTRY_ABSENT;
+        case SDDEFNAME_STAT_FAULT:
+        default:
+            return SDPARTGUARD_ENTRY_FAULT;
+    }
+}
+
+/* Read one directory's names into `d` (SdPartScan_DirBegin already run).
+ * ABSENT: it does not exist. PRESENT: read to the end. FAULT: could not be
+ * read to the end. The decisions are SdPartScan_DirFeed's; this is only the
+ * I/O. The ",1" check after the read (SdPartScan_DirFinish) is the caller's.
+ *
+ * Both of an entry's names are fed: `fname` (the long name) and, when it
+ * differs, `altname` (the 8.3 name), because the stats the scan replaces
+ * (sd_DefaultNameStat -> SYS_FS_FileStat) match either.
+ *
+ * noinline: SYS_FS_FSTAT carries a 256-byte name, and inlined into
+ * sd_ChooseSessionName it sat in that frame for the whole walk, stacked on
+ * the walk's own stat chain (-fstack-usage: 800 B frame). Out of line it is
+ * live only while a directory is read -- which is also why DirFinish, whose
+ * stat reaches sd_DefaultNameStat's own 320 B frame, runs in the caller after
+ * this returns rather than under this frame. */
+static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
+        const char *dirPath, const SdPartScan_Query *q, SdPartScan_Dir *d) {
+    SYS_FS_HANDLE dh = SYS_FS_DirOpen(dirPath);
+    if (dh == SYS_FS_HANDLE_INVALID) {
+        const SYS_FS_ERROR e = SYS_FS_Error();
+        if (e == SYS_FS_ERROR_NO_PATH || e == SYS_FS_ERROR_NO_FILE) {
+            return SDDEFNAME_STAT_ABSENT;
+        }
+        LOG_E("[SD] #1367 scan open '%.50s' e=%d", dirPath, (int)e);
+        return SDDEFNAME_STAT_FAULT;
+    }
+    bool readOk = true;
+    SYS_FS_FSTAT st;
+    memset(&st, 0, sizeof(st));
+    for (uint32_t read = 0u; ; read++) {
+        if (read >= SD_PARTSCAN_DIR_READ_MAX) {
+            LOG_E("[SD] #1367 scan '%.50s' over %u entries",
+                  dirPath, (unsigned)SD_PARTSCAN_DIR_READ_MAX);
+            readOk = false;
+            break;
+        }
+        if (SYS_FS_DirRead(dh, &st) == SYS_FS_RES_FAILURE) {
+            LOG_E("[SD] #1367 scan read '%.50s' e=%d", dirPath, (int)SYS_FS_Error());
+            readOk = false;
+            break;
+        }
+        if (st.fname[0] == '\0') {
+            break;                                  /* end of directory */
+        }
+        const bool isDir = (st.fattrib & SYS_FS_ATTR_DIR) != 0;
+        SdPartScan_DirFeed(d, q, st.fname, isDir);
+        st.altname[sizeof(st.altname) - 1u] = '\0';
+        const size_t altLen = strlen(st.altname);
+        if (altLen != 0u && (altLen != strlen(st.fname)
+                             || !SdPartScan_EqFold(st.altname, st.fname, altLen))) {
+            SdPartScan_DirFeed(d, q, st.altname, isDir);
+        }
+    }
+    (void)SYS_FS_DirClose(dh);
+    return readOk ? SDDEFNAME_STAT_PRESENT : SDDEFNAME_STAT_FAULT;
+}
+
+/* The configured directory, then EVERY bucket index 1..MAX_BUCKET, reading
+ * past an absent one. #689 creates buckets in ascending order, but a bucket
+ * deleted on a PC leaves a gap, and this session filling it (#689 picks the
+ * first bucket with room) makes the buckets past it reachable by the
+ * open-time existing-target search. Stopping at the gap chose a name whose
+ * part already sat past it, and that session's rotation was then refused
+ * (#1367 audit r6). The removed #1124 scan probed every index for the same
+ * reason; an absent index costs one failed directory open, once per session.
+ * Returns FAULT, or PRESENT when every directory that exists was read. */
+static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *masks,
+                                  bool *foreign) {
+    char *dirPath = gSDCardData.filePath;
+    masks->part = 0u;
+    masks->base = 0u;
+    *foreign = false;
+    SdPartScan_Home home;           /* (i)'s carry: see SdPartScan_Home */
+    memset(&home, 0, sizeof(home));
+    for (uint32_t b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
+        if (!sd_BuildBucketPath(dirPath, SD_DEFNAME_SCRATCH_HALF,
+                                gpSDCardSettings->directory, b)) {
+            return SDDEFNAME_STAT_FAULT;
+        }
+        SdPartScan_Dir d;
+        SdPartScan_DirBegin(&d, *masks, (b != 0u));
+        if (b != 0u) {
+            SdPartScan_DirSetHome(&d, &home);
+        }
+        const SdDefName_Stat s = sd_PartScanDir(dirPath, q, &d);
+        if (s == SDDEFNAME_STAT_FAULT) {
+            return s;
+        }
+        if (s == SDDEFNAME_STAT_ABSENT) {
+            if (!SdPartScan_ReadPastAbsent(b)) {
+                break;          /* no configured directory: no bucket under it */
+            }
+            continue;           /* a gap: later buckets may still exist */
+        }
+        *masks = d.masks;
+        /* No stat runs under an open directory handle: the read closed it. */
+        const SdPartScan_DirVerdict v = SdPartScan_DirFinish(
+                &d, q, dirPath, sd_PartGuardStat, NULL,
+                gSDCardData.filePath + SD_DEFNAME_SCRATCH_HALF, SD_DEFNAME_SCRATCH_HALF);
+        if (v == SDPARTSCAN_DIR_FAULT) {
+            LOG_E("[SD] #1367 ',1' check in '%.50s' unverifiable", dirPath);
+            return SDDEFNAME_STAT_FAULT;
+        }
+        if (v == SDPARTSCAN_DIR_FOREIGN) {
+            LOG_E("[SD] #1367 ',1' foreign part in '%.50s'", dirPath);
+            *foreign = true;
+            break;              /* the answer is known */
+        }
+        if (b == 0u) {
+            SdPartScan_HomeFrom(&home, &d);
+        }
+    }
+    return SDDEFNAME_STAT_PRESENT;
+}
+
+/* #1367 + #1366: CHOOSE THE SESSION'S NAME, or say why START must refuse.
+ * Runs once, at the session's first open, before extractBaseFilename and
+ * before anything derives the manifest path. Returns SD_REFUSE_NONE to
+ * proceed (with gpSDCardSettings->file possibly advanced to a "_NNN" name).
+ *
+ * The rules, and why each is where it is:
+ *  - ",1" GRANTED: the user named this file and asked to overwrite it, so the
+ *    name never moves -- moving it would leave the OLD file under the name the
+ *    client then downloads, a silent wrong-data result, because no shipped
+ *    client reads SD:FILE?. Instead a foreign part name refuses START with
+ *    SD_REFUSE_FOREIGN_PART, before anything is truncated. The authoritative
+ *    check is SdPartGuard_Check at the truncating open; this is its early,
+ *    loud form.
+ *  - NO GRANT, DEFAULT NAME: #1366's walk, now also skipping a candidate whose
+ *    part names exist.
+ *  - NO GRANT, USER NAME: the name advances ONLY when the name itself and its
+ *    manifest are free but a part name of it exists -- the case where today's
+ *    first rotation is refused mid-session and logging stops. When the named
+ *    file or its manifest exists, nothing changes: the open gate refuses it
+ *    as TARGET_EXISTS, exactly as before. (Advancing there too is operator
+ *    item (a), pending client support for SD:FILE?.)
+ *  - A name containing '/' or with an empty stem is left alone: the feature is
+ *    off for it and the gate decides, as before. */
+static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
+    const bool onDefaultName = (mode == SDNAME_MODE_DEFAULT_WALK);
+    const bool granted = (mode == SDNAME_MODE_GRANT_CHECK);
+    char base[sizeof(gpSDCardSettings->file)];
+    if (onDefaultName) {
+        _Static_assert(sizeof(SD_CARD_MANAGER_DEFAULT_FILE) <= sizeof(base),
+                       "#1367: the default name must fit the name field");
+        memcpy(base, SD_CARD_MANAGER_DEFAULT_FILE, sizeof(SD_CARD_MANAGER_DEFAULT_FILE));
+    } else {
+        taskENTER_CRITICAL();
+        memcpy(base, gpSDCardSettings->file, sizeof(base));
+        taskEXIT_CRITICAL();
+        base[sizeof(base) - 1u] = '\0';
+    }
+    if (base[0] == '\0' || strchr(base, '/') != NULL) {
+        return SD_REFUSE_NONE;
+    }
+    const char *dot = strrchr(base, '.');
+    SdPartScan_Query q;
+    q.maxCand = SD_CARD_MANAGER_DEFAULT_NAME_MAX;
+    q.stem = base;
+    q.stemLen = (dot != NULL) ? (size_t)(dot - base) : strlen(base);
+    q.ext = (dot != NULL) ? dot : "";
+    q.granted = granted;
+    if (q.stemLen == 0u) {
+        return SD_REFUSE_NONE;
+    }
+    SdPartScan_Masks masks = { 0u, 0u };
+    bool foreign = false;
+    if (sd_PartScan(&q, &masks, &foreign) == SDDEFNAME_STAT_FAULT) {
+        LOG_E("[SD] #1367 '%.40s' part names unverifiable - refusing", base);
+        return SD_REFUSE_TARGET_UNREADABLE;
+    }
+    if (granted) {
+        return foreign ? SD_REFUSE_FOREIGN_PART : SD_REFUSE_NONE;
+    }
+    if (!onDefaultName) {
+        if ((masks.part & 1u) == 0u) {
+            return SD_REFUSE_NONE;          /* no part name: today's behaviour */
+        }
+        if ((masks.base & 1u) != 0u) {
+            return SD_REFUSE_NONE;          /* the gate refuses it, as before */
+        }
+        const SdDefName_Cand c0 = SdDefName_Fold(
+                SDDEFNAME_CAND_FREE, sd_DefNameChecks.rotationPart(base, sd_DefNameChecks.ctx));
+        if (c0 == SDDEFNAME_CAND_TAKEN) {
+            return SD_REFUSE_NONE;          /* the gate refuses it, as before */
+        }
+        if (c0 != SDDEFNAME_CAND_FREE) {
+            LOG_E("[SD] #1367 '%.40s' unverifiable - refusing", base);
+            return SD_REFUSE_TARGET_UNREADABLE;
+        }
+    }
+    /* The candidate is built in baseFilename, which extractBaseFilename
+     * overwrites right after this returns (#1366 RAM). */
+    char *chosen = gSDCardData.baseFilename;
+    _Static_assert(sizeof(gSDCardData.baseFilename) == sizeof(gpSDCardSettings->file),
+                   "#1366: the walk's candidate buffer must match the name it "
+                   "is committed to");
+    SdPartScan_ProbeCtx probe = { &sd_DefNameChecks, masks.part | masks.base, 0u };
+    unsigned tried = 0u;
+    const SdDefName_Walk walk = SdDefName_WalkSequence(
+            base, SD_CARD_MANAGER_DEFAULT_NAME_MAX, SdPartScan_Probe, &probe,
+            chosen, sizeof(gSDCardData.baseFilename), &tried);
+    if (walk == SDDEFNAME_WALK_FREE) {
+        /* Commit under the SD:FILE name lock, and only if no SD:FILE
+         * committed a name meanwhile: a name the user chose wins. */
+        bool committed = false;
+        taskENTER_CRITICAL();
+        if (onDefaultName ? gpSDCardSettings->fileIsDefault
+                          : (!gpSDCardSettings->fileIsDefault
+                             && strncmp(gpSDCardSettings->file, base,
+                                        sizeof(base)) == 0)) {
+            memcpy(gpSDCardSettings->file, chosen, sizeof(gpSDCardSettings->file));
+            committed = true;
+        }
+        taskEXIT_CRITICAL();
+        if (committed && tried > 1u) {
+            LOG_I("[SD] #1367 '%.40s' taken - logging as '%.40s'", base, chosen);
+        }
+        return SD_REFUSE_NONE;
+    }
+    if (walk == SDDEFNAME_WALK_EXHAUSTED) {
+        LOG_E("[SD] #1367 '%.40s' and its %u successors taken",
+              base, (unsigned)(SD_CARD_MANAGER_DEFAULT_NAME_MAX - 1u));
+        return onDefaultName ? SD_REFUSE_DEFAULT_NAMES_EXHAUSTED
+                             : SD_REFUSE_TARGET_EXISTS;
+    }
+    LOG_E("[SD] #1367 '%.40s' unverifiable - refusing", chosen);
+    return SD_REFUSE_TARGET_UNREADABLE;
+}
+
+/* ⛔ #1124 / OPERATOR RULING L=C: AN EXISTING TARGET IS REFUSED, NOT
+ * TRUNCATED, unless the client explicitly asked to overwrite THIS target.
+ * Returns false when the open must not proceed.
+ *
+ * WHY THE SHAPE CHANGED. Rounds 16, 17 and 18 each closed one case of "which
+ * manifest describes the file I am about to destroy?" and each time the next
+ * round found another: a subdirectory target whose manifest name drops the
+ * directory, a split part belonging to a previous session's manifest, a
+ * stat fault read as an absence, an 8.3 alias resolving to a different file.
+ * They are not four bugs. They are one: THE CODE INFERS FILE IDENTITY FROM A
+ * NAME, AND THE FILESYSTEM DOES NOT. The map from data path to manifest name
+ * is not injective -- `DAQiFi/exp.csv`, `DAQiFi/sub/exp.csv` and
+ * `DAQiFi/0/exp.csv` all name `DAQiFi/exp.csv.mfst` -- so no naming rule can
+ * decide it, and three rounds of better naming rules is the evidence.
+ *
+ * So the destructive default goes away. Nothing here deletes anything it
+ * cannot prove is its own:
+ *   - the target data file exists  -> REFUSE (it is never truncated);
+ *   - a manifest exists at the target's manifest name and is not this
+ *     session's live one -> REFUSE (it is never removed);
+ *   - either cannot be INSPECTED -> REFUSE, fail closed. A stat fault is not
+ *     an absence; r18 finding 3 was exactly that conflation.
+ * With no truncation and no deletion, there is no "which manifest describes
+ * the overwritten bytes" question left to get wrong, which is what closes the
+ * class rather than its fourth instance.
+ *
+ * The overwrite opt-in is the single place destruction is still possible, and
+ * it is reached only by a client naming the target AND asking, in the same
+ * command. See `overwriteExisting` in sd_card_manager.h.
+ *
+ * ⭐ ONE RESOLVED PATH FOR BOTH. The data path and the manifest name are
+ * derived here from the SAME `dataPath` the caller is about to open, so the
+ * two cannot disagree about which file is in question -- which is how r18
+ * findings 1 and 4 arose (the creation path and the invalidation path each
+ * re-derived the name, differently).
+ */
+static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
+    char target[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX
+                + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX
+                + sizeof(SD_MANIFEST_EXT) + 2u];
+    bool overwriteAsked;
+
+    /* ⛔ #1124 / RULING V=A: the SESSION'S authorisation, not the staged one.
+     * The staged flag was cleared when this session armed (see the consume in
+     * sd_UpdateSettingsImpl), so reading it here would refuse the session that
+     * legitimately asked -- and would also let an SD:FILE from the other
+     * transport grant or revoke permission mid-rotation. */
+    taskENTER_CRITICAL();
+    overwriteAsked = gSDCardData.overwriteAuthorizedForSession;
+    taskEXIT_CRITICAL();
+
+    /* ⛔ #1124 r21 / ITEM 1: THE GRANT MUST BE FOR THIS PATH, checked before
+     * anything below acts on `overwriteAsked`. Reached only WITH the grant, so
+     * a default session pays nothing for it. */
+    if (overwriteAsked) {
+        char authNow[SD_SESSION_MANIFEST_PATH_MAX];
+        if (!sd_SessionManifestPath(authNow, sizeof(authNow))
+                || gSDCardData.overwriteAuthorizedManifest[0] == '\0'
+                || !SdManifest_PathsEqualCaseInsensitive(
+                        authNow, gSDCardData.overwriteAuthorizedManifest)) {
+            /* The configured directory or name moved between the grant and
+             * this open, or the grant never recorded a subject. Either way the
+             * client authorised a different file.
+             *
+             * ⚠ DEFENCE IN DEPTH, and deliberately so. #829's claim protocol
+             * already makes a concurrent SD:FILE/SD:DIR fail while a session
+             * holds `mode != MODE_NONE` (sd_card_manager_TryClaim consults
+             * sd_card_manager_IsBusyLocked inside its own critical section),
+             * so no CURRENT writer can move these fields mid-session. That is
+             * a property of every writer that exists today, which is precisely
+             * the kind of assumption this module has had to re-learn in four
+             * consecutive rounds. This compare does not depend on it. */
+            gSDCardData.writeRefuseReason = SD_REFUSE_AUTH_PATH_CHANGED;
+            /* log_budget: max=87 */
+            LOG_E("[SD1124] authpath '%s'", authNow);
+            return false;
+        }
+    }
+
+    /* #1367: NO SCAN OF OTHER CAPTURES' MANIFEST CONTENTS. #1124 read every
+     * manifest the session's directory layout could reach and refused a target
+     * any of them recorded; #1367 removed that scan (its cost and its accepted
+     * residuals outweighed what it covered). Other captures are now found BY
+     * NAME: under ",1", SdPartGuard_Check below asks each existing target's
+     * four derivable owner paths. Two cases are therefore no longer refused.
+     * In both, the other capture's record FAILS VERIFICATION (wrong length or
+     * CRC), never a false clean result:
+     *  - creating a file at a name another manifest records, after that data
+     *    file was deleted and its manifest kept. Nothing is lost; the record
+     *    is a false corruption report against bytes it never described.
+     *  - truncating, under a ",1" grant, a file recorded by a manifest whose
+     *    name is NOT derived from that file -- renamed or moved on a PC (audit
+     *    r4). That capture's data IS lost, and its record's failure is true.
+     *    (A manifest at a derived name -- "<file>.mfst", or its owner's -- is
+     *    refused by the guard.)
+     * Everything below still refuses as before. */
+
+    /* ---- 1. the DATA file ------------------------------------------------
+     * Checked FIRST and for the actual target, so a rotation part gets the
+     * same treatment as a session's first file: both reach this one function
+     * through the module's single truncating open. */
+    SYS_FS_FSTAT dst;
+    memset(&dst, 0, sizeof(dst));
+    if (SYS_FS_FileStat(dataPath, &dst) == SYS_FS_RES_SUCCESS) {
+        if (!overwriteAsked) {
+            gSDCardData.writeRefuseReason = SD_REFUSE_TARGET_EXISTS;
+            /* The #1124 tag leads, so it survives the logger's 125-byte clamp
+             * truncating the tail, and a client can discriminate this refusal
+             * from every other -200 by SYSTem:LOG?. */
+            /* log_budget: max=90 */
+            LOG_E("[SD1124] exists '%s'", dataPath);
+            return false;
+        }
+        /* #1367: THE ",1" FOREIGN-PART TEST, AT THE TRUNCATING OPEN ITSELF.
+         * The grant covers the named file and the session's own parts; it
+         * cannot cover another capture's file that happens to sit at a name
+         * this session writes. SdPartGuard_Check asks the three questions that
+         * decide that (Util/SdPartScan.h, cases (i), (iii) and (ii)). Asked for every
+         * existing target EXCEPT "<configured dir>/<file>", whose "<T>.mfst"
+         * is this session's own manifest: that covers rotation parts in the
+         * configured directory and in buckets, AND a first file that #689
+         * placed in a bucket. The START-time scan (sd_ChooseSessionName) is
+         * the early form of the same refusal; this one is what holds when the
+         * scan could not have seen it. */
+        {
+            SD_TASK_SCRATCH char guardPath[SD_PARTGUARD_PATH_MAX];
+            const char *gDir = gpSDCardSettings->directory;
+            const size_t gDirLen = SdManifest_CanonicalDirLen(gDir);
+            /* The named target's path, built by the writer that built
+             * dataPath (counter 0 is "<dir>/<file>"); empty if it cannot be
+             * formed, which then compares unequal and the test runs. */
+            generateFilename(guardPath, sizeof(guardPath), 0u, gDir,
+                             gpSDCardSettings->file, gpSDCardSettings->file);
+            const bool isNamedTarget = (guardPath[0] != '\0')
+                    && SdManifest_PathsEqualCaseInsensitive(dataPath, guardPath);
+            if (!isNamedTarget) {
+                const SdPartGuard g = SdPartGuard_Check(
+                        dataPath, gDir, gDirLen, gpSDCardSettings->file,
+                        sd_PartGuardEntry, NULL, guardPath, sizeof(guardPath));
+                if (g != SDPARTGUARD_ALLOW) {
+                    gSDCardData.writeRefuseReason = (g == SDPARTGUARD_FOREIGN)
+                            ? SD_REFUSE_FOREIGN_PART
+                            : SD_REFUSE_TARGET_UNREADABLE;
+                    /* log_budget: max=90 -- a data path, as for "exists" above */
+                    LOG_E("[SD1367] foreign? %d '%s'", (int)g, dataPath);
+                    return false;
+                }
+            }
+        }
+    } else {
+        SYS_FS_ERROR e = SYS_FS_Error();
+        if (e != SYS_FS_ERROR_NO_PATH && e != SYS_FS_ERROR_NO_FILE) {
+            /* FAIL CLOSED (r18 finding 3): an unreadable target is not an
+             * absent one, and proceeding would truncate a file we could not
+             * even look at, beside a manifest that still describes it. */
+            gSDCardData.writeRefuseReason = SD_REFUSE_TARGET_UNREADABLE;
+            /* log_budget: max=81 -- a DATA path: dir 40 + '/' + file 40, with
+             * no ".mfst". The old bound said 90. */
+            LOG_E("[SD1124] unreadable stat %s e=%d", dataPath, (int)e);
+            return false;
+        }
+        /* Genuinely absent: creating it destroys nothing. Fall through -- a
+         * stale manifest may still be sitting at its manifest name, which is
+         * the remaining case below. */
+    }
+
+    /* ---- 2. a rotation part of SOMEONE ELSE'S manifest (r19 finding 2) ---
+     * Checked even WITH the opt-in: the client authorised overwriting this
+     * target, not invalidating a manifest belonging to a base they may never
+     * have named. */
+    const sd_InspectResult partOfOther =
+            sd_NameIsRotationPartOfExistingManifest(gpSDCardSettings->file);
+    if (partOfOther != SD_INSPECT_CLEAR) {
+        /* FAULT and HAZARD both refuse; they differ only in the reason a
+         * client is told, which is the whole point of keeping them apart. */
+        gSDCardData.writeRefuseReason = (partOfOther == SD_INSPECT_FAULT)
+                ? SD_REFUSE_TARGET_UNREADABLE
+                : SD_REFUSE_MANIFEST_NOT_OURS;
+        /* log_budget: max=90 */
+        LOG_E("[SD1124] ourpart '%s'", dataPath);
+        return false;
+    }
+
+    /* ---- 3. the MANIFEST name THIS SESSION writes ------------------------
+     * Derived by the SAME function sd_OpenSessionManifest uses, so the gate
+     * and the creation path cannot disagree about which sidecar is in
+     * question. That disagreement was r18 finding 1 and r19 finding 1. */
+    if (!sd_SessionManifestPath(target, sizeof(target))) {
+        /* Cannot name it, so no session could have created it either: there is
+         * nothing at that name to go stale. */
+        return true;
+    }
+
+    /* THIS SESSION'S LIVE MANIFEST IS OFF LIMITS, and is not a collision:
+     * removing it mid-session would destroy the records of every file already
+     * logged. Compared the way the filesystem does, because FatFs's
+     * duplicate-open lock is case-insensitive. */
+    if (gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID) {
+        char live[sizeof(target)];
+        if (sd_SessionManifestPath(live, sizeof(live))
+            && SdManifest_PathsEqualCaseInsensitive(target, live)) {
+            return true;                /* ours, and open: leave it alone */
+        }
+    }
+
+    SYS_FS_FSTAT mst;
+    memset(&mst, 0, sizeof(mst));
+    if (SYS_FS_FileStat(target, &mst) != SYS_FS_RES_SUCCESS) {
+        SYS_FS_ERROR e = SYS_FS_Error();
+        if (e != SYS_FS_ERROR_NO_PATH && e != SYS_FS_ERROR_NO_FILE) {
+            gSDCardData.writeRefuseReason = SD_REFUSE_TARGET_UNREADABLE;
+            /* ⛔⛔ #1124 r33: THESE THREE FAULT DIAGNOSTICS BUSTED THE 125-BYTE
+             * LOG CEILING, and CI said so the moment it could run again --
+             * worst cases 130/132/133. Two separate blind spots had hidden it:
+             * `tools/lint/log_budget.py` is a firmware-wide lint that
+             * tests/host's `make run` never invokes, so my local "suite green"
+             * could not see it; and the branch had been CONFLICTING with main,
+             * which stops pull_request workflows firing at all, so CI could
+             * not say so either.
+             *
+             * ⭐ THE PATH IS NOW FIRST, AND THE ERROR CODE LAST. Logger.c
+             * truncates at the ceiling with no marker, and the gate's own
+             * argument is that whatever is written last is what gets lost. The
+             * path is the actionable half -- an operator can act on
+             * "D/P001/exp-7.csv" without the errno, not the reverse -- so if a
+             * future edit ever pushes these over again, the cost is the code
+             * rather than the name. (Nothing truncates today: all three fit.)
+             *
+             * ⚠ `unreadable` stays the SECOND token: PIN 17 requires it from
+             * the closed FAULT class (SD1124_TOK_FAULT).
+             *
+             * log_budget: max=86 -- SD_SESSION_MANIFEST_PATH_MAX's content
+             * length: dir 40 + '/' + file 40 + ".mfst". The old bound said 88,
+             * which OVERSTATED the buffer as well as busting the ceiling. */
+            LOG_E("[SD1124] unreadable mfst %s e=%d", target, (int)e);
+            return false;
+        }
+        return true;                    /* no manifest at that name */
+    }
+
+    /* ⛔⛔ #1124 r40 finding 1: OURS BUT CLOSED -- recognised by OWNERSHIP, not
+     * by the handle. After #1031's error recovery the manifest is closed and
+     * the handle invalid, yet the session continues; without this the
+     * continuation refused its own manifest, or with the grant DELETED it.
+     *
+     * Claimed only when the file is the size we wrote. Anything else is not
+     * provably the file we wrote -- a card swapped during recovery, or a
+     * record a failed close left short -- so it is refused, and refused
+     * WITH the grant too: removing it would destroy whatever it is on the
+     * strength of a name match, which is the defect this gate exists for. */
+    if (gSDCardData.manifestOwnedBySession) {
+        if (((mst.fattrib & SYS_FS_ATTR_DIR) == 0u)
+                && (mst.fsize == gSDCardData.manifestBytes)) {
+            return true;                /* ours, closed by recovery */
+        }
+        gSDCardData.writeRefuseReason = SD_REFUSE_MANIFEST_NOT_OURS;
+        /* log_budget: max=86 -- a manifest path, as for `mfst` above. */
+        LOG_E("[SD1124] notours resumed '%s'", target);
+        return false;
+    }
+
+    /* A manifest exists at this target's manifest name and it is not ours.
+     * It may describe a DIFFERENT capture entirely -- that is the
+     * non-injective map -- so it is not ours to remove on a guess. */
+    if (!overwriteAsked) {
+        gSDCardData.writeRefuseReason = SD_REFUSE_MANIFEST_NOT_OURS;
+        /* log_budget: max=88 */
+        LOG_E("[SD1124] notours '%s'", target);
+        return false;
+    }
+    /* Explicitly authorised: now the existing predicate applies, and its verb
+     * matches -- sd_RemoveStaleManifestAt unlinks, and it checks the content
+     * and refuses a non-manifest file. */
+    /* #1124 r20: a FAULT inside the removal is attributed to the unreadable
+     * reason rather than left as whatever the reason happened to be. A refusal
+     * reporting the wrong cause is the same silent-wrong-answer class as a
+     * reason with no case in the text function. */
+    const sd_InspectResult removal = sd_RemoveStaleManifestAt(target);
+    if (removal != SD_INSPECT_CLEAR) {
+        gSDCardData.writeRefuseReason = (removal == SD_INSPECT_FAULT)
+                ? SD_REFUSE_TARGET_UNREADABLE
+                : SD_REFUSE_MANIFEST_NOT_OURS;
+        return false;
+    }
+    return true;
+}
+
+static void sd_OpenSessionManifest(void) {
+    /* ⛔ #1124 r13 / OPERATOR ITEM 8 = B: NO BUCKET-NAME REFUSAL HERE EITHER.
+     *
+     * r11 finding 4 withheld the manifest for a session whose configured
+     * directory carried a rotation bucket's own name, because recorded names
+     * were RELATIVE to that directory and so became ambiguous. This was that
+     * guard's second half: the path the SD:DIR setter never saw, a value
+     * already in NVM from before the check existed.
+     *
+     * Ruled B on 2026-10-27 (issuecomment-6450419546): full paths are
+     * recorded, so the ambiguity is gone at its source and neither half has
+     * anything left to guard. A stale NVM directory of any name now gets a
+     * manifest like every other session -- which is the point: the old
+     * behaviour silently cost those devices their sidecar.
+     */
+    /* ⛔ #1124 r12 finding 1: BOUND THE MANIFEST BY THE SAME CAPACITY RULE THE
+     * DATA FILES OBEY, or it re-opens the #689 create wedge this module was
+     * bucketed to escape.
+     *
+     * The manifest is built from gpSDCardSettings->directory, i.e. it always
+     * lands in the PARENT -- never in the session's bucket. While bucket 0 is
+     * active the parent IS the bucket, so #689's own roll-at-MAX_DIR_FILES
+     * counts manifests and the budget holds. Once a session rolls into P001
+     * the active bucket is a subdirectory and nothing consults the parent's
+     * file count again, so one manifest per session accumulates there with no
+     * ceiling at all. Hundreds of short sessions then take the parent past the
+     * MAX_DIR_FILES files the budget above allows it -- each a 3-entry LFN --
+     * and FatFs's O(directory size) create walks back toward the ~1,536-entry
+     * wedge #689 was filed for.
+     *
+     * filesOnly, because the parent's budget has two independent terms and
+     * bucket 0 being the parent means the combined count is ~MAX_DIR_FILES
+     * before the first bucket exists -- keying on it would refuse every
+     * manifest from the moment bucketing began. Files are the term a manifest
+     * adds to.
+     *
+     * The SIDECAR is skipped, loudly; the logging is untouched. The data path
+     * has its own refusal for a genuinely exhausted layout (startupDirFull),
+     * and withholding an integrity record must never be what stops a capture.
+     * An FS error takes this same path: CountDirEntries returns `cap` and sets
+     * the flag, so unreadable reads as full, which is the safe direction for a
+     * guard whose failure mode is re-entering a wedge.
+     *
+     * Costs one bounded directory scan per session, on the session's first
+     * open only -- the same price #689 already accepts for advancing a bucket.
+     *
+     * ⚠ THIS BOUNDS THE DAMAGE; IT DOES NOT MAKE MANIFESTS ROTATE. Putting the
+     * manifest in the session's own bucket would, and is the better end state,
+     * but it MOVES the file host tooling globs for -- a layout change that
+     * belongs with the r12 finding-2 ruling now with the operator, not smuggled
+     * in beside it. */
+    {
+        bool parentFsError = false;
+        const uint32_t parentFiles =
+            CountDirEntries(gpSDCardSettings->directory,
+                            SD_CARD_MANAGER_MAX_DIR_FILES, true,
+                            &parentFsError);
+        if (parentFsError
+            || parentFiles >= SD_CARD_MANAGER_MAX_DIR_FILES) {
+            /* log_budget: max=40 -- SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX */
+            LOG_E("[SD] #924 prune '%s' or set a new SD:DIR: %u files, no manifest",
+                  gpSDCardSettings->directory, (unsigned)parentFiles);
+            return;
+        }
+    }
+    /* ⛔ #1124 r10 finding 2: NO TRAILING-SEPARATOR CHECK BELONGS HERE, and
+     * r9's was actively harmful. The manifest name is always `<something>` +
+     * SD_MANIFEST_EXT, so the COMPLETED name cannot end in a separator however
+     * the base is spelled -- it ends in the extension's last character.
+     *
+     * r9 validated the stripped INTERMEDIATE instead of the completed name,
+     * which got it wrong in both directions. Measured against the real
+     * extractBaseFilename():
+     *
+     *   SD:FILE      base      r9's check   manifest name   actually valid
+     *   ".csv"       ""        REFUSED      ".mfst"         yes
+     *   "sub/.csv"   "sub/"    REFUSED      "sub/.mfst"     yes
+     *   "noext/"     "noext/"  REFUSED      "noext/.mfst"   yes
+     *   "log.csv/"   "log"     passed       "log.mfst"      yes
+     *
+     * Three valid names refused -- and the one case r9 was written FOR,
+     * "log.csv/", sailed through, because strrchr('.') truncates at the dot
+     * and takes the trailing slash away with the extension. A check that
+     * rejects what is legal while missing what it targeted is worse than no
+     * check: it is the appearance of one.
+     *
+     * The real protection is at the point where a user-supplied name becomes a
+     * STREAM-FILE path -- the PROCESS_STATE_OPEN_FILE guard -- because
+     * "<dir>/log.csv/" names no file. That is where "log.csv/" is refused, and
+     * it is the only place the question arises. Appending an extension answers
+     * it here by construction, so stating that is the honest guard. */
+    /* directory (<= 40) + '/' + file (<= 40) + ".mfst" + NUL. Sized from the
+     * settings struct's own caps rather than from
+     * SD_CARD_MANAGER_FILE_PATH_LEN_MAX (511), which would be a needlessly
+     * large frame on a task whose stack this file already watches. */
+    char path[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX
+              + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX
+              + sizeof(SD_MANIFEST_EXT) + 2u];
+    /* #1124 r20: the SAME derivation the gate uses -- see
+     * sd_SessionManifestPath. Two call sites computing this independently is
+     * what produced r18/r19 finding 1. */
+    if (!sd_SessionManifestPath(path, sizeof(path))) {
+        LOG_E("[SD] #924 manifest path too long for dir+base - no sidecar");
+        return;
+    }
+
+    /* #924 (Qodo round 1): REFUSE A NAME THE FORMAT CANNOT REPRESENT, once,
+     * here -- rather than emitting a line that cannot be parsed back.
+     *
+     * A manifest line is `<name>,<bytes>,0xCRC`, and the name is echoed raw.
+     * SD_ValidatePathParam (SCPIStorageSD.c) rejects control characters, '\\'
+     * and ':' but ACCEPTS a comma, so `SYST:STOR:SD:FILE "trial,1.csv"` is a
+     * legal configured name whose record would read as FOUR fields -- and the
+     * name a reader extracted from it would not identify any file, so
+     * SD:CRC? / SD:GET on it would fail. A quoting rule would be the other
+     * answer; refusing is chosen because it keeps the invariant that a
+     * manifest which EXISTS is well-formed, which is what lets the companion
+     * test treat an unparsable line as a defect rather than a possibility.
+     *
+     * The whole configured name is checked, not just the base: the extension
+     * is taken from it too, so a comma can arrive in either half. CR and LF
+     * are checked with it -- SD_ValidatePathParam already rejects them, so
+     * that half is belt-and-braces against a future relaxation of that
+     * validator, which would otherwise silently break this format. */
+    /* ⛔ #1124 r14: THE WHOLE RECORDED PATH, NOT JUST THE FILE.
+     *
+     * r13 (operator item 8 = B) put the configured DIRECTORY into every
+     * recorded name, which moved this guard's scope without moving the guard.
+     * SD_ValidatePathParam rejects control characters, backslash and colon --
+     * but NOT a comma -- so SD:DIR "trial,1" is accepted, and the line became
+     *
+     *     trial,1/exp.csv,20480,0x1A2B3C4D
+     *
+     * FOUR fields where the format has three: a parser reads the name as
+     * "trial", the byte count as "1/exp.csv" and the CRC as "20480". Not a
+     * truncation but a well-formed-looking LIE, which is worse.
+     *
+     * Both fields are checked because the recorded path is
+     * <directory>/[<bucket>/]<file> and the bucket segment is generated as
+     * "P%03u" -- it cannot carry a delimiter -- so directory and file are
+     * between them the whole user-controlled surface. CR and LF are kept in
+     * the set as belt-and-braces: SD_ValidatePathParam rejects them today, and
+     * a future relaxation of that validator would otherwise silently break
+     * this format.
+     *
+     * Refusing the sidecar, not truncating and not refusing the session: the
+     * invariant worth keeping is that a manifest which EXISTS is well-formed,
+     * because that is what lets the companion test treat an unparsable line as
+     * a defect rather than a possibility.
+     *
+     * The diagnostic names the FIELD rather than echoing the value: the remedy
+     * is to rename that field, the operator knows what they set, and a 40-byte
+     * value would push this message into the tail Logger truncates. */
+    const char *badField = NULL;
+    if (strpbrk(gpSDCardSettings->directory, ",\r\n") != NULL) {
+        badField = "SD:DIRectory";
+    } else if (strpbrk(gpSDCardSettings->file, ",\r\n") != NULL) {
+        badField = "SD:FILE";
+    }
+    if (badField != NULL) {
+        /* log_budget: max=12 -- the argument is one of the literals "SD:DIRectory" / "SD:FILE" */
+        LOG_E("[SD] #924 rename %s - a ',' CR or LF cannot appear in a "
+              "manifest name, so this session gets no sidecar", badField);
+        return;
+    }
+
+    /* #924 (round-5 audit): REFUSE A MANIFEST NOBODY COULD FETCH.
+     *
+     * The manifest's own basename is `<file>.mfst` -- the FULL configured name
+     * plus the extension (#1124 r17) -- and every command that
+     * retrieves a file -- SD:GET, SD:CRC?, SD:DELete -- validates its operand
+     * against SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX (the `fileValid` check in
+     * sd_card_manager_ProcessState). `base` is the configured FILE with its
+     * extension stripped, itself capped at that same 40. So a 40-char FILE
+     * ending in ".csv" gives a 36-char base and a 41-char manifest name: ONE
+     * over the cap, and THE MANIFEST THIS FEATURE WRITES CANNOT BE FETCHED BY
+     * THE COMMAND THAT EXISTS TO FETCH IT. The configured directory supplies no
+     * headroom, because the operand is validated after the directory is
+     * stripped off.
+     *
+     * Derived, not a literal: the budget is the operand cap minus the
+     * extension, so changing either constant moves this gate with it.
+     *
+     * WHY THIS REFUSES THE MANIFEST AND NOT THE `FILE`, which was the real
+     * decision here:
+     *   - Rejecting the FILE at set time would be the stronger guarantee, and
+     *     it would BREAK WORKING CONFIGURATIONS: a 40-char FILE is legal today
+     *     and has nothing to do with this feature. Narrowing a pre-existing
+     *     accepted input to serve a new sidecar is a regression for every user
+     *     who does not want the sidecar.
+     *   - TRUNCATING the manifest name to fit would make two FILEs sharing a
+     *     35-char prefix collide on one manifest, and the record would no
+     *     longer be named after the file it describes -- trading an unfetchable
+     *     record for a wrong one.
+     *   - Refusing just the manifest is what this function ALREADY does for
+     *     every other unusable name, and it is this file's stated contract:
+     *     "integrity bookkeeping must never be able to stop a logging
+     *     session." The session proceeds; the data file is untouched; the loss
+     *     is confined to the new feature and it is logged.
+     */
+    {
+        const size_t baseLen = strlen(gpSDCardSettings->file);
+        if (!SdManifest_NameFitsOperand(
+                baseLen, sizeof(SD_MANIFEST_EXT) - 1u,
+                SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX)) {
+            LOG_E("[SD] #924 no manifest: name needs %u chars, SD:GET takes "
+                  "%u - shorten FILE",
+                  (unsigned)(baseLen + sizeof(SD_MANIFEST_EXT) - 1u),
+                  (unsigned)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
+            return;
+        }
+    }
+
+    /* #924 (Qodo round 1): a stream file could resolve to the SAME
+     * path as its own manifest. FatFs would refuse the duplicate write-open
+     * (FF_FS_LOCK is 10), so the session would silently run with no integrity
+     * records at all -- the failure mode this feature exists to remove,
+     * reachable by choosing an unlucky filename. Compared as PATHS rather
+     * than by testing the extension: filePath is the stream file that was
+     * just opened, so this is exact for bucket 0 and for a rolled bucket
+     * alike, with no reasoning about how the two names are built.
+     *
+     * #924 (post-merge audit, defect 2): compared CASE-INSENSITIVELY, because
+     * FatFs's own duplicate-open detection is (FF_FS_LOCK, ffconf.h) -- `foo.
+     * MFST` and `foo.mfst` name the same file to the filesystem even though a
+     * byte-exact strcmp sees them as different. A configured stream name that
+     * differed from the manifest path only in case used to pass this guard,
+     * FatFs then refused the manifest's own open as the duplicate it is, and
+     * manifestOpenAttempted latches on the first try -- so the whole session
+     * ran with zero integrity records and no diagnostic. Comparing the way
+     * the filesystem does is what makes this guard actually guard FatFs's
+     * lock instead of a narrower byte-exact case of it. */
+    /* ⚠ STRUCTURALLY IMPOSSIBLE NOW, and kept as a fail-closed assertion rather
+     * than deleted. The manifest name is the data filename plus ".mfst", so it
+     * is strictly longer than the data file's own name and cannot equal it --
+     * and against a rotated part `<base>-N<ext>` equality would need
+     * `<ext>.mfst` to equal `-N<ext>`, which differ at the first character.
+     * Those are properties of the construction, not of today's inputs, which is
+     * why this can be an assertion. If it ever fires, the naming scheme changed
+     * and FatFs's case-insensitive duplicate-open lock would otherwise cost the
+     * session its records with no diagnostic. */
+    if (SdManifest_PathsEqualCaseInsensitive(path, gSDCardData.filePath)) {
+        LOG_E("[SD] #924 manifest name equals the stream file - naming scheme "
+              "broken, no sidecar");
+        return;
+    }
+
+    /* #924 (post-merge audit, defect 1): SYS_FS_FILE_OPEN_WRITE truncates on
+     * open (FatFs FA_CREATE_ALWAYS, ff.c) -- and up to here, nothing has
+     * asked whether some file ALREADY sits at the primary `path` other than
+     * the self-collision case just handled above. The module's own accepted
+     * model (see the file-level comment above) is that reusing a base
+     * filename across sessions overwrites the EARLIER SESSION'S OWN MANIFEST
+     * at this exact path -- that is deliberate and stays untouched. What is
+     * NOT accepted is destroying something else that happens to occupy this
+     * name for any other reason: for instance, an earlier session whose
+     * CONFIGURED stream name collided with ITS OWN manifest took the fallback
+     * branch below and renamed its manifest out of the way, which means ITS
+     * DATA FILE -- not a manifest at all -- is what still sits at the plain
+     * `<file>.mfst` path this session just computed. Silently opening that
+     * for WRITE would truncate real logged data with no warning, reachable
+     * by configured filenames alone, no race required.
+     *
+     * ⛔ #1124 r17: the FALLBACK this paragraph used to name is GONE. There
+     * is one manifest name now, so the remedy is to REFUSE rather than to
+     * rename the manifest out of the way.
+     *
+     * Skipped when a self-collision already forces the fallback: the primary
+     * path is not going to be used regardless of what sits in it, so
+     * inspecting it would only cost an extra stat/open/read for nothing. */
+    /* Something is already at this name and it does not look like a manifest.
+     * With one name there is nowhere to fall back to, so REFUSE: opening it
+     * SYS_FS_FILE_OPEN_WRITE would truncate whatever it is, and this path is
+     * reachable from configured filenames alone. */
+    const sd_InspectResult openInspect = sd_InspectManifestPathOverwritable(path);
+    if (openInspect != SD_INSPECT_CLEAR) {
+        /* Refuses on EITHER non-CLEAR value, which is right here: with one
+         * name there is nowhere to fall back to, so "not a manifest" and
+         * "could not tell" both mean no sidecar. The value is read so the log
+         * says which. */
+        /* log_budget: max=28 -- the longer of the two literals below. */
+        LOG_E("[SD] #924 manifest name unusable (%s) - no sidecar",
+              (openInspect == SD_INSPECT_FAULT) ? "could not inspect"
+                                                : "holds a non-manifest file");
+        return;
+    }
+
+    /* ⛔ #1124 r11 finding 2: RETRY ON A COLLISION THE COMPARATOR CANNOT SEE.
+     *
+     * The guard above compares the two REQUESTED long names. FatFs matches on
+     * more than that: dir_find()'s SFN arm is
+     *     if (!(dp->fn[NSFLAG] & NS_LOSS) && !memcmp(dp->dir, dp->fn, 11)) break;
+     * so a requested name whose generated 8.3 form equals a STORED ALIAS
+     * matches that entry. The manifest path can therefore resolve to the open
+     * stream file while the two long strings differ, and FF_FS_LOCK (10,
+     * ffconf.h) then refuses the open with FR_LOCKED.
+     *
+     * sd_ManifestPathSafeToOverwrite() ALMOST covers this -- f_stat uses the
+     * same follow_path/dir_find, so it resolves the alias identically and
+     * finds the stream file, whose first line is not a manifest. But it
+     * returns TRUE early when st.fsize == 0, and this function runs right
+     * after the stream file's FIRST open, when zero length is the LIKELY
+     * state rather than the edge case. So the stat-based guard misses exactly
+     * the common instance.
+     *
+     * Reacting to the OPEN's error closes the class instead of modelling 8.3
+     * aliasing: whatever made the name resolve onto another open file,
+     * FR_LOCKED/FR_EXIST is the filesystem telling us the name is unusable.
+     *
+     * ⛔ #1124 r17: that reaction is now a REFUSAL, not a retry. There is no
+     * second name to retry with, so the two-attempt bound this paragraph used
+     * to describe is gone along with the loop. */
+    /* ⛔ #1124 r17: ONE NAME, SO NO RETRY. The two-candidate scheme is gone and
+     * with it the `for (nameAttempt < 2)` loop that existed to try the second.
+     *
+     * WHY THE SCHEME HAD TO GO, not merely be patched (r16 audit, both legs):
+     *   - `<base>.mfst` is ambiguous across data files. extractBaseFilename
+     *     strips the LAST extension, so `alpha.csv` wanted `alpha.mfst` with
+     *     fallback `alpha.csv.mfst` -- while `alpha.csv.json` wanted PRIMARY
+     *     `alpha.csv.mfst`. One name, two different captures: cleaning up after
+     *     one deleted the other's live record.
+     *   - a session that SUCCEEDED on the primary left a previous session's
+     *     FALLBACK standing, naming a data file this session had just
+     *     truncated.
+     * Both are properties of having two candidates, so neither survives having
+     * one. `<datafile>.mfst` is derived from the COMPLETE data filename, so it
+     * is unique exactly as far as the data filename is, and "is this the
+     * manifest for that file?" is decidable from the name alone -- which is
+     * also what lets the companion test key on it.
+     *
+     * A collision now REFUSES rather than retrying: there is no second name to
+     * retry with, and looping on the same one would just fail twice.
+     */
+    if (gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID) {
+        /* A prior handle that will not close keeps its FF_FS_LOCK slot. Refuse
+         * rather than dropping the reference: that bounds leakage at ONE slot
+         * for the life of the boot instead of one per failed close. */
+        if (SYS_FS_FileClose(gSDCardData.manifestHandle) == SYS_FS_RES_FAILURE) {
+            LOG_E("[SD] #924 no manifest: prior handle still will not close "
+                  "(err=%d)", (int)SYS_FS_Error());
+            return;
+        }
+        gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
+        LOG_I("[SD] #924 recovered a manifest handle from a failed close");
+    }
+
+    gSDCardData.manifestHandle = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_WRITE);
+    if (gSDCardData.manifestHandle == SYS_FS_HANDLE_INVALID) {
+        LOG_E("[SD] #924 could not open the manifest (err=%d) - session "
+              "continues without one", (int)SYS_FS_Error());
+        return;
+    }
+    /* ⛔ #1124 r17: the duplicate INVALID-handle guard that used to sit here is
+     * DELETED, not relaxed. It existed because the retry loop had two exits and
+     * a future third could have fallen through to the success bookkeeping with
+     * no handle. There is no loop now -- the open above either returns or
+     * leaves a valid handle -- so a second identical check is dead text, and
+     * dead text is what the next reader reasons from. */
+    gSDCardData.manifestLines = 0;
+    /* #1124 r40: created, so ours -- and empty, so zero bytes are ours. */
+    gSDCardData.manifestOwnedBySession = true;
+    gSDCardData.manifestBytes = 0;
+    /* #1124 r11 finding 1: the fragment latch is a property of the OPEN FILE,
+     * not of the session, so a successful open clears it. A later open cannot
+     * inherit a fragment from an earlier file it never wrote to. The two
+     * session-start resets are not sufficient on their own, because an open can
+     * happen later than a session start. */
+    gSDCardData.manifestFragmentPending = false;
+    LOG_D("[SD] #924 manifest '%s' open\r\n", path);
+}
+
+/* ⛔⛔ #1124 r40 finding 1: REOPEN THIS SESSION'S MANIFEST AFTER #1031's
+ * ERROR RECOVERY, for append.
+ *
+ * NOT through sd_OpenSessionManifest: that opens SYS_FS_FILE_OPEN_WRITE,
+ * which truncates (FA_CREATE_ALWAYS), and would erase every record the
+ * session made before the error. READ_PLUS opens an EXISTING file only, so a
+ * manifest that has vanished is not silently recreated without its earlier
+ * records either.
+ *
+ * The size must equal manifestBytes, the same identity test the gate applies;
+ * a mismatch means this is not provably the file we wrote, so nothing is
+ * appended to it. Both failures leave the rest of the session unrecorded and
+ * say so -- the parts it does record stay correct, which is the property a
+ * manifest exists for.
+ *
+ * manifestFragmentPending is deliberately NOT cleared (unlike the create):
+ * this is the same file, so an unterminated fragment in it is still there.
+ *
+ * noinline: called from ProcessState, and inlined there its path buffer would
+ * join ProcessState's own frame and so the deepest chain of the SD task. */
+static void __attribute__((noinline)) sd_ResumeSessionManifest(void) {
+    char path[SD_SESSION_MANIFEST_PATH_MAX];
+    if (gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID
+            || !sd_SessionManifestPath(path, sizeof(path))) {
+        return;
+    }
+    const SYS_FS_HANDLE h = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ_PLUS);
+    if (h == SYS_FS_HANDLE_INVALID) {
+        LOG_E("[SD] #924 manifest not reopened after recovery (err=%d) - "
+              "later parts unrecorded", (int)SYS_FS_Error());
+        return;
+    }
+    const int32_t size = SYS_FS_FileSize(h);
+    if ((size < 0) || ((uint32_t)size != gSDCardData.manifestBytes)
+            || (SYS_FS_FileSeek(h, 0, SYS_FS_SEEK_END) < 0)) {
+        (void)SYS_FS_FileClose(h);
+        LOG_E("[SD] #924 manifest changed during recovery (%ld of %lu B) - "
+              "later parts unrecorded", (long)size,
+              (unsigned long)gSDCardData.manifestBytes);
+        return;
+    }
+    gSDCardData.manifestHandle = h;
+    LOG_D("[SD] #924 manifest '%s' reopened\r\n", path);
+}
+
+
+/* Append the line describing the file that has JUST been closed.
+ *
+ * Call it while filePath, currentFileBytes and fileCrcRunning still describe
+ * that file -- i.e. after its SYS_FS_FileClose and before OPEN_FILE resets
+ * them for the next one. A no-op when there is no manifest (open failed, or
+ * this is not a streaming log), which is what keeps every caller a single
+ * unconditional line. */
+static void sd_AppendManifestLine(void) {
+    if (gSDCardData.manifestHandle == SYS_FS_HANDLE_INVALID) {
+        return;
+    }
+    /* #1124 r11 finding 1: an unterminated fragment is already in the file and
+     * could not be closed, so appending here would FUSE this record onto it.
+     * Stop for the session. The handle is deliberately left open -- UNMOUNT_DISK
+     * closes it, which is what flushes the directory entry for what DID land. */
+    if (gSDCardData.manifestFragmentPending) {
+        return;
+    }
+
+    /* ⛔ #1124 r13 / OPERATOR ITEM 8 = B: EVERY FILE BY ITS FULL PATH.
+     *
+     * Ruled on this PR 2026-10-27 (issuecomment-6450419546): the session file
+     * list records every file by its full path, and the P###-folder-name
+     * refusal is dropped. So the configured directory is NO LONGER stripped --
+     * what goes in the manifest is exactly what SD:GET and SD:CRC take back.
+     *
+     * r11 recorded the name RELATIVE to SD:DIR, which is what created the
+     * ambiguity the dropped refusal guarded: retrieval ALSO strips SD:DIR, so
+     * with SD:DIR "P001" a rotated file at "P001/P001/exp-64.csv" was recorded
+     * as "P001/exp-64.csv" and the second strip opened a different file, or
+     * none. A full path is stripped exactly ONCE, so record-then-retrieve is
+     * the identity for every directory name. Dropping the refusal is safe only
+     * TOGETHER with this line -- the two are one ruling, and one pin.
+     *
+     * SdManifest_RelativeName() had no other caller and is gone. */
+    uint32_t crc = CRC32_Finalize(gSDCardData.fileCrcRunning);
+    SD_TASK_SCRATCH char line[SD_MANIFEST_LINE_MAX];
+    int lineLen = SdManifest_FormatLine(line, sizeof(line),
+                                        gSDCardData.filePath,
+                                        gSDCardData.currentFileBytes, crc,
+                                        gSDCardData.fileRecordIsPrefix);
+    if (lineLen <= 0) {
+        LOG_E("[SD] #924 manifest line did not fit - line omitted");
+        return;
+    }
+
+    /* #924 (Qodo round 1): A SHORT WRITE HAS ALREADY PUT BYTES ON THE CARD, so
+     * "log it and give up" is not a no-op -- it leaves a headless FRAGMENT that
+     * the NEXT append concatenates onto, turning one lost record into two
+     * malformed ones and desynchronising every line after it. The earlier
+     * revision did exactly that, and its comment ("not retried ... a retry
+     * loop here would block the SD task inside the rotation window") justified
+     * the wrong half: the hazard is not the retry, it is the fragment.
+     *
+     * So: finish the line with a BOUNDED completion loop, which keeps the
+     * rotation-window argument intact -- at most SD_MANIFEST_WRITE_TRIES
+     * writes, no waiting, no yielding.
+     *
+     * If it still cannot be completed, terminate the fragment with a newline
+     * so the damage is CONTAINED to the one line rather than propagating.
+     * That leaves a malformed line the companion test's "every line parses"
+     * check reports, which is the honest outcome: the manifest says something
+     * went wrong here, instead of silently misnaming every later file. */
+    size_t off = 0u;
+    unsigned tries = 0u;
+    while (off < (size_t)lineLen && tries < SD_MANIFEST_WRITE_TRIES) {
+        int wrote = (int)SYS_FS_FileWrite(gSDCardData.manifestHandle,
+                                          (const void*)(line + off),
+                                          (size_t)lineLen - off);
+        if (wrote <= 0) {
+            break;      /* error or no progress: retrying cannot help */
+        }
+        off += (size_t)wrote;
+        gSDCardData.manifestBytes += (uint32_t)wrote;   /* #1124 r40 */
+        tries++;
+    }
+
+    if (off != (size_t)lineLen) {
+        LOG_E("[SD] #924 manifest write short: %u of %d byte(s)",
+              (unsigned)off, lineLen);
+        /* ONLY when bytes actually landed. off == 0 means the very first write
+         * failed outright, so there is no fragment to terminate and adding a
+         * newline would invent a blank line the format does not have -- a
+         * second defect introduced by the recovery for the first.
+         *
+         * ⛔ #1124 r11 finding 1 CORRECTS THE REST OF THIS COMMENT. It said the
+         * newline was "best effort and deliberately unchecked ... a failure
+         * HERE has no further remedy, and the loss is already logged above."
+         * There IS a further remedy, and the missing one is the whole defect:
+         *
+         *   - the reason this arm runs is almost always a FULL CARD, and on a
+         *     full card this newline fails too;
+         *   - FatFs does not latch a write error, so manifestHandle stays
+         *     usable afterwards;
+         *   - so once anything frees clusters -- a truncation, a delete -- the
+         *     NEXT record is written straight onto the unterminated fragment
+         *     and the two FUSE into one line that looks well-formed and is
+         *     wrong.
+         *
+         * "The loss is already logged" was true of the SHORT WRITE and said
+         * nothing about the fragment it leaves behind. A reader can notice a
+         * missing trailing newline; nothing lets a reader notice two records
+         * fused into one, which is why that outcome is worse than a manifest
+         * that simply stops early.
+         *
+         * So: check the terminator, and if it did not land, stop appending for
+         * the rest of the session. */
+        bool terminated = true;
+        if (off > 0u) {
+            static const char nl = '\n';
+            terminated = ((int)SYS_FS_FileWrite(gSDCardData.manifestHandle,
+                                                (const void*)&nl,
+                                                sizeof(nl)) == (int)sizeof(nl));
+            if (terminated) {
+                gSDCardData.manifestBytes += (uint32_t)sizeof(nl); /* r40 */
+            }
+        }
+        if (!terminated) {
+            gSDCardData.manifestFragmentPending = true;
+            /* Remedy first -- Logger truncates the TAIL at 125 B. */
+            LOG_E("[SD] #924 manifest stopped: fragment of %u byte(s) could not "
+                  "be terminated", (unsigned)off);
+        }
+        return;
+    }
+    gSDCardData.manifestLines++;
+}
+
+/* Close the manifest. Idempotent, because UNMOUNT_DISK can be re-entered by
+ * its own retry loop. */
+static void sd_CloseSessionManifest(void) {
+    if (gSDCardData.manifestHandle == SYS_FS_HANDLE_INVALID) {
+        return;
+    }
+    if (SYS_FS_FileClose(gSDCardData.manifestHandle) == SYS_FS_RES_FAILURE) {
+        /* #924 (Qodo round 2, finding 4): KEEP THE HANDLE. A FAILED CLOSE
+         * LEAVES THE FILE OPEN IN BOTH LAYERS, so clearing the handle here
+         * discarded the only reference to a live filesystem object and
+         * consumed one of SYS_FS_MAX_FILES (10) slots with no way to retry.
+         *
+         * Why both layers still hold it, read from the vendor source rather
+         * than assumed:
+         *   - SYS_FS_FileClose sets `fileObj->inUse = false` ONLY on success
+         *     (sys_fs.c:951-960); on failure the Harmony file object stays in
+         *     use, so this handle is still VALID and a retry is well-defined.
+         *   - it delegates to FatFs f_close, whose first act is f_sync
+         *     ("Flush cached data", ff.c:4226); when that sync FAILS,
+         *     `res != FR_OK` and the block doing `fp->obj.fs = 0` is SKIPPED
+         *     (ff.c:4227-4242), so the FIL is not invalidated either.
+         *
+         * ⚠ THE SAME VENDOR FACT REFUTES THE ADJACENT FINDING AND CONFIRMS
+         * THIS ONE. Round 2's finding 5 said a FileSync was needed before
+         * this FileClose; it is not, because f_close syncs first -- and that
+         * sync's FAILURE path is precisely what leaves the handle live here.
+         * A reader who finds only that refutation will conclude this area is
+         * clean. It is the same two lines and the opposite conclusion.
+         *
+         * Returning with the handle held is safe because this function's ONE
+         * call site is in UNMOUNT_DISK, which the #603 branch below re-enters
+         * on a failed unmount -- so the close is retried, and bounded by
+         * SD_UNMOUNT_MAX_RETRIES rather than retried forever. The function
+         * stays idempotent, which that call site's comment already relies on.
+         */
+        LOG_E("[SD] #924 manifest close failed (err=%d) - handle kept for "
+              "retry", (int)SYS_FS_Error());
+        return;
+    }
+    LOG_I("[SD] #924 manifest closed: %u file(s) recorded",
+          (unsigned)gSDCardData.manifestLines);
+    gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
 }
 
 void sd_card_manager_ProcessState() {
@@ -1985,19 +4530,82 @@ void sd_card_manager_ProcessState() {
                         LOG_D("[SD] Flushed pending data before unmount\r\n");
                     } else {
                         LOG_E("[%s:%d]Error flushing before unmount", __FILE__, __LINE__);
+                        /* ⛔ #1124 r10 finding 3: THE RECORD IS NOW SUSPECT.
+                         * FF_FS_TINY is 0 (ffconf.h:226), so FatFs holds a
+                         * per-file sector cache; a FileSync that failed leaves
+                         * counted bytes possibly still in that cache, and the
+                         * unmount below can discard them. */
+                        gSDCardData.fileRecordIsPrefix = true;
                     }
                 }
 
                 LOG_D("[SD] Closing file '%s'\r\n", gSDCardData.filePath);
                 if (SYS_FS_FileClose(gSDCardData.fileHandle) == SYS_FS_RES_FAILURE) {
                     LOG_E("[SD] Failed to close file during unmount: '%s', error=%d", gSDCardData.filePath, SYS_FS_Error());
+                    /* #1124 r10 finding 3: a close that FAILED did not flush
+                     * the cache either, so the same doubt applies. */
+                    gSDCardData.fileRecordIsPrefix = true;
                 }
                 gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+                /* #924: the SESSION'S LAST FILE gets its line here. The
+                 * rotation path records every file it retires, but the final
+                 * one is never rotated -- it is closed by this stop path -- so
+                 * without this a session would always be one line short, and a
+                 * session that never rotated would have an EMPTY manifest
+                 * rather than the one-line one #924 requires.
+                 *
+                 * Deliberately AFTER the close and deliberately NOT gated on
+                 * the close succeeding: withholding the record would make the
+                 * manifest disagree with the file list in exactly the case a
+                 * reader most needs it to agree. A close failure is reported on
+                 * its own line AND now marks the record (see below).
+                 *
+                 * ⛔ #1124 r10 finding 3 CORRECTS THIS COMMENT. It used to say
+                 * "the drains and the FileSync above have already run, so the
+                 * bytes counted are the bytes sent to the card either way".
+                 * That is false precisely when the FileSync FAILED. FF_FS_TINY
+                 * is 0 (ffconf.h:226), so FatFs keeps a per-file sector cache;
+                 * if the sync returned -1, or the close returned FAILURE,
+                 * counted bytes may still be sitting in that cache when the
+                 * unmount below discards them. The record would then OVERSTATE
+                 * the bytes and carry a CRC over data the card never received
+                 * -- the one failure mode a manifest exists to rule out.
+                 * Both arms now set fileRecordIsPrefix, so the line is marked.
+                 * (The rotation path's close-failure
+                 * arm leaves fileHandle VALID and routes to ERROR ->
+                 * UNMOUNT_DISK, so that file reaches this line instead of the
+                 * rotation's -- it gets exactly one record either way, never
+                 * two.) */
+                sd_AppendManifestLine();
             }
+            /* #924: and the manifest itself closes before the unmount, so its
+             * directory entry and last cluster are flushed. Idempotent, which
+             * matters because the retry branch below can re-enter this state. */
+            sd_CloseSessionManifest();
             if (SYS_FS_Unmount(SD_CARD_MANAGER_DISK_MOUNT_NAME) == 0) {
                 gSDCardData.discMounted = false;
                 gLoggedUnmountFail = false;
                 LOG_D("[SD] Unmounted successfully\r\n");
+                /* #924 (round-2 audit HIGH): A SUCCESSFUL UNMOUNT IS A THIRD
+                 * OWNER OF THIS HANDLE'S VALIDITY, and it invalidates it.
+                 * SYS_FS_Unmount clears `inUse` for EVERY file object on the
+                 * disk -- but only when the unmount itself SUCCEEDED
+                 * (sys_fs.c:725-731). So here the retained handle is already
+                 * stale AND its slot is already reclaimed: keeping it buys
+                 * nothing and costs everything. sd_OpenSessionManifest would
+                 * try to close it, SYS_FS_FileClose would refuse on its
+                 * `inUse == false` guard (sys_fs.c:923-927), and the open would
+                 * then decline a manifest for THIS session and every session
+                 * after it -- turning a bounded one-slot leak into a PERMANENT
+                 * loss of the feature, strictly worse than the defect the
+                 * retention fixed.
+                 *
+                 * The retention is still right for the case it was written for:
+                 * a close that fails while the volume is STILL MOUNTED, which
+                 * the #603 branch below re-enters and retries. It is the
+                 * SUCCESSFUL unmount that has to END the retention, because
+                 * after it there is nothing left to retry against. */
+                gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
             }
             if (gSDCardData.discMounted == true) {
                 /* #603: retrying "untill success" wedged the manager forever
@@ -2017,6 +4625,26 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.discMounted = false;
                     gSDCardData.unmountRetryCount = 0;
                     gLoggedUnmountFail = false;
+                    /* #924 (round-2 audit HIGH): and release it here too, for
+                     * the OPPOSITE reason. This arm is reached with the unmount
+                     * FAILED, so sys_fs.c:725 never ran and the file object is
+                     * still in use -- the handle is a genuine reference to a
+                     * still-open file. But we are giving up on the volume (card
+                     * absent, or the retry bound spent), so the close can never
+                     * succeed either, and holding the handle would block every
+                     * future session's manifest.
+                     *
+                     * Clearing it here DOES leak one of SYS_FS_MAX_FILES (10)
+                     * slots, and that is the deliberate trade: one slot in the
+                     * genuinely unrecoverable case -- which is exactly the
+                     * behaviour before the retention fix, and tolerable -- versus
+                     * a permanent manifest outage. Logged so the leak is visible
+                     * rather than inferred. */
+                    if (gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID) {
+                        LOG_E("[SD] #924 manifest handle released unclosed - one "
+                              "file slot leaked until reboot");
+                        gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
+                    }
                     /* fall through to the cleanup branch below on next pass */
                     break;
                 }
@@ -2028,6 +4656,120 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             } else {
                 gSDCardData.unmountRetryCount = 0;
+                /* #1031: an ERROR-driven unmount of a write session that is
+                 * still enabled is NOT the end of the session -- INIT below
+                 * remounts and reopens straight away. Resetting the split state
+                 * here sent that reopen back to the session's FIRST filename,
+                 * opened WRITE_PLUS, which truncated everything recorded so far.
+                 * Keep the session's base name and continue in the next part,
+                 * so a write failure costs the bytes in flight, not the file.
+                 *
+                 * Only after this session has issued a write (sessionWriteIssued):
+                 * a failure before that -- a failed first open, a mount that
+                 * keeps failing -- is an ordinary restart of a session that
+                 * recorded nothing. The counter advances when the current part
+                 * holds something, or once past an empty part that a session
+                 * start or rotation opened (#1124 r42, below), so repeated
+                 * errors cannot run it up.
+                 * Keyed on the session, NOT on baseFilename being non-empty: a
+                 * name like ".csv" has an empty stem and still needs this
+                 * (#1224 audit r3; it continues as "-1.csv"). A deliberate
+                 * teardown always clears errorRemountPending in DEINIT first,
+                 * so a new session still starts at its first file, and still
+                 * overwrites it as before. */
+                bool continueSession = gSDCardData.errorRemountPending &&
+                        gSDCardData.sessionWriteIssued &&
+                        gpSDCardSettings->enable &&
+                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE;
+                gSDCardData.errorRemountPending = false;
+                /* #1365: RECOVERY HONOURS THE ROTATION CEILING.
+                 *
+                 * Rotation opens a next part only while
+                 * fileCounter < SD_CARD_MANAGER_MAX_SPLIT_FILES (WRITE_TO_FILE's
+                 * willRotate), so the last part a session can open is part
+                 * MAX_SPLIT_FILES. Recovery used to advance with no such
+                 * bound, so past part 10063 it reached indices above the
+                 * part-suffix parser's ceiling (SDMANIFEST_PART_INDEX_MAX),
+                 * the highest index a session is meant to write. (At the
+                 * time that also put it outside #1124's foreign-record check,
+                 * Residual 9; #1367 removed that check.)
+                 *
+                 * Same rule here: a failure at or past the ceiling ends the
+                 * session instead of continuing. This tests the COUNTER, not
+                 * r42's advance decision below: a part at the ceiling is the
+                 * session's last, so there is no next part to continue in,
+                 * and reopening it would only repeat r42's bounded same-name
+                 * case. The unmount above already recorded the part.
+                 *
+                 * mode = NONE is what makes the stop terminal. Falling
+                 * through to the reset with mode still WRITE would let INIT
+                 * remount and start over at part 0 -- the session's own first
+                 * part, which a ",1" grant lets it truncate. The gate's
+                 * refusal at OPEN_FILE ends a session the same way. ERROR
+                 * already set lastOperationSuccess = false and gave
+                 * opCompleteSemaphore. The recovery flags left set here are
+                 * cleared by the DEINIT that every later arm or teardown
+                 * passes through (sd_card_manager_UpdateSettings), and with
+                 * mode NONE an ERROR cannot set errorRemountPending again. */
+                if (continueSession
+                        && gSDCardData.fileCounter >= SD_CARD_MANAGER_MAX_SPLIT_FILES) {
+                    LOG_E("[SD] write failed in part %u, at the part ceiling - session ends, earlier data kept",
+                          (unsigned)gSDCardData.fileCounter);
+                    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                    continueSession = false;
+                }
+                if (continueSession) {
+                    /* ⛔ #1124 r42 (r41 audit HIGH, blind leg): ADVANCE PAST AN
+                     * EMPTY PART THAT A SESSION START OR ROTATION OPENED.
+                     *
+                     * This used to advance only when the part held bytes, and
+                     * otherwise reopen the SAME name. Since #1124's gate, that
+                     * reopen meets the session's own (empty) file as an
+                     * existing target: without a ",1" it is refused, and the
+                     * capture ENDS instead of continuing -- a first write that
+                     * fails before any byte lands (and a drain with nothing to
+                     * write) turned #1031's recovery into a stop.
+                     *
+                     * Advancing instead keeps the card and the manifest
+                     * consistent: the empty part exists, the unmount above
+                     * recorded it at 0 bytes (a true record), and the session
+                     * continues under a NEW name. Reopening the same name
+                     * would have produced a stale 0-byte record followed by a
+                     * second one.
+                     *
+                     * BOUNDED, which is what the old byte test was for: an
+                     * empty part that was ITSELF opened by a recovery means two
+                     * failures with nothing landing between them. That one is
+                     * not advanced past, so a card failing every write cannot
+                     * run the counter up; it takes the old same-name path, as
+                     * it did before r42. WITHOUT A ",1" GRANT the gate refuses
+                     * that reopen and the session ends, so no name is recorded
+                     * twice and a stretch of failures leaves at most one empty
+                     * part. (#1124 r43) WITH a ",1" grant the session's
+                     * overwrite authorization still holds, so the same empty
+                     * name is reopened and recorded again on each such
+                     * failure: the counter stays bounded, but the manifest can
+                     * carry a stale 0-byte record for that name, which fails
+                     * verification. This is the pre-r42 behaviour, narrowed
+                     * by r42, not introduced by it. */
+                    if ((gSDCardData.currentFileBytes > 0)
+                            || !gSDCardData.partOpenedByRecovery) {
+                        gSDCardData.fileCounter++;
+                    }
+                    gSDCardData.currentFileBytes = 0;
+                    gSDCardData.resumingAfterError = true;
+                    /* #1124 r40 finding 1: the manifest was closed above and
+                     * the unmount invalidated its handle, but it is still this
+                     * session's. Reopen it for append at the next stream-file
+                     * open; manifestOpenAttempted stays set, so the create
+                     * path -- which truncates -- is never taken twice. */
+                    gSDCardData.manifestResumePending =
+                            gSDCardData.manifestOwnedBySession;
+                    LOG_E("[SD] write failed - session continues in part %u, earlier data kept",
+                          (unsigned)gSDCardData.fileCounter);
+                    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_INIT;
+                    break;
+                }
                 // Reset file splitting state for next session
                 /* #689: curBucket/bucketPath are left alone here, and that is
                  * harmless rather than deliberate -- resetting fileCounter is
@@ -2043,6 +4785,17 @@ void sd_card_manager_ProcessState() {
                  * not reintroduce it without re-reading those three cases. */
                 gSDCardData.fileCounter = 0;
                 gSDCardData.currentFileBytes = 0;
+                /* #924: the manifest's session state resets with the file
+                 * splitting state it belongs to. manifestOpenAttempted is the
+                 * one that matters -- it is what allows the NEXT session to
+                 * open a manifest of its own, and what stopped THIS one from
+                 * retrying a failed create at every rotation. */
+                gSDCardData.manifestOpenAttempted = false;
+                gSDCardData.manifestOwnedBySession = false;
+                gSDCardData.manifestResumePending = false;
+                gSDCardData.manifestBytes = 0;
+                gSDCardData.manifestLines = 0;
+                gSDCardData.manifestFragmentPending = false;
                 memset(gSDCardData.baseFilename, 0, sizeof(gSDCardData.baseFilename));
                 gSDCardData.fileSplittingEnabled = false;
                 LOG_D("[SD] File splitting state reset for next session\r\n");
@@ -2250,6 +5003,127 @@ void sd_card_manager_ProcessState() {
         case SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE:
             memset(gSDCardData.filePath, 0, sizeof (gSDCardData.filePath));
             LOG_D("[SD] Opening file, mode=%d\r\n", gpSDCardSettings->mode);
+            /* ⛔ #1124 r9: REFUSE A NAME THAT IS NOT A FILE NAME, AT USE.
+             *
+             * Every arm below joins the configured directory to one of two
+             * name operands, so the check belongs here -- once, before any
+             * path is built -- rather than at each join. Which operand is
+             * live depends on the mode, so the mode picks it.
+             *
+             * AT USE, not only in SD_ValidatePathParam: an NVM restore
+             * populates the settings struct directly and never reaches the
+             * SCPI setter. That route-around is what made a setter-only fix
+             * unacceptable for the directory half, and it applies identically
+             * here.
+             *
+             * REFUSE rather than strip -- the opposite of the directory half,
+             * deliberately. "log.csv/" is not a redundant spelling of a file
+             * name, it names no file, so stripping would invent a target the
+             * caller never asked for. See SdManifest_NameIsUsable().
+             *
+             * Without this, FatFs refuses the open instead (it reads
+             * "dir/log.csv/" as a directory), so the session loses its
+             * manifest and the diagnostic blames the open rather than the
+             * name. The failure was never silent; it pointed at the wrong
+             * thing, which costs more to chase than it does to prevent. */
+            {
+                const sd_card_manager_mode_t nameMode = gpSDCardSettings->mode;
+                const bool usesOperandName =
+                        (nameMode == SD_CARD_MANAGER_MODE_READ
+                         || nameMode == SD_CARD_MANAGER_MODE_COMPUTE_CRC
+                         || nameMode == SD_CARD_MANAGER_MODE_DELETE_FILE);
+                const char *const nameOperand = usesOperandName
+                        ? gpSDCardSettings->opFile
+                        : gpSDCardSettings->file;
+
+                if (!SdManifest_NameIsUsable(nameOperand)) {
+                    /* Remedy FIRST: Logger truncates the TAIL at 125 B
+                     * (Logger.c), so the actionable half must survive a long
+                     * name. 62 fixed bytes + a 40-byte name = 102 worst case. */
+                    /* log_budget: max=40 -- SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX */
+                    LOG_E("[SD1124] notafile '%s' ends in a separator",
+                          nameOperand);
+                    gSDCardData.writeRefuseReason = SD_REFUSE_NAME_NOT_A_FILE;
+                    gSDCardData.lastOperationSuccess = false;
+                    gSDCardData.currentProcessState =
+                            SD_CARD_MANAGER_PROCESS_STATE_ERROR;
+                    break;
+                }
+
+                /* ⛔⛔⛔ #1124 r28 AUDIT HIGH x2: THE TWO CONFIGURATIONS WHOSE
+                 * PATHS THIS ROW'S TEXTUAL COMPARISONS CANNOT BE TRUSTED ON.
+                 *
+                 * WRITE ONLY, and that asymmetry is the whole reason this is a
+                 * separate block rather than two more lines inside
+                 * SdManifest_NameIsUsable. Both rules exist to stop a session
+                 * from CREATING a hazard:
+                 *   - an alias-spelled path makes record comparison unsound,
+                 *   - a name ending in the manifest extension makes this
+                 *     session's data file another session's sidecar.
+                 * Neither is a reason to refuse READING, CRC-ing or DELETING
+                 * such a file. Folding them into NameIsUsable would have done
+                 * exactly that, because this guard serves SD:GET, SD:CRC and
+                 * SD:DELete through `opFile` as well -- and refusing to read a
+                 * manifest, or to delete the very file that is in the way, is
+                 * a worse outcome than the hazard. So: `usesOperandName`
+                 * selects those modes, and this block is skipped for them.
+                 *
+                 * AT USE, not only in the SCPI setters, for the reason
+                 * SD_ValidatePathParam's own header gives: an NVM restore
+                 * populates the settings struct directly and never passes
+                 * through a setter. That route-around is what made a
+                 * setter-only fix unacceptable for the trailing-separator rule
+                 * one block above, and it applies identically to these two.
+                 * The setters refuse as well, so the operator gets an
+                 * immediate SCPI error instead of a surprise at START. */
+                if (!usesOperandName) {
+                    /* ⚠ ONE CALL PER LINE, deliberately: each arm is a
+                     * separate invariant and pin1124_mutate.sh neuters them
+                     * INDEPENDENTLY. Folded into one `||` expression, a mutant
+                     * that removes the directory arm leaves the call text
+                     * present and the count-based pin cannot see it -- a pin
+                     * that only counts call sites would pass while half the
+                     * refusal was gone. */
+                    const bool nonAsciiName =
+                            SdManifest_PathHasNonAscii(nameOperand);
+                    const bool nonAsciiDir =
+                            SdManifest_PathHasNonAscii(gpSDCardSettings->directory);
+                    const bool aliasInName =
+                            SdManifest_PathHasAliasRisk(nameOperand);
+                    const bool aliasInDir =
+                            SdManifest_PathHasAliasRisk(gpSDCardSettings->directory);
+                    if (nonAsciiName || nonAsciiDir) {
+                        /* log_budget: max=40 */
+                        LOG_E("[SD1124] nonascii at use '%s'", nameOperand);
+                        gSDCardData.writeRefuseReason =
+                                SD_REFUSE_NAME_NOT_ASCII;
+                        gSDCardData.lastOperationSuccess = false;
+                        gSDCardData.currentProcessState =
+                                SD_CARD_MANAGER_PROCESS_STATE_ERROR;
+                        break;
+                    }
+                    if (aliasInName || aliasInDir) {
+                        /* log_budget: max=40 */
+                        LOG_E("[SD1124] alias risk in dir or name '%s'", nameOperand);
+                        gSDCardData.writeRefuseReason =
+                                SD_REFUSE_NAME_ALIAS_RISK;
+                        gSDCardData.lastOperationSuccess = false;
+                        gSDCardData.currentProcessState =
+                                SD_CARD_MANAGER_PROCESS_STATE_ERROR;
+                        break;
+                    }
+                    if (SdManifest_NameReservedForManifests(nameOperand)) {
+                        /* log_budget: max=40 */
+                        LOG_E("[SD1124] mfstname '%s' is a manifest name", nameOperand);
+                        gSDCardData.writeRefuseReason =
+                                SD_REFUSE_NAME_IS_MANIFEST;
+                        gSDCardData.lastOperationSuccess = false;
+                        gSDCardData.currentProcessState =
+                                SD_CARD_MANAGER_PROCESS_STATE_ERROR;
+                        break;
+                    }
+                }
+            }
             if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
                 // Initialize file splitting if enabled
                 /* #915: 64-bit read, same critical section as the write in
@@ -2268,7 +5142,50 @@ void sd_card_manager_ProcessState() {
 
                 // Extract base filename and generate actual filename with counter
                 bool bucketOk = true;
-                if (gSDCardData.fileCounter == 0) {
+                /* ⛔ #1124 r17: CAPTURED HERE, BECAUSE fileCounter STOPS MEANING THIS.
+                 * The unique-target probe below increments fileCounter while searching
+                 * for a free name, so by the time the data file is opened it can be
+                 * non-zero for the session's FIRST file. A `fileCounter == 0` test at
+                 * the open would therefore skip the manifest invalidation exactly when
+                 * the session is reusing a name -- the case it exists for. Measured the
+                 * increment at the probe loop before relying on this. */
+                const bool isSessionFirstOpen = (gSDCardData.fileCounter == 0);
+                /* #1366: set when the default-name walk below refuses the
+                 * session. Routed into the gate's refusal at the open, so the
+                 * session ends through the one policy-refusal path. */
+                bool defaultNameRefused = false;
+                /* Held here, not written to writeRefuseReason at the walk:
+                 * sd_EnterBucket() resets that field to NONE on success, and
+                 * it runs between the walk and the refusal branch, so the
+                 * named reason would be lost (#1373 audit r1). The refusal
+                 * branch below writes it. */
+                SdWriteRefuseReason defaultNameRefuseReason = SD_REFUSE_NONE;
+                if (isSessionFirstOpen) {
+                    /* #1366 + #1367: CHOOSE THE SESSION'S NAME before
+                     * extractBaseFilename and before anything derives the
+                     * manifest path, so the data file, its rotation parts and
+                     * its manifest all follow it. Only for the session's first
+                     * open -- never a rotation or an error recovery, which must
+                     * keep the session's name -- and never for SD:BENCHmark's
+                     * scratch name (uniqueTarget, #958), which has its own
+                     * walk. The rules are at sd_ChooseSessionName. */
+                    bool onDefaultName;
+                    bool benchScratch;
+                    bool grantedAtOpen;
+                    taskENTER_CRITICAL();
+                    onDefaultName = gpSDCardSettings->fileIsDefault;
+                    benchScratch = gpSDCardSettings->uniqueTarget;
+                    grantedAtOpen = gSDCardData.overwriteAuthorizedForSession;
+                    taskEXIT_CRITICAL();
+                    const SdName_Mode nameMode = SdName_ModeFor(
+                            onDefaultName, isSessionFirstOpen, grantedAtOpen,
+                            benchScratch, gSDCardData.resumingAfterError,
+                            gSdRotating);
+                    if (nameMode != SDNAME_MODE_NONE) {
+                        defaultNameRefuseReason = sd_ChooseSessionName(nameMode);
+                        defaultNameRefused =
+                                (defaultNameRefuseReason != SD_REFUSE_NONE);
+                    }
                     // First time opening - extract base filename
                     extractBaseFilename(gpSDCardSettings->file);
                     /* #689: ALWAYS scan from bucket 0. An earlier revision
@@ -2505,16 +5422,38 @@ void sd_card_manager_ProcessState() {
                  * earlier revision of this fix shipped the race. There is also no
                  * bucket-advance available at this point to sidestep it.
                  *
-                 * So the current behaviour is: if no candidate is verified ABSENT
-                 * within the bound -- now 65 candidates rather than 17, see the
-                 * UNIQUE_TARGET_MAX definition -- or the card cannot answer, open
-                 * the last EXAMINED candidate and say so in the log. That is a knowing
-                 * trade of a possible user file against reopening a concurrency
-                 * defect, and it is the OPERATOR's call rather than this comment's
-                 * -- which is why the reason is stated plainly instead of being
-                 * dressed up as harmless. An adversarial audit asks for the
-                 * refusal (both legs, `high`/data_loss); that request is live and
-                 * unresolved, not dismissed. */
+                 * So the current behaviour is ASYMMETRIC, deliberately, and the
+                 * two halves are decided differently:
+                 *
+                 * - EXHAUSTION -- every candidate within the bound was EXAMINED and
+                 *   found occupied: open the last examined candidate and say so in
+                 *   the log. The bound is SD_CARD_MANAGER_UNIQUE_TARGET_MAX, which
+                 *   is now the bucket ceiling rather than the old fixed 17; the
+                 *   value is deliberately NOT restated here, because a number
+                 *   written beside the macro that defines it goes stale the moment
+                 *   the macro changes and nothing fails.
+                 *   That is a knowing trade of a possible user file against
+                 *   reopening a concurrency defect. Refusing instead would wedge
+                 *   SD:BENCHmark on any card holding a full bucket of old benchmark
+                 *   files until someone cleared it by hand.
+                 * - THE CARD CANNOT ANSWER -- a stat fault, so the candidate is
+                 *   UNKNOWN: REFUSE. See the statFault arm further down, which sets
+                 *   SD_REFUSE_BUCKET_UNREADABLE and logs "#958 '<leaf>' unverifiable
+                 *   - refusing, retry or clear card". Refuse what you cannot verify;
+                 *   proceed on what you can.
+                 *
+                 * DECIDED (operator, 2026-11-05) for the UNVERIFIABLE half only: the
+                 * refusal STAYS, and the proposal to make it log-and-proceed is
+                 * withdrawn. The decision was taken with the retraction above in
+                 * view -- the bytes at risk may be a USER RECORDING, and in the
+                 * unverifiable case we cannot know which, because the refusal fires
+                 * precisely when the card could not tell us.
+                 *
+                 * The adversarial audit asked for the refusal in BOTH legs
+                 * (`high`/data_loss). It is granted for the unverifiable half and
+                 * NOT for exhaustion, which keeps the trade described above. The
+                 * exhaustion half was not put to the operator and is not re-opened
+                 * by this note; do not read the decision as wider than it is. */
                 if (bucketOk && uniqueTargetAtOpen) {
                     /* WALK THE CANDIDATES. A codex audit found TWO defects here
                      * -- in BOTH legs independently, the blind one running with
@@ -2713,9 +5652,20 @@ void sd_card_manager_ProcessState() {
                              *
                              * Leaf first, as the sibling below: it is the one
                              * identifying field and Logger truncates the tail
-                             * (Logger.c:398). 56 fixed + 51 leaf = 107 B worst
-                             * case against the 125-byte ceiling, margin 18 --
-                             * measured, not estimated. */
+                             * (Logger.c:398). 57 fixed + 51 leaf = 108 B worst
+                             * case against the 125-byte ceiling, margin 17 --
+                             * measured, and this time actually measured: the
+                             * figures were 56/107/18 until #1110's audit
+                             * checked them. The literal
+                             * "[SD] #958 '%.51s' unverifiable - refusing,
+                             * retry or clear card" is 62 chars, less the
+                             * 5-char "%.51s" = 57 fixed, so the worst case is
+                             * 108 and the margin 17. One byte, and the margin
+                             * is still positive so nothing truncates -- but
+                             * the sentence asserting "measured, not
+                             * estimated" was the wrong one to be wrong in,
+                             * which is why the derivation is spelled out here
+                             * rather than just corrected. */
                             gSDCardData.writeRefuseReason =
                                     SD_REFUSE_BUCKET_UNREADABLE;
                             bucketOk = false;
@@ -2774,7 +5724,21 @@ void sd_card_manager_ProcessState() {
                      * (SYSTem:STORage:SD:MAXSize -> SYST:STOR:SD:MAXS): the
                      * bare "SD:MAXSize" printed before is not a registered
                      * command and answers -113, so the remedy was unusable.
-                     * "new dir" pays the 7 bytes the real path costs. */
+                     * "new dir" pays the 7 bytes the real path costs.
+                     *
+                     * log_budget: max=45 -- as at the not-a-dir refusal
+                     * above, and it covers BOTH arms of the ternary below:
+                     * bucketPath's worst case is 45, and the fallback
+                     * gpSDCardSettings->directory is at most
+                     * SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX (40).
+                     *
+                     * THIS IS THE TIGHTEST OF THE THREE -- 77+45=122,
+                     * margin 3 -- and the margin is held up by
+                     * SD_CARD_MANAGER_MAX_BUCKET. "%03u" is a MINIMUM
+                     * width: an unbounded uint32 bucket prints 10 digits,
+                     * i.e. a 52-byte path and a 129-byte message, 4 OVER
+                     * the ceiling. Raising MAX_BUCKET past 999999 re-opens
+                     * exactly the truncation #1029 closed here. */
                     LOG_E("[SD] #689 bucket '%s' unusable - grow "
                           "SYST:STOR:SD:MAXS, new dir, or clear card",
                           gSDCardData.bucketPath[0] != '\0'
@@ -2787,12 +5751,36 @@ void sd_card_manager_ProcessState() {
                         gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
                     }
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
-                    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
                     /* #757: this exits OPEN_FILE without ever reaching the
                      * open, so the rotation window has to be closed here too --
                      * otherwise the encoder keeps filling a buffer that nothing
                      * will drain. */
                     sd_AbandonRotationWindow("no writable bucket");
+                    /* ⛔ #1055 r9: PUBLISH IDLE *AFTER* THE ABANDON, NOT BEFORE.
+                     *
+                     * sd_AbandonRotationWindow() is what calls Streaming_ReportSdDiscard()
+                     * for the bytes it drops, and streaming.c holds its session record
+                     * until sd_card_manager_IsIdle(). Publishing IDLE first opened a
+                     * window in which an emitter could observe idle, consume the record,
+                     * and leave this discard in the live counters only -- absent from the
+                     * session summary. So IsIdle has to mean "done reporting", and that
+                     * is what this ordering makes true.
+                     *
+                     * This branch was the ONLY outlier. Swept 2026-10-26: every
+                     * sd_AbandonRotationWindow() call site was checked for a preceding
+                     * publish of an IsIdle state (IDLE or INIT). The others publish
+                     * DEINIT, ERROR or OPEN_FILE first, or publish IDLE only AFTER
+                     * abandoning -- e.g. the teardown-during-rotation site abandons and
+                     * then sets DEINIT. So this is the file's own convention, restored
+                     * here, not a new rule imposed on it.
+                     *
+                     * The move is safe in the other direction too: the callee reads
+                     * neither currentProcessState nor gpSDCardSettings->mode (it touches
+                     * only wMutex, gSdRotating, the write ring and the two reports), so
+                     * nothing it does depends on the state having been published first.
+                     * The semaphore give still happens last, so a waiter continues to
+                     * observe IDLE before it is released. */
+                    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
                     xSemaphoreGive(gSDCardData.opCompleteSemaphore);
                     break;
                 }
@@ -2826,6 +5814,27 @@ void sd_card_manager_ProcessState() {
                  * is gone -- the header is written straight into the file
                  * below, so there is no ordering to arrange through the
                  * buffer and nothing to reset. */
+                /* #1031: resuming after a write failure. What is still pending
+                 * in the write buffer is the write that failed, and the ring
+                 * holds what the encoder accepted during the remount; both are
+                 * dropped below. Count them, so the gap the failure leaves in
+                 * the recording is visible in SdDroppedBytes. The pending
+                 * write may have partly landed before it failed, so this is
+                 * an upper bound. */
+                const bool resumedAfterError = gSDCardData.resumingAfterError;
+                gSDCardData.partOpenedByRecovery = resumedAfterError;
+                if (resumedAfterError) {
+                    gSDCardData.resumingAfterError = false;
+                    size_t stranded;
+                    SD_TakeMutexDebug(gSDCardData.wMutex, "resume_count_stranded");
+                    stranded = (gSDCardData.sdCardWritePending ?
+                                gSDCardData.writeBufferLength : 0u) +
+                               CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf);
+                    xSemaphoreGive(gSDCardData.wMutex);
+                    if (stranded > 0u) {
+                        Streaming_ReportSdDiscard(stranded);
+                    }
+                }
                 if (!gSdRotating) {
                     /* #757: reset the buffer's BOOKKEEPING, not its bytes.
                      *
@@ -2861,9 +5870,65 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.writeBufferLength = 0;
                 gSDCardData.sdCardWriteBufferOffset = 0;
 
-                // Use WRITE_PLUS to create/truncate file (overwrite mode)
-                gSDCardData.fileHandle = SYS_FS_FileOpen(gSDCardData.filePath,
-                        (SYS_FS_FILE_OPEN_WRITE_PLUS));
+                /* ⛔ #1124 r18: EVERY truncating open invalidates ITS OWN target's
+                 * manifest -- no first-open gate. The open below is FA_CREATE_ALWAYS,
+                 * so it destroys whatever this name held, and from that instant any
+                 * manifest describing it is wrong. Rotation reaches this same line,
+                 * and its existing-target search can land on a previous session's
+                 * first file, which has a manifest of its own; r17's "first open
+                 * only" gate was a proxy that missed exactly that case.
+                 *
+                 * ⛔ AND A FAILED INVALIDATION REFUSES THE TRUNCATION. Leaving the
+                 * handle INVALID routes this into the existing failed-open arm below,
+                 * which also abandons the rotation window (#757) -- one refusal path
+                 * rather than a second one written here. The generic "Failed to open"
+                 * line fires too, and that is accurate: we did not open the file. */
+                if (defaultNameRefused
+                        || !sd_TargetSafeToOpenForWrite(gSDCardData.filePath)) {
+                    /* #1366: the walk's reason, written last so nothing on the
+                     * way here could overwrite it. */
+                    if (defaultNameRefused) {
+                        gSDCardData.writeRefuseReason = defaultNameRefuseReason;
+                    }
+                    /* ⛔ #1124 L=C: A POLICY REFUSAL IS TERMINAL, NOT
+                     * TRANSIENT, AND MUST END THE SESSION.
+                     *
+                     * Leaving the handle INVALID alone routes this into the
+                     * generic failed-open arm below, which is built for a
+                     * TRANSIENT I/O error: it goes to ERROR, which unmounts
+                     * and re-INITs with `mode` still WRITE, so the session
+                     * re-arms and re-enters OPEN_FILE. For an I/O glitch that
+                     * retry is right. For "the file exists and you did not ask
+                     * to overwrite it" it can NEVER succeed, and the cost is
+                     * not just a log loop:
+                     * sd_card_manager_IsBusyLocked() tests `mode !=
+                     * MODE_NONE` FIRST, so IsBusy() stays true for ever and
+                     * every SD command is refused -- including the SD:DELete
+                     * that would remove the file and the SD:FILE that would
+                     * grant the opt-in. The refusal would wedge the card
+                     * against its own remedy.
+                     *
+                     * So clear `mode` the way the #498 disk-full refusal does
+                     * a few hundred lines up: that makes `openAborted` true in
+                     * the #782 check below, which routes into the existing
+                     * DEINIT teardown and breaks before the retry arm. One
+                     * refusal path, reusing the teardown SCPI itself uses,
+                     * rather than a second one written here.
+                     *
+                     * A blind 32-bit store needs no critical section on
+                     * PIC32MZ (the read-decide-write below has one because it
+                     * spans two variables). The reason reached the user before
+                     * this point: the gate logged it with the [SD1124] tag,
+                     * and writeRefuseReason carries it to
+                     * SYSTem:STORage:SD:INFO?. */
+                    gSDCardData.lastOperationSuccess = false;
+                    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                    gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+                } else {
+                    // Use WRITE_PLUS to create/truncate file (overwrite mode)
+                    gSDCardData.fileHandle = SYS_FS_FileOpen(gSDCardData.filePath,
+                            (SYS_FS_FILE_OPEN_WRITE_PLUS));
+                }
 
                 /* #782: a teardown may have landed while this open was in
                  * flight. SCPI (pri 7) preempts this task (pri 5), and
@@ -2918,8 +5983,37 @@ void sd_card_manager_ProcessState() {
                  * gSdRotating excludes the session's first file, and
                  * gWriteSessionIsStreamingLog excludes a NON-streaming write
                  * session entirely, rotations included (see its definition). */
-                bool openNeedsStreamHeader = gSdRotating
+                /* #1031: a file opened to continue a session after a write
+                 * failure needs the header too -- the encoder sent it once, at
+                 * session start, so without this the part cannot be decoded on
+                 * its own. That includes a resumed FIRST file, whose inline
+                 * header went out in the very write that failed (#1224 audit
+                 * r3). The cache is current: a resume only follows an issued
+                 * write (sessionWriteIssued), and data exists only once the
+                 * encoder has run and rebuilt it -- so the previous session's
+                 * header cannot land here (#1224 audit r2). */
+                bool openNeedsStreamHeader = (gSdRotating || resumedAfterError)
                                           && gWriteSessionIsStreamingLog;
+                /* #1124 r11: and snapshot the latch ON ITS OWN, for the #924
+                 * manifest gate further down.
+                 *
+                 * It cannot read the global there. SCPI runs at priority 7 and
+                 * this task at 5, so a SYST:STR:STOP arriving after this
+                 * critical section reaches sd_UpdateSettingsImpl's teardown
+                 * branch and clears gWriteSessionIsStreamingLog -- and the
+                 * manifest gate is ~200 lines below us, on the far side of the
+                 * header SYS_FS_FileWrite. A session that opened its first
+                 * stream file and wrote its header would then get NO manifest,
+                 * because the answer changed between the open and the gate.
+                 *
+                 * openAborted already covers a STOP that lands BEFORE this
+                 * section: the open is abandoned to DEINIT and must not
+                 * produce a manifest (it would also burn manifestOpenAttempted
+                 * on a file with no content). This snapshot covers the window
+                 * AFTER it, which is the half nothing was holding. Same reason
+                 * openNeedsStreamHeader above is a snapshot and not a live
+                 * read; the manifest gate simply had not followed suit. */
+                bool openIsStreamingLog = gWriteSessionIsStreamingLog;
                 if (!openAborted) {
                     gSdRotating = false;
                 }
@@ -2955,6 +6049,36 @@ void sd_card_manager_ProcessState() {
                      * and reset the buffer so the next session starts clean
                      * rather than inheriting a partial file's header. */
                     sd_AbandonRotationWindow("session torn down mid-open");
+                    /* #924 (post-merge audit, defect 3): gSDCardData.filePath
+                     * ALREADY names this new file -- generateFilename() set
+                     * it above, before the abort was even detected -- but
+                     * currentFileBytes/fileCrcRunning still describe the file
+                     * this rotation was retiring, because the reset that
+                     * normally pairs with a fresh open (below, in the
+                     * non-aborted arm) is never reached on this path: it sits
+                     * after the `break` two lines down.
+                     *
+                     * UNMOUNT_DISK closes gSDCardData.fileHandle and appends a
+                     * manifest line for it UNCONDITIONALLY (see the #924
+                     * block there), using whatever currentFileBytes/
+                     * fileCrcRunning hold at that point. Left stale, that line
+                     * would name the NEW, just-truncated (and, since
+                     * WRITE_TO_FILE never runs for it, genuinely empty) file
+                     * while carrying the OLD file's byte count and CRC -- a
+                     * record that is wrong, not just incomplete: a consumer
+                     * that trusts it would checksum-verify this file against a
+                     * CRC that was never its own.
+                     *
+                     * Reset here, through the SAME helper the success arm
+                     * uses below, so the line UNMOUNT_DISK writes describes
+                     * the file that actually exists on the card: 0 bytes, the
+                     * CRC of nothing. That is the true state of a file that
+                     * was opened (truncating whatever was there) and then
+                     * never written to before the session was torn down --
+                     * not a placeholder standing in for missing data. */
+                    SdManifest_FreshFileAccounting(&gSDCardData.currentFileBytes,
+                                                   &gSDCardData.fileCrcRunning,
+                                                   &gSDCardData.fileRecordIsPrefix);
                     LOG_I("[SD] open aborted: session torn down mid-open "
                           "(mode=%s)", sd_card_manager_GetModeName());
                     break;
@@ -2965,7 +6089,19 @@ void sd_card_manager_ProcessState() {
                  * this handle: WRITE_TO_FILE runs on THIS task, so the header
                  * written below is guaranteed to be the file's first bytes. */
                 gSDCardData.totalBytesFlushPending = 0;
-                gSDCardData.currentFileBytes = 0;  // Reset byte counter for new file
+                /* #924: arm this file's byte counter and running CRC in the
+                 * same breath, through SdManifest_FreshFileAccounting (also
+                 * called from the openAborted arm above -- see its own
+                 * comment there for defect 3, the case this pairing exists to
+                 * cover). The two fields describe the same bytes and are
+                 * reset by the same event -- a NEW file -- so a later edit
+                 * cannot move one without seeing the other. This runs for the
+                 * session's first open and for every rotation open alike,
+                 * which is exactly right: each file's CRC covers that file
+                 * and nothing before it. */
+                SdManifest_FreshFileAccounting(&gSDCardData.currentFileBytes,
+                                               &gSDCardData.fileCrcRunning,
+                                               &gSDCardData.fileRecordIsPrefix);
                 gSDCardData.lastFlushMillis = pdTICKS_TO_MS(xTaskGetTickCount());
 
                 if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
@@ -3000,8 +6136,8 @@ void sd_card_manager_ProcessState() {
                      *     because SCPI_StartStreaming waits for it, so the
                      *     SD-only header block never fired for file 1. Under
                      *     CSV/JSON the encoder's inline header lands there
-                     *     instead; under protobuf file 1 carries no
-                     *     sd_metadata, a pre-existing #196 gap left untouched.
+                     *     instead; under protobuf the streaming task writes
+                     *     file 1's sd_metadata ahead of its first data (#1177).
                      *   - and a NON-STREAMING write session is excluded by
                      *     the second half of the predicate, because this state
                      *     also serves SYST:STOR:SD:BENCHmark. An unconditional
@@ -3040,21 +6176,133 @@ void sd_card_manager_ProcessState() {
                                   "written=%d ('%s')", (unsigned)hdrLen,
                                   hdrWritten, gSDCardData.filePath);
                         }
+                        if (hdrWritten < 0) {
+                            /* ⛔ #1124 r12 review leg: mark the record a
+                             * PREFIX, because on an ERROR the committed count
+                             * is destroyed before we can see it. Harmony's
+                             * SYS_FS_FileWrite overwrites FatFs's partial `*bw`
+                             * with 0xFFFFFFFF on any error (sys_fs.c) even
+                             * though f_write accumulates it and keeps it across
+                             * ABORT (ff.c) -- so bytes MAY be on the card that
+                             * neither currentFileBytes nor fileCrcRunning below
+                             * can account for, since the `hdrWritten > 0` arm
+                             * does not run.
+                             *
+                             * Without this the manifest line for this file
+                             * carries NO marker, which asserts the CRC covers
+                             * the file exactly -- while the file may begin with
+                             * unknown bytes the CRC never saw. ",PARTIAL" says
+                             * precisely the true thing instead: the CRC is of
+                             * the first `bytes` bytes and the file may be
+                             * longer. This is the identical argument SdManifest.h
+                             * already makes for the DATA write path; the header
+                             * was the one write that never applied it, because
+                             * it is the only stream-file byte range that does
+                             * not pass through SDCardWrite().
+                             *
+                             * The clean short-write arm (0 <= hdrWritten <
+                             * hdrLen) deliberately does NOT set this: there the
+                             * reported count is trustworthy, the fold below
+                             * covers exactly those bytes, and the record is
+                             * genuinely exact. Marking it too would spend the
+                             * marker's meaning on a case that does not need it.
+                             *
+                             * Safe to set here: the success arm's
+                             * SdManifest_FreshFileAccounting() runs EARLIER in
+                             * this same block, so nothing clears it afterwards,
+                             * and it is reset per file rather than per session. */
+                            gSDCardData.fileRecordIsPrefix = true;
+                        }
                         if (hdrWritten > 0) {
                             gSDCardData.currentFileBytes += (uint32_t)hdrWritten;
+                            /* #924: the header is the only stream-file byte
+                             * range that does NOT pass through SDCardWrite(),
+                             * so it folds here -- beside the counter it
+                             * already increments, for the same reason. A short
+                             * header write folds what landed, so the CRC keeps
+                             * describing the file that exists rather than the
+                             * one intended. */
+                            gSDCardData.fileCrcRunning = CRC32_Update(
+                                    gSDCardData.fileCrcRunning, hdr,
+                                    (size_t)hdrWritten);
                         }
+                    }
+
+                    /* #924: open the SESSION's integrity manifest, once.
+                     *
+                     * AT THE SESSION'S FIRST STREAM FILE, not at every open:
+                     * manifestOpenAttempted is set before the attempt, so a
+                     * create that FAILS is not retried at the next rotation.
+                     * That is the property that keeps the added f_open(CREATE)
+                     * count at exactly one per session, which is what makes
+                     * this design safe where a per-file .crc32 sidecar is not
+                     * (FatFs create is O(directory size) -- #689).
+                     *
+                     * AFTER the data file is open and its header written, so
+                     * nothing about the manifest can delay or perturb the
+                     * file the session is actually logging to.
+                     *
+                     * openIsStreamingLog, NOT the gWriteSessionIsStreamingLog
+                     * global and NOT openNeedsStreamHeader:
+                     *
+                     *   - the global is stale by the time we get here. A STOP
+                     *     between the #782 critical section and this line
+                     *     clears it, and a session that did open its first
+                     *     stream file would silently get no manifest (#1124
+                     *     r11). openIsStreamingLog is that global captured in
+                     *     the same critical section that decided openAborted,
+                     *     so the gate answers the question as it stood when
+                     *     this open was dispatched.
+                     *   - openNeedsStreamHeader is ALSO gated on gSdRotating,
+                     *     which is false for the session's first file -- the
+                     *     very open this runs at -- so it is the wrong
+                     *     snapshot, which is why a second one exists.
+                     *
+                     * The latch alone is the right question here ("is this
+                     * write session a streaming log?"), and it is what keeps
+                     * SYST:STOR:SD:BENCHmark, which shares this whole state,
+                     * from producing a manifest (#824 audit round 5's case, in
+                     * its #924 shape) -- a benchmark arms via the plain-write
+                     * wrapper, so the latch is false at arm time and the
+                     * snapshot carries that false forward unchanged. */
+                    if (openIsStreamingLog
+                        && !gSDCardData.manifestOpenAttempted) {
+                        gSDCardData.manifestOpenAttempted = true;
+                        sd_OpenSessionManifest();
+                    } else if (gSDCardData.manifestResumePending
+                               && openIsStreamingLog) {
+                        /* #1124 r40 finding 1: the continuation of a session
+                         * whose manifest recovery closed. Once, like the
+                         * create: a failed reopen is not retried per part. */
+                        gSDCardData.manifestResumePending = false;
+                        sd_ResumeSessionManifest();
                     }
                 }
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ ||
                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
                 // READ/CRC: construct filename directly from settings (no splitting).
                 // #724: open the transient operand (opFile), not the logging target.
-                snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%s/%s",
+                snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
+                        (int)SdManifest_CanonicalDirLen(gpSDCardSettings->directory),
                         gpSDCardSettings->directory, gpSDCardSettings->opFile);
                 LOG_D("[SD] Opening file for read: '%s'\r\n", gSDCardData.filePath);
 
                 gSDCardData.fileHandle = SYS_FS_FileOpen(gSDCardData.filePath,
                         (SYS_FS_FILE_OPEN_READ));
+                /* #914: read the FS error HERE, immediately, before anything
+                 * else can run a filesystem operation. SYS_FS_Error() returns
+                 * sys_fs.c's file-scope `errorValue` -- one global written from
+                 * every FS call in the system -- and the failure path below
+                 * calls sd_card_manager_DataReadyCB, which yields
+                 * (vTaskDelay(1) on a partial write and on every retry, up to
+                 * USB_TRANSFER_MAX_RETRIES on a stalled peer). Reading it after
+                 * that can report another task's fault as this open's: worse
+                 * than no code at all, because it looks authoritative. Same
+                 * rule the SYS_FS_DirectoryMake branch above already states.
+                 * Conditional so a successful open costs nothing. */
+                const SYS_FS_ERROR openFsError =
+                        (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID)
+                        ? SYS_FS_Error() : SYS_FS_ERROR_OK;
                 if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
                     /* #306: invalidate prior result, arm the accumulator */
                     taskENTER_CRITICAL();
@@ -3065,6 +6313,13 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_COMPUTE_CRC;
                 } else {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_READ_FROM_FILE;
+                    /* fw#1265: a tagged GET frames the size measured here. */
+                    if (gpSDCardSettings->opGetTagValid) {
+                        gSdGetDeclared =
+                                (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID)
+                                ? (int32_t) SYS_FS_FileSize(gSDCardData.fileHandle)
+                                : -1;
+                    }
                 }
 
                 if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
@@ -3079,19 +6334,149 @@ void sd_card_manager_ProcessState() {
                      * SYST:STOR:SD:CRC "missing" wedge and the pre-existing
                      * latent SD:GET open-fail wedge. */
                     /* #703: for a READ (SD:GET) the host is blocked waiting for
-                     * the file bytes + __END_OF_FILE__ terminator; without a
-                     * terminator it hangs on a missing/unopenable file. Emit the
-                     * marker so the GET terminates as an empty transfer. (CRC has
-                     * no streamed terminator — its result is queried via SD:CRC?
-                     * — so only send it for READ.) */
+                     * the file bytes + a terminator; without one it hangs on a
+                     * missing/unopenable file. (CRC has no streamed terminator
+                     * — its result is queried via SD:CRC? — so only send one
+                     * for READ.)
+                     *
+                     * #914: that terminator STAYS __END_OF_FILE__. What #914
+                     * adds is the deferred SCPI error below, which is where
+                     * this project puts errors ("All errors go through the
+                     * error logging function and are never sent out in the
+                     * stream", CLAUDE.md Standing Rules).
+                     *
+                     * ⚠ That rule is satisfied by the DRAIN BEING QUEUE-ONLY,
+                     * which it was not when first written: the push emitted
+                     * "**ERROR:" through the transport callback, so this
+                     * comment cited the rule while the code broke it one
+                     * command later (audit HIGH, both legs). The invariant is
+                     * load-bearing, not stylistic -- see
+                     * SCPI_DrainDeferredSdError in SCPIInterface.c before
+                     * changing how the error is pushed.
+                     *
+                     * An earlier revision of this fix sent __TRANSFER_ERROR__
+                     * here so an open failure and a mid-transfer read error
+                     * would share one wire vocabulary. That is wrong for THIS
+                     * call site, for three reasons:
+                     *
+                     * 1. It converts a wrong answer into a HANG for every
+                     *    Python client. daqifi-python-core contains no
+                     *    "__TRANSFER_ERROR__" literal anywhere: device.py's
+                     *    sd_get_file() / sd_get_file_binary() and sdcard.py's
+                     *    SdCardFileReceiver.receive() each block scanning for
+                     *    __END_OF_FILE__ alone, so the other marker unblocks
+                     *    nothing -- 30 s for the first two, 30 MINUTES for the
+                     *    receiver. Before #914 this path already sent a
+                     *    terminator all of them recognise. Replacing it breaks
+                     *    the very property #914 is for ("the host is not left
+                     *    waiting"). The mid-transfer site is NOT in that
+                     *    position: its only alternatives are silence or a lie,
+                     *    so its marker stays.
+                     * 2. Nothing has been sent yet. The mid-transfer marker
+                     *    exists because a plain EOF AFTER partial data makes a
+                     *    truncated file look complete. Here the reply is zero
+                     *    bytes long: there is no tail to lose.
+                     * 3. It is the wrong channel, and it carries less. The
+                     *    marker is framing; the deferred error below separates
+                     *    a bad name (-256/-257) from unusable storage (-250),
+                     *    which no second marker could express.
+                     *
+                     * So the wire for an open failure is byte-for-byte what it
+                     * was before #914 -- one bare __END_OF_FILE__, no content
+                     * -- and the #747 ambiguity ("empty file, or no file?") is
+                     * closed one layer up: the owning transport announces
+                     * `**ERROR: -256, "File name not found"` unprompted at its
+                     * next command boundary (SCPI_DrainDeferredSdError,
+                     * SCPIInterface.c), where pre-#914 firmware left SYST:ERR?
+                     * reading 0,"No error". A zero-length reply is not silent
+                     * on the wire either, to a client that knows the listed
+                     * size: daqifi-core's SdCardFileReceiver throws
+                     * SdCardEmptyTransferException on an EOF with no preceding
+                     * bytes unless the listing says the file really is empty.
+                     *
+                     * Do NOT "fix" this by sending BOTH markers. A receiver
+                     * that scans for both stops at the FIRST one and does not
+                     * consume the rest (daqifi-core returns or throws the
+                     * moment FindTerminalMarker hits), so the second marker is
+                     * either left in the transport to corrupt the NEXT reply or
+                     * silently dropped, depending on how the two writes land in
+                     * the peer's read chunks -- nondeterministic corruption.
+                     * And EOF first is worse still: earliest-match then reports
+                     * a clean empty transfer, and #747 is back. */
+
+                    /* #914: name the exact FS error in the log, and do it
+                     * BEFORE the marker goes out. The SCPI code below now
+                     * separates "the name is not there" from "the storage is
+                     * not usable", but only the log separates NOT_READY from
+                     * NO_FILESYSTEM from TOO_MANY_OPEN_FILES inside that second
+                     * class -- and a transport stalling on its full retry
+                     * budget must not delay the diagnosis. */
+                    LOG_E("[%s:%d]Failed to open SD Card file for reading: '%s' (fs err=%d)",
+                          __FILE__, __LINE__, gSDCardData.filePath, (int)openFsError);
+
                     if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ) {
-                        sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
-                                (uint8_t*)"__END_OF_FILE__",
-                                sizeof("__END_OF_FILE__") - 1);
+                        /* #914: LATCH FIRST, THEN send the marker.
+                         *
+                         * DataReadyCB is not a store -- it drives a real
+                         * transport write and yields, and on USB the draining
+                         * task OUTRANKS this one (app_USBDeviceTask pri 7 vs
+                         * app_SDCardTask pri 5, docs/MCU_REFERENCE.md). With
+                         * the latch second, a host that saw the terminator
+                         * and immediately asked SYST:ERR? could be answered
+                         * "No error" -- marker out, latch not yet written --
+                         * which is the #747 signature this fix exists to
+                         * remove, reintroduced through a narrower window.
+                         * Latching first makes the marker's visibility imply
+                         * the error is already recorded.
+                         *
+                         * ⛔ AN EARLIER REVISION OF THIS PARAGRAPH SAID a host
+                         * that pipelines its next command "may see the
+                         * '**ERROR:' line ahead of the marker. That is ordering
+                         * noise, not loss." BOTH HALVES WERE WRONG, and the
+                         * audit found the consequence as a HIGH: there is no
+                         * ordering to reason about, because the drain must not
+                         * put an "**ERROR:" line on the wire AT ALL. It used
+                         * to, and because the drain runs at a command boundary
+                         * the line landed immediately before the NEXT
+                         * command's response -- prefixing a subsequent
+                         * successful SD:GET with error text, which a
+                         * marker-delimited receiver stores as file content.
+                         * Not noise: corruption, and it needed no pipelining.
+                         *
+                         * SCPI_DrainDeferredSdError is now queue-only (see its
+                         * comment in SCPIInterface.c), so the error reaches the
+                         * client through SYSTem:ERR? and the log, never as
+                         * bytes in a reply -- which is the project rule this
+                         * paragraph had been quietly describing an exception
+                         * to. The latch-before-marker ordering above still
+                         * matters and is unchanged; binding the push to this
+                         * task remains unsafe for the reason
+                         * sd_card_manager_LatchAsyncError documents.
+                         *
+                         * Both operands are read into locals before the call
+                         * for the same reason. The #829 claim is still held
+                         * here so they cannot change -- but reading them across
+                         * a yielding call would make this code's correctness a
+                         * fact about #829's timing rather than about itself. */
+                        const sd_card_manager_reply_target_t replyTarget =
+                                gpSDCardSettings->replyTarget;
+                        const uint32_t replyGeneration =
+                                gpSDCardSettings->replyGeneration;
+                        sd_card_manager_LatchAsyncError(
+                                SdAsyncErrorForFsError(openFsError),
+                                replyTarget, replyGeneration);
+                        if (gpSDCardSettings->opGetTagValid) {
+                            /* fw#1265: a tagged GET answers `#SDGET <tag>`,
+                             * an empty block and `FAILED open`, from the one
+                             * end-line function. */
+                            sd_get_end_before_data(SD_GET_END_OPEN);
+                        } else {
+                            sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
+                                    (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
+                        }
                     }
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
-                    LOG_E("[%s:%d]Failed to open SD Card file for reading: '%s'", __FILE__, __LINE__, gSDCardData.filePath);
                 }
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY) {
                 // LIST mode doesn't need to open a file, just list the directory
@@ -3100,11 +6485,11 @@ void sd_card_manager_ProcessState() {
                 // DELETE mode - construct file path and delete the specified file
                 // Initialize to false to prevent reading stale success from previous operation
                 gSDCardData.lastOperationSuccess = false;
-                // Strip trailing slash from directory to avoid double slashes
-                size_t dirLen = strlen(gpSDCardSettings->directory);
-                while (dirLen > 0 && gpSDCardSettings->directory[dirLen - 1] == '/') {
-                    dirLen--;
-                }
+                /* #1124: this inline strip was the ONLY one in the file, and it
+                 * was correct the whole time -- it just propagated to nothing.
+                 * That is the empirical case against fixing each construction
+                 * site on its own, and the reason it is now one accessor. */
+                size_t dirLen = SdManifest_CanonicalDirLen(gpSDCardSettings->directory);
                 // #724: delete the transient operand (opFile), not the logging target.
                 int pathLen = snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
                         (int)dirLen, gpSDCardSettings->directory, gpSDCardSettings->opFile);
@@ -3539,6 +6924,18 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
                     LOG_D("[SD] Closed file '%s' (wrote %llu bytes)\r\n",
                          gSDCardData.filePath, gSDCardData.currentFileBytes);
+                    /* #924: record the file this rotation has just RETIRED.
+                     *
+                     * This is the only point at which all three things the
+                     * line needs are simultaneously true of the same file:
+                     * filePath still holds the name generateFilename actually
+                     * produced for it (OPEN_FILE overwrites it below),
+                     * currentFileBytes is its final size (both drains above
+                     * have completed), and fileCrcRunning covers exactly those
+                     * bytes (OPEN_FILE re-arms it below). Moving this after
+                     * the state advance would record the NEXT file's name
+                     * against this file's numbers. */
+                    sd_AppendManifestLine();
                 }
 
                 /* #757: open the buffer for the NEW file before the slow open.
@@ -3681,19 +7078,23 @@ void sd_card_manager_ProcessState() {
             TickType_t lastYieldTime = xTaskGetTickCount();
             const TickType_t yieldInterval = pdMS_TO_TICKS(1000);
 
-            // EOF marker as literal constant (safer than sprintf).
-            // Declared before the buffer-size check so the terminal bail
-            // below (#703) can also emit it.
-            static const char eofMarker[] = "__END_OF_FILE__";
-            /* #725: mid-transfer failure terminator. Distinct from the EOF
-             * marker so a host can tell "complete" from "aborted with partial
-             * data" -- see the read-error path below. */
-            static const char transferErrorMarker[] = "__TRANSFER_ERROR__";
+            // eofMarker / transferErrorMarker: file-scope now (#914), so the
+            // open-failure path above can send eofMarker without a second copy
+            // of the literal. transferErrorMarker is used only here, in the
+            // mid-transfer read-error case.
 
             // Calculate safe read size based on buffer capacity
             size_t maxRead = gSdSharedBufferSize;
             if (maxRead > SD_READ_MAX_CHUNK_SIZE) maxRead = SD_READ_MAX_CHUNK_SIZE;
             maxRead = (maxRead / SD_READ_ALIGNMENT_SIZE) * SD_READ_ALIGNMENT_SIZE;
+
+            /* fw#1265: a TAGGED GET runs its own transfer (sd_get_frame.h) and
+             * the same teardown, and never reaches the untagged code below. */
+            if (gpSDCardSettings->opGetTagValid) {
+                sd_get_read_tagged(currentTask, originalPriority, maxRead);
+                break;
+            }
+
             if (maxRead == 0U) {
                 /* #703: terminal, host-safe bail. This path previously skipped
                  * the mode=NONE reset (SD subsystem latched busy — every later
@@ -3764,9 +7165,23 @@ void sd_card_manager_ProcessState() {
                         sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
                                 (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
                     } else {
-                        LOG_E("[SD] aborted after %u bytes - no terminator sent "
-                              "(a plain EOF would look like a complete file; "
-                              "#725 tracks a distinguishable one)",
+                        /* #1039: the old form measured 137 bytes against the 125-byte
+                         * ceiling, so the TAIL 12 bytes were cut: "ishable one)", leaving
+                         * the message ending "...#725 tracks a distingu". Note what that
+                         * does and does not cost -- the clause explaining WHY a missing
+                         * terminator matters ("a plain EOF would look like a complete
+                         * file") survived in full; the truncation destroyed the end of the
+                         * #725 cross-reference. An earlier revision of this comment said
+                         * the whole parenthetical was truncated away, which overstates a
+                         * 12-byte tail cut by a factor of six.
+                         *
+                         * 103 bytes now (tools/lint/log_budget.py, worst case: %u of a
+                         * uint32 is 10 digits), so nothing is cut. #725 still tracks the
+                         * distinguishable terminator.
+                         */
+                        LOG_E("[SD] aborted after %u bytes - no terminator "
+                              "sent; a plain EOF looks like a complete "
+                              "file (#725)",
                               (unsigned)totalBytesRead);
                     }
                     if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
@@ -3938,15 +7353,34 @@ void sd_card_manager_ProcessState() {
         {
             LOG_D("[SD] Formatting SD card at '%s'\r\n", SD_CARD_MANAGER_DISK_MOUNT_NAME);
 
+            // Work buffer for the format (512 bytes required: one sector).
+            static uint8_t formatWorkBuffer[512];
+
+            /* #1359: the format re-partitions the WHOLE card, sized from the
+             * CSD capacity. Refuse before touching the card if that capacity
+             * is unavailable -- re-partitioning from a missing or zero size
+             * is exactly what must not happen. */
+            uint64_t cardBytes = 0;
+            if (!sd_card_manager_GetCardCapacityBytes(&cardBytes)) {
+                LOG_E("[SD] Format refused: card capacity (CSD) unavailable; card not touched");
+                gSDCardData.lastOperationSuccess = false;
+                gFormatStatus = -1;  // Failed
+                gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
+                xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                break;
+            }
+
             // Estimate total sector writes for progress tracking
             // f_mkfs writes: VBR + FSINFO (4 sectors) + 1 FAT table + root dir cluster
             // FatFS defaults to n_fat=1 when SYS_FS_FORMAT_PARAM.n_fat is 0
             // Cluster size auto-selected by f_mkfs: sz_vol/0x20000 indexes cst32 table
             {
-                uint32_t totalSec = 0, freeSec = 0;
-                if (SYS_FS_DriveSectorGet(SD_CARD_MANAGER_DISK_MOUNT_NAME,
-                                           &totalSec, &freeSec) == SYS_FS_RES_SUCCESS
-                    && totalSec > 0) {
+                /* #1359: size it from the card, which is what the new
+                 * partition spans -- not the old volume (SYS_FS_DriveSectorGet),
+                 * which may be a fraction of it. */
+                uint32_t totalSec = (uint32_t)(cardBytes / SD_SECTOR_SIZE_BYTES);
+                if (totalSec > 0) {
                     // Replicate f_mkfs auto-selection: n = sz_vol / 0x20000
                     // cst32[] = {1, 2, 4, 8, 16, 32, 0}, pau starts at 1 and doubles
                     uint32_t n = totalSec / 0x20000;
@@ -3971,17 +7405,46 @@ void sd_card_manager_ProcessState() {
             gDiskFormatTracking = true;
             gFormatStatus = 1;  // In progress
 
+            /* #1359: format the WHOLE card as one new partition. The media
+             * manager binds the volume to the FIRST USED MBR entry
+             * (sys_fs_media_manager.c PopulateVolume: pt = partitionNum + 1),
+             * and f_mkfs with pt != 0 formats INSIDE that entry at its
+             * existing size (ff.c f_mkfs, the `ipart != 0` branch), so a card
+             * that arrived with a small partition stayed small. With pt = 0,
+             * f_mkfs sizes the volume from GET_SECTOR_COUNT -- diskio's media
+             * geometry, i.e. the CSD capacity checked above -- and, only after
+             * the filesystem is written, replaces the MBR with one entry
+             * spanning the card (create_partition, the `else` branch at its
+             * end). A failure before that point leaves the old table intact,
+             * so the old binding is restored on failure. On success the card
+             * has exactly one entry, in slot 1, which is what PopulateVolume
+             * would bind on the next attach. FF_VOLUMES is 1 and the format
+             * path maps the mount to logical drive 0 (FATFS_mkfs). */
+            const BYTE savedPt = VolToPart[0].pt;
+            VolToPart[0].pt = 0u;
             // Format the drive using FAT filesystem
             // Use SYS_FS_FORMAT_ANY to auto-select FAT16/FAT32 based on card size
             SYS_FS_FORMAT_PARAM opt = {
                 .fmt = SYS_FS_FORMAT_ANY,
+                /* #1359: on cards of 1 GiB and up, align the data area to
+                 * 4 MiB (8192 sectors), an SD allocation-unit boundary; f_mkfs
+                 * aligns the ABSOLUTE data-area LBA (ff.c: `b_data` rounded to
+                 * sz_blk), so it holds although the partition starts at sector
+                 * 63. Smaller cards keep alignment 1, the previous behaviour:
+                 * there a 4 MiB alignment costs a large share of the card and
+                 * can push f_mkfs to FAT12, which MOUNT_DISK refuses. Without
+                 * a value sz_blk is 1 anyway: diskio.c does not answer
+                 * GET_BLOCK_SIZE. */
+                .align = (cardBytes >= SD_FORMAT_ALIGN_MIN_BYTES) ? 8192u : 1u,
                 .au_size = 0  // Auto-select allocation unit size
             };
+            const bool formatted =
+                (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt,
+                                    formatWorkBuffer, sizeof(formatWorkBuffer))
+                 == SYS_FS_RES_SUCCESS);
+            VolToPart[0].pt = formatted ? 1u : savedPt;
 
-            // Work buffer for format operation (512 bytes required)
-            static uint8_t formatWorkBuffer[512];
-
-            if (SYS_FS_DriveFormat(SD_CARD_MANAGER_DISK_MOUNT_NAME, &opt, formatWorkBuffer, sizeof(formatWorkBuffer)) == SYS_FS_RES_SUCCESS) {
+            if (formatted) {
                 LOG_D("[SD] Format completed successfully\r\n");
                 /* #689: a format destroys every bucket directory, so the
                  * bucketing state must go back to 0 rather than describe
@@ -4002,8 +7465,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.lastOperationSuccess = true;
                 gFormatStatus = 2;  // Success
             } else {
-                SYS_FS_ERROR err = SYS_FS_Error();
-                LOG_E("[SD] Format failed, error=%d\r\n", err);
+                LOG_E("[SD] Format failed, error=%d\r\n", SYS_FS_Error());
                 gSDCardData.lastOperationSuccess = false;
                 gFormatStatus = -1;  // Failed
             }
@@ -4133,12 +7595,61 @@ void sd_card_manager_ProcessState() {
             break;
 
         case SD_CARD_MANAGER_PROCESS_STATE_IDLE:
-
+            /* #924 (round-2 audit HIGH): THE SINGLE TERMINATOR for the
+             * manifest handle. Measured rather than recalled: this file has
+             * TWELVE assignments of PROCESS_STATE_IDLE and ONE call to
+             * sd_CloseSessionManifest(). Three successive fixes to this
+             * lifecycle each enumerated the exits their author could see, and
+             * each list agreed with the previous one and with nothing else --
+             * so a fourth enumeration is the arm with the worse prior.
+             *
+             * This is a CHOKE POINT instead. Every path to IDLE, present or
+             * future, is dispatched through this case on the next tick, so a
+             * new exit added later inherits the close without anyone
+             * remembering to add it. That is the property the enumerations
+             * could not have.
+             *
+             * IT ALWAYS CLEARS, which is why it does not call
+             * sd_CloseSessionManifest(): that function RETAINS the handle on a
+             * failed close so UNMOUNT_DISK can retry it, and retrying from
+             * here would re-attempt every tick forever and log each time.
+             * There is no session left to retain for at IDLE, and holding the
+             * handle is what blocks the NEXT session's manifest -- the defect
+             * the retention itself introduced. So: attempt the close, report
+             * what happened, release unconditionally. Bounded by construction,
+             * because after one pass the guard below is false.
+             *
+             * The two specific releases (the successful unmount, and the #603
+             * forced clear) are deliberately KEPT rather than replaced: they
+             * act at the moment the fact is known, and this arm is the
+             * backstop for every exit that reaches IDLE without passing
+             * either. Stated that way rather than claiming the choke point
+             * made them redundant -- it does not prove the #603 path reaches
+             * IDLE, and this arm does not need it to. */
+            if (gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID) {
+                if (SYS_FS_FileClose(gSDCardData.manifestHandle)
+                        == SYS_FS_RES_FAILURE) {
+                    LOG_E("[SD] #924 manifest unclosed at IDLE (err=%d) - one "
+                          "file slot leaked", (int)SYS_FS_Error());
+                } else {
+                    LOG_I("[SD] #924 manifest closed at session exit: %u "
+                          "file(s) recorded",
+                          (unsigned)gSDCardData.manifestLines);
+                }
+                gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
+            }
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+            /* #1031: a deliberate teardown ends the session; never continue it. */
+            gSDCardData.errorRemountPending = false;
+            gSDCardData.resumingAfterError = false;
+            gSDCardData.partOpenedByRecovery = false;
+            gSDCardData.sessionWriteIssued = false;
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_ERROR:
+            gSDCardData.errorRemountPending =
+                    (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE);
             gSDCardData.lastOperationSuccess = false;
             xSemaphoreGive(gSDCardData.opCompleteSemaphore);
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
@@ -4157,6 +7668,44 @@ void sd_card_manager_SetWriteBuffer(uint8_t* buf, uint32_t size) {
     gSDCardData.writeBufferSize = size;
     gSDCardData.writeBufferLength = 0;
     gSDCardData.sdCardWriteBufferOffset = 0;
+    xSemaphoreGive(gSDCardData.wMutex);
+}
+
+/* #1279 r4: SD side of the coherent-DMA swap; same contract as the USB one
+ * (UsbCdc_DmaSwapAcquire): scheduler suspended, never blocks.
+ *
+ * The SD write DMA reads writeBuffer inside SYS_FS_FileWrite, which is
+ * synchronous in the SD task (disk_write spins to completion), and that
+ * happens in WRITE_TO_FILE / UNMOUNT_DISK. So the region is idle when the
+ * state machine is IDLE/INIT and no WRITE is armed (mode != WRITE; only the
+ * write path touches writeBuffer, and a stale READ/LIST/DELETE mode must not
+ * refuse a restore) -- a write is armed by a handler setting mode WRITE, and
+ * handlers run on tasks, none of which runs suspended. The wMutex try-take proves no task is mid-copy into
+ * writeBuffer (CircularBufferToSDWrite runs under it). */
+bool sd_card_manager_DmaSwapAcquire(void) {
+    if (xSemaphoreTake(gSDCardData.wMutex, 0) != pdTRUE) {
+        return false;
+    }
+    bool idle = (gSDCardData.currentProcessState == SD_CARD_MANAGER_PROCESS_STATE_IDLE ||
+                 gSDCardData.currentProcessState == SD_CARD_MANAGER_PROCESS_STATE_INIT) &&
+                gpSDCardSettings != NULL &&
+                gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE;
+    if (!idle) {
+        xSemaphoreGive(gSDCardData.wMutex);
+        return false;
+    }
+    return true;                       /* wMutex stays held until Commit/Release */
+}
+
+void sd_card_manager_DmaSwapCommitAndRelease(uint8_t* buf, uint32_t size) {
+    gSDCardData.writeBuffer = buf;
+    gSDCardData.writeBufferSize = size;
+    gSDCardData.writeBufferLength = 0;
+    gSDCardData.sdCardWriteBufferOffset = 0;
+    xSemaphoreGive(gSDCardData.wMutex);
+}
+
+void sd_card_manager_DmaSwapRelease(void) {
     xSemaphoreGive(gSDCardData.wMutex);
 }
 
@@ -4337,7 +7886,18 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
      * requested mode and returns, so a refused STR:START must not leave the
      * latch set for whatever arms WRITE next. At boot the latch is false by
      * the #409 scrub in sd_card_manager_Init(). */
+    /* ⛔ #1124 r21 / ITEM 1: resolve the authorisation's subject BEFORE taking
+     * the critical section. snprintf of an ~87-byte path with interrupts
+     * disabled is far longer than this section needs to be held, and nothing
+     * about the derivation needs the lock: it reads only fields the caller
+     * owns and writes only this stack buffer. */
     if (pSettings != NULL) {
+        char armManifest[SD_SESSION_MANIFEST_PATH_MAX];
+        bool armManifestOk = sd_ManifestPathFor(armManifest,
+                                                sizeof(armManifest),
+                                                pSettings->directory,
+                                                pSettings->file);
+
         taskENTER_CRITICAL();
         if (arm == SD_WRITE_ARM_STREAMING) {
             gWriteSessionIsStreamingLog = true;
@@ -4345,6 +7905,46 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
             gWriteSessionIsStreamingLog = false;
         } else if (pSettings->mode == SD_CARD_MANAGER_MODE_NONE) {
             gWriteSessionIsStreamingLog = false;
+        }
+        /* ⛔ #1124 / RULING V=A: CONSUME THE OVERWRITE AUTHORISATION HERE.
+         *
+         * One atomic transition: the session takes the staged flag and the
+         * staged flag is cleared, inside the critical section that already
+         * decides the arm kind. Doing it as two steps would be the #1182
+         * read-modify-write race -- a concurrent SD:FILE between the read and
+         * the clear would be lost, or worse, grant an authorisation the task
+         * had already taken.
+         *
+         * Consumed for a WRITE arm only. The arm kinds are the session
+         * boundary, which is what "one opt-in authorises one session" means;
+         * a READ/LIST/CRC op is not a session and must not eat the flag.
+         *
+         * Cleared REGARDLESS of whether the session then succeeds. The ruling
+         * accepts that trade explicitly: a session refused for an unrelated
+         * reason (disk full, buckets exhausted) needs a fresh ",1" on retry.
+         * The alternative -- an authorisation that survives a failure -- is
+         * the thing that makes a stale one destructive later. */
+        if ((arm == SD_WRITE_ARM_STREAMING) || (arm == SD_WRITE_ARM_PLAIN)) {
+            const bool granted = pSettings->overwriteExisting;
+            gSDCardData.overwriteAuthorizedForSession = granted;
+            pSettings->overwriteExisting = false;
+            /* ⛔ #1124 r21 / ITEM 1: BIND THE GRANT TO ITS SUBJECT IN THE SAME
+             * ATOMIC TRANSITION as the grant itself. Published as two steps,
+             * there is a window in which the flag is true while the recorded
+             * subject is still the PREVIOUS session's -- i.e. an interval
+             * where an authorisation reads as applying to a path nobody
+             * authorised. Same argument as the consume above.
+             *
+             * A grant whose subject could not be formed keeps the flag but
+             * leaves the subject EMPTY, which the compare at the open treats
+             * as a mismatch and refuses. Fail-closed: not naming what you
+             * authorised is not permission. */
+            if (granted && armManifestOk) {
+                memcpy(gSDCardData.overwriteAuthorizedManifest, armManifest,
+                       sizeof(armManifest));
+            } else {
+                gSDCardData.overwriteAuthorizedManifest[0] = '\0';
+            }
         }
         taskEXIT_CRITICAL();
     }
@@ -4621,6 +8221,48 @@ const char* sd_card_manager_WriteRefuseText(void) {
         case SD_REFUSE_BUCKET_NOT_DIR:
             return "a file is occupying a directory-bucket name - rename or "
                    "remove it, or log to a different directory";
+        case SD_REFUSE_NAME_NOT_A_FILE:
+            return "the configured logging name ends in a path separator, so "
+                   "it names a directory and cannot be opened as a file";
+        case SD_REFUSE_TARGET_EXISTS:
+            return "the target file already exists - it is not overwritten "
+                   "unless SYSTem:STORage:SD:FILE asked for it";
+        case SD_REFUSE_TARGET_UNREADABLE:
+            return "the target could not be inspected - likely a card or "
+                   "filesystem fault; refused rather than assumed absent";
+        case SD_REFUSE_MANIFEST_NOT_OURS:
+            return "a previous session's manifest describes this name - it is "
+                   "not removed unless SYSTem:STORage:SD:FILE asked for it";
+        case SD_REFUSE_AUTH_PATH_CHANGED:
+            return "the overwrite permission was given for a different "
+                   "directory or filename - re-send SYSTem:STORage:SD:FILE "
+                   "naming the file you mean";
+        case SD_REFUSE_FOREIGN_RECORD:
+        case SD_REFUSE_MANIFEST_UNPARSABLE:
+            /* Retired by #1367 with the foreign-manifest scan and never set;
+             * kept so the values after them do not renumber. */
+            return "retired refusal reason - not produced by this firmware";
+        case SD_REFUSE_NAME_NOT_ASCII:
+            return "the configured directory or logging name contains "
+                   "non-ASCII bytes - FatFs folds case by code page and can "
+                   "store a pure-ASCII 8.3 alias for such a name, which a "
+                   "later session may ask for by that name";
+        case SD_REFUSE_NAME_ALIAS_RISK:
+            return "the configured directory or logging name contains '~', so "
+                   "it may be an 8.3 alias naming a different file than it "
+                   "spells - use the long name";
+        case SD_REFUSE_NAME_IS_MANIFEST:
+            return "the configured logging name ends in '" SD_MANIFEST_EXT
+                   "', which is the manifest extension - a data file by that "
+                   "name is another session's integrity record";
+        case SD_REFUSE_DEFAULT_NAMES_EXHAUSTED:
+            return "every default logging name (" SD_CARD_MANAGER_DEFAULT_FILE
+                   " and its numbered successors) is taken - name the log with "
+                   "SYSTem:STORage:SD:FILE, or delete old default logs";
+        case SD_REFUSE_FOREIGN_PART:
+            return "overwrite refused: a rotation-part name of the configured "
+                   "logging name is another capture's file (it has its own "
+                   "manifest) - choose another name, or delete that capture";
         case SD_REFUSE_NONE:
         default:
             /* The enum documents NONE as "not refused", so returning a refusal
@@ -4675,6 +8317,14 @@ void sd_card_manager_SetFailNextWrite(bool arm) {
     gFailNextWrite = arm;
 }
 
+void sd_card_manager_SetFailNextSessionWrite(bool arm) {
+    gFailNextSessionWrite = arm;
+}
+
+bool sd_card_manager_FailNextSessionWriteArmed(void) {
+    return gFailNextSessionWrite;
+}
+
 bool sd_card_manager_FailNextWriteArmed(void) {
     /* #981: true only while an arm is outstanding. It self-clears the moment a
      * teardown-drain write consumes it (the only writes that may -- see the
@@ -4688,6 +8338,25 @@ void sd_card_manager_InvalidateCrcResult(void) {
     taskENTER_CRITICAL();
     gSDCardData.crcResultValid = false;
     taskEXIT_CRITICAL();
+}
+
+bool sd_card_manager_GetCardCapacityBytes(uint64_t *capacityBytes) {
+    /* #1359: the media manager's cached geometry pointer for the SD card
+     * (media index 0; SYS_FS_MEDIA_NUMBER is 1). It is NULL while the card is
+     * detached. The driver fills every table entry with numBlocks =
+     * discCapacity (CSD-derived, 512-byte blocks) at card init, and zeroes
+     * discCapacity when init fails, so 0 here means "no usable CSD". The
+     * table is written only at attach, so two plain 32-bit reads suffice. */
+    uint64_t bytes = 0;
+    const SYS_FS_MEDIA_GEOMETRY *geo = SYS_FS_MEDIA_MANAGER_GetMediaGeometry(0);
+    if (geo != NULL && geo->geometryTable != NULL) {
+        bytes = (uint64_t)geo->geometryTable[0].numBlocks *
+                (uint64_t)geo->geometryTable[0].blockSize;
+    }
+    if (capacityBytes != NULL) {
+        *capacityBytes = bytes;
+    }
+    return bytes != 0u;
 }
 
 bool sd_card_manager_GetCrcResult(uint32_t *crc32, uint64_t *length) {
@@ -4763,6 +8432,7 @@ bool sd_card_manager_TryClaim(void) {
     got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked();
     if (got) {
         gSdScpiClaim = true;
+        gUsbReplyAbandoned = false;   /* fw#1361: nothing is running; a new request */
     }
     taskEXIT_CRITICAL();
     return got;
@@ -4863,6 +8533,12 @@ bool sd_card_manager_ReadBufferReady(void) {
     return gSdSharedBufferSize >= SD_READ_ALIGNMENT_SIZE;
 }
 
+/* #1279: a 32-bit aligned scalar, so a plain load is atomic on PIC32MZ; its
+ * only writers are sd_card_manager_SetWriteBuffer (under wMutex) and init. */
+uint32_t sd_card_manager_GetWriteBufferSize(void) {
+    return gSDCardData.writeBufferSize;
+}
+
 /* #703: is an async SD op in flight that touches a STREAMING-POOL buffer the
  * partitioner (PrepareStreamingBuffers -> StreamingBufferPool_Partition) re-sizes
  * and pointer-swaps? TWO distinct-but-real hazards, hence three modes:
@@ -4926,6 +8602,22 @@ void sd_card_manager_UnlockBuffer(void) {
 
 void sd_card_manager_AbortTransfer(void) {
     gTransferAbortRequested = true;
+}
+
+bool sd_card_manager_AbortUsbReply(void) {
+    const sd_card_manager_settings_t* s = gpSDCardSettings;
+    if ((s != NULL) && (s->replyTarget == SD_CARD_REPLY_USB) &&
+        ((s->mode == SD_CARD_MANAGER_MODE_READ) ||
+         (s->mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY))) {
+        gUsbReplyAbandoned = true;
+        gTransferAbortRequested = true;
+        return true;
+    }
+    return false;
+}
+
+bool sd_card_manager_UsbReplyAbandoned(void) {
+    return gUsbReplyAbandoned;
 }
 
 int sd_card_manager_GetFormatStatus(void) {

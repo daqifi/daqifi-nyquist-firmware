@@ -24,13 +24,21 @@
 /* ************************************************************************** */
 /* ************************************************************************** */
 #include "SCPIStorageSD.h"
+#include "SDSuspendReasons.h"  /* #1001: measured reason strings */
 #include "Util/SpiBusHealth.h"
+/* #1124 r11 finding 4: SdManifest_DirShadowsBucketName, used by the SD:DIR
+ * setter. Header-only, same text layer sd_card_manager.c builds its paths
+ * with -- so the rule the manifest relies on is enforced from the one
+ * definition, not restated here. */
+#include "Util/SdManifest.h"
 #include "services/streaming.h"
 #include "SCPIInterface.h"
 #include "../sd_card_services/sd_card_manager.h"
+#include "../sd_card_services/sd_get_frame.h"  /* fw#1265: sd_get_tag_parse */
 #include "../wifi_services/wifi_tcp_server.h"  /* #598 ContextIsTcp */
 #include "../wifi_services/wifi_manager.h"     /* #589 FW-update owner */
 #include "app_freertos.h"                       /* #589 live SPI-owner test */
+#include "state/data/BoardData.h"                /* #756 round 3: WAIT_POWER_UP gate */
 #include "../../state/runtime/BoardRuntimeConfig.h"
 #include "system/fs/sys_fs_media_manager.h"
 #include "system/fs/sys_fs.h"
@@ -53,6 +61,9 @@ bool __attribute__((weak)) DRV_SDSPI_GetCID(uint8_t* cidBuffer, size_t bufLen) {
 #define SCPI_SD_DELETE_TIMEOUT_MS 5000
 #define SCPI_SD_FORMAT_TIMEOUT_MS 30000
 #define SCPI_SD_SPACE_TIMEOUT_MS 10000
+/* #1217: SD:PROTect waits this long for the driver to drop the card for
+ * re-init (one detect poll on a quiet driver, a few ms). */
+#define SCPI_SD_PROTECT_APPLY_MS 2000U
 
 /* #943: the two numbers that bound SYST:STOR:SD:BENCHmark's per-chunk write
  * loop. STALL_TIMEOUT_MS is now measured as ELAPSED TICKS since the last byte
@@ -72,6 +83,17 @@ bool __attribute__((weak)) DRV_SDSPI_GetCID(uint8_t* cidBuffer, size_t bufLen) {
  * than one. */
 #define SCPI_SD_BENCH_STALL_TIMEOUT_MS 10000U
 #define SCPI_SD_BENCH_STALL_POLL_MS    5U
+
+/* #756 item 4 -> A (operator 2026-10-25): the bounded presence-recheck WAIT and
+ * its USB pump cadence are WITHDRAWN, so SD_PRESENCE_RECHECK_BOUND_MS,
+ * SD_PRESENCE_RECHECK_POLL_MS, SD_PRESENCE_PUMP_MS and the derived
+ * SD_PRESENCE_PUMPS_PER_SAMPLE are gone with them rather than left defined and
+ * unused -- a dead constant reads as a live one, and these four carried a long
+ * justification that would have outlived the mechanism it justified.
+ *
+ * The reasoning they held is not lost: it is on the call site in
+ * SCPI_CheckSDCardPresent(), stated as why the wait went, and the Makefile pins
+ * that the function can no longer block. */
 
 /* ************************************************************************** */
 /* ************************************************************************** */
@@ -201,17 +223,18 @@ const char *SD_SuspendReasonText(void)
          * NOT guarded by a test. Three attempts at one were each defeated in
          * review -- a grep for the reason's own words matched the string it
          * replaced, a hash of the function collapsed whitespace inside the
-         * literals, and a copy in the test can drift from this line. The guard
-         * has to measure the REAL string, which is a design rather than a
-         * patch: #1001. Until then this length is held by review. */
-        return "SD quarantined after a bus jam - reseat the card, "
-               "then SYST:STOR:SD:ENAble 1";
+         * literals, and a copy in the test can drift from this line. #1001:
+         * the strings are now macros in SDSuspendReasons.h and a
+         * _Static_assert there measures each with sizeof against
+         * SD_SUSPEND_REASON_MAX (76), the bound the callers' log_budget
+         * annotations assume. */
+        return SD_SUSPEND_REASON_QUARANTINE;
     }
     if (fwUpdate) {
-        return "a WiFi firmware update owns SPI4 - retry when it completes";
+        return SD_SUSPEND_REASON_FW_UPDATE;
     }
     if (wifiStream) {
-        return "WiFi streaming owns SPI4 - SYST:STR:STOP first";
+        return SD_SUSPEND_REASON_WIFI_STREAM;
     }
     if (suspended) {
         /* #985: suspended, with not one of the three owners set in THIS
@@ -226,10 +249,10 @@ const char *SD_SuspendReasonText(void)
          * flatly does not show, and sending the operator to stop a stream
          * that is not running.
          *
-         * Says only what was observed: the task has not resumed. 46
-         * characters, the same as the WiFi-streaming string above and well
+         * Says only what was observed: the task has not resumed. 47
+         * characters, one more than the WiFi-streaming string above and well
          * inside the 84 the note above derives for this file's callers. */
-        return "the SD task has not resumed yet - retry shortly";
+        return SD_SUSPEND_REASON_NOT_RESUMED;
     }
     return NULL;
 }
@@ -366,15 +389,80 @@ static bool SD_RefuseIfSuspended(scpi_t *context, const char *cmd)
  * @brief Check if SD card media is present
  * @param context SCPI context for error reporting
  * @return true if present, false if not (error already pushed to context)
+ *
+ * #756 Part A: a negative read here can be STALE, not just false. The SDSPI
+ * detect FSM polls at a fast 1 s cadence normally, but backs off to as much as
+ * 5 s after DRV_SDSPI_DETECT_BACKOFF_AFTER_POLLS (10) consecutive no-card
+ * polls, so a card inserted during the backoff can read DETACHED for seconds.
+ *
+ * SO THIS KICKS THE DETECT POLL AND DOES NOT WAIT. The kick
+ * (DRV_SDSPI_DetectPollExpireNow) expires the backoff immediately, so the next
+ * query sees the true state; this call answers from what is known NOW.
+ *
+ * ⛔ A BOUNDED RE-CHECK WAIT WAS TRIED HERE OVER THREE ROUNDS AND WITHDRAWN --
+ * operator ruling 2026-10-25 (item 4 -> A), recorded on PR #1094 and on #756.
+ * It is worth saying why, because "just wait a bit for the card" is the obvious
+ * design and it is wrong:
+ *
+ *   - Over USB this function runs ON the USB task, so every tick waited is a
+ *     tick not spent draining the CDC. With SD enabled, no card, and a USB
+ *     stream running, SD:LISt?/SPACe? parked that task: the ring filled, the
+ *     encoder blocked, and the sample pool overflowed. ACQUIRED SAMPLES LOST.
+ *     Pumping USB inside the wait reduced the window 20x and did not change
+ *     the kind of defect -- a smaller permanent loss is still permanent, which
+ *     is what the round-3 HIGH said.
+ *   - The wait re-entered the SCPI layer, so SD:FILE ownership had to be
+ *     revalidated after it: the wait created the invariant it then had to
+ *     defend (round-4 HIGH).
+ *   - It was gated to exclude TCP, and #756's originally reported symptom came
+ *     in over TCP -- and the issue's own first line records that symptom as not
+ *     reproducible on main. The wait never covered the case that motivated it.
+ *
+ * The client retries both SDKs already perform (SD_LIST_MAX_RETRIES,
+ * SdCardOperations.cs:53) are what cover a slow init, not a longer bound here.
+ *
+ * ⚠ The remaining question -- "is this answer FRESH?" -- is deliberately NOT
+ * answered by this call, and is not meant to be. It belongs to the two tickets
+ * this ruling filed: one for a free-space reading during an SD logging run, one
+ * for a status query that reports the AGE of its presence answer. A caller that
+ * needs freshness should use that, not a call that blocks to manufacture it.
+ *
+ * Pinned in tests/host/Makefile: this function must contain no delay, no USB
+ * pump and no loop, checked on COMMENT-STRIPPED source -- so that explaining
+ * the withdrawal here cannot trip the pin that enforces it.
  */
 static bool SCPI_CheckSDCardPresent(scpi_t *context) {
-    if (!SYS_FS_MEDIA_MANAGER_MediaStatusGet(SD_CARD_MANAGER_DISK_DEV_NAME)) {
-        LOG_E("SD - No SD card detected\r\n");
-        context->interface->write(context, SD_CARD_NOT_PRESENT_ERROR_MSG, strlen(SD_CARD_NOT_PRESENT_ERROR_MSG));
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-        return false;
+    if (SYS_FS_MEDIA_MANAGER_MediaStatusGet(SD_CARD_MANAGER_DISK_DEV_NAME)) {
+        return true;
     }
-    return true;
+
+    /* ⛔ #756 item 4 -> A, OPERATOR RULING 2026-10-25 (recorded on this PR and
+     * on #756): the bounded re-check WAIT is WITHDRAWN. The kick stays; nothing
+     * blocks. A negative answer may therefore be the last-known state, and the
+     * NEXT query sees the kicked result.
+     *
+     * Why the wait went, in the order the evidence arrived:
+     *   - r3 HIGH, both legs: the pump REDUCES the stale window; the finding was
+     *     that the loss is PERMANENT, and a smaller permanent window is still
+     *     permanent. Shrinking it was never the fix.
+     *   - r4 HIGH, both legs: the wait re-entered the SCPI layer, so SD:FILE
+     *     ownership had to be revalidated after it -- the wait created the
+     *     invariant it then had to defend.
+     *   - #756's own first line records the originally reported symptom as NOT
+     *     reproducible on main, and it was reported over WiFi/TCP, which the
+     *     wait had already excluded. So the wait was never covering the case it
+     *     was asked to cover.
+     *
+     * This also makes USB and TCP behave identically, which they did not while
+     * the withdrawn gate excluded only TCP. "Is it fresh?" is a question for
+     * the two follow-up tickets this ruling filed, not a property of this call:
+     * one for a free-space reading during a logging run, one for a status query
+     * that reports the AGE of its presence answer. */
+    DRV_SDSPI_DetectPollExpireNow(0);
+    LOG_E("SD - No SD card detected\r\n");
+    context->interface->write(context, SD_CARD_NOT_PRESENT_ERROR_MSG, strlen(SD_CARD_NOT_PRESENT_ERROR_MSG));
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+    return false;
 }
 
 
@@ -383,7 +471,12 @@ static bool SCPI_CheckSDCardPresent(scpi_t *context) {
  * escape the configured directory (GET/DELete/CRC) and stray separators
  * or control characters produce undefined FatFS behavior. Interior '/'
  * stays legal (subdirectory paths like "DAQiFi/sub/file.csv"). */
-static bool SD_ValidatePathParam(const char *p, size_t len)
+/*
+ * @param isFileName  true when `p` must name a FILE, false when it names a
+ *                    DIRECTORY. The two differ in exactly one way and it is
+ *                    not optional -- see the trailing-separator test below.
+ */
+static bool SD_ValidatePathParam(const char *p, size_t len, bool isFileName)
 {
     if (len == 0u) {
         return false;
@@ -391,14 +484,48 @@ static bool SD_ValidatePathParam(const char *p, size_t len)
     if (p[0] == '/' || p[0] == '\\') {
         return false;               /* absolute paths */
     }
+    /* ⛔ #1124 r9: A TRAILING SEPARATOR IS LEGAL ON A DIRECTORY AND ILLEGAL ON
+     * A FILE NAME, so this cannot be a property of "a path param" -- it is a
+     * property of which HALF of a join the value is going to be.
+     *
+     *   SD:DIR  "DAQiFi/"   accepted; a redundant spelling of the same
+     *                       directory, stripped at use by
+     *                       SdManifest_CanonicalDirLen().
+     *   SD:FILE "log.csv/"  REFUSED; "log.csv/" does not name a file, and
+     *                       stripping would invent a name nobody asked for.
+     *
+     * Before this was parameterised, adding the test here unconditionally
+     * would have rejected SD:DIR "DAQiFi/" and regressed the behaviour #1124
+     * had just established. The flag exists so that a NEW call site has to
+     * state which half it is validating instead of inheriting whichever
+     * answer happened to be hard-coded.
+     *
+     * ⚠ This is the SETTER-side half only. It is not sufficient on its own:
+     * an NVM restore populates the settings struct directly and never reaches
+     * this function, which is the route-around that sank the setter-only
+     * option for the directory. The refusal is therefore ALSO applied at use,
+     * in sd_card_manager.c, via SdManifest_NameIsUsable(). */
+    if (isFileName && p[len - 1u] == '/') {
+        return false;
+    }
     /* Reject '.' and '..' only as whole path SEGMENTS (between '/'), not as
      * substrings - Qodo #615: the old substring check false-rejected
      * legitimate names like "data..csv". */
     size_t segStart = 0;
     for (size_t i = 0; i <= len; i++) {
         unsigned char c = (i < len) ? (unsigned char)p[i] : (unsigned char)'/';
-        if (i < len && (c < 0x20u || c == 0x7Fu || c == '\\' || c == ':')) {
-            return false;           /* control chars, backslash, drive prefix */
+        if (i < len && (c < 0x20u || c == 0x7Fu || c == '\\' || c == ':'
+                        || c == '"')) {
+            /* control chars, backslash, drive prefix, double quote.
+             * #1175: '"' can never round-trip over SCPI. The getters answer
+             * through SCPI_ResultText, which doubles an embedded quote
+             * (MY"DATA -> "MY""DATA"), but the setters read their argument
+             * with SCPI_ParamCharacters, which strips only the outer
+             * delimiters and does NOT collapse "" -- so writing back exactly
+             * what the getter returned stored MY""DATA. FAT forbids '"' in
+             * file and directory names (long names included), so no real
+             * entry can carry one and refusing it loses nothing. */
+            return false;
         }
         if (c == '/') {
             size_t segLen = i - segStart;
@@ -408,6 +535,26 @@ static bool SD_ValidatePathParam(const char *p, size_t len)
             if (segLen == 2u && p[segStart] == '.' && p[segStart + 1u] == '.') {
                 return false;       /* ".." traversal segment */
             }
+            /* ⛔ #1124 r18 finding 3: REJECT A SEGMENT THAT FatFs WOULD NORMALISE.
+             * FatFs strips a trailing '.' or ' ' from each path component, so
+             * "exp.csv." names the SAME FILE as "exp.csv" -- it is opened and
+             * TRUNCATED as exp.csv, while every name this firmware derives from the
+             * configured string keeps the dot. The manifest then goes to
+             * "exp.csv..mfst" and exp.csv's real manifest is neither invalidated nor
+             * written: a truncated data file beside a stale record, reachable from a
+             * configured name alone with no race.
+             *
+             * Refused at the SETTER, which is the narrowest place that closes it: one
+             * check instead of teaching every derived name about normalisation. The
+             * check sits inside the SEGMENT loop and the loop synthesises a virtual
+             * '/' at i == len, so this covers the final component AND every interior
+             * one -- a directory "d./" has the same hazard for the dir half.
+             *
+             * A name ending in '.' or ' ' has no legitimate use here and the remedy is
+             * to drop the character, so refusing costs nothing a caller wants. */
+            if (segLen > 0u && (p[i - 1u] == '.' || p[i - 1u] == ' ')) {
+                return false;       /* FatFs would normalise this away */
+            }
             segStart = i + 1u;
         }
     }
@@ -416,11 +563,22 @@ static bool SD_ValidatePathParam(const char *p, size_t len)
 
 /* #747: SYST:STOR:SD:LISt? prints every entry as "<directory>/<name>", but the
  * operand sites below prepend the configured directory themselves — so handing
- * back the exact string the device just printed builds "DAQiFi/DAQiFi/<name>",
- * the open fails, and for SD:GET the host receives a bare __END_OF_FILE__ with
- * SYST:ERR? still reading "No error". That is indistinguishable from an empty
- * file, which is what made #747 read as a device fault rather than a rejected
- * path.
+ * back the exact string the device just printed builds "DAQiFi/DAQiFi/<name>"
+ * and the open fails. Before #914, ANY open failure on this path answered
+ * SD:GET with a bare __END_OF_FILE__ and left SYST:ERR? reading "No error" —
+ * indistinguishable from an empty file, which is what made #747 read as a
+ * device fault rather than a rejected path. Since #914 the TERMINATOR is
+ * unchanged — still a bare __END_OF_FILE__, the marker every shipped client
+ * recognises, so the reply still ends promptly — but the failure is no longer
+ * silent: the SD task latches -256 "File name not found" and the owning
+ * transport announces it at its next command boundary (also readable via
+ * SYST:ERR?; SYST:LOG? names the underlying filesystem error) — loud, but
+ * still a failure. This function is what makes the double-prefixed case above
+ * actually OPEN instead: it strips the redundant "<directory>/" so the
+ * round-trip succeeds outright. An operand this function does NOT recognize
+ * (e.g. SD:LISt? "OTHER" then SD:GET "OTHER/f.csv", where OTHER is not the
+ * configured directory) still hits the #914 loud-failure path, not this one —
+ * restoring that round-trip is #914 Part B, tracked separately.
  *
  * Accept the round-trip form by dropping ONE leading "<directory>/". Traversal
  * stays impossible: the prefix must match the device's own configured
@@ -430,6 +588,192 @@ static bool SD_ValidatePathParam(const char *p, size_t len)
  * Case-sensitive on purpose — this normalizes the exact form the device emits,
  * not arbitrary user spellings. Returns the (possibly advanced) pointer and
  * updates *pLen. */
+/* ⛔⛔ #1124 r21 AUDIT HIGH (:972, blind leg): THE CONFIGURED-DIRECTORY
+ * GENERATION.
+ *
+ * SD:FILE resolves its operand against the configured directory EARLY --
+ * SD_StripConfiguredDir() accepts the "<dir>/<name>" form SD:LISt? prints --
+ * and commits the name plus its overwrite authorisation LATE, in a critical
+ * section near the end. Between those two points the function leaves the
+ * critical section several times (SCPI_ParamCharacters, SD_ValidatePathParam,
+ * the opt-in parse), and USB SCPI at priority 7 preempts WiFi SCPI at 2 with
+ * no cross-transport dispatch mutex. So:
+ *
+ *   SD:FILE "D1/log.csv",1   strips against D1 -> "log.csv"
+ *   (preempted)  SD:DIR D2   commits a new directory
+ *   SD:FILE resumes          commits "log.csv" + the grant, now under D2
+ *
+ * The client authorised D1/log.csv and D2/log.csv became overwritable. Same
+ * class as r20 item 1, which bound the grant to its resolved path on the SD
+ * side; this is the SCPI side of the same hole, and the r19 "SD:DIR withdraws
+ * the authorisation" rule does not close it because the withdrawal happens
+ * BEFORE the late commit re-grants it.
+ *
+ * A counter rather than re-reading the directory and comparing strings: the
+ * question is "did it CHANGE", and two edits that return to the same value
+ * must still invalidate a resolution made between them. Incremented inside
+ * the same critical section as every directory write, so a reader cannot see
+ * a new directory with an old generation. Wrapping is harmless -- the compare
+ * is for equality, and 2^32 directory writes between two statements of one
+ * function is not a reachable state. */
+static volatile uint32_t gSdDirGeneration = 0u;
+
+/* ⛔⛔ #1124 r22 AUDIT HIGH (:2862): does `dir` carry a form where the TEXT
+ * and the PATH can diverge?
+ *
+ * The foreign-record guard compared recorded names textually, and every record
+ * this firmware writes is canonical, so that is sound -- while the configured
+ * directory is itself canonical. (#1367 removed that guard. This refusal is
+ * kept: the grant-subject compare and the recorded-part check still compare
+ * paths textually, and relaxing it would change what the setter accepts.) These forms break it, because FatFs resolves
+ * them and the text does not:
+ *   - "D//sub"   a duplicated separator: an empty path component
+ *   - "D/./sub"  or "D/../sub": '.' and '..' components
+ *   - "D/"       a trailing separator
+ * SdManifest_CanonicalDirLen strips a trailing slash at every construction, so
+ * that one is already handled downstream -- it is refused here anyway, because
+ * the point of this predicate is that the GRANT is only given where the
+ * comparison it relies on is exact, and listing all four keeps that argument
+ * readable rather than depending on which ones happen to be absorbed.
+ *
+ * ⚠ REFUSE THE FORM, DO NOT MODEL THE EQUIVALENCE. Normalising here, or
+ * teaching the comparator FatFs's full equivalence set, is the treadmill that
+ * cost rounds 16-19. Refusing the handful of spellings where text and path
+ * part company is bounded, checkable, and only ever costs an opt-in. */
+static bool SD_DirHasNonCanonicalForm(const char *dir)
+{
+    size_t len;
+
+    if (dir == NULL) {
+        return false;
+    }
+    len = strlen(dir);
+    if (len == 0u) {
+        return false;
+    }
+    /* ⛔⛔ #1124 r24 AUDIT HIGH (:1111): '~' ANYWHERE IN THE DIRECTORY, TOO.
+     *
+     * r22 refused the opt-in for a '~' in the FILENAME, because a FatFs 8.3
+     * alias names the same file as a long name while comparing unequal to it.
+     * I applied that to the name and stopped there -- but the guard compares
+     * whole PATHS, so an alias in a DIRECTORY component diverges in exactly
+     * the same way and by exactly the same mechanism. A restriction derived
+     * from a property of path text has no business being scoped to one
+     * component of the path.
+     *
+     * Checked over the whole string rather than per component: '~' is not
+     * legal in any position for this purpose, so there is nothing a split
+     * would add. */
+    if (strchr(dir, '~') != NULL) {
+        return true;
+    }
+    /* ⛔⛔ #1124 r25 AUDIT HIGH (SdManifest.h:258): NON-ASCII IS A FORM WE
+     * REFUSE, because our case-folding and FatFs's do not agree on it.
+     *
+     * SdManifest_FoldChar folds ASCII only -- 'A'-'Z' -> 'a'-'z' -- and says so
+     * in its own header. FatFs on a FAT volume folds the OEM code page (CP437
+     * here), where e.g. 0x82 and 0x90 are the same character and our folder
+     * leaves them distinct. So two names FatFs considers equal compare unequal
+     * to us, which is the same divergence as an 8.3 alias and the same
+     * consequence: a record naming our file is not matched.
+     *
+     * ⚠ REFUSE THE FORM; DO NOT MODEL CP437. Teaching the comparator a code
+     * page would mean carrying a 128-entry table that has to agree with
+     * whatever FF_CODE_PAGE is set to -- a fifth naming rule, and one that
+     * silently goes wrong if that setting changes. Refusing the grant for a
+     * non-ASCII name costs nothing anyone needs: this is the destructive
+     * opt-in, not ordinary logging, which still accepts these names.
+     *
+     * Bytes are tested unsigned: `char` is signed on this target, so a plain
+     * `c > 0x7E` comparison would be FALSE for every high byte -- the check
+     * would pass everything it exists to catch. */
+    {
+        const unsigned char *u = (const unsigned char *)dir;
+        size_t i;
+        for (i = 0u; u[i] != '\0'; i++) {
+            if ((u[i] < 0x20u) || (u[i] > 0x7Eu)) {
+                return true;
+            }
+        }
+    }
+    if (dir[len - 1u] == '/') {
+        return true;                    /* trailing separator */
+    }
+    if (strstr(dir, "//") != NULL) {
+        return true;                    /* empty component */
+    }
+    /* '.' or '..' as a whole component, at any position. */
+    {
+        const char *p = dir;
+        while (p != NULL) {
+            const char *end = strchr(p, '/');
+            const size_t seg = (end != NULL) ? (size_t)(end - p) : strlen(p);
+            if ((seg == 1u && p[0] == '.')
+                    || (seg == 2u && p[0] == '.' && p[1] == '.')) {
+                return true;
+            }
+            p = (end != NULL) ? (end + 1) : NULL;
+        }
+    }
+    return false;
+}
+
+/* ⛔⛔ #1124 r21 AUDIT HIGH (:2874): does any component of `dir` wear a
+ * ROTATION BUCKET's name?
+ *
+ * (#1367 removed the foreign-record scan this was written for. The narrowing
+ * is kept so the opt-in's accepted set does not change; the text below is the
+ * original reasoning.)
+ *
+ * This exists to NARROW the overwrite opt-in rather than widen the
+ * foreign-record scan, which is the agreed shape. The scan looks for foreign
+ * manifests in the CONFIGURED directory, and that is only the complete set of
+ * relevant places while two things hold: the configured directory is not
+ * itself a bucket (if SD:DIR were `D/P001`, the manifest owning the records in
+ * it lives in the PARENT, `D`, which is not scanned), and the configured name
+ * carries no subdirectory (`sub/exp.csv` puts our manifest in `D/sub`, also
+ * not scanned). Refusing the OPT-IN in both cases restores the invariant
+ * without a recursive walk -- and only the opt-in is refused, so ordinary
+ * refuse-by-default logging in such a layout keeps working exactly as before.
+ *
+ * Derived from SD_CARD_MANAGER_BUCKET_PREFIX and case-folded, and it accepts
+ * the prefix plus ONE OR MORE digits rather than exactly the three that
+ * "%03u" emits today: over-matching only refuses a few more opt-ins, which is
+ * the safe direction for a destructive grant, and it keeps holding if the
+ * bucket ceiling ever passes 999. */
+static bool SD_DirHasBucketComponent(const char *dir)
+{
+    const char bucketChar = SD_CARD_MANAGER_BUCKET_PREFIX[0];
+    const char *p = dir;
+
+    if (dir == NULL) {
+        return false;
+    }
+    while (*p != '\0') {
+        const char *end = strchr(p, '/');
+        const size_t len = (end != NULL) ? (size_t)(end - p) : strlen(p);
+        if (len >= 2u
+                && SdManifest_FoldChar(p[0]) == SdManifest_FoldChar(bucketChar)) {
+            bool allDigits = true;
+            size_t i;
+            for (i = 1u; i < len; i++) {
+                if ((p[i] < '0') || (p[i] > '9')) {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits) {
+                return true;
+            }
+        }
+        if (end == NULL) {
+            break;
+        }
+        p = end + 1;
+    }
+    return false;
+}
+
 static const char* SD_StripConfiguredDir(const char *p, size_t *pLen,
                                          const char *directory)
 {
@@ -478,12 +822,38 @@ scpi_result_t SCPI_StorageSDEnableSet(scpi_t * context){
     if (param1 != 0) {
         // Enable SD card
         LOG_D("SD:ENAble - Enabling SD card manager\r\n");
-        pSDCardRuntimeConfig->enable = true;
         // #589: manual re-enable clears a bus-jam quarantine (user has
-        // presumably reseated or replaced the card).
+        // presumably reseated or replaced the card). First: the SD task does
+        // not run the driver while quarantined, and the #1217 wait below needs
+        // it to.
         if (SpiBusHealth_IsSdQuarantined()) {
             SpiBusHealth_SetSdQuarantine(false);
             Streaming_QuesExternalClear(STREAMING_QUES_SPI_BUS_FAULT);
+        }
+        /* #1217: never mount while an SD:PROTect change is pending, or the
+         * driver's re-init lands under the mounted volume at its next quiet
+         * poll. Checked and set under the same exclusion SD:PROTect uses. */
+        for (uint32_t waited = 0U; ; waited += 10U) {
+            bool enabled = false;
+            taskENTER_CRITICAL();
+            if (!DRV_SDSPI_CrcModePending(0)) {
+                pSDCardRuntimeConfig->enable = true;
+                enabled = true;
+            }
+            taskEXIT_CRITICAL();
+            if (enabled) {
+                break;
+            }
+            if (waited >= SCPI_SD_PROTECT_APPLY_MS) {
+                LOG_E("SD:ENAble - SD:PROTect change not yet applied; power up, stop WiFi stream, retry");
+                SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                result = SCPI_RES_ERR;
+                goto __exit_point;
+            }
+            if (waited == 0U) {
+                DRV_SDSPI_DetectPollExpireNow(0);
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
     } else {
         // Disable SD card - check if busy first to prevent data loss
@@ -509,6 +879,84 @@ scpi_result_t SCPI_StorageSDEnableSet(scpi_t * context){
 __exit_point:
     return result;
 }
+/* #1217: SYSTem:STORage:SD:PROTect <0|1>
+ *
+ * 0 (default): CRC off and CMD25 multi-block writes, as before #1217. Fast,
+ * but a stray block is programmed over its target sector.
+ * 1: the card runs with CRC checking on and every block is written as its own
+ * CMD24. A block the card captured from bus traffic fails its CRC and is
+ * refused; an abandoned write is resynced. Costs about two thirds of the SD
+ * write throughput (CMD25 cannot be used: a CRC reject inside it left the
+ * bench card unresponsive until power-cycled), and its per-sector bus lock
+ * starves a WiFi control session during SD logging (#1234), which is why it
+ * is not the default.
+ *
+ * Only while SD is disabled and idle: the driver applies it by
+ * re-initializing the card, which a mounted volume would lose. Runtime only,
+ * like the other SD settings. */
+scpi_result_t SCPI_StorageSDProtectSet(scpi_t * context){
+    int32_t param1;
+    sd_card_manager_settings_t* pSDCardRuntimeConfig = BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+
+    if (!SCPI_ParamInt32(context, &param1, TRUE)) {
+        return SCPI_RES_ERR;
+    }
+    if ((param1 != 0) && (param1 != 1)) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    /* Never let the card be mounted with a re-init still queued behind it.
+     * There are two mount paths, and two transports (USB, TCP) can race them:
+     *  - SD:ENAble 1 sets `enable` only inside a critical section and only with
+     *    no request pending; the enable check and the request below share that
+     *    exclusion, so whichever lands first, the other refuses or waits.
+     *  - SD:SPACe? mounts with SD disabled. It holds the manager claim while it
+     *    checks for a pending request and arms; this holds the claim while it
+     *    makes one, so the two cannot interleave. */
+    bool conflict = !sd_card_manager_IsIdle() || !sd_card_manager_TryClaim();
+    if (!conflict) {
+        taskENTER_CRITICAL();
+        if (pSDCardRuntimeConfig->enable) {
+            conflict = true;
+        } else if (pSDCardRuntimeConfig->crcProtect != (param1 == 1)) {
+            pSDCardRuntimeConfig->crcProtect = (param1 == 1);
+            DRV_SDSPI_SetCrcMode(0, pSDCardRuntimeConfig->crcProtect);
+        }
+        taskEXIT_CRITICAL();
+        sd_card_manager_ReleaseClaim();
+    }
+    if (conflict) {
+        LOG_E("SD:PROTect - disable SD first (SD:ENAble 0) and let it go idle");
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+        return SCPI_RES_ERR;
+    }
+    /* Return only once the driver has dropped the card for re-init: from then
+     * on any mount goes through a media init that applies the new mode. The
+     * driver does that at its first detect poll with no I/O in progress; the
+     * kick makes that the next pass. Checked even when the value did not
+     * change: an earlier request may still be pending. */
+    DRV_SDSPI_DetectPollExpireNow(0);
+    for (uint32_t waited = 0U;
+         DRV_SDSPI_CrcModePending(0) && (waited < SCPI_SD_PROTECT_APPLY_MS);
+         waited += 10U) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (DRV_SDSPI_CrcModePending(0)) {
+        /* The SD task is not running the driver: standby, or SPI handed to
+         * WiFi streaming. The setting stands and applies when it next runs. */
+        LOG_E("SD:PROTect - set, not yet applied; power up, stop WiFi stream, retry");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    return SCPI_RES_OK;
+}
+
+scpi_result_t SCPI_StorageSDProtectGet(scpi_t * context){
+    sd_card_manager_settings_t* pSDCardRuntimeConfig = BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+    SCPI_ResultInt32(context, pSDCardRuntimeConfig->crcProtect ? 1 : 0);
+    return SCPI_RES_OK;
+}
+
 scpi_result_t SCPI_StorageSDEnableGet(scpi_t * context){
     sd_card_manager_settings_t* pSDCardRuntimeConfig = BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
     SCPI_ResultInt32(context, pSDCardRuntimeConfig->enable ? 1 : 0);
@@ -531,7 +979,9 @@ scpi_result_t SCPI_StorageSDEnableGet(scpi_t * context){
  * pre-existing ERROR -> UNMOUNT_DISK -> INIT -> OPEN_FILE(WRITE_PLUS) path
  * then re-opens the SAME base filename with fileCounter reset to 0, which
  * TRUNCATES it -- destroying already-recorded data, not merely ending the
- * session. Letting an SCPI-armable, network-reachable command trigger that on
+ * session. (#1031 since made that remount continue the session in its next
+ * file part instead; the gate is unchanged, and `FAILNext 2` arms the
+ * live-session sites separately -- see gFailNextSessionWrite.) Letting an SCPI-armable, network-reachable command trigger that on
  * a shipped device is the thing the gate exists to prevent. The full argument,
  * the per-call-site table and the coverage this gate gives up (the rotation
  * drains' #825/#838 twins, which stay source-review-only) are in
@@ -613,20 +1063,30 @@ scpi_result_t SCPI_StorageSDFailNextSet(scpi_t * context) {
     /* Range-checked rather than the usual "non-zero means true", because a
      * typo in a test script that silently armed a write failure is a worse
      * outcome here than an error the script can see. */
-    if (param1 < 0 || param1 > 1) {
+    if (param1 < 0 || param1 > 2) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    sd_card_manager_SetFailNextWrite(param1 != 0);
+    /* #1031: 2 arms the live-session one-shot instead. Each value leaves
+     * exactly one arm outstanding; 0 disarms both. */
+    sd_card_manager_SetFailNextWrite(param1 == 1);
+    sd_card_manager_SetFailNextSessionWrite(param1 == 2);
     /* Log BOTH edges. Logging only the arm would leave an arm-then-disarm
      * sequence reading, in SYST:LOG?, as a device that is still armed -- which
      * is the scarier half of the truth and the half a support engineer would
      * act on. LOG_E (not LOG_E_ONCE/LOG_E_SESSION) on purpose: this appearing
      * in a field log at all is the signal, and must never be deduplicated. */
-    if (param1 != 0) {
-        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext ARMED - one SD write "
-              "issued during the next teardown drain will be forced to fail. "
-              "Bench use only.");
+    if (param1 == 2) {
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 2 ARMED - the next "
+              "session write will be forced to fail. Bench use only.");
+    } else if (param1 != 0) {
+        /* 121 bytes, 4 under Logger's 125-byte ceiling. Was 135 and therefore
+         * truncated with no error and no marker, losing "use only." -- the
+         * bench-only caveat, i.e. the remedy. Kept short per #1025/#1039:
+         * the full SCPI spelling stays (it is the grep token) and so does
+         * "NOT a card fault"'s counterpart "Bench use only". */
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext ARMED - one write in the "
+              "next teardown drain will be forced to fail. Bench use only.");
     } else {
         LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext DISARMED - no write "
               "failure is pending.");
@@ -638,7 +1098,9 @@ scpi_result_t SCPI_StorageSDFailNextSet(scpi_t * context) {
  * consumed it (or it was never armed) -- so a test can confirm the injection
  * fired instead of inferring it from downstream counters. */
 scpi_result_t SCPI_StorageSDFailNextGet(scpi_t * context) {
-    SCPI_ResultInt32(context, sd_card_manager_FailNextWriteArmed() ? 1 : 0);
+    /* #1031: reports WHICH arm is outstanding, 2 = live-session write. */
+    SCPI_ResultInt32(context, sd_card_manager_FailNextSessionWriteArmed() ? 2 :
+                              sd_card_manager_FailNextWriteArmed() ? 1 : 0);
     return SCPI_RES_OK;
 }
 
@@ -696,11 +1158,16 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
     scpi_result_t result = SCPI_RES_ERR;
     sd_card_manager_settings_t* pSDCardRuntimeConfig = BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
 
-    if (!pSDCardRuntimeConfig->enable) {
-        context->interface->write(context, SD_CARD_NOT_ENABLED_ERROR_MSG, strlen(SD_CARD_NOT_ENABLED_ERROR_MSG));
-        result = SCPI_RES_ERR;
-        goto __exit_point;
-    }
+    /* #1253: NOT gated on SD being enabled or a card being detected. This only
+     * stages the name the next log opens. A refusal here used to leave the
+     * PREVIOUS session's name staged, so the next start reopened that file
+     * with WRITE_PLUS and truncated it: the old recording was destroyed and
+     * the requested file never created. (libscpi did queue -200 for the
+     * refusal, parser.c, but a client that does not poll SYST:ERR? after
+     * SD:FILE never sees it, and nothing stopped the stale name being used.)
+     * Whether a card is really there is decided where it matters, at start:
+     * SCPI_StartStreaming refuses with -200 when the file cannot be opened,
+     * and that refusal leaves the previous file untouched. */
 
     // Check if SD card is busy with another operation
     /* NOT gated on the #589 suspension: this command only STAGES the logging
@@ -736,26 +1203,236 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         goto __exit_point;
     }
 
-    // Check if SD card is present
-    if (!SCPI_CheckSDCardPresent(context)) {
-        result = SCPI_RES_ERR;
-        goto __exit_point;
-    }
-
     SCPI_ParamCharacters(context, &pBuff, &fileLen, false);
+    /* #1124 r21 (:972): snapshot the directory generation IMMEDIATELY before
+     * the resolution that depends on it, and re-check it at the commit. */
+    const uint32_t dirGenAtStrip = gSdDirGeneration;
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. Before the
      * length check, so a max-length name is not rejected for the prefix. */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+
+    /* ⛔ #1124 L=C: the OPTIONAL OVERWRITE OPT-IN, read from every invocation
+     * and DEFAULTING TO 0 WHEN OMITTED.
+     *
+     * Defaulting to 0 is what makes this fail safe. An existing one-argument
+     * client keeps working and gets refuse-by-default, which is the ruling's
+     * intent; and a bare `SD:FILE` (no arguments at all) WITHDRAWS a previous
+     * authorisation rather than silently carrying it forward onto whatever the
+     * target happens to be by then.
+     *
+     * It rides this setter rather than being a standing mode because the
+     * authorisation is bound to the NAME it authorises: a global "overwrite
+     * anything" switch would still be in force when a later SD:FILE named a
+     * different file, and a user who authorised destroying scratch.csv never
+     * authorised destroying experiment.csv.
+     *
+     * Parsed here but APPLIED only after every validation below has passed, so
+     * a rejected command changes nothing. */
+    int overwriteParam = 0;
+    if (!SCPI_ParamInt32(context, &overwriteParam, FALSE)) {
+        overwriteParam = 0;
+    }
+    if (overwriteParam != 0 && overwriteParam != 1) {
+        LOG_E("SD:FILE - overwrite flag must be 0 or 1, got %d", overwriteParam);
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+    const bool overwriteAsked = (overwriteParam == 1);
+
+    /* ⛔⛔ #1124 r21 AUDIT HIGH (:2874 / :2905): THE OPT-IN'S SCOPE.
+     *
+     * (#1367 removed the foreign-record scan. These narrowings are kept so the
+     * opt-in accepts exactly what it did; the reasoning below is #1124's.)
+     *
+     * The foreign-record scan read the CONFIGURED directory, and that is the
+     * complete set of places a relevant manifest can live only while the two
+     * conditions below hold. Rather than make the scan recursive -- more I/O,
+     * and a second naming rule to get wrong -- the destructive opt-in is
+     * refused in exactly the layouts that break the argument. Ordinary
+     * refuse-by-default logging in those layouts is untouched.
+     *
+     * Checked BEFORE anything is committed, so a refused command changes
+     * nothing, and checked for the opt-in ONLY. */
+    if (overwriteAsked) {
+        /* ⛔⛔ #1124 r22 AUDIT HIGH (:1129): THE GRANT BINDS TO THE RESOLVED
+         * TARGET, SO THE WHITELIST MUST VALIDATE THAT -- NOT THE OPERAND.
+         *
+         * r21 ran these checks only when an operand was present, and the
+         * no-operand branch below still applied the grant. So `SD:FILE "",1`
+         * handed the opt-in to whatever name was ALREADY staged -- including a
+         * `sub/exp.csv` that the '/' rule had just refused on its own command.
+         * The restriction was enforced on the act of NAMING and the grant
+         * escaped through the act of NOT naming.
+         *
+         * The rule is now the simple one: ",1" REQUIRES A NON-EMPTY OPERAND
+         * THAT PASSES THE WHITELIST ITSELF. A grant that names nothing cannot
+         * be checked against anything, and an unexaminable grant is not
+         * permission -- the same principle as an empty authorised subject
+         * being a refusal on the SD side. */
+        if (fileLen == 0) {
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] scope grant needs a name");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: overwrite requires the "
+                                "filename in the same command - send "
+                                "SYST:STOR:SD:FILE \"<name>\",1");
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        /* ⛔ #1124 r22 AUDIT HIGH (:2862): '~' is refused because a FatFs 8.3
+         * ALIAS ("LONGFI~1.CSV") names the same file as a long name while
+         * comparing unequal to it, which is exactly the divergence the textual
+         * record comparison cannot see.
+         *
+         * ⚠ HONESTLY: this check did not exist. It was described as part of the
+         * agreed whitelist and was never written -- the second time in this row
+         * that a rule lived only in prose (the '/' rule was the first, found by
+         * r21's audit). The audit asking "find out why it isn't firing" has the
+         * answer "because it was never there", and that is worth saying plainly
+         * rather than presenting this as a repair. */
+        /* ⛔ r30: THE ASCII REFUSAL USED TO BE HERE TOO, and being here was the
+         * same defect as the '~' one. r25 added it to the opt-in only, on the
+         * reasoning that our folder is ASCII and FatFs folds CP437, so the
+         * GRANT must not be given for a name we cannot compare. True, and
+         * insufficient: the hazard is CREATED on the ungranted route, because
+         * the alias FatFs stores for an accented name can be pure ASCII
+         * (ExCvt[0x02] is 'E' in the TBL_CT437 we ship), and a later session
+         * may legitimately ask for that ASCII name. It is now unconditional,
+         * below, beside the '~' and '.mfst' arms. Do not re-add it here. */
+        /* ⛔ r28: THE '~' REFUSAL USED TO BE HERE, AND BEING HERE WAS THE
+         * DEFECT. It is now unconditional, below, with the length and
+         * SD_ValidatePathParam checks -- see the block headed "ALIAS RISK AND
+         * MANIFEST-NAME COLLISION ARE NOT OPT-IN QUESTIONS". Scoping it to the
+         * grant protected only the destructive route, while ordinary
+         * refuse-by-default logging both accepted an alias-spelled target and
+         * WROTE records spelled that way. Do not re-add it here: a second copy
+         * would make the general rule look conditional again. */
+        if (SD_DirHasNonCanonicalForm(pSDCardRuntimeConfig->directory)) {
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] scope dir form not canonical");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: overwrite not allowed while "
+                                "SYST:STOR:SD:DIR contains '~', '//', a '.' or "
+                                "'..' component, a trailing '/', or any "
+                                "non-ASCII byte");
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        if (memchr(pBuff, '/', fileLen) != NULL) {
+            /* The manifest for `sub/exp.csv` lives in <dir>/sub, which the
+             * #1124 scan did not read (kept after #1367 removed the scan). */
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] scope name has a separator");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: overwrite not allowed for a "
+                                "name containing '/' - set SYST:STOR:SD:DIR to "
+                                "that directory and name the file alone");
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        if (SD_DirHasBucketComponent(pSDCardRuntimeConfig->directory)) {
+            /* Logging INTO a rotation bucket: the manifest owning records in
+             * it sits in the parent, which the #1124 scan did not read (kept
+             * after #1367 removed the scan). */
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] scope dir is a bucket");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: overwrite not allowed while "
+                                "the configured directory is a rotation bucket "
+                                "(P###) - log to its parent instead");
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+    }
 
     if (fileLen > 0) {
         if (fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {
             LOG_E("SD:FILE - Filename too long: %zu bytes, max: %zu\r\n",
                   fileLen, (size_t)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
+            /* #1253: the specific code, as the path validation below uses,
+             * rather than libscpi's generic -200 fallback. */
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
             result = SCPI_RES_ERR;
             goto __exit_point;
         }
-        if (!SD_ValidatePathParam(pBuff, fileLen)) {   /* #612 */
+        if (!SD_ValidatePathParam(pBuff, fileLen, true)) {   /* #612 */
             SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        /* ⛔⛔⛔ #1124 r28 AUDIT HIGH x2: ALIAS RISK AND MANIFEST-NAME COLLISION
+         * ARE NOT OPT-IN QUESTIONS.
+         *
+         * Both refusals were previously scoped to the overwrite grant (the '~'
+         * one literally, since r22) or absent (the extension one). The grant
+         * is the wrong scope for either, because neither hazard needs a grant
+         * to be reached:
+         *
+         *   '~'  (:1119 / SdManifest.h:501) -- an 8.3 alias names the same file
+         *        as a long name while comparing textually unequal to it, and
+         *        all record matching here is textual. Without the opt-in a
+         *        session still ROTATES, and a rotated part recreates a name
+         *        whose record goes unmatched. Worse, a session
+         *        configured by alias WRITES records spelled by alias, which no
+         *        later long-named session can match -- so the hazard outlives
+         *        the session that created it. See SdManifest_PathHasAliasRisk,
+         *        which also records the false claim this corrects.
+         *
+         *   .mfst (:3894) -- the manifest name is "<file>" + SD_MANIFEST_EXT,
+         *        so a DATA file named "exp.csv.mfst" is the manifest name of a
+         *        session configured as "exp.csv". Recording the former leaves
+         *        "exp.csv.mfst.mfst" describing it; a later "exp.csv" session
+         *        then recreates "exp.csv.mfst" as its own manifest while that
+         *        record survives, asserting the dead capture's size and CRC
+         *        over a file it never saw. Refusing the name is the only fix
+         *        that does not require the scan to decide which of two
+         *        plausible owners a ".mfst.mfst" belongs to.
+         *
+         * ⭐ The extension refusal also makes an invariant true rather than
+         * assumed: a manifest is identified by name AND by first-line content
+         * (the #1368 inspector; #1124's foreign scan did the same before #1367
+         * removed it), and those two can only agree if no data file bears the
+         * manifest extension. Now none can.
+         *
+         * Refused for the NAME here and for the DIRECTORY in
+         * SCPI_StorageSDDirectorySet; both are re-checked AT USE in
+         * sd_card_manager.c, because an NVM restore reaches neither setter. */
+        /* ⚠ THE LENGTH-TAKING ENTRY POINTS, NOT THE strlen ONES.
+         * SCPI_ParamCharacters returns a pointer INTO the command buffer with
+         * a length and NO terminator -- which is why SD_ValidatePathParam
+         * above takes a length, and why the '~' check this replaces was
+         * written with memchr. strlen here would read past the operand. */
+        if (SdManifest_PathHasNonAsciiLen(pBuff, fileLen)) {
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] nonascii in the name");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: a name containing "
+                                "non-ASCII bytes is refused - FatFs folds case "
+                                "by code page and can store a pure-ASCII 8.3 "
+                                "alias for it, which a later session may ask "
+                                "for by that name");
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        if (SdManifest_PathHasAliasRiskLen(pBuff, fileLen)) {
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] alias risk: the name has a tilde");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: a name containing '~' is "
+                                "refused - it may be an 8.3 alias of a "
+                                "different file; use the long name");
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        if (SdManifest_NameReservedForManifestsLen(pBuff, fileLen)) {
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] mfstname refused in SD:FILE");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: a name ending in '"
+                                SD_MANIFEST_EXT "' is refused - that is the "
+                                "manifest extension, and such a file is "
+                                "another session's integrity record");
             result = SCPI_RES_ERR;
             goto __exit_point;
         }
@@ -768,8 +1445,8 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
          * field; the reader side is SCPI_StorageSDBenchmark's restore. */
         /* Re-validate the benchmark guard HERE, under the same critical
          * section as the write. The check near the top of this function is
-         * only a fast path: SCPI_CheckSDCardPresent, SCPI_ParamCharacters and
-         * SD_ValidatePathParam all run between it and this point, and none of
+         * only a fast path: SCPI_ParamCharacters and SD_ValidatePathParam
+         * both run between it and this point, and neither of
          * them is in a critical section. So WiFi SCPI (pri 2) can pass the
          * early check while no benchmark exists, be preempted by USB SCPI
          * (pri 7) starting one, and then resume PAST the now-stale check and
@@ -786,13 +1463,39 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
          * Checking and writing under one critical section makes it atomic,
          * mirroring the benchmark's own claim (#736 audit round 7). */
         bool benchOwnsTarget;
+        bool dirMoved;
         taskENTER_CRITICAL();
         benchOwnsTarget = gSDBenchmarkResults.testInProgress;
-        if (!benchOwnsTarget) {
+        /* #1124 r21 (:972): the operand was resolved against a directory that
+         * must still be the current one, re-checked HERE, under the same
+         * critical section that commits the name and the grant. Outside it the
+         * check would be another stale fast path, which is the defect. */
+        dirMoved = (gSdDirGeneration != dirGenAtStrip);
+        if (!benchOwnsTarget && !dirMoved) {
             memcpy(pSDCardRuntimeConfig->file, pBuff, fileLen);
             pSDCardRuntimeConfig->file[fileLen] = '\0';
+            /* #1366: a committed name is a chosen name -- including an
+             * explicit "default.bin" -- so the session no longer walks to a
+             * free default name and the #1124 refuse-by-default rule applies.
+             * Same critical section as the name, so the SD task never sees
+             * the new name with the old flag. */
+            pSDCardRuntimeConfig->fileIsDefault = false;
+            /* #1124: written under the SAME critical section as the name, so
+             * no reader can ever observe this name with the other name's
+             * authorisation. They are one decision and must be one write. */
+            pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
         }
         taskEXIT_CRITICAL();
+        if (dirMoved) {
+            /* log_budget: max=40 */
+            LOG_E("[SD1124] scope dir moved during validation");
+            SCPI_ExecutionError(context,
+                                "SYST:STOR:SD:FILE: rejected, SYST:STOR:SD:DIR "
+                                "changed while this name was being validated - "
+                                "re-send it");
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         if (benchOwnsTarget) {
             SCPI_ExecutionError(context,
                                 "SYST:STOR:SD:FILE: rejected, benchmark claimed "
@@ -803,6 +1506,12 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         LOG_D("SD:FILE - Set filename to '%s' (%zu bytes) dir='%s'\r\n",
               pSDCardRuntimeConfig->file, fileLen, pSDCardRuntimeConfig->directory);
     } else {
+        /* #1124: no name given, so the authorisation still updates -- a bare
+         * SD:FILE withdraws it (overwriteAsked is false unless this call
+         * passed 1). Same critical section discipline as above. */
+        taskENTER_CRITICAL();
+        pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
+        taskEXIT_CRITICAL();
         LOG_D("SD:FILE - No filename provided, using existing: '%s'\r\n", pSDCardRuntimeConfig->file);
     }
 
@@ -811,6 +1520,90 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
     result = SCPI_RES_OK;
 __exit_point:
     return result;
+}
+
+/**
+ * @brief Query the staged SD logging filename (#1176)
+ *
+ * Command: SYST:STOR:SD:FILE?
+ * Reply:   "<name>",<overwrite>      e.g.  "log.csv",0
+ *
+ * Field 2 (#1124 L=C) is the staged overwrite authorisation that SD:FILE's
+ * optional second parameter sets: 1 = the next session may replace an
+ * existing target of this name, 0 = it refuses one. It is consumed when a
+ * session starts, so it reads 0 again afterwards. The name stays FIRST, so a
+ * client that reads only the first field is unaffected; one that matches the
+ * whole reply line sees the extra field. Sending the whole reply back,
+ * SD:FILE "<name>",<overwrite>, restores both the name and the flag.
+ *
+ * SD:FILE is a setter that only STAGES the name the next log opens, and
+ * SD:ENAble preserves it, so a host that changed it had no way to read the
+ * original back and restore it.
+ *
+ * Contract: the reply is the stored name verbatim, UNLESS the setter's
+ * configured-directory strip (SD_StripConfiguredDir) would alter it -- i.e. the
+ * stored name itself begins with "<directory>/" (reachable via
+ * SD:FILE "<dir>/<dir>/x", which stores "<dir>/x"). Then the reply is
+ * "<directory>/<name>" (directory's trailing slashes trimmed), so the setter's
+ * single strip removes exactly what was added. Either way, sending the reply
+ * back to SD:FILE re-stores exactly the current name, while SD:DIRectory is
+ * unchanged. The setter strips BEFORE its length check, so the longer reply is
+ * accepted. Quote characters cannot be stored in the field (#1175), so a name
+ * made only of 7-bit printable characters round-trips through the quoted text
+ * reply. A name containing a byte >= 0x80 is still reported verbatim, but the
+ * quoted form cannot carry it back: libscpi's quoted-string parser
+ * (skipQuoteProgramData, lexer.c) accepts only 7-bit ASCII, while the setter
+ * accepts such bytes when they arrive as an IEEE 488.2 arbitrary block
+ * (SCPI_ParamCharacters returns the block payload; SD_ValidatePathParam only
+ * rejects control characters, backslash, ':' and '"'). Restore such a name with
+ * the block form, #<n><len><bytes>, not the quoted string.
+ *
+ * While a benchmark owns the target this reports its temporary name, which is
+ * what the device is configured to write; the setter refuses until it ends.
+ */
+scpi_result_t SCPI_StorageSDLoggingGet(scpi_t * context) {
+    const sd_card_manager_settings_t* pSDCardRuntimeConfig =
+            BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+    char snapshot[sizeof(pSDCardRuntimeConfig->file)];
+    char dirSnap[sizeof(pSDCardRuntimeConfig->directory)];
+    bool overwrite;
+
+    /* Same snapshot-under-critical-section as SCPI_StorageSDDirectoryGet: the
+     * setter publishes the name from the other transport's SCPI task. The
+     * directory is snapshotted in the SAME section so the pair is consistent.
+     * #1124: so is the overwrite authorisation -- the setter writes name and
+     * flag together, and a reader that split them could report this name with
+     * the previous name's authorisation. */
+    taskENTER_CRITICAL();
+    memcpy(snapshot, pSDCardRuntimeConfig->file, sizeof(snapshot));
+    memcpy(dirSnap, pSDCardRuntimeConfig->directory, sizeof(dirSnap));
+    overwrite = pSDCardRuntimeConfig->overwriteExisting;
+    taskEXIT_CRITICAL();
+    snapshot[sizeof(snapshot) - 1u] = '\0';
+    dirSnap[sizeof(dirSnap) - 1u] = '\0';
+
+    /* Ask the setter's own strip whether it would alter this name; if so,
+     * prefix "<dir>/" so the strip undoes exactly that. Using the strip itself
+     * (not a copy of its predicate) keeps getter and setter from drifting. */
+    size_t len = strlen(snapshot);
+    const char *stripped = SD_StripConfiguredDir(snapshot, &len, dirSnap);
+    if (stripped != snapshot) {
+        size_t dirLen = strlen(dirSnap);
+        while (dirLen > 0u && dirSnap[dirLen - 1u] == '/') {
+            dirLen--;
+        }
+        char reply[sizeof(dirSnap) + 1u + sizeof(snapshot)];
+        memcpy(reply, dirSnap, dirLen);
+        reply[dirLen] = '/';
+        memcpy(&reply[dirLen + 1u], snapshot, strlen(snapshot) + 1u);
+        SCPI_ResultText(context, reply);
+        SCPI_ResultInt32(context, overwrite ? 1 : 0);
+        return SCPI_RES_OK;
+    }
+
+    SCPI_ResultText(context, snapshot);
+    SCPI_ResultInt32(context, overwrite ? 1 : 0);
+    return SCPI_RES_OK;
 }
 
 /* #306: start an async CRC32 computation over a stored file. Result via
@@ -838,8 +1631,28 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
     }
+    // #888: no second SCPI_ErrorPush here -- the -224 that used to sit on this
+    // branch queued a SECOND code on top of the one libscpi had already
+    // pushed, so a client that DRAINS SYST:ERR? saw two errors for one command
+    // and the last one it read was the wrong one. Same remedy and the same
+    // safety argument as #885's in SCPIADC.c (ADCChanRangeSetClaimed): removing
+    // a push is only safe if the callee always queues, and with mandatory=TRUE
+    // SCPI_ParamCharacters does -- its ONLY FALSE exits are the !value/!len
+    // -310 (unreachable, we pass two real addresses) and SCPI_Parameter
+    // returning FALSE, which queues on every one of ITS reachable exits:
+    // absent -109 (parser.c:713), bad separator -103 (:723), unusable token
+    // type -150 (:746). Note the shape differs from the integer parsers: once
+    // SCPI_Parameter succeeds, SCPI_ParamCharacters cannot fail (parser.c:
+    // 1182-1196 has no failing arm), so an unquoted token like BANANA parses
+    // as a filename rather than reaching this branch at all.
+    //
+    // Evidence status: source-level only. This branch could NOT be exercised
+    // on the #888 bench run -- with no card inserted the sd_card_manager_IsBusy
+    // guard above returns -200 first (`SD:CRC - SD card busy, state=DEINIT`,
+    // COM7 2026-09-18), so the parse is never reached. The four sibling sites
+    // that ARE reachable without a card were measured going from two queue
+    // entries to one; this one and SD:BENCHmark below rest on the argument.
     if (!SCPI_ParamCharacters(context, &pBuff, &fileLen, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. */
@@ -848,7 +1661,7 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    if (!SD_ValidatePathParam(pBuff, fileLen)) {   /* #612: CRC was the deferred site (post-#610-merge) */
+    if (!SD_ValidatePathParam(pBuff, fileLen, true)) {   /* #612: CRC was the deferred site (post-#610-merge) */
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
@@ -885,7 +1698,22 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
      * reads, so a card inserted during a WiFi stream still reads DETACHED --
      * and answering "No SD Card Detected" sends the user after a card that is
      * sitting in the slot. "SD suspended" is both true and actionable; the
-     * stale probe is neither. */
+     * stale probe is neither.
+     *
+     * #756: this USED to hold the #829 claim across
+     * SCPI_CheckSDCardPresent's bounded re-check, so every other SD command
+     * from either transport saw a spurious "SD card busy" for up to 500 ms.
+     *
+     * The re-check was WITHDRAWN (operator ruling 2026-10-25, item 4 -> A),
+     * so the presence check no longer blocks and the claim is now held only
+     * for the work itself. The hazard this paragraph described is retired.
+     *
+     * The ordering it was accepted under is UNCHANGED and still deliberate:
+     * the #829 claim-before-operand ordering this file depends on makes
+     * checking presence before the claim its own hazard (a malformed request
+     * would then also disturb a cached CRC, which is exactly what the comment
+     * above this block exists to avoid). That stands on its own merits, not
+     * because a blocking window forced it. */
     if (!SCPI_CheckSDCardPresent(context)) {
         sd_card_manager_ReleaseClaim();  /* #829 release */
         return SCPI_RES_ERR;
@@ -919,6 +1747,44 @@ scpi_result_t SCPI_StorageSDCrcGet(scpi_t * context) {
     return SCPI_RES_ERR;
 }
 
+/* Defined further down with the #854 reasoning; the tagged-GET refusal below
+ * asks the same question. */
+static bool SD_StreamingIsLive(void);
+
+/* fw#1265 round 4: the tagged GET that is armed-but-not-started, see
+ * sd_get_pending_t and SCPI_StorageSDGetLineEnd. */
+static sd_get_pending_t gSdGetPending;
+
+/* SYSTem:STORage:SD:GET "<file>"[,<tag>]
+ *
+ * fw#1265: with a tag the SD task answers `#SDGET <tag>\r\n`, an IEEE 488.2
+ * definite-length block of the file's `<n>` bytes, then `__END_OF_FILE__ OK <n>`
+ * or `__END_OF_FILE__ FAILED <reason>` (docs/SD_SUBSYSTEM.md has the grammar;
+ * sd_get_frame.h is the implementation). Without a tag it behaves exactly as it
+ * did before #1265.
+ *
+ * THE CONTRACT (this is the command's help text: this firmware stores no
+ * per-command help, and HELP only lists the patterns). THE HOST MUST STAY QUIET
+ * from sending a tagged GET until it has read the end line. The firmware holds
+ * no output and queues no verdict, so anything sent in the meantime behaves as
+ * it does for an untagged GET and may land inside the block. A host should
+ * also pick a fresh tag for every request, so a reply cannot be mistaken for an
+ * earlier one's.
+ *
+ * A tagged GET does not START when this handler returns: it arms as pending
+ * and SCPI_StorageSDGetLineEnd starts it once the transport has finished the
+ * command LINE (the line's other replies and the next prompt are already
+ * queued). So `*IDN?;:SYST:STOR:SD:GET "f.bin",7` answers `*IDN?`, prints the
+ * prompt, and only then sends `#SDGET 7`; the line's own output never lands
+ * inside the block.
+ *
+ * Tag: a plain decimal 0..4294967295 (0 is a real tag). A negative, malformed or
+ * out-of-range tag is refused here, before anything is claimed or armed.
+ *
+ * A TAGGED GET IS REFUSED (-221, no SD activity) while a stream is running:
+ * a stream writes to the same transport unprompted, and would land inside the
+ * block. An UNTAGGED GET during a stream is unchanged (see the PR for what that
+ * does on each interface). */
 scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     /* #747: NULL, not indeterminate. SCPI_ParamCharacters(..., mandatory=false)
      * leaves pBuff untouched when the argument is omitted, and the operand
@@ -956,6 +1822,18 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         goto __exit_point;
     }
 
+    /* #1279: read through the idle-size SD buffer, not the 4 KB one a WiFi or
+     * USB stream left behind -- the read chunk is min(SD circular, 16 KB), so
+     * that buffer cut every read to a quarter of its idle size. Best effort:
+     * on false (a stream is live, the other transport holds a claim, a reply
+     * could not be sent out of a transport ring before the re-partition reset
+     * it, or the re-partition failed) the GET proceeds through the buffers it
+     * has, which
+     * is correct and only slower; refusing would break a GET during a live
+     * non-SD stream. Before the ReadBufferReady() check below, which a restore
+     * can only help. */
+    (void)SCPI_RestoreIdleSdBuffers();
+
     /* #703: SD:GET reads into the streaming pool's SD circular buffer, which the
      * auto-balancer shrinks after a non-SD stream. If it collapsed below the read
      * minimum, fail loudly and synchronously here (SCPI -200 + LOG_E) rather than
@@ -970,11 +1848,128 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         goto __exit_point;
     }
 
+    /* fw#1265 round 2: a parameter list libscpi's PRELIMINARY parser could not
+     * tokenize reaches this handler as an EMPTY list, not as an error. For
+     * `"f.csv",5,` (a trailing comma) scpiParser_parseAllProgramData
+     * (libscpi parser.c:1459-1489) hits a token it cannot lex, sets the
+     * program-data token to UNKNOWN with length 0 and
+     * `numberOfParameters = -1` (parser.c:1477-1479), and SCPI_Parse points
+     * param_list.lex_state at that zero-length data (parser.c:221-223). Every
+     * optional read below then takes SCPI_Parameter's `pos >= buffer + len`
+     * exit (parser.c:711-718): FALSE, nothing pushed, token PROGRAM_MNEMONIC,
+     * exactly what an ABSENT parameter returns. So both the filename and the tag
+     * read as absent, and the handler would arm an UNTAGGED GET of the
+     * configured default file while the host waits for a `#SDGET` header that
+     * never comes. The field is `context->parser_state.numberOfParameters`
+     * (types.h:260), re-derived for every program unit
+     * (parser.c:1505-1512); it is 0 for a command with no parameters and
+     * never negative for a list that has parameters. ONE well-formed line also
+     * reports -1: a header followed by whitespace and nothing else
+     * (`SYST:STOR:SD:GET ` + CRLF), because parseProgramData finds no token in
+     * the empty remainder. That line has no parameters, not a malformed one, and
+     * on main it reads the default file, so it must stay byte-identical: the
+     * program-data token's `ptr` (set to the first byte after the header's
+     * whitespace, parser.c:1467) tells the two apart, since in the empty case it
+     * points at the line terminator. SCPI_Input NUL-terminates the buffer it
+     * hands to SCPI_Parse (parser.c:322, :338), so the byte is always readable.
+     * -151 is the code libscpi itself raises for a parameter that does not lex
+     * (parser.c:746-748). Before anything is claimed or armed.
+     *
+     * This applies to an UNTAGGED line too, on purpose: the collapse hides
+     * whether the host asked for a tag, and `"f.csv",` on main (4c340b1c) armed
+     * the default file the same way. A WELL-FORMED line is unaffected. */
+    if (context->parser_state.numberOfParameters < 0) {
+        const char *rest = context->parser_state.programData.ptr;
+        if (rest == NULL ||
+            (*rest != '\0' && *rest != '\r' && *rest != '\n' && *rest != ';')) {
+            SCPI_ErrorPush(context, SCPI_ERROR_INVALID_STRING_DATA);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+    }
+
     SCPI_ParamCharacters(context, &pBuff, &fileLen, false);
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. Before the
      * length check, so a max-length name is not rejected for carrying the
      * prefix the device itself emitted. */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+
+    /* fw#1265: the OPTIONAL tag, the 2nd parameter. Whether one was given is
+     * its own flag: tag 0 is a real tag.
+     *
+     * With no 2nd parameter SCPI_Parameter(..., FALSE) returns FALSE, pushes
+     * nothing and leaves the token PROGRAM_MNEMONIC (libscpi parser.c, the
+     * `state->pos >= buffer + len` branch), so an untagged GET passes through
+     * here unchanged. FALSE with token type UNKNOWN is the other kind of FALSE,
+     * a 2nd parameter that would not lex: libscpi has already pushed its error,
+     * and the GET is refused rather than silently downgraded to an untagged
+     * one the host would then wait on for a header that never comes.
+     *
+     * The token's TEXT is parsed by sd_get_tag_parse and not converted by
+     * SCPI_ParamToInt32, which saturates and reports success. All of this runs
+     * before the #829 claim and before anything is armed, so a refusal costs
+     * one error and no transfer. */
+    bool haveTag = false;
+    uint32_t tagValue = 0u;
+    scpi_parameter_t tagTok;
+    if (SCPI_Parameter(context, &tagTok, FALSE)) {
+        haveTag = true;
+        /* Plain decimal only. SCPI_ParamIsNumber would also pass #H/#B/#Q
+         * tokens, and libscpi hands those over WITHOUT their prefix (lexer.c,
+         * `token->ptr += 2`), so `#H10` would be echoed as tag 10, not 16. */
+        if (tagTok.type != SCPI_TOKEN_DECIMAL_NUMERIC_PROGRAM_DATA) {
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_TYPE_ERROR);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        switch (sd_get_tag_parse(tagTok.ptr, (size_t) tagTok.len, &tagValue)) {
+        case SD_GET_TAG_OK:
+            break;
+        case SD_GET_TAG_RANGE:
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        case SD_GET_TAG_NEGATIVE:
+        case SD_GET_TAG_MALFORMED:
+        default:
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        /* A 3rd parameter would be left unread, and libscpi would push -108
+         * AFTER this handler armed the transfer, onto the same transport. */
+        scpi_parameter_t extraTok;
+        if (SCPI_Parameter(context, &extraTok, FALSE)) {
+            SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+    } else if (tagTok.type == SCPI_TOKEN_UNKNOWN) {
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+
+    /* fw#1265: a TAGGED GET is refused while a stream is running, with no SD
+     * activity (nothing claimed, opened or written). A tagged transfer
+     * promises the bytes between its header and end line are the file; a
+     * running stream writes to the same transport unprompted, from another
+     * task, and would land inside the block. -221 "Settings conflict": the
+     * request conflicts with the stream, and unlike the -200 this handler uses
+     * for "SD busy" a host can tell the two apart.
+     *
+     * An UNTAGGED GET makes no such promise and is not refused here; see the
+     * PR for what it does today. A stream that STARTS between this check and
+     * the end of the command line is caught again by SCPI_StorageSDGetLineEnd
+     * (same -221); one that starts after the transfer began is not (no hook in
+     * the streaming start, by design): it is the host's part of the contract
+     * above. */
+    if (haveTag && SD_StreamingIsLive()) {
+        LOG_E("[SD] GET tag %u refused: streaming is live - SYST:STR:STOP first",
+              (unsigned) tagValue);
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
 
     /* #829: claim before the operand and replyTarget writes below. replyTarget
      * decides which interface this file is delivered to, so a lost race here
@@ -991,7 +1986,7 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
             result = SCPI_RES_ERR;
             goto __exit_point;
         }
-        if (!SD_ValidatePathParam(pBuff, fileLen)) {   /* #612 */
+        if (!SD_ValidatePathParam(pBuff, fileLen, true)) {   /* #612 */
             sd_card_manager_ReleaseClaim();  /* #829 release */
             SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
             result = SCPI_RES_ERR;
@@ -1007,6 +2002,12 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         snprintf(pSDCardRuntimeConfig->opFile, sizeof(pSDCardRuntimeConfig->opFile),
                  "%s", pSDCardRuntimeConfig->file);
     }
+    /* fw#1265: BOTH fields on every armed GET, under the claim, so a previous
+     * tagged GET cannot leak its tag into this one. The earlier bails release
+     * the claim and return before arming, so `mode` never becomes READ on those
+     * paths and the fields are never read stale. */
+    pSDCardRuntimeConfig->opGetTag = haveTag ? tagValue : 0u;
+    pSDCardRuntimeConfig->opGetTagValid = haveTag;
     /* #598: route the async file data back to the interface that asked.
      * #599: capture the requesting TCP connection's generation so the SD
      * reply can't leak into a different client that later inherits the slot. */
@@ -1015,6 +2016,24 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
             ? SD_CARD_REPLY_WIFI_TCP : SD_CARD_REPLY_USB;
     pSDCardRuntimeConfig->replyGeneration =
             getOverTcp ? wifi_tcp_server_GetConnGeneration() : 0u;
+    if (haveTag) {
+        /* fw#1265 round 4: DO NOT arm yet. The claim is held, the operands are
+         * filled, and `mode` is still MODE_NONE -- so the SD task has nothing to
+         * start (a written `mode` IS what starts it, see the #829 comment on
+         * sd_card_manager_TryClaim). The issuing transport finishes this command
+         * LINE first (the line's other replies, then the prompt microrl writes
+         * after execute returns) and then calls SCPI_StorageSDGetLineEnd, which
+         * writes `mode` and arms. Arming here let the SD task queue the header
+         * and bytes while the epilogue's flush was still blocked, and the prompt
+         * then landed INSIDE the declared block (r3 audit, blind leg).
+         *
+         * The pending record always resolves: LineEnd either arms or releases
+         * the claim with an SCPI error. An untagged GET never reaches here. */
+        sd_get_pending_set(&gSdGetPending, context, getOverTcp,
+                           pSDCardRuntimeConfig->replyGeneration);
+        result = SCPI_RES_OK;
+        goto __exit_point;
+    }
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_READ;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "GET", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim. */
@@ -1024,6 +2043,62 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     result = SCPI_RES_OK;
 __exit_point:
     return result;
+}
+
+/* fw#1265 round 4: start (or resolve) the TAGGED GET this transport armed as
+ * pending on the command line that just ended.
+ *
+ * Called by the transport AFTER microrl has run the line's execute callback and
+ * written the next prompt (microrl.c new_line_handler: execute, microrl_clear,
+ * line_done), on the transport's own task: UsbCdc.c microrl_lineDone and
+ * wifi_tcp_server.c microrl_lineDone. The prompt is therefore already in the
+ * write ring ahead of anything the SD task queues from here on. Every untagged
+ * line returns at the first statement.
+ *
+ * It always RESOLVES, whatever the rest of the line did (a later command that
+ * failed does not matter: the transfer was requested and is started):
+ *  - normally: write `mode` LAST and arm, which hands the claim to `mode`;
+ *  - a stream started meanwhile (`...GET "f",7;:SYST:STR:START` on this line,
+ *    or the other transport): -221, the same refusal the handler gives, and no
+ *    header was emitted;
+ *  - the requesting transport is gone (a TCP connection that changed or
+ *    closed, USB no longer configured): nothing can be delivered, so the claim
+ *    is released and -200 recorded;
+ *  - the arm itself refused (SD task suspended): SD_ArmOrRefuse's own -200.
+ * Every refusal releases the claim and leaves `mode` MODE_NONE, so nothing is
+ * ever left armed-but-waiting. No header is emitted on a refusal (the SD task
+ * never saw the request), so no `FAILED <reason>` end line exists for it: that
+ * vocabulary (read, size, open, buffer, abort) belongs to a transfer the SD
+ * task started. */
+void SCPI_StorageSDGetLineEnd(scpi_t * context) {
+    bool overTcp = false;
+    uint32_t generation = 0u;
+    if (!sd_get_pending_take(&gSdGetPending, context, &overTcp, &generation)) {
+        return;
+    }
+    sd_card_manager_settings_t* pSDCardRuntimeConfig = (sd_card_manager_settings_t*) BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+    if (SD_StreamingIsLive()) {
+        pSDCardRuntimeConfig->opGetTagValid = false;
+        sd_card_manager_ReleaseClaim();
+        LOG_E("[SD] tagged GET dropped at end of line: a stream started");
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+        return;
+    }
+    if (overTcp ? !wifi_tcp_server_ConnIsCurrent(generation) : !UsbCdc_IsConfigured()) {
+        pSDCardRuntimeConfig->opGetTagValid = false;
+        sd_card_manager_ReleaseClaim();
+        LOG_E("[SD] tagged GET dropped at end of line: its transport is gone");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return;
+    }
+    pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_READ;  /* #829: LAST write */
+    if (!SD_ArmOrRefuse(context, "GET", pSDCardRuntimeConfig)) {
+        /* fw#1265 r4: refused. `mode` was cleared and the claim released inside
+         * SD_ArmOrRefuse (#955), which also pushed the -200 (SD task suspended).
+         * Nothing is left pending and nothing is armed, so there is nothing more
+         * to resolve here. */
+        return;
+    }
 }
 
 scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
@@ -1092,7 +2167,18 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
             result = SCPI_RES_ERR;
             goto __exit_point;
         }
-        if (!SD_ValidatePathParam(pBuff, fileLen)) {   /* #612 */
+        /* ⛔ #1124 r10 finding 1: THIS IS A DIRECTORY OPERAND, despite the
+         * length variable being called `fileLen`. It fills opDirectory (see
+         * the sizeof() above), so LISt? "DAQiFi/" must be ACCEPTED and
+         * stripped at use, not refused.
+         *
+         * r9 passed `true` here because the six call sites were classified by
+         * the NAME of their length variable instead of by the FIELD they write.
+         * Five said `fileLen`, so five were called file operands; this one is
+         * misnamed. Classifying by a name rather than by a destination is what
+         * produced the very regression r9 had parameterised the validator to
+         * avoid. The pin now keys on the role TABLE below, not on the count. */
+        if (!SD_ValidatePathParam(pBuff, fileLen, false)) {   /* #612 */
             sd_card_manager_ReleaseClaim();  /* #829 release */
             SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
             result = SCPI_RES_ERR;
@@ -1375,8 +2461,21 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     }
 
     // Get test size parameter (required)
+    //
+    // #888: no second SCPI_ErrorPush here. The -109 that used to sit here was
+    // not just redundant but usually WRONG: `SD:BENCHmark BANANA` would report
+    // -104 followed by a spurious -109 "Missing parameter" when the parameter
+    // was present. Safe to delete because SCPI_ParamInt32 -> ParamSignUInt32
+    // queues on every reachable failure exit -- the walk is written out in
+    // full on ADCChanRangeSetClaimed (SCPIADC.c) and applies verbatim here.
+    //
+    // Evidence status: source-level only, like the SD:CRC site above. With no
+    // card inserted SCPI_CheckSDCardPresent returns first ("Error !! No SD
+    // Card Detected", -200, COM7 2026-09-18), so the #888 bench run could not
+    // reach this parse either way -- which is why the "would report" above is
+    // conditional rather than a measurement.
+    // The goto stays exactly as it was.
     if (!SCPI_ParamInt32(context, &testSizeKB, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_MISSING_PARAMETER);
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
@@ -1390,8 +2489,13 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     }
     
     // Get optional pattern parameter
-    if (!SCPI_ParamInt32(context, &pattern, FALSE)) {
-        pattern = 0; // Default to zeros
+    // #876: an unparseable pattern (`BENCH 64,BANANA`) rejects instead of
+    // running pattern 0 and attributing the result to it. Same exit as the
+    // range check below, i.e. BEFORE the atomic claim.
+    pattern = 0; // Default to zeros
+    if (SCPI_OptionalParamInt32(context, &pattern) == SCPI_OPT_BAD) {
+        result = SCPI_RES_ERR;
+        goto __exit_point;
     }
     
     // Validate pattern
@@ -1459,6 +2563,28 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
         goto __exit_point;
     }
     ownsBenchFlag = true;
+
+    /* #1279: measure the CARD, not the previous stream's partition. A WiFi or
+     * USB stream leaves the SD circular at 4 KB and the SD DMA write buffer at
+     * 512 B, and this benchmark drains through both, so without this it
+     * reported ~4.5x below the card's speed until the next SD stream or a
+     * reboot. A no-op unless they are small.
+     *
+     * After the testInProgress claim, so a second BENCHmark has already been
+     * refused and cannot re-partition under this one; before the SD claim and
+     * the arm, because the re-partition refuses while the SD manager has a
+     * mode armed. Refusing on failure is the point: a result taken through the
+     * small buffers is the wrong answer this ticket exists to stop. That
+     * includes refusing rather than discarding a reply still queued for the
+     * host (an earlier reply in the same message, or this command's echo) that
+     * the restore could not send first -- see SCPI_RestoreIdleSdBuffers. */
+    if (!SCPI_RestoreIdleSdBuffers()) {
+        SCPI_ExecutionError(context,
+                            "SYST:STOR:SD:BENCH: rejected, could not restore "
+                            "the idle SD buffers after a non-SD stream - retry");
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
 
     /* Snapshot the logging target HERE, after the claim — not at function
      * entry. SCPI_StorageSDLoggingSet rejects SD:FILE only once testInProgress
@@ -1606,6 +2732,22 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     pSDCardRuntimeConfig->file[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX] = '\0';
     /* #958: set with the name it qualifies, in the same critical section. */
     pSDCardRuntimeConfig->uniqueTarget = true;
+    /* ⛔ #1124 r40 AUDIT HIGH: SWAPPING THE NAME WITHDRAWS THE OVERWRITE GRANT,
+     * as SD:DIRectory's change has done since r19 (see its RULING V=A block).
+     * A ",1" staged by SD:FILE authorises the name it was given with. Left
+     * set here, this arm consumes it and binds it to the benchmark's own
+     * name: the scratch file is unique-suffixed, but the gate checks the
+     * UNSUFFIXED manifest, so an earlier capture's benchmark_<t>_<n>.dat.mfst
+     * would be removed under a grant given for a different file. Same
+     * critical section as the name write, so no reader sees the benchmark
+     * name carrying the old grant. A user who wanted that grant re-issues
+     * SD:FILE ... ,1 -- the same cost the per-session consume already has.
+     * The exit restore below clears it again, which is a no-op today (SD:FILE
+     * is refused while benchmark owns the target, so nothing can stage a
+     * grant in between); it is there so that EVERY write of the target name
+     * decides the grant in the same critical section, which
+     * tests/host/check_1124_r41_name_grant.py pins without exemptions. */
+    pSDCardRuntimeConfig->overwriteExisting = false;
     taskEXIT_CRITICAL();
     logFileClobbered = true;   /* #728: restore the logging target on exit */
 
@@ -2290,8 +3432,13 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
              * differ. This one means a peer SCPI callback held the shared
              * response buffer, NOT that the card is slow -- so it must not
              * point at the SD-card-compatibility page. */
-            LOG_E("SD:BENCH - shared SCPI response buffer not free within %u ms "
-                  "at %u/%u bytes (a concurrent SCPI command held it)\r\n",
+            /* #1039: was 137 bytes against the 125-byte ceiling. The CAUSE --
+             * that another SCPI command held the buffer, which is what stops
+             * this being read as a slow card -- sat in the truncated tail, so
+             * it leads now. 120 bytes.
+             */
+            LOG_E("SD:BENCH - a concurrent SCPI command held the response "
+                  "buffer; not free in %u ms at %u/%u bytes\r\n",
                   (unsigned int)SCPI_SD_BENCH_STALL_TIMEOUT_MS,
                   bytesWritten, bytesToWrite);
             SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
@@ -2513,6 +3660,8 @@ __exit_point:
                     SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1) == 0) {
             memcpy(pSDCardRuntimeConfig->file, savedLogFile, sizeof(savedLogFile));
             pSDCardRuntimeConfig->file[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX] = '\0';
+            /* #1124 r41: the restored name carries no grant (see the swap). */
+            pSDCardRuntimeConfig->overwriteExisting = false;
         }
         /* #958: cleared unconditionally -- the rule belongs to the scratch
          * name, not to whatever replaced it, so a target someone else set on
@@ -2629,7 +3778,7 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
     }
 
     // Set the filename
-    if (!SD_ValidatePathParam(pBuff, fileLen)) {   /* #612 */
+    if (!SD_ValidatePathParam(pBuff, fileLen, true)) {   /* #612 */
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         goto __exit_point;
     }
@@ -2762,8 +3911,15 @@ scpi_result_t SCPI_StorageSDMaxSizeSet(scpi_t * context) {
     sd_card_manager_settings_t* pSDCardRuntimeConfig = BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
 
     int64_t maxSizeBytes;
+    // #888: no second SCPI_ErrorPush here -- `SD:MAXSize BANANA` reported -104
+    // (libscpi's, correct) followed by a spurious -224, and the bare command
+    // reported -109 then that same -224 (bench A/B 2026-09-18). Safe because
+    // SCPI_ParamInt64 -> ParamSignUInt64 -> ParamSignToUInt64 is structurally
+    // identical to the 32-bit pair whose exits ADCChanRangeSetClaimed
+    // (SCPIADC.c) walks in full -- same arms, same codes, and the #880
+    // whole-token patch is applied to both decimal arms there too
+    // (parser.c:869-878) -- so that proof carries over unchanged.
     if (!SCPI_ParamInt64(context, &maxSizeBytes, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         goto __exit_point;
     }
 
@@ -2902,10 +4058,69 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
         return SCPI_RES_ERR;
     }
 
-    if (!SD_ValidatePathParam(pBuff, pathLen)) {   /* #612 */
+    if (!SD_ValidatePathParam(pBuff, pathLen, false)) {   /* #612 */
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
+
+    /* ⛔⛔⛔ #1124 r28 AUDIT HIGH, BOTH LEGS (:1119 / SdManifest.h:501): '~' IN
+     * THE DIRECTORY IS REFUSED HERE, UNCONDITIONALLY.
+     *
+     * It was refused only as part of the overwrite opt-in's whitelist, via
+     * SD_DirHasNonCanonicalForm, and that scope was the defect. This setter is
+     * where a session's directory is NAMED, and the hazard needs no grant:
+     *
+     *   - naming the ALIAS ("LONGDI~1") makes every record comparison compare
+     *     it against a long-named record and return "not ours", so rotation
+     *     recreates a recorded part with no exact check -- main :1119;
+     *   - naming the alias also makes this session WRITE records spelled by
+     *     alias, which a later session naming the long directory cannot match
+     *     -- blind :501, and the reason the PR's residual claim that
+     *     "a device-written manifest cannot contain the form" was FALSE.
+     *
+     * Refusing at the setter makes that claim true by construction. The same
+     * refusal runs AT USE in sd_card_manager.c, because an NVM restore
+     * populates this struct without passing through here -- the route-around
+     * SD_ValidatePathParam's own header documents.
+     *
+     * Length-taking form: pBuff is the raw SCPI operand with no terminator. */
+    if (SdManifest_PathHasNonAsciiLen(pBuff, pathLen)) {
+        /* log_budget: max=40 */
+        LOG_E("[SD1124] nonascii in the directory");
+        SCPI_ExecutionError(context,
+                            "SYST:STOR:SD:DIRectory: a path containing "
+                            "non-ASCII bytes is refused - FatFs folds case by "
+                            "code page and can store a pure-ASCII 8.3 alias "
+                            "for it");
+        return SCPI_RES_ERR;
+    }
+    if (SdManifest_PathHasAliasRiskLen(pBuff, pathLen)) {
+        /* log_budget: max=40 */
+        LOG_E("[SD1124] alias risk: the directory has a tilde");
+        SCPI_ExecutionError(context,
+                            "SYST:STOR:SD:DIRectory: a path containing '~' is "
+                            "refused - it may be an 8.3 alias of a different "
+                            "directory; use the long name");
+        return SCPI_RES_ERR;
+    }
+
+    /* ⛔ #1124 r13 / OPERATOR ITEM 8 = B: THE BUCKET-NAME REFUSAL IS GONE.
+     *
+     * r11 finding 4 refused an SD:DIR carrying a rotation bucket's own name,
+     * because the manifest recorded names RELATIVE to SD:DIR: with SD:DIR
+     * "P001" a rotated file at "P001/P001/<name>" was recorded as
+     * "P001/<name>", and handing that back to SD:GET made
+     * SD_StripConfiguredDir remove the leading "P001/" as though it were the
+     * configured-directory prefix, retrieving a different file or none.
+     *
+     * Ruled B on 2026-10-27 (issuecomment-6450419546): record every file by
+     * its FULL path instead, and drop this refusal. That removes the ambiguity
+     * at its source rather than forbidding a directory name over it -- a full
+     * path is stripped exactly once, so the round trip is the identity. The
+     * two halves are ONE ruling: dropping this is safe only because
+     * sd_AppendManifestLine now records gSDCardData.filePath verbatim, and a
+     * pin in tests/host/Makefile holds both so neither reverts alone.
+     */
 
     /* Refuse while an SD operation owns the card -- which includes an active
      * logging session, since IsBusy() is true for any mode != NONE.
@@ -2952,6 +4167,27 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
     if (!busy) {
         memcpy(pSDCardRuntimeConfig->directory, pBuff, pathLen);
         pSDCardRuntimeConfig->directory[pathLen] = '\0';
+        /* #1124 r21 (:972): inside the SAME critical section as the write, so
+         * no reader can observe the new directory carrying the old
+         * generation. See gSdDirGeneration. */
+        gSdDirGeneration++;
+        /* ⛔ #1124 r19 finding 4 / RULING V=A: A DIRECTORY CHANGE WITHDRAWS THE
+         * OVERWRITE AUTHORISATION.
+         *
+         * The authorisation is bound to the RESOLVED target, dir + file, not to
+         * the filename alone. Without this, `SD:FILE "log.csv",1` granted under
+         * one directory silently made `<newdir>/log.csv` overwritable after an
+         * `SD:DIR` -- a file the client never named and may not know exists.
+         * The r19 audit found exactly that transfer.
+         *
+         * Withdrawing rather than re-resolving is deliberate: it needs no
+         * stored path to compare against, it cannot be defeated by changing
+         * the directory and changing it back, and the recovery is one explicit
+         * command (re-issue SD:FILE with ",1"), which is the same cost as the
+         * per-session consume already imposes. Cleared in the SAME critical
+         * section as the directory write, so no reader can observe the new
+         * directory still carrying the old authorisation. */
+        pSDCardRuntimeConfig->overwriteExisting = false;
     }
     taskEXIT_CRITICAL();
 
@@ -3007,8 +4243,10 @@ scpi_result_t SCPI_StorageSDMinFreeSet(scpi_t * context) {
     // Parse as uint64 directly — storage is uint64; SCPI_ParamInt64
     // would reject values above INT64_MAX.
     uint64_t minFreeBytes;
+    // #888: no second SCPI_ErrorPush here -- same defect and same argument as
+    // the SD:MAXSize setter above; SCPI_ParamUInt64 reaches the same
+    // ParamSignUInt64 / ParamSignToUInt64 pair, differing only in `sign`.
     if (!SCPI_ParamUInt64(context, &minFreeBytes, TRUE)) {
-        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
     // 64-bit shared write needs critical section per docs/MCU_REFERENCE.md
@@ -3087,6 +4325,16 @@ scpi_result_t SCPI_StorageSDSpaceGet(scpi_t * context) {
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
+    /* #1217: this mounts even with SD disabled, so it must not run while an
+     * SD:PROTect change is pending: the re-init would land under the mount.
+     * Checked under the claim, which SD:PROTect also takes to make a request. */
+    if (DRV_SDSPI_CrcModePending(0)) {
+        sd_card_manager_ReleaseClaim();
+        LOG_E("SD:SPACe - SD:PROTect change not yet applied; retry");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_GET_SPACE;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "SPACe", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim. */
@@ -3146,15 +4394,43 @@ scpi_result_t SCPI_StorageSDFormatQuery(scpi_t * context) {
 /**
  * @brief SCPI handler for SYST:STOR:SD:INFO?
  *
- * Returns SD card identification from the CID register:
- *   MID,OEM,ProductName,Revision,SerialNumber,MfgDate
+ * Returns SD card identification from the CID register, then two #1217
+ * driver fields and the #1359 CSD capacity:
+ *   MID,OEM,ProductName,Revision,SerialNumber,MfgDate,CrcOn,Resyncs,CapacityBytes
  *
- * Example response: 27,"SM","EC2QT",8.0,1234567890,2023-07
+ * Example response: 27,"SM","EC2QT",8.0,1234567890,2023-07,0,0,31914983424
  */
 scpi_result_t SCPI_StorageSDInfo(scpi_t * context) {
     uint8_t cid[16];
-    if (!DRV_SDSPI_GetCID(cid, sizeof(cid))) {
-        LOG_E("[SD] Card info not available (driver CID support missing or no card)");
+
+    /* #1271: DRV_SDSPI_GetCID() below only copies the driver's static CID
+     * buffer (zeros before any card was read, otherwise the LAST card read,
+     * which may since have been removed), so its false return can never mean
+     * "no card". Ask the media layer first, exactly as SD:SPACe? / SD:LISt?
+     * do, so an absent card is an error and not a plausible-looking reply.
+     *
+     * While SPI4 belongs to WiFi (SD task suspended) nothing refreshes the
+     * attach cache, so that presence check is skipped: a negative there could
+     * be stale. What the bypass guarantees is narrower than "a card is
+     * present": the reply is built only from a buffer that holds a genuine CID
+     * read, never from the never-populated all-zero buffer. During the bypass
+     * it may still describe the last card read, which can have been removed
+     * since. Both early returns come before the response-buffer take below, so
+     * no Give is owed on those paths. */
+    if (!app_SDCard_SpiOwnedByWifi() && !SpiBusHealth_IsSdSuspended()
+            && !SCPI_CheckSDCardPresent(context)) {
+        return SCPI_RES_ERR;
+    }
+
+    /* A CID that was ever read has bit 0 of its last byte set: the CID
+     * register ends CRC7[7:1] then "not used, always 1" [0:0] (SD Physical
+     * Layer Simplified Spec v9.10, section 5.2, Table 5-2). The driver stores
+     * the data-block token at gDrvSDSPICidData[0] and the 16 CID bytes, MSB
+     * first, from [1], so cid[15] is that CRC7|1 byte (the driver does not
+     * strip it). An all-zero buffer, i.e. no CID ever read since boot, has
+     * bit 0 clear and so cannot be a real CID. */
+    if (!DRV_SDSPI_GetCID(cid, sizeof(cid)) || (cid[15] & 0x01U) == 0U) {
+        LOG_E("[SD] Card info not available (no CID read or driver support missing)");
         SCPI_ErrorPush(context, SCPI_ERROR_HARDWARE_MISSING);
         return SCPI_RES_ERR;
     }
@@ -3218,12 +4494,27 @@ scpi_result_t SCPI_StorageSDInfo(scpi_t * context) {
         return SCPI_RES_ERR;
     }
 
+    /* #1217: two trailing fields -- whether the card is running with CRC
+     * checking on (1/0), and how many abandoned writes the driver has
+     * resynced since boot. Appended, so existing fields keep their places. */
+    bool crcOn = false;
+    uint32_t resyncs = 0U;
+    DRV_SDSPI_GetCrcStats(0, &crcOn, &resyncs);
+    /* #1359: one more trailing field -- the card's physical capacity in bytes,
+     * from its CSD (0 if unavailable). SD:SPACe? reports the mounted VOLUME,
+     * which is only as large as its partition; this is the whole card, the
+     * size SD:FORmat now partitions to. Appended, so existing fields keep
+     * their places. */
+    uint64_t capBytes = 0;
+    (void)sd_card_manager_GetCardCapacityBytes(&capBytes);
     int len = snprintf(result, SCPI_RESPONSE_BUF_SIZE,
-                       "%u,\"%s\",\"%s\",%u.%u,%lu,%u-%02u",
+                       "%u,\"%s\",\"%s\",%u.%u,%lu,%u-%02u,%u,%lu,%llu",
                        mid, oid, pnm,
                        prv_major, prv_minor,
                        (unsigned long)psn,
-                       mdt_year, mdt_month);
+                       mdt_year, mdt_month,
+                       crcOn ? 1u : 0u, (unsigned long)resyncs,
+                       (unsigned long long)capBytes);
 
     if (len < 0 || (size_t)len >= SCPI_RESPONSE_BUF_SIZE) {
         /* Released before the log/push: nothing below reads `result`, and

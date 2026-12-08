@@ -93,11 +93,22 @@ typedef struct s_tcpClientContext
      *  when consecutive send lengths differ, which peaks mid-band and vanishes
      *  once sends saturate to a constant 1400 B above it.  Treat a rise as a
      *  diagnostic-counter artifact, not stream damage, until #956 lands.  See
-     *  docs/STREAMING_AND_ADC.md, "WiFi characterization — lessons that survive". */
+     *  docs/STREAMING_AND_ADC.md, "WiFi characterization — lessons that survive".
+     *
+     *  #956 STATUS: the two producer-side pairing defects it named are now
+     *  closed in source (the unlocked cap check moved into TcpServerFlush; the
+     *  two SCPI sites no longer reset the live ring AT ALL -- see
+     *  SCPI_ClearStreamStats for why resetting both halves is worse than
+     *  resetting neither, and why only socket teardown may reset a live ring).  The caution above is deliberately LEFT
+     *  STANDING rather than replaced: the band has not been re-measured on
+     *  fixed firmware, and two things #956 did NOT fix still detach this
+     *  counter from real loss — the Sent/Confirmed reset asymmetry documented
+     *  on wifiPartialBytesMissing below, and the never-retried short send.
+     *  Re-measure before promoting a rise here to evidence of loss. */
     uint32_t wifiTcpPartialSends;
     /** #367 diagnostics: cumulative byte shortfall (sendSize - sentBytes) across
      *  all partial sends, summed only where the difference is positive
-     *  (wifi_manager.c's `<` test at the increment site silently discards the
+     *  (wifi_tcp_server_SendCompleted's `<` test at the increment site silently discards the
      *  negative direction).  **#935/#956: this is NOT a permanent-loss counter.**
      *  It assumes `inflightSizes[inflightTail]` (popped in SOCKET_MSG_SEND)
      *  always belongs to the completion currently firing; #956 documents two
@@ -145,9 +156,28 @@ typedef struct s_tcpClientContext
      *  leaves Sent == Confirmed == 1400 with 100 bytes genuinely gone.  That
      *  reads as zero loss and satisfies "no reset in this window".
      *
-     *  It is invisible in the partial counters too: after a CLEar the popped
-     *  sendSize is 0, so the `sendSize > 0` guard below suppresses the
-     *  partial-send flag entirely -- only Confirmed moves.
+     *  BEFORE #956 it was invisible in the partial counters too, and that half
+     *  NO LONGER HOLDS.  The old claim, stated so it is withdrawn rather than
+     *  quietly swapped: CLEar zeroed the ring, so the popped sendSize was 0,
+     *  the `sendSize > 0` guard below suppressed the partial-send flag, and
+     *  only Confirmed moved.
+     *
+     *  #956 stopped CLEar touching the ring at all, so a completion landing
+     *  after a mid-flight CLEar pops its ORIGINAL sendSize and a genuine short
+     *  send increments wifiTcpPartialSends and this field normally.  Concretely:
+     *  issue 1400 B, CLEar while it is outstanding, then a 1300 B completion
+     *  now yields PartialSends 1 and PartialBytesMissing 100, where it
+     *  previously yielded 0 and 0.
+     *
+     *  The old sentence was also wrong in a second way once wifiTcpOverBytesExtra
+     *  existed: its arm below is deliberately UNGUARDED on sendSize, so even a
+     *  sendSize == 0 pop moved that counter.  "Only Confirmed moves" failed
+     *  either way.
+     *
+     *  The Sent/Confirmed offset described above is a DIFFERENT pair of counters
+     *  with its own reset sites, is untouched by #956, and remains exactly as
+     *  silent as described.  Do not read the partial counters as blind after a
+     *  clear on post-#956 firmware.
      *
      *  WHAT IS SAFE: a DELTA between two drained snapshots inside one
      *  uncontaminated epoch.  To re-establish one, reset with the ring
@@ -162,8 +192,86 @@ typedef struct s_tcpClientContext
      *  #935 measured 187 B and 190 B in two
      *  independent bench runs (~0.016-0.017% of bytes sent), far inside that
      *  figure and far below this field's reading in the same run.  Until #956
-     *  lands, do not cite a rise here as evidence of lost stream bytes. */
+     *  lands, do not cite a rise here as evidence of lost stream bytes.
+     *
+     *  #956 STATUS: its two producer-side defects are fixed (see
+     *  wifiTcpPartialSends above), and the new wifiTcpOverBytesExtra below now
+     *  counts the negative half this field discards, so
+     *  BytesSent - BytesConfirmed == PartialBytesMissing - OverBytesExtra is
+     *  checkable rather than merely hoped for -- but ONLY CONDITIONALLY.  An
+     *  errored completion, or a client teardown with sends outstanding, leaves
+     *  a permanent positive difference that no pairing fault caused, so the
+     *  identity is exact only with WifiTcpSendErrors == 0, no teardown inside
+     *  the epoch, and a drained snapshot.  The full statement and the bound
+     *  that still holds when errors are non-zero are on wifiTcpOverBytesExtra
+     *  below.  An earlier revision of this sentence stated the identity
+     *  unconditionally, which was false (PR #1024's own pre-merge audit).
+     *  This status paragraph supersedes
+     *  EXACTLY ONE claim above -- the partial-counter blindness after a CLEar,
+     *  corrected in place two paragraphs up -- and nothing else.  An earlier
+     *  revision of this line reaffirmed everything above unchanged, which was
+     *  false once the ring stopped being reset.  Still standing and NOT
+     *  superseded: the epoch precondition, the permanent Sent/Confirmed offset a
+     *  reset taken with sends outstanding leaves behind, the two directions that
+     *  offset can take, and the independent never-retried short send (now filed
+     *  as #1041).  Nothing here has been re-measured on fixed firmware. */
     uint32_t wifiPartialBytesMissing;
+    /** #956: the OPPOSITE direction of wifiPartialBytesMissing — cumulative
+     *  (sentBytes - sendSize) where the completion confirms MORE bytes than the
+     *  popped ring slot claims were sent.  Arithmetically impossible when the
+     *  pairing is correct, so any non-zero reading is direct evidence that a
+     *  completion was matched to the wrong slot (or to no slot at all, which is
+     *  the sendSize == 0 case left deliberately UNGUARDED below).
+     *
+     *  Counting both directions is what restores the accounting identity the
+     *  one-sided `<` test broke: for a bijection between pushes and pops,
+     *  sum(sendSize) over pops equals sum(sendSize) over pushes REGARDLESS of the
+     *  order they are paired in, so
+     *      wifiTcpBytesSent - wifiTcpBytesConfirmed
+     *          == wifiPartialBytesMissing - wifiTcpOverBytesExtra
+     *  holds even under a permuted ring — it is only the discarded negative half
+     *  that made a mis-pair look like loss.  Reset alongside
+     *  wifiPartialBytesMissing (same epoch, or the identity is meaningless).
+     *
+     *  CORRECTION: the paragraph above states the identity with no conditions.
+     *  That is false (PR #1024's own pre-merge audit), and it is withdrawn here
+     *  rather than quietly reworded.  The bijection argument is sound, but it
+     *  covers only the pops that REACH these counters, and two kinds of push
+     *  never do:
+     *    - An ERRORED completion (sentBytes < 0).  SOCKET_MSG_SEND pops its
+     *      slot BEFORE testing the sign, then only increments
+     *      wifiTcpSendErrors.  The popped sendSize is added to none of
+     *      Confirmed, this field or wifiPartialBytesMissing, although its push
+     *      already added it to Sent (V, wifi_tcp_server_SendCompleted's
+     *      else-arm).
+     *    - A send OUTSTANDING AT CLIENT TEARDOWN.  The three teardown sites zero
+     *      tcpInFlight and the ring but not Sent (wifi_tcp_server.c).  The WINC
+     *      driver then discards any later completion for the closed session:
+     *      shutdown() memsets the socket entry, and the SOCKET_CMD_SEND reply
+     *      path forwards only a matching u16SessionID (V, socket.c).  So no pop
+     *      ever answers that push.
+     *  With the ring intact (no overrun and no desyncing reset, which are the
+     *  faults this identity exists to expose), inside one epoch begun by a
+     *  reset with nothing in flight, the relation is exactly:
+     *      (Sent - Confirmed) - (PartialBytesMissing - OverBytesExtra)
+     *          ==   bytes still in flight
+     *             + sendSize of every errored completion's popped slot
+     *             + sendSize of every slot a teardown discarded
+     *  Every term is >= 0.  No errored completion contributes more than
+     *  WIFI_WBUFFER_SIZE, because TcpServerFlush clamps writeBufferLength to
+     *  it before the push (V).  So, for a DRAINED snapshot from an epoch with
+     *  no client teardown:
+     *    - WifiTcpSendErrors == 0:     the identity must hold exactly.
+     *    - WifiTcpSendErrors == E > 0: the difference must lie in
+     *                                  [0, E * WIFI_WBUFFER_SIZE].
+     *  A difference outside that range is a fault whatever E is.  A difference
+     *  inside it with E > 0 is INCONCLUSIVE, because no counter records the
+     *  errored bytes themselves.
+     *  Charging an errored send to wifiPartialBytesMissing was considered and
+     *  NOT done, for two reasons.  It would make the identity exact for errors
+     *  only, since teardown would still break it.  And it would redefine that
+     *  counter partway through the #367/#935 measurement history. */
+    uint32_t wifiTcpOverBytesExtra;
     /** #371 diagnostics: count of wifi_tcp_server_WriteBuffer calls that returned 0
      *  because the circular buffer didn't have enough free space.  Streaming task
      *  charges the same packet to wifiDroppedBytes; if these don't match the
@@ -177,6 +285,25 @@ typedef struct s_tcpClientContext
     volatile uint16_t inflightSizes[WIFI_TCP_MAX_IN_FLIGHT];
     volatile uint8_t inflightHead;
     volatile uint8_t inflightTail;
+
+    /** #956: flush attempts refused by TcpServerFlush's own authoritative
+     *  WIFI_TCP_MAX_IN_FLIGHT check, taken under taskENTER_CRITICAL.
+     *
+     *  READ IT AS A COUNT OF PREVENTED RING OVERRUNS, NOT OF RESIDUAL ONES.
+     *  Each increment is one attempt that the OLD code would have let through —
+     *  the callers' cap checks were unlocked reads taken before wMutex, so a
+     *  producer could pass at 3, queue on wMutex behind another producer that
+     *  pushed to 4, and then push a 5th onto a 4-slot ring.  That attempt is now
+     *  refused instead: the bytes stay in wCirbuf and the next drain retries
+     *  them, exactly as SOCK_ERR_BUFFER_FULL already behaves.
+     *
+     *  So NON-ZERO UNDER WIFI STREAMING LOAD IS EXPECTED and is not a fault —
+     *  it measures producer contention at the cap.  It should read 0 on an idle
+     *  or control-only channel, where the ring never fills.  What WOULD be a
+     *  finding is this counter rising while the ring is provably not full, or a
+     *  ratio to WifiTcpBytesSent large enough to mean sends are being deferred
+     *  often enough to cost throughput. */
+    uint32_t wifiTcpInflightOverflow;
 
     /** #599: monotonically-increasing accepted-connection counter.  Bumped
      *  once per SOCKET_MSG_ACCEPT that installs a client (single writer:
@@ -266,9 +393,23 @@ uint32_t wifi_tcp_server_GetConnGeneration(void);
 bool wifi_tcp_server_ConnIsCurrent(uint32_t generation);
 
 /**
+ * #1223: first half of a WiFi TX ring swap.  Takes the write-ring mutex and
+ * moves the bytes still queued in the ring into a staging area outside the
+ * streaming pool, then RETURNS WITH THE MUTEX HELD.  Call it while the old
+ * pool slice is still intact -- after StreamingBufferPool_Partition, before
+ * any other subsystem is pointed at its new slice -- and follow it, in the same
+ * task and with no return in between, with wifi_tcp_server_SetWriteBuffer,
+ * which releases the mutex.  Until then every TCP writer blocks.
+ */
+void wifi_tcp_server_BeginWriteBufferSwap(void);
+
+/**
  * Swap the WiFi TCP circular write buffer to pool-managed memory.
- * Resets the buffer (discards pending data). Called by StreamingBufferPool
- * after partitioning.
+ * Output queued before the swap is re-queued in the new ring ahead of anything
+ * written later (#1223); whatever does not fit is counted in a LOG_E.  Queued
+ * output of a connection that closed during the swap is discarded.  Completes
+ * a swap opened by wifi_tcp_server_BeginWriteBufferSwap; called alone, it opens
+ * one itself.  Called by PrepareStreamingBuffers after partitioning.
  * @param buf Pointer to buffer memory (must remain valid)
  * @param size Buffer size in bytes
  */
@@ -281,6 +422,7 @@ void wifi_tcp_server_SetWriteBuffer(uint8_t* buf, uint32_t size);
  */
 bool wifi_tcp_server_HasActiveClient(void);
 
+
 /**
  * Returns the current count of bytes sitting in the WiFi TCP write
  * circular buffer (queued for send() but not yet drained).
@@ -288,6 +430,89 @@ bool wifi_tcp_server_HasActiveClient(void);
  * #367 accounting reconciliation. Returns 0 if not initialized.
  */
 uint32_t wifi_tcp_server_GetCircularBufferAvailable(void);
+
+/**
+ * #1279: bytes queued in the TCP write circular buffer that a write-buffer
+ * swap would have to stage (and may drop, #1223), read under wMutex. 0 when no
+ * client is connected (those bytes are undeliverable and the close path
+ * discards them anyway).
+ */
+uint32_t wifi_tcp_server_PendingWriteBytes(void);
+
+/**
+ * Drain one chunk of the TCP write circular buffer to send(). Called each
+ * WifiTask loop, from the SOCKET_MSG_SEND chain and by producers; #1279's idle
+ * re-partition calls it on WifiTask to send a TCP command's own queued replies
+ * before discarding the ring.
+ */
+bool wifi_tcp_server_TransmitBufferedData(void);
+
+/**
+ * #1388: account one SOCKET_MSG_SEND completion for the client socket, then
+ * re-arm the drain.  wifi_manager's socket callback calls it, and only for the
+ * client's own socket.  `sentBytes` is the WINC's s16SentBytes: < 0 is a send
+ * error.
+ *
+ * The in-flight decrement and the Confirmed / error accounting happen in ONE
+ * critical section.  They used to be two, with the re-arm between them, and a
+ * STATS? snapshot taken in that gap saw the send neither in flight nor
+ * confirmed: a drained-looking reading with Sent > Confirmed.
+ */
+void wifi_tcp_server_SendCompleted(int16_t sentBytes);
+
+/**
+ * #1388: one consistent reading of the TCP send path and the listener
+ * counters, for SYST:STReam:STATS?.  See wifi_tcp_server_GetStats.
+ */
+typedef struct {
+    uint64_t bytesSent;          /* wifiTcpBytesSent */
+    uint64_t bytesConfirmed;     /* wifiTcpBytesConfirmed */
+    uint32_t inFlight;           /* tcpInFlight: sends the WINC still owes a completion for */
+    uint32_t sendErrors;
+    uint32_t partialSends;
+    uint32_t partialMissing;
+    uint32_t overBytesExtra;
+    uint32_t inflightOverflow;
+    uint32_t rejectedCalls;
+    uint32_t rejectedBytes;
+    uint32_t cirbufProduced;
+    uint32_t cirbufConsumed;
+    uint32_t cirbufBufSize;
+    uint32_t socketOpenFails;
+    uint32_t listenFails;
+    uint32_t acceptFails;
+    uint32_t acceptRefused;
+    uint32_t clientForceClosed;
+    uint32_t listenReopens;
+    uint32_t listenHardResets;
+    uint32_t listenState;        /* 0 = closed, 1 = open */
+    uint32_t idleClosed;
+} wifi_tcp_server_stats_t;
+
+/**
+ * #1388: fill `out` (all zero before the server is initialised).
+ *
+ * Every field is read in ONE critical section, taken while holding wMutex.
+ * The lock is what makes `inFlight == 0 && cirbufProduced == cirbufConsumed`
+ * mean that the send path holds no byte:
+ *   - every byte queued for the client is in the ring (produced - consumed),
+ *     in the WINC awaiting a completion (inFlight), or, only during a
+ *     write-buffer swap, parked in the swap's staging buffer, which neither
+ *     count sees.  The swap holds wMutex from staging to re-queueing, so a
+ *     snapshot under wMutex can never fall inside it.
+ *   - a send's ring consume follows its in-flight increment, and its
+ *     completion's decrement shares a critical section with its Confirmed
+ *     update (wifi_tcp_server_SendCompleted), so no snapshot sees a send in
+ *     neither place.
+ * A reset deferred by a close that could not take wMutex (#437) is applied
+ * first, as by every wMutex holder, so a closed connection's discarded bytes
+ * do not read as pending.
+ *
+ * Takes wMutex with no timeout, like wifi_tcp_server_PendingWriteBytes.  Call
+ * it only from a task that holds neither wMutex nor any lock a wMutex holder
+ * waits for (the swap takes the USB write lock while holding this one).
+ */
+void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out);
 
     /* Provide C++ Compatibility */
 #ifdef __cplusplus

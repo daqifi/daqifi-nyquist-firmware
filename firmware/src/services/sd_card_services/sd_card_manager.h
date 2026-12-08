@@ -18,6 +18,25 @@
 #define SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX 40
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 40
 
+/* #1366: the logging name a fresh boot starts on. While the session is still
+ * on it (settings.fileIsDefault), START advances to the first free name in
+ * default.bin, default_001.bin, ... instead of refusing an existing file.
+ * See Util/SdDefaultName.h. */
+#define SD_CARD_MANAGER_DEFAULT_FILE "default.bin"
+
+/* #689 rotation-bucket directory name prefix: buckets are
+ * "<prefix><%03u>" ("P001", "P002", ...). Deliberately 8.3-clean so FatFs
+ * stores each as ONE directory entry; the full rationale sits with the
+ * bucket machinery in sd_card_manager.c.
+ *
+ * IN THE HEADER, not that .c file, since #1124 r11 finding 4: the SD:DIR
+ * setter must refuse a configured directory that carries a bucket's own name,
+ * or the #924 manifest's recorded names stop round-tripping through
+ * SD:GET/SD:CRC. That check and this prefix have to be the SAME string --
+ * a second copy in the SCPI file is exactly the drift that would reopen the
+ * defect while every test still passed. */
+#define SD_CARD_MANAGER_BUCKET_PREFIX      "P"
+
 // File size limits for automatic splitting (FAT32 protection)
 // FAT32 max: 2^32 - 1 bytes (4GB - 1 byte)
 // Safety margin: 100MB to account for filesystem metadata and overhead
@@ -87,6 +106,15 @@ extern "C" {
          * just-referenced file. The READ/CRC/DELETE path construction and the INIT
          * filename validation use this field for those modes; WRITE uses `file`. */
         char opFile[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+        /* fw#1265: the OPTIONAL host-chosen tag of
+         * `SYSTem:STORage:SD:GET "f.bin",<tag>`, and whether one was given.
+         * `opGetTagValid` is a separate flag because tag 0 is a real tag: "0
+         * means absent" would hand a host that asked for framing the untagged
+         * wire format. Both are written under the #829 claim on every ARMED
+         * GET (see SCPI_StorageSDGetData), so a tagged GET cannot leak its tag
+         * into a later untagged one. */
+        uint32_t opGetTag;
+        bool opGetTagValid;
         uint64_t maxFileSizeBytes;  // Max file size before auto-split (0 = unlimited)
         // Pre-start free-space floor (#498).  When > 0, SYST:STR:START
         // for SD-output sessions runs a SYS_FS_DriveSectorGet() check
@@ -99,6 +127,59 @@ extern "C" {
          * target DELIBERATELY (the #689 pre-walk reopens a split part in
          * place). Default false. */
         bool uniqueTarget;
+        /* ⛔ #1124 / OPERATOR RULING L=C: an existing data file is REFUSED, not
+         * truncated, unless the client has explicitly asked to overwrite THIS
+         * target. Staged by the optional second parameter of
+         * SYSTem:STORage:SD:FILE and reported by SYSTem:STORage:SD:FILE?.
+         *
+         * It is bound to the NAME it authorises, which is why it rides SD:FILE
+         * rather than being a global mode: a standing "overwrite anything"
+         * switch would still be in force when a later SD:FILE named a
+         * different file, and the user who authorised destroying `scratch.csv`
+         * never authorised destroying `experiment.csv`.
+         *
+         * Each SD:FILE invocation fully determines it -- omitting the
+         * parameter clears it -- so an existing one-argument client gets
+         * refuse-by-default, which is the ruling's intent. An SD:DIR change
+         * withdraws it too: the authorisation is bound to the RESOLVED target
+         * (dir + file), because one granted under `scratch` must not follow a
+         * later SD:DIR onto `archive/log.csv` (r19 finding 4).
+         *
+         * ⛔ CONSUMED AT SESSION START -- OPERATOR RULING V=A, 2026-10-28.
+         * One opt-in authorises ONE session: the arm latches this into
+         * gSDCardData.overwriteAuthorizedForSession and clears THIS field in
+         * the same critical section, so a later session needs a fresh ",1" and
+         * SD:FILE? reports 0 once consumed. It stays in force for that
+         * session's own rotation parts, because the gate reads the session's
+         * copy rather than this one.
+         *
+         * It is cleared even when the session is then refused for an unrelated
+         * reason, so a retry needs a fresh ",1". The ruling accepts that trade
+         * explicitly; the alternative is an authorisation that outlives the
+         * failure it was granted for.
+         *
+         * An earlier revision of this comment said the opt-in was consumed
+         * while the implementation left it persistent until renamed. The r19
+         * audit found the contradiction -- the text and the code disagreed and
+         * each could be cited as the specification. The ruling settled it in
+         * favour of this text, and the code now matches. */
+        bool overwriteExisting;
+        /* #1366: true while the logging name is still the boot default, i.e.
+         * no SYSTem:STORage:SD:FILE has committed a name since boot. While it
+         * is true, the first open of a session picks the first FREE name in
+         * default.bin, default_001.bin, ... (Util/SdDefaultName.h) and commits
+         * it to `file`, so SD:FILE? reports the name the session used.
+         * Cleared by any SD:FILE that commits a name -- including an explicit
+         * "default.bin" -- so a name the user chose keeps the #1124
+         * refuse-by-default rule exactly. Not cleared by SD:BENCHmark's
+         * temporary scratch name; that path sets uniqueTarget, which the walk
+         * skips. Written under the same critical section as `file`. */
+        bool fileIsDefault;
+        /* #1217: SD:PROTect. true = CRC checking on and every block written
+         * as its own CMD24 (a stray block is refused, ~1/3 the throughput);
+         * false = CRC off, CMD25 multi-block (fast, a stray block is
+         * programmed). Applied by the driver at media init. Default false (#1234). */
+        bool crcProtect;
     } sd_card_manager_settings_t;
 
 
@@ -216,6 +297,16 @@ extern "C" {
     void sd_card_manager_SetWriteBuffer(uint8_t* buf, uint32_t size);
 
     /**
+     * #1279 r4: SD side of the coherent-DMA swap (see UsbCdc_DmaSwapAcquire).
+     * Scheduler suspended only; never blocks. Acquire returns true with wMutex
+     * held only if the SD write DMA region is idle; then exactly one of
+     * Commit (installs the new region) or Release.
+     */
+    bool sd_card_manager_DmaSwapAcquire(void);
+    void sd_card_manager_DmaSwapCommitAndRelease(uint8_t* buf, uint32_t size);
+    void sd_card_manager_DmaSwapRelease(void);
+
+    /**
      * @brief Checks if the SD card manager is currently idle (not processing any operation).
      *
      * @return true if idle, false if busy processing an operation
@@ -319,6 +410,82 @@ extern "C" {
         SD_REFUSE_BUCKET_MKDIR,      /* the bucket directory could not be created */
         SD_REFUSE_BUCKET_UNREADABLE, /* a bucket could not be counted OR stat'd (FS fault) */
         SD_REFUSE_BUCKET_NOT_DIR,    /* a non-directory occupies the bucket name */
+        SD_REFUSE_NAME_NOT_A_FILE,   /* #1124: the configured name ends in '/' */
+        /* #1124 L=C: the target already exists and no overwrite was asked for.
+         * Appended at the END -- these values cross the SCPI boundary through
+         * sd_card_manager_WriteRefuseReasonText(), so renumbering would change
+         * what an existing client is told. */
+        SD_REFUSE_TARGET_EXISTS,
+        /* #1124 L=C, FAIL CLOSED: the target could not be INSPECTED. A stat
+         * fault is not an absence; treating it as one is r18 finding 3, and it
+         * would let a truncation proceed beside a manifest that still
+         * describes the old bytes. */
+        SD_REFUSE_TARGET_UNREADABLE,
+        /* #1124 L=C: a manifest exists at this target's manifest name and this
+         * session cannot prove it is its own. Refused rather than deleted --
+         * r18 findings 1 and 4 are both wrong-DELETION bugs reached through a
+         * name, and C's answer to a destructive default is to refuse. */
+        SD_REFUSE_MANIFEST_NOT_OURS,
+        /* ⛔ #1124 r21 item 1: the overwrite opt-in was granted for a
+         * DIFFERENT resolved path than the one about to be truncated. The
+         * grant arrives in one command naming one target and is consumed
+         * later, on another task; if the configured directory or name moved in
+         * between, the permission is for a file nobody asked about. Refused
+         * rather than re-interpreted. Appended at the END, as above: these
+         * values cross the SCPI boundary. */
+        SD_REFUSE_AUTH_PATH_CHANGED,
+        /* RETIRED by #1367, never produced: #1124 r21 item 3's refusal when
+         * another capture's manifest recorded this exact path. The foreign-
+         * manifest scan that raised it was removed; such a write now shows up
+         * as a failed verification of the other record. Kept so the values
+         * after it do not renumber -- they cross the SCPI boundary. */
+        SD_REFUSE_FOREIGN_RECORD,
+        /* RETIRED by #1367, never produced: a manifest found by that scan
+         * could not be read or parsed. Kept for the same reason. */
+        SD_REFUSE_MANIFEST_UNPARSABLE,
+        /* ⛔ #1124 r28 AUDIT HIGH, BOTH LEGS (SCPIStorageSD.c:1119 /
+         * SdManifest.h:501): the configured directory or name contains '~', so
+         * it may be a FatFs 8.3 ALIAS. An alias names the same file as a long
+         * name while comparing textually UNEQUAL to it, and every record
+         * comparison in this row is textual -- so a session configured by
+         * alias can truncate a file another manifest records under its long
+         * name, and a session configured by alias WRITES records that a later
+         * long-named session cannot match either. Refused on the ordinary
+         * creation path too, not only for the opt-in: that was the defect.
+         * Appended at the END -- these values cross the SCPI boundary through
+         * sd_card_manager_WriteRefuseReasonText(). */
+        SD_REFUSE_NAME_ALIAS_RISK,
+        /* ⛔ #1124 r28 AUDIT HIGH (sd_card_manager.c:3894): the configured
+         * logging name ends in the manifest extension, so this session's own
+         * manifest name would be "<name>.mfst.mfst" while the DATA file it
+         * writes occupies "<name>" -- which is exactly the manifest name of a
+         * differently-configured session. One session's data file is then
+         * another's sidecar: recording `exp.csv.mfst` leaves
+         * `exp.csv.mfst.mfst` describing it, and a later `exp.csv` session
+         * recreates `exp.csv.mfst` as its own manifest while that record
+         * survives, asserting the old size and CRC over unrelated bytes. */
+        SD_REFUSE_NAME_IS_MANIFEST,
+        /* ⛔ #1124 r30 AUDIT HIGH, blind leg (SCPIStorageSD.c:1165): the
+         * configured directory or name contains non-ASCII bytes. FatFs folds
+         * case by the OEM code page and can store a PURE-ASCII 8.3 alias for
+         * such a name -- ExCvt[0x02] is 'E' in the CP437 table we ship, with
+         * no "~N" tail -- so a later session asking for that ASCII name
+         * resolves to this file through the alias while every textual record
+         * comparison says they are different. Refused on the ordinary creation
+         * path too, not only for the opt-in: creation is what manufactures the
+         * alias. Appended at the END; these values cross the SCPI boundary. */
+        SD_REFUSE_NAME_NOT_ASCII,
+        /* #1366: on the default name, every candidate up to the bound
+         * (SD_CARD_MANAGER_DEFAULT_NAME_MAX in sd_card_manager.c) is taken.
+         * Appended at the END; these values cross the SCPI boundary. */
+        SD_REFUSE_DEFAULT_NAMES_EXHAUSTED,
+        /* #1367: under a ",1" grant, a rotation-part name of the configured
+         * name is another session's file -- the first file of a session named
+         * after it, or a part of a same-named session configured in that
+         * bucket -- so the grant cannot cover truncating it. Refused at START
+         * by the part-name scan, and at the truncating open by
+         * SdPartGuard_Check. Appended at the END. */
+        SD_REFUSE_FOREIGN_PART,
     } SdWriteRefuseReason;
 
     SdWriteRefuseReason sd_card_manager_WriteRefuseReason(void);
@@ -383,7 +550,8 @@ extern "C" {
      * write had data to issue this time -- the arm is intact; retry rather
      * than treat it as failed.
      *
-     * SCPI: SYSTem:STORage:SD:FAILNext <0|1>
+     * SCPI: SYSTem:STORage:SD:FAILNext <0|1>  (2 arms the separate
+     * live-session one-shot, sd_card_manager_SetFailNextSessionWrite)
      *
      * @param arm true to arm the one-shot, false to disarm without consuming.
      */
@@ -393,6 +561,16 @@ extern "C" {
      *         false once a write has consumed it (or it was never armed).
      *         Bench/test diagnostic only -- see above. */
     bool sd_card_manager_FailNextWriteArmed(void);
+
+    /** @brief #1031: arm/disarm the one-shot that fails the next write of a
+     *         LIVE session (SYST:STOR:SD:FAILNext 2). Bench/test only; same
+     *         rails as SetFailNextWrite, without its teardown-only gate --
+     *         safe since a failed session write continues the session in its
+     *         next file part instead of truncating the current one. */
+    void sd_card_manager_SetFailNextSessionWrite(bool arm);
+
+    /** @brief #1031: true while a SetFailNextSessionWrite arm is outstanding. */
+    bool sd_card_manager_FailNextSessionWriteArmed(void);
 
     /**
      * @brief Checks if the SD card manager is busy with an active operation.
@@ -482,6 +660,17 @@ bool sd_card_manager_WriteIsStreamingLog(void);
     bool sd_card_manager_ReadBufferReady(void);
 
     /**
+     * @brief Runtime size of the SD DMA write buffer, in bytes (#1279).
+     *
+     * The size the last partition installed (sd_card_manager_SetWriteBuffer),
+     * not the compile-time ceiling SD_CARD_MANAGER_CONF_WBUFFER_SIZE. It
+     * bounds every card write the logging drain issues, and auto-balance drops
+     * it to SD_CARD_MANAGER_MIN_WBUFFER_SIZE whenever SD is not a streaming
+     * consumer, so it is half of what SCPI_RestoreIdleSdBuffers() tests.
+     */
+    uint32_t sd_card_manager_GetWriteBufferSize(void);
+
+    /**
      * @brief #703: is an SD op actively streaming into the shared SD buffer?
      *
      * True while an SD:GET read / CRC / directory LIST is in flight — the ops
@@ -545,6 +734,20 @@ bool sd_card_manager_WriteIsStreamingLog(void);
     bool sd_card_manager_GetSpaceInfo(uint64_t *freeBytes, uint64_t *totalBytes);
 
     /**
+     * @brief The card's physical capacity, from its CSD register (#1359).
+     *
+     * This is the whole card, not the mounted volume: SD:SPACe? reports the
+     * volume, which is only as large as the partition it lives in. The value
+     * is the SDSPI driver's media geometry (computed from the CSD at card
+     * init), the same number FatFs's GET_SECTOR_COUNT uses to size a new
+     * partition table.
+     *
+     * @param[out] capacityBytes  capacity in bytes; 0 on failure
+     * @return false if no card is attached or its CSD gave no capacity
+     */
+    bool sd_card_manager_GetCardCapacityBytes(uint64_t *capacityBytes);
+
+    /**
      * @brief Gets the result of the last COMPUTE_CRC operation (#306).
      *
      * Call after sd_card_manager_WaitForCompletion() (or poll while
@@ -574,6 +777,17 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      * transfer is active.
      */
     void sd_card_manager_AbortTransfer(void);
+
+    /** fw#1361 item 4: abort a GET/LIST whose reply goes to USB (a new USB
+     *  opener must not receive it). Returns true if one was running. The rest
+     *  of that reply is dropped, not padded: a tagged GET ends with no end
+     *  line, as when the transport stops accepting bytes. */
+    bool sd_card_manager_AbortUsbReply(void);
+
+    /** fw#1361 item 4: the USB reply of the current READ/LIST was abandoned
+     *  by a new USB opener; sd_card_manager_DataReadyCB sends nothing more of
+     *  it. */
+    bool sd_card_manager_UsbReplyAbandoned(void);
 
     /**
      * @brief Returns the current format operation status.
@@ -622,8 +836,15 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      *
      * @note This function is called from the context of the SD card manager's state machine.
      *       Processing within this callback should be kept minimal to prevent blocking the state machine.
+     *
+     * @return the number of bytes the transport ACCEPTED: dataLen, or fewer
+     *         when it gave up (peer stopped reading, or the requesting
+     *         connection is gone), possibly 0. It was `void`; fw#1265's tagged
+     *         GET needs it to know whether its padding and end line were
+     *         actually taken. The untagged callers ignore it, so their path is
+     *         unchanged.
      */
-    void sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen);
+    size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBuff, size_t dataLen);
 
     /**
      * @brief SD write metrics for diagnosing performance and errors.
@@ -656,6 +877,47 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      * @brief Reset SD write metrics (for session start / ClearStats).
      */
     void sd_card_manager_ResetWriteMetrics(void);
+
+    /* #914: libscpi error codes, kept as plain ints here so this header needs
+     * no SCPI dependency. SCPIInterface.c static-asserts each against the real
+     * libscpi value. Three, not one: an open failure that is really a storage
+     * outage must not be reported to the host as a missing file NAME -- that
+     * is not coarse, it is a specific wrong answer, and it undercuts the point
+     * of #914 (be MORE specific than the -200 every other SD refusal uses, not
+     * differently wrong). The mapping is SdAsyncErrorForFsError() in
+     * sd_card_manager.c. */
+    #define SD_ASYNC_ERR_FILE_NOT_FOUND   (-256)  /* SCPI_ERROR_FILE_NAME_NOT_FOUND */
+    #define SD_ASYNC_ERR_FILE_NAME_ERROR  (-257)  /* SCPI_ERROR_FILE_NAME_ERROR */
+    #define SD_ASYNC_ERR_MASS_STORAGE     (-250)  /* SCPI_ERROR_MASS_STORAGE_ERROR */
+
+    /**
+     * @brief Record a SCPI error code for a failure this task detected AFTER
+     *        the SCPI handler that armed the operation already returned OK
+     *        (e.g. a GET whose file will not open). ONE SLOT PER REPLY TARGET,
+     *        one-deep and newest-wins within a slot — see the definition in
+     *        sd_card_manager.c for why the SD task cannot push into a scpi_t's
+     *        error queue directly, and why the slots are per-transport.
+     * @param scpiError   A negative libscpi error code (SD_ASYNC_ERR_*).
+     * @param target      Which transport's reply this failure belongs to.
+     * @param generation  The TCP connection generation the operation was armed
+     *                    for (settings->replyGeneration, #599); 0 for USB.
+     */
+    void sd_card_manager_LatchAsyncError(int32_t scpiError,
+                                         sd_card_manager_reply_target_t target,
+                                         uint32_t generation);
+
+    /**
+     * @brief Take and clear the pending deferred error for `target`, if any.
+     *        Called once per command boundary by SCPI_DrainDeferredSdError.
+     * @param target      The caller's transport.
+     * @param generation  The caller's CURRENT connection generation
+     *                    (wifi_tcp_server_GetConnGeneration()); 0 for USB.
+     * @return The latched code, or 0 if nothing is pending for `target` or the
+     *         pending one belongs to a previous connection — in which case it
+     *         is DISCARDED, not held, since it can never match again.
+     */
+    int32_t sd_card_manager_TakeAsyncError(sd_card_manager_reply_target_t target,
+                                           uint32_t generation);
 
     /* Provide C++ Compatibility */
 #ifdef __cplusplus

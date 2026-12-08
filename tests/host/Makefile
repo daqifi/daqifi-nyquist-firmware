@@ -12,10 +12,57 @@
 
 CC       ?= gcc
 CFLAGS   ?= -std=c11 -Wall -Wextra -O0 -g
+
+# ⛔ AN UNREGISTERED TEST IS AN UNUSED STATIC FUNCTION, so make it a BUILD
+# ERROR (#1233 r1). TEST(name) expands to `static void name(void)`, so a TEST
+# that main() never RUNs is exactly what -Wunused-function reports -- and a
+# defined-but-never-run test is not a test: #1018's property test was added
+# without its RUN line and the suite stayed green at 8 tests, its assertions
+# AND its negative control never executing while the run reported "0 failed".
+# An audit found that, not the suite.
+#
+# Measured before enabling: a full clean build of this directory emits ZERO
+# unused-function warnings today, so this promotes nothing that currently
+# exists. `+=` rather than editing the line above, so the flag survives a
+# CFLAGS override from the environment -- the guard should not be the thing a
+# caller can switch off by accident.
+CFLAGS += -Werror=unused-function
 FW_UTIL  := ../../firmware/src/Util
+
+# #1055 (operator ruling 5->A): the session-end loss summary was ONE 212-byte
+# LOG_E against Logger's 125-byte content ceiling, and Logger truncates the
+# TAIL -- so the breakdown AND the "(all post-grace)" qualifier were what an
+# operator lost. Split into three lines; this target measures all three.
+SUMBUDGET_BIN  := run_1055_tests
+SCPISD_START_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
+STREAMING_SRC  := ../../firmware/src/services/streaming.c
+LOGGER_HDR     := ../../firmware/src/Util/Logger.h
+APP_FREERTOS_SRC := ../../firmware/src/app_freertos.c
+# Read out of the real Logger.h, never hand-copied: this whole test is an
+# assertion about a budget, and a budget checked against a stale capacity
+# checks nothing. Empty is fatal in the recipe.
+LOG_MSG_SIZE   := $(shell sed -n 's/^[[:space:]]*#define[[:space:]]\{1,\}LOG_MESSAGE_SIZE[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' ../../firmware/src/Util/Logger.h | head -1)
 FW_ADC   := ../../firmware/src/HAL/ADC
 FW_SVC   := ../../firmware/src/services
 INCLUDES := -Istubs -I$(FW_UTIL)
+
+# PR firmware#1153: NVM1153_BIN must be assigned here, ahead of the `run:`
+# target below -- a target's PREREQUISITE list is expanded immediately when
+# make reads that line (unlike a recipe body, which expands lazily at
+# execution time), so a `:=` assignment appearing textually AFTER `run:`
+# would still be empty at the point `run:`'s prerequisite list is parsed,
+# silently dropping this binary from the dependency graph (the recipe line
+# `./$(NVM1153_BIN)` would still expand correctly by then, giving a
+# confusing "No such file or directory" instead of a build). Every other
+# _BIN variable in this file (SEQ908_BIN, USECALTYPE_BIN, SUMBUDGET_BIN, ...)
+# follows the same rule -- assigned near the top, built wherever.
+NVM_SRC     := ../../firmware/src/HAL/NVM/nvm.c
+NVM1153_BIN := run_1153_tests
+# #1206: the REAL nvm.c compiled against stubs/nvm_1206. `?=` so a review can
+# point it at another revision of the file (e.g. origin/main's, to watch the
+# test go red) without editing this Makefile.
+NVM1206_BIN := run_1206_tests
+NVM1206_SRC ?= $(NVM_SRC)
 
 BIN := run_tests
 UUT := CircularBuffer_uut.c
@@ -81,6 +128,29 @@ SD_BENCH_SRC := ../../firmware/src/services/SCPI/SCPIStorageSD.c
 # if the function ever contains a string literal rather than hashing text it
 # might have mangled. It contains none today (pure control flow).
 ARM_BIN := run_971_tests
+FORCEGATE_BIN := run_756_tests
+SDSPI_DRV_SRC := ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi.c
+
+# #1217: an abandoned CMD24/CMD25 left the card storing bus traffic over FAT
+# sectors. Two binaries:
+#  - SDCRC_BIN: the CRCs against published vectors. drv_sdspi_crc.h is
+#    header-only and Harmony-free, like FixedPointFmt.h, so no stubs.
+#  - SDWRITE_BIN: the REAL driver sources, not a re-implementation, against a
+#    model of DRV_SPI and of an SPI-mode card, with faults injected at the SPI
+#    layer. Unlike $(FORCEGATE_BIN) this needs no shape pins, because it runs the
+#    code itself. stubs/sdspi_1217/ goes first on the include path, then the
+#    driver's own headers. The driver TU is built with warnings off and on its
+#    own: it is vendored code on a platform it was not written for.
+SDCRC_BIN := run_1217_crc_tests
+SDWRITE_BIN := run_1217_abandoned_write_tests
+SDWRITE_UUT_OBJ := run_1217_driver_uut.o
+SDSPI_SRC_DIR := ../../firmware/src/config/default/driver/sdspi/src
+SDSPI_CRC_HDR := ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi_crc.h
+SDSPI_IFACE_SRC := ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi_driver_interface.c
+SDSPI_LOCAL_HDR := ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi_local.h
+SDSPI_PUBLIC_HDR := ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
+SDWRITE_INCLUDES := -Istubs/sdspi_1217 -I../../firmware/src/config/default
+SDWRITE_STUBS := $(wildcard stubs/sdspi_1217/*.h stubs/sdspi_1217/*/*.h stubs/sdspi_1217/*/*/*.h)
 SD_ARM_HELPER := SD_ArmOrRefuseWithCleanup
 SD_ARM_HELPER_SHA := 48fc182fdf552b9a5cb860d7dc16821212874f734d9504d68fd110c75c97ee9f
 
@@ -130,7 +200,85 @@ SUSPEND_BIN := run_953_tests
 # block's `goto __exit;`, BEHAVIOURALLY rather than by noticing a token went
 # missing.
 FAILNEXT_BIN := run_981_tests
+ARMREFUSE_BIN := run_936_tests
 SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
+# #1124: the canonical-join ledger's expected counts, as ONE definition each.
+#
+# ⛔ r21: THESE EXIST BECAUSE THE CHECK AND ITS DIAGNOSTIC HAD ALREADY
+# DRIFTED. r20 moved the counts 9 -> 8 in the `test` expression and left the
+# echo saying "expected 9". The pin then failed while printing three lines that
+# all agreed with their stated expectations -- so the one artifact whose job is
+# to explain the failure actively pointed away from it, and cost a round-trip to
+# re-derive. A hand-copied expectation in a message is a second source of truth;
+# there is now one, substituted into both.
+# ⛔⛔ #1124 r26: THE [SD1124] TOKEN PARTITION, as three DISJOINT classes.
+#
+# conv-ts asked for a pin that the classes are disjoint and that every site's
+# token falls in exactly one, so a client can decide what a line MEANS from the
+# token alone rather than from a snapshot of the source.
+#
+# ⚠ TWO CORRECTIONS to the partition as it was reported to me, both verified by
+# enumerating the preprocessed sources rather than trusting the summary:
+#   - `scope` was MISSING from it, and it is 7 of the 25 sites -- the grant-scope
+#     refusals added across r22-r25 (separator, tilde, bucket dir,
+#     non-canonical dir, non-ASCII, empty operand). A partition that omits a
+#     class is not a partition.
+#   - `note` was grouped with the FAULTS. It is neither: it means THIS LINE IS
+#     NOT A REFUSAL, and a client treating it as a fault reports a failure where
+#     none happened -- the fail-open-in-the-other-direction that made `note`
+#     necessary in the first place.
+#
+# Hence three classes:
+#   NOT-A-REFUSAL  informational; no refusal occurred
+#   FAULT          we could not DETERMINE the answer, so we refused
+#   POLICY         we determined the answer, and it is a refusal
+SD1124_TOK_NOTE   := note
+SD1124_TOK_FAULT  := unparsable unreadable
+SD1124_TOK_POLICY := alias authpath exists mfstname nonascii notafile notours ourpart scope
+
+# ⛔ 9 -> 10 at #1124 r30 (RESIDUAL 2 CLOSED, audit HIGH :3311 x3 rounds):
+# sd_ScanBaseAndNameSubdir builds `<base>/<the configured name's subdirectory
+# chain>` so the foreign scan reads the directory a filename-with-separators
+# actually places manifests in. CLASSIFICATION: canonicalisation-DEPENDENT and
+# already correct -- it takes SdManifest_CanonicalDirLen(base) and formats
+# "%.*s/%.*s", so it is the ordinary canonical-join class and moves BOTH
+# counters, which is what this ledger expects of a well-formed new site.
+# 10 -> 8 at #1367: the foreign scan's two joins left with it
+# (sd_ScanOneDirectory's manifest path and r30's sd_ScanBaseAndNameSubdir).
+SD1124_CANON := 8
+# ⛔⛔ r22: THE TWO COUNTERS NOW LEGITIMATELY DIVERGE, and that needs saying
+# out loud because this ledger's whole premise was that they move TOGETHER --
+# "a new site moving only ONE of them is the defect this pin exists to catch".
+#
+# r22's audit fix (:2930) scans the PARENT when the configured directory is
+# itself a rotation bucket, and to find the parent sd_ScanForeignManifests
+# needs the directory's CANONICAL LENGTH for arithmetic -- it walks back to the
+# last separator -- and then formats nothing. So it is the first site to use
+# the accessor WITHOUT a join: accessor +1, joins +0.
+#
+# The invariant is unharmed, because the invariant was never "the counts are
+# equal". It is "every JOIN goes through the accessor", and 9 joins with 10
+# accessor calls still satisfies it; the extra call is a consumer of the
+# canonical length, not a producer of a path. Equality was a useful proxy while
+# every caller was a join, and this is where the proxy stops holding. If a
+# future edit makes joins EXCEED the accessor count, that is still the defect.
+# 10 -> 11 at r30, the accessor call in that same join -- see SD1124_CANON.
+# 11 -> 12 at r40 (finding 2): sd_NextTargetDirLessOneBucket takes the
+# configured directory's canonical length to locate its OWN bucket component
+# ("<dir>/" is dirLen + 1 bytes) and formats nothing from it -- the r22 class,
+# accessor +1, joins +0. Its paths come from sd_BuildBucketPath, which is
+# already one of the counted canonical joins.
+# 12 -> 8 at #1367: the scan's four accessor calls left with it -- its two
+# joins (see SD1124_CANON) and its two join-free length uses (r22's parent
+# walk in sd_ScanForeignManifests, r40's sd_NextTargetDirLessOneBucket). Joins
+# and accessor calls are equal again.
+# 8 -> 9 later in #1367: the ",1" foreign-part test at the truncating open
+# (sd_TargetSafeToOpenForWrite) passes the configured directory's canonical
+# length to SdPartGuard_Check, which only COMPARES it with the target's
+# directory and formats nothing from it -- the r22 class, accessor +1, joins
+# +0. The named-target path beside it is built by generateFilename, already
+# one of the counted canonical joins.
+SD1124_ACC   := 9
 
 # #981 (post-audit): compiles and RUNS the ENTIRE real SDCardWrite() --
 # signature through closing brace, extracted verbatim from $(SD_MANAGER_SRC)
@@ -350,6 +498,8 @@ LIBSCPI_HDRS := $(wildcard $(LIBSCPI_DIR)/inc/scpi/*.h) $(wildcard $(LIBSCPI_DIR
 SCPI_INTERFACE_H := ../../firmware/src/services/SCPI/SCPIInterface.h
 SCPI_INTERFACE_C := ../../firmware/src/services/SCPI/SCPIInterface.c
 USBCDC_SRC := ../../firmware/src/services/UsbCdc/UsbCdc.c
+WIFI_MGR_SRC := ../../firmware/src/services/wifi_services/wifi_manager.c
+APSTA1060_BIN := run_1060_tests
 WIFI_TCP_SRC := ../../firmware/src/services/wifi_services/wifi_tcp_server.c
 # #1056 (was #913): the spin-then-vTaskDelay(1) wait loop UserSpi.c,
 # UserUart.c and UserI2c.c all use. It now exists ONCE, in
@@ -473,9 +623,60 @@ FW_LOG_C  := $(FW_UTIL)/Logger.c
 # they cannot be extracted) and exist to prove the test can fail.
 SDLOG1029_BIN := run_1029_tests
 SDLOG1029_GEN := gen_1029_log_budget.h
+
 SD_MGR_SRC    := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 SD_MGR_HDR    := ../../firmware/src/services/sd_card_services/sd_card_manager.h
 PYTHON        ?= python3
+# #1039: four more LOG_E messages cut by the SAME Util/Logger.c message frame
+# $(SDLOG_BIN) above measures #1000's site against -- in app_freertos.c,
+# SCPIADC.c and wifi_manager.c. Same host-testability situation (none of those
+# three is includable here, and neither is Logger.c, which pulls in FreeRTOS),
+# so this test also mirrors LogMessageFormatImpl and runs the REAL texts
+# through it. Independent of $(SDLOG_BIN)/$(GEN_1000): different sites,
+# separate extraction, its own mirror -- a mistake in one does not become the
+# other's baseline.
+#
+# The extraction is a Python generator rather than the sed/grep pipeline
+# $(SDLOG_BIN) uses, because three of these four format strings are
+# concatenated across physical lines and a shell one-liner cannot reassemble
+# one without risking a FRAGMENT -- and a fragment understates a message's
+# length, which passes every assertion in the test while checking nothing.
+# gen_1039_log_budget.py anchors each site on the CODE that gates it (never on
+# the message text: a re-word must re-MEASURE, not fail the build), requires
+# the anchor to be unique, refuses a literal run that is not followed by ','
+# or ')', and pins each site's conversion signature so a changed substitution
+# count re-derives the worst case instead of being measured with stale
+# arguments. It exits non-zero with a named diagnostic on any of that.
+#
+# WHAT IT SHARES WITH tools/lint/log_budget.py, AND WHAT IT MUST NOT.
+#
+# ⛔ An earlier revision of this comment said it "deliberately does NOT reuse
+# tools/lint/log_budget.py's parser". That stopped being true, on purpose, and
+# the comment outlived the decision -- so read the split precisely:
+#
+#   * the MEASUREMENT is not shared, and must never be. That tool is the
+#     static gate, and it MODELS truncation; this test's value is running the
+#     real strings through real vsnprintf. The model must not sit on both
+#     sides of the check.
+#   * the CEILING READER is shared, and must be. `LOG_MESSAGE_SIZE - 2` and
+#     the min() clamp are two integers transcribed out of Logger.c, with one
+#     right answer, so two readers can only agree or be wrong -- and they
+#     silently disagreed twice (codex audit on #1110 r4 and r5).
+#
+# $(LOG_BUDGET_GATE) is therefore a REAL BUILD INPUT of $(LOG1039_GEN), not a
+# neighbouring tool. It is listed as a prerequisite below and in
+# host-tests.yml's path filters; `gen_1039_log_budget.py --self-test` asserts
+# both of those registrations still exist, so the edge cannot be dropped
+# silently the way it was when the seam was first added (r5 finding 4).
+LOG1039_BIN := run_1039_tests
+LOG1039_GEN := gen_1039_log_budget.h
+FW_APP_SRC  := ../../firmware/src/app_freertos.c
+FW_ADC_SCPI := ../../firmware/src/services/SCPI/SCPIADC.c
+FW_WIFI_SRC := ../../firmware/src/services/wifi_services/wifi_manager.c
+# Imported by gen_1039_log_budget.py at run time (see _gate()). Same shape as
+# $(CDEF) below: a tools/lint module a host-test target genuinely reads.
+LOG_BUDGET_GATE := ../../tools/lint/log_budget.py
+PYTHON      ?= python3
 
 # #1039 (PR #1116, split from the parked #1110): the four LOG_E messages
 # #1039 shortened, measured against the SAME ceiling $(SDLOG_BIN) measures --
@@ -522,6 +723,397 @@ LOGCEIL_SRC3 := ../../firmware/src/services/wifi_services/wifi_manager.c
 # instead of arithmetic.
 RECIPES := Makefile
 
+# #924: the per-session SD integrity manifest. Same category as AD7609_BIN and
+# JSONESC_BIN -- the pure text operations were split into
+# firmware/src/Util/SdManifest.h so this test compiles the REAL header rather
+# than a copy of its shape (sd_card_manager.c is not includable on a host:
+# Harmony, FreeRTOS, FatFs and the whole board graph). CRC32.c is LINKED IN
+# for the same reason it needs no stub -- it includes nothing but its own
+# header -- so the accumulation claims are made against the real implementation
+# too, not a reference one.
+#
+# It DOES carry grep guards, and they pin something the two targets above have
+# no equivalent of. The suite proves the two pieces are correct; it cannot see
+# whether sd_card_manager.c still USES them. Two things would silently void the
+# whole feature while leaving every assertion here green:
+#   - the running CRC stops being folded in SDCardWrite(), the single funnel
+#     every stream-file byte passes through, so the recorded CRC covers only
+#     part of the file;
+#   - lines stop being rendered through SdManifest_FormatLine, so the format
+#     this suite pins is no longer the format written to the card.
+# Both are exactly the "test passes against a model the firmware no longer
+# has" failure the guards elsewhere in this file exist for, so they fail the
+# BUILD rather than being left to the bench.
+MANIFEST_BIN := run_924_tests
+GATE1124_BIN := run_1124_tests
+# #1124 r40 finding 3: the REAL rotation-suffix parse, spliced verbatim out of
+# $(SD_MANAGER_SRC) by splice_c_funcs.py and run against a host filesystem
+# stand-in -- behaviour, not a model and not a text pin. See
+# test_1124_r40_real_scan.c. (Finding 2's scan-directory functions left with
+# the foreign-manifest scan, #1367.)
+REALSCAN1124_BIN := run_1124_r40_real_scan
+REALSCAN1124_GEN := gen_1124_r40_splice.h
+REALSCAN1124_FUNCS := sd_leafExtension sd_NameIsRotationPartOfExistingManifest
+# #1368: the stale-manifest inspector, run for real (see test_1368_inspector_real.c).
+INSP1368_GEN := gen_1368_inspector_splice.h
+INSP1368_BIN := run_1368_inspector_real
+# #1124 r11 finding 4: the bucket-name prefix the test's guard must match, read
+# out of the REAL sd_card_manager.h at parse time. A hand-copied constant that
+# drifts keeps PASSING while checking nothing -- and this guard's correctness is
+# exactly "the prefix checked here is the prefix buckets are named with". Empty
+# is fatal in the recipe below, never a default.
+SD_BUCKET_PREFIX := $(shell sed -n 's/^[[:space:]]*#define[[:space:]]\{1,\}SD_CARD_MANAGER_BUCKET_PREFIX[[:space:]]\{1,\}\("[^"]*"\).*/\1/p' ../../firmware/src/services/sd_card_services/sd_card_manager.h | head -1)
+SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
+# =====================================================================
+# ⛔ PLACED AFTER `RECIPES := Makefile` ON PURPOSE, and the first version of
+# this block was not. make expands a prerequisite list when it READS the
+# rule, so with the rule above that assignment `$(RECIPES)` expanded to
+# NOTHING: the guard silently stopped re-running when its own recipe changed.
+# Caught by tools/lint/make_prereq_audit.py in CI, not by anything local --
+# the rule looked correct and the suite passed.
+# =====================================================================
+# #1231: the clamp-report latch.
+#
+# The sample-queue clamp used to LOG_E on every stream start on a healthy
+# device; it now reports only when the clamp CHANGES. The property is a
+# SEQUENCE over calls -- report once, re-report when the request changes,
+# re-report after the clamp lifts -- so it is not visible to a check that
+# looks at one call.
+#
+# ⭐ THE REAL PREDICATE IS SPLICED, NOT MODELLED. AInSample.c is not
+# host-includable (FreeRTOS queues, semaphores, the board graph), which is why
+# almost everything else in this directory has to model its subject. But
+# ClampReportDue() is six lines over one caller-owned size_t with no includes
+# of its own, so it escapes that and is tested AS ITSELF -- the same
+# arrangement #1201 used for StopRequestedSince().
+#
+# The range is the signature line through the next line starting in column 0
+# with '}'. The bound is deliberately LOOSE: a tight line count would fail the
+# BUILD on exactly the source changes this binary exists to catch by RUNNING
+# the code, turning a behavioural verdict back into a text-shape one (the #981
+# lesson, which cost two review rounds there).
+# #1366: the default-name walk. Compiles the REAL Util/SdDefaultName.h, the
+# header sd_card_manager.c's open path calls; only the four filesystem
+# questions are faked. Header-only, so no generated extract and no pin.
+DEFNAME1366_BIN := run_1366_tests
+
+$(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefaultName.h $(FW_UTIL)/SdPartScan.h $(FW_UTIL)/SdManifest.h $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DEFNAME1366_BIN) test_1366_default_name.c
+
+# #1367: the part-name scan and the ",1" foreign-part test. Compiles the REAL
+# Util/SdPartScan.h; only the filesystem is faked. One case per row of the
+# cross-layout table in docs/SD_SUBSYSTEM.md. Header-only, so no extract.
+PARTSCAN1367_BIN := run_1367_tests
+
+$(PARTSCAN1367_BIN): test_1367_part_scan.c test_framework.h $(FW_UTIL)/SdPartScan.h $(FW_UTIL)/SdDefaultName.h $(FW_UTIL)/SdManifest.h $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(PARTSCAN1367_BIN) test_1367_part_scan.c
+
+CLAMP1231_BIN := run_1231_tests
+CLAMP1231_GEN := gen_1231_clamp_latch.h
+CLAMP1231_SRC := ../../firmware/src/state/data/AInSample.c
+
+$(CLAMP1231_BIN): test_1231_clamp_report_latch.c test_framework.h \
+                  $(CLAMP1231_SRC) $(RECIPES)
+	@sed -n '/^static inline bool ClampReportDue(size_t needed, bool clamped,/,/^}/p' \
+	     $(CLAMP1231_SRC) | tr -d '\r' > $(CLAMP1231_GEN)
+	@lines=`wc -l < $(CLAMP1231_GEN) | tr -d ' '`; \
+	 last=`tail -1 $(CLAMP1231_GEN) | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 4 && test "$$lines" -le 40 && test "$$last" = "}" \
+	  || { echo "ERROR: could not splice ClampReportDue() out of"; \
+	       echo "       $(CLAMP1231_SRC): got $$lines line(s) ending in '$$last'."; \
+	       echo "       0 lines means the signature was reworded or is no"; \
+	       echo "       longer at column 0; a run to EOF means its closing"; \
+	       echo "       brace left column 0. Either way"; \
+	       echo "       test_1231_clamp_report_latch.c would compile against"; \
+	       echo "       nothing, and a test that tests nothing must not pass."; \
+	       rm -f $(CLAMP1231_GEN); exit 1; }
+	@# The latch is only a fix if the LOG_E is actually behind it. The splice
+	@# above proves the predicate exists; this proves the call site uses it,
+	@# which no host test can see. Comment-stripped via the compiler, because
+	@# the prose around this fix names the identifier repeatedly.
+	@gated=`$(CC) -fpreprocessed -E $(CLAMP1231_SRC) 2>/dev/null \
+	   | tr '\n' ' ' \
+	   | grep -coE 'if \( *ClampReportDue *\(' || true`; \
+	if [ "$$gated" -lt 1 ]; then \
+	   echo "FAIL: #1231 -- AInSample.c no longer GATES its resize-skip LOG_E"; \
+	   echo "      on ClampReportDue(). The predicate can be perfectly correct"; \
+	   echo "      while the log line fires unconditionally beside it, and the"; \
+	   echo "      host test cannot see the call site. Found $$gated gated"; \
+	   echo "      call(s), expected at least 1."; \
+	   exit 1; \
+	fi
+	$(CC) $(CFLAGS) -o $(CLAMP1231_BIN) test_1231_clamp_report_latch.c
+
+# #1349: the sample-queue grow needs a contiguous fit, decided before the delete.
+#
+# QueueGrowFits() is spliced verbatim out of AInSample.c. The second half
+# proves the call site: the decision must be MADE with the largest free block
+# and must come BEFORE vQueueDelete, which no host test can see.
+GROW1349_BIN := run_1349_tests
+GROW1349_GEN := gen_1349_queue_grow.h
+GROW1349_SRC := ../../firmware/src/state/data/AInSample.c
+
+$(GROW1349_BIN): test_1349_queue_grow_contiguous.c test_framework.h \
+                 $(GROW1349_SRC) $(RECIPES)
+	@sed -n '/^static inline bool QueueGrowFits(size_t slots, size_t slotBytes,/,/^}/p' \
+	     $(GROW1349_SRC) | tr -d '\r' > $(GROW1349_GEN)
+	@lines=`wc -l < $(GROW1349_GEN) | tr -d ' '`; \
+	 last=`tail -1 $(GROW1349_GEN) | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 4 && test "$$lines" -le 20 && test "$$last" = "}" \
+	  || { echo "ERROR: could not splice QueueGrowFits() out of"; \
+	       echo "       $(GROW1349_SRC): got $$lines line(s) ending in '$$last'."; \
+	       rm -f $(GROW1349_GEN); exit 1; }
+	@# Call-site pin, comment-stripped via the compiler. Scoped to the body of
+	@# AInSampleList_InitializeExternal (another function also deletes a queue),
+	@# whitespace and line breaks tolerated. In that body: the ARGUMENTS of
+	@# QueueGrowFits (3rd freeHeap, 4th the largest free block), a
+	@# vPortGetHeapStats(&heapStats) BEFORE the guard, and the ONE
+	@# vQueueDelete(analogInputsQueue) AFTER it.
+	@body=`$(CC) -fpreprocessed -E $(GROW1349_SRC) 2>/dev/null | tr -d '\r' \
+	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' \
+	   | tr -s '[:space:]' ' '`; \
+	 deletes=`echo "$$body" | grep -o 'vQueueDelete' | wc -l | tr -d ' '`; \
+	 test "$$deletes" = 1 \
+	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *analogInputsQueue *\)' \
+	  || { echo "FAIL: #1349 -- AInSampleList_InitializeExternal no longer decides on"; \
+	       echo "      QueueGrowFits(maxSize, .., freeHeap, heapStats.xSizeOfLargestFreeBlockInBytes)"; \
+	       echo "      after vPortGetHeapStats(&heapStats) and before its single vQueueDelete"; \
+	       echo "      (vQueueDelete count in the function: $$deletes)."; \
+	       rm -f $(GROW1349_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(GROW1349_BIN) test_1349_queue_grow_contiguous.c
+
+# #1353: SYSTem:POWer:STATe passes the mid-stream gate only with the value 0.
+# Compiles the REAL decision (SCPIGateValue.h, included as-is) and drives it
+# with 0, 1, 2 and the spellings that must not slip through.
+STANDBY1353_BIN := run_1353_standby_tests
+STANDBY1353_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
+
+$(STANDBY1353_BIN): test_1353_standby_value.c test_framework.h \
+                    $(STANDBY1353_HDR) $(RECIPES)
+	$(CC) $(CFLAGS) -o $(STANDBY1353_BIN) test_1353_standby_value.c
+
+# #1279: SD operations restore the idle SD buffers a non-SD stream shrank.
+#
+# The REAL sizing (Streaming_ComputeAutoBuffers, streaming.c) and the REAL
+# predicate (SdIdleRestoreDue, SCPIInterface.c) are spliced verbatim and run
+# together, so the test asserts the predicate fires on exactly the partitions
+# the sizing leaves behind -- after a WiFi or USB-only stream, not after an SD
+# one. The real #defines they use come out of headers that are not
+# host-includable (sd_card_manager.h, UsbCdc.h, streaming.h).
+#
+# The call sites -- SD:BENCHmark and SD:GET asking before they arm, BENCHmark
+# refusing on failure, the helper's claim/re-ask/re-partition/release order --
+# are not host-compilable, so check_1279_sd_idle_restore.py pins them against
+# the real source, function-scoped, after its own --self-test shows each pin
+# can fail. On a tree without the fix the splice below finds no
+# SdIdleRestoreDue and fails the build, and the call-site check fails too.
+SDIDLE1279_BIN := run_1279_tests
+SDIDLE1279_AUTOBUF := gen_1279_autobuf.h
+SDIDLE1279_DUE := gen_1279_due.h
+SDIDLE1279_DEFS := gen_1279_defs.h
+SDIDLE1279_SD_HDR := ../../firmware/src/services/sd_card_services/sd_card_manager.h
+SDIDLE1279_USB_HDR := ../../firmware/src/services/UsbCdc/UsbCdc.h
+SDIDLE1279_STREAM_HDR := ../../firmware/src/services/streaming.h
+
+$(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
+                   check_1279_sd_idle_restore.py $(STREAMING_SRC) \
+                   $(SCPISD_START_SRC) $(SD_BENCH_SRC) $(SDIDLE1279_SD_HDR) \
+                   $(SDIDLE1279_USB_HDR) $(SDIDLE1279_STREAM_HDR) \
+                   $(FW_UTIL)/StreamingBufferPool.h $(FW_UTIL)/CoherentPool.h \
+                   $(RECIPES)
+	@splice() { \
+	   sed -n "/^$$2(/,/^}/p" "$$1" | tr -d '\r' > "$$3"; \
+	   lines=`wc -l < "$$3" | tr -d ' '`; \
+	   last=`tail -1 "$$3" | tr -d '[:space:]'`; \
+	   test "$$lines" -ge 4 && test "$$lines" -le 200 && test "$$last" = "}" \
+	   || { echo "ERROR: #1279 -- could not splice '$$2' out of $$1:"; \
+	        echo "       got $$lines line(s) ending in '$$last'. 0 lines means it"; \
+	        echo "       is absent or its signature left column 0 -- on a tree"; \
+	        echo "       without the #1279 fix SdIdleRestoreDue does not exist."; \
+	        rm -f "$$3"; return 1; }; \
+	 }; \
+	 splice $(STREAMING_SRC) "void Streaming_ComputeAutoBuffers" $(SDIDLE1279_AUTOBUF) || exit 1; \
+	 splice $(SCPISD_START_SRC) "static bool SdIdleRestoreDue" $(SDIDLE1279_DUE) || exit 1
+	@{ grep -hE '^#define (SD_CARD_MANAGER_CONF_WBUFFER_SIZE|SD_CARD_MANAGER_MIN_WBUFFER_SIZE|SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE)[[:space:]]' $(SDIDLE1279_SD_HDR); \
+	   grep -hE '^#define USBCDC_DMA_WBUFFER_MIN[[:space:]]' $(SDIDLE1279_USB_HDR); \
+	   grep -hE '^#define WIFI_DMA_MIN[[:space:]]' $(SDIDLE1279_STREAM_HDR); } \
+	   | tr -d '\r' | sed 's://.*$$::' > $(SDIDLE1279_DEFS)
+	@n=`grep -c '^#define' $(SDIDLE1279_DEFS)`; \
+	 if [ "$$n" -ne 5 ]; then \
+	   echo "ERROR: #1279 -- expected 5 #defines in $(SDIDLE1279_DEFS), got $$n."; \
+	   rm -f $(SDIDLE1279_DEFS); exit 1; \
+	 fi
+	@python3 check_1279_sd_idle_restore.py --self-test >/dev/null \
+	  || { python3 check_1279_sd_idle_restore.py --self-test; exit 1; }
+	@python3 check_1279_sd_idle_restore.py >/dev/null \
+	  || { python3 check_1279_sd_idle_restore.py; exit 1; }
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1279_sd_idle_buffer_restore.c
+
+# #1279 (audit finding 1): the idle restore must not discard queued output.
+#
+# The re-partition resets the USB and TCP output rings, and an SD command's
+# restore runs while an earlier reply of the same message (libscpi flushes only
+# at message end) or the command's own echo can still be queued. The REAL
+# SCPI_RestoreIdleSdBuffers and SdIdleRestoreDue are spliced verbatim and run
+# against a model of the two rings in which the re-partition loses whatever is
+# still queued. Unlike run_1279_tests this splice also succeeds on a tree
+# without the fix (both functions exist there), so the failure on such a tree
+# is behavioural: the loss assertions fire. The refusal inside
+# PrepareStreamingBuffers is pinned by check_1279_sd_idle_restore.py, which
+# run_1279_tests runs.
+OUT1279_BIN := run_1279_output_tests
+OUT1279_GATE_SRC := ../../firmware/src/services/SCPI/SCPICmdGate.c
+OUT1279_DUE := gen_1279_out_due.h
+OUT1279_RESTORE := gen_1279_out_restore.h
+OUT1279_DEFS := gen_1279_out_defs.h
+
+$(OUT1279_BIN): test_1279_restore_keeps_queued_output.c test_framework.h \
+                $(OUT1279_GATE_SRC) ../../firmware/src/services/SCPI/SCPICmdGate.h \
+                $(SCPISD_START_SRC) $(SDIDLE1279_SD_HDR)
+	@splice() { \
+	   sed -n "/^$$2(/,/^}/p" "$$1" | tr -d '\r' > "$$3"; \
+	   lines=`wc -l < "$$3" | tr -d ' '`; \
+	   last=`tail -1 "$$3" | tr -d '[:space:]'`; \
+	   test "$$lines" -ge 4 && test "$$lines" -le 200 && test "$$last" = "}" \
+	   || { echo "ERROR: #1279 -- could not splice '$$2' out of $$1:"; \
+	        echo "       got $$lines line(s) ending in '$$last'."; \
+	        rm -f "$$3"; return 1; }; \
+	 }; \
+	 splice $(SCPISD_START_SRC) "static bool SdIdleRestoreDue" $(OUT1279_DUE) || exit 1; \
+	 splice $(SCPISD_START_SRC) "bool SCPI_RestoreIdleSdBuffers" $(OUT1279_RESTORE) || exit 1
+	@grep -hE '^#define (SD_CARD_MANAGER_CONF_WBUFFER_SIZE|SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE)[[:space:]]' $(SDIDLE1279_SD_HDR) \
+	   | tr -d '\r' | sed 's://.*$$::' > $(OUT1279_DEFS)
+	@n=`grep -c '^#define' $(OUT1279_DEFS)`; \
+	 if [ "$$n" -ne 2 ]; then \
+	   echo "ERROR: #1279 -- expected 2 #defines in $(OUT1279_DEFS), got $$n."; \
+	   rm -f $(OUT1279_DEFS); exit 1; \
+	 fi
+	$(CC) $(CFLAGS) -Istubs/cmdgate_1279 -I$(FW_SVC)/SCPI -o $@ test_1279_restore_keeps_queued_output.c $(OUT1279_GATE_SRC)
+
+# #1279 (codex r3): the coherent-pool reset/alloc and the WINC staging-buffer
+# swap are ONE step with the scheduler suspended, and the WINC driver says
+# whether it is mid-transfer. The REAL wdrv_winc_spi.c and CoherentPool.c are
+# compiled in, and the REAL SCPI_SwapCoherentDmaBuffers is spliced verbatim, so
+# on a tree without the fix the splice finds no function and the build fails.
+# WINC_SPI_SRC / WINC_SWAP_SRC are overridable so a mutation can point the test
+# at a deliberately broken copy (see the PR body for the mutants run).
+WINCSWAP1279_BIN := run_1279_winc_swap_tests
+WINCSWAP1279_GEN := gen_1279_swap.h
+WINC_SPI_SRC ?= ../../firmware/src/config/default/driver/winc/dev/spi/wdrv_winc_spi.c
+WINC_SWAP_SRC ?= ../../firmware/src/services/SCPI/SCPIInterface.c
+USB_SWAP_SRC ?= ../../firmware/src/services/UsbCdc/UsbCdc.c
+SD_SWAP_SRC ?= ../../firmware/src/services/sd_card_services/sd_card_manager.c
+$(WINCSWAP1279_BIN): test_1279_winc_swap.c test_framework.h $(WINC_SPI_SRC) $(WINC_SWAP_SRC) $(USB_SWAP_SRC) $(SD_SWAP_SRC) \
+                     $(FW_UTIL)/CoherentPool.c $(FW_UTIL)/CoherentPool.h \
+                     stubs/wincspi_1279/osal/osal.h stubs/wincspi_1279/driver/spi/drv_spi.h \
+                     stubs/wincspi_1279/Util/Logger.h stubs/wincspi_1279/wdrv_winc_common.h
+	@spl() { sed -n "/^$$1(/,/^}/p" $$2 | tr -d '\r'; }; \
+	 { spl "bool UsbCdc_DmaSwapAcquire" $(USB_SWAP_SRC); spl "void UsbCdc_DmaSwapCommitAndRelease" $(USB_SWAP_SRC); \
+	   spl "void UsbCdc_DmaSwapRelease" $(USB_SWAP_SRC); } > gen_1279_usb.h; \
+	 { spl "bool sd_card_manager_DmaSwapAcquire" $(SD_SWAP_SRC); spl "void sd_card_manager_DmaSwapCommitAndRelease" $(SD_SWAP_SRC); \
+	   spl "void sd_card_manager_DmaSwapRelease" $(SD_SWAP_SRC); } > gen_1279_sd.h; \
+	 test "`grep -c '^}' gen_1279_usb.h`" = 3 && test "`grep -c '^}' gen_1279_sd.h`" = 3 \
+	 || { echo "ERROR: #1279 r4 -- could not splice the USB/SD DmaSwap functions (need 3 each)"; \
+	      rm -f gen_1279_usb.h gen_1279_sd.h; exit 1; }
+	@sed -n "/^static bool SCPI_SwapCoherentDmaBuffers(/,/^}/p" $(WINC_SWAP_SRC) | tr -d '\r' > $(WINCSWAP1279_GEN); \
+	 lines=`wc -l < $(WINCSWAP1279_GEN) | tr -d ' '`; \
+	 last=`tail -1 $(WINCSWAP1279_GEN) | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 4 && test "$$lines" -le 200 && test "$$last" = "}" \
+	 || { echo "ERROR: #1279 -- could not splice SCPI_SwapCoherentDmaBuffers out of $(WINC_SWAP_SRC):"; \
+	      echo "       got $$lines line(s) ending in '$$last'. On a tree without the"; \
+	      echo "       #1279 r3 fix the function does not exist."; \
+	      rm -f $(WINCSWAP1279_GEN); exit 1; }
+	$(CC) $(CFLAGS) -Wno-attributes -Wno-unused-function -I. -Istubs/wincspi_1279 -I$(FW_UTIL) \
+	    -I../../firmware/src/config/default/driver/winc/include/dev \
+	    -DWINC_SPI_SRC='"$(WINC_SPI_SRC)"' -o $@ test_1279_winc_swap.c $(FW_UTIL)/CoherentPool.c
+
+# #1388: the WiFi send path's "drained" reading. The REAL send-path functions of
+# wifi_tcp_server.c and the REAL client/server/stats structs of
+# wifi_tcp_server.h, spliced verbatim, with the REAL CircularBuffer.c, against
+# fakes of FreeRTOS and the WINC. An observer runs the REAL
+# wifi_tcp_server_GetStats at every preemption point. See
+# test_1388_send_path_quiet.c. The sizes come from the real headers, each found
+# exactly once or the build stops. WIFI_TCP_1388_SRC is overridable so
+# pin1388_mutate.sh can point it at a broken copy.
+SENDPATH1388_BIN := run_1388_send_path_tests
+WIFI_TCP_1388_SRC ?= $(WIFI_TCP_SRC)
+WIFI_TCP_1388_H := ../../firmware/src/services/wifi_services/wifi_tcp_server.h
+WINC_SOCKET_H := ../../firmware/src/config/default/driver/winc/include/drv/socket/socket.h
+SENDPATH1388_FUNCS := ResetInflightRing DrainPendingBufferReset TcpServerFlush \
+  CircularBufferToTcpWrite TxSwap_Stage TxSwap_Install wifi_tcp_server_CloseClientSocket \
+  wifi_tcp_server_WriteBuffer wifi_tcp_server_TransmitBufferedData \
+  wifi_tcp_server_SendCompleted wifi_tcp_server_GetStats \
+  wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer
+$(SENDPATH1388_BIN): test_1388_send_path_quiet.c test_framework.h splice_c_funcs.py \
+                     $(WIFI_TCP_1388_SRC) $(WIFI_TCP_1388_H) $(WINC_SOCKET_H) \
+                     $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
+                     stubs/Logger.h stubs/osal/osal.h $(RECIPES)
+	@for d in SOCKET_BUFFER_MAX_LENGTH:$(WINC_SOCKET_H) WIFI_RBUFFER_SIZE:$(WIFI_TCP_1388_H) \
+	          WIFI_WBUFFER_SIZE:$(WIFI_TCP_1388_H) WIFI_TCP_MAX_IN_FLIGHT:$(WIFI_TCP_1388_H); do \
+	   n=$${d%%:*}; f=$${d#*:}; \
+	   test "`tr -d '\r' < $$f | grep -c "^#define $$n "`" = 1 \
+	     || { echo "ERROR: #1388: $$n is not defined exactly once in $$f" >&2; exit 1; }; \
+	   tr -d '\r' < $$f | grep "^#define $$n "; \
+	 done > gen_1388_defs.h
+	python3 splice_c_funcs.py $(WIFI_TCP_1388_H) gen_1388_types.h \
+	  typedef:wifi_tcp_server_clientContext_t typedef:wifi_tcp_server_context_t \
+	  typedef:wifi_tcp_server_stats_t
+	python3 splice_c_funcs.py $(WIFI_TCP_1388_SRC) gen_1388_funcs.h $(SENDPATH1388_FUNCS)
+	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1388_uut.c
+	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1388_send_path_quiet.c CircularBuffer_1388_uut.c
+
+# #970: encoder consume-accounting. Like BENCH_BIN, streaming.c and
+# JSON_Encoder.c are not host-test candidates (FreeRTOS/libscpi/the whole
+# board graph), so this test re-implements the two relevant loop SHAPES
+# (streaming.c's `encoded == 0` booking arm, and JSON_Encoder.c's DIO
+# element commit loop) against injected mocks. The greps below pin the
+# three guarantees that re-implementation depends on, and fail the build
+# (not just the test) if any has drifted:
+#   1. streaming.c's arm no longer increments encoderDroppedSamples --
+#      that increment was the #970 defect (a zero-byte return does not
+#      imply exactly one lost sample for every encoder). If this grep
+#      fails, the arm has regressed back to the pre-fix shape.
+#   2. streaming.h declares Streaming_ReportEncoderSampleLoss -- the entry
+#      point an encoder uses to book a loss IT knows about, instead of the
+#      caller guessing.
+#   3. JSON_Encoder.c's DIO loop pops before committing (the exact guard
+#      text), i.e. the twin of the #164 ADC-loop fix this PR gives the DIO
+#      loop.
+#   4. JSON_Encoder.c and NanoPB_Encoder.c actually CALL that entry point.
+#      Pins 1-3 establish that the caller stopped guessing and that the
+#      entry point EXISTS -- none of them establishes that any producer
+#      reaches it. Deleting the production call would leave every host
+#      assertion and all of pins 1-3 green while real destroyed samples
+#      stopped being counted, so the test's whole subject would be
+#      unguarded. Pin the CALL, per-file, for both encoders that book.
+#      The pin asks the COMPILER to strip comments (`$(CC) -fpreprocessed
+#      -dD -E`, which removes them without resolving any include) and then
+#      flattens newlines before matching, so it owns neither a comment
+#      heuristic nor a line-shape heuristic. That is deliberate: the two
+#      hand-rolled versions before it were both defeated, and by opposite
+#      failures.
+#        v1, a plain symbol grep, was a PROXY -- the symbol also appears
+#        twice in JSON_Encoder.c's own prose, so deleting the real call and
+#        leaving the comments kept the guard GREEN.
+#        v2 matched a call statement through its `);` and dropped lines
+#        whose prefix looked like a comment. That was wrong in BOTH
+#        directions: a legitimate call reformatted across two lines RED a
+#        correct tree, and a call inside a STARLESS block comment still
+#        passed -- the per-line prefix test cannot see comment state.
+#      A third regex would have been the third patch to one mechanism, so
+#      the mechanism was replaced instead. `cc` already has an exact
+#      comment parser; the pin uses it rather than approximating one.
+#      It counts call sites per file rather than testing existence:
+#      NanoPB_Encoder.c has TWO paths that destroy a sample, and an
+#      existence check stayed green when either one was deleted because the
+#      other still matched. Mutation-proven in six directions -- see the
+#      table in the commit.
+BIN970 := run_970_tests
+STREAMING_SRC := ../../firmware/src/services/streaming.c
+STREAMING_HDR := ../../firmware/src/services/streaming.h
+JSON_ENC_SRC  := ../../firmware/src/services/JSON_Encoder.c
+NANOPB_ENC_SRC := ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c
+CSV_ENC_SRC   := ../../firmware/src/services/csv_encoder.c
 # #980: DAC7718 error-path honesty (lock ownership in DAC7718_ReadWriteReg,
 # init-failure propagation + slot retention in DAC_EnsureHardwareInitialized).
 # Like BENCH_BIN, neither DAC7718.c (Harmony GPIO/SPI/coretimer + FreeRTOS
@@ -565,6 +1157,63 @@ DACREINIT_BIN := run_1034_tests
 # the fix's scope (setter-only; the magnitude/range question and #908's boot
 # re-stamping path are deliberately NOT this guard's job).
 CALFINITE_BIN := run_1154_tests
+
+# #1199: Util/SampleEmit.h is header-only and dependency-free, so like FMT_BIN
+# and AD7609_BIN it needs no UUT copy and no stubs -- and NOT $(INCLUDES),
+# because nothing but the header's own directory is needed on the include path.
+# test_framework.h resolves relative to the test source. -lm for isfinite.
+#
+# Complements $(CALFINITE_BIN) rather than overlapping it: #1154 guards the
+# SETTER (refuse a non-finite coefficient on the way IN), #1199 guards the
+# EMITTERS (never print or int-cast a non-finite value on the way OUT). A
+# FINITE coefficient can still produce a non-finite reading -- CalM = 1e307
+# overflows the NQ1 conversion to inf -- so the setter guard cannot subsume
+# this one.
+EMIT1199_BIN := run_1199_tests
+
+# #1347: Util/WifiSettingsStage.h (the LAN:LOAD 1 / FACRESET 1 runtime-staging
+# rule) is header-only; the test supplies a stand-in wifi_manager_settings_t,
+# so no stubs and NOT $(INCLUDES). The wiring check runs INSIDE the recipe, as
+# for $(EMIT1199_BIN): the rule being right and the handlers USING it are two
+# halves of one claim.
+STAGE1347_BIN := run_1347_tests
+
+# #996: the eviction DECISION, modelled, with the real source pinned inside
+# the recipe below. Separate from check-1200-parity, which pins the BOOKING
+# for the same eviction and passes unchanged if the decision is weakened.
+EVICT996_BIN := run_996_tests
+
+# #1156: Util/DoubleFmt.h is header-only and dependency-free for the same
+# reason as FMT_BIN and EMIT1199_BIN -- no UUT copy, no stubs, and NOT
+# $(INCLUDES). -lm for nextafter/fabs in the test vectors.
+#
+# This is the READ side of the calibration interface whose WRITE side
+# $(CALFINITE_BIN) guards (#1154) and whose stream output $(EMIT1199_BIN)
+# guards (#1199). Three defects on the same two commands, each needing its
+# own test: a setter that refuses a non-finite coefficient says nothing about
+# whether the getter can read a finite one back exactly.
+SCPI_CONFIG_H := ../../firmware/src/libraries/scpi/libscpi/inc/scpi/config.h
+FMT1156_BIN := run_1156_tests
+
+# #1364: the same header can be fed MANGLED conversions. This toolchain's
+# "%.17g" wrote 0.09 as "0.09/99999999999999", and the round-trip check above
+# accepted it because strtod stops at the '/'. The host libc's %g is correct,
+# so this binary defines DAQIFI_DOUBLE_FMT_SNPRINTF to a fake that writes what
+# the device wrote. check_1364_capjson_wiring.py runs in the recipe and pins
+# CONF:CAP:JSON?'s CapJsonDouble to the formatter.
+SCPI_IFACE_C := ../../firmware/src/services/SCPI/SCPIInterface.c
+TEXT1364_BIN := run_1364_tests
+
+# #1100: DAC_EnsureHardwareInitialized()'s caller-level power check missed the
+# 5/10V rail's own commanded enable (PowerWriteVars.EN_5_10V_Val) -- the same
+# blind spot #1099 closed one call site over, at the HAL level in
+# DAC7718_ReadWriteReg(). A separate binary/target from $(DAC980_BIN) rather
+# than a new Part in that file, deliberately: $(DAC980_BIN)'s own source file
+# is held by PR #1099's in-flight EN_5_10V_Val work (a new Part there, plus
+# RegMockEnv additions near the top), so editing the same lines from a second
+# PR would race it. This target only reads $(SCPIDAC_SRC) (grep guards) and
+# never touches test_980_dac7718_error_paths.c.
+SCPIDAC_RAILGATE_BIN := run_1100_tests
 
 # #1057 (#913's twin) folded dac7718_WaitStat's SPI2 busy-spins onto the same
 # bounded-spin-then-vTaskDelay(1) shape #913 gave UserSpi.c's spi_XferByte;
@@ -717,7 +1366,468 @@ START_BIN := run_998_tests
 START_CLAIMED_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
 START_CLAIMED_BEGIN := if (!sd_card_manager_TryClaim()) {
 START_CLAIMED_END := while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
-START_CLAIMED_SHA := 404e01fdd3b7c9c8eb26cfca959b498ebe9b3e921b77daa0ddd3bca72938d490
+# ⛔ MERGE (#1055 x main): RECOMPUTED FROM THE MERGED SLICE, and the answer
+# is THIS BRANCH'S value -- which I did not assume, and first guessed wrong.
+# MEASURED, with main's own recipe, on the merged working tree:
+#
+#   CRLF slice (what CI hashes)  6450eeb12fbf76b3ec202676df7dafc25c9bac768cdcb0f5446632a0854f7d0f
+#   LF   slice (same bytes)      3867c7f228c29b849c068b98f85f62b70afa23929876367bda32e2b7615626f8
+#
+# main's pin 404e01fd... is STALE for the merge, not wrong for main: main
+# changed this pin and the comment below it, but nothing INSIDE the slice,
+# while this branch turned two `return SCPI_RES_ERR;` into
+# `return SCPI_StartFailedAfterStop();` so every post-stop exit emits the
+# owed session summary. The merged slice is therefore this branch's content,
+# and its hash is this branch's hash. I had written 'it matches NEITHER side'
+# here before computing it; that was a guess, and recomputing is what caught
+# it. Never carry either side's pin through a merge on the strength of which
+# side looks newer -- re-derive, because the pin describes CONTENT.
+#
+# The extraction was checked for well-formedness before the hash was believed:
+# exactly ONE occurrence of each anchor, opening at :5968 below... above the
+# closing at :6087, 120 lines of slice. An anchor that had moved or vanished
+# would make the sed range run to EOF and report a misleading 'the code
+# changed' -- the hash would be real and meaningless.
+#
+# AND THE THREE MODELLED ORDERINGS WERE RE-VERIFIED ON THE MERGED SOURCE,
+# because both sides' notes stated them at line numbers the merge invalidated
+# (ours said 5909/5969/5972/5973/6028, main's 5823/5935/5836/5880; the merged
+# file has the slice at 5968-6087). Measured here:
+#   - exactly ONE code-level sd_card_manager_TryClaim(), at :5968. A raw grep
+#     reports TWO; the second is prose at :5633 inside a block comment, and
+#     the comment-stripped count is the authoritative one. The Makefile's own
+#     anchor-count check pins this separately and passed.
+#   - ClearStartupDirFull @:5988 precedes ReleaseClaim @:6032.
+#   - the claim @:5968 precedes the poll head @:6087.
+# Line numbers are recorded as OF THIS MERGE and will drift again; the
+# properties are what matter, and each is re-derivable with the greps above.
+# ⚠ THIS VALUE IS THE **CRLF** SLICE, AND THAT IS NOT INCIDENTAL -- DO NOT
+# "CORRECT" IT TO THE LF ONE. I did exactly that in this branch and broke CI;
+# this comment is here so the next reader does not repeat it.
+#
+# .gitattributes marks this path `text eol=crlf`, so a compliant checkout --
+# including CI's -- writes CRLF, and the recipe below hashes the WORKING TREE.
+# Measured, both representations of the same commit:
+#
+#   CRLF working tree  404e01fdd3b7...  <- this pin, and what CI computes
+#   LF   (same bytes)  80d9cebbee1b...
+#
+# ⛔ THE TRAP: `git ls-files --eol` reports `i/lf w/lf attr/text eol=crlf` in
+# some worktrees here -- the attribute says crlf and the file on disk is LF
+# anyway. In such a tree the guard fails locally while CI passes, and every
+# obvious instinct then makes it worse:
+#
+#   - Hashing the committed blob (`git show <rev>:<path>`) CANNOT reproduce
+#     this pin at ANY revision, because git stores the blob LF-normalised. So
+#     a history sweep over blobs returns "the pin never matched once", which is
+#     consistent, confident, and measuring the wrong artifact. That is the
+#     error I made, and it reads as proof precisely because it is uniform.
+#   - Stripping CR before hashing is the same mistake spelled differently.
+#   - A local `make run` proves nothing in either direction: green means the
+#     tree's endings happen to match the pin's origin, red means they do not.
+#
+# To re-derive this pin, reproduce CI's representation explicitly rather than
+# trusting the checkout:
+#
+#   git show HEAD:firmware/src/services/SCPI/SCPIInterface.c | sed 's/$/\r/' \
+#     | sed -n '/^[[:space:]]*<BEGIN anchor>/,/^[[:space:]]*<END anchor>/p' \
+#     | sha256sum
+#
+# ⚠ The sibling pin SD_ARM_HELPER_SHA is NOT exposed to this, because it goes
+# through hash_function.py instead of `sed | sha256sum`. That asymmetry is the
+# real defect here: a line-ending-sensitive guard in a repo that rewrites line
+# endings on checkout. Routing this pin through the same helper would remove
+# the hazard rather than document it, and is the right follow-up -- deliberately
+# NOT done inside a merge-refresh commit.
+#
+# Independently of the hash, the model's three properties do still hold in the
+# slice (SCPIInterface.c:5816-5935): refusal at 5823 before the poll at 5935,
+# ClearStartupDirFull at 5836 before ReleaseClaim at 5880, and exactly one
+# TryClaim in the file, which the anchor-count check above pins separately.
+START_CLAIMED_SHA := 6450eeb12fbf76b3ec202676df7dafc25c9bac768cdcb0f5446632a0854f7d0f
+
+$(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
+                  $(WIFI_MGR_SRC) $(RECIPES)
+	@# ⛔ #1060 PIN 1 -- the AP->STA disconnect is RE-ATTEMPTED, and bounded.
+	@# The r1 audit's scenario is a transport failure that then RECOVERS, so a
+	@# single logged attempt loses the one call that would have cleared the
+	@# driver's isConnected -- after which ERROR -> REINIT takes the fresh-init
+	@# arm, never clears it, and DHCP is refused for ever.
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null`; \
+	 printf '%s' "$$pp" \
+	   | grep -q 'while (attempt < WIFI_MANAGER_APSTA_SETTLE_SLICES)' \
+	  || { echo "ERROR: the AP->STA branch no longer re-attempts a failed"; \
+	       echo "       BSSDisconnect (#1060 r2). One logged attempt loses the"; \
+	       echo "       only call that clears the driver's isConnected, and the"; \
+	       echo "       fresh-init arm of ERROR -> REINIT does not clear it, so"; \
+	       echo "       every later IPUseDHCPSet is refused -- permanently,"; \
+	       echo "       after the transport has recovered."; exit 1; }
+	@# ⛔ PIN 2 -- THE SETTLE TIME IS PRESERVED, as a PRODUCT. The claim that the
+	@# retry "costs no wall clock" rests entirely on the attempts being spread
+	@# across the 500 ms this branch already spent letting the AP stop. Computed
+	@# from the source's own two constants, so raising either without lowering
+	@# the other fails the build instead of quietly lengthening every AP->STA
+	@# switch -- or, worse, shortening the settle the "Let AP fully stop"
+	@# comment depends on.
+	@sl=`sed -n 's/^#define WIFI_MANAGER_APSTA_SETTLE_SLICES *\([0-9]*\)u.*/\1/p' $(WIFI_MGR_SRC) | head -1`; \
+	 ms=`sed -n 's/^#define WIFI_MANAGER_APSTA_SETTLE_SLICE_MS *\([0-9]*\)u.*/\1/p' $(WIFI_MGR_SRC) | head -1`; \
+	 test -n "$$sl" && test -n "$$ms" \
+	  || { echo "ERROR: could not read the #1060 settle constants from"; \
+	       echo "       $(WIFI_MGR_SRC) -- an empty value would make the"; \
+	       echo "       product below 0 and this pin vacuous."; exit 1; }; \
+	 test $$(( sl * ms )) -eq 500 \
+	  || { echo "ERROR: the AP->STA settle is now $$sl x $$ms = $$(( sl * ms )) ms,"; \
+	       echo "       not 500 (#1060 r2). The retry is spread ACROSS that"; \
+	       echo "       wait, so the two constants are one decision: changing"; \
+	       echo "       either alone either lengthens every AP->STA switch or"; \
+	       echo "       shortens the settle that 'Let AP fully stop' needs."; \
+	       exit 1; }
+	@# ⛔ PIN 3 -- REQUEST_ERROR still counts as DONE, not as a failure. It is
+	@# the harmless "isConnected was already false" answer and is the COMMON
+	@# case on an ordinary AP->STA switch; treating it as a failure would retry
+	@# five times on every single switch and log an error each time.
+	@$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null \
+	   | grep -q 'WDRV_WINC_STATUS_REQUEST_ERROR == discStatus' \
+	  || { echo "ERROR: the #1060 retry no longer treats REQUEST_ERROR as done."; \
+	       echo "       That is the harmless already-disconnected answer and the"; \
+	       echo "       common case, so the loop would retry on every AP->STA"; \
+	       echo "       switch and report a failure that did not happen."; exit 1; }
+	@# ⛔⛔⛔ PIN 4 (r8) -- EVERY DETECTED BSSDisconnect FAILURE RECORDS THE
+	@# TEARDOWN. NO SITE IS LOG-ONLY.
+	@#
+	@# ⚠ THIS PIN HAS REVERSED ITS PURPOSE, AND THAT IS THE HISTORY WORTH
+	@# KEEPING. It began as a STOP-WORK pin: "the three older log-only sites are
+	@# UNTOUCHED", guarding the operator's ruling A (fix the introduced instance,
+	@# ticket the wider class) against a well-meant "while I'm here". r7 narrowed
+	@# it to two. r8 deletes the category.
+	@#
+	@# What changed is the CLASSIFICATION, not the ruling. I had called those
+	@# sites pre-existing because their log-only handling is older than this PR
+	@# -- true of the CODE, and the wrong test. r7's audit showed the right one:
+	@# on origin/main a failed disconnect at those sites was recovered by the
+	@# queued STA_CONNECTED re-setting the flag, and THIS PR's stale-event drop
+	@# removes that route. main recovers; r7 did not. So the regression is
+	@# INTRODUCED at all four sites even though three of the lines are old.
+	@# ⭐ Introduced-vs-pre-existing is keyed on whether THIS CHANGE MADE THE
+	@# OUTCOME WORSE, not on the age of the lines. Line ancestry is not defect
+	@# ancestry.
+	@#
+	@# So the pin now REQUIRES work rather than forbidding it, and it is keyed
+	@# per site on that site's own LOG_E text -- a file-wide count cannot say
+	@# WHICH site has an arm, which is the by-name blindness this file has paid
+	@# for three times now.
+	@#
+	@# Measured: `disable` and `STA->AP` have 0 arms at 4f876ae9f and 1 here;
+	@# `STA reconfigure` has 1 at both, so it is this pin's own control.
+	@n=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null \
+	     | grep -c 'BSS disconnect failed on '`; \
+	 test "$$n" -eq 3 \
+	  || { echo "ERROR: $$n BSSDisconnect failure-log site(s), expected 3"; \
+	       echo "       (disable, STA->AP, STA reconfigure). A NEW one has to"; \
+	       echo "       be added to the list below with its own arm, or it is a"; \
+	       echo "       failure path that records nothing (#1060 r8)."; exit 1; }
+	@for tag in 'disable' 'STA->AP' 'STA reconfigure'; do \
+	   set -- `$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null \
+	     | awk -v tag="$$tag" '{ buf[NR]=$$0 } \
+	            index($$0, "BSS disconnect failed on " tag) { found=1; \
+	              for (k=NR-14; k<NR; k++) \
+	                if (buf[k] ~ /WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING/ \
+	                    && buf[k-1] ~ /SetEventFlag/) armed++ } \
+	            END { printf "%d %d", found+0, armed+0 }'`; \
+	   test "$$1" -eq 1 \
+	    || { echo "ERROR: no BSSDisconnect failure log found for the '$$tag'"; \
+	         echo "       site (#1060 r8). This pin keys on that text; if the"; \
+	         echo "       message was reworded, update the list."; exit 1; }; \
+	   test "$$2" -eq 1 \
+	    || { echo "ERROR: the '$$tag' BSSDisconnect failure has $$2"; \
+	         echo "       TEARDOWN_PENDING set-arm(s), expected exactly 1"; \
+	         echo "       (#1060 r8). Without one, a bus fault there leaves the"; \
+	         echo "       chip associated with isConnected stuck true, every"; \
+	         echo "       later IPUseDHCPSet refused, and APPLY unable to"; \
+	         echo "       recover -- because this PR's stale-event drop removed"; \
+	         echo "       the queued STA_CONNECTED that used to retry it by"; \
+	         echo "       accident. Mirror the arm the other sites use."; \
+	         exit 1; }; \
+	 done
+	@# ⛔ PIN 5 -- the exhausted-retry log names the TICKET. When the retry does
+	@# not save it the operator is in the pre-existing class, and the one thing
+	@# that makes that diagnosable from SYSTem:LOG? is the reference.
+	@#
+	@# ⚠ KEYED ON A FRAGMENT THAT LIVES ON ONE SOURCE LINE. The message is built
+	@# from adjacent string literals across three lines, and
+	@# `cc -fpreprocessed -E` strips COMMENTS while PRESERVING THE GEOMETRY --
+	@# it does not join literals or collapse lines. Matching the whole sentence
+	@# therefore failed on correct code (measured: this pin fired on the very
+	@# commit that added the message). Flattening would not fix it either: the
+	@# concatenation boundary leaves `a " "reinit` in the text, not `a reinit`.
+	@#
+	@# ⚠ IT BIT TWICE. Shortening the message for the ceiling moved the split,
+	@# and the three-word fragment this pin used straddled it. So the fragment
+	@# is now the SHORTEST thing that is still unique -- the ticket reference
+	@# itself, which no reflow can split because it is one token.
+	@$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null \
+	   | grep -q 'isConnected (#1060)' \
+	  || { echo "ERROR: the #1060 exhausted-retry message no longer names the"; \
+	       echo "       ticket. A bare 'disconnect failed' leaves the operator"; \
+	       echo "       with a board that refuses DHCP and no way to connect"; \
+	       echo "       that symptom to the known class."; exit 1; }
+	@# ⛔ PIN 6 -- r3: AN OUTSTANDING TEARDOWN IS RE-ATTEMPTED ON EVERY REINIT.
+	@# This is the UNBOUNDED retry the stale STA_CONNECTED used to supply by
+	@# accident. r2 bounded it to the settle window, and the r2 audit was right
+	@# that bounding an unbounded retry still turns a transient fault into a
+	@# permanent one -- just later. Without this block the exhaustion case is a
+	@# regression, not the pre-existing class.
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING)) { const WDRV_WINC_STATUS retryStatus = WDRV_WINC_BSSDisconnect("*) ;; \
+	   *) echo "ERROR: no REINIT-side re-attempt of an outstanding teardown"; \
+	      echo "       (#1060 r3). The bounded retry in the AP->STA branch is"; \
+	      echo "       NOT sufficient on its own: before this PR the stale"; \
+	      echo "       STA_CONNECTED made every ERROR -> REINIT retry the"; \
+	      echo "       disconnect indefinitely, so any transient fault healed."; \
+	      echo "       With only a bounded retry, a fault that outlasts the"; \
+	      echo "       500 ms window is PERMANENT -- a regression this PR would"; \
+	      echo "       be introducing, not inheriting."; exit 1;; \
+	 esac
+	@# ⛔ PIN 7 -- the teardown flag is SET somewhere and CLEARED somewhere.
+	@# Set-only would retry for ever after one failure; clear-only would never
+	@# retry at all. Both directions, because one of them passing says nothing
+	@# about the other.
+	@#
+	@# ⚠ THIS IS A PRESENCE CHECK AND IT IS NOT POSITIONAL -- measured by its own
+	@# mutant. There are now FIVE set sites (one per BSSDisconnect site, plus
+	@# the ENTRY restore), so deleting any subset leaves this pin satisfied;
+	@# what catches that is PIN 10's exactly-ten COUNT and PIN 4's per-site
+	@# check. The pins are complementary and none is sufficient: this one says
+	@# "both directions exist", PIN 4 says "each site has its arm", PIN 10 says
+	@# "and all ten writes are still there, each under a lock".
+	@#
+	@# ⛔ r8: PIN 4 now SHADOWS this pin's SET half -- remove every setter and
+	@# PIN 4 fires first. This pin is NOT redundant, because its CLEAR half is
+	@# unique: nothing else in this file asserts that anything ever clears the
+	@# marker, and a set-only implementation would re-issue a disconnect on
+	@# every REINIT for the rest of the session. That clear half has no mutant
+	@# of its own, which is a stated hole in pin1060_mutate.sh rather than a
+	@# fixed one.
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING)"*) ;; \
+	   *) echo "ERROR: nothing SETS the #1060 teardown-pending flag, so the"; \
+	      echo "       REINIT re-attempt can never run."; exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING)"*) ;; \
+	   *) echo "ERROR: nothing CLEARS the #1060 teardown-pending flag, so once"; \
+	      echo "       set it would re-issue a disconnect on every REINIT for"; \
+	      echo "       the rest of the session."; exit 1;; \
+	 esac
+	@# ⛔ PIN 8 -- ⭐ EXACTLY ONE WRITER OF STA_CONNECTED, and a COUNT rather
+	@# than an absence, which is the whole lesson of this pin.
+	@#
+	@# The property is "the AP->STA branch must not re-set STA_CONNECTED":
+	@# doing so would restore the lost unbounded retry -- that is exactly why it
+	@# is tempting -- and would reinstate the wrong link-state report this PR
+	@# exists to fix, one flag answering two questions. r3 uses a dedicated flag.
+	@#
+	@# ⚠ MY FIRST VERSION FORBADE THE WRITE FILE-WIDE AND FIRED IMMEDIATELY, on
+	@# the LEGITIMATE writer: the association-event handler in MainState sets
+	@# STA_CONNECTED when a real connection (or an AP client) arrives, and must.
+	@# That is "presence without position" from the other side -- a negative pin
+	@# whose scope is wrong fails on correct code. A count fixes it without a
+	@# brittle range extraction: ONE writer is the association handler, a SECOND
+	@# is someone re-setting the flag to buy back the retry.
+	@#
+	@# It also cannot go vacuous, which a bare absence check can: a count of 0
+	@# fails just as loudly as a count of 2, so a broken pattern or a moved file
+	@# reports instead of passing.
+	@n=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' ' \
+	     | grep -o 'SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED)' \
+	     | wc -l`; \
+	 test "$$n" -eq 1 \
+	  || { echo "ERROR: $$n writer(s) of STA_CONNECTED, expected exactly 1"; \
+	       echo "       (#1060 r3). ONE is the association-event handler in"; \
+	       echo "       MainState, which is correct and required."; \
+	       echo "       A SECOND is almost certainly the AP->STA branch"; \
+	       echo "       re-setting the flag to recover the unbounded disconnect"; \
+	       echo "       retry -- which also reinstates the stale link-state"; \
+	       echo "       report this PR removes. Use"; \
+	       echo "       WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING, which answers"; \
+	       echo "       only \"is a teardown outstanding?\"."; \
+	       echo "       ZERO means the pattern or the path is broken, not that"; \
+	       echo "       the code is clean."; exit 1; }
+	@# ⛔ PIN 9 -- r4: THE TEARDOWN MARKER SURVIVES MainState ENTRY.
+	@# ENTRY clears the whole flag word on the fresh-init fall-through, so
+	@# without an explicit preserve the marker dies there -- and that falsifies
+	@# r3's central claim that the disconnect is re-attempted on every REINIT
+	@# pass. It is re-attempted ONCE, then the marker is erased.
+	@# #1182: the reset is ONE atomic keep-mask step (ResetEventFlagsExcept),
+	@# and the marker must be in that mask. The behaviour of the helper is
+	@# driven by test_1182_event_flag_atomic; this pin only says the ENTRY call
+	@# names the marker (and the firmware-update request) in its mask.
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"ResetEventFlagsExcept(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED | WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);"*) ;; \
+	   *) echo "ERROR: MainState ENTRY does not preserve the #1060 teardown"; \
+	      echo "       marker across its flag reset (r4, #1182). A reset that"; \
+	      echo "       does not keep TEARDOWN_PENDING in its mask"; \
+	      echo "       erases the whole flag word, so a FAILED REINIT-side"; \
+	      echo "       retry -- which falls through to fresh-init and re-enters"; \
+	      echo "       MainState -- loses the marker and the disconnect is"; \
+	      echo "       never retried again. The flag records a fact about the"; \
+	      echo "       CHIP and may be cleared ONLY by a disconnect that"; \
+	      echo "       reached it."; exit 1;; \
+	 esac
+	@# ⛔ PIN 10 -- ⭐ EVERY write of the marker is inside a CRITICAL SECTION,
+	@# counted and positional, per PIN 8's lesson.
+	@#
+	@# Since #1182 each Set/ResetEventFlag is atomic on its own, so these
+	@# caller-side sections are no longer what protects the flag word. What this
+	@# pin still checks is the shape the code has: every write of the marker is
+	@# bracketed by a critical section, and there are exactly this many of them,
+	@# so a marker write that is added unbracketed, or removed, is noticed.
+	@#
+	@# ⛔ NOT A DEPTH COUNTER. A depth counter is the wrong MODEL of this file:
+	@# critical sections here have MULTIPLE EXIT PATHS (an early return inside
+	@# the section needs its own taskEXIT_CRITICAL), so ENTER and EXIT are
+	@# deliberately unbalanced -- measured 27 ENTER against 31 EXIT. A counter
+	@# therefore goes negative near the top of the file and reads every later
+	@# write as unprotected. My first version did exactly that and reported all
+	@# four sites unprotected, including ones I had just wrapped; a direct read
+	@# of the four sites disproved it.
+	@#
+	@# The sound test is the NEAREST PRECEDING MARKER: a write is inside a
+	@# section iff the last ENTER/EXIT seen before it was an ENTER. That is
+	@# correct under multiple exits and needs no balance assumption.
+	@#
+	@# The COUNT is asserted too, so a write that moves out of the scanned
+	@# region -- or a pattern that stops matching -- fails instead of passing
+	@# quietly.
+	@$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null \
+	  | awk '/taskENTER_CRITICAL/{last="in"} \
+	         /taskEXIT_CRITICAL/{last="out"} \
+	         /WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING\)?;?$$/ { \
+	             if (prev ~ /(Set|Reset)EventFlag\(/) { n++; if (last != "in") bad++ } } \
+	         {prev=$$0} \
+	         END{printf "%d %d\n", n+0, bad+0}' > /tmp/.p1060cs.$$$$; \
+	 read n bad < /tmp/.p1060cs.$$$$; rm -f /tmp/.p1060cs.$$$$; \
+	 test "$$n" -eq 9 \
+	  || { echo "ERROR: found $$n write(s) of the #1060 teardown marker,"; \
+	       echo "       expected 9: a set+clear PAIR at each of the four"; \
+	       echo "       BSSDisconnect sites (AP->STA, STA-reconfigure, disable,"; \
+	       echo "       STA->AP), plus the clear in the REINIT retry (the ENTRY"; \
+	       echo "       restore became a keep-mask in #1182). A different count"; \
+	       echo "       means this pin is no"; \
+	       echo "       longer looking at the writes it was written for --"; \
+	       echo "       which is a failure, not a pass."; \
+	       echo "       (4 before r7, 6 after it, 10 after r8. Each step added"; \
+	       echo "       a pair because the audit showed this PR had removed that"; \
+	       echo "       site's accidental recovery route. This pin caught every"; \
+	       echo "       addition, which is exactly its job.)"; \
+	       exit 1; }; \
+	 test "$$bad" -eq 0 \
+	  || { echo "ERROR: $$bad write(s) of the #1060 teardown marker are OUTSIDE"; \
+	       echo "       a critical section. Each Set/ResetEventFlag is atomic on"; \
+	       echo "       its own since #1182, but the marker writes here are"; \
+	       echo "       expected to stay bracketed as #1060 r4 left them."; exit 1; }
+	@# ⛔⛔⛔ #1186 r6 PIN -- THE ACTIVE MODE IS DERIVED LIVE. NO CACHED STATE.
+	@#
+	@# This replaces five rounds of pins (r2-r5) that each guarded one way a
+	@# cached "teardown pending" latch could desynchronise: a bring-up erasing
+	@# a newer teardown (r3), a failed SendEvent leaving it stuck (r4), the
+	@# full-queue fallback discarding an already-queued DEINIT (r5a), and a
+	@# teardown already DEQUEUED and running not being IN the queue (r5b).
+	@#
+	@# ⭐ r5b is why those pins are gone rather than extended: the fact being
+	@# cached was never a property of the queue, so no queue-keyed pin could
+	@# have covered it. Each round's pin was sound for its own instance and
+	@# blind to the next. The property worth pinning is that there is NOTHING
+	@# TO DESYNCHRONISE -- so these arms assert the ABSENCE of cached mode
+	@# state and the PRESENCE of both live sources.
+	@#
+	@# Arm 1 is the load-bearing one: a reintroduced cache under ANY name
+	@# would have to be read by the accessor, and arms 2+3 pin what the
+	@# accessor reads instead.
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null`; \
+	 printf '%s\n' "$$pp" | grep -qE 'gWincDeinitQueued|wifi_QueueDeinit' \
+	  && { echo "ERROR: #1186 r6 PIN 1: the deinit latch is back in CODE."; \
+	       echo "       Five audit rounds found five ways for it to fall out"; \
+	       echo "       of step with the radio, the last of them unfixable by"; \
+	       echo "       queue-tracking (a dequeued, running teardown is not IN"; \
+	       echo "       the queue). The active mode must be derived live from"; \
+	       echo "       the power state and WDRV_WINC_OperatingModeGet, with no"; \
+	       echo "       cached mode state at all. Do not reintroduce one."; \
+	       exit 1; } || true; \
+	 blk=`printf '%s\n' "$$pp" | awk '/wifi_manager_networkMode_t wifi_manager_GetActiveNetworkMode\(void\)/,/^\}/'`; \
+	 nb=`printf '%s\n' "$$blk" | grep -c .`; \
+	 if [ "$$nb" -lt 8 ]; then \
+	   echo "ERROR: #1186 r6 PIN: could not slice GetActiveNetworkMode's body"; \
+	   echo "       ($$nb lines) -- the pin cannot evaluate its invariant,"; \
+	   echo "       which is a FAILURE, not a pass. Was it renamed?"; \
+	   exit 1; \
+	 fi; \
+	 printf '%s\n' "$$blk" | grep -q 'WDRV_WINC_OperatingModeGet' \
+	  || { echo "ERROR: #1186 r6 PIN 2: the accessor no longer asks the VENDOR"; \
+	       echo "       driver for the operating mode. isAP is written only by"; \
+	       echo "       the driver (APStart/APStop/its descriptor reset) and"; \
+	       echo "       never by us, which is exactly why it cannot drift."; \
+	       echo "       Deriving from our own flags again reopens the class."; \
+	       exit 1; }; \
+	 printf '%s\n' "$$blk" | grep -q 'BOARDDATA_POWER_DATA' \
+	  || { echo "ERROR: #1186 r6 PIN 3: the accessor no longer consults the"; \
+	       echo "       BOARD POWER STATE. That check is what closes the"; \
+	       echo "       long-press standby window: the rail can be cut while a"; \
+	       echo "       queued teardown is never processed, so the driver's own"; \
+	       echo "       view stays stale and reports a mode with the module"; \
+	       echo "       unpowered. The vendor API alone does NOT cover it."; \
+	       exit 1; }; \
+	 printf '%s\n' "$$blk" | grep -q 'WIFI_MANAGER_STATE_FLAG_AP_STARTED' \
+	  && { echo "ERROR: #1186 r6 PIN 4: the accessor reads AP_STARTED again."; \
+	       echo "       The AP axis must come from the VENDOR driver, which"; \
+	       echo "       writes isAP at the real APStart/APStop and cannot be"; \
+	       echo "       desynchronised by us. AP_STARTED is event-latched and"; \
+	       echo "       outlives the radio -- it is the original r1 defect, and"; \
+	       echo "       five rounds were spent compensating for it."; \
+	       exit 1; } || true; \
+	 printf '%s\n' "$$blk" | grep -q 'WIFI_MANAGER_STATE_FLAG_STA_STARTED' \
+	  || { echo "ERROR: #1186 r7 PIN 5: the STA answer is no longer"; \
+	       echo "       corroborated by STA_STARTED."; \
+	       echo "       ⛔ OperatingModeGet returns STA whenever isAP is FALSE"; \
+	       echo "       -- it is the vendor's DEFAULT, not a signal -- so an"; \
+	       echo "       open driver with nothing running reads STA. Two steady"; \
+	       echo "       states do exactly that (r6 audit): REINIT's !isEnabled"; \
+	       echo "       branch APStops and clears the flags but KEEPS the"; \
+	       echo "       handle, and a rejected AP key leaves a valid handle"; \
+	       echo "       with isAP false through repeated AP attempts."; \
+	       echo "       Returning the vendor's STA unconditioned reports a"; \
+	       echo "       live STA with WiFi stopped. Under-report instead."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -o $(APSTA1060_BIN) test_1060_apsta_disconnect_retry.c
+
+# #1182: SetEventFlag / ResetEventFlag / ResetEventFlagsExcept are spliced
+# VERBATIM out of wifi_manager.c and run against a recording critical-section
+# stub. ResetEventFlagsExcept does not exist on a tree without the fix, so the
+# splice count fails the build there. The `{ *\r*$$` anchor skips the forward
+# declarations (which end in `;`).
+EVTFLAG1182_BIN := run_1182_event_flag_tests
+EVTFLAG1182_HELPERS := gen_1182_helpers.h
+EVTFLAG1182_FLAGS := gen_1182_flags.h
+$(EVTFLAG1182_BIN): test_1182_event_flag_atomic.c test_framework.h $(WIFI_MGR_SRC) $(RECIPES)
+	@for fn in SetEventFlag ResetEventFlag ResetEventFlagsExcept; do \
+	   sed -n "/^static .* $$fn(.*{ *\r*$$/,/^}/p" $(WIFI_MGR_SRC) | tr -d '\r' > $(EVTFLAG1182_HELPERS).$$fn; \
+	   test "`grep -c '^}' $(EVTFLAG1182_HELPERS).$$fn`" = 1 \
+	   || { echo "ERROR: #1182 -- could not splice $$fn out of $(WIFI_MGR_SRC)"; \
+	        echo "       (expected exactly one definition; absent on a tree without the fix)."; \
+	        rm -f $(EVTFLAG1182_HELPERS).*; exit 1; }; \
+	 done; \
+	 cat $(EVTFLAG1182_HELPERS).SetEventFlag $(EVTFLAG1182_HELPERS).ResetEventFlag \
+	     $(EVTFLAG1182_HELPERS).ResetEventFlagsExcept > $(EVTFLAG1182_HELPERS); \
+	 rm -f $(EVTFLAG1182_HELPERS).SetEventFlag $(EVTFLAG1182_HELPERS).ResetEventFlag \
+	       $(EVTFLAG1182_HELPERS).ResetEventFlagsExcept
+	@sed -n '/enum app_eventFlag {/,/} wifi_manager_stateFlag_t;/p' $(WIFI_MGR_SRC) \
+	   | tr -d '\r' | sed '$$d' > $(EVTFLAG1182_FLAGS); \
+	 test "`grep -c 'WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING' $(EVTFLAG1182_FLAGS)`" -ge 1 \
+	 || { echo "ERROR: #1182 -- could not splice the flag enum out of $(WIFI_MGR_SRC)"; exit 1; }
+	$(CC) $(CFLAGS) -o $@ test_1182_event_flag_atomic.c
 
 $(BIN): test_circularbuffer.c test_framework.h stubs/Logger.h stubs/osal/osal.h $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h $(RECIPES)
 	cp $(FW_UTIL)/CircularBuffer.c $(UUT)
@@ -729,20 +1839,2419 @@ $(FMT_BIN): test_fixedpointfmt.c $(FW_UTIL)/FixedPointFmt.h $(RECIPES)
 $(AD7609_BIN): test_ad7609_scale.c test_framework.h $(FW_ADC)/AD7609Scale.h $(RECIPES)
 	$(CC) $(CFLAGS) -I$(FW_ADC) -o $(AD7609_BIN) test_ad7609_scale.c
 
+$(EMIT1199_BIN): test_1199_sample_emit.c test_framework.h $(FW_UTIL)/SampleEmit.h check_1199_emitter_wiring.py $(JSON_ENC_SRC) $(CSV_ENC_SRC) $(RECIPES)
+	@python3 check_1199_emitter_wiring.py >/dev/null \
+	  || { python3 check_1199_emitter_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(EMIT1199_BIN) test_1199_sample_emit.c -lm
+
+# The wiring check runs INSIDE this recipe, not as a sibling target: the
+# formatter being correct and the formatter being REACHED are two halves of
+# one claim, and a sibling target can be skipped on its own. See #1199.
+$(STAGE1347_BIN): test_1347_wifi_settings_stage.c test_framework.h $(FW_UTIL)/WifiSettingsStage.h check_1347_stage_wiring.py ../../firmware/src/services/SCPI/SCPILAN.c $(RECIPES)
+	@python3 check_1347_stage_wiring.py >/dev/null \
+	  || { python3 check_1347_stage_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(STAGE1347_BIN) test_1347_wifi_settings_stage.c
+
+$(FMT1156_BIN): test_1156_double_fmt.c test_framework.h $(FW_UTIL)/DoubleFmt.h check_1156_doublefmt_wiring.py $(SCPI_CONFIG_H) $(RECIPES)
+	@python3 check_1156_doublefmt_wiring.py >/dev/null \
+	  || { python3 check_1156_doublefmt_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(FMT1156_BIN) test_1156_double_fmt.c -lm
+
+$(TEXT1364_BIN): test_1364_double_text.c test_framework.h $(FW_UTIL)/DoubleFmt.h check_1364_capjson_wiring.py $(SCPI_IFACE_C) $(RECIPES)
+	@python3 check_1364_capjson_wiring.py >/dev/null \
+	  || { python3 check_1364_capjson_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(TEXT1364_BIN) test_1364_double_text.c -lm
+
+$(EVICT996_BIN): test_996_csv_eviction_permanence.c test_framework.h \
+                 check_996_eviction_permanence.py $(CSV_ENC_SRC) $(RECIPES)
+	@# The pin runs INSIDE this recipe, not as a sibling target: the model
+	@# being right and the model MATCHING THE SOURCE are two halves of one
+	@# claim, and a sibling target can be skipped on its own. Same shape as
+	@# $(EMIT1199_BIN) and $(FMT1156_BIN).
+	@python3 check_996_eviction_permanence.py >/dev/null \
+	  || { python3 check_996_eviction_permanence.py; exit 1; }
+	$(CC) $(CFLAGS) -o $(EVICT996_BIN) test_996_csv_eviction_permanence.c
+
 $(JSONESC_BIN): test_json_string_escape.c test_framework.h $(FW_SVC)/JSON_StringEscape.h $(RECIPES)
 	$(CC) $(CFLAGS) -I$(FW_SVC) -o $(JSONESC_BIN) test_json_string_escape.c
+
+$(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
+                 $(SD_MANAGER_SRC) $(SD_MGR_HDR) $(SD_BENCH_SRC) $(RECIPES)
+	@# ⭐⭐⭐ READ THIS BEFORE EDITING ANY #1124 PIN: KEY A PIN ON THE QUESTION A
+	@# SITE ASKS, NOT ON THE SYMBOL IT CALLS.
+	@#
+	@# Earned across r28-r30, where a pin on this row fired on its OWN PR's
+	@# correct fix three times. Each time the pin was RIGHT to fire and the
+	@# instinct to restore the text it wanted was backwards:
+	@#
+	@#   r29  PIN 23d pinned `memchr(pBuff, '~', fileLen)` INSIDE the opt-in
+	@#        block. The fix made that refusal unconditional, so the pin broke
+	@#        -- while still reporting the defect as protected.
+	@#   r29  PIN 37 pinned the part-suffix rule's TEXT. The rule turned out to
+	@#        be wrong in BOTH of its copies, so the pin had been holding two
+	@#        copies in agreement about a defect.
+	@#   r30  PIN 23d pinned the setter's predicate by NAME. Splitting one
+	@#        predicate into two (because two consumers needed opposite answers
+	@#        for one input) renamed it, and the pin broke again.
+	@#
+	@# A symbol-keyed pin asserts "the code still says what it said", which is
+	@# satisfied by a defect and broken by a correct refactor -- exactly the
+	@# wrong way round. Prefer, in this order:
+	@#   1. a VALUE a host test can assert (best: it survives every rename);
+	@#   2. a STRUCTURAL property -- position relative to a block, one arm per
+	@#      line, a count PER CONSUMER rather than a total;
+	@#   3. the exact text, and only when neither of the above can express it.
+	@#
+	@# ⚠ THIS IS A PREFERENCE, NOT AN ABSOLUTE, and overstating it would be its
+	@# own defect. Some properties have no handle but the symbol -- "this file
+	@# calls SdManifest_NameIsUsable exactly once, at the OPEN_FILE guard"
+	@# (ARM 1 below) is a text pin because the invariant IS about which function
+	@# is called where, and there is nothing truer to key on. The test is
+	@# whether a CORRECT change could break the pin: if yes, find a different
+	@# key; if the only way to break it is to reintroduce the defect, text is
+	@# fine.
+	@#
+	@# ⛔ And when a pin does fire on your fix, say so in the commit and record
+	@# WHY it was keyed wrongly. Three of these were found by the fix breaking
+	@# the pin, which is the cheap way to find them; the expensive way is a pin
+	@# that silently stops protecting anything after a rename.
+	@#
+	@# ⛔ #1124 L=C PIN 1 -- the gate exists and the opt-in is what it reads.
+	@#
+	@# ⛔ RULING V=A: the gate reads the SESSION'S authorisation, not the staged
+	@# one. The staged flag is cleared when the session arms, so a gate still
+	@# reading the config would refuse the session that legitimately asked --
+	@# and would let an SD:FILE from the other transport grant or revoke
+	@# permission mid-rotation. This arm asserted `overwriteExisting` until r20,
+	@# so it encoded the pre-ruling design; it now asserts the session copy.
+	@#
+	@# ⚠ AND THIS COMMENT LIVES HERE, NOT BESIDE THE ARM IT DESCRIBES. A `@#`
+	@# line inside a `\`-continued recipe is NOT a comment -- make hands it to
+	@# the shell as part of the command, and the apostrophe in "SESSION'S" then
+	@# opens an unterminated quoted string. Twice this session. Comments go
+	@# BEFORE the first line of a continued command.
+	@# The model's entire premise: nothing is destroyed unless the client asked
+	@# for THIS target, so if the gate stops consulting overwriteExisting the
+	@# model is describing firmware that no longer exists.
+	@$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
+	   | awk '/^static bool sd_TargetSafeToOpenForWrite\(const char \*dataPath\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	   > /tmp/.g1124.$$$$; \
+	 test -s /tmp/.g1124.$$$$ \
+	  || { echo "ERROR: sd_TargetSafeToOpenForWrite() not found in"; \
+	       echo "       $(SD_MANAGER_SRC) (#1124 L=C). test_1124_overwrite_gate.c"; \
+	       echo "       models THAT function; with it renamed or gone this pin"; \
+	       echo "       measures nothing and must not report a pass."; \
+	       rm -f /tmp/.g1124.$$$$; exit 1; }; \
+	 grep -q 'overwriteAuthorizedForSession' /tmp/.g1124.$$$$ \
+	  || { echo "ERROR: the #1124 gate no longer reads the SESSION's overwrite"; \
+	       echo "       authorisation (ruling V=A). Reading the staged flag"; \
+	       echo "       instead would refuse the session that asked -- the arm"; \
+	       echo "       consumed it -- and would let a concurrent SD:FILE move"; \
+	       echo "       the permission mid-rotation."; \
+	       rm -f /tmp/.g1124.$$$$; exit 1; }; \
+	 rm -f /tmp/.g1124.$$$$
+	@# ⛔ PIN 2 -- FAIL CLOSED ON AN UNREADABLE PATH, TWICE: once for the data
+	@# file and once for the manifest. r18 finding 3 was exactly the conflation
+	@# of "cannot inspect" with "absent", and a two-valued existence test lands
+	@# on the PERMISSIVE value when the third state appears. Counted, not merely
+	@# present, because one of the two inspections having the guard tells you
+	@# nothing about the other.
+	@#
+	@# ⛔⛔ ARM 2 ADDED AT r33, AND ARM 1 ALONE WAS A PRESENCE CHECK. Arm 1
+	@# counts the guard's CONDITION. Mutant R30 -- re-anchored this round onto
+	@# the LOG_E + return pair -- flipped one `return false` to `return true`:
+	@# the condition stayed, the count stayed 2, and the ENTIRE SUITE passed
+	@# while a stat fault was again read as an absence. The pin's own heading
+	@# says FAIL CLOSED, which is a claim about the OUTCOME, so arm 2 asserts
+	@# each guard actually returns false. Found because a mutant got CLEANER,
+	@# not because anything was looking.
+	@#
+	@# ⚠ MEASURED OVER STATEMENTS, NOT OVER LINES OF THE PREPROCESSED TEXT.
+	@# `cc -fpreprocessed -E` strips comments but PRESERVES THEIR LINE
+	@# GEOMETRY, leaving blank lines behind, and it injects `# N "file"`
+	@# markers. My first version of this arm used a 4-LINE window and fired on
+	@# the UNMUTATED source, because the data-file guard carries a comment
+	@# block between the condition and its return. Blank lines and line markers
+	@# are dropped first, so the window counts statements and the distance
+	@# means what it says.
+	@$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
+	   | awk '/^static bool sd_TargetSafeToOpenForWrite\(const char \*dataPath\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	   > /tmp/.g1124b.$$$$; \
+	 n=`grep -c 'SYS_FS_ERROR_NO_PATH && e != SYS_FS_ERROR_NO_FILE' /tmp/.g1124b.$$$$`; \
+	 test "$$n" -eq 2 \
+	  || { echo "ERROR: the #1124 gate has $$n fail-closed inspection guard(s),"; \
+	       echo "       expected 2 -- one for the data file and one for the"; \
+	       echo "       manifest. A stat failure that is not NO_FILE/NO_PATH is"; \
+	       echo "       a FAULT, not an absence (r18 finding 3). Reading it as"; \
+	       echo "       absence truncates a file that could not even be looked"; \
+	       echo "       at, beside a manifest that still describes it."; \
+	       rm -f /tmp/.g1124b.$$$$; exit 1; }; \
+	 grep -vE '^[[:space:]]*$$|^# [0-9]+ ' /tmp/.g1124b.$$$$ > /tmp/.g1124c.$$$$; \
+	 bad=0; \
+	 for ln in `grep -n 'SYS_FS_ERROR_NO_PATH && e != SYS_FS_ERROR_NO_FILE' /tmp/.g1124c.$$$$ | cut -d: -f1`; do \
+	   sed -n "$$ln,$$((ln+3))p" /tmp/.g1124c.$$$$ | grep -q 'return false;' || bad=$$((bad+1)); \
+	 done; \
+	 rm -f /tmp/.g1124c.$$$$; \
+	 test "$$bad" -eq 0 \
+	  || { echo "ERROR: #1124 r33 PIN 2 ARM 2: $$bad fail-closed inspection"; \
+	       echo "       guard(s) do not RETURN FALSE within 4 lines."; \
+	       echo "       ⛔ ARM 1 counts the guard's CONDITION and is blind to"; \
+	       echo "       what the guard DOES. Mutant R30 flipped one of these"; \
+	       echo "       'return false' to 'return true' -- the condition stayed,"; \
+	       echo "       the count stayed 2, and the WHOLE SUITE passed while a"; \
+	       echo "       stat fault was read as an absence again (r18 finding 3)."; \
+	       echo "       This pin's heading says FAIL CLOSED, which is a claim"; \
+	       echo "       about the OUTCOME; counting the condition only asserts"; \
+	       echo "       that someone wrote an if. A presence-only guard guards"; \
+	       echo "       nothing."; \
+	       rm -f /tmp/.g1124b.$$$$; exit 1; }; \
+	 rm -f /tmp/.g1124b.$$$$
+	@# ⛔ PIN 3 -- EVERY refuse reason has a case in the text function.
+	@# A reason with no case falls into its `default:` arm and reports "no
+	@# refusal recorded" -- a silent WRONG answer about a refusal that did
+	@# happen, and the compiler cannot warn because that default exists. The
+	@# enum is the authority, so the list is DERIVED from the header rather
+	@# than written out here, where it would drift the same way.
+	@miss=''; \
+	 for r in `sed -n '/typedef enum {/,/} SdWriteRefuseReason;/p' $(SD_MGR_HDR) \
+	            | grep -oE 'SD_REFUSE_[A-Z_]+'`; do \
+	   grep -q "case $$r:" $(SD_MANAGER_SRC) || miss="$$miss $$r"; \
+	 done; \
+	 test -z "$$miss" \
+	  || { echo "ERROR: SdWriteRefuseReason value(s) with no case in"; \
+	       echo "       sd_card_manager_WriteRefuseReasonText():$$miss"; \
+	       echo "       They fall into its default: arm and report \"no refusal"; \
+	       echo "       recorded\" -- telling a caller nothing happened while a"; \
+	       echo "       refusal did. The default exists for SD_REFUSE_NONE, so"; \
+	       echo "       the compiler cannot warn about the gap."; exit 1; }
+	@# ⛔ PIN 4 -- the #1124 tag LEADS every refusal message. SYSTem:LOG? is the
+	@# only way a client can tell this refusal from any other -200, and the
+	@# logger clamps at 125 bytes by truncating the TAIL -- so a tag written
+	@# anywhere but first can be the part that is lost. conv-ts matches on it.
+	@bad=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
+	       | grep -oE 'LOG_E\("[^"]*SD1124[^"]*"' | grep -vcE 'LOG_E\("\[SD1124\]'`; \
+	 test "$$bad" -eq 0 \
+	  || { echo "ERROR: $$bad #1124 LOG_E message(s) do not START with the"; \
+	       echo "       [SD1124] tag. The logger truncates at 125 bytes from the"; \
+	       echo "       TAIL, so a tag that is not first is exactly what gets"; \
+	       echo "       lost on the longest paths -- and the tag is the only"; \
+	       echo "       thing distinguishing this refusal from every other -200"; \
+	       echo "       in SYSTem:LOG?."; exit 1; }
+	@# ⛔ PIN 5 -- the opt-in DEFAULTS TO WITHDRAWN on every SD:FILE. If the
+	@# parameter stops defaulting to 0, an authorisation granted for one target
+	@# silently carries onto the next name the client sets -- and the whole
+	@# reason it rides SD:FILE rather than being a standing mode is that it is
+	@# bound to the name it authorises.
+	@$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null \
+	   | tr '\n' ' ' | tr -s ' ' \
+	   | grep -q 'int overwriteParam = 0;' \
+	  || { echo "ERROR: SD:FILE's overwrite parameter no longer defaults to 0"; \
+	       echo "       (#1124 L=C). A one-argument client would then inherit"; \
+	       echo "       whatever the last caller asked for, and a bare SD:FILE"; \
+	       echo "       would carry a previous authorisation onto a new target."; \
+	       exit 1; }
+	@# ⛔ PIN 6 -- A REFUSAL MUST DISARM THE SESSION, and this is a WEDGE guard,
+	@# not a tidiness one. sd_card_manager_IsBusyLocked() tests
+	@# `mode != MODE_NONE` BEFORE any state, so a refusal that leaves mode ==
+	@# WRITE keeps IsBusy() true for ever: the generic failed-open arm unmounts,
+	@# re-INITs with the session still armed, re-enters OPEN_FILE and refuses
+	@# again. Every SD command is then rejected -- INCLUDING the SD:DELete that
+	@# would remove the file and the SD:FILE that would grant the opt-in. The
+	@# refusal would wedge the card against its own remedy.
+	@# Scoped to the refusal branch itself, because `mode = MODE_NONE` appears
+	@# at ten other sites in this file and a file-wide grep could not tell them
+	@# apart.
+	@# #1366: the refusal branch is also entered when the default-name walk
+	@# refused (`if (defaultNameRefused || !sd_TargetSafe...`), so the start
+	@# anchor accepts the check as an `||` operand as well as the first one.
+	@# Only `||` is accepted: an extra `||` operand can only ADD refusals,
+	@# while an `&&` one could skip the check, and that form still fails here.
+	@awk '/(if \(|\|\| )!sd_TargetSafeToOpenForWrite\(gSDCardData.filePath\)\)/{f=1} f{print} f&&/\} else \{/{exit}' \
+	     $(SD_MANAGER_SRC) > /tmp/.g1124c.$$$$; \
+	 test -s /tmp/.g1124c.$$$$ \
+	  || { echo "ERROR: could not extract the #1124 refusal branch from"; \
+	       echo "       $(SD_MANAGER_SRC) -- this pin measures nothing."; \
+	       rm -f /tmp/.g1124c.$$$$; exit 1; }; \
+	 grep -q 'mode = SD_CARD_MANAGER_MODE_NONE' /tmp/.g1124c.$$$$ \
+	  || { echo "ERROR: the #1124 refusal no longer disarms the session"; \
+	       echo "       (mode -> MODE_NONE). IsBusyLocked() tests mode BEFORE"; \
+	       echo "       any state, so the card stays BUSY for ever and every SD"; \
+	       echo "       command is refused -- including the SD:DELete and the"; \
+	       echo "       SD:FILE opt-in that are the only ways out. A refusal"; \
+	       echo "       that wedges the card against its own remedy is worse"; \
+	       echo "       than the truncation it prevents."; \
+	       rm -f /tmp/.g1124c.$$$$; exit 1; }; \
+	 rm -f /tmp/.g1124c.$$$$
+	@# #1366 (#1373 audit r1): the default-name walk's refusal reason is
+	@# written INSIDE this refusal branch, not at the walk. sd_EnterBucket()
+	@# resets writeRefuseReason to NONE on success and runs between the two, so
+	@# a reason written at the walk reads back as "no refusal recorded".
+	@awk '/(if \(|\|\| )!sd_TargetSafeToOpenForWrite\(gSDCardData.filePath\)\)/{f=1} f{print} f&&/\} else \{/{exit}' \
+	     $(SD_MANAGER_SRC) > /tmp/.g1366r.$$$$; \
+	 test -s /tmp/.g1366r.$$$$ \
+	  || { echo "ERROR: could not extract the refusal branch -- the #1366 pin"; \
+	       echo "       measures nothing."; rm -f /tmp/.g1366r.$$$$; exit 1; }; \
+	 grep -q 'writeRefuseReason = defaultNameRefuseReason;' /tmp/.g1366r.$$$$ \
+	  || { echo "ERROR: the #1366 default-name refusal reason is no longer written"; \
+	       echo "       inside the refusal branch. Written earlier, sd_EnterBucket()"; \
+	       echo "       resets it to NONE and the named reason is lost."; \
+	       rm -f /tmp/.g1366r.$$$$; exit 1; }; \
+	 rm -f /tmp/.g1366r.$$$$
+	@# ⛔ PIN 7 -- r19 finding 1: ONE derivation for the gate AND creation.
+	@# The gate stripped a subdirectory while sd_OpenSessionManifest did not, so
+	@# SD:FILE "sub/exp.csv" made the gate ask about <dir>/exp.csv.mfst -- a
+	@# different capture's sidecar. r19's body claimed one resolved path was
+	@# used for both; it was not, so this pin asserts the structure instead of
+	@# the intention. Both callers must go through sd_SessionManifestPath, and
+	@# NEITHER may build a manifest name itself.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
+	 n=`printf '%s' "$$pp" | grep -c 'sd_SessionManifestPath('`; \
+	 test "$$n" -ge 3 \
+	  || { echo "ERROR: sd_SessionManifestPath() is referenced $$n time(s),"; \
+	       echo "       expected >= 3 (the definition, the gate, and"; \
+	       echo "       sd_OpenSessionManifest). Fewer means a caller has gone"; \
+	       echo "       back to building the manifest name itself, which is"; \
+	       echo "       r18/r19 finding 1: the gate and the creation path"; \
+	       echo "       disagreeing about which sidecar is in question."; exit 1; }
+	@# ⛔ PIN 8 -- r19 finding 2: an opt-in on a part of a RECORDED SET is
+	@# refused, UNCONDITIONALLY. SD:FILE "exp-1.csv",1 truncates a part that a
+	@# previous session recorded in exp.csv.mfst, and that manifest is not at
+	@# this target's manifest name, so nothing else in the gate sees it. The
+	@# client authorised overwriting exp-1.csv; they did not authorise
+	@# invalidating a base they may never have named.
+	@#
+	@# ⚠ THE INVARIANT IS THE CONDITION, NOT THE POSITION. My first version of
+	@# this pin asserted the check appeared BEFORE the opt-in was honoured, and
+	@# it fired on correct code: the check sits after the existence branch and
+	@# refuses anyway, because its condition carries no opt-in term at all.
+	@# Order is irrelevant to an unconditional refusal; what would break it is a
+	@# conjunction. So this pins the exact condition -- the predicate alone --
+	@# on the flattened text, so a reflow is not an input.
+	@# ⛔ r21: the predicate now returns sd_InspectResult, so the call and the
+	@# refusal are two statements and BOTH are pinned. The call must pass only
+	@# the configured name (no opt-in term), and the refusal must test
+	@# `!= SD_INSPECT_CLEAR`.
+	@#
+	@# ⚠ `!= SD_INSPECT_CLEAR` IS THE LOAD-BEARING SPELLING, not a style
+	@# choice. `== SD_INSPECT_HAZARD` reads identically at a glance and
+	@# reinstates the exact r20 fail-open r21 removed: a FAULT on the owning
+	@# manifest would stop being a refusal and, with the opt-in, authorise the
+	@# truncation. So the permissive spelling is named here and rejected.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"sd_NameIsRotationPartOfExistingManifest(gpSDCardSettings->file);"*) ;; \
+	   *) echo "ERROR: the #1124 gate does not consult the recorded-part"; \
+	      echo "       predicate on the configured name alone (r19 finding 2)."; \
+	      echo "       Either the call is gone or it gained an argument."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (partOfOther != SD_INSPECT_CLEAR) {"*) ;; \
+	   *) echo "ERROR: the #1124 gate does not refuse a recorded set's part on"; \
+	      echo "       the predicate ALONE (r19 finding 2). Either the check is"; \
+	      echo "       gone, or its condition gained a term -- most likely an"; \
+	      echo "       opt-in conjunction, which is exactly what must NOT gate"; \
+	      echo "       it: the opt-in cannot authorise invalidating a manifest"; \
+	      echo "       whose base the client never named."; \
+	      echo "       NOTE: '== SD_INSPECT_HAZARD' also fails here, and must:"; \
+	      echo "       it would drop the FAULT arm and restore r20's fail-open."; \
+	      exit 1;; \
+	 esac
+	@# ⛔ PIN 9 -- r19 finding 4 / RULING V=A: an SD:DIR change WITHDRAWS the
+	@# authorisation, in the same critical section as the directory write. The
+	@# authorisation is bound to the RESOLVED target; without this, a grant
+	@# under one directory silently followed SD:DIR onto another directory's
+	@# file. Checked on the flattened text so where the statement wraps is not
+	@# an input.
+	@$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' ' \
+	   | grep -q 'overwriteExisting = false; } taskEXIT_CRITICAL' \
+	  || { echo "ERROR: SD:DIR does not withdraw the overwrite authorisation in"; \
+	       echo "       the same critical section as the directory write"; \
+	       echo "       (#1124 r19 finding 4). A grant made under one directory"; \
+	       echo "       would follow an SD:DIR onto a file the client never"; \
+	       echo "       named, and a reader could observe the new directory"; \
+	       echo "       still carrying the old authorisation."; exit 1; }
+	@# ⛔ PIN 10 -- RULING V=A: the authorisation is CONSUMED at the arm, as one
+	@# atomic transition. Two steps would be the #1182 read-modify-write race.
+	@# Both halves are asserted -- the session copy taken AND the staged flag
+	@# cleared -- because one without the other is either an authorisation that
+	@# never expires or one that never applies.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"const bool granted = pSettings->overwriteExisting; gSDCardData.overwriteAuthorizedForSession = granted; pSettings->overwriteExisting = false;"*) ;; \
+	   *) echo "ERROR: the #1124 overwrite authorisation is not consumed as one"; \
+	      echo "       atomic transition at the arm (ruling V=A). The session"; \
+	      echo "       copy must be taken and the staged flag cleared together;"; \
+	      echo "       split, a concurrent SD:FILE is lost between them, or an"; \
+	      echo "       authorisation the task already took is re-granted."; \
+	      exit 1;; \
+	 esac
+	@# ⛔ PIN 11 -- r21 ITEM 1: THE GRANT AND ITS SUBJECT ARE PUBLISHED
+	@# TOGETHER. A grant visible before the path it was granted for is an
+	@# interval in which the authorisation reads as applying to the PREVIOUS
+	@# session's target. Both halves are pinned: the conditional write of the
+	@# subject, and the fact that the block's TAIL is still inside the critical
+	@# section (so nothing in it was moved out from under the lock).
+	@#
+	@# The else-arm matters as much as the if-arm: a grant whose subject could
+	@# not be formed must leave the subject EMPTY, which the compare at the open
+	@# treats as a mismatch. Dropping the else would leave a stale path there
+	@# and silently authorise it.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"if (granted && armManifestOk) { memcpy(gSDCardData.overwriteAuthorizedManifest, armManifest, sizeof(armManifest)); } else { gSDCardData.overwriteAuthorizedManifest[0] = '\\0'; }"*) ;; \
+	   *) echo "ERROR: #1124 r21 item 1: the overwrite grant no longer records"; \
+	      echo "       the resolved path it was granted FOR, or stopped clearing"; \
+	      echo "       that path when it could not be formed. A grant with no"; \
+	      echo "       subject, or a stale one, authorises a file the client"; \
+	      echo "       never named."; \
+	      exit 1;; \
+	 esac
+	@# ⛔⛔ STRUCTURAL, NOT A SEQUENCE KEY -- and mutant R38 is why.
+	@# ⚠ NOTE THE LINE ABOVE ENDS `esac` WITH NO BACKSLASH. It used to carry
+	@# one, joining this arm to the next, and these `@#` lines were then INSIDE
+	@# that continuation -- where `@#` is not a comment at all: make hands it
+	@# straight to the shell, which reported `@#: not found`. A comment block
+	@# may only begin where a recipe line has actually ended.
+	@#
+	@# This arm first read: does the flattened text contain
+	@#   "foreignScanPending = true; foreignManifestsPresent = false; }
+	@#    taskEXIT_CRITICAL();"
+	@# R38 moved the scan flag OUT of the critical section by closing the
+	@# block early and reopening it, and that key STILL MATCHED -- the moved
+	@# statement took its neighbours with it, so the sequence existed verbatim
+	@# while a taskEXIT_CRITICAL() now sat BEFORE it. A key asserting that a
+	@# sequence EXISTS cannot see something inserted EARLIER; the mutant came
+	@# back <<NO ERROR>>, i.e. the pin was present and not effective.
+	@#
+	@# (#1367 removed the scan flag; the grant and its subject remain.)
+	@#
+	@# So the invariant is expressed as what it actually is: these writes
+	@# must fall inside the FIRST critical section after the arm. The slice runs
+	@# from the arm-kind branch to the first taskEXIT_CRITICAL(), and every
+	@# write must be in it. An early unlock truncates the slice and the writes
+	@# fall outside it, whatever order they are left in.
+	@#
+	@# Line markers are stripped: `-fpreprocessed -E` emits `# N "file"` where
+	@# it removed comments, and those carry line numbers, so any multi-statement
+	@# key spanning one would be brittle to edits elsewhere in the file.
+	@$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | grep -v '^#' \
+	   | awk '/if \(arm == SD_WRITE_ARM_STREAMING\) \{/{f=1} f{print} \
+	          f&&/taskEXIT_CRITICAL\(\);/{exit}' > /tmp/.sd1124_cs.$$$$; \
+	 ok=1; \
+	 test -s /tmp/.sd1124_cs.$$$$ || ok=0; \
+	 for w in 'gSDCardData.overwriteAuthorizedForSession = granted;' \
+	          'gSDCardData.overwriteAuthorizedManifest'; do \
+	   grep -qF -- "$$w" /tmp/.sd1124_cs.$$$$ || ok=0; \
+	 done; \
+	 rm -f /tmp/.sd1124_cs.$$$$; \
+	 test "$$ok" -eq 1 \
+	  || { echo "ERROR: #1124 r21: the grant and its subject are"; \
+	       echo "       no longer all inside the FIRST critical section after the"; \
+	       echo "       arm, so they are not one atomic transition. A reader can"; \
+	       echo "       then observe a grant whose subject is still the previous"; \
+	       echo "       session's. An empty slice means the arm-kind branch was"; \
+	       echo "       renamed and this pin measured nothing."; \
+	       exit 1; }
+	@# ⛔ PIN 12 -- r21 ITEM 1: THE OPEN REFUSES ON A SUBJECT MISMATCH, and it
+	@# compares the way the FILESYSTEM does. A plain strcmp here would let a
+	@# config differing only in case read as a different path and refuse a
+	@# legitimate session -- and, worse, is the same mistake #924 fixed in the
+	@# self-collision guard. The empty-subject term is pinned too: without it
+	@# an unformed subject compares equal to nothing and falls through.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"gSDCardData.overwriteAuthorizedManifest[0] == '\\0' || !SdManifest_PathsEqualCaseInsensitive( authNow, gSDCardData.overwriteAuthorizedManifest)"*) ;; \
+	   *) echo "ERROR: #1124 r21 item 1: the open no longer refuses when the"; \
+	      echo "       grant names a different resolved path, or stopped using"; \
+	      echo "       the case-insensitive comparator, or dropped the"; \
+	      echo "       empty-subject term. All three let a grant apply to a file"; \
+	      echo "       it was not given for."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"SD_REFUSE_AUTH_PATH_CHANGED"*) ;; \
+	   *) echo "ERROR: #1124 r21: the subject-mismatch refusal reason is gone."; \
+	      exit 1;; \
+	 esac
+	@# ⛔⛔ PIN 15 -- r21 CONSTRAINT (c): SINGLE-SESSION EXCLUSIVITY. Written
+	@# for the foreign scan's once-per-session prefilter (removed by #1367);
+	@# kept because the overwrite grant's path binding cites it as its first
+	@# line of defence (sd_TargetSafeToOpenForWrite).
+	@#
+	@# The prefilter is paid once and latched, which is only sound if no FOREIGN
+	@# manifest can appear mid-session. Nothing creates a manifest except a
+	@# session, and no second session can start while this one holds the
+	@# manager -- that is #829's claim protocol: TryClaim consults BOTH the SCPI
+	@# claim flag AND the busy predicate, inside ONE critical section, and the
+	@# busy predicate tests `mode != MODE_NONE`.
+	@#
+	@# All three terms are pinned. Any one of them weakening turns the latched
+	@# answer into a stale one, and the failure is silent: the session simply
+	@# stops noticing a manifest that appeared after its scan.
+	@# (fw#1361 clears its USB-abandon latch in the same block: a new claim
+	@# means nothing is running, and it adds no path that skips either term.)
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"taskENTER_CRITICAL(); got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked(); if (got) { gSdScpiClaim = true; gUsbReplyAbandoned = false; } taskEXIT_CRITICAL();"*) ;; \
+	   *) echo "ERROR: #1124 r21 PIN 15: sd_card_manager_TryClaim no longer"; \
+	      echo "       decides the claim from BOTH the claim flag and the busy"; \
+	      echo "       predicate inside one critical section (#829)."; \
+	      echo "       Single-session exclusivity is what stops a concurrent"; \
+	      echo "       SD:FILE/SD:DIR moving a running session's name, and the"; \
+	      echo "       overwrite grant's path binding relies on it."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_NONE) { return true; }"*) ;; \
+	   *) echo "ERROR: #1124 r21 PIN 15: sd_card_manager_IsBusyLocked no longer"; \
+	      echo "       reports busy on an active mode, so a second session could"; \
+	      echo "       arm while one is running."; \
+	      exit 1;; \
+	 esac
+	@# ⛔ PIN 16 -- r21: THE AUTHORISATION IS ON THE #409 RETAINED-RAM SCRUB
+	@# LIST. gSDCardData does not get its compile-time zero across an MCLR or an
+	@# IPE flash (the #924 paragraph in sd_card_manager_Init says so), so the
+	@# flag that decides whether an existing file is DESTROYED can come up set
+	@# with no client having asked. Both fields are pinned together: the
+	@# grant and its subject. (#1367 removed the two scan flags.)
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"gSDCardData.overwriteAuthorizedForSession = false; gSDCardData.overwriteAuthorizedManifest[0] = '\\0';"*) ;; \
+	   *) echo "ERROR: #1124 r21 PIN 16: the overwrite authorisation and its"; \
+	      echo "       its subject are no longer scrubbed in sd_card_manager_Init."; \
+	      echo "       They live in gSDCardData, which that function's own #924"; \
+	      echo "       comment says does NOT keep its compile-time zero across"; \
+	      echo "       an MCLR or a flash -- so a device could boot already"; \
+	      echo "       authorised to overwrite."; \
+	      exit 1;; \
+	 esac
+	@# ⛔⛔ PIN 17 -- THE REFUSAL-REASON TOKEN CONTRACT.
+	@#
+	@# A client discriminates one #1124 refusal from another through
+	@# SYSTem:LOG?, so the log line IS the contract. r21 grew this surface from 4
+	@# sites to 24, and conv-ts found it had stopped discriminating:
+	@#   - "refuse, recorded part" carried a COMMA on the second token, so an
+	@#     exact token match for `refuse` MISSED it -- i.e. failed open;
+	@#   - `refuse` was shared by three different reasons, and `recorded` by two
+	@#     with OPPOSITE causes ("recorded elsewhere" = a foreign manifest,
+	@#     "refuse, recorded part" = our own target).
+	@#
+	@# So the second whitespace token now NAMES THE REASON, is punctuation-free,
+	@# and comes from a closed set. `note` is in the set deliberately and means
+	@# THIS LINE IS NOT A REFUSAL -- without it a lock-slot diagnostic reads as
+	@# one, which is the same fail-open in the other direction.
+	@#
+	@# Token -> reason: exists=TARGET_EXISTS, unreadable=TARGET_UNREADABLE,
+	@# notours/ourpart=MANIFEST_NOT_OURS, authpath=AUTH_PATH_CHANGED,
+	@# unparsable=the #1368 inspector's unseen first line (a FAULT),
+	@# notafile=NAME_NOT_A_FILE, note=not a refusal. (foreign=FOREIGN_RECORD
+	@# left with the foreign-manifest scan, #1367.)
+	@# r21 audit: BOTH files are scanned now. The audit's scope fixes put
+	@# [SD1124] lines in SCPIStorageSD.c, and a contract that covers only one
+	@# of the two files a client can see lines from is not a contract.
+	@# ⚠ BRACES, not just `;`. Written as `a; b | grep`, only b feeds the
+	@# pipeline and a's whole preprocessed output lands in the variable -- the
+	@# pin then reports garbage tokens like `&targetFsError);`. It FAILED
+	@# rather than passing, which is the only reason that was cheap to find.
+	@SD1124_ALL=`echo "$(SD1124_TOK_NOTE) $(SD1124_TOK_FAULT) $(SD1124_TOK_POLICY)" | tr ' ' '|'`; \
+	 toks=`{ $(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null; \
+	         $(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null; } \
+	   | grep -oE 'LOG_E\("\[SD1124\] [^ "]+' \
+	   | sed 's/.*\[SD1124\] //'`; \
+	 n=`printf '%s\n' "$$toks" | grep -c .`; \
+	 if [ "$$n" -lt 20 ]; then \
+	   echo "ERROR: #1124 r21 PIN 17 found only $$n [SD1124] LOG_E sites."; \
+	   echo "       It expects at least 20. Either the surface shrank a lot or"; \
+	   echo "       the extraction broke -- and an extraction that matches"; \
+	   echo "       nothing would pass the token check below vacuously."; \
+	   exit 1; \
+	 fi; \
+	 bad=`printf '%s\n' "$$toks" | grep -vxE "$$SD1124_ALL" | sort -u`; \
+	 if [ -n "$$bad" ]; then \
+	   echo "ERROR: #1124 r21 PIN 17: these [SD1124] messages do not begin with"; \
+	   echo "       a reason token from the closed set, or carry punctuation on"; \
+	   echo "       it. A client reading SYSTem:LOG? then cannot tell which"; \
+	   echo "       refusal it got -- and a token with a trailing comma fails an"; \
+	   echo "       exact match, i.e. fails OPEN:"; \
+	   printf '         %s\n' $$bad; \
+	   echo "       NOT-A-REFUSAL: $(SD1124_TOK_NOTE)"; \
+	   echo "       FAULT:         $(SD1124_TOK_FAULT)"; \
+	   echo "       POLICY:        $(SD1124_TOK_POLICY)"; \
+	   exit 1; \
+	 fi; \
+	 for a in $(SD1124_TOK_NOTE) $(SD1124_TOK_FAULT) $(SD1124_TOK_POLICY); do \
+	   hits=0; \
+	   for b in $(SD1124_TOK_NOTE) $(SD1124_TOK_FAULT) $(SD1124_TOK_POLICY); do \
+	     [ "$$a" = "$$b" ] && hits=$$((hits+1)); \
+	   done; \
+	   if [ "$$hits" -ne 1 ]; then \
+	     echo "ERROR: #1124 PIN 17 PARTITION: token '$$a' appears in $$hits of the"; \
+	     echo "       three classes, not exactly 1. NOT-A-REFUSAL, FAULT and"; \
+	     echo "       POLICY must be DISJOINT, or a client cannot decide what a"; \
+	     echo "       line MEANS from its token -- which is the contract."; \
+	     exit 1; \
+	   fi; \
+	 done; \
+	 for cls in "$(SD1124_TOK_NOTE)" "$(SD1124_TOK_FAULT)" "$(SD1124_TOK_POLICY)"; do \
+	   if [ -z "$$cls" ]; then \
+	     echo "ERROR: #1124 PIN 17 PARTITION: a class is EMPTY, which makes the"; \
+	     echo "       disjointness check above vacuous for it."; \
+	     exit 1; \
+	   fi; \
+	 done; \
+	 for tok in $$toks; do \
+	   hits=0; \
+	   for a in $(SD1124_TOK_NOTE) $(SD1124_TOK_FAULT) $(SD1124_TOK_POLICY); do \
+	     [ "$$tok" = "$$a" ] && hits=$$((hits+1)); \
+	   done; \
+	   if [ "$$hits" -ne 1 ]; then \
+	     echo "ERROR: #1124 PIN 17 PARTITION: the site token '$$tok' falls in"; \
+	     echo "       $$hits classes, not exactly 1. Every [SD1124] line must be"; \
+	     echo "       classifiable as informational, a FAULT, or a POLICY"; \
+	     echo "       refusal -- a client keys its handling on exactly that."; \
+	     exit 1; \
+	   fi; \
+	 done
+	@# ⛔⛔ PIN 23 -- r21 AUDIT HIGH (:2874 / :2905): THE OPT-IN'S SCOPE IS
+	@# NARROWED SO THE SCAN STAYS SOUND.
+	@#
+	@# The foreign-record scan reads the CONFIGURED directory only, and that is
+	@# the complete set of relevant places just while two conditions hold:
+	@#   - the configured NAME carries no '/', because `sub/exp.csv` puts our
+	@#     manifest in <dir>/sub, which the scan never reads;
+	@#   - no component of the configured DIR is a rotation bucket, because with
+	@#     SD:DIR = D/P001 the manifest owning those records lives in D.
+	@# Both are refused for the OPT-IN only, which is the agreed fix direction:
+	@# NARROW the grant rather than widen the scan. Ordinary refuse-by-default
+	@# logging in such a layout is untouched.
+	@#
+	@# ⚠ The audit measured `"sub/exp.csv",1` as ACCEPTED, i.e. this whitelist
+	@# had never landed despite being described. Pinned now so the description
+	@# and the code cannot part company again.
+	@pp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"if (memchr(pBuff, '/', fileLen) != NULL) {"*) ;; \
+	   *) echo "ERROR: #1124 r21 PIN 23a: the opt-in accepts a SEPARATOR in the name."; \
+	      echo "       SD:FILE no longer refuses the overwrite opt-in for a"; \
+	      echo "       name containing '/'. The manifest for"; \
+	      echo "       sub/exp.csv lives in <dir>/sub, which the foreign-record"; \
+	      echo "       scan does not read, so the one check protecting it is"; \
+	      echo "       blind (audit :2905)."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (fileLen == 0) {"*) ;; \
+	   *) echo "ERROR: #1124 r22 PIN 23c: the opt-in accepts an EMPTY operand."; \
+	      echo "       \`SD:FILE \"\",1\` then hands the grant to whatever name"; \
+	      echo "       was already staged -- including one the '/' or '~' rules"; \
+	      echo "       had just refused on its own command (audit :1129). A"; \
+	      echo "       grant that names nothing cannot be checked against"; \
+	      echo "       anything, and an unexaminable grant is not permission."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (SD_DirHasNonCanonicalForm(pSDCardRuntimeConfig->directory)) {"*) ;; \
+	   *) echo "ERROR: #1124 r22 PIN 23e: the opt-in accepts a NON-CANONICAL"; \
+	      echo "       directory form. '//', a '.' or '..' component, or a"; \
+	      echo "       trailing '/' are spellings where the TEXT and the PATH"; \
+	      echo "       diverge, and the record comparison is textual"; \
+	      echo "       (audit :2862). Refuse the form; do not model the"; \
+	      echo "       equivalence."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (SD_DirHasBucketComponent(pSDCardRuntimeConfig->directory)) {"*) ;; \
+	   *) echo "ERROR: #1124 r21 PIN 23b: the opt-in accepts a BUCKET directory."; \
+	      echo "       SD:FILE no longer refuses the overwrite opt-in while the"; \
+	      echo "       configured directory is a rotation bucket. The manifest"; \
+	      echo "       owning records in D/P001 lives in D,"; \
+	      echo "       which the scan does not read (audit :2874)."; \
+	      exit 1;; \
+	 esac
+	@# ⛔⛔⛔ PIN 23d, REPLACED AT r28: THE '~' REFUSAL IS NOT PART OF THE OPT-IN
+	@# ANY MORE, AND PINNING IT THERE WAS PINNING THE DEFECT.
+	@#
+	@# r22 added `memchr(pBuff, '~', fileLen)` inside `if (overwriteAsked)` and
+	@# this pin asserted that exact text in that exact place. r28's audit found
+	@# the SCOPE wrong on both legs (main SCPIStorageSD.c:1119, blind
+	@# SdManifest.h:501): an alias needs no grant to do damage, because a
+	@# session rotates without one, and a session configured by alias WRITES
+	@# alias-spelled records that outlive it. The refusal therefore moved to the
+	@# configuration -- both setters, unconditionally, plus at use -- and the old
+	@# pin would have FAILED THE FIX while reporting the defect as protected.
+	@# That is the "a test can require the defect" shape, caught here by the fix
+	@# breaking the pin; it is recorded rather than quietly edited.
+	@#
+	@# BY POSITION, not merely by presence: "the call exists somewhere in the
+	@# file" cannot see that it has drifted back inside the grant block. The
+	@# file-setter arm must sit AFTER the last opt-in-only check
+	@# (SD_DirHasBucketComponent), which is the end of that block.
+	@#
+	@# Each arm by its OWN exact form -- fileLen for the name, pathLen for the
+	@# directory -- because a by-name count cannot tell WHICH arm complies.
+	@# ⚠ ONE ERROR LINE PER ARM. first_error() in pin1124_mutate.sh reads only
+	@# the FIRST '^ERROR' line, so a single shared opening line makes three
+	@# different mutants (R60, R78, R79) indistinguishable -- each would "come
+	@# from this pin" while proving nothing about WHICH refusal was removed.
+	@# That is the same by-name-vs-by-arm failure the pins themselves guard
+	@# against, one level up, and it was found by those mutants.
+	@pp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null`; \
+	 nalias=`printf '%s\n' "$$pp" | grep -c 'SdManifest_PathHasAliasRiskLen('`; \
+	 lgrant=`printf '%s\n' "$$pp" | grep -n 'SD_DirHasBucketComponent(' | head -1 | cut -d: -f1`; \
+	 lfile=`printf '%s\n' "$$pp" | grep -n 'SdManifest_PathHasAliasRiskLen(pBuff, fileLen)' | head -1 | cut -d: -f1`; \
+	 ldir=`printf '%s\n' "$$pp" | grep -n 'SdManifest_PathHasAliasRiskLen(pBuff, pathLen)' | head -1 | cut -d: -f1`; \
+	 lmfst=`printf '%s\n' "$$pp" | grep -n 'SdManifest_NameReservedForManifestsLen(pBuff, fileLen)' | head -1 | cut -d: -f1`; \
+	 nold=`printf '%s\n' "$$pp" | grep -c "memchr(pBuff, '~', fileLen)"`; \
+	 if [ -z "$$ldir" ]; then \
+	   echo "ERROR: #1124 r28 PIN 23d: the DIRECTORY setter no longer refuses '~'."; \
+	   echo "       SCPI_StorageSDDirectorySet must refuse it UNCONDITIONALLY."; \
+	   echo "       r28 main :1119's repro names the alias AS THE DIRECTORY, with"; \
+	   echo "       no opt-in in sight, and every manifest path is built from the"; \
+	   echo "       configured directory text -- so this is also what makes the"; \
+	   echo "       claim 'a device-written manifest cannot contain an alias'"; \
+	   echo "       true by construction instead of by assumption (blind :501)."; \
+	   exit 1; \
+	 fi; \
+	 if [ -z "$$lfile" ]; then \
+	   echo "ERROR: #1124 r28 PIN 23d: the FILE setter no longer refuses '~' in the name."; \
+	   echo "       An 8.3 alias names the same file as a long name while"; \
+	   echo "       comparing textually unequal to it, and all record matching"; \
+	   echo "       here is textual. Needed on the ORDINARY path, not just the"; \
+	   echo "       grant: a session rotates without an opt-in."; \
+	   exit 1; \
+	 fi; \
+	 if [ -z "$$lmfst" ]; then \
+	   echo "ERROR: #1124 r28 PIN 23d: the FILE setter no longer refuses a name"; \
+	   echo "       ending in the manifest extension."; \
+	   echo "       The manifest name is '<file>' + SD_MANIFEST_EXT, so a DATA"; \
+	   echo "       file 'exp.csv.mfst' is the manifest name of a session"; \
+	   echo "       configured 'exp.csv' (r28 :3894). It also keeps the scan's"; \
+	   echo "       name test and its first-line content test in agreement,"; \
+	   echo "       which holds only while no data file bears the extension."; \
+	   exit 1; \
+	 fi; \
+	 if [ "$$nalias" -ne 2 ]; then \
+	   echo "ERROR: #1124 r28 PIN 23d: expected exactly 2 alias-risk call sites"; \
+	   echo "       in $(SD_BENCH_SRC), found $$nalias -- one per setter."; \
+	   exit 1; \
+	 fi; \
+	 if [ "$$nold" -ne 0 ]; then \
+	   echo "ERROR: #1124 r28 PIN 23d: the superseded r22 memchr('~') form is"; \
+	   echo "       back ($$nold site(s)) alongside the general refusal. A second"; \
+	   echo "       copy makes the unconditional rule look conditional again."; \
+	   exit 1; \
+	 fi; \
+	 ndir=`printf '%s\n' "$$pp" | grep -c 'SdManifest_PathHasNonAsciiLen(pBuff, pathLen)'`; \
+	 nfile=`printf '%s\n' "$$pp" | grep -c 'SdManifest_PathHasNonAsciiLen(pBuff, fileLen)'`; \
+	 if [ "$$nfile" -ne 1 ]; then \
+	   echo "ERROR: #1124 AT PIN 23e: the FILE setter no longer refuses a"; \
+	   echo "       non-ASCII NAME unconditionally (found $$nfile, expected 1)."; \
+	   echo "       r25 scoped the ASCII rule to the overwrite opt-in; r30's"; \
+	   echo "       blind leg showed that closes nothing -- an UNGRANTED session"; \
+	   echo "       CREATES the non-ASCII file and FatFs stores a PURE-ASCII 8.3"; \
+	   echo "       alias for it (ExCvt[0x02] is 'E' in the TBL_CT437 we ship,"; \
+	   echo "       with no ~N tail), which a later ASCII-named session resolves"; \
+	   echo "       to. Creation is what manufactures the alias."; \
+	   exit 1; \
+	 fi; \
+	 if [ "$$ndir" -ne 1 ]; then \
+	   echo "ERROR: #1124 AT PIN 23e: the DIRECTORY setter no longer refuses a"; \
+	   echo "       non-ASCII path unconditionally (found $$ndir, expected 1)."; \
+	   echo "       Both must be UNCONDITIONAL. r25 scoped the ASCII rule to the"; \
+	   echo "       overwrite opt-in; r30's blind leg showed that closes nothing,"; \
+	   echo "       because an UNGRANTED session CREATES the non-ASCII file and"; \
+	   echo "       FatFs stores a PURE-ASCII 8.3 alias for it -- ExCvt[0x02] is"; \
+	   echo "       'E' in the TBL_CT437 we ship, with no ~N tail -- which a"; \
+	   echo "       later ASCII-named session resolves to. Creation is what"; \
+	   echo "       manufactures the alias, so the grant is the wrong scope."; \
+	   exit 1; \
+	 fi; \
+	 if [ -z "$$lgrant" ]; then \
+	   echo "ERROR: #1124 r28 PIN 23d: cannot locate the end of the opt-in block"; \
+	   echo "       (SD_DirHasBucketComponent), so the POSITION arm below cannot"; \
+	   echo "       be evaluated. A pin that cannot evaluate its invariant fails."; \
+	   exit 1; \
+	 fi; \
+	 if [ "$$lfile" -lt "$$lgrant" ] || [ "$$lmfst" -lt "$$lgrant" ]; then \
+	   echo "ERROR: #1124 r28 PIN 23d: a refusal has drifted back INSIDE the"; \
+	   echo "       overwrite opt-in block (name at $$lfile, .mfst at $$lmfst,"; \
+	   echo "       block ends $$lgrant)."; \
+	   echo "       Scoping these to the grant WAS the r28 defect: it protected"; \
+	   echo "       only the destructive route while ordinary refuse-by-default"; \
+	   echo "       logging both accepted an alias-spelled target and WROTE"; \
+	   echo "       records spelled that way."; \
+	   exit 1; \
+	 fi
+	@# ⛔⛔ PIN 23f -- r28: AND THE SAME TWO REFUSALS AT USE, WHICH IS THE HALF
+	@# A SETTER-ONLY FIX MISSES. An NVM restore populates the settings struct
+	@# directly and never reaches a setter -- the route-around that
+	@# SD_ValidatePathParam's own header names as having sunk a setter-only fix
+	@# for the directory half.
+	@#
+	@# ⚠ THE WRITE-ONLY GUARD IS PINNED TOO, because getting it wrong is a
+	@# worse regression than the hazard: the same OPEN_FILE guard serves SD:GET,
+	@# SD:CRC and SD:DELete through opFile, so an unguarded refusal would make a
+	@# manifest unreadable and an in-the-way file undeletable.
+	@#
+	@# ⛔⛔ AND EACH ARM BY ITS EXACT FORM, NOT BY A COUNT OF CALL SITES. Found
+	@# by mutant R81: prefixing the directory arm with `false &&` disables the
+	@# refusal while LEAVING THE CALL TEXT PRESENT, so a count stays at 2 and a
+	@# count-keyed pin passes with half the refusal gone. Matched on the
+	@# whitespace-FLATTENED text, because the source wraps these lines at 80
+	@# columns and `-E` preserves that geometry.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
+	     | grep -v '^#' | tr '\n' ' ' | tr -s ' '`; \
+	 lp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
+	 lmode=`printf '%s\n' "$$lp" | grep -n 'if (!usesOperandName)' | head -1 | cut -d: -f1`; \
+	 lrisk=`printf '%s\n' "$$lp" | grep -n 'SdManifest_PathHasAliasRisk(' | head -1 | cut -d: -f1`; \
+	 case "$$pp" in \
+	   *"const bool nonAsciiName = SdManifest_PathHasNonAscii(nameOperand);"*) ;; \
+	   *) echo "ERROR: #1124 AT PIN 23h: the at-use non-ASCII NAME arm is gone or"; \
+	      echo "       altered. A setter-only refusal is not a refusal: an NVM"; \
+	      echo "       restore populates the settings struct directly and reaches"; \
+	      echo "       no setter."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"const bool nonAsciiDir = SdManifest_PathHasNonAscii(gpSDCardSettings->directory);"*) ;; \
+	   *) echo "ERROR: #1124 AT PIN 23h: the at-use non-ASCII DIRECTORY arm is gone"; \
+	      echo "       or altered. Pinned by FORM, not by a call-site count:"; \
+	      echo "       prefixing it with 'false &&' disables the refusal while"; \
+	      echo "       leaving the call text present, which a count cannot see."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (nonAsciiName || nonAsciiDir) {"*) ;; \
+	   *) echo "ERROR: #1124 AT PIN 23h: the two at-use non-ASCII arms are"; \
+	      echo "       computed but no longer USED together. Two correct reads"; \
+	      echo "       feeding nothing is the inert-guard shape."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"const bool aliasInName = SdManifest_PathHasAliasRisk(nameOperand);"*) ;; \
+	   *) echo "ERROR: #1124 r28 PIN 23f: the at-use NAME arm is gone or altered."; \
+	      echo "       Expected exactly:"; \
+	      echo "         const bool aliasInName ="; \
+	      echo "                 SdManifest_PathHasAliasRisk(nameOperand);"; \
+	      echo "       A setter-only refusal is not a refusal: an NVM restore"; \
+	      echo "       never passes through SCPI."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"const bool aliasInDir = SdManifest_PathHasAliasRisk(gpSDCardSettings->directory);"*) ;; \
+	   *) echo "ERROR: #1124 r28 PIN 23f: the at-use DIRECTORY arm is gone or"; \
+	      echo "       altered. Expected exactly:"; \
+	      echo "         const bool aliasInDir ="; \
+	      echo "                 SdManifest_PathHasAliasRisk(gpSDCardSettings->directory);"; \
+	      echo "       Pinned by FORM, not by a call-site count: mutant R81"; \
+	      echo "       prefixes this with 'false &&', which disables the refusal"; \
+	      echo "       while leaving the call text present -- a count stays at 2"; \
+	      echo "       and passes with half the refusal gone. main :1119's repro"; \
+	      echo "       is the DIRECTORY arm specifically."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (aliasInName || aliasInDir) {"*) ;; \
+	   *) echo "ERROR: #1124 r28 PIN 23f: the two at-use alias arms are computed"; \
+	      echo "       but no longer USED together. Expected:"; \
+	      echo "         if (aliasInName || aliasInDir) {"; \
+	      echo "       Two correct reads feeding nothing is the inert-guard"; \
+	      echo "       shape this row has hit before."; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"if (SdManifest_NameReservedForManifests(nameOperand)) {"*) ;; \
+	   *) echo "ERROR: #1124 r28 PIN 23f: the at-use manifest-extension refusal"; \
+	      echo "       is gone. A session whose configured name ends in"; \
+	      echo "       SD_MANIFEST_EXT writes its data file over another"; \
+	      echo "       session's manifest name (r28 :3894)."; \
+	      exit 1;; \
+	 esac; \
+	 if [ -z "$$lmode" ]; then \
+	   echo "ERROR: #1124 r28 PIN 23f: the WRITE-ONLY guard '!usesOperandName'"; \
+	   echo "       is gone, so these refusals now also reject SD:GET, SD:CRC"; \
+	   echo "       and SD:DELete operands. Refusing to READ a manifest, or to"; \
+	   echo "       DELETE the file that is in the way, is a worse outcome than"; \
+	   echo "       the hazard the refusals close."; \
+	   exit 1; \
+	 fi; \
+	 if [ -n "$$lrisk" ] && [ "$$lrisk" -lt "$$lmode" ]; then \
+	   echo "ERROR: #1124 r28 PIN 23f: an at-use alias check sits BEFORE the"; \
+	   echo "       write-only guard (check at $$lrisk, guard at $$lmode), so it"; \
+	   echo "       applies to the read/CRC/delete operands too."; \
+	   exit 1; \
+	 fi
+	@# ⛔⛔⛔ PIN 23g -- r29 AUDIT HIGH (:232): EACH WRITE-PATH CONSUMER ASKS
+	@# "IS THIS NAME RESERVED FOR MANIFESTS?", whose answer for the bare
+	@# extension ".mfst" is YES. r28 refused a logging name by reusing the
+	@# foreign scan's predicate, whose length carve-out answered NO for it -- so
+	@# `SD:FILE ".mfst"` was accepted, extractBaseFilename gave an empty stem,
+	@# rotation targeted "-1.mfst", and the grant truncated another capture's
+	@# manifest. (#1367 removed the scan and its predicate.) Counted PER FILE.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
+	 bp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null`; \
+	 mgr_write=`printf '%s\n' "$$pp" | grep -c 'SdManifest_NameReservedForManifests('`; \
+	 scpi_write=`printf '%s\n' "$$bp" | grep -c 'SdManifest_NameReservedForManifestsLen('`; \
+	 hdr=`$(CC) -fpreprocessed -E -I$(FW_UTIL) $(FW_UTIL)/SdManifest.h 2>/dev/null \
+	      | grep -c 'SdManifest_NameReservedForManifestsLen('`; \
+	 ok=1; \
+	 test "$$mgr_write" -eq 1 || ok=0; \
+	 test "$$scpi_write" -eq 1 || ok=0; \
+	 test "$$hdr" -ge 2 || ok=0; \
+	 test "$$ok" -eq 1 \
+	  || { echo "ERROR: #1124 r29 PIN 23g: a write-path consumer stopped asking"; \
+	       echo "       whether a name is RESERVED for manifests."; \
+	       echo "         manager (NameReservedForManifests):          $$mgr_write (expect 1)"; \
+	       echo "         SCPI    (NameReservedForManifestsLen, setter): $$scpi_write (expect 1)"; \
+	       echo "         header, definition + use:                    $$hdr (expect >= 2)"; \
+	       echo "       The bare \".mfst\" must be refused as a logging target:"; \
+	       echo "       its empty stem makes rotation write \"-1.mfst\"."; \
+	       exit 1; }
+	@# ⛔⛔ PIN 24 -- r21 AUDIT HIGH (:972): THE DIRECTORY GENERATION IS
+	@# SNAPSHOTTED BEFORE THE RESOLUTION AND RE-CHECKED AT THE COMMIT.
+	@#
+	@# SD:FILE resolves its operand against the configured directory early
+	@# (SD_StripConfiguredDir accepts the "<dir>/<name>" form) and commits the
+	@# name plus its grant late. It leaves the critical section several times in
+	@# between, and USB SCPI at priority 7 preempts WiFi SCPI at 2 with no
+	@# cross-transport dispatch mutex -- so an SD:DIR landing in the gap means
+	@# the operand was stripped against one directory and committed under
+	@# another, granting overwrite on a file the client never named.
+	@#
+	@# All three parts are pinned, because any one of them alone is inert: the
+	@# snapshot, the bump INSIDE the directory write's own critical section, and
+	@# the compare inside the COMMIT's critical section. A compare outside it
+	@# would be another stale fast path, which is the defect itself.
+	@pp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 for probe in \
+	   "const uint32_t dirGenAtStrip = gSdDirGeneration;" \
+	   "pSDCardRuntimeConfig->directory[pathLen] = '\\0'; gSdDirGeneration++;" \
+	   "dirMoved = (gSdDirGeneration != dirGenAtStrip); if (!benchOwnsTarget && !dirMoved) {" \
+	 ; do \
+	   case "$$pp" in \
+	     *"$$probe"*) ;; \
+	     *) echo "ERROR: #1124 r21 PIN 24 lost: $$probe"; \
+	        echo "       The SD:FILE directory-generation check (audit :972) is"; \
+	        echo "       incomplete."; \
+	        echo "       Without all three, an SD:DIR landing between the"; \
+	        echo "       operand resolution and the commit grants overwrite on a"; \
+	        echo "       file the client never named."; \
+	        exit 1;; \
+	   esac; \
+	 done
+	@# ⛔⛔ PIN 30 -- r24 AUDIT HIGH (:1111): '~' IS REFUSED IN THE DIRECTORY TOO.
+	@#
+	@# r22 refused the opt-in for a '~' in the FILENAME, because a FatFs 8.3
+	@# alias names the same file as a long name while comparing unequal to it. I
+	@# applied it to the name and stopped -- but the guard compares whole PATHS,
+	@# so an alias in a DIRECTORY component diverges identically. A restriction
+	@# derived from a property of path TEXT has no business being scoped to one
+	@# component of the path, and that is the general form worth keeping.
+	@pp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 case "$$pp" in \
+	   *"if (strchr(dir, '~') != NULL) { return true; }"*) ;; \
+	   *) echo "ERROR: #1124 r24 PIN 30: a '~' in the configured DIRECTORY no"; \
+	      echo "       longer refuses the overwrite opt-in (audit :1111). An 8.3"; \
+	      echo "       alias in a directory component diverges from its long name"; \
+	      echo "       exactly as one in the filename does; the guard compares"; \
+	      echo "       whole paths."; \
+	      exit 1;; \
+	 esac
+	@# ⛔⛔ PIN 32 -- r25 AUDIT HIGH (SdManifest.h:258): THE GRANT REQUIRES
+	@# ASCII-ONLY, IN BOTH THE FILENAME AND THE DIRECTORY.
+	@#
+	@# SdManifest_FoldChar folds ASCII only, and says so. FatFs on a FAT volume
+	@# folds the OEM code page (CP437 here), where e.g. 0x82 and 0x90 are the
+	@# same character and our folder leaves them distinct. Two names FatFs calls
+	@# equal therefore compare unequal to us -- the same divergence as an 8.3
+	@# alias, with the same consequence: a foreign record naming our file is not
+	@# matched.
+	@#
+	@# ⚠ REFUSE THE FORM; DO NOT MODEL CP437. A code-page table would be a
+	@# fifth naming rule AND would have to agree with whatever FF_CODE_PAGE is
+	@# set to, going silently wrong if that changes. Refusing the destructive
+	@# opt-in for a non-ASCII name costs nothing anyone needs; ordinary
+	@# refuse-by-default logging still accepts such names.
+	@#
+	@# ⚠ UNSIGNED BYTES ARE LOAD-BEARING: `char` is signed on this target, so a
+	@# plain `c > 0x7E` is FALSE for every high byte and the check would pass
+	@# exactly what it exists to catch. Pinned on the cast.
+	@# ⛔⛔ r30 RE-KEYED THIS: THE ASCII TEST MOVED, SO COUNTING CASTS IN THE
+	@# SCPI FILE NO LONGER FINDS IT.
+	@#
+	@# r25 pinned "at least 2 unsigned-char casts in $(SD_BENCH_SRC)", one for
+	@# the filename and one for the directory, both inline there. r30 made the
+	@# refusal unconditional and moved the byte test into
+	@# SdManifest_PathHasNonAsciiLen, so the SCPI file has ONE cast (the
+	@# directory arm in SD_DirHasNonCanonicalForm) and the header has the other.
+	@# A count in one file would now fail on the correct change -- the fourth
+	@# such pin this row has had, which is why the guidance at the head of this
+	@# block exists.
+	@#
+	@# ⭐ AND THE CAST IS NO LONGER THE PRIMARY GUARD. test_924's
+	@# non_ascii_is_detected_in_a_name_or_a_directory asserts the BEHAVIOUR over
+	@# all 18 CP437 bytes that alias to pure ASCII, every one of them >= 0x80 --
+	@# so a signed-char regression fails by VALUE, which no cast count can do.
+	@# This pin is kept as the cheap structural half: the test exists wherever
+	@# the comparison is written.
+	@pp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 hp=`$(CC) -fpreprocessed -E -I$(FW_UTIL) $(FW_UTIL)/SdManifest.h 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 n=`printf '%s' "$$pp" | grep -o '(const unsigned char \*)' | grep -c .`; \
+	 nh=`printf '%s' "$$hp" | grep -o '(const unsigned char \*)' | grep -c .`; \
+	 if [ "$$n" -lt 1 ] || [ "$$nh" -lt 1 ]; then \
+	   echo "ERROR: #1124 r30 PIN 32: an ASCII range check is not on UNSIGNED"; \
+	   echo "       bytes. Casts found: $$n in $(SD_BENCH_SRC) (the DIRECTORY"; \
+	   echo "       arm in SD_DirHasNonCanonicalForm), $$nh in SdManifest.h"; \
+	   echo "       (SdManifest_PathHasNonAsciiLen, used for both the name and"; \
+	   echo "       the directory at use)."; \
+	   echo "       char is SIGNED here, so a high byte compares as negative and"; \
+	   echo "       a signed test passes everything it exists to catch -- and all"; \
+	   echo "       18 CP437 bytes that alias to pure ASCII are >= 0x80, i.e."; \
+	   echo "       exactly the ones a signed test would wave through."; \
+	   echo "       The behavioural guard is test_924's"; \
+	   echo "       non_ascii_is_detected_in_a_name_or_a_directory."; \
+	   exit 1; \
+	 fi; \
+	 case "$$pp" in \
+	   *"if ((u[i] < 0x20u) || (u[i] > 0x7Eu)) { return true; }"*) ;; \
+	   *) echo "ERROR: #1124 r25 PIN 32a: the DIRECTORY no longer refuses the"; \
+	      echo "       grant on a non-ASCII byte (SdManifest.h:258). FatFs folds"; \
+	      echo "       case by code page; this firmware folds ASCII only."; \
+	      echo "       (r30: the NAME arm is PIN 32b below and is now"; \
+	      echo "       unconditional; this is the DIRECTORY arm.)"; \
+	      exit 1;; \
+	 esac; \
+	 case "$$pp" in \
+	   *"[SD1124] nonascii in the name"*) ;; \
+	   *) echo "ERROR: #1124 r30 PIN 32b: the FILENAME no longer refuses a"; \
+	      echo "       non-ASCII byte."; \
+	      echo "       ⛔ RE-KEYED AT r30, and the old key is the story: it was"; \
+	      echo "       \"[SD1124] scope name is not ASCII\" -- the message from"; \
+	      echo "       the OPT-IN-only check. r30's blind leg showed that scope"; \
+	      echo "       closes nothing: an ungranted session CREATES the"; \
+	      echo "       non-ASCII file, and FatFs stores a PURE-ASCII 8.3 alias"; \
+	      echo "       for it (ExCvt[0x02] is 'E' in the TBL_CT437 we ship, with"; \
+	      echo "       no ~N tail), which a later ASCII-named session resolves"; \
+	      echo "       to. So the refusal is unconditional and the message no"; \
+	      echo "       longer says \"scope\"."; \
+	      echo "       The behavioural guard is test_924's"; \
+	      echo "       non_ascii_is_detected_in_a_name_or_a_directory; this arm"; \
+	      echo "       only checks the refusal is still WIRED UP."; \
+	      exit 1;; \
+	 esac
+	@# ⛔ PIN 37 -- r28 AUDIT MEDIUM (:2728): ONLY A CANONICAL UNPADDED SUFFIX.
+	@#
+	@# generateFilename emits "%u", never padded, so `exp-01.csv` is a name this
+	@# firmware cannot produce -- and the recorded-part check stripped "-01",
+	@# found an unrelated exp.csv.mfst, and refused a fresh file even with the
+	@# opt-in. 4th instance of a FOREIGN name tripping a refusal.
+	@#
+	@# ⚠ The rule already existed in SdManifest_PartIndexOf since r21 and was
+	@# never propagated here. (#1367 removed PartIndexOf with the foreign scan,
+	@# so the recorded-part check is now the parser's only consumer.) The
+	@# bucket-name digit loop (SD_DirHasBucketComponent) must do the OPPOSITE --
+	@# buckets are "P%03u" and `P001` is padded by design.
+	@# ⛔⛔⛔ REWRITTEN AT r28's SECOND PASS: THE RULE IS NO LONGER WRITTEN HERE
+	@# AT ALL, SO PINNING ITS TEXT HERE WOULD PIN A COPY.
+	@#
+	@# The first version of this pin asserted the literal
+	@# `if ((dash[1] == '0') && ((end - dash) > 2))` in the manager. The audit
+	@# then found that condition INCOMPLETE IN BOTH CONSUMERS -- it lets a lone
+	@# "-0" through, and bounds nothing -- so pinning the text would have held
+	@# the two copies in agreement about a rule that was wrong in both. The
+	@# rule now has ONE body, SdManifest_ParsePartIndexDigits, and what is
+	@# worth pinning is that both consumers CALL it and neither re-implements
+	@# it.
+	@#
+	@# ⭐ THIS IS THE THIRD ROUND ON THIS ONE PREDICATE, and each round the
+	@# defect was the copy rather than the condition: r21 fixed PartIndexOf,
+	@# r28 found the manager's copy never updated, and r28's second pass found
+	@# the freshly-copied rule still wrong in both. So the pin counts
+	@# IMPLEMENTATIONS, not spellings.
+	@#
+	@# ⚠ ARM 2 IS THE OPPOSITE DIRECTION: SD_DirHasBucketComponent is a digit
+	@# loop over names that must NOT get this rule, because buckets are
+	@# "P%03u" and `P001` is padded BY DESIGN. If it ever calls the shared
+	@# parser, bucket matching breaks silently -- so that is pinned to zero.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
+	 ncall=`printf '%s\n' "$$pp" | grep -c 'SdManifest_ParsePartIndexDigits('`; \
+	 nold=`printf '%s\n' "$$pp" | grep -c "dash\[1\] == '0'"`; \
+	 hp=`$(CC) -fpreprocessed -E -I$(FW_UTIL) $(FW_UTIL)/SdManifest.h 2>/dev/null \
+	     | grep -c 'SdManifest_ParsePartIndexDigits('`; \
+	 nassert=`printf '%s\n' "$$pp" | grep -c '_Static_assert(SDMANIFEST_PART_INDEX_MAX'`; \
+	 ok=1; \
+	 test "$$ncall" -eq 1 || ok=0; \
+	 test "$$nold" -eq 0 || ok=0; \
+	 test "$$hp" -eq 1 || ok=0; \
+	 test "$$nassert" -eq 1 || ok=0; \
+	 test "$$ok" -eq 1 \
+	  || { echo "ERROR: #1124 r28 PIN 37: the part-suffix rule is not SHARED."; \
+	       echo "         SdManifest_ParsePartIndexDigits( calls in the manager:"; \
+	       echo "           $$ncall (expected exactly 1 -- the recorded-part check)"; \
+	       echo "         re-implemented \`dash[1] == '0'\` tests: $$nold (expected 0)"; \
+	       echo "         mentions in the header: $$hp (expected 1, the definition)"; \
+	       echo "         _Static_assert tying the ceiling to the rotation"; \
+	       echo "           ceiling + probe span: $$nassert (expected 1)"; \
+	       echo "       This predicate has cost THREE rounds, and every time the"; \
+	       echo "       defect was a COPY of the rule rather than the rule:"; \
+	       echo "         r21  PartIndexOf learns to reject a padded suffix;"; \
+	       echo "         r28  the manager's copy is found never updated;"; \
+	       echo "         r28  the fresh copy is found wrong in BOTH places --"; \
+	       echo "              '-0' (counter 0 emits the UNSUFFIXED name) and an"; \
+	       echo "              out-of-range index were still accepted."; \
+	       echo "       So there is ONE body and both consumers call it. Do not"; \
+	       echo "       re-inline the condition here, even 'temporarily'."; \
+	       exit 1; }
+	@# ARM 2 -- the OPPOSITE rule, pinned to zero. Buckets are "P%03u" and
+	@# `P001` is padded BY DESIGN, so the bucket-name digit loop must never
+	@# adopt the part-suffix rule.
+	@bp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null \
+	     | grep -c 'SdManifest_ParsePartIndexDigits('`; \
+	 test "$$bp" -eq 0 \
+	  || { echo "ERROR: #1124 r28 PIN 37 ARM 2: a BUCKET-name check adopted the"; \
+	       echo "       part-suffix rule: $$bp call(s) in $(SD_BENCH_SRC) (must be 0)."; \
+	       echo "       Buckets are \"P%03u\" -- 'P001' is PADDED BY DESIGN, and"; \
+	       echo "       the part-suffix parser rejects padding. Adopting it here"; \
+	       echo "       makes every bucket stop matching, silently."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -o $(GATE1124_BIN) test_1124_overwrite_gate.c
+
+$(MANIFEST_BIN): test_924_sd_manifest.c test_framework.h $(FW_UTIL)/SdManifest.h \
+                 $(FW_UTIL)/CRC32.h $(FW_UTIL)/CRC32.c $(SD_MANAGER_SRC) \
+                 $(SD_BENCH_SRC) $(SD_MGR_HDR) $(RECIPES)
+	@grep -q 'CRC32_Update(gSDCardData.fileCrcRunning' $(SD_MANAGER_SRC) \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer folds the write-path running"; \
+	       echo "       CRC (expected 'CRC32_Update(gSDCardData.fileCrcRunning')."; \
+	       echo "       #924's manifest records a CRC accumulated as the bytes are"; \
+	       echo "       WRITTEN; without that fold the recorded value covers only"; \
+	       echo "       part of each file and test_924_sd_manifest.c can no longer"; \
+	       echo "       say anything about it. Re-derive both before proceeding."; \
+	       exit 1; }
+	@grep -q 'SdManifest_FormatLine' $(SD_MANAGER_SRC) \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer renders manifest lines through"; \
+	       echo "       SdManifest_FormatLine, so the line format pinned by"; \
+	       echo "       test_924_sd_manifest.c is not the one written to the card."; \
+	       exit 1; }
+	@# ⛔ #1124 r16: THE `SdManifest_RelativeName` POSITIVE GUARD IS DELETED,
+	@# because it had become a pin satisfied ENTIRELY BY PROSE. r13 retired the
+	@# helper (operator item 8 = B: record the FULL path, so retrieval strips
+	@# once instead of twice). The only remaining occurrence of the name in
+	@# this file is the sentence in the block comment that says it is gone --
+	@# MEASURED: 1 raw grep hit, 0 occurrences in `cc -fpreprocessed -E`
+	@# output. So the guard passed over a call that no longer exists, which is
+	@# the exact failure mode a positive pin has.
+	@#
+	@# It also CONTRADICTED the negative pin further down, which asserts on the
+	@# preprocessed text that SdManifest_RelativeName( is never called again.
+	@# Two pins demanding opposite things both passed, one of them on a
+	@# comment. The negative one encodes the ruling and stays; this one goes.
+	@grep -q 'SdManifest_PathsEqualCaseInsensitive' $(SD_MANAGER_SRC) \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer compares the manifest path against"; \
+	       echo "       the session's own stream file through"; \
+	       echo "       SdManifest_PathsEqualCaseInsensitive (#924 post-merge audit,"; \
+	       echo "       defect 2). FatFs's own duplicate-open lock (FF_FS_LOCK) is"; \
+	       echo "       case-insensitive; a plain strcmp here misses a collision FatFs"; \
+	       echo "       itself will refuse, silently losing the whole session's"; \
+	       echo "       integrity records with no diagnostic."; \
+	       exit 1; }
+	@#1124: every path construction must go through the ONE canonicalising
+	@# accessor, so no site can emit "dir//file" when the configured directory
+	@# ends in '/'. KEYED ON THE FORMAT PREFIX, and read from the PREPROCESSED
+	@# translation unit, for two measured reasons:
+	@#   - an OPERAND key cannot work. `gpSDCardSettings->directory` sits on the
+	@#     CONTINUATION line at 4 of the 8 sites, and 2 more never name it at all
+	@#     (they receive a `directory` parameter), so an identifier grep found
+	@#     2 of 8. `cc -E` does NOT fix that: it resolves the semantics and
+	@#     PRESERVES THE GEOMETRY -- a newline inside parens is not a line
+	@#     continuation and is never joined by any text pass.
+	@#   - the FORMAT literal, unlike the operand, is on the snprintf( line at
+	@#     every site. That is the one textual property that survives
+	@#     continuation lines, so it is what this keys on.
+	@# `-fpreprocessed` is here only to strip COMMENTS (verified: an operand
+	@# inside a comment contributes 0), so prose quoting a format cannot count.
+	@# ⛔ #1124: 9 -> 8 -> 9 -> 8 -> 9 across r17, r18, r20 and r21. Every
+	@# movement is kept because the totals coincide and the sites do not:
+	@#   +1 r21  sd_ScanForeignManifests() joins each foreign manifest's
+	@#           directory entry onto the configured directory, to address a
+	@#           file the directory walk found by leaf name only. Both counters
+	@#           move together (+1 join, +1 accessor call), which is the
+	@#           property this pin is for.
+	@#   =0 r21  sd_SessionManifestPath()'s construction MOVED into
+	@#           sd_ManifestPathFor(), the parameterised derivation the arm-time
+	@#           authorisation snapshot needs (it resolves from `pSettings`,
+	@#           which has not reached the globals yet). Still one construction
+	@#           of that shape, now with two callers instead of one.
+	@#   -1 r20  the gate's TWO constructions and sd_OpenSessionManifest's ONE
+	@#           collapsed into sd_SessionManifestPath(), the single derivation
+	@#           both now call -- which is the structural form of r18/r19
+	@#           finding 1, where the gate stripped a subdirectory and the
+	@#           creation path did not.
+	@#   +1 r20  sd_NameIsRotationPartOfExistingManifest() builds the OWNING
+	@#           base's manifest name, to refuse an opt-in on a part of a
+	@#           recorded set (r19 finding 2).
+	@# Net -1, and the two counters still move together, which is the property
+	@# this pin exists for.
+	@#   -1 r17  the FALLBACK name construction went with the two-candidate
+	@#           scheme.
+	@#   +1 r18  sd_TargetSafeToOpenForWrite() builds TWO names, not one: the
+	@#           TARGET's manifest and this session's LIVE manifest, so it can
+	@#           tell them apart and never delete its own.
+	@# Both join through the same accessor and the same "%.*s/" format, which is
+	@# why the two counts move together; a new site moving only ONE of them is
+	@# the defect this pin exists to catch.
+	@$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null > /tmp/.sd1124_pp.$$$$; \
+	 raw=`grep -c '"%s/' /tmp/.sd1124_pp.$$$$`; \
+	 canon=`grep -cF '"%.*s/' /tmp/.sd1124_pp.$$$$`; \
+	 acc=`grep -c 'SdManifest_CanonicalDirLen(' /tmp/.sd1124_pp.$$$$`; \
+	 rm -f /tmp/.sd1124_pp.$$$$; \
+test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(SD1124_ACC) \
+	  || { echo "ERROR: $(SD_MANAGER_SRC)'s path construction is no longer"; \
+	       echo "       uniformly canonical (#1124)."; \
+	       echo "         raw \"%s/ joins:        $$raw (must be 0)"; \
+	       echo "         canonical \"%.*s/ joins: $$canon (expected $(SD1124_CANON))"; \
+	       echo "         accessor calls:        $$acc (expected $(SD1124_ACC))"; \
+	       echo "       A raw \"%s/ join emits 'dir//file' whenever the configured"; \
+	       echo "       directory ends in '/', which is reachable from config alone."; \
+	       echo "       Route the new site through SdManifest_CanonicalDirLen() and"; \
+	       echo "       build it with \"%.*s/\", or re-derive these counts if a site"; \
+	       echo "       was deliberately added or removed."; \
+	       exit 1; }
+	@# The two sites a FORMAT key is structurally blind to, pinned BY NAME:
+	@# both write a bare "%.*s" with no separator, so no join-shaped pattern can
+	@# see them -- and both are PROPAGATION points. sd_BuildBucketPath's
+	@# bucket==0 arm copies the directory into bucketPath, which generateFilename
+	@# then joins onto without ever naming the settings field; the walk root
+	@# seeds every deeper path the directory listing builds.
+	@# ⛔ #1124 r8 finding 1: SdManifest.h did not COMPILE under -Wall -Werror.
+	@# A nested `/`+`*` inside a comment is -Wcomment, which is -Werror in the
+	@# firmware build -- so the header broke that build while this host suite
+	@# stayed green, because the suite never compiled it under those flags.
+	@#
+	@# ⭐ MEASURED, not inferred, and the differential is why it is load-bearing:
+	@# a clean build of the FIXED commit cannot distinguish "the fix closed a
+	@# break" from "there was never a break", so both legs were run with the
+	@# real compiler -- XC32 v4.60 (pic32m-gcc 8.3.1), -Wall -Werror
+	@# -fsyntax-only -mprocessor=32MZ2048EFM144, same flags, same minute:
+	@#     eef645af9 (pre-fix)  rc=1  SdManifest.h:329:9: error: "/*" within
+	@#                                comment [-Werror=comment]
+	@#     c4b01b04a (post-fix) rc=0  clean
+	@# -Wcomment was separately confirmed to be inside XC32's OWN -Wall, rather
+	@# than assuming gcc 8.3 matches the host's gcc 13. That agreement across
+	@# both compilers, on this warning class, is the ONLY thing that licenses
+	@# the cheap host check below as a proxy for the expensive one -- the proxy
+	@# can claim no more than the classes it has been measured to agree on.
+	@# A bench-free lane can run that check itself: xc32-gcc is at
+	@# /opt/microchip/xc32/v4.60/bin/ on this station, no board required.
+	@#
+	@# The warning was seen and
+	@# dismissed as pre-existing; the baseline checked was MY BRANCH's HEAD,
+	@# which already contained the PR's own earlier commits. Against origin/main
+	@# the header does not exist at all. One command, no board, ~1 s:
+	@# ⛔ THIS CHECK REPORTS THREE STATES, NEVER TWO. `-fsyntax-only` on a
+	@# firmware source that includes xc.h (the XC32 device header, absent from a
+	@# host gcc) ABORTS at line 1. Collapsing that into "not an error" makes the
+	@# check vacuous while it prints success -- measured on another row, where it
+	@# reported ok for five files that had every one aborted on a missing
+	@# include. An ABORTED compile is not evidence of a clean one.
+	@#
+	@# It is a REAL check here only because SdManifest.h is self-contained. If
+	@# that stops being true the check silently stops checking, so the abort is
+	@# detected and FAILS rather than passing. sd_card_manager.c is deliberately
+	@# NOT compiled this way; the honest gate for the .c is an XC32 build.
+	@printf '#include "SdManifest.h"\nint main(void){return 0;}\n' > /tmp/.sd1124_hdr.$$$$.c; \
+	 $(CC) -Wall -Werror -fsyntax-only -I$(FW_UTIL) /tmp/.sd1124_hdr.$$$$.c \
+	   >/tmp/.sd1124_hdr.$$$$.err 2>&1; \
+	 rc=$$?; \
+	 aborted=`grep -c 'No such file or directory' /tmp/.sd1124_hdr.$$$$.err`; \
+	 if [ "$$aborted" -ne 0 ]; then \
+	   echo "ERROR: the -Wall -Werror check on $(FW_UTIL)/SdManifest.h ABORTED on a"; \
+	   echo "       missing include -- it compiled nothing and proves nothing."; \
+	   echo "       This check is only valid while that header is SELF-CONTAINED."; \
+	   echo "       Something now pulls in a device header (xc.h or similar):"; \
+	   grep 'No such file or directory' /tmp/.sd1124_hdr.$$$$.err | sed 's/^/         /' | head -4; \
+	   echo "       Either keep the header self-contained, or replace this gate"; \
+	   echo "       with an XC32 build -- do NOT let it report success."; \
+	   rm -f /tmp/.sd1124_hdr.$$$$.c /tmp/.sd1124_hdr.$$$$.err; exit 1; \
+	 elif [ "$$rc" -ne 0 ]; then \
+	   echo "ERROR: $(FW_UTIL)/SdManifest.h does not compile under -Wall -Werror,"; \
+	   echo "       which is what the firmware build uses -- so this header breaks"; \
+	   echo "       the firmware build even while this suite is green:"; \
+	   sed 's/^/         /' /tmp/.sd1124_hdr.$$$$.err | head -6; \
+	   rm -f /tmp/.sd1124_hdr.$$$$.c /tmp/.sd1124_hdr.$$$$.err; exit 1; \
+	 fi; \
+	 rm -f /tmp/.sd1124_hdr.$$$$.c /tmp/.sd1124_hdr.$$$$.err
+	@# ⛔ #1124 r8 finding 2: C's invariant is about every USE of the configured
+	@# directory, and the count arm above enumerates only JOINS. SdManifest_
+	@# RelativeName SLICES it -- strlen + strncmp, no format -- so no join-keyed
+	@# check can see it, and with a raw strlen it broke the MOMENT construction
+	@# became canonical, because the doubled separator had been paying for the
+	@# un-stripped length. Two defects cancelling; fixing one exposed the other.
+	@#
+	@# So: an ALLOWLIST BY COUNT over every raw read of the field. A new read
+	@# changes the number and forces the author to classify it here. The 27 in
+	@# the current head, all read and classified once:
+	@#   4  the accessor's own argument                              canonical
+	@#   8  "%.*s/" join operands                                    canonical
+	@#   5  sd_EnterBucket / sd_BuildBucketPath arguments,   canonicalised at
+	@#      and sd_OpenSessionManifest's bucket-name check             callee
+	@#   5  LOG_* / "dir='%s'" message text                           cosmetic
+	@#   2  strncpy -> SYS_FS_DirectoryMake, and #1124 r12's         benign: FatFs
+	@#      CountDirEntries -> SYS_FS_DirOpen occupancy check
+	@#      create_name() ignores a terminating separator (E3, ff.c:2880), so
+	@#      f_mkdir("d/") and f_mkdir("d") name the same directory. Benign because
+	@#      of a VENDOR behaviour, not because of anything we do -- which is
+	@#      exactly why it is written down rather than left to be re-derived.
+	@#   (sd_ListDirTarget's two returns are inside that 22; its only consumer is
+	@#    the walk root, canonicalised there. A SECOND consumer would get a raw
+	@#    value, so it is pinned by name below.)
+	@#
+	@# 20 -> 22 at #1124 r11 finding 4, both reads in sd_OpenSessionManifest:
+	@# the SdManifest_DirShadowsBucketName argument (that predicate calls
+	@# SdManifest_CanonicalDirLen itself, so it is the callee-canonicalised
+	@# class, same as sd_EnterBucket's) and the directory named in the LOG_E
+	@# that reports why the session gets no manifest (cosmetic). NEITHER
+	@# constructs a path, which is the property this count protects.
+	@#
+	@# 22 -> 21 at #1124 r13, OPERATOR ITEM 8 = B (issuecomment-6450419546):
+	@# THREE reads removed, not one. The ruling records every file by its FULL
+	@# path and drops the P###-folder-name refusal, which retired (a) the
+	@# SdManifest_RelativeName argument in sd_AppendManifestLine -- the record
+	@# side no longer slices the directory at all -- and (b,c) the
+	@# SdManifest_DirShadowsBucketName argument plus its diagnostic's read, both
+	@# in sd_OpenSessionManifest, which the r11-finding-4 entry above added.
+	@# The canonicalisation worry those two lines carried is GONE rather than
+	@# relocated: with full paths there is no slice to get wrong.
+	@# 22 -> 24 at #1124 r12 finding 1, both in the same function's new
+	@# occupancy guard: the CountDirEntries argument and its LOG_E.
+	@# ⚠ The CountDirEntries one is NOT callee-canonicalised -- that function
+	@# hands the path straight to SYS_FS_DirOpen. It is in the FatFs-benign
+	@# class for the SAME vendor reason as the DirectoryMake read above:
+	@# create_name() ignores a terminating separator (E3, ff.c:2880), so
+	@# f_opendir("d/") and f_opendir("d") name one directory. Classified by what
+	@# the callee actually DOES, not by which class looks adjacent -- this file
+	@# already records a round lost to classifying a read by its variable name.
+	@# 21 -> 22 at #1124 r14: the manifest-open DELIMITER guard now scans the
+	@# directory as well as the file, because r13 put the directory into every
+	@# recorded name. CLASSIFICATION: canonicalisation-INDEPENDENT, and that is
+	@# a property of the predicate rather than of the variable -- strpbrk() asks
+	@# whether a ',' CR or LF appears ANYWHERE in the string, and a trailing
+	@# separator cannot change that answer. So SdManifest_CanonicalDirLen() would
+	@# add nothing here. (Contrast the join sites, where a doubled '/' changes
+	@# the constructed path and the accessor is load-bearing.)
+	@# 22 -> 24 at #1124 r16: both in sd_DiscardStaleManifests(), which builds
+	@# the manifest name to REMOVE a previous session's record when this session
+	@# refuses to create its own. The two reads are the accessor argument and
+	@# the "%.*s" operand of one join.
+	@# CLASSIFICATION: canonicalisation-DEPENDENT, and already routed through
+	@# SdManifest_CanonicalDirLen() -- which is why the join and accessor counts
+	@# above moved 8 -> 9 in the same edit. This is the ordinary join shape, not
+	@# a new class: a doubled '/' here would name a file the create path never
+	@# created, so the removal would silently miss the stale manifest it exists
+	@# to delete, and the defect would present as the fix simply not working.
+	@# 24 -> 22 -> 20 -> 22 -> 20 across #1124 r16/r17/r18/r20. Every movement
+	@# stays listed; the totals repeat and the sites never do:
+	@#   +2 r16  the stale-manifest sweep's join.
+	@#   -2 r16  two LOG_E messages stopped printing the directory, after the
+	@#           #1110 gate measured them at 128 and 144 bytes against 125.
+	@#   -2 r17  the FALLBACK name construction was deleted.
+	@#   +2 r18  the LIVE-manifest name is built alongside the TARGET's, so the
+	@#           invalidation can refuse to delete this session's own record.
+	@#   -6 r20  THREE joins collapsed into one. The gate built the TARGET and
+	@#           LIVE names and sd_OpenSessionManifest built the session's,
+	@#           each with its own pair of reads -- and the gate's differed
+	@#           from creation's, which IS r18/r19 finding 1 (the gate stripped
+	@#           a subdirectory, creation did not). They now call one
+	@#           derivation, sd_SessionManifestPath(), so the agreement is
+	@#           structural instead of a property three sites must remember.
+	@#   +4 r20  TWO new joins: sd_SessionManifestPath() itself, and
+	@#           sd_NameIsRotationPartOfExistingManifest(), which builds the
+	@#           OWNING base's manifest name so an opt-in on a part of a
+	@#           recorded set can be refused (r19 finding 2).
+	@#           CLASSIFICATION for both: ordinary canonicalisation-DEPENDENT
+	@#           join shape, and both ARE routed through
+	@#           SdManifest_CanonicalDirLen() -- checked, not assumed, and the
+	@#           join/accessor counters above moved 9 -> 8 in the same edit,
+	@#           which is the coincidence this ledger is for.
+	@#   +1 r21  sd_ScanForeignManifests()'s index pass hands the directory to
+	@#           SdManifest_PartIndexOf(), to decide which of THIS session's
+	@#           part indices a foreign record claims.
+	@#           ⚠ I first wrote +2 here, counting the ->file argument that
+	@#           goes to the same call. This grep counts ->directory and
+	@#           ->opDirectory ONLY, so ->file is not in it -- and the ledger
+	@#           caught the arithmetic, which is the entire reason it states a
+	@#           number instead of a direction.
+	@#           ⛔ CLASSIFICATION DIFFERS FROM EVERY ENTRY ABOVE, which is why
+	@#           it is called out rather than folded in: this read is NOT a
+	@#           join. It is a read that reaches a CALLEE, which is exactly the
+	@#           case this ledger exists for and the join/accessor counters
+	@#           above are structurally blind to. SdManifest_PartIndexOf()
+	@#           canonicalises the directory ITSELF, with the same accessor
+	@#           (SdManifest_CanonicalDirLen) -- verified by reading it, not
+	@#           assumed from the argument's name -- so the invariant holds at
+	@#           the point of use. The join counters did NOT move for this
+	@#           edit, and that is correct, not a discrepancy.
+	@# 21 -> 22 at #1124 r28 (AUDIT HIGH, SCPIStorageSD.c:1119 and
+	@# SdManifest.h:501): the AT-USE alias refusal in the OPEN_FILE guard reads
+	@# the configured directory to ask SdManifest_PathHasAliasRisk() whether it
+	@# contains '~'.
+	@# CLASSIFICATION: canonicalisation-INDEPENDENT, by the same argument the
+	@# r14 delimiter-guard entry above makes and for the same kind of predicate
+	@# -- memchr() asks whether '~' appears ANYWHERE in the string, and
+	@# stripping a trailing or doubled separator can neither add nor remove one.
+	@# SdManifest_CanonicalDirLen() would add nothing. Classified by what the
+	@# predicate ASKS, not by the argument's name, which is the rule this ledger
+	@# already records a lost round over.
+	@# ⚠ The '~' refusal also exists in SCPI_StorageSDDirectorySet, and that one
+	@# is NOT in this count (different file). Both are needed: the setter gives
+	@# the operator an immediate error, and this one closes the NVM-restore
+	@# route that never reaches a setter -- the route SD_ValidatePathParam's own
+	@# header names as what sank a setter-only fix for the directory half.
+	@# 22 -> 23 at #1124 r30 (AUDIT HIGH, blind SCPIStorageSD.c:1165): the
+	@# AT-USE non-ASCII refusal reads the configured directory to ask
+	@# SdManifest_PathHasNonAscii whether any of its bytes is outside
+	@# 0x20..0x7E.
+	@# CLASSIFICATION: canonicalisation-INDEPENDENT, by the same argument as the
+	@# r28 alias read directly above and the r14 delimiter guard -- the question
+	@# is whether a byte with a given value appears ANYWHERE, and stripping a
+	@# trailing or doubled separator can neither add nor remove one.
+	@# 23 -> 24 at #1124 r40 (finding 2): sd_NextTargetDirLessOneBucket reads
+	@# the configured directory once. CLASSIFICATION: canonicalisation-DEPENDENT
+	@# and callee-canonicalised at BOTH uses -- SdManifest_CanonicalDirLen()
+	@# directly (for the offset of our own bucket component), and
+	@# sd_BuildBucketPath(), which applies the same accessor before it formats
+	@# (verified by reading it). No raw join is formed from it.
+	@# 24 -> 21 at #1367: the foreign scan's three reads left with it -- the
+	@# r21 index pass's SdManifest_PartIndexOf() argument in
+	@# sd_ManifestRecordsName, sd_ScanForeignManifests' own read of the
+	@# directory it walks, and r40's sd_NextTargetDirLessOneBucket.
+	@# +3 at #1366 (21 -> 24 once #1367 and #1366 are both in): the default-name walk's three filesystem questions
+	@# each read the configured directory once -- sd_DefNameManifest into
+	@# sd_ManifestPathFor() (whose "%.*s/" operand is
+	@# SdManifest_CanonicalDirLen()), sd_DefNameBucketDir and
+	@# sd_DefNameDataInBucket into sd_BuildBucketPath() (same accessor before it
+	@# formats). CLASSIFICATION: callee-canonicalised, the sd_EnterBucket class;
+	@# the data-file path is then joined by generateFilename()'s canonical
+	@# "%.*s/", so the join counters did not move. No raw join is formed.
+	@# 24 -> 26 later in #1367: (1) sd_PartScan reads the configured directory
+	@# once per bucket into sd_BuildBucketPath(), which applies
+	@# SdManifest_CanonicalDirLen() before it formats; (2) the ",1"
+	@# foreign-part test in sd_TargetSafeToOpenForWrite reads it once into
+	@# generateFilename() (canonical "%.*s/" join) and SdManifest_CanonicalDirLen(),
+	@# whose length SdPartGuard_Check only COMPARES. CLASSIFICATION: both
+	@# callee-canonicalised, the sd_EnterBucket class. No raw join is formed.
+	@# CLASSIFICATION: the rest are the ordinary canonicalisation-DEPENDENT
+	@# join shape, already routed through SdManifest_CanonicalDirLen(). A NET
+	@# would let a future edit add one read and drop an unrelated one unseen,
+	@# which is the one thing a count ledger exists to notice.
+	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
+	    | grep -oE '(gpSDCardSettings|cfg)->(directory|opDirectory)' | wc -l`; \
+	 test "$$n" -eq 26 \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) now has $$n raw reads of ->directory /"; \
+	       echo "       ->opDirectory, not the 26 classified in this recipe (#1124)."; \
+	       echo "       The canonicalisation invariant is about every USE, not just"; \
+	       echo "       every join: a read can reach a callee that neither joins nor"; \
+	       echo "       canonicalises, and no join-keyed check sees it. (Until r13 the"; \
+	       echo "       example here was SdManifest_RelativeName slicing the directory;"; \
+	       echo "       item 8 = B deleted that function, so the example is gone but the"; \
+	       echo "       invariant is not.) Read the new read, decide whether it needs"; \
+	       echo "       SdManifest_CanonicalDirLen(), and update the classification"; \
+	       echo "       above with the reason."; \
+	       exit 1; }
+	@# ⛔ #1124 r13: THE r8-FINDING-2 PIN IS RETIRED, not relaxed.
+	@# It required SdManifest_RelativeName() to canonicalise the directory it
+	@# sliced, because a strlen()-based slice returned the whole path. Operator
+	@# item 8 = B deleted that function: nothing slices the directory any more,
+	@# so there is no slice to get wrong and no accessor for the two sides to
+	@# disagree about. The property it protected is now provided by construction
+	@# rather than by a check -- the recorded name IS the constructed path.
+	@# Its replacement is the full-path pin further up, which asserts the one
+	@# line this now rests on. The absence of the function is pinned there too,
+	@# so this cannot quietly come back half-done.
+	@# ⛔⛔ #1124 r9: THE OPERAND MATRIX. A path join has TWO user-controlled
+	@# operands and the count arm above covers only the DIRECTORY one. r9's
+	@# finding was the NAME operand on the adjacent line of the same snprintf --
+	@# the sixth instance of one generator, each round fixing the operand the
+	@# previous finding happened to NAME. So this pins the matrix, not a site
+	@# list: every operand of every join, against the rejection that applies to
+	@# ITS half.
+	@#
+	@# ⚠ THE TWO HALVES NEED OPPOSITE TREATMENTS, which is why a uniform
+	@# "canonicalise every path operand" would have been actively wrong:
+	@#     DIRECTORY + trailing '/'  = a redundant spelling   -> STRIP
+	@#     FILE NAME + trailing '/'  = names no file at all   -> REFUSE
+	@#
+	@# ARM 1 -- the NVM arm, and the one the operator called for. The refusal
+	@# must exist at USE, in sd_card_manager.c, NOT only in the SCPI setter: an
+	@# NVM restore writes the settings struct directly and never reaches
+	@# SD_ValidatePathParam. That route-around is exactly what made a
+	@# setter-only fix unacceptable for the directory half. Counting the USE
+	@# site here is what makes "we validated it in the setter" insufficient.
+	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
+	    | grep -c 'SdManifest_NameIsUsable('`; \
+	 test "$$n" -eq 1 \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) calls SdManifest_NameIsUsable() $$n"; \
+	       echo "       time(s), expected 1 (#1124 r10)."; \
+	       echo "       ONE call, at the PROCESS_STATE_OPEN_FILE guard, where a"; \
+	       echo "       user-supplied name becomes a STREAM-FILE path."; \
+	       echo "       r9 had three. The two in sd_OpenSessionManifest were"; \
+	       echo "       removed at r10: the manifest appends SD_MANIFEST_EXT, so"; \
+	       echo "       its completed name cannot end in a separator, and"; \
+	       echo "       checking the stripped intermediate refused three legal"; \
+	       echo "       names (.csv, sub/.csv, noext/) while MISSING log.csv/,"; \
+	       echo "       the case it was written for. Do not re-add them."; \
+	       echo "       ⛔ This must hold IN THIS FILE, not only in the SCPI"; \
+	       echo "       setter: an NVM restore populates the settings struct"; \
+	       echo "       directly and never reaches SD_ValidatePathParam, which"; \
+	       echo "       is the route-around that sank a setter-only fix for the"; \
+	       echo "       directory half. A refusal that only exists in the setter"; \
+	       echo "       is not a refusal."; \
+	       exit 1; }
+	@# ⛔⛔ #1124 r10 finding 3 (HIGH): THE UNMOUNT RECORD MUST BE MARKED WHEN
+	@# ITS BYTES ARE IN DOUBT. FF_FS_TINY is 0 (ffconf.h:226), so FatFs keeps a
+	@# per-file sector cache. If the unmount FileSync returned -1, or the close
+	@# returned FAILURE, counted bytes may still be in that cache when the
+	@# unmount discards them -- so the record would OVERSTATE the bytes and
+	@# carry a CRC over data the card never received, which is the one failure
+	@# mode a manifest exists to rule out. The code used to justify appending
+	@# unmarked with "the bytes counted are the bytes sent either way"; that is
+	@# false exactly when the sync failed.
+	@#
+	@# EVERY ARM BY POSITION, not by count: a count of assignments cannot see
+	@# WHICH branch each one is in -- the r9 arm-1b lesson. Each failure LOG_E
+	@# must be followed by the marker within a few lines.
+	@#
+	@# 3 -> 4 at #1124 r12's review leg, which added the HEADER-write arm: on an
+	@# error there Harmony has already destroyed FatFs's partial count, so bytes
+	@# may be on the card that neither currentFileBytes nor the CRC fold can
+	@# account for -- the same mechanism as the data-write arm. The header is a
+	@# separate site only because it is the one stream-file byte range that does
+	@# not pass through SDCardWrite(). It gets its OWN position arm below, so the
+	@# raised count still cannot be satisfied by assignments in wrong branches.
+	@# Distances are measured on the PREPROCESSED text, where comments are gone:
+	@# the header marker sits 6 lines past its LOG_E in that form and the nearest
+	@# other assignment is ~500 lines away, so these windows cannot cross-match.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
+	 n=`printf '%s\n' "$$pp" | grep -c 'fileRecordIsPrefix = true'`; \
+	 sl=`printf '%s\n' "$$pp" | grep -n 'Error flushing before unmount' | head -1 | cut -d: -f1`; \
+	 cl=`printf '%s\n' "$$pp" | grep -n 'Failed to close file during unmount' | head -1 | cut -d: -f1`; \
+	 hl=`printf '%s\n' "$$pp" | grep -n 'header write short' | head -1 | cut -d: -f1`; \
+	 sm=0; cm=0; hm=0; \
+	 if [ -n "$$sl" ]; then sm=`printf '%s\n' "$$pp" | sed -n "$$sl,$$((sl+6))p" | grep -c 'fileRecordIsPrefix = true'`; fi; \
+	 if [ -n "$$cl" ]; then cm=`printf '%s\n' "$$pp" | sed -n "$$cl,$$((cl+6))p" | grep -c 'fileRecordIsPrefix = true'`; fi; \
+	 if [ -n "$$hl" ]; then hm=`printf '%s\n' "$$pp" | sed -n "$$hl,$$((hl+8))p" | grep -c 'fileRecordIsPrefix = true'`; fi; \
+	 test "$$n" -eq 4 && test "$$sm" -ge 1 && test "$$cm" -ge 1 && test "$$hm" -ge 1 \
+	  || { echo "ERROR: #1124 r10 finding 3 -- the unmount manifest record is no"; \
+	       echo "       longer marked when its byte count is in doubt."; \
+	       echo "         fileRecordIsPrefix = true assignments: $$n (expected 4)"; \
+	       echo "         within 6 lines of the SYNC failure LOG_E:  $$sm (need >= 1)"; \
+	       echo "         within 6 lines of the CLOSE failure LOG_E: $$cm (need >= 1)"; \
+	       echo "         within 8 lines of the HEADER-write LOG_E:   $$hm (need >= 1)"; \
+	       echo "       FF_FS_TINY is 0, so a failed sync or close can leave"; \
+	       echo "       counted bytes in FatFs's sector cache for the unmount to"; \
+	       echo "       discard. An unmarked record then OVERSTATES the bytes and"; \
+	       echo "       its CRC covers data the card never received."; \
+	       echo "       Position is asserted, not just the count: four"; \
+	       echo "       assignments in the wrong branches satisfy a count."; \
+	       exit 1; }
+	@# ARM 2 -- the asymmetry is not interchangeable. If someone ever "unifies"
+	@# the two predicates, these go non-zero and this fails. That is the whole
+	@# defence against the next round of this generator.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
+	 bad1=`printf '%s\n' "$$pp" | grep -cE 'SdManifest_NameIsUsable\((gpSDCardSettings->|cfg->)?(directory|opDirectory)'`; \
+	 bad2=`printf '%s\n' "$$pp" | grep -cE 'SdManifest_CanonicalDirLen\((gpSDCardSettings->|gSDCardData\.)?(file|opFile|baseFilename)'`; \
+	 test "$$bad1" -eq 0 && test "$$bad2" -eq 0 \
+	  || { echo "ERROR: #1124 r9 -- a path operand is being given the WRONG"; \
+	       echo "       half's treatment in $(SD_MANAGER_SRC)."; \
+	       echo "         NameIsUsable on a DIRECTORY field:  $$bad1 (must be 0)"; \
+	       echo "         CanonicalDirLen on a FILE field:     $$bad2 (must be 0)"; \
+	       echo "       A trailing '/' is a redundant spelling on a directory and"; \
+	       echo "       is not a file name at all, so STRIP and REFUSE are not"; \
+	       echo "       interchangeable. Refusing a directory breaks SD:DIR"; \
+	       echo "       \"DAQiFi/\"; stripping a file name invents a target the"; \
+	       echo "       caller never asked for."; \
+	       exit 1; }
+	@# BOTH arms of sd_BuildBucketPath, by exact form. A presence check that the
+	@# function merely CALLS the accessor is not enough, and this was measured:
+	@# reverting ONLY the bucket==0 arm to `"%s", dir` leaves raw=0 (no slash to
+	@# key on), canon=8, accessor=8 and the call still present -- every count arm
+	@# above passes while the propagation point is live again. That mutation is
+	@# also caught by gen_1029_log_budget.py, which pins the same line for its own
+	@# reasons, but relying on THAT would make this hole depend on a pin belonging
+	@# to another ticket. Checked here so the two are independent.
+	@awk '/^static bool sd_BuildBucketPath\(/{f=1} f{print} f&&/^\}/{exit}' \
+	   $(SD_MANAGER_SRC) > /tmp/.sd1124_bb.$$$$; \
+	 acc=`grep -c 'SdManifest_CanonicalDirLen(' /tmp/.sd1124_bb.$$$$`; \
+	 cp0=`grep -cF '"%.*s", dirLen, dir' /tmp/.sd1124_bb.$$$$`; \
+	 jn=`grep -cF '"%.*s/"' /tmp/.sd1124_bb.$$$$`; \
+	 rm -f /tmp/.sd1124_bb.$$$$; \
+	 test "$$acc" -eq 1 && test "$$cp0" -eq 1 && test "$$jn" -eq 1 \
+	  || { echo "ERROR: sd_BuildBucketPath() in $(SD_MANAGER_SRC) no longer"; \
+	       echo "       canonicalises BOTH arms (#1124)."; \
+	       echo "         accessor calls:              $$acc (expected 1)"; \
+	       echo "         bucket==0 canonical copy:    $$cp0 (expected 1)"; \
+	       echo "         bucket!=0 canonical join:    $$jn (expected 1)"; \
+	       echo "       The bucket==0 arm copies the directory into bucketPath, and"; \
+	       echo "       generateFilename() joins onto that buffer WITHOUT naming the"; \
+	       echo "       settings field -- so a trailing slash surviving here resurfaces"; \
+	       echo "       as 'dir//file' two hops away, where no format-shaped or"; \
+	       echo "       identifier-shaped check can see it."; \
+	       exit 1; }
+	@awk '/^static ListDirResult ListFilesInDirectoryChunked\(/{f=1} f{print} f&&/^\}/{exit}' \
+	   $(SD_MANAGER_SRC) | grep -q 'SdManifest_CanonicalDirLen(' \
+	  || { echo "ERROR: ListFilesInDirectoryChunked() in $(SD_MANAGER_SRC) no longer"; \
+	       echo "       canonicalises its walk ROOT (#1124). The root is seeded from"; \
+	       echo "       sd_ListDirTarget(), i.e. opDirectory or directory, and every"; \
+	       echo "       deeper path is built by joining onto that frame -- which is why"; \
+	       echo "       the join in this function is NOT the false positive it was"; \
+	       echo "       first ruled to be."; \
+	       exit 1; }
+	@awk '/^static void sd_CloseSessionManifest\(void\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	   $(SD_MANAGER_SRC) > /tmp/.sd924_close.$$$$; \
+	 n=`grep -c 'manifestHandle = SYS_FS_HANDLE_INVALID;' /tmp/.sd924_close.$$$$`; \
+	 clr=`grep -n 'manifestHandle = SYS_FS_HANDLE_INVALID;' /tmp/.sd924_close.$$$$ | head -1 | cut -d: -f1`; \
+	 ret=`grep -n '^        return;' /tmp/.sd924_close.$$$$ | sed -n 2p | cut -d: -f1`; \
+	 rm -f /tmp/.sd924_close.$$$$; \
+	 test -n "$$clr" && test -n "$$ret" && test "$$n" -eq 1 && test "$$ret" -lt "$$clr" \
+	  || { echo "ERROR: sd_CloseSessionManifest() in $(SD_MANAGER_SRC) no longer keeps"; \
+	       echo "       the handle when SYS_FS_FileClose() FAILS (#924 round-2"; \
+	       echo "       finding 4). This pin checks POSITION, not presence: the"; \
+	       echo "       failure branch must 'return;' BEFORE the single"; \
+	       echo "       'manifestHandle = ...' clear. The anchor is the SECOND"; \
+	       echo "       'return;' -- the FIRST is the invalid-handle guard at the"; \
+	       echo "       top, which precedes the clear in the BROKEN version too, so"; \
+	       echo "       anchoring on it made this pin pass its own mutant."; \
+	       echo "       'manifestHandle = SYS_FS_HANDLE_INVALID;' on the success path."; \
+	       echo "       got: $$n clear(s), first clear at line $$clr, first return at $$ret."; \
+	       echo "       WHY IT MATTERS, from the vendor source: SYS_FS_FileClose clears"; \
+	       echo "       fileObj->inUse ONLY on success (sys_fs.c:951-960), and FatFs"; \
+	       echo "       f_close skips 'fp->obj.fs = 0' when its leading f_sync fails"; \
+	       echo "       (ff.c:4226-4242). So a failed close leaves the file OPEN in"; \
+	       echo "       both layers; clearing the handle discards the only reference"; \
+	       echo "       and burns one of SYS_FS_MAX_FILES (10) slots permanently."; \
+	       exit 1; }
+	@# ⛔ #1124 r16: SCOPED TO THE CREATE FUNCTION, and TIGHTENED rather than
+	@# relaxed. The invariant is 'every manifest name this session will OPEN is
+	@# length-checked', because the operand cap is about RETRIEVAL -- SD:GET,
+	@# SD:CRC? and SD:DELete naming the file later. sd_DiscardStaleManifests()
+	@# builds a name to REMOVE one, and must NOT be length-checked: refusing to
+	@# delete a stale manifest because its name is too long to retrieve would
+	@# leave the mismatched record on the card in exactly the case hardest to
+	@# notice, which is the defect r16 exists to close.
+	@# So the count equality now spans sd_OpenSessionManifest's body
+	@# only (retargeted at r17, when the attempt/wrapper split was reverted\n	@# and the function took its original name back). It still catches the\n	@# original defect -- a THIRD creating path
+	@# appearing unguarded -- because any such path is inside that function.
+	@# THREE non-vacuity assertions, because a scoped count is exactly the
+	@# shape that silently measures an EMPTY region (this file has lost a round
+	@# to a pin whose awk range extracted nothing):
+	@#   - the extracted body must be non-empty;
+	@# ⛔ r20: WHAT COUNTS AS "PRODUCING A NAME" CHANGED, and this pin caught it
+	@# by REFUSING TO RUN -- its body count went to 0 and the non-vacuity arm
+	@# fired rather than letting the equality pass over nothing. That arm earned
+	@# its keep, so this is re-expressed and not relaxed.
+	@# The construction moved into sd_SessionManifestPath(), the ONE derivation
+	@# the gate and this function now share (r18/r19 finding 1), so the name is
+	@# no longer BUILT in this body -- it is REQUESTED here. The coupling the
+	@# pin protects is unchanged: every manifest name this function produces,
+	@# and therefore RECORDS, must be length-checked by
+	@# SdManifest_NameFitsOperand, because buffer capacity and RETRIEVAL
+	@# capacity are still different limits. So the construction count becomes a
+	@# count of CALLS to the shared derivation and the equality still reads
+	@# "every name produced here is checked here".
+	@# The gate deliberately does NOT check NameFitsOperand: it only stats the
+	@# name and never records it, so retrieval capacity does not apply there.
+	@#   - it must build at least 1 name, so a range that clipped early cannot
+	@#     read as a pass. This was 2 (primary and fallback) until r17 deleted
+	@#     the second candidate; lowered with the reason rather than quietly,
+	@#     because a bound that drops without one is how a count pin dies;
+	@#   - the WHOLE-FILE count must EXCEED the body count, which is what
+	@#     proves the removal site is genuinely outside the scope and the
+	@#     scoping is doing something.
+	@pp=`$(CC) -fpreprocessed -dD -E $(SD_MANAGER_SRC) 2>/dev/null`; \
+	 body=`printf '%s\n' "$$pp" | awk '/^static void sd_OpenSessionManifest\(void\) \{/{f=1} f{print} f&&/^\}/{exit}'`; \
+	 all=`printf '%s\n' "$$pp" | grep -c 'SD_MANIFEST_EXT,'`; \
+	 g=`printf '%s\n' "$$body" | grep -c 'SdManifest_NameFitsOperand'`; \
+	 n=`printf '%s\n' "$$body" | grep -c 'sd_SessionManifestPath('`; \
+	 test -n "$$body" && test "$$n" -ge 1 && test "$$all" -gt "$$n" \
+	  || { echo "ERROR: the scoped manifest-name count is not measuring what it"; \
+	       echo "       claims (#1124 r16 non-vacuity)."; \
+	       echo "         extracted body lines: `printf '%s\n' "$$body" | wc -l`"; \
+	       echo "         names produced in body: $$n (must be >= 1)"; \
+	       echo "         names built in file:  $$all (must exceed the body's)"; \
+	       echo "       Either sd_OpenSessionManifest was renamed, or the"; \
+	       echo "       awk range no longer spans it, or the removal site that"; \
+	       echo "       justifies the scoping is gone. Re-derive before trusting"; \
+	       echo "       the equality below -- an empty range makes it vacuous."; \
+	       exit 1; }; \
+	 test "$$g" = "$$n" \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) builds $$n manifest name(s) but length-"; \
+	       echo "       checks $$g of them (#924 round-6 finding 2)."; \
+	       echo "       EVERY path that produces a manifest name must pass through"; \
+	       echo "       SdManifest_NameFitsOperand. Round 5 added that guard at the"; \
+	       echo "       PRIMARY site and nowhere else, and the FALLBACK -- which keeps"; \
+	       echo "       the whole filename, so it is LONGER by the extension -- went"; \
+	       echo "       unguarded. Buffer capacity and RETRIEVAL capacity are"; \
+	       echo "       different limits; the 'written >= sizeof(path)' check is the"; \
+	       echo "       first and does not imply the second."; \
+	       echo "       This pin is a COUNT EQUALITY, deliberately: a position pin"; \
+	       echo "       cannot see a site that does not exist yet, and the whole"; \
+	       echo "       defect was a THIRD path appearing without the guard."; \
+	       echo "       Both counts are taken comment-STRIPPED (\$$(CC)"; \
+	       echo "       -fpreprocessed), because the explanatory comments name both"; \
+	       echo "       symbols -- a raw grep would be satisfied by prose."; \
+	       exit 1; }
+	@awk '/case SD_CARD_MANAGER_PROCESS_STATE_IDLE:/{f=1;a=""} \
+	      f{a=a $$0 "\n"} \
+	      f&&/^[[:space:]]*break;/{if(a ~ /manifestHandle = SYS_FS_HANDLE_INVALID;/) ok=1; f=0} \
+	      END{exit ok?0:1}' $(SD_MANAGER_SRC) \
+	  || { echo "ERROR: no PROCESS_STATE_IDLE arm in $(SD_MANAGER_SRC) releases"; \
+	       echo "       manifestHandle (#924 round-2 audit HIGH)."; \
+	       echo "       THIS IS A CHOKE-POINT PIN, and it is scoped for two reasons."; \
+	       echo "       (1) This file has SIX 'manifestHandle = SYS_FS_HANDLE_INVALID;'"; \
+	       echo "           sites, so an unscoped grep is satisfied by any of them and"; \
+	       echo "           asserts nothing -- the way an earlier pin here was satisfied"; \
+	       echo "           by sd_CloseSessionManifest()'s invalid-handle GUARD return."; \
+	       echo "       (2) There are THREE 'case ...PROCESS_STATE_IDLE:' lines; two are"; \
+	       echo "           in other switches (one just returns the string \"IDLE\"), so"; \
+	       echo "           this accepts ANY such arm containing the release rather than"; \
+	       echo "           assuming which one comes first."; \
+	       echo "       WHY A CHOKE POINT: this file has TWELVE assignments of"; \
+	       echo "       PROCESS_STATE_IDLE and ONE sd_CloseSessionManifest() call."; \
+	       echo "       Three successive fixes each enumerated the exits their author"; \
+	       echo "       could see and each list agreed with the previous one and with"; \
+	       echo "       nothing else. The IDLE arm is where every exit is dispatched on"; \
+	       echo "       the next tick, so a new exit inherits the close without anyone"; \
+	       echo "       remembering. Do not replace this with another exit list."; \
+	       exit 1; }
+	@awk '/if \(SYS_FS_Unmount\(SD_CARD_MANAGER_DISK_MOUNT_NAME\) == 0\)/{f=1;d=0} \
+	      f{print; d+=gsub(/\{/,"{"); d-=gsub(/\}/,"}"); if(d==0 && NR>1 && f) exit}' \
+	   $(SD_MANAGER_SRC) > /tmp/.sd924_umnt.$$$$; \
+	 n=`grep -c 'manifestHandle = SYS_FS_HANDLE_INVALID;' /tmp/.sd924_umnt.$$$$`; \
+	 rm -f /tmp/.sd924_umnt.$$$$; \
+	 test "$$n" -ge 1 \
+	  || { echo "ERROR: the SUCCESSFUL-unmount branch in $(SD_MANAGER_SRC) no longer"; \
+	       echo "       releases manifestHandle (#924 round-2 audit HIGH). got $$n."; \
+	       echo "       SCOPE MATTERS HERE: this file has several"; \
+	       echo "       'manifestHandle = SYS_FS_HANDLE_INVALID;' sites, so the pin"; \
+	       echo "       extracts ONLY the 'if (SYS_FS_Unmount(...) == 0) { ... }'"; \
+	       echo "       block by brace depth. An unscoped grep would be satisfied by"; \
+	       echo "       sd_CloseSessionManifest()'s own clear and assert nothing --"; \
+	       echo "       the way an earlier pin here was satisfied by the function's"; \
+	       echo "       invalid-handle GUARD return."; \
+	       echo "       WHY: SYS_FS_Unmount clears inUse for every file object on the"; \
+	       echo "       disk, but ONLY on success (sys_fs.c:725-731). A handle retained"; \
+	       echo "       past that point is stale, its slot is already back, and"; \
+	       echo "       SYS_FS_FileClose refuses it on the inUse==false guard"; \
+	       echo "       (sys_fs.c:923-927) -- so sd_OpenSessionManifest would decline a"; \
+	       echo "       manifest for every later session. Bounded leak -> permanent"; \
+	       echo "       feature loss, which is worse than the defect the retention fixed."; \
+	       exit 1; }
+	@# ⛔ #1124 r16: RETARGETED. The body moved to
+	@# sd_OpenSessionManifest(); at r16 that body lived in a separate
+	@# ...Attempt() function behind a wrapper, and r17 reverted that split, so
+	@# the anchor has moved twice. Each time the emptiness check below caught
+	@# it rather than letting the pin pass while measuring nothing -- which is
+	@# the whole reason it was added. Retargeting is the fix; weakening the
+	@# check is not.
+	@awk '/^static void sd_OpenSessionManifest\(void\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	   $(SD_MANAGER_SRC) > /tmp/.sd924_open.$$$$; \
+	 test -s /tmp/.sd924_open.$$$$ \
+	  || { echo "ERROR: the close-before-open pin extracted an EMPTY body from"; \
+	       echo "       $(SD_MANAGER_SRC) (#1124 r16). Its awk anchor names"; \
+	       echo "       sd_OpenSessionManifest(void); if that is renamed or"; \
+	       echo "       reshaped the pin measures NOTHING, which is the one way a"; \
+	       echo "       position pin passes while blind."; \
+	       rm -f /tmp/.sd924_open.$$$$; exit 1; }; \
+	 cls=`grep -n 'SYS_FS_FileClose(' /tmp/.sd924_open.$$$$ | head -1 | cut -d: -f1`; \
+	 opn=`grep -n 'SYS_FS_FileOpen(' /tmp/.sd924_open.$$$$ | head -1 | cut -d: -f1`; \
+	 rm -f /tmp/.sd924_open.$$$$; \
+	 test -n "$$cls" && test -n "$$opn" && test "$$cls" -lt "$$opn" \
+	  || { echo "ERROR: sd_OpenSessionManifest() in $(SD_MANAGER_SRC) no longer retries"; \
+	       echo "       a surviving close BEFORE opening (#924 round-2 finding 4)."; \
+	       echo "       Position pin: a SYS_FS_FileClose( must precede the"; \
+	       echo "       SYS_FS_FileOpen( that assigns manifestHandle."; \
+	       echo "       got: first close at line $$cls, first open at line $$opn."; \
+	       echo "       Without it the open OVERWRITES a handle kept for retry, which"; \
+	       echo "       is where a pending leak becomes a permanent one -- and the"; \
+	       echo "       leak stops being bounded at one slot for the whole boot."; \
+	       exit 1; }
+	@# r21: renamed to sd_InspectManifestPathOverwritable when it stopped
+	@# answering a yes/no question -- it now returns sd_InspectResult, so its
+	@# three answers (ours / not ours / could not tell) are in the value.
+	@test $$(grep -c 'sd_InspectManifestPathOverwritable(' $(SD_MANAGER_SRC)) -ge 3 \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) calls sd_InspectManifestPathOverwritable fewer"; \
+	       echo "       than 3 times (its own definition plus 2 call sites: the primary"; \
+	       echo "       manifest path and the collision fallback path). #924's"; \
+	       echo "       post-merge audit defect 1 (round 2) requires BOTH candidate"; \
+	       echo "       paths checked before a truncating SYS_FS_FILE_OPEN_WRITE --"; \
+	       echo "       checking only the primary leaves the fallback name as a second"; \
+	       echo "       undefended way to destroy an unrelated file."; \
+	       exit 1; }
+	@grep -q 'SdManifest_FirstLineLooksLikeManifest' $(SD_MANAGER_SRC) \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer inspects an existing file's first"; \
+	       echo "       line through SdManifest_FirstLineLooksLikeManifest (#924"; \
+	       echo "       post-merge audit, defect 1). Without it, a manifest open would"; \
+	       echo "       truncate whatever already sits at the manifest path, no matter"; \
+	       echo "       what it is."; \
+	       exit 1; }
+	@test $$(grep -c 'SdManifest_FreshFileAccounting(' $(SD_MANAGER_SRC)) -ge 2 \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) calls SdManifest_FreshFileAccounting fewer"; \
+	       echo "       than 2 times. OPEN_FILE must reset currentFileBytes/"; \
+	       echo "       fileCrcRunning through it at BOTH places a new file becomes"; \
+	       echo "       current -- the normal open, and an ABORTED rotation-open (the"; \
+	       echo "       one #924's post-merge audit defect 3 found missing: without"; \
+	       echo "       it, UNMOUNT_DISK's unconditional manifest line for the new,"; \
+	       echo "       empty file it just closed carries the OLD file's byte count"; \
+	       echo "       and CRC instead). If a real refactor legitimately drops one"; \
+	       echo "       call site, re-derive whether the abort arm still resets before"; \
+	       echo "       lowering this count."; \
+	       exit 1; }
+	@# ⛔ #1124 r11 finding 3: the #924 manifest gate must read a SNAPSHOT of
+	@# gWriteSessionIsStreamingLog taken in the #782 critical section, never the
+	@# live global.
+	@#
+	@# SCPI is priority 7 and the SD task 5, so a SYST:STR:STOP landing after
+	@# that critical section clears the global -- and the gate sits ~200 lines
+	@# below it, past the header SYS_FS_FileWrite. Reading the global there
+	@# means a session that DID open its first stream file and write its header
+	@# silently gets no manifest. openAborted already covers a STOP arriving
+	@# BEFORE the section; this covers the window after it. The adjacent header
+	@# write (openNeedsStreamHeader) has always snapshotted for exactly this
+	@# reason -- the manifest gate just had not followed suit.
+	@#
+	@# COUNT BEFORE POSITION. The count is what makes the position meaningful:
+	@# with exactly one assignment and exactly one use, "the assignment is
+	@# inside the critical section and the use is after it" describes THE pair,
+	@# not merely some pair. Pinning order alone would pass a second, live read
+	@# added anywhere.
+	@#
+	@# AND THE ASSIGNMENT IS PINNED BY ITS EXACT FORM, both sides. A mutant
+	@# measured during this pin's own development proves why: with
+	@# `bool openIsStreamingLog = openNeedsStreamHeader;` the count is still 1,
+	@# the order still holds and no live global is read in the success arm --
+	@# every weaker arm of this guard passes -- yet openNeedsStreamHeader is
+	@# ALSO gated on gSdRotating, false for the session's FIRST file, so the
+	@# manifest would never open at all. A position-and-count pin cannot see
+	@# which value it counted; only the exact form can.
+	@#
+	@# ⚠ ORDER, NOT LINE NUMBERS. `-fpreprocessed -E` deletes comment LINES
+	@# (6406 -> 3589 here), so absolute numbering does NOT survive it; the
+	@# existing "preserves the geometry" note above is about continuation lines
+	@# WITHIN a statement, which is a different claim. Relative order does
+	@# survive -- the preprocessor never reorders code -- and relative order is
+	@# all this needs.
+	@#
+	@# A missing anchor FAILS. If the #782 critical section is refactored away
+	@# this cannot evaluate its invariant, and "could not evaluate" must not
+	@# read as "holds" (the third-state lesson this file's -Wall gate records).
+	@#
+	@# EACH FAILURE MODE EMITS ITS OWN FIRST `ERROR:` LINE, deliberately.
+	@# pin1124_mutate.sh matches on the FIRST ^ERROR line, so one shared
+	@# message would let every r11 mutant satisfy the same substring -- proving
+	@# only that SOMETHING fired, never that the right arm did. A control that
+	@# matches on both sides is not a control.
+	@#
+	@# ⚠ And the checks below are shell `if`s inside ONE backslash-continued
+	@# command, so they carry NO inline comments: the continuation joins every
+	@# line, and a `#` anywhere in it would comment out all the checks that
+	@# follow. Explanation belongs here, above the command, not inside it.
+	@$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null > /tmp/.sd1124r11.$$$$; \
+	 n_snap=`grep -cF 'bool openIsStreamingLog = gWriteSessionIsStreamingLog;' /tmp/.sd1124r11.$$$$`; \
+	 n_use=`grep -c 'if (openIsStreamingLog' /tmp/.sd1124r11.$$$$`; \
+	 ord=`awk '/taskENTER_CRITICAL/{e=NR} \
+	           /openAborted = \(gpSDCardSettings->mode/{a=NR; enter=e} \
+	           /bool openIsStreamingLog *=/{s=NR} \
+	           /taskEXIT_CRITICAL/{if(a&&!x)x=NR} \
+	           /if \(openIsStreamingLog/{g=NR} \
+	           END{if(!a||!enter||!x){print "ANCHOR"; exit} \
+	               if(!s||!g){print "PARTIAL"; exit} \
+	               print (enter<s && s<x && x<g) ? "OK" : "ORDER"}' \
+	          /tmp/.sd1124r11.$$$$`; \
+	 stale=`awk '/openAborted = \(gpSDCardSettings->mode/{a=1} \
+	             a&&/taskEXIT_CRITICAL/{x=1} \
+	             x&&/if \(openIsStreamingLog/{exit} \
+	             x&&/gWriteSessionIsStreamingLog/{c++} \
+	             END{print c+0}' /tmp/.sd1124r11.$$$$`; \
+	 rm -f /tmp/.sd1124r11.$$$$; \
+	 if [ "$$ord" = ANCHOR ]; then \
+	   echo "ERROR: #1124 r11's snapshot invariant was NOT EVALUATED -- the #782"; \
+	   echo "       critical section or the #924 gate is no longer where this guard"; \
+	   echo "       can find it in $(SD_MANAGER_SRC)."; \
+	   echo "       'Could not evaluate' must never read as 'holds'. Re-derive the"; \
+	   echo "       anchors and this guard together."; \
+	   exit 1; fi; \
+	 if [ "$$n_snap" -ne 1 ]; then \
+	   echo "ERROR: #1124 r11's latch snapshot is missing or not in its exact form"; \
+	   echo "       in $(SD_MANAGER_SRC) (found $$n_snap, expected exactly 1 of"; \
+	   echo "       'bool openIsStreamingLog = gWriteSessionIsStreamingLog;')."; \
+	   echo "       BOTH SIDES are pinned: a snapshot of openNeedsStreamHeader sits"; \
+	   echo "       in the right place with the right count and still breaks the"; \
+	   echo "       feature outright -- that one is ALSO gated on gSdRotating, which"; \
+	   echo "       is false for the session's FIRST file, so no manifest would ever"; \
+	   echo "       open. Measured as a surviving mutant; hence the exact-form key."; \
+	   exit 1; fi; \
+	 if [ "$$n_use" -ne 1 ]; then \
+	   echo "ERROR: the #924 manifest gate in $(SD_MANAGER_SRC) no longer reads the"; \
+	   echo "       openIsStreamingLog snapshot (found $$n_use 'if (openIsStreamingLog',"; \
+	   echo "       expected exactly 1) -- #1124 r11."; \
+	   echo "       Reading the live global here is the defect itself: SCPI clears it"; \
+	   echo "       at priority 7 while this task runs at 5, so a session that opened"; \
+	   echo "       its first stream file would silently get no manifest."; \
+	   exit 1; fi; \
+	 if [ "$$ord" != OK ]; then \
+	   echo "ERROR: #1124 r11's latch snapshot is taken OUTSIDE the #782 critical"; \
+	   echo "       section in $(SD_MANAGER_SRC) (order check: $$ord)."; \
+	   echo "       Required: taskENTER_CRITICAL < snapshot < taskEXIT_CRITICAL <"; \
+	   echo "       the #924 gate. Outside it, the snapshot can be taken after a"; \
+	   echo "       priority-7 SYST:STR:STOP has already cleared the latch, which is"; \
+	   echo "       the exact race the snapshot exists to close."; \
+	   exit 1; fi; \
+	 if [ "$$stale" -ne 0 ]; then \
+	   echo "ERROR: a LIVE gWriteSessionIsStreamingLog read is back in the OPEN_FILE"; \
+	   echo "       success arm of $(SD_MANAGER_SRC) ($$stale found between the #782"; \
+	   echo "       critical section and the #924 gate) -- #1124 r11."; \
+	   echo "       Everything in that arm must use the snapshot; the global is"; \
+	   echo "       clearable by SCPI at priority 7 while this task runs at 5."; \
+	   exit 1; fi
+	@# ⛔ #1124 r14: THE DELIMITER GUARD COVERS THE WHOLE RECORDED PATH.
+	@# r13 put the configured DIRECTORY into every recorded name, which moved
+	@# this guard's scope without moving the guard. SD_ValidatePathParam rejects
+	@# control characters, backslash and colon -- but NOT a comma -- so
+	@# SD:DIR "trial,1" was accepted and the line became
+	@#     trial,1/exp.csv,20480,0x1A2B3C4D
+	@# four fields where the format has three: a parser reads the name as
+	@# "trial", the bytes as "1/exp.csv" and the CRC as "20480". A well-formed
+	@# LOOKING lie, not a truncation.
+	@#
+	@# BOTH arms are pinned. The directory arm is the finding; the file arm is
+	@# the pre-existing half, and dropping it while keeping the other would be
+	@# the same defect mirrored. The bucket segment needs no arm -- it is
+	@# generated as "P%03u" and cannot carry a delimiter -- so these two are
+	@# between them the whole user-controlled surface of the recorded path.
+	@#
+	@# Comments stripped and the text flattened before matching, for the two
+	@# reasons this file has now recorded twice: the removed names are still
+	@# NAMED in nearby comments, and `-E` preserves the geometry so a wrapped
+	@# call is invisible to a line-based grep.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' '`; \
+	 for f in directory file; do \
+	   printf '%s' "$$pp" \
+	     | grep -qE "strpbrk\(gpSDCardSettings->$$f, *\",?.?.?\"\)|strpbrk\(gpSDCardSettings->$$f," \
+	    || { echo "ERROR: $(SD_MANAGER_SRC)'s manifest-open guard no longer scans"; \
+	         echo "       gpSDCardSettings->$$f for a manifest delimiter (#1124 r14)."; \
+	         echo "       Since r13 the recorded name is the FULL path, so a ',' in"; \
+	         echo "       EITHER the directory or the file produces a line with four"; \
+	         echo "       fields instead of three -- which parses, wrongly, rather"; \
+	         echo "       than failing. Both arms are required."; \
+	         exit 1; }; \
+	 done
+	@# ⛔ #1124 r13 / OPERATOR ITEM 8 = B: THE RULING'S TWO HALVES, PINNED
+	@# TOGETHER, because either one alone is the r11 defect again.
+	@#
+	@# Ruled 2026-10-27 (issuecomment-6450419546): record every file by its FULL
+	@# path, and drop the P###-folder-name refusal. r11 recorded names RELATIVE
+	@# to SD:DIR while retrieval ALSO strips SD:DIR, so the two strips composed
+	@# into a different file -- which is what the refusal was guarding. Full
+	@# paths mean exactly ONE strip, so the round trip is the identity for every
+	@# directory and there is nothing left to refuse.
+	@#
+	@# Keeping the refusal AND full paths would merely be redundant; keeping the
+	@# refusal and RELATIVE paths is r11; dropping the refusal while leaving
+	@# relative paths is the defect with its guard removed. Only the pair is
+	@# correct, so all three pins live in one block.
+	@#
+	@# Comments are stripped with `-fpreprocessed -E` before matching, because
+	@# both removed names are still NAMED in the explanatory comments at each
+	@# former site -- a bare literal grep would read those as live calls.
+	@#
+	@# ⚠ AND THE PREPROCESSED TEXT IS FLATTENED (`tr`), because `-E` strips
+	@# comments but PRESERVES THE GEOMETRY: the record call wraps after
+	@# `sizeof(line),` so the argument sits on the NEXT line, and grep is
+	@# line-based. The unflattened form of this pin failed on correct source --
+	@# measured, not hypothetical.
+	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' '`; \
+	 printf '%s' "$$pp" | grep -q 'SdManifest_FormatLine(line, sizeof(line),' \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer formats the manifest line the"; \
+	       echo "       way this pin reads it (#1124 r13) -- re-read the record site"; \
+	       echo "       before trusting the two checks below."; \
+	       exit 1; }; \
+	 printf '%s' "$$pp" | grep -qE 'SdManifest_FormatLine\(line, sizeof\(line\),[[:space:]]*gSDCardData\.filePath' \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) does not record the FULL path (#1124"; \
+	       echo "       r13, operator item 8 = B). sd_AppendManifestLine must pass"; \
+	       echo "       gSDCardData.filePath to SdManifest_FormatLine. Recording a"; \
+	       echo "       name relative to SD:DIR makes retrieval strip the directory"; \
+	       echo "       TWICE, which opens a different file -- and the refusal that"; \
+	       echo "       used to cover that is gone, by ruling."; \
+	       exit 1; }; \
+	 printf '%s' "$$pp" | grep -q 'SdManifest_RelativeName(' \
+	  && { echo "ERROR: $(SD_MANAGER_SRC) calls SdManifest_RelativeName again"; \
+	       echo "       (#1124 r13). The record side must not slice the configured"; \
+	       echo "       directory at all; see the full-path pin above."; \
+	       exit 1; } || true
+	@for f in $(SD_MANAGER_SRC) $(SD_BENCH_SRC); do \
+	   $(CC) -fpreprocessed -E $$f 2>/dev/null \
+	     | grep -q 'SdManifest_DirShadowsBucketName(' \
+	    && { echo "ERROR: $$f calls SdManifest_DirShadowsBucketName again (#1124"; \
+	         echo "       r13). The bucket-name refusal was DROPPED by ruling -- the"; \
+	         echo "       ambiguity it guarded is removed at source by recording"; \
+	         echo "       full paths, so re-adding it would refuse a configuration"; \
+	         echo "       that now works."; \
+	         exit 1; } || true; \
+	 done
+	@# ⛔ Part 2 of 2: the test MODELS SD_StripConfiguredDir, because
+	@# SCPIStorageSD.c is not host-compilable. Pin the two lines the model's
+	@# fidelity rests on -- the prefix compare and the separator-run skip -- so
+	@# the real function cannot drift into something the model no longer mirrors
+	@# while every assertion in the suite stays green.
+	@grep -q 'strncmp(p, directory, dirLen) != 0 || p\[dirLen\] != ' $(SD_BENCH_SRC) \
+	  || { echo "ERROR: SD_StripConfiguredDir's prefix compare in $(SD_BENCH_SRC)"; \
+	       echo "       changed shape. test_924_sd_manifest.c models that function to"; \
+	       echo "       test the record->retrieve round trip; re-derive the model"; \
+	       echo "       (strip_configured_dir_model) before trusting those results."; \
+	       exit 1; }
+	@# ⛔ #1124 r12 finding 1: the manifest's OCCUPANCY CEILING.
+	@# The manifest is always created in the PARENT, never in the session's #689
+	@# bucket, so once a session rolls into P001 nothing consults the parent's
+	@# file count again and one manifest per session accumulates with no ceiling
+	@# -- walking the parent's FatFs entry count back toward the O(directory
+	@# size) create wedge #689 exists to escape.
+	@#
+	@# Pinned on the JOINED preprocessed text, deliberately. The `true` that
+	@# selects files-only counting sits on a CONTINUATION line, and `cc -E`
+	@# preserves that geometry (this file records the measurement), so no
+	@# line-oriented grep can see the argument and the call together. Joining is
+	@# the right instrument for an argument spanning lines -- what is wrong is
+	@# ASSUMING the preprocessor already joined it.
+	@#
+	@# filesOnly is pinned as part of the call, not just the call: keying on the
+	@# call alone would pass `false`, and `false` counts the bucket
+	@# SUBDIRECTORIES too. Bucket 0 IS the parent, so the combined count is
+	@# already ~MAX_DIR_FILES before the first bucket exists -- the guard would
+	@# refuse every manifest from the moment bucketing began. That is not a
+	@# ceiling, it is switching the feature off, and it would look like a
+	@# working guard.
+	@$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr -s '[:space:]' ' ' \
+	  | grep -qE 'CountDirEntries\( *gpSDCardSettings->directory, *SD_CARD_MANAGER_MAX_DIR_FILES, *true' \
+	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer bounds manifest creation by the"; \
+	       echo "       configured directory's FILE occupancy (#1124 r12 finding 1)."; \
+	       echo "       Expected CountDirEntries(<directory>, MAX_DIR_FILES, true, ...)"; \
+	       echo "       in sd_OpenSessionManifest. Note the THIRD argument: with"; \
+	       echo "       false it counts bucket subdirectories too, and since bucket 0"; \
+	       echo "       IS the parent that count is already ~MAX_DIR_FILES before any"; \
+	       echo "       bucket exists -- the guard would then refuse EVERY manifest"; \
+	       echo "       while still looking like it worked."; \
+	       exit 1; }
+	@# And the mode itself must still exist in the signature: without the
+	@# parameter there is no files-only count to ask for, and the guard above
+	@# would not compile -- but a default-valued or reordered parameter could
+	@# compile and silently mean something else.
+	@$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr -s '[:space:]' ' ' \
+	  | grep -qE 'static uint32_t CountDirEntries\(const char\* dirPath, uint32_t cap, bool filesOnly, bool\* pFsError\)' \
+	  || { echo "ERROR: CountDirEntries' signature in $(SD_MANAGER_SRC) changed."; \
+	       echo "       #1124 r12 finding 1's occupancy guard needs the filesOnly"; \
+	       echo "       mode, and the parent's entry budget has separate file and"; \
+	       echo "       subdirectory terms that a combined count cannot separate."; \
+	       echo "       Re-derive the guard with the signature."; \
+	       exit 1; }
+	@# The prefix the guard must match is the one buckets are NAMED with, so the
+	@# test is handed the macro's real value rather than a hand-copied copy. Read
+	@# from sd_card_manager.h -- where #1124 r11 moved it so the setter can see
+	@# it. Extraction failing is FATAL, never a default: a guard checked against
+	@# the wrong prefix would pass while covering nothing.
+	@test -n '$(SD_BUCKET_PREFIX)' \
+	  || { echo "ERROR: could not read SD_CARD_MANAGER_BUCKET_PREFIX out of"; \
+	       echo "       $(SD_MGR_HDR). test_924_sd_manifest.c needs the REAL"; \
+	       echo "       prefix (#1124 r11 finding 4) -- a hand-copied or defaulted"; \
+	       echo "       value would let the bucket-name guard be checked against a"; \
+	       echo "       string the firmware does not use. The test also carries an"; \
+	       echo "       #error for the same reason, so neither half can default."; \
+	       exit 1; }
+	@# ⚠ HONEST SCOPE OF THAT GUARD: gen_1029_log_budget.py reads the SAME macro
+	@# out of the SAME header and runs as an earlier build prerequisite, so for
+	@# a rename or a removal IT aborts first and this never gets to speak. This
+	@# is a fail-closed BACKSTOP, not an independently reachable arm, and
+	@# pin1124_mutate.sh cannot demonstrate it firing -- stated here rather than
+	@# left to look like a proven check. What R16 DOES prove is the other
+	@# direction: an indented #define still extracts, because this sed now
+	@# tolerates leading whitespace exactly as that generator's parser does. The
+	@# two disagreeing is what would turn a harmless reformat into a build
+	@# failure blaming the prefix.
+	@# ⛔⛔ #1124 r17: INVALIDATE BEFORE TRUNCATE. r16 cleaned up AFTER a refusal
+	@# and the audit found two windows that cannot reach: a STOP between the
+	@# truncating open and the manifest call (the function never runs), and a
+	@# SUCCESS that left the OTHER candidate name standing. Both are gone by
+	@# construction now -- ONE name, removed BEFORE the data file is truncated --
+	@# so these pins assert the new structure, and r16's PIN B (no bare `return;`
+	@# in an attempt function) and PIN D (both candidate names swept) are DELETED
+	@# rather than weakened: the attempt/wrapper split and the second candidate no
+	@# longer exist, and a pin asserting a property the design dropped is the
+	@# prose-satisfied guard this very recipe removed three of.
+	@# PIN A -- the invalidation is called, and BEFORE the truncating open. A
+	@# position pin, because calling it afterwards would delete the record of data
+	@# this session just wrote. Scoped to the OPEN_FILE write arm.
+	@awk '/\(SYS_FS_FILE_OPEN_WRITE_PLUS\)\)/{print NR": MARK_OPEN"} /sd_TargetSafeToOpenForWrite\(gSDCardData.filePath\)/{print NR": MARK_INV"}' \
+	     $(SD_MANAGER_SRC) > /tmp/.sd1124_ord.$$$$; \
+	 inv=`grep -m1 MARK_INV /tmp/.sd1124_ord.$$$$ | cut -d: -f1`; \
+	 opn=`grep -m1 MARK_OPEN /tmp/.sd1124_ord.$$$$ | cut -d: -f1`; \
+	 rm -f /tmp/.sd1124_ord.$$$$; \
+	 test -n "$$inv" && test -n "$$opn" && test "$$inv" -lt "$$opn" \
+	  || { echo "ERROR: the session manifest is not invalidated BEFORE the data file"; \
+	       echo "       is truncated (#1124 r17 PIN A)."; \
+	       echo "         sd_TargetSafeToOpenForWrite() at line $$inv"; \
+	       echo "         the WRITE_PLUS open at line        $$opn"; \
+	       echo "       The open is FA_CREATE_ALWAYS, so from that instant any"; \
+	       echo "       manifest describing this name is wrong. Invalidating after it"; \
+	       echo "       -- or not at all -- leaves a record that VALIDATES and"; \
+	       echo "       describes bytes that are gone, which is worse than none."; \
+	       echo "       An empty line number means the call or the open was renamed."; \
+	       exit 1; }
+	@# ⛔ PIN A2 -- INVERTED AT r18, and the inversion is the finding. r17 pinned
+	@# that the invalidation was gated on isSessionFirstOpen. That gate was a PROXY
+	@# for "do not delete our own live manifest", and the proxy failed where the
+	@# two come apart: rotation reaches the SAME truncating open, and its
+	@# existing-target search can land on a previous session's first file, which
+	@# has a manifest of its own. So the gate is GONE and this pin now asserts its
+	@# ABSENCE plus the real discriminator -- IDENTITY, keyed on the target path.
+	@n=`grep -c 'sd_TargetSafeToOpenForWrite(gSDCardData.filePath)' $(SD_MANAGER_SRC)`; \
+	 g=`grep -B6 'sd_TargetSafeToOpenForWrite(gSDCardData.filePath)' $(SD_MANAGER_SRC) \
+	    | grep -c 'if (isSessionFirstOpen)'`; \
+	 test "$$n" -eq 1 && test "$$g" -eq 0 \
+	  || { echo "ERROR: the manifest invalidation is not keyed on the TARGET path, or"; \
+	       echo "       a first-open gate came back (#1124 r18 PIN A2)."; \
+	       echo "         calls keyed on gSDCardData.filePath: $$n (must be 1)"; \
+	       echo "         isSessionFirstOpen gates above it:   $$g (must be 0)"; \
+	       echo "       EVERY truncating open must invalidate ITS OWN target's"; \
+	       echo "       manifest. A first-open gate skips rotation, whose target can"; \
+	       echo "       be a previous session's first file -- the r17 defect."; \
+	       exit 1; }
+	@# PIN F -- A FAILED INVALIDATION REFUSES THE TRUNCATION. r17 logged the failure
+	@# and truncated anyway, which is fail-OPEN on the one step that exists to stop
+	@# a stale record. The refusal works by leaving the handle INVALID so the
+	@# existing failed-open arm runs, so what is pinned is that the INVALID
+	@# assignment sits between the check and the open.
+	@# #1366: as PIN 6, the check may be an `||` operand after the default-name
+	@# walk's refusal flag; an `&&` operand (which could skip it) does not match.
+	@awk '/(if \(|\|\| )!sd_TargetSafeToOpenForWrite/{a=NR} \
+	      /gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;/{if(a&&!b)b=NR} \
+	      /\(SYS_FS_FILE_OPEN_WRITE_PLUS\)\)/{if(a&&!c)c=NR} \
+	      END{print a" "b" "c}' $(SD_MANAGER_SRC) > /tmp/.sd1124_ref.$$$$; \
+	 read a b c < /tmp/.sd1124_ref.$$$$; rm -f /tmp/.sd1124_ref.$$$$; \
+	 test -n "$$a" && test -n "$$b" && test -n "$$c" \
+	   && test "$$a" -lt "$$b" && test "$$b" -lt "$$c" \
+	  || { echo "ERROR: a failed manifest invalidation no longer refuses the"; \
+	       echo "       truncation (#1124 r18 PIN F)."; \
+	       echo "         check at $$a, handle-INVALID at $$b, WRITE_PLUS open at $$c"; \
+	       echo "       All three must be present in that order. If the refusal is"; \
+	       echo "       gone, a .mfst that cannot be removed (read-only, FR_DENIED)"; \
+	       echo "       is logged and the data is truncated beside it anyway."; \
+	       exit 1; }
+	@# PIN G -- the SETTER rejects a name FatFs would normalise. "exp.csv." opens and
+	@# truncates exp.csv while every derived name keeps the dot, so the manifest
+	@# goes to exp.csv..mfst and exp.csv's own record is neither invalidated nor
+	@# written. Pinned in the VALIDATOR, which is the narrowest place that closes it.
+	@awk '/^static bool SD_ValidatePathParam/{f=1} f{print} f&&/^\}/{exit}' \
+	     $(SD_BENCH_SRC) > /tmp/.sd1124_val.$$$$; \
+	 test -s /tmp/.sd1124_val.$$$$ \
+	   && grep -q "p\[i - 1u\] == '\.' || p\[i - 1u\] == ' '" /tmp/.sd1124_val.$$$$ \
+	  || { echo "ERROR: SD_ValidatePathParam no longer rejects a path segment that"; \
+	       echo "       FatFs would normalise (#1124 r18 PIN G) -- a trailing '.' or"; \
+	       echo "       ' '. Without it, 'exp.csv.' truncates exp.csv while the"; \
+	       echo "       manifest name keeps the dot, so the data file's real record"; \
+	       echo "       is left stale and the new one lands at a name nothing reads."; \
+	       echo "       An empty extraction means the function was renamed."; \
+	       rm -f /tmp/.sd1124_val.$$$$; exit 1; }; \
+	 rm -f /tmp/.sd1124_val.$$$$
+	@# PIN C -- the unlink stays gated on the create path's own predicate, and the
+	@# predicate stays able to say no. Unchanged from r16; still the check that
+	@# keeps this from deleting a user file that occupies the manifest name.
+	@#
+	@# ⛔ r20, TWO updates, and the first one broke this recipe before it was
+	@# noticed: the signature gained a FAULT out-param, so BOTH the awk range
+	@# and the call pattern had to move with it. An awk range that no longer
+	@# matches extracts NOTHING, and the `test -s` non-vacuity arm is the only
+	@# reason that surfaced as a failure instead of a pass.
+	@# Why the out-param: the predicate's `false` used to mean both "not a
+	@# manifest" (safe -- leave it) and "could not tell" (a fault -- refuse),
+	@# and this function picked the first meaning and returned TRUE, i.e.
+	@# permission to truncate. r19's findings at :2246/:2249. The coupling this
+	@# pin asserts is unchanged -- the unlink is still gated on the create
+	@# path's own predicate -- it now also honours WHICH answer it got.
+	@# ⛔ r21, THE THIRD update to this recipe, for the same reason as the
+	@# first: the signature moved again. The out-param is gone -- the predicate
+	@# now RETURNS sd_InspectResult, so the fault is in the value and a caller
+	@# cannot reach the permissive answer by ignoring an argument. The range
+	@# pattern, the callee name and the refusal spelling all move with it.
+	@#
+	@# The coupling this pin asserts is still the same one: the unlink is gated
+	@# on the create path's OWN predicate, so the two cannot disagree about what
+	@# is ours to destroy. What it additionally pins now is that the FAULT arm
+	@# is distinguished -- `switch` with an explicit SD_INSPECT_FAULT case --
+	@# because collapsing it back onto the permissive arm is precisely r19's
+	@# :2249 defect.
+	@# ⛔⛔ r21: THE FAULT ARM IS SLICED, not grepped for in the whole function
+	@# -- mutant R23 proved the difference. Asking whether
+	@# `return SD_INSPECT_FAULT;` appears ANYWHERE in this function is satisfied
+	@# by the STAT-fault arm near the top, so deleting the switch's FAULT
+	@# refusal (letting a fault fall through to the unlink, which is r19's
+	@# :2249 defect exactly) left the pin GREEN. Grep-presence inside a
+	@# function slice is satisfied by any arm, so it cannot see WHICH arm lost
+	@# its refusal. The awk below reads only the FAULT case's own body, from
+	@# `case SD_INSPECT_FAULT:` to the next `case`, and requires the refusal
+	@# THERE. Same lesson as PIN 11: check that the thing which DECIDES
+	@# decides, not that something similar exists nearby.
+	@awk '/^static sd_InspectResult sd_RemoveStaleManifestAt\(const char \*path\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	     $(SD_MANAGER_SRC) > /tmp/.sd1124_rm.$$$$; \
+	 test -s /tmp/.sd1124_rm.$$$$ \
+	   && grep -q 'sd_InspectManifestPathOverwritable(path)' /tmp/.sd1124_rm.$$$$ \
+	   && grep -q 'SYS_FS_FileDirectoryRemove(path)' /tmp/.sd1124_rm.$$$$ \
+	   && awk '/case SD_INSPECT_FAULT:/{f=1;next} f&&/case /{exit} \
+	           f&&/return SD_INSPECT_FAULT;/{ok=1;exit} END{exit ok?0:1}' \
+	          /tmp/.sd1124_rm.$$$$ \
+	  || { echo "ERROR: sd_RemoveStaleManifestAt() no longer gates its unlink on the"; \
+	       echo "       create path's predicate, or stopped distinguishing the"; \
+	       echo "       FAULT answer (#1124 r17 PIN C, r21 update)."; \
+	       rm -f /tmp/.sd1124_rm.$$$$; exit 1; }; \
+	 rm -f /tmp/.sd1124_rm.$$$$
+	@# PIN E -- a DIRECTORY is refused, and refused BEFORE the fsize==0 shortcut.
+	@# ORDER IS THE WHOLE PIN: a directory stats with fsize == 0, so a check placed
+	@# after that early `return true` never runs. The predicate was written to
+	@# guard an open-for-write, where saying yes about a directory is harmless;
+	@# r16 reused it to guard an UNLINK, where SYS_FS_FileDirectoryRemove removes
+	@# directories too. Reusing a predicate is only sound where the guarded ACTION
+	@# is the same.
+	@# ⛔ r20: signature updated with the FAULT out-param. Third awk range on
+	@# this row to need that, which is the cost of keying an extraction on a
+	@# full signature -- precise, and it moves with every parameter change. Each
+	@# one failed LOUDLY via its non-vacuity arm rather than measuring nothing,
+	@# which is the only reason a signature change is a nuisance here instead of
+	@# a silent hole.
+	@awk '/^static sd_InspectResult sd_InspectManifestPathOverwritable\(const char \*path\) \{/{f=1} f{print} f&&/^\}/{exit}' \
+	     $(SD_MANAGER_SRC) > /tmp/.sd1124_safe.$$$$; \
+	 d=`grep -n 'SYS_FS_ATTR_DIR' /tmp/.sd1124_safe.$$$$ | head -1 | cut -d: -f1`; \
+	 z=`grep -n 'st.fsize == 0u' /tmp/.sd1124_safe.$$$$ | head -1 | cut -d: -f1`; \
+	 rm -f /tmp/.sd1124_safe.$$$$; \
+	 test -n "$$d" && test -n "$$z" && test "$$d" -lt "$$z" \
+	  || { echo "ERROR: sd_InspectManifestPathOverwritable() does not refuse a DIRECTORY"; \
+	       echo "       before its zero-size shortcut (#1124 r17 PIN E)."; \
+	       echo "         SYS_FS_ATTR_DIR check at line $$d"; \
+	       echo "         'st.fsize == 0u' shortcut at  $$z"; \
+	       echo "       A directory stats with fsize == 0 and would take the"; \
+	       echo "       shortcut, so a later check is dead and the unlink it guards"; \
+	       echo "       can remove a DIRECTORY. An empty line number means one of"; \
+	       echo "       the two was renamed and this pin measures nothing."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -DFW_SD_BUCKET_PREFIX='$(SD_BUCKET_PREFIX)' -o $(MANIFEST_BIN) test_924_sd_manifest.c $(FW_UTIL)/CRC32.c
 
 $(BENCH_BIN): test_943_bench_stall_bound.c test_framework.h $(SD_BENCH_SRC) $(RECIPES)
 	@grep -qE '^#define[[:space:]]+SCPI_SD_BENCH_STALL_TIMEOUT_MS[[:space:]]+10000U[[:space:]]*$$' $(SD_BENCH_SRC) \
 	  || { echo "ERROR: SCPI_SD_BENCH_STALL_TIMEOUT_MS is no longer '10000U' in $(SD_BENCH_SRC)."; \
 	       echo "       Update FW_STALL_TIMEOUT_MS in test_943_bench_stall_bound.c and re-derive its numbers."; \
 	       exit 1; }
+	@# ⛔ #756 item 4 -> A (operator 2026-10-25): THIS PIN'S POLARITY IS INVERTED
+	@# from what it was. It used to assert the presence WAIT existed and that it
+	@# pumped USB before delaying (while < pump < delay). The wait is withdrawn,
+	@# so that pin is not merely obsolete -- deleting it would leave the NEW
+	@# invariant unguarded, and the new invariant is the safety-relevant one:
+	@#
+	@#   SCPI_CheckSDCardPresent() MUST NOT BLOCK.
+	@#
+	@# Over USB this function runs ON the USB task. A 500 ms park there filled
+	@# the ring, blocked the encoder and overflowed the sample pool: ACQUIRED
+	@# SAMPLES LOST. Pumping inside the wait divided the window by 20 and left
+	@# the defect the same KIND, which is what the round-3 HIGH said. So the
+	@# thing worth pinning is the absence of any wait, not the shape of one.
+	@#
+	@# ⚠ READ ON COMMENT-STRIPPED SOURCE, scoped to this ONE function.
+	@#   - Stripped, because the call site necessarily EXPLAINS the withdrawn
+	@#     wait, and that prose contains the words "while", "delay" and
+	@#     "UsbCdc_PumpWrite". Measured: the raw count was 1 and the code count
+	@#     0, the single hit being the word "while" in the new explanation. A
+	@#     raw-text pin here would be re-broken by every future author who
+	@#     documents WHY the wait is gone -- i.e. by doing the right thing.
+	@#   - Scoped, because other functions in this file delay legitimately
+	@#     (SD:BENCHmark's stall loop below is one), so a file-wide absence
+	@#     check would be false on correct code.
+	@#   - And the awk anchor matches the FULL SIGNATURE, not a name prefix.
+	@#     Measured: with a prefix anchor, renaming the function to
+	@#     SCPI_CheckSDCardPresentX STILL MATCHED, so the extraction still
+	@#     succeeded and the vacuity guard below could never fire. An
+	@#     unanchored pattern makes its own guard unreachable, and the mutant
+	@#     that was supposed to prove the guard is what exposed it.
+	@$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null \
+	   | awk '/^static bool SCPI_CheckSDCardPresent\(scpi_t \*context\) \{$$/{f=1} f{print} f&&/^\}/{exit}' \
+	   > /tmp/.sd756_fn.$$$$; \
+	 n=`grep -c . /tmp/.sd756_fn.$$$$`; \
+	 blk=`grep -cE 'vTaskDelay|UsbCdc_PumpWrite|while[[:space:]]*\(|for[[:space:]]*\(' /tmp/.sd756_fn.$$$$`; \
+	 kick=`grep -c 'DRV_SDSPI_DetectPollExpireNow' /tmp/.sd756_fn.$$$$`; \
+	 rm -f /tmp/.sd756_fn.$$$$; \
+	 test "$$n" -gt 4 && test "$$blk" -eq 0 && test "$$kick" -eq 1 \
+	  || { echo "ERROR: SCPI_CheckSDCardPresent() in $(SD_BENCH_SRC) no longer"; \
+	       echo "       matches #756's withdrawn-wait invariant."; \
+	       echo "         function lines extracted: $$n (must be > 4, else the"; \
+	       echo "           extraction found nothing and this check is vacuous)"; \
+	       echo "         blocking constructs:      $$blk (must be 0)"; \
+	       echo "         detect-poll kicks:        $$kick (must be 1)"; \
+	       echo "       A delay, pump or loop here parks the USB task and loses"; \
+	       echo "       ACQUIRED SAMPLES (round-2/3 HIGHs). The kick must stay:"; \
+	       echo "       without it a stale-DETACHED read is never corrected and"; \
+	       echo "       the next query is as wrong as this one."; \
+	       exit 1; }
 	@grep -qE '^#define[[:space:]]+SCPI_SD_BENCH_STALL_POLL_MS[[:space:]]+5U[[:space:]]*$$' $(SD_BENCH_SRC) \
 	  || { echo "ERROR: SCPI_SD_BENCH_STALL_POLL_MS is no longer '5U' in $(SD_BENCH_SRC)."; \
 	       echo "       Update FW_STALL_POLL_MS in test_943_bench_stall_bound.c and re-derive its numbers."; \
 	       exit 1; }
+	@# (#1124 r9 arm 3 lives HERE, not in $(MANIFEST_BIN)'s recipe, because
+	@# SCPIStorageSD.c is a prerequisite of THIS target and not of that one.
+	@# A pin that reads a file its target does not depend on passes STALE:
+	@# the file changes, the target is still up to date, the check never
+	@# re-runs. Same reason $(RECIPES) is a prerequisite elsewhere here.
+	@# ⛔⛔ ARM 3 (REPLACED at r10) -- THE ROLE TABLE, PER CALLBACK, NOT A COUNT.
+	@# r9's version asserted the call sites split "5 file / 1 directory" and it
+	@# locked in a WRONG classification: SCPI_StorageSDListDir fills
+	@# opDirectory, but its length variable is named `fileLen`, so it was
+	@# counted as a file operand and given isFileName=true. LISt? "DAQiFi/" was
+	@# then refused -- the exact directory-half regression the parameterisation
+	@# existed to prevent, arriving through the one site whose variable name
+	@# lies about its destination.
+	@#
+	@# ⭐ A COUNT CANNOT CARRY A CLASSIFICATION. "Five of these are file
+	@# operands" is true of any five, so the count passed while the wrong five
+	@# were chosen. Same family as r9's arm 1b ("a count cannot see which
+	@# argument it counted"), one level up: here it could not see which SITE.
+	@# So each callback is named, with the role its subject requires:
+	@#
+	@#   SCPI_StorageSDLoggingSet    -> file        the logging target
+	@#   SCPI_StorageSDCrcStart      -> file        CRC of one stored file
+	@#   SCPI_StorageSDGetData       -> file        retrieve one file
+	@#   SCPI_StorageSDDelete        -> file        delete one file
+	@#   SCPI_StorageSDListDir       -> DIRECTORY   lists a directory (opDirectory)
+	@#   SCPI_StorageSDDirectorySet  -> DIRECTORY   sets the working directory
+	@#
+	@# A new caller fails this until it is added here WITH its role decided,
+	@# which is the point: the decision is strip-vs-reject and it cannot be
+	@# inferred from the surrounding variable names.
+	@#
+	@# ⚠ The extraction uses awk's index() against the FULL signature, not a
+	@# dynamic regex. The first version passed `^scpi_result_t NAME\\(` through
+	@# make -> shell -> awk and every escaping layer had its own opinion; all
+	@# six extractions silently returned nothing. It FAILED CLOSED only because
+	@# the test is `calls -ne 1`, which catches 0 -- had it been `-gt 0` or a
+	@# flag-only comparison, a broken extraction would have passed six empty
+	@# bodies as compliant. index($$0,nm)==1 has no metacharacters to lose.
+	@pp=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null`; \
+	 bad=""; \
+	 for spec in LoggingSet:true CrcStart:true GetData:true Delete:true \
+	             ListDir:false DirectorySet:false; do \
+	   cb=SCPI_StorageSD`echo "$$spec" | cut -d: -f1`; \
+	   want=`echo "$$spec" | cut -d: -f2`; \
+	   body=`printf '%s\n' "$$pp" | awk -v nm="scpi_result_t $$cb(scpi_t * context)" 'index($$0,nm)==1{g=1} g{print} g&&/^\}/{exit}'`; \
+	   n=`printf '%s\n' "$$body" | grep -c 'SD_ValidatePathParam('`; \
+	   got=`printf '%s\n' "$$body" | grep -oE 'SD_ValidatePathParam\([^)]*, (true|false)\)' | grep -oE '(true|false)' | head -1`; \
+	   if [ "$$n" -ne 1 ] || [ "$$got" != "$$want" ]; then \
+	     bad="$$bad $$cb(calls=$$n,flag=$$got,want=$$want)"; \
+	   fi; \
+	 done; \
+	 test -z "$$bad" \
+	  || { echo "ERROR: #1124 r10 -- SD_ValidatePathParam's role table is violated"; \
+	       echo "       in $(SD_BENCH_SRC):"; \
+	       for b in $$bad; do echo "         $$b"; done; \
+	       echo "       Each callback must validate its operand as the half its"; \
+	       echo "       SUBJECT requires -- file operands reject a trailing '/',"; \
+	       echo "       directory operands accept and strip it. ⛔ Do NOT infer the"; \
+	       echo "       role from the length variable's name: SCPI_StorageSDListDir"; \
+	       echo "       writes opDirectory while its variable is called fileLen,"; \
+	       echo "       and reading that name instead of the destination is what"; \
+	       echo "       broke LISt? \"DAQiFi/\" at r9."; \
+	       exit 1; }
 	$(CC) $(CFLAGS) -o $(BENCH_BIN) test_943_bench_stall_bound.c
 
+$(BIN970): check_ci_path_filters.py ../../.github/workflows/host-tests.yml \
+           test_970_encoder_consume_accounting.c test_framework.h $(STREAMING_SRC) $(STREAMING_HDR) $(JSON_ENC_SRC) $(NANOPB_ENC_SRC) $(CSV_ENC_SRC) $(RECIPES)
+	@python3 check_ci_path_filters.py >/dev/null \
+	  || { python3 check_ci_path_filters.py; exit 1; }
+	@for fld in encoderDroppedSamples encoderDroppedSamplesSteady; do \
+	   n=`grep -oE "gStreamStats\.$$fld[[:space:]]*(\+\+|\+=|-=|=[^=])" $(STREAMING_SRC) | wc -l`; \
+	   [ "$$n" -eq 1 ] \
+	     || { echo "ERROR: $(STREAMING_SRC) has $$n write sites on gStreamStats.$$fld, expected exactly 1."; \
+	          echo "       The #970 fix left ONE writer -- Streaming_ReportEncoderSampleLoss --"; \
+	          echo "       and removed the increment the encoded==0 arm used to do on a"; \
+	          echo "       zero-BYTE return. A second writer means that inference is back."; \
+	          echo "       This counts ANY write operator, not the literal '++' it used to"; \
+	          echo "       grep: a regression reintroduced as '+= 1' matched nothing and the"; \
+	          echo "       pin stayed green (audit finding, executed both directions)."; \
+	          exit 1; }; \
+	 done
+	@grep -qE 'void[[:space:]]+Streaming_ReportEncoderSampleLoss\(uint32_t samples\);' $(STREAMING_HDR) \
+	  || { echo "ERROR: Streaming_ReportEncoderSampleLoss is no longer declared in $(STREAMING_HDR)."; \
+	       echo "       This is the #970 entry point encoders use to book a loss they"; \
+	       echo "       caused -- test_970_encoder_consume_accounting.c models it directly."; \
+	       exit 1; }
+	@grep -qF 'if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {' $(JSON_ENC_SRC) \
+	  || { echo "ERROR: $(JSON_ENC_SRC)'s DIO loop no longer gates the commit on"; \
+	       echo "       DIOSampleList_PopFront's return (the #970 fix, mirroring #164's"; \
+	       echo "       ADC-loop treatment). Update the guard or re-derive the DIO half of"; \
+	       echo "       test_970_encoder_consume_accounting.c."; \
+	       exit 1; }
+	@set -- "$(JSON_ENC_SRC)" 1 "$(NANOPB_ENC_SRC)" 2 "$(CSV_ENC_SRC)" 1; \
+	 while [ $$# -gt 0 ]; do \
+	   f=$$1; want=$$2; shift 2; \
+	   grep -qE '^[[:space:]]*#[[:space:]]*if[[:space:]]+0([[:space:]]|$$)' "$$f" \
+	     && { echo "ERROR: $$f contains a '#if 0' region, and this pin cannot see it."; \
+	          echo "       The count below comes from \$$(CC) -fpreprocessed, which strips"; \
+	          echo "       COMMENTS but does NOT evaluate preprocessor conditionals -- a call"; \
+	          echo "       inside '#if 0' is still counted (verified: it counts as 1). So the"; \
+	          echo "       pin would vouch for a reporter call that never compiles."; \
+	          echo "       Resolve by hand: delete the dead region, or re-derive this pin."; \
+	          exit 1; } || true; \
+	   got=`$(CC) -fpreprocessed -dD -E "$$f" 2>/dev/null | tr '\n' ' ' \
+	        | grep -oE 'Streaming_ReportEncoderSampleLoss[[:space:]]*\(' | wc -l`; \
+	   [ "$$got" -ge "$$want" ] \
+	     || { echo "ERROR: $$f has $$got call(s) to Streaming_ReportEncoderSampleLoss, expected >= $$want."; \
+	          echo "       #970 moved loss booking from the caller's zero-return guess"; \
+	          echo "       to the encoder that destroyed the sample. Each count below is"; \
+	          echo "       the number of distinct paths in that file that DESTROY a"; \
+	          echo "       sample: JSON_Encoder.c 1 (the oversize-sample drop arm),"; \
+	          echo "       NanoPB_Encoder.c 2 (the AIN-message encode failure and the"; \
+	          echo "       standalone-DIO fallback). A per-file EXISTENCE check could not"; \
+	          echo "       see one of two sites vanish -- the surviving call kept it"; \
+	          echo "       green -- so either PB loss path could stop reaching the"; \
+	          echo "       counter silently. The host test models the reporter; it never"; \
+	          echo "       executes Nanopb_EncodeStreamingFast, so nothing else here"; \
+	          echo "       observes these call sites."; \
+	          echo "       ADDING a path is fine and raises the count; this only reds"; \
+	          echo "       when a site DISAPPEARS, which is the regression it is for."; \
+	          exit 1; }; \
+	 done
+	@# ⛔ #991 PART 3's NUMBERS COME FROM THE FIRMWARE, so pin them. Part 3
+	@# asserts that one DIO+PB encode failure destroys TWO samples, and that
+	@# figure is not a modelling choice -- it is read from NanoPB_Encoder.c's
+	@# AIN-failure arm, whose own comment says "exactly one AIN sample dies
+	@# here -- plus the DIO sample when this is the message carrying it
+	@# (dioS > 0)". The count arm above proves there are >= 2 report CALLS in
+	@# that file; it says nothing about what they report. If this argument
+	@# became 1u, Part 3's expectations would be silently wrong and every
+	@# assertion would still pass against the model.
+	@#
+	@# Same shape as the #1029 generator pinning the format its own test
+	@# formats: a test that hard-codes a firmware constant must pin the
+	@# constant, or it is testing its own copy of a number nobody checks.
+	@grep -qF 'Streaming_ReportEncoderSampleLoss((dioS > 0) ? 2u : 1u);' $(NANOPB_ENC_SRC) \
+	  || { echo "ERROR: $(NANOPB_ENC_SRC)'s AIN-failure arm no longer reports"; \
+	       echo "       '(dioS > 0) ? 2u : 1u' samples destroyed (#991 Part 3)."; \
+	       echo "       Part 3 of test_970_encoder_consume_accounting.c asserts that"; \
+	       echo "       ONE DIO+PB encode failure destroys TWO samples, and it takes"; \
+	       echo "       that 2 from this expression. If the arm now reports a"; \
+	       echo "       different count, re-derive Part 3's expectNew column before"; \
+	       echo "       changing this pin -- the test would otherwise keep passing"; \
+	       echo "       against its own stale copy of the number."; \
+	       exit 1; }
+	@grep -qF 'Streaming_ReportEncoderSampleLoss(1u);' $(NANOPB_ENC_SRC) \
+	  || { echo "ERROR: $(NANOPB_ENC_SRC)'s standalone-DIO arm no longer reports"; \
+	       echo "       1 sample destroyed (#991 Part 3, the :1688 arm whose own"; \
+	       echo "       comment records that it 'previously had no else at all:"; \
+	       echo "       no counter, no log')."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -o $(BIN970) test_970_encoder_consume_accounting.c
 # Two separate failures with two separate messages: the function is GONE
 # (renamed/moved -- the model has lost its subject) vs the function is there
 # and its CODE CHANGED (the model may have gone stale). Collapsing them would
@@ -759,6 +4268,68 @@ $(BENCH_BIN): test_943_bench_stall_bound.c test_framework.h $(SD_BENCH_SRC) $(RE
 # binary up to date and the guard would run the previous rule, which is the
 # same defect `$(RECIPES)` was added for one level down (#976).
 CDEF := ../../tools/lint/cdef.py
+# #756 r6 (audit MEDIUM, both legs): DRV_SDSPI_DetectPollExpireNow samples the
+# time OUTSIDE its critical section, so a caller preempted between its sample
+# and the lock can see a NEWER published detectForceAt, underflow the unsigned
+# subtraction, pass the interval gate, and double-force an exclusive SPI4
+# detection -- then rewind detectForceAt and mis-gate the next caller too.
+#
+# drv_sdspi.c is not host-compilable (Harmony/OSAL/SYS_TIME), so the test
+# re-implements the gate's two shapes, same technique as $(BENCH_BIN) and
+# $(BIN970). These greps are what stop the model from drifting away from the
+# real one -- without them the test measures its own copy of the logic.
+$(FORCEGATE_BIN): test_756_detect_force_rate_limit.c test_framework.h $(SDSPI_DRV_SRC) $(RECIPES)
+	@# the STALE-SAMPLE ARM must be present, by exact form. This is the fix;
+	@# if it goes, the test still passes (it models both shapes itself) while
+	@# the firmware is broken again -- which is the whole failure mode a
+	@# re-implementation test has.
+	@grep -qF 'if (dObj->detectForceEver && (nowCount < dObj->detectForceAt))' $(SDSPI_DRV_SRC) \
+	  || { echo "ERROR: $(SDSPI_DRV_SRC) no longer refuses a STALE time sample in"; \
+	       echo "       DRV_SDSPI_DetectPollExpireNow (#756 r6)."; \
+	       echo "       nowCount is sampled OUTSIDE the critical section, so without"; \
+	       echo "       this arm a caller preempted before the lock computes"; \
+	       echo "       nowCount - detectForceAt as an unsigned UNDERFLOW, passes the"; \
+	       echo "       pollingIntervalMs gate, forces a second back-to-back exclusive"; \
+	       echo "       SPI4 detection, and moves detectForceAt BACKWARDS."; \
+	       echo "       test_756_detect_force_rate_limit.c models both shapes, so it"; \
+	       echo "       keeps passing without this -- which is why the pin exists."; \
+	       exit 1; }
+	@# and the sample must still be taken outside the section: if someone
+	@# "fixes" this by moving it inside, the arm above becomes dead and the
+	@# test's premise is gone. Both facts, or neither is meaningful.
+	@n=`grep -c 'const uint64_t nowCount = SYS_TIME_Counter64Get();' $(SDSPI_DRV_SRC)`; \
+	 c=`grep -c 'critState = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);' $(SDSPI_DRV_SRC)`; \
+	 test "$$n" -eq 1 && test "$$c" -ge 1 \
+	  || { echo "ERROR: $(SDSPI_DRV_SRC)'s detect-force gate no longer has the"; \
+	       echo "       shape test_756 models: nowCount samples=$$n (expected 1),"; \
+	       echo "       OSAL_CRIT_Enter sites=$$c (expected >= 1)."; \
+	       echo "       If the sample moved INSIDE the section the stale-sample arm"; \
+	       echo "       is dead code and this test is measuring nothing -- re-derive"; \
+	       echo "       both before changing this pin."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -o $(FORCEGATE_BIN) test_756_detect_force_rate_limit.c
+
+$(SDCRC_BIN): test_1217_sd_crc.c test_framework.h $(SDSPI_CRC_HDR) $(RECIPES)
+	$(CC) $(CFLAGS) -I$(SDSPI_SRC_DIR) -o $(SDCRC_BIN) test_1217_sd_crc.c
+
+# #1217 audit (PR #1228 round 2): no SD mount may start while an SD:PROTect
+# change is pending. The exclusion lives in three SCPI handlers that are not
+# host-compilable, so check_1217_mount_gate.py reads the REAL source and fails
+# the build if any handler loses its half. Read its docstring before editing.
+$(SDWRITE_BIN): test_1217_abandoned_write.c test_1217_driver_uut.c test_framework.h \
+                $(SDSPI_DRV_SRC) $(SDSPI_IFACE_SRC) $(SDSPI_CRC_HDR) $(SDSPI_LOCAL_HDR) $(SDSPI_PUBLIC_HDR) \
+                $(SDWRITE_STUBS) check_1217_mount_gate.py check_1235_rx_buffer_writes.py $(SD_BENCH_SRC) $(RECIPES)
+	@python3 check_1217_mount_gate.py --source $(SD_BENCH_SRC) >/dev/null \
+	  || { python3 check_1217_mount_gate.py --source $(SD_BENCH_SRC); exit 1; }
+	@# #1235 r5: every write into the resync's receive buffer goes through the
+	@# guarded helper (scan what an aborted/late transfer left, THEN clear).
+	@python3 check_1235_rx_buffer_writes.py --self-test >/dev/null \
+	  || { python3 check_1235_rx_buffer_writes.py --self-test; exit 1; }
+	@python3 check_1235_rx_buffer_writes.py >/dev/null \
+	  || { python3 check_1235_rx_buffer_writes.py; exit 1; }
+	$(CC) -std=c11 -w -O0 -g $(SDWRITE_INCLUDES) -I$(SDSPI_SRC_DIR) -c test_1217_driver_uut.c -o $(SDWRITE_UUT_OBJ)
+	$(CC) $(CFLAGS) $(SDWRITE_INCLUDES) -o $(SDWRITE_BIN) test_1217_abandoned_write.c $(SDWRITE_UUT_OBJ)
+
 $(ARM_BIN): test_971_sd_arm_refusal_order.c test_framework.h $(SD_BENCH_SRC) hash_function.py $(CDEF) $(RECIPES)
 	@python3 hash_function.py --find $(SD_BENCH_SRC) $(SD_ARM_HELPER) >/dev/null 2>&1 \
 	  || { python3 hash_function.py --find $(SD_BENCH_SRC) $(SD_ARM_HELPER); \
@@ -785,7 +4356,7 @@ $(ARM_BIN): test_971_sd_arm_refusal_order.c test_framework.h $(SD_BENCH_SRC) has
 	       exit 1; }
 	$(CC) $(CFLAGS) -o $(ARM_BIN) test_971_sd_arm_refusal_order.c
 
-$(SYSINFO_BIN): test_947_sysinfo_write_abort.c test_framework.h $(SCPI_INTERFACE_SRC) $(FREERTOS_CONFIG_SRC)
+$(SYSINFO_BIN): test_947_sysinfo_write_abort.c test_framework.h $(SCPI_INTERFACE_SRC) $(FREERTOS_CONFIG_SRC) $(RECIPES)
 	@grep -qE '^#define[[:space:]]+SCPI_WRITE_MAX_RETRIES[[:space:]]+200[[:space:]]*$$' $(SCPI_INTERFACE_SRC) \
 	  || { echo "ERROR: SCPI_WRITE_MAX_RETRIES is no longer '200' in $(SCPI_INTERFACE_SRC)."; \
 	       echo "       Update FW_WRITE_MAX_RETRIES in test_947_sysinfo_write_abort.c and re-derive its numbers."; \
@@ -1379,6 +4950,41 @@ $(CALFINITE_BIN): test_1154_adc_cal_coefficient_finite.c test_framework.h $(SCPI
 	        exit 1; }
 	$(CC) $(CFLAGS) -o $(CALFINITE_BIN) test_1154_adc_cal_coefficient_finite.c
 
+$(SCPIDAC_RAILGATE_BIN): test_1100_scpidac_rail_enable_gate.c test_framework.h $(SCPIDAC_SRC) $(RECIPES)
+	@grep -qE '^[[:space:]]*if \(pPowerState->powerState != POWERED_UP\) \{' $(SCPIDAC_SRC) \
+	  || { echo "ERROR: DAC_EnsureHardwareInitialized's top-of-function powerState gate is gone"; \
+	       echo "       from $(SCPIDAC_SRC). test_1100_scpidac_rail_enable_gate.c's model assumes"; \
+	       echo "       the #1100 rail-enable gate sits immediately after this exact check -- re-derive."; \
+	       exit 1; }
+	@test "$$(grep -c 'BOARDRUNTIME_POWER_WRITE_VARIABLES' $(SCPIDAC_SRC))" = "2" \
+	  || { echo "ERROR: BOARDRUNTIME_POWER_WRITE_VARIABLES lookup count in $(SCPIDAC_SRC) changed"; \
+	       echo "       from 2 (added by #1100). The fix needs BOTH the top-of-function rail-enable"; \
+	       echo "       gate AND a second, FRESH read immediately before publishing"; \
+	       echo "       dacHardwareInitialized=true -- exactly the same two-checkpoint shape #980"; \
+	       echo "       pass 3 established for powerState (see the sibling guard on \$$(DAC980_BIN))."; \
+	       echo "       If this count is no longer 2, one checkpoint may have been removed -- re-derive."; \
+	       exit 1; }
+	@test "$$(grep -c 'pPowerWriteVars->EN_5_10V_Val' $(SCPIDAC_SRC))" = "2" \
+	  || { echo "ERROR: pPowerWriteVars->EN_5_10V_Val reference count in $(SCPIDAC_SRC) changed"; \
+	       echo "       from 2 (the top-of-function gate + the pre-publish re-check) -- #1100's"; \
+	       echo "       rail-enable gate may have moved or lost a checkpoint. Re-derive the test."; \
+	       exit 1; }
+	@g1=`grep -nF 'pPowerWriteVars->EN_5_10V_Val' $(SCPIDAC_SRC) | head -1 | cut -d: -f1`; \
+	 g2=`grep -nF 'pPowerWriteVars->EN_5_10V_Val' $(SCPIDAC_SRC) | tail -1 | cut -d: -f1`; \
+	 i=`grep -nE 'DAC7718_Init\(dacInstanceId, 1\)' $(SCPIDAC_SRC) | head -1 | cut -d: -f1`; \
+	 p=`grep -nF 'dacHardwareInitialized = true;' $(SCPIDAC_SRC) | cut -d: -f1`; \
+	 test -n "$$g1" && test -n "$$g2" && test -n "$$i" && test -n "$$p" \
+	   && test "$$g1" -lt "$$i" && test "$$i" -lt "$$g2" && test "$$g2" -lt "$$p" \
+	   || { echo "ERROR: #1100's two rail-enable checkpoints are no longer ordered"; \
+	        echo "       gate1 < DAC7718_Init < gate2 < publish in $(SCPIDAC_SRC)"; \
+	        echo "       (found gate1='$$g1' init='$$i' gate2='$$g2' publish='$$p')."; \
+	        echo "       The count guard above proves BOTH reads exist; this proves the SECOND is a"; \
+	        echo "       FRESH re-read taken AFTER DAC7718_Init() returns and BEFORE the publish."; \
+	        echo "       Hoisting both above Init would restore the mid-init rail-drop bug while"; \
+	        echo "       leaving every occurrence count at 2 -- which is what this guard catches."; \
+	        exit 1; }
+	$(CC) $(CFLAGS) -o $(SCPIDAC_RAILGATE_BIN) test_1100_scpidac_rail_enable_gate.c
+
 # #988 added a FOURTH arm (the torn-down latch) between the live suspend reason
 # and the card advisory, so this guard now pins four markers, not three. The
 # order it pins IS the design decision the test asserts: dirFull -> suspend ->
@@ -1466,6 +5072,21 @@ $(SUSPEND_BIN): test_953_bench_suspend_diagnosis.c test_framework.h $(SD_BENCH_S
 	        exit 1; }
 	$(CC) $(CFLAGS) -o $(SUSPEND_BIN) test_953_bench_suspend_diagnosis.c
 
+# Every suite, and every one of the TWENTY-EIGHT binaries: main's twenty-seven
+# plus this PR's own #970/#991 $(BIN970). The count is DERIVED, not carried: it is
+# `run`'s prerequisite count at this head, and the previous value (TWENTY-FOUR,
+# true at the 2026-10-01 refresh) was already false by this one, because main
+# added $(ARM_BIN), $(NAME_BIN), $(FAILNEXT_BIN) and $(FAILNEXT_REAL_BIN) and a
+# hand-written total does not move with them. Re-derive it rather than trusting
+# it -- the comment at the bottom of this file records both sides' counts being
+# stale for the same reason once already. Resolved the way this block always is --
+# every side's target rule kept INTACT, only `run` and `clean` unioned, because a
+# duplicated rule here would silently shadow one of them. This branch's comment
+# said "now seven binaries", true when written and false now; corrected rather
+# than carried, since a stale count is simply false to the next reader. All five
+# of this branch's own variables -- BIN970, STREAMING_SRC, STREAMING_HDR,
+# JSON_ENC_SRC, NANOPB_ENC_SRC -- were checked to be branch-OWN additions and not
+# names main has since renamed or retired, which is the trap fw#976 hit.
 $(FAILNEXT_BIN): test_981_sd_failnext_hook.c test_framework.h $(SD_MANAGER_SRC) $(SD_BENCH_SRC) $(RECIPES)
 	@grep -qF 'static volatile bool gFailNextWrite = false;' $(SD_MANAGER_SRC) \
 	  || { echo "ERROR: gFailNextWrite is no longer declared in $(SD_MANAGER_SRC)."; \
@@ -1566,6 +5187,41 @@ $(FAILNEXT_BIN): test_981_sd_failnext_hook.c test_framework.h $(SD_MANAGER_SRC) 
 	       exit 1; }
 	$(CC) $(CFLAGS) -o $(FAILNEXT_BIN) test_981_sd_failnext_hook.c
 
+# #1124 r40: regenerated whenever the source or the splicer changes, so the
+# binary always runs the functions as they are in the tree. The splicer FAILS
+# (and so does the build) when a listed function is renamed, duplicated or
+# loses its column-0 closing brace.
+$(REALSCAN1124_GEN): splice_c_funcs.py $(SD_MANAGER_SRC) $(RECIPES)
+	python3 splice_c_funcs.py $(SD_MANAGER_SRC) $@ $(REALSCAN1124_FUNCS)
+
+$(REALSCAN1124_BIN): test_1124_r40_real_scan.c test_framework.h $(REALSCAN1124_GEN) \
+                     $(FW_UTIL)/SdManifest.h $(FW_UTIL)/CRC32.h
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $@ test_1124_r40_real_scan.c
+
+# #1368: the inspector and its one stale-manifest caller, copied verbatim with
+# the REAL SD_MANIFEST_LINE_MAX / SD_MANIFEST_PEEK_CHUNK definitions, so the
+# harness reads the buffer size the firmware reads. Each definition must be
+# found exactly once or the build stops (a renamed macro must not leave the
+# test compiling against nothing).
+$(INSP1368_GEN): splice_c_funcs.py $(SD_MANAGER_SRC) $(RECIPES)
+	@test `grep -c '^#define SD_MANIFEST_LINE_MAX ' $(SD_MANAGER_SRC)` = 1 \
+	  && test `grep -c '^#define SD_MANIFEST_PEEK_CHUNK ' $(SD_MANAGER_SRC)` = 1 \
+	  || { echo "ERROR: #1368: SD_MANIFEST_LINE_MAX / SD_MANIFEST_PEEK_CHUNK not each"; \
+	       echo "       defined exactly once in $(SD_MANAGER_SRC)"; exit 1; }
+	@# CR stripped first: .gitattributes checks *.c out CRLF, and with a
+	@# trailing \r every line "ends in a non-backslash", so the range below
+	@# stopped after the macro's FIRST line and swallowed the next #define
+	@# into the continuation (CI, first push of #1368).
+	@{ tr -d '\r' < $(SD_MANAGER_SRC) | sed -n '/^#define SD_MANIFEST_LINE_MAX /,/[^\\]$$/p'; \
+	   tr -d '\r' < $(SD_MANAGER_SRC) | grep '^#define SD_MANIFEST_PEEK_CHUNK '; } > $@.defs
+	python3 splice_c_funcs.py $(SD_MANAGER_SRC) $@.funcs \
+	  sd_InspectManifestPathOverwritable sd_RemoveStaleManifestAt
+	@cat $@.defs $@.funcs > $@ && rm -f $@.defs $@.funcs
+
+$(INSP1368_BIN): test_1368_inspector_real.c test_framework.h $(INSP1368_GEN) \
+                 $(FW_UTIL)/SdManifest.h
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $@ test_1368_inspector_real.c
+
 # #981 (post-audit): the BEHAVIOURAL half -- see FAILNEXT_REAL_BIN's comment
 # above. Extracts the whole real SDCardWrite() verbatim, splices it between
 # the checked-in head/tail scaffolding, compiles the result, and RUNS it; a
@@ -1573,7 +5229,8 @@ $(FAILNEXT_BIN): test_981_sd_failnext_hook.c test_framework.h $(SD_MANAGER_SRC) 
 # `$(SD_MANAGER_SRC)` is a prerequisite so an edit to the real snippet
 # re-triggers this; the head/tail files are prerequisites so an edit to the
 # assertions does too.
-$(FAILNEXT_REAL_BIN): test_981_sd_failnext_real_consume.head.c test_981_sd_failnext_real_consume.tail.c $(SD_MANAGER_SRC) $(RECIPES)
+$(FAILNEXT_REAL_BIN): test_981_sd_failnext_real_consume.head.c test_981_sd_failnext_real_consume.tail.c \
+                     $(FW_UTIL)/CRC32.h $(FW_UTIL)/CRC32.c $(SD_MANAGER_SRC) $(RECIPES)
 	@sed -n '/static int SDCardWrite() {/,/^}/p' $(SD_MANAGER_SRC) > /tmp/.fw981_real_body.$$$$; \
 	 lines=`wc -l < /tmp/.fw981_real_body.$$$$ | tr -d ' '`; \
 	 last=`tail -1 /tmp/.fw981_real_body.$$$$ | tr -d '[:space:]'`; \
@@ -1594,7 +5251,7 @@ $(FAILNEXT_REAL_BIN): test_981_sd_failnext_real_consume.head.c test_981_sd_failn
 	       exit 1; }; \
 	 cat test_981_sd_failnext_real_consume.head.c /tmp/.fw981_real_body.$$$$ test_981_sd_failnext_real_consume.tail.c > /tmp/.fw981_real_gen.$$$$.c; \
 	 rm -f /tmp/.fw981_real_body.$$$$; \
-	 $(CC) $(CFLAGS) -o $(FAILNEXT_REAL_BIN) /tmp/.fw981_real_gen.$$$$.c; \
+	 $(CC) $(CFLAGS) -I$(FW_UTIL) -o $(FAILNEXT_REAL_BIN) /tmp/.fw981_real_gen.$$$$.c $(FW_UTIL)/CRC32.c; \
 	 status=$$?; \
 	 rm -f /tmp/.fw981_real_gen.$$$$.c; \
 	 exit $$status
@@ -1706,6 +5363,20 @@ $(STARTARM_BIN): test_1121_start_streaming_arm_cascade.c test_framework.h \
 # `grep -c` could not distinguish. index() is literal, so `()` and `;` in the
 # patterns need no regex escaping.
 #   $(1)=source file   $(2)=function name   $(3)=literal pattern
+# #908 (r9): like CNT_IN_FN but anchored on the DEFINITION, not the first
+# declaration. CNT_IN_FN matches "^(static )?scpi_result_t <fn>[(]" and then
+# exits at the next such line -- so for a function with a FORWARD DECLARATION
+# it starts at the prototype and exits immediately, counting 0. Both
+# ADCChanCalm/CalbSetClaimed are forward-declared, so the generic helper
+# reports 0 for a body that plainly contains the pattern.
+# ⚠ A guard that expects ABSENCE would PASS vacuously on that 0, so this is
+# worth knowing beyond this row.
+CNT_IN_FN_DEF = awk -v fn="$(2)" -v pat='$(3)' \
+	'$$0 ~ "^(static )?scpi_result_t " fn "[(]" && /{[[:space:]]*$$/ { f=1; next } \
+	 f && /^(static )?scpi_result_t .*{[[:space:]]*$$/                { exit } \
+	 f && index($$0, pat)                                             { n++ } \
+	 END { print n+0 }' $(1)
+
 CNT_IN_FN = awk -v fn="$(2)" -v pat='$(3)' \
 	'$$0 ~ "^(static )?scpi_result_t " fn "[(]" { f=1; next } \
 	 f && /^(static )?scpi_result_t /           { exit } \
@@ -1733,7 +5404,7 @@ SCPI_BOUNDED_WRITE_H := ../../firmware/src/services/SCPI/ScpiBoundedWrite.h
 
 $(REPLYBUF_BIN): test_1098_scpi_reply_buffer_pairing.c test_framework.h \
                 $(SCPI_INTERFACE_SRC) $(SCPI_INTERFACE_H) $(SD_BENCH_SRC) \
-                $(SCPI_BOUNDED_WRITE_H) $(RECIPES)
+                $(SCPI_BOUNDED_WRITE_H) $(FREERTOS_CONFIG_SRC) $(RECIPES)
 	@grep -qE '^[[:space:]]*#define[[:space:]]+SCPI_RESPONSE_BUF_SIZE[[:space:]]+2048U' \
 	     $(SCPI_INTERFACE_H) \
 	   || { echo "ERROR: SCPI_RESPONSE_BUF_SIZE is no longer 2048U in"; \
@@ -1906,6 +5577,11 @@ $(REPLYBUF_BIN): test_1098_scpi_reply_buffer_pairing.c test_framework.h \
 	        exit 1; }
 	$(CC) $(CFLAGS) -o $(REPLYBUF_BIN) test_1098_scpi_reply_buffer_pairing.c
 
+# #1353: the vendored parser.c calls SCPI_DispatchEnter/Exit around every
+# callback. A harness that links the real parser.c without SCPIInterface.c
+# links this pass-through (pre-#1353 dispatch, not a test of the gate).
+SCPI_DISPATCH_STUB := stubs/scpi_dispatch_passthrough.c
+
 SCPI999_WIRING_GUARD := check_999_createscpicontext_wiring.sh
 SCPI999_ARG_EXTRACTOR := extract_call_args.pl
 SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
@@ -1924,7 +5600,7 @@ SCPI1003_BIN := run_1003_tests
 
 $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
-                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES)
+                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB)
 	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
 	  || { echo "ERROR: scpi_t no longer has a pending_delimiter field in"; \
 	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's fix been"; \
@@ -2005,12 +5681,14 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	        echo "       would no longer apply to the TCP transport."; \
 	        exit 1; }
 	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
-	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) -lm
+	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \
+	    $(SCPI_DISPATCH_STUB) -lm
 
 $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(SCPI999_WIRING_GUARD) \
-                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES)
+                $(SCPI999_ARG_EXTRACTOR) $(SCPI999_ARG_EXTRACTOR_TEST) $(RECIPES) \
+                $(SCPI_DISPATCH_STUB)
 	@# extract_call_args.pl decides whether the caller checks below and
 	@# check_999_createscpicontext_wiring.sh's check (c) can fail at all: they
 	@# ask it for a call's own arguments and then require EQUALITY of one whole
@@ -2037,11 +5715,11 @@ $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
 	       echo "       storage parameter -- #999's per-transport isolation may have"; \
 	       echo "       been reverted."; \
 	       exit 1; }
-	@grep -qE '^\s*char scpi_input_buffer\[' $(SCPI_INTERFACE_C) \
+	@grep -qE '^\s*(static\s+)?char scpi_input_buffer\[' $(SCPI_INTERFACE_C) \
 	  && { echo "ERROR: $(SCPI_INTERFACE_C) still declares the OLD file-scope"; \
 	       echo "       scpi_input_buffer[] singleton -- #999's fix removes this."; \
 	       exit 1; } || true
-	@grep -qE '^\s*scpi_error_t scpi_error_queue_data\[' $(SCPI_INTERFACE_C) \
+	@grep -qE '^\s*(static\s+)?scpi_error_t scpi_error_queue_data\[' $(SCPI_INTERFACE_C) \
 	  && { echo "ERROR: $(SCPI_INTERFACE_C) still declares the OLD file-scope"; \
 	       echo "       scpi_error_queue_data[] singleton -- #999's fix removes this."; \
 	       exit 1; } || true
@@ -2159,7 +5837,8 @@ $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
 	       exit 1; }
 	@bash check_999_createscpicontext_wiring.sh $(SCPI_INTERFACE_C)
 	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
-	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) -lm
+	    -o $(SCPI999_BIN) test_999_scpi_context_storage_isolation.c $(LIBSCPI_SRCS) \
+	    $(SCPI_DISPATCH_STUB) -lm
 
 # Every suite, and every one of the seven binaries. Third merge around this
 # same block (fw#961 JSONESC_BIN, fw#983 SUSPEND_BIN, fw#913 SPI913_BIN --
@@ -2432,17 +6111,26 @@ $(NAME_BIN): test_958_sd_benchmark_filename_collision.c test_framework.h $(SD_BE
 	 fi
 	$(CC) $(CFLAGS) -o $(NAME_BIN) test_958_sd_benchmark_filename_collision.c
 
-$(SDLOG_BIN): test_1000_sd_log_arm_budget.c test_framework.h $(SCPI_IFACE_SRC) $(SD_BENCH_SRC) $(FW_LOG_H) $(FW_LOG_C) $(RECIPES)
-	@grep -qF 'return "SD quarantined after a bus jam - reseat the card, "' $(SD_BENCH_SRC) \
-	  && grep -qF '"then SYST:STOR:SD:ENAble 1";' $(SD_BENCH_SRC) \
-	  && grep -qF 'return "a WiFi firmware update owns SPI4 - retry when it completes";' $(SD_BENCH_SRC) \
-	  && grep -qF 'return "WiFi streaming owns SPI4 - SYST:STR:STOP first";' $(SD_BENCH_SRC) \
-	  || { echo "ERROR: an SD_SuspendReasonText() return statement in $(SD_BENCH_SRC)"; \
-	       echo "       no longer matches the copy in test_1000_sd_log_arm_budget.c."; \
-	       echo "       That test measures those strings against the #942 refusal's"; \
-	       echo "       LOG_E prefix, so a drifted copy measures a string the device"; \
-	       echo "       does not emit. Update the REASON_ macros there, re-derive the"; \
-	       echo "       budget, and check the new length still fits."; \
+$(SDLOG_BIN): test_1000_sd_log_arm_budget.c test_framework.h $(SCPI_IFACE_SRC) $(SD_BENCH_SRC) ../../firmware/src/services/SCPI/SDSuspendReasons.h $(FW_LOG_H) $(FW_LOG_C) $(RECIPES)
+	@grep -qF 'SD_SUSPEND_REASON_MAX 76' ../../firmware/src/services/SCPI/SDSuspendReasons.h \
+	  || { echo "ERROR: SD_SUSPEND_REASON_MAX is no longer 76 in SDSuspendReasons.h."; \
+	       echo "       The log_budget max= annotations at SD_SuspendReasonText()'s"; \
+	       echo "       callers assume 76 (#1001); change both together."; \
+	       exit 1; }
+	@n=`grep -c 'log_budget: max=76' $(SCPI_IFACE_SRC) || true`; \
+	 test "$$n" -ge 3 \
+	  || { echo "ERROR: expected >=3 'log_budget: max=76' annotations in $(SCPI_IFACE_SRC)"; \
+	       echo "       (the SD_SuspendReasonText() callers), found $$n -- #1001."; \
+	       exit 1; }
+	@body=`sed -n '/^const char \*SD_SuspendReasonText(void)[[:space:]]*$$/,/^}/p' $(SD_BENCH_SRC) | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: SD_SuspendReasonText(void) not found in $(SD_BENCH_SRC)"; exit 1; }; \
+	 nr=`printf '%s\n' "$$body" | grep -c 'return SD_SUSPEND_REASON_'`; \
+	 nq=`printf '%s\n' "$$body" | grep -c '"'`; \
+	 test "$$nr" -eq 4 && test "$$nq" -eq 0 \
+	  || { echo "ERROR: SD_SuspendReasonText() must return exactly four SD_SUSPEND_REASON_*"; \
+	       echo "       macros and hold no string literal of its own (returns=$$nr, quote lines=$$nq)."; \
+	       echo "       An inline literal escapes the sizeof guard in SDSuspendReasons.h (#1001)."; \
 	       exit 1; }
 	@set -e; \
 	 msgsz=$$(sed -n 's/^#define[[:space:]]\{1,\}LOG_MESSAGE_SIZE[[:space:]]\{1,\}\([0-9]\{1,\}\)[[:space:]]*$$/\1/p' $(FW_LOG_H)); \
@@ -2504,6 +6192,24 @@ $(SDLOG_BIN): test_1000_sd_log_arm_budget.c test_framework.h $(SCPI_IFACE_SRC) $
 	 printf '#endif\n' >> $(GEN_1000)
 	$(CC) $(CFLAGS) -o $(SDLOG_BIN) test_1000_sd_log_arm_budget.c
 
+# Plus fw#1055's $(SUMBUDGET_BIN) (the session-end loss summary's 125-byte
+# budget), unioned in on the same principle as every collision above: each
+# side's target rule left INTACT, only `run` and `clean` merged.
+$(LOG1039_GEN): gen_1039_log_budget.py $(LOG_BUDGET_GATE) $(FW_APP_SRC) \
+                $(FW_ADC_SCPI) $(FW_WIFI_SRC) $(FW_LOG_H) $(FW_LOG_C) \
+                $(RECIPES)
+	# The generator's own invariants run FIRST, so a defect in the
+	# extractor fails the build rather than producing a fixture that
+	# measures a different string than the firmware ships (codex audit on
+	# #1110: UTF-8 shrank the literal; a prefix match mis-read the ceiling;
+	# backslash-newline was spliced after escapes instead of before).
+	$(PYTHON) gen_1039_log_budget.py --self-test
+	$(PYTHON) gen_1039_log_budget.py --out $(LOG1039_GEN)
+
+$(LOG1039_BIN): test_1039_log_message_budget.c test_framework.h \
+                $(LOG1039_GEN) $(RECIPES)
+	$(CC) $(CFLAGS) -o $(LOG1039_BIN) test_1039_log_message_budget.c
+
 # #1039: see the LOGCEIL_BIN comment block above for what this proves and
 # why it is deliberately independent of the parked #1110 tooling.
 $(LOGCEIL_BIN): test_1039_log_message_ceiling.c test_framework.h \
@@ -2538,6 +6244,18 @@ $(LOGCEIL_BIN): test_1039_log_message_ceiling.c test_framework.h \
 # count) are compared to the expected block as a single whole-block string
 # equality -- not a per-line or substring containment match, so an insert,
 # delete, duplicate, or edit of any one line inside the block fails it.
+#
+# #888 split MSG2's literal in two without changing a single emitted byte:
+# SCPIADC.c's nine channel-resolve sites now share one AdcChannelResolve
+# helper, so the format lives on the helper's LOG_E ("%s: channel %d not
+# addressable%s") and CONFigure:ADC:CHANnel's own text is passed in as the
+# cmd and hint arguments. MSG2_FORMAT is still exactly what the device
+# emits -- that is what this suite measures -- but it is now assembled from
+# two places, so it takes TWO block checks. Both are needed and neither is
+# sufficient: want2a alone would not notice the hint being dropped from the
+# call, and want2b alone would not notice the helper's format changing
+# around it. The hint exists precisely because converging nine sites onto
+# one message must not silently delete the remedy #1039 sized for this one.
 	@check_log_block() { \
 	  f="$$1"; open_re="$$2"; n="$$3"; want="$$4"; label="$$5"; fmtname="$$6"; testfile="$$7"; \
 	  count=$$(grep -cE "$$open_re" "$$f"); \
@@ -2568,13 +6286,23 @@ $(LOGCEIL_BIN): test_1039_log_message_ceiling.c test_framework.h \
 	  '^[[:space:]]*LOG_E\("Clock mismatch \(#716\): PBCLK3 %u Hz, built for %u Hz - "[[:space:]]*$$' \
 	  2 "$$want1" "the #716 clock-mismatch LOG_E" MSG1_FORMAT test_1039_log_message_ceiling.c \
 	  || exit 1; \
-	want2=$$(printf '%s\n%s\n%s' \
-	  'LOG_E("CONFigure:ADC:CHANnel: channel %d not addressable; "' \
-	  '"two-arg form is <channel>,<state>, one-arg form is a "' \
-	  '"<mask>.",'); \
+	want2a=$$(printf '%s\n%s' \
+	  'LOG_E("%s: channel %d not addressable%s", cmd, channel,' \
+	  '(hint != NULL) ? hint : "");'); \
 	check_log_block $(LOGCEIL_SRC2) \
-	  '^[[:space:]]*LOG_E\("CONFigure:ADC:CHANnel: channel %d not addressable; "[[:space:]]*$$' \
-	  3 "$$want2" "the not-addressable-channel LOG_E" MSG2_FORMAT test_1039_log_message_ceiling.c \
+	  '^[[:space:]]*LOG_E\("%s: channel %d not addressable%s", cmd, channel,[[:space:]]*$$' \
+	  2 "$$want2a" "AdcChannelResolve's shared not-addressable LOG_E" \
+	  "MSG2_FORMAT's format half" test_1039_log_message_ceiling.c \
+	  || exit 1; \
+	want2b=$$(printf '%s\n%s\n%s\n%s' \
+	  'if (!AdcChannelResolve(context, param1, "CONFigure:ADC:CHANnel",' \
+	  '"; two-arg form is <channel>,<state>, "' \
+	  '"one-arg form is a <mask>.",' \
+	  '&channelIndex)) {'); \
+	check_log_block $(LOGCEIL_SRC2) \
+	  '^[[:space:]]*if \(!AdcChannelResolve\(context, param1, "CONFigure:ADC:CHANnel",[[:space:]]*$$' \
+	  4 "$$want2b" "the CONFigure:ADC:CHANnel cmd+hint arguments" \
+	  "MSG2_FORMAT's substituted half" test_1039_log_message_ceiling.c \
 	  || exit 1
 	@grep -qF 'LOG_E("WiFi down and an SD card IS present on the shared bus - likely bus-incompatible; remove it (wiki: SD-Card-Compatibility)");' $(LOGCEIL_SRC3) \
 	  || { echo "ERROR: the SD-present LOG_E hint in $(LOGCEIL_SRC3) no longer matches"; \
@@ -2667,6 +6395,96 @@ $(LOGONCE_BIN): test_1125_log_once_claim.c test_framework.h $(FW_LOG_C) $(RECIPE
 	 printf '%s\n' "$$body" >> $(GEN_1125); \
 	 printf '#endif\n' >> $(GEN_1125)
 	$(CC) $(CFLAGS) -o $(LOGONCE_BIN) test_1125_log_once_claim.c
+
+# #1202: CONF:CAP:JSON? published current_max_rate_hz only when an ANALOG
+# channel was enabled, while START also accepts DIO alone and applies the cap
+# computation's zero-analog branch to it. Capabilities_HasStreamingInput() is
+# now the one predicate for "START has an input"; both functions are
+# extracted verbatim from Capabilities.c (not host-includable: BoardConfig.h,
+# streaming.h) and run against mocks in test_1202_cap_json_streaming_input.c.
+#
+# Two pins on SCPIInterface.c, which no host test can compile:
+#  - SCPI_CapabilitiesJsonGet's per-interface recompute is the SECOND gate on
+#    the same decision. Before #1202 it re-tested `terms.totalChannels > 0`,
+#    which would zero the DIO-only rate the summary had just published. It
+#    must call the shared predicate, and must not carry its own count test.
+#  - EmitAoutChannelJson must advertise user_override_supported:false. Every
+#    CONF:DAC calibration command is SCPI_NotImplemented (-200) since
+#    #993/#1002, and no AO-bearing board (NQ3) is on the bench to check it
+#    end to end, so the wire text is pinned here instead.
+CAP1202_BIN  := run_1202_tests
+GEN_1202     := gen_1202_cap_streaming.h
+FW_CAP_C     := ../../firmware/src/services/Capabilities.c
+FW_CAP_DIR   := ../../firmware/src/services
+FW_SCPI_IF_C := ../../firmware/src/services/SCPI/SCPIInterface.c
+
+$(CAP1202_BIN): test_1202_cap_json_streaming_input.c test_framework.h $(FW_CAP_C) $(FW_CAP_DIR)/Capabilities.h $(FW_SCPI_IF_C) $(RECIPES)
+	@pred=`sed -n '/^bool Capabilities_HasStreamingInput(uint16_t analogCount) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
+	 summ=`sed -n '/^void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary\* out) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
+	 test -n "$$pred" && test -n "$$summ" \
+	   || { echo "ERROR: Capabilities_HasStreamingInput(uint16_t analogCount) or"; \
+	        echo "       Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out)"; \
+	        echo "       was not found at column 0 in $(FW_CAP_C) -- a test that"; \
+	        echo "       extracted nothing must fail rather than pass vacuously."; \
+	        exit 1; }; \
+	 json=`sed -n '/^static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t \* context) {/,/^}/p' $(FW_SCPI_IF_C) | tr -d '\r'`; \
+	 test -n "$$json" || { echo "ERROR: SCPI_CapabilitiesJsonGet not found in $(FW_SCPI_IF_C)"; exit 1; }; \
+	 n_pred=`printf '%s\n' "$$json" | grep -cF 'Capabilities_HasStreamingInput(terms.totalChannels)'`; \
+	 n_own=`printf '%s\n' "$$json" | grep -cE 'totalChannels[[:space:]]*(>|!=)[[:space:]]*0'`; \
+	 if [ "$$n_pred" != "1" ] || [ "$$n_own" != "0" ]; then \
+	   echo "ERROR: SCPI_CapabilitiesJsonGet's recompute gate must be exactly one"; \
+	   echo "       Capabilities_HasStreamingInput(terms.totalChannels) call and no"; \
+	   echo "       count test of its own (found predicate=$$n_pred own=$$n_own) --"; \
+	   echo "       an analog-only test there zeroes the DIO-only rate (#1202)."; \
+	   exit 1; \
+	 fi; \
+	 aout=`sed -n '/^static void EmitAoutChannelJson(scpi_t\* context,/,/^}/p' $(FW_SCPI_IF_C) | tr -d '\r'`; \
+	 test -n "$$aout" || { echo "ERROR: EmitAoutChannelJson not found in $(FW_SCPI_IF_C)"; exit 1; }; \
+	 n_false=`printf '%s\n' "$$aout" | grep -cF '"\"user_override_supported\":false},"'`; \
+	 n_any=`printf '%s\n' "$$aout" | grep -cF '\"user_override_supported\"'`; \
+	 if [ "$$n_false" != "1" ] || [ "$$n_any" != "1" ]; then \
+	   echo "ERROR: EmitAoutChannelJson must emit user_override_supported exactly"; \
+	   echo "       once, as false (found false=$$n_false total=$$n_any). Every"; \
+	   echo "       CONF:DAC calibration command answers -200 (#993/#1002)."; \
+	   exit 1; \
+	 fi; \
+	 printf '/* GENERATED at build time by tests/host/Makefile ($(CAP1202_BIN)).\n' > $(GEN_1202); \
+	 printf ' * Do not edit, do not commit -- see tests/host/.gitignore.\n' >> $(GEN_1202); \
+	 printf ' * Verbatim Capabilities_HasStreamingInput() and\n' >> $(GEN_1202); \
+	 printf ' * Capabilities_GetStreamingSummary() from $(FW_CAP_C). */\n' >> $(GEN_1202); \
+	 printf '#ifndef GEN_1202_CAP_STREAMING_H\n#define GEN_1202_CAP_STREAMING_H\n' >> $(GEN_1202); \
+	 printf '%s\n\n%s\n' "$$pred" "$$summ" >> $(GEN_1202); \
+	 printf '#endif\n' >> $(GEN_1202)
+	$(CC) $(CFLAGS) -I$(FW_CAP_DIR) -o $(CAP1202_BIN) test_1202_cap_json_streaming_input.c
+
+# #1197: LogIsrInit created the ISR-log drain task BEFORE publishing
+# gIsrLogQueue, and the task read that global -- so a scheduler that ran the
+# new task first made it call xQueueReceive(NULL, ...) and hang the board at
+# boot. The task now gets its queue through pvParameters. Same extraction
+# constraint as $(LOGONCE_BIN) above: both functions are pulled out of
+# Logger.c verbatim and compiled against mocks in
+# test_1197_isr_log_init_order.c, whose xTaskCreate mock can run the new task
+# BEFORE returning -- the ordering the defect needs, reproduced rather than
+# inferred.
+ISRLOG1197_BIN := run_1197_tests
+GEN_1197       := gen_1197_isr_log_init.h
+
+$(ISRLOG1197_BIN): test_1197_isr_log_init_order.c test_framework.h $(FW_LOG_C) $(RECIPES)
+	@task=`sed -n '/^static void LogIsrDrainTask(void\* pvParameters) {/,/^}/p' $(FW_LOG_C) | tr -d '\r'`; \
+	 init=`sed -n '/^void LogIsrInit(void) {/,/^}/p' $(FW_LOG_C) | tr -d '\r'`; \
+	 test -n "$$task" && test -n "$$init" \
+	   || { echo "ERROR: LogIsrDrainTask(void* pvParameters) or LogIsrInit(void) was not"; \
+	        echo "       found at column 0 with that exact signature in $(FW_LOG_C) --"; \
+	        echo "       the extraction would compile nothing, and a test of nothing"; \
+	        echo "       must fail rather than pass vacuously."; \
+	        exit 1; }; \
+	 printf '/* GENERATED at build time by tests/host/Makefile ($(ISRLOG1197_BIN)).\n' > $(GEN_1197); \
+	 printf ' * Do not edit, do not commit -- see tests/host/.gitignore.\n' >> $(GEN_1197); \
+	 printf ' * Verbatim LogIsrDrainTask() and LogIsrInit() from $(FW_LOG_C). */\n' >> $(GEN_1197); \
+	 printf '#ifndef GEN_1197_ISR_LOG_INIT_H\n#define GEN_1197_ISR_LOG_INIT_H\n' >> $(GEN_1197); \
+	 printf '%s\n\n%s\n' "$$task" "$$init" >> $(GEN_1197); \
+	 printf '#endif\n' >> $(GEN_1197)
+	$(CC) $(CFLAGS) -o $(ISRLOG1197_BIN) test_1197_isr_log_init_order.c
 
 # #985: build-time guard over SD_SuspendReasonText() -- see the merge-history
 # comment above `run:` below for how this target's registration in run/clean
@@ -2899,6 +6717,82 @@ $(START_BIN): test_998_start_streaming_claimed_order.c test_framework.h $(START_
 	       echo "       release, claim once before the arm), update START_CLAIMED_SHA;"; \
 	       echo "       if it does not, fix the model."; \
 	       exit 1; }
+	@# ⛔⛔ #969 / PR #1020: BOTH #861 STOP PINS UNDER **ONE** CRITICAL SECTION.
+	@# This is the companion the operator ruled for this row (item M = A, 2026-10-27:
+	@# "A for 1020 seems right") -- a SOURCE-LEVEL host check, because a black-box
+	@# SCPI test cannot reach a preemption between two adjacent instructions and
+	@# would pass on both the old and the new firmware.
+	@#
+	@# WHAT IS BEING PROTECTED. SCPI_StartStreaming pins the stop generation and the
+	@# stops-active count, and the arm later re-reads them to decide whether a stop
+	@# was in flight. Each load is individually atomic (aligned 32-bit on PIC32MZ),
+	@# so the section is NOT there to make a load atomic -- it is there to make the
+	@# PAIR describe ONE INSTANT. As two separate loads, a stop that bumped the
+	@# generation before the first load and finished between the two made BOTH
+	@# signals miss it, and the arm published IsEnabled over a running stop.
+	@#
+	@# ⭐ WHY THIS IS ONE SEQUENCE CHECK AND NOT THREE GREPS. The property is an
+	@# ORDER, so it is pinned as an order: the four markers must appear as the
+	@# CONSECUTIVE token run `ENTER GEN ACTIVE EXIT`. That single assertion refuses
+	@# all three ways the fix can be lost, which three presence greps would not:
+	@#   - REVERTED to bare loads   -> no ENTER/EXIT at all, run absent.
+	@#   - ONE READ MOVED OUT       -> `GEN ENTER ACTIVE EXIT`, not consecutive.
+	@#   - SPLIT INTO TWO SECTIONS  -> `ENTER GEN EXIT ENTER ACTIVE EXIT`. Both
+	@#     reads are still inside a critical section, so a per-read "is it guarded"
+	@#     check PASSES while the pair no longer describes one instant. This is the
+	@#     mutant a naive guard misses, and it is the whole point of the ordering.
+	@#
+	@# Comment-STRIPPED via $(CC) -fpreprocessed -E (which strips comments without
+	@# expanding includes), because the paragraphs above this fix in the source name
+	@# every one of these four tokens -- a raw grep would be satisfied by the prose
+	@# that explains the fix. MEASURED on the fixed source: 0 comment lines survive
+	@# inside the extracted body. Token-based rather than line-anchored, so it is
+	@# indifferent to CRLF. ⛔ r3 CORRECTION: an earlier revision of this guard
+	@# used awk, and awk evaluates its rules ONCE PER LINE in RULE order -- so it
+	@# collapsed within-line order and dropped duplicates. A ONE-LINE split
+	@# emitted 'ENTER GEN ACTIVE EXIT' and PASSED: the exact torn snapshot this
+	@# guard exists to block. MEASURED both ways on that line. `grep -o` emits
+	@# every match left-to-right with repeats kept, so the stream is true source
+	@# order, and the comparison is EXACT equality rather than a substring --
+	@# which also refuses a stray ENTER/EXIT pair anywhere in the body.
+	@# ⭐ THE LESSON, because it is general: a mutant set whose LAYOUT matches the
+	@# matcher's UNIT cannot test the matcher. Every original mutant here was
+	@# multi-line, so none of them probed per-line granularity. The one-line
+	@# arms added to pin969_mutate.sh exist for exactly that.
+	@$(CC) -fpreprocessed -E $(START_CLAIMED_SRC) 2>/dev/null \
+	   | awk '/static scpi_result_t SCPI_StartStreaming\(scpi_t \* context\)/{f=1} \
+	          f{print} f&&/^\}/{exit}' > /tmp/.sd969_fn.$$$$; \
+	 test -s /tmp/.sd969_fn.$$$$ \
+	  || { echo "ERROR: could not extract SCPI_StartStreaming's body from"; \
+	       echo "       $(START_CLAIMED_SRC) (#969). The awk anchor is its"; \
+	       echo "       signature; if that changed this check measures NOTHING,"; \
+	       echo "       which is the one way an ordering pin passes while blind."; \
+	       rm -f /tmp/.sd969_fn.$$$$; exit 1; }; \
+	 stream=`grep -oE 'taskENTER_CRITICAL|taskEXIT_CRITICAL|gStreamStopGen|gStreamStopsActive' \
+	           /tmp/.sd969_fn.$$$$ \
+	         | sed -e 's/^taskENTER_CRITICAL$$/ENTER/' -e 's/^taskEXIT_CRITICAL$$/EXIT/' \
+	               -e 's/^gStreamStopGen$$/GEN/'       -e 's/^gStreamStopsActive$$/ACTIVE/' \
+	         | tr '\n' ' ' | sed 's/ *$$//'`; \
+	 rm -f /tmp/.sd969_fn.$$$$; \
+	 test "$$stream" = "ENTER GEN ACTIVE EXIT" \
+	  || { echo "ERROR: #861's two stop pins are no longer taken under ONE critical"; \
+	       echo "       section in SCPI_StartStreaming (#969, PR #1020)."; \
+	       echo "         marker stream: $$stream"; \
+	       echo "         required     : ENTER GEN ACTIVE EXIT  (exactly)"; \
+	       echo "       Each load is atomic by itself; the section exists so the"; \
+	       echo "       PAIR describes one instant. Without it a stop that bumps"; \
+	       echo "       the generation before the first load and completes between"; \
+	       echo "       the two is invisible to BOTH signals, and the arm publishes"; \
+	       echo "       IsEnabled over a stop that was still running -- silently,"; \
+	       echo "       which is the shape #861 exists to eliminate."; \
+	       echo "       Two sections are NOT one: a stream reading"; \
+	       echo "       'ENTER GEN EXIT ENTER ACTIVE EXIT' has each read guarded"; \
+	       echo "       and the pair still torn."; \
+	       echo "       The match is EXACT, so an extra critical section anywhere"; \
+	       echo "       in this function also fails. If one is added on purpose,"; \
+	       echo "       re-scope this stream to the run containing GEN rather than"; \
+	       echo "       widening the expected string."; \
+	       exit 1; }
 	$(CC) $(CFLAGS) -o $(START_BIN) test_998_start_streaming_claimed_order.c
 
 $(SDLOG1029_GEN): gen_1029_log_budget.py $(SD_MGR_SRC) $(SD_MGR_HDR) $(FW_UTIL)/Logger.c $(FW_UTIL)/Logger.h $(RECIPES)
@@ -2982,7 +6876,483 @@ $(HEXWIN_BIN): test_1141_hex_record_upper_panel_error.c test_framework.h \
 	$(CC) $(CFLAGS) -I$(BTL_SYSCFG_DIR) -I$(BTL_SYSCFG_DIR)/framework/bootloader/src \
 	      -o $(HEXWIN_BIN) test_1141_hex_record_upper_panel_error.c
 
-# Every suite, and every one of the FIFTEEN binaries. Additive collisions in
+# #1198: a PROGRAM_FLASH frame APP_ProgramHexRecord rejected (and any unknown
+# command) left Bootloader_ProcessBuffer's state at PROCESS_COMMAND, so
+# Bootloader_Tasks replayed the frame on every pass -- re-programming its
+# earlier records with no erase, and never reading the host's retry -- until a
+# USB reset. The fix drops the frame (GET_COMMAND, no ACK).
+#
+# Unlike $(HEXWIN_BIN), this compiles and RUNS the REAL datastream.c: its
+# vendored Harmony headers are host-compilable except two, which
+# stubs/btl_1198/ replaces (it goes first on the include path). Same technique
+# as $(SDWRITE_BIN): the vendored code is its own TU built with warnings off
+# (test_1198_datastream_uut.c, which also holds the stubs and the mirrors of
+# Bootloader_Tasks' transitions -- bootloader.c itself is not host-compilable).
+#
+# Two guards, both build errors:
+#  1. The replay the test models exists only because bootloader.c's
+#     PROCESS_COMMAND case is a bare call that sets no state of its own. If
+#     that case ever changes, t1198_DispatchPasses is modelling a dispatcher
+#     that no longer exists -- re-derive it before touching this pin.
+#  2. A MUTANT: the same test built against a copy of datastream.c with
+#     #1198's two `handle->currentState = BOOTLOADER_GET_COMMAND;` lines
+#     deleted (exactly the pre-fix behaviour) must FAIL. So every build shows
+#     the test can still fail, not just the one run by hand when it was written.
+#     The copy must differ by exactly those two lines; if a refactor renames or
+#     moves them, the build says so rather than silently testing an unmutated
+#     copy.
+BTL1198_BIN := run_1198_tests
+BTL1198_UUT_OBJ := run_1198_datastream_uut.o
+BTL1198_MUT_DIR := run_1198_mutant
+BTL1198_MUT_BIN := run_1198_mutant_tests
+BTL1198_MUT_OBJ := run_1198_mutant_uut.o
+BTL_SRC_DIR := $(BTL_SYSCFG_DIR)/framework/bootloader/src
+BTL_DATASTREAM_SRC := $(BTL_SRC_DIR)/datastream/datastream.c
+BTL_BOOTLOADER_SRC := $(BTL_SRC_DIR)/bootloader.c
+BTL1198_INCLUDES := -Istubs/btl_1198 -I$(BTL_SYSCFG_DIR) -I$(BTL_SYSCFG_DIR)/framework -I$(BTL_SRC_DIR)
+BTL1198_STUBS := stubs/btl_1198/sys/kmem.h stubs/btl_1198/system/reset/sys_reset.h
+
+$(BTL1198_BIN): test_1198_bootloader_drop_rejected_frame.c test_1198_datastream_uut.c test_1198_uut.h \
+                test_framework.h $(BTL1198_STUBS) $(BTL_DATASTREAM_SRC) $(BTL_BOOTLOADER_SRC) \
+                $(BTL_SRC_DIR)/bootloader.h $(BTL_SRC_DIR)/datastream.h $(BTL_NVM_H) $(BTL_SYSCFG_H) $(RECIPES)
+	@n=`grep -c 'case BOOTLOADER_PROCESS_COMMAND:' $(BTL_BOOTLOADER_SRC)`; \
+	 blk=`awk '/case BOOTLOADER_PROCESS_COMMAND:/ { p = 1 } p { print } p && /break;/ { exit }' $(BTL_BOOTLOADER_SRC)`; \
+	 test "$$n" = "1" \
+	  && echo "$$blk" | grep -qF 'Bootloader_ProcessBuffer(&bootloaderData);' \
+	  && ! echo "$$blk" | grep -q 'currentState' \
+	  || { echo "ERROR: $(BTL_BOOTLOADER_SRC)'s PROCESS_COMMAND case is no longer exactly"; \
+	       echo "       one Bootloader_ProcessBuffer(&bootloaderData) call with no state change"; \
+	       echo "       (cases found: $$n). test_1198's t1198_DispatchPasses mirrors that case;"; \
+	       echo "       re-derive it against the new dispatcher before changing this pin."; \
+	       exit 1; }
+	@rm -rf $(BTL1198_MUT_DIR) && mkdir -p $(BTL1198_MUT_DIR)/datastream
+	@sed '/^[[:space:]]*handle->currentState = BOOTLOADER_GET_COMMAND;/d' $(BTL_DATASTREAM_SRC) \
+	     > $(BTL1198_MUT_DIR)/datastream/datastream.c
+	@d=`diff $(BTL_DATASTREAM_SRC) $(BTL1198_MUT_DIR)/datastream/datastream.c | grep -c '^<'`; \
+	 test "$$d" = "2" \
+	  || { echo "ERROR: the #1198 mutant should delete exactly the two"; \
+	       echo "       'handle->currentState = BOOTLOADER_GET_COMMAND;' lines from"; \
+	       echo "       $(BTL_DATASTREAM_SRC), and deleted $$d. 0 means the fix is"; \
+	       echo "       gone (the replay is back) or was restructured: re-derive the mutant"; \
+	       echo "       (it must reproduce the pre-#1198 replay) before changing this."; \
+	       exit 1; }
+	@# The mutant dir goes first, so test_1198_datastream_uut.c's
+	@# #include "datastream/datastream.c" resolves to the copy; the extra
+	@# -I.../datastream lets the copy's own "../datastream.h" reach the real one.
+	$(CC) -std=c11 -w -O0 -g -I$(BTL1198_MUT_DIR) $(BTL1198_INCLUDES) -I$(BTL_SRC_DIR)/datastream \
+	      -c test_1198_datastream_uut.c -o $(BTL1198_MUT_OBJ)
+	$(CC) $(CFLAGS) -o $(BTL1198_MUT_BIN) test_1198_bootloader_drop_rejected_frame.c $(BTL1198_MUT_OBJ)
+	@if ./$(BTL1198_MUT_BIN) >/dev/null; then \
+	   echo "ERROR: test_1198 PASSED against the pre-#1198 mutant of $(BTL_DATASTREAM_SRC)."; \
+	   echo "       A test that cannot fail on the defect it guards guards nothing."; \
+	   exit 1; \
+	 fi
+	$(CC) -std=c11 -w -O0 -g $(BTL1198_INCLUDES) -c test_1198_datastream_uut.c -o $(BTL1198_UUT_OBJ)
+	$(CC) $(CFLAGS) -o $(BTL1198_BIN) test_1198_bootloader_drop_rejected_frame.c $(BTL1198_UUT_OBJ)
+
+# Bootloader: the application's reset quad-word (APP_RESET_ADDRESS, 16 bytes)
+# is programmed LAST -- captured during the load and programmed as one
+# quad-word operation, read back, on the END_OF_FILE record (or on JMP_TO_APP
+# for a host that never sent one). app.c boots the application unless that
+# word reads 0xFFFFFFFF, so an update cut off part-way now leaves the board in
+# the bootloader instead of jumping into a partial image.
+#
+# Unlike #1141 (a model), this compiles the REAL nvm.c: stubs/btl_rvl/ replaces
+# the PLIB/XC32 headers with ones that drive a fake flash array (see its
+# README). btl_rvl_mutants.sh then rebuilds against seven one-line mutants of
+# nvm.c and one of datastream.c (the JMP_TO_APP flush, which test_1198
+# asserts) and fails the build if any of them survives.
+BTLRVL_BIN := run_btl_rvl_tests
+BTLRVL_UUT_OBJ := run_btl_rvl_nvm_uut.o
+BTLRVL_INCLUDES := -Istubs/btl_rvl -I$(BTL_SYSCFG_DIR) -I$(BTL_SRC_DIR)
+BTLRVL_STUBS := stubs/btl_rvl/sys/kmem.h stubs/btl_rvl/peripheral/nvm/plib_nvm.h \
+                stubs/btl_rvl/peripheral/int/plib_int.h stubs/btl_rvl/system/devcon/sys_devcon.h
+
+$(BTLRVL_BIN): test_btl_reset_vector_last.c test_btl_rvl_nvm_uut.c test_btl_rvl_uut.h \
+               btl_rvl_mutants.sh test_framework.h $(BTLRVL_STUBS) $(BTL_NVM_SRC) $(BTL_NVM_H) \
+               $(BTL_SYSCFG_H) $(BTL_DATASTREAM_SRC) test_1198_bootloader_drop_rejected_frame.c \
+               test_1198_datastream_uut.c test_1198_uut.h $(BTL1198_STUBS) $(RECIPES)
+	bash btl_rvl_mutants.sh $(CC) $(BTL_SRC_DIR) $(BTL_SYSCFG_DIR)
+	$(CC) -std=c11 -w -O0 -g $(BTLRVL_INCLUDES) -c test_btl_rvl_nvm_uut.c -o $(BTLRVL_UUT_OBJ)
+	$(CC) $(CFLAGS) -o $(BTLRVL_BIN) test_btl_reset_vector_last.c $(BTLRVL_UUT_OBJ)
+
+# Every suite, and every one of the binaries named in `run` below. Additive
+# collisions in this block as a LINEAGE rather than an ordinal -- main replaced the
+# ordinal deliberately, because each branch numbered its own collisions, the ordinals
+# disagreed (#971 said EIGHTH, main said NINTH), and three stale copies of this
+# banner with three different counts had accumulated:
+#   fw#961 vs fw#983; fw#913 vs fw#1004/fw#1000/fw#980/fw#985; fw#999 vs
+#   fw#985/fw#1057; fw#971's ARM_BIN vs each of those as it landed; fw#971 vs
+#   fw#947 (SYSINFO_BIN); fw#1039 vs fw#1108 (the first where one side APPENDS while
+#   the other RETIRES from the same line); and now fw#1039 vs fw#958 (fw#1027,
+#   merged 4ecb59e64), which brought $(ARM_BIN) and $(NAME_BIN).
+# Resolved the same way every time: keep each side's target rule INTACT and union
+# only `run` and `clean`. Dropping a rule loses a suite silently; duplicating one
+# silently shadows the other.
+# PR #1152 (the #1148 follow-up): CONF:ADC:USECal must not hand the STORED
+# settings type to daqifi_settings_SaveToNvm.
+#
+# DaqifiSettings is { checksum[16], type, settings } and both integrity
+# checks cover `.settings` only, so `type` is whatever bytes are physically
+# at the flash address. #1148 reordered ADCUseCalSetClaimed() to install the
+# new calibration coefficients BEFORE persisting the selector; a corrupted
+# stored type then makes the persist fail after the install, which is the
+# silent-wrong-data shape test_1152_usecal_type_trust.c reproduces.
+#
+# Same technique and same reason as $(SCAN1112_BIN) and $(SUSPENDREASON_BIN):
+# neither SCPIADC.c nor daqifi_settings.c is host-includable (Harmony's
+# configuration.h/definitions.h, the WINC driver headers, the board graph),
+# so the load/install/save shape is re-implemented against an in-memory NVM
+# and the pre-/post-fix shapes compared on identical fixtures.
+#
+# The CHECKSUM is not re-implemented. $(FW_UTIL)/CRC32.c includes only its
+# own header (stdint.h + stddef.h), so this target compiles and links the
+# REAL one -- which is what makes "the record validates and the type is still
+# wrong" a demonstration rather than an assumption. It needs no stub on the
+# include path at all, so this is -I$(FW_UTIL) and not $(INCLUDES).
+#
+# Three guard blocks, because the model rests on three claims it cannot check
+# for itself:
+#
+#   A. THE FIX IS STILL THERE, AND STILL IN ORDER. One normalization of
+#      tmpTopLevelSettings.type, sitting between the LoadFromNvm that produced
+#      the struct and the SaveToNvm that consumes it. The ordering is checked
+#      by line number rather than by presence alone: a normalization that
+#      drifted BELOW the install would still satisfy a bare grep while
+#      reopening the window the test models, and one below the save would do
+#      nothing at all.
+#   B. THE PREMISE IS STILL TRUE. Both of daqifi_settings.c's validators
+#      (CRC32 and the legacy MD5 fallback) still span `.settings` rather than
+#      the whole struct; LoadFromNvm still copies the WHOLE record out, which
+#      is what carries `type` to the caller; and SaveToNvm still dispatches on
+#      settings->type with a `default: return false` that precedes any flash
+#      I/O. If any of those changed, this file's entire premise would be gone
+#      and the build must say so rather than pass a stale model green.
+#   C. THE ENUM IS STILL WHAT THE MODEL ASSUMES. The test hardcodes 0..3 for
+#      the four types and sweeps "out of enum" against that bound, so the
+#      guard pins the four enumerators, their order, and that none of them
+#      carries an explicit value.
+#
+# Two more guards were added later, after this recipe's own coverage proved
+# incomplete, and are not part of the "three claims" above -- they pin
+# ADCUseCalSetClaimed()'s round 9+ recovery shape instead of the original
+# type-trust premise: round 9 added a per-message LOG_E byte-budget check
+# (below, near the end of this recipe), and round 10 added a check that
+# daqifi_settings_TopLevelMatchesCommitted's own body still compares calVals
+# alone (also below) -- the model and the ordering guard above only ever
+# pinned that function's CALL SITE by presence and position, never its body.
+#
+# Comment lines are stripped before any search in A and B, because the
+# firmware's own comments at both sites name these identifiers on purpose --
+# #1152's rationale block mentions daqifi_settings_SaveToNvm and
+# tmpTopLevelSettings.type in prose directly above the code that does them. A
+# comment restyled so its lines do not begin with `*` or `/` therefore fails
+# these guards, loudly, which is the right outcome for a guard whose job is to
+# notice edits to these functions. CRs are stripped too: every firmware source
+# in this repo is CRLF and this Makefile is not.
+USECALTYPE_BIN      := run_1152_tests
+DAQIFI_SETTINGS_SRC := $(FW_SVC)/daqifi_settings.c
+DAQIFI_SETTINGS_H   := $(FW_SVC)/daqifi_settings.h
+CRC32_SRC           := $(FW_UTIL)/CRC32.c
+CRC32_H             := $(FW_UTIL)/CRC32.h
+
+$(USECALTYPE_BIN): test_1152_usecal_type_trust.c test_framework.h \
+                   $(SCPIADC_SRC) $(DAQIFI_SETTINGS_SRC) $(DAQIFI_SETTINGS_H) \
+                   $(CRC32_SRC) $(CRC32_H) $(RECIPES)
+	@body=`sed -n '/^static scpi_result_t ADCUseCalSetClaimed(scpi_t \* context) {/,/^}/p' $(SCPIADC_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: ADCUseCalSetClaimed() was not found in $(SCPIADC_SRC),"; \
+	        echo "       or no longer opens at column 0 -- the guards below can see"; \
+	        echo "       nothing, and a guard that examines nothing must fail."; \
+	        exit 1; }; \
+	 nnorm=`printf '%s\n' "$$body" | grep -o 'tmpTopLevelSettings\.type = DaqifiSettings_TopLevelSettings;' | wc -l | tr -d ' '`; \
+	 test "$$nnorm" -eq 1 \
+	   || { echo "ERROR: ADCUseCalSetClaimed() in $(SCPIADC_SRC) no longer normalizes"; \
+	        echo "       the loaded settings type exactly once (found $$nnorm, want 1)."; \
+	        echo "       That one line IS #1152: without it the struct handed to"; \
+	        echo "       daqifi_settings_SaveToNvm carries whatever type byte NVM held,"; \
+	        echo "       which the payload checksum does not cover -- and the save then"; \
+	        echo "       fails, or writes another bank, AFTER the new coefficients are"; \
+	        echo "       already live. test_1152_usecal_type_trust.c models the"; \
+	        echo "       normalized shape, so it would pass regardless."; \
+	        exit 1; }; \
+	 l=`printf '%s\n' "$$body" | grep -n 'daqifi_settings_LoadFromNvm(DaqifiSettings_TopLevelSettings,' | cut -d: -f1`; \
+	 n=`printf '%s\n' "$$body" | grep -n 'tmpTopLevelSettings\.type = DaqifiSettings_TopLevelSettings;' | cut -d: -f1`; \
+	 v=`printf '%s\n' "$$body" | grep -n 'daqifi_settings_ValidateADCCalBank(calType)' | cut -d: -f1`; \
+	 ni=`printf '%s\n' "$$body" | grep -c 'daqifi_settings_LoadADCCalSettings(calType, pRuntimeAInChannels)'`; \
+	 i=`printf '%s\n' "$$body" | grep -n 'daqifi_settings_LoadADCCalSettings(calType, pRuntimeAInChannels)' | cut -d: -f1`; \
+	 s=`printf '%s\n' "$$body" | grep -n 'daqifi_settings_SaveToNvm(&tmpTopLevelSettings)' | cut -d: -f1`; \
+	 r=`printf '%s\n' "$$body" | grep -n 'daqifi_settings_TopLevelMatchesCommitted(&tmpTopLevelSettings)' | cut -d: -f1`; \
+	 cr=`printf '%s\n' "$$body" | grep -n 'bool committedReadable = daqifi_settings_LoadFromNvm(' | cut -d: -f1`; \
+	 cb=`printf '%s\n' "$$body" | grep -n 'LOG_E("CONF:ADC:USECal %d: continuing - committed rec matches "' | cut -d: -f1`; \
+	 nrc=`printf '%s\n' "$$body" | grep -c 'pRunTimeStreamConfig->RawOutputMode = false;'`; \
+	 rc=`printf '%s\n' "$$body" | grep -n 'pRunTimeStreamConfig->RawOutputMode = false;' | head -1 | cut -d: -f1`; \
+	 test -n "$$l" && test -n "$$n" && test -n "$$v" && test -n "$$r" \
+	   && test -n "$$cr" && test -n "$$cb" && test -n "$$i" && test -n "$$s" && test -n "$$rc" \
+	   && test "$$ni" -eq 1 && test "$$nrc" -eq 1 \
+	   && test "$$rc" -lt "$$l" \
+	   && test "$$l" -lt "$$n" && test "$$n" -lt "$$v" \
+	   && test "$$v" -lt "$$s" && test "$$s" -lt "$$r" \
+	   && test "$$r" -lt "$$cr" && test "$$cr" -lt "$$cb" && test "$$cb" -lt "$$i" \
+	   || { echo "ERROR: ADCUseCalSetClaimed() in $(SCPIADC_SRC) no longer runs"; \
+	        echo "       RAW-MODE-CLEAR -> load -> normalize -> validate -> save ->"; \
+	        echo "       VERIFY-COMMITTED -> re-read-committed -> CONTINUING-fallthrough ->"; \
+	        echo "       final-install, in that order"; \
+	        echo "       (rawClear='$$rc' nRawClear=$$nrc load='$$l' normalize='$$n'"; \
+	        echo "        validate='$$v' save='$$s' verify='$$r' reread='$$cr'"; \
+	        echo "        continuing='$$cb' finalInstall='$$i' nInstall=$$ni)."; \
+	        echo "       Each adjacency carries a defect if it inverts:"; \
+	        echo "         the raw-mode clear anywhere but FIRST (before the load) is"; \
+	        echo "           #1152 round 8's regression -- ruling 9=A requires USECal"; \
+	        echo "           0/1 to leave raw mode UNCONDITIONALLY, independent of"; \
+	        echo "           whether the bank load below succeeds; a clear that drifted"; \
+	        echo "           back to the end of the function (the pre-round-8 shape) or"; \
+	        echo "           that got duplicated (nRawClear != 1) reopens the hardware"; \
+	        echo "           repro: USECal 2 -> USECal 0/1 against a blank bank -> -200,"; \
+	        echo "           still raw, forever, on a board with no populated cal bank;"; \
+	        echo "         normalize below the save does nothing -- SaveToNvm would see"; \
+	        echo "           the type NVM held, not the one we asked for;"; \
+	        echo "         install ABOVE the save is the audited #1152 r1 defect -- the"; \
+	        echo "           coefficients go live and then the persist fails, leaving"; \
+	        echo "           USECal? reporting a selector that disagrees with what"; \
+	        echo "           acquisition is using, with NO indication (a write-protected"; \
+	        echo "           page leaves the old record VALID, and any later"; \
+	        echo "           CONF:VOLT:SAVE erases the invalid-record indication);"; \
+	        echo "         a MISSING or misplaced verify-committed step re-opens the"; \
+	        echo "           r2 finding: SaveToNvm reports failure over a write that"; \
+	        echo "           LANDED (its success test is a readback comparison against"; \
+	        echo "           the shared staging buffer), so giving up there leaves the"; \
+	        echo "           NEW selector stored and the OLD coefficients live;"; \
+	        echo "         validate below the save re-opens #1148 -- a selector would"; \
+	        echo "           persist for a bank that cannot be loaded;"; \
+	        echo "         a MISSING re-read of the committed record (reread not strictly"; \
+	        echo "           between verify and continuing), or a second occurrence of"; \
+	        echo "           the install call (nInstall != 1), reopens round 8's own"; \
+	        echo "           regression: round 8 installed the validated bank on EVERY"; \
+	        echo "           TopLevelMatchesCommitted mismatch, on the false premise that"; \
+	        echo "           the erase already ran either way -- it had not, on a"; \
+	        echo "           write-protected page the OLD valid record survives, and"; \
+	        echo "           round 8's install then overwrote live coefficients that"; \
+	        echo "           already agreed with that surviving OLD selector. Round 9"; \
+	        echo "           reads the committed record again and installs ONLY when it"; \
+	        echo "           is reached via 'continuing' (the fallthrough for a record"; \
+	        echo "           that DOES carry the intended selector) -- an install line"; \
+	        echo "           that drifted back inside the mismatch branch (before"; \
+	        echo "           'continuing') satisfies nInstall==1 but fails the"; \
+	        echo "           cb < finalInstall ordering below, which is why that ordering"; \
+	        echo "           is checked and not just presence;"; \
+	        echo "         a missing or misordered final-install (final install not"; \
+	        echo "           strictly after verify, re-read and continuing) reopens"; \
+	        echo "           round 7's finding on the TopLevelMatchesCommitted mismatch"; \
+	        echo "           branch -- returning without installing on a MATCHING"; \
+	        echo "           (landed) record leaves the PREVIOUS bank live while the"; \
+	        echo "           NEW selector is already committed, so USECal? reports the"; \
+	        echo "           new selection while acquisition still applies the old slope."; \
+	        echo "       All of these still satisfy the presence check above, which is"; \
+	        echo "       why this one is positional."; \
+	        echo "       If the body was legitimately restructured, re-read it against"; \
+	        echo "       the model in test_1152_usecal_type_trust.c."; \
+	        exit 1; }
+	@grep -qF 'uint32_t crc = CRC32_Compute(&(tmpSettings.settings), dataSize);' $(DAQIFI_SETTINGS_SRC) \
+	  || { echo "ERROR: daqifi_settings_LoadFromNvm's CRC32 in $(DAQIFI_SETTINGS_SRC)"; \
+	       echo "       no longer spans '.settings' exactly. If the checksum now covers"; \
+	       echo "       the WHOLE DaqifiSettings struct, a corrupted 'type' can no"; \
+	       echo "       longer reach the caller and test_1152_usecal_type_trust.c's"; \
+	       echo "       premise is gone -- retire or rewrite it rather than relaxing"; \
+	       echo "       this guard."; \
+	       exit 1; }
+	@grep -qF 'uint32_t crc = CRC32_Compute(&(settings->settings), dataSize);' $(DAQIFI_SETTINGS_SRC) \
+	  || { echo "ERROR: daqifi_settings_SaveToNvm's CRC32 in $(DAQIFI_SETTINGS_SRC)"; \
+	       echo "       no longer spans '.settings' exactly -- see the message above."; \
+	       exit 1; }
+	@grep -qF 'CRYPT_MD5_DataAdd(&md5Ctx, (const uint8_t*) &(tmpSettings.settings), dataSize);' $(DAQIFI_SETTINGS_SRC) \
+	  || { echo "ERROR: the legacy MD5 fallback in $(DAQIFI_SETTINGS_SRC) no longer"; \
+	       echo "       spans '.settings' exactly. It is the SECOND validator on the"; \
+	       echo "       load path, so it has to exclude 'type' for the same reason the"; \
+	       echo "       CRC32 does; test_1152_usecal_type_trust.c models one span for"; \
+	       echo "       both (its FIDELITY 2) and that would no longer be true."; \
+	       exit 1; }
+	@grep -qF 'memcpy(settings, &tmpSettings, sizeof (DaqifiSettings));' $(DAQIFI_SETTINGS_SRC) \
+	  || { echo "ERROR: daqifi_settings_LoadFromNvm in $(DAQIFI_SETTINGS_SRC) no longer"; \
+	       echo "       copies the WHOLE record out on a valid checksum. That copy is"; \
+	       echo "       what carries the unchecked 'type' field to the caller -- it is"; \
+	       echo "       the defect's carrier, and the model assumes it."; \
+	       exit 1; }
+	@sbody=`sed -n '/^bool daqifi_settings_SaveToNvm(DaqifiSettings\* settings) {/,/^}/p' $(DAQIFI_SETTINGS_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$sbody" \
+	   || { echo "ERROR: daqifi_settings_SaveToNvm() was not found in"; \
+	        echo "       $(DAQIFI_SETTINGS_SRC), or no longer opens at column 0 --"; \
+	        echo "       the guard below can see nothing, so it must fail."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$sbody" | grep -qF 'switch (settings->type) {' \
+	   || { echo "ERROR: daqifi_settings_SaveToNvm() in $(DAQIFI_SETTINGS_SRC) no"; \
+	        echo "       longer dispatches on settings->type. That dispatch is what"; \
+	        echo "       makes an unchecked type field reach flash addressing at all,"; \
+	        echo "       and the whole model is built on it."; \
+	        exit 1; }; \
+	 d=`printf '%s\n' "$$sbody" | grep -n '^[[:space:]]*default:' | head -1 | cut -d: -f1`; \
+	 c=`printf '%s\n' "$$sbody" | grep -n 'daqifi_settings_ClearNvm(settings->type)' | cut -d: -f1`; \
+	 nxt=`printf '%s\n' "$$sbody" | sed -n "$$((d+1))p" | tr -d '[:space:]'`; \
+	 test -n "$$d" && test -n "$$c" && test "$$d" -lt "$$c" \
+	   && test "$$nxt" = "returnfalse;" \
+	   || { echo "ERROR: daqifi_settings_SaveToNvm() in $(DAQIFI_SETTINGS_SRC) no"; \
+	        echo "       longer rejects an unknown type with 'return false' BEFORE the"; \
+	        echo "       first daqifi_settings_ClearNvm() call"; \
+	        echo "       (default:='$$d' next-line='$$nxt' ClearNvm='$$c')."; \
+	        echo "       test_1152_usecal_type_trust.c asserts that this failure erases"; \
+	        echo "       and writes NOTHING -- that is what distinguishes it from the"; \
+	        echo "       flash-I/O residual #1148 documents and accepts. If the"; \
+	        echo "       rejection moved below the erase, that distinction is gone and"; \
+	        echo "       the model, not this guard, is what needs fixing."; \
+	        exit 1; }
+	@ebody=`sed -n '/typedef enum eDaqifiSettingsType {/,/} DaqifiSettingsType;/p' $(DAQIFI_SETTINGS_H) | tr -d '\r'`; \
+	 test -n "$$ebody" \
+	   || { echo "ERROR: the eDaqifiSettingsType enum was not found in"; \
+	        echo "       $(DAQIFI_SETTINGS_H) -- the guard below can see nothing."; \
+	        exit 1; }; \
+	 got=`printf '%s\n' "$$ebody" | grep -o 'DaqifiSettings_[A-Za-z]*' | tr '\n' ','`; \
+	 want='DaqifiSettings_TopLevelSettings,DaqifiSettings_Wifi,DaqifiSettings_FactAInCalParams,DaqifiSettings_UserAInCalParams,'; \
+	 neq=`printf '%s\n' "$$ebody" | grep -c '=' || true`; \
+	 test "$$got" = "$$want" && test "$$neq" -eq 0 \
+	   || { echo "ERROR: eDaqifiSettingsType in $(DAQIFI_SETTINGS_H) is no longer the"; \
+	        echo "       four implicitly-numbered enumerators the model assumes."; \
+	        echo "         want $$want (and no explicit values)"; \
+	        echo "         got  $$got ($$neq lines carrying '=')"; \
+	        echo "       test_1152_usecal_type_trust.c hardcodes 0..3 for these and"; \
+	        echo "       sweeps 'out of enum' against that bound, and maps each type"; \
+	        echo "       onto its NVM page by that same value -- adding, renumbering"; \
+	        echo "       or reordering a type invalidates all three."; \
+	        exit 1; }
+# #1152 round 10 (finding a): the host model only exercises a REIMPLEMENTATION
+# of daqifi_settings_TopLevelMatchesCommitted (model_TopLevelMatchesCommitted,
+# test_1152_usecal_type_trust.c), and the ordering guard above only pins that
+# function's CALL SITE in $(SCPIADC_SRC) by presence and position -- neither
+# touches the real function's OWN body in $(DAQIFI_SETTINGS_SRC). Pin that body
+# directly: it must keep comparing calVals alone, never the whole payload (the
+# r5 defect -- a whole-payload compare makes every OTHER legitimate TopLevel
+# writer, e.g. CONF:VOLT:SAVE / SYST:DEVICE:NAME:SAVE, a false negative; see the
+# function's own doc comment in $(DAQIFI_SETTINGS_H)).
+	@tlbody=`sed -n '/^bool daqifi_settings_TopLevelMatchesCommitted(const DaqifiSettings\* expected)/,/^}/p' $(DAQIFI_SETTINGS_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$tlbody" \
+	   || { echo "ERROR: daqifi_settings_TopLevelMatchesCommitted() was not found in"; \
+	        echo "       $(DAQIFI_SETTINGS_SRC), or no longer opens at column 0 --"; \
+	        echo "       the guard below can see nothing, so it must fail."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$tlbody" | grep -qF 'committed.settings.topLevelSettings.calVals ==' \
+	   && printf '%s\n' "$$tlbody" | grep -qF 'expected->settings.topLevelSettings.calVals' \
+	   || { echo "ERROR: daqifi_settings_TopLevelMatchesCommitted() in"; \
+	        echo "       $(DAQIFI_SETTINGS_SRC) no longer compares calVals against"; \
+	        echo "       expected->...calVals. The model and the ordering guard"; \
+	        echo "       above only pin this function's CALL SITE by presence and"; \
+	        echo "       position -- neither exercises the real body, so a changed"; \
+	        echo "       comparison here would pass every test in this file"; \
+	        echo "       silently."; \
+	        exit 1; }; \
+	 if printf '%s\n' "$$tlbody" | grep -q 'memcmp'; then \
+	   echo "ERROR: daqifi_settings_TopLevelMatchesCommitted() in"; \
+	   echo "       $(DAQIFI_SETTINGS_SRC) appears to compare more than calVals"; \
+	   echo "       now (found a memcmp) -- a whole-payload comparison is the"; \
+	   echo "       r5 defect this function exists to avoid."; \
+	   exit 1; \
+	 fi
+# #1152 round 11: committedMatchesIntended (added in round 10, fixing round
+# 9's own unchecked premise) is pinned only by the ordering guard's call
+# sites above (reread, continuing) -- neither touches this LOCAL variable's
+# own derivation, or what it gates. Round 9's actual regression was
+# classifying this exact branch by readability ALONE; pin the three facts
+# that regression would undo: the variable exists, it is derived from
+# comparing calVals on BOTH sides (committed vs. intended) rather than
+# readability alone, and that derivation -- not some other condition --
+# gates the branch deciding whether to fall through to the shared
+# "continuing" install.
+	@body=`sed -n '/^static scpi_result_t ADCUseCalSetClaimed(scpi_t \* context) {/,/^}/p' $(SCPIADC_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: ADCUseCalSetClaimed() was not found in $(SCPIADC_SRC) for"; \
+	        echo "       the committedMatchesIntended guard -- it can see nothing."; \
+	        exit 1; }; \
+	 cmidecl=`printf '%s\n' "$$body" | grep -n 'bool committedMatchesIntended = committedReadable &&' | cut -d: -f1`; \
+	 cmicommitted=`printf '%s\n' "$$body" | grep -n 'committedSettings\.settings\.topLevelSettings\.calVals ==' | cut -d: -f1`; \
+	 cmiintended=`printf '%s\n' "$$body" | grep -n 'tmpTopLevelSettings\.settings\.topLevelSettings\.calVals;' | cut -d: -f1`; \
+	 cmigate=`printf '%s\n' "$$body" | grep -n 'if (!committedMatchesIntended)' | cut -d: -f1`; \
+	 test -n "$$cmidecl" && test -n "$$cmicommitted" && test -n "$$cmiintended" && test -n "$$cmigate" \
+	   && test "$$cmicommitted" -eq "$$((cmidecl+1))" \
+	   && test "$$cmiintended" -eq "$$((cmidecl+2))" \
+	   && test "$$cmigate" -gt "$$cmidecl" \
+	   || { echo "ERROR: ADCUseCalSetClaimed() in $(SCPIADC_SRC) no longer derives"; \
+	        echo "       committedMatchesIntended from a two-sided calVals comparison"; \
+	        echo "       (committedSettings...calVals == tmpTopLevelSettings...calVals)"; \
+	        echo "       directly below its own declaration, with that declaration"; \
+	        echo "       gating the 'if (!committedMatchesIntended)' branch below it"; \
+	        echo "       (decl='$$cmidecl' committedSide='$$cmicommitted'"; \
+	        echo "        intendedSide='$$cmiintended' gate='$$cmigate')."; \
+	        echo "       Round 9's own regression classified this branch by"; \
+	        echo "       committedReadable ALONE -- i.e. exactly this calVals"; \
+	        echo "       derivation removed -- so a guard that cannot see it cannot"; \
+	        echo "       see round 9's bug coming back either."; \
+	        exit 1; }
+# #1152 round 9: every LOG_E in ADCUseCalSetClaimed() must render at or under
+# the 125-byte usable payload (LOG_MESSAGE_SIZE 128, Logger.h:361, clamped to
+# LOG_MESSAGE_SIZE-3 in LogMessageFormatImpl, Logger.c:398,405 -- the tail past
+# that is silently dropped). Unlike $(LOGCEIL_BIN)'s check_log_block, which
+# pins an exact expected copy, this extracts the REAL text from $(SCPIADC_SRC)
+# and measures IT -- a message can be edited freely as long as it still fits,
+# which is the actual constraint, rather than frozen verbatim. Each call finds
+# its LOG_E's opening line (asserted unique and present), walks forward to the
+# statement's closing '");' or ');', and concatenates every pure
+# string-literal continuation line (one whose first non-blank character is
+# '"') -- deliberately skipping lines like '(param1 == 1) ? "user" :
+# "factory");' whose quotes are substitution ARGUMENTS, not format text, which
+# a naive one-quote-pair-per-line extraction would misread as part of the
+# message. %d is always a single digit here (param1 is 0 or 1 by this point),
+# so its widening is fixed at one char; %s widens to whichever named argument
+# renders longest (checked against validation_fail's "factory" vs "user").
+	@check_usecal_log_len() { \
+	  f="$$1"; anchor="$$2"; dwide="$$3"; swide="$$4"; label="$$5"; \
+	  start=$$(grep -n "$$anchor" "$$f" | tr -d '\r' | head -1 | cut -d: -f1); \
+	  if [ -z "$$start" ]; then \
+	    echo "ERROR: $$label's LOG_E anchor was not found in $$f -- either"; \
+	    echo "       it was edited, removed, or no longer opens on its own"; \
+	    echo "       line, and the byte-budget check below can measure"; \
+	    echo "       nothing. anchor=[$$anchor]"; \
+	    return 1; \
+	  fi; \
+	  end=$$(awk -v s="$$start" 'NR>=s { line=$$0; gsub(/\r$$/,"",line); if (line ~ /\);/) { print NR; exit } }' "$$f"); \
+	  block=$$(sed -n "$${start},$${end}p" "$$f" | tr -d '\r'); \
+	  anchorline=$$(printf '%s\n' "$$block" | head -1); \
+	  piece1=$$(printf '%s' "$$anchorline" | sed -n 's/^[^"]*"\(.*\)"[^"]*$$/\1/p'); \
+	  rest=$$(printf '%s\n' "$$block" | tail -n +2); \
+	  contlines=$$(printf '%s\n' "$$rest" | grep '^[[:space:]]*"' || true); \
+	  pieces2=""; \
+	  if [ -n "$$contlines" ]; then \
+	    pieces2=$$(printf '%s\n' "$$contlines" | sed -n 's/^[[:space:]]*"\(.*\)"[^"]*$$/\1/p' | tr -d '\n'); \
+	  fi; \
+	  text="$${piece1}$${pieces2}"; \
+	  wide=$$(printf '%s' "$$text" | sed "s/%d/$$dwide/g; s/%s/$$swide/g"); \
+	  len=$$(printf '%s' "$$wide" | wc -c); \
+	  if [ "$$len" -gt 125 ]; then \
+	    echo "ERROR: $$label's LOG_E in $$f renders to $$len usable bytes"; \
+	    echo "       with the widest substitution, over the 125-byte ceiling"; \
+	    echo "       (LOG_MESSAGE_SIZE 128, Logger.h:361, clamped -3 in"; \
+	    echo "       LogMessageFormatImpl, Logger.c:398,405). Rendered text:"; \
+	    echo "       [$$wide]"; \
+	    echo "       Shorten it -- the tail past byte 125 is silently"; \
+	    echo "       dropped, so whatever falls past there never reaches a"; \
+	    echo "       log reader. Remedy-first wording survives truncation"; \
+	    echo "       best; keep it at the front of the message."; \
+	    return 1; \
+	  fi; \
+	}; \
+	check_usecal_log_len $(SCPIADC_SRC) 'LOG_E("CONF:ADC:USECal %d: top-level settings NVM read failed; "' 1 '' top_level_read_fail || exit 1; \
+	check_usecal_log_len $(SCPIADC_SRC) 'LOG_E("CONF:ADC:USECal %d: no calibration bank for this value",' 1 '' unreachable_bank || exit 1; \
+	check_usecal_log_len $(SCPIADC_SRC) 'LOG_E("CONF:ADC:USECal %d: %s cal bank failed validation "' 1 factory validation_fail || exit 1; \
+	check_usecal_log_len $(SCPIADC_SRC) 'LOG_E("CONF:ADC:USECal %d: selection unchanged - prior "' 1 '' round9_case_a_selection_unchanged || exit 1; \
+	check_usecal_log_len $(SCPIADC_SRC) 'LOG_E("CONF:ADC:USECal %d: selection unreadable - reboot "' 1 '' round9_case_c_selection_unreadable || exit 1; \
+	check_usecal_log_len $(SCPIADC_SRC) 'LOG_E("CONF:ADC:USECal %d: continuing - committed rec matches "' 1 '' case_b_continuing || exit 1; \
+	check_usecal_log_len $(SCPIADC_SRC) 'LOG_E("CONF:ADC:USECal %d: reboot or re-select - bank re-read "' 1 '' reload_fail || exit 1
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(USECALTYPE_BIN) \
+	      test_1152_usecal_type_trust.c $(CRC32_SRC)
+
+# Every suite, and every one of the 28 binaries. Additive collisions in
 # this block so far: fw#961 vs fw#983, fw#913 vs fw#1004, fw#913 vs fw#1000,
 # fw#913 vs fw#980, fw#913 vs fw#985, fw#999 vs fw#985, fw#999 vs fw#1057, and
 # fw#971's own ARM_BIN colliding with fw#913/fw#980/fw#1000/fw#985 and then
@@ -2996,6 +7366,9 @@ $(HEXWIN_BIN): test_1141_hex_record_upper_panel_error.c test_framework.h \
 # time: keep each side's target rule INTACT and union only `run` and `clean`.
 # Dropping a rule loses a suite silently; duplicating one silently shadows the
 # other. Update the count above whenever a resolution touches `run`.
+# fw#1152 adds $(USECALTYPE_BIN); the count above is the RESOLVED union, counted
+# from `run` rather than carried from either side -- both sides' banners disagreed
+# with each other and with the list (HEAD said TWENTY-FOUR, main said FIFTEEN).
 #
 # #1026 is the ticket to stop this and PR #1040 implements it, moving each
 # target into tests/host/tests/<issue>-<slug>.mk so a new suite appends to an
@@ -3027,39 +7400,1192 @@ $(HEXWIN_BIN): test_1141_hex_record_upper_panel_error.c test_framework.h \
 # the same way as every earlier collision: keep each side's target rule INTACT
 # and union only `run` and `clean`.
 #
-# Every suite, and every one of the EIGHTEEN binaries: the seventeen above plus
-# #1098's $(REPLYBUF_BIN) (the Take/Give pairing of the four SCPI reply
-# callbacks moved off the stack onto the shared response buffer). ELEVENTH
-# additive collision in this block -- resolved the same way as every earlier
-# one: keep each side's target rule INTACT and union only `run` and `clean`.
+# Every suite, and every one of the TWENTY-SIX binaries. SIXTEENTH additive
+# collision in this block, resolved the same way as the fifteen before it:
+# each side's target rule kept INTACT and only `run` and `clean` unioned.
+# This refresh unions #1110's $(LOG1039_BIN) (the log-budget lint tool) with
+# #1013's $(FAILNEXT_BIN)/$(FAILNEXT_REAL_BIN), which main gained on
+# 2026-10-12 while this row sat at its reviewed head.
 #
-# Every suite, and every one of the TWENTY-FOUR binaries: the nineteen above
-# plus $(LOGONCE_BIN), $(DACREINIT_BIN), $(CALFINITE_BIN) and $(SDLOG1029_BIN).
+# THE COUNT IS DERIVED, NOT ASSERTED -- 28 binaries in `run`, counted from
+# the resolved prerequisite list below by the resolver rather than written by hand.
+# Both sides' stated counts were stale for this result (ours TWENTY-SIX, main's
+# TWENTY-FOUR, each right about its own side) -- the trap the thirteenth collision
+# recorded and every one since has restated.
 #
-# FOURTEENTH additive collision in this block, resolved the same way as the
-# thirteen before it: each side's target rule kept INTACT and only `run` and
-# `clean` unioned. This branch adds #1029's $(SDLOG1029_BIN) (three
-# sd_card_manager.c LOG_E remedies measured against Logger's 125-byte ceiling)
-# while main added #1125's $(LOGONCE_BIN) via fw#1126, merged 2026-09-29.
+# ALSO FIXED HERE, and NOT a union: the `clean:` recipe's $(SDLOG1029_GEN).tmp
+# line was missing its line-continuation backslash, so make parsed the
+# following tab-indented line as a SECOND recipe command and tried to EXECUTE
+# `run_1039_tests gen_1039_log_budget.h` instead of deleting the two files.
+# `make clean` therefore failed with "No such file or directory" / Error 127 at
+# the reviewed head, and the two 1039 artifacts were never removed. CI runs
+# only `make run`, never `clean`, so no gate on this row could observe it.
 #
+# $(LOG1039_BIN)/$(LOG1039_GEN) carry the 1039 suffix so they cannot shadow
+# #1029's $(SDLOG1029_BIN)/$(SDLOG1029_GEN); #1029's in turn carry 1029 so they
+# cannot shadow #1000's $(SDLOG_BIN)/$(GEN_1000). main's side of THIS collision is
+# $(ARM_BIN) and $(NAME_BIN), from fw#958/fw#1027.
 # BOTH SIDES' COUNTS WERE STALE FOR THE RESULT -- ours said TWENTY-ONE, main's
 # said TWENTY-TWO, and each was right about its own side. The union is
 # TWENTY-SEVEN. Corrected here rather than carried, for the reason the
 # thirteenth collision already recorded: a stale count in a comment is simply
 # false to the next reader.
 #
+#
+# FIFTEENTH additive collision in this block, resolved the same way as the
+# fourteen before it: each side's target rule kept INTACT and only `run` and
+# `clean` unioned. This branch adds #1100's $(SCPIDAC_RAILGATE_BIN) (the
+# DAC_EnsureHardwareInitialized rail-enable gate) while main added $(ARM_BIN),
+# $(NAME_BIN), $(FAILNEXT_BIN) and $(FAILNEXT_REAL_BIN) via the fw#1027 merge.
+#
+# COUNTS, DERIVED FROM THE LISTS RATHER THAN CARRIED: main's side had
+# TWENTY-SEVEN run prerequisites and this branch's had TWENTY-FOUR, each right
+# about itself. The union is TWENTY-EIGHT -- main's twenty-seven plus this
+# branch's one. Verified by cross-check rather than by eye: every one of the 28
+# prerequisites has a `./$(X)` recipe line and an entry in `clean` (30/30/35),
+# with no duplicates -- the check that catches a dropped or doubled entry, which
+# is the failure this block's own history keeps recording.
 # #1029's names carry the 1029 suffix so they cannot shadow #1000's
 # $(SDLOG_BIN)/$(GEN_1000).
-run: $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(ARM_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) \
-     $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) $(NAME_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) \
-     $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) \
-     $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN)
+#
+# SIXTEENTH additive collision, same resolution: each side's target rule kept
+# INTACT, only `run` and `clean` unioned. This branch adds #908's
+# $(SEQ908_BIN) (the cal-source seqlock guard); main added #904's
+# $(TEAR904_BIN) and $(FORCEGATE_BIN).
+#
+# COUNTS, MEASURED ON THE MERGED LISTS -- 31 run prerequisites, 31 `./$(X)`
+# recipe lines, 36 `clean` entries (35 unique). Base had 28/28/33, so main's
+# two and this branch's one account for all three deltas exactly. The
+# parenthetical in the FIFTEENTH paragraph above is superseded: it was bumped
+# by one when main's merge added two, and read 29/29/34 against a tree that
+# measured 30/30/35.
+#
+# ⚠ WHAT THIS PARAGRAPH IS ACTUALLY FOR. My first attempt at this merge
+# unioned the two conflict regions as TEXT and produced 29 prerequisites with
+# ONE `./$(X)` line -- every other test's invocation deleted, while the
+# prerequisite list still named them. That builds all 29 binaries and runs one,
+# so `make run` EXITS 0 having executed a single test: a green suite that tests
+# almost nothing. Nothing in this file would have objected.
+#
+# So the resolution is not complete until prerequisites and invocations are
+# measured and AGREE -- as SETS, both directions, not as totals, since equal
+# totals are reachable from a swapped pair. `clean` additionally holds four
+# generated artifacts that are not run prerequisites ($(UUT), $(GEN_1000),
+# $(GEN_1125), $(SDLOG1029_GEN)), which is why only its number differs; the
+# $(SDLOG1029_GEN) duplicate predates the merge base and is a harmless
+# second `rm -f`, not something this merge introduced.
+# ---------------------------------------------------------------------------
+# PR firmware#1048 (issue #904): the CalM/CalB 64-bit pair, BOTH halves.
+#
+# This row was `blocked` on an operator ruling that it is "UNVALIDATABLE on
+# this station's hardware" -- every board here holds IDENTITY coefficients, and
+# a torn read of 1.0 / 0.0 is indistinguishable from a clean one. The ruling
+# named two exits: a calibrated board, or a host-level test injecting the pair
+# directly. test_904_cal_pair_tear.c is the second, so this target is what
+# discharges the block.
+#
+# The guards below pin the WRITE half across all three writer sites, because
+# the model cannot see the firmware. #1054 shipped the read half; #1086's
+# read-side comment states the rule the matrix encodes -- "neither half is
+# sufficient alone".
+TEAR904_BIN := run_904_tests
+
+# ⚠ THIS DEFINITION MUST STAY ABOVE THE RULE BELOW. make expands a
+# PREREQUISITE list when it READS the rule, so a variable defined later in
+# the file expands to NOTHING there and the dependency silently disappears.
+# It was defined below `run:` and did exactly that: daqifi_settings.c was not
+# a dependency of run_904_tests, so an edit to the file the guards grep
+# reused the stale binary and the guards did not run.
+#
+# The recipe's uses were unaffected, which is what made it invisible -- recipe
+# lines expand at EXECUTION time, after the whole file is parsed, so the greps
+# always had the right path. Correct recipe, absent dependency.
+#
+# And do not verify this by printing the variable: `make -np` reports
+# SETTINGS_SRC_904 as a valid path even while broken, because that dump also
+# happens after the parse. The only evidence is the EXPANDED RULE line
+# (`make -np | grep '^run_904_tests:'`), which must name this file.
+SETTINGS_SRC_904 := ../../firmware/src/services/daqifi_settings.c
+
+# Comment-stripper for the order guard below. `-fpreprocessed` is what makes
+# this work on a Harmony .c: it does NOT resolve the #includes (nothing on this
+# station can) and does NOT expand macros, so taskENTER_CRITICAL() is seen as
+# written -- it only removes comments, which is the whole requirement.
+STRIP904 := $(CC) -fpreprocessed -E -P
+
+# ⚠ cal_order_904.awk IS A PREREQUISITE BELOW because the guards READ it.
+# A guard that reads a file it does not depend on does not re-run when that
+# file changes -- make reuses the binary and the check is silently skipped.
+# That is the defect this row was pulled up on one round earlier; it applies
+# to the checker itself exactly as it applied to the sources it checks.
+$(TEAR904_BIN): test_904_cal_pair_tear.c test_framework.h cal_order_904.awk cal_order_904_cases.c $(SETTINGS_SRC_904) $(SCPIADC_SRC) $(RECIPES)
+	@for spec in "daqifi_settings_LoadADCCalSettings:$(SETTINGS_SRC_904):EMBX" \
+	             "daqifi_settings_SaveADCCalSettings:$(SETTINGS_SRC_904):EMBX" \
+	             "ADCChanCalmSetClaimed:$(SCPIADC_SRC):EMX" \
+	             "ADCChanCalbSetClaimed:$(SCPIADC_SRC):EBX"; do \
+	   fn=`echo $$spec | cut -d: -f1`; src=`echo $$spec | cut -d: -f2`; \
+	   want=`echo $$spec | cut -d: -f3`; \
+	   got=`$(STRIP904) $$src 2>/dev/null | awk -v fn=$$fn -f cal_order_904.awk`; \
+	   test "$$got" = "$$want" \
+	     || { echo "ERROR: $$fn in $$src no longer brackets its 64-bit cal"; \
+	          echo "       access in a critical section IN ORDER."; \
+	          echo "       event sequence: got '$$got', want '$$want'"; \
+	          echo "         E=taskENTER_CRITICAL  M=.CalM  B=.CalB  X=taskEXIT_CRITICAL"; \
+	          echo "       A missing letter is a missing (or COMMENTED-OUT) call;"; \
+	          echo "       a reordered one means a store sits OUTSIDE the section"; \
+	          echo "       -- and that case has the same token COUNTS as a correct"; \
+	          echo "       one, which is why this checks order, not counts."; \
+	          echo "       #1054 guards the READERS, so an unguarded WRITER does"; \
+	          echo "       not leave a symmetric gap -- it hands a protected"; \
+	          echo "       reader a TORN pair, which the critical section then"; \
+	          echo "       makes it confident in. See the 2x2 matrix in"; \
+	          echo "       test_904_cal_pair_tear.c: neither half suffices alone."; \
+	          exit 1; }; \
+	 done
+#	⚠ THE GUARD'S OWN ARMS -- it proves it can ACCEPT and REJECT, every build.
+#	The guard this replaced passed with both critical-section calls commented
+#	out, and nothing in the build would ever have said so. A positive check
+#	alone cannot distinguish "the code is correct" from "the check is inert",
+#	so both directions are asserted here rather than claimed in a commit
+#	message, against the named shapes in cal_order_904_cases.c.
+#
+#	The two ACCEPT rows are load-bearing, not padding: a checker tightened
+#	until it rejects everything is not a checker, and `oneline_correct` exists
+#	because the fix for the one-line defect could easily have become "reject
+#	anything with several events on one line".
+	@fail=0; \
+	 for case in case_multiline_correct:EMBX \
+	             case_oneline_correct:EMBX \
+	             case_oneline_store_outside:MEBX \
+	             case_enter_commented:MBX \
+	             case_missing_exit:EMB \
+	             case_reordered_multiline:MEBX \
+	             case_access_after_exit:EMBXM; do \
+	   fn=`echo $$case | cut -d: -f1`; want=`echo $$case | cut -d: -f2`; \
+	   got=`$(STRIP904) -x c cal_order_904_cases.c 2>/dev/null \
+	          | awk -v fn=$$fn -f cal_order_904.awk`; \
+	   test "$$got" = "$$want" || { \
+	     echo "ERROR: the #904 order guard's own arm '$$fn' is wrong:"; \
+	     echo "       got '$$got', want '$$want'."; \
+	     echo "       The guard above cannot be trusted until this passes --"; \
+	     echo "       an arm that no longer behaves means the checker, not the"; \
+	     echo "       firmware, has changed. See cal_order_904_cases.c."; \
+	     fail=1; }; \
+	 done; \
+	 test "$$fail" -eq 0
+	$(CC) $(CFLAGS) -o $(TEAR904_BIN) test_904_cal_pair_tear.c
+
+# CNT_IN_FN_DEF_904 lived here and is GONE: the order guard replaced its only
+# two call sites, so it was a definition nothing called. Its lesson -- that the
+# shared CNT_IN_FN returns 0 for a FORWARD-DECLARED function, because it
+# anchors on the prototype and exits at the next match, so a guard expecting
+# ABSENCE passes VACUOUSLY on that false 0 -- is kept in cal_order_904.awk's
+# header, where the definition-vs-prototype rule is actually implemented.
+
+# ⛔ #1110 r8 review LOW: THE SPELLED-OUT COUNTS ABOVE ARE HISTORICAL, AND
+# NONE OF THEM IS A CLAIM ABOUT THIS LIST. Each belongs to one past merge and
+# was true at that merge -- TWENTY-FOUR, TWENTY-FIVE, TWENTY-SIX, TWENTY-SEVEN
+# are a lineage, not a running total, and the block already records twice that
+# both sides' counts were stale for the result. Read as a current total the
+# most recent one is simply false: `make -n run` expands to 31 today.
+#
+# So the live number is DERIVED ON DEMAND and deliberately written nowhere:
+#
+#     make -n run | grep -c '^\./run_'
+#
+# and the ordinals are superseded for the reason this block gives further up --
+# each branch numbered its own collisions, so two merges claimed the same
+# ordinal and whichever landed second was wrong. The LIST is the record.
+# Do not add another count here; it is stale the next time anyone merges.
+#
+# MERGE (fw#1152 round 9 x fw#1048/#904): the two `run:` prerequisite lists
+# are UNIONED rather than picked -- main's 30 (this TEAR904_BIN block plus 29
+# others) union this branch's 30 (the same 29 plus USECALTYPE_BIN) is 31,
+# verified by cross-check against the `./$(X)` invocation list and `clean:`
+# below, which both already carried the full union untouched by this conflict.
+# ---------------------------------------------------------------------------
+# PR firmware#1077 round 8 (issue #908): identity.cal.source composite
+# coherence. The reported source is a pair of facts -- "are the live
+# coefficients identity" and "which bank did they come from" -- and
+# daqifi_settings_LoadADCCalSettings changes them in that order, publishing
+# the bank LAST (round 3's fix, so the bank cannot name a load that did not
+# land). A reader pre-empting between the two therefore sees the OLD bank
+# while scanning the NEW coefficients.
+#
+# Round 6 compared the bank before and after the scan, which catches a
+# COMPLETED load and is blind to one IN PROGRESS. Round 8 brackets the whole
+# composite update with a generation counter and the reader takes a seqlock
+# read. test_908_cal_source_seqlock.c models all three reader shapes and
+# asserts the middle one's blindness, so the file fails if the seqlock is
+# weakened back to a bank comparison.
+#
+# The model cannot see the FIRMWARE, so the guards below pin the real thing:
+# two increments in the writer with the first BEFORE the copy, and both arms
+# of the seqlock in the reader. An order check, not a presence check -- a
+# presence check passes if someone moves the pre-copy increment after the loop,
+# which is precisely the mutation that reopens the defect.
+SETTINGS_SRC := ../../firmware/src/services/daqifi_settings.c
+BUTTONLATCH_BIN := run_1092_tests
+# ⛔ WRITTEN OUT IN FULL, NOT COMPOSED WITH $(FW_HAL), SO check_ci_path_filters.py
+# CAN SEE THEM. That checker harvests firmware paths by matching the literal
+# text `../../firmware/src/...` in this Makefile, which is what makes it
+# independent of anyone's mental model of which files matter (#991). A path
+# assembled from a variable never appears as that literal, so these three were
+# invisible to it: it reported "all 25 firmware files covered" while reading
+# 28, and the three it could not see were covered only because they had been
+# added to both filters BY HAND -- the very thing the checker exists to replace.
+# Spelling them out costs one longer line each and puts them back under the
+# mechanical check. $(FW_HAL) is still right for -I flags, which name a
+# directory rather than a file the tests read.
+FW_POWER_SRC := ../../firmware/src/HAL/Power/PowerApi.c
+FW_UI_SRC    := ../../firmware/src/HAL/UI/UI.c
+FW_BQ_SRC    := ../../firmware/src/HAL/BQ24297/BQ24297.c
+PIN1092_I2C  := pin_1092_no_blocking_before_powerdown.py
+
+SEQ908_BIN := run_908_tests
+
+# fw#1008 (issue #995): the SYST:LOG:CMDHistory? write-abort bound.
+CMDHIST_BIN := run_995_tests
+
+# ⚠ BOTH sources are prerequisites because BOTH are read by the guards below:
+# SETTINGS_SRC for the load-order and reader-yield checks, SCPIADC_SRC for the
+# setter-bracket check. A guard that reads a file it does not depend on does
+# not run when that file changes -- make reuses the binary and the check is
+# silently skipped, which is a guard that cannot fail rather than a guard.
+$(SEQ908_BIN): test_908_cal_source_seqlock.c test_framework.h $(SETTINGS_SRC) $(SCPIADC_SRC) $(SCPI_IFACE_SRC) cal_compose_908.awk check_seq908_order.py seq908_order_fixture.c check_comment_integrity.py $(RECIPES)
+	@sed -n '/^bool daqifi_settings_LoadADCCalSettings/,/^}/p' $(SETTINGS_SRC) \
+	   > /tmp/.fw908_load.$$$$; \
+	 n=`grep -cE 'daqifi_settings_(Begin|End)CalWrite' /tmp/.fw908_load.$$$$`; \
+	 gen1=`grep -n 'daqifi_settings_BeginCalWrite' /tmp/.fw908_load.$$$$ | head -1 | cut -d: -f1`; \
+	 cpy=`grep -n '\.CalM = calArray' /tmp/.fw908_load.$$$$ | head -1 | cut -d: -f1`; \
+	 bank=`grep -n 'gActiveCalBank = type' /tmp/.fw908_load.$$$$ | head -1 | cut -d: -f1`; \
+	 gen2=`grep -n 'daqifi_settings_EndCalWrite' /tmp/.fw908_load.$$$$ | tail -1 | cut -d: -f1`; \
+	 rm -f /tmp/.fw908_load.$$$$; \
+	 test "$$n" = "2" && test -n "$$gen1" && test -n "$$cpy" && test -n "$$bank" \
+	   && test "$$gen1" -lt "$$cpy" && test "$$gen2" -gt "$$bank" \
+	  || { echo "ERROR: daqifi_settings_LoadADCCalSettings in $(SETTINGS_SRC) no"; \
+	       echo "       longer brackets its composite update with exactly one"; \
+	       echo "       daqifi_settings_BeginCalWrite BEFORE the coefficient copy"; \
+	       echo "       and one EndCalWrite AFTER gActiveCalBank is published."; \
+	       echo "       (found n=$$n gen1=$$gen1 copy=$$cpy bank=$$bank gen2=$$gen2)"; \
+	       echo "       Without the PRE-copy increment the generation never goes"; \
+	       echo "       odd, so a reader cannot see an update IN PROGRESS and"; \
+	       echo "       reports the old bank against the new coefficients --"; \
+	       echo "       the SHAPE_BANKCMP row of test_908_cal_source_seqlock.c."; \
+	       exit 1; }
+	@sed -n '/^DaqifiCalSource daqifi_settings_GetCalSource/,/^}/p' $(SETTINGS_SRC) \
+	   > /tmp/.fw908_rd.$$$$; \
+	 ok=1; \
+	 grep -qF '& 1u' /tmp/.fw908_rd.$$$$ || ok=0; \
+	 grep -qF 'gCalGeneration != genBefore' /tmp/.fw908_rd.$$$$ || ok=0; \
+	 rm -f /tmp/.fw908_rd.$$$$; \
+	 test "$$ok" = 1 \
+	  || { echo "ERROR: daqifi_settings_GetCalSource in $(SETTINGS_SRC) is missing"; \
+	       echo "       an arm of its seqlock read: it must REFUSE an odd"; \
+	       echo "       generation (& 1u) AND require the generation unchanged"; \
+	       echo "       across the scan. Either arm alone is insufficient --"; \
+	       echo "       the odd check misses a load that starts and finishes"; \
+	       echo "       during the scan, and the unchanged check misses one"; \
+	       echo "       already in flight when the scan begins."; \
+	       exit 1; }
+	@sed -n '/^DaqifiCalSource daqifi_settings_GetCalSource/,/^}/p' $(SETTINGS_SRC) \
+	   > /tmp/.fw908_yield.$$$$; \
+	 y=`grep -c 'vTaskDelay' /tmp/.fw908_yield.$$$$`; \
+	 rm -f /tmp/.fw908_yield.$$$$; \
+	 test "$$y" -ge 1 \
+	  || { echo "ERROR: daqifi_settings_GetCalSource in $(SETTINGS_SRC) retries"; \
+	       echo "       without yielding. It runs on a SCPI transport task at"; \
+	       echo "       priority 7; a bank load runs at priority 2, so spinning is"; \
+	       echo "       a priority inversion -- the writer it waits for cannot be"; \
+	       echo "       scheduled, every attempt sees the same odd generation, and"; \
+	       echo "       a suspended load turns real calibration into a permanent"; \
+	       echo "       source:\"none\". Yield (bounded) between attempts."; \
+	       exit 1; }
+	@for fn in ADCChanCalmSetClaimed ADCChanCalbSetClaimed; do \
+	   b=`$(call CNT_IN_FN_DEF,$(SCPIADC_SRC),$$fn,daqifi_settings_BeginCalWrite)`; \
+	   e=`$(call CNT_IN_FN_DEF,$(SCPIADC_SRC),$$fn,daqifi_settings_EndCalWrite)`; \
+	   test "$$b" = "1" && test "$$e" = "1" \
+	     || { echo "ERROR: $$fn in $(SCPIADC_SRC) does not bracket its CalM/CalB"; \
+	          echo "       store with daqifi_settings_BeginCalWrite/EndCalWrite"; \
+	          echo "       (found begin=$$b end=$$e, want 1 and 1)."; \
+	          echo "       ONE setter alone yields a genuine before-or-after, so"; \
+	          echo "       this looks exempt and is not: TWO setters let an"; \
+	          echo "       early-exiting identity scan read channel 0 as identity,"; \
+	          echo "       then one clears a later channel while the other sets"; \
+	          echo "       channel 0, and the scan concludes ALL identity -- a view"; \
+	          echo "       that held at no instant. See test_908's two-setter case."; \
+	          exit 1; }; \
+	 done
+	@sed -n '/^DaqifiCalSource daqifi_settings_GetCalSource/,/^}/p' $(SETTINGS_SRC) \
+	   > /tmp/.fw908_unk.$$$$; \
+	 nu=`grep -c 'DAQIFI_CAL_SOURCE_UNKNOWN' /tmp/.fw908_unk.$$$$`; \
+	 lastret=`grep -n 'return ' /tmp/.fw908_unk.$$$$ | tail -1 | cut -d: -f2-`; \
+	 rm -f /tmp/.fw908_unk.$$$$; \
+	 case "$$lastret" in *DAQIFI_CAL_SOURCE_UNKNOWN*) ok=1;; *) ok=0;; esac; \
+	 test "$$ok" = 1 && test "$$nu" = "1" \
+	  || { echo "ERROR: daqifi_settings_GetCalSource in $(SETTINGS_SRC) does not"; \
+	       echo "       end by returning DAQIFI_CAL_SOURCE_UNKNOWN."; \
+	       echo "       (last return was:$$lastret ; UNKNOWN mentions=$$nu, want 1)"; \
+	       echo "       That final return is the RETRIES-EXHAUSTED path: every"; \
+	       echo "       attempt saw a load in flight, so no coherent scan"; \
+	       echo "       completed and nothing is known about the coefficients."; \
+	       echo "       Returning DAQIFI_CAL_SOURCE_NONE there -- which is what"; \
+	       echo "       it did before r10 -- is not a cautious understatement,"; \
+	       echo "       it is the POSITIVE claim \"every channel is identity,"; \
+	       echo "       readings are unscaled\", asserted by a reader that never"; \
+	       echo "       looked. The state is reachable exactly while a bank is"; \
+	       echo "       LOADING, i.e. when real coefficients are most likely"; \
+	       echo "       present, so the worst answer was reachable in the case"; \
+	       echo "       that mattered most."; \
+	       echo "       Exactly ONE mention is required so UNKNOWN stays"; \
+	       echo "       unreachable from the scan-completed paths above: if it"; \
+	       echo "       can also be returned after a successful scan, then"; \
+	       echo "       'unknown' on the wire stops meaning 'the read did not"; \
+	       echo "       complete' and the value is no longer diagnostic."; \
+	       exit 1; }
+	@sed -n '/switch (daqifi_settings_GetCalSource/,/^    }/p' $(SCPI_IFACE_SRC) \
+	   > /tmp/.fw908_sw.$$$$; \
+	 nc=`grep -c 'case DAQIFI_CAL_SOURCE_' /tmp/.fw908_sw.$$$$`; \
+	 dflt=`grep 'default:' /tmp/.fw908_sw.$$$$`; \
+	 rm -f /tmp/.fw908_sw.$$$$; \
+	 case "$$dflt" in *unknown*) dok=1;; *) dok=0;; esac; \
+	 test "$$nc" = "4" && test "$$dok" = 1 \
+	  || { echo "ERROR: the identity.cal.source switch in $(SCPI_IFACE_SRC) must"; \
+	       echo "       name all FOUR DaqifiCalSource values explicitly and its"; \
+	       echo "       default arm must answer \"unknown\"."; \
+	       echo "       (found cases=$$nc want 4; default arm:$$dflt)"; \
+	       echo "       ⚠ THIS GUARD EXISTS BECAUSE -Wswitch CANNOT CATCH IT. A"; \
+	       echo "       switch with a default arm is exhaustive by definition, so"; \
+	       echo "       adding a value to the enum produces no warning -- the new"; \
+	       echo "       value is absorbed SILENTLY by whatever default says. The"; \
+	       echo "       pre-r10 form was exactly that: FACTORY, USER, and"; \
+	       echo "       default->\"none\", which would have reported the new"; \
+	       echo "       UNKNOWN state as \"none\" and reintroduced the very"; \
+	       echo "       collapse the fourth value was added to remove, while a"; \
+	       echo "       reviewer saw a switch that handled every case."; \
+	       echo "       The default must say \"unknown\" and not \"none\" because"; \
+	       echo "       that is the fail-safe direction: an enum value this code"; \
+	       echo "       cannot interpret is something it knows nothing about."; \
+	       exit 1; }
+	@$(CC) -fpreprocessed -E -P -x c - < $(SCPIADC_SRC) > /tmp/.fw908_fp.$$$$ 2>/dev/null; \
+	 tot=`grep -cE 'daqifi_settings_((Clear|Mark)FactoryCalMissing|PublishFactoryCal)\(' /tmp/.fw908_fp.$$$$`; \
+	 inref=`sed -n '/^static void RefreshFactoryCalPresence/,/^}/p' /tmp/.fw908_fp.$$$$ \
+	        | grep -cE 'daqifi_settings_((Clear|Mark)FactoryCalMissing|PublishFactoryCal)\('`; \
+	 val=`sed -n '/^static void RefreshFactoryCalPresence/,/^}/p' /tmp/.fw908_fp.$$$$ \
+	      | grep -c 'daqifi_settings_ValidateADCCalBank('`; \
+	 sav=`sed -n '/^static scpi_result_t CalSaveCommon/,/^}/p' /tmp/.fw908_fp.$$$$ \
+	      | grep -c 'RefreshFactoryCalPresence()'`; \
+	 lod=`sed -n '/^static scpi_result_t CalLoadCommon/,/^}/p' /tmp/.fw908_fp.$$$$ \
+	      | grep -c 'RefreshFactoryCalPresence()'`; \
+	 rm -f /tmp/.fw908_fp.$$$$; \
+	 test "$$tot" = "1" && test "$$inref" = "1" && test "$$val" = "1" \
+	   && test "$$sav" = "1" && test "$$lod" = "1" \
+	  || { echo "ERROR: factory_present is no longer derived from the PAGE by a"; \
+	       echo "       single writer in $(SCPIADC_SRC)."; \
+	       echo "       (presence writers: $$tot in the file, $$inref inside"; \
+	       echo "        RefreshFactoryCalPresence; ValidateADCCalBank in it:"; \
+	       echo "        $$val; RefreshFactoryCalPresence calls -- save: $$sav"; \
+	       echo "        load: $$lod. Want 1 / 1 / 1 / 1 / 1.)"; \
+	       echo "       ⛔ EQUAL COUNTS ARE THE POINT: every presence writer in the"; \
+	       echo "       file must be INSIDE the one helper. factory_present is a"; \
+	       echo "       claim about what is ON THE PAGE, and any other call site"; \
+	       echo "       would be deriving it from something else -- which is the"; \
+	       echo "       r13 defect: it came from SaveADCCalSettings's RETURN"; \
+	       echo "       VALUE, a claim about the WRITE. #1153's race (LAN:SAVE"; \
+	       echo "       takes no claim and shares gTempFflashBuffer) makes that"; \
+	       echo "       return true over a corrupt slot or false over an intact"; \
+	       echo "       one, and the flag then stays wrong in BOTH directions."; \
+	       echo "       The LOAD call site is pinned too: before r13 that path"; \
+	       echo "       touched the flag at all, so a stale 'missing' survived a"; \
+	       echo "       successful LOADFcal -- the one operation that proves the"; \
+	       echo "       page is valid."; \
+	       exit 1; }
+	@$(CC) -fpreprocessed -E -P -x c - < $(SCPIADC_SRC) > /tmp/.fw908_cmp.$$$$ 2>/dev/null; \
+	 bad=; \
+	 for fn in ADCChanCalmSetClaimed ADCChanCalbSetClaimed; do \
+	   seq=`awk -v fn=$$fn -f cal_compose_908.awk /tmp/.fw908_cmp.$$$$`; \
+	   test "$$seq" = "GEVXH" || bad="$$bad $$fn=[$$seq]"; \
+	 done; \
+	 rm -f /tmp/.fw908_cmp.$$$$; \
+	 test -z "$$bad" \
+	  || { echo "ERROR: a calibration setter in $(SCPIADC_SRC) does not COMPOSE"; \
+	       echo "       the generation bracket with the critical section as"; \
+	       echo "       G E V X H (begin / enter / store / exit / end)."; \
+	       echo "       Offending:$$bad"; \
+	       echo "       Read as: G=BeginCalWrite E=taskENTER_CRITICAL"; \
+	       echo "       V=the .CalM/.CalB store X=taskEXIT_CRITICAL"; \
+	       echo "       H=EndCalWrite, in SOURCE order, adjacent repeats"; \
+	       echo "       collapsed. An EMPTY sequence means the function"; \
+	       echo "       DEFINITION was not found, not that it is clean."; \
+	       echo "       ⚠ NEITHER EXISTING GUARD SET CAN SEE THIS, and the gap"; \
+	       echo "       was authored by the #1048 merge rather than by an edit,"; \
+	       echo "       so no diff line reveals it: cal_order_904.awk emits no"; \
+	       echo "       token for BeginCalWrite, so EVX scores the same whether"; \
+	       echo "       the bracket is outside the section, inside it, or gone;"; \
+	       echo "       and the 908 bracket check above counts begin/end without"; \
+	       echo "       regard to position. Each set is satisfied by the"; \
+	       echo "       arrangement the other was meant to exclude."; \
+	       echo "       Both orderings are load-bearing: the generation must"; \
+	       echo "       span the WHOLE write, or a reader samples an even"; \
+	       echo "       generation mid-write and believes it; and the critical"; \
+	       echo "       section must be INNERMOST around the store, or the"; \
+	       echo "       64-bit CalM/CalB pair can tear (#904)."; \
+	       exit 1; }
+	@$(PYTHON) check_comment_integrity.py $(SETTINGS_SRC) $(SCPIADC_SRC) $(SCPI_IFACE_SRC) \
+	  || { echo "ERROR: a firmware file this target's guards READ no longer has"; \
+	       echo "       intact comment structure, so it almost certainly does not"; \
+	       echo "       compile. See the line(s) above."; \
+	       echo "       ⚠ WHY THIS GUARD EXISTS: every other #908 source check"; \
+	       echo "       below reads these files with sed/grep/awk, and NOTHING in"; \
+	       echo "       tests/host COMPILES them. On 2026-10-27 a #define inserted"; \
+	       echo "       into the middle of a block comment closed it early and"; \
+	       echo "       stranded 13 lines at file scope; the firmware did not"; \
+	       echo "       build, and this suite reported 31 binaries / 318 tests /"; \
+	       echo "       0 failed with every position pin PASSING, because a pin"; \
+	       echo "       over grep line numbers is happy with invalid C."; \
+	       echo "       ⛔ A pass here is NOT a compile. Only a build is."; \
+	       exit 1; }
+	@$(PYTHON) check_seq908_order.py $(CC) seq908_order_fixture.c \
+	  || { echo "ERROR: the cal-source seqlock's ORDERING property failed."; \
+	       echo "       See the two lines above: the guard is differential, and"; \
+	       echo "       WHICH line failed decides what is wrong. A failure on"; \
+	       echo "       reader_barriered means the firmware property is broken;"; \
+	       echo "       a failure on reader_unbarriered means this compiler did"; \
+	       echo "       not reorder, so the other line proves nothing."; \
+	       exit 1; }
+	@sed -n '/^DaqifiCalSource daqifi_settings_GetCalSource/,/^}/p' $(SETTINGS_SRC) \
+	   > /tmp/.fw908_bar.$$$$; \
+	 g1=`grep -n 'genBefore = gCalGeneration' /tmp/.fw908_bar.$$$$ | head -1 | cut -d: -f1`; \
+	 b1=`grep -n 'CAL_BARRIER' /tmp/.fw908_bar.$$$$ | head -1 | cut -d: -f1`; \
+	 sc=`grep -n 'daqifi_settings_CalIsIdentity' /tmp/.fw908_bar.$$$$ | head -1 | cut -d: -f1`; \
+	 bk=`grep -n 'bank = gActiveCalBank' /tmp/.fw908_bar.$$$$ | head -1 | cut -d: -f1`; \
+	 b2=`grep -n 'CAL_BARRIER' /tmp/.fw908_bar.$$$$ | tail -1 | cut -d: -f1`; \
+	 g2=`grep -n 'gCalGeneration != genBefore' /tmp/.fw908_bar.$$$$ | head -1 | cut -d: -f1`; \
+	 nb=`grep -c 'CAL_BARRIER' /tmp/.fw908_bar.$$$$`; \
+	 rm -f /tmp/.fw908_bar.$$$$; \
+	 test "$$nb" = "2" && test -n "$$g1" && test -n "$$bk" && test -n "$$g2" \
+	   && test "$$g1" -lt "$$b1" && test "$$b1" -lt "$$sc" \
+	   && test "$$sc" -lt "$$bk" && test "$$bk" -lt "$$b2" \
+	   && test "$$b2" -lt "$$g2" \
+	  || { echo "ERROR: daqifi_settings_GetCalSource in $(SETTINGS_SRC) no longer"; \
+	       echo "       brackets its snapshot with exactly two CAL_BARRIER()s in"; \
+	       echo "       the required POSITIONS."; \
+	       echo "       (barriers=$$nb want 2; order read=$$g1 bar=$$b1 scan=$$sc"; \
+	       echo "        bank=$$bk bar=$$b2 check=$$g2, each must increase)"; \
+	       echo "       ⚠ THE FIXTURE GUARD ABOVE CANNOT CATCH THIS. It compiles"; \
+	       echo "       seq908_order_fixture.c, which is a MODEL -- it would keep"; \
+	       echo "       passing with the firmware's barriers deleted. Position is"; \
+	       echo "       pinned rather than presence because two barriers in the"; \
+	       echo "       wrong places constrain nothing: the second one is what"; \
+	       echo "       keeps the bank load above the closing generation read,"; \
+	       echo "       and a barrier after that read is free of charge."; \
+	       exit 1; }
+	@bb=`sed -n '/^void daqifi_settings_BeginCalWrite/,/^}/p' $(SETTINGS_SRC) \
+	      | grep -n 'gCalGeneration++\|CAL_BARRIER' | head -2 | cut -d: -f2- | tr -d ' \t' | paste -sd,`; \
+	 ee=`sed -n '/^void daqifi_settings_EndCalWrite/,/^}/p' $(SETTINGS_SRC) \
+	      | grep -n 'gCalGeneration++\|CAL_BARRIER' | head -2 | cut -d: -f2- | tr -d ' \t' | paste -sd,`; \
+	 case "$$bb" in gCalGeneration++*,CAL_BARRIER*) ok=1;; *) ok=0;; esac; \
+	 case "$$ee" in CAL_BARRIER*,gCalGeneration++*) ;; *) ok=0;; esac; \
+	 test "$$ok" = 1 \
+	  || { echo "ERROR: the generation bracket's own barriers are missing or"; \
+	       echo "       mis-ordered in $(SETTINGS_SRC)."; \
+	       echo "       BeginCalWrite must be increment-then-barrier (saw: $$bb)"; \
+	       echo "       EndCalWrite   must be barrier-then-increment (saw: $$ee)"; \
+	       echo "       They are MIRROR IMAGES, and swapping either one makes the"; \
+	       echo "       mark useless without making it absent: nothing may sink"; \
+	       echo "       below the ODD increment and nothing may rise above the"; \
+	       echo "       EVEN one, or a reader that correctly observes an even"; \
+	       echo "       generation can still see a partially-applied write."; \
+	       echo "       Marking an update does not help if the optimiser may"; \
+	       echo "       move the update out of the marks."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -o $(SEQ908_BIN) test_908_cal_source_seqlock.c
+
+# ---------------------------------------------------------------------------
+# PR firmware#1008 (issue #995): SCPI_GetCommandHistory must not hold the
+# shared response buffer. Re-applied on top of main during the 2026-10-28
+# refresh: this branch adds exactly ONE binary, so the merge took main's
+# file whole and re-applied this rule, rather than text-unioning a 700-line
+# conflict region. The run/clean note below records the measured counts.
+$(CMDHIST_BIN): test_995_cmdhistory_write_abort.c test_framework.h $(SCPI_IFACE_SRC) $(FW_RTOS_CFG) $(RECIPES)
+	@grep -qE '^#define[[:space:]]+SCPI_WRITE_MAX_RETRIES[[:space:]]+200[[:space:]]*$$' $(SCPI_IFACE_SRC) \
+	  || { echo "ERROR: SCPI_WRITE_MAX_RETRIES is no longer '200' in $(SCPI_IFACE_SRC)."; \
+	       echo "       Update FW_WRITE_MAX_RETRIES in test_995_cmdhistory_write_abort.c and re-derive its numbers."; \
+	       exit 1; }
+	@grep -qE '^#define[[:space:]]+SCPI_WRITE_RETRY_DELAY_MS[[:space:]]+5[[:space:]]*$$' $(SCPI_IFACE_SRC) \
+	  || { echo "ERROR: SCPI_WRITE_RETRY_DELAY_MS is no longer '5' in $(SCPI_IFACE_SRC)."; \
+	       echo "       Update FW_WRITE_RETRY_DELAY_MS in test_995_cmdhistory_write_abort.c and re-derive its numbers."; \
+	       exit 1; }
+	@grep -qE '^#define[[:space:]]+SCPI_CMDHISTORY_WRITE_BUDGET_MS[[:space:]]+2000U[[:space:]]*$$' $(SCPI_IFACE_SRC) \
+	  || { echo "ERROR: SCPI_CMDHISTORY_WRITE_BUDGET_MS is no longer '2000U' in $(SCPI_IFACE_SRC)."; \
+	       echo "       Update FW_CMDHISTORY_BUDGET_MS in test_995_cmdhistory_write_abort.c and re-derive its numbers."; \
+	       exit 1; }
+	@grep -qE '^#define[[:space:]]+configTICK_RATE_HZ[[:space:]]+\( \( TickType_t \) 1000 \)[[:space:]]*$$' $(FW_RTOS_CFG) \
+	  || { echo "ERROR: configTICK_RATE_HZ is no longer 1000 Hz in $(FW_RTOS_CFG) -- re-derive test_995's ms<->tick assumption."; \
+	       exit 1; }
+	@grep -qE '^#define[[:space:]]+configTICK_TYPE_WIDTH_IN_BITS[[:space:]]+TICK_TYPE_WIDTH_32_BITS[[:space:]]*$$' $(FW_RTOS_CFG) \
+	  || { echo "ERROR: configTICK_TYPE_WIDTH_IN_BITS is no longer 32-bit in $(FW_RTOS_CFG) -- re-derive test_995's wrap tests."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -o $(CMDHIST_BIN) test_995_cmdhistory_write_abort.c
+
+# ⛔⛔ #1084 / #1092: A BUTTON POWER-OFF MUST STICK.
+# test_1092_button_poweroff_latch.c models Power_UpdateState /
+# Power_HandleStandbyState / the button arm and runs every fixture through the
+# OLD and NEW shape, so each arm fails on the pre-fix code by construction.
+# PowerApi.c is not host-includable (definitions.h, BoardConfig.h, the BQ24297
+# driver, the WINC headers), so the guards below pin every structural claim the
+# model rests on. If one fails, the model describes firmware that no longer
+# exists and this build says so instead of passing a stale model green.
+#
+# Comment-STRIPPED via $(CC) -fpreprocessed -E wherever the token also appears
+# in the prose that explains the fix -- which, in these two files, it does for
+# every one of them.
+$(BUTTONLATCH_BIN): test_1092_button_poweroff_latch.c test_framework.h \
+                   $(FW_POWER_SRC) $(FW_UI_SRC) $(SCPI_INTERFACE_C) \
+                   $(FW_BQ_SRC) $(PIN1092_I2C) $(RECIPES)
+	@# PIN 1 -- the common DO_POWER_DOWN handler must NOT clear the request.
+	@# A NEGATIVE pin, so it is scoped to that handler's own body rather than
+	@# the file: there are five other legitimate `= NO_CHANGE` writes in
+	@# PowerApi.c and a file-wide grep could not tell them apart.
+	@$(CC) -fpreprocessed -E $(FW_POWER_SRC) 2>/dev/null \
+	   | awk '/requestedPowerState == DO_POWER_DOWN/{f=1} f{print} f&&/\}/{n++} n>=1{exit}' \
+	   > /tmp/.p1092a.$$$$; \
+	 test -s /tmp/.p1092a.$$$$ \
+	  || { echo "ERROR: could not extract the DO_POWER_DOWN handler from"; \
+	       echo "       $(FW_POWER_SRC) (#1092) -- this pin measures nothing."; \
+	       rm -f /tmp/.p1092a.$$$$; exit 1; }; \
+	 grep -q 'requestedPowerState = NO_CHANGE' /tmp/.p1092a.$$$$ \
+	  && { echo "ERROR: the common DO_POWER_DOWN handler clears"; \
+	       echo "       requestedPowerState again (#1092). That tells every"; \
+	       echo "       consumer no shutdown is pending while one is -- the LED"; \
+	       echo "       takeover and SCPI_PowerStatusGet's shutdown diagnostic"; \
+	       echo "       both read it -- and it restores the conflation, so a"; \
+	       echo "       poster of DO_POWER_DOWN that forgets the suppression"; \
+	       echo "       latch makes the STANDBY pass power the board UP instead"; \
+	       echo "       of down. Power_Down() clears it where it is serviced."; \
+	       rm -f /tmp/.p1092a.$$$$; exit 1; } || true; \
+	 rm -f /tmp/.p1092a.$$$$
+	@# PIN 2 -- Power_Down() is the executor and clears the request.
+	@$(CC) -fpreprocessed -E $(FW_POWER_SRC) 2>/dev/null \
+	   | awk '/^void Power_Down\(void\)/{f=1} f{print} f&&/^\}/{exit}' \
+	   > /tmp/.p1092b.$$$$; \
+	 test -s /tmp/.p1092b.$$$$ \
+	   && grep -q 'requestedPowerState = NO_CHANGE' /tmp/.p1092b.$$$$ \
+	  || { echo "ERROR: Power_Down() no longer clears requestedPowerState"; \
+	       echo "       (#1092). With PIN 1 forbidding the early clear, this is"; \
+	       echo "       the ONLY place it happens -- without it the request"; \
+	       echo "       stays DO_POWER_DOWN forever and every later pass"; \
+	       echo "       re-enters the power-down arm."; \
+	       rm -f /tmp/.p1092b.$$$$; exit 1; }; \
+	 rm -f /tmp/.p1092b.$$$$
+	@# PIN 3 -- the model's premises about the auto-promote gate: it reads the
+	@# request as NO_CHANGE, it also requires the latch to be clear, and it
+	@# re-arms the latch when VBUS is absent. The SECOND is the one that
+	@# refuted r2's framing, and the THIRD is what makes setting the latch
+	@# unconditionally harmless -- so both are load-bearing for the model.
+	@pp=`$(CC) -fpreprocessed -E $(FW_POWER_SRC) 2>/dev/null`; \
+	 printf '%s' "$$pp" | grep -q 'autoPowerOnUsb && pData->requestedPowerState == NO_CHANGE' \
+	  || { echo "ERROR: the auto-promote gate no longer reads the request as"; \
+	       echo "       NO_CHANGE (#1092). The model's whole premise."; exit 1; }; \
+	 printf '%s' "$$pp" | grep -q '!pData->autoPromotedThisVbusSession' \
+	  || { echo "ERROR: the auto-promote gate no longer consults the"; \
+	       echo "       suppression latch (#1092). That term is why the clear"; \
+	       echo "       is not reachable as the auto-promote defect today, and"; \
+	       echo "       the model's DEFECT A section says so. Without it the"; \
+	       echo "       latch fixes nothing and the correction is wrong."; exit 1; }; \
+	 printf '%s' "$$pp" | grep -q 'autoPromotedThisVbusSession = false' \
+	  || { echo "ERROR: Power_HandleStandbyState no longer re-arms the latch"; \
+	       echo "       when VBUS is absent (#1092). That re-arm is the ONLY"; \
+	       echo "       reason setting the latch unconditionally in the button"; \
+	       echo "       path is harmless -- without it a battery-only press"; \
+	       echo "       would suppress auto-promote forever."; exit 1; }
+	@# PIN 4/5 -- BOTH posters of DO_POWER_DOWN set the suppression latch from
+	@# a FRESH PHY read, never from the CACHED pgStat.
+	@#
+	@# ⛔ THE RULE CHANGED IN r6 AND SO DID THIS PIN. Earlier revisions demanded
+	@# a literal `= true`, because the then-current rule was "set it
+	@# unconditionally and let the standby pass re-arm it". r5 showed that rule
+	@# is unfixable in principle: it depends on a later pass OBSERVING VBUS
+	@# absent, and a battery-only press with USB plugged in before the next pass
+	@# means no such observation ever happens. The latch is now decided at the
+	@# moment of the press -- latch = "is VBUS present right now" -- so a
+	@# constant is exactly what must NOT be there.
+	@#
+	@# What stays forbidden is the CACHE: `= pgStat` is the r1 defect and
+	@# `if (pgStat)` the r2 residual, and both read a value that can be stale in
+	@# either direction. The r1/r2 defect was never "a variable", it was "the
+	@# wrong source".
+	@#
+	@# ⛔ MATCHED OVER THE FLATTENED STATEMENT, NOT PER LINE. The r6 assignment
+	@# does not fit in 80 columns, so it spans two lines -- and the previous
+	@# negative arm (`grep -qE '... = [^t]'`) would have passed VACUOUSLY on it,
+	@# because with the `=` last on its line there is no character after it for
+	@# the pattern to reject. A negative pin that cannot see its subject reports
+	@# success. Flattening newlines to spaces makes every arm here independent
+	@# of where the statement happens to wrap.
+	@for src in $(FW_UI_SRC) $(SCPI_INTERFACE_C); do \
+	   flat=`$(CC) -fpreprocessed -E $$src 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	   case "$$flat" in \
+	     *autoPromotedThisVbusSession*) ;; \
+	     *) echo "ERROR: $$src no longer writes the AUTOOn suppression latch"; \
+	        echo "       at all (#1084). With AUTOOn on and VBUS present the"; \
+	        echo "       STANDBY pass auto-promotes the board straight back up,"; \
+	        echo "       undoing the power-off. This pin found NO write, so it"; \
+	        echo "       is not measuring a changed rule -- the writer is gone."; \
+	        exit 1;; \
+	   esac; \
+	   case "$$flat" in \
+	     *"autoPromotedThisVbusSession = pData->BQ24297Data.status.pgStat"*|\
+	     *"autoPromotedThisVbusSession = gpPowerData->BQ24297Data.status.pgStat"*|\
+	     *"autoPromotedThisVbusSession = pPowerData->BQ24297Data.status.pgStat"*) \
+	        echo "ERROR: $$src sets the suppression latch from the CACHED"; \
+	        echo "       pgStat (#1092 round 1). The cache can be stale in"; \
+	        echo "       EITHER direction: a stale FALSE writes false and"; \
+	        echo "       cancels the very shutdown this exists to make stick."; \
+	        echo "       Use Power_IsVbusPresentFresh() -- same question, read"; \
+	        echo "       from the PHY, cannot be stale."; \
+	        exit 1;; \
+	   esac; \
+	   case "$$flat" in \
+	     *"if (gpPowerData->BQ24297Data.status.pgStat) { gpPowerData->autoPromotedThisVbusSession"*) \
+	        echo "ERROR: $$src gates the latch on the cached pgStat again"; \
+	        echo "       (#1092 round 2). A stale-FALSE reading leaves the"; \
+	        echo "       latch clear, Power_Tasks refreshes pgStat to true, and"; \
+	        echo "       the next STANDBY pass auto-promotes -- the shutdown is"; \
+	        echo "       undone. Decide at the press from the PHY instead."; \
+	        exit 1;; \
+	   esac; \
+	   case "$$flat" in \
+	     *"autoPromotedThisVbusSession = Power_IsVbusPresentFresh();"*) ;; \
+	     *) echo "ERROR: $$src does not set the AUTOOn suppression latch from"; \
+	        echo "       Power_IsVbusPresentFresh() (#1092 r6). The latch must"; \
+	        echo "       record whether VBUS was present AT THE MOMENT of the"; \
+	        echo "       power-off request. A constant cannot: set true, a"; \
+	        echo "       battery-only press suppresses a later plug-in unless"; \
+	        echo "       some pass happens to observe VBUS absent first, and r5"; \
+	        echo "       proved none is guaranteed. Set false, the shutdown is"; \
+	        echo "       undone outright."; \
+	        exit 1;; \
+	   esac; \
+	 done
+	@# PIN 5b -- the fresh read must stay NON-BLOCKING, because it is now called
+	@# from the button path and from a SCPI handler. If it ever grew an I2C read
+	@# it would put an unbounded wait on the press path; PIN 7 guards the
+	@# shutdown pass, and this guards the accessor itself.
+	@pp=`$(CC) -fpreprocessed -E $(FW_POWER_SRC) 2>/dev/null`; \
+	 printf '%s' "$$pp" \
+	   | awk '/^bool Power_IsVbusPresentFresh\(void\)/{f=1} f{print} f&&/^\}/{exit}' \
+	   > /tmp/.p1092g.$$$$; \
+	 test -s /tmp/.p1092g.$$$$ \
+	  || { echo "ERROR: Power_IsVbusPresentFresh() not found in"; \
+	       echo "       $(FW_POWER_SRC) (#1092 r6) -- both latch posters call"; \
+	       echo "       it, so this pin measures nothing and must not pass."; \
+	       rm -f /tmp/.p1092g.$$$$; exit 1; }; \
+	 grep -qE 'BQ24297_(Read|Write)_I2C|DRV_I2C_|portMAX_DELAY|OSAL_WAIT_FOREVER' \
+	      /tmp/.p1092g.$$$$ \
+	  && { echo "ERROR: Power_IsVbusPresentFresh() can now BLOCK (#1092 r6)."; \
+	       echo "       It is called from the button path and from the SCPI"; \
+	       echo "       POWer:STATe handler, and the whole point of it is that"; \
+	       echo "       it reads one USB PHY register and cannot wait. Keep the"; \
+	       echo "       I2C and the mutex in Power_UpdateStatusFromGPIO()."; \
+	       rm -f /tmp/.p1092g.$$$$; exit 1; } || true; \
+	 rm -f /tmp/.p1092g.$$$$
+	@# PIN 6 -- r4: the re-arm must be OUTSIDE the auto-promote gate, and the
+	@# handler must refresh VBUS before either. ⛔ THIS IS AN ORDER PROPERTY,
+	@# so PIN 3's by-name grep cannot express it: `= false` is present in BOTH
+	@# the r3 shape (re-arm inside the gate, where a pending DO_POWER_DOWN
+	@# makes it unreachable) and the r4 shape, and PIN 3 passes on both. The
+	@# position IS the fix, so the position is what is pinned -- plus an
+	@# exactly-one count, or a re-arm re-added inside the gate would satisfy
+	@# an order check that only looked at the first match.
+	@$(CC) -fpreprocessed -E $(FW_POWER_SRC) 2>/dev/null \
+	   | awk '/^static void Power_HandleStandbyState\(void\)/{f=1} f{print} f&&/^\}/{exit}' \
+	   > /tmp/.p1092f.$$$$; \
+	 test -s /tmp/.p1092f.$$$$ \
+	  || { echo "ERROR: could not extract Power_HandleStandbyState from"; \
+	       echo "       $(FW_POWER_SRC) (#1092 r4) -- this pin measures nothing."; \
+	       rm -f /tmp/.p1092f.$$$$; exit 1; }; \
+	 n=`grep -c 'autoPromotedThisVbusSession = false' /tmp/.p1092f.$$$$`; \
+	 test "$$n" = "1" \
+	  || { echo "ERROR: expected exactly ONE re-arm of the AUTOOn latch in"; \
+	       echo "       Power_HandleStandbyState, found $$n (#1092 r4). Two"; \
+	       echo "       re-arms let one sit inside the auto-promote gate --"; \
+	       echo "       where a pending DO_POWER_DOWN makes it unreachable --"; \
+	       echo "       while the order check below still passes on the other."; \
+	       rm -f /tmp/.p1092f.$$$$; exit 1; }; \
+	 r=`grep -n 'autoPromotedThisVbusSession = false' /tmp/.p1092f.$$$$ | cut -d: -f1`; \
+	 g=`grep -n 'autoPowerOnUsb &&' /tmp/.p1092f.$$$$ | head -1 | cut -d: -f1`; \
+	 v=`grep -n 'Power_RefreshVbusFromPhy' /tmp/.p1092f.$$$$ | head -1 | cut -d: -f1`; \
+	 test -n "$$g" && test -n "$$v" \
+	  || { echo "ERROR: Power_HandleStandbyState no longer contains the"; \
+	       echo "       auto-promote gate and/or a Power_RefreshVbusFromPhy()"; \
+	       echo "       entry refresh (#1092 r4b). The refresh must be the"; \
+	       echo "       PHY-ONLY helper: the full Power_UpdateStatusFromGPIO()"; \
+	       echo "       reaches BQ24297_Read_I2C and must never precede"; \
+	       echo "       Power_Down() -- see PIN 7."; \
+	       rm -f /tmp/.p1092f.$$$$; exit 1; }; \
+	 test "$$r" -lt "$$g" \
+	  || { echo "ERROR: the AUTOOn latch re-arm is INSIDE the auto-promote"; \
+	       echo "       gate again (#1092 r4: line $$r vs gate $$g). That gate"; \
+	       echo "       requires requestedPowerState == NO_CHANGE, so on the"; \
+	       echo "       shutdown pass -- where the request is still pending,"; \
+	       echo "       because PIN 1 forbids the early clear -- the re-arm"; \
+	       echo "       never runs. A battery-only long-press held until USB"; \
+	       echo "       arrives then strands the board in STANDBY for ever."; \
+	       echo "       A latch set by a press must be cleared by the FIRST"; \
+	       echo "       observation of VBUS absent, whichever pass makes it."; \
+	       rm -f /tmp/.p1092f.$$$$; exit 1; }; \
+	 test "$$v" -lt "$$r" \
+	  || { echo "ERROR: Power_HandleStandbyState decides the latch re-arm"; \
+	       echo "       before refreshing VBUS (#1092 r4: refresh $$v vs"; \
+	       echo "       re-arm $$r). The re-arm would then read a CACHED"; \
+	       echo "       pgStat, and a stale FALSE and a truthful FALSE are"; \
+	       echo "       indistinguishable from the cache while demanding"; \
+	       echo "       OPPOSITE actions: the stale one must not clear the"; \
+	       echo "       latch (r2 residual), the truthful one must (r3"; \
+	       echo "       regression). The fresh PHY read is what makes the"; \
+	       echo "       discriminator sound; no predicate over the cache can."; \
+	       echo "       It must be Power_RefreshVbusFromPhy(), not the full"; \
+	       echo "       status refresh -- that one does I2C (PIN 7)."; \
+	       rm -f /tmp/.p1092f.$$$$; exit 1; }; \
+	 rm -f /tmp/.p1092f.$$$$
+	@# PIN 7 -- r4b: nothing that can block unboundedly may run on the
+	@# shutdown pass before Power_Down(). A CALL-GRAPH pin, not a grep: r4
+	@# hoisted Power_UpdateStatusFromGPIO() to the handler's entry for a fresh
+	@# VBUS reading, and that put BQ24297_Read_I2C(REG08) -- I2C mutex with
+	@# portMAX_DELAY, then a blocking transfer -- ahead of the power-down, so a
+	@# stuck bus would leave the rails and the MCU self-hold ON. The function's
+	@# NAME gives none of that away; the I2C is two calls down, which is why
+	@# this derives the dangerous set from the callees transitively.
+	@# Its own self-test runs FIRST, so a pin that has stopped working cannot
+	@# report a pass -- including the arm that proves it accepts main's shape
+	@# (an unconditional blocking call AFTER Power_Down is fine).
+	@$(PYTHON) $(PIN1092_I2C) --self-test >/dev/null \
+	  || { echo "ERROR: $(PIN1092_I2C) --self-test FAILED. The #1092 r4b"; \
+	       echo "       blocking-call pin is broken, so its verdict on the"; \
+	       echo "       firmware below would be meaningless. Fix the pin."; \
+	       $(PYTHON) $(PIN1092_I2C) --self-test; exit 1; }
+	@$(PYTHON) $(PIN1092_I2C) --power-src $(FW_POWER_SRC) --bq-src $(FW_BQ_SRC)
+	$(CC) $(CFLAGS) -o $(BUTTONLATCH_BIN) test_1092_button_poweroff_latch.c
+
+
+# =====================================================================
+# #1201: StopRequestedSince() -- the ONE stop-request predicate.
+#
+# TWO INSTRUMENTS, because the property splits in two and one tool cannot do
+# both halves honestly:
+#
+#   $(STOP1201_BIN)  compiles the REAL predicate, spliced verbatim out of
+#                    SCPIInterface.c, and tests its LOGIC -- in particular the
+#                    claim that each of its three terms covers a case the other
+#                    two cannot, which until #1201 was asserted in prose in
+#                    three separate places because the test was copy-pasted.
+#                    ⭐ Not a model. Almost every other SCPIInterface.c test
+#                    here has to be one (the file is 10,000+ lines and pulls in
+#                    FreeRTOS, Harmony, the WINC driver, nanopb and libscpi, so
+#                    it is not host-includable); this predicate is six lines
+#                    over two file-scope globals with no includes of its own, so
+#                    it escapes that and is tested as itself.
+#
+#   $(PIN1201)       checks the WIRING, which no host test can see: that the
+#                    predicate takes no critical section of its own, that all
+#                    four call sites ask it rather than re-typing the three
+#                    terms, and -- the complement, because it is the easy wrong
+#                    fix -- that the two PIN sites still read the globals
+#                    directly, since pinning is not the predicate.
+#
+# Its own --self-test runs FIRST, so a pin that has stopped working cannot
+# report a pass. Ten arms, three of which exist only to prove the comment
+# stripper is not the weak link: the source prose around this fix names every
+# identifier the checks look for, so a raw grep would be satisfied by the
+# paragraphs EXPLAINING the fix rather than by the fix. That is the failure mode
+# this directory has hit most often.
+#
+# $(RECIPES) is in the prerequisites because a guard re-run only when its
+# SUBJECT changes is not re-run when the GUARD changes.
+STOP1201_BIN := run_1201_tests
+STOP1201_GEN := gen_1201_stop_predicate.h
+STOP1201_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
+PIN1201      := check_1201_predicate_wiring.py
+
+$(STOP1201_BIN): test_1201_stop_requested_since.c test_framework.h \
+                 $(STOP1201_SRC) $(PIN1201) $(RECIPES)
+	@$(PYTHON) $(PIN1201) --self-test >/dev/null \
+	  || { echo "ERROR: $(PIN1201) --self-test FAILED, so its verdict on the"; \
+	       echo "       firmware below would be meaningless. Fix the pin"; \
+	       echo "       before reading anything it says about #1201."; \
+	       $(PYTHON) $(PIN1201) --self-test; exit 1; }
+	@$(PYTHON) $(PIN1201) --src $(STOP1201_SRC)
+	@# Splice the REAL predicate. The range is its signature line through the
+	@# next line starting in column 0 with '}', i.e. the whole function. The
+	@# bound is deliberately LOOSE: a tight line count would fail the BUILD on
+	@# the very source changes this binary is meant to catch by RUNNING the
+	@# code, turning a behavioural verdict back into a text-shape one (the
+	@# #981 lesson, which cost two review rounds there).
+	@sed -n '/^static inline bool StopRequestedSince(uint32_t pinnedGen, bool pinnedActive,/,/^}/p' \
+	     $(STOP1201_SRC) | tr -d '\r' > $(STOP1201_GEN)
+	@lines=`wc -l < $(STOP1201_GEN) | tr -d ' '`; \
+	 last=`tail -1 $(STOP1201_GEN) | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 4 && test "$$lines" -le 40 && test "$$last" = "}" \
+	  || { echo "ERROR: could not splice StopRequestedSince() out of"; \
+	       echo "       $(STOP1201_SRC): got $$lines line(s) ending in '$$last'."; \
+	       echo "       0 lines means the signature was reworded or is no"; \
+	       echo "       longer at column 0; a run to EOF means its closing"; \
+	       echo "       brace left column 0. Either way"; \
+	       echo "       test_1201_stop_requested_since.c would compile against"; \
+	       echo "       nothing, and a test that tests nothing must not pass."; \
+	       rm -f $(STOP1201_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(STOP1201_BIN) test_1201_stop_requested_since.c
+
+# #936: SYST:STOR:SD:BENCHmark must CHECK the arm's suspend-refusal. Like
+# $(BENCH_BIN) and $(SUSPEND_BIN), SCPIStorageSD.c is not host-compilable
+# (FreeRTOS + libscpi + Harmony + the board graph), so test_936 re-implements
+# the refusal branch's SHAPE against mocks and carries its own negative
+# control. A model is a COPY, so the model cannot be what makes this
+# two-sided -- these two greps are. They read the REAL source and fail the
+# BUILD, not just the test.
+#
+# ⛔ THE SYMBOL APPEARS IN THAT FUNCTION'S OWN PROSE, so a plain symbol grep
+# is a PROXY and would be defeated exactly as $(BIN970)'s pin v1 was. Measured
+# on this file: 4 raw matches at the pre-fix revision and 3 on main, against
+# ONE real call site in both. So the pins ask the COMPILER to strip comments
+# ($(CC) -fpreprocessed -E, which removes them without resolving any include)
+# and flatten newlines before matching, per the mechanism that replaced the
+# two hand-rolled regexes above.
+#
+#   1. The arm's return is NOT DISCARDED. A call site counts as discarded only
+#      when there is nothing but whitespace between the previous `;{}` and the
+#      call -- i.e. the statement IS the bare call. Requires ZERO. Measured:
+#      4e5e5c592^ (pre-fix) scores 1 and FAILS the build; main scores 0.
+#
+#      ⛔ THE FIRST VERSION OF THIS PIN ASKED WHETHER THE CALL WAS PRECEDED BY
+#      `=`, AND WOULD HAVE RED A CORRECT TREE. `if (!sd_card_manager_...(c))`
+#      checks the return perfectly well and has no `=`, so inlining the call --
+#      a legitimate refactor -- would have failed the build. Caught by asking
+#      "could a CORRECT change break this pin?" before shipping it. The
+#      whitespace-only form accepts all four shapes that check the return
+#      (local, const local, inlined `if`, `== false`) and reds only the bare
+#      statement, which is the actual defect.
+#
+#   2. The refusal is REPORTED. Pin 1 alone passes on a tree that checks the
+#      return and then does nothing operator-visible with it. This pin requires
+#      the refusal's log line to be present in the comment-stripped source.
+#      Measured: main 1, pre-fix 0 -- so this pin is independently two-sided.
+#
+#      It deliberately pins the user-facing MESSAGE rather than the local
+#      `benchArmed`. An earlier version counted references to that identifier
+#      and required two, which breaks on the inlined shape above (no local at
+#      all, zero references) -- the same false-alarm trap as pin 1 v1, one line
+#      apart. A log string is behaviour, and this one is the only channel an
+#      operator has for distinguishing "the SD task is not running" from "your
+#      card is incompatible", which is the entire point of #936.
+#
+$(ARMREFUSE_BIN): test_936_bench_arm_refusal.c test_framework.h $(SD_BENCH_SRC) $(RECIPES)
+	@discarded=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null \
+	   | tr '\n' ' ' \
+	   | grep -coE '[;{}][[:space:]]*sd_card_manager_UpdateSettingsForPlainWrite[[:space:]]*\(' \
+	   || true`; \
+	if [ "$$discarded" != "0" ]; then \
+	   echo "FAIL: #936 pin 1 -- SCPIStorageSD.c has $$discarded call site(s) of"; \
+	   echo "      sd_card_manager_UpdateSettingsForPlainWrite() reached as a BARE"; \
+	   echo "      STATEMENT, so its return is discarded. That is the pre-#936 shape:"; \
+	   echo "      the arm can be refused by the #589 suspend gate, and an unchecked"; \
+	   echo "      refusal falls into the file-ready wait loop, burns its whole"; \
+	   echo "      timeout, and then blames the CARD for an SD task that was never"; \
+	   echo "      running. Checking the return in an if() is fine; dropping it is not."; \
+	   echo "      test_936_bench_arm_refusal.c models the required shape; read both."; \
+	   exit 1; \
+	fi
+	@reported=`$(CC) -fpreprocessed -E $(SD_BENCH_SRC) 2>/dev/null \
+	   | grep -c 'SD:BENCH - could not arm the operation' || true`; \
+	if [ "$$reported" -lt 1 ]; then \
+	   echo "FAIL: #936 pin 2 -- the refused arm is no longer REPORTED."; \
+	   echo "      SCPIStorageSD.c has no \"SD:BENCH - could not arm the operation\""; \
+	   echo "      log line. Pin 1 only proves the return is not thrown away; this"; \
+	   echo "      one proves an operator can still tell \"the SD task is not"; \
+	   echo "      running\" from \"your card is incompatible\", which is what #936"; \
+	   echo "      exists to make distinguishable."; \
+	   exit 1; \
+	fi
+	$(CC) $(CFLAGS) -o $(ARMREFUSE_BIN) test_936_bench_arm_refusal.c
+
+# #1160: does a REFUSED SD arm EXIT the handler? Compiles and RUNS the real text
+# of every arm site (six handlers whole, the SD:BENCHmark and SYST:STR:START arms
+# as slices) against host stand-ins, then proves the cases can fail by running the
+# four unchecked shapes (bare call, (void) cast, captured-never-tested, guard whose
+# branch does not exit) as mutants of each site. See check_1160_arm_exit.py -- the
+# extraction, the mutants and the per-region sha256 drift pin all live there, so
+# there is ONE extraction rule and it fails loudly (exit 2 = REFUSED, never a pass).
+ARMEXIT_BIN := run_1160_tests
+# fw#1265: defined HERE, ahead of its first use as a prerequisite (see the
+# README on why a later definition would silently drop the dependency). The
+# #1160 scaffold includes this header for the handler's tag parser.
+SDGETFRAME_HDR := ../../firmware/src/services/sd_card_services/sd_get_frame.h
+$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES) $(SDGETFRAME_HDR)
+	python3 check_1160_arm_exit.py --out $(ARMEXIT_BIN)
+
+# fw#1265: the TAGGED SD:GET. Two binaries, both published only after every one
+# of their mutants is killed (a case that cannot fail is not a case).
+#  - SDGETFRAME_BIN: the REAL sd_get_frame.h (header-only, no firmware
+#    dependencies) driven by a scripted file and transport: header and block
+#    framing, exact length, zero padding on a short read ending
+#    `FAILED read <k>`, `FAILED size <k>` on a size change, the OK path, the
+#    open/buffer failures, abort, a transport that stops, and tag parsing (0,
+#    negative, malformed, out of range). check_1265_mutants.py recompiles it
+#    against 16 mutants of the header.
+#  - SDGETHANDLER_BIN: the REAL text of SCPI_StorageSDGetData, extracted from
+#    SCPIStorageSD.c, against host stand-ins: the tag at the command boundary,
+#    absent = untagged, tag 0 a real tag, the tagged-GET refusal while a stream
+#    runs (no claim, no arm), an untagged GET during a stream unchanged.
+#    10 mutants of the handler text.
+# Neither covers the SD task's glue in sd_card_manager.c (FreeRTOS + FatFs); the
+# untagged statements there are unchanged, and the diff shows it.
+SDGETFRAME_BIN := run_1265_frame_tests
+SDGETHANDLER_BIN := run_1265_handler_tests
+$(SDGETFRAME_BIN): check_1265_mutants.py test_1265_sd_get_frame.c test_framework.h $(SDGETFRAME_HDR) $(RECIPES)
+	python3 check_1265_mutants.py --out $(SDGETFRAME_BIN)
+$(SDGETHANDLER_BIN): check_1265_sd_get_handler.py test_1265_sd_get_handler.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(RECIPES)
+	python3 check_1265_sd_get_handler.py --out $(SDGETHANDLER_BIN)
+
+# fw#1265 round 2: the same handler text behind the REAL libscpi lexer and
+# parser. The stand-in SCPI_Parameter above replays what libscpi's source says;
+# it could not show that a trailing comma (`"f.csv",5,`) collapses the whole
+# parameter list so that both optional reads report "absent" (the r1 audit
+# finding). This binary feeds LITERAL lines through SCPI_Input -> SCPI_Parse
+# (LIBSCPI_SRCS, the list and the defines SCPI999_BIN uses) and observes what
+# the handler arms. check_1265_sd_get_parse.py publishes it only after all of
+# its mutants are killed.
+SDGETPARSE_BIN := run_1265_parse_tests
+$(SDGETPARSE_BIN): check_1265_sd_get_parse.py test_1265_sd_get_parse.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SDGETFRAME_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES) $(SCPI_DISPATCH_STUB)
+	python3 check_1265_sd_get_parse.py --out $(SDGETPARSE_BIN)
+
+# fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport
+# starts it when its command LINE has ended, so the header cannot land inside
+# the line's own output (the r3 audit's prompt-inside-the-block finding). Two
+# halves, both in the handler/parse binaries above (the pending record, the
+# release and every resolve path, with compound lines through the real libscpi
+# parser), and this one: the REAL microrl.c, whose order (execute, the prompt,
+# line_done) and once-per-line behaviour the release depends on, plus the
+# registration in each transport. check_1265_microrl.py reads microrl.c/.h,
+# config.h, UsbCdc.c and wifi_tcp_server.c, so each is a prerequisite.
+MICRORL_SRC_DIR := ../../firmware/src/libraries/microrl/src
+MICRORL1265_BIN := run_1265_microrl_tests
+$(MICRORL1265_BIN): check_1265_microrl.py test_1265_microrl_line_done.c test_framework.h hash_function.py $(CDEF) $(MICRORL_SRC_DIR)/microrl.c $(MICRORL_SRC_DIR)/microrl.h $(MICRORL_SRC_DIR)/config.h ../../firmware/src/services/UsbCdc/UsbCdc.c ../../firmware/src/services/wifi_services/wifi_tcp_server.c $(RECIPES)
+	python3 check_1265_microrl.py --out $(MICRORL1265_BIN)
+
+# #1248: SYSTem:LOG? must not lose a record to a short write. Two layers of
+# REAL code: LogRing.h is included unchanged, and LogMessageDump is spliced
+# out of Logger.c (not host-includable: FreeRTOS + libscpi + xc.h) and compiled
+# against test_1248_log_ring.c's prelude -- a stub transport and mutex, and a
+# counting Logger_ResetOneShots -- so "a short write keeps the record" and
+# "one-shots reset only on a complete dump" run against the shipped function.
+# Both sizes are read out of Logger.h, never hand-copied: the 64/64 case is the
+# one the coordinator asked for, and a stale capacity would test another ring.
+LOGRING1248_BIN := run_1248_tests
+LOGRING1248_GEN := gen_1248_log_dump.h
+LOGGER_SRC      := ../../firmware/src/Util/Logger.c
+LOG_MAX_ENTRIES := $(shell sed -n 's/^[[:space:]]*#define[[:space:]]\{1,\}LOG_MAX_ENTRY_COUNT[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' ../../firmware/src/Util/Logger.h | head -1)
+
+$(LOGRING1248_BIN): test_1248_log_ring.c test_framework.h $(FW_UTIL)/LogRing.h \
+                    $(LOGGER_SRC) $(LOGGER_HDR) $(RECIPES)
+	@test -n '$(LOG_MAX_ENTRIES)' && test -n '$(LOG_MSG_SIZE)' \
+	  || { echo "ERROR: could not read LOG_MAX_ENTRY_COUNT / LOG_MESSAGE_SIZE"; \
+	       echo "       out of Logger.h; test_1248 would size the ring wrong."; \
+	       exit 1; }
+	@sed -n '/^bool LogMessageDump(scpi_t \* context) {/,/^}/p' $(LOGGER_SRC) \
+	     | tr -d '\r' > $(LOGRING1248_GEN)
+	@lines=`wc -l < $(LOGRING1248_GEN) | tr -d ' '`; \
+	 last=`tail -1 $(LOGRING1248_GEN) | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 10 && test "$$lines" -le 120 && test "$$last" = "}" \
+	  || { echo "ERROR: could not splice LogMessageDump() out of"; \
+	       echo "       $(LOGGER_SRC): got $$lines line(s) ending in '$$last'."; \
+	       echo "       Its signature was reworded or left column 0; a test"; \
+	       echo "       that compiles against nothing must not pass."; \
+	       rm -f $(LOGRING1248_GEN); exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -DLOG_MAX_ENTRY_COUNT=$(LOG_MAX_ENTRIES) \
+	      -DLOG_MESSAGE_SIZE=$(LOG_MSG_SIZE) -o $(LOGRING1248_BIN) test_1248_log_ring.c
+
+# #881: a WINC message the host cannot read or parse must still get RX done,
+# or the WINC goes silent until reset. Builds the REAL m2m_hif.c (included
+# into the test, because its register addresses are file-private) against a
+# fake WINC register file. Stubs in stubs/hif_881 replace OSAL, Logger and the
+# Harmony definitions.h that wdrv_winc_debug.h would otherwise pull in.
+HIF881_BIN  := run_881_tests
+HIF881_DIR  := ../../firmware/src/config/default/driver/winc
+HIF881_INC  := -Istubs/hif_881 -Istubs/sdspi_1217 -I$(HIF881_DIR)/drv/driver \
+               $(addprefix -I,$(shell find $(HIF881_DIR)/include -type d))
+$(HIF881_BIN): test_881_hif_rx_done.c test_framework.h $(HIF881_DIR)/drv/driver/m2m_hif.c \
+               stubs/hif_881/osal/osal.h stubs/hif_881/Util/Logger.h stubs/hif_881/definitions.h
+	$(CC) $(CFLAGS) $(HIF881_INC) -o $@ test_881_hif_rx_done.c
+
+# #881 (codex r4 on #1259): the same RX done, through the REAL layers above and
+# below m2m_hif.c -- nmbus.c, nmspi.c (whose retry loop resends a write whose
+# response was lost) and socket.c (which drops the app callback when
+# hif_receive() fails). The fake sits at WDRV_WINC_SPISend/Receive and plays
+# the WINC's side of the SPI protocol. stubs/hif_881_spi replaces the two
+# Harmony headers nmspi.c includes.
+HIF881SPI_BIN := run_881_spi_tests
+HIF881SPI_SRC := $(addprefix $(HIF881_DIR)/drv/,driver/m2m_hif.c driver/nmbus.c driver/nmspi.c socket/socket.c)
+$(HIF881SPI_BIN): test_881_spi_socket.c test_framework.h $(HIF881SPI_SRC) \
+                  stubs/hif_881/osal/osal.h stubs/hif_881/Util/Logger.h stubs/hif_881/definitions.h \
+                  stubs/hif_881_spi/wdrv_winc_common.h stubs/hif_881_spi/wdrv_winc_spi.h
+	$(CC) $(CFLAGS) -Istubs/hif_881_spi $(HIF881_INC) -I$(HIF881_DIR)/drv/socket -o $@ test_881_spi_socket.c
+
+# #881 (codex r4/r5 on #1259): nothing may re-arm a WINC hard reset after
+# LAN:POWer 0 -- not the HIF layer's reset request, not iperf2's auto-reset,
+# not LAN:HRESet. wifi_manager.c and iperf2.c are not host-includable, so the
+# functions involved are spliced out of BOTH (same technique as
+# $(LOGRING1248_GEN)) -- including the real Iperf2_Stop()/MaybeAutoReset(),
+# where the r5 finding lived -- and compiled against test_881_wifi_reset.c's
+# prelude. Each must be found exactly once and end in a closing brace, or the
+# build fails: a test that compiles against nothing must not pass.
+WIFI881_BIN := run_881_wifi_tests
+WIFI881_GEN := gen_881_wifi_reset.h
+IPERF2_SRC  := ../../firmware/src/services/wifi_services/iperf2/iperf2.c
+WIFI881_FNS := 'static bool ArmHardResetLocked(void) {' \
+               'static hard_reset_result_t HardResetImpl(void) {' \
+               'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
+               'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {'
+IPERF881_FNS := 'static void MaybeAutoReset(void) {' 'void Iperf2_Stop(void) {'
+$(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_SRC) $(RECIPES)
+	@rm -f $(WIFI881_GEN); \
+	 splice() { src=$$1; f=$$2; \
+	   n=`tr -d '\r' < $$src | grep -cxF "$$f"`; \
+	   test "$$n" = 1 || { echo "ERROR: '$$f' found $$n time(s) in"; \
+	     echo "       $$src; test_881_wifi_reset needs exactly one."; \
+	     rm -f $(WIFI881_GEN) $(WIFI881_GEN).part; exit 1; }; \
+	   tr -d '\r' < $$src \
+	     | awk -v f="$$f" '$$0 == f { p = 1 } p { print } p && /^}/ { p = 0 }' > $(WIFI881_GEN).part; \
+	   last=`tail -1 $(WIFI881_GEN).part | tr -d '[:space:]'`; \
+	   test "$$last" = "}" || { echo "ERROR: '$$f' did not end in '}'"; \
+	     rm -f $(WIFI881_GEN) $(WIFI881_GEN).part; exit 1; }; \
+	   cat $(WIFI881_GEN).part >> $(WIFI881_GEN); }; \
+	 for f in $(WIFI881_FNS); do splice $(WIFI_MGR_SRC) "$$f" || exit 1; done; \
+	 for f in $(IPERF881_FNS); do splice $(IPERF2_SRC) "$$f" || exit 1; done; \
+	 rm -f $(WIFI881_GEN).part
+	$(CC) $(CFLAGS) -o $@ test_881_wifi_reset.c
+
+# #1190 (fw#1334 audit r1): the crash-record reader reports a record only if its
+# own snapshot validates. Compiles Util/CrashRecordCore.h unchanged and pins the
+# critical-section shape of exceptions.c's reader and clear.
+CRASH1190_BIN := run_1190_tests
+
+$(CRASH1190_BIN): test_1190_crash_snapshot.c test_framework.h $(FW_UTIL)/CrashRecordCore.h \
+                  $(FW_UTIL)/CrashRecord.h ../../firmware/src/config/default/exceptions.c $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -DEXCEPTIONS_C='"../../firmware/src/config/default/exceptions.c"' \
+	      -o $@ test_1190_crash_snapshot.c
+
+# #1187: the extension of a log filename comes from the LEAF only. The three
+# functions are spliced out of the real sd_card_manager.c (same technique as
+# $(WIFI881_BIN)); each must be found exactly once and end in a closing brace.
+SDLEAF1187_BIN := run_1187_tests
+SDLEAF1187_GEN := gen_1187_leaf.h
+SDLEAF1187_FNS := 'static const char* sd_leafExtension(const char* path) {' \
+                  'static void extractBaseFilename(const char* filename) {' \
+                  'static void generateFilename(char* outPath, size_t maxLen, uint32_t counter,'
+$(SDLEAF1187_BIN): test_1187_sd_leaf_extension.c test_framework.h $(SD_MGR_SRC) $(FW_UTIL)/SdManifest.h $(RECIPES)
+	@rm -f $(SDLEAF1187_GEN); \
+	 for f in $(SDLEAF1187_FNS); do \
+	   n=`tr -d '\r' < $(SD_MGR_SRC) | grep -cxF "$$f"`; \
+	   test "$$n" = 1 || { echo "ERROR: '$$f' found $$n time(s) in $(SD_MGR_SRC)"; rm -f $(SDLEAF1187_GEN); exit 1; }; \
+	   tr -d '\r' < $(SD_MGR_SRC) \
+	     | awk -v f="$$f" '$$0 == f { p = 1 } p { print } p && /^}/ { p = 0 }' > $(SDLEAF1187_GEN).part; \
+	   last=`tail -1 $(SDLEAF1187_GEN).part | tr -d '[:space:]'`; \
+	   test "$$last" = "}" || { echo "ERROR: '$$f' did not end in '}'"; rm -f $(SDLEAF1187_GEN) $(SDLEAF1187_GEN).part; exit 1; }; \
+	   cat $(SDLEAF1187_GEN).part >> $(SDLEAF1187_GEN); \
+	 done; rm -f $(SDLEAF1187_GEN).part
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $@ test_1187_sd_leaf_extension.c
+
+# #62: PB streaming analog_in_data_mask (tag 76). The REAL
+# encode_streaming_fields() and the PB_*/STREAMING_MSG_MAX_SIZE block are
+# spliced verbatim out of NanoPB_Encoder.c and linked against the REAL nanopb
+# encoder/decoder and the REAL generated DaqifiOutMessage.pb.c, so the test
+# reads actual wire bytes. On a tree without the fix the splice still succeeds
+# but the test does not compile (the new parameters and tag macro are absent).
+#
+# The mask itself is computed in Nanopb_EncodeStreamingFast, which needs the
+# sample pool and FreeRTOS and so is not host-compilable. Two pins hold that
+# call site still, scoped to that ONE function (a file-scoped grep would match
+# the encode_streaming_fields definition and pass on a tree where the caller
+# was reverted): it must capture the mask BEFORE the list returns to the pool
+# and must pass it together with the enabled count (chCount).
+PBMASK62_BIN := run_62_tests
+PBMASK62_DEFS := gen_62_defs.h
+PBMASK62_FIELDS := gen_62_fields.h
+PBMASK62_SRC := ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c
+PBMASK62_PB := ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.c
+PBMASK62_NANOPB := ../../firmware/src/libraries/nanopb
+
+$(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SRC) \
+                 $(PBMASK62_PB) ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
+                 $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+                 $(PBMASK62_NANOPB)/pb_common.c $(RECIPES)
+	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PBMASK62_DEFS)
+	@sed -n '/^static bool encode_streaming_fields(/,/^}/p' $(PBMASK62_SRC) | tr -d '\r' > $(PBMASK62_FIELDS)
+	@d=`wc -l < $(PBMASK62_DEFS) | tr -d ' '`; f=`wc -l < $(PBMASK62_FIELDS) | tr -d ' '`; \
+	 lf=`tail -1 $(PBMASK62_FIELDS) | tr -d '[:space:]'`; \
+	 if [ "$$d" -lt 8 ] || [ "$$d" -gt 40 ] || [ "$$f" -lt 20 ] || [ "$$f" -gt 200 ] || [ "$$lf" != "}" ]; then \
+	   echo "ERROR: #62 -- could not splice the PB streaming encoder out of $(PBMASK62_SRC):"; \
+	   echo "       defs block $$d line(s), encode_streaming_fields $$f line(s) ending in '$$lf'."; \
+	   rm -f $(PBMASK62_DEFS) $(PBMASK62_FIELDS); exit 1; \
+	 fi
+	@fn=`sed -n '/^size_t Nanopb_EncodeStreamingFast(/,/^}/p' $(PBMASK62_SRC) | tr -d '\r'`; \
+	 echo "$$fn" | grep -q 'validMaskForMsg, chCount' \
+	   || { echo "ERROR: #62 -- Nanopb_EncodeStreamingFast no longer passes the valid mask and the"; \
+	        echo "       enabled count (validMaskForMsg, chCount) to encode_streaming_msg_delimited."; exit 1; }; \
+	 pool=`echo "$$fn" | grep -n 'AInSampleList_FreeToPool' | head -1 | cut -d: -f1`; \
+	 cap=`echo "$$fn" | grep -n 'validMaskForMsg =' | head -1 | cut -d: -f1`; \
+	 { [ -n "$$pool" ] && [ -n "$$cap" ] && [ "$$cap" -lt "$$pool" ]; } \
+	   || { echo "ERROR: #62 -- validMaskForMsg must be captured BEFORE AInSampleList_FreeToPool"; \
+	        echo "       (cap line '$$cap', pool-free line '$$pool')."; exit 1; }
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB -I$(PBMASK62_NANOPB) $(INCLUDES) -o $@ \
+	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
+	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
+
+run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+     $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) \
+     $(CMDHIST_BIN) $(PBMASK62_BIN) \
+     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible
+	./$(HIF881_BIN)
+	./$(HIF881SPI_BIN)
+	./$(WIFI881_BIN)
+	./$(SDLEAF1187_BIN)
+	./$(CRASH1190_BIN)
+	./$(LOGRING1248_BIN)
+	./$(SDCRC_BIN)
+	./$(SDWRITE_BIN)
+	./$(ARMREFUSE_BIN)
+	./$(ARMEXIT_BIN)
+	./$(SDGETFRAME_BIN)
+	./$(SDGETHANDLER_BIN)
+	./$(SDGETPARSE_BIN)
+	./$(MICRORL1265_BIN)
+	./$(NVM1153_BIN)
+	./$(NVM1206_BIN)
+	./$(SEQ908_BIN)
+	./$(CMDHIST_BIN)
+	./$(PBMASK62_BIN)
+	./$(APSTA1060_BIN)
+	./$(EVTFLAG1182_BIN)
+	./$(BUTTONLATCH_BIN)
+	./$(TEAR904_BIN)
+	./$(SUMBUDGET_BIN)
 	./$(BIN)
 	./$(FMT_BIN)
+	./$(EMIT1199_BIN)
+	./$(STAGE1347_BIN)
+	./$(EVICT996_BIN)
+	./$(FMT1156_BIN)
+	./$(TEXT1364_BIN)
 	./$(AD7609_BIN)
 	./$(BENCH_BIN)
 	./$(ARM_BIN)
+	./$(FORCEGATE_BIN)
 	./$(JSONESC_BIN)
 	./$(SYSINFO_BIN)
 	./$(SUSPEND_BIN)
@@ -3074,22 +8600,733 @@ run: $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(ARM_BIN) $(JSONESC_BIN) $(SY
 	./$(SCAN1112_BIN)
 	./$(STARTARM_BIN)
 	./$(START_BIN)
+	./$(MANIFEST_BIN)
+	@# r40: AFTER test_924 on purpose -- pin1124_mutate R82 asserts that
+	@# test_924 is the FIRST to catch a leading-zero parser, and this binary
+	@# (a_padded_suffix_is_still_not_a_part) catches it too. Two catchers is
+	@# fine; running this one first made the arm prove only the backstop.
+	./$(REALSCAN1124_BIN)
+	./$(INSP1368_BIN)
+	./$(SENDPATH1388_BIN)
+	./$(GATE1124_BIN)
 	./$(REPLYBUF_BIN)
 	./$(HEXWIN_BIN)
+	./$(BTL1198_BIN)
+	./$(BTLRVL_BIN)
 	./$(LOGONCE_BIN)
+	./$(STOP1201_BIN)
+	./$(CLAMP1231_BIN)
+	./$(DEFNAME1366_BIN)
+	./$(PARTSCAN1367_BIN)
+	./$(GROW1349_BIN)
+	./$(STANDBY1353_BIN)
+	./$(SDIDLE1279_BIN)
+	./$(OUT1279_BIN)
+	./$(WINCSWAP1279_BIN)
+	./$(CAP1202_BIN)
+	./$(ISRLOG1197_BIN)
+	@# #1158: no AD7609 rate override in START (SCPIInterface.c is not
+	@# host-compilable; see the script's header). Self-test first, so a guard
+	@# that can no longer fail is caught before it is trusted.
+	@bash check_1158_no_ad7609_rate_override.sh --self-test
+	@bash check_1158_no_ad7609_rate_override.sh $(SCPISD_START_SRC)
+	@# #1227: Streaming_Start() must not clear the encoder buffer on the STOP
+	@# path (streaming.c is not host-compilable; see the script's header).
+	@$(PYTHON) check_1227_stop_no_buffer_clear.py --self-test >/dev/null
+	@$(PYTHON) check_1227_stop_no_buffer_clear.py ../../firmware/src/services/streaming.c
+	./$(USECALTYPE_BIN)
 	./$(DACREINIT_BIN)
 	./$(CALFINITE_BIN)
 	./$(SDLOG1029_BIN)
+	./$(LOG1039_BIN)
+	./$(BIN970)
 	./$(FAILNEXT_BIN)
 	./$(FAILNEXT_REAL_BIN)
 	./$(SCPI1003_BIN)
+	./$(SCPIDAC_RAILGATE_BIN)
+
+$(SUMBUDGET_BIN): test_1055_stream_end_summary_budget.c test_framework.h \
+                 $(STREAMING_SRC) $(LOGGER_HDR) $(SCPISD_START_SRC) \
+                 $(APP_FREERTOS_SRC) $(SD_MANAGER_SRC) $(RECIPES)
+	@# The three formats are COPIED into the test (streaming.c is not
+	@# host-compilable: FreeRTOS, Harmony, the board graph). A copy that drifts
+	@# is a test of itself, so each literal must still be present in the real
+	@# source -- a reword comes back as a BUILD error that forces re-measurement
+	@# against the ceiling, not as a silently stale pass.
+	@for s in 'Stream end (post-grace): lost %u/%llu samples (%u%%); ' \
+	          'Stream end (post-grace) bytes lost: USB=%u WiFi=%u SD=%u' \
+	          'Stream end (post-grace) samples lost: encDrop=%u dioDrop=%u' \
+	          'Stream end (post-grace) encoder events: encFail=%u (drops already counted in loss above)' \
+	          'eos=%u stale not lost' \
+	          'Stream end (post-grace): SD teardown incomplete after %u ms; ' \
+	          'SD discards not included'; do \
+	   grep -qF "$$s" $(STREAMING_SRC) \
+	    || { echo "ERROR: $(STREAMING_SRC) no longer contains the session-end"; \
+	         echo "       summary line test_1055_stream_end_summary_budget.c measures:"; \
+	         echo "         $$s"; \
+	         echo "       That test carries a COPY of each format, so a reword here"; \
+	         echo "       leaves it measuring text the firmware no longer emits."; \
+	         echo "       Re-measure the new wording against Logger's 125-byte"; \
+	         echo "       content ceiling and update both."; \
+	         exit 1; }; \
+	 done
+	@# And the defect must not come back as ONE line: the pre-split format is
+	@# the test's negative control, so its presence in the source means the
+	@# split was reverted.
+	@grep -qF 'bytes, encFail=%u encDrop=%u dioDrop=%u eos=%u (all post-grace)' $(STREAMING_SRC) \
+	  && { echo "ERROR: $(STREAMING_SRC) has the PRE-SPLIT 212-byte session-end"; \
+	       echo "       summary back in one LOG_E (#1055). Logger truncates the"; \
+	       echo "       TAIL at 125 bytes, which is where the breakdown and the"; \
+	       echo "       '(all post-grace)' qualifier live."; \
+	       exit 1; } || true
+	@test -n '$(LOG_MSG_SIZE)' \
+	  || { echo "ERROR: could not read LOG_MESSAGE_SIZE out of $(LOGGER_HDR)."; \
+	       echo "       test_1055_stream_end_summary_budget.c measures the summary"; \
+	       echo "       against a ceiling derived from it; a defaulted capacity"; \
+	       echo "       would make that measurement meaningless. The test also"; \
+	       echo "       carries an #error, so neither half can default."; \
+	       exit 1; }
+	@# ⛔ #1055 r4 finding 1: EVERY POST-STOP RETURN GOES THROUGH THE NAMED EXIT.
+	@# SCPI_StartStreamingClaimed tears the previous session down early, which
+	@# snapshots its counters into the pending record, and then has THIRTEEN
+	@# error returns after that point. r3 added an emit to the ONE the audit
+	@# named and left twelve siblings owing a summary nothing would print. So
+	@# the rule is structural: after the teardown there must be NO bare
+	@# `return SCPI_RES_ERR;` -- all of them route through
+	@# SCPI_StartFailedAfterStop(), which emits.
+	@#
+	@# ⚠ `[ \t\r]*$$`, not `[ \t]*$$`: these sources are CRLF, so a trailing
+	@# \r sits before the newline and an anchor without it makes the bare-return
+	@# arm DEAD -- it read 0 while a bare return was sitting right there, and
+	@# only the routed count caught the mutant. A guard arm that cannot fire is
+	@# worse than no arm, because the other arm makes the pair look healthy.
+	@#
+	@# ⚠ THE RANGE ENDS AT THE NEXT TOP-LEVEL DEFINITION, not at a named later
+	@# function. Ending it at SCPI_StopStreaming swept in the legitimate bare
+	@# returns of every function in between, so the pin FAILED ON CLEAN SOURCE --
+	@# found only because a mutant's RESTORE did not go back to green. Checking
+	@# that the restore is clean is part of the mutant, not a formality.
+	@#
+	@# COUNT BEFORE POSITION, both directions: zero bare returns AND at least
+	@# thirteen routed ones. The zero alone would also be satisfied by deleting
+	@# the returns, and the count alone cannot see a NEW bare one added later.
+	@awk '/Streaming_UpdateState\(\);  \/\/ Stop timer/{f=1} \
+	     f && /^[A-Za-z_][A-Za-z0-9_ \t*]*\(/{f=0} \
+	     f && /^[ \t]*return SCPI_RES_ERR;[ \t\r]*$$/{bare++} \
+	     f && /return SCPI_StartFailedAfterStop\(\);/{routed++} \
+	     END{printf "%d %d\n", bare+0, routed+0}' $(SCPISD_START_SRC) > /tmp/.p1055.$$$$; \
+	 read bare routed < /tmp/.p1055.$$$$; rm -f /tmp/.p1055.$$$$; \
+	 test "$$bare" -eq 0 && test "$$routed" -ge 13 \
+	  || { echo "ERROR: $(SCPISD_START_SRC): a post-stop error return in"; \
+	       echo "       SCPI_StartStreamingClaimed does not emit the owed session"; \
+	       echo "       summary (#1055 r4 finding 1)."; \
+	       echo "         bare 'return SCPI_RES_ERR;' after the teardown: $$bare (must be 0)"; \
+	       echo "         routed through SCPI_StartFailedAfterStop():      $$routed (need >= 13)"; \
+	       echo "       That function tears the PREVIOUS session down before it can"; \
+	       echo "       fail, so every failure exit after that point owes a summary."; \
+	       echo "       Route it through SCPI_StartFailedAfterStop() rather than"; \
+	       echo "       returning directly -- fixing one named site and leaving its"; \
+	       echo "       siblings is the mistake this row has already made twice."; \
+	       exit 1; }
+	@# ⛔ #1055 r4 finding 1, THE OTHER HALF: A SLOW TEARDOWN STILL OWES EXACTLY
+	@# ONE SUMMARY, so something must keep ASKING after STOP has given up.
+	@# Streaming_Stop() snapshots the record and raises the SD hold; the unforced
+	@# emitter then declines while the teardown drains. When the teardown outlives
+	@# SCPI_PerformStreamingStop()'s bounded wait, that call site has returned and
+	@# r3 left nothing to ask again -- a silent no-summary.
+	@#
+	@# The poll lives in app_SDCardTask's own while(1), the loop whose progress IS
+	@# the teardown. Verified: streaming.c has NO periodic path that survives a
+	@# stop -- streaming_Task blocks on ulTaskNotifyTake(portMAX_DELAY) and its
+	@# ONLY notifier is in the ISR-driven sampling chain, so post-stop it parks
+	@# forever. A poll there would have been dead code.
+	@#
+	@# POSITION, not presence: the call must be INSIDE that while(1). Mutant-
+	@# verified, all four arms, 2026-10-26 -- clean 1; call deleted 0; call moved
+	@# to another function 0; call moved into the task PROLOGUE (runs once, never
+	@# polls -- the plausible regression) 0; call duplicated 2, so a double poll
+	@# is visible too. The RESTORE returns to 1.
+	@#
+	@# ⚠ The range STARTS at the definition line (ends with `{`), not the name:
+	@# app_freertos.c forward-declares app_SDCardTask ~400 lines earlier, and
+	@# keying on the name alone would open the window there. It ENDS at the next
+	@# top-level definition, for the reason the pin above records.
+	@# ⚠ `[ \t\r]*$$` throughout: these sources are CRLF.
+	@n=`awk '/^static void app_SDCardTask\(.*\{[ \t\r]*$$/ { f=1; next } \
+	         f && /^[A-Za-z_][A-Za-z0-9_ \t*]*\(/ { f=0 } \
+	         f && /^[ \t]*while[ \t]*\(1\)[ \t]*\{[ \t\r]*$$/ { inloop=1 } \
+	         f && inloop && /Streaming_EmitSessionSummary\(\)[ \t]*;/ { n++ } \
+	         END { printf "%d\n", n+0 }' $(APP_FREERTOS_SRC)`; \
+	 test "$$n" -eq 1 \
+	  || { echo "ERROR: $(APP_FREERTOS_SRC): app_SDCardTask's while(1) loop has"; \
+	       echo "       $$n Streaming_EmitSessionSummary() calls, expected exactly 1."; \
+	       echo "       0 means a session whose SD teardown outlives STOP's bounded"; \
+	       echo "       wait never prints its loss summary at all (#1055 r4): the"; \
+	       echo "       record stays pending and nothing asks again. Note a call in"; \
+	       echo "       the task PROLOGUE also reads as 0 -- it must be in the loop,"; \
+	       echo "       because the point is to keep asking until the SD manager is"; \
+	       echo "       idle. More than 1 means the loop polls twice per iteration;"; \
+	       echo "       harmless for correctness (the emitter test-and-clears) but"; \
+	       echo "       it means two authors each added one, so re-read both."; \
+	       exit 1; }
+	@# ⛔ #1055 r6 PIN A: THE SD HOLD IS CONDITIONAL, NOT UNCONDITIONAL.
+	@# r4 set it with a literal `true` and justified that by claiming a non-SD
+	@# session would find the manager already idle. False: sd_card_manager_IsIdle()
+	@# is true for IDLE and INIT only, so a manager parked in DEINIT after a
+	@# power-down plus SD:ENA 0 held the summary FOREVER -- the failure the hold
+	@# was added to prevent. Both arms are pinned, because either alone passes the
+	@# wrong tree: the assignment must be from the predicate AND the literal form
+	@# must be absent.
+	@grep -qE '^[ \t]*gSessionRecordSdHold = sessionWasSdLogging;' $(STREAMING_SRC) \
+	  || { echo "ERROR: $(STREAMING_SRC): the SD hold is no longer set from the"; \
+	       echo "       sessionWasSdLogging predicate (#1055 r6). A hold on a"; \
+	       echo "       non-SD session can never be released by observing the SD"; \
+	       echo "       manager, because that manager may be parked off-idle."; \
+	       exit 1; }
+	@grep -qE '^[ \t]*gSessionRecordSdHold = true;' $(STREAMING_SRC) \
+	  && { echo "ERROR: $(STREAMING_SRC): the SD hold is set UNCONDITIONALLY"; \
+	       echo "       again (#1055 r6 regression). See PIN A's comment."; \
+	       exit 1; } || true
+	@# ⛔ #1055 r6 PIN B: THE HOLD IS BOUNDED. Without the bound, PIN A still
+	@# leaves "forever" reachable -- ActiveInterface can say SD while the SD
+	@# interface is disabled, and a real SD session can park its manager off-idle.
+	@# The bound must be COMPARED, not merely defined: a #define nothing reads is
+	@# the shape this row has already shipped once.
+	@grep -qE '^[ \t]*#define[ \t]+STREAMING_SD_HOLD_MAX_MS' $(STREAMING_SRC) \
+	  && grep -qE 'waited < pdMS_TO_TICKS\(STREAMING_SD_HOLD_MAX_MS\)' $(STREAMING_SRC) \
+	   || { echo "ERROR: $(STREAMING_SRC): the SD hold is unbounded (#1055 r6)."; \
+	        echo "       STREAMING_SD_HOLD_MAX_MS must be defined AND compared"; \
+	        echo "       against the elapsed hold, or a manager parked off-idle"; \
+	        echo "       withholds the summary indefinitely."; \
+	        exit 1; }
+	@# ⛔ #1055 r6 PIN C: NO FORCED FLUSH. A forced consume takes the record
+	@# MID-DRAIN, so a teardown still calling Streaming_ReportSdDiscard() writes
+	@# into a record nobody is waiting on and the loss is never printed OR
+	@# flagged. Keyed on the CALL at statement position, so the historical
+	@# mentions in comments (which begin ` * `) do not trip it -- a negative pin
+	@# keyed on a bare literal would fail on clean source here.
+	@grep -qE '^[ \t]*Streaming_FlushOwedSessionSummary\(\);' \
+	     $(STREAMING_SRC) $(SCPISD_START_SRC) \
+	  && { echo "ERROR: the forced session-summary flush is back (#1055 r6)."; \
+	       echo "       It consumes the record while the SD teardown may still"; \
+	       echo "       be reporting discards, and loses them silently. The"; \
+	       echo "       bounded hold plus app_SDCardTask's poll replace it."; \
+	       exit 1; } || true
+	@n=`grep -cE 'Streaming_EmitSessionSummaryImpl\(true\)' $(STREAMING_SRC)`; \
+	 test "$$n" -eq 1 \
+	  || { echo "ERROR: $(STREAMING_SRC) has $$n EmitSessionSummaryImpl(true)"; \
+	       echo "       call(s), expected exactly 1 -- Streaming_Start()'s"; \
+	       echo "       backstop, the only caller that must not wait because it"; \
+	       echo "       is about to wipe the record. 0 means that backstop lost"; \
+	       echo "       its emit and a restart drops the owed summary; more than"; \
+	       echo "       1 means a new path skips the wait (#1055 r6)."; \
+	       exit 1; }
+	@# ⛔ #1055 r7 PIN E: THE HOLD PREDICATE IS THE SESSION LATCH.
+	@# r6 keyed it on `ActiveInterface == SD || UsbAndSd`, which misses
+	@# `STR:INT 0` (USB) with SD enabled and a filename -- a session that DOES
+	@# log to SD, got no hold, and lost a stop-time discard. Both arms: the
+	@# derivation must read gSdExpectedThisSession AND must not mention
+	@# ActiveInterface, because a predicate that ORs the two back together
+	@# reintroduces r6's other error (iface == SD with the interface disabled
+	@# writes nothing, so there is nothing to wait for).
+	@grep -qE '^[ \t]*const bool sessionWasSdLogging = gSdExpectedThisSession;' $(STREAMING_SRC) \
+	  || { echo "ERROR: $(STREAMING_SRC): the SD hold predicate is no longer"; \
+	       echo "       gSdExpectedThisSession (#1055 r7). An ActiveInterface"; \
+	       echo "       test cannot see USB streaming that also logs to SD."; \
+	       exit 1; }
+	@awk '/const bool sessionWasSdLogging/ && /ActiveInterface/{n++} \
+	      END{exit (n+0)==0 ? 0 : 1}' $(STREAMING_SRC) \
+	  || { echo "ERROR: $(STREAMING_SRC): the SD hold derivation mentions"; \
+	       echo "       ActiveInterface again (#1055 r7). The latch already"; \
+	       echo "       folds in `iface != WiFi`; re-adding an interface test"; \
+	       echo "       can only make the predicate wrong again."; \
+	       exit 1; }
+	@# ⛔ #1055 r7 PIN F: THE LATCH FORMULA IS THE ONE THE TEST MODELS.
+	@# test_1055 copies `enable && mode == WRITE && iface != WiFi` because
+	@# streaming.c is not host-compilable. All three terms are checked
+	@# INDEPENDENTLY -- mutating any one flips exactly its own digit (verified
+	@# 2026-10-26), so a term silently dropped cannot hide behind the others.
+	@# ⚠ `[\r\n \t]`, NOT `[\n \t]`: the iface term wraps onto the next line
+	@# and these sources are CRLF, so the joined buffer carries a bare \r at the
+	@# wrap. Without \r in the class this pin read 110 on CLEAN source. Caught
+	@# only by running it against the real tree -- the version developed outside
+	@# the Makefile had been fed `sed 's/\r$$//'` output, so it passed there.
+	@f=`awk '/gSdExpectedThisSession[ \t]*=/{inasg=1} \
+	         inasg{buf = buf " " $$0} \
+	         inasg && /;/{inasg=0} \
+	         END{ e=(buf ~ /sdCfg->enable/); \
+	              w=(buf ~ /sdCfg->mode[ \t]*==[ \t]*SD_CARD_MANAGER_MODE_WRITE/); \
+	              i=(buf ~ /ActiveInterface[ \t]*!=[\r\n \t]*StreamingInterface_WiFi/); \
+	              printf "%d%d%d\n", e, w, i }' $(STREAMING_SRC)`; \
+	 test "$$f" = "111" \
+	  || { echo "ERROR: $(STREAMING_SRC): gSdExpectedThisSession's formula changed"; \
+	       echo "       (enable/mode-WRITE/iface-not-WiFi = $$f, expected 111)."; \
+	       echo "       test_1055_stream_end_summary_budget.c carries a COPY of it"; \
+	       echo "       as sd_hold_expected() and asserts both the SD-only and the"; \
+	       echo "       USB-plus-SD-logging cases against it. A formula change here"; \
+	       echo "       leaves that test modelling a predicate the firmware no"; \
+	       echo "       longer uses -- re-derive both together."; \
+	       exit 1; }
+	@# ⛔ #1055 r9 PIN G: NO sd_AbandonRotationWindow() CALL MAY BE PRECEDED BY A
+	@# PUBLISH OF AN IsIdle STATE (IDLE or INIT -- sd_card_manager_IsIdle accepts
+	@# both). That function reports its dropped bytes via
+	@# Streaming_ReportSdDiscard(), and streaming.c holds the session record until
+	@# sd_card_manager_IsIdle(). Publishing idle BEFORE the report opens a window
+	@# where an emitter observes idle, consumes the record, and the discard
+	@# survives only in the live counters -- r8 found exactly that in the
+	@# no-writable-bucket branch.
+	@#
+	@# A SWEEP, not a check of the single site r8 named: a twin added later would
+	@# be invisible, and "fix the named site, leave the sibling" is a mistake this
+	@# row has made twice. Calibrated 2026-10-26 -- a 20-line window gives 0 on
+	@# the fixed file and 1 on the pre-fix file, so it passes clean source and is
+	@# PROVEN able to fire. The presence check first stops the sweep passing
+	@# vacuously if the abandon call is simply deleted.
+	@grep -qF 'sd_AbandonRotationWindow("no writable bucket")' $(SD_MANAGER_SRC) \
+	  || { echo "ERROR: $(SD_MANAGER_SRC): the no-writable-bucket rotation abort"; \
+	       echo "       no longer abandons the rotation window (#757/#1055 r9)."; \
+	       echo "       Its buffered bytes would then never be reported at all,"; \
+	       echo "       and PIN G's sweep below would pass vacuously."; \
+	       exit 1; }
+	@n=`awk '{ hist[NR] = $$0 } \
+	         /sd_AbandonRotationWindow\(/ && !/static void/ && $$0 !~ /^[ \t]*\*/ { \
+	           for (k = NR - 1; k >= NR - 20 && k > 0; k--) { \
+	             if (hist[k] ~ /currentProcessState[ \t]*=[ \t]*SD_CARD_MANAGER_PROCESS_STATE_(IDLE|INIT)[ \t]*;/) { bad++; break } \
+	           } \
+	         } \
+	         END { printf "%d\n", bad+0 }' $(SD_MANAGER_SRC)`; \
+	 test "$$n" -eq 0 \
+	  || { echo "ERROR: $(SD_MANAGER_SRC): $$n sd_AbandonRotationWindow() call(s)"; \
+	       echo "       publish an IsIdle state BEFORE reporting discarded bytes"; \
+	       echo "       (#1055 r9, expected 0). sd_card_manager_IsIdle() is what"; \
+	       echo "       releases streaming.c's session-record hold, so it must mean"; \
+	       echo "       'done reporting'. Publish the state AFTER the abandon call,"; \
+	       echo "       which is what every other site in this file already does."; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -DFW_LOG_MESSAGE_SIZE=$(LOG_MSG_SIZE) -o $(SUMBUDGET_BIN) test_1055_stream_end_summary_budget.c
+
+# PR firmware#1153: one recursive mutex for the NVM API, guarding every
+# TopLevelSettings/Wifi load-modify-save against the stale-load race
+# between transports (#1153: a saver's LoadFromNvm -> modify one field ->
+# SaveToNvm has no synchronization, so a concurrent saver's own stale load
+# can silently revert the first saver's field).
+#
+# Neither nvm.c nor daqifi_settings.c is host-includable (Harmony,
+# FreeRTOS, the PIC32 SFR headers), so -- same technique as $(SEQ908_BIN)
+# and $(USECALTYPE_BIN) -- test_1153_nvm_recursive_lock.c models the lock
+# span itself against an in-memory backing store, and the guards below pin
+# the REAL sources: the recursive mutex and its three write/erase entry
+# points in nvm.c, daqifi_settings_Update()'s lock/load/callback/save/unlock
+# order in daqifi_settings.c, the 5 call sites this PR routes through it
+# (app_SystemInit()'s 2 boot sequences, SCPIInterface.c's 3 savers), and
+# ADCUseCalSetClaimed()'s own direct lock/unlock bracket in SCPIADC.c (not
+# routed through daqifi_settings_Update() -- its sequence is interleaved
+# with a second NVM read (daqifi_settings_ValidateADCCalBank) and a #1152
+# readback-recovery path that must run AFTER the save but OUTSIDE this
+# lock, and $(USECALTYPE_BIN) already pins that function's existing call
+# sites and their order by exact text, so this reuses the same mutex
+# directly instead of restructuring it).
+#
+# Comment lines are stripped before any "does X still call Y directly"
+# search, same reason and same technique as $(USECALTYPE_BIN): this PR's
+# own comments mention daqifi_settings_LoadFromNvm/SaveToNvm by name right
+# next to the code that used to call them directly.
+#
+# NVM_SRC / NVM1153_BIN are assigned near the top of this file (with the
+# other _BIN variables), not here -- see the comment at that assignment
+# for why a prerequisite-list use in `run:` needs it defined before that
+# point textually.
+$(NVM1153_BIN): test_1153_nvm_recursive_lock.c test_framework.h \
+                $(NVM_SRC) $(SETTINGS_SRC) $(APP_FREERTOS_SRC) \
+                $(SCPI_IFACE_SRC) $(SCPIADC_SRC) $(RECIPES)
+	@grep -qE 'xSemaphoreCreateRecursiveMutex(Static)?\(' $(NVM_SRC) \
+	  || { echo "ERROR: $(NVM_SRC) no longer creates a RECURSIVE mutex."; \
+	       echo "       A plain (non-recursive) mutex taken in both"; \
+	       echo "       nvm_WriteRowtoAddr and the nvm_ErasePage it calls"; \
+	       echo "       FROM INSIDE daqifi_settings_SaveToNvm would"; \
+	       echo "       self-deadlock on every save, boot's included."; \
+	       exit 1; }
+	@grep -qF 'xSemaphoreTakeRecursive(' $(NVM_SRC) \
+	  && grep -qF 'xSemaphoreGiveRecursive(' $(NVM_SRC) \
+	  || { echo "ERROR: $(NVM_SRC)'s nvm_Lock()/nvm_Unlock() no longer use"; \
+	       echo "       the recursive take/give pair -- see the recursive-"; \
+	       echo "       mutex check above for why that matters."; \
+	       exit 1; }
+	@body=`sed -n '/^bool nvm_ErasePage(/,/^}/p' $(NVM_SRC) | tr -d '\r'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: nvm_ErasePage() was not found in $(NVM_SRC), or no"; \
+	        echo "       longer opens at column 0."; exit 1; }; \
+	 lk=`printf '%s\n' "$$body" | grep -n 'nvm_Lock();' | head -1 | cut -d: -f1`; \
+	 ul=`printf '%s\n' "$$body" | grep -n 'nvm_Unlock();' | head -1 | cut -d: -f1`; \
+	 test -n "$$lk" && test -n "$$ul" && test "$$lk" -lt "$$ul" \
+	   || { echo "ERROR: nvm_ErasePage() in $(NVM_SRC) no longer brackets its"; \
+	        echo "       body with nvm_Lock() ... nvm_Unlock() (lock='$$lk'"; \
+	        echo "       unlock='$$ul')."; exit 1; }
+	@body=`sed -n '/^bool nvm_WriteWordtoAddr(/,/^}/p' $(NVM_SRC) | tr -d '\r'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: nvm_WriteWordtoAddr() was not found in $(NVM_SRC),"; \
+	        echo "       or no longer opens at column 0."; exit 1; }; \
+	 lk=`printf '%s\n' "$$body" | grep -n 'nvm_Lock();' | head -1 | cut -d: -f1`; \
+	 ul=`printf '%s\n' "$$body" | grep -n 'nvm_Unlock();' | head -1 | cut -d: -f1`; \
+	 test -n "$$lk" && test -n "$$ul" && test "$$lk" -lt "$$ul" \
+	   || { echo "ERROR: nvm_WriteWordtoAddr() in $(NVM_SRC) no longer"; \
+	        echo "       brackets its body with nvm_Lock() ... nvm_Unlock()"; \
+	        echo "       (lock='$$lk' unlock='$$ul'). This function has zero"; \
+	        echo "       callers today, but the lock belongs at the owning"; \
+	        echo "       layer regardless of today's call graph -- a future"; \
+	        echo "       direct caller must not bypass it."; exit 1; }
+	@body=`sed -n '/^bool nvm_WriteRowtoAddr(/,/^}/p' $(NVM_SRC) | tr -d '\r'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: nvm_WriteRowtoAddr() was not found in $(NVM_SRC),"; \
+	        echo "       or no longer opens at column 0."; exit 1; }; \
+	 lk=`printf '%s\n' "$$body" | grep -n 'nvm_Lock();' | head -1 | cut -d: -f1`; \
+	 ul=`printf '%s\n' "$$body" | grep -n 'nvm_Unlock();' | head -1 | cut -d: -f1`; \
+	 test -n "$$lk" && test -n "$$ul" && test "$$lk" -lt "$$ul" \
+	   || { echo "ERROR: nvm_WriteRowtoAddr() in $(NVM_SRC) no longer"; \
+	        echo "       brackets its body with nvm_Lock() ... nvm_Unlock()"; \
+	        echo "       (lock='$$lk' unlock='$$ul'). daqifi_settings_SaveToNvm"; \
+	        echo "       stages into the shared gTempFflashBuffer right before"; \
+	        echo "       calling this -- without the lock, two concurrent"; \
+	        echo "       saves can corrupt each other's readback comparison."; \
+	        exit 1; }
+	@ubody=`sed -n '/^bool daqifi_settings_Update(/,/^}/p' $(SETTINGS_SRC) | tr -d '\r'`; \
+	 test -n "$$ubody" \
+	   || { echo "ERROR: daqifi_settings_Update() was not found in"; \
+	        echo "       $(SETTINGS_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 lk=`printf '%s\n' "$$ubody" | grep -n 'nvm_Lock();' | head -1 | cut -d: -f1`; \
+	 ld=`printf '%s\n' "$$ubody" | grep -n 'daqifi_settings_LoadFromNvm(type, settings)' | head -1 | cut -d: -f1`; \
+	 fc=`printf '%s\n' "$$ubody" | grep -n 'fn(settings, loaded, context)' | head -1 | cut -d: -f1`; \
+	 sv=`printf '%s\n' "$$ubody" | grep -n 'daqifi_settings_SaveToNvm(settings)' | head -1 | cut -d: -f1`; \
+	 ul=`printf '%s\n' "$$ubody" | grep -n 'nvm_Unlock();' | head -1 | cut -d: -f1`; \
+	 test -n "$$lk" && test -n "$$ld" && test -n "$$fc" && test -n "$$sv" && test -n "$$ul" \
+	   && test "$$lk" -lt "$$ld" && test "$$ld" -lt "$$fc" \
+	   && test "$$fc" -lt "$$sv" && test "$$sv" -lt "$$ul" \
+	   || { echo "ERROR: daqifi_settings_Update() in $(SETTINGS_SRC) no"; \
+	        echo "       longer runs LOCK -> load -> callback -> SaveToNvm ->"; \
+	        echo "       UNLOCK in that order (lock='$$lk' load='$$ld'"; \
+	        echo "       callback='$$fc' save='$$sv' unlock='$$ul'). This IS"; \
+	        echo "       the #1153 fix: a lock that does not span the whole"; \
+	        echo "       load-modify-save sequence leaves the stale-load"; \
+	        echo "       window open."; exit 1; }
+	@sbody=`sed -n '/^static scpi_result_t SCPI_SaveAutoPowerOnUsb(scpi_t \* context) {/,/^}/p' $(SCPI_IFACE_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$sbody" \
+	   || { echo "ERROR: SCPI_SaveAutoPowerOnUsb() was not found in"; \
+	        echo "       $(SCPI_IFACE_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$sbody" | grep -qF 'daqifi_settings_Update(' \
+	   || { echo "ERROR: SCPI_SaveAutoPowerOnUsb() in $(SCPI_IFACE_SRC) no"; \
+	        echo "       longer calls daqifi_settings_Update() -- #1153 routes"; \
+	        echo "       its load-modify-save through that, not a bare"; \
+	        echo "       LoadFromNvm/SaveToNvm pair."; exit 1; }; \
+	 printf '%s\n' "$$sbody" | grep -q 'daqifi_settings_LoadFromNvm\|daqifi_settings_SaveToNvm' \
+	   && { echo "ERROR: SCPI_SaveAutoPowerOnUsb() in $(SCPI_IFACE_SRC) still"; \
+	        echo "       calls LoadFromNvm/SaveToNvm directly, alongside"; \
+	        echo "       daqifi_settings_Update() -- an UNLOCKED second"; \
+	        echo "       sequence on the same record."; exit 1; } || true
+	@sbody=`sed -n '/^static scpi_result_t SCPI_SaveDataPrecision(scpi_t \* context) {/,/^}/p' $(SCPI_IFACE_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$sbody" \
+	   || { echo "ERROR: SCPI_SaveDataPrecision() was not found in"; \
+	        echo "       $(SCPI_IFACE_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$sbody" | grep -qF 'daqifi_settings_Update(' \
+	   || { echo "ERROR: SCPI_SaveDataPrecision() in $(SCPI_IFACE_SRC) no"; \
+	        echo "       longer calls daqifi_settings_Update() (#1153)."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$sbody" | grep -q 'daqifi_settings_LoadFromNvm\|daqifi_settings_SaveToNvm' \
+	   && { echo "ERROR: SCPI_SaveDataPrecision() in $(SCPI_IFACE_SRC) still"; \
+	        echo "       calls LoadFromNvm/SaveToNvm directly, alongside"; \
+	        echo "       daqifi_settings_Update()."; exit 1; } || true
+	@sbody=`sed -n '/^static scpi_result_t SCPI_SaveDeviceName(scpi_t \* context) {/,/^}/p' $(SCPI_IFACE_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$sbody" \
+	   || { echo "ERROR: SCPI_SaveDeviceName() was not found in"; \
+	        echo "       $(SCPI_IFACE_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$sbody" | grep -qF 'daqifi_settings_Update(' \
+	   || { echo "ERROR: SCPI_SaveDeviceName() in $(SCPI_IFACE_SRC) no longer"; \
+	        echo "       calls daqifi_settings_Update() (#1153)."; exit 1; }; \
+	 printf '%s\n' "$$sbody" | grep -q 'daqifi_settings_LoadFromNvm\|daqifi_settings_SaveToNvm' \
+	   && { echo "ERROR: SCPI_SaveDeviceName() in $(SCPI_IFACE_SRC) still"; \
+	        echo "       calls LoadFromNvm/SaveToNvm directly, alongside"; \
+	        echo "       daqifi_settings_Update()."; exit 1; } || true
+	@abody=`sed -n '/^void app_SystemInit() {/,/^}/p' $(APP_FREERTOS_SRC) | tr -d '\r'`; \
+	 test -n "$$abody" \
+	   || { echo "ERROR: app_SystemInit() was not found in"; \
+	        echo "       $(APP_FREERTOS_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 n=`printf '%s\n' "$$abody" | grep -v '^[[:space:]]*[*/]' | grep -cF 'daqifi_settings_Update('`; \
+	 test "$$n" -eq 2 \
+	   || { echo "ERROR: app_SystemInit() in $(APP_FREERTOS_SRC) calls"; \
+	        echo "       daqifi_settings_Update() $$n time(s), want 2 (the"; \
+	        echo "       TopLevelSettings boot sequence and the Wifi boot"; \
+	        echo "       sequence -- #1153 routes BOTH through it, even"; \
+	        echo "       though boot runs single-threaded, deliberately not"; \
+	        echo "       carving out an exception to the pattern)."; exit 1; }; \
+	 printf '%s\n' "$$abody" | grep -v '^[[:space:]]*[*/]' | grep -q 'daqifi_settings_LoadFromNvm\|daqifi_settings_SaveToNvm' \
+	   && { echo "ERROR: app_SystemInit() in $(APP_FREERTOS_SRC) still calls"; \
+	        echo "       LoadFromNvm/SaveToNvm directly -- #1153 routes both"; \
+	        echo "       boot sequences through daqifi_settings_Update()"; \
+	        echo "       instead, which calls those for you."; exit 1; } || true
+	@cbody=`sed -n '/^static scpi_result_t ADCUseCalSetClaimed(scpi_t \* context) {/,/^}/p' $(SCPIADC_SRC) | tr -d '\r'`; \
+	 test -n "$$cbody" \
+	   || { echo "ERROR: ADCUseCalSetClaimed() was not found in"; \
+	        echo "       $(SCPIADC_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 lk=`printf '%s\n' "$$cbody" | grep -n 'daqifi_settings_Lock();' | head -1 | cut -d: -f1`; \
+	 ld=`printf '%s\n' "$$cbody" | grep -n 'daqifi_settings_LoadFromNvm(DaqifiSettings_TopLevelSettings,' | head -1 | cut -d: -f1`; \
+	 sv=`printf '%s\n' "$$cbody" | grep -n 'daqifi_settings_SaveToNvm(&tmpTopLevelSettings)' | head -1 | cut -d: -f1`; \
+	 ul=`printf '%s\n' "$$cbody" | grep -c 'daqifi_settings_Unlock();'`; \
+	 ulpos=`printf '%s\n' "$$cbody" | grep -n 'daqifi_settings_Unlock();' | tail -1 | cut -d: -f1`; \
+	 test -n "$$lk" && test -n "$$ld" && test -n "$$sv" && test -n "$$ul" && test "$$ul" -ge 3 \
+	   && test "$$lk" -lt "$$ld" && test "$$ld" -lt "$$sv" && test "$$sv" -lt "$$ulpos" \
+	   || { echo "ERROR: ADCUseCalSetClaimed() in $(SCPIADC_SRC) no longer"; \
+	        echo "       brackets load..save with daqifi_settings_Lock() /"; \
+	        echo "       daqifi_settings_Unlock() (lock='$$lk' load='$$ld'"; \
+	        echo "       save='$$sv' unlocks=$$ul lastUnlock='$$ulpos')."; \
+	        echo "       Expect >= 3 unlocks: one per early-return out of the"; \
+	        echo "       locked span (load failure, validate failure, the"; \
+	        echo "       unreachable default case) plus the one after save."; \
+	        exit 1; }
+# #1153 round 2: the round-1 guards above pin daqifi_settings_Update()'s
+# lock and nvm.c's own internal write/erase locks -- neither covers
+# daqifi_settings_SaveToNvm()'s OWN erase -> stage-into-gTempFflashBuffer ->
+# write span, which a DIRECT caller of SaveToNvm() (SCPILAN.c's two WiFi
+# savers, daqifi_settings_SaveADCCalSettings()) reaches WITHOUT ever taking
+# daqifi_settings_Update()'s lock. The two guards below pin the round-2 fix:
+# SaveToNvm() and ClearNvm() now each take nvm_Lock() themselves, around
+# their own whole body, nesting (recursive) with any outer hold. See
+# test_1153_nvm_recursive_lock.c's Pin 4 for the model this fix closes.
+#
+# Both guards ALSO assert there is no 'return' between the lock and the
+# unlock they find: a return in that span that does not itself call
+# nvm_Unlock() first permanently deadlocks every future NVM operation, and
+# -Werror cannot catch it (see the PR description). This is why both
+# functions were restructured to a single exit point (set a result
+# variable, unlock once, return it once) rather than unlocking before each
+# early return -- the guard enforces that shape instead of trusting every
+# return site to carry its own unlock.
+	@sbody=`sed -n '/^bool daqifi_settings_SaveToNvm(DaqifiSettings\* settings) {/,/^}/p' $(SETTINGS_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$sbody" \
+	   || { echo "ERROR: daqifi_settings_SaveToNvm() was not found in"; \
+	        echo "       $(SETTINGS_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 lk=`printf '%s\n' "$$sbody" | grep -n 'nvm_Lock();' | head -1 | cut -d: -f1`; \
+	 cl=`printf '%s\n' "$$sbody" | grep -n 'daqifi_settings_ClearNvm(settings->type)' | head -1 | cut -d: -f1`; \
+	 wr=`printf '%s\n' "$$sbody" | grep -n 'nvm_WriteRowtoAddr(address, gTempFflashBuffer)' | head -1 | cut -d: -f1`; \
+	 ul=`printf '%s\n' "$$sbody" | grep -n 'nvm_Unlock();' | head -1 | cut -d: -f1`; \
+	 test -n "$$lk" && test -n "$$cl" && test -n "$$wr" && test -n "$$ul" \
+	   && test "$$lk" -lt "$$cl" && test "$$cl" -lt "$$wr" && test "$$wr" -lt "$$ul" \
+	   || { echo "ERROR: daqifi_settings_SaveToNvm() in $(SETTINGS_SRC) no"; \
+	        echo "       longer brackets ClearNvm() -> stage -> nvm_WriteRowtoAddr()"; \
+	        echo "       with its OWN nvm_Lock() ... nvm_Unlock() (lock='$$lk'"; \
+	        echo "       clear='$$cl' write='$$wr' unlock='$$ul')."; \
+	        echo "       This is the #1153 round 2 fix: round 1's lock lived inside"; \
+	        echo "       nvm.c's write/erase entry points only, which is AFTER"; \
+	        echo "       this function has already staged the record into the"; \
+	        echo "       shared gTempFflashBuffer -- a direct caller (SCPILAN.c's"; \
+	        echo "       two WiFi savers, or SaveADCCalSettings) racing another"; \
+	        echo "       direct caller in that window can have its own staged"; \
+	        echo "       bytes overwritten before its own write reads them back"; \
+	        echo "       out. See test_1153_nvm_recursive_lock.c Pin 4."; \
+	        exit 1; }; \
+	 nret=`printf '%s\n' "$$sbody" | awk -v lk="$$lk" -v ul="$$ul" 'NR>=lk && NR<ul { s=$$0; if (NR==lk) sub(/.*nvm_Lock\(\);/,"",s); if (s ~ /return/) print s }'`; \
+	 test -z "$$nret" \
+	   || { echo "ERROR: daqifi_settings_SaveToNvm() in $(SETTINGS_SRC) has a"; \
+	        echo "       'return' between its nvm_Lock() (body line $$lk) and"; \
+	        echo "       its nvm_Unlock() (body line $$ul): '$$nret'."; \
+	        echo "       A return in that span that skips nvm_Unlock() first"; \
+	        echo "       permanently deadlocks every future NVM operation --"; \
+	        echo "       set 'result' and fall through to the single"; \
+	        echo "       unlock-then-return at the bottom instead."; \
+	        exit 1; }
+	@cbody=`sed -n '/^bool daqifi_settings_ClearNvm(DaqifiSettingsType type) {/,/^}/p' $(SETTINGS_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	 test -n "$$cbody" \
+	   || { echo "ERROR: daqifi_settings_ClearNvm() was not found in"; \
+	        echo "       $(SETTINGS_SRC), or no longer opens at column 0."; \
+	        exit 1; }; \
+	 lk=`printf '%s\n' "$$cbody" | grep -n 'nvm_Lock();' | head -1 | cut -d: -f1`; \
+	 er=`printf '%s\n' "$$cbody" | grep -n 'nvm_ErasePage(address)' | head -1 | cut -d: -f1`; \
+	 ul=`printf '%s\n' "$$cbody" | grep -n 'nvm_Unlock();' | head -1 | cut -d: -f1`; \
+	 test -n "$$lk" && test -n "$$er" && test -n "$$ul" \
+	   && test "$$lk" -lt "$$er" && test "$$er" -lt "$$ul" \
+	   || { echo "ERROR: daqifi_settings_ClearNvm() in $(SETTINGS_SRC) no"; \
+	        echo "       longer brackets its nvm_ErasePage() call with its OWN"; \
+	        echo "       nvm_Lock() ... nvm_Unlock() (lock='$$lk' erase='$$er'"; \
+	        echo "       unlock='$$ul')."; \
+	        echo "       ClearNvm() is a public entry point in its own right,"; \
+	        echo "       exactly like nvm_WriteWordtoAddr() in nvm.c (which"; \
+	        echo "       stays locked despite zero callers today) -- a future"; \
+	        echo "       direct caller must not be able to bypass this lock by"; \
+	        echo "       skipping SaveToNvm()."; \
+	        exit 1; }; \
+	 nret=`printf '%s\n' "$$cbody" | awk -v lk="$$lk" -v ul="$$ul" 'NR>=lk && NR<ul { s=$$0; if (NR==lk) sub(/.*nvm_Lock\(\);/,"",s); if (s ~ /return/) print s }'`; \
+	 test -z "$$nret" \
+	   || { echo "ERROR: daqifi_settings_ClearNvm() in $(SETTINGS_SRC) has a"; \
+	        echo "       'return' between its nvm_Lock() (body line $$lk) and"; \
+	        echo "       its nvm_Unlock() (body line $$ul): '$$nret' -- a missed"; \
+	        echo "       unlock deadlocks every future NVM operation."; \
+	        exit 1; }
+	$(CC) $(CFLAGS) -o $(NVM1153_BIN) test_1153_nvm_recursive_lock.c
+
+# #1206: nvm.c's nine waits are bounded and nvm_ErasePage reports a failed
+# erase. Unlike $(NVM1153_BIN) this is not a model: the test LINKS the real
+# nvm.c (NVM1206_SRC), built against stubs/nvm_1206/, whose register and PLIB
+# accessors are test functions that drive a simulated CP0 clock. Each case runs
+# in a forked child under alarm(), so a wait that never ends shows up as a
+# failed case instead of hanging the suite -- which is what the pre-#1206
+# source does. clock_config.h is forwarded to the real one, so the budget the
+# test exercises is the firmware's.
+#
+# The guard below is the one the #1206 issue thread asked for: #1153's guards
+# pin only that nvm_Lock() precedes nvm_Unlock() in these three functions, not
+# that every exit releases it. #1206 gave each a single exit (set `result`,
+# restore DMA, unlock once, return once), so -- as $(NVM1153_BIN)'s round-2
+# guards already do for SaveToNvm/ClearNvm -- this asserts no `return` sits
+# between the lock and the unlock. The behavioural cases in the test cover the
+# exits that exist today; this covers an early return added tomorrow.
+NVM1206_STUB_HDRS := $(wildcard stubs/nvm_1206/*.h)
+$(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
+                ../../firmware/src/HAL/NVM/nvm.h \
+                ../../firmware/src/config/default/clock_config.h \
+                $(NVM1206_STUB_HDRS) $(RECIPES)
+	@for fn in nvm_ErasePage nvm_WriteWordtoAddr nvm_WriteRowtoAddr; do \
+	  body=`sed -n "/^bool $$fn(/,/^}/p" $(NVM_SRC) | tr -d '\r' | grep -v '^[[:space:]]*[*/]'`; \
+	  test -n "$$body" \
+	    || { echo "ERROR: $$fn() was not found in $(NVM_SRC), or no longer"; \
+	         echo "       opens at column 0."; exit 1; }; \
+	  lk=`printf '%s\n' "$$body" | grep -n 'nvm_Lock();' | head -1 | cut -d: -f1`; \
+	  ul=`printf '%s\n' "$$body" | grep -n 'nvm_Unlock();' | head -1 | cut -d: -f1`; \
+	  nul=`printf '%s\n' "$$body" | grep -c 'nvm_Unlock();'`; \
+	  test -n "$$lk" && test -n "$$ul" && test "$$lk" -lt "$$ul" && test "$$nul" = 1 \
+	    || { echo "ERROR: $$fn() in $(NVM_SRC) no longer has exactly one"; \
+	         echo "       nvm_Lock() ... nvm_Unlock() bracket (lock='$$lk'"; \
+	         echo "       unlock='$$ul' unlocks=$$nul). #1206 gave it ONE exit."; \
+	         exit 1; }; \
+	  nret=`printf '%s\n' "$$body" | awk -v lk="$$lk" -v ul="$$ul" 'NR>lk && NR<ul && /return/'`; \
+	  test -z "$$nret" \
+	    || { echo "ERROR: $$fn() in $(NVM_SRC) has a 'return' between its"; \
+	         echo "       nvm_Lock() and nvm_Unlock(): '$$nret'."; \
+	         echo "       A return there leaves the NVM mutex held (every later"; \
+	         echo "       NVM operation deadlocks) and can leave DMA suspended"; \
+	         echo "       device-wide. Set 'result' and fall through to the"; \
+	         echo "       single nvm_OpEnd() / nvm_Unlock() / return instead."; \
+	         exit 1; }; \
+	done
+	$(CC) $(CFLAGS) -Wno-unused-parameter -Wno-old-style-declaration -Istubs/nvm_1206 -I../../firmware/src/HAL/NVM \
+	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
-	rm -f $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) \
-	      $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) \
-	      $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) \
-	      $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(DACREINIT_BIN) $(CALFINITE_BIN) \
-	      $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(NAME_BIN) $(SDLOG1029_GEN).tmp $(FAILNEXT_BIN) \
-	      $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPI1003_BIN)
+	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
+	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
+	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
+	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
+	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
+	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ)
+	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
+	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
+	rm -rf $(BTL1198_MUT_DIR)
+	rm -f $(BTLRVL_BIN) $(BTLRVL_UUT_OBJ)
+	rm -rf run_btl_rvl_mutant
+	rm -f $(SEQ908_BIN) \
+	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
+	rm -f $(TEAR904_BIN)
+	rm -f $(SCPI1003_BIN)
+	rm -f $(CRASH1190_BIN)
+	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
+	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
+	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
+	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
+	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
+	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
+	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN)
+
+# #1200: the three encoders must book the same loss for the same discard.
+# A source-derived check rather than a mock, because a model of the encoders
+# is a COPY that drifts -- same reasoning as $(BENCH_BIN)'s constant greps.
+# #885: CONF:ADC:SAVEcal must stay behind the streaming claim guard. A static
+# pin, like check-1200-parity -- there is no model to compile, because what is
+# being held still is the guard's own text.
+#
+# ⛔ FUNCTION-SCOPED, and that is load-bearing rather than tidy. At
+# 61a631745^ Streaming_BeginConfigChange appears TEN times in SCPIADC.c
+# (other setters already used it) while CalSaveCommon did not exist at all,
+# so a file-scoped grep for the guard PASSES on the broken revision.
+.PHONY: check-885-savecal-claim
+check-885-savecal-claim: check_885_savecal_claim_guard.py \
+                   $(SCPIADC_SRC) $(SCPI_IFACE_SRC) $(RECIPES)
+	@python3 check_885_savecal_claim_guard.py >/dev/null \
+	  || { python3 check_885_savecal_claim_guard.py; exit 1; }
+
+# #1266: the "MAC suffix applied" flag must be cleared everywhere the suffix
+# stops being in force (BootInit, and the DEINIT that closes the WINC), and
+# set only where it is applied. wifi_manager.c is not host-includable, so this
+# pins the COMPLETE WRITER SET in the real source (comments stripped) and
+# proves its own mutants: dropping either clear, dropping the set, adding a
+# fourth writer.
+# #1124 r40 finding 1: the structure test_1124_overwrite_gate.c's
+# `ownershipOutlivesHandle` model rests on, pinned against the real source
+# (comments stripped). --self-test first: each pin must kill its mutant.
+.PHONY: check-1124-r40-ownership
+check-1124-r40-ownership: check_1124_r40_ownership.py $(SD_MANAGER_SRC) $(RECIPES)
+	@python3 check_1124_r40_ownership.py --self-test $(SD_MANAGER_SRC) >/dev/null \
+	  || { python3 check_1124_r40_ownership.py --self-test $(SD_MANAGER_SRC); exit 1; }
+	@python3 check_1124_r40_ownership.py $(SD_MANAGER_SRC)
+
+# #1124 r41: every write of the SD target NAME in SCPIStorageSD.c decides the
+# overwrite grant in the same critical section (the r40 SD:BENCHmark HIGH: a
+# ",1" staged for one name transferred to the benchmark's). Self-test first,
+# so a check that has stopped seeing its subject cannot pass.
+.PHONY: check-1124-r41-name-grant
+check-1124-r41-name-grant: check_1124_r41_name_grant.py $(SD_BENCH_SRC) $(RECIPES)
+	@python3 check_1124_r41_name_grant.py --self-test $(SD_BENCH_SRC) >/dev/null \
+	  || { python3 check_1124_r41_name_grant.py --self-test $(SD_BENCH_SRC); exit 1; }
+	@python3 check_1124_r41_name_grant.py $(SD_BENCH_SRC)
+
+# #1124 r42: #1031's recovery advances past an EMPTY part a session start or
+# rotation opened, once (bounded by partOpenedByRecovery), so a first write
+# that fails with 0 bytes continues instead of meeting its own empty file at
+# the overwrite gate. Pins the firmware to test_1124_overwrite_gate.c's model.
+.PHONY: check-1124-r42-empty-part
+check-1124-r42-empty-part: check_1124_r42_empty_part.py $(SD_MANAGER_SRC) $(RECIPES)
+	@python3 check_1124_r42_empty_part.py --self-test $(SD_MANAGER_SRC) >/dev/null \
+	  || { python3 check_1124_r42_empty_part.py --self-test $(SD_MANAGER_SRC); exit 1; }
+	@python3 check_1124_r42_empty_part.py $(SD_MANAGER_SRC)
+
+# #1365: #1031's recovery ends the session at the rotation ceiling
+# (fileCounter >= SD_CARD_MANAGER_MAX_SPLIT_FILES) instead of advancing past
+# it, out of the foreign-record range (#1124 Residual 9). Pins the firmware to
+# test_1124_overwrite_gate.c's model, including the ceiling's value.
+.PHONY: check-1365-recovery-ceiling
+check-1365-recovery-ceiling: check_1365_recovery_ceiling.py $(SD_MANAGER_SRC) test_1124_overwrite_gate.c $(RECIPES)
+	@python3 check_1365_recovery_ceiling.py --self-test $(SD_MANAGER_SRC) test_1124_overwrite_gate.c >/dev/null \
+	  || { python3 check_1365_recovery_ceiling.py --self-test $(SD_MANAGER_SRC) test_1124_overwrite_gate.c; exit 1; }
+	@python3 check_1365_recovery_ceiling.py $(SD_MANAGER_SRC) test_1124_overwrite_gate.c
+
+# #1368: sd_InspectManifestPathOverwritable peeks SD_MANIFEST_PEEK_CHUNK and
+# returns FAULT when the first line was not fully visible, before it
+# classifies. Self-test first: each pin must kill its mutant.
+.PHONY: check-1368-inspector-visible
+check-1368-inspector-visible: check_1368_inspector_visible.py $(SD_MANAGER_SRC) $(RECIPES)
+	@python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC) >/dev/null \
+	  || { python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC); exit 1; }
+	@python3 check_1368_inspector_visible.py $(SD_MANAGER_SRC)
+
+.PHONY: check-1266-suffix-flag
+check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
+	@python3 check_1266_default_suffix_flag.py --self-test >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --self-test; exit 1; }
+	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC); exit 1; }
+	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants; exit 1; }
+
+.PHONY: check-1200-parity
+check-1200-parity: check_1200_eviction_loss_parity.py \
+                   $(CSV_ENC_SRC) $(NANOPB_ENC_SRC) $(JSON_ENC_SRC) $(STREAMING_HDR) \
+                   ../../docs/STREAMING_AND_ADC.md $(RECIPES)
+	@python3 check_1200_eviction_loss_parity.py >/dev/null \
+	  || { python3 check_1200_eviction_loss_parity.py; exit 1; }
 
 .PHONY: run clean
