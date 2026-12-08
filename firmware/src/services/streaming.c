@@ -2710,10 +2710,22 @@ void Streaming_ReportEncoderSampleLoss(uint32_t samples) {
  * 0-tick non-blocking (AINSAMPLE_/DIOSAMPLE_QUEUE_TICKS_TO_WAIT == 0).
  */
 static void Streaming_DrainSessionSampleQueues(void) {
+    /* #1390: count what is discarded. Every AIN entry here was counted in
+     * totalSamplesStreamed when it was queued and will now never be sent,
+     * so without this a host saw TotalSamplesStreamed exceed the records it
+     * received by up to one queue depth, with every drop counter at 0.
+     * Booked into the CURRENT stats: at Stop that is the ending session's,
+     * and Streaming_Start runs this drain before Streaming_ClearStats, so a
+     * straggler pushed after the Stop-side drain is still booked to the
+     * session that queued it. A NULL entry was never a sample and is not
+     * counted. */
+    uint32_t ainDiscarded = 0u;
+    uint32_t dioDiscarded = 0u;
     AInPublicSampleList_t* pStaleAin;
     while (AInSampleList_PopFront(&pStaleAin)) {
         if (pStaleAin != NULL) {
             AInSampleList_FreeToPool(pStaleAin);
+            ainDiscarded++;
         }
     }
     tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
@@ -2721,7 +2733,16 @@ static void Streaming_DrainSessionSampleQueues(void) {
         DIOSample staleDio;
         while (DIOSampleList_PopFront(&pBd->DIOSamples, &staleDio)) {
             // discard — belongs to the previous session
+            dioDiscarded++;
         }
+    }
+    if ((ainDiscarded | dioDiscarded) != 0u) {
+        /* RMW on gStreamStats: same critical-section rule as every other
+         * writer of it (docs/MCU_REFERENCE.md atomicity). */
+        taskENTER_CRITICAL();
+        gStreamStats.stopDiscardedSamples += ainDiscarded;
+        gStreamStats.stopDiscardedDioSamples += dioDiscarded;
+        taskEXIT_CRITICAL();
     }
 }
 

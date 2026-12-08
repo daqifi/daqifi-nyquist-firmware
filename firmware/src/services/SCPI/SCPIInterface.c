@@ -5070,6 +5070,11 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
     StreamingStats s;
     Streaming_GetStats(&s);
     scpi_printf(context, "TotalSamplesStreamed=%llu\r\n", (unsigned long long)s.totalSamplesStreamed);
+    /* #1390: queued (so inside TotalSamplesStreamed) then discarded unsent by
+     * the #533 session drain; delivered = TotalSamplesStreamed - this. Not a
+     * loss term (see streaming.h). */
+    scpi_printf(context, "StopDiscardedSamples=%u\r\n", (unsigned)s.stopDiscardedSamples);
+    scpi_printf(context, "StopDiscardedDioSamples=%u\r\n", (unsigned)s.stopDiscardedDioSamples);
     scpi_printf(context, "TotalBytesStreamed=%llu\r\n", (unsigned long long)s.totalBytesStreamed);
     scpi_printf(context, "QueueDroppedSamples=%u\r\n", (unsigned)s.queueDroppedSamples);
     // #499: split sub-counters — QueueDroppedSamples is their sum (kept for back-compat).

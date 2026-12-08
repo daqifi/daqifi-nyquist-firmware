@@ -1480,6 +1480,24 @@ typedef struct {
     uint32_t readLoopMaxCycles;     // Longest single-tick loop time
 #endif
     uint64_t totalSamplesStreamed;   // Samples successfully queued (64-bit for week-long sessions)
+    /* #1390: samples that were QUEUED -- so already counted in
+     * totalSamplesStreamed above -- and then discarded unsent by the #533
+     * session drain (Streaming_DrainSessionSampleQueues: at Stop, and the
+     * Start-side backstop, which runs BEFORE Streaming_ClearStats and so books
+     * a straggler to the session that queued it). A host's exact delivered
+     * count is totalSamplesStreamed - stopDiscardedSamples. totalSamplesStreamed
+     * itself is deliberately unchanged: it is documented as "queued", the
+     * #265/#745 invariant timerISRCalls == totalSamplesStreamed +
+     * queueDroppedSamples rests on it, and it is the loss denominator.
+     * NOT a loss term either: discarding the tail at STOP is the #533 design
+     * (no sample may leak into the next session), so like scanStaleDropped it
+     * is reported on its own and kept out of SampleLossPercent/PPM and the
+     * window figure. At most one queue's depth per drain, so 32 bits. */
+    uint32_t stopDiscardedSamples;
+    /* #1390: DIO samples the same drain discards. DIO has no "streamed"
+     * counter to reconcile against; this makes the discard visible rather
+     * than silent. Same exclusions as stopDiscardedSamples. */
+    uint32_t stopDiscardedDioSamples;
     uint64_t totalBytesStreamed;     // Total bytes encoded (64-bit for week-long sessions)
     uint32_t windowLossPercent;     // Windowed sample loss percentage (0-100)
     // Timer ISR tracking (#265). Distinguishes "timer firing at requested rate"
