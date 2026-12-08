@@ -800,6 +800,51 @@ DEFNAME1366_BIN := run_1366_tests
 $(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefaultName.h $(FW_UTIL)/SdPartScan.h $(FW_UTIL)/SdManifest.h $(RECIPES)
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DEFNAME1366_BIN) test_1366_default_name.c
 
+# #1167: SYST:STR:STATS?'s SdFreeBytes/SdFreeAgeMs. Two REAL extracts, compiled
+# against the REAL FATFS struct from ff.h: FATFS_getfree_cached() out of the
+# vendored sys_fs_fat_interface.c (the DAQiFi patch) and the publisher, reset
+# and getter out of sd_card_manager.c. NO SCAN is a LINK property: the test
+# defines no f_getfree/get_fat/SYS_FS_DriveSectorGet, so an extract that calls
+# one does not link. Each extract is checked non-empty AND to end at a closing
+# brace, so a moved anchor fails here by name instead of compiling nothing.
+# The WRITE_TO_FILE refresh is inline in the state machine, so it is pinned by
+# text: exactly one sd_FreePublishCached() and no call that can scan.
+SDFREE1167_BIN := run_1167_tests
+SDFREE1167_GEN := gen_1167_accessor.h gen_1167_publish.h
+SDFREE1167_FATIF := ../../firmware/src/config/default/system/fs/src/sys_fs_fat_interface.c
+SDFREE1167_FFDIR := ../../firmware/src/config/default/system/fs/fat_fs/file_system
+SDFREE1167_SDM := ../../firmware/src/services/sd_card_services/sd_card_manager.c
+$(SDFREE1167_BIN): test_1167_sd_free.c test_framework.h stubs/sdfree_1167/device.h \
+                   $(SDFREE1167_FATIF) $(SDFREE1167_SDM) $(SDFREE1167_FFDIR)/ff.h $(SDFREE1167_FFDIR)/ffconf.h $(RECIPES)
+	@tr -d '\r' < $(SDFREE1167_FATIF) \
+	  | awk '/^bool FATFS_getfree_cached \(/{f=1} f{print} f&&/^\}/{exit}' > gen_1167_accessor.h
+	@tr -d '\r' < $(SDFREE1167_SDM) \
+	  | awk '/^\/\* #1167: the card.s free space, for SYST:STR:STATS/{f=1} \
+	         f{print} f&&/^void sd_card_manager_GetSessionFree\(/{g=1} g&&/^\}/{exit}' > gen_1167_publish.h
+	@for g in $(SDFREE1167_GEN); do \
+	   test -s $$g && tail -1 $$g | grep -qx '}' \
+	    || { echo "ERROR: #1167 extract $$g is empty or does not end at a"; \
+	         echo "       closing brace -- an anchor in the source moved."; \
+	         exit 1; }; \
+	 done
+	@grep -c 'sd_FreePublishCached\|sd_card_manager_ResetSessionFree\|sd_card_manager_GetSessionFree' gen_1167_publish.h \
+	  | grep -qx '[3-9]' \
+	  || { echo "ERROR: gen_1167_publish.h lacks the #1167 publisher/reset/getter."; exit 1; }
+	@tr -d '\r' < $(SDFREE1167_SDM) \
+	  | awk '/case SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE:/{f=1} \
+	         /case SD_CARD_MANAGER_PROCESS_STATE_READ_FROM_FILE:/{exit} f{print}' > .sd1167_wtf.$$$$; \
+	 pub=`grep -c 'sd_FreePublishCached();' .sd1167_wtf.$$$$`; \
+	 scan=`grep -cE 'SYS_FS_DriveSectorGet|f_getfree|FATFS_getclusters|FATFS_getfree[^_]' .sd1167_wtf.$$$$`; \
+	 rm -f .sd1167_wtf.$$$$; \
+	 test "$$pub" -eq 1 && test "$$scan" -eq 0 \
+	  || { echo "ERROR: the WRITE_TO_FILE state in $(SDFREE1167_SDM) must refresh"; \
+	       echo "       the #1167 reading through sd_FreePublishCached() exactly once"; \
+	       echo "       and call nothing that can scan the FAT."; \
+	       echo "         sd_FreePublishCached() calls: $$pub (expected 1)"; \
+	       echo "         scanning calls:              $$scan (expected 0)"; \
+	       exit 1; }
+	$(CC) $(CFLAGS) -Istubs/sdfree_1167 -I$(SDFREE1167_FFDIR) -I. -o $(SDFREE1167_BIN) test_1167_sd_free.c
+
 # #1367: the part-name scan and the ",1" foreign-part test. Compiles the REAL
 # Util/SdPartScan.h; only the filesystem is faked. One case per row of the
 # cross-layout table in docs/SD_SUBSYSTEM.md. Header-only, so no extract.
@@ -8460,7 +8505,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -8534,6 +8579,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
+	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
 	./$(GROW1349_BIN)
 	./$(STANDBY1353_BIN)
@@ -9150,7 +9196,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
