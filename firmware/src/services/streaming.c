@@ -565,8 +565,15 @@ static inline bool Streaming_PastStartupGraceFromISR(void) {
 }
 
 // SD protobuf metadata field tags for standalone metadata message
+/* #1377: analog_in_port_enabled names the channels behind each message's
+ * analog_in_data, which carries the session's channels only, in ascending
+ * order -- without it a log of AI5 alone has one value per message and
+ * nothing that says it is AI5. Bit n set = channel n is in this session's
+ * data. It is written from the channel mapping (Streaming_BuildSdFileHeader),
+ * NOT from the runtime config that SYSInfo encodes, which also sets bits for
+ * enabled private monitoring channels that analog_in_data never carries. */
 static const NanopbFlagsArray fields_sd_metadata = {
-    .Size = 6,
+    .Size = 7,
     .Data = {
         DaqifiOutMessage_timestamp_freq_tag,
         DaqifiOutMessage_analog_in_port_num_tag,
@@ -574,6 +581,7 @@ static const NanopbFlagsArray fields_sd_metadata = {
         DaqifiOutMessage_device_sn_tag,
         DaqifiOutMessage_device_pn_tag,
         DaqifiOutMessage_device_fw_rev_tag,
+        DaqifiOutMessage_analog_in_port_enabled_tag,
     }
 };
 
@@ -3400,7 +3408,7 @@ void Streaming_SdInterfaceReleased(void) {
  *
  * Called from the encoder loop on the streaming task, once per session -- see
  * the call site for why that placement, and not an earlier one, is the correct
- * one. It must NOT move to the SD task: Nanopb_Encode's stack frame is 1,744
+ * one. It must NOT move to the SD task: the encoder's stack frame is 1,792
  * bytes and app_SDCardTask has 4,096 with 1,872 peak-used, and the
  * DaqifiOutMessage it builds has float members while that task is on
  * docs/MCU_REFERENCE.md's pure-integer list -- the #369 corruption pattern.
@@ -3419,9 +3427,24 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
         len = json_GenerateHeaderToBuffer((char*)gSdHeaderBytes,
                                           sizeof(gSdHeaderBytes));
     } else {
-        tBoardData* pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, true);
-        len = Nanopb_Encode(pBoardData, &fields_sd_metadata,
-                            gSdHeaderBytes, sizeof(gSdHeaderBytes));
+        /* #1377: the session's own channel set -- the mask the mapping was
+         * built from, frozen at stream start (public channels only, bit n =
+         * board channel n). The field holds 16 bits; a selection that needs
+         * more is refused rather than truncated into a wrong channel list,
+         * under the same rule as the overflow check below. */
+        const uint64_t sel = Streaming_GetChannelMappingSelection();
+        const unsigned maskBits = 8u * (unsigned)sizeof(
+                ((DaqifiOutMessage*)0)->analog_in_port_enabled.bytes);
+        if ((sel >> maskBits) != 0u) {
+            LOG_E("SD: channel mask needs more than %u bits - the SD files "
+                  "will have no header", maskBits);
+            len = 0;
+        } else {
+            tBoardData* pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, true);
+            len = Nanopb_EncodeWithAinEnabled(pBoardData, &fields_sd_metadata,
+                                              (uint32_t)sel, gSdHeaderBytes,
+                                              sizeof(gSdHeaderBytes));
+        }
     }
 
     /* Reject a header that filled the buffer to the brim rather than ship it
@@ -3448,8 +3471,9 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
      * pass 1). It is not load-bearing on this part -- PIC32MZ is a
      * single-core, in-order M-class core, so a preempting task cannot observe
      * a store order different from program order, and the byte writes happen
-     * inside csv_GenerateHeaderToBuffer / Nanopb_Encode, opaque cross-TU calls
-     * that XC32 (no LTO) cannot sink stores across. But both of those are
+     * inside csv_GenerateHeaderToBuffer / Nanopb_EncodeWithAinEnabled,
+     * opaque cross-TU calls that XC32 (no LTO) cannot sink stores across.
+     * But both of those are
      * properties of the current build, not of the source, and the cost here is
      * exactly zero instructions.
      *
@@ -4062,8 +4086,10 @@ void streaming_Task(void) {
          * load-bearing in two ways.
          *
          * It keeps generation off app_SDCardTask, which cannot afford it:
-         * Nanopb_Encode's frame measures 1,744 bytes (xc32-objdump: `addiu
-         * sp,sp,-1744`) against that task's 4,096-byte stack with 1,872 already
+         * the encoder's frame measures 1,792 bytes (xc32-objdump: `addiu
+         * sp,sp,-1760` in Nanopb_EncodeImpl.part.0 plus 32 in its
+         * Nanopb_EncodeWithAinEnabled wrapper; 1,744 before #1377) against
+         * that task's 4,096-byte stack with 1,872 already
          * peak-used, and the DaqifiOutMessage it builds there carries float
          * members while the task is on docs/MCU_REFERENCE.md's pure-integer list -- the
          * #369 pattern. The SCPI task calling Streaming_Start() could afford
