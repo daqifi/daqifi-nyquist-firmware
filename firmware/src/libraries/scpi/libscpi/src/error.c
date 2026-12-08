@@ -86,38 +86,25 @@ static void SCPI_ErrorEmit(scpi_t * context, int16_t err) {
     context->pending_delimiter = FALSE;
 
     if (err != 0) {
-        /* #1003/#1010 round 1 (Qodo /agentic_review, "Storage failures
-         * still add blank lines"): the wire needs closing before the error
-         * text ONLY if it is not already at a line boundary -- line_open,
-         * not first_output. A direct-write callback can close its OWN line
-         * (SCPIStorageSD.c's SCPI_CheckSDCardPresent() writes a message that
-         * already ends "\r\n", then pushes an error) while first_output is
-         * still FALSE from an EARLIER, unrelated unit's still-open result;
-         * checking first_output here inserted a second, spurious "\r\n"
-         * ahead of an already-terminated diagnostic. line_open answers the
-         * narrower, correct question ("does the wire right now end in a
-         * terminator"), tracked at the same transport-write funnel as
-         * pending_delimiter (SCPI_USB_Write/SCPI_TCP_Write, SCPIInterface.c)
-         * so it is accurate for a direct write exactly as it is for a
-         * SCPI_ResultXxx() one. */
-        if (context->line_open) {
-            if (context->interface && context->interface->write) {
-                /* Return value (possible short write) intentionally not
-                 * inspected -- same tolerance SCPI_USB_Error/SCPI_TCP_Error
-                 * already apply to the error text's own write just below: a
-                 * partial 1-2 byte line ending is not something this
-                 * callback has a recovery path for either way. */
-                context->interface->write(context, SCPI_LINE_ENDING, strlen(SCPI_LINE_ENDING));
-            }
-        }
-        /* Unconditional, not just inside the line_open branch above: by the
-         * time this function returns, the error's own text (written via
-         * interface->error() below) will itself end in SCPI_LINE_ENDING, so
-         * the wire is properly terminated either way. first_output must
-         * therefore be TRUE regardless of which branch fired, or the
-         * deferred end-of-message writeNewLine() (SCPI_Parse(), parser.c)
-         * would read the still-FALSE flag left over from an earlier unit's
-         * success and add a second, blank line after the error. */
+        /* #1003/#1010: when an earlier unit of the same compound message left
+         * its value unterminated, the error must start its own line. That
+         * terminator is written by the transport's error callback (->error
+         * below: SCPI_USB_Error/SCPI_TCP_Error, via SCPI_ErrorLineLead() in
+         * SCPIInterface.c), not here -- #1115 round 9: this function wrote it
+         * itself until then, which made it a response-stream writer for every
+         * command that can queue an error (the scpi_nonquery_write gate). The
+         * callback is also the only place that knows whether the error line
+         * is echoed at all (#1353 keeps it out of a running stream), and it
+         * writes the terminator either way, because the open value still
+         * needs it. Deciding by line_open, not first_output: a direct-write
+         * callback can close its OWN line (SCPIStorageSD.c's
+         * SCPI_CheckSDCardPresent() writes "...\r\n", then pushes an error)
+         * while first_output is still FALSE from an earlier unit's value.
+         *
+         * first_output is set TRUE here unconditionally: once the callback
+         * returns, the wire is at a line boundary, so the deferred
+         * end-of-message writeNewLine() (SCPI_Parse(), parser.c) must not
+         * add a second, blank line. */
         context->first_output = TRUE;
     }
 

@@ -180,9 +180,12 @@ static size_t TestWrite(scpi_t * context, const char * data, size_t len) {
     return len;
 }
 
-/* Mirrors SCPI_USB_Error/SCPI_TCP_Error verbatim: same format string, same
- * single write through context->interface->write() -- so an error's own
- * text also passes through TestWrite() above, exactly as in production. */
+/* Mirrors SCPI_USB_Error/SCPI_TCP_Error's echoed path: the REAL
+ * SCPI_ErrorLineLead() (extracted with SCPI_TrackLineOpen, see the include at
+ * the top) ahead of the same format string, in one write through
+ * context->interface->write() -- so the error's text also passes through
+ * TestWrite() above, exactly as in production. (The mid-stream branch that
+ * writes only the lead is not modelled: there is no stream here.) */
 static int TestError(scpi_t * context, int_fast16_t err) {
     if (err != 0) {
         char ip[100];
@@ -190,7 +193,8 @@ static int TestError(scpi_t * context, int_fast16_t err) {
         if (err_str == NULL) {
             err_str = "Unknown";
         }
-        int n = snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
+        int n = snprintf(ip, sizeof(ip), "%s**ERROR: %d, \"%s\"\r\n",
+                         SCPI_ErrorLineLead(context), (int32_t) err, err_str);
         if (n > 0) {
             context->interface->write(context, ip, (size_t) n);
         }

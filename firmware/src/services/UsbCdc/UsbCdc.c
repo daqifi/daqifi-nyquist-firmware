@@ -1415,14 +1415,20 @@ static int SCPI_USB_Error(scpi_t * context, int_fast16_t err) {
          * true, a START is refused BUSY until the exit below.
          * Logged once per session rather than per error, so a client retrying
          * a refused command cannot flood SYSTem:LOG?. */
+        /* #1003/#1010: close an earlier unit's still-open value first, in
+         * BOTH branches -- see SCPI_ErrorLineLead() (SCPIInterface.h). */
+        const char *lead = SCPI_ErrorLineLead(context);
         bool counted = false;
         if (!Streaming_BeginUsbErrorEcho(&counted)) {
+            if (lead[0] != '\0') {
+                (void) context->interface->write(context, lead, strlen(lead));
+            }
             LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
                           "SCPI Error %d: %.48s (not echoed: USB carries the stream)",
                           (int32_t) err, err_str);
             return 0;
         }
-        snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
+        snprintf(ip, sizeof(ip), "%s**ERROR: %d, \"%s\"\r\n", lead, (int32_t) err, err_str);
         size_t len = strlen(ip);
         size_t written = context->interface->write(context, ip, len);
         if (written != len) {

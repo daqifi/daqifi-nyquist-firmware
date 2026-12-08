@@ -5684,14 +5684,36 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	@# Extracted between its column-0 signature and closing brace (the guard
 	@# above already proved both exist), CRs stripped (SCPIInterface.c is
 	@# checked out CRLF). Refuse an extraction that is empty or unclosed.
-	@sed -n '/^void SCPI_TrackLineOpen(/,/^}/p' $(SCPI_INTERFACE_C) | tr -d '\r' \
-	    > gen_1003_track_line_open.h.tmp; \
-	 n=`grep -c '^void SCPI_TrackLineOpen(' gen_1003_track_line_open.h.tmp`; \
-	 last=`tail -n 1 gen_1003_track_line_open.h.tmp`; \
-	 [ "$$n" = "1" ] && [ "$$last" = "}" ] \
-	   || { echo "ERROR: could not extract exactly one closed SCPI_TrackLineOpen()"; \
-	        echo "       from $(SCPI_INTERFACE_C) (found $$n, last line '$$last')."; \
-	        rm -f gen_1003_track_line_open.h.tmp; exit 1; }; \
+	@# #1115 round 9 (later): the line-closing decision moved out of libscpi's
+	@# SCPI_ErrorEmit() into the transports' error callbacks, through
+	@# SCPI_ErrorLineLead(). Both callbacks must still call it (comments
+	@# stripped, as above), and the REAL helper is compiled into the mock's
+	@# TestError() alongside SCPI_TrackLineOpen().
+	@for f in "$(USBCDC_SRC):SCPI_USB_Error" "$(WIFI_TCP_SRC):SCPI_TCP_Error"; do \
+	   src=$${f%%:*}; fn=$${f##*:}; \
+	   body=`sed -n "/^static int $$fn(/,/^}/p" $$src \
+	         | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	   test -n "$$body" \
+	     || { echo "ERROR: $$fn() was not found in $$src, or no longer opens at"; \
+	          echo "       column 0 -- the guard below can see nothing."; \
+	          exit 1; }; \
+	   printf '%s\n' "$$body" | grep -qF 'SCPI_ErrorLineLead' \
+	     || { echo "ERROR: $$fn() in $$src no longer calls SCPI_ErrorLineLead()"; \
+	          echo "       outside a comment -- an error after an earlier unit's open"; \
+	          echo "       value would be glued onto it on that transport (#1003)."; \
+	          exit 1; }; \
+	 done
+	@: > gen_1003_track_line_open.h.tmp; \
+	 for fn in 'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead'; do \
+	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
+	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
+	   last=`tail -n 1 gen_1003_one.tmp`; \
+	   [ "$$n" = "1" ] && [ "$$last" = "}" ] \
+	     || { echo "ERROR: could not extract exactly one closed $$fn()"; \
+	          echo "       from $(SCPI_INTERFACE_C) (found $$n, last line '$$last')."; \
+	          exit 1; }; \
+	   cat gen_1003_one.tmp >> gen_1003_track_line_open.h.tmp; \
+	 done; \
 	 mv gen_1003_track_line_open.h.tmp gen_1003_track_line_open.h
 	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
 	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \

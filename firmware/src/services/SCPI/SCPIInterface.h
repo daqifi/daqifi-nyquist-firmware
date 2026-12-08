@@ -306,6 +306,21 @@ extern "C" {
                              scpi_bool_t delimiterFlushed);
 
     /**
+     * #1003/#1010 (#1115 round 9): what a transport's error callback writes
+     * ahead of its `**ERROR` line -- SCPI_LINE_ENDING when an earlier unit of
+     * the same compound message left its value unterminated (line_open, kept
+     * by SCPI_TrackLineOpen()), else "". The callback writes it even when it
+     * does not echo the error line (#1353, mid-stream): the open value still
+     * needs its terminator, and libscpi's end-of-message newline will not add
+     * one after an error (SCPI_ErrorEmit() sets first_output).
+     * Lives here rather than in libscpi's SCPI_ErrorEmit() so that libscpi's
+     * error path writes nothing itself (the scpi_nonquery_write gate).
+     * @param context SCPI context (its line_open field is read)
+     * @return SCPI_LINE_ENDING or "" -- never NULL
+     */
+    const char * SCPI_ErrorLineLead(const scpi_t * context);
+
+    /**
      * Printf-style helper for writing formatted text to a SCPI response.
      * Uses an internal 192-byte buffer; each call is one write.
      *

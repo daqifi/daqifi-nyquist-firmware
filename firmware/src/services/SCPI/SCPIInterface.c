@@ -11665,6 +11665,10 @@ void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
     }
 }
 
+const char * SCPI_ErrorLineLead(const scpi_t * context) {
+    return context->line_open ? SCPI_LINE_ENDING : "";
+}
+
 /* --- #1353: the mid-stream command gate ------------------------------------
  *
  * libscpi's processCommand (parser.c, DAQiFi patch) calls SCPI_DispatchEnter
