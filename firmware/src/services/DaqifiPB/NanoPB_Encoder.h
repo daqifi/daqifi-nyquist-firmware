@@ -25,6 +25,17 @@ size_t Nanopb_Encode(   tBoardData* state,
                         uint8_t* ppBuffer,size_t buffSize);
 
 /**
+ * Nanopb_Encode, except that analog_in_port_enabled (if in `fields`) is
+ * encoded from `ainEnabledMask` rather than from the runtime config. Used for
+ * the SD file header, which must name the channels the SESSION packs into
+ * analog_in_data (#1377).
+ */
+size_t Nanopb_EncodeWithAinEnabled(tBoardData* state,
+                        const NanopbFlagsArray* fields,
+                        uint32_t ainEnabledMask,
+                        uint8_t* pBuffer, size_t buffSize);
+
+/**
  * Fast-path streaming protobuf encoder.
  * Writes wire-format bytes directly for streaming fields (timestamp,
  * analog_in_data, digital_data, digital_port_dir), bypassing nanopb's
