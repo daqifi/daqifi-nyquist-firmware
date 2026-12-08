@@ -120,6 +120,17 @@
 
 #include "scpi/scpi.h"
 
+/* #1115 round 9: the REAL SCPI_TrackLineOpen(), extracted verbatim from
+ * SCPIInterface.c by the Makefile's run_1003_tests recipe (sed between its
+ * column-0 signature and closing brace). It needs only libscpi's scpi_t,
+ * SCPI_LINE_ENDING and <string.h>, so it compiles on a host where the rest
+ * of SCPIInterface.c cannot. Until round 9 TestWrite() carried a hand MIRROR
+ * of it, which is how its LF-only blind spot (item 6 below) could be fixed
+ * in one copy and not the other. */
+void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
+                        scpi_bool_t delimiterFlushed);
+#include "gen_1003_track_line_open.h"
+
 /* ---- minimal scpi_interface_t: mirrors the #1003/#1010 fix's transport
  * side (SCPI_USB_Write/SCPI_TCP_Write + SCPI_FlushPendingDelimiter +
  * SCPI_TrackLineOpen), capture everything else --------------------------- */
@@ -162,28 +173,10 @@ static size_t TestWrite(scpi_t * context, const char * data, size_t len) {
         memcpy(cap->data + cap->len, data, n);
         cap->len += n;
     }
-    /* Mirrors SCPI_TrackLineOpen() (SCPIInterface.c) exactly, #1115 round 3
-     * fix (finding 1/3, "A flushed empty-result separator is not tracked
-     * as open output"): against the SAME data/len this call received --
-     * UNLESS this call flushed a bare ';' above with NOTHING following it
-     * (len == 0), in which case that ';' IS the last byte now on the wire,
-     * and it is not a line terminator, so the line must be treated as open.
-     * The pre-#1115-round-3 version of this mirror (and of the real
-     * SCPI_TrackLineOpen()) left line_open untouched whenever len == 0,
-     * on the reasoning that "the payload write that follows always
-     * determines the final state" -- true only when a payload write
-     * actually follows in the SAME call, which is exactly what does not
-     * happen for a flush-only zero-length write. */
-    if (len > 0) {
-        size_t termLen = strlen(SCPI_LINE_ENDING);
-        if (len >= termLen && memcmp(data + len - termLen, SCPI_LINE_ENDING, termLen) == 0) {
-            context->line_open = FALSE;
-        } else {
-            context->line_open = TRUE;
-        }
-    } else if (delimiterFlushed) {
-        context->line_open = TRUE;
-    }
+    /* The REAL SCPI_TrackLineOpen() (see the include at the top), against
+     * the SAME data/len this call received plus whether this call flushed a
+     * bare ';' -- exactly the arguments SCPI_USB_Write/SCPI_TCP_Write pass. */
+    SCPI_TrackLineOpen(context, data, len, delimiterFlushed);
     return len;
 }
 
@@ -891,6 +884,66 @@ TEST(nonquery_direct_write_alone_gets_no_spurious_blank_line) {
     ASSERT_CAPTURE_EQ(TEST_LOGCLEAR_MSG);
 }
 
+/* ---- round 9: r3 D1 -- a parser-level reject bypasses processCommand(),
+ * so a no-write query's armed separator is discarded, not flushed --------
+ * SCPI_Parse() pushes SCPI_ERROR_UNDEFINED_HEADER (and, for a header the
+ * lexer cannot tokenize, SCPI_ERROR_INVALID_CHARACTER) directly, never
+ * entering processCommand() and so never reaching its flush-before-clobber.
+ * SCPI_ErrorEmit() (error.c) then clears pending_delimiter for itself, and
+ * the empty middle field's ';' is gone. Hardware shape: SYST:LOG:CLEar, then
+ * *OPC?;SYST:LOG?;:NOSUCH:HEADER? answered "1\r\n**ERROR: -113..." instead
+ * of "1;\r\n**ERROR: -113...". ------------------------------------------ */
+
+TEST(undefined_header_after_no_write_query_keeps_its_separator) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "*OK?;TEST:NOWRITE?;:NOSUCH:HEADER?");
+
+    /* Pre-fix: "OK\r\n**ERROR: -113, ..." -- TEST:NOWRITE?'s field lost. */
+    ASSERT_CAPTURE_EQ("OK;\r\n**ERROR: -113, \"Undefined header\"\r\n");
+}
+
+TEST(invalid_header_after_no_write_query_keeps_its_separator) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The OTHER parser-level reject, same bypass: a header the lexer cannot
+     * tokenize (programHeader.type == SCPI_TOKEN_INVALID). The lexer then
+     * reports what follows the bad character as an undefined header -- a
+     * second error, unchanged by this PR (the same input on a pristine
+     * parser emits both); what is pinned here is the ';' ahead of them.
+     * Pre-fix: "OK\r\n**ERROR: -101, ..." -- TEST:NOWRITE?'s field lost. */
+    FeedLine(&ctx, "*OK?;TEST:NOWRITE?;:TE%ST?");
+
+    ASSERT_CAPTURE_EQ("OK;\r\n**ERROR: -101, \"Invalid character\"\r\n"
+                      "**ERROR: -113, \"Undefined header\"\r\n");
+}
+
+TEST(undefined_header_with_nothing_armed_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The flush must be a no-op when nothing is armed: the same reject
+     * behind a query that DID write gets no extra ';'. */
+    FeedLine(&ctx, "*OK?;:NOSUCH:HEADER?");
+
+    ASSERT_CAPTURE_EQ("OK\r\n**ERROR: -113, \"Undefined header\"\r\n");
+}
+
+/* ---- round 9: r3 item 6 -- SCPI_TrackLineOpen() recognised only
+ * SCPI_LINE_ENDING (CRLF), so SCPI_SysLogClear()'s LF-terminated
+ * "Log cleared\n" was taken as leaving the line OPEN, and a following
+ * error's SCPI_ErrorEmit() prepended a spurious blank line -- a regression
+ * against main, which inserted nothing there. ---------------------------- */
+
+TEST(lf_terminated_write_closes_the_line_before_an_error) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:LOGCLEAR;:NOSUCH:HEADER?");
+
+    /* Pre-fix: "Log cleared\n\r\n**ERROR: -113, ..." (a blank line). */
+    ASSERT_CAPTURE_EQ(TEST_LOGCLEAR_MSG
+                      "**ERROR: -113, \"Undefined header\"\r\n");
+}
+
 int main(void) {
     RUN(query_fails_after_success_terminates_cleanly);
     RUN(command_fails_after_success_gets_a_separator);
@@ -916,5 +969,9 @@ int main(void) {
     RUN(separator_only_flush_is_tracked_as_open_line);
     RUN(nonquery_direct_write_does_not_arm_next_querys_separator);
     RUN(nonquery_direct_write_alone_gets_no_spurious_blank_line);
+    RUN(undefined_header_after_no_write_query_keeps_its_separator);
+    RUN(invalid_header_after_no_write_query_keeps_its_separator);
+    RUN(undefined_header_with_nothing_armed_is_unchanged);
+    RUN(lf_terminated_write_closes_the_line_before_an_error);
     return test_summary();
 }

@@ -5680,6 +5680,19 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	        echo "       SCPI_TrackLineOpen() outside a comment -- #1003/#1010's round-1 fix"; \
 	        echo "       would no longer apply to the TCP transport."; \
 	        exit 1; }
+	@# #1115 round 9: compile the REAL SCPI_TrackLineOpen(), not a mirror of it.
+	@# Extracted between its column-0 signature and closing brace (the guard
+	@# above already proved both exist), CRs stripped (SCPIInterface.c is
+	@# checked out CRLF). Refuse an extraction that is empty or unclosed.
+	@sed -n '/^void SCPI_TrackLineOpen(/,/^}/p' $(SCPI_INTERFACE_C) | tr -d '\r' \
+	    > gen_1003_track_line_open.h.tmp; \
+	 n=`grep -c '^void SCPI_TrackLineOpen(' gen_1003_track_line_open.h.tmp`; \
+	 last=`tail -n 1 gen_1003_track_line_open.h.tmp`; \
+	 [ "$$n" = "1" ] && [ "$$last" = "}" ] \
+	   || { echo "ERROR: could not extract exactly one closed SCPI_TrackLineOpen()"; \
+	        echo "       from $(SCPI_INTERFACE_C) (found $$n, last line '$$last')."; \
+	        rm -f gen_1003_track_line_open.h.tmp; exit 1; }; \
+	 mv gen_1003_track_line_open.h.tmp gen_1003_track_line_open.h
 	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
 	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \
 	    $(SCPI_DISPATCH_STUB) -lm
@@ -9230,7 +9243,7 @@ clean:
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
 	rm -f $(TEAR904_BIN)
-	rm -f $(SCPI1003_BIN)
+	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
 	rm -f $(CRASH1190_BIN)
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
