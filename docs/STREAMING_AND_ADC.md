@@ -167,7 +167,9 @@ SYSTem:STReam:STATS:CLEar  # Reset all counters
 **Response fields from `SYSTem:STReam:STATS?`:**
 | Field | Type | Description |
 |-------|------|-------------|
-| `TotalSamplesStreamed` | uint64 | Samples successfully queued from ISR |
+| `TotalSamplesStreamed` | uint64 | Samples successfully queued from ISR. Queued, not delivered: a host's exact delivered count is `TotalSamplesStreamed - StopDiscardedSamples` (#1390). Deliberately unchanged, because the `TimerISRCalls` invariant and the loss percentages are defined on it. |
+| `StopDiscardedSamples` | uint32 | #1390: samples queued (so already in `TotalSamplesStreamed`) and then freed unsent by `Streaming_DrainSessionSampleQueues` (the #533 drain), at STOP or at the next START, whose drain runs before `Streaming_ClearStats` and so books them to the session that queued them. At most one queue depth. Not loss: excluded from every loss figure, like `ScanStaleDropped`. |
+| `StopDiscardedDioSamples` | uint32 | #1390: DIO samples the same drain frees unsent. Same exclusions. |
 | `TotalBytesStreamed` | uint64 | Total bytes encoded (offered to outputs) |
 | `QueueDroppedSamples` | uint32 | Samples lost due to pool exhaustion or full sample queue (pool defaults 1100, re-partitioned per session) |
 | `UsbDroppedBytes` | uint32 | Data lost due to USB circular buffer full (16KB default; auto-balance raises it to 64KB whenever USB is active — `hasUsb` covers **USB+SD** too, which is why the auto-balance table shows 65,536 in that column as well) |
