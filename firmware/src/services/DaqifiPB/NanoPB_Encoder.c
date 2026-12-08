@@ -698,12 +698,11 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                  * each bit indicates whether the corresponding channel is enabled (1) or
                  * disabled (0).
                  */
-                uint32_t x = 0;
                 uint32_t data = 0;
                 if (pAinEnabledOverride != NULL) {
                     data = *pAinEnabledOverride;
                 } else {
-                    for (x = 0; x < pBoardConfig->AInChannels.Size; x++) {
+                    for (uint32_t x = 0; x < pBoardConfig->AInChannels.Size; x++) {
                         data |=
                                 (pRuntimeAInChannels->Data[x].IsEnabled << x);
                     }

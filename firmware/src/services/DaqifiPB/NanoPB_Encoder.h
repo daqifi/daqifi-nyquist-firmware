@@ -33,7 +33,7 @@ size_t Nanopb_Encode(   tBoardData* state,
 size_t Nanopb_EncodeWithAinEnabled(tBoardData* state,
                         const NanopbFlagsArray* fields,
                         uint32_t ainEnabledMask,
-                        uint8_t* ppBuffer, size_t buffSize);
+                        uint8_t* pBuffer, size_t buffSize);
 
 /**
  * Fast-path streaming protobuf encoder.
