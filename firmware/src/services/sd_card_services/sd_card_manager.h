@@ -878,6 +878,22 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      */
     void sd_card_manager_ResetWriteMetrics(void);
 
+    /**
+     * @brief #1167: the card's free space as last read during an SD session,
+     *        for SYST:STR:STATS?. No SD/SPI I/O: copies the last reading the
+     *        SD task published from FatFs's in-RAM free-cluster count.
+     * @param freeBytes  Free bytes at the last valid reading, or -1 if there
+     *                   has been none since the stream started.
+     * @param ageMs      ms since that reading (it grows while the count is
+     *                   unavailable or the session has ended), or -1.
+     */
+    void sd_card_manager_GetSessionFree(int64_t *freeBytes, int64_t *ageMs);
+
+    /**
+     * @brief #1167: forget the free-space reading (at stream start).
+     */
+    void sd_card_manager_ResetSessionFree(void);
+
     /* #914: libscpi error codes, kept as plain ints here so this header needs
      * no SCPI dependency. SCPIInterface.c static-asserts each against the real
      * libscpi value. Three, not one: an open failure that is really a storage
