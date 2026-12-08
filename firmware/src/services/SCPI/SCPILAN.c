@@ -72,13 +72,14 @@ static scpi_result_t SCPI_LANAddrSetImpl(scpi_t * context, wifi_manager_ipv4Addr
 static scpi_result_t SCPI_LANStringGetImpl(scpi_t * context, const char* string);
 
 /**
- * Sets a string based on the next available SCPI parameter
- * @param context The SCPI context
- * @param string The string to populate
- * @param maxLen The maximum length of the string
- * @return 
+ * #1395: TRUE when the command carries no parameter after the one(s) already
+ * read. A credential setter checks this BEFORE it stages anything, because
+ * libscpi reports an unread parameter (-108) only after the callback has
+ * returned (processCommand, parser.c), by which time the value is staged.
+ * FALSE with the error pushed: -108 for a further parameter, or libscpi's own
+ * error for one that does not lex.
  */
-static scpi_result_t SCPI_LANStringSetImpl(scpi_t * context, char* string, size_t maxLen);
+static bool SCPI_LANNoFurtherParameter(scpi_t * context);
 
 /**
  * A safe version of SCPI_ParamString that reads the value into a provided buffer and null terminates it
@@ -124,24 +125,16 @@ static scpi_result_t SCPI_LANStringGetImpl(scpi_t * context, const char* string)
     return SCPI_RES_OK;
 }
 
-static scpi_result_t SCPI_LANStringSetImpl(scpi_t * context, char* string, size_t maxLen) {
-    // Parse straight into the caller's buffer -- no intermediate 128 B stack
-    // local. (#355)
-    //
-    // API contract shared with the other SCPI_SafeParamString callers in
-    // this file: `maxLen` is the max PAYLOAD length. Callers allocate
-    // `maxLen + 1` bytes so SafeParamString's `value[len] = '\0'` write at
-    // index `len == maxLen` lands inside the buffer. Current outer caller
-    // `SCPI_LANSsidSet` passes `pRunTimeWifiSettings->ssid` (char[33]) with
-    // maxLen = WDRV_WINC_MAX_SSID_LEN (= 32), matching the convention also
-    // used by SCPI_LANAddrSetImpl, SCPI_LANPasskeySet, and
-    // SCPI_LANPasskeyGet (all of which declare `char value[FOO_LEN + 1]`
-    // and pass maxLength = FOO_LEN).
-    size_t len = SCPI_SafeParamString(context, string, maxLen, TRUE);
-    if (len < 1) {
-        return SCPI_RES_ERR;
+static bool SCPI_LANNoFurtherParameter(scpi_t * context) {
+    scpi_parameter_t extra;
+    if (SCPI_Parameter(context, &extra, FALSE)) {
+        SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);
+        return false;
     }
-    return SCPI_RES_OK;
+    /* FALSE with the token UNKNOWN: a further parameter that would not lex,
+     * and libscpi has already pushed its error. FALSE with any other type is
+     * the absent case (parser.c, SCPI_Parameter's end-of-buffer branch). */
+    return extra.type != SCPI_TOKEN_UNKNOWN;
 }
 
 static size_t SCPI_SafeParamString(scpi_t * context, char* value, const size_t maxLength, scpi_bool_t mandatory) {
@@ -503,17 +496,20 @@ scpi_result_t SCPI_LANSsidGet(scpi_t * context) {
 scpi_result_t SCPI_LANSsidSet(scpi_t * context) {
     wifi_manager_settings_t * pRunTimeWifiSettings = BoardRunTimeConfig_Get(
             BOARDRUNTIME_WIFI_SETTINGS);
-
-    scpi_result_t result = SCPI_LANStringSetImpl(
-            context,
-            pRunTimeWifiSettings->ssid,
-            WDRV_WINC_MAX_SSID_LEN);
-    
-    if (result == SCPI_RES_OK) {
-        // LOG_D("WiFi SSID set to '%s'\r\n", pRunTimeWifiSettings->ssid);
+    /* #1395: parse into a local and stage only a value that is the command's
+     * ONLY parameter. Parsing straight into the runtime SSID staged a value
+     * the parser then rejected (-108 for `"lab","x"`), and the next SAVE or
+     * APPLY used it. Callers' buffers are maxLen + 1 (see SCPI_SafeParamString). */
+    char value[WDRV_WINC_MAX_SSID_LEN + 1];
+    size_t len = SCPI_SafeParamString(context, value, WDRV_WINC_MAX_SSID_LEN, TRUE);
+    if (len < 1) {
+        return SCPI_RES_ERR;
     }
-    
-    return result;
+    if (!SCPI_LANNoFurtherParameter(context)) {
+        return SCPI_RES_ERR;
+    }
+    memcpy(pRunTimeWifiSettings->ssid, value, len + 1);    /* with its NUL */
+    return SCPI_RES_OK;
 }
 
 scpi_result_t SCPI_LANSsidStrengthGet(scpi_t * context) {
@@ -620,14 +616,41 @@ scpi_result_t SCPI_LANPasskeySet(scpi_t * context) {
     if (len < 1) {
         return SCPI_RES_ERR;
     }
+    if (!SCPI_LANNoFurtherParameter(context)) {     /* #1395: see the helper */
+        return SCPI_RES_ERR;
+    }
 
-    // TODO: Additional validation (length?))
     switch (pRunTimeWifiSettings->securityMode) {
         case WIFI_MANAGER_SECURITY_MODE_WPA_AUTO_WITH_PASS_PHRASE:
             break;
         case WIFI_MANAGER_SECURITY_MODE_OPEN: // No Key
         default:
             return SCPI_RES_ERR;
+    }
+
+    /* #1395: a WPA key the WINC cannot join with is refused HERE, before it is
+     * staged, so SAVE and APPLY never see it. A passphrase is at least
+     * M2M_MIN_PSK_LEN - 1 = 8 characters (m2m_types.h: the constant is one more
+     * than the minimum). The driver's STA connect hands a key of exactly
+     * WDRV_WINC_PSK_LEN (64) characters over as a RAW PSK, anything shorter as
+     * a passphrase (wdrv_winc_sta.c), and m2m_wifi_connect_psk() refuses a raw
+     * PSK that is not hex (hexstr_2_bytes, m2m_wifi.c). Longer than 64 never
+     * reaches here: SCPI_SafeParamString returns 0 for it. */
+    bool keyOk = (len >= (size_t) (M2M_MIN_PSK_LEN - 1)) &&
+                 (len <= (size_t) WDRV_WINC_PSK_LEN);
+    if (keyOk && len == (size_t) WDRV_WINC_PSK_LEN) {
+        for (size_t i = 0; i < len; i++) {
+            const char c = value[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F'))) {
+                keyOk = false;
+                break;
+            }
+        }
+    }
+    if (!keyOk) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
     }
 
     memcpy(pRunTimeWifiSettings->passKey, value, len);
