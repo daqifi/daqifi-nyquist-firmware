@@ -138,6 +138,13 @@ MUTANTS = (
      "        sd_card_manager_ReleaseClaim();\n        LOG_E(\"[SD] tagged GET dropped at end of line: its transport is gone\");",
      "        LOG_E(\"[SD] tagged GET dropped at end of line: its transport is gone\");",
      "usb_no_longer_configured_resolves_the_pending_get_with_an_error"),
+    # #1073: the issuer binding is unreachable on the device (the dispatch
+    # refusal masks it), so this host case is its kill.
+    ("issuer_binding_follows_the_current_connection",
+     "getOverTcp ? wifi_tcp_server_GetIssuerGeneration() : 0u;",
+     "getOverTcp ? (wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration()) ? "
+     "wifi_tcp_server_GetIssuerGeneration() : wifi_tcp_server_GetIssuerGeneration() + 1u) : 0u;",
+     "a_get_from_a_client_that_lost_the_slot_is_never_sent_to_its_successor"),
     ("line_end_transport_refusal_silent",
      "SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n        return;",
      "return;",
