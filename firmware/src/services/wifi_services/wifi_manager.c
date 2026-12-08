@@ -3926,10 +3926,8 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
         gTcpRxPending = false;
         if (gStateMachineContext.pTcpServerContext != NULL &&
             gStateMachineContext.pTcpServerContext->client.clientSocket >= 0) {
+            // Re-arms recv itself, before executing the chunk (#1073).
             wifi_tcp_server_ProcessReceivedBuff();
-            recv(gStateMachineContext.pTcpServerContext->client.clientSocket,
-                 gStateMachineContext.pTcpServerContext->client.readBuffer,
-                 WIFI_RBUFFER_SIZE, 0);
         }
         ScpiCmdGate_Exit(SCPI_CMD_GATE_TCP);
     }
