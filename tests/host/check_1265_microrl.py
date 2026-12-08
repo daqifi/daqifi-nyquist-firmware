@@ -167,7 +167,9 @@ def check_wiring():
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
          "(void) 0;"),
         ("tcp_initialize_skips_console_init", "tcp",
-         "\n        ConsoleInit();\n", "\n        (void) 0;\n"),
+         # anchored on the loop above it: Initialize's call, not the
+         # per-connection reset in ProcessReceivedBuff (#1411)
+         "        }\n        ConsoleInit();\n", "        }\n        (void) 0;\n"),
         ("tcp_registered_twice", "tcp",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);\n"

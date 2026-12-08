@@ -839,31 +839,26 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
     gpServerData->client.readBuffer[0] = '\0';
 
     if (generation != gConsoleGeneration) {
-        // A closed client can leave input half-parsed in the shared console: a
-        // partial line, or an unfinished escape sequence (ESC, or ESC '['),
-        // which leaves cmdlen at 0 but makes microrl swallow the next client's
-        // first character.  microrl_init clears the line, history and cursors
-        // but not the escape parser, so that is cleared here (#1073 r3).
-        // lastChar is per-line too; reset with the rest so the next client's
-        // first CR/LF is never taken as the second half of the old client's.
-        bool partial = (gpServerData->client.console.cmdlen > 0);
+        // A new connection gets a clean console.  It is one microrl instance
+        // shared by every connection, and a closed client can leave in it: a
+        // partial line, which the next client's first command would be
+        // appended to; an unfinished escape sequence (ESC, or ESC '['), which
+        // would swallow the next client's first byte even with an empty line;
+        // and its command HISTORY, which the next client's up-arrow would
+        // recall, echo and run (#1411).  microrl_init clears the line, the
+        // history and the cursors but not the escape parser or lastChar, so
+        // those are cleared here.  A reconnecting user loses their own history
+        // too, by design: a returning client cannot be told from a new one.
+        // SYSTem:ECHO's setting outlives a connection (it always has: the
+        // console is shared), so it survives the reset.
+        int echoOn = gpServerData->client.console.echoOn;
+        ConsoleInit();
 #ifdef _USE_ESC_SEQ
-        if (gpServerData->client.console.escape != 0) {
-            partial = true;
-        }
+        gpServerData->client.console.escape = 0;
+        gpServerData->client.console.escape_seq = 0;
 #endif
-        if (partial) {
-            // SYSTem:ECHO's setting outlives a connection (it always has: the
-            // console is shared), so it survives the reset too.
-            int echoOn = gpServerData->client.console.echoOn;
-            ConsoleInit();
-#ifdef _USE_ESC_SEQ
-            gpServerData->client.console.escape = 0;
-            gpServerData->client.console.escape_seq = 0;
-#endif
-            gpServerData->client.console.lastChar = 0;
-            microrl_set_echo(&gpServerData->client.console, echoOn);
-        }
+        gpServerData->client.console.lastChar = 0;
+        microrl_set_echo(&gpServerData->client.console, echoOn);
         gConsoleGeneration = generation;
     }
 

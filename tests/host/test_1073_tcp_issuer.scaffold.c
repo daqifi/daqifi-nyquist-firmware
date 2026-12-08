@@ -18,7 +18,7 @@
  *   (a) ProcessReceivedBuff stops feeding a chunk once its connection is gone;
  *   (b) ExecWrite (replies and echo) writes nothing for a gone connection, and
  *       SCPI_TCP_Write does not even enter the retry loop;
- *   (c) a partial line left by a closed connection is discarded when the next
+ *   (c) a closed connection's partial line and history are discarded when the next
  *       connection's bytes arrive, keeping the SYSTem:ECHO setting;
  *   (refusal) SCPI_DispatchEnter refuses a TCP command whose issuer is gone:
  *       no callback, no error pushed, nothing counted -- and refuses nothing
@@ -222,15 +222,19 @@ STUB int16_t recv(int8_t sock, void *buf, uint16_t len, uint32_t timeout) {
     return SOCK_ERR_NO_ERROR;
 }
 STUB void microrl_set_echo(microrl_t *c, int echoOn) { c->echoOn = echoOn; }
-/* As the real microrl_init: the line and echo are reset, the escape parser is
- * NOT (microrl.c microrl_init touches neither escape nor escape_seq). */
+static char gLine[64];               /* the line the console is building */
+static char gLastLine[64];           /* the last line completed by CR */
+static char gHist[64];               /* the history ring, one entry deep */
+/* As the real microrl_init: the line, history and echo are reset, the escape
+ * parser is NOT (microrl.c microrl_init touches neither escape nor
+ * escape_seq). */
 STUB void ConsoleInit(void) {
     gConsoleInits++;
     gServer.client.console.cmdlen = 0;
     gServer.client.console.echoOn = 0;
+    gLine[0] = '\0';
+    gHist[0] = '\0';
 }
-static char gLine[64];               /* the line the console is building */
-static char gLastLine[64];           /* the last line completed by CR */
 STUB void microrl_insert_char(microrl_t *c, int ch) {
     if (gInsertedLen + 1 < sizeof gInserted) {
         gInserted[gInsertedLen++] = (char) ch;
@@ -240,7 +244,12 @@ STUB void microrl_insert_char(microrl_t *c, int ch) {
         if (ch == '[') {
             c->escape_seq = 1;
         } else {
+            if (c->escape_seq && ch == 'A') {   /* up-arrow: recall history */
+                memcpy(gLine, gHist, sizeof gLine);
+                c->cmdlen = (int) strlen(gLine);
+            }
             c->escape = 0;           /* the char is consumed by the sequence */
+            c->escape_seq = 0;
         }
         return;
     }
@@ -250,6 +259,9 @@ STUB void microrl_insert_char(microrl_t *c, int ch) {
     }
     if (ch == '\r') {
         memcpy(gLastLine, gLine, sizeof gLine);
+        if (gLine[0] != '\0') {
+            memcpy(gHist, gLine, sizeof gLine);
+        }
         c->cmdlen = 0;
         gLine[0] = '\0';
         if (gOnLine) {
@@ -320,7 +332,7 @@ static void reset(void) {
     gOnTake = gOnAdd = gOnDelay = NULL;
     gOnAccess = NULL;
     gAccessCountdown = 0;
-    gLine[0] = gLastLine[0] = '\0';
+    gLine[0] = gLastLine[0] = gHist[0] = '\0';
     gSdSet.replyTarget = SD_CARD_REPLY_WIFI_TCP;
     gSdSet.replyGeneration = 7;
     gUncountedCalls = gGatedCalls = gErrorPushes = 0;
@@ -401,11 +413,23 @@ TEST(a_partial_line_from_a_closed_client_is_discarded_for_the_next) {
     ASSERT_EQ(gServer.client.console.echoOn, -1);   /* the setting survives */
 }
 
-TEST(a_clean_line_boundary_leaves_the_console_alone) {
+/* (c, history, #1411) the next client's up-arrow recalls nothing of the
+ * closed client's, even when that client closed at a clean line boundary */
+TEST(a_clean_line_boundary_still_forgets_the_closed_clients_history) {
     reset();
+    gServer.client.console.echoOn = -1;      /* SYSTem:ECHO -1, set by A */
     receive("*ESE 1\r");
     close_and_accept_successor();
-    receive("*ESE?\r");
+    receive("\x1b[A\r");                    /* B: up-arrow, then CR */
+    ASSERT_TRUE(strcmp(gLastLine, "") == 0);
+    ASSERT_EQ(gServer.client.console.echoOn, -1);   /* the setting survives */
+}
+
+TEST(a_live_client_keeps_its_own_history) {
+    reset();
+    receive("*ESE 1\r");
+    receive("\x1b[A\r");                    /* same connection, next chunk */
+    ASSERT_TRUE(strcmp(gLastLine, "*ESE 1") == 0);
     ASSERT_EQ(gConsoleInits, 0);
 }
 
@@ -558,7 +582,8 @@ int main(void) {
     RUN(a_closed_issuer_does_not_enter_the_write_retry_loop);
     RUN(a_live_issuer_gets_its_reply);
     RUN(a_partial_line_from_a_closed_client_is_discarded_for_the_next);
-    RUN(a_clean_line_boundary_leaves_the_console_alone);
+    RUN(a_clean_line_boundary_still_forgets_the_closed_clients_history);
+    RUN(a_live_client_keeps_its_own_history);
     RUN(a_tcp_command_whose_issuer_is_gone_is_refused_silently);
     RUN(a_tcp_command_from_a_live_issuer_is_dispatched);
     RUN(a_usb_command_is_never_refused_for_the_tcp_issuer);
