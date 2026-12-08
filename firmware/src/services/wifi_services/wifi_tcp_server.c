@@ -445,7 +445,7 @@ static int CircularBufferToTcpWrite(uint8_t* buf, uint32_t len) {
 }
 //==========================External Apis==========================
 
-// Puts the TCP console in its power-on state: empty line, no history.  Called
+// Puts the TCP console in its power-on state: empty line, no history, echo on.  Called
 // at init, and by ProcessReceivedBuff when a new connection's first bytes find
 // a partial line left by the previous connection (#1073).
 static void ConsoleInit(void) {
@@ -786,7 +786,11 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
 
     if (generation != gConsoleGeneration) {
         if (gpServerData->client.console.cmdlen > 0) {
+            // SYSTem:ECHO's setting outlives a connection (it always has: the
+            // console is shared), so it survives the reset too.
+            int echoOn = gpServerData->client.console.echoOn;
             ConsoleInit();
+            microrl_set_echo(&gpServerData->client.console, echoOn);
         }
         gConsoleGeneration = generation;
     }
