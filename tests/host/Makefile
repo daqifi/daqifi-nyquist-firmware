@@ -1086,6 +1086,7 @@ WIFI_TCP_1388_H := ../../firmware/src/services/wifi_services/wifi_tcp_server.h
 WINC_SOCKET_H := ../../firmware/src/config/default/driver/winc/include/drv/socket/socket.h
 SENDPATH1388_FUNCS := ResetInflightRing DrainPendingBufferReset TcpServerFlush \
   CircularBufferToTcpWrite TxSwap_Stage TxSwap_Install wifi_tcp_server_CloseClientSocket \
+  wifi_tcp_server_ConnIsCurrent WriteBufferChecked \
   wifi_tcp_server_WriteBuffer wifi_tcp_server_TransmitBufferedData \
   wifi_tcp_server_SendCompleted wifi_tcp_server_GetStats \
   wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer
@@ -8327,7 +8328,8 @@ $(LANCRED1395_BIN): check_1395_lan_cred.py test_1395_lan_cred.scaffold.c test_fr
 # refusal masks the others, so this is where each is shown alone. 13 mutants.
 TCPISSUER1073_BIN := run_1073_tcp_issuer_tests
 TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
-                      ../../firmware/src/services/SCPI/SCPIInterface.c
+                      ../../firmware/src/services/SCPI/SCPIInterface.c \
+                      ../../firmware/src/app_freertos.c
 $(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
 

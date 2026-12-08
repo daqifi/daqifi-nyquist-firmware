@@ -4,9 +4,11 @@ stand-ins, then each MUTANT of that text, and require the NAMED case to go red.
 
 Extracts, verbatim and by balanced braces (`hash_function.extract`, the rule the
 #1160/#1265 tests use), from wifi_tcp_server.c: ContextIsTcp, ConnIsCurrent,
-GetIssuerGeneration, ExecWrite, SCPI_TCP_Write, microrl_echo and
-ProcessReceivedBuff; from SCPIInterface.c: SCPI_IssuerGone and
-SCPI_DispatchEnter. They are spliced into `test_1073_tcp_issuer.scaffold.c`.
+GetIssuerGeneration, DrainPendingBufferReset, WriteBufferChecked, WriteBuffer,
+WriteBufferFor, ExecWrite, SCPI_TCP_Write, microrl_echo and ProcessReceivedBuff;
+from SCPIInterface.c: SCPI_IssuerGone and SCPI_DispatchEnter; from
+app_freertos.c: the SD reply writers and sd_card_manager_DataReadyCB. They are
+spliced into `test_1073_tcp_issuer.scaffold.c`.
 
 Why on the host: on the device the guards mask each other (the dispatch
 refusal stops a closed client's later commands, so neither the backlog drop nor
@@ -29,12 +31,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import hash_function as hf          # noqa: E402
 
-FW = os.path.join(HERE, "..", "..", "firmware", "src", "services")
+SRC = os.path.join(HERE, "..", "..", "firmware", "src")
+FW = os.path.join(SRC, "services")
 SOURCES = (
     (os.path.join(FW, "wifi_services", "wifi_tcp_server.c"),
      ("bool wifi_tcp_server_ContextIsTcp(",
       "bool wifi_tcp_server_ConnIsCurrent(",
       "uint32_t wifi_tcp_server_GetIssuerGeneration(",
+      "static inline void DrainPendingBufferReset(",
+      "static size_t WriteBufferChecked(",
+      "size_t wifi_tcp_server_WriteBuffer(",
+      "size_t wifi_tcp_server_WriteBufferFor(",
       "static size_t ExecWrite(",
       "static size_t SCPI_TCP_Write(",
       "static void microrl_echo(",
@@ -42,6 +49,10 @@ SOURCES = (
     (os.path.join(FW, "SCPI", "SCPIInterface.c"),
      ("static bool SCPI_IssuerGone(",
       "scpi_bool_t SCPI_DispatchEnter(")),
+    (os.path.join(SRC, "app_freertos.c"),
+     ("static size_t sd_reply_write_usb(",
+      "static size_t sd_reply_write_tcp(",
+      "size_t sd_card_manager_DataReadyCB(")),
 )
 SCAFFOLD = os.path.join(HERE, "test_1073_tcp_issuer.scaffold.c")
 
@@ -59,11 +70,8 @@ MUTANTS = (
      "        int16_t rc = SOCK_ERR_NO_ERROR; (void) recv; if (0) recv(",
      "a_whole_chunk_is_fed_while_its_client_stays"),
     ("b_exec_write_ungated",
-     "static size_t ExecWrite(const char* data, size_t len) {\n"
-     "    if (!wifi_tcp_server_ConnIsCurrent(gExecGeneration)) {\n"
-     "        return 0;\n"
-     "    }\n",
-     "static size_t ExecWrite(const char* data, size_t len) {\n",
+     "    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
+     "    return wifi_tcp_server_WriteBuffer(data, len);",
      "no_reply_or_echo_reaches_the_successor_of_a_closed_issuer"),
     ("b_write_enters_retry_for_a_gone_issuer",
      "    // Skip the retry loop when the executing client is gone — no progress possible\n"
@@ -110,6 +118,54 @@ MUTANTS = (
      "           !wifi_tcp_server_ConnIsCurrent(",
      "    return (void) wifi_tcp_server_ContextIsTcp, !wifi_tcp_server_ConnIsCurrent(",
      "a_usb_command_is_never_refused_for_the_tcp_issuer"),
+    ("w_under_lock_check_removed",
+     "    if (pGeneration != NULL) {\n"
+     "        if (!wifi_tcp_server_ConnIsCurrent(*pGeneration)) {\n"
+     "            xSemaphoreGive(gpServerData->client.wMutex);\n"
+     "            return 0;\n"
+     "        }\n"
+     "    }\n",
+     "",
+     "a_write_for_a_connection_closed_before_the_lock_queues_nothing"),
+    ("w_check_before_the_lock",
+     "    xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);\n"
+     "    DrainPendingBufferReset();\n"
+     "    if (pGeneration != NULL) {\n"
+     "        if (!wifi_tcp_server_ConnIsCurrent(*pGeneration)) {\n"
+     "            xSemaphoreGive(gpServerData->client.wMutex);\n"
+     "            return 0;\n"
+     "        }\n"
+     "    }\n",
+     "    if (pGeneration != NULL) {\n"
+     "        if (!wifi_tcp_server_ConnIsCurrent(*pGeneration)) {\n"
+     "            return 0;\n"
+     "        }\n"
+     "    }\n"
+     "    xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);\n"
+     "    DrainPendingBufferReset();\n",
+     "a_write_for_a_connection_closed_before_the_lock_queues_nothing"),
+    ("w_for_ignores_its_generation",
+     "    return WriteBufferChecked(&generation, data, len);",
+     "    return WriteBufferChecked(NULL, data, len);",
+     "a_write_for_a_connection_closed_before_the_lock_queues_nothing"),
+    ("w_stream_bound_to_a_connection",
+     "    return WriteBufferChecked(NULL, data, len);",
+     "    return WriteBufferChecked(&gExecGeneration, data, len);",
+     "the_device_wide_stream_writes_to_whoever_holds_the_slot"),
+    ("w_refuses_the_live_connection",
+     "        if (!wifi_tcp_server_ConnIsCurrent(*pGeneration)) {",
+     "        if (wifi_tcp_server_ConnIsCurrent(*pGeneration)) {",
+     "a_write_for_the_live_connection_is_queued"),
+    ("sd_checked_only_on_entry",
+     "        if (toTcp && !wifi_tcp_server_ConnIsCurrent(replyGeneration)) {\n"
+     "            sd_card_manager_AbortTransfer();\n",
+     "        if (0) {\n"
+     "            sd_card_manager_AbortTransfer();\n",
+     "an_sd_reply_ends_at_once_when_its_connection_closes_during_a_retry"),
+    ("sd_reply_unbound",
+     "    return wifi_tcp_server_WriteBufferFor(generation, data, len);",
+     "    return wifi_tcp_server_WriteBuffer(data, len);",
+     "an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor"),
     ("refusal_ignores_the_issuer",
      "!wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());",
      "false;",

@@ -256,10 +256,7 @@ uint32_t wifi_tcp_server_GetIssuerGeneration(void) {
 }
 
 static size_t ExecWrite(const char* data, size_t len) {
-    if (!wifi_tcp_server_ConnIsCurrent(gExecGeneration)) {
-        return 0;
-    }
-    return wifi_tcp_server_WriteBuffer(data, len);
+    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
 }
 
 static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
@@ -694,7 +691,15 @@ size_t wifi_tcp_server_GetWriteBuffFreeSize() {
     return freeSize;
 }
 
-size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
+// pGeneration NULL: any connected client (the device-wide stream). Otherwise
+// only the connection it names, checked UNDER wMutex and after the deferred
+// ring reset is drained (#1073): a close after this check either resets the
+// ring itself or leaves pendingBufferReset set, which the next wMutex holder
+// drains before anything is sent, so bytes queued here for a closed connection
+// never reach its successor. A check outside the lock would not be enough: a
+// writer retrying a full ring can pass it, lose the CPU to the close and the
+// next accept, and then queue into the successor's fresh ring.
+static size_t WriteBufferChecked(const uint32_t* pGeneration, const char* data, size_t len) {
     size_t bytesAdded = 0;
 
     if (gpServerData->client.clientSocket < 0) {
@@ -708,6 +713,12 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
     // This prevents the streaming task from stalling for 10-60ms
     xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
     DrainPendingBufferReset();
+    if (pGeneration != NULL) {
+        if (!wifi_tcp_server_ConnIsCurrent(*pGeneration)) {
+            xSemaphoreGive(gpServerData->client.wMutex);
+            return 0;
+        }
+    }
     if (CircularBuf_NumBytesFree(&gpServerData->client.wCirbuf) < len) {
         // #371: count rejections to verify wifiDroppedBytes accounting is working.
         gpServerData->client.wifiWriteBufferRejectedCalls++;
@@ -740,6 +751,14 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
     }
 
     return bytesAdded;
+}
+
+size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
+    return WriteBufferChecked(NULL, data, len);
+}
+
+size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len) {
+    return WriteBufferChecked(&generation, data, len);
 }
 
 // #1073: the chunk being executed.  readBuffer is where the WINC delivers the

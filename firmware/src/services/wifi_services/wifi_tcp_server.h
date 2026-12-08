@@ -378,6 +378,16 @@ bool wifi_tcp_server_ResizeWriteBuffer(uint32_t newSize);
  *  Returns bytes accepted (0 = buffer full or no client - see #371 counters). */
 size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len);
 
+/**
+ * #1073: as wifi_tcp_server_WriteBuffer, but only while the connection of
+ * `generation` holds the slot, checked under the write mutex so that nothing
+ * queued here for a closed connection can reach the client accepted after it.
+ * Returns 0 once that connection is gone. For output that belongs to one
+ * connection (command replies, echo, SD GET/LIST replies); the device-wide
+ * stream keeps wifi_tcp_server_WriteBuffer.
+ */
+size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len);
+
 /** #598: true when the given SCPI context is the WiFi TCP console's. */
 bool wifi_tcp_server_ContextIsTcp(const scpi_t* context);
 

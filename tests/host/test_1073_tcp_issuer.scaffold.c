@@ -23,6 +23,14 @@
  *   (refusal) SCPI_DispatchEnter refuses a TCP command whose issuer is gone:
  *       no callback, no error pushed, nothing counted -- and refuses nothing
  *       on USB or for a live issuer.
+ *   (write) WriteBufferFor queues nothing for a connection that is gone,
+ *       checked under the write mutex: a close that lands between a caller's
+ *       own check and the lock cannot let its bytes into the successor's ring,
+ *       and a close after the check leaves them to the deferred reset.
+ *   (SD reply) sd_card_manager_DataReadyCB re-checks the issuing connection
+ *       before every write of a chunk, so a close during its retry wait ends
+ *       the reply at once and never sends the rest to the successor (the
+ *       bench row this answers: B received 3-6 KB of A's file).
  *
  * WHAT IT DOES NOT ESTABLISH: microrl itself (stand-in below), the WINC, the
  * order in which the WINC reports a reset and an accept -- that is hardware.
@@ -55,7 +63,17 @@ typedef struct {
     int echoOn;
 } microrl_t;
 
+/* FreeRTOS + CircularBuffer stand-ins. The ring is MODELLED (gRing below):
+ * what is in it when the successor is served is what the successor receives. */
+typedef int SemaphoreHandle_t;
+typedef int BaseType_t;
+#define pdTRUE 1
+#define portMAX_DELAY 0xFFFFFFFFu
+typedef struct { int unused; } CircularBuf_t;
+
 #define WIFI_RBUFFER_SIZE 699
+#define WIFI_WBUFFER_SIZE 1400
+#define WIFI_TCP_MAX_IN_FLIGHT 2
 #define SOCK_ERR_NO_ERROR 0
 typedef struct {
     int8_t clientSocket;
@@ -63,6 +81,13 @@ typedef struct {
     size_t readBufferLength;
     uint8_t readBuffer[WIFI_RBUFFER_SIZE + 1];
     microrl_t console;
+    SemaphoreHandle_t wMutex;
+    CircularBuf_t wCirbuf;
+    bool pendingBufferReset;
+    size_t writeBufferLength;
+    uint32_t tcpInFlight;
+    uint32_t wifiWriteBufferRejectedCalls;
+    uint32_t wifiWriteBufferRejectedBytes;
 } wifi_tcp_server_clientContext_t;
 typedef struct {
     wifi_tcp_server_clientContext_t client;
@@ -80,9 +105,12 @@ static wifi_tcp_server_data_t *gpServerData = &gServer;
 static char gInserted[256];          /* every char fed to the console */
 static size_t gInsertedLen;
 static int gConsoleInits;
-static int gWrites;                  /* calls reaching wifi_tcp_server_WriteBuffer */
-static char gWritten[256];
-static size_t gWrittenLen;
+static int gWrites;                  /* CircularBuf_AddBytes calls (bytes queued) */
+static char gRing[8192];             /* the client's TX ring, modelled */
+static size_t gRingLen;
+static size_t gRingCap;
+static bool gMutexHeld;
+static int gDelays, gAborts;
 static int gRetryEntries;            /* SCPI_WriteWithRetry entered */
 static int gRecvArms;
 static int gUncountedCalls, gGatedCalls, gErrorPushes;
@@ -92,21 +120,57 @@ static bool gUncountedAnswer;
  * (and an accept) at exactly that point, as the WINC driver task can. */
 static void (*gOnLine)(void);
 
+/* Close points the WINC driver task can take, armed one-shot by a test. */
+static void (*gOnTake)(void);        /* just before a writer gets wMutex */
+static void (*gOnAdd)(void);         /* after a writer's check, under wMutex */
+static void (*gOnDelay)(void);       /* during the SD reply's retry wait */
+
+static void ring_reset(void) { gRingLen = 0; }
+
 static void close_and_accept_successor(void) {
-    gpServerData->client.clientSocket = -1;      /* CloseClientSocket */
+    /* CloseClientSocket: the ring is reset now if wMutex is free, else
+     * deferred to the next holder (pendingBufferReset). */
+    gpServerData->client.clientSocket = -1;
+    if (!gMutexHeld) {
+        ring_reset();
+        gpServerData->client.pendingBufferReset = false;
+    } else {
+        gpServerData->client.pendingBufferReset = true;
+    }
     gpServerData->client.connGeneration++;       /* SOCKET_MSG_ACCEPT */
     gpServerData->client.clientSocket = 1;
 }
 
-/* ---- stand-ins ------------------------------------------------------------- */
-STUB size_t wifi_tcp_server_WriteBuffer(const char *data, size_t len) {
-    gWrites++;
-    if (gWrittenLen + len < sizeof gWritten) {
-        memcpy(gWritten + gWrittenLen, data, len);
-        gWrittenLen += len;
+static void fire(void (**hook)(void)) {
+    void (*h)(void) = *hook;
+    *hook = NULL;
+    if (h) {
+        h();
     }
-    return len;
 }
+
+/* ---- stand-ins ------------------------------------------------------------- */
+STUB BaseType_t xSemaphoreTake(SemaphoreHandle_t m, uint32_t t) {
+    (void) m; (void) t;
+    fire(&gOnTake);
+    gMutexHeld = true;
+    return pdTRUE;
+}
+STUB BaseType_t xSemaphoreGive(SemaphoreHandle_t m) { (void) m; gMutexHeld = false; return pdTRUE; }
+STUB size_t CircularBuf_NumBytesFree(CircularBuf_t *b) { (void) b; return gRingCap - gRingLen; }
+STUB size_t CircularBuf_NumBytesAvailable(CircularBuf_t *b) { (void) b; return gRingLen; }
+STUB void CircularBuf_Reset(CircularBuf_t *b) { (void) b; ring_reset(); }
+STUB size_t CircularBuf_AddBytes(CircularBuf_t *b, const uint8_t *d, size_t n) {
+    (void) b;
+    gWrites++;
+    memcpy(gRing + gRingLen, d, n);
+    gRingLen += n;
+    fire(&gOnAdd);
+    return n;
+}
+STUB void ResetInflightRing(void) { }
+STUB void wifi_tcp_server_TransmitBufferedData(void) { }   /* sends nothing: the
+                                                            * ring keeps it */
 STUB size_t SCPI_WriteWithRetry(size_t (*fn)(const char *, size_t),
                                 const char *data, size_t len) {
     gRetryEntries++;
@@ -146,6 +210,25 @@ STUB bool Streaming_TryEnterGatedCommand(void) { gGatedCalls++; return true; }
 STUB void Streaming_NoteMidStreamRefusal(void) { }
 STUB void SCPI_ErrorPush(scpi_t *context, int err) { (void) context; (void) err; gErrorPushes++; }
 
+/* SD reply (app_freertos.c) stand-ins */
+typedef enum { SD_CARD_MANAGER_MODE_READ = 2 } sd_card_manager_mode_t;
+typedef enum { SD_CARD_REPLY_USB = 0, SD_CARD_REPLY_WIFI_TCP = 1 } sd_card_manager_reply_target_t;
+typedef struct {
+    sd_card_manager_reply_target_t replyTarget;
+    uint32_t replyGeneration;
+} sd_card_manager_settings_t;
+#define BOARDRUNTIME_SD_CARD_SETTINGS 9
+#define USB_TRANSFER_CHUNK_SIZE 4000u
+#define USB_TRANSFER_MAX_RETRIES 10000u
+static sd_card_manager_settings_t gSdSet;
+STUB void *BoardRunTimeConfig_Get(int which) { (void) which; return &gSdSet; }
+STUB bool sd_card_manager_UsbReplyAbandoned(void) { return false; }
+STUB void sd_card_manager_AbortTransfer(void) { gAborts++; }
+STUB size_t UsbCdc_WriteToBufferUnless(const char *d, size_t n, bool (*f)(void)) {
+    (void) d; (void) f; return n;
+}
+STUB void vTaskDelay(uint32_t ticks) { (void) ticks; gDelays++; fire(&gOnDelay); }
+
 /* the statics the extracted functions share (wifi_tcp_server.c) */
 static uint32_t gExecGeneration = 0;
 static uint8_t gRxProcessBuffer[WIFI_RBUFFER_SIZE];
@@ -167,7 +250,13 @@ static void reset(void) {
     gExecGeneration = 0;
     gInsertedLen = 0; gInserted[0] = '\0';
     gConsoleInits = gWrites = gRetryEntries = gRecvArms = 0;
-    gWrittenLen = 0;
+    gRingLen = 0;
+    gRingCap = 4096;
+    gMutexHeld = false;
+    gDelays = gAborts = 0;
+    gOnTake = gOnAdd = gOnDelay = NULL;
+    gSdSet.replyTarget = SD_CARD_REPLY_WIFI_TCP;
+    gSdSet.replyGeneration = 7;
     gUncountedCalls = gGatedCalls = gErrorPushes = 0;
     gUncountedAnswer = false;
     gOnLine = NULL;
@@ -213,7 +302,7 @@ TEST(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer) {
     gOnLine = close_then_echo_and_reply;
     receive("*IDN?\r");
     ASSERT_EQ(gWrites, 0);
-    ASSERT_EQ(gWrittenLen, 0u);
+    ASSERT_EQ(gRingLen, 0u);
 }
 
 TEST(a_closed_issuer_does_not_enter_the_write_retry_loop) {
@@ -232,7 +321,7 @@ TEST(a_live_issuer_gets_its_reply) {
     gOnLine = reply_while_live;
     receive("*IDN?\r");
     ASSERT_EQ(gWrites, 1);
-    ASSERT_TRUE(gWrittenLen == 5 && memcmp(gWritten, "reply", 5) == 0);
+    ASSERT_TRUE(gRingLen == 5 && memcmp(gRing, "reply", 5) == 0);
 }
 
 /* (c) */
@@ -281,6 +370,77 @@ TEST(a_usb_command_is_never_refused_for_the_tcp_issuer) {
     ASSERT_EQ(gUsbCtx.cmd_error, FALSE);
 }
 
+/* (write) what the successor receives: its first flush takes wMutex and
+ * drains a deferred reset before sending anything. */
+static size_t served_to_successor(void) {
+    xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
+    DrainPendingBufferReset();
+    size_t n = gRingLen;
+    xSemaphoreGive(gpServerData->client.wMutex);
+    return n;
+}
+
+TEST(a_write_for_a_connection_closed_before_the_lock_queues_nothing) {
+    reset();
+    gOnTake = close_and_accept_successor;       /* after the caller's check */
+    ASSERT_EQ(wifi_tcp_server_WriteBufferFor(7, "AAAA", 4), 0u);
+    ASSERT_EQ(gWrites, 0);
+    ASSERT_EQ(served_to_successor(), 0u);
+}
+
+TEST(a_write_whose_connection_closes_after_the_check_never_reaches_the_successor) {
+    reset();
+    gOnAdd = close_and_accept_successor;        /* close preempts under wMutex */
+    (void) wifi_tcp_server_WriteBufferFor(7, "AAAA", 4);
+    ASSERT_EQ(served_to_successor(), 0u);
+}
+
+TEST(a_write_for_the_live_connection_is_queued) {
+    reset();
+    ASSERT_EQ(wifi_tcp_server_WriteBufferFor(7, "AAAA", 4), 4u);
+    ASSERT_EQ(served_to_successor(), 4u);
+}
+
+TEST(the_device_wide_stream_writes_to_whoever_holds_the_slot) {
+    reset();
+    close_and_accept_successor();
+    ASSERT_EQ(wifi_tcp_server_WriteBuffer("SSSS", 4), 4u);
+    ASSERT_EQ(served_to_successor(), 4u);
+}
+
+/* (SD reply) A 3000 B chunk; the ring holds one 1024 B write, then is full. */
+static uint8_t gFile[3000];
+
+TEST(an_sd_reply_ends_at_once_when_its_connection_closes_during_a_retry) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    gRingCap = 1024;
+    gOnDelay = close_and_accept_successor;      /* RST + accept while it waits */
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ, gFile, sizeof gFile),
+              1024u);
+    ASSERT_EQ(gAborts, 1);
+    ASSERT_TRUE(gDelays <= 2);                  /* not the 10 s retry budget */
+    ASSERT_EQ(served_to_successor(), 0u);
+}
+
+TEST(an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    gOnTake = close_and_accept_successor;       /* between the loop's check and the lock */
+    (void) sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ, gFile, sizeof gFile);
+    ASSERT_EQ(served_to_successor(), 0u);
+    ASSERT_EQ(gAborts, 1);
+}
+
+TEST(an_sd_reply_to_a_live_connection_is_sent_whole) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ, gFile, sizeof gFile),
+              sizeof gFile);
+    ASSERT_EQ(gAborts, 0);
+    ASSERT_EQ(served_to_successor(), sizeof gFile);
+}
+
 int main(void) {
     RUN(the_rest_of_a_chunk_is_not_fed_once_its_client_is_closed);
     RUN(a_whole_chunk_is_fed_while_its_client_stays);
@@ -292,5 +452,12 @@ int main(void) {
     RUN(a_tcp_command_whose_issuer_is_gone_is_refused_silently);
     RUN(a_tcp_command_from_a_live_issuer_is_dispatched);
     RUN(a_usb_command_is_never_refused_for_the_tcp_issuer);
+    RUN(a_write_for_a_connection_closed_before_the_lock_queues_nothing);
+    RUN(a_write_whose_connection_closes_after_the_check_never_reaches_the_successor);
+    RUN(a_write_for_the_live_connection_is_queued);
+    RUN(the_device_wide_stream_writes_to_whoever_holds_the_slot);
+    RUN(an_sd_reply_ends_at_once_when_its_connection_closes_during_a_retry);
+    RUN(an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor);
+    RUN(an_sd_reply_to_a_live_connection_is_sent_whole);
     return TEST_SUMMARY();
 }
