@@ -38,7 +38,10 @@ extern "C" {
  */
 typedef struct s_tcpClientContext
 {
-    SOCKET clientSocket;
+    /** #1073: volatile, like connGeneration -- the pair is published by
+     *  wifi_tcp_server_PublishAccepted and read by wifi_tcp_server_ConnIsCurrent
+     *  in a fixed order across tasks, and the compiler must keep that order. */
+    volatile SOCKET clientSocket;
     /** Client read buffer */
     uint8_t readBuffer[WIFI_RBUFFER_SIZE+1];
 
@@ -405,6 +408,14 @@ uint32_t wifi_tcp_server_GetIssuerGeneration(void);
  *  different client has taken the slot.  Backpressure (buffer full while the
  *  same client stays connected) does NOT flip this false. */
 bool wifi_tcp_server_ConnIsCurrent(uint32_t generation);
+
+/**
+ * #1073: make `sock` the current client: stamp the idle clock, bump the
+ * connection generation, THEN publish the socket. Called from the
+ * SOCKET_MSG_ACCEPT handler, only while no client holds the slot. The order is
+ * the writer half of the protocol wifi_tcp_server_ConnIsCurrent reads.
+ */
+void wifi_tcp_server_PublishAccepted(SOCKET sock);
 
 /**
  * #1223: first half of a WiFi TX ring swap.  Takes the write-ring mutex and

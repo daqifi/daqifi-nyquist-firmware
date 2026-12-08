@@ -238,9 +238,44 @@ bool wifi_tcp_server_ConnIsCurrent(uint32_t generation) {
     // a client is currently connected (clientSocket >= 0) AND its generation
     // is unchanged.  A disconnect (clientSocket -> -1) or a different client
     // taking the slot (generation bumped in SOCKET_MSG_ACCEPT) both fail this.
-    return (gpServerData != NULL) &&
-           (gpServerData->client.clientSocket >= 0) &&
-           (gpServerData->client.connGeneration == generation);
+    //
+    // #1073: a two-sided publication protocol, and the ORDER is the guarantee.
+    //   writer (wifi_tcp_server_PublishAccepted): generation++, THEN socket.
+    //   reader (here):                            socket,     THEN generation.
+    // Every close stores -1 and the only non-negative store is that publish,
+    // made only while the slot is empty (the accept handler refuses a second
+    // client without touching either field), so between a close and the next
+    // accept the socket reads -1.  A reader that sees a live socket therefore
+    // either reads it before that close -- and then a generation read later
+    // than an accept is already the successor's -- or reads the successor's
+    // socket, published after its generation.  Either way an old generation
+    // never matches on the successor's socket.  Reading the generation first
+    // breaks this: old generation, preempted by close + accept, then the
+    // successor's live socket.  Both fields are volatile so the compiler keeps
+    // both orders, and each is a single aligned load or store, atomic on this
+    // MCU (docs/MCU_REFERENCE.md, "Atomicity & Concurrency Rules"); the
+    // generation's ++ is a read-modify-write, safe only because the accept
+    // handler is its single writer.
+    if (gpServerData == NULL) {
+        return false;
+    }
+    if (gpServerData->client.clientSocket < 0) {
+        return false;
+    }
+    return gpServerData->client.connGeneration == generation;
+}
+
+void wifi_tcp_server_PublishAccepted(SOCKET sock) {
+    // #676: stamp the idle clock BEFORE publishing the socket.  The watchdog
+    // gates on HasActiveClient (clientSocket >= 0); a live socket must always
+    // carry a fresh tick, never the previous connection's stale one.
+    gpServerData->client.lastActivityTick = xTaskGetTickCount();
+    // #599/#1073: the generation BEFORE the socket -- the writer half of the
+    // protocol in wifi_tcp_server_ConnIsCurrent.  Publishing the socket first
+    // left a window in which a writer still holding the previous connection's
+    // generation saw it current on this socket and queued into its ring.
+    gpServerData->client.connGeneration++;
+    gpServerData->client.clientSocket = sock;
 }
 
 // #1073: the connection whose commands are executing (set by
@@ -804,11 +839,29 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
     gpServerData->client.readBuffer[0] = '\0';
 
     if (generation != gConsoleGeneration) {
-        if (gpServerData->client.console.cmdlen > 0) {
+        // A closed client can leave input half-parsed in the shared console: a
+        // partial line, or an unfinished escape sequence (ESC, or ESC '['),
+        // which leaves cmdlen at 0 but makes microrl swallow the next client's
+        // first character.  microrl_init clears the line, history and cursors
+        // but not the escape parser, so that is cleared here (#1073 r3).
+        // lastChar is per-line too; reset with the rest so the next client's
+        // first CR/LF is never taken as the second half of the old client's.
+        bool partial = (gpServerData->client.console.cmdlen > 0);
+#ifdef _USE_ESC_SEQ
+        if (gpServerData->client.console.escape != 0) {
+            partial = true;
+        }
+#endif
+        if (partial) {
             // SYSTem:ECHO's setting outlives a connection (it always has: the
             // console is shared), so it survives the reset too.
             int echoOn = gpServerData->client.console.echoOn;
             ConsoleInit();
+#ifdef _USE_ESC_SEQ
+            gpServerData->client.console.escape = 0;
+            gpServerData->client.console.escape_seq = 0;
+#endif
+            gpServerData->client.console.lastChar = 0;
             microrl_set_echo(&gpServerData->client.console, echoOn);
         }
         gConsoleGeneration = generation;

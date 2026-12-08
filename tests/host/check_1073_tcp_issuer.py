@@ -3,7 +3,7 @@
 stand-ins, then each MUTANT of that text, and require the NAMED case to go red.
 
 Extracts, verbatim and by balanced braces (`hash_function.extract`, the rule the
-#1160/#1265 tests use), from wifi_tcp_server.c: ContextIsTcp, ConnIsCurrent,
+#1160/#1265 tests use), from wifi_tcp_server.c: ContextIsTcp, ConnIsCurrent, PublishAccepted,
 GetIssuerGeneration, DrainPendingBufferReset, WriteBufferChecked, WriteBuffer,
 WriteBufferFor, ExecWrite, SCPI_TCP_Write, microrl_echo and ProcessReceivedBuff;
 from SCPIInterface.c: SCPI_IssuerGone and SCPI_DispatchEnter; from
@@ -37,6 +37,7 @@ SOURCES = (
     (os.path.join(FW, "wifi_services", "wifi_tcp_server.c"),
      ("bool wifi_tcp_server_ContextIsTcp(",
       "bool wifi_tcp_server_ConnIsCurrent(",
+      "void wifi_tcp_server_PublishAccepted(",
       "uint32_t wifi_tcp_server_GetIssuerGeneration(",
       "static inline void DrainPendingBufferReset(",
       "static size_t WriteBufferChecked(",
@@ -93,7 +94,7 @@ MUTANTS = (
      "",
      "a_partial_line_from_a_closed_client_is_discarded_for_the_next"),
     ("c_reset_at_every_new_connection",
-     "        if (gpServerData->client.console.cmdlen > 0) {",
+     "        if (partial) {",
      "        if (1) {",
      "a_clean_line_boundary_leaves_the_console_alone"),
     ("refusal_removed",
@@ -166,6 +167,33 @@ MUTANTS = (
      "    return wifi_tcp_server_WriteBufferFor(generation, data, len);",
      "    return wifi_tcp_server_WriteBuffer(data, len);",
      "an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor"),
+    ("pub_socket_before_generation",
+     "    gpServerData->client.connGeneration++;\n"
+     "    gpServerData->client.clientSocket = sock;\n",
+     "    gpServerData->client.clientSocket = sock;\n"
+     "    gpServerData->client.connGeneration++;\n",
+     "a_reader_between_accepts_two_stores_never_sees_the_old_connection_current"),
+    ("reader_generation_first",
+     "    if (gpServerData->client.clientSocket < 0) {\n"
+     "        return false;\n"
+     "    }\n"
+     "    return gpServerData->client.connGeneration == generation;\n",
+     "    if (gpServerData->client.connGeneration != generation) {\n"
+     "        return false;\n"
+     "    }\n"
+     "    return gpServerData->client.clientSocket >= 0;\n",
+     "a_reader_preempted_between_its_two_loads_never_sees_the_old_connection_current"),
+    ("c_escape_state_kept",
+     "            gpServerData->client.console.escape = 0;\n"
+     "            gpServerData->client.console.escape_seq = 0;\n",
+     "",
+     "an_unfinished_escape_from_a_closed_client_does_not_eat_the_next_clients_input"),
+    ("c_escape_not_partial_input",
+     "        if (gpServerData->client.console.escape != 0) {\n"
+     "            partial = true;\n"
+     "        }\n",
+     "",
+     "an_escape_alone_from_a_closed_client_is_cleared_too"),
     ("refusal_ignores_the_issuer",
      "!wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());",
      "false;",

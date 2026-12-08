@@ -27,6 +27,13 @@
  *       checked under the write mutex: a close that lands between a caller's
  *       own check and the lock cannot let its bytes into the successor's ring,
  *       and a close after the check leaves them to the deferred reset.
+ *   (publication) the accept handler bumps the generation BEFORE publishing
+ *       the socket, and ConnIsCurrent loads the socket BEFORE the generation,
+ *       so a reader preempted anywhere in either sequence never sees an old
+ *       generation current on its successor's socket. srv() below lets a
+ *       case preempt at an exact field access.
+ *   (c, escape) an unfinished escape sequence is partial input too: it is
+ *       cleared with the line, so it cannot eat the next client's first byte.
  *   (SD reply) sd_card_manager_DataReadyCB re-checks the issuing connection
  *       before every write of a chunk, so a close during its retry wait ends
  *       the reply at once and never sends the rest to the successor (the
@@ -58,10 +65,15 @@ typedef struct scpi_t {
     struct { const scpi_command_t *cmd; } param_list;
 } scpi_t;
 
+#define _USE_ESC_SEQ
 typedef struct {
+    char escape_seq;
+    char escape;
+    char lastChar;
     int cmdlen;
     int echoOn;
 } microrl_t;
+typedef int8_t SOCKET;
 
 /* FreeRTOS + CircularBuffer stand-ins. The ring is MODELLED (gRing below):
  * what is in it when the successor is served is what the successor receives. */
@@ -76,8 +88,9 @@ typedef struct { int unused; } CircularBuf_t;
 #define WIFI_TCP_MAX_IN_FLIGHT 2
 #define SOCK_ERR_NO_ERROR 0
 typedef struct {
-    int8_t clientSocket;
-    uint32_t connGeneration;
+    volatile SOCKET clientSocket;
+    volatile uint32_t connGeneration;
+    uint32_t lastActivityTick;
     size_t readBufferLength;
     uint8_t readBuffer[WIFI_RBUFFER_SIZE + 1];
     microrl_t console;
@@ -94,7 +107,28 @@ typedef struct {
 } wifi_tcp_server_data_t;
 
 static wifi_tcp_server_data_t gServer;
-static wifi_tcp_server_data_t *gpServerData = &gServer;
+
+/* Every `gpServerData->field` access in the extracted text goes through srv(),
+ * so a test can PREEMPT at an exact access: arm_preempt(n, hook) runs `hook`
+ * just before the n-th access from now -- e.g. between two loads, or between
+ * two stores, of the connection's (socket, generation) pair. */
+static int gAccessCountdown;
+static void (*gOnAccess)(void);
+static wifi_tcp_server_data_t *srv(void) {
+    if (gAccessCountdown > 0 && --gAccessCountdown == 0) {
+        void (*h)(void) = gOnAccess;
+        gOnAccess = NULL;
+        if (h) {
+            h();
+        }
+    }
+    return &gServer;
+}
+static void arm_preempt(int nth, void (*hook)(void)) {
+    gOnAccess = hook;
+    gAccessCountdown = nth;
+}
+#define gpServerData (srv())
 
 #define LOG_E(...) ((void) 0)
 #define LOG_E_SESSION(...) ((void) 0)
@@ -127,18 +161,24 @@ static void (*gOnDelay)(void);       /* during the SD reply's retry wait */
 
 static void ring_reset(void) { gRingLen = 0; }
 
-static void close_and_accept_successor(void) {
+void wifi_tcp_server_PublishAccepted(SOCKET sock);   /* extracted, below */
+
+static void close_client(void) {
     /* CloseClientSocket: the ring is reset now if wMutex is free, else
      * deferred to the next holder (pendingBufferReset). */
-    gpServerData->client.clientSocket = -1;
+    gServer.client.clientSocket = -1;
     if (!gMutexHeld) {
         ring_reset();
-        gpServerData->client.pendingBufferReset = false;
+        gServer.client.pendingBufferReset = false;
     } else {
-        gpServerData->client.pendingBufferReset = true;
+        gServer.client.pendingBufferReset = true;
     }
-    gpServerData->client.connGeneration++;       /* SOCKET_MSG_ACCEPT */
-    gpServerData->client.clientSocket = 1;
+}
+
+static void close_and_accept_successor(void) {
+    close_client();
+    /* SOCKET_MSG_ACCEPT: the REAL publication, in production's order. */
+    wifi_tcp_server_PublishAccepted(1);
 }
 
 static void fire(void (**hook)(void)) {
@@ -182,22 +222,44 @@ STUB int16_t recv(int8_t sock, void *buf, uint16_t len, uint32_t timeout) {
     return SOCK_ERR_NO_ERROR;
 }
 STUB void microrl_set_echo(microrl_t *c, int echoOn) { c->echoOn = echoOn; }
+/* As the real microrl_init: the line and echo are reset, the escape parser is
+ * NOT (microrl.c microrl_init touches neither escape nor escape_seq). */
 STUB void ConsoleInit(void) {
     gConsoleInits++;
-    gpServerData->client.console.cmdlen = 0;
-    gpServerData->client.console.echoOn = 0;
+    gServer.client.console.cmdlen = 0;
+    gServer.client.console.echoOn = 0;
 }
+static char gLine[64];               /* the line the console is building */
+static char gLastLine[64];           /* the last line completed by CR */
 STUB void microrl_insert_char(microrl_t *c, int ch) {
     if (gInsertedLen + 1 < sizeof gInserted) {
         gInserted[gInsertedLen++] = (char) ch;
         gInserted[gInsertedLen] = '\0';
     }
+    if (c->escape) {                 /* microrl escape_process: ESC '[' x */
+        if (ch == '[') {
+            c->escape_seq = 1;
+        } else {
+            c->escape = 0;           /* the char is consumed by the sequence */
+        }
+        return;
+    }
+    if (ch == 27) {
+        c->escape = 1;
+        return;
+    }
     if (ch == '\r') {
+        memcpy(gLastLine, gLine, sizeof gLine);
         c->cmdlen = 0;
+        gLine[0] = '\0';
         if (gOnLine) {
             gOnLine();
         }
     } else {
+        if (c->cmdlen + 1 < (int) sizeof gLine) {
+            gLine[c->cmdlen] = (char) ch;
+            gLine[c->cmdlen + 1] = '\0';
+        }
         c->cmdlen++;
     }
 }
@@ -228,6 +290,7 @@ STUB size_t UsbCdc_WriteToBufferUnless(const char *d, size_t n, bool (*f)(void))
     (void) d; (void) f; return n;
 }
 STUB void vTaskDelay(uint32_t ticks) { (void) ticks; gDelays++; fire(&gOnDelay); }
+STUB uint32_t xTaskGetTickCount(void) { return 1234u; }
 
 /* the statics the extracted functions share (wifi_tcp_server.c) */
 static uint32_t gExecGeneration = 0;
@@ -255,6 +318,9 @@ static void reset(void) {
     gMutexHeld = false;
     gDelays = gAborts = 0;
     gOnTake = gOnAdd = gOnDelay = NULL;
+    gOnAccess = NULL;
+    gAccessCountdown = 0;
+    gLine[0] = gLastLine[0] = '\0';
     gSdSet.replyTarget = SD_CARD_REPLY_WIFI_TCP;
     gSdSet.replyGeneration = 7;
     gUncountedCalls = gGatedCalls = gErrorPushes = 0;
@@ -441,6 +507,50 @@ TEST(an_sd_reply_to_a_live_connection_is_sent_whole) {
     ASSERT_EQ(served_to_successor(), sizeof gFile);
 }
 
+/* (publication) a reader running between accept's two stores */
+static int gSeenCurrent = -1;
+static void reader_for_the_old_connection(void) {
+    gSeenCurrent = wifi_tcp_server_ConnIsCurrent(7) ? 1 : 0;
+}
+
+TEST(a_reader_between_accepts_two_stores_never_sees_the_old_connection_current) {
+    reset();
+    close_client();                          /* A gone: socket -1 */
+    /* PublishAccepted's accesses: tick (1), generation (2), socket (3) --
+     * preempt just before the third, i.e. between the two publication stores. */
+    arm_preempt(3, reader_for_the_old_connection);
+    wifi_tcp_server_PublishAccepted(1);
+    ASSERT_EQ(gSeenCurrent, 0);
+    ASSERT_EQ(gServer.client.connGeneration, 8u);
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
+TEST(a_reader_preempted_between_its_two_loads_never_sees_the_old_connection_current) {
+    reset();                                 /* A live: socket 1, generation 7 */
+    /* ConnIsCurrent's accesses: NULL check (1), first field load (2), second
+     * field load (3) -- A is closed and B accepted between the two loads. */
+    arm_preempt(3, close_and_accept_successor);
+    ASSERT_EQ(wifi_tcp_server_ConnIsCurrent(7), false);
+    ASSERT_EQ(gServer.client.connGeneration, 8u);  /* the preemption happened */
+}
+
+/* (c, escape) the escape parser is part of the partial input */
+TEST(an_unfinished_escape_from_a_closed_client_does_not_eat_the_next_clients_input) {
+    reset();
+    receive("*ES\x1b[");                    /* A: partial line + ESC '[' */
+    close_and_accept_successor();
+    receive("*IDN?\r");
+    ASSERT_TRUE(strcmp(gLastLine, "*IDN?") == 0);
+}
+
+TEST(an_escape_alone_from_a_closed_client_is_cleared_too) {
+    reset();
+    receive("\x1b");                         /* A: ESC only, cmdlen stays 0 */
+    close_and_accept_successor();
+    receive("*IDN?\r");
+    ASSERT_TRUE(strcmp(gLastLine, "*IDN?") == 0);
+}
+
 int main(void) {
     RUN(the_rest_of_a_chunk_is_not_fed_once_its_client_is_closed);
     RUN(a_whole_chunk_is_fed_while_its_client_stays);
@@ -459,5 +569,9 @@ int main(void) {
     RUN(an_sd_reply_ends_at_once_when_its_connection_closes_during_a_retry);
     RUN(an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor);
     RUN(an_sd_reply_to_a_live_connection_is_sent_whole);
+    RUN(a_reader_between_accepts_two_stores_never_sees_the_old_connection_current);
+    RUN(a_reader_preempted_between_its_two_loads_never_sees_the_old_connection_current);
+    RUN(an_unfinished_escape_from_a_closed_client_does_not_eat_the_next_clients_input);
+    RUN(an_escape_alone_from_a_closed_client_is_cleared_too);
     return TEST_SUMMARY();
 }
