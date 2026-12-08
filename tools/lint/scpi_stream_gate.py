@@ -138,9 +138,14 @@ EXEMPT = {
         "services/sd_card_services/sd_card_manager.c",
     "sd_card_manager_ResetWriteMetrics":
         "services/sd_card_services/sd_card_manager.c",
+    # #1167: copies the SD task's last free-space reading under a critical
+    # section and ages it with the tick count. No SD/SPI access.
+    "sd_card_manager_GetSessionFree":
+        "services/sd_card_services/sd_card_manager.c",
 }
+# xTaskGetTickCount (#1167): a read of the RTOS tick, no I/O and no blocking.
 EXEMPT_BODY_CALLS = frozenset(("taskENTER_CRITICAL", "taskEXIT_CRITICAL",
-                               "memset", "sizeof"))
+                               "memset", "sizeof", "xTaskGetTickCount"))
 
 SCPI_C = "firmware/src/services/SCPI/SCPIInterface.c"
 PARSER_C = "firmware/src/libraries/scpi/libscpi/src/parser.c"
