@@ -11631,7 +11631,6 @@ size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn
 
 void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
                          scpi_bool_t delimiterFlushed) {
-    size_t termLen = strlen(SCPI_LINE_ENDING);
     if (len == 0) {
         /* #1115 round 3 (finding 1/3, "A flushed empty-result separator is
          * not tracked as open output"): len == 0 no longer means "nothing
@@ -11653,7 +11652,13 @@ void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
         }
         return;
     }
-    if (len >= termLen && memcmp(data + len - termLen, SCPI_LINE_ENDING, termLen) == 0) {
+    /* #1115 round 9 (r3 item 6): a write ending in a bare LF closes the line
+     * too. SCPI_SysLogClear() acknowledges with "Log cleared\n", and matching
+     * only SCPI_LINE_ENDING (CRLF) took that as an OPEN line, so a following
+     * error's SCPI_ErrorEmit() (error.c) prepended a spurious blank line. The
+     * last byte decides: SCPI_LINE_ENDING itself ends in LF, and a write that
+     * ends in a bare CR has not finished its line. */
+    if (data[len - 1] == '\n') {
         context->line_open = FALSE;
     } else {
         context->line_open = TRUE;

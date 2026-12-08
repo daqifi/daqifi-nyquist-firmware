@@ -79,6 +79,25 @@ static size_t writeData(scpi_t * context, const char * data, size_t len) {
 }
 
 /**
+ * #1115 round 9: give a pending_delimiter still armed by a PREVIOUS unit --
+ * one that succeeded without writing anything, e.g. SYSTem:LOG? on an empty
+ * log -- its one flush before anything can consume or overwrite it. A no-op
+ * when nothing is armed (writeData()'s len == 0 branch writes only then).
+ * Called at the top of processCommand() and on BOTH of SCPI_Parse()'s
+ * parser-level reject paths: those push an error without ever entering
+ * processCommand(), and SCPI_ErrorEmit() (error.c) discards the flag for
+ * itself, so without this the empty unit's field was silently dropped
+ * ("1\r\n**ERROR: -113..." for *OPC?;SYST:LOG?;:NOSUCH:HEADER?, where
+ * "1;\r\n**ERROR: -113..." is correct).
+ * @param context
+ */
+static void flushStaleDelimiter(scpi_t * context) {
+    if (context->pending_delimiter) {
+        writeData(context, NULL, 0);
+    }
+}
+
+/**
  * Flush data to SCPI output
  * @param context
  * @return
@@ -201,9 +220,7 @@ static scpi_bool_t processCommand(scpi_t * context) {
      * every other write already uses -- including the len == 0 shape that
      * lets a callback with truly nothing to send still get its one chance
      * to flush and consume the flag. */
-    if (context->pending_delimiter) {
-        writeData(context, NULL, 0);
-    }
+    flushStaleDelimiter(context);
 
     /* #1003/#1010: ARM the compound separator rather than writing it here.
      * Writing it unconditionally, ahead of a callback that might fail,
@@ -351,6 +368,8 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
         r = scpiParser_detectProgramMessageUnit(state, data, len);
 
         if (state->programHeader.type == SCPI_TOKEN_INVALID) {
+            /* #1115 round 9: parser-level reject, see flushStaleDelimiter() */
+            flushStaleDelimiter(context);
             SCPI_ErrorPush(context, SCPI_ERROR_INVALID_CHARACTER);
             result = FALSE;
         } else if (state->programHeader.len > 0) {
@@ -373,6 +392,8 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
                 /* calculate length of errorenous header and trim \r\n */
                 size_t r2 = r;
                 while (r2 > 0 && (data[r2 - 1] == '\r' || data[r2 - 1] == '\n')) r2--;
+                /* #1115 round 9: parser-level reject, see flushStaleDelimiter() */
+                flushStaleDelimiter(context);
                 SCPI_ErrorPushEx(context, SCPI_ERROR_UNDEFINED_HEADER, data, r2);
                 result = FALSE;
             }
