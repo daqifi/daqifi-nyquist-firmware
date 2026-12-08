@@ -87,7 +87,11 @@ WIRING = (
      "SCPI_StorageSDGetLineEnd(&gRunTimeUsbSttings.scpiContext);",
      "microrl_set_line_done_callback(\n            &gRunTimeUsbSttings.console,\n            microrl_lineDone);",
      "microrl_t* context"),
-    ("tcp", "wifi_tcp_server_Initialize", "microrl_lineDone",
+    # #1073: the TCP console is (re)initialised by ConsoleInit, which
+    # wifi_tcp_server_Initialize calls (checked in wiring_problems): microrl_init
+    # clears the callbacks, so the reset of a closed client's partial line must
+    # register them again.
+    ("tcp", "ConsoleInit", "microrl_lineDone",
      "SCPI_StorageSDGetLineEnd(&client->scpiContext);",
      "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
      "microrl_t* context"),
@@ -129,6 +133,10 @@ def wiring_problems(texts):
         if init.count(_norm(reg)) != 1:
             problems.append("%s: %s does not register %s exactly once" %
                             (key, init_fn, rel_fn))
+    tcp_init = hf.extract(_norm(texts["tcp"]), "x wifi_tcp_server_Initialize(")
+    if tcp_init is None or tcp_init.count("ConsoleInit();") != 1:
+        problems.append("tcp: wifi_tcp_server_Initialize does not call "
+                        "ConsoleInit() exactly once")
     return problems
 
 
@@ -158,6 +166,8 @@ def check_wiring():
         ("tcp_registration_removed", "tcp",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
          "(void) 0;"),
+        ("tcp_initialize_skips_console_init", "tcp",
+         "\n        ConsoleInit();\n", "\n        (void) 0;\n"),
         ("tcp_registered_twice", "tcp",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);\n"

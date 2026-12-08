@@ -126,7 +126,7 @@ STUB void sd_card_manager_SetFormatPending(void) {}
 STUB void sd_card_manager_ClearFormatStatus(void) { gClearFormat++; }
 STUB bool sd_card_manager_ReadBufferReady(void) { return true; }
 STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return false; }
-STUB uint32_t wifi_tcp_server_GetConnGeneration(void) { return 0u; }
+STUB uint32_t wifi_tcp_server_GetIssuerGeneration(void) { return 0u; }
 STUB bool DRV_SDSPI_CrcModePending(int i) { (void)i; return false; }
 STUB const char *SD_SuspendReasonText(void) { return "stand-in reason"; }
 

@@ -2015,7 +2015,7 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     pSDCardRuntimeConfig->replyTarget = getOverTcp
             ? SD_CARD_REPLY_WIFI_TCP : SD_CARD_REPLY_USB;
     pSDCardRuntimeConfig->replyGeneration =
-            getOverTcp ? wifi_tcp_server_GetConnGeneration() : 0u;
+            getOverTcp ? wifi_tcp_server_GetIssuerGeneration() : 0u;
     if (haveTag) {
         /* fw#1265 round 4: DO NOT arm yet. The claim is held, the operands are
          * filled, and `mode` is still MODE_NONE -- so the SD task has nothing to
@@ -2237,7 +2237,7 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     pSDCardRuntimeConfig->replyTarget = listOverTcp
             ? SD_CARD_REPLY_WIFI_TCP : SD_CARD_REPLY_USB;
     pSDCardRuntimeConfig->replyGeneration =
-            listOverTcp ? wifi_tcp_server_GetConnGeneration() : 0u;   /* #599 */
+            listOverTcp ? wifi_tcp_server_GetIssuerGeneration() : 0u;   /* #599, #1073 */
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "LISt", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim.

@@ -132,7 +132,7 @@ STUB void sd_card_manager_ReleaseClaim(void) { gReleases++; }
 STUB bool sd_card_manager_IsBusy(void) { return false; }
 STUB bool sd_card_manager_ReadBufferReady(void) { return true; }
 STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return gOverTcp; }
-STUB uint32_t wifi_tcp_server_GetConnGeneration(void) { return 7u; }
+STUB uint32_t wifi_tcp_server_GetIssuerGeneration(void) { return 7u; }
 STUB bool wifi_tcp_server_ConnIsCurrent(uint32_t g) { (void)g; return gTcpCurrent; }
 STUB bool UsbCdc_IsConfigured(void) { return gUsbConfigured; }
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }

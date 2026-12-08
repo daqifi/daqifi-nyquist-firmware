@@ -233,10 +233,6 @@ bool wifi_tcp_server_ContextIsTcp(const scpi_t* context) {
            (context->user_context == (void*)&gpServerData->client);
 }
 
-uint32_t wifi_tcp_server_GetConnGeneration(void) {
-    return (gpServerData != NULL) ? gpServerData->client.connGeneration : 0u;
-}
-
 bool wifi_tcp_server_ConnIsCurrent(uint32_t generation) {
     // #599: the originating connection still owns the single TCP slot only if
     // a client is currently connected (clientSocket >= 0) AND its generation
@@ -254,6 +250,10 @@ bool wifi_tcp_server_ConnIsCurrent(uint32_t generation) {
 // while the command is still retrying a write must not receive the rest of the
 // old client's reply.
 static uint32_t gExecGeneration = 0;
+
+uint32_t wifi_tcp_server_GetIssuerGeneration(void) {
+    return gExecGeneration;
+}
 
 static size_t ExecWrite(const char* data, size_t len) {
     if (!wifi_tcp_server_ConnIsCurrent(gExecGeneration)) {

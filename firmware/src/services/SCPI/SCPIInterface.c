@@ -11654,8 +11654,28 @@ static bool SCPI_DispatchUncounted(const scpi_t * context) {
                                     lex->buffer, len);
 }
 
+/* #1073: true when `context` is the TCP console's and the client that issued
+ * the command about to run is no longer connected. recv() is re-armed before a
+ * chunk executes, so that client can be closed -- and a successor accepted --
+ * while an earlier command on the same line is still running. */
+static bool SCPI_IssuerGone(const scpi_t * context) {
+    return wifi_tcp_server_ContextIsTcp(context) &&
+           !wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());
+}
+
 scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
     const scpi_command_t * const cmd = context->param_list.cmd;
+
+    /* #1073: the rest of a closed client's line has no effect and reaches no
+     * one -- every row, so a stream START or STOP on that line is refused too.
+     * Ahead of the stream gate, so it is never counted there. No error is
+     * pushed: the TCP context's queue now serves the successor, which did not
+     * send this command. cmd_error keeps processCommand's unread-parameter
+     * check from pushing -108 instead. */
+    if (SCPI_IssuerGone(context)) {
+        context->cmd_error = TRUE;
+        return FALSE;
+    }
 
     if (SCPI_DispatchUncounted(context)) {
         return TRUE;
@@ -11749,7 +11769,9 @@ void SCPI_DrainDeferredSdError(scpi_t *context) {
     const bool isTcp = wifi_tcp_server_ContextIsTcp(context);
     const sd_card_manager_reply_target_t target =
             isTcp ? SD_CARD_REPLY_WIFI_TCP : SD_CARD_REPLY_USB;
-    /* #599's connection generation, asked of the transport at DRAIN time. The
+    /* #599's connection generation, asked of the transport at DRAIN time --
+     * the generation of the connection that issued the command about to run
+     * (#1073), the same identity the GET captured. The
      * failure was latched against the connection that ARMED the GET; if that
      * client is gone and this context now serves its successor on the single
      * TCP slot, the two will not match and TakeAsyncError discards instead of
@@ -11757,7 +11779,7 @@ void SCPI_DrainDeferredSdError(scpi_t *context) {
      * latches 0 and takes 0 and the comparison is a no-op there -- one code
      * path, no special case. Mirrors the check sd_card_manager_DataReadyCB
      * already makes on the streamed reply (app_freertos.c). */
-    const uint32_t generation = isTcp ? wifi_tcp_server_GetConnGeneration() : 0u;
+    const uint32_t generation = isTcp ? wifi_tcp_server_GetIssuerGeneration() : 0u;
     const int32_t err = sd_card_manager_TakeAsyncError(target, generation);
     if (err != 0) {
         /* ⛔ QUEUE-ONLY. A bare SCPI_ErrorPush here CORRUPTED THE NEXT

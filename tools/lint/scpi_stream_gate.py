@@ -552,10 +552,18 @@ def check_value_gate(scpi_src, gate_h):
                             "read position has moved by the time Exit runs)")
     for fn, shape, why in (
             ("SCPI_DispatchEnter",
-             r"\{[^{}]*?\bif\s*\(\s*SCPI_DispatchUncounted\s*\(\s*context"
+             # #1073: the one thing allowed ahead of the uncounted pass is the
+             # refusal of a command whose TCP issuer is gone, in exactly this
+             # shape. It refuses every row alike, so it cannot make the stream
+             # gate refuse an uncounted row while its issuer is connected.
+             r"\{[^{}]*?(?:\bif\s*\(\s*SCPI_IssuerGone\s*\(\s*context\s*\)"
+             r"\s*\)\s*\{\s*context\s*->\s*cmd_error\s*=\s*TRUE\s*;\s*"
+             r"return\s+FALSE\s*;\s*\}[^{}]*?)?"
+             r"\bif\s*\(\s*SCPI_DispatchUncounted\s*\(\s*context"
              r"\s*\)\s*\)\s*\{\s*return\s+TRUE\s*;\s*\}",
              "must begin by passing `if (SCPI_DispatchUncounted(context)) "
-             "{ return TRUE; }`"),
+             "{ return TRUE; }` (only the #1073 `if (SCPI_IssuerGone(context))` "
+             "refusal may precede it)"),
             ("SCPI_DispatchExit",
              r"\bif\s*\(\s*!\s*SCPI_DispatchUncounted\s*\(\s*context\s*\)\s*\)"
              r"\s*\{\s*Streaming_ExitGatedCommand\s*\(\s*\)\s*;\s*\}",
@@ -802,6 +810,21 @@ def self_test(repo):
     _ck("standby: Exit reading the moved read position is refused",
         _any(check_value_gate(sub(scpi, "lex->buffer, len);", "lex->pos, len);"),
                               gh), "lex->buffer"), True)
+    issuer = ("    if (SCPI_IssuerGone(context)) {\n"
+              "        context->cmd_error = TRUE;\n"
+              "        return FALSE;\n"
+              "    }\n")
+    _ck("enter: a different refusal ahead of the uncounted pass is refused",
+        _any(check_value_gate(sub(scpi, issuer,
+                                  "    if (cmd->tag == 0) {\n"
+                                  "        context->cmd_error = TRUE;\n"
+                                  "        return FALSE;\n"
+                                  "    }\n"), gh), "must begin by passing"),
+        True)
+    # This lint pins the stream gate's shape, not the #1073 refusal's
+    # presence; that is the bench row's and its mutant's job.
+    _ck("enter: the gate without the #1073 refusal is still well-formed",
+        check_value_gate(sub(scpi, issuer, ""), gh), [])
     _ck("standby: Exit on a different predicate than Enter is refused",
         _any(check_value_gate(sub(scpi,
                                   "    if (!SCPI_DispatchUncounted(context)) {\n"

@@ -381,9 +381,13 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len);
 /** #598: true when the given SCPI context is the WiFi TCP console's. */
 bool wifi_tcp_server_ContextIsTcp(const scpi_t* context);
 
-/** #599: current accepted-connection generation (0 if no client has ever
- *  been accepted).  Captured at SD GET/LIST time to bind an async reply. */
-uint32_t wifi_tcp_server_GetConnGeneration(void);
+/** #599/#1073: generation of the connection that ISSUED the TCP command now
+ *  executing (0 before any TCP chunk has run).  Captured at SD GET/LIST time
+ *  to bind an async reply.  Not the current connection: since #1073 the
+ *  issuer can be closed mid-line and a new client accepted while the rest of
+ *  its line runs, and a capture of the new generation would hand the issuer's
+ *  reply to the new client.  Only meaningful from a TCP SCPI callback. */
+uint32_t wifi_tcp_server_GetIssuerGeneration(void);
 
 /** #599: true only if a client is currently connected AND its generation
  *  equals `generation` — i.e. the originating connection still owns the
