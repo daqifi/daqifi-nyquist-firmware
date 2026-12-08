@@ -316,6 +316,14 @@ absent.
   gets its `sd_metadata` from the streaming task instead, written ahead of the
   session's first SD data (#1177); before that fix, file 1 had none
 - Split files: the same header, written at file open, then data rows
+- A **protobuf** header's `analog_in_port_enabled` (field 22) names the
+  channels behind each message's `analog_in_data`: bit n = board channel n
+  is in this session's data, public channels only, frozen at stream start
+  (#1377). It comes from the channel mapping, NOT the runtime config that
+  SYSInfo's field 22 encodes, which also sets enabled private monitoring
+  channels (on the wire on NQ3, at 8-15) that `analog_in_data` never
+  carries. Before #1377 the header had no field 22, so a log could not say
+  which channels its values were
 
 **Safety Features:**
 - Default: 3.9GB limit (100MB below FAT32 maximum)
