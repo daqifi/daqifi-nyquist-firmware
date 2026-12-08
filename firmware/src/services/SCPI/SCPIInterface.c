@@ -11652,6 +11652,10 @@ void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
         }
         return;
     }
+    /* #1115 round 10: this unit has written payload (types.h, unit_output).
+     * A flushed separator alone is not recorded above: it opens the line by
+     * itself, which is all unit_output is used to decide. */
+    context->unit_output = TRUE;
     /* #1115 round 9 (r3 item 6): a write ending in a bare LF closes the line
      * too. SCPI_SysLogClear() acknowledges with "Log cleared\n", and matching
      * only SCPI_LINE_ENDING (CRLF) took that as an OPEN line, so a following

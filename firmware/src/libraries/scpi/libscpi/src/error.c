@@ -78,10 +78,24 @@ static void SCPI_ErrorEmitEmpty(scpi_t * context) {
 static void SCPI_ErrorEmit(scpi_t * context, int16_t err) {
     SCPI_RegSetBits(context, SCPI_REG_STB, STB_QMA);
 
+    /* #1115 round 10: everything below changes FRAMING, so it applies only
+     * when the error is actually EMITTED -- when there is an ->error callback
+     * to write it. A QUEUE-ONLY push reaches here with that callback NULL
+     * (SCPI_WifiFindRateClaimed() in SCPIInterface.c pushes through a copy of
+     * the interface with .error = NULL, then writes its own reply): nothing
+     * of the error reaches the wire, so the unit's armed separator must
+     * survive for that reply, and the line is exactly as open as it was.
+     * Until round 10 both statements ran unconditionally, and
+     * *OPC?;SYST:STR:WIFI:FIND? answered "10,0,START_REFUSED,0,0" -- the
+     * separator discarded, two fields merged. */
+    if (!(context->interface && context->interface->error)) {
+        return;
+    }
+
     /* #1003/#1010: a compound message's error line must not corrupt an
      * earlier unit's still-open result. Discard whatever separator
      * processCommand() (parser.c) armed for the unit that is raising this
-     * error -- it must never reach the wire -- before either write below
+     * error -- it must never reach the wire -- before the callback below
      * can flush it. */
     context->pending_delimiter = FALSE;
 
@@ -108,9 +122,7 @@ static void SCPI_ErrorEmit(scpi_t * context, int16_t err) {
         context->first_output = TRUE;
     }
 
-    if (context->interface && context->interface->error) {
-        context->interface->error(context, err);
-    }
+    context->interface->error(context, err);
 }
 
 /**

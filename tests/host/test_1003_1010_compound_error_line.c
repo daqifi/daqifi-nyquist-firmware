@@ -409,6 +409,36 @@ static scpi_result_t TestBypassTimeoutQuery(scpi_t * context) {
     return SCPI_RES_ERR;
 }
 
+#define TEST_QUEUEONLY_REPLY "0,0,START_REFUSED,0,0\r\n"
+
+static scpi_result_t TestQueueOnlyQuery(scpi_t * context) {
+    /* Mirrors SCPI_WifiFindRateClaimed() (SCPIInterface.c) when a stop
+     * refuses the sweep: the error is pushed QUEUE-ONLY -- through a copy of
+     * the interface whose .error is NULL, so SCPI_ErrorEmit() (error.c)
+     * reaches no transport callback and nothing is written -- and the real
+     * interface is restored before the five-field reply is written through
+     * interface->write() (scpi_printf, SCPIInterface.h), self-terminated. */
+    scpi_interface_t * const realInterface = context->interface;
+    scpi_interface_t queueOnlyInterface = *realInterface;
+    queueOnlyInterface.error = NULL;
+    context->interface = &queueOnlyInterface;
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+    context->interface = realInterface;
+    context->interface->write(context, TEST_QUEUEONLY_REPLY,
+                              strlen(TEST_QUEUEONLY_REPLY));
+    return SCPI_RES_OK;
+}
+
+#define TEST_SELFTERM_REPLY "LINE\r\n"
+
+static scpi_result_t TestSelfTermQuery(scpi_t * context) {
+    /* A successful query whose direct write closes its own line, as
+     * scpi_printf(..."\r\n") callers do (SCPIInterface.c). */
+    context->interface->write(context, TEST_SELFTERM_REPLY,
+                              strlen(TEST_SELFTERM_REPLY));
+    return SCPI_RES_OK;
+}
+
 static const scpi_command_t gTestCommands[] = {
     {.pattern = "*OK?", .callback = TestOkQuery},
     {.pattern = "TEST:FAIL?", .callback = TestFailQuery},
@@ -421,6 +451,8 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:TERMFAIL?", .callback = TestTerminatedFailQuery},
     {.pattern = "TEST:NOWRITE?", .callback = TestNoWriteQuery},
     {.pattern = "TEST:LOGCLEAR", .callback = TestLogClearSet},
+    {.pattern = "TEST:QUEUEONLY?", .callback = TestQueueOnlyQuery},
+    {.pattern = "TEST:SELFTERM?", .callback = TestSelfTermQuery},
     SCPI_CMD_LIST_END,
 };
 
@@ -948,6 +980,107 @@ TEST(lf_terminated_write_closes_the_line_before_an_error) {
                       "**ERROR: -113, \"Undefined header\"\r\n");
 }
 
+/* ---- round 10 (r9 audit, both legs): a QUEUE-ONLY error must not touch
+ * framing. SCPI_ErrorEmit() discarded the pending separator and closed the
+ * line unconditionally, though with no ->error callback nothing reaches the
+ * wire -- so the WiFi finder's stop-refused reply, written AFTER its
+ * queue-only push, lost its ';' and merged into the previous field:
+ * *OPC?;SYST:STR:WIFI:FIND? answered "10,0,START_REFUSED,0,0". ----------- */
+
+TEST(queue_only_error_keeps_the_units_separator) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "*OK?;TEST:QUEUEONLY?");
+
+    /* Pre-fix: "OK0,0,START_REFUSED,0,0\r\n" -- two fields merged. The
+     * trailing CRLF is libscpi's end-of-message terminator after a
+     * self-terminated direct write, which main writes too (first_output is
+     * FALSE behind *OK?): the queue-only push no longer changes it. */
+    ASSERT_CAPTURE_EQ("OK;" TEST_QUEUEONLY_REPLY "\r\n");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+}
+
+TEST(queue_only_error_as_only_unit_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:QUEUEONLY?");
+
+    /* Identical before and after the fix, and to main: the error is queued,
+     * nothing of it is written, and cmd_error keeps first_output TRUE. */
+    ASSERT_CAPTURE_EQ(TEST_QUEUEONLY_REPLY);
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+}
+
+/* ---- round 10 (r9 audit, blind leg): a successful query that writes
+ * NOTHING still owns a response line -- a lone TEST:EMPTY? or
+ * TEST:NOWRITE? answers "\r\n" -- but line_open only saw bytes, so an
+ * error in the next unit got no closing CRLF, and SCPI_ErrorEmit()'s
+ * first_output = TRUE then suppressed the end-of-message one: the empty
+ * line vanished. Hardware shape: SYST:COMM:UART:READ? 0;:NOSUCH:HEADER?
+ * answered ONE line where main answered two. --------------------------- */
+
+TEST(empty_query_then_undefined_header_keeps_its_empty_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:EMPTY?;:NOSUCH:HEADER?");
+
+    /* Pre-fix: "**ERROR: -113, ..." alone. */
+    ASSERT_CAPTURE_EQ("\r\n**ERROR: -113, \"Undefined header\"\r\n");
+}
+
+TEST(no_write_query_then_undefined_header_keeps_its_empty_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:NOWRITE?;:NOSUCH:HEADER?");
+
+    ASSERT_CAPTURE_EQ("\r\n**ERROR: -113, \"Undefined header\"\r\n");
+}
+
+TEST(empty_query_then_failing_query_keeps_its_empty_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The processCommand() path rather than the parser-level reject: the
+     * second unit is dispatched, fails, and processCommand() pushes -200. */
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:FAIL?");
+
+    ASSERT_CAPTURE_EQ("\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(failing_query_alone_still_gets_no_leading_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The guard for the fix above: a query that FAILS owns no response
+     * line, so its own error must not be led by a CRLF. */
+    FeedLine(&ctx, "TEST:FAIL?");
+
+    ASSERT_CAPTURE_EQ("**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(self_terminated_query_then_error_gets_no_blank_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The other side of the empty-line rule: a query that WROTE and closed
+     * its own line (unit_output TRUE, line_open FALSE) is not reopened, so
+     * the error follows with no blank line between. */
+    FeedLine(&ctx, "TEST:SELFTERM?;:NOSUCH:HEADER?");
+
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY
+                      "**ERROR: -113, \"Undefined header\"\r\n");
+}
+
+TEST(empty_line_rule_is_per_unit_not_per_session) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* unit_output must be cleared for EVERY unit: an earlier message's write
+     * must not make a later empty query look as if it had written and
+     * closed its own line. */
+    FeedLine(&ctx, "TEST:SELFTERM?");
+    memset(&gCapture, 0, sizeof(gCapture));
+    FeedLine(&ctx, "TEST:NOWRITE?;:NOSUCH:HEADER?");
+
+    ASSERT_CAPTURE_EQ("\r\n**ERROR: -113, \"Undefined header\"\r\n");
+}
+
 int main(void) {
     RUN(query_fails_after_success_terminates_cleanly);
     RUN(command_fails_after_success_gets_a_separator);
@@ -977,5 +1110,13 @@ int main(void) {
     RUN(invalid_header_after_no_write_query_keeps_its_separator);
     RUN(undefined_header_with_nothing_armed_is_unchanged);
     RUN(lf_terminated_write_closes_the_line_before_an_error);
+    RUN(queue_only_error_keeps_the_units_separator);
+    RUN(queue_only_error_as_only_unit_is_unchanged);
+    RUN(empty_query_then_undefined_header_keeps_its_empty_line);
+    RUN(no_write_query_then_undefined_header_keeps_its_empty_line);
+    RUN(empty_query_then_failing_query_keeps_its_empty_line);
+    RUN(failing_query_alone_still_gets_no_leading_line);
+    RUN(self_terminated_query_then_error_gets_no_blank_line);
+    RUN(empty_line_rule_is_per_unit_not_per_session);
     return test_summary();
 }

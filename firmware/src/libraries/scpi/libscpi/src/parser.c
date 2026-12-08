@@ -207,13 +207,15 @@ static scpi_bool_t processCommand(scpi_t * context) {
      * value, dropping the empty unit's response field entirely
      * ("1;1" instead of "1;;1" for *OPC?;SYST:LOG?;*OPC?).
      *
-     * A unit whose callback FAILED instead can never leave a stale TRUE
-     * here: SCPI_ErrorPush() (error.c's SCPI_ErrorPushEx) calls
+     * A unit whose callback FAILED with an EMITTED error can never leave a
+     * stale TRUE here: SCPI_ErrorPush() (error.c's SCPI_ErrorPushEx) calls
      * SCPI_ErrorEmit() synchronously, before that unit's processCommand()
-     * call returns, and SCPI_ErrorEmit() unconditionally clears
-     * pending_delimiter for itself before either of its own writes. So a
-     * TRUE seen here can only be a prior unit's genuine success-with-no-
-     * write, never a discarded error's flag.
+     * call returns, and SCPI_ErrorEmit() clears pending_delimiter before
+     * the transport's error callback writes anything. A QUEUE-ONLY push
+     * (no ->error callback) leaves the flag armed on purpose -- #1115 round
+     * 10, see SCPI_ErrorEmit() -- because the unit then writes its own reply
+     * and that reply owns the field; the one such caller,
+     * SCPI_WifiFindRateClaimed() (SCPIInterface.c), always writes it.
      *
      * Routed through writeData() (defined above in this file) rather than
      * a direct interface->write() call, so it is the exact same funnel
@@ -230,6 +232,12 @@ static scpi_bool_t processCommand(scpi_t * context) {
      * see pending_delimiter's declaration in types.h -- or discarded
      * silently by SCPI_ErrorEmit() (error.c) if the unit fails first. */
     context->pending_delimiter = (!context->first_output && is_query);
+
+    /* #1115 round 10: cleared here, AFTER flushStaleDelimiter() above (whose
+     * ';' belongs to the PREVIOUS unit), so it reads "has THIS unit put
+     * anything on the wire" -- set by SCPI_TrackLineOpen() (SCPIInterface.c).
+     * See its use after the callback below, and types.h. */
+    context->unit_output = FALSE;
 
     context->cmd_error = FALSE;
     context->output_count = 0;
@@ -253,6 +261,24 @@ static scpi_bool_t processCommand(scpi_t * context) {
                 } else {
                     if(context->first_output && is_query) {
                         context->first_output = FALSE;
+                    }
+                    /* #1115 round 10 (r9 audit, blind leg): a successful
+                     * query that put NOTHING on the wire still owns a
+                     * response line -- a lone SYSTem:COMMunicate:UART:READ?
+                     * with nothing to read answers "\r\n" (the deferred
+                     * writeNewLine(), first_output FALSE just above). That
+                     * empty line is open: an error in the next unit must
+                     * close it first, exactly as it closes a value. Without
+                     * this line_open read FALSE (no bytes), the error was
+                     * written with no leading terminator, and
+                     * SCPI_ErrorEmit()'s first_output = TRUE then suppressed
+                     * the end-of-message one -- the empty line vanished
+                     * (UART:READ? 0;:NOSUCH:HEADER? answered one line where
+                     * main answered two). A query that wrote and closed its
+                     * own line (unit_output TRUE, line_open FALSE) is left
+                     * closed. */
+                    if (is_query && !context->unit_output) {
+                        context->line_open = TRUE;
                     }
                 }
             }

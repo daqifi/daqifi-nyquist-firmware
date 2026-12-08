@@ -42,7 +42,7 @@ libraries/scpi/libscpi/src/lexer.c:457	isalnum	#1274
 libraries/scpi/libscpi/src/lexer.c:566	isxdigit	#1274
 libraries/scpi/libscpi/src/lexer.c:709	isdigit	#1274
 libraries/scpi/libscpi/src/lexer.c:732	isdigit	#1274
-libraries/scpi/libscpi/src/parser.c:439	memset	#1274
+libraries/scpi/libscpi/src/parser.c:465	memset	#1274
 libraries/scpi/libscpi/src/utils.c:814	memcpy	#1274
 libraries/scpi/libscpi/src/utils.c:821	memcpy	#1274
 libraries/scpi/libscpi/src/utils.c:858	strnlen	#1274

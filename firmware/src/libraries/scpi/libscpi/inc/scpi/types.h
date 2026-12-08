@@ -460,6 +460,14 @@ extern "C" {
          * -- a direct writer can close its OWN line while first_output is
          * still FALSE from an EARLIER unit's still-open result. */
         scpi_bool_t line_open;
+        /* #1115 round 10: TRUE once the CURRENT unit has written payload
+         * bytes through interface->write(), as recorded by
+         * SCPI_TrackLineOpen() (SCPIInterface.c).
+         * Cleared by processCommand() (parser.c) before each unit's callback.
+         * It is what tells a successful query that wrote NOTHING (its empty
+         * response line is still open) from one that wrote and closed its
+         * own line (line_open FALSE either way). */
+        scpi_bool_t unit_output;
         scpi_fifo_t error_queue;
 #if USE_DEVICE_DEPENDENT_ERROR_INFORMATION && !USE_MEMORY_ALLOCATION_FREE
         scpi_error_info_heap_t error_info_heap;
