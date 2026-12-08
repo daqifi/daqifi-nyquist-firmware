@@ -168,8 +168,9 @@ static const char HEX64[] =
     "0123456789abcdefABCDEF0123456789abcdef0123456789ABCDEF0123456789";
 static const char NOTHEX64[] =
     "0123456789abcdefABCDEF0123456789abcdef0123456789ABCDEF012345678g";
+/* both ends of the 802.11i passphrase charset (32 ' ' and 126 '~') */
 static const char C63[] =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!";
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567 ~!";
 static const char C65[] =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#";
 
@@ -316,6 +317,29 @@ TEST(a_32_character_ssid_is_staged_and_33_stages_nothing) {
     expect_ssid_unchanged();
 }
 
+/* empty values: refused before the length rule, as on main */
+TEST(an_empty_passphrase_stages_nothing) {
+    reset();
+    feed_pas("");
+    ASSERT_TRUE(gErrCount >= 1);
+    expect_pass_unchanged();
+}
+
+TEST(an_empty_passphrase_on_an_open_network_stages_nothing) {
+    reset();
+    gWifi.securityMode = WIFI_MANAGER_SECURITY_MODE_OPEN;
+    feed_pas("");
+    ASSERT_TRUE(gErrCount >= 1);
+    expect_pass_unchanged();
+}
+
+TEST(an_empty_ssid_stages_nothing) {
+    reset();
+    feed(SSID "\"\"");
+    ASSERT_TRUE(gErrCount >= 1);
+    expect_ssid_unchanged();
+}
+
 /* the pre-existing gate is unchanged: no passphrase on an open network */
 TEST(a_passphrase_on_an_open_network_is_still_refused) {
     reset();
@@ -353,6 +377,9 @@ int main(void) {
     RUN(a_well_formed_ssid_is_staged);
     RUN(a_shorter_ssid_replaces_a_longer_one_whole);
     RUN(a_32_character_ssid_is_staged_and_33_stages_nothing);
+    RUN(an_empty_passphrase_stages_nothing);
+    RUN(an_empty_passphrase_on_an_open_network_stages_nothing);
+    RUN(an_empty_ssid_stages_nothing);
     RUN(a_passphrase_on_an_open_network_is_still_refused);
     RUN(passcheck_reports_the_old_key_after_a_refusal);
     return TEST_SUMMARY();
