@@ -60,7 +60,7 @@ An abandoned CMD24 or CMD25 leaves the card waiting for data, and it stores what
 - `SD:ENAble 1` sets `enable` only inside a critical section and only with no change pending. If one is pending, it waits up to 2 s and then returns `-200`. This keeps the two commands safe when they arrive on different transports (USB and TCP).
 - `SD:SPACe?`, the one mount that runs with SD disabled, refuses with `-200` if a change is pending when it holds the claim.
 
-`tests/host/check_1217_mount_gate.py` pins all three in the real source. `SYST:STOR:SD:INFO?` reports whether the card is running with CRC on and how many resyncs have fired since boot, as its last two fields.
+`tests/host/check_1217_mount_gate.py` pins all three in the real source. `SYST:STOR:SD:INFO?` reports whether the card is running with CRC on and how many resyncs have fired since boot, as its last two fields. They must stay last (#1419): released daqifi-core builds read the reply from the end to confirm `SD:PROTect`, so the #1359 card capacity sits just before them (`...,YYYY-MM,CapacityBytes,CrcOn,Resyncs`), pinned by `tests/host/check_1419_sdinfo_field_order.py`.
 
 In both modes the driver resyncs and re-sends a write in doubt. With `PROTect 1` it also turns CRC on. All of this is in `driver/sdspi/src/`:
 
