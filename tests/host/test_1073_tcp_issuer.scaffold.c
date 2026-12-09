@@ -219,6 +219,27 @@ STUB size_t SCPI_WriteWithRetry(size_t (*fn)(const char *, size_t),
     gRetryEntries++;
     return fn(data, len);
 }
+/* #1003/#1010 (merged in from main, #1115): SCPI_TCP_Write flushes a pending
+ * compound-message ';' through the same writer as the reply, then records
+ * whether the line is left open. Modelled: the ';' goes out through `fn`
+ * exactly as the reply does, so a writer that is not ExecWrite is visible. */
+static bool gPendingDelim;           /* a ';' armed by libscpi, not yet written */
+static int gLineTracks;
+STUB size_t SCPI_FlushPendingDelimiter(scpi_t *c,
+                                       size_t (*fn)(const char *, size_t),
+                                       size_t len) {
+    (void) c; (void) len;
+    if (!gPendingDelim) {
+        return 0;
+    }
+    gPendingDelim = false;
+    return fn(";", 1);
+}
+STUB void SCPI_TrackLineOpen(scpi_t *c, const char *data, size_t len,
+                             scpi_bool_t delimiterFlushed) {
+    (void) c; (void) data; (void) len; (void) delimiterFlushed;
+    gLineTracks++;
+}
 STUB int16_t recv(int8_t sock, void *buf, uint16_t len, uint32_t timeout) {
     (void) sock; (void) buf; (void) len; (void) timeout;
     gRecvArms++;
@@ -336,6 +357,8 @@ static void reset(void) {
     gConsoleInits = gWrites = gRetryEntries = gRecvArms = 0;
     gRingLen = 0;
     gRingCap = 4096;
+    gPendingDelim = false;
+    gLineTracks = 0;
     gMutexHeld = false;
     gDelays = gAborts = 0;
     gOnTake = gOnAdd = gOnDelay = NULL;
@@ -418,6 +441,27 @@ TEST(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody) {
     SCPI_TCP_Write(&gTcpCtx, "reply", 5);
     ASSERT_EQ(gServer.client.clientSocket, 1);  /* B accepted meanwhile */
     ASSERT_EQ(gRingLen, 0u);                    /* and got none of A's reply */
+}
+
+/* Merged with #1115: the compound ';' is flushed AHEAD of the reply, so a
+ * close landing inside THAT write is the first one the successor could see. */
+TEST(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody) {
+    reset();
+    gExecGeneration = 7;
+    gPendingDelim = true;
+    gOnTake = close_and_accept_successor;      /* inside the flush's write */
+    SCPI_TCP_Write(&gTcpCtx, "reply", 5);
+    ASSERT_EQ(gServer.client.clientSocket, 1);  /* B accepted meanwhile */
+    ASSERT_EQ(gRingLen, 0u);                    /* and got neither ';' nor reply */
+}
+
+TEST(a_live_issuers_pending_delimiter_precedes_its_reply) {
+    reset();
+    gExecGeneration = 7;
+    gPendingDelim = true;
+    SCPI_TCP_Write(&gTcpCtx, "reply", 5);
+    ASSERT_TRUE(gRingLen == 6 && memcmp(gRing, ";reply", 6) == 0);
+    ASSERT_EQ(gLineTracks, 1);
 }
 
 TEST(a_closed_issuer_does_not_enter_the_write_retry_loop) {
@@ -617,6 +661,8 @@ int main(void) {
     RUN(a_whole_chunk_is_fed_while_its_client_stays);
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
     RUN(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody);
+    RUN(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody);
+    RUN(a_live_issuers_pending_delimiter_precedes_its_reply);
     RUN(a_closed_issuer_does_not_enter_the_write_retry_loop);
     RUN(a_live_issuer_gets_its_reply);
     RUN(a_partial_line_from_a_closed_client_is_discarded_for_the_next);

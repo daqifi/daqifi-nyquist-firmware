@@ -79,9 +79,13 @@ MUTANTS = (
      "    wifi_tcp_server_WriteBuffer(text, textLen);",
      "the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody"),
     ("tcp_write_unbound",
-     "    return SCPI_WriteWithRetry(ExecWrite, data, len);",
-     "    return SCPI_WriteWithRetry(wifi_tcp_server_WriteBuffer, data, len);",
+     "    size_t written = SCPI_WriteWithRetry(ExecWrite, data, len);",
+     "    size_t written = SCPI_WriteWithRetry(wifi_tcp_server_WriteBuffer, data, len);",
      "a_reply_whose_issuer_closes_inside_the_write_reaches_nobody"),
+    ("tcp_delimiter_flush_unbound",
+     "SCPI_FlushPendingDelimiter(context, ExecWrite, len);",
+     "SCPI_FlushPendingDelimiter(context, wifi_tcp_server_WriteBuffer, len);",
+     "a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody"),
     ("a_recv_not_rearmed_before_the_chunk",
      "        int16_t rc = recv(",
      "        int16_t rc = SOCK_ERR_NO_ERROR; (void) recv; if (0) recv(",
@@ -204,17 +208,20 @@ class Refused(Exception):
 
 
 # Three of the extracted functions are callbacks, also named WITHOUT a call:
-# ExecWrite is handed to SCPI_WriteWithRetry, SCPI_TCP_Write sits in the libscpi
-# interface table, microrl_echo is registered by ConsoleInit. hash_function's
-# #976 accounting refuses such an occurrence (it guards digests against a
-# hidden second copy). Each is tolerated here only when it is the ONE
-# unaccounted occurrence AND its exact text appears exactly once in the source;
+# ExecWrite is handed to SCPI_WriteWithRetry and (since #1115 merged in) to
+# SCPI_FlushPendingDelimiter, SCPI_TCP_Write sits in the libscpi interface
+# table, microrl_echo is registered by ConsoleInit. hash_function's #976
+# accounting refuses such an occurrence (it guards digests against a hidden
+# second copy). They are tolerated here only when the unaccounted occurrences
+# are EXACTLY the listed references -- as many of them as there are entries,
+# each entry's exact text appearing exactly once in the source;
 # `one_definition` still refuses a second definition, and any other
 # unaccounted occurrence still refuses.
 KNOWN_REFERENCES = {
-    "ExecWrite": "SCPI_WriteWithRetry(ExecWrite, data, len)",
-    "SCPI_TCP_Write": ".write = SCPI_TCP_Write,",
-    "microrl_echo": "microrl_init(&gpServerData->client.console, microrl_echo);",
+    "ExecWrite": ("SCPI_FlushPendingDelimiter(context, ExecWrite, len)",
+                  "SCPI_WriteWithRetry(ExecWrite, data, len)"),
+    "SCPI_TCP_Write": (".write = SCPI_TCP_Write,",),
+    "microrl_echo": ("microrl_init(&gpServerData->client.console, microrl_echo);",),
 }
 
 
@@ -223,8 +230,9 @@ def _extract(src, sig):
     try:
         return hf.extract(src, sig)
     except hf.UnaccountedOccurrence as exc:
-        ref = KNOWN_REFERENCES.get(name)
-        if not ref or len(exc.problems) != 1 or src.count(ref) != 1:
+        refs = KNOWN_REFERENCES.get(name)
+        if (not refs or len(exc.problems) != len(refs)
+                or any(src.count(r) != 1 for r in refs)):
             raise
     real = hf.require_accounted
     hf.require_accounted = lambda text, n: None
