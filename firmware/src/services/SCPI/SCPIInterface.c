@@ -11698,12 +11698,24 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
     bool counted = false;
     if (framing && !context->msg_payload && !mayFrame(&counted)) {
         /* A stream runs on this transport and this message has written no
-         * payload: drop the framing, and a ';' it would have flushed. Nothing
-         * reached the wire, so the line state is left as it is. */
-        context->pending_delimiter = FALSE;
+         * payload: drop the framing. A ';' it would have flushed still marks
+         * an empty unit's response field, so it is OWED, not dropped: it is
+         * written ahead of this message's next write that reaches the wire,
+         * so "LOG?;:LOG?;*IDN?" still answers ";;<idn>" (PR #1416 audit r1).
+         * If no write reaches the wire, it goes with the message. Nothing
+         * reached the wire here, so the line state is left as it is. */
+        if (context->pending_delimiter) {
+            context->pending_delimiter = FALSE;
+            context->owed_delimiters++;
+        }
         return len;
     }
-    size_t delimiterWritten = SCPI_FlushPendingDelimiter(context, writeFn, len);
+    size_t delimiterWritten = 0u;
+    while (context->owed_delimiters > 0u) {
+        context->owed_delimiters--;
+        delimiterWritten += SCPI_WriteWithRetry(writeFn, ";", 1);
+    }
+    delimiterWritten += SCPI_FlushPendingDelimiter(context, writeFn, len);
     size_t written = SCPI_WriteWithRetry(writeFn, data, len);
     if (counted) {
         Streaming_ExitGatedCommand();

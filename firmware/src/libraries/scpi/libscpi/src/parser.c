@@ -415,6 +415,7 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->line_open = FALSE;
     context->framing_write = FALSE;
     context->msg_payload = FALSE;   /* #1403 */
+    context->owed_delimiters = 0u;  /* #1403 */
 
     while (1) {
         r = scpiParser_detectProgramMessageUnit(state, data, len);
@@ -463,6 +464,7 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     /* conditionally write new line */
     writeNewLine(context);
     context->msg_payload = FALSE;   /* #1403: the message is over */
+    context->owed_delimiters = 0u;  /* #1403: and owes nothing more */
 
     return result;
 }

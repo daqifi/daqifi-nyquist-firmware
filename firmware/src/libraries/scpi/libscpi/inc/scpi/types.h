@@ -479,6 +479,12 @@ extern "C" {
          * While a stream runs on the transport, a message with no payload
          * writes no framing either, so it adds nothing to the stream. */
         scpi_bool_t msg_payload;
+        /* #1403 (PR #1416 audit r1): separators whose framing write was
+         * dropped by that rule. Each still marks a response field, so
+         * SCPI_TransportWrite() writes them ahead of the message's next
+         * write that reaches the wire. If none does, they are dropped with
+         * the message. Reset with msg_payload. */
+        unsigned int owed_delimiters;
         scpi_fifo_t error_queue;
 #if USE_DEVICE_DEPENDENT_ERROR_INFORMATION && !USE_MEMORY_ALLOCATION_FREE
         scpi_error_info_heap_t error_info_heap;

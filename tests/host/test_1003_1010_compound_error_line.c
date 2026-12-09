@@ -1186,6 +1186,49 @@ TEST(midstream_empty_then_payload_matches_idle) {
     ASSERT_EQ(gGateOutstanding, 0);
 }
 
+/* PR #1416 audit r1 (both legs): a dropped framing write's ';' is OWED, not
+ * discarded -- each marks an empty unit's response field. */
+TEST(midstream_two_empties_then_payload_keeps_both_fields) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?;*OK?");
+    ASSERT_CAPTURE_EQ(";;OK\r\n");
+    memset(&gCapture, 0, sizeof(gCapture));
+    gStreamOnMe = false;
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?;*OK?");
+    ASSERT_CAPTURE_EQ(";;OK\r\n");
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+TEST(midstream_three_no_write_units_then_payload_keep_every_field) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:NOWRITE?;:TEST:NOWRITE?;:TEST:EMPTY?;*OK?");
+    ASSERT_CAPTURE_EQ(";;;OK\r\n");
+    memset(&gCapture, 0, sizeof(gCapture));
+    gStreamOnMe = false;
+    FeedLine(&ctx, "TEST:NOWRITE?;:TEST:NOWRITE?;:TEST:EMPTY?;*OK?");
+    ASSERT_CAPTURE_EQ(";;;OK\r\n");
+}
+
+TEST(midstream_owed_separators_without_payload_add_nothing) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?;:TEST:EMPTY?");
+    ASSERT_CAPTURE_EQ("");
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?;:NOSUCH:HEADER?");
+    ASSERT_CAPTURE_EQ("");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+}
+
+TEST(midstream_owed_separators_do_not_leak_into_the_next_message) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?");
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+}
+
 TEST(idle_empty_query_keeps_its_empty_line_and_releases_the_gate) {
     NEW_TEST_CONTEXT(ctx);
     FeedLine(&ctx, "TEST:EMPTY?");
@@ -1294,6 +1337,10 @@ int main(void) {
     RUN(midstream_payload_reply_is_unchanged);
     RUN(midstream_payload_then_error_keeps_the_lead_that_closes_it);
     RUN(midstream_empty_then_payload_matches_idle);
+    RUN(midstream_two_empties_then_payload_keeps_both_fields);
+    RUN(midstream_three_no_write_units_then_payload_keep_every_field);
+    RUN(midstream_owed_separators_without_payload_add_nothing);
+    RUN(midstream_owed_separators_do_not_leak_into_the_next_message);
     RUN(idle_empty_query_keeps_its_empty_line_and_releases_the_gate);
     RUN(stray_parameter_on_empty_query_answers_only_the_error);
     RUN(stray_parameter_on_no_write_query_answers_only_the_error);
