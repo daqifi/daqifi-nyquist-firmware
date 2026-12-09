@@ -1216,6 +1216,16 @@ void Streaming_ExitGatedCommand(void);
 bool Streaming_BeginUsbErrorEcho(bool* pCounted);
 bool Streaming_BeginWifiErrorEcho(bool* pCounted);
 
+/**
+ * #1403: the SCPI transports' framing gate (SCPI_TransportWrite's `mayFrame`).
+ * False only while a session is armed or running on this transport. Unlike
+ * the error-echo gate above, a session-start claim held by ANOTHER task does
+ * not silence it: framing that is dropped is a reply lost, not one deferred
+ * (see Streaming_BeginTransportWrite in streaming.c). Same pCounted contract.
+ */
+bool Streaming_BeginUsbFraming(bool* pCounted);
+bool Streaming_BeginWifiFraming(bool* pCounted);
+
 /** Count one command refused by the mid-stream gate (SCPI_DispatchEnter). */
 void Streaming_NoteMidStreamRefusal(void);
 

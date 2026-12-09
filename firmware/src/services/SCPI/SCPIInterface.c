@@ -11697,8 +11697,8 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
     const scpi_bool_t framing = context->framing_write || (len == 0u);
     bool counted = false;
     if (framing && !context->msg_payload && !mayFrame(&counted)) {
-        /* A stream runs on this transport and this message has written no
-         * payload: drop the framing. A ';' it would have flushed still marks
+        /* A stream is armed on this transport and this message has written
+         * no payload: drop the framing. A ';' it would have flushed still marks
          * an empty unit's response field, so it is OWED, not dropped: it is
          * written ahead of this message's next write that reaches the wire,
          * so "LOG?;:LOG?;*IDN?" still answers ";;<idn>" (PR #1416 audit r1).

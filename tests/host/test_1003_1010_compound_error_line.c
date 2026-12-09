@@ -1221,6 +1221,20 @@ TEST(midstream_owed_separators_without_payload_add_nothing) {
     ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
 }
 
+/* PR #1416 audit r2: an error closes the response its owed separators
+ * belonged to; the next unit starts a new response with no ';'. */
+TEST(midstream_owed_separators_do_not_cross_an_error) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?;:NOSUCH:HEADER?;*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+    memset(&gCapture, 0, sizeof(gCapture));
+    gStreamOnMe = false;
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?;:NOSUCH:HEADER?;*OK?");
+    ASSERT_CAPTURE_EQ(";\r\n" UNDEFINED_LINE "OK\r\n");
+}
+
 TEST(midstream_owed_separators_do_not_leak_into_the_next_message) {
     NEW_TEST_CONTEXT(ctx);
     gStreamOnMe = true;
@@ -1341,6 +1355,7 @@ int main(void) {
     RUN(midstream_three_no_write_units_then_payload_keep_every_field);
     RUN(midstream_owed_separators_without_payload_add_nothing);
     RUN(midstream_owed_separators_do_not_leak_into_the_next_message);
+    RUN(midstream_owed_separators_do_not_cross_an_error);
     RUN(idle_empty_query_keeps_its_empty_line_and_releases_the_gate);
     RUN(stray_parameter_on_empty_query_answers_only_the_error);
     RUN(stray_parameter_on_no_write_query_answers_only_the_error);

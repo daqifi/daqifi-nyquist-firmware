@@ -49,6 +49,7 @@ void UsbCdc_Profile_ResetPendingStamp(void) {
  * streaming.c, declared there too; the signature is pinned by
  * tools/lint/scpi_stream_gate.py. */
 bool Streaming_BeginUsbErrorEcho(bool* pCounted);
+bool Streaming_BeginUsbFraming(bool* pCounted);
 void Streaming_ExitGatedCommand(void);
 
 // services
@@ -1368,7 +1369,7 @@ static size_t SCPI_USB_Write(scpi_t * context, const char* data, size_t len) {
      * ';') while the USB stream runs and the message has no payload, so an
      * empty reply adds nothing to the stream. */
     return SCPI_TransportWrite(context, UsbCdc_ScpiWrite,
-                               Streaming_BeginUsbErrorEcho, data, len);
+                               Streaming_BeginUsbFraming, data, len);
 }
 
 /**

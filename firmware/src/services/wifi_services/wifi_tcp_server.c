@@ -267,7 +267,7 @@ static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
      * callback below. #1403: it also drops framing (terminator, lead, a bare
      * ';') while the WiFi stream runs and the message has no payload. */
     return SCPI_TransportWrite(context, wifi_tcp_server_WriteBuffer,
-                               Streaming_BeginWifiErrorEcho, data, len);
+                               Streaming_BeginWifiFraming, data, len);
 }
 
 /**

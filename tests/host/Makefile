@@ -5746,8 +5746,8 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	        echo "       test_1003_1010_compound_error_line.c would be testing a funnel"; \
 	        echo "       production has stopped using."; \
 	        exit 1; }; \
-	 printf '%s\n' "$$usbbody" | grep -qF 'Streaming_BeginUsbErrorEcho' \
-	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer passes Streaming_BeginUsbErrorEcho"; \
+	 printf '%s\n' "$$usbbody" | grep -qF 'Streaming_BeginUsbFraming' \
+	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer passes Streaming_BeginUsbFraming"; \
 	        echo "       as its framing gate (#1403) -- framing would be decided by the"; \
 	        echo "       wrong transport's stream state."; \
 	        exit 1; }
@@ -5765,8 +5765,8 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	        echo "       test_1003_1010_compound_error_line.c would be testing a funnel"; \
 	        echo "       production has stopped using."; \
 	        exit 1; }; \
-	 printf '%s\n' "$$tcpbody" | grep -qF 'Streaming_BeginWifiErrorEcho' \
-	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer passes Streaming_BeginWifiErrorEcho"; \
+	 printf '%s\n' "$$tcpbody" | grep -qF 'Streaming_BeginWifiFraming' \
+	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer passes Streaming_BeginWifiFraming"; \
 	        echo "       as its framing gate (#1403) -- framing would be decided by the"; \
 	        echo "       wrong transport's stream state."; \
 	        exit 1; }
@@ -6543,6 +6543,29 @@ $(LOGONCE_BIN): test_1125_log_once_claim.c test_framework.h $(FW_LOG_C) $(RECIPE
 	 printf '%s\n' "$$body" >> $(GEN_1125); \
 	 printf '#endif\n' >> $(GEN_1125)
 	$(CC) $(CFLAGS) -o $(LOGONCE_BIN) test_1125_log_once_claim.c
+
+# #1403 (PR #1416 audit r2): the transport write gate's two modes. The REAL
+# Streaming_BeginTransportWrite() and its four mode wrappers are extracted
+# verbatim from streaming.c into $(GEN_1403G); test_1403_framing_gate.c
+# supplies the globals and types their bodies name. An extraction that finds
+# nothing fails, never passes vacuously.
+FRAMEGATE1403_BIN := run_1403_gate_tests
+GEN_1403G         := gen_1403_framing_gate.h
+
+$(FRAMEGATE1403_BIN): test_1403_framing_gate.c test_framework.h $(STREAMING_SRC) Makefile
+	@printf '/* GENERATED at build time by tests/host/Makefile ($(FRAMEGATE1403_BIN)).\n' > $(GEN_1403G); \
+	 printf ' * Do not edit, do not commit. Verbatim from $(STREAMING_SRC). */\n' >> $(GEN_1403G); \
+	 for fn in 'static bool Streaming_BeginTransportWrite' \
+	           'bool Streaming_BeginUsbErrorEcho' 'bool Streaming_BeginWifiErrorEcho' \
+	           'bool Streaming_BeginUsbFraming' 'bool Streaming_BeginWifiFraming'; do \
+	   b=`sed -n "/^$$fn(/,/^}/p" $(STREAMING_SRC) | tr -d '\r'`; \
+	   test -n "$$b" \
+	     || { echo "ERROR: $$fn() was not found in $(STREAMING_SRC), or no longer"; \
+	          echo "       opens at column 0 -- test_1403_framing_gate.c would test nothing."; \
+	          rm -f $(GEN_1403G); exit 1; }; \
+	   printf '%s\n' "$$b" | sed -E 's/^bool Streaming_Begin/static bool Streaming_Begin/' >> $(GEN_1403G); \
+	 done
+	$(CC) $(CFLAGS) -o $(FRAMEGATE1403_BIN) test_1403_framing_gate.c
 
 # #1202: CONF:CAP:JSON? published current_max_rate_hz only when an ANALOG
 # channel was enabled, while START also accepts DIO alone and applies the cap
@@ -8706,7 +8729,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -8777,6 +8800,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(BTL1198_BIN)
 	./$(BTLRVL_BIN)
 	./$(LOGONCE_BIN)
+	./$(FRAMEGATE1403_BIN)
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
@@ -9399,7 +9423,7 @@ clean:
 	rm -f $(CRASH1190_BIN)
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
-	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
+	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
 	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
