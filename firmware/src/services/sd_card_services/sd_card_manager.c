@@ -8650,8 +8650,20 @@ uint32_t sd_card_manager_GetWriteBufferSize(void) {
  * excludes WRITE (logging is the partition's intended consumer), GET_SPACE,
  * DELETE/FORMAT (touch no re-partitioned buffer), and post-stop unmount transients
  * (mode NONE) — so it won't spuriously reject a stream start right after an SD
- * session stops. */
+ * session stops. #1337: also true, in any mode, while an aborted SD transfer is
+ * still pending; see the body. */
+extern bool DRV_SDSPI_AbortedXferIsPending(SYS_MODULE_OBJ object);   /* #1337 */
+
 bool sd_card_manager_BufferOpInFlight(void) {
+    /* #1337: an aborted SD transfer the SPI driver still holds can still write
+     * its receive buffer, which may be pool memory (an SD:GET read's chunk), so
+     * the pool must not be re-partitioned under it. Refused, never waited for:
+     * both callers fail with an error at once, so a transfer that never lands
+     * keeps refusing loudly instead of blocking the SCPI task. Whatever the SD
+     * mode, since the transfer outlives the operation that started it. */
+    if (DRV_SDSPI_AbortedXferIsPending(DRV_SDSPI_INDEX_0)) {
+        return true;
+    }
     if (gpSDCardSettings == NULL) {
         return false;
     }

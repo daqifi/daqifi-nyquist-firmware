@@ -678,7 +678,8 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      * The streaming partitioner must not re-size / pointer-swap that buffer
      * while one of these runs, or the stale chunk overflows adjacent partitions.
      * Narrower than sd_card_manager_IsBusy(): excludes WRITE, GET_SPACE,
-     * DELETE/FORMAT and idle/unmount transients.
+     * DELETE/FORMAT and idle/unmount transients. #1337: also true, in any mode,
+     * while an aborted SD transfer is still pending in the SPI driver.
      *
      * @return true if a buffer-streaming SD op is in flight
      */

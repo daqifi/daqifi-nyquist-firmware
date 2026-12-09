@@ -6155,7 +6155,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * IsBusy() (see sd_card_manager_BufferOpInFlight) so it does NOT spuriously
      * reject a start during a post-stop unmount transient or a quick GET_SPACE. */
     if (sd_card_manager_BufferOpInFlight()) {
-        LOG_E("Cannot start streaming - SD read/list/CRC in flight (#703)");
+        LOG_E("Cannot start streaming - SD read/list/CRC or an aborted SD transfer in flight (#703, #1337)");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
     }
@@ -9076,8 +9076,7 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * BufferOpInFlight — it's the caller's own logging setup, the intended
      * consumer of the new partition.) */
     if (sd_card_manager_BufferOpInFlight()) {
-        LOG_E("PrepareStreamingBuffers: refused - SD read/list/CRC in flight; "
-              "cannot re-partition the SD read buffer (#703)");
+        LOG_E("PrepareStreamingBuffers: refused - SD buffer op or aborted SD transfer in flight (#703, #1337)");
         return false;
     }
 
@@ -10814,11 +10813,17 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  *   ,WincAddRetryMax= 27  ,SdLongHolds= 23  ,SdLongHoldMaxMs= 27    77
  *   ,SdLongHoldsMs= 15 + 16 x "start/dur" (21) + 15 ';'            366
  *   ,SdLockHeldForMs= 27  ,NowMs= 17                                44
+ *   #1337: ,SdAbortDrains= 25  ,SdAbortDrainTimeouts= 32
+ *          ,SdAbortDequeued= 27  ,SdAbortRefused= 26
+ *          ,SdAbortLateLandings= 31                                141
  *   NUL                                                              1
- * = 994. Recompute this if a field is added. The reply is built below
- * SPIBUS_STATS_SNAP_OFFSET and the two snapshots above it. */
-#define SPIBUS_STATS_MAX_LEN      994U
-#define SPIBUS_STATS_SNAP_OFFSET  1024U
+ * = 1135. Recompute this if a field is added;
+ * tests/host/test_1337_spibus_stats_budget renders the worst case and requires
+ * exactly this length. The reply is built below SPIBUS_STATS_SNAP_OFFSET and
+ * the two snapshots above it (moved up from 1024 for #1337; ~230 B of
+ * snapshots still end far below SCPI_RESPONSE_BUF_SIZE). */
+#define SPIBUS_STATS_MAX_LEN      1135U
+#define SPIBUS_STATS_SNAP_OFFSET  1136U
 #define SPIBUS_STATS_EXH_SLOT     \
     ((sizeof(WDRV_WINC_SPI_EXHAUST_STATS) + 7U) & ~(size_t)7U)
 _Static_assert(SPIBUS_STATS_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
@@ -10826,6 +10831,8 @@ _Static_assert(SPIBUS_STATS_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
 _Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
                sizeof(DRV_SPI_LOCK_TIMING) <= SCPI_RESPONSE_BUF_SIZE,
                "SPIBus:STATs? snapshots do not fit the shared buffer");
+_Static_assert((SPIBUS_STATS_SNAP_OFFSET % 8U) == 0U,
+               "SPIBus:STATs? snapshots must start 8-byte aligned (the buffer is)");
 
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {
@@ -10922,6 +10929,22 @@ static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
     if (len < cap) {
         n = snprintf(out + len, cap - len, ",SdLockHeldForMs=%lu,NowMs=%lu",
                      (unsigned long)lt->heldForMs, (unsigned long)nowMs);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    /* #1337: what the SD driver did about transfers its watchdog aborted, since
+     * boot: held still for a running one (Drains), gave up waiting (Timeouts),
+     * removed a queued one (Dequeued), failed a request at start (Refused), and
+     * saw one finish after its abort (LateLandings). A healthy session moves
+     * none of them. */
+    if (len < cap) {
+        DRV_SDSPI_ABORT_STATS ab;
+        DRV_SDSPI_GetAbortStats(DRV_SDSPI_INDEX_0, &ab);
+        n = snprintf(out + len, cap - len,
+                     ",SdAbortDrains=%lu,SdAbortDrainTimeouts=%lu,SdAbortDequeued=%lu,"
+                     "SdAbortRefused=%lu,SdAbortLateLandings=%lu",
+                     (unsigned long)ab.drains, (unsigned long)ab.drainTimeouts,
+                     (unsigned long)ab.dequeued, (unsigned long)ab.refused,
+                     (unsigned long)ab.lateLandings);
         len = (n < 0) ? cap : len + (size_t)n;
     }
     if (len >= cap) {

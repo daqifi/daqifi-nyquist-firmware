@@ -316,6 +316,16 @@ SD1124_ACC   := 9
 # (a single-threaded host run cannot observe a concurrency property; that
 # stays $(FAILNEXT_BIN)'s).
 FAILNEXT_REAL_BIN := run_981_real_consume
+# #1337 (g): the REAL sd_card_manager_BufferOpInFlight(), spliced verbatim
+# between test_1337_buffer_op_in_flight.{head,tail}.c (same technique as
+# $(FAILNEXT_REAL_BIN)). It must refuse a streaming-pool re-partition, in every
+# SD mode, while an aborted SD transfer is still pending in the SPI driver.
+BOIF1337_BIN := run_1337_buffer_op_in_flight
+# #1337: renders the REAL SPIBus:STATs? handler's worst-case reply (every
+# number at 10 digits, both rings full) and requires it to be exactly
+# SPIBUS_STATS_MAX_LEN - 1 characters, so the budget cannot go stale.
+SPIBUS1337_BIN := run_1337_spibus_stats_budget
+SCPI_IFACE_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
 # #985: SD_SuspendReasonText() itself -- the function the cascade above calls.
 # Third target on SCPIStorageSD.c and, for the same reason as the two above,
 # the same technique: no UUT copy, no stubs, both decision SHAPES (pre-fix and
@@ -5317,6 +5327,44 @@ $(INSP1368_BIN): test_1368_inspector_real.c test_framework.h $(INSP1368_GEN) \
 # `$(SD_MANAGER_SRC)` is a prerequisite so an edit to the real snippet
 # re-triggers this; the head/tail files are prerequisites so an edit to the
 # assertions does too.
+$(SPIBUS1337_BIN): test_1337_spibus_stats_budget.head.c test_1337_spibus_stats_budget.tail.c \
+                   test_framework.h $(SCPI_IFACE_SRC) $(RECIPES) \
+                   ../../firmware/src/config/default/driver/spi/drv_spi.h \
+                   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h
+	@grep -h '^#define \(WDRV_WINC_SPI_EXH_RING_LEN\|DRV_SPI_LONG_HOLD_RING_LEN\) ' \
+	   ../../firmware/src/config/default/driver/spi/drv_spi.h \
+	   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h > $@.rings; \
+	 test `wc -l < $@.rings` -eq 2 \
+	  || { echo "ERROR: expected the two ring-length #defines in the driver headers"; \
+	       rm -f $@.rings; exit 1; }; \
+	 sed -n '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' $(SCPI_IFACE_SRC) > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 grep -q '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body && \
+	 test "$$lines" -ge 60 && test "$$lines" -le 250 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract the SPIBus:STATs? budget block and handler"; \
+	       echo "       from $(SCPI_IFACE_SRC): got $$lines lines ending in '$$last'."; \
+	       rm -f $@.rings $@.body; exit 1; }; \
+	 cat $@.rings test_1337_spibus_stats_budget.head.c $@.body test_1337_spibus_stats_budget.tail.c > $@.gen.c; \
+	 rm -f $@.rings $@.body; \
+	 $(CC) $(CFLAGS) -Wno-unused-function -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
+$(BOIF1337_BIN): test_1337_buffer_op_in_flight.head.c test_1337_buffer_op_in_flight.tail.c \
+                 test_framework.h $(SD_MANAGER_SRC) $(RECIPES)
+	@sed -n '/^bool sd_card_manager_BufferOpInFlight(void) {/,/^}/p' $(SD_MANAGER_SRC) > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 test "$$lines" -ge 5 && test "$$lines" -le 80 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract sd_card_manager_BufferOpInFlight() from"; \
+	       echo "       $(SD_MANAGER_SRC): got $$lines lines ending in '$$last'."; \
+	       echo "       The range is its signature through the next column-0 '}'."; \
+	       rm -f $@.body; exit 1; }; \
+	 cat test_1337_buffer_op_in_flight.head.c $@.body test_1337_buffer_op_in_flight.tail.c > $@.gen.c; \
+	 rm -f $@.body; \
+	 $(CC) $(CFLAGS) -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
 $(FAILNEXT_REAL_BIN): test_981_sd_failnext_real_consume.head.c test_981_sd_failnext_real_consume.tail.c \
                      $(FW_UTIL)/CRC32.h $(FW_UTIL)/CRC32.c $(SD_MANAGER_SRC) $(RECIPES)
 	@sed -n '/static int SDCardWrite() {/,/^}/p' $(SD_MANAGER_SRC) > /tmp/.fw981_real_body.$$$$; \
@@ -8732,7 +8780,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
-     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible
@@ -8744,6 +8792,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(LOGRING1248_BIN)
 	./$(SDCRC_BIN)
 	./$(SDWRITE_BIN)
+	./$(BOIF1337_BIN)
+	./$(SPIBUS1337_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
 	./$(SDGETFRAME_BIN)
@@ -9410,7 +9460,7 @@ clean:
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
-	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ)
+	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)
