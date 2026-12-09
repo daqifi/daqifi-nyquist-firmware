@@ -369,8 +369,30 @@ static bool encode_message_to_buffer(DaqifiOutMessage* message, uint8_t* pBuffer
     return true;
 }
 
+static size_t Nanopb_EncodeImpl(tBoardData* state,
+        const NanopbFlagsArray* fields,
+        const uint32_t* pAinEnabledOverride,
+        uint8_t* pBuffer, size_t buffSize);
+
 size_t Nanopb_Encode(tBoardData* state,
         const NanopbFlagsArray* fields,
+        uint8_t* pBuffer, size_t buffSize) {
+    return Nanopb_EncodeImpl(state, fields, NULL, pBuffer, buffSize);
+}
+
+size_t Nanopb_EncodeWithAinEnabled(tBoardData* state,
+        const NanopbFlagsArray* fields,
+        uint32_t ainEnabledMask,
+        uint8_t* pBuffer, size_t buffSize) {
+    return Nanopb_EncodeImpl(state, fields, &ainEnabledMask, pBuffer, buffSize);
+}
+
+/* pAinEnabledOverride: NULL encodes analog_in_port_enabled from the runtime
+ * config (SYSInfo); non-NULL encodes the given mask instead (#1377: the SD
+ * header carries the session's channel set, not the live config). */
+static size_t Nanopb_EncodeImpl(tBoardData* state,
+        const NanopbFlagsArray* fields,
+        const uint32_t* pAinEnabledOverride,
         uint8_t* pBuffer, size_t buffSize) {
 
     if (pBuffer == NULL || buffSize == 0) {
@@ -676,11 +698,14 @@ size_t Nanopb_Encode(tBoardData* state,
                  * each bit indicates whether the corresponding channel is enabled (1) or
                  * disabled (0).
                  */
-                uint32_t x = 0;
                 uint32_t data = 0;
-                for (x = 0; x < pBoardConfig->AInChannels.Size; x++) {
-                    data |=
-                            (pRuntimeAInChannels->Data[x].IsEnabled << x);
+                if (pAinEnabledOverride != NULL) {
+                    data = *pAinEnabledOverride;
+                } else {
+                    for (uint32_t x = 0; x < pBoardConfig->AInChannels.Size; x++) {
+                        data |=
+                                (pRuntimeAInChannels->Data[x].IsEnabled << x);
+                    }
                 }
                 int2PBByteArray(
                         data,

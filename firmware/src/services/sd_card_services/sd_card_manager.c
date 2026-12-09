@@ -4184,6 +4184,78 @@ static void sd_CloseSessionManifest(void) {
     gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
 }
 
+/* #1167: the card's free space, for SYST:STR:STATS? during an SD session.
+ *
+ * The reading comes ONLY from FatFs's in-RAM free-cluster count, through
+ * FATFS_getfree_cached() -- never from SYS_FS_DriveSectorGet()/f_getfree(),
+ * which scan the whole FAT when that count is not valid (seconds on a large
+ * card, holding the SPI bus streaming uses). So no read here can start a scan
+ * main did not already start. When the count is not valid nothing is
+ * published: the last valid reading stays, and its age keeps growing.
+ *
+ * Written by the SD task only (sd_FreePublishCached) and by stream start
+ * (sd_card_manager_ResetSessionFree); read by SCPI tasks. Every access to
+ * gSdFree is one critical section, because the 64-bit value and the tick
+ * must be read as a pair. */
+typedef struct {
+    uint64_t freeBytes;  /* the last valid reading */
+    TickType_t tick;     /* xTaskGetTickCount() when it was taken */
+    bool valid;          /* a reading exists since the last reset */
+} sd_free_reading_t;
+
+static sd_free_reading_t gSdFree;
+static TickType_t gSdFreePollTick;   /* SD task only: last refresh attempt */
+#define SD_FREE_REFRESH_MS 1000U
+
+/* Declared here, not in a header: the definition is a patch to a vendored
+ * MCC file (sys_fs_fat_interface.c, see docs/BUILD_AND_TOOLCHAIN.md). A
+ * regeneration that drops it leaves this reference undefined, so the build
+ * fails at LINK rather than losing the reading silently. Deliberately no
+ * weak symbol and no fallback. */
+extern bool FATFS_getfree_cached(uint8_t vol, uint32_t *tot_sec, uint32_t *free_sec);
+_Static_assert(SYS_FS_VOLUME_NUMBER == 1U,
+               "#1167: the SD card is FatFs volume 0, the only volume");
+
+static void sd_FreePublishCached(void) {
+    uint32_t totalSectors = 0U;
+    uint32_t freeSectors = 0U;
+    if (!FATFS_getfree_cached(0U, &totalSectors, &freeSectors)) {
+        return;   /* count not valid: keep the last reading, never scan */
+    }
+    uint64_t freeBytes = (uint64_t)freeSectors * SD_SECTOR_SIZE_BYTES;
+    TickType_t now = xTaskGetTickCount();
+    taskENTER_CRITICAL();
+    gSdFree.freeBytes = freeBytes;
+    gSdFree.tick = now;
+    gSdFree.valid = true;
+    taskEXIT_CRITICAL();
+}
+
+void sd_card_manager_ResetSessionFree(void) {
+    taskENTER_CRITICAL();
+    gSdFree.valid = false;
+    gSdFree.freeBytes = 0U;
+    gSdFree.tick = 0U;
+    taskEXIT_CRITICAL();
+}
+
+void sd_card_manager_GetSessionFree(int64_t *freeBytes, int64_t *ageMs) {
+    sd_free_reading_t r;
+    taskENTER_CRITICAL();
+    r = gSdFree;
+    taskEXIT_CRITICAL();
+    if (!r.valid) {
+        *freeBytes = -1;
+        *ageMs = -1;
+        return;
+    }
+    /* Read after the copy, so the age is never negative; unsigned tick
+     * subtraction is wrap-safe. */
+    TickType_t now = xTaskGetTickCount();
+    *freeBytes = (int64_t)r.freeBytes;
+    *ageMs = (int64_t)((uint64_t)(TickType_t)(now - r.tick) * portTICK_PERIOD_MS);
+}
+
 void sd_card_manager_ProcessState() {
     /* #800: honour a teardown that raced a state store, before dispatching. */
     if (gSdTeardownRequested) {
@@ -4841,6 +4913,12 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.spaceResultTotalBytes = 0;
                 floor = gpSDCardSettings->minFreeBytes;
                 taskEXIT_CRITICAL();
+                /* #1167: a fresh session's free-space reading. O(1) RAM read
+                 * of FatFs's count when it is valid, nothing otherwise -- so
+                 * the floor == 0 start gains no scan and no latency. */
+                sd_card_manager_ResetSessionFree();
+                gSdFreePollTick = xTaskGetTickCount();
+                sd_FreePublishCached();
                 if (floor > 0) {
                     /* Consolidate disk-full check into WRITE init so a
                      * single UpdateSettings(WRITE) does one
@@ -4892,6 +4970,9 @@ void sd_card_manager_ProcessState() {
             gSDCardData.spaceResultTotalBytes = totalBytes;
             gSDCardData.spaceResultValid = true;
             taskEXIT_CRITICAL();
+            /* #1167: the query above already did any scan (main's existing
+             * behaviour), so the count is now valid: publish it, O(1). */
+            sd_FreePublishCached();
             if (freeBytes < floor) {
                 LOG_E("[SD] STR:START refused: %llu B free < %llu B floor",
                       (unsigned long long)freeBytes,
@@ -6555,6 +6636,17 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.currentProcessState =
                         SD_CARD_MANAGER_PROCESS_STATE_DEINIT;
                 break;
+            }
+
+            /* #1167: refresh the free-space reading about once a second.
+             * RAM only, and nothing when the count is not valid. */
+            {
+                TickType_t nowTick = xTaskGetTickCount();
+                if ((TickType_t)(nowTick - gSdFreePollTick)
+                        >= pdMS_TO_TICKS(SD_FREE_REFRESH_MS)) {
+                    gSdFreePollTick = nowTick;
+                    sd_FreePublishCached();
+                }
             }
 
             /* If read was success, try writing to the new file */

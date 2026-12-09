@@ -5188,6 +5188,18 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "SdWriteMaxLatencyMs=%u\r\n", (unsigned)sdm.writeMaxLatencyMs);
         scpi_printf(context, "SdWriteAlignedCopies=%u\r\n", (unsigned)sdm.writeAlignedCopies);
     }
+    {
+        /* #1167: the card's free space during (and after) an SD session, and
+         * the ms since that reading. -1/-1 before the first valid reading of
+         * the stream. No SD I/O: the SD task publishes it from FatFs's in-RAM
+         * free-cluster count, and the age grows while that count is
+         * unavailable. */
+        int64_t sdFree = -1;
+        int64_t sdFreeAgeMs = -1;
+        sd_card_manager_GetSessionFree(&sdFree, &sdFreeAgeMs);
+        scpi_printf(context, "SdFreeBytes=%lld\r\n", (long long)sdFree);
+        scpi_printf(context, "SdFreeAgeMs=%lld\r\n", (long long)sdFreeAgeMs);
+    }
     scpi_printf(context, "EncoderFailures=%u\r\n", (unsigned)s.encoderFailures);
     scpi_printf(context, "EncoderFailuresSteady=%u\r\n", (unsigned)s.encoderFailuresSteady);
     scpi_printf(context, "EncoderDroppedSamples=%u\r\n", (unsigned)s.encoderDroppedSamples);
@@ -6206,6 +6218,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
 
     // Reset per-session counters (matches Streaming_ClearStats lifecycle)
     sd_card_manager_ResetWriteMetrics();
+    sd_card_manager_ResetSessionFree();   /* #1167: -1/-1 until this stream reads it */
     {
         wifi_tcp_server_context_t* pTcp = wifi_manager_GetTcpServerContext();
         if (pTcp != NULL) {

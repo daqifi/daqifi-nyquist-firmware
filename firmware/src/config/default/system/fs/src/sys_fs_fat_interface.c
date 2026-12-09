@@ -730,3 +730,44 @@ int FATFS_getfree (
     return ((int)res);
 }
 
+/*-----------------------------------------------------------------------*/
+/* DAQiFi patch (#1167), NOT MCC output -- see docs/BUILD_AND_TOOLCHAIN.md */
+/* "Behavioural Patches to Vendored Third-Party Sources".                */
+/*                                                                       */
+/* The free space FatFs already holds in RAM, or false. Read-only and    */
+/* lock-free: it reads fs->free_clst, which f_getfree() returns without   */
+/* a FAT scan when it is valid (free_clst <= n_fatent - 2, ff.c          */
+/* f_getfree), and which create_chain()/remove_chain() keep current.     */
+/* When it is NOT valid this returns false and calls nothing, where      */
+/* f_getfree() would scan the whole FAT. No disk access of any kind.     */
+/* FF_FS_REENTRANT is 0, so FatFs takes no lock of its own either; the   */
+/* caller must be the task that does the volume's file I/O.              */
+/*-----------------------------------------------------------------------*/
+
+bool FATFS_getfree_cached (
+    uint8_t vol,            /* Volume index, as FATFS_mount() takes it */
+    uint32_t *tot_sec,      /* Total sectors, written only on true */
+    uint32_t *free_sec      /* Free sectors, written only on true */
+)
+{
+    const FATFS *fs;
+    DWORD nfree;
+
+    if ((vol >= (uint8_t)SYS_FS_VOLUME_NUMBER) || (FATFSVolume[vol].inUse == false))
+    {
+        return false;
+    }
+    fs = &FATFSVolume[vol].volObj;
+    if (fs->fs_type == 0U)
+    {
+        return false;       /* not mounted */
+    }
+    nfree = fs->free_clst;  /* read once: the check and the value agree */
+    if (nfree > (fs->n_fatent - 2U))
+    {
+        return false;       /* invalid: f_getfree() would scan the FAT */
+    }
+    *tot_sec = (fs->n_fatent - 2U) * fs->csize;
+    *free_sec = nfree * fs->csize;
+    return true;
+}
