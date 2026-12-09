@@ -839,26 +839,41 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
     gpServerData->client.readBuffer[0] = '\0';
 
     if (generation != gConsoleGeneration) {
-        // A new connection gets a clean console.  It is one microrl instance
-        // shared by every connection, and a closed client can leave in it: a
-        // partial line, which the next client's first command would be
-        // appended to; an unfinished escape sequence (ESC, or ESC '['), which
-        // would swallow the next client's first byte even with an empty line;
-        // and its command HISTORY, which the next client's up-arrow would
-        // recall, echo and run (#1411).  microrl_init clears the line, the
-        // history and the cursors but not the escape parser or lastChar, so
-        // those are cleared here.  A reconnecting user loses their own history
-        // too, by design: a returning client cannot be told from a new one.
-        // SYSTem:ECHO's setting outlives a connection (it always has: the
-        // console is shared), so it survives the reset.
-        int echoOn = gpServerData->client.console.echoOn;
-        ConsoleInit();
+        // A new connection must not inherit anything a closed client left in
+        // the console, which is one microrl instance shared by every
+        // connection:
+        //  - a partial line, which the next client's first command would be
+        //    appended to;
+        //  - an unfinished escape sequence (ESC, or ESC '['), which would
+        //    swallow the next client's first byte even with an empty line;
+        //  - its command history, which the next client's up-arrow would
+        //    recall, echo and run (#1411).
+        // The full reset runs only for the first two: microrl_init zeroes the
+        // terminal position, which makes the next echo reprint the prompt, so
+        // a connection after a clean line boundary keeps byte-identical output
+        // and loses only the history.  microrl_init leaves the escape parser
+        // and lastChar alone, so they are cleared here.  A reconnecting user
+        // loses their own history too, by design: a returning client cannot be
+        // told from a new one.
+        bool partial = (gpServerData->client.console.cmdlen > 0);
 #ifdef _USE_ESC_SEQ
-        gpServerData->client.console.escape = 0;
-        gpServerData->client.console.escape_seq = 0;
+        if (gpServerData->client.console.escape != 0) {
+            partial = true;
+        }
 #endif
-        gpServerData->client.console.lastChar = 0;
-        microrl_set_echo(&gpServerData->client.console, echoOn);
+        if (partial) {
+            // SYSTem:ECHO's setting outlives a connection (it always has: the
+            // console is shared), so it survives the reset too.
+            int echoOn = gpServerData->client.console.echoOn;
+            ConsoleInit();
+#ifdef _USE_ESC_SEQ
+            gpServerData->client.console.escape = 0;
+            gpServerData->client.console.escape_seq = 0;
+#endif
+            gpServerData->client.console.lastChar = 0;
+            microrl_set_echo(&gpServerData->client.console, echoOn);
+        }
+        microrl_clear_history(&gpServerData->client.console);
         gConsoleGeneration = generation;
     }
 

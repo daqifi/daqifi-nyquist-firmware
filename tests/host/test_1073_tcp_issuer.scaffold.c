@@ -235,6 +235,12 @@ STUB void ConsoleInit(void) {
     gLine[0] = '\0';
     gHist[0] = '\0';
 }
+/* As the real microrl_clear_history (pinned on the real microrl.c by
+ * test_1265_microrl_line_done.c): the history only. */
+STUB void microrl_clear_history(microrl_t *c) {
+    (void) c;
+    gHist[0] = '\0';
+}
 STUB void microrl_insert_char(microrl_t *c, int ch) {
     if (gInsertedLen + 1 < sizeof gInserted) {
         gInserted[gInsertedLen++] = (char) ch;
@@ -423,6 +429,8 @@ TEST(a_clean_line_boundary_still_forgets_the_closed_clients_history) {
     receive("\x1b[A\r");                    /* B: up-arrow, then CR */
     ASSERT_TRUE(strcmp(gLastLine, "") == 0);
     ASSERT_EQ(gServer.client.console.echoOn, -1);   /* the setting survives */
+    /* ...and ONLY the history: no full reset, so B's echo is byte-identical */
+    ASSERT_EQ(gConsoleInits, 0);
 }
 
 TEST(a_live_client_keeps_its_own_history) {

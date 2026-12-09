@@ -32,6 +32,7 @@ static int gExecs;
 static int gPromptBeforeDone;   /* was the prompt already printed at line_done */
 static int gPrintedAfterDone;   /* bytes printed after line_done               */
 static int gSawDone;
+static char gLastExec[64];      /* the line the last execute ran (fw#1411) */
 
 static const char *prompt_after_exec(void);
 
@@ -53,7 +54,11 @@ static void print_cb(microrl_t *c, size_t len, const char *data) {
 }
 
 static int exec_cb(microrl_t *c, size_t len, const char *data) {
-    (void) c; (void) len; (void) data;
+    (void) c;
+    size_t n = len < sizeof gLastExec - 1 ? len : sizeof gLastExec - 1;
+    memcpy(gLastExec, data, n);
+    gLastExec[n] = '\0';
+    gLastExec[strcspn(gLastExec, "\r\n")] = '\0';   /* microrl appends ENDL */
     gExecs++;
     log_add("<EXEC>");
     return 1;
@@ -72,6 +77,7 @@ static microrl_t gRl;
 static void start(int echoOn, int withDone) {
     memset(gLog, 0, sizeof gLog);
     gDone = gExecs = gPromptBeforeDone = gPrintedAfterDone = gSawDone = 0;
+    gLastExec[0] = '\0';
     memset(&gRl, 0, sizeof gRl);
     /* a stale callback in a reused struct: microrl_init must clear it */
     gRl.line_done = (MicrorlLineDoneFxn) done_cb;
@@ -171,6 +177,45 @@ TEST(a_console_with_no_line_done_callback_behaves_as_before) {
     ASSERT_TRUE(at("DAQIFI> ") != NULL);
 }
 
+/* fw#1411: microrl_clear_history forgets the history, and only the history.
+ * The control first: without a clear, up-arrow + CR re-runs the last line
+ * (so the clear case below is not vacuous). */
+TEST(up_arrow_recalls_the_previous_line) {
+    start(0, 0);
+    feed("*IDN?\r");
+    feed("\x1b[A\r");
+    ASSERT_EQ(gExecs, 2);
+    ASSERT_TRUE(strcmp(gLastExec, "*IDN?") == 0);
+}
+
+TEST(a_cleared_history_recalls_nothing) {
+    start(0, 0);
+    feed("*IDN?\r");
+    microrl_clear_history(&gRl);
+    feed("\x1b[A\r");
+    ASSERT_EQ(gExecs, 2);                    /* microrl executes every line */
+    ASSERT_TRUE(strcmp(gLastExec, "") == 0); /* ...and this one is empty */
+}
+
+/* the terminal is left where it was: after a clear, the next typed character
+ * echoes exactly as it would have without one (no prompt reprint) */
+TEST(clearing_the_history_leaves_the_echo_byte_identical) {
+    char without[256], with[256];
+    start(0, 0);
+    feed("*IDN?\r");
+    memset(gLog, 0, sizeof gLog);
+    feed("*E");
+    snprintf(without, sizeof without, "%s", gLog);
+    start(0, 0);
+    feed("*IDN?\r");
+    microrl_clear_history(&gRl);
+    memset(gLog, 0, sizeof gLog);
+    feed("*E");
+    snprintf(with, sizeof with, "%s", gLog);
+    ASSERT_TRUE(strcmp(with, without) == 0);
+    ASSERT_TRUE(strcmp(with, "*E") == 0);
+}
+
 int main(void) {
     RUN(line_done_runs_after_execute_and_after_the_prompt_usb_console);
     RUN(line_done_runs_after_execute_and_after_the_prompt_tcp_console);
@@ -179,5 +224,8 @@ int main(void) {
     RUN(no_line_done_before_the_line_is_complete);
     RUN(line_done_still_runs_when_echo_is_off_and_the_prompt_is_not_printed);
     RUN(a_console_with_no_line_done_callback_behaves_as_before);
+    RUN(up_arrow_recalls_the_previous_line);
+    RUN(a_cleared_history_recalls_nothing);
+    RUN(clearing_the_history_leaves_the_echo_byte_identical);
     return TEST_SUMMARY();
 }

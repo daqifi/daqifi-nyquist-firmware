@@ -40,7 +40,16 @@ GUARD = "if (pThis->line_done != NULL)"
 CLEAR = "    // Start the next line\n    microrl_clear(pThis);\n"
 
 # (name, [(old, new), ...], case that must go red). Each `old` must occur once.
+HIST_CLEAR = "\tpThis->ring_hist.end = 0;\n"
 MUTANTS = (
+    ("clear_history_keeps_the_ring",     # the clear does nothing at all
+     [("\tmemset(pThis->ring_hist.ring_buf, 0, _RING_HISTORY_LEN);\n"
+       "\tpThis->ring_hist.begin = 0;\n" + HIST_CLEAR +
+       "\tpThis->ring_hist.cur = 0;\n", "")],
+     "a_cleared_history_recalls_nothing"),
+    ("clear_history_moves_the_terminal",
+     [(HIST_CLEAR, HIST_CLEAR + "\tpThis->terminalPos = 0;\n")],
+     "clearing_the_history_leaves_the_echo_byte_identical"),
     ("line_done_never_called",
      [(CALL, "(void) 0;")],
      "line_done_runs_after_execute_and_after_the_prompt_usb_console"),

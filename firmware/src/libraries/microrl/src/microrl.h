@@ -127,6 +127,13 @@ void microrl_init (microrl_t* pThis, MicrorlPrintFxn print);
 // echo mode will enabled after user press Enter.
 void microrl_set_echo (microrl_t* pThis, int echoOn);
 
+// DAQiFi modification (fw#1411): forget the command history, and nothing else --
+// the line, cursor and terminal position are left as they are, so the next
+// echo prints exactly what it would have. microrl_init clears the history the
+// same way (it calls this). A console shared by successive clients calls it
+// when the client changes, so one client's up-arrow cannot recall another's.
+void microrl_clear_history (microrl_t * pThis);
+
 // set pointer to callback complition func, that called when user press 'Tab'
 // callback func description:
 //   param: argc - argument count, argv - pointer array to token string

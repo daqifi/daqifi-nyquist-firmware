@@ -410,15 +410,23 @@ inline static void microrl_clear(microrl_t* pThis)
 }
 
 //*****************************************************************************
-void microrl_init (microrl_t * pThis, MicrorlPrintFxn print) 
+// DAQiFi modification (fw#1411): the history reset, shared with microrl_init.
+void microrl_clear_history (microrl_t * pThis)
 {
-	memset(pThis->cmdline, 0, _COMMAND_LINE_LEN);
 #ifdef _USE_HISTORY
 	memset(pThis->ring_hist.ring_buf, 0, _RING_HISTORY_LEN);
 	pThis->ring_hist.begin = 0;
 	pThis->ring_hist.end = 0;
 	pThis->ring_hist.cur = 0;
+#else
+	(void) pThis;
 #endif
+}
+
+void microrl_init (microrl_t * pThis, MicrorlPrintFxn print) 
+{
+	memset(pThis->cmdline, 0, _COMMAND_LINE_LEN);
+	microrl_clear_history (pThis);
 	pThis->cmdlen =0;
 	pThis->dataCursor = 0;
     pThis->terminalPos = 0;

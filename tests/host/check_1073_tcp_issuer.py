@@ -86,11 +86,11 @@ MUTANTS = (
      "",
      "a_live_issuer_gets_its_reply"),
     ("c_partial_line_kept",
-     "        ConsoleInit();\n",
+     "            ConsoleInit();\n",
      "",
      "a_partial_line_from_a_closed_client_is_discarded_for_the_next"),
     ("c_echo_setting_lost",
-     "        microrl_set_echo(&gpServerData->client.console, echoOn);\n",
+     "            microrl_set_echo(&gpServerData->client.console, echoOn);\n",
      "",
      "a_partial_line_from_a_closed_client_is_discarded_for_the_next"),
     ("c_reset_on_every_chunk",
@@ -98,12 +98,12 @@ MUTANTS = (
      "    if (1) {",
      "a_live_client_keeps_its_own_history"),
     ("c_history_kept_at_a_clean_boundary",
-     "        int echoOn = gpServerData->client.console.echoOn;\n"
-     "        ConsoleInit();\n",
-     "        int echoOn = gpServerData->client.console.echoOn;\n"
-     "        if (gpServerData->client.console.cmdlen > 0) {\n"
-     "            ConsoleInit();\n"
-     "        }\n",
+     "        microrl_clear_history(&gpServerData->client.console);\n",
+     "",
+     "a_clean_line_boundary_still_forgets_the_closed_clients_history"),
+    ("c_full_reset_at_a_clean_boundary",
+     "        if (partial) {",
+     "        if (1) {",
      "a_clean_line_boundary_still_forgets_the_closed_clients_history"),
     ("refusal_removed",
      "    if (SCPI_IssuerGone(context)) {\n"
@@ -192,12 +192,14 @@ MUTANTS = (
      "    return gpServerData->client.clientSocket >= 0;\n",
      "a_reader_preempted_between_its_two_loads_never_sees_the_old_connection_current"),
     ("c_escape_state_kept",
-     "        gpServerData->client.console.escape = 0;\n"
-     "        gpServerData->client.console.escape_seq = 0;\n",
+     "            gpServerData->client.console.escape = 0;\n"
+     "            gpServerData->client.console.escape_seq = 0;\n",
      "",
      "an_unfinished_escape_from_a_closed_client_does_not_eat_the_next_clients_input"),
-    ("c_escape_alone_not_cleared",
-     "        gpServerData->client.console.escape = 0;\n",
+    ("c_escape_not_partial_input",
+     "        if (gpServerData->client.console.escape != 0) {\n"
+     "            partial = true;\n"
+     "        }\n",
      "",
      "an_escape_alone_from_a_closed_client_is_cleared_too"),
     ("refusal_ignores_the_issuer",
