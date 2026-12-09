@@ -1316,6 +1316,27 @@ void Streaming_EmitSessionSummary(void);
  * cardinality. */
 void Streaming_ReportEncoderSampleLoss(uint32_t samples);
 
+/**
+ * #1390: the stats epoch. Advanced by every Streaming_ClearStats(); every AIN
+ * and DIO sample is stamped with it when produced (statsEpoch in
+ * AInPublicSampleList_t / DIOSample), so a sample queued before a mid-stream
+ * SYSTem:STReam:STATS:CLEar is not booked into the new stats' StopDiscarded*.
+ */
+uint8_t Streaming_StatsEpoch(void);
+
+/**
+ * #1390: an encoder calls one of these, with the sample's statsEpoch, for
+ * each AIN sample / DIO element whose bytes it has COMMITTED to the packet
+ * being built -- after its pop succeeded and its bytes were kept, never on a
+ * drop, eviction or encode-failure path (those book their own loss). If STOP
+ * then makes the host-facing write abandon the packet, those samples are
+ * booked into StopDiscardedSamples / StopDiscardedDioSamples. Takes the stamp
+ * rather than the sample because some encoders free the sample before its
+ * bytes are known to be kept. Streaming (encoder) task only.
+ */
+void Streaming_NoteAinEncoded(uint8_t sampleStatsEpoch);
+void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch);
+
 // #388 — Compile-time profiling counters for the PB streaming hot path.
 // When enabled, instruments encoder + USB write paths with _CP0_GET_COUNT()
 // cycle measurements.  Off by default in production: enable here for a

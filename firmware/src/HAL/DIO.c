@@ -523,6 +523,7 @@ void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples) {
             streamingSample.Mask = latest->Mask;
             streamingSample.Values = latest->Values;
             streamingSample.Timestamp = latest->Timestamp;
+            streamingSample.statsEpoch = Streaming_StatsEpoch();  // #1390
             if (!DIOSampleList_PushBack(
                     streamingSamples,
                     (const DIOSample*) &streamingSample)) {

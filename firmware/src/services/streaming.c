@@ -698,6 +698,46 @@ static TaskHandle_t gStreamingTaskHandle;
  * the compiler from caching the value across loop iterations.
  * No RMW: writes are unconditional 0 or 1, no |= or &=. */
 static volatile uint32_t gStreamingTaskInCritical = 0;
+
+/* #1390: the stats epoch. Streaming_ClearStats() advances it in the same
+ * critical section that zeroes gStreamStats, and every AIN/DIO sample is
+ * stamped with it when produced (AInPublicSampleList_t.statsEpoch,
+ * DIOSample.statsEpoch). A sample counts toward StopDiscarded* only while its
+ * stamp still equals this value: no clear has happened since the sample was
+ * produced, so its TotalSamplesStreamed increment belongs to the same stats
+ * and StopDiscardedSamples can never exceed TotalSamplesStreamed. A sample
+ * queued before a mid-stream STATS:CLEar belongs to the cleared stats.
+ * uint8_t: a single aligned byte, so reads need no critical section; a
+ * sample cannot outlive 256 clears in a queue drained every encoder pass. */
+static volatile uint8_t gStatsEpoch = 0u;
+
+/* #1390: samples the encoder committed to the packet it is building, counted
+ * only while their stamp matches gStatsEpoch, and the epoch the packet began
+ * in. Written and read only on the streaming (encoder) task -- the encoders
+ * call Streaming_NoteAinEncoded / Streaming_NoteDioEncoded from inside
+ * Streaming_Tasks' encode step -- so no critical section. Booked into
+ * StopDiscarded* only when STOP makes the host-facing write abandon the
+ * packet (STREAM_WRITE_RETURN_STOPPED), and only if no clear happened since
+ * the packet began. */
+static uint32_t gPacketAinNoted = 0u;
+static uint32_t gPacketDioNoted = 0u;
+static uint8_t  gPacketEpoch = 0u;
+
+uint8_t Streaming_StatsEpoch(void) {
+    return gStatsEpoch;
+}
+
+void Streaming_NoteAinEncoded(uint8_t sampleStatsEpoch) {
+    if (sampleStatsEpoch == gStatsEpoch) {
+        gPacketAinNoted++;
+    }
+}
+
+void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch) {
+    if (sampleStatsEpoch == gStatsEpoch) {
+        gPacketDioNoted++;
+    }
+}
 static volatile uint32_t gDeferredTaskInCritical = 0;
 
 // Sine wave period for test pattern 6: 256 samples per cycle.
@@ -1295,7 +1335,8 @@ void _Streaming_Deferred_Interrupt_Task(void) {
             // Mapping was built at stream start; packed index j maps to
             // board config index via gChannelMapping.configIndices[j].
             const AInChannelMapping* mapping = &gChannelMapping;
-            pPublicSampleList->channelCount = mapping->count;
+            pPublicSampleList->channelCount = (uint8_t)mapping->count;
+            pPublicSampleList->statsEpoch = gStatsEpoch;  // #1390
             pPublicSampleList->validMask = 0;
             // #717 (audit #722 fix 2): stamp the packet with the deterministic
             // per-tick trigStamp computed above, UNCONDITIONALLY and up front.
@@ -2709,23 +2750,47 @@ void Streaming_ReportEncoderSampleLoss(uint32_t samples) {
  * tick between the stop-side drain and the next start).  Both pops are
  * 0-tick non-blocking (AINSAMPLE_/DIOSAMPLE_QUEUE_TICKS_TO_WAIT == 0).
  */
+/* #1390 (audit r1, F2): STOP made the host-facing write give up on a packet
+ * that was already encoded (Streaming_WriteWithRetry returned
+ * STREAM_WRITE_RETURN_STOPPED). Its samples were popped and freed by the
+ * encoder, so the session drain cannot see them, yet they are in
+ * totalSamplesStreamed and the host never receives them. Book them here.
+ * Every writeFn is all-or-nothing and STOPPED is returned only after a
+ * failed attempt, so none of the packet's bytes reached the ring: the host
+ * gets no fragment of it. Skipped if a STATS:CLEar landed since the packet
+ * began, because its samples then belong to the cleared stats. Streaming
+ * task only. */
+static void Streaming_BookAbandonedPacket(void) {
+    taskENTER_CRITICAL();
+    if (gPacketEpoch == gStatsEpoch) {
+        gStreamStats.stopDiscardedSamples += gPacketAinNoted;
+        gStreamStats.stopDiscardedDioSamples += gPacketDioNoted;
+    }
+    taskEXIT_CRITICAL();
+}
+
 static void Streaming_DrainSessionSampleQueues(void) {
-    /* #1390: count what is discarded. Every AIN entry here was counted in
+    /* #1390: count what is discarded. An AIN entry here was counted in
      * totalSamplesStreamed when it was queued and will now never be sent,
      * so without this a host saw TotalSamplesStreamed exceed the records it
      * received by up to one queue depth, with every drop counter at 0.
      * Booked into the CURRENT stats: at Stop that is the ending session's,
      * and Streaming_Start runs this drain before Streaming_ClearStats, so a
      * straggler pushed after the Stop-side drain is still booked to the
-     * session that queued it. A NULL entry was never a sample and is not
-     * counted. */
+     * session that queued it. Only an entry stamped with the current
+     * gStatsEpoch is counted: one queued before a mid-stream STATS:CLEar was
+     * counted in the stats that clear zeroed, so counting it here would let
+     * StopDiscardedSamples exceed TotalSamplesStreamed (audit r1, F1). A
+     * NULL entry was never a sample and is not counted. */
     uint32_t ainDiscarded = 0u;
     uint32_t dioDiscarded = 0u;
     AInPublicSampleList_t* pStaleAin;
     while (AInSampleList_PopFront(&pStaleAin)) {
         if (pStaleAin != NULL) {
+            if (pStaleAin->statsEpoch == gStatsEpoch) {
+                ainDiscarded++;
+            }
             AInSampleList_FreeToPool(pStaleAin);
-            ainDiscarded++;
         }
     }
     tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
@@ -2733,7 +2798,9 @@ static void Streaming_DrainSessionSampleQueues(void) {
         DIOSample staleDio;
         while (DIOSampleList_PopFront(&pBd->DIOSamples, &staleDio)) {
             // discard — belongs to the previous session
-            dioDiscarded++;
+            if (staleDio.statsEpoch == gStatsEpoch) {
+                dioDiscarded++;
+            }
         }
     }
     if ((ainDiscarded | dioDiscarded) != 0u) {
@@ -3718,6 +3785,7 @@ void Streaming_ClearStats(void) {
     // for the duration of the clear.
     taskENTER_CRITICAL();
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
+    gStatsEpoch++;  // #1390: samples queued before this belong to the cleared stats
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018 — same critical section as its raw twin
@@ -4279,6 +4347,10 @@ void streaming_Task(void) {
         size_t sdHdrReserve = (hasSD && gSdFirstFileHeaderPending)
                             ? (size_t)gSdHeaderLen : 0u;
         packetSize = 0;
+        /* #1390: a new packet -- see Streaming_BookAbandonedPacket. */
+        gPacketAinNoted = 0u;
+        gPacketDioNoted = 0u;
+        gPacketEpoch = gStatsEpoch;
         for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
             bool ainNow = !AInSampleList_IsEmpty();
             bool dioNow = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
@@ -4523,7 +4595,10 @@ void streaming_Task(void) {
                     LOG_E_SESSION(LOG_SESSION_USB_DROP,
                         "Streaming: USB write gave up - interface dead (10 s) or packet larger than the USB ring (#1021)");
                 }
-                // else: usbWr == packetSize (success) or STOPPED (stop-abort).
+                else if (usbWr == STREAM_WRITE_RETURN_STOPPED) {
+                    Streaming_BookAbandonedPacket();  // #1390
+                }
+                // else: usbWr == packetSize (success).
             } else if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd) {
                 // Multi-output: keep per-output all-or-nothing drop (unchanged —
                 // SD path below already backpressures via WriteWithRetry).
@@ -4589,8 +4664,12 @@ void streaming_Task(void) {
                     LOG_E_SESSION(LOG_SESSION_WIFI_DROP,
                         "Streaming: WiFi write gave up - interface dead (10 s) or packet larger than the WiFi ring (#1021)");
                 }
-                // else: wifiWr == packetSize (success) or
-                //       STREAM_WRITE_RETURN_STOPPED (stop-abort, no bookkeeping).
+                else if (wifiWr == STREAM_WRITE_RETURN_STOPPED) {
+                    /* stop-abort: no drop bookkeeping, but #1390 books the
+                     * packet's samples as discarded by the stop. */
+                    Streaming_BookAbandonedPacket();
+                }
+                // else: wifiWr == packetSize (success).
             }
             if (hasSD) {
                 if (gSdFirstFileHeaderPending) {
@@ -4645,8 +4724,11 @@ void streaming_Task(void) {
                     else if (wr == packetSize) {
                         Streaming_SdFirstDataWritten(sdSize, packetSize);
                     }
-                    /* else: wr == STREAM_WRITE_RETURN_STOPPED (stop-abort,
-                     *       intentional, no bookkeeping). */
+                    else if (wr == STREAM_WRITE_RETURN_STOPPED) {
+                        /* stop-abort: intentionally no drop bookkeeping, but
+                         * #1390 books the packet's samples as discarded. */
+                        Streaming_BookAbandonedPacket();
+                    }
                 }
             }
 
