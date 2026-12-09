@@ -817,9 +817,15 @@ static uint32_t gConsoleGeneration = 0;
 // chunk runs, and is not re-armed again until that chunk is drained.
 //
 // When the connection is closed or replaced mid-chunk, the rest of the chunk
-// belonged to the old client: it is dropped, not executed, so none of its
-// output can reach a newer client.  The partial line that leaves in the
-// console is discarded when the next connection's bytes arrive; otherwise the
+// still executes, as it did when recv() was re-armed only after the chunk: the
+// host cannot tell a reset from an orderly close (the WINC firmware reports a
+// FIN, half-close included, as SOCK_ERR_CONN_ABORTED, not SOCK_ERR_NO_ERROR --
+// measured, PR #1406), and a client that half-closes has finished SENDING, not
+// withdrawn what it sent.  None of that output reaches a newer client: every
+// write is bound to the connection that issued it (ExecWrite, the SD reply's
+// replyGeneration), and refused once that connection is gone.  The partial
+// line left in the console is discarded when the next connection's bytes
+// arrive; otherwise the
 // new client's first command would be appended to it.  The console is reset
 // ONLY then: a reset zeroes microrl's terminal position, so the next echo
 // reprints the prompt first (microrl.c, the terminalPos == 0 redraw), and a
@@ -889,9 +895,6 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
 
     gExecGeneration = generation;
     for (size_t j = 0; j < len; ++j) {
-        if (!wifi_tcp_server_ConnIsCurrent(generation)) {
-            break;
-        }
         microrl_insert_char(&gpServerData->client.console, gRxProcessBuffer[j]);
     }
     return true;

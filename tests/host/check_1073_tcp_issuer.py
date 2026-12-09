@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""fw#1073 (PR #1406): run the REAL text of the four guards against host
+"""fw#1073 (PR #1406): run the REAL text of the #1073 changes against host
 stand-ins, then each MUTANT of that text, and require the NAMED case to go red.
 
 Extracts, verbatim and by balanced braces (`hash_function.extract`, the rule the
 #1160/#1265 tests use), from wifi_tcp_server.c: ContextIsTcp, ConnIsCurrent, PublishAccepted,
 GetIssuerGeneration, DrainPendingBufferReset, WriteBufferChecked, WriteBuffer,
 WriteBufferFor, ExecWrite, SCPI_TCP_Write, microrl_echo and ProcessReceivedBuff;
-from SCPIInterface.c: SCPI_IssuerGone and SCPI_DispatchEnter; from
+from SCPIInterface.c: SCPI_DispatchEnter; from
 app_freertos.c: the SD reply writers and sd_card_manager_DataReadyCB. They are
 spliced into `test_1073_tcp_issuer.scaffold.c`.
 
-Why on the host: on the device the guards mask each other (the dispatch
-refusal stops a closed client's later commands, so neither the backlog drop nor
-the write gate can be shown alone), and the refusal's own bench row loses most
-of its sessions to an unrelated WINC effect. See the scaffold's header.
+Why on the host: a close can be injected at an exact point (between two
+loads, inside a write, during a retry wait), which the device cannot do on
+demand, and the bench rows lose sessions to an unrelated WINC effect. A closed
+client's later commands RUN, as on main; output safety rests on the write
+binding alone, and each writer has its own unbind mutant. See the scaffold.
 
   python3 check_1073_tcp_issuer.py              # baseline + mutants
   python3 check_1073_tcp_issuer.py --out BIN    # also publish the binary
@@ -48,8 +49,7 @@ SOURCES = (
       "static void microrl_echo(",
       "bool wifi_tcp_server_ProcessReceivedBuff(")),
     (os.path.join(FW, "SCPI", "SCPIInterface.c"),
-     ("static bool SCPI_IssuerGone(",
-      "scpi_bool_t SCPI_DispatchEnter(")),
+     ("scpi_bool_t SCPI_DispatchEnter(",)),
     (os.path.join(SRC, "app_freertos.c"),
      ("static size_t sd_reply_write_usb(",
       "static size_t sd_reply_write_tcp(",
@@ -60,12 +60,28 @@ SCAFFOLD = os.path.join(HERE, "test_1073_tcp_issuer.scaffold.c")
 # (name, old text, new text, case that must go red). Each `old` must occur
 # exactly once in the extracted text.
 MUTANTS = (
-    ("a_backlog_fed_after_close",
+    ("a_backlog_dropped_after_close",
+     "    for (size_t j = 0; j < len; ++j) {\n",
+     "    for (size_t j = 0; j < len; ++j) {\n"
      "        if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n"
      "            break;\n"
      "        }\n",
-     "",
-     "the_rest_of_a_chunk_is_not_fed_once_its_client_is_closed"),
+     "the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody"),
+    ("refusal_reinstated",
+     "    if (SCPI_DispatchUncounted(context)) {\n",
+     "    if (wifi_tcp_server_ContextIsTcp(context) &&\n"
+     "        !wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration())) {\n"
+     "        context->cmd_error = TRUE;\n        return FALSE;\n    }\n"
+     "    if (SCPI_DispatchUncounted(context)) {\n",
+     "a_tcp_command_whose_issuer_is_gone_runs_as_on_main"),
+    ("echo_unbound",
+     "    ExecWrite(text, textLen);",
+     "    wifi_tcp_server_WriteBuffer(text, textLen);",
+     "the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody"),
+    ("tcp_write_unbound",
+     "    return SCPI_WriteWithRetry(ExecWrite, data, len);",
+     "    return SCPI_WriteWithRetry(wifi_tcp_server_WriteBuffer, data, len);",
+     "a_reply_whose_issuer_closes_inside_the_write_reaches_nobody"),
     ("a_recv_not_rearmed_before_the_chunk",
      "        int16_t rc = recv(",
      "        int16_t rc = SOCK_ERR_NO_ERROR; (void) recv; if (0) recv(",
@@ -105,28 +121,6 @@ MUTANTS = (
      "        if (partial) {",
      "        if (1) {",
      "a_clean_line_boundary_still_forgets_the_closed_clients_history"),
-    ("refusal_removed",
-     "    if (SCPI_IssuerGone(context)) {\n"
-     "        context->cmd_error = TRUE;\n"
-     "        return FALSE;\n"
-     "    }\n",
-     "    (void) SCPI_IssuerGone(context);\n",
-     "a_tcp_command_whose_issuer_is_gone_is_refused_silently"),
-    ("refusal_pushes_an_error",
-     "        context->cmd_error = TRUE;\n        return FALSE;",
-     "        context->cmd_error = TRUE;\n"
-     "        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);\n"
-     "        return FALSE;",
-     "a_tcp_command_whose_issuer_is_gone_is_refused_silently"),
-    ("refusal_without_cmd_error",
-     "        context->cmd_error = TRUE;\n        return FALSE;",
-     "        return FALSE;",
-     "a_tcp_command_whose_issuer_is_gone_is_refused_silently"),
-    ("refusal_applies_to_usb_too",
-     "    return wifi_tcp_server_ContextIsTcp(context) &&\n"
-     "           !wifi_tcp_server_ConnIsCurrent(",
-     "    return (void) wifi_tcp_server_ContextIsTcp, !wifi_tcp_server_ConnIsCurrent(",
-     "a_usb_command_is_never_refused_for_the_tcp_issuer"),
     ("w_under_lock_check_removed",
      "    if (pGeneration != NULL) {\n"
      "        if (!wifi_tcp_server_ConnIsCurrent(*pGeneration)) {\n"
@@ -202,10 +196,6 @@ MUTANTS = (
      "        }\n",
      "",
      "an_escape_alone_from_a_closed_client_is_cleared_too"),
-    ("refusal_ignores_the_issuer",
-     "!wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());",
-     "false;",
-     "a_tcp_command_whose_issuer_is_gone_is_refused_silently"),
 )
 
 

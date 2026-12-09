@@ -8,21 +8,24 @@
  *
  * WHY HOST CASES. recv() is re-armed before a received chunk executes, so the
  * client can be closed -- and a successor accepted -- while its chunk is still
- * running. Four guards handle that, and on the device they mask each other:
- * the dispatch refusal stops every later command of a closed client's line, so
- * a bench row cannot show what the backlog drop (a) or the write gate (b)
- * add on their own (both mutants SURVIVED the bench rows), and the refusal's
- * own bench row is dominated by an unrelated WINC session loss. Here each
- * guard runs alone against a close injected at an exact point.
+ * running. The rest of that chunk still runs, as on main (the host cannot tell
+ * a half-close from a reset), so every byte it writes must be refused by the
+ * write binding alone. A bench row cannot place a close at an exact access,
+ * and loses sessions to an unrelated WINC effect; here a close is injected at
+ * exactly the point each case names.
  *
- *   (a) ProcessReceivedBuff stops feeding a chunk once its connection is gone;
+ *   (a) ProcessReceivedBuff feeds the WHOLE chunk even once its connection is
+ *       gone, as main does (the WINC reports an orderly close and a reset
+ *       alike, so a half-closed client's commands must still run) -- and
+ *       nothing that rest of the chunk writes reaches the successor;
  *   (b) ExecWrite (replies and echo) writes nothing for a gone connection, and
  *       SCPI_TCP_Write does not even enter the retry loop;
  *   (c) a closed connection's partial line and history are discarded when the next
  *       connection's bytes arrive, keeping the SYSTem:ECHO setting;
- *   (refusal) SCPI_DispatchEnter refuses a TCP command whose issuer is gone:
- *       no callback, no error pushed, nothing counted -- and refuses nothing
- *       on USB or for a live issuer.
+ *   (dispatch) SCPI_DispatchEnter does NOT refuse a TCP command whose issuer
+ *       is gone: it runs, as on main. Output safety rests on the write binding
+ *       alone, which the (b), (write) and (SD reply) cases pin with no input-
+ *       side guard in front of them.
  *   (write) WriteBufferFor queues nothing for a connection that is gone,
  *       checked under the write mutex: a close that lands between a caller's
  *       own check and the lock cannot let its bytes into the successor's ring,
@@ -360,11 +363,27 @@ static void receive(const char *chunk) {
 }
 
 /* (a) */
-TEST(the_rest_of_a_chunk_is_not_fed_once_its_client_is_closed) {
+/* Line 1 closes A and accepts B; every later line of A's chunk then runs and
+ * replies + echoes, as its own execution would. */
+static int gLinesSeen;
+static void close_first_then_reply(void) {
+    if (gLinesSeen++ == 0) {
+        close_and_accept_successor();
+        return;
+    }
+    microrl_echo(&gServer.client.console, 5, "hello");
+    SCPI_TCP_Write(&gTcpCtx, "reply", 5);
+}
+
+TEST(the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody) {
     reset();
-    gOnLine = close_and_accept_successor;      /* closed while line 1 runs */
-    receive("*ESE 1\r*ESE 77\r");
-    ASSERT_TRUE(strcmp(gInserted, "*ESE 1\r") == 0);
+    gLinesSeen = 0;
+    gOnLine = close_first_then_reply;          /* closed while line 1 runs */
+    receive("*ESE 1\r*ESE 77\r*IDN?\r");
+    ASSERT_TRUE(strcmp(gInserted, "*ESE 1\r*ESE 77\r*IDN?\r") == 0);
+    ASSERT_EQ(gLinesSeen, 3);                   /* every line of A's ran */
+    ASSERT_EQ(gWrites, 0);                      /* ...and wrote nothing for B */
+    ASSERT_EQ(gRingLen, 0u);
 }
 
 TEST(a_whole_chunk_is_fed_while_its_client_stays) {
@@ -387,6 +406,18 @@ TEST(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer) {
     receive("*IDN?\r");
     ASSERT_EQ(gWrites, 0);
     ASSERT_EQ(gRingLen, 0u);
+}
+
+/* The close lands INSIDE the reply's write -- after SCPI_TCP_Write's own
+ * issuer check passed, just before the write takes wMutex: only ExecWrite's
+ * binding stands between the reply and the successor. */
+TEST(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody) {
+    reset();
+    gExecGeneration = 7;
+    gOnTake = close_and_accept_successor;
+    SCPI_TCP_Write(&gTcpCtx, "reply", 5);
+    ASSERT_EQ(gServer.client.clientSocket, 1);  /* B accepted meanwhile */
+    ASSERT_EQ(gRingLen, 0u);                    /* and got none of A's reply */
 }
 
 TEST(a_closed_issuer_does_not_enter_the_write_retry_loop) {
@@ -442,15 +473,13 @@ TEST(a_live_client_keeps_its_own_history) {
 }
 
 /* the dispatch refusal */
-TEST(a_tcp_command_whose_issuer_is_gone_is_refused_silently) {
+TEST(a_tcp_command_whose_issuer_is_gone_runs_as_on_main) {
     reset();
+    gUncountedAnswer = true;
     gExecGeneration = 7;
     close_and_accept_successor();
-    ASSERT_EQ(SCPI_DispatchEnter(&gTcpCtx), FALSE);
-    ASSERT_EQ(gTcpCtx.cmd_error, TRUE);         /* no -108 from processCommand */
-    ASSERT_EQ(gErrorPushes, 0);                 /* the queue now serves B */
-    ASSERT_EQ(gUncountedCalls, 0);              /* refused before the gate */
-    ASSERT_EQ(gGatedCalls, 0);
+    ASSERT_EQ(SCPI_DispatchEnter(&gTcpCtx), TRUE);
+    ASSERT_EQ(gTcpCtx.cmd_error, FALSE);
 }
 
 TEST(a_tcp_command_from_a_live_issuer_is_dispatched) {
@@ -584,15 +613,16 @@ TEST(an_escape_alone_from_a_closed_client_is_cleared_too) {
 }
 
 int main(void) {
-    RUN(the_rest_of_a_chunk_is_not_fed_once_its_client_is_closed);
+    RUN(the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody);
     RUN(a_whole_chunk_is_fed_while_its_client_stays);
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
+    RUN(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody);
     RUN(a_closed_issuer_does_not_enter_the_write_retry_loop);
     RUN(a_live_issuer_gets_its_reply);
     RUN(a_partial_line_from_a_closed_client_is_discarded_for_the_next);
     RUN(a_clean_line_boundary_still_forgets_the_closed_clients_history);
     RUN(a_live_client_keeps_its_own_history);
-    RUN(a_tcp_command_whose_issuer_is_gone_is_refused_silently);
+    RUN(a_tcp_command_whose_issuer_is_gone_runs_as_on_main);
     RUN(a_tcp_command_from_a_live_issuer_is_dispatched);
     RUN(a_usb_command_is_never_refused_for_the_tcp_issuer);
     RUN(a_write_for_a_connection_closed_before_the_lock_queues_nothing);
