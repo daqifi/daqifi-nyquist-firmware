@@ -1229,6 +1229,15 @@ TEST(stray_parameter_on_empty_query_after_a_success_keeps_its_flushed_separator)
     ASSERT_CAPTURE_EQ("OK;\r\n" PARAM_NOT_ALLOWED_LINE);
 }
 
+TEST(stray_parameter_after_a_self_terminated_reply_closes_the_flushed_separator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* The previous reply closed its own line, so the line was CLOSED when
+     * this unit began; its ';' then reopened it. Withdrawing to the state
+     * before the unit would glue the error onto that ';'. */
+    FeedLine(&ctx, "TEST:SELFTERM?;:TEST:EMPTY? 123");
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY ";\r\n" PARAM_NOT_ALLOWED_LINE);
+}
+
 /* ---- #1403 T4: the line is tracked from the bytes WRITTEN -------------- */
 
 TEST(short_write_tracks_the_bytes_written_not_requested) {
@@ -1291,6 +1300,7 @@ int main(void) {
     RUN(stray_parameter_after_payload_keeps_the_payload_and_its_lead);
     RUN(stray_parameter_on_bypass_listing_keeps_the_listing_and_its_lead);
     RUN(stray_parameter_on_empty_query_after_a_success_keeps_its_flushed_separator);
+    RUN(stray_parameter_after_a_self_terminated_reply_closes_the_flushed_separator);
     RUN(short_write_tracks_the_bytes_written_not_requested);
     return test_summary();
 }
