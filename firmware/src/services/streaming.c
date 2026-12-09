@@ -732,6 +732,11 @@ static volatile bool gEpochAliased = false;
  * critical sections; read by Streaming_EpochHorizonResetIfIdle. */
 static volatile bool gEncoderPacketOpen = false;
 
+/* #1390 (audit r4): nonzero while Streaming_DrainSessionSampleQueues runs. A
+ * sample it has popped but not yet booked is retained just as a queued one
+ * is, so the horizon must not move. Written inside critical sections. */
+static volatile uint32_t gDrainActive = 0u;
+
 /* #1390: samples the encoder committed to the packet it is building, and the
  * epoch they were counted in (gPacketNotedEpoch). Only samples stamped with
  * the epoch current at note time are counted; a sample of a NEWER epoch
@@ -780,12 +785,13 @@ void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch) {
 
 /* #1390: if nothing is retained -- no packet open and both sample queues
  * empty -- no live stamp can alias, so move the wrap horizon up to the
- * current epoch and lift any aliasing. CALLER HOLDS taskENTER_CRITICAL, so a
+ * current epoch and lift any aliasing. A running session drain also retains
+ * (gDrainActive). CALLER HOLDS taskENTER_CRITICAL, so a
  * clear cannot land between the emptiness check and the reset. The emptiness
  * checks are 0-tick queue peeks and never block. */
 static void Streaming_EpochHorizonResetIfIdle(void) {
     tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
-    if (!gEncoderPacketOpen && AInSampleList_IsEmpty() &&
+    if (!gEncoderPacketOpen && gDrainActive == 0u && AInSampleList_IsEmpty() &&
             (pBd == NULL || DIOSampleList_IsEmpty(&pBd->DIOSamples))) {
         gOldestLiveEpoch = gStatsEpoch;
         gEpochAliased = false;
@@ -2854,6 +2860,9 @@ static void Streaming_DrainSessionSampleQueues(void) {
      * than the SCPI task that serves STATS:CLEar, and a local total added
      * after the loop could book pre-clear samples into the cleared stats
      * (audit r2). A NULL entry was never a sample and is not counted. */
+    taskENTER_CRITICAL();
+    gDrainActive++;
+    taskEXIT_CRITICAL();
     AInPublicSampleList_t* pStaleAin;
     while (AInSampleList_PopFront(&pStaleAin)) {
         if (pStaleAin != NULL) {
@@ -2869,6 +2878,10 @@ static void Streaming_DrainSessionSampleQueues(void) {
             Streaming_BookStopDiscard(staleDio.statsEpoch, true);
         }
     }
+    taskENTER_CRITICAL();
+    gDrainActive--;
+    Streaming_EpochHorizonResetIfIdle();
+    taskEXIT_CRITICAL();
 }
 
 static void Streaming_Stop(void) {
@@ -2915,6 +2928,23 @@ static void Streaming_Stop(void) {
         // desktop-observed leftover frame exactly one sample period past
         // the prior session's last frame.  A late deferred-task push after
         // this drain is caught by the symmetric drain in Streaming_Start.
+        //
+        // #1390 (audit r4): let the encoder finish the iteration it is in
+        // first. SCPI STOP already waits (#1227) before calling here, but the
+        // benchmark teardowns reach this through Streaming_UpdateState()
+        // directly, and an encoder still mid-packet would race the drain: the
+        // CSV encoder serializes a DIO element it has only peeked, so the
+        // drain could take, and book as discarded, an element the encoder
+        // still ships. Skipped on the encoder task itself (the #397 auto-stop
+        // runs there, between packets). Bounded like #1227's wait; on timeout
+        // the drain proceeds, as it always did.
+        if (xTaskGetCurrentTaskHandle() != gStreamingTaskHandle) {
+            const TickType_t qStart = xTaskGetTickCount();
+            while (!Streaming_TasksAreQuiescent() &&
+                    (xTaskGetTickCount() - qStart) <= pdMS_TO_TICKS(200)) {
+                vTaskDelay(1);
+            }
+        }
         Streaming_DrainSessionSampleQueues();
 
         // #367 diagnostics: snapshot bytes still sitting in the WiFi TCP
