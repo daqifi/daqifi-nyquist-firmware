@@ -25,14 +25,25 @@ size_t Nanopb_Encode(   tBoardData* state,
                         uint8_t* ppBuffer,size_t buffSize);
 
 /**
- * Nanopb_Encode, except that analog_in_port_enabled (if in `fields`) is
- * encoded from `ainEnabledMask` rather than from the runtime config. Used for
- * the SD file header, which must name the channels the SESSION packs into
- * analog_in_data (#1377).
+ * #1377: what the SD file header says about the session it starts, taken from
+ * the channel mapping frozen at stream start (not from the runtime config).
  */
-size_t Nanopb_EncodeWithAinEnabled(tBoardData* state,
+typedef struct {
+    /** analog_in_port_enabled: bit n = board channel n is in analog_in_data. */
+    uint32_t ainEnabledMask;
+    /** digital_port_logged: the session logs the digital port. */
+    bool digitalPortLogged;
+} NanopbSdSession;
+
+/**
+ * Nanopb_Encode for the SD file header: analog_in_port_enabled (if in
+ * `fields`) is encoded from `session` rather than from the runtime config, and
+ * digital_port_logged (if in `fields`) is encoded from `session`, false
+ * included. Nanopb_Encode leaves digital_port_logged absent (#1377).
+ */
+size_t Nanopb_EncodeSdHeader(tBoardData* state,
                         const NanopbFlagsArray* fields,
-                        uint32_t ainEnabledMask,
+                        const NanopbSdSession* session,
                         uint8_t* pBuffer, size_t buffSize);
 
 /**

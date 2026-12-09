@@ -1777,6 +1777,14 @@ uint64_t Streaming_ComputeChannelSelection(const tBoardConfig* pBoardConfig,
  */
 uint64_t Streaming_GetChannelMappingSelection(void);
 
+/**
+ * #1377: whether the session the channel mapping was built for logs the
+ * digital port -- DIOGlobalEnable as Streaming_BuildChannelMapping found it.
+ * The SD file header encodes it as digital_port_logged. Like the selection
+ * above, read it back rather than re-reading the runtime config.
+ */
+bool Streaming_GetChannelMappingDio(void);
+
 #ifdef	__cplusplus
 }
 #endif

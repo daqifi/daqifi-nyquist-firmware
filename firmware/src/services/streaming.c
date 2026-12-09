@@ -573,7 +573,7 @@ static inline bool Streaming_PastStartupGraceFromISR(void) {
  * NOT from the runtime config that SYSInfo encodes, which also sets bits for
  * enabled private monitoring channels that analog_in_data never carries. */
 static const NanopbFlagsArray fields_sd_metadata = {
-    .Size = 7,
+    .Size = 8,
     .Data = {
         DaqifiOutMessage_timestamp_freq_tag,
         DaqifiOutMessage_analog_in_port_num_tag,
@@ -582,6 +582,9 @@ static const NanopbFlagsArray fields_sd_metadata = {
         DaqifiOutMessage_device_pn_tag,
         DaqifiOutMessage_device_fw_rev_tag,
         DaqifiOutMessage_analog_in_port_enabled_tag,
+        /* #1377: the session logs the digital port (true/false, always
+         * encoded), from the same frozen mapping as the analog mask. */
+        DaqifiOutMessage_digital_port_logged_tag,
     }
 };
 
@@ -651,6 +654,17 @@ static AInChannelMapping gChannelMapping = {0};
  * hypothetical stale value would cause a spurious refusal, never a silent arm.
  */
 static uint64_t gChannelMappingSelection = 0;
+
+/* #1377: whether the session the mapping was built for logs the digital port
+ * (DIOGlobalEnable at build time). The SD file header reports it as
+ * digital_port_logged. Frozen here, not read live at header time, for the same
+ * reason the analog half reads gChannelMappingSelection: the header describes
+ * the session that was started. It cannot disagree with the file: DIO:PORt:
+ * ENAble is a claimed config setter, refused for the length of a session start
+ * (#977) and for as long as IsEnabled || Running, and every build runs under
+ * that start claim, so DIO_StreamingTrigger reads this same value for the whole
+ * session. Written with the selection, under the same critical section. */
+static bool gChannelMappingDio = false;
 
 // Encoder buffer — allocated from StreamingBufferPool, runtime-adjustable.
 // ENCODER_BUFFER_DEFAULT (8192) and ENCODER_BUFFER_MIN (1024) defined in
@@ -865,8 +879,11 @@ uint8_t Streaming_BuildChannelMapping(const tBoardConfig* pBoardConfig,
     gChannelMapping.count = packed;
     /* Published last, after the mapping it describes is complete; 64-bit, so
      * under a critical section -- see the definition's concurrency note. */
+    const bool* pDioGlobalEnable =
+            BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
     taskENTER_CRITICAL();
     gChannelMappingSelection = selection;
+    gChannelMappingDio = *pDioGlobalEnable;
     taskEXIT_CRITICAL();
     return packed;
 }
@@ -881,6 +898,10 @@ uint64_t Streaming_GetChannelMappingSelection(void) {
     selection = gChannelMappingSelection;
     taskEXIT_CRITICAL();
     return selection;
+}
+
+bool Streaming_GetChannelMappingDio(void) {
+    return gChannelMappingDio;     /* one byte: a single aligned load */
 }
 
 void Streaming_CountActiveChannels(uint16_t* out_type1Count,
@@ -3440,10 +3461,14 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
                   "will have no header", maskBits);
             len = 0;
         } else {
+            const NanopbSdSession session = {
+                .ainEnabledMask = (uint32_t)sel,
+                .digitalPortLogged = Streaming_GetChannelMappingDio(),
+            };
             tBoardData* pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, true);
-            len = Nanopb_EncodeWithAinEnabled(pBoardData, &fields_sd_metadata,
-                                              (uint32_t)sel, gSdHeaderBytes,
-                                              sizeof(gSdHeaderBytes));
+            len = Nanopb_EncodeSdHeader(pBoardData, &fields_sd_metadata,
+                                        &session, gSdHeaderBytes,
+                                        sizeof(gSdHeaderBytes));
         }
     }
 
@@ -3471,7 +3496,7 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
      * pass 1). It is not load-bearing on this part -- PIC32MZ is a
      * single-core, in-order M-class core, so a preempting task cannot observe
      * a store order different from program order, and the byte writes happen
-     * inside csv_GenerateHeaderToBuffer / Nanopb_EncodeWithAinEnabled,
+     * inside csv_GenerateHeaderToBuffer / Nanopb_EncodeSdHeader,
      * opaque cross-TU calls that XC32 (no LTO) cannot sink stores across.
      * But both of those are
      * properties of the current build, not of the source, and the cost here is
@@ -4087,8 +4112,8 @@ void streaming_Task(void) {
          *
          * It keeps generation off app_SDCardTask, which cannot afford it:
          * the encoder's frame measures 1,792 bytes (xc32-objdump: `addiu
-         * sp,sp,-1760` in Nanopb_EncodeImpl.part.0 plus 32 in its
-         * Nanopb_EncodeWithAinEnabled wrapper; 1,744 before #1377) against
+         * sp,sp,-1768` in Nanopb_EncodeImpl.part.1 plus 24 in its
+         * Nanopb_EncodeSdHeader wrapper; 1,744 before #1377) against
          * that task's 4,096-byte stack with 1,872 already
          * peak-used, and the DaqifiOutMessage it builds there carries float
          * members while the task is on docs/MCU_REFERENCE.md's pure-integer list -- the

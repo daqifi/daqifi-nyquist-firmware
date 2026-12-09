@@ -337,6 +337,11 @@ static int Nanopb_EncodeLength(const NanopbFlagsArray* fields) {
                 len += sizeof (out->device_sn);
                 break;
 
+            case DaqifiOutMessage_digital_port_logged_tag:
+                len += sizeof (out->has_digital_port_logged);
+                len += sizeof (out->digital_port_logged);
+                break;
+
             default:
                 // Skip unknown fields
                 break;
@@ -371,7 +376,7 @@ static bool encode_message_to_buffer(DaqifiOutMessage* message, uint8_t* pBuffer
 
 static size_t Nanopb_EncodeImpl(tBoardData* state,
         const NanopbFlagsArray* fields,
-        const uint32_t* pAinEnabledOverride,
+        const NanopbSdSession* pSession,
         uint8_t* pBuffer, size_t buffSize);
 
 size_t Nanopb_Encode(tBoardData* state,
@@ -380,19 +385,32 @@ size_t Nanopb_Encode(tBoardData* state,
     return Nanopb_EncodeImpl(state, fields, NULL, pBuffer, buffSize);
 }
 
-size_t Nanopb_EncodeWithAinEnabled(tBoardData* state,
+size_t Nanopb_EncodeSdHeader(tBoardData* state,
         const NanopbFlagsArray* fields,
-        uint32_t ainEnabledMask,
+        const NanopbSdSession* session,
         uint8_t* pBuffer, size_t buffSize) {
-    return Nanopb_EncodeImpl(state, fields, &ainEnabledMask, pBuffer, buffSize);
+    return Nanopb_EncodeImpl(state, fields, session, pBuffer, buffSize);
 }
 
-/* pAinEnabledOverride: NULL encodes analog_in_port_enabled from the runtime
- * config (SYSInfo); non-NULL encodes the given mask instead (#1377: the SD
- * header carries the session's channel set, not the live config). */
+/* #1377: digital_port_logged is a property of a SESSION, so only the SD header
+ * (the one encode that has one) carries it; any other field list leaves it
+ * absent. has_ is set so that false is encoded too -- absent means firmware
+ * older than #1377, which a reader must be able to tell from "no DIO". */
+static void encode_digital_port_logged(DaqifiOutMessage* message,
+        const NanopbSdSession* pSession) {
+    if (pSession != NULL) {
+        message->has_digital_port_logged = true;
+        message->digital_port_logged = pSession->digitalPortLogged;
+    }
+}
+
+/* pSession: NULL encodes analog_in_port_enabled from the runtime config
+ * (SYSInfo) and leaves digital_port_logged absent; non-NULL encodes both from
+ * the session instead (#1377: the SD header describes the session that was
+ * started, not the live config). */
 static size_t Nanopb_EncodeImpl(tBoardData* state,
         const NanopbFlagsArray* fields,
-        const uint32_t* pAinEnabledOverride,
+        const NanopbSdSession* pSession,
         uint8_t* pBuffer, size_t buffSize) {
 
     if (pBuffer == NULL || buffSize == 0) {
@@ -699,8 +717,8 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                  * disabled (0).
                  */
                 uint32_t data = 0;
-                if (pAinEnabledOverride != NULL) {
-                    data = *pAinEnabledOverride;
+                if (pSession != NULL) {
+                    data = pSession->ainEnabledMask;
                 } else {
                     for (uint32_t x = 0; x < pBoardConfig->AInChannels.Size; x++) {
                         data |=
@@ -1283,6 +1301,9 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                 break;
             case DaqifiOutMessage_device_sn_tag:
                 message.device_sn = pBoardConfig->boardSerialNumber;
+                break;
+            case DaqifiOutMessage_digital_port_logged_tag:
+                encode_digital_port_logged(&message, pSession);
                 break;
             default:
                 // Skip unknown fields
