@@ -193,6 +193,13 @@ run_mutant drain_timeout_not_logged requests_while_an_aborted_transfer_is_pendin
 "            LOG_E(\"SD: aborted transfer still running after %u ms; failing SD requests until it ends (#1337)\"," \
 "            (void)(\"SD: aborted transfer still running after %u ms; failing SD requests until it ends (#1337)\","
 
+# M-once_per_boot: the suspect latch is never re-armed when nothing is pending
+# any more, so only the boot's first episode logs (and later episodes never even
+# start a drain). SYSTem:LOG? is the user's error channel: each episode must log.
+run_mutant once_per_boot each_suspect_episode_in_one_boot_logs_once \
+"        dObj->abortSuspect = false;" \
+"        /* abortSuspect stays latched */"
+
 # ---- what is gated while a transfer is pending ----
 
 # M9: the detect poll runs while a transfer is pending. Its first steps are

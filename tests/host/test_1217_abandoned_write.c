@@ -4355,6 +4355,42 @@ TEST(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitti
     assertAbortStats(1U, 1U, 0U, 4U, 1U);
 }
 
+/* (c2) Two suspect episodes in one boot. The LOG_E is the user's error channel
+ * (SYSTem:LOG?), so each episode must log, not just the first: the latch is
+ * re-armed when nothing is pending any more (lDRV_SDSPI_AbortPassBegin). */
+static void suspectEpisode(uint32_t lba, const uint8_t* data)
+{
+    uint8_t rd[BLOCK];
+
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 1;
+    gFault.afterCmd = 17;
+    ASSERT_EQ(readOne1337(lba, rd), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+    passes(3000U);
+    spiLateCompletion();
+    ASSERT_EQ(writeBlocks(lba, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR); /* refused: filled before? */
+    passes(3000U);
+    ASSERT_TRUE(runUntilAttached(20000U));
+    ASSERT_EQ(writeBlocks(lba, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(lba, data));
+}
+
+TEST(each_suspect_episode_in_one_boot_logs_once)
+{
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x6EU);
+    suspectEpisode(52U, data);
+    ASSERT_EQ(loggedCount("aborted transfer still running"), 1U);
+    suspectEpisode(53U, data);
+    ASSERT_EQ(loggedCount("aborted transfer still running"), 2U); /* not once per boot */
+    assertCardHealthy(54U);
+    assertAbortStats(2U, 2U, 0U, 2U, 2U);
+}
+
 /* (d) #1338's acceptance case. The 26th flush read of a resync is stuck; the
  * watchdog ends that resync, and the NEXT request's resync scans the still
  * empty buffer and submits its first read into it, behind the stuck one. Then
@@ -4735,6 +4771,7 @@ int main(void)
     RUN(fast_mode_late_read_into_the_response_buffer_executes_no_foreign_command);
     RUN(transfer_aborted_while_queued_behind_another_client_is_never_clocked);
     RUN(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting);
+    RUN(each_suspect_episode_in_one_boot_logs_once);
     RUN(filler_token_delivered_after_the_next_resyncs_scan_is_reported);
     RUN(requests_queued_at_the_landing_are_all_refused_whatever_their_order);
     RUN(landing_after_the_fill_and_before_the_request_is_numbered_refuses_it);
