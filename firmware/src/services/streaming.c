@@ -702,41 +702,82 @@ static volatile uint32_t gStreamingTaskInCritical = 0;
 /* #1390: the stats epoch. Streaming_ClearStats() advances it in the same
  * critical section that zeroes gStreamStats, and every AIN/DIO sample is
  * stamped with it when produced (AInPublicSampleList_t.statsEpoch,
- * DIOSample.statsEpoch). A sample counts toward StopDiscarded* only while its
- * stamp still equals this value: no clear has happened since the sample was
- * produced, so its TotalSamplesStreamed increment belongs to the same stats
- * and StopDiscardedSamples can never exceed TotalSamplesStreamed. A sample
- * queued before a mid-stream STATS:CLEar belongs to the cleared stats.
- * uint8_t: a single aligned byte, so reads need no critical section; a
- * sample cannot outlive 256 clears in a queue drained every encoder pass. */
+ * DIOSample.statsEpoch). A sample counts toward StopDiscarded* only if its
+ * stamp equals this value AT THE MOMENT IT IS BOOKED, with the comparison and
+ * the add in one critical section (the same lock ClearStats takes): then no
+ * clear happened since the sample was produced, its TotalSamplesStreamed
+ * increment belongs to the same stats, and StopDiscardedSamples can never
+ * exceed TotalSamplesStreamed. A sample queued before a mid-stream
+ * STATS:CLEar belongs to the cleared stats. uint8_t: one aligned byte, so a
+ * bare read is atomic. */
 static volatile uint8_t gStatsEpoch = 0u;
 
-/* #1390: samples the encoder committed to the packet it is building, counted
- * only while their stamp matches gStatsEpoch, and the epoch the packet began
- * in. Written and read only on the streaming (encoder) task -- the encoders
- * call Streaming_NoteAinEncoded / Streaming_NoteDioEncoded from inside
- * Streaming_Tasks' encode step -- so no critical section. Booked into
- * StopDiscarded* only when STOP makes the host-facing write abandon the
- * packet (STREAM_WRITE_RETURN_STOPPED), and only if no clear happened since
- * the packet began. */
+/* #1390 (audit r2): the byte epoch can wrap onto a stamp a retained sample
+ * still carries -- a blocked host write keeps the queue full while SCPI stays
+ * responsive, so 256 clears can land before the samples are freed. Every
+ * retained sample's stamp lies in [gOldestLiveEpoch, gStatsEpoch]:
+ * gOldestLiveEpoch is advanced to gStatsEpoch only when both sample queues
+ * are empty at a packet start (nothing retained at all). If a clear advances
+ * gStatsEpoch onto gOldestLiveEpoch, stamps are ambiguous, so gEpochAliased
+ * stops all StopDiscarded* booking until the queues next empty. That can
+ * under-count in that pathological case, never over-count. Both are written
+ * only inside critical sections. */
+static volatile uint8_t gOldestLiveEpoch = 0u;
+static volatile bool gEpochAliased = false;
+
+/* #1390: samples the encoder committed to the packet it is building, and the
+ * epoch they were counted in (gPacketNotedEpoch). Only samples stamped with
+ * the epoch current at note time are counted; a sample of a NEWER epoch
+ * restarts the count, because everything counted before it predates a clear.
+ * Written only on the streaming (encoder) task -- the encoders call
+ * Streaming_NoteAinEncoded / Streaming_NoteDioEncoded from inside
+ * Streaming_Tasks' encode step. Booked into StopDiscarded* only when STOP
+ * makes the host-facing write abandon the packet
+ * (STREAM_WRITE_RETURN_STOPPED), and only if gPacketNotedEpoch is still
+ * current then (Streaming_BookAbandonedPacket). */
 static uint32_t gPacketAinNoted = 0u;
 static uint32_t gPacketDioNoted = 0u;
-static uint8_t  gPacketEpoch = 0u;
+static uint8_t  gPacketNotedEpoch = 0u;
 
 uint8_t Streaming_StatsEpoch(void) {
     return gStatsEpoch;
 }
 
-void Streaming_NoteAinEncoded(uint8_t sampleStatsEpoch) {
-    if (sampleStatsEpoch == gStatsEpoch) {
-        gPacketAinNoted++;
+/* Count a committed sample of epoch `e` into the packet (see above). */
+static void Streaming_NotePacketSample(uint8_t e, uint32_t* pCount) {
+    if (e != gStatsEpoch) {
+        return;                 /* produced before a clear: not these stats */
     }
+    if (e != gPacketNotedEpoch) {
+        /* a clear landed mid-packet: what was counted is pre-clear */
+        gPacketNotedEpoch = e;
+        gPacketAinNoted = 0u;
+        gPacketDioNoted = 0u;
+    }
+    (*pCount)++;
+}
+
+void Streaming_NoteAinEncoded(uint8_t sampleStatsEpoch) {
+    Streaming_NotePacketSample(sampleStatsEpoch, &gPacketAinNoted);
 }
 
 void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch) {
-    if (sampleStatsEpoch == gStatsEpoch) {
-        gPacketDioNoted++;
+    Streaming_NotePacketSample(sampleStatsEpoch, &gPacketDioNoted);
+}
+
+/* #1390: book one sample discarded at STOP, if it belongs to the current
+ * stats. Compare and add under one critical section so a concurrent
+ * Streaming_ClearStats cannot land between them (audit r2). */
+static void Streaming_BookStopDiscard(uint8_t e, bool isDio) {
+    taskENTER_CRITICAL();
+    if (!gEpochAliased && e == gStatsEpoch) {
+        if (isDio) {
+            gStreamStats.stopDiscardedDioSamples++;
+        } else {
+            gStreamStats.stopDiscardedSamples++;
+        }
     }
+    taskEXIT_CRITICAL();
 }
 static volatile uint32_t gDeferredTaskInCritical = 0;
 
@@ -2757,12 +2798,12 @@ void Streaming_ReportEncoderSampleLoss(uint32_t samples) {
  * totalSamplesStreamed and the host never receives them. Book them here.
  * Every writeFn is all-or-nothing and STOPPED is returned only after a
  * failed attempt, so none of the packet's bytes reached the ring: the host
- * gets no fragment of it. Skipped if a STATS:CLEar landed since the packet
- * began, because its samples then belong to the cleared stats. Streaming
- * task only. */
+ * gets no fragment of it. Only samples noted in the epoch still current here
+ * are booked; any noted before a later STATS:CLEar belong to the cleared
+ * stats. Streaming task only. */
 static void Streaming_BookAbandonedPacket(void) {
     taskENTER_CRITICAL();
-    if (gPacketEpoch == gStatsEpoch) {
+    if (!gEpochAliased && gPacketNotedEpoch == gStatsEpoch) {
         gStreamStats.stopDiscardedSamples += gPacketAinNoted;
         gStreamStats.stopDiscardedDioSamples += gPacketDioNoted;
     }
@@ -2780,16 +2821,16 @@ static void Streaming_DrainSessionSampleQueues(void) {
      * session that queued it. Only an entry stamped with the current
      * gStatsEpoch is counted: one queued before a mid-stream STATS:CLEar was
      * counted in the stats that clear zeroed, so counting it here would let
-     * StopDiscardedSamples exceed TotalSamplesStreamed (audit r1, F1). A
-     * NULL entry was never a sample and is not counted. */
-    uint32_t ainDiscarded = 0u;
-    uint32_t dioDiscarded = 0u;
+     * StopDiscardedSamples exceed TotalSamplesStreamed (audit r1, F1). Each
+     * sample is classified and booked in one critical section
+     * (Streaming_BookStopDiscard): this drain can run on a lower-priority task
+     * than the SCPI task that serves STATS:CLEar, and a local total added
+     * after the loop could book pre-clear samples into the cleared stats
+     * (audit r2). A NULL entry was never a sample and is not counted. */
     AInPublicSampleList_t* pStaleAin;
     while (AInSampleList_PopFront(&pStaleAin)) {
         if (pStaleAin != NULL) {
-            if (pStaleAin->statsEpoch == gStatsEpoch) {
-                ainDiscarded++;
-            }
+            Streaming_BookStopDiscard(pStaleAin->statsEpoch, false);
             AInSampleList_FreeToPool(pStaleAin);
         }
     }
@@ -2798,18 +2839,8 @@ static void Streaming_DrainSessionSampleQueues(void) {
         DIOSample staleDio;
         while (DIOSampleList_PopFront(&pBd->DIOSamples, &staleDio)) {
             // discard — belongs to the previous session
-            if (staleDio.statsEpoch == gStatsEpoch) {
-                dioDiscarded++;
-            }
+            Streaming_BookStopDiscard(staleDio.statsEpoch, true);
         }
-    }
-    if ((ainDiscarded | dioDiscarded) != 0u) {
-        /* RMW on gStreamStats: same critical-section rule as every other
-         * writer of it (docs/MCU_REFERENCE.md atomicity). */
-        taskENTER_CRITICAL();
-        gStreamStats.stopDiscardedSamples += ainDiscarded;
-        gStreamStats.stopDiscardedDioSamples += dioDiscarded;
-        taskEXIT_CRITICAL();
     }
 }
 
@@ -3786,6 +3817,9 @@ void Streaming_ClearStats(void) {
     taskENTER_CRITICAL();
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
     gStatsEpoch++;  // #1390: samples queued before this belong to the cleared stats
+    if (gStatsEpoch == gOldestLiveEpoch) {
+        gEpochAliased = true;  // #1390: wrapped onto a retained stamp
+    }
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018 — same critical section as its raw twin
@@ -4347,10 +4381,21 @@ void streaming_Task(void) {
         size_t sdHdrReserve = (hasSD && gSdFirstFileHeaderPending)
                             ? (size_t)gSdHeaderLen : 0u;
         packetSize = 0;
-        /* #1390: a new packet -- see Streaming_BookAbandonedPacket. */
+        /* #1390: a new packet -- see Streaming_BookAbandonedPacket. The
+         * previous packet is finished, so if both queues are empty no sample
+         * is retained anywhere: reset the epoch-wrap horizon (see
+         * gOldestLiveEpoch). Checked inside the critical section so a clear
+         * cannot land between the check and the reset. */
         gPacketAinNoted = 0u;
         gPacketDioNoted = 0u;
-        gPacketEpoch = gStatsEpoch;
+        gPacketNotedEpoch = gStatsEpoch;
+        taskENTER_CRITICAL();
+        if (AInSampleList_IsEmpty() &&
+                DIOSampleList_IsEmpty(&pBoardData->DIOSamples)) {
+            gOldestLiveEpoch = gStatsEpoch;
+            gEpochAliased = false;
+        }
+        taskEXIT_CRITICAL();
         for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
             bool ainNow = !AInSampleList_IsEmpty();
             bool dioNow = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
