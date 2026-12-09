@@ -263,7 +263,7 @@ void DRV_SDSPI_AbortedXferRecord( DRV_SDSPI_OBJ* const dObj );
 bool DRV_SDSPI_AbortedXferPending( DRV_SDSPI_OBJ* const dObj );
 
 /* #1337: true when a transfer must not be submitted now: an aborted transfer
- * is still pending, or one landed during this DRV_SDSPI_Tasks pass. */
+ * is still pending. */
 bool DRV_SDSPI_SubmitRefused( DRV_SDSPI_OBJ* const dObj );
 
 // *****************************************************************************

@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""#1337: pin the vendored DRV_SPI_TransferCancelQueued patch against a revert.
+
+The host model (test_1217_abandoned_write.c) replaces DRV_SPI with a model, so
+the real function in config/default/driver/spi/src/drv_spi.c is never run on a
+host. An MCC regeneration or Harmony upgrade rewrites that file and drops it.
+Dropping the definition fails the firmware link (drv_sdspi_driver_interface.c
+calls it); what nothing else catches is a function that is still there but no
+longer safe. This requires, in the real source:
+
+  1. drv_spi.h declares it and drv_spi.c defines it, exactly once;
+  2. the body takes lDRV_SPI_ResourceLock and releases it with
+     lDRV_SPI_ResourceUnlock before its final return;
+  3. the unlink condition requires DRV_SPI_TRANSFER_OBJ_IS_IN_QUEUE, the
+     transfer handle AND the client handle, and the body never names
+     DRV_SPI_TRANSFER_OBJ_IS_PROCESSING -- a running transfer must never be
+     unlinked under its DMA;
+  4. the unlinked entry is freed (IS_FREE, inUse false, next NULL);
+  5. DRV_SDSPI_AbortedXferRecord in drv_sdspi_driver_interface.c calls it.
+
+Usage: check_1337_cancel_queued.py [--spi-c F] [--spi-h F] [--iface F]
+       check_1337_cancel_queued.py --self-test
+"""
+import argparse
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import hash_function  # noqa: E402  (shared, comment- and string-aware extractor)
+
+CFG = os.path.join(HERE, os.pardir, os.pardir, "firmware", "src", "config", "default", "driver")
+SPI_C = os.path.join(CFG, "spi", "src", "drv_spi.c")
+SPI_H = os.path.join(CFG, "spi", "drv_spi.h")
+IFACE = os.path.join(CFG, "sdspi", "src", "drv_sdspi_driver_interface.c")
+NAME = "DRV_SPI_TransferCancelQueued"
+
+
+def code(text):
+    """Comments and string contents blanked, so a mention in a comment counts for nothing."""
+    return hash_function.cdef.mask(text)
+
+
+def body_of(text, sig):
+    try:
+        b = hash_function.extract(text, sig)
+    except Exception as e:  # ambiguous or unaccounted definition
+        return None, str(e)
+    return b, None
+
+
+def unlink_condition(b):
+    """The condition of the `if` whose block starts `delTransferObj =`: the
+    last `if (` before that assignment, to its balancing `)`."""
+    at = b.find("delTransferObj =")
+    if at < 0:
+        return None
+    start = b.rfind("if", 0, at)
+    open_ = b.find("(", start)
+    if start < 0 or open_ < 0 or open_ > at:
+        return None
+    depth = 0
+    for k in range(open_, at):
+        depth += (b[k] == "(") - (b[k] == ")")
+        if depth == 0:
+            if not re.match(r"\s*\{\s*$", b[k + 1:at]):
+                return None
+            return re.sub(r"\s+", " ", b[open_ + 1:k])
+    return None
+
+
+def check(spi_c, spi_h, iface):
+    errs = []
+    if not re.search(r"\bbool\s+" + NAME + r"\s*\([^;{]*\)\s*;", code(spi_h)):
+        errs.append("drv_spi.h does not declare %s" % NAME)
+    body, why = body_of(spi_c, "bool " + NAME + "(")
+    if body is None:
+        errs.append("drv_spi.c: no single definition of %s (%s)" % (NAME, why))
+        return errs
+    b = code(body)
+    lock = b.find("lDRV_SPI_ResourceLock(")
+    unlock = b.rfind("lDRV_SPI_ResourceUnlock(")
+    last_ret = b.rfind("return")
+    if lock < 0:
+        errs.append("%s does not take lDRV_SPI_ResourceLock" % NAME)
+    if unlock < 0 or unlock < lock or unlock > last_ret:
+        errs.append("%s does not release the resource lock before its final return" % NAME)
+    if "DRV_SPI_TRANSFER_OBJ_IS_PROCESSING" in b:
+        errs.append("%s names DRV_SPI_TRANSFER_OBJ_IS_PROCESSING: a running transfer must never be unlinked" % NAME)
+    cond = unlink_condition(b)
+    if cond is None:
+        errs.append("%s: cannot find the unlink condition (`if (...) { delTransferObj = ...`)" % NAME)
+    else:
+        for need, what in ((r"==\s*DRV_SPI_TRANSFER_OBJ_IS_IN_QUEUE\b", "currentState == IS_IN_QUEUE"),
+                           (r"transferHandle\s*==\s*xfer\b", "transferHandle == xfer"),
+                           (r"clientHandle\s*==\s*handle\b", "clientHandle == handle")):
+            if not re.search(need, cond):
+                errs.append("%s: the unlink condition does not require %s" % (NAME, what))
+        if "||" in cond:
+            errs.append("%s: the unlink condition has an `||`, so one of its terms is not required" % NAME)
+    for need, what in ((r"currentState\s*=\s*DRV_SPI_TRANSFER_OBJ_IS_FREE", "currentState = IS_FREE"),
+                       (r"inUse\s*=\s*false", "inUse = false"),
+                       (r"->next\s*=\s*NULL", "next = NULL")):
+        if not re.search(need, b):
+            errs.append("%s does not free the unlinked entry (%s)" % (NAME, what))
+    rec, why = body_of(iface, "void DRV_SDSPI_AbortedXferRecord(")
+    if rec is None:
+        errs.append("drv_sdspi_driver_interface.c: no single DRV_SDSPI_AbortedXferRecord (%s)" % why)
+    elif not re.search(r"\b" + NAME + r"\s*\(", code(rec)):
+        errs.append("DRV_SDSPI_AbortedXferRecord no longer calls %s" % NAME)
+    return errs
+
+
+def read(p):
+    with open(p, encoding="utf-8", errors="replace", newline="") as f:
+        return f.read().replace("\r\n", "\n")
+
+
+def self_test():
+    c, h, i = read(SPI_C), read(SPI_H), read(IFACE)
+    if check(c, h, i):
+        print("SELF-TEST: the real sources already fail; fix them first")
+        return 1
+    mutants = [
+        ("declaration dropped", c, re.sub(r"bool\s+" + NAME + r"\s*\([^;{]*\)\s*;", "", h, count=1), i),
+        ("definition dropped", c.replace("bool " + NAME + "(", "bool DRV_SPI_X_Gone("), h, i),
+        ("in-queue test dropped", c.replace(
+            "&&\n                ((*pTransferObjList)->currentState == DRV_SPI_TRANSFER_OBJ_IS_IN_QUEUE))", ")"), h, i),
+        ("processing also unlinked", c.replace(
+            "((*pTransferObjList)->currentState == DRV_SPI_TRANSFER_OBJ_IS_IN_QUEUE))",
+            "(((*pTransferObjList)->currentState == DRV_SPI_TRANSFER_OBJ_IS_IN_QUEUE) || "
+            "((*pTransferObjList)->currentState == DRV_SPI_TRANSFER_OBJ_IS_PROCESSING)))"), h, i),
+        ("client test dropped", c.replace(
+            "((*pTransferObjList)->clientHandle == handle) &&\n", ""), h, i),
+        ("lock dropped", c.replace(
+            "    if (lDRV_SPI_ResourceLock(dObj) == false)\n    {\n        return false;\n    }\n    pTransferObjList",
+            "    pTransferObjList"), h, i),
+        ("unlock dropped", c.replace(
+            "    lDRV_SPI_ResourceUnlock(dObj);\n    return removed;", "    return removed;"), h, i),
+        ("entry left in use", c.replace("            delTransferObj->inUse = false;\n", ""), h, i),
+        ("caller dropped", c, h, re.sub(r"\b" + NAME + r"\s*\(dObj->spiDrvHandle, dObj->expectedXferHandle\)",
+                                         "false", i)),
+        ("only mentioned in a comment", c, h, re.sub(r"if \(" + NAME + r"\(dObj->spiDrvHandle, dObj->expectedXferHandle\)\)",
+                                                      "if (false /* " + NAME + "(x) */)", i)),
+    ]
+    bad = 0
+    for label, mc, mh, mi in mutants:
+        if (mc, mh, mi) == (c, h, i):
+            print("SELF-TEST: mutant '%s' did not apply (anchor stale)" % label)
+            bad += 1
+        elif not check(mc, mh, mi):
+            print("SELF-TEST: mutant '%s' PASSED the check" % label)
+            bad += 1
+    print("self-test: %d mutants, %d not caught" % (len(mutants), bad))
+    return 1 if bad else 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--spi-c", default=SPI_C)
+    ap.add_argument("--spi-h", default=SPI_H)
+    ap.add_argument("--iface", default=IFACE)
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test:
+        return self_test()
+    errs = check(read(a.spi_c), read(a.spi_h), read(a.iface))
+    for e in errs:
+        print("check_1337_cancel_queued: " + e)
+    if not errs:
+        print("check_1337_cancel_queued: OK")
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

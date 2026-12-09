@@ -3518,7 +3518,6 @@ SYS_MODULE_OBJ DRV_SDSPI_Initialize
     dObj->refuseThroughSeq      = 0U;
     dObj->refuseArmed           = false;
     dObj->abortLandings         = 0U;
-    dObj->abortLandingsAtPass   = 0U;
     dObj->abortDrainStart       = 0U;
     dObj->abortDraining         = false;
     dObj->abortSuspect          = false;
@@ -3610,16 +3609,11 @@ SYS_STATUS DRV_SDSPI_Status (
  * built, no request starts and no detect poll runs; the request that aborted it
  * waits up to DRV_SDSPI_ABORT_DRAIN_MS for it (DRV_SDSPI_TASK_READ_WRITE_ABORT)
  * before reporting. Past that the drain has timed out: SD fails loudly, every
- * request refused at once, until it lands. One LOG_E per such episode.
- *
- * Also takes the pass's landing count, which DRV_SDSPI_SubmitRefused compares
- * against: AFTER the prune, so a landing the prune itself finds (counted before
- * any state machine runs this pass) does not refuse this pass's submits. */
+ * request refused at once, until it lands. One LOG_E per such episode. */
 static void lDRV_SDSPI_AbortPassBegin(DRV_SDSPI_OBJ* dObj)
 {
     const bool pending = DRV_SDSPI_AbortedXferPending(dObj);
 
-    dObj->abortLandingsAtPass = dObj->abortLandings;
     if (!pending)
     {
         dObj->abortDraining = false;

@@ -1811,15 +1811,11 @@ typedef struct
      * abortDraining/abortDrainStart: the driver is holding still while a
      * transfer that was running at its abort finishes (DRV_SDSPI_ABORT_DRAIN_MS).
      * abortSuspect: the drain timed out and the transfer is still pending; one
-     * LOG_E per such episode. abortLandingsAtPass: abortLandings when this
-     * DRV_SDSPI_Tasks pass began; a submit after a landing in the same pass is
-     * refused, since what it sends may have been filled before the landing.
-     * The counters are since boot, reported by SYST:DIAG:SPIB:STAT?. */
+     * LOG_E per such episode. The counters are since boot, reported by SYST:DIAG:SPIB:STAT?. */
     volatile uint32_t                               submitSeq;
     volatile uint32_t                               refuseThroughSeq;
     volatile bool                                   refuseArmed;
     volatile uint32_t                               abortLandings;
-    uint32_t                                        abortLandingsAtPass;
     uint64_t                                        abortDrainStart;
     bool                                            abortDraining;
     bool                                            abortSuspect;

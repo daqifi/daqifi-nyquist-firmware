@@ -196,15 +196,16 @@ bool DRV_SDSPI_AbortedXferPending(DRV_SDSPI_OBJ* const dObj)
     return pending;
 }
 
+/* #1337: while an aborted transfer is pending, nothing is submitted. A landing
+ * needs no check here: every state that fills a buffer and submits it is
+ * reached only through a gate that found nothing pending (request start, the
+ * drain hold, the retry, the frame build, the detect poll), and nothing becomes
+ * pending again before that submit. The one submit that does run while a
+ * transfer is pending is the MISO-release byte, refused here; it sends
+ * pClkPulseData, which is never a receive buffer, with both chip selects high. */
 bool DRV_SDSPI_SubmitRefused(DRV_SDSPI_OBJ* const dObj)
 {
-    if (DRV_SDSPI_AbortedXferPending(dObj))
-    {
-        return true;
-    }
-    /* Every fill and its submit happen in one call of one pass, so a landing
-     * since this pass began may have overwritten what is about to go out. */
-    return (dObj->abortLandings != dObj->abortLandingsAtPass);
+    return DRV_SDSPI_AbortedXferPending(dObj);
 }
 
 void DRV_SDSPI_SPIDriverEventHandler(

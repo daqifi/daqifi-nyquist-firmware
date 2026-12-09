@@ -20,6 +20,7 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 
@@ -601,6 +602,17 @@ void test1217_LogE(const char* fmt, ...)
 }
 
 /* Whether one of the last LOG_KEEP LOG_E lines contains all of a and b. */
+static unsigned loggedCount(const char* a)
+{
+    const unsigned n = (gTest1217LogE < LOG_KEEP) ? gTest1217LogE : LOG_KEEP;
+    unsigned c = 0U;
+    for (unsigned i = 0U; i < n; i++)
+    {
+        c += (strstr(gLogLines[(gTest1217LogE - 1U - i) % LOG_KEEP], a) != NULL) ? 1U : 0U;
+    }
+    return c;
+}
+
 static bool logged(const char* a, const char* b)
 {
     const unsigned n = (gTest1217LogE < LOG_KEEP) ? gTest1217LogE : LOG_KEEP;
@@ -1546,6 +1558,52 @@ static void assertRefusedAfterLanding(uint32_t lba)
     DRV_SDSPI_GetAbortStats(0, &after);
     ASSERT_EQ(after.refused - before.refused, 1);
     ASSERT_FALSE(sectorIs(lba, probe));
+}
+
+/* DRV_SDSPI_ABORT_DRAIN_MS (drv_sdspi_local.h, not visible here); the UUT
+ * exports the real value and main() checks the two agree. */
+#define DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST 100U
+extern unsigned test1337_DrainMs(void);
+extern bool test1337_FrameBuiltWhilePending(void);
+
+/* #1337 (e): the five SPIBus:STATs? abort counters, read as the SCPI handler
+ * reads them. */
+static DRV_SDSPI_ABORT_STATS abortStats(void)
+{
+    DRV_SDSPI_ABORT_STATS s;
+    DRV_SDSPI_GetAbortStats(0, &s);
+    return s;
+}
+
+static void assertAbortStats(uint32_t drains, uint32_t timeouts, uint32_t dequeued,
+                             uint32_t refused, uint32_t landings)
+{
+    const DRV_SDSPI_ABORT_STATS s = abortStats();
+    if (getenv("DBG1337") != NULL)
+    {
+        printf("    abort stats: drains=%u timeouts=%u dequeued=%u refused=%u landings=%u\n",
+               (unsigned)s.drains, (unsigned)s.drainTimeouts, (unsigned)s.dequeued,
+               (unsigned)s.refused, (unsigned)s.lateLandings);
+    }
+    ASSERT_EQ(s.drains, drains);
+    ASSERT_EQ(s.drainTimeouts, timeouts);
+    ASSERT_EQ(s.dequeued, dequeued);
+    ASSERT_EQ(s.refused, refused);
+    ASSERT_EQ(s.lateLandings, landings);
+}
+
+/* #1337: the host build of DRV_SDSPI_TEST_HOOK_SEQ (test_1217_driver_uut.c).
+ * Armed with a point, it lands the stuck transfer there, inside
+ * DRV_SDSPI_SetupXfer: 0 = after the caller filled its buffer and before the
+ * request is numbered, 1 = after it is numbered and before it is queued. */
+static int gSeqHookAt = -1;
+void test1337_SeqHook(int point)
+{
+    if (point == gSeqHookAt)
+    {
+        gSeqHookAt = -1;
+        spiLateCompletion();
+    }
 }
 
 /* ---- normal operation ------------------------------------------------------ */
@@ -4178,6 +4236,7 @@ TEST(late_read_into_the_response_buffer_never_corrupts_a_frame)
     ASSERT_TRUE(sectorIs(41U, data));
     ASSERT_EQ(cmdCount(EV_BAD_CRC7) - badBefore, 0);
     assertCardHealthy(42U);
+    assertAbortStats(1U, 1U, 0U, 2U, 1U);
 }
 
 /* (a2) Fast mode, the driver's default: nothing checks a frame's CRC7, so on
@@ -4206,6 +4265,7 @@ TEST(fast_mode_late_read_into_the_response_buffer_executes_no_foreign_command)
         ASSERT_TRUE((e >= EV_BAD_CRC7) || driverBuildsCmd(e));
     }
     assertCardHealthy(44U);
+    assertAbortStats(1U, 1U, 0U, 2U, 1U);
 }
 
 /* (b) Not started at the abort: an SD request queues behind a slow WINC
@@ -4230,6 +4290,9 @@ TEST(transfer_aborted_while_queued_behind_another_client_is_never_clocked)
     ASSERT_TRUE(writeUntilComplete(45U, data, 3U) != 0U);
     ASSERT_TRUE(sectorIs(45U, data));
     assertCardHealthy(46U);
+    /* Every try of the failed write (3 here: the request and its two retries)
+     * was aborted while still queued, and each was removed, never drained. */
+    assertAbortStats(0U, 0U, 3U, 0U, 0U);
 }
 
 /* (c) Started at the abort and slow to land (a dead or delayed DMA). On main
@@ -4265,6 +4328,7 @@ TEST(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitti
     }
     passes(3000U);                                    /* detect polling included */
     ASSERT_EQ(gNextHandle, submitted);                /* nothing reached DRV_SPI */
+    ASSERT_EQ(loggedCount("aborted transfer still running"), 1U); /* once per episode */
 
     spiLateCompletion();
     ASSERT_EQ(writeBlocks(47U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR); /* filled before? refused */
@@ -4276,6 +4340,7 @@ TEST(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitti
     ASSERT_EQ(writeBlocks(47U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
     ASSERT_TRUE(sectorIs(47U, data));
     assertCardHealthy(48U);
+    assertAbortStats(1U, 1U, 0U, 4U, 1U);
 }
 
 /* (d) #1338's acceptance case. The 26th flush read of a resync is stuck; the
@@ -4360,8 +4425,196 @@ TEST(requests_queued_at_the_landing_are_all_refused_whatever_their_order)
     assertCardHealthy(50U);
 }
 
+/* Ordering: a landing INSIDE DRV_SDSPI_SetupXfer, at each side of the line that
+ * numbers the request. The caller (diskio) filled `aligned` before calling, and
+ * the landing overwrites it; the request must be refused either way. A landing
+ * before the numbering is why lDRV_SDSPI_AbortLanded refuses through
+ * submitSeq + 1 rather than submitSeq. */
+static void landingInsideSetupXfer(int point, uint32_t lba)
+{
+    static uint8_t aligned[BLOCK];
+    uint8_t payload[BLOCK];
+
+    bootCard();
+    fill(payload, sizeof(payload), (uint8_t)(0x60U + (unsigned)point));
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = (int)BLOCK;
+    ASSERT_EQ(readOne1337(40U, aligned), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+
+    memcpy(aligned, payload, BLOCK);                  /* diskio's fill */
+    gSeqHookAt = point;
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    const unsigned seen = gEventsSeen;
+    DRV_SDSPI_AsyncWrite(gHandle, &h, aligned, lba, 1U);
+    ASSERT_EQ(gSeqHookAt, -1);                        /* the premise: it landed in there */
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    ASSERT_TRUE(memcmp(aligned, payload, BLOCK) != 0);
+    untilEvents(seen, 1U);
+    ASSERT_EQ(gLastEvent, DRV_SDSPI_EVENT_COMMAND_ERROR);
+    passes(100U);
+    ASSERT_TRUE(sectorUntouched(lba));
+
+    ASSERT_TRUE(runUntilAttached(20000U));
+    memcpy(aligned, payload, BLOCK);                  /* diskio refills, after the landing */
+    ASSERT_TRUE(writeUntilComplete(lba, aligned, 3U) != 0U);
+    ASSERT_TRUE(sectorIs(lba, payload));
+    assertCardHealthy(lba + 1U);
+}
+
+TEST(landing_after_the_fill_and_before_the_request_is_numbered_refuses_it)
+{
+    landingInsideSetupXfer(0, 51U);
+}
+
+TEST(landing_after_the_request_is_numbered_and_before_it_is_queued_refuses_it)
+{
+    landingInsideSetupXfer(1, 53U);
+}
+
+/* A running transfer aborted by the watchdog that lands INSIDE the drain window:
+ * the aborting request holds until it lands, and then -- nothing pending -- its
+ * write-in-doubt retry runs and the write completes. Without the hold the
+ * request reports at once, its retry is refused while the transfer is pending,
+ * and the write fails. */
+TEST(aborted_transfer_landing_inside_the_drain_window_lets_the_write_retry_and_land)
+{
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x64U);
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 0;
+    gFault.len = (int)BLOCK;     /* the CMD24 payload */
+    gFault.afterCmd = 24;
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    const unsigned seen = gEventsSeen;
+    DRV_SDSPI_AsyncWrite(gHandle, &h, data, 55U, 1U);
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    for (unsigned i = 0U; (i < 20000U) && (abortStats().drains == 0U); i++)
+    {
+        pass();
+    }
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+    ASSERT_EQ(abortStats().drains, 1U);              /* the premise: it was running */
+    passes(DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST / 2U);
+    ASSERT_EQ(gEventsSeen, seen);                    /* held, not reported */
+    spiLateCompletion();
+    untilEvents(seen, 1U);
+    ASSERT_EQ(gLastEvent, DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(55U, data));
+    /* The cost of the +1 in lDRV_SDSPI_AbortLanded: it cannot tell this landing
+     * (the caller was blocked on the request) from one between a fill and its
+     * numbering, so the next request is refused here too. */
+    assertRefusedAfterLanding(57U);
+    assertCardHealthy(56U);
+    ASSERT_EQ(loggedCount("aborted transfer still running"), 0U);
+    assertAbortStats(1U, 0U, 0U, 1U, 1U);
+}
+
+/* A write in doubt whose CMD24 R1 read -- into pCmdResp, the buffer every
+ * command frame is built in -- is still running when the drain times out. The
+ * write must fail without a retry: a retry's resync would build its frames in
+ * pCmdResp while the read can still land there. The test lands the read at the
+ * worst moment it can find: the first pass that has a frame built and not yet
+ * sent while the read is pending (none, with the fix), else once the write has
+ * failed. The retry gate and the frame gate each prevent this alone; with both
+ * removed the card receives the frame with the R1 byte over its first byte. */
+TEST(write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten)
+{
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x66U);
+    const unsigned badBefore = cmdCount(EV_BAD_CRC7);
+    const unsigned mark = card.eventCount;
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 1;              /* the CMD24's R1 */
+    gFault.afterCmd = 24;
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    const unsigned seen = gEventsSeen;
+    DRV_SDSPI_AsyncWrite(gHandle, &h, data, 58U, 1U);
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    bool landed = false;
+    for (unsigned i = 0U; (i < 20000U) && !landed && (gEventsSeen == seen); i++)
+    {
+        pass();
+        if ((gFault.action == FAULT_NONE) && test1337_FrameBuiltWhilePending())
+        {
+            spiLateCompletion();
+            landed = true;
+        }
+    }
+    untilEvents(seen, 1U);
+    ASSERT_EQ(gLastEvent, DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(test1217_WriteRetries(), 0U);
+    ASSERT_FALSE(landed);                           /* no frame was built while it was pending */
+    if (!landed)
+    {
+        spiLateCompletion();
+    }
+    passes(3000U);
+    ASSERT_EQ(cmdCount(EV_BAD_CRC7) - badBefore, 0);
+    for (unsigned i = mark; (i < card.eventCount) && (i < EVENT_LOG); i++)
+    {
+        const int e = card.events[i];
+        ASSERT_TRUE((e >= EV_BAD_CRC7) || driverBuildsCmd(e));
+    }
+    ASSERT_TRUE(sectorUntouched(58U));
+    ASSERT_TRUE(runUntilAttached(20000U));
+    ASSERT_TRUE(writeUntilComplete(58U, data, 3U) != 0U);
+    ASSERT_TRUE(sectorIs(58U, data));
+    assertCardHealthy(59U);
+    ASSERT_EQ(abortStats().drainTimeouts, 1U);
+}
+
+/* (e) A healthy session -- mount (its sector reads), single- and multi-block
+ * writes, detect polling, in both modes -- moves none of the five counters.
+ * No data reads of its own: the card model produces a read's data lazily and
+ * is only meant to be read through its sector array (see its CMD17). */
+TEST(healthy_session_moves_no_abort_counter)
+{
+    uint8_t data[BLOCK];
+    uint8_t two[2U * BLOCK];
+
+    for (unsigned mode = 0U; mode < 2U; mode++)
+    {
+        if (mode == 0U)
+        {
+            bootCard();
+        }
+        else
+        {
+            resetAll();
+            gUseDriverDefault = true;
+            startDriver();
+            ASSERT_TRUE(runUntilAttached(20000U));
+        }
+        for (uint32_t lba = 54U; lba < 62U; lba++)
+        {
+            fill(data, sizeof(data), (uint8_t)lba);
+            ASSERT_EQ(writeBlocks(lba, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+            ASSERT_TRUE(sectorIs(lba, data));
+            passes(500U);
+        }
+        fill(two, sizeof(two), 0x3CU);
+        ASSERT_EQ(writeBlocks(62U, two, 2U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+        ASSERT_TRUE(sectorIs(62U, two) && sectorIs(63U, two + BLOCK)); /* SECTORS = 64 */
+        passes(3000U);
+        assertAbortStats(0U, 0U, 0U, 0U, 0U);
+    }
+}
+
 int main(void)
 {
+    if (test1337_DrainMs() != DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST)
+    {
+        printf("DRV_SDSPI_ABORT_DRAIN_MS is %u; update DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST\n",
+               test1337_DrainMs());
+        return 1;
+    }
     RUN(init_turns_crc_on_with_valid_frames);
     RUN(driver_default_is_fast_mode);
     RUN(normal_single_and_multi_writes_are_accepted);
@@ -4456,5 +4709,10 @@ int main(void)
     RUN(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting);
     RUN(filler_token_delivered_after_the_next_resyncs_scan_is_reported);
     RUN(requests_queued_at_the_landing_are_all_refused_whatever_their_order);
+    RUN(landing_after_the_fill_and_before_the_request_is_numbered_refuses_it);
+    RUN(landing_after_the_request_is_numbered_and_before_it_is_queued_refuses_it);
+    RUN(aborted_transfer_landing_inside_the_drain_window_lets_the_write_retry_and_land);
+    RUN(write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten);
+    RUN(healthy_session_moves_no_abort_counter);
     return TEST_SUMMARY();
 }

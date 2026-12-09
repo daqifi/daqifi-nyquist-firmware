@@ -3,8 +3,25 @@
  * compiled for a platform it was not written for, and warnings in it are not
  * this test's subject. The driver has one-shot Initialize state and no
  * teardown, so this also gives the test a way to start each case clean. */
+/* #1337: lands a stuck transfer at either side of the request numbering in
+ * DRV_SDSPI_SetupXfer (test_1217_abandoned_write.c). Empty on target. */
+void test1337_SeqHook(int point);
+#define DRV_SDSPI_TEST_HOOK_SEQ(point) test1337_SeqHook(point)
 #include "drv_sdspi.c"
 #include "drv_sdspi_driver_interface.c"
+
+/* #1337: a command frame is built and waiting to be sent while an aborted
+ * transfer is still pending (read-only: no prune). */
+bool test1337_FrameBuiltWhilePending(void)
+{
+    return (gDrvSDSPIObj[0].cmdState == DRV_SDSPI_CMD_SEND_PACKET) &&
+            DRV_SDSPI_AbortedXferIsPending(0);
+}
+
+unsigned test1337_DrainMs(void)
+{
+    return (unsigned)DRV_SDSPI_ABORT_DRAIN_MS;
+}
 
 void test1217_DriverReset(void)
 {

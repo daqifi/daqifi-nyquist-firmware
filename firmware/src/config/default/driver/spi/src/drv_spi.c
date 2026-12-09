@@ -302,6 +302,8 @@ bool DRV_SPI_TransferIsPending(const DRV_HANDLE handle, const DRV_SPI_TRANSFER_H
  * also masks this instance's DMA and SPI interrupt sources, so the transfer
  * cannot be started between the state check and the unlink. Task context only
  * (the lock takes a mutex). */
+static bool lDRV_SPI_ResourceLock(DRV_SPI_OBJ * dObj);    /* defined below */
+static void lDRV_SPI_ResourceUnlock(DRV_SPI_OBJ * dObj);
 bool DRV_SPI_TransferCancelQueued(const DRV_HANDLE handle, const DRV_SPI_TRANSFER_HANDLE xfer)
 {
     const DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
