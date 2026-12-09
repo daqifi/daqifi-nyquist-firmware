@@ -56,6 +56,10 @@ struct scpi_t {
     /* fw#1265 r2: the preliminary parser's result the GET handler reads
      * (libscpi types.h scpi_parser_state_t). Zero = a well-formed line. */
     struct { struct { const char *ptr; } programData; int numberOfParameters; } parser_state;
+    /* fw#1115: SCPI_StorageSDListDir hand-reconciles libscpi types.h's
+     * scpi_t.line_open after its bypass write (the SD task's listing goes
+     * to the wire outside interface->write()). */
+    int line_open;
 };
 
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63

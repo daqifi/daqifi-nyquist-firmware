@@ -299,7 +299,31 @@ static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
     if (!wifi_tcp_server_ConnIsCurrent(gExecGeneration)) {
         return 0;
     }
-    return SCPI_WriteWithRetry(ExecWrite, data, len);
+    /* #1073 x #1115 merge: BOTH writes below go through ExecWrite, the
+     * issuer-generation gate, never the raw wifi_tcp_server_WriteBuffer --
+     * a flushed ';' is command output like any other, and written raw it
+     * would reach a client accepted while this command still runs. */
+    /* #1003/#1010: flush a compound-message ';' armed by libscpi
+     * (SCPI_FlushPendingDelimiter, SCPIInterface.c) ahead of this unit's
+     * own output, whether that output is about to arrive via
+     * SCPI_ResultXxx() or straight through this call, as several
+     * registered query callbacks (SYST:LOG?, ...) do. #1115: SYSTem:
+     * STORage:SD:LISt? is NOT covered here -- its payload bypasses this
+     * function entirely (sd_card_manager_DataReadyCB(), app_freertos.c,
+     * writes straight into wifi_tcp_server_WriteBuffer()); SCPI_
+     * StorageSDListDir() (SCPIStorageSD.c) calls SCPI_FlushPendingDelimiter()
+     * itself instead. */
+    size_t delimiterWritten = SCPI_FlushPendingDelimiter(context, ExecWrite, len);
+    size_t written = SCPI_WriteWithRetry(ExecWrite, data, len);
+    /* #1003/#1010 round 1: record whether the wire now ends in a line
+     * terminator, for SCPI_ErrorEmit() (error.c) to read before deciding
+     * whether an error needs its own closing line first. #1115 round 3:
+     * also tell it whether the flush above actually wrote a ';' this call,
+     * so a flush-only zero-length write (delimiterWritten > 0, len == 0)
+     * is correctly tracked as leaving the line open instead of being read
+     * as a total no-op. */
+    SCPI_TrackLineOpen(context, data, len, delimiterWritten > 0);
+    return written;
 }
 
 /**
@@ -339,14 +363,20 @@ static int SCPI_TCP_Error(scpi_t * context, int_fast16_t err) {
          * could land inside a WiFi stream, the error stays on the queue and is
          * not echoed into the data; otherwise the write is counted in flight
          * so a START cannot arm under it. See SCPI_USB_Error. */
+        /* #1003/#1010: close an earlier unit's still-open value first, in
+         * BOTH branches -- see SCPI_ErrorLineLead() (SCPIInterface.h). */
+        const char *lead = SCPI_ErrorLineLead(context);
         bool counted = false;
         if (!Streaming_BeginWifiErrorEcho(&counted)) {
+            if (lead[0] != '\0') {
+                (void) context->interface->write(context, lead, strlen(lead));
+            }
             LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
                           "SCPI Error %d: %.48s (not echoed: WiFi carries the stream)",
                           (int32_t) err, err_str);
             return 0;
         }
-        snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
+        snprintf(ip, sizeof(ip), "%s**ERROR: %d, \"%s\"\r\n", lead, (int32_t) err, err_str);
         context->interface->write(context, ip, strlen(ip));
         if (counted) {
             Streaming_ExitGatedCommand();
