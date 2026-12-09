@@ -340,6 +340,9 @@ static scpi_interface_t gTestInterface = {
  *                 writes a real, non-CRLF-terminated acknowledgement
  *                 straight through interface->write(), then reports
  *                 success.
+ * TEST:ARM     -- PR #1416 audit r4: a non-query command that writes
+ *                 nothing and arms a stream on THIS transport, as a
+ *                 successful SYSTem:STReam:START does.
  * ------------------------------------------------------------------------- */
 static scpi_result_t TestOkQuery(scpi_t * context) {
     SCPI_ResultCharacters(context, "OK", 2);
@@ -439,6 +442,12 @@ static scpi_result_t TestLogClearSet(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+static scpi_result_t TestArmSet(scpi_t * context) {
+    (void) context;
+    gStreamOnMe = true;
+    return SCPI_RES_OK;
+}
+
 static scpi_result_t TestBypassTimeoutQuery(scpi_t * context) {
     /* Mirrors SCPIStorageSD.c's SCPI_StorageSDListDir() timeout branch, AS
      * FIXED by this PR's round-2 Qodo finding ("Early SD timeouts add a
@@ -499,6 +508,7 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:LOGCLEAR", .callback = TestLogClearSet},
     {.pattern = "TEST:QUEUEONLY?", .callback = TestQueueOnlyQuery},
     {.pattern = "TEST:SELFTERM?", .callback = TestSelfTermQuery},
+    {.pattern = "TEST:ARM", .callback = TestArmSet},
     SCPI_CMD_LIST_END,
 };
 
@@ -1223,6 +1233,24 @@ TEST(midstream_owed_separators_without_payload_add_nothing) {
 
 /* PR #1416 audit r2: an error closes the response its owed separators
  * belonged to; the next unit starts a new response with no ';'. */
+/* PR #1416 audit r4 (blind): a separator written while idle starts the
+ * message's line, so a stream armed later in the same message must not take
+ * its terminator -- the line would be left open ahead of the samples. */
+TEST(separator_written_before_an_arm_keeps_its_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:EMPTY?;:TEST:ARM");
+    ASSERT_CAPTURE_EQ(";\r\n");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 0);
+}
+
+/* Its control: with nothing written before the arm, the message's framing
+ * still drops once the stream is armed. */
+TEST(nothing_written_before_an_arm_drops_the_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:NOWRITE?;:TEST:ARM");
+    ASSERT_CAPTURE_EQ("");
+}
+
 TEST(midstream_owed_separators_do_not_cross_an_error) {
     NEW_TEST_CONTEXT(ctx);
     gStreamOnMe = true;
@@ -1374,6 +1402,8 @@ int main(void) {
     RUN(midstream_owed_separators_without_payload_add_nothing);
     RUN(midstream_owed_separators_do_not_leak_into_the_next_message);
     RUN(midstream_owed_separators_do_not_cross_an_error);
+    RUN(separator_written_before_an_arm_keeps_its_terminator);
+    RUN(nothing_written_before_an_arm_drops_the_terminator);
     RUN(midstream_failing_query_after_empty_reply_leaves_no_phantom_field);
     RUN(midstream_undefined_header_after_empty_reply_leaves_no_phantom_field);
     RUN(idle_empty_query_keeps_its_empty_line_and_releases_the_gate);

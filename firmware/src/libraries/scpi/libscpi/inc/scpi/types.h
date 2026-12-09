@@ -474,7 +474,9 @@ extern "C" {
          * SCPIInterface.c). Read by SCPI_TransportWrite(). */
         scpi_bool_t framing_write;
         /* #1403: TRUE once the CURRENT message has put reply payload on the
-         * wire, i.e. any write that is not framing (SCPI_TransportWrite()).
+         * wire, i.e. any write that is not framing, or a ';' separator
+         * (which starts the line as surely; PR #1416 audit r4)
+         * (SCPI_TransportWrite()).
          * Reset by SCPI_Parse() (parser.c) at each message's start and end.
          * While a stream runs on the transport, a message with no payload
          * writes no framing either, so it adds nothing to the stream. */

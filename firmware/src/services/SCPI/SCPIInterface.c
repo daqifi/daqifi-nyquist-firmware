@@ -11729,7 +11729,12 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
     if (counted) {
         Streaming_ExitGatedCommand();
     }
-    if (!framing && (written > 0u)) {
+    /* A separator that reached the wire has started this message's line as
+     * surely as payload has, so it too obliges the message to close it: in
+     * "LOG?;:LOG?;:SYST:STR:START 1" the ';' goes out idle, and a stream that
+     * START arms must not then take the terminator, leaving ';' unterminated
+     * ahead of the samples (PR #1416 audit r4). */
+    if ((!framing && (written > 0u)) || (delimiterWritten > 0u)) {
         context->msg_payload = TRUE;
     }
     SCPI_TrackLineOpen(context, data, written, delimiterWritten > 0u);
