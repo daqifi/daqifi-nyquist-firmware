@@ -1353,8 +1353,26 @@ static size_t UsbCdc_ScpiWrite(const char* data, size_t len) {
  * @return The number of characters written
  */
 static size_t SCPI_USB_Write(scpi_t * context, const char* data, size_t len) {
-    UNUSED(context);
-    return SCPI_WriteWithRetry(UsbCdc_ScpiWrite, data, len);
+    /* #1003/#1010: flush a compound-message ';' armed by libscpi
+     * (SCPI_FlushPendingDelimiter, SCPIInterface.c) ahead of this unit's
+     * own output, whether that output is about to arrive via
+     * SCPI_ResultXxx() or straight through this call, as several
+     * registered query callbacks (SYST:LOG?, ...) do. #1115: SYSTem:
+     * STORage:SD:LISt? is NOT covered here -- its payload bypasses this
+     * function entirely (sd_card_manager_DataReadyCB(), app_freertos.c,
+     * writes straight into UsbCdc_WriteToBuffer()); SCPI_StorageSDListDir()
+     * (SCPIStorageSD.c) calls SCPI_FlushPendingDelimiter() itself instead. */
+    size_t delimiterWritten = SCPI_FlushPendingDelimiter(context, UsbCdc_ScpiWrite, len);
+    size_t written = SCPI_WriteWithRetry(UsbCdc_ScpiWrite, data, len);
+    /* #1003/#1010 round 1: record whether the wire now ends in a line
+     * terminator, for SCPI_ErrorEmit() (error.c) to read before deciding
+     * whether an error needs its own closing line first. #1115 round 3:
+     * also tell it whether the flush above actually wrote a ';' this call,
+     * so a flush-only zero-length write (delimiterWritten > 0, len == 0)
+     * is correctly tracked as leaving the line open instead of being read
+     * as a total no-op. */
+    SCPI_TrackLineOpen(context, data, len, delimiterWritten > 0);
+    return written;
 }
 
 /**
@@ -1397,14 +1415,20 @@ static int SCPI_USB_Error(scpi_t * context, int_fast16_t err) {
          * true, a START is refused BUSY until the exit below.
          * Logged once per session rather than per error, so a client retrying
          * a refused command cannot flood SYSTem:LOG?. */
+        /* #1003/#1010: close an earlier unit's still-open value first, in
+         * BOTH branches -- see SCPI_ErrorLineLead() (SCPIInterface.h). */
+        const char *lead = SCPI_ErrorLineLead(context);
         bool counted = false;
         if (!Streaming_BeginUsbErrorEcho(&counted)) {
+            if (lead[0] != '\0') {
+                (void) context->interface->write(context, lead, strlen(lead));
+            }
             LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
                           "SCPI Error %d: %.48s (not echoed: USB carries the stream)",
                           (int32_t) err, err_str);
             return 0;
         }
-        snprintf(ip, sizeof(ip), "**ERROR: %d, \"%s\"\r\n", (int32_t) err, err_str);
+        snprintf(ip, sizeof(ip), "%s**ERROR: %d, \"%s\"\r\n", lead, (int32_t) err, err_str);
         size_t len = strlen(ip);
         size_t written = context->interface->write(context, ip, len);
         if (written != len) {

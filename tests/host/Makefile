@@ -5674,6 +5674,139 @@ SCPI999_WIRING_GUARD := check_999_createscpicontext_wiring.sh
 SCPI999_ARG_EXTRACTOR := extract_call_args.pl
 SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
 
+# #1003/#1010: run_1003_tests links the real vendored libscpi (parser.c,
+# error.c -- LIBSCPI_SRCS/LIBSCPI_HDRS above, unchanged from SCPI999_BIN's
+# own set) against a mock scpi_interface_t that re-implements
+# SCPI_FlushPendingDelimiter()'s one decision (SCPIInterface.c is not
+# includable on a host, same reason SCPI999_BIN's own header explains).
+# Kept honest by a grep guard, same shape as SUSPENDREASON_BIN's: it is not
+# enough that SCPIInterface.c HAS a SCPI_FlushPendingDelimiter() that reads
+# pending_delimiter -- both transports' own .write() implementations must
+# still CALL it, or the mock in the test file would be testing a mechanism
+# production no longer wires up.
+SCPI1003_BIN := run_1003_tests
+
+$(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
+                $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
+                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB)
+	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
+	  || { echo "ERROR: scpi_t no longer has a pending_delimiter field in"; \
+	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's fix been"; \
+	       echo "       reverted or reshaped? test_1003_1010_compound_error_line.c's"; \
+	       echo "       TestWrite() mock assumes this exact field."; \
+	       exit 1; }
+	@grep -qE 'line_open' $(LIBSCPI_DIR)/inc/scpi/types.h \
+	  || { echo "ERROR: scpi_t no longer has a line_open field in"; \
+	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's round-1 fix"; \
+	       echo "       (Qodo /agentic_review, 'Storage failures still add blank lines')"; \
+	       echo "       been reverted or reshaped? test_1003_1010_compound_error_line.c's"; \
+	       echo "       TestWrite() mock assumes this exact field."; \
+	       exit 1; }
+	@# Comments are stripped from each extracted body before the containment
+	@# grep below (same technique check_999_createscpicontext_wiring.sh uses,
+	@# and for the same reason): every one of these three functions' bodies
+	@# carries a comment NAMING SCPI_FlushPendingDelimiter right next to the
+	@# call it explains, so an ungrepped-for-comments check here would pass
+	@# even with the real call deleted -- caught by manually deleting the
+	@# call in SCPI_USB_Write() while developing this guard and watching an
+	@# unstripped version of this same check pass anyway.
+	@body=`sed -n '/^size_t SCPI_FlushPendingDelimiter(/,/^}/p' $(SCPI_INTERFACE_C) \
+	        | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: SCPI_FlushPendingDelimiter() was not found in $(SCPI_INTERFACE_C),"; \
+	        echo "       or no longer opens at column 0 -- the guard below can see"; \
+	        echo "       nothing, and a guard that examines nothing must fail."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$body" | grep -qF 'pending_delimiter' \
+	   || { echo "ERROR: SCPI_FlushPendingDelimiter() in $(SCPI_INTERFACE_C) no longer"; \
+	        echo "       reads pending_delimiter -- has #1003/#1010's fix been reshaped?"; \
+	        exit 1; }
+	@tlobody=`sed -n '/^void SCPI_TrackLineOpen(/,/^}/p' $(SCPI_INTERFACE_C) \
+	        | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$tlobody" \
+	   || { echo "ERROR: SCPI_TrackLineOpen() was not found in $(SCPI_INTERFACE_C), or no"; \
+	        echo "       longer opens at column 0 -- the guard below can see nothing, and"; \
+	        echo "       a guard that examines nothing must fail."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$tlobody" | grep -qF 'line_open' \
+	   || { echo "ERROR: SCPI_TrackLineOpen() in $(SCPI_INTERFACE_C) no longer writes"; \
+	        echo "       line_open -- has #1003/#1010's round-1 fix been reshaped?"; \
+	        exit 1; }
+	@usbbody=`sed -n '/^static size_t SCPI_USB_Write(/,/^}/p' $(USBCDC_SRC) \
+	           | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$usbbody" \
+	   || { echo "ERROR: SCPI_USB_Write() was not found in $(USBCDC_SRC), or no longer"; \
+	        echo "       opens at column 0."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$usbbody" | grep -qF 'SCPI_FlushPendingDelimiter' \
+	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer calls"; \
+	        echo "       SCPI_FlushPendingDelimiter() outside a comment -- #1003/#1010's"; \
+	        echo "       fix would no longer apply to the USB transport, and"; \
+	        echo "       test_1003_1010_compound_error_line.c's mock would be testing a"; \
+	        echo "       mechanism production has stopped wiring up."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$usbbody" | grep -qF 'SCPI_TrackLineOpen' \
+	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer calls"; \
+	        echo "       SCPI_TrackLineOpen() outside a comment -- #1003/#1010's round-1 fix"; \
+	        echo "       would no longer apply to the USB transport."; \
+	        exit 1; }
+	@tcpbody=`sed -n '/^static size_t SCPI_TCP_Write(/,/^}/p' $(WIFI_TCP_SRC) \
+	           | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$tcpbody" \
+	   || { echo "ERROR: SCPI_TCP_Write() was not found in $(WIFI_TCP_SRC), or no longer"; \
+	        echo "       opens at column 0."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$tcpbody" | grep -qF 'SCPI_FlushPendingDelimiter' \
+	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer calls"; \
+	        echo "       SCPI_FlushPendingDelimiter() outside a comment -- #1003/#1010's"; \
+	        echo "       fix would no longer apply to the TCP transport, and"; \
+	        echo "       test_1003_1010_compound_error_line.c's mock would be testing a"; \
+	        echo "       mechanism production has stopped wiring up."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$tcpbody" | grep -qF 'SCPI_TrackLineOpen' \
+	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer calls"; \
+	        echo "       SCPI_TrackLineOpen() outside a comment -- #1003/#1010's round-1 fix"; \
+	        echo "       would no longer apply to the TCP transport."; \
+	        exit 1; }
+	@# #1115 round 9: compile the REAL SCPI_TrackLineOpen(), not a mirror of it.
+	@# Extracted between its column-0 signature and closing brace (the guard
+	@# above already proved both exist), CRs stripped (SCPIInterface.c is
+	@# checked out CRLF). Refuse an extraction that is empty or unclosed.
+	@# #1115 round 9 (later): the line-closing decision moved out of libscpi's
+	@# SCPI_ErrorEmit() into the transports' error callbacks, through
+	@# SCPI_ErrorLineLead(). Both callbacks must still call it (comments
+	@# stripped, as above), and the REAL helper is compiled into the mock's
+	@# TestError() alongside SCPI_TrackLineOpen().
+	@for f in "$(USBCDC_SRC):SCPI_USB_Error" "$(WIFI_TCP_SRC):SCPI_TCP_Error"; do \
+	   src=$${f%%:*}; fn=$${f##*:}; \
+	   body=`sed -n "/^static int $$fn(/,/^}/p" $$src \
+	         | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	   test -n "$$body" \
+	     || { echo "ERROR: $$fn() was not found in $$src, or no longer opens at"; \
+	          echo "       column 0 -- the guard below can see nothing."; \
+	          exit 1; }; \
+	   printf '%s\n' "$$body" | grep -qF 'SCPI_ErrorLineLead' \
+	     || { echo "ERROR: $$fn() in $$src no longer calls SCPI_ErrorLineLead()"; \
+	          echo "       outside a comment -- an error after an earlier unit's open"; \
+	          echo "       value would be glued onto it on that transport (#1003)."; \
+	          exit 1; }; \
+	 done
+	@: > gen_1003_track_line_open.h.tmp; \
+	 for fn in 'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead'; do \
+	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
+	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
+	   last=`tail -n 1 gen_1003_one.tmp`; \
+	   [ "$$n" = "1" ] && [ "$$last" = "}" ] \
+	     || { echo "ERROR: could not extract exactly one closed $$fn()"; \
+	          echo "       from $(SCPI_INTERFACE_C) (found $$n, last line '$$last')."; \
+	          exit 1; }; \
+	   cat gen_1003_one.tmp >> gen_1003_track_line_open.h.tmp; \
+	 done; \
+	 mv gen_1003_track_line_open.h.tmp gen_1003_track_line_open.h
+	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
+	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \
+	    $(SCPI_DISPATCH_STUB) -lm
+
 $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(SCPI999_WIRING_GUARD) \
@@ -8550,7 +8683,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -8649,6 +8782,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(BIN970)
 	./$(FAILNEXT_BIN)
 	./$(FAILNEXT_REAL_BIN)
+	./$(SCPI1003_BIN)
 	./$(SCPIDAC_RAILGATE_BIN)
 
 $(SUMBUDGET_BIN): test_1055_stream_end_summary_budget.c test_framework.h \
@@ -9236,6 +9370,7 @@ clean:
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
 	rm -f $(TEAR904_BIN)
+	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
 	rm -f $(CRASH1190_BIN)
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
