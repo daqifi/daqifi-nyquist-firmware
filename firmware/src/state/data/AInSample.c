@@ -131,6 +131,30 @@ static inline bool QueueGrowFits(size_t slots, size_t slotBytes,
 static volatile bool poolActive = false;
 static bool poolOwnsMemory = false;  // false = external (StreamingBufferPool)
 
+/* #1390 r7 (audit r6, HIGH): the queue handle and queueSize change TOGETHER,
+ * under one critical section, and a replaced queue is DETACHED before it is
+ * deleted. A reader that inspects the queue (IsEmpty, Size) captures the
+ * handle and reads it inside one critical section of its own, so on this
+ * single-core part the delete can never land between its capture and its
+ * use: the detach needs the CPU, and the reader holds it. Streaming_ClearStats
+ * is such a reader, and runs on a different task from the START path that
+ * replaces the queue, at either priority. */
+static void AInSampleList_Publish(QueueHandle_t q, uint32_t size) {
+    taskENTER_CRITICAL();
+    analogInputsQueue = q;
+    queueSize = size;
+    taskEXIT_CRITICAL();
+}
+
+static QueueHandle_t AInSampleList_Detach(void) {
+    taskENTER_CRITICAL();
+    QueueHandle_t q = analogInputsQueue;
+    analogInputsQueue = NULL;
+    queueSize = 0;
+    taskEXIT_CRITICAL();
+    return q;
+}
+
 void AInSampleList_Initialize(size_t maxSize, bool dropOnOverflow){
 
     (void)dropOnOverflow;
@@ -161,9 +185,11 @@ void AInSampleList_Initialize(size_t maxSize, bool dropOnOverflow){
         }
     }
 
-    queueSize = maxSize;
-    analogInputsQueue = xQueueCreate(queueSize, sizeof(AInPublicSampleList_t *));
-    configASSERT(analogInputsQueue != NULL);
+    {
+        QueueHandle_t created = xQueueCreate(maxSize, sizeof(AInPublicSampleList_t *));
+        configASSERT(created != NULL);
+        AInSampleList_Publish(created, maxSize);
+    }
 
     // Allocate pool from heap with max-channel element size
     if (samplePoolBase == NULL) {
@@ -175,9 +201,7 @@ void AInSampleList_Initialize(size_t maxSize, bool dropOnOverflow){
             LOG_E("Sample pool alloc failed (%u samples, %u bytes)",
                   (unsigned)poolCapacity,
                   (unsigned)(poolCapacity * poolElementStride));
-            vQueueDelete(analogInputsQueue);
-            analogInputsQueue = NULL;
-            queueSize = 0;
+            vQueueDelete(AInSampleList_Detach());
             poolCapacity = 0;
             configASSERT(0);
             return;
@@ -187,9 +211,7 @@ void AInSampleList_Initialize(size_t maxSize, bool dropOnOverflow){
         if (nextFree == NULL) {
             vPortFree(samplePoolBase);
             samplePoolBase = NULL;
-            vQueueDelete(analogInputsQueue);
-            analogInputsQueue = NULL;
-            queueSize = 0;
+            vQueueDelete(AInSampleList_Detach());
             poolCapacity = 0;
             LOG_E("Sample pool nextFree alloc failed");
             configASSERT(0);
@@ -409,17 +431,18 @@ void AInSampleList_InitializeExternal(void* poolMem, int16_t* freeMem,
                 (void)ClampReportDue(0u, false, &sLastClampNeeded);
                 LOG_I("Sample queue resize: %u -> %u slots (heap free %u)",
                       (unsigned)queueSize, (unsigned)maxSize, (unsigned)freeHeap);
-                vQueueDelete(analogInputsQueue);
-                analogInputsQueue = xQueueCreate(maxSize, sizeof(AInPublicSampleList_t*));
-                configASSERT(analogInputsQueue != NULL);
-                queueSize = maxSize;
+                /* #1390 r7: detach before delete, publish together. */
+                vQueueDelete(AInSampleList_Detach());
+                QueueHandle_t grown = xQueueCreate(maxSize, sizeof(AInPublicSampleList_t*));
+                configASSERT(grown != NULL);
+                AInSampleList_Publish(grown, maxSize);
             }
         }
     } else {
         // First init — must create queue (boot-time malloc, heap is fresh)
-        queueSize = maxSize;
-        analogInputsQueue = xQueueCreate(queueSize, sizeof(AInPublicSampleList_t *));
-        configASSERT(analogInputsQueue != NULL);
+        QueueHandle_t first = xQueueCreate(maxSize, sizeof(AInPublicSampleList_t *));
+        configASSERT(first != NULL);
+        AInSampleList_Publish(first, maxSize);
     }
 
     // Swap to externally provided memory (from StreamingBufferPool)
@@ -468,11 +491,8 @@ void AInSampleList_Destroy()
     // Step 1: Block new pool operations (atomic 32-bit write, no mutex needed)
     poolActive = false;
 
-    // Step 2: Atomically capture and nullify queue handle to prevent further use
-    taskENTER_CRITICAL();
-    QueueHandle_t q = analogInputsQueue;
-    analogInputsQueue = NULL;
-    taskEXIT_CRITICAL();
+    // Step 2: Atomically capture and nullify queue handle (and its size)
+    QueueHandle_t q = AInSampleList_Detach();
 
     // Step 3 & 4: Drain queue and delete (using captured handle)
     if (q != NULL) {
@@ -505,8 +525,6 @@ void AInSampleList_Destroy()
     if (poolMutex != NULL) {
         xSemaphoreGive(poolMutex);
     }
-
-    queueSize = 0;
 }
 
 bool AInSampleList_PushBack(const AInPublicSampleList_t* pData){
@@ -566,36 +584,35 @@ bool AInSampleList_PeekFront(AInPublicSampleList_t** ppData)
 
 size_t AInSampleList_Size()
 {
-    if (queueSize == 0) {
-        return 0;
-    }
-
-    // Atomically capture queue handle to prevent TOCTOU race with Destroy
+    /* #1390 r7: handle, size and the read under one critical section, so the
+     * queue cannot be replaced or deleted between them (see Publish/Detach).
+     * uxQueueSpacesAvailable nests its own critical section, which this port
+     * supports (uxCriticalNesting, FreeRTOS_tasks.c vTaskEnterCritical). */
+    size_t n = 0;
     taskENTER_CRITICAL();
     QueueHandle_t q = analogInputsQueue;
-    taskEXIT_CRITICAL();
-
-    if (q == NULL) {
-        return 0;
+    if (q != NULL && queueSize != 0) {
+        n = queueSize - uxQueueSpacesAvailable(q);
     }
-
-    return (queueSize - uxQueueSpacesAvailable(q));
+    taskEXIT_CRITICAL();
+    return n;
 }
 
 bool AInSampleList_IsEmpty()
 {
-    // Atomically capture queue handle to prevent TOCTOU race with Destroy
+    /* #1390 r7 (audit r6, HIGH): capture and read under ONE critical section.
+     * The old form captured, left the section, then peeked: a reader at lower
+     * priority than the START path could be preempted in between and peek a
+     * queue that START had just deleted. A detached (NULL) queue is empty:
+     * the replace path has already drained it. */
+    bool empty = true;
     taskENTER_CRITICAL();
     QueueHandle_t q = analogInputsQueue;
-    taskEXIT_CRITICAL();
-
-    if (q == NULL) {
-        return true;
+    if (q != NULL) {
+        empty = (uxQueueMessagesWaiting(q) == 0u);
     }
-
-    AInPublicSampleList_t* pData;
-    BaseType_t queueResult = xQueuePeek(q, &pData, 0);
-    return queueResult != pdTRUE;
+    taskEXIT_CRITICAL();
+    return empty;
 }
 
 

@@ -913,19 +913,62 @@ $(GROW1349_BIN): test_1349_queue_grow_contiguous.c test_framework.h \
 	@# whitespace and line breaks tolerated. In that body: the ARGUMENTS of
 	@# QueueGrowFits (3rd freeHeap, 4th the largest free block), a
 	@# vPortGetHeapStats(&heapStats) BEFORE the guard, and the ONE
-	@# vQueueDelete(analogInputsQueue) AFTER it.
+	@# vQueueDelete AFTER it -- of the DETACHED queue since #1390 r7
+	@# (vQueueDelete(AInSampleList_Detach()), see test_1390_queue_swap.c).
 	@body=`$(CC) -fpreprocessed -E $(GROW1349_SRC) 2>/dev/null | tr -d '\r' \
 	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' \
 	   | tr -s '[:space:]' ' '`; \
 	 deletes=`echo "$$body" | grep -o 'vQueueDelete' | wc -l | tr -d ' '`; \
 	 test "$$deletes" = 1 \
-	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *analogInputsQueue *\)' \
+	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *AInSampleList_Detach *\( *\) *\)' \
 	  || { echo "FAIL: #1349 -- AInSampleList_InitializeExternal no longer decides on"; \
 	       echo "      QueueGrowFits(maxSize, .., freeHeap, heapStats.xSizeOfLargestFreeBlockInBytes)"; \
 	       echo "      after vPortGetHeapStats(&heapStats) and before its single vQueueDelete"; \
 	       echo "      (vQueueDelete count in the function: $$deletes)."; \
 	       rm -f $(GROW1349_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(GROW1349_BIN) test_1349_queue_grow_contiguous.c
+
+# #1390 r7 (PR #1414 audit r6): no reader can reach a freed AIn queue.
+#
+# Publish, Detach, Size and IsEmpty are spliced verbatim out of AInSample.c.
+# Two pins, comment-stripped via the compiler:
+#   1. nothing outside Publish/Detach writes analogInputsQueue or queueSize
+#      (declarations excepted), so the pair is always published together;
+#   2. AInSampleList_InitializeExternal's grow path is
+#      vQueueDelete(AInSampleList_Detach()) -> xQueueCreate -> AInSampleList_Publish,
+#      the order writer_replace() in the test runs.
+SWAP1390_BIN := run_1390_queue_swap_tests
+SWAP1390_GEN := gen_1390_queue_swap.h
+SWAP1390_SRC := ../../firmware/src/state/data/AInSample.c
+
+$(SWAP1390_BIN): test_1390_queue_swap.c test_framework.h $(SWAP1390_SRC) $(RECIPES)
+	@rm -f $(SWAP1390_GEN)
+	@for f in '^static void AInSampleList_Publish(' '^static QueueHandle_t AInSampleList_Detach(' \
+	          '^size_t AInSampleList_Size()' '^bool AInSampleList_IsEmpty()'; do \
+	   n=`grep -c "$$f" $(SWAP1390_SRC)`; \
+	   test "$$n" = 1 || { echo "ERROR: #1390 r7 -- expected one '$$f' in $(SWAP1390_SRC), got $$n."; \
+	                       rm -f $(SWAP1390_GEN); exit 1; }; \
+	   sed -n "/$$f/,/^}/p" $(SWAP1390_SRC) | tr -d '\r' >> $(SWAP1390_GEN); \
+	 done
+	@fns=`grep -c '^}' $(SWAP1390_GEN)`; test "$$fns" = 4 \
+	  || { echo "ERROR: #1390 r7 -- spliced $$fns function(s), want 4."; rm -f $(SWAP1390_GEN); exit 1; }
+	@src=`$(CC) -fpreprocessed -E $(SWAP1390_SRC) 2>/dev/null | tr -d '\r' \
+	   | sed '/^static void AInSampleList_Publish(/,/^}/d; /^static QueueHandle_t AInSampleList_Detach(/,/^}/d' \
+	   | grep -v '^static '`; \
+	 w=`echo "$$src" | grep -cE '(analogInputsQueue|queueSize) *=[^=]'`; \
+	 test "$$w" = 0 \
+	  || { echo "FAIL: #1390 r7 -- $$w write(s) to analogInputsQueue/queueSize outside"; \
+	       echo "      AInSampleList_Publish/AInSampleList_Detach:"; \
+	       echo "$$src" | grep -nE '(analogInputsQueue|queueSize) *=[^=]'; \
+	       rm -f $(SWAP1390_GEN); exit 1; }
+	@body=`$(CC) -fpreprocessed -E $(SWAP1390_SRC) 2>/dev/null | tr -d '\r' \
+	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' | tr -s '[:space:]' ' '`; \
+	 echo "$$body" | grep -qE 'vQueueDelete *\( *AInSampleList_Detach *\( *\) *\) *; *QueueHandle_t *grown *= *xQueueCreate *\( *maxSize *,[^;]*\) *; *configASSERT *\( *grown *!= *NULL *\) *; *AInSampleList_Publish *\( *grown *, *maxSize *\) *;' \
+	  || { echo "FAIL: #1390 r7 -- AInSampleList_InitializeExternal's grow path is no longer"; \
+	       echo "      vQueueDelete(AInSampleList_Detach()); grown = xQueueCreate(maxSize, ..);"; \
+	       echo "      configASSERT(grown != NULL); AInSampleList_Publish(grown, maxSize);"; \
+	       rm -f $(SWAP1390_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(SWAP1390_BIN) test_1390_queue_swap.c
 
 # #1353: SYSTem:POWer:STATe passes the mid-stream gate only with the value 0.
 # Compiles the REAL decision (SCPIGateValue.h, included as-is) and drives it
@@ -8651,7 +8694,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -8729,6 +8772,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
 	./$(GROW1349_BIN)
+	./$(SWAP1390_BIN)
 	./$(STANDBY1353_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(OUT1279_BIN)
@@ -9345,7 +9389,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

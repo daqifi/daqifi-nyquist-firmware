@@ -1316,6 +1316,27 @@ void Streaming_EmitSessionSummary(void);
  * cardinality. */
 void Streaming_ReportEncoderSampleLoss(uint32_t samples);
 
+/**
+ * #1390: the stats epoch. Advanced by every Streaming_ClearStats(); every AIN
+ * and DIO sample is stamped with it when produced (statsEpoch in
+ * AInPublicSampleList_t / DIOSample), so a sample queued before a mid-stream
+ * SYSTem:STReam:STATS:CLEar is not booked into the new stats' StopDiscarded*.
+ */
+uint8_t Streaming_StatsEpoch(void);
+
+/**
+ * #1390: an encoder calls one of these, with the sample's statsEpoch, for
+ * each AIN sample / DIO element whose bytes it has COMMITTED to the packet
+ * being built -- after its pop succeeded and its bytes were kept, never on a
+ * drop, eviction or encode-failure path (those book their own loss). If STOP
+ * then makes the host-facing write abandon the packet, those samples are
+ * booked into StopDiscardedSamples / StopDiscardedDioSamples. Takes the stamp
+ * rather than the sample because some encoders free the sample before its
+ * bytes are known to be kept. Streaming (encoder) task only.
+ */
+void Streaming_NoteAinEncoded(uint8_t sampleStatsEpoch);
+void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch);
+
 // #388 — Compile-time profiling counters for the PB streaming hot path.
 // When enabled, instruments encoder + USB write paths with _CP0_GET_COUNT()
 // cycle measurements.  Off by default in production: enable here for a
@@ -1480,6 +1501,24 @@ typedef struct {
     uint32_t readLoopMaxCycles;     // Longest single-tick loop time
 #endif
     uint64_t totalSamplesStreamed;   // Samples successfully queued (64-bit for week-long sessions)
+    /* #1390: samples that were QUEUED -- so already counted in
+     * totalSamplesStreamed above -- and then discarded unsent by the #533
+     * session drain (Streaming_DrainSessionSampleQueues: at Stop, and the
+     * Start-side backstop, which runs BEFORE Streaming_ClearStats and so books
+     * a straggler to the session that queued it). A host's exact delivered
+     * count is totalSamplesStreamed - stopDiscardedSamples. totalSamplesStreamed
+     * itself is deliberately unchanged: it is documented as "queued", the
+     * #265/#745 invariant timerISRCalls == totalSamplesStreamed +
+     * queueDroppedSamples rests on it, and it is the loss denominator.
+     * NOT a loss term either: discarding the tail at STOP is the #533 design
+     * (no sample may leak into the next session), so like scanStaleDropped it
+     * is reported on its own and kept out of SampleLossPercent/PPM and the
+     * window figure. At most one queue's depth per drain, so 32 bits. */
+    uint32_t stopDiscardedSamples;
+    /* #1390: DIO samples the same drain discards. DIO has no "streamed"
+     * counter to reconcile against; this makes the discard visible rather
+     * than silent. Same exclusions as stopDiscardedSamples. */
+    uint32_t stopDiscardedDioSamples;
     uint64_t totalBytesStreamed;     // Total bytes encoded (64-bit for week-long sessions)
     uint32_t windowLossPercent;     // Windowed sample loss percentage (0-100)
     // Timer ISR tracking (#265). Distinguishes "timer firing at requested rate"

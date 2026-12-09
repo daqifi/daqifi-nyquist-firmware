@@ -90,9 +90,23 @@ extern "C" {
     typedef struct {
         uint32_t Timestamp;        /**< Shared timestamp for all channels in this sample */
         uint16_t validMask;        /**< Bitmask: bit j = Values[j] is valid */
-        uint16_t channelCount;     /**< Number of Values[] entries (= mapping.count) */
+        uint8_t  channelCount;     /**< Number of Values[] entries (= mapping.count, <= MAX_AIN_PUBLIC_CHANNELS) */
+        /** #1390: the stats epoch (Streaming_StatsEpoch()) this sample was
+         *  produced in. A sample queued before a SYSTem:STReam:STATS:CLEar
+         *  belongs to the cleared stats, so it is neither added to the new
+         *  TotalSamplesStreamed nor counted in StopDiscardedSamples. Takes
+         *  half of what was a uint16_t channelCount, so the header stays
+         *  8 bytes and no pool element grows. */
+        uint8_t  statsEpoch;
         uint32_t Values[];         /**< Packed channel values [0..channelCount-1] */
     } AInPublicSampleList_t;
+
+    /* #1390: the 8-byte header is assumed by the pool stride
+     * (AInSampleList_ElementSize) and documented above; pin it. */
+    _Static_assert(sizeof(AInPublicSampleList_t) == 8u,
+                   "AInPublicSampleList_t header must stay 8 bytes");
+    _Static_assert(MAX_AIN_PUBLIC_CHANNELS <= 255,
+                   "channelCount is a uint8_t");
 
     /**
      * Compute the per-element byte size for a given channel count.
