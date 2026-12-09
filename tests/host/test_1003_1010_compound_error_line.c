@@ -1235,6 +1235,24 @@ TEST(midstream_owed_separators_do_not_cross_an_error) {
     ASSERT_CAPTURE_EQ(";\r\n" UNDEFINED_LINE "OK\r\n");
 }
 
+/* PR #1416 audit r3 (both legs): a dropped error lead must still close the
+ * empty reply's line, or the next query gets a phantom ';'. */
+TEST(midstream_failing_query_after_empty_reply_leaves_no_phantom_field) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:EMPTY?;:TEST:FAIL?;*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+}
+
+TEST(midstream_undefined_header_after_empty_reply_leaves_no_phantom_field) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:EMPTY?;:NOSUCH:HEADER?;*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+}
+
 TEST(midstream_owed_separators_do_not_leak_into_the_next_message) {
     NEW_TEST_CONTEXT(ctx);
     gStreamOnMe = true;
@@ -1356,6 +1374,8 @@ int main(void) {
     RUN(midstream_owed_separators_without_payload_add_nothing);
     RUN(midstream_owed_separators_do_not_leak_into_the_next_message);
     RUN(midstream_owed_separators_do_not_cross_an_error);
+    RUN(midstream_failing_query_after_empty_reply_leaves_no_phantom_field);
+    RUN(midstream_undefined_header_after_empty_reply_leaves_no_phantom_field);
     RUN(idle_empty_query_keeps_its_empty_line_and_releases_the_gate);
     RUN(stray_parameter_on_empty_query_answers_only_the_error);
     RUN(stray_parameter_on_no_write_query_answers_only_the_error);

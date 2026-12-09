@@ -11702,12 +11702,21 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
          * an empty unit's response field, so it is OWED, not dropped: it is
          * written ahead of this message's next write that reaches the wire,
          * so "LOG?;:LOG?;*IDN?" still answers ";;<idn>" (PR #1416 audit r1).
-         * If no write reaches the wire, it goes with the message. Nothing
-         * reached the wire here, so the line state is left as it is. */
-        if (context->pending_delimiter) {
+         * If no write reaches the wire, it goes with the message.
+         *
+         * Only the BYTES are elided. The line state moves exactly as if they
+         * had been written, because the parser reads it to decide the next
+         * unit's response (PR #1416 audit r3): a dropped error lead left an
+         * empty reply's line "open", processCommand() then set first_output
+         * FALSE again after the error had reset it, and the next query got a
+         * phantom ';' -- "LOG?;:<failing query>;:SYST:ERR:COUN?" answered
+         * ";1" mid-stream where main answers "1". */
+        const scpi_bool_t owedNow = context->pending_delimiter;
+        if (owedNow) {
             context->pending_delimiter = FALSE;
             context->owed_delimiters++;
         }
+        SCPI_TrackLineOpen(context, data, len, owedNow);
         return len;
     }
     size_t delimiterWritten = 0u;
