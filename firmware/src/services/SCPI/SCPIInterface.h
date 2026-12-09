@@ -240,6 +240,123 @@ extern "C" {
     size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
                                const char* data, size_t len);
 
+    /*!
+     * #1003/#1010: flush libscpi's compound-message separator if one is
+     * pending. processCommand() (parser.c) arms context->pending_delimiter
+     * ahead of a query unit that follows an already-written result in the
+     * same compound message, but does not write it -- writing it before
+     * knowing whether the unit's own callback succeeds is exactly how an
+     * error line used to end up preceded by a stray ';'. Both transports'
+     * interface->write() implementations call this first, so a pending ';'
+     * lands ahead of the unit's own first byte regardless of whether that
+     * byte comes from SCPI_ResultXxx() or a callback writing straight to
+     * interface->write() (SYST:LOG? and most of the other ~20 direct-write
+     * query callbacks). #1115: SYSTem:STORage:SD:LISt? is the one exception
+     * -- its payload is delivered asynchronously by the SD task
+     * (sd_card_manager_DataReadyCB(), app_freertos.c), which has no scpi_t*
+     * and cannot reach interface->write() at all, so SCPI_StorageSDListDir()
+     * (SCPIStorageSD.c) calls this funnel itself, explicitly, before arming
+     * that transfer. A unit whose callback fails before writing anything
+     * never reaches here; SCPI_ErrorEmit() (error.c)
+     * discards the armed flag instead.
+     * @param context SCPI context (its pending_delimiter field is consumed)
+     * @param writeFn Transport write function (USB or WiFi buffer write)
+     * @param nextWriteLen Length of the write this call is guarding.
+     *                     #1115: no longer gates whether the flush happens --
+     *                     it did until parser.c's writeData() started making
+     *                     a deliberate zero-length call for an empty-but-
+     *                     successful query result, specifically so THAT case
+     *                     also gets to flush and consume this flag. See the
+     *                     implementation's own comment for why this is safe
+     *                     for every other (real-length) caller too.
+     * @return bytes written for the separator itself (0 or 1)
+     */
+    size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn,
+                                       size_t nextWriteLen);
+
+    /*!
+     * #1003/#1010 round 1 (Qodo /agentic_review, "Storage failures still
+     * add blank lines"): track whether the wire currently ends in
+     * SCPI_LINE_ENDING, for SCPI_ErrorEmit() (error.c) to read as
+     * context->line_open. Both transports' interface->write()
+     * implementations call this AFTER their real payload write, passing
+     * whether SCPI_FlushPendingDelimiter() (just before it) actually wrote
+     * a separator this same call. #1403 (T4): SCPI_TransportWrite() passes
+     * the count SCPI_WriteWithRetry() WROTE, not the length it was asked to
+     * write: after a short write the wire ends at data[written - 1], and
+     * deciding from data[len - 1] could give the next error one line ending
+     * too many or too few.
+     * #1115 round 3 (finding 1/3, "A flushed empty-result separator is not
+     * tracked as open output"): `len == 0` is a no-op ONLY when
+     * `delimiterFlushed` is also false. A flushed ';' with no payload
+     * write following it in the SAME call (an empty-but-successful query
+     * result, e.g. SYSTem:COMMunicate:UART:READ? with a 0-byte count) is
+     * itself a non-terminator byte now on the wire and must open the line
+     * -- see the implementation's own comment. The previous unconditional
+     * "len == 0 changes nothing" rule left line_open stale in exactly that
+     * case, so a following error skipped its own leading CRLF and glued
+     * onto the separator.
+     * @param context SCPI context (its line_open field is written)
+     * @param data The bytes just written (same pointer passed to write())
+     * @param len Length of data; 0 with delimiterFlushed false is a no-op
+     * @param delimiterFlushed Whether SCPI_FlushPendingDelimiter() wrote a
+     *                         ';' ahead of this same write
+     */
+    void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
+                             scpi_bool_t delimiterFlushed);
+
+    /**
+     * #1003/#1010 (#1115 round 9): what a transport's error callback writes
+     * ahead of its `**ERROR` line -- SCPI_LINE_ENDING when an earlier unit of
+     * the same compound message left its value unterminated (line_open, kept
+     * by SCPI_TrackLineOpen()), else "". The callback writes it even when it
+     * does not echo the error line (#1353, mid-stream): the open value still
+     * needs its terminator, and libscpi's end-of-message newline will not add
+     * one after an error (SCPI_ErrorEmit() sets first_output).
+     * Lives here rather than in libscpi's SCPI_ErrorEmit() so that libscpi's
+     * error path writes nothing itself (the scpi_nonquery_write gate).
+     * @param context SCPI context (its line_open field is read)
+     * @return SCPI_LINE_ENDING or "" -- never NULL
+     */
+    const char * SCPI_ErrorLineLead(const scpi_t * context);
+
+    /*! #1403: a transport's echo gate, Streaming_BeginUsbErrorEcho() or
+     *  Streaming_BeginWifiErrorEcho() (streaming.h): false while a stream
+     *  runs, or is being armed, on that transport. */
+    typedef bool (*ScpiFramingGateFn)(bool* pCounted);
+
+    /**
+     * #1403: THE write path of both SCPI transports (SCPI_USB_Write,
+     * SCPI_TCP_Write). Flushes a pending ';', writes, and tracks the line,
+     * as those callbacks did inline before; and decides FRAMING here, once,
+     * for both.
+     *
+     * Framing is libscpi's end-of-message terminator, an error's lead written
+     * alone, and a zero-length write (it exists only to flush a ';'). Every
+     * other write is reply payload. While a stream runs on this transport
+     * (`mayFrame` says no), framing in a message that has written no payload
+     * is DROPPED: such a message adds nothing to the binary stream, where a
+     * stray "\r\n" was read as a frame length (#1403). Framing after payload
+     * is written, so a payload-bearing reply to a stream-OK query is
+     * byte-identical to before. Idle, nothing is dropped.
+     *
+     * The gate is the one the error echo uses, so the check and the write are
+     * serialized against a START arming exactly as an echoed error is; when
+     * it counts the write in flight it is released here, after the write.
+     * @return bytes written; a dropped write reports `len` (it was handled)
+     */
+    size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
+                               ScpiFramingGateFn mayFrame,
+                               const char * data, size_t len);
+
+    /**
+     * #1403: write `data` through interface->write() marked as framing (see
+     * SCPI_TransportWrite()). Used for an error's lead when the error line
+     * itself is not echoed: the lead still closes an open payload line, and
+     * is dropped when the message has no payload to close.
+     */
+    size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
+
     /**
      * Printf-style helper for writing formatted text to a SCPI response.
      * Uses an internal 192-byte buffer; each call is one write.

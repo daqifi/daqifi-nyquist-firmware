@@ -1639,12 +1639,14 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
     uint8_t dioDir[2] = {0};
     size_t dioDirSize = 0;
     uint32_t dioTimestamp = state->StreamTrigStamp;  /* #614: fallback if no DIO sample */
+    uint8_t dioStatsEpoch = 0u;  /* #1390: noted once the message carrying it is written */
 
     if (hasDIO) {
         DIOSample DIOdata;
         if (DIOSampleList_PopFront(&state->DIOSamples, &DIOdata)) {
             memcpy(dioValues, &DIOdata.Values, sizeof(dioValues));
             dioSize = sizeof(dioValues);
+            dioStatsEpoch = DIOdata.statsEpoch;
             /* #614 (Qodo): stamp the standalone DIO frame with the tick that
              * captured this sample, not the live StreamTrigStamp, which drifts
              * ahead under encoder lag. */
@@ -1724,6 +1726,9 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
              * shift below is defined (asserted just before this loop). */
             uint32_t validMaskForMsg = pPublicSampleList->validMask &
                     ((1u << chCount) - 1u);
+            /* #1390: likewise captured before the free; noted only once this
+             * sample's message is actually written below. */
+            const uint8_t ainStatsEpoch = pPublicSampleList->statsEpoch;
 
             AInSampleList_FreeToPool(pPublicSampleList);
 
@@ -1759,6 +1764,10 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
                     return bufferOffset > 0 ? bufferOffset : 0;
                 }
                 bufferOffset += written;
+                Streaming_NoteAinEncoded(ainStatsEpoch);       // #1390: committed
+                if (dioS > 0) {
+                    Streaming_NoteDioEncoded(dioStatsEpoch);   // #1390: rode in this message
+                }
             }
         }
     }
@@ -1777,6 +1786,7 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
 
         if (written > 0) {
             bufferOffset += written;
+            Streaming_NoteDioEncoded(dioStatsEpoch);  // #1390: committed
         } else {
             /* #970: the DIO sample was popped into dioValues at the top of this
              * function and cannot be put back, so a zero return destroys it.

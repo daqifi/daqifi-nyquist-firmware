@@ -913,19 +913,62 @@ $(GROW1349_BIN): test_1349_queue_grow_contiguous.c test_framework.h \
 	@# whitespace and line breaks tolerated. In that body: the ARGUMENTS of
 	@# QueueGrowFits (3rd freeHeap, 4th the largest free block), a
 	@# vPortGetHeapStats(&heapStats) BEFORE the guard, and the ONE
-	@# vQueueDelete(analogInputsQueue) AFTER it.
+	@# vQueueDelete AFTER it -- of the DETACHED queue since #1390 r7
+	@# (vQueueDelete(AInSampleList_Detach()), see test_1390_queue_swap.c).
 	@body=`$(CC) -fpreprocessed -E $(GROW1349_SRC) 2>/dev/null | tr -d '\r' \
 	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' \
 	   | tr -s '[:space:]' ' '`; \
 	 deletes=`echo "$$body" | grep -o 'vQueueDelete' | wc -l | tr -d ' '`; \
 	 test "$$deletes" = 1 \
-	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *analogInputsQueue *\)' \
+	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *AInSampleList_Detach *\( *\) *\)' \
 	  || { echo "FAIL: #1349 -- AInSampleList_InitializeExternal no longer decides on"; \
 	       echo "      QueueGrowFits(maxSize, .., freeHeap, heapStats.xSizeOfLargestFreeBlockInBytes)"; \
 	       echo "      after vPortGetHeapStats(&heapStats) and before its single vQueueDelete"; \
 	       echo "      (vQueueDelete count in the function: $$deletes)."; \
 	       rm -f $(GROW1349_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(GROW1349_BIN) test_1349_queue_grow_contiguous.c
+
+# #1390 r7 (PR #1414 audit r6): no reader can reach a freed AIn queue.
+#
+# Publish, Detach, Size and IsEmpty are spliced verbatim out of AInSample.c.
+# Two pins, comment-stripped via the compiler:
+#   1. nothing outside Publish/Detach writes analogInputsQueue or queueSize
+#      (declarations excepted), so the pair is always published together;
+#   2. AInSampleList_InitializeExternal's grow path is
+#      vQueueDelete(AInSampleList_Detach()) -> xQueueCreate -> AInSampleList_Publish,
+#      the order writer_replace() in the test runs.
+SWAP1390_BIN := run_1390_queue_swap_tests
+SWAP1390_GEN := gen_1390_queue_swap.h
+SWAP1390_SRC := ../../firmware/src/state/data/AInSample.c
+
+$(SWAP1390_BIN): test_1390_queue_swap.c test_framework.h $(SWAP1390_SRC) $(RECIPES)
+	@rm -f $(SWAP1390_GEN)
+	@for f in '^static void AInSampleList_Publish(' '^static QueueHandle_t AInSampleList_Detach(' \
+	          '^size_t AInSampleList_Size()' '^bool AInSampleList_IsEmpty()'; do \
+	   n=`grep -c "$$f" $(SWAP1390_SRC)`; \
+	   test "$$n" = 1 || { echo "ERROR: #1390 r7 -- expected one '$$f' in $(SWAP1390_SRC), got $$n."; \
+	                       rm -f $(SWAP1390_GEN); exit 1; }; \
+	   sed -n "/$$f/,/^}/p" $(SWAP1390_SRC) | tr -d '\r' >> $(SWAP1390_GEN); \
+	 done
+	@fns=`grep -c '^}' $(SWAP1390_GEN)`; test "$$fns" = 4 \
+	  || { echo "ERROR: #1390 r7 -- spliced $$fns function(s), want 4."; rm -f $(SWAP1390_GEN); exit 1; }
+	@src=`$(CC) -fpreprocessed -E $(SWAP1390_SRC) 2>/dev/null | tr -d '\r' \
+	   | sed '/^static void AInSampleList_Publish(/,/^}/d; /^static QueueHandle_t AInSampleList_Detach(/,/^}/d' \
+	   | grep -v '^static '`; \
+	 w=`echo "$$src" | grep -cE '(analogInputsQueue|queueSize) *=[^=]'`; \
+	 test "$$w" = 0 \
+	  || { echo "FAIL: #1390 r7 -- $$w write(s) to analogInputsQueue/queueSize outside"; \
+	       echo "      AInSampleList_Publish/AInSampleList_Detach:"; \
+	       echo "$$src" | grep -nE '(analogInputsQueue|queueSize) *=[^=]'; \
+	       rm -f $(SWAP1390_GEN); exit 1; }
+	@body=`$(CC) -fpreprocessed -E $(SWAP1390_SRC) 2>/dev/null | tr -d '\r' \
+	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' | tr -s '[:space:]' ' '`; \
+	 echo "$$body" | grep -qE 'vQueueDelete *\( *AInSampleList_Detach *\( *\) *\) *; *QueueHandle_t *grown *= *xQueueCreate *\( *maxSize *,[^;]*\) *; *configASSERT *\( *grown *!= *NULL *\) *; *AInSampleList_Publish *\( *grown *, *maxSize *\) *;' \
+	  || { echo "FAIL: #1390 r7 -- AInSampleList_InitializeExternal's grow path is no longer"; \
+	       echo "      vQueueDelete(AInSampleList_Detach()); grown = xQueueCreate(maxSize, ..);"; \
+	       echo "      configASSERT(grown != NULL); AInSampleList_Publish(grown, maxSize);"; \
+	       rm -f $(SWAP1390_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(SWAP1390_BIN) test_1390_queue_swap.c
 
 # #1353: SYSTem:POWer:STATe passes the mid-stream gate only with the value 0.
 # Compiles the REAL decision (SCPIGateValue.h, included as-is) and drives it
@@ -5631,6 +5674,164 @@ SCPI999_WIRING_GUARD := check_999_createscpicontext_wiring.sh
 SCPI999_ARG_EXTRACTOR := extract_call_args.pl
 SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
 
+# #1003/#1010: run_1003_tests links the real vendored libscpi (parser.c,
+# error.c -- LIBSCPI_SRCS/LIBSCPI_HDRS above, unchanged from SCPI999_BIN's
+# own set) against a mock scpi_interface_t that re-implements
+# SCPI_FlushPendingDelimiter()'s one decision (SCPIInterface.c is not
+# includable on a host, same reason SCPI999_BIN's own header explains).
+# Kept honest by a grep guard, same shape as SUSPENDREASON_BIN's: it is not
+# enough that SCPIInterface.c HAS a SCPI_FlushPendingDelimiter() that reads
+# pending_delimiter -- both transports' own .write() implementations must
+# still CALL it, or the mock in the test file would be testing a mechanism
+# production no longer wires up.
+SCPI1003_BIN := run_1003_tests
+
+$(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
+                $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
+                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB)
+	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
+	  || { echo "ERROR: scpi_t no longer has a pending_delimiter field in"; \
+	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's fix been"; \
+	       echo "       reverted or reshaped? test_1003_1010_compound_error_line.c's"; \
+	       echo "       TestWrite() mock assumes this exact field."; \
+	       exit 1; }
+	@grep -qE 'line_open' $(LIBSCPI_DIR)/inc/scpi/types.h \
+	  || { echo "ERROR: scpi_t no longer has a line_open field in"; \
+	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's round-1 fix"; \
+	       echo "       (Qodo /agentic_review, 'Storage failures still add blank lines')"; \
+	       echo "       been reverted or reshaped? test_1003_1010_compound_error_line.c's"; \
+	       echo "       TestWrite() mock assumes this exact field."; \
+	       exit 1; }
+	@# Comments are stripped from each extracted body before the containment
+	@# grep below (same technique check_999_createscpicontext_wiring.sh uses,
+	@# and for the same reason): every one of these three functions' bodies
+	@# carries a comment NAMING SCPI_FlushPendingDelimiter right next to the
+	@# call it explains, so an ungrepped-for-comments check here would pass
+	@# even with the real call deleted -- caught by manually deleting the
+	@# call in SCPI_USB_Write() while developing this guard and watching an
+	@# unstripped version of this same check pass anyway.
+	@body=`sed -n '/^size_t SCPI_FlushPendingDelimiter(/,/^}/p' $(SCPI_INTERFACE_C) \
+	        | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$body" \
+	   || { echo "ERROR: SCPI_FlushPendingDelimiter() was not found in $(SCPI_INTERFACE_C),"; \
+	        echo "       or no longer opens at column 0 -- the guard below can see"; \
+	        echo "       nothing, and a guard that examines nothing must fail."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$body" | grep -qF 'pending_delimiter' \
+	   || { echo "ERROR: SCPI_FlushPendingDelimiter() in $(SCPI_INTERFACE_C) no longer"; \
+	        echo "       reads pending_delimiter -- has #1003/#1010's fix been reshaped?"; \
+	        exit 1; }
+	@tlobody=`sed -n '/^void SCPI_TrackLineOpen(/,/^}/p' $(SCPI_INTERFACE_C) \
+	        | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$tlobody" \
+	   || { echo "ERROR: SCPI_TrackLineOpen() was not found in $(SCPI_INTERFACE_C), or no"; \
+	        echo "       longer opens at column 0 -- the guard below can see nothing, and"; \
+	        echo "       a guard that examines nothing must fail."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$tlobody" | grep -qF 'line_open' \
+	   || { echo "ERROR: SCPI_TrackLineOpen() in $(SCPI_INTERFACE_C) no longer writes"; \
+	        echo "       line_open -- has #1003/#1010's round-1 fix been reshaped?"; \
+	        exit 1; }
+	@usbbody=`sed -n '/^static size_t SCPI_USB_Write(/,/^}/p' $(USBCDC_SRC) \
+	           | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$usbbody" \
+	   || { echo "ERROR: SCPI_USB_Write() was not found in $(USBCDC_SRC), or no longer"; \
+	        echo "       opens at column 0."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$usbbody" | grep -qE 'SCPI_TransportWrite *\(' \
+	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer writes through"; \
+	        echo "       SCPI_TransportWrite() outside a comment -- the separator flush,"; \
+	        echo "       the line tracking (#1003/#1010) and the mid-stream framing rule"; \
+	        echo "       (#1403) would no longer apply to the USB transport, and"; \
+	        echo "       test_1003_1010_compound_error_line.c would be testing a funnel"; \
+	        echo "       production has stopped using."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$usbbody" | grep -qF 'Streaming_BeginUsbFraming' \
+	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer passes Streaming_BeginUsbFraming"; \
+	        echo "       as its framing gate (#1403) -- framing would be decided by the"; \
+	        echo "       wrong transport's stream state."; \
+	        exit 1; }
+	@tcpbody=`sed -n '/^static size_t SCPI_TCP_Write(/,/^}/p' $(WIFI_TCP_SRC) \
+	           | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$tcpbody" \
+	   || { echo "ERROR: SCPI_TCP_Write() was not found in $(WIFI_TCP_SRC), or no longer"; \
+	        echo "       opens at column 0."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$tcpbody" | grep -qE 'SCPI_TransportWrite *\(' \
+	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer writes through"; \
+	        echo "       SCPI_TransportWrite() outside a comment -- the separator flush,"; \
+	        echo "       the line tracking (#1003/#1010) and the mid-stream framing rule"; \
+	        echo "       (#1403) would no longer apply to the TCP transport, and"; \
+	        echo "       test_1003_1010_compound_error_line.c would be testing a funnel"; \
+	        echo "       production has stopped using."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$tcpbody" | grep -qF 'Streaming_BeginWifiFraming' \
+	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer passes Streaming_BeginWifiFraming"; \
+	        echo "       as its framing gate (#1403) -- framing would be decided by the"; \
+	        echo "       wrong transport's stream state."; \
+	        exit 1; }
+	@twbody=`sed -n '/^size_t SCPI_TransportWrite(/,/^}/p' $(SCPI_INTERFACE_C) \
+	         | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$twbody" \
+	   || { echo "ERROR: SCPI_TransportWrite() was not found in $(SCPI_INTERFACE_C), or"; \
+	        echo "       no longer opens at column 0 -- the guard below can see nothing."; \
+	        exit 1; }; \
+	 for call in 'SCPI_FlushPendingDelimiter *\(' 'SCPI_TrackLineOpen *\( *context, *data, *written'; do \
+	   printf '%s\n' "$$twbody" | grep -qE "$$call" \
+	     || { echo "ERROR: SCPI_TransportWrite() in $(SCPI_INTERFACE_C) no longer matches"; \
+	          echo "       /$$call/ outside a comment -- the funnel stopped flushing the"; \
+	          echo "       separator, or tracks the line from the requested length rather"; \
+	          echo "       than the written one (#1403 T4)."; \
+	          exit 1; }; \
+	 done
+	@# #1115 round 9: compile the REAL SCPI_TrackLineOpen(), not a mirror of it.
+	@# Extracted between its column-0 signature and closing brace (the guard
+	@# above already proved both exist), CRs stripped (SCPIInterface.c is
+	@# checked out CRLF). Refuse an extraction that is empty or unclosed.
+	@# #1115 round 9 (later): the line-closing decision moved out of libscpi's
+	@# SCPI_ErrorEmit() into the transports' error callbacks, through
+	@# SCPI_ErrorLineLead(). Both callbacks must still call it (comments
+	@# stripped, as above), and the REAL helper is compiled into the mock's
+	@# TestError() alongside SCPI_TrackLineOpen().
+	@for f in "$(USBCDC_SRC):SCPI_USB_Error" "$(WIFI_TCP_SRC):SCPI_TCP_Error"; do \
+	   src=$${f%%:*}; fn=$${f##*:}; \
+	   body=`sed -n "/^static int $$fn(/,/^}/p" $$src \
+	         | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	   test -n "$$body" \
+	     || { echo "ERROR: $$fn() was not found in $$src, or no longer opens at"; \
+	          echo "       column 0 -- the guard below can see nothing."; \
+	          exit 1; }; \
+	   printf '%s\n' "$$body" | grep -qF 'SCPI_ErrorLineLead' \
+	     || { echo "ERROR: $$fn() in $$src no longer calls SCPI_ErrorLineLead()"; \
+	          echo "       outside a comment -- an error after an earlier unit's open"; \
+	          echo "       value would be glued onto it on that transport (#1003)."; \
+	          exit 1; }; \
+	   printf '%s\n' "$$body" | grep -qE 'SCPI_WriteFraming *\( *context, *lead' \
+	     || { echo "ERROR: $$fn() in $$src no longer writes an unechoed error's lead"; \
+	          echo "       through SCPI_WriteFraming() -- mid-stream, a lead with no payload"; \
+	          echo "       to close would land in the binary stream (#1403)."; \
+	          exit 1; }; \
+	 done
+	@: > gen_1003_track_line_open.h.tmp; \
+	 for fn in 'size_t SCPI_WriteWithRetry' 'size_t SCPI_FlushPendingDelimiter' \
+	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
+	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming'; do \
+	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
+	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
+	   last=`tail -n 1 gen_1003_one.tmp`; \
+	   [ "$$n" = "1" ] && [ "$$last" = "}" ] \
+	     || { echo "ERROR: could not extract exactly one closed $$fn()"; \
+	          echo "       from $(SCPI_INTERFACE_C) (found $$n, last line '$$last')."; \
+	          exit 1; }; \
+	   cat gen_1003_one.tmp >> gen_1003_track_line_open.h.tmp; \
+	 done; \
+	 mv gen_1003_track_line_open.h.tmp gen_1003_track_line_open.h
+	@# #1403: -Wno-unused-parameter for the extracted SCPI_FlushPendingDelimiter(),
+	@# whose nextWriteLen is unused in production too (kept for its callers).
+	$(CC) $(CFLAGS) -Wno-unused-parameter -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
+	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \
+	    $(SCPI_DISPATCH_STUB) -lm
+
 $(SCPI999_BIN): test_999_scpi_context_storage_isolation.c test_framework.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(SCPI999_WIRING_GUARD) \
@@ -6342,6 +6543,29 @@ $(LOGONCE_BIN): test_1125_log_once_claim.c test_framework.h $(FW_LOG_C) $(RECIPE
 	 printf '%s\n' "$$body" >> $(GEN_1125); \
 	 printf '#endif\n' >> $(GEN_1125)
 	$(CC) $(CFLAGS) -o $(LOGONCE_BIN) test_1125_log_once_claim.c
+
+# #1403 (PR #1416 audit r2): the transport write gate's two modes. The REAL
+# Streaming_BeginTransportWrite() and its four mode wrappers are extracted
+# verbatim from streaming.c into $(GEN_1403G); test_1403_framing_gate.c
+# supplies the globals and types their bodies name. An extraction that finds
+# nothing fails, never passes vacuously.
+FRAMEGATE1403_BIN := run_1403_gate_tests
+GEN_1403G         := gen_1403_framing_gate.h
+
+$(FRAMEGATE1403_BIN): test_1403_framing_gate.c test_framework.h $(STREAMING_SRC) Makefile
+	@printf '/* GENERATED at build time by tests/host/Makefile ($(FRAMEGATE1403_BIN)).\n' > $(GEN_1403G); \
+	 printf ' * Do not edit, do not commit. Verbatim from $(STREAMING_SRC). */\n' >> $(GEN_1403G); \
+	 for fn in 'static bool Streaming_BeginTransportWrite' \
+	           'bool Streaming_BeginUsbErrorEcho' 'bool Streaming_BeginWifiErrorEcho' \
+	           'bool Streaming_BeginUsbFraming' 'bool Streaming_BeginWifiFraming'; do \
+	   b=`sed -n "/^$$fn(/,/^}/p" $(STREAMING_SRC) | tr -d '\r'`; \
+	   test -n "$$b" \
+	     || { echo "ERROR: $$fn() was not found in $(STREAMING_SRC), or no longer"; \
+	          echo "       opens at column 0 -- test_1403_framing_gate.c would test nothing."; \
+	          rm -f $(GEN_1403G); exit 1; }; \
+	   printf '%s\n' "$$b" | sed -E 's/^bool Streaming_Begin/static bool Streaming_Begin/' >> $(GEN_1403G); \
+	 done
+	$(CC) $(CFLAGS) -o $(FRAMEGATE1403_BIN) test_1403_framing_gate.c
 
 # #1202: CONF:CAP:JSON? published current_max_rate_hz only when an ANALOG
 # channel was enabled, while START also accepts DIO alone and applies the cap
@@ -8579,9 +8803,9 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -8652,12 +8876,14 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(BTL1198_BIN)
 	./$(BTLRVL_BIN)
 	./$(LOGONCE_BIN)
+	./$(FRAMEGATE1403_BIN)
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
 	./$(GROW1349_BIN)
+	./$(SWAP1390_BIN)
 	./$(STANDBY1353_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(OUT1279_BIN)
@@ -8681,6 +8907,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(BIN970)
 	./$(FAILNEXT_BIN)
 	./$(FAILNEXT_REAL_BIN)
+	./$(SCPI1003_BIN)
 	./$(SCPIDAC_RAILGATE_BIN)
 
 $(SUMBUDGET_BIN): test_1055_stream_end_summary_budget.c test_framework.h \
@@ -9269,11 +9496,12 @@ clean:
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
 	rm -f $(TEAR904_BIN)
+	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
 	rm -f $(CRASH1190_BIN)
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
-	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(STANDBY1353_BIN) \
+	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

@@ -22,12 +22,22 @@ extern "C" {
          * The mask indicating which ids (i.e. bits) are valid for this sample
          */
         uint16_t Mask;
-        
+
+        /**
+         * #1390: the stats epoch (Streaming_StatsEpoch()) this sample was
+         * produced in -- see AInPublicSampleList_t.statsEpoch. Sits in what
+         * was padding before Values, so the sample does not grow.
+         */
+        uint8_t statsEpoch;
+
         /**
          * Storage for the values
          */
         uint32_t Values;
     } DIOSample;
+
+    _Static_assert(sizeof(DIOSample) == 12u,
+                   "#1390: statsEpoch must stay in DIOSample's padding");
 
     /**
      * Historical wrapper retained as a type name for encoder/BoardData

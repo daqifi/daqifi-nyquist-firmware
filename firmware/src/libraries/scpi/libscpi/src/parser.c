@@ -56,8 +56,44 @@
 static size_t writeData(scpi_t * context, const char * data, size_t len) {
     if ((len > 0) && (data != NULL)) {
         return context->interface->write(context, data, len);
+    } else if (context->pending_delimiter) {
+        /* #1115: an empty-but-successful query result (SCPI_ResultCharacters
+         * et al. called with len == 0 -- e.g. SYSTem:COMMunicate:UART:READ?
+         * with a 0-byte count, or SYSTem:LOG? on an empty buffer) used to
+         * return here without ever calling interface->write(), so a
+         * pending_delimiter armed for THIS unit (processCommand(), below)
+         * never reached the one funnel that flushes it
+         * (SCPI_FlushPendingDelimiter(), SCPIInterface.c) and stayed armed.
+         * The NEXT unit's processCommand() then ASSIGNS (not merges) its own
+         * freshly computed value over that stale TRUE, so only one ';' ever
+         * reaches the wire for what should be two separate compound-message
+         * fields ("1;1" instead of "1;;1" for *OPC?;<empty query>;*OPC?) --
+         * silently dropping the empty unit's own response slot. Still route
+         * this through interface->write() (a zero-length call carries no
+         * payload either way) so the funnel gets the one chance to flush
+         * and consume the flag that every other unit gets. */
+        return context->interface->write(context, data, len);
     } else {
         return 0;
+    }
+}
+
+/**
+ * #1115 round 9: give a pending_delimiter still armed by a PREVIOUS unit --
+ * one that succeeded without writing anything, e.g. SYSTem:LOG? on an empty
+ * log -- its one flush before anything can consume or overwrite it. A no-op
+ * when nothing is armed (writeData()'s len == 0 branch writes only then).
+ * Called at the top of processCommand() and on BOTH of SCPI_Parse()'s
+ * parser-level reject paths: those push an error without ever entering
+ * processCommand(), and SCPI_ErrorEmit() (error.c) discards the flag for
+ * itself, so without this the empty unit's field was silently dropped
+ * ("1\r\n**ERROR: -113..." for *OPC?;SYST:LOG?;:NOSUCH:HEADER?, where
+ * "1;\r\n**ERROR: -113..." is correct).
+ * @param context
+ */
+static void flushStaleDelimiter(scpi_t * context) {
+    if (context->pending_delimiter) {
+        writeData(context, NULL, 0);
     }
 }
 
@@ -98,8 +134,26 @@ static size_t writeNewLine(scpi_t * context) {
 #ifndef SCPI_LINE_ENDING
 #error no termination character defined
 #endif
+        /* #1403: the terminator is framing, which SCPI_TransportWrite()
+         * (SCPIInterface.c) drops mid-stream when the message wrote no
+         * payload. */
+        context->framing_write = TRUE;
         len = writeData(context, SCPI_LINE_ENDING, strlen(SCPI_LINE_ENDING));
+        context->framing_write = FALSE;
         flushData(context);
+        /* #1003/#1010: re-arm so first_output/line_open correctly read
+         * "nothing unterminated pending" between this SCPI_Parse() and the
+         * next. Without this, an error raised outside a parse (e.g.
+         * SCPI_Input()'s input-buffer-overrun push) would see the stale
+         * state this parse leaves behind and have SCPI_ErrorEmit() (error.c)
+         * prefix it with a spurious blank line. SCPI_Parse() still resets
+         * both flags itself at the start of every top-level parse
+         * regardless. This write always emits exactly SCPI_LINE_ENDING, so
+         * line_open can be set directly rather than routed through the
+         * firmware-side byte-inspecting tracker (SCPIInterface.c's
+         * SCPI_USB_Write/SCPI_TCP_Write) that vendored libscpi cannot call. */
+        context->first_output = TRUE;
+        context->line_open = FALSE;
         return len;
     } else {
         return 0;
@@ -143,10 +197,60 @@ static scpi_bool_t processCommand(scpi_t * context) {
     scpi_bool_t result = TRUE;
     scpi_bool_t is_query = context->param_list.cmd_raw.data[context->param_list.cmd_raw.length - 1] == '?';
 
-    /* conditionally write ; */
-    if(!context->first_output && is_query) {
-        writeData(context, ";", 1);
-    }
+    /* #1115 round 3 (finding 0/2, "Empty SYST:LOG? still loses its compound
+     * response slot"): flush a still-armed pending_delimiter left over from
+     * the PREVIOUS unit before the assignment below overwrites -- not
+     * merges with -- it. Round 2's fix routed writeData()'s len == 0 CALL
+     * through the funnel, but that only helps a unit that calls writeData()
+     * at all (SCPI_ResultCharacters(ctx, "", 0) and friends). A unit whose
+     * callback returns SCPI_RES_OK having made NO write call whatsoever --
+     * LogMessageDump() (Util/Logger.c) on an empty log buffer calls
+     * interface->write() only inside `if (hasMessage)`, so an empty buffer
+     * makes zero calls, not even a zero-length one -- never reaches
+     * writeData() at all, so its own armed separator sat unconsumed until
+     * THIS line silently clobbered it with the new unit's freshly computed
+     * value, dropping the empty unit's response field entirely
+     * ("1;1" instead of "1;;1" for *OPC?;SYST:LOG?;*OPC?).
+     *
+     * A unit whose callback FAILED with an EMITTED error can never leave a
+     * stale TRUE here: SCPI_ErrorPush() (error.c's SCPI_ErrorPushEx) calls
+     * SCPI_ErrorEmit() synchronously, before that unit's processCommand()
+     * call returns, and SCPI_ErrorEmit() clears pending_delimiter before
+     * the transport's error callback writes anything. A QUEUE-ONLY push
+     * (no ->error callback) leaves the flag armed on purpose -- #1115 round
+     * 10, see SCPI_ErrorEmit() -- because the unit then writes its own reply
+     * and that reply owns the field; the one such caller,
+     * SCPI_WifiFindRateClaimed() (SCPIInterface.c), always writes it.
+     *
+     * Routed through writeData() (defined above in this file) rather than
+     * a direct interface->write() call, so it is the exact same funnel
+     * every other write already uses -- including the len == 0 shape that
+     * lets a callback with truly nothing to send still get its one chance
+     * to flush and consume the flag. */
+    flushStaleDelimiter(context);
+
+    /* #1003/#1010: ARM the compound separator rather than writing it here.
+     * Writing it unconditionally, ahead of a callback that might fail,
+     * is exactly how an error line used to end up preceded by a stray ';'
+     * (or, for a non-query unit, glued straight onto the prior result with
+     * no separator at all). Consumed at the unit's first actual write --
+     * see pending_delimiter's declaration in types.h -- or discarded
+     * silently by SCPI_ErrorEmit() (error.c) if the unit fails first. */
+    context->pending_delimiter = (!context->first_output && is_query);
+
+    /* #1403 (B1): the line as this unit found it. A query whose stray
+     * parameter is refused below, after its callback put nothing on the
+     * wire, is withdrawn to this state, so its empty reply does not open a
+     * line that the error must then close with a blank one. */
+    const scpi_bool_t line_open_before = context->line_open;
+    const scpi_bool_t first_output_before = context->first_output;
+    const scpi_bool_t delimiter_armed = context->pending_delimiter;
+
+    /* #1115 round 10: cleared here, AFTER flushStaleDelimiter() above (whose
+     * ';' belongs to the PREVIOUS unit), so it reads "has THIS unit put
+     * anything on the wire" -- set by SCPI_TrackLineOpen() (SCPIInterface.c).
+     * See its use after the callback below, and types.h. */
+    context->unit_output = FALSE;
 
     context->cmd_error = FALSE;
     context->output_count = 0;
@@ -171,14 +275,96 @@ static scpi_bool_t processCommand(scpi_t * context) {
                     if(context->first_output && is_query) {
                         context->first_output = FALSE;
                     }
+                    /* #1115 round 10 (r9 audit, blind leg): a successful
+                     * query that put NOTHING on the wire still owns a
+                     * response line -- a lone SYSTem:COMMunicate:UART:READ?
+                     * with nothing to read answers "\r\n" (the deferred
+                     * writeNewLine(), first_output FALSE just above). That
+                     * empty line is open: an error in the next unit must
+                     * close it first, exactly as it closes a value. Without
+                     * this line_open read FALSE (no bytes), the error was
+                     * written with no leading terminator, and
+                     * SCPI_ErrorEmit()'s first_output = TRUE then suppressed
+                     * the end-of-message one -- the empty line vanished
+                     * (UART:READ? 0;:NOSUCH:HEADER? answered one line where
+                     * main answered two). A query that wrote and closed its
+                     * own line (unit_output TRUE, line_open FALSE) is left
+                     * closed. */
+                    if (is_query && !context->unit_output) {
+                        context->line_open = TRUE;
+                    }
                 }
             }
             SCPI_DispatchExit(context);
+        }
+
+        /* #1115: reconcile first_output against line_open once the unit is
+         * completely done, regardless of which branch above ran. Any error
+         * raised during this unit -- whether pushed by the callback itself
+         * (cmd_error branch, just above) or synthesized by processCommand()
+         * on a non-OK return (the outer if) -- runs SCPI_ErrorEmit()
+         * (error.c), which forces first_output = TRUE unconditionally on
+         * the assumption that the unit is finished the moment its error
+         * text hits the wire. A callback that keeps writing real payload
+         * AFTER raising (SYSTem:SYSInfoPB? substituting a default for a
+         * bad optional parameter and still emitting its protobuf) falsifies
+         * that assumption: first_output stays wrongly TRUE while the wire
+         * genuinely holds unterminated content, so the NEXT unit's own
+         * pending_delimiter arm (top of this function, next call) omits
+         * its leading ';' and fuses onto the payload, and if nothing
+         * follows, the deferred end-of-message writeNewLine() (below) skips
+         * the payload's own closing CRLF entirely.
+         *
+         * line_open is the one signal immune to write order -- it is
+         * updated at the SAME transport-write funnel as pending_delimiter
+         * (SCPI_TrackLineOpen(), SCPIInterface.c) after EVERY real write
+         * this unit made, whichever came last: the error text (always
+         * self-terminated, leaves line_open FALSE) or a callback's own
+         * further payload write (usually not self-terminated, leaves
+         * line_open TRUE). If it is TRUE here, real, unterminated content
+         * from THIS unit is genuinely sitting on the wire, so first_output
+         * must be FALSE regardless of what SCPI_ErrorEmit() assumed. If it
+         * is FALSE (nothing further was written, or the last write -- the
+         * error text, or a self-terminating direct writer like
+         * SCPIStorageSD.c's SCPI_CheckSDCardPresent() -- already closed the
+         * line), first_output is left exactly as the callback/error path
+         * set it.
+         *
+         * #1115 round 3 (finding 4, "Non-query acknowledgements now arm
+         * query separators"): gated on is_query. Every scenario motivating
+         * this reconciliation -- above, and in SCPI_ErrorEmit()'s own
+         * comment (error.c) -- is a QUERY unit that kept writing (or
+         * terminated its own line) around an error; pending_delimiter and
+         * first_output's read of it (`!first_output && is_query` at the top
+         * of this function) exist to place the ';' separator BETWEEN QUERY
+         * RESULT FIELDS, which only a query unit ever contributes. Without
+         * this gate, a non-query unit that writes real, non-terminated
+         * text straight through interface->write() -- SCPI_SysLogClear()
+         * (SCPIInterface.c) writes "Log cleared\n", no CRLF tail -- left
+         * line_open TRUE and this line forced first_output = FALSE even
+         * though is_query is FALSE here, so the NEXT unit's arm (top of
+         * this function, next call) wrongly read "a query result is open"
+         * and armed a separator that does not belong to any query field:
+         * "Log cleared\n;1\r\n" instead of "Log cleared\n1\r\n" for
+         * SYST:LOG:CLEar;*OPC?. */
+        if (is_query && context->line_open) {
+            context->first_output = FALSE;
         }
     }
 
     /* set error if command callback did not read all parameters */
     if (state->pos < (state->buffer + state->len) && !context->cmd_error) {
+        /* #1403 (B1): "SYST:LOG? 123" on an empty log used to answer
+         * "\r\n**ERROR: -108...", its empty reply ahead of its error, so a
+         * client reading one line per command read the error one command
+         * late. Nothing of this unit reached the wire (no payload, no ';'
+         * flushed), so withdraw the reply it never wrote. A unit that did
+         * write keeps its bytes and gets the usual lead. */
+        if (is_query && !context->unit_output
+                && !(delimiter_armed && !context->pending_delimiter)) {
+            context->line_open = line_open_before;
+            context->first_output = first_output_before;
+        }
         SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);
         result = FALSE;
     }
@@ -225,11 +411,18 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     state = &context->parser_state;
     context->output_count = 0;
     context->first_output = TRUE;
+    context->pending_delimiter = FALSE;
+    context->line_open = FALSE;
+    context->framing_write = FALSE;
+    context->msg_payload = FALSE;   /* #1403 */
+    context->owed_delimiters = 0u;  /* #1403 */
 
     while (1) {
         r = scpiParser_detectProgramMessageUnit(state, data, len);
 
         if (state->programHeader.type == SCPI_TOKEN_INVALID) {
+            /* #1115 round 9: parser-level reject, see flushStaleDelimiter() */
+            flushStaleDelimiter(context);
             SCPI_ErrorPush(context, SCPI_ERROR_INVALID_CHARACTER);
             result = FALSE;
         } else if (state->programHeader.len > 0) {
@@ -252,6 +445,8 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
                 /* calculate length of errorenous header and trim \r\n */
                 size_t r2 = r;
                 while (r2 > 0 && (data[r2 - 1] == '\r' || data[r2 - 1] == '\n')) r2--;
+                /* #1115 round 9: parser-level reject, see flushStaleDelimiter() */
+                flushStaleDelimiter(context);
                 SCPI_ErrorPushEx(context, SCPI_ERROR_UNDEFINED_HEADER, data, r2);
                 result = FALSE;
             }
@@ -268,6 +463,8 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
 
     /* conditionally write new line */
     writeNewLine(context);
+    context->msg_payload = FALSE;   /* #1403: the message is over */
+    context->owed_delimiters = 0u;  /* #1403: and owes nothing more */
 
     return result;
 }
@@ -298,6 +495,12 @@ void SCPI_Init(scpi_t * context,
     context->cmdlist = commands;
     context->interface = interface;
     context->units = units;
+    /* #1003/#1010: the memset above leaves first_output FALSE. SCPI_Parse()
+     * always resets it TRUE at the start of a parse, but an error can be
+     * pushed before the first parse ever runs; without this, SCPI_ErrorEmit()
+     * (error.c) would read the zeroed FALSE as "unterminated output pending"
+     * and prefix that very first error with a spurious blank line. */
+    context->first_output = TRUE;
     context->idn[0] = idn1;
     context->idn[1] = idn2;
     context->idn[2] = idn3;

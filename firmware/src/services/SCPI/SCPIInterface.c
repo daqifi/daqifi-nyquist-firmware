@@ -5070,6 +5070,11 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
     StreamingStats s;
     Streaming_GetStats(&s);
     scpi_printf(context, "TotalSamplesStreamed=%llu\r\n", (unsigned long long)s.totalSamplesStreamed);
+    /* #1390: queued (so inside TotalSamplesStreamed) then discarded unsent by
+     * the #533 session drain; delivered = TotalSamplesStreamed - this. Not a
+     * loss term (see streaming.h). */
+    scpi_printf(context, "StopDiscardedSamples=%u\r\n", (unsigned)s.stopDiscardedSamples);
+    scpi_printf(context, "StopDiscardedDioSamples=%u\r\n", (unsigned)s.stopDiscardedDioSamples);
     scpi_printf(context, "TotalBytesStreamed=%llu\r\n", (unsigned long long)s.totalBytesStreamed);
     scpi_printf(context, "QueueDroppedSamples=%u\r\n", (unsigned)s.queueDroppedSamples);
     // #499: split sub-counters — QueueDroppedSamples is their sum (kept for back-compat).
@@ -11616,6 +11621,131 @@ size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
         retries--;
     }
     return written;
+}
+
+size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn,
+                                   size_t nextWriteLen) {
+    /* #1115: nextWriteLen is no longer gating this. The original guard
+     * (nextWriteLen > 0) was meant to let a callback "probe" with a
+     * zero-length write without losing the separator for its real write
+     * that follows -- but parser.c's writeData() now makes exactly ONE such
+     * zero-length call on purpose, specifically WHEN THERE IS NO real write
+     * coming this unit (SCPI_ResultCharacters(ctx, data, 0), an empty-but-
+     * successful query result), to give it the one chance every other unit
+     * gets to flush and consume this flag. Dropping the guard costs nothing
+     * for the case it was meant to protect: this function's own separator
+     * write two lines down was ALREADY unconditional on nextWriteLen (only
+     * ever gated on pending_delimiter), so a genuine zero-length probe
+     * followed by a later real write in the same unit produces the exact
+     * same final bytes on the wire either way -- the ';' just lands ahead
+     * of the probe instead of ahead of the real write, with nothing else
+     * written to the wire in between to tell the two apart. */
+    if (context->pending_delimiter) {
+        context->pending_delimiter = FALSE;
+        return SCPI_WriteWithRetry(writeFn, ";", 1);
+    }
+    return 0;
+}
+
+void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
+                         scpi_bool_t delimiterFlushed) {
+    if (len == 0) {
+        /* #1115 round 3 (finding 1/3, "A flushed empty-result separator is
+         * not tracked as open output"): len == 0 no longer means "nothing
+         * changed on the wire" -- SCPI_FlushPendingDelimiter(), called by
+         * the caller just before this, may have just written a bare ';'
+         * with no payload write of its own to follow it (a query result
+         * that resolves to zero bytes, e.g. SYSTem:COMMunicate:UART:READ?
+         * with a 0-byte count). That ';' is not a line terminator, so it
+         * genuinely leaves the wire open; the OLD unconditional early
+         * return here left line_open at its previous, now-stale value
+         * instead, so a following error's SCPI_ErrorEmit() (error.c) read
+         * line_open == FALSE and skipped its own leading CRLF, gluing the
+         * error text directly onto the separator. When no delimiter was
+         * flushed either, len == 0 really is a complete no-op and
+         * line_open is correctly left untouched -- e.g. SCPIStorageSD.c's
+         * SD:LISt? bypass entry-flush on a unit with no predecessor. */
+        if (delimiterFlushed) {
+            context->line_open = TRUE;
+        }
+        return;
+    }
+    /* #1115 round 10: this unit has written payload (types.h, unit_output).
+     * A flushed separator alone is not recorded above: it opens the line by
+     * itself, which is all unit_output is used to decide. */
+    context->unit_output = TRUE;
+    /* #1115 round 9 (r3 item 6): a write ending in a bare LF closes the line
+     * too. SCPI_SysLogClear() acknowledges with "Log cleared\n", and matching
+     * only SCPI_LINE_ENDING (CRLF) took that as an OPEN line, so a following
+     * error's SCPI_ErrorEmit() (error.c) prepended a spurious blank line. The
+     * last byte decides: SCPI_LINE_ENDING itself ends in LF, and a write that
+     * ends in a bare CR has not finished its line. */
+    if (data[len - 1] == '\n') {
+        context->line_open = FALSE;
+    } else {
+        context->line_open = TRUE;
+    }
+}
+
+const char * SCPI_ErrorLineLead(const scpi_t * context) {
+    return context->line_open ? SCPI_LINE_ENDING : "";
+}
+
+size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
+                           ScpiFramingGateFn mayFrame,
+                           const char * data, size_t len) {
+    const scpi_bool_t framing = context->framing_write || (len == 0u);
+    bool counted = false;
+    if (framing && !context->msg_payload && !mayFrame(&counted)) {
+        /* A stream is armed on this transport and this message has written
+         * no payload: drop the framing. A ';' it would have flushed still marks
+         * an empty unit's response field, so it is OWED, not dropped: it is
+         * written ahead of this message's next write that reaches the wire,
+         * so "LOG?;:LOG?;*IDN?" still answers ";;<idn>" (PR #1416 audit r1).
+         * If no write reaches the wire, it goes with the message.
+         *
+         * Only the BYTES are elided. The line state moves exactly as if they
+         * had been written, because the parser reads it to decide the next
+         * unit's response (PR #1416 audit r3): a dropped error lead left an
+         * empty reply's line "open", processCommand() then set first_output
+         * FALSE again after the error had reset it, and the next query got a
+         * phantom ';' -- "LOG?;:<failing query>;:SYST:ERR:COUN?" answered
+         * ";1" mid-stream where main answers "1". */
+        const scpi_bool_t owedNow = context->pending_delimiter;
+        if (owedNow) {
+            context->pending_delimiter = FALSE;
+            context->owed_delimiters++;
+        }
+        SCPI_TrackLineOpen(context, data, len, owedNow);
+        return len;
+    }
+    size_t delimiterWritten = 0u;
+    while (context->owed_delimiters > 0u) {
+        context->owed_delimiters--;
+        delimiterWritten += SCPI_WriteWithRetry(writeFn, ";", 1);
+    }
+    delimiterWritten += SCPI_FlushPendingDelimiter(context, writeFn, len);
+    size_t written = SCPI_WriteWithRetry(writeFn, data, len);
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
+    /* A separator that reached the wire has started this message's line as
+     * surely as payload has, so it too obliges the message to close it: in
+     * "LOG?;:LOG?;:SYST:STR:START 1" the ';' goes out idle, and a stream that
+     * START arms must not then take the terminator, leaving ';' unterminated
+     * ahead of the samples (PR #1416 audit r4). */
+    if ((!framing && (written > 0u)) || (delimiterWritten > 0u)) {
+        context->msg_payload = TRUE;
+    }
+    SCPI_TrackLineOpen(context, data, written, delimiterWritten > 0u);
+    return written;
+}
+
+size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len) {
+    context->framing_write = TRUE;
+    size_t n = context->interface->write(context, data, len);
+    context->framing_write = FALSE;
+    return n;
 }
 
 /* --- #1353: the mid-stream command gate ------------------------------------
