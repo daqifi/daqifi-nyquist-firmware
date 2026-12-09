@@ -715,15 +715,22 @@ static volatile uint8_t gStatsEpoch = 0u;
 /* #1390 (audit r2): the byte epoch can wrap onto a stamp a retained sample
  * still carries -- a blocked host write keeps the queue full while SCPI stays
  * responsive, so 256 clears can land before the samples are freed. Every
- * retained sample's stamp lies in [gOldestLiveEpoch, gStatsEpoch]:
- * gOldestLiveEpoch is advanced to gStatsEpoch only when both sample queues
- * are empty at a packet start (nothing retained at all). If a clear advances
- * gStatsEpoch onto gOldestLiveEpoch, stamps are ambiguous, so gEpochAliased
- * stops all StopDiscarded* booking until the queues next empty. That can
+ * retained stamp (queued samples, and the open packet's notes) lies in
+ * [gOldestLiveEpoch, gStatsEpoch]. Streaming_EpochHorizonResetIfIdle advances
+ * gOldestLiveEpoch to gStatsEpoch whenever nothing is retained: no packet open
+ * and both sample queues empty. If a clear advances gStatsEpoch onto
+ * gOldestLiveEpoch, stamps are ambiguous, so gEpochAliased stops all
+ * StopDiscarded* booking until nothing is retained again. That can
  * under-count in that pathological case, never over-count. Both are written
  * only inside critical sections. */
 static volatile uint8_t gOldestLiveEpoch = 0u;
 static volatile bool gEpochAliased = false;
+
+/* #1390: true from a packet's start until the end of the encoder iteration
+ * that built it (iter_done), so the horizon above is not reset while the
+ * packet's notes still hold stamps. Written on the streaming task inside
+ * critical sections; read by Streaming_EpochHorizonResetIfIdle. */
+static volatile bool gEncoderPacketOpen = false;
 
 /* #1390: samples the encoder committed to the packet it is building, and the
  * epoch they were counted in (gPacketNotedEpoch). Only samples stamped with
@@ -738,6 +745,12 @@ static volatile bool gEpochAliased = false;
 static uint32_t gPacketAinNoted = 0u;
 static uint32_t gPacketDioNoted = 0u;
 static uint8_t  gPacketNotedEpoch = 0u;
+
+/* #1390: a packet's fate on its host-facing output (USB for USB and UsbAndSd,
+ * WiFi, or SD for solo SD). DROPPED means a loss counter already took it. */
+#define PKT_FATE_NONE    0u
+#define PKT_FATE_WRITTEN 1u
+#define PKT_FATE_DROPPED 2u
 
 uint8_t Streaming_StatsEpoch(void) {
     return gStatsEpoch;
@@ -763,6 +776,20 @@ void Streaming_NoteAinEncoded(uint8_t sampleStatsEpoch) {
 
 void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch) {
     Streaming_NotePacketSample(sampleStatsEpoch, &gPacketDioNoted);
+}
+
+/* #1390: if nothing is retained -- no packet open and both sample queues
+ * empty -- no live stamp can alias, so move the wrap horizon up to the
+ * current epoch and lift any aliasing. CALLER HOLDS taskENTER_CRITICAL, so a
+ * clear cannot land between the emptiness check and the reset. The emptiness
+ * checks are 0-tick queue peeks and never block. */
+static void Streaming_EpochHorizonResetIfIdle(void) {
+    tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
+    if (!gEncoderPacketOpen && AInSampleList_IsEmpty() &&
+            (pBd == NULL || DIOSampleList_IsEmpty(&pBd->DIOSamples))) {
+        gOldestLiveEpoch = gStatsEpoch;
+        gEpochAliased = false;
+    }
 }
 
 /* #1390: book one sample discarded at STOP, if it belongs to the current
@@ -3816,6 +3843,7 @@ void Streaming_ClearStats(void) {
     // for the duration of the clear.
     taskENTER_CRITICAL();
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
+    Streaming_EpochHorizonResetIfIdle();  // #1390: idle clears never alias
     gStatsEpoch++;  // #1390: samples queued before this belong to the cleared stats
     if (gStatsEpoch == gOldestLiveEpoch) {
         gEpochAliased = true;  // #1390: wrapped onto a retained stamp
@@ -4381,21 +4409,18 @@ void streaming_Task(void) {
         size_t sdHdrReserve = (hasSD && gSdFirstFileHeaderPending)
                             ? (size_t)gSdHeaderLen : 0u;
         packetSize = 0;
-        /* #1390: a new packet -- see Streaming_BookAbandonedPacket. The
-         * previous packet is finished, so if both queues are empty no sample
-         * is retained anywhere: reset the epoch-wrap horizon (see
-         * gOldestLiveEpoch). Checked inside the critical section so a clear
-         * cannot land between the check and the reset. */
+        /* #1390: a new packet -- see Streaming_BookAbandonedPacket. It holds
+         * stamps until iter_done, so the wrap horizon must not move. */
         gPacketAinNoted = 0u;
         gPacketDioNoted = 0u;
         gPacketNotedEpoch = gStatsEpoch;
         taskENTER_CRITICAL();
-        if (AInSampleList_IsEmpty() &&
-                DIOSampleList_IsEmpty(&pBoardData->DIOSamples)) {
-            gOldestLiveEpoch = gStatsEpoch;
-            gEpochAliased = false;
-        }
+        gEncoderPacketOpen = true;
         taskEXIT_CRITICAL();
+        /* #1390: what became of this packet on the host-facing output. NONE at
+         * the end of the output section with streaming disabled means STOP
+         * abandoned it: see the booking just before DioProbe_PulseEnd(9). */
+        uint8_t pktFate = PKT_FATE_NONE;
         for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
             bool ainNow = !AInSampleList_IsEmpty();
             bool dioNow = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
@@ -4629,6 +4654,7 @@ void streaming_Task(void) {
                 size_t usbWr = Streaming_WriteWithRetry(
                     Streaming_UsbWrite, buffer, packetSize, usbCap);
                 if (usbWr == STREAM_WRITE_RETURN_TIMEOUT) {
+                    pktFate = PKT_FATE_DROPPED;
                     bool pastGrace = Streaming_PastStartupGrace();
                     taskENTER_CRITICAL();
                     gStreamStats.usbDroppedBytes += packetSize;
@@ -4640,14 +4666,17 @@ void streaming_Task(void) {
                     LOG_E_SESSION(LOG_SESSION_USB_DROP,
                         "Streaming: USB write gave up - interface dead (10 s) or packet larger than the USB ring (#1021)");
                 }
-                else if (usbWr == STREAM_WRITE_RETURN_STOPPED) {
-                    Streaming_BookAbandonedPacket();  // #1390
+                else if (usbWr == packetSize) {
+                    pktFate = PKT_FATE_WRITTEN;
                 }
-                // else: usbWr == packetSize (success).
+                // else: STOPPED (stop-abort) -- pktFate stays NONE (#1390).
             } else if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd) {
                 // Multi-output: keep per-output all-or-nothing drop (unchanged —
                 // SD path below already backpressures via WriteWithRetry).
-                if (Streaming_UsbWrite((const char*)buffer, packetSize) != packetSize) {
+                if (Streaming_UsbWrite((const char*)buffer, packetSize) == packetSize) {
+                    pktFate = PKT_FATE_WRITTEN;  // #1390: USB is the host-facing output
+                } else {
+                    pktFate = PKT_FATE_DROPPED;
                     bool pastGrace = Streaming_PastStartupGrace();
                     // docs/MCU_REFERENCE.md atomicity: 32-bit RMW (+=) is not atomic.
                     // Single critical section covers both counter bumps so
@@ -4698,6 +4727,7 @@ void streaming_Task(void) {
                 size_t wifiWr = Streaming_WriteWithRetry(
                     wifi_manager_WriteToBuffer, buffer, packetSize, wifiCap);
                 if (wifiWr == STREAM_WRITE_RETURN_TIMEOUT) {
+                    pktFate = PKT_FATE_DROPPED;
                     bool pastGrace = Streaming_PastStartupGrace();
                     taskENTER_CRITICAL();
                     gStreamStats.wifiDroppedBytes += packetSize;
@@ -4709,12 +4739,11 @@ void streaming_Task(void) {
                     LOG_E_SESSION(LOG_SESSION_WIFI_DROP,
                         "Streaming: WiFi write gave up - interface dead (10 s) or packet larger than the WiFi ring (#1021)");
                 }
-                else if (wifiWr == STREAM_WRITE_RETURN_STOPPED) {
-                    /* stop-abort: no drop bookkeeping, but #1390 books the
-                     * packet's samples as discarded by the stop. */
-                    Streaming_BookAbandonedPacket();
+                else if (wifiWr == packetSize) {
+                    pktFate = PKT_FATE_WRITTEN;
                 }
-                // else: wifiWr == packetSize (success).
+                // else: STOPPED (stop-abort, no drop bookkeeping) -- pktFate
+                //       stays NONE and #1390 books it below.
             }
             if (hasSD) {
                 if (gSdFirstFileHeaderPending) {
@@ -4762,18 +4791,17 @@ void streaming_Task(void) {
                     if (wr == STREAM_WRITE_RETURN_TIMEOUT) {
                         /* True 10 s interface-dead timeout (pass-5 Qodo
                          * refinement): bump drop counters + QUES bit + log. */
+                        pktFate = PKT_FATE_DROPPED;
                         Streaming_CountSdDrop(packetSize);
                         LOG_E_SESSION(LOG_SESSION_SD_DROP,
                             "Streaming: SD write gave up - interface dead (10 s) or packet larger than the SD ring (#1021)");
                     }
                     else if (wr == packetSize) {
+                        pktFate = PKT_FATE_WRITTEN;
                         Streaming_SdFirstDataWritten(sdSize, packetSize);
                     }
-                    else if (wr == STREAM_WRITE_RETURN_STOPPED) {
-                        /* stop-abort: intentionally no drop bookkeeping, but
-                         * #1390 books the packet's samples as discarded. */
-                        Streaming_BookAbandonedPacket();
-                    }
+                    /* else: STOPPED (stop-abort, intentionally no drop
+                     *       bookkeeping) -- pktFate stays NONE, #1390 below. */
                 }
             }
 
@@ -4803,10 +4831,25 @@ void streaming_Task(void) {
                     // and the failed write is teardown, not data loss the
                     // operator should see counted (Qodo #536).
                     if (pRunTimeStreamConf->IsEnabled) {
+                        if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_SD) {
+                            pktFate = PKT_FATE_DROPPED;  // #1390: SD is host-facing
+                        }
                         Streaming_CountSdDrop(packetSize);
                         LOG_E_SESSION(LOG_SESSION_SD_DROP, "Streaming: SD output skipped (buffer full or file not ready)");
                     }
                 }
+            }
+
+            /* #1390 (audit r1 F2, r3): the packet was encoded -- its samples
+             * popped and freed, so the session drain cannot see them -- but
+             * never reached the host-facing output, and no loss counter took
+             * it, because STOP landed during this iteration. That covers
+             * WriteWithRetry's STOPPED return and every skip that defers to
+             * IsEnabled (solo SD with its ring under 128 B free, the file
+             * mid-close). Book its samples as discarded by the stop. Every
+             * writeFn is all-or-nothing, so none of its bytes reached a ring. */
+            if (pktFate == PKT_FATE_NONE && !pRunTimeStreamConf->IsEnabled) {
+                Streaming_BookAbandonedPacket();
             }
             DioProbe_PulseEnd(9);
         }
@@ -4826,6 +4869,12 @@ iter_done:
          * on the exit side. */
         __asm__ __volatile__ ("" ::: "memory");
         gStreamingTaskInCritical = 0;
+        /* #1390: this iteration's packet, if any, is finished; if nothing
+         * else is retained, move the epoch-wrap horizon up. */
+        taskENTER_CRITICAL();
+        gEncoderPacketOpen = false;
+        Streaming_EpochHorizonResetIfIdle();
+        taskEXIT_CRITICAL();
     }
 }
 
