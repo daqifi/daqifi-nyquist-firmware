@@ -132,6 +132,9 @@ void microrl_set_echo (microrl_t* pThis, int echoOn);
 // echo prints exactly what it would have. microrl_init clears the history the
 // same way (it calls this). A console shared by successive clients calls it
 // when the client changes, so one client's up-arrow cannot recall another's.
+// Listed in docs/BUILD_AND_TOOLCHAIN.md's vendored-patch inventory. A vendor
+// update that drops it fails the build (wifi_tcp_server.c calls it by name),
+// never silently.
 void microrl_clear_history (microrl_t * pThis);
 
 // set pointer to callback complition func, that called when user press 'Tab'
