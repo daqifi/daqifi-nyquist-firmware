@@ -330,7 +330,9 @@ absent.
   above (`Streaming_BuildChannelMapping`), and encoded when false too, so
   ABSENT means firmware older than #1377, not "no DIO". A reader cannot infer
   it from the data: a session with DIO on carries one DIO sample per batch, on
-  the first analog message only
+  the first analog message only. A `SYST:STR:BENCH 2` (PIPELINE) session
+  takes no DIO samples at all, so its header says false even with DIO
+  enabled (`Streaming_SessionLogsDio`)
 
 **Safety Features:**
 - Default: 3.9GB limit (100MB below FAT32 maximum)

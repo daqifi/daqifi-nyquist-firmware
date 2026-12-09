@@ -8531,7 +8531,11 @@ DIO1377_CC = $(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/servi
              $(PBMASK62_PB) $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
              $(PBMASK62_NANOPB)/pb_common.c
 
-$(DIO1377_SESSION) $(DIO1377_FUNC): $(DIO1377_ENC) $(DIO1377_ENC_H) $(RECIPES)
+# One recipe writes BOTH headers, so they are a GROUPED target (`&:`, GNU
+# make >= 4.3): an ordinary two-target rule runs its recipe once per target,
+# and under -j the two runs rewrite each other's files mid-validation (audit
+# r1).
+$(DIO1377_SESSION) $(DIO1377_FUNC) &: $(DIO1377_ENC) $(DIO1377_ENC_H) $(RECIPES)
 	@tr -d '\r' < $(DIO1377_ENC_H) | awk '/^typedef struct \{/{buf=""; on=1} \
 	   on{buf=buf $$0 "\n"} /^\} NanopbSdSession;/{printf "%s", buf; on=0}' > $(DIO1377_SESSION)
 	@tr -d '\r' < $(DIO1377_ENC) | sed -n '/^static void encode_digital_port_logged(/,/^}/p' > $(DIO1377_FUNC)

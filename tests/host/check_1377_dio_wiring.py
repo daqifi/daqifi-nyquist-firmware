@@ -17,9 +17,18 @@ streaming.c:
       reads for the whole session.
   (b) Streaming_GetChannelMappingDio returns gChannelMappingDio.
   (c) Streaming_BuildSdFileHeader sets `.digitalPortLogged =
-      Streaming_GetChannelMappingDio()` exactly once, passes that session to
+      Streaming_SessionLogsDio()` exactly once, passes that session to
       Nanopb_EncodeSdHeader, and does NOT read the live config
       (DIOGlobalEnable / BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE).
+  (f) Streaming_SessionLogsDio returns exactly
+      `Streaming_GetChannelMappingDio() && (gBenchmarkMode != BENCHMARK_PIPELINE)`
+      -- the frozen enable, and not a PIPELINE benchmark (audit r1: that mode
+      never samples DIO) -- and reads no live DIO config.
+  (g) The coupling (f) depends on: DIO_StreamingTrigger is called exactly
+      once in the file, and that call is inside the block of
+      `if (gBenchmarkMode != BENCHMARK_PIPELINE) {`. Move the trigger out of
+      that block, or change the block's condition, and (f) no longer
+      describes what is logged, so this goes red.
   (d) fields_sd_metadata lists DaqifiOutMessage_digital_port_logged_tag, and
       its .Size equals the number of tags it lists (a tag past .Size is never
       encoded).
@@ -101,11 +110,11 @@ def check_streaming(src):
                      '(NOT EVALUATED)')
     else:
         sets = re.findall(r'\.digitalPortLogged\s*=\s*([^,}]+)', hdr)
-        if [x.strip() for x in sets] != ['Streaming_GetChannelMappingDio()']:
+        if [x.strip() for x in sets] != ['Streaming_SessionLogsDio()']:
             fails.append('(c) the header session sets .digitalPortLogged from '
                          f'{[x.strip() for x in sets]}, expected exactly '
-                         "['Streaming_GetChannelMappingDio()'] -- the frozen "
-                         'mapping, not the live config')
+                         "['Streaming_SessionLogsDio()'] -- the frozen "
+                         'mapping and the session mode, not the live config')
         if re.search(r'DIOGlobalEnable|BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE', hdr):
             fails.append('(c) Streaming_BuildSdFileHeader reads the LIVE DIO '
                          'config -- the header must describe the session started')
@@ -113,6 +122,39 @@ def check_streaming(src):
                          r'&fields_sd_metadata\s*,\s*&session\s*,', hdr):
             fails.append('(c) Streaming_BuildSdFileHeader does not pass '
                          '&fields_sd_metadata and &session to Nanopb_EncodeSdHeader')
+
+    logs = body_of(src, r'\bstatic\s+bool\s+Streaming_SessionLogsDio\s*\(\s*void\s*\)')
+    if logs is None:
+        fails.append('(f) Streaming_SessionLogsDio definition not found '
+                     '(NOT EVALUATED)')
+    elif not re.fullmatch(r'\s*return\s+Streaming_GetChannelMappingDio\s*\(\s*\)'
+                          r'\s*&&\s*\(\s*gBenchmarkMode\s*!=\s*BENCHMARK_PIPELINE'
+                          r'\s*\)\s*;\s*', logs):
+        fails.append('(f) Streaming_SessionLogsDio is not exactly `return '
+                     'Streaming_GetChannelMappingDio() && (gBenchmarkMode != '
+                     'BENCHMARK_PIPELINE);` -- a PIPELINE session never samples '
+                     'DIO, so the header must say false there')
+
+    trig = [mm.start() for mm in re.finditer(r'\bDIO_StreamingTrigger\s*\(', src)]
+    gate = re.search(r'if\s*\(\s*gBenchmarkMode\s*!=\s*BENCHMARK_PIPELINE\s*\)\s*\{',
+                     src)
+    if len(trig) != 1:
+        fails.append(f'(g) DIO_StreamingTrigger is called {len(trig)}x in '
+                     'streaming.c, expected 1')
+    elif not gate:
+        fails.append('(g) the `if (gBenchmarkMode != BENCHMARK_PIPELINE) {` '
+                     'block is gone -- Streaming_SessionLogsDio no longer '
+                     'mirrors when DIO is sampled')
+    else:
+        depth, i = 1, gate.end()
+        while i < len(src) and depth:
+            depth += {'{': 1, '}': -1}.get(src[i], 0)
+            i += 1
+        if not gate.end() <= trig[0] < i:
+            fails.append('(g) DIO_StreamingTrigger is outside the `if '
+                         '(gBenchmarkMode != BENCHMARK_PIPELINE)` block -- '
+                         'Streaming_SessionLogsDio would say false for a '
+                         'PIPELINE session that DOES log DIO')
 
     m = re.search(r'NanopbFlagsArray\s+fields_sd_metadata\s*=\s*\{\s*'
                   r'\.Size\s*=\s*(\d+)\s*,\s*\.Data\s*=\s*\{([^}]*)\}', src)
@@ -153,12 +195,27 @@ def checks(stream_raw, enc_raw):
 
 S_MUTANTS = [
     ('the header reads the LIVE config instead of the frozen mapping',
-     '                .digitalPortLogged = Streaming_GetChannelMappingDio(),\n',
+     '                .digitalPortLogged = Streaming_SessionLogsDio(),\n',
      '                .digitalPortLogged = *(bool*)BoardRunTimeConfig_Get(\n'
      '                        BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE),\n'),
     ('the header always says true',
-     '                .digitalPortLogged = Streaming_GetChannelMappingDio(),\n',
+     '                .digitalPortLogged = Streaming_SessionLogsDio(),\n',
      '                .digitalPortLogged = true,\n'),
+    ('the header skips the session-mode term (audit r1 defect)',
+     '                .digitalPortLogged = Streaming_SessionLogsDio(),\n',
+     '                .digitalPortLogged = Streaming_GetChannelMappingDio(),\n'),
+    ('the PIPELINE term is dropped',
+     '    return Streaming_GetChannelMappingDio() &&\n'
+     '           (gBenchmarkMode != BENCHMARK_PIPELINE);\n',
+     '    return Streaming_GetChannelMappingDio();\n'),
+    ('the PIPELINE term is inverted',
+     '           (gBenchmarkMode != BENCHMARK_PIPELINE);\n',
+     '           (gBenchmarkMode == BENCHMARK_PIPELINE);\n'),
+    ('DIO_StreamingTrigger moves out of the PIPELINE skip block',
+     '                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples);\n'
+     '                DioProbe_PulseEnd(4);\n            }\n',
+     '                DioProbe_PulseEnd(4);\n            }\n'
+     '            DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples);\n'),
     ('the mapping build never freezes the flag',
      '    gChannelMappingDio = *pDioGlobalEnable;\n', ''),
     ('the mapping build freezes a constant',
@@ -221,7 +278,7 @@ def main():
     for f in fails:
         print('ERROR: #1377 --', f)
     if not fails:
-        print('check_1377_dio_wiring: OK (5 wiring checks)')
+        print('check_1377_dio_wiring: OK (7 wiring checks)')
     return 1 if fails else 0
 
 

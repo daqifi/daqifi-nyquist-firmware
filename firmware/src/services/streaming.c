@@ -904,6 +904,22 @@ bool Streaming_GetChannelMappingDio(void) {
     return gChannelMappingDio;     /* one byte: a single aligned load */
 }
 
+/* #1377: does THIS session log the digital port -- the SD header's
+ * digital_port_logged. Two conditions, the same two the deferred task applies
+ * each tick:
+ *  - DIO enabled, as frozen with the channel mapping (see gChannelMappingDio);
+ *  - not a PIPELINE benchmark: that mode skips the whole trigger block,
+ *    DIO_StreamingTrigger included, so no DIO sample is ever taken (audit r1).
+ * Called only by Streaming_BuildSdFileHeader, on the streaming task while the
+ * session runs. SYST:STR:BENCH is refused while IsEnabled || Running, so the
+ * mode read here is the one the session runs in. It is NOT frozen at the
+ * mapping build: that setter takes no start claim, so it can still change in
+ * START's pre-arm window, and a value taken at build time could be stale. */
+static bool Streaming_SessionLogsDio(void) {
+    return Streaming_GetChannelMappingDio() &&
+           (gBenchmarkMode != BENCHMARK_PIPELINE);
+}
+
 void Streaming_CountActiveChannels(uint16_t* out_type1Count,
                                    uint16_t* out_totalPublic,
                                    bool* out_hasAD7609) {
@@ -3463,7 +3479,7 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
         } else {
             const NanopbSdSession session = {
                 .ainEnabledMask = (uint32_t)sel,
-                .digitalPortLogged = Streaming_GetChannelMappingDio(),
+                .digitalPortLogged = Streaming_SessionLogsDio(),
             };
             tBoardData* pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, true);
             len = Nanopb_EncodeSdHeader(pBoardData, &fields_sd_metadata,
