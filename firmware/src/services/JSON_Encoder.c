@@ -763,6 +763,7 @@ size_t Json_Encode(tBoardData* state,
                 break;
             }
             startIndex += elemWritten;
+            Streaming_NoteDioEncoded(data.statsEpoch);  // #1390: committed to the packet
         }
 
         if (startIndex == diElementsStart) {
@@ -1036,6 +1037,7 @@ size_t Json_Encode(tBoardData* state,
             }
             startIndex = afterAiClose;
             objHasPayload = true;
+            Streaming_NoteAinEncoded(pPublicSampleList->statsEpoch);  // #1390: committed
             AInSampleList_FreeToPool(pPublicSampleList);
             qSize--;
         }

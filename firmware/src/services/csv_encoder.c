@@ -859,6 +859,7 @@ size_t csv_Encode(
             if (!AInSampleList_PopFront(&tmp)) {
                 break;
             }
+            Streaming_NoteAinEncoded(tmp->statsEpoch);  // #1390: the row is committed
             AInSampleList_FreeToPool(tmp);  // Use object pool instead of vPortFree
         }
         if (hadDIO) {
@@ -869,9 +870,11 @@ size_t csv_Encode(
              * destroy it -- a worse outcome than the one this guards. A false
              * return from the 0-tick receive means the DIO element is already
              * gone from the queue, so committing the row ships it once and
-             * loses nothing. Cast to (void) so this reads as the decision it is
-             * rather than the oversight it used to be. */
-            (void)DIOSampleList_PopFront(&state->DIOSamples, &tmpD);
+             * loses nothing. The return is read only to tell #1390 that the
+             * element went into this row; a false return still commits it. */
+            if (DIOSampleList_PopFront(&state->DIOSamples, &tmpD)) {
+                Streaming_NoteDioEncoded(tmpD.statsEpoch);  // #1390: the row is committed
+            }
         }
 
     
