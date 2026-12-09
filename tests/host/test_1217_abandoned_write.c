@@ -1597,6 +1597,18 @@ static void assertAbortStats(uint32_t drains, uint32_t timeouts, uint32_t dequeu
  * DRV_SDSPI_SetupXfer: 0 = after the caller filled its buffer and before the
  * request is numbered, 1 = after it is numbered and before it is queued. */
 static int gSeqHookAt = -1;
+
+/* #1337: every submit the driver attempted while an aborted transfer was
+ * pending, across the WHOLE run, by site (DRV_SDSPI_TEST_HOOK_REFUSED). Never
+ * reset: the last test reads them. */
+static unsigned gRefusedWhilePending[2];
+void test1337_RefusedHook(int site)
+{
+    if ((site == 0) || (site == 1))
+    {
+        gRefusedWhilePending[site]++;
+    }
+}
 void test1337_SeqHook(int point)
 {
     if (point == gSeqHookAt)
@@ -4607,6 +4619,22 @@ TEST(healthy_session_moves_no_abort_counter)
     }
 }
 
+/* #1337 decision B, pinned. DRV_SDSPI_SubmitRefused checks only "is an aborted
+ * transfer pending". That is enough because no path that fills a buffer and
+ * submits it is reached while one is pending: each is behind a gate that found
+ * nothing pending. A landing between such a fill and its submit would need the
+ * submit to be reached while pending. So, across every test above: the
+ * buffer-submit wrappers were never reached while a transfer was pending, and
+ * the MISO-release byte was (so the detector is live). A path added later that
+ * submits while pending fails here. RUN LAST. */
+TEST(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending)
+{
+    printf("    refused while pending: buffer submits %u, MISO-release bytes %u\n",
+           gRefusedWhilePending[0], gRefusedWhilePending[1]);
+    ASSERT_EQ(gRefusedWhilePending[0], 0U);
+    ASSERT_TRUE(gRefusedWhilePending[1] > 0U);
+}
+
 int main(void)
 {
     if (test1337_DrainMs() != DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST)
@@ -4714,5 +4742,6 @@ int main(void)
     RUN(aborted_transfer_landing_inside_the_drain_window_lets_the_write_retry_and_land);
     RUN(write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten);
     RUN(healthy_session_moves_no_abort_counter);
+    RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }

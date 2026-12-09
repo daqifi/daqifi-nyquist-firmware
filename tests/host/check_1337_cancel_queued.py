@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""#1337: pin the vendored DRV_SPI_TransferCancelQueued patch against a revert.
+"""#1337: pin the vendored DRV_SPI_TransferCancelQueued patch against a revert,
+and the premise that lets DRV_SDSPI_SubmitRefused check only "pending".
 
 The host model (test_1217_abandoned_write.c) replaces DRV_SPI with a model, so
 the real function in config/default/driver/spi/src/drv_spi.c is never run on a
@@ -16,9 +17,16 @@ longer safe. This requires, in the real source:
      DRV_SPI_TRANSFER_OBJ_IS_PROCESSING -- a running transfer must never be
      unlinked under its DMA;
   4. the unlinked entry is freed (IS_FREE, inUse false, next NULL);
-  5. DRV_SDSPI_AbortedXferRecord in drv_sdspi_driver_interface.c calls it.
+  5. DRV_SDSPI_AbortedXferRecord in drv_sdspi_driver_interface.c calls it;
+  6. (decision B) the one submit that runs while a transfer is pending, the
+     MISO-release byte in lDRV_SDSPI_ReleaseHeldCs, sends pClkPulseData through
+     DRV_SPI_WriteTransferAddNoCs (no chip select) after raising the SD CS, and
+     pClkPulseData is never anything but SENT anywhere in the SD driver: every
+     use is its initialisation or the buffer argument of a write. So a late
+     transfer can never have written it. The host model pins the other half
+     (no buffer submit is reached while a transfer is pending).
 
-Usage: check_1337_cancel_queued.py [--spi-c F] [--spi-h F] [--iface F]
+Usage: check_1337_cancel_queued.py [--spi-c F] [--spi-h F] [--iface F] [--sdspi F]
        check_1337_cancel_queued.py --self-test
 """
 import argparse
@@ -34,6 +42,56 @@ CFG = os.path.join(HERE, os.pardir, os.pardir, "firmware", "src", "config", "def
 SPI_C = os.path.join(CFG, "spi", "src", "drv_spi.c")
 SPI_H = os.path.join(CFG, "spi", "drv_spi.h")
 IFACE = os.path.join(CFG, "sdspi", "src", "drv_sdspi_driver_interface.c")
+SDSPI = os.path.join(CFG, "sdspi", "src", "drv_sdspi.c")
+
+# The only forms pClkPulseData may take (on masked code, whitespace collapsed):
+# its two initialisations, and the buffer argument of a write.
+CLK_ALLOWED = (
+    r"dObj->pClkPulseData = &gDrvSDSPIClkPulseData\[drvIndex\]\[0\];",
+    r"dObj->pClkPulseData\[i\] = 0xFF;",
+    r"DRV_SDSPI_SPIWrite\(dObj, dObj->pClkPulseData,",
+    r"DRV_SDSPI_SPIWriteWithChipSelectDisabled\(dObj, dObj->pClkPulseData,",
+    r"DRV_SPI_WriteTransferAddNoCs\(dObj->spiDrvHandle, dObj->pClkPulseData,",
+)
+
+
+def clk_uses(text):
+    """Each statement-ish context of pClkPulseData, whitespace collapsed."""
+    m = re.sub(r"\s+", " ", code(text))
+    out = []
+    for hit in re.finditer(r"pClkPulseData", m):
+        lo = max(m.rfind(";", 0, hit.start()), m.rfind("{", 0, hit.start()), m.rfind("}", 0, hit.start())) + 1
+        hi = m.find(";", hit.end())
+        out.append(m[lo:hi + 1].strip())
+    return out
+
+
+def check_release_byte(sdspi, iface):
+    errs = []
+    for label, text in (("drv_sdspi.c", sdspi), ("drv_sdspi_driver_interface.c", iface)):
+        for use in clk_uses(text):
+            if not any(re.search(a, use) for a in CLK_ALLOWED):
+                errs.append("%s: pClkPulseData used other than as a sent buffer: %s" % (label, use[:120]))
+    if re.search(r"\bgDrvSDSPIClkPulseData\b", re.sub(r"dObj->pClkPulseData\s*=\s*&gDrvSDSPIClkPulseData", "",
+                                                     code(sdspi)).split("static CACHE_ALIGN uint8_t gDrvSDSPIClkPulseData", 1)[-1]):
+        errs.append("drv_sdspi.c: gDrvSDSPIClkPulseData is used directly, not only through pClkPulseData")
+    rel, why = body_of(iface, "static void lDRV_SDSPI_ReleaseHeldCs(")
+    if rel is None:
+        errs.append("no single lDRV_SDSPI_ReleaseHeldCs (%s)" % why)
+        return errs
+    r = re.sub(r"\s+", " ", code(rel))
+    pin = r.find("SYS_PORT_PinSet(dObj->chipSelectPin)")
+    refused = r.find("DRV_SDSPI_SubmitRefused(dObj)")
+    add = r.find("DRV_SPI_WriteTransferAddNoCs(dObj->spiDrvHandle, dObj->pClkPulseData, 1U, &h)")
+    if add < 0:
+        errs.append("lDRV_SDSPI_ReleaseHeldCs no longer sends one pClkPulseData byte with no chip select")
+    if pin < 0 or (add >= 0 and pin > add):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs does not raise the SD chip select before the release byte")
+    if refused < 0 or (add >= 0 and refused > add):
+        errs.append("lDRV_SDSPI_ReleaseHeldCs does not check DRV_SDSPI_SubmitRefused before the release byte")
+    if len(re.findall(r"TransferAdd\w*\(", r)) != 1:
+        errs.append("lDRV_SDSPI_ReleaseHeldCs submits something besides the release byte")
+    return errs
 NAME = "DRV_SPI_TransferCancelQueued"
 
 
@@ -70,8 +128,10 @@ def unlink_condition(b):
     return None
 
 
-def check(spi_c, spi_h, iface):
+def check(spi_c, spi_h, iface, sdspi=None):
     errs = []
+    if sdspi is not None:
+        errs += check_release_byte(sdspi, iface)
     if not re.search(r"\bbool\s+" + NAME + r"\s*\([^;{]*\)\s*;", code(spi_h)):
         errs.append("drv_spi.h does not declare %s" % NAME)
     body, why = body_of(spi_c, "bool " + NAME + "(")
@@ -118,8 +178,8 @@ def read(p):
 
 
 def self_test():
-    c, h, i = read(SPI_C), read(SPI_H), read(IFACE)
-    if check(c, h, i):
+    c, h, i, d = read(SPI_C), read(SPI_H), read(IFACE), read(SDSPI)
+    if check(c, h, i, d):
         print("SELF-TEST: the real sources already fail; fix them first")
         return 1
     mutants = [
@@ -144,12 +204,29 @@ def self_test():
         ("only mentioned in a comment", c, h, re.sub(r"if \(" + NAME + r"\(dObj->spiDrvHandle, dObj->expectedXferHandle\)\)",
                                                       "if (false /* " + NAME + "(x) */)", i)),
     ]
+    mutants = [(l, mc, mh, mi, d) for (l, mc, mh, mi) in mutants]
+    rel_add = "DRV_SPI_WriteTransferAddNoCs(dObj->spiDrvHandle, dObj->pClkPulseData, 1U, &h);"
+    mutants += [
+        ("release byte drives a chip select", c, h,
+         i.replace(rel_add, "DRV_SPI_WriteTransferAdd(dObj->spiDrvHandle, dObj->pClkPulseData, 1U, &h);"), d),
+        ("release byte before the SD CS rises", c, h, i.replace(
+            "    SYS_PORT_PinSet(dObj->chipSelectPin);\n    if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS)",
+            "    if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS)"), d),
+        ("release byte not refused while pending", c, h, i.replace(
+            "    if (DRV_SDSPI_SubmitRefused(dObj))   /* #1337 */\n    {\n        DRV_SDSPI_TEST_HOOK_REFUSED(1);\n        return;\n    }\n", ""), d),
+        ("pClkPulseData received into", c, h, i, d.replace(
+            "if (DRV_SDSPI_SPIWrite(dObj, dObj->pClkPulseData, DRV_SDSPI_SEND_8_CLOCKS) == false)",
+            "if (DRV_SDSPI_SPIRead(dObj, dObj->pClkPulseData, DRV_SDSPI_SEND_8_CLOCKS) == false)", 1)),
+        ("clock buffer used directly", c, h, i, d.replace(
+            "if (DRV_SDSPI_SPIWrite(dObj, dObj->pClkPulseData, DRV_SDSPI_SEND_8_CLOCKS) == false)",
+            "if (DRV_SDSPI_SPIRead(dObj, &gDrvSDSPIClkPulseData[0][0], DRV_SDSPI_SEND_8_CLOCKS) == false)", 1)),
+    ]
     bad = 0
-    for label, mc, mh, mi in mutants:
-        if (mc, mh, mi) == (c, h, i):
+    for label, mc, mh, mi, md in mutants:
+        if (mc, mh, mi, md) == (c, h, i, d):
             print("SELF-TEST: mutant '%s' did not apply (anchor stale)" % label)
             bad += 1
-        elif not check(mc, mh, mi):
+        elif not check(mc, mh, mi, md):
             print("SELF-TEST: mutant '%s' PASSED the check" % label)
             bad += 1
     print("self-test: %d mutants, %d not caught" % (len(mutants), bad))
@@ -161,11 +238,12 @@ def main():
     ap.add_argument("--spi-c", default=SPI_C)
     ap.add_argument("--spi-h", default=SPI_H)
     ap.add_argument("--iface", default=IFACE)
+    ap.add_argument("--sdspi", default=SDSPI)
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
-    errs = check(read(a.spi_c), read(a.spi_h), read(a.iface))
+    errs = check(read(a.spi_c), read(a.spi_h), read(a.iface), read(a.sdspi))
     for e in errs:
         print("check_1337_cancel_queued: " + e)
     if not errs:

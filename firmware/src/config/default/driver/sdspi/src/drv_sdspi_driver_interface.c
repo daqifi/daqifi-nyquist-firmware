@@ -152,6 +152,14 @@ void DRV_SDSPI_AbortedXferRecord(DRV_SDSPI_OBJ* const dObj)
  * the request is numbered in DRV_SDSPI_SetupXfer, so the +1 covers a landing
  * between the two), and is refused when it starts. Runs in the SPI completion
  * ISR, or in the task with that ISR masked. */
+/* #1337: called where a submit is refused because an aborted transfer is still
+ * pending: site 0 = a buffer submit (the four DRV_SDSPI_SPI* wrappers), site 1 =
+ * the MISO-release byte. Empty on target; the host model requires site 0 never
+ * to be reached (see DRV_SDSPI_SubmitRefused). */
+#ifndef DRV_SDSPI_TEST_HOOK_REFUSED
+#define DRV_SDSPI_TEST_HOOK_REFUSED(site)
+#endif
+
 static void lDRV_SDSPI_AbortLanded(DRV_SDSPI_OBJ* const dObj)
 {
     dObj->refuseThroughSeq = dObj->submitSeq + 1U;
@@ -202,7 +210,10 @@ bool DRV_SDSPI_AbortedXferPending(DRV_SDSPI_OBJ* const dObj)
  * drain hold, the retry, the frame build, the detect poll), and nothing becomes
  * pending again before that submit. The one submit that does run while a
  * transfer is pending is the MISO-release byte, refused here; it sends
- * pClkPulseData, which is never a receive buffer, with both chip selects high. */
+ * pClkPulseData, which is never a receive buffer, with both chip selects high.
+ * Both premises are pinned: the host model fails if a buffer submit is ever
+ * reached while a transfer is pending (DRV_SDSPI_TEST_HOOK_REFUSED(0)), and
+ * check_1337_cancel_queued.py fails if pClkPulseData is ever anything but sent. */
 bool DRV_SDSPI_SubmitRefused(DRV_SDSPI_OBJ* const dObj)
 {
     return DRV_SDSPI_AbortedXferPending(dObj);
@@ -288,6 +299,7 @@ bool DRV_SDSPI_SPIWrite(
      * while an aborted transfer still owns its buffer. */
     if (DRV_SDSPI_SubmitRefused(dObj))
     {
+        DRV_SDSPI_TEST_HOOK_REFUSED(0);
         dObj->expectedXferHandle = DRV_SPI_TRANSFER_HANDLE_INVALID;
         dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
         return false;
@@ -335,6 +347,7 @@ bool DRV_SDSPI_SPIRead(
      * while an aborted transfer still owns its buffer. */
     if (DRV_SDSPI_SubmitRefused(dObj))
     {
+        DRV_SDSPI_TEST_HOOK_REFUSED(0);
         dObj->expectedXferHandle = DRV_SPI_TRANSFER_HANDLE_INVALID;
         dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
         return false;
@@ -377,6 +390,7 @@ bool DRV_SDSPI_SPIWriteRead(
      * while an aborted transfer still owns its buffer. */
     if (DRV_SDSPI_SubmitRefused(dObj))
     {
+        DRV_SDSPI_TEST_HOOK_REFUSED(0);
         dObj->expectedXferHandle = DRV_SPI_TRANSFER_HANDLE_INVALID;
         dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
         return false;
@@ -414,6 +428,7 @@ bool DRV_SDSPI_SPIWriteWithChipSelectDisabled(
      * while an aborted transfer still owns its buffer. */
     if (DRV_SDSPI_SubmitRefused(dObj))
     {
+        DRV_SDSPI_TEST_HOOK_REFUSED(0);
         dObj->expectedXferHandle = DRV_SPI_TRANSFER_HANDLE_INVALID;
         dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
         return false;
@@ -530,6 +545,7 @@ static void lDRV_SDSPI_ReleaseHeldCs(DRV_SDSPI_OBJ* const dObj)
     }
     if (DRV_SDSPI_SubmitRefused(dObj))   /* #1337 */
     {
+        DRV_SDSPI_TEST_HOOK_REFUSED(1);
         return;
     }
     dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;

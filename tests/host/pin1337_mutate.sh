@@ -195,8 +195,9 @@ run_mutant drain_timeout_not_logged requests_while_an_aborted_transfer_is_pendin
 
 # ---- what is gated while a transfer is pending ----
 
-# M9: the detect poll runs while a transfer is pending.
-run_mutant poll_gate_dropped requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting \
+# M9: the detect poll runs while a transfer is pending. Its first steps are
+# buffer submits, so the run-wide detector (decision B's pin) fires too.
+run_mutant poll_gate_dropped "requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending" \
 "            if ((forced || (dObj->cardPollingTimerExpired == true)) &&
                     !DRV_SDSPI_AbortedXferPending(dObj))" \
 "            if ((forced || (dObj->cardPollingTimerExpired == true)))"
@@ -216,7 +217,7 @@ run_mutant retry_gate_dropped write_whose_r1_read_outlives_the_drain_is_not_retr
 ALSO_OLD="                    (dObj->writeInDoubtRetries < DRV_SDSPI_WRITE_IN_DOUBT_RETRIES) &&
                     !DRV_SDSPI_AbortedXferPending(dObj))   /* #1337: every submit would be refused */"
 ALSO_NEW="                    (dObj->writeInDoubtRetries < DRV_SDSPI_WRITE_IN_DOUBT_RETRIES))"
-run_mutant frame_and_retry_gates_dropped write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten \
+run_mutant frame_and_retry_gates_dropped "write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending" \
 "            if (DRV_SDSPI_AbortedXferPending(dObj))
             {
                 dObj->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;" \

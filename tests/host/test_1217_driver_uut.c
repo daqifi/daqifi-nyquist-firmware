@@ -7,6 +7,10 @@
  * DRV_SDSPI_SetupXfer (test_1217_abandoned_write.c). Empty on target. */
 void test1337_SeqHook(int point);
 #define DRV_SDSPI_TEST_HOOK_SEQ(point) test1337_SeqHook(point)
+/* #1337: counts submits refused because an aborted transfer is pending, by site
+ * (0 = a buffer submit, 1 = the MISO-release byte). */
+void test1337_RefusedHook(int site);
+#define DRV_SDSPI_TEST_HOOK_REFUSED(site) test1337_RefusedHook(site)
 #include "drv_sdspi.c"
 #include "drv_sdspi_driver_interface.c"
 
