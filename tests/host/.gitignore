@@ -40,6 +40,9 @@ gen_1000_log_budget.h
 # the generator exists to prevent.
 gen_1029_log_budget.h
 gen_1029_log_budget.h.tmp
+gen_1003_track_line_open.h
+gen_1003_track_line_open.h.tmp
+gen_1003_one.tmp
 gen_1125_log_once_claim.h
 run_1202_tests
 gen_1202_cap_streaming.h

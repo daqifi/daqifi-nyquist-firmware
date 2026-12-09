@@ -78,9 +78,51 @@ static void SCPI_ErrorEmitEmpty(scpi_t * context) {
 static void SCPI_ErrorEmit(scpi_t * context, int16_t err) {
     SCPI_RegSetBits(context, SCPI_REG_STB, STB_QMA);
 
-    if (context->interface && context->interface->error) {
-        context->interface->error(context, err);
+    /* #1115 round 10: everything below changes FRAMING, so it applies only
+     * when the error is actually EMITTED -- when there is an ->error callback
+     * to write it. A QUEUE-ONLY push reaches here with that callback NULL
+     * (SCPI_WifiFindRateClaimed() in SCPIInterface.c pushes through a copy of
+     * the interface with .error = NULL, then writes its own reply): nothing
+     * of the error reaches the wire, so the unit's armed separator must
+     * survive for that reply, and the line is exactly as open as it was.
+     * Until round 10 both statements ran unconditionally, and
+     * *OPC?;SYST:STR:WIFI:FIND? answered "10,0,START_REFUSED,0,0" -- the
+     * separator discarded, two fields merged. */
+    if (!(context->interface && context->interface->error)) {
+        return;
     }
+
+    /* #1003/#1010: a compound message's error line must not corrupt an
+     * earlier unit's still-open result. Discard whatever separator
+     * processCommand() (parser.c) armed for the unit that is raising this
+     * error -- it must never reach the wire -- before the callback below
+     * can flush it. */
+    context->pending_delimiter = FALSE;
+
+    if (err != 0) {
+        /* #1003/#1010: when an earlier unit of the same compound message left
+         * its value unterminated, the error must start its own line. That
+         * terminator is written by the transport's error callback (->error
+         * below: SCPI_USB_Error/SCPI_TCP_Error, via SCPI_ErrorLineLead() in
+         * SCPIInterface.c), not here -- #1115 round 9: this function wrote it
+         * itself until then, which made it a response-stream writer for every
+         * command that can queue an error (the scpi_nonquery_write gate). The
+         * callback is also the only place that knows whether the error line
+         * is echoed at all (#1353 keeps it out of a running stream), and it
+         * writes the terminator either way, because the open value still
+         * needs it. Deciding by line_open, not first_output: a direct-write
+         * callback can close its OWN line (SCPIStorageSD.c's
+         * SCPI_CheckSDCardPresent() writes "...\r\n", then pushes an error)
+         * while first_output is still FALSE from an earlier unit's value.
+         *
+         * first_output is set TRUE here unconditionally: once the callback
+         * returns, the wire is at a line boundary, so the deferred
+         * end-of-message writeNewLine() (SCPI_Parse(), parser.c) must not
+         * add a second, blank line. */
+        context->first_output = TRUE;
+    }
+
+    context->interface->error(context, err);
 }
 
 /**
