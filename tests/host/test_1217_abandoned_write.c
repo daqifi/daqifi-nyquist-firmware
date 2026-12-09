@@ -682,6 +682,7 @@ typedef struct {
     bool forceError; /* #1235 r3: all of it clocked, but the transfer reports ERROR */
     uint8_t* rx;   /* #1235 r4: a write-read's receive buffer (buf is its transmit one) */
     bool silent;   /* #1235 r5: delivered in full, then NO event: the completion is lost, DRV_SPI no longer holds it */
+    bool foreign;  /* #1337: another client's transfer (the WINC); its event goes to that client, not the SD driver */
 } Xfer;
 
 /* FAULT_PARTIAL (#1235): the card sees only the first gFault.partial bytes.
@@ -703,6 +704,7 @@ extern unsigned test1217_RetryLimit(void);
 extern unsigned test1217_AbortedRingCount(void);
 extern DRV_SPI_TRANSFER_HANDLE test1217_LastSubmitted(void);
 extern bool test1217_AbortedRingAllPending(void);
+extern bool test1337_HandleInAbortedRing(DRV_SPI_TRANSFER_HANDLE h);
 
 /* The next transfer matching all of these takes the action. */
 static struct {
@@ -871,6 +873,7 @@ bool DRV_SPI_IsExclusiveHolder(DRV_HANDLE h)
 }
 
 static void spiRun(void);
+static unsigned gUnsupervisedRuns; /* #1337: SD transfers clocked after their abort */
 
 static void spiAdd(bool isRead, void* buf, size_t n, DRV_SPI_TRANSFER_HANDLE* out, bool noCs, uint8_t* rx)
 {
@@ -992,7 +995,7 @@ static void spiAdd(bool isRead, void* buf, size_t n, DRV_SPI_TRANSFER_HANDLE* ou
 
     gNextHandle++;
     *out = gNextHandle;
-    gQueue[(gQueueHead + gQueueCount) % SPI_QUEUE] = (Xfer){ isRead, (uint8_t*)buf, n, *out, corrupt, stuck, false, noCs, deliver, forceError, rx, silent };
+    gQueue[(gQueueHead + gQueueCount) % SPI_QUEUE] = (Xfer){ isRead, (uint8_t*)buf, n, *out, corrupt, stuck, false, noCs, deliver, forceError, rx, silent, false };
     gQueueCount++;
     if (gCompleteInAdd && (gQueueCount == 1U))
     {
@@ -1028,6 +1031,33 @@ void DRV_SPI_WriteTransferAddNoCs(DRV_HANDLE h, void* buf, size_t n, DRV_SPI_TRA
 
 /* drv_spi.c: a held CS survives completions; releasing raises it now. */
 /* The SD driver is the only client in this model. */
+/* #1337: drv_spi.c removes only a transfer still IS_IN_QUEUE; one the DMA has
+ * started (IS_PROCESSING, here the started head) stays, and no event is raised
+ * for the removed one. */
+bool DRV_SPI_TransferCancelQueued(DRV_HANDLE h, DRV_SPI_TRANSFER_HANDLE xfer)
+{
+    (void) h;
+    for (unsigned k = 0U; k < gQueueCount; k++)
+    {
+        const unsigned at = (gQueueHead + k) % SPI_QUEUE;
+        if (gQueue[at].h != xfer)
+        {
+            continue;
+        }
+        if ((k == 0U) && gQueue[at].started)
+        {
+            return false;
+        }
+        for (unsigned m = k; (m + 1U) < gQueueCount; m++)
+        {
+            gQueue[(gQueueHead + m) % SPI_QUEUE] = gQueue[(gQueueHead + m + 1U) % SPI_QUEUE];
+        }
+        gQueueCount--;
+        return true;
+    }
+    return false;
+}
+
 bool DRV_SPI_ClientHasPending(DRV_HANDLE h)
 {
     (void) h;
@@ -1147,6 +1177,10 @@ static void spiComplete(Xfer* x)
     {
         SYS_PORT_PinSet(gSetupCs);
     }
+    if (x->foreign)
+    {
+        return; /* #1337: the WINC driver's event, not the SD driver's */
+    }
     gHandler((partial || x->forceError) ? DRV_SPI_TRANSFER_EVENT_ERROR : DRV_SPI_TRANSFER_EVENT_COMPLETE, x->h, gHandlerCtx);
 }
 
@@ -1174,6 +1208,10 @@ static void spiRun(void)
     }
     gQueueHead = (gQueueHead + 1U) % SPI_QUEUE;
     gQueueCount--;
+    if (!x.foreign && test1337_HandleInAbortedRing(x.h))
+    {
+        gUnsupervisedRuns++; /* #1337: the driver gave up on it; it still reaches the bus */
+    }
     if (x.silent)
     {
         /* The DMA ran and the card was clocked, so the bytes are in the buffer;
@@ -1214,6 +1252,30 @@ static void spiDropAllWithoutEvents(void)
 {
     gQueueHead = (gQueueHead + gQueueCount) % SPI_QUEUE;
     gQueueCount = 0U;
+}
+
+/* #1337: a WINC transfer already queued when the SD driver takes the bus, and
+ * slow to finish: SD transfers queue behind it and have NOT started when the SD
+ * watchdog aborts them. */
+static uint8_t gForeignBuf[64];
+static void foreignStuckHead(void)
+{
+    ASSERT_EQ(gQueueCount, 0);
+    gNextHandle++;
+    memset(gForeignBuf, 0xCA, sizeof(gForeignBuf));
+    gQueue[gQueueHead] = (Xfer){ .isRead = false, .buf = gForeignBuf, .n = sizeof(gForeignBuf),
+                                 .h = gNextHandle, .stuck = true, .noCs = true,
+                                 .deliver = sizeof(gForeignBuf), .foreign = true };
+    gQueueCount = 1U;
+}
+
+/* The WINC transfer at the head finally finishes; what queued behind it runs. */
+static void foreignHeadCompletes(void)
+{
+    ASSERT_TRUE(gQueueCount > 0U);
+    ASSERT_TRUE(gQueue[gQueueHead].foreign);
+    gQueueHead = (gQueueHead + 1U) % SPI_QUEUE;
+    gQueueCount--;
 }
 
 /* WINC traffic: the card sees it if it is selected or clocks regardless. */
@@ -1319,6 +1381,7 @@ static void resetAll(void)
     gFault.firstByte = -1;
     gFault.afterCmd = -1;
     gQueueHead = gQueueCount = 0U;
+    gUnsupervisedRuns = 0U;
     gNowMs = 0U;
     gLastFrameCmd = -1;
     gLockDepth = 0U;
@@ -3982,6 +4045,279 @@ TEST(fast_mode_resync_block_programmed_after_a_partial_capture_is_not_reported)
     assertCardHealthy(45U);
 }
 
+/* ---- #1337 / #1338: an abort must end the aborted transfer's ownership of its
+ * buffer. The #567 watchdog gives up on a transfer and moves on, but DRV_SPI
+ * still holds it: a transfer not yet started still goes out when the transfers
+ * ahead of it finish, and a started one still delivers into its receive buffer
+ * whenever its DMA completes. Each test here is red on main 724174a0. ------- */
+
+/* The SD driver's own commands (drv_sdspi_local.h, CMD_VALUE_*). A command
+ * outside this set reached the card only as a frame the driver never built. */
+static bool driverBuildsCmd(int cmd)
+{
+    static const int kCmds[] = { 0, 1, 8, 9, 10, 12, 13, 16, 17, 18, 23, 24, 25, 32, 33, 38, 41, 55, 58, 59 };
+    for (unsigned i = 0U; i < (sizeof(kCmds) / sizeof(kCmds[0])); i++)
+    {
+        if (kCmds[i] == cmd)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int readOne1337(uint32_t lba, uint8_t* buf)
+{
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    const unsigned seen = gEventsSeen;
+
+    DRV_SDSPI_AsyncRead(gHandle, &h, buf, lba, 1U);
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    for (unsigned i = 0U; (i < 20000U) && (gEventsSeen == seen); i++)
+    {
+        pass();
+    }
+    ASSERT_TRUE(gEventsSeen != seen);
+    return gLastEvent;
+}
+
+/* Pump until `n` more request events have arrived. */
+static void untilEvents(unsigned seen, unsigned n)
+{
+    for (unsigned i = 0U; (i < 20000U) && (gEventsSeen < (seen + n)); i++)
+    {
+        pass();
+    }
+    ASSERT_TRUE(gEventsSeen >= (seen + n));
+}
+
+/* The next write that completes, within `tries` requests; its event count. */
+static unsigned writeUntilComplete(uint32_t lba, const uint8_t* data, unsigned tries)
+{
+    for (unsigned t = 1U; t <= tries; t++)
+    {
+        if (writeBlocks(lba, data, 1U) == DRV_SDSPI_EVENT_COMMAND_COMPLETE)
+        {
+            return t;
+        }
+    }
+    return 0U;
+}
+
+/* A CMD17's R1 read (into pCmdResp) is stuck: its DMA has started and not
+ * completed. The next request builds its CMD24 frame in that same buffer, and
+ * on main the frame queues behind the stuck read. */
+static void stuckReadThenQueuedWrite(uint8_t* rd, const uint8_t* data, uint32_t lba)
+{
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 1;
+    gFault.afterCmd = 17;
+    ASSERT_EQ(readOne1337(40U, rd), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE); /* the premise: the R1 read is the stuck one */
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    DRV_SDSPI_AsyncWrite(gHandle, &h, (void*)data, lba, 1U);
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    passes(5U);
+}
+
+/* (a1) Protected mode. On main the stuck read lands its R1 byte in byte 0 of
+ * the queued CMD24 frame; the card sees a frame that fails its CRC7. */
+TEST(late_read_into_the_response_buffer_never_corrupts_a_frame)
+{
+    uint8_t rd[BLOCK];
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x5AU);
+    stuckReadThenQueuedWrite(rd, data, 41U);
+    const unsigned mark = card.eventCount;
+    const unsigned badBefore = cmdCount(EV_BAD_CRC7);
+    spiLateCompletion();
+    passes(3000U);
+    ASSERT_TRUE(card.eventCount >= mark);
+    ASSERT_EQ(cmdCount(EV_BAD_CRC7) - badBefore, 0);
+    ASSERT_TRUE(writeUntilComplete(41U, data, 3U) != 0U);
+    ASSERT_TRUE(sectorIs(41U, data));
+    ASSERT_EQ(cmdCount(EV_BAD_CRC7) - badBefore, 0);
+    assertCardHealthy(42U);
+}
+
+/* (a2) Fast mode, the driver's default: nothing checks a frame's CRC7, so on
+ * main the card EXECUTES the overwritten frame -- measured: CMD19 and CMD63,
+ * neither of which this driver ever sends. */
+TEST(fast_mode_late_read_into_the_response_buffer_executes_no_foreign_command)
+{
+    uint8_t rd[BLOCK];
+    uint8_t data[BLOCK];
+
+    resetAll();
+    gUseDriverDefault = true;
+    startDriver();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    fill(data, sizeof(data), 0x5BU);
+    stuckReadThenQueuedWrite(rd, data, 43U);
+    const unsigned mark = card.eventCount;
+    spiLateCompletion();
+    passes(3000U);
+    ASSERT_TRUE(writeUntilComplete(43U, data, 3U) != 0U);
+    ASSERT_TRUE(sectorIs(43U, data));
+    for (unsigned i = mark; (i < card.eventCount) && (i < EVENT_LOG); i++)
+    {
+        const int e = card.events[i];
+        ASSERT_TRUE((e >= EV_BAD_CRC7) || driverBuildsCmd(e));
+    }
+    assertCardHealthy(44U);
+}
+
+/* (b) Not started at the abort: an SD request queues behind a slow WINC
+ * transfer and the watchdog gives up on it. On main every abandoned SD transfer
+ * stays queued and is clocked to the card, unsupervised, once the WINC transfer
+ * finishes. Fixed: an aborted transfer still IN QUEUE is removed. */
+TEST(transfer_aborted_while_queued_behind_another_client_is_never_clocked)
+{
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x5CU);
+    foreignStuckHead();
+    ASSERT_EQ(writeBlocks(45U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    passes(2000U); /* the driver keeps trying behind the stuck WINC transfer */
+    const unsigned cmd24 = cmdCount(24);
+    foreignHeadCompletes();
+    passes(3000U);
+    ASSERT_EQ(gUnsupervisedRuns, 0);
+    ASSERT_TRUE(runUntilAttached(20000U));
+    ASSERT_TRUE(cmdCount(24) >= cmd24);
+    ASSERT_TRUE(writeUntilComplete(45U, data, 3U) != 0U);
+    ASSERT_TRUE(sectorIs(45U, data));
+    assertCardHealthy(46U);
+}
+
+/* (c) Started at the abort and slow to land (a dead or delayed DMA). On main
+ * the driver goes straight on submitting behind it. Fixed: while it is pending,
+ * a request reaches a terminal status AT ONCE without a single SPI submission
+ * (so diskio's spin in disk_checkCommandStatus exits), detect polling submits
+ * nothing, and once it lands the first request is refused too, then the next
+ * one works. */
+TEST(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting)
+{
+    uint8_t rd[BLOCK];
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x5DU);
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 1;
+    gFault.afterCmd = 17;
+    ASSERT_EQ(readOne1337(40U, rd), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+
+    const DRV_SPI_TRANSFER_HANDLE submitted = gNextHandle;
+    for (unsigned r = 0U; r < 3U; r++)
+    {
+        DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+        const unsigned seen = gEventsSeen;
+        DRV_SDSPI_AsyncWrite(gHandle, &h, data, 47U, 1U);
+        ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+        passes(3U);
+        ASSERT_EQ(gEventsSeen, seen + 1U);           /* terminal at once */
+        ASSERT_EQ(gLastEvent, DRV_SDSPI_EVENT_COMMAND_ERROR);
+    }
+    passes(3000U);                                    /* detect polling included */
+    ASSERT_EQ(gNextHandle, submitted);                /* nothing reached DRV_SPI */
+
+    spiLateCompletion();
+    ASSERT_EQ(writeBlocks(47U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR); /* filled before? refused */
+    ASSERT_TRUE(sectorUntouched(47U));
+    ASSERT_EQ(writeBlocks(47U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(47U, data));
+    assertCardHealthy(48U);
+}
+
+/* (d) #1338's acceptance case. The 26th flush read of a resync is stuck; the
+ * watchdog ends that resync, and the NEXT request's resync scans the still
+ * empty buffer and submits its first read into it, behind the stuck one. Then
+ * the stuck read lands the filler's 0xE5 -- after the scan -- and the queued
+ * read overwrites it unscanned. The filler the card programmed is never
+ * reported (#1335 round 5). Fixed: the next request cannot reach the bus while
+ * the stuck read is pending, so the next resync scans what it delivered. */
+TEST(filler_token_delivered_after_the_next_resyncs_scan_is_reported)
+{
+    uint8_t data[BLOCK];
+    uint8_t filler[BLOCK];
+    uint8_t other[BLOCK];
+
+    bootCard();
+    collisionData261(data);
+    fillerBlock(filler, data, PREFIX_1235_B);
+    abandonPartwayBytes(1U, PREFIX_1235_B);
+    gLoseResyncFlushAt = 26U;
+    gLoseResyncFlushReads = 0U;
+    ASSERT_EQ(writeBlocks(41U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gLoseResyncFlushAt, 0U);
+    ASSERT_EQ(DRV_SDSPI_GetResyncFillerCount(0), 0U);
+
+    fill(other, sizeof(other), 0x62U);
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    const unsigned seen = gEventsSeen;
+    DRV_SDSPI_AsyncWrite(gHandle, &h, other, 9U, 1U);
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    passes(5U); /* main: the next resync has scanned and queued its first read */
+    spiLateCompletion(); /* the filler's 0xE5 lands, after that scan */
+    untilEvents(seen, 1U);
+    ASSERT_TRUE(sectorIs(41U, filler));
+    ASSERT_TRUE(writeUntilComplete(9U, other, 3U) != 0U);
+    ASSERT_TRUE(sectorIs(9U, other));
+    ASSERT_EQ(DRV_SDSPI_GetResyncFillerCount(0), 1U);
+    ASSERT_TRUE(logged("ACCEPTED", "blk=41 ("));
+    ASSERT_FALSE(logged("ACCEPTED", "blk=9 ("));
+}
+
+/* (f) Two requests queued when the stuck transfer lands: a read (the media
+ * manager's first-sector read, submitted on its own pass) and a diskio write
+ * whose source -- the aborted read's own target, diskio's alignedBuffer -- was
+ * filled BEFORE the landing. The landing overwrites that source. Neither may
+ * reach the card. A rule of "refuse one more request STARTED after the
+ * landing" spends its refusal on the read and lets the write program the
+ * aborted read's bytes; the rule must be "refuse every request SUBMITTED up to
+ * the landing, plus the next". */
+TEST(requests_queued_at_the_landing_are_all_refused_whatever_their_order)
+{
+    static uint8_t aligned[BLOCK]; /* diskio's alignedBuffer */
+    uint8_t mmBuf[BLOCK];
+    uint8_t payload[BLOCK];
+
+    bootCard();
+    fill(payload, sizeof(payload), 0x5EU);
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = (int)BLOCK; /* the data phase of a block read into `aligned` */
+    ASSERT_EQ(readOne1337(40U, aligned), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+
+    /* No pass between the two submissions: both are queued at the landing. */
+    DRV_SDSPI_COMMAND_HANDLE hm = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    DRV_SDSPI_COMMAND_HANDLE hw = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    const unsigned seen = gEventsSeen;
+    DRV_SDSPI_AsyncRead(gHandle, &hm, mmBuf, 0U, 1U);
+    memcpy(aligned, payload, BLOCK);                 /* diskio's fill */
+    DRV_SDSPI_AsyncWrite(gHandle, &hw, aligned, 49U, 1U);
+    ASSERT_TRUE(hm != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    ASSERT_TRUE(hw != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    spiLateCompletion();                             /* lands sector 40's bytes in `aligned` */
+    ASSERT_TRUE(memcmp(aligned, payload, BLOCK) != 0); /* the premise: the source was overwritten */
+    untilEvents(seen, 2U);
+    passes(100U);
+    ASSERT_TRUE(sectorUntouched(49U));               /* the overwritten source never programmed */
+
+    memcpy(aligned, payload, BLOCK);                 /* diskio refills, after the landing */
+    ASSERT_TRUE(writeUntilComplete(49U, aligned, 3U) != 0U);
+    ASSERT_TRUE(sectorIs(49U, payload));
+    assertCardHealthy(50U);
+}
+
 int main(void)
 {
     RUN(init_turns_crc_on_with_valid_frames);
@@ -4072,5 +4408,11 @@ int main(void)
     RUN(resync_block_accepted_on_a_byte_addressed_card_names_the_block);
     RUN(resync_block_rejected_after_a_partial_capture_is_not_reported);
     RUN(fast_mode_resync_block_programmed_after_a_partial_capture_is_not_reported);
+    RUN(late_read_into_the_response_buffer_never_corrupts_a_frame);
+    RUN(fast_mode_late_read_into_the_response_buffer_executes_no_foreign_command);
+    RUN(transfer_aborted_while_queued_behind_another_client_is_never_clocked);
+    RUN(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting);
+    RUN(filler_token_delivered_after_the_next_resyncs_scan_is_reported);
+    RUN(requests_queued_at_the_landing_are_all_refused_whatever_their_order);
     return TEST_SUMMARY();
 }

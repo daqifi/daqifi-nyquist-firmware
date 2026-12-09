@@ -99,3 +99,18 @@ void test1255_ForceAttached(void)
 {
     gDrvSDSPIObj[0].mediaState = SYS_MEDIA_ATTACHED;
 }
+
+/* #1337: whether the driver has given up on this transfer (it is in the
+ * aborted-transfer ring). The model counts every such transfer DRV_SPI still
+ * clocks: one the driver no longer supervises. */
+bool test1337_HandleInAbortedRing(DRV_SPI_TRANSFER_HANDLE h)
+{
+    for (uint8_t slot = 0; slot < DRV_SDSPI_ABORTED_XFER_SLOTS; slot++)
+    {
+        if ((h != DRV_SPI_TRANSFER_HANDLE_INVALID) && (gDrvSDSPIObj[0].abortedXferHandles[slot] == h))
+        {
+            return true;
+        }
+    }
+    return false;
+}
