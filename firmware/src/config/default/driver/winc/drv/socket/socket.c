@@ -234,6 +234,16 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
             {
                 gastrSockets[strAcceptReply.sConnectedSock].u8SSLFlags      = gastrSockets[strAcceptReply.sListenSock].u8SSLFlags;
                 gastrSockets[strAcceptReply.sConnectedSock].bIsUsed         = 1;
+                /* DAQiFi #1410: a freshly accepted connection has no receive
+                 * outstanding at the chip, so its host entry must not claim
+                 * one. Normally the previous owner's shutdown() zeroed the
+                 * entry (memset), so this is a no-op. When the WINC reuses a
+                 * number the application still holds -- that connection
+                 * already gone at the chip, with its recv() never completed
+                 * -- the stale flag survived, and recv() on the new
+                 * connection was a silent no-op (it returns 0 while the flag
+                 * is set). See docs/BUILD_AND_TOOLCHAIN.md. */
+                gastrSockets[strAcceptReply.sConnectedSock].bIsRecvPending  = 0;
                 gastrSockets[strAcceptReply.sConnectedSock].u16DataOffset   = strAcceptReply.u16AppDataOffset - M2M_HIF_HDR_OFFSET;
 
                 /* The session ID is used to distinguish different socket connections

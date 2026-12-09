@@ -411,11 +411,31 @@ bool wifi_tcp_server_ConnIsCurrent(uint32_t generation);
 
 /**
  * #1073: make `sock` the current client: stamp the idle clock, bump the
- * connection generation, THEN publish the socket. Called from the
- * SOCKET_MSG_ACCEPT handler, only while no client holds the slot. The order is
- * the writer half of the protocol wifi_tcp_server_ConnIsCurrent reads.
+ * connection generation, THEN publish the socket. Called only from
+ * wifi_tcp_server_AdmitAccepted, once the slot is empty (or emptied by a
+ * reused number, #1410). The order is the writer half of the protocol
+ * wifi_tcp_server_ConnIsCurrent reads.
  */
 void wifi_tcp_server_PublishAccepted(SOCKET sock);
+
+/**
+ * #1410: the one-client admission decision for a socket the WINC just
+ * accepted. Returns true when `sock` now owns the slot (published), false
+ * when it was refused (shut down, counted in acceptRefused).
+ *
+ *  - slot empty: publish `sock`.
+ *  - slot held by a DIFFERENT number: refuse `sock`, as before (#452).
+ *  - slot held by the SAME number: the WINC only hands out a number it has
+ *    freed, so the held connection is already gone at the chip. Forget it
+ *    WITHOUT shutdown() -- that would close `sock`, the new connection, at the
+ *    WINC, and memset the entry we are about to use -- reset the client
+ *    buffers, and publish `sock`. Refusing here held the slot, with no live
+ *    client, until the idle watchdog (#1410: 6/6 holds, 0/11 otherwise).
+ *
+ * Called only from SocketEventCallback (the accept handler), which is the
+ * single writer of acceptRefused and connGeneration.
+ */
+bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
 
 /**
  * #1223: first half of a WiFi TX ring swap.  Takes the write-ring mutex and

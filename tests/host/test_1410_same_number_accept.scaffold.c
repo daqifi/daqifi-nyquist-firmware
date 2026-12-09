@@ -1,0 +1,167 @@
+/* ==========================================================================
+ * test_1410_same_number_accept.scaffold.c -- host stand-ins and cases for the
+ * REAL text of the #1410 accept admission (wifi_tcp_server_AdmitAccepted).
+ *
+ * NOT compiled directly. `check_1410_same_number_accept.py` fills `@@FUNCS@@`
+ * with wifi_tcp_server_PublishAccepted, wifi_tcp_server_CloseClientSocket and
+ * wifi_tcp_server_AdmitAccepted, EXTRACTED VERBATIM from wifi_tcp_server.c,
+ * compiles and runs this, then does the same for each mutant of that text.
+ *
+ * The decision under test (#1410): a socket the WINC accepts that carries the
+ * SAME number as the held client means the held connection is already gone at
+ * the chip, so the slot is released WITHOUT shutdown() and the new connection
+ * adopted; a DIFFERENT number is refused exactly as before (#452).
+ *
+ * WHAT IT DOES NOT ESTABLISH: what the WINC does. That a reused number really
+ * means the old connection is gone is the hardware observation in #1410 (a
+ * same-number refusal in every hold, in none of the served attempts), and the
+ * fix's own A/B on the board is the evidence that adopting serves the client.
+ * The driver-side half (socket.c clears bIsRecvPending on accept) is driven
+ * through the real socket.c by test_1410_accept_recv_pending.c.
+ * ========================================================================== */
+#include "test_framework.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int8_t SOCKET;
+typedef uint32_t TickType_t;
+typedef void* SemaphoreHandle_t;
+#define SOCK_ERR_NO_ERROR 0
+#define pdTRUE 1
+#define LOG_I(...) ((void) 0)
+#define LOG_E(...) ((void) 0)
+
+typedef struct { int dummy; } CircularBuf_t;
+
+typedef struct {
+    volatile SOCKET clientSocket;
+    uint32_t readBufferLength;
+    SemaphoreHandle_t wMutex;
+    uint32_t writeBufferLength;
+    uint32_t tcpInFlight;
+    CircularBuf_t wCirbuf;
+    bool pendingBufferReset;
+    TickType_t lastActivityTick;
+    volatile uint32_t connGeneration;
+} client_t;
+
+typedef struct {
+    client_t client;
+    uint32_t acceptRefused;
+} server_t;
+
+static server_t gServer;
+static server_t* gpServerData = &gServer;
+
+/* ---- recorded stand-ins ------------------------------------------------- */
+static int gShutdowns;
+static SOCKET gShutdownSock;
+static int8_t gShutdownRc;
+static int gMutexFree = 1;
+static int gCirbufResets;
+
+static int8_t shutdown(SOCKET s) {
+    gShutdowns++;
+    gShutdownSock = s;
+    return gShutdownRc;
+}
+static int xSemaphoreTake(SemaphoreHandle_t m, uint32_t t) {
+    (void) m; (void) t;
+    return gMutexFree ? pdTRUE : 0;
+}
+static void xSemaphoreGive(SemaphoreHandle_t m) { (void) m; }
+static void ResetInflightRing(void) {}
+static void CircularBuf_Reset(CircularBuf_t* b) { (void) b; gCirbufResets++; }
+static TickType_t xTaskGetTickCount(void) { return 4242; }
+
+void wifi_tcp_server_PublishAccepted(SOCKET sock);
+void wifi_tcp_server_CloseClientSocket(void);
+bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
+
+/*@@FUNCS@@*/
+
+/* ---- cases ------------------------------------------------------------- */
+static void hold(SOCKET s, uint32_t gen) {
+    memset(&gServer, 0, sizeof gServer);
+    gServer.client.clientSocket = s;
+    gServer.client.connGeneration = gen;
+    gServer.client.wMutex = &gServer;          /* created, as on the device */
+    gServer.client.writeBufferLength = 100;
+    gServer.client.tcpInFlight = 7;
+    gServer.client.readBufferLength = 5;
+    gShutdowns = 0;
+    gShutdownSock = -1;
+    gShutdownRc = SOCK_ERR_NO_ERROR;
+    gMutexFree = 1;
+    gCirbufResets = 0;
+}
+
+TEST(a_same_number_accept_adopts_the_new_connection_without_shutdown) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gShutdowns, 0);                 /* the new connection survives */
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gServer.client.connGeneration, 6u);  /* old writers fall off */
+    ASSERT_EQ(gServer.acceptRefused, 0u);     /* an adoption is not a refusal */
+    ASSERT_EQ(gServer.client.lastActivityTick, 4242u);
+}
+
+TEST(a_same_number_accept_resets_the_old_clients_buffers) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.client.writeBufferLength, 0u);
+    ASSERT_EQ(gServer.client.tcpInFlight, 0u);
+    ASSERT_EQ(gServer.client.readBufferLength, 0u);
+    ASSERT_EQ(gCirbufResets, 1);
+}
+
+TEST(a_same_number_accept_under_a_busy_write_mutex_defers_the_reset) {
+    hold(1, 5);
+    gMutexFree = 0;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_TRUE(gServer.client.pendingBufferReset);
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
+TEST(a_different_number_accept_is_refused_as_before) {
+    hold(1, 5);
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(2));
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_EQ(gShutdownSock, 2);              /* the NEW socket, never the held */
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gServer.client.connGeneration, 5u);
+    ASSERT_EQ(gServer.acceptRefused, 1u);
+    ASSERT_EQ(gServer.client.writeBufferLength, 100u);  /* held client intact */
+}
+
+TEST(a_refusal_whose_shutdown_fails_still_refuses) {
+    hold(1, 5);
+    gShutdownRc = -1;
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(3));
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gServer.acceptRefused, 1u);
+}
+
+TEST(an_accept_into_an_empty_slot_is_published) {
+    hold(-1, 9);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(0));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gServer.client.clientSocket, 0);
+    ASSERT_EQ(gServer.client.connGeneration, 10u);
+    ASSERT_EQ(gServer.acceptRefused, 0u);
+}
+
+int main(void) {
+    RUN(a_same_number_accept_adopts_the_new_connection_without_shutdown);
+    RUN(a_same_number_accept_resets_the_old_clients_buffers);
+    RUN(a_same_number_accept_under_a_busy_write_mutex_defers_the_reset);
+    RUN(a_different_number_accept_is_refused_as_before);
+    RUN(a_refusal_whose_shutdown_fails_still_refuses);
+    RUN(an_accept_into_an_empty_slot_is_published);
+    return TEST_SUMMARY();
+}

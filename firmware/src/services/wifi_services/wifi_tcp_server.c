@@ -278,6 +278,40 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock) {
     gpServerData->client.clientSocket = sock;
 }
 
+bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
+    SOCKET held = gpServerData->client.clientSocket;
+    if (held >= 0 && held == sock) {
+        // #1410: the WINC reused the number we hold, so that connection is
+        // gone at the chip. Clear the slot FIRST so CloseClientSocket resets
+        // the buffers without calling shutdown() on the number the new
+        // connection now owns.
+        LOG_I("TCP: accept reused held sock=%d: old client gone, adopting (#1410)",
+              (int) sock);
+        gpServerData->client.clientSocket = -1;
+        wifi_tcp_server_CloseClientSocket();
+    } else if (held >= 0) {
+        // One client per port: refuse the just-accepted socket, NOT the
+        // active client's. Shutting down the streaming socket from this
+        // WDRV_WINC_Tasks callback while the streaming task is mid-send()
+        // corrupted the WINC (#452); the just-accepted socket has no state on
+        // our side, so its synchronous shutdown is safe.
+        LOG_I("TCP: refusing 2nd client on listen socket (one-client policy, #452)");
+        gpServerData->acceptRefused++;  // #560 Opt 0: climbing = PATH-2 zombie churn
+        int8_t rc = shutdown(sock);
+        if (rc != SOCK_ERR_NO_ERROR) {
+            // WINC shutdown() clears local socket state even on HIF send
+            // failure (winc/drv/socket/socket.c:1012), so we cannot retry --
+            // the WINC side may hold the refused-client socket resource until
+            // next reset.
+            LOG_E("TCP: shutdown(refused 2nd client sock=%d) failed rc=%d",
+                  (int) sock, (int) rc);
+        }
+        return false;
+    }
+    wifi_tcp_server_PublishAccepted(sock);
+    return true;
+}
+
 // #1073: the connection whose commands are executing (set by
 // ProcessReceivedBuff before it feeds a chunk to the console).  Command output
 // and console echo go only to that connection: since recv() is re-armed before

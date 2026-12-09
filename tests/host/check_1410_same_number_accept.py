@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""fw#1410: run the REAL text of the accept admission decision against host
+stand-ins, then each MUTANT of that text, and require the NAMED case to go red.
+
+Extracts, verbatim and by balanced braces (`hash_function.extract`), from
+wifi_tcp_server.c: wifi_tcp_server_PublishAccepted, wifi_tcp_server_CloseClientSocket
+and wifi_tcp_server_AdmitAccepted, and splices them into
+`test_1410_same_number_accept.scaffold.c`. It also pins, by text, that the
+SOCKET_MSG_ACCEPT handler in wifi_manager.c routes every accept through
+AdmitAccepted and keeps no refusal of its own.
+
+The driver half of the fix (socket.c clears bIsRecvPending on accept) is
+driven through the real socket.c by test_1410_accept_recv_pending.c.
+
+  python3 check_1410_same_number_accept.py              # baseline + mutants
+  python3 check_1410_same_number_accept.py --out BIN    # also publish the binary
+Exit 0 = baseline green and every mutant killed; 1 = red baseline or survivor;
+2 = could not build or apply something (never a pass).
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import hash_function as hf          # noqa: E402
+
+SRC = os.path.join(HERE, "..", "..", "firmware", "src", "services", "wifi_services")
+SERVER = os.path.join(SRC, "wifi_tcp_server.c")
+MANAGER = os.path.join(SRC, "wifi_manager.c")
+SIGS = ("void wifi_tcp_server_PublishAccepted(",
+        "void wifi_tcp_server_CloseClientSocket(",
+        "bool wifi_tcp_server_AdmitAccepted(")
+SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
+
+ADOPT = ("        gpServerData->client.clientSocket = -1;\n"
+         "        wifi_tcp_server_CloseClientSocket();\n")
+MUTANTS = (
+    ("same_number_refused_as_before",
+     "    if (held >= 0 && held == sock) {",
+     "    if (0) {",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("adopt_shuts_down_the_reused_number",
+     ADOPT,
+     "        wifi_tcp_server_CloseClientSocket();\n",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("adopt_keeps_the_old_buffers",
+     ADOPT,
+     "        gpServerData->client.clientSocket = -1;\n",
+     "a_same_number_accept_resets_the_old_clients_buffers"),
+    ("adopt_counted_as_a_refusal",
+     ADOPT,
+     ADOPT + "        gpServerData->acceptRefused++;\n",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("adopt_skips_the_publish",
+     "    wifi_tcp_server_PublishAccepted(sock);\n    return true;",
+     "    gpServerData->client.clientSocket = sock;\n    return true;",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("refusal_shuts_down_the_held_client",
+     "        int8_t rc = shutdown(sock);",
+     "        int8_t rc = shutdown(held);",
+     "a_different_number_accept_is_refused_as_before"),
+    ("refusal_not_counted",
+     "        gpServerData->acceptRefused++;",
+     "",
+     "a_different_number_accept_is_refused_as_before"),
+    ("refusal_reports_admitted",
+     "        return false;",
+     "        return true;",
+     "a_different_number_accept_is_refused_as_before"),
+    ("different_number_adopted_too",
+     "    if (held >= 0 && held == sock) {",
+     "    if (held >= 0) {",
+     "a_different_number_accept_is_refused_as_before"),
+    ("empty_slot_refused",
+     "    } else if (held >= 0) {",
+     "    } else if (1) {",
+     "an_accept_into_an_empty_slot_is_published"),
+)
+
+# The accept handler must route every accept through AdmitAccepted and keep no
+# refusal of its own (a leftover shutdown of the accepted socket there would
+# kill the connection AdmitAccepted just adopted).
+MANAGER_REQUIRED = (
+    "if (!wifi_tcp_server_AdmitAccepted(pAcceptMessage->sock)) {",
+)
+MANAGER_FORBIDDEN = (
+    "shutdown(pAcceptMessage->sock)",
+    "wifi_tcp_server_PublishAccepted(",
+    "acceptRefused++",
+)
+
+
+class Refused(Exception):
+    pass
+
+
+def read(path):
+    with open(path, "r", encoding="utf-8", errors="strict") as fh:
+        return fh.read().replace("\r\n", "\n")
+
+
+def funcs_text():
+    src = read(SERVER)
+    parts = []
+    for sig in SIGS:
+        body = hf.extract(src, sig)
+        if body is None:
+            raise Refused("no definition of %s in %s" % (sig, SERVER))
+        parts.append(body)
+    return "\n\n".join(parts)
+
+
+def check_manager():
+    src = read(MANAGER)
+    problems = []
+    for text in MANAGER_REQUIRED:
+        if src.count(text) != 1:
+            problems.append("wifi_manager.c: %r found %d times, need 1"
+                            % (text, src.count(text)))
+    for text in MANAGER_FORBIDDEN:
+        if text in src:
+            problems.append("wifi_manager.c: %r must not appear (the decision "
+                            "lives in wifi_tcp_server_AdmitAccepted)" % text)
+    return problems
+
+
+def render(body):
+    text = read(SCAFFOLD)
+    ph = "/*@@FUNCS@@*/"
+    if text.count(ph) != 1:
+        raise Refused("scaffold placeholder not found exactly once")
+    return text.replace(ph, body)
+
+
+def compile_run(text, workdir, tag):
+    src = os.path.join(workdir, "t1410_%s.c" % tag)
+    exe = os.path.join(workdir, "t1410_%s" % tag)
+    with open(src, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    cc = os.environ.get("CC", "gcc")
+    cmd = [cc, "-std=c11", "-O0", "-g", "-Wall", "-Wextra",
+           "-Werror=unused-function", "-I", HERE, "-o", exe, src]
+    if tag != "base":
+        cmd.insert(1, "-w")
+    cp = subprocess.run(cmd, capture_output=True, text=True)
+    if cp.returncode != 0:
+        raise Refused("compile failed (%s):\n%s" % (tag, cp.stderr[-3000:]))
+    rp = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+    return rp.returncode, rp.stdout, exe
+
+
+def main(argv):
+    out_exe = None
+    if "--out" in argv:
+        out_exe = os.path.abspath(argv[argv.index("--out") + 1])
+        if os.path.lexists(out_exe):
+            os.remove(out_exe)
+    problems = check_manager()
+    for p in problems:
+        print("PIN FAILED: %s" % p)
+    body = funcs_text()
+    with tempfile.TemporaryDirectory(prefix="t1410_") as wd:
+        rc, out, base_exe = compile_run(render(body), wd, "base")
+        sys.stdout.write(out if rc != 0 else "")
+        print("baseline: %s" % (out.strip().splitlines() or ["(no output)"])[-1])
+        if rc != 0:
+            print("BASELINE FAILED")
+            return 1
+        survived = []
+        for name, old, new, case in MUTANTS:
+            if body.count(old) != 1:
+                raise Refused("mutant %s: text found %d times, need 1" %
+                              (name, body.count(old)))
+            rc, out, _ = compile_run(render(body.replace(old, new)), wd, "m")
+            killed = rc != 0 and ("[FAIL] %s" % case) in out
+            print("  mutant %-40s -> %s%s" % (
+                name, "killed" if killed else "SURVIVED",
+                " (%s)" % case if killed else ""))
+            if not killed:
+                survived.append(name)
+        if survived:
+            print("SURVIVING MUTANTS: %s" % survived)
+            return 1
+        if problems:
+            return 1
+        if out_exe:
+            stage = out_exe + ".tmp%d" % os.getpid()
+            try:
+                shutil.copyfile(base_exe, stage)
+                shutil.copymode(base_exe, stage)
+                os.replace(stage, out_exe)
+            finally:
+                if os.path.lexists(stage):
+                    os.remove(stage)
+    print("OK: %d mutants, all killed; accept-handler pins hold" % len(MUTANTS))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except (Refused, hf.UnaccountedOccurrence) as exc:
+        sys.stderr.write("REFUSED: %s\n" % exc)
+        sys.exit(2)
