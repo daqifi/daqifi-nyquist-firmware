@@ -2311,6 +2311,11 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
      * leading ';' (processCommand(), parser.c, reads first_output, which
      * the same call now reconciles against line_open). */
     context->line_open = TRUE;
+    /* #1403: the listing is this unit's payload, written past the funnel.
+     * unit_output keeps a stray-parameter refusal from withdrawing a reply
+     * that DID reach the wire (processCommand(), parser.c). */
+    context->unit_output = TRUE;
+    context->msg_payload = TRUE;
 
     result = SCPI_RES_OK;
 __exit_point:

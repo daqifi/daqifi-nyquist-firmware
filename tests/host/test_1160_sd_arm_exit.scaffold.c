@@ -60,6 +60,10 @@ struct scpi_t {
      * scpi_t.line_open after its bypass write (the SD task's listing goes
      * to the wire outside interface->write()). */
     int line_open;
+    /* #1403: the same reconcile also records the listing as this unit's
+     * payload (types.h unit_output, msg_payload). */
+    int unit_output;
+    int msg_payload;
 };
 
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63

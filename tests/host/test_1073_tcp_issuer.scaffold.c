@@ -66,7 +66,18 @@ typedef struct scpi_t {
     void *user_context;
     scpi_bool_t cmd_error;
     struct { const scpi_command_t *cmd; } param_list;
+    /* #1403's funnel state, read and written by the real SCPI_TransportWrite */
+    scpi_bool_t framing_write;
+    scpi_bool_t msg_payload;
+    scpi_bool_t pending_delimiter;
+    unsigned owed_delimiters;
 } scpi_t;
+typedef size_t (*ScpiTransportWriteFn)(const char *data, size_t len);
+typedef bool (*ScpiFramingGateFn)(bool *pCounted);
+/* spliced from SCPIInterface.c below; declared here as its header does */
+size_t SCPI_TransportWrite(scpi_t *context, ScpiTransportWriteFn writeFn,
+                           ScpiFramingGateFn mayFrame,
+                           const char *data, size_t len);
 
 #define _USE_ESC_SEQ
 typedef struct {
@@ -240,6 +251,10 @@ STUB void SCPI_TrackLineOpen(scpi_t *c, const char *data, size_t len,
     (void) c; (void) data; (void) len; (void) delimiterFlushed;
     gLineTracks++;
 }
+/* #1403: the WiFi framing gate. No stream is armed in these cases, so framing
+ * may go out; the funnel's drop branch is #1416's to test, not this file's. */
+STUB bool Streaming_BeginWifiFraming(bool *pCounted) { *pCounted = false; return true; }
+STUB void Streaming_ExitGatedCommand(void) { }
 STUB int16_t recv(int8_t sock, void *buf, uint16_t len, uint32_t timeout) {
     (void) sock; (void) buf; (void) len; (void) timeout;
     gRecvArms++;
@@ -349,6 +364,9 @@ static const scpi_command_t gCmd = { "*ESE" };
 
 static void reset(void) {
     memset(&gServer, 0, sizeof gServer);
+    gTcpCtx.framing_write = gTcpCtx.msg_payload = FALSE;
+    gTcpCtx.pending_delimiter = FALSE;
+    gTcpCtx.owed_delimiters = 0;
     gServer.client.clientSocket = 1;
     gServer.client.connGeneration = 7;
     gConsoleGeneration = 7;          /* the console already serves generation 7 */
@@ -450,6 +468,19 @@ TEST(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody) {
     gExecGeneration = 7;
     gPendingDelim = true;
     gOnTake = close_and_accept_successor;      /* inside the flush's write */
+    SCPI_TCP_Write(&gTcpCtx, "reply", 5);
+    ASSERT_EQ(gServer.client.clientSocket, 1);  /* B accepted meanwhile */
+    ASSERT_EQ(gRingLen, 0u);                    /* and got neither ';' nor reply */
+}
+
+/* #1403 merged in: a ';' OWED from a framing write dropped mid-stream goes
+ * out ahead of the message's next write, through the same writer -- so it too
+ * is command output the successor must never see. */
+TEST(an_owed_delimiter_whose_issuer_closes_inside_its_write_reaches_nobody) {
+    reset();
+    gExecGeneration = 7;
+    gTcpCtx.owed_delimiters = 1;
+    gOnTake = close_and_accept_successor;      /* inside the owed ';' write */
     SCPI_TCP_Write(&gTcpCtx, "reply", 5);
     ASSERT_EQ(gServer.client.clientSocket, 1);  /* B accepted meanwhile */
     ASSERT_EQ(gRingLen, 0u);                    /* and got neither ';' nor reply */
@@ -662,6 +693,7 @@ int main(void) {
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
     RUN(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody);
     RUN(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody);
+    RUN(an_owed_delimiter_whose_issuer_closes_inside_its_write_reaches_nobody);
     RUN(a_live_issuers_pending_delimiter_precedes_its_reply);
     RUN(a_closed_issuer_does_not_enter_the_write_retry_loop);
     RUN(a_live_issuer_gets_its_reply);

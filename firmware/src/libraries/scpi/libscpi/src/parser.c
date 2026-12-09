@@ -134,7 +134,12 @@ static size_t writeNewLine(scpi_t * context) {
 #ifndef SCPI_LINE_ENDING
 #error no termination character defined
 #endif
+        /* #1403: the terminator is framing, which SCPI_TransportWrite()
+         * (SCPIInterface.c) drops mid-stream when the message wrote no
+         * payload. */
+        context->framing_write = TRUE;
         len = writeData(context, SCPI_LINE_ENDING, strlen(SCPI_LINE_ENDING));
+        context->framing_write = FALSE;
         flushData(context);
         /* #1003/#1010: re-arm so first_output/line_open correctly read
          * "nothing unterminated pending" between this SCPI_Parse() and the
@@ -232,6 +237,14 @@ static scpi_bool_t processCommand(scpi_t * context) {
      * see pending_delimiter's declaration in types.h -- or discarded
      * silently by SCPI_ErrorEmit() (error.c) if the unit fails first. */
     context->pending_delimiter = (!context->first_output && is_query);
+
+    /* #1403 (B1): the line as this unit found it. A query whose stray
+     * parameter is refused below, after its callback put nothing on the
+     * wire, is withdrawn to this state, so its empty reply does not open a
+     * line that the error must then close with a blank one. */
+    const scpi_bool_t line_open_before = context->line_open;
+    const scpi_bool_t first_output_before = context->first_output;
+    const scpi_bool_t delimiter_armed = context->pending_delimiter;
 
     /* #1115 round 10: cleared here, AFTER flushStaleDelimiter() above (whose
      * ';' belongs to the PREVIOUS unit), so it reads "has THIS unit put
@@ -341,6 +354,17 @@ static scpi_bool_t processCommand(scpi_t * context) {
 
     /* set error if command callback did not read all parameters */
     if (state->pos < (state->buffer + state->len) && !context->cmd_error) {
+        /* #1403 (B1): "SYST:LOG? 123" on an empty log used to answer
+         * "\r\n**ERROR: -108...", its empty reply ahead of its error, so a
+         * client reading one line per command read the error one command
+         * late. Nothing of this unit reached the wire (no payload, no ';'
+         * flushed), so withdraw the reply it never wrote. A unit that did
+         * write keeps its bytes and gets the usual lead. */
+        if (is_query && !context->unit_output
+                && !(delimiter_armed && !context->pending_delimiter)) {
+            context->line_open = line_open_before;
+            context->first_output = first_output_before;
+        }
         SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);
         result = FALSE;
     }
@@ -389,6 +413,9 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->first_output = TRUE;
     context->pending_delimiter = FALSE;
     context->line_open = FALSE;
+    context->framing_write = FALSE;
+    context->msg_payload = FALSE;   /* #1403 */
+    context->owed_delimiters = 0u;  /* #1403 */
 
     while (1) {
         r = scpiParser_detectProgramMessageUnit(state, data, len);
@@ -436,6 +463,8 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
 
     /* conditionally write new line */
     writeNewLine(context);
+    context->msg_payload = FALSE;   /* #1403: the message is over */
+    context->owed_delimiters = 0u;  /* #1403: and owes nothing more */
 
     return result;
 }

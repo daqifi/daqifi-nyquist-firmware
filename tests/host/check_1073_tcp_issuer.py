@@ -6,7 +6,7 @@ Extracts, verbatim and by balanced braces (`hash_function.extract`, the rule the
 #1160/#1265 tests use), from wifi_tcp_server.c: ContextIsTcp, ConnIsCurrent, PublishAccepted,
 GetIssuerGeneration, DrainPendingBufferReset, WriteBufferChecked, WriteBuffer,
 WriteBufferFor, ExecWrite, SCPI_TCP_Write, microrl_echo and ProcessReceivedBuff;
-from SCPIInterface.c: SCPI_DispatchEnter; from
+from SCPIInterface.c: SCPI_DispatchEnter and SCPI_TransportWrite; from
 app_freertos.c: the SD reply writers and sd_card_manager_DataReadyCB. They are
 spliced into `test_1073_tcp_issuer.scaffold.c`.
 
@@ -49,7 +49,11 @@ SOURCES = (
       "static void microrl_echo(",
       "bool wifi_tcp_server_ProcessReceivedBuff(")),
     (os.path.join(FW, "SCPI", "SCPIInterface.c"),
-     ("scpi_bool_t SCPI_DispatchEnter(",)),
+     ("scpi_bool_t SCPI_DispatchEnter(",
+      # #1073 x #1403 merge: the REAL transport funnel, so every write it
+      # makes -- owed ';', flushed delimiter, payload -- runs through the
+      # writer SCPI_TCP_Write hands it, as on the device.
+      "size_t SCPI_TransportWrite(")),
     (os.path.join(SRC, "app_freertos.c"),
      ("static size_t sd_reply_write_usb(",
       "static size_t sd_reply_write_tcp(",
@@ -78,14 +82,21 @@ MUTANTS = (
      "    ExecWrite(text, textLen);",
      "    wifi_tcp_server_WriteBuffer(text, textLen);",
      "the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody"),
+    # #1073 x #1403 merge: SCPI_TCP_Write hands ONE writer to the funnel, so
+    # unbinding it unbinds the payload, the flushed ';' and an owed ';' alike;
+    # each of the three cases below goes red on its own.
     ("tcp_write_unbound",
-     "    size_t written = SCPI_WriteWithRetry(ExecWrite, data, len);",
-     "    size_t written = SCPI_WriteWithRetry(wifi_tcp_server_WriteBuffer, data, len);",
+     "SCPI_TransportWrite(context, ExecWrite,",
+     "SCPI_TransportWrite(context, wifi_tcp_server_WriteBuffer,",
      "a_reply_whose_issuer_closes_inside_the_write_reaches_nobody"),
     ("tcp_delimiter_flush_unbound",
-     "SCPI_FlushPendingDelimiter(context, ExecWrite, len);",
-     "SCPI_FlushPendingDelimiter(context, wifi_tcp_server_WriteBuffer, len);",
+     "SCPI_TransportWrite(context, ExecWrite,",
+     "SCPI_TransportWrite(context, wifi_tcp_server_WriteBuffer,",
      "a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody"),
+    ("tcp_owed_delimiter_unbound",
+     "SCPI_TransportWrite(context, ExecWrite,",
+     "SCPI_TransportWrite(context, wifi_tcp_server_WriteBuffer,",
+     "an_owed_delimiter_whose_issuer_closes_inside_its_write_reaches_nobody"),
     ("a_recv_not_rearmed_before_the_chunk",
      "        int16_t rc = recv(",
      "        int16_t rc = SOCK_ERR_NO_ERROR; (void) recv; if (0) recv(",
@@ -208,8 +219,9 @@ class Refused(Exception):
 
 
 # Three of the extracted functions are callbacks, also named WITHOUT a call:
-# ExecWrite is handed to SCPI_WriteWithRetry and (since #1115 merged in) to
-# SCPI_FlushPendingDelimiter, SCPI_TCP_Write sits in the libscpi interface
+# ExecWrite is handed to SCPI_TransportWrite (#1403's funnel, since main
+# 724174a0 merged in; it was SCPI_WriteWithRetry and SCPI_FlushPendingDelimiter
+# before), SCPI_TCP_Write sits in the libscpi interface
 # table, microrl_echo is registered by ConsoleInit. hash_function's #976
 # accounting refuses such an occurrence (it guards digests against a hidden
 # second copy). They are tolerated here only when the unaccounted occurrences
@@ -218,8 +230,7 @@ class Refused(Exception):
 # `one_definition` still refuses a second definition, and any other
 # unaccounted occurrence still refuses.
 KNOWN_REFERENCES = {
-    "ExecWrite": ("SCPI_FlushPendingDelimiter(context, ExecWrite, len)",
-                  "SCPI_WriteWithRetry(ExecWrite, data, len)"),
+    "ExecWrite": ("SCPI_TransportWrite(context, ExecWrite,",),
     "SCPI_TCP_Write": (".write = SCPI_TCP_Write,",),
     "microrl_echo": ("microrl_init(&gpServerData->client.console, microrl_echo);",),
 }

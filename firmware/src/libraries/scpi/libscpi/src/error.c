@@ -123,6 +123,17 @@ static void SCPI_ErrorEmit(scpi_t * context, int16_t err) {
     }
 
     context->interface->error(context, err);
+
+    if (err != 0) {
+        /* #1403 (PR #1416 audit r2): separators owed by earlier empty units
+         * belonged to the response line this error closes. The callback has
+         * either written them ahead of the error (echoed) or, mid-stream,
+         * written nothing; either way none is owed to what follows the
+         * error, which starts a new response (first_output above). Without
+         * this, "LOG?;:LOG?;:NOSUCH?;:SYST:ERR:COUN?" mid-stream answered
+         * ";1", not "1". */
+        context->owed_delimiters = 0u;
+    }
 }
 
 /**

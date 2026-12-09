@@ -11691,6 +11691,63 @@ const char * SCPI_ErrorLineLead(const scpi_t * context) {
     return context->line_open ? SCPI_LINE_ENDING : "";
 }
 
+size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
+                           ScpiFramingGateFn mayFrame,
+                           const char * data, size_t len) {
+    const scpi_bool_t framing = context->framing_write || (len == 0u);
+    bool counted = false;
+    if (framing && !context->msg_payload && !mayFrame(&counted)) {
+        /* A stream is armed on this transport and this message has written
+         * no payload: drop the framing. A ';' it would have flushed still marks
+         * an empty unit's response field, so it is OWED, not dropped: it is
+         * written ahead of this message's next write that reaches the wire,
+         * so "LOG?;:LOG?;*IDN?" still answers ";;<idn>" (PR #1416 audit r1).
+         * If no write reaches the wire, it goes with the message.
+         *
+         * Only the BYTES are elided. The line state moves exactly as if they
+         * had been written, because the parser reads it to decide the next
+         * unit's response (PR #1416 audit r3): a dropped error lead left an
+         * empty reply's line "open", processCommand() then set first_output
+         * FALSE again after the error had reset it, and the next query got a
+         * phantom ';' -- "LOG?;:<failing query>;:SYST:ERR:COUN?" answered
+         * ";1" mid-stream where main answers "1". */
+        const scpi_bool_t owedNow = context->pending_delimiter;
+        if (owedNow) {
+            context->pending_delimiter = FALSE;
+            context->owed_delimiters++;
+        }
+        SCPI_TrackLineOpen(context, data, len, owedNow);
+        return len;
+    }
+    size_t delimiterWritten = 0u;
+    while (context->owed_delimiters > 0u) {
+        context->owed_delimiters--;
+        delimiterWritten += SCPI_WriteWithRetry(writeFn, ";", 1);
+    }
+    delimiterWritten += SCPI_FlushPendingDelimiter(context, writeFn, len);
+    size_t written = SCPI_WriteWithRetry(writeFn, data, len);
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
+    /* A separator that reached the wire has started this message's line as
+     * surely as payload has, so it too obliges the message to close it: in
+     * "LOG?;:LOG?;:SYST:STR:START 1" the ';' goes out idle, and a stream that
+     * START arms must not then take the terminator, leaving ';' unterminated
+     * ahead of the samples (PR #1416 audit r4). */
+    if ((!framing && (written > 0u)) || (delimiterWritten > 0u)) {
+        context->msg_payload = TRUE;
+    }
+    SCPI_TrackLineOpen(context, data, written, delimiterWritten > 0u);
+    return written;
+}
+
+size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len) {
+    context->framing_write = TRUE;
+    size_t n = context->interface->write(context, data, len);
+    context->framing_write = FALSE;
+    return n;
+}
+
 /* --- #1353: the mid-stream command gate ------------------------------------
  *
  * libscpi's processCommand (parser.c, DAQiFi patch) calls SCPI_DispatchEnter

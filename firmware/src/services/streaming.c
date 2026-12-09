@@ -5383,9 +5383,23 @@ uint32_t Streaming_GetMidStreamRefusals(void) {
  *    no claim held, ActiveInterface cannot change: its setter is gated, and
  *    the only other writer runs inside the claim.
  *
+ * #1403: the same decision gates FRAMING (an empty reply's line end, an
+ * unechoed error's lead, an owed ';'), with ONE difference, `quietOnForeignClaim`
+ * false: while ANOTHER task holds the claim and nothing is armed on this
+ * transport, framing is WRITTEN, uncounted, as it always was before #1403. An
+ * error line can stay quiet there because it stays queued and SYSTem:ERRor?
+ * reads it; a dropped line end is a successful reply LOST, for as long as the
+ * claim is held -- a SYSTem:STReam:THRoughput dwell on the other transport
+ * holds it for its whole duration, and a START the holder then rejects arms
+ * nothing at all (PR #1416 audit r2). The cost is the pre-#1403 one: in a
+ * START's pre-arm window, framing can land at the head of a stream that START
+ * then arms on this transport.
+ *
  * Returns true when the caller may write; *pCounted then says whether it must
  * call Streaming_ExitGatedCommand() once the write is done. */
-static bool Streaming_BeginErrorEcho(bool wifiTransport, bool* pCounted) {
+static bool Streaming_BeginTransportWrite(bool wifiTransport,
+                                          bool quietOnForeignClaim,
+                                          bool* pCounted) {
     const StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_STREAMING_CONFIGURATION);
     const TaskHandle_t self = xTaskGetCurrentTaskHandle();
@@ -5399,10 +5413,10 @@ static bool Streaming_BeginErrorEcho(bool wifiTransport, bool* pCounted) {
             ? (active == StreamingInterface_WiFi)
             : ((active == StreamingInterface_USB) ||
                (active == StreamingInterface_UsbAndSd));
-    if ((gSessionStartBusy != 0u) && (gSessionStartOwner != self)) {
+    if (armed && onMe) {
         mayWrite = false;
-    } else if (armed && onMe) {
-        mayWrite = false;
+    } else if ((gSessionStartBusy != 0u) && (gSessionStartOwner != self)) {
+        mayWrite = !quietOnForeignClaim;
     } else if (gSessionStartBusy != 0u) {
         mayWrite = true;
     } else {
@@ -5415,11 +5429,19 @@ static bool Streaming_BeginErrorEcho(bool wifiTransport, bool* pCounted) {
 }
 
 bool Streaming_BeginUsbErrorEcho(bool* pCounted) {
-    return Streaming_BeginErrorEcho(false, pCounted);
+    return Streaming_BeginTransportWrite(false, true, pCounted);
 }
 
 bool Streaming_BeginWifiErrorEcho(bool* pCounted) {
-    return Streaming_BeginErrorEcho(true, pCounted);
+    return Streaming_BeginTransportWrite(true, true, pCounted);
+}
+
+bool Streaming_BeginUsbFraming(bool* pCounted) {
+    return Streaming_BeginTransportWrite(false, false, pCounted);
+}
+
+bool Streaming_BeginWifiFraming(bool* pCounted) {
+    return Streaming_BeginTransportWrite(true, false, pCounted);
 }
 
 /* #730: the rate the hardware ACTUALLY runs, in millihertz.

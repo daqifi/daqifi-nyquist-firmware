@@ -299,7 +299,7 @@ static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
     if (!wifi_tcp_server_ConnIsCurrent(gExecGeneration)) {
         return 0;
     }
-    /* #1073 x #1115 merge: BOTH writes below go through ExecWrite, the
+    /* #1073 x #1115 merge: every write below goes through ExecWrite, the
      * issuer-generation gate, never the raw wifi_tcp_server_WriteBuffer --
      * a flushed ';' is command output like any other, and written raw it
      * would reach a client accepted while this command still runs. */
@@ -313,17 +313,16 @@ static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
      * writes straight into wifi_tcp_server_WriteBuffer()); SCPI_
      * StorageSDListDir() (SCPIStorageSD.c) calls SCPI_FlushPendingDelimiter()
      * itself instead. */
-    size_t delimiterWritten = SCPI_FlushPendingDelimiter(context, ExecWrite, len);
-    size_t written = SCPI_WriteWithRetry(ExecWrite, data, len);
-    /* #1003/#1010 round 1: record whether the wire now ends in a line
-     * terminator, for SCPI_ErrorEmit() (error.c) to read before deciding
-     * whether an error needs its own closing line first. #1115 round 3:
-     * also tell it whether the flush above actually wrote a ';' this call,
-     * so a flush-only zero-length write (delimiterWritten > 0, len == 0)
-     * is correctly tracked as leaving the line open instead of being read
-     * as a total no-op. */
-    SCPI_TrackLineOpen(context, data, len, delimiterWritten > 0);
-    return written;
+    /* #1003/#1010 round 1, #1115 round 3: SCPI_TransportWrite() then
+     * records whether the wire now ends in a line terminator, for the error
+     * callback below. #1403: it also drops framing (terminator, lead, a bare
+     * ';') while the WiFi stream runs and the message has no payload.
+     * #1073 x #1403 merge: its writer is ExecWrite, the issuer-generation
+     * gate, not the raw wifi_tcp_server_WriteBuffer -- so EVERY write the
+     * funnel makes (owed ';', flushed delimiter, payload) is bound to the
+     * issuing connection, and #1403 still decides framing vs payload. */
+    return SCPI_TransportWrite(context, ExecWrite,
+                               Streaming_BeginWifiFraming, data, len);
 }
 
 /**
@@ -368,8 +367,9 @@ static int SCPI_TCP_Error(scpi_t * context, int_fast16_t err) {
         const char *lead = SCPI_ErrorLineLead(context);
         bool counted = false;
         if (!Streaming_BeginWifiErrorEcho(&counted)) {
+            /* #1403: framing, see SCPI_USB_Error (UsbCdc.c). */
             if (lead[0] != '\0') {
-                (void) context->interface->write(context, lead, strlen(lead));
+                (void) SCPI_WriteFraming(context, lead, strlen(lead));
             }
             LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
                           "SCPI Error %d: %.48s (not echoed: WiFi carries the stream)",
