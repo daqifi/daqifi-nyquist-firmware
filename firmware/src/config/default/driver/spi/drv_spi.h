@@ -1308,6 +1308,13 @@ void DRV_SPI_ChipSelectHold( const DRV_HANDLE handle, bool hold );
  * but none can appear unless this client submits one. */
 bool DRV_SPI_ClientHasPending( const DRV_HANDLE handle );
 
+/* DAQiFi addition (#1337): remove one transfer this client submitted, if it is
+ * still waiting in the queue (not started). Returns true when it was removed:
+ * then it will never be clocked and no event will be raised for it. Returns
+ * false when it is running, already finished, or not this client's; a running
+ * transfer cannot be cancelled and still completes. Task context only. */
+bool DRV_SPI_TransferCancelQueued( const DRV_HANDLE handle, const DRV_SPI_TRANSFER_HANDLE xfer );
+
 void DRV_SPI_WriteTransferAddNoCs( const DRV_HANDLE handle, void* pTransmitData,
                                    size_t txSize, DRV_SPI_TRANSFER_HANDLE* const transferHandle );
 

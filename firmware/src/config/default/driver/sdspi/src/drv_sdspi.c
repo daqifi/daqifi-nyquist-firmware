@@ -60,6 +60,13 @@
 #include "drv_sdspi_local.h"
 #include "driver/sdspi/src/drv_sdspi_file_system.h"
 
+/* #1337: test seam in DRV_SDSPI_SetupXfer (see there); empty on target. */
+#ifndef DRV_SDSPI_TEST_HOOK_SEQ
+#define DRV_SDSPI_TEST_HOOK_SEQ(point)
+#endif
+
+static bool lDRV_SDSPI_RequestRefused(DRV_SDSPI_OBJ* dObj, const DRV_SDSPI_BUFFER_OBJ* bufObj);
+
 /* MISRA C-2012 Rule 11.3 deviated:5 Deviation record ID -  H3_MISRAC_2012_R_11_3_DR_1 */
 
 // *****************************************************************************
@@ -1111,6 +1118,17 @@ static void lDRV_SDSPI_CommandSend
     switch (dObj->cmdState)
     {
         case DRV_SDSPI_CMD_FRAME_PACKET:
+
+            /* #1337: the frame is built here and sent from SEND_PACKET, maybe
+             * passes later. Built while an aborted transfer is pending, it
+             * could be overwritten by that transfer's landing in between, and
+             * then sent: so it is not built, and the command fails as a
+             * refused submit does. */
+            if (DRV_SDSPI_AbortedXferPending(dObj))
+            {
+                dObj->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;
+                break;
+            }
 
             /* #1217: nothing goes to a card that may be waiting for write data. */
             if (dObj->writeInDoubt != DRV_SDSPI_WRITE_IN_DOUBT_NONE)
@@ -2449,7 +2467,11 @@ static void lDRV_SDSPI_AttachDetachTasks
                 dObj->detectForceAck = forceReq;
             }
 
-            if (forced || (dObj->cardPollingTimerExpired == true))
+            /* #1337: no poll while an aborted transfer is pending: its submits
+             * would be refused and the refusals read as a removed card. The
+             * expiry stays set, so the poll runs once it lands. */
+            if ((forced || (dObj->cardPollingTimerExpired == true)) &&
+                    !DRV_SDSPI_AbortedXferPending(dObj))
             {
                 dObj->cardPollingTimerExpired = false;
                 /* #605 (shape per Qodo #606): count the poll HERE - exactly
@@ -2652,6 +2674,24 @@ static void lDRV_SDSPI_BufferIOTasks
             if (currentBufObj == NULL)
             {
                 /* If there are no read queued, check for device attach/detach */
+                dObj->taskBufferIOState = DRV_SDSPI_BUFFER_IO_CHECK_DEVICE;
+                break;
+            }
+
+            /* #1337: refused at once, without taking the bus or submitting
+             * anything: a terminal status, so the caller's wait (diskio's
+             * disk_checkCommandStatus) ends. */
+            if (lDRV_SDSPI_RequestRefused(dObj, currentBufObj))
+            {
+                dObj->abortRefused++;
+                currentBufObj->status = DRV_SDSPI_COMMAND_ERROR_UNKNOWN;
+                clientObj = &((DRV_SDSPI_CLIENT_OBJ *)dObj->clientObjPool)[currentBufObj->clientHandle & DRV_SDSPI_INDEX_MASK];
+                if (clientObj->eventHandler != NULL)
+                {
+                    clientObj->eventHandler((SYS_MEDIA_BLOCK_EVENT)DRV_SDSPI_EVENT_COMMAND_ERROR,
+                            (DRV_SDSPI_COMMAND_HANDLE)currentBufObj->commandHandle, clientObj->context);
+                }
+                lDRV_SDSPI_RemoveBufferObjFromList(dObj);
                 dObj->taskBufferIOState = DRV_SDSPI_BUFFER_IO_CHECK_DEVICE;
                 break;
             }
@@ -3275,6 +3315,16 @@ static void lDRV_SDSPI_BufferIOTasks
             break;
 
         case DRV_SDSPI_TASK_READ_WRITE_ABORT:
+            /* #1337: one of this request's transfers was running when it was
+             * aborted. Hold here, the bus still taken, until it lands or the
+             * drain times out (lDRV_SDSPI_AbortPassBegin), so it cannot land
+             * after the request has reported and its caller refilled a buffer.
+             * CS goes high now, as both branches below would do. */
+            if (dObj->abortDraining && DRV_SDSPI_AbortedXferPending(dObj))
+            {
+                SYS_PORT_PinSet(dObj->chipSelectPin);
+                break;
+            }
             /* #1217: a CMD24 or CMD25 that may have reached the card. Its data
              * phase did not provably end, so the card may still be capturing
              * what the bus carries next. Re-send from the request in hand:
@@ -3305,7 +3355,8 @@ static void lDRV_SDSPI_BufferIOTasks
                     ((currentBufObj->command == (uint8_t)DRV_SDSPI_WRITE_SINGLE_BLOCK) ||
                      (currentBufObj->command == (uint8_t)DRV_SDSPI_WRITE_MULTI_BLOCK)) &&
                     (dObj->writeInDoubt != DRV_SDSPI_WRITE_IN_DOUBT_NONE) &&
-                    (dObj->writeInDoubtRetries < DRV_SDSPI_WRITE_IN_DOUBT_RETRIES))
+                    (dObj->writeInDoubtRetries < DRV_SDSPI_WRITE_IN_DOUBT_RETRIES) &&
+                    !DRV_SDSPI_AbortedXferPending(dObj))   /* #1337: every submit would be refused */
             {
                 dObj->writeInDoubtRetries++;
                 /* A busy-wait abort may leave the write timer armed. */
@@ -3462,6 +3513,19 @@ SYS_MODULE_OBJ DRV_SDSPI_Initialize
     dObj->csHeld              = false;
     dObj->csTrailTimeouts       = 0U;
     dObj->csHoldSkips           = 0U;
+    /* #1337: .bss is not zeroed on an MCLR / IPE reset (#409). */
+    dObj->submitSeq             = 0U;
+    dObj->refuseThroughSeq      = 0U;
+    dObj->refuseArmed           = false;
+    dObj->abortLandings         = 0U;
+    dObj->abortLandingsAtPass   = 0U;
+    dObj->abortDrainStart       = 0U;
+    dObj->abortDraining         = false;
+    dObj->abortSuspect          = false;
+    dObj->abortDrains           = 0U;
+    dObj->abortDrainTimeouts    = 0U;
+    dObj->abortDequeued         = 0U;
+    dObj->abortRefused          = 0U;
     dObj->pollingIntervalMs     = sdSPIInit->pollingIntervalMs;
     dObj->detachedPollCount     = 0U;
     /* #756: forced-detect-poll request/ack pair and its rate limiter. Reset
@@ -3538,11 +3602,82 @@ SYS_STATUS DRV_SDSPI_Status (
     return (gDrvSDSPIObj[object].status);
 }
 
+/* #1337: the start of every DRV_SDSPI_Tasks pass. The watchdog can give up on
+ * a transfer but cannot stop it: DRV_SPI has no cancel for a STARTED transfer,
+ * so its DMA can still write its receive buffer (pCmdResp, diskio's
+ * alignedBuffer, a client's buffer) at any time until it lands. While one is
+ * pending nothing is submitted (DRV_SDSPI_SubmitRefused), no command frame is
+ * built, no request starts and no detect poll runs; the request that aborted it
+ * waits up to DRV_SDSPI_ABORT_DRAIN_MS for it (DRV_SDSPI_TASK_READ_WRITE_ABORT)
+ * before reporting. Past that the drain has timed out: SD fails loudly, every
+ * request refused at once, until it lands. One LOG_E per such episode.
+ *
+ * Also takes the pass's landing count, which DRV_SDSPI_SubmitRefused compares
+ * against: AFTER the prune, so a landing the prune itself finds (counted before
+ * any state machine runs this pass) does not refuse this pass's submits. */
+static void lDRV_SDSPI_AbortPassBegin(DRV_SDSPI_OBJ* dObj)
+{
+    const bool pending = DRV_SDSPI_AbortedXferPending(dObj);
+
+    dObj->abortLandingsAtPass = dObj->abortLandings;
+    if (!pending)
+    {
+        dObj->abortDraining = false;
+        dObj->abortSuspect = false;
+        return;
+    }
+    if (dObj->abortDraining &&
+            ((SYS_TIME_Counter64Get() - dObj->abortDrainStart) >=
+             (uint64_t)SYS_TIME_MSToCount(DRV_SDSPI_ABORT_DRAIN_MS)))
+    {
+        dObj->abortDraining = false;
+        dObj->abortDrainTimeouts++;
+        if (!dObj->abortSuspect)
+        {
+            dObj->abortSuspect = true;
+            LOG_E("SD: aborted transfer still running after %u ms; failing SD requests until it ends (#1337)",
+                    (unsigned)DRV_SDSPI_ABORT_DRAIN_MS);
+        }
+    }
+}
+
+/* #1337: whether a request must be refused when it starts: an aborted transfer
+ * is still pending, or one landed after this request's buffer may have been
+ * filled (refuseThroughSeq, see lDRV_SDSPI_AbortLanded). */
+static bool lDRV_SDSPI_RequestRefused(DRV_SDSPI_OBJ* dObj, const DRV_SDSPI_BUFFER_OBJ* bufObj)
+{
+    OSAL_CRITSECT_DATA_TYPE critState;
+    bool armed;
+    uint32_t through;
+
+    if (DRV_SDSPI_AbortedXferPending(dObj))
+    {
+        return true;
+    }
+    critState = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+    armed = dObj->refuseArmed;
+    through = dObj->refuseThroughSeq;
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, critState);
+    if (!armed)
+    {
+        return false;
+    }
+    if ((int32_t)(bufObj->seq - through) <= 0)
+    {
+        return true;
+    }
+    /* Past the window, and nothing is pending, so no landing can re-arm it
+     * until another abort is recorded by this task. */
+    dObj->refuseArmed = false;
+    return false;
+}
+
 void DRV_SDSPI_Tasks
 (
     SYS_MODULE_OBJ object
 )
 {
+    lDRV_SDSPI_AbortPassBegin(&gDrvSDSPIObj[object]);
     lDRV_SDSPI_AttachDetachTasks (object);
     lDRV_SDSPI_BufferIOTasks (object);
 }
@@ -3901,6 +4036,18 @@ static void DRV_SDSPI_SetupXfer(
 
     if (bufferObj != NULL)
     {
+        /* #1337: the request's place in submission order. The caller filled
+         * the buffer BEFORE this call, and this is the only task that submits
+         * (every caller is the SD task), so the number is taken after the
+         * fill; lDRV_SDSPI_AbortLanded's +1 covers a landing between the two.
+         * The ISR reads submitSeq as one aligned 32-bit word, and it is
+         * volatile, so it sees either the old number or the new one; either
+         * way this request is refused (seq <= refuseThroughSeq). The two hooks
+         * are empty on target; the host model lands a transfer there. */
+        DRV_SDSPI_TEST_HOOK_SEQ(0);
+        bufferObj->seq           = dObj->submitSeq + 1U;
+        dObj->submitSeq          = bufferObj->seq;
+        DRV_SDSPI_TEST_HOOK_SEQ(1);
         bufferObj->clientHandle  = handle;
         bufferObj->buffer        = buffer;
         bufferObj->blockStart    = blockStart;
@@ -4166,6 +4313,54 @@ void DRV_SDSPI_GetCrcStats(SYS_MODULE_OBJ object, bool* crcEnabled, uint32_t* re
 uint32_t DRV_SDSPI_GetResyncFillerCount(SYS_MODULE_OBJ object)
 {
     return (object < DRV_SDSPI_INSTANCES_NUMBER) ? gDrvSDSPIObj[object].resyncFillerCount : 0U;
+}
+
+/* #1337: since-boot counters of aborted transfers. Aligned words, each written
+   by one context, so plain reads are consistent per field. */
+void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats)
+{
+    const DRV_SDSPI_OBJ* dObj;
+
+    if (stats == NULL)
+    {
+        return;
+    }
+    (void) memset(stats, 0, sizeof(*stats));
+    if (object >= DRV_SDSPI_INSTANCES_NUMBER)
+    {
+        return;
+    }
+    dObj = &gDrvSDSPIObj[object];
+    stats->drains = dObj->abortDrains;
+    stats->drainTimeouts = dObj->abortDrainTimeouts;
+    stats->dequeued = dObj->abortDequeued;
+    stats->refused = dObj->abortRefused;
+    stats->lateLandings = dObj->abortLandings;
+}
+
+/* #1337: whether an aborted SD transfer is still held by DRV_SPI, so its
+   receive buffer can still be written. Read-only (no prune), for other tasks:
+   sd_card_manager_BufferOpInFlight keeps the streaming pool from being
+   re-partitioned under it. */
+bool DRV_SDSPI_AbortedXferIsPending(SYS_MODULE_OBJ object)
+{
+    const DRV_SDSPI_OBJ* dObj;
+
+    if (object >= DRV_SDSPI_INSTANCES_NUMBER)
+    {
+        return false;
+    }
+    dObj = &gDrvSDSPIObj[object];
+    for (uint8_t slot = 0; slot < DRV_SDSPI_ABORTED_XFER_SLOTS; slot++)
+    {
+        const DRV_SPI_TRANSFER_HANDLE h = dObj->abortedXferHandles[slot];
+        if ((h != DRV_SPI_TRANSFER_HANDLE_INVALID) &&
+                DRV_SPI_TransferIsPending(dObj->spiDrvHandle, h))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* #589: module-level card-presence query (DRV_SDSPI_IsAttached needs an open

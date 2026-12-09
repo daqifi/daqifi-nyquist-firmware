@@ -258,6 +258,14 @@ bool DRV_SDSPI_SpiXferTimerStop( DRV_SDSPI_OBJ* const dObj );
  * swallow a later transfer's once DRV_SPI reuses the handle value. */
 void DRV_SDSPI_AbortedXferRecord( DRV_SDSPI_OBJ* const dObj );
 
+/* #1337: drop every aborted-transfer entry DRV_SPI no longer holds (each one a
+ * landing) and report whether any aborted transfer is still pending. */
+bool DRV_SDSPI_AbortedXferPending( DRV_SDSPI_OBJ* const dObj );
+
+/* #1337: true when a transfer must not be submitted now: an aborted transfer
+ * is still pending, or one landed during this DRV_SDSPI_Tasks pass. */
+bool DRV_SDSPI_SubmitRefused( DRV_SDSPI_OBJ* const dObj );
+
 // *****************************************************************************
 /* SD Card Command-Response Timer Stop
 

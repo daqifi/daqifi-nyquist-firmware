@@ -296,6 +296,51 @@ bool DRV_SPI_TransferIsPending(const DRV_HANDLE handle, const DRV_SPI_TRANSFER_H
     return false;
 }
 
+/* DAQiFi addition (#1337): see drv_spi.h. Unlinks the one transfer, exactly as
+ * lDRV_SPI_RemoveClientTransfersFromList unlinks a closing client's: only while
+ * it is still IS_IN_QUEUE, and with no event. Under the resource lock, which
+ * also masks this instance's DMA and SPI interrupt sources, so the transfer
+ * cannot be started between the state check and the unlink. Task context only
+ * (the lock takes a mutex). */
+bool DRV_SPI_TransferCancelQueued(const DRV_HANDLE handle, const DRV_SPI_TRANSFER_HANDLE xfer)
+{
+    const DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+    DRV_SPI_OBJ* dObj;
+    DRV_SPI_TRANSFER_OBJ** pTransferObjList;
+    DRV_SPI_TRANSFER_OBJ* delTransferObj;
+    bool removed = false;
+
+    if ((clientObj == NULL) || (xfer == DRV_SPI_TRANSFER_HANDLE_INVALID))
+    {
+        return false;
+    }
+    dObj = &gDrvSPIObj[clientObj->drvIndex];
+    if (lDRV_SPI_ResourceLock(dObj) == false)
+    {
+        return false;
+    }
+    pTransferObjList = (DRV_SPI_TRANSFER_OBJ**)&(dObj->transferObjList);
+    while (*pTransferObjList != NULL)
+    {
+        if (((*pTransferObjList)->transferHandle == xfer) &&
+                ((*pTransferObjList)->clientHandle == handle) &&
+                ((*pTransferObjList)->currentState == DRV_SPI_TRANSFER_OBJ_IS_IN_QUEUE))
+        {
+            delTransferObj = *pTransferObjList;
+            *pTransferObjList = (DRV_SPI_TRANSFER_OBJ*)delTransferObj->next;
+            delTransferObj->currentState = DRV_SPI_TRANSFER_OBJ_IS_FREE;
+            delTransferObj->event = DRV_SPI_TRANSFER_EVENT_COMPLETE;
+            delTransferObj->next = NULL;
+            delTransferObj->inUse = false;
+            removed = true;
+            break;
+        }
+        pTransferObjList = (DRV_SPI_TRANSFER_OBJ**)&((*pTransferObjList)->next);
+    }
+    lDRV_SPI_ResourceUnlock(dObj);
+    return removed;
+}
+
 /* DAQiFi addition (#1255): see drv_spi.h. */
 bool DRV_SPI_ClientHasPending(const DRV_HANDLE handle)
 {

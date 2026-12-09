@@ -1530,6 +1530,24 @@ static void assertCardHealthy(uint32_t lba)
     ASSERT_EQ(gLockDepth, 0);
 }
 
+/* #1337: an aborted transfer that LANDS after its abort may have overwritten a
+ * buffer the caller filled before the landing, so the first request after it
+ * is refused at start (and every request queued at the landing): an SD error,
+ * not data. This asserts exactly one such refusal. */
+static void assertRefusedAfterLanding(uint32_t lba)
+{
+    uint8_t probe[BLOCK];
+    DRV_SDSPI_ABORT_STATS before;
+    DRV_SDSPI_ABORT_STATS after;
+
+    DRV_SDSPI_GetAbortStats(0, &before);
+    fill(probe, sizeof(probe), 0x7EU);
+    ASSERT_EQ(writeBlocks(lba, probe, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    DRV_SDSPI_GetAbortStats(0, &after);
+    ASSERT_EQ(after.refused - before.refused, 1);
+    ASSERT_FALSE(sectorIs(lba, probe));
+}
+
 /* ---- normal operation ------------------------------------------------------ */
 
 TEST(init_turns_crc_on_with_valid_frames)
@@ -1716,6 +1734,7 @@ TEST(buffer_abort_raises_chip_select)
     ASSERT_TRUE(gCsHigh);
     ASSERT_EQ(gLockDepth, 0);
     spiLateCompletion();
+    assertRefusedAfterLanding(60U);
     assertCardHealthy(59U);
 }
 
@@ -1785,6 +1804,7 @@ TEST(late_completion_of_an_aborted_transfer_raises_chip_select)
 
     gSetupCs = SD_CS;
     passes(10U);
+    assertRefusedAfterLanding(28U);
     assertCardHealthy(27U);
 }
 
@@ -1843,7 +1863,11 @@ TEST(stale_ring_entry_is_pruned_before_the_submit_that_reuses_its_handle)
     const DRV_SPI_TRANSFER_HANDLE lost = gQueue[gQueueHead].h;
     spiDropAllWithoutEvents();
     ASSERT_FALSE(test1217_AbortedRingAllPending()); /* the premise */
+    /* #1337: DRV_SPI let them go without an event, so they may have landed.
+     * The prune at the start of the next pass finds that: a landing. */
+    pass();
     ASSERT_TRUE(runUntilAttached(20000U));
+    assertRefusedAfterLanding(34U);
 
     /* `lost` handed out again, its completion beating the submit's return:
      * the stale entry must be gone before that submit. */
@@ -1857,9 +1881,9 @@ TEST(stale_ring_entry_is_pruned_before_the_submit_that_reuses_its_handle)
 
 /* Recording is gated on the transfer still being pending, not removed: an
  * aborted transfer DRV_SPI still holds must stay in the ring until its late
- * completion arrives, or that completion would complete a later transfer. The
- * driver's later submits queue behind the stuck head and time out too; they are
- * pending as well, so they are recorded -- the rule is "every entry pending". */
+ * completion arrives, or that completion would complete a later transfer.
+ * #1337: the driver submits nothing more while it is pending (before, its later
+ * submits queued behind the stuck head and were recorded too). */
 TEST(aborted_transfer_still_pending_survives_the_prune_until_it_completes)
 {
     uint8_t data[BLOCK];
@@ -1871,14 +1895,17 @@ TEST(aborted_transfer_still_pending_survives_the_prune_until_it_completes)
     fill(data, sizeof(data), 0x75U);
     ASSERT_EQ(writeBlocks(36U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
     const DRV_SPI_TRANSFER_HANDLE lost = gQueue[gQueueHead].h;
-    passes(2000U); /* the driver keeps submitting, and pruning, behind the stuck head */
+    const DRV_SPI_TRANSFER_HANDLE submitted = gNextHandle;
+    passes(2000U); /* pruning on every pass, submitting nothing */
+    ASSERT_EQ(gNextHandle, submitted);
     ASSERT_TRUE(test1217_AbortedRingCount() > 0U);
     ASSERT_TRUE(test1217_AbortedRingAllPending());
     ASSERT_TRUE(DRV_SPI_TransferIsPending(gHandle, lost));
     spiLateCompletion();
     passes(50U);
     ASSERT_EQ(test1217_AbortedRingCount(), 0);
-    ASSERT_TRUE(runUntilAttached(20000U)); /* 2 s of a dead bus detached it */
+    ASSERT_TRUE(runUntilAttached(20000U));
+    assertRefusedAfterLanding(38U);
     assertCardHealthy(37U);
 }
 
@@ -1976,10 +2003,13 @@ TEST(miso_release_byte_behind_an_abandoned_transfer_never_selects_the_card)
     {
         spiRun();
     }
-    ASSERT_EQ(gNoCsClocked, 1);
+    /* #1337: nothing is queued behind an aborted transfer any more, so no
+     * release byte ran at all; the property holds trivially. */
+    ASSERT_EQ(gNoCsClocked, 0);
     ASSERT_EQ(gNoCsWhileSelected, 0);
     ASSERT_TRUE(gCsHigh);
     ASSERT_TRUE(runUntilAttached(20000U));
+    assertRefusedAfterLanding(48U);
     assertCardHealthy(47U);
 }
 
@@ -3122,8 +3152,10 @@ TEST(resync_with_a_lost_completion_fails_and_retries)
     ASSERT_EQ(test1217_WriteRetries(), test1217_RetryLimit());
     ASSERT_TRUE(gLockMaxHeld <= 1100U);
 
-    /* The stuck transfer drains and the bus works again; the flag is still set. */
+    /* The stuck transfer drains and the bus works again; the flag is still set
+     * (#1337: once one request has been refused for the landing). */
     spiLateCompletion();
+    assertRefusedAfterLanding(57U);
     const unsigned mark = card.eventCount;
     ASSERT_EQ(writeBlocks(56U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
     ASSERT_EQ(firstOf(mark, EV_BLOCK_REJECTED, 24, -1), EV_BLOCK_REJECTED);
@@ -3771,6 +3803,8 @@ TEST(resync_token_delivered_by_a_late_dma_after_the_watchdog_is_reported)
     spiLateCompletion(); /* the DMA finishes; its callback is ignored */
     ASSERT_TRUE(sectorIs(41U, filler));
     ASSERT_EQ(DRV_SDSPI_GetResyncFillerCount(0), 0U);
+    assertRefusedAfterLanding(12U); /* #1337; it starts no resync */
+    ASSERT_EQ(DRV_SDSPI_GetResyncFillerCount(0), 0U);
 
     fill(other, sizeof(other), 0x62U);
     ASSERT_EQ(writeBlocks(9U, other, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
@@ -4137,6 +4171,9 @@ TEST(late_read_into_the_response_buffer_never_corrupts_a_frame)
     passes(3000U);
     ASSERT_TRUE(card.eventCount >= mark);
     ASSERT_EQ(cmdCount(EV_BAD_CRC7) - badBefore, 0);
+    /* The card still holds the CMD17's data block nobody clocked out, so the
+     * next poll detaches it and it is mounted again. */
+    ASSERT_TRUE(runUntilAttached(20000U));
     ASSERT_TRUE(writeUntilComplete(41U, data, 3U) != 0U);
     ASSERT_TRUE(sectorIs(41U, data));
     ASSERT_EQ(cmdCount(EV_BAD_CRC7) - badBefore, 0);
@@ -4160,6 +4197,7 @@ TEST(fast_mode_late_read_into_the_response_buffer_executes_no_foreign_command)
     const unsigned mark = card.eventCount;
     spiLateCompletion();
     passes(3000U);
+    ASSERT_TRUE(runUntilAttached(20000U)); /* see the protected-mode twin */
     ASSERT_TRUE(writeUntilComplete(43U, data, 3U) != 0U);
     ASSERT_TRUE(sectorIs(43U, data));
     for (unsigned i = mark; (i < card.eventCount) && (i < EVENT_LOG); i++)
@@ -4231,6 +4269,10 @@ TEST(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitti
     spiLateCompletion();
     ASSERT_EQ(writeBlocks(47U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR); /* filled before? refused */
     ASSERT_TRUE(sectorUntouched(47U));
+    /* The CMD17's data block was never clocked out: the next poll detaches the
+     * card and it is mounted again. */
+    passes(3000U);
+    ASSERT_TRUE(runUntilAttached(20000U));
     ASSERT_EQ(writeBlocks(47U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
     ASSERT_TRUE(sectorIs(47U, data));
     assertCardHealthy(48U);
