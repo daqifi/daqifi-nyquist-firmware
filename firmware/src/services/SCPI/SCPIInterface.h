@@ -281,11 +281,11 @@ extern "C" {
      * context->line_open. Both transports' interface->write()
      * implementations call this AFTER their real payload write, passing
      * whether SCPI_FlushPendingDelimiter() (just before it) actually wrote
-     * a separator this same call. Checked against the caller's own `data`/
-     * `len`, not SCPI_WriteWithRetry()'s return count: a persistent short
-     * write is an existing, untracked failure mode elsewhere in this file
-     * (SCPI_USB_Error/SCPI_TCP_Error tolerate it the same way) and is not
-     * this function's job to newly detect.
+     * a separator this same call. #1403 (T4): SCPI_TransportWrite() passes
+     * the count SCPI_WriteWithRetry() WROTE, not the length it was asked to
+     * write: after a short write the wire ends at data[written - 1], and
+     * deciding from data[len - 1] could give the next error one line ending
+     * too many or too few.
      * #1115 round 3 (finding 1/3, "A flushed empty-result separator is not
      * tracked as open output"): `len == 0` is a no-op ONLY when
      * `delimiterFlushed` is also false. A flushed ';' with no payload
@@ -319,6 +319,43 @@ extern "C" {
      * @return SCPI_LINE_ENDING or "" -- never NULL
      */
     const char * SCPI_ErrorLineLead(const scpi_t * context);
+
+    /*! #1403: a transport's echo gate, Streaming_BeginUsbErrorEcho() or
+     *  Streaming_BeginWifiErrorEcho() (streaming.h): false while a stream
+     *  runs, or is being armed, on that transport. */
+    typedef bool (*ScpiFramingGateFn)(bool* pCounted);
+
+    /**
+     * #1403: THE write path of both SCPI transports (SCPI_USB_Write,
+     * SCPI_TCP_Write). Flushes a pending ';', writes, and tracks the line,
+     * as those callbacks did inline before; and decides FRAMING here, once,
+     * for both.
+     *
+     * Framing is libscpi's end-of-message terminator, an error's lead written
+     * alone, and a zero-length write (it exists only to flush a ';'). Every
+     * other write is reply payload. While a stream runs on this transport
+     * (`mayFrame` says no), framing in a message that has written no payload
+     * is DROPPED: such a message adds nothing to the binary stream, where a
+     * stray "\r\n" was read as a frame length (#1403). Framing after payload
+     * is written, so a payload-bearing reply to a stream-OK query is
+     * byte-identical to before. Idle, nothing is dropped.
+     *
+     * The gate is the one the error echo uses, so the check and the write are
+     * serialized against a START arming exactly as an echoed error is; when
+     * it counts the write in flight it is released here, after the write.
+     * @return bytes written; a dropped write reports `len` (it was handled)
+     */
+    size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
+                               ScpiFramingGateFn mayFrame,
+                               const char * data, size_t len);
+
+    /**
+     * #1403: write `data` through interface->write() marked as framing (see
+     * SCPI_TransportWrite()). Used for an error's lead when the error line
+     * itself is not echoed: the lead still closes an open payload line, and
+     * is dropped when the message has no payload to close.
+     */
+    size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 
     /**
      * Printf-style helper for writing formatted text to a SCPI response.

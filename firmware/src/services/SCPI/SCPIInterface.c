@@ -11691,6 +11691,37 @@ const char * SCPI_ErrorLineLead(const scpi_t * context) {
     return context->line_open ? SCPI_LINE_ENDING : "";
 }
 
+size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
+                           ScpiFramingGateFn mayFrame,
+                           const char * data, size_t len) {
+    const scpi_bool_t framing = context->framing_write || (len == 0u);
+    bool counted = false;
+    if (framing && !context->msg_payload && !mayFrame(&counted)) {
+        /* A stream runs on this transport and this message has written no
+         * payload: drop the framing, and a ';' it would have flushed. Nothing
+         * reached the wire, so the line state is left as it is. */
+        context->pending_delimiter = FALSE;
+        return len;
+    }
+    size_t delimiterWritten = SCPI_FlushPendingDelimiter(context, writeFn, len);
+    size_t written = SCPI_WriteWithRetry(writeFn, data, len);
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
+    if (!framing && (written > 0u)) {
+        context->msg_payload = TRUE;
+    }
+    SCPI_TrackLineOpen(context, data, written, delimiterWritten > 0u);
+    return written;
+}
+
+size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len) {
+    context->framing_write = TRUE;
+    size_t n = context->interface->write(context, data, len);
+    context->framing_write = FALSE;
+    return n;
+}
+
 /* --- #1353: the mid-stream command gate ------------------------------------
  *
  * libscpi's processCommand (parser.c, DAQiFi patch) calls SCPI_DispatchEnter

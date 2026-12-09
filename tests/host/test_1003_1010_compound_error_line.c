@@ -129,6 +129,44 @@
  * in one copy and not the other. */
 void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
                         scpi_bool_t delimiterFlushed);
+
+/* #1403: the REAL transport funnel too -- SCPI_WriteWithRetry,
+ * SCPI_FlushPendingDelimiter, SCPI_TransportWrite and SCPI_WriteFraming are
+ * extracted from SCPIInterface.c into the same generated header, so TestWrite()
+ * below is production's write path, not a mirror of it. What they need from
+ * FreeRTOS and streaming.c is faked here. */
+#include <stdbool.h>
+#include <stdint.h>
+typedef size_t (*ScpiTransportWriteFn)(const char* data, size_t len);
+typedef bool (*ScpiFramingGateFn)(bool* pCounted);
+#define SCPI_WRITE_MAX_RETRIES      200
+#define SCPI_WRITE_RETRY_DELAY_MS   5
+#define pdMS_TO_TICKS(ms) (ms)
+static void vTaskDelay(unsigned ticks) { (void) ticks; }
+
+/* The transport's stream state, and the in-flight count its gate raises. */
+static bool gStreamOnMe;
+static int gGateOutstanding;
+static void Streaming_ExitGatedCommand(void) { gGateOutstanding--; }
+/* Mirrors Streaming_BeginErrorEcho()'s two outcomes that matter here: quiet
+ * (a stream on this transport, nothing counted) or write, counted. */
+static bool FakeGate(bool * pCounted) {
+    if (gStreamOnMe) {
+        *pCounted = false;
+        return false;
+    }
+    *pCounted = true;
+    gGateOutstanding++;
+    return true;
+}
+
+size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn, const char* data, size_t len);
+size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn,
+                                  size_t nextWriteLen);
+const char * SCPI_ErrorLineLead(const scpi_t * context);
+size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
+                           ScpiFramingGateFn mayFrame, const char * data, size_t len);
+size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 #include "gen_1003_track_line_open.h"
 
 /* ---- minimal scpi_interface_t: mirrors the #1003/#1010 fix's transport
@@ -144,40 +182,33 @@ typedef struct {
 
 static WriteCapture gCapture;
 
+/* #1403 (T4): a stall. Once the capture reaches gStallFrom bytes, the next
+ * gStallBudget calls accept nothing -- enough for SCPI_WriteWithRetry() to
+ * give up short, as it does when the host stops reading. */
+static size_t gStallFrom = SIZE_MAX;
+static int gStallBudget;
+
+static size_t CaptureWrite(const char * data, size_t len) {
+    size_t n = len;
+    if (gStallBudget > 0 && gCapture.len + n > gStallFrom) {
+        if (gCapture.len >= gStallFrom) {
+            gStallBudget--;
+            return 0;
+        }
+        n = gStallFrom - gCapture.len;
+    }
+    if (gCapture.len + n > CAPTURE_SIZE) {
+        n = CAPTURE_SIZE - gCapture.len;
+    }
+    memcpy(gCapture.data + gCapture.len, data, n);
+    gCapture.len += n;
+    return n;
+}
+
+/* #1403: production's write path itself (SCPI_USB_Write/SCPI_TCP_Write are
+ * now one call to it; the Makefile pins that). */
 static size_t TestWrite(scpi_t * context, const char * data, size_t len) {
-    WriteCapture * cap = (WriteCapture *) context->user_context;
-    /* Mirrors SCPI_FlushPendingDelimiter() (SCPIInterface.c) exactly: a
-     * pending separator is flushed the moment it is armed, regardless of
-     * len. #1115: this used to also require len > 0 ("ahead of a non-empty
-     * payload, and only then"), which was exactly what let an empty-but-
-     * successful query result's own armed separator go un-flushed (writeData(),
-     * parser.c, used to return before ever calling interface->write() for
-     * len == 0). Both writeData() and this flush now make a deliberate
-     * zero-length call specifically so that case gets the same one chance
-     * every other unit gets. A failed unit that never writes anything never
-     * reaches this at all -- SCPI_ErrorEmit() (error.c) discards the flag
-     * first. */
-    scpi_bool_t delimiterFlushed = FALSE;
-    if (context->pending_delimiter) {
-        context->pending_delimiter = FALSE;
-        delimiterFlushed = TRUE;
-        if (cap != NULL && cap->len < CAPTURE_SIZE) {
-            cap->data[cap->len++] = ';';
-        }
-    }
-    if (cap != NULL && len > 0) {
-        size_t n = len;
-        if (cap->len + n > CAPTURE_SIZE) {
-            n = CAPTURE_SIZE - cap->len;
-        }
-        memcpy(cap->data + cap->len, data, n);
-        cap->len += n;
-    }
-    /* The REAL SCPI_TrackLineOpen() (see the include at the top), against
-     * the SAME data/len this call received plus whether this call flushed a
-     * bare ';' -- exactly the arguments SCPI_USB_Write/SCPI_TCP_Write pass. */
-    SCPI_TrackLineOpen(context, data, len, delimiterFlushed);
-    return len;
+    return SCPI_TransportWrite(context, CaptureWrite, FakeGate, data, len);
 }
 
 /* Mirrors SCPI_USB_Error/SCPI_TCP_Error's echoed path: the REAL
@@ -193,10 +224,23 @@ static int TestError(scpi_t * context, int_fast16_t err) {
         if (err_str == NULL) {
             err_str = "Unknown";
         }
+        const char * lead = SCPI_ErrorLineLead(context);
+        bool counted = false;
+        /* #1403: the mid-stream branch, as SCPI_USB_Error/SCPI_TCP_Error:
+         * no error line, the lead alone as framing (Makefile-pinned). */
+        if (!FakeGate(&counted)) {
+            if (lead[0] != '\0') {
+                (void) SCPI_WriteFraming(context, lead, strlen(lead));
+            }
+            return 0;
+        }
         int n = snprintf(ip, sizeof(ip), "%s**ERROR: %d, \"%s\"\r\n",
-                         SCPI_ErrorLineLead(context), (int32_t) err, err_str);
+                         lead, (int32_t) err, err_str);
         if (n > 0) {
             context->interface->write(context, ip, (size_t) n);
+        }
+        if (counted) {
+            Streaming_ExitGatedCommand();
         }
     }
     return 0;
@@ -369,6 +413,8 @@ static scpi_result_t TestBypassQuery(scpi_t * context) {
         cap->len += n;
     }
     context->line_open = TRUE;
+    context->unit_output = TRUE;    /* #1403, as SCPIStorageSD.c */
+    context->msg_payload = TRUE;
     return SCPI_RES_OK;
 }
 
@@ -493,6 +539,8 @@ static void InitTestContext(scpi_t * context, char * inputBuffer, size_t inputBu
     static scpi_error_t ctxVar##_errorQueue[17]; \
     scpi_t ctxVar; \
     memset(&gCapture, 0, sizeof(gCapture)); \
+    gStreamOnMe = false; gGateOutstanding = 0; \
+    gStallFrom = SIZE_MAX; gStallBudget = 0; \
     InitTestContext(&ctxVar, ctxVar##_inputBuffer, sizeof(ctxVar##_inputBuffer), \
                      ctxVar##_errorQueue, 17)
 
@@ -1081,6 +1129,119 @@ TEST(empty_line_rule_is_per_unit_not_per_session) {
     ASSERT_CAPTURE_EQ("\r\n**ERROR: -113, \"Undefined header\"\r\n");
 }
 
+/* ---- #1403: framing while a stream runs on this transport -------------- */
+
+#define PARAM_NOT_ALLOWED_LINE "**ERROR: -108, \"Parameter not allowed\"\r\n"
+#define UNDEFINED_LINE "**ERROR: -113, \"Undefined header\"\r\n"
+
+TEST(midstream_empty_query_adds_nothing_to_the_stream) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    /* Producer 1: the empty reply's terminator was the stray "\r\n" a frame
+     * reader took for a length. */
+    FeedLine(&ctx, "TEST:EMPTY?");
+    ASSERT_CAPTURE_EQ("");
+}
+
+TEST(midstream_no_write_query_adds_nothing_to_the_stream) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:NOWRITE?");
+    ASSERT_CAPTURE_EQ("");
+}
+
+TEST(midstream_empty_query_then_undefined_header_adds_nothing) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    /* Producer 2 (#1115 F1): the unechoed error's lead, written alone. The
+     * error is still queued. */
+    FeedLine(&ctx, "TEST:EMPTY?;:NOSUCH:HEADER?");
+    ASSERT_CAPTURE_EQ("");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+}
+
+TEST(midstream_payload_reply_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+}
+
+TEST(midstream_payload_then_error_keeps_the_lead_that_closes_it) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "*OK?;:NOSUCH:HEADER?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+}
+
+TEST(midstream_empty_then_payload_matches_idle) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:EMPTY?;*OK?");
+    ASSERT_CAPTURE_EQ(";OK\r\n");
+    memset(&gCapture, 0, sizeof(gCapture));
+    gStreamOnMe = false;
+    FeedLine(&ctx, "TEST:EMPTY?;*OK?");
+    ASSERT_CAPTURE_EQ(";OK\r\n");
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+TEST(idle_empty_query_keeps_its_empty_line_and_releases_the_gate) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:EMPTY?");
+    ASSERT_CAPTURE_EQ("\r\n");
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+/* ---- #1403 B1: a stray parameter on a query that wrote nothing --------- */
+
+TEST(stray_parameter_on_empty_query_answers_only_the_error) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:EMPTY? 123");
+    ASSERT_CAPTURE_EQ(PARAM_NOT_ALLOWED_LINE);
+}
+
+TEST(stray_parameter_on_no_write_query_answers_only_the_error) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:NOWRITE? 123");
+    ASSERT_CAPTURE_EQ(PARAM_NOT_ALLOWED_LINE);
+}
+
+TEST(stray_parameter_after_payload_keeps_the_payload_and_its_lead) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "*OK? 123");
+    ASSERT_CAPTURE_EQ("OK\r\n" PARAM_NOT_ALLOWED_LINE);
+}
+
+TEST(stray_parameter_on_bypass_listing_keeps_the_listing_and_its_lead) {
+    NEW_TEST_CONTEXT(ctx);
+    /* The listing reached the wire past the funnel; it must not be
+     * withdrawn, or the error would be glued onto it. */
+    FeedLine(&ctx, "TEST:BYPASS? 123");
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n" PARAM_NOT_ALLOWED_LINE);
+}
+
+TEST(stray_parameter_on_empty_query_after_a_success_keeps_its_flushed_separator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* Disclosed: the empty unit's ';' is already on the wire when the
+     * refusal comes, so it stays, closed by the lead. */
+    FeedLine(&ctx, "*OK?;TEST:EMPTY? 123");
+    ASSERT_CAPTURE_EQ("OK;\r\n" PARAM_NOT_ALLOWED_LINE);
+}
+
+/* ---- #1403 T4: the line is tracked from the bytes WRITTEN -------------- */
+
+TEST(short_write_tracks_the_bytes_written_not_requested) {
+    NEW_TEST_CONTEXT(ctx);
+    /* "LINE\r\n" stalls after "LINE\r": the wire ends unterminated, so the
+     * error needs its lead. Decided from the requested bytes it read as
+     * closed and the error was glued on. */
+    gStallFrom = 5;
+    gStallBudget = SCPI_WRITE_MAX_RETRIES;
+    FeedLine(&ctx, "TEST:SELFTERM?;:NOSUCH:HEADER?");
+    ASSERT_CAPTURE_EQ("LINE\r\r\n" UNDEFINED_LINE);
+}
+
 int main(void) {
     RUN(query_fails_after_success_terminates_cleanly);
     RUN(command_fails_after_success_gets_a_separator);
@@ -1118,5 +1279,18 @@ int main(void) {
     RUN(failing_query_alone_still_gets_no_leading_line);
     RUN(self_terminated_query_then_error_gets_no_blank_line);
     RUN(empty_line_rule_is_per_unit_not_per_session);
+    RUN(midstream_empty_query_adds_nothing_to_the_stream);
+    RUN(midstream_no_write_query_adds_nothing_to_the_stream);
+    RUN(midstream_empty_query_then_undefined_header_adds_nothing);
+    RUN(midstream_payload_reply_is_unchanged);
+    RUN(midstream_payload_then_error_keeps_the_lead_that_closes_it);
+    RUN(midstream_empty_then_payload_matches_idle);
+    RUN(idle_empty_query_keeps_its_empty_line_and_releases_the_gate);
+    RUN(stray_parameter_on_empty_query_answers_only_the_error);
+    RUN(stray_parameter_on_no_write_query_answers_only_the_error);
+    RUN(stray_parameter_after_payload_keeps_the_payload_and_its_lead);
+    RUN(stray_parameter_on_bypass_listing_keeps_the_listing_and_its_lead);
+    RUN(stray_parameter_on_empty_query_after_a_success_keeps_its_flushed_separator);
+    RUN(short_write_tracks_the_bytes_written_not_requested);
     return test_summary();
 }

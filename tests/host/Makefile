@@ -5738,17 +5738,18 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	   || { echo "ERROR: SCPI_USB_Write() was not found in $(USBCDC_SRC), or no longer"; \
 	        echo "       opens at column 0."; \
 	        exit 1; }; \
-	 printf '%s\n' "$$usbbody" | grep -qF 'SCPI_FlushPendingDelimiter' \
-	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer calls"; \
-	        echo "       SCPI_FlushPendingDelimiter() outside a comment -- #1003/#1010's"; \
-	        echo "       fix would no longer apply to the USB transport, and"; \
-	        echo "       test_1003_1010_compound_error_line.c's mock would be testing a"; \
-	        echo "       mechanism production has stopped wiring up."; \
+	 printf '%s\n' "$$usbbody" | grep -qE 'SCPI_TransportWrite *\(' \
+	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer writes through"; \
+	        echo "       SCPI_TransportWrite() outside a comment -- the separator flush,"; \
+	        echo "       the line tracking (#1003/#1010) and the mid-stream framing rule"; \
+	        echo "       (#1403) would no longer apply to the USB transport, and"; \
+	        echo "       test_1003_1010_compound_error_line.c would be testing a funnel"; \
+	        echo "       production has stopped using."; \
 	        exit 1; }; \
-	 printf '%s\n' "$$usbbody" | grep -qF 'SCPI_TrackLineOpen' \
-	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer calls"; \
-	        echo "       SCPI_TrackLineOpen() outside a comment -- #1003/#1010's round-1 fix"; \
-	        echo "       would no longer apply to the USB transport."; \
+	 printf '%s\n' "$$usbbody" | grep -qF 'Streaming_BeginUsbErrorEcho' \
+	   || { echo "ERROR: SCPI_USB_Write() in $(USBCDC_SRC) no longer passes Streaming_BeginUsbErrorEcho"; \
+	        echo "       as its framing gate (#1403) -- framing would be decided by the"; \
+	        echo "       wrong transport's stream state."; \
 	        exit 1; }
 	@tcpbody=`sed -n '/^static size_t SCPI_TCP_Write(/,/^}/p' $(WIFI_TCP_SRC) \
 	           | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
@@ -5756,18 +5757,33 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	   || { echo "ERROR: SCPI_TCP_Write() was not found in $(WIFI_TCP_SRC), or no longer"; \
 	        echo "       opens at column 0."; \
 	        exit 1; }; \
-	 printf '%s\n' "$$tcpbody" | grep -qF 'SCPI_FlushPendingDelimiter' \
-	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer calls"; \
-	        echo "       SCPI_FlushPendingDelimiter() outside a comment -- #1003/#1010's"; \
-	        echo "       fix would no longer apply to the TCP transport, and"; \
-	        echo "       test_1003_1010_compound_error_line.c's mock would be testing a"; \
-	        echo "       mechanism production has stopped wiring up."; \
+	 printf '%s\n' "$$tcpbody" | grep -qE 'SCPI_TransportWrite *\(' \
+	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer writes through"; \
+	        echo "       SCPI_TransportWrite() outside a comment -- the separator flush,"; \
+	        echo "       the line tracking (#1003/#1010) and the mid-stream framing rule"; \
+	        echo "       (#1403) would no longer apply to the TCP transport, and"; \
+	        echo "       test_1003_1010_compound_error_line.c would be testing a funnel"; \
+	        echo "       production has stopped using."; \
 	        exit 1; }; \
-	 printf '%s\n' "$$tcpbody" | grep -qF 'SCPI_TrackLineOpen' \
-	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer calls"; \
-	        echo "       SCPI_TrackLineOpen() outside a comment -- #1003/#1010's round-1 fix"; \
-	        echo "       would no longer apply to the TCP transport."; \
+	 printf '%s\n' "$$tcpbody" | grep -qF 'Streaming_BeginWifiErrorEcho' \
+	   || { echo "ERROR: SCPI_TCP_Write() in $(WIFI_TCP_SRC) no longer passes Streaming_BeginWifiErrorEcho"; \
+	        echo "       as its framing gate (#1403) -- framing would be decided by the"; \
+	        echo "       wrong transport's stream state."; \
 	        exit 1; }
+	@twbody=`sed -n '/^size_t SCPI_TransportWrite(/,/^}/p' $(SCPI_INTERFACE_C) \
+	         | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$twbody" \
+	   || { echo "ERROR: SCPI_TransportWrite() was not found in $(SCPI_INTERFACE_C), or"; \
+	        echo "       no longer opens at column 0 -- the guard below can see nothing."; \
+	        exit 1; }; \
+	 for call in 'SCPI_FlushPendingDelimiter *\(' 'SCPI_TrackLineOpen *\( *context, *data, *written'; do \
+	   printf '%s\n' "$$twbody" | grep -qE "$$call" \
+	     || { echo "ERROR: SCPI_TransportWrite() in $(SCPI_INTERFACE_C) no longer matches"; \
+	          echo "       /$$call/ outside a comment -- the funnel stopped flushing the"; \
+	          echo "       separator, or tracks the line from the requested length rather"; \
+	          echo "       than the written one (#1403 T4)."; \
+	          exit 1; }; \
+	 done
 	@# #1115 round 9: compile the REAL SCPI_TrackLineOpen(), not a mirror of it.
 	@# Extracted between its column-0 signature and closing brace (the guard
 	@# above already proved both exist), CRs stripped (SCPIInterface.c is
@@ -5790,9 +5806,16 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	          echo "       outside a comment -- an error after an earlier unit's open"; \
 	          echo "       value would be glued onto it on that transport (#1003)."; \
 	          exit 1; }; \
+	   printf '%s\n' "$$body" | grep -qE 'SCPI_WriteFraming *\( *context, *lead' \
+	     || { echo "ERROR: $$fn() in $$src no longer writes an unechoed error's lead"; \
+	          echo "       through SCPI_WriteFraming() -- mid-stream, a lead with no payload"; \
+	          echo "       to close would land in the binary stream (#1403)."; \
+	          exit 1; }; \
 	 done
 	@: > gen_1003_track_line_open.h.tmp; \
-	 for fn in 'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead'; do \
+	 for fn in 'size_t SCPI_WriteWithRetry' 'size_t SCPI_FlushPendingDelimiter' \
+	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
+	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming'; do \
 	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
 	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
 	   last=`tail -n 1 gen_1003_one.tmp`; \
@@ -5803,7 +5826,9 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	   cat gen_1003_one.tmp >> gen_1003_track_line_open.h.tmp; \
 	 done; \
 	 mv gen_1003_track_line_open.h.tmp gen_1003_track_line_open.h
-	$(CC) $(CFLAGS) -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
+	@# #1403: -Wno-unused-parameter for the extracted SCPI_FlushPendingDelimiter(),
+	@# whose nextWriteLen is unused in production too (kept for its callers).
+	$(CC) $(CFLAGS) -Wno-unused-parameter -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
 	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \
 	    $(SCPI_DISPATCH_STUB) -lm
 

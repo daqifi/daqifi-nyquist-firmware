@@ -468,6 +468,17 @@ extern "C" {
          * response line is still open) from one that wrote and closed its
          * own line (line_open FALSE either way). */
         scpi_bool_t unit_output;
+        /* #1403: TRUE only while a write carries FRAMING rather than reply
+         * payload: libscpi's end-of-message terminator (writeNewLine(),
+         * parser.c) and an error's lead written alone (SCPI_WriteFraming(),
+         * SCPIInterface.c). Read by SCPI_TransportWrite(). */
+        scpi_bool_t framing_write;
+        /* #1403: TRUE once the CURRENT message has put reply payload on the
+         * wire, i.e. any write that is not framing (SCPI_TransportWrite()).
+         * Reset by SCPI_Parse() (parser.c) at each message's start and end.
+         * While a stream runs on the transport, a message with no payload
+         * writes no framing either, so it adds nothing to the stream. */
+        scpi_bool_t msg_payload;
         scpi_fifo_t error_queue;
 #if USE_DEVICE_DEPENDENT_ERROR_INFORMATION && !USE_MEMORY_ALLOCATION_FREE
         scpi_error_info_heap_t error_info_heap;

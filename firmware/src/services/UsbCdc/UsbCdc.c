@@ -1362,17 +1362,13 @@ static size_t SCPI_USB_Write(scpi_t * context, const char* data, size_t len) {
      * function entirely (sd_card_manager_DataReadyCB(), app_freertos.c,
      * writes straight into UsbCdc_WriteToBuffer()); SCPI_StorageSDListDir()
      * (SCPIStorageSD.c) calls SCPI_FlushPendingDelimiter() itself instead. */
-    size_t delimiterWritten = SCPI_FlushPendingDelimiter(context, UsbCdc_ScpiWrite, len);
-    size_t written = SCPI_WriteWithRetry(UsbCdc_ScpiWrite, data, len);
-    /* #1003/#1010 round 1: record whether the wire now ends in a line
-     * terminator, for SCPI_ErrorEmit() (error.c) to read before deciding
-     * whether an error needs its own closing line first. #1115 round 3:
-     * also tell it whether the flush above actually wrote a ';' this call,
-     * so a flush-only zero-length write (delimiterWritten > 0, len == 0)
-     * is correctly tracked as leaving the line open instead of being read
-     * as a total no-op. */
-    SCPI_TrackLineOpen(context, data, len, delimiterWritten > 0);
-    return written;
+    /* #1003/#1010 round 1, #1115 round 3: SCPI_TransportWrite() then
+     * records whether the wire now ends in a line terminator, for the error
+     * callback below. #1403: it also drops framing (terminator, lead, a bare
+     * ';') while the USB stream runs and the message has no payload, so an
+     * empty reply adds nothing to the stream. */
+    return SCPI_TransportWrite(context, UsbCdc_ScpiWrite,
+                               Streaming_BeginUsbErrorEcho, data, len);
 }
 
 /**
@@ -1420,8 +1416,10 @@ static int SCPI_USB_Error(scpi_t * context, int_fast16_t err) {
         const char *lead = SCPI_ErrorLineLead(context);
         bool counted = false;
         if (!Streaming_BeginUsbErrorEcho(&counted)) {
+            /* #1403: framing -- closes an open payload line, and is dropped
+             * when the message has no payload (SCPI_TransportWrite()). */
             if (lead[0] != '\0') {
-                (void) context->interface->write(context, lead, strlen(lead));
+                (void) SCPI_WriteFraming(context, lead, strlen(lead));
             }
             LOG_E_SESSION(LOG_SESSION_INBAND_ERROR_QUIET,
                           "SCPI Error %d: %.48s (not echoed: USB carries the stream)",
