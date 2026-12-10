@@ -35,24 +35,25 @@ SIGS = ("void wifi_tcp_server_PublishAccepted(",
         "bool wifi_tcp_server_AdmitAccepted(")
 SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
 
-ADOPT = ("        gpServerData->client.clientSocket = -1;\n"
+DECIDE = "    adopt = (held >= 0 && held == sock);\n"
+SECTION = ("    if (adopt) {\n"
+           "        gpServerData->client.clientSocket = -1;\n"
+           "    }\n"
+           "    taskEXIT_CRITICAL();\n")
+RESET = ("              (int) sock);\n"
          "        wifi_tcp_server_CloseClientSocket();\n")
 MUTANTS = (
     ("same_number_refused_as_before",
-     "    if (held >= 0 && held == sock) {",
-     "    if (0) {",
+     DECIDE, "    adopt = 0;\n",
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
     ("adopt_shuts_down_the_reused_number",
-     ADOPT,
-     "        wifi_tcp_server_CloseClientSocket();\n",
+     SECTION, "    taskEXIT_CRITICAL();\n",
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
     ("adopt_keeps_the_old_buffers",
-     ADOPT,
-     "        gpServerData->client.clientSocket = -1;\n",
+     RESET, "              (int) sock);\n",
      "a_same_number_accept_resets_the_old_clients_buffers"),
     ("adopt_counted_as_a_refusal",
-     ADOPT,
-     ADOPT + "        gpServerData->acceptRefused++;\n",
+     RESET, RESET + "        gpServerData->acceptRefused++;\n",
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
     ("adopt_skips_the_publish",
      "    wifi_tcp_server_PublishAccepted(sock);\n    return true;",
@@ -71,13 +72,26 @@ MUTANTS = (
      "        return true;",
      "a_different_number_accept_is_refused_as_before"),
     ("different_number_adopted_too",
-     "    if (held >= 0 && held == sock) {",
-     "    if (held >= 0) {",
+     DECIDE, "    adopt = (held >= 0);\n",
      "a_different_number_accept_is_refused_as_before"),
     ("empty_slot_refused",
      "    } else if (held >= 0) {",
      "    } else if (1) {",
      "an_accept_into_an_empty_slot_is_published"),
+    # #1428 r2 audit: the read, the decision and the clear are one critical
+    # section, so the idle watchdog cannot close the reused number between
+    # them and leave the adoption to republish it.
+    ("no_critical_section",
+     "    taskENTER_CRITICAL();\n    held =",
+     "    held =",
+     "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
+    ("clear_outside_the_section",
+     SECTION,
+     "    taskEXIT_CRITICAL();\n"
+     "    if (adopt) {\n"
+     "        gpServerData->client.clientSocket = -1;\n"
+     "    }\n",
+     "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
 )
 
 # The accept handler must route every accept through AdmitAccepted and keep no
@@ -127,7 +141,38 @@ def check_manager():
     return problems
 
 
+ADMIT_SIG = "bool wifi_tcp_server_AdmitAccepted("
+
+
+def instrument(body):
+    """Insert `PREEMPT();` after every statement of AdmitAccepted that follows
+    its FIRST read of the slot (`client.clientSocket`): the points where the
+    higher-priority WifiTask -- and so the idle watchdog -- can run (#1428 r2
+    audit). The scaffold's PREEMPT does nothing inside a critical section.
+    Points BEFORE that read are the pre-existing twin (a watchdog before the
+    accept is handled), pinned by its own case, not by this one."""
+    i = body.find(ADMIT_SIG)
+    if i < 0:
+        raise Refused("AdmitAccepted not found for instrumentation")
+    head, fn = body[:i], body[i:]
+    out, seen_read, points = [], False, 0
+    for line in fn.split("\n"):
+        out.append(line)
+        if not seen_read:
+            seen_read = "client.clientSocket" in line
+            if not seen_read:
+                continue
+        t = line.rstrip()
+        if t.endswith(";") or (t.endswith("{") and not t.startswith(ADMIT_SIG)):
+            out.append("PREEMPT();")
+            points += 1
+    if points < 3:
+        raise Refused("instrumentation placed only %d preemption point(s)" % points)
+    return head + "\n".join(out)
+
+
 def render(body):
+    body = instrument(body)
     text = read(SCAFFOLD)
     ph = "/*@@FUNCS@@*/"
     if text.count(ph) != 1:

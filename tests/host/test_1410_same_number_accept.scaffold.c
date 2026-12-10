@@ -82,6 +82,27 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock);
 void wifi_tcp_server_CloseClientSocket(void);
 bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
 
+/* ---- #1428 r2 audit: preemption by WifiTask's idle watchdog ------------
+ * The checker inserts PREEMPT() after each statement of AdmitAccepted that
+ * follows its first read of the slot. WifiTask (pri 2) preempts the WINC
+ * task (pri 1) except inside a critical section, so PREEMPT does nothing at
+ * depth > 0. When armed at point N, it runs the watchdog's close there. */
+static int gCritDepth, gPreemptN, gPreemptAt;
+__attribute__((unused)) static void taskENTER_CRITICAL(void) { gCritDepth++; }
+__attribute__((unused)) static void taskEXIT_CRITICAL(void) { gCritDepth--; }
+#define STALE_TICK 7u   /* the old client's expired activity stamp */
+/* wifi_manager_ServiceConsoleIdleTimeout, reduced to its decision: a held
+ * client whose stamp is still the expired one is closed. */
+static void watchdog(void) {
+    if (gpServerData->client.clientSocket >= 0 &&
+        gpServerData->client.lastActivityTick == STALE_TICK) {
+        wifi_tcp_server_CloseClientSocket();
+    }
+}
+static void PREEMPT(void) {
+    if (gCritDepth == 0 && ++gPreemptN == gPreemptAt) watchdog();
+}
+
 /*@@FUNCS@@*/
 
 /* ---- cases ------------------------------------------------------------- */
@@ -98,6 +119,7 @@ static void hold(SOCKET s, uint32_t gen) {
     gShutdownRc = SOCK_ERR_NO_ERROR;
     gMutexFree = 1;
     gCirbufResets = 0;
+    gCritDepth = gPreemptN = gPreemptAt = 0;
 }
 
 TEST(a_same_number_accept_adopts_the_new_connection_without_shutdown) {
@@ -156,12 +178,46 @@ TEST(an_accept_into_an_empty_slot_is_published) {
     ASSERT_EQ(gServer.acceptRefused, 0u);
 }
 
+/* #1428 r2 audit: the old client is expired; the WINC accepts the new one
+ * under its number; the watchdog runs at EVERY preemption point after the
+ * slot is read. It must never leave the shut-down number published -- the
+ * slot then refuses everyone until the next watchdog period. */
+TEST(a_watchdog_close_after_the_read_never_leaves_a_dead_number_published) {
+    int reached = 0;
+    for (int at = 1; at <= 64; at++) {
+        hold(1, 5);
+        gServer.client.lastActivityTick = STALE_TICK;
+        gPreemptAt = at;
+        (void) wifi_tcp_server_AdmitAccepted(1);
+        ASSERT_EQ(gCritDepth, 0);
+        if (gPreemptN < at) break;          /* fewer points in this call */
+        reached++;
+        ASSERT_FALSE(gServer.client.clientSocket == 1 && gShutdowns > 0 &&
+                     gShutdownSock == 1);
+    }
+    ASSERT_TRUE(reached >= 3);
+}
+
+/* The twin this does NOT close, pinned so it cannot be claimed fixed by
+ * accident: the watchdog runs BEFORE the accept is handled, closes the reused
+ * number, and the empty-slot path publishes it -- exactly as on main. */
+TEST(pre_existing_twin_a_watchdog_before_the_accept_still_publishes_it) {
+    hold(1, 5);
+    gServer.client.lastActivityTick = STALE_TICK;
+    watchdog();
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
 int main(void) {
     RUN(a_same_number_accept_adopts_the_new_connection_without_shutdown);
     RUN(a_same_number_accept_resets_the_old_clients_buffers);
     RUN(a_same_number_accept_under_a_busy_write_mutex_defers_the_reset);
     RUN(a_different_number_accept_is_refused_as_before);
     RUN(a_refusal_whose_shutdown_fails_still_refuses);
+    RUN(a_watchdog_close_after_the_read_never_leaves_a_dead_number_published);
+    RUN(pre_existing_twin_a_watchdog_before_the_accept_still_publishes_it);
     RUN(an_accept_into_an_empty_slot_is_published);
     return TEST_SUMMARY();
 }

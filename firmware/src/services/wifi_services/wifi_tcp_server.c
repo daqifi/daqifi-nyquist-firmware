@@ -279,15 +279,34 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock) {
 }
 
 bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
-    SOCKET held = gpServerData->client.clientSocket;
-    if (held >= 0 && held == sock) {
+    // #1428 r2 audit: read the held number, decide, and release an adopted
+    // slot in ONE critical section. This runs on the WINC task (pri 1); the
+    // idle watchdog's CloseClientSocket runs on WifiTask (pri 2), which
+    // preempts it. Between a plain read and the clear, the watchdog could
+    // shutdown(<number>) -- now the NEW connection's -- and the adoption
+    // below would then republish that dead number with a fresh activity
+    // stamp, holding the slot until the next watchdog period. With the slot
+    // cleared atomically, a watchdog that runs afterwards sees no client.
+    // A watchdog that runs BEFORE this accept is handled still closes the
+    // reused number, and the empty-slot path publishes it -- as on main; that
+    // twin is recorded beside the #1429 residual in docs/BUILD_AND_TOOLCHAIN.md.
+    // Task context only, nothing blocking inside: taskENTER_CRITICAL.
+    SOCKET held;
+    bool adopt;
+    taskENTER_CRITICAL();
+    held = gpServerData->client.clientSocket;
+    adopt = (held >= 0 && held == sock);
+    if (adopt) {
+        gpServerData->client.clientSocket = -1;
+    }
+    taskEXIT_CRITICAL();
+    if (adopt) {
         // #1410: the WINC reused the number we hold, so that connection is
-        // gone at the chip. Clear the slot FIRST so CloseClientSocket resets
-        // the buffers without calling shutdown() on the number the new
+        // gone at the chip. The slot is already clear, so CloseClientSocket
+        // resets the buffers without calling shutdown() on the number the new
         // connection now owns.
         LOG_I("TCP: accept reused held sock=%d: old client gone, adopting (#1410)",
               (int) sock);
-        gpServerData->client.clientSocket = -1;
         wifi_tcp_server_CloseClientSocket();
     } else if (held >= 0) {
         // One client per port: refuse the just-accepted socket, NOT the
