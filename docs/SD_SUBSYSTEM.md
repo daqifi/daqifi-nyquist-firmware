@@ -324,6 +324,15 @@ absent.
   channels (on the wire on NQ3, at 8-15) that `analog_in_data` never
   carries. Before #1377 the header had no field 22, so a log could not say
   which channels its values were
+- A **protobuf** header's `digital_port_logged` (field 77, `optional bool`)
+  says whether the session logs the digital port, i.e. whether its messages
+  carry `digital_data` (#1377). Frozen at stream start with the analog mask
+  above (`Streaming_BuildChannelMapping`), and encoded when false too, so
+  ABSENT means firmware older than #1377, not "no DIO". A reader cannot infer
+  it from the data: a session with DIO on carries one DIO sample per batch, on
+  the first analog message only. A `SYST:STR:BENCH 2` (PIPELINE) session
+  takes no DIO samples at all, so its header says false even with DIO
+  enabled (`Streaming_SessionLogsDio`)
 
 **Safety Features:**
 - Default: 3.9GB limit (100MB below FAT32 maximum)

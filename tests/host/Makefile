@@ -8727,6 +8727,80 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
+# #1377 (DIO half): the SD header's digital_port_logged (tag 77). The REAL
+# NanopbSdSession typedef (NanoPB_Encoder.h) and the REAL
+# encode_digital_port_logged() (NanoPB_Encoder.c) are spliced verbatim and
+# linked against the REAL nanopb and the REAL generated DaqifiOutMessage.pb.c,
+# so the test reads actual wire bytes: tag 77 present with 1/0, and absent when
+# there is no session. DIO1377_MUT_BIN is the same test built against a splice
+# whose value is forced to `true`; check-1377-dio-mutant requires it to FAIL,
+# so the "false is encoded as false" cases are shown to bite on every run.
+# Where the value comes from (the frozen mapping, not the live config) and that
+# the header's field list carries tag 77 are in streaming.c, which is not
+# host-compilable: check_1377_dio_wiring.py pins them on comment-stripped
+# source, with its own mutants (check-1377-dio-wiring).
+DIO1377_BIN := run_1377_dio_tests
+DIO1377_MUT_BIN := run_1377_dio_mutant
+DIO1377_SESSION := gen_1377_session.h
+DIO1377_FUNC := gen_1377_dio.h
+DIO1377_ENC := ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c
+DIO1377_ENC_H := ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.h
+DIO1377_DEPS := test_1377_sd_header_digital_port.c test_framework.h $(DIO1377_ENC) \
+                $(DIO1377_ENC_H) $(PBMASK62_PB) \
+                ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
+                $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+                $(PBMASK62_NANOPB)/pb_common.c $(RECIPES)
+DIO1377_CC = $(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB \
+             -I$(PBMASK62_NANOPB) $(INCLUDES) -o $@ test_1377_sd_header_digital_port.c \
+             $(PBMASK62_PB) $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+             $(PBMASK62_NANOPB)/pb_common.c
+
+# One recipe writes BOTH headers, so they are a GROUPED target (`&:`, GNU
+# make >= 4.3): an ordinary two-target rule runs its recipe once per target,
+# and under -j the two runs rewrite each other's files mid-validation (audit
+# r1).
+$(DIO1377_SESSION) $(DIO1377_FUNC) &: $(DIO1377_ENC) $(DIO1377_ENC_H) $(RECIPES)
+	@tr -d '\r' < $(DIO1377_ENC_H) | awk '/^typedef struct \{/{buf=""; on=1} \
+	   on{buf=buf $$0 "\n"} /^\} NanopbSdSession;/{printf "%s", buf; on=0}' > $(DIO1377_SESSION)
+	@tr -d '\r' < $(DIO1377_ENC) | sed -n '/^static void encode_digital_port_logged(/,/^}/p' > $(DIO1377_FUNC)
+	@t=`grep -c 'NanopbSdSession;' $(DIO1377_SESSION)`; f=`wc -l < $(DIO1377_FUNC) | tr -d ' '`; \
+	 v=`grep -c 'pSession->digitalPortLogged' $(DIO1377_FUNC)`; lf=`tail -1 $(DIO1377_FUNC) | tr -d '[:space:]'`; \
+	 if [ "$$t" != 1 ] || [ "$$f" -lt 5 ] || [ "$$f" -gt 30 ] || [ "$$v" != 1 ] || [ "$$lf" != "}" ]; then \
+	   echo "ERROR: #1377 -- could not splice the SD-session encoder: typedef $$t, helper $$f line(s)"; \
+	   echo "       ending in '$$lf', value reads $$v (want 1, 5..30, '}', 1)."; \
+	   rm -f $(DIO1377_SESSION) $(DIO1377_FUNC); exit 1; \
+	 fi
+
+$(DIO1377_BIN): $(DIO1377_DEPS) $(DIO1377_SESSION) $(DIO1377_FUNC)
+	$(DIO1377_CC)
+
+# The mutant: the same sources with the spliced value forced to `true`.
+$(DIO1377_MUT_BIN): $(DIO1377_DEPS) $(DIO1377_SESSION) $(DIO1377_FUNC)
+	@# The test .c is COPIED into mut1377/: a quoted #include searches the
+	@# including file's own directory first, so compiling the original would
+	@# pick up the unmutated splice beside it whatever -I says.
+	@mkdir -p mut1377
+	@cp $(DIO1377_SESSION) test_1377_sd_header_digital_port.c mut1377/
+	@sed 's/pSession->digitalPortLogged/true/' $(DIO1377_FUNC) > mut1377/$(DIO1377_FUNC)
+	@! cmp -s $(DIO1377_FUNC) mut1377/$(DIO1377_FUNC) \
+	   || { echo "ERROR: #1377 -- the always-true mutant changed nothing"; exit 1; }
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB \
+	  -I$(PBMASK62_NANOPB) $(INCLUDES) -o $@ mut1377/test_1377_sd_header_digital_port.c \
+	  $(PBMASK62_PB) $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+	  $(PBMASK62_NANOPB)/pb_common.c
+
+.PHONY: check-1377-dio-mutant
+check-1377-dio-mutant: $(DIO1377_MUT_BIN)
+	@if ./$(DIO1377_MUT_BIN) >/dev/null; then \
+	   echo "ERROR: #1377 -- the always-true mutant PASSED test_1377_sd_header_digital_port.c"; exit 1; \
+	 else echo "#1377 always-true mutant: killed"; fi
+
+.PHONY: check-1377-dio-wiring
+check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
+	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
+	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
+	@python3 check_1377_dio_wiring.py
+
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
@@ -8735,7 +8809,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
-     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible
+     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
+     $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
 	./$(WIFI881_BIN)
@@ -8756,6 +8831,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(SEQ908_BIN)
 	./$(CMDHIST_BIN)
 	./$(PBMASK62_BIN)
+	./$(DIO1377_BIN)
 	./$(APSTA1060_BIN)
 	./$(EVTFLAG1182_BIN)
 	./$(BUTTONLATCH_BIN)
@@ -9413,6 +9489,7 @@ clean:
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
+	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
 	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ)
