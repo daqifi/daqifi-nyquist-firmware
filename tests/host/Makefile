@@ -1139,6 +1139,7 @@ WIFI_TCP_1388_H := ../../firmware/src/services/wifi_services/wifi_tcp_server.h
 WINC_SOCKET_H := ../../firmware/src/config/default/driver/winc/include/drv/socket/socket.h
 SENDPATH1388_FUNCS := ResetInflightRing DrainPendingBufferReset TcpServerFlush \
   CircularBufferToTcpWrite TxSwap_Stage TxSwap_Install wifi_tcp_server_CloseClientSocket \
+  wifi_tcp_server_ConnIsCurrent WriteBufferChecked \
   wifi_tcp_server_WriteBuffer wifi_tcp_server_TransmitBufferedData \
   wifi_tcp_server_SendCompleted wifi_tcp_server_GetStats \
   wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer
@@ -8610,6 +8611,18 @@ LANCRED1395_HDRS := ../../firmware/src/config/default/driver/winc/include/wdrv_w
 $(LANCRED1395_BIN): check_1395_lan_cred.py test_1395_lan_cred.scaffold.c test_framework.h hash_function.py $(CDEF) $(LANCRED1395_SRC) $(LANCRED1395_HDRS) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES) $(SCPI_DISPATCH_STUB)
 	python3 check_1395_lan_cred.py --out $(LANCRED1395_BIN)
 
+# fw#1073 (PR #1406): the four guards for a TCP client closed while its chunk
+# still runs -- the backlog drop, the issuer-gated writes, the partial-line
+# reset and SCPI_DispatchEnter's refusal -- run as their REAL text against host
+# stand-ins, one close injected at an exact point per case. On the device the
+# refusal masks the others, so this is where each is shown alone. 13 mutants.
+TCPISSUER1073_BIN := run_1073_tcp_issuer_tests
+TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
+                      ../../firmware/src/services/SCPI/SCPIInterface.c \
+                      ../../firmware/src/app_freertos.c
+$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
+	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
+
 # fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport
 # starts it when its command LINE has ended, so the header cannot land inside
 # the line's own output (the r3 audit's prompt-inside-the-block finding). Two
@@ -8873,7 +8886,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring
@@ -8894,6 +8907,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(SDGETPARSE_BIN)
 	./$(MICRORL1265_BIN)
 	./$(LANCRED1395_BIN)
+	./$(TCPISSUER1073_BIN)
 	./$(NVM1153_BIN)
 	./$(NVM1206_BIN)
 	./$(SEQ908_BIN)
@@ -9579,7 +9593,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders

@@ -934,8 +934,9 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      * @brief Take and clear the pending deferred error for `target`, if any.
      *        Called once per command boundary by SCPI_DrainDeferredSdError.
      * @param target      The caller's transport.
-     * @param generation  The caller's CURRENT connection generation
-     *                    (wifi_tcp_server_GetConnGeneration()); 0 for USB.
+     * @param generation  The generation of the connection that issued the
+     *                    caller's command (wifi_tcp_server_GetIssuerGeneration());
+     *                    0 for USB.
      * @return The latched code, or 0 if nothing is pending for `target` or the
      *         pending one belongs to a previous connection — in which case it
      *         is DISCARDED, not held, since it can never match again.

@@ -767,20 +767,13 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                     }
                     break;
                 }
-                // #676 gate: stamp the idle clock BEFORE publishing clientSocket.
-                // The watchdog gates on HasActiveClient (clientSocket>=0); if we
-                // set clientSocket first, it could preempt between the two stores,
-                // see a live socket with the *previous* connection's stale tick
-                // (idle if the device sat client-less > deadline), and close the
-                // brand-new client. Stamping first makes a live socket always
-                // carry a fresh tick.
-                gStateMachineContext.pTcpServerContext->client.lastActivityTick = xTaskGetTickCount();
-                gStateMachineContext.pTcpServerContext->client.clientSocket = pAcceptMessage->sock;
-                // #599: this connection now owns the single TCP slot.  Bump the
-                // generation so any still-in-flight async SD GET/LIST reply that
-                // was bound to the previous connection stops writing to us.
-                // Single-writer (this callback only) -> plain ++ is safe.
-                gStateMachineContext.pTcpServerContext->client.connGeneration++;
+                // #599/#676/#1073: this connection now owns the single TCP
+                // slot.  Stamps the idle clock, bumps the generation, THEN
+                // publishes the socket -- the order is load-bearing (see
+                // wifi_tcp_server_ConnIsCurrent).  Reached only while the slot
+                // is empty: a live client takes the refusal above.  Single
+                // writer of connGeneration (this callback) -> plain ++ is safe.
+                wifi_tcp_server_PublishAccepted(pAcceptMessage->sock);
                 LOG_D("Connection from %s:%d\r\n", inet_ntop(AF_INET, &pAcceptMessage->strAddr.sin_addr.s_addr, s, sizeof (s)), pAcceptMessage->strAddr.sin_port);
                 recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
 
@@ -3926,10 +3919,8 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
         gTcpRxPending = false;
         if (gStateMachineContext.pTcpServerContext != NULL &&
             gStateMachineContext.pTcpServerContext->client.clientSocket >= 0) {
+            // Re-arms recv itself, before executing the chunk (#1073).
             wifi_tcp_server_ProcessReceivedBuff();
-            recv(gStateMachineContext.pTcpServerContext->client.clientSocket,
-                 gStateMachineContext.pTcpServerContext->client.readBuffer,
-                 WIFI_RBUFFER_SIZE, 0);
         }
         ScpiCmdGate_Exit(SCPI_CMD_GATE_TCP);
     }

@@ -40,7 +40,16 @@ GUARD = "if (pThis->line_done != NULL)"
 CLEAR = "    // Start the next line\n    microrl_clear(pThis);\n"
 
 # (name, [(old, new), ...], case that must go red). Each `old` must occur once.
+HIST_CLEAR = "\tpThis->ring_hist.end = 0;\n"
 MUTANTS = (
+    ("clear_history_keeps_the_ring",     # the clear does nothing at all
+     [("\tmemset(pThis->ring_hist.ring_buf, 0, _RING_HISTORY_LEN);\n"
+       "\tpThis->ring_hist.begin = 0;\n" + HIST_CLEAR +
+       "\tpThis->ring_hist.cur = 0;\n", "")],
+     "a_cleared_history_recalls_nothing"),
+    ("clear_history_moves_the_terminal",
+     [(HIST_CLEAR, HIST_CLEAR + "\tpThis->terminalPos = 0;\n")],
+     "clearing_the_history_leaves_the_echo_byte_identical"),
     ("line_done_never_called",
      [(CALL, "(void) 0;")],
      "line_done_runs_after_execute_and_after_the_prompt_usb_console"),
@@ -87,7 +96,11 @@ WIRING = (
      "SCPI_StorageSDGetLineEnd(&gRunTimeUsbSttings.scpiContext);",
      "microrl_set_line_done_callback(\n            &gRunTimeUsbSttings.console,\n            microrl_lineDone);",
      "microrl_t* context"),
-    ("tcp", "wifi_tcp_server_Initialize", "microrl_lineDone",
+    # #1073: the TCP console is (re)initialised by ConsoleInit, which
+    # wifi_tcp_server_Initialize calls (checked in wiring_problems): microrl_init
+    # clears the callbacks, so the reset of a closed client's partial line must
+    # register them again.
+    ("tcp", "ConsoleInit", "microrl_lineDone",
      "SCPI_StorageSDGetLineEnd(&client->scpiContext);",
      "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
      "microrl_t* context"),
@@ -129,6 +142,10 @@ def wiring_problems(texts):
         if init.count(_norm(reg)) != 1:
             problems.append("%s: %s does not register %s exactly once" %
                             (key, init_fn, rel_fn))
+    tcp_init = hf.extract(_norm(texts["tcp"]), "x wifi_tcp_server_Initialize(")
+    if tcp_init is None or tcp_init.count("ConsoleInit();") != 1:
+        problems.append("tcp: wifi_tcp_server_Initialize does not call "
+                        "ConsoleInit() exactly once")
     return problems
 
 
@@ -158,6 +175,10 @@ def check_wiring():
         ("tcp_registration_removed", "tcp",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
          "(void) 0;"),
+        ("tcp_initialize_skips_console_init", "tcp",
+         # anchored on the loop above it: Initialize's call, not the
+         # per-connection reset in ProcessReceivedBuff (#1411)
+         "        }\n        ConsoleInit();\n", "        }\n        (void) 0;\n"),
         ("tcp_registered_twice", "tcp",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);",
          "microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);\n"

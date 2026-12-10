@@ -101,6 +101,10 @@ static bool gArmAccepts;
 static bool gStreamLive;
 static bool gUsbConfigured;   /* UsbCdc_IsConfigured                    */
 static bool gTcpCurrent;      /* wifi_tcp_server_ConnIsCurrent          */
+/* #1073: when >= 0, the generation that owns the TCP slot NOW, and
+ * ConnIsCurrent(g) answers g == gSlotGen instead of gTcpCurrent. The issuer
+ * is always generation 7 (GetIssuerGeneration below). */
+static long gSlotGen;
 static bool gOverTcp;         /* wifi_tcp_server_ContextIsTcp           */
 /* the real header's record; the real file declares it just above the handler */
 static sd_get_pending_t gSdGetPending;
@@ -132,8 +136,10 @@ STUB void sd_card_manager_ReleaseClaim(void) { gReleases++; }
 STUB bool sd_card_manager_IsBusy(void) { return false; }
 STUB bool sd_card_manager_ReadBufferReady(void) { return true; }
 STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return gOverTcp; }
-STUB uint32_t wifi_tcp_server_GetConnGeneration(void) { return 7u; }
-STUB bool wifi_tcp_server_ConnIsCurrent(uint32_t g) { (void)g; return gTcpCurrent; }
+STUB uint32_t wifi_tcp_server_GetIssuerGeneration(void) { return 7u; }
+STUB bool wifi_tcp_server_ConnIsCurrent(uint32_t g) {
+    return gSlotGen >= 0 ? (long) g == gSlotGen : gTcpCurrent;
+}
 STUB bool UsbCdc_IsConfigured(void) { return gUsbConfigured; }
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
@@ -215,6 +221,7 @@ static void reset(void) {
     gStreamLive = false;
     gUsbConfigured = true;
     gTcpCurrent = true;
+    gSlotGen = -1;
     gOverTcp = false;
     memset(&gSdGetPending, 0, sizeof gSdGetPending);
     gTagKind = TAG_ABSENT;
@@ -470,6 +477,24 @@ TEST(a_tcp_connection_that_changed_resolves_the_pending_get_with_an_error) {
     ASSERT_TRUE(gSdGetPending.owner == NULL);
 }
 
+/* #1073: the reply is bound to the connection that ISSUED the GET, even when
+ * another connection already owns the slot as the GET runs. On the device the
+ * dispatch refusal (SCPI_DispatchEnter) stops this state from reaching the
+ * handler, so this case is where the binding is tested on its own. */
+TEST(a_get_from_a_client_that_lost_the_slot_is_never_sent_to_its_successor) {
+    reset();
+    gOverTcp = true;
+    gSlotGen = 8;                                      /* B took the slot from 7 */
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    ASSERT_EQ(gCfg.replyGeneration, 7u);               /* bound to the issuer */
+    line_ends();
+    ASSERT_EQ(gArms, 0);                               /* nothing goes to B */
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_EQ(gReleases, 1);
+    ASSERT_EQ(gErrorPushes, 1);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);
+}
+
 TEST(a_live_tcp_connection_starts_the_pending_get) {
     reset();
     gOverTcp = true;
@@ -563,6 +588,7 @@ int main(void) {
     RUN(a_later_command_that_errors_does_not_stop_the_transfer_starting);
     RUN(usb_no_longer_configured_resolves_the_pending_get_with_an_error);
     RUN(a_tcp_connection_that_changed_resolves_the_pending_get_with_an_error);
+    RUN(a_get_from_a_client_that_lost_the_slot_is_never_sent_to_its_successor);
     RUN(a_live_tcp_connection_starts_the_pending_get);
     RUN(a_stream_started_while_pending_resolves_with_the_221_refusal);
     RUN(the_release_fires_exactly_once);

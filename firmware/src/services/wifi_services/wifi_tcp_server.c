@@ -233,25 +233,76 @@ bool wifi_tcp_server_ContextIsTcp(const scpi_t* context) {
            (context->user_context == (void*)&gpServerData->client);
 }
 
-uint32_t wifi_tcp_server_GetConnGeneration(void) {
-    return (gpServerData != NULL) ? gpServerData->client.connGeneration : 0u;
-}
-
 bool wifi_tcp_server_ConnIsCurrent(uint32_t generation) {
     // #599: the originating connection still owns the single TCP slot only if
     // a client is currently connected (clientSocket >= 0) AND its generation
     // is unchanged.  A disconnect (clientSocket -> -1) or a different client
     // taking the slot (generation bumped in SOCKET_MSG_ACCEPT) both fail this.
-    return (gpServerData != NULL) &&
-           (gpServerData->client.clientSocket >= 0) &&
-           (gpServerData->client.connGeneration == generation);
+    //
+    // #1073: a two-sided publication protocol, and the ORDER is the guarantee.
+    //   writer (wifi_tcp_server_PublishAccepted): generation++, THEN socket.
+    //   reader (here):                            socket,     THEN generation.
+    // Every close stores -1 and the only non-negative store is that publish,
+    // made only while the slot is empty (the accept handler refuses a second
+    // client without touching either field), so between a close and the next
+    // accept the socket reads -1.  A reader that sees a live socket therefore
+    // either reads it before that close -- and then a generation read later
+    // than an accept is already the successor's -- or reads the successor's
+    // socket, published after its generation.  Either way an old generation
+    // never matches on the successor's socket.  Reading the generation first
+    // breaks this: old generation, preempted by close + accept, then the
+    // successor's live socket.  Both fields are volatile so the compiler keeps
+    // both orders, and each is a single aligned load or store, atomic on this
+    // MCU (docs/MCU_REFERENCE.md, "Atomicity & Concurrency Rules"); the
+    // generation's ++ is a read-modify-write, safe only because the accept
+    // handler is its single writer.
+    if (gpServerData == NULL) {
+        return false;
+    }
+    if (gpServerData->client.clientSocket < 0) {
+        return false;
+    }
+    return gpServerData->client.connGeneration == generation;
+}
+
+void wifi_tcp_server_PublishAccepted(SOCKET sock) {
+    // #676: stamp the idle clock BEFORE publishing the socket.  The watchdog
+    // gates on HasActiveClient (clientSocket >= 0); a live socket must always
+    // carry a fresh tick, never the previous connection's stale one.
+    gpServerData->client.lastActivityTick = xTaskGetTickCount();
+    // #599/#1073: the generation BEFORE the socket -- the writer half of the
+    // protocol in wifi_tcp_server_ConnIsCurrent.  Publishing the socket first
+    // left a window in which a writer still holding the previous connection's
+    // generation saw it current on this socket and queued into its ring.
+    gpServerData->client.connGeneration++;
+    gpServerData->client.clientSocket = sock;
+}
+
+// #1073: the connection whose commands are executing (set by
+// ProcessReceivedBuff before it feeds a chunk to the console).  Command output
+// and console echo go only to that connection: since recv() is re-armed before
+// the chunk runs, the client can be closed mid-command, and a client accepted
+// while the command is still retrying a write must not receive the rest of the
+// old client's reply.
+static uint32_t gExecGeneration = 0;
+
+uint32_t wifi_tcp_server_GetIssuerGeneration(void) {
+    return gExecGeneration;
+}
+
+static size_t ExecWrite(const char* data, size_t len) {
+    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
 }
 
 static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
-    // Skip retry loop if client is disconnected — no progress possible
-    if (gpServerData == NULL || gpServerData->client.clientSocket < 0) {
+    // Skip the retry loop when the executing client is gone — no progress possible
+    if (!wifi_tcp_server_ConnIsCurrent(gExecGeneration)) {
         return 0;
     }
+    /* #1073 x #1115 merge: every write below goes through ExecWrite, the
+     * issuer-generation gate, never the raw wifi_tcp_server_WriteBuffer --
+     * a flushed ';' is command output like any other, and written raw it
+     * would reach a client accepted while this command still runs. */
     /* #1003/#1010: flush a compound-message ';' armed by libscpi
      * (SCPI_FlushPendingDelimiter, SCPIInterface.c) ahead of this unit's
      * own output, whether that output is about to arrive via
@@ -265,8 +316,12 @@ static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
     /* #1003/#1010 round 1, #1115 round 3: SCPI_TransportWrite() then
      * records whether the wire now ends in a line terminator, for the error
      * callback below. #1403: it also drops framing (terminator, lead, a bare
-     * ';') while the WiFi stream runs and the message has no payload. */
-    return SCPI_TransportWrite(context, wifi_tcp_server_WriteBuffer,
+     * ';') while the WiFi stream runs and the message has no payload.
+     * #1073 x #1403 merge: its writer is ExecWrite, the issuer-generation
+     * gate, not the raw wifi_tcp_server_WriteBuffer -- so EVERY write the
+     * funnel makes (owed ';', flushed delimiter, payload) is bound to the
+     * issuing connection, and #1403 still decides framing vs payload. */
+    return SCPI_TransportWrite(context, ExecWrite,
                                Streaming_BeginWifiFraming, data, len);
 }
 
@@ -379,7 +434,7 @@ static wifi_tcp_server_clientContext_t* microrl_GetClient(microrl_t* context) {
  */
 static void microrl_echo(microrl_t* context, size_t textLen, const char* text) {
     //TcpClientData* client = microrl_GetClient(context);
-    wifi_tcp_server_WriteBuffer(text, textLen);
+    ExecWrite(text, textLen);  // #1073: only to the client whose input is executing
 }
 
 /**
@@ -452,6 +507,19 @@ static int CircularBufferToTcpWrite(uint8_t* buf, uint32_t len) {
 }
 //==========================External Apis==========================
 
+// Puts the TCP console in its power-on state: empty line, no history, echo on.  Called
+// at init, and by ProcessReceivedBuff when a new connection's first bytes find
+// a partial line left by the previous connection (#1073).
+static void ConsoleInit(void) {
+    microrl_init(&gpServerData->client.console, microrl_echo);
+    // 0 = echo ON for microrl (only -1 disables; gates test echoOn > -1, microrl.c:290/:624/:766).
+    // Kept at 0, not removed: SYSTem:ECHO? reports echoOn verbatim and TCP hosts read 0.
+    // Passing -1 would disable echo, a wire change for every TCP host (#1268).
+    microrl_set_echo(&gpServerData->client.console, 0);
+    microrl_set_execute_callback(&gpServerData->client.console, microrl_commandComplete);
+    microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);
+}
+
 void wifi_tcp_server_Initialize(wifi_tcp_server_context_t *pServerData) {
     static bool isInitDone = false;
     if (!isInitDone) {
@@ -474,13 +542,7 @@ void wifi_tcp_server_Initialize(wifi_tcp_server_context_t *pServerData) {
         for (uint8_t i = 0; i < WIFI_TCP_MAX_IN_FLIGHT; i++) {
             gpServerData->client.inflightSizes[i] = 0;
         }
-        microrl_init(&gpServerData->client.console, microrl_echo);
-        // 0 = echo ON for microrl (only -1 disables; gates test echoOn > -1, microrl.c:290/:624/:766).
-        // Kept at 0, not removed: SYSTem:ECHO? reports echoOn verbatim and TCP hosts read 0.
-        // Passing -1 would disable echo, a wire change for every TCP host (#1268).
-        microrl_set_echo(&gpServerData->client.console, 0);
-        microrl_set_execute_callback(&gpServerData->client.console, microrl_commandComplete);
-        microrl_set_line_done_callback(&gpServerData->client.console, microrl_lineDone);
+        ConsoleInit();
         gpServerData->client.scpiContext = CreateSCPIContext(&scpi_interface,
                                                              &gpServerData->client,
                                                              &gTcpScpiStorage);
@@ -694,7 +756,15 @@ size_t wifi_tcp_server_GetWriteBuffFreeSize() {
     return freeSize;
 }
 
-size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
+// pGeneration NULL: any connected client (the device-wide stream). Otherwise
+// only the connection it names, checked UNDER wMutex and after the deferred
+// ring reset is drained (#1073): a close after this check either resets the
+// ring itself or leaves pendingBufferReset set, which the next wMutex holder
+// drains before anything is sent, so bytes queued here for a closed connection
+// never reach its successor. A check outside the lock would not be enough: a
+// writer retrying a full ring can pass it, lose the CPU to the close and the
+// next accept, and then queue into the successor's fresh ring.
+static size_t WriteBufferChecked(const uint32_t* pGeneration, const char* data, size_t len) {
     size_t bytesAdded = 0;
 
     if (gpServerData->client.clientSocket < 0) {
@@ -708,6 +778,12 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
     // This prevents the streaming task from stalling for 10-60ms
     xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
     DrainPendingBufferReset();
+    if (pGeneration != NULL) {
+        if (!wifi_tcp_server_ConnIsCurrent(*pGeneration)) {
+            xSemaphoreGive(gpServerData->client.wMutex);
+            return 0;
+        }
+    }
     if (CircularBuf_NumBytesFree(&gpServerData->client.wCirbuf) < len) {
         // #371: count rejections to verify wifiDroppedBytes accounting is working.
         gpServerData->client.wifiWriteBufferRejectedCalls++;
@@ -742,13 +818,115 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
     return bytesAdded;
 }
 
+size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
+    return WriteBufferChecked(NULL, data, len);
+}
+
+size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len) {
+    return WriteBufferChecked(&generation, data, len);
+}
+
+// #1073: the chunk being executed.  readBuffer is where the WINC delivers the
+// NEXT chunk, so the current one is copied out before recv() is re-armed.
+static uint8_t gRxProcessBuffer[WIFI_RBUFFER_SIZE];
+// #1073: the connection whose partial line the console holds.
+static uint32_t gConsoleGeneration = 0;
+
+// Executes the chunk the last SOCKET_MSG_RECV delivered, and re-arms recv()
+// BEFORE executing it, so a recv is pending for the whole time the commands run.
+//
+// #1073: a client that resets the connection while its commands are running
+// must free the slot.  The only report of that reset is an error completion of
+// a PENDING recv (SOCKET_MSG_RECV with s16BufferSize <= 0, which closes the
+// client in wifi_manager.c).  Re-arming only after the batch ran meant no recv
+// was pending when the RST arrived; it was never reported, the four in-flight
+// sends never completed either, and the slot was held until the 300 s idle
+// watchdog, refusing every reconnect in between.
+//
+// Back-pressure is kept: the WINC fills readBuffer at most once while this
+// chunk runs, and is not re-armed again until that chunk is drained.
+//
+// When the connection is closed or replaced mid-chunk, the rest of the chunk
+// still executes, as it did when recv() was re-armed only after the chunk: the
+// host cannot tell a reset from an orderly close (the WINC firmware reports a
+// FIN, half-close included, as SOCK_ERR_CONN_ABORTED, not SOCK_ERR_NO_ERROR --
+// measured, PR #1406), and a client that half-closes has finished SENDING, not
+// withdrawn what it sent.  None of that output reaches a newer client: every
+// write is bound to the connection that issued it (ExecWrite, the SD reply's
+// replyGeneration), and refused once that connection is gone.  The partial
+// line left in the console is discarded when the next connection's bytes
+// arrive; otherwise the
+// new client's first command would be appended to it.  The console is reset
+// ONLY then: a reset zeroes microrl's terminal position, so the next echo
+// reprints the prompt first (microrl.c, the terminalPos == 0 redraw), and a
+// connection that follows a clean line boundary must see the same bytes as
+// before.
 bool wifi_tcp_server_ProcessReceivedBuff() {
-    size_t j = 0;
-    for (j = 0; j < gpServerData->client.readBufferLength; ++j) {
-        microrl_insert_char(&gpServerData->client.console, gpServerData->client.readBuffer[j]);
+    // Generation first: CloseClientSocket clears readBufferLength, and a new
+    // client can only be accepted after that close, so a chunk read below
+    // always belongs to this generation or is empty.
+    uint32_t generation = gpServerData->client.connGeneration;
+    size_t len = gpServerData->client.readBufferLength;
+    if (len > WIFI_RBUFFER_SIZE) {
+        len = WIFI_RBUFFER_SIZE;
     }
+    memcpy(gRxProcessBuffer, gpServerData->client.readBuffer, len);
     gpServerData->client.readBufferLength = 0;
-    gpServerData->client.readBuffer[gpServerData->client.readBufferLength] = '\0';
+    gpServerData->client.readBuffer[0] = '\0';
+
+    if (generation != gConsoleGeneration) {
+        // A new connection must not inherit anything a closed client left in
+        // the console, which is one microrl instance shared by every
+        // connection:
+        //  - a partial line, which the next client's first command would be
+        //    appended to;
+        //  - an unfinished escape sequence (ESC, or ESC '['), which would
+        //    swallow the next client's first byte even with an empty line;
+        //  - its command history, which the next client's up-arrow would
+        //    recall, echo and run (#1411).
+        // The full reset runs only for the first two: microrl_init zeroes the
+        // terminal position, which makes the next echo reprint the prompt, so
+        // a connection after a clean line boundary keeps byte-identical output
+        // and loses only the history.  microrl_init leaves the escape parser
+        // and lastChar alone, so they are cleared here.  A reconnecting user
+        // loses their own history too, by design: a returning client cannot be
+        // told from a new one.
+        bool partial = (gpServerData->client.console.cmdlen > 0);
+#ifdef _USE_ESC_SEQ
+        if (gpServerData->client.console.escape != 0) {
+            partial = true;
+        }
+#endif
+        if (partial) {
+            // SYSTem:ECHO's setting outlives a connection (it always has: the
+            // console is shared), so it survives the reset too.
+            int echoOn = gpServerData->client.console.echoOn;
+            ConsoleInit();
+#ifdef _USE_ESC_SEQ
+            gpServerData->client.console.escape = 0;
+            gpServerData->client.console.escape_seq = 0;
+#endif
+            gpServerData->client.console.lastChar = 0;
+            microrl_set_echo(&gpServerData->client.console, echoOn);
+        }
+        microrl_clear_history(&gpServerData->client.console);
+        gConsoleGeneration = generation;
+    }
+
+    if (wifi_tcp_server_ConnIsCurrent(generation)) {
+        int16_t rc = recv(gpServerData->client.clientSocket,
+                          gpServerData->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
+        if (rc != SOCK_ERR_NO_ERROR) {
+            // Nothing is pending, so neither more data nor a reset will be
+            // reported for this client; only the idle watchdog frees it.
+            LOG_E("TCP: recv re-arm failed rc=%d", (int)rc);
+        }
+    }
+
+    gExecGeneration = generation;
+    for (size_t j = 0; j < len; ++j) {
+        microrl_insert_char(&gpServerData->client.console, gRxProcessBuffer[j]);
+    }
     return true;
 }
 

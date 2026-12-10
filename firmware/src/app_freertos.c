@@ -211,7 +211,7 @@ static size_t sd_reply_write_usb(const char* data, size_t len)
     return UsbCdc_WriteToBufferUnless(data, len, sd_card_manager_UsbReplyAbandoned);
 }
 
-static size_t sd_reply_write_tcp(const char* data, size_t len)
+static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t len)
 {
     /* wifi_tcp_server_WriteBuffer is all-or-nothing (#371 policy), and the
      * TCP circular buffer can be as small as 1400 B after a non-WiFi
@@ -222,7 +222,9 @@ static size_t sd_reply_write_tcp(const char* data, size_t len)
     {
         len = 1024u;
     }
-    return wifi_tcp_server_WriteBuffer(data, len);
+    /* #1073: only to the connection that issued the GET/LIST, checked under
+     * the write mutex -- see wifi_tcp_server_WriteBufferFor. */
+    return wifi_tcp_server_WriteBufferFor(generation, data, len);
 }
 
 /* fw#1265: returns the number of bytes the transport accepted (see the
@@ -245,16 +247,15 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
      * stream is an info leak and a parser desync.  Bail when the originating
      * connection no longer owns the slot, and abort the SD READ so it closes
      * the file and resets mode cleanly on its next loop iteration (the LIST
-     * path simply finishes with its remaining chunks dropped). */
-    if (toTcp && !wifi_tcp_server_ConnIsCurrent(pSet->replyGeneration)) {
-        sd_card_manager_AbortTransfer();
-        LOG_E("[SD reply] TCP client changed/gone (gen %u) - reply aborted",
-              (unsigned)pSet->replyGeneration);
-        return 0u;
-    }
-
-    size_t (*writeFn)(const char*, size_t) = toTcp ? sd_reply_write_tcp : sd_reply_write_usb;
-
+     * path simply finishes with its remaining chunks dropped).
+     *
+     * #1073: checked before EVERY write of the chunk, not once on entry. The
+     * loop below retries while the client's ring is full, which is exactly
+     * when a client that stopped reading is reset: checked only on entry, the
+     * retries after the close queued the rest of the chunk (up to 6 KB
+     * measured) into the successor's fresh ring. The write itself re-checks
+     * under the ring's mutex (wifi_tcp_server_WriteBufferFor). */
+    const uint32_t replyGeneration = toTcp ? pSet->replyGeneration : 0u;
     size_t transferredLength = 0;
     uint32_t retryCount = 0;
 
@@ -268,13 +269,22 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
             sd_card_manager_AbortTransfer();
             return transferredLength;
         }
+        if (toTcp && !wifi_tcp_server_ConnIsCurrent(replyGeneration)) {
+            sd_card_manager_AbortTransfer();
+            LOG_E("[SD reply] TCP client changed/gone (gen %u) - reply aborted",
+                  (unsigned)replyGeneration);
+            return transferredLength;
+        }
         size_t remaining = dataLen - transferredLength;
         size_t toSend = (remaining < USB_TRANSFER_CHUNK_SIZE) ? remaining : USB_TRANSFER_CHUNK_SIZE;
 
-        size_t bytesWritten = writeFn(
-                (const char *) pDataBuff + transferredLength,
-                toSend
-                );
+        const char *chunk = (const char *) pDataBuff + transferredLength;
+        size_t bytesWritten;
+        if (toTcp) {
+            bytesWritten = sd_reply_write_tcp(replyGeneration, chunk, toSend);
+        } else {
+            bytesWritten = sd_reply_write_usb(chunk, toSend);
+        }
 
         if (bytesWritten > 0) {
             transferredLength += bytesWritten;

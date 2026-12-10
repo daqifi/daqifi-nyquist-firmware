@@ -38,7 +38,10 @@ extern "C" {
  */
 typedef struct s_tcpClientContext
 {
-    SOCKET clientSocket;
+    /** #1073: volatile, like connGeneration -- the pair is published by
+     *  wifi_tcp_server_PublishAccepted and read by wifi_tcp_server_ConnIsCurrent
+     *  in a fixed order across tasks, and the compiler must keep that order. */
+    volatile SOCKET clientSocket;
     /** Client read buffer */
     uint8_t readBuffer[WIFI_RBUFFER_SIZE+1];
 
@@ -378,12 +381,26 @@ bool wifi_tcp_server_ResizeWriteBuffer(uint32_t newSize);
  *  Returns bytes accepted (0 = buffer full or no client - see #371 counters). */
 size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len);
 
+/**
+ * #1073: as wifi_tcp_server_WriteBuffer, but only while the connection of
+ * `generation` holds the slot, checked under the write mutex so that nothing
+ * queued here for a closed connection can reach the client accepted after it.
+ * Returns 0 once that connection is gone. For output that belongs to one
+ * connection (command replies, echo, SD GET/LIST replies); the device-wide
+ * stream keeps wifi_tcp_server_WriteBuffer.
+ */
+size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len);
+
 /** #598: true when the given SCPI context is the WiFi TCP console's. */
 bool wifi_tcp_server_ContextIsTcp(const scpi_t* context);
 
-/** #599: current accepted-connection generation (0 if no client has ever
- *  been accepted).  Captured at SD GET/LIST time to bind an async reply. */
-uint32_t wifi_tcp_server_GetConnGeneration(void);
+/** #599/#1073: generation of the connection that ISSUED the TCP command now
+ *  executing (0 before any TCP chunk has run).  Captured at SD GET/LIST time
+ *  to bind an async reply.  Not the current connection: since #1073 the
+ *  issuer can be closed mid-line and a new client accepted while the rest of
+ *  its line runs, and a capture of the new generation would hand the issuer's
+ *  reply to the new client.  Only meaningful from a TCP SCPI callback. */
+uint32_t wifi_tcp_server_GetIssuerGeneration(void);
 
 /** #599: true only if a client is currently connected AND its generation
  *  equals `generation` — i.e. the originating connection still owns the
@@ -391,6 +408,14 @@ uint32_t wifi_tcp_server_GetConnGeneration(void);
  *  different client has taken the slot.  Backpressure (buffer full while the
  *  same client stays connected) does NOT flip this false. */
 bool wifi_tcp_server_ConnIsCurrent(uint32_t generation);
+
+/**
+ * #1073: make `sock` the current client: stamp the idle clock, bump the
+ * connection generation, THEN publish the socket. Called from the
+ * SOCKET_MSG_ACCEPT handler, only while no client holds the slot. The order is
+ * the writer half of the protocol wifi_tcp_server_ConnIsCurrent reads.
+ */
+void wifi_tcp_server_PublishAccepted(SOCKET sock);
 
 /**
  * #1223: first half of a WiFi TX ring swap.  Takes the write-ring mutex and
