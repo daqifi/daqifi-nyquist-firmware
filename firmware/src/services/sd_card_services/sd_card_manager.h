@@ -678,11 +678,19 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      * The streaming partitioner must not re-size / pointer-swap that buffer
      * while one of these runs, or the stale chunk overflows adjacent partitions.
      * Narrower than sd_card_manager_IsBusy(): excludes WRITE, GET_SPACE,
-     * DELETE/FORMAT and idle/unmount transients.
+     * DELETE/FORMAT and idle/unmount transients. #1337: also true, in any mode,
+     * while an aborted SD transfer is still pending in the SPI driver.
      *
      * @return true if a buffer-streaming SD op is in flight
      */
     bool sd_card_manager_BufferOpInFlight(void);
+
+    /**
+     * @brief #1337: is an SD transfer the driver's watchdog gave up on still
+     * pending in the SPI driver? Its DMA can still write its receive buffer,
+     * which may be streaming-pool memory (an SD:GET read's chunk).
+     */
+    bool sd_card_manager_AbortedXferPending(void);
 
     /**
      * @brief #703: non-blocking acquire of the SD op mutex around a buffer swap.

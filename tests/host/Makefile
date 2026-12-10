@@ -316,6 +316,16 @@ SD1124_ACC   := 9
 # (a single-threaded host run cannot observe a concurrency property; that
 # stays $(FAILNEXT_BIN)'s).
 FAILNEXT_REAL_BIN := run_981_real_consume
+# #1337 (g): the REAL sd_card_manager_BufferOpInFlight(), spliced verbatim
+# between test_1337_buffer_op_in_flight.{head,tail}.c (same technique as
+# $(FAILNEXT_REAL_BIN)). It must refuse a streaming-pool re-partition, in every
+# SD mode, while an aborted SD transfer is still pending in the SPI driver.
+BOIF1337_BIN := run_1337_buffer_op_in_flight
+# #1337: renders the REAL SPIBus:STATs? handler's worst-case reply (every
+# number at 10 digits, both rings full) and requires it to be exactly
+# SPIBUS_STATS_MAX_LEN - 1 characters, so the budget cannot go stale.
+SPIBUS1337_BIN := run_1337_spibus_stats_budget
+SCPI_IFACE_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
 # #985: SD_SuspendReasonText() itself -- the function the cascade above calls.
 # Third target on SCPIStorageSD.c and, for the same reason as the two above,
 # the same technique: no UUT copy, no stubs, both decision SHAPES (pre-fix and
@@ -4407,7 +4417,12 @@ $(SDCRC_BIN): test_1217_sd_crc.c test_framework.h $(SDSPI_CRC_HDR) $(RECIPES)
 # the build if any handler loses its half. Read its docstring before editing.
 $(SDWRITE_BIN): test_1217_abandoned_write.c test_1217_driver_uut.c test_framework.h \
                 $(SDSPI_DRV_SRC) $(SDSPI_IFACE_SRC) $(SDSPI_CRC_HDR) $(SDSPI_LOCAL_HDR) $(SDSPI_PUBLIC_HDR) \
-                $(SDWRITE_STUBS) check_1217_mount_gate.py check_1235_rx_buffer_writes.py $(SD_BENCH_SRC) $(RECIPES)
+                $(SDWRITE_STUBS) check_1217_mount_gate.py check_1235_rx_buffer_writes.py $(SD_BENCH_SRC) $(RECIPES) \
+                check_1337_cancel_queued.py hash_function.py $(CDEF) \
+                ../../firmware/src/services/SCPI/SCPIInterface.c \
+                ../../firmware/src/services/sd_card_services/sd_card_manager.c \
+                ../../firmware/src/config/default/driver/spi/src/drv_spi.c \
+                ../../firmware/src/config/default/driver/spi/drv_spi.h
 	@python3 check_1217_mount_gate.py --source $(SD_BENCH_SRC) >/dev/null \
 	  || { python3 check_1217_mount_gate.py --source $(SD_BENCH_SRC); exit 1; }
 	@# #1235 r5: every write into the resync's receive buffer goes through the
@@ -4416,6 +4431,13 @@ $(SDWRITE_BIN): test_1217_abandoned_write.c test_1217_driver_uut.c test_framewor
 	  || { python3 check_1235_rx_buffer_writes.py --self-test; exit 1; }
 	@python3 check_1235_rx_buffer_writes.py >/dev/null \
 	  || { python3 check_1235_rx_buffer_writes.py; exit 1; }
+	@# #1337: the model replaces DRV_SPI, so the vendored
+	@# DRV_SPI_TransferCancelQueued is pinned statically against a revert.
+	@# Mutation proof of the driver gates: bash pin1337_mutate.sh.
+	@python3 check_1337_cancel_queued.py --self-test >/dev/null \
+	  || { python3 check_1337_cancel_queued.py --self-test; exit 1; }
+	@python3 check_1337_cancel_queued.py >/dev/null \
+	  || { python3 check_1337_cancel_queued.py; exit 1; }
 	$(CC) -std=c11 -w -O0 -g $(SDWRITE_INCLUDES) -I$(SDSPI_SRC_DIR) -c test_1217_driver_uut.c -o $(SDWRITE_UUT_OBJ)
 	$(CC) $(CFLAGS) $(SDWRITE_INCLUDES) -o $(SDWRITE_BIN) test_1217_abandoned_write.c $(SDWRITE_UUT_OBJ)
 
@@ -5318,6 +5340,50 @@ $(INSP1368_BIN): test_1368_inspector_real.c test_framework.h $(INSP1368_GEN) \
 # `$(SD_MANAGER_SRC)` is a prerequisite so an edit to the real snippet
 # re-triggers this; the head/tail files are prerequisites so an edit to the
 # assertions does too.
+$(SPIBUS1337_BIN): test_1337_spibus_stats_budget.head.c test_1337_spibus_stats_budget.tail.c \
+                   test_framework.h $(SCPI_IFACE_SRC) $(RECIPES) \
+                   ../../firmware/src/config/default/driver/spi/drv_spi.h \
+                   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h
+	@grep -h '^#define \(WDRV_WINC_SPI_EXH_RING_LEN\|DRV_SPI_LONG_HOLD_RING_LEN\) ' \
+	   ../../firmware/src/config/default/driver/spi/drv_spi.h \
+	   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h > $@.rings; \
+	 test `wc -l < $@.rings` -eq 2 \
+	  || { echo "ERROR: expected the two ring-length #defines in the driver headers"; \
+	       rm -f $@.rings; exit 1; }; \
+	 sed -n '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' $(SCPI_IFACE_SRC) > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 grep -q '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body && \
+	 test "$$lines" -ge 60 && test "$$lines" -le 250 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract the SPIBus:STATs? budget block and handler"; \
+	       echo "       from $(SCPI_IFACE_SRC): got $$lines lines ending in '$$last'."; \
+	       rm -f $@.rings $@.body; exit 1; }; \
+	 cat $@.rings test_1337_spibus_stats_budget.head.c $@.body test_1337_spibus_stats_budget.tail.c > $@.gen.c; \
+	 rm -f $@.rings $@.body; \
+	 $(CC) $(CFLAGS) -Wno-unused-function -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
+$(BOIF1337_BIN): test_1337_buffer_op_in_flight.head.c test_1337_buffer_op_in_flight.tail.c \
+                 test_framework.h $(SD_MANAGER_SRC) $(RECIPES)
+	@# #1424 audit r2: BufferOpInFlight asks the driver through
+	@# sd_card_manager_AbortedXferPending(), so that helper is extracted too.
+	@sed -n -e '/^bool sd_card_manager_AbortedXferPending(void) {/,/^}/p' \
+	        -e '/^bool sd_card_manager_BufferOpInFlight(void) {/,/^}/p' $(SD_MANAGER_SRC) > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 grep -q '^bool sd_card_manager_AbortedXferPending(void) {' $@.body && \
+	 grep -q '^bool sd_card_manager_BufferOpInFlight(void) {' $@.body && \
+	 test "$$lines" -ge 8 && test "$$lines" -le 90 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract sd_card_manager_AbortedXferPending() and"; \
+	       echo "       sd_card_manager_BufferOpInFlight() from"; \
+	       echo "       $(SD_MANAGER_SRC): got $$lines lines ending in '$$last'."; \
+	       echo "       Each range is its signature through the next column-0 '}'."; \
+	       rm -f $@.body; exit 1; }; \
+	 cat test_1337_buffer_op_in_flight.head.c $@.body test_1337_buffer_op_in_flight.tail.c > $@.gen.c; \
+	 rm -f $@.body; \
+	 $(CC) $(CFLAGS) -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
 $(FAILNEXT_REAL_BIN): test_981_sd_failnext_real_consume.head.c test_981_sd_failnext_real_consume.tail.c \
                      $(FW_UTIL)/CRC32.h $(FW_UTIL)/CRC32.c $(SD_MANAGER_SRC) $(RECIPES)
 	@sed -n '/static int SDCardWrite() {/,/^}/p' $(SD_MANAGER_SRC) > /tmp/.fw981_real_body.$$$$; \
@@ -8740,15 +8806,90 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
+# #1377 (DIO half): the SD header's digital_port_logged (tag 77). The REAL
+# NanopbSdSession typedef (NanoPB_Encoder.h) and the REAL
+# encode_digital_port_logged() (NanoPB_Encoder.c) are spliced verbatim and
+# linked against the REAL nanopb and the REAL generated DaqifiOutMessage.pb.c,
+# so the test reads actual wire bytes: tag 77 present with 1/0, and absent when
+# there is no session. DIO1377_MUT_BIN is the same test built against a splice
+# whose value is forced to `true`; check-1377-dio-mutant requires it to FAIL,
+# so the "false is encoded as false" cases are shown to bite on every run.
+# Where the value comes from (the frozen mapping, not the live config) and that
+# the header's field list carries tag 77 are in streaming.c, which is not
+# host-compilable: check_1377_dio_wiring.py pins them on comment-stripped
+# source, with its own mutants (check-1377-dio-wiring).
+DIO1377_BIN := run_1377_dio_tests
+DIO1377_MUT_BIN := run_1377_dio_mutant
+DIO1377_SESSION := gen_1377_session.h
+DIO1377_FUNC := gen_1377_dio.h
+DIO1377_ENC := ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c
+DIO1377_ENC_H := ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.h
+DIO1377_DEPS := test_1377_sd_header_digital_port.c test_framework.h $(DIO1377_ENC) \
+                $(DIO1377_ENC_H) $(PBMASK62_PB) \
+                ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
+                $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+                $(PBMASK62_NANOPB)/pb_common.c $(RECIPES)
+DIO1377_CC = $(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB \
+             -I$(PBMASK62_NANOPB) $(INCLUDES) -o $@ test_1377_sd_header_digital_port.c \
+             $(PBMASK62_PB) $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+             $(PBMASK62_NANOPB)/pb_common.c
+
+# One recipe writes BOTH headers, so they are a GROUPED target (`&:`, GNU
+# make >= 4.3): an ordinary two-target rule runs its recipe once per target,
+# and under -j the two runs rewrite each other's files mid-validation (audit
+# r1).
+$(DIO1377_SESSION) $(DIO1377_FUNC) &: $(DIO1377_ENC) $(DIO1377_ENC_H) $(RECIPES)
+	@tr -d '\r' < $(DIO1377_ENC_H) | awk '/^typedef struct \{/{buf=""; on=1} \
+	   on{buf=buf $$0 "\n"} /^\} NanopbSdSession;/{printf "%s", buf; on=0}' > $(DIO1377_SESSION)
+	@tr -d '\r' < $(DIO1377_ENC) | sed -n '/^static void encode_digital_port_logged(/,/^}/p' > $(DIO1377_FUNC)
+	@t=`grep -c 'NanopbSdSession;' $(DIO1377_SESSION)`; f=`wc -l < $(DIO1377_FUNC) | tr -d ' '`; \
+	 v=`grep -c 'pSession->digitalPortLogged' $(DIO1377_FUNC)`; lf=`tail -1 $(DIO1377_FUNC) | tr -d '[:space:]'`; \
+	 if [ "$$t" != 1 ] || [ "$$f" -lt 5 ] || [ "$$f" -gt 30 ] || [ "$$v" != 1 ] || [ "$$lf" != "}" ]; then \
+	   echo "ERROR: #1377 -- could not splice the SD-session encoder: typedef $$t, helper $$f line(s)"; \
+	   echo "       ending in '$$lf', value reads $$v (want 1, 5..30, '}', 1)."; \
+	   rm -f $(DIO1377_SESSION) $(DIO1377_FUNC); exit 1; \
+	 fi
+
+$(DIO1377_BIN): $(DIO1377_DEPS) $(DIO1377_SESSION) $(DIO1377_FUNC)
+	$(DIO1377_CC)
+
+# The mutant: the same sources with the spliced value forced to `true`.
+$(DIO1377_MUT_BIN): $(DIO1377_DEPS) $(DIO1377_SESSION) $(DIO1377_FUNC)
+	@# The test .c is COPIED into mut1377/: a quoted #include searches the
+	@# including file's own directory first, so compiling the original would
+	@# pick up the unmutated splice beside it whatever -I says.
+	@mkdir -p mut1377
+	@cp $(DIO1377_SESSION) test_1377_sd_header_digital_port.c mut1377/
+	@sed 's/pSession->digitalPortLogged/true/' $(DIO1377_FUNC) > mut1377/$(DIO1377_FUNC)
+	@! cmp -s $(DIO1377_FUNC) mut1377/$(DIO1377_FUNC) \
+	   || { echo "ERROR: #1377 -- the always-true mutant changed nothing"; exit 1; }
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB \
+	  -I$(PBMASK62_NANOPB) $(INCLUDES) -o $@ mut1377/test_1377_sd_header_digital_port.c \
+	  $(PBMASK62_PB) $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+	  $(PBMASK62_NANOPB)/pb_common.c
+
+.PHONY: check-1377-dio-mutant
+check-1377-dio-mutant: $(DIO1377_MUT_BIN)
+	@if ./$(DIO1377_MUT_BIN) >/dev/null; then \
+	   echo "ERROR: #1377 -- the always-true mutant PASSED test_1377_sd_header_digital_port.c"; exit 1; \
+	 else echo "#1377 always-true mutant: killed"; fi
+
+.PHONY: check-1377-dio-wiring
+check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
+	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
+	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
+	@python3 check_1377_dio_wiring.py
+
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
-     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
-     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible
+     $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
+     $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
 	./$(WIFI881_BIN)
@@ -8757,6 +8898,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(LOGRING1248_BIN)
 	./$(SDCRC_BIN)
 	./$(SDWRITE_BIN)
+	./$(BOIF1337_BIN)
+	./$(SPIBUS1337_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
 	./$(SDGETFRAME_BIN)
@@ -8770,6 +8913,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(SEQ908_BIN)
 	./$(CMDHIST_BIN)
 	./$(PBMASK62_BIN)
+	./$(DIO1377_BIN)
 	./$(APSTA1060_BIN)
 	./$(EVTFLAG1182_BIN)
 	./$(BUTTONLATCH_BIN)
@@ -8837,6 +8981,11 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	@# path (streaming.c is not host-compilable; see the script's header).
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py --self-test >/dev/null
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py ../../firmware/src/services/streaming.c
+	@# #1419: SD:INFO? must END with CrcOn,Resyncs -- released daqifi-core
+	@# builds read the CRC flag from the end of the reply. Runs the REAL
+	@# snprintf from SCPI_StorageSDInfo; --self-test also kills 3 mutants.
+	@$(PYTHON) check_1419_sdinfo_field_order.py --self-test >/dev/null \
+	  || { $(PYTHON) check_1419_sdinfo_field_order.py --self-test; exit 1; }
 	./$(USECALTYPE_BIN)
 	./$(DACREINIT_BIN)
 	./$(CALFINITE_BIN)
@@ -9422,9 +9571,10 @@ clean:
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
+	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
-	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ)
+	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)

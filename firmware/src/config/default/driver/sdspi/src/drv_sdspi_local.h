@@ -59,6 +59,11 @@
 
 /* #567 rework (Qodo #590): depth of the aborted-transfer ignore ring. */
 #define DRV_SDSPI_ABORTED_XFER_SLOTS    (4U)
+
+/* #1337: how long the driver holds still for a transfer that was RUNNING when
+ * it was aborted, before failing requests instead. A transfer still running at
+ * the #567 watchdog is already overdue by DRV_SDSPI_SPI_XFER_TIMEOUT_IN_MS. */
+#define DRV_SDSPI_ABORT_DRAIN_MS        (100U)
 #include "osal/osal.h"
 
 // *****************************************************************************
@@ -1454,6 +1459,9 @@ typedef struct DRV_SDSPI_BUFFER_OBJ
     /* Operation type - read/write */
     DRV_SDSPI_OPERATION_TYPE                        opType;
 
+    /* #1337: this request's place in submission order (DRV_SDSPI_SetupXfer). */
+    uint32_t                                        seq;
+
     /* Pointer to the next buffer in the queue */
     struct DRV_SDSPI_BUFFER_OBJ*                    next;
 
@@ -1530,7 +1538,7 @@ typedef struct
      * while DRV_SPI still holds its transfer -- it is recorded only if the
      * transfer is pending, and every SD submit first prunes entries whose
      * transfer DRV_SPI has freed (DRV_SDSPI_AbortedXferRecord,
-     * lDRV_SDSPI_AbortedXferPrune). A stale entry swallowed the completion of a
+     * DRV_SDSPI_AbortedXferPending). A stale entry swallowed the completion of a
      * later transfer that reused its handle value.
      * Cross-context notes: slots are 32-bit (atomic on PIC32MZ); the task-side
      * writes run under OSAL_CRIT_TYPE_HIGH, which masks the DMA completion ISR
@@ -1788,6 +1796,33 @@ typedef struct
      * With writeInDoubtBlockSent still false the CRC is unconfirmed, and a token
      * is of ambiguous origin: not counted as filler. */
     bool                                            writeInDoubtPayloadClocked;
+
+    /* #1337: an aborted transfer keeps its buffer until DRV_SPI lets go of it.
+     *
+     * submitSeq is the last sequence number DRV_SDSPI_SetupXfer gave a request.
+     * At each LANDING of an aborted transfer (its swallowed completion, or a
+     * prune finding DRV_SPI freed it with no event) refuseThroughSeq becomes
+     * submitSeq + 1 and refuseArmed is set: every request numbered up to that
+     * was, or may have been, filled before the landing and is refused when it
+     * starts. Written by the SPI completion ISR and read by the task (aligned
+     * 32-bit and bool accesses, atomic on PIC32MZ); the task's reads that must
+     * agree run under OSAL_CRIT_TYPE_HIGH, which masks that ISR.
+     *
+     * abortDraining/abortDrainStart: the driver is holding still while a
+     * transfer that was running at its abort finishes (DRV_SDSPI_ABORT_DRAIN_MS).
+     * abortSuspect: the drain timed out and the transfer is still pending; one
+     * LOG_E per such episode. The counters are since boot, reported by SYST:DIAG:SPIB:STAT?. */
+    volatile uint32_t                               submitSeq;
+    volatile uint32_t                               refuseThroughSeq;
+    volatile bool                                   refuseArmed;
+    volatile uint32_t                               abortLandings;
+    uint64_t                                        abortDrainStart;
+    bool                                            abortDraining;
+    bool                                            abortSuspect;
+    uint32_t                                        abortDrains;
+    uint32_t                                        abortDrainTimeouts;
+    uint32_t                                        abortDequeued;
+    uint32_t                                        abortRefused;
 
 } DRV_SDSPI_OBJ;
 
