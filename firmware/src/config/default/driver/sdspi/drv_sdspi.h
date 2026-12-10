@@ -981,6 +981,27 @@ void DRV_SDSPI_GetCrcStats(SYS_MODULE_OBJ object, bool* crcEnabled, uint32_t* re
    is also a LOG_E naming the block. Not part of SYST:STOR:SD:INFO?. */
 uint32_t DRV_SDSPI_GetResyncFillerCount(SYS_MODULE_OBJ object);
 
+/* #1337: since-boot counts of what the driver did about aborted transfers
+   (SYST:DIAG:SPIB:STAT?). drains: a running transfer was aborted and the driver
+   held still for it; drainTimeouts: it was still running after
+   DRV_SDSPI_ABORT_DRAIN_MS; dequeued: an aborted transfer had not started and
+   was removed from DRV_SPI's queue; refused: requests failed at start because
+   an aborted transfer was pending or had landed after they were filled;
+   lateLandings: aborted transfers that finished after their abort. */
+typedef struct
+{
+    uint32_t drains;
+    uint32_t drainTimeouts;
+    uint32_t dequeued;
+    uint32_t refused;
+    uint32_t lateLandings;
+} DRV_SDSPI_ABORT_STATS;
+
+void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats);
+
+/* #1337: true while an aborted SD transfer is still held by DRV_SPI. */
+bool DRV_SDSPI_AbortedXferIsPending(SYS_MODULE_OBJ object);
+
 /* #1217: SD:PROTect. protect = true: CRC checking on, every block written with
    CMD24. false: CRC off and CMD25 multi-block writes (faster; a stray block is
    programmed). Abandoned writes are resynced and re-sent in both modes. Takes effect at the next media init,
