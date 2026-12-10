@@ -4355,6 +4355,43 @@ TEST(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitti
     assertAbortStats(1U, 1U, 0U, 4U, 1U);
 }
 
+/* #1424 audit r1: a FORCED detect poll (DRV_SDSPI_DetectPollExpireNow, which
+ * SD:SPACe? and a negative presence check send) arriving while an aborted
+ * transfer is pending. The wait state used to destroy the cadence timer and
+ * acknowledge the request, and only then refuse to poll; a forced request never
+ * sets cardPollingTimerExpired, so once the transfer landed nothing was left to
+ * poll and detection stopped for good. Neither may be consumed while the gate
+ * holds: the poll must run once the transfer lands. */
+TEST(forced_poll_while_an_aborted_transfer_is_pending_runs_after_it_lands)
+{
+    uint8_t rd[BLOCK];
+    uint8_t data[BLOCK];
+
+    bootCard();
+    fill(data, sizeof(data), 0x5EU);
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 1;
+    gFault.afterCmd = 17;
+    ASSERT_EQ(readOne1337(41U, rd), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+    passes(5U);
+    DRV_SDSPI_DetectPollExpireNow(0);       /* forced, while pending */
+    passes(6000U);                          /* longer than any cadence */
+    const unsigned polls = cmdCount(10) + cmdCount(0);
+    spiLateCompletion();
+    passes(12000U);
+    ASSERT_TRUE(cmdCount(10) + cmdCount(0) > polls);  /* detection resumed */
+    ASSERT_TRUE(runUntilAttached(20000U));
+    /* Decision A: the first request after the landing is refused, as in
+     * requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting. */
+    ASSERT_EQ(writeBlocks(41U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_TRUE(sectorUntouched(41U));
+    ASSERT_EQ(writeBlocks(41U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_TRUE(sectorIs(41U, data));
+    assertCardHealthy(42U);
+}
+
 /* (c2) Two suspect episodes in one boot. The LOG_E is the user's error channel
  * (SYSTem:LOG?), so each episode must log, not just the first: the latch is
  * re-armed when nothing is pending any more (lDRV_SDSPI_AbortPassBegin). */
@@ -4771,6 +4808,7 @@ int main(void)
     RUN(fast_mode_late_read_into_the_response_buffer_executes_no_foreign_command);
     RUN(transfer_aborted_while_queued_behind_another_client_is_never_clocked);
     RUN(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting);
+    RUN(forced_poll_while_an_aborted_transfer_is_pending_runs_after_it_lands);
     RUN(each_suspect_episode_in_one_boot_logs_once);
     RUN(filler_token_delivered_after_the_next_resyncs_scan_is_reported);
     RUN(requests_queued_at_the_landing_are_all_refused_whatever_their_order);

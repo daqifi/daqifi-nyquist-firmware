@@ -2436,6 +2436,20 @@ static void lDRV_SDSPI_AttachDetachTasks
             const uint32_t forceReq = dObj->detectForceReq;
             const bool forced = (forceReq != dObj->detectForceAck);
 
+            /* #1337: no poll while an aborted transfer is pending: its submits
+             * would be refused and the refusals read as a removed card. Leave
+             * BEFORE consuming anything: the forced request stays unacked and
+             * the cadence timer stays armed (or its expiry stays latched), so
+             * whichever is due runs on the first pass after the transfer
+             * lands. Consuming the force here -- destroying the timer and
+             * acking -- and only then refusing left NOTHING to poll once it
+             * landed, and detection stopped for good (#1424 audit r1: a
+             * forced poll never sets cardPollingTimerExpired). */
+            if (DRV_SDSPI_AbortedXferPending(dObj))
+            {
+                break;
+            }
+
             if (forced)
             {
                 /* Cancel the cadence timer still in flight. NOT optional:
@@ -2467,11 +2481,7 @@ static void lDRV_SDSPI_AttachDetachTasks
                 dObj->detectForceAck = forceReq;
             }
 
-            /* #1337: no poll while an aborted transfer is pending: its submits
-             * would be refused and the refusals read as a removed card. The
-             * expiry stays set, so the poll runs once it lands. */
-            if ((forced || (dObj->cardPollingTimerExpired == true)) &&
-                    !DRV_SDSPI_AbortedXferPending(dObj))
+            if (forced || (dObj->cardPollingTimerExpired == true))
             {
                 dObj->cardPollingTimerExpired = false;
                 /* #605 (shape per Qodo #606): count the poll HERE - exactly

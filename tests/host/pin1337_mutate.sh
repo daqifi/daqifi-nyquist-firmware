@@ -205,9 +205,12 @@ run_mutant once_per_boot each_suspect_episode_in_one_boot_logs_once \
 # M9: the detect poll runs while a transfer is pending. Its first steps are
 # buffer submits, so the run-wide detector (decision B's pin) fires too.
 run_mutant poll_gate_dropped "requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending" \
-"            if ((forced || (dObj->cardPollingTimerExpired == true)) &&
-                    !DRV_SDSPI_AbortedXferPending(dObj))" \
-"            if ((forced || (dObj->cardPollingTimerExpired == true)))"
+"            if (DRV_SDSPI_AbortedXferPending(dObj))
+            {
+                break;
+            }
+" \
+""
 
 # M10: the write-in-doubt retry starts while a transfer is pending.
 run_mutant retry_gate_dropped write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten \
@@ -260,6 +263,24 @@ run_mutant submit_pending_refusal_dropped "late_read_into_the_response_buffer_ne
 "    (void) dObj;
     return false;
 }"
+
+MUTFILE=drv_sdspi.c
+# M17 (#1424 audit r1): the detect gate back where it was -- AFTER the wait
+# state has destroyed the cadence timer and acked the forced request. A forced
+# poll during a pending transfer is then consumed, and detection never resumes.
+ALSO_OLD="            if (forced || (dObj->cardPollingTimerExpired == true))
+            {"
+ALSO_NEW="            if ((forced || (dObj->cardPollingTimerExpired == true)) &&
+                    !DRV_SDSPI_AbortedXferPending(dObj))
+            {"
+run_mutant detect_gate_after_consuming_the_force forced_poll_while_an_aborted_transfer_is_pending_runs_after_it_lands \
+"            if (DRV_SDSPI_AbortedXferPending(dObj))
+            {
+                break;
+            }
+" \
+""
+unset ALSO_OLD ALSO_NEW
 
 echo "RESULT: $passed passed, $failures failed ($equivalent proved equivalent)"
 [ "$failures" -eq 0 ]
