@@ -110,6 +110,13 @@ GLOBALS
 
 volatile int8_t                 gsockerrno;
 volatile tstrSocket             gastrSockets[MAX_SOCKET];
+
+/* DAQiFi #1410/#1428: a compiler barrier between the accept handler's
+ * session-ID store and its bIsRecvPending clear (see there). A host test
+ * defines it to run recv() at exactly that point. */
+#ifndef DAQIFI_1410_SESSION_BEFORE_FLAG
+#define DAQIFI_1410_SESSION_BEFORE_FLAG()  __asm__ volatile("" ::: "memory")
+#endif
 volatile uint8_t                gu8OpCode;
 volatile uint16_t               gu16BufferSize;
 volatile uint16_t               gu16SessionID = 0;
@@ -234,16 +241,6 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
             {
                 gastrSockets[strAcceptReply.sConnectedSock].u8SSLFlags      = gastrSockets[strAcceptReply.sListenSock].u8SSLFlags;
                 gastrSockets[strAcceptReply.sConnectedSock].bIsUsed         = 1;
-                /* DAQiFi #1410: a freshly accepted connection has no receive
-                 * outstanding at the chip, so its host entry must not claim
-                 * one. Normally the previous owner's shutdown() zeroed the
-                 * entry (memset), so this is a no-op. When the WINC reuses a
-                 * number the application still holds -- that connection
-                 * already gone at the chip, with its recv() never completed
-                 * -- the stale flag survived, and recv() on the new
-                 * connection was a silent no-op (it returns 0 while the flag
-                 * is set). See docs/BUILD_AND_TOOLCHAIN.md. */
-                gastrSockets[strAcceptReply.sConnectedSock].bIsRecvPending  = 0;
                 gastrSockets[strAcceptReply.sConnectedSock].u16DataOffset   = strAcceptReply.u16AppDataOffset - M2M_HIF_HDR_OFFSET;
 
                 /* The session ID is used to distinguish different socket connections
@@ -254,6 +251,36 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
 
                 gastrSockets[strAcceptReply.sConnectedSock].u16SessionID = gu16SessionID;
                 M2M_DBG("Socket %d session ID = %d\r\n", strAcceptReply.sConnectedSock, gu16SessionID);
+
+                /* DAQiFi #1410: a freshly accepted connection has no receive
+                 * outstanding at the chip, so its host entry must not claim
+                 * one. Normally the previous owner's shutdown() zeroed the
+                 * entry (memset), so this is a no-op. When the WINC reuses a
+                 * number the application still holds -- that connection
+                 * already gone at the chip, with its recv() never completed
+                 * -- the stale flag survived, and recv() on the new
+                 * connection was a silent no-op (it returns 0 while the flag
+                 * is set).
+                 *
+                 * ORDER (#1428 r1 audit): the NEW session ID is stored first,
+                 * the flag cleared second. recv() is called from WifiTask
+                 * (priority 2), which preempts this WINC task (priority 1)
+                 * but is never preempted by it, so a recv() runs wholly
+                 * between two of these statements. Cleared first, a recv()
+                 * landing between them saw the flag clear and armed a receive
+                 * with the OLD session ID, whose completion is discarded --
+                 * leaving the adopted connection unserved. Session first, a
+                 * recv() there sees the stale flag and does nothing, or --
+                 * if the flag was already clear -- arms with the NEW session.
+                 * NOT closed by any order here: with the flag already clear
+                 * (the previous receive completed), a recv() that runs
+                 * BEFORE the session store arms with the old session, and
+                 * the flag clear below then lets a second receive be armed.
+                 * That residual is recorded in docs/BUILD_AND_TOOLCHAIN.md.
+                 * Both fields are volatile; the barrier also pins the order
+                 * against any reordering, and is a host-test hook point. */
+                DAQIFI_1410_SESSION_BEFORE_FLAG();
+                gastrSockets[strAcceptReply.sConnectedSock].bIsRecvPending  = 0;
             }
             strAccept.sock = strAcceptReply.sConnectedSock;
             strAccept.strAddr.sin_family        = AF_INET;
