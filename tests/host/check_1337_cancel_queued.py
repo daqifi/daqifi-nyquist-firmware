@@ -25,8 +25,16 @@ longer safe. This requires, in the real source:
      use is its initialisation or the buffer argument of a write. So a late
      transfer can never have written it. The host model pins the other half
      (no buffer submit is reached while a transfer is pending).
+  7. (#1424 audit r2) PrepareStreamingBuffers in SCPIInterface.c rechecks
+     sd_card_manager_AbortedXferPending() AFTER sd_card_manager_TryLockBuffer()
+     and before StreamingBufferPool_Partition(), refusing with the lock given
+     back; and sd_card_manager_BufferOpInFlight reports it through that helper.
+     The entry check alone leaves a window in which an SD:GET read is
+     abandoned and its lock released with the DMA still pending. Neither file
+     is host-compilable, so this is pinned statically.
 
 Usage: check_1337_cancel_queued.py [--spi-c F] [--spi-h F] [--iface F] [--sdspi F]
+                                   [--scpi F] [--sdmgr F]
        check_1337_cancel_queued.py --self-test
 """
 import argparse
@@ -43,6 +51,9 @@ SPI_C = os.path.join(CFG, "spi", "src", "drv_spi.c")
 SPI_H = os.path.join(CFG, "spi", "drv_spi.h")
 IFACE = os.path.join(CFG, "sdspi", "src", "drv_sdspi_driver_interface.c")
 SDSPI = os.path.join(CFG, "sdspi", "src", "drv_sdspi.c")
+SRC = os.path.join(HERE, os.pardir, os.pardir, "firmware", "src")
+SCPI = os.path.join(SRC, "services", "SCPI", "SCPIInterface.c")
+SDMGR = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.c")
 
 # The only forms pClkPulseData may take (on masked code, whitespace collapsed):
 # its two initialisations, and the buffer argument of a write.
@@ -172,6 +183,63 @@ def check(spi_c, spi_h, iface, sdspi=None):
     return errs
 
 
+def definition_body(text, name):
+    """The one definition's body, by balanced braces on masked text.
+
+    hash_function.extract also requires every CALL of the function to have a
+    recognised shape (require_accounted). That guards pins on call sites; this
+    pin reads only what the definition contains, and PrepareStreamingBuffers
+    has a caller (`ok = ok & PrepareStreamingBuffers(...)`) that extract
+    refuses, so the definition is located with cdef directly."""
+    match = hash_function.cdef.one_definition(text, name)
+    if match is None:
+        return None
+    masked = code(text)
+    depth = 0
+    for i in range(match.end() - 1, len(text)):
+        if masked[i] == "{":
+            depth += 1
+        elif masked[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[match.end() - 1:i + 1]
+    return None
+
+
+RECHECK = re.compile(r"if \(sd_card_manager_AbortedXferPending\(\)\) \{([^{}]*)\}")
+
+
+def check_repartition_recheck(scpi, sdmgr):
+    """Item 7: the pending-abort recheck under the buffer lock."""
+    errs = []
+    try:
+        body = definition_body(scpi, "PrepareStreamingBuffers")
+    except Exception as e:  # cdef: two definitions
+        body = None
+        print("check_1337_cancel_queued: %s" % e)
+    if body is None:
+        return ["SCPIInterface.c: no single PrepareStreamingBuffers definition"]
+    b = re.sub(r"\s+", " ", code(body))
+    lock = b.find("sd_card_manager_TryLockBuffer(")
+    part = b.find("StreamingBufferPool_Partition(")
+    if lock < 0 or part < 0 or part < lock or b.count("sd_card_manager_TryLockBuffer(") != 1:
+        return ["PrepareStreamingBuffers: cannot find one TryLockBuffer() before the Partition() call"]
+    m = RECHECK.search(b, lock, part)
+    if m is None:
+        errs.append("PrepareStreamingBuffers does not recheck sd_card_manager_AbortedXferPending() "
+                    "between TryLockBuffer() and Partition()")
+    elif "sd_card_manager_UnlockBuffer(" not in m.group(1) or "return false" not in m.group(1):
+        errs.append("PrepareStreamingBuffers: the pending-abort refusal does not give the lock back "
+                    "and return false")
+    flight, why = body_of(sdmgr, "bool sd_card_manager_BufferOpInFlight(")
+    helper, why2 = body_of(sdmgr, "bool sd_card_manager_AbortedXferPending(")
+    if flight is None or not re.search(r"\bsd_card_manager_AbortedXferPending\s*\(\s*\)", code(flight)):
+        errs.append("sd_card_manager_BufferOpInFlight does not call sd_card_manager_AbortedXferPending()")
+    if helper is None or not re.search(r"\breturn DRV_SDSPI_AbortedXferIsPending\s*\(", code(helper)):
+        errs.append("sd_card_manager_AbortedXferPending does not return DRV_SDSPI_AbortedXferIsPending()")
+    return errs
+
+
 def read(p):
     with open(p, encoding="utf-8", errors="replace", newline="") as f:
         return f.read().replace("\r\n", "\n")
@@ -229,7 +297,40 @@ def self_test():
         elif not check(mc, mh, mi, md):
             print("SELF-TEST: mutant '%s' PASSED the check" % label)
             bad += 1
-    print("self-test: %d mutants, %d not caught" % (len(mutants), bad))
+    sc, sm = read(SCPI), read(SDMGR)
+    if check_repartition_recheck(sc, sm):
+        print("SELF-TEST: the real SCPI/SD manager sources already fail; fix them first")
+        return 1
+    block = ("    if (sd_card_manager_AbortedXferPending()) {\n"
+             "        LOG_E(\"PrepareStreamingBuffers: refused - aborted SD transfer still pending (#1337)\");\n"
+             "        sd_card_manager_UnlockBuffer();\n"
+             "        return false;\n"
+             "    }\n")
+    lock = "    if (!sd_card_manager_TryLockBuffer()) {"
+    rmutants = [
+        ("recheck dropped", sc.replace(block, ""), sm),
+        ("recheck neutered", sc.replace(block, block.replace("if (sd_card_manager_AbortedXferPending())",
+                                                             "if (false)")), sm),
+        ("recheck negated", sc.replace(block, block.replace("if (sd_card_manager_AbortedXferPending())",
+                                                            "if (!sd_card_manager_AbortedXferPending())")), sm),
+        ("refusal keeps the lock", sc.replace(block, block.replace("        sd_card_manager_UnlockBuffer();\n", "")), sm),
+        ("recheck before the lock", sc.replace(block, "").replace(lock, block + lock), sm),
+        ("recheck only in a comment", sc.replace(block, "    /* " + block.replace("/*", "").replace("*/", "")
+                                                  + " */\n"), sm),
+        ("BufferOpInFlight skips the helper", sc, sm.replace(
+            "    if (sd_card_manager_AbortedXferPending()) {\n        return true;", "    if (false) {\n        return true;")),
+        ("helper answers false", sc, sm.replace(
+            "    return DRV_SDSPI_AbortedXferIsPending(DRV_SDSPI_INDEX_0);", "    return false;")),
+    ]
+    for label, msc, msm in rmutants:
+        if (msc, msm) == (sc, sm):
+            print("SELF-TEST: mutant '%s' did not apply (anchor stale)" % label)
+            bad += 1
+        elif not check_repartition_recheck(msc, msm):
+            print("SELF-TEST: mutant '%s' PASSED the check" % label)
+            bad += 1
+    n = len(mutants) + len(rmutants)
+    print("self-test: %d mutants, %d not caught" % (n, bad))
     return 1 if bad else 0
 
 
@@ -239,11 +340,14 @@ def main():
     ap.add_argument("--spi-h", default=SPI_H)
     ap.add_argument("--iface", default=IFACE)
     ap.add_argument("--sdspi", default=SDSPI)
+    ap.add_argument("--scpi", default=SCPI)
+    ap.add_argument("--sdmgr", default=SDMGR)
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
     errs = check(read(a.spi_c), read(a.spi_h), read(a.iface), read(a.sdspi))
+    errs += check_repartition_recheck(read(a.scpi), read(a.sdmgr))
     for e in errs:
         print("check_1337_cancel_queued: " + e)
     if not errs:

@@ -8654,6 +8654,10 @@ uint32_t sd_card_manager_GetWriteBufferSize(void) {
  * still pending; see the body. */
 extern bool DRV_SDSPI_AbortedXferIsPending(SYS_MODULE_OBJ object);   /* #1337 */
 
+bool sd_card_manager_AbortedXferPending(void) {
+    return DRV_SDSPI_AbortedXferIsPending(DRV_SDSPI_INDEX_0);
+}
+
 bool sd_card_manager_BufferOpInFlight(void) {
     /* #1337: an aborted SD transfer the SPI driver still holds can still write
      * its receive buffer, which may be pool memory (an SD:GET read's chunk), so
@@ -8661,7 +8665,7 @@ bool sd_card_manager_BufferOpInFlight(void) {
      * both callers fail with an error at once, so a transfer that never lands
      * keeps refusing loudly instead of blocking the SCPI task. Whatever the SD
      * mode, since the transfer outlives the operation that started it. */
-    if (DRV_SDSPI_AbortedXferIsPending(DRV_SDSPI_INDEX_0)) {
+    if (sd_card_manager_AbortedXferPending()) {
         return true;
     }
     if (gpSDCardSettings == NULL) {

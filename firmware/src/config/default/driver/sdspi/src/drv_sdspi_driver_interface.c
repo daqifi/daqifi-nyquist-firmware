@@ -182,12 +182,17 @@ bool DRV_SDSPI_AbortedXferPending(DRV_SDSPI_OBJ* const dObj)
 
     for (uint8_t slot = 0; slot < DRV_SDSPI_ABORTED_XFER_SLOTS; slot++)
     {
+        /* #1424 audit r2: the slot is read INSIDE the critical section. The
+         * completion handler records a landing and frees the slot; read
+         * outside, a completion between that read and this entry left the
+         * freed handle to be asked about, "not pending" came back, and the
+         * same landing was counted twice. */
+        critState = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
         if (dObj->abortedXferHandles[slot] == DRV_SPI_TRANSFER_HANDLE_INVALID)
         {
-            continue;
+            /* empty, or freed by a landing the handler already counted */
         }
-        critState = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
-        if (!DRV_SPI_TransferIsPending(dObj->spiDrvHandle, dObj->abortedXferHandles[slot]))
+        else if (!DRV_SPI_TransferIsPending(dObj->spiDrvHandle, dObj->abortedXferHandles[slot]))
         {
             /* #1337: DRV_SPI let it go without an event to this driver (it
              * frees a transfer whose client handle no longer matches without

@@ -282,5 +282,27 @@ run_mutant detect_gate_after_consuming_the_force forced_poll_while_an_aborted_tr
 ""
 unset ALSO_OLD ALSO_NEW
 
+# M18 (#1424 audit r2): the slot read back OUTSIDE the critical section. A
+# completion between that read and the entry frees the slot, and the freed
+# handle is then counted as a second landing.
+MUTFILE=drv_sdspi_driver_interface.c
+ALSO_OLD="        critState = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+        if (dObj->abortedXferHandles[slot] == DRV_SPI_TRANSFER_HANDLE_INVALID)
+        {
+            /* empty, or freed by a landing the handler already counted */
+        }
+        else if"
+ALSO_NEW="        if (dObj->abortedXferHandles[slot] == DRV_SPI_TRANSFER_HANDLE_INVALID)
+        {
+            continue;
+        }
+        critState = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+        if"
+run_mutant slot_read_outside_the_critical_section landing_just_before_the_pending_check_enters_its_critical_section_counts_once \
+"bool DRV_SDSPI_AbortedXferPending(DRV_SDSPI_OBJ* const dObj)" \
+"bool DRV_SDSPI_AbortedXferPending(DRV_SDSPI_OBJ* const dObj)"
+unset ALSO_OLD ALSO_NEW
+MUTFILE=drv_sdspi.c
+
 echo "RESULT: $passed passed, $failures failed ($equivalent proved equivalent)"
 [ "$failures" -eq 0 ]

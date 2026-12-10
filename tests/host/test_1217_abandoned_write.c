@@ -4355,6 +4355,43 @@ TEST(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitti
     assertAbortStats(1U, 1U, 0U, 4U, 1U);
 }
 
+/* #1424 audit r2: the completion interrupt arriving between the slot's
+ * validity check and the critical section in DRV_SDSPI_AbortedXferPending. The
+ * handler records the landing and frees the slot; read outside the critical
+ * section, the task then asked DRV_SPI about the now-invalid handle, heard "not
+ * pending" and counted the same landing a second time. */
+static int gCritFireLanding;
+void sdspi1217_CritEnterHook(void)
+{
+    if (gCritFireLanding != 0)
+    {
+        gCritFireLanding = 0;
+        spiLateCompletion();
+    }
+}
+bool test1424_AbortedXferPending(void);
+
+TEST(landing_just_before_the_pending_check_enters_its_critical_section_counts_once)
+{
+    uint8_t rd[BLOCK];
+
+    bootCard();
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 1;
+    gFault.afterCmd = 17;
+    ASSERT_EQ(readOne1337(43U, rd), DRV_SDSPI_EVENT_COMMAND_ERROR);
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+    ASSERT_TRUE(DRV_SDSPI_AbortedXferIsPending(0));
+    const uint32_t before = abortStats().lateLandings;
+    gCritFireLanding = 1;
+    ASSERT_FALSE(test1424_AbortedXferPending());
+    ASSERT_EQ(gCritFireLanding, 0);                  /* the window was hit */
+    ASSERT_EQ(abortStats().lateLandings, before + 1U);
+    ASSERT_FALSE(test1424_AbortedXferPending());
+    ASSERT_EQ(abortStats().lateLandings, before + 1U);
+}
+
 /* #1424 audit r1: a FORCED detect poll (DRV_SDSPI_DetectPollExpireNow, which
  * SD:SPACe? and a negative presence check send) arriving while an aborted
  * transfer is pending. The wait state used to destroy the cadence timer and
@@ -4809,6 +4846,7 @@ int main(void)
     RUN(transfer_aborted_while_queued_behind_another_client_is_never_clocked);
     RUN(requests_while_an_aborted_transfer_is_pending_fail_at_once_without_submitting);
     RUN(forced_poll_while_an_aborted_transfer_is_pending_runs_after_it_lands);
+    RUN(landing_just_before_the_pending_check_enters_its_critical_section_counts_once);
     RUN(each_suspect_episode_in_one_boot_logs_once);
     RUN(filler_token_delivered_after_the_next_resyncs_scan_is_reported);
     RUN(requests_queued_at_the_landing_are_all_refused_whatever_their_order);

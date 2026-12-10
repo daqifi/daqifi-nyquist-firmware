@@ -4418,6 +4418,8 @@ $(SDWRITE_BIN): test_1217_abandoned_write.c test_1217_driver_uut.c test_framewor
                 $(SDSPI_DRV_SRC) $(SDSPI_IFACE_SRC) $(SDSPI_CRC_HDR) $(SDSPI_LOCAL_HDR) $(SDSPI_PUBLIC_HDR) \
                 $(SDWRITE_STUBS) check_1217_mount_gate.py check_1235_rx_buffer_writes.py $(SD_BENCH_SRC) $(RECIPES) \
                 check_1337_cancel_queued.py hash_function.py $(CDEF) \
+                ../../firmware/src/services/SCPI/SCPIInterface.c \
+                ../../firmware/src/services/sd_card_services/sd_card_manager.c \
                 ../../firmware/src/config/default/driver/spi/src/drv_spi.c \
                 ../../firmware/src/config/default/driver/spi/drv_spi.h
 	@python3 check_1217_mount_gate.py --source $(SD_BENCH_SRC) >/dev/null \
@@ -5362,13 +5364,19 @@ $(SPIBUS1337_BIN): test_1337_spibus_stats_budget.head.c test_1337_spibus_stats_b
 
 $(BOIF1337_BIN): test_1337_buffer_op_in_flight.head.c test_1337_buffer_op_in_flight.tail.c \
                  test_framework.h $(SD_MANAGER_SRC) $(RECIPES)
-	@sed -n '/^bool sd_card_manager_BufferOpInFlight(void) {/,/^}/p' $(SD_MANAGER_SRC) > $@.body; \
+	@# #1424 audit r2: BufferOpInFlight asks the driver through
+	@# sd_card_manager_AbortedXferPending(), so that helper is extracted too.
+	@sed -n -e '/^bool sd_card_manager_AbortedXferPending(void) {/,/^}/p' \
+	        -e '/^bool sd_card_manager_BufferOpInFlight(void) {/,/^}/p' $(SD_MANAGER_SRC) > $@.body; \
 	 lines=`wc -l < $@.body | tr -d ' '`; \
 	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
-	 test "$$lines" -ge 5 && test "$$lines" -le 80 && test "$$last" = "}" \
-	  || { echo "ERROR: could not extract sd_card_manager_BufferOpInFlight() from"; \
+	 grep -q '^bool sd_card_manager_AbortedXferPending(void) {' $@.body && \
+	 grep -q '^bool sd_card_manager_BufferOpInFlight(void) {' $@.body && \
+	 test "$$lines" -ge 8 && test "$$lines" -le 90 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract sd_card_manager_AbortedXferPending() and"; \
+	       echo "       sd_card_manager_BufferOpInFlight() from"; \
 	       echo "       $(SD_MANAGER_SRC): got $$lines lines ending in '$$last'."; \
-	       echo "       The range is its signature through the next column-0 '}'."; \
+	       echo "       Each range is its signature through the next column-0 '}'."; \
 	       rm -f $@.body; exit 1; }; \
 	 cat test_1337_buffer_op_in_flight.head.c $@.body test_1337_buffer_op_in_flight.tail.c > $@.gen.c; \
 	 rm -f $@.body; \

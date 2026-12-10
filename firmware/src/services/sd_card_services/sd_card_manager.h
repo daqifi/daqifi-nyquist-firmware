@@ -686,6 +686,13 @@ bool sd_card_manager_WriteIsStreamingLog(void);
     bool sd_card_manager_BufferOpInFlight(void);
 
     /**
+     * @brief #1337: is an SD transfer the driver's watchdog gave up on still
+     * pending in the SPI driver? Its DMA can still write its receive buffer,
+     * which may be streaming-pool memory (an SD:GET read's chunk).
+     */
+    bool sd_card_manager_AbortedXferPending(void);
+
+    /**
      * @brief #703: non-blocking acquire of the SD op mutex around a buffer swap.
      *
      * The streaming partitioner calls this immediately before it re-partitions

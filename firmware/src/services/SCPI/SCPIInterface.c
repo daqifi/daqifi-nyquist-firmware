@@ -9152,6 +9152,20 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
         return false;
     }
 
+    /* #1337 (#1424 audit r2): the entry check is fail-fast for an aborted
+     * transfer too. Between it and the lock, an SD:GET on the other SCPI task
+     * can start a read into the SD circular buffer, have the watchdog abandon
+     * it, and release the lock with its DMA still pending; re-carving the pool
+     * then hands memory that DMA can still write to another consumer. So it is
+     * rechecked with the lock held: no read can start while we hold it, and
+     * the driver records an abandoned transfer before the requester sees its
+     * error, so before that operation can release the lock. */
+    if (sd_card_manager_AbortedXferPending()) {
+        LOG_E("PrepareStreamingBuffers: refused - aborted SD transfer still pending (#1337)");
+        sd_card_manager_UnlockBuffer();
+        return false;
+    }
+
     /* #1279: UsbCdc_SetWriteBuffer below resets its ring, discarding any reply
      * still queued in it (the WiFi swap re-queues its ring's bytes since #1223,
      * but only as many as fit its staging buffer and the new slice). An idle
