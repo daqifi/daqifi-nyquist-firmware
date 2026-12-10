@@ -8823,6 +8823,11 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	@# path (streaming.c is not host-compilable; see the script's header).
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py --self-test >/dev/null
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py ../../firmware/src/services/streaming.c
+	@# #1419: SD:INFO? must END with CrcOn,Resyncs -- released daqifi-core
+	@# builds read the CRC flag from the end of the reply. Runs the REAL
+	@# snprintf from SCPI_StorageSDInfo; --self-test also kills 3 mutants.
+	@$(PYTHON) check_1419_sdinfo_field_order.py --self-test >/dev/null \
+	  || { $(PYTHON) check_1419_sdinfo_field_order.py --self-test; exit 1; }
 	./$(USECALTYPE_BIN)
 	./$(DACREINIT_BIN)
 	./$(CALFINITE_BIN)
