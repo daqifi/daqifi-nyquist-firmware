@@ -32,6 +32,7 @@
  * definition, not restated here. */
 #include "Util/SdManifest.h"
 #include "Util/SdDefaultName.h"   /* #1426: SdFile_DefaultRestorable */
+#include "Util/SdReplyFraming.h"   /* #1399: listing timeout framing */
 #include "services/streaming.h"
 #include "SCPIInterface.h"
 #include "../sd_card_services/sd_card_manager.h"
@@ -2318,6 +2319,13 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
      * comment (parser.c) for the other half of this mechanism. */
     context->interface->write(context, "", 0);
 
+    /* #1399: this listing's framing record starts empty. Safe to clear here:
+     * the claim and the IsBusy() refusal above mean no other reply is in
+     * flight, and the SD task cannot write a byte of THIS one until `mode`
+     * is set below. The generation it returns is how the timeout finds this
+     * listing's record even if another listing has reset it since. */
+    const uint32_t framingGen = sd_reply_FramingReset();
+
     // Set mode to LIST_DIRECTORY and let sd_card_manager handle it
     const bool listOverTcp = wifi_tcp_server_ContextIsTcp(context);   /* #598 */
     pSDCardRuntimeConfig->replyTarget = listOverTcp
@@ -2341,27 +2349,26 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
         LOG_E("SD:LIST? - Operation timeout\r\n");
         pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
         sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
-        /* #1115 round 2 (Qodo, "Early SD timeouts add a blank line"): do NOT
-         * force line_open here. A round-1 cut of this fix did, reasoning
-         * that the pump above may have drained partial, unterminated
-         * listing bytes before the timeout fired -- true, but ALSO true
-         * when the timeout fires before sd_card_manager_DataReadyCB() ever
-         * ran a single time (the SD task never picked the request up at
-         * all), in which case forcing line_open = TRUE fabricates "the wire
-         * is open" and makes SCPI_ErrorPush()'s SCPI_ErrorEmit() (error.c)
-         * prepend a spurious blank CRLF before the error -- the exact
-         * defect class #1003/#1010 exists to eliminate, now self-inflicted
-         * on a path this same round added. Nothing exposes a byte-delivered
-         * count to check instead (sd_card_manager.c has no such counter),
-         * so leave line_open exactly as it already is: nothing from THIS
-         * bypass write path ever touches it (that is finding 0's whole
-         * premise), so it still accurately reflects whatever the PRECEDING
-         * unit in this compound message left behind. The narrower residual
-         * this accepts -- a large listing that streams real bytes for a
-         * while and then stalls right at the 10 s boundary loses its own
-         * closing CRLF before the error text -- is the pre-#1115 behavior
-         * for this exact branch (line_open did not exist here before this
-         * PR) and is not one of this round's four confirmed findings. */
+        /* #1399: frame the error against what actually reached the wire.
+         * The listing's bytes went out past the funnel, so line_open has not
+         * followed them; sd_card_manager_DataReadyCB() recorded the line
+         * state of the bytes the transport accepted instead.
+         *  - Nothing accepted (the SD task never got to the listing): leave
+         *    the state alone. Forcing line_open = TRUE here would make
+         *    SCPI_ErrorEmit() (error.c) prepend a spurious blank line, which
+         *    is the #1115 round-2 finding.
+         *  - Accepted, last byte LF: the line is closed; no lead.
+         *  - Accepted, stalled mid-entry: the line is open, so the error
+         *    starts on a line of its own instead of being glued onto the
+         *    half-written entry (the residual #1115 had to accept).
+         * Clearing the mode does not stop a listing in progress, so the
+         * record is read by closing it: the SD task writes nothing more of
+         * this listing (its next attempt aborts it), and the record is final
+         * when read -- no listing byte can land between it and the error. */
+        SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen),
+                                        &context->line_open,
+                                        &context->unit_output,
+                                        &context->msg_payload);
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
         goto __exit_point;

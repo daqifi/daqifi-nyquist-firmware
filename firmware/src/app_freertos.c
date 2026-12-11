@@ -11,6 +11,7 @@
 #include "services/DaqifiPB/NanoPB_Encoder.h"
 #include "services/wifi_services/wifi_manager.h"
 #include "Util/SpiBusHealth.h"
+#include "Util/SdReplyFraming.h"   /* #1399 */
 #include "services/sd_card_services/sd_card_manager.h"
 #include "HAL/DIO.h"
 #include "HAL/UserIC/UserIC.h"
@@ -227,6 +228,71 @@ static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t l
     return wifi_tcp_server_WriteBufferFor(generation, data, len);
 }
 
+/* #1399: see app_freertos.h. Aligned words, each stored whole (atomic on the
+ * PIC32MZ), so no critical section is needed. The SD task writes the flags of
+ * gSdReplyFraming while a listing runs; the reset, from the SCPI task that
+ * armed the listing, writes it and gSdReplyFramingPrev while no listing runs
+ * (the claim); sd_reply_FramingClose() sets gSdReplyFramingClosed and the
+ * reset clears it. */
+static volatile uint32_t gSdReplyFraming = 0u;
+static volatile uint32_t gSdReplyFramingPrev = 0u;
+static volatile uint32_t gSdReplyFramingClosed = 0u;
+
+/* How long the reader waits out a write attempt in flight. A USB attempt is
+ * one non-blocking ring write (its mutex is taken with no wait). A TCP attempt
+ * can also flush the ring through the WINC driver, whose send path polls and
+ * sleeps while the module allocates a buffer (#1399 audit r4), so an attempt
+ * can last far longer than one ring copy. The bound covers that; past it the
+ * reader does not guess the attempt's outcome (sd_reply_FramingClose). The
+ * caller is already a 10 s listing timeout, so a second more costs little. */
+#define SD_REPLY_FRAMING_SETTLE_TICKS 1000u
+
+uint32_t sd_reply_FramingReset(void) {
+    const uint32_t cur = gSdReplyFraming;
+    const uint32_t gen = SdReplyFraming_NextGen(cur);
+    /* #1399 audit r5: a closed generation must not outlive its listing -- the
+     * counter wraps, and a stale close would abort a later listing that reuses
+     * the generation. No listing runs here (the claim), so nothing it closed
+     * is still being read for. */
+    gSdReplyFramingClosed = 0u;
+    /* prev before cur: a reader that sees the new generation in cur and reads
+     * prev afterwards finds the word it replaced (Util/SdReplyFraming.h). */
+    gSdReplyFramingPrev = cur;
+    gSdReplyFraming = gen << SD_REPLY_FRAMING_GEN_SHIFT;
+    return gen;
+}
+
+uint32_t sd_reply_FramingClose(uint32_t gen) {
+    /* #1399 audit r3: close first, so no attempt that starts from here on
+     * writes a byte of this listing (Util/SdReplyFraming.h, CLOSED). */
+    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);
+    /* #1399 audit r1: wait until no write attempt is in flight, so the word
+     * covers every byte the transport has accepted. The SD task runs while we
+     * sleep: from the USB task (priority 7) a clear BUSY means the SD task is
+     * not mid-attempt, as it cannot run while we do; from app_WifiTask
+     * (priority 2) the SD task completes an attempt before we run again unless
+     * it blocks inside it, and then BUSY is still set. While we sleep, this
+     * listing can end and another arm and reset the word (audit r2), so the
+     * choice is by generation. If the bound expires with the attempt still in
+     * flight, its outcome is unknown, and SdReplyFraming_Unsettled() answers
+     * "open" (audit r4): at worst a blank line before the error, never the
+     * error glued onto an entry. The close above stops anything after it. */
+    uint32_t flags = 0u;
+    for (uint32_t i = 0u; i < SD_REPLY_FRAMING_SETTLE_TICKS; i++) {
+        const uint32_t cur = gSdReplyFraming;
+        const uint32_t prev = gSdReplyFramingPrev;
+        if (SdReplyFraming_Settled(cur, prev, gen, &flags)) {
+            return flags;
+        }
+        vTaskDelay(1);
+    }
+    LOG_E("[SD] LIST timeout: reply attempt still in flight after %u ticks",
+          (unsigned)SD_REPLY_FRAMING_SETTLE_TICKS);
+    const uint32_t cur = gSdReplyFraming;
+    const uint32_t prev = gSdReplyFramingPrev;
+    return SdReplyFraming_Unsettled(cur, prev, gen);
+}
+
 /* fw#1265: returns the number of bytes the transport accepted (see the
  * declaration). Every `return` below only reports what already happened; no
  * write, retry or abort decision changed. */
@@ -256,6 +322,7 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
      * measured) into the successor's fresh ring. The write itself re-checks
      * under the ring's mutex (wifi_tcp_server_WriteBufferFor). */
     const uint32_t replyGeneration = toTcp ? pSet->replyGeneration : 0u;
+    const bool isList = (mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY);   /* #1399 */
     size_t transferredLength = 0;
     uint32_t retryCount = 0;
 
@@ -280,10 +347,28 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
 
         const char *chunk = (const char *) pDataBuff + transferredLength;
         size_t bytesWritten;
+        /* #1399: a listing's framing record (Util/SdReplyFraming.h). BUSY from
+         * before the write until the store that publishes what it accepted,
+         * so a timeout cannot read a word that lags the ring; and a listing
+         * whose timeout has closed it writes nothing more, so nothing follows
+         * the timeout's snapshot. Listings only: a GET is not framed this way
+         * and must not touch a timed-out listing's record. */
+        if (isList) {
+            gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;
+            if (SdReplyFraming_IsClosed(gSdReplyFramingClosed, gSdReplyFraming)) {
+                gSdReplyFraming = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+                sd_card_manager_AbortTransfer();
+                return transferredLength;
+            }
+        }
         if (toTcp) {
             bytesWritten = sd_reply_write_tcp(replyGeneration, chunk, toSend);
         } else {
             bytesWritten = sd_reply_write_usb(chunk, toSend);
+        }
+        if (isList) {
+            gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,
+                                                          bytesWritten);
         }
 
         if (bytesWritten > 0) {

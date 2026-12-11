@@ -169,6 +169,8 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
 size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 size_t SCPI_WriteBinary(scpi_t * context, const void * data, size_t len);
 #include "gen_1003_track_line_open.h"
+/* #1399: the listing-timeout reconcile the device runs, compiled as is. */
+#include "../../firmware/src/Util/SdReplyFraming.h"
 
 /* ---- minimal scpi_interface_t: mirrors the #1003/#1010 fix's transport
  * side (SCPI_USB_Write/SCPI_TCP_Write + SCPI_FlushPendingDelimiter +
@@ -461,8 +463,48 @@ static scpi_result_t TestBypassTimeoutQuery(scpi_t * context) {
      * unconditionally, fabricating "the wire is open" and making the
      * SCPI_ErrorPush() below prepend a spurious blank CRLF. */
     context->interface->write(context, "", 0);
+    /* #1399: the real timeout branch now reconciles through the shared
+     * helper; with no byte accepted the word is 0 and it changes nothing. */
+    SdReplyFraming_ReconcileTimeout(0u, &context->line_open,
+                                    &context->unit_output,
+                                    &context->msg_payload);
     SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     return SCPI_RES_ERR;
+}
+
+/* #1399: a listing that delivered part of itself, then timed out. Mirrors
+ * SCPI_StorageSDListDir()'s timeout branch with bytes accepted: the entry
+ * flush, the bypass bytes straight into the capture (as DataReadyCB writes
+ * them into the ring), the word DataReadyCB records for them
+ * (SdReplyFraming_AfterAccept), then the shared reconcile and the error. */
+#define TEST_STALL_MIDENTRY "DAQiFi/a.csv\r\nDAQiFi/b.c"
+#define TEST_STALL_ATLINE   "DAQiFi/a.csv\r\n"
+
+static scpi_result_t TestBypassStall(scpi_t * context, const char * bytes) {
+    context->interface->write(context, "", 0);
+    WriteCapture * cap = (WriteCapture *) context->user_context;
+    size_t n = strlen(bytes);
+    if (cap != NULL) {
+        if (cap->len + n > CAPTURE_SIZE) {
+            n = CAPTURE_SIZE - cap->len;
+        }
+        memcpy(cap->data + cap->len, bytes, n);
+        cap->len += n;
+    }
+    SdReplyFraming_ReconcileTimeout(SdReplyFraming_AfterAccept(bytes, n),
+                                    &context->line_open,
+                                    &context->unit_output,
+                                    &context->msg_payload);
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+    return SCPI_RES_ERR;
+}
+
+static scpi_result_t TestBypassStallMidEntryQuery(scpi_t * context) {
+    return TestBypassStall(context, TEST_STALL_MIDENTRY);
+}
+
+static scpi_result_t TestBypassStallAtLineQuery(scpi_t * context) {
+    return TestBypassStall(context, TEST_STALL_ATLINE);
 }
 
 #define TEST_QUEUEONLY_REPLY "0,0,START_REFUSED,0,0\r\n"
@@ -516,6 +558,8 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:PARTIALERR?", .callback = TestPartialErrQuery},
     {.pattern = "TEST:BYPASS?", .callback = TestBypassQuery},
     {.pattern = "TEST:BYPASSTIMEOUT?", .callback = TestBypassTimeoutQuery},
+    {.pattern = "TEST:STALLMID?", .callback = TestBypassStallMidEntryQuery},
+    {.pattern = "TEST:STALLLINE?", .callback = TestBypassStallAtLineQuery},
     {.pattern = "TEST:TERMFAIL?", .callback = TestTerminatedFailQuery},
     {.pattern = "TEST:NOWRITE?", .callback = TestNoWriteQuery},
     {.pattern = "TEST:LOGCLEAR", .callback = TestLogClearSet},
@@ -805,6 +849,118 @@ TEST(bypass_timeout_after_a_success_carries_the_disclosed_stray_separator) {
      * Pinned here so it is a known, asserted state rather than an
      * unexamined one. */
     ASSERT_CAPTURE_EQ("OK;\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+/* ---- #1399: a timeout AFTER part of the listing reached the wire ------- */
+
+TEST(bypass_timeout_mid_entry_starts_the_error_on_its_own_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:STALLMID?");
+
+    /* The listing stalled inside an entry. Before #1399 line_open was left
+     * FALSE here and the error was glued on: "...DAQiFi/b.c**ERROR: ...". */
+    ASSERT_CAPTURE_EQ(TEST_STALL_MIDENTRY "\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(bypass_timeout_at_a_line_end_adds_no_blank_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:STALLLINE?");
+
+    /* The last accepted byte was LF: the line is closed, so no lead. */
+    ASSERT_CAPTURE_EQ(TEST_STALL_ATLINE "**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(bypass_timeout_mid_entry_after_a_predecessor) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "*OK?;TEST:STALLMID?");
+
+    /* The ';' the predecessor armed goes out at the entry flush, ahead of the
+     * listing; the error then starts its own line after the partial entry. */
+    ASSERT_CAPTURE_EQ("OK;" TEST_STALL_MIDENTRY "\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+/* #1399 audit r1: the word the SD task publishes after one write attempt.
+ * BUSY is cleared by that store whatever was accepted; accepted bytes replace
+ * the line state; a refused attempt keeps the state from before it. The
+ * audit's case: a closed line, then the end marker accepted -- the published
+ * word must say OPEN, or the error glues onto "__END_OF_LIST__ OK". */
+TEST(bypass_publish_after_an_attempt) {
+    const uint32_t D = SD_REPLY_FRAMING_DELIVERED, O = SD_REPLY_FRAMING_LINE_OPEN,
+                   B = SD_REPLY_FRAMING_BUSY;
+    const char *marker = TEST_BYPASS_PAYLOAD;
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | B, marker, strlen(marker)), D | O);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | O | B, TEST_STALL_ATLINE,
+                                          strlen(TEST_STALL_ATLINE)), D);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | O | B, marker, 0u), D | O);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | B, marker, 0u), D);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(B, marker, 0u), 0u);
+    /* The listing's generation survives every attempt. */
+    const uint32_t G = 5u << SD_REPLY_FRAMING_GEN_SHIFT;
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(G | D | B, marker, strlen(marker)), G | D | O);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(G | D | O | B, marker, 0u), G | D | O);
+}
+
+/* #1399 audit r2: the reader picks its own listing's word by generation. The
+ * audit's case: the reader slept out BUSY, the listing ended open, and a
+ * second listing reset the word -- the answer must come from `prev`. */
+TEST(bypass_reader_selects_by_generation) {
+    const uint32_t D = SD_REPLY_FRAMING_DELIVERED, O = SD_REPLY_FRAMING_LINE_OPEN,
+                   B = SD_REPLY_FRAMING_BUSY, S = SD_REPLY_FRAMING_GEN_SHIFT;
+    uint32_t f = 0xEEu;
+    /* own word, settled */
+    ASSERT_TRUE(SdReplyFraming_Settled((7u << S) | D | O, 0u, 7u, &f));
+    ASSERT_EQ(f, D | O);
+    /* own word, attempt in flight: not settled, *flags untouched */
+    f = 0xEEu;
+    ASSERT_TRUE(!SdReplyFraming_Settled((7u << S) | D | B, 0u, 7u, &f));
+    ASSERT_EQ(f, 0xEEu);
+    /* reset by a newer listing: the replaced word answers */
+    ASSERT_TRUE(SdReplyFraming_Settled(8u << S, (7u << S) | D | O, 7u, &f));
+    ASSERT_EQ(f, D | O);
+    ASSERT_TRUE(SdReplyFraming_Settled(8u << S, (7u << S) | D, 7u, &f));
+    ASSERT_EQ(f, D);
+    /* two newer listings: nothing known, frame as nothing delivered */
+    ASSERT_TRUE(SdReplyFraming_Settled(9u << S, (8u << S) | D | O, 7u, &f));
+    ASSERT_EQ(f, 0u);
+    /* the newer listing's own BUSY does not hold up an older reader */
+    ASSERT_TRUE(SdReplyFraming_Settled((8u << S) | B, (7u << S) | D, 7u, &f));
+    ASSERT_EQ(f, D);
+    /* generations advance and wrap without reaching the flag bits */
+    ASSERT_EQ(SdReplyFraming_NextGen(7u << S), 8u);
+    ASSERT_EQ(SdReplyFraming_NextGen(0xFFFFFF00u | D | O), 0u);
+}
+
+/* #1399 audit r3: a closed generation stops its own listing's writer and no
+ * other. The zero-initialised closed word closes nothing, not even gen 0. */
+TEST(bypass_close_is_per_generation) {
+    const uint32_t D = SD_REPLY_FRAMING_DELIVERED, O = SD_REPLY_FRAMING_LINE_OPEN,
+                   B = SD_REPLY_FRAMING_BUSY, S = SD_REPLY_FRAMING_GEN_SHIFT;
+    const uint32_t closed7 = SdReplyFraming_ClosedWord(7u);
+    ASSERT_TRUE(SdReplyFraming_IsClosed(closed7, (7u << S) | B));
+    ASSERT_TRUE(SdReplyFraming_IsClosed(closed7, (7u << S) | D | O | B));
+    ASSERT_TRUE(!SdReplyFraming_IsClosed(closed7, (8u << S) | B));
+    ASSERT_TRUE(!SdReplyFraming_IsClosed(closed7, (6u << S) | B));
+    ASSERT_TRUE(!SdReplyFraming_IsClosed(0u, 0u | B));
+    ASSERT_TRUE(SdReplyFraming_IsClosed(SdReplyFraming_ClosedWord(0u), 0u | B));
+}
+
+/* #1399 audit r4: past the wait, an attempt still in flight has an unknown
+ * outcome; the answer is "delivered, open" -- the error then starts its own
+ * line whatever was accepted -- never the stale published flags. */
+TEST(bypass_unsettled_attempt_answers_open) {
+    const uint32_t D = SD_REPLY_FRAMING_DELIVERED, O = SD_REPLY_FRAMING_LINE_OPEN,
+                   B = SD_REPLY_FRAMING_BUSY, S = SD_REPLY_FRAMING_GEN_SHIFT;
+    /* the audit's case: last published closed, attempt in flight */
+    ASSERT_EQ(SdReplyFraming_Unsettled((7u << S) | D | B, 0u, 7u), D | O);
+    ASSERT_EQ(SdReplyFraming_Unsettled((7u << S) | B, 0u, 7u), D | O);
+    /* settled: the real flags, including "nothing delivered" and "closed" */
+    ASSERT_EQ(SdReplyFraming_Unsettled((7u << S) | D, 0u, 7u), D);
+    ASSERT_EQ(SdReplyFraming_Unsettled(7u << S, 0u, 7u), 0u);
+    /* reset by a newer listing whose own attempt is in flight: still ours */
+    ASSERT_EQ(SdReplyFraming_Unsettled((8u << S) | B, (7u << S) | D, 7u), D);
 }
 
 /* ---- findings 1 and 2: an empty successful query loses its own
@@ -1438,6 +1594,13 @@ int main(void) {
     RUN(bypass_writer_as_only_unit_is_unaffected);
     RUN(bypass_timeout_with_no_bytes_delivered_has_no_blank_line);
     RUN(bypass_timeout_after_a_success_carries_the_disclosed_stray_separator);
+    RUN(bypass_timeout_mid_entry_starts_the_error_on_its_own_line);
+    RUN(bypass_timeout_at_a_line_end_adds_no_blank_line);
+    RUN(bypass_timeout_mid_entry_after_a_predecessor);
+    RUN(bypass_publish_after_an_attempt);
+    RUN(bypass_reader_selects_by_generation);
+    RUN(bypass_close_is_per_generation);
+    RUN(bypass_unsettled_attempt_answers_open);
     RUN(empty_successful_query_keeps_its_own_separator_slot);
     RUN(empty_successful_query_as_last_unit_still_gets_leading_separator);
     RUN(payload_after_partial_error_keeps_next_units_separator);
