@@ -18,6 +18,7 @@ Exit 0 = baseline green and every mutant killed; 1 = red baseline or survivor;
 2 = could not build or apply something (never a pass).
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -142,9 +143,45 @@ def funcs_text():
     return "\n\n".join(parts)
 
 
+def stale_rx_clear_problems(src):
+    """#1428 r7: after a successful AdmitAccepted, the accept case clears the
+    previous connection's RECV notification BEFORE it arms the new client's
+    recv(). Read with comments removed, so a commented-out clear fails."""
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", " ", src, flags=re.S)
+    admit = code.find(MANAGER_REQUIRED[0])
+    if admit < 0:
+        return ["wifi_manager.c: the AdmitAccepted check is missing"]
+    clear = code.find("gTcpRxPending = false;", admit)
+    arm = code.find("recv(", admit)
+    if clear < 0 or arm < 0 or not clear < arm:
+        return ["wifi_manager.c: the accept case must clear gTcpRxPending "
+                "after a successful AdmitAccepted and before its recv() "
+                "(#1428 r7)"]
+    return []
+
+
+def stale_rx_self_test():
+    good = ("if (!wifi_tcp_server_AdmitAccepted(pAcceptMessage->sock)) {\n"
+            "    break;\n}\n// gTcpRxPending = false; (comment)\n"
+            "gTcpRxPending = false;\nrecv(sock, buf, n, 0);\n")
+    cases = (("expected shape", good, True),
+             ("clear removed", good.replace("\ngTcpRxPending = false;", ""), False),
+             ("clear after the recv",
+              good.replace("gTcpRxPending = false;\nrecv(sock, buf, n, 0);",
+                           "recv(sock, buf, n, 0);\ngTcpRxPending = false;"), False),
+             ("clear only in a comment",
+              good.replace("\ngTcpRxPending = false;\nrecv", "\nrecv"), False))
+    return [label for label, text, ok in cases
+            if (not stale_rx_clear_problems(text)) != ok]
+
+
 def check_manager():
     src = read(MANAGER)
     problems = []
+    bad = stale_rx_self_test()
+    if bad:
+        raise Refused("stale-RX pin failed its own self-test: %s" % bad)
+    problems += stale_rx_clear_problems(src)
     for text in MANAGER_REQUIRED:
         if src.count(text) != 1:
             problems.append("wifi_manager.c: %r found %d times, need 1"

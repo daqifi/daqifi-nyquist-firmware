@@ -743,6 +743,16 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 if (!wifi_tcp_server_AdmitAccepted(pAcceptMessage->sock)) {
                     break;
                 }
+                // #1428 r7: a RECV notification still pending here belongs to
+                // the previous connection (CloseClientSocket zeroed its
+                // length on both the adopt and the empty-slot path). Left
+                // set, WifiTask would consume it and run a zero-length
+                // ProcessReceivedBuff -- which writes readBuffer[0] -- while
+                // the recv() armed below may be copying the new client's
+                // first chunk into that buffer. WifiTask (higher priority)
+                // checks and clears the flag with nothing blocking between,
+                // so it is never mid-consume when this task runs.
+                gTcpRxPending = false;
                 LOG_D("Connection from %s:%d\r\n", inet_ntop(AF_INET, &pAcceptMessage->strAddr.sin_addr.s_addr, s, sizeof (s)), pAcceptMessage->strAddr.sin_port);
                 recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
 
