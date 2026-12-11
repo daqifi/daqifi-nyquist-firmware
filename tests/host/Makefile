@@ -8656,6 +8656,9 @@ TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.
                       ../../firmware/src/app_freertos.c
 # #1401: the scaffold includes the real SCPIGateValue.h for the
 # parameter-count predicate SCPI_DispatchEnter now calls.
+# Defined here, before its first use: make expands a prerequisite list when it
+# READS the rule, so a later definition would leave this one empty.
+GATEVALUE1401_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
 $(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(GATEVALUE1401_HDR) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
 
@@ -8668,7 +8671,6 @@ $(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c t
 # .tag changes no gate decision. check_1401_param_bound.py publishes the binary
 # only after every mutant (12) is killed.
 PARAMBOUND1401_BIN := run_1401_param_bound_tests
-GATEVALUE1401_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
 $(PARAMBOUND1401_BIN): check_1401_param_bound.py test_1401_param_bound.scaffold.c test_framework.h hash_function.py $(CDEF) $(SCPI_IFACE_SRC) $(GATEVALUE1401_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
 	python3 check_1401_param_bound.py --out $(PARAMBOUND1401_BIN)
 
