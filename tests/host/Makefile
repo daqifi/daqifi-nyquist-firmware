@@ -867,6 +867,21 @@ $(IDLE1443_BIN): test_1443_adc_idle_rearm.c test_framework.h $(FW_UTIL)/AdcIdleR
 	  || { python3 check_1443_idle_rearm_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(IDLE1443_BIN) test_1443_adc_idle_rearm.c
 
+# #1443(b): MEAS:VOLT:DC? reports an enabled, never-converted slot as the
+# SCPI not-a-number value. Compiles the REAL Util/MeasSlot.h.
+# check_1443b_meas_slot_wiring.py runs in the recipe and pins that the
+# "converted" flag is set only by BoardData_Set(AIN_LATEST), inside its
+# critical section in both the ISR and task branch, cleared only at init, and
+# that both MEAS forms decide through it; its --self-test kills 12 mutants.
+MEAS1443B_BIN := run_1443b_tests
+
+$(MEAS1443B_BIN): test_1443b_meas_slot.c test_framework.h $(FW_UTIL)/MeasSlot.h check_1443b_meas_slot_wiring.py check_1427_mask_width_wiring.py ../../firmware/src/state/data/BoardData.c $(FW_ADC_SCPI) $(RECIPES)
+	@python3 check_1443b_meas_slot_wiring.py --self-test >/dev/null \
+	  || { python3 check_1443b_meas_slot_wiring.py --self-test; exit 1; }
+	@python3 check_1443b_meas_slot_wiring.py >/dev/null \
+	  || { python3 check_1443b_meas_slot_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(MEAS1443B_BIN) test_1443b_meas_slot.c
+
 # #1434: CONFigure:ADC:SINGleend <mask> refuses a bit its query cannot report.
 # check_1434_singleend_mask.py extracts the REAL AdcSingleEndReportableMask from
 # SCPIADC.c, compiles it against the REAL Util/AdcEnableMask.h, runs the cases
@@ -8984,7 +8999,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -9067,6 +9082,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(DEFNAME1366_BIN)
 	./$(MASK1427_BIN)
 	./$(IDLE1443_BIN)
+	./$(MEAS1443B_BIN)
 	./$(SINGLE1434_BIN)
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
@@ -9694,7 +9710,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

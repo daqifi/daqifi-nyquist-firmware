@@ -541,6 +541,10 @@ on:
       # or its call site would not trigger this job, and the gate guarding them
       # would never run -- "a green gate constrains only what the gate runs".
       - 'firmware/src/state/data/AInSample.c'
+      # #1443(b): run_1443b_tests' recipe (check_1443b_meas_slot_wiring.py)
+      # pins that BoardData_Set sets the MEAS "converted" flag inside its
+      # critical section and that init clears it.
+      - 'firmware/src/state/data/BoardData.c'
       - 'firmware/src/services/streaming.c'
       - 'firmware/src/services/DaqifiPB/NanoPB_Encoder.c'
       - 'firmware/src/services/streaming.h'
@@ -704,6 +708,10 @@ on:
       - 'firmware/src/state/data/AOutSample.h'
       # #1231: see the matching entry under pull_request above.
       - 'firmware/src/state/data/AInSample.c'
+      # #1443(b): run_1443b_tests' recipe (check_1443b_meas_slot_wiring.py)
+      # pins that BoardData_Set sets the MEAS "converted" flag inside its
+      # critical section and that init clears it.
+      - 'firmware/src/state/data/BoardData.c'
       - 'firmware/src/services/streaming.c'
       - 'firmware/src/services/DaqifiPB/NanoPB_Encoder.c'
       - 'firmware/src/services/streaming.h'
