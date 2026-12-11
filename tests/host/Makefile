@@ -838,13 +838,16 @@ $(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnabl
 # idle MEAS:VOLT:DC? and the SYST:INFo? rails stay live (before #1443 a module
 # went BUSY after its one idle conversion per power-up and never came back).
 # Compiles the REAL Util/AdcIdleRearm.h; its CONTROL row runs main's rule and
-# must see exactly one trigger. check_1443_idle_rearm_wiring.py runs in the
-# recipe and pins ADC.c's call order and the single-writer completion
-# sequences; its --self-test proves the pin fires on eight mutants.
+# must see exactly one trigger, and its session model has a CONTROL row per
+# hazard (START leak, STOP retrigger, split admission). The wiring check runs
+# in the recipe and pins the atomic admission in ADC_Tasks, the START/STOP
+# drain placement in streaming.c and the single-writer completion sequences;
+# its --self-test proves the pin fires on twenty mutants.
 FW_HAL_ADC := ../../firmware/src/HAL/ADC.c
+FW_1443_SRCS := $(FW_HAL_ADC) ../../firmware/src/services/streaming.c ../../firmware/src/HAL/ADC/MC12bADC.c ../../firmware/src/HAL/ADC/AD7609.c
 IDLE1443_BIN := run_1443_tests
 
-$(IDLE1443_BIN): test_1443_adc_idle_rearm.c test_framework.h $(FW_UTIL)/AdcIdleRearm.h check_1443_idle_rearm_wiring.py check_1427_mask_width_wiring.py $(FW_HAL_ADC) $(RECIPES)
+$(IDLE1443_BIN): test_1443_adc_idle_rearm.c test_framework.h $(FW_UTIL)/AdcIdleRearm.h check_1443_idle_rearm_wiring.py check_1427_mask_width_wiring.py $(FW_1443_SRCS) $(RECIPES)
 	@python3 check_1443_idle_rearm_wiring.py --self-test >/dev/null \
 	  || { python3 check_1443_idle_rearm_wiring.py --self-test; exit 1; }
 	@python3 check_1443_idle_rearm_wiring.py >/dev/null \
