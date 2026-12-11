@@ -804,10 +804,20 @@ SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 # lesson, which cost two review rounds there).
 # #1366: the default-name walk. Compiles the REAL Util/SdDefaultName.h, the
 # header sd_card_manager.c's open path calls; only the four filesystem
-# questions are faked. Header-only, so no generated extract and no pin.
+# questions are faked. Header-only, so no generated extract.
+# #1426: the same binary tests SdFile_DefaultRestorable, which SD:FILE asks
+# before restoring the default-name mode. check_1426_sdfile_default_wiring.py
+# runs in this recipe and pins that the setter asks it (post-strip name, the
+# walk's own base and bound) before committing anything, refuses a malformed
+# flag instead of reading it as omitted,
+# commits the flag with the name, and that SD:FILE? reports it.
 DEFNAME1366_BIN := run_1366_tests
 
-$(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefaultName.h $(FW_UTIL)/SdPartScan.h $(FW_UTIL)/SdManifest.h $(RECIPES)
+$(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefaultName.h $(FW_UTIL)/SdPartScan.h $(FW_UTIL)/SdManifest.h check_1426_sdfile_default_wiring.py $(SD_BENCH_SRC) $(SD_MANAGER_SRC) $(RECIPES)
+	@python3 check_1426_sdfile_default_wiring.py --self-test >/dev/null \
+	  || { python3 check_1426_sdfile_default_wiring.py --self-test; exit 1; }
+	@python3 check_1426_sdfile_default_wiring.py >/dev/null \
+	  || { python3 check_1426_sdfile_default_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DEFNAME1366_BIN) test_1366_default_name.c
 
 # #1427: the ENAble:VOLTage:DC <mask> range. Compiles the REAL

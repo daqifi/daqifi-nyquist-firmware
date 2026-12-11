@@ -333,6 +333,73 @@ TEST(walk_runs_only_on_default_first_open_without_grant) {
     ASSERT_EQ(SdName_ModeFor(false, true, true, false, false, true), SDNAME_MODE_NONE);
 }
 
+/* ---- #1426: which names SD:FILE may put back on the default mode -------- */
+
+static bool seq(const char *name, unsigned max) {
+    return SdDefName_IsSequenceName(name, strlen(name), DEFAULT_BASE, max);
+}
+
+TEST(sequence_name_accepts_exactly_what_the_walk_spells) {
+    /* Every name the walk can commit is accepted, by the walk's own spelling,
+     * and the first one past the bound is not. */
+    char out[NAME_CAP];
+    for (unsigned k = 0u; k < WALK_MAX; k++) {
+        ASSERT_TRUE(SdDefName_Candidate(out, sizeof out, DEFAULT_BASE, k));
+        ASSERT_TRUE(seq(out, WALK_MAX));
+    }
+    ASSERT_TRUE(SdDefName_Candidate(out, sizeof out, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(seq(out, WALK_MAX));
+    ASSERT_FALSE(seq("default.bin", 0u));      /* no candidates at all */
+}
+
+TEST(sequence_name_refuses_near_misses) {
+    ASSERT_FALSE(seq("default_000.bin", WALK_MAX));   /* index 0 is the base */
+    ASSERT_FALSE(seq("default_1.bin", WALK_MAX));
+    ASSERT_FALSE(seq("default_0001.bin", WALK_MAX));
+    ASSERT_FALSE(seq("default_00a.bin", WALK_MAX));
+    ASSERT_FALSE(seq("default-001.bin", WALK_MAX));   /* a rotation part's form */
+    ASSERT_FALSE(seq("default_001.csv", WALK_MAX));
+    ASSERT_FALSE(seq("Default.bin", WALK_MAX));       /* exact: the reply is verbatim */
+    ASSERT_FALSE(seq("DEFAULT_001.BIN", WALK_MAX));
+    ASSERT_FALSE(seq("default.bin ", WALK_MAX));
+    ASSERT_FALSE(seq("sub/default.bin", WALK_MAX));
+    ASSERT_FALSE(seq("foo.bin", WALK_MAX));
+    ASSERT_FALSE(seq("default", WALK_MAX));
+    ASSERT_FALSE(SdDefName_IsSequenceName("default.bin", 0u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(SdDefName_IsSequenceName(NULL, 11u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(SdDefName_IsSequenceName("default.bin", 11u, NULL, WALK_MAX));
+    /* longer than any SD:FILE name: refused, never read past the buffer */
+    const char longname[] = "default_001.bin_and_then_a_great_deal_more_text_x";
+    ASSERT_FALSE(SdDefName_IsSequenceName(longname, sizeof longname - 1u,
+                                          DEFAULT_BASE, WALK_MAX));
+}
+
+TEST(sequence_name_uses_the_length_not_a_terminator) {
+    /* The setter's operand points into the command buffer with no NUL. */
+    const char buf[] = "default_001.bin\",0,1";
+    ASSERT_TRUE(SdDefName_IsSequenceName(buf, 15u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(SdDefName_IsSequenceName(buf, 12u, DEFAULT_BASE, WALK_MAX));   /* "default_001." */
+    ASSERT_FALSE(SdDefName_IsSequenceName(buf, 16u, DEFAULT_BASE, WALK_MAX));   /* takes the quote */
+    const char base_then[] = "default.bin\",0,1";
+    ASSERT_TRUE(SdDefName_IsSequenceName(base_then, 11u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(SdDefName_IsSequenceName(base_then, 12u, DEFAULT_BASE, WALK_MAX));
+}
+
+TEST(sequence_name_for_a_base_without_extension) {
+    ASSERT_TRUE(SdDefName_IsSequenceName("log", 3u, "log", 10u));
+    ASSERT_TRUE(SdDefName_IsSequenceName("log_009", 7u, "log", 10u));
+    ASSERT_FALSE(SdDefName_IsSequenceName("log_010", 7u, "log", 10u));
+    ASSERT_TRUE(SdDefName_IsSequenceName(".bin_002", 8u, ".bin", 10u));
+}
+
+TEST(default_restorable_needs_a_sequence_name) {
+    ASSERT_TRUE(SdFile_DefaultRestorable("default.bin", 11u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_TRUE(SdFile_DefaultRestorable("default_001.bin", 15u, DEFAULT_BASE, WALK_MAX));
+    /* a chosen name may not be marked default */
+    ASSERT_FALSE(SdFile_DefaultRestorable("foo.bin", 7u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(SdFile_DefaultRestorable("", 0u, DEFAULT_BASE, WALK_MAX));
+}
+
 int main(void) {
     printf("=== #1366 default session name walk ===\n");
     RUN(candidate_sequence_spells_session_names);
@@ -356,5 +423,10 @@ int main(void) {
     RUN(present_manifest_ends_the_check_early);
     RUN(missing_question_is_a_fault_not_free);
     RUN(walk_runs_only_on_default_first_open_without_grant);
+    RUN(sequence_name_accepts_exactly_what_the_walk_spells);
+    RUN(sequence_name_refuses_near_misses);
+    RUN(sequence_name_uses_the_length_not_a_terminator);
+    RUN(sequence_name_for_a_base_without_extension);
+    RUN(default_restorable_needs_a_sequence_name);
     return TEST_SUMMARY();
 }
