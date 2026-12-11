@@ -1442,8 +1442,6 @@ static int SDCardWrite() {
         }
         gSDCardData.fileCrcRunning =
                 CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
-    }
-    if (writeLen > 0) {
         sd_FailNextCardDropAfterWrite((uint32_t)writeLen);   /* #1422 */
     }
 __exit:

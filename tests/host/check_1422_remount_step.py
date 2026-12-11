@@ -256,7 +256,8 @@ def wiring_failnext(mgr, drv, scpi, cfg):
     flat = lambda t: re.sub(r"\s+", " ", t)
     # W6
     wr = flat(fn_body(mgr, "SDCardWrite"))
-    if not re.search(r"if \(writeLen > 0\) \{ sd_FailNextCardDropAfterWrite\(\(uint32_t\)writeLen\); \}", wr):
+    if not re.search(r"if \(writeLen > 0\) \{[^{}]*(?:\{[^{}]*\}[^{}]*)*"
+                     r"sd_FailNextCardDropAfterWrite\(\(uint32_t\)writeLen\); \} __exit:", wr):
         problems.append("W6: SDCardWrite does not count successful writes for FAILNext 3")
     hb = flat(fn_body(mgr, "sd_FailNextCardDropAfterWrite"))
     if not re.search(r"if \(!gFailNextCardDrop \|\| \(gSDCardData\.currentProcessState != "
