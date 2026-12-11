@@ -21,7 +21,8 @@ This checker pins the three places that make the helper load-bearing:
            gSdReplyFraming.
   SETTLE   sd_reply_FramingClose(gen) first stores
            gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen) (its only
-           writer besides the declaration), then waits (bounded loop,
+           setter; the declaration and the reset's clear, audit r5, are the
+           other writes), then waits (bounded loop,
            vTaskDelay) until SdReplyFraming_Settled() says so, reading the
            current word before the replaced one in each pass; if the wait
            runs out it returns SdReplyFraming_Unsettled(cur, prev, gen), cur
@@ -178,6 +179,11 @@ def check_app(src):
                        reset)
     readcur = keep and re.search(r"\b%s\s*=\s*gSdReplyFraming\s*;" % re.escape(keep.group(1)),
                                  reset)
+    clear = re.search(r"\bgSdReplyFramingClosed\s*=\s*0u?\s*;", reset)
+    if clear is None or (newgen is not None and clear.start() > newgen.start()):
+        problems.append("RESET: sd_reply_FramingReset() must clear "
+                        "gSdReplyFramingClosed before it stores the new generation "
+                        "(audit r5: a close must not survive a generation wrap)")
     if keep is None or newgen is None or readcur is None:
         problems.append("RESET: sd_reply_FramingReset() must keep the current word "
                         "in gSdReplyFramingPrev and store a new generation "
@@ -229,10 +235,10 @@ def check_app(src):
                         "the publish)" % (len(writes), allowed))
     cwrites = re.findall(r"\bgSdReplyFramingClosed\s*=(?!=)", code)
     cdecl = re.search(r"static\s+volatile\s+uint32_t\s+gSdReplyFramingClosed\s*=", code)
-    if len(cwrites) != 1 + (1 if cdecl else 0):
+    if len(cwrites) != 2 + (1 if cdecl else 0):
         problems.append("SETTLE: gSdReplyFramingClosed has %d writes; only the "
-                        "declaration and sd_reply_FramingClose() may write it"
-                        % len(cwrites))
+                        "declaration, sd_reply_FramingClose() and the reset's "
+                        "clear may write it" % len(cwrites))
     return problems
 
 
@@ -317,6 +323,8 @@ MUTANTS = [
      "    const uint32_t cur = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;\n"
      "    const uint32_t prev = gSdReplyFramingPrev;\n"
      "    (void)SdReplyFraming_Settled(cur, prev, gen, &flags);\n    return flags;"),
+    ("app", "the reset leaves a stale close (audit r5)",
+     "    gSdReplyFramingClosed = 0u;\n", "\n"),
     ("app", "the reader never closes",
      "    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n", "\n"),
     ("app", "GETs touch the listing record",
@@ -369,6 +377,7 @@ static volatile uint32_t gSdReplyFramingClosed = 0u;
 uint32_t sd_reply_FramingReset(void) {
     const uint32_t cur = gSdReplyFraming;
     const uint32_t gen = SdReplyFraming_NextGen(cur);
+    gSdReplyFramingClosed = 0u;
     gSdReplyFramingPrev = cur;
     gSdReplyFraming = gen << SD_REPLY_FRAMING_GEN_SHIFT;
     return gen;
@@ -487,8 +496,14 @@ def self_test():
                         "    return SdReplyFraming_Unsettled"),
          SD_OK, True),
         ("a second closed-word writer",
-         APP_OK.replace("    gSdReplyFramingPrev = cur;\n",
-                        "    gSdReplyFramingPrev = cur;\n    gSdReplyFramingClosed = 0u;\n"),
+         APP_OK.replace("        if (bytesWritten > 0) {\n",
+                        "        gSdReplyFramingClosed = 0u;\n        if (bytesWritten > 0) {\n"),
+         SD_OK, True),
+        ("reset keeps a stale close",
+         APP_OK.replace("    gSdReplyFramingClosed = 0u;\n", ""), SD_OK, True),
+        ("reset clears the close after the new generation",
+         APP_OK.replace("    gSdReplyFramingClosed = 0u;\n", "")
+               .replace("    return gen;\n", "    gSdReplyFramingClosed = 0u;\n    return gen;\n"),
          SD_OK, True),
         ("a second writer", APP_OK.replace("transferredLength += bytesWritten;",
                                            "transferredLength += bytesWritten; gSdReplyFraming = 3u;"),

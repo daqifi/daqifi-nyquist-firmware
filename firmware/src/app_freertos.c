@@ -232,7 +232,8 @@ static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t l
  * PIC32MZ), so no critical section is needed. The SD task writes the flags of
  * gSdReplyFraming while a listing runs; the reset, from the SCPI task that
  * armed the listing, writes it and gSdReplyFramingPrev while no listing runs
- * (the claim); only sd_reply_FramingClose() writes gSdReplyFramingClosed. */
+ * (the claim); sd_reply_FramingClose() sets gSdReplyFramingClosed and the
+ * reset clears it. */
 static volatile uint32_t gSdReplyFraming = 0u;
 static volatile uint32_t gSdReplyFramingPrev = 0u;
 static volatile uint32_t gSdReplyFramingClosed = 0u;
@@ -249,6 +250,11 @@ static volatile uint32_t gSdReplyFramingClosed = 0u;
 uint32_t sd_reply_FramingReset(void) {
     const uint32_t cur = gSdReplyFraming;
     const uint32_t gen = SdReplyFraming_NextGen(cur);
+    /* #1399 audit r5: a closed generation must not outlive its listing -- the
+     * counter wraps, and a stale close would abort a later listing that reuses
+     * the generation. No listing runs here (the claim), so nothing it closed
+     * is still being read for. */
+    gSdReplyFramingClosed = 0u;
     /* prev before cur: a reader that sees the new generation in cur and reads
      * prev afterwards finds the word it replaced (Util/SdReplyFraming.h). */
     gSdReplyFramingPrev = cur;

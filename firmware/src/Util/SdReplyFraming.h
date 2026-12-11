@@ -51,8 +51,8 @@
  * CLOSED (#1399 audit r3): a timeout does not cancel the listing, and a
  * snapshot is only final if nothing of the listing follows it -- a byte queued
  * between the snapshot and the error would be framed against a stale state.
- * So the timeout first CLOSES its generation (a separate word, written only by
- * the reader), and the writer checks it after setting BUSY, before each write:
+ * So the timeout first CLOSES its generation (a separate word, set only by the
+ * reader and cleared by the next reset), and the writer checks it after setting BUSY, before each write:
  *   writer: BUSY on -> closed? (stop) : write -> publish, BUSY off
  *   reader: close -> wait while BUSY -> snapshot
  * Single core: if the writer's check ran before the close, its BUSY was
@@ -86,8 +86,9 @@ static inline bool SdReplyFraming_IsClosed(uint32_t closed, uint32_t cur) {
     return closed == SdReplyFraming_ClosedWord(SdReplyFraming_Gen(cur));
 }
 
-/* The generation the next listing gets, given the current word. It wraps; a
- * generation only has to differ from the previous two. */
+/* The generation the next listing gets, given the current word. It wraps: a
+ * generation has to differ from the previous two, and the reset clears the
+ * closed word so a close cannot survive a full wrap (#1399 audit r5). */
 static inline uint32_t SdReplyFraming_NextGen(uint32_t word) {
     return (SdReplyFraming_Gen(word) + 1u)
            & (0xFFFFFFFFu >> SD_REPLY_FRAMING_GEN_SHIFT);
