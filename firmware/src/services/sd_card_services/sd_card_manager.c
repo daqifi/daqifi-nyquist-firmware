@@ -308,6 +308,14 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 #define SD_UNMOUNT_MAX_RETRIES        (40U)   /* #603: bounded, then force-clear */
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
+/* #1422: how long a remount that follows a failed write may wait for the card
+ * to come back. A card the driver dropped after a stuck transfer is
+ * re-detected only on a detect poll (DRV_SDSPI_POLLING_INTERVAL_MS_IDX0,
+ * 1000 ms), then needs a full media init (CMD0, ACMD41 ...) before
+ * SYS_FS_Mount stops answering NOT_READY. The forced poll raised on the first
+ * failure is rate-limited to one per 1000 ms, so the bound covers two poll
+ * cycles plus an init. */
+#define SD_REMOUNT_AFTER_ERROR_WAIT_MS  3000U
 #define SD_SECTOR_SIZE_BYTES        512U    // FAT sector size (must match ffconf.h FF_MIN_SS/FF_MAX_SS)
 #define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
@@ -810,6 +818,10 @@ typedef struct {
     // Mount retry tracking
     uint8_t mountRetryCount;
     uint8_t unmountRetryCount;   /* #603: bounded unmount retries */     // Number of consecutive mount failures
+    /* #1422: a remount after a write error that is waiting for the card. */
+    bool remountWaiting;
+    TickType_t remountWaitStart;   /* its first failed attempt */
+    TickType_t remountLastTry;     /* its latest attempt */
 
     // #306: CRC result (populated by COMPUTE_CRC mode)
     volatile bool crcResultValid;
@@ -1423,6 +1435,44 @@ static int CircularBufferToSDWrite(uint8_t* buf, uint32_t len) {
  * advances the read position without advancing `count`. Exceeding the read
  * bound means the directory already holds more than the design permits, so it
  * fails safe (returns `cap`) exactly as the error paths below do. */
+/* #1422: what MOUNT_DISK does after a failed SYS_FS_Mount.
+ *
+ * A remount that resumes a session after a failed write (resumingAfterError,
+ * WRITE mode) and fails with NOT_READY WAITS for the card, for up to
+ * SD_REMOUNT_AFTER_ERROR_WAIT_MS. Ending SD logging after the old ~1 s is what
+ * #1422 reported: a card the driver dropped after a stuck transfer cannot be
+ * back that soon. There is no card-detect pin, so whether the card is present
+ * cannot be the test.
+ *
+ * Everything else keeps the old rule, a give-up after SD_MOUNT_MAX_RETRIES:
+ * a first mount, a user SD:ENAble, a read-only query, and a volume that is
+ * there but not FAT (any error other than NOT_READY). `failures` saturating
+ * at UINT8_MAX also gives up, so the wait cannot outlive its counter.
+ *
+ * Pure (no globals, no RTOS) so tests/host/check_1422_remount_step.py can
+ * compile and run the real function. */
+typedef enum {
+    SD_REMOUNT_RETRY,     /* sleep SD_MOUNT_RETRY_DELAY_MS, then try again */
+    SD_REMOUNT_WAIT,      /* try again later without blocking the SD task */
+    SD_REMOUNT_GIVE_UP
+} sd_remount_step_t;
+
+static sd_remount_step_t sd_RemountStep(bool resumingAfterError,
+                                        sd_card_manager_mode_t mode,
+                                        SYS_FS_ERROR err,
+                                        uint8_t failures,
+                                        uint32_t waitedMs) {
+    if (resumingAfterError
+            && (mode == SD_CARD_MANAGER_MODE_WRITE)
+            && (err == SYS_FS_ERROR_NOT_READY)) {
+        return ((waitedMs >= SD_REMOUNT_AFTER_ERROR_WAIT_MS)
+                || (failures == UINT8_MAX))
+               ? SD_REMOUNT_GIVE_UP : SD_REMOUNT_WAIT;
+    }
+    return (failures >= SD_MOUNT_MAX_RETRIES) ? SD_REMOUNT_GIVE_UP
+                                              : SD_REMOUNT_RETRY;
+}
+
 static uint32_t CountDirEntries(const char* dirPath, uint32_t cap,
                                 bool filesOnly, bool* pFsError) {
     if (pFsError != NULL) {
@@ -4345,6 +4395,7 @@ void sd_card_manager_ProcessState() {
                 if ((!needsDir || dirValid) && (!needsFile || fileValid)) {
                     errorLogged = false;  // Reset flag on successful validation
                     gSDCardData.mountRetryCount = 0;
+                    gSDCardData.remountWaiting = false;   /* #1422 */
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK;
                 } else {
                     // Only log error once per enable, not continuously
@@ -4359,6 +4410,16 @@ void sd_card_manager_ProcessState() {
             }
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK:
+            /* #1422: between the attempts of a remount that is waiting for the
+             * card, return to the SD task instead of sleeping in it. This task
+             * also runs DRV_SDSPI_Tasks and SYS_FS_Tasks (app_SDCardTask), and
+             * re-detecting a dropped card takes many of their passes; a
+             * vTaskDelay here would allow one pass per attempt. */
+            if (gSDCardData.remountWaiting
+                    && (xTaskGetTickCount() - gSDCardData.remountLastTry)
+                       < pdMS_TO_TICKS(SD_MOUNT_RETRY_DELAY_MS)) {
+                break;
+            }
             gSDCardData.sdCardWritePending = 0;
             gSDCardData.writeBufferLength = 0;
             gSDCardData.sdCardWriteBufferOffset = 0;
@@ -4367,8 +4428,36 @@ void sd_card_manager_ProcessState() {
                 int mountResult = SYS_FS_Mount(SD_CARD_MANAGER_DISK_DEV_NAME, SD_CARD_MANAGER_DISK_MOUNT_NAME, FAT, 0, NULL);
                 SD_CheckFsOpDuration(mountStart, "SYS_FS_Mount", mountResult);
                 if (mountResult != 0) {
+                    const SYS_FS_ERROR mountErr = SYS_FS_Error();
+                    const TickType_t now = xTaskGetTickCount();
                     gSDCardData.mountRetryCount++;
-                    if (gSDCardData.mountRetryCount >= SD_MOUNT_MAX_RETRIES) {
+                    /* #1422: see sd_RemountStep. While it waits, samples that
+                     * cannot be queued are counted as SD loss by the streaming
+                     * task (Streaming_CountSdDrop), not dropped silently. */
+                    const uint32_t waitedMs = gSDCardData.remountWaiting
+                            ? (uint32_t)(now - gSDCardData.remountWaitStart) * portTICK_PERIOD_MS
+                            : 0U;
+                    const sd_remount_step_t step = sd_RemountStep(
+                            gSDCardData.resumingAfterError, gpSDCardSettings->mode,
+                            mountErr, gSDCardData.mountRetryCount, waitedMs);
+                    if (step == SD_REMOUNT_WAIT) {
+                        extern void DRV_SDSPI_DetectPollExpireNow(SYS_MODULE_OBJ object);
+                        if (!gSDCardData.remountWaiting) {
+                            gSDCardData.remountWaiting = true;
+                            gSDCardData.remountWaitStart = now;
+                            /* Re-detect now instead of on the next poll. */
+                            DRV_SDSPI_DetectPollExpireNow(0);
+                        }
+                        gSDCardData.remountLastTry = now;
+                        /* Next attempt after SD_MOUNT_RETRY_DELAY_MS, without
+                         * blocking the task (see the top of this state). */
+                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK;
+                    } else if (step == SD_REMOUNT_GIVE_UP) {
+                        if (gSDCardData.remountWaiting) {
+                            LOG_E("[SD] card not back %u ms after a write error",
+                                  (unsigned)waitedMs);
+                        }
+                        gSDCardData.remountWaiting = false;
                         LOG_E("[SD] Mount failed after %d attempts - check SD card is FAT32 formatted",
                               gSDCardData.mountRetryCount);
                         /* #613: roll the enable back so the armed-but-broken
@@ -4398,6 +4487,7 @@ void sd_card_manager_ProcessState() {
                         gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK;
                     }
                 } else {
+                    gSDCardData.remountWaiting = false;   /* #1422 */
                     /* Mount was successful. Validate filesystem type. */
                     FATFS *fs = NULL;
                     uint32_t freeClusters = 0;
