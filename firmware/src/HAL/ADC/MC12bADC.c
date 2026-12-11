@@ -408,17 +408,35 @@ uint32_t MC12b_ComputeScanList(bool enabledOnly, bool includeMonitoring,
     return count;
 }
 
+// FRM-documented online update: suspend triggers, wait until no conversion
+// is in flight (UPDRDY).  Worst case a full in-progress scan must drain
+// first (~216 us at the boot config); the spin bound is ms-scale -- far
+// above any legal scan.  Leaves
+// TRGSUSP SET: the caller clears it.  Returns false on timeout.
+#define MC12B_UPDRDY_SPIN_BOUND 500000u
+static bool MC12b_SuspendTriggersUntilIdle(void) {
+    ADCCON3bits.TRGSUSP = 1;
+    uint32_t spin = MC12B_UPDRDY_SPIN_BOUND;
+    while ((ADCCON3bits.UPDRDY == 0) && (--spin != 0u)) { }
+    return spin != 0u;
+}
+
+bool MC12b_DrainConversions(void) {
+    // #1443: a session boundary must not proceed while a scan is still
+    // converting -- MC12b_ApplyScanList returns early when the list is
+    // unchanged, so it cannot be relied on to wait.  ADC off: nothing runs.
+    if (!ADCCON1bits.ON) {
+        return true;
+    }
+    bool idle = MC12b_SuspendTriggersUntilIdle();
+    ADCCON3bits.TRGSUSP = 0;
+    return idle;
+}
+
 void MC12b_ApplyScanList(uint32_t css1, uint32_t css2) {
     if (ADCCSS1 == css1 && ADCCSS2 == css2) return;
     if (ADCCON1bits.ON) {
-        // FRM-documented online update: suspend triggers, wait until no
-        // conversion is in flight (UPDRDY), write, resume.  Worst case a
-        // full in-progress scan must drain first (~216 us at the boot
-        // config); the spin bound is ms-scale — far above any legal scan.
-        ADCCON3bits.TRGSUSP = 1;
-        uint32_t spin = 500000u;
-        while ((ADCCON3bits.UPDRDY == 0) && (--spin != 0u)) { }
-        if (spin == 0u) {
+        if (!MC12b_SuspendTriggersUntilIdle()) {
             LOG_E("ADC CSS update: UPDRDY timeout - scan list unchanged");
             ADCCON3bits.TRGSUSP = 0;
             return;

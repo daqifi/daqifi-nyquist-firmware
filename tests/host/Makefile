@@ -29,6 +29,17 @@ CFLAGS   ?= -std=c11 -Wall -Wextra -O0 -g
 CFLAGS += -Werror=unused-function
 FW_UTIL  := ../../firmware/src/Util
 
+# #1375: Util/DoubleFmt.h takes its digits from the vendored Ryu printer, built
+# by the one wrapper unit Util/DoubleFmtRyu.c exactly as the firmware builds it.
+# Every binary that reaches daqifi_double_to_str -- libscpi's utils.c
+# (SCPI_ResultDouble) or SCPIInterface.c (CapJsonDouble) -- must link that
+# unit, and its `#include "ryu/d2s.c"` needs Ryu's root on the include path.
+# Global and `+=` for the same reason as the flag above.
+RYU_DIR := ../../firmware/src/third_party/ryu
+CFLAGS += -I$(RYU_DIR)
+DOUBLEFMT_RYU_C := $(FW_UTIL)/DoubleFmtRyu.c
+DOUBLEFMT_RYU_DEPS := $(DOUBLEFMT_RYU_C) $(wildcard $(RYU_DIR)/ryu/*.h) $(RYU_DIR)/ryu/d2s.c
+
 # #1055 (operator ruling 5->A): the session-end loss summary was ONE 212-byte
 # LOG_E against Logger's 125-byte content ceiling, and Logger truncates the
 # TAIL -- so the breakdown AND the "(all post-grace)" qualifier were what an
@@ -498,6 +509,8 @@ SCPI999_BIN := run_999_tests
 LIBSCPI_DIR := ../../firmware/src/libraries/scpi/libscpi
 LIBSCPI_SRCS := $(addprefix $(LIBSCPI_DIR)/src/, \
 	error.c fifo.c ieee488.c minimal.c parser.c units.c utils.c lexer.c expression.c)
+# utils.c renders doubles through Util/DoubleFmt.h, which needs Ryu (#1375).
+LIBSCPI_SRCS += $(DOUBLEFMT_RYU_C)
 # Wildcarded, not enumerated: the sources above #include both the public
 # headers under inc/scpi and the private ones beside them in src, and a
 # header-only edit to either set must invalidate this binary for `make`'s
@@ -833,6 +846,26 @@ $(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnabl
 	@python3 check_1427_mask_width_wiring.py >/dev/null \
 	  || { python3 check_1427_mask_width_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(MASK1427_BIN) test_1427_adc_mask_range.c
+
+# #1443: idle ADC conversions are re-armed once the last one completed, so
+# idle MEAS:VOLT:DC? and the SYST:INFo? rails stay live (before #1443 a module
+# went BUSY after its one idle conversion per power-up and never came back).
+# Compiles the REAL Util/AdcIdleRearm.h; its CONTROL row runs main's rule and
+# must see exactly one trigger, and its session model has a CONTROL row per
+# hazard (START leak, STOP retrigger, split admission). The wiring check runs
+# in the recipe and pins the atomic admission in ADC_Tasks, the START/STOP
+# drain placement in streaming.c and the single-writer completion sequences;
+# its --self-test proves the pin fires on twenty mutants.
+FW_HAL_ADC := ../../firmware/src/HAL/ADC.c
+FW_1443_SRCS := $(FW_HAL_ADC) ../../firmware/src/services/streaming.c ../../firmware/src/HAL/ADC/MC12bADC.c ../../firmware/src/HAL/ADC/AD7609.c
+IDLE1443_BIN := run_1443_tests
+
+$(IDLE1443_BIN): test_1443_adc_idle_rearm.c test_framework.h $(FW_UTIL)/AdcIdleRearm.h check_1443_idle_rearm_wiring.py check_1427_mask_width_wiring.py $(FW_1443_SRCS) $(RECIPES)
+	@python3 check_1443_idle_rearm_wiring.py --self-test >/dev/null \
+	  || { python3 check_1443_idle_rearm_wiring.py --self-test; exit 1; }
+	@python3 check_1443_idle_rearm_wiring.py >/dev/null \
+	  || { python3 check_1443_idle_rearm_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(IDLE1443_BIN) test_1443_adc_idle_rearm.c
 
 # #1434: CONFigure:ADC:SINGleend <mask> refuses a bit its query cannot report.
 # check_1434_singleend_mask.py extracts the REAL AdcSingleEndReportableMask from
@@ -1327,6 +1360,14 @@ EVICT996_BIN := run_996_tests
 # whether the getter can read a finite one back exactly.
 SCPI_CONFIG_H := ../../firmware/src/libraries/scpi/libscpi/inc/scpi/config.h
 FMT1156_BIN := run_1156_tests
+
+# #1375: the device's `%g` wrote wrong digits for most values needing 16-17
+# digits, so DoubleFmt.h now gets them from Ryu. The binary pins literal edge
+# cases; check_1375_vs_python.py, run INSIDE the recipe, drives its --stdin
+# mode with ~1.6 million seeded values against Python's correctly rounded
+# formatting (about 10 s). Built and run in one recipe so the scale half
+# cannot be skipped while the literal half passes.
+DIGITS1375_BIN := run_1375_tests
 
 # #1364: the same header can be fed MANGLED conversions. This toolchain's
 # "%.17g" wrote 0.09 as "0.09/99999999999999", and the round-trip check above
@@ -1985,15 +2026,20 @@ $(STAGE1347_BIN): test_1347_wifi_settings_stage.c test_framework.h $(FW_UTIL)/Wi
 	  || { python3 check_1347_stage_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(STAGE1347_BIN) test_1347_wifi_settings_stage.c
 
-$(FMT1156_BIN): test_1156_double_fmt.c test_framework.h $(FW_UTIL)/DoubleFmt.h check_1156_doublefmt_wiring.py $(SCPI_CONFIG_H) $(RECIPES)
+$(FMT1156_BIN): test_1156_double_fmt.c test_framework.h $(FW_UTIL)/DoubleFmt.h $(DOUBLEFMT_RYU_DEPS) check_1156_doublefmt_wiring.py $(SCPI_CONFIG_H) $(RECIPES)
 	@python3 check_1156_doublefmt_wiring.py >/dev/null \
 	  || { python3 check_1156_doublefmt_wiring.py; exit 1; }
-	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(FMT1156_BIN) test_1156_double_fmt.c -lm
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(FMT1156_BIN) test_1156_double_fmt.c $(DOUBLEFMT_RYU_C) -lm
 
-$(TEXT1364_BIN): test_1364_double_text.c test_framework.h $(FW_UTIL)/DoubleFmt.h check_1364_capjson_wiring.py $(SCPI_IFACE_C) $(RECIPES)
+$(DIGITS1375_BIN): test_1375_double_digits.c test_framework.h $(FW_UTIL)/DoubleFmt.h $(DOUBLEFMT_RYU_DEPS) check_1375_vs_python.py $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DIGITS1375_BIN).tmp test_1375_double_digits.c $(DOUBLEFMT_RYU_C) -lm
+	python3 check_1375_vs_python.py ./$(DIGITS1375_BIN).tmp
+	mv $(DIGITS1375_BIN).tmp $(DIGITS1375_BIN)
+
+$(TEXT1364_BIN): test_1364_double_text.c test_framework.h $(FW_UTIL)/DoubleFmt.h $(DOUBLEFMT_RYU_DEPS) check_1364_capjson_wiring.py $(SCPI_IFACE_C) $(RECIPES)
 	@python3 check_1364_capjson_wiring.py >/dev/null \
 	  || { python3 check_1364_capjson_wiring.py; exit 1; }
-	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(TEXT1364_BIN) test_1364_double_text.c -lm
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(TEXT1364_BIN) test_1364_double_text.c $(DOUBLEFMT_RYU_C) -lm
 
 $(EVICT996_BIN): test_996_csv_eviction_permanence.c test_framework.h \
                  check_996_eviction_permanence.py $(CSV_ENC_SRC) $(RECIPES)
@@ -8955,9 +9001,9 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9000,6 +9046,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(EVICT996_BIN)
 	./$(FMT1156_BIN)
 	./$(TEXT1364_BIN)
+	./$(DIGITS1375_BIN)
 	./$(AD7609_BIN)
 	./$(BENCH_BIN)
 	./$(ARM_BIN)
@@ -9037,6 +9084,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
 	./$(MASK1427_BIN)
+	./$(IDLE1443_BIN)
 	./$(SINGLE1434_BIN)
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
@@ -9664,12 +9712,12 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
