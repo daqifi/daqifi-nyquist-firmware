@@ -27,6 +27,8 @@
  *   - the run failed or was refused before its file opened (the #958 name
  *     rule included) -- the previous result was cleared at the start, so this
  *     is the "no result" case above;
+ *   - another write was armed between the run's own arm and the end of the
+ *     session it reports (the session is not provably the run's own);
  *   - the opened file's name is not this run's own scratch name (the
  *     #728/#739 interleaving, in which a benchmark can write into another
  *     session's file -- reporting that path would invite a client to delete
@@ -109,13 +111,25 @@ static inline bool SdBenchReport_LeafIsOwn(const char *path, const char *leaf)
  * cannot describe any of those, so such a run reports "" and 0: the reply
  * withholds the file rather than name one the run did not write. The reply
  * keeps the field so a later firmware can vouch for several files without
- * changing its shape. */
+ * changing its shape.
+ *
+ * And the session must be the run's own (#1451 audit r2): `armSeq` is the
+ * number of the benchmark's own write arm, `endArmSeq` the write-arm count
+ * when the session ended. Unequal means another write was armed in between --
+ * e.g. the benchmark's arm was cancelled before its file opened and a
+ * STR:START opened a recording under the still-staged scratch name, which the
+ * name check alone cannot tell from the benchmark's own file. */
 static inline uint32_t SdBenchReport_Parts(uint32_t firstCounter,
                                            uint32_t lastCounter,
                                            uint32_t closeGenBefore,
-                                           uint32_t closeGenAfter)
+                                           uint32_t closeGenAfter,
+                                           uint32_t armSeq,
+                                           uint32_t endArmSeq)
 {
     if ((uint32_t)(closeGenAfter - closeGenBefore) != 1U) {
+        return 0U;
+    }
+    if (endArmSeq != armSeq) {
         return 0U;
     }
     return (lastCounter == firstCounter) ? 1U : 0U;

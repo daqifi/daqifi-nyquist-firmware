@@ -199,18 +199,23 @@ TEST(leaf_is_own)
 
 TEST(parts_need_exactly_one_session_end)
 {
-    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 6U), 1U);     /* unsplit */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 6U, 9U, 9U), 1U);     /* unsplit */
     /* #1451 r1: a moved counter is never vouched for -- a collision skip
      * (another capture's -1), a bucket change, or a rotation target that
      * never opened all move it. */
-    ASSERT_EQ(SdBenchReport_Parts(0U, 3U, 5U, 6U), 0U);     /* rotated */
-    ASSERT_EQ(SdBenchReport_Parts(0U, 1U, 5U, 6U), 0U);     /* pending rotation */
-    ASSERT_EQ(SdBenchReport_Parts(0U, 2U, 5U, 6U), 0U);     /* walked past a foreign -1 */
-    ASSERT_EQ(SdBenchReport_Parts(2U, 2U, 5U, 6U), 1U);     /* first file was -2 */
-    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 5U), 0U);     /* not ended (idle timeout) */
-    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 7U), 0U);     /* another session too */
-    ASSERT_EQ(SdBenchReport_Parts(3U, 1U, 5U, 6U), 0U);     /* not this run's counter */
-    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 0xFFFFFFFFU, 0U), 1U); /* generation wraps */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 3U, 5U, 6U, 9U, 9U), 0U);     /* rotated */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 1U, 5U, 6U, 9U, 9U), 0U);     /* pending rotation */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 2U, 5U, 6U, 9U, 9U), 0U);     /* walked past a foreign -1 */
+    ASSERT_EQ(SdBenchReport_Parts(2U, 2U, 5U, 6U, 9U, 9U), 1U);     /* first file was -2 */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 5U, 9U, 9U), 0U);     /* not ended (idle timeout) */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 7U, 9U, 9U), 0U);     /* another session too */
+    ASSERT_EQ(SdBenchReport_Parts(3U, 1U, 5U, 6U, 9U, 9U), 0U);     /* not this run's counter */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 0xFFFFFFFFU, 0U, 9U, 9U), 1U); /* generation wraps */
+    /* #1451 r2: another write armed between the run's arm and the end of
+     * the session -- e.g. a STR:START under the still-staged scratch name. */
+    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 6U, 9U, 10U), 0U);
+    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 6U, 9U, 8U), 0U);
+    ASSERT_EQ(SdBenchReport_Parts(0U, 0U, 5U, 6U, 0xFFFFFFFFU, 0xFFFFFFFFU), 1U);
 }
 
 int main(void)

@@ -3100,6 +3100,12 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
      * #955: the twin release lives in the `!benchArmed` arm above; both must
      * exist. */
     sd_card_manager_ReleaseClaim();
+    /* #1336 (#1451 r2): this run's own write-arm number. Only a benchmark
+     * arms a PLAIN write, and testInProgress (still held -- the release above
+     * frees only the arming claim) admits one at a time, so no arm since this
+     * run's can have replaced it. Read after the refusal test and the release
+     * that #1160 requires to follow the arm directly. */
+    const uint32_t benchArmSeq = sd_card_manager_GetPlainArmSeq();
 
     // Wait for file to be open and ready before writing
     {
@@ -3693,7 +3699,9 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     }
     
     /* #1336: the file is vouched for only if exactly one session ended since
-     * the snapshot above -- this run's -- and the part counter never moved, so
+     * the snapshot above, no other write was armed between this run's arm and
+     * that end (so the session is this run's), and the part counter never
+     * moved, so
      * the run wrote that one file and no other (SdBenchReport_Parts). If the
      * idle wait timed out the session may not have ended, and the count is 0.
      * A 0 withdraws the path:
@@ -3703,9 +3711,11 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     {
         uint32_t endCounter = 0U;
         uint32_t endGen = 0U;
-        sd_card_manager_GetSessionEnd(&endCounter, &endGen);
+        uint32_t endArmSeq = 0U;
+        sd_card_manager_GetSessionEnd(&endCounter, &endGen, &endArmSeq);
         const uint32_t parts = benchFileOwn
-                ? SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen)
+                ? SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen,
+                                      benchArmSeq, endArmSeq)
                 : 0U;
         taskENTER_CRITICAL();
         gSDBenchmarkParts = parts;

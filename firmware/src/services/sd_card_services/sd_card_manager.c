@@ -400,9 +400,25 @@ static volatile bool gSdRotating = false;
  * session's split state is reset (UNMOUNT_DISK), inside one critical section,
  * and read together by sd_card_manager_GetSessionEnd(). A reader that samples
  * the generation before and after its own session can tell whether exactly
- * one session -- its own -- ended in between. */
+ * one session ended in between -- but not whose it was; gSdSessionEndArmSeq
+ * answers that.
+ *
+ * WHOSE session (#1451 audit r2): a file name is not an identity. An arm
+ * cancelled before its file opens (SD:ENAble 1 from the other transport)
+ * leaves the benchmark's scratch name staged, and a STR:START then opens a
+ * real recording under it. So every WRITE arm takes a number:
+ * gSdWriteArmSeq counts them (sd_UpdateSettingsImpl, in the critical section
+ * that already decides the arm kind), gSdPlainArmSeq is the number of the
+ * last PLAIN arm -- only SD:BENCHmark arms one, and its testInProgress claim
+ * admits one at a time, so the benchmark reads its own number back without a
+ * race against a streaming arm -- and gSdSessionEndArmSeq is the arm count
+ * when the session ended. Equal to the benchmark's own number means no other
+ * write was armed between the benchmark's arm and that session's end. */
 static uint32_t gSdSessionEndCounter = 0U;
 static uint32_t gSdSessionEndGen = 0U;
+static uint32_t gSdWriteArmSeq = 0U;
+static uint32_t gSdPlainArmSeq = 0U;
+static uint32_t gSdSessionEndArmSeq = 0U;
 
 /* #824: is the CURRENT write session a streaming log?
  *
@@ -4881,6 +4897,7 @@ void sd_card_manager_ProcessState() {
                  * state is reset (see gSdSessionEndGen). */
                 taskENTER_CRITICAL();
                 gSdSessionEndCounter = gSDCardData.fileCounter;
+                gSdSessionEndArmSeq = gSdWriteArmSeq;
                 gSdSessionEndGen++;
                 taskEXIT_CRITICAL();
                 gSDCardData.fileCounter = 0;
@@ -8019,6 +8036,16 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
                                                 pSettings->file);
 
         taskENTER_CRITICAL();
+        /* #1336 (#1451 r2): number every WRITE arm -- the two arm kinds, and
+         * a generic update that carries mode WRITE too, so no path re-arms a
+         * write unnumbered. See gSdWriteArmSeq. */
+        if ((arm != SD_WRITE_ARM_NONE)
+                || (pSettings->mode == SD_CARD_MANAGER_MODE_WRITE)) {
+            gSdWriteArmSeq++;
+            if (arm == SD_WRITE_ARM_PLAIN) {
+                gSdPlainArmSeq = gSdWriteArmSeq;
+            }
+        }
         if (arm == SD_WRITE_ARM_STREAMING) {
             gWriteSessionIsStreamingLog = true;
         } else if (arm == SD_WRITE_ARM_PLAIN) {
@@ -8294,14 +8321,23 @@ bool sd_card_manager_GetWriteFile(char *out, size_t outLen,
     return ok;
 }
 
-void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen) {
-    if (counter == NULL || sessionEndGen == NULL) {
+void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen,
+                                   uint32_t *armSeq) {
+    if (counter == NULL || sessionEndGen == NULL || armSeq == NULL) {
         return;
     }
     taskENTER_CRITICAL();
     *counter = gSdSessionEndCounter;
     *sessionEndGen = gSdSessionEndGen;
+    *armSeq = gSdSessionEndArmSeq;
     taskEXIT_CRITICAL();
+}
+
+uint32_t sd_card_manager_GetPlainArmSeq(void) {
+    taskENTER_CRITICAL();
+    const uint32_t seq = gSdPlainArmSeq;
+    taskEXIT_CRITICAL();
+    return seq;
 }
 
 bool sd_card_manager_GetLastOperationResult(void) {

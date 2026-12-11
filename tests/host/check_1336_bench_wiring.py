@@ -14,8 +14,14 @@ firmware calls them where the guarantees depend on it:
      part count together with resultAvailable (the only `= true` of it) in one
      critical section; the start-of-run reset is one critical section
      that clears the flag first.
-  M  sd_card_manager.c: the session-end latch runs immediately before the
-     split-state reset, and nothing else writes the generation.
+     It reads its own write-arm number once, right after its plain-write
+     arm's refusal test and claim release (which #1160 requires to follow the
+     arm directly), and the part count takes that number and the session end's.
+  M  sd_card_manager.c: the session-end latch (counter, arm count,
+     generation) runs immediately before the split-state reset, and nothing
+     else writes the generation. Every write arm is numbered inside the
+     critical section that decides the arm kind, and nothing else writes the
+     arm counters.
 
 Textual, like the other check_*.py pins: it can be fooled by a deliberate
 rewrite, and is here to catch an honest edit that drops a call. --self-test
@@ -108,17 +114,40 @@ def check(scpi_text, mgr_text):
         if not reset or len(re.findall(r'resultAvailable = false', b)) != 1:
             errs.append('B: the start-of-run reset (flag, numbers, path, parts) is not one '
                         'critical section with the flag cleared first')
-        if 'SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen)' not in b:
-            errs.append('B: the part count does not come from SdBenchReport_Parts')
+        if not re.search(r'SdBenchReport_Parts\(benchFirstCounter, endCounter, benchEndGen0, endGen,'
+                         r'\s*benchArmSeq, endArmSeq\)', b):
+            errs.append('B: the part count does not come from SdBenchReport_Parts with the '
+                        'run\'s own arm number and the session end\'s')
+        arm_at = b.find('bool benchArmed = sd_card_manager_UpdateSettingsForPlainWrite(')
+        refuse = re.search(r'if \(!benchArmed\) \{.*?goto __exit_point;\s*\}\s*'
+                           r'sd_card_manager_ReleaseClaim\(\);\s*'
+                           r'const uint32_t benchArmSeq = sd_card_manager_GetPlainArmSeq\(\);',
+                           b[arm_at:] if arm_at >= 0 else '', re.S)
+        if arm_at < 0 or not refuse or b.count('sd_card_manager_GetPlainArmSeq()') != 1:
+            errs.append('B: the run\'s arm number is not read once, right after the arm\'s '
+                        'refusal test and claim release')
+        if 'sd_card_manager_GetSessionEnd(&endCounter, &endGen, &endArmSeq);' not in b:
+            errs.append('B: the session end is not read with its arm count')
 
     latch = re.search(r'taskENTER_CRITICAL\(\);\s*gSdSessionEndCounter = gSDCardData\.fileCounter;\s*'
-                      r'gSdSessionEndGen\+\+;\s*taskEXIT_CRITICAL\(\);\s*'
+                      r'gSdSessionEndArmSeq = gSdWriteArmSeq;\s*gSdSessionEndGen\+\+;\s*taskEXIT_CRITICAL\(\);\s*'
                       r'gSDCardData\.fileCounter = 0;', m)
     if not latch:
         errs.append('M: the session-end latch does not immediately precede the '
                     'split-state reset')
     if len(re.findall(r'(?<!uint32_t )gSdSessionEndGen\s*(\+\+|[+\-]?=(?!=))', m)) != 1:
         errs.append('M: gSdSessionEndGen must be written in exactly one place')
+    impl = body(m, 'static bool sd_UpdateSettingsImpl(')
+    arm = re.search(r'taskENTER_CRITICAL\(\);\s*if \(\(arm != SD_WRITE_ARM_NONE\)\s*'
+                    r'\|\| \(pSettings->mode == SD_CARD_MANAGER_MODE_WRITE\)\) \{\s*'
+                    r'gSdWriteArmSeq\+\+;\s*if \(arm == SD_WRITE_ARM_PLAIN\) \{\s*'
+                    r'gSdPlainArmSeq = gSdWriteArmSeq;\s*\}\s*\}\s*'
+                    r'if \(arm == SD_WRITE_ARM_STREAMING\) \{', impl or '')
+    if not arm:
+        errs.append('M: every write arm is not numbered in the arm-kind critical section')
+    for name in ('gSdWriteArmSeq', 'gSdPlainArmSeq', 'gSdSessionEndArmSeq'):
+        if len(re.findall(r'(?<!uint32_t )\b%s\s*(\+\+|[+\-]?=(?!=))' % name, m)) != 1:
+            errs.append('M: %s must be written in exactly one place' % name)
     return errs
 
 
@@ -142,8 +171,18 @@ def self_test():
          "    taskEXIT_CRITICAL();\n    gSDBenchmarkParts = 0U;\n"),
         ('B reset order', 'scpi', '    taskENTER_CRITICAL();\n    gSDBenchmarkResults.resultAvailable = false;\n',
          '    taskENTER_CRITICAL();\n    gSDBenchmarkResults.totalBytesWritten = 1;\n    gSDBenchmarkResults.resultAvailable = false;\n'),
-        ('B parts source', 'scpi', 'SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen)', '1U'),
+        ('B parts source', 'scpi', 'SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen,', 'SdBenchReport_Parts1(benchFirstCounter, endCounter, benchEndGen0, endGen,'),
+        ('B arm seq dropped', 'scpi', '                                      benchArmSeq, endArmSeq)', '                                      endArmSeq, endArmSeq)'),
+        ('B arm seq late', 'scpi', '    const uint32_t benchArmSeq = sd_card_manager_GetPlainArmSeq();\n',
+         '    vTaskDelay(1);\n    const uint32_t benchArmSeq = sd_card_manager_GetPlainArmSeq();\n'),
+        ('B arm seq twice', 'scpi', '    // Start benchmark timing\n',
+         '    (void)sd_card_manager_GetPlainArmSeq();\n    // Start benchmark timing\n'),
         ('M latch moved', 'mgr', '                gSdSessionEndGen++;\n', ''),
+        ('M arm seq not latched', 'mgr', '                gSdSessionEndArmSeq = gSdWriteArmSeq;\n', ''),
+        ('M arm unnumbered', 'mgr', '        if ((arm != SD_WRITE_ARM_NONE)\n                || (pSettings->mode == SD_CARD_MANAGER_MODE_WRITE)) {',
+         '        if (arm != SD_WRITE_ARM_NONE) {'),
+        ('M plain seq second writer', 'mgr', 'uint32_t sd_card_manager_GetPlainArmSeq(void) {',
+         'uint32_t sd_card_manager_GetPlainArmSeq(void) {\n    gSdPlainArmSeq = gSdWriteArmSeq;'),
         ('M second writer', 'mgr', 'bool sd_card_manager_GetLastOperationResult(void) {',
          'bool sd_card_manager_GetLastOperationResult(void) {\n    gSdSessionEndGen = 0U;'),
     ]

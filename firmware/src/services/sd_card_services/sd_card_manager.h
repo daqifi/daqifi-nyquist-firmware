@@ -372,10 +372,20 @@ extern "C" {
                                       uint32_t *counter, uint32_t *sessionEndGen);
 
     /**
-     * @brief #1336: the part counter the most recent session ended with, and
-     * the session-end generation, read together.
+     * @brief #1336: the part counter the most recent session ended with, the
+     * session-end generation, and the write-arm count at that end, read
+     * together.
      */
-    void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen);
+    void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen,
+                                       uint32_t *armSeq);
+
+    /**
+     * @brief #1336: the number of the last PLAIN write arm (the arm count
+     * just after it). Only SD:BENCHmark arms a plain write, one at a time, so
+     * the benchmark reads its own arm's number here after arming. Equal to a
+     * later GetSessionEnd() armSeq means no other write was armed between.
+     */
+    uint32_t sd_card_manager_GetPlainArmSeq(void);
 
     /**
      * @brief Gets the result of the last completed operation.
