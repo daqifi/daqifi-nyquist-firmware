@@ -476,6 +476,11 @@ def _require_canonical_table(scpi_c, live_src):
 
 
 _QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.M)
+# A line holding both `include` and a block-comment marker: the only lines
+# where a comment can sit inside or before a directive and hide its operand
+# from _QUOTED_INCLUDE on the raw text (#1316 r1).
+_INCLUDE_NEAR_COMMENT = re.compile(
+    r"^[^\n]*(?:/\*|\*/)[^\n]*include|^[^\n]*include[^\n]*(?:/\*|\*/)", re.M)
 
 
 def _source_tree_files(scpi_c):
@@ -537,14 +542,19 @@ def _scanned_sources(scpi_c):
     Each file is read and spliced ONCE, here (Phase 2 via the shared
     splice(); a second pass would join a line onto a `//` comment the
     compiler leaves it out of, r6). Includes are found on that spliced text
-    with the `%:` digraph respelled, and are followed even where a comment or
-    `#if 0` hides them: an extra file can only add to the scan. Only targets
-    that are not .c/.h are resolved, since every in-tree .c/.h is scanned
-    anyway; an include that resolves only outside the tree, or through
-    angle brackets, is out of scope.
+    with the `%:` digraph respelled, both as written and with comments
+    replaced by the space the compiler sees, so `#include /* c */ "x.inc"`
+    and `/* c */ #include "x.inc"` are followed (r1); the comment-stripped
+    pass runs only on files with a line holding `include` and a block-comment
+    marker, the only place a comment can hide an operand. An include inside
+    a comment or `#if 0` is followed too: an extra file can only add to the
+    scan. `.c`/`.h` are matched ignoring case, as Windows does (r1): every
+    in-tree one is scanned anyway, so only other targets are resolved. An
+    include that resolves only outside the tree, or through angle brackets,
+    is out of scope.
     """
     files = _source_tree_files(scpi_c)
-    queue = [f for f in files if f.endswith((".c", ".h"))]
+    queue = [f for f in files if f.lower().endswith((".c", ".h"))]
     seen = set(queue)
     i = 0
     while i < len(queue):
@@ -555,8 +565,12 @@ def _scanned_sources(scpi_c):
         yield path, text
         if "include" not in text:
             continue
-        for name in _QUOTED_INCLUDE.findall(_directives_as_hash(text)):
-            if name.endswith((".c", ".h")):
+        names = set(_QUOTED_INCLUDE.findall(_directives_as_hash(text)))
+        if _INCLUDE_NEAR_COMMENT.search(text):
+            names.update(_QUOTED_INCLUDE.findall(_directives_as_hash(
+                strip_c_comments(text, spliced=True))))
+        for name in sorted(names):
+            if name.lower().endswith((".c", ".h")):
                 continue
             for target in _resolve_quoted_include(name, files):
                 if target not in seen:
@@ -1991,6 +2005,22 @@ def _self_test_callbacks():
          + entry + sentinel + '};\n', True,
          "include spelled in another case, as Windows resolves it (#1316)",
          {"sub/aliases.inc": ALIAS}),
+        ('#include /* platform */ "aliases.inc"\nconst scpi_command_t '
+         'scpi_commands[] = {\n' + entry + sentinel + '};\n', True,
+         "a comment between #include and its operand (#1316 r1)",
+         {"sub/aliases.inc": ALIAS}),
+        ('/* note\n */ #include "aliases.inc"\nconst scpi_command_t '
+         'scpi_commands[] = {\n' + entry + sentinel + '};\n', True,
+         "a multi-line comment ending before #include (#1316 r1)",
+         {"sub/aliases.inc": ALIAS}),
+        ('#include /* platform\n */ "aliases.inc"\nconst scpi_command_t '
+         'scpi_commands[] = {\n' + entry + sentinel + '};\n', True,
+         "a comment spanning lines inside #include (#1316 r1)",
+         {"sub/aliases.inc": ALIAS}),
+        ('#include "aliases.h"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         "an upper-case .H header, as Windows resolves it (#1316 r1)",
+         {"sub/Aliases.H": ALIAS}),
         ('#include "ok.inc"\nconst scpi_command_t scpi_commands[] = {\n'
          + entry + sentinel + '};\n', False,
          ".inc include with no alias (control, #1316)",
