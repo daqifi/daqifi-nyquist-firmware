@@ -76,6 +76,14 @@ bool AD7609_ReadSamples(AInSampleArray* samples,                            \
  * @return true on success, false otherwise
  */
 bool AD7609_TriggerConversion(const AD7609ModuleConfig* moduleConfig);
+
+/* #1443: result of AD7609_TriggerConversionQuiet (no logging inside). */
+typedef enum {
+    AD7609_TRIG_STARTED = 0,   /* CONVST pulsed: a conversion is in flight */
+    AD7609_TRIG_BUSY,          /* BSY high: previous conversion not done, nothing started */
+    AD7609_TRIG_NO_CONFIG      /* module not initialised, nothing started */
+} AD7609TrigStatus;
+AD7609TrigStatus AD7609_TriggerConversionQuiet(void);
     
 /*!
  * Calculates a voltage based on the given sample, applying the channel's
