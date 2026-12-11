@@ -27,6 +27,19 @@ in comment-stripped source:
   W4  INIT clears remountWaiting, so a new session never inherits a wait;
   W5  a successful mount clears remountWaiting.
 
+And the FAILNext 3 card-drop arm the companion HW test uses (W6-W9):
+  W6  SDCardWrite consumes the arm only in WRITE_TO_FILE, test-and-clears it
+      inside a critical section, and calls DRV_SDSPI_RequestDetach(0,
+      SD_FAILNEXT_CARD_DROP_HOLD_MS); the #409 scrub clears it.
+  W7  the SD driver's CHECK_DEVICE leaves a held drop for the poll timer
+      BEFORE any detect command, and takes a requested drop only under the
+      same quiet-driver condition as #1217's reinitRequested.
+  W8  FAILNext's setter takes 0..3 and maps 3 to SetFailNextCardDrop.
+  W9  the numbers make the HW test deterministic: the hold outlasts the old
+      give-up (SD_MOUNT_MAX_RETRIES x SD_MOUNT_RETRY_DELAY_MS), and the hold
+      plus one detect poll (DRV_SDSPI_POLLING_INTERVAL_MS_IDX0) ends inside
+      SD_REMOUNT_AFTER_ERROR_WAIT_MS.
+
 WHAT A CORRECT CHANGE WILL BREAK: the wiring half reads source text, so
 renaming these symbols or moving the logic fails it with the behaviour intact.
 Update the pin in the same PR; do not delete it.
@@ -50,6 +63,9 @@ SRC = os.path.join(HERE, os.pardir, os.pardir, "firmware", "src")
 SDMGR = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.c")
 SDMGR_H = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.h")
 SYSFS_H = os.path.join(SRC, "config", "default", "system", "fs", "sys_fs.h")
+DRV_C = os.path.join(SRC, "config", "default", "driver", "sdspi", "src", "drv_sdspi.c")
+SCPI_SD = os.path.join(SRC, "services", "SCPI", "SCPIStorageSD.c")
+CONFIG_H = os.path.join(SRC, "config", "default", "configuration.h")
 
 STEP = "sd_RemountStep"
 
@@ -230,6 +246,66 @@ def wiring(code):
     return problems
 
 
+def fn_body(code, name):
+    """Comment-stripped body of the ONE definition of `name`."""
+    return extract_def(code, name)
+
+
+def wiring_failnext(mgr, drv, scpi, cfg):
+    problems = []
+    flat = lambda t: re.sub(r"\s+", " ", t)
+    # W6
+    wr = flat(fn_body(mgr, "SDCardWrite"))
+    if not re.search(r"if \(writeLen > 0\) \{ sd_FailNextCardDropAfterWrite\(\(uint32_t\)writeLen\); \}", wr):
+        problems.append("W6: SDCardWrite does not count successful writes for FAILNext 3")
+    hb = flat(fn_body(mgr, "sd_FailNextCardDropAfterWrite"))
+    if not re.search(r"if \(!gFailNextCardDrop \|\| \(gSDCardData\.currentProcessState != "
+                     r"SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE\)\) \{ return; \}", hb):
+        problems.append("W6: the FAILNext 3 consume is not gated on WRITE_TO_FILE")
+    crit = re.search(r"taskENTER_CRITICAL\(\);(.*?)taskEXIT_CRITICAL\(\);", hb)
+    if not crit or "gFailNextCardDrop = false;" not in crit.group(1):
+        problems.append("W6: the FAILNext 3 arm is not cleared inside the critical section")
+    if "DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);" not in hb:
+        problems.append("W6: the consume does not request the held card drop")
+    if not re.search(r"gFailNextSessionWrite = false;\s*gFailNextCardDrop = false;", mgr):
+        problems.append("W6: the #409 scrub does not clear gFailNextCardDrop")
+    # W7
+    cd = re.search(r"case DRV_SDSPI_TASK_CHECK_DEVICE:(.*?)case DRV_SDSPI_TASK_MEDIA_INIT:", drv, re.S)
+    if not cd:
+        problems.append("W7: no CHECK_DEVICE state in drv_sdspi.c")
+    else:
+        c = flat(cd.group(1))
+        hold = c.find("if (dObj->detachHoldActive)")
+        det = c.find("lDRV_SDSPI_MediaCommandDetect")
+        hb = re.search(r"if \(dObj->detachHoldActive\) \{ if \(\(SYS_TIME_Counter64Get\(\) - "
+                       r"dObj->detachHoldStart\) < \(uint64_t\)SYS_TIME_MSToCount\(dObj->detachHoldMs\)\) "
+                       r"\{ dObj->taskState = DRV_SDSPI_TASK_START_POLLING_TIMER; break; \}", c)
+        if hold < 0 or det < 0 or hold > det or not hb:
+            problems.append("W7: a held drop does not return to the poll timer before the detect")
+        quiet = (r"\(dObj->sdState == TASK_STATE_IDLE\) && \(dObj->bufferObjList == 0U\) && "
+                 r"\(dObj->isAttached == DRV_SDSPI_IS_ATTACHED\) && "
+                 r"\(dObj->isAttachedLastStatus == DRV_SDSPI_IS_ATTACHED\)\) \{ ")
+        if not re.search(r"if \(\(dObj->detachRequested == true\) && " + quiet +
+                         r"dObj->detachRequested = false; dObj->isAttached = DRV_SDSPI_IS_DETACHED; "
+                         r"dObj->detachHoldStart = SYS_TIME_Counter64Get\(\); "
+                         r"dObj->detachHoldActive = true; \}", c):
+            problems.append("W7: a requested drop is not taken under the quiet-driver condition")
+    # W8
+    st = flat(fn_body(scpi, "SCPI_StorageSDFailNextSet"))
+    if "if (param1 < 0 || param1 > 3)" not in st or \
+       "sd_card_manager_SetFailNextCardDrop(param1 == 3);" not in st:
+        problems.append("W8: FAILNext does not take 3 and map it to SetFailNextCardDrop")
+    # W9
+    hold_ms = define_int(mgr, "SD_FAILNEXT_CARD_DROP_HOLD_MS")
+    old = define_int(mgr, "SD_MOUNT_MAX_RETRIES") * define_int(mgr, "SD_MOUNT_RETRY_DELAY_MS")
+    wait = define_int(mgr, "SD_REMOUNT_AFTER_ERROR_WAIT_MS")
+    poll = define_int(cfg, "DRV_SDSPI_POLLING_INTERVAL_MS_IDX0")
+    if not (hold_ms > old and hold_ms + poll < wait):
+        problems.append("W9: hold %d ms must exceed the old %d ms budget and hold + poll "
+                        "(%d) must stay under the %d ms wait" % (hold_ms, old, hold_ms + poll, wait))
+    return problems
+
+
 def run(out):
     code = strip_comments(read(SDMGR))
     parts = {
@@ -264,6 +340,10 @@ def run(out):
             else:
                 print("mutant %s killed" % name)
     for p in wiring(code):
+        failed.append(p)
+    for p in wiring_failnext(code, strip_comments(read(DRV_C)),
+                             strip_comments(read(SCPI_SD)),
+                             strip_comments(read(CONFIG_H))):
         failed.append(p)
     if out:
         with open(out, "w", encoding="utf-8") as fh:

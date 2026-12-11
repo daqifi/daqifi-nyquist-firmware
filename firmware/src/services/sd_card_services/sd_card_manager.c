@@ -1204,6 +1204,36 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
     return 0u;
 }
 
+/* #1422: SYST:STOR:SD:FAILNext 3's consume, called by SDCardWrite after every
+ * successful write. Counts only a live session's writes (WRITE_TO_FILE) and
+ * fires once, at SD_FAILNEXT_CARD_DROP_AFTER_BYTES. Kept out of SDCardWrite so
+ * the host harnesses that compile SDCardWrite's real body stub one call. */
+extern void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
+
+static void sd_FailNextCardDropAfterWrite(uint32_t written) {
+    bool dropNow = false;
+    if (!gFailNextCardDrop || (gSDCardData.currentProcessState !=
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    if (gFailNextCardDrop) {
+        uint32_t seen = gCardDropBytesSeen + written;
+        gCardDropBytesSeen = (seen < gCardDropBytesSeen) ? UINT32_MAX : seen;
+        if (gCardDropBytesSeen >= SD_FAILNEXT_CARD_DROP_AFTER_BYTES) {
+            gFailNextCardDrop = false;
+            dropNow = true;
+        }
+    }
+    taskEXIT_CRITICAL();
+    if (dropNow) {
+        DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card dropped "
+              "for %u ms. NOT a card fault.",
+              (unsigned)SD_FAILNEXT_CARD_DROP_HOLD_MS);
+    }
+}
+
 static int SDCardWrite() {
     int writeLen = -1;
     if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
@@ -1413,28 +1443,8 @@ static int SDCardWrite() {
         gSDCardData.fileCrcRunning =
                 CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
     }
-    /* #1422: FAILNext 3, counted on this session's successful writes. */
-    if ((writeLen > 0) && gFailNextCardDrop &&
-            (gSDCardData.currentProcessState ==
-                    SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
-        bool dropNow = false;
-        taskENTER_CRITICAL();
-        if (gFailNextCardDrop) {
-            uint32_t seen = gCardDropBytesSeen + (uint32_t)writeLen;
-            gCardDropBytesSeen = (seen < gCardDropBytesSeen) ? UINT32_MAX : seen;
-            if (gCardDropBytesSeen >= SD_FAILNEXT_CARD_DROP_AFTER_BYTES) {
-                gFailNextCardDrop = false;
-                dropNow = true;
-            }
-        }
-        taskEXIT_CRITICAL();
-        if (dropNow) {
-            extern void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
-            DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);
-            LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card dropped "
-                  "for %u ms. NOT a card fault.",
-                  (unsigned)SD_FAILNEXT_CARD_DROP_HOLD_MS);
-        }
+    if (writeLen > 0) {
+        sd_FailNextCardDropAfterWrite((uint32_t)writeLen);   /* #1422 */
     }
 __exit:
     return writeLen;
