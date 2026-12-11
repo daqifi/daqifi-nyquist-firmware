@@ -115,7 +115,8 @@ parameters are sent.
   (a reviewed maximum the row must declare, at most `SCPI_MAXP_LIMIT`). A
   callback is unanalysable when
   its call graph holds:
-  - a read in a loop (braced or not, `do`, or a backward `goto`);
+  - a read in a loop (braced or not, `do` -- its `while` condition included
+    -- or a backward `goto`);
   - recursion through a reader;
   - a reader's `scpi_t*` parameter given an alias, a cast, a stored copy, a
     member, a global or a conditional instead of a bare context name;

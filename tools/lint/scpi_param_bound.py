@@ -42,8 +42,8 @@ scpi_param_bound-unchecked.txt with a reason, either as `PATTERN` (no
 SCPI_MAXP, so an over-long unit reaches its callback as before #1401) or as
 `PATTERN = n` (a reviewed maximum the row must declare, no more than
 SCPI_MAXP_LIMIT, which is all .tag's four bits can hold) -- when its call
-graph holds anything outside the model: a read in a loop (a backward goto
-included), recursion through a reader, an unmodelled use of the context, a
+graph holds anything outside the model: a read in a loop (a do/while
+condition and a backward goto included), recursion through a reader, an unmodelled use of the context, a
 reader's address taken other than as a countable runner argument, a call
 through a command's `callback`, or a macro that cannot be expanded exactly.
 
@@ -256,6 +256,11 @@ def _loop_spans(body):
             # `do { ... } while (0)` -- the macro idiom -- runs once.
             if re.match(r"\s*\}?\s*while\s*\(\s*0\s*\)", body[end:end + 40]):
                 continue
+            # The condition runs once per pass too (codex r4).
+            t = re.match(r"\s*while\s*\(", body[end:])
+            if t:
+                close = _close_paren(body, end + t.end() - 1)
+                end = close + 1 if close > 0 else len(body)
         else:
             end = len(body)     # braceless do: the body is not parsed
         spans.append((m.start(), end))
@@ -442,6 +447,21 @@ class Graph(object):
                 lst = self.macros.setdefault(m.group(1), [])
                 if d not in lst:
                     lst.append(d)
+        # Macros that can paste: a ## in a definition, or a use of such a
+        # macro. Only these can build a reader's name (_pastes_reader).
+        self.paste_macros = {n for n, ds in self.macros.items()
+                             if any("##" in b for _p, b in ds)}
+        grew = True
+        while grew:
+            grew = False
+            for n, ds in self.macros.items():
+                if n not in self.paste_macros and any(
+                        set(_IDENT.findall(b)) & self.paste_macros
+                        for _p, b in ds):
+                    self.paste_macros.add(n)
+                    grew = True
+        self.addr_memo = {}
+        self._paste_memo, self._prefixes, self._prefix_size = {}, set(), -1
         self._find_readers()
         self.bad = {}           # (fn, i) -> why its body cannot be modelled
         for fn in self.readers:
@@ -473,22 +493,42 @@ class Graph(object):
         return (PRIMITIVE in tokens or bool(tokens & self.readers) or
                 any(RAW_ACCESS.match(t) for t in tokens))
 
-    def _pastes_reader(self, code, seen=None):
+    def _pastes_reader(self, code, active=frozenset()):
         """True when a `##` in a macro invoked in `code` (or in a macro those
         expand to) could build a reader's name: its LEFT operand -- a literal
-        identifier, or the identifiers of the argument a parameter stands for
-        -- is a proper prefix of a reader's name. The left fragment of a pasted
-        name is always such a prefix, so this misses none."""
-        seen = set() if seen is None else seen
-        names = self.readers | {PRIMITIVE}
+        identifier, or the argument a parameter stands for -- is a proper
+        prefix of a reader's name. The left fragment of a pasted name is always
+        such a prefix, so this misses none.
 
+        EVERY invocation is inspected with its own arguments, and a nested
+        macro is scanned with the invoking macro's arguments SUBSTITUTED for
+        its parameters, as the preprocessor does, so CAT2(a, b) -> CAT(a, b)
+        sees the outer arguments (codex r4). An argument's object-like macros
+        add their tokens too (an over-approximation: ## does not expand them,
+        but an argument passed through a second macro is expanded first)."""
+        if len(active) > 16:
+            return True         # deeper than the model follows: refuse
+        # The reader set only GROWS while readers are found, so a result is
+        # valid for as long as its size is unchanged.
+        size = len(self.readers)
+        if self._prefix_size != size:
+            self._prefixes = {n[:i] for n in self.readers | {PRIMITIVE}
+                              for i in range(1, len(n))}
+            self._prefix_size = size
+        key = (code, size, active)
+        if key not in self._paste_memo:
+            self._paste_memo[key] = self._pastes_reader_scan(code, active)
+        return self._paste_memo[key]
+
+    def _pastes_reader_scan(self, code, active):
         def prefix(frags):
-            return any(n.startswith(f) and n != f for f in frags for n in names)
+            return bool(frags & self._prefixes)
         for m in _IDENT.finditer(code):
             name = m.group(0)
-            if name not in self.macros or name in seen:
+            # A macro is not re-expanded inside its own expansion (C11
+            # 6.10.3.4p2), so the chain being expanded is skipped.
+            if name not in self.paste_macros or name in active:
                 continue
-            seen.add(name)
             k = m.end()
             while k < len(code) and code[k] in " \t\r\n":
                 k += 1
@@ -498,14 +538,103 @@ class Graph(object):
                 for left in re.findall(r"([A-Za-z_]\w*)\s*##", mbody):
                     if mparams and left in mparams:
                         i = mparams.index(left)
-                        frags = set(_IDENT.findall(args[i] if i < len(args)
-                                                   else " ".join(args)))
+                        arg = args[i] if i < len(args) else " ".join(args)
+                        frags = set(_IDENT.findall(arg))
+                        for t in list(frags):
+                            if t in self.macros and all(
+                                    p is None for p, _b in self.macros[t]):
+                                frags |= self._macro_tokens(t, set())
                     else:
                         frags = {left}
                     if prefix(frags):
                         return True
-                if self._pastes_reader(mbody, seen):
+                sub = mbody
+                if mparams:
+                    def put(mm, mparams=mparams, args=args):
+                        i = mparams.index(mm.group(0))
+                        return args[i] if i < len(args) else ""
+                    sub = re.sub(r"\b(?:%s)\b" % "|".join(
+                        re.escape(p) for p in mparams if p), put, mbody)
+                if self._pastes_reader(sub, active | {name}):
                     return True
+        return False
+
+    def _addr_kind(self, name, seen=None):
+        """How macro `name` can yield a reader's NAME uncalled: "bare" when a
+        definition names a reader (or such a macro) other than by calling it
+        -- any use is then an address-take; "tail" when an object-like
+        definition ENDS in one, so a use is a call only if `(` follows it
+        (`#define READ_INT SCPI_ParamInt32`, codex r4); else None."""
+        if seen is None:
+            if name not in self.addr_memo:
+                self.addr_memo[name] = self._addr_kind(name, set())
+            return self.addr_memo[name]
+        if name in seen or name not in self.macros:
+            return None
+        seen.add(name)
+        worst = None
+        for mparams, mbody in self.macros[name]:
+            for m in _IDENT.finditer(mbody):
+                t = m.group(0)
+                sub = self._addr_kind(t, seen) if t in self.macros else None
+                if t not in self.readers and t != PRIMITIVE and sub is None:
+                    continue
+                if _is_member(mbody, m.start()):
+                    continue
+                if sub != "bare" and _is_called(mbody, m.end()):
+                    continue
+                if mparams is None and sub != "bare" and \
+                        m.end() == len(mbody.rstrip()):
+                    worst = worst or "tail"
+                else:
+                    return "bare"
+        return worst
+
+    def _macro_addr(self, code, m):
+        """True when the macro invoked at match `m` in `code` yields a
+        reader's name uncalled -- an address-take the model cannot see."""
+        name = m.group(0)
+        if name not in self.macros:
+            return False
+        kind = self._addr_kind(name)
+        if kind is None and name not in self.paste_macros:
+            return False
+        if kind == "bare":
+            return True
+        k = m.end()
+        while k < len(code) and code[k] in " \t\r\n":
+            k += 1
+        close = _close_paren(code, k) if code[k:k + 1] == "(" else -1
+        if kind == "tail":
+            return not _is_called(code, m.end())
+        end = close + 1 if close > 0 else m.end()
+        if not self._pastes_reader(code[m.start():end]):
+            return False
+        # Paste the expansion one level, as the preprocessor does, and ask of
+        # every reader name it forms whether it is called -- inside the body
+        # (`a##b(context, ...)`), or by a `(` after the invocation when the
+        # name ends the expansion. A name the one level does not form (a
+        # deeper macro builds it) is refused: we cannot see how it is used.
+        args = _split_args(code[k + 1:close]) if close > 0 else []
+        names = self.readers | {PRIMITIVE}
+        for mparams, mbody in self.macros[name]:
+            sub = mbody
+            if mparams:
+                def put(mm, mparams=mparams, args=args):
+                    i = mparams.index(mm.group(0))
+                    return args[i] if i < len(args) else ""
+                sub = re.sub(r"\b(?:%s)\b" % "|".join(
+                    re.escape(p) for p in mparams if p), put, mbody)
+            exp = re.sub(r"\s*##\s*", "", sub).rstrip()
+            hits = [h for h in _IDENT.finditer(exp) if h.group(0) in names]
+            if not hits:
+                return True
+            for h in hits:
+                if _is_called(exp, h.end()):
+                    continue
+                if h.end() == len(exp) and _is_called(code, end):
+                    continue
+                return True
         return False
 
     def _contained(self, name, seen=None):
@@ -812,8 +941,15 @@ class Graph(object):
                             % (path, fn, first or "?"))
                 for m in _IDENT.finditer(body):
                     t = m.group(0)
-                    if (t not in self.readers and t != PRIMITIVE) or \
-                            _is_member(body, m.start()) or \
+                    if t not in self.macros and t not in self.readers and \
+                            t != PRIMITIVE:
+                        continue
+                    if _is_member(body, m.start()):
+                        continue
+                    if t in self.macros:
+                        if not self._macro_addr(body, m):
+                            continue
+                    elif (t not in self.readers and t != PRIMITIVE) or \
                             _is_called(body, m.end()) or \
                             (t == PRIMITIVE and fn == PRIMITIVE):
                         continue
@@ -865,10 +1001,17 @@ class Graph(object):
         for path, code in self.file_scope.items():
             for m in _IDENT.finditer(code):
                 t = m.group(0)
-                if (t not in self.readers and t != PRIMITIVE) or \
-                        _is_member(code, m.start()) or \
-                        _is_called(code, m.end()) or re.search(
-                            r"\.callback\s*=\s*$", code[:m.start()]):
+                if t not in self.macros and t not in self.readers and \
+                        t != PRIMITIVE:
+                    continue
+                if _is_member(code, m.start()) or re.search(
+                        r"\.callback\s*=\s*$", code[:m.start()]):
+                    continue
+                if t in self.macros:
+                    if not self._macro_addr(code, m):
+                        continue
+                elif (t not in self.readers and t != PRIMITIVE) or \
+                        _is_called(code, m.end()):
                     continue
                 problems.append("%s: the reader %s is named at file scope "
                                 "other than as a command's .callback"
@@ -1144,6 +1287,12 @@ scpi_result_t Cast(scpi_t * context) { int32_t v; return SCPI_ParamInt32((scpi_t
 scpi_result_t Stores(scpi_t * context) { (void)context; gSaved1401 = context; if (context == NULL) return 1; return One(context); }
 scpi_result_t Reenter(scpi_t * context) { return processCommand(context); }
 static scpi_bool_t processCommand(scpi_t * context) { const scpi_command_t * cmd = context->param_list.cmd; if (cmd->callback != NULL) { cmd->callback(context); } return TRUE; }
+scpi_result_t DoCond(scpi_t * context) { int32_t v; int n = 0; do { ++n; } while (SCPI_ParamInt32(context, &v, TRUE) && n < 3); return 0; }
+#define READ_INT SCPI_ParamInt32
+scpi_result_t ViaReadInt(scpi_t * context) { int32_t v; return READ_INT(context, &v, TRUE); }
+scpi_result_t ViaPasteSecond(scpi_t * context) { int32_t v; PASTE(No, Op); return PASTE(SCPI_Param, Int32); }
+#define PASTE2(a, b) PASTE(a, b)
+scpi_result_t ViaPaste2(scpi_t * context) { int32_t v; return PASTE2(SCPI_Param, Int32); }
 #define REPEAT(n) for (int i = 0; i < (n); ++i)
 scpi_result_t ViaRepeat(scpi_t * context) { int32_t v; REPEAT(2) { SCPI_ParamInt32(context, &v, TRUE); } return 0; }
 #define TWICE_CALL(e) ((e), (e))
@@ -1259,6 +1408,11 @@ def self_test():
                     ("AmpRunner", "a passed body given as &Body"),
                     ("ViaPaste", "a macro using ##"),
                     ("ViaLoopStmt", "a macro looping over its argument"),
+                    ("DoCond", "a read in a do/while CONDITION (codex r4)"),
+                    ("ViaPasteSecond", "a ## macro whose SECOND invocation "
+                     "pastes a reader name (codex r4)"),
+                    ("ViaPaste2", "a ## macro reached through a second "
+                     "macro that passes its arguments on (codex r4)"),
                     ("ViaRepeat", "a macro that opens a loop around the "
                      "code after it, naming no reader (codex r3)"),
                     ("ViaRunLoopMac", "a runner calling its body through a "
@@ -1270,6 +1424,8 @@ def self_test():
     ck("bound: ...also as do { s; s; } while (0)",
        g.bound("ViaTwiceStmt")[0], 2)
     ck("bound: do { s; } while (0) runs once", g.bound("ViaOnceStmt")[0], 1)
+    ck("bound: a macro naming a reader, then called, is a call",
+       g.bound("ViaReadInt")[0], 1)
     ck("bound: a runner calling its body through a macro that evaluates it "
        "twice counts 2 (codex r3)", g.bound("ViaRunTwiceMac")[0], 2)
     ck("bound: an object-like macro that reads is expanded and counted",
@@ -1340,6 +1496,14 @@ def self_test():
              "SCPI_Parameter is named at file scope"),
             ("\nvoid Grab(void) { gP = SCPI_Parameter; }\n",
              "takes the address of the reader SCPI_Parameter"),
+            ("\nstatic scpi_bool_t (*read_int)(scpi_t *, int32_t *, "
+             "scpi_bool_t) = READ_INT;\n",
+             "READ_INT is named at file scope"),
+            ("\nvoid GrabM(void) { gP = READ_INT; }\n",
+             "GrabM takes the address of the reader SCPI_ParamInt32"),
+            ("\n#define CAT(a, b) a##b\nvoid GrabP(void) { gP = "
+             "CAT(SCPI_Param, Int32); }\n",
+             "takes the address of the reader CAT"),
             ("\nvoid Copy(scpi_t * context) { const scpi_command_t *c = "
              "context->param_list.cmd; gFn = c->callback; }\n",
              "uses a command's `callback` other than by comparing it")):
