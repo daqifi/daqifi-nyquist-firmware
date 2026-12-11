@@ -523,6 +523,11 @@ def parse_registrations(text):
     # receives is not read here -- so more than one is unreadable.
     if len(tables) > 1:
         unparsed += len(tables) - 1
+    # NO recognised table while command rows exist -- a compound literal, a
+    # pointer initialiser -- would fall back to counting every row in the
+    # file, registered or not (codex r6, PR #1450).
+    if not tables and _ROW_PATTERN_FIELD.search(text):
+        unparsed += 1
     # Anything in a table other than brace rows and commas -- a macro that
     # expands to a row -- is an entry this cannot read (codex r3, PR #1450).
     for a, b in tables:
@@ -1476,7 +1481,12 @@ _PLAIN_ARGS = r"%s(?: , %s)*" % (_THIN_ARG, _THIN_ARG)
 # so both are held to plain arguments. Free text there let a getter's
 # argument -- or a second declarator, `* q = (p->X = 10, p)` -- change the
 # configuration before a BUSY refusal (codex r3, PR #1450).
-_DECL = (r"(?:const )?[A-Za-z_]\w*(?: const)?(?: \*(?: const)?)* [A-Za-z_]\w*"
+_C_KEYWORDS = ("goto", "return", "break", "continue", "if", "else", "while",
+               "for", "do", "switch", "case", "default", "sizeof")
+# `goto work ;` has the shape `T NAME ;`, so a keyword is barred as the type
+# (codex r6, PR #1450: a goto jumped over the take into the dispatch).
+_DECL = (r"(?:const )?(?!(?:%s) )[A-Za-z_]\w*(?: const)?" % "|".join(_C_KEYWORDS) +
+         r"(?: \*(?: const)?)* [A-Za-z_]\w*"
          r"(?: = (?:%s) \( %s \))? ; " % ("|".join(_PREFIX_GETTERS), _PLAIN_ARGS))
 CLAIM_REJECT = "SCPI_RejectCfgClaim"
 _ARM_ARG = r"%s(?: == %s)?" % (_THIN_ARG, _THIN_ARG)
@@ -1826,7 +1836,11 @@ def check_claims(scpi_files, other_files, table_text, claimed, reviewed,
     # under the claim is an ALIAS the token census cannot count: `#define B
     # XClaimed` then `.callback = B` registers a second, unclaimed route to
     # the body with every check green (codex r1, PR #1450). Refused.
-    pinned = set(takers) | set(dispatched) | set(fnptr_helpers)
+    # Every `*Claimed` function too, whatever its caller's shape: a wrapper
+    # that grew a statement dropped its callee from `dispatched`, and a macro
+    # alias of it then passed (codex r6, PR #1450).
+    pinned = (set(takers) | set(dispatched) | set(fnptr_helpers) |
+              {n for n in funcs if n.endswith("Claimed")})
     if pinned:
         pin_pp = re.compile(r"\b(?:%s)\b" % "|".join(sorted(pinned)))
         for p, src in sorted(list(scpi_files.items()) + list(other_files.items())):
@@ -1936,13 +1950,30 @@ def check_claims(scpi_files, other_files, table_text, claimed, reviewed,
     return problems, summary
 
 
+def _brace_depth(t, i):
+    """Brace depth at t[i], not counting a brace opened by `extern "C" {`."""
+    d, stack = 0, []
+    for j in range(i):
+        if t[j] == "{":
+            linkage = j >= 2 and t[j - 2] == "extern" and t[j - 1] == "__LIT__"
+            stack.append(linkage)
+            d += 0 if linkage else 1
+        elif t[j] == "}" and stack:
+            d -= 0 if stack.pop() else 1
+    return d
+
+
 def _is_signature(t, i):
     """True iff the NAME at t[i] is a file-scope declarator -- a definition
     or a prototype: preceded by a type-ish token (identifier or `*`) and
     followed by a parenthesised list that ends in `{` or `;`."""
     if i == 0 or not (re.fullmatch(r"[A-Za-z_]\w*", t[i - 1]) or t[i - 1] == "*"):
         return False
-    if t[i - 1] in ("return", "else", "case", "do"):
+    # Only at FILE scope (or inside an `extern "C" { }` block). Inside a
+    # function every mention is an expression: `1 * Begin()` read as the
+    # declarator `* Begin()` and hid a claim taken in streaming.c (codex
+    # r6, PR #1450).
+    if _brace_depth(t, i) != 0:
         return False
     if i + 1 >= len(t) or t[i + 1] != "(":
         return False
@@ -2484,6 +2515,26 @@ def self_test_claims():
                      '{.pattern = "CONFigure:ADC:RAW", .callback = SCPI_Range,};\n'),
              "1 unreadable row(s)"), True)
 
+    # -- codex r6 (PR #1450) ---------------------------------------------------
+    for label, stmt in (("`1 * Begin()`", "unsigned c = 1 * Streaming_BeginConfigChange();"),
+                        ("`a * Begin()`", "a * Streaming_BeginConfigChange();"),
+                        ("a local prototype-shaped statement",
+                         "StreamingCfgClaim Streaming_BeginConfigChange(void);")):
+        _ck("#896 r6: %s inside a streaming.c function is a call" % label,
+            _red(_with_prim("void Streaming_ClearStats(void) {\n    %s\n}\n" % stmt),
+                 CLAIM_PRIMITIVE_FILE + " calls"), True)
+    _ck("#896 r6: a prototype inside `extern \"C\" { }` is still a declaration",
+        _claims(other='extern "C" {\n' + _CL_OTHER + "}\n"), [])
+    _ck("#896 r6: a macro alias of an un-pinned *Claimed body is red",
+        _red(_claims(grown + "#define RANGE_BODY RangeClaimed\n"), "names RangeClaimed()"), True)
+    _ck("#896 r6: a goto ahead of the take is red",
+        _red(_claims(_CL_ADC.replace(begin, "    goto work;\n" + begin)), "SCPI_Range()"), True)
+    _ck("#896 r6: no recognised command table is unreadable",
+        _red(_claims(iface=_CL_IF.replace("static const scpi_command_t scpi_commands[] = {",
+                                          "static const scpi_command_t *scpi_commands = "
+                                          "(const scpi_command_t[]) {")),
+             "unreadable row(s)"), True)
+
     # -- (d) no stale review --------------------------------------------------
     _ck("#896 (d): a reviewed entry that takes no claim is red",
         _red(_claims(reviewed={"SCPI_Idn": "x"}), "no longer takes the claim"), True)
@@ -2693,6 +2744,37 @@ def self_test_claims():
                      "    SCPI_CMD_LIST_END\n};\n")
         _ck("#896 r5 real tree: PRECision moved to a second table reds",
             _red(real(cut), "unreadable row(s)"), True)
+
+    # codex r6's real-tree scenarios (PR #1450).
+    st_src = other.get(CLAIM_PRIMITIVE_FILE, "").replace("\r\n", "\n")
+    mm = re.search(r"(?m)^void Streaming_ClearStats\(void\) \{\n", st_src)
+    _ck("#896 r6 real tree: Streaming_ClearStats is located", bool(mm), True)
+    if mm:
+        oth = dict(other)
+        oth[CLAIM_PRIMITIVE_FILE] = (st_src[:mm.end()] +
+            "    unsigned c = 1 * Streaming_BeginConfigChange(); (void)c;\n" + st_src[mm.end():])
+        _ck("#896 r6 real tree: `1 * Begin()` in Streaming_ClearStats reds",
+            _red(check_claims(scpi, oth, scpi[if_p], claimed, reviewed)[0],
+                 CLAIM_PRIMITIVE_FILE + " calls"), True)
+    if sp >= 0 and q_row:
+        cut = dict(scpi)
+        fn6 = flat_if[sp:flat_if.find("\n}\n", sp) + 3]
+        body = flat_if.replace(fn6, fn6.replace("    Streaming_EndConfigChange();\n",
+                               "    (void)result;\n    Streaming_EndConfigChange();\n"), 1)
+        cut[if_p] = "#define PRECISION_BODY SCPI_SetDataPrecisionClaimed\n" + body.replace(
+            q_row.group(0), q_row.group(0).replace(q_row.group(1), "PRECISION_BODY"), 1)
+        _ck("#896 r6 real tree: an alias of the grown wrapper's body reds",
+            _red(real(cut), "names SCPI_SetDataPrecisionClaimed()"), True)
+        fn6g = fn6.replace("    StreamingCfgClaim claim", "    goto work;\n    StreamingCfgClaim claim", 1)
+        cut = dict(scpi)
+        cut[if_p] = flat_if.replace(fn6, fn6g, 1)
+        _ck("#896 r6 real tree: a goto ahead of SCPI_SetDataPrecision's take reds",
+            fn6g != fn6 and _red(real(cut), "SCPI_SetDataPrecision()"), True)
+    cut = dict(scpi)
+    cut[if_p] = flat_if.replace(head, "static const scpi_command_t *scpi_commands = "
+                                "(const scpi_command_t[]) {\n", 1)
+    _ck("#896 r6 real tree: a compound-literal table reds",
+        cut[if_p] != flat_if and _red(real(cut), "unreadable row(s)"), True)
 
     # codex r1's real-tree scenarios (PR #1450), each must red.
     src = scpi[if_p]
