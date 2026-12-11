@@ -735,7 +735,10 @@ class Graph(object):
             if len(defs) != 1:
                 return body, "macro %s has %d definitions" % (name, len(defs))
             mparams, mbody = defs[0]
-            if "#" in mbody or (mparams and "..." in mparams):
+            # `"..." in mparams` alone missed GNU's NAMED variadic `args...`
+            # (#1442 r8): any formal ending in ... is varargs.
+            if "#" in mbody or (mparams and any(p.endswith("...")
+                                                for p in mparams)):
                 return body, "macro %s uses #, ## or varargs" % name
             if mparams is None:
                 body = body[:m.start()] + " " + mbody + " " + body[m.end():]
@@ -1125,6 +1128,10 @@ _DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)(\(([^)]*)\))?"
 _PASTE_IDENT = re.compile(r"(?:\b(?!__VA_ARGS__\b)[A-Za-z_]\w*\s*##|"
                           r"##\s*(?!__VA_ARGS__\b)[A-Za-z_])")
 _INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.M)
+# `%:` is a digraph for `#` (and `%:%:` for `##`), `??=` a trigraph for it.
+# Every collector here reads `#` only, so a `%:define` or `%:include` would
+# be invisible to the bound: refused outright, never parsed (#1442 r8).
+_ALT_HASH = re.compile(r"%:|\?\?=")
 
 
 def _headers():
@@ -1181,9 +1188,17 @@ def census(sources, graph, headers=None, stats=None):
                 seeds.setdefault(path, []).append(body)
     problems, seen_def = [], set()
     invoked, reviewed_handoffs = set(), 0
+    alt_seen = set()
     for path in sorted(seeds):
         visible = {}
         for q in sorted(closure(path)):
+            if q not in alt_seen:
+                alt_seen.add(q)
+                if _ALT_HASH.search(cdef.mask(text(q))):
+                    problems.append(
+                        "census: %s: a %%: digraph or ??= trigraph -- a "
+                        "directive or paste spelled that way is invisible to "
+                        "the bound" % q)
             for name, mparams, body in defines(q):
                 visible.setdefault(name, []).append((q, mparams, body))
                 if (q, name, body) in seen_def:
@@ -1544,6 +1559,8 @@ scpi_result_t ParenAlias(scpi_t * context) { void *alias = (context); int32_t v;
 scpi_result_t MemoA(scpi_t * context) { MemoB(context); return MemoB(context); }
 scpi_result_t MemoB(scpi_t * context) { int32_t v = 0; if (!SCPI_ParamInt32(context, &v, FALSE) || v == 0) return 0; return MemoA(context); }
 #define TWICE(expr) ((expr), (expr))
+#define READ_ARGS(args...) args
+scpi_result_t NamedVa(scpi_t * context) { int32_t v; READ_ARGS(SCPI_ParamInt32(context, &v, TRUE)); return 0; }
 scpi_result_t ViaTwice(scpi_t * context) { int32_t v; return TWICE(SCPI_ParamInt32(context, &v, TRUE)); }
 #define TWICE_STMT(stmt) do { stmt; stmt; } while (0)
 scpi_result_t ViaTwiceStmt(scpi_t * context) { int32_t v; TWICE_STMT(SCPI_ParamInt32(context, &v, TRUE)); return 0; }
@@ -1669,6 +1686,8 @@ def self_test():
        g.bound("ForNested")[0], None)
     ck("bound: a backward goto is a loop", g.bound("GotoBack")[0], None)
     ck("bound: a forward goto is not a loop", g.bound("GotoFwd")[0], 1)
+    ck("bound: a NAMED variadic macro (`args...`) is unknown, not 0 "
+       "(#1442 r8)", g.bound("NamedVa")[0], None)
     ck("bound: a computed goto may repeat anything (#1442 r7)",
        g.bound("GotoPtr")[0], None)
     ck("bound: a cycle that reads nothing does not make its caller "
@@ -1853,6 +1872,10 @@ def self_test():
             ("\n#define PAREN(c) (((c)->interface->other)(c))\n"
              "scpi_result_t Pa(scpi_t * context) { return PAREN(context); }\n",
              "#define PAREN calls through a member"),
+            ("\n%:define TWICE(e) ((e), (e))\nscpi_result_t Tw(scpi_t * "
+             "context) { int32_t v; TWICE(SCPI_ParamInt32(context, &v, TRUE)); "
+             "return 0; }\n", "a %: digraph or ??= trigraph"),
+            ("\n??=define T2(e) e\n", "a %: digraph or ??= trigraph"),
             ("\n#define VIA(c) ((c)->interface->other(c))\n"
              "scpi_result_t Via(scpi_t * context) { VIA(context); return 0; }\n",
              "#define VIA calls through a member")):
@@ -1870,6 +1893,8 @@ def self_test():
              "libscpi's transport interface"),
             ("\nscpi_result_t M(scpi_t * context) { memset(context, 0, 4); "
              "return 0; }\n", "memset on the context"),
+            ("\nstatic const char *pct = \"100%:\";\n",
+             "a %: inside a string literal"),
             ("\n#define CALLS(f) f(1)\nscpi_result_t Cl(scpi_t * context) { "
              "return CALLS(abs); }\n",
              "a macro that calls a plain function name (#1442 r7)"),
