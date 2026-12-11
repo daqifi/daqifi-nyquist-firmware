@@ -53,8 +53,10 @@ REFUSED for the whole table, because the model rests on them:
   - a reader's address taken anywhere outside the command table and a
     countable runner argument, unless scpi_param_bound-addr.txt lists it
     with a reviewed reason;
-  - a command's `callback` used other than by comparing it (outside
-    libscpi's dispatcher);
+  - a command's `callback` used other than by comparing it, or any
+    `callback` member called with a context (outside libscpi's
+    dispatcher), and `.callback = X` naming a reader outside the command
+    table itself;
   - a file not read as C that names a reader, SCPI_Parameter, raw program
     data, scpi_t or the command table;
   - a callback whose call graph reads libscpi's raw program data
@@ -649,8 +651,27 @@ class Graph(object):
         for _params, mbody in self.macros.get(name, ()):
             if re.search(r"\bgoto\b", mbody):
                 return False
-            if any(e >= len(mbody.rstrip()) for _s, e in _loop_spans(mbody)):
-                return False
+            # Every loop keyword must sit in a loop that ENDS inside the
+            # definition -- a bare `while` (#define WHILE while, codex r5) or
+            # an open `for (...)` repeats the caller's code.
+            end = len(mbody.rstrip())
+            spans = _loop_spans(mbody)
+            for k in re.finditer(r"\b(?:for|while|do)\b", mbody):
+                if re.match(r"while\s*\(\s*0\s*\)", mbody[k.start():]) and \
+                        re.search(r"\}\s*$", mbody[:k.start()]):
+                    continue        # the tail of do { ... } while (0)
+                if re.match(r"do\s*\{", mbody[k.start():]):
+                    close = cdef.match_brace(mbody, mbody.index("{", k.start()))
+                    if close and re.match(r"\s*while\s*\(\s*0\s*\)",
+                                          mbody[close:]):
+                        continue    # do { ... } while (0): runs once
+                # Contained: the loop ends before the definition does, or
+                # ends WITH it on a closed body (`}` or `;`). A loop ending
+                # on `)` -- an open `for (...)` -- takes the caller's code.
+                if not any(s0 <= k.start() < e and
+                           (e < end or mbody[end - 1] in "};")
+                           for s0, e in spans):
+                    return False
             for t in set(_IDENT.findall(mbody)):
                 if t in self.macros and not self._contained(t, seen):
                     return False
@@ -902,6 +923,9 @@ class Graph(object):
             if in_call:
                 kind, name = _callee(body, o)
                 k, a = _arg_at(body, o, match[o], p)
+                if kind == "name" and a == t and t == PRIMITIVE:
+                    return (None, "%s passes SCPI_Parameter itself to %s"
+                            % (fn, name), raw)
                 if kind == "name" and a == t and self.runner_slot(name, k):
                     sub, why, r = self.bound(t, stack)
                     raw = raw or r
@@ -958,6 +982,7 @@ class Graph(object):
                         kind, name = _callee(body, o)
                         k, a = _arg_at(body, o, match[o], m.start())
                         if kind == "name" and a == t and \
+                                t != PRIMITIVE and \
                                 self.runner_slot(name, k):
                             continue
                     key = "%s %s" % (fn, t)
@@ -971,8 +996,22 @@ class Graph(object):
                         "scpi_param_bound-addr.txt with a reason"
                         % (path, fn, t, key))
         for fn, entries in self.defs.items():
-            for path, body, _params in entries:
-                if not TABLE_TOKENS & set(_IDENT.findall(body)):
+            for i, (path, body, params) in enumerate(entries):
+                # A call through a `callback` member that is handed this
+                # function's context is a dispatch the bound cannot see,
+                # whatever table the member came from (codex r5).
+                own = self.ctx[(fn, i)]
+                for m in re.finditer(r"(?:->|\.)\s*callback\s*\(", body):
+                    close = _close_paren(body, m.end() - 1)
+                    if fn != DISPATCHER and own & set(
+                            _IDENT.findall(body[m.end():close])):
+                        problems.append(
+                            "%s: %s calls a `callback` member with its "
+                            "scpi_t* context -- a dispatch the bound cannot "
+                            "follow" % (path, fn))
+                # The signature counts: `const scpi_command_t *cmd` (r5).
+                if not TABLE_TOKENS & set(_IDENT.findall(
+                        body + " " + (params or ""))):
                     continue
                 for m in re.finditer(r"(?:->|\.)\s*callback\b", body):
                     after = body[m.end():m.end() + 20].lstrip()
@@ -999,13 +1038,19 @@ class Graph(object):
                     "could read parameters the bound never sees"
                     % (path, why, ", ".join(hit[:5])))
         for path, code in self.file_scope.items():
+            # `.callback = X` is exempt only inside libscpi's command table
+            # itself; another table's entry is a stored reader (codex r5).
+            t0 = code.find(TABLE_OPEN)
+            t1 = (cdef.match_brace(code, t0 + len(TABLE_OPEN) - 1) or -1) \
+                if t0 >= 0 else -1
             for m in _IDENT.finditer(code):
                 t = m.group(0)
                 if t not in self.macros and t not in self.readers and \
                         t != PRIMITIVE:
                     continue
-                if _is_member(code, m.start()) or re.search(
-                        r"\.callback\s*=\s*$", code[:m.start()]):
+                if _is_member(code, m.start()) or (
+                        t0 <= m.start() < t1 and re.search(
+                            r"\.callback\s*=\s*$", code[:m.start()])):
                     continue
                 if t in self.macros:
                     if not self._macro_addr(code, m):
@@ -1293,6 +1338,8 @@ scpi_result_t ViaReadInt(scpi_t * context) { int32_t v; return READ_INT(context,
 scpi_result_t ViaPasteSecond(scpi_t * context) { int32_t v; PASTE(No, Op); return PASTE(SCPI_Param, Int32); }
 #define PASTE2(a, b) PASTE(a, b)
 scpi_result_t ViaPaste2(scpi_t * context) { int32_t v; return PASTE2(SCPI_Param, Int32); }
+#define WHILE while
+scpi_result_t ViaWhileMacro(scpi_t * context) { int32_t v; int i = 0; WHILE (i++ < 2) { SCPI_ParamInt32(context, &v, TRUE); } return 0; }
 #define REPEAT(n) for (int i = 0; i < (n); ++i)
 scpi_result_t ViaRepeat(scpi_t * context) { int32_t v; REPEAT(2) { SCPI_ParamInt32(context, &v, TRUE); } return 0; }
 #define TWICE_CALL(e) ((e), (e))
@@ -1413,6 +1460,8 @@ def self_test():
                      "pastes a reader name (codex r4)"),
                     ("ViaPaste2", "a ## macro reached through a second "
                      "macro that passes its arguments on (codex r4)"),
+                    ("ViaWhileMacro", "a macro that is a bare loop keyword "
+                     "(codex r5)"),
                     ("ViaRepeat", "a macro that opens a loop around the "
                      "code after it, naming no reader (codex r3)"),
                     ("ViaRunLoopMac", "a runner calling its body through a "
@@ -1504,6 +1553,23 @@ def self_test():
             ("\n#define CAT(a, b) a##b\nvoid GrabP(void) { gP = "
              "CAT(SCPI_Param, Int32); }\n",
              "takes the address of the reader CAT"),
+            ("\nstatic scpi_result_t RunP(scpi_t * c, scpi_bool_t (*read)"
+             "(scpi_t *, scpi_parameter_t *, scpi_bool_t)) { scpi_parameter_t "
+             "p; read(c, &p, TRUE); read(c, &p, TRUE); return 0; }\n"
+             "scpi_result_t ViaRunP(scpi_t * context) { return RunP(context, "
+             "SCPI_Parameter); }\n",
+             "ViaRunP takes the address of the reader SCPI_Parameter"),
+            ("\nstatic scpi_result_t Invoke(const scpi_command_t * cmd, "
+             "scpi_t * c) { return cmd->callback(c); }\n",
+             "Invoke calls a `callback` member with its scpi_t* context"),
+            ("\nstatic const scpi_command_t delegates[] = {{.pattern = "
+             "\"INNER\", .callback = One}};\nscpi_result_t Delegate(scpi_t * "
+             "context) { return delegates[0].callback(context); }\n",
+             "the reader One is named at file scope"),
+            ("\nstatic const scpi_command_t delegates[] = {{.pattern = "
+             "\"INNER\", .callback = One}};\nscpi_result_t Delegate(scpi_t * "
+             "context) { return delegates[0].callback(context); }\n",
+             "Delegate calls a `callback` member with its scpi_t* context"),
             ("\nvoid Copy(scpi_t * context) { const scpi_command_t *c = "
              "context->param_list.cmd; gFn = c->callback; }\n",
              "uses a command's `callback` other than by comparing it")):

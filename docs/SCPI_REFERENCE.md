@@ -131,7 +131,9 @@ parameters are sent.
   also enforces:
   - `SCPI_Parameter` is only ever called with a context, and its address is
     never taken;
-  - a command's `callback` is only compared, except in libscpi's dispatcher;
+  - a command's `callback` is only compared, and no `callback` member is
+    called with a context, except in libscpi's dispatcher;
+  - `.callback = X` names a reader only inside the command table itself;
   - no file the checker cannot read as C names a reader or `scpi_t`;
   - no reader's address is taken outside the command table and countable
     runner arguments, except the reviewed entries in
