@@ -31,9 +31,19 @@
 
 /* One word, so the SD task (the only writer) publishes it with a single
  * aligned 32-bit store, which is atomic on the PIC32MZ, and the SCPI task
- * reads it whole. 0 = nothing accepted since the last reset. */
+ * reads it whole. 0 = nothing accepted since the last reset.
+ *
+ * BUSY (#1399 audit r1): an atomic store does not make "the transport accepted
+ * the bytes" and "the word says so" one step. The SD task (priority 5) can be
+ * preempted between the two by the USB task (priority 7), whose timeout would
+ * then read the word from BEFORE the bytes it just queued -- e.g. a closed
+ * line, with "\r\n__END_OF_LIST__ OK" already in the ring, so the error is
+ * glued onto the marker. So the writer sets BUSY before each write call and
+ * clears it in the same store that publishes the result, and the reader waits
+ * until BUSY is clear. */
 #define SD_REPLY_FRAMING_DELIVERED  0x1u
 #define SD_REPLY_FRAMING_LINE_OPEN  0x2u
+#define SD_REPLY_FRAMING_BUSY       0x4u
 
 /* The word after the transport accepted `accepted` bytes of `chunk`. The
  * caller passes only the accepted prefix: a short write's tail never reached
@@ -45,6 +55,19 @@ static inline uint32_t SdReplyFraming_AfterAccept(const char *chunk,
     }
     return SD_REPLY_FRAMING_DELIVERED
            | ((chunk[accepted - 1u] != '\n') ? SD_REPLY_FRAMING_LINE_OPEN : 0u);
+}
+
+/* The word to publish after one write attempt, given the word before it
+ * (BUSY set) and how many bytes the transport accepted. Accepted bytes decide
+ * the line state; a refused attempt leaves the previous state. BUSY is clear
+ * either way: this is the store that ends the attempt. */
+static inline uint32_t SdReplyFraming_AfterAttempt(uint32_t before,
+                                                   const char *chunk,
+                                                   size_t accepted) {
+    if (accepted == 0u) {
+        return before & ~SD_REPLY_FRAMING_BUSY;
+    }
+    return SdReplyFraming_AfterAccept(chunk, accepted);
 }
 
 /* Reconcile the SCPI line state after a listing timed out, given the word

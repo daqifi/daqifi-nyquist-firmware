@@ -6,11 +6,16 @@ test_1003_1010_compound_error_line.c compiles the helper itself and proves
 what it does with a stalled listing. It cannot prove the device CALLS it.
 This checker pins the three places that make the helper load-bearing:
 
-  RECORD   sd_card_manager_DataReadyCB() (app_freertos.c) records the word
-           from the ACCEPTED prefix -- SdReplyFraming_AfterAccept(chunk,
-           bytesWritten) -- inside its `bytesWritten > 0` branch, and that is
-           the only write of gSdReplyFraming besides the declaration and
-           sd_reply_FramingReset().
+  RECORD   sd_card_manager_DataReadyCB() (app_freertos.c) sets BUSY in the
+           word before its transport write and, after the write and before it
+           acts on the result, publishes SdReplyFraming_AfterAttempt(
+           gSdReplyFraming, chunk, bytesWritten) -- the accepted prefix, BUSY
+           cleared in the same store (audit r1: a word published later than
+           the ring write can be read stale by the higher-priority USB task).
+           Those two, the declaration and sd_reply_FramingReset() are the only
+           writes of gSdReplyFraming.
+  SETTLE   sd_reply_Framing() waits while BUSY is set (bounded, vTaskDelay)
+           before it returns the word.
   RESET    SCPI_StorageSDListDir() (SCPIStorageSD.c) calls
            sd_reply_FramingReset() before it arms the listing (the
            `mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY` write), so a previous
@@ -90,8 +95,11 @@ def function_body(code, signature_re):
 
 WS = r"\s*"
 RECORD_RE = re.compile(r"gSdReplyFraming" + WS + r"=" + WS
-                       + r"SdReplyFraming_AfterAccept" + WS + r"\(" + WS
+                       + r"SdReplyFraming_AfterAttempt" + WS + r"\(" + WS
+                       + r"gSdReplyFraming" + WS + r"," + WS
                        + r"chunk" + WS + r"," + WS + r"bytesWritten" + WS + r"\)")
+BUSY_RE = re.compile(r"gSdReplyFraming" + WS + r"=" + WS + r"gSdReplyFraming" + WS
+                     + r"\|" + WS + r"SD_REPLY_FRAMING_BUSY")
 RECONCILE_RE = re.compile(
     r"SdReplyFraming_ReconcileTimeout" + WS + r"\(" + WS
     + r"sd_reply_Framing" + WS + r"\(" + WS + r"\)" + WS + r"," + WS
@@ -107,25 +115,42 @@ def check_app(src):
     try:
         cb = function_body(code, r"^size_t\s+sd_card_manager_DataReadyCB\s*\(")
         reset = function_body(code, r"^void\s+sd_reply_FramingReset\s*\(")
+        getter = function_body(code, r"^uint32_t\s+sd_reply_Framing\s*\(")
     except ValueError as e:
         return ["RECORD: %s" % e]
-    m = re.search(r"if\s*\(\s*bytesWritten\s*>\s*0u?\s*\)", cb)
-    if m is None:
-        return ["RECORD: DataReadyCB has no `if (bytesWritten > 0)` branch"]
-    accepted_branch = brace_body(cb, m.end())
-    if RECORD_RE.search(accepted_branch) is None:
-        problems.append("RECORD: DataReadyCB's bytesWritten > 0 branch does not "
-                        "record gSdReplyFraming = SdReplyFraming_AfterAccept("
-                        "chunk, bytesWritten)")
+    calls = [m.start() for m in re.finditer(r"\bsd_reply_write_(?:usb|tcp)\s*\(", cb)]
+    busy = BUSY_RE.search(cb)
+    rec = RECORD_RE.search(cb)
+    acted = re.search(r"if\s*\(\s*bytesWritten\s*>\s*0u?\s*\)", cb)
+    if len(calls) != 2:
+        problems.append("RECORD: DataReadyCB should make 2 transport write calls, "
+                        "found %d" % len(calls))
+    elif busy is None or busy.start() > min(calls):
+        problems.append("RECORD: DataReadyCB does not set SD_REPLY_FRAMING_BUSY in "
+                        "gSdReplyFraming before its transport write")
+    elif rec is None:
+        problems.append("RECORD: DataReadyCB does not publish gSdReplyFraming = "
+                        "SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, "
+                        "bytesWritten)")
+    elif rec.start() < max(calls) or acted is None or rec.start() > acted.start():
+        problems.append("RECORD: the publish must follow both write calls and "
+                        "precede `if (bytesWritten > 0)` (unconditional, so BUSY "
+                        "is always cleared)")
     if re.search(r"\bgSdReplyFraming\s*=\s*0u?\s*;", reset) is None:
         problems.append("RESET: sd_reply_FramingReset() does not clear "
                         "gSdReplyFraming to 0")
-    # Writers: the declaration's initialiser, the reset, the one record.
+    loop = re.search(r"\bfor\s*\(", getter)
+    if (loop is None
+            or re.search(r"SD_REPLY_FRAMING_BUSY", brace_body(getter, loop.end())) is None
+            or re.search(r"\bvTaskDelay\s*\(", brace_body(getter, loop.end())) is None):
+        problems.append("SETTLE: sd_reply_Framing() does not wait (a bounded loop "
+                        "with vTaskDelay) while SD_REPLY_FRAMING_BUSY is set")
+    # Writers: the declaration's initialiser, the reset, BUSY, the publish.
     decl = re.search(r"static\s+volatile\s+uint32_t\s+gSdReplyFraming\s*=", code)
-    allowed = 1 + 1 + (1 if decl else 0)
+    allowed = 1 + 2 + (1 if decl else 0)
     if len(writes) != allowed:
         problems.append("RECORD: gSdReplyFraming has %d writes, want %d (the "
-                        "declaration, the reset, DataReadyCB's record)"
+                        "declaration, the reset, BUSY, the publish)"
                         % (len(writes), allowed))
     return problems
 
@@ -182,11 +207,19 @@ def mutate(src, old, new):
 
 
 MUTANTS = [
-    ("app", "record dropped",
-     "gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten);", ";"),
-    ("app", "record from the offered length, not the accepted one",
-     "SdReplyFraming_AfterAccept(chunk, bytesWritten)",
-     "SdReplyFraming_AfterAccept(chunk, toSend)"),
+    ("app", "publish dropped",
+     "        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,\n"
+     "                                                      bytesWritten);\n", "\n"),
+    ("app", "publish from the offered length, not the accepted one",
+     "SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,\n"
+     "                                                      bytesWritten)",
+     "SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,\n"
+     "                                                      toSend)"),
+    ("app", "BUSY never set (audit r1's race)",
+     "        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;\n", "\n"),
+    ("app", "reader does not wait out BUSY",
+     "        if ((w & SD_REPLY_FRAMING_BUSY) == 0u) {\n            return w;\n        }\n        vTaskDelay(1);",
+     "        return w;"),
     ("app", "reset does nothing",
      "void sd_reply_FramingReset(void) {\n    gSdReplyFraming = 0u;",
      "void sd_reply_FramingReset(void) {\n    (void)0;"),
@@ -221,10 +254,26 @@ static volatile uint32_t gSdReplyFraming = 0u;
 void sd_reply_FramingReset(void) {
     gSdReplyFraming = 0u;
 }
+uint32_t sd_reply_Framing(void) {
+    for (uint32_t i = 0u; i < N; i++) {
+        const uint32_t w = gSdReplyFraming;
+        if ((w & SD_REPLY_FRAMING_BUSY) == 0u) {
+            return w;
+        }
+        vTaskDelay(1);
+    }
+    return gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+}
 size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *p, size_t n) {
     while (x) {
+        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;
+        if (toTcp) {
+            bytesWritten = sd_reply_write_tcp(g, chunk, toSend);
+        } else {
+            bytesWritten = sd_reply_write_usb(chunk, toSend);
+        }
+        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, bytesWritten);
         if (bytesWritten > 0) {
-            gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten);
             transferredLength += bytesWritten;
         }
     }
@@ -248,14 +297,24 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
 def self_test():
     cases = [
         ("both fixtures pass", APP_OK, SD_OK, False),
-        ("record in a comment only",
-         APP_OK.replace("gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten);",
-                        "/* gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten); */"),
+        ("publish in a comment only",
+         APP_OK.replace("        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, bytesWritten);",
+                        "        /* gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, bytesWritten); */"),
          SD_OK, True),
-        ("record outside the accepted branch",
-         APP_OK.replace("            gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten);\n", "")
-               .replace("    while (x) {", "    gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten);\n    while (x) {"),
+        ("publish only inside the accepted branch (BUSY left set on a refusal)",
+         APP_OK.replace("        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, bytesWritten);\n", "")
+               .replace("            transferredLength += bytesWritten;",
+                        "            gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, bytesWritten);\n"
+                        "            transferredLength += bytesWritten;"),
          SD_OK, True),
+        ("BUSY set after the write",
+         APP_OK.replace("        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;\n", "")
+               .replace("        gSdReplyFraming = SdReplyFraming_AfterAttempt(",
+                        "        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;\n"
+                        "        gSdReplyFraming = SdReplyFraming_AfterAttempt("),
+         SD_OK, True),
+        ("reader returns without waiting",
+         APP_OK.replace("        vTaskDelay(1);\n", ""), SD_OK, True),
         ("a second writer", APP_OK.replace("transferredLength += bytesWritten;",
                                            "transferredLength += bytesWritten; gSdReplyFraming = 3u;"),
          SD_OK, True),

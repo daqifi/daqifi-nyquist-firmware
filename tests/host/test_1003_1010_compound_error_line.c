@@ -868,6 +868,23 @@ TEST(bypass_timeout_mid_entry_after_a_predecessor) {
     ASSERT_CAPTURE_EQ("OK;" TEST_STALL_MIDENTRY "\r\n**ERROR: -200, \"Execution error\"\r\n");
 }
 
+/* #1399 audit r1: the word the SD task publishes after one write attempt.
+ * BUSY is cleared by that store whatever was accepted; accepted bytes replace
+ * the line state; a refused attempt keeps the state from before it. The
+ * audit's case: a closed line, then the end marker accepted -- the published
+ * word must say OPEN, or the error glues onto "__END_OF_LIST__ OK". */
+TEST(bypass_publish_after_an_attempt) {
+    const uint32_t D = SD_REPLY_FRAMING_DELIVERED, O = SD_REPLY_FRAMING_LINE_OPEN,
+                   B = SD_REPLY_FRAMING_BUSY;
+    const char *marker = TEST_BYPASS_PAYLOAD;
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | B, marker, strlen(marker)), D | O);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | O | B, TEST_STALL_ATLINE,
+                                          strlen(TEST_STALL_ATLINE)), D);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | O | B, marker, 0u), D | O);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(D | B, marker, 0u), D);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(B, marker, 0u), 0u);
+}
+
 /* ---- findings 1 and 2: an empty successful query loses its own
  * compound-response field (same root cause, two different real callbacks --
  * SYSTem:COMMunicate:UART:READ? 0 and SYST:LOG? on an empty buffer; TEST:
@@ -1448,6 +1465,7 @@ int main(void) {
     RUN(bypass_timeout_mid_entry_starts_the_error_on_its_own_line);
     RUN(bypass_timeout_at_a_line_end_adds_no_blank_line);
     RUN(bypass_timeout_mid_entry_after_a_predecessor);
+    RUN(bypass_publish_after_an_attempt);
     RUN(empty_successful_query_keeps_its_own_separator_slot);
     RUN(empty_successful_query_as_last_unit_still_gets_leading_separator);
     RUN(payload_after_partial_error_keeps_next_units_separator);

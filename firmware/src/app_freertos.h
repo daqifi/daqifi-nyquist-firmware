@@ -333,6 +333,8 @@ uint32_t app_SDCard_BusHoldMaxMs(void);
  * the only writer; SCPI_StorageSDListDir() resets it before arming a listing
  * and reads it on timeout, to frame the error the way SCPI_TrackLineOpen()
  * would have framed it had the listing gone through the funnel.
+ * sd_reply_Framing() may sleep: it waits (bounded) for a write attempt in
+ * flight to publish, so call it only from task context.
  */
 void sd_reply_FramingReset(void);
 uint32_t sd_reply_Framing(void);

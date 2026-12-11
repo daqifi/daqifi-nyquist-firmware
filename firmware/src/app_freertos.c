@@ -232,12 +232,32 @@ static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t l
  * below and read whole by the SCPI task, so no critical section is needed. */
 static volatile uint32_t gSdReplyFraming = 0u;
 
+/* How long the reader waits out a write attempt in flight. An attempt is one
+ * non-blocking ring write (the USB writer takes its mutex with no wait; the
+ * TCP writer's mutex is held only briefly by its drain), so this is far more
+ * than one needs. */
+#define SD_REPLY_FRAMING_SETTLE_TICKS 100u
+
 void sd_reply_FramingReset(void) {
     gSdReplyFraming = 0u;
 }
 
 uint32_t sd_reply_Framing(void) {
-    return gSdReplyFraming;
+    /* #1399 audit r1: wait until no write attempt is in flight, so the word
+     * covers every byte the transport has accepted. The SD task runs while we
+     * sleep: from the USB task (priority 7) a clear BUSY means the SD task is
+     * not mid-attempt, as it cannot run while we do; from app_WifiTask
+     * (priority 2) the SD task completes an attempt before we run again unless
+     * it blocks inside it, and then BUSY is still set. If the bound expires,
+     * the last settled state is the best available answer. */
+    for (uint32_t i = 0u; i < SD_REPLY_FRAMING_SETTLE_TICKS; i++) {
+        const uint32_t w = gSdReplyFraming;
+        if ((w & SD_REPLY_FRAMING_BUSY) == 0u) {
+            return w;
+        }
+        vTaskDelay(1);
+    }
+    return gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
 }
 
 /* fw#1265: returns the number of bytes the transport accepted (see the
@@ -293,16 +313,19 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
 
         const char *chunk = (const char *) pDataBuff + transferredLength;
         size_t bytesWritten;
+        /* #1399: BUSY from before the write until the store that publishes
+         * what it accepted, so a timeout cannot read a word that lags the ring
+         * (see Util/SdReplyFraming.h). */
+        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;
         if (toTcp) {
             bytesWritten = sd_reply_write_tcp(replyGeneration, chunk, toSend);
         } else {
             bytesWritten = sd_reply_write_usb(chunk, toSend);
         }
+        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,
+                                                      bytesWritten);
 
         if (bytesWritten > 0) {
-            /* #1399: these bytes reached the transport, so they decide the
-             * line state a timeout must frame its error against. */
-            gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten);
             transferredLength += bytesWritten;
             retryCount = 0;
             // If partial write, yield to let USB drain before retrying
