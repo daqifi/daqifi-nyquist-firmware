@@ -480,6 +480,32 @@ def _command_tables(text):
     return out
 
 
+def _top_level_split(row):
+    """`row` split at commas outside parentheses, brackets and literals."""
+    out, cur, d, i = [], [], 0, 0
+    while i < len(row):
+        ch = row[i]
+        if ch in "\"'":
+            j = i + 1
+            while j < len(row) and row[j] != ch:
+                j += 2 if row[j] == "\\" else 1
+            cur.append(row[i:j + 1])
+            i = j + 1
+            continue
+        if ch in "([":
+            d += 1
+        elif ch in ")]":
+            d -= 1
+        if ch == "," and d == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
 def parse_registrations(text):
     """-> (registrations, unparsed) from an already-comment-stripped table.
 
@@ -523,7 +549,21 @@ def parse_registrations(text):
                 len(re.findall(r"\.callback\s*=", row)) > 1):
             unparsed += 1
             continue
+        # Every element of a designated row must itself be designated. A
+        # positional element after `.pattern = ...` initialises the NEXT
+        # member -- `.callback` -- overriding the one this read (codex r4,
+        # PR #1450).
+        if any(e.strip() and not e.strip().startswith(".")
+               for e in _top_level_split(row)):
+            unparsed += 1
+            continue
         if _ROW_NULL.search(row):
+            # libscpi's findCommandHeader stops at the first NULL pattern, so
+            # a NULL row with rows after it hides them from the device while
+            # this would still count them (codex r4, PR #1450).
+            if any(a <= rm.start() < b and _ROW.search(text, rm.end(), b)
+                   for a, b in tables):
+                unparsed += 1
             continue                      # libscpi's end-of-table sentinel
         pat, cb = _ROW_PATTERN.search(row), _ROW_CALLBACK.search(row)
         if pat and cb:
@@ -1432,7 +1472,7 @@ _TAKE_INLINE = (r"if \( %s \( \) != %s \) \{ %s\} "
                 % (CLAIM_BEGIN, CLAIM_OK, _ARM))
 _SHAPE = re.compile(
     r"^\{ (?P<pre>(?:%s)*)(?P<take>%s|%s)(?P<body>.*[;}] )%s \( \) ; "
-    r"return [A-Za-z_]\w* ; \}$"
+    r"return (?P<ret>[A-Za-z_]\w*) ; \}$"
     % (_DECL, _TAKE_STORED, _TAKE_INLINE, CLAIM_END))
 # BODY must end on `;` or `}`, so the release STARTS a statement. Without
 # that, `if (r == SCPI_RES_OK) Streaming_EndConfigChange();` -- a release on
@@ -1503,9 +1543,15 @@ def plain_name(name, macros, _seen=None):
         for i, tk in enumerate(r):
             if tk in _ASSIGN_OPS:
                 return False
+            # A call is `(` after a name, `)` or `]`: `f(x)`, `(f)(x)`,
+            # `(*fp)(x)`, `t[i](x)`. Only the first shape was caught, so
+            # `#define K (SetX)()` passed (codex r4, PR #1450). A cast
+            # applied to a parenthesised value reads the same and is refused
+            # too: fail closed.
+            if tk == "(" and i > 0 and (r[i - 1] in (")", "]") or
+                                       re.fullmatch(r"[A-Za-z_]\w*", r[i - 1])):
+                return False
             if re.fullmatch(r"[A-Za-z_]\w*", tk):
-                if i + 1 < len(r) and r[i + 1] == "(":
-                    return False
                 if not plain_name(tk, macros, seen):
                     return False
     return True
@@ -1541,12 +1587,17 @@ def wrapper_shape(body_toks, exits=frozenset(), macros=None):
                 "verdict branched on and refused, a body that cannot leave, "
                 "one release, then `return <var>;`)"), None
     if macros:
-        hid = sorted({n for n in _names(m.group("pre") + " " + m.group("take"))
+        # The final `return NAME;` runs AFTER the release, so it is held to
+        # the same rule: `#define RESULT (cfg->X = 10, result)` did work
+        # after the claim was given back (codex r4, PR #1450).
+        hid = sorted({n for n in _names(" ".join((m.group("pre"), m.group("take"),
+                                                   m.group("ret"))))
                       if not plain_name(n, macros)})
         if hid:
-            return ("ahead of the take or in its refusal arm uses %s, a macro "
-                    "that expands to a call or an assignment, so work runs "
-                    "without the claim" % "/".join(hid)), None
+            return ("ahead of the take, in its refusal arm or in the final "
+                    "return uses %s, a macro that expands to a call or an "
+                    "assignment, so work runs without the claim"
+                    % "/".join(hid)), None
     body = m.group("body")
     bad = sorted(set(body.split()) & _BODY_FORBIDDEN)
     if bad:
@@ -2312,6 +2363,41 @@ def self_test_claims():
             '    SCPI_CMD_LIST_END,\n    {.pattern = "*IDN?", .callback = SCPI_Idn,},')),
             "unreadable row(s)"), True)
 
+    # -- codex r4 (PR #1450) ---------------------------------------------------
+    first_row = '    {.pattern = "*IDN?", .callback = SCPI_Idn,},'
+    _ck("#896 r4: a NULL row ahead of other rows is unreadable",
+        _red(_claims(iface=_CL_IF.replace(first_row,
+             '    {.pattern = NULL, .callback = NULL},\n' + first_row)),
+             "1 unreadable row(s)"), True)
+    _ck("#896 r4: ...but a NULL row LAST is the sentinel",
+        _claims(iface=_CL_IF.replace("    SCPI_CMD_LIST_END",
+                "    {.pattern = NULL, .callback = SCPI_Idn,},")), [])
+    _ck("#896 r4: a positional element after the designated fields is unreadable",
+        _red(_claims(iface=_CL_IF.replace(
+            '{.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_Range,},',
+            '{.callback = SCPI_Range, .pattern = "CONFigure:ADC:RANGe", SCPI_Idn},')),
+            "1 unreadable row(s)"), True)
+    _ck("#896 r4: ...a designated .tag is not positional",
+        _claims(iface=_CL_IF.replace(
+            '{.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_Range,},',
+            '{.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_Range, .tag = 3,},')), [])
+    ret = "    Streaming_EndConfigChange();\n    return result;\n}\nstatic scpi_result_t CalSaveCommon"
+    assert ret in _CL_ADC
+    _ck("#896 r4: a final return macro doing work after the release is red",
+        _red(_claims("#define RESULT (gX = 10, result)\n" + _CL_ADC.replace(
+            ret, ret.replace("return result;", "return RESULT;"))), "uses RESULT"), True)
+    for label, defn in (("`(Fn)()`", "(SetKind)()"), ("`(*fp)()`", "(*gKindFn)()"),
+                        ("`t[0]()`", "gKinds[0]()")):
+        _ck("#896 r4: a thin argument macro calling through %s is not thin" % label,
+            _red(_claims("#define KIND %s\n" % defn + _CL_ADC.replace(
+                "    return CalSaveCommon(context, 1);",
+                "    return CalSaveCommon(context, KIND);")),
+                "CONFigure:ADC:SAVEcal is listed in"), True)
+    _ck("#896 r4: a getter argument macro `(Fn)()` is red",
+        _red(_claims("#define AIN (AinKey)()\n" +
+                     _CL_ADC.replace("BOARDRUNTIMECONFIG_AIN_CHANNELS);", "AIN);")),
+             "uses AIN"), True)
+
     # -- (d) no stale review --------------------------------------------------
     _ck("#896 (d): a reviewed entry that takes no claim is red",
         _red(_claims(reviewed={"SCPI_Idn": "x"}), "no longer takes the claim"), True)
@@ -2462,6 +2548,36 @@ def self_test_claims():
         cut[if_p] = flat_if.replace(head, head + "    " + row + "\n", 1)
         _ck("#896 r3 real tree: %s in the table reds" % label,
             _red(real(cut), "unreadable row(s)"), True)
+
+    # codex r4's real-tree scenarios (PR #1450).
+    for label, edit, want in (
+            ("an early NULL row",
+             lambda f: f.replace(head, head + "    {.pattern = NULL, .callback = NULL},\n", 1),
+             "unreadable row(s)"),
+            ("a positional element overriding PRECision's callback",
+             lambda f: f.replace(
+                 '{.pattern = "CONFigure:VOLTage:PRECision", .callback = SCPI_SetDataPrecision,}',
+                 '{.callback = SCPI_SetDataPrecision, .pattern = "CONFigure:VOLTage:PRECision",'
+                 ' SCPI_GetDataPrecision}', 1),
+             "unreadable row(s)")):
+        cut = dict(scpi)
+        cut[if_p] = edit(flat_if)
+        _ck("#896 r4 real tree: the edit for %s applied" % label, cut[if_p] != flat_if, True)
+        _ck("#896 r4 real tree: %s reds" % label, _red(real(cut), want), True)
+    if sp >= 0:
+        fn = flat_if[sp:flat_if.find("\n}\n", sp) + 3]
+        cut = dict(scpi)
+        cut[if_p] = ("#define PRECISION_RESULT (gX = 10, result)\n" +
+                     flat_if.replace(fn, fn.replace("    return result;\n",
+                                                    "    return PRECISION_RESULT;\n"), 1))
+        _ck("#896 r4 real tree: a final-return macro in SCPI_SetDataPrecision reds",
+            _red(real(cut), "uses PRECISION_RESULT"), True)
+    if m:
+        cut = dict(scpi)
+        cut[adc_p] = ("#define FACTORY_KIND (FactoryKind)()\n" +
+                      flat_adc.replace(m.group(0), m.group(1) + "FACTORY_KIND,", 1))
+        _ck("#896 r4 real tree: a `(Fn)()` macro argument reds SAVEFcal",
+            _red(real(cut), "CONFigure:ADC:SAVEFcal is listed in"), True)
 
     # codex r1's real-tree scenarios (PR #1450), each must red.
     src = scpi[if_p]
