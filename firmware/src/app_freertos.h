@@ -277,6 +277,14 @@ void APP_FREERTOS_Initialize ( void );
 bool app_SDCard_SpiOwnedByWifi(void);
 
 /**
+ * #1362: true when the power state lets app_SDCardTask pump the SD state
+ * machine (POWERED_UP or POWERED_UP_EXT_DOWN). The task's own WAIT_POWER_UP
+ * exit uses it, so callers see the same answer the task acts on. Live, not
+ * published, for the reason given on app_SDCard_SpiOwnedByWifi() above.
+ */
+bool app_SDCard_PowerAllowsSd(void);
+
+/**
  * #985: the WiFi-STREAMING term of app_SDCard_SpiOwnedByWifi() above, on its
  * own. Same liveness and same callable-from-any-task contract; it is one of
  * the three conditions that function ORs together.
