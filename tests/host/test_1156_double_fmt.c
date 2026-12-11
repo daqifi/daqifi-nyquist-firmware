@@ -12,8 +12,10 @@
  * individually as well, because a property test that happened to miss the
  * 16-digit boundary would still pass.
  *
- * Header-only and dependency-free, so this needs no UUT copy and no stubs.
- * -lm is for the math used to build the test vectors.
+ * Header-only apart from the vendored Ryu printer (#1375), so this links
+ * Util/DoubleFmtRyu.c and needs no UUT copy and no stubs. -lm is for the
+ * math used to build the test vectors. The million-value comparison against
+ * Python's correctly rounded formatting is test_1375_double_digits.c.
  * ========================================================================== */
 #include <float.h>
 #include <math.h>
@@ -110,8 +112,12 @@ TEST(the_calibration_identity_values_are_unchanged)
     ASSERT_STR_EQ(buf, "1");
     daqifi_double_to_str(0.0, buf, sizeof buf);
     ASSERT_STR_EQ(buf, "0");
+    /* #1375 ruling: -0 answers "0", which is what the DEVICE has always
+     * answered (musl's %g drops the sign of zero). This assertion used to
+     * say "-0" -- the host libc's text, which the device never sent.
+     * Calibration is v*M + B, where -0 and 0 are the same value. */
     daqifi_double_to_str(-0.0, buf, sizeof buf);
-    ASSERT_STR_EQ(buf, "-0");
+    ASSERT_STR_EQ(buf, "0");
 }
 
 TEST(round_trip_holds_across_the_ordinary_calibration_range)
@@ -203,19 +209,15 @@ TEST(a_short_buffer_never_yields_a_TRUNCATED_numeral)
          * failed. Measured: with `break` restored, this test passed and
          * merely reported 4 FEWER assertions.
          *
-         * So the contract is asserted directly, against an oracle computed
-         * here rather than by the code under test: if ANY of the three widths
-         * fits `len`, the function must produce something. */
-        {
-            int digits, any_fits = 0;
-            for (digits = 15; digits <= 17; digits++) {
-                char probe[64];
-                int pn = snprintf(probe, sizeof probe, "%.*lg", digits, v);
-                if (pn > 0 && (size_t) pn < len) {
-                    any_fits = 1;
-                }
-            }
-            ASSERT_EQ(n > 0, any_fits != 0);
+         * So the contract is asserted directly, against an oracle written
+         * here rather than computed by the code under test: the exact
+         * rendering is the 16 characters "9007199254740991", and since #1375
+         * the function returns exactly that or nothing -- it no longer falls
+         * back to a narrower, inexact width when the exact one does not fit.
+         * (For this value the narrower width is 20 characters anyway.) */
+        ASSERT_EQ(n > 0, len > strlen("9007199254740991"));
+        if (n > 0) {
+            ASSERT_TRUE(strcmp(small, "9007199254740991") == 0);
         }
 
         if (n > 0) {
@@ -263,11 +265,12 @@ TEST(the_extremes_render_to_their_known_exact_decimal)
      * these strings, so a formatter that silently stopped reproducing them
      * fails here.
      *
-     * ⚠ #1144 measured this toolchain's own `%g` as unfaithful at the
-     * extremes, and the DEVICE returns `0e+309` for a stored DBL_MAX. That is
-     * a claim about XC32, provable only on XC32, and the companion device
-     * test owns it. On the host these literals are what glibc produces, so
-     * this is a real assertion here and the honest division of labour. */
+     * ⚠ #1144/#1375 measured this toolchain's own `%g` as unfaithful at the
+     * extremes (the device answered `0e+309`, then `1.797693134862316e+308`,
+     * for a stored DBL_MAX). Since #1375 these digits come from Ryu, which is
+     * integer arithmetic and the same code on both platforms, so the host
+     * result IS the device result for these strings; the companion device
+     * test confirms it on hardware. */
     static const struct { double v; const char *want; } known[] = {
         { DBL_MAX,  "1.7976931348623157e+308" },
         { -DBL_MAX, "-1.7976931348623157e+308" },

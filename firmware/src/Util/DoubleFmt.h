@@ -1,91 +1,115 @@
 /*
  * DoubleFmt.h — shortest decimal rendering of a double that reads back
  * EXACTLY, for libscpi's SCPIDEFINE_doubleToStr (#1156) and for the
- * calibration numbers in CONF:CAP:JSON? (CapJsonDouble, #1364).
+ * calibration numbers in CONF:CAP:JSON? (CapJsonDouble, #1364). Through
+ * SCPI_ResultDouble it is also the text of every double-valued SCPI reply:
+ * CONF:ADC:CHANCALM?/CHANCALB? and the DIO:MEAS frequency, period, pulse
+ * width and duty replies.
  *
- * THE DEFECT. libscpi formatted every double with "%.15lg". A double carries
- * up to 17 significant digits, so a coefficient needing 16 or 17 could not be
- * read back: `CONFigure:ADC:CHANCALM?` answered a ROUNDED value, the error
- * queue stayed clean, and nothing said so — which makes any read-modify-write
- * of calibration silently lossy. Worse for a client that verifies its own
- * restore: it compares rounded against rounded, so the check passes while the
- * board has drifted. That verification cannot fail on this class of value.
+ * THE FIRST DEFECT (#1156). libscpi formatted every double with "%.15lg". A
+ * double carries up to 17 significant digits, so a coefficient needing 16 or
+ * 17 could not be read back: `CONFigure:ADC:CHANCALM?` answered a ROUNDED
+ * value, the error queue stayed clean, and nothing said so — which makes any
+ * read-modify-write of calibration silently lossy. A client verifying its own
+ * restore compares rounded against rounded, so that check cannot fail.
  *
- * WHY NOT JUST "%.17lg". It would fix the round trip and make every ordinary
- * value ugly for every getter that formats a double — 0.1 would answer
- * 0.10000000000000001. So this picks the NARROWEST width that reproduces the
- * value: 15 first, so output stays BYTE-IDENTICAL to the old format wherever
- * 15 digits already sufficed, then 16, then 17.
+ * WHY NOT JUST "%.17lg". It would make every ordinary value ugly — 0.1 would
+ * answer 0.10000000000000001. The policy is the shortest text that reads back
+ * exactly, but never fewer than 15 significant digits' worth of layout, so
+ * output stays BYTE-IDENTICAL to the old "%.15lg" wherever 15 digits already
+ * sufficed (see THE WIRE POLICY below).
  *
- * ⭐ THE WIDTH IS CHOSEN BY PARSING THE RESULT BACK, not by a rule about the
- * value. That is the design, not an implementation detail: the check that the
- * text is faithful IS the thing that selects the text, so the two cannot
- * disagree. A rule-based widening ("use 17 when the value looks computed")
- * would be a guess, and it would fail silently in exactly the cases #1156 is
- * about. The verification co-occurs with the thing it guards.
+ * THE SECOND DEFECT (#1375): THE DEVICE'S `%g` IS WRONG AT 16-17 DIGITS. The
+ * firmware links XC32's musl (`pic32mx/lib/fpu64/libc-musl.a`), and its `%g`
+ * writes a wrong last digit for most values needing 16 or 17 digits, and
+ * sometimes text that is not a number at all ('0' - 1 = '/', so 0.09 came out
+ * "0.09/99999999999999", #1364). Measured by running that exact library in
+ * the MPLAB simulator on 319 values: `%.16g` wrong for 97 normal values plus 6
+ * malformed, `%.17g` wrong for 236 plus 16 malformed, and even `%.15g` wrong
+ * for DBL_MAX ("9.99999999999999e+309") and e. 319 of 319 board read-backs
+ * matched the simulator. The same library's `strtod` was correct for every
+ * normal value, so the stored coefficient was right and only its TEXT was
+ * wrong. Microchip's library reference (DS-50003209C, §6.19) promises no
+ * correctly rounded conversion, so there was no vendor path to switch to.
  *
- * ⚠ WHAT THIS CANNOT PROMISE. An exact round trip at every magnitude. #1144
- * measured this toolchain's own conversions as unfaithful at the extremes
- * ("%.17g" of 1e300 gives 9.999999999999998e+299). Where NO width reproduces
- * the value, the widest that fits is returned and
- * `daqifi_double_round_trips()` reports that it did not verify, so a test can
- * STATE which values this platform carries rather than assume all of them do.
+ * So the digits no longer come from `%g`. They come from Ryu (Ulf Adams,
+ * PLDI 2018), vendored unmodified in third_party/ryu and built by
+ * Util/DoubleFmtRyu.c. Ryu computes the shortest decimal that reads back as
+ * exactly `v` (and of those, the one nearest `v`), using integer arithmetic
+ * only, so neither the libc nor the FPU mode (XC32's startup code sets FCSR
+ * FS=1, flush-to-zero) is involved. This file only lays those digits out the
+ * way `%g` would, which is ordinary string handling that the host tests check
+ * against Python's correctly rounded formatting over more than a million
+ * values.
  *
- * ⛔ AND AT DBL_MAX THAT FALLBACK IS NOT STRICTLY AN IMPROVEMENT — measured
- * on an NQ1, same board, same getter, both images:
+ * THE WIRE POLICY, and why it equals the old one. Let d be Ryu's shortest
+ * digits for `v`, k their count and x the decimal exponent of the first digit.
+ * The text is `d` laid out as C's "%.Pg" would lay out a P-digit number, with
+ * P = max(15, k), trailing zeros removed as %g removes them. The old policy
+ * (#1156) was "the narrowest P in 15..17 whose correctly rounded %.Pg reads
+ * back exactly". The two agree everywhere except one family:
+ *   - k <= 15: d is within half an ulp of v, and half an ulp (~1.1e-16
+ *     relative) is far below half a step of the 15-digit grid (>= 5e-16
+ *     relative), so the correctly rounded 15-digit value IS d, zero-padded.
+ *     Both give P = 15 and the same text.
+ *   - k = 17: correctly rounded 17-digit text always reads back, and Ryu picks
+ *     the nearest 17-digit decimal that reads back, so both give it.
+ *   - k = 16: the same argument holds unless the nearest 16-digit decimal lies
+ *     OUTSIDE the round-trip interval while Ryu's (a farther one) lies inside.
+ *     That needs a lopsided interval, which only exact powers of two have.
+ *     Exhaustively: 46 of the 2046 positive normal powers of two (92 with
+ *     sign), spread from 2^-1017 to 2^976 and including ordinary magnitudes
+ *     (2^-24 = 5.9604644775390625e-08 is one), where the old policy fell
+ *     through to 17 digits and this gives Ryu's 16 ("5.960464477539063e-08").
+ *     Both texts read back exactly; this one is shorter. tests/host pins
+ *     that set, member by member.
+ *   - Subnormals: the k <= 15 argument needs a full 53-bit significand, which
+ *     a subnormal does not have, so the old policy would print 15 digits
+ *     where Ryu prints fewer (5e-324, not 4.94065645841247e-324). See
+ *     DELIBERATE EXCEPTIONS.
  *
- *     old ("%.15lg")  -> "0e+309"                  parses to 0.0
- *     new (this file) -> "1.797693134862316e+308"  parses to INFINITY
+ * DELIBERATE EXCEPTIONS:
+ *   - -0 renders as "0", which is what the device has always answered (musl's
+ *     `%g` drops the sign of zero). Calibration uses v*M + B, where -0 and 0
+ *     are the same; a "-0" would be a wire change with no numeric effect.
+ *   - Subnormals now render as their shortest exact digits ("5e-324"; the
+ *     device used to answer "0"). The device's `strtod`
+ *     flushes subnormal INPUT to 0 (FS=1), so a client cannot store one
+ *     through a setter, and arithmetic under FS=1 does not produce them. Out
+ *     of scope for #1375; recorded there.
+ *   - Zero and the sign test go by the bits, not by `v == 0.0`: under FS=1 a
+ *     subnormal compares equal to zero on the device and not on the host, and
+ *     this file must give one answer on both.
  *
- * The toolchain cannot render DBL_MAX to 17 significant digits at all, so no
- * width round-trips and the 16-digit result is returned — and that rendering
- * rounds UP past the representable maximum, so a client parsing it gets inf
- * for a finite stored value. An earlier revision of this comment claimed the
- * fallback was "never worse than the old behaviour"; 0.0 -> inf does not
- * support that, so the claim is withdrawn rather than softened. Both answers
- * are wrong; inf is at least detectable by an isfinite() check where 0.0
- * looks plausible — the same argument #1199 made for null over a clamped
- * INT32_MAX — but that is a consolation, not a promise.
- *
- * The defect there is the toolchain's conversion, not the digit count, and it
- * is #1144's surface. #1156 is the width, and the width is fixed.
- *
- * ⚠ AND IT NEVER EMITS A TRUNCATED NUMERAL. A numeral cut off by a short
- * buffer is a CORRUPT value, strictly worse than a rounded one — 1.2345e+10
- * truncated to "1.2345e+1" is wrong by a factor of 10^9, not by an epsilon.
- * So a width is only eligible if its rendering FITS; if NO width fits, the
- * empty string and 0 are returned. That is a deliberate difference from the
- * old `snprintf`, which wrote a TRUNCATED numeral and reported `len-1`: an
- * empty reply is recognisably absent, a truncated number is not. It is only
+ * ⚠ IT NEVER EMITS A TRUNCATED NUMERAL. A numeral cut off by a short buffer
+ * is a CORRUPT value, strictly worse than a rounded one — 1.2345e+10 truncated
+ * to "1.2345e+1" is wrong by a factor of 10^9. If the rendering does not fit,
+ * the empty string and 0 are returned. Before #1375 a narrower, INEXACT width
+ * could be returned instead when the exact one did not fit; that is gone,
+ * because inexact text is the defect this file exists to prevent. It is only
  * reachable through `SCPI_NumberToStr`, which has no caller in
- * `firmware/src`; `SCPI_ResultDouble`'s own buffer is 32 bytes, and the
- * widest rendering is 24, so it always fits there.
+ * `firmware/src`: SCPI_ResultDouble's buffer is 32 bytes, CapJsonDouble's is
+ * at least CAPJSON_DOUBLE_MIN, and the widest rendering is 24 characters.
  *
- * ⛔ AND A RENDERING THAT IS NOT A NUMBER IS NEVER RETURNED (#1364). This
- * toolchain's `%g` can produce text that is NOT A NUMERAL at all. Its digit
- * generation can drop a borrow and write '0' - 1, which is '/'. Measured on
- * an NQ1 at "%.17g": 0.09 came out as "0.09/99999999999999", and 0.13, 0.16
- * and 0.5 came out in the same shape. 0.11 came out as "0.10999999999999999", which is well formed
- * but a different double. The round-trip check used to read that text back
- * with `strtod(s, NULL)`. strtod stops at the '/', so "0.09/9..." read back
- * as exactly 0.09 and PASSED. The check that was meant to vouch for the text
- * vouched for its prefix only. So the read-back now has a precondition:
- * the whole string must be a plain decimal number (the JSON number grammar,
- * `daqifi_double_text_is_number`), which strtod then reads to its end, so the
- * value compared is the value of all of it. A rendering that fails the
- * grammar is not eligible at any width. It is not even kept as the
- * fallback, because a fallback that is not a number is corrupt
- * output, not approximate output. If no width is eligible, the result is the
- * empty string, by the same rule as the short-buffer case below.
+ * ⛔ AND A RENDERING THAT IS NOT A NUMBER IS NEVER RETURNED FOR A FINITE VALUE
+ * (#1364). Finite values no longer pass through `%g` at all, and every text
+ * this file builds matches `daqifi_double_text_is_number` (the JSON number
+ * grammar). The host tests assert both: a finite value never reaches the
+ * snprintf seam, and every output parses as a number in full.
  *
- * Header-only and dependency-free, for the same reason as FixedPointFmt.h and
- * SampleEmit.h beside it: the behaviour at the 15/16/17-digit boundaries, at
- * the non-finite values, and in a short buffer can then be checked
- * exhaustively on a host with no stubs. It is reached from the vendored
- * libscpi config.h by an include RELATIVE TO THAT FILE -- the project-rooted
- * `"Util/DoubleFmt.h"` form resolves for the firmware build but NOT for the
- * host tests, which compile libscpi with only their own stub directories on
- * the include path.
+ * Non-finite values still render through snprintf, unchanged ("inf", "nan"):
+ * they are the SCPI layer's concern (#1149), and CapJsonDouble maps them to
+ * null before calling here.
+ *
+ * Header-only apart from Util/DoubleFmtRyu.c (Ryu plus the layout below),
+ * for the same reason as FixedPointFmt.h and SampleEmit.h beside it: the
+ * behaviour can be checked exhaustively on a host with no stubs, provided the
+ * host build links that one unit. It is
+ * reached from the vendored libscpi config.h by an include RELATIVE TO THAT
+ * FILE -- the project-rooted `"Util/DoubleFmt.h"` form resolves for the
+ * firmware build but NOT for the host tests, which compile libscpi with only
+ * their own stub directories on the include path. That is also why Ryu's
+ * prototype is declared below rather than included.
  */
 #ifndef DAQIFI_UTIL_DOUBLEFMT_H
 #define DAQIFI_UTIL_DOUBLEFMT_H
@@ -93,13 +117,13 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* 15 is what libscpi used, and is the widest width guaranteed to survive a
- * double->text->double trip for values that need no more; 17 is the most a
- * double can ever need (DBL_DECIMAL_DIG). */
+/* 15 is what libscpi used and the layout floor (THE WIRE POLICY above); 17 is
+ * the most a double can ever need (DBL_DECIMAL_DIG), and the most Ryu emits. */
 #define DAQIFI_DOUBLE_FMT_MIN_DIGITS 15
 #define DAQIFI_DOUBLE_FMT_MAX_DIGITS 17
 
@@ -107,13 +131,22 @@
  * this a 32-byte buffer, so the widest rendering always fits there. */
 #define DAQIFI_DOUBLE_FMT_MIN_BUFFER 25
 
-/* The conversion used to render a candidate. This is a seam for the host test,
- * which cannot reproduce #1364 any other way: the host libc's `%g` is correct,
- * so the test substitutes a conversion that writes what the device wrote. The
- * firmware never defines it. */
+/* Ryu's own output, "-d.<16 digits>E-324" at the widest: 24 chars, no NUL. */
+#define DAQIFI_DOUBLE_FMT_RYU_BUFFER 25
+
+/* The conversion used for NON-FINITE values only. A seam for the host tests:
+ * test_1364 substitutes a counting fake to prove a finite value never reaches
+ * it. The firmware never defines it. */
 #ifndef DAQIFI_DOUBLE_FMT_SNPRINTF
 #define DAQIFI_DOUBLE_FMT_SNPRINTF snprintf
 #endif
+
+/* Ryu (third_party/ryu/ryu/ryu.h): the shortest round-trip decimal of `f`,
+ * written as [-]d[.ddd]E[-]x without a NUL; returns its length. Declared here
+ * rather than included, so this header needs no extra include path (see the
+ * last paragraph above). Util/DoubleFmtRyu.c includes both declarations, so a
+ * mismatch fails to compile. */
+int d2s_buffered_n(double f, char *result);
 
 /**
  * Is `s` a plain decimal number, the whole string and nothing else?
@@ -165,19 +198,29 @@ static inline bool daqifi_double_text_is_number(const char *s)
 }
 
 /**
- * Render `v` into `s` using the narrowest of 15/16/17 significant digits that
- * reads back as exactly `v` and fits in `len`.
+ * Lay out a finite, nonzero `v` as THE WIRE POLICY above describes, into
+ * `out` (at least DAQIFI_DOUBLE_FMT_MIN_BUFFER bytes). Returns the length
+ * written (NUL-terminated, the NUL not counted), or 0 if Ryu's output was not
+ * the shape expected. Defined in Util/DoubleFmtRyu.c, not inline here: at -O3
+ * an inline copy landed in each caller (~1.1 KB each, two callers).
+ */
+size_t daqifi_double_fmt_layout(double v, char *out);
+
+/**
+ * Render `v` into `s` as the shortest text that reads back as exactly `v`,
+ * laid out as THE WIRE POLICY above describes, if it fits in `len`.
  *
  * For a finite `v`, the result is always a plain decimal number
- * (`daqifi_double_text_is_number`) or the empty string. It is never text the
- * conversion mangled (#1364).
+ * (`daqifi_double_text_is_number`) or the empty string. It is never
+ * truncated, and never text a conversion mangled (#1364).
  *
  * @return strlen of what was written (0 if nothing could be).
  */
 static inline size_t daqifi_double_to_str(double v, char *s, size_t len)
 {
-    int digits;
-    size_t best = 0;                    /* length of the best rendering so far */
+    char text[DAQIFI_DOUBLE_FMT_MIN_BUFFER];
+    uint64_t bits;
+    size_t n;
 
     if (s == NULL || len == 0) {
         return 0;
@@ -185,72 +228,46 @@ static inline size_t daqifi_double_to_str(double v, char *s, size_t len)
     s[0] = '\0';
 
     if (!isfinite(v)) {
-        /* "inf" and "nan" are not numbers by the grammar above, so they
-         * cannot go through the loop's eligibility test. Every width renders
-         * a non-finite identically, so one attempt gives exactly what
-         * "%.15lg" gave before #1156. The SCPI layer's non-finite handling
-         * is #1149's, not this file's. */
+        /* "inf" and "nan" are not numbers by the grammar above. Rendered
+         * exactly as "%.15lg" rendered them before #1156. The SCPI layer's
+         * non-finite handling is #1149's, not this file's. */
         char probe[DAQIFI_DOUBLE_FMT_MIN_BUFFER + 8];
-        int n = DAQIFI_DOUBLE_FMT_SNPRINTF(probe, sizeof probe, "%.*lg",
-                                           DAQIFI_DOUBLE_FMT_MIN_DIGITS, v);
+        int pn = DAQIFI_DOUBLE_FMT_SNPRINTF(probe, sizeof probe, "%.*lg",
+                                            DAQIFI_DOUBLE_FMT_MIN_DIGITS, v);
 
-        if (n < 0 || (size_t) n >= sizeof probe || (size_t) n >= len) {
+        if (pn < 0 || (size_t) pn >= sizeof probe || (size_t) pn >= len) {
             return 0;
         }
-        memcpy(s, probe, (size_t) n + 1u);
-        return (size_t) n;
+        memcpy(s, probe, (size_t) pn + 1u);
+        return (size_t) pn;
     }
 
-    for (digits = DAQIFI_DOUBLE_FMT_MIN_DIGITS;
-         digits <= DAQIFI_DOUBLE_FMT_MAX_DIGITS;
-         digits++) {
-        char probe[DAQIFI_DOUBLE_FMT_MIN_BUFFER + 8];
-        int n = DAQIFI_DOUBLE_FMT_SNPRINTF(probe, sizeof probe, "%.*lg",
-                                           digits, v);
-
-        if (n < 0 || (size_t) n >= sizeof probe || (size_t) n >= len) {
-            /* ⛔ This width does not fit, but a WIDER ONE STILL MIGHT, so
-             * keep going rather than stopping here. `%g` length is NOT
-             * monotonic in precision: it switches from `%e` to `%f` once the
-             * precision exceeds the decimal exponent, and the `%f` form is
-             * often SHORTER. The issue's own reproduction row is an example --
-             * 9007199254740991.0 renders as "9.00719925474099e+15" (20 chars,
-             * inexact) at 15 digits and "9007199254740991" (16 chars, EXACT)
-             * at 16. An earlier revision did `break` here, and so returned
-             * the EMPTY STRING for every buffer of 17..20 bytes while a
-             * shorter exact rendering was available one width up. */
-            continue;
-        }
-
-        /* ⛔ #1364: the text must be a number IN FULL before it is eligible,
-         * even as the fallback. `strtod(s, NULL) == v` alone accepted
-         * "0.09/99999999999999" for 0.09, because strtod stops at the '/'
-         * and the prefix it did read is exactly 0.09. Measured on the
-         * device. Passing the grammar is the full-consumption check: strtod
-         * reads every string the grammar accepts to its end, so the value
-         * compared below is the value of the WHOLE text. A separate end
-         * pointer test would be redundant after it, and no input could make
-         * it fail on its own. */
-        if (!daqifi_double_text_is_number(probe)) {
-            continue;
-        }
-
-        memcpy(s, probe, (size_t) n + 1u);
-        best = (size_t) n;
-
-        if (strtod(s, NULL) == v) {
-            break;
+    memcpy(&bits, &v, sizeof bits);
+    if ((bits << 1) == 0u) {
+        /* +0 and -0 both answer "0": see DELIBERATE EXCEPTIONS. */
+        memcpy(text, "0", 2);
+        n = 1;
+    } else {
+        n = daqifi_double_fmt_layout(v, text);
+        if (n == 0) {
+            return 0;
         }
     }
-    return best;
+
+    if (n >= len) {
+        return 0;                       /* never a truncated numeral */
+    }
+    memcpy(s, text, n + 1u);
+    return n;
 }
 
 /**
  * Does `v` survive a text round trip through daqifi_double_to_str?
  *
  * Exists so a test can ASSERT which values this platform carries exactly
- * rather than assume all of them do — see the #1144 note in the header
- * comment. Not used by the SCPI path.
+ * rather than assume all of them do. On a host every finite value does; on
+ * the device a subnormal does not, because the device's strtod flushes it to
+ * zero (see DELIBERATE EXCEPTIONS). Not used by the SCPI path.
  */
 static inline bool daqifi_double_round_trips(double v)
 {
