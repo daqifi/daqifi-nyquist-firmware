@@ -180,22 +180,73 @@ def _split_args(args):
     return out
 
 
+_STMT_KEYWORDS = re.compile(r"(?:for|while|do|if|switch|else)\b")
+
+
+def _stmt_end(body, k):
+    """End of the single statement starting at `k` (a braceless loop body).
+    A nested control statement is not parsed: the span runs to the end of the
+    function, which can only make a bound unbounded -- the safe direction."""
+    if _STMT_KEYWORDS.match(body, k):
+        return len(body)
+    depth = 0
+    for j in range(k, len(body)):
+        c = body[j]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth < 0:
+                return j
+        elif c == ";" and depth == 0:
+            return j + 1
+    return len(body)
+
+
 def _loop_spans(body):
+    """(start, end) of every region that can execute more than once: a
+    for/while/do body, braced or not, and the stretch a BACKWARD goto
+    re-enters. Where the extent is unclear the span runs to the end of the
+    function -- over-approximating a loop can only make a bound unbounded."""
     spans = []
     for m in re.finditer(r"\b(for|while)\s*\(", body):
         close = _close_paren(body, m.end() - 1)
+        if close < 0:
+            spans.append((m.start(), len(body)))
+            continue
         k = close + 1
         while k < len(body) and body[k] in " \t\r\n":
             k += 1
         if k < len(body) and body[k] == "{":
             end = cdef.match_brace(body, k) or len(body)
         else:
-            end = body.find(";", k) + 1
+            end = _stmt_end(body, k)
         spans.append((m.start(), end))
-    for m in re.finditer(r"\bdo\s*\{", body):
-        spans.append((m.start(),
-                      cdef.match_brace(body, m.end() - 1) or len(body)))
+    for m in re.finditer(r"\bdo\b\s*", body):
+        if m.end() < len(body) and body[m.end()] == "{":
+            end = cdef.match_brace(body, m.end()) or len(body)
+        else:
+            end = len(body)     # braceless do: the body is not parsed
+        spans.append((m.start(), end))
+    for m in re.finditer(r"\bgoto\s+([A-Za-z_]\w*)\s*;", body):
+        label = re.search(r"(?<![\w:?])\b%s\s*:(?!:)" % m.group(1), body)
+        if label is None:
+            spans.append((0, len(body)))
+        elif label.start() < m.start():
+            spans.append((label.start(), m.end()))
     return spans
+
+
+def _blank_parens(code):
+    """`code` with everything inside parentheses blanked."""
+    out, depth = [], 0
+    for c in code:
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
+        out.append(" " if depth and c not in "()" else c)
+    return "".join(out)
 
 
 def _scpi_params(params):
@@ -205,8 +256,36 @@ def _scpi_params(params):
         params or ""))
 
 
-_SCPI_DECL = re.compile(r"\bscpi_t\s*(?:\*\s*(?:const\s+)?)?([A-Za-z_]\w*)")
+_SCPI_DECL = re.compile(r"\bscpi_t\b\s*(?:\*\s*(?:const\s+)?)?([A-Za-z_]\w*)\b"
+                        r"(?!\s*\()")
 _SCPI_CAST = re.compile(r"\(\s*(?:const\s+)?scpi_t\s*\*\s*\)")
+
+
+def _param_names(params):
+    """Positional parameter names (None where a slot has no name)."""
+    names = []
+    for p in _split_args(params or ""):
+        m = re.search(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)", p)
+        if m:
+            names.append(m.group(1))
+            continue
+        m = re.search(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$", p)
+        names.append(m.group(1) if m and m.group(1) not in ("void", "const")
+                     and len(p.split()) + p.count("*") > 1 else None)
+    return names
+
+
+# An assignment or initializer whose value may be a context: `lhs = [cast]
+# [&]name`, where lhs is a name, a member (`.m` / `->m`) or a subscript.
+_ASSIGN = re.compile(
+    r"(?P<lhs>(?:->|\.)\s*[A-Za-z_]\w*|\]|[A-Za-z_]\w*)\s*=(?![=])\s*"
+    r"(?P<rhs>(?:\(\s*(?:const\s+)?[A-Za-z_]\w*(?:\s*\*)*\s*\)\s*)?&?\s*"
+    r"[A-Za-z_]\w*(?:\s*\([^;]*?\))?)(?=\s*[;,)}])")
+_RETURN = re.compile(
+    r"\breturn\s+(?P<rhs>(?:\(\s*(?:const\s+)?[A-Za-z_]\w*(?:\s*\*)*\s*\)"
+    r"\s*)?&?\s*[A-Za-z_]\w*)\s*;")
+_AGGREGATE = re.compile(r"=\s*\{([^{};]*)\}")
+_NOT_TYPES = KEYWORDS | {"return", "else", "case", "goto"}
 
 
 def _fnptr_params(params):
@@ -220,14 +299,13 @@ def _fnptr_params(params):
 class Graph(object):
     """The call graph over every definition, followed along the context.
 
-    "The context" is deliberately over-approximated: any name declared
-    anywhere with type scpi_t or scpi_t* (parameter, local or global), taken
-    bare, with `&`, or through a `(scpi_t *)` cast, plus the function's own
-    scpi_t* parameters. Over-approximating only adds calls to follow, which
-    can only raise a bound or make it unresolved -- the safe directions. A
-    callee that takes the context as `void *` and casts it back is followed
-    because the CALL passes a context name, and its reads count because the
-    local it casts into is a scpi_t* declaration.
+    "The context" in a function is: its scpi_t / scpi_t* parameters and
+    locals, file-scope scpi_t globals, anything cast to `(scpi_t *)`, and
+    whatever _propagate() shows the context can flow into -- a parameter in
+    a position some caller passes it in (whatever that parameter's type), a
+    local or global alias, a member it was stored in, a function returning
+    it. Over-approximating only adds calls to follow, which can only raise a
+    bound or make it unresolved -- the safe directions.
     """
 
     def __init__(self, sources):
@@ -249,18 +327,34 @@ class Graph(object):
                 params = cdef.parameters_before(view.code, start)
                 self.defs.setdefault(name, []).append(
                     (path, view.code[start:end], params))
-            self.scpi_names.update(_SCPI_DECL.findall(view.code))
+            # File-scope scpi_t declarations only: a local one seeds just its
+            # own function (_propagate). A name typed scpi_t in one function
+            # says nothing about a same-named variable in another.
+            outside = list(view.code)
+            for _name, start, end in view.spans:
+                outside[start:end] = " " * (end - start)
+            # ...and not a prototype's parameter list.
+            self.scpi_names.update(_SCPI_DECL.findall(
+                _blank_parens("".join(outside))))
             self._macros(path, view.matchmask, macros)
         for name, entries in macros.items():
             if name not in self.defs:
                 self.defs[name] = entries
+        self.global_ctx = set()     # non-local names a context was stored in
+        self.member_ctx = set()     # member names a context was stored in
+        self.ctx_returners = set()  # functions that return a context
+        self.ctx_users = set()      # functions reaching a NON-local context
+        self._propagate()
+        self._find_users()
         self._check_primitive_calls()
         self.memo = {}
+        self._assumed = set()       # cycle heads provisionally read as 0
 
     def _macros(self, path, matchmask, macros):
-        """Function-like macros become pseudo-definitions whose parameters are
-        all treated as contexts, so a macro expanding to a reader is followed
-        like a call. An OBJECT-like macro that calls a reader is refused: it
+        """Function-like macros become pseudo-definitions, so a macro
+        expanding to a reader is followed like a call. Their parameters are
+        untyped (`void * p`): one becomes a context only where a call site
+        passes a context in that position (Graph._propagate). An OBJECT-like macro that calls a reader is refused: it
         takes no context argument, so its read is on some other context."""
         for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)(?![\w(])"
                              r"([^\n]*)", matchmask, re.M):
@@ -271,7 +365,7 @@ class Graph(object):
         for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)\(([^)]*)\)"
                              r"([^\n]*)", matchmask, re.M):
             name, mparams, body = m.group(1), m.group(2), m.group(3)
-            pseudo = ", ".join("scpi_t * %s" % p.strip()
+            pseudo = ", ".join("void * %s" % p.strip()
                                for p in mparams.split(",")
                                if re.match(r"^\s*[A-Za-z_]\w*\s*$", p))
             macros.setdefault(name, []).append((path, "{%s;}" % body, pseudo))
@@ -283,15 +377,174 @@ class Graph(object):
         while a.startswith("(") and a.endswith(")") and \
                 _close_paren(a, 0) == len(a) - 1:
             a = a[1:-1].strip()
+        # A remaining cast to some other pointer type: `(void *)ctx`.
+        a = re.sub(r"^\(\s*(?:const\s+)?[A-Za-z_]\w*(?:\s*\*)+\s*\)\s*",
+                   "", a)
         a = a.lstrip("&").strip()
-        return a in own or a in self.scpi_names
+        m = re.match(r"^([A-Za-z_]\w*)\s*\(", a)
+        if m and m.group(1) in self.ctx_returners:
+            return True
+        m = re.search(r"(?:\.|->)\s*([A-Za-z_]\w*)$", a)
+        if m and m.group(1) in self.member_ctx:
+            return True
+        return (a in own or a in self.scpi_names or a in self.global_ctx)
+
+    def own(self, fn, i):
+        return self.ctx.get((fn, i), set())
+
+    def _propagate(self):
+        """Where the context can flow, to a fixed point. Over-approximating
+        only adds calls to follow, so every widening here is safe.
+
+        - by POSITION: a call passing a context in argument k makes the
+          callee's parameter k a context, whatever its declared type (a
+          `void *p` handed on to another helper is still the context);
+        - by ALIAS: `local = [cast] ctx` makes `local` a context in that
+          function; a store into a NON-local name or a member makes that
+          global / member name a context in EVERY function;
+        - by RETURN: a function returning a context makes its calls contexts.
+        A store the analysis cannot name -- through a pointer (`*pp = ctx`)
+        or inside an aggregate initializer -- marks the function unbounded
+        (self.escape)."""
+        self.ctx, self.escape = {}, {}
+        for fn, entries in self.defs.items():
+            for i, (_p, body, params) in enumerate(entries):
+                self.ctx[(fn, i)] = (set(_scpi_params(params)) |
+                                     set(_SCPI_DECL.findall(body)))
+        changed = True
+        while changed:
+            changed = False
+            for fn, entries in self.defs.items():
+                for i, (_path, body, params) in enumerate(entries):
+                    if self._flow(fn, i, body, params):
+                        changed = True
+
+    def _flow(self, fn, i, body, params):
+        own = self.ctx[(fn, i)]
+        changed = False
+        local = set(n for n in _param_names(params) if n)
+        for m in _ASSIGN.finditer(body):
+            if not self.is_context(m.group("rhs"), own):
+                continue
+            lhs = m.group("lhs")
+            if lhs == "]":
+                self.escape[(fn, i)] = "stores its scpi_t* in an array"
+                continue
+            mm = re.match(r"(?:->|\.)\s*([A-Za-z_]\w*)", lhs)
+            if mm:
+                if mm.group(1) not in self.member_ctx:
+                    self.member_ctx.add(mm.group(1))
+                    changed = True
+                continue
+            before = body[:m.start()].rstrip()
+            if before.endswith("*"):
+                prev = re.search(r"([A-Za-z_]\w*)\s*\**$", before)
+                if not prev or prev.group(1) in _NOT_TYPES:
+                    self.escape[(fn, i)] = ("stores its scpi_t* through a "
+                                            "pointer")
+                    continue
+                local.add(lhs)          # `T *lhs = ctx`: a declaration
+            elif re.search(r"(?:^|[^\w])([A-Za-z_]\w*)\s*$", before) and \
+                    re.search(r"([A-Za-z_]\w*)\s*$", before).group(1) \
+                    not in _NOT_TYPES:
+                local.add(lhs)          # `T lhs = ctx`: a declaration
+            elif re.search(r"\b[A-Za-z_]\w*[\s*]+%s\s*[=;,\[)]" % lhs, body):
+                local.add(lhs)          # declared elsewhere in this body
+            if lhs in local:
+                if lhs not in own:
+                    own.add(lhs)
+                    changed = True
+            elif lhs not in self.global_ctx:
+                self.global_ctx.add(lhs)
+                changed = True
+        for m in _AGGREGATE.finditer(body):
+            if any(self.is_context(a, own) for a in _split_args(m.group(1))):
+                self.escape[(fn, i)] = ("stores its scpi_t* in an aggregate "
+                                        "initializer")
+        for m in _RETURN.finditer(body):
+            if self.is_context(m.group("rhs"), own) and \
+                    fn not in self.ctx_returners:
+                self.ctx_returners.add(fn)
+                changed = True
+        for name, argv, _at, member in self.calls(body, own):
+            if name is None or member or name not in self.defs:
+                continue
+            for k, a in enumerate(argv):
+                if not self.is_context(a, own):
+                    continue
+                for j, (_p2, _b2, params2) in enumerate(self.defs[name]):
+                    names = _param_names(params2)
+                    if k < len(names) and names[k] and \
+                            names[k] not in self.ctx[(name, j)]:
+                        self.ctx[(name, j)].add(names[k])
+                        changed = True
+        return changed
+
+    def _find_users(self):
+        """Functions that can reach a context WITHOUT being passed one: they
+        name a file-scope or stored-into global context, a member a context
+        was stored in, or a function returning one -- or call such a
+        function. calls() follows every call to them, arguments or not, so
+        `gStash = ctx; Reader();` counts Reader's reads."""
+        names = self.scpi_names | self.global_ctx
+        pats = []
+        if names:
+            pats.append(r"\b(?:%s)\b" % "|".join(map(re.escape, sorted(names))))
+        if self.member_ctx:
+            pats.append(r"(?:\.|->)\s*(?:%s)\b"
+                        % "|".join(map(re.escape, sorted(self.member_ctx))))
+        if self.ctx_returners:
+            pats.append(r"\b(?:%s)\s*\("
+                        % "|".join(map(re.escape, sorted(self.ctx_returners))))
+        if not pats:
+            return
+        direct = re.compile("|".join(pats))
+        for fn, entries in self.defs.items():
+            if any(direct.search(body) for _p, body, _q in entries):
+                self.ctx_users.add(fn)
+        changed = True
+        while changed:
+            changed = False
+            users = re.compile(r"\b(?:%s)\s*\(" % "|".join(
+                map(re.escape, sorted(self.ctx_users))))
+            for fn, entries in self.defs.items():
+                if fn not in self.ctx_users and \
+                        any(users.search(body) for _p, body, _q in entries):
+                    self.ctx_users.add(fn)
+                    changed = True
+
+    def fnptr_mult(self, fn):
+        """How many times a function passed to `fn` can run per call of `fn`:
+        the most direct invocations of its function-pointer parameters across
+        fn's definitions, or None when that cannot be bounded -- an
+        invocation in a loop, a function-pointer parameter used other than by
+        calling it, or no recognisable function-pointer parameter at all."""
+        if fn not in self.defs:
+            return None
+        best = 0
+        for _path, body, params in self.defs[fn]:
+            fnp = _fnptr_params(params)
+            if not fnp:
+                return None
+            loops = _loop_spans(body)
+            n = 0
+            for name in fnp:
+                uses = len(re.findall(r"\b%s\b" % name, body))
+                calls = list(re.finditer(r"(?<![\w.>])%s\s*\(" % name, body))
+                if uses != len(calls):
+                    return None
+                if any(s <= c.start() < e for c in calls for s, e in loops):
+                    return None
+                n += len(calls)
+            best = max(best, n)
+        return best
 
     def _check_primitive_calls(self):
         for name, defs in self.defs.items():
             if name == PRIMITIVE:
                 continue
-            for path, body, params in defs:
-                own = _scpi_params(params)
+            for i, (path, body, params) in enumerate(defs):
+                own = self.own(name, i)
                 for m in re.finditer(r"\b%s\s*\(" % PRIMITIVE, body):
                     close = _close_paren(body, m.end() - 1)
                     first = _split_args(body[m.end():close])[0]
@@ -319,22 +572,47 @@ class Graph(object):
             pre = body[:m.start()].rstrip()
             member = name is not None and (pre.endswith("->") or
                                            pre.endswith("."))
-            if name == PRIMITIVE or any(self.is_context(a, own) for a in argv):
+            if (name == PRIMITIVE or name in self.ctx_users or
+                    any(self.is_context(a, own) for a in argv)):
                 yield name, argv, m.start(), member
 
     def bound(self, fn, stack=()):
-        """(bound or None, why, reads_raw) for the function `fn`."""
+        """(bound or None, why, reads_raw) for the function `fn`.
+
+        Recursion: re-entering `fn` provisionally reads 0 for it. That is
+        accepted only if fn's own bound then comes out 0 -- a cycle that
+        reads nothing, such as a stop path re-entering itself through a
+        reset. Any read on the cycle makes fn unbounded. A value computed
+        while an ANCESTOR's provisional 0 is outstanding is a lower bound
+        only, so it is returned but not memoised; None is memoised always,
+        since nothing raises an unbounded result."""
         if fn in self.memo:
             return self.memo[fn]
         if fn in stack:
-            return (None, "recursion through %s" % fn, False)
+            self._assumed.add(fn)
+            return (0, "", False)
+        before = set(self._assumed)
+        b, why, raw = self._bound(fn, stack)
+        mine = self._assumed - before
+        if fn in mine:
+            self._assumed.discard(fn)
+            mine.discard(fn)
+            if b:
+                b, why = None, "recursion through %s with reads on the cycle" % fn
+        if b is None or not mine:
+            self.memo[fn] = (b, why, raw)
+        return (b, why, raw)
+
+    def _bound(self, fn, stack):
         if fn not in self.defs:
             if fn in LIBC:
                 return (0, "", False)
             return (None, "unresolved %s" % fn, False)
         best, raw = 0, False
-        for _path, body, params in self.defs[fn]:
-            own = _scpi_params(params)
+        for i, (_path, body, params) in enumerate(self.defs[fn]):
+            if (fn, i) in self.escape:
+                return self._set(fn, None, self.escape[(fn, i)], raw)
+            own = self.own(fn, i)
             fnp = _fnptr_params(params)
             loops = _loop_spans(body)
             raw = raw or bool(RAW_ACCESS.search(body))
@@ -363,10 +641,18 @@ class Graph(object):
                         raw = raw or r
                         if sub is None:
                             return self._set(fn, None, why, raw)
-                        if sub and inloop:
+                        if not sub:
+                            continue
+                        if inloop:
                             return self._set(fn, None, "%s passed in a loop"
                                              % a, raw)
-                        total += sub
+                        # Counted once per time `name` can invoke it.
+                        mult = self.fnptr_mult(name)
+                        if mult is None:
+                            return self._set(fn, None, "%s passed to %s, "
+                                             "whose invocations of it cannot "
+                                             "be counted" % (a, name), raw)
+                        total += sub * mult
                 sub, why, r = self.bound(name, stack + (fn,))
                 raw = raw or r
                 if sub is None:
@@ -379,8 +665,7 @@ class Graph(object):
         return self._set(fn, best, "", raw)
 
     def _set(self, fn, b, why, raw):
-        self.memo[fn] = (b, why, raw)
-        return self.memo[fn]
+        return (b, why, raw)
 
 
 # ---------------------------------------------------------------------------
@@ -561,6 +846,35 @@ scpi_result_t ViaMacro(scpi_t * context) { RESULT_OF(context, 3); return 0; }
 scpi_result_t ViaLibc(scpi_t * context) { RESULT_STR(context, "x"); return 0; }
 #define READ_VIA(ctx) Helper(ctx)
 scpi_result_t ViaMacroRead(scpi_t * context) { return READ_VIA(context); }
+static scpi_result_t Body1(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a, TRUE); return 0; }
+static scpi_result_t Twice(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { body(context); return body(context); }
+scpi_result_t RunTwice(scpi_t * context) { return Twice(context, Body1); }
+static scpi_result_t Thrice(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { for (int i = 0; i < 3; i++) { body(context); } return 0; }
+scpi_result_t RunLoop(scpi_t * context) { return Thrice(context, Body1); }
+static scpi_result_t Keep(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { gSaved = body; return 0; }
+scpi_result_t RunKept(scpi_t * context) { return Keep(context, Body1); }
+scpi_result_t Alias(scpi_t * context) { void *p = context; int32_t v; return SCPI_ParamInt32(p, &v, TRUE); }
+static void ReadVoid(void *q) { scpi_t *c = (scpi_t *)q; int32_t v; SCPI_ParamInt32(c, &v, TRUE); }
+scpi_result_t AliasCallee(scpi_t * context) { void *alias1401 = context; ReadVoid(alias1401); return 0; }
+static void Outer(void *p2) { ReadVoid(p2); }
+scpi_result_t PassThrough(scpi_t * context) { Outer(context); return 0; }
+static void ReadGlobal(void) { int32_t v; SCPI_ParamInt32(gStash, &v, TRUE); }
+scpi_result_t ViaGlobal(scpi_t * context) { gStash = context; ReadGlobal(); return 0; }
+static void ReadMember(void) { int32_t v; SCPI_ParamInt32(gBox.held, &v, TRUE); }
+scpi_result_t ViaMember(scpi_t * context) { gBox.held = context; ReadMember(); return 0; }
+scpi_result_t ViaDeref(scpi_t * context) { *gSlot = context; return Later(); }
+scpi_result_t ViaInit(scpi_t * context) { struct box b = { context }; return Later2(&b); }
+static scpi_t * Same(scpi_t * c) { return c; }
+scpi_result_t ViaReturn(scpi_t * context) { void *r = Same(context); int32_t v; return SCPI_ParamInt32(r, &v, TRUE); }
+scpi_result_t DoBare(scpi_t * context) { int32_t v; int i = 0; do SCPI_ParamInt32(context, &v, TRUE); while (++i < 2); return 0; }
+scpi_result_t ForNested(scpi_t * context) { int32_t v; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) SCPI_ParamInt32(context, &v, TRUE); return 0; }
+scpi_result_t GotoBack(scpi_t * context) { int32_t v; int i = 0; again: SCPI_ParamInt32(context, &v, TRUE); if (++i < 2) goto again; return 0; }
+scpi_result_t GotoFwd(scpi_t * context) { int32_t v; if (!SCPI_ParamInt32(context, &v, TRUE)) goto out; return 0; out: return 1; }
+scpi_result_t CycA(scpi_t * context) { return CycB(context); }
+scpi_result_t CycB(scpi_t * context) { int32_t v; SCPI_ParamInt32(context, &v, TRUE); return CycA(context); }
+static void QuietA(scpi_t * context) { QuietB(context); }
+static void QuietB(scpi_t * context) { if (gFlag) { QuietA(context); } }
+scpi_result_t QuietRow(scpi_t * context) { int32_t v; SCPI_ParamInt32(context, &v, TRUE); QuietA(context); return 0; }
 #if NQ3
 scpi_result_t Variant(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a, TRUE); return 0; }
 #else
@@ -628,6 +942,41 @@ def self_test():
     ck("bound: a macro expanding to a reading helper is counted",
        g.bound("ViaMacroRead")[0], 1)
     ck("bound: raw program-data access is reported", g.bound("Raw")[2], True)
+    # codex audit r1 (#1442): each shape below once certified too LOW a bound.
+    ck("bound: a passed-in body run twice counts twice",
+       g.bound("RunTwice")[0], 2)
+    ck("bound: a passed-in body run in a loop is unbounded",
+       g.bound("RunLoop")[0], None)
+    ck("bound: a passed-in body the runner only stores is unbounded",
+       g.bound("RunKept")[0], None)
+    ck("bound: a void* alias of the context is followed",
+       g.bound("Alias")[0], 1)
+    ck("bound: an alias handed to a void* callee is followed",
+       g.bound("AliasCallee")[0], 1)
+    ck("bound: a void* parameter passed on to another helper is followed",
+       g.bound("PassThrough")[0], 1)
+    ck("bound: a context stored in a global and read elsewhere is counted",
+       g.bound("ViaGlobal")[0], 1)
+    ck("bound: a context stored in a member and read elsewhere is counted",
+       g.bound("ViaMember")[0], 1)
+    ck("bound: a context stored through a pointer is unbounded",
+       g.bound("ViaDeref")[0], None)
+    ck("bound: a context in an aggregate initializer is unbounded",
+       g.bound("ViaInit")[0], None)
+    ck("bound: a context returned by a helper is followed",
+       g.bound("ViaReturn")[0], 1)
+    ck("bound: a braceless do/while is a loop", g.bound("DoBare")[0], None)
+    ck("bound: a braceless nested for is a loop",
+       g.bound("ForNested")[0], None)
+    ck("bound: a backward goto is a loop", g.bound("GotoBack")[0], None)
+    ck("bound: a forward goto is not a loop", g.bound("GotoFwd")[0], 1)
+    ck("bound: a cycle that reads nothing is bounded",
+       g.bound("QuietRow")[0], 1)
+    ck("bound: a cycle with a read on it is unbounded",
+       g.bound("CycA")[0], None)
+    ck("bound: ...and its other member, asked AFTER the head, is unbounded "
+       "too (no lower bound memoised under the head's provisional 0)",
+       g.bound("CycB")[0], None)
     ck("check: a correct table is clean, and a commented row is not a row",
        check(src, table, unchecked, {}, 14), [])
 

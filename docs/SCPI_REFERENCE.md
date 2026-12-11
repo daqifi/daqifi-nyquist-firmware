@@ -97,9 +97,20 @@ parameters are sent.
   at worst a branchy callback is lenient on one branch. A probe for one extra
   parameter (`spi_RejectTrailingParam`, `SCPI_LANNoFurtherParameter`, SD:GET's)
   counts as a read, so exactly one extra parameter still reaches it.
-- **Unbounded callbacks** (a read in a loop, recursion, the context passed
-  through a function pointer the checker cannot resolve) carry no `SCPI_MAXP`
-  and must be listed with a reason in `tools/lint/scpi_param_bound-unchecked.txt`.
+- **Where the context goes.** The checker follows the context by argument
+  position into any callee (whatever the parameter's declared type), through
+  local aliases (`void *p = context`), through globals and struct members it
+  is stored in (every function naming them is followed, called with
+  arguments or not), and through a helper that returns it. A function
+  pointer that is passed in counts once per time the receiving function calls
+  it.
+- **Unbounded callbacks** carry no `SCPI_MAXP` and must be listed with a
+  reason in `tools/lint/scpi_param_bound-unchecked.txt`. These are:
+  - a read in a loop (braced or not, `do`, or a backward `goto`);
+  - a call cycle with a read on it (a cycle that reads nothing is fine);
+  - an indirect call that is given the context;
+  - a passed-in function that is called in a loop or only stored;
+  - the context stored through a pointer or in an aggregate initializer.
   None do today. A callback that reads libscpi's raw program data must be
   reviewed and listed in `tools/lint/scpi_param_bound-raw.txt` (SD:GET is).
 - **Encoding:** bits 8-11 of `.tag` hold `n + 1` (0 = no maximum);
