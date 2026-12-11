@@ -14,6 +14,7 @@
 #include "DIO.h"
 #include "DioProbe.h"
 #include "Util/Logger.h"
+#include "Util/AdcIdleRearm.h"   /* #1443 */
 #include "services/streaming.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -33,6 +34,26 @@ static TaskHandle_t gADCInterruptHandle;
 // Updated only when MC12bADC_EosInterruptTask actually reads private
 // (non-public) channels.  Used by SCPI info commands to detect stale data.
 static volatile uint32_t gLastDiagScanTick = 0;
+
+/* #1443: idle re-arm bookkeeping (see Util/AdcIdleRearm.h for the rule).
+ * Completion sequences: ONE writer each, both tasks, never an ISR --
+ *   gMc12bConvDoneSeq  MC12bADC_EosInterruptTask, after its result reads;
+ *   gAd7609ConvDoneSeq ADC_HandleAD7609Interrupt (its deferred task).
+ * The `++` is a read-modify-write, safe only because each has one writer.
+ * ADC_Tasks reads them with a plain aligned 32-bit load (atomic on PIC32MZ).
+ * gIdleTrig* and gIdleRearmTimeouts are written only by ADC_Tasks.
+ * All are (re)set in ADC_Init: retained .bss is not zeroed on every reset
+ * (#409), and the sequences only ever matter by difference anyway. */
+static volatile uint32_t gMc12bConvDoneSeq;
+static volatile uint32_t gAd7609ConvDoneSeq;
+static uint32_t gIdleTrigSeq[MAX_AIN_MOD];
+static uint32_t gIdleTrigTick[MAX_AIN_MOD];
+static uint32_t gIdleRearmTimeouts;
+
+/* #1443: no completion within this bound -> re-arm anyway (counted). An idle
+ * scan of the full idle list completes in well under 1 ms, so 50 ms only ever
+ * fires on a failed trigger or a lost end-of-scan. */
+#define ADC_IDLE_REARM_TIMEOUT_MS 50u
 
 /*!
  * Retrieves the index of a module
@@ -92,6 +113,9 @@ void ADC_HandleAD7609Interrupt(void) {
             }
         }
     }
+    /* #1443: this conversion is done (read or not), so ADC_Tasks may start
+     * the next idle one. Sole writer of gAd7609ConvDoneSeq. */
+    gAd7609ConvDoneSeq++;
 }
 
 // ADC EOS deferred task: reads monitoring channels, plus T1 user channels
@@ -176,6 +200,10 @@ void MC12bADC_EosInterruptTask(void) {
         if (anyMonitorRead) {
             gLastDiagScanTick = xTaskGetTickCount();
         }
+        /* #1443: the results of this scan have been read, so ADC_Tasks may
+         * start the next idle one. Sole writer of gMc12bConvDoneSeq; one
+         * integer increment, nothing else, on this small stack (#525). */
+        gMc12bConvDoneSeq++;
         DioProbe_PulseEnd(6);
     }
 }
@@ -193,6 +221,14 @@ void ADC_Init(
     gpBoardRuntimeConfig =
             (tBoardRuntimeConfig *) pBoardRuntimeConfigADCInit;
     gpBoardData = (tBoardData *) pBoardDataADCInit;
+    /* #1443: before the EOS task exists, so no writer races these. */
+    gMc12bConvDoneSeq = 0;
+    gAd7609ConvDoneSeq = 0;
+    gIdleRearmTimeouts = 0;
+    for (size_t m = 0; m < MAX_AIN_MOD; m++) {
+        gIdleTrigSeq[m] = 0;
+        gIdleTrigTick[m] = 0;
+    }
     BaseType_t result = xTaskCreate((TaskFunction_t) MC12bADC_EosInterruptTask,
             "MC12bADC EOS",
             256, NULL, 9, &gADCInterruptHandle);  // Profiled: 80 words peak. 3x margin.
@@ -443,14 +479,37 @@ void ADC_Tasks(void) {
                 continue;
             }
 
-            // Only trigger on a module whose init completed. Anything other
-            // than AINTASK_IDLE (INITIALIZING, DISABLED, or already-running
-            // CONVSTART/BUSY) means the hardware is not in a safe state to
-            // kick off a new conversion here.
-            if (gpBoardData->AInState.Data[i].AInTaskState != AINTASK_IDLE) {
+            // Only trigger on a module whose init completed and whose last
+            // conversion is done (#354's gate). #1443: before #1443 nothing
+            // moved a module from BUSY back to IDLE, so this fired once per
+            // power-up; AdcIdle_Decide now re-arms an in-flight module once
+            // its conversion completed (or the bounded fallback expires).
+            // INITIALIZING / DISABLED are still never triggered here.
+            AInTaskState_t st = gpBoardData->AInState.Data[i].AInTaskState;
+            AdcIdleKind kind =
+                    (st == AINTASK_IDLE) ? ADC_IDLE_KIND_IDLE :
+                    (st == AINTASK_CONVSTART || st == AINTASK_BUSY) ?
+                            ADC_IDLE_KIND_IN_FLIGHT : ADC_IDLE_KIND_OTHER;
+            // Read BEFORE the trigger (lost-wakeup ordering, AdcIdleRearm.h).
+            uint32_t doneSeq = (m->Type == AIn_AD7609) ?
+                    gAd7609ConvDoneSeq : gMc12bConvDoneSeq;
+            uint32_t now = (uint32_t)xTaskGetTickCount();
+            AdcIdleDecision d = AdcIdle_Decide(kind,
+                    gpBoardRuntimeConfig->StreamingConfig.Running,
+                    doneSeq, gIdleTrigSeq[i], now, gIdleTrigTick[i],
+                    (uint32_t)pdMS_TO_TICKS(ADC_IDLE_REARM_TIMEOUT_MS));
+            if (d == ADC_IDLE_HOLD) {
                 continue;
             }
-
+            if (d == ADC_IDLE_TRIGGER_AFTER_TIMEOUT) {
+                gIdleRearmTimeouts++;
+            }
+            // Back to IDLE first: ADC_TriggerConversion returns WITHOUT
+            // touching the state when the board is unpowered, and a module
+            // left BUSY there would time out every 50 ms for nothing.
+            gpBoardData->AInState.Data[i].AInTaskState = AINTASK_IDLE;
+            gIdleTrigSeq[i] = doneSeq;
+            gIdleTrigTick[i] = now;
             ADC_TriggerConversion(m, MC12B_ADC_TYPE_ALL);
         }
     }
@@ -614,5 +673,9 @@ void ADC_EOSInterruptCB(uintptr_t context) {
 
 uint32_t ADC_GetLastDiagScanTick(void) {
     return gLastDiagScanTick;   // 32-bit read is atomic on PIC32MZ
+}
+
+uint32_t ADC_GetIdleRearmTimeouts(void) {
+    return gIdleRearmTimeouts;  // #1443; 32-bit read is atomic on PIC32MZ
 }
 
