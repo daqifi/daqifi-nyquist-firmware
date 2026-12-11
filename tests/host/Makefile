@@ -8625,6 +8625,7 @@ TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.
                       ../../firmware/src/services/SCPI/SCPIInterface.c \
                       ../../firmware/src/app_freertos.c \
                       ../../firmware/src/config/default/tasks.c \
+                      ../../firmware/src/config/default/driver/winc/wdrv_winc.c \
                       $(shell find ../../firmware/src -name '*.c' -not -path '*/driver/winc/*' -not -path '*/third_party/*' -not -path '*/libraries/*')
 $(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
