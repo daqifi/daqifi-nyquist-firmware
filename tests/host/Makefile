@@ -831,7 +831,7 @@ $(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnabl
 # one set and that the setter refuses before any write.
 SINGLE1434_BIN := run_1434_tests
 
-$(SINGLE1434_BIN): check_1434_singleend_mask.py check_1427_mask_width_wiring.py hash_function.py $(CDEF) $(FW_UTIL)/AdcEnableMask.h $(FW_ADC_SCPI) $(RECIPES)
+$(SINGLE1434_BIN): check_1434_singleend_mask.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(FW_UTIL)/AdcEnableMask.h $(FW_ADC_SCPI) $(RECIPES)
 	python3 check_1434_singleend_mask.py --out $(SINGLE1434_BIN)
 
 # #1167: SYST:STR:STATS?'s SdFreeBytes/SdFreeAgeMs. Two REAL extracts, compiled
