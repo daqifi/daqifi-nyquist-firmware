@@ -7,6 +7,9 @@
 #include "services/streaming.h"  // #1353: Streaming_BeginWifiErrorEcho
 #include "socket.h"
 
+// #1428: defined in the vendored WINC socket.c (its RECV discard branch).
+extern volatile uint32_t gu32DaqifiRecvSessionDiscards;
+
 #ifndef min
 #define min(x,y) x <= y ? x : y
 #endif // min
@@ -289,7 +292,8 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
     // cleared atomically, a watchdog that runs afterwards sees no client.
     // A watchdog that runs BEFORE this accept is handled still closes the
     // reused number, and the empty-slot path publishes it -- as on main; that
-    // twin is recorded beside the #1429 residual in docs/BUILD_AND_TOOLCHAIN.md.
+    // twin is recorded beside the #1433 chip-side remainder in
+    // docs/BUILD_AND_TOOLCHAIN.md.
     // Task context only, nothing blocking inside: taskENTER_CRITICAL.
     SOCKET held;
     bool adopt;
@@ -305,6 +309,7 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         // gone at the chip. The slot is already clear, so CloseClientSocket
         // resets the buffers without calling shutdown() on the number the new
         // connection now owns.
+        gpServerData->acceptAdopted++;  // #1428: single writer, as acceptRefused
         LOG_I("TCP: accept reused held sock=%d: old client gone, adopting (#1410)",
               (int) sock);
         wifi_tcp_server_CloseClientSocket();
@@ -885,8 +890,11 @@ static uint8_t gRxProcessBuffer[WIFI_RBUFFER_SIZE];
 // #1073: the connection whose partial line the console holds.
 static uint32_t gConsoleGeneration = 0;
 
-// Executes the chunk the last SOCKET_MSG_RECV delivered, and re-arms recv()
-// BEFORE executing it, so a recv is pending for the whole time the commands run.
+// Executes the chunk the last SOCKET_MSG_RECV delivered, and requests the recv()
+// re-arm BEFORE executing it, so a recv is pending for the whole time the
+// commands run.  #1428 r4: the WINC task performs the re-arm (the mailbox
+// above); the WINC task runs whenever WifiTask blocks, as it must for any TCP
+// byte to move, so the receive is outstanding while the commands run.
 //
 // #1073: a client that resets the connection while its commands are running
 // must free the slot.  The only report of that reset is an error completion of
@@ -914,6 +922,74 @@ static uint32_t gConsoleGeneration = 0;
 // reprints the prompt first (microrl.c, the terminalPos == 0 redraw), and a
 // connection that follows a clean line boundary must see the same bytes as
 // before.
+// #1428 r4: the receive re-arm mailbox.  recv() on the client socket used to
+// be called here, from WifiTask (pri 2), which preempts the WINC task (pri 1)
+// that runs the accept handler.  A re-arm landing inside that handler -- after
+// the WINC reused the socket number, before the host entry carried the new
+// session -- armed a receive with the OLD session ID, whose completion the
+// driver discards, leaving the adopted connection unserved (#1428 r1 audit).
+// So every recv() on the client socket now runs on the WINC task: WifiTask
+// posts the generation it wants re-armed, and the WINC task services it after
+// WDRV_WINC_Tasks, between driver events, never inside the accept handler.
+//
+// One slot, and a second request OVERWRITES the first: only the latest
+// generation can still be current, and a re-arm for an older one is dropped
+// by the ConnIsCurrent check anyway.  Both fields are written together in a
+// critical section and taken (read + cleared) together in another, so the
+// service never pairs one request's flag with another's generation.
+//
+// This adds no starvation dependency: the WINC task already has to run for
+// any TCP byte to arrive or leave, and WincIdleGate_ComputeDelay returns 0
+// while a request is pending, so the gate cannot pace a pending re-arm.
+static volatile bool gRearmPending = false;
+static volatile uint32_t gRearmGeneration = 0;
+
+void wifi_tcp_server_RequestRearm(uint32_t generation) {
+    taskENTER_CRITICAL();
+    gRearmGeneration = generation;
+    gRearmPending = true;
+    taskEXIT_CRITICAL();
+}
+
+bool wifi_tcp_server_RearmPending(void) {
+    return gRearmPending;
+}
+
+void wifi_tcp_server_ServiceRearm(void) {
+    uint32_t generation;
+    bool pending;
+    taskENTER_CRITICAL();
+    pending = gRearmPending;
+    generation = gRearmGeneration;
+    gRearmPending = false;
+    taskEXIT_CRITICAL();
+    if (!pending) {
+        return;
+    }
+    if (!wifi_tcp_server_ConnIsCurrent(generation)) {
+        return;
+    }
+    // Only this task publishes a socket (the accept handler), so the number
+    // read here is still `generation`'s or, if the idle watchdog closed it
+    // meanwhile, -1 -- which recv() refuses, and which is not worth a log.
+    int16_t rc = recv(gpServerData->client.clientSocket,
+                      gpServerData->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
+    if (rc == SOCK_ERR_NO_ERROR) {
+        return;
+    }
+    if (wifi_tcp_server_ConnIsCurrent(generation)) {
+        // Nothing is pending, so neither more data nor a reset will be
+        // reported for this client; only the idle watchdog frees it.
+        LOG_E("TCP: recv re-arm failed rc=%d", (int)rc);
+    }
+}
+
+void wifi_tcp_server_ClearRecvSessionDiscards(void) {
+    // A plain store, as STATS:CLEar does for the accept-path counters: a ++
+    // on the WINC task racing this clear can lose the clear or one count.
+    gu32DaqifiRecvSessionDiscards = 0;
+}
+
 bool wifi_tcp_server_ProcessReceivedBuff() {
     // Generation first: CloseClientSocket clears readBufferLength, and a new
     // client can only be accepted after that close, so a chunk read below
@@ -966,15 +1042,10 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
         gConsoleGeneration = generation;
     }
 
-    if (wifi_tcp_server_ConnIsCurrent(generation)) {
-        int16_t rc = recv(gpServerData->client.clientSocket,
-                          gpServerData->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
-        if (rc != SOCK_ERR_NO_ERROR) {
-            // Nothing is pending, so neither more data nor a reset will be
-            // reported for this client; only the idle watchdog frees it.
-            LOG_E("TCP: recv re-arm failed rc=%d", (int)rc);
-        }
-    }
+    // #1428 r4: the chunk has been copied out, so readBuffer is free for the
+    // next receive -- but WifiTask does not arm it. The WINC task does, in
+    // wifi_tcp_server_ServiceRearm; see the mailbox above it.
+    wifi_tcp_server_RequestRearm(generation);
 
     gExecGeneration = generation;
     for (size_t j = 0; j < len; ++j) {
@@ -1123,6 +1194,8 @@ void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out) {
     out->listenFails = gpServerData->listenFails;
     out->acceptFails = gpServerData->acceptFails;
     out->acceptRefused = gpServerData->acceptRefused;
+    out->acceptAdopted = gpServerData->acceptAdopted;          // #1428
+    out->recvSessionDiscards = gu32DaqifiRecvSessionDiscards;  // #1428
     out->clientForceClosed = gpServerData->clientForceClosed;
     out->listenReopens = gpServerData->listenReopens;
     out->listenHardResets = gpServerData->listenHardResets;

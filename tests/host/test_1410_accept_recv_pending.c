@@ -20,11 +20,11 @@
 #include <stdio.h>
 #include <string.h>
 
-/* #1428: the accept handler's barrier between its session-ID store and its
- * flag clear is the point where a higher-priority recv() can land (WifiTask
- * preempts the WINC task, never the reverse). Run recv() exactly there. */
-static void hook_between(void);
-#define DAQIFI_1410_SESSION_BEFORE_FLAG() hook_between()
+/* #1428 r4: no recv() can land between the accept handler's session store
+ * and its flag clear any more -- every recv() on the client socket runs on
+ * the WINC task, which also runs this handler (check_1073_tcp_issuer pins the
+ * callers). So there is no hook point here: the tests below drive the handler
+ * and recv() strictly in sequence, as the one task does. */
 
 #include "socket.c"
 
@@ -104,20 +104,6 @@ static void winc_recv_completes(SOCKET sock, uint16_t session)
     m2m_ip_cb(SOCKET_CMD_RECV, sizeof r, 0);
 }
 
-/* hook_between: when armed, the WifiTask re-arm lands at the barrier. */
-static SOCKET gHookSock = -1;
-static unsigned gHookRecvCmdsBefore, gHookRecvCmdsAfter;
-static uint16_t gHookSession;
-static void hook_between(void)
-{
-    if (gHookSock < 0) return;
-    gHookRecvCmdsBefore = gRecvCmds;
-    (void) recv(gHookSock, gBuf, sizeof gBuf, 0);
-    gHookRecvCmdsAfter = gRecvCmds;
-    gHookSession = gLastRecvSession;
-    gHookSock = -1;
-}
-
 static void fresh(void)
 {
     memset((void *) gastrSockets, 0, sizeof gastrSockets);
@@ -125,8 +111,8 @@ static void fresh(void)
     gpfAppSocketCb = app_cb;
     gRecvCmds = gCloseCmds = gAccepts = 0;
     gAcceptedSock = -1;
-    gHookSock = -1;
     gLastRecvSession = 0;
+    gu32DaqifiRecvSessionDiscards = 0;
 }
 
 TEST(an_adopted_reused_number_arms_a_receive) {
@@ -166,46 +152,28 @@ TEST(a_second_recv_while_one_is_outstanding_still_sends_nothing) {
     ASSERT_EQ(gRecvCmds, 1u);
 }
 
-/* #1428 r1 audit, stale-flag case: A's receive is still outstanding (the
- * #1410 target) and WifiTask's re-arm lands between the handler's two stores.
- * It must arm nothing -- a receive armed here would carry A's session, its
- * completion would be dropped, and B would never be served. Fails when the
- * flag is cleared before the session store. */
-TEST(a_recv_at_the_barrier_with_a_stale_flag_arms_nothing) {
+/* #1428: a RECV reply whose session does not match the entry's is
+ * discarded by the vendor code -- and now counted, so a bench run can tell
+ * "the chip answered a stale session" from "the chip never answered". */
+TEST(a_stale_session_recv_reply_is_discarded_and_counted) {
     fresh();
     winc_accepts(1);                          /* client A */
     uint16_t sessA = gastrSockets[1].u16SessionID;
     ASSERT_EQ(recv(1, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
-    ASSERT_EQ(gRecvCmds, 1u);                 /* A's receive outstanding */
-    gHookSock = 1;
-    winc_accepts(1);                          /* B, same number */
-    ASSERT_EQ(gHookRecvCmdsAfter - gHookRecvCmdsBefore, 0u);
+    winc_accepts(1);                          /* B adopts the number */
     ASSERT_TRUE(gastrSockets[1].u16SessionID != sessA);
-    ASSERT_EQ(recv(1, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
-    ASSERT_EQ(gRecvCmds, 2u);                 /* B's own receive armed */
-    ASSERT_EQ(gLastRecvSession, gastrSockets[1].u16SessionID);
+    winc_recv_completes(1, sessA);            /* A's late completion */
+    ASSERT_EQ(gu32DaqifiRecvSessionDiscards, 1u);
+    winc_recv_completes(1, gastrSockets[1].u16SessionID);
+    ASSERT_EQ(gu32DaqifiRecvSessionDiscards, 1u);  /* a matching one is not */
 }
 
-/* Flag-clear case (A's receive had completed): a re-arm at the barrier arms
- * with the NEW session, never A's. Fails when the flag is cleared first. */
-TEST(a_recv_at_the_barrier_with_a_clear_flag_carries_the_new_session) {
-    fresh();
-    winc_accepts(1);
-    uint16_t sessA = gastrSockets[1].u16SessionID;
-    ASSERT_EQ(recv(1, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
-    winc_recv_completes(1, sessA);            /* A's receive completed */
-    ASSERT_EQ(gastrSockets[1].bIsRecvPending, 0);
-    gHookSock = 1;
-    winc_accepts(1);
-    ASSERT_EQ(gHookRecvCmdsAfter - gHookRecvCmdsBefore, 1u);
-    ASSERT_TRUE(gHookSession != sessA);
-    ASSERT_EQ(gHookSession, gastrSockets[1].u16SessionID);
-}
-
-/* The residual this order does NOT close, pinned so it cannot be claimed
- * fixed by accident: with A's receive completed, a re-arm BEFORE the handler
- * carries A's session, and the handler's flag clear then lets B arm a second
- * receive -- two outstanding, one per session (chip behaviour unknown). */
+/* The CHIP-SIDE remainder, pinned so it cannot be claimed fixed by accident:
+ * a re-arm for A that the WINC task services BEFORE it learns of the reuse
+ * (A's receive completed, A's generation still current) carries A's session;
+ * the accept handler's flag clear then lets B arm a second receive -- two
+ * outstanding, one per session. Whether the chip matches a receive to its
+ * session is unknown; tracked as its own ticket, not fixed by #1428. */
 TEST(residual_a_recv_before_the_handler_still_carries_the_old_session) {
     fresh();
     winc_accepts(1);
@@ -224,8 +192,7 @@ int main(void) {
     RUN(an_adopted_reused_number_arms_a_receive);
     RUN(a_fresh_entry_after_shutdown_arms_a_receive_as_before);
     RUN(a_second_recv_while_one_is_outstanding_still_sends_nothing);
-    RUN(a_recv_at_the_barrier_with_a_stale_flag_arms_nothing);
-    RUN(a_recv_at_the_barrier_with_a_clear_flag_carries_the_new_session);
+    RUN(a_stale_session_recv_reply_is_discarded_and_counted);
     RUN(residual_a_recv_before_the_handler_still_carries_the_old_session);
     return TEST_SUMMARY();
 }

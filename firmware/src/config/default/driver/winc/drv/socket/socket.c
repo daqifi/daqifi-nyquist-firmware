@@ -111,12 +111,11 @@ GLOBALS
 volatile int8_t                 gsockerrno;
 volatile tstrSocket             gastrSockets[MAX_SOCKET];
 
-/* DAQiFi #1410/#1428: a compiler barrier between the accept handler's
- * session-ID store and its bIsRecvPending clear (see there). A host test
- * defines it to run recv() at exactly that point. */
-#ifndef DAQIFI_1410_SESSION_BEFORE_FLAG
-#define DAQIFI_1410_SESSION_BEFORE_FLAG()  __asm__ volatile("" ::: "memory")
-#endif
+/* DAQiFi #1428: RECV replies discarded because their session ID did not match
+ * the socket entry's (the "Discard recv callback" branch). Reported and
+ * cleared by SYSTem:STReam:STATS? / STATS:CLEar as WifiRecvSessionDiscards.
+ * Single writer: the WINC driver task. */
+volatile uint32_t               gu32DaqifiRecvSessionDiscards = 0;
 volatile uint8_t                gu8OpCode;
 volatile uint16_t               gu16BufferSize;
 volatile uint16_t               gu16SessionID = 0;
@@ -262,24 +261,16 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
                  * connection was a silent no-op (it returns 0 while the flag
                  * is set).
                  *
-                 * ORDER (#1428 r1 audit): the NEW session ID is stored first,
-                 * the flag cleared second. recv() is called from WifiTask
-                 * (priority 2), which preempts this WINC task (priority 1)
-                 * but is never preempted by it, so a recv() runs wholly
-                 * between two of these statements. Cleared first, a recv()
-                 * landing between them saw the flag clear and armed a receive
-                 * with the OLD session ID, whose completion is discarded --
-                 * leaving the adopted connection unserved. Session first, a
-                 * recv() there sees the stale flag and does nothing, or --
-                 * if the flag was already clear -- arms with the NEW session.
-                 * NOT closed by any order here: with the flag already clear
-                 * (the previous receive completed), a recv() that runs
-                 * BEFORE the session store arms with the old session, and
-                 * the flag clear below then lets a second receive be armed.
-                 * That residual is recorded in docs/BUILD_AND_TOOLCHAIN.md.
-                 * Both fields are volatile; the barrier also pins the order
-                 * against any reordering, and is a host-test hook point. */
-                DAQIFI_1410_SESSION_BEFORE_FLAG();
+                 * The NEW session ID is stored above, before this clear, so a
+                 * receive armed after it carries the new session. #1428 r4:
+                 * no recv() on the SCPI TCP client socket can interleave with
+                 * these two stores -- its only callers run on this same WINC
+                 * task (the accept-path arm in SocketEventCallback, and
+                 * wifi_tcp_server_ServiceRearm after WDRV_WINC_Tasks). The r1
+                 * audit's race, a WifiTask recv() preempting between them and
+                 * arming with the OLD session, has no caller left. A RECV
+                 * reply whose session does not match is still discarded, and
+                 * counted (gu32DaqifiRecvSessionDiscards). */
                 gastrSockets[strAcceptReply.sConnectedSock].bIsRecvPending  = 0;
             }
             strAccept.sock = strAcceptReply.sConnectedSock;
@@ -401,6 +392,7 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
                 else
                 {
                     M2M_DBG("Discard recv callback %d %d\r\n",u16SessionID , gastrSockets[sock].u16SessionID);
+                    gu32DaqifiRecvSessionDiscards++;  /* DAQiFi #1428 */
                     if(u16ReadSize < u16BufferSize)
                     {
                         if(hif_receive(0, NULL, 0, 1) != M2M_SUCCESS)

@@ -52,6 +52,7 @@ typedef struct {
 typedef struct {
     client_t client;
     uint32_t acceptRefused;
+    uint32_t acceptAdopted;   /* #1428 */
 } server_t;
 
 static server_t gServer;
@@ -129,6 +130,7 @@ TEST(a_same_number_accept_adopts_the_new_connection_without_shutdown) {
     ASSERT_EQ(gServer.client.clientSocket, 1);
     ASSERT_EQ(gServer.client.connGeneration, 6u);  /* old writers fall off */
     ASSERT_EQ(gServer.acceptRefused, 0u);     /* an adoption is not a refusal */
+    ASSERT_EQ(gServer.acceptAdopted, 1u);     /* #1428: it is counted as one */
     ASSERT_EQ(gServer.client.lastActivityTick, 4242u);
 }
 
@@ -158,6 +160,7 @@ TEST(a_different_number_accept_is_refused_as_before) {
     ASSERT_EQ(gServer.client.clientSocket, 1);
     ASSERT_EQ(gServer.client.connGeneration, 5u);
     ASSERT_EQ(gServer.acceptRefused, 1u);
+    ASSERT_EQ(gServer.acceptAdopted, 0u);     /* #1428: a refusal is not */
     ASSERT_EQ(gServer.client.writeBufferLength, 100u);  /* held client intact */
 }
 
@@ -176,6 +179,7 @@ TEST(an_accept_into_an_empty_slot_is_published) {
     ASSERT_EQ(gServer.client.clientSocket, 0);
     ASSERT_EQ(gServer.client.connGeneration, 10u);
     ASSERT_EQ(gServer.acceptRefused, 0u);
+    ASSERT_EQ(gServer.acceptAdopted, 0u);     /* #1428: nor an empty-slot accept */
 }
 
 /* #1428 r2 audit: the old client is expired; the WINC accepts the new one

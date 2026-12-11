@@ -63,6 +63,20 @@ MUTANTS = (
      "        int8_t rc = shutdown(sock);",
      "        int8_t rc = shutdown(held);",
      "a_different_number_accept_is_refused_as_before"),
+    # #1428: WifiAcceptAdopted counts adoptions, and only adoptions.
+    ("adopt_not_counted",
+     "        gpServerData->acceptAdopted++;  // #1428: single writer, as acceptRefused\n",
+     "",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("refusal_counted_as_adoption",
+     "        gpServerData->acceptRefused++;",
+     "        gpServerData->acceptRefused++; gpServerData->acceptAdopted++;",
+     "a_different_number_accept_is_refused_as_before"),
+    ("empty_slot_counted_as_adoption",
+     "    wifi_tcp_server_PublishAccepted(sock);\n    return true;",
+     "    gpServerData->acceptAdopted += (held < 0);\n"
+     "    wifi_tcp_server_PublishAccepted(sock);\n    return true;",
+     "an_accept_into_an_empty_slot_is_published"),
     ("refusal_not_counted",
      "        gpServerData->acceptRefused++;",
      "",
@@ -104,6 +118,7 @@ MANAGER_FORBIDDEN = (
     "shutdown(pAcceptMessage->sock)",
     "wifi_tcp_server_PublishAccepted(",
     "acceptRefused++",
+    "acceptAdopted++",   # #1428: AdmitAccepted is its single writer
 )
 
 

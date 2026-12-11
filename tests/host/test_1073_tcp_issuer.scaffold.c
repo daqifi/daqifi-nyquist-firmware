@@ -6,7 +6,8 @@
  * functions EXTRACTED VERBATIM from wifi_tcp_server.c and SCPIInterface.c,
  * compiles and runs this, then does the same for each mutant of that text.
  *
- * WHY HOST CASES. recv() is re-armed before a received chunk executes, so the
+ * WHY HOST CASES. recv() is re-armed before a received chunk executes (#1428
+ * r4: requested by WifiTask, performed by the WINC task), so the
  * client can be closed -- and a successor accepted -- while its chunk is still
  * running. The rest of that chunk still runs, as on main (the host cannot tell
  * a half-close from a reset), so every byte it writes must be refused by the
@@ -145,6 +146,10 @@ static void arm_preempt(int nth, void (*hook)(void)) {
 #define gpServerData (srv())
 
 #define LOG_E(...) ((void) 0)
+/* One host thread: a critical section is a no-op here; preemption is modelled
+ * by the explicit hooks below, never by interleaving inside one. */
+#define taskENTER_CRITICAL() ((void) 0)
+#define taskEXIT_CRITICAL() ((void) 0)
 #define LOG_E_SESSION(...) ((void) 0)
 #define LOG_SESSION_MIDSTREAM_REFUSED 0
 #define UNUSED(x) ((void) (x))
@@ -161,6 +166,10 @@ static bool gMutexHeld;
 static int gDelays, gAborts;
 static int gRetryEntries;            /* SCPI_WriteWithRetry entered */
 static int gRecvArms;
+/* #1428 r4: the re-arm mailbox's state (file statics in wifi_tcp_server.c,
+ * declared here because only the functions are extracted). */
+static volatile bool gRearmPending = false;
+static volatile uint32_t gRearmGeneration = 0;
 static int gUncountedCalls, gGatedCalls, gErrorPushes;
 static bool gUncountedAnswer;
 
@@ -373,6 +382,8 @@ static void reset(void) {
     gExecGeneration = 0;
     gInsertedLen = 0; gInserted[0] = '\0';
     gConsoleInits = gWrites = gRetryEntries = gRecvArms = 0;
+    gRearmPending = false;
+    gRearmGeneration = 0;
     gRingLen = 0;
     gRingCap = 4096;
     gPendingDelim = false;
@@ -431,7 +442,59 @@ TEST(a_whole_chunk_is_fed_while_its_client_stays) {
     reset();
     receive("*ESE 1\r*ESE 77\r");
     ASSERT_TRUE(strcmp(gInserted, "*ESE 1\r*ESE 77\r") == 0);
-    ASSERT_EQ(gRecvArms, 1);                    /* re-armed before it ran */
+    /* #1428 r4: WifiTask REQUESTS the re-arm (before the chunk ran) and does
+     * not call recv() itself; the WINC task's service performs it. */
+    ASSERT_EQ(gRecvArms, 0);
+    ASSERT_TRUE(wifi_tcp_server_RearmPending());
+    ASSERT_EQ(gRearmGeneration, 7u);
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+}
+
+/* #1428 r4, coordinator note 1: one slot, the LATEST request wins. A request
+ * for A's generation, a reconnect, and a request for B's -- serviced once --
+ * arm exactly one receive, on B; a second service arms nothing more. */
+TEST(two_requests_across_a_reconnect_arm_once_on_the_current_generation) {
+    reset();
+    receive("*ESE 1\r");                         /* A (generation 7) asks */
+    close_and_accept_successor();                 /* B takes the slot */
+    uint32_t genB = gServer.client.connGeneration;
+    ASSERT_TRUE(genB != 7u);
+    receive("*IDN?\r");                          /* B asks */
+    ASSERT_EQ(gRecvArms, 0);
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);                      /* one arm, and for B: A's
+                                                     request would be refused */
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);                      /* the slot was emptied */
+}
+
+/* A request whose connection was replaced before the WINC task got to it
+ * arms nothing -- it would arm the successor with no request of its own. */
+TEST(a_request_for_a_replaced_connection_arms_nothing) {
+    reset();
+    receive("*ESE 1\r");                         /* A asks */
+    close_and_accept_successor();                 /* B, which has not asked */
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 0);
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+}
+
+/* A request whose connection closed, with nobody after it, arms nothing. */
+TEST(a_request_for_a_closed_connection_arms_nothing) {
+    reset();
+    receive("*ESE 1\r");
+    close_client();
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 0);
+}
+
+/* No request, no arm: the service is not a second, unconditional re-arm. */
+TEST(no_request_no_arm) {
+    reset();
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 0);
 }
 
 /* (b) */
@@ -690,6 +753,10 @@ TEST(an_escape_alone_from_a_closed_client_is_cleared_too) {
 int main(void) {
     RUN(the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody);
     RUN(a_whole_chunk_is_fed_while_its_client_stays);
+    RUN(two_requests_across_a_reconnect_arm_once_on_the_current_generation);
+    RUN(a_request_for_a_replaced_connection_arms_nothing);
+    RUN(a_request_for_a_closed_connection_arms_nothing);
+    RUN(no_request_no_arm);
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
     RUN(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody);
     RUN(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody);

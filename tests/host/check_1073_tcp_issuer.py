@@ -47,6 +47,10 @@ SOURCES = (
       "static size_t ExecWrite(",
       "static size_t SCPI_TCP_Write(",
       "static void microrl_echo(",
+      # #1428 r4: the re-arm mailbox, before its caller.
+      "void wifi_tcp_server_RequestRearm(",
+      "bool wifi_tcp_server_RearmPending(",
+      "void wifi_tcp_server_ServiceRearm(",
       "bool wifi_tcp_server_ProcessReceivedBuff(")),
     (os.path.join(FW, "SCPI", "SCPIInterface.c"),
      ("scpi_bool_t SCPI_DispatchEnter(",
@@ -98,9 +102,34 @@ MUTANTS = (
      "SCPI_TransportWrite(context, wifi_tcp_server_WriteBuffer,",
      "an_owed_delimiter_whose_issuer_closes_inside_its_write_reaches_nobody"),
     ("a_recv_not_rearmed_before_the_chunk",
-     "        int16_t rc = recv(",
-     "        int16_t rc = SOCK_ERR_NO_ERROR; (void) recv; if (0) recv(",
+     "    wifi_tcp_server_RequestRearm(generation);\n",
+     "",
      "a_whole_chunk_is_fed_while_its_client_stays"),
+    # #1428 r4: the mailbox. Each goes red on its own case.
+    ("rearm_service_never_arms",
+     "    int16_t rc = recv(",
+     "    int16_t rc = SOCK_ERR_NO_ERROR; (void) recv; if (0) recv(",
+     "a_whole_chunk_is_fed_while_its_client_stays"),
+    ("rearm_first_request_wins",
+     "    gRearmGeneration = generation;\n",
+     "    if (!gRearmPending) gRearmGeneration = generation;\n",
+     "two_requests_across_a_reconnect_arm_once_on_the_current_generation"),
+    ("rearm_slot_not_emptied",
+     "    gRearmPending = false;\n",
+     "",
+     "two_requests_across_a_reconnect_arm_once_on_the_current_generation"),
+    ("rearm_generation_unchecked",
+     "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n"
+     "        return;\n"
+     "    }\n",
+     "",
+     "a_request_for_a_replaced_connection_arms_nothing"),
+    ("rearm_without_a_request",
+     "    if (!pending) {\n"
+     "        return;\n"
+     "    }\n",
+     "    generation = gServer.client.connGeneration;\n",
+     "no_request_no_arm"),
     ("b_exec_write_ungated",
      "    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
      "    return wifi_tcp_server_WriteBuffer(data, len);",
@@ -233,6 +262,10 @@ KNOWN_REFERENCES = {
     "ExecWrite": ("SCPI_TransportWrite(context, ExecWrite,",),
     "SCPI_TCP_Write": (".write = SCPI_TCP_Write,",),
     "microrl_echo": ("microrl_init(&gpServerData->client.console, microrl_echo);",),
+    # #1428 r4: the #55 debug accessor stores the gate's value through a
+    # pointer, a shape the call contract does not recognise.
+    "WincIdleGate_ComputeDelay": (
+        "if (out_delay_ms != NULL) *out_delay_ms = WincIdleGate_ComputeDelay(s);",),
 }
 
 
@@ -292,7 +325,230 @@ def compile_run(text, workdir, tag):
     return rp.returncode, rp.stdout, exe
 
 
+# ---- #1428 r4 structural pin (coordinator note 5) --------------------------
+# recv() on the SCPI TCP client socket must run ONLY on the WINC task: in the
+# accept handler (SocketEventCallback) and in wifi_tcp_server_ServiceRearm,
+# which only the WINC task loop calls. A recv() reintroduced anywhere else --
+# ProcessReceivedBuff on WifiTask, the #1428 r1 race -- is a THIRD caller and
+# fails here. The pin locates each call's enclosing FUNCTION BODY in
+# comment- and string-stripped source, so a comment or a string cannot
+# satisfy or break it, and it compares the exact multiset, so a removed
+# caller fails too. iperf2's two calls are on iperf's own data socket.
+WINC_DRIVER = os.path.join("config", "default", "driver", "winc")
+EXCLUDED_DIRS = (WINC_DRIVER, "third_party", "libraries")
+EXPECTED_CALLERS = {
+    "recv": {
+        ("wifi_manager.c", "SocketEventCallback"): 1,
+        ("wifi_tcp_server.c", "wifi_tcp_server_ServiceRearm"): 1,
+        ("iperf2.c", "HandleTcpRecv"): 1,
+        ("iperf2.c", "Iperf2_HandleSocketEvent"): 1,
+    },
+    "wifi_tcp_server_ServiceRearm": {
+        ("tasks.c", "lWDRV_WINC_Tasks"): 1,
+    },
+    "wifi_tcp_server_RearmPending": {
+        ("tasks.c", "WincIdleGate_ComputeDelay"): 1,
+    },
+}
+_KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "do"}
+
+
+def strip_c(text):
+    """`text` with comments, string and char literals and preprocessor lines
+    blanked (newlines kept), so only code remains."""
+    out, i, n = [], 0, len(text)
+    at_line_start = True
+    while i < n:
+        c = text[i]
+        if at_line_start and c == "#":
+            while i < n:                      # the directive, with continuations
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                    out.append("\n"); i += 2; continue
+                if text[i] == "\n":
+                    break
+                i += 1
+            continue
+        if text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append("\n" * text.count("\n", i, j))
+            i = j
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            out.append(" ")
+            i = j + 1
+            continue
+        out.append(c)
+        if c == "\n":
+            at_line_start = True
+        elif not c.isspace():
+            at_line_start = False
+        i += 1
+    return "".join(out)
+
+
+def call_sites(code, name):
+    """[(enclosing function, offset)] for every `name(` inside a function
+    body of stripped `code`. An occurrence at file scope is a definition or a
+    prototype, not a call, and is not reported."""
+    import re
+    sites, depth, fn, header_start = [], 0, None, 0
+    call = re.compile(r"\b%s\s*\(" % re.escape(name))
+    calls = {m.start() for m in call.finditer(code)}
+    for i, c in enumerate(code):
+        if i in calls and depth > 0:
+            sites.append((fn, i))
+        if c == "{":
+            if depth == 0:
+                fn = None
+                for m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", code[header_start:i]):
+                    if m.group(1) not in _KEYWORDS:
+                        fn = m.group(1)
+                        break
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                header_start = i + 1
+        elif c == ";" and depth == 0:
+            header_start = i + 1
+    return sites
+
+
+def pin_callers(root=SRC, expected=EXPECTED_CALLERS):
+    """Problems (empty = pinned) for every name in `expected`."""
+    found = {name: {} for name in expected}
+    for dirpath, dirs, files in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        if any(rel == d or rel.startswith(d + os.sep) for d in EXCLUDED_DIRS):
+            dirs[:] = []
+            continue
+        for f in files:
+            if not f.endswith(".c"):
+                continue
+            with open(os.path.join(dirpath, f), encoding="utf-8",
+                      errors="replace") as fh:
+                code = strip_c(fh.read())
+            for name in expected:
+                for fn, _ in call_sites(code, name):
+                    key = (f, fn)
+                    found[name][key] = found[name].get(key, 0) + 1
+    problems = []
+    for name, want in expected.items():
+        if found[name] != want:
+            problems.append("%s() callers: got %s, want %s" % (
+                name, sorted(found[name].items(), key=str),
+                sorted(want.items(), key=str)))
+    return problems
+
+
+def pin_self_test():
+    """The pin is proved on synthetic trees before it is trusted: it must
+    pass the expected shape and fail each wrong one."""
+    good = ("void SocketEventCallback(int s) { if (s) { recv(s, 0, 0, 0); } }\n"
+            "/* recv( in a comment */ static const char *k = \"recv(\";\n"
+            "void wifi_tcp_server_ServiceRearm(void) {\n  int16_t rc = recv(1,\n 0, 0, 0);\n}\n"
+            "bool wifi_tcp_server_ProcessReceivedBuff() { wifi_tcp_server_RequestRearm(1); }\n")
+    want = {"recv": {("a.c", "SocketEventCallback"): 1,
+                     ("a.c", "wifi_tcp_server_ServiceRearm"): 1}}
+    cases = (
+        ("expected shape", good, True),
+        ("a third caller", good + "void Other(void) { recv(1, 0, 0, 0); }\n", False),
+        ("recv back in ProcessReceivedBuff",
+         good.replace("wifi_tcp_server_RequestRearm(1);", "recv(1, 0, 0, 0);"), False),
+        ("the service's call removed",
+         good.replace("int16_t rc = recv(1,\n 0, 0, 0);", "int16_t rc = 0;"), False),
+    )
+    bad = []
+    with tempfile.TemporaryDirectory(prefix="pin1428_") as d:
+        for label, text, ok in cases:
+            with open(os.path.join(d, "a.c"), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            if (not pin_callers(d, want)) != ok:
+                bad.append(label)
+    return bad
+
+
+# ---- #1428 r4: the idle gate must not pace a pending re-arm -----------------
+# The REAL WincIdleGate_ComputeDelay from tasks.c, against stubs: READY,
+# streaming on USB, no client -- the one state the gate paces at 50 ms --
+# must return 0 while a re-arm request waits.
+TASKS_C = os.path.join(SRC, "config", "default", "tasks.c")
+GATE_HARNESS = r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef enum { SYS_STATUS_ERROR = -1, SYS_STATUS_UNINITIALIZED = 0,
+               SYS_STATUS_BUSY = 1, SYS_STATUS_READY = 2 } SYS_STATUS;
+static bool gStreamNonWifi, gClient, gPending;
+static bool Streaming_IsActiveOnNonWifiInterface(void) { return gStreamNonWifi; }
+static bool wifi_tcp_server_HasActiveClient(void) { return gClient; }
+static bool wifi_tcp_server_RearmPending(void) { return gPending; }
+@@GATE@@
+int main(void) {
+    int bad = 0;
+    gStreamNonWifi = true; gClient = false; gPending = false;
+    if (WincIdleGate_ComputeDelay(SYS_STATUS_READY) != 50U) { puts("paced state not 50"); bad = 1; }
+    gPending = true;
+    if (WincIdleGate_ComputeDelay(SYS_STATUS_READY) != 0U) { puts("pending re-arm paced"); bad = 1; }
+    gPending = false; gClient = true;
+    if (WincIdleGate_ComputeDelay(SYS_STATUS_READY) != 0U) { puts("client paced"); bad = 1; }
+    return bad;
+}
+"""
+GATE_MUTANT = ("    if (wifi_tcp_server_RearmPending()) {\n"
+               "        return 0U;\n"
+               "    }\n", "")
+
+
+def gate_run(workdir, mutate):
+    with open(TASKS_C, encoding="utf-8") as fh:
+        body = _extract(fh.read(), "uint32_t WincIdleGate_ComputeDelay(")
+    if body is None or body.count(GATE_MUTANT[0]) != 1:
+        raise Refused("WincIdleGate_ComputeDelay: definition or the re-arm "
+                      "branch not found exactly once")
+    if mutate:
+        body = body.replace(*GATE_MUTANT)
+    src = os.path.join(workdir, "gate%d.c" % mutate)
+    exe = os.path.join(workdir, "gate%d" % mutate)
+    with open(src, "w", encoding="utf-8") as fh:
+        fh.write(GATE_HARNESS.replace("@@GATE@@", body))
+    cp = subprocess.run([os.environ.get("CC", "gcc"), "-std=c11", "-w", "-o",
+                         exe, src], capture_output=True, text=True)
+    if cp.returncode != 0:
+        raise Refused("gate harness compile failed:\n%s" % cp.stderr[-2000:])
+    return subprocess.run([exe], capture_output=True, text=True,
+                          timeout=10).returncode
+
+
 def main(argv):
+    with tempfile.TemporaryDirectory(prefix="gate1428_") as wd:
+        if gate_run(wd, False) != 0:
+            print("IDLE GATE FAILED: a pending re-arm is paced, or the gate's "
+                  "other tiers changed")
+            return 1
+        if gate_run(wd, True) == 0:
+            print("IDLE GATE mutant (re-arm branch removed) SURVIVED")
+            return 1
+    print("idle gate: a pending re-arm is never paced (mutant killed)")
+    bad = pin_self_test()
+    if bad:
+        raise Refused("recv() caller pin failed its own self-test: %s" % bad)
+    problems = pin_callers()
+    if problems:
+        print("PIN FAILED (#1428 r4: recv() on the client socket runs only "
+              "on the WINC task):")
+        for p in problems:
+            print("  " + p)
+        return 1
+    print("pin: recv()/ServiceRearm callers as expected (self-test 4/4)")
     out_exe = None
     if "--out" in argv:
         out_exe = os.path.abspath(argv[argv.index("--out") + 1])

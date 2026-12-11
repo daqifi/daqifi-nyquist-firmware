@@ -4795,6 +4795,8 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
         pTcp->listenFails = 0;
         pTcp->acceptFails = 0;
         pTcp->acceptRefused = 0;
+        pTcp->acceptAdopted = 0;               // #1428
+        wifi_tcp_server_ClearRecvSessionDiscards();  // #1428
         pTcp->clientForceClosed = 0;
         pTcp->listenReopens = 0;
         pTcp->listenHardResets = 0;
@@ -5158,6 +5160,10 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "WifiListenHardResets=%u\r\n", (unsigned)ws.listenHardResets);
         scpi_printf(context, "WifiIdleClosed=%u\r\n", (unsigned)ws.idleClosed);  // #663/#676
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
+        // #1428: accepts that adopted a reused held number (#1410), and RECV
+        // replies the WINC driver discarded on a session-ID mismatch.
+        scpi_printf(context, "WifiAcceptAdopted=%u\r\n", (unsigned)ws.acceptAdopted);
+        scpi_printf(context, "WifiRecvSessionDiscards=%u\r\n", (unsigned)ws.recvSessionDiscards);
     }
     scpi_printf(context, "UsbBytesSent=%llu\r\n", (unsigned long long)UsbCdc_GetWireBytesSent());
     /* fw#1361: host halt-clears on the data IN endpoint (host pipe recovery,

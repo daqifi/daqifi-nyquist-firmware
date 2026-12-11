@@ -8615,11 +8615,17 @@ $(LANCRED1395_BIN): check_1395_lan_cred.py test_1395_lan_cred.scaffold.c test_fr
 # still runs -- the backlog drop, the issuer-gated writes, the partial-line
 # reset and SCPI_DispatchEnter's refusal -- run as their REAL text against host
 # stand-ins, one close injected at an exact point per case. On the device the
-# refusal masks the others, so this is where each is shown alone. 13 mutants.
+# refusal masks the others, so this is where each is shown alone.
+# #1428 r4: also the receive re-arm mailbox (WifiTask requests, the WINC task
+# arms), the idle gate's no-pacing rule for a pending re-arm, and a structural
+# pin that recv() on the client socket has no caller outside the WINC task --
+# which reads every firmware .c, hence the wider dependency list.
 TCPISSUER1073_BIN := run_1073_tcp_issuer_tests
 TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
                       ../../firmware/src/services/SCPI/SCPIInterface.c \
-                      ../../firmware/src/app_freertos.c
+                      ../../firmware/src/app_freertos.c \
+                      ../../firmware/src/config/default/tasks.c \
+                      $(shell find ../../firmware/src -name '*.c' -not -path '*/driver/winc/*' -not -path '*/third_party/*' -not -path '*/libraries/*')
 $(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
 
