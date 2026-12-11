@@ -167,6 +167,7 @@ const char * SCPI_ErrorLineLead(const scpi_t * context);
 size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                            ScpiFramingGateFn mayFrame, const char * data, size_t len);
 size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
+size_t SCPI_WriteBinary(scpi_t * context, const void * data, size_t len);
 #include "gen_1003_track_line_open.h"
 /* #1399: the listing-timeout reconcile the device runs, compiled as is. */
 #include "../../firmware/src/Util/SdReplyFraming.h"
@@ -536,6 +537,18 @@ static scpi_result_t TestSelfTermQuery(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+/* #1413: a binary reply that ends in 0x0A, with 0x0A inside it too, written
+ * as SYSTem:SYSInfoPB? writes its protobuf (SCPI_WriteBinary(), the REAL one,
+ * extracted with the funnel). No NUL byte, so the capture asserts can strlen
+ * it. */
+#define TEST_BINARY_REPLY "\x08" "\x0a" "\x01" "\x0a"
+
+static scpi_result_t TestBinaryQuery(scpi_t * context) {
+    (void) SCPI_WriteBinary(context, TEST_BINARY_REPLY,
+                            strlen(TEST_BINARY_REPLY));
+    return SCPI_RES_OK;
+}
+
 static const scpi_command_t gTestCommands[] = {
     {.pattern = "*OK?", .callback = TestOkQuery},
     {.pattern = "TEST:FAIL?", .callback = TestFailQuery},
@@ -552,6 +565,7 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:LOGCLEAR", .callback = TestLogClearSet},
     {.pattern = "TEST:QUEUEONLY?", .callback = TestQueueOnlyQuery},
     {.pattern = "TEST:SELFTERM?", .callback = TestSelfTermQuery},
+    {.pattern = "TEST:BINARY?", .callback = TestBinaryQuery},
     {.pattern = "TEST:ARM", .callback = TestArmSet},
     SCPI_CMD_LIST_END,
 };
@@ -1510,6 +1524,60 @@ TEST(short_write_tracks_the_bytes_written_not_requested) {
     ASSERT_CAPTURE_EQ("LINE\r\r\n" UNDEFINED_LINE);
 }
 
+/* ---- #1413: a binary reply's last byte is data, not a line ending -------- */
+
+TEST(binary_reply_ending_in_lf_then_error_starts_its_own_line) {
+    NEW_TEST_CONTEXT(ctx);
+    /* Read by its last byte, the 0x0A closed the line and the error was
+     * glued onto the payload. */
+    FeedLine(&ctx, "TEST:BINARY?;:NOSUCH:HEADER?");
+    ASSERT_CAPTURE_EQ(TEST_BINARY_REPLY "\r\n" UNDEFINED_LINE);
+}
+
+TEST(binary_reply_with_a_stray_parameter_error_starts_its_own_line) {
+    NEW_TEST_CONTEXT(ctx);
+    /* The -108 raised after the callback (parser.c) reads the same state. */
+    FeedLine(&ctx, "TEST:BINARY? 5");
+    ASSERT_CAPTURE_EQ(TEST_BINARY_REPLY "\r\n" PARAM_NOT_ALLOWED_LINE);
+}
+
+TEST(short_binary_write_ending_in_lf_still_leaves_the_line_open) {
+    NEW_TEST_CONTEXT(ctx);
+    /* The host stops reading after "\x08\x0a": the written prefix ends in
+     * 0x0A too, and is still binary. */
+    gStallFrom = 2;
+    gStallBudget = SCPI_WRITE_MAX_RETRIES;
+    FeedLine(&ctx, "TEST:BINARY?;:NOSUCH:HEADER?");
+    ASSERT_CAPTURE_EQ("\x08" "\x0a" "\r\n" UNDEFINED_LINE);
+}
+
+TEST(binary_write_that_writes_nothing_leaves_the_line_as_it_was) {
+    NEW_TEST_CONTEXT(ctx);
+    /* Nothing reached the wire, so nothing opened a line (#1403 T4). */
+    ctx.line_open = FALSE;
+    gStallFrom = 0;
+    gStallBudget = SCPI_WRITE_MAX_RETRIES;
+    ASSERT_EQ(SCPI_WriteBinary(&ctx, TEST_BINARY_REPLY,
+                               strlen(TEST_BINARY_REPLY)), 0u);
+    ASSERT_EQ(ctx.line_open, FALSE);
+    ASSERT_CAPTURE_EQ("");
+}
+
+/* Without an error the wire is unchanged: the end-of-message terminator and
+ * the next field's ';' follow first_output, not line_open. These two answer
+ * exactly what main answers. */
+TEST(binary_reply_ending_in_lf_alone_keeps_one_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:BINARY?");
+    ASSERT_CAPTURE_EQ(TEST_BINARY_REPLY "\r\n");
+}
+
+TEST(binary_reply_ending_in_lf_then_query_keeps_its_separator) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:BINARY?;*OK?");
+    ASSERT_CAPTURE_EQ(TEST_BINARY_REPLY ";OK\r\n");
+}
+
 int main(void) {
     RUN(query_fails_after_success_terminates_cleanly);
     RUN(command_fails_after_success_gets_a_separator);
@@ -1577,5 +1645,11 @@ int main(void) {
     RUN(stray_parameter_on_empty_query_after_a_success_keeps_its_flushed_separator);
     RUN(stray_parameter_after_a_self_terminated_reply_closes_the_flushed_separator);
     RUN(short_write_tracks_the_bytes_written_not_requested);
+    RUN(binary_reply_ending_in_lf_then_error_starts_its_own_line);
+    RUN(binary_reply_with_a_stray_parameter_error_starts_its_own_line);
+    RUN(short_binary_write_ending_in_lf_still_leaves_the_line_open);
+    RUN(binary_write_that_writes_nothing_leaves_the_line_as_it_was);
+    RUN(binary_reply_ending_in_lf_alone_keeps_one_terminator);
+    RUN(binary_reply_ending_in_lf_then_query_keeps_its_separator);
     return test_summary();
 }

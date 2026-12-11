@@ -5905,6 +5905,27 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	          echo "       than the written one (#1403 T4)."; \
 	          exit 1; }; \
 	 done
+	@# #1413: SYSTem:SYSInfoPB? is the one binary reply written through the
+	@# funnel; it must go through SCPI_WriteBinary(), which the tests below
+	@# compile for real, and not through a raw interface->write().
+	@pbbody=`sed -n '/^static scpi_result_t SCPI_SysInfoGet(/,/^}/p' $(SCPI_INTERFACE_C) \
+	          | tr -d '\r' | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$pbbody" \
+	   || { echo "ERROR: SCPI_SysInfoGet() was not found in $(SCPI_INTERFACE_C), or no"; \
+	        echo "       longer opens at column 0 -- the guard below can see nothing."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$pbbody" | grep -qE 'SCPI_WriteBinary *\( *context, *buf, *count *\)' \
+	   || { echo "ERROR: SCPI_SysInfoGet() in $(SCPI_INTERFACE_C) no longer writes its"; \
+	        echo "       protobuf through SCPI_WriteBinary(context, buf, count) -- a reply"; \
+	        echo "       ending in 0x0A would again close the line, and an error after it"; \
+	        echo "       in the same message would be glued onto the payload (#1413)."; \
+	        exit 1; }; \
+	 if printf '%s\n' "$$pbbody" | grep -qE 'interface *-> *write'; then \
+	   echo "ERROR: SCPI_SysInfoGet() in $(SCPI_INTERFACE_C) writes through a raw"; \
+	   echo "       interface->write() -- binary bytes must go through SCPI_WriteBinary()"; \
+	   echo "       so their last byte is not read as a line ending (#1413)."; \
+	   exit 1; \
+	 fi
 	@# #1115 round 9: compile the REAL SCPI_TrackLineOpen(), not a mirror of it.
 	@# Extracted between its column-0 signature and closing brace (the guard
 	@# above already proved both exist), CRs stripped (SCPIInterface.c is
@@ -5936,7 +5957,8 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	@: > gen_1003_track_line_open.h.tmp; \
 	 for fn in 'size_t SCPI_WriteWithRetry' 'size_t SCPI_FlushPendingDelimiter' \
 	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
-	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming'; do \
+	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming' \
+	           'size_t SCPI_WriteBinary'; do \
 	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
 	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
 	   last=`tail -n 1 gen_1003_one.tmp`; \
