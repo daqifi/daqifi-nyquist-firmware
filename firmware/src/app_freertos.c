@@ -237,11 +237,14 @@ static volatile uint32_t gSdReplyFraming = 0u;
 static volatile uint32_t gSdReplyFramingPrev = 0u;
 static volatile uint32_t gSdReplyFramingClosed = 0u;
 
-/* How long the reader waits out a write attempt in flight. An attempt is one
- * non-blocking ring write (the USB writer takes its mutex with no wait; the
- * TCP writer's mutex is held only briefly by its drain), so this is far more
- * than one needs. */
-#define SD_REPLY_FRAMING_SETTLE_TICKS 100u
+/* How long the reader waits out a write attempt in flight. A USB attempt is
+ * one non-blocking ring write (its mutex is taken with no wait). A TCP attempt
+ * can also flush the ring through the WINC driver, whose send path polls and
+ * sleeps while the module allocates a buffer (#1399 audit r4), so an attempt
+ * can last far longer than one ring copy. The bound covers that; past it the
+ * reader does not guess the attempt's outcome (sd_reply_FramingClose). The
+ * caller is already a 10 s listing timeout, so a second more costs little. */
+#define SD_REPLY_FRAMING_SETTLE_TICKS 1000u
 
 uint32_t sd_reply_FramingReset(void) {
     const uint32_t cur = gSdReplyFraming;
@@ -264,8 +267,10 @@ uint32_t sd_reply_FramingClose(uint32_t gen) {
      * (priority 2) the SD task completes an attempt before we run again unless
      * it blocks inside it, and then BUSY is still set. While we sleep, this
      * listing can end and another arm and reset the word (audit r2), so the
-     * choice is by generation. If the bound expires, the last published state
-     * is the best available answer. */
+     * choice is by generation. If the bound expires with the attempt still in
+     * flight, its outcome is unknown, and SdReplyFraming_Unsettled() answers
+     * "open" (audit r4): at worst a blank line before the error, never the
+     * error glued onto an entry. The close above stops anything after it. */
     uint32_t flags = 0u;
     for (uint32_t i = 0u; i < SD_REPLY_FRAMING_SETTLE_TICKS; i++) {
         const uint32_t cur = gSdReplyFraming;
@@ -275,10 +280,11 @@ uint32_t sd_reply_FramingClose(uint32_t gen) {
         }
         vTaskDelay(1);
     }
-    const uint32_t cur = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+    LOG_E("[SD] LIST timeout: reply attempt still in flight after %u ticks",
+          (unsigned)SD_REPLY_FRAMING_SETTLE_TICKS);
+    const uint32_t cur = gSdReplyFraming;
     const uint32_t prev = gSdReplyFramingPrev;
-    (void)SdReplyFraming_Settled(cur, prev, gen, &flags);
-    return flags;
+    return SdReplyFraming_Unsettled(cur, prev, gen);
 }
 
 /* fw#1265: returns the number of bytes the transport accepted (see the

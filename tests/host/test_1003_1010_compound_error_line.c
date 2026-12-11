@@ -933,6 +933,22 @@ TEST(bypass_close_is_per_generation) {
     ASSERT_TRUE(SdReplyFraming_IsClosed(SdReplyFraming_ClosedWord(0u), 0u | B));
 }
 
+/* #1399 audit r4: past the wait, an attempt still in flight has an unknown
+ * outcome; the answer is "delivered, open" -- the error then starts its own
+ * line whatever was accepted -- never the stale published flags. */
+TEST(bypass_unsettled_attempt_answers_open) {
+    const uint32_t D = SD_REPLY_FRAMING_DELIVERED, O = SD_REPLY_FRAMING_LINE_OPEN,
+                   B = SD_REPLY_FRAMING_BUSY, S = SD_REPLY_FRAMING_GEN_SHIFT;
+    /* the audit's case: last published closed, attempt in flight */
+    ASSERT_EQ(SdReplyFraming_Unsettled((7u << S) | D | B, 0u, 7u), D | O);
+    ASSERT_EQ(SdReplyFraming_Unsettled((7u << S) | B, 0u, 7u), D | O);
+    /* settled: the real flags, including "nothing delivered" and "closed" */
+    ASSERT_EQ(SdReplyFraming_Unsettled((7u << S) | D, 0u, 7u), D);
+    ASSERT_EQ(SdReplyFraming_Unsettled(7u << S, 0u, 7u), 0u);
+    /* reset by a newer listing whose own attempt is in flight: still ours */
+    ASSERT_EQ(SdReplyFraming_Unsettled((8u << S) | B, (7u << S) | D, 7u), D);
+}
+
 /* ---- findings 1 and 2: an empty successful query loses its own
  * compound-response field (same root cause, two different real callbacks --
  * SYSTem:COMMunicate:UART:READ? 0 and SYST:LOG? on an empty buffer; TEST:
@@ -1516,6 +1532,7 @@ int main(void) {
     RUN(bypass_publish_after_an_attempt);
     RUN(bypass_reader_selects_by_generation);
     RUN(bypass_close_is_per_generation);
+    RUN(bypass_unsettled_attempt_answers_open);
     RUN(empty_successful_query_keeps_its_own_separator_slot);
     RUN(empty_successful_query_as_last_unit_still_gets_leading_separator);
     RUN(payload_after_partial_error_keeps_next_units_separator);

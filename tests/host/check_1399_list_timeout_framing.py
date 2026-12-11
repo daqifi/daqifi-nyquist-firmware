@@ -23,7 +23,10 @@ This checker pins the three places that make the helper load-bearing:
            gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen) (its only
            writer besides the declaration), then waits (bounded loop,
            vTaskDelay) until SdReplyFraming_Settled() says so, reading the
-           current word before the replaced one in each pass.
+           current word before the replaced one in each pass; if the wait
+           runs out it returns SdReplyFraming_Unsettled(cur, prev, gen), cur
+           read first -- never the flags with BUSY masked off (audit r4: a
+           TCP attempt can sleep in the WINC driver past the bound).
   RESET    sd_reply_FramingReset() stores the word it replaces in
            gSdReplyFramingPrev BEFORE it writes the new generation (audit r2:
            a reader asleep across a second listing's reset must still find
@@ -197,6 +200,19 @@ def check_app(src):
     elif rc is None or rp is None or rc.start() > rp.start():
         problems.append("SETTLE: each pass must read gSdReplyFraming before "
                         "gSdReplyFramingPrev")
+    if loop is not None:
+        tail = getter[getter.find(body, loop.end()) + len(body):]
+        trc = re.search(r"=\s*gSdReplyFraming\s*;", tail)
+        trp = re.search(r"=\s*gSdReplyFramingPrev\s*;", tail)
+        if (re.search(r"\breturn\s+SdReplyFraming_Unsettled\s*\(\s*cur\s*,\s*prev"
+                      r"\s*,\s*gen\s*\)\s*;", tail) is None
+                or trc is None or trp is None or trc.start() > trp.start()):
+            problems.append("SETTLE: when the wait runs out, sd_reply_FramingClose() "
+                            "must read gSdReplyFraming, then gSdReplyFramingPrev, "
+                            "and return SdReplyFraming_Unsettled(cur, prev, gen)")
+        if re.search(r"~\s*SD_REPLY_FRAMING_BUSY", getter):
+            problems.append("SETTLE: sd_reply_FramingClose() masks BUSY off -- an "
+                            "attempt still in flight is not settled (audit r4)")
     close = re.search(r"\bgSdReplyFramingClosed\s*=\s*SdReplyFraming_ClosedWord\s*"
                       r"\(\s*gen\s*\)\s*;", getter)
     if close is None or (loop is not None and close.start() > loop.start()):
@@ -295,6 +311,12 @@ MUTANTS = [
     ("app", "a closed listing stops without aborting the transfer",
      "                sd_card_manager_AbortTransfer();\n                return transferredLength;",
      "                return transferredLength;"),
+    ("app", "the expired wait masks BUSY off (audit r4)",
+     "    const uint32_t cur = gSdReplyFraming;\n    const uint32_t prev = gSdReplyFramingPrev;\n"
+     "    return SdReplyFraming_Unsettled(cur, prev, gen);",
+     "    const uint32_t cur = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;\n"
+     "    const uint32_t prev = gSdReplyFramingPrev;\n"
+     "    (void)SdReplyFraming_Settled(cur, prev, gen, &flags);\n    return flags;"),
     ("app", "the reader never closes",
      "    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n", "\n"),
     ("app", "GETs touch the listing record",
@@ -362,7 +384,9 @@ uint32_t sd_reply_FramingClose(uint32_t gen) {
         }
         vTaskDelay(1);
     }
-    return flags;
+    const uint32_t cur = gSdReplyFraming;
+    const uint32_t prev = gSdReplyFramingPrev;
+    return SdReplyFraming_Unsettled(cur, prev, gen);
 }
 size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *p, size_t n) {
     const bool isList = (mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY);
@@ -448,7 +472,19 @@ def self_test():
          SD_OK, True),
         ("reader closes after waiting",
          APP_OK.replace("    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n", "")
-               .replace("    return flags;\n}", "    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n    return flags;\n}"),
+               .replace("    return SdReplyFraming_Unsettled(cur, prev, gen);\n}",
+                        "    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n"
+                        "    return SdReplyFraming_Unsettled(cur, prev, gen);\n}"),
+         SD_OK, True),
+        ("expired wait returns the masked flags",
+         APP_OK.replace("    return SdReplyFraming_Unsettled(cur, prev, gen);\n}",
+                        "    return (cur & ~SD_REPLY_FRAMING_BUSY);\n}"),
+         SD_OK, True),
+        ("expired wait reads prev first",
+         APP_OK.replace("    const uint32_t cur = gSdReplyFraming;\n    const uint32_t prev = gSdReplyFramingPrev;\n"
+                        "    return SdReplyFraming_Unsettled",
+                        "    const uint32_t prev = gSdReplyFramingPrev;\n    const uint32_t cur = gSdReplyFraming;\n"
+                        "    return SdReplyFraming_Unsettled"),
          SD_OK, True),
         ("a second closed-word writer",
          APP_OK.replace("    gSdReplyFramingPrev = cur;\n",

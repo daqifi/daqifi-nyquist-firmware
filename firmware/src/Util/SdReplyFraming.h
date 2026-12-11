@@ -57,7 +57,14 @@
  *   reader: close -> wait while BUSY -> snapshot
  * Single core: if the writer's check ran before the close, its BUSY was
  * already on and the reader waits for that attempt's publish; if after, the
- * writer stops. Either way no byte of the listing follows the snapshot. */
+ * writer stops. Either way no byte of the listing follows the snapshot.
+ *
+ * UNSETTLED (#1399 audit r4): the wait is bounded, and a TCP attempt can sleep
+ * inside the WINC driver past it. Then the attempt's outcome is unknown, and
+ * the reader answers "delivered, line open": the error starts on its own line
+ * whatever the attempt accepted, at worst after one blank line. Never the last
+ * published flags, which may say "closed" while the attempt leaves an entry
+ * half-written. */
 #define SD_REPLY_FRAMING_DELIVERED  0x1u
 #define SD_REPLY_FRAMING_LINE_OPEN  0x2u
 #define SD_REPLY_FRAMING_BUSY       0x4u
@@ -131,6 +138,17 @@ static inline bool SdReplyFraming_Settled(uint32_t cur, uint32_t prev,
              ? (prev & SD_REPLY_FRAMING_FLAGS & ~SD_REPLY_FRAMING_BUSY)
              : 0u;
     return true;
+}
+
+/* The reader's answer once its wait is over: the settled flags if there are
+ * any, else (this listing's attempt still in flight) "delivered, open". */
+static inline uint32_t SdReplyFraming_Unsettled(uint32_t cur, uint32_t prev,
+                                                uint32_t gen) {
+    uint32_t flags = 0u;
+    if (SdReplyFraming_Settled(cur, prev, gen, &flags)) {
+        return flags;
+    }
+    return SD_REPLY_FRAMING_DELIVERED | SD_REPLY_FRAMING_LINE_OPEN;
 }
 
 /* Reconcile the SCPI line state after a listing timed out, given the word
