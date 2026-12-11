@@ -358,6 +358,20 @@ extern "C" {
     size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 
     /**
+     * #1413: write a BINARY reply (bytes, not a text line) through
+     * interface->write(), and leave the line open whenever any of it was
+     * written. SCPI_TrackLineOpen() decides from the last byte, which is
+     * right for text and wrong for binary: a protobuf reply can end in 0x0A
+     * by chance, and reading that as a closed line left an error that
+     * follows in the same message with no lead, glued onto the payload.
+     * Changes the wire only in that case: line_open is read for an error's
+     * lead (SCPI_ErrorLineLead()), and a successful query's end-of-message
+     * terminator and next ';' follow first_output, not line_open.
+     * @return bytes written, as interface->write() reports them
+     */
+    size_t SCPI_WriteBinary(scpi_t * context, const void * data, size_t len);
+
+    /**
      * Printf-style helper for writing formatted text to a SCPI response.
      * Uses an internal 192-byte buffer; each call is one write.
      *
