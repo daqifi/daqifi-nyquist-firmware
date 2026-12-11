@@ -75,6 +75,12 @@ UNCHECKED = os.path.join(HERE, "scpi_param_bound-unchecked.txt")
 RAW = os.path.join(HERE, "scpi_param_bound-raw.txt")
 
 PRIMITIVE = "SCPI_Parameter"
+# A registered placeholder: it logs "'<pattern>' is registered but not
+# implemented" and answers -200 (#806), reading and changing nothing. Its row
+# carries NO maximum, so every spelling of it, extra parameters included,
+# keeps that documented answer -- the reason for #1401 (state changed before
+# the -108) cannot arise in a callback that changes nothing.
+PLACEHOLDER = "SCPI_NotImplemented"
 TRANSPORT_MEMBERS = frozenset(("write", "control", "error", "flush"))
 RAW_ACCESS = re.compile(r"\b(lex_state|programData|cmd_raw|scpiLex_\w+|"
                         r"scpiParser_\w+)\b")
@@ -453,6 +459,14 @@ def check(sources, scpi_text, unchecked, raw_ok, limit):
         if declared == -1:
             problems.append("%s: more than one SCPI_MAXP in its .tag" % pat)
             continue
+        if cb == PLACEHOLDER:
+            if declared is not None:
+                problems.append(
+                    "%s: a %s placeholder declares SCPI_MAXP(%d); it must "
+                    "declare none, so it keeps its -200 'registered but not "
+                    "implemented' answer (#806) (run --write)"
+                    % (pat, PLACEHOLDER, declared))
+            continue
         if b is None:
             seen_unchecked.add(pat)
             if pat not in unchecked:
@@ -496,6 +510,8 @@ def write(sources, scpi_text):
     out, last = [], 0
     for m, _pat, cb, _declared, gate, off in table_rows(scpi_text):
         b, _why, _raw = graph.bound(cb)
+        if cb == PLACEHOLDER:
+            b = None
         parts = list(gate) + ([] if b is None else ["SCPI_MAXP(%d)" % b])
         line = m.group("lead") + (", .tag = %s" % " | ".join(parts)
                                   if parts else "") + ",}," + m.group("trail")
@@ -534,6 +550,7 @@ scpi_result_t Unres(scpi_t * context) { return SomethingElse(context); }
 scpi_result_t Ptr(scpi_t * context) { return gTable[0](context); }
 scpi_result_t Member(scpi_t * context) { return gOps->run(context); }
 scpi_result_t Raw(scpi_t * context) { return context->parser_state.programData.len > 0; }
+static scpi_result_t SCPI_NotImplemented(scpi_t * context) { SCPI_ErrorPush(context, -200); return 1; }
 scpi_result_t Rec(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a, TRUE); return Rec(context); }
 static void Opaque(const void *owner) { scpi_t *c = (scpi_t *)owner; int32_t a; SCPI_ParamInt32(c, &a, TRUE); }
 scpi_result_t ViaVoid(scpi_t * context) { Opaque(context); return 0; }
@@ -556,6 +573,7 @@ _FIX_ROWS = "\n".join((
     '    {.pattern = "A:ZERO?", .callback = Zero, .tag = SCPI_MAXP(0),},   /* #1 */',
     '    {.pattern = "A:LOOP", .callback = Loop,},',
     '    {.pattern = "A:RUN", .callback = Run, .tag = SCPI_MAXP(2),},  // why',
+    '    {.pattern = "A:STUB", .callback = SCPI_NotImplemented,},',
     '//  {.pattern = "A:DEAD", .callback = One,},',
 ))
 
@@ -635,6 +653,10 @@ def self_test():
     ck("check: two maxima on one row are refused",
        has(run(_FIX_ROWS.replace("SCPI_MAXP(1)", "SCPI_MAXP(1) | SCPI_MAXP(1)")),
            "more than one SCPI_MAXP"), True)
+    ck("check: a placeholder declaring a maximum is refused",
+       has(run(_FIX_ROWS.replace("SCPI_NotImplemented,}",
+                                 "SCPI_NotImplemented, .tag = SCPI_MAXP(0),}")),
+           "placeholder declares"), True)
     ck("check: a bound over the limit is refused",
        has(run(_FIX_ROWS, limit=1), "exceeds SCPI_MAXP_LIMIT"), True)
     ck("check: an unbounded row not listed as unchecked is refused",
@@ -673,7 +695,8 @@ def self_test():
        ('.callback = Two, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},' in w and
         '.callback = Loop,},' in w and
         '.callback = One, .tag = SCPI_MAXP(1),},' in w and
-        '.callback = Run, .tag = SCPI_MAXP(2),},  // why' in w), True)
+        '.callback = Run, .tag = SCPI_MAXP(2),},  // why' in w and
+        '.callback = SCPI_NotImplemented,},' in w), True)
     ck("write: is idempotent", write(src, w), w)
     bare = re.sub(r" \| SCPI_MAXP\(\d+\)|, \.tag = SCPI_MAXP\(\d+\)", "", table)
     ck("write: restores every maximum on a table that has none",

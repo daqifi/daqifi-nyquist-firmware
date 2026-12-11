@@ -11183,11 +11183,11 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:COMMunicate:LAN:GATEway", .callback = SCPI_LANGatewaySet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:GATEway?", .callback = SCPI_LANConfGatewayGet, .tag = SCPI_MAXP(0),},
     //    {.pattern = "SYSTem:COMMunicate:LAN:DNS1?", .callback = SCPI_LANDns1Get, },
-    {.pattern = "SYSTem:COMMunicate:LAN:DNS1", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:COMMunicate:LAN:DNS2?", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:COMMunicate:LAN:DNS2", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:DNS1", .callback = SCPI_NotImplemented,},
+    {.pattern = "SYSTem:COMMunicate:LAN:DNS2?", .callback = SCPI_NotImplemented,},
+    {.pattern = "SYSTem:COMMunicate:LAN:DNS2", .callback = SCPI_NotImplemented,},
     {.pattern = "SYSTem:COMMunicate:LAN:MAC?", .callback = SCPI_LANMacGet, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:COMMunicate:LAN:MAC", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:MAC", .callback = SCPI_NotImplemented,},
     /* #951: implemented on the slot that was already registered (and already
      * documented) against SCPI_NotImplemented, so this costs no new command
      * table entry. Reply is a bare mnemonic -- match it WHOLE, not by prefix:
@@ -11206,7 +11206,7 @@ static const scpi_command_t scpi_commands[] = {
      * contract: SCPI_LANConnectedGet in SCPILAN.c, and the wiki. */
     {.pattern = "SYSTem:COMMunicate:LAN:CONnected?", .callback = SCPI_LANConnectedGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:COMMunicate:LAN:HOST?", .callback = SCPI_LANHostnameGet, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:COMMunicate:LAN:HOST", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:HOST", .callback = SCPI_NotImplemented,},
     {.pattern = "SYSTem:COMMunicate:LAN:FWUpdate", .callback = SCPI_LANFwUpdate, .tag = SCPI_MAXP(0),},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSIDScan", .callback = SCPI_LANAVSsidScan, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSID?", .callback = SCPI_LANAVSsidGet, },
@@ -11220,7 +11220,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:COMMunicate:LAN:PASs", .callback = SCPI_LANPasskeySet, .tag = SCPI_MAXP(2),}, // No get for security reasons use PASSCHECK instead
     {.pattern = "SYSTem:COMMunicate:LAN:PASSCHECK?", .callback = SCPI_LANPasskeyGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:COMMunicate:LAN:BSSID?", .callback = SCPI_LANBssidGet, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:COMMunicate:LAN:DISPlay", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:DISPlay", .callback = SCPI_NotImplemented,},
     {.pattern = "SYSTem:COMMunicate:LAN:APPLY", .callback = SCPI_LANSettingsApply, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:COMMunicate:LAN:HRESet", .callback = SCPI_LANHardReset, .tag = SCPI_MAXP(0),},   // hard reset WINC (#383 recovery)
     {.pattern = "SYSTem:COMMunicate:LAN:PSave", .callback = SCPI_LANPowerSaveSet, .tag = SCPI_MAXP(1),}, // #29 auto power-save enable
@@ -11335,22 +11335,22 @@ static const scpi_command_t scpi_commands[] = {
     // this stub through the empty short arm and answered -200; it now
     // answers -113. Same deliberate narrowing described above, and the
     // reason that description is written out there rather than here.
-    {.pattern = "CONFigure:DAC:CHANCALM", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:CHANCALB", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:CHANCALM?", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:CHANCALB?", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:SAVEcal", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:SAVEFcal", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:LOADcal", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:LOADFcal", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:DAC:CHANCALM", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:CHANCALB", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:CHANCALM?", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:CHANCALB?", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:SAVEcal", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:SAVEFcal", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:LOADcal", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:LOADFcal", .callback = SCPI_NotImplemented,},
     // #1002: same defect, two sites #919 didn't name. USECal/USECal? parsed
     // and discarded their argument / fabricated a constant 0 rather than
     // reading or storing anything -- #919's own "Out of scope" section names
     // only the eight commands above, not these two. Same NOT IMPLEMENTED
     // disposition and the same reason: DAC7718 is NQ3-only hardware not
     // available on this bench to validate a real implementation.
-    {.pattern = "CONFigure:DAC:USECal", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
-    {.pattern = "CONFigure:DAC:USECal?", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:DAC:USECal", .callback = SCPI_NotImplemented,},
+    {.pattern = "CONFigure:DAC:USECal?", .callback = SCPI_NotImplemented,},
     {.pattern = "CONFigure:DAC:UPDATE", .callback = SCPI_DACUpdate, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     //
     //    // SPI
@@ -11464,7 +11464,7 @@ static const scpi_command_t scpi_commands[] = {
     // FreeRTOS
     //{.pattern = "SYSTem:OS:Stats?",           .callback = SCPI_GetFreeRtosStats,},
     // Testing
-    {.pattern = "BENCHmark?", .callback = SCPI_NotImplemented, .tag = SCPI_MAXP(0),},
+    {.pattern = "BENCHmark?", .callback = SCPI_NotImplemented,},
     {.pattern = NULL, .callback = SCPI_NotImplemented,},
 };
 

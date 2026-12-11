@@ -82,7 +82,10 @@ in flight. libscpi's own `-108` came only after the callback, by which time a
 setter had staged its first value. The count is libscpi's
 (`parser_state.numberOfParameters`, per unit); `-1` (a list that does not lex,
 such as one ending in a comma) is left to the callback as before. A row with no
-`SCPI_MAXP` is unchecked.
+`SCPI_MAXP` is unchecked. **`SCPI_NotImplemented` placeholder rows carry none,
+by rule**: they read and change nothing, so they keep their documented `-200`
+"registered but not implemented" answer and `SYSTem:LOG?` line (#806) whatever
+parameters are sent.
 
 - **`n` is computed, never written by hand.** After adding a command, or
   changing what a callback reads, run
