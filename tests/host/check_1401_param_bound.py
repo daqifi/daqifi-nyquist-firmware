@@ -34,6 +34,11 @@ LIBSCPI = os.path.join(FW, "libraries", "scpi", "libscpi")
 LIBSCPI_SRCS = [os.path.join(LIBSCPI, "src", n) for n in (
     "error.c", "fifo.c", "ieee488.c", "minimal.c", "parser.c", "units.c",
     "utils.c", "lexer.c", "expression.c")]
+# #1375: utils.c renders doubles through Util/DoubleFmt.h, whose digits come
+# from the vendored Ryu printer, built by Util/DoubleFmtRyu.c (which needs
+# Ryu's root on the include path). Same unit the Makefile's LIBSCPI_SRCS adds.
+RYU_DIR = os.path.join(FW, "third_party", "ryu")
+LIBSCPI_SRCS.append(os.path.join(FW, "Util", "DoubleFmtRyu.c"))
 SIGS = ("static bool SCPI_DispatchUncounted(",
         "scpi_bool_t SCPI_DispatchEnter(",
         "void SCPI_DispatchExit(")
@@ -152,7 +157,7 @@ def compile_run(text, workdir, tag):
     cc = os.environ.get("CC", "gcc")
     cmd = [cc, "-std=gnu11", "-O0", "-g", "-Werror=unused-function",
            "-DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0",
-           "-I", HERE, "-I", os.path.join(LIBSCPI, "inc"),
+           "-I", HERE, "-I", os.path.join(LIBSCPI, "inc"), "-I", RYU_DIR,
            "-o", exe, src] + LIBSCPI_SRCS + ["-lm"]
     if tag != "base":
         cmd.insert(1, "-w")
