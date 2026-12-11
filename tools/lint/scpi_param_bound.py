@@ -29,7 +29,10 @@ models a small part of C exactly and refuses to guess at the rest (Graph):
              Body, ...)): bound(B) x the times the runner can call it
 
 where a READER is a function whose body (macros expanded) names
-SCPI_Parameter, raw program data or another reader. Every other function
+SCPI_Parameter, raw program data or another reader. A macro is expanded when
+it names a reader in its definition or arguments, or when it holds a loop or
+goto that can repeat code outside its own text (`for (...)` left open for the
+statement after it); `do { ... } while (0)` cannot, and stays unexpanded. Every other function
 reads 0. The context counts only as BARE names: a reader's scpi_t* parameter
 given anything else -- an alias, a cast, a stored copy, a member, a
 conditional -- is not modelled.
@@ -37,7 +40,8 @@ conditional -- is not modelled.
 UNANALYSABLE -- the row needs a person: list it in
 scpi_param_bound-unchecked.txt with a reason, either as `PATTERN` (no
 SCPI_MAXP, so an over-long unit reaches its callback as before #1401) or as
-`PATTERN = n` (a reviewed maximum the row must declare) -- when its call
+`PATTERN = n` (a reviewed maximum the row must declare, no more than
+SCPI_MAXP_LIMIT, which is all .tag's four bits can hold) -- when its call
 graph holds anything outside the model: a read in a loop (a backward goto
 included), recursion through a reader, an unmodelled use of the context, a
 reader's address taken other than as a countable runner argument, a call
@@ -45,7 +49,7 @@ through a command's `callback`, or a macro that cannot be expanded exactly.
 
 REFUSED for the whole table, because the model rests on them:
   - a SCPI_Parameter call whose first argument is not its function's
-    context;
+    context, and SCPI_Parameter's own address taken anywhere;
   - a reader's address taken anywhere outside the command table and a
     countable runner argument, unless scpi_param_bound-addr.txt lists it
     with a reviewed reason;
@@ -223,7 +227,17 @@ def _loop_spans(body):
     re-enters. Where the extent is unclear the span runs to the end of the
     function -- over-approximating a loop can only make a bound unbounded."""
     spans = []
+    # The `while (c)` that CLOSES a braced `do { ... }` is not a loop header:
+    # the do's own span covers it.
+    do_tails = set()
+    for m in re.finditer(r"\bdo\b\s*\{", body):
+        end = cdef.match_brace(body, m.end() - 1)
+        t = re.match(r"\s*while\b", body[end:]) if end else None
+        if t:
+            do_tails.add(end + t.end() - len("while"))
     for m in re.finditer(r"\b(for|while)\s*\(", body):
+        if m.start() in do_tails:
+            continue
         close = _close_paren(body, m.end() - 1)
         if close < 0:
             spans.append((m.start(), len(body)))
@@ -284,6 +298,7 @@ def _fnptr_params(params):
 
 
 _IDENT = re.compile(r"[A-Za-z_]\w*")
+LOOP_KEYWORDS = frozenset(("for", "while", "do", "goto"))
 MAX_EXPANSIONS = 64
 
 
@@ -493,10 +508,31 @@ class Graph(object):
                     return True
         return False
 
-    def _expand(self, body):
-        """`body` with every macro invocation that names a reader -- in its
-        definition or in its arguments -- expanded as the preprocessor does,
-        so an argument used twice is read twice and a loop is a loop.
+    def _contained(self, name, seen=None):
+        """True when no definition of macro `name` (or of a macro it uses) can
+        repeat code OUTSIDE its own text: no goto, and every loop's body ends
+        inside the definition (`do { ... } while (0)`, `while (c) { ... }`),
+        unlike `for (...)` left open for the statement after the call."""
+        seen = set() if seen is None else seen
+        if name in seen:
+            return True
+        seen.add(name)
+        for _params, mbody in self.macros.get(name, ()):
+            if re.search(r"\bgoto\b", mbody):
+                return False
+            if any(e >= len(mbody.rstrip()) for _s, e in _loop_spans(mbody)):
+                return False
+            for t in set(_IDENT.findall(mbody)):
+                if t in self.macros and not self._contained(t, seen):
+                    return False
+        return True
+
+    def _expand(self, body, extra=frozenset()):
+        """`body` with every macro invocation expanded as the preprocessor
+        does when it names a reader (or a name in `extra`) in its definition
+        or its arguments, or carries a loop or goto (LOOP_KEYWORDS) -- which
+        can repeat the code AROUND it (codex r3). So an argument used twice is
+        read twice and a loop is a loop.
         -> (body, None) or (body, why) when that cannot be done exactly."""
         for _ in range(MAX_EXPANSIONS):
             hit = None
@@ -509,8 +545,10 @@ class Graph(object):
                     k += 1
                 close = _close_paren(body, k) if body[k:k + 1] == "(" else -1
                 args = body[k:close + 1] if close > 0 else ""
-                if self._reads(self._macro_tokens(name, set()) |
-                               set(_IDENT.findall(args))) or \
+                mt = self._macro_tokens(name, set())
+                if self._reads(mt | set(_IDENT.findall(args))) or \
+                        (mt & LOOP_KEYWORDS and not self._contained(name)) or \
+                        (mt | set(_IDENT.findall(args))) & extra or \
                         self._pastes_reader(body[m.start():close + 1]
                                             if close > 0 else name):
                     hit = (m, k, close)
@@ -623,6 +661,11 @@ class Graph(object):
         for _path, body, params in self.defs[fn]:
             fnp = _fnptr_params(params)
             if not fnp:
+                return None
+            # A macro may repeat the call (TWICE(body(ctx))) or wrap it in a
+            # loop: expand those first (codex r3).
+            body, why = self._expand(body, frozenset(fnp))
+            if why:
                 return None
             loops = _loop_spans(body)
             n = 0
@@ -769,8 +812,10 @@ class Graph(object):
                             % (path, fn, first or "?"))
                 for m in _IDENT.finditer(body):
                     t = m.group(0)
-                    if t not in self.readers or _is_member(body, m.start()) \
-                            or _is_called(body, m.end()):
+                    if (t not in self.readers and t != PRIMITIVE) or \
+                            _is_member(body, m.start()) or \
+                            _is_called(body, m.end()) or \
+                            (t == PRIMITIVE and fn == PRIMITIVE):
                         continue
                     o = inner[m.start()]
                     if o >= 0 and o in match:
@@ -820,7 +865,8 @@ class Graph(object):
         for path, code in self.file_scope.items():
             for m in _IDENT.finditer(code):
                 t = m.group(0)
-                if t not in self.readers or _is_member(code, m.start()) or \
+                if (t not in self.readers and t != PRIMITIVE) or \
+                        _is_member(code, m.start()) or \
                         _is_called(code, m.end()) or re.search(
                             r"\.callback\s*=\s*$", code[:m.start()]):
                     continue
@@ -946,6 +992,9 @@ def check(sources, scpi_text, unchecked, raw_ok, limit, addr_ok=None):
                     "scpi_param_bound-unchecked.txt with a reason, as PATTERN "
                     "(no SCPI_MAXP) or PATTERN = n (a reviewed maximum)"
                     % (pat, cb, why))
+            elif review[pat] is not None and review[pat] > limit:
+                problems.append("%s: reviewed maximum %d exceeds "
+                                "SCPI_MAXP_LIMIT %d" % (pat, review[pat], limit))
             elif declared != review[pat]:
                 problems.append(
                     "%s: unanalysable (%s); scpi_param_bound-unchecked.txt "
@@ -977,10 +1026,11 @@ def check(sources, scpi_text, unchecked, raw_ok, limit, addr_ok=None):
     return problems
 
 
-def write(sources, scpi_text, unchecked=None, addr_ok=None):
+def write(sources, scpi_text, unchecked=None, addr_ok=None, limit=None):
     """`scpi_text` with every row's SCPI_MAXP set to its bound -- for an
     unanalysable row, to its reviewed maximum or none -- gate tags kept in
-    their order."""
+    their order. Refuses a maximum above `limit`: .tag's four bits cannot
+    hold it, and the value it would decode to is wrong (codex r3)."""
     graph = Graph(sources, addr_ok or {})
     gp, _used = graph.global_problems(addr_ok or {})
     if graph.problems or gp:
@@ -993,6 +1043,9 @@ def write(sources, scpi_text, unchecked=None, addr_ok=None):
             b = review.get(pat)
         if cb == PLACEHOLDER:
             b = None
+        if b is not None and limit is not None and b > limit:
+            raise Refused("%s: maximum %d exceeds SCPI_MAXP_LIMIT %d"
+                          % (pat, b, limit))
         parts = list(gate) + ([] if b is None else ["SCPI_MAXP(%d)" % b])
         line = m.group("lead") + (", .tag = %s" % " | ".join(parts)
                                   if parts else "") + ",}," + m.group("trail")
@@ -1091,6 +1144,11 @@ scpi_result_t Cast(scpi_t * context) { int32_t v; return SCPI_ParamInt32((scpi_t
 scpi_result_t Stores(scpi_t * context) { (void)context; gSaved1401 = context; if (context == NULL) return 1; return One(context); }
 scpi_result_t Reenter(scpi_t * context) { return processCommand(context); }
 static scpi_bool_t processCommand(scpi_t * context) { const scpi_command_t * cmd = context->param_list.cmd; if (cmd->callback != NULL) { cmd->callback(context); } return TRUE; }
+#define REPEAT(n) for (int i = 0; i < (n); ++i)
+scpi_result_t ViaRepeat(scpi_t * context) { int32_t v; REPEAT(2) { SCPI_ParamInt32(context, &v, TRUE); } return 0; }
+#define TWICE_CALL(e) ((e), (e))
+static scpi_result_t RunTwiceMac(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { TWICE_CALL(body(context)); return 0; }
+scpi_result_t ViaRunTwiceMac(scpi_t * context) { return RunTwiceMac(context, Body1); }
 #if NQ3
 scpi_result_t Variant(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a, TRUE); return 0; }
 #else
@@ -1106,6 +1164,9 @@ scpi_result_t RunLoop(scpi_t * context) { return Thrice(context, Body1); }
 static scpi_result_t Keep(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { gSaved = body; return 0; }
 scpi_result_t RunKept(scpi_t * context) { return Keep(context, Body1); }
 scpi_result_t AmpRunner(scpi_t * context) { return Runner(context, &Body1); }
+#define LOOP_CALL(e) while (gFlag) e
+static scpi_result_t RunLoopMac(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { LOOP_CALL(body(context)); return 0; }
+scpi_result_t ViaRunLoopMac(scpi_t * context) { return RunLoopMac(context, Body1); }
 """
 _FIX_ROWS = "\n".join((
     '    {.pattern = "A:ONE", .callback = One, .tag = SCPI_MAXP(1),},',
@@ -1198,6 +1259,10 @@ def self_test():
                     ("AmpRunner", "a passed body given as &Body"),
                     ("ViaPaste", "a macro using ##"),
                     ("ViaLoopStmt", "a macro looping over its argument"),
+                    ("ViaRepeat", "a macro that opens a loop around the "
+                     "code after it, naming no reader (codex r3)"),
+                    ("ViaRunLoopMac", "a runner calling its body through a "
+                     "looping macro (codex r3)"),
                     ("Reenter", "a re-entrant dispatch")):
         ck("bound: unbounded -- %s" % why, g.bound(fn)[0], None)
     ck("bound: a macro evaluating its reading argument twice counts 2",
@@ -1205,6 +1270,8 @@ def self_test():
     ck("bound: ...also as do { s; s; } while (0)",
        g.bound("ViaTwiceStmt")[0], 2)
     ck("bound: do { s; } while (0) runs once", g.bound("ViaOnceStmt")[0], 1)
+    ck("bound: a runner calling its body through a macro that evaluates it "
+       "twice counts 2 (codex r3)", g.bound("ViaRunTwiceMac")[0], 2)
     ck("bound: an object-like macro that reads is expanded and counted",
        g.bound("ViaObject")[0], 1)
     g2 = Graph(dict(src, **{"addr.c": _FIX_ADDR}))
@@ -1254,6 +1321,13 @@ def self_test():
        has(run(_FIX_ROWS.replace("Loop,}", "Loop, .tag = SCPI_MAXP(2),}"),
                unch={"A:LOOP = 3": "# reviewed"}), "gives it SCPI_MAXP(3)"),
        True)
+    ck("check: a reviewed maximum over the limit is refused (codex r3)",
+       has(run(_FIX_ROWS.replace("Loop,}", "Loop, .tag = SCPI_MAXP(16),}"),
+               unch={"A:LOOP = 16": "# reviewed"}),
+           "reviewed maximum 16 exceeds SCPI_MAXP_LIMIT 14"), True)
+    ck("check: ...and write refuses to emit one",
+       _raises(lambda: write(*_fixture(_FIX_ROWS),
+                             unchecked={"A:LOOP = 16": "#"}, limit=14)), True)
     ck("check: write sets a reviewed maximum",
        ".callback = Loop, .tag = SCPI_MAXP(3),}," in write(
            *_fixture(_FIX_ROWS), unchecked={"A:LOOP = 3": "#"}), True)
@@ -1261,6 +1335,11 @@ def self_test():
             (_FIX_ADDR, "takes the address of the reader Body1"),
             ("\nstatic scpi_result_t (*const gReaders[])(scpi_t *) = "
              "{ One };\n", "the reader One is named at file scope"),
+            ("\nstatic scpi_bool_t (*gReadParam)(scpi_t *, scpi_parameter_t *, "
+             "scpi_bool_t) = SCPI_Parameter;\n",
+             "SCPI_Parameter is named at file scope"),
+            ("\nvoid Grab(void) { gP = SCPI_Parameter; }\n",
+             "takes the address of the reader SCPI_Parameter"),
             ("\nvoid Copy(scpi_t * context) { const scpi_command_t *c = "
              "context->param_list.cmd; gFn = c->callback; }\n",
              "uses a command's `callback` other than by comparing it")):
@@ -1325,8 +1404,11 @@ def main(argv):
     sources = compiled_sources()
     with open(SCPI_C, encoding="utf-8", newline="") as fh:
         scpi_text = fh.read()
+    with open(GATE_H, encoding="utf-8") as fh:
+        limit = maxp_limit(fh.read())
     if "--write" in argv:
-        new = write(sources, scpi_text, read_list(UNCHECKED), read_list(ADDR))
+        new = write(sources, scpi_text, read_list(UNCHECKED), read_list(ADDR),
+                    limit)
         if new == scpi_text:
             print("no change")
         else:
@@ -1342,8 +1424,6 @@ def main(argv):
                                          "  (%s)" % why if why else "",
                                          "  [raw]" if raw else ""))
         return 0
-    with open(GATE_H, encoding="utf-8") as fh:
-        limit = maxp_limit(fh.read())
     problems = check(sources, scpi_text, read_list(UNCHECKED), read_list(RAW),
                      limit, read_list(ADDR))
     for p in problems:

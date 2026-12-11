@@ -100,7 +100,10 @@ parameters are sent.
 - **The checker is fail-closed.** It models a small part of C exactly and
   refuses to guess at the rest. A *reader* is a function whose body, macros
   expanded, names `SCPI_Parameter`, raw program data or another reader; every
-  other function reads nothing. Readers are followed through direct calls,
+  other function reads nothing. A macro is expanded where it names a reader,
+  or holds a loop or `goto` that can repeat the code after it (a `for` left
+  open, as in `#define REPEAT(n) for (...)`), so a hidden loop is still a
+  loop. Readers are followed through direct calls,
   and through a runner (`SCPI_MemRunClaimed(context, Body, ...)`) once per
   time the runner calls its function pointer. A reader's `scpi_t*` parameter
   must be given a **bare** context name. What the context is stored in,
@@ -109,7 +112,8 @@ parameters are sent.
 - **Unanalysable callbacks** need a person, and must be listed with a reason in
   `tools/lint/scpi_param_bound-unchecked.txt`. The entry is either `PATTERN`
   (no `SCPI_MAXP`, so the row is unchecked as before #1401) or `PATTERN = n`
-  (a reviewed maximum the row must declare). A callback is unanalysable when
+  (a reviewed maximum the row must declare, at most `SCPI_MAXP_LIMIT`). A
+  callback is unanalysable when
   its call graph holds:
   - a read in a loop (braced or not, `do`, or a backward `goto`);
   - recursion through a reader;
@@ -124,7 +128,8 @@ parameters are sent.
   (SD:GET is).
 - **What the whole table must hold.** The model rests on facts the checker
   also enforces:
-  - `SCPI_Parameter` is only ever called with a context;
+  - `SCPI_Parameter` is only ever called with a context, and its address is
+    never taken;
   - a command's `callback` is only compared, except in libscpi's dispatcher;
   - no file the checker cannot read as C names a reader or `scpi_t`;
   - no reader's address is taken outside the command table and countable
