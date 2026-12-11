@@ -35,7 +35,14 @@ is committed, or that the getter reports the flag. So this checks:
   D8  each optional SCPI_ParamInt32 (overwrite, default) that returns false
       is followed by `if (SCPI_ParamErrorOccurred(context))` whose block ends
       in `goto __exit_point;`: a MALFORMED flag ("ON", a quoted "1") fails
-      the parse too, and must not be read as an omitted one and committed.
+      the parse too, and must not be read as an omitted one and committed;
+
+  in sd_card_manager.c, sd_ChooseSessionName --
+  D9  inside the critical section that commits the walked name (the memcpy
+      to gpSDCardSettings->file), and before that memcpy, a name change
+      clears gpSDCardSettings->overwriteExisting: an SD:FILE that committed
+      during the open staged a grant for the name being walked AWAY from
+      (r2 audit), and it must not ride onto the walked name.
 
 Comments are removed by a small C lexer before anything is matched: these
 functions' comments name every identifier above.
@@ -228,6 +235,29 @@ def check(scpi_text, mgr_text):
         findings.append('D7: the walk no longer bounds by '
                         'SD_CARD_MANAGER_DEFAULT_NAME_MAX')
 
+    # D9
+    choose = walk
+    if True:
+        cp = re.search(r'\bmemcpy\s*\(\s*gpSDCardSettings\s*->\s*file\s*,'
+                       r'\s*chosen\b', choose)
+        if cp is None:
+            findings.append('D9: the walk\'s commit memcpy was not found')
+        else:
+            sect = choose[:cp.start()]
+            cin = list(CRIT_IN.finditer(sect))
+            sect = sect[cin[-1].end():] if cin else ''
+            if not cin or CRIT_OUT.search(sect):
+                findings.append('D9: the commit memcpy is not inside a '
+                                'critical section')
+            elif not re.search(
+                    r'if\s*\(\s*strncmp\s*\(\s*gpSDCardSettings\s*->\s*file'
+                    r'\s*,\s*chosen\s*,[^;{}]*\)\s*!=\s*0\s*\)\s*\{\s*'
+                    r'gpSDCardSettings\s*->\s*overwriteExisting\s*=\s*false'
+                    r'\s*;\s*\}', sect):
+                findings.append('D9: the walk does not withdraw a staged '
+                                'grant when it commits a different name, '
+                                'before the memcpy, in its section')
+
     # D8
     for var in ('overwriteParam', 'defaultParam'):
         guard = re.search(
@@ -313,6 +343,26 @@ def self_test():
             print('SELF-TEST: mutant %r PASSED the pin' % name)
             ok = False
     m = {'count returns another bound': mgr.replace(cnt, 'return 999u;')}
+    clr = 'gpSDCardSettings->overwriteExisting = false;'
+    if mgr.count(clr) < 1 or 'chosen,\n' not in mgr.replace('\r\n', '\n'):
+        print('SELF-TEST: D9 anchors not in sd_card_manager.c')
+        return False
+    m['walk keeps the grant'] = mgr.replace(
+        clr, 'gpSDCardSettings->overwriteExisting = true;', 1) \
+        if mgr.find(clr) > mgr.find('sd_ChooseSessionName') else mgr
+    nl = '\r\n' if '\r\n' in mgr else '\n'
+    cmp_ = 'if (strncmp(gpSDCardSettings->file, chosen,'
+    i = mgr.find(cmp_)
+    j = mgr.find('}', i) + 1
+    k = mgr.find(nl, mgr.find('committed = true;', j))
+    m['grant cleared at the end of the commit'] = (
+        mgr[:i] + mgr[j:k] + nl + mgr[i:j] + mgr[k:]) if i > 0 else mgr
+    m['grant cleared after the memcpy'] = (
+        mgr[:i] + mgr[j:mgr.find(nl, mgr.find('memcpy(gpSDCardSettings->file, '
+                                              'chosen', j))]
+        + nl + mgr[i:j]
+        + mgr[mgr.find(nl, mgr.find('memcpy(gpSDCardSettings->file, chosen',
+                                    j)):]) if i > 0 else mgr
     m['walk bound changed'] = re.sub(
         r'(SdDefName_WalkSequence\(\s*base,\s*)SD_CARD_MANAGER_DEFAULT_NAME_MAX',
         r'\g<1>8u', mgr)
@@ -352,7 +402,7 @@ def main(argv):
     for x in findings:
         print('check_1426: ' + x)
     if not findings:
-        print('check_1426: wired (D1-D8)')
+        print('check_1426: wired (D1-D9)')
     return 1 if findings else 0
 
 

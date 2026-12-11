@@ -3289,6 +3289,17 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
                           : (!gpSDCardSettings->fileIsDefault
                              && strncmp(gpSDCardSettings->file, base,
                                         sizeof(base)) == 0)) {
+            /* #1426 r2: a grant is bound to the NAME it was staged with
+             * (#1124). This session opened ungranted, so a grant staged now
+             * came from an SD:FILE that committed after the session consumed
+             * the old one -- "",1, or a restore of "<name>",1,1 -- and it
+             * names the file being walked AWAY from. Carried onto the walked
+             * name, the next START would overwrite a file nobody authorised.
+             * Withdraw it with the rename, in the same section. */
+            if (strncmp(gpSDCardSettings->file, chosen,
+                        sizeof(gpSDCardSettings->file)) != 0) {
+                gpSDCardSettings->overwriteExisting = false;
+            }
             memcpy(gpSDCardSettings->file, chosen, sizeof(gpSDCardSettings->file));
             committed = true;
         }
