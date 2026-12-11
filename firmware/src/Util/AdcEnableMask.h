@@ -1,6 +1,7 @@
 /*
  * AdcEnableMask.h -- #1427: which values the one-argument mask form of
- * ENAble:VOLTage:DC / CONFigure:ADC:CHANnel accepts.
+ * ENAble:VOLTage:DC / CONFigure:ADC:CHANnel accepts; #1434: the same rule for
+ * CONFigure:ADC:SINGleend, whose query reports an explicit set of bits.
  *
  * THE RULE: a mask is accepted iff every set bit is one the enable QUERY can
  * report, which also refuses every negative value. The query
@@ -40,11 +41,19 @@ static inline uint32_t AdcEnableMask_ReportableBits(size_t width) {
     return (1u << width) - 1u;
 }
 
+/* #1434: THE RULE itself, for a query whose reportable bits are an explicit
+ * set rather than a width: true iff `mask` sets no bit outside `reportable`.
+ * A caller whose set never includes bit 31 refuses every negative mask here,
+ * for the reason given above. */
+static inline bool AdcEnableMask_WithinBits(int32_t mask, uint32_t reportable) {
+    return ((uint32_t) mask & ~reportable) == 0u;
+}
+
 /* True iff `mask` may be applied: no bit outside the `width` slots the enable
  * query reports. That refuses every negative mask too (bit 31; see above), so
  * -1 can no longer mean "every channel". */
 static inline bool AdcEnableMask_InRange(int32_t mask, size_t width) {
-    return ((uint32_t) mask & ~AdcEnableMask_ReportableBits(width)) == 0u;
+    return AdcEnableMask_WithinBits(mask, AdcEnableMask_ReportableBits(width));
 }
 
 #endif /* ADC_ENABLE_MASK_H */
