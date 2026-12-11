@@ -47,6 +47,7 @@ typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
 #define TRUE 1
 #define FALSE 0
 #include "../../firmware/src/services/sd_card_services/sd_get_frame.h"
+#include "../../firmware/src/Util/SdReplyFraming.h"   /* #1399: ListDir's timeout reconcile */
 typedef struct scpi_t scpi_t;
 struct scpi_interface_t {
     size_t (*write)(scpi_t *context, const char *data, size_t len);
@@ -59,11 +60,11 @@ struct scpi_t {
     /* fw#1115: SCPI_StorageSDListDir hand-reconciles libscpi types.h's
      * scpi_t.line_open after its bypass write (the SD task's listing goes
      * to the wire outside interface->write()). */
-    int line_open;
+    bool line_open;   /* bool, as libscpi's scpi_bool_t (types.h) */
     /* #1403: the same reconcile also records the listing as this unit's
      * payload (types.h unit_output, msg_payload). */
-    int unit_output;
-    int msg_payload;
+    bool unit_output;
+    bool msg_payload;
 };
 
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63
@@ -158,6 +159,9 @@ STUB bool sd_card_manager_UpdateSettingsForStreamingLog(sd_card_manager_settings
  * this honest if a later edit makes a fall-through end in an error anyway. */
 STUB bool sd_card_manager_WaitForCompletion(int ms) { (void)ms; gWaitCalls++; return true; }
 STUB bool sd_card_manager_WaitForCompletionPumped(int ms) { (void)ms; gWaitCalls++; return true; }
+/* #1399: ListDir clears and reads the listing's framing word (app_freertos.c). */
+STUB void sd_reply_FramingReset(void) { }
+STUB uint32_t sd_reply_Framing(void) { return 0u; }
 STUB bool sd_card_manager_GetLastOperationResult(void) { gResultCalls++; return true; }
 STUB bool sd_card_manager_GetSpaceInfo(uint64_t *f, uint64_t *t) { gResultCalls++; *f = 0; *t = 0; return true; }
 STUB void SCPI_ResultUInt64(scpi_t *c, uint64_t v) { (void)c; (void)v; gResultCalls++; }

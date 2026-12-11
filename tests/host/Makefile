@@ -5777,7 +5777,7 @@ SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
 # production no longer wires up.
 SCPI1003_BIN := run_1003_tests
 
-$(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
+$(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../firmware/src/Util/SdReplyFraming.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB)
 	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
@@ -8583,7 +8583,7 @@ ARMEXIT_BIN := run_1160_tests
 # README on why a later definition would silently drop the dependency). The
 # #1160 scaffold includes this header for the handler's tag parser.
 SDGETFRAME_HDR := ../../firmware/src/services/sd_card_services/sd_get_frame.h
-$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES) $(SDGETFRAME_HDR)
+$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c ../../firmware/src/Util/SdReplyFraming.h test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES) $(SDGETFRAME_HDR)
 	python3 check_1160_arm_exit.py --out $(ARMEXIT_BIN)
 
 # fw#1265: the TAGGED SD:GET. Two binaries, both published only after every one
@@ -8644,7 +8644,7 @@ TCPISSUER1073_BIN := run_1073_tcp_issuer_tests
 TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
                       ../../firmware/src/services/SCPI/SCPIInterface.c \
                       ../../firmware/src/app_freertos.c
-$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
+$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c ../../firmware/src/Util/SdReplyFraming.h test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
 
 # fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport
@@ -8908,7 +8908,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9692,6 +9692,21 @@ check-1368-inspector-visible: check_1368_inspector_visible.py $(SD_MANAGER_SRC) 
 	@python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC) >/dev/null \
 	  || { python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC); exit 1; }
 	@python3 check_1368_inspector_visible.py $(SD_MANAGER_SRC)
+
+# #1399: the SD:LISt? timeout reconciles the line state from the bytes the
+# transport accepted. test_1003_1010 proves the helper (Util/SdReplyFraming.h);
+# this pins that app_freertos.c records the word, SCPI_StorageSDListDir resets
+# it before arming, and the timeout branch reconciles before its error.
+.PHONY: check-1399-list-timeout-framing
+CHECK1399_SRCS = --app $(APP_FREERTOS_SRC) --sd $(SD_BENCH_SRC)
+check-1399-list-timeout-framing: check_1399_list_timeout_framing.py $(APP_FREERTOS_SRC) \
+                                 $(SD_BENCH_SRC) $(RECIPES)
+	@python3 check_1399_list_timeout_framing.py --self-test >/dev/null \
+	  || { python3 check_1399_list_timeout_framing.py --self-test; exit 1; }
+	@python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) >/dev/null \
+	  || { python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS); exit 1; }
+	@python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants >/dev/null \
+	  || { python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants; exit 1; }
 
 .PHONY: check-1266-suffix-flag
 CHECK1266_SRCS = --src $(WIFI_MGR_SRC) --scpilan $(SCPILAN1266_SRC) \

@@ -11,6 +11,7 @@
 #include "services/DaqifiPB/NanoPB_Encoder.h"
 #include "services/wifi_services/wifi_manager.h"
 #include "Util/SpiBusHealth.h"
+#include "Util/SdReplyFraming.h"   /* #1399 */
 #include "services/sd_card_services/sd_card_manager.h"
 #include "HAL/DIO.h"
 #include "HAL/UserIC/UserIC.h"
@@ -227,6 +228,18 @@ static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t l
     return wifi_tcp_server_WriteBufferFor(generation, data, len);
 }
 
+/* #1399: see app_freertos.h. One aligned word, written only by the SD task
+ * below and read whole by the SCPI task, so no critical section is needed. */
+static volatile uint32_t gSdReplyFraming = 0u;
+
+void sd_reply_FramingReset(void) {
+    gSdReplyFraming = 0u;
+}
+
+uint32_t sd_reply_Framing(void) {
+    return gSdReplyFraming;
+}
+
 /* fw#1265: returns the number of bytes the transport accepted (see the
  * declaration). Every `return` below only reports what already happened; no
  * write, retry or abort decision changed. */
@@ -287,6 +300,9 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
         }
 
         if (bytesWritten > 0) {
+            /* #1399: these bytes reached the transport, so they decide the
+             * line state a timeout must frame its error against. */
+            gSdReplyFraming = SdReplyFraming_AfterAccept(chunk, bytesWritten);
             transferredLength += bytesWritten;
             retryCount = 0;
             // If partial write, yield to let USB drain before retrying

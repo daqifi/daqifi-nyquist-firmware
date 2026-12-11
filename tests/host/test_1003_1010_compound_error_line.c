@@ -168,6 +168,8 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                            ScpiFramingGateFn mayFrame, const char * data, size_t len);
 size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 #include "gen_1003_track_line_open.h"
+/* #1399: the listing-timeout reconcile the device runs, compiled as is. */
+#include "../../firmware/src/Util/SdReplyFraming.h"
 
 /* ---- minimal scpi_interface_t: mirrors the #1003/#1010 fix's transport
  * side (SCPI_USB_Write/SCPI_TCP_Write + SCPI_FlushPendingDelimiter +
@@ -460,8 +462,48 @@ static scpi_result_t TestBypassTimeoutQuery(scpi_t * context) {
      * unconditionally, fabricating "the wire is open" and making the
      * SCPI_ErrorPush() below prepend a spurious blank CRLF. */
     context->interface->write(context, "", 0);
+    /* #1399: the real timeout branch now reconciles through the shared
+     * helper; with no byte accepted the word is 0 and it changes nothing. */
+    SdReplyFraming_ReconcileTimeout(0u, &context->line_open,
+                                    &context->unit_output,
+                                    &context->msg_payload);
     SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     return SCPI_RES_ERR;
+}
+
+/* #1399: a listing that delivered part of itself, then timed out. Mirrors
+ * SCPI_StorageSDListDir()'s timeout branch with bytes accepted: the entry
+ * flush, the bypass bytes straight into the capture (as DataReadyCB writes
+ * them into the ring), the word DataReadyCB records for them
+ * (SdReplyFraming_AfterAccept), then the shared reconcile and the error. */
+#define TEST_STALL_MIDENTRY "DAQiFi/a.csv\r\nDAQiFi/b.c"
+#define TEST_STALL_ATLINE   "DAQiFi/a.csv\r\n"
+
+static scpi_result_t TestBypassStall(scpi_t * context, const char * bytes) {
+    context->interface->write(context, "", 0);
+    WriteCapture * cap = (WriteCapture *) context->user_context;
+    size_t n = strlen(bytes);
+    if (cap != NULL) {
+        if (cap->len + n > CAPTURE_SIZE) {
+            n = CAPTURE_SIZE - cap->len;
+        }
+        memcpy(cap->data + cap->len, bytes, n);
+        cap->len += n;
+    }
+    SdReplyFraming_ReconcileTimeout(SdReplyFraming_AfterAccept(bytes, n),
+                                    &context->line_open,
+                                    &context->unit_output,
+                                    &context->msg_payload);
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+    return SCPI_RES_ERR;
+}
+
+static scpi_result_t TestBypassStallMidEntryQuery(scpi_t * context) {
+    return TestBypassStall(context, TEST_STALL_MIDENTRY);
+}
+
+static scpi_result_t TestBypassStallAtLineQuery(scpi_t * context) {
+    return TestBypassStall(context, TEST_STALL_ATLINE);
 }
 
 #define TEST_QUEUEONLY_REPLY "0,0,START_REFUSED,0,0\r\n"
@@ -503,6 +545,8 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:PARTIALERR?", .callback = TestPartialErrQuery},
     {.pattern = "TEST:BYPASS?", .callback = TestBypassQuery},
     {.pattern = "TEST:BYPASSTIMEOUT?", .callback = TestBypassTimeoutQuery},
+    {.pattern = "TEST:STALLMID?", .callback = TestBypassStallMidEntryQuery},
+    {.pattern = "TEST:STALLLINE?", .callback = TestBypassStallAtLineQuery},
     {.pattern = "TEST:TERMFAIL?", .callback = TestTerminatedFailQuery},
     {.pattern = "TEST:NOWRITE?", .callback = TestNoWriteQuery},
     {.pattern = "TEST:LOGCLEAR", .callback = TestLogClearSet},
@@ -791,6 +835,37 @@ TEST(bypass_timeout_after_a_success_carries_the_disclosed_stray_separator) {
      * Pinned here so it is a known, asserted state rather than an
      * unexamined one. */
     ASSERT_CAPTURE_EQ("OK;\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+/* ---- #1399: a timeout AFTER part of the listing reached the wire ------- */
+
+TEST(bypass_timeout_mid_entry_starts_the_error_on_its_own_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:STALLMID?");
+
+    /* The listing stalled inside an entry. Before #1399 line_open was left
+     * FALSE here and the error was glued on: "...DAQiFi/b.c**ERROR: ...". */
+    ASSERT_CAPTURE_EQ(TEST_STALL_MIDENTRY "\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(bypass_timeout_at_a_line_end_adds_no_blank_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:STALLLINE?");
+
+    /* The last accepted byte was LF: the line is closed, so no lead. */
+    ASSERT_CAPTURE_EQ(TEST_STALL_ATLINE "**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(bypass_timeout_mid_entry_after_a_predecessor) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "*OK?;TEST:STALLMID?");
+
+    /* The ';' the predecessor armed goes out at the entry flush, ahead of the
+     * listing; the error then starts its own line after the partial entry. */
+    ASSERT_CAPTURE_EQ("OK;" TEST_STALL_MIDENTRY "\r\n**ERROR: -200, \"Execution error\"\r\n");
 }
 
 /* ---- findings 1 and 2: an empty successful query loses its own
@@ -1370,6 +1445,9 @@ int main(void) {
     RUN(bypass_writer_as_only_unit_is_unaffected);
     RUN(bypass_timeout_with_no_bytes_delivered_has_no_blank_line);
     RUN(bypass_timeout_after_a_success_carries_the_disclosed_stray_separator);
+    RUN(bypass_timeout_mid_entry_starts_the_error_on_its_own_line);
+    RUN(bypass_timeout_at_a_line_end_adds_no_blank_line);
+    RUN(bypass_timeout_mid_entry_after_a_predecessor);
     RUN(empty_successful_query_keeps_its_own_separator_slot);
     RUN(empty_successful_query_as_last_unit_still_gets_leading_separator);
     RUN(payload_after_partial_error_keeps_next_units_separator);

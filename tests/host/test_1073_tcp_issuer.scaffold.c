@@ -353,6 +353,10 @@ STUB uint32_t xTaskGetTickCount(void) { return 1234u; }
 static uint32_t gExecGeneration = 0;
 static uint8_t gRxProcessBuffer[WIFI_RBUFFER_SIZE];
 static uint32_t gConsoleGeneration = 0;
+/* #1399: the listing framing word the extracted DataReadyCB records
+ * (app_freertos.c), and the helper it records it with. */
+#include "../../firmware/src/Util/SdReplyFraming.h"
+static volatile uint32_t gSdReplyFraming = 0u;
 
 /* ======================= REAL TEXT, extracted verbatim ===================== */
 /*@@FUNCS@@*/
