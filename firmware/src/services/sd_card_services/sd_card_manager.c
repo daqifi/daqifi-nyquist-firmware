@@ -8572,6 +8572,18 @@ bool sd_card_manager_FailNextSessionWriteArmed(void) {
     return gFailNextSessionWrite;
 }
 
+bool sd_card_manager_FailNextWriteArmed(void) {
+    /* #981: true only while an arm is outstanding. It self-clears the moment a
+     * teardown-drain write consumes it (the only writes that may -- see the
+     * gate in SDCardWrite), so a test can read this back to confirm the
+     * injection actually fired rather than inferring it. A 1 after a stop means
+     * no such write had data to issue, not that it fired silently. */
+    return gFailNextWrite;
+}
+
+/* #1422: FAILNext 3. Placed after FailNextWriteArmed on purpose: the #981
+ * host check reads SetFailNextWrite..FailNextWriteArmed as one range and
+ * requires it to hold no critical section. */
 void sd_card_manager_SetFailNextCardDrop(bool arm) {
     taskENTER_CRITICAL();
     gCardDropBytesSeen = 0U;
@@ -8581,15 +8593,6 @@ void sd_card_manager_SetFailNextCardDrop(bool arm) {
 
 bool sd_card_manager_FailNextCardDropArmed(void) {
     return gFailNextCardDrop;
-}
-
-bool sd_card_manager_FailNextWriteArmed(void) {
-    /* #981: true only while an arm is outstanding. It self-clears the moment a
-     * teardown-drain write consumes it (the only writes that may -- see the
-     * gate in SDCardWrite), so a test can read this back to confirm the
-     * injection actually fired rather than inferring it. A 1 after a stop means
-     * no such write had data to issue, not that it fired silently. */
-    return gFailNextWrite;
 }
 
 void sd_card_manager_InvalidateCrcResult(void) {
