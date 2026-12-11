@@ -8654,8 +8654,23 @@ TCPISSUER1073_BIN := run_1073_tcp_issuer_tests
 TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
                       ../../firmware/src/services/SCPI/SCPIInterface.c \
                       ../../firmware/src/app_freertos.c
-$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
+# #1401: the scaffold includes the real SCPIGateValue.h for the
+# parameter-count predicate SCPI_DispatchEnter now calls.
+$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(GATEVALUE1401_HDR) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
+
+# #1401: a program unit with more parameters than its row's SCPI_MAXP(n) is
+# refused BEFORE its callback runs. The REAL SCPI_DispatchUncounted / Enter /
+# Exit (extracted verbatim from SCPIInterface.c) and the whole of
+# SCPIGateValue.h behind the REAL libscpi -- no dispatch pass-through, the
+# hooks are the subject -- fed LITERAL lines, the fw#1265 parse-test pattern.
+# Covers the refusal's order against the mid-stream gate and that a maximum in
+# .tag changes no gate decision. check_1401_param_bound.py publishes the binary
+# only after every mutant (12) is killed.
+PARAMBOUND1401_BIN := run_1401_param_bound_tests
+GATEVALUE1401_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
+$(PARAMBOUND1401_BIN): check_1401_param_bound.py test_1401_param_bound.scaffold.c test_framework.h hash_function.py $(CDEF) $(SCPI_IFACE_SRC) $(GATEVALUE1401_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
+	python3 check_1401_param_bound.py --out $(PARAMBOUND1401_BIN)
 
 # fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport
 # starts it when its command LINE has ended, so the header cannot land inside
@@ -8920,7 +8935,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring
@@ -8942,6 +8957,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(MICRORL1265_BIN)
 	./$(LANCRED1395_BIN)
 	./$(TCPISSUER1073_BIN)
+	./$(PARAMBOUND1401_BIN)
 	./$(NVM1153_BIN)
 	./$(NVM1206_BIN)
 	./$(SEQ908_BIN)
@@ -9629,7 +9645,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
