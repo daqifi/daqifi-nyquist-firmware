@@ -46,7 +46,18 @@
  * can finish this listing and a second listing (from the other transport) can
  * arm and reset the word before the reader wakes. So the upper bits carry the
  * listing's generation, the reset keeps the word it replaces, and the reader
- * picks whichever of the two carries its own generation. */
+ * picks whichever of the two carries its own generation.
+ *
+ * CLOSED (#1399 audit r3): a timeout does not cancel the listing, and a
+ * snapshot is only final if nothing of the listing follows it -- a byte queued
+ * between the snapshot and the error would be framed against a stale state.
+ * So the timeout first CLOSES its generation (a separate word, written only by
+ * the reader), and the writer checks it after setting BUSY, before each write:
+ *   writer: BUSY on -> closed? (stop) : write -> publish, BUSY off
+ *   reader: close -> wait while BUSY -> snapshot
+ * Single core: if the writer's check ran before the close, its BUSY was
+ * already on and the reader waits for that attempt's publish; if after, the
+ * writer stops. Either way no byte of the listing follows the snapshot. */
 #define SD_REPLY_FRAMING_DELIVERED  0x1u
 #define SD_REPLY_FRAMING_LINE_OPEN  0x2u
 #define SD_REPLY_FRAMING_BUSY       0x4u
@@ -55,6 +66,17 @@
 
 static inline uint32_t SdReplyFraming_Gen(uint32_t word) {
     return word >> SD_REPLY_FRAMING_GEN_SHIFT;
+}
+
+/* The closed-word value for generation `gen`. Bit 0 marks it valid, so the
+ * zero-initialised word closes nothing. */
+static inline uint32_t SdReplyFraming_ClosedWord(uint32_t gen) {
+    return (gen << SD_REPLY_FRAMING_GEN_SHIFT) | 1u;
+}
+
+/* True if the listing the current word belongs to has been closed. */
+static inline bool SdReplyFraming_IsClosed(uint32_t closed, uint32_t cur) {
+    return closed == SdReplyFraming_ClosedWord(SdReplyFraming_Gen(cur));
 }
 
 /* The generation the next listing gets, given the current word. It wraps; a

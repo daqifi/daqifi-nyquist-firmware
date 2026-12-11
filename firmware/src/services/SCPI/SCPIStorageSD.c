@@ -2294,9 +2294,11 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
          *  - Accepted, stalled mid-entry: the line is open, so the error
          *    starts on a line of its own instead of being glued onto the
          *    half-written entry (the residual #1115 had to accept).
-         * Bytes the SD task still writes after this point are not covered:
-         * a listing is not cancelled here, only its mode cleared. */
-        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),
+         * Clearing the mode does not stop a listing in progress, so the
+         * record is read by closing it: the SD task writes nothing more of
+         * this listing (its next attempt aborts it), and the record is final
+         * when read -- no listing byte can land between it and the error. */
+        SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen),
                                         &context->line_open,
                                         &context->unit_output,
                                         &context->msg_payload);

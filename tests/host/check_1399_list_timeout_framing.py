@@ -6,17 +6,24 @@ test_1003_1010_compound_error_line.c compiles the helper itself and proves
 what it does with a stalled listing. It cannot prove the device CALLS it.
 This checker pins the three places that make the helper load-bearing:
 
-  RECORD   sd_card_manager_DataReadyCB() (app_freertos.c) sets BUSY in the
-           word before its transport write and, after the write and before it
-           acts on the result, publishes SdReplyFraming_AfterAttempt(
-           gSdReplyFraming, chunk, bytesWritten) -- the accepted prefix, BUSY
-           cleared in the same store (audit r1: a word published later than
-           the ring write can be read stale by the higher-priority USB task).
-           Those two, the declaration and sd_reply_FramingReset() are the only
-           writes of gSdReplyFraming.
-  SETTLE   sd_reply_Framing(gen) waits (bounded loop, vTaskDelay) until
-           SdReplyFraming_Settled() says so, reading the current word before
-           the replaced one in each pass.
+  RECORD   sd_card_manager_DataReadyCB() (app_freertos.c), for a listing
+           only (`isList`, from `mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY`),
+           sets BUSY in the word before its transport write; then, still
+           before the write, stops (clears BUSY, sd_card_manager_AbortTransfer,
+           returns) if SdReplyFraming_IsClosed(gSdReplyFramingClosed,
+           gSdReplyFraming) (audit r3: nothing of a closed listing may follow
+           the timeout's snapshot); after the write and before it acts on the
+           result, publishes SdReplyFraming_AfterAttempt(gSdReplyFraming,
+           chunk, bytesWritten) -- the accepted prefix, BUSY cleared in the
+           same store (audit r1: a word published later than the ring write
+           can be read stale by the higher-priority USB task). Those three,
+           the declaration and sd_reply_FramingReset() are the only writes of
+           gSdReplyFraming.
+  SETTLE   sd_reply_FramingClose(gen) first stores
+           gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen) (its only
+           writer besides the declaration), then waits (bounded loop,
+           vTaskDelay) until SdReplyFraming_Settled() says so, reading the
+           current word before the replaced one in each pass.
   RESET    sd_reply_FramingReset() stores the word it replaces in
            gSdReplyFramingPrev BEFORE it writes the new generation (audit r2:
            a reader asleep across a second listing's reset must still find
@@ -24,7 +31,7 @@ This checker pins the three places that make the helper load-bearing:
            once, keeping the generation it returns, before it arms the listing
            (the `mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY` write).
   TIMEOUT  the `!sd_card_manager_WaitForCompletionPumped(...)` branch calls
-           SdReplyFraming_ReconcileTimeout(sd_reply_Framing(<that gen>),
+           SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(<that gen>),
            &context->line_open, &context->unit_output, &context->msg_payload)
            before its SCPI_ErrorPush(), and does not assign line_open itself.
 
@@ -103,9 +110,12 @@ RECORD_RE = re.compile(r"gSdReplyFraming" + WS + r"=" + WS
                        + r"chunk" + WS + r"," + WS + r"bytesWritten" + WS + r"\)")
 BUSY_RE = re.compile(r"gSdReplyFraming" + WS + r"=" + WS + r"gSdReplyFraming" + WS
                      + r"\|" + WS + r"SD_REPLY_FRAMING_BUSY")
+CLOSED_RE = re.compile(r"if" + WS + r"\(" + WS + r"SdReplyFraming_IsClosed" + WS + r"\("
+                       + WS + r"gSdReplyFramingClosed" + WS + r"," + WS
+                       + r"gSdReplyFraming" + WS + r"\)" + WS + r"\)")
 RECONCILE_RE = re.compile(
     r"SdReplyFraming_ReconcileTimeout" + WS + r"\(" + WS
-    + r"sd_reply_Framing" + WS + r"\(" + WS + r"(?P<gen>[A-Za-z_]\w*)" + WS + r"\)"
+    + r"sd_reply_FramingClose" + WS + r"\(" + WS + r"(?P<gen>[A-Za-z_]\w*)" + WS + r"\)"
     + WS + r"," + WS
     + r"&" + WS + r"context" + WS + r"->" + WS + r"line_open" + WS + r"," + WS
     + r"&" + WS + r"context" + WS + r"->" + WS + r"unit_output" + WS + r"," + WS
@@ -119,19 +129,39 @@ def check_app(src):
     try:
         cb = function_body(code, r"^size_t\s+sd_card_manager_DataReadyCB\s*\(")
         reset = function_body(code, r"^uint32_t\s+sd_reply_FramingReset\s*\(")
-        getter = function_body(code, r"^uint32_t\s+sd_reply_Framing\s*\(")
+        getter = function_body(code, r"^uint32_t\s+sd_reply_FramingClose\s*\(")
     except ValueError as e:
         return ["RECORD: %s" % e]
     calls = [m.start() for m in re.finditer(r"\bsd_reply_write_(?:usb|tcp)\s*\(", cb)]
     busy = BUSY_RE.search(cb)
     rec = RECORD_RE.search(cb)
     acted = re.search(r"if\s*\(\s*bytesWritten\s*>\s*0u?\s*\)", cb)
+    closed = CLOSED_RE.search(cb)
+    closed_body = brace_body(cb, closed.end()) if closed else ""
+    gated = [m for m in re.finditer(r"if\s*\(\s*isList\s*\)\s*\{\s*", cb)]
+    if re.search(r"\bisList\s*=\s*\(?\s*mode\s*==\s*SD_CARD_MANAGER_MODE_LIST_DIRECTORY", cb) is None:
+        problems.append("RECORD: DataReadyCB has no `isList = (mode == "
+                        "SD_CARD_MANAGER_MODE_LIST_DIRECTORY)`")
     if len(calls) != 2:
         problems.append("RECORD: DataReadyCB should make 2 transport write calls, "
                         "found %d" % len(calls))
     elif busy is None or busy.start() > min(calls):
         problems.append("RECORD: DataReadyCB does not set SD_REPLY_FRAMING_BUSY in "
                         "gSdReplyFraming before its transport write")
+    elif (closed is None or closed.start() < busy.start() or closed.start() > min(calls)
+            or re.search(r"\bsd_card_manager_AbortTransfer\s*\(", closed_body) is None
+            or re.search(r"\breturn\b", closed_body) is None
+            or re.search(r"gSdReplyFraming\s*=\s*gSdReplyFraming\s*&\s*~\s*"
+                         r"SD_REPLY_FRAMING_BUSY", closed_body) is None):
+        problems.append("RECORD: between setting BUSY and the transport write, "
+                        "DataReadyCB must stop a closed listing: `if (SdReplyFraming_"
+                        "IsClosed(gSdReplyFramingClosed, gSdReplyFraming))` clearing "
+                        "BUSY, calling sd_card_manager_AbortTransfer() and returning")
+    elif (len(gated) != 2 or rec is None
+            or busy.start() != gated[0].end() or rec.start() != gated[1].end()):
+        problems.append("RECORD: BUSY and the publish must each be the first "
+                        "statement under `if (isList) {` (a GET must not touch a "
+                        "listing's record)")
     elif rec is None:
         problems.append("RECORD: DataReadyCB does not publish gSdReplyFraming = "
                         "SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, "
@@ -162,18 +192,31 @@ def check_app(src):
     if (loop is None
             or re.search(r"\bSdReplyFraming_Settled\s*\(", body) is None
             or re.search(r"\bvTaskDelay\s*\(", body) is None):
-        problems.append("SETTLE: sd_reply_Framing() does not wait (a bounded loop "
+        problems.append("SETTLE: sd_reply_FramingClose() does not wait (a bounded loop "
                         "with vTaskDelay) until SdReplyFraming_Settled()")
     elif rc is None or rp is None or rc.start() > rp.start():
         problems.append("SETTLE: each pass must read gSdReplyFraming before "
                         "gSdReplyFramingPrev")
-    # Writers: the declaration's initialiser, the reset, BUSY, the publish.
+    close = re.search(r"\bgSdReplyFramingClosed\s*=\s*SdReplyFraming_ClosedWord\s*"
+                      r"\(\s*gen\s*\)\s*;", getter)
+    if close is None or (loop is not None and close.start() > loop.start()):
+        problems.append("SETTLE: sd_reply_FramingClose() must store "
+                        "gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen) "
+                        "before it waits")
+    # Writers: the declaration's initialiser, the reset, BUSY on, BUSY off on a
+    # closed listing, the publish.
     decl = re.search(r"static\s+volatile\s+uint32_t\s+gSdReplyFraming\s*=", code)
-    allowed = 1 + 2 + (1 if decl else 0)
+    allowed = 1 + 3 + (1 if decl else 0)
     if len(writes) != allowed:
         problems.append("RECORD: gSdReplyFraming has %d writes, want %d (the "
-                        "declaration, the reset, BUSY, the publish)"
-                        % (len(writes), allowed))
+                        "declaration, the reset, BUSY on, BUSY off when closed, "
+                        "the publish)" % (len(writes), allowed))
+    cwrites = re.findall(r"\bgSdReplyFramingClosed\s*=(?!=)", code)
+    cdecl = re.search(r"static\s+volatile\s+uint32_t\s+gSdReplyFramingClosed\s*=", code)
+    if len(cwrites) != 1 + (1 if cdecl else 0):
+        problems.append("SETTLE: gSdReplyFramingClosed has %d writes; only the "
+                        "declaration and sd_reply_FramingClose() may write it"
+                        % len(cwrites))
     return problems
 
 
@@ -206,14 +249,14 @@ def check_sd(src):
     push = re.search(r"\bSCPI_ErrorPush\s*\(", branch)
     if rec is None:
         problems.append("TIMEOUT: the timeout branch does not call "
-                        "SdReplyFraming_ReconcileTimeout(sd_reply_Framing(gen), "
+                        "SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(gen), "
                         "&context->line_open, &context->unit_output, "
                         "&context->msg_payload)")
     elif push is None or rec.start() > push.start():
         problems.append("TIMEOUT: the reconcile must run before the branch's "
                         "SCPI_ErrorPush()")
     elif len(resets) == 1 and rec.group("gen") != resets[0].group("gen"):
-        problems.append("TIMEOUT: sd_reply_Framing() must be passed the "
+        problems.append("TIMEOUT: sd_reply_FramingClose() must be passed the "
                         "generation the reset returned (%s), not %s"
                         % (resets[0].group("gen"), rec.group("gen")))
     if re.search(r"context\s*->\s*line_open\s*=(?!=)", branch):
@@ -237,15 +280,26 @@ def mutate(src, old, new):
 
 MUTANTS = [
     ("app", "publish dropped",
-     "        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,\n"
-     "                                                      bytesWritten);\n", "\n"),
+     "            gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,\n"
+     "                                                          bytesWritten);\n", "\n"),
     ("app", "publish from the offered length, not the accepted one",
      "SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,\n"
-     "                                                      bytesWritten)",
+     "                                                          bytesWritten)",
      "SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,\n"
-     "                                                      toSend)"),
+     "                                                          toSend)"),
     ("app", "BUSY never set (audit r1's race)",
-     "        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;\n", "\n"),
+     "            gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;\n", "\n"),
+    ("app", "a closed listing keeps writing (audit r3)",
+     "            if (SdReplyFraming_IsClosed(gSdReplyFramingClosed, gSdReplyFraming)) {",
+     "            if (false) {"),
+    ("app", "a closed listing stops without aborting the transfer",
+     "                sd_card_manager_AbortTransfer();\n                return transferredLength;",
+     "                return transferredLength;"),
+    ("app", "the reader never closes",
+     "    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n", "\n"),
+    ("app", "GETs touch the listing record",
+     "    const bool isList = (mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY);",
+     "    const bool isList = true;"),
     ("app", "reader does not wait",
      "        if (SdReplyFraming_Settled(cur, prev, gen, &flags)) {\n            return flags;\n        }\n        vTaskDelay(1);",
      "        (void)SdReplyFraming_Settled(cur, prev, gen, &flags);\n        return flags;"),
@@ -261,13 +315,13 @@ MUTANTS = [
      "    const uint32_t framingGen = sd_reply_FramingReset();\n",
      "    const uint32_t framingGen = 0u;\n"),
     ("sd", "timeout reads with the wrong generation",
-     "sd_reply_Framing(framingGen),", "sd_reply_Framing(otherGen),"),
+     "sd_reply_FramingClose(framingGen),", "sd_reply_FramingClose(otherGen),"),
     ("sd", "reconcile dropped",
-     "SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),",
-     "(void)(sd_reply_Framing(framingGen),"),
+     "SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen),",
+     "(void)(sd_reply_FramingClose(framingGen),"),
     ("sd", "line_open forced on timeout (#1115 r1)",
-     "        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),",
-     "        context->line_open = TRUE;\n        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),"),
+     "        SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen),",
+     "        context->line_open = TRUE;\n        SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen),"),
 ]
 
 
@@ -289,6 +343,7 @@ def run_mutants(srcs):
 APP_OK = """
 static volatile uint32_t gSdReplyFraming = 0u;
 static volatile uint32_t gSdReplyFramingPrev = 0u;
+static volatile uint32_t gSdReplyFramingClosed = 0u;
 uint32_t sd_reply_FramingReset(void) {
     const uint32_t cur = gSdReplyFraming;
     const uint32_t gen = SdReplyFraming_NextGen(cur);
@@ -296,7 +351,8 @@ uint32_t sd_reply_FramingReset(void) {
     gSdReplyFraming = gen << SD_REPLY_FRAMING_GEN_SHIFT;
     return gen;
 }
-uint32_t sd_reply_Framing(uint32_t gen) {
+uint32_t sd_reply_FramingClose(uint32_t gen) {
+    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);
     uint32_t flags = 0u;
     for (uint32_t i = 0u; i < N; i++) {
         const uint32_t cur = gSdReplyFraming;
@@ -309,14 +365,24 @@ uint32_t sd_reply_Framing(uint32_t gen) {
     return flags;
 }
 size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *p, size_t n) {
+    const bool isList = (mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY);
     while (x) {
-        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;
+        if (isList) {
+            gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;
+            if (SdReplyFraming_IsClosed(gSdReplyFramingClosed, gSdReplyFraming)) {
+                gSdReplyFraming = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+                sd_card_manager_AbortTransfer();
+                return transferredLength;
+            }
+        }
         if (toTcp) {
             bytesWritten = sd_reply_write_tcp(g, chunk, toSend);
         } else {
             bytesWritten = sd_reply_write_usb(chunk, toSend);
         }
-        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, bytesWritten);
+        if (isList) {
+            gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk, bytesWritten);
+        }
         if (bytesWritten > 0) {
             transferredLength += bytesWritten;
         }
@@ -329,7 +395,7 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     const uint32_t framingGen = sd_reply_FramingReset();
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY;
     if (!sd_card_manager_WaitForCompletionPumped(SCPI_SD_LIST_TIMEOUT_MS)) {
-        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen), &context->line_open,
+        SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen), &context->line_open,
                                         &context->unit_output, &context->msg_payload);
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     }
@@ -359,6 +425,35 @@ def self_test():
          SD_OK, True),
         ("reader returns without waiting",
          APP_OK.replace("        vTaskDelay(1);\n", ""), SD_OK, True),
+        ("closed check after the write",
+         APP_OK.replace("            if (SdReplyFraming_IsClosed(gSdReplyFramingClosed, gSdReplyFraming)) {\n"
+                        "                gSdReplyFraming = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;\n"
+                        "                sd_card_manager_AbortTransfer();\n"
+                        "                return transferredLength;\n"
+                        "            }\n", "")
+               .replace("        if (isList) {\n            gSdReplyFraming = SdReplyFraming_AfterAttempt(",
+                        "        if (SdReplyFraming_IsClosed(gSdReplyFramingClosed, gSdReplyFraming)) {\n"
+                        "            gSdReplyFraming = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;\n"
+                        "            sd_card_manager_AbortTransfer();\n"
+                        "            return transferredLength;\n"
+                        "        }\n"
+                        "        if (isList) {\n            gSdReplyFraming = SdReplyFraming_AfterAttempt("),
+         SD_OK, True),
+        ("closed listing leaves BUSY set",
+         APP_OK.replace("                gSdReplyFraming = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;\n", ""),
+         SD_OK, True),
+        ("listing record kept for every mode",
+         APP_OK.replace("        if (isList) {\n            gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;",
+                        "        {\n            gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;"),
+         SD_OK, True),
+        ("reader closes after waiting",
+         APP_OK.replace("    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n", "")
+               .replace("    return flags;\n}", "    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);\n    return flags;\n}"),
+         SD_OK, True),
+        ("a second closed-word writer",
+         APP_OK.replace("    gSdReplyFramingPrev = cur;\n",
+                        "    gSdReplyFramingPrev = cur;\n    gSdReplyFramingClosed = 0u;\n"),
+         SD_OK, True),
         ("a second writer", APP_OK.replace("transferredLength += bytesWritten;",
                                            "transferredLength += bytesWritten; gSdReplyFraming = 3u;"),
          SD_OK, True),
@@ -372,7 +467,7 @@ def self_test():
                        "    sd_reply_FramingReset();\n"),
          True),
         ("timeout passes a literal generation", APP_OK,
-         SD_OK.replace("sd_reply_Framing(framingGen)", "sd_reply_Framing(0u)"), True),
+         SD_OK.replace("sd_reply_FramingClose(framingGen)", "sd_reply_FramingClose(0u)"), True),
         ("reset keeps no replaced word",
          APP_OK.replace("    gSdReplyFramingPrev = cur;\n", ""), SD_OK, True),
         ("reset keeps the word after the new generation",
@@ -390,9 +485,9 @@ def self_test():
                        "        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n"),
          True),
         ("reconcile in a string only", APP_OK,
-         SD_OK.replace("        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen), &context->line_open,\n"
+         SD_OK.replace("        SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen), &context->line_open,\n"
                        "                                        &context->unit_output, &context->msg_payload);\n",
-                       '        LOG_E("SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen), &context->line_open, '
+                       '        LOG_E("SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen), &context->line_open, '
                        '&context->unit_output, &context->msg_payload)");\n'),
          True),
         ("timeout forces line_open", APP_OK,

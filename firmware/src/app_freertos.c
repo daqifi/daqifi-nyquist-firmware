@@ -231,9 +231,11 @@ static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t l
 /* #1399: see app_freertos.h. Aligned words, each stored whole (atomic on the
  * PIC32MZ), so no critical section is needed. The SD task writes the flags of
  * gSdReplyFraming while a listing runs; the reset, from the SCPI task that
- * armed the listing, writes both words while no listing runs (the claim). */
+ * armed the listing, writes it and gSdReplyFramingPrev while no listing runs
+ * (the claim); only sd_reply_FramingClose() writes gSdReplyFramingClosed. */
 static volatile uint32_t gSdReplyFraming = 0u;
 static volatile uint32_t gSdReplyFramingPrev = 0u;
+static volatile uint32_t gSdReplyFramingClosed = 0u;
 
 /* How long the reader waits out a write attempt in flight. An attempt is one
  * non-blocking ring write (the USB writer takes its mutex with no wait; the
@@ -251,7 +253,10 @@ uint32_t sd_reply_FramingReset(void) {
     return gen;
 }
 
-uint32_t sd_reply_Framing(uint32_t gen) {
+uint32_t sd_reply_FramingClose(uint32_t gen) {
+    /* #1399 audit r3: close first, so no attempt that starts from here on
+     * writes a byte of this listing (Util/SdReplyFraming.h, CLOSED). */
+    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(gen);
     /* #1399 audit r1: wait until no write attempt is in flight, so the word
      * covers every byte the transport has accepted. The SD task runs while we
      * sleep: from the USB task (priority 7) a clear BUSY means the SD task is
@@ -305,6 +310,7 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
      * measured) into the successor's fresh ring. The write itself re-checks
      * under the ring's mutex (wifi_tcp_server_WriteBufferFor). */
     const uint32_t replyGeneration = toTcp ? pSet->replyGeneration : 0u;
+    const bool isList = (mode == SD_CARD_MANAGER_MODE_LIST_DIRECTORY);   /* #1399 */
     size_t transferredLength = 0;
     uint32_t retryCount = 0;
 
@@ -329,17 +335,29 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *pDataBu
 
         const char *chunk = (const char *) pDataBuff + transferredLength;
         size_t bytesWritten;
-        /* #1399: BUSY from before the write until the store that publishes
-         * what it accepted, so a timeout cannot read a word that lags the ring
-         * (see Util/SdReplyFraming.h). */
-        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;
+        /* #1399: a listing's framing record (Util/SdReplyFraming.h). BUSY from
+         * before the write until the store that publishes what it accepted,
+         * so a timeout cannot read a word that lags the ring; and a listing
+         * whose timeout has closed it writes nothing more, so nothing follows
+         * the timeout's snapshot. Listings only: a GET is not framed this way
+         * and must not touch a timed-out listing's record. */
+        if (isList) {
+            gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;
+            if (SdReplyFraming_IsClosed(gSdReplyFramingClosed, gSdReplyFraming)) {
+                gSdReplyFraming = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+                sd_card_manager_AbortTransfer();
+                return transferredLength;
+            }
+        }
         if (toTcp) {
             bytesWritten = sd_reply_write_tcp(replyGeneration, chunk, toSend);
         } else {
             bytesWritten = sd_reply_write_usb(chunk, toSend);
         }
-        gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,
-                                                      bytesWritten);
+        if (isList) {
+            gSdReplyFraming = SdReplyFraming_AfterAttempt(gSdReplyFraming, chunk,
+                                                          bytesWritten);
+        }
 
         if (bytesWritten > 0) {
             transferredLength += bytesWritten;
