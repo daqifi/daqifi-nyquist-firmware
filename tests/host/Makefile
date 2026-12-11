@@ -804,11 +804,45 @@ SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 # lesson, which cost two review rounds there).
 # #1366: the default-name walk. Compiles the REAL Util/SdDefaultName.h, the
 # header sd_card_manager.c's open path calls; only the four filesystem
-# questions are faked. Header-only, so no generated extract and no pin.
+# questions are faked. Header-only, so no generated extract.
+# #1426: the same binary tests SdFile_DefaultRestorable, which SD:FILE asks
+# before restoring the default-name mode. check_1426_sdfile_default_wiring.py
+# runs in this recipe and pins that the setter asks it (post-strip name, the
+# walk's own base and bound) before committing anything, refuses a malformed
+# flag instead of reading it as omitted,
+# commits the flag with the name, and that SD:FILE? reports it.
 DEFNAME1366_BIN := run_1366_tests
 
-$(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefaultName.h $(FW_UTIL)/SdPartScan.h $(FW_UTIL)/SdManifest.h $(RECIPES)
+$(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefaultName.h $(FW_UTIL)/SdPartScan.h $(FW_UTIL)/SdManifest.h check_1426_sdfile_default_wiring.py $(SD_BENCH_SRC) $(SD_MANAGER_SRC) $(RECIPES)
+	@python3 check_1426_sdfile_default_wiring.py --self-test >/dev/null \
+	  || { python3 check_1426_sdfile_default_wiring.py --self-test; exit 1; }
+	@python3 check_1426_sdfile_default_wiring.py >/dev/null \
+	  || { python3 check_1426_sdfile_default_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DEFNAME1366_BIN) test_1366_default_name.c
+
+# #1427: the ENAble:VOLTage:DC <mask> range. Compiles the REAL
+# Util/AdcEnableMask.h. check_1427_mask_width_wiring.py runs in the recipe and
+# pins that SCPIADC.c's query and setter take their width from the one helper
+# and that the setter checks before it stages anything; its --self-test proves
+# the pin fires on seven mutants.
+MASK1427_BIN := run_1427_tests
+
+$(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnableMask.h check_1427_mask_width_wiring.py $(FW_ADC_SCPI) $(RECIPES)
+	@python3 check_1427_mask_width_wiring.py --self-test >/dev/null \
+	  || { python3 check_1427_mask_width_wiring.py --self-test; exit 1; }
+	@python3 check_1427_mask_width_wiring.py >/dev/null \
+	  || { python3 check_1427_mask_width_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(MASK1427_BIN) test_1427_adc_mask_range.c
+
+# #1434: CONFigure:ADC:SINGleend <mask> refuses a bit its query cannot report.
+# check_1434_singleend_mask.py extracts the REAL AdcSingleEndReportableMask from
+# SCPIADC.c, compiles it against the REAL Util/AdcEnableMask.h, runs the cases
+# and kills its mutants, and pins (W1-W5) that the getter and setter share that
+# one set and that the setter refuses before any write.
+SINGLE1434_BIN := run_1434_tests
+
+$(SINGLE1434_BIN): check_1434_singleend_mask.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(FW_UTIL)/AdcEnableMask.h $(FW_ADC_SCPI) $(RECIPES)
+	python3 check_1434_singleend_mask.py --out $(SINGLE1434_BIN)
 
 # #1167: SYST:STR:STATS?'s SdFreeBytes/SdFreeAgeMs. Two REAL extracts, compiled
 # against the REAL FATFS struct from ff.h: FATFS_getfree_cached() out of the
@@ -5753,7 +5787,7 @@ SCPI999_ARG_EXTRACTOR_TEST := test_extract_call_args.sh
 # production no longer wires up.
 SCPI1003_BIN := run_1003_tests
 
-$(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
+$(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../firmware/src/Util/SdReplyFraming.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB)
 	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
@@ -5851,6 +5885,27 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	          echo "       than the written one (#1403 T4)."; \
 	          exit 1; }; \
 	 done
+	@# #1413: SYSTem:SYSInfoPB? is the one binary reply written through the
+	@# funnel; it must go through SCPI_WriteBinary(), which the tests below
+	@# compile for real, and not through a raw interface->write().
+	@pbbody=`sed -n '/^static scpi_result_t SCPI_SysInfoGet(/,/^}/p' $(SCPI_INTERFACE_C) \
+	          | tr -d '\r' | sed -E 's@//.*$$@@' | perl -0pe 's{/\*.*?\*/}{}gs'`; \
+	 test -n "$$pbbody" \
+	   || { echo "ERROR: SCPI_SysInfoGet() was not found in $(SCPI_INTERFACE_C), or no"; \
+	        echo "       longer opens at column 0 -- the guard below can see nothing."; \
+	        exit 1; }; \
+	 printf '%s\n' "$$pbbody" | grep -qE 'SCPI_WriteBinary *\( *context, *buf, *count *\)' \
+	   || { echo "ERROR: SCPI_SysInfoGet() in $(SCPI_INTERFACE_C) no longer writes its"; \
+	        echo "       protobuf through SCPI_WriteBinary(context, buf, count) -- a reply"; \
+	        echo "       ending in 0x0A would again close the line, and an error after it"; \
+	        echo "       in the same message would be glued onto the payload (#1413)."; \
+	        exit 1; }; \
+	 if printf '%s\n' "$$pbbody" | grep -qE 'interface *-> *write'; then \
+	   echo "ERROR: SCPI_SysInfoGet() in $(SCPI_INTERFACE_C) writes through a raw"; \
+	   echo "       interface->write() -- binary bytes must go through SCPI_WriteBinary()"; \
+	   echo "       so their last byte is not read as a line ending (#1413)."; \
+	   exit 1; \
+	 fi
 	@# #1115 round 9: compile the REAL SCPI_TrackLineOpen(), not a mirror of it.
 	@# Extracted between its column-0 signature and closing brace (the guard
 	@# above already proved both exist), CRs stripped (SCPIInterface.c is
@@ -5882,7 +5937,8 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h \
 	@: > gen_1003_track_line_open.h.tmp; \
 	 for fn in 'size_t SCPI_WriteWithRetry' 'size_t SCPI_FlushPendingDelimiter' \
 	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
-	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming'; do \
+	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming' \
+	           'size_t SCPI_WriteBinary'; do \
 	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
 	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
 	   last=`tail -n 1 gen_1003_one.tmp`; \
@@ -8559,7 +8615,7 @@ ARMEXIT_BIN := run_1160_tests
 # README on why a later definition would silently drop the dependency). The
 # #1160 scaffold includes this header for the handler's tag parser.
 SDGETFRAME_HDR := ../../firmware/src/services/sd_card_services/sd_get_frame.h
-$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES) $(SDGETFRAME_HDR)
+$(ARMEXIT_BIN): check_1160_arm_exit.py test_1160_sd_arm_exit.scaffold.c ../../firmware/src/Util/SdReplyFraming.h test_framework.h hash_function.py $(CDEF) $(SD_BENCH_SRC) $(SCPI_INTERFACE_SRC) $(RECIPES) $(SDGETFRAME_HDR)
 	python3 check_1160_arm_exit.py --out $(ARMEXIT_BIN)
 
 # fw#1265: the TAGGED SD:GET. Two binaries, both published only after every one
@@ -8627,7 +8683,7 @@ TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.
                       ../../firmware/src/config/default/tasks.c \
                       ../../firmware/src/config/default/driver/winc/wdrv_winc.c \
                       $(shell find ../../firmware/src -name '*.c' -not -path '*/driver/winc/*' -not -path '*/third_party/*' -not -path '*/libraries/*')
-$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
+$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c ../../firmware/src/Util/SdReplyFraming.h test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
 
 # fw#1410: a socket the WINC accepts under the number the server still holds
@@ -8912,9 +8968,9 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -8994,6 +9050,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
+	./$(MASK1427_BIN)
+	./$(SINGLE1434_BIN)
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
 	./$(GROW1349_BIN)
@@ -9620,7 +9678,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
@@ -9644,12 +9702,13 @@ check-885-savecal-claim: check_885_savecal_claim_guard.py \
 	@python3 check_885_savecal_claim_guard.py >/dev/null \
 	  || { python3 check_885_savecal_claim_guard.py; exit 1; }
 
-# #1266: the "MAC suffix applied" flag must be cleared everywhere the suffix
-# stops being in force (BootInit, and the DEINIT that closes the WINC), and
-# set only where it is applied. wifi_manager.c is not host-includable, so this
-# pins the COMPLETE WRITER SET in the real source (comments stripped) and
-# proves its own mutants: dropping either clear, dropping the set, adding a
-# fourth writer.
+# #1266/#1351: the default name "DAQiFi" is reported as the suffixed name the
+# WINC will use ("" before the MAC is known), on every interface. Pins the
+# writer set of the cached MAC suffix (set where the WINC applies it, scrubbed
+# at boot, NOT cleared where the WINC closes), its critical sections, and that
+# LAN:SSID?, LAN:HOST?, SYSInfoPB ssid/host_name and SYSTem:INFo? all report
+# through wifi_manager_ReportedName. Not host-includable, so the real sources
+# are read (comments stripped) and the check proves its own mutants.
 # #1124 r40 finding 1: the structure test_1124_overwrite_gate.c's
 # `ownershipOutlivesHandle` model rests on, pinned against the real source
 # (comments stripped). --self-test first: each pin must kill its mutant.
@@ -9698,14 +9757,33 @@ check-1368-inspector-visible: check_1368_inspector_visible.py $(SD_MANAGER_SRC) 
 	  || { python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC); exit 1; }
 	@python3 check_1368_inspector_visible.py $(SD_MANAGER_SRC)
 
+# #1399: the SD:LISt? timeout reconciles the line state from the bytes the
+# transport accepted. test_1003_1010 proves the helper (Util/SdReplyFraming.h);
+# this pins that app_freertos.c records the word, SCPI_StorageSDListDir resets
+# it before arming, and the timeout branch reconciles before its error.
+.PHONY: check-1399-list-timeout-framing
+CHECK1399_SRCS = --app $(APP_FREERTOS_SRC) --sd $(SD_BENCH_SRC)
+check-1399-list-timeout-framing: check_1399_list_timeout_framing.py $(APP_FREERTOS_SRC) \
+                                 $(SD_BENCH_SRC) $(RECIPES)
+	@python3 check_1399_list_timeout_framing.py --self-test >/dev/null \
+	  || { python3 check_1399_list_timeout_framing.py --self-test; exit 1; }
+	@python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) >/dev/null \
+	  || { python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS); exit 1; }
+	@python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants >/dev/null \
+	  || { python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants; exit 1; }
+
 .PHONY: check-1266-suffix-flag
-check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
+CHECK1266_SRCS = --src $(WIFI_MGR_SRC) --scpilan $(SCPILAN1266_SRC) \
+                 --pbenc $(NANOPB_ENC_SRC) --iface $(SCPI_IFACE_SRC)
+SCPILAN1266_SRC := ../../firmware/src/services/SCPI/SCPILAN.c
+check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
+                        $(SCPILAN1266_SRC) $(NANOPB_ENC_SRC) $(SCPI_IFACE_SRC) $(RECIPES)
 	@python3 check_1266_default_suffix_flag.py --self-test >/dev/null \
 	  || { python3 check_1266_default_suffix_flag.py --self-test; exit 1; }
-	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) >/dev/null \
-	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC); exit 1; }
-	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants >/dev/null \
-	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants; exit 1; }
+	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS); exit 1; }
+	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants; exit 1; }
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \

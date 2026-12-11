@@ -31,6 +31,8 @@
  * with -- so the rule the manifest relies on is enforced from the one
  * definition, not restated here. */
 #include "Util/SdManifest.h"
+#include "Util/SdDefaultName.h"   /* #1426: SdFile_DefaultRestorable */
+#include "Util/SdReplyFraming.h"   /* #1399: listing timeout framing */
 #include "services/streaming.h"
 #include "SCPIInterface.h"
 #include "../sd_card_services/sd_card_manager.h"
@@ -1230,6 +1232,13 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
      * a rejected command changes nothing. */
     int overwriteParam = 0;
     if (!SCPI_ParamInt32(context, &overwriteParam, FALSE)) {
+        /* #1426 r1: FALSE means omitted OR malformed ("ON", a quoted "1").
+         * Only omitted defaults to 0; a malformed one has already queued its
+         * error and must not fall through to a commit. */
+        if (SCPI_ParamErrorOccurred(context)) {
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         overwriteParam = 0;
     }
     if (overwriteParam != 0 && overwriteParam != 1) {
@@ -1239,6 +1248,46 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         goto __exit_point;
     }
     const bool overwriteAsked = (overwriteParam == 1);
+
+    /* #1426: the OPTIONAL default-mode flag, the third field SD:FILE? reports.
+     * Parsed like the overwrite flag (omitted = 0, anything but 0/1 refused),
+     * and it exists so that sending SD:FILE?'s reply back restores the whole
+     * state: without it a client that saves and restores the staging takes the
+     * device off the default name, and the next START refuses the existing
+     * default.bin instead of walking to the next free name.
+     *
+     * 1 is accepted only for what a device on the default name can report: a
+     * name the walk can have committed (default.bin, default_001.bin, ...;
+     * SdFile_DefaultRestorable), with either overwrite value. Marking an arbitrary
+     * chosen name "default" would make the next START walk past a file the
+     * client named on purpose. Refused here, before anything is committed.
+     * pBuff is already past the configured-directory strip, so the name is
+     * checked in the same form the commit below stores. */
+    int defaultParam = 0;
+    if (!SCPI_ParamInt32(context, &defaultParam, FALSE)) {
+        if (SCPI_ParamErrorOccurred(context)) {   /* malformed, as above */
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        defaultParam = 0;
+    }
+    if (defaultParam != 0 && defaultParam != 1) {
+        LOG_E("SD:FILE - default flag must be 0 or 1, got %d", defaultParam);
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+    const bool defaultAsked = (defaultParam == 1);
+    if (defaultAsked
+            && !SdFile_DefaultRestorable(pBuff, fileLen,
+                                         SD_CARD_MANAGER_DEFAULT_FILE,
+                                         sd_card_manager_DefaultNameCount())) {
+        /* log_budget: max=40 */
+        LOG_E("[SD1426] default flag refused for this name");
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
 
     /* ⛔⛔ #1124 r21 AUDIT HIGH (:2874 / :2905): THE OPT-IN'S SCOPE.
      *
@@ -1477,9 +1526,11 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
             /* #1366: a committed name is a chosen name -- including an
              * explicit "default.bin" -- so the session no longer walks to a
              * free default name and the #1124 refuse-by-default rule applies.
+             * #1426: unless this command is the restore of a default-mode
+             * state (",0,1", validated above), which puts the walk back.
              * Same critical section as the name, so the SD task never sees
              * the new name with the old flag. */
-            pSDCardRuntimeConfig->fileIsDefault = false;
+            pSDCardRuntimeConfig->fileIsDefault = defaultAsked;
             /* #1124: written under the SAME critical section as the name, so
              * no reader can ever observe this name with the other name's
              * authorisation. They are one decision and must be one write. */
@@ -1526,7 +1577,7 @@ __exit_point:
  * @brief Query the staged SD logging filename (#1176)
  *
  * Command: SYST:STOR:SD:FILE?
- * Reply:   "<name>",<overwrite>      e.g.  "log.csv",0
+ * Reply:   "<name>",<overwrite>,<isDefault>      e.g.  "default.bin",0,1
  *
  * Field 2 (#1124 L=C) is the staged overwrite authorisation that SD:FILE's
  * optional second parameter sets: 1 = the next session may replace an
@@ -1535,6 +1586,18 @@ __exit_point:
  * client that reads only the first field is unaffected; one that matches the
  * whole reply line sees the extra field. Sending the whole reply back,
  * SD:FILE "<name>",<overwrite>, restores both the name and the flag.
+ *
+ * Field 3 (#1426) is the #1366 default-name mode: 1 = the session is still on
+ * the boot default, so the next START walks default.bin, default_001.bin, ...
+ * to the first free name (the name reported is then the last one the walk
+ * committed, or default.bin); 0 = the name was chosen by an SD:FILE. Sending
+ * the whole three-field reply back restores the mode too: SD:FILE accepts
+ * isDefault=1 only with a name of that sequence (either overwrite value). Before #1426
+ * a client could not tell the two apart, and restoring the name made it a
+ * chosen one, so the next START refused the existing default.bin.
+ * ⚠ A client must send field 3 only to a device whose reply carried it:
+ * firmware without it runs the setter (commits the name, leaves the default
+ * mode) and only then refuses the extra parameter with -108.
  *
  * SD:FILE is a setter that only STAGES the name the next log opens, and
  * SD:ENAble preserves it, so a host that changed it had no way to read the
@@ -1567,17 +1630,20 @@ scpi_result_t SCPI_StorageSDLoggingGet(scpi_t * context) {
     char snapshot[sizeof(pSDCardRuntimeConfig->file)];
     char dirSnap[sizeof(pSDCardRuntimeConfig->directory)];
     bool overwrite;
+    bool isDefault;
 
     /* Same snapshot-under-critical-section as SCPI_StorageSDDirectoryGet: the
      * setter publishes the name from the other transport's SCPI task. The
      * directory is snapshotted in the SAME section so the pair is consistent.
      * #1124: so is the overwrite authorisation -- the setter writes name and
      * flag together, and a reader that split them could report this name with
-     * the previous name's authorisation. */
+     * the previous name's authorisation. #1426: and the default-name mode,
+     * which the setter and the walk's commit also write with the name. */
     taskENTER_CRITICAL();
     memcpy(snapshot, pSDCardRuntimeConfig->file, sizeof(snapshot));
     memcpy(dirSnap, pSDCardRuntimeConfig->directory, sizeof(dirSnap));
     overwrite = pSDCardRuntimeConfig->overwriteExisting;
+    isDefault = pSDCardRuntimeConfig->fileIsDefault;
     taskEXIT_CRITICAL();
     snapshot[sizeof(snapshot) - 1u] = '\0';
     dirSnap[sizeof(dirSnap) - 1u] = '\0';
@@ -1598,11 +1664,13 @@ scpi_result_t SCPI_StorageSDLoggingGet(scpi_t * context) {
         memcpy(&reply[dirLen + 1u], snapshot, strlen(snapshot) + 1u);
         SCPI_ResultText(context, reply);
         SCPI_ResultInt32(context, overwrite ? 1 : 0);
+        SCPI_ResultInt32(context, isDefault ? 1 : 0);
         return SCPI_RES_OK;
     }
 
     SCPI_ResultText(context, snapshot);
     SCPI_ResultInt32(context, overwrite ? 1 : 0);
+    SCPI_ResultInt32(context, isDefault ? 1 : 0);
     return SCPI_RES_OK;
 }
 
@@ -2251,6 +2319,13 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
      * comment (parser.c) for the other half of this mechanism. */
     context->interface->write(context, "", 0);
 
+    /* #1399: this listing's framing record starts empty. Safe to clear here:
+     * the claim and the IsBusy() refusal above mean no other reply is in
+     * flight, and the SD task cannot write a byte of THIS one until `mode`
+     * is set below. The generation it returns is how the timeout finds this
+     * listing's record even if another listing has reset it since. */
+    const uint32_t framingGen = sd_reply_FramingReset();
+
     // Set mode to LIST_DIRECTORY and let sd_card_manager handle it
     const bool listOverTcp = wifi_tcp_server_ContextIsTcp(context);   /* #598 */
     pSDCardRuntimeConfig->replyTarget = listOverTcp
@@ -2274,27 +2349,26 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
         LOG_E("SD:LIST? - Operation timeout\r\n");
         pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
         sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
-        /* #1115 round 2 (Qodo, "Early SD timeouts add a blank line"): do NOT
-         * force line_open here. A round-1 cut of this fix did, reasoning
-         * that the pump above may have drained partial, unterminated
-         * listing bytes before the timeout fired -- true, but ALSO true
-         * when the timeout fires before sd_card_manager_DataReadyCB() ever
-         * ran a single time (the SD task never picked the request up at
-         * all), in which case forcing line_open = TRUE fabricates "the wire
-         * is open" and makes SCPI_ErrorPush()'s SCPI_ErrorEmit() (error.c)
-         * prepend a spurious blank CRLF before the error -- the exact
-         * defect class #1003/#1010 exists to eliminate, now self-inflicted
-         * on a path this same round added. Nothing exposes a byte-delivered
-         * count to check instead (sd_card_manager.c has no such counter),
-         * so leave line_open exactly as it already is: nothing from THIS
-         * bypass write path ever touches it (that is finding 0's whole
-         * premise), so it still accurately reflects whatever the PRECEDING
-         * unit in this compound message left behind. The narrower residual
-         * this accepts -- a large listing that streams real bytes for a
-         * while and then stalls right at the 10 s boundary loses its own
-         * closing CRLF before the error text -- is the pre-#1115 behavior
-         * for this exact branch (line_open did not exist here before this
-         * PR) and is not one of this round's four confirmed findings. */
+        /* #1399: frame the error against what actually reached the wire.
+         * The listing's bytes went out past the funnel, so line_open has not
+         * followed them; sd_card_manager_DataReadyCB() recorded the line
+         * state of the bytes the transport accepted instead.
+         *  - Nothing accepted (the SD task never got to the listing): leave
+         *    the state alone. Forcing line_open = TRUE here would make
+         *    SCPI_ErrorEmit() (error.c) prepend a spurious blank line, which
+         *    is the #1115 round-2 finding.
+         *  - Accepted, last byte LF: the line is closed; no lead.
+         *  - Accepted, stalled mid-entry: the line is open, so the error
+         *    starts on a line of its own instead of being glued onto the
+         *    half-written entry (the residual #1115 had to accept).
+         * Clearing the mode does not stop a listing in progress, so the
+         * record is read by closing it: the SD task writes nothing more of
+         * this listing (its next attempt aborts it), and the record is final
+         * when read -- no listing byte can land between it and the error. */
+        SdReplyFraming_ReconcileTimeout(sd_reply_FramingClose(framingGen),
+                                        &context->line_open,
+                                        &context->unit_output,
+                                        &context->msg_payload);
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
         goto __exit_point;

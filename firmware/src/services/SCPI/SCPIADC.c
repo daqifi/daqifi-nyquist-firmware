@@ -15,6 +15,7 @@
 // Project
 #include "Util/StringFormatters.h"
 #include "Util/Logger.h"
+#include "Util/AdcEnableMask.h"   /* #1427 */
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
 #include "HAL/ADC/MC12bADC.h"
@@ -316,6 +317,17 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
 
 static scpi_result_t ADCChanEnableSetClaimed(scpi_t * context);
 
+/* #1427: how many slots the enable QUERY reports -- one bit per slot of the
+ * first analog module's span. The ONE source of that width: the query's mask
+ * loop and the setter's range check both call this, so a mask the query can
+ * return is always a mask the setter accepts (Util/AdcEnableMask.h). On NQ1
+ * the span is the 16 user channels; on NQ3 Data[0] is the MC12b module, so
+ * the span is the 8 AD7609 user channels plus 8 always-on monitoring channels
+ * (NQ3BoardConfig.c), and the query reports those as bits 8-15. */
+static size_t AdcEnableMaskWidth(const tBoardConfig * pBoardConfig) {
+    return pBoardConfig->AInModules.Data[0].Size;
+}
+
 /* #1112 round 3: the widest user-channel span the one-argument mask form can
  * touch. maxUserChannel below is 7 (NQ3) or 15 (every other variant), so 16
  * entries is the hard ceiling on how many per-channel writes ONE
@@ -529,6 +541,24 @@ static scpi_result_t ADCChanEnableSetClaimed(scpi_t * context) {
         // Channel mask - board variant-aware bulk enable
         uint8_t boardVariant = pBoardConfig->BoardVariant;
         uint8_t maxUserChannel = (boardVariant == 3) ? 7 : 15; // NQ3: 0-7, others: 0-15
+
+        /* #1427: refuse a mask the enable query could never report -- a
+         * negative value, or any bit at or above the query's width -- BEFORE
+         * anything is staged, so a refused command changes nothing. The loop
+         * below reads only bits 0..maxUserChannel, so such bits used to be
+         * dropped without a word: 65536 disabled every analog channel and
+         * answered OK, and -1 enabled every one. The width is the QUERY's,
+         * not maxUserChannel, so a saved query reply always round-trips; on
+         * NQ3 that keeps bits 8-15 (always-on monitoring channels) accepted
+         * and ignored, as before. See Util/AdcEnableMask.h. */
+        const size_t queryWidth = AdcEnableMaskWidth(pBoardConfig);
+        if (!AdcEnableMask_InRange(param1, queryWidth)) {
+            LOG_E("CONFigure:ADC:CHANnel: mask %d has bits beyond the %u "
+                  "channels ENAble:VOLTage:DC? reports",
+                  param1, (unsigned) queryWidth);
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+            return SCPI_RES_ERR;
+        }
 
         /* #1112 round 3 -- STAGE THE MASK, THEN APPLY IT ATOMICALLY.
          *
@@ -746,7 +776,10 @@ scpi_result_t SCPI_ADCChanEnableGet(scpi_t * context) {
         uint32_t mask = 0;
         size_t i = 0;
         // TODO: This function should be able to read which version of the board we are using and report the ADC channels associated that version
-        for (i = 0; i < pBoardConfig->AInModules.Data[0].Size; ++i) {
+        /* #1427: the width the setter's range check also uses -- see
+         * AdcEnableMaskWidth. */
+        const size_t width = AdcEnableMaskWidth(pBoardConfig);
+        for (i = 0; i < width; ++i) {
             if (pRuntimeAInChannels->Data[i].IsEnabled) {
                 mask |= (1 << i);
             }
@@ -831,6 +864,31 @@ scpi_result_t SCPI_ADCChanSingleEndSet(scpi_t * context) {
     return result;
 }
 
+/* #1434: the bits the no-argument CONF:ADC:SINGleend? query can report --
+ * bit i for each user channel id i (0..7 on NQ3, 0..15 on every other
+ * variant) that has a board-table entry. The ONE source of that set: the
+ * query's mask loop and the setter's mask branch both iterate it, and the
+ * setter refuses any mask with a bit outside it, so a reply the query gives
+ * is always a mask the setter accepts, and the setter never silently drops a
+ * bit the query could not have reported. Bit 31 is never in the set, so every
+ * negative mask is refused (Util/AdcEnableMask.h). Being <= 16 bits also
+ * keeps every `1u << i` below defined. Unlike ENAble:VOLTage:DC?
+ * (AdcEnableMaskWidth), this query reports no monitoring channels, so on NQ3
+ * the set is 8 bits wide. */
+static uint32_t AdcSingleEndReportableMask(const tBoardConfig * pBoardConfig,
+                                           const AInArray * pBoardConfigAInChannels) {
+    const size_t maxUserChannel = (pBoardConfig->BoardVariant == 3) ? 7u : 15u;
+    uint32_t reportable = 0u;
+    size_t i;
+    for (i = 0; i <= maxUserChannel; ++i) {
+        if (ADC_FindChannelIndex((uint8_t) i) <
+                (size_t) pBoardConfigAInChannels->Size) {
+            reportable |= (1u << i);
+        }
+    }
+    return reportable;
+}
+
 static scpi_result_t ADCChanSingleEndSetClaimed(scpi_t * context) {
     int param1, param2;
     AInArray * pBoardConfigAInChannels = BoardConfig_Get(
@@ -899,11 +957,31 @@ static scpi_result_t ADCChanSingleEndSetClaimed(scpi_t * context) {
         // Data[0] there is the MC12b MONITORING module and the AD7609 user
         // channels are Data[1] (NQ3BoardConfig.c). The variant test below is
         // the bound that is actually right on both boards, and being <= 16 it
-        // makes the shift safe by construction.
-        uint8_t maxUserChannel = (pBoardConfig->BoardVariant == 3) ? 7 : 15;
+        // makes the shift safe by construction. That bound now lives in
+        // AdcSingleEndReportableMask, which the query shares (#1434).
+        const uint32_t reportable =
+                AdcSingleEndReportableMask(pBoardConfig, pBoardConfigAInChannels);
+
+        /* #1434: refuse a mask with any bit the query could never report -- a
+         * negative value, or a bit past the last user channel -- BEFORE any
+         * channel is written and before ADC_WriteChannelStateAll(), so a
+         * refused command changes nothing. Such bits used to be dropped
+         * without a word: 65536 made every user channel differential and
+         * answered OK, and -1 made every one single-ended. Same rule as
+         * #1427's ENAble:VOLTage:DC <mask>. */
+        if (!AdcEnableMask_WithinBits(param1, reportable)) {
+            LOG_E("CONFigure:ADC:SINGleend: mask %d has bits outside the "
+                  "0x%04lX CONF:ADC:SINGleend? reports",
+                  param1, (unsigned long) reportable);
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+            return SCPI_RES_ERR;
+        }
 
         size_t i = 0;
-        for (i = 0; i <= (size_t) maxUserChannel; ++i) {
+        for (i = 0; i < 32u; ++i) {
+            if ((reportable & (1u << i)) == 0u) {
+                continue;
+            }
             // Bit i addresses CHANNEL i, which is not necessarily runtime
             // slot i, so resolve the id the way every other path in this file
             // resolves it rather than indexing Data[i] directly.
@@ -1001,9 +1079,15 @@ scpi_result_t SCPI_ADCChanSingleEndGet(scpi_t * context) {
         // size. Reporting slots past the user channels set bits for channels
         // the board does not have (every unused slot is zero-initialised, so
         // IsDifferential reads false and the bit went UP), on top of the
-        // undefined shift past bit 31.
-        uint8_t maxUserChannel = (pBoardConfig->BoardVariant == 3) ? 7 : 15;
-        for (i = 0; i <= (size_t) maxUserChannel; ++i) {
+        // undefined shift past bit 31. #1434: the set of channels it reports
+        // is AdcSingleEndReportableMask's, shared with the setter, which
+        // refuses any bit outside it.
+        const uint32_t reportable =
+                AdcSingleEndReportableMask(pBoardConfig, pBoardConfigAInChannels);
+        for (i = 0; i < 32u; ++i) {
+            if ((reportable & (1u << i)) == 0u) {
+                continue;
+            }
             // Channel i, not slot i -- see SCPI_ADCChanSingleEndSet's mask
             // branch. A channel with no table entry contributes no bit, which
             // is the honest answer for a channel the board does not have.

@@ -789,7 +789,8 @@ static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
     if (count < 1) {
         result = SCPI_RES_ERR;
     } else {
-        context->interface->write(context, (char*) buf, count);
+        /* #1413: binary, so its last byte says nothing about the line. */
+        (void) SCPI_WriteBinary(context, buf, count);
     }
 
     SCPI_ResponseBuf_Give();
@@ -938,9 +939,10 @@ static scpi_result_t SCPI_SysInfoTextGet(scpi_t * context) {
             (uint8_t)((pWifiSettings->ipAddr.Val >> 16) & 0xFF),
             (uint8_t)((pWifiSettings->ipAddr.Val >> 24) & 0xFF));
         
+        char nameBuf[WIFI_MANAGER_REPORTED_NAME_LEN];  // #1351
         snprintf(buffer, SCPI_RESPONSE_BUF_SIZE, "  2.4GHz: On | Mode: %s | SSID: %s\r\n", 
             pWifiSettings->networkMode == WIFI_MANAGER_NETWORK_MODE_AP ? "AP" : "STA",
-            pWifiSettings->ssid);
+            wifi_manager_ReportedName(pWifiSettings->ssid, nameBuf, sizeof(nameBuf)));
         SYSINFO_WRITE_OR_ABORT(buffer, strlen(buffer));
         
         snprintf(buffer, SCPI_RESPONSE_BUF_SIZE, "  IP: %s | Port: %d | Security: %s\r\n", 
@@ -11788,6 +11790,17 @@ size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len) {
     context->framing_write = TRUE;
     size_t n = context->interface->write(context, data, len);
     context->framing_write = FALSE;
+    return n;
+}
+
+size_t SCPI_WriteBinary(scpi_t * context, const void * data, size_t len) {
+    size_t n = context->interface->write(context, (const char *) data, len);
+    /* #1413: the transport tracked this write by its last byte, which in
+     * binary is data, not a line ending. Nothing written leaves the state
+     * as the tracker left it (#1403 T4). */
+    if (n > 0u) {
+        context->line_open = TRUE;
+    }
     return n;
 }
 
