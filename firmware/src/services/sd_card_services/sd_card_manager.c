@@ -3291,10 +3291,10 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
                                         sizeof(base)) == 0)) {
             /* #1426 r2: a grant is bound to the NAME it was staged with
              * (#1124). This session opened ungranted, so a grant staged now
-             * came from an SD:FILE that committed after the session consumed
-             * the old one -- "",1, or a restore of "<name>",1,1 -- and it
-             * names the file being walked AWAY from. Carried onto the walked
-             * name, the next START would overwrite a file nobody authorised.
+             * came from an SD:FILE committed after the session consumed the
+             * old one ("<same name>",1 in a #1367 user-name walk, or a
+             * "<name>",1,1 restore in the default walk), naming the file left
+             * behind. Carried over, the next START would overwrite a file nobody authorised.
              * Withdraw it with the rename, in the same section. */
             if (strncmp(gpSDCardSettings->file, chosen,
                         sizeof(gpSDCardSettings->file)) != 0) {
