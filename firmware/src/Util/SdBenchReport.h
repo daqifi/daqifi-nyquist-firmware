@@ -15,9 +15,10 @@
  * sd_benchmark() returns an error for anything else).
  *
  * <path> is spelled as SD:LISt? prints it, so a client can hand it straight
- * to SD:DELete. <parts> is how many files the run produced: 1, or more when
- * the run rotated. The other parts follow the firmware's existing
- * "<stem>-<N><ext>" rule.
+ * to SD:DELete. <parts> is how many files the reply vouches for. Today that
+ * is always 1: a run that produced more than one file is reported as "" and
+ * 0 (SdBenchReport_Parts says why). The field exists so a later firmware can
+ * report several files without changing the reply's shape.
  *
  * NEVER A WRONG OR A TRUNCATED PATH. Whenever the firmware cannot vouch for
  * the path, the reply carries "" and 0 parts instead:
@@ -30,7 +31,8 @@
  *     #728/#739 interleaving, in which a benchmark can write into another
  *     session's file -- reporting that path would invite a client to delete
  *     someone else's recording);
- *   - the part count cannot be tied to this run's session;
+ *   - the run did not end in exactly the one file it opened first: it
+ *     rotated, skipped a name, or its session cannot be tied to the run;
  *   - the path, quoted, does not fit the reply.
  *
  * Header-only and dependency-free, like SdDefaultName.h, so every rule here is
@@ -92,12 +94,22 @@ static inline bool SdBenchReport_LeafIsOwn(const char *path, const char *leaf)
     return true;
 }
 
-/* How many files a run produced, or 0 when that cannot be tied to the run.
+/* How many files a run produced that the firmware can vouch for: 1, or 0.
  * `firstCounter` is the manager's part counter when the run's first file was
  * open; `lastCounter` is the counter its write session ended with, valid only
  * if exactly ONE write session ended between the two samples of the close
  * generation (closeGenAfter == closeGenBefore + 1). Any other count of closes
- * means the ended session may not be this run's. */
+ * means the ended session may not be this run's.
+ *
+ * Only a run whose counter never moved is vouched for. A moved counter is not
+ * a count of this run's files: the collision walk skips names that already
+ * exist (another capture's `-1`), a rotation can move into the next P###
+ * bucket, and a rotation scheduled at the end of the run advances the counter
+ * for a file that never opens (#1451 audit r1). A first path and a count
+ * cannot describe any of those, so such a run reports "" and 0: the reply
+ * withholds the file rather than name one the run did not write. The reply
+ * keeps the field so a later firmware can vouch for several files without
+ * changing its shape. */
 static inline uint32_t SdBenchReport_Parts(uint32_t firstCounter,
                                            uint32_t lastCounter,
                                            uint32_t closeGenBefore,
@@ -106,10 +118,7 @@ static inline uint32_t SdBenchReport_Parts(uint32_t firstCounter,
     if ((uint32_t)(closeGenAfter - closeGenBefore) != 1U) {
         return 0U;
     }
-    if (lastCounter < firstCounter) {
-        return 0U;
-    }
-    return lastCounter - firstCounter + 1U;
+    return (lastCounter == firstCounter) ? 1U : 0U;
 }
 
 /* Length `s` takes as an IEEE 488.2 string program data element: the content

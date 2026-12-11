@@ -3692,9 +3692,11 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
         gSDBenchmarkResults.writeSpeedBps = (bytesWritten * 1000) / gSDBenchmarkResults.totalTimeMs;
     }
     
-    /* #1336: the part count needs exactly one session end since the snapshot
-     * above -- this run's (SdBenchReport_Parts). If the idle wait timed out the
-     * session may not have ended, and the count is 0. A 0 withdraws the path:
+    /* #1336: the file is vouched for only if exactly one session ended since
+     * the snapshot above -- this run's -- and the part counter never moved, so
+     * the run wrote that one file and no other (SdBenchReport_Parts). If the
+     * idle wait timed out the session may not have ended, and the count is 0.
+     * A 0 withdraws the path:
      * the report is both or neither. Published with resultAvailable in one
      * critical section, so a query never pairs this run's numbers with
      * another run's file. */
@@ -3828,8 +3830,10 @@ __exit_point:
  *
  * The no-argument reply is byte-identical to the reply before #1336: released
  * clients parse it as exactly three fields. <path> is the file the run wrote,
- * as SD:LISt? spells it, and <parts> how many files the run produced; "" and 0
- * when the firmware cannot vouch for them (Util/SdBenchReport.h). Any argument
+ * as SD:LISt? spells it, and <parts> how many files the reply vouches for
+ * (today always 1); "" and 0 when the firmware cannot vouch for them -- which
+ * includes any run that produced more than one file (Util/SdBenchReport.h).
+ * Any argument
  * other than 1 is -224.
  */
 scpi_result_t SCPI_StorageSDBenchmarkQuery(scpi_t * context) {
