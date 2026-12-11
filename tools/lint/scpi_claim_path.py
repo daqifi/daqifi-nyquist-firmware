@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""Every SYSTem:MEMory:* setter must take the streaming config-change claim.
+"""Every config-change claim in the SCPI sources is taken, held and released in order.
+
+## Scope (#896)
+
+Properties 1-5 below were written for the seven SYSTem:MEMory:* setters and
+read only SCPIInterface.c and streaming.c. #896 measured what that left out: 15
+Streaming_BeginConfigChange() calls in SCPIADC.c and 2 in SCPIDIO.c, on
+commands such as CONF:ADC:RANGe and CONF:VOLTage:PRECision, ran under a gate
+that triggered on their files and asserted nothing about them. Property 6 (the
+#896 section, near the end of this file) covers every claim-taking function in
+services/SCPI by SHAPE, fails closed on any shape it does not recognise, and
+pins the set of claim-holding commands to tools/lint/scpi_claim_path-claimed.txt.
+
+## Properties 1-5: the SYSTem:MEMory:* setters and the primitive
 
 ## What this protects
 
@@ -125,6 +138,33 @@ property, not only the dead-call case above. Known and filed as #896:
 Closing these means real reachability analysis, i.e. a different tool. The
 honest description of this one is: it catches an honest regression, not a
 determined or half-finished refactor.
+
+Property 6 (#896) closes the first, the fifth and the sixth for every
+claim-TAKER, the helper included. Its shape needs the verdict branched on and
+refused immediately, a body that cannot leave, and one release, so a LOG_I
+verdict, a success-path-only release, and a dead `if (0)` release are all
+refused there. The primitive-side items (properties 4 and 5) are unchanged.
+
+## #896's recorded limits, and where each one stands
+
+#896's comments enumerated the limits that the PR #894, #900 and #901 audits
+found. They are kept here, one line each, so the issue can carry only the
+scope gap:
+
+| item | what | status |
+|---|---|---|
+| (a)(f)(h) | a discarded verdict through `case`, a label, or an un-braced `if`/`else`/`while`/`do` | closed for every taker by property 6's shape; `_discards` itself unchanged |
+| (b) | a verdict overwritten, then tested | closed by property 6 (nothing may sit between the take and its test) |
+| (c) | an unevaluable RHS in the primitive counted as a SET | deliberate: the safe direction (a missed clear is a loud red) |
+| (d) | the primitive's flag READ but not gating | open: needs control flow (properties 4-5) |
+| (e) | assignment-in-condition (`if ((v = Begin()) != OK)`) | correct C; property 6 refuses it until it is reviewed |
+| (g)(k)(l) | predicates of properties 1-5 with no self-test arm; no floor on the self-test count | pre-existing, unchanged |
+| (i) | `(*body)(context)` dispatch | property 6 refuses it with an accurate message; property 3's message is still wrong for it |
+| (j) | the helper's parameter written `scpi_command_callback_t body` | property 6 accepts it; property 3 still refuses it with a false message (a false red, not live) |
+| (m) | a POSITIONAL `{"PATTERN", Callback}` table row silently skipped | fixed in #896: counted as unreadable |
+| (n) | the `_joined` comment claims adjacent literal concatenation appears in the table | cosmetic, unchanged (0 such rows) |
+| #900 1-5 | the primitive's missing-side message and `claim_flag` candidate coverage | unchanged (properties 4-5) |
+| #901 | PR #901's parser work | not merged; its fixtures are re-aimed at property 6's self-test (every discard red) |
 
 ## Why it is a source check and not a bench test
 
@@ -426,6 +466,13 @@ def parse_registrations(text):
     regs, unparsed = [], 0
     for row in _ROW.findall(text):
         if not _ROW_PATTERN_FIELD.search(row):
+            # A POSITIONAL row -- `{"PATTERN", Callback}` -- is legal C for
+            # scpi_command_t and registers a command exactly like a
+            # designated one. Skipping it was a silent wrong pass (#896
+            # comment (m)); it is counted as unreadable instead.
+            if re.match(r'\s*"(?:\\.|[^"\\])*"\s*,\s*[A-Za-z_]\w*\s*(?:,|$)',
+                        row):
+                unparsed += 1
             continue
         if _ROW_NULL.search(row):
             continue                      # libscpi's end-of-table sentinel
@@ -1150,6 +1197,483 @@ void Streaming_ExitGatedCommand(void) {
 }
 '''
 
+# --------------------------------------------------------------------------
+# #896: EVERY config-change claim, in every SCPI source, by SHAPE.
+#
+# Everything above reads SCPIInterface.c and asserts the SYSTem:MEMory:*
+# family, which by #896's count left 15 Streaming_BeginConfigChange() calls in
+# SCPIADC.c and 2 in SCPIDIO.c unexamined while the gate still ran on every
+# change to those files. Widening the old checks file by file would inherit
+# their positional reasoning and its documented limits ("What a green run does
+# NOT mean"). This section takes the census stance instead: every function that
+# takes the claim must have ONE recognised shape, whose order is a property of
+# the token sequence itself, or be on a reviewed list with a reason. An
+# unrecognised shape FAILS CLOSED. A correct but unusual wrapper is therefore
+# a red until a person reviews it -- deliberately: that is the price of a check
+# whose green means the order was established rather than not contradicted.
+#
+# The recognised shape, over C tokens (comments removed, each literal one
+# token, layout irrelevant; a preprocessor directive inside the function is
+# refused, because the tokens would not say which branch is compiled):
+#
+#   { [declarations]
+#     <TAKE>                 StreamingCfgClaim v = Streaming_BeginConfigChange();
+#                            if (v != STREAM_CFG_CLAIM_OK) { return ...; }
+#                         or if (Streaming_BeginConfigChange() != STREAM_CFG_CLAIM_OK)
+#                                { return ...; }
+#     <BODY>                 one or more statements, none of them a return,
+#                            a goto, a longjmp, or a second Begin/End
+#     Streaming_EndConfigChange();
+#     return <identifier>; }
+#
+# Because BODY cannot leave, every path through it reaches the one release,
+# and nothing runs after the release but the return: the order take -> work
+# -> release holds by construction, with no control-flow analysis. The
+# declarations before TAKE may only be plain declarations or the two runtime-
+# config getters (BoardRunTimeConfig_Get / BoardConfig_Get), so work cannot
+# be moved ahead of the claim either.
+#
+# Around the shapes, four facts the shapes rest on:
+#
+#   (a) WHERE the claim is taken: every call to Begin/End outside the claim
+#       primitive's own file is in services/SCPI, which this section reads.
+#   (b) WHAT a claim-holding wrapper dispatches is reachable ONLY through it:
+#       a BODY that is a single dispatch (`r = X(args);`) records X, and so
+#       does every function passed to a wrapper that dispatches through a
+#       function-pointer parameter (SCPI_MemRunClaimed). X may be named only
+#       by its definition, its prototypes and that one call. A command table
+#       row naming X directly, or a second caller, is a red: it runs X with
+#       no claim held.
+#   (c) WHICH commands hold the claim: the table rows whose callback is a
+#       claim-taker, or a thin caller `{ return TAKER(context, ...); }`, must
+#       equal the reviewed list in scpi_claim_path-claimed.txt, in BOTH
+#       directions. Removing a wrapper's claim -- the change #896 recorded as
+#       passing the whole gate -- drops its row and reds. A new claim-holding
+#       command reds until it is listed.
+#   (d) The reviewed lists hold no stale entry.
+#
+# Out of scope, stated rather than implied: the session-start claim (#850)
+# and the SD-manager claim (#829/#835) are separate primitives with their own
+# callers; this section reads only the config-change claim. And it says
+# nothing about which commands SHOULD take the claim -- (c) pins the set that
+# does, so a change to it is a reviewed edit, not a silent one.
+# --------------------------------------------------------------------------
+
+SCPI_DIR = "firmware/src/services/SCPI"
+FIRMWARE_SRC = "firmware/src"
+CLAIM_PRIMITIVE_FILE = "firmware/src/services/streaming.c"
+CLAIMED_LIST = "tools/lint/scpi_claim_path-claimed.txt"
+REVIEWED_LIST = "tools/lint/scpi_claim_path-reviewed.txt"
+CLAIM_OK = "STREAM_CFG_CLAIM_OK"
+# Directories that cannot take the claim and are not read for (a)/(b).
+_SKIP_DIRS = ("third_party", "libraries")
+# What BODY may not contain: a way out between the take and the release, or a
+# second claim region (positional reasoning is only sound over one).
+_BODY_FORBIDDEN = frozenset(("return", "goto", "longjmp", "setjmp",
+                             CLAIM_BEGIN, CLAIM_END))
+_PREFIX_GETTERS = ("BoardRunTimeConfig_Get", "BoardConfig_Get")
+
+_TOKEN = re.compile(r"[A-Za-z_]\w*|\d[\w.]*|->|\+\+|--|<<=|>>=|<<|>>|<=|>=|"
+                    r"==|!=|&&|\|\||[-+*/%&|^]=|##|\S")
+_PREPROC = re.compile(r"(?m)^[ \t]*#(?:[^\n]*\\\n)*[^\n]*")
+
+
+def tokens(source):
+    """C tokens of `source`: comments removed, each string/char literal one
+    `__LIT__` token and each preprocessor directive one `__PP__` token, so a
+    literal, a comment or a macro definition cannot form or break a shape."""
+    text = strip_c_comments(source)
+    text = _STR_OR_CHAR.sub(" __LIT__ ", text)
+    # A directive becomes one __PP__ token rather than vanishing, so a
+    # conditional INSIDE a claim-taking body is visible: dropping it would let
+    # `#ifdef X` compile the take out while the tokens still read complete.
+    text = _PREPROC.sub(lambda m: " __PP__ " + "\n" * m.group(0).count("\n"),
+                        text)
+    return _TOKEN.findall(text)
+
+
+def functions(toks):
+    """-> {name: (open_index, close_index, param_tokens)} for every function
+    DEFINITION at file scope, plus `depth`, the brace depth of each token.
+
+    A definition is `NAME ( ... ) {` at depth 0 whose NAME is not preceded by
+    `=` (an initializer). Brace depth is counted over the whole stream, so a
+    definition's body is the matching brace pair."""
+    depth, d = [], 0
+    for t in toks:
+        if t == "}":
+            d -= 1
+        depth.append(d)
+        if t == "{":
+            d += 1
+    out = {}
+    i = 0
+    n = len(toks)
+    while i < n:
+        if toks[i] == "{" and depth[i] == 0 and i > 0 and toks[i - 1] == ")":
+            # walk back to the matching `(`
+            j, p = i - 1, 0
+            while j >= 0:
+                if toks[j] == ")":
+                    p += 1
+                elif toks[j] == "(":
+                    p -= 1
+                    if p == 0:
+                        break
+                j -= 1
+            name = toks[j - 1] if j > 0 else ""
+            k = i
+            while k < n and not (toks[k] == "}" and depth[k] == 0):
+                k += 1
+            if re.fullmatch(r"[A-Za-z_]\w*", name) and \
+                    (j < 2 or toks[j - 2] != "="):
+                out.setdefault(name, []).append((i, k, toks[j + 1:i - 1]))
+            i = k
+        i += 1
+    return out, depth
+
+
+def _param_names(param_toks):
+    """Parameter names in order: the `NAME` of `( * NAME )`, else the last
+    identifier of each top-level comma-separated declaration. Name-based, so a
+    function-pointer parameter declared through a typedef
+    (`scpi_command_callback_t body`) is found too (#896 comment (j))."""
+    out, cur, d = [], [], 0
+    for t in list(param_toks) + [","]:
+        if t in "([":
+            d += 1
+        elif t in ")]":
+            d -= 1
+        if t == "," and d == 0:
+            s = " ".join(cur)
+            m = re.search(r"\( \* (?:const )?([A-Za-z_]\w*) \)", s)
+            ids = [x for x in cur if re.fullmatch(r"[A-Za-z_]\w*", x)]
+            out.append(m.group(1) if m else (ids[-1] if ids else ""))
+            cur = []
+        else:
+            cur.append(t)
+    return out
+
+
+def _called_params(body_toks, params):
+    """Parameters the body CALLS: `p (` or `( * p ) (`."""
+    s = " ".join(body_toks)
+    return [p for p in params[1:] if p and re.search(
+        r"(?:(?<![\w.>])%s|\( \* %s \)) \(" % (p, p), s)]
+
+
+_DECL = (r"(?:const )?[A-Za-z_]\w*(?: const)?(?: \*(?: const)?)* [A-Za-z_]\w*"
+         r"(?: = (?:%s) \( [^;{}]* \))? ; " % "|".join(_PREFIX_GETTERS))
+_TAKE_STORED = (r"StreamingCfgClaim (?P<v>[A-Za-z_]\w*) = %s \( \) ; "
+                r"if \( (?P=v) != %s \) \{ return [^;{}]+ ; \} "
+                % (CLAIM_BEGIN, CLAIM_OK))
+_TAKE_INLINE = (r"if \( %s \( \) != %s \) \{ return [^;{}]+ ; \} "
+                % (CLAIM_BEGIN, CLAIM_OK))
+_SHAPE = re.compile(
+    r"^\{ (?P<pre>(?:%s)*)(?:%s|%s)(?P<body>.+ )%s \( \) ; "
+    r"return [A-Za-z_]\w* ; \}$"
+    % (_DECL, _TAKE_STORED, _TAKE_INLINE, CLAIM_END))
+_DISPATCH = re.compile(
+    r"^(?:[A-Za-z_]\w* )?[A-Za-z_]\w* = (?P<callee>[A-Za-z_]\w*) "
+    r"\( (?P<args>[^;{}]*)\) ; $")
+_THIN = re.compile(r"^\{ return (?P<t>[A-Za-z_]\w*) \( [^;{}]* \) ; \}$")
+
+
+def wrapper_shape(body_toks):
+    """-> (None, dispatched_callee_or_None) when `body_toks` (a function body,
+    braces included) has the recognised shape, else (reason, None)."""
+    if "__PP__" in body_toks:
+        return ("has a preprocessor directive inside it, so which take, "
+                "release or exit is compiled cannot be read from the source"), None
+    s = " ".join(body_toks)
+    m = _SHAPE.match(s)
+    if not m:
+        return ("does not have the recognised claim shape (take with its "
+                "verdict branched on and refused, a body that cannot leave, "
+                "one release, then `return <var>;`)"), None
+    body = m.group("body")
+    bad = sorted(set(body.split()) & _BODY_FORBIDDEN)
+    if bad:
+        return ("has %s between the take and the release, so a path can "
+                "leave holding the claim or skip it" % "/".join(bad)), None
+    d = _DISPATCH.match(body)
+    return None, (d.group("callee") if d else None)
+
+
+def read_list(path, needs_reason=True):
+    """Reviewed-list file -> {key: reason}. `#` starts a comment line. A line
+    is `KEY` or `KEY -- reason`; with needs_reason a missing reason is an
+    error, because an unexplained exemption is the silent pass the list
+    exists to make loud."""
+    out, errors = {}, []
+    if not os.path.isfile(path):
+        return out, ["%s not found" % path]
+    with open(path, encoding="utf-8") as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, _, reason = line.partition(" -- ")
+            key, reason = key.strip(), reason.strip()
+            if needs_reason and not reason:
+                errors.append("%s:%d: %r has no ` -- reason`" % (path, n, key))
+            if key in out:
+                errors.append("%s:%d: %r listed twice" % (path, n, key))
+            out[key] = reason
+    return out, errors
+
+
+def check_claims(scpi_files, other_files, table_text, claimed, reviewed):
+    """#896 -> (problems, summary). Pure, so --self-test can drive it.
+
+    scpi_files / other_files: {path: source} for services/SCPI/*.c|h and for
+    every other firmware source read for (a)/(b); table_text: the file holding
+    the command table; claimed: {pattern: reason}; reviewed: {function: reason}.
+    """
+    problems = []
+    toks = {p: tokens(s) for p, s in scpi_files.items()}
+    funcs, depths = {}, {}
+    for p, t in toks.items():
+        fs, depth = functions(t)
+        depths[p] = depth
+        for name, defs in fs.items():
+            for (o, c, params) in defs:
+                funcs.setdefault(name, []).append((p, o, c, params))
+
+    # (a) nothing outside services/SCPI takes or releases the claim. A
+    # declaration (the prototypes in streaming.h) is not a call.
+    other_toks = {p: tokens(s) for p, s in other_files.items()}
+
+    def _named(t, name):
+        return [i for i, tk in enumerate(t)
+                if tk == name and not _is_signature(t, i)]
+
+    for p, t in sorted(other_toks.items()):
+        if p.replace("\\", "/") == CLAIM_PRIMITIVE_FILE:
+            continue
+        if _named(t, CLAIM_BEGIN) or _named(t, CLAIM_END):
+            problems.append(
+                "%s calls %s()/%s() outside %s, which this check reads; a "
+                "claim taken there is not examined at all (#896). Move it, or "
+                "widen SCPI_DIR." % (p, CLAIM_BEGIN, CLAIM_END, SCPI_DIR))
+
+    # (a) continued: the claim taken through a macro, or named outside any
+    # function in services/SCPI (an initializer taking its address), would
+    # be invisible to the per-function shapes below -- refused.
+    claim_pp = re.compile(r"\b(?:%s|%s)\b" % (CLAIM_BEGIN, CLAIM_END))
+    for p, src in sorted(list(scpi_files.items()) + list(other_files.items())):
+        for m in _PREPROC.finditer(strip_c_comments(src)):
+            if claim_pp.search(_blank(m.group(0))):
+                problems.append(
+                    "%s: a preprocessor line names %s/%s. A claim taken "
+                    "through a macro is invisible to the shape check, so it "
+                    "is refused (#896)." % (p, CLAIM_BEGIN, CLAIM_END))
+                break
+    for p, t in sorted(toks.items()):
+        inside = set()
+        for defs in funcs.values():
+            for (q, o, c, _) in defs:
+                if q == p:
+                    inside.update(range(o, c + 1))
+        for name in (CLAIM_BEGIN, CLAIM_END):
+            for i in _named(t, name):
+                if i not in inside:
+                    problems.append(
+                        "%s: %s is named outside any function (an "
+                        "initializer or a table), where the shape check "
+                        "cannot see it (#896)." % (p, name))
+
+    # Shapes.
+    takers, dispatched, fnptr_helpers = {}, {}, {}
+    for name, defs in sorted(funcs.items()):
+        for (p, o, c, params) in defs:
+            body = toks[p][o:c + 1]
+            if CLAIM_BEGIN not in body and CLAIM_END not in body:
+                continue
+            takers[name] = p
+            if name in reviewed:
+                continue
+            why, callee = wrapper_shape(body)
+            if why:
+                problems.append(
+                    "%s: %s() %s. If it is correct, list it in %s with the "
+                    "reason it is safe (#896)." % (p, name, why, REVIEWED_LIST))
+                continue
+            pnames = _param_names(params)
+            called = _called_params(body, pnames)
+            if called and (callee is None or callee not in called):
+                problems.append(
+                    "%s: %s() calls its parameter %s() in a form the shape "
+                    "check does not recognise, so what runs under the claim "
+                    "cannot be pinned (#896 comment (i)). Write the dispatch "
+                    "as `result = %s(context);`, or review it in %s."
+                    % (p, name, called[0], called[0], REVIEWED_LIST))
+                continue
+            if callee is None:
+                continue                    # an inline body; nothing to pin
+            if callee in called:
+                fnptr_helpers[name] = pnames.index(callee) - 1
+            else:
+                dispatched.setdefault(callee, []).append(name)
+
+    # (b) for a function-pointer helper, what it dispatches is the argument at
+    # that position in every call.
+    for helper, idx in sorted(fnptr_helpers.items()):
+        for p, t in toks.items():
+            for i, tk in enumerate(t):
+                if tk != helper or i + 1 >= len(t) or t[i + 1] != "(" or \
+                        (i > 0 and t[i - 1] in ("*",)):
+                    continue
+                # split the argument list at depth 1
+                args, cur, d, j = [], [], 0, i + 1
+                while j < len(t):
+                    if t[j] in "([{":
+                        d += 1
+                        if d == 1:
+                            j += 1
+                            continue
+                    elif t[j] in ")]}":
+                        d -= 1
+                        if d == 0:
+                            args.append(cur)
+                            break
+                    if t[j] == "," and d == 1:
+                        args.append(cur)
+                        cur = []
+                    else:
+                        cur.append(t[j])
+                    j += 1
+                if j >= len(t) or _is_signature(t, i):
+                    continue
+                pos = idx + 1           # idx counts from after the context
+                if len(args) <= pos or len(args[pos]) != 1 or \
+                        not re.fullmatch(r"[A-Za-z_]\w*", args[pos][0]):
+                    problems.append(
+                        "%s: a call to %s() passes something other than a "
+                        "plain function name as the body it dispatches, so "
+                        "what runs under the claim cannot be pinned (#896)."
+                        % (p, helper))
+                    continue
+                dispatched.setdefault(args[pos][0], []).append(helper)
+
+    for name in sorted(dispatched):
+        if name not in funcs:
+            problems.append(
+                "%s() is dispatched under the claim by %s but is not defined "
+                "in %s, so who else can call it cannot be checked (#896)."
+                % (name, ", ".join(sorted(set(dispatched[name]))), SCPI_DIR))
+            continue
+        uses = []
+        for p, t in toks.items():
+            depth = depths[p]
+            for i, tk in enumerate(t):
+                if tk == name and not (depth[i] == 0 and _is_signature(t, i)):
+                    uses.append(p)      # anything but a definition/prototype
+        for p, t in other_toks.items():
+            uses += [p + " (outside %s)" % SCPI_DIR] * len(_named(t, name))
+        if len(uses) != 1:
+            problems.append(
+                "%s() is meant to run only under the claim taken by %s, but "
+                "it is named %d time(s) outside its definition and "
+                "prototypes (%s). A second caller, or a command table row "
+                "naming it, runs it with no claim held (#896)."
+                % (name, ", ".join(sorted(set(dispatched[name]))), len(uses),
+                   ", ".join(sorted(set(uses)))))
+
+    # One definition each. Two (an `#if`/`#else` pair, an `#if 0` twin) and
+    # the shape that was checked may not be the one compiled (#901's "dead
+    # preprocessor twin").
+    for name in sorted(set(takers) | set(dispatched)):
+        if len(funcs.get(name, [])) > 1:
+            problems.append(
+                "%s() is defined %d times in %s (preprocessor branches?), so "
+                "the definition checked may not be the one compiled (#896)."
+                % (name, len(funcs[name]), SCPI_DIR))
+
+    # (c) the claim-holding commands are the reviewed set.
+    regs, unparsed = parse_registrations(strip_c_comments(table_text))
+    if unparsed or not regs:
+        problems.append("the command table could not be read (%d unreadable "
+                        "row(s), %d read), so the claim-holding commands "
+                        "cannot be listed (#896)." % (unparsed, len(regs)))
+    holders = set(takers)
+    for name, defs in funcs.items():
+        for (p, o, c, _) in defs:
+            m = _THIN.match(" ".join(toks[p][o:c + 1]))
+            if m and m.group("t") in takers and m.group("t") not in reviewed:
+                if len(defs) > 1:
+                    problems.append(
+                        "%s() is defined %d times in %s, so whether the "
+                        "compiled one takes the claim cannot be read (#896)."
+                        % (name, len(defs), SCPI_DIR))
+                holders.add(name)
+    holding = {pat for pat, cb in regs if cb in holders}
+    for pat in sorted(holding - set(claimed)):
+        problems.append(
+            "%s holds the config-change claim but is not in %s. If that is "
+            "intended, add it (#896)." % (pat, CLAIMED_LIST))
+    callbacks = dict(regs)
+    for pat in sorted(set(claimed) - holding):
+        problems.append(
+            "%s is listed in %s but its callback %s() no longer takes the "
+            "config-change claim, so it can change the configuration while a "
+            "session arms or runs (#896)."
+            % (pat, CLAIMED_LIST, callbacks.get(pat, "<unregistered>")))
+
+    # (d) no stale review.
+    for name in sorted(set(reviewed) - set(takers)):
+        problems.append("%s lists %s(), which no longer takes the claim (or "
+                        "no longer exists): remove the entry (#896)."
+                        % (REVIEWED_LIST, name))
+
+    summary = ("%d claim-taking function(s) in %s (%d reviewed), %d "
+               "function(s) reachable only under a claim, %d command(s) "
+               "holding it" % (len(takers), SCPI_DIR,
+                               len(set(reviewed) & set(takers)),
+                               len(dispatched), len(holding)))
+    return problems, summary
+
+
+def _is_signature(t, i):
+    """True iff the NAME at t[i] is a file-scope declarator -- a definition
+    or a prototype: preceded by a type-ish token (identifier or `*`) and
+    followed by a parenthesised list that ends in `{` or `;`."""
+    if i == 0 or not (re.fullmatch(r"[A-Za-z_]\w*", t[i - 1]) or t[i - 1] == "*"):
+        return False
+    if t[i - 1] in ("return", "else", "case"):
+        return False
+    if i + 1 >= len(t) or t[i + 1] != "(":
+        return False
+    d, j = 0, i + 1
+    while j < len(t):
+        if t[j] == "(":
+            d += 1
+        elif t[j] == ")":
+            d -= 1
+            if d == 0:
+                break
+        j += 1
+    return j + 1 < len(t) and t[j + 1] in ("{", ";")
+
+
+def read_sources(root):
+    """-> (scpi_files, other_files) under `root`."""
+    scpi, other = {}, {}
+    base = os.path.join(root, FIRMWARE_SRC)
+    for d, dirs, files in os.walk(base):
+        rel = os.path.relpath(d, root).replace(os.sep, "/")
+        dirs[:] = [x for x in dirs if x not in _SKIP_DIRS]
+        for f in files:
+            if not f.endswith((".c", ".h")):
+                continue
+            p = rel + "/" + f
+            with open(os.path.join(d, f), encoding="utf-8",
+                      errors="replace") as fh:
+                src = fh.read()
+            (scpi if rel == SCPI_DIR else other)[p] = src
+    return scpi, other
+
+
 _CHECKS = []
 
 
@@ -1158,6 +1682,314 @@ def _ck(name, got, want):
     _CHECKS.append(ok)
     if not ok:
         print("  self-test FAIL: %s: got %r want %r" % (name, got, want))
+
+
+_CL_ADC = '''
+static scpi_result_t RangeClaimed(scpi_t * context);
+static scpi_result_t RangeClaimed(scpi_t * context) {
+    return SCPI_RES_OK;
+}
+scpi_result_t SCPI_Range(scpi_t * context) {
+    StreamingCfgClaim claim = Streaming_BeginConfigChange();
+    if (claim != STREAM_CFG_CLAIM_OK) {
+        return SCPI_RejectCfgClaim(context, claim == STREAM_CFG_CLAIM_BUSY,
+                                   "CONF:ADC:RANGe");
+    }
+    scpi_result_t result = RangeClaimed(context);
+    Streaming_EndConfigChange();
+    return result;
+}
+static scpi_result_t CalSaveCommon(scpi_t * context, int type) {
+    AInRuntimeArray * p = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_AIN_CHANNELS);
+    StreamingCfgClaim claim = Streaming_BeginConfigChange();
+    if (claim != STREAM_CFG_CLAIM_OK) {
+        return SCPI_RejectCfgClaim(context, claim == STREAM_CFG_CLAIM_BUSY, "x");
+    }
+    bool saved = Save(type, p);
+    if (saved) { Refresh(); }
+    scpi_result_t result = saved ? SCPI_RES_OK : SCPI_RES_ERR;
+    Streaming_EndConfigChange();
+    return result;
+}
+scpi_result_t SCPI_CalSave(scpi_t * context) {
+    return CalSaveCommon(context, 1);
+}
+'''
+_CL_IF = '''
+static scpi_result_t SCPI_MemRunClaimed(scpi_t * context,
+                                        scpi_result_t (*body)(scpi_t *),
+                                        const char *what) {
+    StreamingCfgClaim claim = Streaming_BeginConfigChange();
+    if (claim != STREAM_CFG_CLAIM_OK) {
+        return SCPI_RejectCfgClaim(context, claim == STREAM_CFG_CLAIM_BUSY, what);
+    }
+    scpi_result_t result = body(context);
+    Streaming_EndConfigChange();
+    return result;
+}
+static scpi_result_t SCPI_MemResetClaimed(scpi_t * context) {
+    return SCPI_RES_OK;
+}
+static scpi_result_t SCPI_MemReset(scpi_t * context) {
+    return SCPI_MemRunClaimed(context, SCPI_MemResetClaimed, "SYSTem:MEMory:RESet");
+}
+static scpi_result_t SCPI_Idn(scpi_t * context) { return SCPI_RES_OK; }
+static const scpi_command_t scpi_commands[] = {
+    {.pattern = "*IDN?", .callback = SCPI_Idn,},
+    {.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_Range,},
+    {.pattern = "CONFigure:ADC:SAVEcal", .callback = SCPI_CalSave,},
+    {.pattern = "SYSTem:MEMory:RESet", .callback = SCPI_MemReset,},
+    SCPI_CMD_LIST_END
+};
+'''
+_CL_OTHER = '''
+StreamingCfgClaim Streaming_BeginConfigChange(void);
+void Streaming_EndConfigChange(void);
+'''
+_CL_CLAIMED = {"CONFigure:ADC:RANGe": "", "CONFigure:ADC:SAVEcal": "",
+               "SYSTem:MEMory:RESet": ""}
+
+
+def _claims(adc=None, iface=None, other=None, claimed=None, reviewed=None):
+    """check_claims over the fixture, with any part replaced."""
+    scpi = {SCPI_DIR + "/SCPIADC.c": _CL_ADC if adc is None else adc,
+            SCPI_DIR + "/SCPIInterface.c": _CL_IF if iface is None else iface}
+    oth = {"firmware/src/services/streaming.h":
+           _CL_OTHER if other is None else other}
+    return check_claims(scpi, oth, scpi[SCPI_DIR + "/SCPIInterface.c"],
+                        _CL_CLAIMED if claimed is None else claimed,
+                        reviewed or {})[0]
+
+
+def _red(probs, text):
+    return any(text in p for p in probs)
+
+
+def self_test_claims():
+    """#896. One refusal per rule, the shapes each rule must still allow,
+    PR #901's mutation fixtures re-aimed at a command wrapper, and the two
+    mutation proofs #896 asks for, run against the real tree in memory."""
+    _ck("#896: the fixture is clean", _claims(), [])
+
+    # -- what the shape must still accept -----------------------------------
+    take = ("    StreamingCfgClaim claim = Streaming_BeginConfigChange();\n"
+            "    if (claim != STREAM_CFG_CLAIM_OK) {\n"
+            "        return SCPI_RejectCfgClaim(context, claim == STREAM_CFG_CLAIM_BUSY,\n"
+            "                                   \"CONF:ADC:RANGe\");\n    }\n")
+    assert take in _CL_ADC
+    inline = _CL_ADC.replace(take,
+        "    if (Streaming_BeginConfigChange() != STREAM_CFG_CLAIM_OK) {\n"
+        "        return SCPI_RES_ERR;\n    }\n")
+    _ck("#896: the inline verdict test is a recognised take", _claims(inline), [])
+    own_line = _CL_ADC.replace("scpi_result_t SCPI_Range(scpi_t * context) {",
+                               "scpi_result_t\nSCPI_Range(scpi_t * context)\n{")
+    _ck("#896: layout does not matter (#901: a return type on its own line)",
+        _claims(own_line), [])
+    lit = _CL_ADC.replace('"CONF:ADC:RANGe"',
+                          '"Streaming_EndConfigChange(); return x;"')
+    _ck("#896: a literal spelling a call is not one (#901 _blank arm)",
+        _claims(lit), [])
+    _ck("#896: a prototype in a header is not a claim taken outside SCPI",
+        _claims(other=_CL_OTHER), [])
+
+    # -- #901's mutations, re-aimed at a command wrapper: every one red -----
+    def mut(o, n):
+        assert o in _CL_ADC, o
+        return _CL_ADC.replace(o, n, 1)
+    begin = "    StreamingCfgClaim claim = Streaming_BeginConfigChange();\n"
+    arm = ("    if (claim != STREAM_CFG_CLAIM_OK) {\n"
+           "        return SCPI_RejectCfgClaim(context, claim == STREAM_CFG_CLAIM_BUSY,\n"
+           "                                   \"CONF:ADC:RANGe\");\n    }\n")
+    disp = ("    scpi_result_t result = RangeClaimed(context);\n"
+            "    Streaming_EndConfigChange();\n")
+    for label, src in (
+            ("the verdict discarded with (void)",
+             mut(begin + arm, "    (void)Streaming_BeginConfigChange();\n")),
+            ("a bare discarded call", mut(begin + arm,
+                                          "    Streaming_BeginConfigChange();\n")),
+            ("a non-void cast", mut(begin + arm,
+                                    "    (int)Streaming_BeginConfigChange();\n")),
+            ("a labelled call", mut(begin + arm,
+                                    "    retry: Streaming_BeginConfigChange();\n")),
+            ("a case-labelled call", mut(begin + arm,
+                                         "    case 1: Streaming_BeginConfigChange();\n")),
+            ("a for-init clause", mut(begin + arm,
+                                      "    for (Streaming_BeginConfigChange(); 0; ) { }\n")),
+            ("a comma operator", mut(begin + arm,
+                                     "    x = (Streaming_BeginConfigChange(), 0);\n")),
+            ("the verdict stored and never read", mut(arm, "")),
+            ("`(void)claim;` in place of the arm", mut(arm, "    (void)claim;\n")),
+            ("the verdict handed to a log call", mut(begin + arm,
+             "    StreamingCfgClaim claim;\n"
+             "    log_claim(claim = Streaming_BeginConfigChange());\n")),
+            ("the arm testing the wrong value",
+             mut("claim != STREAM_CFG_CLAIM_OK", "claim == STREAM_CFG_CLAIM_OK")),
+            ("the claim gutted", mut("= Streaming_BeginConfigChange();",
+                                     "= STREAM_CFG_CLAIM_OK;")),
+            ("the dispatch after the release (#864)",
+             mut(disp, "    Streaming_EndConfigChange();\n"
+                       "    scpi_result_t result = RangeClaimed(context);\n")),
+            ("the release before the take", mut(begin, "    Streaming_EndConfigChange();\n" + begin)),
+            ("two claim pairs", mut(disp, disp + "    Streaming_BeginConfigChange();\n"
+                                           "    Streaming_EndConfigChange();\n")),
+            ("no release at all", mut("    Streaming_EndConfigChange();\n", "")),
+            ("an early return inside the claim",
+             mut(disp, "    if (busy) { return SCPI_RES_ERR; }\n" + disp)),
+            ("a goto inside the claim", mut(disp, "    goto out;\n" + disp)),
+            ("work moved ahead of the take",
+             mut(begin, "    Refresh();\n" + begin)),
+            ("work after the release", mut("    Streaming_EndConfigChange();\n    return result;\n}\nstatic scpi_result_t CalSaveCommon",
+                                           "    Streaming_EndConfigChange();\n    Refresh();\n    return result;\n}\nstatic scpi_result_t CalSaveCommon")),
+            ("an assignment the `if` tests (#901 condtest: correct C, unrecognised)",
+             mut(begin + arm, "    StreamingCfgClaim claim;\n"
+                 "    if ((claim = Streaming_BeginConfigChange()) != STREAM_CFG_CLAIM_OK) {\n"
+                 "        return SCPI_RES_ERR;\n    }\n"))):
+        _ck("#896 shape: %s is red" % label,
+            any("SCPI_Range()" in p or "CalSaveCommon()" in p or
+                "CONFigure:ADC:RANGe" in p for p in _claims(src)), True)
+    cond = mut(begin + arm, "    StreamingCfgClaim claim;\n"
+               "    if ((claim = Streaming_BeginConfigChange()) != STREAM_CFG_CLAIM_OK) {\n"
+               "        return SCPI_RES_ERR;\n    }\n")
+    _ck("#896: ...and a REVIEWED unrecognised shape passes",
+        _claims(cond, reviewed={"SCPI_Range": "reviewed"}), [])
+    _ck("#896: an early return in an INLINE body is red too",
+        _red(_claims(_CL_ADC.replace("    if (saved) { Refresh(); }\n",
+                                     "    if (!saved) { return SCPI_RES_ERR; }\n")),
+             "CalSaveCommon() has return"), True)
+
+    # -- (a) where the claim is taken ---------------------------------------
+    _ck("#896 (a): a claim taken outside services/SCPI is red",
+        _red(_claims(other=_CL_OTHER + "void f(void) { Streaming_BeginConfigChange(); }\n"),
+             "outside firmware/src/services/SCPI"), True)
+    _ck("#896 (a): a claim taken through a macro is red",
+        _red(_claims(_CL_ADC + "#define TAKE() Streaming_BeginConfigChange()\n"),
+             "preprocessor line names"), True)
+    _ck("#896 (a): the claim named in a file-scope initializer is red",
+        _red(_claims(_CL_ADC + "static void *gP = (void *)Streaming_BeginConfigChange;\n"),
+             "named outside any function"), True)
+
+    # -- (b) what runs under the claim is reachable only through it ---------
+    _ck("#896 (b): a second caller of a claimed body is red",
+        _red(_claims(_CL_ADC + "void g(scpi_t * c) { RangeClaimed(c); }\n"),
+             "RangeClaimed() is meant to run only under the claim"), True)
+    off = _CL_IF.replace(".callback = SCPI_Range,", ".callback = RangeClaimed,")
+    probs = _claims(iface=off)
+    _ck("#896 (b): a table row naming the claimed body directly is red",
+        _red(probs, "RangeClaimed() is meant to run only under the claim"), True)
+    _ck("#896 (b): ...and the row is reported as no longer holding the claim",
+        _red(probs, "CONFigure:ADC:RANGe is listed"), True)
+    _ck("#896 (b): a helper's body called elsewhere is red",
+        _red(_claims(iface=_CL_IF + "void h(scpi_t * c) { SCPI_MemResetClaimed(c); }\n"),
+             "SCPI_MemResetClaimed() is meant to run only under the claim"), True)
+    _ck("#896 (b): a helper handed a non-name body is red",
+        _red(_claims(iface=_CL_IF.replace("SCPI_MemRunClaimed(context, SCPI_MemResetClaimed,",
+                                          "SCPI_MemRunClaimed(context, gTable[0],")),
+             "something other than a plain function name"), True)
+    _ck("#896 (b): a dispatched body defined nowhere is red",
+        _red(_claims(_CL_ADC.replace(
+            "static scpi_result_t RangeClaimed(scpi_t * context) {\n    return SCPI_RES_OK;\n}\n", "")),
+            "is not defined"), True)
+
+    # -- (c) the claim-holding commands are the reviewed set ----------------
+    unwrapped = _CL_ADC.replace(begin + arm, "").replace(
+        "    Streaming_EndConfigChange();\n    return result;\n}\nstatic scpi_result_t CalSaveCommon",
+        "    return result;\n}\nstatic scpi_result_t CalSaveCommon")
+    _ck("#896 (c): a wrapper with its claim removed is red, by command",
+        _red(_claims(unwrapped), "CONFigure:ADC:RANGe is listed in"), True)
+    _ck("#896 (c): a thin caller doing work first no longer counts",
+        _red(_claims(_CL_ADC.replace("    return CalSaveCommon(context, 1);",
+                                     "    Refresh();\n    return CalSaveCommon(context, 1);")),
+             "CONFigure:ADC:SAVEcal is listed in"), True)
+    _ck("#896 (c): an unlisted claim-holding command is red",
+        _red(_claims(claimed={"CONFigure:ADC:RANGe": "",
+                              "SYSTem:MEMory:RESet": ""}),
+             "CONFigure:ADC:SAVEcal holds the config-change claim but is not in"), True)
+    _ck("#896 (c): an unreadable table is red",
+        _red(_claims(iface=_CL_IF.replace(".callback = SCPI_Idn,", ".callback = ,")),
+             "command table could not be read"), True)
+
+    # -- preprocessor, twins, dispatch forms, positional rows ----------------
+    _ck("#896: a conditional inside a claim-taking body is red",
+        _red(_claims(mut(disp, "#ifdef X\n" + disp + "#endif\n")),
+             "preprocessor directive inside it"), True)
+    twin = _CL_ADC + ("#if 0\nscpi_result_t SCPI_CalSave(scpi_t * context) {\n"
+                      "    return CalSaveCommon(context, 2);\n}\n#endif\n")
+    _ck("#896: a second definition (an #if twin) of a holder is red",
+        _red(_claims(twin), "defined 2 times"), True)
+    _ck("#896: a second definition of a taker is red",
+        _red(_claims(_CL_ADC + "#if 0\n" + _CL_ADC.split(
+            "static scpi_result_t CalSaveCommon")[0].split(
+            "scpi_result_t SCPI_Range")[1].join(["scpi_result_t SCPI_Range", ""])
+            + "#endif\n"), "SCPI_Range() is defined 2 times"), True)
+    deref = _CL_IF.replace("scpi_result_t result = body(context);",
+                           "scpi_result_t result = (*body)(context);")
+    _ck("#896: an explicit-dereference dispatch is red, not unpinned (#896 (i))",
+        _red(_claims(iface=deref), "calls its parameter body()"), True)
+    tdef = _CL_IF.replace("scpi_result_t (*body)(scpi_t *),",
+                          "scpi_command_callback_t body,")
+    _ck("#896: a typedef'd dispatch parameter is still a helper (#896 (j))",
+        _claims(iface=tdef), [])
+    _ck("#896: ...and its body is still pinned to it",
+        _red(_claims(iface=tdef + "void h(scpi_t * c) { SCPI_MemResetClaimed(c); }\n"),
+             "SCPI_MemResetClaimed() is meant to run only under the claim"), True)
+    pos = _CL_IF.replace('{.pattern = "*IDN?", .callback = SCPI_Idn,},',
+                         '{"SYSTem:MEMory:FOO", SCPI_Idn},')
+    _ck("#896: a positional table row is unreadable, not skipped (#896 (m))",
+        _red(_claims(iface=pos), "1 unreadable row(s)"), True)
+    _ck("#896: ...but a string array elsewhere is not a row",
+        _claims(iface=_CL_IF + 'static const char *k[] = {"a", "b"};\n'), [])
+
+    # -- (d) no stale review --------------------------------------------------
+    _ck("#896 (d): a reviewed entry that takes no claim is red",
+        _red(_claims(reviewed={"SCPI_Idn": "x"}), "no longer takes the claim"), True)
+
+    # -- the reviewed lists' format ------------------------------------------
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+        fh.write("# c\nA -- fine\nB\nA -- twice\n")
+    try:
+        got, errs = read_list(fh.name)
+        _ck("#896: a reviewed entry without a reason is an error",
+            any("'B' has no" in e for e in errs), True)
+        _ck("#896: a duplicate entry is an error",
+            any("listed twice" in e for e in errs), True)
+    finally:
+        os.unlink(fh.name)
+
+    # -- #896's mutation proofs, against the REAL tree -----------------------
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.normpath(os.path.join(here, "..", ".."))
+    if not os.path.isdir(os.path.join(root, SCPI_DIR)):
+        root = os.getcwd()          # a copy of this file run from the repo root
+    if not os.path.isdir(os.path.join(root, SCPI_DIR)):
+        _ck("#896: the real tree is readable for the mutation proofs", False, True)
+        return
+    scpi, other = read_sources(root)
+    claimed, _ = read_list(os.path.join(root, CLAIMED_LIST), needs_reason=False)
+    reviewed, _ = read_list(os.path.join(root, REVIEWED_LIST))
+    adc_p, if_p = SCPI_DIR + "/SCPIADC.c", SCPI_DIR + "/SCPIInterface.c"
+
+    def real(files):
+        return check_claims(files, other, files[if_p], claimed, reviewed)[0]
+
+    _ck("#896: the real tree is clean", real(scpi), [])
+    for path, fn, claimed_body, pattern in (
+            (adc_p, "SCPI_ADCChanRangeSet", "ADCChanRangeSetClaimed",
+             "CONFigure:ADC:RANGe"),
+            (if_p, "SCPI_SetDataPrecision", "SCPI_SetDataPrecisionClaimed",
+             "CONFigure:VOLTage:PRECision")):
+        src = scpi[path]
+        m = re.search(r"(?m)^(?:static )?scpi_result_t %s\(scpi_t \* context\) "
+                      r"\{\n(?:.*\n)*?\}\n" % fn, src)
+        if not m:
+            _ck("#896 proof: %s found to mutate" % fn, False, True)
+            continue
+        cut = dict(scpi)
+        cut[path] = (src[:m.start()] + m.group(0).split("{", 1)[0] +
+                     "{\n    return %s(context);\n}\n" % claimed_body +
+                     src[m.end():])
+        _ck("#896 proof: removing %s's claim wrapper reds, naming %s"
+            % (fn, pattern), _red(real(cut), pattern + " is listed in"), True)
 
 
 def self_test():
@@ -1756,6 +2588,7 @@ static scpi_result_t decoy(scpi_t * c) {
             any("could not read" in p for p in probs), True)
     finally:
         KNOWN_MEM_SETTERS = saved
+    self_test_claims()
 
     bad = _CHECKS.count(False)
     print("self-test: %d/%d checks passed" % (_CHECKS.count(True), len(_CHECKS)))
@@ -1768,6 +2601,9 @@ def main():
                     help="path to SCPIInterface.c")
     ap.add_argument("--streaming", default="firmware/src/services/streaming.c",
                     help="path to streaming.c, where the claim primitive lives")
+    ap.add_argument("--root", default=".",
+                    help="repo root, for the #896 sweep of %s and the "
+                         "reviewed lists" % SCPI_DIR)
     ap.add_argument("--self-test", action="store_true",
                     help="run the built-in checks and exit (no source needed)")
     args = ap.parse_args()
@@ -1790,8 +2626,18 @@ def main():
     problems = problems + stream_problems
     startflag, _ = session_start_flag(strip_c_comments(streaming_src), claimflag)
 
+    # #896: every claim in every SCPI source, by shape.
+    scpi_files, other_files = read_sources(args.root)
+    claimed, errs = read_list(os.path.join(args.root, CLAIMED_LIST),
+                              needs_reason=False)
+    reviewed, errs2 = read_list(os.path.join(args.root, REVIEWED_LIST))
+    claim_problems, claim_summary = check_claims(
+        scpi_files, other_files, _read(args.scpi), claimed, reviewed)
+    problems = problems + errs + errs2 + claim_problems
+
     if problems:
-        print("FAIL: SYSTem:MEMory:* claim-path check (%d examined)" % examined)
+        print("FAIL: config-change claim-path check (%d SYSTem:MEMory:* "
+              "setters examined; #896 sweep below)" % examined)
         for p in problems:
             print("  - %s" % p)
         return 1
@@ -1807,6 +2653,10 @@ def main():
           "reads %s, each inside its own single critical section (#977)"
           % (examined, CLAIM_HELPER, CLAIM_BEGIN, CLAIM_END, claimflag,
              CLAIM_BEGIN, startflag, START_BEGIN, claimflag))
+    print("OK: #896 claim sweep -- %s; every taker has the recognised shape "
+          "or a reviewed reason, everything it dispatches is reachable only "
+          "through it, and the claim-holding commands equal %s"
+          % (claim_summary, CLAIMED_LIST))
     return 0
 
 
