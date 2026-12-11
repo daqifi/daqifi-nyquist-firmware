@@ -239,4 +239,71 @@ static inline SdDefName_Walk SdDefName_WalkSequence(const char *base,
     return result;
 }
 
+/* #1426: room for one candidate when matching a name against the sequence.
+ * SD:FILE names are at most 40 bytes (SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
+ * a longer name is never a sequence name, so it is refused, not truncated. */
+#define SDDEFNAME_MATCH_BUF 48u
+
+/* #1426: is name[0..len) one of the first `maxCandidates` names of `base`'s
+ * sequence -- a name the default-name walk can have committed? `name` need not
+ * be NUL-terminated (it is SCPI_ParamCharacters' operand).
+ *
+ * The comparison is exact. SD:FILE? reports the committed name verbatim, so a
+ * client sending the reply back always matches, and nothing looser is needed
+ * to restore it.
+ *
+ * It does not parse its way to a verdict: the digits only say WHICH candidate
+ * to build, and the answer is a byte compare against SdDefName_Candidate's own
+ * spelling, so the matcher cannot drift from the walk. That compare is also
+ * what refuses "_000" (candidate 0 is the base, a different length) and any
+ * name longer than the buffer (no candidate is that long). */
+static inline bool SdDefName_IsSequenceName(const char *name, size_t len,
+                                            const char *base,
+                                            unsigned maxCandidates) {
+    char cand[SDDEFNAME_MATCH_BUF];
+    if (name == NULL || len == 0u || maxCandidates == 0u
+            || !SdDefName_Candidate(cand, sizeof(cand), base, 0u)) {
+        return false;
+    }
+    if (strlen(cand) == len && memcmp(cand, name, len) == 0) {
+        return true;                                    /* index 0: the base */
+    }
+    /* Index k >= 1 is "<stem>_DDD<ext>": the same length for every k, with
+     * the digits right after the stem and its '_'. */
+    if (!SdDefName_Candidate(cand, sizeof(cand), base, 1u) || strlen(cand) != len) {
+        return false;
+    }
+    const char *dot = strrchr(base, '.');
+    const size_t stemLen = (dot != NULL && dot != base) ? (size_t)(dot - base)
+                                                         : strlen(base);
+    unsigned k = 0u;
+    for (size_t i = stemLen + 1u; i < stemLen + 4u; i++) {
+        if (name[i] < '0' || name[i] > '9') {
+            return false;
+        }
+        k = k * 10u + (unsigned)(name[i] - '0');
+    }
+    if (k >= maxCandidates
+            || !SdDefName_Candidate(cand, sizeof(cand), base, k)) {
+        return false;
+    }
+    return memcmp(cand, name, len) == 0;
+}
+
+/* #1426: may SD:FILE "<name>",<overwrite>,1 put the session back on the
+ * default name? Only when the name is one the walk can have committed.
+ * Anything else would let a client mark an arbitrary chosen name "default",
+ * and the next START would then walk past a file the client named on purpose.
+ * Overwrite does not enter into it. Only this 3-field form yields a ",1,1"
+ * reply ("",1 is refused: a grant must name its file, #1124 r22; "<name>",1
+ * leaves the mode), so accepting it matches its own reply and adds nothing:
+ * SD:FILE "<name>",1 already grants that name. SdName_ModeFor lets the grant
+ * override the walk for one session; the mode returns after it.
+ * `name` is the name AFTER the setter's configured-directory strip. */
+static inline bool SdFile_DefaultRestorable(const char *name, size_t len,
+                                            const char *base,
+                                            unsigned maxCandidates) {
+    return SdDefName_IsSequenceName(name, len, base, maxCandidates);
+}
+
 #endif /* UTIL_SD_DEFAULT_NAME_H */
