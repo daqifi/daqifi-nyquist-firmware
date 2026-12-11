@@ -864,6 +864,31 @@ scpi_result_t SCPI_ADCChanSingleEndSet(scpi_t * context) {
     return result;
 }
 
+/* #1434: the bits the no-argument CONF:ADC:SINGleend? query can report --
+ * bit i for each user channel id i (0..7 on NQ3, 0..15 on every other
+ * variant) that has a board-table entry. The ONE source of that set: the
+ * query's mask loop and the setter's mask branch both iterate it, and the
+ * setter refuses any mask with a bit outside it, so a reply the query gives
+ * is always a mask the setter accepts, and the setter never silently drops a
+ * bit the query could not have reported. Bit 31 is never in the set, so every
+ * negative mask is refused (Util/AdcEnableMask.h). Being <= 16 bits also
+ * keeps every `1u << i` below defined. Unlike ENAble:VOLTage:DC?
+ * (AdcEnableMaskWidth), this query reports no monitoring channels, so on NQ3
+ * the set is 8 bits wide. */
+static uint32_t AdcSingleEndReportableMask(const tBoardConfig * pBoardConfig,
+                                           const AInArray * pBoardConfigAInChannels) {
+    const size_t maxUserChannel = (pBoardConfig->BoardVariant == 3) ? 7u : 15u;
+    uint32_t reportable = 0u;
+    size_t i;
+    for (i = 0; i <= maxUserChannel; ++i) {
+        if (ADC_FindChannelIndex((uint8_t) i) <
+                (size_t) pBoardConfigAInChannels->Size) {
+            reportable |= (1u << i);
+        }
+    }
+    return reportable;
+}
+
 static scpi_result_t ADCChanSingleEndSetClaimed(scpi_t * context) {
     int param1, param2;
     AInArray * pBoardConfigAInChannels = BoardConfig_Get(
@@ -932,11 +957,31 @@ static scpi_result_t ADCChanSingleEndSetClaimed(scpi_t * context) {
         // Data[0] there is the MC12b MONITORING module and the AD7609 user
         // channels are Data[1] (NQ3BoardConfig.c). The variant test below is
         // the bound that is actually right on both boards, and being <= 16 it
-        // makes the shift safe by construction.
-        uint8_t maxUserChannel = (pBoardConfig->BoardVariant == 3) ? 7 : 15;
+        // makes the shift safe by construction. That bound now lives in
+        // AdcSingleEndReportableMask, which the query shares (#1434).
+        const uint32_t reportable =
+                AdcSingleEndReportableMask(pBoardConfig, pBoardConfigAInChannels);
+
+        /* #1434: refuse a mask with any bit the query could never report -- a
+         * negative value, or a bit past the last user channel -- BEFORE any
+         * channel is written and before ADC_WriteChannelStateAll(), so a
+         * refused command changes nothing. Such bits used to be dropped
+         * without a word: 65536 made every user channel differential and
+         * answered OK, and -1 made every one single-ended. Same rule as
+         * #1427's ENAble:VOLTage:DC <mask>. */
+        if (!AdcEnableMask_WithinBits(param1, reportable)) {
+            LOG_E("CONFigure:ADC:SINGleend: mask %d has bits outside the "
+                  "0x%04lX CONF:ADC:SINGleend? reports",
+                  param1, (unsigned long) reportable);
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+            return SCPI_RES_ERR;
+        }
 
         size_t i = 0;
-        for (i = 0; i <= (size_t) maxUserChannel; ++i) {
+        for (i = 0; i < 32u; ++i) {
+            if ((reportable & (1u << i)) == 0u) {
+                continue;
+            }
             // Bit i addresses CHANNEL i, which is not necessarily runtime
             // slot i, so resolve the id the way every other path in this file
             // resolves it rather than indexing Data[i] directly.
@@ -1034,9 +1079,15 @@ scpi_result_t SCPI_ADCChanSingleEndGet(scpi_t * context) {
         // size. Reporting slots past the user channels set bits for channels
         // the board does not have (every unused slot is zero-initialised, so
         // IsDifferential reads false and the bit went UP), on top of the
-        // undefined shift past bit 31.
-        uint8_t maxUserChannel = (pBoardConfig->BoardVariant == 3) ? 7 : 15;
-        for (i = 0; i <= (size_t) maxUserChannel; ++i) {
+        // undefined shift past bit 31. #1434: the set of channels it reports
+        // is AdcSingleEndReportableMask's, shared with the setter, which
+        // refuses any bit outside it.
+        const uint32_t reportable =
+                AdcSingleEndReportableMask(pBoardConfig, pBoardConfigAInChannels);
+        for (i = 0; i < 32u; ++i) {
+            if ((reportable & (1u << i)) == 0u) {
+                continue;
+            }
             // Channel i, not slot i -- see SCPI_ADCChanSingleEndSet's mask
             // branch. A channel with no table entry contributes no bit, which
             // is the honest answer for a channel the board does not have.
