@@ -3,102 +3,49 @@
  *
  * The device writes names it would not take back. SD:FILE caps a logging name
  * at 40 characters (SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX), but a split part
- * adds "-<N>" (N up to SD_CARD_MANAGER_MAX_SPLIT_FILES = 9999), and a full
- * directory puts files in a bucket "P###/" (SD_CARD_MANAGER_BUCKET_PREFIX,
- * buckets 1..SD_CARD_MANAGER_MAX_BUCKET). So a listed row, relative to the
- * configured directory, can be "P004/<40-char name>-1.csv" -- 47 characters --
- * and all three commands refused it at 40. Such a file could only be removed by
- * formatting the card.
+ * adds "-<N>" before the leaf's extension (N up to
+ * SD_CARD_MANAGER_MAX_SPLIT_FILES = 9999), and a full directory puts files in
+ * a bucket "P###/" (SD_CARD_MANAGER_BUCKET_PREFIX + "%03u"). A listed row,
+ * relative to the configured directory, can therefore be
+ * "P004/<40-char name>-1.csv" -- 47 characters -- and all three commands
+ * refused anything over 40. Such a file could only be removed by formatting
+ * the card. SD:FILE also accepts a subfolder ("sub/<name>.csv"), whose parts
+ * keep it ("sub/<name>-1.csv"), so the device's names are not single-segment.
  *
- * The limit rises to the longest path the device itself writes, and NO
- * further in reach: up to 40 characters the rules are exactly what they were
- * (any validated relative path); past 40, only the two shapes the device
- * produces are accepted --
- *
- *   <leaf>        a split part in the configured directory, up to 45 chars
- *   P###/<leaf>   a part in bucket 1..SD_CARD_MANAGER_MAX_BUCKET, the bucket
- *                 written exactly as the device writes it ("P" + three digits)
- *
- * where <leaf> holds no '/' and no backslash. SD:DELete is destructive, so widening
- * the length must not widen what it can name: no "..", no second directory
- * level, no other folder, past the old limit.
+ * The fix is LENGTH ONLY. The operand limit rises to the longest path the
+ * device writes, SD_OPERAND_MAX, and the path rules below are unchanged and
+ * apply at every length. Containment comes from those rules, not from the
+ * length: they already let any relative path of up to 40 characters,
+ * subfolders included, reach these commands, and they refuse at ANY length
+ * an absolute path, a '.' or '..' segment, a backslash, a ':' (drive prefix)
+ * and control characters. Lengthening therefore adds no new place SD:DELete
+ * can reach -- only longer names inside the same tree.
  *
  * Pure and header-only so tests/host compiles the code the device runs. The
- * three numbers below restate manager constants this header cannot include;
- * SCPIStorageSD.c and sd_card_manager.c each _Static_assert that they agree.
+ * constants below restate manager constants this header cannot include;
+ * sd_card_manager.c _Static_asserts that they agree.
  */
 #ifndef SD_OPERAND_H
 #define SD_OPERAND_H
 
 #include <stdbool.h>
 #include <stddef.h>
-#include <string.h>
 
 /* == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX: the pre-#1386 limit, and the
  * longest name SD:FILE accepts. */
 #define SD_OPERAND_LEGACY_MAX        40u
 /* "-9999": SD_CARD_MANAGER_MAX_SPLIT_FILES is 9999. */
 #define SD_OPERAND_SPLIT_SUFFIX_MAX  5u
-/* == SD_CARD_MANAGER_MAX_BUCKET. Buckets are numbered from 1; bucket 0 is the
- * configured directory itself and has no "P###/" segment. */
-#define SD_OPERAND_BUCKET_MAX        64u
-/* "P###/": the prefix, three digits ("%03u"), the separator. */
-#define SD_OPERAND_BUCKET_SEG_LEN    5u
+/* The bucket segment "P###/" is 5 characters today. Budgeted as 8, the same
+ * budget #924's manifest line uses (sd_card_manager.c SD_MANIFEST_LINE_MAX),
+ * so a bucket number past 999 -- which widens "%03u" -- still fits; the
+ * manager asserts the bucket count stays within it. */
+#define SD_OPERAND_BUCKET_SEG_MAX    8u
 
-/* A split part's leaf: the longest SD:FILE name plus its split suffix. */
-#define SD_OPERAND_LEAF_MAX   (SD_OPERAND_LEGACY_MAX + SD_OPERAND_SPLIT_SUFFIX_MAX)
-/* The longest operand: a bucketed split part. Sizes the settings' opFile. */
-#define SD_OPERAND_MAX        (SD_OPERAND_BUCKET_SEG_LEN + SD_OPERAND_LEAF_MAX)
-
-/*
- * Is `p[0..len)` a length and shape SD:GET / SD:CRC / SD:DELete may take?
- * Character and segment rules ("..", control characters, a trailing '.') are
- * SdOperand_ValidatePath's, which every site runs as well; SdOperand_Accept()
- * is the two together, in the order the sites run them.
- */
-static inline bool SdOperand_ShapeOk(const char *p, size_t len)
-{
-    size_t i;
-    unsigned bucket;
-
-    if (p == NULL || len == 0u || len > SD_OPERAND_MAX) {
-        return false;
-    }
-    if (len <= SD_OPERAND_LEGACY_MAX) {
-        return true;                /* unchanged from before #1386 */
-    }
-    /* Past the old limit: only what the device writes. */
-    for (i = 0u; i < len; i++) {
-        if (p[i] == '\\') {
-            return false;
-        }
-    }
-    if (memchr(p, '/', len) == NULL) {
-        return len <= SD_OPERAND_LEAF_MAX;          /* <leaf> */
-    }
-    /* P###/<leaf> */
-    if (p[0] != 'P' || p[4] != '/') {
-        return false;
-    }
-    bucket = 0u;
-    for (i = 1u; i <= 3u; i++) {
-        if (p[i] < '0' || p[i] > '9') {
-            return false;
-        }
-        bucket = (bucket * 10u) + (unsigned)(p[i] - '0');
-    }
-    if (bucket == 0u || bucket > SD_OPERAND_BUCKET_MAX) {
-        return false;
-    }
-    /* The leaf: non-empty (guaranteed by len > 40, stated anyway) and a single
-     * segment. Its length is at most SD_OPERAND_MAX - 5 = SD_OPERAND_LEAF_MAX. */
-    if (len <= SD_OPERAND_BUCKET_SEG_LEN
-        || memchr(p + SD_OPERAND_BUCKET_SEG_LEN, '/',
-                  len - SD_OPERAND_BUCKET_SEG_LEN) != NULL) {
-        return false;
-    }
-    return true;
-}
+/* The longest operand: a bucketed split part of the longest SD:FILE name.
+ * Sizes the settings' opFile. */
+#define SD_OPERAND_MAX  (SD_OPERAND_BUCKET_SEG_MAX + SD_OPERAND_LEGACY_MAX \
+                         + SD_OPERAND_SPLIT_SUFFIX_MAX)
 
 /* #612: shared validation for SCPI-provided SD file/directory names.
  * The FS root is the card itself, so exposure is bounded, but '..' can
@@ -197,10 +144,12 @@ static inline bool SdOperand_ValidatePath(const char *p, size_t len,
 }
 
 /* What SD:GET, SD:CRC and SD:DELete accept as a file operand, after the
- * configured-directory strip: the shape, then the path rules. */
+ * configured-directory strip: a length of 1..SD_OPERAND_MAX, then the path
+ * rules -- the two checks the three sites make, in their order. */
 static inline bool SdOperand_Accept(const char *p, size_t len)
 {
-    return SdOperand_ShapeOk(p, len) && SdOperand_ValidatePath(p, len, true);
+    return len > 0u && len <= SD_OPERAND_MAX
+           && SdOperand_ValidatePath(p, len, true);
 }
 
 #endif /* SD_OPERAND_H */

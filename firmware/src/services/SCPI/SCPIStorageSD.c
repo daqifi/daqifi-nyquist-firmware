@@ -33,7 +33,7 @@
 #include "Util/SdManifest.h"
 #include "Util/SdDefaultName.h"   /* #1426: SdFile_DefaultRestorable */
 #include "Util/SdReplyFraming.h"   /* #1399: listing timeout framing */
-#include "Util/SdOperand.h"        /* #1386: operand shape + path rules */
+#include "Util/SdOperand.h"        /* #1386: operand limit + path rules */
 #include "services/streaming.h"
 #include "SCPIInterface.h"
 #include "../sd_card_services/sd_card_manager.h"
@@ -1639,8 +1639,8 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
     }
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
-    /* #1386: up to the longest path the device writes, and only its shapes. */
-    if (!SdOperand_ShapeOk(pBuff, fileLen)) {
+    /* #1386: up to the longest path the device writes (SD_OPERAND_MAX). */
+    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
@@ -1964,12 +1964,12 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     }
 
     if (fileLen > 0) {
-        /* #1386: up to the longest path the device writes, and only its
-         * shapes. This refusal used to push nothing, so libscpi answered a
-         * generic -200 and nothing said why; it is -224 like CRC and DELete. */
-        if (!SdOperand_ShapeOk(pBuff, fileLen)) {
+        /* #1386: up to the longest path the device writes (SD_OPERAND_MAX).
+         * This refusal used to push nothing, so libscpi answered a generic
+         * -200 and nothing said why; it is -224 like CRC and DELete. */
+        if (fileLen > SD_OPERAND_MAX) {
             sd_card_manager_ReleaseClaim();  /* #829 release */
-            LOG_E("SD:GET - file operand refused: %u chars (max %u) or not a name the device writes",
+            LOG_E("SD:GET - file operand too long: %u chars, max %u",
                   (unsigned)fileLen, (unsigned)SD_OPERAND_MAX);
             SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
             result = SCPI_RES_ERR;
@@ -3770,11 +3770,10 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
      * GET/CRC round-trip, leaving DELETE the odd one out (audit #749). */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
 
-    /* #1386: up to the longest path the device writes, and only its shapes --
-     * DELete is destructive, so past the old 40 nothing but "<leaf>" and
-     * "P###/<leaf>" is reachable. */
-    if (!SdOperand_ShapeOk(pBuff, fileLen)) {
-        LOG_E("SD:DELete - file operand refused: %u chars (max %u) or not a name the device writes",
+    /* #1386: up to the longest path the device writes (SD_OPERAND_MAX). The
+     * path rules below, not the length, keep DELete inside the tree. */
+    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {
+        LOG_E("SD:DELete - file operand length %u, must be 1..%u",
               (unsigned)fileLen, (unsigned)SD_OPERAND_MAX);
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         result = SCPI_RES_ERR;

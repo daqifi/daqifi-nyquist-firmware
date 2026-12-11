@@ -821,18 +821,51 @@ $(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefau
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DEFNAME1366_BIN) test_1366_default_name.c
 
 # #1386: the file operand SD:GET, SD:CRC and SD:DELete accept. Compiles the
-# REAL Util/SdOperand.h (shape test, path rules, and the two together).
-# check_1386_operand_wiring.py runs in the recipe and pins that the three
-# sites test the shape after the directory strip and before the path rules and
-# the opFile copy, that GET's refusal pushes -224, that opFile and the
+# REAL Util/SdOperand.h against the REAL naming code: sd_leafExtension,
+# extractBaseFilename, sd_BuildBucketPath and generateFilename are spliced out
+# of sd_card_manager.c, and the limits they are driven to (name length, split
+# cap, bucket count, bucket prefix) out of the manager's own #defines. Each
+# function and each #define must be found exactly once, so a rename or a second
+# copy fails the build instead of testing a stale rule. The test then checks
+# that every name the device can write is accepted.
+# check_1386_operand_wiring.py runs in the recipe and pins that the three sites
+# compare against SD_OPERAND_MAX after the directory strip and before the path
+# rules and the opFile copy, that GET's refusal pushes -224, that opFile and the
 # manager's INIT check use SD_OPERAND_MAX, and the constant asserts.
 OPERAND1386_BIN := run_1386_tests
+OPERAND1386_GEN := gen_1386_names.h
+OPERAND1386_DGEN := gen_1386_defs.h
+OPERAND1386_HDR := ../../firmware/src/services/sd_card_services/sd_card_manager.h
+OPERAND1386_FNS := 'static const char* sd_leafExtension(const char* path) {' \
+                   'static void extractBaseFilename(const char* filename) {' \
+                   'static bool sd_BuildBucketPath(char* out, size_t outLen, const char* dir,' \
+                   'static void generateFilename(char* outPath, size_t maxLen, uint32_t counter,'
+OPERAND1386_DEFS := '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_SPLIT_FILES' \
+                    '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_DIR_FILES' \
+                    '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_BUCKET' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_BUCKET_PREFIX'
 
-$(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand.h check_1386_operand_wiring.py ../../firmware/src/services/SCPI/SCPIStorageSD.c ../../firmware/src/services/sd_card_services/sd_card_manager.c ../../firmware/src/services/sd_card_services/sd_card_manager.h $(RECIPES)
+$(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand.h $(FW_UTIL)/SdManifest.h check_1386_operand_wiring.py ../../firmware/src/services/SCPI/SCPIStorageSD.c $(SD_MGR_SRC) $(OPERAND1386_HDR) $(RECIPES)
 	@python3 check_1386_operand_wiring.py --self-test >/dev/null \
 	  || { python3 check_1386_operand_wiring.py --self-test; exit 1; }
 	@python3 check_1386_operand_wiring.py >/dev/null \
 	  || { python3 check_1386_operand_wiring.py; exit 1; }
+	@: > $(OPERAND1386_GEN); : > $(OPERAND1386_DGEN); \
+	 for d in $(OPERAND1386_DEFS); do \
+	   src=$${d%%:*}; name=$${d#*:}; \
+	   n=`tr -d '\r' < $$src | grep -cE "^#define $$name[[:space:]]"`; \
+	   test "$$n" = 1 || { echo "ERROR: '#define $$name' found $$n time(s) in $$src"; : > $(OPERAND1386_DGEN); exit 1; }; \
+	   tr -d '\r' < $$src | grep -E "^#define $$name[[:space:]]" >> $(OPERAND1386_DGEN); \
+	 done; \
+	 for f in $(OPERAND1386_FNS); do \
+	   n=`tr -d '\r' < $(SD_MGR_SRC) | grep -cxF "$$f"`; \
+	   test "$$n" = 1 || { echo "ERROR: '$$f' found $$n time(s) in $(SD_MGR_SRC)"; : > $(OPERAND1386_GEN); exit 1; }; \
+	   body=`tr -d '\r' < $(SD_MGR_SRC) | awk -v f="$$f" '$$0 == f { p = 1 } p { print } p && /^}/ { p = 0 }'`; \
+	   last=`printf '%s\n' "$$body" | tail -1 | tr -d '[:space:]'`; \
+	   test "$$last" = "}" || { echo "ERROR: '$$f' did not end in '}'"; : > $(OPERAND1386_GEN); exit 1; }; \
+	   printf '%s\n' "$$body" >> $(OPERAND1386_GEN); \
+	 done
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(OPERAND1386_BIN) test_1386_sd_operand.c
 
 # #1427: the ENAble:VOLTage:DC <mask> range. Compiles the REAL
@@ -9665,7 +9698,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

@@ -101,10 +101,8 @@ _Static_assert(offsetof(SYS_FS_FSTAT, lfname) >= sizeof(FILINFO),
 #define SD_CARD_MANAGER_MAX_BUCKET         SD_CARD_MANAGER_MAX_DIR_FILES
 /* #1386: Util/SdOperand.h restates these to bound what SD:GET / SD:CRC /
  * SD:DELete accept; a change here must change it too. */
-_Static_assert(SD_OPERAND_BUCKET_MAX == SD_CARD_MANAGER_MAX_BUCKET,
-               "SdOperand.h bucket range != SD_CARD_MANAGER_MAX_BUCKET");
-_Static_assert(SD_CARD_MANAGER_MAX_BUCKET <= 999u,
-               "a bucket past 999 widens \"P%03u\" past SD_OPERAND_BUCKET_SEG_LEN");
+_Static_assert(SD_CARD_MANAGER_MAX_BUCKET <= 999999u,
+               "a bucket past 999999 widens \"P%03u/\" past SD_OPERAND_BUCKET_SEG_MAX");
 _Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,
                "a split counter past 9999 outgrows SD_OPERAND_SPLIT_SUFFIX_MAX");
 _Static_assert(SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX,
@@ -3789,8 +3787,8 @@ static void sd_OpenSessionManifest(void) {
      * retrieves a file -- SD:GET, SD:CRC?, SD:DELete -- validated its operand
      * against SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX (the `fileValid` check in
      * sd_card_manager_ProcessState). #1386 since raised that limit for a
-     * single-segment name to SD_OPERAND_LEAF_MAX (45, Util/SdOperand.h), so a
-     * 41-45 character manifest name is now fetchable; this gate still uses the
+     * name to SD_OPERAND_MAX (53, Util/SdOperand.h), so a 41-45 character
+     * manifest name is now fetchable; this gate still uses the
      * old 40 and refuses it. That is conservative, never unsafe, and is left
      * as it was on purpose: relaxing it changes which sessions get a manifest,
      * which is a decision for the manifest's own owners, not a side effect of
@@ -5151,9 +5149,9 @@ void sd_card_manager_ProcessState() {
                 if (!SdManifest_NameIsUsable(nameOperand)) {
                     /* Remedy FIRST: Logger truncates the TAIL at 125 B
                      * (Logger.c), so the actionable half must survive a long
-                     * name. 62 fixed bytes + a 50-byte name = 112 worst case
+                     * name. 62 fixed bytes + a 53-byte name = 115 worst case
                      * (#1386: an operand name is up to SD_OPERAND_MAX). */
-                    /* log_budget: max=50 -- SD_OPERAND_MAX (opFile; file is 40) */
+                    /* log_budget: max=53 -- SD_OPERAND_MAX (opFile; file is 40) */
                     LOG_E("[SD1124] notafile '%s' ends in a separator",
                           nameOperand);
                     gSDCardData.writeRefuseReason = SD_REFUSE_NAME_NOT_A_FILE;

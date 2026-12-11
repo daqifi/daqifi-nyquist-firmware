@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """#1386: pin how the SD file operand is wired to Util/SdOperand.h.
 
-test_1386_sd_operand.c tests the predicates. This checks the firmware runs
-them where the guarantee depends on it:
+test_1386_sd_operand.c tests the limit and the path rules against the real
+naming code. This checks the firmware applies them where the guarantee
+depends on it:
 
   S  SCPI_StorageSDCrcStart, SCPI_StorageSDGetData, SCPI_StorageSDDelete each
-     test SdOperand_ShapeOk(pBuff, fileLen) AFTER the configured-directory
-     strip and BEFORE both the path rules (SD_ValidatePathParam) and the copy
-     into opFile, and none of them still compares the operand against the old
+     refuse `fileLen > SD_OPERAND_MAX` AFTER the configured-directory strip
+     and BEFORE both the path rules (SD_ValidatePathParam) and the copy into
+     opFile, and none of them still compares the operand against the old
      40-character SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX.
-  G  SD:GET's shape refusal releases its claim and pushes -224 (it used to
+  G  SD:GET's length refusal releases its claim and pushes -224 (it used to
      push nothing, leaving libscpi's generic -200).
   V  SD_ValidatePathParam is the header's SdOperand_ValidatePath and nothing
      else, so the host test compiles the rules the device runs.
@@ -36,7 +37,7 @@ SITES = {
     'GET': 'scpi_result_t SCPI_StorageSDGetData(scpi_t * context)',
     'DELete': 'scpi_result_t SCPI_StorageSDDelete(scpi_t * context)',
 }
-SHAPE = 'SdOperand_ShapeOk(pBuff, fileLen)'
+LIMIT = 'fileLen > SD_OPERAND_MAX'
 STRIP = 'SD_StripConfiguredDir(pBuff, &fileLen'
 VALID = 'SD_ValidatePathParam(pBuff, fileLen, true)'
 COPY = 'memcpy(pSDCardRuntimeConfig->opFile, pBuff, fileLen)'
@@ -79,32 +80,32 @@ def check(scpi_text, mgr_text, hdr_text):
         if b is None:
             errs.append(f'S: {name}: function not found')
             continue
-        if b.count(SHAPE) != 1:
-            errs.append(f'S: {name}: SdOperand_ShapeOk(pBuff, fileLen) is not tested exactly once')
+        if b.count(LIMIT) != 1:
+            errs.append(f'S: {name}: fileLen > SD_OPERAND_MAX is not tested exactly once')
             continue
-        pos = {k: b.find(v) for k, v in (('strip', STRIP), ('shape', SHAPE),
+        pos = {k: b.find(v) for k, v in (('strip', STRIP), ('limit', LIMIT),
                                           ('valid', VALID), ('copy', COPY))}
         if min(pos.values()) < 0:
-            errs.append(f'S: {name}: missing one of the strip / shape / path rules / opFile copy')
-        elif not (pos['strip'] < pos['shape'] < pos['valid'] < pos['copy']):
-            errs.append(f'S: {name}: not strip, then shape, then path rules, then the opFile copy')
+            errs.append(f'S: {name}: missing one of the strip / limit / path rules / opFile copy')
+        elif not (pos['strip'] < pos['limit'] < pos['valid'] < pos['copy']):
+            errs.append(f'S: {name}: not strip, then limit, then path rules, then the opFile copy')
         if 'SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX' in re.sub(
                 r'snprintf\(pSDCardRuntimeConfig->opFile[^;]*;', '', b):
             errs.append(f'S: {name}: still compares against the old 40-character limit')
-        if not re.search(r'if \(!SdOperand_ShapeOk\(pBuff, fileLen\)\) \{', b):
-            errs.append(f'S: {name}: the shape test is not a refusal branch')
+        if not re.search(r'if \((?:fileLen == 0 \|\| )?fileLen > SD_OPERAND_MAX\) \{', b):
+            errs.append(f'S: {name}: the length test is not a refusal branch')
 
     g = body(s, SITES['GET'])
     if g is not None:
-        mm = re.search(r'if \(!SdOperand_ShapeOk\(pBuff, fileLen\)\) \{(.*?)goto __exit_point;', g, re.S)
+        mm = re.search(r'if \(fileLen > SD_OPERAND_MAX\) \{(.*?)goto __exit_point;', g, re.S)
         if not mm:
-            errs.append('G: GET has no shape refusal that exits')
+            errs.append('G: GET has no length refusal that exits')
         else:
             br = mm.group(1)
             if 'sd_card_manager_ReleaseClaim();' not in br:
-                errs.append('G: GET\'s shape refusal does not release its claim')
+                errs.append('G: GET\'s length refusal does not release its claim')
             if 'SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);' not in br:
-                errs.append('G: GET\'s shape refusal does not push -224')
+                errs.append('G: GET\'s length refusal does not push -224')
 
     v = body(s, 'static bool SD_ValidatePathParam(const char *p, size_t len, bool isFileName)')
     if v is None or re.sub(r'\s+', ' ', v).strip() != '{ return SdOperand_ValidatePath(p, len, isFileName); }':
@@ -116,8 +117,7 @@ def check(scpi_text, mgr_text, hdr_text):
     if not re.search(r'strlen\(opName\) <= \(isTransientOp\s*\?\s*\(size_t\)SD_OPERAND_MAX\s*'
                      r':\s*\(size_t\)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX\)', m):
         errs.append('M: the INIT name check does not let an operand reach SD_OPERAND_MAX')
-    for a in (r'SD_OPERAND_BUCKET_MAX == SD_CARD_MANAGER_MAX_BUCKET',
-              r'SD_CARD_MANAGER_MAX_BUCKET <= 999u',
+    for a in (r'SD_CARD_MANAGER_MAX_BUCKET <= 999999u',
               r'SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999',
               r'SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX'):
         if not re.search(r'_Static_assert\(' + re.escape(a), m):
@@ -127,24 +127,24 @@ def check(scpi_text, mgr_text, hdr_text):
 
 MUTANTS = [
     # (label, file, old, new) -- each must make check() fail
-    ('CRC drops the shape test', 'scpi',
-     'if (!SdOperand_ShapeOk(pBuff, fileLen)) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        return SCPI_RES_ERR;\n    }\n    if (!SD_ValidatePathParam(pBuff, fileLen, true)) {   /* #612: CRC',
-     'if (fileLen == 0 || fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        return SCPI_RES_ERR;\n    }\n    if (!SD_ValidatePathParam(pBuff, fileLen, true)) {   /* #612: CRC'),
+    ('CRC reverts to the 40 limit', 'scpi',
+     '    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        return SCPI_RES_ERR;',
+     '    if (fileLen == 0 || fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        return SCPI_RES_ERR;'),
     ('DELete reverts to the 40 limit', 'scpi',
-     '    if (!SdOperand_ShapeOk(pBuff, fileLen)) {\n        LOG_E("SD:DELete',
+     '    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {\n        LOG_E("SD:DELete',
      '    if (fileLen == 0 || fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {\n        LOG_E("SD:DELete'),
     ('GET reverts to the 40 limit', 'scpi',
-     '        if (!SdOperand_ShapeOk(pBuff, fileLen)) {\n            sd_card_manager_ReleaseClaim();',
+     '        if (fileLen > SD_OPERAND_MAX) {\n            sd_card_manager_ReleaseClaim();',
      '        if (fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {\n            sd_card_manager_ReleaseClaim();'),
     ('GET pushes no error', 'scpi',
      '(unsigned)fileLen, (unsigned)SD_OPERAND_MAX);\n            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);',
      '(unsigned)fileLen, (unsigned)SD_OPERAND_MAX);'),
     ('GET keeps the claim', 'scpi',
-     '        if (!SdOperand_ShapeOk(pBuff, fileLen)) {\n            sd_card_manager_ReleaseClaim();  /* #829 release */',
-     '        if (!SdOperand_ShapeOk(pBuff, fileLen)) {'),
-    ('DELete tests the shape after the path rules', 'scpi',
-     '    if (!SdOperand_ShapeOk(pBuff, fileLen)) {\n        LOG_E("SD:DELete',
-     '    if (!SD_ValidatePathParam(pBuff, fileLen, true) && !SdOperand_ShapeOk(pBuff, fileLen)) {\n        LOG_E("SD:DELete'),
+     '        if (fileLen > SD_OPERAND_MAX) {\n            sd_card_manager_ReleaseClaim();  /* #829 release */',
+     '        if (fileLen > SD_OPERAND_MAX) {'),
+    ('DELete tests the length after the path rules', 'scpi',
+     '    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {\n        LOG_E("SD:DELete',
+     '    if (!SD_ValidatePathParam(pBuff, fileLen, true) && (fileLen == 0 || fileLen > SD_OPERAND_MAX)) {\n        LOG_E("SD:DELete'),
     ('the validator wrapper adds a rule', 'scpi',
      '    return SdOperand_ValidatePath(p, len, isFileName);',
      '    return (len <= 40u) && SdOperand_ValidatePath(p, len, isFileName);'),
@@ -155,7 +155,7 @@ MUTANTS = [
      '? (size_t)SD_OPERAND_MAX',
      '? (size_t)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX'),
     ('bucket assert dropped', 'mgr',
-     '_Static_assert(SD_OPERAND_BUCKET_MAX == SD_CARD_MANAGER_MAX_BUCKET,',
+     '_Static_assert(SD_CARD_MANAGER_MAX_BUCKET <= 999999u,',
      '_Static_assert(1,'),
     ('split assert dropped', 'mgr',
      '_Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,',
