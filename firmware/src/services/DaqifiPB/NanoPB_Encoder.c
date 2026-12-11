@@ -1194,9 +1194,15 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
             case DaqifiOutMessage_host_name_tag:
             {
                 wifi_manager_settings_t* wifiSettings = &state->wifiSettings;
-                size_t len = min(strlen(wifiSettings->hostName), WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN);
-                memcpy(message.host_name, wifiSettings->hostName, len);
-                message.host_name[len] = '\0';
+                // #1351: the bare default host name, as the WINC will suffix
+                // it, written straight into the field (no stack buffer).
+                const char *host = wifi_manager_ReportedName(wifiSettings->hostName,
+                        message.host_name, sizeof(message.host_name));
+                if (host != message.host_name) {
+                    size_t len = min(strlen(host), WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN);
+                    memcpy(message.host_name, host, len);
+                    message.host_name[len] = '\0';
+                }
                 break;
             }
             case DaqifiOutMessage_device_port_tag:
@@ -1219,11 +1225,17 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
             case DaqifiOutMessage_ssid_tag:
             {
                 wifi_manager_settings_t* wifiSettings = &state->wifiSettings;
-                // #1266: leave the field empty while the MAC suffix is pending.
-                size_t len = wifi_manager_IsDefaultSsidSuffixPending(wifiSettings->ssid) ? 0 :
-                        min(strlen(wifiSettings->ssid), WDRV_WINC_MAX_SSID_LEN);
-                memcpy(message.ssid, wifiSettings->ssid, len);
-                message.ssid[len] = '\0';
+                // #1266/#1351: report the name the WINC will use (see
+                // wifi_manager_ReportedName), empty before the MAC is known.
+                // The suffixed form is written straight into the field: no
+                // stack buffer, since streaming_Task runs this encoder too.
+                const char *ssid = wifi_manager_ReportedName(wifiSettings->ssid,
+                        message.ssid, sizeof(message.ssid));
+                if (ssid != message.ssid) {
+                    size_t len = min(strlen(ssid), WDRV_WINC_MAX_SSID_LEN);
+                    memcpy(message.ssid, ssid, len);
+                    message.ssid[len] = '\0';
+                }
 
                 break;
             }

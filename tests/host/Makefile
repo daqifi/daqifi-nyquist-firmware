@@ -9636,12 +9636,13 @@ check-885-savecal-claim: check_885_savecal_claim_guard.py \
 	@python3 check_885_savecal_claim_guard.py >/dev/null \
 	  || { python3 check_885_savecal_claim_guard.py; exit 1; }
 
-# #1266: the "MAC suffix applied" flag must be cleared everywhere the suffix
-# stops being in force (BootInit, and the DEINIT that closes the WINC), and
-# set only where it is applied. wifi_manager.c is not host-includable, so this
-# pins the COMPLETE WRITER SET in the real source (comments stripped) and
-# proves its own mutants: dropping either clear, dropping the set, adding a
-# fourth writer.
+# #1266/#1351: the default name "DAQiFi" is reported as the suffixed name the
+# WINC will use ("" before the MAC is known), on every interface. Pins the
+# writer set of the cached MAC suffix (set where the WINC applies it, scrubbed
+# at boot, NOT cleared where the WINC closes), its critical sections, and that
+# LAN:SSID?, LAN:HOST?, SYSInfoPB ssid/host_name and SYSTem:INFo? all report
+# through wifi_manager_ReportedName. Not host-includable, so the real sources
+# are read (comments stripped) and the check proves its own mutants.
 # #1124 r40 finding 1: the structure test_1124_overwrite_gate.c's
 # `ownershipOutlivesHandle` model rests on, pinned against the real source
 # (comments stripped). --self-test first: each pin must kill its mutant.
@@ -9691,13 +9692,17 @@ check-1368-inspector-visible: check_1368_inspector_visible.py $(SD_MANAGER_SRC) 
 	@python3 check_1368_inspector_visible.py $(SD_MANAGER_SRC)
 
 .PHONY: check-1266-suffix-flag
-check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) $(RECIPES)
+CHECK1266_SRCS = --src $(WIFI_MGR_SRC) --scpilan $(SCPILAN1266_SRC) \
+                 --pbenc $(NANOPB_ENC_SRC) --iface $(SCPI_IFACE_SRC)
+SCPILAN1266_SRC := ../../firmware/src/services/SCPI/SCPILAN.c
+check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
+                        $(SCPILAN1266_SRC) $(NANOPB_ENC_SRC) $(SCPI_IFACE_SRC) $(RECIPES)
 	@python3 check_1266_default_suffix_flag.py --self-test >/dev/null \
 	  || { python3 check_1266_default_suffix_flag.py --self-test; exit 1; }
-	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) >/dev/null \
-	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC); exit 1; }
-	@python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants >/dev/null \
-	  || { python3 check_1266_default_suffix_flag.py --src $(WIFI_MGR_SRC) --mutants; exit 1; }
+	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS); exit 1; }
+	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants >/dev/null \
+	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants; exit 1; }
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \

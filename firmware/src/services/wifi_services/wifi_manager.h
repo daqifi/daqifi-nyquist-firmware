@@ -183,12 +183,22 @@ extern "C" {
      */
     bool wifi_manager_IsWiFiConnected(void);
 
+    /** Buffer size wifi_manager_ReportedName needs: "DAQiFi-XXXX" + NUL. */
+#define WIFI_MANAGER_REPORTED_NAME_LEN 12
+
     /**
-     * @brief True while @p ssid is the unsuffixed default "DAQiFi" and the MAC
-     *        suffix has not been applied yet (#1266). Such a value is not what
-     *        the AP uses, so reporters must not present it as the SSID.
+     * @brief The name to report for a runtime SSID or host name (#1351).
+     *
+     * A value of exactly the default "DAQiFi" is never what the WINC uses: its
+     * next start appends the MAC suffix. It is reported as that name,
+     * "DAQiFi-XXXX", written to @p buf, or as "" while the MAC has not been
+     * read since boot (#1266). Any other value is returned unchanged.
+     *
+     * @param buf    at least WIFI_MANAGER_REPORTED_NAME_LEN bytes; used only
+     *               for the suffixed form
+     * @return @p name, @p buf or "" -- never NULL
      */
-    bool wifi_manager_IsDefaultSsidSuffixPending(const char *ssid);
+    const char *wifi_manager_ReportedName(const char *name, char *buf, size_t bufLen);
 
     /**
      * Fine-grained WiFi link state (#951).

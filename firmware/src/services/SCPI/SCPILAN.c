@@ -485,12 +485,12 @@ scpi_result_t SCPI_LANSsidGet(scpi_t * context) {
     wifi_manager_settings_t * pWifiSettings = BoardRunTimeConfig_Get(
             BOARDRUNTIME_WIFI_SETTINGS);
 
-    // #1266: report nothing rather than the unsuffixed default while the MAC
-    // suffix is pending.
+    // #1266/#1351: the bare default is reported as the suffixed name the
+    // WINC will use, or as nothing before the MAC is known.
+    char nameBuf[WIFI_MANAGER_REPORTED_NAME_LEN];
     return SCPI_LANStringGetImpl(
             context,
-            wifi_manager_IsDefaultSsidSuffixPending(pWifiSettings->ssid) ?
-                    "" : pWifiSettings->ssid);
+            wifi_manager_ReportedName(pWifiSettings->ssid, nameBuf, sizeof(nameBuf)));
 }
 
 scpi_result_t SCPI_LANSsidSet(scpi_t * context) {
@@ -1735,8 +1735,10 @@ scpi_result_t SCPI_LANSettingsFactoryLoad(scpi_t * context) {
 scpi_result_t SCPI_LANHostnameGet(scpi_t * context) {
     wifi_manager_settings_t *pWifi = BoardRunTimeConfig_Get(
             BOARDRUNTIME_WIFI_SETTINGS);
+    char nameBuf[WIFI_MANAGER_REPORTED_NAME_LEN];
+    // #1351: the bare default host name is reported as the suffixed one.
     const char *host = (pWifi != NULL && pWifi->hostName[0] != '\0')
-            ? pWifi->hostName
+            ? wifi_manager_ReportedName(pWifi->hostName, nameBuf, sizeof(nameBuf))
             : DEFAULT_NETWORK_HOST_NAME;
     SCPI_LANStringGetImpl(context, host);
     return SCPI_RES_OK;
