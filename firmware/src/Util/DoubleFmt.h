@@ -42,7 +42,7 @@
  * against Python's correctly rounded formatting over more than a million
  * values.
  *
- * THE WIRE POLICY, and why it equals the old one. Let d be Ryu's shortest
+ * THE WIRE POLICY, and where it differs from the old one. Let d be Ryu's shortest
  * digits for `v`, k their count and x the decimal exponent of the first digit.
  * The text is `d` laid out as C's "%.Pg" would lay out a P-digit number, with
  * P = max(15, k), trailing zeros removed as %g removes them. The old policy
@@ -61,8 +61,11 @@
  *     sign), spread from 2^-1017 to 2^976 and including ordinary magnitudes
  *     (2^-24 = 5.9604644775390625e-08 is one), where the old policy fell
  *     through to 17 digits and this gives Ryu's 16 ("5.960464477539063e-08").
- *     Both texts read back exactly; this one is shorter. tests/host pins
- *     that set, member by member.
+ *     Here the two policies give DIFFERENT text, so "equals the old policy"
+ *     is NOT true for these 92 values. Both texts read back exactly; this one
+ *     is shorter. On the device's own strtod both the 16-digit and the old
+ *     17-digit text of all 92 were written through CHANCALB and read back
+ *     bit-exact (NQ1, 2026-12-11). tests/host pins the set, member by member.
  *   - Subnormals: the k <= 15 argument needs a full 53-bit significand, which
  *     a subnormal does not have, so the old policy would print 15 digits
  *     where Ryu prints fewer (5e-324, not 4.94065645841247e-324). See
