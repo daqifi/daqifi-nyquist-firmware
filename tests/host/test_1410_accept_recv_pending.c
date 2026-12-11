@@ -168,6 +168,43 @@ TEST(a_stale_session_recv_reply_is_discarded_and_counted) {
     ASSERT_EQ(gu32DaqifiRecvSessionDiscards, 1u);  /* a matching one is not */
 }
 
+/* #1428 r9 audit: STATS:CLEar zeroes the count from a higher-priority task,
+ * so its ++ must run inside a critical section -- a plain ++ preempted
+ * between its load and store undoes the clear. A C statement cannot be split
+ * here, so the row pins the guarantee itself: the count rises only between an
+ * OSAL_CRIT_Enter and its Leave, and never outside one. */
+static unsigned gCritDepth1428, gRoseInside, gRoseOutside;
+static uint32_t gAtEnter, gLastSeen;
+static void crit_hook(int entering)
+{
+    if (entering) {
+        if (gu32DaqifiRecvSessionDiscards != gLastSeen) gRoseOutside++;
+        gAtEnter = gu32DaqifiRecvSessionDiscards;
+        gCritDepth1428++;
+    } else {
+        gCritDepth1428--;
+        if (gu32DaqifiRecvSessionDiscards != gAtEnter) gRoseInside++;
+    }
+    gLastSeen = gu32DaqifiRecvSessionDiscards;
+}
+
+TEST(the_discard_count_rises_only_inside_a_critical_section) {
+    fresh();
+    gCritDepth1428 = gRoseInside = gRoseOutside = 0;
+    gAtEnter = gLastSeen = 0;
+    osal_crit_hook = crit_hook;
+    winc_accepts(1);
+    uint16_t sessA = gastrSockets[1].u16SessionID;
+    ASSERT_EQ(recv(1, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
+    winc_accepts(1);
+    winc_recv_completes(1, sessA);            /* counted: one discard */
+    osal_crit_hook = 0;
+    ASSERT_EQ(gu32DaqifiRecvSessionDiscards, 1u);
+    ASSERT_EQ(gRoseInside, 1u);               /* inside a section ... */
+    ASSERT_EQ(gRoseOutside, 0u);              /* ... and never outside one */
+    ASSERT_EQ(gCritDepth1428, 0u);            /* every Enter has its Leave */
+}
+
 /* The CHIP-SIDE remainder, pinned so it cannot be claimed fixed by accident:
  * a re-arm for A that the WINC task services BEFORE it learns of the reuse
  * (A's receive completed, A's generation still current) carries A's session;
@@ -193,6 +230,7 @@ int main(void) {
     RUN(a_fresh_entry_after_shutdown_arms_a_receive_as_before);
     RUN(a_second_recv_while_one_is_outstanding_still_sends_nothing);
     RUN(a_stale_session_recv_reply_is_discarded_and_counted);
+    RUN(the_discard_count_rises_only_inside_a_critical_section);
     RUN(residual_a_recv_before_the_handler_still_carries_the_old_session);
     return TEST_SUMMARY();
 }

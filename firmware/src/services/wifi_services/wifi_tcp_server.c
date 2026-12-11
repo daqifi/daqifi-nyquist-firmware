@@ -305,6 +305,11 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
     // the length without blocking, and this task cannot run in the middle
     // of it, so a byte is either consumed there or counted here, never both.
     size_t discarded = 0;
+    // #1428 r9 audit: the adoption is COUNTED inside this section too.
+    // STATS:CLEar zeroes acceptAdopted from the higher-priority SCPI task, so
+    // a plain ++ outside it could be preempted between its load and store and
+    // undo that clear (docs/MCU_REFERENCE.md: a read-modify-write needs a
+    // critical section).
     taskENTER_CRITICAL();
     held = gpServerData->client.clientSocket;
     adopt = (held >= 0 && held == sock);
@@ -312,6 +317,7 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         gpServerData->client.clientSocket = -1;
         discarded = gpServerData->client.readBufferLength;
         gpServerData->client.readBufferLength = 0;
+        gpServerData->acceptAdopted++;
     }
     taskEXIT_CRITICAL();
     if (adopt) {
@@ -319,7 +325,6 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         // gone at the chip. The slot is already clear, so CloseClientSocket
         // resets the buffers without calling shutdown() on the number the new
         // connection now owns.
-        gpServerData->acceptAdopted++;  // #1428: single writer, as acceptRefused
         LOG_I("TCP: accept reused held sock=%d: old client gone, adopting; "
               "%u rx bytes discarded (#1410)",
               (int) sock, (unsigned) discarded);

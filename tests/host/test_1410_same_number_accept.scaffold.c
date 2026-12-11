@@ -91,8 +91,15 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
  * task (pri 1) except inside a critical section, so PREEMPT does nothing at
  * depth > 0. When armed at point N, it runs the watchdog's close there. */
 static int gCritDepth, gPreemptN, gPreemptAt;
-__attribute__((unused)) static void taskENTER_CRITICAL(void) { gCritDepth++; }
-__attribute__((unused)) static void taskEXIT_CRITICAL(void) { gCritDepth--; }
+/* #1428 r9 audit: STATS:CLEar zeroes acceptAdopted from the higher-priority
+ * SCPI task, so the adoption's ++ must lie inside a critical section. The
+ * stubs record whether the count rose between an enter and its exit. */
+static uint32_t gAdoptedAtEnter;
+static int gAdoptedRoseInside;
+__attribute__((unused)) static void taskENTER_CRITICAL(void)
+{ if (gCritDepth++ == 0) gAdoptedAtEnter = gServer.acceptAdopted; }
+__attribute__((unused)) static void taskEXIT_CRITICAL(void)
+{ if (--gCritDepth == 0 && gServer.acceptAdopted != gAdoptedAtEnter) gAdoptedRoseInside++; }
 #define STALE_TICK 7u   /* the old client's expired activity stamp */
 /* wifi_manager_ServiceConsoleIdleTimeout, reduced to its decision: a held
  * client whose stamp is still the expired one is closed. */
@@ -195,6 +202,14 @@ TEST(a_same_number_accept_adopts_the_new_connection_without_shutdown) {
     ASSERT_EQ(gServer.client.lastActivityTick, 4242u);
 }
 
+TEST(an_adoption_is_counted_inside_the_critical_section) {
+    hold(1, 5);
+    gAdoptedRoseInside = 0;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.acceptAdopted, 1u);
+    ASSERT_EQ(gAdoptedRoseInside, 1);         /* the ++ ran inside it */
+}
+
 TEST(a_same_number_accept_resets_the_old_clients_buffers) {
     hold(1, 5);
     ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
@@ -277,6 +292,7 @@ TEST(pre_existing_twin_a_watchdog_before_the_accept_still_publishes_it) {
 
 int main(void) {
     RUN(a_same_number_accept_adopts_the_new_connection_without_shutdown);
+    RUN(an_adoption_is_counted_inside_the_critical_section);
     RUN(a_same_number_accept_resets_the_old_clients_buffers);
     RUN(a_same_number_accept_under_a_busy_write_mutex_defers_the_reset);
     RUN(a_different_number_accept_is_refused_as_before);

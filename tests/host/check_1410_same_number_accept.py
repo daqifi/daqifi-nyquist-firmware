@@ -44,7 +44,10 @@ TAKE = ("        discarded = gpServerData->client.readBufferLength;\n"
         "        gpServerData->client.readBufferLength = 0;\n")
 SECTION_END = ("    }\n"
                "    taskEXIT_CRITICAL();\n")
-SECTION = TAKE + SECTION_END
+# #1428 r9 audit: the adoption is counted inside the same section, so a
+# STATS:CLEar on the higher-priority SCPI task cannot be undone by it.
+COUNT = "        gpServerData->acceptAdopted++;\n"
+SECTION = TAKE + COUNT + SECTION_END
 RESET = ("              (int) sock, (unsigned) discarded);\n"
          "        wifi_tcp_server_CloseClientSocket();\n")
 MUTANTS = (
@@ -70,7 +73,7 @@ MUTANTS = (
      "a_different_number_accept_is_refused_as_before"),
     # #1428: WifiAcceptAdopted counts adoptions, and only adoptions.
     ("adopt_not_counted",
-     "        gpServerData->acceptAdopted++;  // #1428: single writer, as acceptRefused\n",
+     COUNT,
      "",
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
     ("refusal_counted_as_adoption",
@@ -106,7 +109,7 @@ MUTANTS = (
      "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
     ("clear_outside_the_section",
      "        gpServerData->client.clientSocket = -1;\n" + SECTION,
-     TAKE + SECTION_END +
+     TAKE + COUNT + SECTION_END +
      "    if (adopt) {\n"
      "        gpServerData->client.clientSocket = -1;\n"
      "    }\n",
@@ -119,12 +122,16 @@ MUTANTS = (
      "an_adoption_logs_how_many_received_bytes_it_discarded"),
     ("discard_count_taken_after_the_section",
      SECTION,
-     SECTION_END + "    discarded = gpServerData->client.readBufferLength;\n",
+     COUNT + SECTION_END + "    discarded = gpServerData->client.readBufferLength;\n",
      "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
     ("discard_count_not_zeroed_in_the_section",
      SECTION,
-     "        discarded = gpServerData->client.readBufferLength;\n" + SECTION_END,
+     "        discarded = gpServerData->client.readBufferLength;\n" + COUNT + SECTION_END,
      "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
+    ("adoption_counted_outside_the_section",
+     SECTION,
+     TAKE + SECTION_END + "    if (adopt) gpServerData->acceptAdopted++;\n",
+     "an_adoption_is_counted_inside_the_critical_section"),
 )
 
 # The accept handler must route every accept through AdmitAccepted and keep no

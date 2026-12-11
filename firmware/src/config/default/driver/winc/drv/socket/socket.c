@@ -42,6 +42,7 @@ INCLUDES
 #include "m2m_hif.h"
 #include "m2m_types.h"
 #include "m2m_socket_host_if.h"
+#include "osal/osal.h"  /* DAQiFi #1428: the discard count's critical section */
 
 /*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*
 MACROS
@@ -392,7 +393,16 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
                 else
                 {
                     M2M_DBG("Discard recv callback %d %d\r\n",u16SessionID , gastrSockets[sock].u16SessionID);
-                    gu32DaqifiRecvSessionDiscards++;  /* DAQiFi #1428 */
+                    {   /* DAQiFi #1428 r9 audit: STATS:CLEar zeroes this
+                         * from the higher-priority SCPI task, so the
+                         * increment is a critical section (this runs on the
+                         * WINC task: lWDRV_WINC_Tasks -> WDRV_WINC_Tasks ->
+                         * m2m_wifi_handle_events -> hif_handle_isr -> here). */
+                        OSAL_CRITSECT_DATA_TYPE cs =
+                            OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+                        gu32DaqifiRecvSessionDiscards++;
+                        OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, cs);
+                    }
                     if(u16ReadSize < u16BufferSize)
                     {
                         if(hif_receive(0, NULL, 0, 1) != M2M_SUCCESS)
