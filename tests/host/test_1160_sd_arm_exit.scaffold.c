@@ -160,8 +160,8 @@ STUB bool sd_card_manager_UpdateSettingsForStreamingLog(sd_card_manager_settings
 STUB bool sd_card_manager_WaitForCompletion(int ms) { (void)ms; gWaitCalls++; return true; }
 STUB bool sd_card_manager_WaitForCompletionPumped(int ms) { (void)ms; gWaitCalls++; return true; }
 /* #1399: ListDir clears and reads the listing's framing word (app_freertos.c). */
-STUB void sd_reply_FramingReset(void) { }
-STUB uint32_t sd_reply_Framing(void) { return 0u; }
+STUB uint32_t sd_reply_FramingReset(void) { return 1u; }
+STUB uint32_t sd_reply_Framing(uint32_t gen) { (void)gen; return 0u; }
 STUB bool sd_card_manager_GetLastOperationResult(void) { gResultCalls++; return true; }
 STUB bool sd_card_manager_GetSpaceInfo(uint64_t *f, uint64_t *t) { gResultCalls++; *f = 0; *t = 0; return true; }
 STUB void SCPI_ResultUInt64(scpi_t *c, uint64_t v) { (void)c; (void)v; gResultCalls++; }

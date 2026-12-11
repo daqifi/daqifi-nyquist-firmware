@@ -883,6 +883,40 @@ TEST(bypass_publish_after_an_attempt) {
     ASSERT_EQ(SdReplyFraming_AfterAttempt(D | O | B, marker, 0u), D | O);
     ASSERT_EQ(SdReplyFraming_AfterAttempt(D | B, marker, 0u), D);
     ASSERT_EQ(SdReplyFraming_AfterAttempt(B, marker, 0u), 0u);
+    /* The listing's generation survives every attempt. */
+    const uint32_t G = 5u << SD_REPLY_FRAMING_GEN_SHIFT;
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(G | D | B, marker, strlen(marker)), G | D | O);
+    ASSERT_EQ(SdReplyFraming_AfterAttempt(G | D | O | B, marker, 0u), G | D | O);
+}
+
+/* #1399 audit r2: the reader picks its own listing's word by generation. The
+ * audit's case: the reader slept out BUSY, the listing ended open, and a
+ * second listing reset the word -- the answer must come from `prev`. */
+TEST(bypass_reader_selects_by_generation) {
+    const uint32_t D = SD_REPLY_FRAMING_DELIVERED, O = SD_REPLY_FRAMING_LINE_OPEN,
+                   B = SD_REPLY_FRAMING_BUSY, S = SD_REPLY_FRAMING_GEN_SHIFT;
+    uint32_t f = 0xEEu;
+    /* own word, settled */
+    ASSERT_TRUE(SdReplyFraming_Settled((7u << S) | D | O, 0u, 7u, &f));
+    ASSERT_EQ(f, D | O);
+    /* own word, attempt in flight: not settled, *flags untouched */
+    f = 0xEEu;
+    ASSERT_TRUE(!SdReplyFraming_Settled((7u << S) | D | B, 0u, 7u, &f));
+    ASSERT_EQ(f, 0xEEu);
+    /* reset by a newer listing: the replaced word answers */
+    ASSERT_TRUE(SdReplyFraming_Settled(8u << S, (7u << S) | D | O, 7u, &f));
+    ASSERT_EQ(f, D | O);
+    ASSERT_TRUE(SdReplyFraming_Settled(8u << S, (7u << S) | D, 7u, &f));
+    ASSERT_EQ(f, D);
+    /* two newer listings: nothing known, frame as nothing delivered */
+    ASSERT_TRUE(SdReplyFraming_Settled(9u << S, (8u << S) | D | O, 7u, &f));
+    ASSERT_EQ(f, 0u);
+    /* the newer listing's own BUSY does not hold up an older reader */
+    ASSERT_TRUE(SdReplyFraming_Settled((8u << S) | B, (7u << S) | D, 7u, &f));
+    ASSERT_EQ(f, D);
+    /* generations advance and wrap without reaching the flag bits */
+    ASSERT_EQ(SdReplyFraming_NextGen(7u << S), 8u);
+    ASSERT_EQ(SdReplyFraming_NextGen(0xFFFFFF00u | D | O), 0u);
 }
 
 /* ---- findings 1 and 2: an empty successful query loses its own
@@ -1466,6 +1500,7 @@ int main(void) {
     RUN(bypass_timeout_at_a_line_end_adds_no_blank_line);
     RUN(bypass_timeout_mid_entry_after_a_predecessor);
     RUN(bypass_publish_after_an_attempt);
+    RUN(bypass_reader_selects_by_generation);
     RUN(empty_successful_query_keeps_its_own_separator_slot);
     RUN(empty_successful_query_as_last_unit_still_gets_leading_separator);
     RUN(payload_after_partial_error_keeps_next_units_separator);

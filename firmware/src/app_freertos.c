@@ -228,9 +228,12 @@ static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t l
     return wifi_tcp_server_WriteBufferFor(generation, data, len);
 }
 
-/* #1399: see app_freertos.h. One aligned word, written only by the SD task
- * below and read whole by the SCPI task, so no critical section is needed. */
+/* #1399: see app_freertos.h. Aligned words, each stored whole (atomic on the
+ * PIC32MZ), so no critical section is needed. The SD task writes the flags of
+ * gSdReplyFraming while a listing runs; the reset, from the SCPI task that
+ * armed the listing, writes both words while no listing runs (the claim). */
 static volatile uint32_t gSdReplyFraming = 0u;
+static volatile uint32_t gSdReplyFramingPrev = 0u;
 
 /* How long the reader waits out a write attempt in flight. An attempt is one
  * non-blocking ring write (the USB writer takes its mutex with no wait; the
@@ -238,26 +241,39 @@ static volatile uint32_t gSdReplyFraming = 0u;
  * than one needs. */
 #define SD_REPLY_FRAMING_SETTLE_TICKS 100u
 
-void sd_reply_FramingReset(void) {
-    gSdReplyFraming = 0u;
+uint32_t sd_reply_FramingReset(void) {
+    const uint32_t cur = gSdReplyFraming;
+    const uint32_t gen = SdReplyFraming_NextGen(cur);
+    /* prev before cur: a reader that sees the new generation in cur and reads
+     * prev afterwards finds the word it replaced (Util/SdReplyFraming.h). */
+    gSdReplyFramingPrev = cur;
+    gSdReplyFraming = gen << SD_REPLY_FRAMING_GEN_SHIFT;
+    return gen;
 }
 
-uint32_t sd_reply_Framing(void) {
+uint32_t sd_reply_Framing(uint32_t gen) {
     /* #1399 audit r1: wait until no write attempt is in flight, so the word
      * covers every byte the transport has accepted. The SD task runs while we
      * sleep: from the USB task (priority 7) a clear BUSY means the SD task is
      * not mid-attempt, as it cannot run while we do; from app_WifiTask
      * (priority 2) the SD task completes an attempt before we run again unless
-     * it blocks inside it, and then BUSY is still set. If the bound expires,
-     * the last settled state is the best available answer. */
+     * it blocks inside it, and then BUSY is still set. While we sleep, this
+     * listing can end and another arm and reset the word (audit r2), so the
+     * choice is by generation. If the bound expires, the last published state
+     * is the best available answer. */
+    uint32_t flags = 0u;
     for (uint32_t i = 0u; i < SD_REPLY_FRAMING_SETTLE_TICKS; i++) {
-        const uint32_t w = gSdReplyFraming;
-        if ((w & SD_REPLY_FRAMING_BUSY) == 0u) {
-            return w;
+        const uint32_t cur = gSdReplyFraming;
+        const uint32_t prev = gSdReplyFramingPrev;
+        if (SdReplyFraming_Settled(cur, prev, gen, &flags)) {
+            return flags;
         }
         vTaskDelay(1);
     }
-    return gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+    const uint32_t cur = gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+    const uint32_t prev = gSdReplyFramingPrev;
+    (void)SdReplyFraming_Settled(cur, prev, gen, &flags);
+    return flags;
 }
 
 /* fw#1265: returns the number of bytes the transport accepted (see the

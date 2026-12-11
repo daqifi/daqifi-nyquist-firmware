@@ -40,10 +40,29 @@
  * line, with "\r\n__END_OF_LIST__ OK" already in the ring, so the error is
  * glued onto the marker. So the writer sets BUSY before each write call and
  * clears it in the same store that publishes the result, and the reader waits
- * until BUSY is clear. */
+ * until BUSY is clear.
+ *
+ * GENERATION (#1399 audit r2): while the reader sleeps out BUSY, the SD task
+ * can finish this listing and a second listing (from the other transport) can
+ * arm and reset the word before the reader wakes. So the upper bits carry the
+ * listing's generation, the reset keeps the word it replaces, and the reader
+ * picks whichever of the two carries its own generation. */
 #define SD_REPLY_FRAMING_DELIVERED  0x1u
 #define SD_REPLY_FRAMING_LINE_OPEN  0x2u
 #define SD_REPLY_FRAMING_BUSY       0x4u
+#define SD_REPLY_FRAMING_FLAGS      0xFFu
+#define SD_REPLY_FRAMING_GEN_SHIFT  8u
+
+static inline uint32_t SdReplyFraming_Gen(uint32_t word) {
+    return word >> SD_REPLY_FRAMING_GEN_SHIFT;
+}
+
+/* The generation the next listing gets, given the current word. It wraps; a
+ * generation only has to differ from the previous two. */
+static inline uint32_t SdReplyFraming_NextGen(uint32_t word) {
+    return (SdReplyFraming_Gen(word) + 1u)
+           & (0xFFFFFFFFu >> SD_REPLY_FRAMING_GEN_SHIFT);
+}
 
 /* The word after the transport accepted `accepted` bytes of `chunk`. The
  * caller passes only the accepted prefix: a short write's tail never reached
@@ -67,7 +86,29 @@ static inline uint32_t SdReplyFraming_AfterAttempt(uint32_t before,
     if (accepted == 0u) {
         return before & ~SD_REPLY_FRAMING_BUSY;
     }
-    return SdReplyFraming_AfterAccept(chunk, accepted);
+    return (before & ~SD_REPLY_FRAMING_FLAGS)
+           | SdReplyFraming_AfterAccept(chunk, accepted);
+}
+
+/* The reader's choice, given the current word and the one the last reset
+ * replaced (read in that order: the reset stores `prev` before `cur`).
+ * Returns false while this listing's own word has an attempt in flight.
+ * Otherwise sets *flags from whichever word carries `gen`, or to 0 if neither
+ * does (two newer listings since: nothing is known, so frame as if nothing
+ * was delivered, the pre-#1399 behaviour). */
+static inline bool SdReplyFraming_Settled(uint32_t cur, uint32_t prev,
+                                          uint32_t gen, uint32_t *flags) {
+    if (SdReplyFraming_Gen(cur) == gen) {
+        if ((cur & SD_REPLY_FRAMING_BUSY) != 0u) {
+            return false;
+        }
+        *flags = cur & SD_REPLY_FRAMING_FLAGS;
+        return true;
+    }
+    *flags = (SdReplyFraming_Gen(prev) == gen)
+             ? (prev & SD_REPLY_FRAMING_FLAGS & ~SD_REPLY_FRAMING_BUSY)
+             : 0u;
+    return true;
 }
 
 /* Reconcile the SCPI line state after a listing timed out, given the word

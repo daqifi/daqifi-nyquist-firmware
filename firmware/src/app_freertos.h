@@ -328,16 +328,17 @@ uint32_t app_SDCard_BusRecoveryCount(void);
 uint32_t app_SDCard_BusHoldMaxMs(void);
 
 /**
- * #1399: line state of the async SD reply bytes the transport ACCEPTED since
- * the last reset (Util/SdReplyFraming.h). sd_card_manager_DataReadyCB() is
- * the only writer; SCPI_StorageSDListDir() resets it before arming a listing
- * and reads it on timeout, to frame the error the way SCPI_TrackLineOpen()
- * would have framed it had the listing gone through the funnel.
- * sd_reply_Framing() may sleep: it waits (bounded) for a write attempt in
- * flight to publish, so call it only from task context.
+ * #1399: line state of the async SD reply bytes the transport ACCEPTED for one
+ * listing (Util/SdReplyFraming.h). sd_card_manager_DataReadyCB() records it;
+ * SCPI_StorageSDListDir() resets it before arming a listing, keeping the
+ * generation the reset returns, and on timeout reads it back by that
+ * generation, to frame the error the way SCPI_TrackLineOpen() would have
+ * framed it had the listing gone through the funnel. sd_reply_Framing() may
+ * sleep: it waits (bounded) for a write attempt in flight to publish, so call
+ * it only from task context. It returns the flag bits only.
  */
-void sd_reply_FramingReset(void);
-uint32_t sd_reply_Framing(void);
+uint32_t sd_reply_FramingReset(void);
+uint32_t sd_reply_Framing(uint32_t gen);
 
 void APP_FREERTOS_Tasks ( void );
 void APP_FREERTOS_Initialize ( void );

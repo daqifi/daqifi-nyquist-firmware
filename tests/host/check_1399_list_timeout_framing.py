@@ -14,14 +14,17 @@ This checker pins the three places that make the helper load-bearing:
            the ring write can be read stale by the higher-priority USB task).
            Those two, the declaration and sd_reply_FramingReset() are the only
            writes of gSdReplyFraming.
-  SETTLE   sd_reply_Framing() waits while BUSY is set (bounded, vTaskDelay)
-           before it returns the word.
-  RESET    SCPI_StorageSDListDir() (SCPIStorageSD.c) calls
-           sd_reply_FramingReset() before it arms the listing (the
-           `mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY` write), so a previous
-           reply's word cannot frame this one.
+  SETTLE   sd_reply_Framing(gen) waits (bounded loop, vTaskDelay) until
+           SdReplyFraming_Settled() says so, reading the current word before
+           the replaced one in each pass.
+  RESET    sd_reply_FramingReset() stores the word it replaces in
+           gSdReplyFramingPrev BEFORE it writes the new generation (audit r2:
+           a reader asleep across a second listing's reset must still find
+           its own word). SCPI_StorageSDListDir() (SCPIStorageSD.c) calls it
+           once, keeping the generation it returns, before it arms the listing
+           (the `mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY` write).
   TIMEOUT  the `!sd_card_manager_WaitForCompletionPumped(...)` branch calls
-           SdReplyFraming_ReconcileTimeout(sd_reply_Framing(),
+           SdReplyFraming_ReconcileTimeout(sd_reply_Framing(<that gen>),
            &context->line_open, &context->unit_output, &context->msg_payload)
            before its SCPI_ErrorPush(), and does not assign line_open itself.
 
@@ -102,7 +105,8 @@ BUSY_RE = re.compile(r"gSdReplyFraming" + WS + r"=" + WS + r"gSdReplyFraming" + 
                      + r"\|" + WS + r"SD_REPLY_FRAMING_BUSY")
 RECONCILE_RE = re.compile(
     r"SdReplyFraming_ReconcileTimeout" + WS + r"\(" + WS
-    + r"sd_reply_Framing" + WS + r"\(" + WS + r"\)" + WS + r"," + WS
+    + r"sd_reply_Framing" + WS + r"\(" + WS + r"(?P<gen>[A-Za-z_]\w*)" + WS + r"\)"
+    + WS + r"," + WS
     + r"&" + WS + r"context" + WS + r"->" + WS + r"line_open" + WS + r"," + WS
     + r"&" + WS + r"context" + WS + r"->" + WS + r"unit_output" + WS + r"," + WS
     + r"&" + WS + r"context" + WS + r"->" + WS + r"msg_payload" + WS + r"\)")
@@ -114,7 +118,7 @@ def check_app(src):
     writes = [m.start() for m in re.finditer(r"\bgSdReplyFraming\s*=(?!=)", code)]
     try:
         cb = function_body(code, r"^size_t\s+sd_card_manager_DataReadyCB\s*\(")
-        reset = function_body(code, r"^void\s+sd_reply_FramingReset\s*\(")
+        reset = function_body(code, r"^uint32_t\s+sd_reply_FramingReset\s*\(")
         getter = function_body(code, r"^uint32_t\s+sd_reply_Framing\s*\(")
     except ValueError as e:
         return ["RECORD: %s" % e]
@@ -136,15 +140,33 @@ def check_app(src):
         problems.append("RECORD: the publish must follow both write calls and "
                         "precede `if (bytesWritten > 0)` (unconditional, so BUSY "
                         "is always cleared)")
-    if re.search(r"\bgSdReplyFraming\s*=\s*0u?\s*;", reset) is None:
-        problems.append("RESET: sd_reply_FramingReset() does not clear "
-                        "gSdReplyFraming to 0")
+    keep = re.search(r"\bgSdReplyFramingPrev\s*=\s*(\w+)\s*;", reset)
+    newgen = re.search(r"\bgSdReplyFraming\s*=\s*\w+\s*<<\s*SD_REPLY_FRAMING_GEN_SHIFT\s*;",
+                       reset)
+    readcur = keep and re.search(r"\b%s\s*=\s*gSdReplyFraming\s*;" % re.escape(keep.group(1)),
+                                 reset)
+    if keep is None or newgen is None or readcur is None:
+        problems.append("RESET: sd_reply_FramingReset() must keep the current word "
+                        "in gSdReplyFramingPrev and store a new generation "
+                        "(gen << SD_REPLY_FRAMING_GEN_SHIFT)")
+    elif not (readcur.start() < keep.start() < newgen.start()):
+        problems.append("RESET: sd_reply_FramingReset() must store "
+                        "gSdReplyFramingPrev BEFORE the new generation")
+    if re.search(r"\breturn\s+\w+\s*;", reset) is None:
+        problems.append("RESET: sd_reply_FramingReset() does not return the "
+                        "generation")
     loop = re.search(r"\bfor\s*\(", getter)
+    body = brace_body(getter, loop.end()) if loop else ""
+    rc = re.search(r"=\s*gSdReplyFraming\s*;", body)
+    rp = re.search(r"=\s*gSdReplyFramingPrev\s*;", body)
     if (loop is None
-            or re.search(r"SD_REPLY_FRAMING_BUSY", brace_body(getter, loop.end())) is None
-            or re.search(r"\bvTaskDelay\s*\(", brace_body(getter, loop.end())) is None):
+            or re.search(r"\bSdReplyFraming_Settled\s*\(", body) is None
+            or re.search(r"\bvTaskDelay\s*\(", body) is None):
         problems.append("SETTLE: sd_reply_Framing() does not wait (a bounded loop "
-                        "with vTaskDelay) while SD_REPLY_FRAMING_BUSY is set")
+                        "with vTaskDelay) until SdReplyFraming_Settled()")
+    elif rc is None or rp is None or rc.start() > rp.start():
+        problems.append("SETTLE: each pass must read gSdReplyFraming before "
+                        "gSdReplyFramingPrev")
     # Writers: the declaration's initialiser, the reset, BUSY, the publish.
     decl = re.search(r"static\s+volatile\s+uint32_t\s+gSdReplyFraming\s*=", code)
     allowed = 1 + 2 + (1 if decl else 0)
@@ -164,14 +186,17 @@ def check_sd(src):
         return ["RESET: %s" % e]
     arm = re.search(r"pSDCardRuntimeConfig\s*->\s*mode\s*=\s*"
                     r"SD_CARD_MANAGER_MODE_LIST_DIRECTORY", body)
-    resets = [m.start() for m in re.finditer(r"\bsd_reply_FramingReset\s*\(\s*\)", body)]
+    resets = list(re.finditer(r"\b(?:const\s+)?uint32_t\s+(?P<gen>\w+)\s*=\s*"
+                              r"sd_reply_FramingReset\s*\(\s*\)", body))
+    calls = re.findall(r"\bsd_reply_FramingReset\s*\(", body)
     if arm is None:
         problems.append("RESET: SCPI_StorageSDListDir no longer arms "
                         "SD_CARD_MANAGER_MODE_LIST_DIRECTORY")
-    elif len(resets) != 1 or resets[0] > arm.start():
+    elif len(resets) != 1 or len(calls) != 1 or resets[0].start() > arm.start():
         problems.append("RESET: SCPI_StorageSDListDir must call "
-                        "sd_reply_FramingReset() exactly once, before arming "
-                        "the listing (found %d)" % len(resets))
+                        "sd_reply_FramingReset() exactly once, keeping its "
+                        "generation, before arming the listing (found %d)"
+                        % len(calls))
     m = re.search(r"if\s*\(\s*!\s*sd_card_manager_WaitForCompletionPumped\s*\(", body)
     if m is None:
         return problems + ["TIMEOUT: no `!sd_card_manager_WaitForCompletionPumped(` "
@@ -181,12 +206,16 @@ def check_sd(src):
     push = re.search(r"\bSCPI_ErrorPush\s*\(", branch)
     if rec is None:
         problems.append("TIMEOUT: the timeout branch does not call "
-                        "SdReplyFraming_ReconcileTimeout(sd_reply_Framing(), "
+                        "SdReplyFraming_ReconcileTimeout(sd_reply_Framing(gen), "
                         "&context->line_open, &context->unit_output, "
                         "&context->msg_payload)")
     elif push is None or rec.start() > push.start():
         problems.append("TIMEOUT: the reconcile must run before the branch's "
                         "SCPI_ErrorPush()")
+    elif len(resets) == 1 and rec.group("gen") != resets[0].group("gen"):
+        problems.append("TIMEOUT: sd_reply_Framing() must be passed the "
+                        "generation the reset returned (%s), not %s"
+                        % (resets[0].group("gen"), rec.group("gen")))
     if re.search(r"context\s*->\s*line_open\s*=(?!=)", branch):
         problems.append("TIMEOUT: the timeout branch assigns line_open itself "
                         "(forcing it fabricates an open line, #1115 r2)")
@@ -217,20 +246,28 @@ MUTANTS = [
      "                                                      toSend)"),
     ("app", "BUSY never set (audit r1's race)",
      "        gSdReplyFraming = gSdReplyFraming | SD_REPLY_FRAMING_BUSY;\n", "\n"),
-    ("app", "reader does not wait out BUSY",
-     "        if ((w & SD_REPLY_FRAMING_BUSY) == 0u) {\n            return w;\n        }\n        vTaskDelay(1);",
-     "        return w;"),
-    ("app", "reset does nothing",
-     "void sd_reply_FramingReset(void) {\n    gSdReplyFraming = 0u;",
-     "void sd_reply_FramingReset(void) {\n    (void)0;"),
+    ("app", "reader does not wait",
+     "        if (SdReplyFraming_Settled(cur, prev, gen, &flags)) {\n            return flags;\n        }\n        vTaskDelay(1);",
+     "        (void)SdReplyFraming_Settled(cur, prev, gen, &flags);\n        return flags;"),
+    ("app", "reader reads the replaced word first (audit r2 order)",
+     "        const uint32_t cur = gSdReplyFraming;\n        const uint32_t prev = gSdReplyFramingPrev;\n",
+     "        const uint32_t prev = gSdReplyFramingPrev;\n        const uint32_t cur = gSdReplyFraming;\n"),
+    ("app", "reset does not keep the replaced word (audit r2)",
+     "    gSdReplyFramingPrev = cur;\n", "\n"),
+    ("app", "reset stores the new generation before the replaced word",
+     "    gSdReplyFramingPrev = cur;\n    gSdReplyFraming = gen << SD_REPLY_FRAMING_GEN_SHIFT;\n",
+     "    gSdReplyFraming = gen << SD_REPLY_FRAMING_GEN_SHIFT;\n    gSdReplyFramingPrev = cur;\n"),
     ("sd", "reset dropped from ListDir",
-     "    sd_reply_FramingReset();\n", "\n"),
+     "    const uint32_t framingGen = sd_reply_FramingReset();\n",
+     "    const uint32_t framingGen = 0u;\n"),
+    ("sd", "timeout reads with the wrong generation",
+     "sd_reply_Framing(framingGen),", "sd_reply_Framing(otherGen),"),
     ("sd", "reconcile dropped",
-     "SdReplyFraming_ReconcileTimeout(sd_reply_Framing(),",
-     "(void)(sd_reply_Framing(),"),
+     "SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),",
+     "(void)(sd_reply_Framing(framingGen),"),
     ("sd", "line_open forced on timeout (#1115 r1)",
-     "        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(),",
-     "        context->line_open = TRUE;\n        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(),"),
+     "        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),",
+     "        context->line_open = TRUE;\n        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),"),
 ]
 
 
@@ -251,18 +288,25 @@ def run_mutants(srcs):
 
 APP_OK = """
 static volatile uint32_t gSdReplyFraming = 0u;
-void sd_reply_FramingReset(void) {
-    gSdReplyFraming = 0u;
+static volatile uint32_t gSdReplyFramingPrev = 0u;
+uint32_t sd_reply_FramingReset(void) {
+    const uint32_t cur = gSdReplyFraming;
+    const uint32_t gen = SdReplyFraming_NextGen(cur);
+    gSdReplyFramingPrev = cur;
+    gSdReplyFraming = gen << SD_REPLY_FRAMING_GEN_SHIFT;
+    return gen;
 }
-uint32_t sd_reply_Framing(void) {
+uint32_t sd_reply_Framing(uint32_t gen) {
+    uint32_t flags = 0u;
     for (uint32_t i = 0u; i < N; i++) {
-        const uint32_t w = gSdReplyFraming;
-        if ((w & SD_REPLY_FRAMING_BUSY) == 0u) {
-            return w;
+        const uint32_t cur = gSdReplyFraming;
+        const uint32_t prev = gSdReplyFramingPrev;
+        if (SdReplyFraming_Settled(cur, prev, gen, &flags)) {
+            return flags;
         }
         vTaskDelay(1);
     }
-    return gSdReplyFraming & ~SD_REPLY_FRAMING_BUSY;
+    return flags;
 }
 size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *p, size_t n) {
     while (x) {
@@ -282,10 +326,10 @@ size_t sd_card_manager_DataReadyCB(sd_card_manager_mode_t mode, uint8_t *p, size
 SD_OK = """
 scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     context->interface->write(context, "", 0);
-    sd_reply_FramingReset();
+    const uint32_t framingGen = sd_reply_FramingReset();
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY;
     if (!sd_card_manager_WaitForCompletionPumped(SCPI_SD_LIST_TIMEOUT_MS)) {
-        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(), &context->line_open,
+        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen), &context->line_open,
                                         &context->unit_output, &context->msg_payload);
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     }
@@ -319,9 +363,26 @@ def self_test():
                                            "transferredLength += bytesWritten; gSdReplyFraming = 3u;"),
          SD_OK, True),
         ("reset after the arm", APP_OK,
-         SD_OK.replace("    sd_reply_FramingReset();\n", "")
-              .replace("_LIST_DIRECTORY;\n", "_LIST_DIRECTORY;\n    sd_reply_FramingReset();\n"),
+         SD_OK.replace("    const uint32_t framingGen = sd_reply_FramingReset();\n", "")
+              .replace("_LIST_DIRECTORY;\n",
+                       "_LIST_DIRECTORY;\n    const uint32_t framingGen = sd_reply_FramingReset();\n"),
          True),
+        ("reset result discarded", APP_OK,
+         SD_OK.replace("    const uint32_t framingGen = sd_reply_FramingReset();\n",
+                       "    sd_reply_FramingReset();\n"),
+         True),
+        ("timeout passes a literal generation", APP_OK,
+         SD_OK.replace("sd_reply_Framing(framingGen)", "sd_reply_Framing(0u)"), True),
+        ("reset keeps no replaced word",
+         APP_OK.replace("    gSdReplyFramingPrev = cur;\n", ""), SD_OK, True),
+        ("reset keeps the word after the new generation",
+         APP_OK.replace("    gSdReplyFramingPrev = cur;\n", "")
+               .replace("    return gen;\n", "    gSdReplyFramingPrev = cur;\n    return gen;\n"),
+         SD_OK, True),
+        ("reader reads prev first",
+         APP_OK.replace("        const uint32_t cur = gSdReplyFraming;\n        const uint32_t prev = gSdReplyFramingPrev;\n",
+                        "        const uint32_t prev = gSdReplyFramingPrev;\n        const uint32_t cur = gSdReplyFraming;\n"),
+         SD_OK, True),
         ("reconcile after the push", APP_OK,
          SD_OK.replace("        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n", "")
               .replace("    if (!sd_card_manager_WaitForCompletionPumped(SCPI_SD_LIST_TIMEOUT_MS)) {\n",
@@ -329,9 +390,9 @@ def self_test():
                        "        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n"),
          True),
         ("reconcile in a string only", APP_OK,
-         SD_OK.replace("        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(), &context->line_open,\n"
+         SD_OK.replace("        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen), &context->line_open,\n"
                        "                                        &context->unit_output, &context->msg_payload);\n",
-                       '        LOG_E("SdReplyFraming_ReconcileTimeout(sd_reply_Framing(), &context->line_open, '
+                       '        LOG_E("SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen), &context->line_open, '
                        '&context->unit_output, &context->msg_payload)");\n'),
          True),
         ("timeout forces line_open", APP_OK,

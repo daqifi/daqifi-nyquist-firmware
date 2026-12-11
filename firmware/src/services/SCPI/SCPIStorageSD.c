@@ -2255,8 +2255,9 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     /* #1399: this listing's framing record starts empty. Safe to clear here:
      * the claim and the IsBusy() refusal above mean no other reply is in
      * flight, and the SD task cannot write a byte of THIS one until `mode`
-     * is set below. */
-    sd_reply_FramingReset();
+     * is set below. The generation it returns is how the timeout finds this
+     * listing's record even if another listing has reset it since. */
+    const uint32_t framingGen = sd_reply_FramingReset();
 
     // Set mode to LIST_DIRECTORY and let sd_card_manager handle it
     const bool listOverTcp = wifi_tcp_server_ContextIsTcp(context);   /* #598 */
@@ -2295,7 +2296,7 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
          *    half-written entry (the residual #1115 had to accept).
          * Bytes the SD task still writes after this point are not covered:
          * a listing is not cancelled here, only its mode cleared. */
-        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(),
+        SdReplyFraming_ReconcileTimeout(sd_reply_Framing(framingGen),
                                         &context->line_open,
                                         &context->unit_output,
                                         &context->msg_payload);
