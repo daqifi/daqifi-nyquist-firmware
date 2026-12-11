@@ -511,22 +511,23 @@ def _resolve_quoted_include(name, files):
     include's path, after any leading `..` steps. The compiler searches the
     includer's own directory and then the project's -I paths, which this
     checker does not know; the file it picks always ends with that path, so
-    it is always in this set. Taking more than the compiler would can only
-    add files to the alias scan; it never hides one.
+    it is always in this set. The match ignores case, because XC32 builds on
+    Windows, where `"Aliases.INC"` opens `aliases.inc`. Taking more than the
+    compiler would can only add files to the alias scan; it never hides one.
     """
     parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
     while ".." in parts:
         parts = parts[parts.index("..") + 1:]
     if not parts:
         return []
-    tail = os.sep + os.path.join(*parts)
-    return [f for f in files if f.endswith(tail)]
+    tail = (os.sep + os.path.join(*parts)).lower()
+    return [f for f in files if f.lower().endswith(tail)]
 
 
 def _scanned_sources(scpi_c):
     """Yield (path, spliced text) for every file the alias scan reads.
 
-    That is every .c/.h under the source tree (`_source_tree`), then every
+    That is every .c/.h under the source tree (`_source_tree_files`), then every
     file reached from those by a quoted `#include` that resolves inside the
     tree, whatever its suffix, transitively (#1316): `#include "aliases.inc"`
     can rename a callback exactly as a header can. Refusing non-.h includes
@@ -1985,6 +1986,10 @@ def _self_test_callbacks():
         ('%:include "aliases.inc"\nconst scpi_command_t scpi_commands[] = {\n'
          + entry + sentinel + '};\n', True,
          ".inc alias included with the %: digraph (#1316)",
+         {"sub/aliases.inc": ALIAS}),
+        ('#include "Aliases.INC"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         "include spelled in another case, as Windows resolves it (#1316)",
          {"sub/aliases.inc": ALIAS}),
         ('#include "ok.inc"\nconst scpi_command_t scpi_commands[] = {\n'
          + entry + sentinel + '};\n', False,
