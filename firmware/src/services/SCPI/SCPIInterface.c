@@ -938,9 +938,10 @@ static scpi_result_t SCPI_SysInfoTextGet(scpi_t * context) {
             (uint8_t)((pWifiSettings->ipAddr.Val >> 16) & 0xFF),
             (uint8_t)((pWifiSettings->ipAddr.Val >> 24) & 0xFF));
         
+        char nameBuf[WIFI_MANAGER_REPORTED_NAME_LEN];  // #1351
         snprintf(buffer, SCPI_RESPONSE_BUF_SIZE, "  2.4GHz: On | Mode: %s | SSID: %s\r\n", 
             pWifiSettings->networkMode == WIFI_MANAGER_NETWORK_MODE_AP ? "AP" : "STA",
-            pWifiSettings->ssid);
+            wifi_manager_ReportedName(pWifiSettings->ssid, nameBuf, sizeof(nameBuf)));
         SYSINFO_WRITE_OR_ABORT(buffer, strlen(buffer));
         
         snprintf(buffer, SCPI_RESPONSE_BUF_SIZE, "  IP: %s | Port: %d | Security: %s\r\n", 
