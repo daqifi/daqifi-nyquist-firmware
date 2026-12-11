@@ -223,6 +223,7 @@ _ROW_NULL = re.compile(r"\.pattern\s*=\s*NULL\b")
 
 CLAIM_HELPER = "SCPI_MemRunClaimed"
 CLAIM_BEGIN = "Streaming_BeginConfigChange"
+SESSION_BEGIN = "Streaming_BeginSessionStart"
 CLAIM_END = "Streaming_EndConfigChange"
 # The READ side of the claim, in the streaming source. Used to discover the
 # flag name rather than hard-coding it, so a rename is followed instead of
@@ -517,6 +518,11 @@ def parse_registrations(text):
     """
     regs, unparsed = [], 0
     tables = _command_tables(text)
+    # One table. Rows in a second, unregistered table were counted as
+    # registered commands (codex r5, PR #1450), and which table SCPI_Init
+    # receives is not read here -- so more than one is unreadable.
+    if len(tables) > 1:
+        unparsed += len(tables) - 1
     # Anything in a table other than brace rows and commas -- a macro that
     # expands to a row -- is an entry this cannot read (codex r3, PR #1450).
     for a, b in tables:
@@ -529,6 +535,10 @@ def parse_registrations(text):
         unparsed += len(rest)
     for rm in _ROW.finditer(text):
         row = rm.group(1)
+        if tables and _ROW_PATTERN_FIELD.search(row) and \
+                not any(a <= rm.start() < b for a, b in tables):
+            unparsed += 1               # a command row outside the table
+            continue
         if not _ROW_PATTERN_FIELD.search(row):
             # A POSITIONAL row -- `{"PATTERN", Callback}`, or with the pattern
             # split across adjacent literals or spelled by a macro -- is legal
@@ -555,6 +565,13 @@ def parse_registrations(text):
         # PR #1450).
         if any(e.strip() and not e.strip().startswith(".")
                for e in _top_level_split(row)):
+            unparsed += 1
+            continue
+        # The pattern must be ONLY literals (or NULL): `"XCONF..." + 1` is a
+        # pointer to a different string than the literal this reads (codex
+        # r5, PR #1450 -- the .pattern sibling of r3's .callback rule).
+        if not re.search(r'\.pattern\s*=\s*(?:(?:"(?:\\.|[^"\\])*"\s*)+|NULL)\s*(?:,|$)',
+                         row):
             unparsed += 1
             continue
         if _ROW_NULL.search(row):
@@ -1821,6 +1838,36 @@ def check_claims(scpi_files, other_files, table_text, claimed, reviewed,
                         "pins. A macro alias is a route the census cannot "
                         "count, so it is refused (#896)." % (p, hit.group(0)))
 
+    # Every `*Claimed` function is meant to run only under a claim, whatever
+    # shape its caller has. A wrapper that grew one extra statement became an
+    # inline body, and its callee silently stopped being pinned -- a table
+    # row could then name it directly (codex r5, PR #1450). So by name: one
+    # use, inside a function that takes a claim (this one, or the
+    # session-start claim of #977), or as an argument of a one-call wrapper
+    # around such a function.
+    starts = {CLAIM_BEGIN, SESSION_BEGIN}
+    claim_fns = {n for n, defs in funcs.items()
+                 if any(set(toks[p][o:c + 1]) & starts for (p, o, c, _) in defs)}
+    for name in sorted(n for n in funcs if n.endswith("Claimed") and n not in claim_fns):
+        uses = [(p, i) for p, t in toks.items() for i, tk in enumerate(t)
+                if tk == name and not _is_signature(t, i)]
+        ok = len(uses) == 1
+        if ok:
+            p, i = uses[0]
+            encl = [(n, o, c) for n, defs in funcs.items()
+                    for (q, o, c, _) in defs if q == p and o < i < c]
+            ok = bool(encl)
+            if ok:
+                n, o, c = encl[0]
+                thin = _THIN.match(" ".join(toks[p][o:c + 1]))
+                ok = n in claim_fns or bool(thin and thin.group("t") in claim_fns)
+        if not ok:
+            problems.append(
+                "%s() is named as running under a claim but is used %d "
+                "time(s), not once from a claim-taker or a one-call wrapper "
+                "around one, so it can run without the claim (#896)."
+                % (name, len(uses)))
+
     # (c) the claim-holding commands are the reviewed set.
     regs, unparsed = parse_registrations(strip_c_comments(table_text))
     if unparsed or not regs:
@@ -2398,6 +2445,45 @@ def self_test_claims():
                      _CL_ADC.replace("BOARDRUNTIMECONFIG_AIN_CHANNELS);", "AIN);")),
              "uses AIN"), True)
 
+    # -- codex r5 (PR #1450) ---------------------------------------------------
+    grown = _CL_ADC.replace(disp, disp.replace(
+        "    Streaming_EndConfigChange();", "    (void)result;\n    Streaming_EndConfigChange();"))
+    _ck("#896 r5: a wrapper grown an extra statement still passes on its own",
+        _claims(grown), [])
+    _ck("#896 r5: ...but its *Claimed body named by a table row is red",
+        _red(_claims(grown, iface=_CL_IF.replace(
+            '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',
+            '    {.pattern = "*IDN?", .callback = SCPI_Idn,},\n'
+            '    {.pattern = "CONFigure:ADC:RANGe?", .callback = RangeClaimed,},')),
+            "RangeClaimed() is named as running under a claim but is used 2"), True)
+    _ck("#896 r5: a *Claimed function called from a non-claim function is red",
+        _red(_claims(_CL_ADC + "static scpi_result_t FooClaimed(scpi_t * c) { return 0; }\n"
+                     "void g(scpi_t * c) { FooClaimed(c); }\n"),
+             "FooClaimed() is named as running under a claim"), True)
+    sess = ("static scpi_result_t RunStartClaimed(scpi_t * c, scpi_result_t (*b)(scpi_t *)) {\n"
+            "    if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) { return 0; }\n"
+            "    scpi_result_t r = b(c);\n    Streaming_EndSessionStart();\n    return r;\n}\n"
+            "static scpi_result_t GoClaimed(scpi_t * c) { return 0; }\n"
+            "scpi_result_t SCPI_Go(scpi_t * c) { return RunStartClaimed(c, GoClaimed); }\n")
+    _ck("#896 r5: a *Claimed body handed to a session-start helper is fine",
+        _claims(_CL_ADC + sess), [])
+    for label, row in (('a pattern expression', '"XCONFigure:ADC:RANGe" + 1'),
+                       ('a pattern macro', 'RANGE_PATTERN')):
+        _ck("#896 r5: %s is unreadable" % label,
+            _red(_claims(iface=_CL_IF.replace(
+                '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',
+                '    {.pattern = %s, .callback = SCPI_Idn,},\n'
+                '    {.pattern = "*IDN?", .callback = SCPI_Idn,},' % row)),
+                "1 unreadable row(s)"), True)
+    _ck("#896 r5: a second command table is unreadable",
+        _red(_claims(iface=_CL_IF + "static const scpi_command_t extra[] = {\n"
+                     '    {.pattern = "CONFigure:ADC:RAW", .callback = SCPI_Range,},\n'
+                     "    SCPI_CMD_LIST_END\n};\n"), "unreadable row(s)"), True)
+    _ck("#896 r5: a command row outside the table is unreadable",
+        _red(_claims(iface=_CL_IF + 'static const scpi_command_t one = '
+                     '{.pattern = "CONFigure:ADC:RAW", .callback = SCPI_Range,};\n'),
+             "1 unreadable row(s)"), True)
+
     # -- (d) no stale review --------------------------------------------------
     _ck("#896 (d): a reviewed entry that takes no claim is red",
         _red(_claims(reviewed={"SCPI_Idn": "x"}), "no longer takes the claim"), True)
@@ -2578,6 +2664,35 @@ def self_test_claims():
                       flat_adc.replace(m.group(0), m.group(1) + "FACTORY_KIND,", 1))
         _ck("#896 r4 real tree: a `(Fn)()` macro argument reds SAVEFcal",
             _red(real(cut), "CONFigure:ADC:SAVEFcal is listed in"), True)
+
+    # codex r5's real-tree scenarios (PR #1450).
+    if sp >= 0:
+        fn = flat_if[sp:flat_if.find("\n}\n", sp) + 3]
+        grown = fn.replace("    Streaming_EndConfigChange();\n",
+                           "    (void)result;\n    Streaming_EndConfigChange();\n")
+        q_row = re.search(r'\{\.pattern = "CONFigure:VOLTage:PRECision\?", '
+                          r'\.callback = (SCPI_GetDataPrecision),', flat_if)
+        _ck("#896 r5 real tree: the PRECision? row is located", bool(q_row), True)
+        if q_row:
+            cut = dict(scpi)
+            body = flat_if.replace(fn, grown, 1)
+            cut[if_p] = body.replace(q_row.group(0), q_row.group(0).replace(
+                q_row.group(1), "SCPI_SetDataPrecisionClaimed"), 1)
+            _ck("#896 r5 real tree: PRECision? re-pointed at the claimed body reds",
+                _red(real(cut), "SCPI_SetDataPrecisionClaimed() is named as running"), True)
+    cut = dict(scpi)
+    cut[if_p] = flat_if.replace(head, head +
+        '    {.pattern = "XCONFigure:VOLTage:PRECision" + 1, .callback = SCPI_GetDataPrecision,},\n', 1)
+    _ck("#896 r5 real tree: a pattern expression ahead of PRECision reds",
+        _red(real(cut), "unreadable row(s)"), True)
+    prow = re.search(r'    \{\.pattern = "CONFigure:VOLTage:PRECision", [^\n]*\n', flat_if)
+    if prow:
+        cut = dict(scpi)
+        cut[if_p] = (flat_if.replace(prow.group(0), "", 1) +
+                     "static const scpi_command_t extra_commands[] = {\n" + prow.group(0) +
+                     "    SCPI_CMD_LIST_END\n};\n")
+        _ck("#896 r5 real tree: PRECision moved to a second table reds",
+            _red(real(cut), "unreadable row(s)"), True)
 
     # codex r1's real-tree scenarios (PR #1450), each must red.
     src = scpi[if_p]

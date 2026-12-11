@@ -134,7 +134,9 @@ Everything that runs WITHOUT the claim is held to plain arguments:
 - a thin caller's arguments;
 - the final `return NAME;`, which runs after the release.
 
-A name used there is followed through every macro it expands to, at any depth, and refused if any expansion calls (`f(x)`, `(f)(x)`, `(*fp)(x)`, `t[i](x)`), assigns or increments. The table must hold only brace rows, with one `.pattern` and one `.callback` (a bare name) each, and every element designated (a positional element after `.pattern` would overwrite `.callback`). A NULL-pattern row must be the last row: libscpi stops at the first one. A macro entry is unreadable, except `SCPI_CMD_LIST_END` as the last one.
+A name used there is followed through every macro it expands to, at any depth, and refused if any expansion calls (`f(x)`, `(f)(x)`, `(*fp)(x)`, `t[i](x)`), assigns or increments. The table must hold only brace rows, with one `.pattern` and one `.callback` (a bare name) each, and every element designated (a positional element after `.pattern` would overwrite `.callback`). A NULL-pattern row must be the last row: libscpi stops at the first one. `.pattern` must be literal(s) or NULL and nothing else. There is exactly one command table; a second table, or a command row outside it, is unreadable.
+
+Any function named `*Claimed` that does not itself take a claim must be used exactly once, from a claim-taker (config-change, or the session-start claim of #977) or from a one-call wrapper around one. That holds whatever shape the caller has, so a table row naming it is refused. A macro entry is unreadable, except `SCPI_CMD_LIST_END` as the last one.
 
 A thin caller is exactly one call whose arguments are plain names, literals or numbers. A comma expression, a call as an argument, or a macro argument that expands to a call does not count. `--scpi` and `--streaming` replace their tree copies in this sweep too. The list holds one entry today, `SCPI_RestoreIdleSdBuffers`, SD:BENCHmark's idle restore.
 
