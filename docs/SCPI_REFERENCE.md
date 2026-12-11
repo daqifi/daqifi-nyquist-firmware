@@ -72,6 +72,39 @@ table row is tagged:
   releases a counted echo after. `tools/lint/scpi_wiki_sync.py` compares the wiki's
   "Allowed while streaming" table with the tags.
 
+#### Parameter maximum (`SCPI_MAXP`, #1401)
+
+Every table row's `.tag` carries `SCPI_MAXP(n)`, the most parameters its
+callback can read. `SCPI_DispatchEnter` refuses a program unit carrying more,
+with **`-108`**, **before** the callback runs and before the mid-stream gate,
+so nothing is staged, a query sends no reply, and the refusal is never counted
+in flight. libscpi's own `-108` came only after the callback, by which time a
+setter had staged its first value. The count is libscpi's
+(`parser_state.numberOfParameters`, per unit); `-1` (a list that does not lex,
+such as one ending in a comma) is left to the callback as before. A row with no
+`SCPI_MAXP` is unchecked.
+
+- **`n` is computed, never written by hand.** After adding a command, or
+  changing what a callback reads, run
+  `python3 tools/lint/scpi_param_bound.py --write`; CI
+  (`scpi-param-bound.yml`) fails when a row's `n` differs from the bound.
+  The bound is the number of `SCPI_Parameter` calls reachable along the
+  context's call graph (every `SCPI_Param*` reader calls it once), so it is
+  never below what the callback can read: a valid command is never refused,
+  at worst a branchy callback is lenient on one branch. A probe for one extra
+  parameter (`spi_RejectTrailingParam`, `SCPI_LANNoFurtherParameter`, SD:GET's)
+  counts as a read, so exactly one extra parameter still reaches it.
+- **Unbounded callbacks** (a read in a loop, recursion, the context passed
+  through a function pointer the checker cannot resolve) carry no `SCPI_MAXP`
+  and must be listed with a reason in `tools/lint/scpi_param_bound-unchecked.txt`.
+  None do today. A callback that reads libscpi's raw program data must be
+  reviewed and listed in `tools/lint/scpi_param_bound-raw.txt` (SD:GET is).
+- **Encoding:** bits 8-11 of `.tag` hold `n + 1` (0 = no maximum);
+  `SCPI_GatePassesUncounted` reads only bits 0-2, and `_Static_assert`s in
+  `SCPIGateValue.h` keep the fields apart (`SCPI_MAXP_LIMIT` 14).
+  `tests/host/check_1401_param_bound.py` runs the real hooks behind the real
+  libscpi and checks that no maximum changes a gate decision.
+
 #### `SYSTem:MEMory:*` claim-path gate
 
 `tools/lint/scpi_claim_path.py` (CI: `.github/workflows/scpi-claim-path.yml`)

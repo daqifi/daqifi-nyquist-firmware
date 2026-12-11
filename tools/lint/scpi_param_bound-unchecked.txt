@@ -1,0 +1,6 @@
+# Command patterns whose callback has no computable parameter bound (a read
+# in a loop, recursion, or the scpi_t* passed to something
+# scpi_param_bound.py cannot resolve). Such a row carries no SCPI_MAXP, so an
+# over-long unit reaches its callback as before #1401. One reason comment
+# directly above each entry (the checker enforces it). Empty today: every row
+# is bounded.
