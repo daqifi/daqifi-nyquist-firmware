@@ -128,6 +128,13 @@ Row 6 **fails closed**: correct but unusual C reds until it is listed in `tools/
 - a claim-taker naming `Begin` or `End` more than once anywhere, including inside the rejection arm's expression.
 - a table row ahead of a claim holder that accepts any spelling of its pattern. libscpi dispatches the first match, so the holder would never run.
 
+Everything that runs WITHOUT the claim is held to plain arguments:
+- the declarations ahead of the take (one declarator each, a getter's arguments plain);
+- the refusal arm, which is `return SCPI_RejectCfgClaim(...)` or a plain value;
+- a thin caller's arguments.
+
+A name used there is followed through every macro it expands to, at any depth, and refused if any expansion calls, assigns or increments. The table must hold only brace rows, with one `.pattern` and one `.callback` (a bare name) each. A macro entry is unreadable, except `SCPI_CMD_LIST_END` as the last one.
+
 A thin caller is exactly one call whose arguments are plain names, literals or numbers. A comma expression, a call as an argument, or a macro argument that expands to a call does not count. `--scpi` and `--streaming` replace their tree copies in this sweep too. The list holds one entry today, `SCPI_RestoreIdleSdBuffers`, SD:BENCHmark's idle restore.
 
 Row 6 closes, for every claim-taker including the helper, three of the textual limits listed below:

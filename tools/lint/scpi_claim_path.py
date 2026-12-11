@@ -217,7 +217,7 @@ from scpi_wiki_sync import (               # noqa: E402
 # independently within the row instead.
 _ROW = re.compile(r"\{([^{}]*)\}")
 _ROW_PATTERN = re.compile(r'\.pattern\s*=\s*((?:"[^"]*"\s*)+)')
-_ROW_CALLBACK = re.compile(r"\.callback\s*=\s*([A-Za-z_]\w*)")
+_ROW_CALLBACK = re.compile(r"\.callback\s*=\s*([A-Za-z_]\w*)\s*(?:,|$)")
 _ROW_PATTERN_FIELD = re.compile(r"\.pattern\s*=")
 _ROW_NULL = re.compile(r"\.pattern\s*=\s*NULL\b")
 
@@ -491,6 +491,16 @@ def parse_registrations(text):
     """
     regs, unparsed = [], 0
     tables = _command_tables(text)
+    # Anything in a table other than brace rows and commas -- a macro that
+    # expands to a row -- is an entry this cannot read (codex r3, PR #1450).
+    for a, b in tables:
+        rest = _ROW.sub(" ", text[a:b]).replace(",", " ").split()
+        # libscpi's own end marker, as the LAST entry only: nothing comes
+        # after it, so it cannot shadow a row.
+        if rest and rest[-1] == "SCPI_CMD_LIST_END" and \
+                not _ROW.search(text[a:b][text[a:b].rfind("SCPI_CMD_LIST_END"):]):
+            rest = rest[:-1]
+        unparsed += len(rest)
     for rm in _ROW.finditer(text):
         row = rm.group(1)
         if not _ROW_PATTERN_FIELD.search(row):
@@ -504,6 +514,14 @@ def parse_registrations(text):
                     r'\s*(?:"(?:\\.|[^"\\])*"\s*)+,\s*[A-Za-z_]\w*\s*(?:,|$)',
                     row)):
                 unparsed += 1
+            continue
+        # C keeps the LAST of two designated initializers for one field;
+        # this reads the first. A second `.callback` made the census count
+        # a row as held while a getter ran (codex r3, PR #1450). So two of
+        # either field is unreadable, not resolved.
+        if (len(re.findall(r"\.pattern\s*=", row)) > 1 or
+                len(re.findall(r"\.callback\s*=", row)) > 1):
+            unparsed += 1
             continue
         if _ROW_NULL.search(row):
             continue                      # libscpi's end-of-table sentinel
@@ -1393,15 +1411,27 @@ def _called_params(body_toks, params):
         r"(?:(?<![\w.>])%s|\( \* %s \)) \(" % (p, p), s)]
 
 
+# A PLAIN argument: a name, a literal or a number. Names are further checked
+# against the macro map (plain_name), so one cannot expand into work.
+_THIN_ARG = r"(?:[A-Za-z_]\w*|__LIT__|-?[0-9][\w.]*)"
+_PLAIN_ARGS = r"%s(?: , %s)*" % (_THIN_ARG, _THIN_ARG)
+# Everything ahead of the take, and the refusal arm, runs WITHOUT the claim,
+# so both are held to plain arguments. Free text there let a getter's
+# argument -- or a second declarator, `* q = (p->X = 10, p)` -- change the
+# configuration before a BUSY refusal (codex r3, PR #1450).
 _DECL = (r"(?:const )?[A-Za-z_]\w*(?: const)?(?: \*(?: const)?)* [A-Za-z_]\w*"
-         r"(?: = (?:%s) \( [^;{}]* \))? ; " % "|".join(_PREFIX_GETTERS))
+         r"(?: = (?:%s) \( %s \))? ; " % ("|".join(_PREFIX_GETTERS), _PLAIN_ARGS))
+CLAIM_REJECT = "SCPI_RejectCfgClaim"
+_ARM_ARG = r"%s(?: == %s)?" % (_THIN_ARG, _THIN_ARG)
+_ARM = (r"return (?:%s \( %s(?: , %s)* \)|%s) ; "
+        % (CLAIM_REJECT, _ARM_ARG, _ARM_ARG, _THIN_ARG))
 _TAKE_STORED = (r"StreamingCfgClaim (?P<v>[A-Za-z_]\w*) = %s \( \) ; "
-                r"if \( (?P=v) != %s \) \{ return [^;{}]+ ; \} "
-                % (CLAIM_BEGIN, CLAIM_OK))
-_TAKE_INLINE = (r"if \( %s \( \) != %s \) \{ return [^;{}]+ ; \} "
-                % (CLAIM_BEGIN, CLAIM_OK))
+                r"if \( (?P=v) != %s \) \{ %s\} "
+                % (CLAIM_BEGIN, CLAIM_OK, _ARM))
+_TAKE_INLINE = (r"if \( %s \( \) != %s \) \{ %s\} "
+                % (CLAIM_BEGIN, CLAIM_OK, _ARM))
 _SHAPE = re.compile(
-    r"^\{ (?P<pre>(?:%s)*)(?:%s|%s)(?P<body>.*[;}] )%s \( \) ; "
+    r"^\{ (?P<pre>(?:%s)*)(?P<take>%s|%s)(?P<body>.*[;}] )%s \( \) ; "
     r"return [A-Za-z_]\w* ; \}$"
     % (_DECL, _TAKE_STORED, _TAKE_INLINE, CLAIM_END))
 # BODY must end on `;` or `}`, so the release STARTS a statement. Without
@@ -1416,7 +1446,6 @@ _DISPATCH = re.compile(
 # `return CalSaveCommon(...), SetPrecision(context);` -- a comma expression
 # whose second operand changes configuration with no claim -- count as one
 # claimed call (codex r2, PR #1450).
-_THIN_ARG = r"(?:[A-Za-z_]\w*|__LIT__|-?[0-9][\w.]*)"
 _THIN = re.compile(r"^\{ return (?P<t>[A-Za-z_]\w*) \( (?P<args>%s(?: , %s)*) \) ; \}$"
                    % (_THIN_ARG, _THIN_ARG))
 
@@ -1457,7 +1486,36 @@ def exit_macros(macros):
     return bad
 
 
-def wrapper_shape(body_toks, exits=frozenset()):
+_ASSIGN_OPS = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+               "<<=", ">>=", "++", "--"}
+
+
+def plain_name(name, macros, _seen=None):
+    """False if `name` is a macro whose expansion -- followed through every
+    macro it names, to any depth -- contains a call, an assignment or an
+    increment. One level was not enough: `#define K K_IMPL` with the work in
+    K_IMPL passed (codex r3, PR #1450). Every definition counts."""
+    seen = set() if _seen is None else _seen
+    if name in seen or name not in macros:
+        return True
+    seen.add(name)
+    for r in macros[name]:
+        for i, tk in enumerate(r):
+            if tk in _ASSIGN_OPS:
+                return False
+            if re.fullmatch(r"[A-Za-z_]\w*", tk):
+                if i + 1 < len(r) and r[i + 1] == "(":
+                    return False
+                if not plain_name(tk, macros, seen):
+                    return False
+    return True
+
+
+def _names(text):
+    return [t for t in text.split() if re.fullmatch(r"[A-Za-z_]\w*", t)]
+
+
+def wrapper_shape(body_toks, exits=frozenset(), macros=None):
     """-> (None, dispatched_callee_or_None) when `body_toks` (a function body,
     braces included) has the recognised shape, else (reason, None)."""
     if "__PP__" in body_toks:
@@ -1482,6 +1540,13 @@ def wrapper_shape(body_toks, exits=frozenset()):
         return ("does not have the recognised claim shape (take with its "
                 "verdict branched on and refused, a body that cannot leave, "
                 "one release, then `return <var>;`)"), None
+    if macros:
+        hid = sorted({n for n in _names(m.group("pre") + " " + m.group("take"))
+                      if not plain_name(n, macros)})
+        if hid:
+            return ("ahead of the take or in its refusal arm uses %s, a macro "
+                    "that expands to a call or an assignment, so work runs "
+                    "without the claim" % "/".join(hid)), None
     body = m.group("body")
     bad = sorted(set(body.split()) & _BODY_FORBIDDEN)
     if bad:
@@ -1592,7 +1657,7 @@ def check_claims(scpi_files, other_files, table_text, claimed, reviewed,
             takers[name] = p
             if name in reviewed:
                 continue
-            why, callee = wrapper_shape(body, exits)
+            why, callee = wrapper_shape(body, exits, macros)
             if why:
                 problems.append(
                     "%s: %s() %s. If it is correct, list it in %s with the "
@@ -1717,9 +1782,8 @@ def check_claims(scpi_files, other_files, table_text, claimed, reviewed,
             m = _THIN.match(" ".join(toks[p][o:c + 1]))
             # An argument that is a macro expanding to a call runs before the
             # callee takes the claim, so it is not plain.
-            if m and any(re.search(r"[A-Za-z_]\w* \(", " ".join(r))
-                         for a in m.group("args").split(" , ")
-                         for r in macros.get(a, [])):
+            if m and not all(plain_name(a, macros)
+                             for a in _names(m.group("args"))):
                 m = None
             if m and m.group("t") in takers and m.group("t") not in reviewed:
                 if len(defs) > 1:
@@ -2184,6 +2248,70 @@ def self_test_claims():
                 '    {.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_Idn,},\n'
                 '    SCPI_CMD_LIST_END')), [])
 
+    # -- codex r3 (PR #1450) ---------------------------------------------------
+    getter = "    AInRuntimeArray * p = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_AIN_CHANNELS);\n"
+    assert getter in _CL_ADC
+    for label, new in (
+            ("a second declarator doing work",
+             "    AInRuntimeArray * p = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_AIN_CHANNELS),"
+             " * q = (p->x = 10, p);\n"),
+            ("work in a getter's argument",
+             "    AInRuntimeArray * p = BoardRunTimeConfig_Get((Refresh(), BOARDRUNTIMECONFIG_AIN_CHANNELS));\n"),
+            ("an assignment in a getter's argument",
+             "    AInRuntimeArray * p = BoardRunTimeConfig_Get(gX = 1);\n")):
+        _ck("#896 r3: %s before the take is red" % label,
+            _red(_claims(_CL_ADC.replace(getter, new)), "CalSaveCommon()"), True)
+    _ck("#896 r3: a getter argument macro expanding to work is red",
+        _red(_claims("#define AIN_IMPL (Refresh(), 3)\n#define AIN AIN_IMPL\n" +
+                     _CL_ADC.replace("BOARDRUNTIMECONFIG_AIN_CHANNELS);", "AIN);")),
+             "uses AIN"), True)
+    _ck("#896 r3: a getter argument macro that only ASSIGNS is red",
+        _red(_claims("#define AIN (gX = 3)\n" +
+                     _CL_ADC.replace("BOARDRUNTIMECONFIG_AIN_CHANNELS);", "AIN);")),
+             "uses AIN"), True)
+    _ck("#896 r3: ...and one that increments",
+        _red(_claims("#define AIN (gX++)\n" +
+                     _CL_ADC.replace("BOARDRUNTIMECONFIG_AIN_CHANNELS);", "AIN);")),
+             "uses AIN"), True)
+    _ck("#896 r3: a plain getter-argument macro is not accused",
+        _claims("#define AIN 3\n" + _CL_ADC.replace("BOARDRUNTIMECONFIG_AIN_CHANNELS);", "AIN);")), [])
+    arm = ("return SCPI_RejectCfgClaim(context, claim == STREAM_CFG_CLAIM_BUSY,\n"
+           "                                   \"CONF:ADC:RANGe\");")
+    assert arm in _CL_ADC
+    for label, new in (("a call other than the reject helper", "return Refresh();"),
+                       ("an assignment", "return SCPI_RejectCfgClaim(context, gX = 1, 0);"),
+                       ("a macro doing work",
+                        "return SCPI_RejectCfgClaim(context, claim == STREAM_CFG_CLAIM_BUSY, WHAT);")):
+        pre = "#define WHAT (Refresh(), \"x\")\n" if "WHAT" in new else ""
+        _ck("#896 r3: a refusal arm with %s is red" % label,
+            _red(_claims(pre + _CL_ADC.replace(arm, new)), "SCPI_Range()"), True)
+    _ck("#896 r3: a two-level macro argument in a thin caller is not thin",
+        _red(_claims("#define KIND_IMPL (Refresh(), 1)\n#define KIND KIND_IMPL\n" +
+                     _CL_ADC.replace("    return CalSaveCommon(context, 1);",
+                                     "    return CalSaveCommon(context, KIND);")),
+             "CONFigure:ADC:SAVEcal is listed in"), True)
+    _ck("#896 r3: a self-referencing macro does not hang the check",
+        _claims("#define KIND KIND\n" + _CL_ADC.replace(
+            "    return CalSaveCommon(context, 1);", "    return CalSaveCommon(context, KIND);")), [])
+    _ck("#896 r3: a row with two .callback fields is unreadable",
+        _red(_claims(iface=_CL_IF.replace(
+            '{.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_Range,},',
+            '{.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_Range, .callback = SCPI_Idn,},')),
+            "1 unreadable row(s)"), True)
+    _ck("#896 r3: a callback that is not a bare name is unreadable",
+        _red(_claims(iface=_CL_IF.replace(".callback = SCPI_Range,", ".callback = SCPI_Range + 0,")),
+             "1 unreadable row(s)"), True)
+    _ck("#896 r3: a macro used as a table entry is unreadable",
+        _red(_claims(iface=_CL_IF.replace(
+            '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',
+            '    EXTRA_ROW,\n    {.pattern = "*IDN?", .callback = SCPI_Idn,},')),
+            "1 unreadable row(s)"), True)
+    _ck("#896 r3: ...but SCPI_CMD_LIST_END NOT last is unreadable",
+        _red(_claims(iface=_CL_IF.replace(
+            '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',
+            '    SCPI_CMD_LIST_END,\n    {.pattern = "*IDN?", .callback = SCPI_Idn,},')),
+            "unreadable row(s)"), True)
+
     # -- (d) no stale review --------------------------------------------------
     _ck("#896 (d): a reviewed entry that takes no claim is red",
         _red(_claims(reviewed={"SCPI_Idn": "x"}), "no longer takes the claim"), True)
@@ -2298,6 +2426,42 @@ def self_test_claims():
                 (1, True))
         finally:
             os.unlink(fh.name)
+
+    # codex r3's real-tree scenarios (PR #1450).
+    sp = flat_if.find("static scpi_result_t SCPI_SetDataPrecision(scpi_t * context) {\n")
+    _ck("#896 r3 real tree: SCPI_SetDataPrecision's opening is located", sp >= 0, True)
+    if sp >= 0:
+        open_ = "static scpi_result_t SCPI_SetDataPrecision(scpi_t * context) {\n"
+        for label, decl in (
+                ("a second declarator",
+                 "    StreamingRuntimeConfig * p = BoardRunTimeConfig_Get(BOARDRUNTIME_STREAMING_CONFIGURATION),"
+                 " * q = (p->VoltagePrecision = 10, p);\n"),
+                ("a getter argument doing work",
+                 "    StreamingRuntimeConfig * q = BoardRunTimeConfig_Get("
+                 "(gX = 10, BOARDRUNTIME_STREAMING_CONFIGURATION));\n")):
+            cut = dict(scpi)
+            cut[if_p] = flat_if[:sp] + open_ + decl + flat_if[sp + len(open_):]
+            _ck("#896 r3 real tree: %s ahead of SCPI_SetDataPrecision's take reds" % label,
+                _red(real(cut), "SCPI_SetDataPrecision()"), True)
+    m = re.search(r"(?m)^(    return CalSaveCommon\(context, )DaqifiSettings_FactAInCalParams,",
+                  flat_adc)
+    _ck("#896 r3 real tree: SCPI_ADCCalFSave's thin call is located", bool(m), True)
+    if m:
+        cut = dict(scpi)
+        cut[adc_p] = ("#define FACTORY_KIND_IMPL (Refresh(), DaqifiSettings_FactAInCalParams)\n"
+                      "#define FACTORY_KIND FACTORY_KIND_IMPL\n" +
+                      flat_adc.replace(m.group(0), m.group(1) + "FACTORY_KIND,", 1))
+        _ck("#896 r3 real tree: a two-level macro argument reds SAVEFcal",
+            _red(real(cut), "CONFigure:ADC:SAVEFcal is listed in"), True)
+    for label, row in (
+            ("a duplicate .callback",
+             '{.pattern = "CONFigure:VOLTage:PRECision", .callback = SCPI_SetDataPrecision,'
+             ' .callback = SCPI_GetDataPrecision,},'),
+            ("a macro entry ahead of it", "EXTRA_PRECISION_ROW,")):
+        cut = dict(scpi)
+        cut[if_p] = flat_if.replace(head, head + "    " + row + "\n", 1)
+        _ck("#896 r3 real tree: %s in the table reds" % label,
+            _red(real(cut), "unreadable row(s)"), True)
 
     # codex r1's real-tree scenarios (PR #1450), each must red.
     src = scpi[if_p]
