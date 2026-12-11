@@ -1473,22 +1473,6 @@ static int CircularBufferToSDWrite(uint8_t* buf, uint32_t len) {
  * error, so callers that act on fullness must be able to tell them apart —
  * rolling to a fresh bucket is right for a full directory and wrong for a
  * broken filesystem. pFsError (optional) reports which happened. */
-/* `filesOnly` skips SUBDIRECTORY entries, counting only files.
- *
- * #1124 r12 finding 1 needs that distinction and the combined count cannot
- * give it. The parent directory's entry budget (see MAX_DIR_FILES above) has
- * two separate terms -- up to MAX_DIR_FILES *files* at 3 FatFs entries each,
- * plus up to MAX_BUCKET *subdirectories* at 1 each -- and bucket 0 IS the
- * parent, so by design the parent already holds ~MAX_DIR_FILES entries before
- * the first bucket is ever created. A guard keyed on the combined count would
- * therefore refuse from the moment bucketing began, which is not a ceiling,
- * it is switching the feature off.
- *
- * The scan is bounded TWICE: by `cap` on what is counted, and by the total
- * entries READ, because with filesOnly a directory full of subdirectories
- * advances the read position without advancing `count`. Exceeding the read
- * bound means the directory already holds more than the design permits, so it
- * fails safe (returns `cap`) exactly as the error paths below do. */
 /* #1422: what MOUNT_DISK does after a failed SYS_FS_Mount.
  *
  * A remount that resumes a session after a failed write (resumingAfterError,
@@ -1527,6 +1511,22 @@ static sd_remount_step_t sd_RemountStep(bool resumingAfterError,
                                               : SD_REMOUNT_RETRY;
 }
 
+/* `filesOnly` skips SUBDIRECTORY entries, counting only files.
+ *
+ * #1124 r12 finding 1 needs that distinction and the combined count cannot
+ * give it. The parent directory's entry budget (see MAX_DIR_FILES above) has
+ * two separate terms -- up to MAX_DIR_FILES *files* at 3 FatFs entries each,
+ * plus up to MAX_BUCKET *subdirectories* at 1 each -- and bucket 0 IS the
+ * parent, so by design the parent already holds ~MAX_DIR_FILES entries before
+ * the first bucket is ever created. A guard keyed on the combined count would
+ * therefore refuse from the moment bucketing began, which is not a ceiling,
+ * it is switching the feature off.
+ *
+ * The scan is bounded TWICE: by `cap` on what is counted, and by the total
+ * entries READ, because with filesOnly a directory full of subdirectories
+ * advances the read position without advancing `count`. Exceeding the read
+ * bound means the directory already holds more than the design permits, so it
+ * fails safe (returns `cap`) exactly as the error paths below do. */
 static uint32_t CountDirEntries(const char* dirPath, uint32_t cap,
                                 bool filesOnly, bool* pFsError) {
     if (pFsError != NULL) {
