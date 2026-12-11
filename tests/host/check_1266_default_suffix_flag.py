@@ -349,10 +349,10 @@ MUTANTS = {
         "? pWifi->hostName"),
     "SYSInfoPB ssid copies the raw ssid": (
         "pbenc", "wifi_manager_ReportedName(wifiSettings->ssid,",
-        "(void)nameBuf, (wifiSettings->ssid);//("),
+        "(wifiSettings->ssid);//("),
     "SYSInfoPB host_name copies the raw host name": (
         "pbenc", "wifi_manager_ReportedName(wifiSettings->hostName,",
-        "(void)nameBuf, (wifiSettings->hostName);//("),
+        "(wifiSettings->hostName);//("),
     "INFo? prints the raw ssid": (
         "iface", "wifi_manager_ReportedName(pWifiSettings->ssid, nameBuf, sizeof(nameBuf)));",
         "pWifiSettings->ssid);"),
