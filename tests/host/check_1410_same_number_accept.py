@@ -37,21 +37,25 @@ SIGS = ("void wifi_tcp_server_PublishAccepted(",
 SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
 
 DECIDE = "    adopt = (held >= 0 && held == sock);\n"
-SECTION = ("    if (adopt) {\n"
-           "        gpServerData->client.clientSocket = -1;\n"
-           "    }\n"
-           "    taskEXIT_CRITICAL();\n")
-RESET = ("              (int) sock);\n"
+# #1428 (a): the adoption takes and zeroes the received-byte count inside the
+# same section; TAKE is those two lines, kept as one constant so the SECTION
+# text and the mutants below cannot drift apart.
+TAKE = ("        discarded = gpServerData->client.readBufferLength;\n"
+        "        gpServerData->client.readBufferLength = 0;\n")
+SECTION_END = ("    }\n"
+               "    taskEXIT_CRITICAL();\n")
+SECTION = TAKE + SECTION_END
+RESET = ("              (int) sock, (unsigned) discarded);\n"
          "        wifi_tcp_server_CloseClientSocket();\n")
 MUTANTS = (
     ("same_number_refused_as_before",
      DECIDE, "    adopt = 0;\n",
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
     ("adopt_shuts_down_the_reused_number",
-     SECTION, "    taskEXIT_CRITICAL();\n",
+     "        gpServerData->client.clientSocket = -1;\n" + TAKE, TAKE,
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
     ("adopt_keeps_the_old_buffers",
-     RESET, "              (int) sock);\n",
+     RESET, "              (int) sock, (unsigned) discarded);\n",
      "a_same_number_accept_resets_the_old_clients_buffers"),
     ("adopt_counted_as_a_refusal",
      RESET, RESET + "        gpServerData->acceptRefused++;\n",
@@ -101,12 +105,26 @@ MUTANTS = (
      "    held =",
      "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
     ("clear_outside_the_section",
-     SECTION,
-     "    taskEXIT_CRITICAL();\n"
+     "        gpServerData->client.clientSocket = -1;\n" + SECTION,
+     TAKE + SECTION_END +
      "    if (adopt) {\n"
      "        gpServerData->client.clientSocket = -1;\n"
      "    }\n",
      "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
+    # #1428 (a): the adopt LOG_I reports exactly the received bytes the
+    # adoption discarded -- never ones WifiTask's drain consumed as well.
+    ("discard_count_not_logged",
+     "(int) sock, (unsigned) discarded);",
+     "(int) sock, (unsigned) 0);",
+     "an_adoption_logs_how_many_received_bytes_it_discarded"),
+    ("discard_count_taken_after_the_section",
+     SECTION,
+     SECTION_END + "    discarded = gpServerData->client.readBufferLength;\n",
+     "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
+    ("discard_count_not_zeroed_in_the_section",
+     SECTION,
+     "        discarded = gpServerData->client.readBufferLength;\n" + SECTION_END,
+     "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
 )
 
 # The accept handler must route every accept through AdmitAccepted and keep no

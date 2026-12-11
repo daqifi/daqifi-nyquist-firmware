@@ -32,7 +32,9 @@ typedef uint32_t TickType_t;
 typedef void* SemaphoreHandle_t;
 #define SOCK_ERR_NO_ERROR 0
 #define pdTRUE 1
-#define LOG_I(...) ((void) 0)
+/* #1428 (a): the last LOG_I, formatted, so a case can read the count. */
+static char gLastLogI[192];
+#define LOG_I(...) ((void) snprintf(gLastLogI, sizeof gLastLogI, __VA_ARGS__))
 #define LOG_E(...) ((void) 0)
 
 typedef struct { int dummy; } CircularBuf_t;
@@ -100,8 +102,20 @@ static void watchdog(void) {
         wifi_tcp_server_CloseClientSocket();
     }
 }
+/* #1428 (a): WifiTask's drain (wifi_tcp_server_ProcessReceivedBuff), reduced
+ * to what it does to the length: it consumes every byte the buffer holds and
+ * zeroes it, without blocking. Armed at point gDrainAt, like the watchdog. */
+static int gDrainAt;
+static uint32_t gConsumed;
+static void drain(void) {
+    gConsumed += gpServerData->client.readBufferLength;
+    gpServerData->client.readBufferLength = 0;
+}
 static void PREEMPT(void) {
-    if (gCritDepth == 0 && ++gPreemptN == gPreemptAt) watchdog();
+    if (gCritDepth != 0) return;
+    ++gPreemptN;
+    if (gPreemptN == gPreemptAt) watchdog();
+    if (gPreemptN == gDrainAt) drain();
 }
 
 /*@@FUNCS@@*/
@@ -121,6 +135,53 @@ static void hold(SOCKET s, uint32_t gen) {
     gMutexFree = 1;
     gCirbufResets = 0;
     gCritDepth = gPreemptN = gPreemptAt = 0;
+    gDrainAt = 0;
+    gConsumed = 0;
+    gLastLogI[0] = '\0';
+}
+
+/* The count the adopt LOG_I reported, or UINT32_MAX if it reported none. */
+static uint32_t logged_discards(void) {
+    unsigned n;
+    const char* p = strstr(gLastLogI, "adopting; ");
+    if (p == NULL || sscanf(p, "adopting; %u rx bytes discarded", &n) != 1) {
+        return UINT32_MAX;
+    }
+    return n;
+}
+
+TEST(an_adoption_logs_how_many_received_bytes_it_discarded) {
+    hold(1, 5);
+    gServer.client.readBufferLength = 9;      /* len("*ESE 77\r\n") */
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(logged_discards(), 9u);
+    ASSERT_EQ(gServer.client.readBufferLength, 0u);
+}
+
+TEST(an_adoption_with_nothing_received_logs_zero_discarded) {
+    hold(1, 5);
+    gServer.client.readBufferLength = 0;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(logged_discards(), 0u);
+}
+
+/* Every byte is either consumed by WifiTask's drain or logged as discarded,
+ * never both and never neither, wherever the drain preempts the adoption. */
+TEST(a_drain_preempting_the_adoption_never_counts_a_byte_twice) {
+    for (int at = 1; at <= 40; at++) {
+        hold(1, 5);
+        gServer.client.readBufferLength = 9;
+        gDrainAt = at;
+        ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+        ASSERT_EQ(logged_discards() + gConsumed, 9u);
+    }
+}
+
+TEST(a_refusal_keeps_the_held_clients_received_bytes) {
+    hold(1, 5);
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(2));
+    ASSERT_EQ(gServer.client.readBufferLength, 5u);
+    ASSERT_EQ(gLastLogI[0] == '\0' || strstr(gLastLogI, "adopting") == NULL, 1);
 }
 
 TEST(a_same_number_accept_adopts_the_new_connection_without_shutdown) {
@@ -223,5 +284,9 @@ int main(void) {
     RUN(a_watchdog_close_after_the_read_never_leaves_a_dead_number_published);
     RUN(pre_existing_twin_a_watchdog_before_the_accept_still_publishes_it);
     RUN(an_accept_into_an_empty_slot_is_published);
+    RUN(an_adoption_logs_how_many_received_bytes_it_discarded);
+    RUN(an_adoption_with_nothing_received_logs_zero_discarded);
+    RUN(a_drain_preempting_the_adoption_never_counts_a_byte_twice);
+    RUN(a_refusal_keeps_the_held_clients_received_bytes);
     return TEST_SUMMARY();
 }

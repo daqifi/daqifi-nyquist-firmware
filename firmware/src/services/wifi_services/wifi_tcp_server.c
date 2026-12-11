@@ -297,11 +297,21 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
     // Task context only, nothing blocking inside: taskENTER_CRITICAL.
     SOCKET held;
     bool adopt;
+    // #1428 (a): adoption DISCARDS whatever received bytes WifiTask has not
+    // yet consumed -- they may be the old client's or the new one's first
+    // bytes, and nothing on our side can tell which. They are taken and
+    // zeroed inside the critical section below, so the logged count is
+    // exact: WifiTask's drain (ProcessReceivedBuff) reads, copies and zeroes
+    // the length without blocking, and this task cannot run in the middle
+    // of it, so a byte is either consumed there or counted here, never both.
+    size_t discarded = 0;
     taskENTER_CRITICAL();
     held = gpServerData->client.clientSocket;
     adopt = (held >= 0 && held == sock);
     if (adopt) {
         gpServerData->client.clientSocket = -1;
+        discarded = gpServerData->client.readBufferLength;
+        gpServerData->client.readBufferLength = 0;
     }
     taskEXIT_CRITICAL();
     if (adopt) {
@@ -310,8 +320,9 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         // resets the buffers without calling shutdown() on the number the new
         // connection now owns.
         gpServerData->acceptAdopted++;  // #1428: single writer, as acceptRefused
-        LOG_I("TCP: accept reused held sock=%d: old client gone, adopting (#1410)",
-              (int) sock);
+        LOG_I("TCP: accept reused held sock=%d: old client gone, adopting; "
+              "%u rx bytes discarded (#1410)",
+              (int) sock, (unsigned) discarded);
         wifi_tcp_server_CloseClientSocket();
     } else if (held >= 0) {
         // One client per port: refuse the just-accepted socket, NOT the
