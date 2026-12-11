@@ -47,6 +47,15 @@ condition and a backward goto included), recursion through a reader, an unmodell
 reader's address taken other than as a countable runner argument, a call
 through a command's `callback`, or a macro that cannot be expanded exactly.
 
+THE CENSUS runs first (census()): a lexical, fail-closed scan that refuses
+the preprocessor and table shapes the model would otherwise have to learn --
+a #define that renames a statement keyword, names the parameter API outside
+libscpi or aliases a reader; any identifier `##` in a macro SCPI code
+invokes; a second scpi_command_t table; a context handed to anything but a
+function the bound can follow (reviewed: libscpi's transport interface,
+memset/memcpy/memmove, the dispatcher). It reads only the SCPI translation
+units and the headers they include.
+
 REFUSED for the whole table, because the model rests on them:
   - a SCPI_Parameter call whose first argument is not its function's
     context, and SCPI_Parameter's own address taken anywhere;
@@ -1065,6 +1074,203 @@ class Graph(object):
 
 
 # ---------------------------------------------------------------------------
+# the census: lexical, fail-closed, run BEFORE the analysis
+# ---------------------------------------------------------------------------
+# Every finding after the fail-closed rewrite (codex r3-r5) was preprocessor or
+# table obfuscation the model then had to learn. The census refuses those
+# shapes outright, so the model never has to reason about them. It reads only
+# the SCPI translation units -- files defining a reader or naming scpi_t -- and
+# the headers they include, resolving a macro only against definitions that
+# translation unit can see (the tree's macro namespace is not one namespace:
+# wolfSSL's `S` is not SCPI's).
+#
+#   1. #define whose name or body is a C STATEMENT keyword. Type and storage
+#      aliases (portCHAR char, WC_INLINE inline) are vendor-wide and cannot
+#      repeat or hide code; a statement keyword can (#define WHILE while).
+#   1b.#define named after the parameter API (SCPI_Param*, SCPI_Parameter)
+#      outside libscpi itself, or an object-like alias of one
+#      (#define READ_INT SCPI_ParamInt32).
+#   2. `##` with an identifier operand in a macro SCPI code invokes, directly
+#      or through other macros (GNU `, ##__VA_ARGS__` is not a paste).
+#   3. a scpi_command_t table other than scpi_commands[].
+#   4. a context handed to anything but a defined function, a macro or a
+#      validated runner's function pointer -- except the REVIEWED hand-offs
+#      below.
+STATEMENT_KEYWORDS = frozenset((
+    "for", "while", "do", "goto", "if", "else", "switch", "case", "default",
+    "return", "break", "continue"))
+LIBSCPI_DIR = "libraries/scpi/libscpi/"
+# Reviewed context hand-offs (category 4). libscpi's transport interface
+# (scpi_interface_t: write, flush, error, control, reset) points at transport
+# functions assigned in an initializer, so a reader there would already be a
+# reader named at file scope (global_problems). memset/memcpy/memmove are
+# libscpi initialising or shifting its own input buffer.
+CTX_INTERFACE_CALLS = frozenset(("write", "flush", "error", "control", "reset"))
+CTX_LIBC_CALLS = frozenset(("memset", "memcpy", "memmove"))
+_DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)(\(([^)]*)\))?"
+                     r"([^\n]*(?:\\\n[^\n]*)*)", re.M)
+_PASTE_IDENT = re.compile(r"(?:\b(?!__VA_ARGS__\b)[A-Za-z_]\w*\s*##|"
+                          r"##\s*(?!__VA_ARGS__\b)[A-Za-z_])")
+_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.M)
+
+
+def _headers():
+    out = {}
+    for d, _dirs, files in os.walk(os.path.join(REPO, "firmware", "src")):
+        for f in files:
+            if f.endswith(".h"):
+                out.setdefault(f, []).append(
+                    os.path.relpath(os.path.join(d, f), REPO).replace(os.sep, "/"))
+    return out
+
+
+def census(sources, graph, headers=None, stats=None):
+    """The lexical census (above). -> problems. `stats`, a dict, is filled
+    with what was scanned, so a clean run shows its coverage."""
+    stats = {} if stats is None else stats
+    headers = _headers() if headers is None else headers
+
+    def text(p):
+        if p in sources:
+            return sources[p]
+        try:
+            with open(os.path.join(REPO, p), encoding="utf-8",
+                      errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def defines(p):
+        return [(m.group(1), m.group(3) if m.group(2) else None,
+                 m.group(4).replace("\\\n", " ").strip())
+                for m in _DEFINE.finditer(text(p))]
+
+    closures = {}
+
+    def closure(p):
+        if p not in closures:
+            out, todo = set(), [p]
+            while todo:
+                q = todo.pop()
+                if q in out:
+                    continue
+                out.add(q)
+                for inc in _INCLUDE.findall(text(q)):
+                    todo.extend(headers.get(os.path.basename(inc), ()))
+            closures[p] = out
+        return closures[p]
+
+    api = graph.readers | {PRIMITIVE}
+    seeds = {}
+    for fn, entries in graph.defs.items():
+        for path, body, params in entries:
+            if fn in graph.readers or "scpi_t" in body + " " + (params or ""):
+                seeds.setdefault(path, []).append(body)
+    problems, seen_def = [], set()
+    invoked, reviewed_handoffs = set(), 0
+    for path in sorted(seeds):
+        visible = {}
+        for q in sorted(closure(path)):
+            for name, mparams, body in defines(q):
+                visible.setdefault(name, []).append((q, mparams, body))
+                if (q, name, body) in seen_def:
+                    continue
+                seen_def.add((q, name, body))
+                if name in STATEMENT_KEYWORDS or body in STATEMENT_KEYWORDS:
+                    problems.append(
+                        "census: %s: #define %s %s -- a statement keyword "
+                        "renamed can hide a loop or a jump from the bound"
+                        % (q, name, body))
+                if (name == PRIMITIVE or name.startswith("SCPI_Param")) and \
+                        LIBSCPI_DIR not in q:
+                    problems.append(
+                        "census: %s: #define %s -- names the parameter API "
+                        "outside libscpi" % (q, name))
+                if mparams is None and re.fullmatch(
+                        r"\(?\s*([A-Za-z_]\w*)\s*\)?", body) and \
+                        re.fullmatch(r"\(?\s*([A-Za-z_]\w*)\s*\)?",
+                                     body).group(1) in api:
+                    problems.append(
+                        "census: %s: #define %s %s -- an alias of a reader "
+                        "hides its address and its calls" % (q, name, body))
+        # 2. pasting in any macro this translation unit's SCPI code invokes.
+        todo = set()
+        for body in seeds[path]:
+            todo |= set(_IDENT.findall(body)) & set(visible)
+        done = set()
+        while todo:
+            name = todo.pop()
+            if name in done:
+                continue
+            done.add(name)
+            invoked.add(name)
+            for q, _mp, body in visible[name]:
+                if _PASTE_IDENT.search(body):
+                    problems.append(
+                        "census: %s: #define %s uses ## and is invoked by SCPI "
+                        "code in %s -- a pasted name the bound cannot read"
+                        % (q, name, path))
+                todo |= set(_IDENT.findall(body)) & set(visible)
+    # 3. one command table.
+    for path, code in graph.file_scope.items():
+        for m in re.finditer(r"\bscpi_command_t\b[^;{}()]*?\b([A-Za-z_]\w*)"
+                             r"\s*(\[|=)", code):
+            if m.group(1) != "scpi_commands":
+                problems.append(
+                    "census: %s: scpi_command_t table %s -- a second table's "
+                    "callbacks are dispatched where the bound cannot see"
+                    % (path, m.group(1)))
+    # 4. where a context goes.
+    for fn, entries in graph.defs.items():
+        for i, (path, body, params) in enumerate(entries):
+            own = graph.ctx[(fn, i)]
+            if not own:
+                continue
+            fnp = set(_fnptr_params(params))
+            match, inner = _paren_tree(body)
+            for m in _IDENT.finditer(body):
+                if m.group(0) not in own or _is_member(body, m.start()):
+                    continue
+                # `context->x` and `&context->x` hand over a member, not the
+                # context: only a reader can read parameters, and a reader
+                # takes the context itself.
+                if re.match(r"\s*(?:->|\.)", body[m.end():]):
+                    continue
+                o = inner[m.start()]
+                if o < 0 or o not in match:
+                    continue
+                kind, name = _callee(body, o)
+                if kind is None:
+                    continue
+                if kind == "name" and (name in graph.defs or
+                                       name in graph.macros or name in fnp):
+                    continue
+                if kind == "name" and name in CTX_LIBC_CALLS:
+                    reviewed_handoffs += 1
+                    continue
+                if kind == "member" and name in CTX_INTERFACE_CALLS and \
+                        re.search(r"\b%s\s*->\s*interface\s*->\s*%s\s*$"
+                                  % (re.escape(m.group(0)), name),
+                                  body[:o].rstrip()):
+                    reviewed_handoffs += 1
+                    continue
+                if kind == "member" and name == "callback" and \
+                        fn == DISPATCHER:
+                    reviewed_handoffs += 1
+                    continue
+                problems.append(
+                    "census: %s: %s hands its context to %s, which is not a "
+                    "function the bound can follow"
+                    % (path, fn, name or "an expression call"))
+    stats.update(units=len(seeds),
+                 closure=len(set().union(*closures.values()) if closures
+                             else set()),
+                 defines=len(seen_def), invoked=len(invoked),
+                 handoffs=reviewed_handoffs)
+    return problems
+
+
+# ---------------------------------------------------------------------------
 # the table
 # ---------------------------------------------------------------------------
 def table_rows(scpi_text):
@@ -1140,10 +1346,11 @@ def reviewed(unchecked):
     return out
 
 
-def check(sources, scpi_text, unchecked, raw_ok, limit, addr_ok=None):
+def check(sources, scpi_text, unchecked, raw_ok, limit, addr_ok=None,
+          headers=None, stats=None):
     addr_ok = addr_ok or {}
     graph = Graph(sources, addr_ok)
-    problems = list(graph.problems)
+    problems = census(sources, graph, headers, stats) + list(graph.problems)
     gp, used = graph.global_problems(addr_ok)
     problems += gp
     for k in sorted(set(addr_ok) - used):
@@ -1268,10 +1475,8 @@ scpi_result_t Loop(scpi_t * context) { int32_t a; for (int i = 0; i < 3; i++) { 
 static scpi_result_t Runner(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { return body(context); }
 static scpi_result_t Body2(scpi_t * context) { int32_t a, b; SCPI_ParamInt32(context, &a, TRUE); SCPI_ParamInt32(context, &b, TRUE); return 0; }
 scpi_result_t Run(scpi_t * context) { return Runner(context, Body2); }
-scpi_result_t Unres(scpi_t * context) { return SomethingElse(context); }
-scpi_result_t Ptr(scpi_t * context) { return gTable[0](context); }
-scpi_result_t Member(scpi_t * context) { return gOps->run(context); }
 scpi_result_t Raw(scpi_t * context) { return context->parser_state.programData.len > 0; }
+static void SCPI_ErrorPush(scpi_t * context, int16_t err) { (void)err; }
 static scpi_result_t SCPI_NotImplemented(scpi_t * context) { SCPI_ErrorPush(context, -200); return 1; }
 scpi_result_t Rec(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a, TRUE); return Rec(context); }
 static void Opaque(const void *owner) { scpi_t *c = (scpi_t *)owner; int32_t a; SCPI_ParamInt32(c, &a, TRUE); }
@@ -1319,8 +1524,6 @@ scpi_result_t ViaTwiceStmt(scpi_t * context) { int32_t v; TWICE_STMT(SCPI_ParamI
 scpi_result_t ViaOnceStmt(scpi_t * context) { int32_t v; ONCE_STMT(SCPI_ParamInt32(context, &v, TRUE)); return 0; }
 #define LOOP_STMT(stmt) while (gFlag) { stmt; }
 scpi_result_t ViaLoopStmt(scpi_t * context) { int32_t v; LOOP_STMT(SCPI_ParamInt32(context, &v, TRUE)); return 0; }
-#define PASTE(a, b) a##b(context, &v, TRUE)
-scpi_result_t ViaPaste(scpi_t * context) { int32_t v; return PASTE(SCPI_Param, Int32); }
 #define READ_ONE SCPI_ParamInt32(context, &v, TRUE)
 scpi_result_t ViaObject(scpi_t * context) { int32_t v; return READ_ONE; }
 static scpi_t *gSaved1401;
@@ -1333,13 +1536,6 @@ scpi_result_t Stores(scpi_t * context) { (void)context; gSaved1401 = context; if
 scpi_result_t Reenter(scpi_t * context) { return processCommand(context); }
 static scpi_bool_t processCommand(scpi_t * context) { const scpi_command_t * cmd = context->param_list.cmd; if (cmd->callback != NULL) { cmd->callback(context); } return TRUE; }
 scpi_result_t DoCond(scpi_t * context) { int32_t v; int n = 0; do { ++n; } while (SCPI_ParamInt32(context, &v, TRUE) && n < 3); return 0; }
-#define READ_INT SCPI_ParamInt32
-scpi_result_t ViaReadInt(scpi_t * context) { int32_t v; return READ_INT(context, &v, TRUE); }
-scpi_result_t ViaPasteSecond(scpi_t * context) { int32_t v; PASTE(No, Op); return PASTE(SCPI_Param, Int32); }
-#define PASTE2(a, b) PASTE(a, b)
-scpi_result_t ViaPaste2(scpi_t * context) { int32_t v; return PASTE2(SCPI_Param, Int32); }
-#define WHILE while
-scpi_result_t ViaWhileMacro(scpi_t * context) { int32_t v; int i = 0; WHILE (i++ < 2) { SCPI_ParamInt32(context, &v, TRUE); } return 0; }
 #define REPEAT(n) for (int i = 0; i < (n); ++i)
 scpi_result_t ViaRepeat(scpi_t * context) { int32_t v; REPEAT(2) { SCPI_ParamInt32(context, &v, TRUE); } return 0; }
 #define TWICE_CALL(e) ((e), (e))
@@ -1350,6 +1546,23 @@ scpi_result_t Variant(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a
 #else
 scpi_result_t Variant(scpi_t * context) { int32_t a, b; SCPI_ParamInt32(context, &a, TRUE); SCPI_ParamInt32(context, &b, TRUE); return 0; }
 #endif
+"""
+# Shapes the CENSUS refuses before any analysis (it would fail every table
+# fixture that held them). The model still handles each exactly -- a second
+# line behind the census -- so the bound tests below keep them.
+_FIX_LEX = """
+scpi_result_t Unres(scpi_t * context) { return SomethingElse(context); }
+scpi_result_t Ptr(scpi_t * context) { return gTable[0](context); }
+scpi_result_t Member(scpi_t * context) { return gOps->run(context); }
+#define PASTE(a, b) a##b(context, &v, TRUE)
+scpi_result_t ViaPaste(scpi_t * context) { int32_t v; return PASTE(SCPI_Param, Int32); }
+#define READ_INT SCPI_ParamInt32
+scpi_result_t ViaReadInt(scpi_t * context) { int32_t v; return READ_INT(context, &v, TRUE); }
+scpi_result_t ViaPasteSecond(scpi_t * context) { int32_t v; PASTE(No, Op); return PASTE(SCPI_Param, Int32); }
+#define PASTE2(a, b) PASTE(a, b)
+scpi_result_t ViaPaste2(scpi_t * context) { int32_t v; return PASTE2(SCPI_Param, Int32); }
+#define WHILE while
+scpi_result_t ViaWhileMacro(scpi_t * context) { int32_t v; int i = 0; WHILE (i++ < 2) { SCPI_ParamInt32(context, &v, TRUE); } return 0; }
 """
 # Each takes a reader's address other than as a countable runner argument,
 # which is a problem for the whole table (global_problems) as well as making
@@ -1402,7 +1615,7 @@ def self_test():
 
     unchecked = {"A:LOOP": "# reads in a loop"}
     src, table = _fixture(_FIX_ROWS)
-    g = Graph(dict(src, **{"addr.c": _FIX_ADDR}))
+    g = Graph(dict(src, **{"addr.c": _FIX_ADDR, "lex.c": _FIX_LEX}))
     ck("bound: a direct read is 1", g.bound("One")[0], 1)
     ck("bound: a helper whose scpi_t* is named ctx is followed",
        g.bound("Two")[0], 2)
@@ -1479,17 +1692,17 @@ def self_test():
        "twice counts 2 (codex r3)", g.bound("ViaRunTwiceMac")[0], 2)
     ck("bound: an object-like macro that reads is expanded and counted",
        g.bound("ViaObject")[0], 1)
-    g2 = Graph(dict(src, **{"addr.c": _FIX_ADDR}))
+    g2 = Graph(dict(src, **{"addr.c": _FIX_ADDR, "lex.c": _FIX_LEX}))
     ck("bound: recursion is unbounded whichever member is asked first",
        (g2.bound("MemoB")[0], g2.bound("MemoA")[0],
         g.bound("MemoA")[0], g.bound("MemoB")[0]), (None,) * 4)
     ck("check: a correct table is clean, and a commented row is not a row",
-       check(src, table, unchecked, {}, 14), [])
+       check(src, table, unchecked, {}, 14, headers={}), [])
 
     def run(rows, unch=None, raw=None, extra="", limit=14, addr=None):
         s, t = _fixture(rows, extra)
         return check(s, t, unchecked if unch is None else unch, raw or {},
-                     limit, addr or {})
+                     limit, addr or {}, headers={})
 
     def has(problems, text):
         return any(text in p for p in problems)
@@ -1545,10 +1758,11 @@ def self_test():
              "SCPI_Parameter is named at file scope"),
             ("\nvoid Grab(void) { gP = SCPI_Parameter; }\n",
              "takes the address of the reader SCPI_Parameter"),
-            ("\nstatic scpi_bool_t (*read_int)(scpi_t *, int32_t *, "
-             "scpi_bool_t) = READ_INT;\n",
+            ("\n#define READ_INT SCPI_ParamInt32\nstatic scpi_bool_t "
+             "(*read_int)(scpi_t *, int32_t *, scpi_bool_t) = READ_INT;\n",
              "READ_INT is named at file scope"),
-            ("\nvoid GrabM(void) { gP = READ_INT; }\n",
+            ("\n#define READ_INT SCPI_ParamInt32\nvoid GrabM(void) "
+             "{ gP = READ_INT; }\n",
              "GrabM takes the address of the reader SCPI_ParamInt32"),
             ("\n#define CAT(a, b) a##b\nvoid GrabP(void) { gP = "
              "CAT(SCPI_Param, Int32); }\n",
@@ -1575,6 +1789,40 @@ def self_test():
              "uses a command's `callback` other than by comparing it")):
         ck("check: a whole-table fact broken is refused: %s" % text,
            has(run(_FIX_ROWS, extra=frag), text), True)
+    # The census (codex r3-r5 were all preprocessor/table obfuscation): one
+    # refusal per category, and the shape each category must still allow.
+    for frag, text in (
+            ("\n#define WHILE while\n", "#define WHILE while -- a statement"),
+            ("\n#define for(x) x\n", "#define for"),
+            ("\n#define SCPI_ParamFoo(c) One(c)\n",
+             "names the parameter API outside libscpi"),
+            ("\n#define READ_INT SCPI_ParamInt32\n", "an alias of a reader"),
+            ("\n#define CAT(a, b) a##b\nscpi_result_t ViaCat(scpi_t * context) "
+             "{ return CAT(Ze, ro)(context); }\n",
+             "#define CAT uses ## and is invoked by SCPI code"),
+            ("\nstatic const scpi_command_t delegates[] = {{.pattern = \"I\", "
+             ".callback = Zero}};\n", "scpi_command_t table delegates"),
+            ("\nscpi_result_t Hand(scpi_t * context) { gFnp(context); "
+             "return 0; }\n", "Hand hands its context to gFnp"),
+            ("\nscpi_result_t Odd2(scpi_t * context) { context->interface->"
+             "other(context); return 0; }\n", "Odd2 hands its context to other"),
+            ("\nscpi_result_t Ind(scpi_t * context) { (gTab[0])(context); "
+             "return 0; }\n", "Ind hands its context to an expression call")):
+        ck("census: refused -- %s" % text, has(run(_FIX_ROWS, extra=frag),
+                                                "census: ") and
+           has(run(_FIX_ROWS, extra=frag), text), True)
+    for frag, why in (
+            ("\n#define portCHAR char\n", "a type alias"),
+            ("\n#define CAT(a, b) a##b\n", "a ## macro SCPI code never invokes"),
+            ("\n#define LOGX(f, ...) Log(f, ##__VA_ARGS__)\nscpi_result_t "
+             "ViaLogx(scpi_t * context) { LOGX(\"x\"); return 0; }\n",
+             "GNU , ##__VA_ARGS__"),
+            ("\nscpi_result_t W(scpi_t * context) { context->interface->"
+             "write(context, \"x\", 1); return 0; }\n",
+             "libscpi's transport interface"),
+            ("\nscpi_result_t M(scpi_t * context) { memset(context, 0, 4); "
+             "return 0; }\n", "memset on the context")):
+        ck("census: allowed -- %s" % why, run(_FIX_ROWS, extra=frag), [])
     ck("check: a reviewed address-take passes, and stops its taker being a "
        "reader", run(_FIX_ROWS, extra="\nvoid Init(void) { Register(One); }\n",
                      addr={"Init One": "# runs later, never inside a callback"}),
@@ -1654,8 +1902,13 @@ def main(argv):
                                          "  (%s)" % why if why else "",
                                          "  [raw]" if raw else ""))
         return 0
+    stats = {}
     problems = check(sources, scpi_text, read_list(UNCHECKED), read_list(RAW),
-                     limit, read_list(ADDR))
+                     limit, read_list(ADDR), stats=stats)
+    print("census: %(units)d SCPI translation units, %(closure)d files in "
+          "their include closure, %(defines)d #defines read, %(invoked)d "
+          "macros invoked by SCPI code, %(handoffs)d reviewed context "
+          "hand-offs" % stats)
     for p in problems:
         print("FAIL: %s" % p)
     print("%s: %d rows, %d problem(s)" % (

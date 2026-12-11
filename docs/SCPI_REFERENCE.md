@@ -127,6 +127,22 @@ parameters are sent.
   None are unanalysable today. A callback that reads libscpi's raw program
   data must be reviewed and listed in `tools/lint/scpi_param_bound-raw.txt`
   (SD:GET is).
+- **A lexical census runs first** and fails closed. It reads the SCPI
+  translation units (files defining a reader or naming `scpi_t`) and the
+  headers they include, and refuses:
+  - a `#define` that renames a statement keyword (`#define WHILE while`),
+    names the parameter API outside libscpi, or aliases a reader
+    (`#define READ_INT SCPI_ParamInt32`);
+  - any `##` with an identifier operand in a macro SCPI code invokes,
+    directly or through other macros (GNU `, ##__VA_ARGS__` is not a paste);
+  - a `scpi_command_t` table other than `scpi_commands[]`;
+  - a context handed to anything but a function the bound can follow. The
+    reviewed exceptions are libscpi's transport interface
+    (`context->interface->write/flush/error/control/reset`),
+    `memset`/`memcpy`/`memmove`, and the dispatcher's `callback` call.
+  Type and storage aliases (`portCHAR char`) are allowed: they cannot repeat
+  or hide code. On the tree it reads 18 translation units and 257 files and
+  finds nothing; the checker prints that coverage on every run.
 - **What the whole table must hold.** The model rests on facts the checker
   also enforces:
   - `SCPI_Parameter` is only ever called with a context, and its address is
