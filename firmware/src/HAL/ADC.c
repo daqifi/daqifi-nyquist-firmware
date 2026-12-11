@@ -42,6 +42,8 @@ static volatile uint32_t gLastDiagScanTick = 0;
  * The `++` is a read-modify-write, safe only because each has one writer.
  * ADC_Tasks reads them with a plain aligned 32-bit load (atomic on PIC32MZ).
  * gIdleTrig* and gIdleRearmTimeouts are written only by ADC_Tasks.
+ * gIdleRearmTimeouts has no reader in code: it is for a debugger, and the
+ * first fallback also logs once (LOG_ONCE_ADC_IDLE_REARM_TIMEOUT).
  * All are (re)set in ADC_Init: retained .bss is not zeroed on every reset
  * (#409), and the sequences only ever matter by difference anyway. */
 static volatile uint32_t gMc12bConvDoneSeq;
@@ -503,6 +505,10 @@ void ADC_Tasks(void) {
             }
             if (d == ADC_IDLE_TRIGGER_AFTER_TIMEOUT) {
                 gIdleRearmTimeouts++;
+                // LOG_E_ONCE takes no arguments (its ISR branch passes fmt
+                // alone); "50 ms" is ADC_IDLE_REARM_TIMEOUT_MS.
+                LOG_E_ONCE(LOG_ONCE_ADC_IDLE_REARM_TIMEOUT,
+                        "ADC: idle conversion not done in 50 ms; re-armed anyway (#1443)");
             }
             // Back to IDLE first: ADC_TriggerConversion returns WITHOUT
             // touching the state when the board is unpowered, and a module
@@ -673,9 +679,5 @@ void ADC_EOSInterruptCB(uintptr_t context) {
 
 uint32_t ADC_GetLastDiagScanTick(void) {
     return gLastDiagScanTick;   // 32-bit read is atomic on PIC32MZ
-}
-
-uint32_t ADC_GetIdleRearmTimeouts(void) {
-    return gIdleRearmTimeouts;  // #1443; 32-bit read is atomic on PIC32MZ
 }
 

@@ -89,10 +89,6 @@ void ADC_EOSInterruptCB(uintptr_t context);
  *  read yet.  Use with xTaskGetTickCount() to compute stale age. */
 uint32_t ADC_GetLastDiagScanTick(void);
 
-/* #1443: idle conversions re-armed by the 50 ms fallback rather than by a
- * completion (a failed trigger or a lost end-of-scan). Expected 0. */
-uint32_t ADC_GetIdleRearmTimeouts(void);
-
 /*!
  * Handles AD7609 data acquisition from deferred interrupt task
  * Called when BSY pin interrupt signals conversion complete
