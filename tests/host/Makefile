@@ -833,6 +833,54 @@ $(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefau
 	  || { python3 check_1426_sdfile_default_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DEFNAME1366_BIN) test_1366_default_name.c
 
+# #1386: the file operand SD:GET, SD:CRC and SD:DELete accept. Compiles the
+# REAL Util/SdOperand.h against the REAL naming code: sd_leafExtension,
+# extractBaseFilename, sd_BuildBucketPath and generateFilename are spliced out
+# of sd_card_manager.c, and the limits they are driven to (name length, split
+# cap, bucket count, bucket prefix) out of the manager's own #defines. Each
+# function and each #define must be found exactly once, so a rename or a second
+# copy fails the build instead of testing a stale rule. The test then checks
+# that every name the device can write is accepted.
+# check_1386_operand_wiring.py runs in the recipe and pins that the three sites
+# compare against SD_OPERAND_MAX after the directory strip and before the path
+# rules and the opFile copy, that GET's refusal pushes -224, that opFile and the
+# manager's INIT check use SD_OPERAND_MAX, and the constant asserts.
+OPERAND1386_BIN := run_1386_tests
+OPERAND1386_GEN := gen_1386_names.h
+OPERAND1386_DGEN := gen_1386_defs.h
+OPERAND1386_HDR := ../../firmware/src/services/sd_card_services/sd_card_manager.h
+OPERAND1386_FNS := 'static const char* sd_leafExtension(const char* path) {' \
+                   'static void extractBaseFilename(const char* filename) {' \
+                   'static bool sd_BuildBucketPath(char* out, size_t outLen, const char* dir,' \
+                   'static void generateFilename(char* outPath, size_t maxLen, uint32_t counter,'
+OPERAND1386_DEFS := '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_SPLIT_FILES' \
+                    '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_DIR_FILES' \
+                    '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_BUCKET' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_BUCKET_PREFIX'
+
+$(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand.h $(FW_UTIL)/SdManifest.h check_1386_operand_wiring.py ../../firmware/src/services/SCPI/SCPIStorageSD.c $(SD_MGR_SRC) $(OPERAND1386_HDR) $(RECIPES)
+	@python3 check_1386_operand_wiring.py --self-test >/dev/null \
+	  || { python3 check_1386_operand_wiring.py --self-test; exit 1; }
+	@python3 check_1386_operand_wiring.py >/dev/null \
+	  || { python3 check_1386_operand_wiring.py; exit 1; }
+	@: > $(OPERAND1386_GEN); : > $(OPERAND1386_DGEN); \
+	 for d in $(OPERAND1386_DEFS); do \
+	   src=$${d%%:*}; name=$${d#*:}; \
+	   n=`tr -d '\r' < $$src | grep -cE "^#define $$name[[:space:]]"`; \
+	   test "$$n" = 1 || { echo "ERROR: '#define $$name' found $$n time(s) in $$src"; : > $(OPERAND1386_DGEN); exit 1; }; \
+	   tr -d '\r' < $$src | grep -E "^#define $$name[[:space:]]" >> $(OPERAND1386_DGEN); \
+	 done; \
+	 for f in $(OPERAND1386_FNS); do \
+	   n=`tr -d '\r' < $(SD_MGR_SRC) | grep -cxF "$$f"`; \
+	   test "$$n" = 1 || { echo "ERROR: '$$f' found $$n time(s) in $(SD_MGR_SRC)"; : > $(OPERAND1386_GEN); exit 1; }; \
+	   body=`tr -d '\r' < $(SD_MGR_SRC) | awk -v f="$$f" '$$0 == f { p = 1 } p { print } p && /^}/ { p = 0 }'`; \
+	   last=`printf '%s\n' "$$body" | tail -1 | tr -d '[:space:]'`; \
+	   test "$$last" = "}" || { echo "ERROR: '$$f' did not end in '}'"; : > $(OPERAND1386_GEN); exit 1; }; \
+	   printf '%s\n' "$$body" >> $(OPERAND1386_GEN); \
+	 done
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(OPERAND1386_BIN) test_1386_sd_operand.c
+
 # #1427: the ENAble:VOLTage:DC <mask> range. Compiles the REAL
 # Util/AdcEnableMask.h. check_1427_mask_width_wiring.py runs in the recipe and
 # pins that SCPIADC.c's query and setter take their width from the one helper
@@ -3113,7 +3161,7 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 
 $(MANIFEST_BIN): test_924_sd_manifest.c test_framework.h $(FW_UTIL)/SdManifest.h \
                  $(FW_UTIL)/CRC32.h $(FW_UTIL)/CRC32.c $(SD_MANAGER_SRC) \
-                 $(SD_BENCH_SRC) $(SD_MGR_HDR) $(RECIPES)
+                 $(SD_BENCH_SRC) $(SD_MGR_HDR) $(FW_UTIL)/SdOperand.h $(RECIPES)
 	@grep -q 'CRC32_Update(gSDCardData.fileCrcRunning' $(SD_MANAGER_SRC) \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer folds the write-path running"; \
 	       echo "       CRC (expected 'CRC32_Update(gSDCardData.fileCrcRunning')."; \
@@ -4143,11 +4191,14 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# truncates exp.csv while every derived name keeps the dot, so the manifest
 	@# goes to exp.csv..mfst and exp.csv's own record is neither invalidated nor
 	@# written. Pinned in the VALIDATOR, which is the narrowest place that closes it.
-	@awk '/^static bool SD_ValidatePathParam/{f=1} f{print} f&&/^\}/{exit}' \
-	     $(SD_BENCH_SRC) > /tmp/.sd1124_val.$$$$; \
+	@# #1386 moved the validator's body to Util/SdOperand.h (SdOperand_ValidatePath;
+	@# SD_ValidatePathParam is now a one-line wrapper, pinned by
+	@# check_1386_operand_wiring.py), so this reads it there.
+	@awk '/^static inline bool SdOperand_ValidatePath/{f=1} f{print} f&&/^\}/{exit}' \
+	     $(FW_UTIL)/SdOperand.h > /tmp/.sd1124_val.$$$$; \
 	 test -s /tmp/.sd1124_val.$$$$ \
 	   && grep -q "p\[i - 1u\] == '\.' || p\[i - 1u\] == ' '" /tmp/.sd1124_val.$$$$ \
-	  || { echo "ERROR: SD_ValidatePathParam no longer rejects a path segment that"; \
+	  || { echo "ERROR: SdOperand_ValidatePath no longer rejects a path segment that"; \
 	       echo "       FatFs would normalise (#1124 r18 PIN G) -- a trailing '.' or"; \
 	       echo "       ' '. Without it, 'exp.csv.' truncates exp.csv while the"; \
 	       echo "       manifest name keeps the dot, so the data file's real record"; \
@@ -9016,7 +9067,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -9098,6 +9149,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(STOP1201_BIN)
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
+	./$(OPERAND1386_BIN)
 	./$(MASK1427_BIN)
 	./$(IDLE1443_BIN)
 	./$(MEAS1443B_BIN)
@@ -9728,7 +9780,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
