@@ -14,6 +14,7 @@
 #include "DIO.h"
 #include "DioProbe.h"
 #include "Util/Logger.h"
+#include "Util/AdcIdleRearm.h"   /* #1443 */
 #include "services/streaming.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -33,6 +34,72 @@ static TaskHandle_t gADCInterruptHandle;
 // Updated only when MC12bADC_EosInterruptTask actually reads private
 // (non-public) channels.  Used by SCPI info commands to detect stale data.
 static volatile uint32_t gLastDiagScanTick = 0;
+
+/* #1443: idle re-arm bookkeeping (see Util/AdcIdleRearm.h for the rule).
+ * Completion sequences: ONE writer each, both tasks, never an ISR --
+ *   gMc12bConvDoneSeq  MC12bADC_EosInterruptTask, after its result reads;
+ *   gAd7609ConvDoneSeq ADC_HandleAD7609Interrupt (its deferred task).
+ * The `++` is a read-modify-write, safe only because each has one writer.
+ * ADC_Tasks reads them with a plain aligned 32-bit load (atomic on PIC32MZ).
+ * gIdleTrigSeq/gIdleTrigTick are written only by ADC_Tasks, together with
+ * gIdlePending, inside the idle-admission critical section; ADC_DrainIdle
+ * (a SCPI or the streaming task) reads the pair and clears gIdlePending in
+ * critical sections too, so it never sees a torn pair.
+ * gIdleRearmTimeouts and gIdleDrainTimeouts have no reader in code: they are
+ * for a debugger, and each event also logs (outside any critical section).
+ * All are (re)set in ADC_Init: retained .bss is not zeroed on every reset
+ * (#409), and the sequences only ever matter by difference anyway. */
+static volatile uint32_t gMc12bConvDoneSeq;
+static volatile uint32_t gAd7609ConvDoneSeq;
+static uint32_t gIdleTrigSeq[MAX_AIN_MOD];
+static uint32_t gIdleTrigTick[MAX_AIN_MOD];
+static bool gIdlePending[MAX_AIN_MOD];  /* last idle trigger started a conversion */
+static uint32_t gIdleRearmTimeouts;
+static uint32_t gIdleDrainTimeouts;
+static bool gIdleNoCfgLogged;
+
+/* #1443: no completion within this bound -> re-arm anyway (counted). The bound
+ * runs from the moment the trigger was issued (the tick is read inside the
+ * admission section), and a trigger that starts nothing leaves the module
+ * IDLE. So the fallback fires only when a conversion that DID start has not
+ * been stored 50 ms later: a lost end-of-scan, or a completion task starved
+ * for 50 ms. An idle scan of the full idle list takes ~216 us at the boot
+ * config (MC12bADC.c) and the EOS task runs at priority 9. The FRM gives no
+ * scan-in-progress bit to check before this retrigger: EOSRDY is cleared by
+ * reading ADCCON2<31:24>, which the EOS ISR does (Register 22-2), and UPDRDY
+ * is defined only while TRGSUSP is set, as "no running conversions", not
+ * "scan complete" (Register 22-3). ADC_DrainIdle uses the same bound for each
+ * START/STOP wait. */
+#define ADC_IDLE_REARM_TIMEOUT_MS 50u
+
+/* #1443: one idle trigger, issued only if no session owns the ADC. Called
+ * INSIDE ADC_Tasks' admission critical section: SFR/GPIO writes only -- no
+ * LOG, printf, FP or blocking call. MC12b: the T1 RQCNVRT writes and GSWTRG
+ * (MC12b_TriggerConversion; PLIB bitfield writes, plib_adchs.c), bounded by
+ * the channel count. AD7609: BSY read + a 200 ns CONVST pulse. Returns true
+ * when a conversion was started; *pNoCfg reports an uninitialised AD7609 so
+ * the caller can log it outside. Unpowered: nothing, for every module type --
+ * the same gate ADC_TriggerConversion_Generic applies (main never triggers in
+ * STANDBY, and neither does this). */
+static bool ADC_IdleTriggerLocked(const AInModule* m, bool powered,
+                                  bool* pNoCfg) {
+    *pNoCfg = false;
+    if (!powered) {
+        return false;
+    }
+    switch (m->Type) {
+        case AIn_MC12bADC:
+            return MC12b_TriggerConversion(&gpBoardRuntimeConfig->AInChannels,
+                    &gpBoardConfig->AInChannels, MC12B_ADC_TYPE_ALL);
+        case AIn_AD7609: {
+            AD7609TrigStatus s = AD7609_TriggerConversionQuiet();
+            *pNoCfg = (s == AD7609_TRIG_NO_CONFIG);
+            return s == AD7609_TRIG_STARTED;
+        }
+        default:
+            return false;
+    }
+}
 
 /*!
  * Retrieves the index of a module
@@ -92,6 +159,9 @@ void ADC_HandleAD7609Interrupt(void) {
             }
         }
     }
+    /* #1443: this conversion is done (read or not), so ADC_Tasks may start
+     * the next idle one. Sole writer of gAd7609ConvDoneSeq. */
+    gAd7609ConvDoneSeq++;
 }
 
 // ADC EOS deferred task: reads monitoring channels, plus T1 user channels
@@ -176,6 +246,10 @@ void MC12bADC_EosInterruptTask(void) {
         if (anyMonitorRead) {
             gLastDiagScanTick = xTaskGetTickCount();
         }
+        /* #1443: the results of this scan have been read, so ADC_Tasks may
+         * start the next idle one. Sole writer of gMc12bConvDoneSeq; one
+         * integer increment, nothing else, on this small stack (#525). */
+        gMc12bConvDoneSeq++;
         DioProbe_PulseEnd(6);
     }
 }
@@ -193,6 +267,17 @@ void ADC_Init(
     gpBoardRuntimeConfig =
             (tBoardRuntimeConfig *) pBoardRuntimeConfigADCInit;
     gpBoardData = (tBoardData *) pBoardDataADCInit;
+    /* #1443: before the EOS task exists, so no writer races these. */
+    gMc12bConvDoneSeq = 0;
+    gAd7609ConvDoneSeq = 0;
+    gIdleRearmTimeouts = 0;
+    gIdleDrainTimeouts = 0;
+    gIdleNoCfgLogged = false;
+    for (size_t m = 0; m < MAX_AIN_MOD; m++) {
+        gIdleTrigSeq[m] = 0;
+        gIdleTrigTick[m] = 0;
+        gIdlePending[m] = false;
+    }
     BaseType_t result = xTaskCreate((TaskFunction_t) MC12bADC_EosInterruptTask,
             "MC12bADC EOS",
             256, NULL, 9, &gADCInterruptHandle);  // Profiled: 80 words peak. 3x margin.
@@ -443,17 +528,149 @@ void ADC_Tasks(void) {
                 continue;
             }
 
-            // Only trigger on a module whose init completed. Anything other
-            // than AINTASK_IDLE (INITIALIZING, DISABLED, or already-running
-            // CONVSTART/BUSY) means the hardware is not in a safe state to
-            // kick off a new conversion here.
-            if (gpBoardData->AInState.Data[i].AInTaskState != AINTASK_IDLE) {
-                continue;
+            // Only trigger on a module whose init completed and whose last
+            // conversion is done (#354's gate). #1443: before #1443 nothing
+            // moved a module from BUSY back to IDLE, so this fired once per
+            // power-up; AdcIdle_Decide now re-arms an in-flight module once
+            // its conversion completed (or the bounded fallback expires).
+            // INITIALIZING / DISABLED are still never triggered here.
+            //
+            // ADMISSION IS ATOMIC (fw#1444 audit r1). This task runs at
+            // priority 1, so a SCPI task can preempt it anywhere. The session
+            // check, the decision, the trigger and the bookkeeping therefore
+            // share ONE critical section: a START either finds our conversion
+            // already in flight and drains it (ADC_DrainIdle, before it
+            // touches the cache), or we see IsEnabled and do nothing. Inside:
+            // field reads, the pure decision, SFR/GPIO writes -- no LOG,
+            // printf, FP or blocking call.
+            const uint32_t timeoutTicks =
+                    (uint32_t)pdMS_TO_TICKS(ADC_IDLE_REARM_TIMEOUT_MS);
+            bool noCfg = false;
+            taskENTER_CRITICAL();
+            // The tick is read INSIDE the section (fw#1444 audit r2): read
+            // before it, a preemption longer than the bound would stamp a
+            // fresh trigger with a stale tick, and the next pass would take
+            // the fallback and retrigger a scan still in progress (FRM
+            // DS60001344 sec. 22.3.2). A plain load here: this port's tick is
+            // 32-bit with portTICK_TYPE_IS_ATOMIC 1 (portmacro.h), so
+            // xTaskGetTickCount takes no critical section of its own.
+            uint32_t now = (uint32_t)xTaskGetTickCount();
+            bool sessionActive =
+                    gpBoardRuntimeConfig->StreamingConfig.IsEnabled ||
+                    gpBoardRuntimeConfig->StreamingConfig.Running;
+            AInTaskState_t st = gpBoardData->AInState.Data[i].AInTaskState;
+            AdcIdleKind kind =
+                    (st == AINTASK_IDLE) ? ADC_IDLE_KIND_IDLE :
+                    (st == AINTASK_CONVSTART || st == AINTASK_BUSY) ?
+                            ADC_IDLE_KIND_IN_FLIGHT : ADC_IDLE_KIND_OTHER;
+            // Read BEFORE the trigger (lost-wakeup ordering, AdcIdleRearm.h).
+            uint32_t doneSeq = (m->Type == AIn_AD7609) ?
+                    gAd7609ConvDoneSeq : gMc12bConvDoneSeq;
+            AdcIdleDecision d = AdcIdle_Decide(kind, sessionActive,
+                    doneSeq, gIdleTrigSeq[i], now, gIdleTrigTick[i],
+                    timeoutTicks);
+            if (d != ADC_IDLE_HOLD) {
+                bool fired = ADC_IdleTriggerLocked(m, isPowered, &noCfg);
+                // Not started (unpowered, AD7609 busy or uninitialised): stay
+                // IDLE so
+                // the next pass retries, instead of waiting out the bound.
+                gpBoardData->AInState.Data[i].AInTaskState =
+                        fired ? AINTASK_BUSY : AINTASK_IDLE;
+                gIdleTrigSeq[i] = doneSeq;
+                gIdleTrigTick[i] = now;
+                gIdlePending[i] = fired;
             }
+            taskEXIT_CRITICAL();
 
-            ADC_TriggerConversion(m, MC12B_ADC_TYPE_ALL);
+            if (d == ADC_IDLE_TRIGGER_AFTER_TIMEOUT) {
+                gIdleRearmTimeouts++;
+                // LOG_E_ONCE takes no arguments (its ISR branch passes fmt
+                // alone); "50 ms" is ADC_IDLE_REARM_TIMEOUT_MS.
+                LOG_E_ONCE(LOG_ONCE_ADC_IDLE_REARM_TIMEOUT,
+                        "ADC: idle conversion not done in 50 ms; re-armed anyway (#1443)");
+            }
+            // Latched: with continuous re-arm this would otherwise log on
+            // every ~1 ms pass. gIdleNoCfgLogged: single writer, this task.
+            if (noCfg && !gIdleNoCfgLogged) {
+                gIdleNoCfgLogged = true;
+                LOG_E("ADC: idle trigger skipped - AD7609 not initialised (#1443)");
+            }
         }
     }
+}
+
+/* #1443: a session boundary waits here until no idle conversion of ours is
+ * in flight. Called by Streaming_Start (IsEnabled already true, so ADC_Tasks
+ * admits nothing new) BEFORE it invalidates the LATEST cache and resets the
+ * priming sequence, and by Streaming_Stop (timer already stopped) BEFORE it
+ * clears Running. Task context only; never inside a critical section.
+ *   1. MC12b: the FRM online-update wait (MC12b_DrainConversions,
+ *      MC12B_UPDRDY_SPIN_BOUND, the bound MC12b_ApplyScanList already used):
+ *      no scan of any kind -- idle or the session's last -- is converting.
+ *   2. Each module whose last idle trigger started a conversion: wait for its
+ *      completion sequence to move, i.e. for the EOS task / AD7609 handler to
+ *      have stored the result, polling with vTaskDelay(1) -- not a spin: the
+ *      AD7609 handler takes an SPI mutex, and a spinning waiter above it
+ *      could starve the holder. Bound ADC_IDLE_REARM_TIMEOUT_MS, the same
+ *      "no completion means lost" bound the idle re-arm uses.
+ * Returns false if either wait expired. The boundary then PROCEEDS (it must
+ * not leave IsEnabled/Running half-set); the caller logs, outside any critical
+ * section. gIdleDrainTimeouts counts it. Blocking here has precedent:
+ * Streaming_Stop already polls with vTaskDelay(1) for encoder quiescence
+ * (#1390), bounded the same way. */
+bool ADC_DrainIdle(void) {
+    bool ok = MC12b_DrainConversions();
+    const uint32_t boundTicks =
+            (uint32_t)pdMS_TO_TICKS(ADC_IDLE_REARM_TIMEOUT_MS);
+    size_t n = gpBoardConfig->AInModules.Size;
+    if (n > MAX_AIN_MOD) {
+        n = MAX_AIN_MOD;
+    }
+    for (size_t i = 0; i < n; i++) {
+        bool isAd7609 = (gpBoardConfig->AInModules.Data[i].Type == AIn_AD7609);
+        uint32_t waited = 0;
+        bool expired = false;
+        for (;;) {
+            // The pair is written together inside ADC_Tasks' admission
+            // critical section; read it the same way so it is never torn.
+            taskENTER_CRITICAL();
+            bool pending = gIdlePending[i];
+            uint32_t trigSeq = gIdleTrigSeq[i];
+            taskEXIT_CRITICAL();
+            uint32_t doneSeq = isAd7609 ? gAd7609ConvDoneSeq : gMc12bConvDoneSeq;
+            AdcDrainStep s = AdcIdle_DrainStep(pending, doneSeq, trigSeq,
+                                               waited, boundTicks);
+            if (s == ADC_DRAIN_EXPIRED) {
+                expired = true;
+                ok = false;
+            }
+            if (s != ADC_DRAIN_WAIT) {
+                break;
+            }
+            vTaskDelay(1);
+            waited++;
+        }
+        // Hand the module back FRESH: nothing of ours is pending, and an
+        // in-flight state left by this boundary's predecessor (an idle
+        // trigger, or the session's own triggers) is not ours to wait out,
+        // so the first idle pass after the session triggers at once instead
+        // of taking the 50 ms fallback. Safe for AD7609 even if a session
+        // conversion is still converting: the idle trigger reads BSY first.
+        // The SCPI transports are not serialized (SCPIInterface.c, #852), so
+        // two boundaries can drain at once: the counter's ++ is a
+        // read-modify-write and shares this section.
+        taskENTER_CRITICAL();
+        if (expired) {
+            gIdleDrainTimeouts++;
+        }
+        gIdlePending[i] = false;
+        AInTaskState_t st = gpBoardData->AInState.Data[i].AInTaskState;
+        if (st == AINTASK_CONVSTART || st == AINTASK_BUSY) {
+            gpBoardData->AInState.Data[i].AInTaskState = AINTASK_IDLE;
+        }
+        taskEXIT_CRITICAL();
+    }
+    return ok;
 }
 
 size_t ADC_FindChannelIndex(uint8_t channelId) {
