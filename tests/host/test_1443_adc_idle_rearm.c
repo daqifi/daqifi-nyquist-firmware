@@ -272,6 +272,7 @@ typedef struct {
     int hwLeft, eosLeft, src;           /* -1 hwLeft = never finishes */
     int convTicks, eosLag;
     bool hung;                          /* the model's own safety cap fired */
+    uint32_t stampLag;                  /* CONTROL: tick read this long before the lock */
     unsigned triggers, timeouts, leaks, overlaps, expiries;
 } Sess;
 
@@ -338,7 +339,7 @@ static void admit(Sess *s, Hook between) {
     s->triggers++;
     s->state = ST_BUSY;
     s->trigSeq = ds;
-    s->trigTick = s->now;
+    s->trigTick = s->now - s->stampLag;   /* as built: read inside the lock, lag 0 */
     s->pending = true;
 }
 
@@ -481,6 +482,32 @@ TEST(test_control_split_admission_leaks) {
     ASSERT_EQ(1u, s.leaks);
 }
 
+TEST(test_stamp_at_admission_never_false_times_out) {
+    /* A slow scan (10 ticks, well inside the 50-tick bound): with the tick
+     * read inside the admission section, a running conversion is never
+     * taken for a timed-out one, and nothing retriggers it. */
+    Sess s = sess(10, 1);
+    idle_passes(&s, 300);
+    ASSERT_EQ(0u, s.timeouts);
+    ASSERT_EQ(0u, s.overlaps);
+    ASSERT_TRUE(s.triggers >= 20u);
+}
+
+TEST(test_control_stale_stamp_retriggers_a_running_scan) {
+    /* fw#1444 audit r2: the tick read BEFORE the lock, then a 60-tick
+     * preemption before the trigger. The fresh conversion carries a stamp
+     * 60 ticks old, so the very next pass sees it "timed out" while it is
+     * still converting, and retriggers it. */
+    Sess s = sess(10, 1);
+    s.stampLag = TIMEOUT + 10u;
+    tick(&s);
+    admit(&s, NULL);                        /* fresh conversion, stale stamp */
+    tick(&s);
+    admit(&s, NULL);
+    ASSERT_EQ(1u, s.timeouts);
+    ASSERT_EQ(1u, s.overlaps);              /* FRM sec. 22.3.2 violated */
+}
+
 static Sess streamed(void) {
     /* a session ran: idle conversion drained at START, then session scans
      * moved the completion sequence, and the last one is still converting */
@@ -552,6 +579,8 @@ int main(void) {
     RUN(test_control_hardware_wait_alone_leaks);
     RUN(test_atomic_admission_has_no_leaking_order);
     RUN(test_control_split_admission_leaks);
+    RUN(test_stamp_at_admission_never_false_times_out);
+    RUN(test_control_stale_stamp_retriggers_a_running_scan);
     RUN(test_stop_drains_before_idle_rearms);
     RUN(test_control_stop_without_drain_retriggers_a_scan);
     RUN(test_drain_expiry_never_half_sets_the_session);

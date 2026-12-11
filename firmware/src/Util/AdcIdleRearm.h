@@ -22,7 +22,9 @@
  *     lost-wakeup ordering).
  *   - or, as a bounded fallback, `timeoutTicks` have passed with no
  *     completion, so a lost end-of-scan cannot stick it BUSY again (the bug in
- *     another form). The caller counts these.
+ *     another form). The caller counts these. `trigTick` must be read in the
+ *     same critical section as the trigger: a stale stamp makes a healthy,
+ *     still-running conversion look timed out.
  * Kept from #354: INITIALIZING / DISABLED (any other state) is never
  * triggered here, and IDLE is triggered at once.
  *

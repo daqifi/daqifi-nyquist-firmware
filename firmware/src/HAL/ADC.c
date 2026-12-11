@@ -58,11 +58,18 @@ static uint32_t gIdleRearmTimeouts;
 static uint32_t gIdleDrainTimeouts;
 static bool gIdleNoCfgLogged;
 
-/* #1443: no completion within this bound -> re-arm anyway (counted). An idle
- * scan of the full idle list completes in well under 1 ms (~216 us at the boot
- * config, MC12bADC.c), so 50 ms only fires on a lost end-of-scan: a trigger
- * that starts nothing leaves the module IDLE. ADC_DrainIdle uses the same
- * bound for each START/STOP wait. */
+/* #1443: no completion within this bound -> re-arm anyway (counted). The bound
+ * runs from the moment the trigger was issued (the tick is read inside the
+ * admission section), and a trigger that starts nothing leaves the module
+ * IDLE. So the fallback fires only when a conversion that DID start has not
+ * been stored 50 ms later: a lost end-of-scan, or a completion task starved
+ * for 50 ms. An idle scan of the full idle list takes ~216 us at the boot
+ * config (MC12bADC.c) and the EOS task runs at priority 9. The FRM gives no
+ * scan-in-progress bit to check before this retrigger: EOSRDY is cleared by
+ * reading ADCCON2<31:24>, which the EOS ISR does (Register 22-2), and UPDRDY
+ * is defined only while TRGSUSP is set, as "no running conversions", not
+ * "scan complete" (Register 22-3). ADC_DrainIdle uses the same bound for each
+ * START/STOP wait. */
 #define ADC_IDLE_REARM_TIMEOUT_MS 50u
 
 /* #1443: one idle trigger, issued only if no session owns the ADC. Called
@@ -535,12 +542,19 @@ void ADC_Tasks(void) {
             // already in flight and drains it (ADC_DrainIdle, before it
             // touches the cache), or we see IsEnabled and do nothing. Inside:
             // field reads, the pure decision, SFR/GPIO writes -- no LOG,
-            // printf, FP or blocking call. The tick is read before entering.
-            uint32_t now = (uint32_t)xTaskGetTickCount();
+            // printf, FP or blocking call.
             const uint32_t timeoutTicks =
                     (uint32_t)pdMS_TO_TICKS(ADC_IDLE_REARM_TIMEOUT_MS);
             bool noCfg = false;
             taskENTER_CRITICAL();
+            // The tick is read INSIDE the section (fw#1444 audit r2): read
+            // before it, a preemption longer than the bound would stamp a
+            // fresh trigger with a stale tick, and the next pass would take
+            // the fallback and retrigger a scan still in progress (FRM
+            // DS60001344 sec. 22.3.2). A plain load here: this port's tick is
+            // 32-bit with portTICK_TYPE_IS_ATOMIC 1 (portmacro.h), so
+            // xTaskGetTickCount takes no critical section of its own.
+            uint32_t now = (uint32_t)xTaskGetTickCount();
             bool sessionActive =
                     gpBoardRuntimeConfig->StreamingConfig.IsEnabled ||
                     gpBoardRuntimeConfig->StreamingConfig.Running;

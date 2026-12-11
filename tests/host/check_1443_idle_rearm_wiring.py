@@ -9,9 +9,11 @@ ADC.c, ADC_Tasks -- admission is ATOMIC (fw#1444 audit r1, Q3):
   W1  exactly one AdcIdle_Decide call, passed `sessionActive` and `doneSeq`;
       `sessionActive` is built from StreamingConfig.IsEnabled AND .Running.
   W2  exactly one taskENTER_CRITICAL/taskEXIT_CRITICAL pair, and inside it, in
-      this order: the sessionActive read, the doneSeq read (from a completion
-      sequence), AdcIdle_Decide, ADC_IdleTriggerLocked, the
-      `gIdleTrigSeq[i] = doneSeq` snapshot.
+      this order: the tick read (`now = xTaskGetTickCount()`; read before the
+      lock, a preemption makes a fresh trigger look timed out -- audit r2),
+      the sessionActive read, the doneSeq read (from a completion sequence),
+      AdcIdle_Decide, ADC_IdleTriggerLocked, the `gIdleTrigSeq[i] = doneSeq`
+      snapshot; and `gIdleTrigTick[i] = now` also inside it.
   W3  nothing that logs, prints, blocks or does FP between ENTER and EXIT --
       in ADC_Tasks and in ADC_DrainIdle -- nor anywhere in the locked trigger
       path (ADC_IdleTriggerLocked, which must call
@@ -147,7 +149,9 @@ def check(srcs):
         rd = re.search(r'\bdoneSeq\s*=[^;]*\b(gAd7609ConvDoneSeq|gMc12bConvDoneSeq)\b', tasks)
         trig = [m.start() for m in re.finditer(r'\bADC_IdleTriggerLocked\s*\(', tasks)]
         snap = first(r'\bgIdleTrigSeq\s*\[\s*i\s*\]\s*=\s*doneSeq\s*;', tasks)
-        steps = [('sessionActive read', sa.start() if sa else None),
+        tk = re.search(r'\bnow\s*=\s*\(uint32_t\)\s*xTaskGetTickCount\s*\(|\bnow\s*=\s*xTaskGetTickCount\s*\(', tasks)
+        steps = [('tick read (now = xTaskGetTickCount())', tk.start() if tk else None),
+                 ('sessionActive read', sa.start() if sa else None),
                  ('doneSeq read', rd.start() if rd else None),
                  ('AdcIdle_Decide', c),
                  ('ADC_IdleTriggerLocked', trig[0] if len(trig) == 1 else None),
@@ -163,6 +167,9 @@ def check(srcs):
                 out.append('W2: %s is not inside the admission critical section, in order' % name)
                 break
             prev = pos
+        st = first(r'\bgIdleTrigTick\s*\[\s*i\s*\]\s*=\s*now\s*;', tasks)
+        if st is None or not (a <= st < b):
+            out.append('W2: gIdleTrigTick[i] = now is not inside the admission critical section')
     out += forbidden_inside(tasks, 'ADC_Tasks')
 
     locked = get(adc, 'ADC_IdleTriggerLocked')
@@ -259,6 +266,8 @@ LOGBLK = ('            if (d == ADC_IDLE_TRIGGER_AFTER_TIMEOUT) {\n'
 SESS = ('            bool sessionActive =\n'
         '                    gpBoardRuntimeConfig->StreamingConfig.IsEnabled ||\n'
         '                    gpBoardRuntimeConfig->StreamingConfig.Running;\n')
+ENTER = '            taskENTER_CRITICAL();\n            // The tick is read INSIDE'
+TICK = '            uint32_t now = (uint32_t)xTaskGetTickCount();\n'
 STOP_DRAIN = ('        if (!ADC_DrainIdle()) {\n'
               '            LOG_E("Streaming: ADC did not drain before STOP (#1443)");\n'
               '        }\n')
@@ -272,11 +281,20 @@ ONCE = ('                LOG_E_ONCE(LOG_ONCE_ADC_IDLE_REARM_TIMEOUT,\n'
 MUTANTS = [
     # Q3: atomic admission
     ('Q3 critical section removed', 'adc', [
-        ('            taskENTER_CRITICAL();\n' + SESS, SESS),
+        (ENTER, '            // The tick is read INSIDE'),
         ('                gIdlePending[i] = fired;\n            }\n            taskEXIT_CRITICAL();\n',
          '                gIdlePending[i] = fired;\n            }\n')]),
     ('Q3 session read before the lock', 'adc', [
-        ('            taskENTER_CRITICAL();\n' + SESS, SESS + '            taskENTER_CRITICAL();\n')]),
+        (SESS, ''),
+        (ENTER, SESS + ENTER)]),
+    ('r3 tick read before the lock', 'adc', [
+        (TICK, ''),
+        ('            const uint32_t timeoutTicks =\n',
+         '            uint32_t now = (uint32_t)xTaskGetTickCount();\n            const uint32_t timeoutTicks =\n')]),
+    ('r3 tick stamp after the lock', 'adc', [
+        ('                gIdleTrigTick[i] = now;\n', ''),
+        ('            taskEXIT_CRITICAL();\n\n' + LOGBLK,
+         '            taskEXIT_CRITICAL();\n            gIdleTrigTick[i] = now;\n\n' + LOGBLK)]),
     ('Q3 Running only (the r1 check)', 'adc', [
         ('gpBoardRuntimeConfig->StreamingConfig.IsEnabled ||\n'
          '                    gpBoardRuntimeConfig->StreamingConfig.Running;',
