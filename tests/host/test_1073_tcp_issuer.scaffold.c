@@ -490,6 +490,25 @@ TEST(a_request_for_a_closed_connection_arms_nothing) {
     ASSERT_EQ(gRecvArms, 0);
 }
 
+/* #1428 r5 (audit r4, blind H2): a request posted, then -- before the WINC
+ * task services it -- a delivery for the same connection lands (an adopted
+ * client's first chunk). Arming over it would let the next receive overwrite
+ * it, so the service arms nothing; consuming the chunk posts a fresh request,
+ * and that one arms. */
+TEST(a_delivery_waiting_at_service_time_is_not_armed_over) {
+    reset();
+    receive("*ESE 1\r");                         /* request posted */
+    memcpy(gServer.client.readBuffer, "*IDN?\r", 6);
+    gServer.client.readBufferLength = 6;          /* the RECV callback, WINC task */
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 0);
+    ASSERT_EQ((int)gServer.client.readBufferLength, 6);
+    wifi_tcp_server_ProcessReceivedBuff();        /* WifiTask consumes it */
+    ASSERT_TRUE(wifi_tcp_server_RearmPending());
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+}
+
 /* No request, no arm: the service is not a second, unconditional re-arm. */
 TEST(no_request_no_arm) {
     reset();
@@ -757,6 +776,7 @@ int main(void) {
     RUN(a_request_for_a_replaced_connection_arms_nothing);
     RUN(a_request_for_a_closed_connection_arms_nothing);
     RUN(no_request_no_arm);
+    RUN(a_delivery_waiting_at_service_time_is_not_armed_over);
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
     RUN(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody);
     RUN(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody);

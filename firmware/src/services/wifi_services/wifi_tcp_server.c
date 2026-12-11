@@ -938,9 +938,13 @@ static uint32_t gConsoleGeneration = 0;
 // critical section and taken (read + cleared) together in another, so the
 // service never pairs one request's flag with another's generation.
 //
-// This adds no starvation dependency: the WINC task already has to run for
-// any TCP byte to arrive or leave, and WincIdleGate_ComputeDelay returns 0
-// while a request is pending, so the gate cannot pace a pending re-arm.
+// A request posts nothing to the driver, so the WINC task must come back on
+// its own to service it: in the READY state WDRV_WINC_Tasks waits at most
+// DAQIFI_WINC_READY_PEND_MS for a driver event (wdrv_winc.c, #1428 r5 -- the
+// r4 audit found it blocked forever, leaving a split command's tail unread
+// until an unrelated interrupt), and WincIdleGate_ComputeDelay returns 0
+// while a request is pending, so the gate does not pace it either. And the
+// service never arms over a delivery WifiTask has not consumed yet.
 static volatile bool gRearmPending = false;
 static volatile uint32_t gRearmGeneration = 0;
 
@@ -967,6 +971,15 @@ void wifi_tcp_server_ServiceRearm(void) {
         return;
     }
     if (!wifi_tcp_server_ConnIsCurrent(generation)) {
+        return;
+    }
+    if (gpServerData->client.readBufferLength != 0U) {
+        // #1428 r5: a delivery WifiTask has not consumed is waiting -- e.g. an
+        // adopted client's first chunk, delivered by the WDRV_WINC_Tasks pass
+        // that ran after this request was posted. Arming now would let the
+        // next receive overwrite it. WifiTask consumes it and posts a fresh
+        // request. The RECV callback that sets the length runs on this task
+        // too, so the check cannot race it.
         return;
     }
     // Only this task publishes a socket (the accept handler), so the number

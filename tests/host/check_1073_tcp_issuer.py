@@ -23,6 +23,7 @@ Exit 0 = baseline green and every mutant killed; 1 = red baseline or survivor;
 2 = could not build or apply something (never a pass).
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -130,6 +131,11 @@ MUTANTS = (
      "    }\n",
      "    generation = gServer.client.connGeneration;\n",
      "no_request_no_arm"),
+    # #1428 r5: the service arms over a delivery WifiTask has not consumed.
+    ("rearm_over_an_unconsumed_delivery",
+     "    if (gpServerData->client.readBufferLength != 0U) {\n",
+     "    if (0) {\n",
+     "a_delivery_waiting_at_service_time_is_not_armed_over"),
     ("b_exec_write_ungated",
      "    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
      "    return wifi_tcp_server_WriteBuffer(data, len);",
@@ -476,6 +482,79 @@ def pin_self_test():
     return bad
 
 
+# ---- #1428 r5: the READY state's pend is finite ---------------------------
+# A request posts nothing to the driver, so the WINC task must return from
+# WDRV_WINC_Tasks on its own (r4 audit: it blocked forever). Pinned in the
+# vendored driver, comment-stripped: the READY case pends on the named
+# constant inside its OSAL_RESULT_TRUE branch, never OSAL_WAIT_FOREVER, and
+# the constant is a real bound.
+WDRV_WINC_C = os.path.join(SRC, "config", "default", "driver", "winc",
+                           "wdrv_winc.c")
+READY_PEND_MAX_MS = 20
+
+
+def pin_ready_pend(text):
+    """Problems with the READY-state pend in `text` (wdrv_winc.c)."""
+    code = strip_c(text)
+    # The file has more than one READY case (WDRV_WINC_Status too); the one
+    # pinned is the one that pends on the driver's event semaphore.
+    spans = [m.group(1) for m in re.finditer(
+        r"case\s+SYS_STATUS_READY\s*:(.*?)case\s+SYS_STATUS_ERROR\s*:", code, re.S)
+        if "drvEventSemaphore" in m.group(1)]
+    if len(spans) != 1:
+        return ["expected one SYS_STATUS_READY case that pends on "
+                "drvEventSemaphore, found %d" % len(spans)]
+    ready, problems = spans[0], []
+    if "OSAL_WAIT_FOREVER" in ready:
+        problems.append("the READY case still pends OSAL_WAIT_FOREVER")
+    pend = re.search(r"if\s*\(\s*OSAL_RESULT_TRUE\s*==\s*OSAL_SEM_Pend\s*\("
+                     r"\s*&pDcpt->pCtrl->drvEventSemaphore\s*,\s*"
+                     r"DAQIFI_WINC_READY_PEND_MS\s*\)\s*\)\s*\{", ready)
+    if not pend:
+        problems.append("the READY case does not branch on a pend of "
+                        "DAQIFI_WINC_READY_PEND_MS")
+    else:
+        # A timeout now happens every DAQIFI_WINC_READY_PEND_MS, so nothing
+        # may run on it: after the branch's body only `break;` may follow
+        # (no else, no log, no counter).
+        depth, i = 1, pend.end()
+        while depth and i < len(ready):
+            depth += {"{": 1, "}": -1}.get(ready[i], 0)
+            i += 1
+        if not re.fullmatch(r"\s*break\s*;\s*\}?\s*", ready[i:]):
+            problems.append("code runs on a timed-out READY pend: %r"
+                            % ready[i:].strip()[:60])
+    # strip_c drops preprocessor lines; read the define with comments removed.
+    nocom = re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.S)
+    d = re.findall(r"^\s*#define\s+DAQIFI_WINC_READY_PEND_MS\s+(\d+)U?\b",
+                   nocom, re.M)
+    if len(d) != 1 or not 1 <= int(d[0]) <= READY_PEND_MAX_MS:
+        problems.append("DAQIFI_WINC_READY_PEND_MS is not defined once, "
+                        "within 1..%d ms: %r" % (READY_PEND_MAX_MS, d))
+    return problems
+
+
+def ready_pend_self_test():
+    good = ("#define DAQIFI_WINC_READY_PEND_MS   10U\n"
+            "switch (s) { case SYS_STATUS_READY: {\n"
+            "/* OSAL_WAIT_FOREVER only in a comment */\n"
+            "if (OSAL_RESULT_TRUE == OSAL_SEM_Pend(&pDcpt->pCtrl->drvEventSemaphore,"
+            " DAQIFI_WINC_READY_PEND_MS)) { h(); } break; }\n"
+            "case SYS_STATUS_ERROR: { break; } }\n")
+    cases = (
+        ("expected shape", good, True),
+        ("back to WAIT_FOREVER",
+         good.replace(" DAQIFI_WINC_READY_PEND_MS))", " OSAL_WAIT_FOREVER))"), False),
+        ("timeout too long", good.replace("10U", "500U"), False),
+        ("an else that runs on every timeout",
+         good.replace("{ h(); } break;", "{ h(); } else { log(); } break;"), False),
+        ("result not branched on",
+         good.replace("if (OSAL_RESULT_TRUE == OSAL_SEM_Pend",
+                      "(void)OSAL_SEM_Pend").replace(")) { h(); }", "); h();"), False),
+    )
+    return [label for label, text, ok in cases if (not pin_ready_pend(text)) != ok]
+
+
 # ---- #1428 r4: the idle gate must not pace a pending re-arm -----------------
 # The REAL WincIdleGate_ComputeDelay from tasks.c, against stubs: READY,
 # streaming on USB, no client -- the one state the gate paces at 50 ms --
@@ -549,6 +628,18 @@ def main(argv):
             print("  " + p)
         return 1
     print("pin: recv()/ServiceRearm callers as expected (self-test 4/4)")
+    bad = ready_pend_self_test()
+    if bad:
+        raise Refused("READY-pend pin failed its own self-test: %s" % bad)
+    with open(WDRV_WINC_C, encoding="utf-8", errors="replace") as fh:
+        problems = pin_ready_pend(fh.read())
+    if problems:
+        print("PIN FAILED (#1428 r5: the WINC task returns to service a "
+              "re-arm):")
+        for p in problems:
+            print("  " + p)
+        return 1
+    print("pin: the READY pend is finite, nothing runs on its timeout (self-test 5/5)")
     out_exe = None
     if "--out" in argv:
         out_exe = os.path.abspath(argv[argv.index("--out") + 1])
