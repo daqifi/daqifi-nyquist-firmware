@@ -1,6 +1,9 @@
-# Command patterns whose callback has no computable parameter bound (a read
-# in a loop, recursion, or the scpi_t* passed to something
-# scpi_param_bound.py cannot resolve). Such a row carries no SCPI_MAXP, so an
-# over-long unit reaches its callback as before #1401. One reason comment
-# directly above each entry (the checker enforces it). Empty today: every row
-# is bounded.
+# Command patterns whose callback scpi_param_bound.py cannot analyse (a read
+# in a loop, recursion through a reader, an unmodelled use of the context, a
+# reader's address taken -- see the checker's docstring). One reason comment
+# directly above each entry (the checker enforces it). An entry is either
+#   PATTERN        the row carries no SCPI_MAXP, so an over-long unit reaches
+#                  its callback as before #1401; or
+#   PATTERN = n    a person reviewed the callback and found it reads at most
+#                  n parameters; the row must declare SCPI_MAXP(n).
+# Empty today: every row is analysable.

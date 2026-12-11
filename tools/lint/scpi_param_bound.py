@@ -19,37 +19,49 @@ for an extra parameter (SCPILAN.c's spi_RejectTrailingParam and
 SCPI_LANNoFurtherParameter, SD:GET's) counts as a read, so such a row is
 allowed exactly one more and the probe keeps answering with its own error.
 
-THE BOUND. Every parameter a callback reads goes through libscpi's
-SCPI_Parameter (each SCPI_Param* reader calls it). So
+THE BOUND -- FAIL-CLOSED. Every parameter a callback reads goes through
+libscpi's SCPI_Parameter (each SCPI_Param* reader calls it). The checker
+models a small part of C exactly and refuses to guess at the rest (Graph):
 
   bound(f) = (calls to SCPI_Parameter in f)
-           + for each call in f that passes f's own scpi_t* parameter to g:
-               bound(g)
-           + for each function NAME passed in such a call (a runner like
-             SCPI_MemRunClaimed(context, Body, ...)): bound(Body)
+           + for each direct call in f to a READER g: bound(g)
+           + for each reader B passed to a runner (SCPI_MemRunClaimed(context,
+             Body, ...)): bound(B) x the times the runner can call it
 
-UNBOUNDED -- the row declares no maximum and must be listed, with a reason, in
-scpi_param_bound-unchecked.txt -- when a counted call sits inside a loop, the
-call graph recurses, or the scpi_t* is passed to something this cannot
-resolve (a function pointer other than the transport's write/control/error/
-flush, which read nothing).
+where a READER is a function whose body (macros expanded) names
+SCPI_Parameter, raw program data or another reader. Every other function
+reads 0. The context counts only as BARE names: a reader's scpi_t* parameter
+given anything else -- an alias, a cast, a stored copy, a member, a
+conditional -- is not modelled.
 
-REFUSED OUTRIGHT, because each would let a read reach a callback by a route
-the bound does not follow:
-  - a SCPI_Parameter call whose first argument is not its function's own
-    scpi_t* parameter;
-  - a macro whose body calls a SCPI_Param* reader;
+UNANALYSABLE -- the row needs a person: list it in
+scpi_param_bound-unchecked.txt with a reason, either as `PATTERN` (no
+SCPI_MAXP, so an over-long unit reaches its callback as before #1401) or as
+`PATTERN = n` (a reviewed maximum the row must declare) -- when its call
+graph holds anything outside the model: a read in a loop (a backward goto
+included), recursion through a reader, an unmodelled use of the context, a
+reader's address taken other than as a countable runner argument, a call
+through a command's `callback`, or a macro that cannot be expanded exactly.
+
+REFUSED for the whole table, because the model rests on them:
+  - a SCPI_Parameter call whose first argument is not its function's
+    context;
+  - a reader's address taken anywhere outside the command table and a
+    countable runner argument, unless scpi_param_bound-addr.txt lists it
+    with a reviewed reason;
+  - a command's `callback` used other than by comparing it (outside
+    libscpi's dispatcher);
+  - a file not read as C that names a reader, SCPI_Parameter, raw program
+    data, scpi_t or the command table;
   - a callback whose call graph reads libscpi's raw program data
     (lex_state, programData, cmd_raw, scpiLex_*, scpiParser_*) and is not
     listed, with a reason, in scpi_param_bound-raw.txt.
 
 Sources are the files the build compiles (configurations.xml <itemPath>) and
-every header under firmware/src that name scpi_t (one that does not defines
-no function taking it; leaving it out fails closed, as an unresolved callee),
-read through cdef.compiler_view (splices,
-comments and literals handled the one way every lint here handles them).
-Several definitions of one name (board variants, #if branches) take the
-LARGEST bound.
+every header under firmware/src that names scpi_t, read through
+cdef.compiler_view (splices, comments and literals handled the one way every
+lint here handles them). Several definitions of one name (board variants, #if
+branches) take the LARGEST bound.
 
 Usage:
     python3 tools/lint/scpi_param_bound.py            # check
@@ -73,6 +85,7 @@ GATE_H = os.path.join(REPO, "firmware", "src", "services", "SCPI",
                       "SCPIGateValue.h")
 UNCHECKED = os.path.join(HERE, "scpi_param_bound-unchecked.txt")
 RAW = os.path.join(HERE, "scpi_param_bound-raw.txt")
+ADDR = os.path.join(HERE, "scpi_param_bound-addr.txt")
 
 PRIMITIVE = "SCPI_Parameter"
 # A registered placeholder: it logs "'<pattern>' is registered but not
@@ -81,18 +94,19 @@ PRIMITIVE = "SCPI_Parameter"
 # keeps that documented answer -- the reason for #1401 (state changed before
 # the -108) cannot arise in a callback that changes nothing.
 PLACEHOLDER = "SCPI_NotImplemented"
-TRANSPORT_MEMBERS = frozenset(("write", "control", "error", "flush"))
+# libscpi's dispatcher: it runs a row's callback through `cmd->callback`, so
+# it can read whatever any row reads. A reader by fiat; reaching it from a
+# callback (a re-entrant dispatch) is unbounded.
+DISPATCHER = "processCommand"
+# A command's callback is reachable only through a scpi_command_t, which code
+# gets only by naming one of these. In a function that does, a `callback`
+# member may be compared (`== X`, `!= NULL`) and nothing else -- except the
+# dispatcher's own call. Copying it out would let a later call through the
+# copy read parameters the bound does not count.
+TABLE_TOKENS = frozenset(("scpi_command_t", "scpi_commands", "cmdlist",
+                          "param_list"))
 RAW_ACCESS = re.compile(r"\b(lex_state|programData|cmd_raw|scpiLex_\w+|"
                         r"scpiParser_\w+)\b")
-# The C library cannot reach SCPI_Parameter, so a call to one of these reads
-# nothing even when the over-approximated "context" set matches an argument
-# (a macro's parameters are all treated as contexts).
-LIBC = frozenset(("strlen", "strnlen", "strcmp", "strncmp", "strcpy",
-                  "strncpy", "strcat", "strncat", "strchr", "strrchr",
-                  "strstr", "memcpy", "memmove", "memset", "memcmp",
-                  "snprintf", "sprintf", "vsnprintf", "printf", "strtol",
-                  "strtoul", "strtod", "atoi", "abs", "labs", "isdigit",
-                  "isspace", "isalpha", "toupper", "tolower"))
 KEYWORDS = frozenset(("if", "for", "while", "switch", "return", "sizeof",
                       "do", "else", "case", "_Static_assert", "defined"))
 
@@ -225,6 +239,9 @@ def _loop_spans(body):
     for m in re.finditer(r"\bdo\b\s*", body):
         if m.end() < len(body) and body[m.end()] == "{":
             end = cdef.match_brace(body, m.end()) or len(body)
+            # `do { ... } while (0)` -- the macro idiom -- runs once.
+            if re.match(r"\s*\}?\s*while\s*\(\s*0\s*\)", body[end:end + 40]):
+                continue
         else:
             end = len(body)     # braceless do: the body is not parsed
         spans.append((m.start(), end))
@@ -237,28 +254,11 @@ def _loop_spans(body):
     return spans
 
 
-def _blank_parens(code):
-    """`code` with everything inside parentheses blanked."""
-    out, depth = [], 0
-    for c in code:
-        if c == "(":
-            depth += 1
-        elif c == ")":
-            depth = max(0, depth - 1)
-        out.append(" " if depth and c not in "()" else c)
-    return "".join(out)
-
-
 def _scpi_params(params):
     """Names of the scpi_t* parameters in a parameter-list text."""
     return set(re.findall(
         r"\bscpi_t\s*\*\s*(?:const\s+)?([A-Za-z_]\w*)\s*(?:,|$)",
         params or ""))
-
-
-_SCPI_DECL = re.compile(r"\bscpi_t\b\s*(?:\*\s*(?:const\s+)?)?([A-Za-z_]\w*)\b"
-                        r"(?!\s*\()")
-_SCPI_CAST = re.compile(r"\(\s*(?:const\s+)?scpi_t\s*\*\s*\)")
 
 
 def _param_names(params):
@@ -275,19 +275,6 @@ def _param_names(params):
     return names
 
 
-# An assignment or initializer whose value may be a context: `lhs = [cast]
-# [&]name`, where lhs is a name, a member (`.m` / `->m`) or a subscript.
-_ASSIGN = re.compile(
-    r"(?P<lhs>(?:->|\.)\s*[A-Za-z_]\w*|\]|[A-Za-z_]\w*)\s*=(?![=])\s*"
-    r"(?P<rhs>(?:\(\s*(?:const\s+)?[A-Za-z_]\w*(?:\s*\*)*\s*\)\s*)?&?\s*"
-    r"[A-Za-z_]\w*(?:\s*\([^;]*?\))?)(?=\s*[;,)}])")
-_RETURN = re.compile(
-    r"\breturn\s+(?P<rhs>(?:\(\s*(?:const\s+)?[A-Za-z_]\w*(?:\s*\*)*\s*\)"
-    r"\s*)?&?\s*[A-Za-z_]\w*)\s*;")
-_AGGREGATE = re.compile(r"=\s*\{([^{};]*)\}")
-_NOT_TYPES = KEYWORDS | {"return", "else", "case", "goto"}
-
-
 def _fnptr_params(params):
     """Names of function-pointer parameters: `T (*name)(...)`, or a typedef'd
     pointer whose type name ends _fn / _cb / _body_t."""
@@ -296,222 +283,333 @@ def _fnptr_params(params):
                            r"\s*(?:,|$)", params or "")))
 
 
-class Graph(object):
-    """The call graph over every definition, followed along the context.
+_IDENT = re.compile(r"[A-Za-z_]\w*")
+MAX_EXPANSIONS = 64
 
-    "The context" in a function is: its scpi_t / scpi_t* parameters and
-    locals, file-scope scpi_t globals, anything cast to `(scpi_t *)`, and
-    whatever _propagate() shows the context can flow into -- a parameter in
-    a position some caller passes it in (whatever that parameter's type), a
-    local or global alias, a member it was stored in, a function returning
-    it. Over-approximating only adds calls to follow, which can only raise a
-    bound or make it unresolved -- the safe directions.
+
+def _paren_tree(code):
+    """({open: close}, innermost open paren index at each position or -1)."""
+    match, inner, stack = {}, [-1] * len(code), []
+    for j, c in enumerate(code):
+        if c == "(":
+            stack.append(j)
+        inner[j] = stack[-1] if stack else -1
+        if c == ")" and stack:
+            match[stack.pop()] = j
+    return match, inner
+
+
+def _callee(code, o):
+    """What the parenthesis at `o` calls: ('name', n), ('member', m),
+    ('indirect', None) for `)(` / `](`, or (None, None) when it is not a
+    call (grouping, a cast, a keyword's condition)."""
+    pre = code[:o].rstrip()
+    m = re.search(r"([A-Za-z_]\w*)$", pre)
+    if m:
+        if m.group(1) in KEYWORDS:
+            return (None, None)
+        before = pre[:m.start()].rstrip()
+        if before.endswith("->") or before.endswith("."):
+            return ("member", m.group(1))
+        return ("name", m.group(1))
+    if pre.endswith(")") or pre.endswith("]"):
+        return ("indirect", None)
+    return (None, None)
+
+
+def _arg_at(code, o, c, p):
+    """(position, text) of the argument of the call (o, c) that holds `p`."""
+    depth, k, start = 0, 0, o + 1
+    for j in range(o + 1, c):
+        ch = code[j]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            if start <= p < j:
+                return k, code[start:j].strip()
+            k, start = k + 1, j + 1
+    return k, code[start:c].strip()
+
+
+def _unparen(a):
+    """`a` less wrapping parentheses -- and nothing else (not a cast, not &)."""
+    a = a.strip()
+    while a.startswith("(") and _close_paren(a, 0) == len(a) - 1:
+        a = a[1:-1].strip()
+    return a
+
+
+def _is_member(code, p):
+    pre = code[:p].rstrip()
+    return pre.endswith("->") or pre.endswith(".")
+
+
+def _is_called(code, end):
+    return code[end:end + 200].lstrip().startswith("(")
+
+
+class Graph(object):
+    """FAIL-CLOSED. The bound is exact for a small, checkable model, and every
+    construct outside it makes the row unbounded -- it is never guessed at.
+
+    READERS. A function is a READER when its body -- macros expanded, as
+    the preprocessor would -- names SCPI_Parameter, libscpi's raw program
+    data (RAW_ACCESS), or another reader. Nothing else can consume a
+    parameter, so a function that is not a reader reads 0, whatever it is
+    passed or stores.
+
+    THE CONTEXT. In a function: its scpi_t* parameters, and any parameter in
+    a position some caller passes one of ITS context names in, as a bare
+    argument (parentheses allowed; no cast, no &, no arithmetic).
+
+    THE MODEL. In a reader reached from a row's callback, each mention of a
+    reader must be one of
+      - a direct call, whose context-position arguments are BARE context
+        names of the caller -- counted, with the callee's own bound;
+      - a bare argument to a defined runner whose function-pointer parameter
+        at that position is only ever called, never in a loop -- counted
+        once per such call (fnptr_mult).
+    Anything else is UNBOUNDED: the address of a reader taken any other way
+    (`&Reader`, a cast, a table, a store), a reader's scpi_t* parameter given
+    anything but a bare context name (an alias, a stored copy, a cast, a
+    member, a global), a read or a reading call in a loop (a backward goto
+    included), recursion through a reader, a call through a `callback`
+    member, the context given bare to a function that is not defined, a
+    macro that cannot be expanded exactly (several definitions, # or ##,
+    varargs). What the context is stored into, compared with or cast to
+    does not matter: a read through a copy has to hand that copy to a
+    reader, and that hand-off is the unmodelled use refused above.
+
+    The model rests on two facts the checker also pins, as problems for the
+    whole table: SCPI_Parameter is only ever called with a context name, and
+    no reader's address is taken anywhere outside the command table and a
+    runner argument (scpi_param_bound-addr.txt lists the reviewed
+    exceptions, each a function that runs in its own task or on later
+    input, never inside a command's callback).
     """
 
-    def __init__(self, sources):
-        self.defs = {}          # name -> [(file, body_code, params)]
+    def __init__(self, sources, addr_ok=()):
+        self.addr_ok = set(addr_ok)
+        self.defs = {}          # name -> [[file, body, params]]
+        self.macros = {}        # name -> [(params or None, body)]
         self.problems = []
         self.skipped = []
-        self.scpi_names = set()
-        macros = {}
+        self.file_scope = {}    # file -> code outside every function body
         for path, text in sources.items():
             try:
                 view = cdef.compiler_view(text)
             except cdef.AmbiguousDefinition as exc:
-                # Fails CLOSED: this file's functions are absent from the
-                # graph, so a callee here given the context is unresolved and
-                # its row unbounded -- never a silent 0.
-                self.skipped.append("%s (%s)" % (path, str(exc)[:80]))
+                # This file's functions are absent from the graph. That is
+                # sound only while the file names nothing that can read
+                # (global_problems checks its tokens).
+                self.skipped.append((path, str(exc)[:80],
+                                     set(_IDENT.findall(cdef.mask(text)))))
                 continue
+            outside = list(view.code)
             for name, start, end in view.spans:
                 params = cdef.parameters_before(view.code, start)
                 self.defs.setdefault(name, []).append(
-                    (path, view.code[start:end], params))
-            # File-scope scpi_t declarations only: a local one seeds just its
-            # own function (_propagate). A name typed scpi_t in one function
-            # says nothing about a same-named variable in another.
-            outside = list(view.code)
-            for _name, start, end in view.spans:
+                    [path, view.code[start:end], params])
                 outside[start:end] = " " * (end - start)
-            # ...and not a prototype's parameter list.
-            self.scpi_names.update(_SCPI_DECL.findall(
-                _blank_parens("".join(outside))))
-            self._macros(path, view.matchmask, macros)
-        for name, entries in macros.items():
-            if name not in self.defs:
-                self.defs[name] = entries
-        self.global_ctx = set()     # non-local names a context was stored in
-        self.member_ctx = set()     # member names a context was stored in
-        self.ctx_returners = set()  # functions that return a context
-        self.ctx_users = set()      # functions reaching a NON-local context
+            self.file_scope[path] = "".join(outside)
+            for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)"
+                                 r"(\(([^)]*)\))?([^\n]*)", view.matchmask,
+                                 re.M):
+                if m.group(2) is None:
+                    mparams = None
+                elif m.group(3).strip():
+                    mparams = tuple(p.strip() for p in m.group(3).split(","))
+                else:
+                    mparams = ()
+                d = (mparams, m.group(4).strip())
+                lst = self.macros.setdefault(m.group(1), [])
+                if d not in lst:
+                    lst.append(d)
+        self._find_readers()
+        self.bad = {}           # (fn, i) -> why its body cannot be modelled
+        for fn in self.readers:
+            for i, entry in enumerate(self.defs[fn]):
+                entry[1], why = self._expand(entry[1])
+                if why:
+                    self.bad[(fn, i)] = why
+        self.ctx = {}
+        for fn, entries in self.defs.items():
+            for i, (_p, _b, params) in enumerate(entries):
+                self.ctx[(fn, i)] = set(_scpi_params(params))
         self._propagate()
-        self._find_users()
-        self._check_primitive_calls()
         self.memo = {}
-        self._assumed = set()       # cycle heads provisionally read as 0
 
-    def _macros(self, path, matchmask, macros):
-        """Function-like macros become pseudo-definitions, so a macro
-        expanding to a reader is followed like a call. Their parameters are
-        untyped (`void * p`): one becomes a context only where a call site
-        passes a context in that position (Graph._propagate). An OBJECT-like macro that calls a reader is refused: it
-        takes no context argument, so its read is on some other context."""
-        for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)(?![\w(])"
-                             r"([^\n]*)", matchmask, re.M):
-            if re.search(r"\bSCPI_Param\w*\s*\(", m.group(2)):
-                self.problems.append(
-                    "%s: object-like macro %s calls a SCPI_Param* reader; "
-                    "the bound cannot follow that read" % (path, m.group(1)))
-        for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)\(([^)]*)\)"
-                             r"([^\n]*)", matchmask, re.M):
-            name, mparams, body = m.group(1), m.group(2), m.group(3)
-            pseudo = ", ".join("void * %s" % p.strip()
-                               for p in mparams.split(",")
-                               if re.match(r"^\s*[A-Za-z_]\w*\s*$", p))
-            macros.setdefault(name, []).append((path, "{%s;}" % body, pseudo))
+    # -- macros --------------------------------------------------------------
+    def _macro_tokens(self, name, seen):
+        out = set()
+        if name in seen:
+            return out
+        seen.add(name)
+        for _params, body in self.macros.get(name, ()):
+            for t in _IDENT.findall(body):
+                out.add(t)
+                if t in self.macros:
+                    out |= self._macro_tokens(t, seen)
+        return out
 
-    def is_context(self, arg, own):
-        if _SCPI_CAST.search(arg):
-            return True
-        a = arg.strip()
-        while a.startswith("(") and a.endswith(")") and \
-                _close_paren(a, 0) == len(a) - 1:
-            a = a[1:-1].strip()
-        # A remaining cast to some other pointer type: `(void *)ctx`.
-        a = re.sub(r"^\(\s*(?:const\s+)?[A-Za-z_]\w*(?:\s*\*)+\s*\)\s*",
-                   "", a)
-        a = a.lstrip("&").strip()
-        m = re.match(r"^([A-Za-z_]\w*)\s*\(", a)
-        if m and m.group(1) in self.ctx_returners:
-            return True
-        m = re.search(r"(?:\.|->)\s*([A-Za-z_]\w*)$", a)
-        if m and m.group(1) in self.member_ctx:
-            return True
-        return (a in own or a in self.scpi_names or a in self.global_ctx)
+    def _reads(self, tokens):
+        return (PRIMITIVE in tokens or bool(tokens & self.readers) or
+                any(RAW_ACCESS.match(t) for t in tokens))
 
-    def own(self, fn, i):
-        return self.ctx.get((fn, i), set())
+    def _pastes_reader(self, code, seen=None):
+        """True when a `##` in a macro invoked in `code` (or in a macro those
+        expand to) could build a reader's name: its LEFT operand -- a literal
+        identifier, or the identifiers of the argument a parameter stands for
+        -- is a proper prefix of a reader's name. The left fragment of a pasted
+        name is always such a prefix, so this misses none."""
+        seen = set() if seen is None else seen
+        names = self.readers | {PRIMITIVE}
+
+        def prefix(frags):
+            return any(n.startswith(f) and n != f for f in frags for n in names)
+        for m in _IDENT.finditer(code):
+            name = m.group(0)
+            if name not in self.macros or name in seen:
+                continue
+            seen.add(name)
+            k = m.end()
+            while k < len(code) and code[k] in " \t\r\n":
+                k += 1
+            close = _close_paren(code, k) if code[k:k + 1] == "(" else -1
+            args = _split_args(code[k + 1:close]) if close > 0 else []
+            for mparams, mbody in self.macros[name]:
+                for left in re.findall(r"([A-Za-z_]\w*)\s*##", mbody):
+                    if mparams and left in mparams:
+                        i = mparams.index(left)
+                        frags = set(_IDENT.findall(args[i] if i < len(args)
+                                                   else " ".join(args)))
+                    else:
+                        frags = {left}
+                    if prefix(frags):
+                        return True
+                if self._pastes_reader(mbody, seen):
+                    return True
+        return False
+
+    def _expand(self, body):
+        """`body` with every macro invocation that names a reader -- in its
+        definition or in its arguments -- expanded as the preprocessor does,
+        so an argument used twice is read twice and a loop is a loop.
+        -> (body, None) or (body, why) when that cannot be done exactly."""
+        for _ in range(MAX_EXPANSIONS):
+            hit = None
+            for m in _IDENT.finditer(body):
+                name = m.group(0)
+                if name not in self.macros or _is_member(body, m.start()):
+                    continue
+                k = m.end()
+                while k < len(body) and body[k] in " \t\r\n":
+                    k += 1
+                close = _close_paren(body, k) if body[k:k + 1] == "(" else -1
+                args = body[k:close + 1] if close > 0 else ""
+                if self._reads(self._macro_tokens(name, set()) |
+                               set(_IDENT.findall(args))) or \
+                        self._pastes_reader(body[m.start():close + 1]
+                                            if close > 0 else name):
+                    hit = (m, k, close)
+                    break
+            if hit is None:
+                return body, None
+            m, k, close = hit
+            name = m.group(0)
+            if name in self.defs:
+                return body, "%s is both a macro and a function" % name
+            defs = self.macros[name]
+            if len(defs) != 1:
+                return body, "macro %s has %d definitions" % (name, len(defs))
+            mparams, mbody = defs[0]
+            if "#" in mbody or (mparams and "..." in mparams):
+                return body, "macro %s uses #, ## or varargs" % name
+            if mparams is None:
+                body = body[:m.start()] + " " + mbody + " " + body[m.end():]
+                continue
+            if close < 0:
+                return body, "macro %s is not invoked with (...)" % name
+            args = _split_args(body[k + 1:close])
+            if args == [""] and not mparams:
+                args = []
+            if len(args) != len(mparams):
+                return body, "macro %s: %d arguments for %d parameters" % (
+                    name, len(args), len(mparams))
+            sub = dict(zip(mparams, args))
+            text = _IDENT.sub(lambda t: sub.get(t.group(0), t.group(0)),
+                              mbody)
+            body = body[:m.start()] + " " + text + " " + body[close + 1:]
+        return body, "more than %d macro expansions" % MAX_EXPANSIONS
+
+    # -- the graph -------------------------------------------------------------
+    def _find_readers(self):
+        def tokens(fn, body):
+            ts = set(_IDENT.findall(body))
+            for t in list(ts):
+                if t in self.macros:
+                    ts |= self._macro_tokens(t, set())
+            # A reviewed address-take (scpi_param_bound-addr.txt) does not
+            # make its taker a reader -- unless the taker also CALLS it.
+            for t in list(ts):
+                if "%s %s" % (fn, t) in self.addr_ok and \
+                        not re.search(r"\b%s\s*\(" % re.escape(t), body):
+                    ts.discard(t)
+            return ts
+        toks = {fn: [tokens(fn, b) for _p, b, _q in entries]
+                for fn, entries in self.defs.items() if fn != PRIMITIVE}
+        self.readers = {DISPATCHER} if DISPATCHER in toks else set()
+        changed = True
+        while changed:
+            changed = False
+            for fn, tl in toks.items():
+                if fn not in self.readers and (
+                        any(self._reads(t) for t in tl) or any(
+                            self._pastes_reader(b)
+                            for _p, b, _q in self.defs[fn])):
+                    self.readers.add(fn)
+                    changed = True
 
     def _propagate(self):
-        """Where the context can flow, to a fixed point. Over-approximating
-        only adds calls to follow, so every widening here is safe.
-
-        - by POSITION: a call passing a context in argument k makes the
-          callee's parameter k a context, whatever its declared type (a
-          `void *p` handed on to another helper is still the context);
-        - by ALIAS: `local = [cast] ctx` makes `local` a context in that
-          function; a store into a NON-local name or a member makes that
-          global / member name a context in EVERY function;
-        - by RETURN: a function returning a context makes its calls contexts.
-        A store the analysis cannot name -- through a pointer (`*pp = ctx`)
-        or inside an aggregate initializer -- marks the function unbounded
-        (self.escape)."""
-        self.ctx, self.escape = {}, {}
-        for fn, entries in self.defs.items():
-            for i, (_p, body, params) in enumerate(entries):
-                self.ctx[(fn, i)] = (set(_scpi_params(params)) |
-                                     set(_SCPI_DECL.findall(body)))
+        """A parameter is a context where some caller passes one of ITS
+        context names there, bare. To a fixed point."""
         changed = True
         while changed:
             changed = False
             for fn, entries in self.defs.items():
-                for i, (_path, body, params) in enumerate(entries):
-                    if self._flow(fn, i, body, params):
-                        changed = True
+                for i, (_p, body, _q) in enumerate(entries):
+                    own = self.ctx[(fn, i)]
+                    if not own:
+                        continue
+                    match, inner = _paren_tree(body)
+                    for m in _IDENT.finditer(body):
+                        o = inner[m.start()]
+                        if m.group(0) not in own or o < 0 or o not in match:
+                            continue
+                        kind, name = _callee(body, o)
+                        if kind != "name" or name not in self.defs:
+                            continue
+                        k, a = _arg_at(body, o, match[o], m.start())
+                        if _unparen(a) != m.group(0):
+                            continue
+                        for j, entry in enumerate(self.defs[name]):
+                            names = _param_names(entry[2])
+                            if k < len(names) and names[k] and \
+                                    names[k] not in self.ctx[(name, j)]:
+                                self.ctx[(name, j)].add(names[k])
+                                changed = True
 
-    def _flow(self, fn, i, body, params):
-        own = self.ctx[(fn, i)]
-        changed = False
-        local = set(n for n in _param_names(params) if n)
-        for m in _ASSIGN.finditer(body):
-            if not self.is_context(m.group("rhs"), own):
-                continue
-            lhs = m.group("lhs")
-            if lhs == "]":
-                self.escape[(fn, i)] = "stores its scpi_t* in an array"
-                continue
-            mm = re.match(r"(?:->|\.)\s*([A-Za-z_]\w*)", lhs)
-            if mm:
-                if mm.group(1) not in self.member_ctx:
-                    self.member_ctx.add(mm.group(1))
-                    changed = True
-                continue
-            before = body[:m.start()].rstrip()
-            if before.endswith("*"):
-                prev = re.search(r"([A-Za-z_]\w*)\s*\**$", before)
-                if not prev or prev.group(1) in _NOT_TYPES:
-                    self.escape[(fn, i)] = ("stores its scpi_t* through a "
-                                            "pointer")
-                    continue
-                local.add(lhs)          # `T *lhs = ctx`: a declaration
-            elif re.search(r"(?:^|[^\w])([A-Za-z_]\w*)\s*$", before) and \
-                    re.search(r"([A-Za-z_]\w*)\s*$", before).group(1) \
-                    not in _NOT_TYPES:
-                local.add(lhs)          # `T lhs = ctx`: a declaration
-            elif re.search(r"\b[A-Za-z_]\w*[\s*]+%s\s*[=;,\[)]" % lhs, body):
-                local.add(lhs)          # declared elsewhere in this body
-            if lhs in local:
-                if lhs not in own:
-                    own.add(lhs)
-                    changed = True
-            elif lhs not in self.global_ctx:
-                self.global_ctx.add(lhs)
-                changed = True
-        for m in _AGGREGATE.finditer(body):
-            if any(self.is_context(a, own) for a in _split_args(m.group(1))):
-                self.escape[(fn, i)] = ("stores its scpi_t* in an aggregate "
-                                        "initializer")
-        for m in _RETURN.finditer(body):
-            if self.is_context(m.group("rhs"), own) and \
-                    fn not in self.ctx_returners:
-                self.ctx_returners.add(fn)
-                changed = True
-        for name, argv, _at, member in self.calls(body, own):
-            if name is None or member or name not in self.defs:
-                continue
-            for k, a in enumerate(argv):
-                if not self.is_context(a, own):
-                    continue
-                for j, (_p2, _b2, params2) in enumerate(self.defs[name]):
-                    names = _param_names(params2)
-                    if k < len(names) and names[k] and \
-                            names[k] not in self.ctx[(name, j)]:
-                        self.ctx[(name, j)].add(names[k])
-                        changed = True
-        return changed
-
-    def _find_users(self):
-        """Functions that can reach a context WITHOUT being passed one: they
-        name a file-scope or stored-into global context, a member a context
-        was stored in, or a function returning one -- or call such a
-        function. calls() follows every call to them, arguments or not, so
-        `gStash = ctx; Reader();` counts Reader's reads."""
-        names = self.scpi_names | self.global_ctx
-        pats = []
-        if names:
-            pats.append(r"\b(?:%s)\b" % "|".join(map(re.escape, sorted(names))))
-        if self.member_ctx:
-            pats.append(r"(?:\.|->)\s*(?:%s)\b"
-                        % "|".join(map(re.escape, sorted(self.member_ctx))))
-        if self.ctx_returners:
-            pats.append(r"\b(?:%s)\s*\("
-                        % "|".join(map(re.escape, sorted(self.ctx_returners))))
-        if not pats:
-            return
-        direct = re.compile("|".join(pats))
-        for fn, entries in self.defs.items():
-            if any(direct.search(body) for _p, body, _q in entries):
-                self.ctx_users.add(fn)
-        changed = True
-        while changed:
-            changed = False
-            users = re.compile(r"\b(?:%s)\s*\(" % "|".join(
-                map(re.escape, sorted(self.ctx_users))))
-            for fn, entries in self.defs.items():
-                if fn not in self.ctx_users and \
-                        any(users.search(body) for _p, body, _q in entries):
-                    self.ctx_users.add(fn)
-                    changed = True
+    def ctx_positions(self, fn):
+        if fn == PRIMITIVE:
+            return {0}
+        out = set()
+        for j, (_p, _b, params) in enumerate(self.defs.get(fn, ())):
+            for k, n in enumerate(_param_names(params)):
+                if n and n in self.ctx[(fn, j)]:
+                    out.add(k)
+        return out
 
     def fnptr_mult(self, fn):
         """How many times a function passed to `fn` can run per call of `fn`:
@@ -539,133 +637,197 @@ class Graph(object):
             best = max(best, n)
         return best
 
-    def _check_primitive_calls(self):
-        for name, defs in self.defs.items():
-            if name == PRIMITIVE:
-                continue
-            for i, (path, body, params) in enumerate(defs):
-                own = self.own(name, i)
-                for m in re.finditer(r"\b%s\s*\(" % PRIMITIVE, body):
-                    close = _close_paren(body, m.end() - 1)
-                    first = _split_args(body[m.end():close])[0]
-                    if not self.is_context(first, own):
-                        self.problems.append(
-                            "%s: %s() calls SCPI_Parameter(%s, ...), whose "
-                            "first argument is not a scpi_t expression; the "
-                            "bound cannot follow that read"
-                            % (path, name, first or "?"))
+    def runner_slot(self, g, k):
+        """True when argument k of g is a function-pointer parameter in every
+        definition of g, and g only ever calls it (fnptr_mult)."""
+        if g not in self.defs:
+            return False
+        for _p, _b, params in self.defs[g]:
+            names = _param_names(params)
+            if k >= len(names) or names[k] not in _fnptr_params(params):
+                return False
+        return self.fnptr_mult(g) is not None
 
-    def calls(self, body, own):
-        """(callee, argv, offset, member) for each call in `body` that reads
-        a parameter or passes the context. A call whose callee is not a plain
-        name -- `table[i](ctx)`, `(*fp)(ctx)` -- yields callee None, which the
-        bound treats as unresolved."""
-        for m in re.finditer(r"(?:([A-Za-z_]\w*)|([\])]))\s*\(", body):
-            name = m.group(1)
-            if name in KEYWORDS:
-                continue
-            open_i = m.end() - 1
-            close = _close_paren(body, open_i)
-            if close < 0:
-                continue
-            argv = _split_args(body[open_i + 1:close])
-            pre = body[:m.start()].rstrip()
-            member = name is not None and (pre.endswith("->") or
-                                           pre.endswith("."))
-            if (name == PRIMITIVE or name in self.ctx_users or
-                    any(self.is_context(a, own) for a in argv)):
-                yield name, argv, m.start(), member
-
+    # -- the bound -------------------------------------------------------------
     def bound(self, fn, stack=()):
-        """(bound or None, why, reads_raw) for the function `fn`.
-
-        Recursion: re-entering `fn` provisionally reads 0 for it. That is
-        accepted only if fn's own bound then comes out 0 -- a cycle that
-        reads nothing, such as a stop path re-entering itself through a
-        reset. Any read on the cycle makes fn unbounded. A value computed
-        while an ANCESTOR's provisional 0 is outstanding is a lower bound
-        only, so it is returned but not memoised; None is memoised always,
-        since nothing raises an unbounded result."""
+        """(bound or None, why, reads_raw). No value is provisional -- a
+        cycle is None outright -- so every result is memoised."""
         if fn in self.memo:
             return self.memo[fn]
         if fn in stack:
-            self._assumed.add(fn)
-            return (0, "", False)
-        before = set(self._assumed)
-        b, why, raw = self._bound(fn, stack)
-        mine = self._assumed - before
-        if fn in mine:
-            self._assumed.discard(fn)
-            mine.discard(fn)
-            if b:
-                b, why = None, "recursion through %s with reads on the cycle" % fn
-        if b is None or not mine:
-            self.memo[fn] = (b, why, raw)
-        return (b, why, raw)
+            return (None, "recursion through %s" % fn, False)
+        self.memo[fn] = result = self._bound(fn, stack + (fn,))
+        return result
 
     def _bound(self, fn, stack):
         if fn not in self.defs:
-            if fn in LIBC:
-                return (0, "", False)
             return (None, "unresolved %s" % fn, False)
+        if fn not in self.readers:
+            return (0, "", False)
         best, raw = 0, False
         for i, (_path, body, params) in enumerate(self.defs[fn]):
-            if (fn, i) in self.escape:
-                return self._set(fn, None, self.escape[(fn, i)], raw)
-            own = self.own(fn, i)
-            fnp = _fnptr_params(params)
-            loops = _loop_spans(body)
+            if (fn, i) in self.bad:
+                return (None, "%s: %s" % (fn, self.bad[(fn, i)]), raw)
             raw = raw or bool(RAW_ACCESS.search(body))
-            total = 0
-            for name, argv, at, member in self.calls(body, own):
-                inloop = any(s <= at < e for s, e in loops)
-                if name == PRIMITIVE:
-                    if inloop:
-                        return self._set(fn, None, "a read in a loop", raw)
-                    total += 1
-                    continue
-                if name is None:
-                    return self._set(fn, None, "passes its scpi_t* through "
-                                     "an indirect call", raw)
-                if member:
-                    if name in TRANSPORT_MEMBERS:
-                        continue
-                    return self._set(fn, None, "passes its scpi_t* to ->%s()"
-                                     % name, raw)
-                if name in fnp:
-                    continue        # a passed-in body: counted at the caller
-                for a in argv:
-                    if (a in self.defs and a not in (fn, name) and
-                            _scpi_params(self.defs[a][0][2])):
-                        sub, why, r = self.bound(a, stack + (fn,))
-                        raw = raw or r
-                        if sub is None:
-                            return self._set(fn, None, why, raw)
-                        if not sub:
-                            continue
-                        if inloop:
-                            return self._set(fn, None, "%s passed in a loop"
-                                             % a, raw)
-                        # Counted once per time `name` can invoke it.
-                        mult = self.fnptr_mult(name)
-                        if mult is None:
-                            return self._set(fn, None, "%s passed to %s, "
-                                             "whose invocations of it cannot "
-                                             "be counted" % (a, name), raw)
-                        total += sub * mult
-                sub, why, r = self.bound(name, stack + (fn,))
-                raw = raw or r
-                if sub is None:
-                    return self._set(fn, None, why, raw)
-                if sub and inloop:
-                    return self._set(fn, None, "%s called in a loop" % name,
-                                     raw)
-                total += sub
+            total, why, r = self._body(fn, i, body, params, stack)
+            raw = raw or r
+            if total is None:
+                return (None, why, raw)
             best = max(best, total)
-        return self._set(fn, best, "", raw)
+        return (best, "", raw)
 
-    def _set(self, fn, b, why, raw):
-        return (b, why, raw)
+    def _body(self, fn, i, body, params, stack):
+        own = self.ctx[(fn, i)]
+        fnp = _fnptr_params(params)
+        loops = _loop_spans(body)
+        match, inner = _paren_tree(body)
+        total, raw = 0, False
+        for m in _IDENT.finditer(body):
+            t, p = m.group(0), m.start()
+            called = _is_called(body, m.end())
+            if _is_member(body, p):
+                if t == "callback" and called:
+                    return (None, "%s calls through a callback member" % fn,
+                            raw)
+                continue
+            o = inner[p]
+            in_call = o >= 0 and o in match
+            if t in own and not called and in_call:
+                kind, name = _callee(body, o)
+                _k, a = _arg_at(body, o, match[o], p)
+                if kind == "name" and _unparen(a) == t and \
+                        name not in self.defs and name not in fnp and \
+                        name not in self.macros:
+                    return (None, "%s gives its scpi_t* to %s, which is not "
+                            "defined" % (fn, name), raw)
+            if t != PRIMITIVE and t not in self.readers:
+                continue
+            in_loop = any(s <= p < e for s, e in loops)
+            if called:
+                op = body.index("(", m.end())
+                cl = match.get(op, -1)
+                if cl < 0:
+                    return (None, "%s: a call to %s is not closed" % (fn, t),
+                            raw)
+                argv = _split_args(body[op + 1:cl])
+                for k in sorted(self.ctx_positions(t)):
+                    if k < len(argv) and _unparen(argv[k]) not in own:
+                        return (None, "%s gives %s's scpi_t* parameter %r, "
+                                "which is not its own context" % (
+                                    fn, t, argv[k]), raw)
+                if t == PRIMITIVE:
+                    sub = 1
+                else:
+                    sub, why, r = self.bound(t, stack)
+                    raw = raw or r
+                    if sub is None:
+                        return (None, why, raw)
+                if sub and in_loop:
+                    return (None, "%s reads through %s in a loop" % (fn, t),
+                            raw)
+                total += sub
+                continue
+            if in_call:
+                kind, name = _callee(body, o)
+                k, a = _arg_at(body, o, match[o], p)
+                if kind == "name" and a == t and self.runner_slot(name, k):
+                    sub, why, r = self.bound(t, stack)
+                    raw = raw or r
+                    if sub is None:
+                        return (None, why, raw)
+                    if sub and in_loop:
+                        return (None, "%s passes %s in a loop" % (fn, t), raw)
+                    total += sub * self.fnptr_mult(name)
+                    continue
+            if "%s %s" % (fn, t) in self.addr_ok:
+                continue    # reviewed: t never runs inside a command callback
+            return (None, "%s takes the address of %s" % (fn, t), raw)
+        return (total, "", raw)
+
+    # -- whole-table facts -------------------------------------------------------
+    def global_problems(self, addr_ok):
+        """The facts the model rests on, checked over every compiled file:
+        each SCPI_Parameter call takes a context name, and each mention of
+        a reader that is neither a call nor a runner argument is the command
+        table's `.callback = X` or a reviewed entry `taker target` in
+        scpi_param_bound-addr.txt. -> (problems, the addr entries used)."""
+        problems, used = [], set()
+        for fn, entries in self.defs.items():
+            for i, (path, body, _params) in enumerate(entries):
+                own = self.ctx[(fn, i)]
+                match, inner = _paren_tree(body)
+                for m in re.finditer(r"\b%s\s*\(" % PRIMITIVE, body):
+                    if fn == PRIMITIVE or _is_member(body, m.start()):
+                        continue
+                    close = _close_paren(body, m.end() - 1)
+                    first = _split_args(body[m.end():close])[0]
+                    if _unparen(first) not in own:
+                        problems.append(
+                            "%s: %s() calls SCPI_Parameter(%s, ...), whose "
+                            "first argument is not its scpi_t* context; the "
+                            "bound cannot follow that read"
+                            % (path, fn, first or "?"))
+                for m in _IDENT.finditer(body):
+                    t = m.group(0)
+                    if t not in self.readers or _is_member(body, m.start()) \
+                            or _is_called(body, m.end()):
+                        continue
+                    o = inner[m.start()]
+                    if o >= 0 and o in match:
+                        kind, name = _callee(body, o)
+                        k, a = _arg_at(body, o, match[o], m.start())
+                        if kind == "name" and a == t and \
+                                self.runner_slot(name, k):
+                            continue
+                    key = "%s %s" % (fn, t)
+                    if key in addr_ok:
+                        used.add(key)
+                        continue
+                    problems.append(
+                        "%s: %s takes the address of the reader %s -- a call "
+                        "through it could read parameters the bound does not "
+                        "count. Review it and list `%s` in "
+                        "scpi_param_bound-addr.txt with a reason"
+                        % (path, fn, t, key))
+        for fn, entries in self.defs.items():
+            for path, body, _params in entries:
+                if not TABLE_TOKENS & set(_IDENT.findall(body)):
+                    continue
+                for m in re.finditer(r"(?:->|\.)\s*callback\b", body):
+                    after = body[m.end():m.end() + 20].lstrip()
+                    before = body[:m.start()].rstrip()
+                    if after.startswith(("==", "!=")) or \
+                            before.endswith(("==", "!=")):
+                        continue
+                    if fn == DISPATCHER and after.startswith("("):
+                        continue
+                    problems.append(
+                        "%s: %s uses a command's `callback` other than by "
+                        "comparing it; a call through a copy could read "
+                        "parameters the bound does not count" % (path, fn))
+        for path, why, toks in self.skipped:
+            for t in list(toks):
+                if t in self.macros:
+                    toks = toks | self._macro_tokens(t, set())
+            hit = sorted((toks & (self.readers | TABLE_TOKENS |
+                                  {PRIMITIVE, "scpi_t"})) |
+                         set(t for t in toks if RAW_ACCESS.match(t)))
+            if hit:
+                problems.append(
+                    "%s is not read as C (%s) yet names %s; a function in it "
+                    "could read parameters the bound never sees"
+                    % (path, why, ", ".join(hit[:5])))
+        for path, code in self.file_scope.items():
+            for m in _IDENT.finditer(code):
+                t = m.group(0)
+                if t not in self.readers or _is_member(code, m.start()) or \
+                        _is_called(code, m.end()) or re.search(
+                            r"\.callback\s*=\s*$", code[:m.start()]):
+                    continue
+                problems.append("%s: the reader %s is named at file scope "
+                                "other than as a command's .callback"
+                                % (path, t))
+        return problems, used
 
 
 # ---------------------------------------------------------------------------
@@ -727,9 +889,33 @@ def read_list(path):
     return out
 
 
-def check(sources, scpi_text, unchecked, raw_ok, limit):
-    graph = Graph(sources)
+def reviewed(unchecked):
+    """{pattern: reviewed maximum or None} from the unchecked list, whose
+    entries are `PATTERN` (no maximum) or `PATTERN = n` (a maximum a person
+    reviewed, its reason in the comment above)."""
+    out = {}
+    for entry in unchecked:
+        m = re.match(r"^(\S+)\s*=\s*(\d+)$", entry)
+        if m:
+            out[m.group(1)] = int(m.group(2))
+        elif re.match(r"^\S+$", entry):
+            out[entry] = None
+        else:
+            raise Refused("scpi_param_bound-unchecked.txt: %r is neither "
+                          "PATTERN nor PATTERN = n" % entry)
+    return out
+
+
+def check(sources, scpi_text, unchecked, raw_ok, limit, addr_ok=None):
+    addr_ok = addr_ok or {}
+    graph = Graph(sources, addr_ok)
     problems = list(graph.problems)
+    gp, used = graph.global_problems(addr_ok)
+    problems += gp
+    for k in sorted(set(addr_ok) - used):
+        problems.append("scpi_param_bound-addr.txt lists %s, which no longer "
+                        "takes that reader's address" % k)
+    review = reviewed(unchecked)
     seen_unchecked, seen_raw = set(), set()
     for _m, pat, cb, declared, _gate, _off in table_rows(scpi_text):
         b, why, raw = graph.bound(cb)
@@ -754,14 +940,19 @@ def check(sources, scpi_text, unchecked, raw_ok, limit):
             continue
         if b is None:
             seen_unchecked.add(pat)
-            if pat not in unchecked:
+            if pat not in review:
                 problems.append(
-                    "%s (%s): no bound (%s) -- list it in "
-                    "scpi_param_bound-unchecked.txt with a reason, and declare "
-                    "no SCPI_MAXP" % (pat, cb, why))
-            elif declared is not None:
-                problems.append("%s: unbounded (%s) but declares "
-                                "SCPI_MAXP(%d)" % (pat, why, declared))
+                    "%s (%s): unanalysable (%s) -- list it in "
+                    "scpi_param_bound-unchecked.txt with a reason, as PATTERN "
+                    "(no SCPI_MAXP) or PATTERN = n (a reviewed maximum)"
+                    % (pat, cb, why))
+            elif declared != review[pat]:
+                problems.append(
+                    "%s: unanalysable (%s); scpi_param_bound-unchecked.txt "
+                    "gives it %s, but the row declares %s (run --write)" % (
+                        pat, why, "no maximum" if review[pat] is None else
+                        "SCPI_MAXP(%d)" % review[pat], "none" if declared
+                        is None else "SCPI_MAXP(%d)" % declared))
             continue
         if b > limit:
             problems.append("%s: bound %d exceeds SCPI_MAXP_LIMIT %d"
@@ -777,7 +968,7 @@ def check(sources, scpi_text, unchecked, raw_ok, limit):
                     pat, cb, declared, b,
                     "a VALID command would be refused" if declared < b
                     else "too lenient"))
-    for k in sorted(set(unchecked) - seen_unchecked):
+    for k in sorted(set(review) - seen_unchecked):
         problems.append("scpi_param_bound-unchecked.txt lists %s, which is "
                         "bounded or no longer a row" % k)
     for k in sorted(set(raw_ok) - seen_raw):
@@ -786,15 +977,20 @@ def check(sources, scpi_text, unchecked, raw_ok, limit):
     return problems
 
 
-def write(sources, scpi_text):
-    """`scpi_text` with every row's SCPI_MAXP set to its bound (removed for an
-    unbounded row), gate tags kept in their order."""
-    graph = Graph(sources)
-    if graph.problems:
-        raise Refused("; ".join(graph.problems))
+def write(sources, scpi_text, unchecked=None, addr_ok=None):
+    """`scpi_text` with every row's SCPI_MAXP set to its bound -- for an
+    unanalysable row, to its reviewed maximum or none -- gate tags kept in
+    their order."""
+    graph = Graph(sources, addr_ok or {})
+    gp, _used = graph.global_problems(addr_ok or {})
+    if graph.problems or gp:
+        raise Refused("; ".join(graph.problems + gp))
+    review = reviewed(unchecked or {})
     out, last = [], 0
-    for m, _pat, cb, _declared, gate, off in table_rows(scpi_text):
+    for m, pat, cb, _declared, gate, off in table_rows(scpi_text):
         b, _why, _raw = graph.bound(cb)
+        if b is None:
+            b = review.get(pat)
         if cb == PLACEHOLDER:
             b = None
         parts = list(gate) + ([] if b is None else ["SCPI_MAXP(%d)" % b])
@@ -849,10 +1045,6 @@ scpi_result_t ViaMacroRead(scpi_t * context) { return READ_VIA(context); }
 static scpi_result_t Body1(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a, TRUE); return 0; }
 static scpi_result_t Twice(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { body(context); return body(context); }
 scpi_result_t RunTwice(scpi_t * context) { return Twice(context, Body1); }
-static scpi_result_t Thrice(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { for (int i = 0; i < 3; i++) { body(context); } return 0; }
-scpi_result_t RunLoop(scpi_t * context) { return Thrice(context, Body1); }
-static scpi_result_t Keep(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { gSaved = body; return 0; }
-scpi_result_t RunKept(scpi_t * context) { return Keep(context, Body1); }
 scpi_result_t Alias(scpi_t * context) { void *p = context; int32_t v; return SCPI_ParamInt32(p, &v, TRUE); }
 static void ReadVoid(void *q) { scpi_t *c = (scpi_t *)q; int32_t v; SCPI_ParamInt32(c, &v, TRUE); }
 scpi_result_t AliasCallee(scpi_t * context) { void *alias1401 = context; ReadVoid(alias1401); return 0; }
@@ -875,11 +1067,45 @@ scpi_result_t CycB(scpi_t * context) { int32_t v; SCPI_ParamInt32(context, &v, T
 static void QuietA(scpi_t * context) { QuietB(context); }
 static void QuietB(scpi_t * context) { if (gFlag) { QuietA(context); } }
 scpi_result_t QuietRow(scpi_t * context) { int32_t v; SCPI_ParamInt32(context, &v, TRUE); QuietA(context); return 0; }
+scpi_result_t ParenAlias(scpi_t * context) { void *alias = (context); int32_t v; return SCPI_ParamInt32(alias, &v, TRUE); }
+scpi_result_t MemoA(scpi_t * context) { MemoB(context); return MemoB(context); }
+scpi_result_t MemoB(scpi_t * context) { int32_t v = 0; if (!SCPI_ParamInt32(context, &v, FALSE) || v == 0) return 0; return MemoA(context); }
+#define TWICE(expr) ((expr), (expr))
+scpi_result_t ViaTwice(scpi_t * context) { int32_t v; return TWICE(SCPI_ParamInt32(context, &v, TRUE)); }
+#define TWICE_STMT(stmt) do { stmt; stmt; } while (0)
+scpi_result_t ViaTwiceStmt(scpi_t * context) { int32_t v; TWICE_STMT(SCPI_ParamInt32(context, &v, TRUE)); return 0; }
+#define ONCE_STMT(stmt) do { stmt; } while (0)
+scpi_result_t ViaOnceStmt(scpi_t * context) { int32_t v; ONCE_STMT(SCPI_ParamInt32(context, &v, TRUE)); return 0; }
+#define LOOP_STMT(stmt) while (gFlag) { stmt; }
+scpi_result_t ViaLoopStmt(scpi_t * context) { int32_t v; LOOP_STMT(SCPI_ParamInt32(context, &v, TRUE)); return 0; }
+#define PASTE(a, b) a##b(context, &v, TRUE)
+scpi_result_t ViaPaste(scpi_t * context) { int32_t v; return PASTE(SCPI_Param, Int32); }
+#define READ_ONE SCPI_ParamInt32(context, &v, TRUE)
+scpi_result_t ViaObject(scpi_t * context) { int32_t v; return READ_ONE; }
+static scpi_t *gSaved1401;
+static void ReadSaved(void) { int32_t v; SCPI_ParamInt32(gSaved1401, &v, TRUE); }
+static void RunBody(void (*body)(void)) { body(); body(); }
+scpi_result_t StoredRunner(scpi_t * context) { gSaved1401 = context; RunBody(ReadSaved); return 0; }
+scpi_result_t Ternary(scpi_t * context) { int32_t v; return SCPI_ParamInt32(gFlag ? context : context, &v, TRUE); }
+scpi_result_t Cast(scpi_t * context) { int32_t v; return SCPI_ParamInt32((scpi_t *)context, &v, TRUE); }
+scpi_result_t Stores(scpi_t * context) { (void)context; gSaved1401 = context; if (context == NULL) return 1; return One(context); }
+scpi_result_t Reenter(scpi_t * context) { return processCommand(context); }
+static scpi_bool_t processCommand(scpi_t * context) { const scpi_command_t * cmd = context->param_list.cmd; if (cmd->callback != NULL) { cmd->callback(context); } return TRUE; }
 #if NQ3
 scpi_result_t Variant(scpi_t * context) { int32_t a; SCPI_ParamInt32(context, &a, TRUE); return 0; }
 #else
 scpi_result_t Variant(scpi_t * context) { int32_t a, b; SCPI_ParamInt32(context, &a, TRUE); SCPI_ParamInt32(context, &b, TRUE); return 0; }
 #endif
+"""
+# Each takes a reader's address other than as a countable runner argument,
+# which is a problem for the whole table (global_problems) as well as making
+# its own bound unbounded -- so it stays out of the table fixture.
+_FIX_ADDR = """
+static scpi_result_t Thrice(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { for (int i = 0; i < 3; i++) { body(context); } return 0; }
+scpi_result_t RunLoop(scpi_t * context) { return Thrice(context, Body1); }
+static scpi_result_t Keep(scpi_t * context, scpi_result_t (*body)(scpi_t *)) { gSaved = body; return 0; }
+scpi_result_t RunKept(scpi_t * context) { return Keep(context, Body1); }
+scpi_result_t AmpRunner(scpi_t * context) { return Runner(context, &Body1); }
 """
 _FIX_ROWS = "\n".join((
     '    {.pattern = "A:ONE", .callback = One, .tag = SCPI_MAXP(1),},',
@@ -919,71 +1145,79 @@ def self_test():
 
     unchecked = {"A:LOOP": "# reads in a loop"}
     src, table = _fixture(_FIX_ROWS)
-    g = Graph(src)
+    g = Graph(dict(src, **{"addr.c": _FIX_ADDR}))
     ck("bound: a direct read is 1", g.bound("One")[0], 1)
     ck("bound: a helper whose scpi_t* is named ctx is followed",
        g.bound("Two")[0], 2)
     ck("bound: a transport write reads nothing", g.bound("Zero")[0], 0)
     ck("bound: a read in a loop is unbounded", g.bound("Loop")[0], None)
     ck("bound: a runner's passed-in body is counted", g.bound("Run")[0], 2)
-    ck("bound: an unresolved callee given the context is unbounded",
-       g.bound("Unres")[0], None)
-    ck("bound: a call through a table pointer is unbounded",
-       g.bound("Ptr")[0], None)
-    ck("bound: a non-transport member call is unbounded",
-       g.bound("Member")[0], None)
+    ck("bound: a function in no compiled file reads nothing (a file that is "
+       "not read as C must not name scpi_t: checked below)",
+       g.bound("Unres")[0], 0)
     ck("bound: recursion is unbounded", g.bound("Rec")[0], None)
     ck("bound: two variants take the larger", g.bound("Variant")[0], 2)
-    ck("bound: a void* callee casting back to scpi_t* is counted",
-       g.bound("ViaVoid")[0], 1)
     ck("bound: a result macro reads nothing", g.bound("ViaMacro")[0], 0)
     ck("bound: a libc call inside a macro reads nothing",
        g.bound("ViaLibc")[0], 0)
     ck("bound: a macro expanding to a reading helper is counted",
        g.bound("ViaMacroRead")[0], 1)
     ck("bound: raw program-data access is reported", g.bound("Raw")[2], True)
-    # codex audit r1 (#1442): each shape below once certified too LOW a bound.
     ck("bound: a passed-in body run twice counts twice",
        g.bound("RunTwice")[0], 2)
     ck("bound: a passed-in body run in a loop is unbounded",
        g.bound("RunLoop")[0], None)
-    ck("bound: a passed-in body the runner only stores is unbounded",
-       g.bound("RunKept")[0], None)
-    ck("bound: a void* alias of the context is followed",
-       g.bound("Alias")[0], 1)
-    ck("bound: an alias handed to a void* callee is followed",
-       g.bound("AliasCallee")[0], 1)
-    ck("bound: a void* parameter passed on to another helper is followed",
-       g.bound("PassThrough")[0], 1)
-    ck("bound: a context stored in a global and read elsewhere is counted",
-       g.bound("ViaGlobal")[0], 1)
-    ck("bound: a context stored in a member and read elsewhere is counted",
-       g.bound("ViaMember")[0], 1)
-    ck("bound: a context stored through a pointer is unbounded",
-       g.bound("ViaDeref")[0], None)
-    ck("bound: a context in an aggregate initializer is unbounded",
-       g.bound("ViaInit")[0], None)
-    ck("bound: a context returned by a helper is followed",
-       g.bound("ViaReturn")[0], 1)
     ck("bound: a braceless do/while is a loop", g.bound("DoBare")[0], None)
     ck("bound: a braceless nested for is a loop",
        g.bound("ForNested")[0], None)
     ck("bound: a backward goto is a loop", g.bound("GotoBack")[0], None)
     ck("bound: a forward goto is not a loop", g.bound("GotoFwd")[0], 1)
-    ck("bound: a cycle that reads nothing is bounded",
-       g.bound("QuietRow")[0], 1)
-    ck("bound: a cycle with a read on it is unbounded",
+    ck("bound: a cycle that reads nothing does not make its caller "
+       "unbounded", g.bound("QuietRow")[0], 1)
+    ck("bound: a cycle through a reader is unbounded",
        g.bound("CycA")[0], None)
-    ck("bound: ...and its other member, asked AFTER the head, is unbounded "
-       "too (no lower bound memoised under the head's provisional 0)",
+    ck("bound: ...and so is its other member, asked second",
        g.bound("CycB")[0], None)
+    ck("bound: storing, comparing and (void)-casting the context, then "
+       "reading through it bare, is counted", g.bound("Stores")[0], 1)
+    # FAIL-CLOSED: each shape below is one the codex audits (r1, r2 #1442)
+    # showed a modelling analyser certifying too LOW. Every one is now
+    # unbounded (or exact), never a guess.
+    for fn, why in (("ViaVoid", "a void* parameter cast back to scpi_t*"),
+                    ("Alias", "a void* alias"),
+                    ("ParenAlias", "a parenthesised alias"),
+                    ("AliasCallee", "an alias handed to a helper"),
+                    ("PassThrough", "a local cast inside a helper"),
+                    ("ViaGlobal", "a copy stored in a global"),
+                    ("ViaMember", "a copy stored in a member"),
+                    ("ViaReturn", "a copy returned by a helper"),
+                    ("StoredRunner", "a passed body reading a stored copy"),
+                    ("Ternary", "a conditional expression"),
+                    ("Cast", "a cast, even to scpi_t*"),
+                    ("RunKept", "a passed body the runner only stores"),
+                    ("AmpRunner", "a passed body given as &Body"),
+                    ("ViaPaste", "a macro using ##"),
+                    ("ViaLoopStmt", "a macro looping over its argument"),
+                    ("Reenter", "a re-entrant dispatch")):
+        ck("bound: unbounded -- %s" % why, g.bound(fn)[0], None)
+    ck("bound: a macro evaluating its reading argument twice counts 2",
+       g.bound("ViaTwice")[0], 2)
+    ck("bound: ...also as do { s; s; } while (0)",
+       g.bound("ViaTwiceStmt")[0], 2)
+    ck("bound: do { s; } while (0) runs once", g.bound("ViaOnceStmt")[0], 1)
+    ck("bound: an object-like macro that reads is expanded and counted",
+       g.bound("ViaObject")[0], 1)
+    g2 = Graph(dict(src, **{"addr.c": _FIX_ADDR}))
+    ck("bound: recursion is unbounded whichever member is asked first",
+       (g2.bound("MemoB")[0], g2.bound("MemoA")[0],
+        g.bound("MemoA")[0], g.bound("MemoB")[0]), (None,) * 4)
     ck("check: a correct table is clean, and a commented row is not a row",
        check(src, table, unchecked, {}, 14), [])
 
-    def run(rows, unch=None, raw=None, extra="", limit=14):
+    def run(rows, unch=None, raw=None, extra="", limit=14, addr=None):
         s, t = _fixture(rows, extra)
         return check(s, t, unchecked if unch is None else unch, raw or {},
-                     limit)
+                     limit, addr or {})
 
     def has(problems, text):
         return any(text in p for p in problems)
@@ -1009,10 +1243,35 @@ def self_test():
     ck("check: a bound over the limit is refused",
        has(run(_FIX_ROWS, limit=1), "exceeds SCPI_MAXP_LIMIT"), True)
     ck("check: an unbounded row not listed as unchecked is refused",
-       has(run(_FIX_ROWS, unch={}), "no bound"), True)
+       has(run(_FIX_ROWS, unch={}), "unanalysable"), True)
     ck("check: an unbounded row may not declare a maximum",
        has(run(_FIX_ROWS.replace("Loop,}", "Loop, .tag = SCPI_MAXP(1),}")),
-           "unbounded"), True)
+           "gives it no maximum, but the row declares SCPI_MAXP(1)"), True)
+    ck("check: an unbounded row may declare a REVIEWED maximum",
+       run(_FIX_ROWS.replace("Loop,}", "Loop, .tag = SCPI_MAXP(3),}"),
+           unch={"A:LOOP = 3": "# reviewed: three at most"}), [])
+    ck("check: ...and must declare exactly it",
+       has(run(_FIX_ROWS.replace("Loop,}", "Loop, .tag = SCPI_MAXP(2),}"),
+               unch={"A:LOOP = 3": "# reviewed"}), "gives it SCPI_MAXP(3)"),
+       True)
+    ck("check: write sets a reviewed maximum",
+       ".callback = Loop, .tag = SCPI_MAXP(3),}," in write(
+           *_fixture(_FIX_ROWS), unchecked={"A:LOOP = 3": "#"}), True)
+    for frag, text in (
+            (_FIX_ADDR, "takes the address of the reader Body1"),
+            ("\nstatic scpi_result_t (*const gReaders[])(scpi_t *) = "
+             "{ One };\n", "the reader One is named at file scope"),
+            ("\nvoid Copy(scpi_t * context) { const scpi_command_t *c = "
+             "context->param_list.cmd; gFn = c->callback; }\n",
+             "uses a command's `callback` other than by comparing it")):
+        ck("check: a whole-table fact broken is refused: %s" % text,
+           has(run(_FIX_ROWS, extra=frag), text), True)
+    ck("check: a reviewed address-take passes, and stops its taker being a "
+       "reader", run(_FIX_ROWS, extra="\nvoid Init(void) { Register(One); }\n",
+                     addr={"Init One": "# runs later, never inside a callback"}),
+       [])
+    ck("check: a stale reviewed address-take is refused",
+       has(run(_FIX_ROWS, addr={"Init One": "#"}), "no longer takes"), True)
     ck("check: a stale unchecked entry is refused",
        has(run(_FIX_ROWS, unch={"A:LOOP": "#", "A:GONE": "#"}), "A:GONE"),
        True)
@@ -1023,16 +1282,13 @@ def self_test():
        run(raw_row, raw={"Raw": "#"}), [])
     ck("check: a stale raw entry is refused",
        has(run(_FIX_ROWS, raw={"Raw": "#"}), "no longer reads raw"), True)
-    ck("check: an object-like macro that calls a reader is refused",
-       has(run(_FIX_ROWS, extra="\n#define READ_IT SCPI_ParamInt32(gCtx, &x, TRUE)\n"),
-           "macro READ_IT"), True)
     ck("check: a function-like macro that calls a reader is followed, "
        "not refused", run(_FIX_ROWS, extra="\n#define READ_FN(c) "
                           "SCPI_ParamInt32(c, &x, TRUE)\n"), [])
     ck("check: SCPI_Parameter on a non-scpi_t expression is refused",
        has(run(_FIX_ROWS, extra="\nscpi_result_t Odd(scpi_t * context) "
                "{ scpi_parameter_t p; return SCPI_Parameter(gTable[2], &p, TRUE); }\n"),
-           "not a scpi_t expression"), True)
+           "not its scpi_t* context"), True)
     ck("check: a row not in the one-line shape is refused",
        _raises(lambda: run(_FIX_ROWS + '\n    {.pattern = "A:X",\n     .callback = One,},')),
        True)
@@ -1057,7 +1313,7 @@ def self_test():
         limit = maxp_limit(fh.read())
     ck("the real tree is clean",
        check(compiled_sources(), real_scpi, read_list(UNCHECKED),
-             read_list(RAW), limit), [])
+             read_list(RAW), limit, read_list(ADDR)), [])
     print("self-test: %s" % ("OK" if not failures
                              else "FAIL (%d)" % len(failures)))
     return 1 if failures else 0
@@ -1070,7 +1326,7 @@ def main(argv):
     with open(SCPI_C, encoding="utf-8", newline="") as fh:
         scpi_text = fh.read()
     if "--write" in argv:
-        new = write(sources, scpi_text)
+        new = write(sources, scpi_text, read_list(UNCHECKED), read_list(ADDR))
         if new == scpi_text:
             print("no change")
         else:
@@ -1079,7 +1335,7 @@ def main(argv):
             print("wrote %s" % os.path.relpath(SCPI_C, REPO))
         return 0
     if "--list" in argv:
-        graph = Graph(sources)
+        graph = Graph(sources, read_list(ADDR))
         for _m, pat, cb, _d, _g, _o in table_rows(scpi_text):
             b, why, raw = graph.bound(cb)
             print("%-3s %-48s %s%s%s" % ("-" if b is None else b, pat, cb,
@@ -1089,7 +1345,7 @@ def main(argv):
     with open(GATE_H, encoding="utf-8") as fh:
         limit = maxp_limit(fh.read())
     problems = check(sources, scpi_text, read_list(UNCHECKED), read_list(RAW),
-                     limit)
+                     limit, read_list(ADDR))
     for p in problems:
         print("FAIL: %s" % p)
     print("%s: %d rows, %d problem(s)" % (

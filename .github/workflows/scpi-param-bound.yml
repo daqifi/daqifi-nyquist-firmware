@@ -6,8 +6,9 @@ name: scpi-param-bound
 # its first value. A wrong n is worse than the bug it fixes: too small refuses
 # a VALID command. tools/lint/scpi_param_bound.py computes, for every row, an
 # upper bound on the parameters its callback can read (calls to SCPI_Parameter
-# along the context's call graph) and fails when a row's n differs, so n is
-# never hand-written.
+# its callback can reach) and fails when a row's n differs, so n is never
+# hand-written. It is fail-closed: a call graph it cannot model exactly makes
+# the row unanalysable, and a person must list it with a reason.
 #
 # The trigger is the whole source tree because a bound is a property of the
 # whole call graph: a helper anywhere that starts reading one more parameter

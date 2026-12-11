@@ -91,28 +91,47 @@ parameters are sent.
   changing what a callback reads, run
   `python3 tools/lint/scpi_param_bound.py --write`; CI
   (`scpi-param-bound.yml`) fails when a row's `n` differs from the bound.
-  The bound is the number of `SCPI_Parameter` calls reachable along the
-  context's call graph (every `SCPI_Param*` reader calls it once), so it is
-  never below what the callback can read: a valid command is never refused,
-  at worst a branchy callback is lenient on one branch. A probe for one extra
-  parameter (`spi_RejectTrailingParam`, `SCPI_LANNoFurtherParameter`, SD:GET's)
-  counts as a read, so exactly one extra parameter still reaches it.
-- **Where the context goes.** The checker follows the context by argument
-  position into any callee (whatever the parameter's declared type), through
-  local aliases (`void *p = context`), through globals and struct members it
-  is stored in (every function naming them is followed, called with
-  arguments or not), and through a helper that returns it. A function
-  pointer that is passed in counts once per time the receiving function calls
-  it.
-- **Unbounded callbacks** carry no `SCPI_MAXP` and must be listed with a
-  reason in `tools/lint/scpi_param_bound-unchecked.txt`. These are:
+  The bound is the number of `SCPI_Parameter` calls the callback can reach
+  (every `SCPI_Param*` reader calls it once), so it is never below what the
+  callback can read: a valid command is never refused, at worst a branchy
+  callback is lenient on one branch. A probe for one extra parameter
+  (`spi_RejectTrailingParam`, `SCPI_LANNoFurtherParameter`, SD:GET's) counts
+  as a read, so exactly one extra parameter still reaches it.
+- **The checker is fail-closed.** It models a small part of C exactly and
+  refuses to guess at the rest. A *reader* is a function whose body, macros
+  expanded, names `SCPI_Parameter`, raw program data or another reader; every
+  other function reads nothing. Readers are followed through direct calls,
+  and through a runner (`SCPI_MemRunClaimed(context, Body, ...)`) once per
+  time the runner calls its function pointer. A reader's `scpi_t*` parameter
+  must be given a **bare** context name. What the context is stored in,
+  compared with or cast to elsewhere does not matter, because a read through
+  any copy must hand that copy to a reader, and that hand-off is refused.
+- **Unanalysable callbacks** need a person, and must be listed with a reason in
+  `tools/lint/scpi_param_bound-unchecked.txt`. The entry is either `PATTERN`
+  (no `SCPI_MAXP`, so the row is unchecked as before #1401) or `PATTERN = n`
+  (a reviewed maximum the row must declare). A callback is unanalysable when
+  its call graph holds:
   - a read in a loop (braced or not, `do`, or a backward `goto`);
-  - a call cycle with a read on it (a cycle that reads nothing is fine);
-  - an indirect call that is given the context;
-  - a passed-in function that is called in a loop or only stored;
-  - the context stored through a pointer or in an aggregate initializer.
-  None do today. A callback that reads libscpi's raw program data must be
-  reviewed and listed in `tools/lint/scpi_param_bound-raw.txt` (SD:GET is).
+  - recursion through a reader;
+  - a reader's `scpi_t*` parameter given an alias, a cast, a stored copy, a
+    member, a global or a conditional instead of a bare context name;
+  - a reader's address taken other than as a countable runner argument;
+  - a call through a command's `callback` (a re-entrant dispatch);
+  - a macro that cannot be expanded exactly (several definitions, `#`/`##`
+    near a reader name, varargs).
+  None are unanalysable today. A callback that reads libscpi's raw program
+  data must be reviewed and listed in `tools/lint/scpi_param_bound-raw.txt`
+  (SD:GET is).
+- **What the whole table must hold.** The model rests on facts the checker
+  also enforces:
+  - `SCPI_Parameter` is only ever called with a context;
+  - a command's `callback` is only compared, except in libscpi's dispatcher;
+  - no file the checker cannot read as C names a reader or `scpi_t`;
+  - no reader's address is taken outside the command table and countable
+    runner arguments, except the reviewed entries in
+    `tools/lint/scpi_param_bound-addr.txt`. Those are the two console line
+    handlers: each dispatches a new input line, never the parameters of a
+    command already running.
 - **Encoding:** bits 8-11 of `.tag` hold `n + 1` (0 = no maximum);
   `SCPI_GatePassesUncounted` reads only bits 0-2, and `_Static_assert`s in
   `SCPIGateValue.h` keep the fields apart (`SCPI_MAXP_LIMIT` 14).
