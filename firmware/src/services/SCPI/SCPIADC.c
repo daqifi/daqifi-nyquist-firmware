@@ -15,6 +15,7 @@
 // Project
 #include "Util/StringFormatters.h"
 #include "Util/Logger.h"
+#include "Util/AdcEnableMask.h"   /* #1427 */
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
 #include "HAL/ADC/MC12bADC.h"
@@ -316,6 +317,17 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
 
 static scpi_result_t ADCChanEnableSetClaimed(scpi_t * context);
 
+/* #1427: how many slots the enable QUERY reports -- one bit per slot of the
+ * first analog module's span. The ONE source of that width: the query's mask
+ * loop and the setter's range check both call this, so a mask the query can
+ * return is always a mask the setter accepts (Util/AdcEnableMask.h). On NQ1
+ * the span is the 16 user channels; on NQ3 Data[0] is the MC12b module, so
+ * the span is the 8 AD7609 user channels plus 8 always-on monitoring channels
+ * (NQ3BoardConfig.c), and the query reports those as bits 8-15. */
+static size_t AdcEnableMaskWidth(const tBoardConfig * pBoardConfig) {
+    return pBoardConfig->AInModules.Data[0].Size;
+}
+
 /* #1112 round 3: the widest user-channel span the one-argument mask form can
  * touch. maxUserChannel below is 7 (NQ3) or 15 (every other variant), so 16
  * entries is the hard ceiling on how many per-channel writes ONE
@@ -529,6 +541,23 @@ static scpi_result_t ADCChanEnableSetClaimed(scpi_t * context) {
         // Channel mask - board variant-aware bulk enable
         uint8_t boardVariant = pBoardConfig->BoardVariant;
         uint8_t maxUserChannel = (boardVariant == 3) ? 7 : 15; // NQ3: 0-7, others: 0-15
+
+        /* #1427: refuse a mask the enable query could never report -- a
+         * negative value, or any bit at or above the query's width -- BEFORE
+         * anything is staged, so a refused command changes nothing. The loop
+         * below reads only bits 0..maxUserChannel, so such bits used to be
+         * dropped without a word: 65536 disabled every analog channel and
+         * answered OK, and -1 enabled every one. The width is the QUERY's,
+         * not maxUserChannel, so a saved query reply always round-trips; on
+         * NQ3 that keeps bits 8-15 (always-on monitoring channels) accepted
+         * and ignored, as before. See Util/AdcEnableMask.h. */
+        if (!AdcEnableMask_InRange(param1, AdcEnableMaskWidth(pBoardConfig))) {
+            LOG_E("CONFigure:ADC:CHANnel: mask %d has bits beyond the %u "
+                  "channels ENAble:VOLTage:DC? reports",
+                  param1, (unsigned) AdcEnableMaskWidth(pBoardConfig));
+            SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+            return SCPI_RES_ERR;
+        }
 
         /* #1112 round 3 -- STAGE THE MASK, THEN APPLY IT ATOMICALLY.
          *
@@ -746,7 +775,10 @@ scpi_result_t SCPI_ADCChanEnableGet(scpi_t * context) {
         uint32_t mask = 0;
         size_t i = 0;
         // TODO: This function should be able to read which version of the board we are using and report the ADC channels associated that version
-        for (i = 0; i < pBoardConfig->AInModules.Data[0].Size; ++i) {
+        /* #1427: the width the setter's range check also uses -- see
+         * AdcEnableMaskWidth. */
+        const size_t width = AdcEnableMaskWidth(pBoardConfig);
+        for (i = 0; i < width; ++i) {
             if (pRuntimeAInChannels->Data[i].IsEnabled) {
                 mask |= (1 << i);
             }
