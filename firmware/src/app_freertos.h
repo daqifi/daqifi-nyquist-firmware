@@ -335,6 +335,20 @@ uint32_t app_SDCard_BusRecoveryCount(void);
  */
 uint32_t app_SDCard_BusHoldMaxMs(void);
 
+/**
+ * #1399: line state of the async SD reply bytes the transport ACCEPTED for one
+ * listing (Util/SdReplyFraming.h). sd_card_manager_DataReadyCB() records it;
+ * SCPI_StorageSDListDir() resets it before arming a listing, keeping the
+ * generation the reset returns, and on timeout closes that listing and reads
+ * its record back, to frame the error the way SCPI_TrackLineOpen() would have
+ * framed it had the listing gone through the funnel. sd_reply_FramingClose()
+ * stops the listing's further output (the next write attempt aborts it) and
+ * returns the flag bits of its final record. It may sleep: it waits (bounded)
+ * for a write attempt in flight to publish, so call it only from task context.
+ */
+uint32_t sd_reply_FramingReset(void);
+uint32_t sd_reply_FramingClose(uint32_t gen);
+
 void APP_FREERTOS_Tasks ( void );
 void APP_FREERTOS_Initialize ( void );
 

@@ -588,6 +588,12 @@ extern "C" {
      */
     bool sd_card_manager_IsBusy(void);
 
+    /* #1426: how many names of the default sequence (default.bin,
+     * default_001.bin, ...) START's walk may commit. SD:FILE's restore of the
+     * default mode accepts exactly these (SdFile_DefaultRestorable), so the
+     * two use one bound. */
+    unsigned sd_card_manager_DefaultNameCount(void);
+
 /* #829: reserve the SD manager for a SCPI handler WITHOUT arming an
  * operation. `mode` cannot serve as the claim -- PROCESS_STATE_INIT starts
  * work as soon as mode != MODE_NONE, and gpSDCardSettings aliases the struct
