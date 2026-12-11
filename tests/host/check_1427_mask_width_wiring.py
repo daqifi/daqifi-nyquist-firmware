@@ -10,9 +10,10 @@ own bound could drift away from the setter's. So this checks, in SCPIADC.c:
   W1  `AInModules.Data[0].Size` appears in code ONLY inside
       AdcEnableMaskWidth -- no site computes the width itself;
   W2  SCPI_ADCChanEnableGet calls AdcEnableMaskWidth;
-  W3  ADCChanEnableSetClaimed calls
-      AdcEnableMask_InRange(param1, AdcEnableMaskWidth(...)) -- the query's
-      width, not a bound of its own;
+  W3  ADCChanEnableSetClaimed calls AdcEnableMask_InRange(param1, w) where w
+      is AdcEnableMaskWidth(pBoardConfig) itself or a local initialised from
+      exactly that call and never reassigned -- the query's width, not a
+      bound of its own;
   W4  that call comes BEFORE the mask branch stages anything (the first
       `maskTargets[` write) and before its critical section, so a refused
       mask changes nothing.
@@ -130,6 +131,18 @@ def check(text):
     call = re.search(r'\bAdcEnableMask_InRange\s*\(\s*param1\s*,\s*%s\s*\('
                      % WIDTH_FN, sbody)
     if not call:
+        # The width may arrive through a local, but only one initialised
+        # directly from the helper and never reassigned.
+        via = re.search(r'\bAdcEnableMask_InRange\s*\(\s*param1\s*,\s*'
+                        r'([A-Za-z_]\w*)\s*\)', sbody)
+        if via:
+            var = via.group(1)
+            inits = re.findall(r'\b%s\s*=\s*([^;]*);' % re.escape(var), sbody)
+            if (len(inits) == 1
+                    and re.fullmatch(r'\s*%s\s*\(\s*pBoardConfig\s*\)\s*'
+                                     % WIDTH_FN, inits[0])):
+                call = via
+    if not call:
         findings.append('W3: %s does not call AdcEnableMask_InRange(param1, '
                         '%s(...))' % (SETTER, WIDTH_FN))
         return findings
@@ -159,15 +172,21 @@ def self_test():
     if check(real):
         print('SELF-TEST: the real source fails: %s' % check(real))
         ok = False
-    call = 'AdcEnableMask_InRange(param1, AdcEnableMaskWidth(pBoardConfig))'
+    call = 'AdcEnableMask_InRange(param1, queryWidth)'
+    width_init = 'const size_t queryWidth = AdcEnableMaskWidth(pBoardConfig);'
     getter_loop = 'const size_t width = AdcEnableMaskWidth(pBoardConfig);'
-    if call not in real or getter_loop not in real:
+    if call not in real or getter_loop not in real or width_init not in real:
         print('SELF-TEST: the mutation anchors are not in the source')
         return False
     mutants = {
         'setter bounds by the user width':
             real.replace(call, 'AdcEnableMask_InRange(param1, '
                                '(size_t) maxUserChannel + 1u)'),
+        'setter local not from the helper':
+            real.replace(width_init, 'const size_t queryWidth = '
+                         '(size_t) maxUserChannel + 1u;'),
+        'setter local reassigned':
+            real.replace(width_init, width_init + ' queryWidth = 8u;'),
         'getter computes its own width':
             real.replace(getter_loop, 'const size_t width = '
                          'pBoardConfig->AInModules.Data[0].Size;'),
@@ -188,7 +207,7 @@ def self_test():
             moved = s[:start] + s[end:crit] + block + '\n        ' + s[crit:]
             mutants['range check after staging'] = (
                 real[:body[0]] + moved + real[body[1]:])
-    if len(mutants) != 5:
+    if len(mutants) != 7:
         print('SELF-TEST: could not build every mutant (%d)' % len(mutants))
         ok = False
     for name, src in mutants.items():

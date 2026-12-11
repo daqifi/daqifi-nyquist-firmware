@@ -814,11 +814,10 @@ $(DEFNAME1366_BIN): test_1366_default_name.c test_framework.h $(FW_UTIL)/SdDefau
 # Util/AdcEnableMask.h. check_1427_mask_width_wiring.py runs in the recipe and
 # pins that SCPIADC.c's query and setter take their width from the one helper
 # and that the setter checks before it stages anything; its --self-test proves
-# the pin fires on five mutants.
+# the pin fires on seven mutants.
 MASK1427_BIN := run_1427_tests
-FW_ADC_SCPI_1427 := ../../firmware/src/services/SCPI/SCPIADC.c
 
-$(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnableMask.h check_1427_mask_width_wiring.py $(FW_ADC_SCPI_1427) $(RECIPES)
+$(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnableMask.h check_1427_mask_width_wiring.py $(FW_ADC_SCPI) $(RECIPES)
 	@python3 check_1427_mask_width_wiring.py --self-test >/dev/null \
 	  || { python3 check_1427_mask_width_wiring.py --self-test; exit 1; }
 	@python3 check_1427_mask_width_wiring.py >/dev/null \

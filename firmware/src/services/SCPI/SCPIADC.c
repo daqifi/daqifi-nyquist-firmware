@@ -551,10 +551,11 @@ static scpi_result_t ADCChanEnableSetClaimed(scpi_t * context) {
          * not maxUserChannel, so a saved query reply always round-trips; on
          * NQ3 that keeps bits 8-15 (always-on monitoring channels) accepted
          * and ignored, as before. See Util/AdcEnableMask.h. */
-        if (!AdcEnableMask_InRange(param1, AdcEnableMaskWidth(pBoardConfig))) {
+        const size_t queryWidth = AdcEnableMaskWidth(pBoardConfig);
+        if (!AdcEnableMask_InRange(param1, queryWidth)) {
             LOG_E("CONFigure:ADC:CHANnel: mask %d has bits beyond the %u "
                   "channels ENAble:VOLTage:DC? reports",
-                  param1, (unsigned) AdcEnableMaskWidth(pBoardConfig));
+                  param1, (unsigned) queryWidth);
             SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
             return SCPI_RES_ERR;
         }
