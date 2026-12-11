@@ -2385,6 +2385,11 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
      * leading ';' (processCommand(), parser.c, reads first_output, which
      * the same call now reconciles against line_open). */
     context->line_open = TRUE;
+    /* #1400: and that open line is the listing's LAST line (its end marker),
+     * so a following unit's ';' starts a new line rather than landing on the
+     * marker ("__END_OF_LIST__ OK;1"). A lone SD:LISt? is unchanged: the
+     * end-of-message line ending closes the marker line as before. */
+    context->line_multiline = TRUE;
     /* #1403: the listing is this unit's payload, written past the funnel.
      * unit_output keeps a stray-parameter refusal from withdrawing a reply
      * that DID reach the wire (processCommand(), parser.c). */

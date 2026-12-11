@@ -11681,6 +11681,14 @@ size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn
      * written to the wire in between to tell the two apart. */
     if (context->pending_delimiter) {
         context->pending_delimiter = FALSE;
+        /* #1400: after a multi-line reply whose last line is still open
+         * (line_multiline, types.h), the separator starts a line of its own,
+         * the shape every self-terminating multi-line writer already gives.
+         * The caller's SCPI_TrackLineOpen() clears line_multiline after. */
+        if (context->line_open && context->line_multiline) {
+            return SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING ";",
+                                       sizeof(SCPI_LINE_ENDING ";") - 1u);
+        }
         return SCPI_WriteWithRetry(writeFn, ";", 1);
     }
     return 0;
@@ -11706,9 +11714,13 @@ void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
          * SD:LISt? bypass entry-flush on a unit with no predecessor. */
         if (delimiterFlushed) {
             context->line_open = TRUE;
+            context->line_multiline = FALSE;   /* #1400: the ';' is on a new line */
         }
         return;
     }
+    /* #1400: after any write the open line, if there is one, is no longer
+     * the last line of a multi-line reply left open by SD:LISt? (types.h). */
+    context->line_multiline = FALSE;
     /* #1115 round 10: this unit has written payload (types.h, unit_output).
      * A flushed separator alone is not recorded above: it opens the line by
      * itself, which is all unit_output is used to decide. */
