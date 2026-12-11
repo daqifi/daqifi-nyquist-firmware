@@ -392,15 +392,12 @@ TEST(sequence_name_for_a_base_without_extension) {
     ASSERT_TRUE(SdDefName_IsSequenceName(".bin_002", 8u, ".bin", 10u));
 }
 
-TEST(default_restorable_needs_no_grant_and_a_sequence_name) {
-    ASSERT_TRUE(SdFile_DefaultRestorable("default.bin", 11u, 0, DEFAULT_BASE, WALK_MAX));
-    ASSERT_TRUE(SdFile_DefaultRestorable("default_001.bin", 15u, 0, DEFAULT_BASE, WALK_MAX));
-    /* a default-mode device never reports a grant */
-    ASSERT_FALSE(SdFile_DefaultRestorable("default.bin", 11u, 1, DEFAULT_BASE, WALK_MAX));
-    ASSERT_FALSE(SdFile_DefaultRestorable("default.bin", 11u, 2, DEFAULT_BASE, WALK_MAX));
+TEST(default_restorable_needs_a_sequence_name) {
+    ASSERT_TRUE(SdFile_DefaultRestorable("default.bin", 11u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_TRUE(SdFile_DefaultRestorable("default_001.bin", 15u, DEFAULT_BASE, WALK_MAX));
     /* a chosen name may not be marked default */
-    ASSERT_FALSE(SdFile_DefaultRestorable("foo.bin", 7u, 0, DEFAULT_BASE, WALK_MAX));
-    ASSERT_FALSE(SdFile_DefaultRestorable("", 0u, 0, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(SdFile_DefaultRestorable("foo.bin", 7u, DEFAULT_BASE, WALK_MAX));
+    ASSERT_FALSE(SdFile_DefaultRestorable("", 0u, DEFAULT_BASE, WALK_MAX));
 }
 
 int main(void) {
@@ -430,6 +427,6 @@ int main(void) {
     RUN(sequence_name_refuses_near_misses);
     RUN(sequence_name_uses_the_length_not_a_terminator);
     RUN(sequence_name_for_a_base_without_extension);
-    RUN(default_restorable_needs_no_grant_and_a_sequence_name);
+    RUN(default_restorable_needs_a_sequence_name);
     return TEST_SUMMARY();
 }

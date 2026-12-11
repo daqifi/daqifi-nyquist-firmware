@@ -2,15 +2,15 @@
 """#1426: pin how SD:FILE and SD:FILE? carry the default-name mode.
 
 test_1366_default_name.c proves SdFile_DefaultRestorable accepts exactly the
-names the default-name walk can commit, and only with no overwrite grant. It
+names the default-name walk can commit (with either overwrite value). It
 cannot prove the firmware ASKS it, with the right arguments, before anything
 is committed, or that the getter reports the flag. So this checks:
 
   in SCPIStorageSD.c, SCPI_StorageSDLoggingSet --
   D1  refuses with `if (defaultAsked && !SdFile_DefaultRestorable(pBuff,
-      fileLen, overwriteParam, SD_CARD_MANAGER_DEFAULT_FILE,
+      fileLen, SD_CARD_MANAGER_DEFAULT_FILE,
       sd_card_manager_DefaultNameCount()))`, whose block ends in
-      `goto __exit_point;` -- the post-strip operand, the parsed grant, the
+      `goto __exit_point;` -- the post-strip operand, the
       walk's own base and bound;
   D2  that refusal comes before the first taskENTER_CRITICAL, so a refused
       command commits nothing;
@@ -29,7 +29,13 @@ is committed, or that the getter reports the flag. So this checks:
   in sd_card_manager.c --
   D7  sd_card_manager_DefaultNameCount returns SD_CARD_MANAGER_DEFAULT_NAME_MAX,
       the bound sd_ChooseSessionName's walk uses, so the setter accepts
-      exactly the names the walk can commit.
+      exactly the names the walk can commit;
+
+  in SCPI_StorageSDLoggingSet again --
+  D8  each optional SCPI_ParamInt32 (overwrite, default) that returns false
+      is followed by `if (SCPI_ParamErrorOccurred(context))` whose block ends
+      in `goto __exit_point;`: a MALFORMED flag ("ON", a quoted "1") fails
+      the parse too, and must not be read as an omitted one and committed.
 
 Comments are removed by a small C lexer before anything is matched: these
 functions' comments name every identifier above.
@@ -55,7 +61,7 @@ SETTER = 'SCPI_StorageSDLoggingSet'
 GETTER = 'SCPI_StorageSDLoggingGet'
 REFUSAL = re.compile(
     r'if\s*\(\s*defaultAsked\s*&&\s*!\s*SdFile_DefaultRestorable\s*\(\s*pBuff'
-    r'\s*,\s*fileLen\s*,\s*overwriteParam\s*,\s*SD_CARD_MANAGER_DEFAULT_FILE'
+    r'\s*,\s*fileLen\s*,\s*SD_CARD_MANAGER_DEFAULT_FILE'
     r'\s*,\s*sd_card_manager_DefaultNameCount\s*\(\s*\)\s*\)\s*\)\s*\{'
     r'([^{}]*)\}')
 CRIT_IN = re.compile(r'\btaskENTER_CRITICAL\s*\(\s*\)\s*;')
@@ -146,7 +152,7 @@ def check(scpi_text, mgr_text):
     if len(refusals) != 1:
         findings.append('D1: %d refusal(s) of the form "if (defaultAsked && '
                         '!SdFile_DefaultRestorable(pBuff, fileLen, '
-                        'overwriteParam, SD_CARD_MANAGER_DEFAULT_FILE, '
+                        'SD_CARD_MANAGER_DEFAULT_FILE, '
                         'sd_card_manager_DefaultNameCount()))" -- want 1'
                         % len(refusals))
     elif not re.search(r'\bgoto\s+__exit_point\s*;\s*$',
@@ -221,6 +227,20 @@ def check(scpi_text, mgr_text):
                      r'SD_CARD_MANAGER_DEFAULT_NAME_MAX\s*,', walk):
         findings.append('D7: the walk no longer bounds by '
                         'SD_CARD_MANAGER_DEFAULT_NAME_MAX')
+
+    # D8
+    for var in ('overwriteParam', 'defaultParam'):
+        guard = re.search(
+            r'if\s*\(\s*!\s*SCPI_ParamInt32\s*\(\s*context\s*,\s*&\s*'
+            + var + r'\s*,\s*FALSE\s*\)\s*\)\s*\{\s*'
+            r'if\s*\(\s*SCPI_ParamErrorOccurred\s*\(\s*context\s*\)\s*\)'
+            r'\s*\{([^{}]*)\}', sbody)
+        if guard is None:
+            findings.append('D8: the %s parse does not exit on '
+                            'SCPI_ParamErrorOccurred before defaulting' % var)
+        elif not re.search(r'\bgoto\s+__exit_point\s*;\s*$', guard.group(1)):
+            findings.append('D8: the %s malformed-flag block does not end in '
+                            '"goto __exit_point;"' % var)
     return findings
 
 
@@ -237,7 +257,7 @@ def self_test():
     if real:
         print('SELF-TEST: the real source fails: %s' % real)
         return False
-    call = ('SdFile_DefaultRestorable(pBuff, fileLen, overwriteParam,')
+    call = ('SdFile_DefaultRestorable(pBuff, fileLen,')
     commit = 'pSDCardRuntimeConfig->fileIsDefault = defaultAsked;'
     read = 'isDefault = pSDCardRuntimeConfig->fileIsDefault;'
     res = 'SCPI_ResultInt32(context, isDefault ? 1 : 0);'
@@ -255,8 +275,17 @@ def self_test():
         'if (false\r\n            && !SdFile_DefaultRestorable').replace(
         'if (defaultAsked\n            && !SdFile_DefaultRestorable',
         'if (false\n            && !SdFile_DefaultRestorable')
-    s['grant not passed'] = scpi.replace(call, call.replace('overwriteParam',
-                                                            '0'))
+    err = 'if (SCPI_ParamErrorOccurred(context)) {'
+    if scpi.count(err) != 2:
+        print('SELF-TEST: want 2 SCPI_ParamErrorOccurred guards, found %d'
+              % scpi.count(err))
+        return False
+    first = scpi.find(err)
+    s['overwrite malformed-flag guard removed'] = (
+        scpi[:first] + 'if (false) {' + scpi[first + len(err):])
+    second = scpi.find(err, first + 1)
+    s['default malformed-flag guard removed'] = (
+        scpi[:second] + 'if (false) {' + scpi[second + len(err):])
     s['raw operand, not the stripped one'] = scpi.replace(
         call, call.replace('pBuff, fileLen', 'pBuff, 0'))
     s['commit forces false'] = scpi.replace(commit,
@@ -323,7 +352,7 @@ def main(argv):
     for x in findings:
         print('check_1426: ' + x)
     if not findings:
-        print('check_1426: wired (D1-D7)')
+        print('check_1426: wired (D1-D8)')
     return 1 if findings else 0
 
 

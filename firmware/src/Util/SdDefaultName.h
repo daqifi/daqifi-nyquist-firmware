@@ -291,17 +291,19 @@ static inline bool SdDefName_IsSequenceName(const char *name, size_t len,
 }
 
 /* #1426: may SD:FILE "<name>",<overwrite>,1 put the session back on the
- * default name? Only when it can be the reply of a device that was on it: no
- * overwrite grant (a default-name session never carries one -- the walk is
- * what makes it safe without one), and a name the walk can have committed.
+ * default name? Only when the name is one the walk can have committed.
  * Anything else would let a client mark an arbitrary chosen name "default",
  * and the next START would then walk past a file the client named on purpose.
+ * The overwrite field does not enter into it: a default-name session CAN carry
+ * a grant (SD:FILE "",1 sets one and keeps the mode, and SdName_ModeFor lets
+ * it override the walk for that one session), so "default.bin",1,1 is a reply
+ * the device gives and must take back. A grant adds nothing here either --
+ * SD:FILE "<name>",1 already grants overwriting that name.
  * `name` is the name AFTER the setter's configured-directory strip. */
 static inline bool SdFile_DefaultRestorable(const char *name, size_t len,
-                                            int overwrite, const char *base,
+                                            const char *base,
                                             unsigned maxCandidates) {
-    return overwrite == 0
-           && SdDefName_IsSequenceName(name, len, base, maxCandidates);
+    return SdDefName_IsSequenceName(name, len, base, maxCandidates);
 }
 
 #endif /* UTIL_SD_DEFAULT_NAME_H */

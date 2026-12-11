@@ -1231,6 +1231,13 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
      * a rejected command changes nothing. */
     int overwriteParam = 0;
     if (!SCPI_ParamInt32(context, &overwriteParam, FALSE)) {
+        /* #1426 r1: FALSE means omitted OR malformed ("ON", a quoted "1").
+         * Only omitted defaults to 0; a malformed one has already queued its
+         * error and must not fall through to a commit. */
+        if (SCPI_ParamErrorOccurred(context)) {
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         overwriteParam = 0;
     }
     if (overwriteParam != 0 && overwriteParam != 1) {
@@ -1248,15 +1255,19 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
      * device off the default name, and the next START refuses the existing
      * default.bin instead of walking to the next free name.
      *
-     * 1 is accepted only for what a device on the default name can report: no
-     * overwrite grant, and a name the walk can have committed (default.bin,
-     * default_001.bin, ...; SdFile_DefaultRestorable). Marking an arbitrary
+     * 1 is accepted only for what a device on the default name can report: a
+     * name the walk can have committed (default.bin, default_001.bin, ...;
+     * SdFile_DefaultRestorable), with either overwrite value. Marking an arbitrary
      * chosen name "default" would make the next START walk past a file the
      * client named on purpose. Refused here, before anything is committed.
      * pBuff is already past the configured-directory strip, so the name is
      * checked in the same form the commit below stores. */
     int defaultParam = 0;
     if (!SCPI_ParamInt32(context, &defaultParam, FALSE)) {
+        if (SCPI_ParamErrorOccurred(context)) {   /* malformed, as above */
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         defaultParam = 0;
     }
     if (defaultParam != 0 && defaultParam != 1) {
@@ -1267,7 +1278,7 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
     }
     const bool defaultAsked = (defaultParam == 1);
     if (defaultAsked
-            && !SdFile_DefaultRestorable(pBuff, fileLen, overwriteParam,
+            && !SdFile_DefaultRestorable(pBuff, fileLen,
                                          SD_CARD_MANAGER_DEFAULT_FILE,
                                          sd_card_manager_DefaultNameCount())) {
         /* log_budget: max=40 */
@@ -1580,7 +1591,7 @@ __exit_point:
  * to the first free name (the name reported is then the last one the walk
  * committed, or default.bin); 0 = the name was chosen by an SD:FILE. Sending
  * the whole three-field reply back restores the mode too: SD:FILE accepts
- * isDefault=1 only with overwrite 0 and a name of that sequence. Before #1426
+ * isDefault=1 only with a name of that sequence (either overwrite value). Before #1426
  * a client could not tell the two apart, and restoring the name made it a
  * chosen one, so the next START refused the existing default.bin.
  * ⚠ A client must send field 3 only to a device whose reply carried it:

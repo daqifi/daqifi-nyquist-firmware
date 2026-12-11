@@ -808,7 +808,8 @@ SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 # #1426: the same binary tests SdFile_DefaultRestorable, which SD:FILE asks
 # before restoring the default-name mode. check_1426_sdfile_default_wiring.py
 # runs in this recipe and pins that the setter asks it (post-strip name, the
-# parsed grant, the walk's own base and bound) before committing anything,
+# walk's own base and bound) before committing anything, refuses a malformed
+# flag instead of reading it as omitted,
 # commits the flag with the name, and that SD:FILE? reports it.
 DEFNAME1366_BIN := run_1366_tests
 
