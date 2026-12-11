@@ -9,6 +9,7 @@
 #include "definitions.h"
 #include "services/daqifi_settings.h"
 #include "Util/CircularBuffer.h"
+#include "Util/SdOperand.h"   /* #1386: SD_OPERAND_MAX sizes opFile */
 
 #define SD_CARD_MANAGER_CONF_RBUFFER_SIZE 512   // Small buffer, send directory listings in chunks
 #define SD_CARD_MANAGER_CONF_WBUFFER_SIZE 65536  // 64KB DMA write buffer max (coherent, sector-aligned)
@@ -104,8 +105,13 @@ extern "C" {
          * logging target — previously all four wrote `file`, so a GET/DELETE
          * followed by an SD-armed stream (without re-setting SD:FILE) truncated the
          * just-referenced file. The READ/CRC/DELETE path construction and the INIT
-         * filename validation use this field for those modes; WRITE uses `file`. */
-        char opFile[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+         * filename validation use this field for those modes; WRITE uses `file`.
+         *
+         * #1386: sized for the longest path the device itself writes -- a
+         * bucketed split part, "P###/" + a 40-char name + "-9999" -- not for
+         * the 40-char SD:FILE limit, so every listed file can be named.
+         * SD_OPERAND_MAX (Util/SdOperand.h) is that length. */
+        char opFile[SD_OPERAND_MAX + 1];
         /* fw#1265: the OPTIONAL host-chosen tag of
          * `SYSTem:STORage:SD:GET "f.bin",<tag>`, and whether one was given.
          * `opGetTagValid` is a separate flag because tag 0 is a real tag: "0

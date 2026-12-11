@@ -145,6 +145,11 @@ STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd;
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
 STUB bool SCPI_RestoreIdleSdBuffers(void) { return true; }
 STUB bool SD_ValidatePathParam(const char *p, size_t n, bool isFileName) { (void)p; (void)n; (void)isFileName; return true; }
+/* #1386: the operand sites test SdOperand_ShapeOk before SD_ValidatePathParam.
+ * This keeps the scaffold's own length rule (1..SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
+ * the real shape rules are test_1386_sd_operand.c's. */
+#define SD_OPERAND_MAX SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX
+STUB bool SdOperand_ShapeOk(const char *p, size_t n) { (void)p; return n > 0u && n <= SD_OPERAND_MAX; }
 STUB const char *SD_StripConfiguredDir(const char *p, size_t *n, const char *dir) {
     (void)n; (void)dir;
     return p;

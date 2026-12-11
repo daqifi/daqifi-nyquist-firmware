@@ -33,6 +33,7 @@
 #include "Util/SdManifest.h"
 #include "Util/SdDefaultName.h"   /* #1426: SdFile_DefaultRestorable */
 #include "Util/SdReplyFraming.h"   /* #1399: listing timeout framing */
+#include "Util/SdOperand.h"        /* #1386: operand shape + path rules */
 #include "services/streaming.h"
 #include "SCPIInterface.h"
 #include "../sd_card_services/sd_card_manager.h"
@@ -468,99 +469,12 @@ static bool SCPI_CheckSDCardPresent(scpi_t *context) {
 }
 
 
-/* #612: shared validation for SCPI-provided SD file/directory names.
- * The FS root is the card itself, so exposure is bounded, but '..' can
- * escape the configured directory (GET/DELete/CRC) and stray separators
- * or control characters produce undefined FatFS behavior. Interior '/'
- * stays legal (subdirectory paths like "DAQiFi/sub/file.csv"). */
-/*
- * @param isFileName  true when `p` must name a FILE, false when it names a
- *                    DIRECTORY. The two differ in exactly one way and it is
- *                    not optional -- see the trailing-separator test below.
- */
+/* #612: shared validation for SCPI-provided SD file/directory names. The
+ * rules and their history live with the function, in Util/SdOperand.h
+ * (#1386 moved it there so the host suite compiles the real predicate). */
 static bool SD_ValidatePathParam(const char *p, size_t len, bool isFileName)
 {
-    if (len == 0u) {
-        return false;
-    }
-    if (p[0] == '/' || p[0] == '\\') {
-        return false;               /* absolute paths */
-    }
-    /* ⛔ #1124 r9: A TRAILING SEPARATOR IS LEGAL ON A DIRECTORY AND ILLEGAL ON
-     * A FILE NAME, so this cannot be a property of "a path param" -- it is a
-     * property of which HALF of a join the value is going to be.
-     *
-     *   SD:DIR  "DAQiFi/"   accepted; a redundant spelling of the same
-     *                       directory, stripped at use by
-     *                       SdManifest_CanonicalDirLen().
-     *   SD:FILE "log.csv/"  REFUSED; "log.csv/" does not name a file, and
-     *                       stripping would invent a name nobody asked for.
-     *
-     * Before this was parameterised, adding the test here unconditionally
-     * would have rejected SD:DIR "DAQiFi/" and regressed the behaviour #1124
-     * had just established. The flag exists so that a NEW call site has to
-     * state which half it is validating instead of inheriting whichever
-     * answer happened to be hard-coded.
-     *
-     * ⚠ This is the SETTER-side half only. It is not sufficient on its own:
-     * an NVM restore populates the settings struct directly and never reaches
-     * this function, which is the route-around that sank the setter-only
-     * option for the directory. The refusal is therefore ALSO applied at use,
-     * in sd_card_manager.c, via SdManifest_NameIsUsable(). */
-    if (isFileName && p[len - 1u] == '/') {
-        return false;
-    }
-    /* Reject '.' and '..' only as whole path SEGMENTS (between '/'), not as
-     * substrings - Qodo #615: the old substring check false-rejected
-     * legitimate names like "data..csv". */
-    size_t segStart = 0;
-    for (size_t i = 0; i <= len; i++) {
-        unsigned char c = (i < len) ? (unsigned char)p[i] : (unsigned char)'/';
-        if (i < len && (c < 0x20u || c == 0x7Fu || c == '\\' || c == ':'
-                        || c == '"')) {
-            /* control chars, backslash, drive prefix, double quote.
-             * #1175: '"' can never round-trip over SCPI. The getters answer
-             * through SCPI_ResultText, which doubles an embedded quote
-             * (MY"DATA -> "MY""DATA"), but the setters read their argument
-             * with SCPI_ParamCharacters, which strips only the outer
-             * delimiters and does NOT collapse "" -- so writing back exactly
-             * what the getter returned stored MY""DATA. FAT forbids '"' in
-             * file and directory names (long names included), so no real
-             * entry can carry one and refusing it loses nothing. */
-            return false;
-        }
-        if (c == '/') {
-            size_t segLen = i - segStart;
-            if (segLen == 1u && p[segStart] == '.') {
-                return false;       /* "." segment */
-            }
-            if (segLen == 2u && p[segStart] == '.' && p[segStart + 1u] == '.') {
-                return false;       /* ".." traversal segment */
-            }
-            /* ⛔ #1124 r18 finding 3: REJECT A SEGMENT THAT FatFs WOULD NORMALISE.
-             * FatFs strips a trailing '.' or ' ' from each path component, so
-             * "exp.csv." names the SAME FILE as "exp.csv" -- it is opened and
-             * TRUNCATED as exp.csv, while every name this firmware derives from the
-             * configured string keeps the dot. The manifest then goes to
-             * "exp.csv..mfst" and exp.csv's real manifest is neither invalidated nor
-             * written: a truncated data file beside a stale record, reachable from a
-             * configured name alone with no race.
-             *
-             * Refused at the SETTER, which is the narrowest place that closes it: one
-             * check instead of teaching every derived name about normalisation. The
-             * check sits inside the SEGMENT loop and the loop synthesises a virtual
-             * '/' at i == len, so this covers the final component AND every interior
-             * one -- a directory "d./" has the same hazard for the dir half.
-             *
-             * A name ending in '.' or ' ' has no legitimate use here and the remedy is
-             * to drop the character, so refusing costs nothing a caller wants. */
-            if (segLen > 0u && (p[i - 1u] == '.' || p[i - 1u] == ' ')) {
-                return false;       /* FatFs would normalise this away */
-            }
-            segStart = i + 1u;
-        }
-    }
-    return true;
+    return SdOperand_ValidatePath(p, len, isFileName);
 }
 
 /* #747: SYST:STOR:SD:LISt? prints every entry as "<directory>/<name>", but the
@@ -1725,7 +1639,8 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
     }
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
-    if (fileLen == 0 || fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {
+    /* #1386: up to the longest path the device writes, and only its shapes. */
+    if (!SdOperand_ShapeOk(pBuff, fileLen)) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
@@ -2049,8 +1964,14 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     }
 
     if (fileLen > 0) {
-        if (fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {
+        /* #1386: up to the longest path the device writes, and only its
+         * shapes. This refusal used to push nothing, so libscpi answered a
+         * generic -200 and nothing said why; it is -224 like CRC and DELete. */
+        if (!SdOperand_ShapeOk(pBuff, fileLen)) {
             sd_card_manager_ReleaseClaim();  /* #829 release */
+            LOG_E("SD:GET - file operand refused: %u chars (max %u) or not a name the device writes",
+                  (unsigned)fileLen, (unsigned)SD_OPERAND_MAX);
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
             result = SCPI_RES_ERR;
             goto __exit_point;
         }
@@ -3849,8 +3770,12 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
      * GET/CRC round-trip, leaving DELETE the odd one out (audit #749). */
     pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
 
-    if (fileLen == 0 || fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {
-        LOG_E("SD:DELete - Invalid filename length: %d\r\n", fileLen);
+    /* #1386: up to the longest path the device writes, and only its shapes --
+     * DELete is destructive, so past the old 40 nothing but "<leaf>" and
+     * "P###/<leaf>" is reachable. */
+    if (!SdOperand_ShapeOk(pBuff, fileLen)) {
+        LOG_E("SD:DELete - file operand refused: %u chars (max %u) or not a name the device writes",
+              (unsigned)fileLen, (unsigned)SD_OPERAND_MAX);
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         result = SCPI_RES_ERR;
         goto __exit_point;
