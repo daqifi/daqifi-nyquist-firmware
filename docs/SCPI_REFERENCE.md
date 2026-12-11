@@ -123,7 +123,7 @@ sets it — **not** that the read gates the grant, which regex cannot show.
 
 The body cannot leave, so every path reaches the one release, and nothing runs after it but the return. That makes the order hold by construction, with no control flow needed. When the body is a single dispatch (`r = X(…);`), and for every function passed to `SCPI_MemRunClaimed`, `X` may be named only by its definition, its prototypes and that one call. A table row pointing at `X` directly is therefore red.
 
-Row 6 **fails closed**: correct but unusual C reds until it is listed in `tools/lint/scpi_claim_path-reviewed.txt` with a reason. That includes assignment-in-condition, a conditional inside the body, a second definition (an `#if` twin), and a dispatch through `(*p)(…)`. The list holds one entry today, `SCPI_RestoreIdleSdBuffers`, SD:BENCHmark's idle restore.
+Row 6 **fails closed**: correct but unusual C reds until it is listed in `tools/lint/scpi_claim_path-reviewed.txt` with a reason. That includes assignment-in-condition, a conditional inside the body, a second definition (an `#if` twin), a dispatch through `(*p)(…)`, a macro alias of anything the claim pins (a taker, the helper, or a body that runs under it), and any row of the command table not written with `.pattern =` (it is counted unreadable). `streaming.c` only *defines* the primitives; a call anywhere else in it is refused like any caller outside `services/SCPI`. The list holds one entry today, `SCPI_RestoreIdleSdBuffers`, SD:BENCHmark's idle restore.
 
 Row 6 closes, for every claim-taker including the helper, three of the textual limits listed below:
 - a verdict read but not branched on;

@@ -161,7 +161,7 @@ scope gap:
 | (g)(k)(l) | predicates of properties 1-5 with no self-test arm; no floor on the self-test count | pre-existing, unchanged |
 | (i) | `(*body)(context)` dispatch | property 6 refuses it with an accurate message; property 3's message is still wrong for it |
 | (j) | the helper's parameter written `scpi_command_callback_t body` | property 6 accepts it; property 3 still refuses it with a false message (a false red, not live) |
-| (m) | a POSITIONAL `{"PATTERN", Callback}` table row silently skipped | fixed in #896: counted as unreadable |
+| (m) | a POSITIONAL `{"PATTERN", Callback}` table row silently skipped | fixed in #896: any row inside the command table without `.pattern =` is counted unreadable |
 | (n) | the `_joined` comment claims adjacent literal concatenation appears in the table | cosmetic, unchanged (0 such rows) |
 | #900 1-5 | the primitive's missing-side message and `claim_flag` candidate coverage | unchanged (properties 4-5) |
 | #901 | PR #901's parser work | not merged; its fixtures are re-aimed at property 6's self-test (every discard red) |
@@ -454,6 +454,31 @@ def mem_setters(registrations):
             if p.startswith(MEM_PREFIXES) and not p.endswith("?")]
 
 
+_TABLE_HEAD = re.compile(r"\bscpi_command_t\s+[A-Za-z_]\w*\s*\[[^\]]*\]\s*=\s*\{")
+
+
+def _command_tables(text):
+    """(start, end) span of each `scpi_command_t NAME[] = { ... }`
+    initializer's contents, scanned past string and character literals."""
+    out = []
+    for m in _TABLE_HEAD.finditer(text):
+        i, d = m.end(), 1
+        while i < len(text) and d:
+            ch = text[i]
+            if ch in "\"'":
+                j = i + 1
+                while j < len(text) and text[j] != ch:
+                    j += 2 if text[j] == "\\" else 1
+                i = j
+            elif ch == "{":
+                d += 1
+            elif ch == "}":
+                d -= 1
+            i += 1
+        out.append((m.end(), i - 1))
+    return out
+
+
 def parse_registrations(text):
     """-> (registrations, unparsed) from an already-comment-stripped table.
 
@@ -464,14 +489,19 @@ def parse_registrations(text):
     it cannot check.
     """
     regs, unparsed = [], 0
-    for row in _ROW.findall(text):
+    tables = _command_tables(text)
+    for rm in _ROW.finditer(text):
+        row = rm.group(1)
         if not _ROW_PATTERN_FIELD.search(row):
-            # A POSITIONAL row -- `{"PATTERN", Callback}` -- is legal C for
-            # scpi_command_t and registers a command exactly like a
+            # A POSITIONAL row -- `{"PATTERN", Callback}`, or with the pattern
+            # split across adjacent literals or spelled by a macro -- is legal
+            # C for scpi_command_t and registers a command exactly like a
             # designated one. Skipping it was a silent wrong pass (#896
-            # comment (m)); it is counted as unreadable instead.
-            if re.match(r'\s*"(?:\\.|[^"\\])*"\s*,\s*[A-Za-z_]\w*\s*(?:,|$)',
-                        row):
+            # comment (m)); a row without `.pattern` INSIDE a command table
+            # is unreadable. Outside one (a string array) it is not a row.
+            if any(a <= rm.start() < b for a, b in tables) or (not tables and re.match(
+                    r'\s*(?:"(?:\\.|[^"\\])*"\s*)+,\s*[A-Za-z_]\w*\s*(?:,|$)',
+                    row)):
                 unparsed += 1
             continue
         if _ROW_NULL.search(row):
@@ -1370,9 +1400,13 @@ _TAKE_STORED = (r"StreamingCfgClaim (?P<v>[A-Za-z_]\w*) = %s \( \) ; "
 _TAKE_INLINE = (r"if \( %s \( \) != %s \) \{ return [^;{}]+ ; \} "
                 % (CLAIM_BEGIN, CLAIM_OK))
 _SHAPE = re.compile(
-    r"^\{ (?P<pre>(?:%s)*)(?:%s|%s)(?P<body>.+ )%s \( \) ; "
+    r"^\{ (?P<pre>(?:%s)*)(?:%s|%s)(?P<body>.*[;}] )%s \( \) ; "
     r"return [A-Za-z_]\w* ; \}$"
     % (_DECL, _TAKE_STORED, _TAKE_INLINE, CLAIM_END))
+# BODY must end on `;` or `}`, so the release STARTS a statement. Without
+# that, `if (r == SCPI_RES_OK) Streaming_EndConfigChange();` -- a release on
+# the success path only, which leaks the claim on every error -- matched,
+# with the `if ( ... )` absorbed into BODY (codex r1, PR #1450).
 _DISPATCH = re.compile(
     r"^(?:[A-Za-z_]\w* )?[A-Za-z_]\w* = (?P<callee>[A-Za-z_]\w*) "
     r"\( (?P<args>[^;{}]*)\) ; $")
@@ -1449,13 +1483,17 @@ def check_claims(scpi_files, other_files, table_text, claimed, reviewed):
                 if tk == name and not _is_signature(t, i)]
 
     for p, t in sorted(other_toks.items()):
-        if p.replace("\\", "/") == CLAIM_PRIMITIVE_FILE:
-            continue
+        # streaming.c defines the primitives, and their definitions are
+        # signatures; it gets no further exemption. Skipping the whole file
+        # hid any OTHER function there taking the claim (codex r1 blind leg,
+        # PR #1450: `(void)Streaming_BeginConfigChange();` in
+        # Streaming_ClearStats passed every check).
         if _named(t, CLAIM_BEGIN) or _named(t, CLAIM_END):
             problems.append(
                 "%s calls %s()/%s() outside %s, which this check reads; a "
                 "claim taken there is not examined at all (#896). Move it, or "
-                "widen SCPI_DIR." % (p, CLAIM_BEGIN, CLAIM_END, SCPI_DIR))
+                "widen SCPI_DIR. (%s only DEFINES them.)"
+                % (p, CLAIM_BEGIN, CLAIM_END, SCPI_DIR, CLAIM_PRIMITIVE_FILE))
 
     # (a) continued: the claim taken through a macro, or named outside any
     # function in services/SCPI (an initializer taking its address), would
@@ -1590,6 +1628,22 @@ def check_claims(scpi_files, other_files, table_text, claimed, reviewed):
                 "the definition checked may not be the one compiled (#896)."
                 % (name, len(funcs[name]), SCPI_DIR))
 
+    # A preprocessor line naming a claim-taker, a helper or a body that runs
+    # under the claim is an ALIAS the token census cannot count: `#define B
+    # XClaimed` then `.callback = B` registers a second, unclaimed route to
+    # the body with every check green (codex r1, PR #1450). Refused.
+    pinned = set(takers) | set(dispatched) | set(fnptr_helpers)
+    if pinned:
+        pin_pp = re.compile(r"\b(?:%s)\b" % "|".join(sorted(pinned)))
+        for p, src in sorted(list(scpi_files.items()) + list(other_files.items())):
+            for m in _PREPROC.finditer(strip_c_comments(src)):
+                hit = pin_pp.search(_blank(m.group(0)))
+                if hit:
+                    problems.append(
+                        "%s: a preprocessor line names %s(), which the claim "
+                        "pins. A macro alias is a route the census cannot "
+                        "count, so it is refused (#896)." % (p, hit.group(0)))
+
     # (c) the claim-holding commands are the reviewed set.
     regs, unparsed = parse_registrations(strip_c_comments(table_text))
     if unparsed or not regs:
@@ -1640,7 +1694,7 @@ def _is_signature(t, i):
     followed by a parenthesised list that ends in `{` or `;`."""
     if i == 0 or not (re.fullmatch(r"[A-Za-z_]\w*", t[i - 1]) or t[i - 1] == "*"):
         return False
-    if t[i - 1] in ("return", "else", "case"):
+    if t[i - 1] in ("return", "else", "case", "do"):
         return False
     if i + 1 >= len(t) or t[i + 1] != "(":
         return False
@@ -1939,6 +1993,55 @@ def self_test_claims():
     _ck("#896: ...but a string array elsewhere is not a row",
         _claims(iface=_CL_IF + 'static const char *k[] = {"a", "b"};\n'), [])
 
+    # -- codex r1 (PR #1450): each scenario as the audit wrote it ------------
+    for label, guard in (("an un-braced success-only `if`", "if (result == SCPI_RES_OK) "),
+                         ("an `else`", "if (x) { y(); } else "),
+                         ("a `while`", "while (0) ")):
+        src = _CL_ADC.replace(disp, disp.replace(
+            "    Streaming_EndConfigChange();", "    " + guard + "Streaming_EndConfigChange();"))
+        _ck("#896 r1: a release behind %s is red" % label,
+            _red(_claims(src), "SCPI_Range()"), True)
+    braced = _CL_ADC.replace(disp, disp.replace(
+        "    Streaming_EndConfigChange();",
+        "    if (result != SCPI_RES_OK) { Note(); }\n    Streaming_EndConfigChange();"))
+    _ck("#896 r1: ...but a braced `if` BEFORE an unconditional release passes",
+        _claims(braced), [])
+    alias = _CL_IF.replace("static const scpi_command_t",
+                           "#define RANGE_BODY RangeClaimed\nstatic const scpi_command_t").replace(
+        '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',
+        '    {.pattern = "*IDN?", .callback = SCPI_Idn,},\n'
+        '    {.pattern = "CONFigure:ADC:RAW", .callback = RANGE_BODY,},')
+    _ck("#896 r1: a macro alias of a claimed body is red",
+        _red(_claims(iface=alias), "names RangeClaimed()"), True)
+    _ck("#896 r1: a macro alias of a helper is red",
+        _red(_claims(iface="#define RUN SCPI_MemRunClaimed\n" + _CL_IF),
+             "names SCPI_MemRunClaimed()"), True)
+    for label, row in (("split across adjacent literals",
+                        '{"CONFigure:ADC:" "RAW", SCPI_Range},'),
+                       ("spelled by a macro", '{PAT_RAW, SCPI_Range},')):
+        _ck("#896 r1: a positional table row %s is unreadable" % label,
+            _red(_claims(iface=_CL_IF.replace(
+                '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',
+                '    {.pattern = "*IDN?", .callback = SCPI_Idn,},\n    ' + row)),
+                "1 unreadable row(s)"), True)
+    prim = ("StreamingCfgClaim Streaming_BeginConfigChange(void) {\n"
+            "    return STREAM_CFG_CLAIM_OK;\n}\n"
+            "void Streaming_EndConfigChange(void) {\n}\n")
+    def _with_prim(extra):
+        scpi = {SCPI_DIR + "/SCPIADC.c": _CL_ADC, SCPI_DIR + "/SCPIInterface.c": _CL_IF}
+        oth = {"firmware/src/services/streaming.h": _CL_OTHER,
+               CLAIM_PRIMITIVE_FILE: prim + extra}
+        return check_claims(scpi, oth, _CL_IF, _CL_CLAIMED, {})[0]
+    _ck("#896 r1: the primitives' own definitions are not callers",
+        _with_prim(""), [])
+    _ck("#896 r1: another function in streaming.c taking the claim is red",
+        _red(_with_prim("void Streaming_ClearStats(void) {\n"
+                        "    (void)Streaming_BeginConfigChange();\n}\n"),
+             CLAIM_PRIMITIVE_FILE + " calls"), True)
+    _ck("#896: `do Begin();` is a call, not a declaration",
+        _red(_claims(other=_CL_OTHER + "void f(void) { do Streaming_BeginConfigChange(); while (0); }\n"),
+             "outside firmware/src/services/SCPI"), True)
+
     # -- (d) no stale review --------------------------------------------------
     _ck("#896 (d): a reviewed entry that takes no claim is red",
         _red(_claims(reviewed={"SCPI_Idn": "x"}), "no longer takes the claim"), True)
@@ -1990,6 +2093,35 @@ def self_test_claims():
                      src[m.end():])
         _ck("#896 proof: removing %s's claim wrapper reds, naming %s"
             % (fn, pattern), _red(real(cut), pattern + " is listed in"), True)
+
+    # codex r1's real-tree scenarios (PR #1450), each must red.
+    src = scpi[if_p]
+    m = re.search(r"(?m)^(?:static )?scpi_result_t SCPI_SetDataPrecision\(scpi_t \* context\) "
+                  r"\{\n(?:.*\n)*?\}\n", src.replace("\r\n", "\n"))
+    body = m.group(0) if m else ""
+    _ck("#896 r1 real tree: SCPI_SetDataPrecision is located",
+        "    Streaming_EndConfigChange();\n" in body, True)
+    if body:
+        cond = body.replace("    Streaming_EndConfigChange();\n",
+                            "    if (result == SCPI_RES_OK) Streaming_EndConfigChange();\n")
+        cut = dict(scpi)
+        cut[if_p] = src.replace("\r\n", "\n").replace(body, cond)
+        _ck("#896 r1 real tree: a success-only release in SCPI_SetDataPrecision reds",
+            _red(real(cut), "SCPI_SetDataPrecision()"), True)
+    flat = src.replace("\r\n", "\n")
+    head = "static const scpi_command_t scpi_commands[] = {\n"
+    _ck("#896 r1 real tree: the command table is located", head in flat, True)
+    for label, add, want in (
+            ("a macro alias of SCPI_SetDataPrecisionClaimed",
+             ("#define PRECISION_BODY SCPI_SetDataPrecisionClaimed\n" + head +
+              '    {.pattern = "CONFigure:VOLTage:RAW", .callback = PRECISION_BODY,},\n'),
+             "names SCPI_SetDataPrecisionClaimed()"),
+            ("a concatenated positional row",
+             head + '    {"CONFigure:VOLTage:" "RAW", SCPI_SetDataPrecision},\n',
+             "1 unreadable row(s)")):
+        cut = dict(scpi)
+        cut[if_p] = flat.replace(head, add, 1)
+        _ck("#896 r1 real tree: %s reds" % label, _red(real(cut), want), True)
 
 
 def self_test():
