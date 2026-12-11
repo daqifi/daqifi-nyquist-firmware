@@ -387,7 +387,8 @@ def _require_canonical_table(scpi_c, live_src):
       1. after removing every canonical entry and the NULL sentinel, the
          table body may contain only commas and whitespace;
       2. no `#define` anywhere in the source tree (every `.c`/`.h` under the
-         nearest ancestor holding `.git`) may name a registered callback.
+         nearest ancestor holding `.git`, plus every file of any suffix those
+         reach by a quoted `#include`, #1316) may name a registered callback.
     An `#include` INSIDE the table braces is refused outright (r5): the
     included text is initializer syntax this check never reads.
     Both hold on main today, so neither refuses anything real.
@@ -396,10 +397,11 @@ def _require_canonical_table(scpi_c, live_src):
     callback the table does not register, when both were edited honestly.
     It is not a C preprocessor, and source written to defeat it can. The
     constructs it does model (splices, comments, the `%:` digraph, `#include`
-    inside the table, a callback renamed by `#define` anywhere in .c/.h,
-    a second live table declaration) are refused. ACCEPTED RESIDUALS, each
-    needing deliberately crafted source: a `#define` alias in an included
-    file with another suffix (#1316); macros supplied with -D on the
+    inside the table, a callback renamed by `#define` anywhere in .c/.h or
+    in any file those quote-include, a second live table declaration) are
+    refused. ACCEPTED RESIDUALS, each needing deliberately crafted source: a
+    `#define` alias in a file reached only by an angle-bracket include, or
+    only through an -I path outside the tree; macros supplied with -D on the
     compiler command line; trigraphs (off in gnu99, which XC32 uses).
     """
     # Preprocessor lines are blanked first: they are not initializer syntax,
@@ -459,11 +461,7 @@ def _require_canonical_table(scpi_c, live_src):
     # scan stripped all of wolfSSL on every run.
     named = re.compile(r"\b(?:%s)\b" % "|".join(
         re.escape(c) for c in sorted(callbacks)))
-    for path in _source_tree_files(scpi_c):
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            # Phase 2 ONCE, via the shared splice(): a second pass would join
-            # a line onto a `//` comment the compiler leaves it out of (r6).
-            text = splice(fh.read())[0]
+    for path, text in _scanned_sources(scpi_c):
         if "define" not in text or not named.search(text):
             continue
         # Comments are stripped BEFORE the digraph is respelled: a directive
@@ -477,13 +475,16 @@ def _require_canonical_table(scpi_c, live_src):
                      f"is whatever it expands to.")
 
 
+_QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.M)
+
+
 def _source_tree_files(scpi_c):
-    """Every .c/.h under the source tree that holds the table.
+    """Every file, any suffix, under the source tree that holds the table.
 
     The tree is the nearest ancestor holding `.git` (a dir, or a worktree's
-    file); with none, the table's own directory. Includes are NOT followed:
-    23 of the table file's quoted includes resolve only through the
-    project's -I paths, so a closure would silently miss them (#1196 r5).
+    file); with none, the table's own directory. `.git` and every
+    `build`/`dist` directory are pruned. `_scanned_sources` decides which of
+    these the alias scan reads.
     """
     here = os.path.dirname(os.path.abspath(scpi_c))
     root, d = here, here
@@ -495,13 +496,71 @@ def _source_tree_files(scpi_c):
         if parent == d:
             break
         d = parent
-    out = []
+    files = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(n for n in dirnames
                              if n not in (".git", "build", "dist"))
-        out.extend(os.path.join(dirpath, f) for f in sorted(filenames)
-                   if f.endswith((".c", ".h")))
-    return out
+        files.extend(os.path.join(dirpath, f) for f in sorted(filenames))
+    return files
+
+
+def _resolve_quoted_include(name, files):
+    """The in-tree files a quoted `#include "name"` may mean.
+
+    Every file in `files` (the pruned tree) whose path ENDS with the
+    include's path, after any leading `..` steps. The compiler searches the
+    includer's own directory and then the project's -I paths, which this
+    checker does not know; the file it picks always ends with that path, so
+    it is always in this set. Taking more than the compiler would can only
+    add files to the alias scan; it never hides one.
+    """
+    parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+    while ".." in parts:
+        parts = parts[parts.index("..") + 1:]
+    if not parts:
+        return []
+    tail = os.sep + os.path.join(*parts)
+    return [f for f in files if f.endswith(tail)]
+
+
+def _scanned_sources(scpi_c):
+    """Yield (path, spliced text) for every file the alias scan reads.
+
+    That is every .c/.h under the source tree (`_source_tree`), then every
+    file reached from those by a quoted `#include` that resolves inside the
+    tree, whatever its suffix, transitively (#1316): `#include "aliases.inc"`
+    can rename a callback exactly as a header can. Refusing non-.h includes
+    instead is not an option, because wolfSSL legitimately includes `.i`
+    files and another `.c`.
+
+    Each file is read and spliced ONCE, here (Phase 2 via the shared
+    splice(); a second pass would join a line onto a `//` comment the
+    compiler leaves it out of, r6). Includes are found on that spliced text
+    with the `%:` digraph respelled, and are followed even where a comment or
+    `#if 0` hides them: an extra file can only add to the scan. Only targets
+    that are not .c/.h are resolved, since every in-tree .c/.h is scanned
+    anyway; an include that resolves only outside the tree, or through
+    angle brackets, is out of scope.
+    """
+    files = _source_tree_files(scpi_c)
+    queue = [f for f in files if f.endswith((".c", ".h"))]
+    seen = set(queue)
+    i = 0
+    while i < len(queue):
+        path = queue[i]
+        i += 1
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = splice(fh.read())[0]
+        yield path, text
+        if "include" not in text:
+            continue
+        for name in _QUOTED_INCLUDE.findall(_directives_as_hash(text)):
+            if name.endswith((".c", ".h")):
+                continue
+            for target in _resolve_quoted_include(name, files):
+                if target not in seen:
+                    seen.add(target)
+                    queue.append(target)
 
 
 def clean_callback_cell(cell):
@@ -1888,6 +1947,7 @@ def _self_test_callbacks():
          + sentinel + '};\n', False, "an unrelated #define (control)"),
     )
     entry = '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_Old,},\n'
+    ALIAS = "#define SCPI_Old SCPI_New\n"
     whole += (
         ('const scpi_command_t scpi_commands[] = {\n' + entry
          + '#include "override.h"\n' + sentinel + '};\n', True,
@@ -1900,6 +1960,44 @@ def _self_test_callbacks():
          + entry + sentinel + '};\n', False,
          "#include outside the table, no alias (control)",
          {"ok.h": "#define UNRELATED 1\n"}),
+        # #1316: a quoted include of ANY suffix that resolves inside the tree
+        # is scanned, transitively; an unreferenced file is not.
+        ('#include "aliases.inc"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         ".inc alias beside the table (#1316)",
+         {"sub/aliases.inc": ALIAS}),
+        ('#include "../aliases.inc"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         ".inc alias reached by a relative path (#1316)",
+         {"aliases.inc": ALIAS}),
+        ('#include "aliases.inc"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         ".inc alias found only through an -I-style tree path (#1316)",
+         {"cfg/aliases.inc": ALIAS}),
+        ('#include "../hdr.h"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         ".def alias included from a header (#1316)",
+         {"hdr.h": '#include "deep/x.def"\n', "deep/x.def": ALIAS}),
+        ('#include "a.inc"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         "alias two non-.c/.h includes deep (#1316)",
+         {"sub/a.inc": '#include "b.def"\n', "sub/b.def": ALIAS}),
+        ('%:include "aliases.inc"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', True,
+         ".inc alias included with the %: digraph (#1316)",
+         {"sub/aliases.inc": ALIAS}),
+        ('#include "ok.inc"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', False,
+         ".inc include with no alias (control, #1316)",
+         {"sub/ok.inc": "#define UNRELATED 1\n"}),
+        ('const scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', False,
+         "an alias in a .inc nothing includes (control, #1316)",
+         {"stray.inc": ALIAS}),
+        ('#include "loop.inc"\nconst scpi_command_t scpi_commands[] = {\n'
+         + entry + sentinel + '};\n', False,
+         "a .inc that includes itself terminates (control, #1316)",
+         {"sub/loop.inc": '#include "loop.inc"\n#define UNRELATED 1\n'}),
         ('// note ' + "\\" * 2 + '\n\n#define SCPI_Old SCPI_New\n'
          'const scpi_command_t scpi_commands[] = {\n' + entry + sentinel
          + '};\n', True, "alias after a comment ending in two backslashes"),
@@ -1927,6 +2025,7 @@ def _self_test_callbacks():
             os.mkdir(os.path.join(d, ".git"))       # the source-tree root
             os.mkdir(os.path.join(d, "sub"))
             for rel, body in (extra[0] if extra else {}).items():
+                os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
                 with open(os.path.join(d, rel), "w", encoding="utf-8") as fh:
                     fh.write(body)
             c = os.path.join(d, "sub", "scpi.c")
