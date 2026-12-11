@@ -135,6 +135,11 @@ ROW = re.compile(
     r'(?=\r?$)',
     re.M)
 MAXP_TOKEN = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
+# C reads a leading-zero integer literal as OCTAL (`010` is 8), int() as
+# decimal: such a maximum is refused rather than misread (#1442 r7).
+OCTAL_LITERAL = re.compile(r"0\d")
+MACRO_INDIRECT_CALL = re.compile(
+    r"\bcmdlist\b|(?:->|\.)\s*[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)?\)*\s*\(")
 GATE_TOKEN = re.compile(r"SCPI_TAG_[A-Z_]+")
 TABLE_OPEN = "static const scpi_command_t scpi_commands[] = {"
 
@@ -147,6 +152,9 @@ def maxp_limit(gate_h_text):
     m = re.search(r"#\s*define\s+SCPI_MAXP_LIMIT\s+(\d+)", gate_h_text)
     if not m:
         raise Refused("SCPI_MAXP_LIMIT not found in SCPIGateValue.h")
+    if OCTAL_LITERAL.match(m.group(1)):
+        raise Refused("SCPI_MAXP_LIMIT %s is a leading-zero (octal) literal"
+                      % m.group(1))
     return int(m.group(1))
 
 
@@ -275,6 +283,11 @@ def _loop_spans(body):
         else:
             end = len(body)     # braceless do: the body is not parsed
         spans.append((m.start(), end))
+    # A computed goto (`goto *p;`, GNU C) can jump anywhere a label's address
+    # was taken: its extent is unknowable, so the whole body may repeat
+    # (#1442 r7 -- it used to be ignored, certifying a finite bound).
+    if re.search(r"\bgoto\s*\*", body):
+        spans.append((0, len(body)))
     for m in re.finditer(r"\bgoto\s+([A-Za-z_]\w*)\s*;", body):
         label = re.search(r"(?<![\w:?])\b%s\s*:(?!:)" % m.group(1), body)
         if label is None:
@@ -1205,6 +1218,15 @@ def census(sources, graph, headers=None, stats=None):
             done.add(name)
             invoked.add(name)
             for q, _mp, body in visible[name]:
+                # #1442 r7: the graph follows a macro by its identifiers, so a
+                # call through a MEMBER -- `ctx->cmdlist[i].callback(ctx)`, any
+                # `->fn(` / `.fn(` -- is a dispatch it cannot see. Refused in
+                # every macro SCPI code invokes (none on the tree as written).
+                if MACRO_INDIRECT_CALL.search(body):
+                    problems.append(
+                        "census: %s: #define %s calls through a member or the "
+                        "command table and is invoked by SCPI code in %s -- a "
+                        "dispatch the bound cannot follow" % (q, name, path))
                 if _PASTE_IDENT.search(body):
                     problems.append(
                         "census: %s: #define %s uses ## and is invoked by SCPI "
@@ -1292,6 +1314,10 @@ def table_rows(scpi_text):
             continue        # inside a comment: masked to blanks
         tag = m.group("tag") or ""
         maxp = MAXP_TOKEN.findall(tag)
+        if any(OCTAL_LITERAL.match(t) for t in maxp):
+            raise Refused("%s: SCPI_MAXP(%s) -- a leading-zero literal is octal "
+                          "in C; write the maximum in decimal"
+                          % (m.group("pat"), maxp[0]))
         declared = None if not maxp else (int(maxp[0]) if len(maxp) == 1 else -1)
         leftover = MAXP_TOKEN.sub("", GATE_TOKEN.sub("", tag)).replace("|", "")
         if leftover.strip():
@@ -1508,6 +1534,7 @@ scpi_result_t DoBare(scpi_t * context) { int32_t v; int i = 0; do SCPI_ParamInt3
 scpi_result_t ForNested(scpi_t * context) { int32_t v; for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) SCPI_ParamInt32(context, &v, TRUE); return 0; }
 scpi_result_t GotoBack(scpi_t * context) { int32_t v; int i = 0; again: SCPI_ParamInt32(context, &v, TRUE); if (++i < 2) goto again; return 0; }
 scpi_result_t GotoFwd(scpi_t * context) { int32_t v; if (!SCPI_ParamInt32(context, &v, TRUE)) goto out; return 0; out: return 1; }
+scpi_result_t GotoPtr(scpi_t * context) { int32_t v; int n = 0; void *next = &&again; again: SCPI_ParamInt32(context, &v, TRUE); if (++n < 2) goto *next; return 0; }
 scpi_result_t CycA(scpi_t * context) { return CycB(context); }
 scpi_result_t CycB(scpi_t * context) { int32_t v; SCPI_ParamInt32(context, &v, TRUE); return CycA(context); }
 static void QuietA(scpi_t * context) { QuietB(context); }
@@ -1642,6 +1669,8 @@ def self_test():
        g.bound("ForNested")[0], None)
     ck("bound: a backward goto is a loop", g.bound("GotoBack")[0], None)
     ck("bound: a forward goto is not a loop", g.bound("GotoFwd")[0], 1)
+    ck("bound: a computed goto may repeat anything (#1442 r7)",
+       g.bound("GotoPtr")[0], None)
     ck("bound: a cycle that reads nothing does not make its caller "
        "unbounded", g.bound("QuietRow")[0], 1)
     ck("bound: a cycle through a reader is unbounded",
@@ -1711,6 +1740,16 @@ def self_test():
        has(run(_FIX_ROWS.replace("Run, .tag = SCPI_MAXP(2)",
                                  "Run, .tag = SCPI_MAXP(1)")),
            "a VALID command would be refused"), True)
+    ck("check: a leading-zero SCPI_MAXP (C octal) is refused, not read as "
+       "decimal (#1442 r7)",
+       _raises(lambda: run(_FIX_ROWS.replace("One, .tag = SCPI_MAXP(1)",
+                                             "One, .tag = SCPI_MAXP(01)"))),
+       True)
+    ck("check: a leading-zero SCPI_MAXP_LIMIT is refused (#1442 r7)",
+       _raises(lambda: maxp_limit("#define SCPI_MAXP_LIMIT 014\n")), True)
+    ck("check: SCPI_MAXP(0) and SCPI_MAXP_LIMIT 15 are still read",
+       (_raises(lambda: run(_FIX_ROWS)), maxp_limit("#define SCPI_MAXP_LIMIT 15")),
+       (False, 15))
     ck("check: a maximum above the bound is refused",
        has(run(_FIX_ROWS.replace("One, .tag = SCPI_MAXP(1)",
                                  "One, .tag = SCPI_MAXP(3)")), "too lenient"),
@@ -1807,7 +1846,16 @@ def self_test():
             ("\nscpi_result_t Odd2(scpi_t * context) { context->interface->"
              "other(context); return 0; }\n", "Odd2 hands its context to other"),
             ("\nscpi_result_t Ind(scpi_t * context) { (gTab[0])(context); "
-             "return 0; }\n", "Ind hands its context to an expression call")):
+             "return 0; }\n", "Ind hands its context to an expression call"),
+            ("\n#define DELEGATE(c) ((c)->cmdlist[1].callback(c))\n"
+             "scpi_result_t Outer(scpi_t * context) { return DELEGATE(context); "
+             "}\n", "#define DELEGATE calls through a member"),
+            ("\n#define PAREN(c) (((c)->interface->other)(c))\n"
+             "scpi_result_t Pa(scpi_t * context) { return PAREN(context); }\n",
+             "#define PAREN calls through a member"),
+            ("\n#define VIA(c) ((c)->interface->other(c))\n"
+             "scpi_result_t Via(scpi_t * context) { VIA(context); return 0; }\n",
+             "#define VIA calls through a member")):
         ck("census: refused -- %s" % text, has(run(_FIX_ROWS, extra=frag),
                                                 "census: ") and
            has(run(_FIX_ROWS, extra=frag), text), True)
@@ -1821,7 +1869,13 @@ def self_test():
              "write(context, \"x\", 1); return 0; }\n",
              "libscpi's transport interface"),
             ("\nscpi_result_t M(scpi_t * context) { memset(context, 0, 4); "
-             "return 0; }\n", "memset on the context")):
+             "return 0; }\n", "memset on the context"),
+            ("\n#define CALLS(f) f(1)\nscpi_result_t Cl(scpi_t * context) { "
+             "return CALLS(abs); }\n",
+             "a macro that calls a plain function name (#1442 r7)"),
+            ("\n#define LEN(c) ((c)->buffer.length)\nscpi_result_t L(scpi_t * "
+             "context) { return LEN(context); }\n",
+             "a macro that reads a member, calling nothing")):
         ck("census: allowed -- %s" % why, run(_FIX_ROWS, extra=frag), [])
     ck("check: a reviewed address-take passes, and stops its taker being a "
        "reader", run(_FIX_ROWS, extra="\nvoid Init(void) { Register(One); }\n",
