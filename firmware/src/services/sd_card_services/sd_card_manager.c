@@ -393,6 +393,17 @@ static volatile bool gUsbReplyAbandoned = false;
  * read-modify-write safety. */
 static volatile bool gSdRotating = false;
 
+/* #1336: how the most recent SESSION ended, for SD:BENCHmark? to report how
+ * many files its run produced. gSdSessionEndCounter is the part counter the
+ * session ended with (0 for an unsplit file); gSdSessionEndGen counts session
+ * ends. Both are written together, by the SD task, at the one point where a
+ * session's split state is reset (UNMOUNT_DISK), inside one critical section,
+ * and read together by sd_card_manager_GetSessionEnd(). A reader that samples
+ * the generation before and after its own session can tell whether exactly
+ * one session -- its own -- ended in between. */
+static uint32_t gSdSessionEndCounter = 0U;
+static uint32_t gSdSessionEndGen = 0U;
+
 /* #824: is the CURRENT write session a streaming log?
  *
  * The header write in OPEN_FILE below needs "is this file part of a streaming
@@ -4866,6 +4877,12 @@ void sd_card_manager_ProcessState() {
                  * PC-side reformat, it ignored space freed by deleting files,
                  * and it stopped the same base filename from overwriting. Do
                  * not reintroduce it without re-reading those three cases. */
+                /* #1336: latch how this session ended before its split
+                 * state is reset (see gSdSessionEndGen). */
+                taskENTER_CRITICAL();
+                gSdSessionEndCounter = gSDCardData.fileCounter;
+                gSdSessionEndGen++;
+                taskEXIT_CRITICAL();
                 gSDCardData.fileCounter = 0;
                 gSDCardData.currentFileBytes = 0;
                 /* #924: the manifest's session state resets with the file
@@ -8253,6 +8270,38 @@ bool sd_card_manager_WaitForCompletion(uint32_t timeoutMs) {
               "\r\n");
         return false;  // Timeout
     }
+}
+
+bool sd_card_manager_GetWriteFile(char *out, size_t outLen,
+                                  uint32_t *counter, uint32_t *sessionEndGen) {
+    bool ok = false;
+    if (out == NULL || outLen == 0U || counter == NULL || sessionEndGen == NULL) {
+        return false;
+    }
+    out[0] = '\0';
+    /* One critical section, so the path, the counter and the generation are
+     * one observation. The copy is bounded by outLen (at most
+     * SD_BENCH_PATH_MAX + 1 bytes for the only caller). */
+    taskENTER_CRITICAL();
+    size_t n = strnlen(gSDCardData.filePath, outLen);
+    if (n > 0U && n < outLen) {
+        memcpy(out, gSDCardData.filePath, n + 1U);
+        ok = true;
+    }
+    *counter = gSDCardData.fileCounter;
+    *sessionEndGen = gSdSessionEndGen;
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
+void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen) {
+    if (counter == NULL || sessionEndGen == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    *counter = gSdSessionEndCounter;
+    *sessionEndGen = gSdSessionEndGen;
+    taskEXIT_CRITICAL();
 }
 
 bool sd_card_manager_GetLastOperationResult(void) {

@@ -360,6 +360,24 @@ extern "C" {
     bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs);
 
     /**
+     * @brief #1336: the path of the file a WRITE session has open, as
+     * SD:LISt? spells it, with the part counter and the session-end generation
+     * observed at the same instant.
+     *
+     * @return false (out = "") when no path is set or it does not fit outLen;
+     *         a path is never truncated. counter and sessionEndGen are always
+     *         written.
+     */
+    bool sd_card_manager_GetWriteFile(char *out, size_t outLen,
+                                      uint32_t *counter, uint32_t *sessionEndGen);
+
+    /**
+     * @brief #1336: the part counter the most recent session ended with, and
+     * the session-end generation, read together.
+     */
+    void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen);
+
+    /**
      * @brief Gets the result of the last completed operation.
      *
      * @return true if last operation succeeded, false if it failed
