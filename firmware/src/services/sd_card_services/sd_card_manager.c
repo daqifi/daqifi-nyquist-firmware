@@ -600,6 +600,27 @@ static volatile bool gFailNextWrite = false;
  * to arm, LOG_E on arm, disarm and fire. */
 static volatile bool gFailNextSessionWrite = false;
 
+/* #1422: SYST:STOR:SD:FAILNext 3 -- a one-shot CARD DROP in a live session.
+ * FAILNext 2 fails one write with the card still attached, so the resume
+ * remount succeeds at once and the remount-after-error path (#1422) is never
+ * reached. This arm asks the SD driver to drop the card instead
+ * (DRV_SDSPI_RequestDetach, the same quiet-driver drop SD:PROTect uses for a
+ * re-init) and hold it detached for SD_FAILNEXT_CARD_DROP_HOLD_MS: a card
+ * pulled and put back. 1500 ms is longer than the old ~1 s remount budget and
+ * shorter than SD_REMOUNT_AFTER_ERROR_WAIT_MS minus one 1000 ms detect poll,
+ * so the outcome does not depend on poll phase.
+ *
+ * Armed before START (the #1353 gate refuses FAILNext mid-session) and
+ * consumed in SDCardWrite once the session has written
+ * SD_FAILNEXT_CARD_DROP_AFTER_BYTES, so there is logged data before the drop.
+ * Same rails as the two arms above: one-shot test-and-clear in a critical
+ * section, scrubbed on every reset, USB-only to arm, LOG_E on arm, disarm and
+ * fire, readable through FAILNext?. */
+#define SD_FAILNEXT_CARD_DROP_AFTER_BYTES  (64U * 1024U)
+#define SD_FAILNEXT_CARD_DROP_HOLD_MS      1500U
+static volatile bool gFailNextCardDrop = false;
+static uint32_t gCardDropBytesSeen = 0U;   /* under the same critical section */
+
 /* #824: what a sd_UpdateSettingsImpl() caller is doing. See the three public
  * wrappers in sd_card_manager.h for why this is a parameter and not something
  * inferred from the manager's state. */
@@ -1392,6 +1413,29 @@ static int SDCardWrite() {
         gSDCardData.fileCrcRunning =
                 CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
     }
+    /* #1422: FAILNext 3, counted on this session's successful writes. */
+    if ((writeLen > 0) && gFailNextCardDrop &&
+            (gSDCardData.currentProcessState ==
+                    SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
+        bool dropNow = false;
+        taskENTER_CRITICAL();
+        if (gFailNextCardDrop) {
+            uint32_t seen = gCardDropBytesSeen + (uint32_t)writeLen;
+            gCardDropBytesSeen = (seen < gCardDropBytesSeen) ? UINT32_MAX : seen;
+            if (gCardDropBytesSeen >= SD_FAILNEXT_CARD_DROP_AFTER_BYTES) {
+                gFailNextCardDrop = false;
+                dropNow = true;
+            }
+        }
+        taskEXIT_CRITICAL();
+        if (dropNow) {
+            extern void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
+            DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);
+            LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card dropped "
+                  "for %u ms. NOT a card fault.",
+                  (unsigned)SD_FAILNEXT_CARD_DROP_HOLD_MS);
+        }
+    }
 __exit:
     return writeLen;
 }
@@ -2067,6 +2111,8 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * flag. Scrubbed here, a reset of any kind disarms it. */
     gFailNextWrite = false;
     gFailNextSessionWrite = false;  /* #1031: same #409 scrub */
+    gFailNextCardDrop = false;      /* #1422: same #409 scrub */
+    gCardDropBytesSeen = 0U;
 
     static bool isInitDone = false;
     if (!isInitDone) {
@@ -8516,6 +8562,17 @@ void sd_card_manager_SetFailNextSessionWrite(bool arm) {
 
 bool sd_card_manager_FailNextSessionWriteArmed(void) {
     return gFailNextSessionWrite;
+}
+
+void sd_card_manager_SetFailNextCardDrop(bool arm) {
+    taskENTER_CRITICAL();
+    gCardDropBytesSeen = 0U;
+    gFailNextCardDrop = arm;
+    taskEXIT_CRITICAL();
+}
+
+bool sd_card_manager_FailNextCardDropArmed(void) {
+    return gFailNextCardDrop;
 }
 
 bool sd_card_manager_FailNextWriteArmed(void) {

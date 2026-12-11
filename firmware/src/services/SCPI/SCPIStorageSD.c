@@ -1065,20 +1065,25 @@ scpi_result_t SCPI_StorageSDFailNextSet(scpi_t * context) {
     /* Range-checked rather than the usual "non-zero means true", because a
      * typo in a test script that silently armed a write failure is a worse
      * outcome here than an error the script can see. */
-    if (param1 < 0 || param1 > 2) {
+    if (param1 < 0 || param1 > 3) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    /* #1031: 2 arms the live-session one-shot instead. Each value leaves
-     * exactly one arm outstanding; 0 disarms both. */
+    /* #1031: 2 arms the live-session one-shot instead. #1422: 3 arms a card
+     * drop in the next live session. Each value leaves exactly one arm
+     * outstanding; 0 disarms all three. */
     sd_card_manager_SetFailNextWrite(param1 == 1);
     sd_card_manager_SetFailNextSessionWrite(param1 == 2);
+    sd_card_manager_SetFailNextCardDrop(param1 == 3);
     /* Log BOTH edges. Logging only the arm would leave an arm-then-disarm
      * sequence reading, in SYST:LOG?, as a device that is still armed -- which
      * is the scarier half of the truth and the half a support engineer would
      * act on. LOG_E (not LOG_E_ONCE/LOG_E_SESSION) on purpose: this appearing
      * in a field log at all is the signal, and must never be deduplicated. */
-    if (param1 == 2) {
+    if (param1 == 3) {
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 ARMED - the next "
+              "session will lose its card for 1.5 s. Bench use only.");
+    } else if (param1 == 2) {
         LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 2 ARMED - the next "
               "session write will be forced to fail. Bench use only.");
     } else if (param1 != 0) {
@@ -1101,7 +1106,9 @@ scpi_result_t SCPI_StorageSDFailNextSet(scpi_t * context) {
  * fired instead of inferring it from downstream counters. */
 scpi_result_t SCPI_StorageSDFailNextGet(scpi_t * context) {
     /* #1031: reports WHICH arm is outstanding, 2 = live-session write. */
-    SCPI_ResultInt32(context, sd_card_manager_FailNextSessionWriteArmed() ? 2 :
+    /* #1422: 3 = card drop. */
+    SCPI_ResultInt32(context, sd_card_manager_FailNextCardDropArmed() ? 3 :
+                              sd_card_manager_FailNextSessionWriteArmed() ? 2 :
                               sd_card_manager_FailNextWriteArmed() ? 1 : 0);
     return SCPI_RES_OK;
 }
