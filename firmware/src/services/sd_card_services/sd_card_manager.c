@@ -8543,6 +8543,10 @@ bool sd_card_manager_IsBusy(void) {
     return sd_card_manager_IsBusyLocked();
 }
 
+unsigned sd_card_manager_DefaultNameCount(void) {
+    return (unsigned)SD_CARD_MANAGER_DEFAULT_NAME_MAX;
+}
+
 static bool sd_card_manager_IsBusyLocked(void) {
     // If SD manager hasn't been initialized yet, treat as busy/unavailable.
     // Intentionally true: prevents WiFi FW update or other SPI consumers from
