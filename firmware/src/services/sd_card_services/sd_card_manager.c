@@ -7869,6 +7869,31 @@ bool sd_card_manager_Deinit() {
  * PARAMETER rather than a global precisely so that no other caller can consume
  * or clobber it (audit round 8). The three public wrappers below are the whole
  * API. */
+/* #1362: does this sd_UpdateSettingsImpl() call need the forced DEINIT?
+ *
+ * No, in exactly one case: a mode-NONE call (a teardown or a plain setter such
+ * as SD:ENAble) while the manager is already idle and the SD task cannot run
+ * because the device is not powered. There is nothing to tear down, and the
+ * DEINIT would never be stepped: app_SDCardTask parks in WAIT_POWER_UP without
+ * calling sd_card_manager_ProcessState(), and DEINIT reads as busy, so every
+ * later IsBusy() reader (SD:ENAble 0 among them) was refused until power-up.
+ *
+ * Skipping it applies nothing differently. The settings ARE the runtime config
+ * object this function was handed (sd_card_manager_Init keeps the pointer), and
+ * the setter has already written them. The DEINIT applies none of them: its
+ * handler clears four session flags and steps UNMOUNT_DISK -> INIT, which does
+ * nothing with mode NONE. Every operation or session re-enters this function,
+ * which forces DEINIT itself, so the next one reads the settings fresh.
+ *
+ * An ARM (mode != NONE) always needs it, and so does a manager that is not
+ * idle: that is GracefulShutdown's teardown, which it pumps itself. Pure, so
+ * the host check compiles it from this file. */
+static bool sd_ArmNeedsDeinit(sd_card_manager_mode_t mode, bool managerIdle,
+                              bool powerAllowsSd) {
+    return !((mode == SD_CARD_MANAGER_MODE_NONE) && managerIdle &&
+             !powerAllowsSd);
+}
+
 static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
                                   SdWriteArmKind arm) {
     /* #589 P1: SD activity expected - restore the fast detect-poll cadence.
@@ -8077,6 +8102,17 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
      * name, and keeps a future caller from inheriting a teardown it never asked
      * for. Arming paths keep the plain (clobberable) DEINIT they had before;
      * protecting those is a different problem from the one #800 describes. */
+    /* #1362: neither the sticky teardown flag nor the DEINIT when there is
+     * nothing to tear down and no task to step it (see sd_ArmNeedsDeinit). */
+    if (gpSDCardSettings != NULL) {
+        const bool needsDeinit =
+                sd_ArmNeedsDeinit(gpSDCardSettings->mode,
+                                  sd_card_manager_IsIdle(),
+                                  app_SDCard_PowerAllowsSd());
+        if (!needsDeinit) {
+            return true;
+        }
+    }
     if (gpSDCardSettings == NULL ||
         gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_NONE) {
         gSdTeardownRequested = true;

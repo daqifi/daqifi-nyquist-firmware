@@ -597,6 +597,20 @@ bool app_SDCard_SpiOwnedByWifi(void) {
 }
 
 /**
+ * #1362: true when the power state lets app_SDCardTask run its pump, i.e. the
+ * condition on which it leaves APP_SD_STATE_WAIT_POWER_UP (and SUSPENDED) for
+ * PROCESS. False means the task is parked, or about to park, and will step no
+ * state the manager is left in. The task itself uses this, so the gate in
+ * sd_UpdateSettingsImpl and the task cannot disagree on what "powered" means.
+ */
+bool app_SDCard_PowerAllowsSd(void) {
+    const tPowerData *pPowerState = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+    return (pPowerState != NULL) &&
+           (pPowerState->powerState == POWERED_UP ||
+            pPowerState->powerState == POWERED_UP_EXT_DOWN);
+}
+
+/**
  * SD Card Task
  *
  * Power-aware state machine modeled after app_WifiTask.
@@ -698,9 +712,7 @@ static void app_SDCardTask(void* p_arg) {
         switch (state) {
             case APP_SD_STATE_WAIT_POWER_UP:
             {
-                if (pPowerState != NULL &&
-                    (pPowerState->powerState == POWERED_UP ||
-                     pPowerState->powerState == POWERED_UP_EXT_DOWN)) {
+                if (app_SDCard_PowerAllowsSd()) {   /* #1362: one definition */
                     /* #756: every way into this state is boot or a power
                      * drop, and every power drop got here through
                      * app_SDCard_GracefulShutdown, which released the bus. The
@@ -911,9 +923,7 @@ static void app_SDCardTask(void* p_arg) {
             {
                 // Check if WiFi released the SPI bus
                 if (!app_SDCard_SpiOwnedByWifi()) {
-                    if (pPowerState != NULL &&
-                        (pPowerState->powerState == POWERED_UP ||
-                         pPowerState->powerState == POWERED_UP_EXT_DOWN)) {
+                    if (app_SDCard_PowerAllowsSd()) {   /* #1362 */
                         // SD remounts on-demand when a new SCPI command sets the mode
                         // (LIST, GET, LOG+StartStream, etc.). Logging is NOT auto-resumed
                         // because the file was closed and the streaming session may have ended.

@@ -411,6 +411,7 @@ on:
       # cannot step out of the trigger silently the way it could for
       # AD7609Scale.h.
       - 'firmware/src/app_freertos.c'
+      - 'firmware/src/app_freertos.h'   # #1362: app_SDCard_PowerAllowsSd
       - 'firmware/src/services/wifi_services/wifi_manager.c'
       - 'firmware/src/HAL/ADC/**'
       - 'firmware/src/HAL/DAC7718/**'
@@ -603,6 +604,7 @@ on:
       # reason, so one copy of each path serves both (see the matching
       # comment under pull_request above).
       - 'firmware/src/app_freertos.c'
+      - 'firmware/src/app_freertos.h'   # #1362: app_SDCard_PowerAllowsSd
       - 'firmware/src/services/wifi_services/wifi_manager.c'
       - 'firmware/src/HAL/ADC/**'
       - 'firmware/src/HAL/DAC7718/**'
