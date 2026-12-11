@@ -335,7 +335,7 @@ STUB void Streaming_NoteMidStreamRefusal(void) { }
 STUB void SCPI_ErrorPush(scpi_t *context, int err) { (void) context; (void) err; gErrorPushes++; }
 
 /* SD reply (app_freertos.c) stand-ins */
-typedef enum { SD_CARD_MANAGER_MODE_READ = 2 } sd_card_manager_mode_t;
+typedef enum { SD_CARD_MANAGER_MODE_READ = 2, SD_CARD_MANAGER_MODE_LIST_DIRECTORY = 4 } sd_card_manager_mode_t;
 typedef enum { SD_CARD_REPLY_USB = 0, SD_CARD_REPLY_WIFI_TCP = 1 } sd_card_manager_reply_target_t;
 typedef struct {
     sd_card_manager_reply_target_t replyTarget;
@@ -358,6 +358,11 @@ STUB uint32_t xTaskGetTickCount(void) { return 1234u; }
 static uint32_t gExecGeneration = 0;
 static uint8_t gRxProcessBuffer[WIFI_RBUFFER_SIZE];
 static uint32_t gConsoleGeneration = 0;
+/* #1399: the listing framing word the extracted DataReadyCB records
+ * (app_freertos.c), and the helper it records it with. */
+#include "../../firmware/src/Util/SdReplyFraming.h"
+static volatile uint32_t gSdReplyFraming = 0u;
+static volatile uint32_t gSdReplyFramingClosed = 0u;
 
 /* ======================= REAL TEXT, extracted verbatim ===================== */
 /*@@FUNCS@@*/
@@ -390,6 +395,8 @@ static void reset(void) {
     gLine[0] = gLastLine[0] = gHist[0] = '\0';
     gSdSet.replyTarget = SD_CARD_REPLY_WIFI_TCP;
     gSdSet.replyGeneration = 7;
+    gSdReplyFraming = 3u << SD_REPLY_FRAMING_GEN_SHIFT;   /* listing gen 3 */
+    gSdReplyFramingClosed = 0u;
     gUncountedCalls = gGatedCalls = gErrorPushes = 0;
     gUncountedAnswer = false;
     gOnLine = NULL;
@@ -648,6 +655,57 @@ TEST(an_sd_reply_to_a_live_connection_is_sent_whole) {
     ASSERT_EQ(served_to_successor(), sizeof gFile);
 }
 
+/* (#1399) the REAL DataReadyCB's listing record and the timeout's close.
+ * A closed listing writes nothing more and aborts; a listing still open
+ * publishes what its transport accepted; a GET never touches the record. */
+static void close_listing_3(void) {
+    gSdReplyFramingClosed = SdReplyFraming_ClosedWord(3u);
+}
+
+TEST(a_closed_listing_writes_nothing_more_and_aborts) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    close_listing_3();
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_LIST_DIRECTORY,
+                                          gFile, sizeof gFile), 0u);
+    ASSERT_EQ(gAborts, 1);
+    ASSERT_EQ(served_to_successor(), 0u);
+    ASSERT_EQ(gSdReplyFraming, 3u << SD_REPLY_FRAMING_GEN_SHIFT);   /* BUSY off */
+}
+
+TEST(a_listing_closed_while_it_retries_stops_at_its_next_attempt) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    gRingCap = 1024;
+    gOnDelay = close_listing_3;               /* the timeout closes it mid-retry */
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_LIST_DIRECTORY,
+                                          gFile, sizeof gFile), 1024u);
+    ASSERT_EQ(gAborts, 1);
+    ASSERT_EQ(served_to_successor(), 1024u);
+    /* the record covers exactly the accepted prefix, which ended mid-line */
+    ASSERT_EQ(gSdReplyFraming, (3u << SD_REPLY_FRAMING_GEN_SHIFT)
+                               | SD_REPLY_FRAMING_DELIVERED | SD_REPLY_FRAMING_LINE_OPEN);
+}
+
+TEST(an_open_listing_publishes_what_was_accepted) {
+    reset();
+    static uint8_t entry[] = "DAQiFi/a.csv\r\n";
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_LIST_DIRECTORY,
+                                          entry, sizeof entry - 1u), sizeof entry - 1u);
+    ASSERT_EQ(gSdReplyFraming, (3u << SD_REPLY_FRAMING_GEN_SHIFT) | SD_REPLY_FRAMING_DELIVERED);
+    ASSERT_EQ(gAborts, 0);
+}
+
+TEST(a_get_ignores_a_closed_listing_and_leaves_its_record) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    close_listing_3();
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ, gFile, sizeof gFile),
+              sizeof gFile);
+    ASSERT_EQ(gAborts, 0);
+    ASSERT_EQ(gSdReplyFraming, 3u << SD_REPLY_FRAMING_GEN_SHIFT);
+}
+
 /* (publication) a reader running between accept's two stores */
 static int gSeenCurrent = -1;
 static void reader_for_the_old_connection(void) {
@@ -693,6 +751,10 @@ TEST(an_escape_alone_from_a_closed_client_is_cleared_too) {
 }
 
 int main(void) {
+    RUN(a_closed_listing_writes_nothing_more_and_aborts);
+    RUN(a_listing_closed_while_it_retries_stops_at_its_next_attempt);
+    RUN(an_open_listing_publishes_what_was_accepted);
+    RUN(a_get_ignores_a_closed_listing_and_leaves_its_record);
     RUN(the_rest_of_a_closed_clients_chunk_runs_and_reaches_nobody);
     RUN(a_whole_chunk_is_fed_while_its_client_stays);
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
