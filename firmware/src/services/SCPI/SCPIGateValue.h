@@ -41,6 +41,49 @@
 #define SCPI_TAG_STANDBY    0x4
 
 /*
+ * #1401: the most parameters a row's callback can read, packed into the same
+ * `.tag` above the gate bits as SCPI_MAXP(n) (stored as n + 1, so a row
+ * without one, field 0, is unchecked). SCPI_DispatchEnter refuses a program
+ * unit carrying more with -108 BEFORE the callback runs. Before this a setter
+ * staged what it read, and libscpi raised -108 for the rest only afterwards
+ * (parser.c, processCommand), so a refused command had already changed state.
+ * tools/lint/scpi_param_bound.py pins every row's n to a static upper bound on
+ * what its callback can read (one read call reads at most one parameter), so
+ * a declared maximum never refuses a unit the callback could have accepted.
+ * The gate reads only SCPI_GATE_TAG_BITS (SCPI_GatePassesUncounted below), so
+ * a maximum can never be read as a gate tag; the assert keeps the two fields
+ * apart.
+ */
+#define SCPI_GATE_TAG_BITS  (SCPI_TAG_STREAM_OK | SCPI_TAG_SESSION | SCPI_TAG_STANDBY)
+#define SCPI_MAXP_SHIFT     8
+#define SCPI_MAXP_FIELD     ((int32_t)0xF << SCPI_MAXP_SHIFT)
+#define SCPI_MAXP_LIMIT     14
+#define SCPI_MAXP(n)        ((int32_t)((n) + 1) << SCPI_MAXP_SHIFT)
+_Static_assert((SCPI_GATE_TAG_BITS & SCPI_MAXP_FIELD) == 0,
+               "the parameter maximum must not overlap a gate tag bit");
+_Static_assert((SCPI_MAXP(SCPI_MAXP_LIMIT) & ~SCPI_MAXP_FIELD) == 0,
+               "SCPI_MAXP_LIMIT must fit the maximum's field");
+
+/*
+ * True when a program unit must be refused for carrying more parameters than
+ * its row declares. Queries and setters alike (operator ruling on #1401): an
+ * over-long query is refused before it runs or replies, so it no longer gets
+ * a reply ahead of its -108, and a query with a side effect (an I2C or SPI
+ * transfer, an SD listing) no longer performs it. `count` is libscpi's own
+ * count for the unit (parser_state.numberOfParameters): -1 when the data does
+ * not lex, which is left to the callback exactly as before (libscpi then
+ * hands it an empty list).
+ */
+static inline bool SCPI_ParamCountRefused(int32_t tag, int count) {
+    const int32_t enc = (tag & SCPI_MAXP_FIELD) >> SCPI_MAXP_SHIFT;
+
+    if ((enc == 0) || (count < 0)) {
+        return false;
+    }
+    return count > (int)(enc - 1);
+}
+
+/*
  * True when a command's program data (the text after its header, as libscpi
  * hands it over: not NUL-terminated, `len` bytes) is exactly one decimal
  * zero: optional blanks, an optional '+', one or more '0', optional blanks.
