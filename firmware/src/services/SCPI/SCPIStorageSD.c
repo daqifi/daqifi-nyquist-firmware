@@ -2693,12 +2693,15 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     savedLogFile[sizeof(savedLogFile) - 1] = '\0';
 
     // Initialize benchmark results (owner-only — see the ordering note above)
+    /* #1336: one critical section, flag first. The numbers used to be zeroed
+     * BEFORE resultAvailable was cleared, so a query from the other transport
+     * between the stores could read "available" with zeroed numbers -- and,
+     * now that a path is reported, pair them with the previous run's file. */
+    taskENTER_CRITICAL();
+    gSDBenchmarkResults.resultAvailable = false;
     gSDBenchmarkResults.totalBytesWritten = 0;
     gSDBenchmarkResults.totalTimeMs = 0;
     gSDBenchmarkResults.writeSpeedBps = 0;
-    gSDBenchmarkResults.resultAvailable = false;
-    /* #1336: the previous run's file goes with its numbers. */
-    taskENTER_CRITICAL();
     gSDBenchmarkPath[0] = '\0';
     gSDBenchmarkParts = 0U;
     taskEXIT_CRITICAL();

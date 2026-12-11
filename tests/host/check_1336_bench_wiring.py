@@ -12,7 +12,8 @@ firmware calls them where the guarantees depend on it:
      readiness test and BEFORE the timing starts, keeps the path only if
      SdBenchReport_LeafIsOwn says it is this run's own file, and publishes the
      part count together with resultAvailable (the only `= true` of it) in one
-     critical section.
+     critical section; the start-of-run reset is one critical section
+     that clears the flag first.
   M  sd_card_manager.c: the session-end latch runs immediately before the
      split-state reset, and nothing else writes the generation.
 
@@ -100,6 +101,13 @@ def check(scpi_text, mgr_text):
         if not pub:
             errs.append('B: parts, the path withdrawal and resultAvailable are not '
                         'published in one critical section')
+        reset = re.search(r'taskENTER_CRITICAL\(\);\s*gSDBenchmarkResults\.resultAvailable = false;'
+                          r'(?:\s*gSDBenchmarkResults\.\w+ = 0;){3}\s*'
+                          r"gSDBenchmarkPath\[0\] = '\\0';\s*gSDBenchmarkParts = 0U;\s*"
+                          r'taskEXIT_CRITICAL\(\);', b)
+        if not reset or len(re.findall(r'resultAvailable = false', b)) != 1:
+            errs.append('B: the start-of-run reset (flag, numbers, path, parts) is not one '
+                        'critical section with the flag cleared first')
         if 'SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen)' not in b:
             errs.append('B: the part count does not come from SdBenchReport_Parts')
 
@@ -130,6 +138,10 @@ def self_test():
         ('B no leaf test', 'scpi', '&& SdBenchReport_LeafIsOwn(gSDBenchmarkPath, benchLogFile);', ';'),
         ('B split publish', 'scpi', '        gSDBenchmarkResults.resultAvailable = true;\n        taskEXIT_CRITICAL();',
          '        taskEXIT_CRITICAL();\n        gSDBenchmarkResults.resultAvailable = true;'),
+        ('B reset split', 'scpi', "    gSDBenchmarkParts = 0U;\n    taskEXIT_CRITICAL();\n",
+         "    taskEXIT_CRITICAL();\n    gSDBenchmarkParts = 0U;\n"),
+        ('B reset order', 'scpi', '    taskENTER_CRITICAL();\n    gSDBenchmarkResults.resultAvailable = false;\n',
+         '    taskENTER_CRITICAL();\n    gSDBenchmarkResults.totalBytesWritten = 1;\n    gSDBenchmarkResults.resultAvailable = false;\n'),
         ('B parts source', 'scpi', 'SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen)', '1U'),
         ('M latch moved', 'mgr', '                gSdSessionEndGen++;\n', ''),
         ('M second writer', 'mgr', 'bool sd_card_manager_GetLastOperationResult(void) {',
