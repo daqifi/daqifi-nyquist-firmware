@@ -364,6 +364,7 @@ typedef struct s_tcpServerContext
     uint32_t listenFails;       /* SOCKET_MSG_LISTEN reported status != 0 (single-writer: SocketEventCallback) */
     uint32_t acceptFails;       /* SOCKET_MSG_ACCEPT arrived with a NULL message (single-writer: SocketEventCallback) */
     uint32_t acceptRefused;     /* one-client policy refused a 2nd connect — climbing = PATH-2 zombie churn (single-writer: SocketEventCallback) */
+    uint32_t acceptAdopted;     /* #1428: accept reused the held number and adopted it (#1410) (single-writer: SocketEventCallback) */
     uint32_t clientForceClosed; /* self-heal: dead client force-closed (0 until Opt 1) */
     uint32_t listenReopens;     /* self-heal: host re-listen count (0 until Opt 2) */
     uint32_t listenHardResets;  /* self-heal: WINC HardReset escalations (0 until Opt 3) */
@@ -411,11 +412,52 @@ bool wifi_tcp_server_ConnIsCurrent(uint32_t generation);
 
 /**
  * #1073: make `sock` the current client: stamp the idle clock, bump the
- * connection generation, THEN publish the socket. Called from the
- * SOCKET_MSG_ACCEPT handler, only while no client holds the slot. The order is
- * the writer half of the protocol wifi_tcp_server_ConnIsCurrent reads.
+ * connection generation, THEN publish the socket. Called only from
+ * wifi_tcp_server_AdmitAccepted, once the slot is empty (or emptied by a
+ * reused number, #1410). The order is the writer half of the protocol
+ * wifi_tcp_server_ConnIsCurrent reads.
  */
 void wifi_tcp_server_PublishAccepted(SOCKET sock);
+
+/**
+ * #1410: the one-client admission decision for a socket the WINC just
+ * accepted. Returns true when `sock` now owns the slot (published), false
+ * when it was refused (shut down, counted in acceptRefused).
+ *
+ *  - slot empty: publish `sock`.
+ *  - slot held by a DIFFERENT number: refuse `sock`, as before (#452).
+ *  - slot held by the SAME number: the WINC only hands out a number it has
+ *    freed, so the held connection is already gone at the chip. Forget it
+ *    WITHOUT shutdown() -- that would close `sock`, the new connection, at the
+ *    WINC, and memset the entry we are about to use -- reset the client
+ *    buffers, and publish `sock`. Refusing here held the slot, with no live
+ *    client, until the idle watchdog (#1410: 6/6 holds, 0/11 otherwise).
+ *
+ * Called only from SocketEventCallback (the accept handler), which is the
+ * single writer of acceptRefused and connGeneration.
+ */
+bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
+
+/**
+ * #1428 r4: ask the WINC task to re-arm the client receive for `generation`.
+ * Called from WifiTask (ProcessReceivedBuff). One slot; a later request
+ * overwrites an earlier one.
+ */
+void wifi_tcp_server_RequestRearm(uint32_t generation);
+
+/** #1428 r4: true while a re-arm request waits (WincIdleGate: do not pace). */
+bool wifi_tcp_server_RearmPending(void);
+
+/**
+ * #1428 r4: take the pending re-arm, if any, and recv() on the client socket
+ * if `generation` is still current. Called ONLY from the WINC task loop
+ * (lWDRV_WINC_Tasks, after WDRV_WINC_Tasks) -- with the accept-path arm in
+ * SocketEventCallback, the only callers of recv() on the client socket.
+ */
+void wifi_tcp_server_ServiceRearm(void);
+
+/** #1428: STATS:CLEar's reset of the WINC driver's session-discard count. */
+void wifi_tcp_server_ClearRecvSessionDiscards(void);
 
 /**
  * #1223: first half of a WiFi TX ring swap.  Takes the write-ring mutex and
@@ -507,6 +549,8 @@ typedef struct {
     uint32_t listenFails;
     uint32_t acceptFails;
     uint32_t acceptRefused;
+    uint32_t acceptAdopted;        /* #1428 */
+    uint32_t recvSessionDiscards;  /* #1428: RECV replies the WINC driver discarded on a session mismatch */
     uint32_t clientForceClosed;
     uint32_t listenReopens;
     uint32_t listenHardResets;

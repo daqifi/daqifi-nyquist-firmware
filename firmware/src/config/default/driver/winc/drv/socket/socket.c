@@ -42,6 +42,7 @@ INCLUDES
 #include "m2m_hif.h"
 #include "m2m_types.h"
 #include "m2m_socket_host_if.h"
+#include "osal/osal.h"  /* DAQiFi #1428: the discard count's critical section */
 
 /*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*
 MACROS
@@ -110,6 +111,12 @@ GLOBALS
 
 volatile int8_t                 gsockerrno;
 volatile tstrSocket             gastrSockets[MAX_SOCKET];
+
+/* DAQiFi #1428: RECV replies discarded because their session ID did not match
+ * the socket entry's (the "Discard recv callback" branch). Reported and
+ * cleared by SYSTem:STReam:STATS? / STATS:CLEar as WifiRecvSessionDiscards.
+ * Single writer: the WINC driver task. */
+volatile uint32_t               gu32DaqifiRecvSessionDiscards = 0;
 volatile uint8_t                gu8OpCode;
 volatile uint16_t               gu16BufferSize;
 volatile uint16_t               gu16SessionID = 0;
@@ -244,6 +251,28 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
 
                 gastrSockets[strAcceptReply.sConnectedSock].u16SessionID = gu16SessionID;
                 M2M_DBG("Socket %d session ID = %d\r\n", strAcceptReply.sConnectedSock, gu16SessionID);
+
+                /* DAQiFi #1410: a freshly accepted connection has no receive
+                 * outstanding at the chip, so its host entry must not claim
+                 * one. Normally the previous owner's shutdown() zeroed the
+                 * entry (memset), so this is a no-op. When the WINC reuses a
+                 * number the application still holds -- that connection
+                 * already gone at the chip, with its recv() never completed
+                 * -- the stale flag survived, and recv() on the new
+                 * connection was a silent no-op (it returns 0 while the flag
+                 * is set).
+                 *
+                 * The NEW session ID is stored above, before this clear, so a
+                 * receive armed after it carries the new session. #1428 r4:
+                 * no recv() on the SCPI TCP client socket can interleave with
+                 * these two stores -- its only callers run on this same WINC
+                 * task (the accept-path arm in SocketEventCallback, and
+                 * wifi_tcp_server_ServiceRearm after WDRV_WINC_Tasks). The r1
+                 * audit's race, a WifiTask recv() preempting between them and
+                 * arming with the OLD session, has no caller left. A RECV
+                 * reply whose session does not match is still discarded, and
+                 * counted (gu32DaqifiRecvSessionDiscards). */
+                gastrSockets[strAcceptReply.sConnectedSock].bIsRecvPending  = 0;
             }
             strAccept.sock = strAcceptReply.sConnectedSock;
             strAccept.strAddr.sin_family        = AF_INET;
@@ -364,6 +393,16 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
                 else
                 {
                     M2M_DBG("Discard recv callback %d %d\r\n",u16SessionID , gastrSockets[sock].u16SessionID);
+                    {   /* DAQiFi #1428 r9 audit: STATS:CLEar zeroes this
+                         * from the higher-priority SCPI task, so the
+                         * increment is a critical section (this runs on the
+                         * WINC task: lWDRV_WINC_Tasks -> WDRV_WINC_Tasks ->
+                         * m2m_wifi_handle_events -> hif_handle_isr -> here). */
+                        OSAL_CRITSECT_DATA_TYPE cs =
+                            OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+                        gu32DaqifiRecvSessionDiscards++;
+                        OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, cs);
+                    }
                     if(u16ReadSize < u16BufferSize)
                     {
                         if(hif_receive(0, NULL, 0, 1) != M2M_SUCCESS)

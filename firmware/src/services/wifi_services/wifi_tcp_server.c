@@ -7,6 +7,9 @@
 #include "services/streaming.h"  // #1353: Streaming_BeginWifiErrorEcho
 #include "socket.h"
 
+// #1428: defined in the vendored WINC socket.c (its RECV discard branch).
+extern volatile uint32_t gu32DaqifiRecvSessionDiscards;
+
 #ifndef min
 #define min(x,y) x <= y ? x : y
 #endif // min
@@ -276,6 +279,77 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock) {
     // generation saw it current on this socket and queued into its ring.
     gpServerData->client.connGeneration++;
     gpServerData->client.clientSocket = sock;
+}
+
+bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
+    // #1428 r2 audit: read the held number, decide, and release an adopted
+    // slot in ONE critical section. This runs on the WINC task (pri 1); the
+    // idle watchdog's CloseClientSocket runs on WifiTask (pri 2), which
+    // preempts it. Between a plain read and the clear, the watchdog could
+    // shutdown(<number>) -- now the NEW connection's -- and the adoption
+    // below would then republish that dead number with a fresh activity
+    // stamp, holding the slot until the next watchdog period. With the slot
+    // cleared atomically, a watchdog that runs afterwards sees no client.
+    // A watchdog that runs BEFORE this accept is handled still closes the
+    // reused number, and the empty-slot path publishes it -- as on main; that
+    // twin is recorded beside the #1433 chip-side remainder in
+    // docs/BUILD_AND_TOOLCHAIN.md.
+    // Task context only, nothing blocking inside: taskENTER_CRITICAL.
+    SOCKET held;
+    bool adopt;
+    // #1428 (a): adoption DISCARDS whatever received bytes WifiTask has not
+    // yet consumed -- they may be the old client's or the new one's first
+    // bytes, and nothing on our side can tell which. They are taken and
+    // zeroed inside the critical section below, so the logged count is
+    // exact: WifiTask's drain (ProcessReceivedBuff) reads, copies and zeroes
+    // the length without blocking, and this task cannot run in the middle
+    // of it, so a byte is either consumed there or counted here, never both.
+    size_t discarded = 0;
+    // #1428 r9 audit: the adoption is COUNTED inside this section too.
+    // STATS:CLEar zeroes acceptAdopted from the higher-priority SCPI task, so
+    // a plain ++ outside it could be preempted between its load and store and
+    // undo that clear (docs/MCU_REFERENCE.md: a read-modify-write needs a
+    // critical section).
+    taskENTER_CRITICAL();
+    held = gpServerData->client.clientSocket;
+    adopt = (held >= 0 && held == sock);
+    if (adopt) {
+        gpServerData->client.clientSocket = -1;
+        discarded = gpServerData->client.readBufferLength;
+        gpServerData->client.readBufferLength = 0;
+        gpServerData->acceptAdopted++;
+    }
+    taskEXIT_CRITICAL();
+    if (adopt) {
+        // #1410: the WINC reused the number we hold, so that connection is
+        // gone at the chip. The slot is already clear, so CloseClientSocket
+        // resets the buffers without calling shutdown() on the number the new
+        // connection now owns.
+        LOG_I("TCP: accept reused held sock=%d: old client gone, adopting; "
+              "%u rx bytes discarded (#1410)",
+              (int) sock, (unsigned) discarded);
+        wifi_tcp_server_CloseClientSocket();
+    } else if (held >= 0) {
+        // One client per port: refuse the just-accepted socket, NOT the
+        // active client's. Shutting down the streaming socket from this
+        // WDRV_WINC_Tasks callback while the streaming task is mid-send()
+        // corrupted the WINC (#452); the just-accepted socket has no state on
+        // our side, so its synchronous shutdown is safe.
+        LOG_I("TCP: refusing 2nd client on listen socket (one-client policy, #452)");
+        gpServerData->acceptRefused++;  // #560 Opt 0: climbing = PATH-2 zombie churn
+        int8_t rc = shutdown(sock);
+        if (rc != SOCK_ERR_NO_ERROR) {
+            // WINC shutdown() clears local socket state even on HIF send
+            // failure (winc/drv/socket/socket.c:1012), so we cannot retry --
+            // the WINC side may hold the refused-client socket resource until
+            // next reset.
+            LOG_E("TCP: shutdown(refused 2nd client sock=%d) failed rc=%d",
+                  (int) sock, (int) rc);
+        }
+        return false;
+    }
+    wifi_tcp_server_PublishAccepted(sock);
+    return true;
 }
 
 // #1073: the connection whose commands are executing (set by
@@ -832,8 +906,11 @@ static uint8_t gRxProcessBuffer[WIFI_RBUFFER_SIZE];
 // #1073: the connection whose partial line the console holds.
 static uint32_t gConsoleGeneration = 0;
 
-// Executes the chunk the last SOCKET_MSG_RECV delivered, and re-arms recv()
-// BEFORE executing it, so a recv is pending for the whole time the commands run.
+// Executes the chunk the last SOCKET_MSG_RECV delivered, and requests the recv()
+// re-arm BEFORE executing it, so a recv is pending for the whole time the
+// commands run.  #1428 r4: the WINC task performs the re-arm (the mailbox
+// above); the WINC task runs whenever WifiTask blocks, as it must for any TCP
+// byte to move, so the receive is outstanding while the commands run.
 //
 // #1073: a client that resets the connection while its commands are running
 // must free the slot.  The only report of that reset is an error completion of
@@ -861,6 +938,87 @@ static uint32_t gConsoleGeneration = 0;
 // reprints the prompt first (microrl.c, the terminalPos == 0 redraw), and a
 // connection that follows a clean line boundary must see the same bytes as
 // before.
+// #1428 r4: the receive re-arm mailbox.  recv() on the client socket used to
+// be called here, from WifiTask (pri 2), which preempts the WINC task (pri 1)
+// that runs the accept handler.  A re-arm landing inside that handler -- after
+// the WINC reused the socket number, before the host entry carried the new
+// session -- armed a receive with the OLD session ID, whose completion the
+// driver discards, leaving the adopted connection unserved (#1428 r1 audit).
+// So every recv() on the client socket now runs on the WINC task: WifiTask
+// posts the generation it wants re-armed, and the WINC task services it after
+// WDRV_WINC_Tasks, between driver events, never inside the accept handler.
+//
+// One slot, and a second request OVERWRITES the first: only the latest
+// generation can still be current, and a re-arm for an older one is dropped
+// by the ConnIsCurrent check anyway.  Both fields are written together in a
+// critical section and taken (read + cleared) together in another, so the
+// service never pairs one request's flag with another's generation.
+//
+// A request posts nothing to the driver, so the WINC task must come back on
+// its own to service it: in the READY state WDRV_WINC_Tasks waits at most
+// DAQIFI_WINC_READY_PEND_MS for a driver event (wdrv_winc.c, #1428 r5 -- the
+// r4 audit found it blocked forever, leaving a split command's tail unread
+// until an unrelated interrupt), and WincIdleGate_ComputeDelay returns 0
+// while a request is pending, so the gate does not pace it either. And the
+// service never arms over a delivery WifiTask has not consumed yet.
+static volatile bool gRearmPending = false;
+static volatile uint32_t gRearmGeneration = 0;
+
+void wifi_tcp_server_RequestRearm(uint32_t generation) {
+    taskENTER_CRITICAL();
+    gRearmGeneration = generation;
+    gRearmPending = true;
+    taskEXIT_CRITICAL();
+}
+
+bool wifi_tcp_server_RearmPending(void) {
+    return gRearmPending;
+}
+
+void wifi_tcp_server_ServiceRearm(void) {
+    uint32_t generation;
+    bool pending;
+    taskENTER_CRITICAL();
+    pending = gRearmPending;
+    generation = gRearmGeneration;
+    gRearmPending = false;
+    taskEXIT_CRITICAL();
+    if (!pending) {
+        return;
+    }
+    if (!wifi_tcp_server_ConnIsCurrent(generation)) {
+        return;
+    }
+    if (gpServerData->client.readBufferLength != 0U) {
+        // #1428 r5: a delivery WifiTask has not consumed is waiting -- e.g. an
+        // adopted client's first chunk, delivered by the WDRV_WINC_Tasks pass
+        // that ran after this request was posted. Arming now would let the
+        // next receive overwrite it. WifiTask consumes it and posts a fresh
+        // request. The RECV callback that sets the length runs on this task
+        // too, so the check cannot race it.
+        return;
+    }
+    // Only this task publishes a socket (the accept handler), so the number
+    // read here is still `generation`'s or, if the idle watchdog closed it
+    // meanwhile, -1 -- which recv() refuses, and which is not worth a log.
+    int16_t rc = recv(gpServerData->client.clientSocket,
+                      gpServerData->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
+    if (rc == SOCK_ERR_NO_ERROR) {
+        return;
+    }
+    if (wifi_tcp_server_ConnIsCurrent(generation)) {
+        // Nothing is pending, so neither more data nor a reset will be
+        // reported for this client; only the idle watchdog frees it.
+        LOG_E("TCP: recv re-arm failed rc=%d", (int)rc);
+    }
+}
+
+void wifi_tcp_server_ClearRecvSessionDiscards(void) {
+    // A plain store, as STATS:CLEar does for the accept-path counters: a ++
+    // on the WINC task racing this clear can lose the clear or one count.
+    gu32DaqifiRecvSessionDiscards = 0;
+}
+
 bool wifi_tcp_server_ProcessReceivedBuff() {
     // Generation first: CloseClientSocket clears readBufferLength, and a new
     // client can only be accepted after that close, so a chunk read below
@@ -913,15 +1071,10 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
         gConsoleGeneration = generation;
     }
 
-    if (wifi_tcp_server_ConnIsCurrent(generation)) {
-        int16_t rc = recv(gpServerData->client.clientSocket,
-                          gpServerData->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
-        if (rc != SOCK_ERR_NO_ERROR) {
-            // Nothing is pending, so neither more data nor a reset will be
-            // reported for this client; only the idle watchdog frees it.
-            LOG_E("TCP: recv re-arm failed rc=%d", (int)rc);
-        }
-    }
+    // #1428 r4: the chunk has been copied out, so readBuffer is free for the
+    // next receive -- but WifiTask does not arm it. The WINC task does, in
+    // wifi_tcp_server_ServiceRearm; see the mailbox above it.
+    wifi_tcp_server_RequestRearm(generation);
 
     gExecGeneration = generation;
     for (size_t j = 0; j < len; ++j) {
@@ -1070,6 +1223,8 @@ void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out) {
     out->listenFails = gpServerData->listenFails;
     out->acceptFails = gpServerData->acceptFails;
     out->acceptRefused = gpServerData->acceptRefused;
+    out->acceptAdopted = gpServerData->acceptAdopted;          // #1428
+    out->recvSessionDiscards = gu32DaqifiRecvSessionDiscards;  // #1428
     out->clientForceClosed = gpServerData->clientForceClosed;
     out->listenReopens = gpServerData->listenReopens;
     out->listenHardResets = gpServerData->listenHardResets;
