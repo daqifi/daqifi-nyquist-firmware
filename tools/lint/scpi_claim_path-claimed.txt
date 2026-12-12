@@ -1,0 +1,40 @@
+# Commands that hold the streaming config-change claim (#896).
+#
+# tools/lint/scpi_claim_path.py derives this set from the command table -- a
+# row whose callback takes the claim, or is a thin `return TAKER(context, ...);`
+# caller of one -- and fails unless it equals this list, in BOTH directions:
+#
+#   * a pattern listed here whose callback no longer takes the claim is a
+#     command that can now change the configuration while a session arms or
+#     runs (the removed-wrapper case #896 recorded as passing the whole gate);
+#   * a claim-holding command missing from here is an unreviewed change to
+#     the set.
+#
+# Editing this file IS the review. One registered pattern per line, exactly
+# as spelled in the command table.
+CONFigure:ADC:CHANCALB
+CONFigure:ADC:CHANCALM
+CONFigure:ADC:CHANnel
+CONFigure:ADC:LOADFcal
+CONFigure:ADC:LOADcal
+CONFigure:ADC:OBDiag
+CONFigure:ADC:RANGe
+CONFigure:ADC:SAMC:DEDicated
+CONFigure:ADC:SAMC:SHARed
+CONFigure:ADC:SAVEFcal
+CONFigure:ADC:SAVEcal
+CONFigure:ADC:SINGleend
+CONFigure:ADC:THREshold
+CONFigure:ADC:USECal
+CONFigure:VOLTage:LOAD
+CONFigure:VOLTage:PRECision
+DIO:PORt:ENAble
+ENAble:VOLTage:DC
+SYSTem:MEMory:AUTO
+SYSTem:MEMory:ENCoder:BUFfer
+SYSTem:MEMory:RESet
+SYSTem:MEMory:SAMPle:POOL
+SYSTem:MEMory:SD:BUFfer
+SYSTem:MEMory:USB:BUFfer
+SYSTem:MEMory:WIFI:BUFfer
+SYSTem:STReam:FORmat

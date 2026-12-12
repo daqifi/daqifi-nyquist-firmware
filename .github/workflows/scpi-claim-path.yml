@@ -45,6 +45,16 @@ name: scpi-claim-path
 # with a release of its own. Every check that existed before #977 passes on a
 # tree with the interlock removed, which is why it needed an arm rather than a
 # mention.
+#
+# #896 widened it to EVERY config-change claim. Everything above covered the
+# SYSTem:MEMory:* family only, while SCPIADC.c alone held 15 more claims (the
+# CONF:ADC:* setters, CONF:VOLTage:PRECision and others) that this gate ran on
+# and asserted nothing about. Every claim-taking function in services/SCPI must
+# now have one recognised shape, or be on a reviewed list with a reason, and
+# the claim-holding commands must equal tools/lint/scpi_claim_path-claimed.txt.
+# The trigger covers all of firmware/src because a claim taken outside
+# services/SCPI is itself refused. The job name is unchanged on purpose: it is
+# the check's identity.
 
 on:
   pull_request:
@@ -53,6 +63,11 @@ on:
       - 'firmware/src/services/SCPI/**'
       - 'firmware/src/services/streaming.*'
       - 'tools/lint/scpi_claim_path.py'
+      - 'tools/lint/scpi_claim_path-claimed.txt'
+      - 'tools/lint/scpi_claim_path-reviewed.txt'
+      # #896: property 6 also refuses a claim taken anywhere else in
+      # firmware/src, so a change anywhere there can fail it.
+      - 'firmware/src/**'
       - 'tools/lint/scpi_wiki_sync.py'
       - '.github/workflows/scpi-claim-path.yml'
   push:
@@ -61,6 +76,11 @@ on:
       - 'firmware/src/services/SCPI/**'
       - 'firmware/src/services/streaming.*'
       - 'tools/lint/scpi_claim_path.py'
+      - 'tools/lint/scpi_claim_path-claimed.txt'
+      - 'tools/lint/scpi_claim_path-reviewed.txt'
+      # #896: property 6 also refuses a claim taken anywhere else in
+      # firmware/src, so a change anywhere there can fail it.
+      - 'firmware/src/**'
       - 'tools/lint/scpi_wiki_sync.py'
       - '.github/workflows/scpi-claim-path.yml'
 
