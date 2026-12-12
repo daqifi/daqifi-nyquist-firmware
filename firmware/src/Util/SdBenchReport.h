@@ -118,18 +118,30 @@ static inline bool SdBenchReport_LeafIsOwn(const char *path, const char *leaf)
  * when the session ended. Unequal means another write was armed in between --
  * e.g. the benchmark's arm was cancelled before its file opened and a
  * STR:START opened a recording under the still-staged scratch name, which the
- * name check alone cannot tell from the benchmark's own file. */
+ * name check alone cannot tell from the benchmark's own file.
+ *
+ * And nothing else wrote into it (#1451 audit r4): `acceptedBytes` is how many
+ * bytes the SD write path accepted, from any caller, between just before the
+ * run's arm and the session end; `ownBytes` is how many the run wrote. More
+ * accepted than written means another producer's data is in the file -- a
+ * STR:START that armed BEFORE the benchmark and adopted its file without a
+ * new arm, which the arm number cannot see. */
 static inline uint32_t SdBenchReport_Parts(uint32_t firstCounter,
                                            uint32_t lastCounter,
                                            uint32_t closeGenBefore,
                                            uint32_t closeGenAfter,
                                            uint32_t armSeq,
-                                           uint32_t endArmSeq)
+                                           uint32_t endArmSeq,
+                                           uint32_t acceptedBytes,
+                                           uint32_t ownBytes)
 {
     if ((uint32_t)(closeGenAfter - closeGenBefore) != 1U) {
         return 0U;
     }
     if (endArmSeq != armSeq) {
+        return 0U;
+    }
+    if (acceptedBytes != ownBytes) {
         return 0U;
     }
     return (lastCounter == firstCounter) ? 1U : 0U;

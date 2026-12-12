@@ -393,6 +393,10 @@ extern "C" {
      */
     uint32_t sd_card_manager_GetPlainArmSeq(void);
 
+    /* #1336 (#1451 audit r4): bytes WriteToBuffer has accepted from every
+     * caller since boot, modulo 2^32 -- compare differences only. */
+    uint32_t sd_card_manager_GetAcceptedBytes(void);
+
     /**
      * @brief Gets the result of the last completed operation.
      *

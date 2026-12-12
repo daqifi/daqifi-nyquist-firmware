@@ -115,7 +115,7 @@ def check(scpi_text, mgr_text):
             errs.append('B: the start-of-run reset (flag, numbers, path, parts) is not one '
                         'critical section with the flag cleared first')
         if not re.search(r'SdBenchReport_Parts\(benchFirstCounter, endCounter, benchEndGen0, endGen,'
-                         r'\s*benchArmSeq, endArmSeq\)', b):
+                         r'\s*benchArmSeq, endArmSeq,\s*benchAccepted, bytesWritten\)', b):
             errs.append('B: the part count does not come from SdBenchReport_Parts with the '
                         'run\'s own arm number and the session end\'s')
         arm_at = b.find('bool benchArmed = sd_card_manager_UpdateSettingsForPlainWrite(')
@@ -128,6 +128,19 @@ def check(scpi_text, mgr_text):
                         'refusal test and claim release')
         if 'sd_card_manager_GetSessionEnd(&endCounter, &endGen, &endArmSeq);' not in b:
             errs.append('B: the session end is not read with its arm count')
+        # #1451 r4: the accepted-byte count is read once BEFORE the arm (so
+        # every byte the session takes is after it) and once at the end, after
+        # the idle wait, as an unsigned difference.
+        snap = re.search(r'const uint32_t benchAccepted0 = sd_card_manager_GetAcceptedBytes\(\);\s*'
+                         r'pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_WRITE;', b)
+        endr = re.search(r'sd_card_manager_GetSessionEnd\(&endCounter, &endGen, &endArmSeq\);.*?'
+                         r'const uint32_t benchAccepted =\s*'
+                         r'\(uint32_t\)\(sd_card_manager_GetAcceptedBytes\(\) - benchAccepted0\);', b, re.S)
+        idle = b.find('while (!sd_card_manager_IsIdle() && idleWait < 500)')
+        if (not snap or not endr or b.count('sd_card_manager_GetAcceptedBytes()') != 2
+                or idle < 0 or not (idle < endr.start())):
+            errs.append('B: the accepted-byte count is not read once right before the arm '
+                        'and once after the idle wait as a difference')
 
     latch = re.search(r'taskENTER_CRITICAL\(\);\s*gSdSessionEndCounter = gSDCardData\.fileCounter;\s*'
                       r'gSdSessionEndArmSeq = gSdWriteArmSeq;\s*gSdSessionEndGen\+\+;\s*taskEXIT_CRITICAL\(\);\s*'
@@ -145,6 +158,13 @@ def check(scpi_text, mgr_text):
                     r'if \(arm == SD_WRITE_ARM_STREAMING\) \{', impl or '')
     if not arm:
         errs.append('M: every write arm is not numbered in the arm-kind critical section')
+    wtb = body(m, 'size_t sd_card_manager_WriteToBuffer(')
+    if not re.search(r'size_t bytesAdded = CircularBuf_AddBytes\(&gSDCardData\.wCirbuf, \(uint8_t\*\)pData, len\);\s*'
+                     r'gSdAcceptedBytes \+= \(uint32_t\)bytesAdded;[^\n]*\n\s*'
+                     r'xSemaphoreGive\(gSDCardData\.wMutex\);', wtb or ''):
+        errs.append('M: WriteToBuffer does not count the bytes it accepted, under wMutex')
+    if len(re.findall(r'(?<!uint32_t )\bgSdAcceptedBytes\s*(\+\+|[+\-]?=(?!=))', m)) != 1:
+        errs.append('M: gSdAcceptedBytes must be written in exactly one place')
     for name in ('gSdWriteArmSeq', 'gSdPlainArmSeq', 'gSdSessionEndArmSeq'):
         if len(re.findall(r'(?<!uint32_t )\b%s\s*(\+\+|[+\-]?=(?!=))' % name, m)) != 1:
             errs.append('M: %s must be written in exactly one place' % name)
@@ -172,11 +192,25 @@ def self_test():
         ('B reset order', 'scpi', '    taskENTER_CRITICAL();\n    gSDBenchmarkResults.resultAvailable = false;\n',
          '    taskENTER_CRITICAL();\n    gSDBenchmarkResults.totalBytesWritten = 1;\n    gSDBenchmarkResults.resultAvailable = false;\n'),
         ('B parts source', 'scpi', 'SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen,', 'SdBenchReport_Parts1(benchFirstCounter, endCounter, benchEndGen0, endGen,'),
-        ('B arm seq dropped', 'scpi', '                                      benchArmSeq, endArmSeq)', '                                      endArmSeq, endArmSeq)'),
+        ('B arm seq dropped', 'scpi', '                                      benchArmSeq, endArmSeq,', '                                      endArmSeq, endArmSeq,'),
         ('B arm seq late', 'scpi', '    const uint32_t benchArmSeq = sd_card_manager_GetPlainArmSeq();\n',
          '    vTaskDelay(1);\n    const uint32_t benchArmSeq = sd_card_manager_GetPlainArmSeq();\n'),
         ('B arm seq twice', 'scpi', '    // Start benchmark timing\n',
          '    (void)sd_card_manager_GetPlainArmSeq();\n    // Start benchmark timing\n'),
+        ('B r4 byte check dropped', 'scpi', '                                      benchAccepted, bytesWritten)',
+         '                                      bytesWritten, bytesWritten)'),
+        ('B r4 snapshot after arm', 'scpi',
+         '    const uint32_t benchAccepted0 = sd_card_manager_GetAcceptedBytes();\n    pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_WRITE;',
+         '    pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_WRITE;\n    const uint32_t benchAccepted0 = sd_card_manager_GetAcceptedBytes();'),
+        ('B r4 end read is not a difference', 'scpi',
+         '(uint32_t)(sd_card_manager_GetAcceptedBytes() - benchAccepted0);',
+         '(uint32_t)(sd_card_manager_GetAcceptedBytes());'),
+        ('M r4 not counted', 'mgr', '    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n', ''),
+        ('M r4 counted outside the mutex', 'mgr',
+         '    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n    xSemaphoreGive(gSDCardData.wMutex);\n',
+         '    xSemaphoreGive(gSDCardData.wMutex);\n    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n'),
+        ('M r4 second writer', 'mgr', 'uint32_t sd_card_manager_GetAcceptedBytes(void) {\n',
+         'uint32_t sd_card_manager_GetAcceptedBytes(void) {\n    gSdAcceptedBytes = 0U;\n'),
         ('M latch moved', 'mgr', '                gSdSessionEndGen++;\n', ''),
         ('M arm seq not latched', 'mgr', '                gSdSessionEndArmSeq = gSdWriteArmSeq;\n', ''),
         ('M arm unnumbered', 'mgr', '        if ((arm != SD_WRITE_ARM_NONE)\n                || (pSettings->mode == SD_CARD_MANAGER_MODE_WRITE)) {',

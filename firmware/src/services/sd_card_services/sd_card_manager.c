@@ -7876,6 +7876,20 @@ void sd_card_manager_SetCircularBuffer(uint8_t* buf, uint32_t size) {
     xSemaphoreGive(gSDCardData.wMutex);
 }
 
+/* #1336 (#1451 audit r4): every byte WriteToBuffer has ever accepted, from ANY
+ * caller, modulo 2^32. SD:BENCHmark compares the growth across its run with
+ * the bytes it wrote itself: more means another producer -- a STR:START that
+ * armed before the benchmark and adopted its file without arming again -- put
+ * data into that file, so the run cannot vouch for it. Counting at the single
+ * entry every producer uses couples the check to the write itself, not to any
+ * one way a writer can join a session. Written only under wMutex; an aligned
+ * 32-bit read is atomic on PIC32MZ. Never reset: callers use differences. */
+static volatile uint32_t gSdAcceptedBytes = 0U;
+
+uint32_t sd_card_manager_GetAcceptedBytes(void) {
+    return gSdAcceptedBytes;
+}
+
 size_t sd_card_manager_WriteToBuffer(const char* pData, size_t len) {
     if (len == 0) return 0;
     if (gpSDCardSettings->enable != 1 || gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -7916,6 +7930,7 @@ size_t sd_card_manager_WriteToBuffer(const char* pData, size_t len) {
         return 0;
     }
     size_t bytesAdded = CircularBuf_AddBytes(&gSDCardData.wCirbuf, (uint8_t*)pData, len);
+    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */
     xSemaphoreGive(gSDCardData.wMutex);
     return bytesAdded;
 }

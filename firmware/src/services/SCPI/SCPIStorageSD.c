@@ -2924,6 +2924,10 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
      * Clear the flag first so the poll observes only THIS request's outcome
      * (mirrors SCPI_StartStreaming / the #503 disk-full pattern). */
     sd_card_manager_ClearStartupDirFull();
+    /* #1336 (#1451 r4): the accepted-byte count BEFORE the arm, so every byte
+     * the session takes -- this run's or another producer's -- lands after
+     * it. Compared at the end with the bytes this run wrote. */
+    const uint32_t benchAccepted0 = sd_card_manager_GetAcceptedBytes();
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_WRITE;  /* #829: LAST write */
     /* #824: the benchmark ARMS a write session and it is NOT a streaming log,
      * so it says so. Staying silent here is what let a benchmark inherit a
@@ -3626,8 +3630,9 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     
     /* #1336: the file is vouched for only if exactly one session ended since
      * the snapshot above, no other write was armed between this run's arm and
-     * that end (so the session is this run's), and the part counter never
-     * moved, so
+     * that end (so the session is this run's), no byte but this run's was
+     * accepted since the arm (#1451 r4: a START armed EARLIER can adopt the
+     * file without arming again), and the part counter never moved, so
      * the run wrote that one file and no other (SdBenchReport_Parts). If the
      * idle wait timed out the session may not have ended, and the count is 0.
      * A 0 withdraws the path:
@@ -3639,9 +3644,14 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
         uint32_t endGen = 0U;
         uint32_t endArmSeq = 0U;
         sd_card_manager_GetSessionEnd(&endCounter, &endGen, &endArmSeq);
+        /* After the idle wait: the session is closed, so nothing more can
+         * reach its file. Unsigned difference: the counter wraps. */
+        const uint32_t benchAccepted =
+                (uint32_t)(sd_card_manager_GetAcceptedBytes() - benchAccepted0);
         const uint32_t parts = benchFileOwn
                 ? SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen,
-                                      benchArmSeq, endArmSeq)
+                                      benchArmSeq, endArmSeq,
+                                      benchAccepted, bytesWritten)
                 : 0U;
         taskENTER_CRITICAL();
         gSDBenchmarkParts = parts;
