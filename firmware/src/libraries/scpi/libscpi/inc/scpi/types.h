@@ -460,6 +460,17 @@ extern "C" {
          * -- a direct writer can close its OWN line while first_output is
          * still FALSE from an EARLIER unit's still-open result. */
         scpi_bool_t line_open;
+        /* #1400: TRUE while the open line is the LAST line of a multi-line
+         * reply, so SCPI_FlushPendingDelimiter() (SCPIInterface.c) starts the
+         * next unit's ';' on a line of its own ("\r\n;") instead of gluing it
+         * onto that line (the reported "__END_OF_LIST__ OK;1"). Set only by
+         * the writer that leaves such a line open -- SD:LISt?
+         * (SCPIStorageSD.c), whose bytes bypass the funnel -- because every
+         * other multi-line writer already closes its own last line, and
+         * error text and binary data must keep today's framing. Cleared by
+         * SCPI_TrackLineOpen() at the next thing that reaches the wire, and
+         * by SCPI_Parse() (parser.c) at each message's start. */
+        scpi_bool_t line_multiline;
         /* #1115 round 10: TRUE once the CURRENT unit has written payload
          * bytes through interface->write(), as recorded by
          * SCPI_TrackLineOpen() (SCPIInterface.c).

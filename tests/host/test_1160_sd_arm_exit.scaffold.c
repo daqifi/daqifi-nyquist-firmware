@@ -65,6 +65,9 @@ struct scpi_t {
      * payload (types.h unit_output, msg_payload). */
     bool unit_output;
     bool msg_payload;
+    /* #1400: and marks the open line as the listing's last line (types.h
+     * line_multiline). */
+    bool line_multiline;
 };
 
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63
