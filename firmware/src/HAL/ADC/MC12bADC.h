@@ -110,6 +110,9 @@ uint32_t MC12b_ComputeScanList(bool enabledOnly, bool includeMonitoring,
  * #541 D-B: write ADCCSS1/2 via the FRM-documented online-update sequence
  * (TRGSUSP -> UPDRDY poll -> write -> resume). No-op if values are current.
  */
+/* #1443: wait (bounded, MC12B_UPDRDY_SPIN_BOUND) until no conversion is in
+ * flight; true when idle (or the ADC is off), false on timeout. */
+bool MC12b_DrainConversions(void);
 void MC12b_ApplyScanList(uint32_t css1, uint32_t css2);
 
 /** #541 D-B: restore the idle scan list (all public T2 + enabled monitoring). */

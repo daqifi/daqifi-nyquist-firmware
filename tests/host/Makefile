@@ -29,6 +29,17 @@ CFLAGS   ?= -std=c11 -Wall -Wextra -O0 -g
 CFLAGS += -Werror=unused-function
 FW_UTIL  := ../../firmware/src/Util
 
+# #1375: Util/DoubleFmt.h takes its digits from the vendored Ryu printer, built
+# by the one wrapper unit Util/DoubleFmtRyu.c exactly as the firmware builds it.
+# Every binary that reaches daqifi_double_to_str -- libscpi's utils.c
+# (SCPI_ResultDouble) or SCPIInterface.c (CapJsonDouble) -- must link that
+# unit, and its `#include "ryu/d2s.c"` needs Ryu's root on the include path.
+# Global and `+=` for the same reason as the flag above.
+RYU_DIR := ../../firmware/src/third_party/ryu
+CFLAGS += -I$(RYU_DIR)
+DOUBLEFMT_RYU_C := $(FW_UTIL)/DoubleFmtRyu.c
+DOUBLEFMT_RYU_DEPS := $(DOUBLEFMT_RYU_C) $(wildcard $(RYU_DIR)/ryu/*.h) $(RYU_DIR)/ryu/d2s.c
+
 # #1055 (operator ruling 5->A): the session-end loss summary was ONE 212-byte
 # LOG_E against Logger's 125-byte content ceiling, and Logger truncates the
 # TAIL -- so the breakdown AND the "(all post-grace)" qualifier were what an
@@ -498,6 +509,8 @@ SCPI999_BIN := run_999_tests
 LIBSCPI_DIR := ../../firmware/src/libraries/scpi/libscpi
 LIBSCPI_SRCS := $(addprefix $(LIBSCPI_DIR)/src/, \
 	error.c fifo.c ieee488.c minimal.c parser.c units.c utils.c lexer.c expression.c)
+# utils.c renders doubles through Util/DoubleFmt.h, which needs Ryu (#1375).
+LIBSCPI_SRCS += $(DOUBLEFMT_RYU_C)
 # Wildcarded, not enumerated: the sources above #include both the public
 # headers under inc/scpi and the private ones beside them in src, and a
 # header-only edit to either set must invalidate this binary for `make`'s
@@ -835,6 +848,54 @@ $(BENCHREP1336_BIN): test_1336_bench_report.c test_framework.h $(FW_UTIL)/SdBenc
 	  || { python3 check_1336_bench_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(BENCHREP1336_BIN) test_1336_bench_report.c
 
+# #1386: the file operand SD:GET, SD:CRC and SD:DELete accept. Compiles the
+# REAL Util/SdOperand.h against the REAL naming code: sd_leafExtension,
+# extractBaseFilename, sd_BuildBucketPath and generateFilename are spliced out
+# of sd_card_manager.c, and the limits they are driven to (name length, split
+# cap, bucket count, bucket prefix) out of the manager's own #defines. Each
+# function and each #define must be found exactly once, so a rename or a second
+# copy fails the build instead of testing a stale rule. The test then checks
+# that every name the device can write is accepted.
+# check_1386_operand_wiring.py runs in the recipe and pins that the three sites
+# compare against SD_OPERAND_MAX after the directory strip and before the path
+# rules and the opFile copy, that GET's refusal pushes -224, that opFile and the
+# manager's INIT check use SD_OPERAND_MAX, and the constant asserts.
+OPERAND1386_BIN := run_1386_tests
+OPERAND1386_GEN := gen_1386_names.h
+OPERAND1386_DGEN := gen_1386_defs.h
+OPERAND1386_HDR := ../../firmware/src/services/sd_card_services/sd_card_manager.h
+OPERAND1386_FNS := 'static const char* sd_leafExtension(const char* path) {' \
+                   'static void extractBaseFilename(const char* filename) {' \
+                   'static bool sd_BuildBucketPath(char* out, size_t outLen, const char* dir,' \
+                   'static void generateFilename(char* outPath, size_t maxLen, uint32_t counter,'
+OPERAND1386_DEFS := '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_SPLIT_FILES' \
+                    '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_DIR_FILES' \
+                    '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_BUCKET' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_BUCKET_PREFIX'
+
+$(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand.h $(FW_UTIL)/SdManifest.h check_1386_operand_wiring.py ../../firmware/src/services/SCPI/SCPIStorageSD.c $(SD_MGR_SRC) $(OPERAND1386_HDR) $(RECIPES)
+	@python3 check_1386_operand_wiring.py --self-test >/dev/null \
+	  || { python3 check_1386_operand_wiring.py --self-test; exit 1; }
+	@python3 check_1386_operand_wiring.py >/dev/null \
+	  || { python3 check_1386_operand_wiring.py; exit 1; }
+	@: > $(OPERAND1386_GEN); : > $(OPERAND1386_DGEN); \
+	 for d in $(OPERAND1386_DEFS); do \
+	   src=$${d%%:*}; name=$${d#*:}; \
+	   n=`tr -d '\r' < $$src | grep -cE "^#define $$name[[:space:]]"`; \
+	   test "$$n" = 1 || { echo "ERROR: '#define $$name' found $$n time(s) in $$src"; : > $(OPERAND1386_DGEN); exit 1; }; \
+	   tr -d '\r' < $$src | grep -E "^#define $$name[[:space:]]" >> $(OPERAND1386_DGEN); \
+	 done; \
+	 for f in $(OPERAND1386_FNS); do \
+	   n=`tr -d '\r' < $(SD_MGR_SRC) | grep -cxF "$$f"`; \
+	   test "$$n" = 1 || { echo "ERROR: '$$f' found $$n time(s) in $(SD_MGR_SRC)"; : > $(OPERAND1386_GEN); exit 1; }; \
+	   body=`tr -d '\r' < $(SD_MGR_SRC) | awk -v f="$$f" '$$0 == f { p = 1 } p { print } p && /^}/ { p = 0 }'`; \
+	   last=`printf '%s\n' "$$body" | tail -1 | tr -d '[:space:]'`; \
+	   test "$$last" = "}" || { echo "ERROR: '$$f' did not end in '}'"; : > $(OPERAND1386_GEN); exit 1; }; \
+	   printf '%s\n' "$$body" >> $(OPERAND1386_GEN); \
+	 done
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(OPERAND1386_BIN) test_1386_sd_operand.c
+
 # #1427: the ENAble:VOLTage:DC <mask> range. Compiles the REAL
 # Util/AdcEnableMask.h. check_1427_mask_width_wiring.py runs in the recipe and
 # pins that SCPIADC.c's query and setter take their width from the one helper
@@ -848,6 +909,41 @@ $(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnabl
 	@python3 check_1427_mask_width_wiring.py >/dev/null \
 	  || { python3 check_1427_mask_width_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(MASK1427_BIN) test_1427_adc_mask_range.c
+
+# #1443: idle ADC conversions are re-armed once the last one completed, so
+# idle MEAS:VOLT:DC? and the SYST:INFo? rails stay live (before #1443 a module
+# went BUSY after its one idle conversion per power-up and never came back).
+# Compiles the REAL Util/AdcIdleRearm.h; its CONTROL row runs main's rule and
+# must see exactly one trigger, and its session model has a CONTROL row per
+# hazard (START leak, STOP retrigger, split admission). The wiring check runs
+# in the recipe and pins the atomic admission in ADC_Tasks, the START/STOP
+# drain placement in streaming.c and the single-writer completion sequences;
+# its --self-test proves the pin fires on twenty mutants.
+FW_HAL_ADC := ../../firmware/src/HAL/ADC.c
+FW_1443_SRCS := $(FW_HAL_ADC) ../../firmware/src/services/streaming.c ../../firmware/src/HAL/ADC/MC12bADC.c ../../firmware/src/HAL/ADC/AD7609.c
+IDLE1443_BIN := run_1443_tests
+
+$(IDLE1443_BIN): test_1443_adc_idle_rearm.c test_framework.h $(FW_UTIL)/AdcIdleRearm.h check_1443_idle_rearm_wiring.py check_1427_mask_width_wiring.py $(FW_1443_SRCS) $(RECIPES)
+	@python3 check_1443_idle_rearm_wiring.py --self-test >/dev/null \
+	  || { python3 check_1443_idle_rearm_wiring.py --self-test; exit 1; }
+	@python3 check_1443_idle_rearm_wiring.py >/dev/null \
+	  || { python3 check_1443_idle_rearm_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(IDLE1443_BIN) test_1443_adc_idle_rearm.c
+
+# #1443(b): MEAS:VOLT:DC? reports an enabled, never-converted slot as the
+# SCPI not-a-number value. Compiles the REAL Util/MeasSlot.h.
+# check_1443b_meas_slot_wiring.py runs in the recipe and pins that the
+# "converted" flag is set only by BoardData_Set(AIN_LATEST), inside its
+# critical section in both the ISR and task branch, cleared only at init, and
+# that both MEAS forms decide through it; its --self-test kills 12 mutants.
+MEAS1443B_BIN := run_1443b_tests
+
+$(MEAS1443B_BIN): test_1443b_meas_slot.c test_framework.h $(FW_UTIL)/MeasSlot.h check_1443b_meas_slot_wiring.py check_1427_mask_width_wiring.py ../../firmware/src/state/data/BoardData.c $(FW_ADC_SCPI) $(RECIPES)
+	@python3 check_1443b_meas_slot_wiring.py --self-test >/dev/null \
+	  || { python3 check_1443b_meas_slot_wiring.py --self-test; exit 1; }
+	@python3 check_1443b_meas_slot_wiring.py >/dev/null \
+	  || { python3 check_1443b_meas_slot_wiring.py; exit 1; }
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(MEAS1443B_BIN) test_1443b_meas_slot.c
 
 # #1434: CONFigure:ADC:SINGleend <mask> refuses a bit its query cannot report.
 # check_1434_singleend_mask.py extracts the REAL AdcSingleEndReportableMask from
@@ -1342,6 +1438,14 @@ EVICT996_BIN := run_996_tests
 # whether the getter can read a finite one back exactly.
 SCPI_CONFIG_H := ../../firmware/src/libraries/scpi/libscpi/inc/scpi/config.h
 FMT1156_BIN := run_1156_tests
+
+# #1375: the device's `%g` wrote wrong digits for most values needing 16-17
+# digits, so DoubleFmt.h now gets them from Ryu. The binary pins literal edge
+# cases; check_1375_vs_python.py, run INSIDE the recipe, drives its --stdin
+# mode with ~1.6 million seeded values against Python's correctly rounded
+# formatting (about 10 s). Built and run in one recipe so the scale half
+# cannot be skipped while the literal half passes.
+DIGITS1375_BIN := run_1375_tests
 
 # #1364: the same header can be fed MANGLED conversions. This toolchain's
 # "%.17g" wrote 0.09 as "0.09/99999999999999", and the round-trip check above
@@ -2000,15 +2104,20 @@ $(STAGE1347_BIN): test_1347_wifi_settings_stage.c test_framework.h $(FW_UTIL)/Wi
 	  || { python3 check_1347_stage_wiring.py; exit 1; }
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(STAGE1347_BIN) test_1347_wifi_settings_stage.c
 
-$(FMT1156_BIN): test_1156_double_fmt.c test_framework.h $(FW_UTIL)/DoubleFmt.h check_1156_doublefmt_wiring.py $(SCPI_CONFIG_H) $(RECIPES)
+$(FMT1156_BIN): test_1156_double_fmt.c test_framework.h $(FW_UTIL)/DoubleFmt.h $(DOUBLEFMT_RYU_DEPS) check_1156_doublefmt_wiring.py $(SCPI_CONFIG_H) $(RECIPES)
 	@python3 check_1156_doublefmt_wiring.py >/dev/null \
 	  || { python3 check_1156_doublefmt_wiring.py; exit 1; }
-	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(FMT1156_BIN) test_1156_double_fmt.c -lm
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(FMT1156_BIN) test_1156_double_fmt.c $(DOUBLEFMT_RYU_C) -lm
 
-$(TEXT1364_BIN): test_1364_double_text.c test_framework.h $(FW_UTIL)/DoubleFmt.h check_1364_capjson_wiring.py $(SCPI_IFACE_C) $(RECIPES)
+$(DIGITS1375_BIN): test_1375_double_digits.c test_framework.h $(FW_UTIL)/DoubleFmt.h $(DOUBLEFMT_RYU_DEPS) check_1375_vs_python.py $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(DIGITS1375_BIN).tmp test_1375_double_digits.c $(DOUBLEFMT_RYU_C) -lm
+	python3 check_1375_vs_python.py ./$(DIGITS1375_BIN).tmp
+	mv $(DIGITS1375_BIN).tmp $(DIGITS1375_BIN)
+
+$(TEXT1364_BIN): test_1364_double_text.c test_framework.h $(FW_UTIL)/DoubleFmt.h $(DOUBLEFMT_RYU_DEPS) check_1364_capjson_wiring.py $(SCPI_IFACE_C) $(RECIPES)
 	@python3 check_1364_capjson_wiring.py >/dev/null \
 	  || { python3 check_1364_capjson_wiring.py; exit 1; }
-	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(TEXT1364_BIN) test_1364_double_text.c -lm
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(TEXT1364_BIN) test_1364_double_text.c $(DOUBLEFMT_RYU_C) -lm
 
 $(EVICT996_BIN): test_996_csv_eviction_permanence.c test_framework.h \
                  check_996_eviction_permanence.py $(CSV_ENC_SRC) $(RECIPES)
@@ -3067,7 +3176,7 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 
 $(MANIFEST_BIN): test_924_sd_manifest.c test_framework.h $(FW_UTIL)/SdManifest.h \
                  $(FW_UTIL)/CRC32.h $(FW_UTIL)/CRC32.c $(SD_MANAGER_SRC) \
-                 $(SD_BENCH_SRC) $(SD_MGR_HDR) $(RECIPES)
+                 $(SD_BENCH_SRC) $(SD_MGR_HDR) $(FW_UTIL)/SdOperand.h $(RECIPES)
 	@grep -q 'CRC32_Update(gSDCardData.fileCrcRunning' $(SD_MANAGER_SRC) \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) no longer folds the write-path running"; \
 	       echo "       CRC (expected 'CRC32_Update(gSDCardData.fileCrcRunning')."; \
@@ -4097,11 +4206,14 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# truncates exp.csv while every derived name keeps the dot, so the manifest
 	@# goes to exp.csv..mfst and exp.csv's own record is neither invalidated nor
 	@# written. Pinned in the VALIDATOR, which is the narrowest place that closes it.
-	@awk '/^static bool SD_ValidatePathParam/{f=1} f{print} f&&/^\}/{exit}' \
-	     $(SD_BENCH_SRC) > /tmp/.sd1124_val.$$$$; \
+	@# #1386 moved the validator's body to Util/SdOperand.h (SdOperand_ValidatePath;
+	@# SD_ValidatePathParam is now a one-line wrapper, pinned by
+	@# check_1386_operand_wiring.py), so this reads it there.
+	@awk '/^static inline bool SdOperand_ValidatePath/{f=1} f{print} f&&/^\}/{exit}' \
+	     $(FW_UTIL)/SdOperand.h > /tmp/.sd1124_val.$$$$; \
 	 test -s /tmp/.sd1124_val.$$$$ \
 	   && grep -q "p\[i - 1u\] == '\.' || p\[i - 1u\] == ' '" /tmp/.sd1124_val.$$$$ \
-	  || { echo "ERROR: SD_ValidatePathParam no longer rejects a path segment that"; \
+	  || { echo "ERROR: SdOperand_ValidatePath no longer rejects a path segment that"; \
 	       echo "       FatFs would normalise (#1124 r18 PIN G) -- a trailing '.' or"; \
 	       echo "       ' '. Without it, 'exp.csv.' truncates exp.csv while the"; \
 	       echo "       manifest name keeps the dot, so the data file's real record"; \
@@ -8691,8 +8803,25 @@ TCPISSUER1073_BIN := run_1073_tcp_issuer_tests
 TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
                       ../../firmware/src/services/SCPI/SCPIInterface.c \
                       ../../firmware/src/app_freertos.c
-$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c ../../firmware/src/Util/SdReplyFraming.h test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(RECIPES)
+# #1401: the scaffold includes the real SCPIGateValue.h for the
+# parameter-count predicate SCPI_DispatchEnter now calls.
+# Defined here, before its first use: make expands a prerequisite list when it
+# READS the rule, so a later definition would leave this one empty.
+GATEVALUE1401_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
+$(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c ../../firmware/src/Util/SdReplyFraming.h test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(GATEVALUE1401_HDR) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
+
+# #1401: a program unit with more parameters than its row's SCPI_MAXP(n) is
+# refused BEFORE its callback runs. The REAL SCPI_DispatchUncounted / Enter /
+# Exit (extracted verbatim from SCPIInterface.c) and the whole of
+# SCPIGateValue.h behind the REAL libscpi -- no dispatch pass-through, the
+# hooks are the subject -- fed LITERAL lines, the fw#1265 parse-test pattern.
+# Covers the refusal's order against the mid-stream gate and that a maximum in
+# .tag changes no gate decision. check_1401_param_bound.py publishes the binary
+# only after every mutant (12) is killed.
+PARAMBOUND1401_BIN := run_1401_param_bound_tests
+$(PARAMBOUND1401_BIN): check_1401_param_bound.py test_1401_param_bound.scaffold.c test_framework.h hash_function.py $(CDEF) $(SCPI_IFACE_SRC) $(GATEVALUE1401_HDR) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES)
+	python3 check_1401_param_bound.py --out $(PARAMBOUND1401_BIN)
 
 # fw#1265 round 4: a TAGGED SD:GET arms as PENDING and the issuing transport
 # starts it when its command LINE has ended, so the header cannot land inside
@@ -8953,11 +9082,11 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring
@@ -8979,6 +9108,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(MICRORL1265_BIN)
 	./$(LANCRED1395_BIN)
 	./$(TCPISSUER1073_BIN)
+	./$(PARAMBOUND1401_BIN)
 	./$(NVM1153_BIN)
 	./$(NVM1206_BIN)
 	./$(SEQ908_BIN)
@@ -8997,6 +9127,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(EVICT996_BIN)
 	./$(FMT1156_BIN)
 	./$(TEXT1364_BIN)
+	./$(DIGITS1375_BIN)
 	./$(AD7609_BIN)
 	./$(BENCH_BIN)
 	./$(ARM_BIN)
@@ -9034,7 +9165,10 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
 	./$(BENCHREP1336_BIN)
+	./$(OPERAND1386_BIN)
 	./$(MASK1427_BIN)
+	./$(IDLE1443_BIN)
+	./$(MEAS1443B_BIN)
 	./$(SINGLE1434_BIN)
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
@@ -9662,12 +9796,12 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(MASK1427_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
@@ -9740,6 +9874,20 @@ check-1368-inspector-visible: check_1368_inspector_visible.py $(SD_MANAGER_SRC) 
 	@python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC) >/dev/null \
 	  || { python3 check_1368_inspector_visible.py --self-test $(SD_MANAGER_SRC); exit 1; }
 	@python3 check_1368_inspector_visible.py $(SD_MANAGER_SRC)
+
+# #1455: a host CLEAR_FEATURE(ENDPOINT_HALT) on the OUT endpoint is counted
+# (gDrvUsbhsRxHaltClearCount, SYST:STR:STATS? UsbHostRxHaltClears) and the
+# vendored RX clear is otherwise unchanged. The driver does not compile on the
+# host, so this pins the real sources. Self-test first: each pin kills a mutant.
+.PHONY: check-1455-rx-halt-clear
+RXHALT1455_SRCS := ../../firmware/src/config/default/driver/usb/usbhs/src/drv_usbhs_device.c \
+                   ../../firmware/src/config/default/driver/usb/usbhs/drv_usbhs.h \
+                   ../../firmware/src/services/UsbCdc/UsbCdc.c \
+                   ../../firmware/src/services/SCPI/SCPIInterface.c
+check-1455-rx-halt-clear: check_1455_rx_halt_clear_wiring.py check_1427_mask_width_wiring.py $(RXHALT1455_SRCS) $(RECIPES)
+	@python3 check_1455_rx_halt_clear_wiring.py --self-test >/dev/null \
+	  || { python3 check_1455_rx_halt_clear_wiring.py --self-test; exit 1; }
+	@python3 check_1455_rx_halt_clear_wiring.py
 
 # #1399: the SD:LISt? timeout reconciles the line state from the bytes the
 # transport accepted. test_1003_1010 proves the helper (Util/SdReplyFraming.h);

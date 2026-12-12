@@ -5166,6 +5166,9 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
      * survived without loss); bytes of a previous opener's reply discarded at
      * a port reopen; and the port opens that discarded one. */
     scpi_printf(context, "UsbHostHaltClears=%lu\r\n", (unsigned long)UsbCdc_GetHostHaltClears());
+    /* fw#1455: the same on the data OUT endpoint (the host resetting its OUT
+     * pipe). Counted only; the vendor RX clear path is unchanged. */
+    scpi_printf(context, "UsbHostRxHaltClears=%lu\r\n", (unsigned long)UsbCdc_GetHostRxHaltClears());
     scpi_printf(context, "UsbWriteDropBytes=%llu\r\n", (unsigned long long)UsbCdc_GetWriteDropBytes());
     scpi_printf(context, "UsbReopenAborts=%lu\r\n", (unsigned long)UsbCdc_GetReopenAborts());
     {
@@ -9756,17 +9759,15 @@ static scpi_result_t SCPI_CapabilitiesApiVersionGet(scpi_t * context) {
  * dropped. That is not a JSON number, so json.loads rejected the WHOLE
  * document. 0.11 came out as "0.10999999999999999", which is valid JSON but
  * a different double. So the rendering is now daqifi_double_to_str
- * (Util/DoubleFmt.h), the libscpi getters' formatter. It tries the narrowest
- * width first (15, then 16, then 17), keeps the first one that reads back as
- * exactly `v`, and never returns text that is not a plain decimal number.
- * The value a client parses is unchanged wherever the old text was correct.
- * The text is often shorter (0.1, not 0.10000000000000001), which a JSON
- * client cannot tell apart.
+ * (Util/DoubleFmt.h), the libscpi getters' formatter: the shortest text that
+ * reads back as exactly `v`, never anything but a plain decimal number. The
+ * text is often shorter (0.1, not 0.10000000000000001), which a JSON client
+ * cannot tell apart.
  *
- * 1e300 is the documented limit. This toolchain's own conversion is
- * unfaithful at extreme magnitudes (#1144), so a value like that may come
- * back inexact. The document stays VALID, which is what this function is
- * for. A coefficient of 1e300 is not a calibration anyone is relying on.
+ * #1375: that formatter used to choose among this toolchain's own `%g`
+ * widths, and those are WRONG for most values needing 16-17 digits (and at
+ * the range ends, #1144). Its digits now come from the vendored Ryu printer,
+ * so every finite coefficient, DBL_MAX included, is rendered exactly.
  *
  * CAPJSON_DOUBLE_MIN is the smallest buffer that holds every output this
  * function can produce. Below it the function still emits valid JSON while
@@ -9792,10 +9793,10 @@ static void CapJsonDouble(char* out, size_t outLen, double v) {
         return;
     }
 
-    /* daqifi_double_to_str returns 0 when it wrote nothing: no width fits
-     * outLen, or no width rendered as a plain number (#1364). For a finite
-     * value, anything it does write is a complete JSON number. It is never
-     * truncated and never mangled. So 0 is the one case to map to null.
+    /* daqifi_double_to_str returns 0 when it wrote nothing: the exact
+     * rendering does not fit outLen. For a finite value, anything it does
+     * write is a complete JSON number, never truncated and never mangled
+     * (#1364, #1375). So 0 is the one case to map to null.
      * Non-finite values never reach it: "inf"/"nan" are not JSON at any
      * width, and that function deliberately still writes them for the
      * libscpi getters. */
@@ -9804,10 +9805,10 @@ static void CapJsonDouble(char* out, size_t outLen, double v) {
     /* The result IS checked, rather than cast away, because a half-written or
      * mangled number is precisely the defect this function exists to
      * prevent -- emitting one would reintroduce #1144 (or #1364) inside its
-     * own fix. With outLen >= CAPJSON_DOUBLE_MIN a finite value reaches null
-     * only if every width was mangled. Either way the answer is the same: if
-     * no number was written in full, there is no number to print, and
-     * "null" is valid JSON where a broken literal is not. */
+     * own fix. With outLen >= CAPJSON_DOUBLE_MIN a finite value never
+     * reaches null. Below it the answer is the same as before: if no number
+     * was written in full, there is no number to print, and "null" is valid
+     * JSON where a broken literal is not. */
     if (n == 0u) {
         (void)snprintf(out, outLen, "null");
     }
@@ -11047,147 +11048,147 @@ static scpi_result_t SCPI_DiagSpiBusGet(scpi_t * context)
 
 static const scpi_command_t scpi_commands[] = {
     // Build into libscpi
-    {.pattern = "*CLS", .callback = SCPI_CoreCls,},
-    {.pattern = "*ESE", .callback = SCPI_CoreEse,},
-    {.pattern = "*ESE?", .callback = SCPI_CoreEseQ,},
-    {.pattern = "*ESR?", .callback = SCPI_CoreEsrQ,},
-    {.pattern = "*IDN?", .callback = SCPI_CoreIdnQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "*OPC", .callback = SCPI_CoreOpc,},
-    {.pattern = "*OPC?", .callback = SCPI_CoreOpcQ,},
+    {.pattern = "*CLS", .callback = SCPI_CoreCls, .tag = SCPI_MAXP(0),},
+    {.pattern = "*ESE", .callback = SCPI_CoreEse, .tag = SCPI_MAXP(1),},
+    {.pattern = "*ESE?", .callback = SCPI_CoreEseQ, .tag = SCPI_MAXP(0),},
+    {.pattern = "*ESR?", .callback = SCPI_CoreEsrQ, .tag = SCPI_MAXP(0),},
+    {.pattern = "*IDN?", .callback = SCPI_CoreIdnQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "*OPC", .callback = SCPI_CoreOpc, .tag = SCPI_MAXP(0),},
+    {.pattern = "*OPC?", .callback = SCPI_CoreOpcQ, .tag = SCPI_MAXP(0),},
     // *RST → SCPI_Reset directly. libscpi's SCPI_CoreRst dispatches to
     // interface->reset, which is NULL on both USB CDC and TCP server
     // scpi_interface_t structs — going through CoreRst would no-op.
-    {.pattern = "*RST", .callback = SCPI_Reset,},
-    {.pattern = "*SRE", .callback = SCPI_CoreSre,},
-    {.pattern = "*SRE?", .callback = SCPI_CoreSreQ,},
-    {.pattern = "*STB?", .callback = SCPI_CoreStbQ,},
-    {.pattern = "*TST?", .callback = SCPI_CoreTstQ,},
-    {.pattern = "*WAI", .callback = SCPI_CoreWai,},
-    {.pattern = "SYSTem:ERRor?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:ERRor:NEXT?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:VERSion?", .callback = SCPI_SystemVersionQ,},
-    {.pattern = "STATus:QUEStionable?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "STATus:QUEStionable:EVENt?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "STATus:QUEStionable:ENABle", .callback = SCPI_StatusQuestionableEnable,},
-    {.pattern = "STATus:QUEStionable:ENABle?", .callback = SCPI_StatusQuestionableEnableQ,},
-    {.pattern = "STATus:PRESet", .callback = SCPI_StatusPreset,},
+    {.pattern = "*RST", .callback = SCPI_Reset, .tag = SCPI_MAXP(0),},
+    {.pattern = "*SRE", .callback = SCPI_CoreSre, .tag = SCPI_MAXP(1),},
+    {.pattern = "*SRE?", .callback = SCPI_CoreSreQ, .tag = SCPI_MAXP(0),},
+    {.pattern = "*STB?", .callback = SCPI_CoreStbQ, .tag = SCPI_MAXP(0),},
+    {.pattern = "*TST?", .callback = SCPI_CoreTstQ, .tag = SCPI_MAXP(0),},
+    {.pattern = "*WAI", .callback = SCPI_CoreWai, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:ERRor?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:ERRor:NEXT?", .callback = SCPI_SystemErrorNextQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:ERRor:COUNt?", .callback = SCPI_SystemErrorCountQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:VERSion?", .callback = SCPI_SystemVersionQ, .tag = SCPI_MAXP(0),},
+    {.pattern = "STATus:QUEStionable?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "STATus:QUEStionable:EVENt?", .callback = SCPI_QuesEventQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "STATus:QUEStionable:ENABle", .callback = SCPI_StatusQuestionableEnable, .tag = SCPI_MAXP(1),},
+    {.pattern = "STATus:QUEStionable:ENABle?", .callback = SCPI_StatusQuestionableEnableQ, .tag = SCPI_MAXP(0),},
+    {.pattern = "STATus:PRESet", .callback = SCPI_StatusPreset, .tag = SCPI_MAXP(0),},
 
     //    // System
-    {.pattern = "SYSTem:REboot", .callback = SCPI_Reset,},
-    {.pattern = "HELP", .callback = SCPI_Help,},
-    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet,},
-    {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet,},
-    {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:LOG:TEST", .callback = SCPI_SysLogTest,},
-    {.pattern = "SYSTem:LOG:CLEar", .callback = SCPI_SysLogClear,},
-    {.pattern = "SYSTem:LOG:LEVel", .callback = SCPI_SysLogLevelSet,},
-    {.pattern = "SYSTem:LOG:LEVel?", .callback = SCPI_SysLogLevelGet,},
-    {.pattern = "SYSTem:LOG:LEVel:ALL", .callback = SCPI_SysLogLevelAllSet,},
-    {.pattern = "SYSTem:LOG:CMDHistory?", .callback = SCPI_GetCommandHistory,},
-    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho,},
-    {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:IDENtify", .callback = SCPI_SetIdentify,},
-    {.pattern = "SYSTem:IDENtify?", .callback = SCPI_GetIdentify,},
+    {.pattern = "SYSTem:REboot", .callback = SCPI_Reset, .tag = SCPI_MAXP(0),},
+    {.pattern = "HELP", .callback = SCPI_Help, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:LOG:TEST", .callback = SCPI_SysLogTest, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:LOG:CLEar", .callback = SCPI_SysLogClear, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:LOG:LEVel", .callback = SCPI_SysLogLevelSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:LOG:LEVel?", .callback = SCPI_SysLogLevelGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:LOG:LEVel:ALL", .callback = SCPI_SysLogLevelAllSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:LOG:CMDHistory?", .callback = SCPI_GetCommandHistory, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:IDENtify", .callback = SCPI_SetIdentify, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:IDENtify?", .callback = SCPI_GetIdentify, .tag = SCPI_MAXP(0),},
     //    {.pattern = "SYSTem:NVMRead?", .callback = SCPI_NVMRead, },  
     //    {.pattern = "SYSTem:NVMWrite", .callback = SCPI_NVMWrite, }, 
     //    {.pattern = "SYSTem:NVMErasePage", .callback = SCPI_NVMErasePage, },
-    {.pattern = "SYSTem:FORceBoot", .callback = SCPI_ForceBootloader,},
+    {.pattern = "SYSTem:FORceBoot", .callback = SCPI_ForceBootloader, .tag = SCPI_MAXP(0),},
     // USB transparent mode — new namespace form is canonical; legacy alias kept for back-compat (#311 round 3).
-    {.pattern = "SYSTem:USB:TRANSparent:MODE", .callback = SCPI_UsbSetTransparentMode},
-    {.pattern = "SYSTem:USB:SetTransparentMode", .callback = SCPI_UsbSetTransparentMode},
-    {.pattern = "SYSTem:SERialNUMber?", .callback = SCPI_GetSerialNumber,},
+    {.pattern = "SYSTem:USB:TRANSparent:MODE", .callback = SCPI_UsbSetTransparentMode, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:USB:SetTransparentMode", .callback = SCPI_UsbSetTransparentMode, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:SERialNUMber?", .callback = SCPI_GetSerialNumber, .tag = SCPI_MAXP(0),},
 
     // Operation status registers (library-provided, returns 0 until firmware sets condition bits)
     // Per SCPI standard, bare "STATus:OPERation?" defaults to the Event register (clears on read).
     // See libscpi test_parser.c: pattern "STATus:OPERation[:EVENt]?" -> SCPI_StatusOperationEventQ
-    {.pattern = "STATus:OPERation?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "STATus:OPERation:EVENt?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "STATus:OPERation:CONDition?", .callback = SCPI_OperConditionQ, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "STATus:OPERation:ENABle", .callback = SCPI_StatusOperationEnable,},
-    {.pattern = "STATus:OPERation:ENABle?", .callback = SCPI_StatusOperationEnableQ,},
+    {.pattern = "STATus:OPERation?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "STATus:OPERation:EVENt?", .callback = SCPI_OperEventQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "STATus:OPERation:CONDition?", .callback = SCPI_OperConditionQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "STATus:OPERation:ENABle", .callback = SCPI_StatusOperationEnable, .tag = SCPI_MAXP(1),},
+    {.pattern = "STATus:OPERation:ENABle?", .callback = SCPI_StatusOperationEnableQ, .tag = SCPI_MAXP(0),},
     // Questionable status condition (completes the set already registered above)
-    {.pattern = "STATus:QUEStionable:CONDition?", .callback = SCPI_QuesConditionQ, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "STATus:QUEStionable:CONDition?", .callback = SCPI_QuesConditionQ, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     //    {.pattern = "SYSTem:COMMunication:TCPIP:CONTROL?", .callback = SCPI_NotImplemented, },
 
     // Power
-    {.pattern = "SYSTem:POWer:SOURce?", .callback = SCPI_PowerSourceGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:BAT:LEVel?", .callback = SCPI_BatteryLevelGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:POWer:STATe?", .callback = SCPI_GetPowerState, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState, .tag = SCPI_TAG_STANDBY,},
-    {.pattern = "SYSTem:POWer:AUTO:EXTernal?", .callback = SCPI_GetAutoExtPower,},
-    {.pattern = "SYSTem:POWer:AUTO:EXTernal", .callback = SCPI_SetAutoExtPower,},
-    {.pattern = "SYSTem:POWer:AUTOOn", .callback = SCPI_SetAutoPowerOnUsb,},      // #454
-    {.pattern = "SYSTem:POWer:AUTOOn?", .callback = SCPI_GetAutoPowerOnUsb,},
-    {.pattern = "SYSTem:POWer:AUTOOn:SAVE", .callback = SCPI_SaveAutoPowerOnUsb,},
-    {.pattern = "SYSTem:POWer:AUTOOn:LOAD", .callback = SCPI_LoadAutoPowerOnUsb,},
-    {.pattern = "SYSTem:POWer:BQ:REGisters?", .callback = SCPI_GetBQRegisters,},
-    {.pattern = "SYSTem:POWer:BQ:ILIM", .callback = SCPI_SetBQILim,},
-    {.pattern = "SYSTem:POWer:BQ:DPDM", .callback = SCPI_ForceDPDM,},
-    {.pattern = "SYSTem:POWer:BQ:DIAGnostics?", .callback = SCPI_GetBQDiagnostics,},
-    {.pattern = "SYSTem:POWer:BQ:FAULT:CLEar", .callback = SCPI_ClearBQFaults,},
+    {.pattern = "SYSTem:POWer:SOURce?", .callback = SCPI_PowerSourceGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:BAT:LEVel?", .callback = SCPI_BatteryLevelGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:STATe?", .callback = SCPI_GetPowerState, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:STATe", .callback = SCPI_SetPowerState, .tag = SCPI_TAG_STANDBY | SCPI_MAXP(1),},
+    {.pattern = "SYSTem:POWer:AUTO:EXTernal?", .callback = SCPI_GetAutoExtPower, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:AUTO:EXTernal", .callback = SCPI_SetAutoExtPower, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:POWer:AUTOOn", .callback = SCPI_SetAutoPowerOnUsb, .tag = SCPI_MAXP(1),},      // #454
+    {.pattern = "SYSTem:POWer:AUTOOn?", .callback = SCPI_GetAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:AUTOOn:SAVE", .callback = SCPI_SaveAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:AUTOOn:LOAD", .callback = SCPI_LoadAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:BQ:REGisters?", .callback = SCPI_GetBQRegisters, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:BQ:ILIM", .callback = SCPI_SetBQILim, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:POWer:BQ:DPDM", .callback = SCPI_ForceDPDM, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:BQ:DIAGnostics?", .callback = SCPI_GetBQDiagnostics, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:POWer:BQ:FAULT:CLEar", .callback = SCPI_ClearBQFaults, .tag = SCPI_MAXP(0),},
     // OTG commands disabled - OTG mode is managed automatically by the power system
     // When external power is present, OTG is always disabled for safety
     // When on battery power, OTG is controlled by the board configuration
     // Manual control could be enabled in future if needed for testing
     // {.pattern = "SYSTem:POWer:OTG?", .callback = SCPI_GetOTGMode,},
     // {.pattern = "SYSTem:POWer:OTG", .callback = SCPI_SetOTGMode,},
-    {.pattern = "SYSTem:FORce5V5POWer:STATe", .callback = SCPI_Force5v5PowerStateSet},
+    {.pattern = "SYSTem:FORce5V5POWer:STATe", .callback = SCPI_Force5v5PowerStateSet, .tag = SCPI_MAXP(1),},
 
     // DIO
-    {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:PORt:DIRection?", .callback = SCPI_GPIODirectionGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:PORt:STATe", .callback = SCPI_GPIOStateSet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:PORt:STATe?", .callback = SCPI_GPIOStateGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:PORt:ENAble", .callback = SCPI_GPIOEnableSet,},
-    {.pattern = "DIO:PORt:ENAble?", .callback = SCPI_GPIOEnableGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:CLOCk:CONFig", .callback = SCPI_DioClockConfig,},
-    {.pattern = "DIO:CLOCk:ENAble", .callback = SCPI_DioClockEnable,},
-    {.pattern = "DIO:CLOCk?", .callback = SCPI_DioClockGet,},
-    {.pattern = "DIO:EVENt:ENAble", .callback = SCPI_DioEventEnable,},
-    {.pattern = "DIO:EVENt:ENAble?", .callback = SCPI_DioEventEnableGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:EVENt:COUNt?", .callback = SCPI_DioEventCount, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:EVENt:NEXT?", .callback = SCPI_DioEventNext, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:COUNter:ENAble", .callback = SCPI_DioCounterEnable,},
-    {.pattern = "DIO:COUNter:ENAble?", .callback = SCPI_DioCounterEnableGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:COUNter?", .callback = SCPI_DioCounterGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "DIO:MEASure:FREQuency?", .callback = SCPI_DioMeasFrequency,},
-    {.pattern = "DIO:MEASure:PERiod?", .callback = SCPI_DioMeasPeriod,},
-    {.pattern = "DIO:MEASure:PWIDth?", .callback = SCPI_DioMeasPulseWidth,},
-    {.pattern = "DIO:MEASure:DUTY?", .callback = SCPI_DioMeasDuty,},
-    {.pattern = "PWM:CHannel:ENable", .callback = SCPI_PWMChannelEnableSet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "PWM:CHannel:ENable?", .callback = SCPI_PWMChannelEnableGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "PWM:CHannel:FREQuency", .callback = SCPI_PWMChannelFrequencySet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "PWM:CHannel:FREQuency?", .callback = SCPI_PWMChannelFrequencyGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "PWM:CHannel:DUTY", .callback = SCPI_PWMChannelDUTYSet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "PWM:CHannel:DUTY?", .callback = SCPI_PWMChannelDUTYGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
+    {.pattern = "DIO:PORt:DIRection?", .callback = SCPI_GPIODirectionGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "DIO:PORt:STATe", .callback = SCPI_GPIOStateSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
+    {.pattern = "DIO:PORt:STATe?", .callback = SCPI_GPIOStateGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "DIO:PORt:ENAble", .callback = SCPI_GPIOEnableSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "DIO:PORt:ENAble?", .callback = SCPI_GPIOEnableGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "DIO:CLOCk:CONFig", .callback = SCPI_DioClockConfig, .tag = SCPI_MAXP(2),},
+    {.pattern = "DIO:CLOCk:ENAble", .callback = SCPI_DioClockEnable, .tag = SCPI_MAXP(2),},
+    {.pattern = "DIO:CLOCk?", .callback = SCPI_DioClockGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "DIO:EVENt:ENAble", .callback = SCPI_DioEventEnable, .tag = SCPI_MAXP(2),},
+    {.pattern = "DIO:EVENt:ENAble?", .callback = SCPI_DioEventEnableGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "DIO:EVENt:COUNt?", .callback = SCPI_DioEventCount, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "DIO:EVENt:NEXT?", .callback = SCPI_DioEventNext, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "DIO:COUNter:ENAble", .callback = SCPI_DioCounterEnable, .tag = SCPI_MAXP(2),},
+    {.pattern = "DIO:COUNter:ENAble?", .callback = SCPI_DioCounterEnableGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "DIO:COUNter?", .callback = SCPI_DioCounterGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "DIO:MEASure:FREQuency?", .callback = SCPI_DioMeasFrequency, .tag = SCPI_MAXP(2),},
+    {.pattern = "DIO:MEASure:PERiod?", .callback = SCPI_DioMeasPeriod, .tag = SCPI_MAXP(1),},
+    {.pattern = "DIO:MEASure:PWIDth?", .callback = SCPI_DioMeasPulseWidth, .tag = SCPI_MAXP(2),},
+    {.pattern = "DIO:MEASure:DUTY?", .callback = SCPI_DioMeasDuty, .tag = SCPI_MAXP(1),},
+    {.pattern = "PWM:CHannel:ENable", .callback = SCPI_PWMChannelEnableSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
+    {.pattern = "PWM:CHannel:ENable?", .callback = SCPI_PWMChannelEnableGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "PWM:CHannel:FREQuency", .callback = SCPI_PWMChannelFrequencySet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
+    {.pattern = "PWM:CHannel:FREQuency?", .callback = SCPI_PWMChannelFrequencyGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "PWM:CHannel:DUTY", .callback = SCPI_PWMChannelDUTYSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
+    {.pattern = "PWM:CHannel:DUTY?", .callback = SCPI_PWMChannelDUTYGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     //    // Wifi
-    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled?", .callback = SCPI_LANEnabledGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled", .callback = SCPI_LANEnabledSet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:POWer?", .callback = SCPI_LANPowerGet, .tag = SCPI_TAG_STREAM_OK,},  // #334
-    {.pattern = "SYSTem:COMMunicate:LAN:POWer", .callback = SCPI_LANPowerSet,},   // #334
-    {.pattern = "SYSTem:COMMunicate:LAN:NETType?", .callback = SCPI_LANNetModeGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled?", .callback = SCPI_LANEnabledGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:ENAbled", .callback = SCPI_LANEnabledSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:POWer?", .callback = SCPI_LANPowerGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},  // #334
+    {.pattern = "SYSTem:COMMunicate:LAN:POWer", .callback = SCPI_LANPowerSet, .tag = SCPI_MAXP(1),},   // #334
+    {.pattern = "SYSTem:COMMunicate:LAN:NETType?", .callback = SCPI_LANNetModeGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvNETType?", .callback = SCPI_LANAVNetTypeGet, },
-    {.pattern = "SYSTem:COMMunicate:LAN:NETType", .callback = SCPI_LANNetModeSet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:HIDden?", .callback = SCPI_LANHiddenGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:HIDden", .callback = SCPI_LANHiddenSet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:NETType", .callback = SCPI_LANNetModeSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:HIDden?", .callback = SCPI_LANHiddenGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:HIDden", .callback = SCPI_LANHiddenSet, .tag = SCPI_MAXP(1),},
     //    {.pattern = "SYSTem:COMMunicate:LAN:IPV6?", .callback = SCPI_LANIpv6Get, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:IPV6", .callback = SCPI_LANIpv6Set, },
-    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess?", .callback = SCPI_LANAddrGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess", .callback = SCPI_LANAddrSet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:ADDRess?", .callback = SCPI_LANConfAddrGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:MASK?", .callback = SCPI_LANMaskGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:MASK", .callback = SCPI_LANMaskSet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:MASK?", .callback = SCPI_LANConfMaskGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:GATEway?", .callback = SCPI_LANGatewayGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:GATEway", .callback = SCPI_LANGatewaySet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:GATEway?", .callback = SCPI_LANConfGatewayGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess?", .callback = SCPI_LANAddrGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:ADDRess", .callback = SCPI_LANAddrSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:ADDRess?", .callback = SCPI_LANConfAddrGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:MASK?", .callback = SCPI_LANMaskGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:MASK", .callback = SCPI_LANMaskSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:MASK?", .callback = SCPI_LANConfMaskGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:GATEway?", .callback = SCPI_LANGatewayGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:GATEway", .callback = SCPI_LANGatewaySet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:CONFigure:GATEway?", .callback = SCPI_LANConfGatewayGet, .tag = SCPI_MAXP(0),},
     //    {.pattern = "SYSTem:COMMunicate:LAN:DNS1?", .callback = SCPI_LANDns1Get, },
     {.pattern = "SYSTem:COMMunicate:LAN:DNS1", .callback = SCPI_NotImplemented,},
     {.pattern = "SYSTem:COMMunicate:LAN:DNS2?", .callback = SCPI_NotImplemented,},
     {.pattern = "SYSTem:COMMunicate:LAN:DNS2", .callback = SCPI_NotImplemented,},
-    {.pattern = "SYSTem:COMMunicate:LAN:MAC?", .callback = SCPI_LANMacGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:MAC?", .callback = SCPI_LANMacGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:COMMunicate:LAN:MAC", .callback = SCPI_NotImplemented,},
     /* #951: implemented on the slot that was already registered (and already
      * documented) against SCPI_NotImplemented, so this costs no new command
@@ -11205,73 +11206,73 @@ static const scpi_command_t scpi_commands[] = {
      * WiFi disabled/deinitialised is refused with -200 by the shared LAN-getter
      * ready gate rather than reported, as with every other LAN getter. Full
      * contract: SCPI_LANConnectedGet in SCPILAN.c, and the wiki. */
-    {.pattern = "SYSTem:COMMunicate:LAN:CONnected?", .callback = SCPI_LANConnectedGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:COMMunicate:LAN:HOST?", .callback = SCPI_LANHostnameGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:CONnected?", .callback = SCPI_LANConnectedGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:HOST?", .callback = SCPI_LANHostnameGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:COMMunicate:LAN:HOST", .callback = SCPI_NotImplemented,},
-    {.pattern = "SYSTem:COMMunicate:LAN:FWUpdate", .callback = SCPI_LANFwUpdate,},
+    {.pattern = "SYSTem:COMMunicate:LAN:FWUpdate", .callback = SCPI_LANFwUpdate, .tag = SCPI_MAXP(0),},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSIDScan", .callback = SCPI_LANAVSsidScan, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSID?", .callback = SCPI_LANAVSsidGet, },
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSSIDStr?", .callback = SCPI_LANAVSsidStrengthGet, },
-    {.pattern = "SYSTem:COMMunicate:LAN:SSID?", .callback = SCPI_LANSsidGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:COMMunicate:LAN:SSIDStr?", .callback = SCPI_LANSsidStrengthGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:SSID", .callback = SCPI_LANSsidSet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:SECurity?", .callback = SCPI_LANSecurityGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:SSID?", .callback = SCPI_LANSsidGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:SSIDStr?", .callback = SCPI_LANSsidStrengthGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:SSID", .callback = SCPI_LANSsidSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:LAN:SECurity?", .callback = SCPI_LANSecurityGet, .tag = SCPI_MAXP(0),},
     //    {.pattern = "SYSTem:COMMunicate:LAN:AvSECurity?", .callback = SCPI_LANAVSecurityGet, },
-    {.pattern = "SYSTem:COMMunicate:LAN:SECurity", .callback = SCPI_LANSecuritySet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:PASs", .callback = SCPI_LANPasskeySet,}, // No get for security reasons use PASSCHECK instead
-    {.pattern = "SYSTem:COMMunicate:LAN:PASSCHECK?", .callback = SCPI_LANPasskeyGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:BSSID?", .callback = SCPI_LANBssidGet,},
+    {.pattern = "SYSTem:COMMunicate:LAN:SECurity", .callback = SCPI_LANSecuritySet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:PASs", .callback = SCPI_LANPasskeySet, .tag = SCPI_MAXP(2),}, // No get for security reasons use PASSCHECK instead
+    {.pattern = "SYSTem:COMMunicate:LAN:PASSCHECK?", .callback = SCPI_LANPasskeyGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:BSSID?", .callback = SCPI_LANBssidGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:COMMunicate:LAN:DISPlay", .callback = SCPI_NotImplemented,},
-    {.pattern = "SYSTem:COMMunicate:LAN:APPLY", .callback = SCPI_LANSettingsApply,},
-    {.pattern = "SYSTem:COMMunicate:LAN:HRESet", .callback = SCPI_LANHardReset,},   // hard reset WINC (#383 recovery)
-    {.pattern = "SYSTem:COMMunicate:LAN:PSave", .callback = SCPI_LANPowerSaveSet,}, // #29 auto power-save enable
-    {.pattern = "SYSTem:COMMunicate:LAN:PSave?", .callback = SCPI_LANPowerSaveGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:IDLEtimeout", .callback = SCPI_LANIdleTimeoutSet,}, // #663 TCP console idle timeout (s, 0=off)
-    {.pattern = "SYSTem:COMMunicate:LAN:IDLEtimeout?", .callback = SCPI_LANIdleTimeoutGet,},
-    {.pattern = "SYSTem:COMMunicate:LAN:LOAD", .callback = SCPI_LANSettingsLoad,},
-    {.pattern = "SYSTem:COMMunicate:LAN:SAVE", .callback = SCPI_LANSettingsSave,},
-    {.pattern = "SYSTem:COMMunicate:LAN:FACRESET", .callback = SCPI_LANSettingsFactoryLoad,},
+    {.pattern = "SYSTem:COMMunicate:LAN:APPLY", .callback = SCPI_LANSettingsApply, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:HRESet", .callback = SCPI_LANHardReset, .tag = SCPI_MAXP(0),},   // hard reset WINC (#383 recovery)
+    {.pattern = "SYSTem:COMMunicate:LAN:PSave", .callback = SCPI_LANPowerSaveSet, .tag = SCPI_MAXP(1),}, // #29 auto power-save enable
+    {.pattern = "SYSTem:COMMunicate:LAN:PSave?", .callback = SCPI_LANPowerSaveGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:IDLEtimeout", .callback = SCPI_LANIdleTimeoutSet, .tag = SCPI_MAXP(1),}, // #663 TCP console idle timeout (s, 0=off)
+    {.pattern = "SYSTem:COMMunicate:LAN:IDLEtimeout?", .callback = SCPI_LANIdleTimeoutGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:LOAD", .callback = SCPI_LANSettingsLoad, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:LAN:SAVE", .callback = SCPI_LANSettingsSave, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:FACRESET", .callback = SCPI_LANSettingsFactoryLoad, .tag = SCPI_MAXP(1),},
     //
-    {.pattern = "SYSTem:COMMunicate:LAN:GETChipInfo?", .callback = SCPI_LANGetChipInfo,},
-    {.pattern = "SYSTem:COMMunicate:LAN:MDNS?", .callback = SCPI_LANMdnsDiagGet,},  // #58 mDNS diagnostics
+    {.pattern = "SYSTem:COMMunicate:LAN:GETChipInfo?", .callback = SCPI_LANGetChipInfo, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:LAN:MDNS?", .callback = SCPI_LANMdnsDiagGet, .tag = SCPI_MAXP(0),},  // #58 mDNS diagnostics
     // User SPI1 master on the DIO terminal (#665, epic #664)
-    {.pattern = "SYSTem:COMMunicate:SPI:CONFig", .callback = SCPI_SpiConfigSet,},
-    {.pattern = "SYSTem:COMMunicate:SPI:CONFig?", .callback = SCPI_SpiConfigGet,},
-    {.pattern = "SYSTem:COMMunicate:SPI:ENAble", .callback = SCPI_SpiEnableSet,},
-    {.pattern = "SYSTem:COMMunicate:SPI:ENAble?", .callback = SCPI_SpiEnableGet,},
-    {.pattern = "SYSTem:COMMunicate:SPI:TRANsfer?", .callback = SCPI_SpiTransfer,},
-    {.pattern = "SYSTem:COMMunicate:UART:CONFig", .callback = SCPI_UartConfigSet,},
-    {.pattern = "SYSTem:COMMunicate:UART:CONFig?", .callback = SCPI_UartConfigGet,},
-    {.pattern = "SYSTem:COMMunicate:UART:ENAble", .callback = SCPI_UartEnableSet,},
-    {.pattern = "SYSTem:COMMunicate:UART:ENAble?", .callback = SCPI_UartEnableGet,},
-    {.pattern = "SYSTem:COMMunicate:UART:INVert", .callback = SCPI_UartInvertSet,},
-    {.pattern = "SYSTem:COMMunicate:UART:INVert?", .callback = SCPI_UartInvertGet,},
-    {.pattern = "SYSTem:COMMunicate:UART:WRITe", .callback = SCPI_UartWrite,},
-    {.pattern = "SYSTem:COMMunicate:UART:READ?", .callback = SCPI_UartRead,},
-    {.pattern = "SYSTem:COMMunicate:UART:COUNt?", .callback = SCPI_UartCount,},
-    {.pattern = "SYSTem:COMMunicate:I2C:ENAble", .callback = SCPI_I2cEnableSet,},
-    {.pattern = "SYSTem:COMMunicate:I2C:ENAble?", .callback = SCPI_I2cEnableGet,},
-    {.pattern = "SYSTem:COMMunicate:I2C:SEGment", .callback = SCPI_I2cSegmentSet,},
-    {.pattern = "SYSTem:COMMunicate:I2C:SEGment?", .callback = SCPI_I2cSegmentGet,},
-    {.pattern = "SYSTem:COMMunicate:I2C:FREQuency", .callback = SCPI_I2cFreqSet,},
-    {.pattern = "SYSTem:COMMunicate:I2C:FREQuency?", .callback = SCPI_I2cFreqGet,},
-    {.pattern = "SYSTem:COMMunicate:I2C:SCAN?", .callback = SCPI_I2cScan,},
-    {.pattern = "SYSTem:COMMunicate:I2C:TRANsfer?", .callback = SCPI_I2cTransfer,},
+    {.pattern = "SYSTem:COMMunicate:SPI:CONFig", .callback = SCPI_SpiConfigSet, .tag = SCPI_MAXP(7),},
+    {.pattern = "SYSTem:COMMunicate:SPI:CONFig?", .callback = SCPI_SpiConfigGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:SPI:ENAble", .callback = SCPI_SpiEnableSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:SPI:ENAble?", .callback = SCPI_SpiEnableGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:SPI:TRANsfer?", .callback = SCPI_SpiTransfer, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:UART:CONFig", .callback = SCPI_UartConfigSet, .tag = SCPI_MAXP(7),},
+    {.pattern = "SYSTem:COMMunicate:UART:CONFig?", .callback = SCPI_UartConfigGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:UART:ENAble", .callback = SCPI_UartEnableSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:UART:ENAble?", .callback = SCPI_UartEnableGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:UART:INVert", .callback = SCPI_UartInvertSet, .tag = SCPI_MAXP(3),},
+    {.pattern = "SYSTem:COMMunicate:UART:INVert?", .callback = SCPI_UartInvertGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:UART:WRITe", .callback = SCPI_UartWrite, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:UART:READ?", .callback = SCPI_UartRead, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:UART:COUNt?", .callback = SCPI_UartCount, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:I2C:ENAble", .callback = SCPI_I2cEnableSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:I2C:ENAble?", .callback = SCPI_I2cEnableGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:I2C:SEGment", .callback = SCPI_I2cSegmentSet, .tag = SCPI_MAXP(3),},
+    {.pattern = "SYSTem:COMMunicate:I2C:SEGment?", .callback = SCPI_I2cSegmentGet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:I2C:FREQuency", .callback = SCPI_I2cFreqSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:COMMunicate:I2C:FREQuency?", .callback = SCPI_I2cFreqGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:COMMunicate:I2C:SCAN?", .callback = SCPI_I2cScan, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:COMMunicate:I2C:TRANsfer?", .callback = SCPI_I2cTransfer, .tag = SCPI_MAXP(4),},
     // ADC
-    {.pattern = "MEASure:VOLTage:DC?", .callback = SCPI_ADCVoltageGet,},
-    {.pattern = "ENAble:VOLTage:DC", .callback = SCPI_ADCChanEnableSet,},
-    {.pattern = "ENAble:VOLTage:DC?", .callback = SCPI_ADCChanEnableGet,},
-    {.pattern = "CONFigure:ADC:SINGleend", .callback = SCPI_ADCChanSingleEndSet,},
-    {.pattern = "CONFigure:ADC:SINGleend?", .callback = SCPI_ADCChanSingleEndGet,},
-    {.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_ADCChanRangeSet,},
-    {.pattern = "CONFigure:ADC:RANGe?", .callback = SCPI_ADCChanRangeGet,},
-    {.pattern = "CONFigure:ADC:CHANnel", .callback = SCPI_ADCChanEnableSet,},
-    {.pattern = "CONFigure:ADC:CHANnel?", .callback = SCPI_ADCChanEnableGet,},
+    {.pattern = "MEASure:VOLTage:DC?", .callback = SCPI_ADCVoltageGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "ENAble:VOLTage:DC", .callback = SCPI_ADCChanEnableSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "ENAble:VOLTage:DC?", .callback = SCPI_ADCChanEnableGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:SINGleend", .callback = SCPI_ADCChanSingleEndSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "CONFigure:ADC:SINGleend?", .callback = SCPI_ADCChanSingleEndGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:RANGe", .callback = SCPI_ADCChanRangeSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:RANGe?", .callback = SCPI_ADCChanRangeGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:CHANnel", .callback = SCPI_ADCChanEnableSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "CONFigure:ADC:CHANnel?", .callback = SCPI_ADCChanEnableGet, .tag = SCPI_MAXP(1),},
     /* Capability framework — JSON? is the canonical source of truth.
      * APIVersion? is a fast pre-parse compat probe. See
      * Capabilities.h for the schema and evolution rules. */
-    {.pattern = "CONFigure:CAPabilities:APIVersion?", .callback = SCPI_CapabilitiesApiVersionGet,},
-    {.pattern = "CONFigure:CAPabilities:JSON?", .callback = SCPI_CapabilitiesJsonGet,},
+    {.pattern = "CONFigure:CAPabilities:APIVersion?", .callback = SCPI_CapabilitiesApiVersionGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:CAPabilities:JSON?", .callback = SCPI_CapabilitiesJsonGet, .tag = SCPI_MAXP(0),},
     // #907: respelled all-caps -- the node started lowercase, so it had an
     // EMPTY short form. An empty short form does NOT mean "only the full
     // spelling is ever legal": it means the node ALSO matches the EMPTY
@@ -11290,39 +11291,39 @@ static const scpi_command_t scpi_commands[] = {
     // See #907 for the proof that no letter-preserving respelling can give
     // this pair a distinct working short form (they differ only in their
     // last character, and a short form is always a prefix).
-    {.pattern = "CONFigure:ADC:CHANCALM", .callback = SCPI_ADCChanCalmSet,},
-    {.pattern = "CONFigure:ADC:CHANCALB", .callback = SCPI_ADCChanCalbSet,},
-    {.pattern = "CONFigure:ADC:CHANCALM?", .callback = SCPI_ADCChanCalmGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "CONFigure:ADC:CHANCALB?", .callback = SCPI_ADCChanCalbGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "CONFigure:ADC:SAVEcal", .callback = SCPI_ADCCalSave,},
-    {.pattern = "CONFigure:ADC:SAVEFcal", .callback = SCPI_ADCCalFSave,},
-    {.pattern = "CONFigure:ADC:LOADcal", .callback = SCPI_ADCCalLoad,},
-    {.pattern = "CONFigure:ADC:LOADFcal", .callback = SCPI_ADCCalFLoad,},
-    {.pattern = "CONFigure:ADC:USECal", .callback = SCPI_ADCUseCalSet,},
-    {.pattern = "CONFigure:ADC:USECal?", .callback = SCPI_ADCUseCalGet,},
-    {.pattern = "CONFigure:ADC:OBDiag", .callback = SCPI_ADCOnboardDiagSet,},
-    {.pattern = "CONFigure:ADC:OBDiag?", .callback = SCPI_ADCOnboardDiagGet,},
-    {.pattern = "CONFigure:ADC:THREshold", .callback = SCPI_ADCThresholdSet,},
-    {.pattern = "CONFigure:ADC:THREshold?", .callback = SCPI_ADCThresholdGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "CONFigure:ADC:THREshold:CLEar", .callback = SCPI_ADCThresholdClear, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "CONFigure:ADC:SAMC:DEDicated", .callback = SCPI_ADCSamcDedicatedSet,},
-    {.pattern = "CONFigure:ADC:SAMC:DEDicated?", .callback = SCPI_ADCSamcDedicatedGet,},
-    {.pattern = "CONFigure:ADC:SAMC:SHARed", .callback = SCPI_ADCSamcSharedSet,},
-    {.pattern = "CONFigure:ADC:SAMC:SHARed?", .callback = SCPI_ADCSamcSharedGet,},
+    {.pattern = "CONFigure:ADC:CHANCALM", .callback = SCPI_ADCChanCalmSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "CONFigure:ADC:CHANCALB", .callback = SCPI_ADCChanCalbSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "CONFigure:ADC:CHANCALM?", .callback = SCPI_ADCChanCalmGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:CHANCALB?", .callback = SCPI_ADCChanCalbGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:SAVEcal", .callback = SCPI_ADCCalSave, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:SAVEFcal", .callback = SCPI_ADCCalFSave, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:LOADcal", .callback = SCPI_ADCCalLoad, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:LOADFcal", .callback = SCPI_ADCCalFLoad, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:USECal", .callback = SCPI_ADCUseCalSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:USECal?", .callback = SCPI_ADCUseCalGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:OBDiag", .callback = SCPI_ADCOnboardDiagSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:OBDiag?", .callback = SCPI_ADCOnboardDiagGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:THREshold", .callback = SCPI_ADCThresholdSet, .tag = SCPI_MAXP(4),},
+    {.pattern = "CONFigure:ADC:THREshold?", .callback = SCPI_ADCThresholdGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:THREshold:CLEar", .callback = SCPI_ADCThresholdClear, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:SAMC:DEDicated", .callback = SCPI_ADCSamcDedicatedSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:SAMC:DEDicated?", .callback = SCPI_ADCSamcDedicatedGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:ADC:SAMC:SHARed", .callback = SCPI_ADCSamcSharedSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:ADC:SAMC:SHARed?", .callback = SCPI_ADCSamcSharedGet, .tag = SCPI_MAXP(0),},
     //
     // Voltage output precision
-    {.pattern = "CONFigure:VOLTage:PRECision", .callback = SCPI_SetDataPrecision,},
-    {.pattern = "CONFigure:VOLTage:PRECision?", .callback = SCPI_GetDataPrecision, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "CONFigure:VOLTage:SAVE", .callback = SCPI_SaveDataPrecision,},
-    {.pattern = "CONFigure:VOLTage:LOAD", .callback = SCPI_LoadDataPrecision,},
-    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_SetDeviceName,},          // #14
-    {.pattern = "SYSTem:DEVice:NAME?", .callback = SCPI_GetDeviceName,},
-    {.pattern = "SYSTem:DEVice:NAME:SAVE", .callback = SCPI_SaveDeviceName,},
-    {.pattern = "SYSTem:DEVice:NAME:LOAD", .callback = SCPI_LoadDeviceName,},
+    {.pattern = "CONFigure:VOLTage:PRECision", .callback = SCPI_SetDataPrecision, .tag = SCPI_MAXP(1),},
+    {.pattern = "CONFigure:VOLTage:PRECision?", .callback = SCPI_GetDataPrecision, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "CONFigure:VOLTage:SAVE", .callback = SCPI_SaveDataPrecision, .tag = SCPI_MAXP(0),},
+    {.pattern = "CONFigure:VOLTage:LOAD", .callback = SCPI_LoadDataPrecision, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_SetDeviceName, .tag = SCPI_MAXP(1),},          // #14
+    {.pattern = "SYSTem:DEVice:NAME?", .callback = SCPI_GetDeviceName, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DEVice:NAME:SAVE", .callback = SCPI_SaveDeviceName, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DEVice:NAME:LOAD", .callback = SCPI_LoadDeviceName, .tag = SCPI_MAXP(0),},
     //
     // DAC
-    {.pattern = "SOURce:VOLTage:LEVel", .callback = SCPI_DACVoltageSet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SOURce:VOLTage:LEVel?", .callback = SCPI_DACVoltageGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SOURce:VOLTage:LEVel", .callback = SCPI_DACVoltageSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
+    {.pattern = "SOURce:VOLTage:LEVel?", .callback = SCPI_DACVoltageGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     // #919: DAC calibration family was never implemented (getters fabricated
     // 1.0/0.0, setters/NVM ops silently no-opped). NOT IMPLEMENTED decision:
     // DAC7718 is NQ3-only hardware, not available to validate an implementation.
@@ -11352,7 +11353,7 @@ static const scpi_command_t scpi_commands[] = {
     // available on this bench to validate a real implementation.
     {.pattern = "CONFigure:DAC:USECal", .callback = SCPI_NotImplemented,},
     {.pattern = "CONFigure:DAC:USECal?", .callback = SCPI_NotImplemented,},
-    {.pattern = "CONFigure:DAC:UPDATE", .callback = SCPI_DACUpdate, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "CONFigure:DAC:UPDATE", .callback = SCPI_DACUpdate, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     //
     //    // SPI
     //    {.pattern = "OUTPut:SPI:WRIte", .callback = SCPI_NotImplemented, },
@@ -11360,108 +11361,108 @@ static const scpi_command_t scpi_commands[] = {
     // Streaming control — new SYST:STR:* namespace forms are canonical; legacy
     // SYSTem:Start/Stop/StreamData aliases kept for back-compat with existing
     // client libraries and user scripts (#311 round 3).
-    {.pattern = "SYSTem:STReam:START", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION,},
-    {.pattern = "SYSTem:STReam:START?", .callback = SCPI_GetStreamRate, .tag = SCPI_TAG_STREAM_OK,}, // #1007: readback for the stored rate; STOP does not revert it (deliberately, see the callback)
-    {.pattern = "SYSTem:STReam:STOP", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:STReam:DATA?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:StartStreamData", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION,},
-    {.pattern = "SYSTem:StopStreamData", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:StreamData?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:STReam:FORmat", .callback = SCPI_SetStreamFormat,}, // 0 = pb = default, 1 = text (json)
-    {.pattern = "SYSTem:STReam:FORmat?", .callback = SCPI_GetStreamFormat, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:STReam:INTerface", .callback = SCPI_SetStreamInterface,}, // 0=USB, 1=WiFi, 2=SD, 3=USB+SD
-    {.pattern = "SYSTem:STReam:INTerface?", .callback = SCPI_GetStreamInterface, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:STReam:STATS?", .callback = SCPI_GetStreamStats, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:STReam:STATS:CLEar", .callback = SCPI_ClearStreamStats, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:STReam:LOSS:THREshold", .callback = SCPI_SetLossThreshold,},
-    {.pattern = "SYSTem:STReam:LOSS:THREshold?", .callback = SCPI_GetLossThreshold,},
-    {.pattern = "SYSTem:STReam:LOSS:WINDow", .callback = SCPI_SetFlowWindow,},
-    {.pattern = "SYSTem:STReam:LOSS:WINDow?", .callback = SCPI_GetFlowWindow,},
-    {.pattern = "SYSTem:STReam:CONSumer:GRACe", .callback = SCPI_SetTransportGrace,},
-    {.pattern = "SYSTem:STReam:CONSumer:GRACe?", .callback = SCPI_GetTransportGrace,},
-    {.pattern = "SYSTem:STReam:LOSS:GRACe", .callback = SCPI_SetLossGrace,},  // #450
-    {.pattern = "SYSTem:STReam:LOSS:GRACe?", .callback = SCPI_GetLossGrace,},
-    {.pattern = "SYSTem:STReam:TEST:PATtern", .callback = SCPI_SetTestPattern,}, // 0=off, 1=counter, 2=midscale, 3=fullscale, 4=walking, 5=triangle, 6=sine
-    {.pattern = "SYSTem:STReam:TEST:PATtern?", .callback = SCPI_GetTestPattern,},
-    {.pattern = "SYSTem:STReam:BENCHmark", .callback = SCPI_SetBenchmarkMode,}, // 0=normal, 1=nocap, 2=pipeline (skip ADC)
-    {.pattern = "SYSTem:STReam:BENCHmark?", .callback = SCPI_GetBenchmarkMode,},
-    {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench, .tag = SCPI_TAG_SESSION,}, // <freq>,<duration_sec> — self-contained benchmark
-    {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate, .tag = SCPI_TAG_SESSION,}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
+    {.pattern = "SYSTem:STReam:START", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION | SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STReam:START?", .callback = SCPI_GetStreamRate, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),}, // #1007: readback for the stored rate; STOP does not revert it (deliberately, see the callback)
+    {.pattern = "SYSTem:STReam:STOP", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:DATA?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:StartStreamData", .callback = SCPI_StartStreaming, .tag = SCPI_TAG_SESSION | SCPI_MAXP(1),},
+    {.pattern = "SYSTem:StopStreamData", .callback = SCPI_StopStreaming, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:StreamData?", .callback = SCPI_IsStreaming, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:FORmat", .callback = SCPI_SetStreamFormat, .tag = SCPI_MAXP(1),}, // 0 = pb = default, 1 = text (json)
+    {.pattern = "SYSTem:STReam:FORmat?", .callback = SCPI_GetStreamFormat, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:INTerface", .callback = SCPI_SetStreamInterface, .tag = SCPI_MAXP(1),}, // 0=USB, 1=WiFi, 2=SD, 3=USB+SD
+    {.pattern = "SYSTem:STReam:INTerface?", .callback = SCPI_GetStreamInterface, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:STATS?", .callback = SCPI_GetStreamStats, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:STATS:CLEar", .callback = SCPI_ClearStreamStats, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:LOSS:THREshold", .callback = SCPI_SetLossThreshold, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STReam:LOSS:THREshold?", .callback = SCPI_GetLossThreshold, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:LOSS:WINDow", .callback = SCPI_SetFlowWindow, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STReam:LOSS:WINDow?", .callback = SCPI_GetFlowWindow, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:CONSumer:GRACe", .callback = SCPI_SetTransportGrace, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STReam:CONSumer:GRACe?", .callback = SCPI_GetTransportGrace, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:LOSS:GRACe", .callback = SCPI_SetLossGrace, .tag = SCPI_MAXP(1),},  // #450
+    {.pattern = "SYSTem:STReam:LOSS:GRACe?", .callback = SCPI_GetLossGrace, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:TEST:PATtern", .callback = SCPI_SetTestPattern, .tag = SCPI_MAXP(1),}, // 0=off, 1=counter, 2=midscale, 3=fullscale, 4=walking, 5=triangle, 6=sine
+    {.pattern = "SYSTem:STReam:TEST:PATtern?", .callback = SCPI_GetTestPattern, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:BENCHmark", .callback = SCPI_SetBenchmarkMode, .tag = SCPI_MAXP(1),}, // 0=normal, 1=nocap, 2=pipeline (skip ADC)
+    {.pattern = "SYSTem:STReam:BENCHmark?", .callback = SCPI_GetBenchmarkMode, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // <freq>,<duration_sec> — self-contained benchmark
+    {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
     // #377 iperf2 wire-rate benchmarks (TCP + UDP).  Refuse if streaming.
-    {.pattern = "SYSTem:WIFI:IPERF:TCPServer", .callback = SCPI_Iperf2_TcpServer,}, // [port=5001]
-    {.pattern = "SYSTem:WIFI:IPERF:TXBLast", .callback = SCPI_Iperf2_TxBlast,}, // <port>,<duration_s>  #399 workaround
-    {.pattern = "SYSTem:WIFI:IPERF:UDPServer", .callback = SCPI_Iperf2_UdpServer,}, // [port=5001]
-    {.pattern = "SYSTem:WIFI:IPERF:TCPClient", .callback = SCPI_Iperf2_TcpClient,}, // <ip>,[port=5001],[dur_s=10]
-    {.pattern = "SYSTem:WIFI:IPERF:UDPClient", .callback = SCPI_Iperf2_UdpClient,}, // <ip>,[port=5001],[dur_s=10]
-    {.pattern = "SYSTem:WIFI:IPERF:STOP", .callback = SCPI_Iperf2_Stop,},
-    {.pattern = "SYSTem:WIFI:IPERF:STATs?", .callback = SCPI_Iperf2_Stats,},
-    {.pattern = "SYSTem:WIFI:IPERF:DIAGnostics?", .callback = SCPI_Iperf2_Diag,}, // #399
-    {.pattern = "SYSTem:WIFI:IPERF:MAXPending", .callback = SCPI_Iperf2_SetMaxPending,}, // #399 throttle (0=default, 1-4)
-    {.pattern = "SYSTem:WIFI:IPERF:MAXPending?", .callback = SCPI_Iperf2_GetMaxPending,},
-    {.pattern = "SYSTem:WIFI:IPERF:AUTOReset", .callback = SCPI_Iperf2_SetAutoReset,}, // #399 auto-HRESet on stop
-    {.pattern = "SYSTem:WIFI:IPERF:AUTOReset?", .callback = SCPI_Iperf2_GetAutoReset,},
+    {.pattern = "SYSTem:WIFI:IPERF:TCPServer", .callback = SCPI_Iperf2_TcpServer, .tag = SCPI_MAXP(1),}, // [port=5001]
+    {.pattern = "SYSTem:WIFI:IPERF:TXBLast", .callback = SCPI_Iperf2_TxBlast, .tag = SCPI_MAXP(2),}, // <port>,<duration_s>  #399 workaround
+    {.pattern = "SYSTem:WIFI:IPERF:UDPServer", .callback = SCPI_Iperf2_UdpServer, .tag = SCPI_MAXP(1),}, // [port=5001]
+    {.pattern = "SYSTem:WIFI:IPERF:TCPClient", .callback = SCPI_Iperf2_TcpClient, .tag = SCPI_MAXP(3),}, // <ip>,[port=5001],[dur_s=10]
+    {.pattern = "SYSTem:WIFI:IPERF:UDPClient", .callback = SCPI_Iperf2_UdpClient, .tag = SCPI_MAXP(3),}, // <ip>,[port=5001],[dur_s=10]
+    {.pattern = "SYSTem:WIFI:IPERF:STOP", .callback = SCPI_Iperf2_Stop, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:WIFI:IPERF:STATs?", .callback = SCPI_Iperf2_Stats, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:WIFI:IPERF:DIAGnostics?", .callback = SCPI_Iperf2_Diag, .tag = SCPI_MAXP(0),}, // #399
+    {.pattern = "SYSTem:WIFI:IPERF:MAXPending", .callback = SCPI_Iperf2_SetMaxPending, .tag = SCPI_MAXP(1),}, // #399 throttle (0=default, 1-4)
+    {.pattern = "SYSTem:WIFI:IPERF:MAXPending?", .callback = SCPI_Iperf2_GetMaxPending, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:WIFI:IPERF:AUTOReset", .callback = SCPI_Iperf2_SetAutoReset, .tag = SCPI_MAXP(1),}, // #399 auto-HRESet on stop
+    {.pattern = "SYSTem:WIFI:IPERF:AUTOReset?", .callback = SCPI_Iperf2_GetAutoReset, .tag = SCPI_MAXP(0),},
     // Dynamic memory configuration
-    {.pattern = "SYSTem:MEMory:SD:BUFfer", .callback = SCPI_SetMemSdBuf,},
-    {.pattern = "SYSTem:MEMory:SD:BUFfer?", .callback = SCPI_GetMemSdBuf,},
-    {.pattern = "SYSTem:MEMory:WIFI:BUFfer", .callback = SCPI_SetMemWifiBuf,},
-    {.pattern = "SYSTem:MEMory:WIFI:BUFfer?", .callback = SCPI_GetMemWifiBuf,},
-    {.pattern = "SYSTem:MEMory:USB:BUFfer", .callback = SCPI_SetMemUsbBuf,},
-    {.pattern = "SYSTem:MEMory:USB:BUFfer?", .callback = SCPI_GetMemUsbBuf,},
-    {.pattern = "SYSTem:MEMory:SAMPle:POOL", .callback = SCPI_SetMemSamplePool,},
-    {.pattern = "SYSTem:MEMory:SAMPle:POOL?", .callback = SCPI_GetMemSamplePool,},
-    {.pattern = "SYSTem:MEMory:ENCoder:BUFfer", .callback = SCPI_SetMemEncoderBuf,},
-    {.pattern = "SYSTem:MEMory:ENCoder:BUFfer?", .callback = SCPI_GetMemEncoderBuf,},
-    {.pattern = "SYSTem:MEMory:FREE?", .callback = SCPI_GetMemFree,},
-    {.pattern = "SYSTem:MEMory:AUTO", .callback = SCPI_MemAutoBalance,},
-    {.pattern = "SYSTem:MEMory:RESet", .callback = SCPI_MemReset,},
-    {.pattern = "SYSTem:MEMory:STACk?", .callback = SCPI_GetStackStats,},
+    {.pattern = "SYSTem:MEMory:SD:BUFfer", .callback = SCPI_SetMemSdBuf, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:MEMory:SD:BUFfer?", .callback = SCPI_GetMemSdBuf, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:WIFI:BUFfer", .callback = SCPI_SetMemWifiBuf, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:MEMory:WIFI:BUFfer?", .callback = SCPI_GetMemWifiBuf, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:USB:BUFfer", .callback = SCPI_SetMemUsbBuf, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:MEMory:USB:BUFfer?", .callback = SCPI_GetMemUsbBuf, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:SAMPle:POOL", .callback = SCPI_SetMemSamplePool, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:MEMory:SAMPle:POOL?", .callback = SCPI_GetMemSamplePool, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:ENCoder:BUFfer", .callback = SCPI_SetMemEncoderBuf, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:MEMory:ENCoder:BUFfer?", .callback = SCPI_GetMemEncoderBuf, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:FREE?", .callback = SCPI_GetMemFree, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:AUTO", .callback = SCPI_MemAutoBalance, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:RESet", .callback = SCPI_MemReset, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:MEMory:STACk?", .callback = SCPI_GetStackStats, .tag = SCPI_MAXP(0),},
     //
-    {.pattern = "SYSTem:STORage:SD:FILE", .callback = SCPI_StorageSDLoggingSet,},
-    {.pattern = "SYSTem:STORage:SD:FILE?", .callback = SCPI_StorageSDLoggingGet,},   /* #1176 */
-    {.pattern = "SYSTem:STORage:SD:GET", .callback = SCPI_StorageSDGetData},
-    {.pattern = "SYSTem:STORage:SD:CRC", .callback = SCPI_StorageSDCrcStart,},
-    {.pattern = "SYSTem:STORage:SD:CRC?", .callback = SCPI_StorageSDCrcGet,},
-    {.pattern = "SYSTem:STORage:SD:LISt?", .callback = SCPI_StorageSDListDir},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet,},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus:MISOFight?", .callback = SCPI_DiagSpiBusMisoFightGet,},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet,},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:DIAGnostic:ADC?", .callback = SCPI_DiagADCGet,},
-    {.pattern = "SYSTem:STORage:SD:ENAble", .callback = SCPI_StorageSDEnableSet},
-    {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet, .tag = SCPI_TAG_STREAM_OK,},
+    {.pattern = "SYSTem:STORage:SD:FILE", .callback = SCPI_StorageSDLoggingSet, .tag = SCPI_MAXP(3),},
+    {.pattern = "SYSTem:STORage:SD:FILE?", .callback = SCPI_StorageSDLoggingGet, .tag = SCPI_MAXP(0),},   /* #1176 */
+    {.pattern = "SYSTem:STORage:SD:GET", .callback = SCPI_StorageSDGetData, .tag = SCPI_MAXP(3),},
+    {.pattern = "SYSTem:STORage:SD:CRC", .callback = SCPI_StorageSDCrcStart, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STORage:SD:CRC?", .callback = SCPI_StorageSDCrcGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:LISt?", .callback = SCPI_StorageSDListDir, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus:MISOFight?", .callback = SCPI_DiagSpiBusMisoFightGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIAGnostic:ADC?", .callback = SCPI_DiagADCGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:ENAble", .callback = SCPI_StorageSDEnableSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     /* #981: BENCH/TEST-ONLY fault injection -- arms a one-shot that forces
      * ONE SD write, issued during the NEXT teardown drain, to fail (gated on
      * currentProcessState == UNMOUNT_DISK; an ordinary or rotation-drain
      * write can never take the arm), so the write-failure accounting paths
      * can be regression-tested without running the card out of space. Ships
      * in every build, same as SYST:STR:BENCHmark above; see SCPIStorageSD.c. */
-    {.pattern = "SYSTem:STORage:SD:FAILNext", .callback = SCPI_StorageSDFailNextSet},
-    {.pattern = "SYSTem:STORage:SD:FAILNext?", .callback = SCPI_StorageSDFailNextGet},
-    {.pattern = "SYSTem:STORage:SD:DELete", .callback = SCPI_StorageSDDelete},
-    {.pattern = "SYSTem:STORage:SD:FORmat", .callback = SCPI_StorageSDFormat},
-    {.pattern = "SYSTem:STORage:SD:FORmat?", .callback = SCPI_StorageSDFormatQuery},
-    {.pattern = "SYSTem:STORage:SD:BENCHmark", .callback = SCPI_StorageSDBenchmark},
-    {.pattern = "SYSTem:STORage:SD:BENCHmark?", .callback = SCPI_StorageSDBenchmarkQuery},
-    {.pattern = "SYSTem:STORage:SD:DIRectory", .callback = SCPI_StorageSDDirectorySet},   /* #799 */
-    {.pattern = "SYSTem:STORage:SD:DIRectory?", .callback = SCPI_StorageSDDirectoryGet},  /* #799 */
-    {.pattern = "SYSTem:STORage:SD:MAXSize", .callback = SCPI_StorageSDMaxSizeSet},
-    {.pattern = "SYSTem:STORage:SD:MAXSize?", .callback = SCPI_StorageSDMaxSizeGet, .tag = SCPI_TAG_STREAM_OK,},
-    {.pattern = "SYSTem:STORage:SD:MINFree", .callback = SCPI_StorageSDMinFreeSet},   // #498
-    {.pattern = "SYSTem:STORage:SD:MINFree?", .callback = SCPI_StorageSDMinFreeGet},  // #498
-    {.pattern = "SYSTem:STORage:SD:SPACe?", .callback = SCPI_StorageSDSpaceGet},
-    {.pattern = "SYSTem:STORage:SD:ABORt", .callback = SCPI_StorageSDAbort},
-    {.pattern = "SYSTem:STORage:SD:PROTect", .callback = SCPI_StorageSDProtectSet,},   /* #1217 */
-    {.pattern = "SYSTem:STORage:SD:PROTect?", .callback = SCPI_StorageSDProtectGet,},  /* #1217 */
-    {.pattern = "SYSTem:STORage:SD:INFO?", .callback = SCPI_StorageSDInfo},
+    {.pattern = "SYSTem:STORage:SD:FAILNext", .callback = SCPI_StorageSDFailNextSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STORage:SD:FAILNext?", .callback = SCPI_StorageSDFailNextGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:DELete", .callback = SCPI_StorageSDDelete, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STORage:SD:FORmat", .callback = SCPI_StorageSDFormat, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:FORmat?", .callback = SCPI_StorageSDFormatQuery, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:BENCHmark", .callback = SCPI_StorageSDBenchmark, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:STORage:SD:BENCHmark?", .callback = SCPI_StorageSDBenchmarkQuery, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:DIRectory", .callback = SCPI_StorageSDDirectorySet, .tag = SCPI_MAXP(1),},   /* #799 */
+    {.pattern = "SYSTem:STORage:SD:DIRectory?", .callback = SCPI_StorageSDDirectoryGet, .tag = SCPI_MAXP(0),},  /* #799 */
+    {.pattern = "SYSTem:STORage:SD:MAXSize", .callback = SCPI_StorageSDMaxSizeSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STORage:SD:MAXSize?", .callback = SCPI_StorageSDMaxSizeGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:MINFree", .callback = SCPI_StorageSDMinFreeSet, .tag = SCPI_MAXP(1),},   // #498
+    {.pattern = "SYSTem:STORage:SD:MINFree?", .callback = SCPI_StorageSDMinFreeGet, .tag = SCPI_MAXP(0),},  // #498
+    {.pattern = "SYSTem:STORage:SD:SPACe?", .callback = SCPI_StorageSDSpaceGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:ABORt", .callback = SCPI_StorageSDAbort, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:PROTect", .callback = SCPI_StorageSDProtectSet, .tag = SCPI_MAXP(1),},   /* #1217 */
+    {.pattern = "SYSTem:STORage:SD:PROTect?", .callback = SCPI_StorageSDProtectGet, .tag = SCPI_MAXP(0),},  /* #1217 */
+    {.pattern = "SYSTem:STORage:SD:INFO?", .callback = SCPI_StorageSDInfo, .tag = SCPI_MAXP(0),},
     // DIO debug probe framework
-    {.pattern = "SYSTem:DIOProbe:MODE", .callback = SCPI_DioProbeModeSet,},
-    {.pattern = "SYSTem:DIOProbe:MODE?", .callback = SCPI_DioProbeModeGet,},
-    {.pattern = "SYSTem:DIOProbe:ROUTe", .callback = SCPI_DioProbeMap,},
-    {.pattern = "SYSTem:DIOProbe:CLEar", .callback = SCPI_DioProbeClear,},
-    {.pattern = "SYSTem:DIOProbe:CLEar:ALL", .callback = SCPI_DioProbeClearAll,},
-    {.pattern = "SYSTem:DIOProbe:PIPELine", .callback = SCPI_DioProbePipeline,},
-    {.pattern = "SYSTem:DIOProbe:LIST?", .callback = SCPI_DioProbeList,},
-    {.pattern = "SYSTem:WINC:GATE?", .callback = SCPI_WincGateQ,},
+    {.pattern = "SYSTem:DIOProbe:MODE", .callback = SCPI_DioProbeModeSet, .tag = SCPI_MAXP(2),},
+    {.pattern = "SYSTem:DIOProbe:MODE?", .callback = SCPI_DioProbeModeGet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:DIOProbe:ROUTe", .callback = SCPI_DioProbeMap, .tag = SCPI_MAXP(3),},
+    {.pattern = "SYSTem:DIOProbe:CLEar", .callback = SCPI_DioProbeClear, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:DIOProbe:CLEar:ALL", .callback = SCPI_DioProbeClearAll, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIOProbe:PIPELine", .callback = SCPI_DioProbePipeline, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:DIOProbe:LIST?", .callback = SCPI_DioProbeList, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:WINC:GATE?", .callback = SCPI_WincGateQ, .tag = SCPI_MAXP(0),},
     // FreeRTOS
     //{.pattern = "SYSTem:OS:Stats?",           .callback = SCPI_GetFreeRtosStats,},
     // Testing
@@ -11681,6 +11682,14 @@ size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn
      * written to the wire in between to tell the two apart. */
     if (context->pending_delimiter) {
         context->pending_delimiter = FALSE;
+        /* #1400: after a multi-line reply whose last line is still open
+         * (line_multiline, types.h), the separator starts a line of its own,
+         * the shape every self-terminating multi-line writer already gives.
+         * The caller's SCPI_TrackLineOpen() clears line_multiline after. */
+        if (context->line_open && context->line_multiline) {
+            return SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING ";",
+                                       sizeof(SCPI_LINE_ENDING ";") - 1u);
+        }
         return SCPI_WriteWithRetry(writeFn, ";", 1);
     }
     return 0;
@@ -11706,9 +11715,13 @@ void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
          * SD:LISt? bypass entry-flush on a unit with no predecessor. */
         if (delimiterFlushed) {
             context->line_open = TRUE;
+            context->line_multiline = FALSE;   /* #1400: the ';' is on a new line */
         }
         return;
     }
+    /* #1400: after any write the open line, if there is one, is no longer
+     * the last line of a multi-line reply left open by SD:LISt? (types.h). */
+    context->line_multiline = FALSE;
     /* #1115 round 10: this unit has written payload (types.h, unit_output).
      * A flushed separator alone is not recorded above: it opens the line by
      * itself, which is all unit_output is used to decide. */
@@ -11837,6 +11850,17 @@ static bool SCPI_DispatchUncounted(const scpi_t * context) {
 scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
     const scpi_command_t * const cmd = context->param_list.cmd;
 
+    /* #1401: more parameters than the row's callback can read is refused here,
+     * before the callback stages any of them, and before the gate below, so a
+     * refusal is never counted in flight and owes no Exit. The count is
+     * libscpi's own, made by its lexer for this unit (parser.c,
+     * scpiParser_parseAllProgramData). Pushing the error sets cmd_error, so
+     * processCommand does not add a second -108. */
+    if (SCPI_ParamCountRefused(cmd->tag,
+                               context->parser_state.numberOfParameters)) {
+        SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);
+        return FALSE;
+    }
     if (SCPI_DispatchUncounted(context)) {
         return TRUE;
     }

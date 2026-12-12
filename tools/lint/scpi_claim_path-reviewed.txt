@@ -1,0 +1,10 @@
+# Claim-taking functions whose shape scpi_claim_path.py cannot recognise,
+# reviewed by a person (#896). Every function that calls
+# Streaming_BeginConfigChange() / Streaming_EndConfigChange() must have the one
+# recognised shape (see the checker) or be listed here, so an unrecognised
+# shape fails closed instead of passing on reasoning the checker does not have.
+#
+# Format: `FUNCTION -- why it is safe`. The reason is required. An entry for a
+# function that no longer takes the claim is itself a failure.
+
+SCPI_RestoreIdleSdBuffers -- not a command callback: SD:BENCHmark's idle restore. It returns true BEFORE the take when no restore is due, refuses (returns false) when the take fails, and between the one take and the one release it has no return or goto (its drain loop leaves only by break). After the release it lowers the SCPI command gate it raised inside the claim and returns ok. Reviewed 2026-12-11 for #896.
