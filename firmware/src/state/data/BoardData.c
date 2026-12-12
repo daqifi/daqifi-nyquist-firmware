@@ -18,6 +18,11 @@
 
 tBoardData __attribute__((coherent)) g_BoardData;
 
+bool BoardData_AInLatestConverted(size_t index) {
+    return (index < (size_t)MAX_AIN_CHANNEL) &&
+           (g_BoardData.AInLatestConverted[index] != 0u);
+}
+
 void InitializeBoardData(tBoardData* boardData) {
     // Initialize variable to known state
     memset(&g_BoardData, 0, sizeof (g_BoardData));
@@ -29,6 +34,9 @@ void InitializeBoardData(tBoardData* boardData) {
 
     memset(&boardData->AInLatest, 0, sizeof (AInSampleArray));
     boardData->AInLatest.Size = MAX_AIN_CHANNEL;
+    // #1443(b): no slot has been converted yet. Explicit, not left to the
+    // whole-struct memset above: init must reset retained state itself.
+    memset(boardData->AInLatestConverted, 0, sizeof (boardData->AInLatestConverted));
     // Use streaming buffer pool memory for sample pool (no heap fragmentation)
     {
         void* poolMem = NULL;
@@ -185,15 +193,21 @@ void BoardData_Set(
                 // channels) and task context (MC12bADC_EosInterruptTask for
                 // T1 user + monitoring channels after #292). Use the
                 // matching FreeRTOS critical-section primitive per context.
+                // #1443(b): mark the slot converted in the SAME section as the
+                // copy (ISR branch: the FromISR form), so a reader that sees
+                // the flag set sees a complete sample. One byte store, no
+                // call, nothing that can block or log.
                 if (uxInterruptNesting != 0u) {
                     UBaseType_t uxSaved = taskENTER_CRITICAL_FROM_ISR();
                     memcpy(&g_BoardData.AInLatest.Data[index],
                            pSetValue, sizeof(AInSample));
+                    g_BoardData.AInLatestConverted[index] = 1u;
                     taskEXIT_CRITICAL_FROM_ISR(uxSaved);
                 } else {
                     taskENTER_CRITICAL();
                     memcpy(&g_BoardData.AInLatest.Data[index],
                            pSetValue, sizeof(AInSample));
+                    g_BoardData.AInLatestConverted[index] = 1u;
                     taskEXIT_CRITICAL();
                 }
             }

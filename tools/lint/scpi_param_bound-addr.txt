@@ -1,0 +1,14 @@
+# scpi_param_bound.py: reviewed places that take the address of a READER (a
+# function that can reach SCPI_Parameter) other than by calling it. A call
+# through such an address is invisible to the bound, so each entry is a
+# person's claim, with its reason directly above it, that the call can never
+# read parameters of a command whose callback is running. Entry: `taker target`.
+# An entry here also stops the taker counting as a reader through that name.
+
+# The USB console's microrl execute handler: microrl calls it with one
+# completed input line, which it hands to SCPI_Input. Whatever it reads are the
+# parameters of THAT line, parsed afresh -- never the parameters of a command
+# already being dispatched, whose refusal was decided before its callback ran.
+UsbCdc_Initialize microrl_commandComplete
+# The TCP console's microrl execute handler; same as the USB console's above.
+ConsoleInit microrl_commandComplete
