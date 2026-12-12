@@ -72,6 +72,96 @@ table row is tagged:
   releases a counted echo after. `tools/lint/scpi_wiki_sync.py` compares the wiki's
   "Allowed while streaming" table with the tags.
 
+#### Parameter maximum (`SCPI_MAXP`, #1401)
+
+Every table row's `.tag` carries `SCPI_MAXP(n)`, the most parameters its
+callback can read. `SCPI_DispatchEnter` refuses a program unit carrying more,
+with **`-108`**, **before** the callback runs and before the mid-stream gate,
+so nothing is staged, a query sends no reply, and the refusal is never counted
+in flight. libscpi's own `-108` came only after the callback, by which time a
+setter had staged its first value. The count is libscpi's
+(`parser_state.numberOfParameters`, per unit); `-1` (a list that does not lex,
+such as one ending in a comma) is left to the callback as before. A row with no
+`SCPI_MAXP` is unchecked. **`SCPI_NotImplemented` placeholder rows carry none,
+by rule**: they read and change nothing, so they keep their documented `-200`
+"registered but not implemented" answer and `SYSTem:LOG?` line (#806) whatever
+parameters are sent.
+
+- **`n` is computed, never written by hand.** After adding a command, or
+  changing what a callback reads, run
+  `python3 tools/lint/scpi_param_bound.py --write`; CI
+  (`scpi-param-bound.yml`) fails when a row's `n` differs from the bound.
+  The bound is the number of `SCPI_Parameter` calls the callback can reach
+  (every `SCPI_Param*` reader calls it once), so it is never below what the
+  callback can read: a valid command is never refused, at worst a branchy
+  callback is lenient on one branch. A probe for one extra parameter
+  (`spi_RejectTrailingParam`, `SCPI_LANNoFurtherParameter`, SD:GET's) counts
+  as a read, so exactly one extra parameter still reaches it.
+- **The checker is fail-closed.** It models a small part of C exactly and
+  refuses to guess at the rest. A *reader* is a function whose body, macros
+  expanded, names `SCPI_Parameter`, raw program data or another reader; every
+  other function reads nothing. A macro is expanded where it names a reader,
+  or holds a loop or `goto` that can repeat the code after it (a `for` left
+  open, as in `#define REPEAT(n) for (...)`), so a hidden loop is still a
+  loop. Readers are followed through direct calls,
+  and through a runner (`SCPI_MemRunClaimed(context, Body, ...)`) once per
+  time the runner calls its function pointer. A reader's `scpi_t*` parameter
+  must be given a **bare** context name. What the context is stored in,
+  compared with or cast to elsewhere does not matter, because a read through
+  any copy must hand that copy to a reader, and that hand-off is refused.
+- **Unanalysable callbacks** need a person, and must be listed with a reason in
+  `tools/lint/scpi_param_bound-unchecked.txt`. The entry is either `PATTERN`
+  (no `SCPI_MAXP`, so the row is unchecked as before #1401) or `PATTERN = n`
+  (a reviewed maximum the row must declare, at most `SCPI_MAXP_LIMIT`). A
+  callback is unanalysable when
+  its call graph holds:
+  - a read in a loop (braced or not, `do` -- its `while` condition included
+    -- or a backward `goto`);
+  - recursion through a reader;
+  - a reader's `scpi_t*` parameter given an alias, a cast, a stored copy, a
+    member, a global or a conditional instead of a bare context name;
+  - a reader's address taken other than as a countable runner argument;
+  - a call through a command's `callback` (a re-entrant dispatch);
+  - a macro that cannot be expanded exactly (several definitions, `#`/`##`
+    near a reader name, varargs).
+  None are unanalysable today. A callback that reads libscpi's raw program
+  data must be reviewed and listed in `tools/lint/scpi_param_bound-raw.txt`
+  (SD:GET is).
+- **A lexical census runs first** and fails closed. It reads the SCPI
+  translation units (files defining a reader or naming `scpi_t`) and the
+  headers they include, and refuses:
+  - a `#define` that renames a statement keyword (`#define WHILE while`),
+    names the parameter API outside libscpi, or aliases a reader
+    (`#define READ_INT SCPI_ParamInt32`);
+  - any `##` with an identifier operand in a macro SCPI code invokes,
+    directly or through other macros (GNU `, ##__VA_ARGS__` is not a paste);
+  - a `scpi_command_t` table other than `scpi_commands[]`;
+  - a context handed to anything but a function the bound can follow. The
+    reviewed exceptions are libscpi's transport interface
+    (`context->interface->write/flush/error/control/reset`),
+    `memset`/`memcpy`/`memmove`, and the dispatcher's `callback` call.
+  Type and storage aliases (`portCHAR char`) are allowed: they cannot repeat
+  or hide code. On the tree it reads 18 translation units and 257 files and
+  finds nothing; the checker prints that coverage on every run.
+- **What the whole table must hold.** The model rests on facts the checker
+  also enforces:
+  - `SCPI_Parameter` is only ever called with a context, and its address is
+    never taken;
+  - a command's `callback` is only compared, and no `callback` member is
+    called with a context, except in libscpi's dispatcher;
+  - `.callback = X` names a reader only inside the command table itself;
+  - no file the checker cannot read as C names a reader or `scpi_t`;
+  - no reader's address is taken outside the command table and countable
+    runner arguments, except the reviewed entries in
+    `tools/lint/scpi_param_bound-addr.txt`. Those are the two console line
+    handlers: each dispatches a new input line, never the parameters of a
+    command already running.
+- **Encoding:** bits 8-11 of `.tag` hold `n + 1` (0 = no maximum);
+  `SCPI_GatePassesUncounted` reads only bits 0-2, and `_Static_assert`s in
+  `SCPIGateValue.h` keep the fields apart (`SCPI_MAXP_LIMIT` 14).
+  `tests/host/check_1401_param_bound.py` runs the real hooks behind the real
+  libscpi and checks that no maximum changes a gate decision.
+
 #### Config-change claim-path gate
 
 `tools/lint/scpi_claim_path.py` (CI: `.github/workflows/scpi-claim-path.yml`)
