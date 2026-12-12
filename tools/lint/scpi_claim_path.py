@@ -2692,10 +2692,13 @@ def self_test_claims():
              lambda f: f.replace(head, head + "    {.pattern = NULL, .callback = NULL},\n", 1),
              "unreadable row(s)"),
             ("a positional element overriding PRECision's callback",
-             lambda f: f.replace(
-                 '{.pattern = "CONFigure:VOLTage:PRECision", .callback = SCPI_SetDataPrecision,}',
+             # The row may carry a `.tag` (#1442's SCPI_MAXP): match it with or
+             # without one, so the scenario does not go inert when a tag is added.
+             lambda f: re.sub(
+                 r'\{\.pattern = "CONFigure:VOLTage:PRECision", '
+                 r'\.callback = SCPI_SetDataPrecision,(?: \.tag = [^}]*)?\}',
                  '{.callback = SCPI_SetDataPrecision, .pattern = "CONFigure:VOLTage:PRECision",'
-                 ' SCPI_GetDataPrecision}', 1),
+                 ' SCPI_GetDataPrecision}', f, count=1),
              "unreadable row(s)")):
         cut = dict(scpi)
         cut[if_p] = edit(flat_if)
