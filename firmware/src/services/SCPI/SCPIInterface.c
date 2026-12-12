@@ -5166,6 +5166,9 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
      * survived without loss); bytes of a previous opener's reply discarded at
      * a port reopen; and the port opens that discarded one. */
     scpi_printf(context, "UsbHostHaltClears=%lu\r\n", (unsigned long)UsbCdc_GetHostHaltClears());
+    /* fw#1455: the same on the data OUT endpoint (the host resetting its OUT
+     * pipe). Counted only; the vendor RX clear path is unchanged. */
+    scpi_printf(context, "UsbHostRxHaltClears=%lu\r\n", (unsigned long)UsbCdc_GetHostRxHaltClears());
     scpi_printf(context, "UsbWriteDropBytes=%llu\r\n", (unsigned long long)UsbCdc_GetWriteDropBytes());
     scpi_printf(context, "UsbReopenAborts=%lu\r\n", (unsigned long)UsbCdc_GetReopenAborts());
     {

@@ -164,7 +164,7 @@ Watch for "Program Succeeded". Flags: `-M` = program mode, `-OL` = use loaded me
 | MCU device target | `PIC32MZ2048EFM144` | Pass to ipecmd as `-P32MZ2048EFM144` (no `PIC` prefix; see the ipecmd gotchas above) |
 | Serial port (USB CDC) | your lane's COM port, from the registry | No usbipd on this station, so no `/dev/ttyACMn`: use Windows `python.exe` or `bench serial` (asserts DTR). The board has no USB iSerial: **verify by the `*IDN?` serial**, never by port number. |
 | Bench WiFi AP | SSID and credentials in `~/.daqifi.env` (chmod 600) | Never commit either. |
-| Bench PC iperf2 | `C:\Users\User\Downloads\iperf-2.2.1-win64.exe` | Run `-s -p 5002 -i 1`; redirect stdout to `C:\temp\iperf2.log` for log-side correlation |
+| Bench PC iperf2 receiver | `C:\Users\User\iperf2_server.py` (a minimal Python iperf2 TCP receiver; port is its first argument, default 5001). **No iperf2 executable was found on this station** (user profile, Program Files, `C:\temp` and `PATH` searched 2026-12-11); an earlier revision of this row named `C:\Users\User\Downloads\iperf-2.2.1-win64.exe`, which does not exist. | Its socket timeout is 0.5 s and a timeout ENDS the session, so a stall longer than that cuts a run short -- use a receiver with a longer idle tolerance for a full-length measurement. Device side: `SYSTem:WIFI:IPERF:TCPClient "<pc>",<port>,<seconds>` -- the host must be QUOTED (bare gives `-101`) -- then, per the quiescence rule, one `SYSTem:WIFI:IPERF:STATs?` after the run. |
 
 #### ⚠️ Device verification protocol — ALWAYS run before SCPI tests
 
