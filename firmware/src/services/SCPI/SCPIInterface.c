@@ -11442,7 +11442,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:FORmat", .callback = SCPI_StorageSDFormat, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STORage:SD:FORmat?", .callback = SCPI_StorageSDFormatQuery, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STORage:SD:BENCHmark", .callback = SCPI_StorageSDBenchmark, .tag = SCPI_MAXP(2),},
-    {.pattern = "SYSTem:STORage:SD:BENCHmark?", .callback = SCPI_StorageSDBenchmarkQuery, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:STORage:SD:BENCHmark?", .callback = SCPI_StorageSDBenchmarkQuery, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:STORage:SD:DIRectory", .callback = SCPI_StorageSDDirectorySet, .tag = SCPI_MAXP(1),},   /* #799 */
     {.pattern = "SYSTem:STORage:SD:DIRectory?", .callback = SCPI_StorageSDDirectoryGet, .tag = SCPI_MAXP(0),},  /* #799 */
     {.pattern = "SYSTem:STORage:SD:MAXSize", .callback = SCPI_StorageSDMaxSizeSet, .tag = SCPI_MAXP(1),},

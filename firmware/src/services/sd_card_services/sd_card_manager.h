@@ -366,6 +366,38 @@ extern "C" {
     bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs);
 
     /**
+     * @brief #1336: the path of the file a WRITE session has open, as
+     * SD:LISt? spells it, with the part counter and the session-end generation
+     * observed at the same instant.
+     *
+     * @return false (out = "") when no path is set or it does not fit outLen;
+     *         a path is never truncated. counter and sessionEndGen are always
+     *         written.
+     */
+    bool sd_card_manager_GetWriteFile(char *out, size_t outLen,
+                                      uint32_t *counter, uint32_t *sessionEndGen);
+
+    /**
+     * @brief #1336: the part counter the most recent session ended with, the
+     * session-end generation, and the write-arm count at that end, read
+     * together.
+     */
+    void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen,
+                                       uint32_t *armSeq);
+
+    /**
+     * @brief #1336: the number of the last PLAIN write arm (the arm count
+     * just after it). Only SD:BENCHmark arms a plain write, one at a time, so
+     * the benchmark reads its own arm's number here after arming. Equal to a
+     * later GetSessionEnd() armSeq means no other write was armed between.
+     */
+    uint32_t sd_card_manager_GetPlainArmSeq(void);
+
+    /* #1336 (#1451 audit r4): bytes WriteToBuffer has accepted from every
+     * caller since boot, modulo 2^32 -- compare differences only. */
+    uint32_t sd_card_manager_GetAcceptedBytes(void);
+
+    /**
      * @brief Gets the result of the last completed operation.
      *
      * @return true if last operation succeeded, false if it failed

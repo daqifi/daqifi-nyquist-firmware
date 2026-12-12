@@ -33,6 +33,7 @@
 #include "Util/SdManifest.h"
 #include "Util/SdDefaultName.h"   /* #1426: SdFile_DefaultRestorable */
 #include "Util/SdReplyFraming.h"   /* #1399: listing timeout framing */
+#include "Util/SdBenchReport.h"    /* #1336: BENCH? 1 reports the file */
 #include "Util/SdOperand.h"        /* #1386: operand limit + path rules */
 #include "services/streaming.h"
 #include "SCPIInterface.h"
@@ -1039,6 +1040,15 @@ typedef struct {
  * it in a register. volatile does NOT make the read-modify-write atomic —
  * the claim still takes a critical section (#736). */
 static volatile SDBenchmarkResults_t gSDBenchmarkResults = {0};
+
+/* #1336: the file the last completed benchmark wrote, as SD:LISt? spells it,
+ * and how many files the run produced. "" and 0 whenever the firmware cannot
+ * vouch for them (Util/SdBenchReport.h lists the cases). Not volatile and not
+ * in gSDBenchmarkResults, so it can be copied with memcpy: every write and
+ * every read that a query acts on is inside a critical section instead,
+ * together with resultAvailable. */
+static char gSDBenchmarkPath[SD_BENCH_PATH_MAX + 1U];
+static uint32_t gSDBenchmarkParts = 0U;
 
 /* #958: what actually makes the benchmark's scratch filename unique within
  * one boot. The FreeRTOS tick alone cannot -- it is 32-bit and wraps after
@@ -2609,10 +2619,18 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
     savedLogFile[sizeof(savedLogFile) - 1] = '\0';
 
     // Initialize benchmark results (owner-only — see the ordering note above)
+    /* #1336: one critical section, flag first. The numbers used to be zeroed
+     * BEFORE resultAvailable was cleared, so a query from the other transport
+     * between the stores could read "available" with zeroed numbers -- and,
+     * now that a path is reported, pair them with the previous run's file. */
+    taskENTER_CRITICAL();
+    gSDBenchmarkResults.resultAvailable = false;
     gSDBenchmarkResults.totalBytesWritten = 0;
     gSDBenchmarkResults.totalTimeMs = 0;
     gSDBenchmarkResults.writeSpeedBps = 0;
-    gSDBenchmarkResults.resultAvailable = false;
+    gSDBenchmarkPath[0] = '\0';
+    gSDBenchmarkParts = 0U;
+    taskEXIT_CRITICAL();
     
     /* Create the test file name in our OWN buffer first, then publish it under
      * one critical section.
@@ -2906,6 +2924,10 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
      * Clear the flag first so the poll observes only THIS request's outcome
      * (mirrors SCPI_StartStreaming / the #503 disk-full pattern). */
     sd_card_manager_ClearStartupDirFull();
+    /* #1336 (#1451 r4): the accepted-byte count BEFORE the arm, so every byte
+     * the session takes -- this run's or another producer's -- lands after
+     * it. Compared at the end with the bytes this run wrote. */
+    const uint32_t benchAccepted0 = sd_card_manager_GetAcceptedBytes();
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_WRITE;  /* #829: LAST write */
     /* #824: the benchmark ARMS a write session and it is NOT a streaming log,
      * so it says so. Staying silent here is what let a benchmark inherit a
@@ -3008,6 +3030,12 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
      * #955: the twin release lives in the `!benchArmed` arm above; both must
      * exist. */
     sd_card_manager_ReleaseClaim();
+    /* #1336 (#1451 r2): this run's own write-arm number. Only a benchmark
+     * arms a PLAIN write, and testInProgress (still held -- the release above
+     * frees only the arming claim) admits one at a time, so no arm since this
+     * run's can have replaced it. Read after the refusal test and the release
+     * that #1160 requires to follow the arm directly. */
+    const uint32_t benchArmSeq = sd_card_manager_GetPlainArmSeq();
 
     // Wait for file to be open and ready before writing
     {
@@ -3351,6 +3379,20 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
         }
     }
 
+    /* #1336: the run's first file is open now, and nothing has been written
+     * to it, so it cannot have rotated yet: record its path, the part counter
+     * and the session-end generation as one observation. The path is kept
+     * only if its name is this run's own scratch name -- the readiness wait
+     * above can be satisfied by ANOTHER session's write (the #728/#739
+     * residual described at that loop), and reporting that session's file
+     * would invite a client to delete it. */
+    uint32_t benchFirstCounter = 0U;
+    uint32_t benchEndGen0 = 0U;
+    const bool benchFileOwn =
+            sd_card_manager_GetWriteFile(gSDBenchmarkPath, sizeof(gSDBenchmarkPath),
+                                         &benchFirstCounter, &benchEndGen0)
+            && SdBenchReport_LeafIsOwn(gSDBenchmarkPath, benchLogFile);
+
     // Start benchmark timing
     uint32_t startTime = xTaskGetTickCount();
 
@@ -3586,7 +3628,39 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
         gSDBenchmarkResults.writeSpeedBps = (bytesWritten * 1000) / gSDBenchmarkResults.totalTimeMs;
     }
     
-    gSDBenchmarkResults.resultAvailable = true;
+    /* #1336: the file is vouched for only if exactly one session ended since
+     * the snapshot above, no other write was armed between this run's arm and
+     * that end (so the session is this run's), no byte but this run's was
+     * accepted since the arm (#1451 r4: a START armed EARLIER can adopt the
+     * file without arming again), and the part counter never moved, so
+     * the run wrote that one file and no other (SdBenchReport_Parts). If the
+     * idle wait timed out the session may not have ended, and the count is 0.
+     * A 0 withdraws the path:
+     * the report is both or neither. Published with resultAvailable in one
+     * critical section, so a query never pairs this run's numbers with
+     * another run's file. */
+    {
+        uint32_t endCounter = 0U;
+        uint32_t endGen = 0U;
+        uint32_t endArmSeq = 0U;
+        sd_card_manager_GetSessionEnd(&endCounter, &endGen, &endArmSeq);
+        /* After the idle wait: the session is closed, so nothing more can
+         * reach its file. Unsigned difference: the counter wraps. */
+        const uint32_t benchAccepted =
+                (uint32_t)(sd_card_manager_GetAcceptedBytes() - benchAccepted0);
+        const uint32_t parts = benchFileOwn
+                ? SdBenchReport_Parts(benchFirstCounter, endCounter, benchEndGen0, endGen,
+                                      benchArmSeq, endArmSeq,
+                                      benchAccepted, bytesWritten)
+                : 0U;
+        taskENTER_CRITICAL();
+        gSDBenchmarkParts = parts;
+        if (parts == 0U) {
+            gSDBenchmarkPath[0] = '\0';
+        }
+        gSDBenchmarkResults.resultAvailable = true;
+        taskEXIT_CRITICAL();
+    }
     
     // Send immediate results
     char resultStr[128];
@@ -3695,30 +3769,67 @@ __exit_point:
 
 /**
  * @brief Query SD card benchmark results
- * 
+ *
  * Returns the results of the last benchmark test in CSV format:
- * <bytes_written>,<time_ms>,<speed_bps>
- * 
- * Usage: STOR:SD:BENCH?
+ *   STOR:SD:BENCH?    <bytes_written>,<time_ms>,<speed_bps>
+ *   STOR:SD:BENCH? 1  <bytes_written>,<time_ms>,<speed_bps>,"<path>",<parts>
+ *
+ * The no-argument reply is byte-identical to the reply before #1336: released
+ * clients parse it as exactly three fields. <path> is the file the run wrote,
+ * as SD:LISt? spells it, and <parts> how many files the reply vouches for
+ * (today always 1); "" and 0 when the firmware cannot vouch for them -- which
+ * includes any run that produced more than one file (Util/SdBenchReport.h).
+ * Any argument
+ * other than 1 is -224.
  */
 scpi_result_t SCPI_StorageSDBenchmarkQuery(scpi_t * context) {
-    char resultStr[128];
-    
-    if (!gSDBenchmarkResults.resultAvailable) {
-        SCPI_ExecutionError(context, "SYST:STOR:SD:BENCH?: no benchmark result available");
-        context->interface->write(context, "0,0,0\r\n", 7);
-        return SCPI_RES_ERR;
+    char resultStr[SD_BENCH_REPLY_MAX];
+    char path[SD_BENCH_PATH_MAX + 1U];
+    int32_t detailArg = 0;
+    bool detail = false;
+
+    switch (SCPI_OptionalParamInt32(context, &detailArg)) {
+        case SCPI_OPT_BAD:
+            return SCPI_RES_ERR;          /* libscpi queued the parse error */
+        case SCPI_OPT_ABSENT:
+            break;
+        default:
+            if (detailArg != 1) {
+                SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+                return SCPI_RES_ERR;
+            }
+            detail = true;
+            break;
     }
-    
-    // Return results in CSV format
-    snprintf(resultStr, sizeof(resultStr), "%u,%u,%u\r\n",
-             (unsigned int)gSDBenchmarkResults.totalBytesWritten,
-             (unsigned int)gSDBenchmarkResults.totalTimeMs,
-             (unsigned int)gSDBenchmarkResults.writeSpeedBps);
-    
-    context->interface->write(context, resultStr, strlen(resultStr));
-    
-    return SCPI_RES_OK;
+
+    /* One observation of the result and its file (see gSDBenchmarkPath). */
+    uint32_t bytes = 0U;
+    uint32_t ms = 0U;
+    uint32_t bps = 0U;
+    uint32_t parts = 0U;
+    taskENTER_CRITICAL();
+    const bool available = gSDBenchmarkResults.resultAvailable;
+    if (available) {
+        bytes = gSDBenchmarkResults.totalBytesWritten;
+        ms = gSDBenchmarkResults.totalTimeMs;
+        bps = gSDBenchmarkResults.writeSpeedBps;
+        parts = gSDBenchmarkParts;
+        memcpy(path, gSDBenchmarkPath, sizeof(path));
+    }
+    taskEXIT_CRITICAL();
+    if (!available) {
+        path[0] = '\0';
+    }
+    path[SD_BENCH_PATH_MAX] = '\0';
+
+    if (!available) {
+        SCPI_ExecutionError(context, "SYST:STOR:SD:BENCH?: no benchmark result available");
+    }
+    size_t len = SdBenchReport_Format(resultStr, sizeof(resultStr), bytes, ms, bps,
+                                      detail, path, parts);
+    context->interface->write(context, resultStr, len);
+
+    return available ? SCPI_RES_OK : SCPI_RES_ERR;
 }
 
 /**
