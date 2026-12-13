@@ -878,23 +878,20 @@ typedef struct {
     bool manifestFragmentPending;
     /* #1422 (operator ruling 2026-12-11: after a card drop, resume and
      * rewrite the lost records so the index is complete). The manifest is
-     * synced after every complete record, so what a drop can lose is bounded
-     * to the records written since the last good sync, and those are held
-     * here as text until a sync confirms them.
+     * synced at the periodic flush (and early only when the queue below is
+     * full), so what a drop can lose is the records written since the last
+     * good sync -- and those are held here as text until a sync confirms them.
      *
      *   manifestBytesSynced  the durable boundary: bytes a successful sync or
      *                        close put on the card. Always a LINE END, never
      *                        inside a fragment, so a resume that writes from
      *                        it cannot append onto one (#1124 r11).
-     *   manifestLineEnd      manifestBytes at the last newline that landed;
-     *                        what a successful close makes durable.
      *   manifestPending      the records since that boundary, oldest first;
      *                        cleared only by a sync or close that succeeds.
      *   manifestUnheld       records past the queue's capacity. They are not
      *                        rewritten, so a resume reports the gap by count
      *                        rather than claiming a complete index. */
     uint32_t manifestBytesSynced;
-    uint32_t manifestLineEnd;
     uint8_t manifestPendingCount;
     uint8_t manifestUnheld;
     uint8_t manifestPendingLen[SD_MANIFEST_PENDING_MAX];
