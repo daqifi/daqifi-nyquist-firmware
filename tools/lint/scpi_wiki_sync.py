@@ -256,7 +256,9 @@ def strip_c_comments(text, spliced=False):
 # and approving a wiki row for a handler that never runs (#1196 audits r2 and
 # r3, one per construct). Refusing every non-canonical shape closes the class
 # instead of the next instance. Every live entry on main has this shape.
-_TAG_EXPR = r"(?:SCPI_TAG_[A-Z_]+\s*\|?\s*)+"
+# #1401: SCPI_MAXP(n) is a .tag term too (the row's parameter maximum); it
+# names no gate tag, so registered_stream_tags ignores it.
+_TAG_EXPR = r"(?:(?:SCPI_TAG_[A-Z_]+|SCPI_MAXP\(\s*\d+\s*\))\s*\|?\s*)+"
 _REGISTRATION = re.compile(
     r'\{\s*\.pattern\s*=\s*((?:"[^"]*"\s*)+),\s*'
     r'\.callback\s*=\s*([A-Za-z_]\w*)'
@@ -979,6 +981,8 @@ def registered_stream_tags(scpi_c):
             continue
         names = sorted(n[len("SCPI_TAG_"):]
                        for n in re.findall(r"SCPI_TAG_[A-Z_]+", t.group(1)))
+        if not names:
+            continue        # a .tag carrying only SCPI_MAXP (#1401)
         out[_joined(m.group(1))] = "+".join(names)
     return out
 
@@ -1035,12 +1039,15 @@ def _self_test_stream_table():
     cases = failures = 0
     tbl = ("{\n"
            '    {.pattern = "SYSTem:STReam:STOP", .callback = Stop, '
-           ".tag = SCPI_TAG_STREAM_OK,},\n"
+           ".tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},\n"
            '    {.pattern = "SYSTem:STReam:START", .callback = Start, '
            ".tag = SCPI_TAG_SESSION,},\n"
            '    /* {.pattern = "SYSTem:DEAD?", .callback = D, '
            ".tag = SCPI_TAG_STREAM_OK,}, */\n"
-           '    {.pattern = "SYSTem:REboot", .callback = Reboot,},\n'
+           # #1401: a .tag carrying only SCPI_MAXP names no gate tag, so
+           # REboot stays untagged (the ghost case below depends on it).
+           '    {.pattern = "SYSTem:REboot", .callback = Reboot, '
+           ".tag = SCPI_MAXP(0),},\n"
            "    {.pattern = NULL, .callback = NULL,},\n}\n")
     good_wiki = ("| Allowed while streaming | Tag | Notes |\n"
                  "|---|---|---|\n"
@@ -1944,6 +1951,12 @@ def _self_test_callbacks():
          ".tag before .callback"),
         ('.callback = SCPI_Real, .tag = 5,', True,
          ".tag that is not an SCPI_TAG_ name"),
+        ('.callback = SCPI_Real, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),',
+         False, "a gate tag OR-ed with SCPI_MAXP (control, #1401)"),
+        ('.callback = SCPI_Real, .tag = SCPI_MAXP(0),', False,
+         "SCPI_MAXP alone (control, #1401)"),
+        ('.callback = SCPI_Real, .tag = SCPI_MAXP(N),', True,
+         "SCPI_MAXP with a non-literal argument"),
     )
     sentinel = '    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n'
     whole = (

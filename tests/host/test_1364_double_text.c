@@ -16,6 +16,15 @@
  * to a conversion that writes, for chosen values and widths, EXACTLY what the
  * device wrote. Every other call goes to the real vsnprintf.
  *
+ * #1375 changed the mechanism under these tests. The device's `%g` turned out
+ * to be wrong for most values needing 16-17 digits, not only mangled, so a
+ * finite value no longer goes through `%g` at all: its digits come from the
+ * vendored Ryu printer. The seam is now reached by non-finite values only.
+ * So each test below keeps its CONTROL (the pre-#1364 loop, through the same
+ * fake, still emits the device's text) and now asserts that the finite path
+ * never consults the conversion (`g_finite_calls == 0`), which is what makes
+ * the device's mangling unreachable rather than merely filtered.
+ *
  * The companion device test, in daqifi-python-test-suite, writes 0.09 and
  * parses CAP:JSON?. This file proves the DECISION. check_1364_capjson_wiring.py
  * (run in this binary's recipe) proves CapJsonDouble REACHES it.
@@ -39,6 +48,7 @@ typedef struct {
 static const Mangle *g_mangles = NULL;
 static size_t g_n_mangles = 0;
 static int g_mangled_calls = 0;
+static int g_finite_calls = 0;     /* "%.*lg" calls made for a finite value */
 
 static int fake_snprintf(char *out, size_t len, const char *fmt, ...)
 {
@@ -56,6 +66,9 @@ static int fake_snprintf(char *out, size_t len, const char *fmt, ...)
         digits = va_arg(cp, int);
         v = va_arg(cp, double);
         va_end(cp);
+        if (isfinite(v)) {
+            g_finite_calls++;
+        }
         for (i = 0; i < g_n_mangles; i++) {
             if (g_mangles[i].digits == digits && g_mangles[i].v == v) {
                 g_mangled_calls++;
@@ -76,6 +89,7 @@ static int fake_snprintf(char *out, size_t len, const char *fmt, ...)
     g_mangles = (table);                                                    \
     g_n_mangles = sizeof(table) / sizeof((table)[0]);                       \
     g_mangled_calls = 0;                                                    \
+    g_finite_calls = 0;                                                     \
 } while (0)
 
 static void no_mangles(void)
@@ -83,6 +97,7 @@ static void no_mangles(void)
     g_mangles = NULL;
     g_n_mangles = 0;
     g_mangled_calls = 0;
+    g_finite_calls = 0;
 }
 
 #define ASSERT_STR_EQ(got, want) do {                                       \
@@ -177,18 +192,27 @@ TEST(mangled_text_at_the_narrowest_width_whose_PREFIX_is_exact_is_refused)
     ASSERT_STR_EQ(before, "0.09/9999999999");
     ASSERT_TRUE(strtod(before, NULL) == 0.09);
 
+    /* CONTROL for the counter: the old loop called the conversion with a
+     * finite value, and the counter saw it. Without this, every
+     * `g_finite_calls == 0` below could be a counter that never counts. */
+    ASSERT_TRUE(g_finite_calls > 0);
+
     g_mangled_calls = 0;
+    g_finite_calls = 0;
     ASSERT_TRUE(daqifi_double_to_str(0.09, now, sizeof now) > 0);
-    ASSERT_TRUE(g_mangled_calls == 1);  /* the seam really was exercised */
+    ASSERT_TRUE(g_finite_calls == 0);   /* #1375: %g is not consulted */
     ASSERT_TRUE(daqifi_double_text_is_number(now));
-    ASSERT_STR_EQ(now, "0.09");         /* 16 digits, rendered correctly */
+    ASSERT_STR_EQ(now, "0.09");
 }
 
-TEST(mangled_text_at_the_widest_width_is_not_kept_as_the_fallback)
+TEST(a_value_needing_17_digits_gets_them_even_when_the_17_digit_g_is_mangled)
 {
     /* A value that needs 17 digits, so 15 and 16 do not round-trip and the
      * old loop kept whatever 17 wrote. The 17-digit text is in the device's
-     * shape: a dropped borrow written as '/'. */
+     * shape: a dropped borrow written as '/'. Between #1364 and #1375 the
+     * answer was the widest WELL-FORMED width, "0.3" -- grammatical but a
+     * different double. Now the digits do not come from %g, so the exact
+     * 17-digit text is returned. */
     const double v = 0.30000000000000004;
     static const Mangle m[] = {
         { 0.30000000000000004, 17, "0.3/000000000000004" },
@@ -200,13 +224,12 @@ TEST(mangled_text_at_the_widest_width_is_not_kept_as_the_fallback)
     ASSERT_STR_EQ(before, "0.3/000000000000004");   /* CONTROL */
 
     g_mangled_calls = 0;
+    g_finite_calls = 0;
     ASSERT_TRUE(daqifi_double_to_str(v, now, sizeof now) > 0);
-    ASSERT_TRUE(g_mangled_calls == 1);
-    /* The widest WELL-FORMED rendering is returned. It is inexact, and
-     * daqifi_double_round_trips says so, which is the documented fallback. */
+    ASSERT_TRUE(g_finite_calls == 0);
     ASSERT_TRUE(daqifi_double_text_is_number(now));
-    ASSERT_STR_EQ(now, "0.3");
-    ASSERT_FALSE(daqifi_double_round_trips(v));
+    ASSERT_STR_EQ(now, "0.30000000000000004");
+    ASSERT_TRUE(daqifi_double_round_trips(v));
 }
 
 TEST(a_well_formed_but_wrong_17_digit_text_is_never_reached_for_0_11)
@@ -225,6 +248,7 @@ TEST(a_well_formed_but_wrong_17_digit_text_is_never_reached_for_0_11)
     ASSERT_TRUE(daqifi_double_to_str(0.11, now, sizeof now) > 0);
     ASSERT_STR_EQ(now, "0.11");
     ASSERT_TRUE(g_mangled_calls == 0);
+    ASSERT_TRUE(g_finite_calls == 0);
 }
 
 TEST(the_devices_measured_values_render_as_numbers_that_read_back_exactly)
@@ -249,12 +273,15 @@ TEST(the_devices_measured_values_render_as_numbers_that_read_back_exactly)
         ASSERT_STR_EQ(now, want[i]);
         ASSERT_TRUE(strtod(now, &end) == m[i].v && *end == '\0');
     }
+    ASSERT_TRUE(g_finite_calls == 0);
 }
 
-TEST(when_every_width_is_mangled_nothing_is_written)
+TEST(when_every_width_is_mangled_the_finite_answer_is_unaffected)
 {
-    /* No eligible text: the empty string and 0, the same answer as a buffer
-     * too short for any width. CapJsonDouble maps that to JSON null. */
+    /* Between #1364 and #1375 this was the "no eligible text" case: the
+     * empty string, which CapJsonDouble maps to JSON null. Since #1375 a
+     * finite value does not depend on %g at all, so the device's mangling
+     * at every width changes nothing. */
     static const Mangle m[] = {
         { 0.25, 15, "0.2/5" },
         { 0.25, 16, "0.2/5" },
@@ -263,10 +290,11 @@ TEST(when_every_width_is_mangled_nothing_is_written)
     char now[40] = "untouched";
 
     USE_MANGLES(m);
-    ASSERT_EQ((long long) daqifi_double_to_str(0.25, now, sizeof now), 0LL);
-    ASSERT_STR_EQ(now, "");
-    ASSERT_TRUE(g_mangled_calls == 3);
-    ASSERT_FALSE(daqifi_double_round_trips(0.25));
+    ASSERT_EQ((long long) daqifi_double_to_str(0.25, now, sizeof now), 4LL);
+    ASSERT_STR_EQ(now, "0.25");
+    ASSERT_TRUE(g_mangled_calls == 0);
+    ASSERT_TRUE(g_finite_calls == 0);
+    ASSERT_TRUE(daqifi_double_round_trips(0.25));
 }
 
 TEST(non_finite_values_still_render_as_the_getters_always_did)
@@ -316,6 +344,7 @@ TEST(every_finite_result_is_a_number_across_the_calibration_range)
             ASSERT_TRUE(strtod(now, &end) == vs[k] && *end == '\0');
         }
     }
+    ASSERT_TRUE(g_finite_calls == 0);   /* 12,003 finite values, no %g */
 }
 
 int main(void)
@@ -325,10 +354,10 @@ int main(void)
     RUN(the_number_grammar_accepts_what_a_correct_g_writes);
     RUN(the_number_grammar_rejects_the_devices_mangled_text_and_non_numbers);
     RUN(mangled_text_at_the_narrowest_width_whose_PREFIX_is_exact_is_refused);
-    RUN(mangled_text_at_the_widest_width_is_not_kept_as_the_fallback);
+    RUN(a_value_needing_17_digits_gets_them_even_when_the_17_digit_g_is_mangled);
     RUN(a_well_formed_but_wrong_17_digit_text_is_never_reached_for_0_11);
     RUN(the_devices_measured_values_render_as_numbers_that_read_back_exactly);
-    RUN(when_every_width_is_mangled_nothing_is_written);
+    RUN(when_every_width_is_mangled_the_finite_answer_is_unaffected);
     RUN(non_finite_values_still_render_as_the_getters_always_did);
     RUN(every_finite_result_is_a_number_across_the_calibration_range);
     return TEST_SUMMARY();

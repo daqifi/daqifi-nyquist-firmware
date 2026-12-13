@@ -419,6 +419,7 @@ static scpi_result_t TestBypassQuery(scpi_t * context) {
         cap->len += n;
     }
     context->line_open = TRUE;
+    context->line_multiline = TRUE; /* #1400, as SCPIStorageSD.c */
     context->unit_output = TRUE;    /* #1403, as SCPIStorageSD.c */
     context->msg_payload = TRUE;
     return SCPI_RES_OK;
@@ -810,6 +811,111 @@ TEST(bypass_writer_as_only_unit_is_unaffected) {
      * was never armed). Pinned so a future change can't quietly make the
      * single-command case grow a stray leading ';'. */
     ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n");
+}
+
+/* ---- #1400: a ';' after SD:LISt? starts a line of its own ---------------
+ * The listing leaves its LAST line (the end marker) open, so the next unit's
+ * separator used to land on it: "__END_OF_LIST__ OK;1" (bench, *OPC? for
+ * the "1"), which a client matching the marker as a whole line misses. The
+ * separator now starts a new line ("\r\n;"), the shape every
+ * self-terminating multi-line writer (SYST:INFo?, SYST:LOG?, ...) already
+ * gives. A lone listing and single-line results are unchanged. */
+
+TEST(bypass_writer_then_query_puts_the_separator_on_a_new_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:BYPASS?;*OK?");
+
+    /* Pre-fix: TEST_BYPASS_PAYLOAD ";OK\r\n". */
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;OK\r\n");
+}
+
+TEST(bypass_writer_between_queries_as_reported) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The issue's own shape: *OPC?;SD:LISt?;*OPC?. The separator AHEAD of
+     * the listing follows a single-line result and stays a bare ';'. */
+    FeedLine(&ctx, "*OK?;TEST:BYPASS?;*OK?");
+
+    ASSERT_CAPTURE_EQ("OK;" TEST_BYPASS_PAYLOAD "\r\n;OK\r\n");
+}
+
+TEST(bypass_writer_rule_applies_to_one_separator_only) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The result after the listing is single-line, so the separator after
+     * IT is a bare ';' again. */
+    FeedLine(&ctx, "TEST:BYPASS?;*OK?;*OK?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;OK;OK\r\n");
+}
+
+TEST(bypass_writer_then_direct_writer_puts_the_separator_on_a_new_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:DIRECT?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;DIRECT\r\n");
+}
+
+TEST(bypass_writer_twice_puts_the_separator_on_a_new_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The second listing's own entry flush writes the separator. */
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:BYPASS?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;" TEST_BYPASS_PAYLOAD "\r\n");
+}
+
+TEST(bypass_writer_then_no_write_query_keeps_both_fields) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The no-write unit's separator is flushed late, by the next unit
+     * (flushStaleDelimiter(), parser.c); it still starts the new line, and
+     * the separator after the empty field is a bare ';'. */
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:NOWRITE?;*OK?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;;OK\r\n");
+}
+
+TEST(bypass_writer_then_failing_query_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* A failing unit's separator is discarded and the error closes the
+     * listing's line itself: exactly today's bytes. */
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:FAIL?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD
+                      "\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(single_line_results_keep_the_bare_separator) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:DIRECT?;*OK?");
+
+    ASSERT_CAPTURE_EQ("DIRECT;OK\r\n");
+}
+
+TEST(self_terminated_writer_then_query_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* SYST:INFo?, SYST:LOG?, SYST:LOG:LEVel?, SYST:LOG:CMDHistory? and
+     * SD:INFO? close their own last line; the ';' already starts a new line
+     * (bench, 2026-12-11) and must not gain a second line ending. */
+    FeedLine(&ctx, "TEST:SELFTERM?;*OK?");
+
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY ";OK\r\n");
+}
+
+TEST(bypass_writer_flag_does_not_leak_into_the_next_message) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:BYPASS?");
+    memset(&gCapture, 0, sizeof(gCapture));
+    FeedLine(&ctx, "*OK?;*OK?");
+
+    ASSERT_CAPTURE_EQ("OK;OK\r\n");
 }
 
 /* ---- round-2 Qodo finding ("Early SD timeouts add a blank line"): a
@@ -1592,6 +1698,16 @@ int main(void) {
     RUN(error_between_two_parses_has_no_leading_blank_line);
     RUN(bypass_writer_gets_its_leading_separator_and_closes_the_line);
     RUN(bypass_writer_as_only_unit_is_unaffected);
+    RUN(bypass_writer_then_query_puts_the_separator_on_a_new_line);
+    RUN(bypass_writer_between_queries_as_reported);
+    RUN(bypass_writer_rule_applies_to_one_separator_only);
+    RUN(bypass_writer_then_direct_writer_puts_the_separator_on_a_new_line);
+    RUN(bypass_writer_twice_puts_the_separator_on_a_new_line);
+    RUN(bypass_writer_then_no_write_query_keeps_both_fields);
+    RUN(bypass_writer_then_failing_query_is_unchanged);
+    RUN(single_line_results_keep_the_bare_separator);
+    RUN(self_terminated_writer_then_query_is_unchanged);
+    RUN(bypass_writer_flag_does_not_leak_into_the_next_message);
     RUN(bypass_timeout_with_no_bytes_delivered_has_no_blank_line);
     RUN(bypass_timeout_after_a_success_carries_the_disclosed_stray_separator);
     RUN(bypass_timeout_mid_entry_starts_the_error_on_its_own_line);

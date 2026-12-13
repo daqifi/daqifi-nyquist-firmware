@@ -3100,5 +3100,8 @@ uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint);
 /* Host CLEAR_FEATURE(ENDPOINT_HALT) requests on a TX endpoint that was not
  * stalled. Aligned 32-bit: atomic reads. */
 extern volatile uint32_t gDrvUsbhsTxHaltClearCount;
+/* fw#1455: host CLEAR_FEATURE(ENDPOINT_HALT) requests on an RX (OUT) endpoint.
+ * Aligned 32-bit: atomic reads. */
+extern volatile uint32_t gDrvUsbhsRxHaltClearCount;
 
 #endif

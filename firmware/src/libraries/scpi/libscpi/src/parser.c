@@ -413,6 +413,7 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->first_output = TRUE;
     context->pending_delimiter = FALSE;
     context->line_open = FALSE;
+    context->line_multiline = FALSE;   /* #1400 */
     context->framing_write = FALSE;
     context->msg_payload = FALSE;   /* #1403 */
     context->owed_delimiters = 0u;  /* #1403 */

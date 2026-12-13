@@ -465,7 +465,12 @@ _CB_F = r"\.callback\s*=\s*(?P<cb>%s)" % _IDENT_RE
 # another macro, so "an extra field is REFUSED" still holds for anything else
 # (`.tag = 1` included). The rule stays positive: a tag spelling this does not
 # name fails the gate by item, exactly like an unknown field.
-_TAG_F = r"\.tag\s*=\s*(?P<tag>SCPI_TAG_[A-Z_]+(?:\s*\|\s*SCPI_TAG_[A-Z_]+)*)"
+# #1401: a term may also be SCPI_MAXP(<decimal>), the most parameters the
+# row's callback can read (pinned by scpi_param_bound.py) -- still a named
+# macro with a literal argument, never a bare number.
+_TAG_TERM = r"(?:SCPI_TAG_[A-Z_]+|SCPI_MAXP\(\s*\d+\s*\))"
+_TAG_F = (r"\.tag\s*=\s*(?P<tag>%s(?:\s*\|\s*%s)*)"
+          % (_TAG_TERM, _TAG_TERM))
 _ITEM_ROW = re.compile(
     r"\A\s*(?:%s\s*,\s*%s|%s\s*,\s*%s)(?:\s*,\s*%s)?\s*,?\s*\Z"
     % (_PAT_F, _CB_F,
@@ -3035,6 +3040,20 @@ _R7_ROWS = [
      _R7_OPEN + _R7_LIVE
      + '    {.pattern = "SYST:B", .callback = CbB, .tag = OTHER_FLAG},\n'
      + _R7_END, ".tag = OTHER_FLAG", None),
+    # #1401: SCPI_MAXP(<decimal>) is a .tag term.
+    ("a gate tag OR-ed with `SCPI_MAXP(n)` is accepted (#1401)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:B", .callback = CbB, '
+     '.tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},\n'
+     + _R7_END, None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("`SCPI_MAXP(n)` alone is accepted (#1401)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:B", .callback = CbB, .tag = SCPI_MAXP(0)},\n'
+     + _R7_END, None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("`SCPI_MAXP` with a non-literal argument is REFUSED (#1401)",
+     _R7_OPEN + _R7_LIVE
+     + '    {.pattern = "SYST:B", .callback = CbB, .tag = SCPI_MAXP(N)},\n'
+     + _R7_END, ".tag = SCPI_MAXP(N)", None),
 ]
 
 

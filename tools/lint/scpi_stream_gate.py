@@ -552,10 +552,19 @@ def check_value_gate(scpi_src, gate_h):
                             "read position has moved by the time Exit runs)")
     for fn, shape, why in (
             ("SCPI_DispatchEnter",
-             r"\{[^{}]*?\bif\s*\(\s*SCPI_DispatchUncounted\s*\(\s*context"
+             # #1401: the one block allowed ahead of the pass is the
+             # parameter-count refusal, which pushes -108 and returns FALSE --
+             # it neither passes nor counts, and a FALSE Enter owes no Exit
+             # (parser.c, processCommand).
+             r"\{[^{}]*?(?:\bif\s*\(\s*SCPI_ParamCountRefused\s*\([^{};]*\)"
+             r"\s*\{\s*SCPI_ErrorPush\s*\(\s*context\s*,\s*"
+             r"SCPI_ERROR_PARAMETER_NOT_ALLOWED\s*\)\s*;\s*return\s+FALSE"
+             r"\s*;\s*\}[^{}]*?)?"
+             r"\bif\s*\(\s*SCPI_DispatchUncounted\s*\(\s*context"
              r"\s*\)\s*\)\s*\{\s*return\s+TRUE\s*;\s*\}",
              "must begin by passing `if (SCPI_DispatchUncounted(context)) "
-             "{ return TRUE; }`"),
+             "{ return TRUE; }`, preceded at most by the #1401 parameter-count "
+             "refusal that pushes -108 and returns FALSE"),
             ("SCPI_DispatchExit",
              r"\bif\s*\(\s*!\s*SCPI_DispatchUncounted\s*\(\s*context\s*\)\s*\)"
              r"\s*\{\s*Streaming_ExitGatedCommand\s*\(\s*\)\s*;\s*\}",
@@ -690,7 +699,14 @@ def self_test(repo):
     whose pattern drifted from the code it pins fails the green half here
     instead of passing vacuously in CI.
     """
-    scpi = _read(os.path.join(repo, SCPI_C))
+    real_scpi = _read(os.path.join(repo, SCPI_C))
+    # #1401: the mutants below anchor on row text written before rows carried
+    # SCPI_MAXP(n). This checker reads gate tags only, so they run on the
+    # table with those terms removed -- and the first two checks prove the
+    # removal changes no row's gate tags.
+    scpi = re.sub(r"\s*\|\s*SCPI_MAXP\(\s*\d+\s*\)|"
+                  r"\s*,\s*\.tag\s*=\s*SCPI_MAXP\(\s*\d+\s*\)(?=\s*,?\s*\})",
+                  "", real_scpi)
     parser = _read(os.path.join(repo, PARSER_C))
     usb = _read(os.path.join(repo, USBCDC_C))
     tcp = _read(os.path.join(repo, WIFI_TCP_C))
@@ -704,7 +720,12 @@ def self_test(repo):
         assert src.count(old) >= 1, "self-test anchor missing: %r" % old
         return src.replace(old, new, count)
 
-    _ck("tags: the real table is clean", tags_of(scpi), [])
+    _ck("tags: the real table is clean", tags_of(real_scpi), [])
+    _ck("tags: SCPI_MAXP terms change no row's gate tags (#1401)",
+        (len(table_rows(real_scpi)[0]) > 0 and
+         table_rows(real_scpi)[0] == table_rows(scpi)[0] and
+         "SCPI_MAXP" in real_scpi and "SCPI_MAXP(" not in
+         scpi[scpi.find("scpi_commands[]"):]), True)
 
     # A setter given the tag.
     m = re.search(r'\{\s*\.pattern\s*=\s*"SYSTem:REboot"\s*,\s*'
@@ -803,6 +824,22 @@ def self_test(repo):
     _ck("standby: Exit reading the moved read position is refused",
         _any(check_value_gate(sub(scpi, "lex->buffer, len);", "lex->pos, len);"),
                               gh), "lex->buffer"), True)
+    _refuse = ("        SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);\n"
+               "        return FALSE;\n")
+    _ck("enter: the #1401 refusal returning TRUE (passing uncounted) is "
+        "refused", _any(check_value_gate(sub(scpi, _refuse,
+            "        SCPI_ErrorPush(context, SCPI_ERROR_PARAMETER_NOT_ALLOWED);\n"
+            "        return TRUE;\n"), gh), "must begin by passing"), True)
+    _ck("enter: the #1401 refusal that also counts is refused",
+        _any(check_value_gate(sub(scpi, _refuse,
+            "        Streaming_EnterGatedCommand();\n" + _refuse), gh),
+             "must begin by passing"), True)
+    _ck("enter: another block ahead of the pass is refused",
+        _any(check_value_gate(sub(scpi,
+            "    if (SCPI_DispatchUncounted(context)) {\n",
+            "    if (gX) {\n        gY = 1;\n    }\n"
+            "    if (SCPI_DispatchUncounted(context)) {\n"), gh),
+             "must begin by passing"), True)
     _ck("standby: Exit on a different predicate than Enter is refused",
         _any(check_value_gate(sub(scpi,
                                   "    if (!SCPI_DispatchUncounted(context)) {\n"
