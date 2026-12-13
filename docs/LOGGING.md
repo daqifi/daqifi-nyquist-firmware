@@ -52,7 +52,7 @@ Both use `volatile uint32_t` bitmasks (up to 32 call sites each). Bit indices de
 
 **Circular buffer:** 64 messages × 128 bytes, mutex-protected; oldest message dropped when full.
 
-**Boot reset-cause line (#1464):** every boot logs exactly one line first, `Reset cause: <names> (RCON 0x<hex>)`, where `<names>` are the flagged causes among `POR BOR EXTR SWR WDTO DMTO CMR BCFGFAIL BCFGERR` (or `none flagged`), and then clears the flags it read (`app_LogResetCause`, `app_freertos.c`). `SYST:REboot` shows `SWR` on a standalone image. On a bootloader-linked image the bootloader clears `SWR` before the application reads it, so a software reset there shows no `SWR`. `IDLE`/`SLEEP` are wake flags, not reset causes: they appear only in the hex. A power event shows `POR BOR` (FRM DS60001118H: `BOR` is also set by a POR).
+**Boot reset-cause line (#1464):** every boot logs exactly one line first, `Reset cause: <names> (RCON 0x<hex>)`, where `<names>` are the flagged causes among `POR BOR EXTR SWR WDTO DMTO CMR BCFGFAIL BCFGERR` (or `none flagged`), and then clears the flags it read (`app_LogResetCause`, `app_freertos.c`). `SYST:REboot` shows `SWR` on a standalone image. On a bootloader-linked image the bootloader clears `SWR` and `EXTR` before the application reads them (`bootloader.c`, `bootloader/firmware/src/app.c`), so a software or reset-pin reset there shows neither; the other flags still arrive. `IDLE`/`SLEEP` are wake flags, not reset causes: they appear only in the hex. A power event shows `POR BOR` (FRM DS60001118H: `BOR` is also set by a POR).
 
 **Compile-time ceiling override:** `#define LOG_LEVEL_WIFI LOG_LEVEL_NONE` (in Logger.h or project defines) strips a module's log calls from the binary entirely.
 

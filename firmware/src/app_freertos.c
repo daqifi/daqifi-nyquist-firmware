@@ -1083,9 +1083,12 @@ static DaqifiSettingsUpdateDecision BootLoadOrFactoryDefaultFn(
  * nothing in this firmware cleared them before, so the first boot after an
  * update can show flags left by several earlier resets.
  *
- * On a bootloader-linked image the USB bootloader reads and clears SWR
- * before it jumps here (Bootloader_Initialize, bootloader.c), so a software
- * reset arrives without SWR. The other flags reach the application.
+ * On a bootloader-linked image the USB bootloader clears two flags before it
+ * jumps here: SWR (Bootloader_Initialize, bootloader.c) and EXTR (its MCLR
+ * entry check, bootloader/firmware/src/app.c). A software or reset-pin reset
+ * therefore arrives without its flag, and a field update cannot change that.
+ * POR, BOR, WDTO, DMTO, CMR and BCFGFAIL/BCFGERR are not cleared there and
+ * reach the application.
  *
  * LOG_E because every module boots at ERROR level, so it is the only level
  * SYST:LOG? shows by default (docs/LOGGING.md); the boot factory-cal notice
