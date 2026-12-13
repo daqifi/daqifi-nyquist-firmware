@@ -2307,14 +2307,27 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     /* #1474: completed is not the same as listed. The manager signals
      * completion from its ERROR state too -- a card that would not mount, an
      * unsupported filesystem, a drive that could not be selected -- with
-     * lastOperationSuccess false, and LIST_DIR itself always sets it true, so
-     * false here means the listing never ran. Answering OK then gave an empty
-     * reply with no marker and no error (#1474, 3/3), which a client cannot
-     * tell from an empty card. SPACe? and DELete already make this check.
-     * No line-state reconcile, unlike the timeout above: LIST_DIR is the only
-     * state that writes listing bytes, and it did not run, so nothing of this
-     * listing reached the wire and the line state is still the truth. */
-    if (!sd_card_manager_GetLastOperationResult()) {
+     * lastOperationSuccess false. Answering OK then gave an empty reply with
+     * no marker and no error (#1474, 3/3), which a client cannot tell from an
+     * empty card. SPACe? and DELete already read the result.
+     *
+     * But a false result is not necessarily THIS listing's (#1477 audit,
+     * xhigh): the completion token and the result are shared, and an arm from
+     * the other transport that lands after LIST_DIR signalled, before this
+     * task woke, drains the listing's token, so this wait ends on THAT
+     * operation's failure. Pushing -200 then would glue the error onto a
+     * delivered `__END_OF_LIST__ OK` and report a listing that succeeded as
+     * failed. So the #1399 record decides, which is bound to this listing by
+     * generation: LIST_DIR is the only state that writes listing bytes, and it
+     * always reports success, so if any byte of THIS listing reached the wire
+     * the listing ran and the failure belongs to another operation, and the
+     * success path below is the truth. Closing the generation is safe either
+     * way: a listing that signalled has nothing left to write.
+     *
+     * Nothing of this listing delivered: no line-state reconcile, the
+     * previous unit's state is still the truth (as in the timeout branch). */
+    if (!sd_card_manager_GetLastOperationResult() &&
+        (sd_reply_FramingClose(framingGen) & SD_REPLY_FRAMING_DELIVERED) == 0u) {
         LOG_E("SD:LIST? - listing did not run: card not mounted or filesystem unusable\r\n");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
