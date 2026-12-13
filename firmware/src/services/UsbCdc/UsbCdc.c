@@ -1663,28 +1663,6 @@ void UsbCdc_PumpWrite(void) {
     (void)UsbCdc_BeginWrite(&gRunTimeUsbSttings);
 }
 
-
-/* fw#1361 item 4: a new opener (DTR 0 -> 1). Abort a USB SD transfer still
- * running for the previous opener, drop that session's in-flight write and
- * the bytes queued behind it, so the new opener starts clean instead of
- * receiving the rest of a file it did not ask for (bench: ~1.9 MB on both
- * images). Everything pending at the edge is the previous session's: the
- * caller runs this before any command of the new session is dispatched
- * (UsbCdc_ServiceReopenEdge). The queue is emptied on every edge, including
- * when nothing is in flight -- a reply can sit queued, not yet submitted.
- * Order matters: the SD reply is marked abandoned BEFORE the queue is reset
- * under wMutex, and UsbCdc_WriteToBufferUnless checks that mark under the
- * same mutex, so an SD enqueue either lands before the reset or is refused.
- * The whole decision runs under wMutex: UsbCdc_BeginWrite (which another task
- * can run, via UsbCdc_FlushWriteBuffer) holds it from taking bytes off the
- * queue until USB_DEVICE_CDC_Write has published the handle, so a write
- * mid-submission is seen here as in flight, never as nothing. Lock order is
- * wMutex then the driver mutex, the same as BeginWrite's submit; nothing on
- * the abort's completion path takes wMutex (UsbCdc_FinalizeWrite does not).
- * The in-flight write is dropped whole and counted whole in
- * UsbWriteDropBytes, even if the host had ACKed part of it: the device cannot
- * tell how much (no byte accounting on this path), so the count is an upper
- * bound by at most one write. USB task only. */
 /* #1385: set when UsbCdc_ReopenAbandonInCommand abandoned output for the
  * latched edge, so the recovery that services that edge counts it once even
  * if nothing is left to drop by then. Written and cleared on the USB task
@@ -1717,6 +1695,27 @@ static int UsbCdc_ReopenDropWrites(UsbCdcData_t* client) {
     return 0;
 }
 
+/* fw#1361 item 4: a new opener (DTR 0 -> 1). Abort a USB SD transfer still
+ * running for the previous opener, drop that session's in-flight write and
+ * the bytes queued behind it, so the new opener starts clean instead of
+ * receiving the rest of a file it did not ask for (bench: ~1.9 MB on both
+ * images). Everything pending at the edge is the previous session's: the
+ * caller runs this before any command of the new session is dispatched
+ * (UsbCdc_ServiceReopenEdge). The queue is emptied on every edge, including
+ * when nothing is in flight -- a reply can sit queued, not yet submitted.
+ * Order matters: the SD reply is marked abandoned BEFORE the queue is reset
+ * under wMutex, and UsbCdc_WriteToBufferUnless checks that mark under the
+ * same mutex, so an SD enqueue either lands before the reset or is refused.
+ * The whole decision runs under wMutex: UsbCdc_BeginWrite (which another task
+ * can run, via UsbCdc_FlushWriteBuffer) holds it from taking bytes off the
+ * queue until USB_DEVICE_CDC_Write has published the handle, so a write
+ * mid-submission is seen here as in flight, never as nothing. Lock order is
+ * wMutex then the driver mutex, the same as BeginWrite's submit; nothing on
+ * the abort's completion path takes wMutex (UsbCdc_FinalizeWrite does not).
+ * The in-flight write is dropped whole and counted whole in
+ * UsbWriteDropBytes, even if the host had ACKed part of it: the device cannot
+ * tell how much (no byte accounting on this path), so the count is an upper
+ * bound by at most one write. USB task only. */
 static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
     bool aborted = sd_card_manager_AbortUsbReply();
     int dropped = UsbCdc_ReopenDropWrites(client);
