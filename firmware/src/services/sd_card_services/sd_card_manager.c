@@ -8019,8 +8019,8 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
         static bool warned = false;
         if (!warned) {
             warned = true;
-            LOG_E("SD op refused at arm time - the SD task is suspended and "
-                  "cannot pump it (#589)\r\n");
+            LOG_E("SD op refused at arm time - the SD task is suspended or "
+                  "unpowered and cannot pump it (#589, #1439)\r\n");
         }
         /* CLEAR the requested mode, do not merely decline to copy it.
          * gpSDCardSettings is assigned from the caller's pointer on first use
