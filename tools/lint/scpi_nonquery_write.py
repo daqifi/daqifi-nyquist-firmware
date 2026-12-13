@@ -267,8 +267,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from cdef import (AmbiguousDefinition, compiler_view,  # noqa: E402
-                  line_comment_end, literal_end, parameters_before, splice)
+from cdef import (AmbiguousDefinition, _open_paren_of,  # noqa: E402
+                  compiler_view, line_comment_end, literal_end,
+                  parameters_before, splice)
 
 # ---------------------------------------------------------------------------
 # The command table.
@@ -331,6 +332,7 @@ _LIBSCPI_DIRS = ("libraries/scpi/libscpi/src", "libraries/scpi/libscpi/inc/scpi"
 _DISPATCHERS = ("SCPI_Input", "SCPI_Parse")
 
 # Words followed by `(` that are not calls of anything this graph could name.
+_CONTROL_HEADS = frozenset(("if", "while", "for", "switch"))
 _NOT_CALLEES = frozenset(
     "if while for switch return sizeof defined do case else goto _Alignof "
     "alignof __alignof__ _Static_assert static_assert __attribute__ "
@@ -734,7 +736,8 @@ def _parens_wrap(text, lv_start, closes):
     #1462 r1). `closes == 0` is a plain store. Each wrapping `(` must come
     straight before the lvalue (or the previous `(`), and the text before the
     outermost one must not end a callee: a name, `)` or `]`. A control word
-    (`if`, `return`, ...) is not a callee."""
+    (`if`, `return`, ...) is not a callee, and neither is the `)` that ends
+    a control head: `if (1) (fp) = W;` stores to fp (#1462 r2)."""
     if closes == 0:
         return True
     p = lv_start
@@ -745,7 +748,14 @@ def _parens_wrap(text, lv_start, closes):
     q = _prev_index(text, p)
     if q < 0:
         return True
-    if text[q] in ")]":
+    if text[q] == ")":
+        o = _open_paren_of(text, q)
+        w = _prev_index(text, o) if o >= 0 else -1
+        s = w
+        while s >= 0 and (text[s].isalnum() or text[s] in "_$"):
+            s -= 1
+        return w >= 0 and text[s + 1:w + 1] in _CONTROL_HEADS
+    if text[q] == "]":
         return False
     if text[q].isalnum() or text[q] in "_$":
         s = q
@@ -1108,22 +1118,31 @@ def _param_bounds(code, brace):
     """[(start, end)] offsets into `code` of the text inside every `[...]`
     of the parameter list the body opening at `brace` follows, nested
     brackets included. `code` keeps `compiler_view` offsets, so the list
-    `parameters_before` returns is found at the same place in it."""
+    `parameters_before` returns is found at the same place in it.
+
+    Only bounds at the list's own depth: one inside a nested declarator
+    (`void (*f)(char a[(hook = Quiet, 1)])`) is never evaluated, and reading
+    it would let a store that never runs resolve a pointer (#1462 r2)."""
     params = parameters_before(code, brace)
     if not params or "[" not in params:
         return []
     base = code.rfind(params, 0, brace)
     if base < 0:
         return []
-    out, i = [], 0
-    while True:
-        i = params.find("[", i)
-        if i < 0:
-            return out
-        close = _match_paren(params, i)
-        if close > i + 1:
-            out.append((base + i + 1, base + close))
-        i = close + 1
+    out, i, depth = [], 0, 0
+    while i < len(params):
+        c = params[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif c == "[" and depth == 0:
+            close = _match_paren(params, i)
+            if close > i + 1:
+                out.append((base + i + 1, base + close))
+            i = close
+        i += 1
+    return out
 
 
 _DEFINE = re.compile(
@@ -1266,8 +1285,7 @@ class Graph(object):
                 # #1352 (from #1277): a parameter's array bound is an
                 # expression evaluated on entry (`char a[scpi_printf(...)]`),
                 # so each one is read as more of the body. A bound inside a
-                # nested declarator is never evaluated; reading it anyway is
-                # the fail-closed direction.
+                # nested declarator is never evaluated and is not read.
                 for b0, b1 in _param_bounds(code, start):
                     self._add(relpath, name, code[b0:b1], b0,
                               _param_names(params), ctx)
@@ -3078,6 +3096,40 @@ _SELFTEST_1352 = [
         _AUDIT_REG, "struct Hook { Handler run; };\n" + _SLOT + _cb(
             "    struct Hook h;\n    h.run = Quiet;\n"
             "    *Slot(h.run) = Writer;\n    h.run(context);")),
+    # #1462 r2: a bound inside a nested declarator is never evaluated, so a
+    # store there must not resolve a pointer; and the `)` ending a control
+    # head is a statement start, not a callee.
+    _r3("1352-nested-bound-store", "a store inside a NESTED declarator's "
+        "bound does not resolve `hook`: still refused, as on main",
+        _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Writer;\n"
+        "static void Helper(scpi_t *context, void (*unused)(char a[(hook = "
+        "Quiet, 1)])) { (void)unused; hook(context); }\n"
+        + _cb("    Helper(context, 0);"),
+        problem="calls through 'hook'"),
+    _r3("1352-control-head-local", "`if (1) (fp) = Writer;` stores to fp",
+        _AUDIT_REG, _WRITER + _cb("    void (*fp)(scpi_t *) = Quiet;\n"
+                                  "    if (1) (fp) = Writer;\n"
+                                  "    fp(context);"),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-control-head-member", "`while (n--) (h.run) = Writer;` stores "
+        "to run", _AUDIT_REG, _hook_struct("run", _cb(
+            "    struct Hook h = { .run = Quiet };\n    int n = 1;\n"
+            "    while (n--) (h.run) = Writer;\n    h.run(context);")),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-slot-paren-callee", "`*(Slot)(fp) = Quiet;` -- a `)` that "
+        "closes a parenthesised CALLEE is no control head; fp stays Writer",
+        _AUDIT_REG, _SLOT + _cb(
+            "    Handler fp = Writer;\n    *(Slot)(fp) = Quiet;\n"
+            "    fp(context);"),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-slot-call-result", "`*Get()(fp) = Quiet;` -- a `)` that "
+        "closes a CALL is no control head; fp stays Writer (Get() itself is "
+        "refused as a computed callee)",
+        _AUDIT_REG, _SLOT + "typedef Handler *(*Getter)(Handler);\n"
+        "static Getter Get(void) { return Slot; }\n" + _cb(
+            "    Handler fp = Writer;\n    *Get()(fp) = Quiet;\n"
+            "    fp(context);"),
+        expect=["SYST:AUDIT"], problem="computed callee 'Get()'"),
     _r3("1352-control-quiet-bounds",
         "CONTROL: array bounds that call nothing (`a[n]`, `a[sizeof(int)]`) "
         "pass",
