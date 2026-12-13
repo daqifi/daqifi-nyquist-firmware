@@ -1663,12 +1663,6 @@ void UsbCdc_PumpWrite(void) {
     (void)UsbCdc_BeginWrite(&gRunTimeUsbSttings);
 }
 
-bool UsbCdc_ReopenEdgePending(void) {
-    /* #1385: the latch is a volatile bool written by the CDC event handler
-     * and cleared only by UsbCdc_ServiceReopenEdge; an aligned bool read is
-     * atomic here, and a stale false only delays the caller by one poll. */
-    return gRunTimeUsbSttings.dtrOpenEdge;
-}
 
 /* fw#1361 item 4: a new opener (DTR 0 -> 1). Abort a USB SD transfer still
  * running for the previous opener, drop that session's in-flight write and
@@ -1691,13 +1685,21 @@ bool UsbCdc_ReopenEdgePending(void) {
  * UsbWriteDropBytes, even if the host had ACKed part of it: the device cannot
  * tell how much (no byte accounting on this path), so the count is an upper
  * bound by at most one write. USB task only. */
-static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
-    bool aborted = sd_card_manager_AbortUsbReply();
+/* #1385: set when UsbCdc_ReopenAbandonInCommand abandoned output for the
+ * latched edge, so the recovery that services that edge counts it once even
+ * if nothing is left to drop by then. Written and cleared on the USB task
+ * only (the in-command caller and the recovery), so no lock. */
+static bool gUsbReopenAbandonedEarly = false;
+
+/* The drop half of the reopen recovery: cancel the in-flight write and empty
+ * the queue, and account the bytes. -> 1 if anything was dropped, 0 if
+ * nothing was, -1 if wMutex could not be taken (nothing touched). */
+static int UsbCdc_ReopenDropWrites(UsbCdcData_t* client) {
     bool dropped = false;
     uint32_t inFlight = 0U;
     uint32_t queued;
     if (xSemaphoreTake(client->wMutex, portMAX_DELAY) != pdTRUE) {
-        return;
+        return -1;
     }
     if (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
         inFlight = client->writeBufferLength;   /* FinalizeWrite zeroes it */
@@ -1710,10 +1712,40 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
         taskENTER_CRITICAL();
         gUsbWriteDropBytes += (uint64_t)(dropped ? inFlight : 0U) + (uint64_t)queued;
         taskEXIT_CRITICAL();
+        return 1;
     }
-    if (aborted || dropped || (queued > 0U)) {
+    return 0;
+}
+
+static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
+    bool aborted = sd_card_manager_AbortUsbReply();
+    int dropped = UsbCdc_ReopenDropWrites(client);
+    bool early = gUsbReopenAbandonedEarly;
+    if (dropped < 0) {
+        return;                 /* as before: nothing touched, nothing counted */
+    }
+    gUsbReopenAbandonedEarly = false;
+    if (aborted || (dropped > 0) || early) {
         gUsbReopenAborts++;
     }
+}
+
+bool UsbCdc_ReopenAbandonInCommand(void) {
+    /* The latch is a volatile bool written by the CDC event handler and
+     * cleared only by UsbCdc_ServiceReopenEdge; an aligned bool read is
+     * atomic, and a stale false only delays the caller by one poll. Same
+     * order as UsbCdc_ReopenRecover: the SD reply is marked abandoned BEFORE
+     * the queue is reset, so an SD enqueue either lands before the reset or
+     * is refused (UsbCdc_WriteToBufferUnless). */
+    if (!gRunTimeUsbSttings.dtrOpenEdge) {
+        return false;
+    }
+    bool aborted = sd_card_manager_AbortUsbReply();
+    int dropped = UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings);
+    if (aborted || (dropped > 0)) {
+        gUsbReopenAbandonedEarly = true;
+    }
+    return true;
 }
 
 /* fw#1361 item 4: act on a latched DTR 0 -> 1 edge. Called at the top of each
@@ -1731,8 +1763,9 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
  * deliberately not acted on inside a command: a handler that is still running
  * (a pumped SD:LISt?, or a GET before it arms) would carry on after the
  * recovery. A USB SD:LISt? still running at the reopen used to keep sending
- * its listing until its handler returned; since #1385 its pumped wait reads
- * this latch (UsbCdc_ReopenEdgePending), marks the reply abandoned and stops
+ * its listing until its handler returned; since #1385 its pumped wait checks
+ * this latch (UsbCdc_ReopenAbandonInCommand), abandons the listing and drops
+ * the previous opener's queued and in-flight bytes at once, and stops
  * pumping, and the recovery below still runs when the handler returns. */
 static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
     if (client->dtrOpenEdge) {

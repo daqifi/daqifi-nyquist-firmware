@@ -8320,23 +8320,23 @@ bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
     /* #1385: the only caller is SD:LISt? (SCPI_StorageSDListDir). Over USB it
      * runs on app_USBDeviceTask, which services a reopen (fw#1361) only
      * between commands, so before this a listing kept flowing to a NEW opener
-     * for as long as this wait pumped. Once a reopen edge is latched, mark the
-     * reply abandoned and stop pumping:
-     *  - sd_card_manager_AbortUsbReply() is the mark fw#1361's recovery itself
-     *    sets for a running LIST; the producer's DataReadyCB loop checks it on
-     *    every attempt and the walk unwinds on the abort it requests, so the
-     *    listing ends and this wait completes;
-     *  - not pumping leaves the queued bytes and any in-flight write for the
-     *    recovery, which still runs when this command returns and drops them.
-     * The latch is only read here, never cleared. */
+     * for as long as this wait pumped. Once a reopen edge is latched,
+     * UsbCdc_ReopenAbandonInCommand() marks the reply abandoned (the mark
+     * fw#1361's recovery sets for a running LIST: the producer's DataReadyCB
+     * loop checks it on every attempt and the walk unwinds on the abort it
+     * requests, so the listing ends and this wait completes) and drops the
+     * previous opener's queued and in-flight bytes at once, and this wait
+     * stops pumping. Dropping only at the recovery, after the handler
+     * returned, let the in-flight write reach the new opener (bench: 1024 B
+     * per cycle). The latch is left for the recovery, which still runs when
+     * this command returns. */
     bool pump = toUsb;
     const TickType_t start = xTaskGetTickCount();
     for (;;) {
         if (xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice) == pdTRUE) {
             return true;
         }
-        if (pump && UsbCdc_ReopenEdgePending()) {
-            (void)sd_card_manager_AbortUsbReply();
+        if (pump && UsbCdc_ReopenAbandonInCommand()) {
             pump = false;
         }
         if (pump) {
