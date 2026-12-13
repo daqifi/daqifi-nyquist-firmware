@@ -190,9 +190,9 @@ IFACE = ROOT / "firmware/src/services/SCPI/SCPIInterface.c"
 # The command table rows that must route to the guarded path.
 EXPECTED_REGISTRATIONS = {
     "CONFigure:ADC:SAVEcal":
-        '{.pattern = "CONFigure:ADC:SAVEcal", .callback = SCPI_ADCCalSave,},',
+        '{.pattern = "CONFigure:ADC:SAVEcal", .callback = SCPI_ADCCalSave, .tag = SCPI_MAXP(0),},',
     "CONFigure:ADC:SAVEFcal":
-        '{.pattern = "CONFigure:ADC:SAVEFcal", .callback = SCPI_ADCCalFSave,},',
+        '{.pattern = "CONFigure:ADC:SAVEFcal", .callback = SCPI_ADCCalFSave, .tag = SCPI_MAXP(0),},',
 }
 
 # The entire body of every function on the path, verbatim with whitespace

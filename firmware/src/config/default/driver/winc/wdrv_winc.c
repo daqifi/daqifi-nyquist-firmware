@@ -91,6 +91,11 @@ Microchip or any third party.
 
 #define ETHERNET_HDR_LEN                    14
 
+/* DAQiFi #1428: the READY state's longest wait for a driver event before
+ * returning to lWDRV_WINC_Tasks, which services the client receive re-arm
+ * (see the SYS_STATUS_READY case below). */
+#define DAQIFI_WINC_READY_PEND_MS   10U
+
 #define WDRV_WINC_PACKET_POOL_MIN_THRES     4
 
 // *****************************************************************************
@@ -2421,7 +2426,13 @@ void WDRV_WINC_Tasks(SYS_MODULE_OBJ object)
         /* Running steady state. */
         case SYS_STATUS_READY:
         {
-            if (OSAL_RESULT_TRUE == OSAL_SEM_Pend(&pDcpt->pCtrl->drvEventSemaphore, OSAL_WAIT_FOREVER))
+            /* DAQiFi #1428: a finite pend, not OSAL_WAIT_FOREVER. On a
+             * timeout the handler is skipped and control returns to
+             * lWDRV_WINC_Tasks (tasks.c), whose wifi_tcp_server_ServiceRearm()
+             * performs a receive re-arm WifiTask requested while this task was
+             * blocked here -- no post of this semaphore accompanies that
+             * request. Every post still runs the handler exactly as before. */
+            if (OSAL_RESULT_TRUE == OSAL_SEM_Pend(&pDcpt->pCtrl->drvEventSemaphore, DAQIFI_WINC_READY_PEND_MS))
             {
                 if (SYS_STATUS_READY != pDcpt->sysStat)
                 {

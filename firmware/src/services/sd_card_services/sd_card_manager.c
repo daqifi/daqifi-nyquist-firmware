@@ -99,6 +99,14 @@ _Static_assert(offsetof(SYS_FS_FSTAT, lfname) >= sizeof(FILINFO),
  * re-deriving the table above would silently walk the parent back toward the
  * wedge. */
 #define SD_CARD_MANAGER_MAX_BUCKET         SD_CARD_MANAGER_MAX_DIR_FILES
+/* #1386: Util/SdOperand.h restates these to bound what SD:GET / SD:CRC /
+ * SD:DELete accept; a change here must change it too. */
+_Static_assert(SD_CARD_MANAGER_MAX_BUCKET <= 999999u,
+               "a bucket past 999999 widens \"P%03u/\" past SD_OPERAND_BUCKET_SEG_MAX");
+_Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,
+               "a split counter past 9999 outgrows SD_OPERAND_SPLIT_SUFFIX_MAX");
+_Static_assert(SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX,
+               "SdOperand.h name limit != SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX");
 /* Advancing a bucket costs a DirectoryMake + a CountDirEntries that is itself
  * bounded to MAX_DIR_FILES entries (~2 sectors for a full bucket), so one
  * advance is a few milliseconds.
@@ -400,6 +408,33 @@ static volatile bool gUsbReplyAbandoned = false;
  * PIC32MZ; volatile is here because the two contexts differ, not to imply
  * read-modify-write safety. */
 static volatile bool gSdRotating = false;
+
+/* #1336: how the most recent SESSION ended, for SD:BENCHmark? to report how
+ * many files its run produced. gSdSessionEndCounter is the part counter the
+ * session ended with (0 for an unsplit file); gSdSessionEndGen counts session
+ * ends. Both are written together, by the SD task, at the one point where a
+ * session's split state is reset (UNMOUNT_DISK), inside one critical section,
+ * and read together by sd_card_manager_GetSessionEnd(). A reader that samples
+ * the generation before and after its own session can tell whether exactly
+ * one session ended in between -- but not whose it was; gSdSessionEndArmSeq
+ * answers that.
+ *
+ * WHOSE session (#1451 audit r2): a file name is not an identity. An arm
+ * cancelled before its file opens (SD:ENAble 1 from the other transport)
+ * leaves the benchmark's scratch name staged, and a STR:START then opens a
+ * real recording under it. So every WRITE arm takes a number:
+ * gSdWriteArmSeq counts them (sd_UpdateSettingsImpl, in the critical section
+ * that already decides the arm kind), gSdPlainArmSeq is the number of the
+ * last PLAIN arm -- only SD:BENCHmark arms one, and its testInProgress claim
+ * admits one at a time, so the benchmark reads its own number back without a
+ * race against a streaming arm -- and gSdSessionEndArmSeq is the arm count
+ * when the session ended. Equal to the benchmark's own number means no other
+ * write was armed between the benchmark's arm and that session's end. */
+static uint32_t gSdSessionEndCounter = 0U;
+static uint32_t gSdSessionEndGen = 0U;
+static uint32_t gSdWriteArmSeq = 0U;
+static uint32_t gSdPlainArmSeq = 0U;
+static uint32_t gSdSessionEndArmSeq = 0U;
 
 /* #824: is the CURRENT write session a streaming log?
  *
@@ -3880,9 +3915,15 @@ static void sd_OpenSessionManifest(void) {
      *
      * The manifest's own basename is `<file>.mfst` -- the FULL configured name
      * plus the extension (#1124 r17) -- and every command that
-     * retrieves a file -- SD:GET, SD:CRC?, SD:DELete -- validates its operand
+     * retrieves a file -- SD:GET, SD:CRC?, SD:DELete -- validated its operand
      * against SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX (the `fileValid` check in
-     * sd_card_manager_ProcessState). `base` is the configured FILE with its
+     * sd_card_manager_ProcessState). #1386 since raised that limit for a
+     * name to SD_OPERAND_MAX (53, Util/SdOperand.h), so a 41-45 character
+     * manifest name is now fetchable; this gate still uses the
+     * old 40 and refuses it. That is conservative, never unsafe, and is left
+     * as it was on purpose: relaxing it changes which sessions get a manifest,
+     * which is a decision for the manifest's own owners, not a side effect of
+     * #1386. `base` is the configured FILE with its
      * extension stripped, itself capped at that same 40. So a 40-char FILE
      * ending in ".csv" gives a 36-char base and a 41-char manifest name: ONE
      * over the cap, and THE MANIFEST THIS FEATURE WRITES CANNOT BE FETCHED BY
@@ -4428,8 +4469,12 @@ void sd_card_manager_ProcessState() {
                 const char* dirName = sd_ListDirTarget(gpSDCardSettings);
                 bool dirValid = strlen(dirName) > 0 &&
                                strlen(dirName) <= SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX;
+                /* #1386: an operand may be as long as the longest path the
+                 * device writes; a logging name stays at the SD:FILE limit. */
                 bool fileValid = strlen(opName) > 0 &&
-                                strlen(opName) <= SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX;
+                                strlen(opName) <= (isTransientOp
+                                        ? (size_t)SD_OPERAND_MAX
+                                        : (size_t)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
 
                 // LIST and FORMAT modes don't need a filename
                 // DELETE, READ, WRITE, CRC need a filename. #724 (Qodo): include
@@ -5010,6 +5055,13 @@ void sd_card_manager_ProcessState() {
                  * PC-side reformat, it ignored space freed by deleting files,
                  * and it stopped the same base filename from overwriting. Do
                  * not reintroduce it without re-reading those three cases. */
+                /* #1336: latch how this session ended before its split
+                 * state is reset (see gSdSessionEndGen). */
+                taskENTER_CRITICAL();
+                gSdSessionEndCounter = gSDCardData.fileCounter;
+                gSdSessionEndArmSeq = gSdWriteArmSeq;
+                gSdSessionEndGen++;
+                taskEXIT_CRITICAL();
                 gSDCardData.fileCounter = 0;
                 gSDCardData.currentFileBytes = 0;
                 /* #924: the manifest's session state resets with the file
@@ -5275,8 +5327,9 @@ void sd_card_manager_ProcessState() {
                 if (!SdManifest_NameIsUsable(nameOperand)) {
                     /* Remedy FIRST: Logger truncates the TAIL at 125 B
                      * (Logger.c), so the actionable half must survive a long
-                     * name. 62 fixed bytes + a 40-byte name = 102 worst case. */
-                    /* log_budget: max=40 -- SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX */
+                     * name. 62 fixed bytes + a 53-byte name = 115 worst case
+                     * (#1386: an operand name is up to SD_OPERAND_MAX). */
+                    /* log_budget: max=53 -- SD_OPERAND_MAX (opFile; file is 40) */
                     LOG_E("[SD1124] notafile '%s' ends in a separator",
                           nameOperand);
                     gSDCardData.writeRefuseReason = SD_REFUSE_NAME_NOT_A_FILE;
@@ -7967,6 +8020,20 @@ void sd_card_manager_SetCircularBuffer(uint8_t* buf, uint32_t size) {
     xSemaphoreGive(gSDCardData.wMutex);
 }
 
+/* #1336 (#1451 audit r4): every byte WriteToBuffer has ever accepted, from ANY
+ * caller, modulo 2^32. SD:BENCHmark compares the growth across its run with
+ * the bytes it wrote itself: more means another producer -- a STR:START that
+ * armed before the benchmark and adopted its file without arming again -- put
+ * data into that file, so the run cannot vouch for it. Counting at the single
+ * entry every producer uses couples the check to the write itself, not to any
+ * one way a writer can join a session. Written only under wMutex; an aligned
+ * 32-bit read is atomic on PIC32MZ. Never reset: callers use differences. */
+static volatile uint32_t gSdAcceptedBytes = 0U;
+
+uint32_t sd_card_manager_GetAcceptedBytes(void) {
+    return gSdAcceptedBytes;
+}
+
 size_t sd_card_manager_WriteToBuffer(const char* pData, size_t len) {
     if (len == 0) return 0;
     if (gpSDCardSettings->enable != 1 || gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -8007,6 +8074,7 @@ size_t sd_card_manager_WriteToBuffer(const char* pData, size_t len) {
         return 0;
     }
     size_t bytesAdded = CircularBuf_AddBytes(&gSDCardData.wCirbuf, (uint8_t*)pData, len);
+    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */
     xSemaphoreGive(gSDCardData.wMutex);
     return bytesAdded;
 }
@@ -8024,6 +8092,31 @@ bool sd_card_manager_Deinit() {
  * PARAMETER rather than a global precisely so that no other caller can consume
  * or clobber it (audit round 8). The three public wrappers below are the whole
  * API. */
+/* #1362: does this sd_UpdateSettingsImpl() call need the forced DEINIT?
+ *
+ * No, in exactly one case: a mode-NONE call (a teardown or a plain setter such
+ * as SD:ENAble) while the manager is already idle and the SD task cannot run
+ * because the device is not powered. There is nothing to tear down, and the
+ * DEINIT would never be stepped: app_SDCardTask parks in WAIT_POWER_UP without
+ * calling sd_card_manager_ProcessState(), and DEINIT reads as busy, so every
+ * later IsBusy() reader (SD:ENAble 0 among them) was refused until power-up.
+ *
+ * Skipping it applies nothing differently. The settings ARE the runtime config
+ * object this function was handed (sd_card_manager_Init keeps the pointer), and
+ * the setter has already written them. The DEINIT applies none of them: its
+ * handler clears four session flags and steps UNMOUNT_DISK -> INIT, which does
+ * nothing with mode NONE. Every operation or session re-enters this function,
+ * which forces DEINIT itself, so the next one reads the settings fresh.
+ *
+ * An ARM (mode != NONE) always needs it, and so does a manager that is not
+ * idle: that is GracefulShutdown's teardown, which it pumps itself. Pure, so
+ * the host check compiles it from this file. */
+static bool sd_ArmNeedsDeinit(sd_card_manager_mode_t mode, bool managerIdle,
+                              bool powerAllowsSd) {
+    return !((mode == SD_CARD_MANAGER_MODE_NONE) && managerIdle &&
+             !powerAllowsSd);
+}
+
 static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
                                   SdWriteArmKind arm) {
     /* #589 P1: SD activity expected - restore the fast detect-poll cadence.
@@ -8146,6 +8239,16 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
                                                 pSettings->file);
 
         taskENTER_CRITICAL();
+        /* #1336 (#1451 r2): number every WRITE arm -- the two arm kinds, and
+         * a generic update that carries mode WRITE too, so no path re-arms a
+         * write unnumbered. See gSdWriteArmSeq. */
+        if ((arm != SD_WRITE_ARM_NONE)
+                || (pSettings->mode == SD_CARD_MANAGER_MODE_WRITE)) {
+            gSdWriteArmSeq++;
+            if (arm == SD_WRITE_ARM_PLAIN) {
+                gSdPlainArmSeq = gSdWriteArmSeq;
+            }
+        }
         if (arm == SD_WRITE_ARM_STREAMING) {
             gWriteSessionIsStreamingLog = true;
         } else if (arm == SD_WRITE_ARM_PLAIN) {
@@ -8232,6 +8335,17 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
      * name, and keeps a future caller from inheriting a teardown it never asked
      * for. Arming paths keep the plain (clobberable) DEINIT they had before;
      * protecting those is a different problem from the one #800 describes. */
+    /* #1362: neither the sticky teardown flag nor the DEINIT when there is
+     * nothing to tear down and no task to step it (see sd_ArmNeedsDeinit). */
+    if (gpSDCardSettings != NULL) {
+        const bool needsDeinit =
+                sd_ArmNeedsDeinit(gpSDCardSettings->mode,
+                                  sd_card_manager_IsIdle(),
+                                  app_SDCard_PowerAllowsSd());
+        if (!needsDeinit) {
+            return true;
+        }
+    }
     if (gpSDCardSettings == NULL ||
         gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_NONE) {
         gSdTeardownRequested = true;
@@ -8397,6 +8511,47 @@ bool sd_card_manager_WaitForCompletion(uint32_t timeoutMs) {
               "\r\n");
         return false;  // Timeout
     }
+}
+
+bool sd_card_manager_GetWriteFile(char *out, size_t outLen,
+                                  uint32_t *counter, uint32_t *sessionEndGen) {
+    bool ok = false;
+    if (out == NULL || outLen == 0U || counter == NULL || sessionEndGen == NULL) {
+        return false;
+    }
+    out[0] = '\0';
+    /* One critical section, so the path, the counter and the generation are
+     * one observation. The copy is bounded by outLen (at most
+     * SD_BENCH_PATH_MAX + 1 bytes for the only caller). */
+    taskENTER_CRITICAL();
+    size_t n = strnlen(gSDCardData.filePath, outLen);
+    if (n > 0U && n < outLen) {
+        memcpy(out, gSDCardData.filePath, n + 1U);
+        ok = true;
+    }
+    *counter = gSDCardData.fileCounter;
+    *sessionEndGen = gSdSessionEndGen;
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
+void sd_card_manager_GetSessionEnd(uint32_t *counter, uint32_t *sessionEndGen,
+                                   uint32_t *armSeq) {
+    if (counter == NULL || sessionEndGen == NULL || armSeq == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    *counter = gSdSessionEndCounter;
+    *sessionEndGen = gSdSessionEndGen;
+    *armSeq = gSdSessionEndArmSeq;
+    taskEXIT_CRITICAL();
+}
+
+uint32_t sd_card_manager_GetPlainArmSeq(void) {
+    taskENTER_CRITICAL();
+    const uint32_t seq = gSdPlainArmSeq;
+    taskEXIT_CRITICAL();
+    return seq;
 }
 
 bool sd_card_manager_GetLastOperationResult(void) {

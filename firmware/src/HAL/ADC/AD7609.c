@@ -476,17 +476,33 @@ read_cleanup:
 bool AD7609_TriggerConversion(const AD7609ModuleConfig* moduleConfig)
 {
     UNUSED(moduleConfig);
+    switch (AD7609_TriggerConversionQuiet()) {
+        case AD7609_TRIG_STARTED:
+            return true;
+        case AD7609_TRIG_BUSY:
+            LOG_D_SESSION(LOG_SESSION_AD7609_BUSY, "AD7609: conversion busy, skipping");
+            return false; // Skip conversion if still busy
+        case AD7609_TRIG_NO_CONFIG:
+        default:
+            LOG_E("AD7609_TriggerConversion: pModuleConfigAD7609 is NULL");
+            return false;
+    }
+}
 
+/* #1443: the trigger without any logging, so ADC_Tasks can issue it inside
+ * the critical section that also checks no session owns the ADC. Only a GPIO
+ * read and a 200 ns CONVST pulse (core-timer busy-wait): no LOG, printf, FP
+ * or blocking call. The caller logs the returned status outside. */
+AD7609TrigStatus AD7609_TriggerConversionQuiet(void)
+{
     if (pModuleConfigAD7609 == NULL) {
-        LOG_E("AD7609_TriggerConversion: pModuleConfigAD7609 is NULL");
-        return false;
+        return AD7609_TRIG_NO_CONFIG;
     }
 
     // Check if the AD7609 is busy
     bool busy = GPIO_PinRead(pModuleConfigAD7609->BSY_Pin);
     if (busy) {
-        LOG_D_SESSION(LOG_SESSION_AD7609_BUSY, "AD7609: conversion busy, skipping");
-        return false; // Skip conversion if still busy
+        return AD7609_TRIG_BUSY;
     }
 
     // Ensure CONVST is at idle HIGH before pulsing (defensive check)
@@ -507,7 +523,7 @@ bool AD7609_TriggerConversion(const AD7609ModuleConfig* moduleConfig)
     }
 
     GPIO_PinWrite(pModuleConfigAD7609->CONVST_Pin, true);   // Return to idle HIGH
-    return true;
+    return AD7609_TRIG_STARTED;
 }
 
 double AD7609_ConvertToVoltage(

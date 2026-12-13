@@ -1,0 +1,9 @@
+# Callbacks whose call graph reads libscpi's raw program data, reviewed for
+# parameters read by a route scpi_param_bound.py cannot count. One reason
+# comment directly above each entry (the checker enforces it).
+
+# SD:GET (#1265 r2) reads parser_state.numberOfParameters and the program-data
+# token's ptr ONLY to refuse a list libscpi could not lex (count -1) unless it
+# is the empty line. It reads no parameter that way: its file name and tag
+# come through SCPI_ParamCharacters / SCPI_Parameter, which the bound counts.
+SCPI_StorageSDGetData

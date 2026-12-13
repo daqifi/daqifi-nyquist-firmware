@@ -419,6 +419,7 @@ static scpi_result_t TestBypassQuery(scpi_t * context) {
         cap->len += n;
     }
     context->line_open = TRUE;
+    context->line_multiline = TRUE; /* #1400, as SCPIStorageSD.c */
     context->unit_output = TRUE;    /* #1403, as SCPIStorageSD.c */
     context->msg_payload = TRUE;
     return SCPI_RES_OK;
@@ -549,7 +550,33 @@ static scpi_result_t TestBinaryQuery(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+/* #1452: replies that end their own last line, in the shapes the firmware's
+ * direct writers use. */
+#define TEST_TWOLINE_REPLY "A\r\n\r\n"     /* SYSTem:LOG:CMDHistory?'s body */
+#define TEST_LFJSON_REPLY  "{\"a\":1}\n"     /* SCPILAN.c's JSON, value API */
+
+static scpi_result_t TestTwoLineQuery(scpi_t * context) {
+    context->interface->write(context, TEST_TWOLINE_REPLY,
+                              strlen(TEST_TWOLINE_REPLY));
+    return SCPI_RES_OK;
+}
+
+static scpi_result_t TestLfJsonQuery(scpi_t * context) {
+    SCPI_ResultMnemonic(context, TEST_LFJSON_REPLY);
+    return SCPI_RES_OK;
+}
+
+static scpi_result_t TestSplitCrlfQuery(scpi_t * context) {
+    /* The line ending in two writes: the tracker sees only the last one. */
+    context->interface->write(context, "LINE\r", 5);
+    context->interface->write(context, "\n", 1);
+    return SCPI_RES_OK;
+}
+
 static const scpi_command_t gTestCommands[] = {
+    {.pattern = "TEST:TWOLINE?", .callback = TestTwoLineQuery},
+    {.pattern = "TEST:LFJSON?", .callback = TestLfJsonQuery},
+    {.pattern = "TEST:SPLITCRLF?", .callback = TestSplitCrlfQuery},
     {.pattern = "*OK?", .callback = TestOkQuery},
     {.pattern = "TEST:FAIL?", .callback = TestFailQuery},
     {.pattern = "TEST:FAILSET", .callback = TestFailSet},
@@ -810,6 +837,111 @@ TEST(bypass_writer_as_only_unit_is_unaffected) {
      * was never armed). Pinned so a future change can't quietly make the
      * single-command case grow a stray leading ';'. */
     ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n");
+}
+
+/* ---- #1400: a ';' after SD:LISt? starts a line of its own ---------------
+ * The listing leaves its LAST line (the end marker) open, so the next unit's
+ * separator used to land on it: "__END_OF_LIST__ OK;1" (bench, *OPC? for
+ * the "1"), which a client matching the marker as a whole line misses. The
+ * separator now starts a new line ("\r\n;"), the shape every
+ * self-terminating multi-line writer (SYST:INFo?, SYST:LOG?, ...) already
+ * gives. A lone listing and single-line results are unchanged. */
+
+TEST(bypass_writer_then_query_puts_the_separator_on_a_new_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:BYPASS?;*OK?");
+
+    /* Pre-fix: TEST_BYPASS_PAYLOAD ";OK\r\n". */
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;OK\r\n");
+}
+
+TEST(bypass_writer_between_queries_as_reported) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The issue's own shape: *OPC?;SD:LISt?;*OPC?. The separator AHEAD of
+     * the listing follows a single-line result and stays a bare ';'. */
+    FeedLine(&ctx, "*OK?;TEST:BYPASS?;*OK?");
+
+    ASSERT_CAPTURE_EQ("OK;" TEST_BYPASS_PAYLOAD "\r\n;OK\r\n");
+}
+
+TEST(bypass_writer_rule_applies_to_one_separator_only) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The result after the listing is single-line, so the separator after
+     * IT is a bare ';' again. */
+    FeedLine(&ctx, "TEST:BYPASS?;*OK?;*OK?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;OK;OK\r\n");
+}
+
+TEST(bypass_writer_then_direct_writer_puts_the_separator_on_a_new_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:DIRECT?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;DIRECT\r\n");
+}
+
+TEST(bypass_writer_twice_puts_the_separator_on_a_new_line) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The second listing's own entry flush writes the separator. */
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:BYPASS?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;" TEST_BYPASS_PAYLOAD "\r\n");
+}
+
+TEST(bypass_writer_then_no_write_query_keeps_both_fields) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* The no-write unit's separator is flushed late, by the next unit
+     * (flushStaleDelimiter(), parser.c); it still starts the new line, and
+     * the separator after the empty field is a bare ';'. */
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:NOWRITE?;*OK?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD "\r\n;;OK\r\n");
+}
+
+TEST(bypass_writer_then_failing_query_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* A failing unit's separator is discarded and the error closes the
+     * listing's line itself: exactly today's bytes. */
+    FeedLine(&ctx, "TEST:BYPASS?;:TEST:FAIL?");
+
+    ASSERT_CAPTURE_EQ(TEST_BYPASS_PAYLOAD
+                      "\r\n**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(single_line_results_keep_the_bare_separator) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:DIRECT?;*OK?");
+
+    ASSERT_CAPTURE_EQ("DIRECT;OK\r\n");
+}
+
+TEST(self_terminated_writer_then_query_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+
+    /* SYST:INFo?, SYST:LOG?, SYST:LOG:LEVel?, SYST:LOG:CMDHistory? and
+     * SD:INFO? close their own last line; the ';' already starts a new line
+     * (bench, 2026-12-11) and must not gain a second line ending. */
+    FeedLine(&ctx, "TEST:SELFTERM?;*OK?");
+
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY ";OK\r\n");
+}
+
+TEST(bypass_writer_flag_does_not_leak_into_the_next_message) {
+    NEW_TEST_CONTEXT(ctx);
+
+    FeedLine(&ctx, "TEST:BYPASS?");
+    memset(&gCapture, 0, sizeof(gCapture));
+    FeedLine(&ctx, "*OK?;*OK?");
+
+    ASSERT_CAPTURE_EQ("OK;OK\r\n");
 }
 
 /* ---- round-2 Qodo finding ("Early SD timeouts add a blank line"): a
@@ -1220,11 +1352,11 @@ TEST(queue_only_error_keeps_the_units_separator) {
 
     FeedLine(&ctx, "*OK?;TEST:QUEUEONLY?");
 
-    /* Pre-fix: "OK0,0,START_REFUSED,0,0\r\n" -- two fields merged. The
-     * trailing CRLF is libscpi's end-of-message terminator after a
-     * self-terminated direct write, which main writes too (first_output is
-     * FALSE behind *OK?): the queue-only push no longer changes it. */
-    ASSERT_CAPTURE_EQ("OK;" TEST_QUEUEONLY_REPLY "\r\n");
+    /* Pre-fix: "OK0,0,START_REFUSED,0,0\r\n" -- two fields merged. #1452:
+     * the reply closed its own line, so libscpi's end-of-message terminator
+     * no longer follows it with an empty line (it did until #1452, as main
+     * did then; first_output is FALSE behind *OK?). */
+    ASSERT_CAPTURE_EQ("OK;" TEST_QUEUEONLY_REPLY);
     ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
 }
 
@@ -1578,6 +1710,121 @@ TEST(binary_reply_ending_in_lf_then_query_keeps_its_separator) {
     ASSERT_CAPTURE_EQ(TEST_BINARY_REPLY ";OK\r\n");
 }
 
+/* ---- #1452: a reply that ended its own line with CRLF gets no second,
+ * empty line from the end-of-message terminator. Hardware shape:
+ * SYSTem:STORage:SD:BENCHmark? answered "65536,77,851116\r\n\r\n", and a
+ * client reading one line per query fell one reply behind. ------------- */
+
+TEST(self_terminated_reply_alone_gets_one_line_ending) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:SELFTERM?");
+    /* Pre-fix: "LINE\r\n\r\n". */
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY);
+}
+
+TEST(self_terminated_reply_after_a_value_gets_one_line_ending) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "*OK?;TEST:SELFTERM?");
+    /* Pre-fix: "OK;LINE\r\n\r\n". */
+    ASSERT_CAPTURE_EQ("OK;" TEST_SELFTERM_REPLY);
+}
+
+TEST(self_terminated_reply_then_value_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:SELFTERM?;*OK?");
+    /* The value's line is open, so the terminator is still owed. */
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY ";OK\r\n");
+}
+
+TEST(multi_line_reply_keeps_its_own_lines_and_loses_only_the_extra_one) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:TWOLINE?");
+    /* Pre-fix: "A\r\n\r\n\r\n". The body's own blank line is the
+     * callback's, not libscpi's, and stays. */
+    ASSERT_CAPTURE_EQ(TEST_TWOLINE_REPLY);
+}
+
+TEST(empty_reply_alone_keeps_its_lone_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* SYSTem:LOG? on an empty log answers exactly "\r\n": nothing was
+     * written, so the terminator IS the reply, and clients read it as one. */
+    FeedLine(&ctx, "TEST:EMPTY?");
+    ASSERT_CAPTURE_EQ("\r\n");
+    memset(&gCapture, 0, sizeof(gCapture));
+    FeedLine(&ctx, "TEST:NOWRITE?");
+    ASSERT_CAPTURE_EQ("\r\n");
+}
+
+TEST(empty_reply_after_a_self_terminated_one_keeps_its_field) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:SELFTERM?;:TEST:EMPTY?");
+    /* The ';' opens the empty unit's field, so the terminator closes it. */
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY ";\r\n");
+}
+
+TEST(empty_reply_after_a_self_terminated_message_keeps_its_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* The rule is per message: the previous message's CRLF must not make a
+     * later empty reply look closed. */
+    FeedLine(&ctx, "TEST:SELFTERM?");
+    memset(&gCapture, 0, sizeof(gCapture));
+    FeedLine(&ctx, "TEST:EMPTY?");
+    ASSERT_CAPTURE_EQ("\r\n");
+}
+
+TEST(value_reply_alone_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+}
+
+TEST(reply_ending_in_a_bare_lf_keeps_the_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* Out of #1452's rule (CRLF only): SCPILAN.c's JSON replies end "\n" and
+     * keep libscpi's CRLF after it, byte-identical to before. */
+    FeedLine(&ctx, "TEST:LFJSON?");
+    ASSERT_CAPTURE_EQ(TEST_LFJSON_REPLY "\r\n");
+}
+
+TEST(crlf_split_across_two_writes_keeps_the_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* The disclosed fail-safe: the tracker cannot see a CR from an earlier
+     * write, so the reply reads as LF-ended and keeps today's bytes. */
+    FeedLine(&ctx, "TEST:SPLITCRLF?");
+    ASSERT_CAPTURE_EQ("LINE\r\n\r\n");
+}
+
+TEST(binary_reply_ending_in_crlf_bytes_keeps_the_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* SCPI_WriteBinary() leaves the line open, so binary data that happens
+     * to end 0x0D 0x0A is never taken for a closed line. */
+    FeedLine(&ctx, "TEST:BINARY?");
+    ASSERT_CAPTURE_EQ(TEST_BINARY_REPLY "\r\n");
+}
+
+TEST(self_terminated_reply_mid_stream_gets_one_line_ending) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    FeedLine(&ctx, "TEST:SELFTERM?");
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY);
+}
+
+TEST(self_terminated_reply_then_error_is_unchanged) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:SELFTERM?;:TEST:FAIL?");
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY "**ERROR: -200, \"Execution error\"\r\n");
+}
+
+TEST(empty_reply_after_an_error_line_keeps_its_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    /* The error line ends CRLF, so line_end_crlf is TRUE when the empty
+     * query opens its field (no ';' after an error). Only line_open says
+     * that field is still owed its terminator. */
+    FeedLine(&ctx, "TEST:SELFTERM?;:TEST:FAIL?;:TEST:EMPTY?");
+    ASSERT_CAPTURE_EQ(TEST_SELFTERM_REPLY
+                      "**ERROR: -200, \"Execution error\"\r\n" "\r\n");
+}
+
 int main(void) {
     RUN(query_fails_after_success_terminates_cleanly);
     RUN(command_fails_after_success_gets_a_separator);
@@ -1592,6 +1839,16 @@ int main(void) {
     RUN(error_between_two_parses_has_no_leading_blank_line);
     RUN(bypass_writer_gets_its_leading_separator_and_closes_the_line);
     RUN(bypass_writer_as_only_unit_is_unaffected);
+    RUN(bypass_writer_then_query_puts_the_separator_on_a_new_line);
+    RUN(bypass_writer_between_queries_as_reported);
+    RUN(bypass_writer_rule_applies_to_one_separator_only);
+    RUN(bypass_writer_then_direct_writer_puts_the_separator_on_a_new_line);
+    RUN(bypass_writer_twice_puts_the_separator_on_a_new_line);
+    RUN(bypass_writer_then_no_write_query_keeps_both_fields);
+    RUN(bypass_writer_then_failing_query_is_unchanged);
+    RUN(single_line_results_keep_the_bare_separator);
+    RUN(self_terminated_writer_then_query_is_unchanged);
+    RUN(bypass_writer_flag_does_not_leak_into_the_next_message);
     RUN(bypass_timeout_with_no_bytes_delivered_has_no_blank_line);
     RUN(bypass_timeout_after_a_success_carries_the_disclosed_stray_separator);
     RUN(bypass_timeout_mid_entry_starts_the_error_on_its_own_line);
@@ -1651,5 +1908,19 @@ int main(void) {
     RUN(binary_write_that_writes_nothing_leaves_the_line_as_it_was);
     RUN(binary_reply_ending_in_lf_alone_keeps_one_terminator);
     RUN(binary_reply_ending_in_lf_then_query_keeps_its_separator);
+    RUN(self_terminated_reply_alone_gets_one_line_ending);
+    RUN(self_terminated_reply_after_a_value_gets_one_line_ending);
+    RUN(self_terminated_reply_then_value_is_unchanged);
+    RUN(multi_line_reply_keeps_its_own_lines_and_loses_only_the_extra_one);
+    RUN(empty_reply_alone_keeps_its_lone_terminator);
+    RUN(empty_reply_after_a_self_terminated_one_keeps_its_field);
+    RUN(empty_reply_after_a_self_terminated_message_keeps_its_terminator);
+    RUN(value_reply_alone_is_unchanged);
+    RUN(reply_ending_in_a_bare_lf_keeps_the_terminator);
+    RUN(crlf_split_across_two_writes_keeps_the_terminator);
+    RUN(binary_reply_ending_in_crlf_bytes_keeps_the_terminator);
+    RUN(self_terminated_reply_mid_stream_gets_one_line_ending);
+    RUN(self_terminated_reply_then_error_is_unchanged);
+    RUN(empty_reply_after_an_error_line_keeps_its_terminator);
     return test_summary();
 }

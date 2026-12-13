@@ -16,6 +16,7 @@
 #include "Util/StringFormatters.h"
 #include "Util/Logger.h"
 #include "Util/AdcEnableMask.h"   /* #1427 */
+#include "Util/MeasSlot.h"        /* #1443(b) */
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
 #include "HAL/ADC/MC12bADC.h"
@@ -222,9 +223,39 @@ static bool AdcCalCoefficientFinite(scpi_t * context, double value, const char *
     return false;
 }
 
+/* #1443(b): one slot of a MEAS:VOLT:DC? reply, for both the single- and the
+ * all-channel form, so the two cannot disagree about a slot:
+ *   disabled                      -> 0 (unchanged);
+ *   enabled, never converted      -> MEAS_NAN_TEXT, the SCPI not-a-number
+ *                                    value, at every precision;
+ *   enabled and converted         -> the latest conversion.
+ * "Converted" is BoardData_AInLatestConverted, never the slot's Timestamp:
+ * idle results are stamped with the stream timer, which is 0 until the first
+ * stream, so the old `Timestamp < 1` test in the all-channel form reported a
+ * real idle conversion as 0. */
+static void MeasEmitSlot(scpi_t * context, bool enabled, size_t index,
+        uint8_t precision) {
+    const AInSample * pAInLatest = BoardData_Get(BOARDDATA_AIN_LATEST, index);
+    if (pAInLatest != NULL) {
+        switch (MeasSlot_Decide(enabled, BoardData_AInLatestConverted(index))) {
+            case MEAS_SLOT_NAN:
+                SCPI_ResultCharacters(context, MEAS_NAN_TEXT,
+                        sizeof (MEAS_NAN_TEXT) - 1u);
+                return;
+            case MEAS_SLOT_VALUE:
+                SCPI_ResultVoltage(context, ADC_ConvertToVoltage(pAInLatest),
+                        precision);
+                return;
+            case MEAS_SLOT_ZERO:
+            default:
+                break;
+        }
+    }
+    SCPI_ResultVoltage(context, 0.0, precision);
+}
+
 scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
     int channel;
-    AInSample *pAInLatest;
     uint32_t *pAInLatestSize;
     AInRuntimeArray * pRuntimeAInChannels = BoardRunTimeConfig_Get(
             BOARDRUNTIMECONFIG_AIN_CHANNELS);
@@ -242,7 +273,6 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
     }
     if (chanOpt == SCPI_OPT_PRESENT) {
         // Get single
-        volatile double val = 0;
         // #877: same truncation test as before, now via the shared helper so
         // every site in this file is found by one grep. It also gains the
         // LOG_E the bare push did not emit (standing rule: the reason for a
@@ -273,22 +303,8 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
             return SCPI_RES_ERR;
         }
 
-        if (!pRuntimeAInChannels->Data[index].IsEnabled) {
-            SCPI_ResultVoltage(context, 0.0, precision);
-            return SCPI_RES_OK;
-        }
-
-        pAInLatest = BoardData_Get(
-                BOARDDATA_AIN_LATEST,
-                index);
-
-        if (pAInLatest == NULL) {
-            SCPI_ResultVoltage(context, 0.0, precision);
-            return SCPI_RES_OK;
-        }
-
-        val = ADC_ConvertToVoltage(pAInLatest);
-        SCPI_ResultVoltage(context, val, precision);
+        MeasEmitSlot(context,
+                pRuntimeAInChannels->Data[index].IsEnabled, index, precision);
     } else {
         // Get all
         size_t i = 0;
@@ -298,17 +314,8 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
                 0);
 
         for (i = 0; i<*pAInLatestSize; ++i) {
-            pAInLatest = BoardData_Get(
-                    BOARDDATA_AIN_LATEST,
-                    i);
-
-            if (!pRuntimeAInChannels->Data[i].IsEnabled ||
-                    pAInLatest->Timestamp < 1) {
-                SCPI_ResultVoltage(context, 0.0, precision);
-            } else {
-                double val = ADC_ConvertToVoltage(pAInLatest);
-                SCPI_ResultVoltage(context, val, precision);
-            }
+            MeasEmitSlot(context,
+                    pRuntimeAInChannels->Data[i].IsEnabled, i, precision);
         }
     }
 

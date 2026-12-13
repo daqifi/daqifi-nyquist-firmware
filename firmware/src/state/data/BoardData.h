@@ -12,6 +12,8 @@
 #ifndef __BOARDDATA_H__
 #define __BOARDDATA_H__
 
+#include <stdbool.h>
+#include <stddef.h>
 #include "AInSample.h"
 #include "AOutSample.h"
 #include "DIOSample.h"
@@ -73,6 +75,10 @@ extern "C" {
         AInModDataArray AInState;
         //! The latest AIn samples
         AInSampleArray AInLatest;
+        //! #1443(b): 1 once AInLatest.Data[i] has held a real conversion since
+        //! boot. Set only by BoardData_Set(BOARDDATA_AIN_LATEST), in the same
+        //! critical section as the sample copy; never cleared after init.
+        uint8_t AInLatestConverted[MAX_AIN_CHANNEL];
         //! The latest AOut commanded voltages
         AOutSampleArray AOutLatest;
         //! Global Power structure
@@ -84,6 +90,14 @@ extern "C" {
         //! The streaming trigger timestamp
         uint32_t StreamTrigStamp;
     } tBoardData;
+
+    /*!
+     * #1443(b): has analog slot `index` held a real conversion since boot?
+     * False for an out-of-range index. A single byte read (atomic on PIC32MZ);
+     * a true answer means the slot's sample was fully written, because the
+     * flag is set inside the setter's critical section after the copy.
+     */
+    bool BoardData_AInLatestConverted(size_t index);
 
     /*!
      * Initializes the board data 

@@ -2342,6 +2342,15 @@ static void Streaming_Start(void) {
         // the start-path pool re-init.  Symmetric backstop to the drain in
         // Streaming_Stop, catching a sample pushed by an in-flight
         // deferred-task tick after stop.
+        // #1443: drain idle ADC work BEFORE the LATEST invalidation and the
+        // priming reset below. IsEnabled is already true, so ADC_Tasks admits
+        // nothing new; an idle conversion already in flight would otherwise
+        // store a pre-session sample after the invalidation. Not at boot
+        // (IsEnabled false; ADC_Init has not run). On expiry START proceeds.
+        if (gpRuntimeConfigStream->IsEnabled && !ADC_DrainIdle()) {
+            LOG_E("Streaming: idle ADC work did not drain before START (#1443)");
+        }
+
         Streaming_DrainSessionSampleQueues();
 
         // #533 ROOT CAUSE: invalidate the per-channel BOARDDATA_AIN_LATEST
@@ -2944,6 +2953,13 @@ static void Streaming_Stop(void) {
         // monitoring) so idle-time MEAS:VOLT:DC? and SYST:INFo monitoring
         // cover the full channel set again, not just last session's subset.
         MC12b_RestoreIdleScanList();
+        // #1443: drain BEFORE Running=false. Restoring an unchanged scan list
+        // does not wait for the last session scan, and once Running is false
+        // ADC_Tasks may start an idle one; retriggering a scan in progress is
+        // undefined (FRM DS60001344 sec. 22.3.2). On expiry STOP still completes.
+        if (!ADC_DrainIdle()) {
+            LOG_E("Streaming: ADC did not drain before STOP (#1443)");
+        }
         gpRuntimeConfigStream->Running = false;
 
         /* #814: clear the LIVE rail mask. It describes the current frame, and

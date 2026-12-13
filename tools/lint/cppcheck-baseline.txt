@@ -71,7 +71,6 @@ firmware/src/services/JSON_Encoder.c:307:24: style: Variable 'initialOffsetIndex
 firmware/src/services/JSON_Encoder.c:452:42: style: Variable 'wifiSettings' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/JSON_Encoder.c:532:42: style: Variable 'wifiSettings' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/JSON_Encoder.c:546:42: style: Variable 'wifiSettings' can be declared as pointer to const [constVariablePointer]
-firmware/src/services/SCPI/SCPIADC.c:226:16: style: Variable 'pAInLatest' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/SCPI/SCPIADC.c:227:15: style: The scope of the variable 'pAInLatestSize' can be reduced. [variableScope]
 firmware/src/services/SCPI/SCPIADC.c:227:15: style: Variable 'pAInLatestSize' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/SCPI/SCPIADC.c:228:23: style: Variable 'pRuntimeAInChannels' can be declared as pointer to const [constVariablePointer]

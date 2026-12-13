@@ -144,6 +144,11 @@ uint32_t WincIdleGate_ComputeDelay(SYS_STATUS status)
     // Either condition alone disqualifies: an active TCP client needs
     // tight polling even when streaming is on USB, otherwise SCPI
     // responses lag and the socket's receive queue can overflow.
+    // #1428 r4: a pending receive re-arm is serviced by this loop, so it
+    // must not wait out a pacing delay.
+    if (wifi_tcp_server_RearmPending()) {
+        return 0U;
+    }
     if (Streaming_IsActiveOnNonWifiInterface() &&
         !wifi_tcp_server_HasActiveClient()) {
         return 50U;
@@ -171,6 +176,9 @@ static void lWDRV_WINC_Tasks(void *pvParameters)
     while(1)
     {
         WDRV_WINC_Tasks(sysObj.drvWifiWinc);
+        // #1428 r4: the client receive re-arm runs here, on this task, never
+        // on WifiTask -- see wifi_tcp_server_ServiceRearm.
+        wifi_tcp_server_ServiceRearm();
 
         SYS_STATUS status = WDRV_WINC_Status(sysObj.drvWifiWinc);
         uint32_t delay_ms = WincIdleGate_ComputeDelay(status);

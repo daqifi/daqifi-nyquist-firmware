@@ -89,6 +89,11 @@ void ADC_EOSInterruptCB(uintptr_t context);
  *  read yet.  Use with xTaskGetTickCount() to compute stale age. */
 uint32_t ADC_GetLastDiagScanTick(void);
 
+/* #1443: wait (bounded) until no idle conversion is in flight; Streaming_Start
+ * calls it before invalidating LATEST, Streaming_Stop before clearing Running.
+ * False if a wait expired (the caller logs and proceeds). Task context only. */
+bool ADC_DrainIdle(void);
+
 /*!
  * Handles AD7609 data acquisition from deferred interrupt task
  * Called when BSY pin interrupt signals conversion complete

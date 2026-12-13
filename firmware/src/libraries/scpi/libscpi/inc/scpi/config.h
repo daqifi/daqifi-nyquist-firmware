@@ -219,10 +219,12 @@ extern "C" {
  * the defect if a toolchain change ever flipped the selector. One unconditional
  * definition cannot be arm-dependent.
  *
- * daqifi_double_to_str picks the NARROWEST of 15/16/17 digits that reads back
- * exactly, so output is byte-identical to the old format wherever 15 digits
- * already sufficed. Needs snprintf and strtod, both of which this library
- * already requires (utils.c:335 calls strtod).
+ * daqifi_double_to_str writes the shortest text that reads back exactly,
+ * laid out as "%.Pg" with P = max(15, digits), so output is byte-identical to
+ * the old format wherever 15 digits already sufficed. Since #1375 the digits
+ * come from the vendored Ryu printer (Util/DoubleFmtRyu.c), because this
+ * toolchain's %g writes wrong digits at 16-17; snprintf is still used for
+ * non-finite values. Any binary linking utils.c must link that unit too.
  *
  * ⛔ The include is RELATIVE TO THIS FILE, not "Util/DoubleFmt.h" against the
  * project's `../src` include path. Both work for the firmware build, but

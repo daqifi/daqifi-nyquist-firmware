@@ -1,0 +1,54 @@
+name: scpi-param-bound
+
+# #1401: SCPI_DispatchEnter refuses a program unit carrying more parameters
+# than its command row's SCPI_MAXP(n), BEFORE the callback runs -- libscpi's
+# own -108 comes only after the callback, by which time a setter has staged
+# its first value. A wrong n is worse than the bug it fixes: too small refuses
+# a VALID command. tools/lint/scpi_param_bound.py computes, for every row, an
+# upper bound on the parameters its callback can read (calls to SCPI_Parameter
+# its callback can reach) and fails when a row's n differs, so n is never
+# hand-written. It is fail-closed: a call graph it cannot model exactly makes
+# the row unanalysable, and a person must list it with a reason.
+#
+# The trigger is the whole source tree because a bound is a property of the
+# whole call graph: a helper anywhere that starts reading one more parameter
+# changes the answer for every row that reaches it. configurations.xml decides
+# which .c files are compiled, and so which definitions the graph holds.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'firmware/src/**'
+      - 'firmware/daqifi.X/nbproject/configurations.xml'
+      - 'tools/lint/scpi_param_bound.py'
+      - 'tools/lint/scpi_param_bound-*.txt'
+      - 'tools/lint/cdef.py'
+      - '.github/workflows/scpi-param-bound.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'firmware/src/**'
+      - 'firmware/daqifi.X/nbproject/configurations.xml'
+      - 'tools/lint/scpi_param_bound.py'
+      - 'tools/lint/scpi_param_bound-*.txt'
+      - 'tools/lint/cdef.py'
+      - '.github/workflows/scpi-param-bound.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  param-bound:
+    name: Every command row declares the parameters its callback can read
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Runs first and separately: synthetic fixtures for each rule, green and
+      # red, then the real tree, so an analyser that drifted fails here.
+      - name: Self-test the checker
+        run: python3 tools/lint/scpi_param_bound.py --self-test
+
+      - name: Check every row's SCPI_MAXP against its callback
+        run: python3 tools/lint/scpi_param_bound.py
