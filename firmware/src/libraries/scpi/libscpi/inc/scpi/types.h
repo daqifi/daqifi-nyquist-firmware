@@ -471,6 +471,16 @@ extern "C" {
          * SCPI_TrackLineOpen() at the next thing that reaches the wire, and
          * by SCPI_Parse() (parser.c) at each message's start. */
         scpi_bool_t line_multiline;
+        /* #1452: TRUE iff the last write that reached the wire ENDED IN
+         * SCPI_LINE_ENDING, i.e. closed its line with CRLF (not a bare LF).
+         * Set by SCPI_TrackLineOpen() (SCPIInterface.c) on every write it
+         * sees, cleared by a flushed ';' alone, by SCPI_WriteBinary() and by
+         * SCPI_Parse() (parser.c) at each message's start. writeNewLine()
+         * (parser.c) reads it: a message whose reply already ends in CRLF
+         * does not get a second, empty line from the end-of-message
+         * terminator. A CRLF split across two writes reads FALSE, which keeps
+         * the terminator -- the pre-#1452 bytes. */
+        scpi_bool_t line_end_crlf;
         /* #1115 round 10: TRUE once the CURRENT unit has written payload
          * bytes through interface->write(), as recorded by
          * SCPI_TrackLineOpen() (SCPIInterface.c).
