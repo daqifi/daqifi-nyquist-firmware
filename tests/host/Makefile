@@ -9950,18 +9950,17 @@ check-1399-list-timeout-framing: check_1399_list_timeout_framing.py $(APP_FREERT
 	@python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants >/dev/null \
 	  || { python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants; exit 1; }
 
-# #1474: a failed card mount is reported -- SD:LISt? pushes -200, and an SD:GET
-# that fails before its file is open (mount retries exhausted, unsupported
-# filesystem, drive select, failed open) latches its error and then ends.
-# Behavioural: compiles the REAL sd_get_fail_before_open() and each failure arm
-# out of sd_card_manager.c, and the LISt? result check out of SCPIStorageSD.c,
+# #1474 (GET half): an SD:GET that fails before its file is open (mount retries
+# exhausted, unsupported filesystem, drive select, failed open) latches its
+# error and then ends. SD:LISt? is deferred to #1479. Behavioural: compiles the
+# REAL sd_get_fail_before_open() and each failure arm out of sd_card_manager.c
 # and runs them; --self-test requires every mutant to fail a named case.
 .PHONY: check-1474-mount-failure-reported
 check-1474-mount-failure-reported: check_1474_mount_failure_reported.py \
                                    check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) \
                                    $(FW_SVC)/sd_card_services/sd_card_manager.h \
                                    $(FW_SVC)/sd_card_services/sd_get_frame.h \
-                                   $(SD_BENCH_SRC) $(RECIPES)
+                                   $(RECIPES)
 	@python3 check_1474_mount_failure_reported.py >/dev/null \
 	  || { python3 check_1474_mount_failure_reported.py; exit 1; }
 	@python3 check_1474_mount_failure_reported.py --self-test >/dev/null \
