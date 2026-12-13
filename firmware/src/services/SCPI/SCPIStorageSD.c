@@ -385,6 +385,8 @@ static bool SD_RefuseIfSuspended(scpi_t *context, const char *cmd)
      * (the mount loses the SPI bus to WiFi init), so the honest answer is
      * -200 until SYSTem:POWer:STATe? reads 1. */
     if (!app_SDCard_PowerAllowsSd()) {
+        /* log_budget: max=9 -- cmd is a literal from the callers below, the
+         * longest is "BENCHmark" */
         LOG_E("SD:%s refused - device in STANDBY; SYST:POW:STAT 1 first\r\n",
               cmd);
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
