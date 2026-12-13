@@ -1085,7 +1085,7 @@ static DaqifiSettingsUpdateDecision BootLoadOrFactoryDefaultFn(
  *
  * On a bootloader-linked image the USB bootloader reads and clears SWR
  * before it jumps here (Bootloader_Initialize, bootloader.c), so a software
- * reset arrives with no flag set. The other flags reach the application.
+ * reset arrives without SWR. The other flags reach the application.
  *
  * LOG_E because every module boots at ERROR level, so it is the only level
  * SYST:LOG? shows by default (docs/LOGGING.md); the boot factory-cal notice
