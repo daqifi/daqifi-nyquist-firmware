@@ -765,24 +765,6 @@ def _parens_wrap(text, lv_start, closes):
     return True
 
 
-def _declares_local(body, name, is_type):
-    """True when `body` declares `name` itself: `void (*name)(...)` or
-    `Handler name`, i.e. a declarator whose preceding word is a type. A
-    call through `(*name)(...)` or a store `x = name` is not one."""
-    esc = re.escape(name)
-    pats = (r"([A-Za-z_]\w*)[\s*]*\(\s*\*\s*(?:const\s+)?" + esc
-            + r"\s*\)\s*\(",
-            r"([A-Za-z_]\w*)(?:\s*\*|\s+const\b|\s+volatile\b)*\s+\**\s*"
-            + esc + r"\s*[=;,\[)]",
-            r"([A-Za-z_]\w*)\s*\*+\s*" + esc + r"\s*[=;,\[)]")
-    for pat in pats:
-        for m in re.finditer(r"(?<![\w.>$])" + pat, body):
-            w = m.group(1)
-            if w in _C_TYPE_WORDS or is_type(w):
-                return True
-    return False
-
-
 def _word_ending(text, end):
     s = end
     while s >= 0 and (text[s].isalnum() or text[s] in "_$"):
@@ -1612,7 +1594,6 @@ class Graph(object):
         esc = re.escape(name)
         spans = self.bound_spans.get(node, ())
         rhs, certify = [], True
-        local = None
         # #1352 (from #1277): `(fp) = Writer;` and `((fp)) = ...` store too,
         # but only where the `)`s wrap `fp` itself: in `*Slot(fp) = Quiet;`
         # the store is to what Slot returns, and `fp` is unchanged (#1462 r1).
@@ -1626,18 +1607,17 @@ class Graph(object):
                 certify = False
                 continue
             if closes:
-                if local is None:
-                    local = _declares_local(body, name, self.is_type)
-                if not local:
-                    # #1462 r2 ruling: a parenthesised store to a pointer
-                    # NOT declared in this body stays a refusal, as on main.
-                    # Counting it let a store in a dead branch
-                    # (`if (0) { (hook) = Quiet; }`) certify a file-scope
-                    # hook that still holds Writer. A legitimate
-                    # parenthesised store to a file-scope pointer is
-                    # therefore a false RED -- loud, and accepted as such.
-                    certify = False
-                    continue
+                # A parenthesised store `(fp) = X;` is SEEN but never
+                # certifies: the pointer is incomplete, so the call is
+                # REFUSED (main missed it silently). Resolving it needs to
+                # know which `fp` is in scope -- a file-scope pointer with a
+                # store in a dead branch (`if (0) { (hook) = Quiet; }`) must
+                # not certify, and telling a local from a shadowed or
+                # unrelated declaration needs a scope model (#1462 r2-r4).
+                # A legitimate parenthesised store is therefore a loud
+                # false RED, accepted as such.
+                certify = False
+                continue
             rhs.append(body[m.end():])
         for m in re.finditer(r"\(\s*\*\s*" + esc + r"\s*\)\s*\(", body):
             close = _match_paren(body, m.end() - 1)
@@ -3087,14 +3067,15 @@ _SELFTEST_1352 = [
         _AUDIT_REG, _hook_struct("run", _cb(
             "    struct Hook h;\n    h.run = &(Writer);\n    h.run(context);")),
         expect=["SYST:AUDIT"]),
-    _r3("1352-local-paren-lvalue", "a local pointer store `(fp) = Writer;`",
+    _r3("1352-local-paren-lvalue", "a local pointer store `(fp) = Writer;` "
+        "is seen and REFUSED (main was silent); it is never resolved",
         _AUDIT_REG, _WRITER + _cb("    void (*fp)(scpi_t *) = Quiet;\n"
                                   "    (fp) = Writer;\n    fp(context);"),
-        expect=["SYST:AUDIT"]),
+        problem="calls through 'fp' with the context"),
     _r3("1352-local-double-paren", "a local pointer store `((fp)) = Writer;`",
         _AUDIT_REG, _WRITER + _cb("    void (*fp)(scpi_t *) = Quiet;\n"
                                   "    ((fp)) = Writer;\n    fp(context);"),
-        expect=["SYST:AUDIT"]),
+        problem="calls through 'fp' with the context"),
     _r3("1352-vla-bound", "a sink call in a parameter's array bound",
         _AUDIT_REG, _vla_cb('char a[scpi_printf(context, "x\\n")]'),
         expect=["SYST:AUDIT"]),
@@ -3172,16 +3153,29 @@ _SELFTEST_1352 = [
         _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Quiet;\n"
         + _cb("    (hook) = Quiet;\n    hook(context);"),
         problem=_HOOK_TO),
+    _r3("1352-shadow-member", "an unrelated struct member named `hook` "
+        "does not make `(hook) = Quiet;` certify the file-scope hook (r4)",
+        _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Writer;\n"
+        + _cb("    struct { void (*hook)(scpi_t *); } unused;\n    (void)unused;"
+              "\n    if (0) { (hook) = Quiet; }\n    hook(context);"),
+        problem=_HOOK_TO),
+    _r3("1352-shadow-inner-scope", "a `hook` declared in an inner block "
+        "that has ended does not certify the file-scope hook (r4)",
+        _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Writer;\n"
+        + _cb("    { void (*hook)(scpi_t *); (void)sizeof(hook); }\n"
+              "    if (0) { (hook) = Quiet; }\n    hook(context);"),
+        problem=_HOOK_TO),
     _r3("1352-file-scope-paren-beside-plain", "`hook = Quiet; (hook) = "
         "Writer;` is refused (main was silent: it saw only Quiet)",
         _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Quiet;\n"
         + _cb("    hook = Quiet;\n    (hook) = Writer;\n    hook(context);"),
         problem=_HOOK_TO),
-    _r3("1352-control-head-local","`if (1) (fp) = Writer;` stores to fp",
+    _r3("1352-control-head-local", "`if (1) (fp) = Writer;` is a store to "
+        "fp, so it is refused (the `)` of a control head is no callee)",
         _AUDIT_REG, _WRITER + _cb("    void (*fp)(scpi_t *) = Quiet;\n"
                                   "    if (1) (fp) = Writer;\n"
                                   "    fp(context);"),
-        expect=["SYST:AUDIT"]),
+        problem="calls through 'fp' with the context"),
     _r3("1352-control-head-member", "`while (n--) (h.run) = Writer;` stores "
         "to run", _AUDIT_REG, _hook_struct("run", _cb(
             "    struct Hook h = { .run = Quiet };\n    int n = 1;\n"
