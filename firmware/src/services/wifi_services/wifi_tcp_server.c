@@ -276,8 +276,9 @@ bool wifi_tcp_server_ConnIsCurrent(uint32_t generation) {
  * reset from the new one's -- it answers the new client's own receive -- so
  * the rule is bounded instead: one such reply, before any data, is skipped
  * and the receive re-armed; any other reply, and any later error, is handled
- * as before. Cleared by the first data, by the skip, and by any other error.
- * WINC task only, except the set in AdmitAccepted's critical section. */
+ * as before. Set by AdmitAccepted; cleared by the first data, by the skip,
+ * and by any other error. WINC task only (SocketEventCallback), so the flag
+ * needs no critical section; the skip COUNTER does (STATS:CLEar). */
 static volatile bool gLatchedAbortExpected = false;
 
 bool wifi_tcp_server_TakeAdoptedLatchedAbort(SOCKET sock, int16_t status) {
@@ -347,12 +348,6 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         discarded = gpServerData->client.readBufferLength;
         gpServerData->client.readBufferLength = 0;
         gpServerData->acceptAdopted++;
-        // #1418: the old connection had no receive at the WiFi module, so
-        // nothing could report its reset; the module reports it to the first
-        // receive on the reused number -- the adopted client's.
-        gLatchedAbortExpected = (socketDaqifiRecvPendingAtAccept(sock) == 0U);
-    } else if (held < 0) {
-        gLatchedAbortExpected = false;   // #1418: a fresh accept inherits nothing
     }
     taskEXIT_CRITICAL();
     if (adopt) {
@@ -383,6 +378,11 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         }
         return false;
     }
+    // #1418: an adopted connection whose predecessor had no receive at the
+    // WiFi module inherits that predecessor's undelivered reset -- the module
+    // reports it to the first receive on the reused number. A fresh accept
+    // inherits nothing. WINC task, like every other access to the flag.
+    gLatchedAbortExpected = adopt && (socketDaqifiRecvPendingAtAccept(sock) == 0U);
     wifi_tcp_server_PublishAccepted(sock);
     return true;
 }
