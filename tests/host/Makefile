@@ -6312,7 +6312,7 @@ $(HELP_BIN): test_1004_help_write_abort.c test_framework.h $(SCPI_IFACE_SRC) \
 
 $(NAME_BIN): test_958_sd_benchmark_filename_collision.c test_framework.h $(SD_BENCH_SRC) $(SD_MANAGER_SRC) $(SD_MGR_HDR) $(RECIPES)
 	@tr -d '\r' < $(SD_BENCH_SRC) | tr '\n' ' ' \
-	  | grep -qE '"benchmark_%lu_%lu\.dat",[[:space:]]*\(unsigned long\)xTaskGetTickCount\(\),[[:space:]]*\(unsigned long\)benchNameSeq' \
+	  | grep -qE '"benchmark_%lu_%lu\.dat",[[:space:]]*\(unsigned long\)xTaskGetTickCount\(\),[[:space:]]*\(unsigned long\)benchNameSeq[[:space:]]*\)[[:space:]]*;' \
 	  || { echo "ERROR: the SD:BENCHmark scratch name in $(SD_BENCH_SRC) is no"; \
 	       echo "       longer built from the tick AND the per-boot sequence as"; \
 	       echo "       '\"benchmark_%lu_%lu.dat\", tick, benchNameSeq'."; \
@@ -6321,6 +6321,8 @@ $(NAME_BIN): test_958_sd_benchmark_filename_collision.c test_framework.h $(SD_BE
 	       echo "       new_bench_name() and re-read the header's uniqueness argument"; \
 	       echo "       before changing either. Newlines are squashed first, so the"; \
 	       echo "       expression may wrap however it likes -- only the text matters."; \
+	       echo "       The sequence must END the call: '... benchNameSeq);', so a"; \
+	       echo "       trailing operator such as '& 0' cannot satisfy the pin (#1045)."; \
 	       exit 1; }
 	@grep -qE 'benchNameSeq[[:space:]]*=[[:space:]]*\+\+gBenchNameSeq[[:space:]]*;' $(SD_BENCH_SRC) \
 	  || { echo "ERROR: $(SD_BENCH_SRC) no longer advances gBenchNameSeq per run."; \
