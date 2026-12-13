@@ -919,12 +919,17 @@ scpi_result_t SCPI_LANFwUpdate(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+/* #1465: every JSON reply in this file ends in "\r\n" (SCPI_LINE_ENDING),
+ * never a bare "\n". A reply that ends its own line in CRLF gets no second,
+ * empty line from the parser (#1452, writeNewLine in parser.c); one ending in
+ * a bare LF still does, and a one-line-per-query client then reads that blank
+ * line as the next query's answer. */
 scpi_result_t SCPI_LANGetChipInfo(scpi_t * context) {
     char jsonChar[100];
     wifi_manager_chipInfo_t chipInfo;
     if (wifi_manager_GetChipInfo(&chipInfo) == false)
         return SCPI_RES_ERR;
-    snprintf(jsonChar, sizeof(jsonChar), "{\"ChipId\":%u,\"FwVersion\":\"%s\",\"BuildDate\":\"%s\"}\n",
+    snprintf(jsonChar, sizeof(jsonChar), "{\"ChipId\":%u,\"FwVersion\":\"%s\",\"BuildDate\":\"%s\"}\r\n",
             chipInfo.chipID, chipInfo.frimwareVersion, chipInfo.BuildDate);
     return SCPI_LANStringGetImpl(
             context,
@@ -946,7 +951,7 @@ scpi_result_t SCPI_LANMdnsDiagGet(scpi_t * context) {
     snprintf(buf, 512,
              "{\"Active\":%d,\"RecvArmed\":%d,\"Rx\":%lu,\"Match\":%lu,\"Resp\":%lu,"
              "\"ArmFail\":%lu,\"Heal\":%lu,\"LastArmRc\":%d,"
-             "\"Instance\":\"%s\",\"Host\":\"%s\"}\n",
+             "\"Instance\":\"%s\",\"Host\":\"%s\"}\r\n",
              (int)d.active, (int)d.recvArmed,
              (unsigned long)d.rxCount, (unsigned long)d.matchCount,
              (unsigned long)d.respCount, (unsigned long)d.armFailCount,
@@ -1056,7 +1061,7 @@ scpi_result_t SCPI_SpiConfigGet(scpi_t * context) {
     int cs   = (cfg.csDio   == USER_SPI_PIN_NONE) ? -1 : (int)cfg.csDio;
     snprintf(buf, SCPI_RESPONSE_BUF_SIZE,
              "{\"Sck\":0,\"Mosi\":%d,\"Miso\":%d,\"Cs\":%d,\"Baud\":%lu,"
-             "\"Mode\":%d,\"LsbFirst\":%d,\"Enabled\":%d,\"ActualBaud\":%lu}\n",
+             "\"Mode\":%d,\"LsbFirst\":%d,\"Enabled\":%d,\"ActualBaud\":%lu}\r\n",
              mosi, miso, cs, (unsigned long)cfg.baudHz,
              (int)cfg.mode, (int)cfg.lsbFirst,
              (int)UserSpi_IsEnabled(), (unsigned long)UserSpi_GetActualBaud());
@@ -1277,7 +1282,7 @@ scpi_result_t SCPI_UartConfigGet(scpi_t * context) {
     int tx = (cfg.txDio == USER_UART_PIN_NONE) ? -1 : (int)cfg.txDio;
     snprintf(buf, SCPI_RESPONSE_BUF_SIZE,
              "{\"Rx\":%d,\"Tx\":%d,\"Baud\":%lu,\"Data\":%d,\"Parity\":%d,"
-             "\"Stop\":%d,\"RxInv\":%d,\"TxInv\":%d,\"Enabled\":%d,\"ActualBaud\":%lu}\n",
+             "\"Stop\":%d,\"RxInv\":%d,\"TxInv\":%d,\"Enabled\":%d,\"ActualBaud\":%lu}\r\n",
              rx, tx, (unsigned long)cfg.baudHz, (int)cfg.dataBits, (int)cfg.parity,
              (int)cfg.stopBits, (int)cfg.rxInv, (int)cfg.txInv,
              (int)UserUart_IsEnabled(), (unsigned long)UserUart_GetActualBaud());
@@ -1336,7 +1341,7 @@ scpi_result_t SCPI_UartInvertGet(scpi_t * context) {
      * shared response buffer. Do not reorder. */
     char *buf = (char *)SCPI_ResponseBuf_Take();
     if (buf == NULL) { return SCPI_RES_ERR; }
-    snprintf(buf, SCPI_RESPONSE_BUF_SIZE, "{\"RxInv\":%d,\"TxInv\":%d}\n",
+    snprintf(buf, SCPI_RESPONSE_BUF_SIZE, "{\"RxInv\":%d,\"TxInv\":%d}\r\n",
              (int)cfg.rxInv, (int)cfg.txInv);
     SCPI_ResultMnemonic(context, buf);
     SCPI_ResponseBuf_Give();
@@ -1442,7 +1447,7 @@ scpi_result_t SCPI_UartCount(scpi_t * context) {
     unsigned long overflow = (unsigned long)UserUart_RxOverflowCount();
     char *buf = (char *)SCPI_ResponseBuf_Take();
     if (buf == NULL) { return SCPI_RES_ERR; }
-    snprintf(buf, SCPI_RESPONSE_BUF_SIZE, "{\"Pending\":%u,\"Overflow\":%lu}\n",
+    snprintf(buf, SCPI_RESPONSE_BUF_SIZE, "{\"Pending\":%u,\"Overflow\":%lu}\r\n",
              pending, overflow);
     SCPI_ResultMnemonic(context, buf);
     SCPI_ResponseBuf_Give();
@@ -1540,7 +1545,7 @@ scpi_result_t SCPI_I2cFreqSet(scpi_t * context) {
 scpi_result_t SCPI_I2cFreqGet(scpi_t * context) {
     char *buf = (char *)SCPI_ResponseBuf_Take();
     if (buf == NULL) { return SCPI_RES_ERR; }
-    snprintf(buf, SCPI_RESPONSE_BUF_SIZE, "{\"Freq\":%lu,\"ActualFreq\":%lu}\n",
+    snprintf(buf, SCPI_RESPONSE_BUF_SIZE, "{\"Freq\":%lu,\"ActualFreq\":%lu}\r\n",
              (unsigned long)UserI2c_GetFrequency(),
              (unsigned long)UserI2c_GetActualFrequency());
     SCPI_ResultMnemonic(context, buf);
