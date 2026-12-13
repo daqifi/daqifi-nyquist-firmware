@@ -533,6 +533,26 @@ extern "C" {
      * "directory too full" wording ended up on media faults). */
     const char* sd_card_manager_WriteRefuseText(void);
 
+    /** @brief #1480: clear the recorded refusal before a new WRITE attempt,
+     *         alongside sd_card_manager_ClearStartupDirFull(), so a refused
+     *         START reports only THIS request's reason. */
+    void sd_card_manager_ClearWriteRefuseReason(void);
+
+    /** @brief #1480: true when THIS write arm ended on a recorded policy
+     *         refusal: a reason is recorded AND the arm is gone
+     *         (`mode != MODE_WRITE`). Both, because the #689 bucket walk records
+     *         a reason transiently and then succeeds on the next bucket
+     *         (sd_EnterBucket resets it), with `mode` still WRITE. */
+    bool sd_card_manager_WriteArmRefused(void);
+
+    /** @brief #1480: log the recorded refusal reason in full. The reason texts
+     *         run to ~200 bytes against Logger's 125-byte ceiling, so they go out
+     *         as word-split LOG_E lines, the first prefixed
+     *         "[SD] <cmd> refused: " and the rest "[SD] <cmd> refused (cont): ".
+     *         `cmd` is at most 9 characters ("STR:START", "SD:BENCH"); test
+     *         parsers key on "STR:START refused". */
+    void sd_card_manager_LogWriteRefusal(const char* cmd);
+
     bool sd_card_manager_StartupDirFull(void);
 
     /** @brief #689: synchronously clear the directory-full flag before a new

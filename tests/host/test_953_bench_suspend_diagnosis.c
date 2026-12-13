@@ -325,7 +325,10 @@ typedef enum {
     DIAG_GENERIC_TIMEOUT,
     /* LOG_E("SD:BENCH - the write arm was torn down before the file opened
      * (SD now state=%s mode=%s) - retry") -- #988, new. */
-    DIAG_ARM_TORN_DOWN
+    DIAG_ARM_TORN_DOWN,
+    /* sd_card_manager_LogWriteRefusal("SD:BENCH") -- #1480: "[SD] SD:BENCH
+     * refused: <WriteRefuseText()>", word-split. Appended, never renumbered. */
+    DIAG_RECORDED_REFUSAL
 } BenchDiag;
 
 /* What the branch decided, plus the string it would interpolate. `text` is the
@@ -358,6 +361,14 @@ typedef struct {
      * letting every test assert it into place by hand. The two pure-cascade
      * shapes (old / new) are blind to it; only `latched_` reads it. */
     bool        armTornDown;
+    /* #1480: sd_card_manager_WriteRefuseReason() != SD_REFUSE_NONE. Pre-cleared
+     * by the callback before the arm, so `true` means THIS request's open was
+     * refused and the reason recorded. Only `refused_` reads it. */
+    bool        refuseRecorded;
+    /* #1480: how many poll iterations the wait ran -- the script's index of the
+     * exit plus one. Stands in for the 5 s the pre-#1480 wait always spent on
+     * a refusal it could not see. */
+    size_t      waitIterations;
 } BenchEnv;
 
 static bool mock_startup_dir_full(BenchEnv *env)
@@ -443,6 +454,37 @@ static BenchVerdict latched_bench_not_ready_diagnosis(BenchEnv *env)
     return v;
 }
 
+/* POST-#1480: five arms. A refusal the SD manager RECORDED for this request
+ * (anything other than the #689 bucket family, which keeps its own arm and its
+ * own message) ranks with the #689 verdict: above the live suspend reason, for
+ * #953's own reason -- it proves the open ran and refused, where `why` only
+ * says who owns SPI4 now -- and above the #988 latch, because a refusal ends
+ * the session and so tears the arm down as its CONSEQUENCE. The #988 shape
+ * read that consequence as the cause and printed "torn down - retry" for a
+ * refusal no retry can clear. */
+static BenchVerdict refused_bench_not_ready_diagnosis(BenchEnv *env)
+{
+    BenchVerdict v;
+    const char *why = mock_suspend_reason_text(env);
+    if (mock_startup_dir_full(env)) {
+        v.diag = DIAG_STARTUP_DIR_FULL;
+        v.text = mock_write_refuse_text(env);
+    } else if (env->refuseRecorded) {
+        v.diag = DIAG_RECORDED_REFUSAL;
+        v.text = mock_write_refuse_text(env);
+    } else if (why != NULL) {
+        v.diag = DIAG_SUSPEND_REASON;
+        v.text = why;
+    } else if (env->armTornDown) {
+        v.diag = DIAG_ARM_TORN_DOWN;
+        v.text = NULL;
+    } else {
+        v.diag = DIAG_GENERIC_TIMEOUT;
+        v.text = NULL;
+    }
+    return v;
+}
+
 /* ==========================================================================
  * #988: the ready-wait POLL LOOP, as a script of per-iteration observations.
  *
@@ -450,7 +492,8 @@ static BenchVerdict latched_bench_not_ready_diagnosis(BenchEnv *env)
  * above -- same tests, same order:
  *
  *     while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
- *         if (sd_card_manager_StartupDirFull())            { break; }
+ *         if (sd_card_manager_StartupDirFull() ||
+ *             sd_card_manager_WriteArmRefused())           { break; }   (#1480)
  *         if (pSDCardRuntimeConfig->mode != MODE_WRITE) { armTornDown = true; }
  *         vTaskDelay(pdMS_TO_TICKS(10));
  *         readyWait++;
@@ -505,6 +548,8 @@ static void env_init(BenchEnv *env, bool dirFull, const char *suspendReason)
      * they get the value that makes the fourth arm unreachable. That keeps the
      * five original tests byte-for-byte the regression guards they were. */
     env->armTornDown        = false;
+    env->refuseRecorded     = false;
+    env->waitIterations     = 0u;
 }
 
 /* #988: same, plus the latch -- for the pure-cascade cube, where the three
@@ -524,7 +569,11 @@ static void env_init_torn(BenchEnv *env, bool dirFull, const char *suspendReason
  * "The instant the wait ended" is polls[last]: the #690 break exits ON the
  * iteration that observed the flag, and a run to the end of the script exits
  * with the final iteration's state still current. */
-static void bench_run_wait(const BenchPoll *polls, size_t n, BenchEnv *out)
+/* #1480: `refuse[i]` is sd_card_manager_WriteRefuseReason() != SD_REFUSE_NONE
+ * at iteration i, kept beside the script rather than in BenchPoll so every
+ * pre-#1480 script reads exactly as before; NULL means "never recorded". */
+static void bench_run_wait_r(const BenchPoll *polls, const bool *refuse,
+                             size_t n, BenchEnv *out)
 {
     bool   armTornDown = false;
     size_t last = 0;
@@ -543,6 +592,13 @@ static void bench_run_wait(const BenchPoll *polls, size_t n, BenchEnv *out)
         if (polls[i].startupDirFull) {
             break;                              /* #690 early-exit */
         }
+        /* #1480: sd_card_manager_WriteArmRefused() -- a recorded reason AND the
+         * arm gone. The reason alone is not enough: the #689 bucket walk
+         * records one, then succeeds on the next bucket with `mode` still
+         * WRITE. */
+        if (refuse != NULL && refuse[i] && !polls[i].modeIsWrite) {
+            break;
+        }
         if (!polls[i].modeIsWrite) {
             armTornDown = true;                 /* #988 latch -- and no break */
         }
@@ -550,6 +606,13 @@ static void bench_run_wait(const BenchPoll *polls, size_t n, BenchEnv *out)
 
     env_init_torn(out, polls[last].startupDirFull, polls[last].suspendReason,
                   armTornDown);
+    out->refuseRecorded = (refuse != NULL) && refuse[last];
+    out->waitIterations = last + 1u;
+}
+
+static void bench_run_wait(const BenchPoll *polls, size_t n, BenchEnv *out)
+{
+    bench_run_wait_r(polls, NULL, n, out);
 }
 
 /* #988: the RECONCILIATION READ, as its own step -- which is what it is in the
@@ -1272,10 +1335,131 @@ TEST(the_latch_moves_exactly_one_cell_of_the_eight)
     ASSERT_EQ(moved, 1);
 }
 
+/* ==========================================================================
+ * #1480 -- a refusal the SD manager recorded is named, not called a teardown
+ * ========================================================================== */
+
+/* THE BUG. The open ran and was refused (a #1124 name rule, #1366 default
+ * names exhausted, #1367 a foreign part, a manifest that is not ours). The
+ * refusal ends the session, so `mode` leaves WRITE and the #988 latch fires;
+ * the recorded reason sits unread. The #988 shape prints "the write arm was
+ * torn down ... - retry", which names the wrong cause and offers a retry that
+ * cannot succeed, after waiting out the whole poll. The #1480 shape breaks on
+ * the iteration that sees the refusal and names it. */
+TEST(a_recorded_refusal_is_named_and_ends_the_wait)
+{
+    BenchPoll script[50];
+    bool refuse[50];
+    size_t i;
+    for (i = 0; i < 50u; i++) {
+        script[i].startupDirFull = false;
+        script[i].modeIsWrite    = (i < 3u);
+        script[i].suspendReason  = NULL;
+        refuse[i]                = (i >= 3u);
+    }
+    BenchEnv env;
+    bench_run_wait_r(script, refuse, 50u, &env);
+    bench_reconcile(&env, false);
+
+    ASSERT_EQ(env.waitIterations, 4u);     /* not 50: the wait ended on it */
+    ASSERT_TRUE(env.refuseRecorded);
+
+    BenchVerdict nv = refused_bench_not_ready_diagnosis(&env);
+    ASSERT_EQ(nv.diag, DIAG_RECORDED_REFUSAL);
+    ASSERT_TRUE(nv.text == kRefuseBucketsExhausted);   /* WriteRefuseText() */
+
+    env.suspendReasonCalls = 0;
+    BenchVerdict ov = latched_bench_not_ready_diagnosis(&env);
+    ASSERT_EQ(ov.diag, DIAG_ARM_TORN_DOWN);            /* the #1480 symptom */
+}
+
+/* The same refusal with a suspend that landed after it: a recorded verdict
+ * outranks the live owner, as #689's does (recorded_dir_full_refusal_
+ * outranks_a_later_suspend). */
+TEST(a_recorded_refusal_outranks_a_later_suspend)
+{
+    BenchEnv env;
+    env_init_torn(&env, false, kReasonWifiStream, true);
+    env.refuseRecorded = true;
+    BenchVerdict v = refused_bench_not_ready_diagnosis(&env);
+    ASSERT_EQ(v.diag, DIAG_RECORDED_REFUSAL);
+    ASSERT_EQ(env.suspendReasonCalls, 1u);
+}
+
+/* The #689 bucket family records a reason AND sets startupDirFull; its own arm
+ * and its own "(#689)" message must keep winning. */
+TEST(the_689_verdict_still_outranks_a_recorded_refusal)
+{
+    BenchEnv env;
+    env_init_torn(&env, true, NULL, true);
+    env.refuseRecorded = true;
+    BenchVerdict v = refused_bench_not_ready_diagnosis(&env);
+    ASSERT_EQ(v.diag, DIAG_STARTUP_DIR_FULL);
+}
+
+/* The break needs BOTH halves. A reason recorded while the arm still stands is
+ * the #689 bucket walk mid-flight (it can still succeed), so the wait goes on;
+ * a teardown with no reason is #988's case, which must keep waiting so a cause
+ * that starts and ends inside the wait still reads as a teardown. */
+TEST(the_wait_breaks_only_on_a_reason_and_a_dead_arm)
+{
+    /* the open never completes in either script: the length is the 5 s bound */
+    const BenchPoll armed[6] = {
+        { false, true,  NULL }, { false, true,  NULL }, { false, true,  NULL },
+        { false, true,  NULL }, { false, true,  NULL }, { false, true,  NULL },
+    };
+    /* a bucket walk records a reason, then advances and succeeds */
+    const bool walk[6] = { true, true, false, false, false, false };
+    BenchEnv env;
+    bench_run_wait_r(armed, walk, 6u, &env);
+    ASSERT_EQ(env.waitIterations, 6u);
+    ASSERT_FALSE(env.refuseRecorded);
+
+    /* a teardown with no reason recorded at all */
+    const BenchPoll torn[6] = {
+        { false, true,  NULL }, { false, false, NULL }, { false, false, NULL },
+        { false, false, NULL }, { false, false, NULL }, { false, false, NULL },
+    };
+    const bool never[6] = { false, false, false, false, false, false };
+    bench_run_wait_r(torn, never, 6u, &env);
+    ASSERT_EQ(env.waitIterations, 6u);     /* #988: latch, keep waiting */
+    ASSERT_TRUE(env.armTornDown);
+    BenchVerdict v = refused_bench_not_ready_diagnosis(&env);
+    ASSERT_EQ(v.diag, DIAG_ARM_TORN_DOWN);
+}
+
+/* Surgical, like #953 and #988: over the 16 cells of (dirFull x suspended x
+ * tornDown x refuseRecorded) the #1480 shape differs from the #988 shape in
+ * exactly the cells where a reason is recorded and #689 is not -- four -- and
+ * reads `why` once in every cell. */
+TEST(the_refusal_arm_moves_exactly_four_cells_of_the_sixteen)
+{
+    int moved = 0;
+    unsigned cell;
+    for (cell = 0; cell < 16u; cell++) {
+        bool dirFull = (cell & 1u) != 0u;
+        const char *why = (cell & 2u) ? kReasonQuarantine : NULL;
+        bool torn    = (cell & 4u) != 0u;
+        bool refused = (cell & 8u) != 0u;
+        BenchEnv a, b;
+        env_init_torn(&a, dirFull, why, torn); a.refuseRecorded = refused;
+        env_init_torn(&b, dirFull, why, torn); b.refuseRecorded = refused;
+        BenchVerdict nv = refused_bench_not_ready_diagnosis(&a);
+        BenchVerdict ov = latched_bench_not_ready_diagnosis(&b);
+        ASSERT_EQ(a.suspendReasonCalls, 1u);
+        if (nv.diag != ov.diag) {
+            moved++;
+            ASSERT_TRUE(refused && !dirFull);
+            ASSERT_EQ(nv.diag, DIAG_RECORDED_REFUSAL);
+        }
+    }
+    ASSERT_EQ(moved, 4);
+}
+
 
 int main(void)
 {
-    printf("#953/#988 -- SD:BENCHmark file-not-ready diagnosis "
+    printf("#953/#988/#1480 -- SD:BENCHmark file-not-ready diagnosis "
            "(extracted cascade + poll loop)\n");
     printf("---------------------------------------------\n");
     RUN(suspend_during_wait_is_diagnosed_not_blamed_on_the_card);
@@ -1291,5 +1475,10 @@ int main(void)
     RUN(torn_down_after_the_last_poll_sample_is_still_a_teardown);
     RUN(the_reconciliation_ors_it_does_not_overwrite_the_latch);
     RUN(the_latch_moves_exactly_one_cell_of_the_eight);
+    RUN(a_recorded_refusal_is_named_and_ends_the_wait);
+    RUN(a_recorded_refusal_outranks_a_later_suspend);
+    RUN(the_689_verdict_still_outranks_a_recorded_refusal);
+    RUN(the_wait_breaks_only_on_a_reason_and_a_dead_arm);
+    RUN(the_refusal_arm_moves_exactly_four_cells_of_the_sixteen);
     return TEST_SUMMARY();
 }

@@ -199,7 +199,10 @@ typedef enum {
      * file opened (SD now state=%s mode=%s) - retry") -- #988. */
     DIAG_ARM_TORN_DOWN,
     /* LOG_E("SD file not ready after %d ms", readyWait * 10). */
-    DIAG_GENERIC_TIMEOUT
+    DIAG_GENERIC_TIMEOUT,
+    /* sd_card_manager_LogWriteRefusal("STR:START") -- #1480: "[SD] STR:START
+     * refused: <WriteRefuseText()>", word-split. Appended, never renumbered. */
+    DIAG_RECORDED_REFUSAL
 } StartDiag;
 
 /* What the branch decided, plus the string it would interpolate. `text` is the
@@ -235,6 +238,12 @@ typedef struct {
      * every test assert it into place by hand. The pre-#1121 shape is blind to
      * it. */
     bool        armTornDown;
+    /* #1480: sd_card_manager_WriteRefuseReason() != SD_REFUSE_NONE. Pre-cleared
+     * by the callback before the arm, so `true` means THIS request's open was
+     * refused and the reason recorded. Only `refused_` reads it. */
+    bool        refuseRecorded;
+    /* #1480: poll iterations the wait ran (exit index + 1). */
+    size_t      waitIterations;
 } StartEnv;
 
 static bool mock_startup_dir_full(StartEnv *env)
@@ -310,6 +319,38 @@ static StartVerdict new_start_not_ready_diagnosis(StartEnv *env)
     return v;
 }
 
+/* POST-#1480: six arms. A refusal the SD manager RECORDED for this request
+ * ranks with the two recorded verdicts above it -- above the live suspend
+ * reason, for #953's reason, and above the #988 latch, because a refusal ends
+ * the session and so tears the arm down as its CONSEQUENCE. The #1121 shape
+ * read that consequence as the cause and printed "torn down - retry" for a
+ * refusal no retry can clear. */
+static StartVerdict refused_start_not_ready_diagnosis(StartEnv *env)
+{
+    StartVerdict v;
+    const char *why = mock_suspend_reason_text(env);
+    if (mock_startup_dir_full(env)) {
+        v.diag = DIAG_STARTUP_DIR_FULL;
+        v.text = mock_write_refuse_text(env);
+    } else if (mock_startup_disk_full(env)) {
+        v.diag = DIAG_STARTUP_DISK_FULL;
+        v.text = NULL;
+    } else if (env->refuseRecorded) {
+        v.diag = DIAG_RECORDED_REFUSAL;
+        v.text = mock_write_refuse_text(env);
+    } else if (why != NULL) {
+        v.diag = DIAG_SUSPEND_REASON;
+        v.text = why;
+    } else if (env->armTornDown) {
+        v.diag = DIAG_ARM_TORN_DOWN;
+        v.text = NULL;
+    } else {
+        v.diag = DIAG_GENERIC_TIMEOUT;
+        v.text = NULL;
+    }
+    return v;
+}
+
 /* ==========================================================================
  * The ready-wait POLL LOOP, as a script of per-iteration observations.
  *
@@ -318,7 +359,8 @@ static StartVerdict new_start_not_ready_diagnosis(StartEnv *env)
  *
  *     while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
  *         if (sd_card_manager_StartupDirFull() ||
- *             sd_card_manager_StartupDiskFull()) {
+ *             sd_card_manager_StartupDiskFull() ||
+ *             sd_card_manager_WriteArmRefused()) {          (#1480)
  *             break;
  *         }
  *         if (pSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -388,6 +430,8 @@ static void env_init(StartEnv *env, bool dirFull, bool diskFull,
     env->writeRefuseText    = kRefuseBucketsExhausted;
     env->suspendReasonCalls = 0;
     env->armTornDown        = false;
+    env->refuseRecorded     = false;
+    env->waitIterations     = 0u;
 }
 
 /* Same, plus the latch -- for the pure-cascade table, where the four inputs are
@@ -407,7 +451,11 @@ static void env_init_torn(StartEnv *env, bool dirFull, bool diskFull,
  * "The instant the wait ended" is polls[last]: the early-exit exits ON the
  * iteration that observed a flag, and a run to the end of the script exits with
  * the final iteration's state still current. */
-static void start_run_wait(const StartPoll *polls, size_t n, StartEnv *out)
+/* #1480: `refuse[i]` is sd_card_manager_WriteRefuseReason() != SD_REFUSE_NONE
+ * at iteration i, kept beside the script rather than in StartPoll so every
+ * pre-#1480 script reads exactly as before; NULL means "never recorded". */
+static void start_run_wait_r(const StartPoll *polls, const bool *refuse,
+                             size_t n, StartEnv *out)
 {
     bool   armTornDown = false;
     size_t last = 0;
@@ -426,6 +474,13 @@ static void start_run_wait(const StartPoll *polls, size_t n, StartEnv *out)
         if (polls[i].startupDirFull || polls[i].startupDiskFull) {
             break;                              /* #689/#690 + #498 early-exit */
         }
+        /* #1480: sd_card_manager_WriteArmRefused() -- a recorded reason AND the
+         * arm gone. The reason alone is not enough: the #689 bucket walk
+         * records one, then succeeds on the next bucket with `mode` still
+         * WRITE. */
+        if (refuse != NULL && refuse[i] && !polls[i].modeIsWrite) {
+            break;
+        }
         if (!polls[i].modeIsWrite) {
             armTornDown = true;                 /* #988 latch -- and no break */
         }
@@ -433,6 +488,13 @@ static void start_run_wait(const StartPoll *polls, size_t n, StartEnv *out)
 
     env_init_torn(out, polls[last].startupDirFull, polls[last].startupDiskFull,
                   polls[last].suspendReason, armTornDown);
+    out->refuseRecorded = (refuse != NULL) && refuse[last];
+    out->waitIterations = last + 1u;
+}
+
+static void start_run_wait(const StartPoll *polls, size_t n, StartEnv *out)
+{
+    start_run_wait_r(polls, NULL, n, out);
 }
 
 /* The RECONCILIATION READ, as its own step -- which is what it is in the
@@ -1269,6 +1331,125 @@ TEST(the_cascade_moves_exactly_three_cells_of_the_sixteen)
 }
 
 
+
+/* ==========================================================================
+ * #1480 -- a refusal the SD manager recorded is named, not called a teardown
+ * ========================================================================== */
+
+/* THE BUG. Default names exhausted (#1366), a #1124 name rule, a #1367 foreign
+ * part or a manifest that is not ours: the open ran and refused, the session
+ * ended, `mode` left WRITE and the latch fired, and the recorded reason sat
+ * unread. The #1121 shape waits out the poll and prints "torn down - retry";
+ * the #1480 shape breaks on the iteration that sees the refusal and names it. */
+TEST(a_recorded_refusal_is_named_and_ends_the_wait)
+{
+    StartPoll script[50];
+    bool refuse[50];
+    size_t i;
+    for (i = 0; i < 50u; i++) {
+        script[i].startupDirFull  = false;
+        script[i].startupDiskFull = false;
+        script[i].modeIsWrite     = (i < 3u);
+        script[i].suspendReason   = NULL;
+        refuse[i]                 = (i >= 3u);
+    }
+    StartEnv env;
+    start_run_wait_r(script, refuse, 50u, &env);
+    start_reconcile(&env, false);
+
+    ASSERT_EQ(env.waitIterations, 4u);     /* not 50: the wait ended on it */
+    StartVerdict nv = refused_start_not_ready_diagnosis(&env);
+    ASSERT_EQ(nv.diag, DIAG_RECORDED_REFUSAL);
+    ASSERT_TRUE(nv.text == kRefuseBucketsExhausted);   /* WriteRefuseText() */
+
+    env.suspendReasonCalls = 0;
+    StartVerdict ov = new_start_not_ready_diagnosis(&env);
+    ASSERT_EQ(ov.diag, DIAG_ARM_TORN_DOWN);            /* the #1480 symptom */
+}
+
+/* Swept over all four suspend causes landing after the refusal. */
+TEST(a_recorded_refusal_outranks_a_later_suspend)
+{
+    size_t r;
+    for (r = 0; r < N_REASONS; r++) {
+        StartEnv env;
+        env_init_torn(&env, false, false, kAllReasons[r], true);
+        env.refuseRecorded = true;
+        StartVerdict v = refused_start_not_ready_diagnosis(&env);
+        ASSERT_EQ(v.diag, DIAG_RECORDED_REFUSAL);
+        ASSERT_EQ(env.suspendReasonCalls, 1u);
+    }
+}
+
+/* #689 (which also records a reason) and #498's free-space floor keep their own
+ * arms and messages. */
+TEST(the_two_recorded_flags_still_outrank_a_recorded_refusal)
+{
+    StartEnv env;
+    env_init_torn(&env, true, false, NULL, true);
+    env.refuseRecorded = true;
+    ASSERT_EQ(refused_start_not_ready_diagnosis(&env).diag, DIAG_STARTUP_DIR_FULL);
+    env_init_torn(&env, false, true, NULL, true);
+    env.refuseRecorded = true;
+    ASSERT_EQ(refused_start_not_ready_diagnosis(&env).diag, DIAG_STARTUP_DISK_FULL);
+}
+
+/* The break needs BOTH halves: a reason with the arm standing is a bucket walk
+ * mid-flight, and a dead arm with no reason is #988's case, which keeps
+ * waiting. */
+TEST(the_wait_breaks_only_on_a_reason_and_a_dead_arm)
+{
+    const StartPoll armed[6] = {
+        { false, false, true,  NULL }, { false, false, true,  NULL },
+        { false, false, true,  NULL }, { false, false, true,  NULL },
+        { false, false, true,  NULL }, { false, false, true,  NULL },
+    };
+    const bool walk[6] = { true, true, false, false, false, false };
+    StartEnv env;
+    start_run_wait_r(armed, walk, 6u, &env);
+    ASSERT_EQ(env.waitIterations, 6u);
+    ASSERT_FALSE(env.refuseRecorded);
+
+    const StartPoll torn[6] = {
+        { false, false, true,  NULL }, { false, false, false, NULL },
+        { false, false, false, NULL }, { false, false, false, NULL },
+        { false, false, false, NULL }, { false, false, false, NULL },
+    };
+    const bool never[6] = { false, false, false, false, false, false };
+    start_run_wait_r(torn, never, 6u, &env);
+    ASSERT_EQ(env.waitIterations, 6u);
+    ASSERT_TRUE(env.armTornDown);
+    ASSERT_EQ(refused_start_not_ready_diagnosis(&env).diag, DIAG_ARM_TORN_DOWN);
+}
+
+/* Surgical: over the 32 cells of (dirFull x diskFull x suspended x tornDown x
+ * refuseRecorded) the #1480 shape moves exactly the cells where a reason is
+ * recorded and neither flag is -- four -- and reads `why` once in every cell. */
+TEST(the_refusal_arm_moves_exactly_four_cells_of_the_thirty_two)
+{
+    int moved = 0;
+    unsigned cell;
+    for (cell = 0; cell < 32u; cell++) {
+        bool dirFull  = (cell & 1u) != 0u;
+        bool diskFull = (cell & 2u) != 0u;
+        const char *why = (cell & 4u) ? kReasonQuarantine : NULL;
+        bool torn     = (cell & 8u) != 0u;
+        bool refused  = (cell & 16u) != 0u;
+        StartEnv a, b;
+        env_init_torn(&a, dirFull, diskFull, why, torn); a.refuseRecorded = refused;
+        env_init_torn(&b, dirFull, diskFull, why, torn); b.refuseRecorded = refused;
+        StartVerdict nv = refused_start_not_ready_diagnosis(&a);
+        StartVerdict ov = new_start_not_ready_diagnosis(&b);
+        ASSERT_EQ(a.suspendReasonCalls, 1u);
+        if (nv.diag != ov.diag) {
+            moved++;
+            ASSERT_TRUE(refused && !dirFull && !diskFull);
+            ASSERT_EQ(nv.diag, DIAG_RECORDED_REFUSAL);
+        }
+    }
+    ASSERT_EQ(moved, 4);
+}
+
 int main(void)
 {
     printf("#1121 -- SYST:STR:START SD write-arm not-ready diagnosis "
@@ -1289,5 +1470,10 @@ int main(void)
     RUN(the_reconciliation_ors_it_does_not_overwrite_the_latch);
     RUN(the_loop_early_exits_on_either_recorded_flag);
     RUN(the_cascade_moves_exactly_three_cells_of_the_sixteen);
+    RUN(a_recorded_refusal_is_named_and_ends_the_wait);
+    RUN(a_recorded_refusal_outranks_a_later_suspend);
+    RUN(the_two_recorded_flags_still_outrank_a_recorded_refusal);
+    RUN(the_wait_breaks_only_on_a_reason_and_a_dead_arm);
+    RUN(the_refusal_arm_moves_exactly_four_cells_of_the_thirty_two);
     return TEST_SUMMARY();
 }

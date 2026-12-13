@@ -2924,6 +2924,7 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
      * Clear the flag first so the poll observes only THIS request's outcome
      * (mirrors SCPI_StartStreaming / the #503 disk-full pattern). */
     sd_card_manager_ClearStartupDirFull();
+    sd_card_manager_ClearWriteRefuseReason();   /* #1480: twin of STR:START's */
     /* #1336 (#1451 r4): the accepted-byte count BEFORE the arm, so every byte
      * the session takes -- this run's or another producer's -- lands after
      * it. Compared at the end with the bytes this run wrote. */
@@ -3146,7 +3147,9 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
          * neither opens nor widens it. */
         bool armTornDown = false;
         while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
-            if (sd_card_manager_StartupDirFull()) {   /* #690: early-exit */
+            /* #690: early-exit. #1480: a recorded policy refusal is the same
+             * kind of verdict; see the twin in SCPI_StartStreaming. */
+            if (sd_card_manager_StartupDirFull() || sd_card_manager_WriteArmRefused()) {
                 break;
             }
             if (pSDCardRuntimeConfig->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -3340,6 +3343,11 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
                  * card that is not the problem. */
                 LOG_E("SD:BENCH refused (#689): %s\r\n",
                       sd_card_manager_WriteRefuseText());
+            } else if (sd_card_manager_WriteRefuseReason() != SD_REFUSE_NONE) {
+                /* #1480: a recorded refusal of THIS request's open, ranked with
+                 * the #689 verdict above it and above the live suspend reason;
+                 * see the twin in SCPI_StartStreaming. */
+                sd_card_manager_LogWriteRefusal("SD:BENCH");
             } else if (why != NULL) {
                 LOG_E("SD:BENCH - could not complete the arm: %s\r\n", why);
             } else if (armTornDown) {
