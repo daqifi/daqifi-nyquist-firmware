@@ -24,6 +24,18 @@
  * before -- that path powers up through the STANDBY handler and was measured
  * to hold. SCPI's own POW 0 additionally waits for the flip before it answers
  * (POWER_SET_DOWN_WAIT_MS), so SCPI followed by SCPI never meets the window.
+ *
+ * THE MIRROR. A power-up has the same two steps from the other side: posted
+ * in STANDBY, applied by the STANDBY handler on its next pass. Until then
+ * powerState still reads STANDBY, so "already in the requested state"
+ * swallowed a POW 0, and the pending power-up then ran. Measured on the fix
+ * image before this case was added: a POW 0 sent 0-0.6 s after POW 1 from
+ * STANDBY was lost 7/8; at >= 0.6 s it held 5/5. So a POW 0 that finds an
+ * up-request pending while powerState is still STANDBY is refused the same
+ * way. Bounded: the STANDBY handler consumes an up-request on its next pass
+ * whether or not it can power up (Power_Up, or dropped for insufficient
+ * power), so the refusal lasts about one pass. In EXT_DOWN or POWERED_UP a
+ * POW 0 is applied and wins, as the later command.
  */
 
 #include <stdint.h>
@@ -43,8 +55,10 @@ typedef enum {
     POWER_SET_NOOP,               /* already there, nothing pending: OK     */
     POWER_SET_AWAIT_DOWN,         /* 0 while a power-down is already pending:
                                      post nothing, just wait for the flip   */
-    POWER_SET_REFUSE_DOWN_PENDING /* 1 or 2 while a power-down is pending
-                                     and not yet applied: push -200         */
+    POWER_SET_REFUSE_PENDING      /* the opposite transition is pending and
+                                     not yet applied -- 1/2 during a
+                                     power-down, 0 during a power-up from
+                                     STANDBY: push -200                     */
 } PowerSetDecision;
 
 /* `downInFlight`: SYST:POW:STAT 0 has committed to a power-down but has not
@@ -59,7 +73,13 @@ static inline PowerSetDecision PowerSet_Decide(int target, POWER_STATE state,
                             (state != STANDBY);
     if (downPending) {
         return (target == 0) ? POWER_SET_AWAIT_DOWN
-                             : POWER_SET_REFUSE_DOWN_PENDING;
+                             : POWER_SET_REFUSE_PENDING;
+    }
+    const int upPending = (pending == DO_POWER_UP ||
+                           pending == DO_POWER_UP_EXT_DOWN) &&
+                          (state == STANDBY);
+    if (upPending && target == 0) {
+        return POWER_SET_REFUSE_PENDING;
     }
     if ((target == 0 && state == STANDBY) ||
         (target == 1 && state == POWERED_UP) ||

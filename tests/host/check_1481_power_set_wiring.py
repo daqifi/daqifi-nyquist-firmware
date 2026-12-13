@@ -83,7 +83,7 @@ def problems(raw):
                        setter, re.S)
         return cm.group(1) if cm else ''
 
-    ref = case('POWER_SET_REFUSE_DOWN_PENDING')
+    ref = case('POWER_SET_REFUSE_PENDING')
     if 'SCPI_ERROR_EXECUTION_ERROR' not in ref or 'return SCPI_RES_ERR' \
             not in ref:
         out.append('P2: REFUSE does not push -200 and return')

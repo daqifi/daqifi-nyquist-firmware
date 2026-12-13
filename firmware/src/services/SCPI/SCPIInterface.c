@@ -1987,10 +1987,10 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
     switch (decision) {
         case POWER_SET_NOOP:
             return SCPI_RES_OK;
-        case POWER_SET_REFUSE_DOWN_PENDING:
-            // Loud instead of lost: the pending power-down would run anyway.
-            LOG_E("SYST:POW:STAT %d refused: a power-down is in progress; "
-                  "retry once SYST:POW:STAT? reads 0", param1);
+        case POWER_SET_REFUSE_PENDING:
+            // Loud instead of lost: the pending transition would run anyway.
+            LOG_E("SYST:POW:STAT %d refused: the opposite power transition "
+                  "is still pending; retry in ~1 s", param1);
             SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
             return SCPI_RES_ERR;
         case POWER_SET_AWAIT_DOWN:
