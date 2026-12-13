@@ -133,7 +133,10 @@ static bool dropAfterOpen;/* the next open succeeds, then the card goes */
 static bool modified;     /* FatFs FA_MODIFIED */
 static int shortPlan;     /* 1: next write 3 B, then one write of 0 B
                              2: next write 5 B, then every write 0 B
-                             3: every write 0 B (nothing lands) */
+                             3: every write 0 B (nothing lands)
+                             4: next write copies 7 B and reports -1, as
+                                Harmony does for a part-way failure; then
+                                every write -1 (FatFs latches fp->err) */
 static int shortStage;
 
 static SYS_FS_HANDLE SYS_FS_FileOpen(const char* p, int mode) {
@@ -159,6 +162,13 @@ static size_t SYS_FS_FileWrite(SYS_FS_HANDLE h, const void* b, size_t n) {
         else { return 0; }
     } else if (shortPlan == 3) {
         return 0;
+    } else if (shortPlan == 4) {
+        if (shortStage == 0) {
+            n = n < 7 ? n : 7; shortStage = 1;
+            memcpy(work + pos, b, n); pos += (int)n;
+            if (pos > workLen) { workLen = pos; }
+        }
+        return (size_t)-1;   /* modified is NOT set: f_write sets it at its end */
     }
     memcpy(work + pos, b, n); pos += (int)n;
     if (pos > workLen) { workLen = pos; }
@@ -422,6 +432,23 @@ static void s16_a_record_that_never_landed_stays_held_through_a_noop_close(void)
     CHECK(T, card_is(L("a") L("b")));
 }
 
+/* audit r3: a write that fails part way is reported as -1, but the file has
+ * grown. The close persists the longer file; the reopen must still claim it,
+ * trim the fragment and rewrite. */
+static void s17_bytes_a_failed_write_landed_are_counted(void) {
+    const char* T = "s17_bytes_a_failed_write_landed_are_counted";
+    start(); append("a"); periodic();
+    append("b"); shortPlan = 4; append("c");   /* 7 B land, then -1 */
+    CHECK(T, gSDCardData.manifestFragmentPending);
+    CHECK(T, gSDCardData.manifestPendingCount == 2u);
+    recover();                        /* the close persists the longer file */
+    CHECK(T, card_is(L("a") L("b") "c,100,0"));
+    shortPlan = 0; shortStage = 0;
+    sd_ResumeSessionManifest();
+    CHECK(T, gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID);
+    CHECK(T, card_is(L("a") L("b") L("c")));
+}
+
 int main(void) {
     s1_durable_at_the_periodic_flush_or_a_full_queue();
     s2_drop_loses_a_record_and_the_resume_rewrites_it();
@@ -439,6 +466,7 @@ int main(void) {
     s14_a_second_drop_before_the_trim_is_durable_is_resumed();
     s15_with_nothing_durable_the_replaced_file_is_recreated();
     s16_a_record_that_never_landed_stays_held_through_a_noop_close();
+    s17_bytes_a_failed_write_landed_are_counted();
     printf("%d scenario failure(s)\n", failures);
     return failures ? 1 : 0;
 }
@@ -500,6 +528,9 @@ MUTANTS = [
     ("failed_write_not_marked", "sd_WriteManifestRecord",
      "gSDCardData.manifestSyncUnconfirmed = true;", ";",
      "s16_a_record_that_never_landed_stays_held_through_a_noop_close"),
+    ("partial_not_reconciled", "sd_WriteManifestRecord",
+     "if ((now > 0) && ((uint32_t)now > gSDCardData.manifestBytes))", "if (0)",
+     "s17_bytes_a_failed_write_landed_are_counted"),
     ("write_keeps_unconfirmed", "sd_ManifestLanded",
      "gSDCardData.manifestSyncUnconfirmed = false;", ";",
      "s13_a_write_after_a_failed_sync_makes_the_next_sync_count"),

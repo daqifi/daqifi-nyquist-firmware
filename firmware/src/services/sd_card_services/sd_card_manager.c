@@ -4393,6 +4393,23 @@ static bool sd_WriteManifestRecord(const char* line, int lineLen,
                                           (const void*)(line + off),
                                           (size_t)lineLen - off);
         if (wrote <= 0) {
+            /* #1422 audit r3: Harmony returns -1 for a write that failed PART
+             * WAY (sys_fs.c replaces the count whenever FatFs reports an
+             * error), yet f_write has already advanced the file by the chunks
+             * it copied (ff.c f_write: objsize grows per chunk; ABORT keeps
+             * them). Ask FatFs how long the file now is, so those bytes are
+             * counted: the claim must cover them, or a later reopen refuses
+             * our own longer file, and the fragment test below must see them,
+             * or it would think nothing landed. The manifest is only ever
+             * appended at its end, so growth here is this line's. */
+            const int32_t now = SYS_FS_FileSize(gSDCardData.manifestHandle);
+            if ((now > 0) && ((uint32_t)now > gSDCardData.manifestBytes)) {
+                const uint32_t landed = (uint32_t)now - gSDCardData.manifestBytes;
+                const size_t left = (size_t)lineLen - off;
+                off += (landed < left) ? (size_t)landed : left;
+                gSDCardData.manifestBytes = (uint32_t)now;
+                sd_ManifestLanded();
+            }
             break;      /* error or no progress: retrying cannot help */
         }
         off += (size_t)wrote;
