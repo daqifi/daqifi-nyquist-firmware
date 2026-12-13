@@ -373,15 +373,18 @@ static bool SD_ClaimOrRefuse(scpi_t *context, const char *cmd)
 
 static bool SD_RefuseIfSuspended(scpi_t *context, const char *cmd)
 {
-    /* #1439: STANDBY first, with no power-up pending. The SD task parks in
-     * WAIT_POWER_UP and pumps nothing, so the operation could never run: the
-     * caller would wait out its timeout (LISt?, SPACe?, DELete), or get OK
-     * without waiting for an operation that never happened (GET, CRC,
-     * FORmat: a GET armed in STANDBY was measured to deliver nothing, then or
-     * after power-up), and the manager would read as busy until power-up,
-     * refusing SD:ENAble 0. A power-up
-     * already requested is allowed through (app_SDCard_PowerAllowsArm). */
-    if (!app_SDCard_PowerAllowsArm()) {
+    /* #1439: not powered first. The SD task parks in WAIT_POWER_UP and pumps
+     * nothing, so the operation could never run: the caller would wait out
+     * its timeout (LISt?, SPACe?, DELete), or get OK without waiting for an
+     * operation that never happened (GET, CRC, FORmat: a GET armed in
+     * STANDBY was measured to deliver nothing, then or after power-up), and
+     * the manager would read as busy until power-up, refusing SD:ENAble 0.
+     *
+     * Strict: a power-up that is requested but not yet applied is refused
+     * too. Letting it through was measured to give a silent EMPTY listing
+     * (the mount loses the SPI bus to WiFi init), so the honest answer is
+     * -200 until SYSTem:POWer:STATe? reads 1. */
+    if (!app_SDCard_PowerAllowsSd()) {
         LOG_E("SD:%s refused - device in STANDBY; SYST:POW:STAT 1 first\r\n",
               cmd);
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);

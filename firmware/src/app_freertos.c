@@ -695,41 +695,6 @@ bool app_SDCard_PowerAllowsSd(void) {
             pPowerState->powerState == POWERED_UP_EXT_DOWN);
 }
 
-/* #1439: may an SD operation be ARMED now? Pure, so the host check compiles it
- * from this file.
- *
- * Yes when the device is powered, and also when a power-up is pending: then
- * the SD task leaves WAIT_POWER_UP within about a second, and an operation
- * armed now runs when it does. That keeps `SYSTem:POWer:STATe 1` followed at
- * once by `SD:LISt?` working, as it always has (the listing's 10 s wait covers
- * the power-up). No in the remaining case, STANDBY with nothing pending: the
- * task parks without pumping, so the operation would never run, the caller
- * would wait out its timeout, and the DEINIT the arm stores would read as busy
- * until power-up. A power-up request that Power_Tasks then refuses (too little
- * power) leaves an arm parked, as before this check; that window is the one
- * residual. */
-static bool sd_PowerAllowsArm(POWER_STATE state, POWER_STATE_REQUEST request) {
-    return state == POWERED_UP || state == POWERED_UP_EXT_DOWN ||
-           request == DO_POWER_UP || request == DO_POWER_UP_EXT_DOWN;
-}
-
-bool app_SDCard_PowerAllowsArm(void) {
-    const tPowerData *pPowerState = BoardData_Get(BOARDDATA_POWER_DATA, 0);
-    if (pPowerState == NULL) {
-        return false;
-    }
-    /* The REQUEST is read first, and the order matters. Power_UpdateState
-     * stores powerState (in Power_Up) BEFORE it clears the request to
-     * NO_CHANGE, and both fields are volatile, so the stores land in that
-     * order. Reading the request first, a reader can see the request still
-     * pending or the state already up, but never STANDBY with nothing
-     * pending in the middle of a successful power-up. Read the other way
-     * round, a power-up completing between the two reads would be refused. */
-    const POWER_STATE_REQUEST request = pPowerState->requestedPowerState;
-    const POWER_STATE state = pPowerState->powerState;
-    return sd_PowerAllowsArm(state, request);
-}
-
 /**
  * SD Card Task
  *

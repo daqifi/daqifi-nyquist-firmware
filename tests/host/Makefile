@@ -966,16 +966,15 @@ STANDBY1362_BIN := run_1362_tests
 $(STANDBY1362_BIN): check_1362_standby_deinit.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(SD_MANAGER_SRC) $(FW_SVC)/sd_card_services/sd_card_manager.h $(APP_FREERTOS_SRC) ../../firmware/src/app_freertos.h $(FW_HAL)/Power/PowerApi.h $(RECIPES)
 	python3 check_1362_standby_deinit.py --out $(STANDBY1362_BIN)
 
-# #1439: an SD operation must not be ARMED in STANDBY with no power-up pending
+# #1439: an SD operation must not be ARMED while the device is not powered
 # (the SD task never runs it; a waiting command sits out its timeout, and the
-# stored DEINIT reads as busy until power-up). check_1439_standby_arm.py
-# compiles the REAL sd_PowerAllowsArm and app_SDCard_PowerAllowsArm against the
-# REAL power enums, kills 6 behaviour mutants, and pins the arm-time gate, the
-# SCPI entry refusal, the census of every arming entry point, and the read
-# order (W1-W5).
+# stored DEINIT reads as busy until power-up). check_1439_standby_arm.py pins
+# the arm-time gate and the SCPI entry refusal on app_SDCard_PowerAllowsSd()
+# (whose behaviour check_1362 already tests) and a census of every arming entry
+# point (W1-W3), each against a wiring mutant.
 STANDBY1439_BIN := run_1439_tests
 
-$(STANDBY1439_BIN): check_1439_standby_arm.py check_1362_standby_deinit.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(SD_MANAGER_SRC) $(SD_BENCH_SRC) $(APP_FREERTOS_SRC) ../../firmware/src/app_freertos.h $(FW_HAL)/Power/PowerApi.h $(RECIPES)
+$(STANDBY1439_BIN): check_1439_standby_arm.py check_1362_standby_deinit.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(SD_MANAGER_SRC) $(SD_BENCH_SRC) $(RECIPES)
 	python3 check_1439_standby_arm.py --out $(STANDBY1439_BIN)
 
 # #1167: SYST:STR:STATS?'s SdFreeBytes/SdFreeAgeMs. Two REAL extracts, compiled
