@@ -285,6 +285,13 @@ bool app_SDCard_SpiOwnedByWifi(void);
 bool app_SDCard_PowerAllowsSd(void);
 
 /**
+ * #1439: true when an SD operation may be ARMED: the device is powered, or a
+ * power-up is pending. False in STANDBY with nothing pending, where the SD task
+ * would never run the operation. Callable from any task.
+ */
+bool app_SDCard_PowerAllowsArm(void);
+
+/**
  * #985: the WiFi-STREAMING term of app_SDCard_SpiOwnedByWifi() above, on its
  * own. Same liveness and same callable-from-any-task contract; it is one of
  * the three conditions that function ORs together.

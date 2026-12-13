@@ -373,6 +373,18 @@ static bool SD_ClaimOrRefuse(scpi_t *context, const char *cmd)
 
 static bool SD_RefuseIfSuspended(scpi_t *context, const char *cmd)
 {
+    /* #1439: STANDBY first, with no power-up pending. The SD task parks in
+     * WAIT_POWER_UP and pumps nothing, so the operation could never run: the
+     * caller would wait out its timeout (LISt?, SPACe?, DELete), or get OK
+     * for an operation that would run unasked at the next power-up (GET, CRC,
+     * FORmat), and the manager would read as busy until then. A power-up
+     * already requested is allowed through (app_SDCard_PowerAllowsArm). */
+    if (!app_SDCard_PowerAllowsArm()) {
+        LOG_E("SD:%s refused - device in STANDBY; SYST:POW:STAT 1 first\r\n",
+              cmd);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return true;
+    }
     /* The LIVE condition, not SpiBusHealth_IsSdSuspended(): the SD task runs
      * at priority 5 and this runs at 7, so a single USB packet holding
      * `STR:INT 1`, `STR:START ...` and an SD command can execute end to end
