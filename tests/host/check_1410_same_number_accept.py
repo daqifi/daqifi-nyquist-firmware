@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""fw#1410: run the REAL text of the accept admission decision against host
+stand-ins, then each MUTANT of that text, and require the NAMED case to go red.
+
+Extracts, verbatim and by balanced braces (`hash_function.extract`), from
+wifi_tcp_server.c: wifi_tcp_server_PublishAccepted, wifi_tcp_server_CloseClientSocket
+and wifi_tcp_server_AdmitAccepted, and splices them into
+`test_1410_same_number_accept.scaffold.c`. It also pins, by text, that the
+SOCKET_MSG_ACCEPT handler in wifi_manager.c routes every accept through
+AdmitAccepted and keeps no refusal of its own.
+
+The driver half of the fix (socket.c clears bIsRecvPending on accept) is
+driven through the real socket.c by test_1410_accept_recv_pending.c.
+
+  python3 check_1410_same_number_accept.py              # baseline + mutants
+  python3 check_1410_same_number_accept.py --out BIN    # also publish the binary
+Exit 0 = baseline green and every mutant killed; 1 = red baseline or survivor;
+2 = could not build or apply something (never a pass).
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import hash_function as hf          # noqa: E402
+
+SRC = os.path.join(HERE, "..", "..", "firmware", "src", "services", "wifi_services")
+SERVER = os.path.join(SRC, "wifi_tcp_server.c")
+MANAGER = os.path.join(SRC, "wifi_manager.c")
+SIGS = ("void wifi_tcp_server_PublishAccepted(",
+        "void wifi_tcp_server_CloseClientSocket(",
+        "bool wifi_tcp_server_AdmitAccepted(")
+SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
+
+DECIDE = "    adopt = (held >= 0 && held == sock);\n"
+# #1428 (a): the adoption takes and zeroes the received-byte count inside the
+# same section; TAKE is those two lines, kept as one constant so the SECTION
+# text and the mutants below cannot drift apart.
+TAKE = ("        discarded = gpServerData->client.readBufferLength;\n"
+        "        gpServerData->client.readBufferLength = 0;\n")
+SECTION_END = ("    }\n"
+               "    taskEXIT_CRITICAL();\n")
+# #1428 r9 audit: the adoption is counted inside the same section, so a
+# STATS:CLEar on the higher-priority SCPI task cannot be undone by it.
+COUNT = "        gpServerData->acceptAdopted++;\n"
+SECTION = TAKE + COUNT + SECTION_END
+RESET = ("              (int) sock, (unsigned) discarded);\n"
+         "        wifi_tcp_server_CloseClientSocket();\n")
+MUTANTS = (
+    ("same_number_refused_as_before",
+     DECIDE, "    adopt = 0;\n",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("adopt_shuts_down_the_reused_number",
+     "        gpServerData->client.clientSocket = -1;\n" + TAKE, TAKE,
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("adopt_keeps_the_old_buffers",
+     RESET, "              (int) sock, (unsigned) discarded);\n",
+     "a_same_number_accept_resets_the_old_clients_buffers"),
+    ("adopt_counted_as_a_refusal",
+     RESET, RESET + "        gpServerData->acceptRefused++;\n",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("adopt_skips_the_publish",
+     "    wifi_tcp_server_PublishAccepted(sock);\n    return true;",
+     "    gpServerData->client.clientSocket = sock;\n    return true;",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("refusal_shuts_down_the_held_client",
+     "        int8_t rc = shutdown(sock);",
+     "        int8_t rc = shutdown(held);",
+     "a_different_number_accept_is_refused_as_before"),
+    # #1428: WifiAcceptAdopted counts adoptions, and only adoptions.
+    ("adopt_not_counted",
+     COUNT,
+     "",
+     "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
+    ("refusal_counted_as_adoption",
+     "        gpServerData->acceptRefused++;",
+     "        gpServerData->acceptRefused++; gpServerData->acceptAdopted++;",
+     "a_different_number_accept_is_refused_as_before"),
+    ("empty_slot_counted_as_adoption",
+     "    wifi_tcp_server_PublishAccepted(sock);\n    return true;",
+     "    gpServerData->acceptAdopted += (held < 0);\n"
+     "    wifi_tcp_server_PublishAccepted(sock);\n    return true;",
+     "an_accept_into_an_empty_slot_is_published"),
+    ("refusal_not_counted",
+     "        gpServerData->acceptRefused++;",
+     "",
+     "a_different_number_accept_is_refused_as_before"),
+    ("refusal_reports_admitted",
+     "        return false;",
+     "        return true;",
+     "a_different_number_accept_is_refused_as_before"),
+    ("different_number_adopted_too",
+     DECIDE, "    adopt = (held >= 0);\n",
+     "a_different_number_accept_is_refused_as_before"),
+    ("empty_slot_refused",
+     "    } else if (held >= 0) {",
+     "    } else if (1) {",
+     "an_accept_into_an_empty_slot_is_published"),
+    # #1428 r2 audit: the read, the decision and the clear are one critical
+    # section, so the idle watchdog cannot close the reused number between
+    # them and leave the adoption to republish it.
+    ("no_critical_section",
+     "    taskENTER_CRITICAL();\n    held =",
+     "    held =",
+     "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
+    ("clear_outside_the_section",
+     "        gpServerData->client.clientSocket = -1;\n" + SECTION,
+     TAKE + COUNT + SECTION_END +
+     "    if (adopt) {\n"
+     "        gpServerData->client.clientSocket = -1;\n"
+     "    }\n",
+     "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
+    # #1428 (a): the adopt LOG_I reports exactly the received bytes the
+    # adoption discarded -- never ones WifiTask's drain consumed as well.
+    ("discard_count_not_logged",
+     "(int) sock, (unsigned) discarded);",
+     "(int) sock, (unsigned) 0);",
+     "an_adoption_logs_how_many_received_bytes_it_discarded"),
+    ("discard_count_taken_after_the_section",
+     SECTION,
+     COUNT + SECTION_END + "    discarded = gpServerData->client.readBufferLength;\n",
+     "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
+    ("discard_count_not_zeroed_in_the_section",
+     SECTION,
+     "        discarded = gpServerData->client.readBufferLength;\n" + COUNT + SECTION_END,
+     "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
+    ("adoption_counted_outside_the_section",
+     SECTION,
+     TAKE + SECTION_END + "    if (adopt) gpServerData->acceptAdopted++;\n",
+     "an_adoption_is_counted_inside_the_critical_section"),
+)
+
+# The accept handler must route every accept through AdmitAccepted and keep no
+# refusal of its own (a leftover shutdown of the accepted socket there would
+# kill the connection AdmitAccepted just adopted).
+MANAGER_REQUIRED = (
+    "if (!wifi_tcp_server_AdmitAccepted(pAcceptMessage->sock)) {",
+)
+MANAGER_FORBIDDEN = (
+    "shutdown(pAcceptMessage->sock)",
+    "wifi_tcp_server_PublishAccepted(",
+    "acceptRefused++",
+    "acceptAdopted++",   # #1428: AdmitAccepted is its single writer
+)
+
+
+class Refused(Exception):
+    pass
+
+
+def read(path):
+    with open(path, "r", encoding="utf-8", errors="strict") as fh:
+        return fh.read().replace("\r\n", "\n")
+
+
+def funcs_text():
+    src = read(SERVER)
+    parts = []
+    for sig in SIGS:
+        body = hf.extract(src, sig)
+        if body is None:
+            raise Refused("no definition of %s in %s" % (sig, SERVER))
+        parts.append(body)
+    return "\n\n".join(parts)
+
+
+def stale_rx_clear_problems(src):
+    """#1428 r7: after a successful AdmitAccepted, the accept case clears the
+    previous connection's RECV notification BEFORE it arms the new client's
+    recv(). Read with comments removed, so a commented-out clear fails."""
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", " ", src, flags=re.S)
+    admit = code.find(MANAGER_REQUIRED[0])
+    if admit < 0:
+        return ["wifi_manager.c: the AdmitAccepted check is missing"]
+    clear = code.find("gTcpRxPending = false;", admit)
+    arm = code.find("recv(", admit)
+    if clear < 0 or arm < 0 or not clear < arm:
+        return ["wifi_manager.c: the accept case must clear gTcpRxPending "
+                "after a successful AdmitAccepted and before its recv() "
+                "(#1428 r7)"]
+    return []
+
+
+def stale_rx_self_test():
+    good = ("if (!wifi_tcp_server_AdmitAccepted(pAcceptMessage->sock)) {\n"
+            "    break;\n}\n// gTcpRxPending = false; (comment)\n"
+            "gTcpRxPending = false;\nrecv(sock, buf, n, 0);\n")
+    cases = (("expected shape", good, True),
+             ("clear removed", good.replace("\ngTcpRxPending = false;", ""), False),
+             ("clear after the recv",
+              good.replace("gTcpRxPending = false;\nrecv(sock, buf, n, 0);",
+                           "recv(sock, buf, n, 0);\ngTcpRxPending = false;"), False),
+             ("clear only in a comment",
+              good.replace("\ngTcpRxPending = false;\nrecv", "\nrecv"), False))
+    return [label for label, text, ok in cases
+            if (not stale_rx_clear_problems(text)) != ok]
+
+
+def check_manager():
+    src = read(MANAGER)
+    problems = []
+    bad = stale_rx_self_test()
+    if bad:
+        raise Refused("stale-RX pin failed its own self-test: %s" % bad)
+    problems += stale_rx_clear_problems(src)
+    for text in MANAGER_REQUIRED:
+        if src.count(text) != 1:
+            problems.append("wifi_manager.c: %r found %d times, need 1"
+                            % (text, src.count(text)))
+    for text in MANAGER_FORBIDDEN:
+        if text in src:
+            problems.append("wifi_manager.c: %r must not appear (the decision "
+                            "lives in wifi_tcp_server_AdmitAccepted)" % text)
+    return problems
+
+
+ADMIT_SIG = "bool wifi_tcp_server_AdmitAccepted("
+
+
+def instrument(body):
+    """Insert `PREEMPT();` after every statement of AdmitAccepted that follows
+    its FIRST read of the slot (`client.clientSocket`): the points where the
+    higher-priority WifiTask -- and so the idle watchdog -- can run (#1428 r2
+    audit). The scaffold's PREEMPT does nothing inside a critical section.
+    Points BEFORE that read are the pre-existing twin (a watchdog before the
+    accept is handled), pinned by its own case, not by this one."""
+    i = body.find(ADMIT_SIG)
+    if i < 0:
+        raise Refused("AdmitAccepted not found for instrumentation")
+    head, fn = body[:i], body[i:]
+    out, seen_read, points = [], False, 0
+    for line in fn.split("\n"):
+        out.append(line)
+        if not seen_read:
+            seen_read = "client.clientSocket" in line
+            if not seen_read:
+                continue
+        t = line.rstrip()
+        if t.endswith(";") or (t.endswith("{") and not t.startswith(ADMIT_SIG)):
+            out.append("PREEMPT();")
+            points += 1
+    if points < 3:
+        raise Refused("instrumentation placed only %d preemption point(s)" % points)
+    return head + "\n".join(out)
+
+
+def render(body):
+    body = instrument(body)
+    text = read(SCAFFOLD)
+    ph = "/*@@FUNCS@@*/"
+    if text.count(ph) != 1:
+        raise Refused("scaffold placeholder not found exactly once")
+    return text.replace(ph, body)
+
+
+def compile_run(text, workdir, tag):
+    src = os.path.join(workdir, "t1410_%s.c" % tag)
+    exe = os.path.join(workdir, "t1410_%s" % tag)
+    with open(src, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    cc = os.environ.get("CC", "gcc")
+    cmd = [cc, "-std=c11", "-O0", "-g", "-Wall", "-Wextra",
+           "-Werror=unused-function", "-I", HERE, "-o", exe, src]
+    if tag != "base":
+        cmd.insert(1, "-w")
+    cp = subprocess.run(cmd, capture_output=True, text=True)
+    if cp.returncode != 0:
+        raise Refused("compile failed (%s):\n%s" % (tag, cp.stderr[-3000:]))
+    rp = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+    return rp.returncode, rp.stdout, exe
+
+
+def main(argv):
+    out_exe = None
+    if "--out" in argv:
+        out_exe = os.path.abspath(argv[argv.index("--out") + 1])
+        if os.path.lexists(out_exe):
+            os.remove(out_exe)
+    problems = check_manager()
+    for p in problems:
+        print("PIN FAILED: %s" % p)
+    body = funcs_text()
+    with tempfile.TemporaryDirectory(prefix="t1410_") as wd:
+        rc, out, base_exe = compile_run(render(body), wd, "base")
+        sys.stdout.write(out if rc != 0 else "")
+        print("baseline: %s" % (out.strip().splitlines() or ["(no output)"])[-1])
+        if rc != 0:
+            print("BASELINE FAILED")
+            return 1
+        survived = []
+        for name, old, new, case in MUTANTS:
+            if body.count(old) != 1:
+                raise Refused("mutant %s: text found %d times, need 1" %
+                              (name, body.count(old)))
+            rc, out, _ = compile_run(render(body.replace(old, new)), wd, "m")
+            killed = rc != 0 and ("[FAIL] %s" % case) in out
+            print("  mutant %-40s -> %s%s" % (
+                name, "killed" if killed else "SURVIVED",
+                " (%s)" % case if killed else ""))
+            if not killed:
+                survived.append(name)
+        if survived:
+            print("SURVIVING MUTANTS: %s" % survived)
+            return 1
+        if problems:
+            return 1
+        if out_exe:
+            stage = out_exe + ".tmp%d" % os.getpid()
+            try:
+                shutil.copyfile(base_exe, stage)
+                shutil.copymode(base_exe, stage)
+                os.replace(stage, out_exe)
+            finally:
+                if os.path.lexists(stage):
+                    os.remove(stage)
+    print("OK: %d mutants, all killed; accept-handler pins hold" % len(MUTANTS))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except (Refused, hf.UnaccountedOccurrence) as exc:
+        sys.stderr.write("REFUSED: %s\n" % exc)
+        sys.exit(2)

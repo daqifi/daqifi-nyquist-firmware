@@ -1,0 +1,308 @@
+/* ==========================================================================
+ * test_1410_same_number_accept.scaffold.c -- host stand-ins and cases for the
+ * REAL text of the #1410 accept admission (wifi_tcp_server_AdmitAccepted).
+ *
+ * NOT compiled directly. `check_1410_same_number_accept.py` fills `@@FUNCS@@`
+ * with wifi_tcp_server_PublishAccepted, wifi_tcp_server_CloseClientSocket and
+ * wifi_tcp_server_AdmitAccepted, EXTRACTED VERBATIM from wifi_tcp_server.c,
+ * compiles and runs this, then does the same for each mutant of that text.
+ *
+ * The decision under test (#1410): a socket the WINC accepts that carries the
+ * SAME number as the held client means the held connection is already gone at
+ * the chip, so the slot is released WITHOUT shutdown() and the new connection
+ * adopted; a DIFFERENT number is refused exactly as before (#452).
+ *
+ * WHAT IT DOES NOT ESTABLISH: what the WINC does. That a reused number really
+ * means the old connection is gone is the hardware observation in #1410 (a
+ * same-number refusal in every hold, in none of the served attempts), and the
+ * fix's own A/B on the board is the evidence that adopting serves the client.
+ * The driver-side half (socket.c clears bIsRecvPending on accept) is driven
+ * through the real socket.c by test_1410_accept_recv_pending.c.
+ * ========================================================================== */
+#include "test_framework.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int8_t SOCKET;
+typedef uint32_t TickType_t;
+typedef void* SemaphoreHandle_t;
+#define SOCK_ERR_NO_ERROR 0
+#define pdTRUE 1
+/* #1428 (a): the last LOG_I, formatted, so a case can read the count. */
+static char gLastLogI[192];
+#define LOG_I(...) ((void) snprintf(gLastLogI, sizeof gLastLogI, __VA_ARGS__))
+#define LOG_E(...) ((void) 0)
+
+typedef struct { int dummy; } CircularBuf_t;
+
+typedef struct {
+    volatile SOCKET clientSocket;
+    uint32_t readBufferLength;
+    SemaphoreHandle_t wMutex;
+    uint32_t writeBufferLength;
+    uint32_t tcpInFlight;
+    CircularBuf_t wCirbuf;
+    bool pendingBufferReset;
+    TickType_t lastActivityTick;
+    volatile uint32_t connGeneration;
+} client_t;
+
+typedef struct {
+    client_t client;
+    uint32_t acceptRefused;
+    uint32_t acceptAdopted;   /* #1428 */
+} server_t;
+
+static server_t gServer;
+static server_t* gpServerData = &gServer;
+
+/* ---- recorded stand-ins ------------------------------------------------- */
+static int gShutdowns;
+static SOCKET gShutdownSock;
+static int8_t gShutdownRc;
+static int gMutexFree = 1;
+static int gCirbufResets;
+
+static int8_t shutdown(SOCKET s) {
+    gShutdowns++;
+    gShutdownSock = s;
+    return gShutdownRc;
+}
+static int xSemaphoreTake(SemaphoreHandle_t m, uint32_t t) {
+    (void) m; (void) t;
+    return gMutexFree ? pdTRUE : 0;
+}
+static void xSemaphoreGive(SemaphoreHandle_t m) { (void) m; }
+static void ResetInflightRing(void) {}
+static void CircularBuf_Reset(CircularBuf_t* b) { (void) b; gCirbufResets++; }
+static TickType_t xTaskGetTickCount(void) { return 4242; }
+
+void wifi_tcp_server_PublishAccepted(SOCKET sock);
+void wifi_tcp_server_CloseClientSocket(void);
+bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
+
+/* ---- #1428 r2 audit: preemption by WifiTask's idle watchdog ------------
+ * The checker inserts PREEMPT() after each statement of AdmitAccepted that
+ * follows its first read of the slot. WifiTask (pri 2) preempts the WINC
+ * task (pri 1) except inside a critical section, so PREEMPT does nothing at
+ * depth > 0. When armed at point N, it runs the watchdog's close there. */
+static int gCritDepth, gPreemptN, gPreemptAt;
+/* #1428 r9 audit: STATS:CLEar zeroes acceptAdopted from the higher-priority
+ * SCPI task, so the adoption's ++ must lie inside a critical section. The
+ * stubs record whether the count rose between an enter and its exit. */
+static uint32_t gAdoptedAtEnter;
+static int gAdoptedRoseInside;
+__attribute__((unused)) static void taskENTER_CRITICAL(void)
+{ if (gCritDepth++ == 0) gAdoptedAtEnter = gServer.acceptAdopted; }
+__attribute__((unused)) static void taskEXIT_CRITICAL(void)
+{ if (--gCritDepth == 0 && gServer.acceptAdopted != gAdoptedAtEnter) gAdoptedRoseInside++; }
+#define STALE_TICK 7u   /* the old client's expired activity stamp */
+/* wifi_manager_ServiceConsoleIdleTimeout, reduced to its decision: a held
+ * client whose stamp is still the expired one is closed. */
+static void watchdog(void) {
+    if (gpServerData->client.clientSocket >= 0 &&
+        gpServerData->client.lastActivityTick == STALE_TICK) {
+        wifi_tcp_server_CloseClientSocket();
+    }
+}
+/* #1428 (a): WifiTask's drain (wifi_tcp_server_ProcessReceivedBuff), reduced
+ * to what it does to the length: it consumes every byte the buffer holds and
+ * zeroes it, without blocking. Armed at point gDrainAt, like the watchdog. */
+static int gDrainAt;
+static uint32_t gConsumed;
+static void drain(void) {
+    gConsumed += gpServerData->client.readBufferLength;
+    gpServerData->client.readBufferLength = 0;
+}
+static void PREEMPT(void) {
+    if (gCritDepth != 0) return;
+    ++gPreemptN;
+    if (gPreemptN == gPreemptAt) watchdog();
+    if (gPreemptN == gDrainAt) drain();
+}
+
+/*@@FUNCS@@*/
+
+/* ---- cases ------------------------------------------------------------- */
+static void hold(SOCKET s, uint32_t gen) {
+    memset(&gServer, 0, sizeof gServer);
+    gServer.client.clientSocket = s;
+    gServer.client.connGeneration = gen;
+    gServer.client.wMutex = &gServer;          /* created, as on the device */
+    gServer.client.writeBufferLength = 100;
+    gServer.client.tcpInFlight = 7;
+    gServer.client.readBufferLength = 5;
+    gShutdowns = 0;
+    gShutdownSock = -1;
+    gShutdownRc = SOCK_ERR_NO_ERROR;
+    gMutexFree = 1;
+    gCirbufResets = 0;
+    gCritDepth = gPreemptN = gPreemptAt = 0;
+    gDrainAt = 0;
+    gConsumed = 0;
+    gLastLogI[0] = '\0';
+}
+
+/* The count the adopt LOG_I reported, or UINT32_MAX if it reported none. */
+static uint32_t logged_discards(void) {
+    unsigned n;
+    const char* p = strstr(gLastLogI, "adopting; ");
+    if (p == NULL || sscanf(p, "adopting; %u rx bytes discarded", &n) != 1) {
+        return UINT32_MAX;
+    }
+    return n;
+}
+
+TEST(an_adoption_logs_how_many_received_bytes_it_discarded) {
+    hold(1, 5);
+    gServer.client.readBufferLength = 9;      /* len("*ESE 77\r\n") */
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(logged_discards(), 9u);
+    ASSERT_EQ(gServer.client.readBufferLength, 0u);
+}
+
+TEST(an_adoption_with_nothing_received_logs_zero_discarded) {
+    hold(1, 5);
+    gServer.client.readBufferLength = 0;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(logged_discards(), 0u);
+}
+
+/* Every byte is either consumed by WifiTask's drain or logged as discarded,
+ * never both and never neither, wherever the drain preempts the adoption. */
+TEST(a_drain_preempting_the_adoption_never_counts_a_byte_twice) {
+    for (int at = 1; at <= 40; at++) {
+        hold(1, 5);
+        gServer.client.readBufferLength = 9;
+        gDrainAt = at;
+        ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+        ASSERT_EQ(logged_discards() + gConsumed, 9u);
+    }
+}
+
+TEST(a_refusal_keeps_the_held_clients_received_bytes) {
+    hold(1, 5);
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(2));
+    ASSERT_EQ(gServer.client.readBufferLength, 5u);
+    ASSERT_EQ(gLastLogI[0] == '\0' || strstr(gLastLogI, "adopting") == NULL, 1);
+}
+
+TEST(a_same_number_accept_adopts_the_new_connection_without_shutdown) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gShutdowns, 0);                 /* the new connection survives */
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gServer.client.connGeneration, 6u);  /* old writers fall off */
+    ASSERT_EQ(gServer.acceptRefused, 0u);     /* an adoption is not a refusal */
+    ASSERT_EQ(gServer.acceptAdopted, 1u);     /* #1428: it is counted as one */
+    ASSERT_EQ(gServer.client.lastActivityTick, 4242u);
+}
+
+TEST(an_adoption_is_counted_inside_the_critical_section) {
+    hold(1, 5);
+    gAdoptedRoseInside = 0;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.acceptAdopted, 1u);
+    ASSERT_EQ(gAdoptedRoseInside, 1);         /* the ++ ran inside it */
+}
+
+TEST(a_same_number_accept_resets_the_old_clients_buffers) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.client.writeBufferLength, 0u);
+    ASSERT_EQ(gServer.client.tcpInFlight, 0u);
+    ASSERT_EQ(gServer.client.readBufferLength, 0u);
+    ASSERT_EQ(gCirbufResets, 1);
+}
+
+TEST(a_same_number_accept_under_a_busy_write_mutex_defers_the_reset) {
+    hold(1, 5);
+    gMutexFree = 0;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_TRUE(gServer.client.pendingBufferReset);
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
+TEST(a_different_number_accept_is_refused_as_before) {
+    hold(1, 5);
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(2));
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_EQ(gShutdownSock, 2);              /* the NEW socket, never the held */
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gServer.client.connGeneration, 5u);
+    ASSERT_EQ(gServer.acceptRefused, 1u);
+    ASSERT_EQ(gServer.acceptAdopted, 0u);     /* #1428: a refusal is not */
+    ASSERT_EQ(gServer.client.writeBufferLength, 100u);  /* held client intact */
+}
+
+TEST(a_refusal_whose_shutdown_fails_still_refuses) {
+    hold(1, 5);
+    gShutdownRc = -1;
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(3));
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gServer.acceptRefused, 1u);
+}
+
+TEST(an_accept_into_an_empty_slot_is_published) {
+    hold(-1, 9);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(0));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gServer.client.clientSocket, 0);
+    ASSERT_EQ(gServer.client.connGeneration, 10u);
+    ASSERT_EQ(gServer.acceptRefused, 0u);
+    ASSERT_EQ(gServer.acceptAdopted, 0u);     /* #1428: nor an empty-slot accept */
+}
+
+/* #1428 r2 audit: the old client is expired; the WINC accepts the new one
+ * under its number; the watchdog runs at EVERY preemption point after the
+ * slot is read. It must never leave the shut-down number published -- the
+ * slot then refuses everyone until the next watchdog period. */
+TEST(a_watchdog_close_after_the_read_never_leaves_a_dead_number_published) {
+    int reached = 0;
+    for (int at = 1; at <= 64; at++) {
+        hold(1, 5);
+        gServer.client.lastActivityTick = STALE_TICK;
+        gPreemptAt = at;
+        (void) wifi_tcp_server_AdmitAccepted(1);
+        ASSERT_EQ(gCritDepth, 0);
+        if (gPreemptN < at) break;          /* fewer points in this call */
+        reached++;
+        ASSERT_FALSE(gServer.client.clientSocket == 1 && gShutdowns > 0 &&
+                     gShutdownSock == 1);
+    }
+    ASSERT_TRUE(reached >= 3);
+}
+
+/* The twin this does NOT close, pinned so it cannot be claimed fixed by
+ * accident: the watchdog runs BEFORE the accept is handled, closes the reused
+ * number, and the empty-slot path publishes it -- exactly as on main. */
+TEST(pre_existing_twin_a_watchdog_before_the_accept_still_publishes_it) {
+    hold(1, 5);
+    gServer.client.lastActivityTick = STALE_TICK;
+    watchdog();
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
+int main(void) {
+    RUN(a_same_number_accept_adopts_the_new_connection_without_shutdown);
+    RUN(an_adoption_is_counted_inside_the_critical_section);
+    RUN(a_same_number_accept_resets_the_old_clients_buffers);
+    RUN(a_same_number_accept_under_a_busy_write_mutex_defers_the_reset);
+    RUN(a_different_number_accept_is_refused_as_before);
+    RUN(a_refusal_whose_shutdown_fails_still_refuses);
+    RUN(a_watchdog_close_after_the_read_never_leaves_a_dead_number_published);
+    RUN(pre_existing_twin_a_watchdog_before_the_accept_still_publishes_it);
+    RUN(an_accept_into_an_empty_slot_is_published);
+    RUN(an_adoption_logs_how_many_received_bytes_it_discarded);
+    RUN(an_adoption_with_nothing_received_logs_zero_discarded);
+    RUN(a_drain_preempting_the_adoption_never_counts_a_byte_twice);
+    RUN(a_refusal_keeps_the_held_clients_received_bytes);
+    return TEST_SUMMARY();
+}

@@ -17,4 +17,13 @@ static inline OSAL_RESULT OSAL_MUTEX_Create(OSAL_MUTEX_HANDLE_TYPE *m) { static 
 static inline OSAL_RESULT OSAL_MUTEX_Delete(OSAL_MUTEX_HANDLE_TYPE *m) { *m = 0; return OSAL_RESULT_TRUE; }
 static inline OSAL_RESULT OSAL_MUTEX_Lock(OSAL_MUTEX_HANDLE_TYPE *m, uint32_t w) { (void)m; (void)w; return OSAL_RESULT_TRUE; }
 static inline OSAL_RESULT OSAL_MUTEX_Unlock(OSAL_MUTEX_HANDLE_TYPE *m) { (void)m; return OSAL_RESULT_TRUE; }
+/* #1428 r10: socket.c's discard count is a critical section. A test may set
+ * osal_crit_hook to observe entry (1) and exit (0); nothing else happens. */
+typedef enum { OSAL_CRIT_TYPE_LOW, OSAL_CRIT_TYPE_HIGH } OSAL_CRIT_TYPE;
+typedef int OSAL_CRITSECT_DATA_TYPE;
+static void (*osal_crit_hook)(int entering);
+static inline OSAL_CRITSECT_DATA_TYPE OSAL_CRIT_Enter(OSAL_CRIT_TYPE t)
+{ (void)t; if (osal_crit_hook) osal_crit_hook(1); return 0; }
+static inline void OSAL_CRIT_Leave(OSAL_CRIT_TYPE t, OSAL_CRITSECT_DATA_TYPE s)
+{ (void)t; (void)s; if (osal_crit_hook) osal_crit_hook(0); }
 #endif

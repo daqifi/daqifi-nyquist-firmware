@@ -195,6 +195,10 @@ static void vTaskDelay(TickType_t t) {
     (void)winc_complete(0);
 }
 
+/* #1428: GetStats reads the WINC driver's session-discard count (defined in
+ * the vendored socket.c, which this test does not compile). */
+volatile uint32_t gu32DaqifiRecvSessionDiscards;
+
 #include "gen_1388_funcs.h"
 
 /* ---- the observer (the STATS? task) ---- */
