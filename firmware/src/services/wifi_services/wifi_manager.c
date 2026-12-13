@@ -791,10 +791,16 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                        wifi_tcp_server_TakeAdoptedLatchedAbort(socket, pRecvMessage->s16BufferSize)) {
                 // #1418: the predecessor's reset, reported to this client's
                 // first receive. The driver cleared its pending flag on this
-                // reply, so re-arm as the accept handler does.
+                // reply, so re-arm as the accept handler does. A re-arm that
+                // fails would leave nothing pending -- no data and no reset
+                // would ever be reported, and only the idle watchdog would
+                // free the slot -- so close instead, as before #1418.
                 LOG_I("TCP: adopted sock=%d's first receive aborted; taken as the old "
                       "connection's reset, re-armed once (#1418)", (int)socket);
-                recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
+                if (recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {
+                    LOG_E("TCP: #1418 re-arm failed; closing the adopted client");
+                    wifi_tcp_server_CloseClientSocket();
+                }
             } else {
                 LOG_E("[%s:%d]Error Socket MSG Recv", __FILE__, __LINE__);
                 wifi_tcp_server_CloseClientSocket();
