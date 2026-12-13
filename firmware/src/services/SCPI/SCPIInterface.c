@@ -1863,40 +1863,69 @@ static scpi_result_t SCPI_GetPowerState(scpi_t * context) {
  * @return 
  */
 
-/* #1481: set while SYST:POW:STAT 0 is between committing to a power-down and
- * seeing it applied -- including the #400 WiFi de-init that runs BEFORE the
- * request is posted. Raised only inside PowerSet_Commit, under a critical
- * section (two tasks run the handler); lowered by the raising call alone. */
+/* #1481: set while SYST:POW:STAT 0 has committed to a power-down but not yet
+ * posted it -- the #400 WiFi de-init runs BEFORE the post. Raised only inside
+ * PowerSet_Commit, lowered only by PowerSet_PostDown together with the post,
+ * both under a critical section (two tasks run the handler). */
 static volatile uint32_t sScpiPowerDownInFlight = 0u;
 
-/* #1481: after SYST:POW:STAT 0 has posted DO_POWER_DOWN, wait (bounded by
- * POWER_SET_DOWN_WAIT_MS) for the power task to flip powerState to STANDBY, so
- * the command answers only once a following POW 1 can no longer be swallowed
- * as "already powered up". The power task (priority 7, 100 ms loop) reaches
- * that flip in Power_UpdateState()'s common handler taking only the BQ24297
- * I2C mutex, per transaction (BQ24297.c:459/495); the SCPI dispatch holds
- * none of it -- only its per-transport ScpiCmdGate flag, which the power task
- * never touches -- so this yielding wait cannot deadlock it. WiFi is pumped
- * as in the #400 de-init loop below, because over TCP this runs on
- * app_WifiTask itself. -> true once STANDBY reads back. */
-static bool SCPI_PowerAwaitStandby(const tPowerData * pPowerData) {
+/* #1481: wait (bounded by POWER_SET_DOWN_WAIT_MS) while the power-down is
+ * still COMPLETING -- posted or in flight -- so SYST:POW:STAT 0 answers only
+ * once Power_Down() has run and a following POW 1 can no longer be erased.
+ * The three fields are read under one critical section: a torn read
+ * (powerState before the flip, the request after Power_Down()) would look
+ * CANCELLED. The power task (priority 7, 100 ms loop) reaches the flip and
+ * Power_Down() taking only the BQ24297 I2C mutex, per transaction, and never
+ * waits on the WiFi task; the SCPI dispatch holds none of it -- only its
+ * per-transport ScpiCmdGate flag -- so this yielding wait cannot deadlock it.
+ * WiFi is pumped as in the #400 de-init loop below, because over TCP this
+ * runs on app_WifiTask itself. -> the outcome when the wait ended. */
+static PowerSetDownOutcome SCPI_PowerAwaitDown(const tPowerData * pPowerData) {
     const TickType_t start = xTaskGetTickCount();
-    while (pPowerData->powerState != STANDBY) {
-        if ((xTaskGetTickCount() - start) >=
+    for (;;) {
+        taskENTER_CRITICAL();
+        const PowerSetDownOutcome outcome = PowerSet_DownOutcome(
+                pPowerData->powerState, pPowerData->requestedPowerState,
+                sScpiPowerDownInFlight != 0u);
+        taskEXIT_CRITICAL();
+        if (outcome != POWER_SET_DOWN_COMPLETING ||
+                (xTaskGetTickCount() - start) >=
                 pdMS_TO_TICKS(POWER_SET_DOWN_WAIT_MS)) {
-            return false;
+            return outcome;
         }
         wifi_manager_ProcessStateNoTcpRx();
         vTaskDelay(pdMS_TO_TICKS(5));
     }
-    return true;
+}
+
+/* #1481: SYST:POW:STAT 0's answer, from where the power-down stands. A down
+ * still COMPLETING at the bound is committed -- nothing but a newer physical
+ * request can stop it (PowerSetGate.h) -- so it answers OK: -200 would report
+ * a failure for a power-down that then happens. -200 only when it was
+ * cancelled. */
+static scpi_result_t SCPI_PowerDownAnswer(scpi_t * context,
+                                          PowerSetDownOutcome outcome) {
+    switch (outcome) {
+        case POWER_SET_DOWN_DONE:
+            return SCPI_RES_OK;
+        case POWER_SET_DOWN_COMPLETING:
+            LOG_I("SYST:POW:STAT 0: power-down still completing after %u ms",
+                  (unsigned)POWER_SET_DOWN_WAIT_MS);
+            return SCPI_RES_OK;
+        case POWER_SET_DOWN_CANCELLED:
+        default:
+            LOG_E("SYST:POW:STAT 0: power-down was cancelled by a newer "
+                  "power-up request before it completed");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            return SCPI_RES_ERR;
+    }
 }
 
 /* #1481: the committed SYST:POW:STAT 0 path -- WiFi de-init, post, wait.
- * Deliberately has no early exit: the caller lowers sScpiPowerDownInFlight
- * on its single return, whatever this reports. Returns false only when the
- * power-down is still unapplied after POWER_SET_DOWN_WAIT_MS. */
-static bool SCPI_PowerDownCommitted(tPowerData * pPowerData) {
+ * Deliberately has no early exit, so the post -- which also lowers
+ * sScpiPowerDownInFlight -- runs on every outcome: a leaked flag would refuse
+ * every later POW 1 until reboot. */
+static PowerSetDownOutcome SCPI_PowerDownCommitted(tPowerData * pPowerData) {
     // #400: when transitioning from POWERED_UP* → STANDBY, clean up WiFi
     // BEFORE PowerAndUITask runs Power_Down (which kills the WINC's 3.3V
     // rail). Without this, app_WifiTask sees the power-state change only
@@ -1927,7 +1956,10 @@ static bool SCPI_PowerDownCommitted(tPowerData * pPowerData) {
         }
     }
 
-    pPowerData->requestedPowerState = DO_POWER_DOWN;
+    taskENTER_CRITICAL();
+    PowerSet_PostDown(&pPowerData->requestedPowerState,
+                      &sScpiPowerDownInFlight);
+    taskEXIT_CRITICAL();
     /* #454: latch the per-VBUS-session auto-promote suppression so the
      * Standby handler doesn't immediately re-promote.
      *
@@ -1956,7 +1988,7 @@ static bool SCPI_PowerDownCommitted(tPowerData * pPowerData) {
             0,
             pPowerData);
 
-    return SCPI_PowerAwaitStandby(pPowerData);
+    return SCPI_PowerAwaitDown(pPowerData);
 }
 
 static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
@@ -1990,19 +2022,19 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
         case POWER_SET_REFUSE_PENDING:
             // Loud instead of lost: the pending transition would run anyway.
             LOG_E("SYST:POW:STAT %d refused: the opposite power transition "
-                  "is still pending; retry in ~1 s", param1);
+                  "has not completed; retry once it has", param1);
             SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
             return SCPI_RES_ERR;
         case POWER_SET_AWAIT_DOWN:
             // A power-down (any poster) is already committed or pending: post
-            // nothing more, and answer once it has been applied.
-            if (!SCPI_PowerAwaitStandby(pPowerData)) {
-                LOG_E("SYST:POW:STAT 0: power-down still pending after %u ms",
-                      (unsigned)POWER_SET_DOWN_WAIT_MS);
-                SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-                return SCPI_RES_ERR;
-            }
-            return SCPI_RES_OK;
+            // nothing more, and answer once it has completed. This is still an
+            // explicit POW 0, so it latches the #454 suppression from a fresh
+            // VBUS read exactly as the committed path does: a button down
+            // posted on battery latched false, and USB arriving before it
+            // completes would otherwise auto-promote the board straight back.
+            pPowerData->autoPromotedThisVbusSession = Power_IsVbusPresentFresh();
+            return SCPI_PowerDownAnswer(context,
+                                        SCPI_PowerAwaitDown(pPowerData));
         case POWER_SET_APPLY:
         default:
             break;
@@ -2017,18 +2049,9 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
         return SCPI_RES_OK;
     }
 
-    // POW 0 committed and raised sScpiPowerDownInFlight. This is the flag's
-    // only lowering, and it is on every outcome: a leaked flag would refuse
-    // every later POW 1 until reboot.
-    const bool landed = SCPI_PowerDownCommitted(pPowerData);
-    sScpiPowerDownInFlight = 0u;
-    if (!landed) {
-        LOG_E("SYST:POW:STAT 0: power-down still pending after %u ms",
-              (unsigned)POWER_SET_DOWN_WAIT_MS);
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-        return SCPI_RES_ERR;
-    }
-    return SCPI_RES_OK;
+    // POW 0 committed and raised sScpiPowerDownInFlight; the committed path
+    // lowers it with the post.
+    return SCPI_PowerDownAnswer(context, SCPI_PowerDownCommitted(pPowerData));
 }
 
 /**

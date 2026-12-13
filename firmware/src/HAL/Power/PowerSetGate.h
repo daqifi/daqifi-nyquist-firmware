@@ -17,13 +17,27 @@
  * back, so the board would stay up with WiFi dead.
  *
  * So an up-request (1 or 2) that finds a power-down pending -- posted, or
- * committed by SCPI and not yet posted (`downInFlight`) -- BEFORE the flip,
- * is REFUSED (the caller pushes -200): loud instead of lost. This also covers
- * a power-down posted by the button or low battery. After the flip
- * (powerState == STANDBY), a pending DO_POWER_DOWN is overwritten exactly as
- * before -- that path powers up through the STANDBY handler and was measured
- * to hold. SCPI's own POW 0 additionally waits for the flip before it answers
- * (POWER_SET_DOWN_WAIT_MS), so SCPI followed by SCPI never meets the window.
+ * committed by SCPI and not yet posted (`downInFlight`) -- is REFUSED (the
+ * caller pushes -200): loud instead of lost. This also covers a power-down
+ * posted by the button. "Pending" lasts until Power_Down() has run, NOT until
+ * the flip: the same Power_UpdateState() pass flips powerState to STANDBY and
+ * then, in the STANDBY handler, closes the SD log (up to
+ * POWER_DOWN_SD_WAIT_MS, 10 s) before Power_Down() clears the request to
+ * NO_CHANGE. An up-request posted after the flip was erased by that clear --
+ * accepted, then lost (audit r1). The request reads DO_POWER_DOWN for that
+ * whole span, so the rule is simply "DO_POWER_DOWN posted, or in flight,
+ * whatever powerState reads". It cannot stick: LED_Tasks sets shutdownNotified
+ * whenever DO_POWER_DOWN is pending (UI.c), on the same task and before
+ * Power_Tasks, so the pass that flips also runs Power_Down().
+ *
+ * SCPI's own POW 0 waits for that completion before it answers
+ * (PowerSet_DownOutcome, bounded by POWER_SET_DOWN_WAIT_MS). On expiry it still
+ * answers OK while the down is committed -- it will happen; only an SD log
+ * close takes this long -- and -200 only if it was cancelled. The one
+ * canceller: the button's STANDBY branch posting DO_POWER_UP, possible only
+ * when DO_POWER_DOWN was posted between LED_Tasks and Power_Tasks of one loop
+ * iteration, so the flip pass skipped Power_Down() and the request sat in
+ * STANDBY for up to one pass (~1 s) -- a newer, physical request.
  *
  * THE MIRROR. A power-up has the same two steps from the other side: posted
  * in STANDBY, applied by the STANDBY handler on its next pass. Until then
@@ -45,16 +59,18 @@
 extern "C" {
 #endif
 
-/* Bound on SYST:POW:STAT 0's wait for powerState to read STANDBY, measured
+/* Bound on SYST:POW:STAT 0's wait for the power-down to complete, measured
  * from the post. Power_UpdateState() runs once per second, checked every
- * ~100 ms (app_PowerAndUITask), so a healthy flip lands within ~1.1 s. */
+ * ~100 ms (app_PowerAndUITask), so without an SD log to close it completes
+ * within ~1.1 s. Closing a log can take longer; the command then answers OK
+ * with the down still completing (POWER_SET_DOWN_COMPLETING). */
 #define POWER_SET_DOWN_WAIT_MS 2000u
 
 typedef enum {
     POWER_SET_APPLY = 0,          /* post the request (and, for 0, wait)    */
     POWER_SET_NOOP,               /* already there, nothing pending: OK     */
     POWER_SET_AWAIT_DOWN,         /* 0 while a power-down is already pending:
-                                     post nothing, just wait for the flip   */
+                                     post nothing, wait for it to complete  */
     POWER_SET_REFUSE_PENDING      /* the opposite transition is pending and
                                      not yet applied -- 1/2 during a
                                      power-down, 0 during a power-up from
@@ -69,8 +85,7 @@ typedef enum {
 static inline PowerSetDecision PowerSet_Decide(int target, POWER_STATE state,
                                                POWER_STATE_REQUEST pending,
                                                int downInFlight) {
-    const int downPending = (pending == DO_POWER_DOWN || downInFlight) &&
-                            (state != STANDBY);
+    const int downPending = (pending == DO_POWER_DOWN || downInFlight);
     if (downPending) {
         return (target == 0) ? POWER_SET_AWAIT_DOWN
                              : POWER_SET_REFUSE_PENDING;
@@ -112,6 +127,37 @@ static inline PowerSetDecision PowerSet_Commit(
         }
     }
     return d;
+}
+
+/* Post the committed power-down and lower the in-flight flag, as one step
+ * (caller holds a critical section): from PowerSet_Commit to Power_Down() the
+ * down is pending by one field or the other, with no instant of neither. */
+static inline void PowerSet_PostDown(volatile POWER_STATE_REQUEST *pending,
+                                     volatile uint32_t *downInFlight) {
+    *pending = DO_POWER_DOWN;
+    *downInFlight = 0u;
+}
+
+typedef enum {
+    POWER_SET_DOWN_DONE = 0,      /* Power_Down() has run: STANDBY, cleared */
+    POWER_SET_DOWN_COMPLETING,    /* still committed: it will happen         */
+    POWER_SET_DOWN_CANCELLED      /* neither: a newer up-request won         */
+} PowerSetDownOutcome;
+
+/* Where a power-down stands, from one consistent snapshot of the three fields
+ * (the caller reads them under a critical section: a torn read -- powerState
+ * before the flip, the request after Power_Down() -- would look cancelled).
+ * SYST:POW:STAT 0 waits while this is COMPLETING, then answers OK for DONE or
+ * COMPLETING and -200 for CANCELLED. */
+static inline PowerSetDownOutcome PowerSet_DownOutcome(
+        POWER_STATE state, POWER_STATE_REQUEST pending, int downInFlight) {
+    if (pending == DO_POWER_DOWN || downInFlight) {
+        return POWER_SET_DOWN_COMPLETING;
+    }
+    if (state == STANDBY && pending == NO_CHANGE) {
+        return POWER_SET_DOWN_DONE;
+    }
+    return POWER_SET_DOWN_CANCELLED;
 }
 
 #ifdef __cplusplus
