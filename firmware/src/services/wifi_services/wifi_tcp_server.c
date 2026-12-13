@@ -9,6 +9,7 @@
 
 // #1428: defined in the vendored WINC socket.c (its RECV discard branch).
 extern volatile uint32_t gu32DaqifiRecvSessionDiscards;
+extern uint8_t socketDaqifiRecvPendingAtAccept(SOCKET sock);   // #1418, socket.c
 
 #ifndef min
 #define min(x,y) x <= y ? x : y
@@ -268,6 +269,34 @@ bool wifi_tcp_server_ConnIsCurrent(uint32_t generation) {
     return gpServerData->client.connGeneration == generation;
 }
 
+/* #1418: armed by an adoption whose predecessor had no receive outstanding at
+ * the WiFi module (E, 2026-12-13: every adopted client's first receive then
+ * returned SOCK_ERR_CONN_ABORTED, under its own session, ~36 ms after the
+ * accept, with no data). Nothing in that reply tells the old connection's
+ * reset from the new one's -- it answers the new client's own receive -- so
+ * the rule is bounded instead: one such reply, before any data, is skipped
+ * and the receive re-armed; any other reply, and any later error, is handled
+ * as before. Cleared by the first data, by the skip, and by any other error.
+ * WINC task only, except the set in AdmitAccepted's critical section. */
+static volatile bool gLatchedAbortExpected = false;
+
+bool wifi_tcp_server_TakeAdoptedLatchedAbort(SOCKET sock, int16_t status) {
+    bool take;
+    taskENTER_CRITICAL();
+    take = gLatchedAbortExpected && (status == SOCK_ERR_CONN_ABORTED) &&
+           (sock == gpServerData->client.clientSocket);
+    gLatchedAbortExpected = false;   // one chance only, taken or not
+    if (take) {
+        gpServerData->adoptLatchedAbortSkips++;   // STATS:CLEar zeroes it from SCPI
+    }
+    taskEXIT_CRITICAL();
+    return take;
+}
+
+void wifi_tcp_server_NoteRecvData(void) {
+    gLatchedAbortExpected = false;   // aligned store: atomic
+}
+
 void wifi_tcp_server_PublishAccepted(SOCKET sock) {
     // #676: stamp the idle clock BEFORE publishing the socket.  The watchdog
     // gates on HasActiveClient (clientSocket >= 0); a live socket must always
@@ -318,6 +347,12 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         discarded = gpServerData->client.readBufferLength;
         gpServerData->client.readBufferLength = 0;
         gpServerData->acceptAdopted++;
+        // #1418: the old connection had no receive at the WiFi module, so
+        // nothing could report its reset; the module reports it to the first
+        // receive on the reused number -- the adopted client's.
+        gLatchedAbortExpected = (socketDaqifiRecvPendingAtAccept(sock) == 0U);
+    } else if (held < 0) {
+        gLatchedAbortExpected = false;   // #1418: a fresh accept inherits nothing
     }
     taskEXIT_CRITICAL();
     if (adopt) {
@@ -1224,6 +1259,7 @@ void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out) {
     out->acceptFails = gpServerData->acceptFails;
     out->acceptRefused = gpServerData->acceptRefused;
     out->acceptAdopted = gpServerData->acceptAdopted;          // #1428
+    out->adoptLatchedAbortSkips = gpServerData->adoptLatchedAbortSkips;  // #1418
     out->recvSessionDiscards = gu32DaqifiRecvSessionDiscards;  // #1428
     out->clientForceClosed = gpServerData->clientForceClosed;
     out->listenReopens = gpServerData->listenReopens;
