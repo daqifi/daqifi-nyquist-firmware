@@ -1863,6 +1863,12 @@ static scpi_result_t SCPI_GetPowerState(scpi_t * context) {
  * @return 
  */
 
+/* #1481: set while SYST:POW:STAT 0 is between committing to a power-down and
+ * seeing it applied -- including the #400 WiFi de-init that runs BEFORE the
+ * request is posted. Raised only inside PowerSet_Commit, under a critical
+ * section (two tasks run the handler); lowered by the raising call alone. */
+static volatile uint32_t sScpiPowerDownInFlight = 0u;
+
 /* #1481: after SYST:POW:STAT 0 has posted DO_POWER_DOWN, wait (bounded by
  * POWER_SET_DOWN_WAIT_MS) for the power task to flip powerState to STANDBY, so
  * the command answers only once a following POW 1 can no longer be swallowed
@@ -1873,12 +1879,6 @@ static scpi_result_t SCPI_GetPowerState(scpi_t * context) {
  * never touches -- so this yielding wait cannot deadlock it. WiFi is pumped
  * as in the #400 de-init loop below, because over TCP this runs on
  * app_WifiTask itself. -> true once STANDBY reads back. */
-/* #1481: set while SYST:POW:STAT 0 is between committing to a power-down and
- * seeing it applied -- including the #400 WiFi de-init that runs BEFORE the
- * request is posted. Raised only inside PowerSet_Commit, under a critical
- * section (two tasks run the handler); lowered by the raising call alone. */
-static volatile uint32_t sScpiPowerDownInFlight = 0u;
-
 static bool SCPI_PowerAwaitStandby(const tPowerData * pPowerData) {
     const TickType_t start = xTaskGetTickCount();
     while (pPowerData->powerState != STANDBY) {
