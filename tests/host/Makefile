@@ -908,14 +908,14 @@ $(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand
 # the MOUNT_DISK wiring (W1-W5). It writes a runner that replays its verdict.
 REMOUNT1422_BIN := run_1422_tests
 
-$(REMOUNT1422_BIN): check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) ../../firmware/src/services/sd_card_services/sd_card_manager.h ../../firmware/src/config/default/system/fs/sys_fs.h
+$(REMOUNT1422_BIN): check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) ../../firmware/src/services/sd_card_services/sd_card_manager.h ../../firmware/src/config/default/system/fs/sys_fs.h $(SDSPI_DRV_SRC) $(SD_BENCH_SRC) ../../firmware/src/config/default/configuration.h
 	python3 check_1422_remount_step.py --out $(REMOUNT1422_BIN)
 
 # #1422: after a card drop the session manifest resumes and the lost records
 # are written again (operator ruling 2026-12-11). check_1422_manifest_rewrite.py
 # compiles the REAL append/write/hold/sync/close/resume functions against a
-# fake card whose writes land only on a sync, runs 11 drop scenarios asserting
-# the bytes on the card, kills 15 behaviour mutants, and pins W1-W4.
+# fake card whose writes land only on a sync, runs 15 drop scenarios asserting
+# the bytes on the card, kills 22 behaviour mutants, and pins W1-W4.
 MANIFEST1422_BIN := run_1422_manifest_tests
 
 $(MANIFEST1422_BIN): check_1422_manifest_rewrite.py check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC)

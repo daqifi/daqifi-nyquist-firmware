@@ -55,7 +55,8 @@ from check_1422_remount_step import (read, define_int,       # noqa: E402
 SRC = os.path.join(HERE, os.pardir, os.pardir, "firmware", "src")
 SDMGR = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.c")
 
-FUNCS = ["sd_HoldManifestRecord", "sd_ManifestDurableAt", "sd_SyncManifest",
+FUNCS = ["sd_HoldManifestRecord", "sd_ManifestDurableAt", "sd_ManifestLanded",
+         "sd_SyncManifest",
          "sd_WriteManifestRecord", "sd_AppendManifestLine",
          "sd_CloseSessionManifest", "sd_ResumeSessionManifest"]
 
@@ -104,6 +105,8 @@ static struct {
     uint32_t manifestLines;
     bool manifestFragmentPending;
     uint32_t manifestBytesSynced;
+    uint32_t manifestBytesClaim;
+    bool manifestSyncUnconfirmed;
     uint8_t manifestPendingCount;
     uint8_t manifestUnheld;
     uint8_t manifestPendingLen[SD_MANIFEST_PENDING_MAX];
@@ -114,12 +117,19 @@ static struct {
     bool fileRecordIsPrefix;
 } gSDCardData;
 
-/* ---- fake card: a write reaches the card only on a successful sync ---- */
+/* ---- fake card: a write reaches the card only on a successful sync ----
+ * Modelled on FatFs (ff.c): a write, a truncate and a create mark the file
+ * modified; a sync with nothing modified is a no-op that reports success; a
+ * FAILED sync clears the flag anyway (f_sync clears FA_MODIFIED after sync_fs
+ * whatever it returned); and a create is not on the card until a sync. */
 #define CAP 4096
 static char card[CAP]; static int cardLen; static bool cardExists;
 static char work[CAP]; static int workLen; static int pos;
 static bool dropped;      /* card gone: syncs fail, opens fail */
 static bool syncLands;    /* a failing sync that reaches the card anyway */
+static bool syncFailOnce; /* the next sync fails, card attached, nothing lands */
+static bool dropAfterOpen;/* the next open succeeds, then the card goes */
+static bool modified;     /* FatFs FA_MODIFIED */
 static int shortPlan;     /* 1: next write 3 B, then one write of 0 B
                              2: next write 5 B, then every write 0 B */
 static int shortStage;
@@ -130,9 +140,11 @@ static SYS_FS_HANDLE SYS_FS_FileOpen(const char* p, int mode) {
     if (mode == SYS_FS_FILE_OPEN_READ_PLUS) {
         if (!cardExists) { return SYS_FS_HANDLE_INVALID; }
         memcpy(work, card, (size_t)cardLen); workLen = cardLen; pos = 0;
+        modified = false;
     } else {
-        cardExists = true; cardLen = 0; workLen = 0; pos = 0;
+        workLen = 0; pos = 0; modified = true;   /* on the card at a sync */
     }
+    if (dropAfterOpen) { dropAfterOpen = false; dropped = true; }
     return (SYS_FS_HANDLE)1;
 }
 static size_t SYS_FS_FileWrite(SYS_FS_HANDLE h, const void* b, size_t n) {
@@ -146,15 +158,23 @@ static size_t SYS_FS_FileWrite(SYS_FS_HANDLE h, const void* b, size_t n) {
     }
     memcpy(work + pos, b, n); pos += (int)n;
     if (pos > workLen) { workLen = pos; }
+    if (n > 0u) { modified = true; }
     return n;
 }
-static SYS_FS_RESULT commit(void) {
-    memcpy(card, work, (size_t)workLen); cardLen = workLen; return SYS_FS_RES_SUCCESS;
+static void commit(void) {
+    memcpy(card, work, (size_t)workLen); cardLen = workLen; cardExists = true;
 }
 static SYS_FS_RESULT SYS_FS_FileSync(SYS_FS_HANDLE h) {
     (void)h;
-    if (dropped) { if (syncLands) { (void)commit(); } return SYS_FS_RES_FAILURE; }
-    return commit();
+    if (dropped || syncFailOnce) {
+        if (modified && syncLands) { commit(); }
+        syncFailOnce = false;
+        modified = false;                      /* as f_sync does on failure */
+        return SYS_FS_RES_FAILURE;
+    }
+    if (modified) { commit(); }
+    modified = false;
+    return SYS_FS_RES_SUCCESS;
 }
 static SYS_FS_RESULT SYS_FS_FileClose(SYS_FS_HANDLE h) { return SYS_FS_FileSync(h); }
 static int32_t SYS_FS_FileSize(SYS_FS_HANDLE h) { (void)h; return workLen; }
@@ -164,7 +184,7 @@ static int32_t SYS_FS_FileSeek(SYS_FS_HANDLE h, int32_t off, int whence) {
     return pos;
 }
 static SYS_FS_RESULT SYS_FS_FileTruncate(SYS_FS_HANDLE h) {
-    (void)h; workLen = pos; return SYS_FS_RES_SUCCESS;
+    (void)h; workLen = pos; modified = true; return SYS_FS_RES_SUCCESS;
 }
 static int SYS_FS_Error(void) { return 0; }
 static uint32_t CRC32_Finalize(uint32_t c) { return c; }
@@ -180,6 +200,7 @@ static bool sd_SessionManifestPath(char* p, size_t n) {
 static bool sd_WriteManifestRecord(const char* line, int lineLen, bool countLine);
 static void sd_HoldManifestRecord(const char* line, int lineLen);
 static void sd_ManifestDurableAt(uint32_t bytes);
+static void sd_ManifestLanded(void);
 static void sd_SyncManifest(void);
 
 /*@@FUNCS@@*/
@@ -193,7 +214,8 @@ static void start(void) {
     memset(&gSDCardData, 0, sizeof(gSDCardData));
     memset(card, 0, sizeof(card)); memset(work, 0, sizeof(work));
     cardLen = workLen = pos = 0; cardExists = false;
-    dropped = syncLands = false; shortPlan = shortStage = 0;
+    dropped = syncLands = syncFailOnce = dropAfterOpen = modified = false;
+    shortPlan = shortStage = 0;
     logbuf[0] = '\0';
     gSDCardData.manifestHandle = SYS_FS_FileOpen("s.mfst", SYS_FS_FILE_OPEN_WRITE);
     sd_ManifestDurableAt(0u);       /* what sd_OpenSessionManifest does (W2) */
@@ -326,6 +348,62 @@ static void s11_records_after_a_fragment_are_held_for_the_resume(void) {
     CHECK(T, card_is(L("a") L("b") L("c")));
 }
 
+/* audit r1 F1: FatFs clears "modified" in a FAILED sync, so the next sync and
+ * the close are no-ops that report success. Neither may release the records. */
+static void s12_a_success_after_a_failed_sync_confirms_nothing(void) {
+    const char* T = "s12_a_success_after_a_failed_sync_confirms_nothing";
+    start(); append("a"); periodic();
+    append("b"); syncFailOnce = true; append("c");   /* full: the sync fails */
+    periodic();                                      /* no-op "success" */
+    CHECK(T, gSDCardData.manifestPendingCount == 2u);
+    recover();                                       /* no-op "success" too */
+    CHECK(T, card_is(L("a")));
+    CHECK(T, gSDCardData.manifestBytesSynced == (uint32_t)strlen(L("a")));
+    sd_ResumeSessionManifest();
+    CHECK(T, card_is(L("a") L("b") L("c")));
+}
+/* ...and a write after the failure makes the next sync real again, so the
+ * records do not stay held for the rest of the session. */
+static void s13_a_write_after_a_failed_sync_makes_the_next_sync_count(void) {
+    const char* T = "s13_a_write_after_a_failed_sync_makes_the_next_sync_count";
+    start(); append("a"); append("b");
+    syncFailOnce = true; append("c"); append("d");   /* full: the sync fails */
+    append("e");                                     /* lands, then syncs */
+    CHECK(T, card_is(L("a") L("b") L("c") L("d") L("e")));
+    CHECK(T, gSDCardData.manifestPendingCount == 0u);
+    CHECK(T, gSDCardData.manifestUnheld == 0u);
+}
+/* audit r1 F2: a resume's trim is in the cache only. A second drop before it
+ * is durable leaves the longer file, which is still ours. */
+static void s14_a_second_drop_before_the_trim_is_durable_is_resumed(void) {
+    const char* T = "s14_a_second_drop_before_the_trim_is_durable_is_resumed";
+    start(); append("a"); periodic();
+    dropped = true; syncLands = true; append("b"); append("c"); recover();
+    dropped = false; syncLands = false;
+    CHECK(T, card_is(L("a") L("b") L("c")));
+    dropAfterOpen = true; shortPlan = 2;    /* gone again mid-rewrite */
+    sd_ResumeSessionManifest();
+    recover();
+    dropped = false; shortPlan = 0; shortStage = 0;
+    CHECK(T, card_is(L("a") L("b") L("c")));
+    sd_ResumeSessionManifest();
+    CHECK(T, gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID);
+    CHECK(T, card_is(L("a") L("b") L("c")));
+}
+/* audit r1 census: with nothing durable, the file the create replaced can
+ * still be on the card. It is not ours to keep, and nothing of ours is in it. */
+static void s15_with_nothing_durable_the_replaced_file_is_recreated(void) {
+    const char* T = "s15_with_nothing_durable_the_replaced_file_is_recreated";
+    start();
+    static const char old[] = "an older session's manifest, longer than ours: "
+                              "D/x.csv,9,0x00000000\n";
+    memcpy(card, old, sizeof(old) - 1u); cardLen = (int)sizeof(old) - 1; cardExists = true;
+    append("a"); dropped = true; append("b"); recover(); dropped = false;
+    sd_ResumeSessionManifest();
+    CHECK(T, gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID);
+    CHECK(T, card_is(L("a") L("b")));
+}
+
 int main(void) {
     s1_durable_at_the_periodic_flush_or_a_full_queue();
     s2_drop_loses_a_record_and_the_resume_rewrites_it();
@@ -338,6 +416,10 @@ int main(void) {
     s9_overflow_is_reported_by_count();
     s10_a_terminated_short_rewrite_does_not_stop_the_rest();
     s11_records_after_a_fragment_are_held_for_the_resume();
+    s12_a_success_after_a_failed_sync_confirms_nothing();
+    s13_a_write_after_a_failed_sync_makes_the_next_sync_count();
+    s14_a_second_drop_before_the_trim_is_durable_is_resumed();
+    s15_with_nothing_durable_the_replaced_file_is_recreated();
     printf("%d scenario failure(s)\n", failures);
     return failures ? 1 : 0;
 }
@@ -361,20 +443,44 @@ MUTANTS = [
      "if (placed && ((uint32_t)size > durable))", "if (0)",
      "s3_sync_that_landed_is_trimmed_not_duplicated"),
     ("no_recreate", "sd_ResumeSessionManifest",
-     "if ((h == SYS_FS_HANDLE_INVALID) && (durable == 0u))", "if (0)",
+     "? SYS_FS_FILE_OPEN_WRITE", "? SYS_FS_FILE_OPEN_READ_PLUS",
      "s4_missing_with_nothing_durable_is_recreated"),
     ("recreate_always", "sd_ResumeSessionManifest",
-     "if ((h == SYS_FS_HANDLE_INVALID) && (durable == 0u))",
-     "if (h == SYS_FS_HANDLE_INVALID)",
+     ": SYS_FS_FILE_OPEN_READ_PLUS", ": SYS_FS_FILE_OPEN_WRITE",
      "s5_missing_after_records_were_durable_is_not_recreated"),
+    ("recreate_only_if_missing", "sd_ResumeSessionManifest",
+     "SYS_FS_HANDLE h = SYS_FS_FileOpen(",
+     "SYS_FS_HANDLE h = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ_PLUS); "
+     "if ((h == SYS_FS_HANDLE_INVALID) && (durable == 0u)) "
+     "h = SYS_FS_FileOpen(",
+     "s15_with_nothing_durable_the_replaced_file_is_recreated"),
     ("no_upper_bound", "sd_ResumeSessionManifest",
-     "&& ((uint32_t)size <= gSDCardData.manifestBytes)", "",
+     "&& ((uint32_t)size <= gSDCardData.manifestBytesClaim)", "",
      "s6_longer_than_written_is_refused"),
+    ("bound_is_bytes_written", "sd_ResumeSessionManifest",
+     "(uint32_t)size <= gSDCardData.manifestBytesClaim",
+     "(uint32_t)size <= gSDCardData.manifestBytes",
+     "s14_a_second_drop_before_the_trim_is_durable_is_resumed"),
+    ("claim_not_raised", "sd_ManifestLanded",
+     "gSDCardData.manifestBytesClaim = gSDCardData.manifestBytes;", ";",
+     "s14_a_second_drop_before_the_trim_is_durable_is_resumed"),
+    ("failed_sync_not_marked", "sd_SyncManifest",
+     "gSDCardData.manifestSyncUnconfirmed = true;", ";",
+     "s12_a_success_after_a_failed_sync_confirms_nothing"),
+    ("sync_ignores_unconfirmed", "sd_SyncManifest",
+     "else if (!gSDCardData.manifestSyncUnconfirmed)", "else",
+     "s12_a_success_after_a_failed_sync_confirms_nothing"),
+    ("close_ignores_unconfirmed", "sd_CloseSessionManifest",
+     "&& !gSDCardData.manifestSyncUnconfirmed", "",
+     "s12_a_success_after_a_failed_sync_confirms_nothing"),
+    ("write_keeps_unconfirmed", "sd_ManifestLanded",
+     "gSDCardData.manifestSyncUnconfirmed = false;", ";",
+     "s13_a_write_after_a_failed_sync_makes_the_next_sync_count"),
     ("no_lower_bound", "sd_ResumeSessionManifest",
      "&& ((uint32_t)size >= durable)", "",
      "s7_shorter_than_durable_is_refused"),
     ("close_durable_inside_fragment", "sd_CloseSessionManifest",
-     "if (!gSDCardData.manifestFragmentPending)", "if (1)",
+     "!gSDCardData.manifestFragmentPending", "1",
      "s8_fragment_a_close_persisted_is_trimmed_never_appended_onto"),
     ("sync_inside_fragment", "sd_SyncManifest",
      "|| gSDCardData.manifestFragmentPending", "|| 0",
@@ -416,9 +522,12 @@ def compile_run(funcs, tries, pmax, workdir, tag, werror):
 
 def wiring(code):
     problems = []
-    if "(mst.fsize <= gSDCardData.manifestBytes)" not in code:
-        problems.append("W1: the ownership gate no longer claims a SHORT manifest "
-                        "(mst.fsize <= gSDCardData.manifestBytes)")
+    if not re.search(r"\(gSDCardData\.manifestBytesSynced\s*==\s*0u\)\s*\|\|\s*"
+                     r"\(mst\.fsize\s*<=\s*gSDCardData\.manifestBytesClaim\)", code):
+        problems.append("W1: the ownership gate no longer claims a SHORT manifest, "
+                        "or one longer than written that our own writes can leave "
+                        "((manifestBytesSynced == 0u) || (mst.fsize <= "
+                        "manifestBytesClaim))")
     if re.search(r"mst\.fsize\s*==\s*gSDCardData\.manifestBytes", code):
         problems.append("W1: an exact-size ownership test is back")
     opener = extract_fn(code, "sd_OpenSessionManifest")

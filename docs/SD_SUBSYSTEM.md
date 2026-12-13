@@ -549,23 +549,33 @@ it as "not ours", and ended the session the recovery had just saved. Now:
 - every record is **held as text** (`manifestPending`, `SD_MANIFEST_PENDING_MAX`
   = 2 lines) from before it is written until a sync confirms it;
   `manifestBytesSynced` is the **durable boundary**, always a line end;
+- a sync or close that succeeds **right after a failed sync**, with nothing
+  written since, confirms nothing and releases nothing
+  (`manifestSyncUnconfirmed`): FatFs clears its "modified" flag even when a
+  sync fails (`ff.c` `f_sync`), so that success did no I/O. The next landed
+  write makes the following sync real again;
 - the ownership gate claims our own closed manifest when it is **no longer**
-  than we wrote;
+  than our own writes can have left it (`manifestBytesClaim`, the most
+  `manifestBytes` reached since the card last confirmed a size; a resume's
+  trim lowers `manifestBytes` in FatFs's cache only), or at **any** size while
+  nothing is durable yet;
 - the resume (`sd_ResumeSessionManifest`) appends at the durable boundary, or
   **truncates back to it** when the file runs past it (a sync that reported
   failure but landed, or a fragment a successful close persisted), so nothing
   is written onto a partial line (#1124 r11) and nothing is recorded twice;
-  then it writes the held records again. A manifest missing before anything
-  was durable is created again;
+  then it writes the held records again. While nothing is durable yet it
+  creates the manifest again whatever is there: every record is held or
+  counted, and what is there may be the file the session's create replaced,
+  which stays on the card until something makes the create durable;
 - records past the queue's capacity are **counted**, and the resume logs
   `manifest lacks N record(s) lost with the card` rather than presenting the
   gap as a complete index.
 
 **Kept, and listed for the operator's follow-up rather than removed** (the same
-ruling: swapped-card safety is out of firmware scope): the gate's refusal of an
-owned manifest **longer** than we wrote, and the resume's refusals of a file
-shorter than the durable boundary, longer than we wrote, or missing after
-records became durable. Our own writes and a card drop cannot produce any of
+ruling: swapped-card safety is out of firmware scope), each only once something
+is durable: the gate's refusal of an owned manifest **longer** than our own
+writes can have left it, and the resume's refusals of a file shorter than the
+durable boundary, longer than our own writes can have left it, or missing. Our own writes and a card drop cannot produce any of
 them, so they exist only against a swapped card or a foreign writer. Each lets
 the session continue; only the later records go unrecorded, and that is logged.
 
