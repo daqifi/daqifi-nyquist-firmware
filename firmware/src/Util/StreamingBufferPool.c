@@ -64,10 +64,21 @@
  * (1127) and SD-only (1939), all above the 1100-slot default queue.
  *
  * USB+SD is the exception: 1081, BELOW 1100, so there the pool is the binding
- * constraint and every one of these three payments cost 7 USABLE slots, ~21
- * between them. The earlier two paragraphs claimed nil cost for #824 and #925
+ * constraint and these three payments cost USABLE slots: 5, 7 and 7, 19
+ * between them (#1045). #824 cost only 5 because the capacity before it was
+ * 1101, one slot above the queue, so five of its seven slots were already
+ * unusable. From the formula in docs/MEMORY_ARCHITECTURE.md, pool minus
+ * 116088 B of USB+SD circulars, over 74, clamped at the 1100-slot queue:
+ *
+ *     pool      capacity   usable   cost
+ *     197632    1101       1100     --    (before #824)
+ *     197120    1095       1095     5     (#824)
+ *     196608    1088       1088     7     (#925)
+ *     196096    1081       1081     7     (#958)
+ *
+ * The earlier two paragraphs claimed nil cost for #824 and #925
  * as well, and were wrong in that column for the same reason. It is still the
- * right trade -- 21 slots of burst absorption against a link that fails to
+ * right trade -- 19 slots of burst absorption against a link that fails to
  * build -- but it is a trade, not a free lunch, and the number belongs here
  * rather than being discovered by whoever next wonders why USB+SD reports a
  * lower SamplePoolCount than the other three.
