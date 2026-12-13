@@ -791,7 +791,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                        wifi_tcp_server_TakeAdoptedLatchedAbort(socket, pRecvMessage->s16BufferSize)) {
                 // #1418: the predecessor's reset, reported to this client's
                 // first receive. The driver cleared its pending flag on this
-                // reply, so re-arm as the accept handler does. A re-arm that
+                // reply; the same recv() call as the accept arm. A re-arm that
                 // fails would leave nothing pending -- no data and no reset
                 // would ever be reported, and only the idle watchdog would
                 // free the slot -- so close instead, as before #1418.

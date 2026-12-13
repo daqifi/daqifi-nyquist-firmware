@@ -268,9 +268,9 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
                  * The NEW session ID is stored above, before this clear, so a
                  * receive armed after it carries the new session. #1428 r4:
                  * no recv() on the SCPI TCP client socket can interleave with
-                 * these two stores -- its only callers run on this same WINC
-                 * task (the accept-path arm in SocketEventCallback, and
-                 * wifi_tcp_server_ServiceRearm after WDRV_WINC_Tasks). The r1
+                 * these two stores -- every caller runs on this same WINC
+                 * task (SocketEventCallback, ServiceRearm after WDRV_WINC_Tasks;
+                 * check_1073's EXPECTED_CALLERS pins the list). The r1
                  * audit's race, a WifiTask recv() preempting between them and
                  * arming with the OLD session, has no caller left. A RECV
                  * reply whose session does not match is still discarded, and
