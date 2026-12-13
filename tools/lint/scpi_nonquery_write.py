@@ -309,8 +309,13 @@ _MEMBER_CALL = re.compile(r"(?:->|\.)\s*([A-Za-z_]\w*)\s*\(")
 _DIRECT_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 # `.flush = SCPI_USB_Flush` / `ctx.active = MainState` -- a function assigned
 # to a struct field, which is how a vtable call becomes resolvable.
+# #1352 (from #1277): parentheses may close between the member and `=`
+# (`(h.run) = Writer;`), may wrap the target (`h.run = (Writer);`), and the
+# store may end at a `)` (`if ((h.run = Writer))`). A cast on the right is
+# still Known miss 1: `(cb_t)Writer` is followed by a name, not by an end.
 _MEMBER_ASSIGN = re.compile(
-    r"(?:\.|->)\s*([A-Za-z_]\w*)\s*=\s*&?\s*([A-Za-z_]\w*)\s*[,;}]")
+    r"(?:\.|->)\s*([A-Za-z_]\w*)(?:\s*\))*\s*=\s*&?\s*(?:\(\s*)*"
+    r"([A-Za-z_]\w*)(?:\s*\))*\s*[,;})]")
 _IDENT = re.compile(r"[A-Za-z_]\w*")
 
 _EXCLUDED = ("third_party", "libraries", "config")
@@ -332,8 +337,14 @@ _C_TYPE_WORDS = frozenset(
     "void char short int long float double signed unsigned _Bool bool const "
     "volatile struct union enum".split())
 # A word that declares a context: `scpi_t * context`, `scpi_t ctx`.
+# #1352 (from #1277): every qualifier C11 and GCC allow between `*` and the
+# name, and a GNU attribute there. Without them `scpi_t * restrict context`
+# declared a context named `restrict`.
+_CTX_QUALIFIER = (r"\bconst\b|\bvolatile\b|\brestrict\b|\b_Atomic\b"
+                  r"|\b__(?:const|volatile|restrict)(?:__)?\b"
+                  r"|\b__attribute(?:__)?\s*\(\((?:[^()]|\([^()]*\))*\)\)")
 _CTX_DECL = re.compile(
-    r"\bscpi_t\b(?:\s|\*|\bconst\b|\bvolatile\b)*([A-Za-z_]\w*)")
+    r"\bscpi_t\b(?:\s|\*|" + _CTX_QUALIFIER + r")*([A-Za-z_]\w*)")
 
 
 def joined_text(raw):
@@ -1062,6 +1073,28 @@ def _param_names(text):
     return out
 
 
+def _param_bounds(code, brace):
+    """[(start, end)] offsets into `code` of the text inside every `[...]`
+    of the parameter list the body opening at `brace` follows, nested
+    brackets included. `code` keeps `compiler_view` offsets, so the list
+    `parameters_before` returns is found at the same place in it."""
+    params = parameters_before(code, brace)
+    if not params or "[" not in params:
+        return []
+    base = code.rfind(params, 0, brace)
+    if base < 0:
+        return []
+    out, i = [], 0
+    while True:
+        i = params.find("[", i)
+        if i < 0:
+            return out
+        close = _match_paren(params, i)
+        if close > i + 1:
+            out.append((base + i + 1, base + close))
+        i = close + 1
+
+
 _DEFINE = re.compile(
     r"(?m)^[ \t]*(?:#|%:)[ \t]*define[ \t]+([A-Za-z_]\w*)(\(([^()]*)\))?(.*)$")
 
@@ -1195,10 +1228,18 @@ class Graph(object):
             self.file_code[relpath] = code
             for name, start, end in view.spans:
                 params = parameters_before(view.code, start)
+                ctx = set(_CTX_DECL.findall((params or "") + " "
+                                            + code[start:end]))
                 self._add(relpath, name, code[start:end], start,
-                          _param_names(params),
-                          set(_CTX_DECL.findall((params or "") + " "
-                                                + code[start:end])))
+                          _param_names(params), ctx)
+                # #1352 (from #1277): a parameter's array bound is an
+                # expression evaluated on entry (`char a[scpi_printf(...)]`),
+                # so each one is read as more of the body. A bound inside a
+                # nested declarator is never evaluated; reading it anyway is
+                # the fail-closed direction.
+                for b0, b1 in _param_bounds(code, start):
+                    self._add(relpath, name, code[b0:b1], b0,
+                              _param_names(params), ctx)
             for m in _DEFINE.finditer(view.matchmask):
                 body = normalise_callees(m.group(4), self.is_type)
                 params = (_param_names(m.group(3))
@@ -1495,7 +1536,9 @@ class Graph(object):
         body = self.bodies.get(node, "")
         esc = re.escape(name)
         rhs = []
-        for m in re.finditer(r"(?<![\w.>$])" + esc + r"\s*=(?!=)", body):
+        # #1352 (from #1277): `(fp) = Writer;` and `((fp)) = ...` store too.
+        for m in re.finditer(r"(?<![\w.>$])" + esc + r"(?:\s*\))*\s*=(?!=)",
+                             body):
             rhs.append(body[m.end():])
         for m in re.finditer(r"\(\s*\*\s*" + esc + r"\s*\)\s*\(", body):
             close = _match_paren(body, m.end() - 1)
@@ -2905,6 +2948,86 @@ _SELFTEST_R4 = [
 ]
 
 
+# #1352's four leftovers from #1277, each silent (no finding, no problem) on
+# main b459f12c, and the siblings a census of each class found silent too.
+def _ctx_cb(decl):
+    return (_HOOK + "static scpi_result_t CbAudit(%s) {\n    hook(context);\n"
+            "    return SCPI_RES_OK;\n}\n" % decl)
+
+
+def _vla_cb(bound):
+    return ("static void Helper(scpi_t * context, %s) { (void)a; }\n" % bound
+            + _cb("    char b[8];\n    Helper(context, b);"))
+
+
+_HOOK_TO = "calls through 'hook' with the context"
+_SELFTEST_1352 = [
+    _r3("1352-member-if", "a member store inside `if ((h.run = Writer))`",
+        _AUDIT_REG, _hook_struct("run", _cb(
+            "    struct Hook h;\n    if ((h.run = Writer)) h.run(context);")),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-member-paren-lvalue", "a member store `(h.run) = Writer;`",
+        _AUDIT_REG, _hook_struct("run", _cb(
+            "    struct Hook h;\n    (h.run) = Writer;\n    h.run(context);")),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-member-arrow-if", "the same through `->`: `if ((p->run = W))`",
+        _AUDIT_REG, "struct Hook { void (*run)(scpi_t *); };\n" + _WRITER
+        + _cb("    struct Hook s, *p = &s;\n"
+              "    if ((p->run = Writer)) p->run(context);"),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-member-call-arg", "a member store as a call argument",
+        _AUDIT_REG, _hook_struct("run", "static void Take(void (*f)(scpi_t *))"
+                                 " { (void)f; }\n" + _cb(
+            "    struct Hook h;\n    Take(h.run = Writer);\n"
+            "    h.run(context);")),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-member-addr-paren", "a member store `h.run = &(Writer);`",
+        _AUDIT_REG, _hook_struct("run", _cb(
+            "    struct Hook h;\n    h.run = &(Writer);\n    h.run(context);")),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-local-paren-lvalue", "a local pointer store `(fp) = Writer;`",
+        _AUDIT_REG, _WRITER + _cb("    void (*fp)(scpi_t *) = Quiet;\n"
+                                  "    (fp) = Writer;\n    fp(context);"),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-local-double-paren", "a local pointer store `((fp)) = Writer;`",
+        _AUDIT_REG, _WRITER + _cb("    void (*fp)(scpi_t *) = Quiet;\n"
+                                  "    ((fp)) = Writer;\n    fp(context);"),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-vla-bound", "a sink call in a parameter's array bound",
+        _AUDIT_REG, _vla_cb('char a[scpi_printf(context, "x\\n")]'),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-vla-bound-2d", "...in the second bound of a 2-D parameter",
+        _AUDIT_REG, _vla_cb('char a[2][scpi_printf(context, "x\\n")]'),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-vla-bound-static", "...after `static` in the bound",
+        _AUDIT_REG, _vla_cb('char a[static scpi_printf(context, "x\\n")]'),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-ctx-restrict", "a context declared `scpi_t * restrict context`",
+        _AUDIT_REG, _ctx_cb("scpi_t * restrict context"), problem=_HOOK_TO),
+    _r3("1352-ctx-gnu-restrict", "...`__restrict__`",
+        _AUDIT_REG, _ctx_cb("scpi_t * __restrict__ context"), problem=_HOOK_TO),
+    _r3("1352-ctx-atomic", "...`_Atomic`",
+        _AUDIT_REG, _ctx_cb("scpi_t * _Atomic context"), problem=_HOOK_TO),
+    _r3("1352-ctx-attribute", "...`__attribute__((aligned(4)))`",
+        _AUDIT_REG, _ctx_cb("scpi_t * __attribute__((aligned(4))) context"),
+        problem=_HOOK_TO),
+    _r3("1352-control-compare",
+        "CONTROL: comparisons `(h.run) == Writer` and `(fp) == Writer` are "
+        "not stores, and the gate passes",
+        _AUDIT_REG, _hook_struct("run", _cb(
+            "    struct Hook h = { .run = Quiet };\n"
+            "    void (*fp)(scpi_t *) = Quiet;\n"
+            "    if ((h.run) == Writer) h.run(context);\n"
+            "    if ((fp) == Writer) fp(context);"))),
+    _r3("1352-control-quiet-bounds",
+        "CONTROL: array bounds that call nothing (`a[n]`, `a[sizeof(int)]`) "
+        "pass",
+        _AUDIT_REG, "static void Helper(scpi_t * context, int n, char a[n], "
+        "char c[sizeof(int)]) { (void)a; (void)c; (void)context; }\n"
+        + _cb("    char b[8];\n    Helper(context, 8, b, b);")),
+]
+
+
 def _ck(why, got, want):
     if got == want:
         return []
@@ -3104,7 +3227,7 @@ def self_test():
                 failures.append("%s: unexpected unresolved callbacks %r"
                                 % (why, stats["unresolved"]))
 
-    for row in _SELFTEST_R3 + _SELFTEST_R4:
+    for row in _SELFTEST_R3 + _SELFTEST_R4 + _SELFTEST_1352:
         checks += 1
         failures.extend(check_r3_row(row, *run_r3_row(row)))
 
