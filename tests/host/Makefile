@@ -914,8 +914,8 @@ $(REMOUNT1422_BIN): check_1422_remount_step.py check_1427_mask_width_wiring.py $
 # #1422: after a card drop the session manifest resumes and the lost records
 # are written again (operator ruling 2026-12-11). check_1422_manifest_rewrite.py
 # compiles the REAL append/write/hold/sync/close/resume functions against a
-# fake card whose writes land only on a sync, runs 15 drop scenarios asserting
-# the bytes on the card, kills 22 behaviour mutants, and pins W1-W4.
+# fake card whose writes land only on a sync, runs 16 drop scenarios asserting
+# the bytes on the card, kills 23 behaviour mutants, and pins W1-W4.
 MANIFEST1422_BIN := run_1422_manifest_tests
 
 $(MANIFEST1422_BIN): check_1422_manifest_rewrite.py check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC)

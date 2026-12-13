@@ -898,8 +898,8 @@ typedef struct {
      *                        trim lowers manifestBytes in FatFs's cache only, so
      *                        a second drop before that trim is durable leaves
      *                        the longer file -- still ours (audit r1).
-     *   manifestSyncUnconfirmed  a sync on this handle failed, and nothing has
-     *                        been written since. FatFs clears its "modified"
+     *   manifestSyncUnconfirmed  a sync or a record write on this handle
+     *                        failed, and nothing has landed since. FatFs clears its "modified"
      *                        flag even when the sync fails (ff.c f_sync: the
      *                        flag is cleared after sync_fs whatever it
      *                        returned), so the next sync or close is a no-op
@@ -4402,6 +4402,13 @@ static bool sd_WriteManifestRecord(const char* line, int lineLen,
     }
 
     if (off != (size_t)lineLen) {
+        /* #1422 audit r2: a write that failed before any byte landed leaves
+         * FatFs's "modified" flag clear (f_write returns before setting it),
+         * so the close that follows is a no-op success -- and would release
+         * this record, never written, from the held queue. Treat it as a
+         * failed sync: nothing is confirmed until a write lands. A terminator
+         * that lands below clears this again, as for any landed write. */
+        gSDCardData.manifestSyncUnconfirmed = true;
         LOG_E("[SD] #924 manifest write short: %u of %d byte(s)",
               (unsigned)off, lineLen);
         /* ONLY when bytes actually landed. off == 0 means the very first write
@@ -4506,10 +4513,11 @@ static void sd_ManifestLanded(void) {
  * middle of the fragment (#1124 r11). A failed sync is not logged here; the
  * records stay held, and the close or the resume that follows reports.
  *
- * ⛔ audit r1: a success right after a FAILED sync confirms nothing -- FatFs
- * cleared its modified flag in the failure, so this sync did no I/O -- and
- * the records stay held until a write has landed since (see
- * manifestSyncUnconfirmed). */
+ * ⛔ audit r1/r2: a success right after a FAILED sync or a failed record
+ * write confirms nothing -- FatFs's modified flag is clear, so this sync did
+ * no I/O (and with the card gone, validate still passes: diskio.c's
+ * disk_status returns 0) -- and the records stay held until a write has
+ * landed since (see manifestSyncUnconfirmed). */
 static void sd_SyncManifest(void) {
     if ((gSDCardData.manifestHandle == SYS_FS_HANDLE_INVALID)
             || gSDCardData.manifestFragmentPending

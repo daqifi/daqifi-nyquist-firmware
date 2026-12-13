@@ -119,7 +119,8 @@ static struct {
 
 /* ---- fake card: a write reaches the card only on a successful sync ----
  * Modelled on FatFs (ff.c): a write, a truncate and a create mark the file
- * modified; a sync with nothing modified is a no-op that reports success; a
+ * modified; a sync with nothing modified is a no-op that reports success --
+ * even with the card gone, since disk_status always returns 0 (diskio.c); a
  * FAILED sync clears the flag anyway (f_sync clears FA_MODIFIED after sync_fs
  * whatever it returned); and a create is not on the card until a sync. */
 #define CAP 4096
@@ -131,7 +132,8 @@ static bool syncFailOnce; /* the next sync fails, card attached, nothing lands *
 static bool dropAfterOpen;/* the next open succeeds, then the card goes */
 static bool modified;     /* FatFs FA_MODIFIED */
 static int shortPlan;     /* 1: next write 3 B, then one write of 0 B
-                             2: next write 5 B, then every write 0 B */
+                             2: next write 5 B, then every write 0 B
+                             3: every write 0 B (nothing lands) */
 static int shortStage;
 
 static SYS_FS_HANDLE SYS_FS_FileOpen(const char* p, int mode) {
@@ -155,6 +157,8 @@ static size_t SYS_FS_FileWrite(SYS_FS_HANDLE h, const void* b, size_t n) {
     } else if (shortPlan == 2) {
         if (shortStage == 0) { n = n < 5 ? n : 5; shortStage = 1; }
         else { return 0; }
+    } else if (shortPlan == 3) {
+        return 0;
     }
     memcpy(work + pos, b, n); pos += (int)n;
     if (pos > workLen) { workLen = pos; }
@@ -166,6 +170,7 @@ static void commit(void) {
 }
 static SYS_FS_RESULT SYS_FS_FileSync(SYS_FS_HANDLE h) {
     (void)h;
+    if (!modified) { return SYS_FS_RES_SUCCESS; }   /* no I/O, card or not */
     if (dropped || syncFailOnce) {
         if (modified && syncLands) { commit(); }
         syncFailOnce = false;
@@ -404,6 +409,19 @@ static void s15_with_nothing_durable_the_replaced_file_is_recreated(void) {
     CHECK(T, card_is(L("a") L("b")));
 }
 
+/* audit r2: a record whose write failed before any byte landed leaves the
+ * file unmodified, so the close is a no-op success. It must stay held. */
+static void s16_a_record_that_never_landed_stays_held_through_a_noop_close(void) {
+    const char* T = "s16_a_record_that_never_landed_stays_held_through_a_noop_close";
+    start(); append("a"); periodic();
+    dropped = true; shortPlan = 3; append("b");      /* nothing lands */
+    recover();                                       /* no-op "success" */
+    dropped = false; shortPlan = 0;
+    CHECK(T, gSDCardData.manifestPendingCount == 1u);
+    sd_ResumeSessionManifest();
+    CHECK(T, card_is(L("a") L("b")));
+}
+
 int main(void) {
     s1_durable_at_the_periodic_flush_or_a_full_queue();
     s2_drop_loses_a_record_and_the_resume_rewrites_it();
@@ -420,12 +438,18 @@ int main(void) {
     s13_a_write_after_a_failed_sync_makes_the_next_sync_count();
     s14_a_second_drop_before_the_trim_is_durable_is_resumed();
     s15_with_nothing_durable_the_replaced_file_is_recreated();
+    s16_a_record_that_never_landed_stays_held_through_a_noop_close();
     printf("%d scenario failure(s)\n", failures);
     return failures ? 1 : 0;
 }
 """
 
-# (name, function, anchor, replacement, scenario that must fail)
+# (name, function, anchor, replacement, scenario that must fail). A mutant may
+# also carry EXTRA (function, anchor, replacement) edits as a sixth element:
+# used where two independent guards each block the same outcome, to prove the
+# second still works with the first removed.
+WRITE_MARK = ("sd_WriteManifestRecord",
+              "gSDCardData.manifestSyncUnconfirmed = true;", ";")
 MUTANTS = [
     ("no_sync_when_full", "sd_AppendManifestLine",
      "sd_SyncManifest();", ";",
@@ -473,6 +497,9 @@ MUTANTS = [
     ("close_ignores_unconfirmed", "sd_CloseSessionManifest",
      "&& !gSDCardData.manifestSyncUnconfirmed", "",
      "s12_a_success_after_a_failed_sync_confirms_nothing"),
+    ("failed_write_not_marked", "sd_WriteManifestRecord",
+     "gSDCardData.manifestSyncUnconfirmed = true;", ";",
+     "s16_a_record_that_never_landed_stays_held_through_a_noop_close"),
     ("write_keeps_unconfirmed", "sd_ManifestLanded",
      "gSDCardData.manifestSyncUnconfirmed = false;", ";",
      "s13_a_write_after_a_failed_sync_makes_the_next_sync_count"),
@@ -481,10 +508,10 @@ MUTANTS = [
      "s7_shorter_than_durable_is_refused"),
     ("close_durable_inside_fragment", "sd_CloseSessionManifest",
      "!gSDCardData.manifestFragmentPending", "1",
-     "s8_fragment_a_close_persisted_is_trimmed_never_appended_onto"),
+     "s8_fragment_a_close_persisted_is_trimmed_never_appended_onto", [WRITE_MARK]),
     ("sync_inside_fragment", "sd_SyncManifest",
      "|| gSDCardData.manifestFragmentPending", "|| 0",
-     "s8_fragment_a_close_persisted_is_trimmed_never_appended_onto"),
+     "s8_fragment_a_close_persisted_is_trimmed_never_appended_onto", [WRITE_MARK]),
     ("fragment_not_cleared", "sd_ResumeSessionManifest",
      "gSDCardData.manifestFragmentPending = false;", ";",
      "s8_fragment_a_close_persisted_is_trimmed_never_appended_onto"),
@@ -561,14 +588,20 @@ def run(out):
         if rc != 0:
             print(so)
             failed.append("behaviour: the real manifest functions fail a scenario")
-        for name, fn, old, new, must in MUTANTS:
-            body = funcs[fn]
-            if body.count(old) != 1:
-                failed.append("mutant %s: anchor found %d times in %s"
-                              % (name, body.count(old), fn))
-                continue
+        for m in MUTANTS:
+            name, fn, old, new, must = m[:5]
+            edits = [(fn, old, new)] + list(m[5] if len(m) > 5 else [])
             mf = dict(funcs)
-            mf[fn] = body.replace(old, new)
+            bad = None
+            for efn, eold, enew in edits:
+                if mf[efn].count(eold) != 1:
+                    bad = "mutant %s: anchor found %d times in %s" % (
+                        name, mf[efn].count(eold), efn)
+                    break
+                mf[efn] = mf[efn].replace(eold, enew)
+            if bad:
+                failed.append(bad)
+                continue
             rc, so = compile_run(mf, tries, pmax, wd, name, False)
             if rc == 0 or ("[FAIL] %s:" % must) not in so:
                 failed.append("mutant %s survived (or missed %s)" % (name, must))
