@@ -130,16 +130,27 @@ static size_t writeDelimiter(scpi_t * context) {
  */
 static size_t writeNewLine(scpi_t * context) {
     if (!context->first_output) {
-        size_t len;
+        size_t len = 0;
 #ifndef SCPI_LINE_ENDING
 #error no termination character defined
 #endif
-        /* #1403: the terminator is framing, which SCPI_TransportWrite()
-         * (SCPIInterface.c) drops mid-stream when the message wrote no
-         * payload. */
-        context->framing_write = TRUE;
-        len = writeData(context, SCPI_LINE_ENDING, strlen(SCPI_LINE_ENDING));
-        context->framing_write = FALSE;
+        /* #1452: a reply that already ended its last line with
+         * SCPI_LINE_ENDING -- a callback writing its whole reply, terminator
+         * included, through interface->write() -- is not given a second,
+         * empty line. Only when this message put payload on the wire
+         * (msg_payload): an empty reply, e.g. SYSTem:LOG? on an empty log,
+         * wrote nothing, and its lone terminator IS its answer, so it stays.
+         * A reply ending in a bare LF keeps the terminator, as before. */
+        const scpi_bool_t replyClosed = context->msg_payload
+                && !context->line_open && context->line_end_crlf;
+        if (!replyClosed) {
+            /* #1403: the terminator is framing, which SCPI_TransportWrite()
+             * (SCPIInterface.c) drops mid-stream when the message wrote no
+             * payload. */
+            context->framing_write = TRUE;
+            len = writeData(context, SCPI_LINE_ENDING, strlen(SCPI_LINE_ENDING));
+            context->framing_write = FALSE;
+        }
         flushData(context);
         /* #1003/#1010: re-arm so first_output/line_open correctly read
          * "nothing unterminated pending" between this SCPI_Parse() and the
@@ -414,6 +425,7 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->pending_delimiter = FALSE;
     context->line_open = FALSE;
     context->line_multiline = FALSE;   /* #1400 */
+    context->line_end_crlf = FALSE;    /* #1452 */
     context->framing_write = FALSE;
     context->msg_payload = FALSE;   /* #1403 */
     context->owed_delimiters = 0u;  /* #1403 */
