@@ -314,6 +314,18 @@ static void s10_a_terminated_short_rewrite_does_not_stop_the_rest(void) {
     CHECK(T, card_is(L("a") "b,1\n" L("c")));
 }
 
+static void s11_records_after_a_fragment_are_held_for_the_resume(void) {
+    const char* T = "s11_records_after_a_fragment_are_held_for_the_resume";
+    start(); append("a"); periodic();
+    shortPlan = 2; append("b");
+    shortPlan = 0; shortStage = 0;
+    append("c");                       /* not written (#1124 r11), but held */
+    CHECK(T, card_is(L("a")));
+    recover();
+    sd_ResumeSessionManifest();
+    CHECK(T, card_is(L("a") L("b") L("c")));
+}
+
 int main(void) {
     s1_durable_at_the_periodic_flush_or_a_full_queue();
     s2_drop_loses_a_record_and_the_resume_rewrites_it();
@@ -325,6 +337,7 @@ int main(void) {
     s8_fragment_a_close_persisted_is_trimmed_never_appended_onto();
     s9_overflow_is_reported_by_count();
     s10_a_terminated_short_rewrite_does_not_stop_the_rest();
+    s11_records_after_a_fragment_are_held_for_the_resume();
     printf("%d scenario failure(s)\n", failures);
     return failures ? 1 : 0;
 }
@@ -372,6 +385,11 @@ MUTANTS = [
     ("overflow_uncounted", "sd_HoldManifestRecord",
      "gSDCardData.manifestUnheld++;", ";",
      "s9_overflow_is_reported_by_count"),
+    ("fragment_skips_the_hold", "sd_AppendManifestLine",
+     "sd_HoldManifestRecord(line, lineLen);",
+     "if (gSDCardData.manifestFragmentPending) { return; } "
+     "sd_HoldManifestRecord(line, lineLen);",
+     "s11_records_after_a_fragment_are_held_for_the_resume"),
     ("rewrite_stops_at_short", "sd_ResumeSessionManifest",
      "rewritten++;", "rewritten++; } else { break;",
      "s10_a_terminated_short_rewrite_does_not_stop_the_rest"),

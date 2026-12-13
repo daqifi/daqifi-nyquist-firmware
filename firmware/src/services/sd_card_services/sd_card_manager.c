@@ -4278,14 +4278,6 @@ static void sd_AppendManifestLine(void) {
     if (gSDCardData.manifestHandle == SYS_FS_HANDLE_INVALID) {
         return;
     }
-    /* #1124 r11 finding 1: an unterminated fragment is already in the file and
-     * could not be closed, so appending here would FUSE this record onto it.
-     * Stop for the session. The handle is deliberately left open -- UNMOUNT_DISK
-     * closes it, which is what flushes the directory entry for what DID land. */
-    if (gSDCardData.manifestFragmentPending) {
-        return;
-    }
-
     /* ⛔ #1124 r13 / OPERATOR ITEM 8 = B: EVERY FILE BY ITS FULL PATH.
      *
      * Ruled on this PR 2026-10-27 (issuecomment-6450419546): the session file
@@ -4321,6 +4313,17 @@ static void sd_AppendManifestLine(void) {
      * here, inside the window: rotations are then outpacing the periodic
      * flush, and the next record could otherwise not be held. */
     sd_HoldManifestRecord(line, lineLen);
+    /* #1124 r11 finding 1: an unterminated fragment is already in the file and
+     * could not be closed, so writing here would FUSE this record onto it.
+     * Nothing more is WRITTEN this session -- but the record is still held
+     * above (#1422), so a resume after a card drop, which trims the fragment
+     * away, rewrites it too, or counts it if the queue is full. Skipping the
+     * hold as well would let that resume present an index with these records
+     * silently missing. The handle is deliberately left open -- UNMOUNT_DISK
+     * closes it, which is what flushes the directory entry for what DID land. */
+    if (gSDCardData.manifestFragmentPending) {
+        return;
+    }
     (void)sd_WriteManifestRecord(line, lineLen, true);
     if (gSDCardData.manifestPendingCount >= SD_MANIFEST_PENDING_MAX) {
         sd_SyncManifest();
