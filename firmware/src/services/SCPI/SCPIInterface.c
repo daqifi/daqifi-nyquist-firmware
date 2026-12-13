@@ -11716,6 +11716,7 @@ void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
         if (delimiterFlushed) {
             context->line_open = TRUE;
             context->line_multiline = FALSE;   /* #1400: the ';' is on a new line */
+            context->line_end_crlf = FALSE;    /* #1452: the ';' ends the wire */
         }
         return;
     }
@@ -11736,6 +11737,14 @@ void SCPI_TrackLineOpen(scpi_t * context, const char * data, size_t len,
         context->line_open = FALSE;
     } else {
         context->line_open = TRUE;
+    }
+    /* #1452: and whether it closed it with SCPI_LINE_ENDING itself, which
+     * decides whether the end-of-message terminator is still owed (types.h,
+     * line_end_crlf; writeNewLine(), parser.c). */
+    {
+        const size_t endLen = sizeof(SCPI_LINE_ENDING) - 1u;
+        context->line_end_crlf = (len >= endLen)
+                && (memcmp(data + len - endLen, SCPI_LINE_ENDING, endLen) == 0);
     }
 }
 
@@ -11807,6 +11816,7 @@ size_t SCPI_WriteBinary(scpi_t * context, const void * data, size_t len) {
      * as the tracker left it (#1403 T4). */
     if (n > 0u) {
         context->line_open = TRUE;
+        context->line_end_crlf = FALSE;   /* #1452: binary ends no line */
     }
     return n;
 }
