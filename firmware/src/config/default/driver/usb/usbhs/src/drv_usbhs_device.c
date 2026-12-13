@@ -2553,6 +2553,12 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStall
  * the USB ISR; an aligned 32-bit load is atomic on PIC32MZ. */
 volatile uint32_t gDrvUsbhsTxHaltClearCount = 0U;
 
+/* fw#1455 (vendored patch, counter only): host CLEAR_FEATURE(ENDPOINT_HALT)
+ * on an RX (OUT) endpoint, i.e. the host resetting its OUT pipe
+ * (SYST:STR:STATS? UsbHostRxHaltClears). The RX clear itself is the vendor
+ * path, unchanged. Same context and atomicity as the TX count above. */
+volatile uint32_t gDrvUsbhsRxHaltClearCount = 0U;
+
 /* fw#1361 (vendored patch): start the head of a TX endpoint's IRP queue after
  * a submit deferred behind txSwallowTxIrq. IRPs cancelled while deferred are
  * completed first. Runs in the USB ISR, or with the USB and USB-DMA interrupt
@@ -2712,6 +2718,7 @@ USB_ERROR DRV_USBHS_DEVICE_EndpointStallClear
                             /* Clear the stall on the RX direction and the stall
                              * sent bit */
 
+                            gDrvUsbhsRxHaltClearCount++;   /* fw#1455: count only */
                             PLIB_USBHS_DeviceRxEndpointStallDisable(usbID, endpoint);
                         }
 

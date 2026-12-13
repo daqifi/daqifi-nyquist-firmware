@@ -55,6 +55,16 @@ Copyright:  Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
 Website:    https://zlib.net/
 
 ------------------------------------------------------------------------------
+Ryu
+------------------------------------------------------------------------------
+Location:   firmware/src/third_party/ryu/
+License:    Boost Software License 1.0 (upstream is dual Apache-2.0 / BSL-1.0;
+            used here under BSL-1.0, see third_party/ryu/LICENSE-Boost)
+Copyright:  Copyright 2018 Ulf Adams
+Website:    https://github.com/ulfjack/ryu
+SPDX:       BSL-1.0
+
+------------------------------------------------------------------------------
 microrl
 ------------------------------------------------------------------------------
 Location:   firmware/src/libraries/microrl/

@@ -32,8 +32,17 @@ SRCS = $(addprefix src/, \
 	lexer.c expression.c \
 	)
 
-OBJS_STATIC = $(addprefix $(OBJDIR_STATIC)/, $(notdir $(SRCS:.c=.o)))
-OBJS_SHARED = $(addprefix $(OBJDIR_SHARED)/, $(notdir $(SRCS:.c=.o)))
+# DAQiFi #1375: utils.c renders doubles through daqifi_double_fmt_layout
+# (inc/scpi/config.h -> Util/DoubleFmt.h), which lives in the firmware's
+# Util/DoubleFmtRyu.c and includes the vendored Ryu printer. Build it into the
+# library so the archive, the shared object and the test binaries link.
+DAQIFI_FMT_SRC = ../../../Util/DoubleFmtRyu.c
+DAQIFI_FMT_INC = -I../../../third_party/ryu
+
+OBJS_STATIC = $(addprefix $(OBJDIR_STATIC)/, $(notdir $(SRCS:.c=.o))) \
+	$(OBJDIR_STATIC)/DoubleFmtRyu.o
+OBJS_SHARED = $(addprefix $(OBJDIR_SHARED)/, $(notdir $(SRCS:.c=.o))) \
+	$(OBJDIR_SHARED)/DoubleFmtRyu.o
 
 HDRS = $(addprefix inc/scpi/, \
 	scpi.h constants.h error.h \
@@ -93,6 +102,12 @@ $(OBJDIR_STATIC)/%.o: src/%.c $(HDRS) | $(OBJDIR_STATIC)
 
 $(OBJDIR_SHARED)/%.o: src/%.c $(HDRS) | $(OBJDIR_SHARED)
 	$(CC) -c $(CFLAGS_SHARED) $(CPPFLAGS) -o $@ $<
+
+$(OBJDIR_STATIC)/DoubleFmtRyu.o: $(DAQIFI_FMT_SRC) | $(OBJDIR_STATIC)
+	$(CC) -c $(CFLAGS) $(DAQIFI_FMT_INC) $(CPPFLAGS) -o $@ $<
+
+$(OBJDIR_SHARED)/DoubleFmtRyu.o: $(DAQIFI_FMT_SRC) | $(OBJDIR_SHARED)
+	$(CC) -c $(CFLAGS_SHARED) $(DAQIFI_FMT_INC) $(CPPFLAGS) -o $@ $<
 
 $(DISTDIR)/$(STATICLIB): $(OBJS_STATIC) | $(DISTDIR)
 	$(AR) $(STATICLIBFLAGS) $(DISTDIR)/$(STATICLIB) $(OBJS_STATIC)

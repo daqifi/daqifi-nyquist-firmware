@@ -91,6 +91,13 @@ uint32_t UsbCdc_GetHostHaltClears(void)
     return gDrvUsbhsTxHaltClearCount;   /* aligned 32-bit load: atomic */
 }
 
+/* fw#1455: host CLEAR_FEATURE(ENDPOINT_HALT) requests on the bulk OUT
+ * endpoint (the host resetting its OUT pipe), counted by the USBHS driver. */
+uint32_t UsbCdc_GetHostRxHaltClears(void)
+{
+    return gDrvUsbhsRxHaltClearCount;   /* aligned 32-bit load: atomic */
+}
+
 /* fw#1361: port opens (DTR 0 -> 1) that aborted a previous opener's USB SD
  * reply or dropped its write or queued bytes. USB task only; aligned 32-bit. */
 static volatile uint32_t gUsbReopenAborts = 0U;

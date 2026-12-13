@@ -61,11 +61,16 @@
 typedef int scpi_bool_t;
 typedef enum { SCPI_RES_OK = 1, SCPI_RES_ERR = -1 } scpi_result_t;
 #define SCPI_ERROR_SETTINGS_CONFLICT (-221)
-typedef struct { const char *pattern; } scpi_command_t;
+#define SCPI_ERROR_PARAMETER_NOT_ALLOWED (-108)
+/* #1401: the real parameter-count predicate SCPI_DispatchEnter calls. A row
+ * here carries tag 0 (no SCPI_MAXP), so it never refuses in these cases. */
+#include "../../firmware/src/services/SCPI/SCPIGateValue.h"
+typedef struct { const char *pattern; int32_t tag; } scpi_command_t;
 typedef struct scpi_t {
     void *user_context;
     scpi_bool_t cmd_error;
     struct { const scpi_command_t *cmd; } param_list;
+    struct { int numberOfParameters; } parser_state;
     /* #1403's funnel state, read and written by the real SCPI_TransportWrite */
     scpi_bool_t framing_write;
     scpi_bool_t msg_payload;

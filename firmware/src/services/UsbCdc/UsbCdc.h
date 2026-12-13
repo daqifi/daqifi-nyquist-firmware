@@ -267,6 +267,10 @@ uint64_t UsbCdc_GetWriteDropBytes(void);
  *  cumulative since boot. */
 uint32_t UsbCdc_GetHostHaltClears(void);
 
+/** fw#1455: host CLEAR_FEATURE(ENDPOINT_HALT) requests on an OUT endpoint,
+ *  cumulative since boot. */
+uint32_t UsbCdc_GetHostRxHaltClears(void);
+
 /** fw#1361 item 4: port opens (DTR edges) that aborted a previous opener's
  *  USB SD reply or dropped its write or queued bytes, cumulative since boot. */
 uint32_t UsbCdc_GetReopenAborts(void);
