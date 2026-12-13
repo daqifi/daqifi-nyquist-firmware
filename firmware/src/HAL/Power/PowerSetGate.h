@@ -16,7 +16,8 @@
  * already de-initialised WiFi by then, and only the STANDBY->up edge brings it
  * back, so the board would stay up with WiFi dead.
  *
- * So an up-request (1 or 2) that finds a power-down pending, BEFORE the flip,
+ * So an up-request (1 or 2) that finds a power-down pending -- posted, or
+ * committed by SCPI and not yet posted (`downInFlight`) -- BEFORE the flip,
  * is REFUSED (the caller pushes -200): loud instead of lost. This also covers
  * a power-down posted by the button or low battery. After the flip
  * (powerState == STANDBY), a pending DO_POWER_DOWN is overwritten exactly as
@@ -25,6 +26,7 @@
  * (POWER_SET_DOWN_WAIT_MS), so SCPI followed by SCPI never meets the window.
  */
 
+#include <stdint.h>
 #include "HAL/Power/PowerStates.h"
 
 #ifdef __cplusplus
@@ -45,9 +47,16 @@ typedef enum {
                                      and not yet applied: push -200         */
 } PowerSetDecision;
 
+/* `downInFlight`: SYST:POW:STAT 0 has committed to a power-down but has not
+ * posted it yet -- it de-initialises WiFi first (#400, ~500 ms) -- so neither
+ * powerState nor the request shows it. Measured on the bench: a POW 1 from
+ * another transport in that window was a silent no-op and the power-down then
+ * ran. It counts as pending. */
 static inline PowerSetDecision PowerSet_Decide(int target, POWER_STATE state,
-                                               POWER_STATE_REQUEST pending) {
-    const int downPending = (pending == DO_POWER_DOWN) && (state != STANDBY);
+                                               POWER_STATE_REQUEST pending,
+                                               int downInFlight) {
+    const int downPending = (pending == DO_POWER_DOWN || downInFlight) &&
+                            (state != STANDBY);
     if (downPending) {
         return (target == 0) ? POWER_SET_AWAIT_DOWN
                              : POWER_SET_REFUSE_DOWN_PENDING;
@@ -58,6 +67,31 @@ static inline PowerSetDecision PowerSet_Decide(int target, POWER_STATE state,
         return POWER_SET_NOOP;
     }
     return POWER_SET_APPLY;
+}
+
+/* Decide AND commit, as one step. The caller must hold a critical section
+ * around this call: SYST:POW:STAT runs on two tasks (USB CDC and, for TCP,
+ * the WiFi task), and a decide followed later by a separate write lets two
+ * POW 0s both commit, or a POW 1 slip between another POW 0's check and its
+ * set. Committing means, for an APPLY:
+ *   target 0  -> raise *downInFlight (the caller posts DO_POWER_DOWN after
+ *                its WiFi de-init, and must lower the flag on every exit);
+ *   target 1/2 -> post the up-request.
+ * Any other decision changes nothing. */
+static inline PowerSetDecision PowerSet_Commit(
+        int target, POWER_STATE state,
+        volatile POWER_STATE_REQUEST *pending,
+        volatile uint32_t *downInFlight) {
+    const PowerSetDecision d =
+            PowerSet_Decide(target, state, *pending, *downInFlight != 0u);
+    if (d == POWER_SET_APPLY) {
+        if (target == 0) {
+            *downInFlight = 1u;
+        } else {
+            *pending = (target == 1) ? DO_POWER_UP : DO_POWER_UP_EXT_DOWN;
+        }
+    }
+    return d;
 }
 
 #ifdef __cplusplus
