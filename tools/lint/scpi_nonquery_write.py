@@ -313,8 +313,11 @@ _DIRECT_CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 # (`(h.run) = Writer;`), may wrap the target (`h.run = (Writer);`), and the
 # store may end at a `)` (`if ((h.run = Writer))`). A cast on the right is
 # still Known miss 1: `(cb_t)Writer` is followed by a name, not by an end.
+# The `)`s before `=` (group 2) count only where they wrap the lvalue, which
+# build() checks with _parens_wrap: `*Slot(h.run) = Quiet;` is no store to
+# `run` (#1462 r1).
 _MEMBER_ASSIGN = re.compile(
-    r"(?:\.|->)\s*([A-Za-z_]\w*)(?:\s*\))*\s*=\s*&?\s*(?:\(\s*)*"
+    r"(?:\.|->)\s*([A-Za-z_]\w*)((?:\s*\))*)\s*=\s*&?\s*(?:\(\s*)*"
     r"([A-Za-z_]\w*)(?:\s*\))*\s*[,;})]")
 _IDENT = re.compile(r"[A-Za-z_]\w*")
 
@@ -722,6 +725,34 @@ def _prev_index(text, i):
     while i >= 0 and text[i] in _WS:
         i -= 1
     return i
+
+
+def _parens_wrap(text, lv_start, closes):
+    """True when the `closes` `)` that follow an lvalue starting at
+    `lv_start` close `(`s that WRAP it -- `(fp) = W`, `((h.run)) = W` -- and
+    not a call's argument list (`*Slot(fp) = W` stores to what Slot returns,
+    #1462 r1). `closes == 0` is a plain store. Each wrapping `(` must come
+    straight before the lvalue (or the previous `(`), and the text before the
+    outermost one must not end a callee: a name, `)` or `]`. A control word
+    (`if`, `return`, ...) is not a callee."""
+    if closes == 0:
+        return True
+    p = lv_start
+    for _ in range(closes):
+        p = _prev_index(text, p)
+        if p < 0 or text[p] != "(":
+            return False
+    q = _prev_index(text, p)
+    if q < 0:
+        return True
+    if text[q] in ")]":
+        return False
+    if text[q].isalnum() or text[q] in "_$":
+        s = q
+        while s >= 0 and (text[s].isalnum() or text[s] in "_$"):
+            s -= 1
+        return text[s + 1:q + 1] in _NOT_CALLEES
+    return True
 
 
 def _word_ending(text, end):
@@ -1248,7 +1279,11 @@ class Graph(object):
                 self.macros.add((relpath, m.group(1)))
         for relpath, code in self.file_code.items():
             for m in _MEMBER_ASSIGN.finditer(code):
-                member, target = m.group(1), m.group(2)
+                member, target = m.group(1), m.group(3)
+                closes = m.group(2).count(")")
+                if closes and not _parens_wrap(
+                        code, _postfix_start(code, m.end(1) - 1), closes):
+                    continue
                 for node in self.resolve_all(target, relpath):
                     self.by_member.setdefault(member, set()).add(node)
         for node, body in self.bodies.items():
@@ -1536,10 +1571,13 @@ class Graph(object):
         body = self.bodies.get(node, "")
         esc = re.escape(name)
         rhs = []
-        # #1352 (from #1277): `(fp) = Writer;` and `((fp)) = ...` store too.
-        for m in re.finditer(r"(?<![\w.>$])" + esc + r"(?:\s*\))*\s*=(?!=)",
+        # #1352 (from #1277): `(fp) = Writer;` and `((fp)) = ...` store too,
+        # but only where the `)`s wrap `fp` itself: in `*Slot(fp) = Quiet;`
+        # the store is to what Slot returns, and `fp` is unchanged (#1462 r1).
+        for m in re.finditer(r"(?<![\w.>$])" + esc + r"((?:\s*\))*)\s*=(?!=)",
                              body):
-            rhs.append(body[m.end():])
+            if _parens_wrap(body, m.start(), m.group(1).count(")")):
+                rhs.append(body[m.end():])
         for m in re.finditer(r"\(\s*\*\s*" + esc + r"\s*\)\s*\(", body):
             close = _match_paren(body, m.end() - 1)
             after = re.match(r"\s*=(?!=)", body[close + 1:])
@@ -2961,6 +2999,9 @@ def _vla_cb(bound):
 
 
 _HOOK_TO = "calls through 'hook' with the context"
+_SLOT = ("typedef void (*Handler)(scpi_t *);\n" + _WRITER
+         + "static Handler other;\nstatic Handler *Slot(Handler ignored) "
+         "{ (void)ignored; return &other; }\n")
 _SELFTEST_1352 = [
     _r3("1352-member-if", "a member store inside `if ((h.run = Writer))`",
         _AUDIT_REG, _hook_struct("run", _cb(
@@ -3019,6 +3060,24 @@ _SELFTEST_1352 = [
             "    void (*fp)(scpi_t *) = Quiet;\n"
             "    if ((h.run) == Writer) h.run(context);\n"
             "    if ((fp) == Writer) fp(context);"))),
+    # #1462 r1: `)` before `=` that closes a CALL is no store to the name
+    # inside it. `*Slot(fp) = Quiet;` stores to what Slot returns.
+    _r3("1352-slot-global", "`*Slot(hook) = Quiet;` does not make the "
+        "file-scope `hook` resolve to Quiet: still refused, as on main",
+        _AUDIT_REG, _SLOT + "static Handler hook = Writer;\n"
+        + _cb("    *Slot(hook) = Quiet;\n    hook(context);"),
+        problem=_HOOK_TO),
+    _r3("1352-slot-local", "`*Slot(fp) = Quiet;` leaves a local `fp = "
+        "Writer` calling Writer", _AUDIT_REG, _SLOT + _cb(
+            "    Handler fp = Writer;\n    *Slot(fp) = Quiet;\n"
+            "    fp(context);"),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-control-slot-member",
+        "CONTROL: `*Slot(h.run) = Writer;` is no store to `run`, so a "
+        "`run` only ever set to Quiet passes",
+        _AUDIT_REG, "struct Hook { Handler run; };\n" + _SLOT + _cb(
+            "    struct Hook h;\n    h.run = Quiet;\n"
+            "    *Slot(h.run) = Writer;\n    h.run(context);")),
     _r3("1352-control-quiet-bounds",
         "CONTROL: array bounds that call nothing (`a[n]`, `a[sizeof(int)]`) "
         "pass",
