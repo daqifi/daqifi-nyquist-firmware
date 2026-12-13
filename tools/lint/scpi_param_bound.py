@@ -1123,15 +1123,28 @@ LIBSCPI_DIR = "libraries/scpi/libscpi/"
 # libscpi initialising or shifting its own input buffer.
 CTX_INTERFACE_CALLS = frozenset(("write", "flush", "error", "control", "reset"))
 CTX_LIBC_CALLS = frozenset(("memset", "memcpy", "memmove"))
+# _DEFINE and _INCLUDE run on text after translation phase 2 (census's
+# `joined`), so a directive is one line however it was split (#1459).
 _DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)(\(([^)]*)\))?"
-                     r"([^\n]*(?:\\\n[^\n]*)*)", re.M)
+                     r"([^\n]*)", re.M)
 _PASTE_IDENT = re.compile(r"(?:\b(?!__VA_ARGS__\b)[A-Za-z_]\w*\s*##|"
                           r"##\s*(?!__VA_ARGS__\b)[A-Za-z_])")
 _INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.M)
 # `%:` is a digraph for `#` (and `%:%:` for `##`), `??=` a trigraph for it.
 # Every collector here reads `#` only, so a `%:define` or `%:include` would
 # be invisible to the bound: refused outright, never parsed (#1442 r8).
-_ALT_HASH = re.compile(r"%:|\?\?=")
+#
+# The two are searched in DIFFERENT texts because C replaces them in
+# different translation phases (C11 5.1.1.2; #1459). Trigraphs go in phase 1,
+# BEFORE backslash-newlines are spliced in phase 2, so they are searched in
+# the raw text: `??` + splice + `=` is never a trigraph and must not be
+# refused. Digraphs are phase-3 tokens, AFTER the splice, so they are searched
+# in the joined text: `%` + splice + `:` IS `%:`. `??/` is a trigraph for a
+# backslash, so `??/` + newline is a splice the joined text does not make:
+# refused too. (XC32 builds in a GNU mode that ignores trigraphs; refusing
+# them regardless is the fail-closed direction.)
+_DIGRAPH_HASH = re.compile(r"%:")
+_TRIGRAPH = re.compile(r"\?\?[=/]")
 
 
 def _headers():
@@ -1160,10 +1173,22 @@ def census(sources, graph, headers=None, stats=None):
         except OSError:
             return ""
 
+    joins = {}
+
+    def joined(p):
+        """`text(p)` after phase 2, the text every directive reader below
+        uses: a split `#\\<nl>define`, `READ_\\<nl>INT`, `#\\<nl>#` or
+        `#\\<nl>include` read raw was a directive, a name or a paste the
+        census never saw (#1459). A splice is DELETED, as the compiler does,
+        not replaced by a space: `a#\\<nl>#b` pastes."""
+        if p not in joins:
+            joins[p] = cdef.splice(text(p))[0]
+        return joins[p]
+
     def defines(p):
         return [(m.group(1), m.group(3) if m.group(2) else None,
-                 m.group(4).replace("\\\n", " ").strip())
-                for m in _DEFINE.finditer(text(p))]
+                 m.group(4).strip())
+                for m in _DEFINE.finditer(joined(p))]
 
     closures = {}
 
@@ -1175,7 +1200,7 @@ def census(sources, graph, headers=None, stats=None):
                 if q in out:
                     continue
                 out.add(q)
-                for inc in _INCLUDE.findall(text(q)):
+                for inc in _INCLUDE.findall(joined(q)):
                     todo.extend(headers.get(os.path.basename(inc), ()))
             closures[p] = out
         return closures[p]
@@ -1194,11 +1219,13 @@ def census(sources, graph, headers=None, stats=None):
         for q in sorted(closure(path)):
             if q not in alt_seen:
                 alt_seen.add(q)
-                if _ALT_HASH.search(cdef.mask(text(q))):
+                if _TRIGRAPH.search(cdef.mask(text(q))) or \
+                        _DIGRAPH_HASH.search(cdef.mask(joined(q),
+                                                       already_spliced=True)):
                     problems.append(
-                        "census: %s: a %%: digraph or ??= trigraph -- a "
-                        "directive or paste spelled that way is invisible to "
-                        "the bound" % q)
+                        "census: %s: a %%: digraph or ??= / ??/ trigraph -- a "
+                        "directive, paste or splice spelled that way is "
+                        "invisible to the bound" % q)
             for name, mparams, body in defines(q):
                 visible.setdefault(name, []).append((q, mparams, body))
                 if (q, name, body) in seen_def:
@@ -1874,8 +1901,32 @@ def self_test():
              "#define PAREN calls through a member"),
             ("\n%:define TWICE(e) ((e), (e))\nscpi_result_t Tw(scpi_t * "
              "context) { int32_t v; TWICE(SCPI_ParamInt32(context, &v, TRUE)); "
-             "return 0; }\n", "a %: digraph or ??= trigraph"),
-            ("\n??=define T2(e) e\n", "a %: digraph or ??= trigraph"),
+             "return 0; }\n", "a %: digraph or ??= / ??/ trigraph"),
+            ("\n??=define T2(e) e\n", "a %: digraph or ??= / ??/ trigraph"),
+            # #1459: a splice inside the spelling. Each passed clean before.
+            # The digraph is a phase-3 token, so `%` + splice + `:` is `%:`.
+            ("\n%\\\n:define TWICE(e) ((e), (e))\nscpi_result_t Tw2(scpi_t * "
+             "context) { int32_t v; TWICE(SCPI_ParamInt32(context, &v, TRUE)); "
+             "return 0; }\n", "a %: digraph or ??= / ??/ trigraph"),
+            ("\n#def??/\nine T3(e) e\n", "a %: digraph or ??= / ??/ trigraph"),
+            ("\n#\\\ndefine READ_INT SCPI_ParamInt32\n", "an alias of a reader"),
+            ("\n#def\\\nine READ_INT SCPI_ParamInt32\n", "an alias of a reader"),
+            ("\n#define READ_\\\nINT SCPI_ParamInt32\n",
+             "#define READ_INT SCPI_ParamInt32 -- an alias of a reader"),
+            ("\n#define WHILE whi\\\nle\n", "#define WHILE while -- a statement"),
+            # #1459: _DEFINE's greedy `[^\n]*` ate the trailing backslash, so
+            # its continuation group matched zero times and every multi-line
+            # body was read as its FIRST line. Each of these passed clean.
+            ("\n#define DELEGATE2(c) \\\n    ((c)->cmdlist[1].callback(c))\n"
+             "scpi_result_t Outer2(scpi_t * context) { return "
+             "DELEGATE2(context); }\n", "#define DELEGATE2 calls through a member"),
+            ("\n#define CAT2(a, b) \\\n    a##b\nscpi_result_t ViaCat2(scpi_t * "
+             "context) { return CAT2(Ze, ro)(context); }\n",
+             "#define CAT2 uses ## and is invoked by SCPI code"),
+            ("\n#define WHILE \\\n    while\n", "#define WHILE while -- a statement"),
+            ("\n#define CAT(a, b) a#\\\n#b\nscpi_result_t ViaCat(scpi_t * "
+             "context) { return CAT(Ze, ro)(context); }\n",
+             "#define CAT uses ## and is invoked by SCPI code"),
             ("\n#define VIA(c) ((c)->interface->other(c))\n"
              "scpi_result_t Via(scpi_t * context) { VIA(context); return 0; }\n",
              "#define VIA calls through a member")):
@@ -1895,6 +1946,10 @@ def self_test():
              "return 0; }\n", "memset on the context"),
             ("\nstatic const char *pct = \"100%:\";\n",
              "a %: inside a string literal"),
+            # #1459: trigraphs are replaced in phase 1, BEFORE the phase-2
+            # splice, so a `??=` split by a backslash-newline is never one.
+            ("\n?\\\n?=define T2(e) e\n", "`?` + splice + `?=` (phase 1)"),
+            ("\n??\\\n=define T2(e) e\n", "`??` + splice + `=` (phase 1)"),
             ("\n#define CALLS(f) f(1)\nscpi_result_t Cl(scpi_t * context) { "
              "return CALLS(abs); }\n",
              "a macro that calls a plain function name (#1442 r7)"),
@@ -1902,6 +1957,14 @@ def self_test():
              "context) { return LEN(context); }\n",
              "a macro that reads a member, calling nothing")):
         ck("census: allowed -- %s" % why, run(_FIX_ROWS, extra=frag), [])
+    for inc, how in (('#include "alias.h"', "whole"),
+                     ('#\\\ninclude "alias.h"', "split by a splice (#1459)")):
+        s, t = _fixture(_FIX_ROWS, "\n%s\n" % inc)
+        s["alias.h"] = "#define READ_INT SCPI_ParamInt32\n"
+        ck("census: an #include %s is followed into the header" % how,
+           has(check(s, t, unchecked, {}, 14, {},
+                     headers={"alias.h": ["alias.h"]}),
+               "alias.h: #define READ_INT SCPI_ParamInt32 -- an alias"), True)
     ck("check: a reviewed address-take passes, and stops its taker being a "
        "reader", run(_FIX_ROWS, extra="\nvoid Init(void) { Register(One); }\n",
                      addr={"Init One": "# runs later, never inside a callback"}),
