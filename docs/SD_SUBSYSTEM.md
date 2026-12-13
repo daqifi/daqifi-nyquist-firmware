@@ -532,13 +532,47 @@ the rotation window stays short); if it still cannot complete, it terminates the
 fragment with a newline so the damage is **contained to one line**, which the
 companion test's "every line parses" check then reports.
 
-**No per-line `FileSync`.** Lines are appended inside the rotation window that
-#757/#822/#824 spent three issues keeping short; a metadata flush per rotation
-would add SD writes to exactly the window whose cost #924's acceptance criteria
-measure. The close at session end flushes everything. **Consequence, stated:**
-a session ended by power loss or a card yank can leave the manifest short of
-its last line(s). The files it *does* name are still fully described, and
-`SYST:STOR:SD:CRC?` still answers for the ones it does not.
+**No per-line `FileSync` in the rotation window.** Lines are appended inside the
+rotation window that #757/#822/#824 spent three issues keeping short; a metadata
+flush per rotation would add SD writes to exactly the window whose cost #924's
+acceptance criteria measure. So the manifest is synced at the **periodic flush**
+instead (`sd_SyncManifest`, after the data file's own sync succeeds, outside the
+window), and inside the window only when the held-record queue is full, which
+happens only when rotations outpace the periodic flush.
+
+**After a card drop the manifest is resumed and its lost records are written
+again (#1422, operator ruling 2026-12-11).** Before this the manifest reached
+the card only at its close, so a drop lost every record of the session; the
+continuation then found its own manifest shorter than it had written, refused
+it as "not ours", and ended the session the recovery had just saved. Now:
+
+- every record is **held as text** (`manifestPending`, `SD_MANIFEST_PENDING_MAX`
+  = 2 lines) from before it is written until a sync confirms it;
+  `manifestBytesSynced` is the **durable boundary**, always a line end;
+- the ownership gate claims our own closed manifest when it is **no longer**
+  than we wrote;
+- the resume (`sd_ResumeSessionManifest`) appends at the durable boundary, or
+  **truncates back to it** when the file runs past it (a sync that reported
+  failure but landed, or a fragment a successful close persisted), so nothing
+  is written onto a partial line (#1124 r11) and nothing is recorded twice;
+  then it writes the held records again. A manifest missing before anything
+  was durable is created again;
+- records past the queue's capacity are **counted**, and the resume logs
+  `manifest lacks N record(s) lost with the card` rather than presenting the
+  gap as a complete index.
+
+**Kept, and listed for the operator's follow-up rather than removed** (the same
+ruling: swapped-card safety is out of firmware scope): the gate's refusal of an
+owned manifest **longer** than we wrote, and the resume's refusals of a file
+shorter than the durable boundary, longer than we wrote, or missing after
+records became durable. Our own writes and a card drop cannot produce any of
+them, so they exist only against a swapped card or a foreign writer. Each lets
+the session continue; only the later records go unrecorded, and that is logged.
+
+**Consequence, still stated:** a session ended by **power loss** can leave the
+manifest short of the records since the last periodic flush. The files it
+*does* name are still fully described, and `SYST:STOR:SD:CRC?` still answers
+for the ones it does not.
 
 The session's **last** file is recorded by `UNMOUNT_DISK`, not by the rotation
 path (it is never rotated), which is also why a session that never rotates
