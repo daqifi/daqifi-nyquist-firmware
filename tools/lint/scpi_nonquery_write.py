@@ -765,6 +765,24 @@ def _parens_wrap(text, lv_start, closes):
     return True
 
 
+def _declares_local(body, name, is_type):
+    """True when `body` declares `name` itself: `void (*name)(...)` or
+    `Handler name`, i.e. a declarator whose preceding word is a type. A
+    call through `(*name)(...)` or a store `x = name` is not one."""
+    esc = re.escape(name)
+    pats = (r"([A-Za-z_]\w*)[\s*]*\(\s*\*\s*(?:const\s+)?" + esc
+            + r"\s*\)\s*\(",
+            r"([A-Za-z_]\w*)(?:\s*\*|\s+const\b|\s+volatile\b)*\s+\**\s*"
+            + esc + r"\s*[=;,\[)]",
+            r"([A-Za-z_]\w*)\s*\*+\s*" + esc + r"\s*[=;,\[)]")
+    for pat in pats:
+        for m in re.finditer(r"(?<![\w.>$])" + pat, body):
+            w = m.group(1)
+            if w in _C_TYPE_WORDS or is_type(w):
+                return True
+    return False
+
+
 def _word_ending(text, end):
     s = end
     while s >= 0 and (text[s].isalnum() or text[s] in "_$"):
@@ -1120,29 +1138,25 @@ def _param_bounds(code, brace):
     brackets included. `code` keeps `compiler_view` offsets, so the list
     `parameters_before` returns is found at the same place in it.
 
-    Only bounds at the list's own depth: one inside a nested declarator
-    (`void (*f)(char a[(hook = Quiet, 1)])`) is never evaluated, and reading
-    it would let a store that never runs resolve a pointer (#1462 r2)."""
+    EVERY bound, at any depth: `char (a[...])` groups an evaluated one, and
+    telling that from a nested declarator's unevaluated bound needs a
+    declarator model. The cost of reading too many is carried by the
+    callers: see the bound note in build() (#1462 r3)."""
     params = parameters_before(code, brace)
     if not params or "[" not in params:
         return []
     base = code.rfind(params, 0, brace)
     if base < 0:
         return []
-    out, i, depth = [], 0, 0
-    while i < len(params):
-        c = params[i]
-        if c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-        elif c == "[" and depth == 0:
-            close = _match_paren(params, i)
-            if close > i + 1:
-                out.append((base + i + 1, base + close))
-            i = close
-        i += 1
-    return out
+    out, i = [], 0
+    while True:
+        i = params.find("[", i)
+        if i < 0:
+            return out
+        close = _match_paren(params, i)
+        if close > i + 1:
+            out.append((base + i + 1, base + close))
+        i = close + 1
 
 
 _DEFINE = re.compile(
@@ -1248,6 +1262,7 @@ class Graph(object):
     def __init__(self):
         self.bodies = {}        # node -> body text (callees normalised)
         self.segments = {}      # node -> [(relpath, joined offset, length)]
+        self.bound_spans = {}   # node -> [(start, end)] of parameter bounds
         self.params = {}        # node -> positional parameter names
         self.ctx_decl = {}      # node -> names declared `scpi_t` in it
         self.macros = set()
@@ -1284,11 +1299,14 @@ class Graph(object):
                           _param_names(params), ctx)
                 # #1352 (from #1277): a parameter's array bound is an
                 # expression evaluated on entry (`char a[scpi_printf(...)]`),
-                # so each one is read as more of the body. A bound inside a
-                # nested declarator is never evaluated and is not read.
+                # so each one is read as more of the body -- for its CALLS.
+                # A store found in a bound never resolves a pointer
+                # (pointer_targets): `sizeof(hook = Quiet)` and a nested
+                # declarator's bound are never evaluated (#1462 r2, r3). An
+                # unevaluated CALL there is still read, a loud false RED.
                 for b0, b1 in _param_bounds(code, start):
                     self._add(relpath, name, code[b0:b1], b0,
-                              _param_names(params), ctx)
+                              _param_names(params), ctx, bound=True)
             for m in _DEFINE.finditer(view.matchmask):
                 body = normalise_callees(m.group(4), self.is_type)
                 params = (_param_names(m.group(3))
@@ -1308,7 +1326,7 @@ class Graph(object):
             if _SINK.search(body):
                 self.writes.add(node)
 
-    def _add(self, relpath, name, body, start, params, ctx):
+    def _add(self, relpath, name, body, start, params, ctx, bound=False):
         node = (relpath, name)
         # A name defined twice in one file (an #if/#else pair) keeps BOTH
         # bodies, so neither is silently dropped. They are joined by a `;`
@@ -1316,7 +1334,11 @@ class Graph(object):
         # call through `isfinite(n)`, and `foo` + `(x)` as a call of foo.
         if node in self.bodies:
             body, start = ";" + body, start - 1
+        at = len(self.bodies.get(node, ""))
         self.bodies[node] = self.bodies.get(node, "") + body
+        if bound:
+            self.bound_spans.setdefault(node, []).append(
+                (at, len(self.bodies[node])))
         self.segments.setdefault(node, []).append((relpath, start, len(body)))
         if node not in self.params or len(params) > len(self.params[node]):
             self.params[node] = params
@@ -1588,20 +1610,41 @@ class Graph(object):
         (`&name`), is incomplete."""
         body = self.bodies.get(node, "")
         esc = re.escape(name)
-        rhs = []
+        spans = self.bound_spans.get(node, ())
+        rhs, certify = [], True
+        local = None
         # #1352 (from #1277): `(fp) = Writer;` and `((fp)) = ...` store too,
         # but only where the `)`s wrap `fp` itself: in `*Slot(fp) = Quiet;`
         # the store is to what Slot returns, and `fp` is unchanged (#1462 r1).
         for m in re.finditer(r"(?<![\w.>$])" + esc + r"((?:\s*\))*)\s*=(?!=)",
                              body):
-            if _parens_wrap(body, m.start(), m.group(1).count(")")):
-                rhs.append(body[m.end():])
+            closes = m.group(1).count(")")
+            if not _parens_wrap(body, m.start(), closes):
+                continue
+            if any(a <= m.start() < b for a, b in spans):
+                # In a parameter bound: maybe never evaluated (r2, r3).
+                certify = False
+                continue
+            if closes:
+                if local is None:
+                    local = _declares_local(body, name, self.is_type)
+                if not local:
+                    # #1462 r2 ruling: a parenthesised store to a pointer
+                    # NOT declared in this body stays a refusal, as on main.
+                    # Counting it let a store in a dead branch
+                    # (`if (0) { (hook) = Quiet; }`) certify a file-scope
+                    # hook that still holds Writer. A legitimate
+                    # parenthesised store to a file-scope pointer is
+                    # therefore a false RED -- loud, and accepted as such.
+                    certify = False
+                    continue
+            rhs.append(body[m.end():])
         for m in re.finditer(r"\(\s*\*\s*" + esc + r"\s*\)\s*\(", body):
             close = _match_paren(body, m.end() - 1)
             after = re.match(r"\s*=(?!=)", body[close + 1:])
             if after:
                 rhs.append(body[close + 1 + after.end():])
-        targets, complete = set(), bool(rhs)
+        targets, complete = set(), bool(rhs) and certify
         if re.search(r"&\s*" + esc + r"\b", body):
             complete = False
         for text in rhs:
@@ -3106,7 +3149,35 @@ _SELFTEST_1352 = [
         "Quiet, 1)])) { (void)unused; hook(context); }\n"
         + _cb("    Helper(context, 0);"),
         problem="calls through 'hook'"),
-    _r3("1352-control-head-local", "`if (1) (fp) = Writer;` stores to fp",
+    _r3("1352-sizeof-bound-store", "`char a[sizeof(hook = Quiet)]` never "
+        "runs the store: `hook` is still refused, as on main (#1462 r3)",
+        _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Writer;\n"
+        "static void Helper(scpi_t *context, char a[sizeof(hook = Quiet)]) "
+        "{ (void)a; hook(context); }\n"
+        + _cb("    char b[32];\n    Helper(context, b);"),
+        problem="calls through 'hook'"),
+    _r3("1352-grouped-bound", "a sink in a GROUPED array declarator's bound,"
+        " `char (a[scpi_printf(...)])`, is found (#1462 r3)",
+        _AUDIT_REG, _vla_cb('char (a[scpi_printf(context, "x\\n")])'),
+        expect=["SYST:AUDIT"]),
+    _r3("1352-dead-branch-file-scope", "`if (0) { (hook) = Quiet; }` does "
+        "not certify a file-scope `hook = Writer`: refused, as on main "
+        "(#1462 r2 ruling)",
+        _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Writer;\n"
+        + _cb("    if (0) { (hook) = Quiet; }\n    hook(context);"),
+        problem=_HOOK_TO),
+    _r3("1352-file-scope-paren-store-red", "a parenthesised store to a "
+        "FILE-SCOPE pointer is refused even when it is legitimate -- a "
+        "deliberate, loud false RED (#1462 r2 ruling)",
+        _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Quiet;\n"
+        + _cb("    (hook) = Quiet;\n    hook(context);"),
+        problem=_HOOK_TO),
+    _r3("1352-file-scope-paren-beside-plain", "`hook = Quiet; (hook) = "
+        "Writer;` is refused (main was silent: it saw only Quiet)",
+        _AUDIT_REG, _WRITER + "static void (*hook)(scpi_t *) = Quiet;\n"
+        + _cb("    hook = Quiet;\n    (hook) = Writer;\n    hook(context);"),
+        problem=_HOOK_TO),
+    _r3("1352-control-head-local","`if (1) (fp) = Writer;` stores to fp",
         _AUDIT_REG, _WRITER + _cb("    void (*fp)(scpi_t *) = Quiet;\n"
                                   "    if (1) (fp) = Writer;\n"
                                   "    fp(context);"),
