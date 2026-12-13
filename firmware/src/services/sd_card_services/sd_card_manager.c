@@ -1206,6 +1206,82 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
     return 0u;
 }
 
+/* #1474: a GET that fails BEFORE its file is open ends the way #914 made a
+ * failed open end: the error is latched for the issuing transport, then the
+ * reply is terminated. The host gets a terminator AND a SYST:ERR? entry rather
+ * than silence. Before #1474 only the failed open did this; a card that would
+ * not mount, mounted with an unsupported filesystem, or whose drive could not
+ * be selected sent neither, and an untagged GET was left waiting for a marker
+ * that never came (measured on #1474, 3/3).
+ *
+ * One definition so the four sites cannot drift. A no-op unless the mode is
+ * READ; call it before `mode` is cleared. */
+static void sd_get_fail_before_open(int32_t scpiError) {
+    if (gpSDCardSettings == NULL ||
+        gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_READ) {
+        return;
+    }
+    /* #914: LATCH FIRST, THEN send the marker.
+     *
+     * DataReadyCB is not a store -- it drives a real
+     * transport write and yields, and on USB the draining
+     * task OUTRANKS this one (app_USBDeviceTask pri 7 vs
+     * app_SDCardTask pri 5, docs/MCU_REFERENCE.md). With
+     * the latch second, a host that saw the terminator
+     * and immediately asked SYST:ERR? could be answered
+     * "No error" -- marker out, latch not yet written --
+     * which is the #747 signature this fix exists to
+     * remove, reintroduced through a narrower window.
+     * Latching first makes the marker's visibility imply
+     * the error is already recorded.
+     *
+     * ⛔ AN EARLIER REVISION OF THIS PARAGRAPH SAID a host
+     * that pipelines its next command "may see the
+     * '**ERROR:' line ahead of the marker. That is ordering
+     * noise, not loss." BOTH HALVES WERE WRONG, and the
+     * audit found the consequence as a HIGH: there is no
+     * ordering to reason about, because the drain must not
+     * put an "**ERROR:" line on the wire AT ALL. It used
+     * to, and because the drain runs at a command boundary
+     * the line landed immediately before the NEXT
+     * command's response -- prefixing a subsequent
+     * successful SD:GET with error text, which a
+     * marker-delimited receiver stores as file content.
+     * Not noise: corruption, and it needed no pipelining.
+     *
+     * SCPI_DrainDeferredSdError is now queue-only (see its
+     * comment in SCPIInterface.c), so the error reaches the
+     * client through SYSTem:ERR? and the log, never as
+     * bytes in a reply -- which is the project rule this
+     * paragraph had been quietly describing an exception
+     * to. The latch-before-marker ordering above still
+     * matters and is unchanged; binding the push to this
+     * task remains unsafe for the reason
+     * sd_card_manager_LatchAsyncError documents.
+     *
+     * Both operands are read into locals before the call
+     * for the same reason. The #829 claim is still held
+     * here so they cannot change -- but reading them across
+     * a yielding call would make this code's correctness a
+     * fact about #829's timing rather than about itself. */
+    const sd_card_manager_reply_target_t replyTarget =
+            gpSDCardSettings->replyTarget;
+    const uint32_t replyGeneration =
+            gpSDCardSettings->replyGeneration;
+    sd_card_manager_LatchAsyncError(
+            scpiError,
+            replyTarget, replyGeneration);
+    if (gpSDCardSettings->opGetTagValid) {
+        /* fw#1265: a tagged GET answers `#SDGET <tag>`,
+         * an empty block and `FAILED open`, from the one
+         * end-line function. */
+        sd_get_end_before_data(SD_GET_END_OPEN);
+    } else {
+        sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
+                (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
+    }
+}
+
 static int SDCardWrite() {
     int writeLen = -1;
     if (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID) {
@@ -4435,6 +4511,7 @@ void sd_card_manager_ProcessState() {
                             Streaming_SdInterfaceReleased();
                         }
                         gSDCardData.lastOperationSuccess = false;
+                        sd_get_fail_before_open(SD_ASYNC_ERR_MASS_STORAGE);   /* #1474 */
                         gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                         gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
                     } else {
@@ -4462,6 +4539,7 @@ void sd_card_manager_ProcessState() {
                             Streaming_SdInterfaceReleased();
                         }
                         gSDCardData.lastOperationSuccess = false;
+                        sd_get_fail_before_open(SD_ASYNC_ERR_MASS_STORAGE);   /* #1474 */
                         gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                         gSDCardData.discMounted = true;  // Mark mounted so ERROR→UNMOUNT can clean up
                         gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
@@ -4945,6 +5023,14 @@ void sd_card_manager_ProcessState() {
             if (SYS_FS_CurrentDriveSet(SD_CARD_MANAGER_DISK_MOUNT_NAME) == SYS_FS_RES_FAILURE) {
                 /* Error while setting current drive */
                 LOG_E("[%s:%d]Error Setting SD Card drive", __FILE__, __LINE__);
+                /* #1474: a GET is terminated here and disarmed. Other modes
+                 * keep the retry this path has always had: ERROR -> UNMOUNT ->
+                 * INIT re-mounts for a mode still set, which for a terminated
+                 * GET would send the file after its own terminator. */
+                if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ) {
+                    sd_get_fail_before_open(SD_ASYNC_ERR_MASS_STORAGE);
+                    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                }
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
             } else if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_GET_SPACE) {
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_GET_SPACE;
@@ -6559,67 +6645,8 @@ void sd_card_manager_ProcessState() {
                     LOG_E("[%s:%d]Failed to open SD Card file for reading: '%s' (fs err=%d)",
                           __FILE__, __LINE__, gSDCardData.filePath, (int)openFsError);
 
-                    if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ) {
-                        /* #914: LATCH FIRST, THEN send the marker.
-                         *
-                         * DataReadyCB is not a store -- it drives a real
-                         * transport write and yields, and on USB the draining
-                         * task OUTRANKS this one (app_USBDeviceTask pri 7 vs
-                         * app_SDCardTask pri 5, docs/MCU_REFERENCE.md). With
-                         * the latch second, a host that saw the terminator
-                         * and immediately asked SYST:ERR? could be answered
-                         * "No error" -- marker out, latch not yet written --
-                         * which is the #747 signature this fix exists to
-                         * remove, reintroduced through a narrower window.
-                         * Latching first makes the marker's visibility imply
-                         * the error is already recorded.
-                         *
-                         * ⛔ AN EARLIER REVISION OF THIS PARAGRAPH SAID a host
-                         * that pipelines its next command "may see the
-                         * '**ERROR:' line ahead of the marker. That is ordering
-                         * noise, not loss." BOTH HALVES WERE WRONG, and the
-                         * audit found the consequence as a HIGH: there is no
-                         * ordering to reason about, because the drain must not
-                         * put an "**ERROR:" line on the wire AT ALL. It used
-                         * to, and because the drain runs at a command boundary
-                         * the line landed immediately before the NEXT
-                         * command's response -- prefixing a subsequent
-                         * successful SD:GET with error text, which a
-                         * marker-delimited receiver stores as file content.
-                         * Not noise: corruption, and it needed no pipelining.
-                         *
-                         * SCPI_DrainDeferredSdError is now queue-only (see its
-                         * comment in SCPIInterface.c), so the error reaches the
-                         * client through SYSTem:ERR? and the log, never as
-                         * bytes in a reply -- which is the project rule this
-                         * paragraph had been quietly describing an exception
-                         * to. The latch-before-marker ordering above still
-                         * matters and is unchanged; binding the push to this
-                         * task remains unsafe for the reason
-                         * sd_card_manager_LatchAsyncError documents.
-                         *
-                         * Both operands are read into locals before the call
-                         * for the same reason. The #829 claim is still held
-                         * here so they cannot change -- but reading them across
-                         * a yielding call would make this code's correctness a
-                         * fact about #829's timing rather than about itself. */
-                        const sd_card_manager_reply_target_t replyTarget =
-                                gpSDCardSettings->replyTarget;
-                        const uint32_t replyGeneration =
-                                gpSDCardSettings->replyGeneration;
-                        sd_card_manager_LatchAsyncError(
-                                SdAsyncErrorForFsError(openFsError),
-                                replyTarget, replyGeneration);
-                        if (gpSDCardSettings->opGetTagValid) {
-                            /* fw#1265: a tagged GET answers `#SDGET <tag>`,
-                             * an empty block and `FAILED open`, from the one
-                             * end-line function. */
-                            sd_get_end_before_data(SD_GET_END_OPEN);
-                        } else {
-                            sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
-                                    (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
-                        }
-                    }
+                    /* #914 / #1474: latch, then terminate the GET. */
+                    sd_get_fail_before_open(SdAsyncErrorForFsError(openFsError));
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
                 }

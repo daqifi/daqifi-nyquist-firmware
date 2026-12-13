@@ -2304,6 +2304,22 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
+    /* #1474: completed is not the same as listed. The manager signals
+     * completion from its ERROR state too -- a card that would not mount, an
+     * unsupported filesystem, a drive that could not be selected -- with
+     * lastOperationSuccess false, and LIST_DIR itself always sets it true, so
+     * false here means the listing never ran. Answering OK then gave an empty
+     * reply with no marker and no error (#1474, 3/3), which a client cannot
+     * tell from an empty card. SPACe? and DELete already make this check.
+     * No line-state reconcile, unlike the timeout above: LIST_DIR is the only
+     * state that writes listing bytes, and it did not run, so nothing of this
+     * listing reached the wire and the line state is still the truth. */
+    if (!sd_card_manager_GetLastOperationResult()) {
+        LOG_E("SD:LIST? - listing did not run: card not mounted or filesystem unusable\r\n");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
 
     /* #1115: the listing completed and its bytes (ending in one of
      * sd_card_manager.c's SD_LIST_END_OK/INCOMPLETE/FAILED markers, none of
