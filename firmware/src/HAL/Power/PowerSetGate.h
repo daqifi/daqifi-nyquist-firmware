@@ -1,0 +1,67 @@
+#ifndef POWER_SET_GATE_H
+#define POWER_SET_GATE_H
+
+/* #1481: what SYSTem:POWer:STATe <target> may do, given the board's current
+ * power state and the request already pending. Pure, with no includes beyond
+ * the enums, so the host tests run the same function the firmware does.
+ *
+ * WHY. A power-down is applied in two steps: the request is posted
+ * (requestedPowerState = DO_POWER_DOWN) and the power task flips powerState to
+ * STANDBY on its next Power_UpdateState() pass, up to ~1.1 s later. Until that
+ * flip, powerState still reads POWERED_UP, so "already in the requested state"
+ * used to swallow a POW 1 that arrived in the window, and the pending
+ * power-down then ran -- the later command lost, with no error. Measured on fw
+ * 148ed9ee: a POW 1 sent 0-0.5 s after POW 0 was lost 8/8, one at >= 1.0 s held
+ * 6/6. Overwriting the request instead is not safe either: SYST:POW:STAT 0 has
+ * already de-initialised WiFi by then, and only the STANDBY->up edge brings it
+ * back, so the board would stay up with WiFi dead.
+ *
+ * So an up-request (1 or 2) that finds a power-down pending, BEFORE the flip,
+ * is REFUSED (the caller pushes -200): loud instead of lost. This also covers
+ * a power-down posted by the button or low battery. After the flip
+ * (powerState == STANDBY), a pending DO_POWER_DOWN is overwritten exactly as
+ * before -- that path powers up through the STANDBY handler and was measured
+ * to hold. SCPI's own POW 0 additionally waits for the flip before it answers
+ * (POWER_SET_DOWN_WAIT_MS), so SCPI followed by SCPI never meets the window.
+ */
+
+#include "HAL/Power/PowerStates.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Bound on SYST:POW:STAT 0's wait for powerState to read STANDBY, measured
+ * from the post. Power_UpdateState() runs once per second, checked every
+ * ~100 ms (app_PowerAndUITask), so a healthy flip lands within ~1.1 s. */
+#define POWER_SET_DOWN_WAIT_MS 2000u
+
+typedef enum {
+    POWER_SET_APPLY = 0,          /* post the request (and, for 0, wait)    */
+    POWER_SET_NOOP,               /* already there, nothing pending: OK     */
+    POWER_SET_AWAIT_DOWN,         /* 0 while a power-down is already pending:
+                                     post nothing, just wait for the flip   */
+    POWER_SET_REFUSE_DOWN_PENDING /* 1 or 2 while a power-down is pending
+                                     and not yet applied: push -200         */
+} PowerSetDecision;
+
+static inline PowerSetDecision PowerSet_Decide(int target, POWER_STATE state,
+                                               POWER_STATE_REQUEST pending) {
+    const int downPending = (pending == DO_POWER_DOWN) && (state != STANDBY);
+    if (downPending) {
+        return (target == 0) ? POWER_SET_AWAIT_DOWN
+                             : POWER_SET_REFUSE_DOWN_PENDING;
+    }
+    if ((target == 0 && state == STANDBY) ||
+        (target == 1 && state == POWERED_UP) ||
+        (target == 2 && state == POWERED_UP_EXT_DOWN)) {
+        return POWER_SET_NOOP;
+    }
+    return POWER_SET_APPLY;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* POWER_SET_GATE_H */

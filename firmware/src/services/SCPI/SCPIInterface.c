@@ -19,6 +19,7 @@
 //// 3rd Party
 //#include "HAL/NVM/DaqifiSettings.h"
 #include "HAL/Power/PowerApi.h"
+#include "HAL/Power/PowerSetGate.h"
 #include "HAL/UI/UI.h"
 #include "services/DaqifiPB/DaqifiOutMessage.pb.h"
 #include "services/DaqifiPB/NanoPB_Encoder.h"
@@ -1862,6 +1863,29 @@ static scpi_result_t SCPI_GetPowerState(scpi_t * context) {
  * @return 
  */
 
+/* #1481: after SYST:POW:STAT 0 has posted DO_POWER_DOWN, wait (bounded by
+ * POWER_SET_DOWN_WAIT_MS) for the power task to flip powerState to STANDBY, so
+ * the command answers only once a following POW 1 can no longer be swallowed
+ * as "already powered up". The power task (priority 7, 100 ms loop) reaches
+ * that flip in Power_UpdateState()'s common handler taking only the BQ24297
+ * I2C mutex, per transaction (BQ24297.c:459/495); the SCPI dispatch holds
+ * none of it -- only its per-transport ScpiCmdGate flag, which the power task
+ * never touches -- so this yielding wait cannot deadlock it. WiFi is pumped
+ * as in the #400 de-init loop below, because over TCP this runs on
+ * app_WifiTask itself. -> true once STANDBY reads back. */
+static bool SCPI_PowerAwaitStandby(const tPowerData * pPowerData) {
+    const TickType_t start = xTaskGetTickCount();
+    while (pPowerData->powerState != STANDBY) {
+        if ((xTaskGetTickCount() - start) >=
+                pdMS_TO_TICKS(POWER_SET_DOWN_WAIT_MS)) {
+            return false;
+        }
+        wifi_manager_ProcessStateNoTcpRx();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return true;
+}
+
 static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
     int param1;
 
@@ -1879,11 +1903,28 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
         return SCPI_RES_ERR;
     }
 
-    // Check if already in the requested state - no-op if so
-    if ((param1 == 0 && pPowerData->powerState == STANDBY) ||
-        (param1 == 1 && pPowerData->powerState == POWERED_UP) ||
-        (param1 == 2 && pPowerData->powerState == POWERED_UP_EXT_DOWN)) {
-        // Already in requested state, nothing to do
+    // #1481: no-op, refuse, wait, or apply -- see PowerSetGate.h.
+    const PowerSetDecision decision = PowerSet_Decide(
+            param1, pPowerData->powerState, pPowerData->requestedPowerState);
+    if (decision == POWER_SET_NOOP) {
+        return SCPI_RES_OK;
+    }
+    if (decision == POWER_SET_REFUSE_DOWN_PENDING) {
+        // Loud instead of lost: the pending power-down would have run anyway.
+        LOG_E("SYST:POW:STAT %d refused: a power-down is in progress; "
+              "retry once SYST:POW:STAT? reads 0", param1);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    if (decision == POWER_SET_AWAIT_DOWN) {
+        // A power-down (any poster) is already pending: post nothing more,
+        // and answer once it has been applied, as for our own.
+        if (!SCPI_PowerAwaitStandby(pPowerData)) {
+            LOG_E("SYST:POW:STAT 0: power-down still pending after %u ms",
+                  (unsigned)POWER_SET_DOWN_WAIT_MS);
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            return SCPI_RES_ERR;
+        }
         return SCPI_RES_OK;
     }
 
@@ -1957,6 +1998,14 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
             BOARDDATA_POWER_DATA,
             0,
             pPowerData);
+
+    if (param1 == 0 && !SCPI_PowerAwaitStandby(pPowerData)) {
+        // #1481: answer only once the power-down is applied (see above).
+        LOG_E("SYST:POW:STAT 0: power-down still pending after %u ms",
+              (unsigned)POWER_SET_DOWN_WAIT_MS);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
 
     return SCPI_RES_OK;
 }
