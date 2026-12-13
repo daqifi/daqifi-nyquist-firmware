@@ -471,6 +471,23 @@ static uint32_t gSdSessionEndArmSeq = 0U;
  * plain aligned bool -- atomic on PIC32MZ. volatile because the arming task
  * and the SD task are different contexts. */
 static volatile bool gWriteSessionIsStreamingLog = false; /* latched at arm */
+/* #1437: what gWriteSessionIsStreamingLog held when a teardown cleared it.
+ *
+ * A teardown (an update with mode NONE) clears the latch in the arm critical
+ * section of sd_UpdateSettingsImpl, and only afterwards copies the new
+ * settings, mode included, OUTSIDE it. So by the time OPEN_FILE's #782 check
+ * sees the teardown (mode != WRITE), the latch already reads false -- and
+ * over WiFi SCPI (priority 2, below this task's 5) the SD task can even run
+ * between those two writes. The mid-open abort path asks "was THIS session a
+ * streaming log?" to decide whether the part it keeps needs its header, and
+ * the live latch cannot answer that.
+ *
+ * Set in the SAME critical section that clears the latch (OR, so a second
+ * teardown cannot erase it), and reset by every WRITE-mode update, so it only
+ * ever describes the session now ending. Read only on the abort path, as
+ * `latch || this`, inside the #782 critical section. Same rails as the latch:
+ * plain aligned bool, #409-scrubbed at init. */
+static volatile bool gStreamingLogAtTeardown = false;
 /* #981: TEST/BENCH HOOK -- force the NEXT real SD write to fail, once.
  *
  * WHY THIS EXISTS. Every accounting path in this file that runs when a write
@@ -626,6 +643,33 @@ static volatile bool gFailNextWrite = false;
  * test-and-clear under a critical section, scrubbed on every reset, USB-only
  * to arm, LOG_E on arm, disarm and fire. */
 static volatile bool gFailNextSessionWrite = false;
+
+/* #1437: SYST:STOR:SD:FAILNext 4 -- hold the next ROTATION open, so a test can
+ * land a teardown inside it deterministically.
+ *
+ * The defect it exists to test (a STOP that lands while a rotation's new file
+ * is being opened) is a timing race: on the bench it reproduced in 3 of 3 runs
+ * in one directory configuration and 0 of 5 in others. Armed, the next
+ * rotation open of a live WRITE session pauses AFTER SYS_FS_FileOpen has
+ * returned a valid handle and BEFORE the #782 check that detects a teardown,
+ * for at most SD_FAILNEXT_ROTATION_HOLD_MS, polling every
+ * SD_FAILNEXT_ROTATION_POLL_MS. It ends early the moment the session's mode
+ * stops being WRITE, so a STOP sent inside it is seen by the #782 check
+ * exactly as a STOP that arrives during a slow open would be.
+ *
+ * THE BUS IS NOT HELD. The SD driver takes SPI exclusive use per request and
+ * releases it when the request completes (DRV_SDSPI_SPIExclusiveAccess in
+ * drv_sdspi_driver_interface.c); SYS_FS_FileOpen has returned, so no SD request
+ * is in flight. The pause only stops this task pumping DRV_SDSPI_Tasks, which
+ * has nothing queued; the WINC keeps the bus. SYST:DIAG:SPIBus:STATs? shows it
+ * (ExclusiveHeld, SdHoldsBus, RejExclusive).
+ *
+ * Same rails as the other arms: one-shot test-and-clear under a critical
+ * section, scrubbed on every reset, USB-only to arm, LOG_E on arm, disarm and
+ * fire. Its own flag, so neither other arm's consume site changes. */
+static volatile bool gFailNextHoldRotationOpen = false;
+#define SD_FAILNEXT_ROTATION_HOLD_MS  10000U
+#define SD_FAILNEXT_ROTATION_POLL_MS  10U
 
 /* #824: what a sd_UpdateSettingsImpl() caller is doing. See the three public
  * wrappers in sd_card_manager.h for why this is a parameter and not something
@@ -2009,6 +2053,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * it exists for. Runs pre-scheduler with interrupts off; no critical
      * section needed. */
     gWriteSessionIsStreamingLog = false;
+    gStreamingLogAtTeardown = false;  /* #1437: same #409 scrub */
     gSdRotating = false;
     /* #924: same #409 reasoning, and OUTSIDE the isInitDone guard for the same
      * reason the two above are. gSDCardData lands in its own .bss.gSDCardData
@@ -2052,6 +2097,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * flag. Scrubbed here, a reset of any kind disarms it. */
     gFailNextWrite = false;
     gFailNextSessionWrite = false;  /* #1031: same #409 scrub */
+    gFailNextHoldRotationOpen = false;  /* #1437: same #409 scrub */
 
     static bool isInitDone = false;
     if (!isInitDone) {
@@ -2457,6 +2503,20 @@ static const char* sd_ListDirTarget(const sd_card_manager_settings_t* cfg) {
         return cfg->opDirectory;
     }
     return cfg->directory;
+}
+
+/* #1437: close the rotation window but KEEP what it buffered, for an abort
+ * whose new file opened: UNMOUNT_DISK's drain writes it to that file. Same
+ * mutex ordering as sd_AbandonRotationWindow below, for the same reason: a
+ * writer that takes the mutex after this sees the flag false and refuses, so
+ * nothing lands in the ring after the count. */
+static void sd_EndRotationWindowKeepingBuffer(void) {
+    SD_TakeMutexDebug(gSDCardData.wMutex, "end_rotation_keep");
+    gSdRotating = false;
+    size_t buffered = CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf);
+    xSemaphoreGive(gSDCardData.wMutex);
+    LOG_I("[SD] rotation open torn down after the open succeeded: kept %u "
+          "buffered byte(s) for the teardown drain", (unsigned)buffered);
 }
 
 static void sd_AbandonRotationWindow(const char* why) {
@@ -6075,6 +6135,41 @@ void sd_card_manager_ProcessState() {
                             (SYS_FS_FILE_OPEN_WRITE_PLUS));
                 }
 
+                /* #1437: SYST:STOR:SD:FAILNext 4 -- see gFailNextHoldRotationOpen.
+                 * Only a ROTATION open that succeeded consumes the arm: the
+                 * session's first open is not the case under test, and an
+                 * invalid handle takes the failed-open path below unchanged. */
+                bool holdThisOpen = false;
+                if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
+                    taskENTER_CRITICAL();
+                    if (gFailNextHoldRotationOpen && gSdRotating) {
+                        gFailNextHoldRotationOpen = false;
+                        holdThisOpen = true;
+                    }
+                    taskEXIT_CRITICAL();
+                }
+                if (holdThisOpen) {
+                    LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 4 consumed - "
+                          "rotation open held up to %u ms. NOT a card fault.",
+                          (unsigned)SD_FAILNEXT_ROTATION_HOLD_MS);
+                    const TickType_t holdStart = xTaskGetTickCount();
+                    /* mode is a 32-bit aligned field: one plain read is
+                     * atomic, and the #782 check below re-reads it under its
+                     * critical section, so nothing is decided here. */
+                    while (((xTaskGetTickCount() - holdStart)
+                            < pdMS_TO_TICKS(SD_FAILNEXT_ROTATION_HOLD_MS))
+                           && (gpSDCardSettings->mode
+                               == SD_CARD_MANAGER_MODE_WRITE)) {
+                        vTaskDelay(pdMS_TO_TICKS(SD_FAILNEXT_ROTATION_POLL_MS));
+                    }
+                    /* log_budget: max=8 -- "timeout" or "teardown" */
+                    LOG_E("[SD] TEST HOOK FAILNext 4 hold ended after %lu ms "
+                          "(%s)", (unsigned long)pdTICKS_TO_MS(
+                                  xTaskGetTickCount() - holdStart),
+                          (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE)
+                          ? "timeout" : "teardown");
+                }
+
                 /* #782: a teardown may have landed while this open was in
                  * flight. SCPI (pri 7) preempts this task (pri 5), and
                  * sd_card_manager_UpdateSettings() tears the session down by
@@ -6137,8 +6232,16 @@ void sd_card_manager_ProcessState() {
                  * write (sessionWriteIssued), and data exists only once the
                  * encoder has run and rebuilt it -- so the previous session's
                  * header cannot land here (#1224 audit r2). */
+                /* #1437: on the abort path the live latch has already been
+                 * cleared by the teardown that caused the abort, so "was this
+                 * session a streaming log" is the latch OR what the teardown
+                 * recorded when it cleared it (gStreamingLogAtTeardown). The
+                 * path that is not aborting reads exactly what it always did. */
                 bool openNeedsStreamHeader = (gSdRotating || resumedAfterError)
-                                          && gWriteSessionIsStreamingLog;
+                        && (openAborted
+                            ? (gWriteSessionIsStreamingLog
+                               || gStreamingLogAtTeardown)
+                            : gWriteSessionIsStreamingLog);
                 /* #1124 r11: and snapshot the latch ON ITS OWN, for the #924
                  * manifest gate further down.
                  *
@@ -6164,8 +6267,14 @@ void sd_card_manager_ProcessState() {
                 }
                 taskEXIT_CRITICAL();
 
-                if (openAborted) {
-                    /* Deliberately do NOT close here. DEINIT -> UNMOUNT_DISK
+                if (openAborted
+                        && (gSDCardData.fileHandle == SYS_FS_HANDLE_INVALID)) {
+                    /* #1437: this arm is now for an abort with NO file: the
+                     * #1124 policy refusal, or a teardown during an open that
+                     * failed. An abort whose open SUCCEEDED is handled below
+                     * it, and keeps the buffered bytes for the file it has.
+                     *
+                     * Deliberately do NOT close here. DEINIT -> UNMOUNT_DISK
                      * runs next and is the single owner of closing this
                      * handle: it drains, closes, and invalidates in one
                      * place. Closing here meant reasoning about UNMOUNT's
@@ -6187,9 +6296,9 @@ void sd_card_manager_ProcessState() {
                      * the new file's header and some samples by the time we
                      * get here.
                      *
-                     * Those bytes are unrecoverable -- the session is being
-                     * torn down and there is no handle to write them to -- but
-                     * they must not vanish silently. Count them as SD drops so
+                     * On THIS arm those bytes are unrecoverable -- the session
+                     * is being torn down and there is no handle to write them
+                     * to -- but they must not vanish silently. Count them as SD drops so
                      * they appear in SdDroppedBytes like any other SD loss,
                      * and reset the buffer so the next session starts clean
                      * rather than inheriting a partial file's header. */
@@ -6229,10 +6338,31 @@ void sd_card_manager_ProcessState() {
                     break;
                 }
 
-                /* State is already WRITE_TO_FILE from the block above, so
-                 * IsWriteReady() is true from here on. Nothing else writes
-                 * this handle: WRITE_TO_FILE runs on THIS task, so the header
-                 * written below is guaranteed to be the file's first bytes. */
+                if (openAborted) {
+                    /* #1437: a teardown landed while this open was in flight,
+                     * and the open SUCCEEDED. The file exists and its handle
+                     * is valid, and DEINIT -> UNMOUNT_DISK, which runs next,
+                     * drains wCirbuf into that handle and closes it with its
+                     * manifest line. So the bytes the encoder buffered during
+                     * the rotation window are NOT unrecoverable here, and
+                     * discarding them (what this path used to do) left a
+                     * 0-byte part and counted the tail as SD loss.
+                     *
+                     * Close the rotation window WITHOUT resetting the buffer,
+                     * then fall through to the success arm's own steps --
+                     * fresh per-file accounting and the stream header -- so the
+                     * part UNMOUNT finishes starts with its header and carries
+                     * an exact record. currentProcessState is DEINIT, set by
+                     * the critical section above, so IsWriteReady() stays
+                     * false and the only writer of this handle is this task. */
+                    sd_EndRotationWindowKeepingBuffer();
+                }
+
+                /* State is already WRITE_TO_FILE from the block above (or
+                 * DEINIT on the #1437 abort path), so nothing but THIS task
+                 * writes this handle: WRITE_TO_FILE and UNMOUNT_DISK both run
+                 * here, and the header written below is guaranteed to be the
+                 * file's first bytes. */
                 gSDCardData.totalBytesFlushPending = 0;
                 /* #924: arm this file's byte counter and running CRC in the
                  * same breath, through SdManifest_FreshFileAccounting (also
@@ -6410,7 +6540,13 @@ void sd_card_manager_ProcessState() {
                      * its #924 shape) -- a benchmark arms via the plain-write
                      * wrapper, so the latch is false at arm time and the
                      * snapshot carries that false forward unchanged. */
-                    if (openIsStreamingLog
+                    /* #1437: not on the abort path. A rotation's manifest is
+                     * already open, so UNMOUNT_DISK records this part there;
+                     * creating or resuming one now, during a teardown, is new
+                     * work that this change does not take on. */
+                    if (openAborted) {
+                        /* nothing: see above */
+                    } else if (openIsStreamingLog
                         && !gSDCardData.manifestOpenAttempted) {
                         gSDCardData.manifestOpenAttempted = true;
                         sd_OpenSessionManifest();
@@ -8110,7 +8246,16 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
         } else if (arm == SD_WRITE_ARM_PLAIN) {
             gWriteSessionIsStreamingLog = false;
         } else if (pSettings->mode == SD_CARD_MANAGER_MODE_NONE) {
+            /* #1437: keep what is being cleared, in this same section. */
+            gStreamingLogAtTeardown = gStreamingLogAtTeardown
+                                      || gWriteSessionIsStreamingLog;
             gWriteSessionIsStreamingLog = false;
+        }
+        /* #1437: a WRITE-mode update starts a session, so the record of the
+         * last one's teardown no longer applies. (After the chain above, not
+         * before it: a WRITE update never takes its NONE arm.) */
+        if (pSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
+            gStreamingLogAtTeardown = false;
         }
         /* ⛔ #1124 / RULING V=A: CONSUME THE OVERWRITE AUTHORISATION HERE.
          *
@@ -8581,6 +8726,14 @@ void sd_card_manager_SetFailNextSessionWrite(bool arm) {
 
 bool sd_card_manager_FailNextSessionWriteArmed(void) {
     return gFailNextSessionWrite;
+}
+
+void sd_card_manager_SetFailNextHoldRotationOpen(bool arm) {
+    gFailNextHoldRotationOpen = arm;
+}
+
+bool sd_card_manager_FailNextHoldRotationOpenArmed(void) {
+    return gFailNextHoldRotationOpen;
 }
 
 bool sd_card_manager_FailNextWriteArmed(void) {
