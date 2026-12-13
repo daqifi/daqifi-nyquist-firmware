@@ -199,6 +199,13 @@ extern "C" {
      * re-enter the parser. This touches no read state. */
     void UsbCdc_PumpWrite(void);
 
+    /* #1385: true while a DTR 0 -> 1 edge (a new opener, fw#1361) is latched
+     * and not yet serviced. READ-ONLY: it does not clear the latch, so the
+     * full reopen recovery still runs between commands, where fw#1361 put it
+     * (UsbCdc_ServiceReopenEdge). It lets a pumped wait inside a command stop
+     * producing output for an opener that is gone. */
+    bool UsbCdc_ReopenEdgePending(void);
+
     /**
      * Indicates whether USB is up and active
      */

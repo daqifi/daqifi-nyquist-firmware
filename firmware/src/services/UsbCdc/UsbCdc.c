@@ -1663,6 +1663,13 @@ void UsbCdc_PumpWrite(void) {
     (void)UsbCdc_BeginWrite(&gRunTimeUsbSttings);
 }
 
+bool UsbCdc_ReopenEdgePending(void) {
+    /* #1385: the latch is a volatile bool written by the CDC event handler
+     * and cleared only by UsbCdc_ServiceReopenEdge; an aligned bool read is
+     * atomic here, and a stale false only delays the caller by one poll. */
+    return gRunTimeUsbSttings.dtrOpenEdge;
+}
+
 /* fw#1361 item 4: a new opener (DTR 0 -> 1). Abort a USB SD transfer still
  * running for the previous opener, drop that session's in-flight write and
  * the bytes queued behind it, so the new opener starts clean instead of
@@ -1723,8 +1730,10 @@ static void UsbCdc_ReopenRecover(UsbCdcData_t* client) {
  * dropped, before this task sends any of it. It is
  * deliberately not acted on inside a command: a handler that is still running
  * (a pumped SD:LISt?, or a GET before it arms) would carry on after the
- * recovery. The cost is that a USB SD:LISt? still running at the reopen keeps
- * sending its listing until its handler returns (behaviour main has too). */
+ * recovery. A USB SD:LISt? still running at the reopen used to keep sending
+ * its listing until its handler returned; since #1385 its pumped wait reads
+ * this latch (UsbCdc_ReopenEdgePending), marks the reply abandoned and stops
+ * pumping, and the recovery below still runs when the handler returns. */
 static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;
