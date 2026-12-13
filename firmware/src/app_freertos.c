@@ -164,6 +164,7 @@ extern void CrashCapture_Init(void);   /* #552/#1190 crash record: validate, cle
 #define USB_TRANSFER_MAX_RETRIES        10000U   // Maximum retry attempts (10 second timeout at 1ms per retry)
 
 static void app_SystemInit();
+static void app_LogResetCause(void);
 static void app_USBDeviceTask(void* p_arg);
 static void app_WifiTask(void* p_arg);
 static void app_SDCardTask(void* p_arg);
@@ -1064,7 +1065,73 @@ static DaqifiSettingsUpdateDecision BootLoadOrFactoryDefaultFn(
     return DAQIFI_SETTINGS_UPDATE_SAVE;
 }
 
+/* #1464: the RCON status flags that this boot logs and then clears. VREGS
+ * (bit 8) is a control bit, not a status flag, so it is deliberately not in
+ * this mask (PIC32 FRM DS60001118H, Register 7-1). */
+#define APP_RCON_STATUS_MASK ((uint32_t)(RCON_RESET_CAUSE_POR | RCON_RESET_CAUSE_BOR | \
+        RCON_RESET_CAUSE_IDLE | RCON_RESET_CAUSE_SLEEP | RCON_RESET_CAUSE_WDTO | \
+        RCON_RESET_CAUSE_DMTO | RCON_RESET_CAUSE_SWR | RCON_RESET_CAUSE_EXTR | \
+        RCON_RESET_CAUSE_CMR | RCON_RESET_CAUSE_BCFGFAIL | RCON_RESET_CAUSE_BCFGERR))
+
+/**
+ * #1464: log why this boot happened, once, in SYST:LOG?, then clear the
+ * flags so the next boot's value means something.
+ *
+ * RCON flags are set by hardware and can only be cleared by software, and
+ * BOR is also set by a POR (FRM DS60001118H, Register 7-1, notes 2-3). The
+ * FRM asks for them to be cleared after reading (sections 7.3.10 and 7.4.3);
+ * nothing in this firmware cleared them before, so the first boot after an
+ * update can show flags left by several earlier resets.
+ *
+ * On a bootloader-linked image the USB bootloader reads and clears SWR
+ * before it jumps here (Bootloader_Initialize, bootloader.c), so a software
+ * reset arrives with no flag set. The other flags reach the application.
+ *
+ * LOG_E because every module boots at ERROR level, so it is the only level
+ * SYST:LOG? shows by default (docs/LOGGING.md); the boot factory-cal notice
+ * uses it for the same reason. IDLE and SLEEP are wake flags, not reset
+ * causes: they are cleared with the rest and appear only in the hex.
+ */
+static void app_LogResetCause(void) {
+    static const struct {
+        uint32_t mask;
+        const char *name;
+    } causes[] = {
+        { RCON_RESET_CAUSE_POR, "POR" },  { RCON_RESET_CAUSE_BOR, "BOR" },
+        { RCON_RESET_CAUSE_EXTR, "EXTR" }, { RCON_RESET_CAUSE_SWR, "SWR" },
+        { RCON_RESET_CAUSE_WDTO, "WDTO" }, { RCON_RESET_CAUSE_DMTO, "DMTO" },
+        { RCON_RESET_CAUSE_CMR, "CMR" },
+        { RCON_RESET_CAUSE_BCFGFAIL, "BCFGFAIL" },
+        { RCON_RESET_CAUSE_BCFGERR, "BCFGERR" },
+    };
+    const uint32_t rcon = (uint32_t)RCON_ResetCauseGet() & APP_RCON_STATUS_MASK;
+    char names[48];   /* all nine names with separators: 47 bytes + NUL */
+    size_t used = 0;
+
+    names[0] = '\0';
+    for (size_t i = 0; i < sizeof(causes) / sizeof(causes[0]); i++) {
+        if ((rcon & causes[i].mask) != 0U) {
+            int n = snprintf(names + used, sizeof(names) - used, "%s%s",
+                             (used != 0U) ? " " : "", causes[i].name);
+            if (n < 0 || (size_t)n >= sizeof(names) - used) {
+                break;   /* cannot happen with the sizes above; stay bounded */
+            }
+            used += (size_t)n;
+        }
+    }
+    /* log_budget: max=47 -- the nine names above, space-separated */
+    LOG_E("Reset cause: %s (RCON 0x%08lX)",
+          (used != 0U) ? names : "none flagged", (unsigned long)rcon);
+    /* Clear only the flags just read: a flag set after the read survives
+     * for the next boot instead of being lost. */
+    if (rcon != 0U) {
+        RCON_ResetCauseClear((RCON_RESET_CAUSE)rcon);
+    }
+}
+
 void app_SystemInit() {
+    /* #1464: first, so the line is logged even if a later step hangs. */
+    app_LogResetCause();
     // #347 / #350: init the shared SCPI response-buffer mutex before any
     // transport creates its SCPI context or dispatches a callback.
     SCPI_ResponseBuf_Init();
