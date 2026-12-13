@@ -5,8 +5,9 @@ Before the fix, CRC, GET, LISt?, BENCHmark, DELete, FORmat and SPACe? all armed
 in STANDBY. app_SDCardTask parks in WAIT_POWER_UP and pumps nothing, so a
 waiting command sat out its timeout (LISt? measured 10.1 s) and answered -200,
 and the DEINIT the arm stored read as busy, so SD:ENAble 0 was refused until
-power-up. GET, CRC and FORmat return OK without waiting, so theirs stayed armed
-and would run at the next power-up, unasked.
+power-up. GET, CRC and FORmat return OK without waiting: a GET armed in STANDBY
+answered OK, delivered nothing (then or after power-up), and left the same
+busy state.
 
 Neither app_freertos.c nor sd_card_manager.c is host-compilable, so this check
 does two things, as check_1362_standby_deinit.py does.
