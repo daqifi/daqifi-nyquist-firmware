@@ -48,7 +48,15 @@ Rows:
      saw it): the service drops and counts the bytes, and only the next
      open counts UsbReopenAborts.
 
-Wiring (static, on the CDC event handler's SET_CONTROL_LINE_STATE case):
+Wiring (static):
+  WAITS every loop whose body steps through UsbCdc_WriteWaitStep checks
+        UsbCdc_WaitSeesDtrEdge(client) before the step (keyed on the step
+        helper, so a wait added later is covered).
+  Out of scope, disclosed: UsbCdc_ResizeWriteBuffer's and the SCPI buffer
+        re-partition's 1-tick waits for the DMA to finish before a buffer
+        swap (#486). Their timeout aborts the swap, so "stop at an edge" is
+        not their meaning; the armed transfer stays inside #1472's bound.
+On the CDC event handler's SET_CONTROL_LINE_STATE case:
   EDGE  the fall stores `dtrFell = true` and the rise `dtrOpenEdge = true`;
   WAKE  UsbCdc_WakeUsbTask() is called inside `if (dtrEdge)`, AFTER the
         last CDC-state store of the case and BEFORE USB_DEVICE_ControlStatus,
@@ -317,9 +325,51 @@ RISE_RE = re.compile(r"if\s*\(\s*dtrWasLow\s*&&\s*dtrNowHigh\s*\)\s*\{\s*"
                      r"gRunTimeUsbSttings\s*\.\s*dtrOpenEdge\s*=\s*true\s*;\s*dtrEdge\s*=\s*true\s*;\s*\}")
 
 
+STEP_CALL_RE = re.compile(r"\bUsbCdc_WriteWaitStep\s*\(")
+STEP_DEF_RE = re.compile(r"^static\s+void\s+UsbCdc_WriteWaitStep\s*\(", re.M)
+LOOP_RE = re.compile(r"\b(while|for)\s*\(")
+SEES_RE = re.compile(r"\bUsbCdc_WaitSeesDtrEdge\s*\(\s*client\s*\)")
+
+
+def check_waits(code):
+    """WAITS: every loop that steps through UsbCdc_WriteWaitStep (a USB write
+    wait) calls UsbCdc_WaitSeesDtrEdge(client) in that loop's body BEFORE the
+    step -- so a wait added later cannot sleep through an edge. Keyed on the
+    step helper, not on function names: a new wait uses the helper."""
+    probs = []
+    d = STEP_DEF_RE.search(code)
+    if d is None:
+        return ["WAITS: UsbCdc_WriteWaitStep is not defined"]
+    def_end = code.index("{", d.end()) + len(brace_body(code, d.end()))
+    sites = [m.start() for m in STEP_CALL_RE.finditer(code)
+             if not (d.start() <= m.start() < def_end)]
+    if not sites:
+        return ["WAITS: no UsbCdc_WriteWaitStep call site found"]
+    for pos in sites:
+        best = None
+        for lm in LOOP_RE.finditer(code, 0, pos):
+            try:
+                i = code.index("{", lm.end())
+                body = brace_body(code, lm.end())
+            except ValueError:
+                continue
+            if i < pos < i + len(body) and (best is None or i > best[0]):
+                best = (i, body)
+        line = code.count("\n", 0, pos) + 1
+        if best is None:
+            probs.append("WAITS: the wait step at line %d is in no loop" % line)
+            continue
+        i, body = best
+        head = body[:pos - i]
+        if not SEES_RE.search(head):
+            probs.append("WAITS: the wait loop stepping at line %d does not check "
+                         "UsbCdc_WaitSeesDtrEdge(client) before the step" % line)
+    return probs
+
+
 def check_wiring(usb_src, others):
     code = strip_comments(usb_src.replace("\r\n", "\n"))
-    probs = []
+    probs = check_waits(code)
     m = CASE_RE.search(code)
     if m is None:
         return ["EDGE: no SET_CONTROL_LINE_STATE case"]
@@ -388,6 +438,11 @@ MUTANTS = [
     ("the pumped wait's check ignores a fall",
      "    if (!gRunTimeUsbSttings.dtrOpenEdge && !gRunTimeUsbSttings.dtrFell) {\n        return false;\n    }\n    bool aborted = sd_card_manager_AbortUsbReply();",
      "    if (!gRunTimeUsbSttings.dtrOpenEdge) {\n        return false;\n    }\n    bool aborted = sd_card_manager_AbortUsbReply();"),
+    ("WaitForWrite checks the edge only AFTER its step (the model cannot see this)",
+     [("        if (UsbCdc_WaitSeesDtrEdge(client)) {   /* fw#1490 */\n            return false;\n        }\n        if (client->state != USB_CDC_STATE_PROCESS) {\n            return false;\n        }\n        // #525: this loop was UNBOUNDED",
+       "        if (client->state != USB_CDC_STATE_PROCESS) {\n            return false;\n        }\n        // #525: this loop was UNBOUNDED"),
+      ("        UsbCdc_WriteWaitStep(notified, pdMS_TO_TICKS(5));\n",
+       "        UsbCdc_WriteWaitStep(notified, pdMS_TO_TICKS(5));\n        if (UsbCdc_WaitSeesDtrEdge(client)) {\n            return false;\n        }\n")], None),
     ("the handler never wakes the task",
      "                UsbCdc_WakeUsbTask();\n            }\n\n            USB_DEVICE_ControlStatus",
      "            }\n\n            USB_DEVICE_ControlStatus"),
@@ -403,11 +458,15 @@ MOVE_ANCHOR = "            pUsbCdcDataObject->controlLineStateData.dtr = control
 
 
 def mutate(src, old, new):
+    """One edit, or with `new` None, `old` is a list of (old, new) applied in
+    order -- a mutant that MOVES a statement is two edits."""
     nl = "\r\n" if "\r\n" in src else "\n"
-    o, n = old.replace("\n", nl), new.replace("\n", nl)
-    if src.count(o) != 1:
-        raise ValueError("mutant anchor found %d times: %r" % (src.count(o), old[:70]))
-    return src.replace(o, n)
+    for o, n in (old if new is None else [(old, new)]):
+        o, n = o.replace("\n", nl), n.replace("\n", nl)
+        if src.count(o) != 1:
+            raise ValueError("mutant anchor found %d times: %r" % (src.count(o), o[:70]))
+        src = src.replace(o, n)
+    return src
 
 
 def run_mutants(usb_src, others):
@@ -461,7 +520,7 @@ def main():
         print("check-1490: " + p)
     if not probs:
         print("check-1490: a DTR edge ends a USB-task write wait and cancels the "
-              "armed transfer there (EDGE, WAKE, model rows 1-9)")
+              "armed transfer there (WAITS, EDGE, WAKE, model rows 1-9)")
     return 1 if probs else 0
 
 
