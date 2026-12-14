@@ -108,6 +108,26 @@ _Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,
                "a split counter past 9999 outgrows SD_OPERAND_SPLIT_SUFFIX_MAX");
 _Static_assert(SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX,
                "SdOperand.h name limit != SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX");
+_Static_assert(SD_OPERAND_DIR_MAX == SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX,
+               "SdOperand.h directory limit != SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX");
+_Static_assert(SD_OPERAND_ROOTED_MAX + 1u < SD_CARD_MANAGER_FILE_PATH_LEN_MAX,
+               "a rooted operand (#1387) must fit the manager's path buffer");
+
+/* #1387: the path a READ / COMPUTE_CRC / DELETE opens -- opFile under the
+ * configured directory, or, when the SCPI site resolved a "/<path>" operand
+ * (opRooted), opFile itself, from the card root. One function for the three
+ * modes so the two construction sites cannot disagree. Returns snprintf's
+ * result; the caller checks it for truncation. */
+static int sd_OperandPath(char *out, size_t outLen,
+                          const sd_card_manager_settings_t *cfg)
+{
+    if (cfg->opRooted) {
+        return snprintf(out, outLen, "%s", cfg->opFile);
+    }
+    return snprintf(out, outLen, "%.*s/%s",
+                    (int)SdManifest_CanonicalDirLen(cfg->directory),
+                    cfg->directory, cfg->opFile);
+}
 /* Advancing a bucket costs a DirectoryMake + a CountDirEntries that is itself
  * bounded to MAX_DIR_FILES entries (~2 sectors for a full bucket), so one
  * advance is a few milliseconds.
@@ -4872,7 +4892,7 @@ void sd_card_manager_ProcessState() {
                  * device writes; a logging name stays at the SD:FILE limit. */
                 bool fileValid = strlen(opName) > 0 &&
                                 strlen(opName) <= (isTransientOp
-                                        ? (size_t)SD_OPERAND_MAX
+                                        ? SdOperand_Limit(gpSDCardSettings->opRooted)
                                         : (size_t)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
 
                 // LIST and FORMAT modes don't need a filename
@@ -5738,9 +5758,10 @@ void sd_card_manager_ProcessState() {
                     /* Remedy FIRST: Logger truncates the TAIL at 125 B
                      * (Logger.c), so the actionable half must survive a long
                      * name. 62 fixed bytes + a 53-byte name = 115 worst case
-                     * (#1386: an operand name is up to SD_OPERAND_MAX). */
-                    /* log_budget: max=53 -- SD_OPERAND_MAX (opFile; file is 40) */
-                    LOG_E("[SD1124] notafile '%s' ends in a separator",
+                     * (#1386: an operand name is up to SD_OPERAND_MAX).
+                     * #1387: a rooted operand can reach SD_OPERAND_ROOTED_MAX,
+                     * so the name is cut at 53 to keep that worst case. */
+                    LOG_E("[SD1124] notafile '%.53s' ends in a separator",
                           nameOperand);
                     gSDCardData.writeRefuseReason = SD_REFUSE_NAME_NOT_A_FILE;
                     gSDCardData.lastOperationSuccess = false;
@@ -7057,9 +7078,9 @@ void sd_card_manager_ProcessState() {
                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
                 // READ/CRC: construct filename directly from settings (no splitting).
                 // #724: open the transient operand (opFile), not the logging target.
-                snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
-                        (int)SdManifest_CanonicalDirLen(gpSDCardSettings->directory),
-                        gpSDCardSettings->directory, gpSDCardSettings->opFile);
+                /* #1387: from the card root when the operand was "/<path>". */
+                (void)sd_OperandPath(gSDCardData.filePath,
+                        SD_CARD_MANAGER_FILE_PATH_LEN_MAX, gpSDCardSettings);
                 LOG_D("[SD] Opening file for read: '%s'\r\n", gSDCardData.filePath);
 
                 gSDCardData.fileHandle = SYS_FS_FileOpen(gSDCardData.filePath,
@@ -7205,10 +7226,10 @@ void sd_card_manager_ProcessState() {
                  * was correct the whole time -- it just propagated to nothing.
                  * That is the empirical case against fixing each construction
                  * site on its own, and the reason it is now one accessor. */
-                size_t dirLen = SdManifest_CanonicalDirLen(gpSDCardSettings->directory);
                 // #724: delete the transient operand (opFile), not the logging target.
-                int pathLen = snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
-                        (int)dirLen, gpSDCardSettings->directory, gpSDCardSettings->opFile);
+                // #1387: from the card root when the operand was "/<path>".
+                int pathLen = sd_OperandPath(gSDCardData.filePath,
+                        SD_CARD_MANAGER_FILE_PATH_LEN_MAX, gpSDCardSettings);
 
                 // Validate path was not truncated
                 if (pathLen < 0 || pathLen >= (int)SD_CARD_MANAGER_FILE_PATH_LEN_MAX) {

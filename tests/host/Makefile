@@ -256,7 +256,12 @@ SD1124_TOK_POLICY := alias authpath exists mfstname nonascii notafile notours ou
 # counters, which is what this ledger expects of a well-formed new site.
 # 10 -> 8 at #1367: the foreign scan's two joins left with it
 # (sd_ScanOneDirectory's manifest path and r30's sd_ScanBaseAndNameSubdir).
-SD1124_CANON := 8
+# 8 -> 7 at #1387: the READ/CRC and the DELETE operand joins, two copies of the
+# same "%.*s/%s" over `directory` and `opFile`, became ONE, sd_OperandPath(),
+# which also builds the root-anchored form. Both counters move together (-1
+# join, -1 accessor call -- see SD1124_ACC): a merge of two canonical sites, not
+# a site leaving the accessor.
+SD1124_CANON := 7
 # ⛔⛔ r22: THE TWO COUNTERS NOW LEGITIMATELY DIVERGE, and that needs saying
 # out loud because this ledger's whole premise was that they move TOGETHER --
 # "a new site moving only ONE of them is the defect this pin exists to catch".
@@ -289,7 +294,9 @@ SD1124_CANON := 8
 # directory and formats nothing from it -- the r22 class, accessor +1, joins
 # +0. The named-target path beside it is built by generateFilename, already
 # one of the counted canonical joins.
-SD1124_ACC   := 9
+# 9 -> 8 at #1387: the two operand joins became one sd_OperandPath() -- the
+# same merge as SD1124_CANON's 8 -> 7, accessor -1 with join -1.
+SD1124_ACC   := 8
 
 # #981 (post-audit): compiles and RUNS the ENTIRE real SDCardWrite() --
 # signature through closing brace, extracted verbatim from $(SD_MANAGER_SRC)
@@ -862,9 +869,11 @@ $(BENCHREP1336_BIN): test_1336_bench_report.c test_framework.h $(FW_UTIL)/SdBenc
 # copy fails the build instead of testing a stale rule. The test then checks
 # that every name the device can write is accepted.
 # check_1386_operand_wiring.py runs in the recipe and pins that the three sites
-# compare against SD_OPERAND_MAX after the directory strip and before the path
-# rules and the opFile copy, that GET's refusal pushes -224, that opFile and the
-# manager's INIT check use SD_OPERAND_MAX, and the constant asserts.
+# compare against SdOperand_Limit(rooted) after the operand resolution and before
+# the path rules and the opFile copy, that GET's refusal pushes -224, that opFile
+# and the manager's INIT check use the rooted-aware limit, and the constant
+# asserts. #1387 extends both: the test checks the root-anchored "/<path>" form,
+# and the pin checks how opRooted is written and used (its R rows).
 OPERAND1386_BIN := run_1386_tests
 OPERAND1386_GEN := gen_1386_names.h
 OPERAND1386_DGEN := gen_1386_defs.h
@@ -877,6 +886,7 @@ OPERAND1386_DEFS := '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_SPLIT_FILES' \
                     '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_DIR_FILES' \
                     '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_BUCKET' \
                     '$(OPERAND1386_HDR):SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX' \
                     '$(OPERAND1386_HDR):SD_CARD_MANAGER_BUCKET_PREFIX'
 
 $(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand.h $(FW_UTIL)/SdManifest.h check_1386_operand_wiring.py ../../firmware/src/services/SCPI/SCPIStorageSD.c $(SD_MGR_SRC) $(OPERAND1386_HDR) $(RECIPES)
@@ -3577,15 +3587,21 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# generateFilename() (canonical "%.*s/" join) and SdManifest_CanonicalDirLen(),
 	@# whose length SdPartGuard_Check only COMPARES. CLASSIFICATION: both
 	@# callee-canonicalised, the sd_EnterBucket class. No raw join is formed.
+	@# 26 -> 24 at #1387: the READ/CRC and DELETE operand joins read the
+	@# configured directory twice each (once into SdManifest_CanonicalDirLen(),
+	@# once as the "%.*s/" operand) -- 4 reads; they became ONE sd_OperandPath(),
+	@# which reads cfg->directory the same two ways -- 2 reads. CLASSIFICATION:
+	@# the ordinary canonicalisation-DEPENDENT join, routed through the accessor.
+	@# Its root-anchored arm reads no directory at all: it formats opFile alone.
 	@# CLASSIFICATION: the rest are the ordinary canonicalisation-DEPENDENT
 	@# join shape, already routed through SdManifest_CanonicalDirLen(). A NET
 	@# would let a future edit add one read and drop an unrelated one unseen,
 	@# which is the one thing a count ledger exists to notice.
 	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
 	    | grep -oE '(gpSDCardSettings|cfg)->(directory|opDirectory)' | wc -l`; \
-	 test "$$n" -eq 26 \
+	 test "$$n" -eq 24 \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) now has $$n raw reads of ->directory /"; \
-	       echo "       ->opDirectory, not the 26 classified in this recipe (#1124)."; \
+	       echo "       ->opDirectory, not the 24 classified in this recipe (#1124)."; \
 	       echo "       The canonicalisation invariant is about every USE, not just"; \
 	       echo "       every join: a read can reach a callee that neither joins nor"; \
 	       echo "       canonicalises, and no join-keyed check sees it. (Until r13 the"; \

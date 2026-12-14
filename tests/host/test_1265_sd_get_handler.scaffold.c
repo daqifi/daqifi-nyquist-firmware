@@ -81,6 +81,7 @@ typedef struct {
     char directory[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1];
     char file[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
     char opFile[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];
+    bool opRooted;           /* #1387 */
     uint32_t opGetTag;
     bool opGetTagValid;
 } sd_card_manager_settings_t;
@@ -151,6 +152,14 @@ STUB bool SD_ValidatePathParam(const char *p, size_t n, bool isFileName) { (void
 STUB const char *SD_StripConfiguredDir(const char *p, size_t *n, const char *dir) {
     (void)n; (void)dir;
     return p;
+}
+/* #1387: the rooted-operand resolution. The scaffold keeps ONE limit for both
+ * forms; the real rooted limit and rules are test_1386_sd_operand.c's. */
+STUB bool SdOperand_IsRooted(const char *p, size_t n) { return p != NULL && n > 0u && p[0] == '/'; }
+STUB size_t SdOperand_Limit(bool rooted) { (void)rooted; return SD_OPERAND_MAX; }
+STUB const char *SD_ResolveOperand(const char *p, size_t *n, const char *dir, bool *rooted) {
+    *rooted = false;
+    return SD_StripConfiguredDir(p, n, dir);
 }
 STUB bool SD_StreamingIsLive(void) { return gStreamLive; }
 STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) { (void)c; (void)cmd; gClaims++; return true; }
