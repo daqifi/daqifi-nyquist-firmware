@@ -24,6 +24,7 @@
 #include "services/DaqifiPB/NanoPB_Encoder.h"
 //#include "Util/StringFormatters.h"
 #include "Util/SpiBusHealth.h"
+#include "Util/AdcDiagStale.h"
 #include "app_freertos.h"   /* #589 app_SDCard_SpiOwnedByWifi (reaches here
                               * transitively via PowerApi.h -> definitions.h;
                               * named explicitly so it does not depend on that) */
@@ -1368,8 +1369,9 @@ static scpi_result_t SCPI_SysInfoTextGet(scpi_t * context) {
             if (lastDiagTick > 0) {
                 uint32_t ageTicks = xTaskGetTickCount() - lastDiagTick;
                 uint32_t ageSec = ageTicks / configTICK_RATE_HZ;
-                // Show stale indicator if data is older than 2 seconds
-                if (ageSec >= 2) {
+                // Show the stale line when the snapshot is stale by age; the
+                // threshold is shared with SYSTem:DIAGnostic:ADC? (#1485).
+                if (AdcDiag_IsStale((long)ageSec, false)) {
                     StreamingRuntimeConfig *pStrmCfg = BoardRunTimeConfig_Get(
                             BOARDRUNTIME_STREAMING_CONFIGURATION);
                     bool diagOff = pStrmCfg->Running && !pStrmCfg->OnboardDiagEnabled;
@@ -10795,7 +10797,9 @@ static const char* SCPI_DiagAdcChannelName(uint8_t channelId)
 // comma-separated NAME=VOLTS pairs, terminated by AGE=<seconds since last diag
 // scan> and STALE=<0|1>. Per the "inform on stale data" principle we never hide
 // values — staleness is surfaced via AGE/STALE rather than an error. STALE=1
-// when a scan-armed OBDiag=0 stream is freezing the monitoring channels.
+// when the values are not current (AdcDiag_IsStale, #1485): no scan since
+// boot, an OBDiag=0 stream freezing the monitoring channels, or a last scan
+// ADC_DIAG_STALE_AGE_SEC or more old -- as in standby, where no scan runs.
 static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
 {
     AInArray* pAInConfig = BoardConfig_Get(BOARDCONFIG_AIN_CHANNELS, 0);
@@ -10835,8 +10839,9 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
     if (lastDiagTick > 0) {
         ageSec = (long)((xTaskGetTickCount() - lastDiagTick) / configTICK_RATE_HZ);
     }
-    bool stale = (pStreamCfg != NULL) && pStreamCfg->Running &&
-                 !pStreamCfg->OnboardDiagEnabled;
+    bool diagFrozen = (pStreamCfg != NULL) && pStreamCfg->Running &&
+                      !pStreamCfg->OnboardDiagEnabled;
+    bool stale = AdcDiag_IsStale(ageSec, diagFrozen);
     if (len < (int)sizeof(out)) {
         len += snprintf(out + len, sizeof(out) - (size_t)len,
                         "%sAGE=%ld,STALE=%d",
