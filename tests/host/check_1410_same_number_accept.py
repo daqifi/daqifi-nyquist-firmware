@@ -33,7 +33,9 @@ SERVER = os.path.join(SRC, "wifi_tcp_server.c")
 MANAGER = os.path.join(SRC, "wifi_manager.c")
 SIGS = ("void wifi_tcp_server_PublishAccepted(",
         "void wifi_tcp_server_CloseClientSocket(",
-        "bool wifi_tcp_server_AdmitAccepted(")
+        "bool wifi_tcp_server_AdmitAccepted(",
+        "bool wifi_tcp_server_TakeAdoptedLatchedAbort(",   # #1418
+        "void wifi_tcp_server_NoteRecvData(")              # #1418
 SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
 
 DECIDE = "    adopt = (held >= 0 && held == sock);\n"
@@ -132,6 +134,35 @@ MUTANTS = (
      SECTION,
      TAKE + SECTION_END + "    if (adopt) gpServerData->acceptAdopted++;\n",
      "an_adoption_is_counted_inside_the_critical_section"),
+    # #1418: the latched-abort skip's arming and its one chance.
+    ("skip_armed_on_a_fresh_accept_too",
+     "    gLatchedAbortExpected = adopt && (socketDaqifiRecvPendingAtAccept(sock) == 0U);",
+     "    gLatchedAbortExpected = (socketDaqifiRecvPendingAtAccept(sock) == 0U);",
+     "an_accept_into_an_empty_slot_inherits_nothing"),
+    ("skip_armed_when_a_receive_was_outstanding",
+     "(socketDaqifiRecvPendingAtAccept(sock) == 0U)",
+     "(socketDaqifiRecvPendingAtAccept(sock) != 2U)",
+     "an_adoption_whose_predecessor_had_a_receive_outstanding_arms_nothing"),
+    ("skip_any_error_status",
+     "(status == SOCK_ERR_CONN_ABORTED) &&",
+     "(status <= 0) &&",
+     "only_conn_aborted_is_skipped_and_any_other_reply_disarms"),
+    ("skip_not_disarmed_after_a_chance",
+     "    gLatchedAbortExpected = false;   // one chance only, taken or not\n",
+     "    if (take) gLatchedAbortExpected = false;\n",
+     "only_conn_aborted_is_skipped_and_any_other_reply_disarms"),
+    ("skip_for_any_socket",
+     "           (sock == gpServerData->client.clientSocket);",
+     "           (sock >= 0);",
+     "the_skip_is_only_for_the_held_number"),
+    ("data_does_not_disarm",
+     "    gLatchedAbortExpected = false;   // aligned store: atomic",
+     "    (void) 0;",
+     "data_first_disarms_the_skip"),
+    ("skip_counted_outside_the_section",
+     "    if (take) {\n        gpServerData->adoptLatchedAbortSkips++;   // STATS:CLEar zeroes it from SCPI\n    }\n    taskEXIT_CRITICAL();\n",
+     "    taskEXIT_CRITICAL();\n    if (take) {\n        gpServerData->adoptLatchedAbortSkips++;\n    }\n",
+     "the_skip_is_counted_inside_the_critical_section"),
 )
 
 # The accept handler must route every accept through AdmitAccepted and keep no

@@ -785,7 +785,22 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 gStateMachineContext.pTcpServerContext->client.readBufferLength = pRecvMessage->s16BufferSize;
                 gStateMachineContext.pTcpServerContext->client.lastActivityTick = xTaskGetTickCount(); // #663: RX activity resets the idle clock
                 gTcpRxPending = true;
+                wifi_tcp_server_NoteRecvData();   // #1418
 
+            } else if ((NULL != pRecvMessage) &&
+                       wifi_tcp_server_TakeAdoptedLatchedAbort(socket, pRecvMessage->s16BufferSize)) {
+                // #1418: the predecessor's reset, reported to this client's
+                // first receive. The driver cleared its pending flag on this
+                // reply; the same recv() call as the accept arm. A re-arm that
+                // fails would leave nothing pending -- no data and no reset
+                // would ever be reported, and only the idle watchdog would
+                // free the slot -- so close instead, as before #1418.
+                LOG_I("TCP: adopted sock=%d's first receive aborted; taken as the old "
+                      "connection's reset, re-armed once (#1418)", (int)socket);
+                if (recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {
+                    LOG_E("TCP: #1418 re-arm failed; closing the adopted client");
+                    wifi_tcp_server_CloseClientSocket();
+                }
             } else {
                 LOG_E("[%s:%d]Error Socket MSG Recv", __FILE__, __LINE__);
                 wifi_tcp_server_CloseClientSocket();
