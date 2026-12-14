@@ -3626,7 +3626,45 @@ typedef struct {
      * between two steps; see that function's header. */
     uint32_t               stopGenAtBuild;
     bool                   stopActiveAtBuild;
+    /* #1492: the TCP client that issued the sweep, when one did. Its stream
+     * output is bound to this connection (wifi_tcp_server_BindStream), and
+     * once the connection is gone every later arm is refused and an
+     * observation in progress is discarded, so the sweep ends instead of
+     * running on -- holding the WiFi task -- for a client that left. A
+     * USB-issued sweep has issuerTcp false and none of this applies. */
+    bool                   issuerTcp;
+    uint32_t               issuerGeneration;
 } FindStepBasis;
+
+/* #1492: the issuing TCP client has left (disconnected, timed out, or its slot
+ * was taken by another client). Two aligned volatile loads, no blocking, so it
+ * is safe inside a critical section. Never true for a USB-issued sweep. */
+static inline bool FindIssuerGone(const FindStepBasis* basis) {
+    return basis->issuerTcp &&
+           !wifi_tcp_server_ConnIsCurrent(basis->issuerGeneration);
+}
+
+/* #1492: how often a dwell looks for its issuer leaving. A soak dwell is 60 s;
+ * without this the sweep would notice only between steps, holding the WiFi
+ * task -- and so every later client's commands -- for up to a minute. */
+#define FIND_ISSUER_POLL_MS     100u
+
+/* #1492: wait `ticks`, in slices of at most FIND_ISSUER_POLL_MS, and return
+ * true as soon as the issuer is gone (the rest of the wait is skipped). */
+static bool FindWaitWhileIssuerPresent(const FindStepBasis* basis,
+                                       TickType_t ticks) {
+    const TickType_t slice = (pdMS_TO_TICKS(FIND_ISSUER_POLL_MS) > 0)
+                           ? pdMS_TO_TICKS(FIND_ISSUER_POLL_MS) : 1;
+    while (ticks > 0) {
+        const TickType_t d = (ticks < slice) ? ticks : slice;
+        vTaskDelay(d);
+        ticks -= d;
+        if (FindIssuerGone(basis)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /* #1201: FindMeasureStep's own tentative forward declarations of
  * gStreamStopGen/gStreamStopsActive USED TO BE HERE, and are gone because it
@@ -3757,7 +3795,10 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     bool inputsGone = false;
     bool stopInFlight = false;
     bool stopRequested = false;
+    bool issuerLeft = false;
     taskENTER_CRITICAL();
+    /* #1492: the issuing TCP client is gone -- nothing to arm for. */
+    issuerLeft = FindIssuerGone(basis);
     /* #938: same three-way split SCPI_StartStreamingClaimed uses -- see
      * gStreamStopsActive's declaration below for why all three terms are
      * each needed. The two PINNED terms are the SWEEP's, not this step's:
@@ -3820,7 +3861,8 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
          * the more actionable of the two statements. */
         inputsGone = (selNow == 0u);
     }
-    if (!cfgBusy && !mappingMoved && !inputsGone && !stopRequested) {
+    if (!cfgBusy && !mappingMoved && !inputsGone && !stopRequested &&
+        !issuerLeft) {
         cfg->ClockPeriod = periodCycles - 1;
         cfg->Frequency = (uint64_t)freq;
         cfg->IsEnabled = true;
@@ -3828,7 +3870,8 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     taskEXIT_CRITICAL();
     /* #868/#891/#938: this step armed nothing on any of the four refusals, so
      * every "did WE arm it?" test below is this rather than cfgBusy alone. */
-    const bool armRefused = cfgBusy || mappingMoved || inputsGone || stopRequested;
+    const bool armRefused = cfgBusy || mappingMoved || inputsGone || stopRequested ||
+                            issuerLeft;
     /* Only pump the state machine if we actually armed -- on the refused path
      * Streaming_UpdateState() would Streaming_Stop() a concurrent session. */
     if (!armRefused) {
@@ -3854,9 +3897,14 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
              * fired at all it is reported as the cause, even when cfgBusy/
              * mappingMoved/inputsGone also happen to be true, because it is
              * the one deliberate operator instruction of the four. */
-            *outStopRequested = stopRequested;
+            /* #1492: an issuer that left takes precedence, and queues no
+             * error: the TCP transport's error queue now serves the NEXT
+             * client, which must not read this sweep's -200. */
+            *outStopRequested = stopRequested && !issuerLeft;
             LOG_E("WIFI:FIND %u Hz: arm refused - %s", (unsigned)freq,
-                  stopRequested
+                  issuerLeft
+                      ? "the TCP client that issued this sweep is gone (#1492)"
+                      : stopRequested
                       ? (stopInFlight ? "a stop is still in flight on the other transport (#938/#861)"
                                       : "a stop was issued and completed after this sweep began (#938/#861)")
                       : cfgBusy ? "a streaming config change is in flight (#847)"
@@ -3928,13 +3976,16 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     // Prime to steady state, THEN zero the pool high-water mark so the dwell's
     // peak reflects this rate (not the priming transient).  Observe across the
     // dwell; the pool's running-max captures the peak whenever it occurs.
-    vTaskDelay(pdMS_TO_TICKS(FIND_SETTLE_MS));
+    /* #1492: the settle and the dwell wait in slices and stop early once
+     * the issuing TCP client is gone; the observation is then discarded below. */
+    bool issuerLeftInDwell =
+        FindWaitWhileIssuerPresent(basis, pdMS_TO_TICKS(FIND_SETTLE_MS));
     AInSampleList_PoolResetMaxUsed();
     uint32_t occMax = 0;   // WiFi-ring high-water mark across the dwell
     TickType_t stepTicks = pdMS_TO_TICKS(obsMs) / FIND_OCC_SAMPLES;  // convert then divide — less truncation (Qodo)
     if (stepTicks == 0) stepTicks = 1;   // never busy-spin on a zero-tick delay (Qodo)
-    for (uint32_t i = 0; i < FIND_OCC_SAMPLES; i++) {
-        vTaskDelay(stepTicks);
+    for (uint32_t i = 0; i < FIND_OCC_SAMPLES && !issuerLeftInDwell; i++) {
+        issuerLeftInDwell = FindWaitWhileIssuerPresent(basis, stepTicks);
         uint32_t occ = wifi_tcp_server_GetCircularBufferAvailable();
         if (occ > occMax) occMax = occ;
     }
@@ -4036,6 +4087,17 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
      * produced data the reply reports, and a sweep stopped during its first
      * dwell produced none. Spelled out because the discrepancy with the issue
      * is deliberate rather than an oversight. */
+    /* #1492: read at the same point as the stop -- after the last statistic
+     * and the teardown, before the verdict -- and ahead of it, for the arm's
+     * reason: no queued error once the issuer is gone. */
+    if (issuerLeftInDwell || FindIssuerGone(basis)) {
+        LOG_E("WIFI:FIND %u Hz: observation discarded - issuing TCP client left (#1492)",
+              (unsigned)freq);
+        *outStopRequested = false;
+        *outStartFailed = true;
+        *outKBps = 0;
+        return false;   // not "saturated" -- see *outStartFailed
+    }
     if (stopAfterObs) {
         /* log_budget: max=61 -- both candidate strings below are exactly 61
          * bytes, and the prefix with a 10-digit uint32 freq is 49, so the
@@ -4238,8 +4300,11 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // #939: with no client, a sweep whose climb steps score clean soaks until the
     // transport auto-stop (#1072), up to 12 times, holding the sending port for
     // ~12 min (measured). A TCP caller is its own client, so it passes. This sees
-    // a socket, not a reader: a client that stops reading or leaves mid-sweep is
-    // not caught.
+    // a socket, not a reader. A TCP caller that leaves mid-sweep -- or stops
+    // reading until the write timeout drops it -- is caught by #1492 below (the
+    // sweep ends at its next check, and its stream never reaches a later
+    // client); a USB caller's sweep still runs on for whichever TCP client holds
+    // the slot.
     if (!wifi_tcp_server_HasActiveClient()) {
         SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: connect a TCP client first");
         return SCPI_RES_ERR;
@@ -4301,6 +4366,11 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
          * its claim). */
         .stopGenAtBuild    = pinnedStopGen,
         .stopActiveAtBuild = pinnedStopActive,
+        /* #1492: the issuer, not the current connection -- see
+         * wifi_tcp_server_GetIssuerGeneration. */
+        .issuerTcp         = wifi_tcp_server_ContextIsTcp(context),
+        .issuerGeneration  = wifi_tcp_server_ContextIsTcp(context)
+                             ? wifi_tcp_server_GetIssuerGeneration() : 0u,
     };
     {
         Streaming_BuildChannelMapping(pBoardConfig, (const AInRuntimeArray*)pRtAin);
@@ -4324,6 +4394,13 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+    }
+
+    /* #1492: from here to the restore below no stream byte reaches any client
+     * but the issuer. Bound inside the session claim, before the first arm;
+     * released at the one exit below, after the last teardown. */
+    if (basis.issuerTcp) {
+        wifi_tcp_server_BindStream(basis.issuerGeneration);
     }
 
     uint32_t lastGoodHz = 0;
@@ -4490,6 +4567,12 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // false here (FindMeasureStep stops streaming each step); Frequency/
     // ClockPeriod are restored so the finder leaves no side effect on a
     // subsequent no-arg SYST:STR:START (Qodo #521).
+    /* #1492: every step has torn its stream down by now (each FindMeasureStep
+     * clears IsEnabled before it returns), so the stream is device-wide again
+     * for whatever runs next. */
+    if (basis.issuerTcp) {
+        wifi_tcp_server_UnbindStream();
+    }
     Streaming_SetBenchmarkMode(savedBenchmark);
     Streaming_SetTestPattern(savedPattern);
     StreamFreq_Set(cfg, savedFrequency);

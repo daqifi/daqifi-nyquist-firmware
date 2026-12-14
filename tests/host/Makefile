@@ -2218,6 +2218,18 @@ $(POWERSET1481_BIN): test_1481_power_set_gate.c test_framework.h \
                      $(POWERSET1481_HDR) $(RECIPES)
 	$(CC) $(CFLAGS) -I../../firmware/src -o $(POWERSET1481_BIN) test_1481_power_set_gate.c
 
+# #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
+# bound to the issuer's connection, the sweep ends once it leaves, and no
+# error is queued for the next client. Reads the real source.
+.PHONY: check-1492-find-issuer-binding
+check-1492-find-issuer-binding: check_1492_find_issuer_binding.py \
+                                ../../firmware/src/services/SCPI/SCPIInterface.c \
+                                ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
+                                ../../firmware/src/services/wifi_services/wifi_manager.c $(RECIPES)
+	@python3 check_1492_find_issuer_binding.py --self-test >/dev/null \
+	  || { python3 check_1492_find_issuer_binding.py --self-test; exit 1; }
+	@python3 check_1492_find_issuer_binding.py
+
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
                              ../../firmware/src/services/SCPI/SCPIInterface.c \
@@ -9231,7 +9243,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1492-find-issuer-binding
 	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)

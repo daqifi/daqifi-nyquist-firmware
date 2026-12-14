@@ -3534,7 +3534,9 @@ size_t wifi_manager_GetWriteBuffFreeSize() {
 }
 
 size_t wifi_manager_WriteToBuffer(const char* pData, size_t len) {
-    return wifi_tcp_server_WriteBuffer(pData, len);
+    /* #1492: the stream writer, which honours a FINd? sweep's binding to the
+     * TCP client that issued it. Unbound it is wifi_tcp_server_WriteBuffer. */
+    return wifi_tcp_server_WriteStream(pData, len);
 }
 
 // #382 sub-bug 1: periodically reconcile STA_CONNECTED with chip reality.

@@ -393,6 +393,24 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len);
  */
 size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len);
 
+/**
+ * #1492: the device-wide stream writer. Unbound (the default), it is
+ * wifi_tcp_server_WriteBuffer: the stream goes to whichever client holds the
+ * slot. Bound with wifi_tcp_server_BindStream, it is
+ * wifi_tcp_server_WriteBufferFor that generation: a stream that belongs to one
+ * connection -- a SYSTem:STReam:WIFI:FINd? sweep a TCP client issued -- is
+ * never handed to a later client, and returns 0 once its issuer is gone.
+ */
+size_t wifi_tcp_server_WriteStream(const char* data, size_t len);
+
+/** #1492: bind the stream to `generation` until wifi_tcp_server_UnbindStream.
+ *  Call only while no stream is running (the binder holds the session claim),
+ *  so the streaming task never sees the pair change under a write. */
+void wifi_tcp_server_BindStream(uint32_t generation);
+
+/** #1492: release wifi_tcp_server_BindStream; the stream is device-wide again. */
+void wifi_tcp_server_UnbindStream(void);
+
 /** #598: true when the given SCPI context is the WiFi TCP console's. */
 bool wifi_tcp_server_ContextIsTcp(const scpi_t* context);
 
