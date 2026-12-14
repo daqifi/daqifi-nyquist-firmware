@@ -10,8 +10,9 @@ three left in the AUTO setters). The fields the setters change are written in
 place, so the call has no job to do.
 
 There is no legitimate caller left, so the pin is simple: the id never appears
-as BoardData_Set's first argument in firmware/src (comments stripped; vendor
-trees excluded). A new caller that genuinely copies a SEPARATE struct in would
+as BoardData_Set's first argument in any .c or .h under firmware/src
+(comments stripped; vendor trees excluded). Headers count: an inline helper
+in BoardData.h wrapping the call would otherwise evade it (fw#1496 r1). A new caller that genuinely copies a SEPARATE struct in would
 have to update this check, which is the point: it must show that the power
 task cannot be mid-update when it does.
 
@@ -40,8 +41,12 @@ def calls(text):
     return [code.count('\n', 0, m.start()) + 1 for m in CALL_RE.finditer(code)]
 
 
+SUFFIXES = ('.c', '.h')
+
+
 def sources():
-    for p in sorted(ROOT.rglob('*.c')):
+    for p in sorted(q for q in ROOT.rglob('*') if q.suffix in SUFFIXES
+                    and q.is_file()):
         rel = p.relative_to(ROOT)
         if rel.parts and rel.parts[0] in EXCLUDE:
             continue
@@ -71,12 +76,18 @@ def self_test():
         ok = got == want
         bad += not ok
         print('%-4s %-45s -> %r' % ('ok' if ok else 'FAIL', label, got))
-    # The scan must actually reach the file the callers lived in.
-    seen = {str(rel) for _, rel in sources()}
-    reach = 'services/SCPI/SCPIInterface.c' in seen
-    bad += not reach
-    print('%-4s %-45s -> %r' % ('ok' if reach else 'FAIL',
-                                 'the scan covers SCPIInterface.c', reach))
+    # The scan must actually reach the file the callers lived in, and the
+    # header an inline wrapper would most naturally live in (fw#1496 r1).
+    seen = {rel.as_posix() for _, rel in sources()}
+    for must in ('services/SCPI/SCPIInterface.c', 'state/data/BoardData.h'):
+        reach = must in seen
+        bad += not reach
+        print('%-4s %-45s -> %r' % ('ok' if reach else 'FAIL',
+                                     'the scan covers ' + must, reach))
+    vendor = any(rel.parts[0] in EXCLUDE for _, rel in sources())
+    bad += vendor
+    print('%-4s %-45s -> %r' % ('ok' if not vendor else 'FAIL',
+                                 'no vendor tree is scanned', not vendor))
     return bad
 
 
