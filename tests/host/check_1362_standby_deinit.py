@@ -12,7 +12,7 @@ does two things.
 BEHAVIOUR. It extracts the REAL sd_ArmNeedsDeinit() from sd_card_manager.c and
 the REAL app_SDCard_PowerAllowsSd() from app_freertos.c (balanced braces;
 hash_function.extract for the first), compiles both against the REAL enums (sd_card_manager_mode_t
-from sd_card_manager.h, POWER_STATE from PowerApi.h, parsed out of those
+from sd_card_manager.h, POWER_STATE from PowerStates.h, parsed out of those
 headers), and runs every case: each mode x idle x powered for the decision, and
 each power state plus a NULL power record for the predicate. Each behaviour
 mutant must then fail a named case.
@@ -56,7 +56,7 @@ SDMGR = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.c")
 SDMGR_H = os.path.join(SRC, "services", "sd_card_services", "sd_card_manager.h")
 APP_C = os.path.join(SRC, "app_freertos.c")
 APP_H = os.path.join(SRC, "app_freertos.h")
-POWER_H = os.path.join(SRC, "HAL", "Power", "PowerApi.h")
+POWER_H = os.path.join(SRC, "HAL", "Power", "PowerStates.h")  # #1481: moved from PowerApi.h
 
 DECIDE = "sd_ArmNeedsDeinit"
 PRED = "app_SDCard_PowerAllowsSd"

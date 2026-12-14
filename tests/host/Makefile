@@ -406,6 +406,14 @@ REPLYBUF_BIN := run_1098_tests
 # whole board/driver graph). No UUT copy, no stubs, and NOT $(INCLUDES).
 JSONESC_BIN := run_json_escape_tests
 
+# #1481: SYST:POW:STAT 1 during a pending power-down. PowerSetGate.h has no
+# Harmony includes, so the REAL decision is compiled here and compared against
+# the old early return row by row; check-1481-power-set-wiring pins that
+# SCPI_SetPowerState (not host-buildable) acts on each outcome.
+POWERSET1481_BIN := run_1481_power_set_gate
+POWERSET1481_HDR := ../../firmware/src/HAL/Power/PowerSetGate.h \
+                    ../../firmware/src/HAL/Power/PowerStates.h
+
 # #1480: Util/LogChunk.h, the word-split that sd_card_manager_LogWriteRefusal()
 # uses to log a refusal reason longer than Logger's 125-byte ceiling. Pure
 # header, compiled directly; no UUT copy, no stubs.
@@ -1003,7 +1011,7 @@ $(SINGLE1434_BIN): check_1434_singleend_mask.py check_1427_mask_width_wiring.py 
 # and pins the call site and the SD task's use of the predicate (W1-W4).
 STANDBY1362_BIN := run_1362_tests
 
-$(STANDBY1362_BIN): check_1362_standby_deinit.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(SD_MANAGER_SRC) $(FW_SVC)/sd_card_services/sd_card_manager.h $(APP_FREERTOS_SRC) ../../firmware/src/app_freertos.h $(FW_HAL)/Power/PowerApi.h $(RECIPES)
+$(STANDBY1362_BIN): check_1362_standby_deinit.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(SD_MANAGER_SRC) $(FW_SVC)/sd_card_services/sd_card_manager.h $(APP_FREERTOS_SRC) ../../firmware/src/app_freertos.h $(FW_HAL)/Power/PowerStates.h $(RECIPES)
 	python3 check_1362_standby_deinit.py --out $(STANDBY1362_BIN)
 
 # #1439: an SD operation must not be ARMED while the device is not powered
@@ -2205,6 +2213,18 @@ $(EVICT996_BIN): test_996_csv_eviction_permanence.c test_framework.h \
 	@python3 check_996_eviction_permanence.py >/dev/null \
 	  || { python3 check_996_eviction_permanence.py; exit 1; }
 	$(CC) $(CFLAGS) -o $(EVICT996_BIN) test_996_csv_eviction_permanence.c
+
+$(POWERSET1481_BIN): test_1481_power_set_gate.c test_framework.h \
+                     $(POWERSET1481_HDR) $(RECIPES)
+	$(CC) $(CFLAGS) -I../../firmware/src -o $(POWERSET1481_BIN) test_1481_power_set_gate.c
+
+.PHONY: check-1481-power-set-wiring
+check-1481-power-set-wiring: check_1481_power_set_wiring.py \
+                             ../../firmware/src/services/SCPI/SCPIInterface.c \
+                             $(POWERSET1481_HDR) $(RECIPES)
+	@python3 check_1481_power_set_wiring.py --self-test >/dev/null \
+	  || { python3 check_1481_power_set_wiring.py --self-test; exit 1; }
+	@python3 check_1481_power_set_wiring.py
 
 $(JSONESC_BIN): test_json_string_escape.c test_framework.h $(FW_SVC)/JSON_StringEscape.h $(RECIPES)
 	$(CC) $(CFLAGS) -I$(FW_SVC) -o $(JSONESC_BIN) test_json_string_escape.c
@@ -9210,7 +9230,9 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
-     $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring
+     $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
+     $(POWERSET1481_BIN) check-1481-power-set-wiring
+	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
 	./$(WIFI881_BIN)
@@ -9911,6 +9933,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 
 clean:
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
+	rm -f $(POWERSET1481_BIN)
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
