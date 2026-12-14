@@ -8908,12 +8908,32 @@ bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
      * so not pumping also keeps the common path single-task. */
     const bool toUsb = (gpSDCardSettings == NULL) ||
                        (gpSDCardSettings->replyTarget != SD_CARD_REPLY_WIFI_TCP);
+    /* #1385: the only caller is SD:LISt? (SCPI_StorageSDListDir). Over USB it
+     * runs on app_USBDeviceTask, which services a reopen (fw#1361) only
+     * between commands, so before this a listing kept flowing to a NEW opener
+     * for as long as this wait pumped. Once a reopen edge is latched,
+     * UsbCdc_ReopenAbandonInCommand() marks the reply abandoned (the mark
+     * fw#1361's recovery sets for a running LIST: the producer's DataReadyCB
+     * loop checks it on every attempt and the walk unwinds on the abort it
+     * requests, so the listing ends and this wait completes) and drops the
+     * previous opener's queued and in-flight bytes at once, and this wait
+     * stops pumping. Dropping only at the recovery, after the handler
+     * returned, let the in-flight write reach the new opener (bench: 1024 B
+     * per cycle). The latch is left for the recovery, which still runs when
+     * this command returns. A success return does NOT check the latch -- an
+     * edge in the slice the listing completes in would be missed here -- so
+     * the caller re-checks it after this returns true (SCPI_StorageSDListDir,
+     * audit r2). */
+    bool pump = toUsb;
     const TickType_t start = xTaskGetTickCount();
     for (;;) {
         if (xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice) == pdTRUE) {
             return true;
         }
-        if (toUsb) {
+        if (pump && UsbCdc_ReopenAbandonInCommand()) {
+            pump = false;
+        }
+        if (pump) {
             UsbCdc_PumpWrite();
         }
         if (limit != portMAX_DELAY) {
