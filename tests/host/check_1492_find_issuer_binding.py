@@ -88,12 +88,17 @@ def problems(scpi_raw, tcp_raw, mgr_raw):
     c = squash(claimed)
     binds = re.findall(r'if \( ?basis\.issuerTcp ?\) \{ '
                        r'wifi_tcp_server_BindStream\( ?basis\.issuerGeneration ?\); \}', c)
-    unbinds = re.findall(r'if \( ?basis\.issuerTcp ?\) \{ '
-                         r'wifi_tcp_server_UnbindStream\( ?\); \}', c)
+    unbinds = re.findall(r'if \( ?basis\.issuerTcp ?\) \{ const TickType_t qStart'
+                         r'.*?wifi_tcp_server_UnbindStream\( ?\); \}', c)
     if len(binds) != 1 or c.count('wifi_tcp_server_BindStream(') != 1:
         out.append('W2: the sweep must bind exactly once, guarded by issuerTcp')
-    if len(unbinds) != 1 or c.count('wifi_tcp_server_UnbindStream(') != 1:
-        out.append('W2: the sweep must unbind exactly once, guarded by issuerTcp')
+    if c.count('wifi_tcp_server_UnbindStream(') != 1:
+        out.append('W2: the sweep must unbind exactly once')
+    if not re.search(r'if \( ?basis\.issuerTcp ?\) \{ const TickType_t qStart = '
+                     r'xTaskGetTickCount\(\); while \(!Streaming_TasksAreQuiescent\(\)\) '
+                     r'\{.*?\} wifi_tcp_server_UnbindStream\( ?\); \}', c):
+        out.append('W2: the unbind must wait for the encoder to be quiescent '
+                   '(an in-flight packet would reach the next client)')
     if binds and unbinds and c.find(binds[0]) > c.find(unbinds[0]):
         out.append('W2: the unbind comes before the bind')
     if binds and c.find(binds[0]) < c.find('PrepareStreamingBuffers('):
@@ -176,6 +181,9 @@ def self_test():
          'return wifi_tcp_server_WriteBuffer(data, len);'),
         ('W2 unbind removed', 'scpi',
          'wifi_tcp_server_UnbindStream();', ';'),
+        ('W2 unbind no longer waits for the encoder', 'scpi',
+         'while (!Streaming_TasksAreQuiescent()) {\n            if ((xTaskGetTickCount() - qStart) > pdMS_TO_TICKS(200)) {\n                LOG_E("WIFI:FIND',
+         'while (0) {\n            if ((xTaskGetTickCount() - qStart) > pdMS_TO_TICKS(200)) {\n                LOG_E("WIFI:FIND'),
         ('W2 generation = current, not issuer', 'scpi',
          '? wifi_tcp_server_GetIssuerGeneration() : 0u,',
          '? 0u : 0u,'),

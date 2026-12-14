@@ -4569,8 +4569,24 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // subsequent no-arg SYST:STR:START (Qodo #521).
     /* #1492: every step has torn its stream down by now (each FindMeasureStep
      * clears IsEnabled before it returns), so the stream is device-wide again
-     * for whatever runs next. */
+     * for whatever runs next. But the step's teardown does not wait for the
+     * encoder, so an iteration that began before IsEnabled cleared can still
+     * be writing a packet; released now, that packet would go to whichever
+     * client holds the slot -- the issuer's successor when the issuer left.
+     * Wait for the encoder first, bounded like SYST:STR:STOP's identical
+     * wait (#1227): once quiescent it re-checks IsEnabled and starts no
+     * further packet. On timeout release anyway rather than hold the binding
+     * for the device's whole next session, and say so. */
     if (basis.issuerTcp) {
+        const TickType_t qStart = xTaskGetTickCount();
+        while (!Streaming_TasksAreQuiescent()) {
+            if ((xTaskGetTickCount() - qStart) > pdMS_TO_TICKS(200)) {
+                LOG_E("WIFI:FIND: encoder not quiescent after 200 ms - "
+                      "releasing the stream binding anyway (#1492)");
+                break;
+            }
+            vTaskDelay(1);
+        }
         wifi_tcp_server_UnbindStream();
     }
     Streaming_SetBenchmarkMode(savedBenchmark);
