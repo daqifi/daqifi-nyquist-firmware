@@ -1090,10 +1090,15 @@ static DaqifiSettingsUpdateDecision BootLoadOrFactoryDefaultFn(
  * POR, BOR, WDTO, DMTO, CMR and BCFGFAIL/BCFGERR are not cleared there and
  * reach the application.
  *
- * LOG_E because every module boots at ERROR level, so it is the only level
- * SYST:LOG? shows by default (docs/LOGGING.md); the boot factory-cal notice
- * uses it for the same reason. IDLE and SLEEP are wake flags, not reset
- * causes: they are cleared with the rest and appear only in the hex.
+ * Level: an ABNORMAL cause is logged with LOG_E, which SYST:LOG? always
+ * shows (every module boots at ERROR level, docs/LOGGING.md). Abnormal means
+ * WDTO, DMTO, CMR, BCFGFAIL or BCFGERR, or BOR without POR: a POR also sets
+ * BOR (FRM DS60001118H Register 7-1 note 3), so BOR on its own is the
+ * brown-out. Every other case (a power-up after USB power was removed, a
+ * reset-pin or software reset, or no flag at all) is ordinary and is logged
+ * with LOG_I. This file's compile ceiling is ERROR (LOG_LVL above), so that
+ * LOG_I is compiled out: an ordinary boot logs no reset-cause line. IDLE and
+ * SLEEP are wake flags, not reset causes: they are cleared with the rest.
  */
 static void app_LogResetCause(void) {
     static const struct {
@@ -1122,9 +1127,19 @@ static void app_LogResetCause(void) {
             used += (size_t)n;
         }
     }
-    /* log_budget: max=47 -- the nine names above, space-separated */
-    LOG_E("Reset cause: %s (RCON 0x%08lX)",
-          (used != 0U) ? names : "none flagged", (unsigned long)rcon);
+    const bool abnormal =
+        ((rcon & (RCON_RESET_CAUSE_WDTO | RCON_RESET_CAUSE_DMTO |
+                  RCON_RESET_CAUSE_CMR | RCON_RESET_CAUSE_BCFGFAIL |
+                  RCON_RESET_CAUSE_BCFGERR)) != 0U) ||
+        (((rcon & RCON_RESET_CAUSE_BOR) != 0U) &&
+         ((rcon & RCON_RESET_CAUSE_POR) == 0U));
+    if (abnormal) {
+        /* log_budget: max=47 -- the nine names above, space-separated */
+        LOG_E("Reset cause: %s (RCON 0x%08lX)", names, (unsigned long)rcon);
+    } else {
+        LOG_I("Reset cause: %s (RCON 0x%08lX)",
+              (used != 0U) ? names : "none flagged", (unsigned long)rcon);
+    }
     /* Clear only the flags just read: a flag set after the read survives
      * for the next boot instead of being lost. */
     if (rcon != 0U) {
