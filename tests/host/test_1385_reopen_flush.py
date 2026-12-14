@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""#1385: a USB reply whose opener has gone never reaches the next opener, and
-the next session's replies flow normally.
+"""#1385: nothing a departed opener's command writes or queued is ARMED once
+the reopen is latched, and the next session's replies flow normally.
+
+What this cannot show, by design: a transfer armed BEFORE the edge may still
+complete to the next opener -- at most one dmaWriteBufferSize of the previous
+opener's output. It cannot be zero: a host can read an armed transfer before it
+raises DTR, the only reopen signal the device sees. The model's transfers
+complete at once except in row 11, so "A's bytes" below means bytes SENT after
+the edge.
 
 Extracts the REAL functions from firmware/src/services/UsbCdc/UsbCdc.c --
 UsbCdc_CountWriteDrop, the early-abandon flag, UsbCdc_ReopenSwallowWrite,
 UsbCdc_ReopenDropWrites, UsbCdc_ReopenRecover, UsbCdc_ReopenAbandonInCommand,
-UsbCdc_ServiceReopenEdge, UsbCdc_BeginWrite, UsbCdc_ScpiWrite and
-SCPI_USB_Flush -- into one translation unit with host stand-ins for the write
-queue (a small byte ring), the wire (every byte BeginWrite submits is appended
-to it, and the transfer completes at once), the mutex, the driver cancel, the
+UsbCdc_ServiceReopenEdge, UsbCdc_Wrapper_Write, UsbCdc_BeginWrite,
+UsbCdc_ScpiWrite and SCPI_USB_Flush -- into one translation unit with host
+stand-ins for the write queue (a small byte ring, drained through the real
+wrapper like the firmware's CircularBuf callback), the driver write (it arms a
+transfer; by default the transfer completes at once onto the wire, in row 11 it
+stays armed), the mutex, the driver cancel, the
 SD reply abort and the task identity. Nothing here is copied from the firmware
 by hand, so an edit to any of those functions is what gets tested.
 
@@ -28,7 +37,8 @@ Rows (audit r4 -- the #572 write pump, #1488 site (d)):
      ring smaller than either unit's output: what A wrote before the edge
      reaches the wire (A was still there), what it wrote after is swallowed,
      what was still queued at the edge is dropped, and after the edge the
-     wire carries B's reply and nothing else -- none of A's bytes;
+     wire carries B's reply and nothing else -- none of A's bytes is sent
+     after the edge;
   7. a latched write on the USB task returns len, queues nothing, submits
      nothing and counts len;
   8. bytes queued at the edge and NO later write (the submit after
@@ -42,6 +52,12 @@ Rows (audit r4 -- the #572 write pump, #1488 site (d)):
      runs before its state switch, which the task loop runs every tick --
      clears the latch; what another task queued while it was set is dropped
      as the previous session's, and output queued after it reaches B.
+Row (audit r5 -- the arm):
+ 11. transfers that do NOT complete at once, and the edge lands after
+     BeginWrite's check, while it waits for wMutex: UsbCdc_Wrapper_Write's
+     check inside its critical section refuses to arm, takes nothing from
+     the queue and leaves the handle invalid; the edge service then drops
+     and counts A's bytes, and B's next output is armed.
 
 --mutants applies source mutations to the extracted firmware and requires
 each to fail a row (control first: the unmutated source must pass).
@@ -74,6 +90,8 @@ SIGS = [
      r"^bool\s+UsbCdc_ReopenAbandonInCommand\s*\(\s*void\s*\)\s*"),
     ("static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client)",
      r"^static\s+void\s+UsbCdc_ServiceReopenEdge\s*\([^)]*\)\s*"),
+    ("int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len)",
+     r"^int\s+UsbCdc_Wrapper_Write\s*\([^)]*\)\s*(?=\{)"),
     ("static bool UsbCdc_BeginWrite(UsbCdcData_t* client)",
      r"^static\s+bool\s+UsbCdc_BeginWrite\s*\([^)]*\)\s*(?=\{)"),
     ("static size_t UsbCdc_ScpiWrite(const char* data, size_t len)",
@@ -101,7 +119,10 @@ static int gCritDepth;
 #define taskEXIT_CRITICAL() (gCritDepth--)
 #define LOG_D(...) ((void)0)
 #define SYS_DEBUG_MESSAGE(...) ((void)0)
+#define LOG_E(...) ((void)0)
 #define USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID (-1)
+#define USB_DEVICE_CDC_INDEX_0 0
+#define USB_DEVICE_CDC_TRANSFER_FLAGS_DATA_COMPLETE 1
 #define DRV_USBHS_TX_CANCEL_DONE 1
 typedef int USB_DEVICE_CDC_RESULT;
 enum { USB_DEVICE_CDC_RESULT_OK = 0,
@@ -124,28 +145,54 @@ typedef struct {
     uint32_t dmaWriteBufferSize;
     CircularBuf_t wCirbuf;
     volatile bool dtrOpenEdge;
+    volatile bool writeInProgress;
+    uint8_t dmaWriteBuffer[64];
 } UsbCdcData_t;
 static UsbCdcData_t gRunTimeUsbSttings;
 static volatile uint64_t gUsbWriteDropBytes;
 static volatile uint32_t gUsbReopenAborts;
 static int gFlushCalls, gMutexHeld, gOnUsbTask = 1;
+static int gHold;                /* row 11: an armed transfer stays armed */
+static int gArms;                /* transfers the driver was asked to arm */
+static int gEdgeOnTake;          /* row 11: the edge lands while BeginWrite waits */
 static char gWire[256];          /* everything BeginWrite handed the host */
 static size_t gWireLen;
-static int xSemaphoreTake(int m, uint32_t t) { (void)m; (void)t; gMutexHeld++; return pdTRUE; }
+static int xSemaphoreTake(int m, uint32_t t) {
+    (void)m; (void)t; gMutexHeld++;
+    if (gEdgeOnTake) { gEdgeOnTake = 0; gRunTimeUsbSttings.dtrOpenEdge = true; }
+    return pdTRUE;
+}
 static void xSemaphoreGive(int m) { (void)m; gMutexHeld--; }
 static uint32_t CircularBuf_NumBytesAvailable(CircularBuf_t *b) { return b->n; }
 static void CircularBuf_Reset(CircularBuf_t *b) { b->n = 0; }
-/* The submit: up to `max` bytes leave the queue for the wire; the transfer
- * completes at once, so the handle stays INVALID. */
+int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len);
+/* The driver write: arms a transfer. By default it completes at once onto the
+ * wire (as FinalizeWrite would: handle and claim released); with gHold it
+ * stays armed. */
+static USB_DEVICE_CDC_RESULT USB_DEVICE_CDC_Write(int idx, int *h, uint8_t *buf,
+                                                  uint32_t len, int flags) {
+    (void)idx; (void)flags;
+    gArms++;
+    if (gHold) { *h = 1; return USB_DEVICE_CDC_RESULT_OK; }
+    memcpy(gWire + gWireLen, buf, len);
+    gWireLen += len;
+    *h = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+    gRunTimeUsbSttings.writeInProgress = false;
+    return USB_DEVICE_CDC_RESULT_OK;
+}
+/* The submit, as the firmware's CircularBuf does it with a callback: up to
+ * `max` bytes are offered to the wrapper, and only what it reports taken
+ * leaves the queue. */
 static void CircularBuf_ProcessBytes(CircularBuf_t *b, void *u, uint32_t max,
                                      USB_DEVICE_CDC_RESULT *res) {
     (void)u;
     uint32_t k = (b->n < max) ? b->n : max;
-    memcpy(gWire + gWireLen, b->b, k);
-    gWireLen += k;
-    memmove(b->b, b->b + k, b->n - k);
-    b->n -= k;
-    *res = (USB_DEVICE_CDC_RESULT)k;
+    int got = UsbCdc_Wrapper_Write(b->b, k);
+    if (got > 0) {
+        memmove(b->b, b->b + got, b->n - (uint32_t)got);
+        b->n -= (uint32_t)got;
+    }
+    *res = (USB_DEVICE_CDC_RESULT)got;
 }
 /* Accepts as much as fits; 0 when full, like the firmware's partial accept. */
 static size_t UsbCdc_WriteToBuffer(void *c, const char *d, size_t len) {
@@ -249,7 +296,7 @@ int main(void) {
     CHECK(gWireLen - edgeAt == 4 && memcmp(gWire + edgeAt, "B1\r\n", 4) == 0,
           "6 after the edge the wire carries B's reply and nothing else");
     CHECK(!wire_has(edgeAt, 'A') && !wire_has(edgeAt, 'a'),
-          "6 none of A's bytes reach B");
+          "6 none of A's bytes is sent after the edge");
     CHECK(gUsbWriteDropBytes - d0 == queuedAtEdge + 16,
           "6 what was queued at the edge and the 16 written after it are all counted");
     CHECK(gUsbReopenAborts == 2, "6 the edge is counted once");
@@ -304,6 +351,30 @@ int main(void) {
     CHECK(gWireLen - w0 == 4 && memcmp(gWire + w0, "S2S2", 4) == 0,
           "10 later output reaches B");
 
+    /* 11 (audit r5): the edge lands after BeginWrite's check, while it waits
+     * for wMutex; transfers stay armed instead of completing at once. */
+    queue_raw("AAA");
+    gHold = 1;
+    int arms0 = gArms;
+    w0 = gWireLen; d0 = gUsbWriteDropBytes;
+    gEdgeOnTake = 1;
+    bool ok11 = UsbCdc_BeginWrite(u);
+    CHECK(ok11 && u->dtrOpenEdge, "11 setup: BeginWrite passed its check, then the edge landed");
+    CHECK(gArms == arms0 && u->writeTransferHandle == USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID &&
+          !u->writeInProgress, "11 an edge after the check, before the arm: nothing is armed");
+    CHECK(u->wCirbuf.n == 3 && gWireLen == w0 && gUsbWriteDropBytes == d0,
+          "11 ... A's bytes stay queued, unsent and not yet counted");
+    UsbCdc_ServiceReopenEdge(u);
+    CHECK(u->wCirbuf.n == 0 && gUsbWriteDropBytes - d0 == 3,
+          "11 the edge service drops and counts them");
+    queue_raw("B2");
+    (void)UsbCdc_BeginWrite(u);
+    CHECK(gArms == arms0 + 1 && u->writeTransferHandle == 1 && u->wCirbuf.n == 0 &&
+          memcmp(u->dmaWriteBuffer, "B2", 2) == 0, "11 B's next output is armed");
+    gHold = 0;
+    u->writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+    u->writeInProgress = false;
+
     CHECK(gMutexHeld == 0, "the mutex is always given back");
     CHECK(gCritDepth == 0, "every critical section is left");
     printf("test_1385_reopen_flush: %d failure(s)\n", fails);
@@ -351,6 +422,10 @@ BW_GATE = ("    if (client->dtrOpenEdge) {\n"
            "        }\n"
            "        return true;\n"
            "    }\n")
+ARM_GATE = ("    if (gRunTimeUsbSttings.dtrOpenEdge) {\n"
+            "        taskEXIT_CRITICAL();\n"
+            "        return 0;\n"
+            "    }\n")
 SW_GATE = ("    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {\n"
            "        UsbCdc_ReopenSwallowWrite(len);\n"
            "        return len;\n"
@@ -386,11 +461,16 @@ MUTANTS = [
      "    gUsbReopenAbandonedEarly = true;\n"),
     ("drop counter ignores its argument",
      "    gUsbWriteDropBytes += n;\n", "    gUsbWriteDropBytes += 0U * n;\n"),
-    # Either gate alone keeps row 6 green (defence in depth); with BOTH gone
+    # Any one gate keeps row 6 green (defence in depth); with ALL THREE gone
     # the r4 leak is back, and row 6 is the row that must say so.
     ("idle-pass edge service removed",
      "    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */\n", ""),
-    ("both r5 gates removed (the r4 leak)", [(BW_GATE, ""), (SW_GATE, "")], None),
+    # r6: the arm's own check, inside the wrapper's critical section.
+    ("arm check removed", ARM_GATE, ""),
+    ("arm check takes the bytes it refuses", ARM_GATE,
+     ARM_GATE.replace("return 0;", "return (int)len;")),
+    ("all three gates removed (the r4 leak)",
+     [(BW_GATE, ""), (SW_GATE, ""), (ARM_GATE, "")], None),
 ]
 
 
@@ -427,8 +507,8 @@ def main(argv):
                 print("mutant SETUP FAILED (did not compile): %s" % name); bad += 1
             elif mrc != 0:
                 fl = [l for l in mout.splitlines() if l.startswith("FAIL")]
-                if name.startswith("both r5 gates") and \
-                        "FAIL 6 none of A's bytes reach B" not in fl:
+                if name.startswith("all three gates") and \
+                        "FAIL 6 none of A's bytes is sent after the edge" not in fl:
                     print("mutant killed by the WRONG row: %s  (%s)" % (name, fl[:1])); bad += 1
                 else:
                     print("mutant killed: %s  (%s)" % (name, fl[0] if fl else "?"))

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""#1385: a USB SD:LISt? whose opener left (DTR 0 -> 1) sends nothing to the
-new opener -- neither listing bytes nor the success path's line ending.
+"""#1385: a USB SD:LISt? whose opener left (DTR 0 -> 1) arms nothing for the
+new opener once the reopen is latched -- neither listing bytes nor the success
+path's line ending. A transfer armed before the edge may still complete to the
+new opener (at most one dmaWriteBufferSize); it cannot be zero, because a host
+can read an armed transfer before it raises DTR, the only reopen signal.
 
 Two sites carry the rule, and this pins both:
 
@@ -27,7 +30,7 @@ Two sites carry the rule, and this pins both:
         the USB console), FinalizeRead is called once, and that call is
         directly preceded by UsbCdc_ServiceReopenEdge; ProcessState also
         services the edge first thing on every pass.
-  WRITE while the latch is set nothing reaches the host (audit r4: the #572
+  WRITE while the latch is set nothing is armed (audit r4: the #572
         write pump sent a compound line's later output to the new opener).
         UsbCdc_ScpiWrite's FIRST statement is
         `if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand())`,
@@ -40,6 +43,16 @@ Two sites carry the rule, and this pins both:
         UsbCdc_BeginWrite in UsbCdc.c, the driver write USB_DEVICE_CDC_Write
         appears exactly once in the tree, inside UsbCdc_Wrapper_Write, and the
         wrapper is named only by its definition and its one registration.
+  ARM   the arm decision is atomic with the edge (audit r5: BeginWrite's
+        check runs before its wMutex wait, so an edge could land between the
+        check and the arm). UsbCdc_Wrapper_Write has exactly one
+        `if (gRunTimeUsbSttings.dtrOpenEdge)`, after its first
+        `taskENTER_CRITICAL()` with no `taskEXIT_CRITICAL()` in between, ahead
+        of `writeInProgress = true` and of USB_DEVICE_CDC_Write; its branch is
+        exactly `taskEXIT_CRITICAL(); return 0;` (taking nothing, so the bytes
+        stay queued for the edge service). The DTR handler runs in the USB
+        interrupt, at priority 1 (below configMAX_SYSCALL_INTERRUPT_PRIORITY),
+        so the critical section excludes it.
   IDLE  the latch clears even when the new opener sends nothing: the USB task
         (app_USBDeviceTask, app_freertos.c) loops on exactly
         `UsbCdc_ProcessState(); vTaskDelay(1);`, never waiting on RX, and
@@ -191,6 +204,37 @@ def check_write(src):
     return out
 
 
+WRAP_SIG = r"^int\s+UsbCdc_Wrapper_Write\s*\([^)]*\)\s*(?=\{)"
+ARM_RE = re.compile(r"if\s*\(\s*gRunTimeUsbSttings\s*\.\s*dtrOpenEdge\s*\)\s*")
+
+
+def check_arm(src):
+    try:
+        w = function_body(strip_comments(src), WRAP_SIG)[1:-1]
+    except ValueError as e:
+        return ["ARM: %s" % e]
+    hits = list(ARM_RE.finditer(w))
+    if len(hits) != 1:
+        return ["ARM: expected exactly one `if (gRunTimeUsbSttings.dtrOpenEdge)` in "
+                "UsbCdc_Wrapper_Write, found %d" % len(hits)]
+    h = hits[0]
+    out = []
+    enter = re.search(r"\btaskENTER_CRITICAL\s*\(\s*\)\s*;", w)
+    if enter is None or enter.end() > h.start():
+        out.append("ARM: the latch check must come after the wrapper's taskENTER_CRITICAL()")
+    elif re.search(r"\btaskEXIT_CRITICAL\s*\(", w[enter.end():h.start()]):
+        out.append("ARM: the critical section is left before the latch check")
+    for what, pat in (("`writeInProgress = true`", r"\bwriteInProgress\s*=\s*true\s*;"),
+                      ("USB_DEVICE_CDC_Write", r"\bUSB_DEVICE_CDC_Write\s*\(")):
+        m = re.search(pat, w)
+        if m is None or m.start() < h.start():
+            out.append("ARM: the latch check must come before %s" % what)
+    if not re.fullmatch(r"\s*taskEXIT_CRITICAL\s*\(\s*\)\s*;\s*return\s+0\s*;\s*",
+                        brace_body(w, h.end())[1:-1]):
+        out.append("ARM: the latched branch must be exactly `taskEXIT_CRITICAL(); return 0;`")
+    return out
+
+
 TASK_FILE = "app_freertos.c"
 TASK_SIG = r"^static\s+void\s+app_USBDeviceTask\s*\([^)]*\)\s*(?=\{)"
 LOOP_RE = re.compile(r"while\s*\(\s*(1|true)\s*\)\s*")
@@ -321,16 +365,21 @@ def check(sd_manager, sd_scpi, usb=None, others=None):
     out = check_wait(sd_manager) + check_list(sd_scpi)
     if usb is not None:
         out += (check_flush(usb) + check_latch(usb, others or {}) + check_write(usb)
-                + check_submit(usb, others or {}) + check_idle(others or {}))
+                + check_submit(usb, others or {}) + check_arm(usb)
+                + check_idle(others or {}))
     return out
 
 
 def mutate(src, old, new):
+    """One edit, or with `new` None, `old` is a list of (old, new) applied in
+    order -- a mutant that MOVES a statement is two edits."""
     nl = "\r\n" if "\r\n" in src else "\n"
-    old, new = old.replace("\n", nl), new.replace("\n", nl)
-    if src.count(old) != 1:
-        raise ValueError("mutant anchor found %d times: %r" % (src.count(old), old[:60]))
-    return src.replace(old, new)
+    for o, n in (old if new is None else [(old, new)]):
+        o, n = o.replace("\n", nl), n.replace("\n", nl)
+        if src.count(o) != 1:
+            raise ValueError("mutant anchor found %d times: %r" % (src.count(o), o[:60]))
+        src = src.replace(o, n)
+    return src
 
 
 RECHECK = ("    if (!listOverTcp && UsbCdc_ReopenAbandonInCommand()) {\n"
@@ -436,6 +485,27 @@ MUTANTS += [
 
 
 LOOP = "        UsbCdc_ProcessState();\n        vTaskDelay(1);\n"
+ARMCHK = ("    if (gRunTimeUsbSttings.dtrOpenEdge) {\n"
+          "        taskEXIT_CRITICAL();\n"
+          "        return 0;\n"
+          "    }\n")
+ENTER = ("    // Begin atomic section to prevent race conditions with concurrent writes\n"
+         "    taskENTER_CRITICAL();\n")
+CLAIM = "    gRunTimeUsbSttings.writeInProgress = true;\n"
+MUTANTS += [
+    ("usb", "arm check removed (audit r5's HIGH)", ARMCHK, ""),
+    ("usb", "arm check before the critical section",
+     [(ARMCHK, ""), (ENTER, "    if (gRunTimeUsbSttings.dtrOpenEdge) {\n"
+                            "        return 0;\n    }\n" + ENTER)], None),
+    ("usb", "arm check in a critical section left first", ARMCHK,
+     "    taskEXIT_CRITICAL();\n" + ARMCHK.replace("        taskEXIT_CRITICAL();\n", "")
+     + "    taskENTER_CRITICAL();\n"),
+    ("usb", "arm check after the claim", [(ARMCHK, ""), (CLAIM, CLAIM + ARMCHK)], None),
+    ("usb", "arm check takes the bytes it refuses", ARMCHK,
+     ARMCHK.replace("return 0;", "return (int)len;")),
+]
+
+
 MUTANTS += [
     ("tree:" + TASK_FILE, "USB task waits for RX before each pass", LOOP,
      "        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);\n" + LOOP),
@@ -533,6 +603,15 @@ def self_test():
     ok("FLUSH: a check after the flush is refused", check_flush(
        "static scpi_result_t SCPI_USB_Flush(scpi_t * context) {\n"
        "    UsbCdc_Flush(&g);\n" + FLUSHCHK + "}\n") != [])
+    wrap = ("int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len) {\n" + ENTER + ARMCHK
+            + "    if (busy) {\n        taskEXIT_CRITICAL();\n        return -1;\n    }\n"
+            + CLAIM + "    taskEXIT_CRITICAL();\n"
+            "    r = USB_DEVICE_CDC_Write(0, &h, b, len, 1);\n    return (int)len;\n}\n")
+    ok("ARM: the fixture wrapper passes", check_arm(wrap) == [])
+    ok("ARM: a check only in a comment is refused",
+       check_arm(wrap.replace(ARMCHK, "/* " + ARMCHK + " */\n")) != [])
+    ok("ARM: a check after an exit and re-entry is refused", check_arm(wrap.replace(
+       ARMCHK, "    taskEXIT_CRITICAL();\n    taskENTER_CRITICAL();\n" + ARMCHK)) != [])
     print("self-test: %d failure(s)" % fails)
     return fails == 0
 
@@ -564,7 +643,7 @@ def main():
         print("check-1385: " + p)
     if not probs:
         print("check-1385: the USB SD:LISt? reopen rule holds "
-              "(WAIT, LIST, FLUSH, LATCH, WRITE, SUBMIT, IDLE)")
+              "(WAIT, LIST, FLUSH, LATCH, WRITE, SUBMIT, ARM, IDLE)")
     return 1 if probs else 0
 
 
