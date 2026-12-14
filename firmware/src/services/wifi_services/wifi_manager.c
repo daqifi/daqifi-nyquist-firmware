@@ -801,8 +801,24 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                     LOG_E("TCP: #1418 re-arm failed; closing the adopted client");
                     wifi_tcp_server_CloseClientSocket();
                 }
+            } else if ((NULL != pRecvMessage) &&
+                       ((pRecvMessage->s16BufferSize == SOCK_ERR_NO_ERROR) ||
+                        (pRecvMessage->s16BufferSize == SOCK_ERR_CONN_ABORTED))) {
+                // #1381: the peer ended the session. socket.h documents 0 as
+                // "connection closed" and SOCK_ERR_CONN_ABORTED (-12) as
+                // "closed (reset) by the peer"; on this module an ordinary
+                // FIN also arrives as -12 (measured, #1381), so the host
+                // cannot tell a FIN from an RST. Either way it is the end of
+                // a session, not a device fault: close at INFO, with the code.
+                LOG_I("TCP: client sock=%d closed by the peer (recv status %d)",
+                      (int)socket, (int)pRecvMessage->s16BufferSize);
+                wifi_tcp_server_CloseClientSocket();
             } else {
-                LOG_E("[%s:%d]Error Socket MSG Recv", __FILE__, __LINE__);
+                // A NULL message, or any other negative status: a receive
+                // error. Keep the error, and say which one (#1381).
+                LOG_E("TCP: recv failed sock=%d status %d; closing the client",
+                      (int)socket,
+                      (NULL != pRecvMessage) ? (int)pRecvMessage->s16BufferSize : 0);
                 wifi_tcp_server_CloseClientSocket();
             }
             break;
