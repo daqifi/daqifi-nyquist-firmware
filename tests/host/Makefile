@@ -901,6 +901,26 @@ $(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand
 # pins that SCPIADC.c's query and setter take their width from the one helper
 # and that the setter checks before it stages anything; its --self-test proves
 # the pin fires on seven mutants.
+# #1422: a remount after a failed write waits for the card (sd_RemountStep).
+# check_1422_remount_step.py compiles the REAL sd_RemountStep against the REAL
+# sd_card_manager_mode_t and SYS_FS_ERROR enums, runs 540 cases from an oracle
+# that reads its bounds from the source, kills 7 behaviour mutants, and pins
+# the MOUNT_DISK wiring (W1-W5). It writes a runner that replays its verdict.
+REMOUNT1422_BIN := run_1422_tests
+
+$(REMOUNT1422_BIN): check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) ../../firmware/src/services/sd_card_services/sd_card_manager.h ../../firmware/src/config/default/system/fs/sys_fs.h $(SDSPI_DRV_SRC) $(SD_BENCH_SRC) ../../firmware/src/config/default/configuration.h
+	python3 check_1422_remount_step.py --out $(REMOUNT1422_BIN)
+
+# #1422: after a card drop the session manifest resumes and the lost records
+# are written again (operator ruling 2026-12-11). check_1422_manifest_rewrite.py
+# compiles the REAL append/write/hold/sync/close/resume functions against a
+# fake card whose writes land only on a sync, runs 17 drop scenarios asserting
+# the bytes on the card, kills 24 behaviour mutants, and pins W1-W4.
+MANIFEST1422_BIN := run_1422_manifest_tests
+
+$(MANIFEST1422_BIN): check_1422_manifest_rewrite.py check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC)
+	python3 check_1422_manifest_rewrite.py --out $(MANIFEST1422_BIN)
+
 MASK1427_BIN := run_1427_tests
 
 $(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnableMask.h check_1427_mask_width_wiring.py $(FW_ADC_SCPI) $(RECIPES)
@@ -965,6 +985,17 @@ STANDBY1362_BIN := run_1362_tests
 
 $(STANDBY1362_BIN): check_1362_standby_deinit.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(SD_MANAGER_SRC) $(FW_SVC)/sd_card_services/sd_card_manager.h $(APP_FREERTOS_SRC) ../../firmware/src/app_freertos.h $(FW_HAL)/Power/PowerApi.h $(RECIPES)
 	python3 check_1362_standby_deinit.py --out $(STANDBY1362_BIN)
+
+# #1439: an SD operation must not be ARMED while the device is not powered
+# (the SD task never runs it; a waiting command sits out its timeout, and the
+# stored DEINIT reads as busy until power-up). check_1439_standby_arm.py pins
+# the arm-time gate and the SCPI entry refusal on app_SDCard_PowerAllowsSd()
+# (whose behaviour check_1362 already tests) and a census of every arming entry
+# point (W1-W3), each against a wiring mutant.
+STANDBY1439_BIN := run_1439_tests
+
+$(STANDBY1439_BIN): check_1439_standby_arm.py check_1362_standby_deinit.py check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py $(SD_MANAGER_SRC) $(SD_BENCH_SRC) $(RECIPES)
+	python3 check_1439_standby_arm.py --out $(STANDBY1439_BIN)
 
 # #1167: SYST:STR:STATS?'s SdFreeBytes/SdFreeAgeMs. Two REAL extracts, compiled
 # against the REAL FATFS struct from ff.h: FATFS_getfree_cached() out of the
@@ -8811,11 +8842,18 @@ $(LANCRED1395_BIN): check_1395_lan_cred.py test_1395_lan_cred.scaffold.c test_fr
 # still runs -- the backlog drop, the issuer-gated writes, the partial-line
 # reset and SCPI_DispatchEnter's refusal -- run as their REAL text against host
 # stand-ins, one close injected at an exact point per case. On the device the
-# refusal masks the others, so this is where each is shown alone. 13 mutants.
+# refusal masks the others, so this is where each is shown alone.
+# #1428 r4: also the receive re-arm mailbox (WifiTask requests, the WINC task
+# arms), the idle gate's no-pacing rule for a pending re-arm, and a structural
+# pin that recv() on the client socket has no caller outside the WINC task --
+# which reads every firmware .c, hence the wider dependency list.
 TCPISSUER1073_BIN := run_1073_tcp_issuer_tests
 TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
                       ../../firmware/src/services/SCPI/SCPIInterface.c \
-                      ../../firmware/src/app_freertos.c
+                      ../../firmware/src/app_freertos.c \
+                      ../../firmware/src/config/default/tasks.c \
+                      ../../firmware/src/config/default/driver/winc/wdrv_winc.c \
+                      $(shell find ../../firmware/src -name '*.c' -not -path '*/driver/winc/*' -not -path '*/third_party/*' -not -path '*/libraries/*')
 # #1401: the scaffold includes the real SCPIGateValue.h for the
 # parameter-count predicate SCPI_DispatchEnter now calls.
 # Defined here, before its first use: make expands a prerequisite list when it
@@ -8823,6 +8861,22 @@ TCPISSUER1073_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.
 GATEVALUE1401_HDR := ../../firmware/src/services/SCPI/SCPIGateValue.h
 $(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c ../../firmware/src/Util/SdReplyFraming.h test_framework.h hash_function.py $(CDEF) $(TCPISSUER1073_SRCS) $(GATEVALUE1401_HDR) $(RECIPES)
 	python3 check_1073_tcp_issuer.py --out $(TCPISSUER1073_BIN)
+
+# fw#1410: a socket the WINC accepts under the number the server still holds
+# means the held connection is gone at the chip, so it is adopted without
+# shutdown() instead of refused. check_1410 runs the REAL admission decision
+# (wifi_tcp_server_AdmitAccepted) against stand-ins with 10 mutants and pins
+# the accept handler's call. test_1410 drives the REAL socket.c accept
+# handler: a reused entry whose recv() was outstanding must still arm one
+# (fails on the vendor file, which never clears bIsRecvPending on accept).
+ADMIT1410_BIN := run_1410_admit_tests
+ADMIT1410_SRCS := ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
+                  ../../firmware/src/services/wifi_services/wifi_manager.c
+$(ADMIT1410_BIN): check_1410_same_number_accept.py test_1410_same_number_accept.scaffold.c test_framework.h hash_function.py $(CDEF) $(ADMIT1410_SRCS) $(RECIPES)
+	python3 check_1410_same_number_accept.py --out $(ADMIT1410_BIN)
+
+# fw#1410: test_1410_accept_recv_pending (the real socket.c) is defined below the
+# #881 SPI rules, after HIF881_DIR/HIF881_INC exist.
 
 # #1401: a program unit with more parameters than its row's SCPI_MAXP(n) is
 # refused BEFORE its callback runs. The REAL SCPI_DispatchUncounted / Enter /
@@ -8907,6 +8961,13 @@ $(HIF881SPI_BIN): test_881_spi_socket.c test_framework.h $(HIF881SPI_SRC) \
                   stubs/hif_881/osal/osal.h stubs/hif_881/Util/Logger.h stubs/hif_881/definitions.h \
                   stubs/hif_881_spi/wdrv_winc_common.h stubs/hif_881_spi/wdrv_winc_spi.h
 	$(CC) $(CFLAGS) -Istubs/hif_881_spi $(HIF881_INC) -I$(HIF881_DIR)/drv/socket -o $@ test_881_spi_socket.c
+
+# fw#1410: the REAL socket.c accept handler leaves a reused entry able to arm a
+# recv() (see the ADMIT1410 comment above).
+RECVPEND1410_BIN := run_1410_recv_pending_tests
+$(RECVPEND1410_BIN): test_1410_accept_recv_pending.c test_framework.h $(HIF881_DIR)/drv/socket/socket.c \
+                     stubs/hif_881/osal/osal.h stubs/hif_881/Util/Logger.h stubs/hif_881/definitions.h
+	$(CC) $(CFLAGS) $(HIF881_INC) -I$(HIF881_DIR)/drv/socket -o $@ test_1410_accept_recv_pending.c
 
 # #881 (codex r4/r5 on #1259): nothing may re-arm a WINC hard reset after
 # LAN:POWer 0 -- not the HIF layer's reset request, not iperf2's auto-reset,
@@ -9095,11 +9156,11 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) \
+     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring
@@ -9121,6 +9182,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(MICRORL1265_BIN)
 	./$(LANCRED1395_BIN)
 	./$(TCPISSUER1073_BIN)
+	./$(ADMIT1410_BIN)
+	./$(RECVPEND1410_BIN)
 	./$(PARAMBOUND1401_BIN)
 	./$(NVM1153_BIN)
 	./$(NVM1206_BIN)
@@ -9180,10 +9243,13 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(BENCHREP1336_BIN)
 	./$(OPERAND1386_BIN)
 	./$(MASK1427_BIN)
+	./$(REMOUNT1422_BIN)
+	./$(MANIFEST1422_BIN)
 	./$(IDLE1443_BIN)
 	./$(MEAS1443B_BIN)
 	./$(SINGLE1434_BIN)
 	./$(STANDBY1362_BIN)
+	./$(STANDBY1439_BIN)
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
 	./$(GROW1349_BIN)
@@ -9203,6 +9269,11 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	@# path (streaming.c is not host-compilable; see the script's header).
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py --self-test >/dev/null
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py ../../firmware/src/services/streaming.c
+	@# #1437: a teardown after a rotation's new file OPENED keeps the buffered
+	@# tail and the part's header (sd_card_manager.c is not host-compilable;
+	@# see the script's header). Self-test first: 17 mutants must be caught.
+	@$(PYTHON) check_1437_mid_open_keep.py --self-test ../../firmware/src/services/sd_card_services/sd_card_manager.c ../../firmware/src/services/SCPI/SCPIStorageSD.c >/dev/null
+	@$(PYTHON) check_1437_mid_open_keep.py ../../firmware/src/services/sd_card_services/sd_card_manager.c ../../firmware/src/services/SCPI/SCPIStorageSD.c
 	@# #1419: SD:INFO? must END with CrcOn,Resyncs -- released daqifi-core
 	@# builds read the CRC flag from the end of the reply. Runs the REAL
 	@# snprintf from SCPI_StorageSDInfo; --self-test also kills 3 mutants.
@@ -9810,12 +9881,12 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
@@ -9917,6 +9988,22 @@ check-1399-list-timeout-framing: check_1399_list_timeout_framing.py $(APP_FREERT
 	  || { python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS); exit 1; }
 	@python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants >/dev/null \
 	  || { python3 check_1399_list_timeout_framing.py $(CHECK1399_SRCS) --mutants; exit 1; }
+
+# #1474 (GET half): an SD:GET that fails before its file is open (mount retries
+# exhausted, unsupported filesystem, drive select, failed open) latches its
+# error and then ends. SD:LISt? is deferred to #1479. Behavioural: compiles the
+# REAL sd_get_fail_before_open() and each failure arm out of sd_card_manager.c
+# and runs them; --self-test requires every mutant to fail a named case.
+.PHONY: check-1474-mount-failure-reported
+check-1474-mount-failure-reported: check_1474_mount_failure_reported.py \
+                                   check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) \
+                                   $(FW_SVC)/sd_card_services/sd_card_manager.h \
+                                   $(FW_SVC)/sd_card_services/sd_get_frame.h \
+                                   $(RECIPES)
+	@python3 check_1474_mount_failure_reported.py >/dev/null \
+	  || { python3 check_1474_mount_failure_reported.py; exit 1; }
+	@python3 check_1474_mount_failure_reported.py --self-test >/dev/null \
+	  || { python3 check_1474_mount_failure_reported.py --self-test; exit 1; }
 
 .PHONY: check-1266-suffix-flag
 CHECK1266_SRCS = --src $(WIFI_MGR_SRC) --scpilan $(SCPILAN1266_SRC) \

@@ -736,44 +736,23 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
             if (NULL != pAcceptMessage) {
                 char s[20];
                 (void)s;  // May be unused when LOG_D is disabled
-                // One client per port.  If a client is already
-                // connected, refuse the new connection by shutting
-                // down the just-accept'd socket — NOT the active
-                // client's socket.  The existing client keeps
-                // streaming intact.
-                //
-                // Why not close the active client like we used to:
-                // that path called shutdown() on the streaming socket
-                // from this WDRV_WINC_Tasks callback context while the
-                // streaming task was mid-send() on the same socket.
-                // The synchronous WINC HIF re-entrancy corrupted the
-                // chip state and wedged all TCP I/O until SYST:COMM:
-                // LAN:HRESet (or power-cycle in worse cases).  See
-                // #452.  The just-accept'd socket has no in-flight
-                // state on our side — no buffer, no send queue, no
-                // streaming task references — so a sync shutdown of
-                // it is safe (the WINC sends a RST to the new peer,
-                // no corruption of the active session).
-                if (gStateMachineContext.pTcpServerContext->client.clientSocket >= 0) {
-                    LOG_I("TCP: refusing 2nd client on listen socket (one-client policy, #452)");
-                    gStateMachineContext.pTcpServerContext->acceptRefused++;  // #560 Opt 0: climbing = PATH-2 zombie churn
-                    int8_t rc = shutdown(pAcceptMessage->sock);
-                    if (rc != SOCK_ERR_NO_ERROR) {
-                        // WINC shutdown() clears local socket state even on
-                        // HIF send failure (winc/drv/socket/socket.c:1012),
-                        // so we cannot retry — the WINC side may hold the
-                        // refused-client socket resource until next reset.
-                        LOG_E("TCP: shutdown(refused 2nd client sock=%d) failed rc=%d", pAcceptMessage->sock, rc);
-                    }
+                // One client per port (#452), and a reused number adopts
+                // (#1410): wifi_tcp_server_AdmitAccepted holds the whole
+                // decision, including why the refusal shuts down the NEW
+                // socket and never the active client's.
+                if (!wifi_tcp_server_AdmitAccepted(pAcceptMessage->sock)) {
                     break;
                 }
-                // #599/#676/#1073: this connection now owns the single TCP
-                // slot.  Stamps the idle clock, bumps the generation, THEN
-                // publishes the socket -- the order is load-bearing (see
-                // wifi_tcp_server_ConnIsCurrent).  Reached only while the slot
-                // is empty: a live client takes the refusal above.  Single
-                // writer of connGeneration (this callback) -> plain ++ is safe.
-                wifi_tcp_server_PublishAccepted(pAcceptMessage->sock);
+                // #1428 r7: a RECV notification still pending here belongs to
+                // the previous connection (CloseClientSocket zeroed its
+                // length on both the adopt and the empty-slot path). Left
+                // set, WifiTask would consume it and run a zero-length
+                // ProcessReceivedBuff -- which writes readBuffer[0] -- while
+                // the recv() armed below may be copying the new client's
+                // first chunk into that buffer. WifiTask (higher priority)
+                // checks and clears the flag with nothing blocking between,
+                // so it is never mid-consume when this task runs.
+                gTcpRxPending = false;
                 LOG_D("Connection from %s:%d\r\n", inet_ntop(AF_INET, &pAcceptMessage->strAddr.sin_addr.s_addr, s, sizeof (s)), pAcceptMessage->strAddr.sin_port);
                 recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
 
@@ -806,7 +785,22 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 gStateMachineContext.pTcpServerContext->client.readBufferLength = pRecvMessage->s16BufferSize;
                 gStateMachineContext.pTcpServerContext->client.lastActivityTick = xTaskGetTickCount(); // #663: RX activity resets the idle clock
                 gTcpRxPending = true;
+                wifi_tcp_server_NoteRecvData();   // #1418
 
+            } else if ((NULL != pRecvMessage) &&
+                       wifi_tcp_server_TakeAdoptedLatchedAbort(socket, pRecvMessage->s16BufferSize)) {
+                // #1418: the predecessor's reset, reported to this client's
+                // first receive. The driver cleared its pending flag on this
+                // reply; the same recv() call as the accept arm. A re-arm that
+                // fails would leave nothing pending -- no data and no reset
+                // would ever be reported, and only the idle watchdog would
+                // free the slot -- so close instead, as before #1418.
+                LOG_I("TCP: adopted sock=%d's first receive aborted; taken as the old "
+                      "connection's reset, re-armed once (#1418)", (int)socket);
+                if (recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {
+                    LOG_E("TCP: #1418 re-arm failed; closing the adopted client");
+                    wifi_tcp_server_CloseClientSocket();
+                }
             } else {
                 LOG_E("[%s:%d]Error Socket MSG Recv", __FILE__, __LINE__);
                 wifi_tcp_server_CloseClientSocket();

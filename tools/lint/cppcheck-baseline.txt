@@ -155,7 +155,6 @@ firmware/src/services/UsbCdc/UsbCdc.c:1256:17: style: Condition '!consumed' is a
 firmware/src/services/UsbCdc/UsbCdc.c:1467:10: style: The scope of the variable 'ip' can be reduced. [variableScope]
 firmware/src/services/UsbCdc/UsbCdc.c:1928:38: style: Variable 'gRunTimeUsbSttings.state' is reassigned a value before the old one has been used. [redundantAssignment]
 firmware/src/services/UsbCdc/UsbCdc.c:365:34: style: Variable 'controlLineStateData' can be declared as pointer to const [constVariablePointer]
-firmware/src/services/UsbCdc/UsbCdc.c:581:39: style: Variable 'configuredEventData' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/UsbCdc/UsbCdc.c:734:35: style: Parameter 'buf' can be declared as pointer to const. However it seems that 'UsbCdc_Wrapper_Write' is a callback function, if 'buf' is declared with const you might also need to cast function pointer(s). [constParameterCallback]
 firmware/src/services/csv_encoder.c:211:70: style: Parameter 'channelConfig' can be declared as pointer to const [constParameterPointer]
 firmware/src/services/csv_encoder.c:326:22: style: Assignment of function parameter has no effect outside the function. [uselessAssignmentArg]

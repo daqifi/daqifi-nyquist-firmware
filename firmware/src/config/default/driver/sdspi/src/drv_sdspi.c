@@ -2513,6 +2513,20 @@ static void lDRV_SDSPI_AttachDetachTasks
         }
 
         case DRV_SDSPI_TASK_CHECK_DEVICE:
+            /* #1422: a FAILNext 3 drop is held. Send no detect command and
+             * touch no bus until the hold ends: go straight back to the poll
+             * timer, so the lock this state releases below is never released
+             * without having been taken. */
+            if (dObj->detachHoldActive)
+            {
+                if ((SYS_TIME_Counter64Get() - dObj->detachHoldStart) <
+                        (uint64_t)SYS_TIME_MSToCount(dObj->detachHoldMs))
+                {
+                    dObj->taskState = DRV_SDSPI_TASK_START_POLLING_TIMER;
+                    break;
+                }
+                dObj->detachHoldActive = false;
+            }
             /* Check for device attach */
 
             dObj->isAttached = (DRV_SDSPI_ATTACH)lDRV_SDSPI_MediaCommandDetect (object);
@@ -2545,6 +2559,20 @@ static void lDRV_SDSPI_AttachDetachTasks
             {
                 dObj->reinitRequested = false;
                 dObj->isAttached = DRV_SDSPI_IS_DETACHED;
+            }
+            /* #1422: SYST:STOR:SD:FAILNext 3. The same drop as #1217's above,
+             * under the same quiet-driver condition and for the same reason,
+             * then held detached (see the top of this state). */
+            if ((dObj->detachRequested == true) &&
+                    (dObj->sdState == TASK_STATE_IDLE) &&
+                    (dObj->bufferObjList == 0U) &&
+                    (dObj->isAttached == DRV_SDSPI_IS_ATTACHED) &&
+                    (dObj->isAttachedLastStatus == DRV_SDSPI_IS_ATTACHED))
+            {
+                dObj->detachRequested = false;
+                dObj->isAttached = DRV_SDSPI_IS_DETACHED;
+                dObj->detachHoldStart = SYS_TIME_Counter64Get();
+                dObj->detachHoldActive = true;
             }
             if (dObj->isAttachedLastStatus != dObj->isAttached)
             {
@@ -3554,6 +3582,10 @@ SYS_MODULE_OBJ DRV_SDSPI_Initialize
      * starves a WiFi control session during SD logging (#1234). */
     dObj->crcRequested          = false;
     dObj->reinitRequested       = false;
+    dObj->detachRequested       = false;   /* #1422 */
+    dObj->detachHoldMs          = 0U;
+    dObj->detachHoldActive      = false;
+    dObj->detachHoldStart       = 0U;
     dObj->sdspiTokenCount       = 1;
 
     /* Reset the SDSPI attach/detach variables */
@@ -4276,6 +4308,19 @@ void DRV_SDSPI_SetCrcMode(SYS_MODULE_OBJ object, bool protect)
      * reads crcRequested only at media init, which reinitRequested starts. */
     gDrvSDSPIObj[object].crcRequested = protect;
     gDrvSDSPIObj[object].reinitRequested = true;
+}
+
+/* #1422: SYST:STOR:SD:FAILNext 3, called from the SD task. Two aligned
+   single-word stores, each atomic on PIC32MZ; holdMs is stored first, so the
+   driver task cannot consume the request with a stale hold. */
+void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs)
+{
+    if (object >= DRV_SDSPI_INSTANCES_NUMBER)
+    {
+        return;
+    }
+    gDrvSDSPIObj[object].detachHoldMs = holdMs;
+    gDrvSDSPIObj[object].detachRequested = true;
 }
 
 /* #1217: a SetCrcMode request an attached card has not yet been re-initialized
