@@ -751,7 +751,8 @@ static const char* SD_StripConfiguredDir(const char *p, size_t *pLen,
  * configured directory. Anything else gets the #747 strip, exactly as before.
  * The caller then applies SdOperand_Limit(*pRooted) and the path rules to
  * what is returned, which is why a bare "/" (length 0) and "//x" (absolute
- * after the '/') are refused there rather than here. */
+ * after the '/') are refused there rather than here. SD:GET must refuse the
+ * empty rooted operand itself, before its no-operand fallback. */
 static const char* SD_ResolveOperand(const char *p, size_t *pLen,
                                      const char *directory, bool *pRooted)
 {
@@ -1968,6 +1969,16 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
      * root. */
     bool rooted;
     pBuff = SD_ResolveOperand(pBuff, &fileLen, pSDCardRuntimeConfig->directory, &rooted);
+    /* #1387: a bare "/" names no file. Refuse it here: an empty operand is
+     * GET's no-operand form, which reads the configured logging file, so a
+     * "/" would otherwise download that file and report success. CRC and
+     * DELete refuse an empty operand already. (The #747 strip never leaves
+     * an empty operand, so only the rooted form can reach this.) */
+    if (rooted && fileLen == 0u) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
 
     /* fw#1265: the OPTIONAL tag, the 2nd parameter. Whether one was given is
      * its own flag: tag 0 is a real tag.

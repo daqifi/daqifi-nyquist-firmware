@@ -32,6 +32,9 @@ depends on it:
      alone, and no snprintf there still joins `directory` with `opFile`.
   R4 SD:FILE refuses (-224) a rooted path that does not name the configured
      directory, instead of re-resolving it.
+  R5 SD:GET refuses (-224) a bare "/" (a rooted operand that is empty after
+     its '/') before anything else, instead of taking the no-operand fallback
+     that reads the configured logging file (#1387 audit r1).
 
 Textual, like the other check_*.py pins: it can be fooled by a deliberate
 rewrite, and is here to catch an honest edit that drops a call. --self-test
@@ -165,6 +168,12 @@ def check(scpi_text, mgr_text, hdr_text):
             r'if \(staged == afterRoot\) \{[^}]*SCPI_ErrorPush\(context, '
             r'SCPI_ERROR_ILLEGAL_PARAMETER_VALUE\);[^}]*goto __exit_point;', f):
         errs.append('R4: SD:FILE does not refuse a rooted path outside SD:DIRectory')
+    g = body(s, 'scpi_result_t SCPI_StorageSDGetData(scpi_t * context)')
+    if g is None or not re.search(
+            r'SD_ResolveOperand\(pBuff, &fileLen, pSDCardRuntimeConfig->directory, &rooted\);\s*'
+            r'if \(rooted && fileLen == 0u\) \{\s*SCPI_ErrorPush\(context, '
+            r'SCPI_ERROR_ILLEGAL_PARAMETER_VALUE\);\s*result = SCPI_RES_ERR;\s*goto __exit_point;', g):
+        errs.append('R5: SD:GET does not refuse a bare "/" before its no-operand fallback')
 
     for a in (r'SD_CARD_MANAGER_MAX_BUCKET <= 999999u',
               r'SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999',
@@ -223,6 +232,10 @@ MUTANTS = [
     ('#1387 SD:FILE re-resolves a foreign rooted path', 'scpi',
      '        if (staged == afterRoot) {',
      '        if (staged == afterRoot && 0) {'),
+    ('#1387 GET "/" falls to the no-operand fallback', 'scpi',
+     '    if (rooted && fileLen == 0u) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        result = SCPI_RES_ERR;\n        goto __exit_point;\n    }\n', ''),
+    ('#1387 GET "/" refused only when unrooted', 'scpi',
+     '    if (rooted && fileLen == 0u) {', '    if (!rooted && fileLen == 0u) {'),
     ('split assert dropped', 'mgr',
      '_Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,',
      '_Static_assert(1,'),
