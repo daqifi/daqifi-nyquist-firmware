@@ -4923,6 +4923,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
         pTcp->acceptFails = 0;
         pTcp->acceptRefused = 0;
         pTcp->acceptAdopted = 0;               // #1428
+        pTcp->adoptLatchedAbortSkips = 0;      // #1418
         wifi_tcp_server_ClearRecvSessionDiscards();  // #1428
         pTcp->clientForceClosed = 0;
         pTcp->listenReopens = 0;
@@ -5290,6 +5291,7 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         // #1428: accepts that adopted a reused held number (#1410), and RECV
         // replies the WINC driver discarded on a session-ID mismatch.
         scpi_printf(context, "WifiAcceptAdopted=%u\r\n", (unsigned)ws.acceptAdopted);
+        scpi_printf(context, "WifiAdoptLatchedAbortSkips=%u\r\n", (unsigned)ws.adoptLatchedAbortSkips);  // #1418
         scpi_printf(context, "WifiRecvSessionDiscards=%u\r\n", (unsigned)ws.recvSessionDiscards);
     }
     scpi_printf(context, "UsbBytesSent=%llu\r\n", (unsigned long long)UsbCdc_GetWireBytesSent());
@@ -5302,6 +5304,24 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
     scpi_printf(context, "UsbHostRxHaltClears=%lu\r\n", (unsigned long)UsbCdc_GetHostRxHaltClears());
     scpi_printf(context, "UsbWriteDropBytes=%llu\r\n", (unsigned long long)UsbCdc_GetWriteDropBytes());
     scpi_printf(context, "UsbReopenAborts=%lu\r\n", (unsigned long)UsbCdc_GetReopenAborts());
+    {
+        /* #1449: USB device-layer events since boot and the CDC session
+         * state, readable over TCP while USB is not answering. A suspend and
+         * resume moves only the first two counters; a bus reset moves
+         * UsbResetEvents and, once the host re-configures, UsbConfiguredEvents.
+         * UsbCdcState: 0 INIT, 1 PROCESS (serving the host), 2 BEGIN_CLOSE,
+         * 3 WAIT (parked until the host asserts DTR), 4 CLOSED.
+         * UsbConfigured: 1 after the last CONFIGURED, 0 after a teardown. */
+        UsbCdcBusEventSnapshot_t ev;
+        UsbCdc_GetBusEventSnapshot(&ev);
+        scpi_printf(context, "UsbSuspendEvents=%lu\r\n", (unsigned long)ev.suspendEvents);
+        scpi_printf(context, "UsbResumeEvents=%lu\r\n", (unsigned long)ev.resumeEvents);
+        scpi_printf(context, "UsbResetEvents=%lu\r\n", (unsigned long)ev.resetEvents);
+        scpi_printf(context, "UsbConfiguredEvents=%lu\r\n", (unsigned long)ev.configuredEvents);
+        scpi_printf(context, "UsbDeconfiguredEvents=%lu\r\n", (unsigned long)ev.deconfiguredEvents);
+        scpi_printf(context, "UsbCdcState=%lu\r\n", (unsigned long)ev.cdcState);
+        scpi_printf(context, "UsbConfigured=%u\r\n", (unsigned)(ev.configured ? 1U : 0U));
+    }
     {
         /* #1234: USB write state, readable over TCP while USB is not
          * answering. UsbWriteStalled=1: a write waited past its timeout (the

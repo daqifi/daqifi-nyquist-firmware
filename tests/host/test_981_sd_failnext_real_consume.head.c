@@ -161,6 +161,11 @@ static bool gFailNextWrite = false;
  * live-session sites) instead of UNMOUNT_DISK. */
 static bool gFailNextSessionWrite = false;
 
+/* #1422: the real SDCardWrite calls sd_FailNextCardDropAfterWrite after every
+ * successful write (FAILNext 3's byte count; its consume lives in that helper,
+ * pinned by check_1422_remount_step.py). Nothing here arms it. */
+static void sd_FailNextCardDropAfterWrite(uint32_t written) { (void)written; }
+
 /* The real consume gates on `gSDCardData.currentProcessState ==
  * SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK` -- the arm may only be taken by
  * a write issued while the manager is ALREADY tearing down, never by an
