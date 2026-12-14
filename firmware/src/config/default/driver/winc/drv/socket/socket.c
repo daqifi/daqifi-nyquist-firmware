@@ -103,6 +103,9 @@ typedef struct {
     uint8_t             u8AlpnStatus;
     uint8_t             u8ErrSource;
     uint8_t             u8ErrCode;
+    /* DAQiFi #1418: bIsRecvPending as the accept found it, before #1410's
+     * clear. Cleared with the entry by shutdown()'s memset. */
+    uint8_t             u8DaqifiRecvPendingAtAccept;
 } tstrSocket;
 
 /*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*=*
@@ -265,13 +268,18 @@ static void m2m_ip_cb(uint8_t u8OpCode, uint16_t u16BufferSize,uint32_t u32Addre
                  * The NEW session ID is stored above, before this clear, so a
                  * receive armed after it carries the new session. #1428 r4:
                  * no recv() on the SCPI TCP client socket can interleave with
-                 * these two stores -- its only callers run on this same WINC
-                 * task (the accept-path arm in SocketEventCallback, and
-                 * wifi_tcp_server_ServiceRearm after WDRV_WINC_Tasks). The r1
+                 * these two stores -- every caller runs on this same WINC
+                 * task (SocketEventCallback, ServiceRearm after WDRV_WINC_Tasks;
+                 * check_1073's EXPECTED_CALLERS pins the list). The r1
                  * audit's race, a WifiTask recv() preempting between them and
                  * arming with the OLD session, has no caller left. A RECV
                  * reply whose session does not match is still discarded, and
-                 * counted (gu32DaqifiRecvSessionDiscards). */
+                 * counted (gu32DaqifiRecvSessionDiscards).
+                 *
+                 * DAQiFi #1418: keep what the flag said, for the application
+                 * (socketDaqifiRecvPendingAtAccept). */
+                gastrSockets[strAcceptReply.sConnectedSock].u8DaqifiRecvPendingAtAccept =
+                    gastrSockets[strAcceptReply.sConnectedSock].bIsRecvPending;
                 gastrSockets[strAcceptReply.sConnectedSock].bIsRecvPending  = 0;
             }
             strAccept.sock = strAcceptReply.sConnectedSock;
@@ -1026,6 +1034,14 @@ Version
 Date
         4 June 2012
 *********************************************************************/
+/* DAQiFi #1418: whether a receive was outstanding on `sock` when its current
+ * connection was accepted -- i.e. whether the previous connection on that
+ * number still had a receive at the WiFi module. WINC task only. */
+uint8_t socketDaqifiRecvPendingAtAccept(SOCKET sock)
+{
+    return ((sock >= 0) && (sock < MAX_SOCKET)) ? gastrSockets[sock].u8DaqifiRecvPendingAtAccept : 0;
+}
+
 int8_t shutdown(SOCKET sock)
 {
     int8_t  s8Ret = SOCK_ERR_INVALID_ARG;
