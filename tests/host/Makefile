@@ -901,6 +901,26 @@ $(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand
 # pins that SCPIADC.c's query and setter take their width from the one helper
 # and that the setter checks before it stages anything; its --self-test proves
 # the pin fires on seven mutants.
+# #1422: a remount after a failed write waits for the card (sd_RemountStep).
+# check_1422_remount_step.py compiles the REAL sd_RemountStep against the REAL
+# sd_card_manager_mode_t and SYS_FS_ERROR enums, runs 540 cases from an oracle
+# that reads its bounds from the source, kills 7 behaviour mutants, and pins
+# the MOUNT_DISK wiring (W1-W5). It writes a runner that replays its verdict.
+REMOUNT1422_BIN := run_1422_tests
+
+$(REMOUNT1422_BIN): check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) ../../firmware/src/services/sd_card_services/sd_card_manager.h ../../firmware/src/config/default/system/fs/sys_fs.h $(SDSPI_DRV_SRC) $(SD_BENCH_SRC) ../../firmware/src/config/default/configuration.h
+	python3 check_1422_remount_step.py --out $(REMOUNT1422_BIN)
+
+# #1422: after a card drop the session manifest resumes and the lost records
+# are written again (operator ruling 2026-12-11). check_1422_manifest_rewrite.py
+# compiles the REAL append/write/hold/sync/close/resume functions against a
+# fake card whose writes land only on a sync, runs 17 drop scenarios asserting
+# the bytes on the card, kills 24 behaviour mutants, and pins W1-W4.
+MANIFEST1422_BIN := run_1422_manifest_tests
+
+$(MANIFEST1422_BIN): check_1422_manifest_rewrite.py check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC)
+	python3 check_1422_manifest_rewrite.py --out $(MANIFEST1422_BIN)
+
 MASK1427_BIN := run_1427_tests
 
 $(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnableMask.h check_1427_mask_width_wiring.py $(FW_ADC_SCPI) $(RECIPES)
@@ -9125,7 +9145,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -9212,6 +9232,8 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(BENCHREP1336_BIN)
 	./$(OPERAND1386_BIN)
 	./$(MASK1427_BIN)
+	./$(REMOUNT1422_BIN)
+	./$(MANIFEST1422_BIN)
 	./$(IDLE1443_BIN)
 	./$(MEAS1443B_BIN)
 	./$(SINGLE1434_BIN)
@@ -9842,7 +9864,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \

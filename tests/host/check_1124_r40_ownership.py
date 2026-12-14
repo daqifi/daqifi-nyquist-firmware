@@ -8,13 +8,21 @@ firmware still has the shape that model describes:
 
   1. the gate claims an owned manifest AFTER the stat, by SIZE, and before the
      not-ours refusal and the stale-manifest removal -- so an owned manifest is
-     never removed, and an unreadable name still fails closed first;
+     never removed, and an unreadable name still fails closed first. Since
+     #1422 (operator ruling 2026-12-11) the size claimed is "no LONGER than our
+     own writes can have left it" (manifestBytesClaim), or any size while
+     nothing is durable yet: a shorter file is what a card drop leaves. A
+     longer one, once something is durable, still refuses before the grant can
+     remove it;
   2. ownership is set only by a successful CREATE in sd_OpenSessionManifest;
   3. ownership is cleared at exactly the places manifestOpenAttempted is;
-  4. the recovery reopen never truncates (READ_PLUS, never WRITE) and checks
-     the size against the bytes written;
+  4. the recovery reopen opens WRITE (which truncates) only when nothing of
+     the manifest is durable yet, and READ_PLUS otherwise (#1422: every record
+     since is held for the rewrite); it checks the size against the durable
+     boundary and the most our own writes can have left (manifestBytesClaim);
   5. recovery arms the reopen, and the reopen has exactly one call site;
-  6. both manifest write paths count the bytes that landed.
+  6. both manifest write paths count the bytes that landed (since #1422 they
+     live in sd_WriteManifestRecord, which the append and the rewrite share).
 
 Usage: check_1124_r40_ownership.py SOURCE      -- the gate
        check_1124_r40_ownership.py --self-test SOURCE
@@ -59,7 +67,7 @@ def checks(src):
         return ['1: sd_TargetSafeToOpenForWrite not found (NOT EVALUATED)']
     i_stat = gate.find('SYS_FS_FileStat(target, &mst)')
     i_own = gate.find('if (gSDCardData.manifestOwnedBySession)')
-    i_size = gate.find('mst.fsize == gSDCardData.manifestBytes')
+    i_size = gate.find('mst.fsize <= gSDCardData.manifestBytesClaim')
     i_notours = gate.find('if (!overwriteAsked)', i_stat if i_stat >= 0 else 0)
     i_rm = gate.find('sd_RemoveStaleManifestAt(target)')
     if min(i_stat, i_own, i_size, i_notours, i_rm) < 0 \
@@ -69,8 +77,8 @@ def checks(src):
                      f'removal (offsets stat={i_stat} own={i_own} size={i_size} '
                      f'notours={i_notours} remove={i_rm})')
     elif 'return false;' not in gate[i_size:i_notours]:
-        fails.append('1: an owned manifest of the WRONG size no longer refuses '
-                     'before the grant can remove it')
+        fails.append('1: an owned manifest LONGER than we wrote no longer '
+                     'refuses before the grant can remove it')
 
     opener = body(src, 'static void sd_OpenSessionManifest(void)')
     if opener is None:
@@ -94,13 +102,17 @@ def checks(src):
     if resume is None:
         fails.append('4: sd_ResumeSessionManifest not found (NOT EVALUATED)')
     else:
-        if 'SYS_FS_FILE_OPEN_READ_PLUS' not in resume \
-                or 'SYS_FS_FILE_OPEN_WRITE' in resume:
-            fails.append('4: the recovery reopen can TRUNCATE (must open '
-                         'READ_PLUS, never WRITE)')
-        if '!= gSDCardData.manifestBytes' not in resume:
+        flat_r = ' '.join(resume.split())
+        opener_r = ('SYS_FS_HANDLE h = SYS_FS_FileOpen(path, (durable == 0u) '
+                    '? SYS_FS_FILE_OPEN_WRITE : SYS_FS_FILE_OPEN_READ_PLUS);')
+        if opener_r not in flat_r or flat_r.count('SYS_FS_FILE_OPEN_WRITE') != 1:
+            fails.append('4: the recovery reopen can TRUNCATE a manifest with '
+                         'durable records (must open WRITE only when nothing '
+                         'is durable, READ_PLUS otherwise)')
+        if '((uint32_t)size <= gSDCardData.manifestBytesClaim)' not in flat_r \
+                or '((uint32_t)size >= durable)' not in flat_r:
             fails.append('4: the recovery reopen no longer checks the size '
-                         'against the bytes this session wrote')
+                         'against the durable boundary and manifestBytesClaim')
 
     flat = ' '.join(src.split())
     if 'gSDCardData.manifestResumePending = gSDCardData.manifestOwnedBySession;' not in flat:
@@ -109,9 +121,9 @@ def checks(src):
         fails.append('5: sd_ResumeSessionManifest has %d call sites (expect 1)'
                      % src.count('sd_ResumeSessionManifest();'))
 
-    app = body(src, 'static void sd_AppendManifestLine(void)')
+    app = body(src, 'bool countLine) {')
     if app is None:
-        fails.append('6: sd_AppendManifestLine not found (NOT EVALUATED)')
+        fails.append('6: sd_WriteManifestRecord not found (NOT EVALUATED)')
     elif app.count('gSDCardData.manifestBytes +=') != 2:
         fails.append('6: manifestBytes is counted at %d write sites (expect 2: '
                      'the record and its terminator)'
@@ -123,7 +135,7 @@ MUTANTS = [
     ('own block removed',
      'if (gSDCardData.manifestOwnedBySession) {', 'if (0) {'),
     ('size not checked',
-     '(mst.fsize == gSDCardData.manifestBytes)', '(1)'),
+     '(mst.fsize <= gSDCardData.manifestBytesClaim)', '(1)'),
     ('wrong size falls through to the removal',
      'LOG_E("[SD1124] notours resumed \'%s\'", target);\n        return false;',
      'LOG_E("[SD1124] notours resumed \'%s\'", target);'),
@@ -132,10 +144,13 @@ MUTANTS = [
     ('one ownership reset dropped',
      '                gSDCardData.manifestOwnedBySession = false;\n', ''),
     ('reopen truncates',
-     'SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ_PLUS)',
-     'SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_WRITE)'),
+     ': SYS_FS_FILE_OPEN_READ_PLUS);', ': SYS_FS_FILE_OPEN_WRITE);'),
     ('reopen skips the size check',
-     '((uint32_t)size != gSDCardData.manifestBytes)', '(0)'),
+     '&& ((uint32_t)size <= gSDCardData.manifestBytesClaim)', ''),
+    ('reopen skips the durable check',
+     '&& ((uint32_t)size >= durable)', ''),
+    ('recreate when records are durable',
+     'SYS_FS_FileOpen(path, (durable == 0u)', 'SYS_FS_FileOpen(path, (1)'),
     ('recovery does not arm the reopen',
      'gSDCardData.manifestResumePending =\n                            gSDCardData.manifestOwnedBySession;',
      'gSDCardData.manifestResumePending = false;'),

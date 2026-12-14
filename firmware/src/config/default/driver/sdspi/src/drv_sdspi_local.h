@@ -1760,6 +1760,15 @@ typedef struct
     /* Set by DRV_SDSPI_SetCrcMode from another task; consumed by the detect
      * verdict in DRV_SDSPI_Tasks, which then re-runs media init. */
     volatile bool                                   reinitRequested;
+    /* #1422: SYST:STOR:SD:FAILNext 3. Set by DRV_SDSPI_RequestDetach from the
+     * SD task; consumed by the detect verdict in DRV_SDSPI_Tasks exactly like
+     * reinitRequested (quiet driver, attached card), which then reports the
+     * card detached and holds it so for detachHoldMs: no detect command is
+     * sent until the hold ends. Not touched by media init. */
+    volatile bool                                   detachRequested;
+    volatile uint32_t                               detachHoldMs;
+    bool                                            detachHoldActive;
+    uint64_t                                        detachHoldStart;
 
     /* #1235: a CMD24 in doubt, as lDRV_SDSPI_CommandSend sent it: whether the
      * card was checking CRC (crcEnabled then; crcEnabled itself is cleared at

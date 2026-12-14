@@ -277,6 +277,15 @@ _Static_assert(SDMANIFEST_PART_INDEX_MAX
  * yielding, then the fragment is terminated and the loss is contained. */
 #define SD_MANIFEST_WRITE_TRIES            3u
 
+/* #1422: records held for rewriting after a card drop (see manifestPending).
+ * One drop leaves one record unsynced -- the part the failed write retired --
+ * so 2 covers a drop plus a record appended before the resume. Each slot is a
+ * whole line (SD_MANIFEST_LINE_MAX), which is why this is not larger: static
+ * RAM is the budget that every new SD static has to be paid from. */
+#define SD_MANIFEST_PENDING_MAX            2u
+_Static_assert(SD_MANIFEST_LINE_MAX <= 255u,
+               "#1422: manifestPendingLen holds a line length in a uint8_t");
+
 /* #958: names the scratch walk tries before settling for the last one. */
 /* #780: how long the pumped wait blocks between USB write pumps. Small enough
  * that a filling circular buffer is serviced promptly, large enough that the
@@ -316,6 +325,14 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 #define SD_UNMOUNT_MAX_RETRIES        (40U)   /* #603: bounded, then force-clear */
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
+/* #1422: how long a remount that follows a failed write may wait for the card
+ * to come back. A card the driver dropped after a stuck transfer is
+ * re-detected only on a detect poll (DRV_SDSPI_POLLING_INTERVAL_MS_IDX0,
+ * 1000 ms), then needs a full media init (CMD0, ACMD41 ...) before
+ * SYS_FS_Mount stops answering NOT_READY. The forced poll raised on the first
+ * failure is rate-limited to one per 1000 ms, so the bound covers two poll
+ * cycles plus an init. */
+#define SD_REMOUNT_AFTER_ERROR_WAIT_MS  3000U
 #define SD_SECTOR_SIZE_BYTES        512U    // FAT sector size (must match ffconf.h FF_MIN_SS/FF_MAX_SS)
 #define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
@@ -627,6 +644,27 @@ static volatile bool gFailNextWrite = false;
  * to arm, LOG_E on arm, disarm and fire. */
 static volatile bool gFailNextSessionWrite = false;
 
+/* #1422: SYST:STOR:SD:FAILNext 3 -- a one-shot CARD DROP in a live session.
+ * FAILNext 2 fails one write with the card still attached, so the resume
+ * remount succeeds at once and the remount-after-error path (#1422) is never
+ * reached. This arm asks the SD driver to drop the card instead
+ * (DRV_SDSPI_RequestDetach, the same quiet-driver drop SD:PROTect uses for a
+ * re-init) and hold it detached for SD_FAILNEXT_CARD_DROP_HOLD_MS: a card
+ * pulled and put back. 1500 ms is longer than the old ~1 s remount budget and
+ * shorter than SD_REMOUNT_AFTER_ERROR_WAIT_MS minus one 1000 ms detect poll,
+ * so the outcome does not depend on poll phase.
+ *
+ * Armed before START (the #1353 gate refuses FAILNext mid-session) and
+ * consumed in SDCardWrite once the session has written
+ * SD_FAILNEXT_CARD_DROP_AFTER_BYTES, so there is logged data before the drop.
+ * Same rails as the two arms above: one-shot test-and-clear in a critical
+ * section, scrubbed on every reset, USB-only to arm, LOG_E on arm, disarm and
+ * fire, readable through FAILNext?. */
+#define SD_FAILNEXT_CARD_DROP_AFTER_BYTES  (64U * 1024U)
+#define SD_FAILNEXT_CARD_DROP_HOLD_MS      1500U
+static volatile bool gFailNextCardDrop = false;
+static uint32_t gCardDropBytesSeen = 0U;   /* under the same critical section */
+
 /* #824: what a sd_UpdateSettingsImpl() caller is doing. See the three public
  * wrappers in sd_card_manager.h for why this is a parameter and not something
  * inferred from the manager's state. */
@@ -808,11 +846,12 @@ typedef struct {
      *   manifestOwnedBySession  this session CREATED the manifest at its
      *                           manifest path (set on the successful create
      *                           only; cleared where manifestOpenAttempted is);
-     *   manifestBytes           bytes that landed in it -- the identity check
-     *                           a reopen must pass, so a file that is not the
-     *                           one we wrote (a card swapped during recovery,
-     *                           a manifest a failed close left short) is never
-     *                           claimed or appended to;
+     *   manifestBytes           bytes written to it (some may still be only in
+     *                           FatFs's cache). A shorter file is what a card
+     *                           drop leaves, and is resumed from its durable
+     *                           boundary (#1422, manifestBytesSynced below);
+     *                           the LONGEST a reopen claims is
+     *                           manifestBytesClaim, below;
      *   manifestResumePending   recovery closed it mid-session; the next
      *                           stream-file open reopens it for APPEND rather
      *                           than through the create path, which truncates.
@@ -838,6 +877,43 @@ typedef struct {
      * that close to flush the directory entry. Lives in gSDCardData, already
      * allocated, so it adds no new static and needs no STATIC_POOL payment. */
     bool manifestFragmentPending;
+    /* #1422 (operator ruling 2026-12-11: after a card drop, resume and
+     * rewrite the lost records so the index is complete). The manifest is
+     * synced at the periodic flush (and early only when the queue below is
+     * full), so what a drop can lose is the records written since the last
+     * good sync -- and those are held here as text until a sync confirms them.
+     *
+     *   manifestBytesSynced  the durable boundary: bytes a successful sync or
+     *                        close put on the card. Always a LINE END, never
+     *                        inside a fragment, so a resume that writes from
+     *                        it cannot append onto one (#1124 r11).
+     *   manifestPending      the records since that boundary, oldest first;
+     *                        cleared only by a sync or close that succeeds.
+     *   manifestUnheld       records past the queue's capacity. They are not
+     *                        rewritten, so a resume reports the gap by count
+     *                        rather than claiming a complete index.
+     *   manifestBytesClaim   the longest the file on the card can be from our
+     *                        own writes: the most manifestBytes has reached
+     *                        since the card last confirmed a size. A resume's
+     *                        trim lowers manifestBytes in FatFs's cache only, so
+     *                        a second drop before that trim is durable leaves
+     *                        the longer file -- still ours (audit r1).
+     *   manifestSyncUnconfirmed  a sync or a record write on this handle
+     *                        failed, and nothing has landed since. FatFs clears its "modified"
+     *                        flag even when the sync fails (ff.c f_sync: the
+     *                        flag is cleared after sync_fs whatever it
+     *                        returned), so the next sync or close is a no-op
+     *                        that reports success. That success confirms
+     *                        nothing, and must not make records durable. A
+     *                        landed write sets the flag again (f_write), so it
+     *                        clears this. */
+    uint32_t manifestBytesSynced;
+    uint32_t manifestBytesClaim;
+    bool manifestSyncUnconfirmed;
+    uint8_t manifestPendingCount;
+    uint8_t manifestUnheld;
+    uint8_t manifestPendingLen[SD_MANIFEST_PENDING_MAX];
+    char manifestPending[SD_MANIFEST_PENDING_MAX][SD_MANIFEST_LINE_MAX];
 
     // Operation result tracking
     bool lastOperationSuccess;   // Result of last completed operation
@@ -845,6 +921,10 @@ typedef struct {
     // Mount retry tracking
     uint8_t mountRetryCount;
     uint8_t unmountRetryCount;   /* #603: bounded unmount retries */     // Number of consecutive mount failures
+    /* #1422: a remount after a write error that is waiting for the card. */
+    bool remountWaiting;
+    TickType_t remountWaitStart;   /* its first failed attempt */
+    TickType_t remountLastTry;     /* its latest attempt */
 
     // #306: CRC result (populated by COMPUTE_CRC mode)
     volatile bool crcResultValid;
@@ -1206,6 +1286,36 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
     return 0u;
 }
 
+/* #1422: SYST:STOR:SD:FAILNext 3's consume, called by SDCardWrite after every
+ * successful write. Counts only a live session's writes (WRITE_TO_FILE) and
+ * fires once, at SD_FAILNEXT_CARD_DROP_AFTER_BYTES. Kept out of SDCardWrite so
+ * the host harnesses that compile SDCardWrite's real body stub one call. */
+extern void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
+
+static void sd_FailNextCardDropAfterWrite(uint32_t written) {
+    bool dropNow = false;
+    if (!gFailNextCardDrop || (gSDCardData.currentProcessState !=
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    if (gFailNextCardDrop) {
+        uint32_t seen = gCardDropBytesSeen + written;
+        gCardDropBytesSeen = (seen < gCardDropBytesSeen) ? UINT32_MAX : seen;
+        if (gCardDropBytesSeen >= SD_FAILNEXT_CARD_DROP_AFTER_BYTES) {
+            gFailNextCardDrop = false;
+            dropNow = true;
+        }
+    }
+    taskEXIT_CRITICAL();
+    if (dropNow) {
+        DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card dropped "
+              "for %u ms. NOT a card fault.",
+              (unsigned)SD_FAILNEXT_CARD_DROP_HOLD_MS);
+    }
+}
+
 /* #1474: a GET that fails BEFORE its file is open ends the way #914 made a
  * failed open end: the error is latched for the issuing transport, then the
  * reply is terminated. The host gets a terminator AND a SYST:ERR? entry rather
@@ -1490,6 +1600,7 @@ static int SDCardWrite() {
         }
         gSDCardData.fileCrcRunning =
                 CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
+        sd_FailNextCardDropAfterWrite((uint32_t)writeLen);   /* #1422 */
     }
 __exit:
     return writeLen;
@@ -1518,6 +1629,44 @@ static int CircularBufferToSDWrite(uint8_t* buf, uint32_t len) {
  * error, so callers that act on fullness must be able to tell them apart —
  * rolling to a fresh bucket is right for a full directory and wrong for a
  * broken filesystem. pFsError (optional) reports which happened. */
+/* #1422: what MOUNT_DISK does after a failed SYS_FS_Mount.
+ *
+ * A remount that resumes a session after a failed write (resumingAfterError,
+ * WRITE mode) and fails with NOT_READY WAITS for the card, for up to
+ * SD_REMOUNT_AFTER_ERROR_WAIT_MS. Ending SD logging after the old ~1 s is what
+ * #1422 reported: a card the driver dropped after a stuck transfer cannot be
+ * back that soon. There is no card-detect pin, so whether the card is present
+ * cannot be the test.
+ *
+ * Everything else keeps the old rule, a give-up after SD_MOUNT_MAX_RETRIES:
+ * a first mount, a user SD:ENAble, a read-only query, and a volume that is
+ * there but not FAT (any error other than NOT_READY). `failures` saturating
+ * at UINT8_MAX also gives up, so the wait cannot outlive its counter.
+ *
+ * Pure (no globals, no RTOS) so tests/host/check_1422_remount_step.py can
+ * compile and run the real function. */
+typedef enum {
+    SD_REMOUNT_RETRY,     /* sleep SD_MOUNT_RETRY_DELAY_MS, then try again */
+    SD_REMOUNT_WAIT,      /* try again later without blocking the SD task */
+    SD_REMOUNT_GIVE_UP
+} sd_remount_step_t;
+
+static sd_remount_step_t sd_RemountStep(bool resumingAfterError,
+                                        sd_card_manager_mode_t mode,
+                                        SYS_FS_ERROR err,
+                                        uint8_t failures,
+                                        uint32_t waitedMs) {
+    if (resumingAfterError
+            && (mode == SD_CARD_MANAGER_MODE_WRITE)
+            && (err == SYS_FS_ERROR_NOT_READY)) {
+        return ((waitedMs >= SD_REMOUNT_AFTER_ERROR_WAIT_MS)
+                || (failures == UINT8_MAX))
+               ? SD_REMOUNT_GIVE_UP : SD_REMOUNT_WAIT;
+    }
+    return (failures >= SD_MOUNT_MAX_RETRIES) ? SD_REMOUNT_GIVE_UP
+                                              : SD_REMOUNT_RETRY;
+}
+
 /* `filesOnly` skips SUBDIRECTORY entries, counting only files.
  *
  * #1124 r12 finding 1 needs that distinction and the combined count cannot
@@ -2104,6 +2253,11 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
     gSDCardData.manifestBytes = 0;
     gSDCardData.manifestLines = 0;
     gSDCardData.manifestFragmentPending = false;
+    gSDCardData.manifestBytesSynced = 0;     /* #1422 */
+    gSDCardData.manifestBytesClaim = 0;
+    gSDCardData.manifestSyncUnconfirmed = false;
+    gSDCardData.manifestPendingCount = 0;
+    gSDCardData.manifestUnheld = 0;
     /* ⛔⛔ #1124 r21: THE OVERWRITE AUTHORISATION IS RETAINED-RAM TOO, and was
      * not on this list. It lives in gSDCardData, which the paragraph above
      * says in so many words does NOT get its compile-time zero across an MCLR
@@ -2128,6 +2282,8 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * flag. Scrubbed here, a reset of any kind disarms it. */
     gFailNextWrite = false;
     gFailNextSessionWrite = false;  /* #1031: same #409 scrub */
+    gFailNextCardDrop = false;      /* #1422: same #409 scrub */
+    gCardDropBytesSeen = 0U;
 
     static bool isInitDone = false;
     if (!isInitDone) {
@@ -3675,14 +3831,29 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
      * the handle invalid, yet the session continues; without this the
      * continuation refused its own manifest, or with the grant DELETED it.
      *
-     * Claimed only when the file is the size we wrote. Anything else is not
-     * provably the file we wrote -- a card swapped during recovery, or a
-     * record a failed close left short -- so it is refused, and refused
-     * WITH the grant too: removing it would destroy whatever it is on the
-     * strength of a name match, which is the defect this gate exists for. */
+     * ⛔ #1422 (operator ruling 2026-12-11): a manifest SHORTER than what we
+     * wrote is ours too. That is what a card drop leaves -- the records still
+     * in FatFs's cache never reached the card -- and refusing it ended the
+     * session the recovery had just saved (E: 5 of 31 bench drops). The
+     * resume rewrites the missing records. "We'd rather resume recording than
+     * worry about someone putting in a different card", so no check here
+     * tries to tell our short file from another card's.
+     *
+     * Any size is ours while NOTHING of ours is durable yet: the file there is
+     * then whatever the create replaced, still on the card because nothing
+     * has made the create durable (a drop before the first rotation's sync),
+     * and the resume creates it again -- every record is held or counted, so
+     * none is lost by that (audit r1 census).
+     *
+     * Still refused, WITH the grant too, once something IS durable: a file
+     * LONGER than our own writes can have left it (manifestBytesClaim). That
+     * refusal exists only against a swapped card or a foreign writer; per the
+     * same ruling it is kept and listed for the operator's follow-up rather
+     * than removed here. */
     if (gSDCardData.manifestOwnedBySession) {
         if (((mst.fattrib & SYS_FS_ATTR_DIR) == 0u)
-                && (mst.fsize == gSDCardData.manifestBytes)) {
+                && ((gSDCardData.manifestBytesSynced == 0u)
+                    || (mst.fsize <= gSDCardData.manifestBytesClaim))) {
             return true;                /* ours, closed by recovery */
         }
         gSDCardData.writeRefuseReason = SD_REFUSE_MANIFEST_NOT_OURS;
@@ -3716,6 +3887,15 @@ static bool sd_TargetSafeToOpenForWrite(const char *dataPath) {
     }
     return true;
 }
+
+/* #1422: the record writer and its durability helpers are defined beside
+ * sd_AppendManifestLine; the resume below rewrites through them. */
+static bool sd_WriteManifestRecord(const char* line, int lineLen,
+                                   bool countLine);
+static void sd_HoldManifestRecord(const char* line, int lineLen);
+static void sd_ManifestDurableAt(uint32_t bytes);
+static void sd_ManifestLanded(void);
+static void sd_SyncManifest(void);
 
 static void sd_OpenSessionManifest(void) {
     /* ⛔ #1124 r13 / OPERATOR ITEM 8 = B: NO BUCKET-NAME REFUSAL HERE EITHER.
@@ -4085,6 +4265,7 @@ static void sd_OpenSessionManifest(void) {
     /* #1124 r40: created, so ours -- and empty, so zero bytes are ours. */
     gSDCardData.manifestOwnedBySession = true;
     gSDCardData.manifestBytes = 0;
+    sd_ManifestDurableAt(0u);     /* #1422: nothing written, nothing held */
     /* #1124 r11 finding 1: the fragment latch is a property of the OPEN FILE,
      * not of the session, so a successful open clears it. A later open cannot
      * inherit a fragment from an earlier file it never wrote to. The two
@@ -4099,18 +4280,37 @@ static void sd_OpenSessionManifest(void) {
  *
  * NOT through sd_OpenSessionManifest: that opens SYS_FS_FILE_OPEN_WRITE,
  * which truncates (FA_CREATE_ALWAYS), and would erase every record the
- * session made before the error. READ_PLUS opens an EXISTING file only, so a
- * manifest that has vanished is not silently recreated without its earlier
- * records either.
+ * session made before the error. READ_PLUS opens an EXISTING file only.
  *
- * The size must equal manifestBytes, the same identity test the gate applies;
- * a mismatch means this is not provably the file we wrote, so nothing is
- * appended to it. Both failures leave the rest of the session unrecorded and
- * say so -- the parts it does record stay correct, which is the property a
- * manifest exists for.
+ * ⛔ #1422 (operator ruling 2026-12-11): RESUME, AND REWRITE WHAT THE DROP
+ * LOST, so the index is complete. The file used to have to be exactly the size
+ * we wrote, and a drop never leaves that: the records written since the last
+ * sync were still in FatFs's cache. Now:
  *
- * manifestFragmentPending is deliberately NOT cleared (unlike the create):
- * this is the same file, so an unterminated fragment in it is still there.
+ *   - its size is checked against the DURABLE boundary, manifestBytesSynced,
+ *     a line end confirmed by a sync or close. Exactly there: append. Past it
+ *     (a sync that reported failure but landed, or a fragment a successful
+ *     close persisted): seek back to it and truncate, so nothing is written
+ *     onto a partial line (#1124 r11) and nothing is recorded twice;
+ *   - the held records (manifestPending) are written again from there, and
+ *     any past the queue's capacity are reported by count;
+ *   - nothing durable yet: created again, whatever is there. Every record
+ *     written is held or counted, so none is lost by that; and what is there
+ *     may be the file the create replaced, which a drop before the create
+ *     became durable leaves on the card (audit r1 census);
+ *   - the upper bound is manifestBytesClaim, not manifestBytes: a trim below
+ *     is in FatFs's cache only, and a second drop before it is durable leaves
+ *     the longer file, which is still ours (audit r1).
+ *
+ * Kept and listed for the operator's follow-up, not removed, once something
+ * is durable: refusing a file shorter than the durable boundary or longer
+ * than our own writes can have left it, and refusing to recreate one that is
+ * missing. Our own writes and a card drop cannot produce any of these, so
+ * they exist only against a swapped card. Each still lets the session
+ * continue; only its later records go unrecorded, and that is logged.
+ *
+ * manifestFragmentPending is cleared because writing resumes AT the boundary:
+ * below it there is no fragment, by the boundary's definition.
  *
  * noinline: called from ProcessState, and inlined there its path buffer would
  * join ProcessState's own frame and so the deepest chain of the SD task. */
@@ -4120,23 +4320,58 @@ static void __attribute__((noinline)) sd_ResumeSessionManifest(void) {
             || !sd_SessionManifestPath(path, sizeof(path))) {
         return;
     }
-    const SYS_FS_HANDLE h = SYS_FS_FileOpen(path, SYS_FS_FILE_OPEN_READ_PLUS);
+    const uint32_t durable = gSDCardData.manifestBytesSynced;
+    SYS_FS_HANDLE h = SYS_FS_FileOpen(path, (durable == 0u)
+                                            ? SYS_FS_FILE_OPEN_WRITE
+                                            : SYS_FS_FILE_OPEN_READ_PLUS);
     if (h == SYS_FS_HANDLE_INVALID) {
         LOG_E("[SD] #924 manifest not reopened after recovery (err=%d) - "
               "later parts unrecorded", (int)SYS_FS_Error());
         return;
     }
     const int32_t size = SYS_FS_FileSize(h);
-    if ((size < 0) || ((uint32_t)size != gSDCardData.manifestBytes)
-            || (SYS_FS_FileSeek(h, 0, SYS_FS_SEEK_END) < 0)) {
+    bool placed = (size >= 0)
+            && ((uint32_t)size >= durable)
+            && ((uint32_t)size <= gSDCardData.manifestBytesClaim);
+    if (placed && ((uint32_t)size > durable)) {
+        placed = (SYS_FS_FileSeek(h, (int32_t)durable, SYS_FS_SEEK_SET) >= 0)
+                && (SYS_FS_FileTruncate(h) == SYS_FS_RES_SUCCESS);
+    } else if (placed) {
+        placed = (SYS_FS_FileSeek(h, 0, SYS_FS_SEEK_END) >= 0);
+    }
+    if (!placed) {
         (void)SYS_FS_FileClose(h);
-        LOG_E("[SD] #924 manifest changed during recovery (%ld of %lu B) - "
-              "later parts unrecorded", (long)size,
-              (unsigned long)gSDCardData.manifestBytes);
+        LOG_E("[SD] #924 manifest changed during recovery (%ld B, %lu durable, "
+              "%lu written) - later parts unrecorded", (long)size,
+              (unsigned long)durable,
+              (unsigned long)gSDCardData.manifestBytesClaim);
         return;
     }
     gSDCardData.manifestHandle = h;
-    LOG_D("[SD] #924 manifest '%s' reopened\r\n", path);
+    gSDCardData.manifestBytes = durable;
+    gSDCardData.manifestFragmentPending = false;
+    gSDCardData.manifestSyncUnconfirmed = false;   /* a new handle */
+    /* Only a fragment stops the rewrite: it leaves the sync below skipped, so
+     * every record stays held for a later resume. A short line that WAS
+     * terminated is contained to itself, as on the append path, so the
+     * records after it are still written -- stopping there would let the sync
+     * release them unwritten. */
+    uint8_t rewritten = 0u;
+    for (uint8_t i = 0u; (i < gSDCardData.manifestPendingCount)
+                         && !gSDCardData.manifestFragmentPending; i++) {
+        if (sd_WriteManifestRecord(gSDCardData.manifestPending[i],
+                                   (int)gSDCardData.manifestPendingLen[i],
+                                   false)) {
+            rewritten++;
+        }
+    }
+    if (gSDCardData.manifestUnheld != 0u) {
+        LOG_E("[SD] #1422 manifest lacks %u record(s) lost with the card",
+              (unsigned)gSDCardData.manifestUnheld);
+    }
+    LOG_I("[SD] #1422 manifest reopened at %lu B, %u record(s) rewritten",
+          (unsigned long)durable, (unsigned)rewritten);
+    sd_SyncManifest();
 }
 
 
@@ -4151,14 +4386,6 @@ static void sd_AppendManifestLine(void) {
     if (gSDCardData.manifestHandle == SYS_FS_HANDLE_INVALID) {
         return;
     }
-    /* #1124 r11 finding 1: an unterminated fragment is already in the file and
-     * could not be closed, so appending here would FUSE this record onto it.
-     * Stop for the session. The handle is deliberately left open -- UNMOUNT_DISK
-     * closes it, which is what flushes the directory entry for what DID land. */
-    if (gSDCardData.manifestFragmentPending) {
-        return;
-    }
-
     /* ⛔ #1124 r13 / OPERATOR ITEM 8 = B: EVERY FILE BY ITS FULL PATH.
      *
      * Ruled on this PR 2026-10-27 (issuecomment-6450419546): the session file
@@ -4186,6 +4413,38 @@ static void sd_AppendManifestLine(void) {
         return;
     }
 
+    /* #1422: held BEFORE it is written, so a card drop that eats the write
+     * (FatFs reports it written while it is only in its sector cache) still
+     * leaves the text for the resume to rewrite. Released by the next sync
+     * that succeeds -- the periodic flush's, normally, which runs outside
+     * the rotation window (see sd_SyncManifest). Only a FULL queue syncs
+     * here, inside the window: rotations are then outpacing the periodic
+     * flush, and the next record could otherwise not be held. */
+    sd_HoldManifestRecord(line, lineLen);
+    /* #1124 r11 finding 1: an unterminated fragment is already in the file and
+     * could not be closed, so writing here would FUSE this record onto it.
+     * Nothing more is WRITTEN this session -- but the record is still held
+     * above (#1422), so a resume after a card drop, which trims the fragment
+     * away, rewrites it too, or counts it if the queue is full. Skipping the
+     * hold as well would let that resume present an index with these records
+     * silently missing. The handle is deliberately left open -- UNMOUNT_DISK
+     * closes it, which is what flushes the directory entry for what DID land. */
+    if (gSDCardData.manifestFragmentPending) {
+        return;
+    }
+    (void)sd_WriteManifestRecord(line, lineLen, true);
+    if (gSDCardData.manifestPendingCount >= SD_MANIFEST_PENDING_MAX) {
+        sd_SyncManifest();
+    }
+}
+
+/* #1422: write one formatted record at the manifest handle's position.
+ * Shared by the append above and by the resume's rewrite, so both get the
+ * same bounded completion and the same fragment rule (#1124 r11). Returns
+ * true only when the whole line landed; countLine is false for a rewrite,
+ * whose record was already counted when it was first written. */
+static bool sd_WriteManifestRecord(const char* line, int lineLen,
+                                   bool countLine) {
     /* #924 (Qodo round 1): A SHORT WRITE HAS ALREADY PUT BYTES ON THE CARD, so
      * "log it and give up" is not a no-op -- it leaves a headless FRAGMENT that
      * the NEXT append concatenates onto, turning one lost record into two
@@ -4210,14 +4469,39 @@ static void sd_AppendManifestLine(void) {
                                           (const void*)(line + off),
                                           (size_t)lineLen - off);
         if (wrote <= 0) {
+            /* #1422 audit r3: Harmony returns -1 for a write that failed PART
+             * WAY (sys_fs.c replaces the count whenever FatFs reports an
+             * error), yet f_write has already advanced the file by the chunks
+             * it copied (ff.c f_write: objsize grows per chunk; ABORT keeps
+             * them). Ask FatFs how long the file now is, so those bytes are
+             * counted: the claim must cover them, or a later reopen refuses
+             * our own longer file, and the fragment test below must see them,
+             * or it would think nothing landed. The manifest is only ever
+             * appended at its end, so growth here is this line's. */
+            const int32_t now = SYS_FS_FileSize(gSDCardData.manifestHandle);
+            if ((now > 0) && ((uint32_t)now > gSDCardData.manifestBytes)) {
+                const uint32_t landed = (uint32_t)now - gSDCardData.manifestBytes;
+                const size_t left = (size_t)lineLen - off;
+                off += (landed < left) ? (size_t)landed : left;
+                gSDCardData.manifestBytes = (uint32_t)now;
+                sd_ManifestLanded();
+            }
             break;      /* error or no progress: retrying cannot help */
         }
         off += (size_t)wrote;
         gSDCardData.manifestBytes += (uint32_t)wrote;   /* #1124 r40 */
+        sd_ManifestLanded();
         tries++;
     }
 
     if (off != (size_t)lineLen) {
+        /* #1422 audit r2: a write that failed before any byte landed leaves
+         * FatFs's "modified" flag clear (f_write returns before setting it),
+         * so the close that follows is a no-op success -- and would release
+         * this record, never written, from the held queue. Treat it as a
+         * failed sync: nothing is confirmed until a write lands. A terminator
+         * that lands below clears this again, as for any landed write. */
+        gSDCardData.manifestSyncUnconfirmed = true;
         LOG_E("[SD] #924 manifest write short: %u of %d byte(s)",
               (unsigned)off, lineLen);
         /* ONLY when bytes actually landed. off == 0 means the very first write
@@ -4255,6 +4539,7 @@ static void sd_AppendManifestLine(void) {
                                                 sizeof(nl)) == (int)sizeof(nl));
             if (terminated) {
                 gSDCardData.manifestBytes += (uint32_t)sizeof(nl); /* r40 */
+                sd_ManifestLanded();
             }
         }
         if (!terminated) {
@@ -4263,9 +4548,81 @@ static void sd_AppendManifestLine(void) {
             LOG_E("[SD] #924 manifest stopped: fragment of %u byte(s) could not "
                   "be terminated", (unsigned)off);
         }
+        return false;
+    }
+    if (countLine) {
+        gSDCardData.manifestLines++;
+    }
+    return true;
+}
+
+/* #1422: keep a record's text until a sync confirms it. Past the queue's
+ * capacity the record is counted instead, so a resume can say how many it
+ * could not rewrite rather than present the gap as a complete index. */
+static void sd_HoldManifestRecord(const char* line, int lineLen) {
+    if (gSDCardData.manifestPendingCount < SD_MANIFEST_PENDING_MAX) {
+        const uint8_t i = gSDCardData.manifestPendingCount;
+        memcpy(gSDCardData.manifestPending[i], line, (size_t)lineLen);
+        gSDCardData.manifestPendingLen[i] = (uint8_t)lineLen;
+        gSDCardData.manifestPendingCount++;
+    } else if (gSDCardData.manifestUnheld < UINT8_MAX) {
+        gSDCardData.manifestUnheld++;
+    }
+}
+
+/* #1422: everything written is now durable, so nothing needs rewriting, and
+ * the card's size is `bytes` -- so that is also the most a reopen can find. */
+static void sd_ManifestDurableAt(uint32_t bytes) {
+    gSDCardData.manifestBytesSynced = bytes;
+    gSDCardData.manifestBytesClaim = bytes;
+    gSDCardData.manifestSyncUnconfirmed = false;
+    gSDCardData.manifestPendingCount = 0u;
+    gSDCardData.manifestUnheld = 0u;
+}
+
+/* #1422 audit r1: bytes landed. The card may now hold up to manifestBytes of
+ * our writes, and FatFs has marked the file modified again, so the next sync
+ * really writes the directory entry. */
+static void sd_ManifestLanded(void) {
+    if (gSDCardData.manifestBytes > gSDCardData.manifestBytesClaim) {
+        gSDCardData.manifestBytesClaim = gSDCardData.manifestBytes;
+    }
+    gSDCardData.manifestSyncUnconfirmed = false;
+}
+
+/* #1422: make the records written so far durable, so a card drop can lose
+ * only what comes after. Without this the manifest reached the card only at
+ * its close, and a drop lost every record of the session (E: the on-card
+ * manifest was 0 B after every bench drop).
+ *
+ * Called from the periodic flush, after the data file's own sync succeeded,
+ * so a rotation pays nothing extra inside its window: #924 deliberately kept
+ * a metadata flush out of that window ("No per-line FileSync",
+ * docs/SD_SUBSYSTEM.md). Nothing held means nothing to make durable, so the
+ * periodic flush of a session that has not rotated costs nothing either.
+ *
+ * Not while a fragment is pending: manifestBytes then ends inside a line, and
+ * the durable boundary must be a line end, or a resume would write from the
+ * middle of the fragment (#1124 r11). A failed sync is not logged here; the
+ * records stay held, and the close or the resume that follows reports.
+ *
+ * ⛔ audit r1/r2: a success right after a FAILED sync or a failed record
+ * write confirms nothing -- FatFs's modified flag is clear, so this sync did
+ * no I/O (and with the card gone, validate still passes: diskio.c's
+ * disk_status returns 0) -- and the records stay held until a write has
+ * landed since (see manifestSyncUnconfirmed). */
+static void sd_SyncManifest(void) {
+    if ((gSDCardData.manifestHandle == SYS_FS_HANDLE_INVALID)
+            || gSDCardData.manifestFragmentPending
+            || ((gSDCardData.manifestPendingCount == 0u)
+                && (gSDCardData.manifestUnheld == 0u))) {
         return;
     }
-    gSDCardData.manifestLines++;
+    if (SYS_FS_FileSync(gSDCardData.manifestHandle) != SYS_FS_RES_SUCCESS) {
+        gSDCardData.manifestSyncUnconfirmed = true;
+    } else if (!gSDCardData.manifestSyncUnconfirmed) {
+        sd_ManifestDurableAt(gSDCardData.manifestBytes);
+    }
 }
 
 /* Close the manifest. Idempotent, because UNMOUNT_DISK can be re-entered by
@@ -4310,6 +4667,15 @@ static void sd_CloseSessionManifest(void) {
     LOG_I("[SD] #924 manifest closed: %u file(s) recorded",
           (unsigned)gSDCardData.manifestLines);
     gSDCardData.manifestHandle = SYS_FS_HANDLE_INVALID;
+    /* #1422: f_close synced it, so it is durable -- unless it ends in a
+     * fragment, when the boundary stays at the last confirmed line end and a
+     * resume trims back to it (see sd_SyncManifest); or unless a sync failed
+     * with nothing written since, when this close was a no-op that confirms
+     * nothing (audit r1, manifestSyncUnconfirmed). */
+    if (!gSDCardData.manifestFragmentPending
+            && !gSDCardData.manifestSyncUnconfirmed) {
+        sd_ManifestDurableAt(gSDCardData.manifestBytes);
+    }
 }
 
 /* #1167: the card's free space, for SYST:STR:STATS? during an SD session.
@@ -4466,6 +4832,7 @@ void sd_card_manager_ProcessState() {
                 if ((!needsDir || dirValid) && (!needsFile || fileValid)) {
                     errorLogged = false;  // Reset flag on successful validation
                     gSDCardData.mountRetryCount = 0;
+                    gSDCardData.remountWaiting = false;   /* #1422 */
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK;
                 } else {
                     // Only log error once per enable, not continuously
@@ -4480,6 +4847,16 @@ void sd_card_manager_ProcessState() {
             }
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK:
+            /* #1422: between the attempts of a remount that is waiting for the
+             * card, return to the SD task instead of sleeping in it. This task
+             * also runs DRV_SDSPI_Tasks and SYS_FS_Tasks (app_SDCardTask), and
+             * re-detecting a dropped card takes many of their passes; a
+             * vTaskDelay here would allow one pass per attempt. */
+            if (gSDCardData.remountWaiting
+                    && (xTaskGetTickCount() - gSDCardData.remountLastTry)
+                       < pdMS_TO_TICKS(SD_MOUNT_RETRY_DELAY_MS)) {
+                break;
+            }
             gSDCardData.sdCardWritePending = 0;
             gSDCardData.writeBufferLength = 0;
             gSDCardData.sdCardWriteBufferOffset = 0;
@@ -4488,8 +4865,36 @@ void sd_card_manager_ProcessState() {
                 int mountResult = SYS_FS_Mount(SD_CARD_MANAGER_DISK_DEV_NAME, SD_CARD_MANAGER_DISK_MOUNT_NAME, FAT, 0, NULL);
                 SD_CheckFsOpDuration(mountStart, "SYS_FS_Mount", mountResult);
                 if (mountResult != 0) {
+                    const SYS_FS_ERROR mountErr = SYS_FS_Error();
+                    const TickType_t now = xTaskGetTickCount();
                     gSDCardData.mountRetryCount++;
-                    if (gSDCardData.mountRetryCount >= SD_MOUNT_MAX_RETRIES) {
+                    /* #1422: see sd_RemountStep. While it waits, samples that
+                     * cannot be queued are counted as SD loss by the streaming
+                     * task (Streaming_CountSdDrop), not dropped silently. */
+                    const uint32_t waitedMs = gSDCardData.remountWaiting
+                            ? (uint32_t)(now - gSDCardData.remountWaitStart) * portTICK_PERIOD_MS
+                            : 0U;
+                    const sd_remount_step_t step = sd_RemountStep(
+                            gSDCardData.resumingAfterError, gpSDCardSettings->mode,
+                            mountErr, gSDCardData.mountRetryCount, waitedMs);
+                    if (step == SD_REMOUNT_WAIT) {
+                        extern void DRV_SDSPI_DetectPollExpireNow(SYS_MODULE_OBJ object);
+                        if (!gSDCardData.remountWaiting) {
+                            gSDCardData.remountWaiting = true;
+                            gSDCardData.remountWaitStart = now;
+                            /* Re-detect now instead of on the next poll. */
+                            DRV_SDSPI_DetectPollExpireNow(0);
+                        }
+                        gSDCardData.remountLastTry = now;
+                        /* Next attempt after SD_MOUNT_RETRY_DELAY_MS, without
+                         * blocking the task (see the top of this state). */
+                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK;
+                    } else if (step == SD_REMOUNT_GIVE_UP) {
+                        if (gSDCardData.remountWaiting) {
+                            LOG_E("[SD] card not back %u ms after a write error",
+                                  (unsigned)waitedMs);
+                        }
+                        gSDCardData.remountWaiting = false;
                         LOG_E("[SD] Mount failed after %d attempts - check SD card is FAT32 formatted",
                               gSDCardData.mountRetryCount);
                         /* #613: roll the enable back so the armed-but-broken
@@ -4520,6 +4925,7 @@ void sd_card_manager_ProcessState() {
                         gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_MOUNT_DISK;
                     }
                 } else {
+                    gSDCardData.remountWaiting = false;   /* #1422 */
                     /* Mount was successful. Validate filesystem type. */
                     FATFS *fs = NULL;
                     uint32_t freeClusters = 0;
@@ -5009,6 +5415,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.manifestBytes = 0;
                 gSDCardData.manifestLines = 0;
                 gSDCardData.manifestFragmentPending = false;
+                sd_ManifestDurableAt(0u);   /* #1422 */
                 memset(gSDCardData.baseFilename, 0, sizeof(gSDCardData.baseFilename));
                 gSDCardData.fileSplittingEnabled = false;
                 LOG_D("[SD] File splitting state reset for next session\r\n");
@@ -7231,6 +7638,9 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.totalBytesFlushPending = 0;
                     gSDCardData.lastFlushMillis = currentMillis;
                     xSemaphoreGive(gSDCardData.wMutex);
+                    /* #1422: and the manifest's records since the last
+                     * rotation, here rather than in the rotation window. */
+                    sd_SyncManifest();
                 }
             } else {
                 xSemaphoreGive(gSDCardData.wMutex);
@@ -8617,6 +9027,20 @@ bool sd_card_manager_FailNextWriteArmed(void) {
      * injection actually fired rather than inferring it. A 1 after a stop means
      * no such write had data to issue, not that it fired silently. */
     return gFailNextWrite;
+}
+
+/* #1422: FAILNext 3. Placed after FailNextWriteArmed on purpose: the #981
+ * host check reads SetFailNextWrite..FailNextWriteArmed as one range and
+ * requires it to hold no critical section. */
+void sd_card_manager_SetFailNextCardDrop(bool arm) {
+    taskENTER_CRITICAL();
+    gCardDropBytesSeen = 0U;
+    gFailNextCardDrop = arm;
+    taskEXIT_CRITICAL();
+}
+
+bool sd_card_manager_FailNextCardDropArmed(void) {
+    return gFailNextCardDrop;
 }
 
 void sd_card_manager_InvalidateCrcResult(void) {
