@@ -170,6 +170,7 @@ static settings_t *gpSDCardSettings = &gSettings;
 static struct {
     bool lastOperationSuccess;
     bool discMounted;
+    bool remountWaiting;   /* #1422: read and cleared by the extracted arms */
     int currentProcessState;
     char filePath[64];
 } gSDCardData;
