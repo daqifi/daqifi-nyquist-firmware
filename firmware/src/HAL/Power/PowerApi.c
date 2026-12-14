@@ -299,6 +299,15 @@ static void Power_Up(bool enableExtPower);
  * Function to turn off power capabilities
  */
 static void Power_Down(void);
+
+/* #1481: completed power-downs since boot. Power_Down() is the one writer (the
+ * power task; an aligned 32-bit store is atomic on PIC32MZ) and wrap is
+ * harmless -- readers compare two values for inequality, never order. It lives
+ * here rather than in tPowerData so that no copy of that struct
+ * (BoardData_Set(BOARDDATA_POWER_DATA, ...) memcpys the whole thing, including
+ * onto itself) can ever write back a stale value. SYST:POW:STAT 0 reads it to
+ * learn whether its power-down happened (PowerSet_DownOutcome). */
+static volatile uint32_t sPowerDownCount = 0u;
 /*!
  * Function to upate power state
  */
@@ -625,6 +634,12 @@ void Power_Down(void) {
 
     pData->powerState = STANDBY;
     pData->requestedPowerState = NO_CHANGE;
+    /* #1481: after the clear, so an advance always means "the down ran". */
+    sPowerDownCount++;
+}
+
+uint32_t Power_DownCount(void) {
+    return sPowerDownCount;
 }
 
 /*

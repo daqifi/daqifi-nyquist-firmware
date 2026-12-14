@@ -6,9 +6,10 @@ cannot see whether the setter uses them (SCPIInterface.c does not build on the
 host). This reads the real source, comments stripped:
 
   P1  the setter commits through PowerSet_Commit on powerState, the request
-      and the in-flight flag, and that call is ALONE inside one
-      taskENTER_CRITICAL/taskEXIT_CRITICAL pair (the handler runs on two
-      tasks: a split decide-then-write lets two POW 0s both commit);
+      and the in-flight flag, inside one taskENTER_CRITICAL/taskEXIT_CRITICAL
+      pair holding only that call and the Power_DownCount() capture an AWAIT
+      waits on (the handler runs on two tasks: a split decide-then-write lets
+      two POW 0s both commit);
   P2  REFUSE pushes SCPI_ERROR_EXECUTION_ERROR and returns;
   P3  the setter no longer decides by itself: no powerState-only early
       return, no direct PowerSet_Decide call;
@@ -16,23 +17,35 @@ host). This reads the real source, comments stripped:
       SCPI_PowerDownAnswer on the wait's outcome, which answers OK for DONE
       and COMPLETING (a committed down still completing at the bound will
       happen) and pushes -200 for CANCELLED;
-  P5  the wait reads powerState, the request and the flag through
-      PowerSet_DownOutcome under ONE critical section (a torn read looks
-      CANCELLED), loops only while COMPLETING, is bounded by
-      POWER_SET_DOWN_WAIT_MS, and yields;
+  P5  the wait reads the request, the flag and Power_DownCount() through
+      PowerSet_DownOutcome under ONE critical section, against the capture it
+      was handed; loops only while COMPLETING, is bounded by
+      POWER_SET_DOWN_WAIT_MS, and yields; and pumps WiFi only when it runs on
+      the WiFi task (a TCP command) -- any other caller pumping contends for
+      gProcessStateMutex, whose timeout logs an error per miss;
   P6  the flag is never written by a plain assignment (raised only in
       PowerSet_Commit, lowered only in PowerSet_PostDown), and the file never
       writes requestedPowerState directly -- every write goes through the
       gate's helpers;
   P7  the committed path (SCPI_PowerDownCommitted) has exactly one return, at
       its end, the wait; and it calls PowerSet_PostDown -- the post and the
-      lowering, together -- exactly once, alone in a critical section, before
-      it. So the flag comes down on every outcome (a leaked flag would refuse
-      every later POW 1 until reboot), and the down is pending by one field
-      or the other with no gap;
+      lowering, together -- exactly once, in a critical section holding only
+      it and the Power_DownCount() capture, before it. So the flag comes down
+      on every outcome (a leaked flag would refuse every later POW 1 until
+      reboot), the down is pending by one field or the other with no gap, and
+      the capture cannot miss a Power_Down() that follows the post;
   P8  AWAIT latches the #454 auto-promote suppression from a fresh VBUS read,
       as the committed path does (audit r1: a button down latched on battery,
-      then USB arrives before it completes).
+      then USB arrives before it completes);
+  P9  neither the setter nor the committed path calls
+      BoardData_Set(BOARDDATA_POWER_DATA, ...): it memcpys the stored struct
+      onto itself, and a preempting Power_Down() would be written back over;
+  P10 the wait logs nothing, and SCPI_PowerDownAnswer logs at most one line
+      per outcome (none for DONE, one LOG_I for COMPLETING, one LOG_E for
+      CANCELLED) -- a POW 0 costs the log at most that one line;
+  P11 (PowerApi.c) sPowerDownCount has one writer, Power_Down(), whose LAST
+      statement is the increment, after the request is cleared -- so an
+      advance always means the down has fully run.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -43,6 +56,9 @@ from pathlib import Path
 
 SRC = (Path(__file__).resolve().parents[2]
        / 'firmware/src/services/SCPI/SCPIInterface.c')
+PAPI = (Path(__file__).resolve().parents[2]
+        / 'firmware/src/HAL/Power/PowerApi.c')
+COUNT = 'sPowerDownCount'
 FLAG = 'sScpiPowerDownInFlight'
 
 
@@ -68,8 +84,9 @@ def body(text, signature):
     return None
 
 
-def problems(raw):
+def problems(raw, papi_raw):
     text = strip_comments(raw)
+    papi = strip_comments(papi_raw)
     out = []
     setter = body(text, 'static scpi_result_t SCPI_SetPowerState(')
     wait = body(text, 'static PowerSetDownOutcome SCPI_PowerAwaitDown(')
@@ -83,7 +100,7 @@ def problems(raw):
     commit = (r'\s*const PowerSetDecision decision = PowerSet_Commit\(\s*'
               r'param1\s*,\s*pPowerData->powerState\s*,\s*'
               r'&pPowerData->requestedPowerState\s*,\s*&' + FLAG +
-              r'\s*\);\s*')
+              r'\s*\);\s*downsAtDecide\s*=\s*Power_DownCount\(\);\s*')
     if not m or not re.fullmatch(commit, m.group(1)) \
             or setter.count('taskENTER_CRITICAL') != 1 \
             or setter.count('taskEXIT_CRITICAL') != 1:
@@ -105,10 +122,12 @@ def problems(raw):
 
     aw = case(setter, 'POWER_SET_AWAIT_DOWN')
     if not re.search(r'return SCPI_PowerDownAnswer\(\s*context\s*,\s*'
-                     r'SCPI_PowerAwaitDown\(pPowerData\)\s*\);', aw):
+                     r'SCPI_PowerAwaitDown\(\s*context\s*,\s*pPowerData'
+                     r'\s*,\s*downsAtDecide\s*\)\s*\);', aw):
         out.append('P4: AWAIT does not answer on the wait\'s outcome')
     if not re.search(r'return SCPI_PowerDownAnswer\(\s*context\s*,\s*'
-                     r'SCPI_PowerDownCommitted\(pPowerData\)\s*\);\s*\}$',
+                     r'SCPI_PowerDownCommitted\(\s*context\s*,\s*'
+                     r'pPowerData\s*\)\s*\);\s*\}$',
                      setter):
         out.append('P4: the committed POW 0 does not answer on its outcome')
     if answer is None:
@@ -133,12 +152,12 @@ def problems(raw):
         wm = re.search(r'taskENTER_CRITICAL\(\);(.*?)taskEXIT_CRITICAL\(\);',
                        wait, re.S)
         snap = (r'\s*const PowerSetDownOutcome outcome = PowerSet_DownOutcome'
-                r'\(\s*pPowerData->powerState\s*,\s*'
-                r'pPowerData->requestedPowerState\s*,\s*' + FLAG +
-                r'\s*!=\s*0u\s*\);\s*')
+                r'\(\s*pPowerData->requestedPowerState\s*,\s*' + FLAG +
+                r'\s*!=\s*0u\s*,\s*Power_DownCount\(\)\s*,\s*'
+                r'downsAtCapture\s*\);\s*')
         if not wm or not re.fullmatch(snap, wm.group(1)):
-            out.append('P5: the wait does not snapshot all three fields in '
-                       'one critical section')
+            out.append('P5: the wait does not snapshot the request, the flag '
+                       'and the counter in one critical section')
         if not re.search(r'outcome\s*!=\s*POWER_SET_DOWN_COMPLETING\s*\|\|',
                          wait):
             out.append('P5: the wait does not stop on a non-COMPLETING '
@@ -147,6 +166,15 @@ def problems(raw):
             out.append('P5: the wait is not bounded by POWER_SET_DOWN_WAIT_MS')
         if 'vTaskDelay' not in wait:
             out.append('P5: the wait does not yield')
+        gate = re.search(r'const bool onWifiTask\s*=\s*\(\s*SCPI_GetInterface'
+                         r'\(\s*context\s*\)\s*==\s*StreamingInterface_WiFi'
+                         r'\s*\);', wait)
+        pumps = re.findall(r'wifi_manager_ProcessState\w*\(', wait)
+        if not gate or len(pumps) != 1 or not re.search(
+                r'if\s*\(\s*onWifiTask\s*\)\s*\{\s*'
+                r'wifi_manager_ProcessStateNoTcpRx\(\);\s*\}', wait):
+            out.append('P5: the wait pumps WiFi from a task other than the '
+                       'WiFi task')
 
     writes = re.findall(r'\b' + FLAG + r'\s*=(?!=)', text)
     init = len(re.findall(r'static volatile uint32_t ' + FLAG + r'\s*=',
@@ -162,21 +190,54 @@ def problems(raw):
     else:
         rets = re.findall(r'\breturn\b', down)
         if len(rets) != 1 or not re.search(
-                r'return SCPI_PowerAwaitDown\(pPowerData\);\s*\}$', down):
+                r'return SCPI_PowerAwaitDown\(\s*context\s*,\s*pPowerData'
+                r'\s*,\s*downsAtPost\s*\);\s*\}$', down):
             out.append('P7: the committed path has an exit other than its '
                        'final wait (%d returns)' % len(rets))
         pm = re.search(r'taskENTER_CRITICAL\(\);(.*?)taskEXIT_CRITICAL\(\);',
                        down, re.S)
         post = (r'\s*PowerSet_PostDown\(\s*&pPowerData->requestedPowerState'
-                r'\s*,\s*&' + FLAG + r'\s*\);\s*')
+                r'\s*,\s*&' + FLAG + r'\s*\);\s*downsAtPost\s*=\s*'
+                r'Power_DownCount\(\);\s*')
         if text.count('PowerSet_PostDown(') != 1 or not pm \
                 or not re.fullmatch(post, pm.group(1)):
-            out.append('P7: the committed path does not post and lower once, '
-                       'alone in a critical section')
+            out.append('P7: the committed path does not post, lower and '
+                       'capture once, alone in a critical section')
     if not re.search(r'pPowerData->autoPromotedThisVbusSession\s*=\s*'
                      r'Power_IsVbusPresentFresh\(\);\s*return '
                      r'SCPI_PowerDownAnswer', aw):
         out.append('P8: AWAIT does not latch the #454 suppression')
+
+    for lbl, src in (('the setter', setter), ('the committed path', down)):
+        if src is not None and re.search(
+                r'BoardData_Set\(\s*BOARDDATA_POWER_DATA', src):
+            out.append('P9: %s copies the power struct onto itself' % lbl)
+
+    if wait is not None and re.search(r'\bLOG_[A-Z_]+\(', wait):
+        out.append('P10: the wait logs')
+    if answer is not None:
+        arms = {'DONE': case(answer, 'POWER_SET_DOWN_DONE'),
+                'COMPLETING': case(answer, 'POWER_SET_DOWN_COMPLETING'),
+                'CANCELLED': answer[answer.find(
+                    'case POWER_SET_DOWN_CANCELLED:'):]}
+        want = {'DONE': 0, 'COMPLETING': 1, 'CANCELLED': 1}
+        for lbl, arm in arms.items():
+            n = len(re.findall(r'\bLOG_[A-Z_]+\(', arm))
+            if n != want[lbl]:
+                out.append('P10: the %s answer logs %d lines, not %d'
+                           % (lbl, n, want[lbl]))
+
+    pd = body(papi, 'void Power_Down(void) {')
+    writes = re.findall(r'(?:\b' + COUNT + r'\s*(?:\+\+|--|[-+*/|&^]?=(?!=))'
+                        r'|(?:\+\+|--)\s*' + COUNT + r'\b)', papi)
+    inits = len(re.findall(r'static volatile uint32_t ' + COUNT + r'\s*=',
+                           papi))
+    if pd is None or not re.search(
+            r'pData->requestedPowerState\s*=\s*NO_CHANGE;\s*' + COUNT +
+            r'\+\+;\s*\}$', pd) or inits != 1 \
+            or len(writes) != inits + 1:
+        out.append('P11: the counter is not bumped once, last, by '
+                   'Power_Down() alone (%d writes)' % (len(writes) - inits))
     return out
 
 
@@ -186,20 +247,27 @@ MUTANTS = [
      '\n\n    switch (decision)'),
     ('P1', '    taskENTER_CRITICAL();\n    const PowerSetDecision decision',
      '    const PowerSetDecision decision'),
-    ('P1', '            &sScpiPowerDownInFlight);\n    taskEXIT_CRITICAL();\n\n',
-     '            &sScpiPowerDownInFlight);\n    (void)0;\n'
-     '    taskEXIT_CRITICAL();\n\n'),
+    ('P1', '    downsAtDecide = Power_DownCount();\n    taskEXIT_CRITICAL();',
+     '    downsAtDecide = Power_DownCount();\n    (void)0;\n'
+     '    taskEXIT_CRITICAL();'),
+    ('P1', '    downsAtDecide = Power_DownCount();\n    taskEXIT_CRITICAL();',
+     '    taskEXIT_CRITICAL();\n    downsAtDecide = Power_DownCount();'),
     ('P2', '''            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
             return SCPI_RES_ERR;
         case POWER_SET_AWAIT_DOWN:''', '''            return SCPI_RES_OK;
         case POWER_SET_AWAIT_DOWN:'''),
     ('P4', '''            return SCPI_PowerDownAnswer(context,
-                                        SCPI_PowerAwaitDown(pPowerData));''',
-     '''            (void)SCPI_PowerAwaitDown(pPowerData);
+                    SCPI_PowerAwaitDown(context, pPowerData, downsAtDecide));''',
+     '''            (void)SCPI_PowerAwaitDown(context, pPowerData, downsAtDecide);
             return SCPI_RES_OK;'''),
-    ('P4', '    return SCPI_PowerDownAnswer(context, SCPI_PowerDownCommitted('
-           'pPowerData));',
-     '    (void)SCPI_PowerDownCommitted(pPowerData);\n    return SCPI_RES_OK;'),
+    ('P4', '''            return SCPI_PowerDownAnswer(context,
+                    SCPI_PowerAwaitDown(context, pPowerData, downsAtDecide));''',
+     '''            return SCPI_PowerDownAnswer(context,
+                    SCPI_PowerAwaitDown(context, pPowerData, 0u));'''),
+    ('P4', '''    return SCPI_PowerDownAnswer(context,
+                                SCPI_PowerDownCommitted(context, pPowerData));''',
+     '    (void)SCPI_PowerDownCommitted(context, pPowerData);\n'
+     '    return SCPI_RES_OK;'),
     ('P4', '''                  (unsigned)POWER_SET_DOWN_WAIT_MS);
             return SCPI_RES_OK;
         case POWER_SET_DOWN_CANCELLED:''', '''                  (unsigned)POWER_SET_DOWN_WAIT_MS);
@@ -215,12 +283,19 @@ MUTANTS = [
      '''        const PowerSetDownOutcome outcome'''),
     ('P5', 'outcome != POWER_SET_DOWN_COMPLETING ||',
      'outcome == POWER_SET_DOWN_DONE ||'),
-    ('P5', '''        wifi_manager_ProcessStateNoTcpRx();
+    ('P5', '''        }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
-}''', '''        wifi_manager_ProcessStateNoTcpRx();
+}''', '''        }
     }
 }'''),
+    ('P5', '''        if (onWifiTask) {
+            wifi_manager_ProcessStateNoTcpRx();
+        }''', '''        wifi_manager_ProcessStateNoTcpRx();'''),
+    ('P5', '(SCPI_GetInterface(context) == StreamingInterface_WiFi);',
+     '(SCPI_GetInterface(context) != StreamingInterface_WiFi);'),
+    ('P5', '                Power_DownCount(), downsAtCapture);',
+     '                Power_DownCount(), Power_DownCount());'),
     ('P6', '''        // PowerSet_Commit posted the up-request.''',
      '''        sScpiPowerDownInFlight = 0u;'''),
     ('P6', '''        // PowerSet_Commit posted the up-request.''',
@@ -228,28 +303,60 @@ MUTANTS = [
     ('P7', '''    taskENTER_CRITICAL();
     PowerSet_PostDown(&pPowerData->requestedPowerState,
                       &sScpiPowerDownInFlight);
+    downsAtPost = Power_DownCount();
     taskEXIT_CRITICAL();''', '''    if (!Power_IsVbusPresentFresh()) { return POWER_SET_DOWN_CANCELLED; }
     taskENTER_CRITICAL();
     PowerSet_PostDown(&pPowerData->requestedPowerState,
                       &sScpiPowerDownInFlight);
+    downsAtPost = Power_DownCount();
     taskEXIT_CRITICAL();'''),
     ('P7', '''    taskENTER_CRITICAL();
     PowerSet_PostDown(&pPowerData->requestedPowerState,
                       &sScpiPowerDownInFlight);
+    downsAtPost = Power_DownCount();
     taskEXIT_CRITICAL();''', '''    PowerSet_PostDown(&pPowerData->requestedPowerState,
-                      &sScpiPowerDownInFlight);'''),
+                      &sScpiPowerDownInFlight);
+    downsAtPost = Power_DownCount();'''),
+    ('P7', '    downsAtPost = Power_DownCount();\n    taskEXIT_CRITICAL();',
+     '    taskEXIT_CRITICAL();\n    downsAtPost = Power_DownCount();'),
     ('P7', '''    taskENTER_CRITICAL();
     PowerSet_PostDown(&pPowerData->requestedPowerState,
                       &sScpiPowerDownInFlight);
+    downsAtPost = Power_DownCount();
     taskEXIT_CRITICAL();''', ''),
+    ('P9', '        // PowerSet_Commit posted the up-request. No BoardData_Set',
+     '        BoardData_Set(BOARDDATA_POWER_DATA, 0, pPowerData);\n'
+     '        // PowerSet_Commit posted the up-request. No BoardData_Set'),
+    ('P9', '    return SCPI_PowerAwaitDown(context, pPowerData, downsAtPost);',
+     '    BoardData_Set(BOARDDATA_POWER_DATA, 0, pPowerData);\n'
+     '    return SCPI_PowerAwaitDown(context, pPowerData, downsAtPost);'),
+    ('P10', '        if (onWifiTask) {',
+     '        LOG_D("SYST:POW:STAT 0: waiting");\n        if (onWifiTask) {'),
+    ('P10', '''                  (unsigned)POWER_SET_DOWN_WAIT_MS);
+            return SCPI_RES_OK;
+        case POWER_SET_DOWN_CANCELLED:''', '''                  (unsigned)POWER_SET_DOWN_WAIT_MS);
+            LOG_E("SYST:POW:STAT 0: late");
+            return SCPI_RES_OK;
+        case POWER_SET_DOWN_CANCELLED:'''),
     ('P8', '''            pPowerData->autoPromotedThisVbusSession = Power_IsVbusPresentFresh();
             return SCPI_PowerDownAnswer(context,''', '''            return SCPI_PowerDownAnswer(context,'''),
 ]
 
 
-def self_test(text):
+PAPI_MUTANTS = [
+    ('P11', '    sPowerDownCount++;\n}', '}'),
+    ('P11', '''    pData->requestedPowerState = NO_CHANGE;
+    /* #1481: after the clear, so an advance always means "the down ran". */
+    sPowerDownCount++;''', '''    sPowerDownCount++;
+    pData->requestedPowerState = NO_CHANGE;'''),
+    ('P11', 'uint32_t Power_DownCount(void) {\n',
+     'uint32_t Power_DownCount(void) {\n    sPowerDownCount += 0u;\n'),
+]
+
+
+def self_test(text, papi):
     fails = 0
-    base = problems(text)
+    base = problems(text, papi)
     if base:
         print('self-test: CONTROL FAILED -- the real source does not pass: %s'
               % base)
@@ -261,7 +368,17 @@ def self_test(text):
                   % (tag, text.count(old)))
             fails += 1
             continue
-        got = problems(text.replace(old, new, 1))
+        got = problems(text.replace(old, new, 1), papi)
+        if not any(g.startswith(tag) for g in got):
+            print('self-test: mutant %s SURVIVED (%s)' % (tag, got))
+            fails += 1
+    for tag, old, new in PAPI_MUTANTS:
+        if papi.count(old) != 1:
+            print('self-test: mutant %s anchor found %d times in PowerApi.c'
+                  % (tag, papi.count(old)))
+            fails += 1
+            continue
+        got = problems(text, papi.replace(old, new, 1))
         if not any(g.startswith(tag) for g in got):
             print('self-test: mutant %s SURVIVED (%s)' % (tag, got))
             fails += 1
@@ -271,24 +388,27 @@ def self_test(text):
         '{ return SCPI_RES_OK; }\n    // #1481: decide and commit as ONE step',
         1)
     if old_ret == text or not any(g.startswith('P3') for g in
-                                  problems(old_ret)):
+                                  problems(old_ret, papi)):
         print('self-test: mutant P3 SURVIVED or did not apply')
         fails += 1
-    print('self-test: %d mutants, %d failure(s)' % (len(MUTANTS) + 1, fails))
+    print('self-test: %d mutants, %d failure(s)'
+          % (len(MUTANTS) + len(PAPI_MUTANTS) + 1, fails))
     return 1 if fails else 0
 
 
 def main():
     text = SRC.read_text(encoding='utf-8', errors='replace').replace('\r\n',
                                                                      '\n')
+    papi = PAPI.read_text(encoding='utf-8', errors='replace').replace('\r\n',
+                                                                      '\n')
     if '--self-test' in sys.argv[1:]:
-        return self_test(text)
-    got = problems(text)
+        return self_test(text, papi)
+    got = problems(text, papi)
     for g in got:
         print('check-1481: ' + g)
     if not got:
         print('check-1481: SCPI_SetPowerState commits through PowerSet_Commit '
-              '(P1-P8 hold)')
+              '(P1-P11 hold)')
     return 1 if got else 0
 
 

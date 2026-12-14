@@ -139,23 +139,34 @@ static inline void PowerSet_PostDown(volatile POWER_STATE_REQUEST *pending,
 }
 
 typedef enum {
-    POWER_SET_DOWN_DONE = 0,      /* Power_Down() has run: STANDBY, cleared */
-    POWER_SET_DOWN_COMPLETING,    /* still committed: it will happen         */
+    POWER_SET_DOWN_DONE = 0,      /* Power_Down() has run since the capture  */
+    POWER_SET_DOWN_COMPLETING,    /* not yet, but still committed: it will   */
     POWER_SET_DOWN_CANCELLED      /* neither: a newer up-request won         */
 } PowerSetDownOutcome;
 
-/* Where a power-down stands, from one consistent snapshot of the three fields
- * (the caller reads them under a critical section: a torn read -- powerState
- * before the flip, the request after Power_Down() -- would look cancelled).
- * SYST:POW:STAT 0 waits while this is COMPLETING, then answers OK for DONE or
- * COMPLETING and -200 for CANCELLED. */
+/* Where a power-down stands. `downsNow` is Power_DownCount() now and
+ * `downsAtCapture` its value read in the same critical section that posted the
+ * down (or, for a POW 0 that found one pending, that decided to await it).
+ *
+ * "Did it happen" is the COUNTER, never the state: Power_Down() clears the
+ * request to NO_CHANGE, and a newer request (a POW 1 from the other transport,
+ * which the gate rightly accepts once the down is done) overwrites that before
+ * a waiter next looks -- so STANDBY + NO_CHANGE cannot tell "done, then
+ * superseded" from "cancelled" (audit r2). Power_Down() is the counter's one
+ * writer, and it bumps it only after the clear, so an advance means the board
+ * went down after the capture, whatever was posted since.
+ *
+ * The caller reads the request, the flag and the counter under one critical
+ * section. SYST:POW:STAT 0 waits while this is COMPLETING, then answers OK for
+ * DONE or COMPLETING and -200 for CANCELLED. */
 static inline PowerSetDownOutcome PowerSet_DownOutcome(
-        POWER_STATE state, POWER_STATE_REQUEST pending, int downInFlight) {
+        POWER_STATE_REQUEST pending, int downInFlight,
+        uint32_t downsNow, uint32_t downsAtCapture) {
+    if (downsNow != downsAtCapture) {
+        return POWER_SET_DOWN_DONE;
+    }
     if (pending == DO_POWER_DOWN || downInFlight) {
         return POWER_SET_DOWN_COMPLETING;
-    }
-    if (state == STANDBY && pending == NO_CHANGE) {
-        return POWER_SET_DOWN_DONE;
     }
     return POWER_SET_DOWN_CANCELLED;
 }

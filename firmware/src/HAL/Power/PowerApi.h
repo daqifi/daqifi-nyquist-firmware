@@ -225,6 +225,10 @@ void Power_ArmRebootRestore( void );
  */
 bool Power_IsVbusPresentFresh( void );
 
+/* #1481: completed power-downs since boot (Power_Down() bumps it, once per
+ * completion). Compare two reads for inequality only; it wraps. */
+uint32_t Power_DownCount( void );
+
 
 #ifdef	__cplusplus
 }

@@ -1872,28 +1872,40 @@ static volatile uint32_t sScpiPowerDownInFlight = 0u;
 /* #1481: wait (bounded by POWER_SET_DOWN_WAIT_MS) while the power-down is
  * still COMPLETING -- posted or in flight -- so SYST:POW:STAT 0 answers only
  * once Power_Down() has run and a following POW 1 can no longer be erased.
- * The three fields are read under one critical section: a torn read
- * (powerState before the flip, the request after Power_Down()) would look
- * CANCELLED. The power task (priority 7, 100 ms loop) reaches the flip and
- * Power_Down() taking only the BQ24297 I2C mutex, per transaction, and never
- * waits on the WiFi task; the SCPI dispatch holds none of it -- only its
- * per-transport ScpiCmdGate flag -- so this yielding wait cannot deadlock it.
- * WiFi is pumped as in the #400 de-init loop below, because over TCP this
- * runs on app_WifiTask itself. -> the outcome when the wait ended. */
-static PowerSetDownOutcome SCPI_PowerAwaitDown(const tPowerData * pPowerData) {
+ * `downsAtCapture` is Power_DownCount() read in the critical section that
+ * posted (or decided to await) the down; the request, the flag and the
+ * counter are then read together under one critical section per poll. The
+ * power task (priority 7, 100 ms loop) reaches the flip and Power_Down()
+ * taking only the BQ24297 I2C mutex, per transaction, and never waits on the
+ * WiFi task; the SCPI dispatch holds none of it -- only its per-transport
+ * ScpiCmdGate flag -- so this yielding wait cannot deadlock it.
+ *
+ * WiFi is pumped ONLY when this runs on app_WifiTask (a TCP command,
+ * post-#353): that task is the one that drains the WiFi queue and flushes TCP
+ * TX, so it must keep doing so while it waits. Any other caller just sleeps --
+ * the WiFi task runs on its own, and pumping from a second task contends for
+ * gProcessStateMutex, whose 250 ms timeout logs an error per miss.
+ * -> the outcome when the wait ended. */
+static PowerSetDownOutcome SCPI_PowerAwaitDown(scpi_t * context,
+        const tPowerData * pPowerData, uint32_t downsAtCapture) {
+    const bool onWifiTask =
+            (SCPI_GetInterface(context) == StreamingInterface_WiFi);
     const TickType_t start = xTaskGetTickCount();
     for (;;) {
         taskENTER_CRITICAL();
         const PowerSetDownOutcome outcome = PowerSet_DownOutcome(
-                pPowerData->powerState, pPowerData->requestedPowerState,
-                sScpiPowerDownInFlight != 0u);
+                pPowerData->requestedPowerState,
+                sScpiPowerDownInFlight != 0u,
+                Power_DownCount(), downsAtCapture);
         taskEXIT_CRITICAL();
         if (outcome != POWER_SET_DOWN_COMPLETING ||
                 (xTaskGetTickCount() - start) >=
                 pdMS_TO_TICKS(POWER_SET_DOWN_WAIT_MS)) {
             return outcome;
         }
-        wifi_manager_ProcessStateNoTcpRx();
+        if (onWifiTask) {
+            wifi_manager_ProcessStateNoTcpRx();
+        }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
@@ -1925,7 +1937,8 @@ static scpi_result_t SCPI_PowerDownAnswer(scpi_t * context,
  * Deliberately has no early exit, so the post -- which also lowers
  * sScpiPowerDownInFlight -- runs on every outcome: a leaked flag would refuse
  * every later POW 1 until reboot. */
-static PowerSetDownOutcome SCPI_PowerDownCommitted(tPowerData * pPowerData) {
+static PowerSetDownOutcome SCPI_PowerDownCommitted(scpi_t * context,
+        tPowerData * pPowerData) {
     // #400: when transitioning from POWERED_UP* → STANDBY, clean up WiFi
     // BEFORE PowerAndUITask runs Power_Down (which kills the WINC's 3.3V
     // rail). Without this, app_WifiTask sees the power-state change only
@@ -1956,9 +1969,11 @@ static PowerSetDownOutcome SCPI_PowerDownCommitted(tPowerData * pPowerData) {
         }
     }
 
+    uint32_t downsAtPost;
     taskENTER_CRITICAL();
     PowerSet_PostDown(&pPowerData->requestedPowerState,
                       &sScpiPowerDownInFlight);
+    downsAtPost = Power_DownCount();
     taskEXIT_CRITICAL();
     /* #454: latch the per-VBUS-session auto-promote suppression so the
      * Standby handler doesn't immediately re-promote.
@@ -1983,12 +1998,11 @@ static PowerSetDownOutcome SCPI_PowerDownCommitted(tPowerData * pPowerData) {
      * The latch also still clears when VBUS goes away. */
     pPowerData->autoPromotedThisVbusSession = Power_IsVbusPresentFresh();
 
-    BoardData_Set(
-            BOARDDATA_POWER_DATA,
-            0,
-            pPowerData);
-
-    return SCPI_PowerAwaitDown(pPowerData);
+    /* No BoardData_Set(BOARDDATA_POWER_DATA, ...) here: pPowerData IS the
+     * stored struct (BoardData_Get), so that call only memcpys it onto itself
+     * -- and the power task (priority 7) can preempt the copy, run Power_Down(),
+     * and have the copy write the stale request back (#1481 r3). */
+    return SCPI_PowerAwaitDown(context, pPowerData, downsAtPost);
 }
 
 static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
@@ -2010,10 +2024,14 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
 
     // #1481: decide and commit as ONE step -- this handler runs on two tasks
     // (USB CDC, and the WiFi task for TCP). See PowerSetGate.h.
+    // The counter is read in the same section, for a POW 0 that awaits a
+    // power-down someone else posted: its advance is that down's completion.
+    uint32_t downsAtDecide;
     taskENTER_CRITICAL();
     const PowerSetDecision decision = PowerSet_Commit(
             param1, pPowerData->powerState, &pPowerData->requestedPowerState,
             &sScpiPowerDownInFlight);
+    downsAtDecide = Power_DownCount();
     taskEXIT_CRITICAL();
 
     switch (decision) {
@@ -2034,24 +2052,22 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
             // completes would otherwise auto-promote the board straight back.
             pPowerData->autoPromotedThisVbusSession = Power_IsVbusPresentFresh();
             return SCPI_PowerDownAnswer(context,
-                                        SCPI_PowerAwaitDown(pPowerData));
+                    SCPI_PowerAwaitDown(context, pPowerData, downsAtDecide));
         case POWER_SET_APPLY:
         default:
             break;
     }
 
     if (param1 != 0) {
-        // PowerSet_Commit posted the up-request.
-        BoardData_Set(
-                BOARDDATA_POWER_DATA,
-                0,
-                pPowerData);
+        // PowerSet_Commit posted the up-request. No BoardData_Set: it would
+        // only copy the stored struct onto itself, racily (see above).
         return SCPI_RES_OK;
     }
 
     // POW 0 committed and raised sScpiPowerDownInFlight; the committed path
     // lowers it with the post.
-    return SCPI_PowerDownAnswer(context, SCPI_PowerDownCommitted(pPowerData));
+    return SCPI_PowerDownAnswer(context,
+                                SCPI_PowerDownCommitted(context, pPowerData));
 }
 
 /**
