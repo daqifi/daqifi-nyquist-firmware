@@ -71,10 +71,18 @@ uint64_t UsbCdc_GetWireBytesSent(void)
 
 /* fw#1361: bytes of a previous opener's reply that a port reopen discarded
  * (UsbCdc_ReopenRecover): its in-flight write, counted whole, plus the bytes
- * queued behind it. Cumulative since boot, so a dropped span is never silent
- * (#371). Single writer, the USB task, inside a critical section so a SCPI
- * task's 64-bit read cannot tear. */
+ * queued behind it -- and, since #1385, USB SCPI output a command wrote after
+ * its opener had gone (UsbCdc_ScpiWrite). Cumulative since boot, so a dropped
+ * span is never silent (#371). Single writer, the USB task, and only through
+ * UsbCdc_CountWriteDrop, whose critical section keeps a SCPI task's 64-bit
+ * read (UsbCdc_GetWriteDropBytes) from tearing. */
 static volatile uint64_t gUsbWriteDropBytes = 0;
+
+static void UsbCdc_CountWriteDrop(uint64_t n) {
+    taskENTER_CRITICAL();
+    gUsbWriteDropBytes += n;
+    taskEXIT_CRITICAL();
+}
 
 uint64_t UsbCdc_GetWriteDropBytes(void)
 {
@@ -789,6 +797,24 @@ static bool UsbCdc_BeginWrite(UsbCdcData_t* client) {
         return false;
     }
 
+    /* #1385: submit nothing while a reopen is latched. Every byte queued then
+     * is the previous opener's -- UsbCdc_ServiceReopenEdge clears the latch
+     * before each dispatch, so the new opener has queued nothing yet -- and
+     * this is the one function that hands queued bytes to the host: the #572
+     * pump in UsbCdc_ScpiWrite, the submit after SCPI_Input, UsbCdc_PumpWrite,
+     * UsbCdc_FlushWriteBuffer and UsbCdc_ProcessState all come here. On the
+     * USB task those bytes are dropped and counted now; on any other task they
+     * stay queued, unsent, until the USB task's next edge service drops them.
+     * Nothing to send is success to every caller. A write already in flight
+     * when the latch was set is not this check's: UsbCdc_ReopenDropWrites
+     * cancels it and counts it whole. */
+    if (client->dtrOpenEdge) {
+        if (UsbCdc_CallerIsUsbTask()) {
+            (void)UsbCdc_ReopenAbandonInCommand();
+        }
+        return true;
+    }
+
     // make sure there is no write transfer in progress
     if (client->writeTransferHandle == USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
         xSemaphoreTake(client->wMutex, portMAX_DELAY);
@@ -1357,10 +1383,21 @@ bool UsbCdc_FlushWriteBuffer(void) {
     }
 }
 
+static void UsbCdc_ReopenSwallowWrite(size_t len);
+
 /**
  * Thin wrapper to match ScpiTransportWriteFn signature.
  */
 static size_t UsbCdc_ScpiWrite(const char* data, size_t len) {
+    /* #1385: a command still running after its opener left -- a compound
+     * line's later units, once a USB SD:LISt? has been abandoned -- writes
+     * into the void: consumed and counted, never queued, so
+     * SCPI_WriteWithRetry neither retries it nor pumps it out to the next
+     * opener. USB task only, the task every USB command runs on. */
+    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {
+        UsbCdc_ReopenSwallowWrite(len);
+        return len;
+    }
     size_t n = UsbCdc_WriteToBuffer(NULL, data, len);
     if (n == 0 && len > 0) {
         // #572 drain-while-writing. WriteToBuffer returned 0 (the USB write
@@ -1428,9 +1465,11 @@ static scpi_result_t SCPI_USB_Flush(scpi_t * context) {
      * flag, once in UsbReopenAborts. The latch is cleared before the next
      * command is dispatched on every path (ServiceReopenEdge runs at the top
      * of each pass and immediately before FinalizeRead), so the new opener's
-     * replies flush normally. Not covered: a reply large enough to fill the
-     * queue after the latch is pumped by UsbCdc_ScpiWrite's #572 path before
-     * any flush (#1488). USB task only, like the latch's other readers. */
+     * replies flush normally. Output written after the latch never reaches
+     * the queue (UsbCdc_ScpiWrite swallows it) and nothing queued can be
+     * submitted while it is latched (UsbCdc_BeginWrite); this check is kept
+     * so the empty-query CRLF is dropped here, by name, rather than only by
+     * those. USB task only, like the latch's other readers. */
     if (UsbCdc_ReopenAbandonInCommand()) {
         return SCPI_RES_OK;
     }
@@ -1717,6 +1756,17 @@ void UsbCdc_PumpWrite(void) {
  * only (the in-command caller and the recovery), so no lock. */
 static bool gUsbReopenAbandonedEarly = false;
 
+/* #1385: account a USB SCPI write UsbCdc_ScpiWrite consumed because its
+ * opener had gone. Remembered like an early drop, so the edge counts once in
+ * UsbReopenAborts even when nothing was left queued. USB task only. */
+static void UsbCdc_ReopenSwallowWrite(size_t len) {
+    if (len == 0U) {
+        return;
+    }
+    UsbCdc_CountWriteDrop((uint64_t)len);
+    gUsbReopenAbandonedEarly = true;
+}
+
 /* The drop half of the reopen recovery: cancel the in-flight write and empty
  * the queue, and account the bytes. -> 1 if anything was dropped, 0 if
  * nothing was, -1 if wMutex could not be taken (nothing touched). */
@@ -1735,9 +1785,7 @@ static int UsbCdc_ReopenDropWrites(UsbCdcData_t* client) {
     CircularBuf_Reset(&client->wCirbuf);
     xSemaphoreGive(client->wMutex);
     if (dropped || (queued > 0U)) {
-        taskENTER_CRITICAL();
-        gUsbWriteDropBytes += (uint64_t)(dropped ? inFlight : 0U) + (uint64_t)queued;
-        taskEXIT_CRITICAL();
+        UsbCdc_CountWriteDrop((uint64_t)(dropped ? inFlight : 0U) + (uint64_t)queued);
         return 1;
     }
     return 0;
@@ -1814,8 +1862,9 @@ bool UsbCdc_ReopenAbandonInCommand(void) {
  * this latch (UsbCdc_ReopenAbandonInCommand), abandons the listing and drops
  * the previous opener's queued and in-flight bytes at once, and stops
  * pumping, and the recovery below still runs when the handler returns. The
- * USB SCPI flush (SCPI_USB_Flush) checks the same latch, so nothing queued
- * for a command whose opener left is flushed out before this runs. */
+ * USB SCPI flush (SCPI_USB_Flush), the SCPI write (UsbCdc_ScpiWrite) and the
+ * submit itself (UsbCdc_BeginWrite) check the same latch, so nothing a
+ * command whose opener left writes or queued is sent before this runs. */
 static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;

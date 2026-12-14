@@ -27,6 +27,26 @@ Two sites carry the rule, and this pins both:
         the USB console), FinalizeRead is called once, and that call is
         directly preceded by UsbCdc_ServiceReopenEdge; ProcessState also
         services the edge first thing on every pass.
+  WRITE while the latch is set nothing reaches the host (audit r4: the #572
+        write pump sent a compound line's later output to the new opener).
+        UsbCdc_ScpiWrite's FIRST statement is
+        `if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand())`,
+        whose branch is exactly `UsbCdc_ReopenSwallowWrite(len); return len;`;
+        UsbCdc_BeginWrite has exactly one `if (client->dtrOpenEdge)`, ahead of
+        its queue access, whose branch drops only on the USB task and returns
+        true.
+  SUBMIT BeginWrite is the only way out, so its gate is sufficient: the USB
+        queue is consumed (CircularBuf_ProcessBytes on a wCirbuf) only inside
+        UsbCdc_BeginWrite in UsbCdc.c, the driver write USB_DEVICE_CDC_Write
+        appears exactly once in the tree, inside UsbCdc_Wrapper_Write, and the
+        wrapper is named only by its definition and its one registration.
+  IDLE  the latch clears even when the new opener sends nothing: the USB task
+        (app_USBDeviceTask, app_freertos.c) loops on exactly
+        `UsbCdc_ProcessState(); vTaskDelay(1);`, never waiting on RX, and
+        ProcessState services the edge first (LATCH). So a latch outlives
+        its edge by at most one pass plus one tick (1 ms) once no command is
+        running; anything that could block that loop would starve all USB
+        output behind the submit gate (WRITE).
 
 Source shape only; the drop itself is UsbCdc_ReopenDropWrites, and the wire
 result is the companion bench test. --self-test runs the rules on fixtures;
@@ -128,6 +148,107 @@ def check_flush(src):
     return out
 
 
+SW_SIG = r"^static\s+size_t\s+UsbCdc_ScpiWrite\s*\([^)]*\)\s*(?=\{)"
+BW_SIG = r"^static\s+bool\s+UsbCdc_BeginWrite\s*\([^)]*\)\s*(?=\{)"
+SW_RE = re.compile(r"\s*if\s*\(\s*UsbCdc_CallerIsUsbTask\s*\(\s*\)\s*&&\s*"
+                   r"UsbCdc_ReopenAbandonInCommand\s*\(\s*\)\s*\)\s*")
+BW_RE = re.compile(r"if\s*\(\s*client\s*->\s*dtrOpenEdge\s*\)\s*")
+BW_BRANCH = re.compile(r"\s*if\s*\(\s*UsbCdc_CallerIsUsbTask\s*\(\s*\)\s*\)\s*\{\s*"
+                       r"\(\s*void\s*\)\s*UsbCdc_ReopenAbandonInCommand\s*\(\s*\)\s*;\s*\}"
+                       r"\s*return\s+true\s*;\s*")
+
+
+def check_write(src):
+    code = strip_comments(src)
+    out = []
+    try:
+        sw = function_body(code, SW_SIG)[1:-1]
+        bw = function_body(code, BW_SIG)[1:-1]
+    except ValueError as e:
+        return ["WRITE: %s" % e]
+    m = SW_RE.match(sw)
+    if m is None:
+        out.append("WRITE: UsbCdc_ScpiWrite's first statement must be "
+                   "`if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand())`")
+    else:
+        br = brace_body(sw, m.end())[1:-1]
+        if not re.fullmatch(r"\s*UsbCdc_ReopenSwallowWrite\s*\(\s*len\s*\)\s*;"
+                            r"\s*return\s+len\s*;\s*", br):
+            out.append("WRITE: UsbCdc_ScpiWrite's latched branch must be exactly "
+                       "`UsbCdc_ReopenSwallowWrite(len); return len;`")
+    hits = list(BW_RE.finditer(bw))
+    if len(hits) != 1:
+        return out + ["WRITE: expected exactly one `if (client->dtrOpenEdge)` in "
+                      "UsbCdc_BeginWrite, found %d" % len(hits)]
+    first_q = min([x.start() for x in (re.search(r"\bxSemaphoreTake\s*\(", bw),
+                                       re.search(r"\bCircularBuf_ProcessBytes\s*\(", bw)) if x]
+                  or [len(bw)])
+    if hits[0].start() > first_q:
+        out.append("WRITE: UsbCdc_BeginWrite must check the latch BEFORE touching the queue")
+    if not BW_BRANCH.fullmatch(brace_body(bw, hits[0].end())[1:-1]):
+        out.append("WRITE: UsbCdc_BeginWrite's latched branch must drop only on the USB "
+                   "task and return true")
+    return out
+
+
+TASK_FILE = "app_freertos.c"
+TASK_SIG = r"^static\s+void\s+app_USBDeviceTask\s*\([^)]*\)\s*(?=\{)"
+LOOP_RE = re.compile(r"while\s*\(\s*(1|true)\s*\)\s*")
+
+
+def check_idle(others):
+    src = others.get(TASK_FILE)
+    if src is None:
+        return ["IDLE: %s not found" % TASK_FILE]
+    try:
+        body = function_body(strip_comments(src), TASK_SIG)
+    except ValueError as e:
+        return ["IDLE: %s" % e]
+    loops = list(LOOP_RE.finditer(body))
+    if len(loops) != 1:
+        return ["IDLE: expected exactly one `while (1)` in app_USBDeviceTask, found %d"
+                % len(loops)]
+    lb = brace_body(body, loops[0].end())[1:-1]
+    if not re.fullmatch(r"\s*UsbCdc_ProcessState\s*\(\s*\)\s*;\s*vTaskDelay\s*\(\s*1\s*\)\s*;\s*", lb):
+        return ["IDLE: the USB task loop must be exactly `UsbCdc_ProcessState(); vTaskDelay(1);`"
+                " -- anything else can hold a latched reopen, and all USB output, indefinitely"]
+    return []
+
+
+VENDORED_USB = "config/default/usb/"
+
+
+def check_submit(usb, others):
+    code = strip_comments(usb)
+    out = []
+    try:
+        bw = function_body(code, BW_SIG)
+    except ValueError as e:
+        return ["SUBMIT: %s" % e]
+    pb = r"CircularBuf_ProcessBytes\s*\(\s*&\s*[\w.>-]*wCirbuf\b"
+    if len(re.findall(pb, code)) != len(re.findall(pb, bw)):
+        out.append("SUBMIT: the USB queue is consumed outside UsbCdc_BeginWrite")
+    cdcw = r"\bUSB_DEVICE_CDC_Write\s*\("
+    # The vendored Harmony stack defines and declares it; every OTHER file is a
+    # caller, and there must be exactly one call.
+    callers = {k: t for k, t in others.items() if not k.startswith(VENDORED_USB)}
+    n_cdc = len(re.findall(cdcw, code)) + sum(
+        len(re.findall(cdcw, strip_comments(t))) for t in callers.values())
+    try:
+        wrap = function_body(code, r"^int\s+UsbCdc_Wrapper_Write\s*\([^)]*\)\s*(?=\{)")
+    except ValueError as e:
+        return out + ["SUBMIT: %s" % e]
+    if n_cdc != 1 or len(re.findall(cdcw, wrap)) != 1:
+        out.append("SUBMIT: USB_DEVICE_CDC_Write must appear exactly once, inside "
+                   "UsbCdc_Wrapper_Write (found %d)" % n_cdc)
+    n_wrap = len(re.findall(r"\bUsbCdc_Wrapper_Write\b", code)) + sum(
+        len(re.findall(r"\bUsbCdc_Wrapper_Write\b", strip_comments(t))) for t in others.values())
+    if n_wrap != 2:
+        out.append("SUBMIT: UsbCdc_Wrapper_Write is named %d times; expected its definition "
+                   "and its one registration" % n_wrap)
+    return out
+
+
 ESR_SIG = r"^static\s+void\s+UsbCdc_ServiceReopenEdge\s*\([^)]*\)\s*"
 PS_SIG = r"^void\s+UsbCdc_ProcessState\s*\([^)]*\)\s*"
 FR_SIG = r"^static\s+bool\s+UsbCdc_FinalizeRead\s*\([^)]*\)\s*"
@@ -199,7 +320,8 @@ def load_others(root):
 def check(sd_manager, sd_scpi, usb=None, others=None):
     out = check_wait(sd_manager) + check_list(sd_scpi)
     if usb is not None:
-        out += check_flush(usb) + check_latch(usb, others or {})
+        out += (check_flush(usb) + check_latch(usb, others or {}) + check_write(usb)
+                + check_submit(usb, others or {}) + check_idle(others or {}))
     return out
 
 
@@ -278,6 +400,50 @@ MUTANTS += [
 ]
 
 
+SWCHK = ("    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {\n"
+         "        UsbCdc_ReopenSwallowWrite(len);\n"
+         "        return len;\n"
+         "    }\n")
+BWCHK = ("    if (client->dtrOpenEdge) {\n"
+         "        if (UsbCdc_CallerIsUsbTask()) {\n"
+         "            (void)UsbCdc_ReopenAbandonInCommand();\n"
+         "        }\n"
+         "        return true;\n"
+         "    }\n")
+MUTANTS += [
+    ("usb", "write gate removed (audit r4's HIGH)", SWCHK, ""),
+    ("usb", "write gate queues anyway", SWCHK,
+     "    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {\n"
+     "        UsbCdc_ReopenSwallowWrite(len);\n    }\n"),
+    ("usb", "write gate after the enqueue",
+     SWCHK + "    size_t n = UsbCdc_WriteToBuffer(NULL, data, len);\n",
+     "    size_t n = UsbCdc_WriteToBuffer(NULL, data, len);\n" + SWCHK),
+    ("usb", "submit gate removed", BWCHK, ""),
+    ("usb", "submit gate drops from any task", BWCHK,
+     "    if (client->dtrOpenEdge) {\n"
+     "        (void)UsbCdc_ReopenAbandonInCommand();\n        return true;\n    }\n"),
+    ("usb", "submit gate falls through to the submit", BWCHK,
+     "    if (client->dtrOpenEdge) {\n"
+     "        if (UsbCdc_CallerIsUsbTask()) {\n"
+     "            (void)UsbCdc_ReopenAbandonInCommand();\n        }\n    }\n"),
+    ("usb", "a second submit path (the queue drained elsewhere)",
+     "bool UsbCdc_FlushWriteBuffer(void) {\n",
+     "static void UsbCdc_Sneak(UsbCdcData_t* client) {\n"
+     "    USB_DEVICE_CDC_RESULT r;\n"
+     "    CircularBuf_ProcessBytes(&client->wCirbuf, NULL, 64, &r);\n}\n\n"
+     "bool UsbCdc_FlushWriteBuffer(void) {\n"),
+]
+
+
+LOOP = "        UsbCdc_ProcessState();\n        vTaskDelay(1);\n"
+MUTANTS += [
+    ("tree:" + TASK_FILE, "USB task waits for RX before each pass", LOOP,
+     "        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);\n" + LOOP),
+    ("tree:" + TASK_FILE, "USB task loop no longer runs ProcessState", LOOP,
+     "        vTaskDelay(1);\n"),
+]
+
+
 def run_mutants(sd_manager, sd_scpi, usb=None, others=None):
     # Control first: a mutant "killed" by a check that already fails on the
     # unmutated source proves nothing.
@@ -287,13 +453,18 @@ def run_mutants(sd_manager, sd_scpi, usb=None, others=None):
         return False
     bad = 0
     for which, name, old, new in MUTANTS:
-        if which == "usb" and usb is None:
+        if which != "list" and which != "wait" and usb is None:
             continue
         try:
             if which == "list":
                 probs = check(sd_manager, mutate(sd_scpi, old, new), usb, others)
             elif which == "usb":
                 probs = check(sd_manager, sd_scpi, mutate(usb, old, new), others)
+            elif which.startswith("tree:"):
+                rel = which[len("tree:"):]
+                mo = dict(others or {})
+                mo[rel] = mutate(mo.get(rel, ""), old, new)
+                probs = check(sd_manager, sd_scpi, usb, mo)
             else:
                 probs = check(mutate(sd_manager, old, new), sd_scpi, usb, others)
         except ValueError as e:
@@ -302,7 +473,7 @@ def run_mutants(sd_manager, sd_scpi, usb=None, others=None):
             print("mutant killed: %s" % name)
         else:
             print("mutant SURVIVED: %s" % name); bad += 1
-    n = sum(1 for m in MUTANTS if usb is not None or m[0] != "usb")
+    n = sum(1 for m in MUTANTS if usb is not None or m[0] in ("list", "wait"))
     print("mutants: %d, %d failure(s)" % (n, bad))
     return bad == 0
 
@@ -392,7 +563,8 @@ def main():
     for p in probs:
         print("check-1385: " + p)
     if not probs:
-        print("check-1385: the USB SD:LISt? reopen rule holds (WAIT, LIST, FLUSH, LATCH)")
+        print("check-1385: the USB SD:LISt? reopen rule holds "
+              "(WAIT, LIST, FLUSH, LATCH, WRITE, SUBMIT, IDLE)")
     return 1 if probs else 0
 
 
