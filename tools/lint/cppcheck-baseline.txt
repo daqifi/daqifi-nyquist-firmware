@@ -207,7 +207,6 @@ firmware/src/services/wifi_services/wifi_manager.c:3531:22: style: Condition 'de
 firmware/src/services/wifi_services/wifi_manager.c:3606:47: style: Function 'wifi_manager_WriteToBuffer' argument 1 names different: declaration 'data' definition 'pData'. [funcArgNamesDifferent]
 firmware/src/services/wifi_services/wifi_manager.c:3759:61: style: Parameter 'pInstance' can be declared as pointer to const [constParameterPointer]
 firmware/src/services/wifi_services/wifi_manager.c:3890:45: style: The scope of the variable 'ret' can be reduced. [variableScope]
-firmware/src/services/wifi_services/wifi_manager.c:805:32: style: Variable 'pRecvMessage' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/wifi_services/wifi_serial_bridge.c:105:19: style: The scope of the variable 'cnt' can be reduced. [variableScope]
 firmware/src/services/wifi_services/wifi_serial_bridge.c:227:69: style: Parameter 'pContext' can be declared as pointer to const [constParameterPointer]
 firmware/src/services/wifi_services/wifi_serial_bridge_interface.c:29:45: style: Parameter 'pBuff' can be declared as pointer to const [constParameterPointer]

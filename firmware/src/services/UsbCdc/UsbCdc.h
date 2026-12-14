@@ -199,6 +199,18 @@ extern "C" {
      * re-enter the parser. This touches no read state. */
     void UsbCdc_PumpWrite(void);
 
+    /* #1385: for a pumped wait INSIDE a USB command (SD:LISt?). If a DTR
+     * 0 -> 1 edge (a new opener, fw#1361) is latched, abandon the previous
+     * opener's output now -- mark the SD reply abandoned, then drop the
+     * in-flight write and the queue, exactly as the reopen recovery does --
+     * and return true; otherwise do nothing and return false. The latch is
+     * NOT cleared: the recovery still runs between commands, where fw#1361
+     * put it, and still aborts whatever the rest of the command line arms.
+     * USB task only (the caller is a USB command's handler). SD-module callers
+     * only: the USB write paths use UsbCdc.c's UsbCdc_ReopenDropInCommand,
+     * which does not call into sd_card_manager (#1353, r8). */
+    bool UsbCdc_ReopenAbandonInCommand(void);
+
     /**
      * Indicates whether USB is up and active
      */

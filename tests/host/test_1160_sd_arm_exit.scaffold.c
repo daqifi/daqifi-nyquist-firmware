@@ -162,6 +162,8 @@ STUB bool sd_card_manager_UpdateSettingsForStreamingLog(sd_card_manager_settings
  * this honest if a later edit makes a fall-through end in an error anyway. */
 STUB bool sd_card_manager_WaitForCompletion(int ms) { (void)ms; gWaitCalls++; return true; }
 STUB bool sd_card_manager_WaitForCompletionPumped(int ms) { (void)ms; gWaitCalls++; return true; }
+/* #1385: ListDir re-checks the USB reopen latch after the wait; never set here. */
+STUB bool UsbCdc_ReopenAbandonInCommand(void) { return false; }
 /* #1399: ListDir clears and reads the listing's framing word (app_freertos.c). */
 STUB uint32_t sd_reply_FramingReset(void) { return 1u; }
 STUB uint32_t sd_reply_FramingClose(uint32_t gen) { (void)gen; return 0u; }
