@@ -8577,14 +8577,23 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
      * alone lags by up to one SD-task iteration, so a caller that lost the
      * race to WiFi claiming the bus could still be accepted here -- which is
      * the exact window this backstop exists to close. */
+    /* #1439: and while the device is not powered, for the same reason:
+     * app_SDCardTask parks in WAIT_POWER_UP and pumps nothing, so the
+     * operation would never run and the DEINIT stored below would read as
+     * busy until power-up. The same predicate the task leaves WAIT_POWER_UP
+     * on (#1362), so the two cannot disagree. The SCPI entry points refuse
+     * this first (SD_RefuseIfSuspended); this is the backstop for a power
+     * drop between that check and the arm. */
+    const bool unpowered = !app_SDCard_PowerAllowsSd();
     if (pSettings != NULL &&
         pSettings->mode != SD_CARD_MANAGER_MODE_NONE &&
-        (app_SDCard_SpiOwnedByWifi() || SpiBusHealth_IsSdSuspended())) {
+        (app_SDCard_SpiOwnedByWifi() || SpiBusHealth_IsSdSuspended() ||
+         unpowered)) {
         static bool warned = false;
         if (!warned) {
             warned = true;
-            LOG_E("SD op refused at arm time - the SD task is suspended and "
-                  "cannot pump it (#589)\r\n");
+            LOG_E("SD op refused at arm time - the SD task is suspended or "
+                  "in standby and cannot pump it (#589, #1439)\r\n");
         }
         /* CLEAR the requested mode, do not merely decline to copy it.
          * gpSDCardSettings is assigned from the caller's pointer on first use
