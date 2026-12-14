@@ -463,6 +463,9 @@ on:
       # blocking I2C sinks THERE, so a rename in that file changes the pin's
       # verdict and must trigger this job.
       - 'firmware/src/HAL/Power/PowerApi.c'
+      # #1439: check_1362/check_1439 parse POWER_STATE and
+      # POWER_STATE_REQUEST out of this header; it was not listed.
+      - 'firmware/src/HAL/Power/PowerApi.h'
       - 'firmware/src/HAL/UI/UI.c'
       - 'firmware/src/HAL/BQ24297/BQ24297.c'
       # #1153: run_1153_tests greps nvm.c for the recursive mutex and its
@@ -660,6 +663,9 @@ on:
       # blocking I2C sinks THERE, so a rename in that file changes the pin's
       # verdict and must trigger this job.
       - 'firmware/src/HAL/Power/PowerApi.c'
+      # #1439: check_1362/check_1439 parse POWER_STATE and
+      # POWER_STATE_REQUEST out of this header; it was not listed.
+      - 'firmware/src/HAL/Power/PowerApi.h'
       - 'firmware/src/HAL/UI/UI.c'
       - 'firmware/src/HAL/BQ24297/BQ24297.c'
       # #1153: run_1153_tests greps nvm.c for the recursive mutex and its
