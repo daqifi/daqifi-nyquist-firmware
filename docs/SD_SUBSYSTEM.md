@@ -157,6 +157,25 @@ also works, because one leading copy of the configured directory is stripped
 (`"experiment-70.csv"`) does **not** search the buckets. It opens
 `<directory>/experiment-70.csv`, which does not exist.
 
+**A leading `/` names a file from the card root (#1387).** For `SD:GET`,
+`SD:CRC` and `SD:DELete`, `"/<directory>/P001/experiment-70.csv"` opens exactly
+that path, whatever directory is configured when the command runs. That is the
+form to send back when the directory might have changed since the listing --
+by another client, or by your own `SD:DIRectory`. The relative forms above
+resolve against the directory configured **at that moment**: a listed
+`"A/data.csv"` sent after the directory became `B` reaches `B/A/data.csv`,
+a different file. The path rules still apply after the `/` (no `.` or `..`
+segment, no second leading `/`), and the operand may be up to 94 characters
+after it (`SD_OPERAND_ROOTED_MAX`, `Util/SdOperand.h`). `SD:FILE` takes the
+rooted form only for a path inside the configured directory
+(`"/<directory>/<name>"` stages `<name>`); any other rooted path is refused
+`-224`, because the logging target is always under `SD:DIRectory`.
+`SD:LISt?` output is unchanged.
+
+Two clients should still not manipulate SD files at the same time: the rooted
+form pins *which* file a command names, but nothing serialises one client's
+listing, download and delete against another's.
+
 **What a failed SD:GET looks like.** A missing or unopenable file is not a
 hang and not a silent success, but the stream alone does not tell you it
 failed:
