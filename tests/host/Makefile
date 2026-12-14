@@ -406,6 +406,11 @@ REPLYBUF_BIN := run_1098_tests
 # whole board/driver graph). No UUT copy, no stubs, and NOT $(INCLUDES).
 JSONESC_BIN := run_json_escape_tests
 
+# #1480: Util/LogChunk.h, the word-split that sd_card_manager_LogWriteRefusal()
+# uses to log a refusal reason longer than Logger's 125-byte ceiling. Pure
+# header, compiled directly; no UUT copy, no stubs.
+LOGCHUNK1480_BIN := run_1480_log_chunk_tests
+
 # #947: SCPI_SysInfoTextGet's shared-response-buffer write-abort bound. Same
 # situation as #943 -- SCPIInterface.c is NOT includable on the host (libscpi
 # + FreeRTOS + the whole board/driver graph), so the test re-implements
@@ -1753,7 +1758,22 @@ START_CLAIMED_END := while (!sd_card_manager_IsWriteReady() && readyWait < 500) 
 # slice (SCPIInterface.c:5816-5935): refusal at 5823 before the poll at 5935,
 # ClearStartupDirFull at 5836 before ReleaseClaim at 5880, and exactly one
 # TryClaim in the file, which the anchor-count check above pins separately.
-START_CLAIMED_SHA := 6450eeb12fbf76b3ec202676df7dafc25c9bac768cdcb0f5446632a0854f7d0f
+#
+# Re-pinned for #1480 by the recipe above (which reproduces the old value
+# 6450eeb1... from origin/main, checked before re-pinning). The slice's one
+# change is sd_card_manager_ClearWriteRefuseReason() beside the two existing
+# pre-clears, before the MODE_WRITE publish and so before ReleaseClaim; the
+# three properties are untouched.
+#
+# Re-pinned for #1480 audit r1: the slice's one change is the declaration of
+# `armRefused` (with its comment) just above the poll. It is set inside the
+# poll and only gates the post-poll SCPI_ReleaseSdLoggingArm -- the unowned
+# store fact 2 of the model describes -- off after a recorded refusal, where
+# the manager has already ended the session. The three properties hold.
+# Computed by the recipe above (CRLF), which reproduces main's 6450eeb1...;
+# an earlier value on this branch (107d2122...) was the LF hash of an LF
+# working tree -- the trap described above -- and is wrong for CI.
+START_CLAIMED_SHA := 55b3e07ff3252e47ffbcffa8af2070721e7fd671f0d2ace2d63e215dd45d00c7
 
 $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
                   $(WIFI_MGR_SRC) $(RECIPES)
@@ -2188,6 +2208,9 @@ $(EVICT996_BIN): test_996_csv_eviction_permanence.c test_framework.h \
 
 $(JSONESC_BIN): test_json_string_escape.c test_framework.h $(FW_SVC)/JSON_StringEscape.h $(RECIPES)
 	$(CC) $(CFLAGS) -I$(FW_SVC) -o $(JSONESC_BIN) test_json_string_escape.c
+
+$(LOGCHUNK1480_BIN): test_1480_log_chunk.c test_framework.h $(FW_UTIL)/LogChunk.h $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(LOGCHUNK1480_BIN) test_1480_log_chunk.c
 
 $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
                  $(SD_MANAGER_SRC) $(SD_MGR_HDR) $(SD_BENCH_SRC) $(RECIPES)
@@ -5338,20 +5361,23 @@ $(SCPIDAC_RAILGATE_BIN): test_1100_scpidac_rail_enable_gate.c test_framework.h $
 # to get this repo out of.)
 $(SUSPEND_BIN): test_953_bench_suspend_diagnosis.c test_framework.h $(SD_BENCH_SRC) $(RECIPES)
 	@a=`grep -nF 'SD:BENCH refused' $(SD_BENCH_SRC) | cut -d: -f1`; \
+	 r=`grep -nF 'sd_card_manager_LogWriteRefusal("SD:BENCH");' $(SD_BENCH_SRC) | cut -d: -f1`; \
 	 b=`grep -nF '} else if (why != NULL) {' $(SD_BENCH_SRC) | cut -d: -f1`; \
 	 d=`grep -nF '} else if (armTornDown) {' $(SD_BENCH_SRC) | cut -d: -f1`; \
 	 c=`grep -nF 'SD:BENCH - File not ready after timeout' $(SD_BENCH_SRC) | cut -d: -f1`; \
-	 test -n "$$a" && test -n "$$b" && test -n "$$d" && test -n "$$c" \
-	   && test "$$a" -lt "$$b" && test "$$b" -lt "$$d" && test "$$d" -lt "$$c" \
+	 test -n "$$a" && test -n "$$r" && test -n "$$b" && test -n "$$d" && test -n "$$c" \
+	   && test "$$a" -lt "$$r" && test "$$r" -lt "$$b" \
+	   && test "$$b" -lt "$$d" && test "$$d" -lt "$$c" \
 	   || { echo "ERROR: the SD:BENCHmark file-not-ready cascade in $(SD_BENCH_SRC)"; \
-	        echo "       is no longer dirFull -> suspend -> torn-down -> card, or an"; \
-	        echo "       arm was reworded, moved or duplicated (markers found at"; \
-	        echo "       a='$$a' b='$$b' d='$$d' c='$$c')."; \
+	        echo "       is no longer dirFull -> recorded refusal -> suspend ->"; \
+	        echo "       torn-down -> card, or an arm was reworded, moved or"; \
+	        echo "       duplicated (markers found at"; \
+	        echo "       a='$$a' r='$$r' b='$$b' d='$$d' c='$$c')."; \
 	        echo "       test_953_bench_suspend_diagnosis.c models THAT ordering and"; \
 	        echo "       its whole point is that the order is the fix -- re-read both"; \
 	        echo "       before changing either."; \
 	        exit 1; }
-	@e=`grep -nF '/* #690: early-exit */' $(SD_BENCH_SRC) | cut -d: -f1`; \
+	@e=`grep -nF 'if (sd_card_manager_StartupDirFull() || sd_card_manager_WriteArmRefused()) {' $(SD_BENCH_SRC) | cut -d: -f1`; \
 	 f=`grep -nF 'armTornDown = true;' $(SD_BENCH_SRC) | cut -d: -f1`; \
 	 d=`grep -nF '} else if (armTornDown) {' $(SD_BENCH_SRC) | cut -d: -f1`; \
 	 test -n "$$e" && test -n "$$f" && test -n "$$d" \
@@ -5665,17 +5691,19 @@ $(STARTARM_BIN): test_1121_start_streaming_arm_cascade.c test_framework.h \
                 $(SCPI_INTERFACE_SRC) $(RECIPES)
 	@a=`grep -nF 'SD start refused (#689): ' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
 	 b=`grep -nF '} else if (sd_card_manager_StartupDiskFull()) {' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
+	 r=`grep -nF 'sd_card_manager_LogWriteRefusal("STR:START");' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
 	 c=`grep -nF '} else if (why != NULL) {' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
 	 d=`grep -nF '} else if (armTornDown) {' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
 	 e=`grep -nF 'SD file not ready after %d ms' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
-	 test -n "$$a" && test -n "$$b" && test -n "$$c" && test -n "$$d" && test -n "$$e" \
-	   && test "$$a" -lt "$$b" && test "$$b" -lt "$$c" && test "$$c" -lt "$$d" \
-	   && test "$$d" -lt "$$e" \
+	 test -n "$$a" && test -n "$$b" && test -n "$$r" && test -n "$$c" && test -n "$$d" \
+	   && test -n "$$e" \
+	   && test "$$a" -lt "$$b" && test "$$b" -lt "$$r" && test "$$r" -lt "$$c" \
+	   && test "$$c" -lt "$$d" && test "$$d" -lt "$$e" \
 	   || { echo "ERROR: the SYST:STR:START file-not-ready cascade in"; \
 	        echo "       $(SCPI_INTERFACE_SRC) is no longer dirFull -> diskFull ->"; \
-	        echo "       suspend -> torn-down -> generic, or an arm was reworded,"; \
-	        echo "       moved or duplicated (markers found at a='$$a' b='$$b'"; \
-	        echo "       c='$$c' d='$$d' e='$$e')."; \
+	        echo "       recorded refusal -> suspend -> torn-down -> generic, or an"; \
+	        echo "       arm was reworded, moved or duplicated (markers found at"; \
+	        echo "       a='$$a' b='$$b' r='$$r' c='$$c' d='$$d' e='$$e')."; \
 	        echo "       test_1121_start_streaming_arm_cascade.c models THAT"; \
 	        echo "       ordering and its whole point is that the order is the fix"; \
 	        echo "       -- re-read both before changing either."; \
@@ -5686,10 +5714,14 @@ $(STARTARM_BIN): test_1121_start_streaming_arm_cascade.c test_framework.h \
 # recorded flags where the SD:BENCHmark twin breaks on dir-full alone, and
 # `the_loop_early_exits_on_either_recorded_flag` models it that way. Drop
 # either term and this grep finds nothing and the build stops.
-	@f=`grep -nF 'if (sd_card_manager_StartupDirFull() || sd_card_manager_StartupDiskFull()) {' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
+# #1480 added a third term, sd_card_manager_WriteArmRefused(), on the NEXT line
+# (modelled by `the_wait_breaks_only_on_a_reason_and_a_dead_arm`); it is pinned
+# as line f+1, so dropping it stops the build too.
+	@f=`grep -nF 'if (sd_card_manager_StartupDirFull() || sd_card_manager_StartupDiskFull() ||' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
 	 g=`grep -nF 'armTornDown = true;' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
 	 d=`grep -nF '} else if (armTornDown) {' $(SCPI_INTERFACE_SRC) | cut -d: -f1`; \
 	 test -n "$$f" && test -n "$$g" && test -n "$$d" \
+	   && sed -n "$$((f+1))p" $(SCPI_INTERFACE_SRC) | grep -qF 'sd_card_manager_WriteArmRefused()) {' \
 	   && test "$$f" -lt "$$g" && test "$$g" -lt "$$d" \
 	   || { echo "ERROR: #1121's torn-down latch in $(SCPI_INTERFACE_SRC) is gone,"; \
 	        echo "       moved out of the ready-wait poll loop, duplicated, or the"; \
@@ -9169,7 +9201,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
 	@python3 check_1377_dio_wiring.py
 
-run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9224,6 +9256,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(ARM_BIN)
 	./$(FORCEGATE_BIN)
 	./$(JSONESC_BIN)
+	./$(LOGCHUNK1480_BIN)
 	./$(SYSINFO_BIN)
 	./$(SUSPEND_BIN)
 	./$(DAC980_BIN)
@@ -9894,7 +9927,7 @@ clean:
 	rm -f $(TEAR904_BIN)
 	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
 	rm -f $(CRASH1190_BIN)
-	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
+	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
 	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
