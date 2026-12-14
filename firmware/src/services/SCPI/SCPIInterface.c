@@ -4798,6 +4798,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
         pTcp->acceptFails = 0;
         pTcp->acceptRefused = 0;
         pTcp->acceptAdopted = 0;               // #1428
+        pTcp->adoptLatchedAbortSkips = 0;      // #1418
         wifi_tcp_server_ClearRecvSessionDiscards();  // #1428
         pTcp->clientForceClosed = 0;
         pTcp->listenReopens = 0;
@@ -5165,6 +5166,7 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         // #1428: accepts that adopted a reused held number (#1410), and RECV
         // replies the WINC driver discarded on a session-ID mismatch.
         scpi_printf(context, "WifiAcceptAdopted=%u\r\n", (unsigned)ws.acceptAdopted);
+        scpi_printf(context, "WifiAdoptLatchedAbortSkips=%u\r\n", (unsigned)ws.adoptLatchedAbortSkips);  // #1418
         scpi_printf(context, "WifiRecvSessionDiscards=%u\r\n", (unsigned)ws.recvSessionDiscards);
     }
     scpi_printf(context, "UsbBytesSent=%llu\r\n", (unsigned long long)UsbCdc_GetWireBytesSent());
