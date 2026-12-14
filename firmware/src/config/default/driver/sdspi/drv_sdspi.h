@@ -1016,6 +1016,14 @@ void DRV_SDSPI_SetCrcMode(SYS_MODULE_OBJ object, bool protect);
    must wait for this to clear first. */
 bool DRV_SDSPI_CrcModePending(SYS_MODULE_OBJ object);
 
+/* #1422: SYST:STOR:SD:FAILNext 3 (a bench fault arm). Drop the card at the
+   first detect poll that finds the driver quiet, exactly as SetCrcMode's
+   re-init does, then report it detached for holdMs before detecting again: a
+   card pulled and reinserted holdMs later. Without the hold the re-detect
+   runs on the next poll, so how long the card stays away would depend on
+   poll phase. */
+void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
+
 /* #589 P1: reset the detect-poll backoff (expected insertion). */
 void DRV_SDSPI_DetectPollKick(SYS_MODULE_OBJ object);
 

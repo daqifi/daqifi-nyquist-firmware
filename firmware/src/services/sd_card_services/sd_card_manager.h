@@ -610,6 +610,25 @@ extern "C" {
     /** @brief #1031: true while a SetFailNextSessionWrite arm is outstanding. */
     bool sd_card_manager_FailNextSessionWriteArmed(void);
 
+    /** @brief #1422: arm (true) or disarm a one-shot CARD DROP in the next
+     *         live session (SYST:STOR:SD:FAILNext 3): once the session has
+     *         written 64 KiB, the SD driver drops the card and holds it
+     *         detached for 1.5 s. Bench/test only; same rails as the two arms
+     *         above. */
+    void sd_card_manager_SetFailNextCardDrop(bool arm);
+
+    /** @brief #1422: true while a SetFailNextCardDrop arm is outstanding. */
+    bool sd_card_manager_FailNextCardDropArmed(void);
+
+    /** @brief #1437: arm/disarm the one-shot that holds the next rotation's
+     *         file open, so a teardown can land inside it
+     *         (SYST:STOR:SD:FAILNext 4). Bench/test only; same rails. */
+    void sd_card_manager_SetFailNextHoldRotationOpen(bool arm);
+
+    /** @brief #1437: true while a SetFailNextHoldRotationOpen arm is
+     *         outstanding. */
+    bool sd_card_manager_FailNextHoldRotationOpenArmed(void);
+
     /**
      * @brief Checks if the SD card manager is busy with an active operation.
      *
