@@ -229,6 +229,26 @@ bool Power_IsVbusPresentFresh( void );
  * completion). Compare two reads for inequality only; it wraps. */
 uint32_t Power_DownCount( void );
 
+/*!
+ * #1485: a fresh reading of the monitoring channels while in STANDBY.
+ * Standby turns the ADC reference off, so no monitor converts there and the
+ * snapshot freezes. This asks the power task -- the only writer of the rails
+ * -- to turn the reference on, let it settle, scan the monitors once, and turn
+ * it off again (about 25 ms). A sample taken in the last second is reused.
+ * Waits at most ~1.5 s. Task context only (not an ISR, not the power task).
+ * Returns true when a fresh sample is in BOARDDATA_AIN_LATEST; false when the
+ * board is not in standby (the powered scan is live there), when a power
+ * transition is pending, or when the scan or the wait failed.
+ */
+bool Power_StandbyHealthSample( void );
+
+/*!
+ * #1485: the battery percentage for a VBATT reading, by the same linear map
+ * the powered path uses (3.17 V = 0 %, 3.868 V = 100 %); -1 for a reading at
+ * or below 0.1 V, which means the channel was not sampled. Pure.
+ */
+int16_t Power_ChargePctFromVoltage( double voltage );
+
 
 #ifdef	__cplusplus
 }

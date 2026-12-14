@@ -1325,6 +1325,15 @@ static scpi_result_t SCPI_SysInfoTextGet(scpi_t * context) {
             } else {
                 strcpy(str10, "--");
             }
+            /* #1485: the 10V monitor does not follow its rail, which standby
+             * turns off (it read above its powered value there), so in
+             * standby its number would be a silent wrong value. */
+            {
+                const tPowerData *pPw = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+                if (pPw != NULL && pPw->powerState == STANDBY) {
+                    strcpy(str10, "NA");
+                }
+            }
 
             if (foundSys) {
                 snprintf(strSys, sizeof(strSys), "%.2fV", voltSys);
@@ -1831,9 +1840,21 @@ static scpi_result_t SCPI_BatteryLevelGet(scpi_t * context) {
             BOARDDATA_POWER_DATA,
             0);
     
-    // Battery monitoring is only active when powered up
+    /* #1485: in standby no monitor converts, so chargePct is frozen. Answer
+     * from a fresh VBATT sample (Power_StandbyHealthSample), by the powered
+     * path's own map, or -1 when no fresh sample could be taken -- never a
+     * synthesized value. chargePct itself is not written here: the power
+     * task's decisions keep reading what they read before. */
     if (pPowerData->powerState == STANDBY) {
-        SCPI_ResultInt32(context, -1);
+        int16_t pct = -1;
+        if (Power_StandbyHealthSample()) {
+            const AInSample *pVb = BoardData_Get(BOARDDATA_AIN_LATEST,
+                    ADC_FindChannelIndex(ADC_CHANNEL_VBATT));
+            if (pVb != NULL) {
+                pct = Power_ChargePctFromVoltage(ADC_ConvertToVoltage(pVb));
+            }
+        }
+        SCPI_ResultInt32(context, (int) pct);
     } else {
         SCPI_ResultInt32(context, (int) (pPowerData->chargePct));
     }
@@ -10976,6 +10997,16 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
             BOARDRUNTIME_STREAMING_CONFIGURATION);
     size_t* pAInLatestSize = BoardData_Get(BOARDDATA_AIN_LATEST_SIZE, 0);
     size_t sampleCount = pAInLatestSize ? *pAInLatestSize : 0;
+    const tPowerData *pPower = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+    const bool standby = (pPower != NULL) && (pPower->powerState == STANDBY);
+
+    /* #1485: in standby, take a fresh sample first. On success the snapshot
+     * below is new, so AGE reads 0 and STALE 0; on failure it is the frozen
+     * one, and AGE/STALE say so (#1493's rule) -- nothing is presented as
+     * fresh that is not. */
+    if (standby) {
+        (void) Power_StandbyHealthSample();
+    }
 
     char out[192];
     int len = 0;
@@ -10992,6 +11023,14 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
         const char* name = SCPI_DiagAdcChannelName(channelId);
         if (name == NULL) continue;
 
+        /* #1485: the 10V monitor does not follow its rail: with that rail
+         * off in standby it read 10.69-11.22 V (one NQ1, 2026-12-14), above
+         * its powered 8.9 V. A number there would be a silent wrong value. */
+        if (standby && channelId == ADC_CHANNEL_10V) {
+            len += snprintf(out + len, sizeof(out) - (size_t)len, "%s%s=NA",
+                            (len > 0) ? "," : "", name);
+            continue;
+        }
         AInSample* sample = BoardData_Get(BOARDDATA_AIN_LATEST, i);
         double voltage = sample ? ADC_ConvertToVoltageByIndex(i, sample->Value)
                                 : 0.0;

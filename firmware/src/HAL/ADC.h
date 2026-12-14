@@ -89,6 +89,18 @@ void ADC_EOSInterruptCB(uintptr_t context);
  *  read yet.  Use with xTaskGetTickCount() to compute stale age. */
 uint32_t ADC_GetLastDiagScanTick(void);
 
+/*!
+ * #1485: one scan of the shared-core inputs for the power task's standby
+ * health read, then wait (at most timeoutMs) for the end-of-scan task to
+ * store it. Power task only, in STANDBY, with the ADC reference already
+ * settled: in standby nothing else triggers the ADC (every other trigger is
+ * gated on power), so the scan cannot collide with one. User-channel results
+ * are not stored in standby (ADC_InStandby gates both result paths), so only
+ * the monitoring channels change. Returns true when a monitor result was
+ * stored, i.e. ADC_GetLastDiagScanTick() moved.
+ */
+bool ADC_StandbyMonitorScan(uint32_t timeoutMs);
+
 /* #1443: wait (bounded) until no idle conversion is in flight; Streaming_Start
  * calls it before invalidating LATEST, Streaming_Stop before clearing Running.
  * False if a wait expired (the caller logs and proceeds). Task context only. */

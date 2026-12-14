@@ -2227,6 +2227,19 @@ check-1494-no-power-self-copy: check_1494_no_power_self_copy.py $(RECIPES)
 	  || { python3 check_1494_no_power_self_copy.py --self-test; exit 1; }
 	@python3 check_1494_no_power_self_copy.py
 
+# #1485: the standby health read -- reference on from the power task only,
+# a 20 ms settle, one SHARED scan, reference off; user results not stored in
+# standby; BAT:LEVel?/DIAG:ADC?/MEAS/SYST:INFo? answer fresh or refuse.
+.PHONY: check-1485-standby-health
+check-1485-standby-health: check_1485_standby_health_wiring.py \
+                           ../../firmware/src/HAL/ADC.c \
+                           ../../firmware/src/HAL/Power/PowerApi.c \
+                           ../../firmware/src/services/SCPI/SCPIInterface.c \
+                           ../../firmware/src/services/SCPI/SCPIADC.c $(RECIPES)
+	@python3 check_1485_standby_health_wiring.py --self-test >/dev/null \
+	  || { python3 check_1485_standby_health_wiring.py --self-test; exit 1; }
+	@python3 check_1485_standby_health_wiring.py
+
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
                              ../../firmware/src/services/SCPI/SCPIInterface.c \
@@ -9240,7 +9253,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1485-standby-health
 	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)

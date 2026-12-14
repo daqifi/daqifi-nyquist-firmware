@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""#1485 wiring pins: the standby health read.
+
+In standby the ADC reference is off, so no monitoring channel converts and the
+snapshot freezes. The fix turns the reference on from the POWER TASK (the only
+writer of the rails), lets it settle 20 ms, scans once, and turns it off. This
+reads the real source, comments stripped, and pins:
+
+  S1  ADC_StandbyMonitorScan triggers the SHARED-core scan -- the mechanism
+      measured on hardware -- never RQCNVRT on a scanned input (FRM
+      DS60001344B Register 22-11 Note 2: unpredictable), and its wait is
+      bounded;
+  S2  no user-channel result is stored in standby: the ISR path returns early
+      and the EOS task skips user reads (the scan also converts user inputs);
+  S3  the power task services the request only in STANDBY with no power change
+      pending, settles POWER_HEALTH_REF_SETTLE_MS (20) with the reference ON,
+      scans, and turns the reference OFF again; Power_Tasks calls it;
+  S4  the requester never writes a rail (pWriteVariables / Power_Write);
+  S5  BAT:LEVel? in standby answers Power_ChargePctFromVoltage of a fresh
+      VBATT sample or -1, and never writes chargePct;
+  S6  DIAG:ADC? samples BEFORE it reads the snapshot, and prints 10V=NA in
+      standby; SYST:INFo? prints NA for +10V in standby;
+  S7  MEAS:VOLT:DC? on a monitor in standby refuses the 10V channel and
+      refuses when no fresh sample was taken.
+
+    python3 check_1485_standby_health_wiring.py [--self-test]
+"""
+import re
+import sys
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[2] / 'firmware' / 'src'
+FILES = {
+    'adc': SRC / 'HAL' / 'ADC.c',
+    'pwr': SRC / 'HAL' / 'Power' / 'PowerApi.c',
+    'scpi': SRC / 'services' / 'SCPI' / 'SCPIInterface.c',
+    'adcs': SRC / 'services' / 'SCPI' / 'SCPIADC.c',
+}
+
+
+def strip_comments(text):
+    text = re.sub(r'/\*.*?\*/', lambda m: re.sub(r'[^\n]', ' ', m.group(0)),
+                  text, flags=re.S)
+    return re.sub(r'//[^\n]*', '', text)
+
+
+def body(text, signature):
+    i = text.find(signature)
+    if i < 0:
+        return None
+    j = text.index('{', i)
+    depth = 0
+    for k in range(j, len(text)):
+        if text[k] == '{':
+            depth += 1
+        elif text[k] == '}':
+            depth -= 1
+            if depth == 0:
+                return re.sub(r'\s+', ' ', text[j:k + 1])
+    return None
+
+
+def problems(src):
+    t = {k: strip_comments(v) for k, v in src.items()}
+    out = []
+
+    # S1
+    scan = body(t['adc'], 'bool ADC_StandbyMonitorScan(')
+    if scan is None:
+        return ['S1: ADC_StandbyMonitorScan not found']
+    if 'MC12B_ADC_TYPE_SHARED' not in scan or 'MC12B_ADC_TYPE_ALL' in scan:
+        out.append('S1: the standby scan must trigger the SHARED scan only')
+    if 'ADCHS_ChannelConversionStart' in scan or 'RQCNVRT' in scan:
+        out.append('S1: no RQCNVRT on a scanned input (FRM Reg 22-11 Note 2)')
+    if not re.search(r'while \(gMc12bConvDoneSeq == seqBefore\) \{ if \(\(xTaskGetTickCount\(\) '
+                     r'- t0\) > pdMS_TO_TICKS\(timeoutMs\)\) \{ return false; \}', scan):
+        out.append('S1: the scan wait is not bounded by timeoutMs')
+
+    # S2
+    isr = body(t['adc'], 'bool ADC_ReadADCSampleFromISR(')
+    if isr is None or not re.search(r'int i = 0; if \(ADC_InStandby\(\)\) \{ return false; \}', isr):
+        out.append('S2: the user-result ISR path does not return first in standby')
+    if not re.search(r'if \(!isMonitoring && ADC_InStandby\(\)\) continue;', t['adc']):
+        out.append('S2: the EOS task stores user results in standby')
+    inst = body(t['adc'], 'static inline bool ADC_InStandby(')
+    if inst is None or 'powerState == STANDBY' not in inst:
+        out.append('S2: ADC_InStandby does not test STANDBY')
+
+    # S3
+    svc = body(t['pwr'], 'static void Power_ServiceStandbyHealth(')
+    if svc is None:
+        return out + ['S3: Power_ServiceStandbyHealth not found']
+    if not re.search(r'if \(pData->powerState == STANDBY && pData->requestedPowerState == '
+                     r'NO_CHANGE\) \{ pWriteVariables->EN_Vref_Val = true; Power_Write\(\); '
+                     r'vTaskDelay\(pdMS_TO_TICKS\(POWER_HEALTH_REF_SETTLE_MS\)\); '
+                     r'ok = ADC_StandbyMonitorScan\(POWER_HEALTH_SCAN_MS\); '
+                     r'pWriteVariables->EN_Vref_Val = false; Power_Write\(\);', svc):
+        out.append('S3: the service must be STANDBY+NO_CHANGE: ref ON, settle, scan, ref OFF')
+    if not re.search(r'#define POWER_HEALTH_REF_SETTLE_MS\s+20u', src['pwr']):
+        out.append('S3: the reference settle is not the measured-and-approved 20 ms')
+    tasks = body(t['pwr'], 'void Power_Tasks(void) {')
+    if tasks is None or 'Power_ServiceStandbyHealth();' not in tasks:
+        out.append('S3: Power_Tasks does not service the request')
+
+    # S4
+    req = body(t['pwr'], 'bool Power_StandbyHealthSample(')
+    if req is None:
+        out.append('S4: Power_StandbyHealthSample not found')
+    elif 'pWriteVariables' in req or 'Power_Write' in req:
+        out.append('S4: the requester writes a rail; only the power task may')
+
+    # S5
+    bat = body(t['scpi'], 'static scpi_result_t SCPI_BatteryLevelGet(')
+    if bat is None or not re.search(
+            r'if \(pPowerData->powerState == STANDBY\) \{ int16_t pct = -1; '
+            r'if \(Power_StandbyHealthSample\(\)\) \{.*?pct = Power_ChargePctFromVoltage\(', bat):
+        out.append('S5: BAT:LEVel? standby must be a fresh-sample percentage or -1')
+    elif 'chargePct =' in bat:
+        out.append('S5: BAT:LEVel? writes chargePct')
+
+    # S6
+    diag = body(t['scpi'], 'static scpi_result_t SCPI_DiagADCGet(')
+    if diag is None:
+        out.append('S6: SCPI_DiagADCGet not found')
+    else:
+        a = diag.find('Power_StandbyHealthSample()')
+        b = diag.find('BOARDDATA_AIN_LATEST, i')
+        c = diag.find('ADC_GetLastDiagScanTick()')
+        if a < 0 or b < 0 or c < 0 or not (a < b and a < c):
+            out.append('S6: DIAG:ADC? must sample before it reads the snapshot and its age')
+        if not re.search(r'if \(standby && channelId == ADC_CHANNEL_10V\) \{ len \+= snprintf'
+                         r'\(out \+ len, sizeof\(out\) - \(size_t\)len, "%s%s=NA"', diag):
+            out.append('S6: DIAG:ADC? does not print 10V=NA in standby')
+    if not re.search(r'if \(pPw != NULL && pPw->powerState == STANDBY\) \{ strcpy\(str10, "NA"\);',
+                     re.sub(r'\s+', ' ', t['scpi'])):
+        out.append('S6: SYST:INFo? does not print NA for +10V in standby')
+
+    # S7
+    meas = re.sub(r'\s+', ' ', t['adcs'])
+    if not re.search(r'if \(pPower != NULL && pPower->powerState == STANDBY\) \{ '
+                     r'if \(ch == ADC_CHANNEL_10V\) \{.*?SCPI_ErrorPush\(context, '
+                     r'SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \} '
+                     r'if \(!Power_StandbyHealthSample\(\)\) \{.*?SCPI_ErrorPush\(context, '
+                     r'SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \}', meas):
+        out.append('S7: MEAS:VOLT:DC? must refuse 10V and an unsampled monitor in standby')
+    return out
+
+
+def _real():
+    return {k: p.read_text(encoding='utf-8', errors='replace') for k, p in FILES.items()}
+
+
+MUTANTS = [
+    ('S1 scan triggers ALL (RQCNVRTs user T1 too)', 'adc',
+     '&gpBoardConfig->AInChannels, MC12B_ADC_TYPE_SHARED);',
+     '&gpBoardConfig->AInChannels, MC12B_ADC_TYPE_ALL);'),
+    ('S2 ISR stores user results in standby', 'adc',
+     '    if (ADC_InStandby()) {\n        return false;          /* #1485: see ADC_InStandby */\n    }\n',
+     ''),
+    ('S2 EOS stores user results in standby', 'adc',
+     '            if (!isMonitoring && ADC_InStandby()) continue;   // #1485\n', ''),
+    ('S3 reference never turned off', 'pwr',
+     '        pWriteVariables->EN_Vref_Val = false;\n        Power_Write();\n        if (!ok) {',
+     '        if (!ok) {'),
+    ('S3 settle shortened to 2 ms', 'pwr',
+     '#define POWER_HEALTH_REF_SETTLE_MS  20u', '#define POWER_HEALTH_REF_SETTLE_MS  2u'),
+    ('S3 serviced with a power change pending', 'pwr',
+     '    if (pData->powerState == STANDBY &&\n        pData->requestedPowerState == NO_CHANGE) {\n        pWriteVariables->EN_Vref_Val = true;',
+     '    if (pData->powerState == STANDBY) {\n        pWriteVariables->EN_Vref_Val = true;'),
+    ('S5 BAT:LEVel? back to a bare -1', 'scpi',
+     '                pct = Power_ChargePctFromVoltage(ADC_ConvertToVoltage(pVb));',
+     '                pct = -1;'),
+    ('S6 10V printed as a number in standby', 'scpi',
+     'if (standby && channelId == ADC_CHANNEL_10V) {', 'if (0) {'),
+    ('S7 unsampled monitor answered from the frozen value', 'adcs',
+     '                if (!Power_StandbyHealthSample()) {',
+     '                if (0) {'),
+]
+
+
+def self_test():
+    real = _real()
+    base = problems(real)
+    rows = [('the real source passes', base == [], base)]
+    for label, which, a, b in MUTANTS:
+        src = dict(real)
+        text = src[which].replace('\r\n', '\n')
+        if text.count(a) != 1:
+            rows.append(('mutant anchor present: ' + label, False, text.count(a)))
+            continue
+        src[which] = text.replace(a, b)
+        got = problems(src)
+        rows.append(('mutant caught: ' + label, bool(got), got[:1]))
+    bad = 0
+    for label, ok, got in rows:
+        bad += not ok
+        print('%-4s %-54s -> %r' % ('ok' if ok else 'FAIL', label, got))
+    return bad
+
+
+def main():
+    if '--self-test' in sys.argv[1:]:
+        sys.exit(1 if self_test() else 0)
+    probs = problems(_real())
+    for p in probs:
+        print('#1485: ' + p)
+    if probs:
+        sys.exit(1)
+    print('#1485: standby health read wired (S1-S7)')
+
+
+if __name__ == '__main__':
+    main()

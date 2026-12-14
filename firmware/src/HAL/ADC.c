@@ -58,6 +58,16 @@ static uint32_t gIdleRearmTimeouts;
 static uint32_t gIdleDrainTimeouts;
 static bool gIdleNoCfgLogged;
 
+/* #1485: no user-channel result is stored in STANDBY. Every user trigger is
+ * gated on power, so the only conversions there are the power task's standby
+ * health scans (ADC_StandbyMonitorScan), and the shared-core scan they use
+ * also converts the user inputs in its scan list. Storing those would change
+ * user values in standby, which the health read must not do. One aligned
+ * 32-bit enum load: atomic on PIC32MZ, safe in an ISR. */
+static inline bool ADC_InStandby(void) {
+    return gpBoardData->PowerData.powerState == STANDBY;
+}
+
 /* #1443: no completion within this bound -> re-arm anyway (counted). The bound
  * runs from the moment the trigger was issued (the tick is read inside the
  * admission section), and a trigger that starts nothing leaves the module
@@ -227,6 +237,7 @@ void MC12bADC_EosInterruptTask(void) {
 
             if (isMonitoring && !diagScanning) continue;
             if (!isMonitoring && !isType1User) continue; // T2 user → pri-1 ISRs
+            if (!isMonitoring && ADC_InStandby()) continue;   // #1485
             // #541 D-A/D-E: while streaming, T1 user results are read
             // directly by the deferred streaming task via per-input ARDY.
             // Reading them here too would clear ARDY before that task gets
@@ -726,11 +737,15 @@ static uint8_t ADC_FindModuleIndex(const AInModule* pModule) {
     return (uint8_t) - 1;
 }
 
+
 bool ADC_ReadADCSampleFromISR(uint32_t value, uint8_t bufferIndex) {
 
     AInSample sample;
     bool status = false;
     int i = 0;
+    if (ADC_InStandby()) {
+        return false;          /* #1485: see ADC_InStandby */
+    }
     sample.Value = value;
     uint32_t *valueTMR = (uint32_t*) BoardData_Get(BOARDDATA_STREAMING_TIMESTAMP, 0);
     for (i = 0; i < gpBoardConfig->AInChannels.Size; i++) {
@@ -827,6 +842,25 @@ void ADC_EOSInterruptCB(uintptr_t context) {
         portEND_SWITCHING_ISR(xHigherPriorityTaskWoken);
     }
     // If task creation failed, interrupt still clears but no notification sent
+}
+
+bool ADC_StandbyMonitorScan(uint32_t timeoutMs) {
+    /* Completion is the EOS task's sequence moving, not the diag tick: the
+     * sequence advances on every stored scan, so a scan that stored no
+     * monitor (none enabled) still ends the wait, and is then reported as a
+     * failure by the tick comparison below. */
+    const uint32_t seqBefore = gMc12bConvDoneSeq;
+    const uint32_t tickBefore = gLastDiagScanTick;
+    (void)MC12b_TriggerConversion(&gpBoardRuntimeConfig->AInChannels,
+            &gpBoardConfig->AInChannels, MC12B_ADC_TYPE_SHARED);
+    const TickType_t t0 = xTaskGetTickCount();
+    while (gMc12bConvDoneSeq == seqBefore) {
+        if ((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(timeoutMs)) {
+            return false;
+        }
+        vTaskDelay(1);
+    }
+    return gLastDiagScanTick != tickBefore;
 }
 
 uint32_t ADC_GetLastDiagScanTick(void) {

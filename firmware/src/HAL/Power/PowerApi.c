@@ -75,6 +75,29 @@ static void Power_FinishStreamingBeforeRailsOff(void);
  * comparisons guard on battVoltageValid (chargePct holds UNKNOWN exactly when
  * !battVoltageValid), so a stale UNKNOWN never reads as a dead battery. */
 #define BATT_CHARGE_UNKNOWN (-1)
+
+/* #1485: the standby health read (Power_StandbyHealthSample).
+ * REF_SETTLE: measured on one NQ1 in standby (2026-12-14, #1485), the
+ * monitors read settled ~7 ms after EN_Vref and up to 11 % high before that;
+ * 20 ms is ~3x that, fixed rather than polled because the 2.5VREF monitor is
+ * ratiometric to the reference it would be checking and reads 2.5012 even
+ * unsettled. SCAN: the #1443 idle re-arm bound for one scan. WAIT: the
+ * caller's bound -- one power-task pass (~100 ms), the settle and the scan,
+ * with margin. REUSE: a client polling quickly does not cycle the reference
+ * continuously. */
+#define POWER_HEALTH_REF_SETTLE_MS  20u
+#define POWER_HEALTH_SCAN_MS        50u
+#define POWER_HEALTH_WAIT_MS        1500u
+#define POWER_HEALTH_REUSE_MS       1000u
+
+/* Written by the power task (sHealthGen/Ok/Tick, inside one critical
+ * section) and by requesters (sHealthWanted); every field is one aligned
+ * 32-bit or smaller store. A requester snapshots sHealthGen and waits for it
+ * to move, so any number of requesters are served by one scan. */
+static volatile bool sHealthWanted = false;
+static volatile uint32_t sHealthGen = 0u;
+static volatile bool sHealthOk = false;
+static volatile TickType_t sHealthTick = 0u;
 #define BATT_HYST 10.0         /* Must charge 10% above threshold to re-enable */
 
 //! Pointer to a data structure for storing the configuration data
@@ -400,6 +423,81 @@ void Power_Init(
     // For now, keeping the basic initialization
 }
 
+/* #1485: the power task's half of Power_StandbyHealthSample. The rails have
+ * one writer, this task, so the reference is driven here and never from the
+ * requester. Refused (no rail touched) unless the board is in STANDBY with no
+ * power change pending: a pending power-up makes the data fresh anyway, and a
+ * transition requested during the settle is serviced on the next pass, after
+ * EN_Vref is put back. Power_Up() sets EN_Vref itself, so it cannot be left
+ * off by an interleaving. */
+static void Power_ServiceStandbyHealth(void) {
+    if (!sHealthWanted) {
+        return;
+    }
+    sHealthWanted = false;
+    bool ok = false;
+    if (pData->powerState == STANDBY &&
+        pData->requestedPowerState == NO_CHANGE) {
+        pWriteVariables->EN_Vref_Val = true;
+        Power_Write();
+        vTaskDelay(pdMS_TO_TICKS(POWER_HEALTH_REF_SETTLE_MS));
+        ok = ADC_StandbyMonitorScan(POWER_HEALTH_SCAN_MS);
+        pWriteVariables->EN_Vref_Val = false;
+        Power_Write();
+        if (!ok) {
+            LOG_E("[POWER] standby health read: no monitor scan stored "
+                  "within %u ms (#1485)", (unsigned)POWER_HEALTH_SCAN_MS);
+        }
+    }
+    taskENTER_CRITICAL();
+    if (ok) {
+        sHealthTick = xTaskGetTickCount();
+    }
+    sHealthOk = ok;
+    sHealthGen++;
+    taskEXIT_CRITICAL();
+}
+
+bool Power_StandbyHealthSample(void) {
+    if (pData->powerState != STANDBY) {
+        return false;
+    }
+    taskENTER_CRITICAL();
+    const bool recent = sHealthOk &&
+        (xTaskGetTickCount() - sHealthTick) < pdMS_TO_TICKS(POWER_HEALTH_REUSE_MS);
+    const uint32_t gen = sHealthGen;
+    if (!recent) {
+        sHealthWanted = true;
+    }
+    taskEXIT_CRITICAL();
+    if (recent) {
+        return true;
+    }
+    const TickType_t t0 = xTaskGetTickCount();
+    while (sHealthGen == gen) {
+        if ((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(POWER_HEALTH_WAIT_MS)) {
+            LOG_E("[POWER] standby health read: not serviced within %u ms (#1485)",
+                  (unsigned)POWER_HEALTH_WAIT_MS);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return sHealthOk;
+}
+
+int16_t Power_ChargePctFromVoltage(double voltage) {
+    if (!(voltage > 0.1)) {
+        return BATT_CHARGE_UNKNOWN;
+    }
+    if (voltage < 3.17) {
+        return 0;
+    }
+    if (voltage > 3.868) {
+        return 100;
+    }
+    return (int16_t)(142.92 * voltage - 452.93);
+}
+
 void Power_Tasks(void) {
     /* Initialize battery management if needed */
     if (pData->BQ24297Data.initComplete == false) {
@@ -441,6 +539,11 @@ void Power_Tasks(void) {
         BQ24297_UpdateStatus();
         BQ24297_UpdateBatteryStatus();
     }
+
+    /* #1485: a standby health read, if one was asked for. Before the state
+     * update, so a sample asked for while a transition is pending is refused
+     * by its own check rather than taken across it. */
+    Power_ServiceStandbyHealth();
 
     /* Update power state at 1 second intervals */
     static TickType_t lastUpdateTime = 0;
@@ -1267,15 +1370,11 @@ static void Power_UpdateChgPct(void) {
      * stale 0 — report UNKNOWN, NOT 0%, so no consumer treats it as a dead
      * battery. (The power-up gate uses the BQ's authoritative vsysStat, not this.)
      */
-    if (!pData->battVoltageValid) {
-        pData->chargePct = BATT_CHARGE_UNKNOWN;
-    } else if (pData->battVoltage < 3.17) {
-        pData->chargePct = 0;
-    } else if (pData->battVoltage > 3.868) {
-        pData->chargePct = 100;
-    } else {
-        pData->chargePct = (int16_t)(142.92 * pData->battVoltage - 452.93);
-    }
+    /* #1485: the map itself is Power_ChargePctFromVoltage, shared with the
+     * standby BAT:LEVel? read so the two cannot drift. */
+    pData->chargePct = pData->battVoltageValid
+        ? Power_ChargePctFromVoltage(pData->battVoltage)
+        : BATT_CHARGE_UNKNOWN;
 }
 
 static void Power_Update_Settings(void) {
