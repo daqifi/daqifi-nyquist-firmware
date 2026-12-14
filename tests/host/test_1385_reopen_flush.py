@@ -12,8 +12,9 @@ the edge.
 Extracts the REAL functions from firmware/src/services/UsbCdc/UsbCdc.c --
 UsbCdc_CountWriteDrop, the early-abandon flag, UsbCdc_ReopenSwallowWrite,
 UsbCdc_ReopenDropWrites, UsbCdc_ReopenRecover, UsbCdc_ReopenAbandonInCommand,
-UsbCdc_ServiceReopenEdge, UsbCdc_Wrapper_Write, UsbCdc_BeginWrite,
-UsbCdc_ScpiWrite and SCPI_USB_Flush -- into one translation unit with host
+UsbCdc_ReopenDropInCommand, UsbCdc_ServiceReopenEdge, UsbCdc_Wrapper_Write,
+UsbCdc_BeginWrite, UsbCdc_ScpiWrite, UsbCdc_WriteToBufferUnless and
+SCPI_USB_Flush -- into one translation unit with host
 stand-ins for the write queue (a small byte ring, drained through the real
 wrapper like the firmware's CircularBuf callback), the driver write (it arms a
 transfer; by default the transfer completes at once onto the wire, in row 11 it
@@ -61,6 +62,17 @@ Row (audit r5 -- the arm):
 
 --mutants applies source mutations to the extracted firmware and requires
 each to fail a row (control first: the unmutated source must pass).
+Rows (r8 -- the transport no longer calls into sd_card_manager, #1353):
+ 12. ORDER, the recovery: an SD chunk offered the instant the recovery gives
+     wMutex back (after its queue reset) is refused, because the SD reply was
+     marked abandoned BEFORE the reset; the edge is counted once;
+ 13. ORDER, UsbCdc_ReopenAbandonInCommand (the pumped SD:LISt? path): the same;
+     and the edge is still counted once when the SD reply has ended before
+     the recovery runs (the early mark carries it);
+ 14. the transport's in-command drop (UsbCdc_ScpiWrite) does NOT touch the SD
+     reply; an SD chunk queued after that drop is never armed while the latch
+     is set, and the recovery drops and counts it -- after the edge the wire
+     carries B's reply and nothing of the SD reply.
 """
 
 import os
@@ -88,6 +100,8 @@ SIGS = [
      r"^static\s+void\s+UsbCdc_ReopenRecover\s*\([^)]*\)\s*"),
     ("bool UsbCdc_ReopenAbandonInCommand(void)",
      r"^bool\s+UsbCdc_ReopenAbandonInCommand\s*\(\s*void\s*\)\s*"),
+    ("static bool UsbCdc_ReopenDropInCommand(void)",
+     r"^static\s+bool\s+UsbCdc_ReopenDropInCommand\s*\(\s*void\s*\)\s*(?=\{)"),
     ("static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client)",
      r"^static\s+void\s+UsbCdc_ServiceReopenEdge\s*\([^)]*\)\s*"),
     ("int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len)",
@@ -96,6 +110,8 @@ SIGS = [
      r"^static\s+bool\s+UsbCdc_BeginWrite\s*\([^)]*\)\s*(?=\{)"),
     ("static size_t UsbCdc_ScpiWrite(const char* data, size_t len)",
      r"^static\s+size_t\s+UsbCdc_ScpiWrite\s*\([^)]*\)\s*(?=\{)"),
+    ("size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void))",
+     r"^size_t\s+UsbCdc_WriteToBufferUnless\s*\(.*\)\s*(?=\{)"),
     ("static scpi_result_t SCPI_USB_Flush(scpi_t * context)",
      r"^static\s+scpi_result_t\s+SCPI_USB_Flush\s*\([^)]*\)\s*"),
 ]
@@ -162,7 +178,23 @@ static int xSemaphoreTake(int m, uint32_t t) {
     if (gEdgeOnTake) { gEdgeOnTake = 0; gRunTimeUsbSttings.dtrOpenEdge = true; }
     return pdTRUE;
 }
-static void xSemaphoreGive(int m) { (void)m; gMutexHeld--; }
+size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void));
+/* The SD reply (r8): gSdActive = a USB SD reply is running; gSdMarked = it has
+ * been marked abandoned (sd_card_manager's gUsbReplyAbandoned), which is what
+ * the SD side's enqueue predicate reads under wMutex. */
+static int gSdActive, gSdMarked, gAbortCalls;
+static bool sd_reply_abandoned(void) { return gSdMarked != 0; }
+/* Rows 12/13: offer one SD chunk the instant the next wMutex is given back. */
+static int gSdOnGive;
+static size_t gSdLanded;
+static void xSemaphoreGive(int m) {
+    (void)m; gMutexHeld--;
+    if (gSdOnGive) { gSdOnGive = 0; gSdLanded = UsbCdc_WriteToBufferUnless("SD", 2, sd_reply_abandoned); }
+}
+static uint32_t CircularBuf_NumBytesFree(CircularBuf_t *b) { return RING_CAP - b->n; }
+static size_t CircularBuf_AddBytes(CircularBuf_t *b, uint8_t *d, size_t len) {
+    memcpy(b->b + b->n, d, len); b->n += (uint32_t)len; return len;
+}
 static uint32_t CircularBuf_NumBytesAvailable(CircularBuf_t *b) { return b->n; }
 static void CircularBuf_Reset(CircularBuf_t *b) { b->n = 0; }
 int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len);
@@ -205,7 +237,11 @@ static size_t UsbCdc_WriteToBuffer(void *c, const char *d, size_t len) {
     return k;
 }
 static int UsbCdc_TxCancel(void) { return DRV_USBHS_TX_CANCEL_DONE; }
-static bool sd_card_manager_AbortUsbReply(void) { return false; }
+static bool sd_card_manager_AbortUsbReply(void) {
+    gAbortCalls++;
+    if (gSdActive) { gSdMarked = 1; return true; }
+    return false;
+}
 static bool UsbCdc_CallerIsUsbTask(void) { return gOnUsbTask != 0; }
 static bool UsbCdc_Flush(UsbCdcData_t *c);
 static void UsbCdc_ServiceSessionReset(UsbCdcData_t *c) { (void)c; }
@@ -375,6 +411,61 @@ int main(void) {
     u->writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
     u->writeInProgress = false;
 
+    /* 12: ORDER at the recovery. */
+    gSdActive = 1; gSdMarked = 0;
+    u->dtrOpenEdge = true;
+    uint32_t ab0 = gUsbReopenAborts;
+    gSdLanded = 99; gSdOnGive = 1;
+    UsbCdc_ServiceReopenEdge(u);
+    CHECK(gSdOnGive == 0 && gSdMarked, "12 setup: the recovery gave wMutex back and marked the SD reply");
+    CHECK(gSdLanded == 0 && u->wCirbuf.n == 0,
+          "12 an SD chunk offered after the recovery's reset is refused (marked first)");
+    CHECK(gUsbReopenAborts - ab0 == 1, "12 the abandoned SD reply is counted once");
+    gSdActive = 0; gSdMarked = 0;                  /* sd_card_manager_TryClaim */
+
+    /* 13: ORDER at the in-command abandon (the pumped SD:LISt? wait). */
+    gSdActive = 1;
+    u->dtrOpenEdge = true;
+    ab0 = gUsbReopenAborts;
+    gSdLanded = 99; gSdOnGive = 1;
+    bool r13 = UsbCdc_ReopenAbandonInCommand();
+    CHECK(r13 && gSdOnGive == 0 && gSdMarked, "13 setup: the abandon gave wMutex back and marked the SD reply");
+    CHECK(gSdLanded == 0 && u->wCirbuf.n == 0,
+          "13 an SD chunk offered after the in-command reset is refused (marked first)");
+    gSdActive = 0;                     /* the listing ends before the recovery */
+    UsbCdc_ServiceReopenEdge(u);
+    CHECK(gUsbReopenAborts - ab0 == 1,
+          "13 counted once, through the early mark (the SD reply had ended by the recovery)");
+    gSdActive = 0; gSdMarked = 0;
+
+    /* 14: the transport's drop leaves the SD reply alone; the recovery still
+     * catches what the SD reply queues after it. */
+    gSdActive = 1;
+    u->dtrOpenEdge = true;
+    ab0 = gUsbReopenAborts;
+    int calls0 = gAbortCalls, arms14 = gArms;
+    w0 = gWireLen; d0 = gUsbWriteDropBytes;
+    (void)UsbCdc_ScpiWrite("zz", 2);               /* a reply written in-command */
+    r = SCPI_USB_Flush(&ctx);
+    (void)UsbCdc_BeginWrite(u);
+    CHECK(gAbortCalls == calls0 && !gSdMarked,
+          "14 the transport's in-command drop does not call into sd_card_manager");
+    size_t sd14 = UsbCdc_WriteToBufferUnless("SDSD", 4, sd_reply_abandoned);
+    gOnUsbTask = 0;
+    (void)UsbCdc_BeginWrite(u);                    /* another task tries to send it */
+    gOnUsbTask = 1;
+    CHECK(sd14 == 4 && u->wCirbuf.n == 4 && gArms == arms14 && gWireLen == w0,
+          "14 an SD chunk queued after that drop is not armed while the latch is set");
+    UsbCdc_ServiceReopenEdge(u);
+    CHECK(gSdMarked && u->wCirbuf.n == 0 && gUsbWriteDropBytes - d0 == 2 + 4,
+          "14 the recovery marks the SD reply, then drops and counts its chunk");
+    CHECK(gUsbReopenAborts - ab0 == 1, "14 the edge is counted once");
+    gSdActive = 0; gSdMarked = 0;
+    queue_raw("B3");
+    while (u->wCirbuf.n > 0) { (void)UsbCdc_BeginWrite(u); }
+    CHECK(gWireLen - w0 == 2 && memcmp(gWire + w0, "B3", 2) == 0,
+          "14 after the edge the wire carries B's reply and nothing of the SD reply");
+
     CHECK(gMutexHeld == 0, "the mutex is always given back");
     CHECK(gCritDepth == 0, "every critical section is left");
     printf("test_1385_reopen_flush: %d failure(s)\n", fails);
@@ -418,7 +509,7 @@ def compile_run(text, workdir):
 
 BW_GATE = ("    if (client->dtrOpenEdge) {\n"
            "        if (UsbCdc_CallerIsUsbTask()) {\n"
-           "            (void)UsbCdc_ReopenAbandonInCommand();\n"
+           "            (void)UsbCdc_ReopenDropInCommand();\n"
            "        }\n"
            "        return true;\n"
            "    }\n")
@@ -426,17 +517,17 @@ ARM_GATE = ("    if (gRunTimeUsbSttings.dtrOpenEdge) {\n"
             "        taskEXIT_CRITICAL();\n"
             "        return 0;\n"
             "    }\n")
-SW_GATE = ("    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {\n"
+SW_GATE = ("    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenDropInCommand()) {\n"
            "        UsbCdc_ReopenSwallowWrite(len);\n"
            "        return len;\n"
            "    }\n")
 
 MUTANTS = [
     ("flush check removed",
-     "    if (UsbCdc_ReopenAbandonInCommand()) {\n        return SCPI_RES_OK;\n    }\n\n", ""),
+     "    if (UsbCdc_ReopenDropInCommand()) {\n        return SCPI_RES_OK;\n    }\n\n", ""),
     ("flush check flushes anyway",
-     "    if (UsbCdc_ReopenAbandonInCommand()) {\n        return SCPI_RES_OK;\n    }\n",
-     "    if (UsbCdc_ReopenAbandonInCommand()) {\n        (void)UsbCdc_Flush(&gRunTimeUsbSttings);\n"
+     "    if (UsbCdc_ReopenDropInCommand()) {\n        return SCPI_RES_OK;\n    }\n",
+     "    if (UsbCdc_ReopenDropInCommand()) {\n        (void)UsbCdc_Flush(&gRunTimeUsbSttings);\n"
      "        return SCPI_RES_OK;\n    }\n"),
     ("edge service no longer clears the latch",
      "        client->dtrOpenEdge = false;\n        UsbCdc_ReopenRecover(client);\n",
@@ -444,15 +535,17 @@ MUTANTS = [
     ("drop not counted",
      "        UsbCdc_CountWriteDrop((uint64_t)(dropped ? inFlight : 0U) + (uint64_t)queued);\n",
      "        (void)inFlight;\n"),
-    ("early drop not remembered",
-     "    if (aborted || (dropped > 0)) {\n        gUsbReopenAbandonedEarly = true;\n    }\n", ""),
+    ("early drop not remembered (transport drop)",
+     "    if (UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings) > 0) {\n"
+     "        gUsbReopenAbandonedEarly = true;\n    }\n",
+     "    (void)UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings);\n"),
     # r5
     ("submit gate removed", BW_GATE, ""),
     ("submit gate does not drop on the USB task", BW_GATE,
      "    if (client->dtrOpenEdge) {\n        return true;\n    }\n"),
     ("submit gate drops from any task", BW_GATE,
      "    if (client->dtrOpenEdge) {\n"
-     "        (void)UsbCdc_ReopenAbandonInCommand();\n"
+     "        (void)UsbCdc_ReopenDropInCommand();\n"
      "        return true;\n"
      "    }\n"),
     ("write gate removed", SW_GATE, ""),
@@ -469,6 +562,26 @@ MUTANTS = [
     ("arm check removed", ARM_GATE, ""),
     ("arm check takes the bytes it refuses", ARM_GATE,
      ARM_GATE.replace("return 0;", "return (int)len;")),
+    ("early drop not remembered (in-command abandon)",
+     "    if (aborted || (dropped > 0)) {\n        gUsbReopenAbandonedEarly = true;\n    }\n", ""),
+    # r8: the ordering rule, and the transport's independence from the SD side.
+    ("recovery resets the queue BEFORE marking the SD reply",
+     "    bool aborted = sd_card_manager_AbortUsbReply();\n"
+     "    int dropped = UsbCdc_ReopenDropWrites(client);\n",
+     "    int dropped = UsbCdc_ReopenDropWrites(client);\n"
+     "    bool aborted = sd_card_manager_AbortUsbReply();\n"),
+    ("in-command abandon resets the queue BEFORE marking the SD reply",
+     "    bool aborted = sd_card_manager_AbortUsbReply();\n"
+     "    int dropped = UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings);\n",
+     "    int dropped = UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings);\n"
+     "    bool aborted = sd_card_manager_AbortUsbReply();\n"),
+    ("transport drop marks the SD reply again (the #1353 reach)",
+     "    if (UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings) > 0) {\n",
+     "    (void)sd_card_manager_AbortUsbReply();\n"
+     "    if (UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings) > 0) {\n"),
+    ("transport drop does not drop",
+     "    if (UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings) > 0) {\n"
+     "        gUsbReopenAbandonedEarly = true;\n    }\n", ""),
     ("all three gates removed (the r4 leak)",
      [(BW_GATE, ""), (SW_GATE, ""), (ARM_GATE, "")], None),
 ]

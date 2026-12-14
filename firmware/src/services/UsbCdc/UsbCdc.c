@@ -185,6 +185,7 @@ void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs)
     *ageMs = st ? (nowMs - since) : 0U;
 }
 static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
+static bool UsbCdc_ReopenDropInCommand(void);
 
 /* A write DMA that hasn't completed within this long means the host has
  * stopped draining the CDC IN endpoint (not a transient hiccup). #525:
@@ -831,7 +832,7 @@ static bool UsbCdc_BeginWrite(UsbCdcData_t* client) {
      * counted whole. */
     if (client->dtrOpenEdge) {
         if (UsbCdc_CallerIsUsbTask()) {
-            (void)UsbCdc_ReopenAbandonInCommand();
+            (void)UsbCdc_ReopenDropInCommand();
         }
         return true;
     }
@@ -1415,7 +1416,7 @@ static size_t UsbCdc_ScpiWrite(const char* data, size_t len) {
      * into the void: consumed and counted, never queued, so
      * SCPI_WriteWithRetry neither retries it nor pumps it out to the next
      * opener. USB task only, the task every USB command runs on. */
-    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {
+    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenDropInCommand()) {
         UsbCdc_ReopenSwallowWrite(len);
         return len;
     }
@@ -1494,7 +1495,7 @@ static scpi_result_t SCPI_USB_Flush(scpi_t * context) {
      * This check is kept
      * so the empty-query CRLF is dropped here, by name, rather than only by
      * those. USB task only, like the latch's other readers. */
-    if (UsbCdc_ReopenAbandonInCommand()) {
+    if (UsbCdc_ReopenDropInCommand()) {
         return SCPI_RES_OK;
     }
 
@@ -1774,9 +1775,9 @@ void UsbCdc_PumpWrite(void) {
     (void)UsbCdc_BeginWrite(&gRunTimeUsbSttings);
 }
 
-/* #1385: set when UsbCdc_ReopenAbandonInCommand abandoned output for the
- * latched edge, so the recovery that services that edge counts it once even
- * if nothing is left to drop by then. Written and cleared on the USB task
+/* #1385: set when UsbCdc_ReopenAbandonInCommand or UsbCdc_ReopenDropInCommand
+ * abandoned output for the latched edge, so the recovery that services that
+ * edge counts it once even if nothing is left to drop by then. Written and cleared on the USB task
  * only (the in-command caller and the recovery), so no lock. */
 static bool gUsbReopenAbandonedEarly = false;
 
@@ -1862,6 +1863,37 @@ bool UsbCdc_ReopenAbandonInCommand(void) {
     bool aborted = sd_card_manager_AbortUsbReply();
     int dropped = UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings);
     if (aborted || (dropped > 0)) {
+        gUsbReopenAbandonedEarly = true;
+    }
+    return true;
+}
+
+/* #1385 (r8): the transport's half of UsbCdc_ReopenAbandonInCommand -- the
+ * latch check and the drop, WITHOUT marking the SD reply abandoned. The USB
+ * write paths (UsbCdc_BeginWrite, UsbCdc_ScpiWrite, SCPI_USB_Flush) call this,
+ * and every reply's write goes through them, so they must not reach
+ * sd_card_manager_* (#1353: a command allowed mid-stream may not, SPI4 being
+ * shared with the WINC; tools/lint/scpi_stream_gate.py). The SD-module callers
+ * -- the pumped SD:LISt? wait and SCPI_StorageSDListDir's re-check -- keep
+ * UsbCdc_ReopenAbandonInCommand, which also stops the SD reply at once.
+ *
+ * Ordering. The rule the recovery keeps is: the SD reply is marked abandoned
+ * BEFORE the queue is reset, and UsbCdc_WriteToBufferUnless checks that mark
+ * under the same wMutex (UsbCdc_ReopenRecover, UsbCdc_ReopenAbandonInCommand),
+ * so an SD chunk either lands before the reset and is dropped with it, or is
+ * refused. This drop resets the queue with no mark, so an SD chunk can land
+ * after it -- and nothing lets it out: no transfer is armed while the latch is
+ * set (UsbCdc_Wrapper_Write refuses inside its critical section, and
+ * UsbCdc_BeginWrite drops or leaves the queue), and the latch is cleared only
+ * by UsbCdc_ServiceReopenEdge, whose UsbCdc_ReopenRecover marks the SD reply
+ * and THEN resets the queue, dropping and counting that chunk. A still-running
+ * SD reply is counted there too (sd_card_manager_AbortUsbReply sees it). USB
+ * task only. -> true if the latch is set. */
+static bool UsbCdc_ReopenDropInCommand(void) {
+    if (!gRunTimeUsbSttings.dtrOpenEdge) {
+        return false;
+    }
+    if (UsbCdc_ReopenDropWrites(&gRunTimeUsbSttings) > 0) {
         gUsbReopenAbandonedEarly = true;
     }
     return true;

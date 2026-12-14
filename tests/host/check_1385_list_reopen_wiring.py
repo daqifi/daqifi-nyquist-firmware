@@ -33,7 +33,7 @@ Two sites carry the rule, and this pins both:
   WRITE while the latch is set nothing is armed (audit r4: the #572
         write pump sent a compound line's later output to the new opener).
         UsbCdc_ScpiWrite's FIRST statement is
-        `if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand())`,
+        `if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenDropInCommand())`,
         whose branch is exactly `UsbCdc_ReopenSwallowWrite(len); return len;`;
         UsbCdc_BeginWrite has exactly one `if (client->dtrOpenEdge)`, ahead of
         its queue access, whose branch drops only on the USB task and returns
@@ -138,7 +138,7 @@ def check_list(src):
 
 
 FLUSH_SIG = r"^static\s+scpi_result_t\s+SCPI_USB_Flush\s*\([^)]*\)\s*"
-FLUSH_RE = re.compile(r"if\s*\(\s*UsbCdc_ReopenAbandonInCommand\s*\(\s*\)\s*\)")
+FLUSH_RE = re.compile(r"if\s*\(\s*UsbCdc_ReopenDropInCommand\s*\(\s*\)\s*\)")
 
 
 def check_flush(src):
@@ -149,7 +149,7 @@ def check_flush(src):
     hits = list(FLUSH_RE.finditer(body))
     fl = re.search(r"\bUsbCdc_Flush\s*\(", body)
     if len(hits) != 1:
-        return ["FLUSH: expected exactly one `if (UsbCdc_ReopenAbandonInCommand())` "
+        return ["FLUSH: expected exactly one `if (UsbCdc_ReopenDropInCommand())` "
                 "in SCPI_USB_Flush, found %d" % len(hits)]
     if fl is None or fl.start() < hits[0].start():
         return ["FLUSH: the latch must be checked BEFORE UsbCdc_Flush()"]
@@ -164,10 +164,10 @@ def check_flush(src):
 SW_SIG = r"^static\s+size_t\s+UsbCdc_ScpiWrite\s*\([^)]*\)\s*(?=\{)"
 BW_SIG = r"^static\s+bool\s+UsbCdc_BeginWrite\s*\([^)]*\)\s*(?=\{)"
 SW_RE = re.compile(r"\s*if\s*\(\s*UsbCdc_CallerIsUsbTask\s*\(\s*\)\s*&&\s*"
-                   r"UsbCdc_ReopenAbandonInCommand\s*\(\s*\)\s*\)\s*")
+                   r"UsbCdc_ReopenDropInCommand\s*\(\s*\)\s*\)\s*")
 BW_RE = re.compile(r"if\s*\(\s*client\s*->\s*dtrOpenEdge\s*\)\s*")
 BW_BRANCH = re.compile(r"\s*if\s*\(\s*UsbCdc_CallerIsUsbTask\s*\(\s*\)\s*\)\s*\{\s*"
-                       r"\(\s*void\s*\)\s*UsbCdc_ReopenAbandonInCommand\s*\(\s*\)\s*;\s*\}"
+                       r"\(\s*void\s*\)\s*UsbCdc_ReopenDropInCommand\s*\(\s*\)\s*;\s*\}"
                        r"\s*return\s+true\s*;\s*")
 
 
@@ -182,7 +182,7 @@ def check_write(src):
     m = SW_RE.match(sw)
     if m is None:
         out.append("WRITE: UsbCdc_ScpiWrite's first statement must be "
-                   "`if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand())`")
+                   "`if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenDropInCommand())`")
     else:
         br = brace_body(sw, m.end())[1:-1]
         if not re.fullmatch(r"\s*UsbCdc_ReopenSwallowWrite\s*\(\s*len\s*\)\s*;"
@@ -416,17 +416,17 @@ MUTANTS = [
 ]
 
 
-FLUSHCHK = ("    if (UsbCdc_ReopenAbandonInCommand()) {\n"
+FLUSHCHK = ("    if (UsbCdc_ReopenDropInCommand()) {\n"
             "        return SCPI_RES_OK;\n"
             "    }\n")
 MUTANTS += [
     ("usb", "flush check removed (audit r3's HIGH)", FLUSHCHK, ""),
     ("usb", "flush check still flushes", FLUSHCHK,
-     "    if (UsbCdc_ReopenAbandonInCommand()) {\n"
+     "    if (UsbCdc_ReopenDropInCommand()) {\n"
      "        (void)UsbCdc_Flush(&gRunTimeUsbSttings);\n"
      "        return SCPI_RES_OK;\n    }\n"),
     ("usb", "flush check falls through to the flush", FLUSHCHK,
-     "    if (UsbCdc_ReopenAbandonInCommand()) {\n        (void)0;\n    }\n"),
+     "    if (UsbCdc_ReopenDropInCommand()) {\n        (void)0;\n    }\n"),
     ("usb", "latch clear moved after the recovery",
      "        client->dtrOpenEdge = false;\n        UsbCdc_ReopenRecover(client);\n",
      "        UsbCdc_ReopenRecover(client);\n        client->dtrOpenEdge = false;\n"),
@@ -449,20 +449,20 @@ MUTANTS += [
 ]
 
 
-SWCHK = ("    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {\n"
+SWCHK = ("    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenDropInCommand()) {\n"
          "        UsbCdc_ReopenSwallowWrite(len);\n"
          "        return len;\n"
          "    }\n")
 BWCHK = ("    if (client->dtrOpenEdge) {\n"
          "        if (UsbCdc_CallerIsUsbTask()) {\n"
-         "            (void)UsbCdc_ReopenAbandonInCommand();\n"
+         "            (void)UsbCdc_ReopenDropInCommand();\n"
          "        }\n"
          "        return true;\n"
          "    }\n")
 MUTANTS += [
     ("usb", "write gate removed (audit r4's HIGH)", SWCHK, ""),
     ("usb", "write gate queues anyway", SWCHK,
-     "    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenAbandonInCommand()) {\n"
+     "    if (UsbCdc_CallerIsUsbTask() && UsbCdc_ReopenDropInCommand()) {\n"
      "        UsbCdc_ReopenSwallowWrite(len);\n    }\n"),
     ("usb", "write gate after the enqueue",
      SWCHK + "    size_t n = UsbCdc_WriteToBuffer(NULL, data, len);\n",
@@ -470,11 +470,11 @@ MUTANTS += [
     ("usb", "submit gate removed", BWCHK, ""),
     ("usb", "submit gate drops from any task", BWCHK,
      "    if (client->dtrOpenEdge) {\n"
-     "        (void)UsbCdc_ReopenAbandonInCommand();\n        return true;\n    }\n"),
+     "        (void)UsbCdc_ReopenDropInCommand();\n        return true;\n    }\n"),
     ("usb", "submit gate falls through to the submit", BWCHK,
      "    if (client->dtrOpenEdge) {\n"
      "        if (UsbCdc_CallerIsUsbTask()) {\n"
-     "            (void)UsbCdc_ReopenAbandonInCommand();\n        }\n    }\n"),
+     "            (void)UsbCdc_ReopenDropInCommand();\n        }\n    }\n"),
     ("usb", "a second submit path (the queue drained elsewhere)",
      "bool UsbCdc_FlushWriteBuffer(void) {\n",
      "static void UsbCdc_Sneak(UsbCdcData_t* client) {\n"

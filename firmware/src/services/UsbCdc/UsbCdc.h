@@ -206,7 +206,9 @@ extern "C" {
      * and return true; otherwise do nothing and return false. The latch is
      * NOT cleared: the recovery still runs between commands, where fw#1361
      * put it, and still aborts whatever the rest of the command line arms.
-     * USB task only (the caller is a USB command's handler). */
+     * USB task only (the caller is a USB command's handler). SD-module callers
+     * only: the USB write paths use UsbCdc.c's UsbCdc_ReopenDropInCommand,
+     * which does not call into sd_card_manager (#1353, r8). */
     bool UsbCdc_ReopenAbandonInCommand(void);
 
     /**
