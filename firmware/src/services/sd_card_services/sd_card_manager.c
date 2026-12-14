@@ -8329,7 +8329,10 @@ bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
      * stops pumping. Dropping only at the recovery, after the handler
      * returned, let the in-flight write reach the new opener (bench: 1024 B
      * per cycle). The latch is left for the recovery, which still runs when
-     * this command returns. */
+     * this command returns. A success return does NOT check the latch -- an
+     * edge in the slice the listing completes in would be missed here -- so
+     * the caller re-checks it after this returns true (SCPI_StorageSDListDir,
+     * audit r2). */
     bool pump = toUsb;
     const TickType_t start = xTaskGetTickCount();
     for (;;) {

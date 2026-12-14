@@ -2305,6 +2305,21 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
         goto __exit_point;
     }
 
+    /* #1385 (audit r2): a reopen latched while this listing ran means its
+     * opener has gone. The pumped wait may have seen the edge and abandoned
+     * the listing, or may not have -- the edge can land in the very slice the
+     * listing completes in, or after it -- so decide here, once, before the
+     * parser's end-of-message flush: drop the previous opener's queued and
+     * in-flight bytes and return without marking any output, so neither the
+     * listing nor the line ending the success path below would cause reaches
+     * the new opener. No error is pushed: the queue now belongs to the new
+     * session. The recovery still runs when this command returns and counts
+     * the edge. USB only: a TCP listing has no reopen edge. */
+    if (!listOverTcp && UsbCdc_ReopenAbandonInCommand()) {
+        result = SCPI_RES_OK;
+        goto __exit_point;
+    }
+
     /* #1115: the listing completed and its bytes (ending in one of
      * sd_card_manager.c's SD_LIST_END_OK/INCOMPLETE/FAILED markers, none of
      * which end in SCPI_LINE_ENDING) already went out through the same
