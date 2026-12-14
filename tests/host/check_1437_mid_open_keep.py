@@ -24,8 +24,8 @@ pin has a mutant in --self-test that it must catch:
       SYS_FS_FileOpen and before the #782 check; the hold loop is bounded by
       SD_FAILNEXT_ROTATION_HOLD_MS and ends when mode stops being WRITE;
       scrubbed at init.
-  K8  the setter accepts 4 and not 3, arms the hold for exactly 4, and the
-      getter reports 4.
+  K8  the setter accepts 0..4 (3 is #1422's card drop), arms the hold for
+      exactly 4, and the getter reports 4.
 
 And it models K4 + K5 as written: the four cases in the commit message.
 
@@ -201,8 +201,9 @@ def check(mgr_raw, scpi_raw):
     if 'gFailNextHoldRotationOpen = false;' not in ws(body(m, 'bool sd_card_manager_Init(') or ''):
         errs.append('K7: the hold arm is not scrubbed at init')
     # K8
-    if 'if (param1 < 0 || param1 > 4 || param1 == 3) {' not in s:
-        errs.append('K8: the setter range is not 0..4 without 3')
+    # 3 is #1422's card drop, merged before this change landed: 0..4 all valid
+    if 'if (param1 < 0 || param1 > 4) {' not in s:
+        errs.append('K8: the setter range is not 0..4')
     if 'sd_card_manager_SetFailNextHoldRotationOpen(param1 == 4);' not in s:
         errs.append('K8: the setter does not arm the hold for exactly 4')
     if 'sd_card_manager_FailNextHoldRotationOpenArmed() ? 4 :' not in s:
@@ -280,7 +281,7 @@ MUTANTS = [
      '                           && (gpSDCardSettings->mode\n                               == SD_CARD_MANAGER_MODE_WRITE)) {',
      ') {'),
     ('K7 no init scrub', 'm', '    gFailNextHoldRotationOpen = false;  /* #1437: same #409 scrub */', ''),
-    ('K8 accepts 3', 's', 'param1 > 4 || param1 == 3)', 'param1 > 4)'),
+    ('K8 rejects 4', 's', 'if (param1 < 0 || param1 > 4) {', 'if (param1 < 0 || param1 > 3) {'),
     ('K8 arms on any', 's', 'SetFailNextHoldRotationOpen(param1 == 4)',
      'SetFailNextHoldRotationOpen(param1 != 0)'),
     ('K8 getter', 's', 'sd_card_manager_FailNextHoldRotationOpenArmed() ? 4 :',

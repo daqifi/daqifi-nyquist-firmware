@@ -106,6 +106,31 @@ uint32_t UsbCdc_GetReopenAborts(void)
     return gUsbReopenAborts;
 }
 
+/* #1449: USB device-layer events this application received, cumulative since
+ * boot. A diagnostic only: nothing reads them to decide anything. They tell a
+ * plain suspend/resume from a bus reset and re-configuration, and show a
+ * CONFIGURED that never arrived. Bus events reach UsbCdc_EventHandler in the
+ * USB ISR and CONFIGURED/DECONFIGURED were never traced (the context note at
+ * the top of this file), so every increment goes through UsbCdc_CountEvent,
+ * which is safe from either context. */
+static volatile uint32_t gUsbSuspendEvents = 0U;
+static volatile uint32_t gUsbResumeEvents = 0U;
+static volatile uint32_t gUsbResetEvents = 0U;
+static volatile uint32_t gUsbConfiguredEvents = 0U;
+static volatile uint32_t gUsbDeconfiguredEvents = 0U;
+
+static void UsbCdc_CountEvent(volatile uint32_t* counter) {
+    if (uxInterruptNesting != 0u) {
+        UBaseType_t saved = taskENTER_CRITICAL_FROM_ISR();
+        (*counter)++;
+        taskEXIT_CRITICAL_FROM_ISR(saved);
+    } else {
+        taskENTER_CRITICAL();
+        (*counter)++;
+        taskEXIT_CRITICAL();
+    }
+}
+
 /* #1234: ms since boot when the #525 write-stall latch was last set from
  * clear, written just before the latch is set by whichever task sets it: the
  * USB task, or a SCPI task flushing through UsbCdc_FlushWriteBuffer (a stream
@@ -511,6 +536,8 @@ void UsbCdc_EventHandler(USB_DEVICE_EVENT event, void * eventData, uintptr_t con
     switch (event) {
         case USB_DEVICE_EVENT_DECONFIGURED:
         case USB_DEVICE_EVENT_RESET:
+            UsbCdc_CountEvent((event == USB_DEVICE_EVENT_RESET) ?
+                    &gUsbResetEvents : &gUsbDeconfiguredEvents);   /* #1449 */
             gRunTimeUsbSttings.isConfigured = false;
             // Cable unplug / re-enumeration produces DECONFIGURED/RESET but NOT
             // a DTR-deassert SET_CONTROL_LINE_STATE, so the host-connected flag
@@ -539,6 +566,7 @@ void UsbCdc_EventHandler(USB_DEVICE_EVENT event, void * eventData, uintptr_t con
 #endif
             break;
         case USB_DEVICE_EVENT_CONFIGURED:
+            UsbCdc_CountEvent(&gUsbConfiguredEvents);   /* #1449 */
 
             /* Check the configuration. We only support configuration 1 */
             configuredEventData = (USB_DEVICE_EVENT_DATA_CONFIGURED*) eventData;
@@ -634,11 +662,13 @@ void UsbCdc_EventHandler(USB_DEVICE_EVENT event, void * eventData, uintptr_t con
         case USB_DEVICE_EVENT_SUSPENDED:
             // Transfer handles become invalid during suspend - host stops all transfers
             // Current implementation transitions to WAIT state which will re-establish transfers
+            UsbCdc_CountEvent(&gUsbSuspendEvents);   /* #1449 */
             UsbCdc_SleepStateUpdateCB(true);
             gRunTimeUsbSttings.state = USB_CDC_STATE_WAIT;
             break;
         case USB_DEVICE_EVENT_RESUMED:
             // Suspend/resume only occurs after device is configured and enumerated
+            UsbCdc_CountEvent(&gUsbResumeEvents);   /* #1449 */
             UsbCdc_SleepStateUpdateCB(false);
             gRunTimeUsbSttings.state = USB_CDC_STATE_WAIT;
             break;
@@ -1877,6 +1907,23 @@ bool UsbCdc_IsVbusDetected(void) {
 
 bool UsbCdc_IsConfigured(void) {
     return gRunTimeUsbSttings.isConfigured;
+}
+
+void UsbCdc_GetBusEventSnapshot(UsbCdcBusEventSnapshot_t* out) {
+    if (out == NULL) {
+        return;
+    }
+    /* Task context (the SCPI STATS callback): one critical section, so the
+     * counters and the state are read as one consistent set. */
+    taskENTER_CRITICAL();
+    out->suspendEvents = gUsbSuspendEvents;
+    out->resumeEvents = gUsbResumeEvents;
+    out->resetEvents = gUsbResetEvents;
+    out->configuredEvents = gUsbConfiguredEvents;
+    out->deconfiguredEvents = gUsbDeconfiguredEvents;
+    out->cdcState = (uint32_t)gRunTimeUsbSttings.state;
+    out->configured = gRunTimeUsbSttings.isConfigured;
+    taskEXIT_CRITICAL();
 }
 
 tRunTimeUsbSettings* UsbCdc_GetRuntimeSettings(void) {
