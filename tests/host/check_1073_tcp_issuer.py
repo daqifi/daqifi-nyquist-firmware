@@ -340,11 +340,14 @@ def compile_run(text, workdir, tag):
 # comment- and string-stripped source, so a comment or a string cannot
 # satisfy or break it, and it compares the exact multiset, so a removed
 # caller fails too. iperf2's two calls are on iperf's own data socket.
+# #1418: SocketEventCallback has TWO -- the accept-path arm and the RECV
+# handler's one re-arm after an adopted client's skipped first CONN_ABORTED.
+# Both are in the WINC-task callback, so the invariant is unchanged.
 WINC_DRIVER = os.path.join("config", "default", "driver", "winc")
 EXCLUDED_DIRS = (WINC_DRIVER, "third_party", "libraries")
 EXPECTED_CALLERS = {
     "recv": {
-        ("wifi_manager.c", "SocketEventCallback"): 1,
+        ("wifi_manager.c", "SocketEventCallback"): 2,
         ("wifi_tcp_server.c", "wifi_tcp_server_ServiceRearm"): 1,
         ("iperf2.c", "HandleTcpRecv"): 1,
         ("iperf2.c", "Iperf2_HandleSocketEvent"): 1,

@@ -31,6 +31,7 @@ typedef int8_t SOCKET;
 typedef uint32_t TickType_t;
 typedef void* SemaphoreHandle_t;
 #define SOCK_ERR_NO_ERROR 0
+#define SOCK_ERR_CONN_ABORTED (-12)   /* #1418 */
 #define pdTRUE 1
 /* #1428 (a): the last LOG_I, formatted, so a case can read the count. */
 static char gLastLogI[192];
@@ -55,6 +56,7 @@ typedef struct {
     client_t client;
     uint32_t acceptRefused;
     uint32_t acceptAdopted;   /* #1428 */
+    uint32_t adoptLatchedAbortSkips;   /* #1418 */
 } server_t;
 
 static server_t gServer;
@@ -80,6 +82,11 @@ static void xSemaphoreGive(SemaphoreHandle_t m) { (void) m; }
 static void ResetInflightRing(void) {}
 static void CircularBuf_Reset(CircularBuf_t* b) { (void) b; gCirbufResets++; }
 static TickType_t xTaskGetTickCount(void) { return 4242; }
+/* #1418: AdmitAccepted arms the latched-abort skip from the driver's
+ * receive-pending-at-accept flag; the flag itself is file scope there. */
+static uint8_t gRecvPendingAtAccept;
+static uint8_t socketDaqifiRecvPendingAtAccept(SOCKET s) { (void) s; return gRecvPendingAtAccept; }
+static volatile bool gLatchedAbortExpected;
 
 void wifi_tcp_server_PublishAccepted(SOCKET sock);
 void wifi_tcp_server_CloseClientSocket(void);
@@ -96,10 +103,16 @@ static int gCritDepth, gPreemptN, gPreemptAt;
  * stubs record whether the count rose between an enter and its exit. */
 static uint32_t gAdoptedAtEnter;
 static int gAdoptedRoseInside;
+/* #1418: the same record for the latched-abort skip counter. */
+static uint32_t gSkipsAtEnter;
+static int gSkipsRoseInside;
 __attribute__((unused)) static void taskENTER_CRITICAL(void)
-{ if (gCritDepth++ == 0) gAdoptedAtEnter = gServer.acceptAdopted; }
+{ if (gCritDepth++ == 0) { gAdoptedAtEnter = gServer.acceptAdopted;
+                           gSkipsAtEnter = gServer.adoptLatchedAbortSkips; } }
 __attribute__((unused)) static void taskEXIT_CRITICAL(void)
-{ if (--gCritDepth == 0 && gServer.acceptAdopted != gAdoptedAtEnter) gAdoptedRoseInside++; }
+{ if (--gCritDepth == 0) {
+      if (gServer.acceptAdopted != gAdoptedAtEnter) gAdoptedRoseInside++;
+      if (gServer.adoptLatchedAbortSkips != gSkipsAtEnter) gSkipsRoseInside++; } }
 #define STALE_TICK 7u   /* the old client's expired activity stamp */
 /* wifi_manager_ServiceConsoleIdleTimeout, reduced to its decision: a held
  * client whose stamp is still the expired one is closed. */
@@ -145,6 +158,9 @@ static void hold(SOCKET s, uint32_t gen) {
     gDrainAt = 0;
     gConsumed = 0;
     gLastLogI[0] = '\0';
+    gRecvPendingAtAccept = 0;        /* #1418 */
+    gLatchedAbortExpected = false;
+    gSkipsRoseInside = 0;
 }
 
 /* The count the adopt LOG_I reported, or UINT32_MAX if it reported none. */
@@ -290,6 +306,71 @@ TEST(pre_existing_twin_a_watchdog_before_the_accept_still_publishes_it) {
     ASSERT_EQ(gServer.client.clientSocket, 1);
 }
 
+/* #1418: the latched-abort skip. An adoption whose predecessor had no receive
+ * outstanding at the WiFi module arms ONE skip of the adopted client's first
+ * SOCK_ERR_CONN_ABORTED before any data; nothing else arms it, and every
+ * other reply disarms it. */
+TEST(an_adoption_with_no_receive_outstanding_arms_one_skip) {
+    hold(1, 5);
+    gRecvPendingAtAccept = 0;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
+    ASSERT_EQ(gServer.adoptLatchedAbortSkips, 1u);
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));  /* once */
+    ASSERT_EQ(gServer.adoptLatchedAbortSkips, 1u);
+}
+
+TEST(the_skip_is_counted_inside_the_critical_section) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    gSkipsRoseInside = 0;
+    ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
+    ASSERT_EQ(gSkipsRoseInside, 1);
+}
+
+TEST(an_adoption_whose_predecessor_had_a_receive_outstanding_arms_nothing) {
+    hold(1, 5);
+    gRecvPendingAtAccept = 1;
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
+    ASSERT_EQ(gServer.adoptLatchedAbortSkips, 0u);
+}
+
+TEST(only_conn_aborted_is_skipped_and_any_other_reply_disarms) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(1, 0));   /* an orderly close */
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
+    ASSERT_EQ(gServer.adoptLatchedAbortSkips, 0u);
+}
+
+TEST(data_first_disarms_the_skip) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    wifi_tcp_server_NoteRecvData();
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
+}
+
+TEST(the_skip_is_only_for_the_held_number) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(3, SOCK_ERR_CONN_ABORTED));
+}
+
+TEST(an_accept_into_an_empty_slot_inherits_nothing) {
+    hold(-1, 5);
+    gLatchedAbortExpected = true;            /* left armed by an earlier adoption */
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(2));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(2, SOCK_ERR_CONN_ABORTED));
+}
+
+TEST(a_refusal_leaves_the_held_clients_arming_alone) {
+    hold(1, 5);
+    gLatchedAbortExpected = true;            /* the held client was adopted */
+    ASSERT_TRUE(!wifi_tcp_server_AdmitAccepted(2));
+    ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
+}
+
 int main(void) {
     RUN(a_same_number_accept_adopts_the_new_connection_without_shutdown);
     RUN(an_adoption_is_counted_inside_the_critical_section);
@@ -304,5 +385,13 @@ int main(void) {
     RUN(an_adoption_with_nothing_received_logs_zero_discarded);
     RUN(a_drain_preempting_the_adoption_never_counts_a_byte_twice);
     RUN(a_refusal_keeps_the_held_clients_received_bytes);
+    RUN(an_adoption_with_no_receive_outstanding_arms_one_skip);
+    RUN(the_skip_is_counted_inside_the_critical_section);
+    RUN(an_adoption_whose_predecessor_had_a_receive_outstanding_arms_nothing);
+    RUN(only_conn_aborted_is_skipped_and_any_other_reply_disarms);
+    RUN(data_first_disarms_the_skip);
+    RUN(the_skip_is_only_for_the_held_number);
+    RUN(an_accept_into_an_empty_slot_inherits_nothing);
+    RUN(a_refusal_leaves_the_held_clients_arming_alone);
     return TEST_SUMMARY();
 }
