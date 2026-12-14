@@ -339,7 +339,30 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
                 BOARDDATA_AIN_LATEST_SIZE,
                 0);
 
+        /* #1485 r2: the monitoring slots follow the single-channel contract
+         * in standby (fw#1499 r1 audit): a fresh sample first, or -200 when
+         * none can be taken. A list has no per-slot error, so the 10V
+         * monitor's slot answers the SCPI not-a-number value -- it does not
+         * follow its rail in standby. User slots are emitted as before. */
+        const tPowerData *pPowerAll = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+        const bool standbyAll = (pPowerAll != NULL) &&
+                                (pPowerAll->powerState == STANDBY);
+        const AInArray *pAInConfig = BoardConfig_Get(BOARDCONFIG_AIN_CHANNELS, 0);
+        if (standbyAll && !Power_StandbyHealthSample()) {
+            LOG_E("MEAS:VOLT:DC?: no fresh monitor reading in standby (#1485)");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            return SCPI_RES_ERR;
+        }
+
         for (i = 0; i<*pAInLatestSize; ++i) {
+            if (standbyAll && pAInConfig != NULL &&
+                pRuntimeAInChannels->Data[i].IsEnabled &&
+                i < pAInConfig->Size &&
+                pAInConfig->Data[i].DaqifiAdcChannelId == ADC_CHANNEL_10V) {
+                SCPI_ResultCharacters(context, MEAS_NAN_TEXT,
+                        sizeof (MEAS_NAN_TEXT) - 1u);
+                continue;
+            }
             MeasEmitSlot(context,
                     pRuntimeAInChannels->Data[i].IsEnabled, i, precision);
         }

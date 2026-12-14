@@ -101,6 +101,14 @@ uint32_t ADC_GetLastDiagScanTick(void);
  */
 bool ADC_StandbyMonitorScan(uint32_t timeoutMs);
 
+/*!
+ * #1485 r2: true while the board is in STANDBY. ISR-safe (one aligned 32-bit
+ * load). In standby the only conversions are the power task's health scans,
+ * so a consumer of conversion EVENTS (the threshold comparators) uses this to
+ * keep them from acting on user state.
+ */
+bool ADC_IsInStandby(void);
+
 /* #1443: wait (bounded) until no idle conversion is in flight; Streaming_Start
  * calls it before invalidating LATEST, Streaming_Stop before clearing Running.
  * False if a wait expired (the caller logs and proceeds). Task context only. */

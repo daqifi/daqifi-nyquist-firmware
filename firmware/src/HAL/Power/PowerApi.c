@@ -430,6 +430,23 @@ void Power_Init(
  * transition requested during the settle is serviced on the next pass, after
  * EN_Vref is put back. Power_Up() sets EN_Vref itself, so it cannot be left
  * off by an interleaving. */
+/* #1485 r2: drive the ADC reference pin and NOTHING else. Power_Write()
+ * reconciles every rail against pWriteVariables, and after a cold boot with
+ * no power cycle those are Power_Init's zeroes, not the pins: EN_12V_Val=false
+ * is "12 V ON" for that active-low enable while GPIO init left RH15 high
+ * (off), so an all-rail write here turned the 12 V rail on and left it on
+ * (fw#1499 r1 audit, both legs). This mirrors Power_Write's EN_Vref branch
+ * only, and keeps EN_Vref_Val in step with the pin. */
+static void Power_DriveVrefOnly(bool on) {
+    pWriteVariables->EN_Vref_Val = on;
+    if (on) {
+        PWR_VREF_EN_OutputEnable();
+        PWR_VREF_EN_Set();
+    } else {
+        PWR_VREF_EN_Clear();
+    }
+}
+
 static void Power_ServiceStandbyHealth(void) {
     if (!sHealthWanted) {
         return;
@@ -438,12 +455,14 @@ static void Power_ServiceStandbyHealth(void) {
     bool ok = false;
     if (pData->powerState == STANDBY &&
         pData->requestedPowerState == NO_CHANGE) {
-        pWriteVariables->EN_Vref_Val = true;
-        Power_Write();
+        /* Put back exactly the pin state found -- off in standby, but read
+         * rather than assumed. */
+        const bool vrefWas = ReadGpioPinStateLatched(pConfig->EN_Vref_Ch,
+                                                     pConfig->EN_Vref_Bit);
+        Power_DriveVrefOnly(true);
         vTaskDelay(pdMS_TO_TICKS(POWER_HEALTH_REF_SETTLE_MS));
         ok = ADC_StandbyMonitorScan(POWER_HEALTH_SCAN_MS);
-        pWriteVariables->EN_Vref_Val = false;
-        Power_Write();
+        Power_DriveVrefOnly(vrefWas);
         if (!ok) {
             LOG_E("[POWER] standby health read: no monitor scan stored "
                   "within %u ms (#1485)", (unsigned)POWER_HEALTH_SCAN_MS);

@@ -844,6 +844,10 @@ void ADC_EOSInterruptCB(uintptr_t context) {
     // If task creation failed, interrupt still clears but no notification sent
 }
 
+bool ADC_IsInStandby(void) {
+    return ADC_InStandby();
+}
+
 bool ADC_StandbyMonitorScan(uint32_t timeoutMs) {
     /* Completion is the EOS task's sequence moving, not the diag tick: the
      * sequence advances on every stored scan, so a scan that stored no

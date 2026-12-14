@@ -21,7 +21,14 @@ reads the real source, comments stripped, and pins:
   S6  DIAG:ADC? samples BEFORE it reads the snapshot, and prints 10V=NA in
       standby; SYST:INFo? prints NA for +10V in standby;
   S7  MEAS:VOLT:DC? on a monitor in standby refuses the 10V channel and
-      refuses when no fresh sample was taken.
+      refuses when no fresh sample was taken;
+  S8  (r2) the threshold comparator ISR acknowledges a standby event but does
+      not count, latch or mask -- a health scan must not consume a user alarm;
+  S9  (r2) the all-channel MEAS:VOLT:DC? samples first in standby (or -200)
+      and answers the SCPI NaN for the 10V slot.
+  S3 also pins (r2) that the service drives ONLY the reference pin and puts
+  back the state it found: an all-rail Power_Write() there turned the active-
+  low 12 V enable on after a cold boot.
 
     python3 check_1485_standby_health_wiring.py [--self-test]
 """
@@ -35,6 +42,7 @@ FILES = {
     'pwr': SRC / 'HAL' / 'Power' / 'PowerApi.c',
     'scpi': SRC / 'services' / 'SCPI' / 'SCPIInterface.c',
     'adcs': SRC / 'services' / 'SCPI' / 'SCPIADC.c',
+    'thr': SRC / 'HAL' / 'ADC' / 'AdcThreshold.c',
 }
 
 
@@ -91,11 +99,18 @@ def problems(src):
     if svc is None:
         return out + ['S3: Power_ServiceStandbyHealth not found']
     if not re.search(r'if \(pData->powerState == STANDBY && pData->requestedPowerState == '
-                     r'NO_CHANGE\) \{ pWriteVariables->EN_Vref_Val = true; Power_Write\(\); '
+                     r'NO_CHANGE\) \{ const bool vrefWas = ReadGpioPinStateLatched\('
+                     r'pConfig->EN_Vref_Ch, pConfig->EN_Vref_Bit\); Power_DriveVrefOnly\(true\); '
                      r'vTaskDelay\(pdMS_TO_TICKS\(POWER_HEALTH_REF_SETTLE_MS\)\); '
                      r'ok = ADC_StandbyMonitorScan\(POWER_HEALTH_SCAN_MS\); '
-                     r'pWriteVariables->EN_Vref_Val = false; Power_Write\(\);', svc):
-        out.append('S3: the service must be STANDBY+NO_CHANGE: ref ON, settle, scan, ref OFF')
+                     r'Power_DriveVrefOnly\(vrefWas\);', svc):
+        out.append('S3: the service must be STANDBY+NO_CHANGE: ref ON, settle, scan, ref back')
+    if 'Power_Write' in svc:
+        out.append('S3: the service reconciles every rail (Power_Write); drive Vref only')
+    drv = body(t['pwr'], 'static void Power_DriveVrefOnly(')
+    if drv is None or 'Power_Write' in drv or re.search(r'EN_(3_3V|5_10V|12V)', drv) \
+            or 'PWR_VREF_EN_Set' not in drv or 'PWR_VREF_EN_Clear' not in drv:
+        out.append('S3: Power_DriveVrefOnly must touch the reference pin and nothing else')
     if not re.search(r'#define POWER_HEALTH_REF_SETTLE_MS\s+20u', src['pwr']):
         out.append('S3: the reference settle is not the measured-and-approved 20 ms')
     tasks = body(t['pwr'], 'void Power_Tasks(void) {')
@@ -143,6 +158,23 @@ def problems(src):
                      r'if \(!Power_StandbyHealthSample\(\)\) \{.*?SCPI_ErrorPush\(context, '
                      r'SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \}', meas):
         out.append('S7: MEAS:VOLT:DC? must refuse 10V and an unsampled monitor in standby')
+
+    # S8
+    trip = body(t['thr'], 'void AdcThreshold_IsrTrip(')
+    if trip is None or not re.search(
+            r'thr_IntClearFlag\(unit\); if \(ADC_IsInStandby\(\)\) \{ return; \} '
+            r'gUnits\[unit\]\.tripCount\+\+;', trip):
+        out.append('S8: the threshold ISR must acknowledge, then return in standby '
+                   'before counting, latching or masking')
+
+    # S9
+    if not re.search(r'if \(standbyAll && !Power_StandbyHealthSample\(\)\) \{.*?'
+                     r'SCPI_ErrorPush\(context, SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \}',
+                     meas):
+        out.append('S9: the all-channel MEAS must sample first in standby or refuse')
+    if not re.search(r'DaqifiAdcChannelId == ADC_CHANNEL_10V\) \{ SCPI_ResultCharacters\(context, '
+                     r'MEAS_NAN_TEXT,', meas):
+        out.append('S9: the all-channel MEAS must answer NaN for the 10V slot in standby')
     return out
 
 
@@ -159,14 +191,24 @@ MUTANTS = [
      ''),
     ('S2 EOS stores user results in standby', 'adc',
      '            if (!isMonitoring && ADC_InStandby()) continue;   // #1485\n', ''),
-    ('S3 reference never turned off', 'pwr',
-     '        pWriteVariables->EN_Vref_Val = false;\n        Power_Write();\n        if (!ok) {',
-     '        if (!ok) {'),
+    ('S3 reference never put back', 'pwr',
+     '        Power_DriveVrefOnly(vrefWas);\n', ''),
+    ('S3 r1 regression: all-rail Power_Write in the service', 'pwr',
+     '        Power_DriveVrefOnly(true);\n',
+     '        pWriteVariables->EN_Vref_Val = true;\n        Power_Write();\n'),
+    ('S8 standby trip counted and latched', 'thr',
+     '    if (ADC_IsInStandby()) {\n        return;\n    }\n', ''),
+    ('S9 all-channel answers a frozen list in standby', 'adcs',
+     '        if (standbyAll && !Power_StandbyHealthSample()) {',
+     '        if (0) {'),
+    ('S9 all-channel answers the 10V number in standby', 'adcs',
+     'pAInConfig->Data[i].DaqifiAdcChannelId == ADC_CHANNEL_10V) {',
+     'pAInConfig->Data[i].DaqifiAdcChannelId == 0xFFFFu) {'),
     ('S3 settle shortened to 2 ms', 'pwr',
      '#define POWER_HEALTH_REF_SETTLE_MS  20u', '#define POWER_HEALTH_REF_SETTLE_MS  2u'),
     ('S3 serviced with a power change pending', 'pwr',
-     '    if (pData->powerState == STANDBY &&\n        pData->requestedPowerState == NO_CHANGE) {\n        pWriteVariables->EN_Vref_Val = true;',
-     '    if (pData->powerState == STANDBY) {\n        pWriteVariables->EN_Vref_Val = true;'),
+     '    if (pData->powerState == STANDBY &&\n        pData->requestedPowerState == NO_CHANGE) {\n',
+     '    if (pData->powerState == STANDBY) {\n'),
     ('S5 BAT:LEVel? back to a bare -1', 'scpi',
      '                pct = Power_ChargePctFromVoltage(ADC_ConvertToVoltage(pVb));',
      '                pct = -1;'),
@@ -206,7 +248,7 @@ def main():
         print('#1485: ' + p)
     if probs:
         sys.exit(1)
-    print('#1485: standby health read wired (S1-S7)')
+    print('#1485: standby health read wired (S1-S9)')
 
 
 if __name__ == '__main__':
