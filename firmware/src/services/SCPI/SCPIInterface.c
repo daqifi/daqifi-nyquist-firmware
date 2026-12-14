@@ -1869,6 +1869,20 @@ static scpi_result_t SCPI_GetPowerState(scpi_t * context) {
  * both under a critical section (two tasks run the handler). */
 static volatile uint32_t sScpiPowerDownInFlight = 0u;
 
+/* #1481 audit r4: SYST:POW:STAT 0's waits block the task they run on. On the
+ * USB task that is the task that sends the USB ring, so a USB+SD stream
+ * running into the power-down overflowed it: USB packets were dropped (and
+ * counted in usbDroppedBytes) while SD kept them. So each step of both waits
+ * -- the 500 ms WiFi de-init pump and the wait for Power_Down() -- pumps the
+ * ring when it runs on the USB task. UsbCdc_PumpWrite() is cross-task safe
+ * (SCPI_RestoreIdleSdBuffers pumps it from a wait the same way); off the USB
+ * task, the USB task keeps pumping it itself. */
+static void SCPI_PowerWaitPumpUsb(void) {
+    if (UsbCdc_CallerIsUsbTask()) {
+        UsbCdc_PumpWrite();
+    }
+}
+
 /* #1481: wait (bounded by POWER_SET_DOWN_WAIT_MS) while the power-down is
  * still COMPLETING -- posted or in flight -- so SYST:POW:STAT 0 answers only
  * once Power_Down() has run and a following POW 1 can no longer be erased.
@@ -1906,6 +1920,7 @@ static PowerSetDownOutcome SCPI_PowerAwaitDown(scpi_t * context,
         if (onWifiTask) {
             wifi_manager_ProcessStateNoTcpRx();
         }
+        SCPI_PowerWaitPumpUsb();
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
@@ -1965,6 +1980,7 @@ static PowerSetDownOutcome SCPI_PowerDownCommitted(scpi_t * context,
         TickType_t start = xTaskGetTickCount();
         while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(500)) {
             wifi_manager_ProcessStateNoTcpRx();
+            SCPI_PowerWaitPumpUsb();
             vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
@@ -2039,8 +2055,8 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
             return SCPI_RES_OK;
         case POWER_SET_REFUSE_PENDING:
             // Loud instead of lost: the pending transition would run anyway.
-            LOG_E("SYST:POW:STAT %d refused: the opposite power transition "
-                  "has not completed; retry once it has", param1);
+            LOG_E("SYST:POW:STAT %d refused: another power transition is "
+                  "still pending; retry once it has completed", param1);
             SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
             return SCPI_RES_ERR;
         case POWER_SET_AWAIT_DOWN:

@@ -6,6 +6,7 @@
 #define LOG_MODULE LOG_MODULE_POWER
 
 #include "HAL/Power/PowerApi.h"
+#include "HAL/Power/PowerSetGate.h"   /* #1481: PowerSet_ClearIfSatisfied */
 #include <string.h>  /* memset (#409 retained-RAM defensive init) */
 #include "definitions.h"
 #include "state/board/BoardConfig.h"
@@ -948,10 +949,12 @@ static void Power_HandleStandbyState(void) {
  *   - Regular status updates
  */
 static void Power_HandlePoweredUpState(void) {
-    /* Clear redundant request (already in this state) */
-    if (pData->requestedPowerState == DO_POWER_UP) {
-        pData->requestedPowerState = NO_CHANGE;
-    }
+    /* Clear a redundant request (already in this state). #1481: compare and
+     * clear as ONE step, so a POW 0 posted between the read and the clear is
+     * not erased (the SCPI gate posts under a critical section too). */
+    taskENTER_CRITICAL();
+    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);
+    taskEXIT_CRITICAL();
     
     // Rate limit status updates
     static TickType_t lastStatusUpdate = 0;
@@ -1015,6 +1018,18 @@ static void Power_FinishStreamingBeforeRailsOff(void) {
 }
 
 static void Power_HandlePoweredUpExtDownState(void) {
+    /* #1481: clear a request this state already satisfies, the mirror of the
+     * POWERED_UP handler's. Without it a DO_POWER_UP_EXT_DOWN can stay pending
+     * here indefinitely -- POWERED_UP's battery demote sets EXT_DOWN without
+     * consuming one posted meanwhile -- and the SCPI gate refuses any other
+     * up-request while one is pending. Compare and clear as one step, so a
+     * POW 0 posted between the read and the clear is not erased. First,
+     * before auto-recovery, which leaves this state without consuming it. */
+    taskENTER_CRITICAL();
+    PowerSet_ClearIfSatisfied(&pData->requestedPowerState,
+                              DO_POWER_UP_EXT_DOWN);
+    taskEXIT_CRITICAL();
+
     /* Rate limit status updates - uses GPIO/ADC, no I2C */
     static TickType_t lastExtDownUpdate = 0;
     Power_UpdateStatusIfNeeded(1000, &lastExtDownUpdate);

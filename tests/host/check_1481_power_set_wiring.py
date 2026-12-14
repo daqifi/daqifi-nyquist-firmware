@@ -48,6 +48,16 @@ host). This reads the real source, comments stripped:
       the increment (either order) -- published together, so a reader that
       snapshots under its own critical section never sees the clear without
       the count (audit r3).
+  P12 SCPI_PowerWaitPumpUsb pumps the USB ring (UsbCdc_PumpWrite) only when
+      it runs on the USB task, and both waits call it in every step -- the
+      wait for Power_Down() and the 500 ms WiFi de-init pump in the committed
+      path -- so a USB+SD stream is not starved while POW 0 waits (audit r4);
+  P13 (PowerApi.c) the POWERED_UP and EXT_DOWN handlers each BEGIN with one
+      critical section holding exactly PowerSet_ClearIfSatisfied for the
+      request that state satisfies (DO_POWER_UP, DO_POWER_UP_EXT_DOWN): a
+      compare-and-clear, so a POW 0 posted meanwhile is not erased, and EXT_DOWN
+      consumes a satisfied request, bounding the gate's up-over-up refusal to
+      one pass (audit r4).
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -244,6 +254,39 @@ def problems(raw, papi_raw):
         out.append('P11: the clear and the bump are not published together, '
                    'last, by Power_Down() alone (%d writes)'
                    % (len(writes) - inits))
+
+    pump = body(text, 'static void SCPI_PowerWaitPumpUsb(void) {')
+    call = r'SCPI_PowerWaitPumpUsb\(\);'
+    if pump is None or not re.fullmatch(
+            r'\{\s*if\s*\(\s*UsbCdc_CallerIsUsbTask\(\)\s*\)\s*\{\s*'
+            r'UsbCdc_PumpWrite\(\);\s*\}\s*\}', pump):
+        out.append('P12: SCPI_PowerWaitPumpUsb does not pump USB only on the '
+                   'USB task')
+    if wait is None or not re.search(
+            call + r'\s*vTaskDelay\(pdMS_TO_TICKS\(5\)\);\s*\}\s*\}$',
+            wait) or len(re.findall(call, wait)) != 1:
+        out.append('P12: the wait for Power_Down() does not pump USB in each '
+                   'step')
+    if down is None or not re.search(
+            r'pdMS_TO_TICKS\(500\)\)\s*\{\s*'
+            r'wifi_manager_ProcessStateNoTcpRx\(\);\s*' + call +
+            r'\s*vTaskDelay\(pdMS_TO_TICKS\(5\)\);\s*\}', down) \
+            or len(re.findall(call, down)) != 1:
+        out.append('P12: the 500 ms de-init pump does not pump USB in each '
+                   'step')
+
+    for name, req in (('Power_HandlePoweredUpState', 'DO_POWER_UP'),
+                      ('Power_HandlePoweredUpExtDownState',
+                       'DO_POWER_UP_EXT_DOWN')):
+        h = body(papi, 'static void %s(void) {' % name)
+        head = (r'\{\s*taskENTER_CRITICAL\(\);\s*PowerSet_ClearIfSatisfied'
+                r'\(\s*&pData->requestedPowerState\s*,\s*' + req +
+                r'\s*\);\s*taskEXIT_CRITICAL\(\);')
+        plain = (r'requestedPowerState\s*==\s*' + req + r'\s*\)\s*\{\s*'
+                 r'pData->requestedPowerState\s*=\s*NO_CHANGE;\s*\}')
+        if h is None or not re.match(head, h) or re.search(plain, h):
+            out.append('P13: %s does not begin with a one-critical-section '
+                       'compare-and-clear of %s' % (name, req))
     return out
 
 
@@ -289,12 +332,23 @@ MUTANTS = [
      '''        const PowerSetDownOutcome outcome'''),
     ('P5', 'outcome != POWER_SET_DOWN_COMPLETING ||',
      'outcome == POWER_SET_DOWN_DONE ||'),
-    ('P5', '''        }
+    ('P5', '''        SCPI_PowerWaitPumpUsb();
         vTaskDelay(pdMS_TO_TICKS(5));
     }
-}''', '''        }
+}''', '''        SCPI_PowerWaitPumpUsb();
     }
 }'''),
+    ('P12', '    if (UsbCdc_CallerIsUsbTask()) {',
+     '    if (!UsbCdc_CallerIsUsbTask()) {'),
+    ('P12', '''        SCPI_PowerWaitPumpUsb();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}''', '''        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}'''),
+    ('P12', '''            wifi_manager_ProcessStateNoTcpRx();
+            SCPI_PowerWaitPumpUsb();''',
+     '            wifi_manager_ProcessStateNoTcpRx();'),
     ('P5', '''        if (onWifiTask) {
             wifi_manager_ProcessStateNoTcpRx();
         }''', '''        wifi_manager_ProcessStateNoTcpRx();'''),
@@ -366,6 +420,25 @@ PAPI_MUTANTS = [
     sPowerDownCount++;'''),
     ('P11', 'uint32_t Power_DownCount(void) {\n',
      'uint32_t Power_DownCount(void) {\n    sPowerDownCount += 0u;\n'),
+    ('P13', '''    taskENTER_CRITICAL();
+    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);
+    taskEXIT_CRITICAL();''',
+     '    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);'),
+    ('P13', '    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);',
+     '''    if (pData->requestedPowerState == DO_POWER_UP) {
+        pData->requestedPowerState = NO_CHANGE;
+    }'''),
+    ('P13', '''    taskENTER_CRITICAL();
+    PowerSet_ClearIfSatisfied(&pData->requestedPowerState,
+                              DO_POWER_UP_EXT_DOWN);
+    taskEXIT_CRITICAL();''',
+     '''    PowerSet_ClearIfSatisfied(&pData->requestedPowerState,
+                              DO_POWER_UP_EXT_DOWN);'''),
+    ('P13', '''    PowerSet_ClearIfSatisfied(&pData->requestedPowerState,
+                              DO_POWER_UP_EXT_DOWN);''',
+     '''    if (pData->requestedPowerState == DO_POWER_UP_EXT_DOWN) {
+        pData->requestedPowerState = NO_CHANGE;
+    }'''),
 ]
 
 
@@ -423,7 +496,7 @@ def main():
         print('check-1481: ' + g)
     if not got:
         print('check-1481: SCPI_SetPowerState commits through PowerSet_Commit '
-              '(P1-P11 hold)')
+              '(P1-P13 hold)')
     return 1 if got else 0
 
 

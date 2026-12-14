@@ -50,6 +50,19 @@
  * whether or not it can power up (Power_Up, or dropped for insufficient
  * power), so the refusal lasts about one pass. In EXT_DOWN or POWERED_UP a
  * POW 0 is applied and wins, as the later command.
+ *
+ * UP OVER UP (audit r4). The same one-slot loss happens between the two
+ * up-requests, so the rule is keyed on the REQUEST, in every state: while
+ * DO_POWER_UP or DO_POWER_UP_EXT_DOWN is pending, the same target is a NOOP
+ * (already requested) and the other up target is refused. Not "last one
+ * wins": a handler that has already captured the pending up (Power_Up's
+ * 50 ms delays, in STANDBY) finishes it and then clears the request, erasing
+ * a replacement; and a target equal to the current state was a NOOP that
+ * left the conflicting request to run. Keying on the request, not the state,
+ * also refuses through the gap where a handler has published the new state
+ * but not yet cleared the request. Bounded: every state now consumes every
+ * up-request within one pass (EXT_DOWN clears a satisfied
+ * DO_POWER_UP_EXT_DOWN, the mirror of POWERED_UP's DO_POWER_UP clear).
  */
 
 #include <stdint.h>
@@ -90,11 +103,17 @@ static inline PowerSetDecision PowerSet_Decide(int target, POWER_STATE state,
         return (target == 0) ? POWER_SET_AWAIT_DOWN
                              : POWER_SET_REFUSE_PENDING;
     }
-    const int upPending = (pending == DO_POWER_UP ||
-                           pending == DO_POWER_UP_EXT_DOWN) &&
-                          (state == STANDBY);
-    if (upPending && target == 0) {
-        return POWER_SET_REFUSE_PENDING;
+    if (pending == DO_POWER_UP || pending == DO_POWER_UP_EXT_DOWN) {
+        const int queued = (pending == DO_POWER_UP) ? 1 : 2;
+        if (target == queued) {
+            return POWER_SET_NOOP;              /* already requested */
+        }
+        if (target != 0 || state == STANDBY) {
+            return POWER_SET_REFUSE_PENDING;
+        }
+        /* POW 0 outside STANDBY: applied below, and wins as the later
+         * command. If a handler already acting on the up erases it, the
+         * completion counter answers CANCELLED (-200): loud, not lost. */
     }
     if ((target == 0 && state == STANDBY) ||
         (target == 1 && state == POWERED_UP) ||
@@ -172,6 +191,19 @@ static inline PowerSetDownOutcome PowerSet_DownOutcome(
         return POWER_SET_DOWN_COMPLETING;
     }
     return POWER_SET_DOWN_CANCELLED;
+}
+
+/* Clear a request the current state already satisfies, ONLY if it is still
+ * that request (#1481). The state handlers call it inside one critical
+ * section: a request posted meanwhile -- a POW 0's DO_POWER_DOWN, between a
+ * read that saw the satisfied request and an unconditional clear -- would
+ * otherwise be erased, and SYST:POW:STAT 0 would answer CANCELLED for a down
+ * that was never run. */
+static inline void PowerSet_ClearIfSatisfied(
+        volatile POWER_STATE_REQUEST *pending, POWER_STATE_REQUEST satisfied) {
+    if (*pending == satisfied) {
+        *pending = NO_CHANGE;
+    }
 }
 
 #ifdef __cplusplus

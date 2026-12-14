@@ -56,12 +56,29 @@ static int window(POWER_STATE state, POWER_STATE_REQUEST pending,
     return pending == DO_POWER_DOWN || inFlight;
 }
 
-/* The mirror: an up-request posted in STANDBY and not yet applied. Only a
- * POW 0 is lost there (it was a NOOP while the power-up then ran). */
-static int up_window(int target, POWER_STATE state,
-                     POWER_STATE_REQUEST pending, int inFlight) {
-    return target == 0 && state == STANDBY && !inFlight &&
-           (pending == DO_POWER_UP || pending == DO_POWER_UP_EXT_DOWN);
+/* An up-request pending (and no down in flight). The old setter decided by
+ * powerState alone, so two kinds of row were losses there:
+ *   - the mirror: POW 0 in STANDBY was a NOOP while the power-up then ran;
+ *   - up over up (audit r4): the other up target was a NOOP when it matched
+ *     the current state (the pending up then ran), or an APPLY that a handler
+ *     already acting on the pending up erased.
+ * Returns the new decision for such a row, or -1 outside this window. The
+ * same target is a NOOP (already requested). POW 0 outside STANDBY is not in
+ * the window: it is applied, as on main. */
+static int up_rule(int target, POWER_STATE state,
+                   POWER_STATE_REQUEST pending, int inFlight) {
+    if (inFlight || (pending != DO_POWER_UP &&
+                     pending != DO_POWER_UP_EXT_DOWN)) {
+        return -1;
+    }
+    const int queued = (pending == DO_POWER_UP) ? 1 : 2;
+    if (target == queued) {
+        return POWER_SET_NOOP;
+    }
+    if (target != 0 || state == STANDBY) {
+        return POWER_SET_REFUSE_PENDING;
+    }
+    return -1;
 }
 
 TEST(the_measured_loss_is_refused_not_swallowed) {
@@ -116,9 +133,11 @@ TEST(the_mirror_a_pow0_during_a_pending_powerup_is_refused) {
               POWER_SET_APPLY);
     ASSERT_EQ(PowerSet_Decide(0, POWERED_UP, DO_POWER_UP, 0),
               POWER_SET_APPLY);
-    /* An up over an up is not refused: same direction, last one wins. */
-    ASSERT_EQ(PowerSet_Decide(2, STANDBY, DO_POWER_UP, 0), POWER_SET_APPLY);
-    ASSERT_EQ(PowerSet_Decide(1, STANDBY, DO_POWER_UP, 0), POWER_SET_APPLY);
+    /* Up over up (audit r4) is NOT "last one wins": the other up target is
+     * refused while an up is pending, and the same target is a NOOP. */
+    ASSERT_EQ(PowerSet_Decide(2, STANDBY, DO_POWER_UP, 0),
+              POWER_SET_REFUSE_PENDING);
+    ASSERT_EQ(PowerSet_Decide(1, STANDBY, DO_POWER_UP, 0), POWER_SET_NOOP);
     /* and the commit writes nothing for the refused POW 0 */
     volatile POWER_STATE_REQUEST pend = DO_POWER_UP;
     volatile uint32_t f = 0u;
@@ -155,7 +174,7 @@ TEST(outside_the_window_new_equals_old_on_every_row) {
     static const POWER_STATE_REQUEST pend[] = {NO_CHANGE, DO_POWER_UP,
                                                DO_POWER_UP_EXT_DOWN,
                                                DO_POWER_DOWN};
-    int rows = 0, differ = 0;
+    int rows = 0, differ = 0, same_req = 0;
     for (int t = 0; t <= 2; t++) {
         for (unsigned s = 0; s < sizeof states / sizeof *states; s++) {
             for (unsigned p = 0; p < sizeof pend / sizeof *pend; p++) {
@@ -169,10 +188,14 @@ TEST(outside_the_window_new_equals_old_on_every_row) {
                         ASSERT_TRUE(n != o);
                         ASSERT_EQ(n, t == 0 ? POWER_SET_AWAIT_DOWN
                                             : POWER_SET_REFUSE_PENDING);
-                    } else if (up_window(t, states[s], pend[p], f)) {
-                        differ++;
-                        ASSERT_EQ(o, POWER_SET_NOOP);
-                        ASSERT_EQ(n, POWER_SET_REFUSE_PENDING);
+                    } else if (up_rule(t, states[s], pend[p], f) >= 0) {
+                        ASSERT_EQ((int)n, up_rule(t, states[s], pend[p], f));
+                        if (n == POWER_SET_REFUSE_PENDING) {
+                            differ++;   /* old: NOOP or APPLY -- a loss */
+                        } else if (o != n) {
+                            same_req++; /* old re-posted the same request */
+                            ASSERT_EQ(o, POWER_SET_APPLY);
+                        }
                     } else {
                         ASSERT_EQ(n, o);
                     }
@@ -183,9 +206,107 @@ TEST(outside_the_window_new_equals_old_on_every_row) {
     ASSERT_EQ(rows, 72);
     /* down side: every state (3) x {DOWN posted: in-flight 0 or 1, or one of
      * the 3 other requests with in-flight 1} (5) x 3 targets = 45;
-     * up side: target 0 x STANDBY x 2 up-requests x in-flight 0 = 2 (with
-     * in-flight 1 the down side's AWAIT wins). */
-    ASSERT_EQ(differ, 45 + 2);
+     * up side, in-flight 0, 2 up-requests: target 0 in STANDBY (1 state) plus
+     * the other up target in all 3 states = 2 x (1 + 3) = 8. A same-target
+     * row that the old setter re-posted (APPLY, harmless) now answers NOOP:
+     * 2 up-requests x the 2 states that are not the target = 4. */
+    ASSERT_EQ(differ, 45 + 8);
+    ASSERT_EQ(same_req, 4);
+}
+
+/* Every (target x state x pending) row with no down in flight, written out
+ * by hand from the rule rather than computed by it. */
+TEST(every_row_of_the_gate_by_hand) {
+    enum { N = POWER_SET_NOOP, A = POWER_SET_APPLY,
+           R = POWER_SET_REFUSE_PENDING, W = POWER_SET_AWAIT_DOWN };
+    static const POWER_STATE states[3] = {STANDBY, POWERED_UP,
+                                          POWERED_UP_EXT_DOWN};
+    static const POWER_STATE_REQUEST pend[4] = {NO_CHANGE, DO_POWER_DOWN,
+                                                DO_POWER_UP,
+                                                DO_POWER_UP_EXT_DOWN};
+    /* [target][pending][state: STANDBY, POWERED_UP, EXT_DOWN] */
+    static const int want[3][4][3] = {
+        /* POW 0 */ {{N, A, A}, {W, W, W}, {R, A, A}, {R, A, A}},
+        /* POW 1 */ {{A, N, A}, {R, R, R}, {N, N, N}, {R, R, R}},
+        /* POW 2 */ {{A, A, N}, {R, R, R}, {R, R, R}, {N, N, N}},
+    };
+    int rows = 0;
+    for (int t = 0; t < 3; t++) {
+        for (int p = 0; p < 4; p++) {
+            for (int s = 0; s < 3; s++) {
+                ASSERT_EQ((int)PowerSet_Decide(t, states[s], pend[p], 0),
+                          want[t][p][s]);
+                rows++;
+            }
+        }
+    }
+    ASSERT_EQ(rows, 36);
+}
+
+/* The state handlers consume a request their state already satisfies with
+ * PowerSet_ClearIfSatisfied (under a critical section on the device). */
+TEST(a_satisfied_request_is_consumed_and_stops_blocking) {
+    /* EXT_DOWN left pending in EXT_DOWN (POWERED_UP's battery demote set the
+     * state without consuming it): POW 1 is refused until the EXT_DOWN
+     * handler's next pass clears it, then applies. */
+    volatile POWER_STATE_REQUEST pend = DO_POWER_UP_EXT_DOWN;
+    ASSERT_EQ(PowerSet_Decide(1, POWERED_UP_EXT_DOWN, pend, 0),
+              POWER_SET_REFUSE_PENDING);
+    PowerSet_ClearIfSatisfied(&pend, DO_POWER_UP_EXT_DOWN);
+    ASSERT_EQ(pend, NO_CHANGE);
+    ASSERT_EQ(PowerSet_Decide(1, POWERED_UP_EXT_DOWN, pend, 0),
+              POWER_SET_APPLY);
+    /* and the POWERED_UP mirror */
+    pend = DO_POWER_UP;
+    ASSERT_EQ(PowerSet_Decide(2, POWERED_UP, pend, 0),
+              POWER_SET_REFUSE_PENDING);
+    PowerSet_ClearIfSatisfied(&pend, DO_POWER_UP);
+    ASSERT_EQ(PowerSet_Decide(2, POWERED_UP, pend, 0), POWER_SET_APPLY);
+    /* a request the state does not satisfy is left alone */
+    pend = DO_POWER_UP;
+    PowerSet_ClearIfSatisfied(&pend, DO_POWER_UP_EXT_DOWN);
+    ASSERT_EQ(pend, DO_POWER_UP);
+}
+
+TEST(a_pow0_posted_where_the_handler_clears_is_done_not_cancelled) {
+    /* State EXT_DOWN, a satisfied DO_POWER_UP_EXT_DOWN pending. A POW 0 is
+     * applied (outside STANDBY) and posts DO_POWER_DOWN. The handler reads
+     * and clears as one step, so the post lands before or after it -- never
+     * between. Either way the down survives and Power_Down() runs: DONE. */
+    for (int postFirst = 0; postFirst <= 1; postFirst++) {
+        volatile POWER_STATE_REQUEST pend = DO_POWER_UP_EXT_DOWN;
+        volatile uint32_t flag = 0u;
+        uint32_t downs = 11u;
+        if (!postFirst) {
+            PowerSet_ClearIfSatisfied(&pend, DO_POWER_UP_EXT_DOWN);
+        }
+        ASSERT_EQ(PowerSet_Commit(0, POWERED_UP_EXT_DOWN, &pend, &flag),
+                  POWER_SET_APPLY);
+        PowerSet_PostDown(&pend, &flag);
+        const uint32_t at = downs;
+        if (postFirst) {
+            PowerSet_ClearIfSatisfied(&pend, DO_POWER_UP_EXT_DOWN);
+        }
+        ASSERT_EQ(pend, DO_POWER_DOWN);           /* not erased */
+        ASSERT_EQ(PowerSet_DownOutcome(pend, (int)flag, downs, at),
+                  POWER_SET_DOWN_COMPLETING);
+        pend = NO_CHANGE;                         /* Power_Down() ran */
+        downs++;
+        ASSERT_EQ(PowerSet_DownOutcome(pend, (int)flag, downs, at),
+                  POWER_SET_DOWN_DONE);
+    }
+    /* The defect the compare prevents: an unconditional clear after a read
+     * that saw the satisfied request erases the posted down, and the wait
+     * reports CANCELLED for a valid POW 0. */
+    volatile POWER_STATE_REQUEST pend = DO_POWER_UP_EXT_DOWN;
+    volatile uint32_t flag = 0u;
+    const int sawSatisfied = (pend == DO_POWER_UP_EXT_DOWN);
+    PowerSet_PostDown(&pend, &flag);
+    if (sawSatisfied) {
+        pend = NO_CHANGE;
+    }
+    ASSERT_EQ(PowerSet_DownOutcome(pend, (int)flag, 11u, 11u),
+              POWER_SET_DOWN_CANCELLED);
 }
 
 TEST(the_wait_bound_covers_one_power_task_pass) {
@@ -472,5 +593,8 @@ int main(void) {
     RUN(expiry_finds_a_button_powerup_and_answers_cancelled);
     RUN(a_completed_down_stops_the_wait_early);
     RUN(a_completed_down_superseded_before_the_next_poll_is_done);
+    RUN(every_row_of_the_gate_by_hand);
+    RUN(a_satisfied_request_is_consumed_and_stops_blocking);
+    RUN(a_pow0_posted_where_the_handler_clears_is_done_not_cancelled);
     return TEST_SUMMARY();
 }
