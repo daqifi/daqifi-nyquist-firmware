@@ -293,7 +293,8 @@ def wiring_failnext(mgr, drv, scpi, cfg):
             problems.append("W7: a requested drop is not taken under the quiet-driver condition")
     # W8
     st = flat(fn_body(scpi, "SCPI_StorageSDFailNextSet"))
-    if "if (param1 < 0 || param1 > 3)" not in st or \
+    # the range grew to 0..4 when #1437's FAILNext 4 merged; 3 stays the drop
+    if "if (param1 < 0 || param1 > 4)" not in st or \
        "sd_card_manager_SetFailNextCardDrop(param1 == 3);" not in st:
         problems.append("W8: FAILNext does not take 3 and map it to SetFailNextCardDrop")
     # W9
