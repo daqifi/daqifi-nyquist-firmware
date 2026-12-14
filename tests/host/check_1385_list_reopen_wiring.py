@@ -14,6 +14,20 @@ Two sites carry the rule, and this pins both:
         The re-check's branch returns OK, pushes no error and marks no
         output, and it is USB only (`!listOverTcp`).
 
+  FLUSH SCPI_USB_Flush (UsbCdc.c) checks the latch BEFORE UsbCdc_Flush and,
+        when it is set, returns OK without flushing (audit r3): the parser
+        closes even an EMPTY successful query's line, so LIST's early return
+        alone still sent a CRLF. The branch neither flushes nor pushes.
+  LATCH the latch cannot outlive its edge, or every USB reply would be
+        dropped. Tree-wide exactly one set (`dtrOpenEdge = true`) and one
+        clear (`= false`); the clear is the first statement inside
+        UsbCdc_ServiceReopenEdge's `if (client->dtrOpenEdge)`, ahead of the
+        recovery (so it clears whatever the recovery returns). USB commands
+        reach SCPI_Input only through UsbCdc_FinalizeRead (the only feeder of
+        the USB console), FinalizeRead is called once, and that call is
+        directly preceded by UsbCdc_ServiceReopenEdge; ProcessState also
+        services the edge first thing on every pass.
+
 Source shape only; the drop itself is UsbCdc_ReopenDropWrites, and the wire
 result is the companion bench test. --self-test runs the rules on fixtures;
 --mutants proves each rule fails on the defect it guards.
@@ -90,8 +104,103 @@ def check_list(src):
     return out
 
 
-def check(sd_manager, sd_scpi):
-    return check_wait(sd_manager) + check_list(sd_scpi)
+FLUSH_SIG = r"^static\s+scpi_result_t\s+SCPI_USB_Flush\s*\([^)]*\)\s*"
+FLUSH_RE = re.compile(r"if\s*\(\s*UsbCdc_ReopenAbandonInCommand\s*\(\s*\)\s*\)")
+
+
+def check_flush(src):
+    try:
+        body = function_body(strip_comments(src), FLUSH_SIG)
+    except ValueError as e:
+        return ["FLUSH: %s" % e]
+    hits = list(FLUSH_RE.finditer(body))
+    fl = re.search(r"\bUsbCdc_Flush\s*\(", body)
+    if len(hits) != 1:
+        return ["FLUSH: expected exactly one `if (UsbCdc_ReopenAbandonInCommand())` "
+                "in SCPI_USB_Flush, found %d" % len(hits)]
+    if fl is None or fl.start() < hits[0].start():
+        return ["FLUSH: the latch must be checked BEFORE UsbCdc_Flush()"]
+    br = brace_body(body, hits[0].end())[1:-1]      # inside the braces
+    out = []
+    if not re.fullmatch(r"\s*return\s+SCPI_RES_OK\s*;\s*", br):
+        out.append("FLUSH: the latched branch must be exactly `return SCPI_RES_OK;` "
+                   "(no flush, no error)")
+    return out
+
+
+ESR_SIG = r"^static\s+void\s+UsbCdc_ServiceReopenEdge\s*\([^)]*\)\s*"
+PS_SIG = r"^void\s+UsbCdc_ProcessState\s*\([^)]*\)\s*"
+FR_SIG = r"^static\s+bool\s+UsbCdc_FinalizeRead\s*\([^)]*\)\s*"
+CC_SIG = r"^static\s+int\s+microrl_commandComplete\s*\([^)]*\)\s*"
+SET_RE = re.compile(r"\bdtrOpenEdge\s*=\s*true\s*;")
+CLR_RE = re.compile(r"\bdtrOpenEdge\s*=\s*false\s*;")
+ANY_W_RE = re.compile(r"\bdtrOpenEdge\s*(=[^=]|\+=|-=|\|=|&=|\^=)")
+
+
+def check_latch(usb, others):
+    """`others`: {relative path: source} for every other firmware file."""
+    code = strip_comments(usb)
+    out = []
+    sets, clrs = len(SET_RE.findall(code)), len(CLR_RE.findall(code))
+    if sets != 1 or clrs != 1 or len(ANY_W_RE.findall(code)) != 2:
+        out.append("LATCH: UsbCdc.c must write dtrOpenEdge exactly twice "
+                   "(one `= true`, one `= false`); found %d set, %d clear, %d writes"
+                   % (sets, clrs, len(ANY_W_RE.findall(code))))
+    for rel, src in sorted(others.items()):
+        if ANY_W_RE.search(strip_comments(src)):
+            out.append("LATCH: %s writes dtrOpenEdge" % rel)
+    try:
+        esr = function_body(code, ESR_SIG)
+        ps = function_body(code, PS_SIG)[1:-1]
+        fr = function_body(code, FR_SIG)
+        cc = function_body(code, CC_SIG)
+    except ValueError as e:
+        return out + ["LATCH: %s" % e]
+    m = re.search(r"if\s*\(\s*client\s*->\s*dtrOpenEdge\s*\)", esr)
+    if m is None or not re.match(r"\s*client\s*->\s*dtrOpenEdge\s*=\s*false\s*;",
+                                 brace_body(esr, m.end())[1:-1]):
+        out.append("LATCH: the clear must be the FIRST statement inside "
+                   "UsbCdc_ServiceReopenEdge's `if (client->dtrOpenEdge)`")
+    if not re.match(r"\s*UsbCdc_ServiceReopenEdge\s*\(\s*&\s*gRunTimeUsbSttings\s*\)\s*;", ps):
+        out.append("LATCH: ProcessState must service the edge first thing on every pass")
+    calls = [x for x in re.finditer(r"\bUsbCdc_FinalizeRead\s*\(", code)
+             if not re.match(r"\s*UsbCdc_FinalizeRead\s*\(\s*UsbCdcData_t", code[x.start():])]
+    if len(calls) != 1 or calls[0].start() < code.index(ps):
+        out.append("LATCH: UsbCdc_FinalizeRead must be called exactly once, in "
+                   "ProcessState (found %d calls)" % len(calls))
+    elif not re.search(r"UsbCdc_ServiceReopenEdge\s*\(\s*&\s*gRunTimeUsbSttings\s*\)\s*;\s*"
+                       r"(UsbCdc_ServiceSessionReset\s*\(\s*&\s*gRunTimeUsbSttings\s*\)\s*;\s*)?"
+                       r"UsbCdc_FinalizeRead\s*\(\s*&\s*gRunTimeUsbSttings\s*\)\s*;", ps):
+        out.append("LATCH: the FinalizeRead call is not directly preceded by "
+                   "UsbCdc_ServiceReopenEdge")
+    feeds = len(re.findall(r"\bmicrorl_insert_char\s*\(\s*&\s*client\s*->\s*console", code))
+    if feeds == 0 or feeds != len(re.findall(r"\bmicrorl_insert_char\s*\(", code)) or \
+            feeds != len(re.findall(r"\bmicrorl_insert_char\s*\(", fr)):
+        out.append("LATCH: the USB console is fed outside UsbCdc_FinalizeRead")
+    if len(re.findall(r"\bSCPI_Input\s*\(", code)) != 1 or \
+            len(re.findall(r"\bSCPI_Input\s*\(", cc)) != 1:
+        out.append("LATCH: SCPI_Input must appear exactly once in UsbCdc.c, in "
+                   "microrl_commandComplete")
+    return out
+
+
+def load_others(root):
+    others = {}
+    for dp, _, fs in os.walk(root):
+        for f in fs:
+            if f.endswith((".c", ".h")):
+                full = os.path.join(dp, f)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                if rel != "services/UsbCdc/UsbCdc.c":
+                    others[rel] = open(full, newline="", errors="replace").read()
+    return others
+
+
+def check(sd_manager, sd_scpi, usb=None, others=None):
+    out = check_wait(sd_manager) + check_list(sd_scpi)
+    if usb is not None:
+        out += check_flush(usb) + check_latch(usb, others or {})
+    return out
 
 
 def mutate(src, old, new):
@@ -136,21 +245,65 @@ MUTANTS = [
 ]
 
 
-def run_mutants(sd_manager, sd_scpi):
+FLUSHCHK = ("    if (UsbCdc_ReopenAbandonInCommand()) {\n"
+            "        return SCPI_RES_OK;\n"
+            "    }\n")
+MUTANTS += [
+    ("usb", "flush check removed (audit r3's HIGH)", FLUSHCHK, ""),
+    ("usb", "flush check still flushes", FLUSHCHK,
+     "    if (UsbCdc_ReopenAbandonInCommand()) {\n"
+     "        (void)UsbCdc_Flush(&gRunTimeUsbSttings);\n"
+     "        return SCPI_RES_OK;\n    }\n"),
+    ("usb", "flush check falls through to the flush", FLUSHCHK,
+     "    if (UsbCdc_ReopenAbandonInCommand()) {\n        (void)0;\n    }\n"),
+    ("usb", "latch clear moved after the recovery",
+     "        client->dtrOpenEdge = false;\n        UsbCdc_ReopenRecover(client);\n",
+     "        UsbCdc_ReopenRecover(client);\n        client->dtrOpenEdge = false;\n"),
+    ("usb", "latch clear made conditional on the recovery",
+     "        client->dtrOpenEdge = false;\n        UsbCdc_ReopenRecover(client);\n",
+     "        UsbCdc_ReopenRecover(client);\n"
+     "        if (gUsbReopenAborts) { client->dtrOpenEdge = false; }\n"),
+    ("usb", "pre-dispatch edge service removed",
+     "                    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 */\n"
+     "                    UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);\n"
+     "                    UsbCdc_FinalizeRead",
+     "                    UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);\n"
+     "                    UsbCdc_FinalizeRead"),
+    ("usb", "top-of-pass edge service removed",
+     "void UsbCdc_ProcessState() {\n\n    UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */\n",
+     "void UsbCdc_ProcessState() {\n\n"),
+    ("usb", "a second latch set", "                    gRunTimeUsbSttings.dtrOpenEdge = true;\n",
+     "                    gRunTimeUsbSttings.dtrOpenEdge = true;\n"
+     "                    gRunTimeUsbSttings.dtrOpenEdge = true;\n"),
+]
+
+
+def run_mutants(sd_manager, sd_scpi, usb=None, others=None):
+    # Control first: a mutant "killed" by a check that already fails on the
+    # unmutated source proves nothing.
+    ctl = check(sd_manager, sd_scpi, usb, others)
+    if ctl:
+        print("mutants: CONTROL FAILS, no mutant is meaningful: %s" % ctl)
+        return False
     bad = 0
     for which, name, old, new in MUTANTS:
+        if which == "usb" and usb is None:
+            continue
         try:
             if which == "list":
-                probs = check(sd_manager, mutate(sd_scpi, old, new))
+                probs = check(sd_manager, mutate(sd_scpi, old, new), usb, others)
+            elif which == "usb":
+                probs = check(sd_manager, sd_scpi, mutate(usb, old, new), others)
             else:
-                probs = check(mutate(sd_manager, old, new), sd_scpi)
+                probs = check(mutate(sd_manager, old, new), sd_scpi, usb, others)
         except ValueError as e:
             print("mutant SETUP FAILED: %s: %s" % (name, e)); bad += 1; continue
         if probs:
             print("mutant killed: %s" % name)
         else:
             print("mutant SURVIVED: %s" % name); bad += 1
-    print("mutants: %d, %d failure(s)" % (len(MUTANTS), bad))
+    n = sum(1 for m in MUTANTS if usb is not None or m[0] != "usb")
+    print("mutants: %d, %d failure(s)" % (n, bad))
     return bad == 0
 
 
@@ -200,6 +353,15 @@ def self_test():
        check_list(FIX_LIST.replace(RECHECK, RECHECK + RECHECK)) != [])
     ok("a re-check in a comment does not count",
        check_list(FIX_LIST.replace(RECHECK, "/* " + RECHECK.replace("*/", "") + " */\n")) != [])
+    ok("LATCH: a write to the latch in another file is refused",
+       any("writes dtrOpenEdge" in p for p in check_latch(
+           "", {"x/y.c": "void f(void) { g.dtrOpenEdge = true; }"})))
+    ok("LATCH: a comparison is not a write",
+       not any("writes dtrOpenEdge" in p for p in check_latch(
+           "", {"x/y.c": "bool f(void) { return g.dtrOpenEdge == true; }"})))
+    ok("FLUSH: a check after the flush is refused", check_flush(
+       "static scpi_result_t SCPI_USB_Flush(scpi_t * context) {\n"
+       "    UsbCdc_Flush(&g);\n" + FLUSHCHK + "}\n") != [])
     print("self-test: %d failure(s)" % fails)
     return fails == 0
 
@@ -212,6 +374,9 @@ def main():
     ap.add_argument("--sd-scpi", default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
         "../../firmware/src/services/SCPI/SCPIStorageSD.c"))
+    ap.add_argument("--usb", default=os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "../../firmware/src/services/UsbCdc/UsbCdc.c"))
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--mutants", action="store_true")
     a = ap.parse_args()
@@ -219,13 +384,15 @@ def main():
         return 0 if self_test() else 1
     mgr = open(a.sd_manager, newline="").read()
     scpi = open(a.sd_scpi, newline="").read()
+    usb = open(a.usb, newline="", errors="replace").read()
+    others = load_others(os.path.normpath(os.path.join(os.path.dirname(a.usb), "../..")))
     if a.mutants:
-        return 0 if run_mutants(mgr, scpi) else 1
-    probs = check(mgr, scpi)
+        return 0 if run_mutants(mgr, scpi, usb, others) else 1
+    probs = check(mgr, scpi, usb, others)
     for p in probs:
         print("check-1385: " + p)
     if not probs:
-        print("check-1385: the USB SD:LISt? reopen rule holds (WAIT, LIST)")
+        print("check-1385: the USB SD:LISt? reopen rule holds (WAIT, LIST, FLUSH, LATCH)")
     return 1 if probs else 0
 
 

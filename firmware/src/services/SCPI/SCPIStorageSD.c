@@ -2310,11 +2310,15 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
      * the listing, or may not have -- the edge can land in the very slice the
      * listing completes in, or after it -- so decide here, once, before the
      * parser's end-of-message flush: drop the previous opener's queued and
-     * in-flight bytes and return without marking any output, so neither the
-     * listing nor the line ending the success path below would cause reaches
-     * the new opener. No error is pushed: the queue now belongs to the new
-     * session. The recovery still runs when this command returns and counts
-     * the edge. USB only: a TCP listing has no reopen edge. */
+     * in-flight bytes and return OK without marking output. No error is
+     * pushed: the queue now belongs to the new session. The recovery still
+     * runs when this command returns and counts the edge. USB only: a TCP
+     * listing has no reopen edge. Returning without marking output does NOT
+     * stop the line ending: processCommand (parser.c) marks an empty
+     * successful query's line open itself, so writeNewLine still writes a
+     * CRLF. SCPI_USB_Flush (UsbCdc.c) drops that while the latch is set
+     * (audit r3); this re-check is what lets the listing stop here rather
+     * than run its success path. */
     if (!listOverTcp && UsbCdc_ReopenAbandonInCommand()) {
         result = SCPI_RES_OK;
         goto __exit_point;

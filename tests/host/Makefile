@@ -9954,15 +9954,19 @@ check-1399-list-timeout-framing: check_1399_list_timeout_framing.py $(APP_FREERT
 # the pumped wait's per-slice latch check and SCPI_StorageSDListDir's re-check
 # after a successful wait (audit r2: the wait's success return skips its own).
 .PHONY: check-1385-list-reopen
-CHECK1385_SRCS = --sd-manager $(SD_MANAGER_SRC) --sd-scpi $(SD_BENCH_SRC)
+CHECK1385_SRCS = --sd-manager $(SD_MANAGER_SRC) --sd-scpi $(SD_BENCH_SRC) --usb $(USBCDC_SRC)
 check-1385-list-reopen: check_1385_list_reopen_wiring.py check_1399_list_timeout_framing.py \
-                        $(SD_MANAGER_SRC) $(SD_BENCH_SRC) $(RECIPES)
+                        test_1385_reopen_flush.py $(SD_MANAGER_SRC) $(SD_BENCH_SRC) $(USBCDC_SRC) $(RECIPES)
 	@python3 check_1385_list_reopen_wiring.py --self-test >/dev/null \
 	  || { python3 check_1385_list_reopen_wiring.py --self-test; exit 1; }
 	@python3 check_1385_list_reopen_wiring.py $(CHECK1385_SRCS) >/dev/null \
 	  || { python3 check_1385_list_reopen_wiring.py $(CHECK1385_SRCS); exit 1; }
 	@python3 check_1385_list_reopen_wiring.py $(CHECK1385_SRCS) --mutants >/dev/null \
 	  || { python3 check_1385_list_reopen_wiring.py $(CHECK1385_SRCS) --mutants; exit 1; }
+	@python3 test_1385_reopen_flush.py --usb $(USBCDC_SRC) >/dev/null \
+	  || { python3 test_1385_reopen_flush.py --usb $(USBCDC_SRC); exit 1; }
+	@python3 test_1385_reopen_flush.py --usb $(USBCDC_SRC) --mutants >/dev/null \
+	  || { python3 test_1385_reopen_flush.py --usb $(USBCDC_SRC) --mutants; exit 1; }
 
 .PHONY: check-1266-suffix-flag
 CHECK1266_SRCS = --src $(WIFI_MGR_SRC) --scpilan $(SCPILAN1266_SRC) \

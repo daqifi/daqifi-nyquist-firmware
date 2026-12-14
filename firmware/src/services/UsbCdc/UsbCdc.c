@@ -1417,6 +1417,24 @@ static size_t SCPI_USB_Write(scpi_t * context, const char* data, size_t len) {
 static scpi_result_t SCPI_USB_Flush(scpi_t * context) {
     UNUSED(context);
 
+    /* #1385 (audit r3): a reopen latched while this command ran means its
+     * opener has gone, so whatever is queued for the reply is the previous
+     * session's -- the recovery (UsbCdc_ServiceReopenEdge) drops it the
+     * moment the command returns. Drop it here instead of sending it first:
+     * the parser closes even an EMPTY successful query's line (processCommand
+     * sets line_open for a query that wrote nothing, so writeNewLine sends a
+     * CRLF), and no handler can suppress that -- this flush is where it
+     * leaves. The drop is counted in UsbWriteDropBytes and, through the early
+     * flag, once in UsbReopenAborts. The latch is cleared before the next
+     * command is dispatched on every path (ServiceReopenEdge runs at the top
+     * of each pass and immediately before FinalizeRead), so the new opener's
+     * replies flush normally. Not covered: a reply large enough to fill the
+     * queue after the latch is pumped by UsbCdc_ScpiWrite's #572 path before
+     * any flush (#1488). USB task only, like the latch's other readers. */
+    if (UsbCdc_ReopenAbandonInCommand()) {
+        return SCPI_RES_OK;
+    }
+
     if (UsbCdc_Flush(&gRunTimeUsbSttings)) {
         return SCPI_RES_OK;
     } else {
@@ -1795,7 +1813,9 @@ bool UsbCdc_ReopenAbandonInCommand(void) {
  * its listing until its handler returned; since #1385 its pumped wait checks
  * this latch (UsbCdc_ReopenAbandonInCommand), abandons the listing and drops
  * the previous opener's queued and in-flight bytes at once, and stops
- * pumping, and the recovery below still runs when the handler returns. */
+ * pumping, and the recovery below still runs when the handler returns. The
+ * USB SCPI flush (SCPI_USB_Flush) checks the same latch, so nothing queued
+ * for a command whose opener left is flushed out before this runs. */
 static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;
