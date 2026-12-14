@@ -365,6 +365,7 @@ typedef struct s_tcpServerContext
     uint32_t acceptFails;       /* SOCKET_MSG_ACCEPT arrived with a NULL message (single-writer: SocketEventCallback) */
     uint32_t acceptRefused;     /* one-client policy refused a 2nd connect — climbing = PATH-2 zombie churn (single-writer: SocketEventCallback) */
     uint32_t acceptAdopted;     /* #1428: accept reused the held number and adopted it (#1410) (single-writer: SocketEventCallback) */
+    uint32_t adoptLatchedAbortSkips; /* #1418: an adopted client's first CONN_ABORTED skipped as its predecessor's (writer: SocketEventCallback, critical section) */
     uint32_t clientForceClosed; /* self-heal: dead client force-closed (0 until Opt 1) */
     uint32_t listenReopens;     /* self-heal: host re-listen count (0 until Opt 2) */
     uint32_t listenHardResets;  /* self-heal: WINC HardReset escalations (0 until Opt 3) */
@@ -455,6 +456,19 @@ bool wifi_tcp_server_RearmPending(void);
  * SocketEventCallback, the only callers of recv() on the client socket.
  */
 void wifi_tcp_server_ServiceRearm(void);
+
+/**
+ * #1418: true, at most once per adoption, for an adopted client's first
+ * receive reply with SOCK_ERR_CONN_ABORTED before any data, when the previous
+ * connection had no receive outstanding at the WiFi module. The caller then
+ * re-arms recv() instead of closing. Every other reply returns false and
+ * disarms. WINC task only (SocketEventCallback).
+ */
+bool wifi_tcp_server_TakeAdoptedLatchedAbort(SOCKET sock, int16_t status);
+
+/** #1418: the client delivered data; any later error is its own.
+ *  WINC task only (SocketEventCallback). */
+void wifi_tcp_server_NoteRecvData(void);
 
 /** #1428: STATS:CLEar's reset of the WINC driver's session-discard count. */
 void wifi_tcp_server_ClearRecvSessionDiscards(void);
@@ -550,6 +564,7 @@ typedef struct {
     uint32_t acceptFails;
     uint32_t acceptRefused;
     uint32_t acceptAdopted;        /* #1428 */
+    uint32_t adoptLatchedAbortSkips;  /* #1418 */
     uint32_t recvSessionDiscards;  /* #1428: RECV replies the WINC driver discarded on a session mismatch */
     uint32_t clientForceClosed;
     uint32_t listenReopens;
