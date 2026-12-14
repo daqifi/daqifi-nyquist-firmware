@@ -620,6 +620,15 @@ extern "C" {
     /** @brief #1422: true while a SetFailNextCardDrop arm is outstanding. */
     bool sd_card_manager_FailNextCardDropArmed(void);
 
+    /** @brief #1437: arm/disarm the one-shot that holds the next rotation's
+     *         file open, so a teardown can land inside it
+     *         (SYST:STOR:SD:FAILNext 4). Bench/test only; same rails. */
+    void sd_card_manager_SetFailNextHoldRotationOpen(bool arm);
+
+    /** @brief #1437: true while a SetFailNextHoldRotationOpen arm is
+     *         outstanding. */
+    bool sd_card_manager_FailNextHoldRotationOpenArmed(void);
+
     /**
      * @brief Checks if the SD card manager is busy with an active operation.
      *

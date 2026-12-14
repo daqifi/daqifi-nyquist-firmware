@@ -9257,6 +9257,11 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	@# path (streaming.c is not host-compilable; see the script's header).
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py --self-test >/dev/null
 	@$(PYTHON) check_1227_stop_no_buffer_clear.py ../../firmware/src/services/streaming.c
+	@# #1437: a teardown after a rotation's new file OPENED keeps the buffered
+	@# tail and the part's header (sd_card_manager.c is not host-compilable;
+	@# see the script's header). Self-test first: 17 mutants must be caught.
+	@$(PYTHON) check_1437_mid_open_keep.py --self-test ../../firmware/src/services/sd_card_services/sd_card_manager.c ../../firmware/src/services/SCPI/SCPIStorageSD.c >/dev/null
+	@$(PYTHON) check_1437_mid_open_keep.py ../../firmware/src/services/sd_card_services/sd_card_manager.c ../../firmware/src/services/SCPI/SCPIStorageSD.c
 	@# #1419: SD:INFO? must END with CrcOn,Resyncs -- released daqifi-core
 	@# builds read the CRC flag from the end of the reply. Runs the REAL
 	@# snprintf from SCPI_StorageSDInfo; --self-test also kills 3 mutants.
