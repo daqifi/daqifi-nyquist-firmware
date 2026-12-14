@@ -19,6 +19,7 @@
 //// 3rd Party
 //#include "HAL/NVM/DaqifiSettings.h"
 #include "HAL/Power/PowerApi.h"
+#include "HAL/Power/PowerSetGate.h"
 #include "HAL/UI/UI.h"
 #include "services/DaqifiPB/DaqifiOutMessage.pb.h"
 #include "services/DaqifiPB/NanoPB_Encoder.h"
@@ -1864,6 +1865,164 @@ static scpi_result_t SCPI_GetPowerState(scpi_t * context) {
  * @return 
  */
 
+/* #1481: set while SYST:POW:STAT 0 has committed to a power-down but not yet
+ * posted it -- the #400 WiFi de-init runs BEFORE the post. Raised only inside
+ * PowerSet_Commit, lowered only by PowerSet_PostDown together with the post,
+ * both under a critical section (two tasks run the handler). */
+static volatile uint32_t sScpiPowerDownInFlight = 0u;
+
+/* #1481 audit r4: SYST:POW:STAT 0's waits block the task they run on. On the
+ * USB task that is the task that sends the USB ring, so a USB+SD stream
+ * running into the power-down overflowed it: USB packets were dropped (and
+ * counted in usbDroppedBytes) while SD kept them. So each step of both waits
+ * -- the 500 ms WiFi de-init pump and the wait for Power_Down() -- pumps the
+ * ring when it runs on the USB task. UsbCdc_PumpWrite() is cross-task safe
+ * (SCPI_RestoreIdleSdBuffers pumps it from a wait the same way); off the USB
+ * task, the USB task keeps pumping it itself. */
+static void SCPI_PowerWaitPumpUsb(void) {
+    if (UsbCdc_CallerIsUsbTask()) {
+        UsbCdc_PumpWrite();
+    }
+}
+
+/* #1481: wait (bounded by POWER_SET_DOWN_WAIT_MS) while the power-down is
+ * still COMPLETING -- posted or in flight -- so SYST:POW:STAT 0 answers only
+ * once Power_Down() has run and a following POW 1 can no longer be erased.
+ * `downsAtCapture` is Power_DownCount() read in the critical section that
+ * posted (or decided to await) the down; the request, the flag and the
+ * counter are then read together under one critical section per poll. The
+ * power task (priority 7, 100 ms loop) reaches the flip and Power_Down()
+ * taking only the BQ24297 I2C mutex, per transaction, and never waits on the
+ * WiFi task; the SCPI dispatch holds none of it -- only its per-transport
+ * ScpiCmdGate flag -- so this yielding wait cannot deadlock it.
+ *
+ * WiFi is pumped ONLY when this runs on app_WifiTask (a TCP command,
+ * post-#353): that task is the one that drains the WiFi queue and flushes TCP
+ * TX, so it must keep doing so while it waits. Any other caller just sleeps --
+ * the WiFi task runs on its own, and pumping from a second task contends for
+ * gProcessStateMutex, whose 250 ms timeout logs an error per miss.
+ * -> the outcome when the wait ended. */
+static PowerSetDownOutcome SCPI_PowerAwaitDown(scpi_t * context,
+        const tPowerData * pPowerData, uint32_t downsAtCapture) {
+    const bool onWifiTask =
+            (SCPI_GetInterface(context) == StreamingInterface_WiFi);
+    const TickType_t start = xTaskGetTickCount();
+    for (;;) {
+        taskENTER_CRITICAL();
+        const PowerSetDownOutcome outcome = PowerSet_DownOutcome(
+                pPowerData->requestedPowerState,
+                sScpiPowerDownInFlight != 0u,
+                Power_DownCount(), downsAtCapture);
+        taskEXIT_CRITICAL();
+        if (outcome != POWER_SET_DOWN_COMPLETING ||
+                (xTaskGetTickCount() - start) >=
+                pdMS_TO_TICKS(POWER_SET_DOWN_WAIT_MS)) {
+            return outcome;
+        }
+        if (onWifiTask) {
+            wifi_manager_ProcessStateNoTcpRx();
+        }
+        SCPI_PowerWaitPumpUsb();
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+/* #1481: SYST:POW:STAT 0's answer, from where the power-down stands. A down
+ * still COMPLETING at the bound is committed -- nothing but a newer physical
+ * request can stop it (PowerSetGate.h) -- so it answers OK: -200 would report
+ * a failure for a power-down that then happens. -200 only when it was
+ * cancelled. */
+static scpi_result_t SCPI_PowerDownAnswer(scpi_t * context,
+                                          PowerSetDownOutcome outcome) {
+    switch (outcome) {
+        case POWER_SET_DOWN_DONE:
+            return SCPI_RES_OK;
+        case POWER_SET_DOWN_COMPLETING:
+            LOG_I("SYST:POW:STAT 0: standby still completing after %u ms",
+                  (unsigned)POWER_SET_DOWN_WAIT_MS);
+            return SCPI_RES_OK;
+        case POWER_SET_DOWN_CANCELLED:
+        default:
+            LOG_E("SYST:POW:STAT 0: standby was cancelled by a newer "
+                  "power-up request before it completed");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            return SCPI_RES_ERR;
+    }
+}
+
+/* #1481: the committed SYST:POW:STAT 0 path -- WiFi de-init, post, wait.
+ * Deliberately has no early exit, so the post -- which also lowers
+ * sScpiPowerDownInFlight -- runs on every outcome: a leaked flag would refuse
+ * every later POW 1 until reboot. */
+static PowerSetDownOutcome SCPI_PowerDownCommitted(scpi_t * context,
+        tPowerData * pPowerData) {
+    // #400: when transitioning from POWERED_UP* → STANDBY, clean up WiFi
+    // BEFORE PowerAndUITask runs Power_Down (which kills the WINC's 3.3V
+    // rail). Without this, app_WifiTask sees the power-state change only
+    // AFTER rails drop, calls wifi_manager_Deinit on a chip that no longer
+    // has power, gets stuck in WDRV_WINC_Status==SYS_STATUS_BUSY forever,
+    // and every subsequent POW:STAT 1 cycle never recovers WiFi (all
+    // SYST:COMM:LAN:* queries return -200 "WiFi not ready" indefinitely).
+    //
+    // Mirrors SCPI_Reset's pattern (above): wifi_manager_Deinit() just
+    // queues an event; we must pump wifi_manager_ProcessState() actively
+    // because if this SCPI command arrived over TCP it's running on
+    // app_WifiTask itself (post-#353) — sleeping there would deadlock
+    // the queue. 500 ms is enough for healthy WDRV_WINC_Deinitialize
+    // (~50 ms) plus margin for a busy HIF queue.
+    if (pPowerData->powerState == POWERED_UP ||
+        pPowerData->powerState == POWERED_UP_EXT_DOWN) {
+        if (!wifi_manager_Deinit()) {
+            LOG_E("SYST:POW:STAT 0: wifi_manager_Deinit failed; "
+                  "WINC may wedge if rails drop before chip is idle");
+        }
+        // NoTcpRx variant: skips the deferred TCP-rx drain so we don't
+        // re-enter SCPI_Input() on the same scpiContext when this SCPI
+        // command itself arrived over TCP.  Mirrors SCPI_Reset.
+        TickType_t start = xTaskGetTickCount();
+        while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(500)) {
+            wifi_manager_ProcessStateNoTcpRx();
+            SCPI_PowerWaitPumpUsb();
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
+
+    uint32_t downsAtPost;
+    taskENTER_CRITICAL();
+    PowerSet_PostDown(&pPowerData->requestedPowerState,
+                      &sScpiPowerDownInFlight);
+    downsAtPost = Power_DownCount();
+    taskEXIT_CRITICAL();
+    /* #454: latch the per-VBUS-session auto-promote suppression so the
+     * Standby handler doesn't immediately re-promote.
+     *
+     * ⛔ #1092 r6: FROM A FRESH PHY READ, THE SAME RULE AS THE BUTTON.
+     * It was an unconditional `true`, and the asymmetry was not
+     * defensible once the button path had a better rule: both commands
+     * mean "go to STANDBY", and the question each needs answered is the
+     * same one -- was VBUS present when the power-off was asked for?
+     * One rule is also one thing to reason about when the next
+     * poster appears, which is how #1084 happened (a poster that
+     * forgot the latch entirely).
+     *
+     * The observable delta is small and in the safe direction: on
+     * battery this used to latch, and the standby re-arm then cleared
+     * it on the next pass anyway, so the only behaviour that changes is
+     * within that one window -- where NOT latching is what #454 asks
+     * for. With USB present, which is the case this latch exists for
+     * and the case a USB-CDC client is in by definition, the fresh read
+     * returns true and nothing changes at all.
+     *
+     * The latch also still clears when VBUS goes away. */
+    pPowerData->autoPromotedThisVbusSession = Power_IsVbusPresentFresh();
+
+    /* No BoardData_Set(BOARDDATA_POWER_DATA, ...) here: pPowerData IS the
+     * stored struct (BoardData_Get), so that call only memcpys it onto itself
+     * -- and the power task (priority 7) can preempt the copy, run Power_Down(),
+     * and have the copy write the stale request back (#1481 r3). */
+    return SCPI_PowerAwaitDown(context, pPowerData, downsAtPost);
+}
+
 static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
     int param1;
 
@@ -1881,86 +2040,52 @@ static scpi_result_t SCPI_SetPowerState(scpi_t * context) {
         return SCPI_RES_ERR;
     }
 
-    // Check if already in the requested state - no-op if so
-    if ((param1 == 0 && pPowerData->powerState == STANDBY) ||
-        (param1 == 1 && pPowerData->powerState == POWERED_UP) ||
-        (param1 == 2 && pPowerData->powerState == POWERED_UP_EXT_DOWN)) {
-        // Already in requested state, nothing to do
+    // #1481: decide and commit as ONE step -- this handler runs on two tasks
+    // (USB CDC, and the WiFi task for TCP). See PowerSetGate.h.
+    // The counter is read in the same section, for a POW 0 that awaits a
+    // power-down someone else posted: its advance is that down's completion.
+    uint32_t downsAtDecide;
+    taskENTER_CRITICAL();
+    const PowerSetDecision decision = PowerSet_Commit(
+            param1, pPowerData->powerState, &pPowerData->requestedPowerState,
+            &sScpiPowerDownInFlight);
+    downsAtDecide = Power_DownCount();
+    taskEXIT_CRITICAL();
+
+    switch (decision) {
+        case POWER_SET_NOOP:
+            return SCPI_RES_OK;
+        case POWER_SET_REFUSE_PENDING:
+            // Loud instead of lost: the pending transition would run anyway.
+            LOG_E("SYST:POW:STAT %d refused: another power transition is "
+                  "still pending; retry once it has completed", param1);
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            return SCPI_RES_ERR;
+        case POWER_SET_AWAIT_DOWN:
+            // A power-down (any poster) is already committed or pending: post
+            // nothing more, and answer once it has completed. This is still an
+            // explicit POW 0, so it latches the #454 suppression from a fresh
+            // VBUS read exactly as the committed path does: a button down
+            // posted on battery latched false, and USB arriving before it
+            // completes would otherwise auto-promote the board straight back.
+            pPowerData->autoPromotedThisVbusSession = Power_IsVbusPresentFresh();
+            return SCPI_PowerDownAnswer(context,
+                    SCPI_PowerAwaitDown(context, pPowerData, downsAtDecide));
+        case POWER_SET_APPLY:
+        default:
+            break;
+    }
+
+    if (param1 != 0) {
+        // PowerSet_Commit posted the up-request. No BoardData_Set: it would
+        // only copy the stored struct onto itself, racily (see above).
         return SCPI_RES_OK;
     }
 
-    // #400: when transitioning from POWERED_UP* → STANDBY, clean up WiFi
-    // BEFORE PowerAndUITask runs Power_Down (which kills the WINC's 3.3V
-    // rail). Without this, app_WifiTask sees the power-state change only
-    // AFTER rails drop, calls wifi_manager_Deinit on a chip that no longer
-    // has power, gets stuck in WDRV_WINC_Status==SYS_STATUS_BUSY forever,
-    // and every subsequent POW:STAT 1 cycle never recovers WiFi (all
-    // SYST:COMM:LAN:* queries return -200 "WiFi not ready" indefinitely).
-    //
-    // Mirrors SCPI_Reset's pattern (above): wifi_manager_Deinit() just
-    // queues an event; we must pump wifi_manager_ProcessState() actively
-    // because if this SCPI command arrived over TCP it's running on
-    // app_WifiTask itself (post-#353) — sleeping there would deadlock
-    // the queue. 500 ms is enough for healthy WDRV_WINC_Deinitialize
-    // (~50 ms) plus margin for a busy HIF queue.
-    if (param1 == 0 &&
-        (pPowerData->powerState == POWERED_UP ||
-         pPowerData->powerState == POWERED_UP_EXT_DOWN)) {
-        if (!wifi_manager_Deinit()) {
-            LOG_E("SYST:POW:STAT 0: wifi_manager_Deinit failed; "
-                  "WINC may wedge if rails drop before chip is idle");
-        }
-        // NoTcpRx variant: skips the deferred TCP-rx drain so we don't
-        // re-enter SCPI_Input() on the same scpiContext when this SCPI
-        // command itself arrived over TCP.  Mirrors SCPI_Reset.
-        TickType_t start = xTaskGetTickCount();
-        while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(500)) {
-            wifi_manager_ProcessStateNoTcpRx();
-            vTaskDelay(pdMS_TO_TICKS(5));
-        }
-    }
-
-    switch (param1) {
-        case 0:  // STANDBY
-            pPowerData->requestedPowerState = DO_POWER_DOWN;
-            /* #454: latch the per-VBUS-session auto-promote suppression so the
-             * Standby handler doesn't immediately re-promote.
-             *
-             * ⛔ #1092 r6: FROM A FRESH PHY READ, THE SAME RULE AS THE BUTTON.
-             * It was an unconditional `true`, and the asymmetry was not
-             * defensible once the button path had a better rule: both commands
-             * mean "go to STANDBY", and the question each needs answered is the
-             * same one -- was VBUS present when the power-off was asked for?
-             * One rule is also one thing to reason about when the next
-             * poster appears, which is how #1084 happened (a poster that
-             * forgot the latch entirely).
-             *
-             * The observable delta is small and in the safe direction: on
-             * battery this used to latch, and the standby re-arm then cleared
-             * it on the next pass anyway, so the only behaviour that changes is
-             * within that one window -- where NOT latching is what #454 asks
-             * for. With USB present, which is the case this latch exists for
-             * and the case a USB-CDC client is in by definition, the fresh read
-             * returns true and nothing changes at all.
-             *
-             * The latch also still clears when VBUS goes away. */
-            pPowerData->autoPromotedThisVbusSession =
-                    Power_IsVbusPresentFresh();
-            break;
-        case 1:  // POWERED_UP
-            pPowerData->requestedPowerState = DO_POWER_UP;
-            break;
-        case 2:  // POWERED_UP_EXT_DOWN (power system but not user power)
-            pPowerData->requestedPowerState = DO_POWER_UP_EXT_DOWN;
-            break;
-    }
-
-    BoardData_Set(
-            BOARDDATA_POWER_DATA,
-            0,
-            pPowerData);
-
-    return SCPI_RES_OK;
+    // POW 0 committed and raised sScpiPowerDownInFlight; the committed path
+    // lowers it with the post.
+    return SCPI_PowerDownAnswer(context,
+                                SCPI_PowerDownCommitted(context, pPowerData));
 }
 
 /**

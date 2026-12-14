@@ -11,38 +11,14 @@
 #include "configuration.h"
 #include "definitions.h"
 #include "HAL/BQ24297/BQ24297.h"
+#include "HAL/Power/PowerStates.h"
 
 #ifdef	__cplusplus
 extern "C" {
 #endif
 
-/*! @enum POWER_STATE
- * @brief Enumeration with the possible power states 
- */
-typedef enum
- {  
-    /* Standby/Off state - MCU on if USB powered, off if battery powered */
-    STANDBY = 0,
-    /* Board fully powered. Monitor for any changes/faults */ 
-    POWERED_UP,
-    /* Board partially powered. External power disabled (low battery mode) */         
-    POWERED_UP_EXT_DOWN,
- } POWER_STATE;
- 
- /*! @enum POWER_STATE_REQUEST
- * @brief Enumeration with the possible power states request
- */
-typedef enum
-{      
-    /* No change.  This is the default status which allows power task to handle board power state.*/
-    NO_CHANGE,
-    /* Board fully powered. */ 
-    DO_POWER_UP,
-    /* Board partially powered. External power disabled. */         
-    DO_POWER_UP_EXT_DOWN,
-    /* Power down. */
-    DO_POWER_DOWN
-} POWER_STATE_REQUEST;
+/* POWER_STATE and POWER_STATE_REQUEST live in PowerStates.h (#1481), which
+ * has no includes, so the host tests can include them. */
 
  /*! @enum EXT_POWER_SOURCE
  * @brief Enumeration with the possible power source
@@ -248,6 +224,10 @@ void Power_ArmRebootRestore( void );
  * while being indistinguishable from it.
  */
 bool Power_IsVbusPresentFresh( void );
+
+/* #1481: completed power-downs since boot (Power_Down() bumps it, once per
+ * completion). Compare two reads for inequality only; it wraps. */
+uint32_t Power_DownCount( void );
 
 
 #ifdef	__cplusplus

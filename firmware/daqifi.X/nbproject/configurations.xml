@@ -330,6 +330,8 @@
         </logicalFolder>
         <logicalFolder name="Power" displayName="Power" projectFiles="true">
           <itemPath>../src/HAL/Power/PowerApi.h</itemPath>
+          <itemPath>../src/HAL/Power/PowerSetGate.h</itemPath>
+          <itemPath>../src/HAL/Power/PowerStates.h</itemPath>
         </logicalFolder>
         <logicalFolder name="TimerApi" displayName="TimerApi" projectFiles="true">
           <itemPath>../src/HAL/TimerApi/TimerApi.h</itemPath>

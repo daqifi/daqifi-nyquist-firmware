@@ -6,6 +6,7 @@
 #define LOG_MODULE LOG_MODULE_POWER
 
 #include "HAL/Power/PowerApi.h"
+#include "HAL/Power/PowerSetGate.h"   /* #1481: PowerSet_ClearIfSatisfied */
 #include <string.h>  /* memset (#409 retained-RAM defensive init) */
 #include "definitions.h"
 #include "state/board/BoardConfig.h"
@@ -299,6 +300,15 @@ static void Power_Up(bool enableExtPower);
  * Function to turn off power capabilities
  */
 static void Power_Down(void);
+
+/* #1481: completed power-downs since boot. Power_Down() is the one writer (the
+ * power task; an aligned 32-bit store is atomic on PIC32MZ) and wrap is
+ * harmless -- readers compare two values for inequality, never order. It lives
+ * here rather than in tPowerData so that no copy of that struct
+ * (BoardData_Set(BOARDDATA_POWER_DATA, ...) memcpys the whole thing, including
+ * onto itself) can ever write back a stale value. SYST:POW:STAT 0 reads it to
+ * learn whether its power-down happened (PowerSet_DownOutcome). */
+static volatile uint32_t sPowerDownCount = 0u;
 /*!
  * Function to upate power state
  */
@@ -624,7 +634,27 @@ void Power_Down(void) {
     Power_Write();  /* Executes HiZ transition */
 
     pData->powerState = STANDBY;
+    /* #1481: publish the clear and the completion count as ONE step. Two
+     * plain stores leave a gap a priority-7 USB waiter can be time-sliced
+     * into (audit r3): it would read NO_CHANGE with the count not yet
+     * advanced, i.e. CANCELLED, for a down that ran. The waiter reads both
+     * under its own critical section, so it sees neither or both. Power_Down()
+     * runs only on the power task (the STANDBY handler in Power_Tasks), never
+     * from an ISR or inside another critical section.
+     *
+     * Ordering: taskENTER/EXIT_CRITICAL are out-of-line calls into
+     * FreeRTOS_tasks.c, so with LTO off the compiler cannot move these stores
+     * across them (1); and both objects are volatile, so the two stores keep
+     * their order regardless (2). If LTO is ever enabled, re-check (1); (2)
+     * alone still orders the two stores. */
+    taskENTER_CRITICAL();
     pData->requestedPowerState = NO_CHANGE;
+    sPowerDownCount++;
+    taskEXIT_CRITICAL();
+}
+
+uint32_t Power_DownCount(void) {
+    return sPowerDownCount;
 }
 
 /*
@@ -848,16 +878,30 @@ static void Power_HandleStandbyState(void) {
     if (pData->autoPowerOnUsb && pData->requestedPowerState == NO_CHANGE) {
         bool vbusPresent = pData->BQ24297Data.status.pgStat;
         if (vbusPresent && !pData->autoPromotedThisVbusSession) {
-            /* VBUS present, haven't auto-promoted in this session yet */
-            LOG_I("Power: auto-power-up on USB (#454)");
-            pData->requestedPowerState = DO_POWER_UP;
-            pData->autoPromotedThisVbusSession = true;
+            /* VBUS present, haven't auto-promoted in this session yet.
+             * #1481 audit r5: post only if still nothing is pending, as one
+             * step -- a request that won the race keeps its value, and this
+             * pass neither logs nor latches (a later pass may promote). */
+            bool posted;
+            taskENTER_CRITICAL();
+            posted = PowerSet_SetIfIdle(&pData->requestedPowerState,
+                                        DO_POWER_UP);
+            taskEXIT_CRITICAL();
+            if (posted) {
+                LOG_I("Power: auto-power-up on USB (#454)");
+                pData->autoPromotedThisVbusSession = true;
+            }
         }
     }
 
-    /* Priority 1: Handle user power-up requests */
-    if (pData->requestedPowerState == DO_POWER_UP ||
-        pData->requestedPowerState == DO_POWER_UP_EXT_DOWN) {
+    /* Priority 1: Handle user power-up requests.
+     * #1481 audit r5: read the request ONCE and clear only that request when
+     * done (compare-and-clear, one critical section). Power_Up() stores
+     * powerState as its last statement, so between that store and the clear
+     * the SCPI gate sees POWERED_UP with this up pending and accepts a POW 0;
+     * an unconditional clear here erased it. */
+    const POWER_STATE_REQUEST upReq = pData->requestedPowerState;
+    if (upReq == DO_POWER_UP || upReq == DO_POWER_UP_EXT_DOWN) {
 
         /* Refresh power status from GPIO/ADC before power-up decision.
          *
@@ -873,15 +917,19 @@ static void Power_HandleStandbyState(void) {
 
         if (Power_HasSufficientPower()) {
             // Power up with or without external power based on request
-            bool enableExtPower = (pData->requestedPowerState == DO_POWER_UP);
+            bool enableExtPower = (upReq == DO_POWER_UP);
             Power_Up(enableExtPower);
-            pData->requestedPowerState = NO_CHANGE;
+            taskENTER_CRITICAL();
+            PowerSet_ClearIfSatisfied(&pData->requestedPowerState, upReq);
+            taskEXIT_CRITICAL();
             return;
         } else {
             // Insufficient power for power-up request
             LOG_D("Power_UpdateState: Insufficient power - battery < 3.0V and no external power");
             pData->shutdownNotified = false;
-            pData->requestedPowerState = NO_CHANGE;
+            taskENTER_CRITICAL();
+            PowerSet_ClearIfSatisfied(&pData->requestedPowerState, upReq);
+            taskEXIT_CRITICAL();
         }
     }
     
@@ -919,10 +967,12 @@ static void Power_HandleStandbyState(void) {
  *   - Regular status updates
  */
 static void Power_HandlePoweredUpState(void) {
-    /* Clear redundant request (already in this state) */
-    if (pData->requestedPowerState == DO_POWER_UP) {
-        pData->requestedPowerState = NO_CHANGE;
-    }
+    /* Clear a redundant request (already in this state). #1481: compare and
+     * clear as ONE step, so a POW 0 posted between the read and the clear is
+     * not erased (the SCPI gate posts under a critical section too). */
+    taskENTER_CRITICAL();
+    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);
+    taskEXIT_CRITICAL();
     
     // Rate limit status updates
     static TickType_t lastStatusUpdate = 0;
@@ -937,7 +987,11 @@ static void Power_HandlePoweredUpState(void) {
         pWriteVariables->EN_5_10V_Val = false;
         Power_Write();
         pData->powerState = POWERED_UP_EXT_DOWN;
-        pData->requestedPowerState = NO_CHANGE;
+        /* #1481 audit r5: compare-and-clear -- a POW 0 posted while
+         * Power_Write() ran is a newer request, not this one. */
+        taskENTER_CRITICAL();
+        PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP_EXT_DOWN);
+        taskEXIT_CRITICAL();
     }
     /* Automatic transition when battery needs conservation */
     else if (!hasExternalPower) {
@@ -986,6 +1040,18 @@ static void Power_FinishStreamingBeforeRailsOff(void) {
 }
 
 static void Power_HandlePoweredUpExtDownState(void) {
+    /* #1481: clear a request this state already satisfies, the mirror of the
+     * POWERED_UP handler's. Without it a DO_POWER_UP_EXT_DOWN can stay pending
+     * here indefinitely -- POWERED_UP's battery demote sets EXT_DOWN without
+     * consuming one posted meanwhile -- and the SCPI gate refuses any other
+     * up-request while one is pending. Compare and clear as one step, so a
+     * POW 0 posted between the read and the clear is not erased. First,
+     * before auto-recovery, which leaves this state without consuming it. */
+    taskENTER_CRITICAL();
+    PowerSet_ClearIfSatisfied(&pData->requestedPowerState,
+                              DO_POWER_UP_EXT_DOWN);
+    taskEXIT_CRITICAL();
+
     /* Rate limit status updates - uses GPIO/ADC, no I2C */
     static TickType_t lastExtDownUpdate = 0;
     Power_UpdateStatusIfNeeded(1000, &lastExtDownUpdate);
@@ -1025,7 +1091,12 @@ static void Power_HandlePoweredUpExtDownState(void) {
             LOG_D("Power_HandlePoweredUpExtDownState: Cannot enable external power - battery at %d%%, needs %u%%",
                   pData->chargePct, (unsigned)(BATT_EXT_DOWN_TH + BATT_HYST));
         }
-        pData->requestedPowerState = NO_CHANGE;
+        /* #1481 audit r5: compare-and-clear -- the GPIO refresh and
+         * Power_Write() above can run while a POW 0 is posted; it is a newer
+         * request and must survive to Power_UpdateState's down check. */
+        taskENTER_CRITICAL();
+        PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);
+        taskEXIT_CRITICAL();
     }
     /* Critical battery check - must shut down to prevent damage.
      * #564: rely on the BQ24297 vsysStat (REG08, I2C — valid before the ADC
