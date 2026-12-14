@@ -309,6 +309,61 @@ TEST(a_pow0_posted_where_the_handler_clears_is_done_not_cancelled) {
               POWER_SET_DOWN_CANCELLED);
 }
 
+TEST(a_pow0_posted_while_an_up_branch_works_survives_its_clear) {
+    /* Audit r5 (H1 + twins): the three branches that ACT on an up request
+     * and clear it afterwards -- STANDBY after Power_Up() (whose last store
+     * makes the state POWERED_UP), POWERED_UP's demote to EXT_DOWN, and
+     * EXT_DOWN's manual recovery. Outside STANDBY the gate applies a POW 0
+     * over the pending up, so one can be posted while the branch works. The
+     * branch's compare-and-clear leaves it: Power_Down() runs, DONE. */
+    static const struct { POWER_STATE_REQUEST acted; POWER_STATE st; } rows[] = {
+        { DO_POWER_UP, POWERED_UP },               /* STANDBY, after Power_Up */
+        { DO_POWER_UP_EXT_DOWN, POWERED_UP_EXT_DOWN }, /* idem, EXT_DOWN */
+        { DO_POWER_UP_EXT_DOWN, POWERED_UP },      /* POWERED_UP demote */
+        { DO_POWER_UP, POWERED_UP_EXT_DOWN },      /* EXT_DOWN manual recovery */
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        volatile POWER_STATE_REQUEST pend = rows[i].acted;
+        volatile uint32_t flag = 0u;
+        ASSERT_EQ(PowerSet_Commit(0, rows[i].st, &pend, &flag), POWER_SET_APPLY);
+        PowerSet_PostDown(&pend, &flag);
+        PowerSet_ClearIfSatisfied(&pend, rows[i].acted);   /* the branch ends */
+        ASSERT_EQ(pend, DO_POWER_DOWN);
+        ASSERT_EQ(PowerSet_DownOutcome(pend, (int)flag, 5u, 5u),
+                  POWER_SET_DOWN_COMPLETING);
+        /* with no newer post, the branch's own request is consumed */
+        pend = rows[i].acted;
+        PowerSet_ClearIfSatisfied(&pend, rows[i].acted);
+        ASSERT_EQ(pend, NO_CHANGE);
+    }
+}
+
+TEST(auto_power_on_posts_only_when_nothing_is_pending) {
+    /* Audit r5, the set-side twin: USB auto-power-on posts DO_POWER_UP only
+     * if the request is still NO_CHANGE, as one step. A POW 2 (or any
+     * request) that won the race keeps its value. */
+    volatile POWER_STATE_REQUEST pend = NO_CHANGE;
+    ASSERT_TRUE(PowerSet_SetIfIdle(&pend, DO_POWER_UP));
+    ASSERT_EQ(pend, DO_POWER_UP);
+    static const POWER_STATE_REQUEST won[] = {
+        DO_POWER_UP_EXT_DOWN, DO_POWER_UP, DO_POWER_DOWN };
+    for (unsigned i = 0; i < sizeof won / sizeof won[0]; i++) {
+        pend = won[i];
+        ASSERT_TRUE(!PowerSet_SetIfIdle(&pend, DO_POWER_UP));
+        ASSERT_EQ(pend, won[i]);
+    }
+    /* The defect: a check that saw NO_CHANGE, then a POW 2 posted, then the
+     * plain store -- the POW 2 that answered OK becomes a POW 1. */
+    volatile uint32_t flag = 0u;
+    pend = NO_CHANGE;
+    const int sawIdle = (pend == NO_CHANGE);
+    ASSERT_EQ(PowerSet_Commit(2, STANDBY, &pend, &flag), POWER_SET_APPLY);
+    if (sawIdle) {
+        pend = DO_POWER_UP;
+    }
+    ASSERT_EQ(pend, DO_POWER_UP);   /* the POW 2 is gone: what SetIfIdle prevents */
+}
+
 TEST(the_wait_bound_covers_one_power_task_pass) {
     /* Power_UpdateState() runs once per 1000 ms, checked every ~100 ms. An SD
      * log close can outlast it; that is the COMPLETING answer, not a bound
@@ -596,5 +651,7 @@ int main(void) {
     RUN(every_row_of_the_gate_by_hand);
     RUN(a_satisfied_request_is_consumed_and_stops_blocking);
     RUN(a_pow0_posted_where_the_handler_clears_is_done_not_cancelled);
+    RUN(a_pow0_posted_while_an_up_branch_works_survives_its_clear);
+    RUN(auto_power_on_posts_only_when_nothing_is_pending);
     return TEST_SUMMARY();
 }

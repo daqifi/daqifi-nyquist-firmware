@@ -58,6 +58,21 @@ host). This reads the real source, comments stripped:
       compare-and-clear, so a POW 0 posted meanwhile is not erased, and EXT_DOWN
       consumes a satisfied request, bounding the gate's up-over-up refusal to
       one pass (audit r4).
+      And, keyed on the PREDICATE rather than the sites (audit r5): the only
+      `requestedPowerState = NO_CHANGE` in PowerApi.c is Power_Down()'s, and
+      every other clear is PowerSet_ClearIfSatisfied alone in one critical
+      section -- so a branch that acts on a request and clears it afterwards
+      (STANDBY after Power_Up, POWERED_UP's demote, EXT_DOWN's manual
+      recovery) cannot erase a POW 0 posted while it worked, and a NEW
+      unconditional clear anywhere in the file fails this pin.
+  P14 the set side, tree-wide (audit r5): every plain store to
+      requestedPowerState in firmware/src is one of the allowed writers --
+      Power_Down()'s clear, the boot reboot-handoff
+      (Power_ConsumeRebootRestore), the two button stores in UI.c (same task
+      as the handlers, by design) and the BoardData init -- and every
+      PowerSet_SetIfIdle (USB auto-power-on) is alone in one critical section,
+      with its LOG_I and latch only on a successful post. A new writer of
+      either kind fails a pin.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -66,6 +81,7 @@ import re
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2] / 'firmware/src'
 SRC = (Path(__file__).resolve().parents[2]
        / 'firmware/src/services/SCPI/SCPIInterface.c')
 PAPI = (Path(__file__).resolve().parents[2]
@@ -287,6 +303,114 @@ def problems(raw, papi_raw):
         if h is None or not re.match(head, h) or re.search(plain, h):
             out.append('P13: %s does not begin with a one-critical-section '
                        'compare-and-clear of %s' % (name, req))
+
+    # P13, the predicate: no unconditional NO_CHANGE clear outside Power_Down.
+    pdown = body(papi, 'void Power_Down(void) {') or ''
+    clears = len(re.findall(r'requestedPowerState\s*=\s*NO_CHANGE\s*;', papi))
+    if clears != 1 or len(re.findall(
+            r'requestedPowerState\s*=\s*NO_CHANGE\s*;', pdown)) != 1:
+        out.append('P13: %d unconditional NO_CHANGE clear(s) of '
+                   'requestedPowerState in PowerApi.c; only Power_Down() may '
+                   'clear it unconditionally' % clears)
+    cif = r'PowerSet_ClearIfSatisfied\(\s*&pData->requestedPowerState\s*,\s*\w+\s*\);'
+    wrapped = r'taskENTER_CRITICAL\(\);\s*' + cif + r'\s*taskEXIT_CRITICAL\(\);'
+    if len(re.findall(cif, papi)) != len(re.findall(wrapped, papi)):
+        out.append('P13: a PowerSet_ClearIfSatisfied of requestedPowerState '
+                   'is not alone in one critical section')
+    sby = body(papi, 'static void Power_HandleStandbyState(void) {') or ''
+    up = body(papi, 'static void Power_HandlePoweredUpState(void) {') or ''
+    ext = body(papi, 'static void Power_HandlePoweredUpExtDownState(void) {') or ''
+    def acted(h, read, req):
+        m = re.search(read, h)
+        return m is not None and re.search(
+            r'taskENTER_CRITICAL\(\);\s*PowerSet_ClearIfSatisfied\(\s*'
+            r'&pData->requestedPowerState\s*,\s*' + req +
+            r'\s*\);\s*taskEXIT_CRITICAL\(\);', body(h, h[m.start():m.end()]) or '')
+    if not re.search(r'const\s+POWER_STATE_REQUEST\s+upReq\s*=\s*'
+                     r'pData->requestedPowerState\s*;', sby) or len(re.findall(
+            r'taskENTER_CRITICAL\(\);\s*PowerSet_ClearIfSatisfied\(\s*'
+            r'&pData->requestedPowerState\s*,\s*upReq\s*\);\s*'
+            r'taskEXIT_CRITICAL\(\);', sby)) != 2:
+        out.append('P13: the STANDBY up branch does not read the request once '
+                   '(upReq) and compare-and-clear exactly it on both exits')
+    if not acted(up, r'if \(pData->requestedPowerState == DO_POWER_UP_EXT_DOWN\) \{',
+                 'DO_POWER_UP_EXT_DOWN'):
+        out.append('P13: POWERED_UP\'s demote branch does not compare-and-clear '
+                   'DO_POWER_UP_EXT_DOWN')
+    if not acted(ext, r'if \(pData->requestedPowerState == DO_POWER_UP\) \{',
+                 'DO_POWER_UP'):
+        out.append('P13: EXT_DOWN\'s manual-recovery branch does not '
+                   'compare-and-clear DO_POWER_UP')
+
+    # P14, the set side, over the whole tree.
+    out += writer_problems(papi, OTHERS if OTHERS is not None else load_others())
+    sif = r'PowerSet_SetIfIdle\(\s*&pData->requestedPowerState\s*,\s*DO_POWER_UP\s*\);'
+    sw = (r'taskENTER_CRITICAL\(\);\s*(\w+)\s*=\s*' + sif +
+          r'\s*taskEXIT_CRITICAL\(\);\s*if\s*\(\s*\1\s*\)\s*\{\s*'
+          r'LOG_I\([^;]*\);\s*pData->autoPromotedThisVbusSession\s*=\s*true;\s*\}')
+    if len(re.findall(sif, papi)) != 1 or not re.search(sw, papi):
+        out.append('P14: USB auto-power-on does not post through one '
+                   'PowerSet_SetIfIdle alone in a critical section, logging '
+                   'and latching only when it posted')
+    return out
+
+
+# P14's allowed plain stores: file -> function (None = file scope / init) ->
+# the exact right-hand sides, each exactly once.
+ALLOWED = {
+    'HAL/Power/PowerApi.c': {'Power_Down': ['NO_CHANGE'],
+                             'Power_ConsumeRebootRestore': ['(POWER_STATE_REQUEST)req']},
+    'HAL/UI/UI.c': {None: ['DO_POWER_UP', 'DO_POWER_DOWN']},
+    'state/data/BoardData.c': {None: ['NO_CHANGE']},
+}
+OTHERS = None
+
+
+def load_others():
+    """Every firmware/src .c/.h other than PowerApi.c that names the field."""
+    got = {}
+    for f in sorted(ROOT.rglob('*')):
+        if f.suffix not in ('.c', '.h') or 'third_party' in f.parts:
+            continue
+        rel = f.relative_to(ROOT).as_posix()
+        if rel == 'HAL/Power/PowerApi.c':
+            continue
+        t = f.read_text(encoding='utf-8', errors='replace')
+        if 'requestedPowerState' in t:
+            got[rel] = t.replace('\r\n', '\n')
+    return got
+
+
+def writer_problems(papi, others):
+    out = []
+    files = dict(others)
+    files['HAL/Power/PowerApi.c'] = papi
+    for rel, raw in sorted(files.items()):
+        t = strip_comments(raw)
+        allowed = ALLOWED.get(rel, {})
+        seen = {}
+        for m in re.finditer(r'\brequestedPowerState\s*=(?!=)\s*([^;]+);', t):
+            rhs = re.sub(r'\s+', '', m.group(1))
+            fn = None
+            for name in allowed:
+                if name is None:
+                    continue
+                b = body(t, name + '(void) {')
+                if b is not None:
+                    i = t.find(b)
+                    if i <= m.start() < i + len(b):
+                        fn = name
+            ok = rhs in [re.sub(r'\s+', '', x) for x in allowed.get(fn, [])]
+            if not ok:
+                out.append('P14: %s stores requestedPowerState = %s outside '
+                           'the gate and its helpers' % (rel, rhs))
+            seen[(fn, rhs)] = seen.get((fn, rhs), 0) + 1
+        for fn, rhss in allowed.items():
+            for r in rhss:
+                if seen.get((fn, re.sub(r'\s+', '', r)), 0) != 1:
+                    out.append('P14: %s: expected exactly one allowed store %s '
+                               '= %s, found %d' % (rel, fn or '(file)', r,
+                               seen.get((fn, re.sub(r'\s+', '', r)), 0)))
     return out
 
 
@@ -424,8 +548,8 @@ PAPI_MUTANTS = [
     PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);
     taskEXIT_CRITICAL();''',
      '    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);'),
-    ('P13', '    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);',
-     '''    if (pData->requestedPowerState == DO_POWER_UP) {
+    ('P13', '\n    PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);',
+     '''\n    if (pData->requestedPowerState == DO_POWER_UP) {
         pData->requestedPowerState = NO_CHANGE;
     }'''),
     ('P13', '''    taskENTER_CRITICAL();
@@ -439,6 +563,43 @@ PAPI_MUTANTS = [
      '''    if (pData->requestedPowerState == DO_POWER_UP_EXT_DOWN) {
         pData->requestedPowerState = NO_CHANGE;
     }'''),
+    # audit r5: each in-branch clear back to the unconditional store
+    ('P13', '            Power_Up(enableExtPower);\n            taskENTER_CRITICAL();\n            PowerSet_ClearIfSatisfied(&pData->requestedPowerState, upReq);\n            taskEXIT_CRITICAL();',
+     '            Power_Up(enableExtPower);\n            pData->requestedPowerState = NO_CHANGE;'),
+    ('P13', '            pData->shutdownNotified = false;\n            taskENTER_CRITICAL();\n            PowerSet_ClearIfSatisfied(&pData->requestedPowerState, upReq);\n            taskEXIT_CRITICAL();',
+     '            pData->shutdownNotified = false;\n            pData->requestedPowerState = NO_CHANGE;'),
+    ('P13', '        taskENTER_CRITICAL();\n        PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP_EXT_DOWN);\n        taskEXIT_CRITICAL();',
+     '        pData->requestedPowerState = NO_CHANGE;'),
+    ('P13', '\n        taskENTER_CRITICAL();\n        PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);\n        taskEXIT_CRITICAL();',
+     '\n        pData->requestedPowerState = NO_CHANGE;'),
+    # ... or compare-and-clear without its critical section, or keyed wrong
+    ('P13', '        taskENTER_CRITICAL();\n        PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP_EXT_DOWN);\n        taskEXIT_CRITICAL();',
+     '        PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP_EXT_DOWN);'),
+    ('P13', '            Power_Up(enableExtPower);\n            taskENTER_CRITICAL();\n            PowerSet_ClearIfSatisfied(&pData->requestedPowerState, upReq);',
+     '            Power_Up(enableExtPower);\n            taskENTER_CRITICAL();\n            PowerSet_ClearIfSatisfied(&pData->requestedPowerState, DO_POWER_UP);'),
+    ('P13', '    const POWER_STATE_REQUEST upReq = pData->requestedPowerState;',
+     '    const POWER_STATE_REQUEST upReq = DO_POWER_UP;'),
+    # the set side
+    ('P14', '''            bool posted;
+            taskENTER_CRITICAL();
+            posted = PowerSet_SetIfIdle(&pData->requestedPowerState,
+                                        DO_POWER_UP);
+            taskEXIT_CRITICAL();
+            if (posted) {
+                LOG_I("Power: auto-power-up on USB (#454)");
+                pData->autoPromotedThisVbusSession = true;
+            }''', '''            LOG_I("Power: auto-power-up on USB (#454)");
+            pData->requestedPowerState = DO_POWER_UP;
+            pData->autoPromotedThisVbusSession = true;'''),
+    ('P14', '''            taskENTER_CRITICAL();
+            posted = PowerSet_SetIfIdle''', '''            posted = PowerSet_SetIfIdle'''),
+    ('P14', '''            if (posted) {
+                LOG_I("Power: auto-power-up on USB (#454)");
+                pData->autoPromotedThisVbusSession = true;
+            }''', '''            LOG_I("Power: auto-power-up on USB (#454)");
+            pData->autoPromotedThisVbusSession = true;'''),
+    ('P14', '    pData->requestedPowerState = (POWER_STATE_REQUEST)req;',
+     '    pData->requestedPowerState = (POWER_STATE_REQUEST)req;\n    pData->requestedPowerState = DO_POWER_UP;'),
 ]
 
 
@@ -470,6 +631,23 @@ def self_test(text, papi):
         if not any(g.startswith(tag) for g in got):
             print('self-test: mutant %s SURVIVED (%s)' % (tag, got))
             fails += 1
+    tree = OTHERS if OTHERS is not None else load_others()
+    for label, rel, old, new in (
+            ('a new writer in another file', 'HAL/UI/UI.c',
+             'gpPowerData->requestedPowerState = DO_POWER_DOWN;',
+             'gpPowerData->requestedPowerState = DO_POWER_DOWN;\n'
+             '                    gpPowerData->requestedPowerState = DO_POWER_UP_EXT_DOWN;'),
+            ('an allowed store removed', 'state/data/BoardData.c',
+             'PowerData.requestedPowerState = NO_CHANGE;', 'PowerData.reserved = 0;')):
+        m = dict(tree)
+        if rel not in m or m[rel].count(old) != 1:
+            print('self-test: tree mutant %r anchor missing' % label)
+            fails += 1
+            continue
+        m[rel] = m[rel].replace(old, new)
+        if not any(g.startswith('P14') for g in writer_problems(papi, m)):
+            print('self-test: tree mutant %r SURVIVED' % label)
+            fails += 1
     old_ret = text.replace(
         '    // #1481: decide and commit as ONE step',
         '    if (param1 == 1 && pPowerData->powerState == POWERED_UP) '
@@ -480,11 +658,13 @@ def self_test(text, papi):
         print('self-test: mutant P3 SURVIVED or did not apply')
         fails += 1
     print('self-test: %d mutants, %d failure(s)'
-          % (len(MUTANTS) + len(PAPI_MUTANTS) + 1, fails))
+          % (len(MUTANTS) + len(PAPI_MUTANTS) + 3, fails))
     return 1 if fails else 0
 
 
 def main():
+    global OTHERS
+    OTHERS = load_others()      # one tree walk, shared by every mutant
     text = SRC.read_text(encoding='utf-8', errors='replace').replace('\r\n',
                                                                      '\n')
     papi = PAPI.read_text(encoding='utf-8', errors='replace').replace('\r\n',
@@ -496,7 +676,7 @@ def main():
         print('check-1481: ' + g)
     if not got:
         print('check-1481: SCPI_SetPowerState commits through PowerSet_Commit '
-              '(P1-P13 hold)')
+              '(P1-P14 hold)')
     return 1 if got else 0
 
 

@@ -65,6 +65,7 @@
  * DO_POWER_UP_EXT_DOWN, the mirror of POWERED_UP's DO_POWER_UP clear).
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "HAL/Power/PowerStates.h"
 
@@ -198,12 +199,29 @@ static inline PowerSetDownOutcome PowerSet_DownOutcome(
  * section: a request posted meanwhile -- a POW 0's DO_POWER_DOWN, between a
  * read that saw the satisfied request and an unconditional clear -- would
  * otherwise be erased, and SYST:POW:STAT 0 would answer CANCELLED for a down
- * that was never run. */
+ * that was never run. Audit r5: the same holds for every branch that ACTS on
+ * an up request and clears it afterwards (STANDBY after Power_Up, POWERED_UP's
+ * demote, EXT_DOWN's manual recovery) -- the work in between (I2C, delays) is
+ * exactly where the POW 0 lands. Power_Down()'s own clear is the only
+ * unconditional one (check_1481 P13). */
 static inline void PowerSet_ClearIfSatisfied(
         volatile POWER_STATE_REQUEST *pending, POWER_STATE_REQUEST satisfied) {
     if (*pending == satisfied) {
         *pending = NO_CHANGE;
     }
+}
+
+/* #1481 audit r5: the set-side twin, for a writer that posts only when
+ * nothing is pending (USB auto-power-on). Call it inside ONE critical
+ * section: a plain check-then-store let a POW 2 posted between the two be
+ * overwritten with DO_POWER_UP after it had answered OK. -> true if posted. */
+static inline bool PowerSet_SetIfIdle(
+        volatile POWER_STATE_REQUEST *pending, POWER_STATE_REQUEST req) {
+    if (*pending == NO_CHANGE) {
+        *pending = req;
+        return true;
+    }
+    return false;
 }
 
 #ifdef __cplusplus
