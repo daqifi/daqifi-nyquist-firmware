@@ -1718,7 +1718,13 @@ START_CLAIMED_END := while (!sd_card_manager_IsWriteReady() && readyWait < 500) 
 # change is sd_card_manager_ClearWriteRefuseReason() beside the two existing
 # pre-clears, before the MODE_WRITE publish and so before ReleaseClaim; the
 # three properties are untouched.
-START_CLAIMED_SHA := 54dd1625f136a37291b22225c0d4f3228780dcd993b1e373d0ce60671039e9b5
+#
+# Re-pinned for #1480 audit r1: the slice's one change is the declaration of
+# `armRefused` (with its comment) just above the poll. It is set inside the
+# poll and only gates the post-poll SCPI_ReleaseSdLoggingArm -- the unowned
+# store fact 2 of the model describes -- off after a recorded refusal, where
+# the manager has already ended the session. The three properties hold.
+START_CLAIMED_SHA := 107d21220d93f79c2bb31f87e24080377a8bdaf10cd3d51a49497beffcca3be9
 
 $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
                   $(WIFI_MGR_SRC) $(RECIPES)

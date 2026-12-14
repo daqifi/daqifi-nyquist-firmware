@@ -3146,10 +3146,18 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
          * condition here is byte-identical before and after #988 -- the latch
          * neither opens nor widens it. */
         bool armTornDown = false;
+        /* #1480 r1: the wait ended on a recorded refusal. The manager ended
+         * the session itself, so the teardown below must not run: mode is no
+         * longer ours, and a GET admitted on the other transport after the
+         * refusal would be cancelled by it. */
+        bool armRefused = false;
         while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
             /* #690: early-exit. #1480: a recorded policy refusal is the same
              * kind of verdict; see the twin in SCPI_StartStreaming. */
             if (sd_card_manager_StartupDirFull() || sd_card_manager_WriteArmRefused()) {
+                /* Not the #690 latch -> the recorded refusal (the latch
+                 * clears only on a new arm, so this re-read agrees). */
+                armRefused = !sd_card_manager_StartupDirFull();
                 break;
             }
             if (pSDCardRuntimeConfig->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -3379,9 +3387,12 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
              * store below runs first, so this call passes the gate, raises
              * gSdTeardownRequested and parks the machine at DEINIT exactly as
              * it does un-suspended. Unchanged by #953; written down so the
-             * next reader need not re-derive it. */
-            pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-            sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+             * next reader need not re-derive it.
+             * #1480 r1: skipped after a recorded refusal (armRefused). */
+            if (!armRefused) {
+                pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
+                sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+            }
             result = SCPI_RES_ERR;
             goto __exit_point;
         }

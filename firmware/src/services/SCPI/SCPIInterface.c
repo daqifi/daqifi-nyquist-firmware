@@ -6679,6 +6679,12 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
              * copy and is not repeated here in full to avoid a second copy
              * silently drifting from the first. */
             bool armTornDown = false;
+            /* #1480 r1: set when the wait ended on a recorded refusal. The
+             * manager then ended the session itself (mode NONE, teardown),
+             * so the release below must not run: mode is no longer ours, and
+             * the other transport may already have claimed the card (a GET
+             * admitted after the refusal) -- clearing mode would cancel it. */
+            bool armRefused = false;
             while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
                 /* #1480: a recorded policy refusal is a verdict like #690's
                  * dir-full flag, so it ends the wait too. Without it every
@@ -6687,6 +6693,12 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
                  * that one must not break (see its SD:BENCH twin). */
                 if (sd_card_manager_StartupDirFull() || sd_card_manager_StartupDiskFull() ||
                     sd_card_manager_WriteArmRefused()) {
+                    /* Neither startup latch -> it was the recorded refusal.
+                     * Both latches clear only on a new arm, so the re-read
+                     * agrees with the test above; a disagreement falls back
+                     * to the release (the pre-#1480 behaviour). */
+                    armRefused = !sd_card_manager_StartupDirFull() &&
+                                 !sd_card_manager_StartupDiskFull();
                     break;
                 }
                 if (pSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -6817,8 +6829,11 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
                     LOG_E("SD file not ready after %d ms\r\n", readyWait * 10);
                 }
                 /* Abort START — never enable streaming with SD logging asserted
-                 * but no file open (would silently drop every sample). */
-                SCPI_ReleaseSdLoggingArm(pSDCardSettings);
+                 * but no file open (would silently drop every sample).
+                 * Not after a recorded refusal: see armRefused. */
+                if (!armRefused) {
+                    SCPI_ReleaseSdLoggingArm(pSDCardSettings);
+                }
                 SCPI_UnpublishStartInterface(pRunTimeStreamConfig, ifaceForStart,
                                      ifaceAtDetect, ifaceGenPinned,
                                      ifaceSetsPinned);
