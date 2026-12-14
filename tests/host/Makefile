@@ -1724,7 +1724,10 @@ START_CLAIMED_END := while (!sd_card_manager_IsWriteReady() && readyWait < 500) 
 # poll and only gates the post-poll SCPI_ReleaseSdLoggingArm -- the unowned
 # store fact 2 of the model describes -- off after a recorded refusal, where
 # the manager has already ended the session. The three properties hold.
-START_CLAIMED_SHA := 107d21220d93f79c2bb31f87e24080377a8bdaf10cd3d51a49497beffcca3be9
+# Computed by the recipe above (CRLF), which reproduces main's 6450eeb1...;
+# an earlier value on this branch (107d2122...) was the LF hash of an LF
+# working tree -- the trap described above -- and is wrong for CI.
+START_CLAIMED_SHA := 55b3e07ff3252e47ffbcffa8af2070721e7fd671f0d2ace2d63e215dd45d00c7
 
 $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
                   $(WIFI_MGR_SRC) $(RECIPES)
