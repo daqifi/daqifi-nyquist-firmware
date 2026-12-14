@@ -44,8 +44,10 @@ host). This reads the real source, comments stripped:
       per outcome (none for DONE, one LOG_I for COMPLETING, one LOG_E for
       CANCELLED) -- a POW 0 costs the log at most that one line;
   P11 (PowerApi.c) sPowerDownCount has one writer, Power_Down(), whose LAST
-      statement is the increment, after the request is cleared -- so an
-      advance always means the down has fully run.
+      statement is one critical section holding exactly the request clear and
+      the increment (either order) -- published together, so a reader that
+      snapshots under its own critical section never sees the clear without
+      the count (audit r3).
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -232,12 +234,16 @@ def problems(raw, papi_raw):
                         r'|(?:\+\+|--)\s*' + COUNT + r'\b)', papi)
     inits = len(re.findall(r'static volatile uint32_t ' + COUNT + r'\s*=',
                            papi))
-    if pd is None or not re.search(
-            r'pData->requestedPowerState\s*=\s*NO_CHANGE;\s*' + COUNT +
-            r'\+\+;\s*\}$', pd) or inits != 1 \
-            or len(writes) != inits + 1:
-        out.append('P11: the counter is not bumped once, last, by '
-                   'Power_Down() alone (%d writes)' % (len(writes) - inits))
+    clear = r'pData->requestedPowerState\s*=\s*NO_CHANGE;'
+    bump = COUNT + r'\+\+;'
+    pair = (r'taskENTER_CRITICAL\(\);\s*(?:' + clear + r'\s*' + bump + r'|' +
+            bump + r'\s*' + clear + r')\s*taskEXIT_CRITICAL\(\);\s*\}$')
+    if pd is None or not re.search(pair, pd) or inits != 1 \
+            or len(writes) != inits + 1 \
+            or len(re.findall(r'requestedPowerState\s*=(?!=)', pd)) != 1:
+        out.append('P11: the clear and the bump are not published together, '
+                   'last, by Power_Down() alone (%d writes)'
+                   % (len(writes) - inits))
     return out
 
 
@@ -344,11 +350,20 @@ MUTANTS = [
 
 
 PAPI_MUTANTS = [
-    ('P11', '    sPowerDownCount++;\n}', '}'),
+    ('P11', '    sPowerDownCount++;\n    taskEXIT_CRITICAL();',
+     '    taskEXIT_CRITICAL();'),
+    ('P11', '''    taskENTER_CRITICAL();
+    pData->requestedPowerState = NO_CHANGE;
+    sPowerDownCount++;
+    taskEXIT_CRITICAL();''', '''    pData->requestedPowerState = NO_CHANGE;
+    sPowerDownCount++;'''),
+    ('P11', '    sPowerDownCount++;\n    taskEXIT_CRITICAL();',
+     '    taskEXIT_CRITICAL();\n    sPowerDownCount++;'),
     ('P11', '''    pData->requestedPowerState = NO_CHANGE;
-    /* #1481: after the clear, so an advance always means "the down ran". */
-    sPowerDownCount++;''', '''    sPowerDownCount++;
-    pData->requestedPowerState = NO_CHANGE;'''),
+    sPowerDownCount++;''', '''    pData->requestedPowerState = NO_CHANGE;
+    taskEXIT_CRITICAL();
+    taskENTER_CRITICAL();
+    sPowerDownCount++;'''),
     ('P11', 'uint32_t Power_DownCount(void) {\n',
      'uint32_t Power_DownCount(void) {\n    sPowerDownCount += 0u;\n'),
 ]

@@ -633,9 +633,23 @@ void Power_Down(void) {
     Power_Write();  /* Executes HiZ transition */
 
     pData->powerState = STANDBY;
+    /* #1481: publish the clear and the completion count as ONE step. Two
+     * plain stores leave a gap a priority-7 USB waiter can be time-sliced
+     * into (audit r3): it would read NO_CHANGE with the count not yet
+     * advanced, i.e. CANCELLED, for a down that ran. The waiter reads both
+     * under its own critical section, so it sees neither or both. Power_Down()
+     * runs only on the power task (the STANDBY handler in Power_Tasks), never
+     * from an ISR or inside another critical section.
+     *
+     * Ordering: taskENTER/EXIT_CRITICAL are out-of-line calls into
+     * FreeRTOS_tasks.c, so with LTO off the compiler cannot move these stores
+     * across them (1); and both objects are volatile, so the two stores keep
+     * their order regardless (2). If LTO is ever enabled, re-check (1); (2)
+     * alone still orders the two stores. */
+    taskENTER_CRITICAL();
     pData->requestedPowerState = NO_CHANGE;
-    /* #1481: after the clear, so an advance always means "the down ran". */
     sPowerDownCount++;
+    taskEXIT_CRITICAL();
 }
 
 uint32_t Power_DownCount(void) {

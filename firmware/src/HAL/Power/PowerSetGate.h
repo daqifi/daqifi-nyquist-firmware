@@ -153,8 +153,11 @@ typedef enum {
  * which the gate rightly accepts once the down is done) overwrites that before
  * a waiter next looks -- so STANDBY + NO_CHANGE cannot tell "done, then
  * superseded" from "cancelled" (audit r2). Power_Down() is the counter's one
- * writer, and it bumps it only after the clear, so an advance means the board
- * went down after the capture, whatever was posted since.
+ * writer, and it clears the request and bumps the counter together inside one
+ * critical section (audit r3), so a reader that also snapshots under a
+ * critical section sees neither or both: an advance means the board went down
+ * after the capture, whatever was posted since, and NO_CHANGE without an
+ * advance is never a completion caught half-published.
  *
  * The caller reads the request, the flag and the counter under one critical
  * section. SYST:POW:STAT 0 waits while this is COMPLETING, then answers OK for
