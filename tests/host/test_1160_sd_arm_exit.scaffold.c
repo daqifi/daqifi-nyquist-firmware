@@ -83,6 +83,12 @@ typedef enum {
     SD_CARD_MANAGER_MODE_COMPUTE_CRC,
 } sd_card_manager_mode_t;
 typedef enum { SD_CARD_REPLY_USB = 0, SD_CARD_REPLY_WIFI_TCP = 1 } sd_card_reply_t;
+typedef sd_card_reply_t sd_card_manager_reply_target_t;   /* #1479: SD_WaiterOf */
+/* #1479: the ticket LIST / DELete / SPACe open before writing `mode`. */
+typedef struct {
+    uint32_t gen;
+    sd_card_manager_reply_target_t waiter;
+} sd_card_manager_op_ticket_t;
 typedef struct {
     bool enable;
     sd_card_manager_mode_t mode;
@@ -117,7 +123,8 @@ static int gArmCalls;        /* every arm entry, any of the three real names  */
 static int gReleaseCalls;    /* sd_card_manager_ReleaseClaim                  */
 static int gErrorPushes;     /* SCPI_ErrorPush                                */
 static int gWaitCalls;       /* WaitForCompletion[Pumped] -- what follows LIST/DEL/SPACe */
-static int gResultCalls;     /* GetLastOperationResult / GetSpaceInfo / ResultUInt64 */
+static int gResultCalls;     /* a wait's result / GetSpaceInfo / ResultUInt64 */
+static int gTicketsOpen;     /* #1479: opened minus (abandoned + waited out)  */
 static int gFellThrough;     /* the slices' marker for "execution continued"  */
 static int gClearFormat;     /* onRefused callback                            */
 static bool gArmAccepts;
@@ -160,14 +167,27 @@ STUB bool sd_card_manager_UpdateSettingsForStreamingLog(sd_card_manager_settings
  * so a handler that falls through after a refusal returns OK (a wrong answer)
  * AND moves the counters; the counters are the finer oracle, and are what keeps
  * this honest if a later edit makes a fall-through end in an error anyway. */
-STUB bool sd_card_manager_WaitForCompletion(int ms) { (void)ms; gWaitCalls++; return true; }
-STUB bool sd_card_manager_WaitForCompletionPumped(int ms) { (void)ms; gWaitCalls++; return true; }
+/* #1479: a wait ends its ticket (the real one collects or abandons it), and a
+ * result delivered through `opSucceeded` counts as reading a result. */
+STUB sd_card_manager_op_ticket_t sd_card_manager_OpTicketOpen(
+        sd_card_manager_reply_target_t w, sd_card_manager_mode_t m) {
+    (void)m; gTicketsOpen++;
+    sd_card_manager_op_ticket_t t = { 1u, w };
+    return t;
+}
+STUB void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t t) { (void)t; gTicketsOpen--; }
+static bool wait_stub(bool *ok) {
+    gWaitCalls++; gTicketsOpen--;
+    if (ok != NULL) { *ok = true; gResultCalls++; }
+    return true;
+}
+STUB bool sd_card_manager_WaitForCompletion(sd_card_manager_op_ticket_t t, uint32_t ms, bool *ok) { (void)t; (void)ms; return wait_stub(ok); }
+STUB bool sd_card_manager_WaitForCompletionPumped(sd_card_manager_op_ticket_t t, uint32_t ms, bool *ok) { (void)t; (void)ms; return wait_stub(ok); }
 /* #1385: ListDir re-checks the USB reopen latch after the wait; never set here. */
 STUB bool UsbCdc_ReopenAbandonInCommand(void) { return false; }
 /* #1399: ListDir clears and reads the listing's framing word (app_freertos.c). */
 STUB uint32_t sd_reply_FramingReset(void) { return 1u; }
 STUB uint32_t sd_reply_FramingClose(uint32_t gen) { (void)gen; return 0u; }
-STUB bool sd_card_manager_GetLastOperationResult(void) { gResultCalls++; return true; }
 STUB bool sd_card_manager_GetSpaceInfo(uint64_t *f, uint64_t *t) { gResultCalls++; *f = 0; *t = 0; return true; }
 STUB void SCPI_ResultUInt64(scpi_t *c, uint64_t v) { (void)c; (void)v; gResultCalls++; }
 
@@ -191,6 +211,7 @@ STUB int SCPI_Parameter(scpi_t *c, scpi_parameter_t *p, int mandatory) {
 STUB int SCPI_ParamIsNumber(scpi_parameter_t *p, int suffix) { (void)p; (void)suffix; return 1; }
 STUB bool SD_StreamingIsLive(void) { return false; }
 STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return true; }
+STUB sd_card_manager_reply_target_t SD_WaiterOf(const scpi_t *c) { (void)c; return SD_CARD_REPLY_USB; }   /* #1479 */
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
 STUB bool SD_ValidatePathParam(const char *p, size_t n, bool isFileName) { (void)p; (void)n; (void)isFileName; return true; }
@@ -260,6 +281,7 @@ static const site_t SITES[] = {
 
 static void reset(bool accepts) {
     gArmCalls = gReleaseCalls = gErrorPushes = gWaitCalls = gResultCalls = 0;
+    gTicketsOpen = 0;
     gFellThrough = gClearFormat = 0;
     gArmAccepts = accepts;
     memset(&gCfg, 0, sizeof gCfg);
@@ -281,6 +303,7 @@ static void control(const site_t *s) {
     } else {
         ASSERT_EQ(gWaitCalls, s->waitsOnSuccess);
     }
+    ASSERT_EQ(gTicketsOpen, 0);   /* #1479: every ticket ended */
     ASSERT_EQ(r, SCPI_RES_OK);
 }
 
@@ -299,6 +322,7 @@ static void refusal(const site_t *s) {
     ASSERT_EQ(gResultCalls, 0);
     ASSERT_EQ(gFellThrough, 0);
     ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_EQ(gTicketsOpen, 0);   /* #1479: a refused arm gives its ticket back */
 }
 
 /* One TEST per site, named for the site, so a mutant's failure is attributable:
