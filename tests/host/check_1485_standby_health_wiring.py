@@ -10,7 +10,7 @@ reads the real source, comments stripped, and pins:
       measured on hardware -- never RQCNVRT on a scanned input (FRM
       DS60001344B Register 22-11 Note 2: unpredictable), and its wait is
       bounded;
-  S2  no user-channel result is stored in standby: the ISR path returns early
+  S2  no user-channel result is stored during a health scan: the ISR path returns early
       and the EOS task skips user reads (the scan also converts user inputs);
   S3  the power task services the request only in STANDBY with no power change
       pending, settles POWER_HEALTH_REF_SETTLE_MS (20) with the reference ON,
@@ -22,7 +22,12 @@ reads the real source, comments stripped, and pins:
       standby; SYST:INFo? prints NA for +10V in standby;
   S7  MEAS:VOLT:DC? on a monitor in standby refuses the 10V channel and
       refuses when no fresh sample was taken;
-  S8  (r2) the threshold comparator ISR acknowledges a standby event but does
+  S10 (r3) the gates key on the health-scan HOLD, never on powerState: STANDBY
+      is published before a running stream is drained, so a powerState gate
+      discards real stream samples and real crossings. The scan refuses while
+      a stream is enabled, sets the hold before its trigger, keeps it on a
+      timeout, clears it after a stored scan; Power_Up releases it;
+  S8  (r2) the threshold comparator ISR acknowledges a health-scan event but does
       not count, latch or mask -- a health scan must not consume a user alarm;
   S9  (r2) the all-channel MEAS:VOLT:DC? samples first in standby (or -200)
       and answers the SCPI NaN for the 10V slot.
@@ -84,15 +89,35 @@ def problems(src):
                      r'- t0\) > pdMS_TO_TICKS\(timeoutMs\)\) \{ return false; \}', scan):
         out.append('S1: the scan wait is not bounded by timeoutMs')
 
+    # S10
+    if not re.search(r'^\{ if \(Streaming_IsActiveOnNonWifiInterface\(\) \|\| '
+                     r'Streaming_IsActiveOnWifiInterface\(\)\) \{ return false; \}', scan):
+        out.append('S10: the scan must refuse, first, while any stream is enabled')
+    if not re.search(r'gHealthScanHold = true; \(void\)MC12b_TriggerConversion\(', scan):
+        out.append('S10: the hold must be set immediately before the trigger')
+    if not re.search(r'return false; \} vTaskDelay\(1\); \} gHealthScanHold = false; '
+                     r'return gLastDiagScanTick != tickBefore;', scan):
+        out.append('S10: the hold must be kept on a timeout and cleared after a stored scan')
+    held = body(t['adc'], 'static inline bool ADC_HealthScanHeld(')
+    if held is None or re.sub(r'\s+', '', held) != '{returngHealthScanHold;}':
+        out.append('S10: ADC_HealthScanHeld must read the hold and nothing else')
+    trip10 = body(t['thr'], 'void AdcThreshold_IsrTrip(')
+    if trip10 is None or 'powerState' in trip10 or 'STANDBY' in trip10:
+        out.append('S10: the threshold ISR gates on the power state; STANDBY is '
+                   'published before a stream is drained')
+    up = body(t['pwr'], 'static void Power_Up(bool enableExtPower) {')
+    if up is None or not up.startswith('{ ADC_ReleaseHealthScanHold();'):
+        out.append('S10: Power_Up must release the hold first')
+    rel = body(t['adc'], 'void ADC_ReleaseHealthScanHold(')
+    if rel is None or re.sub(r'\s+', '', rel) != '{gHealthScanHold=false;}':
+        out.append('S10: ADC_ReleaseHealthScanHold must only clear the hold')
+
     # S2
     isr = body(t['adc'], 'bool ADC_ReadADCSampleFromISR(')
-    if isr is None or not re.search(r'int i = 0; if \(ADC_InStandby\(\)\) \{ return false; \}', isr):
-        out.append('S2: the user-result ISR path does not return first in standby')
-    if not re.search(r'if \(!isMonitoring && ADC_InStandby\(\)\) continue;', t['adc']):
-        out.append('S2: the EOS task stores user results in standby')
-    inst = body(t['adc'], 'static inline bool ADC_InStandby(')
-    if inst is None or 'powerState == STANDBY' not in inst:
-        out.append('S2: ADC_InStandby does not test STANDBY')
+    if isr is None or not re.search(r'int i = 0; if \(ADC_HealthScanHeld\(\)\) \{ return false; \}', isr):
+        out.append('S2: the user-result ISR path does not return first during a health scan')
+    if not re.search(r'if \(!isMonitoring && ADC_HealthScanHeld\(\)\) continue;', t['adc']):
+        out.append('S2: the EOS task stores user results during a health scan')
 
     # S3
     svc = body(t['pwr'], 'static void Power_ServiceStandbyHealth(')
@@ -162,9 +187,9 @@ def problems(src):
     # S8
     trip = body(t['thr'], 'void AdcThreshold_IsrTrip(')
     if trip is None or not re.search(
-            r'thr_IntClearFlag\(unit\); if \(ADC_IsInStandby\(\)\) \{ return; \} '
+            r'thr_IntClearFlag\(unit\); if \(ADC_IsHealthScanHeld\(\)\) \{ return; \} '
             r'gUnits\[unit\]\.tripCount\+\+;', trip):
-        out.append('S8: the threshold ISR must acknowledge, then return in standby '
+        out.append('S8: the threshold ISR must acknowledge, then return during a health scan '
                    'before counting, latching or masking')
 
     # S9
@@ -186,18 +211,33 @@ MUTANTS = [
     ('S1 scan triggers ALL (RQCNVRTs user T1 too)', 'adc',
      '&gpBoardConfig->AInChannels, MC12B_ADC_TYPE_SHARED);',
      '&gpBoardConfig->AInChannels, MC12B_ADC_TYPE_ALL);'),
-    ('S2 ISR stores user results in standby', 'adc',
-     '    if (ADC_InStandby()) {\n        return false;          /* #1485: see ADC_InStandby */\n    }\n',
+    ('S2 ISR stores user results during a health scan', 'adc',
+     '    if (ADC_HealthScanHeld()) {\n        return false;          /* #1485: see gHealthScanHold */\n    }\n',
      ''),
-    ('S2 EOS stores user results in standby', 'adc',
-     '            if (!isMonitoring && ADC_InStandby()) continue;   // #1485\n', ''),
+    ('S2 EOS stores user results during a health scan', 'adc',
+     '            if (!isMonitoring && ADC_HealthScanHeld()) continue;   // #1485\n', ''),
+    ('S10 r2 regression: the gate keyed on powerState', 'adc',
+     'static inline bool ADC_HealthScanHeld(void) {\n    return gHealthScanHold;\n}',
+     'static inline bool ADC_HealthScanHeld(void) {\n    return gpBoardData->PowerData.powerState == STANDBY;\n}'),
+    ('S10 scan runs while a stream is enabled', 'adc',
+     '    if (Streaming_IsActiveOnNonWifiInterface() ||\n        Streaming_IsActiveOnWifiInterface()) {\n        return false;\n    }\n', ''),
+    ('S10 hold dropped on a timeout', 'adc',
+     '            return false;      /* hold KEPT: see gHealthScanHold */',
+     '            gHealthScanHold = false; return false;'),
+    ('S10 hold never set', 'adc',
+     '    gHealthScanHold = true;\n', ''),
+    ('S10 Power_Up does not release the hold', 'pwr',
+     '    ADC_ReleaseHealthScanHold();\n', ''),
     ('S3 reference never put back', 'pwr',
      '        Power_DriveVrefOnly(vrefWas);\n', ''),
     ('S3 r1 regression: all-rail Power_Write in the service', 'pwr',
      '        Power_DriveVrefOnly(true);\n',
      '        pWriteVariables->EN_Vref_Val = true;\n        Power_Write();\n'),
-    ('S8 standby trip counted and latched', 'thr',
-     '    if (ADC_IsInStandby()) {\n        return;\n    }\n', ''),
+    ('S10 threshold ISR keyed on STANDBY again', 'thr',
+     '    if (ADC_IsHealthScanHeld()) {\n        return;\n    }\n',
+     '    if (gpBoardData->PowerData.powerState == STANDBY) {\n        return;\n    }\n'),
+    ('S8 health-scan trip counted and latched', 'thr',
+     '    if (ADC_IsHealthScanHeld()) {\n        return;\n    }\n', ''),
     ('S9 all-channel answers a frozen list in standby', 'adcs',
      '        if (standbyAll && !Power_StandbyHealthSample()) {',
      '        if (0) {'),
@@ -248,7 +288,7 @@ def main():
         print('#1485: ' + p)
     if probs:
         sys.exit(1)
-    print('#1485: standby health read wired (S1-S9)')
+    print('#1485: standby health read wired (S1-S10)')
 
 
 if __name__ == '__main__':

@@ -333,14 +333,14 @@ void AdcThreshold_IsrTrip(uint8_t unit) {
      * DCMPED is still asserted can immediately re-latch a spurious interrupt. */
     (void)*(gRegs[unit].con);          /* read clears the DCMPED event */
     thr_IntClearFlag(unit);
-    /* #1485 r2: in STANDBY the only conversions are the power task's health
-     * scans, and the shared-core scan they use converts user inputs too. A
-     * comparator watching one of those would otherwise count a trip, latch
-     * the user's alarm and mask its interrupt -- consuming a one-shot arm
-     * because of a battery query (fw#1499 r1 audit). Acknowledge the event
-     * (above) and leave the alarm as it was. The IRQ stays enabled; with no
-     * other trigger in standby it can fire at most once per health scan. */
-    if (ADC_IsInStandby()) {
+    /* #1485: a standby health scan's shared-core scan converts user inputs
+     * too. A comparator watching one of those would otherwise count a trip,
+     * latch the user's alarm and mask its interrupt -- consuming a one-shot
+     * arm because of a battery query (fw#1499 r1 audit). Acknowledge the event
+     * (above) and leave the alarm as it was. Keyed on the scan, not on
+     * STANDBY (r3): a stream draining after STANDBY is published produces real
+     * crossings. The IRQ stays enabled; it can fire at most once per scan. */
+    if (ADC_IsHealthScanHeld()) {
         return;
     }
     gUnits[unit].tripCount++;          /* ISR is the sole writer of this field */

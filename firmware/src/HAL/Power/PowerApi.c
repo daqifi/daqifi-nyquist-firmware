@@ -655,7 +655,11 @@ void Power_Write(void) {
 }
 
 static void Power_Up(bool enableExtPower) {
-    
+    /* #1485: a timed-out standby health scan keeps its hold so a late result
+     * cannot reach a user slot; leaving STANDBY releases it, before any
+     * stream can start. */
+    ADC_ReleaseHealthScanHold();
+
     /* Wait for battery management initialization with timeout
      * Prevents indefinite blocking if BQ24297 fails to initialize
      * Timeout: 5 seconds (50 x 100ms)
