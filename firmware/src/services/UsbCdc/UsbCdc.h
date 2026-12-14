@@ -275,6 +275,24 @@ uint32_t UsbCdc_GetHostRxHaltClears(void);
  *  USB SD reply or dropped its write or queued bytes, cumulative since boot. */
 uint32_t UsbCdc_GetReopenAborts(void);
 
+/** #1449: USB device-layer events received since boot, plus the CDC session
+ *  state, for SYST:STR:STATS?. cdcState is a UsbCdcState_t value (0 INIT,
+ *  1 PROCESS, 2 BEGIN_CLOSE, 3 WAIT, 4 CLOSED); configured is the last
+ *  CONFIGURED/teardown outcome the application saw. */
+typedef struct {
+    uint32_t suspendEvents;
+    uint32_t resumeEvents;
+    uint32_t resetEvents;
+    uint32_t configuredEvents;
+    uint32_t deconfiguredEvents;
+    uint32_t cdcState;
+    bool configured;
+} UsbCdcBusEventSnapshot_t;
+
+/** #1449: read the bus-event counters and CDC state as one consistent set.
+ *  Task context only. */
+void UsbCdc_GetBusEventSnapshot(UsbCdcBusEventSnapshot_t* out);
+
     /**
      * Runtime USB settings structure
      * Used for monitoring USB enumeration state
