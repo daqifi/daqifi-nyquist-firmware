@@ -2979,6 +2979,7 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
      * Clear the flag first so the poll observes only THIS request's outcome
      * (mirrors SCPI_StartStreaming / the #503 disk-full pattern). */
     sd_card_manager_ClearStartupDirFull();
+    sd_card_manager_ClearWriteRefuseReason();   /* #1480: twin of STR:START's */
     /* #1336 (#1451 r4): the accepted-byte count BEFORE the arm, so every byte
      * the session takes -- this run's or another producer's -- lands after
      * it. Compared at the end with the bytes this run wrote. */
@@ -3200,8 +3201,18 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
          * condition here is byte-identical before and after #988 -- the latch
          * neither opens nor widens it. */
         bool armTornDown = false;
+        /* #1480 r1: the wait ended on a recorded refusal. The manager ended
+         * the session itself, so the teardown below must not run: mode is no
+         * longer ours, and a GET admitted on the other transport after the
+         * refusal would be cancelled by it. */
+        bool armRefused = false;
         while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
-            if (sd_card_manager_StartupDirFull()) {   /* #690: early-exit */
+            /* #690: early-exit. #1480: a recorded policy refusal is the same
+             * kind of verdict; see the twin in SCPI_StartStreaming. */
+            if (sd_card_manager_StartupDirFull() || sd_card_manager_WriteArmRefused()) {
+                /* Not the #690 latch -> the recorded refusal (the latch
+                 * clears only on a new arm, so this re-read agrees). */
+                armRefused = !sd_card_manager_StartupDirFull();
                 break;
             }
             if (pSDCardRuntimeConfig->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -3395,6 +3406,11 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
                  * card that is not the problem. */
                 LOG_E("SD:BENCH refused (#689): %s\r\n",
                       sd_card_manager_WriteRefuseText());
+            } else if (sd_card_manager_WriteRefuseReason() != SD_REFUSE_NONE) {
+                /* #1480: a recorded refusal of THIS request's open, ranked with
+                 * the #689 verdict above it and above the live suspend reason;
+                 * see the twin in SCPI_StartStreaming. */
+                sd_card_manager_LogWriteRefusal("SD:BENCH");
             } else if (why != NULL) {
                 LOG_E("SD:BENCH - could not complete the arm: %s\r\n", why);
             } else if (armTornDown) {
@@ -3426,9 +3442,12 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
              * store below runs first, so this call passes the gate, raises
              * gSdTeardownRequested and parks the machine at DEINIT exactly as
              * it does un-suspended. Unchanged by #953; written down so the
-             * next reader need not re-derive it. */
-            pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-            sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+             * next reader need not re-derive it.
+             * #1480 r1: skipped after a recorded refusal (armRefused). */
+            if (!armRefused) {
+                pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
+                sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+            }
             result = SCPI_RES_ERR;
             goto __exit_point;
         }

@@ -8,6 +8,7 @@ run_999_tests
 run_981_tests
 run_981_real_consume
 run_json_escape_tests
+run_1480_log_chunk_tests
 run_947_tests
 run_1056_tests
 run_980_tests

@@ -6728,6 +6728,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
              * through to the open, and a failing open surfaces below. */
             sd_card_manager_ClearStartupDirFull();
             sd_card_manager_ClearStartupDiskFull();
+            sd_card_manager_ClearWriteRefuseReason();   /* #1480 */
             /* #824: this WRITE is a streaming log, so its rotated split files
              * must carry the session header. Stated as an ARGUMENT of the arm,
              * not a flag set beforehand -- a flag was stealable by a concurrent
@@ -6825,8 +6826,26 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
              * copy and is not repeated here in full to avoid a second copy
              * silently drifting from the first. */
             bool armTornDown = false;
+            /* #1480 r1: set when the wait ended on a recorded refusal. The
+             * manager then ended the session itself (mode NONE, teardown),
+             * so the release below must not run: mode is no longer ours, and
+             * the other transport may already have claimed the card (a GET
+             * admitted after the refusal) -- clearing mode would cancel it. */
+            bool armRefused = false;
             while (!sd_card_manager_IsWriteReady() && readyWait < 500) {
-                if (sd_card_manager_StartupDirFull() || sd_card_manager_StartupDiskFull()) {
+                /* #1480: a recorded policy refusal is a verdict like #690's
+                 * dir-full flag, so it ends the wait too. Without it every
+                 * #1124/#1367 refusal held this handler, and the USB OUT read
+                 * with it, for the full 5 s. NOT the #988 teardown latch below:
+                 * that one must not break (see its SD:BENCH twin). */
+                if (sd_card_manager_StartupDirFull() || sd_card_manager_StartupDiskFull() ||
+                    sd_card_manager_WriteArmRefused()) {
+                    /* Neither startup latch -> it was the recorded refusal.
+                     * Both latches clear only on a new arm, so the re-read
+                     * agrees with the test above; a disagreement falls back
+                     * to the release (the pre-#1480 behaviour). */
+                    armRefused = !sd_card_manager_StartupDirFull() &&
+                                 !sd_card_manager_StartupDiskFull();
                     break;
                 }
                 if (pSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE) {
@@ -6897,6 +6916,18 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
                         LOG_E("[SD] STR:START refused: disk full (space unknown), floor=%llu B",
                               (unsigned long long)floor);
                     }
+                } else if (sd_card_manager_WriteRefuseReason() != SD_REFUSE_NONE) {
+                    /* #1480: the SD manager refused this request's open and
+                     * recorded why (pre-cleared above, so it is THIS request's).
+                     * A RECORDED verdict, like the two arms above, so it ranks
+                     * with them and above the live suspend reason, for #953's
+                     * reason: it proves the open ran and refused, where `why`
+                     * only says who owns SPI4 now. And above the #988 latch: a
+                     * refusal ends the session, so the arm is torn down as its
+                     * CONSEQUENCE, and "torn down - retry" misnamed the cause
+                     * and offered a retry that cannot succeed. Logged in full,
+                     * word-split; several reasons pass the 125-byte ceiling. */
+                    sd_card_manager_LogWriteRefusal("STR:START");
                 } else if (why != NULL) {
                     /* #953 (ported from SCPIStorageSD.c by #1121): a live
                      * suspend reason. Ranked above the #988 latch below for the
@@ -6945,8 +6976,11 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
                     LOG_E("SD file not ready after %d ms\r\n", readyWait * 10);
                 }
                 /* Abort START — never enable streaming with SD logging asserted
-                 * but no file open (would silently drop every sample). */
-                SCPI_ReleaseSdLoggingArm(pSDCardSettings);
+                 * but no file open (would silently drop every sample).
+                 * Not after a recorded refusal: see armRefused. */
+                if (!armRefused) {
+                    SCPI_ReleaseSdLoggingArm(pSDCardSettings);
+                }
                 SCPI_UnpublishStartInterface(pRunTimeStreamConfig, ifaceForStart,
                                      ifaceAtDetect, ifaceGenPinned,
                                      ifaceSetsPinned);

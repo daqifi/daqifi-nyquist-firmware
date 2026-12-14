@@ -14,6 +14,7 @@
 #include "Util/SdManifest.h"   /* #924: manifest line + relative-name rendering */
 #include "Util/SdDefaultName.h"   /* #1366: next free default session name */
 #include "Util/SdPartScan.h"      /* #1367: part-name scan, ",1" foreign-part test */
+#include "Util/LogChunk.h"        /* #1480: word-split a refusal reason for LOG_E */
 #include "services/streaming.h"  // Streaming_GetSdFileHeader / Streaming_ReportSdDiscard
 #include <stddef.h>
 #include "ff.h"   /* #810: FILINFO, for the layout assert below */
@@ -9139,6 +9140,40 @@ const char* sd_card_manager_WriteRefuseText(void) {
              * happened -- e.g. a caller logging this outside an active refusal.
              * Say plainly that there is nothing to report. */
             return "no refusal recorded";
+    }
+}
+
+void sd_card_manager_ClearWriteRefuseReason(void) {
+    /* #1480: a plain aligned store of a value not first read; same rationale as
+     * sd_card_manager_ClearStartupDirFull(). Every recorded refusal ends its
+     * session, so nothing can be mid-way through setting it while START or
+     * SD:BENCH, holding the claim, clears it before publishing MODE_WRITE. */
+    gSDCardData.writeRefuseReason = SD_REFUSE_NONE;
+}
+
+bool sd_card_manager_WriteArmRefused(void) {
+    return (gSDCardData.writeRefuseReason != SD_REFUSE_NONE) &&
+           (gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_WRITE);
+}
+
+/* "[SD] " 5 + cmd 9 + " refused (cont): " 17 + piece 84 = 115 <= 125 */
+#define SD_REFUSAL_LOG_PIECE 84u
+
+void sd_card_manager_LogWriteRefusal(const char* cmd) {
+    char piece[SD_REFUSAL_LOG_PIECE + 1u];
+    const char* t = LogChunk_Skip(sd_card_manager_WriteRefuseText());
+    bool first = true;
+    while (*t != '\0') {
+        size_t k = LogChunk_Next(t, SD_REFUSAL_LOG_PIECE);
+        memcpy(piece, t, k);
+        piece[k] = '\0';
+        if (first) {
+            LOG_E("[SD] %.9s refused: %.84s", cmd, piece);
+        } else {
+            LOG_E("[SD] %.9s refused (cont): %.84s", cmd, piece);
+        }
+        first = false;
+        t = LogChunk_Skip(t + k);
     }
 }
 

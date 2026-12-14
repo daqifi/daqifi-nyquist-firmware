@@ -649,6 +649,17 @@ The walk and the per-candidate rule are header-only in `Util/SdDefaultName.h`; `
 
 **Companion test:** `test_924_sd_manifest.py` (daqifi-python-test-suite): a second default session gets `default_001.bin` with the first session's files untouched, a third gets `default_002.bin`, and an explicit `SD:FILE "default.bin"` still refuses.
 
+### A refused START names its reason (#1480)
+
+When the SD manager refuses the open behind `SYST:STReam:START` (or `SYST:STORage:SD:BENCHmark`), it records why in `writeRefuseReason`, and `sd_card_manager_WriteRefuseText()` words it. Before #1480 only the #689 bucket family (`StartupDirFull()`) reached that text. Every other recorded refusal fell through to the #988 latch, because the refusal ends the session and so moves `mode` off `WRITE`, and was reported as `the write arm was torn down before the file opened ... - retry`, a cause it was not and a retry that cannot succeed. Examples are the #1124 name rules, #1366 default names exhausted, #1367 a foreign part, and a manifest that is not ours. The wait also ran its full 5 s, holding the requesting transport's task.
+
+- **Per request.** The callback clears the reason (`sd_card_manager_ClearWriteRefuseReason()`) with the two startup flags, before it publishes `MODE_WRITE`, so a recorded reason is about this request.
+- **The wait ends on it.** The ready-wait loop breaks when `sd_card_manager_WriteArmRefused()` is true, meaning a reason is recorded *and* the arm is gone. The reason alone is not enough, because the #689 bucket walk records one and can then succeed on the next bucket with `mode` still `WRITE`. A teardown with no reason still latches and keeps waiting, as #988 requires.
+- **Its rank.** START: dir-full (#689), disk-full (#498), **recorded refusal**, live suspend reason (#953), torn-down (#988), generic timeout. SD:BENCH is the same without disk-full. A recorded refusal ranks with the other recorded verdicts and above the live suspend reason, for #953's reason: it proves the open ran and refused, while the suspend reason only says who owns SPI4 now.
+- **The message.** `sd_card_manager_LogWriteRefusal()` logs `[SD] STR:START refused: <reason>` (or `[SD] SD:BENCH refused: ...`), and the SCPI error is still `-200`. Several reasons are 140-200 bytes against Logger's 125-byte ceiling, and the remedy is at the end, so the text is split at spaces into 84-byte pieces (`Util/LogChunk.h`), each continuation logged as `[SD] STR:START refused (cont): ...`. `torn down - retry` now appears only for a teardown with no recorded reason.
+
+Host tests: `tests/host/test_1480_log_chunk.c` for the split, and the cascade and loop models in `test_1121_start_streaming_arm_cascade.c` (START) and `test_953_bench_suspend_diagnosis.c` (SD:BENCH).
+
 ### SD Card Sector-Aligned Writes
 
 The WRITE_TO_FILE state extracts data from the circular buffer in 512-byte sector-aligned chunks. This allows FatFS to use its fast path (`disk_write()` directly from the user buffer) instead of the per-sector `memcpy` + dirty-flag path. Measured improvement: ~55% throughput gain on SPI-mode SD cards (~500 KB/s vs ~320 KB/s with same benchmark method).
