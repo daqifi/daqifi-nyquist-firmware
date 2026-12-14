@@ -1936,12 +1936,12 @@ static scpi_result_t SCPI_PowerDownAnswer(scpi_t * context,
         case POWER_SET_DOWN_DONE:
             return SCPI_RES_OK;
         case POWER_SET_DOWN_COMPLETING:
-            LOG_I("SYST:POW:STAT 0: power-down still completing after %u ms",
+            LOG_I("SYST:POW:STAT 0: standby still completing after %u ms",
                   (unsigned)POWER_SET_DOWN_WAIT_MS);
             return SCPI_RES_OK;
         case POWER_SET_DOWN_CANCELLED:
         default:
-            LOG_E("SYST:POW:STAT 0: power-down was cancelled by a newer "
+            LOG_E("SYST:POW:STAT 0: standby was cancelled by a newer "
                   "power-up request before it completed");
             SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
             return SCPI_RES_ERR;
