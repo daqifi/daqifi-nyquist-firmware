@@ -52,6 +52,8 @@ Both use `volatile uint32_t` bitmasks (up to 32 call sites each). Bit indices de
 
 **Circular buffer:** 64 messages × 128 bytes, mutex-protected; oldest message dropped when full.
 
+**Boot reset-cause line (#1464):** every boot reads RCON first, builds `Reset cause: <names> (RCON 0x<hex>)`, where `<names>` are the flagged causes among `POR BOR EXTR SWR WDTO DMTO CMR BCFGFAIL BCFGERR` (or `none flagged`), and then clears the flags it read (`app_LogResetCause`, `app_freertos.c`). **A normal boot logs no reset-cause line.** Only an ABNORMAL cause is logged, with `LOG_E`: `WDTO`, `DMTO`, `CMR`, `BCFGFAIL`, `BCFGERR`, or `BOR` without `POR`, the brown-out (FRM DS60001118H: a POR also sets `BOR`, so `POR BOR` together is an ordinary power-up after USB power was removed). Ordinary causes (`POR`, `POR BOR`, `EXTR`, `SWR`, or none flagged) go to `LOG_I`, which this file's ERROR compile ceiling strips from the binary, so `SYST:LOG?` shows nothing for them. On a bootloader-linked image the bootloader clears `SWR` and `EXTR` before the application reads them (`bootloader.c`, `bootloader/firmware/src/app.c`). `IDLE`/`SLEEP` are wake flags, not reset causes, and are cleared with the rest.
+
 **Compile-time ceiling override:** `#define LOG_LEVEL_WIFI LOG_LEVEL_NONE` (in Logger.h or project defines) strips a module's log calls from the binary entirely.
 
 **Real-time UART logging (development only):** `#define ENABLE_ICSP_REALTIME_LOG 1` outputs logs via UART4 on ICSP pin 4 (RB0) at 921600 baud. Must be disabled before release.
