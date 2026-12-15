@@ -353,6 +353,13 @@ static bool SD_ArmOrRefuse(scpi_t *context, const char *cmd,
  * a TORN write, not this race: it makes each write atomic without deciding
  * which caller's value survives.
  */
+/* #1479: the transport this command waits on -- its completion slot. */
+static sd_card_manager_reply_target_t SD_WaiterOf(const scpi_t *context)
+{
+    return wifi_tcp_server_ContextIsTcp(context) ? SD_CARD_REPLY_WIFI_TCP
+                                                 : SD_CARD_REPLY_USB;
+}
+
 static bool SD_ClaimOrRefuse(scpi_t *context, const char *cmd)
 {
     /* Takes no cfg/mode: the claim is a flag inside the manager, and `mode`
@@ -2359,11 +2366,15 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
             ? SD_CARD_REPLY_WIFI_TCP : SD_CARD_REPLY_USB;
     pSDCardRuntimeConfig->replyGeneration =
             listOverTcp ? wifi_tcp_server_GetIssuerGeneration() : 0u;   /* #599, #1073 */
+    /* #1479: bind this listing's completion to this wait, before `mode`. */
+    const sd_card_manager_op_ticket_t ticket = sd_card_manager_OpTicketOpen(
+            SD_WaiterOf(context), SD_CARD_MANAGER_MODE_LIST_DIRECTORY);
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_LIST_DIRECTORY;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "LISt", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim.
          * `result` is already SCPI_RES_ERR from its initialiser -- do not add
          * an assignment here, that would be a behaviour change. */
+        sd_card_manager_OpTicketAbandon(ticket);
         goto __exit_point;
     }
 
@@ -2372,10 +2383,10 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     // while we wait, and over USB this same task is what drains it. A plain
     // block deadlocks the two until the timeout fires, so every listing larger
     // than the idle USB buffer took exactly 10 s and reported failure.
-    if (!sd_card_manager_WaitForCompletionPumped(SCPI_SD_LIST_TIMEOUT_MS)) {
+    if (!sd_card_manager_WaitForCompletionPumped(ticket, SCPI_SD_LIST_TIMEOUT_MS, NULL)) {
         LOG_E("SD:LIST? - Operation timeout\r\n");
-        pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+        /* fw#1501 r2: clears `mode` only while THIS listing's ticket holds. */
+        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);
         /* #1399: frame the error against what actually reached the wire.
          * The listing's bytes went out past the funnel, so line_open has not
          * followed them; sd_card_manager_DataReadyCB() recorded the line
@@ -4051,26 +4062,31 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
     pSDCardRuntimeConfig->opRooted = rooted;   /* #1387 */
     LOG_D("SD:DELete - Deleting file '%s'\r\n", pSDCardRuntimeConfig->opFile);
 
+    /* #1479: bind this delete's completion and result to this wait. */
+    const sd_card_manager_op_ticket_t ticket = sd_card_manager_OpTicketOpen(
+            SD_WaiterOf(context), SD_CARD_MANAGER_MODE_DELETE_FILE);
     // Set mode to DELETE and trigger the operation
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_DELETE_FILE;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "DELete", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim. */
+        sd_card_manager_OpTicketAbandon(ticket);
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
 
     // Wait for sd_card_manager to complete deletion (up to 5 seconds)
-    if (!sd_card_manager_WaitForCompletion(SCPI_SD_DELETE_TIMEOUT_MS)) {
+    bool deleted = false;
+    if (!sd_card_manager_WaitForCompletion(ticket, SCPI_SD_DELETE_TIMEOUT_MS,
+                                           &deleted)) {
         LOG_E("SD:DELete - Operation timeout\r\n");
-        pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);  /* fw#1501 r2 */
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
 
-    // Check if the operation succeeded
-    if (!sd_card_manager_GetLastOperationResult()) {
+    // Check if THIS delete succeeded (#1479: its own result, not the last one)
+    if (!deleted) {
         SCPI_ExecutionError(context, "SYST:STOR:SD:DELete: delete operation failed");
         result = SCPI_RES_ERR;
         goto __exit_point;
@@ -4592,23 +4608,28 @@ scpi_result_t SCPI_StorageSDSpaceGet(scpi_t * context) {
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
+    /* #1479: bind this query's completion and result to this wait. */
+    const sd_card_manager_op_ticket_t ticket = sd_card_manager_OpTicketOpen(
+            SD_WaiterOf(context), SD_CARD_MANAGER_MODE_GET_SPACE);
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_GET_SPACE;  /* #829: LAST write */
     if (!SD_ArmOrRefuse(context, "SPACe", pSDCardRuntimeConfig)) {
         /* #955: `mode` is cleared inside SD_ArmOrRefuse, under the claim. */
+        sd_card_manager_OpTicketAbandon(ticket);
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
 
-    if (!sd_card_manager_WaitForCompletion(SCPI_SD_SPACE_TIMEOUT_MS)) {
+    bool queried = false;
+    if (!sd_card_manager_WaitForCompletion(ticket, SCPI_SD_SPACE_TIMEOUT_MS,
+                                           &queried)) {
         LOG_E("[SD] SPACe? - Operation timeout");
-        pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);  /* fw#1501 r2 */
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
 
-    if (!sd_card_manager_GetLastOperationResult()) {
+    if (!queried) {                 /* #1479: this query's own result */
         LOG_E("[SD] SPACe? - Query failed");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
@@ -4617,7 +4638,8 @@ scpi_result_t SCPI_StorageSDSpaceGet(scpi_t * context) {
 
     uint64_t freeBytes = 0;
     uint64_t totalBytes = 0;
-    if (!sd_card_manager_GetSpaceInfo(&freeBytes, &totalBytes)) {
+    /* #1479: this query's own reading, published with its result. */
+    if (!sd_card_manager_OpTicketSpace(ticket, &freeBytes, &totalBytes)) {
         LOG_E("[SD] SPACe? - No valid result");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
