@@ -2228,6 +2228,65 @@ $(POWERSET1481_BIN): test_1481_power_set_gate.c test_framework.h \
                      $(POWERSET1481_HDR) $(RECIPES)
 	$(CC) $(CFLAGS) -I../../firmware/src -o $(POWERSET1481_BIN) test_1481_power_set_gate.c
 
+# #1492: when a TCP-issued FINd? sweep decides its link has stopped delivering.
+# Compiles the REAL stall clock, spliced from SCPIInterface.c between its
+# BEGIN/END markers. The wiring around it is check-1492-find-issuer-binding.
+STALL1492_BIN := run_1492_tests
+STALL1492_GEN := gen_1492_stall_clock.h
+STALL1492_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
+
+$(STALL1492_BIN): test_1492_stall_clock.c test_framework.h $(STALL1492_SRC) $(RECIPES)
+	@sed -n '/^\/\* BEGIN #1492 stall clock/,/^\/\* END #1492 stall clock \*\//p' \
+	     $(STALL1492_SRC) | tr -d '\r' > $(STALL1492_GEN)
+	@lines=`wc -l < $(STALL1492_GEN) | tr -d ' '`; \
+	 test "$$lines" -ge 20 && test "$$lines" -le 200 \
+	   && grep -q 'FindStallClockUpdate(' $(STALL1492_GEN) \
+	   && tail -1 $(STALL1492_GEN) | grep -q 'END #1492 stall clock' \
+	  || { echo "ERROR: could not splice the #1492 stall clock out of"; \
+	       echo "       $(STALL1492_SRC): got $$lines line(s). A marker was"; \
+	       echo "       reworded or left column 0."; \
+	       rm -f $(STALL1492_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(STALL1492_BIN) test_1492_stall_clock.c
+
+# #1492 r3: a client replaced mid-flush. The REAL flush, ring, close and publish
+# functions, with the accept injected at every ordered triple of the subject's
+# accesses to the server context. WIFI_TCP_1492_SRC is overridable for mutants.
+SESSION1492_BIN := run_1492_session_tests
+SESSION1492_GEN := gen_1492_defs.h gen_1492_types.h gen_1492_funcs.h CircularBuffer_1492_uut.c
+WIFI_TCP_1492_SRC ?= $(WIFI_TCP_SRC)
+$(SESSION1492_BIN): test_1492_session_send.c test_framework.h splice_c_funcs.py \
+                    $(WIFI_TCP_1492_SRC) $(WIFI_TCP_1388_H) $(WINC_SOCKET_H) \
+                    $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
+                    stubs/Logger.h stubs/osal/osal.h $(RECIPES)
+	@for d in SOCKET_BUFFER_MAX_LENGTH:$(WINC_SOCKET_H) WIFI_RBUFFER_SIZE:$(WIFI_TCP_1388_H) \
+	          WIFI_WBUFFER_SIZE:$(WIFI_TCP_1388_H) WIFI_TCP_MAX_IN_FLIGHT:$(WIFI_TCP_1388_H); do \
+	   n=$${d%%:*}; f=$${d#*:}; \
+	   test "`tr -d '\r' < $$f | grep -c "^#define $$n "`" = 1 \
+	     || { echo "ERROR: #1492: $$n is not defined exactly once in $$f" >&2; exit 1; }; \
+	   tr -d '\r' < $$f | grep "^#define $$n "; \
+	 done > gen_1492_defs.h
+	python3 splice_c_funcs.py $(WIFI_TCP_1388_H) gen_1492_types.h \
+	  typedef:wifi_tcp_server_clientContext_t typedef:wifi_tcp_server_context_t
+	python3 splice_c_funcs.py $(WIFI_TCP_1492_SRC) gen_1492_funcs.h \
+	  ResetInflightRing DrainPendingBufferReset TcpServerFlush CircularBufferToTcpWrite \
+	  wifi_tcp_server_CloseClientSocket wifi_tcp_server_PublishAccepted \
+	  wifi_tcp_server_ConnIsCurrent WriteBufferChecked wifi_tcp_server_WriteBufferFor \
+	  wifi_tcp_server_TransmitBufferedData
+	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1492_uut.c
+	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1492_session_send.c CircularBuffer_1492_uut.c
+
+# #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
+# bound to the issuer's connection, the sweep ends once it leaves or its link
+# stops confirming, and no
+# error is queued for the next client. Reads the real source.
+.PHONY: check-1492-find-issuer-binding
+check-1492-find-issuer-binding: check_1492_find_issuer_binding.py \
+                                ../../firmware/src/services/SCPI/SCPIInterface.c \
+                                ../../firmware/src/services/wifi_services/wifi_tcp_server.c \
+                                ../../firmware/src/services/wifi_services/wifi_manager.c $(RECIPES)
+	@python3 check_1492_find_issuer_binding.py --self-test >/dev/null \
+	  || { python3 check_1492_find_issuer_binding.py --self-test; exit 1; }
+	@python3 check_1492_find_issuer_binding.py
 # #1494: nothing calls BoardData_Set(BOARDDATA_POWER_DATA, ...): every caller
 # copied the stored power struct onto itself, which a preempting power-task
 # write can lose. Scans firmware/src, comments stripped.
@@ -9297,7 +9356,9 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1492-find-issuer-binding $(STALL1492_BIN) $(SESSION1492_BIN)
+	./$(STALL1492_BIN)
+	./$(SESSION1492_BIN)
 	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
@@ -10020,7 +10081,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
