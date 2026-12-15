@@ -2383,7 +2383,9 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     // while we wait, and over USB this same task is what drains it. A plain
     // block deadlocks the two until the timeout fires, so every listing larger
     // than the idle USB buffer took exactly 10 s and reported failure.
-    if (!sd_card_manager_WaitForCompletionPumped(ticket, SCPI_SD_LIST_TIMEOUT_MS, NULL)) {
+    bool listed = false;
+    if (!sd_card_manager_WaitForCompletionPumped(ticket, SCPI_SD_LIST_TIMEOUT_MS,
+                                                 &listed)) {
         LOG_E("SD:LIST? - Operation timeout\r\n");
         /* fw#1501 r2: clears `mode` only while THIS listing's ticket holds. */
         sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);
@@ -2428,6 +2430,19 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
      * than run its success path. */
     if (!listOverTcp && UsbCdc_ReopenAbandonInCommand()) {
         result = SCPI_RES_OK;
+        goto __exit_point;
+    }
+
+    /* #1474: LIST_DIR always reports success -- a directory it could not read
+     * is its FAILED marker -- so a failure here means LIST_DIR never ran: the
+     * mount or the drive select failed, the saved file or directory name was
+     * refused, or the operation was torn down. It can no longer run either (sd_OpSignalFailed,
+     * sd_OpSignalTornDown), so no listing byte was or will be sent and the
+     * framing state needs no reconciling. Before this the reply was a blank
+     * line and no error. */
+    if (!listed) {
+        SCPI_ExecutionError(context, "SYST:STOR:SD:LISt?: nothing listed (no mount, refused or cancelled)");
+        result = SCPI_RES_ERR;
         goto __exit_point;
     }
 

@@ -122,6 +122,10 @@ def check_list(src):
     if rc is None or mark is None or rc.start() > mark.start():
         return ["LIST: the re-check must sit after the wait's timeout branch and "
                 "before the success path's `context->line_open = TRUE`"]
+    failed = re.search(r"if\s*\(\s*!\s*listed\s*\)", rest)
+    if failed is not None and failed.start() < rc.start():
+        return ["LIST: the re-check must come before the `!listed` branch (#1474), "
+                "which pushes an error: after a reopen the queue is the NEW session's"]
     br = brace_body(rest, rc.end())
     out = []
     if not re.search(r"\bresult\s*=\s*SCPI_RES_OK\s*;", br) or \
@@ -391,18 +395,22 @@ MUTANTS = [
     ("list", "re-check keyed on TCP", "if (!listOverTcp && UsbCdc_ReopenAbandonInCommand())",
      "if (listOverTcp && UsbCdc_ReopenAbandonInCommand())"),
     ("list", "re-check pushes an error",
-     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1115",
+     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1474",
      "        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n"
-     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1115"),
+     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1474"),
     ("list", "re-check marks output (the trailing CRLF)",
-     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1115",
+     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1474",
      "        context->line_open = TRUE;\n"
-     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1115"),
+     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1474"),
     ("list", "re-check falls through to the success path",
-     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1115",
-     "        result = SCPI_RES_OK;\n    }\n\n    /* #1115"),
+     "        result = SCPI_RES_OK;\n        goto __exit_point;\n    }\n\n    /* #1474",
+     "        result = SCPI_RES_OK;\n    }\n\n    /* #1474"),
     ("list", "re-check after the line is marked",
-     RECHECK + "\n    /* #1115", "\n    /* #1115"),
+     RECHECK + "\n    /* #1474", "\n    /* #1474"),
+    ("list", "re-check after the #1474 failure branch",
+     [(RECHECK + "\n    /* #1474", "\n    /* #1474"),
+      ("    /* #1115: the listing completed",
+       RECHECK + "\n    /* #1115: the listing completed")], None),
     ("wait", "loop check removed",
      "        if (pump && UsbCdc_ReopenAbandonInCommand()) {\n            pump = false;\n        }\n", ""),
     ("wait", "loop check keeps pumping",
@@ -571,7 +579,14 @@ FIX_LIST = """scpi_result_t SCPI_StorageSDListDir(scpi_t * context) {
     }
 
 """ + RECHECK + """
-    /* #1115 */
+    /* #1474 */
+    if (!listed) {
+        SCPI_ExecutionError(context, "x");
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+
+    /* #1115: the listing completed */
     context->line_open = TRUE;
     result = SCPI_RES_OK;
 __exit_point:
