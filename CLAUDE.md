@@ -101,9 +101,9 @@ in every pass. The comparison is **line-insensitive**
 (`tools/lint/cppcheck_compare.py`: strips `:line:col`, compares the multiset),
 so a line shift does not fail it but a new or duplicated finding does.
 Residual: within one file, removing one finding and adding another with the
-identical message and id nets to zero and passes. The portmacro.h
-`preprocessorErrorDirective` suppression still exists, so a future missing
-define would again be silent (narrowing it is #1309 Phase 2).
+identical message and id nets to zero and passes. `cppcheck.sh` reads
+`#error`s from a separate suppression-free pass and fails on any not waived
+`file:line` in `tools/lint/cppcheck-preproc-allow.txt` (#1309 Phase 2).
 
 ### LOG_E budget (log_budget)
 

@@ -805,8 +805,8 @@ echo "== R43 (PIN 15): drop the busy term from TryClaim, so a second session   =
 echo "==      can arm while one is running. The SCPI claim flag still works,   =="
 echo "==      so every ordinary sequence passes -- and the r21 prefilter's     =="
 echo "==      once-per-session latch silently becomes a stale answer.          =="
-if sub "$F" '    got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked();' \
-            '    got = !gSdScpiClaim;'; then
+if sub "$F" '    got = !gSdScpiClaim && !gSdOpTicketPending && !sd_card_manager_IsBusyLocked();' \
+            '    got = !gSdScpiClaim && !gSdOpTicketPending;'; then
     expect "R43 exclusivity is enforced by both terms" \
            "sd_card_manager_TryClaim no longer"
 else
