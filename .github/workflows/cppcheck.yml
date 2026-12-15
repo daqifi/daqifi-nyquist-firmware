@@ -56,6 +56,14 @@ jobs:
       - name: Check log literals are ASCII
         run: python3 tools/lint/check_log_ascii.py
 
+      # #1309 Phase 2: proves, with the gate's own flags, that a file
+      # including FreeRTOS is ANALYSED (a planted bug is reported) and that a
+      # cppcheck #error -- which drops the file from analysis -- fails the
+      # gate. The run below fails on any #error not waived file:line in
+      # tools/lint/cppcheck-preproc-allow.txt.
+      - name: cppcheck gate self-test
+        run: bash tools/lint/cppcheck.sh --self-test
+
       - name: Run cppcheck
         run: bash tools/lint/cppcheck.sh /tmp/cppcheck-current.txt
 

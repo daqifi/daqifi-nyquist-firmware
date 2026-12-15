@@ -21,6 +21,12 @@
 #   bash tools/lint/cppcheck.sh --write-baseline --force regenerate even with new findings
 #   bash tools/lint/cppcheck.sh <path>                   write findings to <path> (the CI form;
 #                                                        <path> may not be the committed baseline)
+#   bash tools/lint/cppcheck.sh --self-test              prove the gate analyses FreeRTOS-including
+#                                                        files and fails on an #error (#1309 Phase 2)
+#
+# Every mode FAILS on a cppcheck `#error` (preprocessorErrorDirective) that is
+# not waived file:line in tools/lint/cppcheck-preproc-allow.txt: cppcheck does
+# not analyse a configuration that reaches one (tools/lint/cppcheck_preproc.py).
 
 set -euo pipefail
 
@@ -29,11 +35,13 @@ cd "$(git rev-parse --show-toplevel)"
 BASELINE="tools/lint/cppcheck-baseline.txt"
 WRITE=0
 FORCE=0
+SELFTEST=0
 OUT=""
 for arg in "$@"; do
   case "$arg" in
     --write-baseline) WRITE=1 ;;
     --force) FORCE=1 ;;
+    --self-test) SELFTEST=1 ;;
     -*)
       echo "::error::unknown option: $arg (see the header of $0)" >&2
       exit 2
@@ -50,6 +58,10 @@ done
 # Validate AFTER parsing, so no combination depends on argument order.
 if [ "$WRITE" = 1 ] && [ -n "$OUT" ]; then
   echo "::error::--write-baseline and an output path are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$SELFTEST" = 1 ] && [ "$#" != 1 ]; then
+  echo "::error::--self-test takes no other argument" >&2
   exit 2
 fi
 if [ "$FORCE" = 1 ] && [ "$WRITE" != 1 ]; then
@@ -139,6 +151,80 @@ COMMON=(
 # -D__mips_hard_float=1 (see COMMON) so FreeRTOS-including files are analysed.
 ANALYSED_CONFIG=(firmware/src/config/default/driver/sdspi)
 
+# The #error guard (#1309 Phase 2): fails on any preprocessorErrorDirective not
+# waived file:line in the allowlist, and on any other way of suppressing it.
+# Writes its input minus the allowlisted lines to $2.
+PREPROC_ALLOW="tools/lint/cppcheck-preproc-allow.txt"
+preproc_guard() {
+  python3 -I tools/lint/cppcheck_preproc.py \
+    --allow "$PREPROC_ALLOW" \
+    --suppress tools/lint/cppcheck-suppress.txt \
+    --baseline "$BASELINE" \
+    --script tools/lint/cppcheck.sh \
+    "$1" "$2"
+}
+
+if [ "$SELFTEST" = 1 ]; then
+  # The guard's own logic first: pure, fast, no cppcheck.
+  python3 -I tools/lint/cppcheck_preproc.py --self-test
+  # Then the gate's REAL flags on a fixture that includes FreeRTOS through the
+  # real port headers and plants a certain bug. With COMMON the bug must be
+  # REPORTED (the file is analysed); without -D__mips_hard_float=1 the FPU
+  # #error must fire, the bug must NOT be reported (the silent skip #1309 was
+  # about), and the guard must fail on it.
+  ST_DIR="$(mktemp -d)"
+  trap 'rm -rf "$ST_DIR"' EXIT
+  cat >"$ST_DIR/selftest_freertos.c" <<'FIXTURE'
+#include "FreeRTOS.h"
+#include "task.h"
+void cppcheck_selftest_oob(void)
+{
+    int a[2];
+    a[5] = 0;
+    (void)a;
+}
+FIXTURE
+  NODEF=()
+  for f in "${COMMON[@]}"; do
+    [ "$f" = "-D__mips_hard_float=1" ] || NODEF+=("$f")
+  done
+  if [ "${#NODEF[@]}" = "${#COMMON[@]}" ]; then
+    echo "::error::self-test: COMMON no longer carries -D__mips_hard_float=1" >&2
+    exit 1
+  fi
+  ST_FAIL=0
+  st_ck() {  # st_ck NAME COND-RESULT(0 = pass)
+    if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; ST_FAIL=1; fi
+  }
+  LC_ALL=C LANG=C cppcheck "${COMMON[@]}" "$ST_DIR/selftest_freertos.c" \
+    2>"$ST_DIR/with.txt" || true
+  grep -q 'selftest_freertos.c:.*\[arrayIndexOutOfBounds\]' "$ST_DIR/with.txt"
+  st_ck "a FreeRTOS-including file is analysed with the gate's flags" $?
+  grep -q "\[preprocessorErrorDirective\]" "$ST_DIR/with.txt" && R=1 || R=0
+  st_ck "no #error fires with the gate's flags" $R
+  RC=0
+  preproc_guard "$ST_DIR/with.txt" "$ST_DIR/with.out" 2>/dev/null || RC=$?
+  st_ck "the guard passes the gate's flags (exit $RC)" "$RC"
+  LC_ALL=C LANG=C cppcheck "${NODEF[@]}" "$ST_DIR/selftest_freertos.c" \
+    2>"$ST_DIR/without.txt" || true
+  grep -q "portmacro.h:[0-9]*:[0-9]*: .*\[preprocessorErrorDirective\]" \
+    "$ST_DIR/without.txt"
+  st_ck "without the define the FPU #error fires" $?
+  grep -q 'selftest_freertos.c:.*\[arrayIndexOutOfBounds\]' \
+    "$ST_DIR/without.txt" && R=1 || R=0
+  st_ck "... and the file is silently NOT analysed (the #1309 hazard)" $R
+  RC=0
+  preproc_guard "$ST_DIR/without.txt" "$ST_DIR/without.out" 2>/dev/null || RC=$?
+  [ "$RC" = 1 ] && R=0 || R=1
+  st_ck "... and the guard FAILS it (exit $RC)" $R
+  if [ "$ST_FAIL" = 0 ]; then
+    echo "cppcheck.sh --self-test: PASS"
+  else
+    echo "cppcheck.sh --self-test: FAIL"
+  fi
+  exit "$ST_FAIL"
+fi
+
 # `if !` so set -e doesn't abort on cppcheck failure; we want to surface
 # cppcheck's own error output (which goes to TMP_OUT via stderr) before
 # exiting, otherwise CI just shows "step failed" with no diagnostic.
@@ -162,7 +248,14 @@ if ! LC_ALL=C LANG=C cppcheck "${COMMON[@]}" \
 fi
 cat "$TMP_CFG" >>"$TMP_OUT"
 
-LC_ALL=C sort "$TMP_OUT" >"$SORTED_OUT"
+TMP_GUARD="$(mktemp)"
+trap 'rm -f "$TMP_OUT" "$SORTED_OUT" "$TMP_CFG" "$TMP_GUARD"' EXIT
+if ! preproc_guard "$TMP_OUT" "$TMP_GUARD"; then
+  echo "::error::cppcheck reached an #error: a file was not analysed (see above)" >&2
+  exit 1
+fi
+
+LC_ALL=C sort "$TMP_GUARD" >"$SORTED_OUT"
 
 case "$MODE" in
   check)

@@ -1,0 +1,17 @@
+# cppcheck `#error` allowlist (#1309 Phase 2), read by cppcheck_preproc.py.
+#
+# When cppcheck reaches an `#error` it drops that configuration of the file,
+# and if it was the only one the file is NOT ANALYSED. cppcheck.sh therefore
+# FAILS on every `preprocessorErrorDirective` unless its `path:LINE` is listed
+# here (the path exactly as cppcheck prints it). Each entry needs its reason in
+# a comment DIRECTLY above it; one comment authorises one entry. An entry that
+# no longer fires also fails, so a stale waiver cannot re-bless a future
+# #error at the same place.
+#
+# This is the ONLY way to waive the id: suppressing it in
+# cppcheck-suppress.txt, with a --suppress in cppcheck.sh, or by recording it
+# in the baseline all fail the gate.
+#
+# Empty since #1309 Phase 2: with -D__mips_hard_float=1 (cppcheck.sh COMMON)
+# no #error fires anywhere in the analysed tree, which made the old whole-file
+# portmacro.h suppression dead.
