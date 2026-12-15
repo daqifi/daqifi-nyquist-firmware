@@ -14,6 +14,13 @@
 #include "DIO.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "Util/TestHooks.h"
+
+#if !HOOK_DIO_PROBE()
+#if (DIO_PROBE_ENABLE_MASK) != 0u
+#error "DIO_PROBE_ENABLE_MASK selects probes, but DAQIFI_HOOK_DIO_PROBE=0 leaves the probe code out"
+#endif
+#else
 
 /* ---- globals ---- */
 
@@ -309,3 +316,5 @@ void DioProbe_GetSlot(uint8_t probeId, DioProbeSlot_t* out) {
     taskEXIT_CRITICAL();
     *out = tmp;
 }
+
+#endif /* HOOK_DIO_PROBE() */
