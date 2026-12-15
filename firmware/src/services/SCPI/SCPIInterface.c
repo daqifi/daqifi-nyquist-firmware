@@ -10894,8 +10894,14 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         (unsigned)ENCODER_BUFFER_MIN, (unsigned)MIN_AIN_SAMPLE_COUNT,
         (unsigned)MAX_AIN_SAMPLE_COUNT);
 
+    /* #1486: empty when the command that sets a pattern is not in the image. */
+#if HOOK_TEST_PATTERN()
+#define CAP_TEST_PATTERNS "0,1,2,3,4,5,6"
+#else
+#define CAP_TEST_PATTERNS ""
+#endif
     scpi_printf(context,
-        "\"test_patterns\":[0,1,2,3,4,5,6],\"extensions\":{}},");
+        "\"test_patterns\":[" CAP_TEST_PATTERNS "],\"extensions\":{}},");
 
     /* ---- storage ----
      * Client cares about: can I write files, what filesystems do
