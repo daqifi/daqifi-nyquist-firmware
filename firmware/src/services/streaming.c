@@ -2074,6 +2074,15 @@ static size_t Streaming_UsbWrite(const char* buf, size_t len) {
     return UsbCdc_WriteToBuffer(NULL, buf, len);
 }
 
+/* #1425: may the encoder wait for room in the USB ring? Only when USB is the
+ * session's one output. INTerface 0 with SD logging on writes to both, and
+ * waiting for a host that does not read cost the recording most of its samples.
+ * sdExpected is the session latch, not the SD ring's current room: a ring that
+ * is full for a moment must not turn the waiting back on. */
+static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpected) {
+    return (active == StreamingInterface_USB) && !sdExpected;
+}
+
 /* #486 — distinguish "shutdown-initiated abort" from "true 10 s output
  * timeout" in the caller.  Pass-3 used `==0` for both and disambiguated
  * with an IsEnabled re-read at the call site; pass-5 Qodo /improve
@@ -4735,14 +4744,14 @@ void streaming_Task(void) {
             // Now we call UsbCdc_WriteToBuffer unconditionally when USB is in
             // the active set; its own pre-check returns 0 on no-space, and
             // we count that as a drop.
-            if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_USB) {
+            if (Streaming_UsbMayWait(pRunTimeStreamConf->ActiveInterface,
+                                     gSdExpectedThisSession)) {
                 // #520 backpressure (solo USB): block the encoder on a full USB
                 // ring so the sample pool absorbs the burst (single drop point =
                 // pool exhaustion), bounded by WriteWithRetry's 10 s
                 // dead-interface timeout.  Same fix as the solo-WiFi path above.
-                // UsbAndSd is intentionally left on the per-output no-retry drop
-                // (below) — multi-output backpressure pacing is a separate
-                // ticket (SD would pace USB).
+                // With SD recording too (UsbAndSd, or USB with SD logging on,
+                // #1425) USB takes the per-output no-retry drop below.
                 size_t usbWr = Streaming_WriteWithRetry(
                     Streaming_UsbWrite, buffer, packetSize, usbCap);
                 if (usbWr == STREAM_WRITE_RETURN_TIMEOUT) {
@@ -4762,7 +4771,8 @@ void streaming_Task(void) {
                     pktFate = PKT_FATE_WRITTEN;
                 }
                 // else: STOPPED (stop-abort) -- pktFate stays NONE (#1390).
-            } else if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd) {
+            } else if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_USB ||
+                       pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd) {
                 // Multi-output: keep per-output all-or-nothing drop (unchanged —
                 // SD path below already backpressures via WriteWithRetry).
                 if (Streaming_UsbWrite((const char*)buffer, packetSize) == packetSize) {

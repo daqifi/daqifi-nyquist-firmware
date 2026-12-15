@@ -2275,6 +2275,15 @@ $(SESSION1492_BIN): test_1492_session_send.c test_framework.h splice_c_funcs.py 
 	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1492_uut.c
 	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1492_session_send.c CircularBuffer_1492_uut.c
 
+# #1425: USB never holds up a session that also records to SD. Compiles the USB
+# write block out of streaming.c and runs every output / SD state.
+.PHONY: check-1425-usb-sd
+check-1425-usb-sd: check_1425_usb_never_blocks_sd.py \
+                   ../../firmware/src/services/streaming.c $(RECIPES)
+	@python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1425_usb_never_blocks_sd.py ../../firmware/src/services/streaming.c
+
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
 # stops confirming, and no
@@ -9356,7 +9365,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1492-find-issuer-binding $(STALL1492_BIN) $(SESSION1492_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1492-find-issuer-binding check-1425-usb-sd $(STALL1492_BIN) $(SESSION1492_BIN)
 	./$(STALL1492_BIN)
 	./$(SESSION1492_BIN)
 	./$(POWERSET1481_BIN)
