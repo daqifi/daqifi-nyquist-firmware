@@ -145,6 +145,7 @@ int main(void) {
                           "%u Hz at %u refused", hz, clocks[k]);
                     break;
                 }
+                CHECK(hz <= clocks[k] / 2, "%u Hz is under two ticks, accepted", hz);
                 uint32_t n = pr3 + 1, real = clocks[k] / prescaler / n;
                 CHECK(running && real >= hz && (uint64_t)clocks[k] / prescaler < (uint64_t)hz * (n + 1),
                       "%u Hz gives %u", hz, real);
@@ -183,6 +184,10 @@ int main(void) {
     CHECK(DUTY(0, 101) < 0 && DUTY(16, 5) < 0 && FREQ(16, 1000) < 0 && FREQ(0, 0) < 0,
           "out of range accepted");
     CHECK(FREQ(0, DIO_PwmMinFrequencyHz() - 1) == -222, "below the floor accepted");
+    /* The HAL refuses it on its own too, not only behind the SCPI check. */
+    uint8_t ch = 0;
+    CHECK(DIO_PWMFrequencySet(DIO_PwmMinFrequencyHz() - 1, &ch) == DIO_PWM_FREQUENCY_RANGE,
+          "the HAL accepts a period over 16 bits");
     CHECK(writes == before && runtime.DIOChannels.Data[0].PwmDutyCycle == 40, "changed");
     CHECK(FREQ(15, 1000) == 0, "any channel may name the shared frequency");
     CHECK(FREQ(0, DIO_PwmMinFrequencyHz()) == 0, "the floor itself refused");
