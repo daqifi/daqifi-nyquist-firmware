@@ -360,12 +360,14 @@ bool daqifi_settings_CalIsIdentity(const AInRuntimeArray* channelRuntimeConfig) 
  *
  * Bounded at three attempts rather than looping: this runs on a SCPI query
  * path, and an unbounded retry would turn a contended moment into a stall.
- * ⚠ On exhaustion it reports NONE, which is the UNDERSTATING direction -- a
- * client reading "none" treats the readings as uncalibrated and distrusts
- * absolute accuracy, which is safe. The alternative, naming a bank, is a false
- * provenance claim, and false provenance is the whole thing #908 exists to
- * prevent. Three consecutive races needs three load completions inside three
- * short scans; the fallback exists to be correct, not because it is expected.
+ * ⚠ On exhaustion it reports UNKNOWN, not NONE (#908 r10; the comment at that
+ * return gives the reasoning). NONE is a positive claim -- every channel is
+ * identity -- so reporting it after failing to look would tell a client to
+ * discard real calibration, and exhaustion happens precisely while a bank load
+ * is in flight. Naming a bank instead would be a false provenance claim, which
+ * is the whole thing #908 exists to prevent. Three consecutive races needs
+ * three load completions inside three short scans; the fallback exists to be
+ * correct, not because it is expected.
  */
 DaqifiCalSource daqifi_settings_GetCalSource(const AInRuntimeArray* channelRuntimeConfig) {
     for (uint8_t attempt = 0; attempt < 3u; attempt++) {
@@ -373,7 +375,7 @@ DaqifiCalSource daqifi_settings_GetCalSource(const AInRuntimeArray* channelRunti
          * priority 7; a bank load runs at priority 2. Spinning here would be a
          * priority inversion -- the writer we are waiting for cannot run,
          * every attempt observes the same odd generation, and a SUSPENDED load
-         * would turn real calibration into a permanent `none`. One tick is
+         * would turn real calibration into a permanent `unknown`. One tick is
          * enough: the writer only needs to be scheduled, and the whole bound
          * is 2 ticks on a query path. */
         if (attempt > 0u) {
