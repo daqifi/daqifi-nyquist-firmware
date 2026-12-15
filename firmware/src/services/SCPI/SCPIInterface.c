@@ -11924,7 +11924,7 @@ static const scpi_command_t scpi_commands[] = {
      * write can never take the arm), so the write-failure accounting paths
      * can be regression-tested without running the card out of space. Ships
      * in every build, same as SYST:STR:BENCHmark above; see SCPIStorageSD.c. */
-    {.pattern = "SYSTem:STORage:SD:FAILNext", .callback = SCPI_StorageSDFailNextSet, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:STORage:SD:FAILNext", .callback = SCPI_StorageSDFailNextSet, .tag = SCPI_MAXP(2),},
     {.pattern = "SYSTem:STORage:SD:FAILNext?", .callback = SCPI_StorageSDFailNextGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STORage:SD:DELete", .callback = SCPI_StorageSDDelete, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:STORage:SD:FORmat", .callback = SCPI_StorageSDFormat, .tag = SCPI_MAXP(0),},

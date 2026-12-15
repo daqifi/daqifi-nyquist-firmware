@@ -166,6 +166,9 @@ static bool gFailNextSessionWrite = false;
  * pinned by check_1422_remount_step.py). Nothing here arms it. */
 static void sd_FailNextCardDropAfterWrite(uint32_t written) { (void)written; }
 
+/* #1526: FAILNext 5 holds a write before it is issued. Nothing here arms it. */
+static void sd_FailNextHoldWrite(uint32_t writing) { (void)writing; }
+
 /* #1445: the real SDCardWrite reports every byte that landed, so a close that
  * loses them can count them. This records what it was told; the tail checks a
  * write reports once and an injected failure reports nothing. What the helper
