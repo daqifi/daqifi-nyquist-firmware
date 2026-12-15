@@ -25,6 +25,7 @@
 #include "services/DaqifiPB/NanoPB_Encoder.h"
 //#include "Util/StringFormatters.h"
 #include "Util/SpiBusHealth.h"
+#include "Util/TestHooks.h"   /* #1486: HOOK_X() build switches */
 #include "Util/AdcDiagStale.h"
 #include "app_freertos.h"   /* #589 app_SDCard_SpiOwnedByWifi (reaches here
                               * transitively via PowerApi.h -> definitions.h;
@@ -2429,6 +2430,7 @@ static scpi_result_t SCPI_GetBQRegisters(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_BQ_ILIM()
 /**
  * SCPI Callback: Set BQ24297 ILIM (input current limit)
  * Command: SYSTem:POWer:BQ:ILIM <value>
@@ -2482,7 +2484,9 @@ static scpi_result_t SCPI_SetBQILim(scpi_t * context) {
     scpi_printf(context, "ILIM=%d HIZ=%d Readback=0x%02X OK\r\n", actual, hiz, readback);
     return SCPI_RES_OK;
 }
+#endif
 
+#if HOOK_BQ_DPDM()
 /**
  * SCPI Callback: Force DPDM detection
  * Command: SYSTem:POWer:BQ:DPDM
@@ -2553,6 +2557,7 @@ static scpi_result_t SCPI_ForceDPDM(scpi_t * context) {
              vbusStr[vbusStat], vbusStat, reg8);
     return SCPI_RES_OK;
 }
+#endif
 
 /**
  * SCPI Callback: Clear accumulated BQ24297 faults
@@ -2736,6 +2741,7 @@ static scpi_result_t SCPI_GetBQDiagnostics(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_TEST_PATTERN()
 static scpi_result_t SCPI_SetTestPattern(scpi_t * context) {
     int32_t pattern;
     if (!SCPI_ParamInt32(context, &pattern, TRUE)) {
@@ -2753,7 +2759,9 @@ static scpi_result_t SCPI_GetTestPattern(scpi_t * context) {
     SCPI_ResultInt32(context, (int32_t)Streaming_GetTestPattern());
     return SCPI_RES_OK;
 }
+#endif
 
+#if HOOK_STREAM_BENCHMARK()
 static scpi_result_t SCPI_SetBenchmarkMode(scpi_t * context) {
     int32_t val;
     if (!SCPI_ParamInt32(context, &val, TRUE)) return SCPI_RES_ERR;
@@ -2773,7 +2781,7 @@ static scpi_result_t SCPI_SetBenchmarkMode(scpi_t * context) {
      * session running with a benchmark-only rate while reporting itself as a
      * normal capped session. Refusing in the transition window costs nothing
      * -- SYST:STR:THRoughput restores the mode through
-     * Streaming_SetBenchmarkMode directly, not through this callback. */
+     * Streaming_TestModeRestore (#1504), not through this callback. */
     /* Test and store in ONE critical section. The `||` above closes the window
      * on START's side; this closes it on THIS side. Without it the sequence
      * inverts: this task reads the flags as idle, a START on the OTHER SCPI
@@ -2803,6 +2811,7 @@ static scpi_result_t SCPI_GetBenchmarkMode(scpi_t * context) {
     SCPI_ResultInt32(context, (int32_t)Streaming_GetBenchmarkMode());
     return SCPI_RES_OK;
 }
+#endif
 
 /**
  * Self-contained throughput benchmark.
@@ -2889,6 +2898,35 @@ static scpi_result_t SCPI_RefuseSessionStartBusy(scpi_t * context,
           "in flight. Retry.", what);
     SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     return SCPI_RES_ERR;
+}
+
+/* #1506: no session starts while an iperf2 run is active -- the mirror of
+ * Iperf2_RefuseIfStreaming, which refuses every iperf2 start while a session
+ * is live.
+ *
+ * CALL IT WITH THE SESSION-START CLAIM HELD. While it is held the #1358
+ * dispatch gate refuses every SYST:WIFI:IPERF:* command (all untagged), and an
+ * iperf2 command already in its callback is counted in flight, so the claim is
+ * BUSY. No run can therefore begin between this read and the session arming.
+ *
+ * NOT COVERED: the end of a run. Iperf2_IsActive() reads false as soon as the
+ * run ends, but the WiFi hard reset that follows it (MaybeAutoReset, on by
+ * default) is queued and runs later on the WifiTask, so a session started in
+ * that short window can still lose its WiFi to the reset. The same holds for
+ * every other queued WiFi teardown (LAN:APPLY, LAN:HRESet, the HIF-layer
+ * reset).
+ *
+ * Every session, not only a WiFi one, so the pair is symmetric:
+ * Iperf2_RefuseIfStreaming refuses whatever the interface, and an SD session
+ * shares SPI4 with the WINC as well. */
+static bool SCPI_RefuseSessionStartIfIperf(scpi_t * context, const char *what) {
+    if (!Iperf2_IsActive()) {
+        return false;
+    }
+    LOG_E("%.40s refused (#1506): an iperf2 run is active. "
+          "SYST:WIFI:IPERF:STOP first.", what);
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+    return true;
 }
 
 /* --- #850: the session-start claim runner ---------------------------------
@@ -3016,6 +3054,10 @@ static scpi_result_t SCPI_RunSessionStartClaimed(scpi_t * context,
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, what);
     }
+    if (SCPI_RefuseSessionStartIfIperf(context, what)) {
+        Streaming_EndSessionStart();
+        return SCPI_RES_ERR;
+    }
     scpi_result_t result = body(context, stopGenPinned, stopActivePinned);
     Streaming_EndSessionStart();
     return result;
@@ -3094,8 +3136,8 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
     // SYST:STR:START reuses cfg->Frequency, so leaving the bench rate behind
     // would silently become the next stream's rate (Qodo #521, same class as
     // the WiFi finder).
-    uint32_t savedBenchmark = Streaming_GetBenchmarkMode();
-    uint32_t savedPattern = Streaming_GetTestPattern();
+    StreamingTestMode savedTestMode;            // #1504: mode, pattern AND forced flag
+    Streaming_TestModeSave(&savedTestMode);
     uint64_t savedFrequency = StreamFreq_Get(pStreamCfg);   // Frequency is uint64_t — no truncation
     uint32_t savedClockPeriod = pStreamCfg->ClockPeriod;
     /* #730/#733: this path restores ClockPeriod below, so the rate-configured
@@ -3146,8 +3188,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_ElementSize(ec),
                                      false)) {
-            Streaming_SetBenchmarkMode(savedBenchmark);
-            Streaming_SetTestPattern(savedPattern);
+            Streaming_TestModeRestore(&savedTestMode);
             StreamFreq_Set(pStreamCfg, savedFrequency);     // no-op here (poke is later), kept for consistency
             pStreamCfg->ClockPeriod = savedClockPeriod;
             Streaming_RestoreRateConfigured(savedRateConfigured);   /* #730 */
@@ -3300,8 +3341,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
              * it. */
             pStreamCfg->IsEnabled = false;
         }
-        Streaming_SetBenchmarkMode(savedBenchmark);
-        Streaming_SetTestPattern(savedPattern);
+        Streaming_TestModeRestore(&savedTestMode);
         StreamFreq_Set(pStreamCfg, savedFrequency);
         pStreamCfg->ClockPeriod = savedClockPeriod;
         /* #730/#733 Qodo: Streaming_Start may already have marked the rate
@@ -3395,8 +3435,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
     SCPI_ClearStreamingOperBits(pStreamCfg);
 
     // Restore previous state
-    Streaming_SetBenchmarkMode(savedBenchmark);
-    Streaming_SetTestPattern(savedPattern);
+    Streaming_TestModeRestore(&savedTestMode);
     StreamFreq_Set(pStreamCfg, savedFrequency);
     pStreamCfg->ClockPeriod = savedClockPeriod;
     Streaming_RestoreRateConfigured(savedRateConfigured);   /* #730 */
@@ -4271,8 +4310,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // and a later no-argument SYST:STR:START reuses cfg->Frequency — so without
     // restoring, the finder (a query!) would silently leave the last probed
     // rate as the next stream's rate (Qodo #521 correctness bug).
-    uint32_t savedBenchmark = Streaming_GetBenchmarkMode();
-    uint32_t savedPattern = Streaming_GetTestPattern();
+    StreamingTestMode savedTestMode;            // #1504: mode, pattern AND forced flag
+    Streaming_TestModeSave(&savedTestMode);
     uint64_t savedFrequency = StreamFreq_Get(cfg);      // Frequency is uint64_t — no truncation
     uint32_t savedClockPeriod = cfg->ClockPeriod;
     bool savedRateConfigured = Streaming_IsRateConfigured();   /* #730, see above */
@@ -4326,8 +4365,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_ElementSize(ec),
                                      false)) {
-            Streaming_SetBenchmarkMode(savedBenchmark);
-            Streaming_SetTestPattern(savedPattern);
+            Streaming_TestModeRestore(&savedTestMode);
             RestoreSdMode(savedSdMode);
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
             return SCPI_RES_ERR;
@@ -4498,8 +4536,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // false here (FindMeasureStep stops streaming each step); Frequency/
     // ClockPeriod are restored so the finder leaves no side effect on a
     // subsequent no-arg SYST:STR:START (Qodo #521).
-    Streaming_SetBenchmarkMode(savedBenchmark);
-    Streaming_SetTestPattern(savedPattern);
+    Streaming_TestModeRestore(&savedTestMode);
     StreamFreq_Set(cfg, savedFrequency);
     cfg->ClockPeriod = savedClockPeriod;
     Streaming_RestoreRateConfigured(savedRateConfigured);   /* #730 */
@@ -4795,7 +4832,11 @@ static scpi_result_t SCPI_Iperf2_TxBlast(scpi_t * context) {
     int32_t port, duration_sec;
     if (!SCPI_ParamInt32(context, &port, TRUE)) return SCPI_RES_ERR;
     if (!SCPI_ParamInt32(context, &duration_sec, TRUE)) return SCPI_RES_ERR;
-    if (port <= 0 || port > 65535 || duration_sec <= 0) {
+    /* #1506: the 3600 s ceiling is checked here as well as in
+     * Iperf2_StartTxBlast (IPERF2_MAX_DURATION_S), so an over-long duration
+     * answers -222 like the client commands (Iperf2_ParseClientArgs), not the
+     * -200 the module's refusal used to turn into. */
+    if (port <= 0 || port > 65535 || duration_sec <= 0 || duration_sec > 3600) {
         SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
         return SCPI_RES_ERR;
     }
@@ -7559,6 +7600,10 @@ static scpi_result_t SCPI_StartStreaming(scpi_t * context) {
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, "SYSTem:STReam:START");
     }
+    if (SCPI_RefuseSessionStartIfIperf(context, "SYSTem:STReam:START")) {
+        Streaming_EndSessionStart();
+        return SCPI_RES_ERR;
+    }
     scpi_result_t result = SCPI_StartStreamingClaimed(context, freq,
                                                       freqProvided,
                                                       stopGenPinned,
@@ -8745,6 +8790,7 @@ scpi_result_t SCPI_GetSerialNumber(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_FORCE_5V5()
 scpi_result_t SCPI_Force5v5PowerStateSet(scpi_t * context) {
     tBoardRuntimeConfig * pBoardRuntimeConfig = BoardRunTimeConfig_Get(
             BOARDRUNTIMECONFIG_ALL_CONFIG);
@@ -8768,6 +8814,7 @@ scpi_result_t SCPI_Force5v5PowerStateSet(scpi_t * context) {
     Power_Write();
     return SCPI_RES_OK;
 }
+#endif
 
 //scpi_result_t SCPI_GetFreeRtosStats(scpi_t * context)
 //{
@@ -9749,6 +9796,7 @@ static scpi_result_t SCPI_GetStackStats(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_DIO_PROBE()
 // =============================================================================
 // DIO Debug Probe SCPI Callbacks
 // =============================================================================
@@ -9886,6 +9934,7 @@ static scpi_result_t SCPI_DioProbeList(scpi_t * context) {
     }
     return SCPI_RES_OK;
 }
+#endif
 
 static scpi_result_t SCPI_WincGateQ(scpi_t * context) {
     int status = 0;
@@ -10845,8 +10894,14 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         (unsigned)ENCODER_BUFFER_MIN, (unsigned)MIN_AIN_SAMPLE_COUNT,
         (unsigned)MAX_AIN_SAMPLE_COUNT);
 
+    /* #1486: empty when the command that sets a pattern is not in the image. */
+#if HOOK_TEST_PATTERN()
+#define CAP_TEST_PATTERNS "0,1,2,3,4,5,6"
+#else
+#define CAP_TEST_PATTERNS ""
+#endif
     scpi_printf(context,
-        "\"test_patterns\":[0,1,2,3,4,5,6],\"extensions\":{}},");
+        "\"test_patterns\":[" CAP_TEST_PATTERNS "],\"extensions\":{}},");
 
     /* ---- storage ----
      * Client cares about: can I write files, what filesystems do
@@ -11321,8 +11376,12 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:POWer:AUTOOn:SAVE", .callback = SCPI_SaveAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:AUTOOn:LOAD", .callback = SCPI_LoadAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:BQ:REGisters?", .callback = SCPI_GetBQRegisters, .tag = SCPI_MAXP(0),},
+#if HOOK_BQ_ILIM()
     {.pattern = "SYSTem:POWer:BQ:ILIM", .callback = SCPI_SetBQILim, .tag = SCPI_MAXP(1),},
+#endif
+#if HOOK_BQ_DPDM()
     {.pattern = "SYSTem:POWer:BQ:DPDM", .callback = SCPI_ForceDPDM, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:POWer:BQ:DIAGnostics?", .callback = SCPI_GetBQDiagnostics, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:BQ:FAULT:CLEar", .callback = SCPI_ClearBQFaults, .tag = SCPI_MAXP(0),},
     // OTG commands disabled - OTG mode is managed automatically by the power system
@@ -11331,7 +11390,9 @@ static const scpi_command_t scpi_commands[] = {
     // Manual control could be enabled in future if needed for testing
     // {.pattern = "SYSTem:POWer:OTG?", .callback = SCPI_GetOTGMode,},
     // {.pattern = "SYSTem:POWer:OTG", .callback = SCPI_SetOTGMode,},
+#if HOOK_FORCE_5V5()
     {.pattern = "SYSTem:FORce5V5POWer:STATe", .callback = SCPI_Force5v5PowerStateSet, .tag = SCPI_MAXP(1),},
+#endif
 
     // DIO
     {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
@@ -11580,10 +11641,14 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STReam:CONSumer:GRACe?", .callback = SCPI_GetTransportGrace, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STReam:LOSS:GRACe", .callback = SCPI_SetLossGrace, .tag = SCPI_MAXP(1),},  // #450
     {.pattern = "SYSTem:STReam:LOSS:GRACe?", .callback = SCPI_GetLossGrace, .tag = SCPI_MAXP(0),},
+#if HOOK_TEST_PATTERN()
     {.pattern = "SYSTem:STReam:TEST:PATtern", .callback = SCPI_SetTestPattern, .tag = SCPI_MAXP(1),}, // 0=off, 1=counter, 2=midscale, 3=fullscale, 4=walking, 5=triangle, 6=sine
     {.pattern = "SYSTem:STReam:TEST:PATtern?", .callback = SCPI_GetTestPattern, .tag = SCPI_MAXP(0),},
+#endif
+#if HOOK_STREAM_BENCHMARK()
     {.pattern = "SYSTem:STReam:BENCHmark", .callback = SCPI_SetBenchmarkMode, .tag = SCPI_MAXP(1),}, // 0=normal, 1=nocap, 2=pipeline (skip ADC)
     {.pattern = "SYSTem:STReam:BENCHmark?", .callback = SCPI_GetBenchmarkMode, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // <freq>,<duration_sec> — self-contained benchmark
     {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
     // #377 iperf2 wire-rate benchmarks (TCP + UDP).  Refuse if streaming.
@@ -11653,6 +11718,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:PROTect?", .callback = SCPI_StorageSDProtectGet, .tag = SCPI_MAXP(0),},  /* #1217 */
     {.pattern = "SYSTem:STORage:SD:INFO?", .callback = SCPI_StorageSDInfo, .tag = SCPI_MAXP(0),},
     // DIO debug probe framework
+#if HOOK_DIO_PROBE()
     {.pattern = "SYSTem:DIOProbe:MODE", .callback = SCPI_DioProbeModeSet, .tag = SCPI_MAXP(2),},
     {.pattern = "SYSTem:DIOProbe:MODE?", .callback = SCPI_DioProbeModeGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIOProbe:ROUTe", .callback = SCPI_DioProbeMap, .tag = SCPI_MAXP(3),},
@@ -11660,6 +11726,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DIOProbe:CLEar:ALL", .callback = SCPI_DioProbeClearAll, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIOProbe:PIPELine", .callback = SCPI_DioProbePipeline, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIOProbe:LIST?", .callback = SCPI_DioProbeList, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:WINC:GATE?", .callback = SCPI_WincGateQ, .tag = SCPI_MAXP(0),},
     // FreeRTOS
     //{.pattern = "SYSTem:OS:Stats?",           .callback = SCPI_GetFreeRtosStats,},

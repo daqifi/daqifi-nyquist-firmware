@@ -36,6 +36,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "../config/default/peripheral/gpio/plib_gpio.h"
+#include "../Util/TestHooks.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,6 +73,7 @@ typedef struct {
 #define DIO_PROBE_ENABLE_MASK 0x0000u
 #endif
 
+#if HOOK_DIO_PROBE()
 /* ---- globals (defined in DioProbe.c) ---- */
 
 /*! Fast-path gate. When false, all probe calls short-circuit after
@@ -188,6 +190,18 @@ static inline void DioProbe_PulseEnd(uint8_t probeId) {
 static inline void DioProbe_PulseStart(uint8_t probeId) {
     DioProbe_Toggle(probeId);
 }
+
+#else   /* #1486: no probe code in this image, so no channel is ever owned */
+static inline void DioProbe_Init(void) { }
+static inline void DioProbe_Toggle(uint8_t probeId) { (void)probeId; }
+static inline void DioProbe_PulseStart(uint8_t probeId) { (void)probeId; }
+static inline void DioProbe_PulseEnd(uint8_t probeId) { (void)probeId; }
+static inline bool DioProbe_IsChannelOwned(uint8_t channel) {
+    (void)channel;
+    return false;
+}
+static inline uint32_t DioProbe_FilterReadMask(uint32_t mask) { return mask; }
+#endif  /* HOOK_DIO_PROBE() */
 
 /* ---- ad-hoc compile-time macros ----
  *

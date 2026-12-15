@@ -217,8 +217,8 @@ def self_test():
          '        if (arm != SD_WRITE_ARM_NONE) {'),
         ('M plain seq second writer', 'mgr', 'uint32_t sd_card_manager_GetPlainArmSeq(void) {',
          'uint32_t sd_card_manager_GetPlainArmSeq(void) {\n    gSdPlainArmSeq = gSdWriteArmSeq;'),
-        ('M second writer', 'mgr', 'bool sd_card_manager_GetLastOperationResult(void) {',
-         'bool sd_card_manager_GetLastOperationResult(void) {\n    gSdSessionEndGen = 0U;'),
+        ('M second writer', 'mgr', 'bool sd_card_manager_StartupDiskFull(void) {',
+         'bool sd_card_manager_StartupDiskFull(void) {\n    gSdSessionEndGen = 0U;'),
     ]
     for label, which, old, new in mutants:
         src = scpi if which == 'scpi' else mgr

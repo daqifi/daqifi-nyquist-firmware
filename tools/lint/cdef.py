@@ -951,6 +951,57 @@ def directive_lines(src, name):
             if _in_directive(view.matchmask, m.start())]
 
 
+_HOOK_ROW = r'[ \t]*\{\s*\.pattern\s*=\s*"[^{}\n]*\},[ \t]*\n'
+_HOOK_ROWS = re.compile(
+    r"^([ \t]*#[ \t]*if[ \t]+HOOK_[A-Z0-9_]+\(\)[ \t]*\n)"
+    r"((?:[ \t]*\n|%s)*%s(?:[ \t]*\n|%s)*)"
+    r"([ \t]*#[ \t]*endif[ \t]*)$" % (_HOOK_ROW, _HOOK_ROW, _HOOK_ROW), re.M)
+
+
+def open_hook_rows(text):
+    """`text` with each `#if HOOK_X()` ... `#endif` around command-table rows
+    blanked, offsets and newlines kept (#1486, Util/TestHooks.h).
+
+    For a reader of the command table, which then sees every row as if each
+    hook were on. That covers the other builds too: a hook that is off only
+    REMOVES rows. It holds only because the form is this narrow -- a plain
+    call, one or more complete `{.pattern = "...", ...},` lines, no #else. A
+    negated switch or an #else would ADD a row, and a NULL terminator inside
+    would leave the off build's table without one. Anything else is left in
+    place for the caller to refuse. Give it text with comments blanked."""
+    def blank(s):
+        return re.sub(r"[^\n]", " ", s)
+    return _HOOK_ROWS.sub(lambda m: blank(m.group(1)) + m.group(2) +
+                          blank(m.group(3)), text)
+
+
+_HOOK_A = '    {.pattern = "SYST:A", .callback = A, .tag = SCPI_MAXP(0),},\n'
+_HOOK_B = '    {.pattern = "SYST:B?", .callback = B,},\n'
+_HOOK_CASES = [     # (why, text, whether every directive is blanked)
+    ("one row", "#if HOOK_X()\n" + _HOOK_A + "#endif\n", True),
+    ("two rows and a blank line", "#if HOOK_X()\n" + _HOOK_A + "  \n" +
+     _HOOK_B + "#endif\n", True),
+    ("two switches in a row", "#if HOOK_X()\n" + _HOOK_A + "#endif\n"
+     "#if HOOK_Y()\n" + _HOOK_B + "#endif\n", True),
+    ("an #else", "#if HOOK_X()\n" + _HOOK_A + "#else\n" + _HOOK_B +
+     "#endif\n", False),
+    ("a negated switch", "#if !HOOK_X()\n" + _HOOK_A + "#endif\n", False),
+    ("a switch that is not called", "#if HOOK_X\n" + _HOOK_A + "#endif\n",
+     False),
+    ("two switches in one #if", "#if HOOK_X() || HOOK_Y()\n" + _HOOK_A +
+     "#endif\n", False),
+    ("any other #if", "#if 1\n" + _HOOK_A + "#endif\n", False),
+    ("no row inside", "#if HOOK_X()\n#endif\n", False),
+    ("the terminator inside", "#if HOOK_X()\n" + _HOOK_A +
+     "    {.pattern = NULL, .callback = A,},\n#endif\n", False),
+    ("a row split by the #endif", '#if HOOK_X()\n    {.pattern = "SYST:A",\n'
+     "#endif\n    .callback = A,},\n", False),
+    ("a macro inside", "#if HOOK_X()\n    ROWS,\n" + _HOOK_A + "#endif\n",
+     False),
+    ("no #endif", "#if HOOK_X()\n" + _HOOK_A, False),
+]
+
+
 RawOccurrence = namedtuple("RawOccurrence", "offset line joined_offset")
 
 
@@ -2567,16 +2618,27 @@ def self_test():
             bad.append("compiler_view: %s: expected %s, got %s"
                        % (why, expect, got))
 
+    for why, src, opened in _HOOK_CASES:
+        got = open_hook_rows(src)
+        if ("#" not in got) != opened:
+            bad.append("open_hook_rows: %s: expected %s"
+                       % (why, "opened" if opened else "left in place"))
+        if len(got) != len(src) or [i for i, ch in enumerate(got) if ch == "\n"
+                                    ] != [i for i, ch in enumerate(src)
+                                          if ch == "\n"]:
+            bad.append("open_hook_rows: %s: offsets moved" % why)
+
     accounting_bad, accounting_ran = _accounting_self_test()
     bad.extend(accounting_bad)
 
     for b in bad:
         print("  - %s" % b)
     print("cdef self-test: %s (%d failure(s); %d definition-matcher rows, "
-          "%d compiler_view refusal rows, %d occurrence-accounting checks, "
+          "%d compiler_view refusal rows, %d hook-row cases, "
+          "%d occurrence-accounting checks, "
           "plus the scanner and mask checks)"
           % ("FAILED" if bad else "all cases pass", len(bad), len(_CASES),
-             len(_UNREAD_CASES), accounting_ran))
+             len(_UNREAD_CASES), len(_HOOK_CASES), accounting_ran))
     return 1 if bad else 0
 
 
