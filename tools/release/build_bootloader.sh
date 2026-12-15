@@ -74,9 +74,10 @@ echo "Building the bootloader from $SHA"
 powershell.exe -NoProfile -Command "& '$PRJGEN_WIN' -v ." >"$WORK/gen.log" 2>&1 || true
 MK="nbproject/Makefile-$CONF.mk"
 [ -f "$MK" ] || { tail -20 "$WORK/gen.log" >&2; die "makefile generation failed"; }
-grep -qF "MP_CC=\"$XC32_WIN\"" "nbproject/Makefile-local-$CONF.mk" &&
-  ! grep -iE '^MP_.*xc32' "nbproject/Makefile-local-$CONF.mk" | grep -qvF '\xc32\v2.50\' ||
-  die "the generated makefile does not use XC32 v2.50 throughout"
+TOOLS="nbproject/Makefile-local-$CONF.mk"
+grep -qF "MP_CC=\"$XC32_WIN\"" "$TOOLS" || die "the generated makefile does not use XC32 v2.50"
+OTHER="$(grep -iE '^MP_.*xc32' "$TOOLS" | grep -vF '\xc32\v2.50\' || true)"
+[ -z "$OTHER" ] || die "the generated makefile also uses another compiler: $OTHER"
 
 # The production rule's prerequisite, and the merge after the hex is written.
 python3 - "$MK" "$APP_HEX" <<'PY' || die "the generated makefile is not the shape this script knows"
