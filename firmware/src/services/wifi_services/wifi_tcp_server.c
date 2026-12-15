@@ -936,8 +936,11 @@ size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, siz
 }
 
 /* #1492: the stream's binding. Written only by the binder, which holds the
- * #850 session claim and binds before its first arm and unbinds after its last
- * teardown, so no stream runs while either changes. Generation first, then the
+ * #850 session claim. It binds before its first arm, and unbinds after its last
+ * teardown and a bounded wait for the encoder to go quiescent, so no stream
+ * runs while either changes -- except that a wait that times out (200 ms) is
+ * logged and released anyway, so a packet then still being written may go to
+ * the client holding the slot. Generation first, then the
  * flag (and the flag cleared alone), so a reader that sees the flag set reads
  * the generation it was set with. Each is one aligned store, atomic on this
  * MCU (docs/MCU_REFERENCE.md). */
