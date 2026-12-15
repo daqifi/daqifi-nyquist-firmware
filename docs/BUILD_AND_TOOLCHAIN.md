@@ -81,6 +81,25 @@ the v4.60 the application uses: this is Harmony 2.06 code, and #65 (closed) was
 opened because it does not compile under XC32 v4.60 (inline-function and
 const-qualifier errors). Do not "upgrade" it casually — check out #65 first.
 
+**Build the bootloader on its own** (WSL, from any checkout; no application build needed):
+
+```bash
+bash tools/release/build_bootloader.sh               # HEAD -> bootloader/out/usb_bootloader-<commit>.hex
+bash tools/release/build_bootloader.sh --ref 0456e06d  # any other commit
+```
+
+It builds the **commit**, not uncommitted edits, checks that the hex holds boot
+flash only, and prints its sha256. It programs nothing. The script exists because
+the project names `daqifi.X` as a loadable: the plain build needs an application
+hex first, and then also writes `…production.unified.hex`, the bootloader merged
+with the **standalone** application.
+
+⚠ **The hex tracked under `usb_bootloader.X/dist/` is NOT current (#1391).** It is
+the build of `0456e06d` (2025-10-21): the script reproduces it byte for byte from
+that commit. It lacks #571, #1141 (an in-app update keeps settings), #1330 and
+#1363, and its DEVCFG3 still has `IOL1WAY`/`PMDL1WAY` on (#764). A bootloader
+cannot be updated in the field, so do not program a new unit from it.
+
 Flags that matter, all from that `configurations.xml`: `-O1`, warnings on, and
 **warnings-as-errors**. A new warning fails the build.
 
