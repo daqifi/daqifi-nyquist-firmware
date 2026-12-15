@@ -425,6 +425,8 @@ POWERSET1481_HDR := ../../firmware/src/HAL/Power/PowerSetGate.h \
 # uses to log a refusal reason longer than Logger's 125-byte ceiling. Pure
 # header, compiled directly; no UUT copy, no stubs.
 LOGCHUNK1480_BIN := run_1480_log_chunk_tests
+# #910: a blank settings page gives the board's own voltage precision
+BOOTPREC910_BIN := run_910_boot_precision_tests
 
 # #947: SCPI_SysInfoTextGet's shared-response-buffer write-abort bound. Same
 # situation as #943 -- SCPIInterface.c is NOT includable on the host (libscpi
@@ -2319,6 +2321,28 @@ $(JSONESC_BIN): test_json_string_escape.c test_framework.h $(FW_SVC)/JSON_String
 
 $(LOGCHUNK1480_BIN): test_1480_log_chunk.c test_framework.h $(FW_UTIL)/LogChunk.h $(RECIPES)
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(LOGCHUNK1480_BIN) test_1480_log_chunk.c
+
+# #910: the real settings functions and the real boot callback, run in the
+# order app_SystemInit has them, against a modelled flash page. The grep pins
+# the one value the model states itself: the runtime default is 4 everywhere.
+BOOT910_APP      := ../../firmware/src/app_freertos.c
+BOOT910_SETTINGS := ../../firmware/src/services/daqifi_settings.c
+BOOT910_BOARDS   := ../../firmware/src/state/board
+BOOT910_RUNTIME  := ../../firmware/src/state/runtime/CommonRuntimeDefaults.h
+$(BOOTPREC910_BIN): test_910_boot_precision.c test_framework.h splice_c_funcs.py \
+                    gen_910_boot_steps.py $(BOOT910_APP) $(BOOT910_SETTINGS) \
+                    $(BOOT910_RUNTIME) $(wildcard $(BOOT910_BOARDS)/NQ?BoardConfig.c) $(RECIPES)
+	@grep -q '^ *\.VoltagePrecision = 4,' $(BOOT910_RUNTIME) \
+	  || { echo "ERROR: the runtime default precision is no longer 4; update"; \
+	       echo "       InitBoardRuntimeConfig in test_910_boot_precision.c"; exit 1; }
+	python3 gen_910_boot_steps.py $(BOOT910_APP) $(BOOT910_BOARDS) gen_910_boot_steps.h
+	python3 splice_c_funcs.py $(BOOT910_SETTINGS) gen_910_settings.h \
+	  daqifi_settings_LoadFromNvm daqifi_settings_LoadFactoryDeafult \
+	  daqifi_settings_SaveToNvm daqifi_settings_Update daqifi_settings_ClearNvm
+	python3 splice_c_funcs.py $(BOOT910_APP) gen_910_app.h \
+	  ApplySavedVoltagePrecision BootLoadOrFactoryDefaultFn
+	cat gen_910_settings.h gen_910_app.h | sed 's/^bool daqifi_settings_/static &/' > gen_910_funcs.h
+	$(CC) $(CFLAGS) -o $@ test_910_boot_precision.c
 
 $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
                  $(SD_MANAGER_SRC) $(SD_MGR_HDR) $(SD_BENCH_SRC) $(RECIPES)
@@ -9363,7 +9387,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
 	@python3 check_1377_dio_wiring.py
 
-run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9423,6 +9447,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(FORCEGATE_BIN)
 	./$(JSONESC_BIN)
 	./$(LOGCHUNK1480_BIN)
+	./$(BOOTPREC910_BIN)
 	./$(SYSINFO_BIN)
 	./$(SUSPEND_BIN)
 	./$(DAC980_BIN)
@@ -10096,7 +10121,7 @@ clean:
 	rm -f $(TEAR904_BIN)
 	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
 	rm -f $(CRASH1190_BIN)
-	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
+	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
 	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \

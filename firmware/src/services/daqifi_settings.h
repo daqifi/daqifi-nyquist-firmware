@@ -97,7 +97,7 @@ extern "C" {
         /**
          * Voltage output precision for CSV/JSON/SCPI encoders.
          * 0 = integer millivolts, 1-10 = volts with N decimal places.
-         * Default: 4
+         * Default: the board's DefaultVoltagePrecision (NQ1 4, NQ2 7, NQ3 6)
          */
         uint8_t voltagePrecision;
 
