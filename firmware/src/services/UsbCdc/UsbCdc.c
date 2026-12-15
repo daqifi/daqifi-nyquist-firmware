@@ -1979,7 +1979,6 @@ static void UsbCdc_ServiceSessionReset(UsbCdcData_t* client) {
 
 void UsbCdc_ProcessState() {
 
-    gUsbTaskPasses++;   /* #1449 */
     UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
     UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
 
@@ -2082,6 +2081,8 @@ void UsbCdc_ProcessState() {
         default:
             break;
     }
+
+    gUsbTaskPasses++;   /* #1449: a finished pass; every state breaks to here */
 }
 
 bool UsbCdc_IsActive() {
