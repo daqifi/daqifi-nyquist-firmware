@@ -39,8 +39,21 @@ def _plain(text):
             continue
         out.append(line + "\n" * (held + 1))
         held = 0
-    return _TOKENS.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else
-                       " " + "\n" * m.group(0).count("\n"), "".join(out))
+    # A comment is one space to the compiler, so a directive goes on after a
+    # comment that spans lines. Its newlines (held as NUL) also move to the end
+    # of the line it finishes on.
+    text = _TOKENS.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else
+                       " " + "\0" * m.group(0).count("\n"),
+                       "".join(out).replace("\0", " "))
+    return "\n".join(ln.replace("\0", "") + "\n" * ln.count("\0")
+                     for ln in text.split("\n"))
+
+
+def _bare(rest):
+    """The HOOK_X in `rest` that are not called, or are inside defined."""
+    return [s.group(0) for s in _SWITCH.finditer(rest)
+            if re.search(r"\bdefined\s*\(?\s*$", rest[:s.start()]) or
+            not re.match(r"\s*\(\s*\)", rest[s.end():])]
 
 
 def findings(text):
@@ -57,20 +70,20 @@ def findings(text):
                       _RAW.fullmatch(n.group(1))):
                 add(m, "#%s %s: only %s may do that"
                     % (word, n.group(1), HEADER))
+            elif n and (_bare(rest[n.end():]) or _RAW.search(rest[n.end():])):
+                add(m, "#%s%s: an #if on this alias can be silently off; call "
+                    "the HOOK_X() itself" % (word, rest.rstrip()))
             continue
         if word not in _CONDITIONS:
             continue
         for n in _RAW.findall(rest):
             add(m, "#%s tests %s directly, which is silently off where %s is "
                 "not included; test its HOOK_X()" % (word, n, HEADER))
-        for s in _SWITCH.finditer(rest):
-            before, after = rest[:s.start()], rest[s.end():]
-            if word not in ("if", "elif") or \
-                    re.search(r"\bdefined\s*\(?\s*$", before) or \
-                    not re.match(r"\s*\(\s*\)", after):
-                add(m, "#%s%s: write `#if %s()`; any other form compiles, with "
-                    "the hook off, where %s is not included"
-                    % (word, rest.rstrip(), s.group(0), HEADER))
+        for name in (_bare(rest) if word in ("if", "elif") else
+                     _SWITCH.findall(rest)):
+            add(m, "#%s%s: write `#if %s()`; any other form compiles, with "
+                "the hook off, where %s is not included"
+                % (word, rest.rstrip(), name, HEADER))
     return out
 
 
@@ -105,6 +118,13 @@ def self_test():
         "a split keyword": "#if\\\ndef HOOK_X\n",
         "a digraph": "%:ifdef HOOK_X\n",
         "a comment in the way": "# /* x */ ifdef HOOK_X\n",
+        "a comment over two lines": "#if /* x\n */ HOOK_X\n",
+        "two comments over lines": "#if /* x\n */ A /*\n\n*/ && HOOK_X\n",
+        "a comment over a splice": "#if /* x \\\n y\n */ HOOK_X\n",
+        "an alias of the name": "#define MINE HOOK_X\n",
+        "an alias of a -D name": "#define MINE (DAQIFI_HOOK_X)\n",
+        "a call over two lines by comment, then a bare name":
+            "#if HOOK_X() /*\n*/ && HOOK_Y\n",
         "the master switch": "#if DAQIFI_TEST_HOOKS\n",
         "a family's own -D name": "#ifdef DAQIFI_HOOK_X\n",
         "a local #define": "#define HOOK_X() 1\n",
@@ -115,6 +135,9 @@ def self_test():
         "spaces in the call": "#if HOOK_X ( )\n",
         "negated and combined": "#if !HOOK_X() || HOOK_Y()\n",
         "#elif with the call": "#if A\n#elif HOOK_X()\n",
+        "the call after a comment over two lines":
+            "#if /* x\n */ HOOK_X()\n",
+        "an alias of the call": "#define MINE HOOK_X()\n",
         "a line comment": "// #ifdef HOOK_X\n",
         "a block comment": "/*\n#ifdef HOOK_X\n*/\n",
         "a string": 'const char *s = "#ifdef HOOK_X";\n',
@@ -132,7 +155,10 @@ def self_test():
             ("the line after a splice",
              [x[0] for x in findings("a \\\n b\n#ifdef HOOK_X\n")], [3]),
             ("the line after a comment",
-             [x[0] for x in findings("/*\n\n*/\n#ifdef HOOK_X\n")], [4])):
+             [x[0] for x in findings("/*\n\n*/\n#ifdef HOOK_X\n")], [4]),
+            ("the line after a comment inside a directive",
+             [x[0] for x in findings("#if A /*\n\n*/\n#ifdef HOOK_X\n")],
+             [4])):
         ok = got == want
         fails += not ok
         print("%s  %s is numbered right %s" % ("PASS" if ok else "FAIL", name,
