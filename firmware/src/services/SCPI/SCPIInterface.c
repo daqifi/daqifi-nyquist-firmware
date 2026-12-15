@@ -2129,11 +2129,11 @@ static scpi_result_t SCPI_SetAutoExtPower(scpi_t * context) {
     LOG_D("Auto external power switching %s",
           pPowerData->autoExtPowerEnabled ? "enabled" : "disabled");
 
-    BoardData_Set(
-            BOARDDATA_POWER_DATA,
-            0,
-            pPowerData);
-
+    /* #1494: no BoardData_Set(BOARDDATA_POWER_DATA, ...) here. pPowerData IS
+     * the stored struct (BoardData_Get), so that call only memcpys it onto
+     * itself, and the power task (priority 7) can preempt the copy and have
+     * it write a stale field back over its own update (as #1481 r3 found in
+     * SCPI_SetPowerState). The field stores above are single bools. */
     return SCPI_RES_OK;
 }
 
@@ -2158,7 +2158,11 @@ static scpi_result_t SCPI_SetAutoPowerOnUsb(scpi_t * context) {
      * plugged in triggers the auto-promote on the next Power_Tasks
      * call instead of waiting for the next VBUS rising-edge. */
     pPowerData->autoPromotedThisVbusSession = false;
-    BoardData_Set(BOARDDATA_POWER_DATA, 0, pPowerData);
+    /* #1494: no BoardData_Set(BOARDDATA_POWER_DATA, ...) here. pPowerData IS
+     * the stored struct (BoardData_Get), so that call only memcpys it onto
+     * itself, and the power task (priority 7) can preempt the copy and have
+     * it write a stale field back over its own update (as #1481 r3 found in
+     * SCPI_SetPowerState). The field stores above are single bools. */
     return SCPI_RES_OK;
 }
 
@@ -2222,7 +2226,11 @@ static scpi_result_t SCPI_LoadAutoPowerOnUsb(scpi_t * context) {
     tPowerData *pPowerData = BoardData_Get(BOARDDATA_POWER_DATA, 0);
     pPowerData->autoPowerOnUsb = pSettings->settings.topLevelSettings.autoPowerOnUsb;
     pPowerData->autoPromotedThisVbusSession = false;  // re-arm
-    BoardData_Set(BOARDDATA_POWER_DATA, 0, pPowerData);
+    /* #1494: no BoardData_Set(BOARDDATA_POWER_DATA, ...) here. pPowerData IS
+     * the stored struct (BoardData_Get), so that call only memcpys it onto
+     * itself, and the power task (priority 7) can preempt the copy and have
+     * it write a stale field back over its own update (as #1481 r3 found in
+     * SCPI_SetPowerState). The field stores above are single bools. */
     SCPI_ResponseBuf_Give();
     return SCPI_RES_OK;
 }

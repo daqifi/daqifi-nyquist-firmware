@@ -256,7 +256,12 @@ SD1124_TOK_POLICY := alias authpath exists mfstname nonascii notafile notours ou
 # counters, which is what this ledger expects of a well-formed new site.
 # 10 -> 8 at #1367: the foreign scan's two joins left with it
 # (sd_ScanOneDirectory's manifest path and r30's sd_ScanBaseAndNameSubdir).
-SD1124_CANON := 8
+# 8 -> 7 at #1387: the READ/CRC and the DELETE operand joins, two copies of the
+# same "%.*s/%s" over `directory` and `opFile`, became ONE, sd_OperandPath(),
+# which also builds the root-anchored form. Both counters move together (-1
+# join, -1 accessor call -- see SD1124_ACC): a merge of two canonical sites, not
+# a site leaving the accessor.
+SD1124_CANON := 7
 # ⛔⛔ r22: THE TWO COUNTERS NOW LEGITIMATELY DIVERGE, and that needs saying
 # out loud because this ledger's whole premise was that they move TOGETHER --
 # "a new site moving only ONE of them is the defect this pin exists to catch".
@@ -289,7 +294,9 @@ SD1124_CANON := 8
 # directory and formats nothing from it -- the r22 class, accessor +1, joins
 # +0. The named-target path beside it is built by generateFilename, already
 # one of the counted canonical joins.
-SD1124_ACC   := 9
+# 9 -> 8 at #1387: the two operand joins became one sd_OperandPath() -- the
+# same merge as SD1124_CANON's 8 -> 7, accessor -1 with join -1.
+SD1124_ACC   := 8
 
 # #981 (post-audit): compiles and RUNS the ENTIRE real SDCardWrite() --
 # signature through closing brace, extracted verbatim from $(SD_MANAGER_SRC)
@@ -870,9 +877,11 @@ $(BENCHREP1336_BIN): test_1336_bench_report.c test_framework.h $(FW_UTIL)/SdBenc
 # copy fails the build instead of testing a stale rule. The test then checks
 # that every name the device can write is accepted.
 # check_1386_operand_wiring.py runs in the recipe and pins that the three sites
-# compare against SD_OPERAND_MAX after the directory strip and before the path
-# rules and the opFile copy, that GET's refusal pushes -224, that opFile and the
-# manager's INIT check use SD_OPERAND_MAX, and the constant asserts.
+# compare against SdOperand_Limit(rooted) after the operand resolution and before
+# the path rules and the opFile copy, that GET's refusal pushes -224, that opFile
+# and the manager's INIT check use the rooted-aware limit, and the constant
+# asserts. #1387 extends both: the test checks the root-anchored "/<path>" form,
+# and the pin checks how opRooted is written and used (its R rows).
 OPERAND1386_BIN := run_1386_tests
 OPERAND1386_GEN := gen_1386_names.h
 OPERAND1386_DGEN := gen_1386_defs.h
@@ -885,6 +894,7 @@ OPERAND1386_DEFS := '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_SPLIT_FILES' \
                     '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_DIR_FILES' \
                     '$(SD_MGR_SRC):SD_CARD_MANAGER_MAX_BUCKET' \
                     '$(OPERAND1386_HDR):SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX' \
+                    '$(OPERAND1386_HDR):SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX' \
                     '$(OPERAND1386_HDR):SD_CARD_MANAGER_BUCKET_PREFIX'
 
 $(OPERAND1386_BIN): test_1386_sd_operand.c test_framework.h $(FW_UTIL)/SdOperand.h $(FW_UTIL)/SdManifest.h check_1386_operand_wiring.py ../../firmware/src/services/SCPI/SCPIStorageSD.c $(SD_MGR_SRC) $(OPERAND1386_HDR) $(RECIPES)
@@ -2229,6 +2239,14 @@ check-1492-find-issuer-binding: check_1492_find_issuer_binding.py \
 	@python3 check_1492_find_issuer_binding.py --self-test >/dev/null \
 	  || { python3 check_1492_find_issuer_binding.py --self-test; exit 1; }
 	@python3 check_1492_find_issuer_binding.py
+# #1494: nothing calls BoardData_Set(BOARDDATA_POWER_DATA, ...): every caller
+# copied the stored power struct onto itself, which a preempting power-task
+# write can lose. Scans firmware/src, comments stripped.
+.PHONY: check-1494-no-power-self-copy
+check-1494-no-power-self-copy: check_1494_no_power_self_copy.py $(RECIPES)
+	@python3 check_1494_no_power_self_copy.py --self-test >/dev/null \
+	  || { python3 check_1494_no_power_self_copy.py --self-test; exit 1; }
+	@python3 check_1494_no_power_self_copy.py
 
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
@@ -3609,15 +3627,21 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# generateFilename() (canonical "%.*s/" join) and SdManifest_CanonicalDirLen(),
 	@# whose length SdPartGuard_Check only COMPARES. CLASSIFICATION: both
 	@# callee-canonicalised, the sd_EnterBucket class. No raw join is formed.
+	@# 26 -> 24 at #1387: the READ/CRC and DELETE operand joins read the
+	@# configured directory twice each (once into SdManifest_CanonicalDirLen(),
+	@# once as the "%.*s/" operand) -- 4 reads; they became ONE sd_OperandPath(),
+	@# which reads cfg->directory the same two ways -- 2 reads. CLASSIFICATION:
+	@# the ordinary canonicalisation-DEPENDENT join, routed through the accessor.
+	@# Its root-anchored arm reads no directory at all: it formats opFile alone.
 	@# CLASSIFICATION: the rest are the ordinary canonicalisation-DEPENDENT
 	@# join shape, already routed through SdManifest_CanonicalDirLen(). A NET
 	@# would let a future edit add one read and drop an unrelated one unseen,
 	@# which is the one thing a count ledger exists to notice.
 	@n=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null \
 	    | grep -oE '(gpSDCardSettings|cfg)->(directory|opDirectory)' | wc -l`; \
-	 test "$$n" -eq 26 \
+	 test "$$n" -eq 24 \
 	  || { echo "ERROR: $(SD_MANAGER_SRC) now has $$n raw reads of ->directory /"; \
-	       echo "       ->opDirectory, not the 26 classified in this recipe (#1124)."; \
+	       echo "       ->opDirectory, not the 24 classified in this recipe (#1124)."; \
 	       echo "       The canonicalisation invariant is about every USE, not just"; \
 	       echo "       every join: a read can reach a callee that neither joins nor"; \
 	       echo "       canonicalises, and no join-keyed check sees it. (Until r13 the"; \
@@ -9237,13 +9261,13 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1385-list-reopen \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1385-list-reopen \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1492-find-issuer-binding
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1492-find-issuer-binding
 	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
@@ -10106,6 +10130,24 @@ check-1474-mount-failure-reported: check_1474_mount_failure_reported.py \
 	  || { python3 check_1474_mount_failure_reported.py; exit 1; }
 	@python3 check_1474_mount_failure_reported.py --self-test >/dev/null \
 	  || { python3 check_1474_mount_failure_reported.py --self-test; exit 1; }
+
+# #1478: a drive select that keeps failing gives the armed operation up after
+# SD_DRIVE_SELECT_MAX_FAILURES consecutive failures, instead of re-mounting
+# forever (INIT zeroes mountRetryCount, so nothing bounded it). Behavioural:
+# compiles the REAL sd_SelectDrive, sd_DriveSelectStep and failure arm, pins
+# the recovery budget after a give-up and that INIT cannot reset the count;
+# --self-test requires every mutant to fail a named case.
+.PHONY: check-1478-drive-select-bound
+check-1478-drive-select-bound: check_1478_drive_select_bound.py \
+                               check_1474_mount_failure_reported.py \
+                               check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) \
+                               $(FW_SVC)/sd_card_services/sd_card_manager.h \
+                               $(FW_SVC)/sd_card_services/sd_get_frame.h \
+                               $(RECIPES)
+	@python3 check_1478_drive_select_bound.py >/dev/null \
+	  || { python3 check_1478_drive_select_bound.py; exit 1; }
+	@python3 check_1478_drive_select_bound.py --self-test >/dev/null \
+	  || { python3 check_1478_drive_select_bound.py --self-test; exit 1; }
 
 .PHONY: check-1266-suffix-flag
 CHECK1266_SRCS = --src $(WIFI_MGR_SRC) --scpilan $(SCPILAN1266_SRC) \

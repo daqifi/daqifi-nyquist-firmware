@@ -110,8 +110,18 @@ extern "C" {
          * #1386: sized for the longest path the device itself writes -- a
          * bucketed split part, "P###/" + a 40-char name + "-9999" -- not for
          * the 40-char SD:FILE limit, so every listed file can be named.
-         * SD_OPERAND_MAX (Util/SdOperand.h) is that length. */
-        char opFile[SD_OPERAND_MAX + 1];
+         * SD_OPERAND_MAX (Util/SdOperand.h) is that length.
+         *
+         * #1387: or, when `opRooted`, a path from the card ROOT -- the
+         * operand arrived as "/<path>" and this holds "<path>" -- which may
+         * be as long as a full directory plus a relative operand,
+         * SD_OPERAND_ROOTED_MAX. */
+        char opFile[SD_OPERAND_ROOTED_MAX + 1];
+        /* #1387: `opFile` is relative to the card root, not to `directory`.
+         * Written with opFile, under the #829 claim, by every writer of
+         * opFile (SD:GET, SD:CRC, SD:DELete), so a rooted operand cannot
+         * leak into the next op. */
+        bool opRooted;
         /* fw#1265: the OPTIONAL host-chosen tag of
          * `SYSTem:STORage:SD:GET "f.bin",<tag>`, and whether one was given.
          * `opGetTagValid` is a separate flag because tag 0 is a real tag: "0

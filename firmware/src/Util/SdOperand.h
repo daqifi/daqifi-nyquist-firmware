@@ -47,6 +47,39 @@
 #define SD_OPERAND_MAX  (SD_OPERAND_BUCKET_SEG_MAX + SD_OPERAND_LEGACY_MAX \
                          + SD_OPERAND_SPLIT_SUFFIX_MAX)
 
+/* == SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX: the longest SD:DIRectory. */
+#define SD_OPERAND_DIR_MAX           40u
+
+/* #1387: a ROOT-ANCHORED operand. A leading '/' means "from the card root",
+ * so the operand names its own directory instead of being resolved against
+ * the one configured when the command runs. Without it, a client that listed
+ * "A/data.csv" and sent it back after another client changed SD:DIRectory to
+ * B reached "B/A/data.csv" -- a DIFFERENT file, which SD:DELete then deleted
+ * and reported as success. The rooted form is additive: a leading '/' was
+ * refused as an absolute path before, so no client depends on it.
+ *
+ * After the '/', the longest such path is a full directory, its separator and
+ * the longest relative operand. Sizes the settings' opFile. The path rules
+ * are SdOperand_ValidatePath's, unchanged, applied to what follows the '/':
+ * no '.' or '..' segment, no second leading '/', no backslash or ':'. So the
+ * rooted form reaches any file on the card -- which SD:LISt? "<dir>" already
+ * shows -- and still nothing outside it. */
+#define SD_OPERAND_ROOTED_MAX  (SD_OPERAND_DIR_MAX + 1u + SD_OPERAND_MAX)
+
+/* #1387: does the operand start at the card root? */
+static inline bool SdOperand_IsRooted(const char *p, size_t len)
+{
+    return p != NULL && len > 0u && p[0] == '/';
+}
+
+/* #1387: the longest operand accepted AFTER the resolution step -- the
+ * rooted form's '/' already removed, or the configured-directory strip
+ * already applied. */
+static inline size_t SdOperand_Limit(bool rooted)
+{
+    return rooted ? (size_t)SD_OPERAND_ROOTED_MAX : (size_t)SD_OPERAND_MAX;
+}
+
 /* #612: shared validation for SCPI-provided SD file/directory names.
  * The FS root is the card itself, so exposure is bounded, but '..' can
  * escape the configured directory (GET/DELete/CRC) and stray separators
@@ -149,6 +182,21 @@ static inline bool SdOperand_ValidatePath(const char *p, size_t len,
 static inline bool SdOperand_Accept(const char *p, size_t len)
 {
     return len > 0u && len <= SD_OPERAND_MAX
+           && SdOperand_ValidatePath(p, len, true);
+}
+
+/* #1387: the same two checks for a rooted operand, given WITH its leading
+ * '/': drop the '/', then a length of 1..SD_OPERAND_ROOTED_MAX, then the path
+ * rules. A bare "/" (nothing after it) and "//x" (a second '/', which the
+ * rules refuse as absolute) are both refused. */
+static inline bool SdOperand_AcceptRooted(const char *p, size_t len)
+{
+    if (!SdOperand_IsRooted(p, len)) {
+        return false;
+    }
+    p++;
+    len--;
+    return len > 0u && len <= SdOperand_Limit(true)
            && SdOperand_ValidatePath(p, len, true);
 }
 

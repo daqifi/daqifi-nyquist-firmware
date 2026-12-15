@@ -387,6 +387,13 @@ on:
       - 'firmware/src/HAL/**'
       - 'firmware/src/Util/**'
       - 'firmware/src/services/**'
+      # #1494: check_1494_no_power_self_copy.py scans ALL of firmware/src
+      # (vendor trees excluded), so a BoardData_Set caller added anywhere
+      # there must re-run it -- not only under HAL/, Util/ or services/.
+      - 'firmware/src/state/**'
+      - 'firmware/src/shared/**'
+      - 'firmware/src/*.c'
+      - 'firmware/src/*.h'
       - 'firmware/src/config/default/**'
       # #1000: the generated log-budget fixture reads the ceiling out of both
       # of these -- the constant from the .h, the two reservations that make
@@ -591,6 +598,13 @@ on:
       - 'firmware/src/HAL/**'
       - 'firmware/src/Util/**'
       - 'firmware/src/services/**'
+      # #1494: check_1494_no_power_self_copy.py scans ALL of firmware/src
+      # (vendor trees excluded), so a BoardData_Set caller added anywhere
+      # there must re-run it -- not only under HAL/, Util/ or services/.
+      - 'firmware/src/state/**'
+      - 'firmware/src/shared/**'
+      - 'firmware/src/*.c'
+      - 'firmware/src/*.h'
       - 'firmware/src/config/default/**'
       # #1000: the generated log-budget fixture reads the ceiling out of both
       # of these -- the constant from the .h, the two reservations that make

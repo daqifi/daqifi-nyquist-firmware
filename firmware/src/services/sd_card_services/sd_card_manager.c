@@ -108,6 +108,26 @@ _Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,
                "a split counter past 9999 outgrows SD_OPERAND_SPLIT_SUFFIX_MAX");
 _Static_assert(SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX,
                "SdOperand.h name limit != SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX");
+_Static_assert(SD_OPERAND_DIR_MAX == SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX,
+               "SdOperand.h directory limit != SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX");
+_Static_assert(SD_OPERAND_ROOTED_MAX + 1u < SD_CARD_MANAGER_FILE_PATH_LEN_MAX,
+               "a rooted operand (#1387) must fit the manager's path buffer");
+
+/* #1387: the path a READ / COMPUTE_CRC / DELETE opens -- opFile under the
+ * configured directory, or, when the SCPI site resolved a "/<path>" operand
+ * (opRooted), opFile itself, from the card root. One function for the three
+ * modes so the two construction sites cannot disagree. Returns snprintf's
+ * result; the caller checks it for truncation. */
+static int sd_OperandPath(char *out, size_t outLen,
+                          const sd_card_manager_settings_t *cfg)
+{
+    if (cfg->opRooted) {
+        return snprintf(out, outLen, "%s", cfg->opFile);
+    }
+    return snprintf(out, outLen, "%.*s/%s",
+                    (int)SdManifest_CanonicalDirLen(cfg->directory),
+                    cfg->directory, cfg->opFile);
+}
 /* Advancing a bucket costs a DirectoryMake + a CountDirEntries that is itself
  * bounded to MAX_DIR_FILES entries (~2 sectors for a full bucket), so one
  * advance is a few milliseconds.
@@ -323,6 +343,9 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 // These should be many times longer than expected operation duration.
 // Only logs error when timeout is hit, indicating a real problem.
 #define SD_MOUNT_MAX_RETRIES        10      // Max mount attempts before giving up (incompatible FS, etc.)
+/* #1478: consecutive failed drive selects (a mount that succeeded, then
+ * SYS_FS_CurrentDriveSet failed) before the armed operation is given up. */
+#define SD_DRIVE_SELECT_MAX_FAILURES  SD_MOUNT_MAX_RETRIES
 #define SD_UNMOUNT_MAX_RETRIES        (40U)   /* #603: bounded, then force-clear */
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
@@ -966,6 +989,10 @@ typedef struct {
     // Mount retry tracking
     uint8_t mountRetryCount;
     uint8_t unmountRetryCount;   /* #603: bounded unmount retries */     // Number of consecutive mount failures
+    /* #1478: consecutive failed drive selects. INIT does NOT zero it (INIT
+     * zeroes mountRetryCount on every pass, which is why the old cycle had no
+     * bound); a successful select and a give-up do. */
+    uint8_t driveSelectFailures;
     /* #1422: a remount after a write error that is waiting for the card. */
     bool remountWaiting;
     TickType_t remountWaitStart;   /* its first failed attempt */
@@ -1710,6 +1737,39 @@ static sd_remount_step_t sd_RemountStep(bool resumingAfterError,
     }
     return (failures >= SD_MOUNT_MAX_RETRIES) ? SD_REMOUNT_GIVE_UP
                                               : SD_REMOUNT_RETRY;
+}
+
+/* #1478: whether a failed drive select gives the armed operation up.
+ *
+ * A failed SYS_FS_CurrentDriveSet goes ERROR -> UNMOUNT -> INIT, and INIT
+ * re-mounts for any mode still set, zeroing mountRetryCount on the way -- so a
+ * drive select that kept failing re-mounted forever, and only
+ * SD_MOUNT_MAX_RETRIES (which counts MOUNT failures) could ever have stopped
+ * it. `failures` is the consecutive count, kept across INIT.
+ *
+ * Pure so tests/host/check_1478_drive_select_bound.py can run the real one. */
+typedef enum {
+    SD_DRIVE_SELECT_RETRY,     /* keep the mode: the re-mount tries again */
+    SD_DRIVE_SELECT_GIVE_UP    /* disarm, as a mount that ran out of retries */
+} sd_drive_select_step_t;
+
+static sd_drive_select_step_t sd_DriveSelectStep(uint8_t failures) {
+    return (failures >= SD_DRIVE_SELECT_MAX_FAILURES) ? SD_DRIVE_SELECT_GIVE_UP
+                                                      : SD_DRIVE_SELECT_RETRY;
+}
+
+/* #1478: select the SD drive and keep the consecutive-failure count: a
+ * success zeroes it, a failure adds one (saturating, so the give-up cannot be
+ * skipped by a wrap). Returns whether the select succeeded. */
+static bool sd_SelectDrive(void) {
+    if (SYS_FS_CurrentDriveSet(SD_CARD_MANAGER_DISK_MOUNT_NAME) == SYS_FS_RES_FAILURE) {
+        if (gSDCardData.driveSelectFailures < UINT8_MAX) {
+            gSDCardData.driveSelectFailures++;
+        }
+        return false;
+    }
+    gSDCardData.driveSelectFailures = 0U;
+    return true;
 }
 
 /* `filesOnly` skips SUBDIRECTORY entries, counting only files.
@@ -4872,7 +4932,7 @@ void sd_card_manager_ProcessState() {
                  * device writes; a logging name stays at the SD:FILE limit. */
                 bool fileValid = strlen(opName) > 0 &&
                                 strlen(opName) <= (isTransientOp
-                                        ? (size_t)SD_OPERAND_MAX
+                                        ? SdOperand_Limit(gpSDCardSettings->opRooted)
                                         : (size_t)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
 
                 // LIST and FORMAT modes don't need a filename
@@ -5488,13 +5548,33 @@ void sd_card_manager_ProcessState() {
             break;
 
         case SD_CARD_MANAGER_PROCESS_STATE_CURRENT_DRIVE:
-            if (SYS_FS_CurrentDriveSet(SD_CARD_MANAGER_DISK_MOUNT_NAME) == SYS_FS_RES_FAILURE) {
+            if (!sd_SelectDrive()) {
                 /* Error while setting current drive */
                 LOG_E("[%s:%d]Error Setting SD Card drive", __FILE__, __LINE__);
+                if (sd_DriveSelectStep(gSDCardData.driveSelectFailures)
+                        == SD_DRIVE_SELECT_GIVE_UP) {
+                    /* #1478: give up as a mount that ran out of retries does
+                     * (MOUNT_DISK's SD_REMOUNT_GIVE_UP arm): only a logging
+                     * write disables SD (#613/#616), every mode is disarmed,
+                     * so INIT stops re-mounting. The count restarts, so the
+                     * next armed command -- or ENAble 1 after a WRITE gave up
+                     * -- gets a whole budget again. */
+                    LOG_E("[SD] Drive select failed %u times - giving up",
+                          (unsigned)gSDCardData.driveSelectFailures);
+                    if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
+                        gpSDCardSettings->enable = false;
+                        Streaming_SdInterfaceReleased();   /* #759 */
+                    }
+                    gSDCardData.lastOperationSuccess = false;
+                    sd_get_fail_before_open(SD_ASYNC_ERR_MASS_STORAGE);   /* #1474 */
+                    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                    gSDCardData.driveSelectFailures = 0U;
+                }
                 /* #1474: a GET is terminated here and disarmed. Other modes
-                 * keep the retry this path has always had: ERROR -> UNMOUNT ->
-                 * INIT re-mounts for a mode still set, which for a terminated
-                 * GET would send the file after its own terminator. */
+                 * keep the retry this path has always had, until the #1478
+                 * bound above: ERROR -> UNMOUNT -> INIT re-mounts for a mode
+                 * still set, which for a terminated GET would send the file
+                 * after its own terminator. */
                 if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ) {
                     sd_get_fail_before_open(SD_ASYNC_ERR_MASS_STORAGE);
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
@@ -5738,9 +5818,10 @@ void sd_card_manager_ProcessState() {
                     /* Remedy FIRST: Logger truncates the TAIL at 125 B
                      * (Logger.c), so the actionable half must survive a long
                      * name. 62 fixed bytes + a 53-byte name = 115 worst case
-                     * (#1386: an operand name is up to SD_OPERAND_MAX). */
-                    /* log_budget: max=53 -- SD_OPERAND_MAX (opFile; file is 40) */
-                    LOG_E("[SD1124] notafile '%s' ends in a separator",
+                     * (#1386: an operand name is up to SD_OPERAND_MAX).
+                     * #1387: a rooted operand can reach SD_OPERAND_ROOTED_MAX,
+                     * so the name is cut at 53 to keep that worst case. */
+                    LOG_E("[SD1124] notafile '%.53s' ends in a separator",
                           nameOperand);
                     gSDCardData.writeRefuseReason = SD_REFUSE_NAME_NOT_A_FILE;
                     gSDCardData.lastOperationSuccess = false;
@@ -7057,9 +7138,9 @@ void sd_card_manager_ProcessState() {
                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
                 // READ/CRC: construct filename directly from settings (no splitting).
                 // #724: open the transient operand (opFile), not the logging target.
-                snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
-                        (int)SdManifest_CanonicalDirLen(gpSDCardSettings->directory),
-                        gpSDCardSettings->directory, gpSDCardSettings->opFile);
+                /* #1387: from the card root when the operand was "/<path>". */
+                (void)sd_OperandPath(gSDCardData.filePath,
+                        SD_CARD_MANAGER_FILE_PATH_LEN_MAX, gpSDCardSettings);
                 LOG_D("[SD] Opening file for read: '%s'\r\n", gSDCardData.filePath);
 
                 gSDCardData.fileHandle = SYS_FS_FileOpen(gSDCardData.filePath,
@@ -7205,10 +7286,10 @@ void sd_card_manager_ProcessState() {
                  * was correct the whole time -- it just propagated to nothing.
                  * That is the empirical case against fixing each construction
                  * site on its own, and the reason it is now one accessor. */
-                size_t dirLen = SdManifest_CanonicalDirLen(gpSDCardSettings->directory);
                 // #724: delete the transient operand (opFile), not the logging target.
-                int pathLen = snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
-                        (int)dirLen, gpSDCardSettings->directory, gpSDCardSettings->opFile);
+                // #1387: from the card root when the operand was "/<path>".
+                int pathLen = sd_OperandPath(gSDCardData.filePath,
+                        SD_CARD_MANAGER_FILE_PATH_LEN_MAX, gpSDCardSettings);
 
                 // Validate path was not truncated
                 if (pathLen < 0 || pathLen >= (int)SD_CARD_MANAGER_FILE_PATH_LEN_MAX) {

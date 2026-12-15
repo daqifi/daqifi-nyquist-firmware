@@ -633,7 +633,9 @@ extern "C" {
      * section: a seqlock read requiring an EVEN generation that is UNCHANGED
      * across the scan. A bank comparison is NOT sufficient -- the bank is
      * published last, so it cannot see a load that is still in progress.
-     * Bounded retries; on exhaustion reports NONE, the understating direction.
+     * Bounded retries; on exhaustion reports UNKNOWN (#908 r10), never NONE:
+     * NONE would claim every channel is identity, which a reader that never
+     * completed a coherent scan does not know.
      *
      * @param channelRuntimeConfig the live AIn runtime array
      * @return the source to report
