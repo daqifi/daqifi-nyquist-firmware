@@ -1163,7 +1163,7 @@ def cell_lines(cell):
     # The table itself turns `\\|` into `|`, before anything else reads the cell.
     for i, part in enumerate(_CODE.split(cell.replace("\\|", "|"))):
         if i % 2 == 0:                       # outside `code`
-            part = re.sub(r"<br\s*/?>", "\n", part, flags=re.I)
+            part = re.sub(r"(?<!\\)<br\s*/?>", "\n", part, flags=re.I)
             if _REFUSED.search(_ESCAPED.sub("\0", part)):
                 return None
             part = _ESCAPED.sub(r"\1", part)
@@ -2477,6 +2477,8 @@ def _self_test_arguments():
          "<br> in backticks is text"),
         (real % 1, "x", cmd + " 1<BR/>" + cmd + " \\*x", "", [], 1,
          cmd + " *x\n", "a refused line is shown as on the page"),
+        (real % 1, "x", cmd + " 1\\<br>" + cmd + " 2", "", [], 1, plain,
+         "an escaped <br> is text, not a line break"),
         (real % 1, "0 | 1", cmd + " 1", "", [], 1, plain,
          "an unescaped pipe shifts the cells"),
         (real % 2, "x", cmd + " 1 | SCPI_Real | " + cmd + " 1,2", "", [], 1,
