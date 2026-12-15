@@ -1024,6 +1024,11 @@ bool DRV_SDSPI_CrcModePending(SYS_MODULE_OBJ object);
    poll phase. */
 void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
 
+/* #1518: withdraw a RequestDetach not yet acted on; true if one was pending.
+   A busy session can end before any poll finds the driver quiet, and the
+   request would then drop the card under the next one. SD task only. */
+bool DRV_SDSPI_CancelDetach(SYS_MODULE_OBJ object);
+
 /* #589 P1: reset the detect-poll backoff (expected insertion). */
 void DRV_SDSPI_DetectPollKick(SYS_MODULE_OBJ object);
 

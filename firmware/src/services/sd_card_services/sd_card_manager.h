@@ -698,8 +698,10 @@ extern "C" {
     /** @brief #1422: arm (true) or disarm a one-shot CARD DROP in the next
      *         live session (SYST:STOR:SD:FAILNext 3): once the session has
      *         written 64 KiB, the SD driver drops the card and holds it
-     *         detached for 1.5 s. Bench/test only; same rails as the two arms
-     *         above. */
+     *         detached for 1.5 s. The driver acts only when it is idle at a
+     *         detect poll, so a fast session may end first; the drop is then
+     *         cancelled and logged (#1518). Bench/test only; same rails as the
+     *         two arms above. */
     void sd_card_manager_SetFailNextCardDrop(bool arm);
 
     /** @brief #1422: true while a SetFailNextCardDrop arm is outstanding. */

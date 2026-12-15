@@ -1458,6 +1458,7 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
  * fires once, at SD_FAILNEXT_CARD_DROP_AFTER_BYTES. Kept out of SDCardWrite so
  * the host harnesses that compile SDCardWrite's real body stub one call. */
 extern void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
+extern bool DRV_SDSPI_CancelDetach(SYS_MODULE_OBJ object);
 
 static void sd_FailNextCardDropAfterWrite(uint32_t written) {
     bool dropNow = false;
@@ -1477,9 +1478,9 @@ static void sd_FailNextCardDropAfterWrite(uint32_t written) {
     taskEXIT_CRITICAL();
     if (dropNow) {
         DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);
-        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card dropped "
-              "for %u ms. NOT a card fault.",
-              (unsigned)SD_FAILNEXT_CARD_DROP_HOLD_MS);
+        /* #1518: only requested. The driver logs the drop when it happens. */
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card drop "
+              "requested.");
     }
 }
 
@@ -8555,6 +8556,13 @@ void sd_card_manager_ProcessState() {
             }
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+            /* #1518: a FAILNext 3 drop the driver never found a quiet moment
+             * for ends with its session. Left pending, it dropped the card
+             * under the next one. */
+            if (DRV_SDSPI_CancelDetach(0)) {
+                LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 - the requested "
+                      "card drop did not happen - cancelled.");
+            }
             /* #1031: a deliberate teardown ends the session; never continue it. */
             gSDCardData.errorRemountPending = false;
             gSDCardData.resumingAfterError = false;
