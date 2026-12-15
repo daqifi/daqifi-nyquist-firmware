@@ -396,7 +396,6 @@ scpi_result_t SCPI_PWMChannelEnableGet(scpi_t * context){
 }
 scpi_result_t SCPI_PWMChannelFrequencySet(scpi_t * context){
     uint32_t param1,param2;
-    int i;
     uint32_t timerClock=TimerApi_PeripheralClockHz();   /* #716: real clock, not built-for */
     if (!SCPI_ParamUInt32(context, &param1, FALSE))
     {
@@ -413,8 +412,8 @@ scpi_result_t SCPI_PWMChannelFrequencySet(scpi_t * context){
     DIORuntimeArray * pRunTimeDIOChannels = BoardRunTimeConfig_Get(
                         BOARDRUNTIMECONFIG_DIO_CHANNELS);
     // #671: FREQ Set was the 7th single-channel callback and had NO index
-    // bound at all — param1 flowed unbounded into DIO_PWMFrequencySet, which
-    // reads Data[param1].PwmFrequency (OOB) and divides the timebase by it
+    // bound at all — param1 flowed unbounded into DIO_PWMFrequencySet, which then
+    // read Data[param1].PwmFrequency (OOB) and divided the timebase by it
     // (a device-resetting divide-by-zero on indices landing on a 0 dword).
     // Validate at the boundary like the other single-channel callbacks.
     if (param1 >= (uint32_t)pRunTimeDIOChannels->Size) {
@@ -427,7 +426,7 @@ scpi_result_t SCPI_PWMChannelFrequencySet(scpi_t * context){
         return SCPI_RES_ERR;
     }
     /* #902: below the floor the TMR3 period does not fit in 16 bits. Refuse
-     * before the loop below writes the value into every channel. */
+     * with the reason; DIO_PWMFrequencySet would refuse it too. */
     uint32_t minHz = DIO_PwmMinFrequencyHz();
     if (param2 < minHz) {
         LOG_E("DIO:PWM:FREQ: %u Hz is below the %u Hz minimum (16-bit TMR3 at /256)",
@@ -435,21 +434,20 @@ scpi_result_t SCPI_PWMChannelFrequencySet(scpi_t * context){
         SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
         return SCPI_RES_ERR;
     }
-    //only timer 3 is driving all the pwm so, channel independent frequency cannot be generated
-    for(i=0;i<pRunTimeDIOChannels->Size;i++){
-        pRunTimeDIOChannels->Data[i].PwmFrequency=param2;
+    // TMR3 drives every PWM pin, so this sets the frequency of all channels.
+    uint8_t dutyChannel = 0;
+    DioPwmResult_t result = DIO_PWMFrequencySet(param2, &dutyChannel);
+    if (result == DIO_PWM_OK) {
+        return SCPI_RES_OK;
     }
-    //updating frequency for one channel means updating frequency of all the channels
-    if (!DIO_PWMFrequencySet(param1)) {
-        /* Unreachable after the floor check above; logged in case the clock
-         * derivation and that check ever disagree. */
-        LOG_E("DIO:PWM:FREQ: TMR3 refused %u Hz", (unsigned)param2);
+    if (result == DIO_PWM_DUTY_TOO_FINE) {
+        LOG_E("DIO:PWM:FREQ: %u Hz is too fast for the duty set on DIO %u",
+              (unsigned)param2, (unsigned)dutyChannel);
+    } else {
+        LOG_E("DIO:PWM:FREQ: TMR3 cannot generate %u Hz", (unsigned)param2);
     }
-    //update the duty cycle period register of all the channels based on the new frequency
-    for(i=0;i<pRunTimeDIOChannels->Size;i++){
-        DIO_PWMDutyCycleSetSingle(i);
-    }
-    return SCPI_RES_OK;
+    SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+    return SCPI_RES_ERR;
 }
 scpi_result_t SCPI_PWMChannelFrequencyGet(scpi_t * context){
     int param1;
@@ -491,9 +489,18 @@ scpi_result_t SCPI_PWMChannelDUTYSet(scpi_t * context){
         return SCPI_RES_ERR;
     }
 
-    pRunTimeDIOChannels->Data[param1].PwmDutyCycle=param2;
-    DIO_PWMDutyCycleSetSingle(param1);
-    return SCPI_RES_OK;
+    DioPwmResult_t result = DIO_PWMDutyCycleSet((uint8_t)param1, (uint16_t)param2);
+    if (result == DIO_PWM_OK) {
+        return SCPI_RES_OK;
+    }
+    if (result == DIO_PWM_DUTY_TOO_FINE) {
+        LOG_E("DIO:PWM:DUTY: %u %% on DIO %u is too fine for the PWM frequency",
+              (unsigned)param2, (unsigned)param1);
+        SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
+    } else {
+        LOG_E("DIO:PWM:DUTY: DIO %u has no PWM", (unsigned)param1);
+    }
+    return SCPI_RES_ERR;
 }
 scpi_result_t SCPI_PWMChannelDUTYGet(scpi_t * context){
     int param1;
