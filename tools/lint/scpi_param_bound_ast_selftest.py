@@ -73,7 +73,7 @@ def main():
 
     def ck(name, cond, detail=""):
         print("%s  %s%s" % ("PASS" if cond else "FAIL", name,
-                            "" if cond else "  -- %s" % detail))
+                            "" if cond else "  -- %s" % (detail,)))
         if not cond:
             fails.append(name)
 
@@ -341,6 +341,7 @@ static scpi_result_t Un(scpi_t *context) { Elsewhere(context); return 0; }
                 "SCPI_MAXP(1) | (unsigned char)SCPI_MAXP(2)",
                 "(int)(SCPI_MAXP(1) | (1ULL << 63))",
                 "(__typeof__((unsigned char)0))SCPI_MAXP(2)",
+                "SCPI_MAXP(2) | 0x100000000", "SCPI_MAXP(2) | (1 >> 40)",
                 "SCPI_MAXP(2) & ~0x1", "SCPI_MAXP(2) << 40"):
         try:
             _r, p = run(two, [("X", "X", tag)])
