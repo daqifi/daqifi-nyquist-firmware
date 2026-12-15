@@ -2773,7 +2773,7 @@ static scpi_result_t SCPI_SetBenchmarkMode(scpi_t * context) {
      * session running with a benchmark-only rate while reporting itself as a
      * normal capped session. Refusing in the transition window costs nothing
      * -- SYST:STR:THRoughput restores the mode through
-     * Streaming_SetBenchmarkMode directly, not through this callback. */
+     * Streaming_TestModeRestore (#1504), not through this callback. */
     /* Test and store in ONE critical section. The `||` above closes the window
      * on START's side; this closes it on THIS side. Without it the sequence
      * inverts: this task reads the flags as idle, a START on the OTHER SCPI
