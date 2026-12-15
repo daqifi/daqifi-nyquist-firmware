@@ -2773,7 +2773,7 @@ static scpi_result_t SCPI_SetBenchmarkMode(scpi_t * context) {
      * session running with a benchmark-only rate while reporting itself as a
      * normal capped session. Refusing in the transition window costs nothing
      * -- SYST:STR:THRoughput restores the mode through
-     * Streaming_SetBenchmarkMode directly, not through this callback. */
+     * Streaming_TestModeRestore (#1504), not through this callback. */
     /* Test and store in ONE critical section. The `||` above closes the window
      * on START's side; this closes it on THIS side. Without it the sequence
      * inverts: this task reads the flags as idle, a START on the OTHER SCPI
@@ -3094,8 +3094,8 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
     // SYST:STR:START reuses cfg->Frequency, so leaving the bench rate behind
     // would silently become the next stream's rate (Qodo #521, same class as
     // the WiFi finder).
-    uint32_t savedBenchmark = Streaming_GetBenchmarkMode();
-    uint32_t savedPattern = Streaming_GetTestPattern();
+    StreamingTestMode savedTestMode;            // #1504: mode, pattern AND forced flag
+    Streaming_TestModeSave(&savedTestMode);
     uint64_t savedFrequency = StreamFreq_Get(pStreamCfg);   // Frequency is uint64_t — no truncation
     uint32_t savedClockPeriod = pStreamCfg->ClockPeriod;
     /* #730/#733: this path restores ClockPeriod below, so the rate-configured
@@ -3146,8 +3146,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_ElementSize(ec),
                                      false)) {
-            Streaming_SetBenchmarkMode(savedBenchmark);
-            Streaming_SetTestPattern(savedPattern);
+            Streaming_TestModeRestore(&savedTestMode);
             StreamFreq_Set(pStreamCfg, savedFrequency);     // no-op here (poke is later), kept for consistency
             pStreamCfg->ClockPeriod = savedClockPeriod;
             Streaming_RestoreRateConfigured(savedRateConfigured);   /* #730 */
@@ -3300,8 +3299,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
              * it. */
             pStreamCfg->IsEnabled = false;
         }
-        Streaming_SetBenchmarkMode(savedBenchmark);
-        Streaming_SetTestPattern(savedPattern);
+        Streaming_TestModeRestore(&savedTestMode);
         StreamFreq_Set(pStreamCfg, savedFrequency);
         pStreamCfg->ClockPeriod = savedClockPeriod;
         /* #730/#733 Qodo: Streaming_Start may already have marked the rate
@@ -3395,8 +3393,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
     SCPI_ClearStreamingOperBits(pStreamCfg);
 
     // Restore previous state
-    Streaming_SetBenchmarkMode(savedBenchmark);
-    Streaming_SetTestPattern(savedPattern);
+    Streaming_TestModeRestore(&savedTestMode);
     StreamFreq_Set(pStreamCfg, savedFrequency);
     pStreamCfg->ClockPeriod = savedClockPeriod;
     Streaming_RestoreRateConfigured(savedRateConfigured);   /* #730 */
@@ -4271,8 +4268,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // and a later no-argument SYST:STR:START reuses cfg->Frequency — so without
     // restoring, the finder (a query!) would silently leave the last probed
     // rate as the next stream's rate (Qodo #521 correctness bug).
-    uint32_t savedBenchmark = Streaming_GetBenchmarkMode();
-    uint32_t savedPattern = Streaming_GetTestPattern();
+    StreamingTestMode savedTestMode;            // #1504: mode, pattern AND forced flag
+    Streaming_TestModeSave(&savedTestMode);
     uint64_t savedFrequency = StreamFreq_Get(cfg);      // Frequency is uint64_t — no truncation
     uint32_t savedClockPeriod = cfg->ClockPeriod;
     bool savedRateConfigured = Streaming_IsRateConfigured();   /* #730, see above */
@@ -4326,8 +4323,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_ElementSize(ec),
                                      false)) {
-            Streaming_SetBenchmarkMode(savedBenchmark);
-            Streaming_SetTestPattern(savedPattern);
+            Streaming_TestModeRestore(&savedTestMode);
             RestoreSdMode(savedSdMode);
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
             return SCPI_RES_ERR;
@@ -4498,8 +4494,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // false here (FindMeasureStep stops streaming each step); Frequency/
     // ClockPeriod are restored so the finder leaves no side effect on a
     // subsequent no-arg SYST:STR:START (Qodo #521).
-    Streaming_SetBenchmarkMode(savedBenchmark);
-    Streaming_SetTestPattern(savedPattern);
+    Streaming_TestModeRestore(&savedTestMode);
     StreamFreq_Set(cfg, savedFrequency);
     cfg->ClockPeriod = savedClockPeriod;
     Streaming_RestoreRateConfigured(savedRateConfigured);   /* #730 */
