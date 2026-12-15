@@ -2385,8 +2385,8 @@ scpi_result_t SCPI_StorageSDListDir(scpi_t * context){
     // than the idle USB buffer took exactly 10 s and reported failure.
     if (!sd_card_manager_WaitForCompletionPumped(ticket, SCPI_SD_LIST_TIMEOUT_MS, NULL)) {
         LOG_E("SD:LIST? - Operation timeout\r\n");
-        pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+        /* fw#1501 r2: clears `mode` only while THIS listing's ticket holds. */
+        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);
         /* #1399: frame the error against what actually reached the wire.
          * The listing's bytes went out past the funnel, so line_open has not
          * followed them; sd_card_manager_DataReadyCB() recorded the line
@@ -4079,8 +4079,7 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
     if (!sd_card_manager_WaitForCompletion(ticket, SCPI_SD_DELETE_TIMEOUT_MS,
                                            &deleted)) {
         LOG_E("SD:DELete - Operation timeout\r\n");
-        pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);  /* fw#1501 r2 */
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
         goto __exit_point;
@@ -4624,8 +4623,7 @@ scpi_result_t SCPI_StorageSDSpaceGet(scpi_t * context) {
     if (!sd_card_manager_WaitForCompletion(ticket, SCPI_SD_SPACE_TIMEOUT_MS,
                                            &queried)) {
         LOG_E("[SD] SPACe? - Operation timeout");
-        pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);  /* fw#1501 r2 */
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
         goto __exit_point;

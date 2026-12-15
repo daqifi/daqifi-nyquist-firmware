@@ -20,7 +20,7 @@ can re-stamp the ticket between "idle" and "published".
 This check compiles the REAL ticket code from sd_card_manager.c (statics,
 sd_OpSlot, sd_OpPublishLocked, sd_OpSignalComplete, sd_OpSignalFailed,
 sd_OpTicketCollect, both waits, OpTicketOpen, OpTicketAbandon, TryClaim,
-ReleaseClaim) against the REAL header types, with a simulated tick and token,
+ReleaseClaim, OpTicketCancel) against the REAL header types, with a simulated tick and token,
 and runs:
 
   A   the issue's race: a TCP DELETE completes OK, a USB arm drains its token
@@ -34,17 +34,23 @@ and runs:
       published or abandoned.
   E   the ERROR state fails the pending ticket even when the shared result
       still says success.
-  F   a timeout abandons the ticket (the gate reopens), and that operation's
-      late completion completes nothing.
+  F   a timeout leaves the ticket pending; the handler's OpTicketCancel then
+      releases it (the gate reopens), and that operation's late completion
+      completes nothing.
   G   a previous record in the same slot does not complete a new ticket.
   H   the pumped wait pumps USB for a USB waiter and never for a TCP one.
   I   the generation skips 0 when it wraps.
   K   abandoning an OLD ticket does not cancel the pending one.
+  N   (fw#1501 r2) a timed-out handler's teardown clears `mode` only for its
+      own operation: not after that operation completed late and another one
+      (with a ticket, or without one) was armed, and no claim is granted while
+      the teardown runs -- even when the late completion lands inside it.
   P   source pins: the token is given only inside the two signal helpers;
       every signal names the operation of the state it is in (OPEN_FILE's
       DELETE path failures say DELETE); SD:LISt?, SD:DELete and SD:SPACe? open
       their ticket for their own mode and transport before writing `mode`,
-      wait on it, and act on the wait's own result; GetLastOperationResult is
+      wait on it, act on the wait's own result, and tear a timeout down only
+      through OpTicketCancel; neither wait abandons; GetLastOperationResult is
       gone.
 
 What this does NOT prove: the race on hardware. It needs a USB and a TCP
@@ -78,7 +84,8 @@ FUNCS = ("sd_OpSlot", "sd_OpPublishLocked", "sd_OpLatchRunning",
          "sd_card_manager_WaitForCompletion",
          "sd_card_manager_OpTicketOpen", "sd_card_manager_OpTicketSpace",
          "sd_card_manager_OpTicketAbandon",
-         "sd_card_manager_TryClaim", "sd_card_manager_ReleaseClaim")
+         "sd_card_manager_TryClaim", "sd_card_manager_ReleaseClaim",
+         "sd_card_manager_OpTicketCancel")
 STATICS = ("gSdOpTicketSeq", "gSdOpTicket", "gSdOpTicketMode",
            "gSdOpTicketPending", "gSdOpResult", "gSdOpRunGen")
 
@@ -148,6 +155,23 @@ sd_card_manager_op_ticket_t sd_card_manager_OpTicketOpen(
         sd_card_manager_reply_target_t waiter, sd_card_manager_mode_t mode);
 void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t ticket);
 
+/* The settings a handler applies: only `mode` matters here. gApplied is the
+ * manager's mode; gUpdates counts applies; gInUpdate runs inside an apply. */
+typedef struct { sd_card_manager_mode_t mode; } sd_card_manager_settings_t;
+static sd_card_manager_mode_t gApplied;
+static int gUpdates;
+static void (*gInUpdate)(void);
+static bool sd_card_manager_UpdateSettings(sd_card_manager_settings_t *c) {
+    gUpdates++;
+    gApplied = c->mode;
+    if (gInUpdate != NULL) {
+        void (*h)(void) = gInUpdate;
+        gInUpdate = NULL;
+        h();
+    }
+    return true;
+}
+
 %(result_t)s
 %(statics)s
 
@@ -171,6 +195,7 @@ static void reset(void) {
     gSDCardData.spaceResultValid = false;
     gTick = 0u; gToken = false; gPumps = 0; gHook = NULL;
     gSdScpiClaim = false; gBusy = false;
+    gApplied = SD_CARD_MANAGER_MODE_NONE; gUpdates = 0; gInUpdate = NULL;
 }
 /* finish(): the SD task ends the operation it is running. run(): it starts
  * the operation armed now (INIT latches the pending ticket), then ends it. */
@@ -188,6 +213,26 @@ static bool claim_then_release(void) {
         sd_card_manager_ReleaseClaim();
     }
     return got;
+}
+/* A handler's arm: the claim, a ticket (or none), `mode` applied, claim
+ * released -- what SD_ArmOrRefuse leaves. */
+static bool arm(sd_card_manager_mode_t m, bool ticketed,
+                sd_card_manager_op_ticket_t *t) {
+    if (!sd_card_manager_TryClaim()) {
+        return false;
+    }
+    if (ticketed) {
+        *t = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, m);
+    }
+    sd_card_manager_settings_t s = { m };
+    (void)sd_card_manager_UpdateSettings(&s);
+    sd_card_manager_ReleaseClaim();
+    return true;
+}
+static bool gClaimInTeardown;
+static void late_publish_then_try_claim(void) {
+    finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);   /* the operation, late */
+    gClaimInTeardown = claim_then_release();          /* another handler */
 }
 static sd_card_manager_mode_t gHookMode;
 static void hook_complete_then_drain(void) {
@@ -222,6 +267,7 @@ static void race(const char *tag, sd_card_manager_mode_t m, wait_fn wait) {
 int main(void) {
     bool ok;
     sd_card_manager_op_ticket_t a, b;
+    sd_card_manager_settings_t cfg = { SD_CARD_MANAGER_MODE_NONE };
 
     race("A", SD_CARD_MANAGER_MODE_DELETE_FILE, sd_card_manager_WaitForCompletion);
     race("A'", SD_CARD_MANAGER_MODE_LIST_DIRECTORY, sd_card_manager_WaitForCompletionPumped);
@@ -270,7 +316,13 @@ int main(void) {
     sd_OpLatchRunning();                          /* the operation starts */
     CHECK("F1 a wait with no completion times out",
           !sd_card_manager_WaitForCompletion(a, 30u, &ok));
-    CHECK("F2 the timeout abandoned the ticket (claim granted)", claim_then_release());
+    CHECK("F2 the timeout leaves the ticket pending (claim refused)",
+          !claim_then_release());
+    {
+        sd_card_manager_settings_t s = { SD_CARD_MANAGER_MODE_DELETE_FILE };
+        sd_card_manager_OpTicketCancel(a, &s);
+    }
+    CHECK("F2b the handler's cancel releases it (claim granted)", claim_then_release());
     finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);    /* the late completion */
     b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
     gToken = false;
@@ -315,7 +367,8 @@ int main(void) {
     reset();
     a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
     sd_OpLatchRunning();
-    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);       /* abandons a */
+    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);       /* times out */
+    sd_card_manager_OpTicketCancel(a, &cfg);                    /* releases a */
     b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_DELETE_FILE);
     finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);              /* a, late */
     gToken = false;
@@ -325,6 +378,7 @@ int main(void) {
     a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
     sd_OpLatchRunning();
     (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);
+    sd_card_manager_OpTicketCancel(a, &cfg);
     b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_DELETE_FILE);
     finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);              /* a, late */
     CHECK("L2 ... and leaves it pending (claim refused)", !claim_then_release());
@@ -336,6 +390,7 @@ int main(void) {
     a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_GET_SPACE);
     sd_OpLatchRunning();
     (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);
+    sd_card_manager_OpTicketCancel(a, &cfg);
     b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_GET_SPACE);
     sd_OpSignalFailed();                                         /* a's ERROR, late */
     CHECK("L4 a late ERROR does not fail a newer ticket", !claim_then_release());
@@ -382,6 +437,48 @@ int main(void) {
         CHECK("S4 a non-SPACe? record carries no counts",
               !sd_card_manager_OpTicketSpace(a, &fb, &tb));
     }
+
+    /* N: fw#1501 r2 HIGH. A handler's wait timed out; before its teardown
+     * runs, the operation completes late and another handler arms. */
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    sd_OpLatchRunning();
+    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);
+    finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);              /* a, late */
+    CHECK("N1 another handler arms a ticketed DELete",
+          arm(SD_CARD_MANAGER_MODE_DELETE_FILE, true, &b));
+    gUpdates = 0;
+    cfg.mode = SD_CARD_MANAGER_MODE_DELETE_FILE;
+    sd_card_manager_OpTicketCancel(a, &cfg);
+    CHECK("N2 ... the old handler's cancel leaves it armed and pending",
+          gUpdates == 0 && gApplied == SD_CARD_MANAGER_MODE_DELETE_FILE &&
+          !claim_then_release());
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_GET_SPACE);
+    sd_OpLatchRunning();
+    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);
+    finish(SD_CARD_MANAGER_MODE_GET_SPACE, true);                /* a, late */
+    CHECK("N3 another handler arms an operation with no ticket",
+          arm(SD_CARD_MANAGER_MODE_FORMAT, false, &b));
+    gUpdates = 0;
+    sd_card_manager_OpTicketCancel(a, &cfg);
+    CHECK("N4 ... the old handler's cancel does not clear it",
+          gUpdates == 0 && gApplied == SD_CARD_MANAGER_MODE_FORMAT);
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    sd_OpLatchRunning();
+    gApplied = SD_CARD_MANAGER_MODE_DELETE_FILE;
+    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);
+    gInUpdate = late_publish_then_try_claim;
+    gClaimInTeardown = true;
+    cfg.mode = SD_CARD_MANAGER_MODE_DELETE_FILE;
+    sd_card_manager_OpTicketCancel(a, &cfg);
+    CHECK("N5 a still-pending operation's cancel clears `mode`",
+          gUpdates == 1 && gApplied == SD_CARD_MANAGER_MODE_NONE &&
+          cfg.mode == SD_CARD_MANAGER_MODE_NONE);
+    CHECK("N6 no claim is granted while the teardown runs, even after the "
+          "late completion lands in it", !gClaimInTeardown);
+    CHECK("N7 the cancel then frees the claim and the ticket", claim_then_release());
 
     return gFails ? 1 : 0;
 }
@@ -496,6 +593,12 @@ def mgr_pins(mgr):
     if not re.search(r"got\s*=\s*!\s*gSdScpiClaim\s*&&\s*!\s*gSdOpTicketPending\s*&&"
                       r"\s*!\s*sd_card_manager_IsBusyLocked\s*\(\s*\)\s*;", mgr):
         probs.append("TryClaim does not refuse while a ticket is pending")
+    for w in ("sd_card_manager_WaitForCompletion",
+              "sd_card_manager_WaitForCompletionPumped"):
+        sp = function_span(mgr, w)
+        if sp is None or "OpTicketAbandon" in mgr[sp[0]:sp[1]]:
+            probs.append("%s must leave a timed-out ticket pending for the "
+                         "caller's OpTicketCancel (fw#1501 r2)" % w)
     return probs
 
 
@@ -542,6 +645,17 @@ def scpi_pins(scpi):
                          % (fn, wait, "&" + out if out else "NULL"))
         if out and not re.search(r"if\s*\(\s*!\s*%s\s*\)" % out, body):
             probs.append("%s: must act on the wait's own result `%s`" % (fn, out))
+        tmo = re.search(r"if\s*\(\s*!\s*%s\s*\(\s*ticket\s*,[^;{]*\)\s*\)\s*\{"
+                        r"[^}]*\}" % wait, body)
+        if (tmo is None or len(re.findall(
+                r"\bsd_card_manager_OpTicketCancel\s*\(\s*ticket\s*,\s*"
+                r"pSDCardRuntimeConfig\s*\)\s*;", tmo.group(0))) != 1
+                or len(re.findall(r"\bsd_card_manager_OpTicketCancel\s*\(", body)) != 1
+                or re.search(r"->mode\s*=\s*SD_CARD_MANAGER_MODE_NONE|"
+                             r"\bsd_card_manager_UpdateSettings\s*\(", body)):
+            probs.append("%s: a timeout must tear down only through "
+                         "OpTicketCancel(ticket, pSDCardRuntimeConfig), once, in "
+                         "the wait's failure branch (fw#1501 r2)" % fn)
     sp = function_span(scpi, "SCPI_StorageSDSpaceGet")
     if sp is not None:
         body = scpi[sp[0]:sp[1]]
@@ -633,19 +747,48 @@ MUTANTS = (
      "    r->gen = gSdOpTicket.gen;"),
     ("the plain wait returns on any token (main's behaviour)", 0,
      "        (void)xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice);\n    }\n"
-     "    sd_card_manager_OpTicketAbandon(ticket);\n    {",
+     "    /* fw#1501 r2: the ticket stays pending -- see the pumped wait. */",
      "        if (xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice) == pdTRUE) {\n"
      "            return true;\n        }\n    }\n"
-     "    sd_card_manager_OpTicketAbandon(ticket);\n    {"),
+     "    /* fw#1501 r2: the ticket stays pending -- see the pumped wait. */"),
     ("the pumped wait returns on any token", 0,
      "        (void)xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice);\n"
      "        if (pump && UsbCdc_ReopenAbandonInCommand()) {",
      "        if (xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice) == pdTRUE) {\n"
      "            return true;\n        }\n"
      "        if (pump && UsbCdc_ReopenAbandonInCommand()) {"),
-    ("a plain-wait timeout keeps the ticket", 0,
-     "    sd_card_manager_OpTicketAbandon(ticket);\n    {",
-     "    {"),
+    ("a plain-wait timeout abandons the ticket itself (r1)", 0,
+     "    /* fw#1501 r2: the ticket stays pending -- see the pumped wait. */\n",
+     "    sd_card_manager_OpTicketAbandon(ticket);\n"),
+    ("cancel ignores which ticket is pending", 0,
+     "    ours = !gSdScpiClaim && gSdOpTicketPending\n"
+     "           && gSdOpTicket.gen == ticket.gen;",
+     "    ours = !gSdScpiClaim && gSdOpTicketPending;"),
+    ("cancel ignores whether the ticket is still pending", 0,
+     "    ours = !gSdScpiClaim && gSdOpTicketPending\n"
+     "           && gSdOpTicket.gen == ticket.gen;",
+     "    ours = !gSdScpiClaim && gSdOpTicket.gen == ticket.gen;"),
+    ("cancel does not hold the claim across the teardown", 0,
+     "    if (ours) {\n        gSdScpiClaim = true;\n    }\n", ""),
+    ("cancel does not release the claim", 0,
+     "    if (ours) {\n        sd_card_manager_ReleaseClaim();\n    }\n", ""),
+    ("cancel does not abandon the ticket", 0,
+     "    sd_card_manager_OpTicketAbandon(ticket);\n    if (ours) {\n"
+     "        sd_card_manager_ReleaseClaim();",
+     "    if (ours) {\n        sd_card_manager_ReleaseClaim();"),
+    ("cancel does not clear mode", 0,
+     "        cfg->mode = SD_CARD_MANAGER_MODE_NONE;\n        (void)sd_card_manager_UpdateSettings(cfg);",
+     "        (void)sd_card_manager_UpdateSettings(cfg);"),
+    ("DELete's timeout clears mode directly again", 2,
+     "        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);  /* fw#1501 r2 */\n"
+     "        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n        result = SCPI_RES_ERR;\n"
+     "        goto __exit_point;\n    }\n\n    // Check if THIS delete",
+     "        pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_NONE;\n"
+     "        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);\n"
+     "        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n        result = SCPI_RES_ERR;\n"
+     "        goto __exit_point;\n    }\n\n    // Check if THIS delete"),
+    ("LISt?'s timeout skips the cancel", 2,
+     "        sd_card_manager_OpTicketCancel(ticket, pSDCardRuntimeConfig);\n", ""),
     ("abandon ignores the generation", 0,
      "    if (gSdOpTicketPending && gSdOpTicket.gen == ticket.gen) {",
      "    if (gSdOpTicketPending) {"),

@@ -177,6 +177,9 @@ STUB sd_card_manager_op_ticket_t sd_card_manager_OpTicketOpen(
     return t;
 }
 STUB void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t t) { (void)t; gTicketsOpen--; }
+/* fw#1501 r2: only after a timed-out wait, and wait_stub always completes, so
+ * never reached here; the wait already counted its ticket as ended. */
+STUB void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t t, sd_card_manager_settings_t *c) { (void)t; (void)c; }
 static bool wait_stub(bool *ok) {
     gWaitCalls++; gTicketsOpen--;
     if (ok != NULL) { *ok = true; gResultCalls++; }

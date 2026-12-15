@@ -386,8 +386,8 @@ extern "C" {
      * Call with the claim held, after the operands are filled and BEFORE
      * `mode` is written (a written mode is what starts the SD task). Every
      * exit that does not reach a wait must call
-     * sd_card_manager_OpTicketAbandon(); the wait abandons it itself on
-     * timeout.
+     * sd_card_manager_OpTicketAbandon(); a wait that times out leaves it
+     * pending, and the caller must then call sd_card_manager_OpTicketCancel().
      *
      * @param waiter  the transport the waiting handler runs on
      * @param mode    the operation being armed
@@ -398,6 +398,13 @@ extern "C" {
     /** @brief #1479: give up a ticket whose operation was not armed or whose
      *  wait ended. A completion that arrives later publishes nothing. */
     void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t ticket);
+
+    /** @brief fw#1501 r2: after a wait timed out -- clear `mode` in `cfg` and
+     *  apply it, but only while `ticket` is still pending (its operation may
+     *  still run), holding the claim across the teardown so no other
+     *  operation can be armed and then cleared; then abandon the ticket. */
+    void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
+                                        sd_card_manager_settings_t *cfg);
 
     /** @brief #1479: the free/total bytes a completed SPACe? query published
      *  with its own result. False unless `ticket`'s record is published and
@@ -413,7 +420,7 @@ extern "C" {
      * @param[in]  timeoutMs   Maximum time to wait in milliseconds (0 = forever)
      * @param[out] opSucceeded that operation's own result; may be NULL
      * @return true if THAT operation completed, false on timeout (the ticket
-     *         is then abandoned)
+     *         is still pending: call sd_card_manager_OpTicketCancel())
      */
     bool sd_card_manager_WaitForCompletion(sd_card_manager_op_ticket_t ticket,
                                            uint32_t timeoutMs,

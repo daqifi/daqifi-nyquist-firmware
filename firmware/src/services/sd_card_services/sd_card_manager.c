@@ -9156,7 +9156,8 @@ bool sd_card_manager_WaitForCompletionPumped(sd_card_manager_op_ticket_t ticket,
             UsbCdc_PumpWrite();
         }
     }
-    sd_card_manager_OpTicketAbandon(ticket);
+    /* fw#1501 r2: the ticket stays pending; the caller's
+     * sd_card_manager_OpTicketCancel() tears down and then releases it. */
     LOG_E("[SD] WaitForCompletion (pumped) timeout after %u ms\r\n", timeoutMs);
     return false;
 }
@@ -9182,7 +9183,7 @@ bool sd_card_manager_WaitForCompletion(sd_card_manager_op_ticket_t ticket,
         }
         (void)xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice);
     }
-    sd_card_manager_OpTicketAbandon(ticket);
+    /* fw#1501 r2: the ticket stays pending -- see the pumped wait. */
     {
         LOG_E("[SD] WaitForCompletion timeout after %u ms\r\n", timeoutMs);
         // Reads/LIST work but writes hang has two known causes; name both so the
@@ -9645,6 +9646,33 @@ void sd_card_manager_ReleaseClaim(void) {
     taskENTER_CRITICAL();
     gSdScpiClaim = false;
     taskEXIT_CRITICAL();
+}
+
+/* fw#1501 r2: a timed-out wait's teardown, bound to ITS operation. While the
+ * ticket is pending no other handler can claim (TryClaim), but the late
+ * completion of this very operation clears `pending` -- so the teardown takes
+ * the claim in the same critical section that sees the ticket still pending,
+ * and holds it until `mode` is cleared. If the ticket is no longer pending,
+ * this operation has ended and whatever runs now is someone else's: nothing
+ * is touched. */
+void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
+                                    sd_card_manager_settings_t *cfg) {
+    bool ours;
+    taskENTER_CRITICAL();
+    ours = !gSdScpiClaim && gSdOpTicketPending
+           && gSdOpTicket.gen == ticket.gen;
+    if (ours) {
+        gSdScpiClaim = true;
+    }
+    taskEXIT_CRITICAL();
+    if (ours && cfg != NULL) {
+        cfg->mode = SD_CARD_MANAGER_MODE_NONE;
+        (void)sd_card_manager_UpdateSettings(cfg);
+    }
+    sd_card_manager_OpTicketAbandon(ticket);
+    if (ours) {
+        sd_card_manager_ReleaseClaim();
+    }
 }
 
 bool sd_card_manager_IsBusy(void) {
