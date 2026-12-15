@@ -102,18 +102,21 @@ HOUSE STYLE (#907) -- WHY TWO PROPERTIES, NOT THE THREE THE TICKET NAMED
     no-op there -- every registered pattern already stays inside the
     modelled domain.
 
-ARGUMENTS (#1196) -- WHAT IS CHECKED, AND AGAINST WHAT
-    A command's row must show every argument SCPI_MAXP says its callback can
-    read, in its Example or command cell, and each Example line must be ONE
-    plain command: see `plain_use`. Descriptions are not read. The check counts
-    arguments. It does not know whether a value is valid, what an argument
-    means, or whether the description is right.
+ARGUMENTS (#1196)
+    Every argument must appear in the row's Example cell, as plain commands
+    separated by <br>.
 
-    SCOPE: it guards against MISTAKES -- a forgotten argument, a typo, a
-    commented-out part of a page. It does not defend against someone hiding
-    text on purpose. It does not interpret Markdown: what it cannot read as
-    plain text in those two cells, it refuses (`cell_lines`), even where the
-    page would look right.
+    "Every argument" is the number SCPI_MAXP declares for the callback; "plain"
+    is `plain_use`. Nothing else in the row is read. A table without an Example
+    column shows no arguments.
+
+    LIMITS: the check counts arguments. It does not know whether a value is
+    valid, what an argument means, or whether the description is right. It
+    guards against MISTAKES -- a forgotten argument, a typo, a commented-out
+    part of a page -- not against someone hiding text on purpose. It does not
+    interpret Markdown: an entity, a stray backtick or any HTML but <br> is
+    refused (`cell_lines`), even where the page would look right. The page may
+    render * or ~ inside a quoted text; that never changes the count.
 
 EXIT
     0 = in sync. 1 = drift, with each offending command named.
@@ -1106,9 +1109,8 @@ def _self_test_stream_table():
 # so the check counts the arguments of each written-out use.
 #
 # It counts only a PLAIN use: one command and simple arguments, and nothing
-# else on the line. Anything else FAILS in the Example column. Descriptions are
-# not read at all: every form a partial SCPI or Markdown reader did not know
-# was a way to pass wrongly (four audit rounds).
+# else on the line. Anything else FAILS. No other cell is read: every form a
+# partial SCPI or Markdown reader did not know was a way to pass wrongly.
 _MAXP = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
 PLACEHOLDER_CALLBACK = "SCPI_NotImplemented"  # answers an error, reads nothing
 # Each argument form is a subset of one token in libscpi's lexer.c, except the
@@ -1149,16 +1151,15 @@ def plain_use(text):
             len(re.findall(_PLAIN_ARGUMENT, m.group(2) or "")))
 
 
-# A command or example cell may hold plain text, `code`, backslash escapes and
-# <br>, nothing else. Those read the same here and on the page; whatever does
-# not is refused instead of interpreted.
+# An Example cell may hold plain text, `code`, backslash escapes and <br>. Other
+# HTML, entities and stray backticks are refused instead of interpreted.
 _CODE = re.compile(r"(?<![\\`])`([^`]+)`(?!`)")
 _ESCAPED = re.compile(r"\\([!-/:-@\[-`{-~])")
-_REFUSED = re.compile(r"[`<]|&#?\w+;|\*[^*]+\*|~[^~]+~|(?<!\w)_[^_]+_(?!\w)")
+_REFUSED = re.compile(r"[`<]|&#?\w+;")
 
 
 def cell_lines(cell):
-    """The lines of a command or example cell, or None if it is not plain."""
+    """The lines of an Example cell, or None if it holds what is refused."""
     out = []
     # The table itself turns `\\|` into `|`, before anything else reads the cell.
     for i, part in enumerate(_CODE.split(cell.replace("\\|", "|"))):
@@ -1220,7 +1221,7 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
     stale        [pattern] waivers that no longer describe the gap they name
     not_plain    [(written command, text)] an Example line that is not one
                  plain use the device sends to the row's command, or a whole
-                 command or example cell that cell_lines() refuses
+                 cell that cell_lines() refuses
     A row whose command is not registered, or declares no maximum, is skipped.
     """
     shown, too_many, not_plain = {}, set(), set()
@@ -1231,18 +1232,11 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
         pat, _cb, most = hit
         best = shown.setdefault(pat, 0)
         for i, cell in enumerate(split_row(row)):
-            example = i < len(hdr) and hdr[i].startswith("example")
-            if i and not example:
-                continue                     # prose: never read, proves nothing
+            if i >= len(hdr) or not hdr[i].startswith("example"):
+                continue
             lines = cell_lines(cell)
             if lines is None:
                 not_plain.add((cmd, cell))
-                continue
-            if not example:
-                # One use, maybe with [optional] parts: `CMD <a><br>[,<b>]`.
-                use = plain_use(re.sub(r"[\[\]]", "", " ".join(lines)).strip())
-                if use and first_match(use[0], maxima) is hit and use[1] <= most:
-                    best = max(best, use[1])
                 continue
             for line in lines:
                 if line in NO_EXAMPLE:
@@ -1293,7 +1287,7 @@ def print_argument_drift(drift, waiver_path, scheduled):
                      else f"arguments {n + 1} to {most} of {most} are")
             print(f"    {pat}: accepts up to {most}, the row shows {n}; "
                   f"{which} not in an example")
-        print("\n  Add an example that uses it (the description does not count).")
+        print("\n  Add an example that uses it; only the Example column counts.")
         print("  If the callback reads it only to refuse it, waive it with a")
         print(f"  reason in {waiver_path}.")
     if not_plain:
@@ -1306,7 +1300,7 @@ def print_argument_drift(drift, waiver_path, scheduled):
               '  An argument is a "string", a number (72, -0.5, #H48), a word or'
               '\n  a <placeholder>. Separate two examples with <br>, put notes'
               ' and\n  replies in the description, and write - for no example. Use no HTML '
-              'but <br>,\n  no formatting and no &entities; here. If the line '
+              'but <br>,\n  and no &entities; here. If the line '
               'looks right, an earlier\n  command in the table accepts the same '
               'short form: write it out in full.')
     # Ordering, as for ghosts in main(): the wiki is pushed before the PR that
@@ -2403,8 +2397,10 @@ def _self_test_arguments():
          "prose about an argument is not a use of it"),
         (real % 1, "x", cmd + "? 1", "", [], 1, plain,
          "the query's use is not the setter's"),
-        (real % 1, (" \\<a\\>,\\<b\\>",), "-", "", [], 1, miss,
-         "a refused use in the command cell documents nothing"),
+        (real % 1, (" \\<a\\>",), "-", "", [], 1, miss,
+         "the command cell proves nothing"),
+        (real % 1, (" <b> &lt;a&gt; `",), cmd + " 1", "", [], 0, "!::error::",
+         "... and nothing in it fails"),
         (real % 1, "x", cmd + ' "a,1,B"', "", [], 0, "!" + over,
          "a comma inside quotes separates nothing"),
         (real % 1, "x", cmd + ' "a""b",1,2', "", [], 1, over,
@@ -2424,12 +2420,6 @@ def _self_test_arguments():
          "#H, #Q and #B numbers, and spaces after a comma"),
         (real % 1, "x", cmd + "<br>`" + cmd + " ON`", "", [], 0, "!" + miss,
          "the second of two examples, in backticks"),
-        (real % 2, (" \\<a\\>[,\\<b\\>]",), "-", "", [], 0, "!" + miss,
-         "arguments in the command cell"),
-        (real % 2, (" <br> \\<a\\>",), "-", "", [], 1,
-         "shows 1; argument 2 of 2 is " + miss, "... counted, not assumed"),
-        (real % 1, (" (see \\<a\\>)",), "-", "", [], 1, miss,
-         "... and only as one plain use"),
         (real % 1, "x", "-", "", [], 1, miss,
          "`-` does not hide an argument"),
         (real % 1, "x", "", "", [], 1, miss, "... nor does an empty cell"),
@@ -2487,24 +2477,20 @@ def _self_test_arguments():
         (real % 2, "x", cmd + " 1 | SCPI_Real | " + cmd + " 1,2", "", [], 1,
          miss, "a cell past the last column proves nothing"),
     ] + [
-        # What the page shows differently is refused in both cells, not read.
-        row for bad, why in (
+        # Refused, not read: the page may show something else.
+        (real % 1, "x", cmd + " 1<br>" + cmd + " " + bad, "", [], 1, plain,
+         "refused: " + why) for bad, why in (
             ("<a>", "a tag, or a <name> without its backslashes"),
             ("<a\\>", "... half escaped"),
             ("1<!-- ,2 -->", "a comment"),
             ("&lt;a&gt;", "a named entity"),
             ("1&#10;" + cmd + " 2", "a newline written as an entity"),
             ("\\&lt;a>&#x3e;", "a hexadecimal entity"),
-            ('"*a*"', "italics"), ('"_a_"', "... with _"),
-            ('"~a~"', "struck out"),
             ("1 `", "a stray backtick"), ("``1``", "doubled backticks"),
             ("\\`1`", "an escaped backtick opens nothing"))
-        for row in (
-            (real % 1, "x", cmd + " 1<br>" + cmd + " " + bad, "", [], 1, plain,
-             "refused in an example: " + why),
-            (real % 1, (" " + bad,), cmd + " 1", "", [], 1, plain,
-             "refused in the command cell: " + why))
     ] + [
+        (real % 3, "x", cmd + ' "*a*","_b_","~c~"', "", [], 0, "!::error::",
+         "formatting never changes the count, so it is left alone"),
         (real % 1, "x <!-- note -->", cmd + " 1", "", ["--ghosts-warn-only"],
          1, "    01.md:3\n", "an HTML comment, scheduled too"),
         (real % 1, "x `<!--`", cmd + " 1", "", [], 0, "!HTML comment",
@@ -2531,7 +2517,10 @@ def _self_test_arguments():
     heads = [("*ESE 1", ("*ESE", 1)), ("*IDN?", ("*IDN?", 0)), (":*ESE 1", None),
              (":SYST:ECHO 1", ("SYST:ECHO", 1)), ("::SYST:ECHO 1", None),
              ("SYST:*ESE 1", None)]
-    cases, failures = len(table) + len(heads), 0
+    cases, failures = len(table) + len(heads) + 1, 0
+    if cell_lines("*ESE 0<br>*ESE 1") != ["*ESE 0", "*ESE 1"]:
+        failures += 1
+        print("  FAIL cell_lines: two common commands are not italics")
     for line, want in heads:
         if plain_use(line) != want:
             failures += 1
@@ -2552,6 +2541,14 @@ def _self_test_arguments():
         if got[5] != ([(row, line)] if refused else []):
             failures += 1
             print(f"  FAIL dispatch: {line!r} as an example of {row}: {got}")
+    cases += 1
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "01.md"), "w", encoding="utf-8") as fh:
+            fh.write("| Command | Range |\n| -- | -- |\n"
+                     "| SYSTem:StartStreamData | SYST:StartStreamData 1 |\n")
+        if argument_drift(maxima, d, {})[0] != [("SYSTem:StartStreamData", 0, 1)]:
+            failures += 1
+            print("  FAIL a table without an Example column shows no argument")
     global self_test
     for cb, text, example, waivers, extra, want, says, why in table:
         with tempfile.TemporaryDirectory() as d:

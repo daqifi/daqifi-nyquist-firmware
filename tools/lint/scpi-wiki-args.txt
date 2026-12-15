@@ -2,7 +2,7 @@
 #
 #   PATTERN  shown/maximum  # reason
 #
-# shown   = the most arguments the wiki row's example or command cell shows
+# shown   = the most arguments the wiki row's Example cell shows
 # maximum = the row's SCPI_MAXP(n) in SCPIInterface.c
 # Both are pinned, so a waiver covers the one gap that was reviewed: a new
 # optional argument raises the maximum and the row must show it.
