@@ -2483,11 +2483,11 @@ def _self_test_arguments():
             ("<a>", "a tag, or a <name> without its backslashes"),
             ("<a\\>", "... half escaped"),
             ("1<!-- ,2 -->", "a comment"),
-            ("&lt;a&gt;", "a named entity"),
+            ('"a&quot;,&quot;b"', "entities: one argument here, two on the page"),
+            ('"a&#34;,&#x22;b"', "... written as numbers"),
             ("1&#10;" + cmd + " 2", "a newline written as an entity"),
-            ("\\&lt;a>&#x3e;", "a hexadecimal entity"),
             ("1 `", "a stray backtick"), ("``1``", "doubled backticks"),
-            ("\\`1`", "an escaped backtick opens nothing"))
+            ('"\\`<a>\\`"', "an escaped backtick opens nothing"))
     ] + [
         (real % 3, "x", cmd + ' "*a*","_b_","~c~"', "", [], 0, "!::error::",
          "formatting never changes the count, so it is left alone"),
