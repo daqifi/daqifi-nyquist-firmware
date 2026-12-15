@@ -135,10 +135,11 @@ COMMON=(
   -I firmware/src/third_party/rtos/FreeRTOS/Source/portable/MPLAB/PIC32MZ
   -DHAVE_CONFIG_H
   # Without this, every translation unit that includes FreeRTOS hits
-  # portmacro.h:150's FPU #error (suppressed in cppcheck-suppress.txt),
-  # cppcheck drops that configuration, and the file is silently NOT
-  # analysed (#1309: an injected out-of-bounds write in streaming.c
-  # produced zero findings). The XC32 build defines it for the PIC32MZ.
+  # portmacro.h:150's FPU #error and cppcheck drops that configuration, so
+  # the file is NOT analysed (#1309: an injected out-of-bounds write in
+  # streaming.c produced zero findings, because that #error was suppressed).
+  # The XC32 build defines it for the PIC32MZ. Since #1309 Phase 2 a missing
+  # define fails the gate rather than going silent (preproc_guard below).
   -D__mips_hard_float=1
 )
 
