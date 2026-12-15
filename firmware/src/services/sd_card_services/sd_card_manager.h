@@ -421,6 +421,10 @@ extern "C" {
      * @param[out] opSucceeded that operation's own result; may be NULL
      * @return true if THAT operation completed, false on timeout (the ticket
      *         is still pending: call sd_card_manager_OpTicketCancel())
+     *
+     * #1474: a result is final -- once it is published the operation can no
+     * longer run. A drive select that failed and will be retried (#1478)
+     * publishes nothing; the retry's own result does.
      */
     bool sd_card_manager_WaitForCompletion(sd_card_manager_op_ticket_t ticket,
                                            uint32_t timeoutMs,

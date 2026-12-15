@@ -45,7 +45,17 @@ and runs:
       own operation: not after that operation completed late and another one
       (with a ticket, or without one) was armed, and no claim is granted while
       the teardown runs -- even when the late completion lands inside it.
-  P   source pins: the token is given only inside the two signal helpers;
+  R   (#1474) an answered operation can no longer run. A failed drive select
+      that will be retried answers nothing; the retry runs the operation once
+      and its result answers once (DELETE, LIST, GET_SPACE). Every way the
+      retry can be called off answers or is cancelled: its failures used up,
+      the card gone (the re-mount gives up), the mode cleared by a teardown
+      (SD:ENAble 1, standby, a suspend), SD disabled under it, and the
+      waiter's own timeout -- after which the operation never runs. An ERROR
+      with no retry coming disarms the operation it fails.
+      A failure count left by a command that timed out is never read as the
+      next command's retry.
+  P   source pins: the token is given only inside the three signal helpers;
       every signal names the operation of the state it is in (OPEN_FILE's
       DELETE path failures say DELETE); SD:LISt?, SD:DELete and SD:SPACe? open
       their ticket for their own mode and transport before writing `mode`,
@@ -79,7 +89,8 @@ GIVE = "xSemaphoreGive(gSDCardData.opCompleteSemaphore)"
 
 # Defined in this order in the scaffold (callees first).
 FUNCS = ("sd_OpSlot", "sd_OpPublishLocked", "sd_OpLatchRunning",
-         "sd_OpSignalComplete", "sd_OpSignalFailed", "sd_OpTicketCollect",
+         "sd_OpSignalComplete", "sd_OpSignalFailed", "sd_OpSignalTornDown",
+         "sd_OpTicketCollect",
          "sd_card_manager_WaitForCompletionPumped",
          "sd_card_manager_WaitForCompletion",
          "sd_card_manager_OpTicketOpen", "sd_card_manager_OpTicketSpace",
@@ -111,9 +122,12 @@ typedef void *SemaphoreHandle_t;
 %(ticket_t)s
 %(pump_slice)s
 %(poll_slice)s
+%(max_mount)s
+%(max_select)s
 
 static struct {
     bool lastOperationSuccess;
+    uint8_t driveSelectFailures;
     SemaphoreHandle_t opCompleteSemaphore;
     bool spaceResultValid;
     uint64_t spaceResultFreeBytes;
@@ -157,8 +171,10 @@ void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t ticket);
 
 /* The settings a handler applies: only `mode` matters here. gApplied is the
  * manager's mode; gUpdates counts applies; gInUpdate runs inside an apply. */
-typedef struct { sd_card_manager_mode_t mode; } sd_card_manager_settings_t;
-static sd_card_manager_mode_t gApplied;
+typedef struct { sd_card_manager_mode_t mode; bool enable; } sd_card_manager_settings_t;
+static sd_card_manager_settings_t gSettings;
+static sd_card_manager_settings_t *gpSDCardSettings = &gSettings;
+#define gApplied gSettings.mode
 static int gUpdates;
 static void (*gInUpdate)(void);
 static bool sd_card_manager_UpdateSettings(sd_card_manager_settings_t *c) {
@@ -196,6 +212,8 @@ static void reset(void) {
     gTick = 0u; gToken = false; gPumps = 0; gHook = NULL;
     gSdScpiClaim = false; gBusy = false;
     gApplied = SD_CARD_MANAGER_MODE_NONE; gUpdates = 0; gInUpdate = NULL;
+    gSettings.enable = true;
+    gSDCardData.driveSelectFailures = 0u;
 }
 /* finish(): the SD task ends the operation it is running. run(): it starts
  * the operation armed now (INIT latches the pending ticket), then ends it. */
@@ -240,7 +258,110 @@ static void hook_complete_then_drain(void) {
     gToken = false;                 /* another transport's arm drains it */
 }
 
+/* R: the state loop around the real helpers, one pass per call: INIT (starts
+ * only an armed, enabled operation, and latches) -> MOUNT -> CURRENT_DRIVE ->
+ * the operation, or -> ERROR -> UNMOUNT_DISK -> back to INIT. gSelectFails is
+ * how many selects still fail; gMountFails makes the (re-)mount give up;
+ * gInRetry runs between ERROR and the end of UNMOUNT_DISK. The pins hold the
+ * real states to this order. */
+static int gSelectFails, gRuns, gAnswers;
+static bool gMountFails, gParked;
+static void (*gInRetry)(void);
+static void sd_pass(void) {
+    if (gParked || !gSettings.enable || gSettings.mode == SD_CARD_MANAGER_MODE_NONE) {
+        return;
+    }
+    const sd_card_manager_mode_t m = gSettings.mode;
+    sd_OpLatchRunning();
+    const bool was = gSdOpTicketPending;
+    if (gMountFails) {
+        gSettings.mode = SD_CARD_MANAGER_MODE_NONE;       /* GIVE_UP */
+        sd_OpSignalFailed();
+    } else if (gSelectFails > 0) {
+        gSelectFails--;
+        if (++gSDCardData.driveSelectFailures >= SD_DRIVE_SELECT_MAX_FAILURES) {
+            gSettings.mode = SD_CARD_MANAGER_MODE_NONE;   /* #1478 */
+            gSDCardData.driveSelectFailures = 0u;
+        }
+        sd_OpSignalFailed();
+    } else {
+        gSDCardData.driveSelectFailures = 0u;
+        gRuns++;
+        gSettings.mode = SD_CARD_MANAGER_MODE_NONE;
+        finish(m, true);
+    }
+    if (gInRetry != NULL) {
+        void (*h)(void) = gInRetry;
+        gInRetry = NULL;
+        h();
+    }
+    sd_OpSignalTornDown();
+    if (was && !gSdOpTicketPending) {
+        gAnswers++;
+    }
+}
+static int gPasses;
+static void hook_pass(void) {                    /* one pass per blocked slice */
+    if (gPasses-- > 0) {
+        sd_pass();
+        gHook = hook_pass;
+    }
+}
+static void retry_reset(int selectFails) {
+    reset();
+    gSelectFails = selectFails; gRuns = 0; gAnswers = 0;
+    gMountFails = false; gParked = false; gInRetry = NULL; gPasses = 50;
+    gHook = hook_pass;
+}
+static void teardown_mode(void) {                /* ENAble 1 / GracefulShutdown */
+    sd_card_manager_settings_t s = { SD_CARD_MANAGER_MODE_NONE, true };
+    (void)sd_card_manager_UpdateSettings(&s);
+}
+static void teardown_and_park(void) { teardown_mode(); gParked = true; }
+static void card_gone(void) { gMountFails = true; }
+static void disable_only(void) { gSettings.enable = false; }
+static void park_only(void) { gParked = true; }
+
 typedef bool (*wait_fn)(sd_card_manager_op_ticket_t, uint32_t, bool *);
+
+/* One command whose first `fails` selects fail. */
+static void retried(const char *tag, sd_card_manager_mode_t m, wait_fn wait, int fails) {
+    char id[96];
+    bool ok = false;
+    sd_card_manager_op_ticket_t t;
+    retry_reset(fails);
+    (void)arm(m, true, &t);
+    const bool done = wait(t, 5000u, &ok);
+    snprintf(id, sizeof id, "R1 %%s, %%d failed select(s): answered with the retry's success", tag, fails);
+    CHECK(id, done && ok);
+    sd_pass(); sd_pass(); sd_pass();
+    snprintf(id, sizeof id, "R2 %%s, %%d failed select(s): ran once, answered once", tag, fails);
+    CHECK(id, gRuns == 1 && gAnswers == 1);
+}
+
+/* One command called off in its retry window by `what`. */
+static void called_off(const char *tag, void (*what)(void), bool prompt) {
+    char id[112];
+    bool ok = true;
+    sd_card_manager_op_ticket_t t;
+    retry_reset(1);
+    (void)arm(SD_CARD_MANAGER_MODE_DELETE_FILE, true, &t);
+    gInRetry = what;
+    const bool done = sd_card_manager_WaitForCompletion(t, 5000u, &ok);
+    snprintf(id, sizeof id, "R3 %%s: %%s", tag, prompt ? "fails at once" : "the wait times out");
+    CHECK(id, prompt ? (done && !ok && gTick < 500u) : !done);
+    if (!done) {
+        sd_card_manager_settings_t *s = &gSettings;
+        sd_card_manager_OpTicketCancel(t, s);
+    }
+    /* whatever called it off ends: the task is pumped, enabled, card back */
+    gParked = false; gSettings.enable = true; gMountFails = false;
+    sd_pass(); sd_pass(); sd_pass();
+    snprintf(id, sizeof id, "R4 %%s: the delete never runs afterwards", tag);
+    CHECK(id, gRuns == 0);
+    snprintf(id, sizeof id, "R5 %%s: nothing is left pending", tag);
+    CHECK(id, claim_then_release());
+}
 
 static void race(const char *tag, sd_card_manager_mode_t m, wait_fn wait) {
     char id[64];
@@ -480,6 +601,82 @@ int main(void) {
           "late completion lands in it", !gClaimInTeardown);
     CHECK("N7 the cancel then frees the claim and the ticket", claim_then_release());
 
+    /* R: #1474. */
+    retried("DELETE", SD_CARD_MANAGER_MODE_DELETE_FILE, sd_card_manager_WaitForCompletion, 1);
+    retried("LIST", SD_CARD_MANAGER_MODE_LIST_DIRECTORY, sd_card_manager_WaitForCompletionPumped, 1);
+    retried("SPACE", SD_CARD_MANAGER_MODE_GET_SPACE, sd_card_manager_WaitForCompletion, 1);
+    retried("DELETE", SD_CARD_MANAGER_MODE_DELETE_FILE, sd_card_manager_WaitForCompletion,
+            SD_DRIVE_SELECT_MAX_FAILURES - 1);
+    called_off("teardown (SD:ENAble 1)", teardown_mode, true);
+    called_off("teardown, then parked (standby, suspend)", teardown_and_park, true);
+    called_off("card removed", card_gone, true);
+    called_off("SD disabled, mode left armed", disable_only, false);
+    called_off("parked with the mode left armed", park_only, false);
+
+    retry_reset(SD_DRIVE_SELECT_MAX_FAILURES + 5);
+    (void)arm(SD_CARD_MANAGER_MODE_DELETE_FILE, true, &a);
+    ok = true;
+    CHECK("R6 the retries used up: failed, not timed out",
+          sd_card_manager_WaitForCompletion(a, 5000u, &ok) && !ok);
+    gSelectFails = 0;
+    sd_pass(); sd_pass();
+    CHECK("R7 ... and it never runs", gRuns == 0 && gAnswers == 1 && claim_then_release());
+
+    /* ERROR with the mode armed and NO retry coming (OPEN_FILE's refused
+     * names): answered, and disarmed with the answer. */
+    reset();
+    (void)arm(SD_CARD_MANAGER_MODE_LIST_DIRECTORY, true, &a);
+    sd_OpLatchRunning();
+    sd_OpSignalFailed();
+    ok = true;
+    CHECK("R8 an ERROR with no retry coming answers at once",
+          sd_card_manager_WaitForCompletionPumped(a, 100u, &ok) && !ok);
+    CHECK("R9 ... and disarms the operation", gApplied == SD_CARD_MANAGER_MODE_NONE);
+
+    /* A command that timed out after one failed select leaves the count at 1.
+     * The next command's ERROR must not read it as that command's own retry:
+     * before a select, MOUNT_DISK's give-up has cleared the mode; after one,
+     * the successful select has zeroed the count (pinned in mgr_pins). */
+    retry_reset(1);
+    (void)arm(SD_CARD_MANAGER_MODE_DELETE_FILE, true, &a);
+    gInRetry = park_only;
+    (void)sd_card_manager_WaitForCompletion(a, 5000u, &ok);
+    sd_card_manager_OpTicketCancel(a, &gSettings);
+    gParked = false;
+    CHECK("R13 a timed-out command can leave the failure count behind",
+          gSDCardData.driveSelectFailures == 1u && gRuns == 0);
+    (void)arm(SD_CARD_MANAGER_MODE_LIST_DIRECTORY, true, &b);
+    gMountFails = true; gPasses = 50; gHook = hook_pass;
+    ok = true;
+    {
+        const TickType_t t0 = gTick;
+        CHECK("R14 ... the next command's failed mount still answers at once",
+              sd_card_manager_WaitForCompletionPumped(b, 5000u, &ok) && !ok
+              && (TickType_t)(gTick - t0) < 500u);
+    }
+    CHECK("R15 ... and leaves nothing armed or pending",
+          gApplied == SD_CARD_MANAGER_MODE_NONE && claim_then_release());
+
+    /* A WRITE session's ERROR keeps its mode: its re-mount is #1031's. */
+    reset();
+    (void)arm(SD_CARD_MANAGER_MODE_WRITE, false, &a);
+    sd_OpLatchRunning();
+    sd_OpSignalFailed();
+    sd_OpSignalTornDown();
+    CHECK("R10 a WRITE's ERROR leaves its mode armed",
+          gApplied == SD_CARD_MANAGER_MODE_WRITE);
+
+    /* UNMOUNT_DISK also runs for the DEINIT that STARTS an operation, before
+     * INIT has latched it: that must not fail the new ticket. */
+    reset();
+    (void)arm(SD_CARD_MANAGER_MODE_DELETE_FILE, true, &a);
+    sd_OpSignalTornDown();
+    CHECK("R11 the arm's own UNMOUNT pass leaves its ticket pending", gSdOpTicketPending);
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    sd_OpSignalTornDown();                        /* opened, `mode` not written yet */
+    CHECK("R12 ... also before `mode` is written", gSdOpTicketPending);
+
     return gFails ? 1 : 0;
 }
 """
@@ -540,18 +737,75 @@ def block_headers(code, pos):
     return heads
 
 
+def case_body(code, state):
+    """The text of PROCESS_STATE_<state>'s case, up to the next state's."""
+    head = re.search(r"case\s+SD_CARD_MANAGER_PROCESS_STATE_%s\s*:" % state, code)
+    if not head:
+        return ""
+    nxt = re.search(r"case\s+SD_CARD_MANAGER_PROCESS_STATE_\w+\s*:|\bdefault\s*:",
+                    code[head.end():])
+    return code[head.end():head.end() + nxt.start()] if nxt else ""
+
+
+STORE = r"currentProcessState\s*=\s*SD_CARD_MANAGER_PROCESS_STATE_%s\s*;"
+
+
+def stale_count_pins(mgr):
+    """#1474: ERROR reads driveSelectFailures != 0 as "this operation's retry is
+    coming". That holds only if no other way into ERROR can carry an armed mode
+    and a count left by an earlier command: (1) before a select, every ERROR
+    store clears the mode first; (2) every state past MOUNT_DISK is entered
+    through CURRENT_DRIVE, whose successful select zeroes the count."""
+    probs = []
+    for st in ("INIT", "MOUNT_DISK"):
+        body = case_body(mgr, st)
+        for e in re.finditer(STORE % "ERROR", body):
+            run = re.split(r"[{}]", body[:e.start()])[-1]   # straight-line code
+            if not re.search(r"->mode\s*=\s*SD_CARD_MANAGER_MODE_NONE\s*;", run):
+                probs.append("%s reaches ERROR before any drive select without "
+                             "clearing the mode (a stale failure count would "
+                             "read as a retry)" % st)
+        for e in re.finditer(STORE % r"(\w+)", body):
+            if e.group(1) not in ("INIT", "MOUNT_DISK", "CURRENT_DRIVE", "ERROR"):
+                probs.append("%s enters %s without passing CURRENT_DRIVE's "
+                             "select" % (st, e.group(1)))
+    cur = case_body(mgr, "CURRENT_DRIVE")
+    if not re.match(r"\s*if\s*\(\s*!\s*sd_SelectDrive\s*\(\s*\)\s*\)", cur):
+        probs.append("CURRENT_DRIVE must select the drive before anything else")
+    sel = function_span(mgr, "sd_SelectDrive")
+    if sel is None or not re.search(r"driveSelectFailures\s*=\s*0U?\s*;\s*return\s+true"
+                                    r"\s*;", mgr[sel[0]:sel[1]]):
+        probs.append("a successful select must zero driveSelectFailures")
+    return probs
+
+
 def mgr_pins(mgr):
     probs = []
     helpers = [function_span(mgr, n) for n in ("sd_OpSignalComplete",
-                                               "sd_OpSignalFailed")]
+                                               "sd_OpSignalFailed",
+                                               "sd_OpSignalTornDown")]
     if None in helpers:
-        return ["the signal helpers are not both defined"]
+        return ["the signal helpers are not all defined"]
     gives = [m.start() for m in re.finditer(re.escape(GIVE), mgr)]
     inside = [g for g in gives if any(lo <= g <= hi for lo, hi in helpers)]
-    if len(gives) != 2 or len(inside) != 2:
-        probs.append("the completion token must be given only inside the two "
+    if len(gives) != 3 or len(inside) != 3:
+        probs.append("the completion token must be given only inside the three "
                      "signal helpers, once each (found %d give(s), %d inside)"
                      % (len(gives), len(inside)))
+    torn = function_span(mgr, "sd_OpSignalTornDown")
+    if torn is None:
+        return ["no definition of sd_OpSignalTornDown"]
+    if not re.search(r"\bsd_OpSignalTornDown\s*\(\s*\)\s*;\s*gSDCardData\s*\."
+                     r"\s*currentProcessState\s*=\s*SD_CARD_MANAGER_PROCESS_STATE_INIT"
+                     r"\s*;", case_body(mgr, "UNMOUNT_DISK")) \
+            or len(re.findall(r"\bsd_OpSignalTornDown\s*\(\s*\)\s*;", mgr)) != 1:
+        probs.append("UNMOUNT_DISK must call sd_OpSignalTornDown just before it "
+                     "returns to INIT, and nothing else may (#1474)")
+    if not re.search(r"\bsd_OpSignalFailed\s*\(\s*\)\s*;\s*gSDCardData\s*\."
+                     r"\s*currentProcessState\s*=\s*SD_CARD_MANAGER_PROCESS_STATE_"
+                     r"UNMOUNT_DISK\s*;", case_body(mgr, "ERROR")):
+        probs.append("ERROR must signal the failure and go to UNMOUNT_DISK")
+    probs += stale_count_pins(mgr)
     seen = set()
     for m in re.finditer(r"\bsd_OpSignal(Complete|Failed)\s*\(([^)]*)\)\s*;", mgr):
         line = mgr.count("\n", 0, m.start()) + 1
@@ -604,7 +858,7 @@ def mgr_pins(mgr):
 
 HANDLERS = (
     ("SCPI_StorageSDListDir", "LIST_DIRECTORY",
-     "sd_card_manager_WaitForCompletionPumped", None),
+     "sd_card_manager_WaitForCompletionPumped", "listed"),
     ("SCPI_StorageSDDelete", "DELETE_FILE",
      "sd_card_manager_WaitForCompletion", "deleted"),
     ("SCPI_StorageSDSpaceGet", "GET_SPACE",
@@ -643,8 +897,11 @@ def scpi_pins(scpi):
                           body)) != 1:
             probs.append("%s: must wait once with %s(ticket, ..., %s)"
                          % (fn, wait, "&" + out if out else "NULL"))
-        if out and not re.search(r"if\s*\(\s*!\s*%s\s*\)" % out, body):
-            probs.append("%s: must act on the wait's own result `%s`" % (fn, out))
+        if out and not re.search(
+                r"if\s*\(\s*!\s*%s\s*\)\s*\{[^}]*\b(SCPI_ExecutionError|SCPI_ErrorPush)"
+                r"\s*\([^}]*\bresult\s*=\s*SCPI_RES_ERR\s*;\s*goto\b" % out, body):
+            probs.append("%s: must push an error on the wait's own result `%s`"
+                         % (fn, out))
         tmo = re.search(r"if\s*\(\s*!\s*%s\s*\(\s*ticket\s*,[^;{]*\)\s*\)\s*\{"
                         r"[^}]*\}" % wait, body)
         if (tmo is None or len(re.findall(
@@ -680,6 +937,8 @@ def build(mgr_text, hdr_text, scpi_text):
         ticket_t=typedef_struct(hdr, "sd_card_manager_op_ticket_t", SDMGR_H),
         pump_slice=define(mgr, "SD_WAIT_PUMP_SLICE_MS", SDMGR),
         poll_slice=define(mgr, "SD_WAIT_POLL_SLICE_MS", SDMGR),
+        max_mount=define(mgr, "SD_MOUNT_MAX_RETRIES", SDMGR),
+        max_select=define(mgr, "SD_DRIVE_SELECT_MAX_FAILURES", SDMGR),
         result_t=typedef_struct(mgr, "sd_op_result_t", SDMGR),
         statics="\n".join(static_decl(mgr, n) for n in STATICS),
         funcs="\n\n".join(fn_def(mgr, n) for n in FUNCS))
@@ -716,8 +975,50 @@ MUTANTS = (
      "    if (gSdOpTicketPending && gSdOpTicketMode == completed) {"),
     ("ERROR fails whichever ticket is pending", 0,
      "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {\n"
-     "        sd_OpPublishLocked(false);",
-     "    if (gSdOpTicketPending) {\n        sd_OpPublishLocked(false);"),
+     "        const bool armed",
+     "    if (gSdOpTicketPending) {\n        const bool armed"),
+    ("ERROR answers while a retry is still coming (main's behaviour)", 0,
+     "        if (!armed || gSDCardData.driveSelectFailures == 0U) {\n"
+     "            if (armed) {\n"
+     "                gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;\n            }\n",
+     "        {\n"),
+    ("ERROR disarms an operation that has a retry coming", 0,
+     "        if (!armed || gSDCardData.driveSelectFailures == 0U) {", "        {"),
+    ("ERROR defers for any armed mode, retry or not", 0,
+     "        if (!armed || gSDCardData.driveSelectFailures == 0U) {",
+     "        if (!armed) {"),
+    ("ERROR answers without disarming", 0,
+     "            if (armed) {\n                gpSDCardSettings->mode",
+     "            if (0) {\n                gpSDCardSettings->mode"),
+    ("a teardown in the retry window is not answered", 0,
+     "                sd_OpSignalTornDown();   /* #1474 */\n", ""),
+    ("UNMOUNT_DISK fails a retry that is still armed", 0,
+     "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen\n"
+     "            && gpSDCardSettings->mode != gSdOpTicketMode) {",
+     "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {"),
+    ("UNMOUNT_DISK fails a ticket that has not started", 0,
+     "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen\n"
+     "            && gpSDCardSettings->mode != gSdOpTicketMode) {",
+     "    if (gSdOpTicketPending\n            && gpSDCardSettings->mode != gSdOpTicketMode) {"),
+    ("a mount give-up reaches ERROR with the mode armed", 0,
+     "                        gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;\n"
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;\n"
+     "                    } else {\n                        // Retry mount after delay",
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;\n"
+     "                    } else {\n                        // Retry mount after delay"),
+    ("an unsupported filesystem reaches ERROR with the mode armed", 0,
+     "                        gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;\n"
+     "                        gSDCardData.discMounted = true;  // Mark",
+     "                        gSDCardData.discMounted = true;  // Mark"),
+    ("a successful select keeps the old failure count", 0,
+     "    gSDCardData.driveSelectFailures = 0U;\n    return true;", "    return true;"),
+    ("a mount skips the drive select", 0,
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_CURRENT_DRIVE;",
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_CREATE_DIRECTORY;"),
+    ("LISt? discards its result (main's behaviour)", 2,
+     "                                                 &listed)) {",
+     "                                                 NULL)) {"),
+    ("LISt? ignores its result", 2, "    if (!listed) {", "    if (0) {"),
     ("INIT does not latch the running ticket", 0,
      "                sd_OpLatchRunning();   /* #1479: the operation starts here */\n",
      ""),
@@ -740,8 +1041,8 @@ MUTANTS = (
      "    got = !gSdScpiClaim && !gSdOpTicketPending && !sd_card_manager_IsBusyLocked();",
      "    got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked();"),
     ("ERROR publishes the shared (stale) result", 0,
-     "        sd_OpPublishLocked(false);",
-     "        sd_OpPublishLocked(gSDCardData.lastOperationSuccess);"),
+     "            sd_OpPublishLocked(false);",
+     "            sd_OpPublishLocked(gSDCardData.lastOperationSuccess);"),
     ("publish leaves the ticket pending", 0,
      "    r->gen = gSdOpTicket.gen;\n    gSdOpTicketPending = false;",
      "    r->gen = gSdOpTicket.gen;"),
