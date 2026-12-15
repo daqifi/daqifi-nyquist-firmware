@@ -3359,7 +3359,8 @@ static void Streaming_EmitSessionSummaryImpl(bool recordDying) {
          * headline, transport bytes, pipeline samples -- which keeps every
          * label self-describing and fits. The exact worst-case lengths are
          * pinned in test_1055_stream_end_summary_budget.c. (The operator's
-         * ruling said two; it was given before this was measured. Reported rather than quietly re-decided.)
+         * ruling said two; it was given before this was measured.
+         * Reported rather than quietly re-decided.)
          *
          * Each line repeats "(post-grace)" rather than stating it once: they
          * are separate log records, an operator may see any one of them alone,
