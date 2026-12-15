@@ -269,6 +269,11 @@ bool DIO_InitHardware(const tBoardConfig *pInitBoardConfiguration,
      * segments are isolated until the user I2C master claims them. */
     UserI2c_InitEnablesLow();
 
+    /* TMR3_Initialize (generated code) switches TMR3's interrupt on and nothing
+     * uses it. At one interrupt per PWM period, a PWM frequency in the MHz range
+     * would leave the CPU no time for any task. */
+    TimerApi_InterruptDisable(3);
+
     return true;
 }
 
