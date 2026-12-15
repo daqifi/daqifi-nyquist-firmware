@@ -129,14 +129,23 @@ def enclosing_block(code, anchor, label):
     raise Refused("%s: unbalanced block" % label)
 
 
-def helper_def(code):
-    span = function_span(code, HELPER)
+def helper_def(code, name=HELPER, ret="void"):
+    span = function_span(code, name)
     if span is None:
-        raise Refused("no definition of %s" % HELPER)
-    m = re.search(r"static\s+void\s+%s\s*\(" % HELPER, code)
+        raise Refused("no definition of %s" % name)
+    m = re.search(r"static\s+%s\s+%s\s*\(" % (re.escape(ret), name), code)
     if not m:
-        raise Refused("%s is not `static void %s(`" % (HELPER, HELPER))
+        raise Refused("%s is not `static %s %s(`" % (name, ret, name))
     return code[m.start():span[1] + 1]
+
+
+def drive_select_defs(mgr):
+    """#1478: the REAL bound the drive-select arm (A3) consults."""
+    return "\n".join((
+        define(mgr, "SD_MOUNT_MAX_RETRIES", SDMGR),
+        define(mgr, "SD_DRIVE_SELECT_MAX_FAILURES", SDMGR),
+        enum_block(mgr, "sd_drive_select_step_t", SDMGR),
+        helper_def(mgr, "sd_DriveSelectStep", "sd_drive_select_step_t")))
 
 
 SCAFFOLD = r"""
@@ -151,6 +160,7 @@ SCAFFOLD = r"""
 %(end_enum)s
 %(state_enum)s
 %(mass)s
+%(dsel)s
 
 #define LOG_E(...) ((void)0)
 #define pdMS_TO_TICKS(x) (x)
@@ -171,6 +181,7 @@ static struct {
     bool lastOperationSuccess;
     bool discMounted;
     bool remountWaiting;   /* #1422: read and cleared by the extracted arms */
+    uint8_t driveSelectFailures;   /* #1478: read by the drive-select arm (A3) */
     int currentProcessState;
     char filePath[64];
 } gSDCardData;
@@ -326,6 +337,7 @@ def build_sources(mgr_text, hdr_text, frame_text):
         end_enum=enum_block(frame, "sd_get_end_t", FRAME_H),
         state_enum=enum_block(mgr, "sd_card_manager_processState_t", SDMGR),
         mass=define(hdr, "SD_ASYNC_ERR_MASS_STORAGE", SDMGR_H),
+        dsel=drive_select_defs(mgr),
         eof=eof.group(0),
         helper=helper_def(mgr),
         arms="\n".join(arms),

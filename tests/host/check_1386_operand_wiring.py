@@ -6,18 +6,35 @@ naming code. This checks the firmware applies them where the guarantee
 depends on it:
 
   S  SCPI_StorageSDCrcStart, SCPI_StorageSDGetData, SCPI_StorageSDDelete each
-     refuse `fileLen > SD_OPERAND_MAX` AFTER the configured-directory strip
-     and BEFORE both the path rules (SD_ValidatePathParam) and the copy into
+     refuse `fileLen > SdOperand_Limit(rooted)` AFTER the operand resolution
+     (#1387 SD_ResolveOperand: the configured-directory strip, or the
+     rooted form) and BEFORE both the path rules (SD_ValidatePathParam) and the copy into
      opFile, and none of them still compares the operand against the old
      40-character SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX.
   G  SD:GET's length refusal releases its claim and pushes -224 (it used to
      push nothing, leaving libscpi's generic -200).
   V  SD_ValidatePathParam is the header's SdOperand_ValidatePath and nothing
      else, so the host test compiles the rules the device runs.
-  H  sd_card_manager.h sizes opFile with SD_OPERAND_MAX.
+  H  sd_card_manager.h sizes opFile with SD_OPERAND_ROOTED_MAX (#1387).
   M  sd_card_manager.c: the INIT name check lets an operand reach
-     SD_OPERAND_MAX (a logging name keeps the 40 limit), and the constants
+     SdOperand_Limit(opRooted) (a logging name keeps the 40 limit), and the constants
      SdOperand.h restates are _Static_assert-ed against the manager's own.
+
+#1387 (the root-anchored "/<path>" operand) adds the R rows:
+
+  R1 each of the three sites writes `opRooted = rooted` right after its opFile
+     copy, and SD:GET's no-operand path (the logging target) writes
+     `opRooted = false`, so a rooted operand cannot leak into the next op.
+  R2 SD_ResolveOperand: a rooted operand drops ONE '/' and sets *pRooted;
+     anything else gets the #747 strip.
+  R3 sd_card_manager.c builds the READ/CRC and the DELETE paths through
+     sd_OperandPath (twice, nowhere else), whose rooted branch uses opFile
+     alone, and no snprintf there still joins `directory` with `opFile`.
+  R4 SD:FILE refuses (-224) a rooted path that does not name the configured
+     directory, instead of re-resolving it.
+  R5 SD:GET refuses (-224) a bare "/" (a rooted operand that is empty after
+     its '/') before anything else, instead of taking the no-operand fallback
+     that reads the configured logging file (#1387 audit r1).
 
 Textual, like the other check_*.py pins: it can be fooled by a deliberate
 rewrite, and is here to catch an honest edit that drops a call. --self-test
@@ -37,8 +54,8 @@ SITES = {
     'GET': 'scpi_result_t SCPI_StorageSDGetData(scpi_t * context)',
     'DELete': 'scpi_result_t SCPI_StorageSDDelete(scpi_t * context)',
 }
-LIMIT = 'fileLen > SD_OPERAND_MAX'
-STRIP = 'SD_StripConfiguredDir(pBuff, &fileLen'
+LIMIT = 'fileLen > SdOperand_Limit(rooted)'
+STRIP = 'SD_ResolveOperand(pBuff, &fileLen'
 VALID = 'SD_ValidatePathParam(pBuff, fileLen, true)'
 COPY = 'memcpy(pSDCardRuntimeConfig->opFile, pBuff, fileLen)'
 
@@ -81,7 +98,7 @@ def check(scpi_text, mgr_text, hdr_text):
             errs.append(f'S: {name}: function not found')
             continue
         if b.count(LIMIT) != 1:
-            errs.append(f'S: {name}: fileLen > SD_OPERAND_MAX is not tested exactly once')
+            errs.append(f'S: {name}: {LIMIT} is not tested exactly once')
             continue
         pos = {k: b.find(v) for k, v in (('strip', STRIP), ('limit', LIMIT),
                                           ('valid', VALID), ('copy', COPY))}
@@ -92,12 +109,12 @@ def check(scpi_text, mgr_text, hdr_text):
         if 'SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX' in re.sub(
                 r'snprintf\(pSDCardRuntimeConfig->opFile[^;]*;', '', b):
             errs.append(f'S: {name}: still compares against the old 40-character limit')
-        if not re.search(r'if \((?:fileLen == 0 \|\| )?fileLen > SD_OPERAND_MAX\) \{', b):
+        if not re.search(r'if \((?:fileLen == 0 \|\| )?fileLen > SdOperand_Limit\(rooted\)\) \{', b):
             errs.append(f'S: {name}: the length test is not a refusal branch')
 
     g = body(s, SITES['GET'])
     if g is not None:
-        mm = re.search(r'if \(fileLen > SD_OPERAND_MAX\) \{(.*?)goto __exit_point;', g, re.S)
+        mm = re.search(r'if \(fileLen > SdOperand_Limit\(rooted\)\) \{(.*?)goto __exit_point;', g, re.S)
         if not mm:
             errs.append('G: GET has no length refusal that exits')
         else:
@@ -111,15 +128,57 @@ def check(scpi_text, mgr_text, hdr_text):
     if v is None or re.sub(r'\s+', ' ', v).strip() != '{ return SdOperand_ValidatePath(p, len, isFileName); }':
         errs.append('V: SD_ValidatePathParam is not exactly SdOperand_ValidatePath')
 
-    if not re.search(r'char opFile\[SD_OPERAND_MAX \+ 1\];', h):
-        errs.append('H: opFile is not sized SD_OPERAND_MAX + 1')
+    if not re.search(r'char opFile\[SD_OPERAND_ROOTED_MAX \+ 1\];', h):
+        errs.append('H: opFile is not sized SD_OPERAND_ROOTED_MAX + 1')
 
-    if not re.search(r'strlen\(opName\) <= \(isTransientOp\s*\?\s*\(size_t\)SD_OPERAND_MAX\s*'
+    if not re.search(r'strlen\(opName\) <= \(isTransientOp\s*\?\s*SdOperand_Limit\(gpSDCardSettings->opRooted\)\s*'
                      r':\s*\(size_t\)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX\)', m):
-        errs.append('M: the INIT name check does not let an operand reach SD_OPERAND_MAX')
+        errs.append('M: the INIT name check does not let an operand reach SdOperand_Limit(opRooted)')
+    # ---- #1387 R rows ----
+    for name, sig in SITES.items():
+        b = body(s, sig)
+        if b is None:
+            continue
+        ci = b.find(COPY)
+        ri = b.find('pSDCardRuntimeConfig->opRooted = rooted;')
+        if b.count('pSDCardRuntimeConfig->opRooted = rooted;') != 1 or ri < ci:
+            errs.append(f'R1: {name}: opRooted is not written once, after the opFile copy')
+    g = body(s, SITES['GET'])
+    if g is not None and 'pSDCardRuntimeConfig->opRooted = false;' not in g:
+        errs.append('R1: GET\'s no-operand path does not clear opRooted')
+    r = body(s, 'static const char* SD_ResolveOperand(const char *p, size_t *pLen,')
+    if r is None:
+        errs.append('R2: SD_ResolveOperand not found')
+    else:
+        rr = re.sub(r'\s+', ' ', r)
+        if ('*pRooted = SdOperand_IsRooted(p, *pLen);' not in rr
+                or 'if (*pRooted) { (*pLen)--; return p + 1; }' not in rr
+                or 'return SD_StripConfiguredDir(p, pLen, directory);' not in rr):
+            errs.append('R2: SD_ResolveOperand is not "drop one /, else the strip"')
+    op = body(m, 'static int sd_OperandPath(char *out, size_t outLen,')
+    if op is None or 'if (cfg->opRooted) { return snprintf(out, outLen, "%s", cfg->opFile); }' \
+            not in re.sub(r'\s+', ' ', op):
+        errs.append('R3: sd_OperandPath has no rooted branch that uses opFile alone')
+    if m.count('sd_OperandPath(gSDCardData.filePath,') != 2:
+        errs.append('R3: the READ/CRC and DELETE paths are not both built by sd_OperandPath')
+    if re.search(r'snprintf\([^;]*gpSDCardSettings->opFile', m):
+        errs.append('R3: a path is still joined from directory and opFile by hand')
+    f = body(s, 'scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context)')
+    if f is None or not re.search(
+            r'if \(staged == afterRoot\) \{[^}]*SCPI_ErrorPush\(context, '
+            r'SCPI_ERROR_ILLEGAL_PARAMETER_VALUE\);[^}]*goto __exit_point;', f):
+        errs.append('R4: SD:FILE does not refuse a rooted path outside SD:DIRectory')
+    g = body(s, 'scpi_result_t SCPI_StorageSDGetData(scpi_t * context)')
+    if g is None or not re.search(
+            r'SD_ResolveOperand\(pBuff, &fileLen, pSDCardRuntimeConfig->directory, &rooted\);\s*'
+            r'if \(rooted && fileLen == 0u\) \{\s*SCPI_ErrorPush\(context, '
+            r'SCPI_ERROR_ILLEGAL_PARAMETER_VALUE\);\s*result = SCPI_RES_ERR;\s*goto __exit_point;', g):
+        errs.append('R5: SD:GET does not refuse a bare "/" before its no-operand fallback')
+
     for a in (r'SD_CARD_MANAGER_MAX_BUCKET <= 999999u',
               r'SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999',
-              r'SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX'):
+              r'SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX',
+              r'SD_OPERAND_DIR_MAX == SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX'):
         if not re.search(r'_Static_assert\(' + re.escape(a), m):
             errs.append(f'M: missing _Static_assert({a}, ...)')
     return errs
@@ -128,35 +187,55 @@ def check(scpi_text, mgr_text, hdr_text):
 MUTANTS = [
     # (label, file, old, new) -- each must make check() fail
     ('CRC reverts to the 40 limit', 'scpi',
-     '    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        return SCPI_RES_ERR;',
+     '    if (fileLen == 0 || fileLen > SdOperand_Limit(rooted)) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        return SCPI_RES_ERR;',
      '    if (fileLen == 0 || fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        return SCPI_RES_ERR;'),
     ('DELete reverts to the 40 limit', 'scpi',
-     '    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {\n        LOG_E("SD:DELete',
+     '    if (fileLen == 0 || fileLen > SdOperand_Limit(rooted)) {\n        LOG_E("SD:DELete',
      '    if (fileLen == 0 || fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {\n        LOG_E("SD:DELete'),
     ('GET reverts to the 40 limit', 'scpi',
-     '        if (fileLen > SD_OPERAND_MAX) {\n            sd_card_manager_ReleaseClaim();',
+     '        if (fileLen > SdOperand_Limit(rooted)) {\n            sd_card_manager_ReleaseClaim();',
      '        if (fileLen > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX) {\n            sd_card_manager_ReleaseClaim();'),
     ('GET pushes no error', 'scpi',
-     '(unsigned)fileLen, (unsigned)SD_OPERAND_MAX);\n            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);',
-     '(unsigned)fileLen, (unsigned)SD_OPERAND_MAX);'),
+     '(unsigned)fileLen, (unsigned)SdOperand_Limit(rooted));\n            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);',
+     '(unsigned)fileLen, (unsigned)SdOperand_Limit(rooted));'),
     ('GET keeps the claim', 'scpi',
-     '        if (fileLen > SD_OPERAND_MAX) {\n            sd_card_manager_ReleaseClaim();  /* #829 release */',
-     '        if (fileLen > SD_OPERAND_MAX) {'),
+     '        if (fileLen > SdOperand_Limit(rooted)) {\n            sd_card_manager_ReleaseClaim();  /* #829 release */',
+     '        if (fileLen > SdOperand_Limit(rooted)) {'),
     ('DELete tests the length after the path rules', 'scpi',
-     '    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {\n        LOG_E("SD:DELete',
-     '    if (!SD_ValidatePathParam(pBuff, fileLen, true) && (fileLen == 0 || fileLen > SD_OPERAND_MAX)) {\n        LOG_E("SD:DELete'),
+     '    if (fileLen == 0 || fileLen > SdOperand_Limit(rooted)) {\n        LOG_E("SD:DELete',
+     '    if (!SD_ValidatePathParam(pBuff, fileLen, true) && (fileLen == 0 || fileLen > SdOperand_Limit(rooted))) {\n        LOG_E("SD:DELete'),
     ('the validator wrapper adds a rule', 'scpi',
      '    return SdOperand_ValidatePath(p, len, isFileName);',
      '    return (len <= 40u) && SdOperand_ValidatePath(p, len, isFileName);'),
     ('opFile back to 40', 'hdr',
-     'char opFile[SD_OPERAND_MAX + 1];',
+     'char opFile[SD_OPERAND_ROOTED_MAX + 1];',
      'char opFile[SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 1];'),
     ('INIT check back to 40', 'mgr',
-     '? (size_t)SD_OPERAND_MAX',
+     '? SdOperand_Limit(gpSDCardSettings->opRooted)',
      '? (size_t)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX'),
     ('bucket assert dropped', 'mgr',
      '_Static_assert(SD_CARD_MANAGER_MAX_BUCKET <= 999999u,',
      '_Static_assert(1,'),
+    ('#1387 CRC forgets opRooted', 'scpi',
+     '    pSDCardRuntimeConfig->opFile[fileLen] = \'\\0\';\n    pSDCardRuntimeConfig->opRooted = rooted;   /* #1387 */\n    /* Suspension',
+     '    pSDCardRuntimeConfig->opFile[fileLen] = \'\\0\';\n    /* Suspension'),
+    ('#1387 GET legacy path keeps a stale opRooted', 'scpi',
+     '        pSDCardRuntimeConfig->opRooted = false;\n', ''),
+    ('#1387 resolution re-resolves a rooted operand', 'scpi',
+     '    if (*pRooted) {\n        (*pLen)--;\n        return p + 1;\n    }\n', ''),
+    ('#1387 rooted path built under the directory', 'mgr',
+     '        return snprintf(out, outLen, "%s", cfg->opFile);',
+     '        return snprintf(out, outLen, "%.*s/%s", 0, "", cfg->opFile);'),
+    ('#1387 DELETE builds its own path', 'mgr',
+     '                int pathLen = sd_OperandPath(gSDCardData.filePath,\n                        SD_CARD_MANAGER_FILE_PATH_LEN_MAX, gpSDCardSettings);',
+     '                int pathLen = snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%s/%s",\n                        gpSDCardSettings->directory, gpSDCardSettings->opFile);'),
+    ('#1387 SD:FILE re-resolves a foreign rooted path', 'scpi',
+     '        if (staged == afterRoot) {',
+     '        if (staged == afterRoot && 0) {'),
+    ('#1387 GET "/" falls to the no-operand fallback', 'scpi',
+     '    if (rooted && fileLen == 0u) {\n        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);\n        result = SCPI_RES_ERR;\n        goto __exit_point;\n    }\n', ''),
+    ('#1387 GET "/" refused only when unrooted', 'scpi',
+     '    if (rooted && fileLen == 0u) {', '    if (!rooted && fileLen == 0u) {'),
     ('split assert dropped', 'mgr',
      '_Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,',
      '_Static_assert(1,'),

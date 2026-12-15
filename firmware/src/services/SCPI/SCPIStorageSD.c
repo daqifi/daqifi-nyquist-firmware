@@ -346,7 +346,7 @@ static bool SD_ArmOrRefuse(scpi_t *context, const char *cmd,
  * Ordering matters as much as atomicity -- the #736 comment learned that the
  * hard way. Callers must claim BEFORE touching any shared field. Parsing and
  * validation may precede it (they only read the SCPI context), but every write
- * to opDirectory/opFile/replyTarget/replyGeneration must follow it, and any
+ * to opDirectory/opFile/opRooted/replyTarget/replyGeneration must follow it, and any
  * failure path after a successful claim must release with MODE_NONE.
  *
  * Note the pre-existing taskENTER_CRITICAL around those operand writes guards
@@ -750,6 +750,25 @@ static const char* SD_StripConfiguredDir(const char *p, size_t *pLen,
         (*pLen)--;
     }
     return p;
+}
+
+/* #1387: resolve the file operand of SD:GET, SD:CRC and SD:DELete. A leading
+ * '/' anchors it at the card ROOT (Util/SdOperand.h): drop the '/' and set
+ * *pRooted, and the manager opens the path as given instead of under the
+ * configured directory. Anything else gets the #747 strip, exactly as before.
+ * The caller then applies SdOperand_Limit(*pRooted) and the path rules to
+ * what is returned, which is why a bare "/" (length 0) and "//x" (absolute
+ * after the '/') are refused there rather than here. SD:GET must refuse the
+ * empty rooted operand itself, before its no-operand fallback. */
+static const char* SD_ResolveOperand(const char *p, size_t *pLen,
+                                     const char *directory, bool *pRooted)
+{
+    *pRooted = SdOperand_IsRooted(p, *pLen);
+    if (*pRooted) {
+        (*pLen)--;
+        return p + 1;
+    }
+    return SD_StripConfiguredDir(p, pLen, directory);
 }
 
 scpi_result_t SCPI_StorageSDEnableSet(scpi_t * context){
@@ -1178,7 +1197,30 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
     const uint32_t dirGenAtStrip = gSdDirGeneration;
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. Before the
      * length check, so a max-length name is not rejected for the prefix. */
-    pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+    if (SdOperand_IsRooted(pBuff, fileLen)) {
+        /* #1387: "/<path>" names a file from the card root. The logging
+         * target is always staged under SD:DIRectory, so the path must name
+         * the CONFIGURED directory: "/<dir>/<name>" stages <name>, exactly as
+         * "<dir>/<name>" does. Any other rooted path is refused rather than
+         * re-resolved under the current directory -- that re-resolution is
+         * the #1387 hazard, and moving the directory is SD:DIRectory's job.
+         * A directory change after this resolution is caught at the commit
+         * by the generation snapshotted above. */
+        const char *afterRoot = pBuff + 1;
+        size_t rootLen = fileLen - 1u;
+        const char *staged = SD_StripConfiguredDir(afterRoot, &rootLen,
+                pSDCardRuntimeConfig->directory);
+        if (staged == afterRoot) {
+            LOG_E("SD:FILE - a '/' path must be in SD:DIRectory");
+            SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
+        pBuff = staged;
+        fileLen = rootLen;
+    } else {
+        pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+    }
 
     /* ⛔ #1124 L=C: the OPTIONAL OVERWRITE OPT-IN, read from every invocation
      * and DEFAULTING TO 0 WHEN OMITTED.
@@ -1690,10 +1732,12 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
     if (!SCPI_ParamCharacters(context, &pBuff, &fileLen, TRUE)) {
         return SCPI_RES_ERR;
     }
-    /* #747: accept the "<directory>/<name>" form SD:LISt? prints. */
-    pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+    /* #747: accept the "<directory>/<name>" form SD:LISt? prints; #1387: or a
+     * "/<path>" from the card root. */
+    bool rooted;
+    pBuff = SD_ResolveOperand(pBuff, &fileLen, pSDCardRuntimeConfig->directory, &rooted);
     /* #1386: up to the longest path the device writes (SD_OPERAND_MAX). */
-    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {
+    if (fileLen == 0 || fileLen > SdOperand_Limit(rooted)) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
@@ -1711,6 +1755,7 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
     /* #724: transient operand, not the logging target `file`. */
     memcpy(pSDCardRuntimeConfig->opFile, pBuff, fileLen);
     pSDCardRuntimeConfig->opFile[fileLen] = '\0';
+    pSDCardRuntimeConfig->opRooted = rooted;   /* #1387 */
     /* Suspension is checked HERE, after the operand has been parsed and
      * validated. Checking earlier meant a MALFORMED CRC request also hit the
      * refusal -- and the refusal invalidates the cached result, so a typo
@@ -1927,8 +1972,20 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
     SCPI_ParamCharacters(context, &pBuff, &fileLen, false);
     /* #747: accept the "<directory>/<name>" form SD:LISt? prints. Before the
      * length check, so a max-length name is not rejected for carrying the
-     * prefix the device itself emitted. */
-    pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+     * prefix the device itself emitted. #1387: or a "/<path>" from the card
+     * root. */
+    bool rooted;
+    pBuff = SD_ResolveOperand(pBuff, &fileLen, pSDCardRuntimeConfig->directory, &rooted);
+    /* #1387: a bare "/" names no file. Refuse it here: an empty operand is
+     * GET's no-operand form, which reads the configured logging file, so a
+     * "/" would otherwise download that file and report success. CRC and
+     * DELete refuse an empty operand already. (The #747 strip never leaves
+     * an empty operand, so only the rooted form can reach this.) */
+    if (rooted && fileLen == 0u) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
 
     /* fw#1265: the OPTIONAL tag, the 2nd parameter. Whether one was given is
      * its own flag: tag 0 is a real tag.
@@ -2020,10 +2077,10 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         /* #1386: up to the longest path the device writes (SD_OPERAND_MAX).
          * This refusal used to push nothing, so libscpi answered a generic
          * -200 and nothing said why; it is -224 like CRC and DELete. */
-        if (fileLen > SD_OPERAND_MAX) {
+        if (fileLen > SdOperand_Limit(rooted)) {
             sd_card_manager_ReleaseClaim();  /* #829 release */
             LOG_E("SD:GET - file operand too long: %u chars, max %u",
-                  (unsigned)fileLen, (unsigned)SD_OPERAND_MAX);
+                  (unsigned)fileLen, (unsigned)SdOperand_Limit(rooted));
             SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
             result = SCPI_RES_ERR;
             goto __exit_point;
@@ -2037,12 +2094,15 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         /* #724: write the transient operand, NOT the logging target `file`. */
         memcpy(pSDCardRuntimeConfig->opFile, pBuff, fileLen);
         pSDCardRuntimeConfig->opFile[fileLen] = '\0';
+        pSDCardRuntimeConfig->opRooted = rooted;   /* #1387 */
     } else {
         /* #724: legacy no-argument GET operated on the current filename; preserve
          * that by copying the logging target into opFile (without clobbering it).
          * snprintf guarantees NUL-termination within the destination bound. */
         snprintf(pSDCardRuntimeConfig->opFile, sizeof(pSDCardRuntimeConfig->opFile),
                  "%s", pSDCardRuntimeConfig->file);
+        /* #1387: the logging target lives under the configured directory. */
+        pSDCardRuntimeConfig->opRooted = false;
     }
     /* fw#1265: BOTH fields on every armed GET, under the claim, so a previous
      * tagged GET cannot leak its tag into this one. The earlier bails release
@@ -3968,14 +4028,17 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
      * length check, like the other three operand sites: the prefix costs 7
      * bytes against a 40-byte limit, so checking first rejects listed paths
      * whose filename is 34-40 characters — a length SD:FILE accepts and which
-     * GET/CRC round-trip, leaving DELETE the odd one out (audit #749). */
-    pBuff = SD_StripConfiguredDir(pBuff, &fileLen, pSDCardRuntimeConfig->directory);
+     * GET/CRC round-trip, leaving DELETE the odd one out (audit #749).
+     * #1387: or a "/<path>" from the card root, which names the directory the
+     * client LISTED instead of whichever one is configured now. */
+    bool rooted;
+    pBuff = SD_ResolveOperand(pBuff, &fileLen, pSDCardRuntimeConfig->directory, &rooted);
 
     /* #1386: up to the longest path the device writes (SD_OPERAND_MAX). The
      * path rules below, not the length, keep DELete inside the tree. */
-    if (fileLen == 0 || fileLen > SD_OPERAND_MAX) {
+    if (fileLen == 0 || fileLen > SdOperand_Limit(rooted)) {
         LOG_E("SD:DELete - file operand length %u, must be 1..%u",
-              (unsigned)fileLen, (unsigned)SD_OPERAND_MAX);
+              (unsigned)fileLen, (unsigned)SdOperand_Limit(rooted));
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         result = SCPI_RES_ERR;
         goto __exit_point;
@@ -3996,6 +4059,7 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
     /* #724: delete the transient operand, not the logging target `file`. */
     memcpy(pSDCardRuntimeConfig->opFile, pBuff, fileLen);
     pSDCardRuntimeConfig->opFile[fileLen] = '\0';
+    pSDCardRuntimeConfig->opRooted = rooted;   /* #1387 */
     LOG_D("SD:DELete - Deleting file '%s'\r\n", pSDCardRuntimeConfig->opFile);
 
     /* #1479: bind this delete's completion and result to this wait. */
