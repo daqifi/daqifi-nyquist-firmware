@@ -16,6 +16,8 @@ reads the real source, comments stripped, and pins:
       pending, settles POWER_HEALTH_REF_SETTLE_MS (20) with the reference ON,
       scans, and turns the reference OFF again; Power_Tasks calls it;
   S4  the requester never writes a rail (pWriteVariables / Power_Write);
+  S12 (r6) the power task drops a sample past its reuse time on EVERY pass,
+      before the no-request return, so tick wrap cannot make it recent again;
   S11 (r5) a requester never waits across a stream: it refuses BEFORE waiting,
       and again on EVERY poll, while the board is not in STANDBY, a power
       change is pending or a stream is enabled. Power_Up() keeps its request
@@ -138,6 +140,11 @@ def problems(src):
         out.append('S3: the service must be STANDBY+NO_CHANGE: ref ON, settle, scan, ref back')
     if 'Power_Write' in svc:
         out.append('S3: the service reconciles every rail (Power_Write); drive Vref only')
+    # S12
+    if not svc.startswith('{ taskENTER_CRITICAL(); if (sHealthOk && (xTaskGetTickCount() - '
+                          'sHealthTick) >= pdMS_TO_TICKS(POWER_HEALTH_REUSE_MS)) { '
+                          'sHealthOk = false; } taskEXIT_CRITICAL(); if (!sHealthWanted) {'):
+        out.append('S12: the service must drop an expired sample first, on every pass')
     drv = body(t['pwr'], 'static void Power_DriveVrefOnly(')
     if drv is None or 'Power_Write' in drv or re.search(r'EN_(3_3V|5_10V|12V)', drv) \
             or 'PWR_VREF_EN_Set' not in drv or 'PWR_VREF_EN_Clear' not in drv:
@@ -280,6 +287,11 @@ MUTANTS = [
     ('S3 serviced with a power change pending', 'pwr',
      '    if (pData->powerState == STANDBY &&\n        pData->requestedPowerState == NO_CHANGE) {\n',
      '    if (pData->powerState == STANDBY) {\n'),
+    ('S12 an expired sample is never dropped', 'pwr',
+     '        sHealthOk = false;\n    }\n    taskEXIT_CRITICAL();\n', '    }\n    taskEXIT_CRITICAL();\n'),
+    ('S12 dropped only when a request is pending', 'pwr',
+     '    if (sHealthOk && (xTaskGetTickCount() - sHealthTick) >=',
+     '    if (sHealthWanted && sHealthOk && (xTaskGetTickCount() - sHealthTick) >='),
     ('S11 waits with a power change pending', 'pwr',
      '           pData->requestedPowerState == NO_CHANGE &&\n           !Streaming', '           !Streaming'),
     ('S11 waits with a USB/SD stream enabled', 'pwr',
@@ -333,7 +345,7 @@ def main():
         print('#1485: ' + p)
     if probs:
         sys.exit(1)
-    print('#1485: standby health read wired (S1-S11)')
+    print('#1485: standby health read wired (S1-S12)')
 
 
 if __name__ == '__main__':

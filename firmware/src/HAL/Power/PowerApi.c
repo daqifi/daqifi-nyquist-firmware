@@ -449,6 +449,15 @@ static void Power_DriveVrefOnly(bool on) {
 }
 
 static void Power_ServiceStandbyHealth(void) {
+    /* A sample past its reuse time is dropped here, on every pass (~100 ms).
+     * Judged only by tick age at the next request, it would read as recent
+     * again for 1 s once per 2^32 ticks (49.7 days). */
+    taskENTER_CRITICAL();
+    if (sHealthOk && (xTaskGetTickCount() - sHealthTick) >=
+            pdMS_TO_TICKS(POWER_HEALTH_REUSE_MS)) {
+        sHealthOk = false;
+    }
+    taskEXIT_CRITICAL();
     if (!sHealthWanted) {
         return;
     }
