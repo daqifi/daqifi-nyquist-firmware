@@ -111,8 +111,8 @@ ARGUMENTS (#1196) -- WHAT IS CHECKED, AND AGAINST WHAT
     SCOPE: it guards against MISTAKES -- a forgotten argument, a typo, a
     commented-out half of a row, a stray `|`. It does not defend against
     someone hiding text on purpose. Text a reader cannot see is refused in
-    the two forms a mistake produces (`unseen_text`), and no other HTML is
-    interpreted.
+    the forms a mistake produces (`unseen_text`); cells are read as the page
+    shows them (`as_shown`).
 
 EXIT
     0 = in sync. 1 = drift, with each offending command named.
@@ -120,6 +120,7 @@ EXIT
 
 import argparse
 import glob
+import html
 import itertools
 import os
 import re
@@ -1149,44 +1150,82 @@ def plain_use(text):
             len(re.findall(_PLAIN_ARGUMENT, m.group(2) or "")))
 
 
-def _unescaped(cell):
-    """A cell's text with its Markdown escapes undone."""
-    cell = re.sub(r"\\([|<>_*\[\]])", r"\1", cell)
-    return cell.replace("&lt;", "<").replace("&gt;", ">")
+# As Markdown pairs them: a run of backticks closes at the next run of the
+# same length. An escaped backtick, or a run that never closes, opens nothing.
+_CODE_SPAN = re.compile(r"\\[\\`]|(`+)(?!`)(.+?)(?<!`)\1(?!`)|`+")
+_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])|(&#?\w+;)")
+_LINE_BREAK = re.compile(r"<br\s*/?>", re.I)
+# HTML the command tables use. Any other tag outside a code span is most likely
+# a <placeholder> that lacks its backslashes, and the page does not show it.
+_SHOWN_TAGS = {"br", "ul", "li"}
+
+
+def _spans(cell):
+    """[(is code, raw text)] of a cell, in order. The table itself turns
+    `\\|` into `|`, before anything else reads the cell."""
+    out, pos, cell = [], 0, cell.replace("\\|", "|")
+    for m in _CODE_SPAN.finditer(cell):
+        if not m.group(1):
+            continue
+        out += [(False, cell[pos:m.start()]), (True, m.group(2))]
+        pos = m.end()
+    return out + [(False, cell[pos:])]
+
+
+def _hidden_tags(cell):
+    """The tags in a cell that Markdown drops, with what is in them."""
+    text = "\0".join(raw for code, raw in _spans(cell) if not code)
+    tags = re.findall(r"<[A-Za-z/!?][^<>]*>?", _ESCAPE.sub("\0", text))
+    return [t for t in tags
+            if re.match(r"</?([\w-]*)", t).group(1).lower() not in _SHOWN_TAGS]
+
+
+def as_shown(cell):
+    """[(is code, text)] of a cell as the page shows it: escapes and entities
+    are undone outside `code spans` only, where <br> becomes a newline. Inside
+    one, everything is literal."""
+    def text(part):
+        part = _LINE_BREAK.sub("\n", part)
+        return _ESCAPE.sub(lambda m: m.group(1) or html.unescape(m.group(2)),
+                           part)
+    return [(code, raw if code else text(raw))
+            for code, raw in _spans(cell)]
 
 
 def example_lines(cell):
     """The lines of an Example cell; none if it says there is no example."""
-    lines = [re.sub(r"^`([^`]*)`$", r"\1", part.strip()).strip()
-             for part in re.split(r"<br\s*/?>", _unescaped(cell))]
-    return [ln for ln in lines if ln not in NO_EXAMPLE]
+    shown = "".join(part for _code, part in as_shown(cell))
+    return [ln.strip(" ") for ln in shown.split("\n")
+            if ln.strip(" ") not in NO_EXAMPLE]
 
 
 def text_uses(cell, whole=False):
     """[(header, arguments)] for each `code span` that is a plain use once its
     [optional] brackets are dropped. Other spans count for nothing. `whole`
     reads the cell as one use: a command cell may be `CMD <bytes>`."""
-    cell = _unescaped(cell)
-    spans = ([re.sub(r"\s*<br\s*/?>\s*", " ", cell.replace("`", ""))] if whole
-             else re.findall(r"`([^`]+)`", cell))
-    uses = (plain_use(re.sub(r"[\[\]]", "", s).strip()) for s in spans)
+    parts = as_shown(cell)
+    spans = ([re.sub(r" *\n *", " ", "".join(p for _code, p in parts))]
+             if whole else [p for code, p in parts if code])
+    uses = (plain_use(re.sub(r"[\[\]]", "", s).strip(" ")) for s in spans)
     return [u for u in uses if u]
 
 
 def unseen_text(wiki_dir):
     """[where and what] for wiki text that readers cannot see but this file
-    would read: an HTML comment, or a cell beyond the table's last column
-    (Markdown drops it; an unescaped `|` is the usual cause)."""
+    would read: an HTML comment; in a command row, a cell beyond the last
+    column (an unescaped `|` is the usual cause) or a tag such as <name>."""
     out = []
     for path in sorted(glob.glob(os.path.join(wiki_dir, "*.md"))):
         with open(path, encoding="utf-8", errors="replace") as fh:
             out += [f"{os.path.basename(path)}:{no}: an HTML comment (<!--)"
                     for no, line in enumerate(fh, 1) if "<!--" in line]
     for cmd, row, hdr in _iter_command_rows(wiki_dir):
-        cells = len(split_row(row))
-        if cells > len(hdr):
-            out.append(f"{cmd}: {cells} cells in a table of {len(hdr)} "
+        cells = split_row(row)
+        if len(cells) > len(hdr):
+            out.append(f"{cmd}: {len(cells)} cells in a table of {len(hdr)} "
                        f"columns (write | inside a cell as \\|)")
+        out += [f"{cmd}: {tag} is read as HTML (write \\<name\\>, or put it "
+                f"in `backticks`)" for c in cells for tag in _hidden_tags(c)]
     return out
 
 
@@ -2382,8 +2421,10 @@ def _self_test_arguments():
          "too many, scheduled: the wiki is pushed first"),
         (real % 2, "`SYST:DEV:NAME <a>[,<b>]` sets it", cmd + " 1", "", [], 0,
          "!" + miss, "missing in the example, named in the text"),
-        (real % 2, "`SYST:DEV:NAME \\<a\\|b\\>,<c>`", cmd + " 1", "", [], 0,
-         "!" + miss, "Markdown-escaped placeholder"),
+        (real % 2, "`SYST:DEV:NAME <a\\|b>,<c>`", cmd + " 1", "", [], 0,
+         "!" + miss, "an escaped pipe in a code span"),
+        (real % 1, "`SYST:DEV:NAME \\<a\\>`", cmd, "", [], 1, miss,
+         "other backslashes in a code span are shown, so not plain"),
         (real % 2, "x", cmd + " 1", "", [], 1,
          "shows 1; argument 2 of 2 is " + miss, "missing everywhere, and named"),
         (real % 3, "x", cmd, "", ["--ghosts-warn-only"], 1,
@@ -2475,6 +2516,34 @@ def _self_test_arguments():
          plain, "not plain: prose before the command"),
         (real % 1, "`SYST:DEV:NAME <a>`", "SYST:OTHer 1", "", [], 1, plain,
          "another command is not an example of this one"),
+        (real % 1, (" <a>",), "-", "", [], 1, cmd + ": <a> is read as HTML",
+         "a placeholder the page hides, in the command cell"),
+        (real % 1, "x", cmd + " <a>", "", [], 1, cmd + ": <a> is read as HTML",
+         "... in the example"),
+        (real % 0, "the <name> to set", cmd, "", [], 1,
+         cmd + ": <name> is read as HTML", "... anywhere in a command row"),
+        (real % 0, "a <b\\>", cmd, "", [], 1, "is read as HTML",
+         "... half escaped"),
+        (real % 0, "<ul><li>1 < 2</li></ul> \\<a\\> &lt;b&gt; `<c>`<br>", cmd,
+         "", [], 0, "!readers cannot see", "what the page does show"),
+        (real % 1, "x", cmd + " \\<a\\>", "", [], 0, "!" + miss,
+         "an escaped placeholder in the example"),
+        (real % 1, "x", "`" + cmd + " <a>`", "", [], 0, "!" + miss,
+         "... or one in backticks"),
+        (real % 1, "x", cmd + " &lt;a&gt;", "", [], 0, "!" + miss,
+         "... or written with entities"),
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " 1&lt;br&gt;" + cmd + " 2", "",
+         [], 1, plain, "an escaped <br> is text, not a line break"),
+        (real % 1, "x", "`" + cmd + ' "a<br>b"`', "", [], 0, "!" + plain,
+         "... and so is one in a code span"),
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " 1 `", "", [], 1, plain,
+         "a stray backtick is text"),
+        (real % 1, "x", "``" + cmd + " 1``", "", [], 0, "!" + miss,
+         "two backticks close at two"),
+        (real % 1, "``SYST:DEV:NAME 1`", cmd, "", [], 1, miss,
+         "... and not at one"),
+        (real % 1, "\\`SYST:DEV:NAME 1`", cmd, "", [], 1, miss,
+         "an escaped backtick opens nothing"),
         (real % 2, "<!-- `SYST:DEV:NAME <a>,<b>` -->", cmd + " 1", "", [], 1,
          "01.md:3: an HTML comment", "a commented-out use"),
         (real % 1, "x <!-- note -->", cmd + " 1", "", ["--ghosts-warn-only"],
