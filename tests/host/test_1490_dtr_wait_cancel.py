@@ -47,6 +47,9 @@ Rows:
   9. A fall serviced between commands with output still queued (no wait
      saw it): the service drops and counts the bytes, and only the next
      open counts UsbReopenAborts.
+ 10. The same fall while a USB SD reply is running: the SD abort SUCCEEDS,
+     and the queued bytes are still dropped -- the abort only marks the
+     producer and cancels no transfer (fw#1503 r1).
 
 Wiring (static):
   WAITS every loop whose body steps through UsbCdc_WriteWaitStep checks
@@ -63,6 +66,10 @@ On the CDC event handler's SET_CONTROL_LINE_STATE case:
         behind a compiler barrier -- so the woken step sees the latch and the
         state. UsbCdc_WakeUsbTask has exactly two callers in the tree
         (FinalizeWrite and this case): the #185 single-slot contract.
+On UsbCdc_ServiceReopenEdge:
+  DROP  the fall branch drops as its own statement
+        (`int dropped = UsbCdc_ReopenDropWrites(client);`), never as the
+        operand of a short-circuit, as its two siblings do (fw#1503 r1).
 
 --mutants applies each mutant to the source and requires the run to FAIL.
 """
@@ -283,6 +290,17 @@ int main(void) {
     UsbCdc_ServiceReopenEdge(u);
     CHECK(gUsbReopenAborts == 1, "9 the next open counts it once");
 
+    /* 10 (fw#1503 r1): a fall serviced while a USB SD reply is running. The
+     * abort SUCCEEDS, and the queued output must still be dropped: the abort
+     * only marks the producer, it cancels no transfer. */
+    reset();
+    gSdActive = 1; queue_raw("abcd");
+    u->dtrFell = true; u->state = USB_CDC_STATE_WAIT;
+    UsbCdc_ServiceReopenEdge(u);
+    CHECK(gSdMarked, "10 the fall abandons the running SD reply");
+    CHECK(u->wCirbuf.n == 0 && gUsbWriteDropBytes == 4, "10 ... AND drops the queued bytes although the abort succeeded");
+    CHECK(gUsbReopenAborts == 0, "10 ... without counting an open");
+
     CHECK(gCritDepth == 0, "every critical section is left");
     printf("test_1490_dtr_wait_cancel: %d failure(s)\n", fails);
     return fails ? 1 : 0;
@@ -391,6 +409,19 @@ def check_wiring(usb_src, others):
         cs = case.find("USB_DEVICE_ControlStatus")
         if cs < 0 or cs < w.end():
             probs.append("WAKE: the wake is not ahead of USB_DEVICE_ControlStatus")
+    # DROP (fw#1503 r1): the fall branch calls the drop unconditionally, as
+    # its two siblings do -- never as the right operand of a short-circuit.
+    body = function_body(code, r"^static\s+void\s+UsbCdc_ServiceReopenEdge\s*\([^)]*\)\s*")
+    fall = re.search(r"if\s*\(\s*client->dtrFell\s*\)\s*\{(.*?)\n    \}", body, re.S)
+    if fall is None:
+        probs.append("DROP: no dtrFell branch in UsbCdc_ServiceReopenEdge")
+    else:
+        fb = fall.group(1)
+        if not re.search(r"^\s*int\s+dropped\s*=\s*UsbCdc_ReopenDropWrites\s*\(\s*client\s*\)\s*;", fb, re.M):
+            probs.append("DROP: the fall branch does not drop as its own statement "
+                         "(`int dropped = UsbCdc_ReopenDropWrites(client);`)")
+        if re.search(r"(\|\||&&)\s*\(?\s*UsbCdc_ReopenDropWrites", fb):
+            probs.append("DROP: the fall branch's drop is the operand of a short-circuit")
     callers = len(WAKE_RE.findall(code)) + sum(
         len(WAKE_RE.findall(strip_comments(t))) for t in others.values())
     if callers != 2:
@@ -430,8 +461,14 @@ MUTANTS = [
      "    if (UsbCdc_CallerIsUsbTask() && (UsbCdc_ReopenDropWrites(client) > 0)) {",
      "    if (UsbCdc_ReopenDropWrites(client) > 0) {"),
     ("the fall service counts a close as an open",
-     "        if (aborted || (UsbCdc_ReopenDropWrites(client) > 0)) {\n            gUsbReopenAbandonedEarly = true;\n        }\n    }\n    if (client->dtrOpenEdge) {",
-     "        if (aborted || (UsbCdc_ReopenDropWrites(client) > 0)) {\n            gUsbReopenAborts++;\n        }\n    }\n    if (client->dtrOpenEdge) {"),
+     "        if (aborted || (dropped > 0)) {\n            gUsbReopenAbandonedEarly = true;\n        }\n    }\n    if (client->dtrOpenEdge) {",
+     "        if (aborted || (dropped > 0)) {\n            gUsbReopenAborts++;\n        }\n    }\n    if (client->dtrOpenEdge) {"),
+    ("the fall service drops only when the SD abort did not (fw#1503 r1)",
+     "        bool aborted = sd_card_manager_AbortUsbReply();\n        int dropped = UsbCdc_ReopenDropWrites(client);\n        if (aborted || (dropped > 0)) {",
+     "        bool aborted = sd_card_manager_AbortUsbReply();\n        if (aborted || (UsbCdc_ReopenDropWrites(client) > 0)) {"),
+    ("the fall service skips the drop entirely",
+     "        int dropped = UsbCdc_ReopenDropWrites(client);\n        if (aborted || (dropped > 0)) {",
+     "        int dropped = 0;\n        if (aborted || (dropped > 0)) {"),
     ("the fall service never clears its latch",
      "    if (client->dtrFell) {\n        client->dtrFell = false;\n",
      "    if (client->dtrFell) {\n"),
@@ -520,7 +557,7 @@ def main():
         print("check-1490: " + p)
     if not probs:
         print("check-1490: a DTR edge ends a USB-task write wait and cancels the "
-              "armed transfer there (WAITS, EDGE, WAKE, model rows 1-9)")
+              "armed transfer there (WAITS, EDGE, WAKE, DROP, model rows 1-10)")
     return 1 if probs else 0
 
 

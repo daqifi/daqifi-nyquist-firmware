@@ -1941,8 +1941,14 @@ static bool UsbCdc_ReopenDropInCommand(void) {
  * that belongs to an opener that has gone. On the USB task the in-flight
  * write is cancelled and the queue dropped AT ONCE (UsbCdc_ReopenDropWrites),
  * instead of after the command returns, so an armed transfer cannot complete
- * to the next opener while the wait sleeps (#1472's residuals: the final
- * SCPI_USB_Flush, a pumped listing). The transport's drop only: these waits
+ * to the next opener while the wait sleeps (#1472's residual: the final
+ * SCPI_USB_Flush). These are the waits that step through
+ * UsbCdc_WriteWaitStep, which the edge's notification wakes. A pumped
+ * SD:LISt? is NOT one of them: it blocks on the SD completion semaphore in
+ * 2 ms slices (sd_card_manager_WaitForCompletionPumped), which the
+ * notification does not wake, so it sees the edge through
+ * UsbCdc_ReopenAbandonInCommand at its next slice -- up to one slice after
+ * the edge, not at it. The transport's drop only: these waits
  * sit on the USB write path, which must not reach sd_card_manager_* (#1353).
  * The drop is remembered so the edge's open counts it once in
  * UsbReopenAborts. The latches are left for UsbCdc_ServiceReopenEdge, which
@@ -1989,11 +1995,15 @@ static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
      * as the recovery, but not counted here: UsbReopenAborts counts OPENS
      * (the wiki row), so the drop is remembered and the next open's recovery
      * counts it once. A fall and a rise latched in one pass are serviced in
-     * that order, as they happened. */
+     * that order, as they happened. The drop runs whatever the abort
+     * returned, as in the two siblings: aborting the SD reply only marks its
+     * producer, it cancels no USB transfer, so `aborted || drop()` would leave
+     * the armed transfer and the queue for the next opener (fw#1503 r1). */
     if (client->dtrFell) {
         client->dtrFell = false;
         bool aborted = sd_card_manager_AbortUsbReply();
-        if (aborted || (UsbCdc_ReopenDropWrites(client) > 0)) {
+        int dropped = UsbCdc_ReopenDropWrites(client);
+        if (aborted || (dropped > 0)) {
             gUsbReopenAbandonedEarly = true;
         }
     }
