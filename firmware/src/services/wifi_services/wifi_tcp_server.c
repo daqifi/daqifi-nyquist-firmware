@@ -182,11 +182,11 @@ static bool TcpServerFlush(void) {
     // during high-rate streaming when WiFi bandwidth is saturated
     // #1492: these bytes may go only to the connection they were queued for.
     // The WINC can give its number to a new client at any point, including
-    // while this task holds wMutex. The ORDER closes every interleaving, with
-    // no reliance on task priorities: an adoption that finds wMutex held sets
-    // pendingBufferReset and only then publishes the new session. So a new
-    // session copied here comes with the flag set, and an old one is refused
-    // by the driver's comparison.
+    // while this task holds wMutex. From the driver's session store on, the
+    // ORDER closes every interleaving, whatever the task priorities: an adoption
+    // that finds wMutex held sets pendingBufferReset, then publishes the new
+    // session. So a new session copied here comes with the flag set, and an old
+    // one is refused. Sends made before that store: see WriteStream's header.
     const uint16_t session = gpServerData->client.sessionId;
     if (gpServerData->client.pendingBufferReset) {
         return false;   // the next wMutex holder discards the old client's bytes

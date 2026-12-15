@@ -415,10 +415,10 @@ size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, siz
  * wifi_tcp_server_WriteBufferFor that generation: a stream that belongs to one
  * connection -- a SYSTem:STReam:WIFI:FINd? sweep a TCP client issued -- is
  * refused once its issuer is gone, and what was queued before is not sent to a
- * client the host has accepted since (TcpServerFlush). NOT COVERED: a send made
- * while the WINC has already reassigned the number but the host has not yet
- * processed that accept. It carries the old session ID; what the chip does with
- * it is not known from host source (the same limit as #1433).
+ * client the host has accepted since (TcpServerFlush). NOT COVERED: sends made
+ * before the host has processed the accept of a number the WINC already reused.
+ * The chip delivers them to the NEW client despite their old session ID: 55-121
+ * bytes in 8 of 8 tries on a delay image, 6-10 ms after it connected (3 timed).
  */
 size_t wifi_tcp_server_WriteStream(const char* data, size_t len);
 
