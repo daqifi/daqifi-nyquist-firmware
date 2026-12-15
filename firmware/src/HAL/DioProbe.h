@@ -66,9 +66,12 @@ typedef struct {
 #define DIO_PROBE_ADHOC_FIRST      10  //!< probes 10..15 compile-time
 #define DIO_PROBE_MAX_DIO_CHANNEL  15  //!< last valid DIO channel index
 
-/*! Compile-time enable mask for ad-hoc probes. Default 0 = all ad-hoc
- *  probe calls expand to nothing. Developer sets bits in BoardConfig.h
- *  or on the compiler command line for probes they want live. */
+/*! Compile-time enable mask for ad-hoc probes. Bit N enables the
+ *  DIO_PROBE_*(N) macros for probe N (default mapping: DIO N). Bits 10-15
+ *  are the ad-hoc range; 0-9 belong to the standard probes. Default 0 = all
+ *  ad-hoc probe calls expand to nothing. To make probes live, change the
+ *  value here or pass -DDIO_PROBE_ENABLE_MASK=0x0400u. This is the only
+ *  definition: every user of the macros includes this header (#1520). */
 #ifndef DIO_PROBE_ENABLE_MASK
 #define DIO_PROBE_ENABLE_MASK 0x0000u
 #endif
