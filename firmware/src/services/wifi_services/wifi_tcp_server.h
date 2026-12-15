@@ -289,6 +289,15 @@ typedef struct s_tcpClientContext
     volatile uint8_t inflightHead;
     volatile uint8_t inflightTail;
 
+    /** #1492: sends accepted by the WINC, and completions that confirmed at
+     *  least one byte. Event counts, not statistics: SYST:STR:STATS:CLEar
+     *  leaves them alone, and a reader compares two readings for change, so
+     *  wrapping is harmless. Written under taskENTER_CRITICAL with tcpInFlight
+     *  (TcpServerFlush, wifi_tcp_server_SendCompleted); read through
+     *  wifi_tcp_server_GetSendProgress. */
+    uint32_t sendsHanded;
+    uint32_t sendsConfirmed;
+
     /** #956: flush attempts refused by TcpServerFlush's own authoritative
      *  WIFI_TCP_MAX_IN_FLIGHT check, taken under taskENTER_CRITICAL.
      *
@@ -316,6 +325,12 @@ typedef struct s_tcpClientContext
      *  targets the connection that issued it, so a later client inheriting
      *  the single slot can never receive it. */
     volatile uint32_t connGeneration;
+
+    /** #1492: the WINC driver's session ID for clientSocket. Stored at
+     *  PublishAccepted, before the generation and the socket. Never 0 while a
+     *  client holds the slot. An addition to connGeneration, not a
+     *  replacement: the driver's count restarts at socketInit. */
+    volatile uint16_t sessionId;
 
     /** #663: tick of the last RX or TX activity on this connection. Stamped at
      *  ACCEPT, on every SOCKET_MSG_RECV, and on every successful send(). The
@@ -392,6 +407,41 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len);
  * stream keeps wifi_tcp_server_WriteBuffer.
  */
 size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len);
+
+/**
+ * #1492: the device-wide stream writer. Unbound (the default), it is
+ * wifi_tcp_server_WriteBuffer: the stream goes to whichever client holds the
+ * slot. Bound with wifi_tcp_server_BindStream, it is
+ * wifi_tcp_server_WriteBufferFor that generation: a stream that belongs to one
+ * connection -- a SYSTem:STReam:WIFI:FINd? sweep a TCP client issued -- is
+ * refused once its issuer is gone, and what was queued before is not sent to a
+ * client the host has accepted since (TcpServerFlush). NOT COVERED: sends made
+ * before the host has processed the accept of a number the WINC already reused.
+ * The chip delivers them to the NEW client despite their old session ID: 55-121
+ * bytes in 8 of 8 tries on a delay image, 6-10 ms after it connected (3 timed).
+ */
+size_t wifi_tcp_server_WriteStream(const char* data, size_t len);
+
+/** #1492: bind the stream to `generation` until wifi_tcp_server_UnbindStream.
+ *  Call only while no stream is running (the binder holds the session claim),
+ *  so the streaming task never sees the pair change under a write. */
+void wifi_tcp_server_BindStream(uint32_t generation);
+
+/** #1492: release wifi_tcp_server_BindStream; the stream is device-wide again. */
+void wifi_tcp_server_UnbindStream(void);
+
+/** #1492: is the link delivering? One consistent snapshot of sends handed to
+ *  the WINC, completions that confirmed at least one byte, and sends still in
+ *  flight. A client that left with a command pending is not reported as a
+ *  disconnect (no receive is armed until that command runs), but its sends
+ *  stop being confirmed: they fail, or, if it merely stopped reading, they
+ *  stay in flight. */
+typedef struct {
+    uint32_t handed;
+    uint32_t confirmed;
+    uint8_t  inFlight;
+} wifi_tcp_server_sendProgress_t;
+void wifi_tcp_server_GetSendProgress(wifi_tcp_server_sendProgress_t* out);
 
 /** #598: true when the given SCPI context is the WiFi TCP console's. */
 bool wifi_tcp_server_ContextIsTcp(const scpi_t* context);

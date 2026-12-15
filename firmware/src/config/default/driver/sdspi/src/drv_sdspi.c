@@ -2573,6 +2573,8 @@ static void lDRV_SDSPI_AttachDetachTasks
                 dObj->isAttached = DRV_SDSPI_IS_DETACHED;
                 dObj->detachHoldStart = SYS_TIME_Counter64Get();
                 dObj->detachHoldActive = true;
+                LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 - card dropped for %lu ms. NOT a card fault.",
+                      (unsigned long)dObj->detachHoldMs);
             }
             if (dObj->isAttachedLastStatus != dObj->isAttached)
             {
@@ -4321,6 +4323,22 @@ void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs)
     }
     gDrvSDSPIObj[object].detachHoldMs = holdMs;
     gDrvSDSPIObj[object].detachRequested = true;
+}
+
+/* #1518: withdraw a RequestDetach the driver has not acted on. Call from the
+   SD task: it also runs the driver and makes the request, so this never lands
+   in the middle of the drop. A drop already taken, and its hold, stand. */
+bool DRV_SDSPI_CancelDetach(SYS_MODULE_OBJ object)
+{
+    bool wasPending;
+
+    if (object >= DRV_SDSPI_INSTANCES_NUMBER)
+    {
+        return false;
+    }
+    wasPending = gDrvSDSPIObj[object].detachRequested;
+    gDrvSDSPIObj[object].detachRequested = false;
+    return wasPending;
 }
 
 /* #1217: a SetCrcMode request an attached card has not yet been re-initialized

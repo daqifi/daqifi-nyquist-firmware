@@ -35,6 +35,9 @@ WDRV_WINC_DEBUG_PRINT_CALLBACK pfWINCDebugPrintCb = NULL;
 static unsigned gRecvCmds;   /* SOCKET_CMD_RECV requests sent to the chip */
 static uint16_t gLastRecvSession; /* session ID the last RECV request carried */
 static unsigned gCloseCmds;  /* SOCKET_CMD_CLOSE requests sent to the chip */
+static unsigned gSendCmds;         /* SOCKET_CMD_SEND requests sent to the chip */
+static uint16_t gLastSendSession;  /* session ID the last SEND request carried */
+static void (*gInAccept)(void);    /* runs inside the accept callback */
 static uint8_t gReply[64];    /* the canned reply hif_receive hands back */
 static unsigned gAccepts;
 static uint8_t gBuf[64];
@@ -49,6 +52,10 @@ int8_t hif_send(uint8_t u8Gid, uint8_t u8Opcode, uint8_t *pu8CtrlBuf, uint16_t u
     if (op == SOCKET_CMD_RECV) {
         gRecvCmds++;
         gLastRecvSession = ((tstrRecvCmd *) pu8CtrlBuf)->u16SessionID;
+    }
+    if (op == SOCKET_CMD_SEND) {
+        gSendCmds++;
+        gLastSendSession = ((tstrSendCmd *) pu8CtrlBuf)->u16SessionID;
     }
     if (op == SOCKET_CMD_CLOSE) gCloseCmds++;
     return M2M_SUCCESS;
@@ -74,6 +81,7 @@ static void app_cb(SOCKET sock, uint8_t u8Msg, void *pvMsg)
     if (u8Msg == SOCKET_MSG_ACCEPT) {
         gAccepts++;
         gAcceptedSock = ((tstrSocketAcceptMsg *) pvMsg)->sock;
+        if (gInAccept) gInAccept();
     }
 }
 
@@ -109,7 +117,9 @@ static void fresh(void)
     memset((void *) gastrSockets, 0, sizeof gastrSockets);
     gastrSockets[0].bIsUsed = 1;            /* the listen socket */
     gpfAppSocketCb = app_cb;
-    gRecvCmds = gCloseCmds = gAccepts = 0;
+    gRecvCmds = gCloseCmds = gAccepts = gSendCmds = 0;
+    gLastSendSession = 0;
+    gInAccept = NULL;
     gAcceptedSock = -1;
     gLastRecvSession = 0;
     gu32DaqifiRecvSessionDiscards = 0;
@@ -246,6 +256,55 @@ TEST(forgetting_a_socket_clears_the_entry_and_sends_no_close) {
     ASSERT_EQ(gCloseCmds, 0u);
 }
 
+/* #1492 r3: the accept handler stores the new session ID before it calls the
+ * application. A higher-priority task sending for the OLD client in that gap
+ * (here: at the top of the callback, before the application has retired A)
+ * must not reach the new one. */
+static uint16_t gSessA;
+static int16_t gGapPlain, gGapOnSession;
+static unsigned gGapSendsPlain, gGapSendsOnSession;
+static void send_for_a_in_the_gap(void)
+{
+    gGapOnSession = socketDaqifiSendOnSession(1, gBuf, sizeof gBuf, 0, gSessA);
+    gGapSendsOnSession = gSendCmds;
+    gGapPlain = send(1, gBuf, sizeof gBuf, 0);
+    gGapSendsPlain = gSendCmds - gGapSendsOnSession;
+}
+
+TEST(a_send_for_the_old_client_in_the_accept_gap_is_refused) {
+    fresh();
+    winc_accepts(1);                          /* client A */
+    gSessA = socketDaqifiSessionId(1);
+    ASSERT_TRUE(gSessA != 0);
+    ASSERT_EQ(socketDaqifiSendOnSession(1, gBuf, sizeof gBuf, 0, gSessA), SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gSendCmds, 1u);
+    ASSERT_EQ(gLastSendSession, gSessA);
+    gSendCmds = 0;
+    gInAccept = send_for_a_in_the_gap;
+    winc_accepts(1);                          /* B, on A's number */
+    ASSERT_EQ(gGapOnSession, SOCK_ERR_CONN_ABORTED);
+    ASSERT_EQ(gGapSendsOnSession, 0u);        /* nothing reached the chip */
+    /* The defect, shown: the vendor call addresses A's bytes to B. */
+    ASSERT_EQ(gGapPlain, SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gGapSendsPlain, 1u);
+    ASSERT_EQ(gLastSendSession, socketDaqifiSessionId(1));
+    ASSERT_TRUE(gLastSendSession != gSessA);
+}
+
+TEST(send_without_an_expectation_is_the_vendors) {
+    fresh();
+    ASSERT_EQ(send(1, gBuf, sizeof gBuf, 0), SOCK_ERR_INVALID_ARG);   /* unused */
+    winc_accepts(1);
+    ASSERT_EQ(send(1, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gLastSendSession, socketDaqifiSessionId(1));
+    uint16_t sess = socketDaqifiSessionId(1);
+    ASSERT_EQ(shutdown(1), SOCK_ERR_NO_ERROR);
+    /* A closed entry stays INVALID_ARG, not CONN_ABORTED. */
+    ASSERT_EQ(socketDaqifiSendOnSession(1, gBuf, sizeof gBuf, 0, sess), SOCK_ERR_INVALID_ARG);
+    ASSERT_EQ(socketDaqifiSessionId(-1), 0u);
+    ASSERT_EQ(socketDaqifiSessionId(MAX_SOCKET), 0u);
+}
+
 int main(void) {
     RUN(forgetting_a_socket_clears_the_entry_and_sends_no_close);
     RUN(an_adopted_reused_number_arms_a_receive);
@@ -254,5 +313,7 @@ int main(void) {
     RUN(a_stale_session_recv_reply_is_discarded_and_counted);
     RUN(the_discard_count_rises_only_inside_a_critical_section);
     RUN(residual_a_recv_before_the_handler_still_carries_the_old_session);
+    RUN(a_send_for_the_old_client_in_the_accept_gap_is_refused);
+    RUN(send_without_an_expectation_is_the_vendors);
     return TEST_SUMMARY();
 }

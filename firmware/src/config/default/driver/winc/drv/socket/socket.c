@@ -864,7 +864,15 @@ Version
 Date
         5 June 2012
 *********************************************************************/
-int16_t send(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength, uint16_t flags)
+/* DAQiFi #1492: the vendor's send() body, for a caller that knows which
+ * connection its bytes belong to. The accept handler stores a reused number's
+ * new session ID before the application hears of the accept, so a
+ * higher-priority task sending in between would address the old client's bytes
+ * to the new one. The ID is read ONCE here: it is compared with u16Expected and
+ * is the value that goes into the command, so an accept handled after the read
+ * cannot re-address the message. 0 = no expectation, the vendor's behaviour
+ * (the driver never assigns 0). */
+int16_t socketDaqifiSendOnSession(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength, uint16_t flags, uint16_t u16Expected)
 {
     int16_t s16Ret = SOCK_ERR_INVALID_ARG;
 
@@ -880,6 +888,10 @@ int16_t send(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength, uint16_t f
         strSend.sock            = sock;
         strSend.u16DataSize     = NM_BSP_B_L_16(u16SendLength);
         strSend.u16SessionID    = gastrSockets[sock].u16SessionID;
+        if((u16Expected != 0) && (strSend.u16SessionID != u16Expected))
+        {
+            return SOCK_ERR_CONN_ABORTED;
+        }
 
         if(sock >= TCP_SOCK_MAX)
         {
@@ -901,6 +913,11 @@ int16_t send(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength, uint16_t f
         }
     }
     return s16Ret;
+}
+
+int16_t send(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength, uint16_t flags)
+{
+    return socketDaqifiSendOnSession(sock, pvSendBuffer, u16SendLength, flags, 0);
 }
 /*********************************************************************
 Function
@@ -1051,6 +1068,14 @@ void socketDaqifiForget(SOCKET sock)
     {
         memset((uint8_t*)&gastrSockets[sock], 0, sizeof(tstrSocket));
     }
+}
+
+/* DAQiFi #1492: the session ID of the connection now on `sock`, for
+ * socketDaqifiSendOnSession. Call it from the accept callback (WINC task), the
+ * only context that changes an accepted number's ID. */
+uint16_t socketDaqifiSessionId(SOCKET sock)
+{
+    return ((sock >= 0) && (sock < MAX_SOCKET)) ? gastrSockets[sock].u16SessionID : 0;
 }
 
 int8_t shutdown(SOCKET sock)
