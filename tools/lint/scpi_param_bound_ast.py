@@ -202,8 +202,9 @@ _TOKEN = re.compile(r'''
   | (?P<other>.)
 ''', re.M | re.X | re.S)
 
-# Dropped with their parenthesised operand: attributes and inline assembly
-# carry no C statements (an asm operand's C expressions read nothing).
+# Dropped with their parenthesised operand. What is dropped is never ASSUMED to
+# read nothing: _refuse_evaluated() refuses the unit when the dropped text
+# could call something, and an `asm goto` (a branch the tree would not show).
 _DROP_WITH_PARENS = frozenset(("__attribute__", "__attribute", "__asm__",
                                "__asm", "asm", "_Pragma", "__declspec"))
 _ASM = frozenset(("__asm__", "__asm", "asm"))
@@ -219,14 +220,38 @@ _RENAME = {"__inline__": "inline", "__inline": "inline",
            # A va_list is opaque to the bound; the parser needs a type.
            "__builtin_va_list": "char *"}
 _DROP = frozenset(("__extension__",))
-# Replaced, operand and all, by 0: their operands are types or va_lists,
-# which no reader can be.
+# Replaced, operand and all, by 0 (their operands are types or va_lists), under
+# the same _refuse_evaluated() rule.
 _ZERO_WITH_PARENS = frozenset(("__builtin_va_arg",
                                "__builtin_types_compatible_p"))
-# Replaced, operand and all, by the type `int`: typeof never evaluates its
-# operand, so nothing in it can read a parameter (XC32's sys/l1cache.h casts
-# through `(__typeof__(p)*)`).
-_INT_WITH_PARENS = frozenset(("__typeof__", "__typeof", "typeof"))
+# Replaced, operand and all, by an opaque struct type (XC32's sys/l1cache.h
+# casts through `(__typeof__(p)*)`). typeof evaluates its operand only for a
+# variably modified type, `typeof(int[f()])`, which _refuse_evaluated() catches.
+# Opaque, not `int`, so const_eval cannot read a cast to an unknown width.
+_TYPEOF = frozenset(("__typeof__", "__typeof", "typeof"))
+_OPAQUE_TYPE = "struct __scpi_bound_typeof"
+# Names that may precede `(` in dropped text without being a call.
+_NOT_A_CALL = frozenset(("sizeof", "_Alignof", "__alignof__", "__alignof",
+                         "__builtin_offsetof", "offsetof")) | _TYPEOF | \
+    _DROP_WITH_PARENS
+
+
+def _refuse_evaluated(what, toks):
+    """Refuse when dropped text could run C that reads a parameter: a name
+    followed by `(`, which is every call (one through a pointer needs a
+    reader's address, refused elsewhere). An attribute's arguments are
+    constants, except cleanup(fn), which runs fn at scope exit."""
+    toks = [t for k, t in toks if k not in ("ws", "nl", "marker", "str",
+                                            "chr")]
+    if what.startswith("__attribute"):
+        if "cleanup" in toks or "__cleanup__" in toks:
+            raise Refused("a cleanup attribute runs a function the parser "
+                          "would not see")
+        return
+    for a, b in zip(toks, toks[1:]):
+        if b == "(" and _IDENT.fullmatch(a) and a not in _NOT_A_CALL:
+            raise Refused("%s contains a call to %s, which the parser would "
+                          "not see" % (what, a))
 
 
 def clean(text):
@@ -283,18 +308,22 @@ def clean(text):
                 out.append(t)
                 i += 1
                 continue
+            if any(x[1] == "goto" for x in toks[i + 1:j]):
+                raise Refused("asm goto is a branch the parser would not see")
+            _refuse_evaluated(t, toks[j:end])
             out.append("\n" * nls)
             i = end
             continue
         if t in _DROP_WITH_PARENS or t in _ZERO_WITH_PARENS or \
-                t in _INT_WITH_PARENS:
+                t in _TYPEOF:
             end, nls = skip_parens(i + 1)
             if end is None:
                 out.append(t)
                 i += 1
                 continue
+            _refuse_evaluated(t, toks[i + 1:end])
             out.append(("0" if t in _ZERO_WITH_PARENS else
-                        "int" if t in _INT_WITH_PARENS else "") + "\n" * nls)
+                        _OPAQUE_TYPE if t in _TYPEOF else "") + "\n" * nls)
             i = end
             continue
         out.append(_RENAME.get(t, t))
@@ -306,6 +335,8 @@ def parse(text, name):
     """pycparser AST of cleaned text, or Refused naming where it stopped."""
     try:
         return pycparser.c_parser.CParser().parse(clean(text), name)
+    except Refused as exc:
+        raise Refused("%s cannot be analysed: %s" % (name, exc))
     except pycparser.c_parser.ParseError as exc:
         raise Refused("%s does not parse as C: %s" % (name, str(exc)[:200]))
 
@@ -394,6 +425,8 @@ class Func(object):
         loops = []
         labels = {}
         for n in order:
+            if isinstance(n, c_ast.DoWhile) and const_eval(n.cond) == 0:
+                continue        # do { } while (0): the body runs once
             if isinstance(n, (c_ast.While, c_ast.DoWhile)):
                 loops.append(span(n))
             elif isinstance(n, c_ast.For):
@@ -762,11 +795,25 @@ class Graph(object):
 # ---------------------------------------------------------------------------
 # the command table, read from the expanded initializer
 # ---------------------------------------------------------------------------
+_INT32_MAX = 0x7FFFFFFF
+
+
 def const_eval(e):
-    """Integer value of a constant expression, as C computes it (int32 for
-    the casts .tag uses). None if it is not one."""
+    """Value of a constant expression, or None.
+
+    Only where C and plain integer arithmetic MUST agree: every literal and
+    every intermediate result lies in 0..INT32_MAX, and the only cast is to a
+    32-bit int. Such a value is the same in int, unsigned and long long, so no
+    promotion, conversion or overflow rule can change it. Anything else (a
+    narrowing cast, a negative, a 64-bit literal) is None, which a command
+    row's .tag refuses rather than guesses."""
+    v = _const_eval(e)
+    return v if v is not None and 0 <= v <= _INT32_MAX else None
+
+
+def _const_eval(e):
     if isinstance(e, c_ast.Constant):
-        if e.type == "string" or e.type == "char":
+        if e.type in ("string", "char"):
             return None
         s = e.value.rstrip("uUlL")
         try:
@@ -776,28 +823,25 @@ def const_eval(e):
         except ValueError:
             return None
     if isinstance(e, c_ast.Cast):
-        v = const_eval(e.expr)
-        if v is None:
+        t = getattr(e.to_type, "type", None)
+        if not (isinstance(t, c_ast.TypeDecl) and
+                isinstance(t.type, c_ast.IdentifierType) and
+                t.type.names in (["int32_t"], ["int"])):
             return None
-        names = getattr(getattr(e.to_type, "type", None), "type", None)
-        names = getattr(names, "names", [])
-        if "int32_t" in names or names == ["int"]:
-            v &= 0xFFFFFFFF
-            return v - (1 << 32) if v & 0x80000000 else v
-        return v
+        return const_eval(e.expr)
     if isinstance(e, c_ast.UnaryOp):
-        v = const_eval(e.expr)
-        if v is None:
-            return None
-        return {"-": -v, "+": v, "~": ~v, "!": int(not v)}.get(e.op)
+        v = const_eval(e.expr) if e.op in ("+", "!") else None
+        return v if v is None or e.op == "+" else int(not v)
     if isinstance(e, c_ast.BinaryOp):
         a, b = const_eval(e.left), const_eval(e.right)
         if a is None or b is None:
             return None
-        ops = {"|": a | b, "&": a & b, "^": a ^ b, "+": a + b, "-": a - b,
-               "*": a * b, "<<": a << b if b >= 0 else None,
-               ">>": a >> b if b >= 0 else None}
-        return ops.get(e.op)
+        if e.op in ("<<", ">>"):
+            if b > 31:
+                return None     # undefined for an int
+            return a << b if e.op == "<<" else a >> b
+        return {"|": a | b, "&": a & b, "^": a ^ b, "+": a + b, "-": a - b,
+                "*": a * b}.get(e.op)
     if isinstance(e, c_ast.TernaryOp):
         c = const_eval(e.cond)
         if c is None:
@@ -826,8 +870,11 @@ def table_rows(ast, maxp):
             decl = e
     if decl is None or not isinstance(decl.init, c_ast.InitList):
         raise Refused("%s[] with an initializer was not found" % TABLE_NAME)
-    rows = []
+    rows, ended = [], False
     for el in decl.init.exprs:
+        if ended:
+            raise Refused("%s: a row after the NULL terminator, which "
+                          "libscpi never reaches (%s)" % (TABLE_NAME, el.coord))
         if not isinstance(el, c_ast.InitList):
             raise Refused("%s: a row that is not a braced initializer (%s)"
                           % (TABLE_NAME, el.coord))
@@ -839,10 +886,12 @@ def table_rows(ast, maxp):
             else:
                 fields[("pattern", "callback", "tag")[k] if k < 3 else k] = x
         pat = fields.get("pattern")
-        if isinstance(pat, c_ast.ID) and pat.name == "NULL" or (
-                isinstance(pat, c_ast.Cast)) or (
-                isinstance(pat, c_ast.Constant) and pat.value == "0"):
-            continue        # libscpi's {NULL, ...} terminator
+        while isinstance(pat, c_ast.Cast):
+            pat = pat.expr      # `(void *)0`, or `(const char *)"TEST"`
+        if isinstance(pat, c_ast.ID) and pat.name == "NULL" or \
+                const_eval(pat) == 0:
+            ended = True        # libscpi's {NULL, ...} terminator
+            continue
         p = _string(pat)
         cb = fields.get("callback")
         if p is None or not isinstance(cb, c_ast.ID):
@@ -1192,33 +1241,36 @@ def _predefined():
     return set(re.findall(r"^#define (\w+)", _file_text(PREDEFS), re.M))
 
 
-def run(mode="host", repo=REPO, lists=None, variants=None):
+def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
+        cwd=PROJECT):
     """{pattern: (bound or None, why, raw, declared, callback, limit)},
-    problems, units -- the maximum over every configuration x variant."""
+    problems, units -- the maximum over every configuration x variant.
+    `confs` and `cwd` are for the fixtures; the default is the real build."""
     lists = lists or (rx.read_list(rx.UNCHECKED), rx.read_list(rx.RAW),
                       rx.read_list(rx.ADDR))
     unchecked, raw_ok, addr_ok = lists
     variants, never = variants or read_variants()
-    confs = configurations(repo)
+    confs = confs or configurations(repo)
     src_root = os.path.join(repo, "firmware", "src")
     units = Units()
     problems = []
 
     def pre(jobs, base=None):
         """Preprocess `jobs` {key: (unit, incs, macros, variant macros)} in
-        parallel. With `base` ({unit-key-without-variant: key}), a unit whose
+        parallel. With `base` ({(unit, incs, conf macros): key}), a unit whose
         include closure never names a variant macro reuses the base text."""
         def one(key):
             u, incs, macros, vm = jobs[key]
             if base is not None:
-                bk = base[(u, tuple(incs))]
+                bk = base[(u, tuple(incs), tuple(macros))]
                 names = _macro_names(vm)
                 if units.text.get(bk) and not any(
                         names & set(_IDENT.findall(_file_text(f)))
-                        for f in closure(units.text[bk], PROJECT)):
+                        for f in closure(units.text[bk], cwd)):
                     return key, units.text[bk], units.fail.get(bk)
             try:
-                return key, preprocess(u, incs, macros + vm, mode), None
+                return key, preprocess(u, incs, macros + vm, mode,
+                                       cwd=cwd), None
             except Refused as exc:
                 return key, "", str(exc)
         with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
@@ -1232,7 +1284,7 @@ def run(mode="host", repo=REPO, lists=None, variants=None):
         for u in unit_list:
             k = (u, tuple(incs), tuple(macros))
             base_jobs[k] = (u, incs, macros, [])
-            base_key[(u, tuple(incs))] = k
+            base_key[k] = k
     pre(base_jobs)
     var_jobs = {}
     for name, (unit_list, incs, macros) in confs.items():
@@ -1249,11 +1301,11 @@ def run(mode="host", repo=REPO, lists=None, variants=None):
                        for u in unit_list}
             problems += conf_result(units, members, incs, macros + vm, mode,
                                     addr_ok, "%s/%s" % (name, vname), result,
-                                    PROJECT, readers)
+                                    cwd, readers)
     known = defined_anywhere(src_root) | _predefined() | never | {
         m for _n, (_u, _i, ms) in confs.items() for m in _macro_names(ms)} | {
         m for ms in variants.values() for m in _macro_names(ms)}
-    problems += drift_problems(units, PROJECT, known, src_root, readers)
+    problems += drift_problems(units, cwd, known, src_root, readers)
     problems += judge(result, unchecked, raw_ok)
     return result, problems, units
 

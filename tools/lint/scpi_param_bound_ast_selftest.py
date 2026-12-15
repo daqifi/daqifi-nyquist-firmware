@@ -9,7 +9,9 @@ red fixture has a green twin that differs only in the property under test, so
 a fixture cannot pass by failing for an unrelated reason.
 """
 import os
+import shutil
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -91,7 +93,7 @@ def main():
        '"__attribute__((x))"' in out, out)
     out = A.clean("void *f(void *p) { return ((__typeof__(p)*)p); }\n")
     ck("clean: __typeof__(expr) becomes a type the parser takes",
-       "((int*)p)" in out.replace(" ", ""), out)
+       "((struct __scpi_bound_typeof*)p)" in out, out)
 
     # ---- green controls ----------------------------------------------------
     r, p = run(ONE, [("ONE", "One", "SCPI_MAXP(1)")])
@@ -254,6 +256,129 @@ static scpi_result_t Un(scpi_t *context) { Elsewhere(context); return 0; }
                '{ SCPI_Parameter(c, NULL, 1); }\n'})
     ck("...defined in another unit, it is found and counted",
        not p and r["UN"][0] == 1, p)
+
+    # ---- audit r1 of the AST checker: what it simplifies, it must prove -----
+    def both(name, rows, red, red_text, green, green_bound=1):
+        """`red` must fail with `red_text`; its twin `green` must pass."""
+        try:
+            _r, p = run(red, rows[0])
+        except A.Refused as exc:
+            p = [str(exc)]
+        ck("r1: %s" % name, has(p, red_text), p)
+        r, p = run(green, rows[1])
+        ck("r1: ...green twin: %s" % name,
+           not p and r["X"][0] == green_bound, p)
+
+    def cb(body, pre=""):
+        return pre + ("static scpi_result_t X(scpi_t *context) {\n%s\n"
+                      "    return 0;\n}\n" % body)
+
+    def row(n):
+        return [("X", "X", "SCPI_MAXP(%d)" % n)]
+    read = "    SCPI_Parameter(context, NULL, 1);"
+    both("asm goto, a branch the tree cannot show, is refused",
+         (row(1), row(1)),
+         cb('    int n = 0;\nagain:\n%s\n    if (++n < 3) __asm__ goto '
+            '("b %%l0" : : : : again);' % read), "asm goto",
+         cb('    int n = 0;\n%s\n    __asm__ volatile ("nop" : "=r" (n) '
+            ': "r" ((int) (n)));' % read))
+    both("a read in an asm operand is refused", (row(0), row(1)),
+         cb('    __asm__ volatile ("" : : "r" '
+            '(SCPI_Parameter(context, NULL, 1)));'),
+         "contains a call to SCPI_Parameter",
+         cb('    int v = SCPI_Parameter(context, NULL, 1);\n'
+            '    __asm__ volatile ("" : : "r" (v));'))
+    both("a read in a typeof array bound is refused", (row(0), row(1)),
+         cb("    __typeof__(int[SCPI_Parameter(context, NULL, 1) + 1]) a;"),
+         "contains a call to SCPI_Parameter",
+         cb("    __typeof__(int[4]) a;\n" + read))
+    both("a read in a va_arg operand is refused", (row(0), row(1)),
+         cb("    int v = __builtin_va_arg(*Pick(SCPI_Parameter(context, "
+            "NULL, 1)), int);", "__builtin_va_list *Pick(int n);\n"),
+         "which the parser would not see",
+         cb("    __builtin_va_list ap;\n    int v = __builtin_va_arg(ap, "
+            "int);\n" + read))
+    both("a cleanup attribute is refused", (row(1), row(1)),
+         cb("    int v __attribute__((cleanup(Done)));\n" + read,
+            "static void Done(int *p) { }\n"), "cleanup attribute",
+         cb("    int v __attribute__((unused));\n" + read))
+    both("a read inside assert() is counted, as XC32 evaluates it",
+         (row(0), row(1)),
+         cb("    assert(SCPI_Parameter(context, NULL, 1));",
+            "#include <assert.h>\n"), "can read 1",
+         cb("    assert(SCPI_Parameter(context, NULL, 1));",
+            "#include <assert.h>\n"))
+    both("a read in a do/while (1) is a loop; do/while (0) runs once",
+         (row(1), row(1)),
+         cb("    do { SCPI_Parameter(context, NULL, 1); } while (1);"),
+         "in a loop",
+         cb("    do { SCPI_Parameter(context, NULL, 1); } while (0);"))
+
+    # A cast pattern is a live row, checked like any other.
+    for n, ok in ((0, False), (1, True)):
+        src = unit(cb(read), row(n)).replace(
+            '.pattern = "X"', '.pattern = (const char *)"X"')
+        r, p = A.run_texts({
+            "scpi.h": HEADER, "services/SCPI/SCPIGateValue.h": GATE,
+            "services/SCPI/SCPIInterface.c": src})
+        ck("r1: a cast pattern is checked (SCPI_MAXP(%d) %s)"
+           % (n, "passes" if ok else "fails"), "X" in r and (not p) == ok, p)
+    try:
+        A.run_texts({
+            "scpi.h": HEADER, "services/SCPI/SCPIGateValue.h": GATE,
+            "services/SCPI/SCPIInterface.c": unit(cb(read), row(1)).replace(
+                "{.pattern = NULL, .callback = NULL, .tag = 0},",
+                "{.pattern = NULL, .callback = NULL, .tag = 0},\n"
+                '    {.pattern = "Y", .callback = X, .tag = SCPI_MAXP(1)},')})
+        ck("r1: a row after the NULL terminator is refused", False, "accepted")
+    except A.Refused as exc:
+        ck("r1: a row after the NULL terminator is refused",
+           "after the NULL terminator" in str(exc), str(exc))
+
+    # A tag whose C value needs a conversion rule is refused, never guessed.
+    two = cb(read + "\n" + read)
+    for tag in ("(unsigned char)SCPI_MAXP(1) | SCPI_MAXP(0)",
+                "SCPI_MAXP(1) | (unsigned char)SCPI_MAXP(2)",
+                "(int)(SCPI_MAXP(1) | (1ULL << 63))",
+                "(__typeof__((unsigned char)0))SCPI_MAXP(2)",
+                "SCPI_MAXP(2) & ~0x1", "SCPI_MAXP(2) << 40"):
+        try:
+            _r, p = run(two, [("X", "X", tag)])
+            ck("r1: tag `%s` is refused" % tag, False, p)
+        except A.Refused as exc:
+            ck("r1: tag `%s` is refused" % tag,
+               "not a constant expression" in str(exc), str(exc))
+    r, p = run(two, [("X", "X", "SCPI_TAG_STREAM_OK | SCPI_MAXP(2)")])
+    ck("r1: ...the forms the table uses still decode", not p, p)
+
+    # Two configurations that share include paths keep their own base text.
+    tmp = tempfile.mkdtemp(prefix="scpi_param_bound_ast_")
+    try:
+        files = {
+            "scpi.h": HEADER, "services/SCPI/SCPIGateValue.h": GATE,
+            "helper.c": '#include "scpi.h"\nvoid Help(scpi_t *c) {\n'
+                        "#ifdef BOARD_A\n    SCPI_Parameter(c, NULL, 1);\n"
+                        "#endif\n}\n",
+            "services/SCPI/SCPIInterface.c": unit(
+                "void Help(scpi_t *c);\n" +
+                cb("    Help(context);\n#ifdef DBG\n    Help(context);\n"
+                   "#endif"), row(1))}
+        for rel, text in files.items():
+            path = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        us = ["helper.c", "services/SCPI/SCPIInterface.c"]
+        for order in (("BOARD_A", "BOARD_B"), ("BOARD_B", "BOARD_A")):
+            r, p, _u = A.run(lists=({}, {}, {}),
+                             variants=({"dbg": ["DBG=1"]}, set()),
+                             confs={"c%d" % k: (us, [tmp], [m])
+                                    for k, m in enumerate(order)}, cwd=tmp)
+            ck("r1: a variant reuses only its OWN configuration's base text "
+               "(%s first)" % order[0], r["X"][0] == 2 and
+               has(p, "can read 2"), (r["X"], p))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
     # ---- build variants and the drift guard (variants.txt) -----------------
     hook = """

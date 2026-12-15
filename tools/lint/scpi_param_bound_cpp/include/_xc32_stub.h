@@ -189,7 +189,12 @@ typedef struct { long long quot, rem; } lldiv_t;
 #define INFINITY __builtin_inff()
 #define NAN __builtin_nanf("")
 #define M_PI 3.14159265358979323846
+/* As musl's: the operand is EVALUATED unless NDEBUG, so a read in it counts. */
+#ifdef NDEBUG
 #define assert(x) ((void)0)
+#else
+#define assert(x) ((void)((x) || (__assert_fail(#x, __FILE__, __LINE__, __func__), 0)))
+#endif
 #define static_assert _Static_assert
 #define alloca(n) __builtin_alloca(n)
 
