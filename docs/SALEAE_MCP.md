@@ -44,7 +44,8 @@ with `SYST:DIOP:CLE <id>` (or `SYST:DIOP:CLE:ALL`) — releasing returns the
 DIO to whatever the user had configured.
 
 Six ad-hoc probes (10..15) are available at compile time via
-`DIO_PROBE_ENABLE_MASK` in `BoardConfig.h` plus the `DIO_PROBE_TOGGLE(n)` /
+`DIO_PROBE_ENABLE_MASK` in `HAL/DioProbe.h` (or `-D` on the compiler command
+line) plus the `DIO_PROBE_TOGGLE(n)` /
 `DIO_PROBE_PULSE_START(n)` / `DIO_PROBE_PULSE_END(n)` macros.
 
 ## Standard capture session

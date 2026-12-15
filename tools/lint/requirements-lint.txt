@@ -1,0 +1,9 @@
+# #1456: the ONE third-party dependency of tools/lint, used only by
+# scpi_param_bound_ast.py (a C parser for the preprocessed firmware). Pinned and
+# hash-locked; install with
+#   python3 -m pip install --require-hashes --no-deps -r tools/lint/requirements-lint.txt
+# The hashes are PyPI's published sha256 for pycparser 3.0 (wheel and sdist),
+# re-checked against a fresh download when this file was written.
+pycparser==3.0 \
+    --hash=sha256:b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992 \
+    --hash=sha256:600f49d217304a5902ac3c37e1281c9fe94e4d0489de643a9504c5cdfdfc6b29

@@ -19,6 +19,7 @@
 #include "UserI2c/UserI2c.h"   // #15 Phase-0: PCA9516A hub-enable boot hygiene
 #include "Util/Logger.h"
 #include "DioProbe.h"
+#include "Util/TestHooks.h"
 //! Pointer to the board configuration. It must be set in the initialization
 static tBoardConfig *gpBoardConfig;
 //! Pointer to the runtime board configuration. It must be set in the initialization
@@ -42,6 +43,7 @@ static void SetGpioDir(GPIO_PORT port, uint32_t bitPos, bool isInput) {
 
 }
 
+#if HOOK_DIO_PROBE()
 bool DIO_ProbeActivatePair(uint8_t channel) {
     if (gpBoardConfig == NULL) return false;
     if (channel >= gpBoardConfig->DIOChannels.Size) return false;
@@ -75,6 +77,7 @@ void DIO_ProbeReleasePair(uint8_t channel) {
     SetGpioDir(dio->DataChannel, dio->DataBitPos, 1);
     SetGpioDir(dio->EnableChannel, dio->EnableBitPos, 1);
 }
+#endif
 
 /* ---------------------------------------------------------------------
  * DIO channel ownership registry (#664 shared foundation)

@@ -421,6 +421,10 @@ extern "C" {
      * @param[out] opSucceeded that operation's own result; may be NULL
      * @return true if THAT operation completed, false on timeout (the ticket
      *         is still pending: call sd_card_manager_OpTicketCancel())
+     *
+     * #1474: a result is final -- once it is published the operation can no
+     * longer run. A drive select that failed and will be retried (#1478)
+     * publishes nothing; the retry's own result does.
      */
     bool sd_card_manager_WaitForCompletion(sd_card_manager_op_ticket_t ticket,
                                            uint32_t timeoutMs,
@@ -698,8 +702,10 @@ extern "C" {
     /** @brief #1422: arm (true) or disarm a one-shot CARD DROP in the next
      *         live session (SYST:STOR:SD:FAILNext 3): once the session has
      *         written 64 KiB, the SD driver drops the card and holds it
-     *         detached for 1.5 s. Bench/test only; same rails as the two arms
-     *         above. */
+     *         detached for 1.5 s. The driver acts only when it is idle at a
+     *         detect poll, so a fast session may end first; the drop is then
+     *         cancelled and logged (#1518). Bench/test only; same rails as the
+     *         two arms above. */
     void sd_card_manager_SetFailNextCardDrop(bool arm);
 
     /** @brief #1422: true while a SetFailNextCardDrop arm is outstanding. */

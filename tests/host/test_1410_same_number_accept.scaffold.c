@@ -50,6 +50,7 @@ typedef struct {
     bool pendingBufferReset;
     TickType_t lastActivityTick;
     volatile uint32_t connGeneration;
+    volatile uint16_t sessionId;   /* #1492 */
 } client_t;
 
 typedef struct {
@@ -74,6 +75,10 @@ static int8_t shutdown(SOCKET s) {
     gShutdownSock = s;
     return gShutdownRc;
 }
+/* #1407: the driver entry cleared with no command to the WiFi module. */
+static int gForgets;
+static SOCKET gForgotSock;
+static void socketDaqifiForget(SOCKET s) { gForgets++; gForgotSock = s; }
 static int xSemaphoreTake(SemaphoreHandle_t m, uint32_t t) {
     (void) m; (void) t;
     return gMutexFree ? pdTRUE : 0;
@@ -86,11 +91,13 @@ static TickType_t xTaskGetTickCount(void) { return 4242; }
  * receive-pending-at-accept flag; the flag itself is file scope there. */
 static uint8_t gRecvPendingAtAccept;
 static uint8_t socketDaqifiRecvPendingAtAccept(SOCKET s) { (void) s; return gRecvPendingAtAccept; }
+static uint16_t socketDaqifiSessionId(SOCKET s) { (void) s; return 1; }   /* #1492 */
 static volatile bool gLatchedAbortExpected;
 
 void wifi_tcp_server_PublishAccepted(SOCKET sock);
 void wifi_tcp_server_CloseClientSocket(void);
 bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
+void wifi_tcp_server_ClientGone(SOCKET sock);
 
 /* ---- #1428 r2 audit: preemption by WifiTask's idle watchdog ------------
  * The checker inserts PREEMPT() after each statement of AdmitAccepted that
@@ -151,6 +158,8 @@ static void hold(SOCKET s, uint32_t gen) {
     gServer.client.readBufferLength = 5;
     gShutdowns = 0;
     gShutdownSock = -1;
+    gForgets = 0;                    /* #1407 */
+    gForgotSock = -1;
     gShutdownRc = SOCK_ERR_NO_ERROR;
     gMutexFree = 1;
     gCirbufResets = 0;
@@ -371,7 +380,77 @@ TEST(a_refusal_leaves_the_held_clients_arming_alone) {
     ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
 }
 
+/* #1407: the module reported the held connection as ended and may already have
+ * given its number away, so it must get no close. */
+TEST(a_client_the_module_reported_gone_frees_the_slot_with_no_close) {
+    hold(1, 5);
+    wifi_tcp_server_ClientGone(1);
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gForgets, 1);                   /* the driver entry is cleared */
+    ASSERT_EQ(gForgotSock, 1);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+    ASSERT_EQ(gServer.client.writeBufferLength, 0u);
+    ASSERT_EQ(gServer.client.tcpInFlight, 0u);
+    ASSERT_EQ(gServer.client.readBufferLength, 0u);
+    ASSERT_EQ(gCirbufResets, 1);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));   /* the next client */
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gShutdowns, 0);
+}
+
+TEST(a_gone_client_under_a_busy_write_mutex_defers_the_reset) {
+    hold(1, 5);
+    gMutexFree = 0;
+    wifi_tcp_server_ClientGone(1);
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_TRUE(gServer.client.pendingBufferReset);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+}
+
+/* The report names another number than the one held: the held connection is
+ * closed as before, so its number is not left in use at the module. */
+TEST(a_report_for_another_number_still_closes_the_held_client) {
+    hold(1, 5);
+    wifi_tcp_server_ClientGone(3);
+    ASSERT_EQ(gForgets, 0);
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_EQ(gShutdownSock, 1);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+}
+
+TEST(a_gone_report_with_no_client_held_does_nothing_to_the_module) {
+    hold(-1, 5);
+    wifi_tcp_server_ClientGone(-1);
+    wifi_tcp_server_ClientGone(1);
+    ASSERT_EQ(gForgets, 0);
+    ASSERT_EQ(gShutdowns, 0);
+}
+
+/* The idle watchdog runs at every preemption point. Before the slot is taken it
+ * closes the client itself, as on main; once the slot is taken it sends nothing.
+ * Never both: that would be a close for a number already released. */
+TEST(a_watchdog_preempting_the_release_never_sends_the_close) {
+    int after = 0;
+    for (int at = 1; at <= 64; at++) {
+        hold(1, 5);
+        gServer.client.lastActivityTick = STALE_TICK;
+        gPreemptAt = at;
+        wifi_tcp_server_ClientGone(1);
+        ASSERT_EQ(gCritDepth, 0);
+        if (gPreemptN < at) break;
+        ASSERT_EQ(gShutdowns + gForgets, 1);
+        ASSERT_EQ(gServer.client.clientSocket, -1);
+        after += gForgets;
+    }
+    ASSERT_TRUE(after >= 2);
+}
+
 int main(void) {
+    RUN(a_client_the_module_reported_gone_frees_the_slot_with_no_close);
+    RUN(a_gone_client_under_a_busy_write_mutex_defers_the_reset);
+    RUN(a_report_for_another_number_still_closes_the_held_client);
+    RUN(a_gone_report_with_no_client_held_does_nothing_to_the_module);
+    RUN(a_watchdog_preempting_the_release_never_sends_the_close);
     RUN(a_same_number_accept_adopts_the_new_connection_without_shutdown);
     RUN(an_adoption_is_counted_inside_the_critical_section);
     RUN(a_same_number_accept_resets_the_old_clients_buffers);
