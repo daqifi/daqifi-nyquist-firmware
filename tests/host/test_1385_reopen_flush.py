@@ -161,6 +161,7 @@ typedef struct {
     uint32_t dmaWriteBufferSize;
     CircularBuf_t wCirbuf;
     volatile bool dtrOpenEdge;
+    volatile bool dtrFell;             /* fw#1490 */
     volatile bool writeInProgress;
     uint8_t dmaWriteBuffer[64];
 } UsbCdcData_t;
