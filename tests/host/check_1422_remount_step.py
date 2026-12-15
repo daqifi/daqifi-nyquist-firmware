@@ -35,6 +35,9 @@ And the FAILNext 3 card-drop arm the companion HW test uses (W6-W9):
       BEFORE any detect command, and takes a requested drop only under the
       same quiet-driver condition as #1217's reinitRequested.
   W8  FAILNext's setter takes 0..3 and maps 3 to SetFailNextCardDrop.
+  W10 (#1518) a drop the driver never acted on ends with its session: DEINIT
+      calls DRV_SDSPI_CancelDetach and logs a cancelled one, and only the
+      driver, where the drop happens, logs "card dropped".
   W9  the numbers make the HW test deterministic: the hold outlasts the old
       give-up (SD_MOUNT_MAX_RETRIES x SD_MOUNT_RETRY_DELAY_MS), and the hold
       plus one detect poll (DRV_SDSPI_POLLING_INTERVAL_MS_IDX0) ends inside
@@ -246,6 +249,18 @@ def wiring(code):
     return problems
 
 
+# #1518: (name, source, old, new, the problem that must be reported)
+WIRING_MUTANTS = [
+    ("cancel-not-called", "mgr", "if (DRV_SDSPI_CancelDetach(0)) {", "if (false) {", "W10: a session"),
+    ("cancel-keeps-the-request", "drv",
+     "gDrvSDSPIObj[object].detachRequested = false;\n    return wasPending;",
+     "return wasPending;", "W10: DRV_SDSPI_CancelDetach"),
+    ("consume-claims-the-drop", "mgr", "requested.\");\n    }\n}", "card dropped.\");\n    }\n}",
+     "W10: the consume"),
+    ("drop-not-logged", "drv", "FAILNext 3 - card dropped for", "FAILNext 3 for", "W7: a requested drop"),
+]
+
+
 def fn_body(code, name):
     """Comment-stripped body of the ONE definition of `name`."""
     return extract_def(code, name)
@@ -259,7 +274,7 @@ def wiring_failnext(mgr, drv, scpi, cfg):
     if not re.search(r"if \(writeLen > 0\) \{[^{}]*(?:\{[^{}]*\}[^{}]*)*"
                      r"sd_FailNextCardDropAfterWrite\(\(uint32_t\)writeLen\); \} __exit:", wr):
         problems.append("W6: SDCardWrite does not count successful writes for FAILNext 3")
-    hb = flat(fn_body(mgr, "sd_FailNextCardDropAfterWrite"))
+    hb = hook = flat(fn_body(mgr, "sd_FailNextCardDropAfterWrite"))
     if not re.search(r"if \(!gFailNextCardDrop \|\| \(gSDCardData\.currentProcessState != "
                      r"SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE\)\) \{ return; \}", hb):
         problems.append("W6: the FAILNext 3 consume is not gated on WRITE_TO_FILE")
@@ -289,8 +304,20 @@ def wiring_failnext(mgr, drv, scpi, cfg):
         if not re.search(r"if \(\(dObj->detachRequested == true\) && " + quiet +
                          r"dObj->detachRequested = false; dObj->isAttached = DRV_SDSPI_IS_DETACHED; "
                          r"dObj->detachHoldStart = SYS_TIME_Counter64Get\(\); "
-                         r"dObj->detachHoldActive = true; \}", c):
+                         r"dObj->detachHoldActive = true; "
+                         r'LOG_E\("[^"]*FAILNext 3 - card dropped for [^;]*\); \}', c):
             problems.append("W7: a requested drop is not taken under the quiet-driver condition")
+    # W10 (#1518)
+    if not re.search(r"wasPending = gDrvSDSPIObj\[object\]\.detachRequested; "
+                     r"gDrvSDSPIObj\[object\]\.detachRequested = false; return wasPending;",
+                     flat(fn_body(drv, "DRV_SDSPI_CancelDetach"))):
+        problems.append("W10: DRV_SDSPI_CancelDetach does not read, clear and report the request")
+    if not re.search(r"case SD_CARD_MANAGER_PROCESS_STATE_DEINIT: "
+                     r"if \(DRV_SDSPI_CancelDetach\(0\)\) \{ LOG_E\([^;]*cancelled[^;]*\); \}",
+                     flat(mgr)):
+        problems.append("W10: a session teardown does not cancel a pending card drop")
+    if "card dropped" in hook:
+        problems.append("W10: the consume claims a drop it has only requested")
     # W8
     st = flat(fn_body(scpi, "SCPI_StorageSDFailNextSet"))
     # the range grew to 0..4 when #1437's FAILNext 4 merged; 3 stays the drop
@@ -343,10 +370,20 @@ def run(out):
                 print("mutant %s killed" % name)
     for p in wiring(code):
         failed.append(p)
-    for p in wiring_failnext(code, strip_comments(read(DRV_C)),
-                             strip_comments(read(SCPI_SD)),
-                             strip_comments(read(CONFIG_H))):
+    drv = strip_comments(read(DRV_C))
+    rest = (strip_comments(read(SCPI_SD)), strip_comments(read(CONFIG_H)))
+    for p in wiring_failnext(code, drv, *rest):
         failed.append(p)
+    for name, src, old, new, must in WIRING_MUTANTS:
+        text = {"mgr": code, "drv": drv}
+        if text[src].count(old) != 1:
+            failed.append("mutant %s: anchor found %d times" % (name, text[src].count(old)))
+            continue
+        text[src] = text[src].replace(old, new)
+        if any(p.startswith(must) for p in wiring_failnext(text["mgr"], text["drv"], *rest)):
+            print("mutant %s killed" % name)
+        else:
+            failed.append("mutant %s survived (or missed %s)" % (name, must))
     if out:
         with open(out, "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\n# generated by check_1422_remount_step.py\n"
