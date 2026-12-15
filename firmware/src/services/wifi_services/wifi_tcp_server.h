@@ -289,6 +289,15 @@ typedef struct s_tcpClientContext
     volatile uint8_t inflightHead;
     volatile uint8_t inflightTail;
 
+    /** #1492: sends accepted by the WINC, and completions that confirmed at
+     *  least one byte. Event counts, not statistics: SYST:STR:STATS:CLEar
+     *  leaves them alone, and a reader compares two readings for change, so
+     *  wrapping is harmless. Written under taskENTER_CRITICAL with tcpInFlight
+     *  (TcpServerFlush, wifi_tcp_server_SendCompleted); read through
+     *  wifi_tcp_server_GetSendProgress. */
+    uint32_t sendsHanded;
+    uint32_t sendsConfirmed;
+
     /** #956: flush attempts refused by TcpServerFlush's own authoritative
      *  WIFI_TCP_MAX_IN_FLIGHT check, taken under taskENTER_CRITICAL.
      *
@@ -410,6 +419,19 @@ void wifi_tcp_server_BindStream(uint32_t generation);
 
 /** #1492: release wifi_tcp_server_BindStream; the stream is device-wide again. */
 void wifi_tcp_server_UnbindStream(void);
+
+/** #1492: is the link delivering? One consistent snapshot of sends handed to
+ *  the WINC, completions that confirmed at least one byte, and sends still in
+ *  flight. A client that left with a command pending is not reported as a
+ *  disconnect (no receive is armed until that command runs), but its sends
+ *  stop being confirmed: they fail, or, if it merely stopped reading, they
+ *  stay in flight. */
+typedef struct {
+    uint32_t handed;
+    uint32_t confirmed;
+    uint8_t  inFlight;
+} wifi_tcp_server_sendProgress_t;
+void wifi_tcp_server_GetSendProgress(wifi_tcp_server_sendProgress_t* out);
 
 /** #598: true when the given SCPI context is the WiFi TCP console's. */
 bool wifi_tcp_server_ContextIsTcp(const scpi_t* context);

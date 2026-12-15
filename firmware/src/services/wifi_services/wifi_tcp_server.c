@@ -192,6 +192,7 @@ static bool TcpServerFlush(void) {
             (gpServerData->client.inflightHead + 1) % WIFI_TCP_MAX_IN_FLIGHT;
         gpServerData->client.wifiTcpBytesSent += gpServerData->client.writeBufferLength;
         gpServerData->client.tcpInFlight++;
+        gpServerData->client.sendsHanded++;   // #1492
         taskEXIT_CRITICAL();
         gpServerData->client.writeBufferLength = 0;
         gpServerData->client.lastActivityTick = xTaskGetTickCount(); // #663: TX keeps a streaming client non-idle
@@ -646,6 +647,8 @@ void wifi_tcp_server_Initialize(wifi_tcp_server_context_t *pServerData) {
         gpServerData->client.wifiWriteBufferRejectedBytes = 0;
         gpServerData->client.inflightHead = 0;
         gpServerData->client.inflightTail = 0;
+        gpServerData->client.sendsHanded = 0;       // #1492
+        gpServerData->client.sendsConfirmed = 0;    // #1492
         gpServerData->client.connGeneration = 0;
         gpServerData->client.lastActivityTick = xTaskGetTickCount(); // #663 (idleClosed persists across connections — not reset)
         for (uint8_t i = 0; i < WIFI_TCP_MAX_IN_FLIGHT; i++) {
@@ -1193,6 +1196,9 @@ void wifi_tcp_server_SendCompleted(int16_t sentBytes) {
         client->inflightTail =
             (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;
     }
+    if (sentBytes > 0) {
+        client->sendsConfirmed++;   // #1492
+    }
     if (sentBytes >= 0) {
         client->wifiTcpBytesConfirmed += (uint16_t)sentBytes;
         if (sendSize > 0 && (uint16_t)sentBytes < sendSize) {
@@ -1248,6 +1254,16 @@ void wifi_tcp_server_SendCompleted(int16_t sentBytes) {
     } else if (isError && errorCount == 1) {
         LOG_E("WiFi TCP send error: %d", (int)sentBytes);
     }
+}
+
+void wifi_tcp_server_GetSendProgress(wifi_tcp_server_sendProgress_t* out) {
+    memset(out, 0, sizeof(*out));
+    if (gpServerData == NULL) return;
+    taskENTER_CRITICAL();
+    out->handed = gpServerData->client.sendsHanded;
+    out->confirmed = gpServerData->client.sendsConfirmed;
+    out->inFlight = gpServerData->client.tcpInFlight;
+    taskEXIT_CRITICAL();
 }
 
 void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out) {

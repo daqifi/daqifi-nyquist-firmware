@@ -3516,7 +3516,8 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 //                        never cleared on a streak reset. Read it as a
 //                        recommendation only when recommendedHz > 0 (#1239).
 //   reason             = START_REFUSED | START_FAIL | NO_LINK | NO_CLEAN_SOAK |
-//                        BENCH_CAP | LINK_SATURATED | HIT_MAX | NO_SAMPLES
+//                        BENCH_CAP | LINK_SATURATED | HIT_MAX | NO_SAMPLES |
+//                        LINK_STALLED
 //                        #895 splits what used to be one START_FAIL token in
 //                        two: START_REFUSED = the sweep never measured
 //                        anything, its FIRST step's arm was withheld;
@@ -3540,6 +3541,17 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 //                        usual saturation tokens, since a dry step is a trip.
 //                        The per-step cause is also in SYSTem:LOG? (a dry
 //                        step line ends in NO_SAMPLES, samp=0).
+//                        LINK_STALLED (#1492, appended; the tokens above and
+//                        their conditions are unchanged) = a TCP-issued sweep
+//                        ended early because the WiFi module had been handed
+//                        data and no byte of it was confirmed delivered for
+//                        FIND_LINK_STALL_MS: the link was down, or the client
+//                        had stopped reading or gone. The step in progress is
+//                        discarded; the ceiling fields describe the steps
+//                        finished before it. A client that still isn't reading
+//                        may not get this line (the write gives up after
+//                        ~1 s); the cause is also in SYSTem:LOG?. Never
+//                        reported for a USB-issued sweep.
 //   ceilingHz/KBps     = raw arc/refine ceiling (the pre-soak, pre-clamp
 //                        overestimate) — kept unclamped for diagnostics/testing.
 //
@@ -3607,6 +3619,55 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 #define FIND_SOAK_MAX_ITERS     12u     // bound total soaks (≤12 × 60s) so a flaky link can't spin
 #define FIND_SOAK_MIN_HZ        100u    // absolute floor — below this, report NO_CLEAN_SOAK
 
+/* #1492: a TCP-issued sweep ends once the WiFi module has held data for this
+ * long with no byte confirmed. The connection generation alone misses a client
+ * that sent another command mid-sweep and then left: that command completes the
+ * only armed receive and stays unread while the sweep holds WifiTask, so no
+ * receive is left to report the disconnect. 10 s is about three times the
+ * longest gap between confirmations measured over a healthy sweep (under
+ * 3.3 s, one board, one good link). */
+#define FIND_LINK_STALL_MS      10000u
+
+/* BEGIN #1492 stall clock -- compiled as is by tests/host/test_1492_stall_clock.c.
+ * "Held" means handed to the module and not confirmed since: bytes waiting in
+ * our own ring do not count, because a slow sweep can sit below the ring's
+ * flush threshold for a long time on a healthy link. */
+typedef struct {
+    uint32_t handed;      /* sends handed over when a confirmation was last seen */
+    uint32_t confirmed;   /* confirmations seen so far */
+    uint32_t since;       /* tick the clock started; meaningful while running */
+    bool     running;
+    bool     tripped;     /* latched: the sweep is over */
+} FindStallClock;
+
+static inline void FindStallClockInit(FindStallClock* c, uint32_t handed,
+                                      uint32_t confirmed) {
+    c->handed = handed;
+    c->confirmed = confirmed;
+    c->since = 0u;
+    c->running = false;
+    c->tripped = false;
+}
+
+static inline bool FindStallClockUpdate(FindStallClock* c, uint32_t now,
+                                        uint32_t handed, uint32_t confirmed,
+                                        uint32_t inFlight, uint32_t limit) {
+    if (confirmed != c->confirmed) {
+        c->confirmed = confirmed;
+        c->handed = handed;
+        c->running = false;
+    }
+    if (!c->running && (inFlight > 0u || handed != c->handed)) {
+        c->running = true;
+        c->since = now;
+    }
+    if (c->running && (now - c->since) >= limit) {
+        c->tripped = true;
+    }
+    return c->tripped;
+}
+/* END #1492 stall clock */
+
 /* #868: what the sweep's channel mapping and sample-pool partition were built
  * from, carried into every measurement step so each arm can re-check it.
  *
@@ -3639,6 +3700,9 @@ typedef struct {
      * USB-issued sweep has issuerTcp false and none of this applies. */
     bool                   issuerTcp;
     uint32_t               issuerGeneration;
+    /* #1492: the sweep's one stall clock. It carries across steps, so a link
+     * that dies late in one step is still caught in the next. */
+    FindStallClock*        stall;
 } FindStepBasis;
 
 /* #1492: the issuing TCP client has left (disconnected, timed out, or its slot
@@ -3654,8 +3718,23 @@ static inline bool FindIssuerGone(const FindStepBasis* basis) {
  * task -- and so every later client's commands -- for up to a minute. */
 #define FIND_ISSUER_POLL_MS     100u
 
+/* #1492: has the issuer's link confirmed nothing for FIND_LINK_STALL_MS while
+ * the WiFi module held data for it? Advances the sweep's stall clock, so it
+ * belongs to the wait loop only. Never true for a USB-issued sweep. */
+static bool FindLinkStalled(const FindStepBasis* basis) {
+    if (!basis->issuerTcp) {
+        return false;
+    }
+    wifi_tcp_server_sendProgress_t p;
+    wifi_tcp_server_GetSendProgress(&p);
+    return FindStallClockUpdate(basis->stall, (uint32_t)xTaskGetTickCount(),
+                                p.handed, p.confirmed, p.inFlight,
+                                (uint32_t)pdMS_TO_TICKS(FIND_LINK_STALL_MS));
+}
+
 /* #1492: wait `ticks`, in slices of at most FIND_ISSUER_POLL_MS, and return
- * true as soon as the issuer is gone (the rest of the wait is skipped). */
+ * true as soon as the issuer is gone or its link has stalled (the rest of the
+ * wait is skipped). */
 static bool FindWaitWhileIssuerPresent(const FindStepBasis* basis,
                                        TickType_t ticks) {
     const TickType_t slice = (pdMS_TO_TICKS(FIND_ISSUER_POLL_MS) > 0)
@@ -3664,7 +3743,7 @@ static bool FindWaitWhileIssuerPresent(const FindStepBasis* basis,
         const TickType_t d = (ticks < slice) ? ticks : slice;
         vTaskDelay(d);
         ticks -= d;
-        if (FindIssuerGone(basis)) {
+        if (FindIssuerGone(basis) || FindLinkStalled(basis)) {
             return true;
         }
     }
@@ -3982,7 +4061,8 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     // peak reflects this rate (not the priming transient).  Observe across the
     // dwell; the pool's running-max captures the peak whenever it occurs.
     /* #1492: the settle and the dwell wait in slices and stop early once
-     * the issuing TCP client is gone; the observation is then discarded below. */
+     * the issuing TCP client is gone or its link has stalled; the observation
+     * is then discarded below. */
     bool issuerLeftInDwell =
         FindWaitWhileIssuerPresent(basis, pdMS_TO_TICKS(FIND_SETTLE_MS));
     AInSampleList_PoolResetMaxUsed();
@@ -4094,10 +4174,16 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
      * is deliberate rather than an oversight. */
     /* #1492: read at the same point as the stop -- after the last statistic
      * and the teardown, before the verdict -- and ahead of it, for the arm's
-     * reason: no queued error once the issuer is gone. */
+     * reason: no queued error once the issuer is gone. A stalled link queues
+     * none either, because its client may be gone too; a client that is still
+     * there reads LINK_STALLED in the reply. */
     if (issuerLeftInDwell || FindIssuerGone(basis)) {
-        LOG_E("WIFI:FIND %u Hz: observation discarded - issuing TCP client left (#1492)",
-              (unsigned)freq);
+        /* log_budget: max=63 -- the longer string; the prefix with a 10-digit
+         * freq is 49, so 112 of Logger's 125. */
+        LOG_E("WIFI:FIND %u Hz: observation discarded - %s", (unsigned)freq,
+              FindIssuerGone(basis)
+                  ? "issuing TCP client left (#1492)"
+                  : "no byte confirmed for 10 s, link stalled or client gone (#1492)");
         *outStopRequested = false;
         *outStartFailed = true;
         *outKBps = 0;
@@ -4305,11 +4391,12 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // #939: with no client, a sweep whose climb steps score clean soaks until the
     // transport auto-stop (#1072), up to 12 times, holding the sending port for
     // ~12 min (measured). A TCP caller is its own client, so it passes. This sees
-    // a socket, not a reader. A TCP caller that leaves mid-sweep -- or stops
-    // reading until the write timeout drops it -- is caught by #1492 below (the
-    // sweep ends at its next check, and its stream never reaches a later
-    // client); a USB caller's sweep still runs on for whichever TCP client holds
-    // the slot.
+    // a socket, not a reader. A TCP caller that leaves mid-sweep, or stops
+    // reading for FIND_LINK_STALL_MS, is caught by #1492 below: the sweep ends
+    // and its stream never reaches a later client. Nothing drops a client for
+    // not reading, so one that stays connected keeps the slot until the console
+    // idle timeout. A USB caller's sweep still runs on for whichever TCP client
+    // holds the slot.
     if (!wifi_tcp_server_HasActiveClient()) {
         SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: connect a TCP client first");
         return SCPI_RES_ERR;
@@ -4355,6 +4442,12 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // auto-balance-partition with the actual channel count.
     volatile AInRuntimeArray* pRtAin =
         BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_AIN_CHANNELS);
+    FindStallClock stallClock;   /* #1492 */
+    {
+        wifi_tcp_server_sendProgress_t p;
+        wifi_tcp_server_GetSendProgress(&p);
+        FindStallClockInit(&stallClock, p.handed, p.confirmed);
+    }
     FindStepBasis basis = {
         .pBoardConfig     = pBoardConfig,
         .pRuntimeChannels = (const AInRuntimeArray*)pRtAin,
@@ -4376,6 +4469,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         .issuerTcp         = wifi_tcp_server_ContextIsTcp(context),
         .issuerGeneration  = wifi_tcp_server_ContextIsTcp(context)
                              ? wifi_tcp_server_GetIssuerGeneration() : 0u,
+        .stall             = &stallClock,
     };
     {
         Streaming_BuildChannelMapping(pBoardConfig, (const AInRuntimeArray*)pRtAin);
@@ -4650,7 +4744,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
      * code did not keep on one of its own paths. Every producer logs now; grep
      * `outStartFailed` in FindMeasureStep to check that rather than trusting
      * this sentence. */
-    if (startFailed && !anyStepMeasured)
+    if (stallClock.tripped)     reason = "LINK_STALLED";  // #1492: the link confirmed nothing; not an arm refusal
+    else if (startFailed && !anyStepMeasured)
                                 reason = "START_REFUSED"; // refused at the first arm — nothing was measured
     else if (startFailed)       reason = "START_FAIL";    // refused mid-sweep — the fields are a partial sweep
     else if (lastGoodHz == 0)   reason = (anyStepMeasured && !anyStepNotDry)

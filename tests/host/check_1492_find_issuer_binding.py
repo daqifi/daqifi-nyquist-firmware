@@ -19,7 +19,13 @@ source, comments stripped, and pins the wiring the fix depends on:
       client, which must not read this sweep's -200;
   W5  the settle and the dwell wait through FindWaitWhileIssuerPresent, not a
       bare vTaskDelay, and the discard on an issuer that left comes BEFORE the
-      stop discard (so its no-error rule wins when both hold).
+      stop discard (so its no-error rule wins when both hold);
+  W6  the stall clock is fed and obeyed: hand-offs are counted only where a
+      send was accepted, confirmations only for a completion above 0 bytes,
+      STATS:CLEar touches neither count, the wait loop asks FindLinkStalled
+      (TCP issuers only, with the FIND_LINK_STALL_MS limit), one clock serves
+      the whole sweep, and a trip answers LINK_STALLED ahead of the arm
+      tokens. The clock's own logic is test_1492_stall_clock.c.
 
     python3 check_1492_find_issuer_binding.py [--self-test]
 """
@@ -159,6 +165,48 @@ def problems(scpi_raw, tcp_raw, mgr_raw):
         stop = s.find('if (stopAfterObs) {')
         if stop < 0 or s.find(disc.group(0)) > stop:
             out.append('W5: the issuer discard must come before the stop discard')
+
+    # W6
+    t = squash(tcp)
+    flush = body(tcp, 'static bool TcpServerFlush(')
+    f = squash(flush) if flush else ''
+    if t.count('client.sendsHanded++;') != 1 or not re.search(
+            r'else if \(sockRet == SOCK_ERR_NO_ERROR\) \{ taskENTER_CRITICAL\(\);'
+            r'[^}]*client\.sendsHanded\+\+; taskEXIT_CRITICAL\(\);', f):
+        out.append('W6: sendsHanded must be counted once, where send() accepted')
+    comp = body(tcp, 'void wifi_tcp_server_SendCompleted(')
+    k = squash(comp) if comp else ''
+    if t.count('client->sendsConfirmed++;') != 1 or not re.search(
+            r'taskENTER_CRITICAL\(\);.*?if \(sentBytes > 0\) \{ '
+            r'client->sendsConfirmed\+\+; \}.*?taskEXIT_CRITICAL\(\);', k):
+        out.append('W6: sendsConfirmed must be counted only for a completion '
+                   'that confirmed at least one byte')
+    if re.search(r'sends(Handed|Confirmed)', scpi):
+        out.append('W6: SCPIInterface.c must not touch the raw counts '
+                   '(a STATS:CLEar that did would move the clock)')
+    if not re.search(r'^#define FIND_LINK_STALL_MS\s+10000u\s*$', scpi, re.M):
+        out.append('W6: FIND_LINK_STALL_MS is not 10000u')
+    stalled = body(scpi, 'static bool FindLinkStalled(')
+    q = squash(stalled) if stalled else ''
+    if not re.search(r'^\{ if \(!basis->issuerTcp\) \{ return false; \}', q) \
+            or not re.search(r'return FindStallClockUpdate\(basis->stall, '
+                             r'\(uint32_t\)xTaskGetTickCount\(\), p\.handed, '
+                             r'p\.confirmed, p\.inFlight, '
+                             r'\(uint32_t\)pdMS_TO_TICKS\(FIND_LINK_STALL_MS\)\);', q):
+        out.append('W6: FindLinkStalled must skip USB sweeps and feed the '
+                   'clock handed, confirmed, inFlight and the limit')
+    wait = body(scpi, 'static bool FindWaitWhileIssuerPresent(')
+    if not re.search(r'if \(FindIssuerGone\(basis\) \|\| FindLinkStalled\(basis\)\) '
+                     r'\{ return true; \}', squash(wait) if wait else ''):
+        out.append('W6: the wait loop does not end on a stalled link')
+    if c.count('FindStallClockInit(') != 1 or '.stall = &stallClock' not in c \
+            or c.find('FindStallClockInit(') > c.find('FindMeasureStep('):
+        out.append('W6: one stall clock must be started once, before the steps')
+    if not re.search(r'if \(stallClock\.tripped\) reason = "LINK_STALLED"; '
+                     r'else if \(startFailed && !anyStepMeasured\) '
+                     r'reason = "START_REFUSED";', c):
+        out.append('W6: a tripped clock must answer LINK_STALLED, ahead of the '
+                   'arm tokens')
     return out
 
 
@@ -196,6 +244,27 @@ def self_test():
         ('W5 dwell back to a bare delay', 'scpi',
          'issuerLeftInDwell = FindWaitWhileIssuerPresent(basis, stepTicks);',
          'vTaskDelay(stepTicks);'),
+        ('W6 zero-byte completion counts as confirmed', 'tcp',
+         'if (sentBytes > 0) {', 'if (sentBytes >= -99) {'),
+        ('W6 hand-offs not counted', 'tcp',
+         'gpServerData->client.sendsHanded++;   // #1492\n', '\n'),
+        ('W6 wait loop ignores the stall', 'scpi',
+         'if (FindIssuerGone(basis) || FindLinkStalled(basis)) {',
+         'if (FindIssuerGone(basis)) {'),
+        ('W6 clock applied to USB sweeps', 'scpi',
+         'if (!basis->issuerTcp) {\n        return false;\n    }\n', ''),
+        ('W6 in-flight sends not fed to the clock', 'scpi',
+         'p.handed, p.confirmed, p.inFlight,', 'p.handed, p.confirmed, 0u,'),
+        ('W6 limit changed', 'scpi',
+         '#define FIND_LINK_STALL_MS      10000u',
+         '#define FIND_LINK_STALL_MS      100000u'),
+        ('W6 a stall answers an arm token', 'scpi',
+         'if (stallClock.tripped)     reason = "LINK_STALLED";',
+         'if (false)                  reason = "LINK_STALLED";'),
+        ('W6 STATS:CLEar resets the counts', 'scpi',
+         'SCPI_ClearStreamStats(scpi_t * context) {\n    Streaming_ClearStats();',
+         'SCPI_ClearStreamStats(scpi_t * context) {\n    Streaming_ClearStats();\n'
+         '    wifi_manager_GetTcpServerContext()->client.sendsConfirmed = 0;'),
     ]
     for label, which, a, b in muts:
         src = {'scpi': scpi, 'tcp': tcp, 'mgr': mgr}
@@ -221,7 +290,7 @@ def main():
         print('#1492: ' + p)
     if probs:
         sys.exit(1)
-    print('#1492: FINd? issuer binding wired (W1-W5)')
+    print('#1492: FINd? issuer binding wired (W1-W6)')
 
 
 if __name__ == '__main__':
