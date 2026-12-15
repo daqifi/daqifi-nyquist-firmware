@@ -48,6 +48,18 @@ fixed point, any unit naming a reader found so far or a function a context is
 handed to. A unit never parsed names none of those; that is checked, not
 assumed (it is the fixed point's exit condition).
 
+OUT OF SCOPE. The check stops honest mistakes; these are not looked for:
+  - reaching a callback by type punning or pointer arithmetic that never names
+    the `callback` member;
+  - asm that jumps to a computed address, or writes code or the stack;
+  - linker tricks (--wrap, --defsym) and code in prebuilt libraries;
+  - a macro the tree defines, but not in the unit whose #if tests it. The
+    bound is the same as the compiler's there: both take the undefined branch.
+    Only the report that such a macro is unaccounted for is missing;
+  - whether an entry in a reviewed list (-addr, -raw, -unchecked, `never`) is
+    right. Each one is a person's decision, with its reason beside it.
+Everything else the model does not recognise is refused, never skipped.
+
 This runs ALONGSIDE scpi_param_bound.py for now (#1456 PR1): both must pass.
 Retiring the regex rules this makes moot is PR2.
 
