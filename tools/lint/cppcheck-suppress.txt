@@ -13,9 +13,10 @@
 # cheaper than a flaky gate. Verified safe by code review (#409).
 arrayIndexOutOfBoundsCond:firmware/src/HAL/DioProbe.c
 
-# preprocessorErrorDirective is NOT suppressible here (#1309 Phase 2): an
-# #error drops the file from analysis, so cppcheck.sh fails on any, and the
-# only waiver is file:line, with a reason, in cppcheck-preproc-allow.txt.
+# Do not suppress preprocessorErrorDirective here (#1309 Phase 2): an #error
+# drops the file from analysis, so cppcheck.sh reads #errors from a separate
+# pass that takes NO suppressions and fails on any not waived file:line, with
+# a reason, in cppcheck-preproc-allow.txt. An entry here would hide nothing.
 # (The whole-file portmacro.h:150 FPU-guard suppression that used to sit here
 # was dead once cppcheck.sh passed -D__mips_hard_float=1, and had hidden every
 # FreeRTOS-including file before that.)

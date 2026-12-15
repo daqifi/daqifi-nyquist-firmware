@@ -152,17 +152,53 @@ COMMON=(
 # -D__mips_hard_float=1 (see COMMON) so FreeRTOS-including files are analysed.
 ANALYSED_CONFIG=(firmware/src/config/default/driver/sdspi)
 
-# The #error guard (#1309 Phase 2): fails on any preprocessorErrorDirective not
-# waived file:line in the allowlist, and on any other way of suppressing it.
-# Writes its input minus the allowlisted lines to $2.
+# The #error guard (#1309 Phase 2). A cppcheck #error drops the file from
+# analysis, and cppcheck can hide the report many ways: suppression ids take
+# globs (`preprocessor*`, `*:file`), lists and --suppress take them, and
+# --inline-suppr honours in-source comments. So the guard does not read any of
+# that. It runs a SEPARATE pass whose flags are built from COMMON by an
+# ALLOWLIST of preprocessor options only (detect_flags) -- no suppression of any
+# spelling can reach it -- and fails on every #error that pass reports unless
+# it is waived file:line, with a reason, in the allowlist.
 PREPROC_ALLOW="tools/lint/cppcheck-preproc-allow.txt"
+MAIN_TARGETS=(
+  -i firmware/src/third_party
+  -i firmware/src/libraries
+  -i firmware/src/config
+  firmware/src/
+)
+
+# detect_flags ARGS...: set DETECT to the preprocessor-relevant subset of ARGS
+# (-I/-D/-U with their values, --std/--platform/--language/--include) plus a
+# configuration-only check. Anything else in ARGS is dropped, by construction.
+detect_flags() {
+  DETECT=(--check-config --quiet -j "$JOBS"
+    '--template={file}:{line}:{column}: {severity}: {message} [{id}]')
+  local a take=0
+  for a in "$@"; do
+    if [ "$take" = 1 ]; then DETECT+=("$a"); take=0; continue; fi
+    case "$a" in
+      -I|-D|-U) DETECT+=("$a"); take=1 ;;
+      -I?*|-D?*|-U?*|--std=*|--platform=*|--language=*|--include=*)
+        DETECT+=("$a") ;;
+    esac
+  done
+}
+
+# detect OUT TARGETS...: the suppression-free #error pass over TARGETS.
+detect() {
+  local out="$1"; shift
+  if ! LC_ALL=C LANG=C cppcheck "${DETECT[@]}" "$@" 2>>"$out" >/dev/null; then
+    echo "::error::cppcheck (#error detection pass) exited non-zero:" >&2
+    cat "$out" >&2
+    return 1
+  fi
+}
+
+# preproc_guard ALLOW DETECTED IN OUT: OUT = IN minus allowlisted #error lines;
+# exit 1 on an unwaived #error in DETECTED or a stale allowlist entry.
 preproc_guard() {
-  python3 -I tools/lint/cppcheck_preproc.py \
-    --allow "$PREPROC_ALLOW" \
-    --suppress tools/lint/cppcheck-suppress.txt \
-    --baseline "$BASELINE" \
-    --script tools/lint/cppcheck.sh \
-    "$1" "$2"
+  python3 -I tools/lint/cppcheck_preproc.py --allow "$1" "$2" "$3" "$4"
 }
 
 if [ "$SELFTEST" = 1 ]; then
@@ -172,9 +208,13 @@ if [ "$SELFTEST" = 1 ]; then
   # real port headers and plants a certain bug. With COMMON the bug must be
   # REPORTED (the file is analysed); without -D__mips_hard_float=1 the FPU
   # #error must fire, the bug must NOT be reported (the silent skip #1309 was
-  # about), and the guard must fail on it.
+  # about), and the guard must fail -- even when the gate's flags ALSO carry
+  # every suppression spelling that hides the #error from cppcheck itself.
+  # The repository allowlist is NOT used here: the fixture cannot fire its
+  # entries, which would read as stale. An empty one stands in.
   ST_DIR="$(mktemp -d)"
   trap 'rm -rf "$ST_DIR"' EXIT
+  : >"$ST_DIR/allow.txt"
   cat >"$ST_DIR/selftest_freertos.c" <<'FIXTURE'
 #include "FreeRTOS.h"
 #include "task.h"
@@ -185,6 +225,16 @@ void cppcheck_selftest_oob(void)
     (void)a;
 }
 FIXTURE
+  FIX="$ST_DIR/selftest_freertos.c"
+  # A file with its OWN #error, silenced in-source (the comment is honoured
+  # only under --inline-suppr).
+  cat >"$ST_DIR/selftest_own_error.c" <<'FIXTURE'
+// cppcheck-suppress-file preprocessorErrorDirective
+#ifndef CPPCHECK_SELFTEST_NEVER_DEFINED
+#error this configuration is not analysed
+#endif
+FIXTURE
+  OWN="$ST_DIR/selftest_own_error.c"
   NODEF=()
   for f in "${COMMON[@]}"; do
     [ "$f" = "-D__mips_hard_float=1" ] || NODEF+=("$f")
@@ -193,31 +243,66 @@ FIXTURE
     echo "::error::self-test: COMMON no longer carries -D__mips_hard_float=1" >&2
     exit 1
   fi
+  # Spellings that hide the FPU #error from cppcheck (measured on cppcheck
+  # 2.13.0 with -D set, as the gate runs it): id globs, and a `*` id scoped to
+  # the header, which is the form the pre-#1309 suppression took.
+  PORT=firmware/src/third_party/rtos/FreeRTOS/Source/portable/MPLAB/PIC32MZ/portmacro.h
+  HIDE=(--suppress=preprocessor* --suppress=*Directive "--suppress=*:$PORT")
   ST_FAIL=0
-  st_ck() {  # st_ck NAME COND-RESULT(0 = pass)
+  st_ck() {  # st_ck NAME RESULT(0 = pass)
     if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; ST_FAIL=1; fi
   }
-  LC_ALL=C LANG=C cppcheck "${COMMON[@]}" "$ST_DIR/selftest_freertos.c" \
-    2>"$ST_DIR/with.txt" || true
-  grep -q 'selftest_freertos.c:.*\[arrayIndexOutOfBounds\]' "$ST_DIR/with.txt"
+  oob() { grep -q 'selftest_freertos.c:.*\[arrayIndexOutOfBounds\]' "$1"; }
+  fpu() { grep -q 'portmacro.h:[0-9]*:[0-9]*: .*\[preprocessorErrorDirective\]' "$1"; }
+  guard() {  # guard FILE FLAGS... ; gate + detection pass on FILE, returns guard exit
+    local file="$1"; shift
+    : >"$ST_DIR/g.txt"; : >"$ST_DIR/d.txt"
+    LC_ALL=C LANG=C cppcheck "$@" "$file" 2>"$ST_DIR/g.txt" || true
+    detect_flags "$@"
+    detect "$ST_DIR/d.txt" "$file" || return 2
+    local rc=0
+    preproc_guard "$ST_DIR/allow.txt" "$ST_DIR/d.txt" "$ST_DIR/g.txt" \
+      "$ST_DIR/o.txt" 2>/dev/null || rc=$?
+    return "$rc"
+  }
+
+  RC=0; guard "$FIX" "${COMMON[@]}" || RC=$?
+  oob "$ST_DIR/g.txt"
   st_ck "a FreeRTOS-including file is analysed with the gate's flags" $?
-  grep -q "\[preprocessorErrorDirective\]" "$ST_DIR/with.txt" && R=1 || R=0
+  fpu "$ST_DIR/d.txt" && R=1 || R=0
   st_ck "no #error fires with the gate's flags" $R
-  RC=0
-  preproc_guard "$ST_DIR/with.txt" "$ST_DIR/with.out" 2>/dev/null || RC=$?
   st_ck "the guard passes the gate's flags (exit $RC)" "$RC"
-  LC_ALL=C LANG=C cppcheck "${NODEF[@]}" "$ST_DIR/selftest_freertos.c" \
-    2>"$ST_DIR/without.txt" || true
-  grep -q "portmacro.h:[0-9]*:[0-9]*: .*\[preprocessorErrorDirective\]" \
-    "$ST_DIR/without.txt"
+
+  RC=0; guard "$FIX" "${NODEF[@]}" || RC=$?
+  fpu "$ST_DIR/g.txt"
   st_ck "without the define the FPU #error fires" $?
-  grep -q 'selftest_freertos.c:.*\[arrayIndexOutOfBounds\]' \
-    "$ST_DIR/without.txt" && R=1 || R=0
+  oob "$ST_DIR/g.txt" && R=1 || R=0
   st_ck "... and the file is silently NOT analysed (the #1309 hazard)" $R
-  RC=0
-  preproc_guard "$ST_DIR/without.txt" "$ST_DIR/without.out" 2>/dev/null || RC=$?
   [ "$RC" = 1 ] && R=0 || R=1
   st_ck "... and the guard FAILS it (exit $RC)" $R
+
+  for h in "${HIDE[@]}"; do
+    RC=0; guard "$FIX" "${NODEF[@]}" "$h" || RC=$?
+    fpu "$ST_DIR/g.txt" && R=1 || R=0
+    st_ck "'$h' hides the FPU #error from the gate's own pass" $R
+    [ "$RC" = 1 ] && R=0 || R=1
+    st_ck "... and the guard still FAILS it (exit $RC)" $R
+  done
+
+  own() { grep -q 'selftest_own_error.c:[0-9]*:[0-9]*: .*\[preprocessorErrorDirective\]' "$1"; }
+  RC=0; guard "$OWN" "${COMMON[@]}" || RC=$?
+  own "$ST_DIR/d.txt"
+  st_ck "a file's own #error is detected with the gate's flags" $?
+  [ "$RC" = 1 ] && R=0 || R=1
+  st_ck "... and fails the guard (exit $RC)" $R
+  for h in --inline-suppr "--suppress=*:$OWN"; do
+    RC=0; guard "$OWN" "${COMMON[@]}" "$h" || RC=$?
+    own "$ST_DIR/g.txt" && R=1 || R=0
+    st_ck "'${h/$ST_DIR\//}' hides that #error from the gate's own pass" $R
+    [ "$RC" = 1 ] && R=0 || R=1
+    st_ck "... and the guard still FAILS it (exit $RC)" $R
+  done
+
   if [ "$ST_FAIL" = 0 ]; then
     echo "cppcheck.sh --self-test: PASS"
   else
@@ -230,10 +315,7 @@ fi
 # cppcheck's own error output (which goes to TMP_OUT via stderr) before
 # exiting, otherwise CI just shows "step failed" with no diagnostic.
 if ! LC_ALL=C LANG=C cppcheck "${COMMON[@]}" \
-  -i firmware/src/third_party \
-  -i firmware/src/libraries \
-  -i firmware/src/config \
-  firmware/src/ 2>"$TMP_OUT"; then
+  "${MAIN_TARGETS[@]}" 2>"$TMP_OUT"; then
   echo "::error::cppcheck exited non-zero — captured output below:"
   cat "$TMP_OUT"
   exit 1
@@ -250,8 +332,12 @@ fi
 cat "$TMP_CFG" >>"$TMP_OUT"
 
 TMP_GUARD="$(mktemp)"
-trap 'rm -f "$TMP_OUT" "$SORTED_OUT" "$TMP_CFG" "$TMP_GUARD"' EXIT
-if ! preproc_guard "$TMP_OUT" "$TMP_GUARD"; then
+TMP_DET="$(mktemp)"
+trap 'rm -f "$TMP_OUT" "$SORTED_OUT" "$TMP_CFG" "$TMP_GUARD" "$TMP_DET"' EXIT
+detect_flags "${COMMON[@]}"
+detect "$TMP_DET" "${MAIN_TARGETS[@]}" || exit 1
+detect "$TMP_DET" "${ANALYSED_CONFIG[@]}" || exit 1
+if ! preproc_guard "$PREPROC_ALLOW" "$TMP_DET" "$TMP_OUT" "$TMP_GUARD"; then
   echo "::error::cppcheck reached an #error: a file was not analysed (see above)" >&2
   exit 1
 fi

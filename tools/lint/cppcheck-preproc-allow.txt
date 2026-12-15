@@ -8,9 +8,10 @@
 # no longer fires also fails, so a stale waiver cannot re-bless a future
 # #error at the same place.
 #
-# This is the ONLY way to waive the id: suppressing it in
-# cppcheck-suppress.txt, with a --suppress in cppcheck.sh, or by recording it
-# in the baseline all fail the gate.
+# This is the ONLY waiver. The #errors are read from a separate cppcheck pass
+# that takes the gate's -I/-D flags and no suppression of any kind, so a
+# suppression (an id glob, `*:file`, --suppress, an in-source comment) hides
+# nothing from the guard.
 #
 # Empty since #1309 Phase 2: with -D__mips_hard_float=1 (cppcheck.sh COMMON)
 # no #error fires anywhere in the analysed tree, which made the old whole-file
