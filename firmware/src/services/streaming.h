@@ -42,8 +42,10 @@ extern "C" {
 #define BENCHMARK_NOCAP    1   // Bypass freq cap, real ADC timing
 #define BENCHMARK_PIPELINE 2   // Bypass freq cap + skip ADC entirely. Sample
                                // values are generated directly without touching
-                               // ADC hardware (uses current test pattern; if
-                               // pattern=0 then values will be 0). Timestamp
+                               // ADC hardware (uses current test pattern; with
+                               // none set it forces midscale, which leaving
+                               // this level clears again, #1504; an explicit
+                               // pattern 0 gives values of 0). Timestamp
                                // comes from the streaming timer tick (same
                                // source as normal-mode AInSample timestamps),
                                // so output remains comparable across modes.
@@ -1756,6 +1758,18 @@ uint32_t Streaming_GetTestPattern(void);
 //   2 = Pipeline (bypass cap + skip ADC, test pattern required)
 void Streaming_SetBenchmarkMode(uint32_t mode);
 uint32_t Streaming_GetBenchmarkMode(void);
+
+// #1504: the benchmark mode and test pattern as ONE saved value, for a path
+// that changes both for its own run and must put back exactly what it found,
+// including whether the pattern was forced by pipeline mode (a forced
+// pattern is cleared when the mode leaves pipeline; an explicit one is not).
+typedef struct {
+    uint32_t benchmarkMode;
+    uint32_t testPattern;
+    bool     patternForced;
+} StreamingTestMode;
+void Streaming_TestModeSave(StreamingTestMode* out);
+void Streaming_TestModeRestore(const StreamingTestMode* in);
 
 /**
  * True when streaming is active AND the active interface does not use
