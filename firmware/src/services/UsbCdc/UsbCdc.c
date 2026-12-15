@@ -1948,7 +1948,7 @@ static bool UsbCdc_ReopenDropInCommand(void) {
  * 2 ms slices (sd_card_manager_WaitForCompletionPumped), which the
  * notification does not wake, so it sees the edge through
  * UsbCdc_ReopenAbandonInCommand at its next slice -- up to one slice after
- * the edge, not at it. The transport's drop only: these waits
+ * the edge, not at it (open: #1509). The transport's drop only: these waits
  * sit on the USB write path, which must not reach sd_card_manager_* (#1353).
  * The drop is remembered so the edge's open counts it once in
  * UsbReopenAborts. The latches are left for UsbCdc_ServiceReopenEdge, which
