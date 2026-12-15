@@ -69,6 +69,7 @@ on:
       # firmware/src, so a change anywhere there can fail it.
       - 'firmware/src/**'
       - 'tools/lint/scpi_wiki_sync.py'
+      - 'tools/lint/cdef.py'
       - '.github/workflows/scpi-claim-path.yml'
   push:
     branches: [main]
@@ -82,6 +83,7 @@ on:
       # firmware/src, so a change anywhere there can fail it.
       - 'firmware/src/**'
       - 'tools/lint/scpi_wiki_sync.py'
+      - 'tools/lint/cdef.py'
       - '.github/workflows/scpi-claim-path.yml'
 
 permissions:
