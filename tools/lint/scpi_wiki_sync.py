@@ -104,15 +104,16 @@ HOUSE STYLE (#907) -- WHY TWO PROPERTIES, NOT THE THREE THE TICKET NAMED
 
 ARGUMENTS (#1196) -- WHAT IS CHECKED, AND AGAINST WHAT
     A command's row must show every argument SCPI_MAXP says its callback can
-    read, and each Example line must be ONE plain command: see `plain_use`.
-    The check counts arguments. It does not know whether a value is valid,
-    what an argument means, or whether the description is right.
+    read, in its Example or command cell, and each Example line must be ONE
+    plain command: see `plain_use`. Descriptions are not read. The check counts
+    arguments. It does not know whether a value is valid, what an argument
+    means, or whether the description is right.
 
     SCOPE: it guards against MISTAKES -- a forgotten argument, a typo, a
-    commented-out half of a row, a stray `|`. It does not defend against
-    someone hiding text on purpose. Text a reader cannot see is refused in
-    the forms a mistake produces (`unseen_text`); cells are read as the page
-    shows them (`as_shown`).
+    commented-out part of a page. It does not defend against someone hiding
+    text on purpose. It does not interpret Markdown: what it cannot read as
+    plain text in those two cells, it refuses (`cell_lines`), even where the
+    page would look right.
 
 EXIT
     0 = in sync. 1 = drift, with each offending command named.
@@ -120,7 +121,6 @@ EXIT
 
 import argparse
 import glob
-import html
 import itertools
 import os
 import re
@@ -1106,10 +1106,9 @@ def _self_test_stream_table():
 # so the check counts the arguments of each written-out use.
 #
 # It counts only a PLAIN use: one command and simple arguments, and nothing
-# else on the line. It does not look for a command inside free text: every form
-# a partial SCPI grammar did not know was a way to pass wrongly (two audit
-# rounds, nine findings). So anything else FAILS in the Example column, and
-# counts for nothing in the other cells, where it can only lead to a failure.
+# else on the line. Anything else FAILS in the Example column. Descriptions are
+# not read at all: every form a partial SCPI or Markdown reader did not know
+# was a way to pass wrongly (four audit rounds).
 _MAXP = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
 PLACEHOLDER_CALLBACK = "SCPI_NotImplemented"  # answers an error, reads nothing
 # Each argument form is a subset of one token in libscpi's lexer.c, except the
@@ -1150,82 +1149,43 @@ def plain_use(text):
             len(re.findall(_PLAIN_ARGUMENT, m.group(2) or "")))
 
 
-# As Markdown pairs them: a run of backticks closes at the next run of the
-# same length. An escaped backtick, or a run that never closes, opens nothing.
-_CODE_SPAN = re.compile(r"\\[\\`]|(`+)(?!`)(.+?)(?<!`)\1(?!`)|`+")
-_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])|(&#?\w+;)")
-_LINE_BREAK = re.compile(r"<br\s*/?>", re.I)
-# HTML the command tables use. Any other tag outside a code span is most likely
-# a <placeholder> that lacks its backslashes, and the page does not show it.
-_SHOWN_TAGS = {"br", "ul", "li"}
+# A command or example cell may hold plain text, `code`, backslash escapes and
+# <br>, nothing else. Those read the same here and on the page; whatever does
+# not is refused instead of interpreted.
+_CODE = re.compile(r"(?<![\\`])`([^`]+)`(?!`)")
+_ESCAPED = re.compile(r"\\([!-/:-@\[-`{-~])")
+_REFUSED = re.compile(r"[`<]|&#?\w+;|\*[^*]+\*|~[^~]+~|(?<!\w)_[^_]+_(?!\w)")
 
 
-def _spans(cell):
-    """[(is code, raw text)] of a cell, in order. The table itself turns
-    `\\|` into `|`, before anything else reads the cell."""
-    out, pos, cell = [], 0, cell.replace("\\|", "|")
-    for m in _CODE_SPAN.finditer(cell):
-        if not m.group(1):
-            continue
-        out += [(False, cell[pos:m.start()]), (True, m.group(2))]
-        pos = m.end()
-    return out + [(False, cell[pos:])]
+def cell_lines(cell):
+    """The lines of a command or example cell, or None if it is not plain."""
+    out = []
+    # The table itself turns `\\|` into `|`, before anything else reads the cell.
+    for i, part in enumerate(_CODE.split(cell.replace("\\|", "|"))):
+        if i % 2 == 0:                       # outside `code`
+            part = re.sub(r"<br\s*/?>", "\n", part, flags=re.I)
+            if _REFUSED.search(_ESCAPED.sub("\0", part)):
+                return None
+            part = _ESCAPED.sub(r"\1", part)
+        out.append(part)
+    return [line.strip(" ") for line in "".join(out).split("\n")]
 
 
-def _hidden_tags(cell):
-    """The tags in a cell that Markdown drops, with what is in them."""
-    text = "\0".join(raw for code, raw in _spans(cell) if not code)
-    tags = re.findall(r"<[A-Za-z/!?][^<>]*>?", _ESCAPE.sub("\0", text))
-    return [t for t in tags
-            if re.match(r"</?([\w-]*)", t).group(1).lower() not in _SHOWN_TAGS]
+def first_match(header, maxima):
+    """The registration libscpi dispatches `header` to: the FIRST that accepts
+    it. `SYST:S` starts a stream, though the stop command accepts it too."""
+    return next((x for x in maxima if is_form_of(header, x[0])), None)
 
 
-def as_shown(cell):
-    """[(is code, text)] of a cell as the page shows it: escapes and entities
-    are undone outside `code spans` only, where <br> becomes a newline. Inside
-    one, everything is literal."""
-    def text(part):
-        part = _LINE_BREAK.sub("\n", part)
-        return _ESCAPE.sub(lambda m: m.group(1) or html.unescape(m.group(2)),
-                           part)
-    return [(code, raw if code else text(raw))
-            for code, raw in _spans(cell)]
-
-
-def example_lines(cell):
-    """The lines of an Example cell; none if it says there is no example."""
-    shown = "".join(part for _code, part in as_shown(cell))
-    return [ln.strip(" ") for ln in shown.split("\n")
-            if ln.strip(" ") not in NO_EXAMPLE]
-
-
-def text_uses(cell, whole=False):
-    """[(header, arguments)] for each `code span` that is a plain use once its
-    [optional] brackets are dropped. Other spans count for nothing. `whole`
-    reads the cell as one use: a command cell may be `CMD <bytes>`."""
-    parts = as_shown(cell)
-    spans = ([re.sub(r" *\n *", " ", "".join(p for _code, p in parts))]
-             if whole else [p for code, p in parts if code])
-    uses = (plain_use(re.sub(r"[\[\]]", "", s).strip(" ")) for s in spans)
-    return [u for u in uses if u]
-
-
-def unseen_text(wiki_dir):
-    """[where and what] for wiki text that readers cannot see but this file
-    would read: an HTML comment; in a command row, a cell beyond the last
-    column (an unescaped `|` is the usual cause) or a tag such as <name>."""
+def html_comments(wiki_dir):
+    """["file:line"] holding `<!--` outside `code`. It can hide every row that
+    follows it, and this file would still read them."""
     out = []
     for path in sorted(glob.glob(os.path.join(wiki_dir, "*.md"))):
         with open(path, encoding="utf-8", errors="replace") as fh:
-            out += [f"{os.path.basename(path)}:{no}: an HTML comment (<!--)"
-                    for no, line in enumerate(fh, 1) if "<!--" in line]
-    for cmd, row, hdr in _iter_command_rows(wiki_dir):
-        cells = split_row(row)
-        if len(cells) > len(hdr):
-            out.append(f"{cmd}: {len(cells)} cells in a table of {len(hdr)} "
-                       f"columns (write | inside a cell as \\|)")
-        out += [f"{cmd}: {tag} is read as HTML (write \\<name\\>, or put it "
-                f"in `backticks`)" for c in cells for tag in _hidden_tags(c)]
+            out += [f"{os.path.basename(path)}:{no}"
+                    for no, line in enumerate(fh, 1)
+                    if "<!--" in _CODE.sub("", line)]
     return out
 
 
@@ -1258,28 +1218,37 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
     undeclared   [pattern] live, no SCPI_MAXP, and not a placeholder: UNCHECKED
     placeholders [pattern] SCPI_NotImplemented rows, which read nothing
     stale        [pattern] waivers that no longer describe the gap they name
-    not_plain    [(written command, line)] an Example line that is not one
-                 plain use of the row's command
+    not_plain    [(written command, text)] an Example line that is not one
+                 plain use the device sends to the row's command, or a whole
+                 command or example cell that cell_lines() refuses
     A row whose command is not registered, or declares no maximum, is skipped.
     """
     shown, too_many, not_plain = {}, set(), set()
     for cmd, row, hdr in _iter_command_rows(wiki_dir):
-        # The FIRST accepting registration is the one libscpi dispatches to.
-        hit = next((x for x in maxima if is_form_of(cmd, x[0])), None)
+        hit = first_match(cmd, maxima)
         if hit is None or hit[2] is None:
             continue
         pat, _cb, most = hit
         best = shown.setdefault(pat, 0)
         for i, cell in enumerate(split_row(row)):
-            if i == 0 or not (i < len(hdr) and hdr[i].startswith("example")):
-                # A use the firmware refuses, quoted in the text, is not an
-                # error, and it documents nothing.
-                best = max([best] + [n for head, n in text_uses(cell, i == 0)
-                                     if n <= most and is_form_of(head, pat)])
+            example = i < len(hdr) and hdr[i].startswith("example")
+            if i and not example:
+                continue                     # prose: never read, proves nothing
+            lines = cell_lines(cell)
+            if lines is None:
+                not_plain.add((cmd, cell))
                 continue
-            for line in example_lines(cell):
+            if not example:
+                # One use, maybe with [optional] parts: `CMD <a><br>[,<b>]`.
+                use = plain_use(re.sub(r"[\[\]]", "", " ".join(lines)).strip())
+                if use and first_match(use[0], maxima) is hit and use[1] <= most:
+                    best = max(best, use[1])
+                continue
+            for line in lines:
+                if line in NO_EXAMPLE:
+                    continue
                 use = plain_use(line)
-                if use is None or not is_form_of(use[0], pat):
+                if use is None or first_match(use[0], maxima) is not hit:
                     not_plain.add((cmd, line))
                     continue
                 if use[1] > most:
@@ -1323,20 +1292,23 @@ def print_argument_drift(drift, waiver_path, scheduled):
             which = (f"argument {most} of {most} is" if most == n + 1
                      else f"arguments {n + 1} to {most} of {most} are")
             print(f"    {pat}: accepts up to {most}, the row shows {n}; "
-                  f"{which} in neither the example nor the text")
-        print("\n  Write a use that shows it: in the Example cell, or in the")
-        print("  text as `CMD <a>[,<b>]` in backticks. If the callback reads it")
-        print(f"  only to refuse it, waive it with a reason in {waiver_path}.")
+                  f"{which} not in an example")
+        print("\n  Add an example that uses it (the description does not count).")
+        print("  If the callback reads it only to refuse it, waive it with a")
+        print(f"  reason in {waiver_path}.")
     if not_plain:
-        print(f"\n::error::{len(not_plain)} Example line(s) are not one plain "
-              f"use of the row's command, so this check cannot count them:")
+        print(f"\n::error::{len(not_plain)} example(s) are not one plain use "
+              f"of the row's command, so this check cannot count them:")
         for cmd, line in not_plain:
             print(f"    {cmd}: {line}")
         print('\n  Write exactly one command per line, for example:\n'
               '    SYST:COMM:I2C:TRAN? 72,"00",2\n'
               '  An argument is a "string", a number (72, -0.5, #H48), a word or'
               '\n  a <placeholder>. Separate two examples with <br>, put notes'
-              ' and\n  replies in the description, and write - for no example.')
+              ' and\n  replies in the description, and write - for no example. Use no HTML '
+              'but <br>,\n  no formatting and no &entities; here. If the line '
+              'looks right, an earlier\n  command in the table accepts the same '
+              'short form: write it out in full.')
     # Ordering, as for ghosts in main(): the wiki is pushed before the PR that
     # adds an argument (or drops a waiver) merges, so on main both of these can
     # be the process working. A scheduled run only warns.
@@ -2409,7 +2381,7 @@ def _self_test_arguments():
 
     cmd = "SYSTem:DEVice:NAME"
     real, none = "SCPI_Real, .tag = SCPI_MAXP(%d)", "SCPI_Real"
-    over, miss = "example(s) send more", "in neither the example nor"
+    over, miss = "example(s) send more", "not in an example"
     plain = "not one plain use of the row's command"
     # `description` in a 1-tuple goes in the command cell, after the command.
     # (callback and tag, description, example, waivers, extra argv, want, says, why)
@@ -2419,28 +2391,20 @@ def _self_test_arguments():
         (real % 1, "x", cmd + " 1,2", "", [], 1, over, "too many in the example"),
         (real % 1, "x", cmd + " 1,2", "", ["--ghosts-warn-only"], 0, over,
          "too many, scheduled: the wiki is pushed first"),
-        (real % 2, "`SYST:DEV:NAME <a>[,<b>]` sets it", cmd + " 1", "", [], 0,
-         "!" + miss, "missing in the example, named in the text"),
-        (real % 2, "`SYST:DEV:NAME <a\\|b>,<c>`", cmd + " 1", "", [], 0,
-         "!" + miss, "an escaped pipe in a code span"),
-        (real % 1, "`SYST:DEV:NAME \\<a\\>`", cmd, "", [], 1, miss,
-         "other backslashes in a code span are shown, so not plain"),
+        (real % 2, "`SYST:DEV:NAME <a>[,<b>]` sets it", cmd + " 1", "", [], 1,
+         "shows 1; argument 2 of 2 is " + miss, "the description proves nothing"),
+        (real % 0, "<b>x</b> 0<value<1 <https://example.com> `<!--` &copy; ` <",
+         cmd, "", [], 0, "!::error::", "... and nothing in it fails"),
         (real % 2, "x", cmd + " 1", "", [], 1,
          "shows 1; argument 2 of 2 is " + miss, "missing everywhere, and named"),
         (real % 3, "x", cmd, "", ["--ghosts-warn-only"], 1,
          "shows 0; arguments 1 to 3 of 3 are " + miss, "scheduled runs still fail on it"),
         (real % 1, "Optional 1 applies it", cmd, "", [], 1, miss,
          "prose about an argument is not a use of it"),
-        (real % 1, "SYST:DEV:NAME 1 outside a code span", cmd, "", [], 1, miss,
-         "only a code span counts in the text"),
-        (real % 1, "`SYST:DEV:OTHer 1`", cmd, "", [], 1, miss,
-         "another command's use"),
-        (real % 1, "`SYST:DEV:NAME? 1`", cmd, "", [], 1, miss,
+        (real % 1, "x", cmd + "? 1", "", [], 1, plain,
          "the query's use is not the setter's"),
-        (real % 1, "`SYST:DEV:NAME 1,2` answers -108", cmd + " 1", "", [], 0,
-         "!" + over, "the text may quote a refused use"),
-        (real % 1, "`SYST:DEV:NAME 1,2` answers -108", cmd, "", [], 1, miss,
-         "... and a refused use documents nothing"),
+        (real % 1, (" \\<a\\>,\\<b\\>",), "-", "", [], 1, miss,
+         "a refused use in the command cell documents nothing"),
         (real % 1, "x", cmd + ' "a,1,B"', "", [], 0, "!" + over,
          "a comma inside quotes separates nothing"),
         (real % 1, "x", cmd + ' "a""b",1,2', "", [], 1, over,
@@ -2455,8 +2419,6 @@ def _self_test_arguments():
          "a header with the root colon"),
         (real % 1, "x", cmd + ' "SYST:DEV:NAME 1,2"', "", [], 0, "!" + over,
          "a command inside a quoted argument is not a use"),
-        (real % 1, "`SYST:OTH \"SYST:DEV:NAME 1\"`", cmd, "", [], 1, miss,
-         "... nor inside another command's argument"),
         (real % 0, "x", cmd + " on", "", [], 1, over, "a lower-case word"),
         (real % 3, "x", cmd + "  #H48, #q17,  #B01", "", [], 0, "!" + miss,
          "#H, #Q and #B numbers, and spaces after a comma"),
@@ -2471,21 +2433,17 @@ def _self_test_arguments():
         (real % 1, "x", "-", "", [], 1, miss,
          "`-` does not hide an argument"),
         (real % 1, "x", "", "", [], 1, miss, "... nor does an empty cell"),
-        (real % 1, "`SYST:DEV:NAME <a>`", "-", "", [], 0, "!" + miss,
-         "... but the text may show it"),
         (real % 0, "x", "-", "", [], 0, "!" + plain, "no example, no argument"),
         (real % 1, "x", cmd + " 0x48", "", [], 1,
          "SYSTem:DEVice:NAME: " + cmd + " 0x48\n\n  Write exactly one command "
          'per line, for example:\n    SYST:COMM:I2C:TRAN? 72,"00",2',
          "0x is not a number; the line and a good one are shown"),
-        (real % 1, "`SYST:DEV:NAME 0x48`", cmd, "", [], 1, miss,
-         "... and documents nothing in the text"),
         ("SCPI_NotImplemented", "x", cmd + " 0xFF,0x00", "", [], 0,
          "!" + plain, "a placeholder's example is not checked"),
     ] + [
-        # Each of these fails as an example, whatever the maximum allows, and
-        # documents nothing in the text.
-        row for use, why in (
+        # Each of these fails as an example, whatever the maximum allows.
+        (real % 3, "x", cmd + " <br>".join((" 1,2,3", cmd + " " + use)), "", [],
+         1, plain, "not plain: " + why) for use, why in (
             ("1,@b", "an unknown character"),
             ("#15a,b,c", "block data"),
             ("1 E0, 0", "a space inside a number"),
@@ -2504,11 +2462,6 @@ def _self_test_arguments():
             ("turns it on", "prose for arguments"),
             ("1,\u00a02", "a no-break space"),
             ("\u0661", "a digit that is not ASCII"))
-        for row in (
-            (real % 3, "`SYST:DEV:NAME <a>,<b>,<c>`", cmd + " " + use, "", [],
-             1, plain, "not plain: " + why),
-            (real % 1, "`SYST:DEV:NAME " + use + "`", cmd, "", [], 1, miss,
-             "in the text, documents nothing: " + why))
     ] + [
         (real % 1, "`SYST:DEV:NAME <a>`", cmd + '"a"', "", [], 1, plain,
          "not plain: no space after the header"),
@@ -2516,49 +2469,41 @@ def _self_test_arguments():
          plain, "not plain: prose before the command"),
         (real % 1, "`SYST:DEV:NAME <a>`", "SYST:OTHer 1", "", [], 1, plain,
          "another command is not an example of this one"),
-        (real % 1, (" <a>",), "-", "", [], 1, cmd + ": <a> is read as HTML",
-         "a placeholder the page hides, in the command cell"),
-        (real % 1, "x", cmd + " <a>", "", [], 1, cmd + ": <a> is read as HTML",
-         "... in the example"),
-        (real % 0, "the <name> to set", cmd, "", [], 1,
-         cmd + ": <name> is read as HTML", "... anywhere in a command row"),
-        (real % 0, "a <b\\>", cmd, "", [], 1, "is read as HTML",
-         "... half escaped"),
-        (real % 0, "<ul><li>1 < 2</li></ul> \\<a\\> &lt;b&gt; `<c>`<br>", cmd,
-         "", [], 0, "!readers cannot see", "what the page does show"),
         (real % 1, "x", cmd + " \\<a\\>", "", [], 0, "!" + miss,
          "an escaped placeholder in the example"),
-        (real % 1, "x", "`" + cmd + " <a>`", "", [], 0, "!" + miss,
-         "... or one in backticks"),
-        (real % 1, "x", cmd + " &lt;a&gt;", "", [], 0, "!" + miss,
-         "... or written with entities"),
-        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " 1&lt;br&gt;" + cmd + " 2", "",
-         [], 1, plain, "an escaped <br> is text, not a line break"),
+        (real % 1, "x", "`" + cmd + " <a\\|b>`", "", [], 0, "!" + miss,
+         "... or one in backticks, with an escaped pipe"),
         (real % 1, "x", "`" + cmd + ' "a<br>b"`', "", [], 0, "!" + plain,
-         "... and so is one in a code span"),
-        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " 1 `", "", [], 1, plain,
-         "a stray backtick is text"),
-        (real % 1, "SYST:DEV:NAME 1", cmd, "", [], 1, miss,
-         "a use in the text that is not in backticks"),
-        (real % 1, "`SYST:DEV:NAME <a>`", "`" + cmd + " 1\\|2`", "", [], 1,
-         cmd + " 1|2", "a refused line is shown as on the page"),
-        (real % 1, "x", "``" + cmd + " 1``", "", [], 0, "!" + miss,
-         "two backticks close at two"),
-        (real % 1, "``SYST:DEV:NAME 1`", cmd, "", [], 1, miss,
-         "... and not at one"),
-        (real % 1, "\\`SYST:DEV:NAME 1`", cmd, "", [], 1, miss,
-         "an escaped backtick opens nothing"),
-        (real % 2, "<!-- `SYST:DEV:NAME <a>,<b>` -->", cmd + " 1", "", [], 1,
-         "01.md:3: an HTML comment", "a commented-out use"),
+         "<br> in backticks is text"),
+        (real % 1, "x", cmd + " 1<BR/>" + cmd + " \\*x", "", [], 1,
+         cmd + " *x\n", "a refused line is shown as on the page"),
+        (real % 1, "0 | 1", cmd + " 1", "", [], 1, plain,
+         "an unescaped pipe shifts the cells"),
+        (real % 2, "x", cmd + " 1 | SCPI_Real | " + cmd + " 1,2", "", [], 1,
+         miss, "a cell past the last column proves nothing"),
+    ] + [
+        # What the page shows differently is refused in both cells, not read.
+        row for bad, why in (
+            ("<a>", "a tag, or a <name> without its backslashes"),
+            ("<a\\>", "... half escaped"),
+            ("1<!-- ,2 -->", "a comment"),
+            ("&lt;a&gt;", "a named entity"),
+            ("1&#10;" + cmd + " 2", "a newline written as an entity"),
+            ("\\&lt;a>&#x3e;", "a hexadecimal entity"),
+            ('"*a*"', "italics"), ('"_a_"', "... with _"),
+            ('"~a~"', "struck out"),
+            ("1 `", "a stray backtick"), ("``1``", "doubled backticks"),
+            ("\\`1`", "an escaped backtick opens nothing"))
+        for row in (
+            (real % 1, "x", cmd + " 1<br>" + cmd + " " + bad, "", [], 1, plain,
+             "refused in an example: " + why),
+            (real % 1, (" " + bad,), cmd + " 1", "", [], 1, plain,
+             "refused in the command cell: " + why))
+    ] + [
         (real % 1, "x <!-- note -->", cmd + " 1", "", ["--ghosts-warn-only"],
-         1, "01.md:3: an HTML comment", "... any comment, scheduled too"),
-        (real % 2, "x", cmd + " 1 | SCPI_Real | `SYST:DEV:NAME <a>,<b>`", "",
-         [], 1, cmd + ": 6 cells in a table of 4 columns",
-         "a cell past the last column"),
-        (real % 1, "0 | 1", cmd + " 1", "", [], 1,
-         cmd + ": 5 cells in a table of 4 columns", "an unescaped pipe"),
-        (real % 1, "0 \\| 1", cmd + " 1", "", [], 0, "!readers cannot see",
-         "an escaped pipe is one cell"),
+         1, "    01.md:3\n", "an HTML comment, scheduled too"),
+        (real % 1, "x `<!--`", cmd + " 1", "", [], 0, "!HTML comment",
+         "... but not one shown in backticks"),
         (real % 1, "`SYST:DEV:NAME <a>`", cmd + " @", "", ["--ghosts-warn-only"],
          1, plain, "not plain, scheduled: still fails"),
         (none, "x", cmd + " 1", "", [], 1, "declare no SCPI_MAXP",
@@ -2587,6 +2532,21 @@ def _self_test_arguments():
             failures += 1
             print(f"  FAIL plain_use({line!r}) = {plain_use(line)!r}, "
                   f"expected {want!r}")
+    # Both accept SYST:S, and the first in the table gets it (#1035).
+    maxima = [("SYSTem:StartStreamData", "A", 1), ("SYSTem:StopStreamData", "B", 1)]
+    for row, line, refused in (
+            ("SYSTem:StopStreamData", "SYST:S 1", True),
+            ("SYSTem:StopStreamData", "SYST:StopStreamData 1", False),
+            ("SYSTem:StartStreamData", "SYST:S 1", False)):
+        cases += 1
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "01.md"), "w", encoding="utf-8") as fh:
+                fh.write("| Command | Example |\n| -- | -- |\n"
+                         f"| {row} | {line} |\n")
+            got = argument_drift(maxima, d, {})
+        if got[5] != ([(row, line)] if refused else []):
+            failures += 1
+            print(f"  FAIL dispatch: {line!r} as an example of {row}: {got}")
     global self_test
     for cb, text, example, waivers, extra, want, says, why in table:
         with tempfile.TemporaryDirectory() as d:
@@ -3061,15 +3021,16 @@ def main():
     args_clean = not (arg_drift[0] or arg_drift[1] or arg_drift[2]
                       or arg_drift[4] or arg_drift[5])  # [3] is information
 
-    unseen = unseen_text(args.wiki)
-    if unseen:
-        print(f"\n::error::{len(unseen)} place(s) in the wiki hold text that "
-              f"readers cannot see, so it must not count as documentation:")
-        for where in unseen:
+    comments = html_comments(args.wiki)
+    if comments:
+        print(f"\n::error::{len(comments)} HTML comment(s) in the wiki. "
+              f"Readers cannot see what they hide, and this check would count "
+              f"it:")
+        for where in comments:
             print(f"    {where}")
 
     fatal_ghosts = ghosts and not args.ghosts_warn_only
-    if (not undocumented and not ghosts and not style_violated and not unseen
+    if (not undocumented and not ghosts and not style_violated and not comments
             and not cb_violations and args_clean
             and not s_missing and not s_wrong and not s_ghosts):
         print("\nOK: the wiki and the command table agree (callback names and "
@@ -3114,7 +3075,7 @@ def main():
               "function name.")
 
     return 1 if (undocumented or fatal_ghosts or style_violated
-                 or cb_violations or stream_fatal or args_fatal or unseen) else 0
+                 or cb_violations or stream_fatal or args_fatal or comments) else 0
 
 
 if __name__ == "__main__":
