@@ -102,6 +102,18 @@ HOUSE STYLE (#907) -- WHY TWO PROPERTIES, NOT THE THREE THE TICKET NAMED
     no-op there -- every registered pattern already stays inside the
     modelled domain.
 
+ARGUMENTS (#1196) -- WHAT IS CHECKED, AND AGAINST WHAT
+    A command's row must show every argument SCPI_MAXP says its callback can
+    read, and each Example line must be ONE plain command: see `plain_use`.
+    The check counts arguments. It does not know whether a value is valid,
+    what an argument means, or whether the description is right.
+
+    SCOPE: it guards against MISTAKES -- a forgotten argument, a typo, a
+    commented-out half of a row, a stray `|`. It does not defend against
+    someone hiding text on purpose. Text a reader cannot see is refused in
+    the two forms a mistake produces (`unseen_text`), and no other HTML is
+    interpreted.
+
 EXIT
     0 = in sync. 1 = drift, with each offending command named.
 """
@@ -1109,8 +1121,9 @@ _PLAIN_ARGUMENT = (
     r"|#[Hh][0-9A-Fa-f]+|#[Qq][0-7]+|#[Bb][01]+"
     r"|[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[Ee][-+]?[0-9]+)?"
     r"|[A-Za-z][A-Za-z0-9_]*)")
+# A root colon is allowed, but not before a common command: `:*ESE 1` is -101.
 _PLAIN_USE = re.compile(
-    r":?(\*?[A-Za-z][A-Za-z0-9_]*(?::[A-Za-z][A-Za-z0-9_]*)*\??)"
+    r"((?:\*|:?)[A-Za-z][A-Za-z0-9_]*(?::[A-Za-z][A-Za-z0-9_]*)*\??)"
     r"(?: +(" + _PLAIN_ARGUMENT + r"(?:, *" + _PLAIN_ARGUMENT + r")*))? *")
 NO_EXAMPLE = ("", "-")
 
@@ -1132,7 +1145,8 @@ def plain_use(text):
     m = _PLAIN_USE.fullmatch(text)
     if not m:
         return None
-    return m.group(1), len(re.findall(_PLAIN_ARGUMENT, m.group(2) or ""))
+    return (m.group(1).lstrip(":"),
+            len(re.findall(_PLAIN_ARGUMENT, m.group(2) or "")))
 
 
 def _unescaped(cell):
@@ -1157,6 +1171,23 @@ def text_uses(cell, whole=False):
              else re.findall(r"`([^`]+)`", cell))
     uses = (plain_use(re.sub(r"[\[\]]", "", s).strip()) for s in spans)
     return [u for u in uses if u]
+
+
+def unseen_text(wiki_dir):
+    """[where and what] for wiki text that readers cannot see but this file
+    would read: an HTML comment, or a cell beyond the table's last column
+    (Markdown drops it; an unescaped `|` is the usual cause)."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(wiki_dir, "*.md"))):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            out += [f"{os.path.basename(path)}:{no}: an HTML comment (<!--)"
+                    for no, line in enumerate(fh, 1) if "<!--" in line]
+    for cmd, row, hdr in _iter_command_rows(wiki_dir):
+        cells = len(split_row(row))
+        if cells > len(hdr):
+            out.append(f"{cmd}: {cells} cells in a table of {len(hdr)} "
+                       f"columns (write | inside a cell as \\|)")
+    return out
 
 
 def load_argument_waivers(path):
@@ -2444,6 +2475,17 @@ def _self_test_arguments():
          plain, "not plain: prose before the command"),
         (real % 1, "`SYST:DEV:NAME <a>`", "SYST:OTHer 1", "", [], 1, plain,
          "another command is not an example of this one"),
+        (real % 2, "<!-- `SYST:DEV:NAME <a>,<b>` -->", cmd + " 1", "", [], 1,
+         "01.md:3: an HTML comment", "a commented-out use"),
+        (real % 1, "x <!-- note -->", cmd + " 1", "", ["--ghosts-warn-only"],
+         1, "01.md:3: an HTML comment", "... any comment, scheduled too"),
+        (real % 2, "x", cmd + " 1 | SCPI_Real | `SYST:DEV:NAME <a>,<b>`", "",
+         [], 1, cmd + ": 6 cells in a table of 4 columns",
+         "a cell past the last column"),
+        (real % 1, "0 | 1", cmd + " 1", "", [], 1,
+         cmd + ": 5 cells in a table of 4 columns", "an unescaped pipe"),
+        (real % 1, "0 \\| 1", cmd + " 1", "", [], 0, "!readers cannot see",
+         "an escaped pipe is one cell"),
         (real % 1, "`SYST:DEV:NAME <a>`", cmd + " @", "", ["--ghosts-warn-only"],
          1, plain, "not plain, scheduled: still fails"),
         (none, "x", cmd + " 1", "", [], 1, "declare no SCPI_MAXP",
@@ -2463,7 +2505,15 @@ def _self_test_arguments():
         (real % 2, "x", cmd + " 1", cmd + " 1/2", [], "expected one", "",
          "a waiver without a reason is refused"),
     ]
-    cases, failures = len(table), 0
+    heads = [("*ESE 1", ("*ESE", 1)), ("*IDN?", ("*IDN?", 0)), (":*ESE 1", None),
+             (":SYST:ECHO 1", ("SYST:ECHO", 1)), ("::SYST:ECHO 1", None),
+             ("SYST:*ESE 1", None)]
+    cases, failures = len(table) + len(heads), 0
+    for line, want in heads:
+        if plain_use(line) != want:
+            failures += 1
+            print(f"  FAIL plain_use({line!r}) = {plain_use(line)!r}, "
+                  f"expected {want!r}")
     global self_test
     for cb, text, example, waivers, extra, want, says, why in table:
         with tempfile.TemporaryDirectory() as d:
@@ -2938,8 +2988,15 @@ def main():
     args_clean = not (arg_drift[0] or arg_drift[1] or arg_drift[2]
                       or arg_drift[4] or arg_drift[5])  # [3] is information
 
+    unseen = unseen_text(args.wiki)
+    if unseen:
+        print(f"\n::error::{len(unseen)} place(s) in the wiki hold text that "
+              f"readers cannot see, so it must not count as documentation:")
+        for where in unseen:
+            print(f"    {where}")
+
     fatal_ghosts = ghosts and not args.ghosts_warn_only
-    if (not undocumented and not ghosts and not style_violated
+    if (not undocumented and not ghosts and not style_violated and not unseen
             and not cb_violations and args_clean
             and not s_missing and not s_wrong and not s_ghosts):
         print("\nOK: the wiki and the command table agree (callback names and "
@@ -2984,7 +3041,7 @@ def main():
               "function name.")
 
     return 1 if (undocumented or fatal_ghosts or style_violated
-                 or cb_violations or stream_fatal or args_fatal) else 0
+                 or cb_violations or stream_fatal or args_fatal or unseen) else 0
 
 
 if __name__ == "__main__":
