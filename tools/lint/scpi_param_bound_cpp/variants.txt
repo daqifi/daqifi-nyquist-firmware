@@ -1,0 +1,55 @@
+# #1456: build VARIANTS the AST bound must cover, beyond configurations.xml's
+# configurations, and macros an #if in SCPI code tests that no build defines.
+#
+# A row's SCPI_MAXP must not refuse a valid command in ANY image someone
+# builds, so the bound is the maximum over every configuration x variant. An
+# #if in a unit that names SCPI code that tests a macro defined nowhere (not in
+# the tree, a configuration, XC32's predefines or this file) FAILS the check:
+# a test hook gating a parameter read would otherwise drop out of the bound
+# unseen. Each entry needs a reason comment directly above it.
+#
+#   variant <name> = MACRO[=value] ...   analyse with these -D on top of each
+#                                        configuration
+#   never <MACRO>                        tested, never defined by any build
+
+# The MPLAB X DEBUG build (the generated makefile's debug recipe adds these);
+# used for on-board debugging, so its images must accept every valid command.
+variant debug = __DEBUG __MPLAB_DEBUGGER_PK4=1
+
+# #1190 crash-capture test builds: SYSTem:LOG:TEST <n> reads its argument only
+# with this defined (SCPIInterface.c, SCPI_SysLogTest).
+variant crash-hook = CRASH_RECORD_TEST_HOOK=1
+
+# C++ guards in shared headers; this firmware is C only.
+never __cplusplus
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __APPLE__
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __CYGWIN__
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __linux__
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __unix__
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTERS
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTER_DETAILS
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTER_GROUPS
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTER_GROUP_DETAILS
+
+# Logger.h:202 tests an ENUM constant in #if, where the preprocessor reads it
+# as 0 (a pre-existing no-op size check); no build defines it as a macro.
+never LOG_ONCE_COUNT
+
+# Logger.h:275, the same no-op #if on an enum constant.
+never LOG_SESSION_COUNT
