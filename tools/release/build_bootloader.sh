@@ -28,6 +28,7 @@ MPLABX="/mnt/c/Program Files/Microchip/MPLABX/v6.30"
 MAKE="$MPLABX/gnuBins/GnuWin32/bin/make.exe"
 PRJGEN_WIN='C:\Program Files\Microchip\MPLABX\v6.30\mplab_platform\bin\prjMakefilesGenerator.bat'
 XC32="/mnt/c/Program Files/Microchip/xc32/v2.50/bin/xc32-gcc.exe"
+XC32_WIN='C:\Program Files\Microchip\xc32\v2.50\bin\xc32-gcc.exe'
 CONF=usbdevice_pic32mz_ef_sk
 APP_HEX='../../../firmware/daqifi.X/dist/default/production/daqifi.X.production.hex'
 
@@ -46,10 +47,16 @@ done
 
 [ -x "$MAKE" ] || die "MPLAB X v6.30 make not found: $MAKE"
 [ -x "$XC32" ] || die "XC32 v2.50 not found: $XC32 (v4.60 does not compile this project, #65)"
+CC_SAYS="$("$XC32" --version 2>/dev/null | head -1 | tr -d '\r')"
+case "$CC_SAYS" in
+  *"Compiler v2.50 "*) ;;
+  *) die "only XC32 v2.50 builds this project, but $XC32 says: $CC_SAYS" ;;
+esac
 SHA="$(git -C "$REPO" rev-parse --verify --quiet "$REF^{commit}")" || die "no such commit: $REF"
 [ -z "$(git -C "$REPO" status --porcelain -- bootloader)" ] ||
   echo "NOTE: bootloader/ has uncommitted changes; they are not in this build."
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"               # the script changes directory below
 
 # On the Windows drive, because the tools are Windows programs, and short,
 # because the project's own paths are long.
@@ -63,10 +70,13 @@ rm -rf "$PRJ/dist" "$PRJ/build"         # the commit carries the tracked hex
 cd "$PRJ"
 
 echo "Building the bootloader from $SHA"
-powershell.exe -NoProfile -Command "cd '$(wslpath -w .)'; & '$PRJGEN_WIN' -v ." >"$WORK/gen.log" 2>&1 || true
+# PowerShell starts in this directory; its path is never put in the command.
+powershell.exe -NoProfile -Command "& '$PRJGEN_WIN' -v ." >"$WORK/gen.log" 2>&1 || true
 MK="nbproject/Makefile-$CONF.mk"
 [ -f "$MK" ] || { tail -20 "$WORK/gen.log" >&2; die "makefile generation failed"; }
-grep -q 'xc32.v2\.50' "nbproject/Makefile-local-$CONF.mk" || die "the makefile does not use XC32 v2.50"
+grep -qF "MP_CC=\"$XC32_WIN\"" "nbproject/Makefile-local-$CONF.mk" &&
+  ! grep -iE '^MP_.*xc32' "nbproject/Makefile-local-$CONF.mk" | grep -qvF '\xc32\v2.50\' ||
+  die "the generated makefile does not use XC32 v2.50 throughout"
 
 # The production rule's prerequisite, and the merge after the hex is written.
 python3 - "$MK" "$APP_HEX" <<'PY' || die "the generated makefile is not the shape this script knows"
@@ -118,7 +128,12 @@ if not {0x1FC00000, 0x1FC0FFC0} <= at:
 print("%d bytes, 0x%08X-0x%08X, boot flash only" % (len(at), min(at), max(at)))
 PY
 
+# The bootloader merged with an application must never leave here as a bootloader.
+[ -z "$(find "$PRJ" -name '*unified*')" ] || die "the build made a unified file"
+
 NAME="$OUT/usb_bootloader-${SHA:0:8}"
 for ext in hex elf map; do cp "$BUILT.$ext" "$NAME.$ext"; done
-echo "$NAME.hex"
-echo "sha256 $(sha256sum < "$NAME.hex" | cut -d' ' -f1)"
+echo "file     $NAME.hex"
+echo "commit   $SHA"
+echo "compiler XC32 v2.50"
+echo "sha256   $(sha256sum < "$NAME.hex" | cut -d' ' -f1)"

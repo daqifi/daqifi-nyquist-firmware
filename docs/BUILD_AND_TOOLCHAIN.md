@@ -89,10 +89,14 @@ bash tools/release/build_bootloader.sh --ref 0456e06d  # any other commit
 ```
 
 It builds the **commit**, not uncommitted edits, checks that the hex holds boot
-flash only, and prints its sha256. It programs nothing. The script exists because
-the project names `daqifi.X` as a loadable: the plain build needs an application
-hex first, and then also writes `…production.unified.hex`, the bootloader merged
-with the **standalone** application.
+flash only, and prints the source commit and the sha256. It stops on any compiler
+other than XC32 v2.50. It programs nothing.
+
+⛔ **Never program `usb_bootloader.X.production.unified.hex`.** The plain MPLAB X
+build of this project writes it next to the bootloader's own hex, because the
+project names `daqifi.X` as a loadable. It is the bootloader merged with the
+**standalone** application, which starts at `0x9D000000` instead of `0x9D000480`.
+The script never makes that file.
 
 ⚠ **The hex tracked under `usb_bootloader.X/dist/` is NOT current (#1391).** It is
 the build of `0456e06d` (2025-10-21): the script reproduces it byte for byte from
