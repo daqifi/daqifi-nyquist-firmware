@@ -108,6 +108,26 @@ _Static_assert(SD_CARD_MANAGER_MAX_SPLIT_FILES <= 9999,
                "a split counter past 9999 outgrows SD_OPERAND_SPLIT_SUFFIX_MAX");
 _Static_assert(SD_OPERAND_LEGACY_MAX == SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX,
                "SdOperand.h name limit != SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX");
+_Static_assert(SD_OPERAND_DIR_MAX == SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX,
+               "SdOperand.h directory limit != SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX");
+_Static_assert(SD_OPERAND_ROOTED_MAX + 1u < SD_CARD_MANAGER_FILE_PATH_LEN_MAX,
+               "a rooted operand (#1387) must fit the manager's path buffer");
+
+/* #1387: the path a READ / COMPUTE_CRC / DELETE opens -- opFile under the
+ * configured directory, or, when the SCPI site resolved a "/<path>" operand
+ * (opRooted), opFile itself, from the card root. One function for the three
+ * modes so the two construction sites cannot disagree. Returns snprintf's
+ * result; the caller checks it for truncation. */
+static int sd_OperandPath(char *out, size_t outLen,
+                          const sd_card_manager_settings_t *cfg)
+{
+    if (cfg->opRooted) {
+        return snprintf(out, outLen, "%s", cfg->opFile);
+    }
+    return snprintf(out, outLen, "%.*s/%s",
+                    (int)SdManifest_CanonicalDirLen(cfg->directory),
+                    cfg->directory, cfg->opFile);
+}
 /* Advancing a bucket costs a DirectoryMake + a CountDirEntries that is itself
  * bounded to MAX_DIR_FILES entries (~2 sectors for a full bucket), so one
  * advance is a few milliseconds.
@@ -298,6 +318,9 @@ _Static_assert(SD_MANIFEST_LINE_MAX <= 255u,
  * would busy-spin and starve the pri-5 SD task that has to give the semaphore.
  * That is a livelock for the whole timeout, and forever when timeoutMs == 0. */
 #define SD_WAIT_PUMP_SLICE_MS              2u
+/* #1479: the plain (unpumped) wait's poll interval -- how long a completion
+ * whose token another transport's arm drained can go unnoticed. */
+#define SD_WAIT_POLL_SLICE_MS             10u
 
 // Iterative directory listing — bounded BSS-backed stack instead of recursion.
 // 16 levels covers any realistic FAT32 tree without growing the task stack.
@@ -323,6 +346,9 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 // These should be many times longer than expected operation duration.
 // Only logs error when timeout is hit, indicating a real problem.
 #define SD_MOUNT_MAX_RETRIES        10      // Max mount attempts before giving up (incompatible FS, etc.)
+/* #1478: consecutive failed drive selects (a mount that succeeded, then
+ * SYS_FS_CurrentDriveSet failed) before the armed operation is given up. */
+#define SD_DRIVE_SELECT_MAX_FAILURES  SD_MOUNT_MAX_RETRIES
 #define SD_UNMOUNT_MAX_RETRIES        (40U)   /* #603: bounded, then force-clear */
 #define SD_UNMOUNT_RETRY_DELAY_MS     (50U)   /* #603: 40 x 50 ms = 2 s ceiling */
 #define SD_MOUNT_RETRY_DELAY_MS     100     // Delay between mount retries (total budget: retries * delay = 1s)
@@ -966,6 +992,10 @@ typedef struct {
     // Mount retry tracking
     uint8_t mountRetryCount;
     uint8_t unmountRetryCount;   /* #603: bounded unmount retries */     // Number of consecutive mount failures
+    /* #1478: consecutive failed drive selects. INIT does NOT zero it (INIT
+     * zeroes mountRetryCount on every pass, which is why the old cycle had no
+     * bound); a successful select and a give-up do. */
+    uint8_t driveSelectFailures;
     /* #1422: a remount after a write error that is waiting for the card. */
     bool remountWaiting;
     TickType_t remountWaitStart;   /* its first failed attempt */
@@ -1055,6 +1085,98 @@ typedef struct {
 
 sd_card_manager_context_t gSDCardData;
 sd_card_manager_settings_t *gpSDCardSettings;
+
+/* #1479: completion binding (see sd_card_manager_op_ticket_t in the header).
+ *
+ * gSdOpTicket is the ticket of the one waited operation whose completion is
+ * not yet published; gSdOpResult holds the last published completion for each
+ * transport, so a slow waiter (app_WifiTask runs at priority 2, below the SD
+ * task and the USB task) still finds its own record after another transport's
+ * operation has completed. Every field is read and written inside a critical
+ * section. Reset in sd_card_manager_Init (#409: .bss is not reliably zeroed). */
+typedef struct {
+    uint32_t gen;   /* the ticket this record completes; 0 = none */
+    bool ok;        /* that operation's lastOperationSuccess */
+    /* GET_SPACE only: that query's own reading, copied at publish. The shared
+     * spaceResult* cache can be cleared by a later operation (CURRENT_DRIVE
+     * invalidates it) before a slow waiter collects -- fw#1501 r1. */
+    bool spaceValid;
+    uint64_t freeBytes;
+    uint64_t totalBytes;
+} sd_op_result_t;
+
+static uint32_t gSdOpTicketSeq;                  /* last generation issued */
+static sd_card_manager_op_ticket_t gSdOpTicket;  /* the unpublished ticket */
+static sd_card_manager_mode_t gSdOpTicketMode;   /* the operation it waits on */
+static volatile bool gSdOpTicketPending;         /* opened, not yet published */
+static sd_op_result_t gSdOpResult[2];            /* [0] USB, [1] WiFi/TCP */
+/* The generation the SD task STARTED its current operation under (latched in
+ * INIT, sd_OpLatchRunning); 0 = not a ticketed operation. A completion
+ * publishes only into that generation. Matching on the mode alone let a late
+ * completion fill a NEWER ticket of the same mode: an operation outlives its
+ * waiter's timeout (the ticket is abandoned), finishes and stores IDLE, and
+ * before it signals a new handler claims, opens a same-mode ticket and arms --
+ * the old result then answered the new command (fw#1501 r1, both legs). */
+static uint32_t gSdOpRunGen;
+
+static unsigned sd_OpSlot(sd_card_manager_reply_target_t waiter) {
+    return (waiter == SD_CARD_REPLY_WIFI_TCP) ? 1u : 0u;
+}
+
+/* Caller holds the critical section. */
+static void sd_OpPublishLocked(bool ok) {
+    sd_op_result_t *r = &gSdOpResult[sd_OpSlot(gSdOpTicket.waiter)];
+    r->ok = ok;
+    if (gSdOpTicketMode == SD_CARD_MANAGER_MODE_GET_SPACE) {
+        r->spaceValid = gSDCardData.spaceResultValid;
+        r->freeBytes = gSDCardData.spaceResultFreeBytes;
+        r->totalBytes = gSDCardData.spaceResultTotalBytes;
+    } else {
+        r->spaceValid = false;
+    }
+    r->gen = gSdOpTicket.gen;
+    gSdOpTicketPending = false;
+}
+
+/* #1479 (fw#1501 r1): the SD task calls this where it STARTS an operation
+ * (INIT, mode != NONE). The handler opens its ticket before it writes `mode`,
+ * so the pending ticket here is the one this operation completes; with none
+ * pending (a WRITE session, a FORMAT) nothing is waited on. */
+static void sd_OpLatchRunning(void) {
+    taskENTER_CRITICAL();
+    gSdOpRunGen = gSdOpTicketPending ? gSdOpTicket.gen : 0u;
+    taskEXIT_CRITICAL();
+}
+
+/* #1479: every completion signal goes through here, never a bare give.
+ * `completed` is the operation this site finishes; it publishes only when it
+ * is the operation the pending ticket waits on, so the end of some other
+ * operation (a WRITE session, a FORMAT, a CRC) can never complete a waited
+ * one. The record is published BEFORE the token is given, and the claim gate
+ * (sd_card_manager_TryClaim) keeps the ticket from being re-stamped until it
+ * is, so the publish always names the operation that just ended. */
+static void sd_OpSignalComplete(sd_card_manager_mode_t completed) {
+    taskENTER_CRITICAL();
+    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen &&
+            gSdOpTicketMode == completed) {
+        sd_OpPublishLocked(gSDCardData.lastOperationSuccess);
+    }
+    taskEXIT_CRITICAL();
+    xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+}
+
+/* #1479: the ERROR state. It can run after the failing site has already
+ * cleared `mode`, so it cannot name the operation; it fails whichever ticket
+ * is pending -- the operation that ended in ERROR, or one an un-claimed
+ * teardown replaced before it could complete. */
+static void sd_OpSignalFailed(void) {
+    taskENTER_CRITICAL();
+    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {
+        sd_OpPublishLocked(false);
+    }
+    taskEXIT_CRITICAL();
+    xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+}
 
 /* #914: file-scope so the open-failure path (below) and the READ_FROM_FILE
  * paths (further down) send the identical literal instead of each carrying its
@@ -1712,6 +1834,39 @@ static sd_remount_step_t sd_RemountStep(bool resumingAfterError,
                                               : SD_REMOUNT_RETRY;
 }
 
+/* #1478: whether a failed drive select gives the armed operation up.
+ *
+ * A failed SYS_FS_CurrentDriveSet goes ERROR -> UNMOUNT -> INIT, and INIT
+ * re-mounts for any mode still set, zeroing mountRetryCount on the way -- so a
+ * drive select that kept failing re-mounted forever, and only
+ * SD_MOUNT_MAX_RETRIES (which counts MOUNT failures) could ever have stopped
+ * it. `failures` is the consecutive count, kept across INIT.
+ *
+ * Pure so tests/host/check_1478_drive_select_bound.py can run the real one. */
+typedef enum {
+    SD_DRIVE_SELECT_RETRY,     /* keep the mode: the re-mount tries again */
+    SD_DRIVE_SELECT_GIVE_UP    /* disarm, as a mount that ran out of retries */
+} sd_drive_select_step_t;
+
+static sd_drive_select_step_t sd_DriveSelectStep(uint8_t failures) {
+    return (failures >= SD_DRIVE_SELECT_MAX_FAILURES) ? SD_DRIVE_SELECT_GIVE_UP
+                                                      : SD_DRIVE_SELECT_RETRY;
+}
+
+/* #1478: select the SD drive and keep the consecutive-failure count: a
+ * success zeroes it, a failure adds one (saturating, so the give-up cannot be
+ * skipped by a wrap). Returns whether the select succeeded. */
+static bool sd_SelectDrive(void) {
+    if (SYS_FS_CurrentDriveSet(SD_CARD_MANAGER_DISK_MOUNT_NAME) == SYS_FS_RES_FAILURE) {
+        if (gSDCardData.driveSelectFailures < UINT8_MAX) {
+            gSDCardData.driveSelectFailures++;
+        }
+        return false;
+    }
+    gSDCardData.driveSelectFailures = 0U;
+    return true;
+}
+
 /* `filesOnly` skips SUBDIRECTORY entries, counting only files.
  *
  * #1124 r12 finding 1 needs that distinction and the combined count cannot
@@ -2358,6 +2513,14 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
         xSemaphoreGive(gSDCardData.wMutex);
         gSDCardData.opCompleteSemaphore = xSemaphoreCreateBinary();
         gSDCardData.lastOperationSuccess = true;  // Initialize to success
+        /* #1479: no ticket open, no completion recorded. */
+        gSdOpTicketSeq = 0u;
+        gSdOpTicket.gen = 0u;
+        gSdOpTicket.waiter = SD_CARD_REPLY_USB;
+        gSdOpTicketMode = SD_CARD_MANAGER_MODE_NONE;
+        gSdOpTicketPending = false;
+        gSdOpRunGen = 0u;
+        memset(gSdOpResult, 0, sizeof(gSdOpResult));
 
         // Create operation mutex to serialize READ/WRITE/LIST on gSDSharedBuffer
         if (gSDOpMutex == NULL) {
@@ -4851,6 +5014,7 @@ void sd_card_manager_ProcessState() {
             // GET_SPACE is allowed even when disabled (transient read-only query)
             if ((gpSDCardSettings->enable || gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_GET_SPACE)
                 && gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_NONE) {
+                sd_OpLatchRunning();   /* #1479: the operation starts here */
                 // Validate directory and file settings.
                 // #724: READ/CRC/DELETE operate on the transient `opFile`; WRITE
                 // (logging) uses the persistent `file`. Validate the field the
@@ -4872,7 +5036,7 @@ void sd_card_manager_ProcessState() {
                  * device writes; a logging name stays at the SD:FILE limit. */
                 bool fileValid = strlen(opName) > 0 &&
                                 strlen(opName) <= (isTransientOp
-                                        ? (size_t)SD_OPERAND_MAX
+                                        ? SdOperand_Limit(gpSDCardSettings->opRooted)
                                         : (size_t)SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX);
 
                 // LIST and FORMAT modes don't need a filename
@@ -5488,13 +5652,33 @@ void sd_card_manager_ProcessState() {
             break;
 
         case SD_CARD_MANAGER_PROCESS_STATE_CURRENT_DRIVE:
-            if (SYS_FS_CurrentDriveSet(SD_CARD_MANAGER_DISK_MOUNT_NAME) == SYS_FS_RES_FAILURE) {
+            if (!sd_SelectDrive()) {
                 /* Error while setting current drive */
                 LOG_E("[%s:%d]Error Setting SD Card drive", __FILE__, __LINE__);
+                if (sd_DriveSelectStep(gSDCardData.driveSelectFailures)
+                        == SD_DRIVE_SELECT_GIVE_UP) {
+                    /* #1478: give up as a mount that ran out of retries does
+                     * (MOUNT_DISK's SD_REMOUNT_GIVE_UP arm): only a logging
+                     * write disables SD (#613/#616), every mode is disarmed,
+                     * so INIT stops re-mounting. The count restarts, so the
+                     * next armed command -- or ENAble 1 after a WRITE gave up
+                     * -- gets a whole budget again. */
+                    LOG_E("[SD] Drive select failed %u times - giving up",
+                          (unsigned)gSDCardData.driveSelectFailures);
+                    if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
+                        gpSDCardSettings->enable = false;
+                        Streaming_SdInterfaceReleased();   /* #759 */
+                    }
+                    gSDCardData.lastOperationSuccess = false;
+                    sd_get_fail_before_open(SD_ASYNC_ERR_MASS_STORAGE);   /* #1474 */
+                    gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+                    gSDCardData.driveSelectFailures = 0U;
+                }
                 /* #1474: a GET is terminated here and disarmed. Other modes
-                 * keep the retry this path has always had: ERROR -> UNMOUNT ->
-                 * INIT re-mounts for a mode still set, which for a terminated
-                 * GET would send the file after its own terminator. */
+                 * keep the retry this path has always had, until the #1478
+                 * bound above: ERROR -> UNMOUNT -> INIT re-mounts for a mode
+                 * still set, which for a terminated GET would send the file
+                 * after its own terminator. */
                 if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_READ) {
                     sd_get_fail_before_open(SD_ASYNC_ERR_MASS_STORAGE);
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
@@ -5738,9 +5922,10 @@ void sd_card_manager_ProcessState() {
                     /* Remedy FIRST: Logger truncates the TAIL at 125 B
                      * (Logger.c), so the actionable half must survive a long
                      * name. 62 fixed bytes + a 53-byte name = 115 worst case
-                     * (#1386: an operand name is up to SD_OPERAND_MAX). */
-                    /* log_budget: max=53 -- SD_OPERAND_MAX (opFile; file is 40) */
-                    LOG_E("[SD1124] notafile '%s' ends in a separator",
+                     * (#1386: an operand name is up to SD_OPERAND_MAX).
+                     * #1387: a rooted operand can reach SD_OPERAND_ROOTED_MAX,
+                     * so the name is cut at 53 to keep that worst case. */
+                    LOG_E("[SD1124] notafile '%.53s' ends in a separator",
                           nameOperand);
                     gSDCardData.writeRefuseReason = SD_REFUSE_NAME_NOT_A_FILE;
                     gSDCardData.lastOperationSuccess = false;
@@ -6480,7 +6665,7 @@ void sd_card_manager_ProcessState() {
                      * The semaphore give still happens last, so a waiter continues to
                      * observe IDLE before it is released. */
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
-                    xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                    sd_OpSignalComplete(SD_CARD_MANAGER_MODE_WRITE);
                     break;
                 }
 
@@ -7057,9 +7242,9 @@ void sd_card_manager_ProcessState() {
                        gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
                 // READ/CRC: construct filename directly from settings (no splitting).
                 // #724: open the transient operand (opFile), not the logging target.
-                snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
-                        (int)SdManifest_CanonicalDirLen(gpSDCardSettings->directory),
-                        gpSDCardSettings->directory, gpSDCardSettings->opFile);
+                /* #1387: from the card root when the operand was "/<path>". */
+                (void)sd_OperandPath(gSDCardData.filePath,
+                        SD_CARD_MANAGER_FILE_PATH_LEN_MAX, gpSDCardSettings);
                 LOG_D("[SD] Opening file for read: '%s'\r\n", gSDCardData.filePath);
 
                 gSDCardData.fileHandle = SYS_FS_FileOpen(gSDCardData.filePath,
@@ -7205,10 +7390,10 @@ void sd_card_manager_ProcessState() {
                  * was correct the whole time -- it just propagated to nothing.
                  * That is the empirical case against fixing each construction
                  * site on its own, and the reason it is now one accessor. */
-                size_t dirLen = SdManifest_CanonicalDirLen(gpSDCardSettings->directory);
                 // #724: delete the transient operand (opFile), not the logging target.
-                int pathLen = snprintf(gSDCardData.filePath, SD_CARD_MANAGER_FILE_PATH_LEN_MAX, "%.*s/%s",
-                        (int)dirLen, gpSDCardSettings->directory, gpSDCardSettings->opFile);
+                // #1387: from the card root when the operand was "/<path>".
+                int pathLen = sd_OperandPath(gSDCardData.filePath,
+                        SD_CARD_MANAGER_FILE_PATH_LEN_MAX, gpSDCardSettings);
 
                 // Validate path was not truncated
                 if (pathLen < 0 || pathLen >= (int)SD_CARD_MANAGER_FILE_PATH_LEN_MAX) {
@@ -7216,7 +7401,7 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.lastOperationSuccess = false;
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
-                    xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                    sd_OpSignalComplete(SD_CARD_MANAGER_MODE_DELETE_FILE);
                     break;
                 }
 
@@ -7226,7 +7411,7 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.lastOperationSuccess = false;
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
-                    xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                    sd_OpSignalComplete(SD_CARD_MANAGER_MODE_DELETE_FILE);
                     break;
                 }
 
@@ -7750,7 +7935,7 @@ void sd_card_manager_ProcessState() {
                     }
                     /* Signal either way -- the operation IS over, and skipping the give
                      * would hang the waiter, which is what this give exists to prevent. */
-                    xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                    sd_OpSignalComplete(SD_CARD_MANAGER_MODE_WRITE);
                 }
                 break;  // Exit to reopen with new filename or error
             }
@@ -8053,7 +8238,7 @@ void sd_card_manager_ProcessState() {
             gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
             // Signal completion
-            xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+            sd_OpSignalComplete(SD_CARD_MANAGER_MODE_LIST_DIRECTORY);
         }
             break;
 
@@ -8075,7 +8260,7 @@ void sd_card_manager_ProcessState() {
             gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
             // Signal completion
-            xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+            sd_OpSignalComplete(SD_CARD_MANAGER_MODE_DELETE_FILE);
         }
             break;
 
@@ -8097,7 +8282,7 @@ void sd_card_manager_ProcessState() {
                 gFormatStatus = -1;  // Failed
                 gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
-                xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                sd_OpSignalComplete(SD_CARD_MANAGER_MODE_FORMAT);
                 break;
             }
 
@@ -8206,7 +8391,7 @@ void sd_card_manager_ProcessState() {
             gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
             // Signal completion
-            xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+            sd_OpSignalComplete(SD_CARD_MANAGER_MODE_FORMAT);
         }
             break;
 
@@ -8243,7 +8428,7 @@ void sd_card_manager_ProcessState() {
 
             gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
-            xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+            sd_OpSignalComplete(SD_CARD_MANAGER_MODE_GET_SPACE);
         }
             break;
 
@@ -8309,7 +8494,7 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.lastOperationSuccess = true;
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_IDLE;
-                    xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+                    sd_OpSignalComplete(SD_CARD_MANAGER_MODE_COMPUTE_CRC);
                 } else {
                     LOG_E("[SD] CRC read error before EOF on '%s'", gSDCardData.filePath);
                     /* #306 fix (wedge): reset mode so this op is terminal -
@@ -8381,7 +8566,7 @@ void sd_card_manager_ProcessState() {
             gSDCardData.errorRemountPending =
                     (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE);
             gSDCardData.lastOperationSuccess = false;
-            xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+            sd_OpSignalFailed();
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             break;
 
@@ -8760,8 +8945,11 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
         }
 
     }
-    // Drain any stale completion token, but only when idle to avoid
-    // consuming a signal that an in-flight WaitForCompletion is expecting
+    /* Drain any stale completion token, but only when idle. #1479: this can
+     * still take a token a waiter has not consumed yet -- a finished operation
+     * is idle before its waiter wakes -- so the token is only a wake-up hint;
+     * the waiter finds its completion in its ticket's slot, which no drain
+     * touches. Draining only saves that waiter a spurious wake. */
     if (sd_card_manager_IsIdle() && gSDCardData.opCompleteSemaphore != NULL) {
         xSemaphoreTake(gSDCardData.opCompleteSemaphore, 0);
     }
@@ -8877,7 +9065,26 @@ const char *sd_card_manager_GetModeName(void) {
     return "UNKNOWN";
 }
 
-bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
+/* #1479: true once `ticket`'s own completion is published; *opSucceeded
+ * (if not NULL) is then that operation's result. */
+static bool sd_OpTicketCollect(sd_card_manager_op_ticket_t ticket,
+                               bool *opSucceeded) {
+    bool done = false;
+    taskENTER_CRITICAL();
+    const sd_op_result_t *r = &gSdOpResult[sd_OpSlot(ticket.waiter)];
+    if (ticket.gen != 0u && r->gen == ticket.gen) {
+        done = true;
+        if (opSucceeded != NULL) {
+            *opSucceeded = r->ok;
+        }
+    }
+    taskEXIT_CRITICAL();
+    return done;
+}
+
+bool sd_card_manager_WaitForCompletionPumped(sd_card_manager_op_ticket_t ticket,
+                                             uint32_t timeoutMs,
+                                             bool *opSucceeded) {
     /* #780: identical to WaitForCompletion, except it keeps the USB write half
      * running while it waits.
      *
@@ -8889,9 +9096,9 @@ bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
      *
      * Poll in short slices rather than one long block; each slice pumps. The
      * slice is the resolution of the timeout, so keep it small. */
-    if (sd_card_manager_IsIdle()) {
-        return true;
-    }
+    /* #1479: no "already idle, so done" shortcut. Idle says only that SOME
+     * operation finished -- possibly not this one -- which is the defect. The
+     * ticket's own record is the only evidence of completion. */
     TickType_t slice = pdMS_TO_TICKS(SD_WAIT_PUMP_SLICE_MS);
     if (slice == 0u) {
         slice = 1u;                 /* never a non-blocking take -- see above */
@@ -8907,8 +9114,9 @@ bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
      * a different task, so pumping USB there is pure waste on every slice -- and
      * it is the case where this runs on app_WifiTask rather than the USB task,
      * so not pumping also keeps the common path single-task. */
-    const bool toUsb = (gpSDCardSettings == NULL) ||
-                       (gpSDCardSettings->replyTarget != SD_CARD_REPLY_WIFI_TCP);
+    /* #1479: the ticket's transport, not the live settings, which another
+     * transport's arm may already have rewritten. */
+    const bool toUsb = (ticket.waiter != SD_CARD_REPLY_WIFI_TCP);
     /* #1385: the only caller is SD:LISt? (SCPI_StorageSDListDir). Over USB it
      * runs on app_USBDeviceTask, which services a reopen (fw#1361) only
      * between commands, so before this a listing kept flowing to a NEW opener
@@ -8928,14 +9136,11 @@ bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
     bool pump = toUsb;
     const TickType_t start = xTaskGetTickCount();
     for (;;) {
-        if (xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice) == pdTRUE) {
+        /* #1479: completion is this ticket's record, checked every slice, so
+         * a token drained by another transport's arm costs one slice, not the
+         * whole timeout; the token itself only cuts the slice short. */
+        if (sd_OpTicketCollect(ticket, opSucceeded)) {
             return true;
-        }
-        if (pump && UsbCdc_ReopenAbandonInCommand()) {
-            pump = false;
-        }
-        if (pump) {
-            UsbCdc_PumpWrite();
         }
         if (limit != portMAX_DELAY) {
             /* Wrap-safe elapsed comparison (project rule: (now - start) < window). */
@@ -8943,22 +9148,43 @@ bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs) {
                 break;
             }
         }
+        (void)xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice);
+        if (pump && UsbCdc_ReopenAbandonInCommand()) {
+            pump = false;
+        }
+        if (pump) {
+            UsbCdc_PumpWrite();
+        }
     }
+    /* fw#1501 r2: the ticket stays pending; the caller's
+     * sd_card_manager_OpTicketCancel() tears down and then releases it. */
     LOG_E("[SD] WaitForCompletion (pumped) timeout after %u ms\r\n", timeoutMs);
     return false;
 }
 
-bool sd_card_manager_WaitForCompletion(uint32_t timeoutMs) {
-    if (sd_card_manager_IsIdle()) {
-        return true;  // Already idle
+bool sd_card_manager_WaitForCompletion(sd_card_manager_op_ticket_t ticket,
+                                       uint32_t timeoutMs,
+                                       bool *opSucceeded) {
+    /* #1479: same loop as the pumped wait, without the pump: the ticket's
+     * record is the completion, polled every slice, and the token only ends a
+     * slice early. One long take would sleep through a completion whose token
+     * another transport's arm drained. */
+    const TickType_t slice = pdMS_TO_TICKS(SD_WAIT_POLL_SLICE_MS);
+    const TickType_t limit = (timeoutMs == 0) ? portMAX_DELAY
+                                              : pdMS_TO_TICKS(timeoutMs);
+    const TickType_t start = xTaskGetTickCount();
+    for (;;) {
+        if (sd_OpTicketCollect(ticket, opSucceeded)) {
+            return true;
+        }
+        if (limit != portMAX_DELAY
+            && (TickType_t)(xTaskGetTickCount() - start) >= limit) {
+            break;
+        }
+        (void)xSemaphoreTake(gSDCardData.opCompleteSemaphore, slice);
     }
-
-    TickType_t timeout = (timeoutMs == 0) ? portMAX_DELAY : pdMS_TO_TICKS(timeoutMs);
-
-    // Wait for operation complete semaphore
-    if (xSemaphoreTake(gSDCardData.opCompleteSemaphore, timeout) == pdTRUE) {
-        return true;  // Operation completed
-    } else {
+    /* fw#1501 r2: the ticket stays pending -- see the pumped wait. */
+    {
         LOG_E("[SD] WaitForCompletion timeout after %u ms\r\n", timeoutMs);
         // Reads/LIST work but writes hang has two known causes; name both so the
         // advisory isn't misleading (bench 2026-07-14 proved the directory case).
@@ -8979,6 +9205,62 @@ bool sd_card_manager_WaitForCompletion(uint32_t timeoutMs) {
               "\r\n");
         return false;  // Timeout
     }
+}
+
+sd_card_manager_op_ticket_t sd_card_manager_OpTicketOpen(
+        sd_card_manager_reply_target_t waiter, sd_card_manager_mode_t mode) {
+    sd_card_manager_op_ticket_t t;
+    bool wasPending;
+    taskENTER_CRITICAL();
+    wasPending = gSdOpTicketPending;
+    gSdOpTicketSeq++;
+    if (gSdOpTicketSeq == 0u) {
+        gSdOpTicketSeq = 1u;          /* 0 means "no ticket" */
+    }
+    t.gen = gSdOpTicketSeq;
+    t.waiter = waiter;
+    gSdOpTicket = t;
+    gSdOpTicketMode = mode;
+    gSdOpTicketPending = true;
+    taskEXIT_CRITICAL();
+    if (wasPending) {
+        /* Unreachable through the claim (TryClaim refuses while a ticket is
+         * pending). Said loudly: the displaced waiter will now time out. */
+        LOG_E("[SD] #1479: ticket opened over an unpublished one");
+    }
+    return t;
+}
+
+bool sd_card_manager_OpTicketSpace(sd_card_manager_op_ticket_t ticket,
+                                   uint64_t *freeBytes, uint64_t *totalBytes) {
+    bool valid = false;
+    uint64_t freeLocal = 0u;
+    uint64_t totalLocal = 0u;
+    taskENTER_CRITICAL();
+    const sd_op_result_t *r = &gSdOpResult[sd_OpSlot(ticket.waiter)];
+    if (ticket.gen != 0u && r->gen == ticket.gen && r->spaceValid) {
+        valid = true;
+        freeLocal = r->freeBytes;
+        totalLocal = r->totalBytes;
+    }
+    taskEXIT_CRITICAL();
+    if (valid) {
+        if (freeBytes != NULL) {
+            *freeBytes = freeLocal;
+        }
+        if (totalBytes != NULL) {
+            *totalBytes = totalLocal;
+        }
+    }
+    return valid;
+}
+
+void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t ticket) {
+    taskENTER_CRITICAL();
+    if (gSdOpTicketPending && gSdOpTicket.gen == ticket.gen) {
+        gSdOpTicketPending = false;
+    }
+    taskEXIT_CRITICAL();
 }
 
 bool sd_card_manager_GetWriteFile(char *out, size_t outLen,
@@ -9020,15 +9302,6 @@ uint32_t sd_card_manager_GetPlainArmSeq(void) {
     const uint32_t seq = gSdPlainArmSeq;
     taskEXIT_CRITICAL();
     return seq;
-}
-
-bool sd_card_manager_GetLastOperationResult(void) {
-    // If SD manager hasn't been initialized yet, report failure
-    if (gpSDCardSettings == NULL) {
-        LOG_D("SD GetLastOperationResult: not initialized");
-        return false;
-    }
-    return gSDCardData.lastOperationSuccess;
 }
 
 bool sd_card_manager_StartupDiskFull(void) {
@@ -9354,8 +9627,13 @@ static volatile bool gSdScpiClaim = false;
 
 bool sd_card_manager_TryClaim(void) {
     bool got;
+    /* #1479: the middle term -- no waited operation's completion still
+     * unpublished. A finished operation is idle (mode NONE, state IDLE) a
+     * moment BEFORE it publishes; an arm in that gap would re-stamp the
+     * ticket, and the old completion would then be published under the new
+     * operation's name. */
     taskENTER_CRITICAL();
-    got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked();
+    got = !gSdScpiClaim && !gSdOpTicketPending && !sd_card_manager_IsBusyLocked();
     if (got) {
         gSdScpiClaim = true;
         gUsbReplyAbandoned = false;   /* fw#1361: nothing is running; a new request */
@@ -9368,6 +9646,33 @@ void sd_card_manager_ReleaseClaim(void) {
     taskENTER_CRITICAL();
     gSdScpiClaim = false;
     taskEXIT_CRITICAL();
+}
+
+/* fw#1501 r2: a timed-out wait's teardown, bound to ITS operation. While the
+ * ticket is pending no other handler can claim (TryClaim), but the late
+ * completion of this very operation clears `pending` -- so the teardown takes
+ * the claim in the same critical section that sees the ticket still pending,
+ * and holds it until `mode` is cleared. If the ticket is no longer pending,
+ * this operation has ended and whatever runs now is someone else's: nothing
+ * is touched. */
+void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
+                                    sd_card_manager_settings_t *cfg) {
+    bool ours;
+    taskENTER_CRITICAL();
+    ours = !gSdScpiClaim && gSdOpTicketPending
+           && gSdOpTicket.gen == ticket.gen;
+    if (ours) {
+        gSdScpiClaim = true;
+    }
+    taskEXIT_CRITICAL();
+    if (ours && cfg != NULL) {
+        cfg->mode = SD_CARD_MANAGER_MODE_NONE;
+        (void)sd_card_manager_UpdateSettings(cfg);
+    }
+    sd_card_manager_OpTicketAbandon(ticket);
+    if (ours) {
+        sd_card_manager_ReleaseClaim();
+    }
 }
 
 bool sd_card_manager_IsBusy(void) {

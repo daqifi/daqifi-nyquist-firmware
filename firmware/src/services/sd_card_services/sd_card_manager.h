@@ -110,8 +110,18 @@ extern "C" {
          * #1386: sized for the longest path the device itself writes -- a
          * bucketed split part, "P###/" + a 40-char name + "-9999" -- not for
          * the 40-char SD:FILE limit, so every listed file can be named.
-         * SD_OPERAND_MAX (Util/SdOperand.h) is that length. */
-        char opFile[SD_OPERAND_MAX + 1];
+         * SD_OPERAND_MAX (Util/SdOperand.h) is that length.
+         *
+         * #1387: or, when `opRooted`, a path from the card ROOT -- the
+         * operand arrived as "/<path>" and this holds "<path>" -- which may
+         * be as long as a full directory plus a relative operand,
+         * SD_OPERAND_ROOTED_MAX. */
+        char opFile[SD_OPERAND_ROOTED_MAX + 1];
+        /* #1387: `opFile` is relative to the card root, not to `directory`.
+         * Written with opFile, under the #829 claim, by every writer of
+         * opFile (SD:GET, SD:CRC, SD:DELete), so a rooted operand cannot
+         * leak into the next op. */
+        bool opRooted;
         /* fw#1265: the OPTIONAL host-chosen tag of
          * `SYSTem:STORage:SD:GET "f.bin",<tag>`, and whether one was given.
          * `opGetTagValid` is a separate flag because tag 0 is a real tag: "0
@@ -350,20 +360,82 @@ extern "C" {
     const char *sd_card_manager_GetModeName(void);
 
     /**
-     * @brief Waits for the current SD card operation to complete.
+     * @brief #1479: binds one waited SD operation to its own completion.
      *
-     * @param[in] timeoutMs Maximum time to wait in milliseconds (0 = wait forever)
-     * @return true if operation completed, false if timeout occurred
+     * The completion token and lastOperationSuccess are shared by every
+     * operation, so a waiter could lose its own token to another transport's
+     * arm and then read that operation's result. A ticket fixes the binding:
+     * the handler opens it under the claim, immediately before it writes
+     * `mode`; the SD task publishes {generation, success} into the waiting
+     * transport's own slot when the operation completes; and the wait accepts
+     * only a record carrying its own generation. The token is only a wake-up
+     * hint now.
+     *
+     * At most one ticket is unpublished at a time: sd_card_manager_TryClaim()
+     * refuses while one is, so no new arm can re-stamp the ticket between an
+     * operation going idle and its completion being published.
      */
-    bool sd_card_manager_WaitForCompletion(uint32_t timeoutMs);
+    typedef struct {
+        uint32_t gen;                                /**< 0 = no ticket */
+        sd_card_manager_reply_target_t waiter;       /**< the slot it reads */
+    } sd_card_manager_op_ticket_t;
+
+    /**
+     * @brief #1479: open the ticket for the operation about to be armed.
+     *
+     * Call with the claim held, after the operands are filled and BEFORE
+     * `mode` is written (a written mode is what starts the SD task). Every
+     * exit that does not reach a wait must call
+     * sd_card_manager_OpTicketAbandon(); a wait that times out leaves it
+     * pending, and the caller must then call sd_card_manager_OpTicketCancel().
+     *
+     * @param waiter  the transport the waiting handler runs on
+     * @param mode    the operation being armed
+     */
+    sd_card_manager_op_ticket_t sd_card_manager_OpTicketOpen(
+            sd_card_manager_reply_target_t waiter, sd_card_manager_mode_t mode);
+
+    /** @brief #1479: give up a ticket whose operation was not armed or whose
+     *  wait ended. A completion that arrives later publishes nothing. */
+    void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t ticket);
+
+    /** @brief fw#1501 r2: after a wait timed out -- clear `mode` in `cfg` and
+     *  apply it, but only while `ticket` is still pending (its operation may
+     *  still run), holding the claim across the teardown so no other
+     *  operation can be armed and then cleared; then abandon the ticket. */
+    void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
+                                        sd_card_manager_settings_t *cfg);
+
+    /** @brief #1479: the free/total bytes a completed SPACe? query published
+     *  with its own result. False unless `ticket`'s record is published and
+     *  holds a valid reading; the shared cache is not consulted, since another
+     *  operation may have cleared it after the publish. */
+    bool sd_card_manager_OpTicketSpace(sd_card_manager_op_ticket_t ticket,
+                                       uint64_t *freeBytes, uint64_t *totalBytes);
+
+    /**
+     * @brief Waits for the operation `ticket` names to complete.
+     *
+     * @param[in]  ticket      from sd_card_manager_OpTicketOpen()
+     * @param[in]  timeoutMs   Maximum time to wait in milliseconds (0 = forever)
+     * @param[out] opSucceeded that operation's own result; may be NULL
+     * @return true if THAT operation completed, false on timeout (the ticket
+     *         is still pending: call sd_card_manager_OpTicketCancel())
+     */
+    bool sd_card_manager_WaitForCompletion(sd_card_manager_op_ticket_t ticket,
+                                           uint32_t timeoutMs,
+                                           bool *opSucceeded);
 
     /* #780: use this instead when the CALLER is app_USBDeviceTask and the
      * operation produces a reply through sd_card_manager_DataReadyCB. That task
      * also drains the USB circular buffer, so a plain block stops the drain the
      * SD task needs to finish -- a reply larger than the idle buffer then takes
      * the full timeout to deliver. This variant pumps the USB write half while
-     * waiting. WiFi/TCP callers do not need it (a different task drains). */
-    bool sd_card_manager_WaitForCompletionPumped(uint32_t timeoutMs);
+     * waiting. WiFi/TCP callers do not need it (a different task drains).
+     * #1479: same ticket contract as sd_card_manager_WaitForCompletion(). */
+    bool sd_card_manager_WaitForCompletionPumped(sd_card_manager_op_ticket_t ticket,
+                                                 uint32_t timeoutMs,
+                                                 bool *opSucceeded);
 
     /**
      * @brief #1336: the path of the file a WRITE session has open, as
@@ -396,13 +468,6 @@ extern "C" {
     /* #1336 (#1451 audit r4): bytes WriteToBuffer has accepted from every
      * caller since boot, modulo 2^32 -- compare differences only. */
     uint32_t sd_card_manager_GetAcceptedBytes(void);
-
-    /**
-     * @brief Gets the result of the last completed operation.
-     *
-     * @return true if last operation succeeded, false if it failed
-     */
-    bool sd_card_manager_GetLastOperationResult(void);
 
     /**
      * @brief Whether the last WRITE-mode entry was rejected by the

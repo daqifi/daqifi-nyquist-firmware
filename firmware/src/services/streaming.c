@@ -50,6 +50,10 @@
 // Runtime-only (not persisted to NVM). Set via SCPI SYST:STR:TEST:PATtern.
 // 32-bit atomic read on PIC32MZ — no critical section needed for reads/writes.
 static volatile uint32_t gTestPattern = 0;       // 0=off, 1-4=pattern type
+/* #1504: 1 while gTestPattern holds the midscale that BENCHmark 2 forced, so
+ * leaving pipeline mode clears that pattern and no other. See the test-mode
+ * block near Streaming_SetBenchmarkMode. */
+static volatile uint32_t gTestPatternForced = 0;
 static uint64_t gTestPatternSampleCount = 0;      // Monotonic counter, reset on start
 // #717: deterministic per-tick streaming timestamp. The old path read the
 // ISR-captured shared 1-deep slot (BOARDDATA_STREAMING_TIMESTAMP) once per
@@ -3457,6 +3461,7 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
      * compile-time `= 0` initializers are not honored across MCLR / IPE flash.
      * No critical section needed: this runs pre-scheduler with interrupts off. */
     gTestPattern = 0;
+    gTestPatternForced = 0;    // #1504: boot never inherits a forced pattern
     gTestPatternSampleCount = 0;
     gStreamTickIndex = 0;      // #717 deterministic-ts state (retained-RAM safety)
     gStreamBaseTS = 0;
@@ -5524,8 +5529,39 @@ uint32_t Streaming_ActualRateMilliHz(uint32_t clockPeriod) {
     return (uint32_t)(((uint64_t)streamTimerFreq * 1000u) / periodCycles);
 }
 
+/* #1504 TEST-MODE BLOCK BEGIN.
+ * tests/host splices everything from here to the END marker and compiles it
+ * (run_1504_tests), so it must stay self-contained: gTestPattern,
+ * gTestPatternForced, gBenchmarkMode, the BENCHMARK_* levels,
+ * StreamingTestMode and taskENTER/EXIT_CRITICAL only.
+ *
+ * WHY THE FLAG. Pipeline mode (BENCHmark 2) skips the ADC, so it needs a
+ * pattern, and when none is set it forces midscale. Before #1504 nothing
+ * undid that: BENCHmark 0 wrote only the mode, so every later session
+ * recorded synthetic midscale in place of the ADC readings, with nothing in
+ * the stream, STATS or the SD file marking it. Now the mode REMEMBERS that it
+ * forced the pattern, and any other level clears that pattern -- and only
+ * that one. An explicit pattern (TEST:PATtern, any value, 0 included) is the
+ * caller's: setting one drops the flag, so it survives the next level change.
+ *
+ * LIFETIME. The flag lives exactly as long as the mode that set it. STR:STOP
+ * touches neither (benchmark mode is sticky across sessions by design, and so
+ * is the pattern it needs); Streaming_Init clears both at boot. Paths that
+ * change both for their own run (the throughput benchmark, the WiFi finder)
+ * save and restore all three with Streaming_TestModeSave/Restore, so the flag
+ * comes back with the values -- restoring through the two setters would turn
+ * a forced pattern into an explicit one and bring the defect back.
+ *
+ * ATOMICITY. The pattern and its flag change together, so every writer takes
+ * a critical section. SCPI_SetBenchmarkMode already holds one when it calls
+ * in; FreeRTOS counts the nesting per task (vTaskEnterCritical,
+ * FreeRTOS_tasks.c), so the inner pair is safe. The sampling loop reads
+ * gTestPattern alone, a single aligned 32-bit read. */
 void Streaming_SetTestPattern(uint32_t pattern) {
-    gTestPattern = pattern;  // 32-bit write is atomic on PIC32MZ
+    taskENTER_CRITICAL();
+    gTestPattern = pattern;
+    gTestPatternForced = 0u;     // explicit: the caller owns it now (#1504)
+    taskEXIT_CRITICAL();
 }
 
 uint32_t Streaming_GetTestPattern(void) {
@@ -5533,16 +5569,43 @@ uint32_t Streaming_GetTestPattern(void) {
 }
 
 void Streaming_SetBenchmarkMode(uint32_t mode) {
+    taskENTER_CRITICAL();
     gBenchmarkMode = mode;
-    // Pipeline mode requires test patterns (no real ADC data)
-    if (mode == BENCHMARK_PIPELINE && gTestPattern == 0) {
-        gTestPattern = 2;  // Force midscale
+    if (mode == BENCHMARK_PIPELINE) {
+        // Pipeline mode requires a test pattern (no real ADC data)
+        if (gTestPattern == 0u) {
+            gTestPattern = 2u;       // force midscale...
+            gTestPatternForced = 1u; // ...and remember that this mode did
+        }
+    } else if (gTestPatternForced != 0u) {
+        gTestPattern = 0u;           // undo ONLY the pattern pipeline forced
+        gTestPatternForced = 0u;
     }
+    taskEXIT_CRITICAL();
 }
 
 uint32_t Streaming_GetBenchmarkMode(void) {
     return gBenchmarkMode;
 }
+
+void Streaming_TestModeSave(StreamingTestMode* out) {
+    taskENTER_CRITICAL();
+    out->benchmarkMode = gBenchmarkMode;
+    out->testPattern = gTestPattern;
+    out->patternForced = (gTestPatternForced != 0u);
+    taskEXIT_CRITICAL();
+}
+
+void Streaming_TestModeRestore(const StreamingTestMode* in) {
+    /* Raw stores, not the setters: the setters apply the forced-pattern rule
+     * as they go, and a restore must put back exactly what was saved. */
+    taskENTER_CRITICAL();
+    gBenchmarkMode = in->benchmarkMode;
+    gTestPattern = in->testPattern;
+    gTestPatternForced = in->patternForced ? 1u : 0u;
+    taskEXIT_CRITICAL();
+}
+/* #1504 TEST-MODE BLOCK END */
 
 // #331: used by the WINC idle-gate in tasks.c to pace the WINC driver's
 // hot loop when we know WiFi isn't on the streaming data path. Both
