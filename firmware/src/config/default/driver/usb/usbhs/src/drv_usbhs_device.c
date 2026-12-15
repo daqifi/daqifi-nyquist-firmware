@@ -2559,6 +2559,14 @@ volatile uint32_t gDrvUsbhsTxHaltClearCount = 0U;
  * path, unchanged. Same context and atomicity as the TX count above. */
 volatile uint32_t gDrvUsbhsRxHaltClearCount = 0U;
 
+/* fw#1449 (vendored patch, counters only): USB-DMA channel interrupts that
+ * found the channel's bus-error bit set, by direction. The vendor ISR skips
+ * such a channel without completing its IRP or freeing it, and reading the bit
+ * clears it, so nothing else shows that it happened. Written only in the
+ * USB-DMA ISR; an aligned 32-bit load is atomic on PIC32MZ. */
+volatile uint32_t gDrvUsbhsRxDmaErrorCount = 0U;
+volatile uint32_t gDrvUsbhsTxDmaErrorCount = 0U;
+
 /* fw#1361 (vendored patch): start the head of a TX endpoint's IRP queue after
  * a submit deferred behind txSwallowTxIrq. IRPs cancelled while deferred are
  * completed first. Runs in the USB ISR, or with the USB and USB-DMA interrupt
@@ -3804,6 +3812,15 @@ void F_DRV_USBHS_DEVICE_Tasks_ISR_USBDMA
             
             if(usbDMAError == true)
             {
+                /* fw#1449 (vendored patch): count only, behaviour unchanged */
+                if(hDriver->usbDrvCommonObj.gDrvUSBDMAPool[usbDMAChannel].endpointDir == (bool)USB_DATA_DIRECTION_HOST_TO_DEVICE)
+                {
+                    gDrvUsbhsRxDmaErrorCount++;
+                }
+                else
+                {
+                    gDrvUsbhsTxDmaErrorCount++;
+                }
                 continue;
             }
 
@@ -4045,6 +4062,46 @@ uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint)
     }
     (void) OSAL_MUTEX_Unlock(&hDriver->usbDrvCommonObj.mutexID);
     return rc;
+}
+
+/* fw#1449 (vendored patch): what the driver and the hardware hold for an OUT
+ * endpoint. Reads only: no register is written, and none of the registers read
+ * (RXCSRL, USBDMAxC, USBDMAxN) has a documented read side effect (DS60001326B:
+ * of the DMA registers only USBDMAINT is cleared by a read; not read here).
+ * DMACOUNT counts down as bytes move, so 0 left is a finished copy. The manual
+ * does not say that DMAEN clears at the end, so DMAEN alone does not tell.
+ * The caller must hold a critical section (taskENTER_CRITICAL). That masks the
+ * USB and USB-DMA interrupts (both priority 1, evic) and stops another task
+ * submitting an IRP, so the fields describe one moment, except that the
+ * hardware can still set rxPacketReady or finish a copy between the reads. */
+bool DRV_USBHS_DEVICE_EndpointRxStateGet(uint8_t endpoint, DRV_USBHS_RX_STATE * state)
+{
+    DRV_USBHS_OBJ * hDriver = &gDrvUSBObj[0];
+    USBHS_MODULE_ID usbID = hDriver->usbDrvCommonObj.usbID;
+    volatile usbhs_registers_t * regs = (usbhs_registers_t *)usbID;
+    uint8_t ch;
+    if((endpoint == 0U) || (endpoint >= (uint8_t)DRV_USBHS_ENDPOINTS_NUMBER) || (state == NULL))
+    {
+        return false;
+    }
+    state->irpQueued = ((hDriver->usbDrvCommonObj.endpointTable + (2U * endpoint))->irpQueue != NULL);
+    state->packetReady = ((PLIB_USBHS_RxEPStatusGet(usbID, endpoint) & (uint8_t)USBHS_RXEP_PKTRDY) != 0U);
+    state->dmaInUseMask = 0U;
+    state->dmaEnabledMask = 0U;
+    state->dmaRemaining = 0U;
+    for(ch = 1U; ch <= (uint8_t)DRV_USBHS_MAX_DMA_CHANNELS; ch++)
+    {
+        if(hDriver->usbDrvCommonObj.gDrvUSBDMAPool[ch].inUse && (hDriver->usbDrvCommonObj.gDrvUSBDMAPool[ch].endpointDir == (bool)USB_DATA_DIRECTION_HOST_TO_DEVICE) && (hDriver->usbDrvCommonObj.gDrvUSBDMAPool[ch].iEndpoint == endpoint))
+        {
+            state->dmaInUseMask |= (uint8_t)(1U << (ch - 1U));
+            if(regs->DMA_CHANNEL[ch - 1U].DMACNTLbits.DMAEN != 0U)
+            {
+                state->dmaEnabledMask |= (uint8_t)(1U << (ch - 1U));
+            }
+            state->dmaRemaining += regs->DMA_CHANNEL[ch - 1U].DMACOUNT;
+        }
+    }
+    return true;
 }
 
 /* MISRAC 2012 deviation block end */

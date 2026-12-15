@@ -305,6 +305,30 @@ typedef struct {
  *  Task context only. */
 void UsbCdc_GetBusEventSnapshot(UsbCdcBusEventSnapshot_t* out);
 
+/** #1449: the USB receive path, for SYST:STR:STATS?. The counters are
+ *  cumulative since boot. readArmed is the CDC layer's view (it waits for a
+ *  read to complete); irpQueued is the driver's. In the DMA masks, bit n is
+ *  USB-DMA channel n + 1. */
+typedef struct {
+    uint32_t taskPasses;
+    uint32_t readPendingBytes;
+    uint32_t readSubmitFails;
+    int32_t readLastResult;      /* a USB_DEVICE_CDC_RESULT; 0 = OK */
+    uint32_t readsCompleted;
+    uint32_t rxDmaErrors;
+    uint32_t txDmaErrors;
+    uint32_t rxDmaRemaining;
+    bool readArmed;
+    bool irpQueued;
+    bool packetReady;
+    uint8_t rxDmaInUseMask;
+    uint8_t rxDmaEnabledMask;
+} UsbCdcRxSnapshot_t;
+
+/** #1449: read the receive-path state as one consistent set. Task context
+ *  only. */
+void UsbCdc_GetRxSnapshot(UsbCdcRxSnapshot_t* out);
+
     /**
      * Runtime USB settings structure
      * Used for monitoring USB enumeration state

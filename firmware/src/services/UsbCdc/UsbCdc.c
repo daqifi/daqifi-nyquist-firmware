@@ -127,6 +127,18 @@ static volatile uint32_t gUsbResetEvents = 0U;
 static volatile uint32_t gUsbConfiguredEvents = 0U;
 static volatile uint32_t gUsbDeconfiguredEvents = 0U;
 
+/* #1449: the receive path, for the same reader (a board whose USB input has
+ * stopped is still readable over TCP). Cumulative since boot, diagnostic only.
+ * gUsbTaskPasses, gUsbReadSubmitFails and gUsbReadLastResult have one writer,
+ * the USB task; each is one aligned 32-bit word. gUsbReadsCompleted counts
+ * every READ_COMPLETE, whatever its status, through UsbCdc_CountEvent: the
+ * event can arrive in the USB ISR or, for a read that completes while it is
+ * being submitted, in the USB task. */
+static volatile uint32_t gUsbTaskPasses = 0U;
+static volatile uint32_t gUsbReadSubmitFails = 0U;
+static volatile int32_t gUsbReadLastResult = (int32_t)USB_DEVICE_CDC_RESULT_OK;
+static volatile uint32_t gUsbReadsCompleted = 0U;
+
 static void UsbCdc_CountEvent(volatile uint32_t* counter) {
     if (uxInterruptNesting != 0u) {
         UBaseType_t saved = taskENTER_CRITICAL_FROM_ISR();
@@ -199,6 +211,7 @@ static bool UsbCdc_ReopenDropInCommand(void);
 /* fw#1361: the CDC data IN endpoint (EP2 IN, usb_device_init_data.c
  * configuration descriptor). */
 #define USBCDC_BULK_IN_EP 2U
+#define USBCDC_BULK_OUT_EP 2U
 
 /* fw#1361: abort the in-flight IRP on the CDC data IN endpoint (a port
  * reopen's drop of the previous opener's write). The driver refuses (BUSY)
@@ -471,6 +484,7 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
              * UsbCdc_ServiceSessionReset). */
             pUsbCdcDataObject->readEpoch = pUsbCdcDataObject->sessionEpoch;
             pUsbCdcDataObject->readTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+            UsbCdc_CountEvent(&gUsbReadsCompleted);   /* #1449 */
             break;
         }
         case USB_DEVICE_CDC_EVENT_CONTROL_TRANSFER_DATA_RECEIVED:
@@ -992,6 +1006,12 @@ static bool UsbCdc_BeginRead(UsbCdcData_t* client) {
                 USB_DEVICE_CDC_INDEX_0,
                 &gRunTimeUsbSttings.readTransferHandle,
                 client->readBuffer, USBCDC_RBUFFER_SIZE);
+
+        /* #1449: diagnostic only */
+        gUsbReadLastResult = (int32_t)readResult;
+        if (readResult != USB_DEVICE_CDC_RESULT_OK) {
+            gUsbReadSubmitFails++;
+        }
 
         switch (readResult) {
             case USB_DEVICE_CDC_RESULT_OK:
@@ -1959,6 +1979,7 @@ static void UsbCdc_ServiceSessionReset(UsbCdcData_t* client) {
 
 void UsbCdc_ProcessState() {
 
+    gUsbTaskPasses++;   /* #1449 */
     UsbCdc_ServiceReopenEdge(&gRunTimeUsbSttings);   /* fw#1361 item 4 */
     UsbCdc_ServiceSessionReset(&gRunTimeUsbSttings);
 
@@ -2094,6 +2115,32 @@ void UsbCdc_GetBusEventSnapshot(UsbCdcBusEventSnapshot_t* out) {
     out->cdcState = (uint32_t)gRunTimeUsbSttings.state;
     out->configured = gRunTimeUsbSttings.isConfigured;
     taskEXIT_CRITICAL();
+}
+
+void UsbCdc_GetRxSnapshot(UsbCdcRxSnapshot_t* out) {
+    if (out == NULL) {
+        return;
+    }
+    DRV_USBHS_RX_STATE rx = {0};
+    /* One critical section: it masks both USB interrupts and stops the USB
+     * task, so the CDC view and the driver's view are of the same moment. */
+    taskENTER_CRITICAL();
+    out->taskPasses = gUsbTaskPasses;
+    out->readArmed = (gRunTimeUsbSttings.readTransferHandle !=
+            USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID);
+    out->readPendingBytes = (uint32_t)gRunTimeUsbSttings.readBufferLength;
+    out->readSubmitFails = gUsbReadSubmitFails;
+    out->readLastResult = gUsbReadLastResult;
+    out->readsCompleted = gUsbReadsCompleted;
+    out->rxDmaErrors = gDrvUsbhsRxDmaErrorCount;
+    out->txDmaErrors = gDrvUsbhsTxDmaErrorCount;
+    (void) DRV_USBHS_DEVICE_EndpointRxStateGet(USBCDC_BULK_OUT_EP, &rx);
+    taskEXIT_CRITICAL();
+    out->irpQueued = rx.irpQueued;
+    out->packetReady = rx.packetReady;
+    out->rxDmaInUseMask = rx.dmaInUseMask;
+    out->rxDmaEnabledMask = rx.dmaEnabledMask;
+    out->rxDmaRemaining = rx.dmaRemaining;
 }
 
 tRunTimeUsbSettings* UsbCdc_GetRuntimeSettings(void) {
