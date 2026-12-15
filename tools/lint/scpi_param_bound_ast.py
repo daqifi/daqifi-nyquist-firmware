@@ -1133,7 +1133,7 @@ def analyse(units, members, addr_ok):
             if ast is None:
                 problems.append("%s names SCPI code but %s; a function in it "
                                 "could read parameters the bound never sees "
-                                "(fail-closed)" % (u, units.fail[u]))
+                                "(fail-closed)" % (u[0], units.fail[u]))
                 continue
             typedefs = {}
             for e in ast.ext:
