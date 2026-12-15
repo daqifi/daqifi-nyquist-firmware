@@ -10,6 +10,9 @@
 // #1428: defined in the vendored WINC socket.c (its RECV discard branch).
 extern volatile uint32_t gu32DaqifiRecvSessionDiscards;
 extern uint8_t socketDaqifiRecvPendingAtAccept(SOCKET sock);   // #1418, socket.c
+extern uint16_t socketDaqifiSessionId(SOCKET sock);             // #1492, socket.c
+extern int16_t socketDaqifiSendOnSession(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength,
+                                         uint16_t flags, uint16_t u16Expected);   // #1492, socket.c
 
 #ifndef min
 #define min(x,y) x <= y ? x : y
@@ -177,9 +180,27 @@ static bool TcpServerFlush(void) {
     // Non-blocking send: try once, return immediately if WINC buffer is full
     // This prevents the streaming task from blocking for multiple milliseconds
     // during high-rate streaming when WiFi bandwidth is saturated
-    sockRet = send(gpServerData->client.clientSocket, (char*) gpServerData->client.writeBuffer, gpServerData->client.writeBufferLength, 0);
+    // #1492: these bytes may go only to the connection they were queued for.
+    // The WINC can give its number to a new client at any point, including
+    // while this task holds wMutex. The ORDER closes every interleaving, with
+    // no reliance on task priorities: an adoption that finds wMutex held sets
+    // pendingBufferReset and only then publishes the new session. So a new
+    // session copied here comes with the flag set, and an old one is refused
+    // by the driver's comparison.
+    const uint16_t session = gpServerData->client.sessionId;
+    if (gpServerData->client.pendingBufferReset) {
+        return false;   // the next wMutex holder discards the old client's bytes
+    }
+    sockRet = socketDaqifiSendOnSession(gpServerData->client.clientSocket,
+                                        (char*) gpServerData->client.writeBuffer,
+                                        gpServerData->client.writeBufferLength, 0, session);
 
     if (sockRet == SOCK_ERR_CONN_ABORTED) {
+        static uint32_t refusedCount = 0;
+        if ((refusedCount++ % 100) == 0) {
+            LOG_E("TcpServerFlush: send refused, the client was replaced (#1492, count=%u)",
+                  (unsigned)refusedCount);
+        }
         funRet = false;
     } else if (sockRet == SOCK_ERR_NO_ERROR) {
         // Update stats, ring slot, and inflight counter atomically so
@@ -308,6 +329,7 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock) {
     // protocol in wifi_tcp_server_ConnIsCurrent.  Publishing the socket first
     // left a window in which a writer still holding the previous connection's
     // generation saw it current on this socket and queued into its ring.
+    gpServerData->client.sessionId = socketDaqifiSessionId(sock);   // #1492: TcpServerFlush
     gpServerData->client.connGeneration++;
     gpServerData->client.clientSocket = sock;
 }

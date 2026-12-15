@@ -25,7 +25,12 @@ source, comments stripped, and pins the wiring the fix depends on:
       STATS:CLEar touches neither count, the wait loop asks FindLinkStalled
       (TCP issuers only, with the FIND_LINK_STALL_MS limit), one clock serves
       the whole sweep, and a trip answers LINK_STALLED ahead of the arm
-      tokens. The clock's own logic is test_1492_stall_clock.c.
+      tokens. The clock's own logic is test_1492_stall_clock.c.;
+  W7  a send goes only to the connection its bytes were queued for: the
+      session is published before the generation and the socket, and the one
+      send copies it, THEN refuses a pending buffer reset, then passes that
+      copy on. test_1492_session_send.c runs the interleavings; socket.c's
+      half is in test_1410_accept_recv_pending.c.
 
     python3 check_1492_find_issuer_binding.py [--self-test]
 """
@@ -207,6 +212,25 @@ def problems(scpi_raw, tcp_raw, mgr_raw):
                      r'reason = "START_REFUSED";', c):
         out.append('W6: a tripped clock must answer LINK_STALLED, ahead of the '
                    'arm tokens')
+
+    # W7
+    fl = squash(flush) if flush else ''
+    if re.search(r'(?<!\w)send\((?!\))', tcp) \
+            or tcp.count('socketDaqifiSendOnSession(') != 2 \
+            or not re.search(r'const uint16_t session = gpServerData->client\.'
+                             r'sessionId; if \(gpServerData->client\.'
+                             r'pendingBufferReset\) \{ return false; \} '
+                             r'sockRet = socketDaqifiSendOnSession\(gpServerData'
+                             r'->client\.clientSocket,[^;]*?, 0, session\);', fl):
+        out.append('W7: the one send must copy the session, THEN refuse a '
+                   'pending reset, then send on that copy')
+    pub = squash(body(tcp, 'void wifi_tcp_server_PublishAccepted(') or '')
+    at = [pub.find(x) for x in ('client.sessionId = socketDaqifiSessionId(sock);',
+                                'client.connGeneration++;',
+                                'client.clientSocket = sock;')]
+    if -1 in at or at != sorted(at):
+        out.append('W7: PublishAccepted must store the session, then the '
+                   'generation, then the socket')
     return out
 
 
@@ -265,6 +289,20 @@ def self_test():
          'SCPI_ClearStreamStats(scpi_t * context) {\n    Streaming_ClearStats();',
          'SCPI_ClearStreamStats(scpi_t * context) {\n    Streaming_ClearStats();\n'
          '    wifi_manager_GetTcpServerContext()->client.sendsConfirmed = 0;'),
+        ('W7 the flush sends with no expected session', 'tcp',
+         'writeBufferLength, 0, session);', 'writeBufferLength, 0, 0);'),
+        ('W7 the pending reset not checked', 'tcp',
+         'if (gpServerData->client.pendingBufferReset) {\n        return false;',
+         'if (false) {\n        return false;'),
+        ('W7 the session copied after the pending check', 'tcp',
+         'const uint16_t session = gpServerData->client.sessionId;\n'
+         '    if (gpServerData->client.pendingBufferReset) {\n'
+         '        return false;   // the next wMutex holder discards the old client\'s bytes\n'
+         '    }\n',
+         'if (gpServerData->client.pendingBufferReset) {\n        return false;\n    }\n'
+         '    const uint16_t session = gpServerData->client.sessionId;\n'),
+        ('W7 the session not published', 'tcp',
+         'gpServerData->client.sessionId = socketDaqifiSessionId(sock);', ';'),
     ]
     for label, which, a, b in muts:
         src = {'scpi': scpi, 'tcp': tcp, 'mgr': mgr}
@@ -290,7 +328,7 @@ def main():
         print('#1492: ' + p)
     if probs:
         sys.exit(1)
-    print('#1492: FINd? issuer binding wired (W1-W6)')
+    print('#1492: FINd? issuer binding wired (W1-W7)')
 
 
 if __name__ == '__main__':

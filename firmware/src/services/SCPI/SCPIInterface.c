@@ -4428,7 +4428,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // ~12 min (measured). A TCP caller is its own client, so it passes. This sees
     // a socket, not a reader. A TCP caller that leaves mid-sweep, or stops
     // reading for FIND_LINK_STALL_MS, is caught by #1492 below: the sweep ends
-    // and its stream never reaches a later client. Nothing drops a client for
+    // and its stream is not sent to a client accepted later
+    // (one chip-side limit: wifi_tcp_server_WriteStream). Nothing drops a client for
     // not reading, so one that stays connected keeps the slot until the console
     // idle timeout. A USB caller's sweep still runs on for whichever TCP client
     // holds the slot.

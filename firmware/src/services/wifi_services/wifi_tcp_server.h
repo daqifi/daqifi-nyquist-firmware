@@ -326,6 +326,12 @@ typedef struct s_tcpClientContext
      *  the single slot can never receive it. */
     volatile uint32_t connGeneration;
 
+    /** #1492: the WINC driver's session ID for clientSocket. Stored at
+     *  PublishAccepted, before the generation and the socket. Never 0 while a
+     *  client holds the slot. An addition to connGeneration, not a
+     *  replacement: the driver's count restarts at socketInit. */
+    volatile uint16_t sessionId;
+
     /** #663: tick of the last RX or TX activity on this connection. Stamped at
      *  ACCEPT, on every SOCKET_MSG_RECV, and on every successful send(). The
      *  console idle-timeout watchdog (wifi_manager) closes a client that has
@@ -408,7 +414,11 @@ size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, siz
  * slot. Bound with wifi_tcp_server_BindStream, it is
  * wifi_tcp_server_WriteBufferFor that generation: a stream that belongs to one
  * connection -- a SYSTem:STReam:WIFI:FINd? sweep a TCP client issued -- is
- * never handed to a later client, and returns 0 once its issuer is gone.
+ * refused once its issuer is gone, and what was queued before is not sent to a
+ * client the host has accepted since (TcpServerFlush). NOT COVERED: a send made
+ * while the WINC has already reassigned the number but the host has not yet
+ * processed that accept. It carries the old session ID; what the chip does with
+ * it is not known from host source (the same limit as #1433).
  */
 size_t wifi_tcp_server_WriteStream(const char* data, size_t len);
 
