@@ -119,7 +119,7 @@ If the wait itself times out, `sd_card_manager_OpTicketCancel` disarms the opera
 
 Before #1474 a failed drive select answered at once and the operation still ran: `SD:DELete` returned `-200` and then deleted the file, and `SD:LISt?` sent a whole listing after it had returned. `SD:LISt?` also ignored its result, so a failed mount was a blank line with no error; it now answers `-200`.
 
-Host coverage: `tests/host/check_1479_op_completion_bound.py`, cases R1-R12. No SCPI command can force a mount or drive-select failure, so there is no durable hardware must-fail.
+Host coverage: `tests/host/check_1479_op_completion_bound.py`, cases R1-R15. No SCPI command can force a mount or drive-select failure, so there is no durable hardware must-fail.
 
 ### SD Card File Splitting
 

@@ -53,7 +53,9 @@ and runs:
       (SD:ENAble 1, standby, a suspend), SD disabled under it, and the
       waiter's own timeout -- after which the operation never runs. An ERROR
       with no retry coming disarms the operation it fails.
-  P   source pins: the token is given only inside the two signal helpers;
+      A failure count left by a command that timed out is never read as the
+      next command's retry.
+  P   source pins: the token is given only inside the three signal helpers;
       every signal names the operation of the state it is in (OPEN_FILE's
       DELETE path failures say DELETE); SD:LISt?, SD:DELete and SD:SPACe? open
       their ticket for their own mode and transport before writing `mode`,
@@ -631,6 +633,30 @@ int main(void) {
           sd_card_manager_WaitForCompletionPumped(a, 100u, &ok) && !ok);
     CHECK("R9 ... and disarms the operation", gApplied == SD_CARD_MANAGER_MODE_NONE);
 
+    /* A command that timed out after one failed select leaves the count at 1.
+     * The next command's ERROR must not read it as that command's own retry:
+     * before a select, MOUNT_DISK's give-up has cleared the mode; after one,
+     * the successful select has zeroed the count (pinned in mgr_pins). */
+    retry_reset(1);
+    (void)arm(SD_CARD_MANAGER_MODE_DELETE_FILE, true, &a);
+    gInRetry = park_only;
+    (void)sd_card_manager_WaitForCompletion(a, 5000u, &ok);
+    sd_card_manager_OpTicketCancel(a, &gSettings);
+    gParked = false;
+    CHECK("R13 a timed-out command can leave the failure count behind",
+          gSDCardData.driveSelectFailures == 1u && gRuns == 0);
+    (void)arm(SD_CARD_MANAGER_MODE_LIST_DIRECTORY, true, &b);
+    gMountFails = true; gPasses = 50; gHook = hook_pass;
+    ok = true;
+    {
+        const TickType_t t0 = gTick;
+        CHECK("R14 ... the next command's failed mount still answers at once",
+              sd_card_manager_WaitForCompletionPumped(b, 5000u, &ok) && !ok
+              && (TickType_t)(gTick - t0) < 500u);
+    }
+    CHECK("R15 ... and leaves nothing armed or pending",
+          gApplied == SD_CARD_MANAGER_MODE_NONE && claim_then_release());
+
     /* A WRITE session's ERROR keeps its mode: its re-mount is #1031's. */
     reset();
     (void)arm(SD_CARD_MANAGER_MODE_WRITE, false, &a);
@@ -721,6 +747,38 @@ def case_body(code, state):
     return code[head.end():head.end() + nxt.start()] if nxt else ""
 
 
+STORE = r"currentProcessState\s*=\s*SD_CARD_MANAGER_PROCESS_STATE_%s\s*;"
+
+
+def stale_count_pins(mgr):
+    """#1474: ERROR reads driveSelectFailures != 0 as "this operation's retry is
+    coming". That holds only if no other way into ERROR can carry an armed mode
+    and a count left by an earlier command: (1) before a select, every ERROR
+    store clears the mode first; (2) every state past MOUNT_DISK is entered
+    through CURRENT_DRIVE, whose successful select zeroes the count."""
+    probs = []
+    for st in ("INIT", "MOUNT_DISK"):
+        body = case_body(mgr, st)
+        for e in re.finditer(STORE % "ERROR", body):
+            run = re.split(r"[{}]", body[:e.start()])[-1]   # straight-line code
+            if not re.search(r"->mode\s*=\s*SD_CARD_MANAGER_MODE_NONE\s*;", run):
+                probs.append("%s reaches ERROR before any drive select without "
+                             "clearing the mode (a stale failure count would "
+                             "read as a retry)" % st)
+        for e in re.finditer(STORE % r"(\w+)", body):
+            if e.group(1) not in ("INIT", "MOUNT_DISK", "CURRENT_DRIVE", "ERROR"):
+                probs.append("%s enters %s without passing CURRENT_DRIVE's "
+                             "select" % (st, e.group(1)))
+    cur = case_body(mgr, "CURRENT_DRIVE")
+    if not re.match(r"\s*if\s*\(\s*!\s*sd_SelectDrive\s*\(\s*\)\s*\)", cur):
+        probs.append("CURRENT_DRIVE must select the drive before anything else")
+    sel = function_span(mgr, "sd_SelectDrive")
+    if sel is None or not re.search(r"driveSelectFailures\s*=\s*0U?\s*;\s*return\s+true"
+                                    r"\s*;", mgr[sel[0]:sel[1]]):
+        probs.append("a successful select must zero driveSelectFailures")
+    return probs
+
+
 def mgr_pins(mgr):
     probs = []
     helpers = [function_span(mgr, n) for n in ("sd_OpSignalComplete",
@@ -747,6 +805,7 @@ def mgr_pins(mgr):
                      r"\s*currentProcessState\s*=\s*SD_CARD_MANAGER_PROCESS_STATE_"
                      r"UNMOUNT_DISK\s*;", case_body(mgr, "ERROR")):
         probs.append("ERROR must signal the failure and go to UNMOUNT_DISK")
+    probs += stale_count_pins(mgr)
     seen = set()
     for m in re.finditer(r"\bsd_OpSignal(Complete|Failed)\s*\(([^)]*)\)\s*;", mgr):
         line = mgr.count("\n", 0, m.start()) + 1
@@ -941,6 +1000,21 @@ MUTANTS = (
      "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen\n"
      "            && gpSDCardSettings->mode != gSdOpTicketMode) {",
      "    if (gSdOpTicketPending\n            && gpSDCardSettings->mode != gSdOpTicketMode) {"),
+    ("a mount give-up reaches ERROR with the mode armed", 0,
+     "                        gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;\n"
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;\n"
+     "                    } else {\n                        // Retry mount after delay",
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;\n"
+     "                    } else {\n                        // Retry mount after delay"),
+    ("an unsupported filesystem reaches ERROR with the mode armed", 0,
+     "                        gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;\n"
+     "                        gSDCardData.discMounted = true;  // Mark",
+     "                        gSDCardData.discMounted = true;  // Mark"),
+    ("a successful select keeps the old failure count", 0,
+     "    gSDCardData.driveSelectFailures = 0U;\n    return true;", "    return true;"),
+    ("a mount skips the drive select", 0,
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_CURRENT_DRIVE;",
+     "                        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_CREATE_DIRECTORY;"),
     ("LISt? discards its result (main's behaviour)", 2,
      "                                                 &listed)) {",
      "                                                 NULL)) {"),
