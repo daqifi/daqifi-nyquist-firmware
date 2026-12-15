@@ -2342,7 +2342,7 @@ def _self_test_arguments():
          "!" + over, "the text may quote a refused use"),
         (real % 1, "`SYST:DEV:NAME 1,2` answers -108", cmd, "", [], 1, miss,
          "... and a refused use documents nothing"),
-        (real % 1, "x", cmd + ' "a,b [c]"', "", [], 0, "!" + over,
+        (real % 1, "x", cmd + ' "a,1,B"', "", [], 0, "!" + over,
          "a comma inside quotes separates nothing"),
         (real % 1, "x", cmd + " turns it on", "", [], 1, miss,
          "a lower-case word is prose"),
