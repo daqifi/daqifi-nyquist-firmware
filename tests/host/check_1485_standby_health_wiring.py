@@ -16,6 +16,12 @@ reads the real source, comments stripped, and pins:
       pending, settles POWER_HEALTH_REF_SETTLE_MS (20) with the reference ON,
       scans, and turns the reference OFF again; Power_Tasks calls it;
   S4  the requester never writes a rail (pWriteVariables / Power_Write);
+  S11 (r5) a requester never waits across a stream: it refuses BEFORE waiting,
+      and again on EVERY poll, while the board is not in STANDBY, a power
+      change is pending or a stream is enabled. Power_Up() keeps its request
+      pending across its delays and publishes the powered state LAST, so a
+      waiter leaves before a START can pass its power gate. All four callers
+      reach the wait through this one function;
   S5  BAT:LEVel? in standby answers Power_ChargePctFromVoltage of a fresh
       VBATT sample or -1, and never writes chargePct;
   S6  DIAG:ADC? samples BEFORE it reads the snapshot, and prints 10V=NA in
@@ -149,6 +155,31 @@ def problems(src):
     elif 'pWriteVariables' in req or 'Power_Write' in req:
         out.append('S4: the requester writes a rail; only the power task may')
 
+    # S11
+    may = body(t['pwr'], 'static bool Power_HealthWaitAllowed(void) {')
+    if may != ('{ return pData->powerState == STANDBY && pData->requestedPowerState '
+               '== NO_CHANGE && !Streaming_IsActiveOnNonWifiInterface() && '
+               '!Streaming_IsActiveOnWifiInterface(); }'):
+        out.append('S11: the wait must need STANDBY, no pending power change and no stream')
+    if req is not None and not req.startswith(
+            '{ if (!Power_HealthWaitAllowed()) { return false; }'):
+        out.append('S11: the requester must refuse before it waits')
+    if req is not None and ('while (sHealthGen == gen) { if (!Power_HealthWaitAllowed()) '
+                            '{ return false; }') not in req:
+        out.append('S11: the wait must re-check the refusal on every poll')
+    if up is None or not re.search(
+            r'vTaskDelay\(pdMS_TO_TICKS\(50\)\); if \(enableExtPower && '
+            r'pWriteVariables->EN_5_10V_Val\) \{ pData->powerState = POWERED_UP; \} '
+            r'else \{ pData->powerState = POWERED_UP_EXT_DOWN; \} \}$', up) \
+            or up.count('pData->powerState =') != 2 or 'requestedPowerState =' in up:
+        out.append('S11: Power_Up must publish the powered state last, its request '
+                   'still pending')
+    calls = [t[k].count('Power_StandbyHealthSample()') for k in ('scpi', 'adcs')]
+    if calls != [2, 2]:
+        out.append('S11: expected 2+2 callers of Power_StandbyHealthSample, got %r' % calls)
+    if t['pwr'].count('sHealthWanted = true;') != 1:
+        out.append('S11: a health sample is requested outside Power_StandbyHealthSample')
+
     # S5
     bat = body(t['scpi'], 'static scpi_result_t SCPI_BatteryLevelGet(')
     if bat is None or not re.search(
@@ -249,6 +280,20 @@ MUTANTS = [
     ('S3 serviced with a power change pending', 'pwr',
      '    if (pData->powerState == STANDBY &&\n        pData->requestedPowerState == NO_CHANGE) {\n',
      '    if (pData->powerState == STANDBY) {\n'),
+    ('S11 waits with a power change pending', 'pwr',
+     '           pData->requestedPowerState == NO_CHANGE &&\n           !Streaming', '           !Streaming'),
+    ('S11 waits with a USB/SD stream enabled', 'pwr',
+     '           !Streaming_IsActiveOnNonWifiInterface() &&\n', ''),
+    ('S11 waits with a WiFi stream enabled', 'pwr',
+     ' &&\n           !Streaming_IsActiveOnWifiInterface();', ';'),
+    ('S11 no refusal before the wait', 'pwr',
+     'bool Power_StandbyHealthSample(void) {\n    if (!Power_HealthWaitAllowed()) {',
+     'bool Power_StandbyHealthSample(void) {\n    if (pData->powerState != STANDBY) {'),
+    ('S11 a waiter is not released by a power-up', 'pwr',
+     '        if (!Power_HealthWaitAllowed()) {\n            return false;\n        }\n', ''),
+    ('S11 Power_Up publishes the powered state first', 'pwr',
+     '    ADC_ReleaseHealthScanHold();\n\n    /* Wait for battery',
+     '    ADC_ReleaseHealthScanHold();\n    pData->powerState = POWERED_UP;\n\n    /* Wait for battery'),
     ('S5 BAT:LEVel? back to a bare -1', 'scpi',
      '                pct = Power_ChargePctFromVoltage(ADC_ConvertToVoltage(pVb));',
      '                pct = -1;'),
@@ -288,7 +333,7 @@ def main():
         print('#1485: ' + p)
     if probs:
         sys.exit(1)
-    print('#1485: standby health read wired (S1-S10)')
+    print('#1485: standby health read wired (S1-S11)')
 
 
 if __name__ == '__main__':

@@ -238,7 +238,8 @@ uint32_t Power_DownCount( void );
  * Waits at most ~1.5 s. Task context only (not an ISR, not the power task).
  * Returns true when a fresh sample is in BOARDDATA_AIN_LATEST; false when the
  * board is not in standby (the powered scan is live there), when a power
- * transition is pending, or when the scan or the wait failed.
+ * transition is pending or a stream is still enabled (both end the call at
+ * once, before or during the wait), or when the scan or the wait failed.
  */
 bool Power_StandbyHealthSample( void );
 

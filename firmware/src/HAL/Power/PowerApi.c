@@ -19,6 +19,7 @@
 #include "../../services/daqifi_settings.h"  // #454: load autoPowerOnUsb from NVM
 #include "../../services/sd_card_services/sd_card_manager.h"
 #include "../../services/SCPI/SCPIInterface.h"  // SCPI_StopStreamingForPowerDown
+#include "../../services/streaming.h"  // #1485: Streaming_IsActiveOn*Interface
 
 static void Power_FinishStreamingBeforeRailsOff(void);
 #include "driver/usb/usbhs/src/plib_usbhs_header.h"
@@ -477,8 +478,20 @@ static void Power_ServiceStandbyHealth(void) {
     taskEXIT_CRITICAL();
 }
 
+/* May a requester wait for a standby health sample? The wait blocks the
+ * caller, and on the USB task that stops the transmit pump, so it must never
+ * overlap a stream. STANDBY is published while a running stream is still being
+ * drained: the request covers a SCPI/button power-down, the stream check the
+ * critical-battery one, which posts no request. */
+static bool Power_HealthWaitAllowed(void) {
+    return pData->powerState == STANDBY &&
+           pData->requestedPowerState == NO_CHANGE &&
+           !Streaming_IsActiveOnNonWifiInterface() &&
+           !Streaming_IsActiveOnWifiInterface();
+}
+
 bool Power_StandbyHealthSample(void) {
-    if (pData->powerState != STANDBY) {
+    if (!Power_HealthWaitAllowed()) {
         return false;
     }
     taskENTER_CRITICAL();
@@ -494,6 +507,15 @@ bool Power_StandbyHealthSample(void) {
     }
     const TickType_t t0 = xTaskGetTickCount();
     while (sHealthGen == gen) {
+        /* Re-checked on every poll, so a power-up posted meanwhile releases
+         * this caller before a stream can start: STANDBY is left only through
+         * a posted request, which stays pending across Power_Up()'s 200 ms of
+         * delays, and a stream START refuses until Power_Up() has published
+         * the powered state. The request left in sHealthWanted is harmless:
+         * the power task refuses it outside STANDBY. */
+        if (!Power_HealthWaitAllowed()) {
+            return false;
+        }
         if ((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(POWER_HEALTH_WAIT_MS)) {
             LOG_E("[POWER] standby health read: not serviced within %u ms (#1485)",
                   (unsigned)POWER_HEALTH_WAIT_MS);
