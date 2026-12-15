@@ -67,10 +67,6 @@ void OcmpApi_Initialize(OcmpApi_id_t id) {
     }
 }
 
-/* #902: every branch of OcmpApi_Enable/_Disable clears IOLOCK before its RPnR
- * write. Only OC1 did; the other five units' remap was dropped whenever IOLOCK
- * happened to be set (latent since #762 removed the lock-set sites, live
- * before it). Each branch also re-locks SYSKEY, which OC1 had commented out. */
 /* #1544: a PWM's first period uses OCxR; OCxRS only reaches it when a period
  * ends (FRM DS61111E 16.3.3). Without this, a pin switched on after its duty
  * changed would send one period of the old duty. OCxR is read-only while the
@@ -82,6 +78,10 @@ void OcmpApi_Initialize(OcmpApi_id_t id) {
         }                                               \
     } while (0)
 
+/* #902: every branch of OcmpApi_Enable/_Disable clears IOLOCK before its RPnR
+ * write. Only OC1 did; the other five units' remap was dropped whenever IOLOCK
+ * happened to be set (latent since #762 removed the lock-set sites, live
+ * before it). Each branch also re-locks SYSKEY, which OC1 had commented out. */
 void OcmpApi_Enable(OcmpApi_id_t id, uint16_t portRemapPin) {
 
     switch (id) {

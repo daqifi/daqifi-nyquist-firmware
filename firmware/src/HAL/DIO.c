@@ -19,6 +19,7 @@
 #include "UserI2c/UserI2c.h"   // #15 Phase-0: PCA9516A hub-enable boot hygiene
 #include "Util/Logger.h"
 #include "DioProbe.h"
+#include "DioPwmMath.h"
 #include "Util/TestHooks.h"
 //! Pointer to the board configuration. It must be set in the initialization
 static tBoardConfig *gpBoardConfig;

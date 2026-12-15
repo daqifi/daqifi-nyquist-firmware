@@ -468,7 +468,7 @@ scpi_result_t SCPI_PWMChannelFrequencyGet(scpi_t * context){
 scpi_result_t SCPI_PWMChannelDUTYSet(scpi_t * context){
     
     uint32_t param1, param2;
-    DIORuntimeArray * pRunTimeDIOChannels;
+    const DIORuntimeArray * pRunTimeDIOChannels;
     if (!SCPI_ParamUInt32(context, &param1, TRUE))
     {
         return SCPI_RES_ERR;
