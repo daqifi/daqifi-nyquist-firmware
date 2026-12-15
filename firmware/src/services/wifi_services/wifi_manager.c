@@ -235,20 +235,6 @@ static bool wifiPowerSaveEnabled(void) {
 // calling HardReset/Deinit and read every tick from app_WifiTask.
 static volatile TickType_t gWifiReinitDeadlineTick = 0;
 
-// #1506: DEINITs owed by armed hard resets that have not yet RUN. The deadline
-// above cannot say this on its own: it expires on a timer at the top of
-// ProcessState, apart from the event queue, so a WifiTask held for 2 s can
-// clear it with the DEINIT still queued. Counted, not flagged, because arms
-// nest (HardResetImpl -> Iperf2_Stop -> iperf2's auto-reset arms again, and
-// each arm queues its own DEINIT). Incremented in ArmHardResetLocked,
-// released by a DEINIT that fails to queue and by the DEINIT handler's
-// completed branch -- never its BUSY re-queue. Changed only in a critical
-// section. gHardResetArmTick is the tick of the latest arm, for the
-// fallback in wifi_manager_IsHardResetPending.
-static volatile uint32_t gHardResetDeinitsOwed = 0;
-static volatile TickType_t gHardResetArmTick = 0;
-#define HARD_RESET_OWED_FALLBACK_MS 10000U
-
 // #663: TCP console idle-timeout deadline, in ticks. A connected client with
 // no RX or TX for this long is closed (connect-and-never-send DoS; #387/#560
 // listener-wedge class). Default 300 s — generous, since a legitimate headless
@@ -286,7 +272,6 @@ typedef enum {
     HARD_RESET_QUEUE_FAILED, // armed, but DEINIT could not be queued
 } hard_reset_result_t;
 static hard_reset_result_t HardResetImpl(void);
-static void ReleaseHardResetDeinit(void);  // #1506
 
 
 
@@ -2606,10 +2591,6 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 WDRV_WINC_GPIOResetAssert();         // RESET_N LOW
                 LOG_I("WiFi: WINC held in deep power-down (CHIP_EN low)");
             }
-            // #1506: the teardown has run -- sockets closed, WINC
-            // deinitialized -- so one owed DEINIT is paid. Only this completed
-            // branch releases; the BUSY branch above re-queued the same one.
-            ReleaseHardResetDeinit();
             break;
         case WIFI_MANAGER_EVENT_UDP_SOCKET_CONNECTED:
             SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_UDP_SOCKET_CONNECTED);
@@ -3388,42 +3369,6 @@ bool wifi_manager_HardReset(void) {
     return HardResetImpl() == HARD_RESET_QUEUED;
 }
 
-// #1506: true while an armed hard reset has not finished being destructive:
-// its deferred INIT is still pending (at least the 2 s settle), or a DEINIT
-// it queued has not run yet (see gHardResetDeinitsOwed). One critical section,
-// so the deadline and the count are read as the arm wrote them.
-//
-// Fallback: a DEINIT owed for HARD_RESET_OWED_FALLBACK_MS after the latest
-// arm is presumed lost (SendEvent's full-queue drain, or EXIT's queue reset,
-// can drop one), so the count is cleared and that is LOGGED -- a lost DEINIT is
-// a fault, and clearing it silently would hide it. Without the fallback a lost
-// DEINIT would refuse every session start until reboot.
-bool wifi_manager_IsHardResetPending(void) {
-    bool pending = false;
-    bool lost = false;
-    uint32_t owed = 0;
-    taskENTER_CRITICAL();
-    if (gWifiReinitDeadlineTick != 0) {
-        pending = true;
-    } else if (gHardResetDeinitsOwed != 0U) {
-        if ((TickType_t)(xTaskGetTickCount() - gHardResetArmTick) <
-            pdMS_TO_TICKS(HARD_RESET_OWED_FALLBACK_MS)) {
-            pending = true;
-        } else {
-            owed = gHardResetDeinitsOwed;
-            gHardResetDeinitsOwed = 0;
-            lost = true;
-        }
-    }
-    taskEXIT_CRITICAL();
-    if (lost) {
-        LOG_E("WiFi: %u hard-reset DEINIT(s) never ran in %u s; presumed "
-              "lost, cleared (#1506)", (unsigned)owed,
-              (unsigned)(HARD_RESET_OWED_FALLBACK_MS / 1000U));
-    }
-    return pending;
-}
-
 // #881: arm a hard reset, inside the caller's critical section. EVERY path
 // that arms the deferred INIT comes through here -- wifi_manager_HardReset()
 // (SCPI LAN:HRESet, the APPLY divert in ProcessState, iperf2's auto-reset on
@@ -3456,22 +3401,10 @@ static bool ArmHardResetLocked(void) {
     }
     gStateMachineContext.pWifiSettings->isEnabled = 0;
     gWifiReinitDeadlineTick = deadline;
-    gHardResetArmTick = xTaskGetTickCount();
-    gHardResetDeinitsOwed++;  // #1506: released when its DEINIT runs
     // Explicit teardown — release APPLY gate (#425).  Reverse store order.
     gApplyInProgressDeadlineTick = 0;
     gApplyInProgress = false;
     return true;
-}
-
-// #1506: release one owed DEINIT (see gHardResetDeinitsOwed). Never below 0:
-// a DEINIT from another source (wifi_manager_Deinit) owes nothing.
-static void ReleaseHardResetDeinit(void) {
-    taskENTER_CRITICAL();
-    if (gHardResetDeinitsOwed != 0U) {
-        gHardResetDeinitsOwed--;
-    }
-    taskEXIT_CRITICAL();
 }
 
 static hard_reset_result_t HardResetImpl(void) {
@@ -3492,11 +3425,7 @@ static hard_reset_result_t HardResetImpl(void) {
     }
     LOG_I("WiFi: hard reset (DEINIT -> REINIT in 2 s)");
     InvalidateStaLinkState();  // #517: same rationale as wifi_manager_Deinit
-    if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
-        ReleaseHardResetDeinit();  // #1506: this arm's DEINIT will never run
-        return HARD_RESET_QUEUE_FAILED;
-    }
-    return HARD_RESET_QUEUED;
+    return SendEvent(WIFI_MANAGER_EVENT_DEINIT) ? HARD_RESET_QUEUED : HARD_RESET_QUEUE_FAILED;
 }
 
 bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
@@ -3651,7 +3580,6 @@ static void MaybeResetWincForRxDone(void) {
     LOG_I("WiFi: hard reset for the WINC HIF layer (DEINIT -> REINIT in 2 s)");
     InvalidateStaLinkState();
     if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
-        ReleaseHardResetDeinit();  // #1506: this arm's DEINIT will never run
         LOG_E("WiFi: WINC reset for the HIF layer failed to queue");
     }
 }

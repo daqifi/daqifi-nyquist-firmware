@@ -148,13 +148,6 @@ void Iperf2_Stop(void);
 bool Iperf2_IsActive(void);
 
 /**
- * #1506: Iperf2_IsActive(), or a session end still between publishing IDLE
- * and arming its auto-reset. The session-start guard uses this, so that a run
- * ending on its own cannot let a stream start just before its WiFi reset.
- */
-bool Iperf2_IsBusy(void);
-
-/**
  * Snapshot the current stats — safe to call at any time.  Stats reflect
  * the most recent completed test until a new one starts.
  */

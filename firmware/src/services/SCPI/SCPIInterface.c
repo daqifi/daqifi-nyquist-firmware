@@ -2891,38 +2891,31 @@ static scpi_result_t SCPI_RefuseSessionStartBusy(scpi_t * context,
     return SCPI_RES_ERR;
 }
 
-/* #1506: no session starts while an iperf2 run is active, or while the WiFi
- * hard reset that ends one (Iperf2_Stop -> MaybeAutoReset, on by default)
- * -- or any other hard reset (LAN:HRESet, the APPLY divert, the HIF-layer
- * reset) -- is still pending. The mirror of Iperf2_RefuseIfStreaming, which
- * refuses every iperf2 start while a session is live; a session started under
- * either would have the reset's DEINIT close its sockets and reset the WINC.
+/* #1506: no session starts while an iperf2 run is active -- the mirror of
+ * Iperf2_RefuseIfStreaming, which refuses every iperf2 start while a session
+ * is live.
  *
  * CALL IT WITH THE SESSION-START CLAIM HELD. While it is held the #1358
  * dispatch gate refuses every SYST:WIFI:IPERF:* command (all untagged), and an
- * iperf2 command in its callback is counted in flight, so the claim is BUSY.
- * That leaves the ends no SCPI command drives -- a run completing on the
- * Iperf2 task, a HIF-layer reset on the WifiTask -- and the READ ORDER is what
- * covers them: Iperf2_IsBusy() reads the mode and then the count of ends still
- * between publishing IDLE and arming their reset, so "not busy" means any such
- * reset is armed already; wifi_manager_IsHardResetPending(), read after, then
- * holds until the deferred INIT is due AND every DEINIT an arm queued has run.
+ * iperf2 command already in its callback is counted in flight, so the claim is
+ * BUSY. No run can therefore begin between this read and the session arming.
+ *
+ * NOT COVERED: the end of a run. Iperf2_IsActive() reads false as soon as the
+ * run ends, but the WiFi hard reset that follows it (MaybeAutoReset, on by
+ * default) is queued and runs later on the WifiTask, so a session started in
+ * that short window can still lose its WiFi to the reset. The same holds for
+ * every other queued WiFi teardown (LAN:APPLY, LAN:HRESet, the HIF-layer
+ * reset).
  *
  * Every session, not only a WiFi one, so the pair is symmetric:
  * Iperf2_RefuseIfStreaming refuses whatever the interface, and an SD session
- * shares SPI4 with the WINC as well. The reset refusal lasts about 2 s after
- * the reset is armed (the deferred-INIT settle) -- an intended behaviour
- * change, documented in the wiki rows of the refused commands. */
-static bool SCPI_RefuseSessionStartIfWifiBusy(scpi_t * context, const char *what) {
-    if (Iperf2_IsBusy()) {
-        LOG_E("%.40s refused (#1506): an iperf2 run is active. "
-              "SYST:WIFI:IPERF:STOP first.", what);
-    } else if (wifi_manager_IsHardResetPending()) {
-        LOG_E("%.40s refused (#1506): a WiFi hard reset is pending. "
-              "Retry in a few seconds.", what);
-    } else {
+ * shares SPI4 with the WINC as well. */
+static bool SCPI_RefuseSessionStartIfIperf(scpi_t * context, const char *what) {
+    if (!Iperf2_IsActive()) {
         return false;
     }
+    LOG_E("%.40s refused (#1506): an iperf2 run is active. "
+          "SYST:WIFI:IPERF:STOP first.", what);
     SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     return true;
 }
@@ -3052,7 +3045,7 @@ static scpi_result_t SCPI_RunSessionStartClaimed(scpi_t * context,
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, what);
     }
-    if (SCPI_RefuseSessionStartIfWifiBusy(context, what)) {
+    if (SCPI_RefuseSessionStartIfIperf(context, what)) {
         Streaming_EndSessionStart();
         return SCPI_RES_ERR;
     }
@@ -7603,7 +7596,7 @@ static scpi_result_t SCPI_StartStreaming(scpi_t * context) {
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, "SYSTem:STReam:START");
     }
-    if (SCPI_RefuseSessionStartIfWifiBusy(context, "SYSTem:STReam:START")) {
+    if (SCPI_RefuseSessionStartIfIperf(context, "SYSTem:STReam:START")) {
         Streaming_EndSessionStart();
         return SCPI_RES_ERR;
     }
