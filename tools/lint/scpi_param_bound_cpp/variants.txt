@@ -20,6 +20,10 @@ variant debug = __DEBUG __MPLAB_DEBUGGER_PK4=1
 # with this defined (SCPIInterface.c, SCPI_SysLogTest).
 variant crash-hook = CRASH_RECORD_TEST_HOOK=1
 
+# The DIO timing build (a commented-out #define in BoardConfig.h): it changes
+# macros in DIO.h that app_freertos.c and streaming.c expand.
+variant dio-timing = DIO_TIMING_TEST=1
+
 # C++ guards in shared headers; this firmware is C only.
 never __cplusplus
 
@@ -53,3 +57,115 @@ never LOG_ONCE_COUNT
 
 # Logger.h:275, the same no-op #if on an enum constant.
 never LOG_SESSION_COUNT
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _POSIX_C_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _XOPEN_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _BSD_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _ISOC99_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _SVID_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never XOPEN_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __CC_ARM
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _CVI_
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _MPC_
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __C30__
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __AVR__
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _WIN32
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _WIN64
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __unix
+
+# libscpi's optional user config header (config.h); this firmware has none.
+never SCPI_USER_CONFIG
+
+# microrl's line-ending choices (config.h); the tree selects _ENDL_CRLF.
+never _ENDL_CR
+
+# microrl's line-ending choices (config.h); the tree selects _ENDL_CRLF.
+never _ENDL_LF
+
+# microrl's line-ending choices (config.h); the tree selects _ENDL_CRLF.
+never _ENDL_LFCR
+
+# Assembler-only branch of FreeRTOSConfig.h; only .c units are analysed.
+never __LANGUAGE_ASSEMBLY
+
+# Harmony SD-SPI option (drv_sdspi.c), not selected in this project.
+never DRV_SDSPI_ENABLE_WRITE_PROTECT_CHECK
+
+# WINC driver big-endian branch (socket.h); the PIC32MZ is little-endian.
+never _NM_BSP_BIG_END
+
+# Harmony debug-console option (sys_debug.h), not selected here.
+never SYS_DEBUG_USE_CONSOLE
+
+# The older spelling of configTICK_TYPE_WIDTH_IN_BITS, which is the one set.
+never configUSE_16_BIT_TICKS
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configTLS_BLOCK_TYPE
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configINIT_TLS_BLOCK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configSET_TLS_BLOCK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configDEINIT_TLS_BLOCK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portSET_INTERRUPT_MASK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portCLEAR_INTERRUPT_MASK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portENTER_CRITICAL_FROM_ISR
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portEXIT_CRITICAL_FROM_ISR
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portGET_RUN_TIME_COUNTER_VALUE
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portALT_GET_RUN_TIME_COUNTER_VALUE
+
+# An Armv8-M port macro (task.h); this is a MIPS port.
+never portARMV8M_MINOR_VERSION

@@ -258,15 +258,15 @@ static scpi_result_t Un(scpi_t *context) { Elsewhere(context); return 0; }
        not p and r["UN"][0] == 1, p)
 
     # ---- audit r1 of the AST checker: what it simplifies, it must prove -----
-    def both(name, rows, red, red_text, green, green_bound=1):
+    def both(name, rows, red, red_text, green, green_bound=1, rnd="r1"):
         """`red` must fail with `red_text`; its twin `green` must pass."""
         try:
             _r, p = run(red, rows[0])
         except A.Refused as exc:
             p = [str(exc)]
-        ck("r1: %s" % name, has(p, red_text), p)
+        ck("%s: %s" % (rnd, name), has(p, red_text), p)
         r, p = run(green, rows[1])
-        ck("r1: ...green twin: %s" % name,
+        ck("%s: ...green twin: %s" % (rnd, name),
            not p and r["X"][0] == green_bound, p)
 
     def cb(body, pre=""):
@@ -281,7 +281,7 @@ static scpi_result_t Un(scpi_t *context) { Elsewhere(context); return 0; }
          cb('    int n = 0;\nagain:\n%s\n    if (++n < 3) __asm__ goto '
             '("b %%l0" : : : : again);' % read), "asm goto",
          cb('    int n = 0;\n%s\n    __asm__ volatile ("nop" : "=r" (n) '
-            ': "r" ((int) (n)));' % read))
+            ': "r" ((int) n));' % read))
     both("a read in an asm operand is refused", (row(0), row(1)),
          cb('    __asm__ volatile ("" : : "r" '
             '(SCPI_Parameter(context, NULL, 1)));'),
@@ -375,11 +375,198 @@ static scpi_result_t Un(scpi_t *context) { Elsewhere(context); return 0; }
                              variants=({"dbg": ["DBG=1"]}, set()),
                              confs={"c%d" % k: (us, [tmp], [m])
                                     for k, m in enumerate(order)}, cwd=tmp)
-            ck("r1: a variant reuses only its OWN configuration's base text "
+            ck("r1: each configuration is analysed with its own macros "
                "(%s first)" % order[0], r["X"][0] == 2 and
                has(p, "can read 2"), (r["X"], p))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+    # ---- audit r2, and the construct list drawn up after it ----------------
+    def two(name, rows, red, red_text, green, green_bound=1):
+        both(name, rows, red, red_text, green, green_bound, "r2")
+
+    for how, callee in (("parenthesised", "(SCPI_Parameter)"),
+                        ("dereferenced", "(*SCPI_Parameter)"),
+                        ("indexed", "fns[0]")):
+        two("a %s callee in an asm operand is refused" % how,
+            (row(0), row(1)),
+            cb('    __asm__ volatile ("" : : "r" (%s(context, NULL, 1)));'
+               % callee), "parenthesised or indexed callee",
+            cb('    int v = SCPI_Parameter(context, NULL, 1);\n'
+               '    __asm__ volatile ("" : [o] "=r" (v) : "0" (v));'))
+    two("a command reaching a helper as its parameter is refused",
+        (row(1), row(1)),
+        cb("    Run(Get(), context);\n" + read,
+           "const scpi_command_t *Get(void);\n"
+           "static int Run(const scpi_command_t *cmd, scpi_t *c) {\n"
+           "    scpi_t *alias = c;\n    return cmd->callback(alias);\n}\n"),
+        "uses a command's `callback` other than by comparing it",
+        cb("    Run(Get(), context);\n" + read,
+           "const scpi_command_t *Get(void);\n"
+           "static int Run(const scpi_command_t *cmd, scpi_t *c) {\n"
+           "    return cmd->callback == NULL;\n}\n"))
+    two("a read in a parameter's array bound is counted", (row(0), row(1)),
+        cb("    int a[4];\n    H(context, a);",
+           "static void H(scpi_t *c, int a[1 + SCPI_Parameter(c, 0, 1)]) "
+           "{ }\n"), "can read 1",
+        cb("    int a[4];\n    H(context, a);",
+           "static void H(scpi_t *c, int a[1 + SCPI_Parameter(c, 0, 1)]) "
+           "{ }\n"))
+    again = ("#define NDEBUG\n#include <assert.h>\n#undef NDEBUG\n"
+             "#include <assert.h>\n")
+    two("assert is redefined at every include", (row(0), row(1)),
+        cb("    assert(SCPI_Parameter(context, NULL, 1));", again),
+        "can read 1",
+        cb("    assert(SCPI_Parameter(context, NULL, 1));", again))
+    # A reader named in text the cleaner drops, with nothing that looks like
+    # a call. The green twin drops the same construct without the name.
+    for how, pre, body in (
+            ("an alias attribute", "int Al(void *c, void *p, int m) "
+             '__attribute__((alias("SCPI_" "%s")));\n', ""),
+            ("#pragma weak", "#pragma weak Al = SCPI_%s\n", ""),
+            ("an asm template", "", '    __asm__ volatile ("jal SCPI_%s");\n'),
+            ("an asm operand", "", '    void *f;\n    __asm__ volatile ("" : '
+             '"=r" (f) : "0" (SCPI_%s));\n')):
+        def fill(word):
+            return cb((body % word if body else "") + read,
+                      pre % word if pre else "")
+        two("a reader named in %s is refused" % how, (row(1), row(1)),
+            fill("Parameter"), "names the reader SCPI_Parameter in an",
+            fill("Other"))
+    two("a read in a statement expression is counted, in a loop too",
+        (row(1), row(1)),
+        cb("    int v = ({ while (more()) { SCPI_Parameter(context, NULL, 1);"
+           " } 1; });", "int more(void);\n"), "in a loop",
+        cb("    int v = ({ SCPI_Parameter(context, NULL, 1); });"))
+    two("setjmp is refused", (row(1), row(1)),
+        cb("    setjmp(buf);\n" + read, "int setjmp(int *b);\n"
+           "static int buf[8];\n"), "a jump the bound cannot follow",
+        cb("    other(buf);\n" + read, "int other(int *b);\n"
+           "static int buf[8];\n"))
+    store = ("static scpi_t *saved;\n"
+             "static void Help(scpi_t *c) { SCPI_Parameter(c, NULL, 1); }\n")
+    two("a read through a stored context, via a helper, is refused",
+        (row(0), row(1)),
+        cb("    saved = context;", store +
+           "void Task(void) { Help(saved); }\n"),
+        "that is not its own context; a read through a stored context",
+        cb("    saved = context;\n    Help(context);", store +
+           "void Task(void) { }\n"))
+    two("the offset of a command's callback is refused", (row(1), row(1)),
+        cb("    int o = offsetof(scpi_command_t, callback);\n" + read,
+           "#include <stddef.h>\n"), "takes the offset of a command's",
+        cb("    int o = offsetof(scpi_command_t, tag);\n" + read,
+           "#include <stddef.h>\n"))
+    for how, bad in (
+            ("_Generic", "    int v = _Generic(1, int: 1, default: 2);"),
+            ("a computed goto", "    void *p = &&l;\n    goto *p;\nl: ;"),
+            ("a nested function", "    int n(void) { return 1; }"),
+            ("a case range", "    switch (1) { case 1 ... 3: break; }"),
+            ("__label__", "    __label__ l;\nl: ;"),
+            ("__auto_type", "    __auto_type v = 1;")):
+        try:
+            _r, p = run(cb(bad + "\n" + read), row(1))
+        except A.Refused as exc:
+            p = [str(exc)]
+        ck("r2: %s is refused, not guessed" % how,
+           has(p, "does not parse as C"), p)
+    keep = A._KNOWN_NODES
+    A._KNOWN_NODES = keep - {"Switch"}
+    try:
+        _r, p = run(cb("    switch (1) { default: break; }\n" + read), row(1))
+    except A.Refused as exc:
+        p = [str(exc)]
+    finally:
+        A._KNOWN_NODES = keep
+    ck("r2: an AST node the model does not know is refused",
+       has(p, "a Switch node, which the model does not know"), p)
+    for how, old, new, text in (
+            ("mixing named and positional members", ", .tag = SCPI_MAXP(1)}",
+             ", SCPI_MAXP(1)}", "mixing named and positional"),
+            ("with a member the model does not know",
+             ", .tag = SCPI_MAXP(1)}", ", .tag = SCPI_MAXP(1), .more = 1}",
+             "a row member other than")):
+        src = unit(cb(read), row(1))
+        try:
+            _r, p = A.run_texts({
+                "scpi.h": HEADER, "services/SCPI/SCPIGateValue.h": GATE,
+                "services/SCPI/SCPIInterface.c": src.replace(old, new)})
+        except A.Refused as exc:
+            p = [str(exc)]
+        ck("r2: a row %s is refused" % how,
+           src.count(old) == 1 and has(p, text), p)
+    r, p = run(cb(read), row(1), extra={"other.c": '#include "gone.h"\n'})
+    ck("r2: a unit that does not preprocess fails the check, whatever it "
+       "names", has(p, "other.c: the preprocessor failed"), p)
+
+    # A variant's macro reached only through a configuration macro's value,
+    # or through a pasted name, changes no source text that names it.
+    for how, cond, conf in (
+            ("another macro's value", "ENABLE_HOOK", "ENABLE_HOOK=THE_HOOK"),
+            ("a pasted name", "JOIN(THE_, HOOK)", "BOARD=1")):
+        tmp = tempfile.mkdtemp(prefix="scpi_param_bound_ast_")
+        try:
+            files = {
+                "scpi.h": HEADER, "services/SCPI/SCPIGateValue.h": GATE,
+                "services/SCPI/SCPIInterface.c": unit(
+                    "#define JOIN2(a, b) a##b\n#define JOIN(a, b) "
+                    "JOIN2(a, b)\n" + cb("#if %s\n%s\n#endif"
+                                         % (cond, read)), row(0))}
+            for rel, text in files.items():
+                path = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            r, p, _u = A.run(lists=({}, {}, {}),
+                             variants=({"v": ["THE_HOOK=1"]}, set()),
+                             confs={"c": (["services/SCPI/SCPIInterface.c"],
+                                          [tmp], [conf])}, cwd=tmp)
+            ck("r2: a variant macro reached through %s is analysed" % how,
+               r["X"][0] == 1 and has(p, "can read 1"), (r["X"], p))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # Project flags the analysis does not pass on are refused.
+    def project(conf_extra="", item=""):
+        return ('<r>' + "".join("<itemPath>../src/u%d.c</itemPath>" % k
+                                for k in range(60)) +
+                '<conf name="c"><C32><property key="extra-include-directories"'
+                ' value="../src"/><property key="preprocessor-macros" '
+                'value="A;B"/>%s</C32>%s</conf></r>' % (conf_extra, item))
+
+    def own(inner, path="../src/u1.c"):
+        return '<item path="%s" ex="false"><C32>%s</C32></item>' % (path,
+                                                                   inner)
+    same = ('<property key="extra-include-directories" value="../src"/>'
+            '<property key="preprocessor-macros" value="A;B"/>')
+    for how, xml, text in (
+            ("no override", project(), None),
+            ("a file repeating the flags, plus a warning", project(
+                "", own(same + '<appendMe value="-Wno-error=x"/>')), None),
+            ("a file with its own macros", project("", own(
+                same.replace("A;B", "A;HOOK"))), "its own preprocessor"),
+            ("a file with -D in its options", project("", own(
+                same + '<appendMe value="-DHOOK"/>')), "-DHOOK"),
+            ("a configuration with -include", project(
+                '<appendMe value="-include x.h"/>'), "-include"),
+            ("-Wp, which passes a -D", project(
+                '<appendMe value="-Wp,-DHOOK"/>'), "-Wp,-DHOOK"),
+            ("a C++ unit", project().replace("u2.c", "u2.cpp"), "u2.cpp")):
+        tmp = tempfile.mkdtemp(prefix="scpi_param_bound_ast_")
+        try:
+            d = os.path.join(tmp, "firmware", "daqifi.X", "nbproject")
+            os.makedirs(d)
+            with open(os.path.join(d, "configurations.xml"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(xml)
+            try:
+                got = "read %d units" % len(A.configurations(tmp)["c"][0])
+            except A.Refused as exc:
+                got = str(exc)
+            ck("r2: project flags: %s" % how,
+               got == "read 60 units" if text is None else text in got, got)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     # ---- build variants and the drift guard (variants.txt) -----------------
     hook = """
@@ -407,6 +594,28 @@ static scpi_result_t Hk(scpi_t *context) {
                extra={"services/SCPI/opts.h": "#define DEFINED_HERE 1\n"})
     ck("drift: a macro the tree defines somewhere is accounted for "
        "(no drift finding)", not has(p, "tests DEFINED_HERE"), p)
+
+    for how, opts, cond, want in (
+            ("through another macro's value", "#define OPT_A UNKNOWN_HOOK\n",
+             "#if OPT_A", "tests UNKNOWN_HOOK"),
+            ("through a pasted name", "#define OPT_A P(UNKNOWN_, HOOK)\n"
+             "#define P(a, b) a##b\n", "#if OPT_A", "P (pastes a name)"),
+            ("that decides whether a tested macro is defined",
+             "#ifdef UNKNOWN_HOOK\n#define OPT_A 1\n#endif\n",
+             "#ifdef OPT_A", "tests UNKNOWN_HOOK"),
+            ("that decides what a macro around a read expands to",
+             "#ifdef UNKNOWN_HOOK\n#define RUN(x) x\n#else\n"
+             "#define RUN(x)\n#endif\n", "RUN(SCPI_Parameter(context, 0, 1);)"
+             "\n#if 0", "tests UNKNOWN_HOOK")):
+        r, p = run('#include "opts.h"\n' + cb(cond + "\n" + read +
+                                             "\n#endif"), row(0),
+                   extra={"opts.h": opts})
+        ck("r2: drift: an unknown macro %s is found" % how, has(p, want), p)
+        r, p = run('#include "opts.h"\n' + cb(cond + "\n" + read +
+                                             "\n#endif"), row(0),
+                   extra={"opts.h": opts}, variants=({}, {"UNKNOWN_HOOK"}))
+        ck("r2: ...listed as never built, it is accounted for",
+           not has(p, "tests UNKNOWN_HOOK"), p)
 
     # ---- the committed variants file parses, every entry with a reason ------
     v, nv = A.read_variants()

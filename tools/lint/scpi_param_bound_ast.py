@@ -24,8 +24,8 @@ This checker removes the class instead of chasing it:
      uses, evaluated from the expanded initializer as C evaluates it, so an
      octal or an OR of two SCPI_MAXPs reads exactly as the device reads it.
 
-Anything pycparser cannot parse (a computed `goto *p`, a statement expression,
-any GNU syntax the cleaner does not remove) makes that unit fail to parse, and
+Anything pycparser cannot parse (a computed `goto *p`, a nested function,
+_Generic, any GNU syntax the cleaner does not remove) makes that unit fail to parse, and
 a unit that fails to parse while it names anything SCPI-relevant FAILS the
 check. Fail-closed, not lenient.
 
@@ -127,8 +127,12 @@ def configurations(repo=REPO):
     root = ET.parse(path).getroot()
     every = set()
     for ip in root.iter("itemPath"):
-        if ip.text and ip.text.endswith(".c"):
-            every.add(ip.text.strip())
+        path = (ip.text or "").strip()
+        if path.endswith(".c"):
+            every.add(path)
+        elif re.search(r"\.(?:cpp|cc|cxx|c\+\+|C|i)$", path):
+            raise Refused("configurations.xml compiles %s; only .c units are "
+                          "analysed" % path)
     if len(every) < 50:
         raise Refused("configurations.xml lists only %d compiled .c files"
                       % len(every))
@@ -150,6 +154,7 @@ def configurations(repo=REPO):
         if incs is None or macros is None:
             raise Refused("configuration %s has no C32 include/macro settings"
                           % name)
+        _refuse_other_flags(name, conf, incs, macros)
         # The generated makefile passes -DXPRJ_<conf>=$(CND_CONF).
         macros = macros + ["XPRJ_%s=%s" % (name, name)]
         out[name] = (sorted(every - excluded), incs, macros)
@@ -187,6 +192,46 @@ def preprocess(unit, incs, macros, mode="host", cwd=PROJECT, text=None):
         raise Refused("%s: the preprocessor failed: %s" % (
             unit, (msg or p.stderr.splitlines() or ["?"])[0][:200]))
     return p.stdout
+
+
+def _refuse_other_flags(name, conf, incs, macros):
+    """Refuse a setting that could change what the preprocessor sees and that
+    configurations() does not pass on: free-form compiler options other than
+    warnings, the common include path, or a .c file whose own macros or
+    include path differ from its configuration's."""
+    def odd(tool):
+        out = []
+        for x in tool.iter():
+            if x.tag == "appendMe":
+                opts = (x.get("value") or "") + " " + (x.text or "")
+                out += [o for o in opts.split()
+                        if not re.match(r"-W(?![pal],)", o)]
+            elif x.tag == "property" and x.get("value") and x.get("key") in (
+                    "common-include-directories", "undefine-macros"):
+                out.append("%s=%s" % (x.get("key"), x.get("value")))
+        return out
+    for tool in conf:
+        if tool.tag in ("C32", "C32Global") and odd(tool):
+            raise Refused("configuration %s passes %s, which the analysis "
+                          "does not model" % (name, " ".join(odd(tool))))
+    want = {"extra-include-directories": incs, "preprocessor-macros": macros}
+    for item in conf.iter("item"):
+        if not (item.get("path") or "").endswith(".c") or \
+                item.get("ex") == "true":
+            continue
+        for tool in item:
+            if tool.tag not in ("C32", "C32Global"):
+                continue
+            bad = odd(tool)
+            for p in tool.iter("property"):
+                if p.get("key") in want and [
+                        s for s in (p.get("value") or "").split(";") if s] != \
+                        want[p.get("key")]:
+                    bad.append("its own " + p.get("key"))
+            if bad:
+                raise Refused("configuration %s compiles %s with %s, which "
+                              "the analysis does not model"
+                              % (name, item.get("path"), " ".join(bad)))
 
 
 # ---------------------------------------------------------------------------
@@ -237,27 +282,42 @@ _NOT_A_CALL = frozenset(("sizeof", "_Alignof", "__alignof__", "__alignof",
 
 
 def _refuse_evaluated(what, toks):
-    """Refuse when dropped text could run C that reads a parameter: a name
-    followed by `(`, which is every call (one through a pointer needs a
-    reader's address, refused elsewhere). An attribute's arguments are
-    constants, except cleanup(fn), which runs fn at scope exit."""
-    toks = [t for k, t in toks if k not in ("ws", "nl", "marker", "str",
-                                            "chr")]
+    """Refuse when dropped text could run C that reads a parameter. Every call
+    is `(` after the end of an operand: a name, or the `)` or `]` that closes
+    `(f)`, `(*p)` or `a[i]`. A cast of a parenthesised operand looks the same
+    and is refused too. An attribute's arguments are constants, except
+    cleanup(fn), which runs fn at scope exit."""
+    toks = [t for k, t in toks if k not in ("ws", "nl", "marker")]
     if what.startswith("__attribute"):
         if "cleanup" in toks or "__cleanup__" in toks:
             raise Refused("a cleanup attribute runs a function the parser "
                           "would not see")
         return
     for a, b in zip(toks, toks[1:]):
-        if b == "(" and _IDENT.fullmatch(a) and a not in _NOT_A_CALL:
+        if b == "(" and (a in (")", "]") or (
+                _IDENT.fullmatch(a) and a not in _NOT_A_CALL)):
             raise Refused("%s contains a call to %s, which the parser would "
-                          "not see" % (what, a))
+                          "not see" % (what, a if a not in (")", "]") else
+                                       "a parenthesised or indexed callee"))
 
 
-def clean(text):
+def _words(text):
+    """Every identifier-like word in `text`, inside string literals too, with
+    adjacent literals joined as the compiler joins them."""
+    return set(_IDENT.findall(re.sub(r'"\s*"', "", text)))
+
+
+def clean(text, dropped=None):
     """`text` with the GNU-only syntax above removed, line count kept (a
-    removed span leaves its newlines), and #pragma lines blanked."""
+    removed span leaves its newlines), and #pragma lines blanked. `dropped`,
+    a set, collects every word removed, for Graph.global_problems(): an
+    attribute, a pragma or an asm template can name a reader without calling
+    it (`alias("SCPI_Parameter")`, `#pragma weak f = One`, `"jal One"`)."""
     toks = [(m.lastgroup, m.group(0)) for m in _TOKEN.finditer(text)]
+    dropped = dropped if dropped is not None else set()
+
+    def note(a, b):
+        dropped.update(_words("".join(t for _k, t in toks[a:b])))
     out, i, n = [], 0, len(toks)
 
     def skip_parens(j):
@@ -288,7 +348,10 @@ def clean(text):
     while i < n:
         k, t = toks[i]
         if k == "marker":
-            out.append("" if re.match(r"[ \t]*#[ \t]*pragma\b", t) else t)
+            if re.match(r"[ \t]*#[ \t]*pragma\b", t):
+                note(i, i + 1)
+                t = ""
+            out.append(t)
             i += 1
             continue
         if k != "id":
@@ -311,6 +374,7 @@ def clean(text):
             if any(x[1] == "goto" for x in toks[i + 1:j]):
                 raise Refused("asm goto is a branch the parser would not see")
             _refuse_evaluated(t, toks[j:end])
+            note(j, end)
             out.append("\n" * nls)
             i = end
             continue
@@ -322,6 +386,7 @@ def clean(text):
                 i += 1
                 continue
             _refuse_evaluated(t, toks[i + 1:end])
+            note(i + 1, end)
             out.append(("0" if t in _ZERO_WITH_PARENS else
                         _OPAQUE_TYPE if t in _TYPEOF else "") + "\n" * nls)
             i = end
@@ -331,10 +396,30 @@ def clean(text):
     return "".join(out)
 
 
-def parse(text, name):
+# Every AST node the model was written against. Another one (a newer pycparser
+# growing _Generic, say) is refused, never walked past as if understood.
+_KNOWN_NODES = frozenset("""
+    Alignas ArrayDecl ArrayRef Assignment BinaryOp Break Case Cast Compound
+    CompoundLiteral Constant Continue Decl DeclList Default DoWhile
+    EllipsisParam EmptyStatement Enum Enumerator EnumeratorList ExprList
+    FileAST For FuncCall FuncDecl FuncDef Goto ID IdentifierType If InitList
+    Label NamedInitializer ParamList PtrDecl Return StaticAssert Struct
+    StructRef Switch TernaryOp TypeDecl Typedef Typename UnaryOp Union While
+    """.split())
+
+
+def parse(text, name, dropped=None):
     """pycparser AST of cleaned text, or Refused naming where it stopped."""
     try:
-        return pycparser.c_parser.CParser().parse(clean(text), name)
+        ast = pycparser.c_parser.CParser().parse(clean(text, dropped), name)
+        todo = [ast]
+        while todo:
+            n = todo.pop()
+            if type(n).__name__ not in _KNOWN_NODES:
+                raise Refused("a %s node, which the model does not know (%s)"
+                              % (type(n).__name__, n.coord))
+            todo += [c for _nm, c in n.children()]
+        return ast
     except Refused as exc:
         raise Refused("%s cannot be analysed: %s" % (name, exc))
     except pycparser.c_parser.ParseError as exc:
@@ -409,7 +494,9 @@ class Func(object):
             order.append(n)
             for _name, c in n.children():
                 visit(c, n)
-        visit(self.node.body, None)
+        # The whole definition: a parameter's array bound is evaluated on
+        # entry, and a parameter's type is how a command reaches a helper.
+        visit(self.node, None)
         self.index = {id(n): k for k, n in enumerate(order)}
         last = {}
 
@@ -448,10 +535,6 @@ class Func(object):
         self.ids = [n for n in order if isinstance(n, c_ast.ID)]
         self.calls = [n for n in order if isinstance(n, c_ast.FuncCall)]
         self.fields = [n for n in order if isinstance(n, c_ast.StructRef)]
-        self.typenames = set()
-        for n in order:
-            if isinstance(n, c_ast.IdentifierType):
-                self.typenames.update(n.names)
 
     def in_loop(self, n):
         k = self.index[id(n)]
@@ -466,6 +549,12 @@ class Func(object):
             for f in self.fields)
 
 
+# A read before a jump back would run again, with no loop to show for it.
+_JUMPS = frozenset("""setjmp _setjmp sigsetjmp __sigsetjmp longjmp _longjmp
+    siglongjmp __builtin_setjmp __builtin_longjmp getcontext setcontext
+    swapcontext makecontext""".split())
+
+
 def _args(call):
     return list(call.args.exprs) if call.args is not None else []
 
@@ -478,8 +567,9 @@ def _callee_id(call):
 # the graph and the bound -- scpi_param_bound.Graph's model, on an AST
 # ---------------------------------------------------------------------------
 class Graph(object):
-    def __init__(self, funcs, file_scope, addr_ok):
+    def __init__(self, funcs, file_scope, addr_ok, dropped=()):
         self.defs = {}
+        self.dropped = list(dropped)        # [(unit, words the cleaner cut)]
         for f in funcs:
             self.defs.setdefault(f.name, []).append(f)
         self.file_scope = file_scope        # [(unit, [ID nodes], table ids)]
@@ -517,6 +607,14 @@ class Graph(object):
                 if hit:
                     self.readers.add(fn)
                     changed = True
+        # Readers that reach SCPI_Parameter WITHOUT going through the
+        # dispatcher: these read the parameters of the command in progress.
+        self.direct, size = {PRIMITIVE}, 0
+        while size != len(self.direct):
+            size = len(self.direct)
+            self.direct |= {fn for fn, nl in names.items()
+                            if fn != DISPATCHER and
+                            any(ns & self.direct for ns in nl)}
 
     def _propagate(self):
         """A parameter is a context where some caller passes one of ITS
@@ -735,6 +833,15 @@ class Graph(object):
                                 "%s: %s() calls SCPI_Parameter with a first "
                                 "argument that is not its scpi_t* context; the "
                                 "bound cannot follow that read" % (c.coord, fn))
+                    if g != PRIMITIVE and g in self.direct and any(
+                            k < len(argv) and not (
+                                isinstance(argv[k], c_ast.ID) and
+                                argv[k].name in f.ctx)
+                            for k in self.ctx_positions(g)):
+                        problems.append(
+                            "%s: %s gives the reader %s a scpi_t* that is not "
+                            "its own context; a read through a stored context "
+                            "is counted against no command" % (c.coord, fn, g))
                     for k, a in enumerate(argv):
                         if isinstance(a, c_ast.ID) and \
                                 a.name in self.readers and \
@@ -748,6 +855,18 @@ class Graph(object):
                         problems.append(
                             "%s: %s calls a `callback` member with its scpi_t* "
                             "context -- a dispatch the bound cannot follow"
+                            % (c.coord, fn))
+                for n in sorted(f.names() & _JUMPS):
+                    problems.append("%s: %s uses %s, a jump the bound cannot "
+                                    "follow" % (f.coord, fn, n))
+                for c in f.calls:
+                    if _callee_id(c) == "offsetof" and any(
+                            isinstance(i, c_ast.ID) and i.name == "callback"
+                            for a in _args(c) for i in (a, getattr(
+                                a, "field", None))):
+                        problems.append(
+                            "%s: %s takes the offset of a command's `callback`"
+                            "; a call through it could not be followed"
                             % (c.coord, fn))
                 for i in f.ids:
                     if id(i) in handled:
@@ -766,8 +885,6 @@ class Graph(object):
                         "count. Review it and list `%s` in "
                         "scpi_param_bound-addr.txt with a reason"
                         % (i.coord, fn, i.name, key))
-                if not (TABLE_TOKENS & (f.names() | f.typenames)):
-                    continue
                 for s in f.fields:
                     if s.field.name != "callback":
                         continue
@@ -782,6 +899,12 @@ class Graph(object):
                         "%s: %s uses a command's `callback` other than by "
                         "comparing it; a call through a copy could read "
                         "parameters the bound does not count" % (s.coord, fn))
+        for unit, words in self.dropped:
+            for w in sorted(words & (self.readers | {PRIMITIVE, DISPATCHER})):
+                problems.append(
+                    "%s names the reader %s in an attribute, pragma, asm or "
+                    "typeof, which the parser does not see; an alias or a "
+                    "call there would be missed" % (unit, w))
         for unit, ids in self.file_scope:
             for i, in_table in ids:
                 if (i.name in self.readers or i.name == PRIMITIVE) and \
@@ -879,12 +1002,20 @@ def table_rows(ast, maxp):
             raise Refused("%s: a row that is not a braced initializer (%s)"
                           % (TABLE_NAME, el.coord))
         fields = {}
+        named = [isinstance(x, c_ast.NamedInitializer) for x in el.exprs]
+        if any(named) and not all(named):
+            # After `.callback = f`, a bare value is the NEXT member.
+            raise Refused("%s: a row mixing named and positional members (%s)"
+                          % (TABLE_NAME, el.coord))
         for k, x in enumerate(el.exprs):
             if isinstance(x, c_ast.NamedInitializer) and \
                     len(x.name) == 1 and isinstance(x.name[0], c_ast.ID):
                 fields[x.name[0].name] = x.expr
             else:
                 fields[("pattern", "callback", "tag")[k] if k < 3 else k] = x
+        if set(fields) - {"pattern", "callback", "tag"}:
+            raise Refused("%s: a row member other than pattern, callback and "
+                          "tag (%s)" % (TABLE_NAME, el.coord))
         pat = fields.get("pattern")
         while isinstance(pat, c_ast.Cast):
             pat = pat.expr      # `(void *)0`, or `(const char *)"TEST"`
@@ -958,25 +1089,32 @@ class Units(object):
 
     def __init__(self):
         self.text, self.tokens, self.ast, self.fail = {}, {}, {}, {}
+        self.looked = {}        # {configuration: (units, functions, calls,
+        #                         file-scope names, words in dropped text)}
+        self.dropped = {}       # {unit: words the cleaner cut out of it}
+        self.stats = {}         # what was really looked at, for the report
         # Parses keyed by the TEXT: configurations differing only in a macro
         # no unit reads preprocess to identical text, parsed once.
         self._by_text = {}
 
     def add(self, unit, text):
         self.text[unit] = text
-        body = re.sub(r'"(?:\\.|[^"\\\n])*"', '""',
-                      re.sub(r"^[ \t]*#[^\n]*", "", text, flags=re.M))
-        self.tokens[unit] = set(_IDENT.findall(body))
+        # Words inside strings and pragmas count: an alias or an asm template
+        # can be a unit's only mention of a reader.
+        self.tokens[unit] = _words(re.sub(
+            r"^[ \t]*#(?![ \t]*pragma\b)[^\n]*", "", text, flags=re.M))
 
     def parsed(self, unit):
         if unit not in self.ast and unit not in self.fail:
             h = hashlib.sha256(self.text[unit].encode("latin-1")).hexdigest()
             if h not in self._by_text:
+                cut = set()
                 try:
-                    self._by_text[h] = (parse(self.text[unit], unit[0]), None)
+                    self._by_text[h] = (parse(self.text[unit], unit[0], cut),
+                                        None, cut)
                 except Refused as exc:
-                    self._by_text[h] = (None, str(exc))
-            ast, why = self._by_text[h]
+                    self._by_text[h] = (None, str(exc), cut)
+            ast, why, self.dropped[unit] = self._by_text[h]
             if ast is not None:
                 self.ast[unit] = ast
             else:
@@ -1005,7 +1143,9 @@ def analyse(units, members, addr_ok):
                 if isinstance(e, c_ast.FuncDef):
                     funcs.append(Func(u, e, typedefs))
             file_scope.append((u, _table_ids(ast)))
-        graph = Graph(funcs, file_scope, addr_ok)
+        graph = Graph(funcs, file_scope, addr_ok,
+                      [(u[0], units.dropped.get(u, set()))
+                       for u in sorted(chosen)])
         # Compute every reader's bound once, so `wanted` is complete.
         for fn in sorted(graph.readers):
             graph.bound(fn)
@@ -1047,19 +1187,20 @@ def conf_result(units, members, incs, macros, mode, addr_ok, name, result,
     returns its problems."""
     problems = []
     shift, field, limit = maxp_encoding(incs, macros, mode, cwd)
-    # A unit that did not even preprocess: fail-closed if its source names
-    # SCPI code; otherwise it is outside the graph.
+    # A unit that did not even preprocess could hold anything.
     for k in sorted(members):
         if k in units.fail and not units.text[k]:
-            path = k[0] if os.path.isabs(k[0]) else os.path.join(cwd, k[0])
-            with open(path, encoding="latin-1", errors="replace") as fh:
-                src = fh.read()
-            if SEED.search(src):
-                problems.append("[%s] %s" % (name, units.fail[k]))
+            problems.append("[%s] %s" % (name, units.fail[k]))
     graph, chosen, probs = analyse(units, members, addr_ok)
     if readers_out is not None:
         readers_out.update(graph.readers)
     problems += ["[%s] %s" % (name, p) for p in probs]
+    units.looked[name] = (
+        len([u for u in chosen if units.parsed(u) is not None]),
+        sum(len(fs) for fs in graph.defs.values()),
+        sum(len(f.calls) for fs in graph.defs.values() for f in fs),
+        sum(len(ids) for _u, ids in graph.file_scope),
+        sum(len(words) for _u, words in graph.dropped))
     gp, used = graph.global_problems()
     problems += ["[%s] %s" % (name, p) for p in gp]
     for k in sorted(set(addr_ok) - used):
@@ -1145,9 +1286,34 @@ _IF_LINE = re.compile(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif)\b([^\n]*)",
                       re.M)
 
 
-def untested_macros(files, known):
-    """{macro: [file]} for identifiers an #if/#ifdef/#elif in `files` tests
-    that are not in `known` (comments and literals masked first)."""
+_DEFINED_OP = re.compile(r"\bdefined\b\s*\(?\s*\w+\s*\)?")
+
+
+def _tested_through(line, known, bodies):
+    """What an #if `line` tests through the VALUES of macros it names: each
+    identifier reached that is not in `known`, and each macro reached whose
+    value pastes tokens, as `NAME (pastes a name)`."""
+    todo = _IDENT.findall(_DEFINED_OP.sub(" ", line))
+    seen, out = set(), set()
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        for params, body in bodies.get(n, ()):
+            if "##" in body:
+                out.add("%s (pastes a name)" % n)
+            ids = set(re.findall(r"(?<![\w.])[A-Za-z_]\w*", body)) - params - {
+                "defined"}
+            out |= ids - known
+            todo += sorted(ids)
+    return out
+
+
+def untested_macros(files, known, bodies=None):
+    """{macro: [file]} for identifiers an #if/#ifdef/#elif in `files` tests,
+    directly or through a macro's value in `bodies`, that are not in `known`
+    (comments and literals masked first)."""
     out = {}
     for f in sorted(files):
         text = _file_text(f).replace("\\\n", " ")
@@ -1157,6 +1323,33 @@ def untested_macros(files, known):
             for n in re.findall(r"(?<![\w.])[A-Za-z_]\w*", m.group(1)):
                 if n != "defined" and n not in known:
                     out.setdefault(n, []).append(f)
+            if not re.match(r"[ \t]*#[ \t]*ifn?def\b", m.group(0)):
+                for n in _tested_through(m.group(1), known, bodies or {}):
+                    out.setdefault(n, []).append(f)
+    return out
+
+
+_DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\(([^)\n]*)\))?"
+                     r"([^\n]*)", re.M)
+
+
+def macro_bodies(root, macros=()):
+    """{macro: [(its parameters, its value)]} over every .c/.h under `root`
+    and the -D `macros`."""
+    out = {}
+    for dirpath, _dirs, files in os.walk(root):
+        for fn in files:
+            if fn.endswith((".c", ".h")):
+                text = _file_text(os.path.join(dirpath, fn))
+                if "define" not in text:
+                    continue
+                text = rx.cdef.mask(text.replace("\\\n", " "))
+                for m in _DEFINE.finditer(text):
+                    out.setdefault(m.group(1), []).append(
+                        (set(_IDENT.findall(m.group(2) or "")), m.group(3)))
+    for d in macros:
+        name, _eq, value = d.partition("=")
+        out.setdefault(name, []).append((set(), value))
     return out
 
 
@@ -1171,24 +1364,60 @@ def defined_anywhere(root):
     return names
 
 
+def gating_files(files, scpi, bodies):
+    """The files of `files` whose #ifs can change what SCPI code does: the
+    `scpi` files, each file defining a function-like macro they use (it could
+    drop an operand that reads), and, to a fixed point, each file defining a
+    macro one of those tests."""
+    masked = {f: rx.cdef.mask(_file_text(f).replace("\\\n", " "))
+              for f in files}
+    defs, fnlike, tests = {}, {}, {}
+    for f, text in masked.items():
+        for m in _DEFINE.finditer(text):
+            defs.setdefault(m.group(1), set()).add(f)
+            if m.group(2) is not None:
+                fnlike.setdefault(m.group(1), set()).add(f)
+        tests[f] = {n for m in _IF_LINE.finditer(text)
+                    for n in _IDENT.findall(m.group(1))}
+    todo = [n for f in scpi for n in _IDENT.findall(masked[f])]
+    out, seen = set(scpi), set()
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        out |= fnlike.get(n, set())
+        for _params, body in bodies.get(n, ()):
+            todo += _IDENT.findall(body)
+    size = 0
+    while size != len(out):
+        size = len(out)
+        out |= {d for f in list(out) for n in tests[f]
+                for d in defs.get(n, ())}
+    return out
+
+
 _SCPI_WORD = re.compile(r"\b(?:scpi_t|SCPI_Param\w*)\b")
 
 
-def drift_problems(units, cwd, known, src_root, readers=()):
-    """The guard that keeps variants.txt complete: an #if in a firmware file
-    that NAMES SCPI code (scpi_t, the SCPI_Param* API or a reader) and that a
-    parsed unit includes may test only a macro the tree, a configuration,
-    XC32 or variants.txt accounts for. A file naming none of those cannot
-    gate a parameter read, so vendor configuration #ifs are out of scope."""
+def drift_problems(units, cwd, known, src_root, readers=(), macros=()):
+    """The guard that keeps variants.txt complete: an #if that can change
+    what SCPI code does may test only a macro the tree, a configuration, XC32
+    or variants.txt accounts for. Those are the #ifs of every file a parsed
+    unit includes that NAMES SCPI code (scpi_t, the SCPI_Param* API or a
+    reader), and of the files gating_files() reaches from them."""
     files = set()
     for key in units.ast:
         files |= {f for f in closure(units.text[key], cwd)
                   if f.startswith(src_root + os.sep)}
     rd = set(readers)
-    files = {f for f in files if _SCPI_WORD.search(_file_text(f)) or (
-        rd & set(_IDENT.findall(_file_text(f))))}
+    bodies = macro_bodies(src_root, macros)
+    files = gating_files(files, {
+        f for f in files if _SCPI_WORD.search(_file_text(f)) or (
+            rd & set(_IDENT.findall(_file_text(f))))}, bodies)
+    units.stats["files whose #ifs were checked"] = len(files)
     problems = []
-    for n, fs in sorted(untested_macros(files, known).items()):
+    for n, fs in sorted(untested_macros(files, known, bodies).items()):
         problems.append(
             "an #if in %s tests %s, which no configuration, variant or "
             "definition in the tree accounts for -- list it in "
@@ -1230,7 +1459,8 @@ def run_texts(sources, lists=None, variants=None):
                                     readers)
         known = defined_anywhere(tmp) | _predefined() | never | {
             m for ms in variants.values() for m in _macro_names(ms)}
-        problems += drift_problems(units, tmp, known, tmp, readers)
+        problems += drift_problems(units, tmp, known, tmp, readers,
+                                   [m for ms in variants.values() for m in ms])
         problems += judge(result, unchecked, raw_ok)
         return result, problems
     finally:
@@ -1238,7 +1468,9 @@ def run_texts(sources, lists=None, variants=None):
 
 
 def _predefined():
-    return set(re.findall(r"^#define (\w+)", _file_text(PREDEFS), re.M))
+    # __STDC__ and __STDC_VERSION__ are the host preprocessor's, from STD.
+    return set(re.findall(r"^#define (\w+)", _file_text(PREDEFS), re.M)) | {
+        "__STDC__", "__STDC_VERSION__"}
 
 
 def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
@@ -1255,44 +1487,24 @@ def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
     units = Units()
     problems = []
 
-    def pre(jobs, base=None):
-        """Preprocess `jobs` {key: (unit, incs, macros, variant macros)} in
-        parallel. With `base` ({(unit, incs, conf macros): key}), a unit whose
-        include closure never names a variant macro reuses the base text."""
-        def one(key):
-            u, incs, macros, vm = jobs[key]
-            if base is not None:
-                bk = base[(u, tuple(incs), tuple(macros))]
-                names = _macro_names(vm)
-                if units.text.get(bk) and not any(
-                        names & set(_IDENT.findall(_file_text(f)))
-                        for f in closure(units.text[bk], cwd)):
-                    return key, units.text[bk], units.fail.get(bk)
-            try:
-                return key, preprocess(u, incs, macros + vm, mode,
-                                       cwd=cwd), None
-            except Refused as exc:
-                return key, "", str(exc)
-        with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
-            for key, text, why in ex.map(one, sorted(jobs)):
-                units.add(key, text)
-                if why:
-                    units.fail[key] = why
+    # Every variant is preprocessed for real. Whether a variant's macro matters
+    # to a unit cannot be read off the source: it can be reached through
+    # another macro's value, or its name built by pasting.
+    jobs = {(u, tuple(incs), tuple(macros + vm))
+            for unit_list, incs, macros in confs.values()
+            for vm in [[]] + list(variants.values()) for u in unit_list}
 
-    base_jobs, base_key = {}, {}
-    for name, (unit_list, incs, macros) in confs.items():
-        for u in unit_list:
-            k = (u, tuple(incs), tuple(macros))
-            base_jobs[k] = (u, incs, macros, [])
-            base_key[k] = k
-    pre(base_jobs)
-    var_jobs = {}
-    for name, (unit_list, incs, macros) in confs.items():
-        for vname, vm in variants.items():
-            for u in unit_list:
-                var_jobs[(u, tuple(incs), tuple(macros + vm))] = (
-                    u, incs, macros, vm)
-    pre(var_jobs, base_key)
+    def one(key):
+        u, incs, macros = key
+        try:
+            return key, preprocess(u, incs, list(macros), mode, cwd=cwd), None
+        except Refused as exc:
+            return key, "", str(exc)
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+        for key, text, why in ex.map(one, sorted(jobs)):
+            units.add(key, text)
+            if why:
+                units.fail[key] = why
 
     result, readers = {}, set()
     for name, (unit_list, incs, macros) in sorted(confs.items()):
@@ -1305,7 +1517,10 @@ def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
     known = defined_anywhere(src_root) | _predefined() | never | {
         m for _n, (_u, _i, ms) in confs.items() for m in _macro_names(ms)} | {
         m for ms in variants.values() for m in _macro_names(ms)}
-    problems += drift_problems(units, cwd, known, src_root, readers)
+    problems += drift_problems(
+        units, cwd, known, src_root, readers,
+        [m for _u, _i, ms in confs.values() for m in ms] +
+        [m for ms in variants.values() for m in ms])
     problems += judge(result, unchecked, raw_ok)
     return result, problems, units
 
@@ -1439,6 +1654,17 @@ def main(argv):
     parsed = len(units.ast)
     print("ast: %d preprocessed units, %d parsed (those naming SCPI code, to "
           "a fixed point), %d rows" % (len(units.text), parsed, len(result)))
+    # What the rules were applied to: 0 problems from 0 functions is no result.
+    for name, seen in sorted(units.looked.items()):
+        print("  %s: %d units, %d function definitions, %d calls, %d "
+              "file-scope names, %d words in dropped text checked"
+              % ((name,) + seen))
+        if 0 in seen:
+            problems.append("[%s] one of those counts is 0: a rule looked at "
+                            "nothing" % name)
+    print("  %d files had their #ifs checked; %d units did not parse or "
+          "preprocess" % (units.stats.get("files whose #ifs were checked", 0),
+                          len(units.fail)))
     for p in problems:
         print("FAIL: %s" % p)
     print("%s: %d rows, %d problem(s)" % (
