@@ -1,0 +1,252 @@
+# #1456: build VARIANTS the AST bound must cover, beyond configurations.xml's
+# configurations, and macros an #if in SCPI code tests that no build defines.
+#
+# A row's SCPI_MAXP must not refuse a valid command in ANY image someone
+# builds, so the bound is the maximum over every configuration x variant. An
+# #if in a unit that names SCPI code that tests a macro defined nowhere (not in
+# the tree, a configuration, XC32's predefines or this file) FAILS the check:
+# a test hook gating a parameter read would otherwise drop out of the bound
+# unseen. Each entry needs a reason comment directly above it.
+#
+#   variant <name> = MACRO[=value] ...   analyse with these -D on top of each
+#                                        configuration
+#   never <MACRO>                        tested, never defined by any build
+#   system <MACRO>                       tested, XC32's system headers' own; the
+#                                        stub headers have XC32's value
+
+# The MPLAB X DEBUG build (the generated makefile's debug recipe adds these);
+# used for on-board debugging, so its images must accept every valid command.
+variant debug = __DEBUG __MPLAB_DEBUGGER_PK4=1
+
+# #1190 crash-capture test builds: SYSTem:LOG:TEST <n> reads its argument only
+# with this defined (SCPIInterface.c, SCPI_SysLogTest).
+variant crash-hook = CRASH_RECORD_TEST_HOOK=1
+
+# The DIO timing build (a commented-out #define in BoardConfig.h): it changes
+# macros in DIO.h that app_freertos.c and streaming.c expand.
+variant dio-timing = DIO_TIMING_TEST=1
+
+# C++ guards in shared headers; this firmware is C only.
+never __cplusplus
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __APPLE__
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __CYGWIN__
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __linux__
+
+# libscpi's host-platform branches (utils_private.h); never a PIC32 build.
+never __unix__
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTERS
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTER_DETAILS
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTER_GROUPS
+
+# libscpi's optional user status registers; this firmware configures none.
+never USER_REGISTER_GROUP_DETAILS
+
+# Logger.h:202 tests an ENUM constant in #if, where the preprocessor reads it
+# as 0 (a pre-existing no-op size check); no build defines it as a macro.
+never LOG_ONCE_COUNT
+
+# Logger.h:275, the same no-op #if on an enum constant.
+never LOG_SESSION_COUNT
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _POSIX_C_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _XOPEN_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _BSD_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _ISOC99_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _SVID_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never XOPEN_SOURCE
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __CC_ARM
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _CVI_
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _MPC_
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __C30__
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __AVR__
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _WIN32
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never _WIN64
+
+# libscpi's host and other-compiler branches (cc.h, config.h); never XC32.
+never __unix
+
+# libscpi's optional user config header (config.h); this firmware has none.
+never SCPI_USER_CONFIG
+
+# microrl's line-ending choices (config.h); the tree selects _ENDL_CRLF.
+never _ENDL_CR
+
+# microrl's line-ending choices (config.h); the tree selects _ENDL_CRLF.
+never _ENDL_LF
+
+# microrl's line-ending choices (config.h); the tree selects _ENDL_CRLF.
+never _ENDL_LFCR
+
+# Assembler-only branch of FreeRTOSConfig.h; only .c units are analysed.
+never __LANGUAGE_ASSEMBLY
+
+# Harmony SD-SPI option (drv_sdspi.c), not selected in this project.
+never DRV_SDSPI_ENABLE_WRITE_PROTECT_CHECK
+
+# WINC driver big-endian branch (socket.h); the PIC32MZ is little-endian.
+never _NM_BSP_BIG_END
+
+# Harmony debug-console option (sys_debug.h), not selected here.
+never SYS_DEBUG_USE_CONSOLE
+
+# The older spelling of configTICK_TYPE_WIDTH_IN_BITS, which is the one set.
+never configUSE_16_BIT_TICKS
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configTLS_BLOCK_TYPE
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configINIT_TLS_BLOCK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configSET_TLS_BLOCK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never configDEINIT_TLS_BLOCK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portSET_INTERRUPT_MASK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portCLEAR_INTERRUPT_MASK
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portENTER_CRITICAL_FROM_ISR
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portEXIT_CRITICAL_FROM_ISR
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portGET_RUN_TIME_COUNTER_VALUE
+
+# FreeRTOS.h tests whether the port or config supplies this; none does, so
+# its default applies.
+never portALT_GET_RUN_TIME_COUNTER_VALUE
+
+# An Armv8-M port macro (task.h); this is a MIPS port.
+never portARMV8M_MINOR_VERSION
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_BYTE_T_OVERRIDE
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_C99_STATIC_ASSERT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_CONVERT_DOUBLE_FLOAT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_ENABLE_MALLOC
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_FIELD_32BIT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_NO_ERRMSG
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_NO_PACKED_STRUCTS
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_NO_STATIC_ASSERT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_SYSTEM_HEADER
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_WITHOUT_64BIT
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _MSC_VER
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _M_ARM
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _M_IX86
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _M_X64
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __AARCH64EL__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __ARMEL__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __ICCARM__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __LITTLE_ENDIAN__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __THUMBEL__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __clang__
+
+# nanopb's byte-order and byte-type tests (pb.h).
+system UINT8_MAX
+
+# nanopb's byte-order and byte-type tests (pb.h).
+system __BYTE_ORDER
+
+# nanopb's byte-order and byte-type tests (pb.h).
+system __LITTLE_ENDIAN
+
+# Picks the WINC driver's byte-order macros (nm_common.h); each uses its
+# operand once whichever way it goes.
+system BIG_ENDIAN
+
+# WINC driver option for a smaller driver (wdrv_winc.c); not set here.
+never WDRV_WINC_DEVICE_LITE_DRIVER
+
+# microrl's Ctrl-C callback option; commented out in its config.h.
+never _USE_CTLR_C

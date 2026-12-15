@@ -10,6 +10,7 @@
 // #1428: defined in the vendored WINC socket.c (its RECV discard branch).
 extern volatile uint32_t gu32DaqifiRecvSessionDiscards;
 extern uint8_t socketDaqifiRecvPendingAtAccept(SOCKET sock);   // #1418, socket.c
+extern void socketDaqifiForget(SOCKET sock);                   // #1407, socket.c
 extern uint16_t socketDaqifiSessionId(SOCKET sock);             // #1492, socket.c
 extern int16_t socketDaqifiSendOnSession(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength,
                                          uint16_t flags, uint16_t u16Expected);   // #1492, socket.c
@@ -825,6 +826,31 @@ void wifi_tcp_server_CloseClientSocket() {
     } else {
         gpServerData->client.pendingBufferReset = true;
     }
+}
+
+/* #1407: the WiFi module reported SOCK_ERR_CONN_ABORTED for `sock`. It has then
+ * already freed that number and may have given it to the next client, whose
+ * accept we have not been told of yet. SOCKET_CMD_CLOSE names only the number
+ * in effect -- the module ignores the session ID in it -- so a close sent now
+ * ends the NEW client. E, one board, 2026-12-15: 287 of 1660 immediate
+ * reconnects were ended that way, 1 of 1660 without the close. So send none,
+ * against socket.h's advice for this status; only our own state is cleared.
+ * Any other end still closes, as before.
+ * WINC task only (SocketEventCallback), like every accept. The slot is taken in
+ * a critical section because the idle watchdog on WifiTask closes it too. */
+void wifi_tcp_server_ClientGone(SOCKET sock) {
+    bool held;
+    taskENTER_CRITICAL();
+    held = (sock >= 0) && (gpServerData->client.clientSocket == sock);
+    if (held) {
+        gpServerData->client.clientSocket = -1;
+    }
+    taskEXIT_CRITICAL();
+    if (held) {
+        socketDaqifiForget(sock);
+    }
+    // Resets the buffers; sends a close only if another number is held.
+    wifi_tcp_server_CloseClientSocket();
 }
 
 // #437: helper called at the start of every wMutex critical section.

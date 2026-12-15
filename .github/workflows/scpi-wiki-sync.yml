@@ -18,6 +18,8 @@ on:
       - 'firmware/src/services/SCPI/**'
       - 'tools/lint/scpi_wiki_sync.py'
       - 'tools/lint/scpi-wiki-allow.txt'
+      - 'tools/lint/scpi-wiki-args.txt'
+      - 'tools/lint/cdef.py'          # the checker's C reader
       - '.github/workflows/scpi-wiki-sync.yml'
   push:
     branches: [main]
@@ -25,6 +27,8 @@ on:
       - 'firmware/src/services/SCPI/**'
       - 'tools/lint/scpi_wiki_sync.py'
       - 'tools/lint/scpi-wiki-allow.txt'
+      - 'tools/lint/scpi-wiki-args.txt'
+      - 'tools/lint/cdef.py'          # the checker's C reader
       - '.github/workflows/scpi-wiki-sync.yml'
 
   # Drift can also be introduced from the WIKI side, and a wiki push cannot

@@ -1059,6 +1059,17 @@ uint8_t socketDaqifiRecvPendingAtAccept(SOCKET sock)
     return ((sock >= 0) && (sock < MAX_SOCKET)) ? gastrSockets[sock].u8DaqifiRecvPendingAtAccept : 0;
 }
 
+/* DAQiFi #1407: shutdown() without SOCKET_CMD_CLOSE, for a connection the WiFi
+ * module has already reported as ended (SOCK_ERR_CONN_ABORTED). Only the
+ * caller in wifi_tcp_server_ClientGone(), which says why. WINC task only. */
+void socketDaqifiForget(SOCKET sock)
+{
+    if((sock >= 0) && (sock < MAX_SOCKET))
+    {
+        memset((uint8_t*)&gastrSockets[sock], 0, sizeof(tstrSocket));
+    }
+}
+
 /* DAQiFi #1492: the session ID of the connection now on `sock`, for
  * socketDaqifiSendOnSession. Call it from the accept callback (WINC task), the
  * only context that changes an accepted number's ID. */

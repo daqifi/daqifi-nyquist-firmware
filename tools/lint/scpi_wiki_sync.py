@@ -102,6 +102,22 @@ HOUSE STYLE (#907) -- WHY TWO PROPERTIES, NOT THE THREE THE TICKET NAMED
     no-op there -- every registered pattern already stays inside the
     modelled domain.
 
+ARGUMENTS (#1196)
+    Every argument must appear in the row's Example cell, as plain commands
+    separated by <br>.
+
+    "Every argument" is the number SCPI_MAXP declares for the callback; "plain"
+    is `plain_use`. Nothing else in the row is read. A table without an Example
+    column shows no arguments.
+
+    LIMITS: the check counts arguments. It does not know whether a value is
+    valid, what an argument means, or whether the description is right. It
+    guards against MISTAKES -- a forgotten argument, a typo, a commented-out
+    part of a page -- not against someone hiding text on purpose. It does not
+    interpret Markdown: an entity, a stray backtick or any HTML but <br> is
+    refused (`cell_lines`), even where the page would look right. The page may
+    render * or ~ inside a quoted text; that never changes the count.
+
 EXIT
     0 = in sync. 1 = drift, with each offending command named.
 """
@@ -1086,6 +1102,225 @@ def _self_test_stream_table():
     return cases, failures
 
 
+# #1196 part 2: the ARGUMENTS. Every row declares the most parameters its
+# callback can read, SCPI_MAXP(n), and scpi_param_bound.py pins that n to the
+# code. So a new optional argument raises n, and a wiki row that does not show
+# it is found here instead of passing. The table does not NAME its parameters,
+# so the check counts the arguments of each written-out use.
+#
+# It counts only a PLAIN use: one command and simple arguments, and nothing
+# else on the line. Anything else FAILS. No other cell is read: every form a
+# partial SCPI or Markdown reader did not know was a way to pass wrongly.
+_MAXP = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
+PLACEHOLDER_CALLBACK = "SCPI_NotImplemented"  # answers an error, reads nothing
+# Each argument form is a subset of one token in libscpi's lexer.c, except the
+# wiki's own <placeholder>. Not plain, on purpose: block data, expressions,
+# units, a space inside a number or before a comma (`1 ,2` is refused with
+# -151), 0x48 (refused with -101; #H48 is right).
+_PLAIN_ARGUMENT = (
+    r"""(?:"(?:[ !#-~]|"")*"|'(?:[ -&(-~]|'')*'"""
+    r"|<[^<>,]+>"
+    r"|#[Hh][0-9A-Fa-f]+|#[Qq][0-7]+|#[Bb][01]+"
+    r"|[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[Ee][-+]?[0-9]+)?"
+    r"|[A-Za-z][A-Za-z0-9_]*)")
+# A root colon is allowed, but not before a common command: `:*ESE 1` is -101.
+_PLAIN_USE = re.compile(
+    r"((?:\*|:?)[A-Za-z][A-Za-z0-9_]*(?::[A-Za-z][A-Za-z0-9_]*)*\??)"
+    r"(?: +(" + _PLAIN_ARGUMENT + r"(?:, *" + _PLAIN_ARGUMENT + r")*))? *")
+NO_EXAMPLE = ("", "-")
+
+
+def registered_maxima(scpi_c):
+    """[(pattern, callback, maximum or None)] for every LIVE row, in order."""
+    _raw, live_src = _spliced_and_live(scpi_c)
+    out = []
+    for m in _REGISTRATION.finditer(live_src):
+        tag = _TAG_AFTER.match(live_src, m.end(2))
+        n = _MAXP.search(tag.group(1)) if tag else None
+        out.append((_joined(m.group(1)), m.group(2),
+                    int(n.group(1)) if n else None))
+    return out
+
+
+def plain_use(text):
+    """(header, number of arguments) if `text` is one plain use, else None."""
+    m = _PLAIN_USE.fullmatch(text)
+    if not m:
+        return None
+    return (m.group(1).lstrip(":"),
+            len(re.findall(_PLAIN_ARGUMENT, m.group(2) or "")))
+
+
+# An Example cell may hold plain text, `code`, backslash escapes and <br>. Other
+# HTML, entities and stray backticks are refused instead of interpreted.
+_CODE = re.compile(r"(?<![\\`])`([^`]+)`(?!`)")
+_ESCAPED = re.compile(r"\\([!-/:-@\[-`{-~])")
+_REFUSED = re.compile(r"[`<]|&#?\w+;")
+
+
+def cell_lines(cell):
+    """The lines of an Example cell, or None if it holds what is refused."""
+    out = []
+    # The table itself turns `\\|` into `|`, before anything else reads the cell.
+    for i, part in enumerate(_CODE.split(cell.replace("\\|", "|"))):
+        if i % 2 == 0:                       # outside `code`
+            part = re.sub(r"(?<!\\)<br\s*/?>", "\n", part, flags=re.I)
+            if _REFUSED.search(_ESCAPED.sub("\0", part)):
+                return None
+            part = _ESCAPED.sub(r"\1", part)
+        out.append(part)
+    return [line.strip(" ") for line in "".join(out).split("\n")]
+
+
+def first_match(header, maxima):
+    """The registration libscpi dispatches `header` to: the FIRST that accepts
+    it. `SYST:S` starts a stream, though the stop command accepts it too."""
+    return next((x for x in maxima if is_form_of(header, x[0])), None)
+
+
+def html_comments(wiki_dir):
+    """["file:line"] holding `<!--` outside `code`. It can hide every row that
+    follows it, and this file would still read them."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(wiki_dir, "*.md"))):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            out += [f"{os.path.basename(path)}:{no}"
+                    for no, line in enumerate(fh, 1)
+                    if "<!--" in _CODE.sub("", line)]
+    return out
+
+
+def load_argument_waivers(path):
+    """{pattern: (shown, maximum)} from `PATTERN shown/maximum  # reason`.
+
+    Both numbers are pinned: a waiver covers the gap that was reviewed, not
+    the command. A malformed line or one without a reason is refused."""
+    out = {}
+    if not path or not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for no, line in enumerate(fh, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            m = re.fullmatch(r"(\S+)\s+(\d+)/(\d+)\s+#\s*\S.*", line.strip())
+            if not m or m.group(1) in out:
+                sys.exit(f"error: {path}:{no}: expected one `PATTERN "
+                         f"shown/maximum  # reason` per command")
+            out[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+    return out
+
+
+def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
+    """(missing, too_many, undeclared, placeholders, stale, not_plain).
+
+    missing      [(pattern, shown, maximum)] -- shown is the most any row shows
+    too_many     [(written command, shown, maximum)] -- an Example the firmware
+                 refuses with -108
+    undeclared   [pattern] live, no SCPI_MAXP, and not a placeholder: UNCHECKED
+    placeholders [pattern] SCPI_NotImplemented rows, which read nothing
+    stale        [pattern] waivers that no longer describe the gap they name
+    not_plain    [(written command, text)] an Example line that is not one
+                 plain use the device sends to the row's command, or a whole
+                 cell that cell_lines() refuses
+    A row whose command is not registered, or declares no maximum, is skipped.
+    """
+    shown, too_many, not_plain = {}, set(), set()
+    for cmd, row, hdr in _iter_command_rows(wiki_dir):
+        hit = first_match(cmd, maxima)
+        if hit is None or hit[2] is None:
+            continue
+        pat, _cb, most = hit
+        best = shown.setdefault(pat, 0)
+        for i, cell in enumerate(split_row(row)):
+            if i >= len(hdr) or not hdr[i].startswith("example"):
+                continue
+            lines = cell_lines(cell)
+            if lines is None:
+                not_plain.add((cmd, cell))
+                continue
+            for line in lines:
+                if line in NO_EXAMPLE:
+                    continue
+                use = plain_use(line)
+                if use is None or first_match(use[0], maxima) is not hit:
+                    not_plain.add((cmd, line))
+                    continue
+                if use[1] > most:
+                    too_many.add((cmd, use[1], most))
+                best = max(best, min(use[1], most))
+        shown[pat] = best
+
+    missing, undeclared, placeholders, used = [], [], [], set()
+    for pat, cb, most in maxima:
+        if most is None:
+            (placeholders if cb == PLACEHOLDER_CALLBACK
+             else undeclared).append(pat)
+        elif pat in shown and pat not in allow and shown[pat] < most:
+            if waivers.get(pat) == (shown[pat], most):
+                used.add(pat)
+            else:
+                missing.append((pat, shown[pat], most))
+    stale = sorted(set(waivers) - used - {p for p, _s, _m in missing})
+    return (sorted(set(missing)), sorted(too_many), sorted(set(undeclared)),
+            sorted(set(placeholders)), stale, sorted(not_plain))
+
+
+def print_argument_drift(drift, waiver_path, scheduled):
+    """Print argument_drift()'s result; return True if it must fail the run."""
+    missing, too_many, undeclared, placeholders, stale, not_plain = drift
+    print(f"no declared maximum      : {len(placeholders)} placeholder(s) "
+          f"({PLACEHOLDER_CALLBACK}), arguments not checked")
+    for pat in placeholders:
+        print(f"    {pat}")
+    print("    (nor are those of a row for a command that is not registered)")
+    if undeclared:
+        print(f"\n::error::{len(undeclared)} command(s) declare no SCPI_MAXP, "
+              f"so their wiki arguments CANNOT be checked (#1196):")
+        for pat in undeclared:
+            print(f"    {pat}")
+        print("\n  Run tools/lint/scpi_param_bound.py; it computes the maximum.")
+    if missing:
+        print(f"\n::error::{len(missing)} command(s) accept an argument the "
+              f"wiki does not show (#1196):")
+        for pat, n, most in missing:
+            which = (f"argument {most} of {most} is" if most == n + 1
+                     else f"arguments {n + 1} to {most} of {most} are")
+            print(f"    {pat}: accepts up to {most}, the row shows {n}; "
+                  f"{which} not in an example")
+        print("\n  Add an example that uses it; only the Example column counts.")
+        print("  If the callback reads it only to refuse it, waive it with a")
+        print(f"  reason in {waiver_path}.")
+    if not_plain:
+        print(f"\n::error::{len(not_plain)} example(s) are not one plain use "
+              f"of the row's command, so this check cannot count them:")
+        for cmd, line in not_plain:
+            print(f"    {cmd}: {line}")
+        print('\n  Write exactly one command per line, for example:\n'
+              '    SYST:COMM:I2C:TRAN? 72,"00",2\n'
+              '  An argument is a "string", a number (72, -0.5, #H48), a word or'
+              '\n  a <placeholder>. Separate two examples with <br>, put notes'
+              ' and\n  replies in the description, and write - for no example. Use no HTML '
+              'but <br>,\n  and no &entities; here. If the line '
+              'looks right, an earlier\n  command in the table accepts the same '
+              'short form: write it out in full.')
+    # Ordering, as for ghosts in main(): the wiki is pushed before the PR that
+    # adds an argument (or drops a waiver) merges, so on main both of these can
+    # be the process working. A scheduled run only warns.
+    level = "warning" if scheduled else "error"
+    if too_many:
+        print(f"\n::{level}::{len(too_many)} wiki example(s) send more "
+              f"arguments than the command accepts; the device answers -108:")
+        for cmd, n, most in too_many:
+            print(f"    {cmd}: the example sends {n}, the maximum is {most}")
+    if stale:
+        print(f"\n::{level}::{len(stale)} waiver(s) in {waiver_path} no longer "
+              f"match; remove or correct them:")
+        for pat in stale:
+            print(f"    {pat}")
+    return bool(missing or undeclared or not_plain
+                or ((too_many or stale) and not scheduled))
+
+
 def load_allowlist(path):
     if not path or not os.path.exists(path):
         return set()
@@ -1691,16 +1926,18 @@ def _self_test_wiki_entry():
     import io
     import tempfile
 
+    # Each row declares its maximum, so the argument check (#1196 part 2) is
+    # clean too and cannot be what makes these exit non-zero.
     wiki_entry_cases = (
-        ('    {.pattern = "SYSTem:chanCALM", .callback = SCPI_A,},\n',
+        ('    {.pattern = "SYSTem:chanCALM", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n',
          ("SYSTem:chanCALM",), "S1"),
-        ('    {.pattern = "CONFigure:ADC:CHANnel", .callback = SCPI_A,},\n'
-         '    {.pattern = "CONFigure:ADC:CHANcalm", .callback = SCPI_B,},\n',
+        ('    {.pattern = "CONFigure:ADC:CHANnel", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n'
+         '    {.pattern = "CONFigure:ADC:CHANcalm", .callback = SCPI_B, .tag = SCPI_MAXP(0),},\n',
          ("CONFigure:ADC:CHANnel", "CONFigure:ADC:CHANcalm"), "S2"),
-        ('    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_A,},\n'
-         '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_B,},\n',
+        ('    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n'
+         '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_B, .tag = SCPI_MAXP(0),},\n',
          ("SYSTem:DEVice:NAME",), "S3"),
-        ('    {.pattern = "SYSTem:DEVice:NAME#", .callback = SCPI_A,},\n',
+        ('    {.pattern = "SYSTem:DEVice:NAME#", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n',
          ("SYSTem:DEVice:NAME#",), "domain guard"),
     )
     cases, failures = len(wiki_entry_cases), 0
@@ -1733,7 +1970,7 @@ def _self_test_wiki_entry():
             try:
                 self_test = _spy_pass
                 sys.argv = ["scpi_wiki_sync.py", "--wiki", wiki, "--scpi", c,
-                            "--allow", allow]
+                            "--allow", allow, "--arg-waivers", allow]
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = main()
             finally:
@@ -1844,40 +2081,41 @@ def _self_test_callbacks():
     import tempfile
 
     c_src = ('const scpi_command_t scpi_commands[] = {\n'
-             '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_Real,},\n'
+             '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_Real, '
+             '.tag = SCPI_MAXP(0),},\n'
              '    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n'
              '};\n')
     hdr4 = ("| SCPI Command | Description | Example | Firmware Callback |\n"
             "| -- | -- | -- | -- |\n")
     cases_def = (
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Real |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Real |\n", 0,
          "registered callback"),
-        (hdr4 + "| SYST:DEV:NAME | x | y | SCPI_Real |\n", 0,
+        (hdr4 + "| SYST:DEV:NAME | x | - | SCPI_Real |\n", 0,
          "abbreviated command"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Real (see note) |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Real (see note) |\n", 0,
          "trailing prose"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Imaginary |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Imaginary |\n", 1,
          "nonexistent callback"),
-        (hdr4 + "| SYST:DEV:NAME | x | y | SCPI_Imaginary |\n", 1,
+        (hdr4 + "| SYST:DEV:NAME | x | - | SCPI_Imaginary |\n", 1,
          "abbreviated command, wrong callback"),
         ("| Command | Description | Example | Callback |\n| -- | -- | -- | -- |\n"
-         "| SYSTem:DEVice:NAME | x | y | SCPI_Imaginary |\n", 1,
+         "| SYSTem:DEVice:NAME | x | - | SCPI_Imaginary |\n", 1,
          "short 'Callback' header, wrong callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | |\n", 1,
          "empty callback cell"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Real\\_Bogus |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Real\\_Bogus |\n", 1,
          "markdown-escaped nonexistent callback (not cut at the backslash)"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI\\_Real |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI\\_Real |\n", 0,
          "markdown-escaped real callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | _SCPI_Real_ |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | _SCPI_Real_ |\n", 0,
          "underscore-emphasised real callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | __SCPI_Real__ |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | __SCPI_Real__ |\n", 0,
          "double-underscore-emphasised real callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | _SCPI_Bogus_ |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | _SCPI_Bogus_ |\n", 1,
          "underscore-emphasised nonexistent callback"),
         ("| SCPI Command | Description | Example | **Firmware Callback** |\n"
          "| -- | -- | -- | -- |\n"
-         "| SYSTem:DEVice:NAME | x | y | SCPI_Imaginary |\n", 1,
+         "| SYSTem:DEVice:NAME | x | - | SCPI_Imaginary |\n", 1,
          "bold callback header, wrong callback"),
         ("| SCPI Command | Description |\n| -- | -- |\n"
          "| SYSTem:DEVice:NAME | x |\n", 0, "no callback column"),
@@ -1906,7 +2144,7 @@ def _self_test_callbacks():
             try:
                 self_test = _spy_pass
                 sys.argv = ["scpi_wiki_sync.py", "--wiki", wiki, "--scpi", c,
-                            "--allow", allow]
+                            "--allow", allow, "--arg-waivers", allow]
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = main()
             finally:
@@ -2123,6 +2361,233 @@ def _self_test_callbacks():
     return cases, failures
 
 
+def _self_test_arguments():
+    """Pin the #1196 argument check, each case through `main() --wiki`.
+
+    One synthetic command per case, documented and with the right callback, so
+    the argument check alone decides the exit code. `want` is the exit code and
+    `says` a phrase stdout must (or, starting with "!", must not) contain: an
+    exit code alone cannot tell WHICH check failed.
+    """
+    import contextlib
+    import io
+    import tempfile
+
+    cmd = "SYSTem:DEVice:NAME"
+    real, none = "SCPI_Real, .tag = SCPI_MAXP(%d)", "SCPI_Real"
+    over, miss = "example(s) send more", "not in an example"
+    plain = "not one plain use of the row's command"
+    # `description` in a 1-tuple goes in the command cell, after the command.
+    # (callback and tag, description, example, waivers, extra argv, want, says, why)
+    table = [
+        (real % 1, "x", cmd + " 1", "", [], 0, "!" + miss, "shown in the example"),
+        (real % 0, "x", cmd, "", [], 0, "!" + miss, "takes none, shows none"),
+        (real % 1, "x", cmd + " 1,2", "", [], 1, over, "too many in the example"),
+        (real % 1, "x", cmd + " 1,2", "", ["--ghosts-warn-only"], 0, over,
+         "too many, scheduled: the wiki is pushed first"),
+        (real % 2, "`SYST:DEV:NAME <a>[,<b>]` sets it", cmd + " 1", "", [], 1,
+         "shows 1; argument 2 of 2 is " + miss, "the description proves nothing"),
+        (real % 0, "<b>x</b> 0<value<1 <https://example.com> `<!--` &copy; ` <",
+         cmd, "", [], 0, "!::error::", "... and nothing in it fails"),
+        (real % 2, "x", cmd + " 1", "", [], 1,
+         "shows 1; argument 2 of 2 is " + miss, "missing everywhere, and named"),
+        (real % 3, "x", cmd, "", ["--ghosts-warn-only"], 1,
+         "shows 0; arguments 1 to 3 of 3 are " + miss, "scheduled runs still fail on it"),
+        (real % 1, "Optional 1 applies it", cmd, "", [], 1, miss,
+         "prose about an argument is not a use of it"),
+        (real % 1, "x", cmd + "? 1", "", [], 1, plain,
+         "the query's use is not the setter's"),
+        (real % 1, (" \\<a\\>",), "-", "", [], 1, miss,
+         "the command cell proves nothing"),
+        (real % 1, (" <b> &lt;a&gt; `",), cmd + " 1", "", [], 0, "!::error::",
+         "... and nothing in it fails"),
+        (real % 1, "x", cmd + ' "a,1,B"', "", [], 0, "!" + over,
+         "a comma inside quotes separates nothing"),
+        (real % 1, "x", cmd + ' "a""b",1,2', "", [], 1, over,
+         "a doubled quote does not end the string"),
+        (real % 1, "x", cmd + " 'a''b',1", "", [], 1, over,
+         "... nor does a doubled single quote"),
+        (real % 2, "x", cmd + " 0,-.5", "", [], 0, "!" + miss,
+         "a signed fraction is a number"),
+        (real % 2, "x", cmd + " 0,-.5,1", "", [], 1, over,
+         "... and does not stop the count"),
+        (real % 1, "`SYST:DEV:NAME <a>`", ":" + cmd + " 1,2", "", [], 1, over,
+         "a header with the root colon"),
+        (real % 1, "x", cmd + ' "SYST:DEV:NAME 1,2"', "", [], 0, "!" + over,
+         "a command inside a quoted argument is not a use"),
+        (real % 0, "x", cmd + " on", "", [], 1, over, "a lower-case word"),
+        (real % 3, "x", cmd + "  #H48, #q17,  #B01", "", [], 0, "!" + miss,
+         "#H, #Q and #B numbers, and spaces after a comma"),
+        (real % 1, "x", cmd + "<br>`" + cmd + " ON`", "", [], 0, "!" + miss,
+         "the second of two examples, in backticks"),
+        (real % 1, "x", "-", "", [], 1, miss,
+         "`-` does not hide an argument"),
+        (real % 1, "x", "", "", [], 1, miss, "... nor does an empty cell"),
+        (real % 0, "x", "-", "", [], 0, "!" + plain, "no example, no argument"),
+        (real % 1, "x", cmd + " 0x48", "", [], 1,
+         "SYSTem:DEVice:NAME: " + cmd + " 0x48\n\n  Write exactly one command "
+         'per line, for example:\n    SYST:COMM:I2C:TRAN? 72,"00",2',
+         "0x is not a number; the line and a good one are shown"),
+        ("SCPI_NotImplemented", "x", cmd + " 0xFF,0x00", "", [], 0,
+         "!" + plain, "a placeholder's example is not checked"),
+    ] + [
+        # Each of these fails as an example, whatever the maximum allows.
+        (real % 3, "x", cmd + " <br>".join((" 1,2,3", cmd + " " + use)), "", [],
+         1, plain, "not plain: " + why) for use, why in (
+            ("1,@b", "an unknown character"),
+            ("#15a,b,c", "block data"),
+            ("1 E0, 0", "a space inside a number"),
+            ("10 ms,2", "a unit"),
+            ("10ms", "a unit with no space"),
+            ("(@1,2)", "an expression"),
+            ("1,", "nothing after a comma"),
+            ("1 2", "no comma"),
+            ("1 ,2", "a space before a comma"),
+            ('"a', "an open quote"),
+            ("\\<a,b\\>", "a comma inside a placeholder"),
+            ("1;NAME 1,2", "a relative command after a semicolon"),
+            ("1;:SYST:DEV:NAME 1", "a second command"),
+            ("\u2192 1,2", "a reply after the command"),
+            ("1 sets it, then wait", "prose after the arguments"),
+            ("turns it on", "prose for arguments"),
+            ("1,\u00a02", "a no-break space"),
+            ("\u0661", "a digit that is not ASCII"))
+    ] + [
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + '"a"', "", [], 1, plain,
+         "not plain: no space after the header"),
+        (real % 1, "`SYST:DEV:NAME <a>`", "Set it: " + cmd + " 1", "", [], 1,
+         plain, "not plain: prose before the command"),
+        (real % 1, "`SYST:DEV:NAME <a>`", "SYST:OTHer 1", "", [], 1, plain,
+         "another command is not an example of this one"),
+        (real % 1, "x", cmd + " \\<a\\>", "", [], 0, "!" + miss,
+         "an escaped placeholder in the example"),
+        (real % 1, "x", "`" + cmd + " <a\\|b>`", "", [], 0, "!" + miss,
+         "... or one in backticks, with an escaped pipe"),
+        (real % 1, "x", "`" + cmd + " 1\\|2`", "", [], 1, cmd + " 1|2\n",
+         "... which the page shows as a bare pipe"),
+        (real % 1, "x", "`" + cmd + ' "a<br>b"`', "", [], 0, "!" + plain,
+         "<br> in backticks is text"),
+        (real % 1, "x", cmd + " 1<BR/>" + cmd + " \\*x", "", [], 1,
+         cmd + " *x\n", "a refused line is shown as on the page"),
+        (real % 1, "x", cmd + " 1\\<br>" + cmd + " 2", "", [], 1,
+         cmd + " 1<br>" + cmd + " 2\n",
+         "an escaped <br> is text, not a line break"),
+        (real % 1, "0 | 1", cmd + " 1", "", [], 1, plain,
+         "an unescaped pipe shifts the cells"),
+        (real % 2, "x", cmd + " 1 | SCPI_Real | " + cmd + " 1,2", "", [], 1,
+         miss, "a cell past the last column proves nothing"),
+    ] + [
+        # Refused, not read: the page may show something else.
+        (real % 1, "x", cmd + " 1<br>" + cmd + " " + bad, "", [], 1, plain,
+         "refused: " + why) for bad, why in (
+            ("<a>", "a tag, or a <name> without its backslashes"),
+            ("<a\\>", "... half escaped"),
+            ("1<!-- ,2 -->", "a comment"),
+            ('"a&quot;,&quot;b"', "entities: one argument here, two on the page"),
+            ('"a&#34;,&#x22;b"', "... written as numbers"),
+            ("1&#10;" + cmd + " 2", "a newline written as an entity"),
+            ("1 `", "a stray backtick"), ("``1``", "doubled backticks"),
+            ('"\\`<a>\\`"', "an escaped backtick opens nothing"))
+    ] + [
+        (real % 3, "x", cmd + ' "*a*","_b_","~c~"', "", [], 0, "!::error::",
+         "formatting never changes the count, so it is left alone"),
+        (real % 1, "x <!-- note -->", cmd + " 1", "", ["--ghosts-warn-only"],
+         1, "    01.md:3\n", "an HTML comment, scheduled too"),
+        (real % 1, "x `<!--`", cmd + " 1", "", [], 0, "!HTML comment",
+         "... but not one shown in backticks"),
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " @", "", ["--ghosts-warn-only"],
+         1, plain, "not plain, scheduled: still fails"),
+        (none, "x", cmd + " 1", "", [], 1, "declare no SCPI_MAXP",
+         "no declared maximum is reported, not skipped"),
+        ("SCPI_NotImplemented", "x", cmd, "", [], 0,
+         "1 placeholder(s) (SCPI_NotImplemented), arguments not checked\n    "
+         + cmd, "a placeholder is listed by name"),
+        (real % 2, "x", cmd + " 1", cmd + " 1/2  # read to refuse it", [], 0,
+         "!" + miss, "waived"),
+        (real % 3, "x", cmd + " 1", cmd + " 1/2  # read to refuse it", [], 1,
+         miss, "a waiver does not cover a new argument"),
+        (real % 1, "x", cmd + " 1", cmd + " 0/1  # read to refuse it", [], 1,
+         "no longer match", "a stale waiver"),
+        (real % 1, "x", cmd + " 1", cmd + " 0/1  # read to refuse it",
+         ["--ghosts-warn-only"], 0, "no longer match",
+         "a stale waiver, scheduled"),
+        (real % 2, "x", cmd + " 1", cmd + " 1/2", [], "expected one", "",
+         "a waiver without a reason is refused"),
+    ]
+    heads = [("*ESE 1", ("*ESE", 1)), ("*IDN?", ("*IDN?", 0)), (":*ESE 1", None),
+             (":SYST:ECHO 1", ("SYST:ECHO", 1)), ("::SYST:ECHO 1", None),
+             ("SYST:*ESE 1", None)]
+    cases, failures = len(table) + len(heads) + 1, 0
+    if cell_lines("*ESE 0<br>*ESE 1") != ["*ESE 0", "*ESE 1"]:
+        failures += 1
+        print("  FAIL cell_lines: two common commands are not italics")
+    for line, want in heads:
+        if plain_use(line) != want:
+            failures += 1
+            print(f"  FAIL plain_use({line!r}) = {plain_use(line)!r}, "
+                  f"expected {want!r}")
+    # Both accept SYST:S, and the first in the table gets it (#1035).
+    maxima = [("SYSTem:StartStreamData", "A", 1), ("SYSTem:StopStreamData", "B", 1)]
+    for row, line, refused in (
+            ("SYSTem:StopStreamData", "SYST:S 1", True),
+            ("SYSTem:StopStreamData", "SYST:StopStreamData 1", False),
+            ("SYSTem:StartStreamData", "SYST:S 1", False)):
+        cases += 1
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "01.md"), "w", encoding="utf-8") as fh:
+                fh.write("| Command | Example |\n| -- | -- |\n"
+                         f"| {row} | {line} |\n")
+            got = argument_drift(maxima, d, {})
+        if got[5] != ([(row, line)] if refused else []):
+            failures += 1
+            print(f"  FAIL dispatch: {line!r} as an example of {row}: {got}")
+    cases += 1
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "01.md"), "w", encoding="utf-8") as fh:
+            fh.write("| Command | Range |\n| -- | -- |\n"
+                     "| SYSTem:StartStreamData | SYST:StartStreamData 1 |\n")
+        if argument_drift(maxima, d, {})[0] != [("SYSTem:StartStreamData", 0, 1)]:
+            failures += 1
+            print("  FAIL a table without an Example column shows no argument")
+    global self_test
+    for cb, text, example, waivers, extra, want, says, why in table:
+        with tempfile.TemporaryDirectory() as d:
+            paths = {}
+            for name, body in (
+                    ("scpi.c", "const scpi_command_t scpi_commands[] = {\n"
+                     '    {.pattern = "' + cmd + '", .callback = ' + cb + ",},\n"
+                     "    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n"
+                     "};\n"),
+                    ("allow", ""), ("waivers", waivers + "\n"),
+                    ("01.md", "| SCPI Command | Description | Example | "
+                     "Callback |\n| -- | -- | -- | -- |\n| " + cmd
+                     + (" | " + text if isinstance(text, str)
+                        else text[0] + " | x")
+                     + " | " + example + " | " + cb.split(",")[0] + " |\n")):
+                paths[name] = os.path.join(d, name)
+                with open(paths[name], "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            real_self_test, argv_saved, out = self_test, sys.argv, io.StringIO()
+            try:
+                self_test = lambda: 0      # main() runs it; do not recurse
+                sys.argv = ["x", "--wiki", d, "--scpi", paths["scpi.c"],
+                            "--allow", paths["allow"],
+                            "--arg-waivers", paths["waivers"]] + extra
+                with contextlib.redirect_stdout(out):
+                    rc = main()
+            except SystemExit as e:
+                rc = want if isinstance(want, str) and want in str(e) else e
+            finally:
+                self_test, sys.argv = real_self_test, argv_saved
+        text_ok = (says[1:] not in out.getvalue() if says.startswith("!")
+                   else says in out.getvalue())
+        if rc != want or not text_ok:
+            failures += 1
+            print(f"  FAIL argument check ({why}): exit {rc}, expected {want}"
+                  + ("" if text_ok else f"; stdout vs {says!r}"))
+    return cases, failures
+
+
 def self_test():
     """Check the abbreviation rule and the #907 house-style gate.
 
@@ -2154,6 +2619,8 @@ def self_test():
     failures += stdout_failures
     stream_cases, stream_failures = _self_test_stream_table()
     failures += stream_failures
+    arg_cases, arg_failures = _self_test_arguments()
+    failures += arg_failures
     if failures:
         print(f"\n::error::{failures} self-test(s) failed")
         return 1
@@ -2166,7 +2633,8 @@ def self_test():
           f"{wiki_cases}/{wiki_cases} wiki-entry cases + "
           f"{cb_cases}/{cb_cases} callback-name cases + "
           f"{stdout_cases}/{stdout_cases} diagnostics-stdout cases + "
-          f"{stream_cases}/{stream_cases} stream-table cases pass")
+          f"{stream_cases}/{stream_cases} stream-table cases + "
+          f"{arg_cases}/{arg_cases} argument cases pass")
     return 0
 
 
@@ -2444,6 +2912,9 @@ def main():
                     help="path to a clone of the daqifi-nyquist-firmware.wiki repo")
     ap.add_argument("--allow", default="tools/lint/scpi-wiki-allow.txt",
                     help="commands intentionally left out of the wiki")
+    ap.add_argument("--arg-waivers", default="tools/lint/scpi-wiki-args.txt",
+                    help="arguments a callback reads that the wiki does not "
+                         "show, each with a reason")
     ap.add_argument("--ghosts-warn-only", action="store_true",
                     help="report ghost rows without failing (for scheduled "
                          "runs -- see the note in main())")
@@ -2515,6 +2986,10 @@ def main():
     cb_violations = callback_violations(
         registered_callbacks(args.scpi), wiki_callbacks(args.wiki))
 
+    # #1196: so are the arguments its rows show.
+    arg_drift = argument_drift(registered_maxima(args.scpi), args.wiki,
+                               load_argument_waivers(args.arg_waivers), allow)
+
     print(f"registered SCPI commands : {len(live)}")
     print(f"commented-out patterns   : {len(commented)} (not shipped, ignored)")
     print(f"wiki command rows        : {len(rows)}")
@@ -2543,12 +3018,26 @@ def main():
         for cmd in s_ghosts:
             print(f"    {cmd}")
 
+    args_fatal = print_argument_drift(arg_drift, args.arg_waivers,
+                                      args.ghosts_warn_only)
+    args_clean = not (arg_drift[0] or arg_drift[1] or arg_drift[2]
+                      or arg_drift[4] or arg_drift[5])  # [3] is information
+
+    comments = html_comments(args.wiki)
+    if comments:
+        print(f"\n::error::{len(comments)} HTML comment(s) in the wiki. "
+              f"Readers cannot see what they hide, and this check would count "
+              f"it:")
+        for where in comments:
+            print(f"    {where}")
+
     fatal_ghosts = ghosts and not args.ghosts_warn_only
-    if (not undocumented and not ghosts and not style_violated
-            and not cb_violations
+    if (not undocumented and not ghosts and not style_violated and not comments
+            and not cb_violations and args_clean
             and not s_missing and not s_wrong and not s_ghosts):
-        print("\nOK: the wiki and the command table agree (callback names "
-              "included), and the #907 house-style gate is clean.")
+        print("\nOK: the wiki and the command table agree (callback names and "
+              "argument counts included), and the #907 house-style gate is "
+              "clean.")
         return 0
 
     if undocumented:
@@ -2588,7 +3077,7 @@ def main():
               "function name.")
 
     return 1 if (undocumented or fatal_ghosts or style_violated
-                 or cb_violations or stream_fatal) else 0
+                 or cb_violations or stream_fatal or args_fatal or comments) else 0
 
 
 if __name__ == "__main__":
