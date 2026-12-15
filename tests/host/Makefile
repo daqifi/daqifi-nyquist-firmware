@@ -2669,10 +2669,11 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	@# means nothing is running, and it adds no path that skips either term.)
 	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
 	 case "$$pp" in \
-	   *"taskENTER_CRITICAL(); got = !gSdScpiClaim && !sd_card_manager_IsBusyLocked(); if (got) { gSdScpiClaim = true; gUsbReplyAbandoned = false; } taskEXIT_CRITICAL();"*) ;; \
+	   *"taskENTER_CRITICAL(); got = !gSdScpiClaim && !gSdOpTicketPending && !sd_card_manager_IsBusyLocked(); if (got) { gSdScpiClaim = true; gUsbReplyAbandoned = false; } taskEXIT_CRITICAL();"*) ;; \
 	   *) echo "ERROR: #1124 r21 PIN 15: sd_card_manager_TryClaim no longer"; \
 	      echo "       decides the claim from BOTH the claim flag and the busy"; \
-	      echo "       predicate inside one critical section (#829)."; \
+	      echo "       predicate inside one critical section (#829), with"; \
+	      echo "       #1479's unpublished-ticket term between them."; \
 	      echo "       Single-session exclusivity is what stops a concurrent"; \
 	      echo "       SD:FILE/SD:DIR moving a running session's name, and the"; \
 	      echo "       overwrite grant's path binding relies on it."; \
@@ -8794,6 +8795,46 @@ $(STOP1201_BIN): test_1201_stop_requested_since.c test_framework.h \
 	       rm -f $(STOP1201_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(STOP1201_BIN) test_1201_stop_requested_since.c
 
+# #1504: SYST:STR:BENCHmark 2 forces the midscale test pattern when none is
+# set, and before #1504 BENCHmark 0 never cleared it, so later sessions
+# recorded synthetic data unmarked.
+#   $(BENCH1504_BIN)  compiles the REAL test-mode block of streaming.c,
+#                     spliced verbatim from its BEGIN marker to its END marker
+#                     into $(BENCH1504_GEN), and runs the rule against it.
+#   $(PIN1504)        pins the wiring the binary cannot see: no SCPI path
+#                     restores through the two setters, both save sites
+#                     restore on every exit, boot clears the flag, the block
+#                     holds all six functions, and the test's struct matches
+#                     streaming.h. Its --self-test runs its mutants first.
+BENCH1504_BIN := run_1504_tests
+BENCH1504_GEN := gen_1504_test_mode.h
+BENCH1504_SRC := ../../firmware/src/services/streaming.c
+PIN1504       := check_1504_test_mode_wiring.py
+
+$(BENCH1504_BIN): test_1504_bench_forced_pattern.c test_framework.h $(BENCH1504_SRC) \
+                  ../../firmware/src/services/streaming.h \
+                  ../../firmware/src/services/SCPI/SCPIInterface.c $(PIN1504) $(RECIPES)
+	@$(PYTHON) $(PIN1504) --self-test >/dev/null \
+	  || { echo "ERROR: $(PIN1504) --self-test FAILED, so its verdict on the"; \
+	       echo "       #1504 wiring cannot be trusted:"; \
+	       $(PYTHON) $(PIN1504) --self-test; exit 1; }
+	@$(PYTHON) $(PIN1504)
+	@# Splice the block between its markers. The bound is LOOSE on purpose
+	@# (the #981 lesson): a tight line count would fail the BUILD on the very
+	@# source changes this binary exists to catch by RUNNING them.
+	@sed -n '/^\/\* #1504 TEST-MODE BLOCK BEGIN\./,/^\/\* #1504 TEST-MODE BLOCK END \*\//p' \
+	     $(BENCH1504_SRC) | tr -d '\r' > $(BENCH1504_GEN)
+	@lines=`wc -l < $(BENCH1504_GEN) | tr -d ' '`; \
+	 test "$$lines" -ge 20 && test "$$lines" -le 400 \
+	   && grep -q 'void Streaming_SetBenchmarkMode(' $(BENCH1504_GEN) \
+	   && tail -1 $(BENCH1504_GEN) | grep -q 'TEST-MODE BLOCK END' \
+	  || { echo "ERROR: could not splice the #1504 test-mode block out of"; \
+	       echo "       $(BENCH1504_SRC): got $$lines line(s). A marker was"; \
+	       echo "       reworded or left column 0, and a test that compiles"; \
+	       echo "       against nothing must not pass."; \
+	       rm -f $(BENCH1504_GEN); exit 1; }
+	$(CC) $(CFLAGS) -o $(BENCH1504_BIN) test_1504_bench_forced_pattern.c
+
 # #936: SYST:STOR:SD:BENCHmark must CHECK the arm's suspend-refusal. Like
 # $(BENCH_BIN) and $(SUSPEND_BIN), SCPIStorageSD.c is not host-compilable
 # (FreeRTOS + libscpi + Harmony + the board graph), so test_936 re-implements
@@ -9248,9 +9289,9 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 
 run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1385-list-reopen \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1385-list-reopen \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9333,6 +9374,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(LOGONCE_BIN)
 	./$(FRAMEGATE1403_BIN)
 	./$(STOP1201_BIN)
+	./$(BENCH1504_BIN)
 	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
 	./$(BENCHREP1336_BIN)
@@ -9978,7 +10020,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
@@ -10137,6 +10179,23 @@ check-1478-drive-select-bound: check_1478_drive_select_bound.py \
 	  || { python3 check_1478_drive_select_bound.py; exit 1; }
 	@python3 check_1478_drive_select_bound.py --self-test >/dev/null \
 	  || { python3 check_1478_drive_select_bound.py --self-test; exit 1; }
+
+# #1479: an SD waiter (SD:LISt?, SD:DELete, SD:SPACe?) accepts only its OWN
+# operation's completion and result. Behavioural: compiles the REAL ticket code
+# out of sd_card_manager.c (signal helpers, both waits, open/abandon, TryClaim)
+# and runs the cross-transport race from the issue plus the edge cases; pins
+# every give site and the three handlers; --self-test requires every mutant to
+# fail a named case.
+.PHONY: check-1479-op-completion-bound
+check-1479-op-completion-bound: check_1479_op_completion_bound.py \
+                                check_1474_mount_failure_reported.py \
+                                check_1427_mask_width_wiring.py $(SD_MANAGER_SRC) \
+                                $(FW_SVC)/sd_card_services/sd_card_manager.h \
+                                $(SD_BENCH_SRC) $(RECIPES)
+	@python3 check_1479_op_completion_bound.py >/dev/null \
+	  || { python3 check_1479_op_completion_bound.py; exit 1; }
+	@python3 check_1479_op_completion_bound.py --self-test >/dev/null \
+	  || { python3 check_1479_op_completion_bound.py --self-test; exit 1; }
 
 .PHONY: check-1266-suffix-flag
 CHECK1266_SRCS = --src $(WIFI_MGR_SRC) --scpilan $(SCPILAN1266_SRC) \

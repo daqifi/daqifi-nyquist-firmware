@@ -87,10 +87,10 @@ SITES = (
 PINS = {
     "CrcStart": "2f600a6f9cdcedf3fcdcd309b61cb811102f5f23f33ebd88a5655d6e5641816d",
     "GetData": "f3bc09f7c86a5b761477eccee0babee73cfa227f628abbca97e272e35187061d",
-    "ListDir": "455a47768d077fb0d79e3af75fc448c8930067058d364ff7e1a2811fdd5d5902",
-    "Delete": "0446c28e18e615b4b1cec74c42edf1107227a9afad3ac47523174c809cc8d734",
+    "ListDir": "aaec5c6dcb6acee92a23247873c247d7edb081ef74ffb33e498e1daee3e2fb28",
+    "Delete": "0b28a169ae10cbb6bf54d4021b44ca1d36c5df28d4eb27a8cb91d7046102557a",
     "Format": "c9435f4dce20d9e7bcd342ebce81f2cbe4af60f0eea31e9c4ddc07aed60ea2b9",
-    "SpaceGet": "06781bc887fc32ff454d90c3fe72a0bc0587ef494c26e7b5b9b57fb036c049ab",
+    "SpaceGet": "1857b5a8e8d7ce182745519a8df4d0176a2f8ce9be9025a248bd8545bcadb84a",
     "Benchmark": "0d65464aa8073c5d57f5340fdfb8739ca13818ec178777eb4b7f8cf262a9e17a",
     "Streaming": "167fb0affab77228ce4ee2aa78fe31356b43699da90cd7731a3625b49079c47f",
 }
