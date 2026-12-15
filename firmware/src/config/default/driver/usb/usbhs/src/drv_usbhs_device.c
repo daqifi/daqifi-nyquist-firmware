@@ -4073,7 +4073,7 @@ uint32_t DRV_USBHS_DEVICE_EndpointTxCancel(uint8_t endpoint)
  * The caller must hold a critical section (taskENTER_CRITICAL). That masks the
  * USB and USB-DMA interrupts (both priority 1, evic) and stops another task
  * submitting an IRP, so the fields describe one moment, except that the
- * hardware can still set rxPacketReady or finish a copy between the reads. */
+ * hardware can still set packetReady or finish a copy between the reads. */
 bool DRV_USBHS_DEVICE_EndpointRxStateGet(uint8_t endpoint, DRV_USBHS_RX_STATE * state)
 {
     DRV_USBHS_OBJ * hDriver = &gDrvUSBObj[0];
