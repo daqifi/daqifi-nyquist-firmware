@@ -1086,6 +1086,180 @@ def _self_test_stream_table():
     return cases, failures
 
 
+# #1196 part 2: the ARGUMENTS. Every row declares the most parameters its
+# callback can read, SCPI_MAXP(n), and scpi_param_bound.py pins that n to the
+# code. So a new optional argument raises n, and a wiki row that does not show
+# it is found here instead of passing. The table does not NAME its parameters,
+# so the check counts: an argument is documented when a written-out use of the
+# command shows it, in the Example cell or, in any other cell, inside a
+# `code span` (`SYST:COMM:LAN:APPLY <save>`). Optional brackets are read as
+# present, so `CMD <a>[,<b>]` shows two. Prose that only talks about an
+# argument cannot be counted and does not pass.
+_MAXP = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
+PLACEHOLDER_CALLBACK = "SCPI_NotImplemented"  # answers an error, reads nothing
+_SPELLING = re.compile(r"(?<![\w:*])\*?[A-Za-z]\w*(?::\w+)*\??(?![\w:])")
+# One written argument: quoted text, <placeholder>, or a value -- a number, or
+# a mnemonic in capitals. A lower-case word is prose ("CMD turns echo off").
+_ARGUMENT = re.compile(
+    r"\"[^\"]*\"|'[^']*'|<[^<>]+>"
+    r"|[-+#.]?\d[\w.+-]*(?:\|[\w.+-]+)*|#[HBQ]\w+"
+    r"|[A-Z][A-Z0-9_]*(?:\|[A-Z0-9_]+)*(?![\w:])")
+
+
+def registered_maxima(scpi_c):
+    """[(pattern, callback, maximum or None)] for every LIVE row, in order."""
+    _raw, live_src = _spliced_and_live(scpi_c)
+    out = []
+    for m in _REGISTRATION.finditer(live_src):
+        tag = _TAG_AFTER.match(live_src, m.end(2))
+        n = _MAXP.search(tag.group(1)) if tag else None
+        out.append((_joined(m.group(1)), m.group(2),
+                    int(n.group(1)) if n else None))
+    return out
+
+
+def count_arguments(text):
+    """How many arguments `text` starts with; it is what follows a command."""
+    if not text[:1].isspace():
+        return 0
+    pos, n = len(text) - len(text.lstrip()), 0
+    while True:
+        m = _ARGUMENT.match(text, pos)
+        if not m:
+            return n
+        n += 1
+        sep = re.compile(r"\s*,\s*").match(text, m.end())
+        if not sep:
+            return n
+        pos = sep.end()
+
+
+def _plain(cell):
+    """A cell's text with Markdown escapes and optional-argument brackets
+    removed; quoted text keeps its brackets."""
+    cell = re.sub(r"\\([|<>_*\[\]])", r"\1", cell)
+    cell = cell.replace("&lt;", "<").replace("&gt;", ">")
+    cell = re.sub(r"<br\s*/?>", " ; ", cell)
+    return "".join(p if i % 2 else re.sub(r"[\[\]]", "", p)
+                   for i, p in enumerate(re.split(r"(\"[^\"]*\")", cell)))
+
+
+def shown_arguments(text, pattern):
+    """[argument count] for each written-out use of `pattern` in `text`."""
+    return [count_arguments(text[m.end():]) for m in _SPELLING.finditer(text)
+            if is_form_of(m.group(0), pattern)]
+
+
+def load_argument_waivers(path):
+    """{pattern: (shown, maximum)} from `PATTERN shown/maximum  # reason`.
+
+    Both numbers are pinned: a waiver covers the gap that was reviewed, not
+    the command. A malformed line or one without a reason is refused."""
+    out = {}
+    if not path or not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for no, line in enumerate(fh, 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            m = re.fullmatch(r"(\S+)\s+(\d+)/(\d+)\s+#\s*\S.*", line.strip())
+            if not m or m.group(1) in out:
+                sys.exit(f"error: {path}:{no}: expected one `PATTERN "
+                         f"shown/maximum  # reason` per command")
+            out[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+    return out
+
+
+def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
+    """(missing, too_many, undeclared, placeholders, stale).
+
+    missing      [(pattern, shown, maximum)] -- shown is the most any row shows
+    too_many     [(written command, shown, maximum)] -- an Example the firmware
+                 refuses with -108
+    undeclared   [pattern] live, no SCPI_MAXP, and not a placeholder: UNCHECKED
+    placeholders [pattern] SCPI_NotImplemented rows, which read nothing
+    stale        [pattern] waivers that no longer describe the gap they name
+    """
+    shown, too_many = {}, set()
+    for cmd, row, hdr in _iter_command_rows(wiki_dir):
+        # The FIRST accepting registration is the one libscpi dispatches to.
+        hit = next((x for x in maxima if is_form_of(cmd, x[0])), None)
+        if hit is None or hit[2] is None:
+            continue
+        pat, _cb, most = hit
+        best = shown.setdefault(pat, 0)
+        for i, cell in enumerate(split_row(row)):
+            if i == 0 or (i < len(hdr) and hdr[i].startswith("example")):
+                texts, example = [_plain(cell).replace("`", "")], i != 0
+            else:
+                texts, example = re.findall(r"`([^`]+)`", _plain(cell)), False
+            for n in (k for t in texts for k in shown_arguments(t, pat)):
+                if n <= most:
+                    best = max(best, n)
+                elif example:
+                    too_many.add((cmd, n, most))
+                    best = most          # it does show every one there is
+                # else: prose quoting a use the firmware refuses documents
+                # nothing, so it is neither an error nor a vote.
+        shown[pat] = best
+
+    missing, undeclared, placeholders, used = [], [], [], set()
+    for pat, cb, most in maxima:
+        if most is None:
+            (placeholders if cb == PLACEHOLDER_CALLBACK
+             else undeclared).append(pat)
+        elif pat in shown and pat not in allow and shown[pat] < most:
+            if waivers.get(pat) == (shown[pat], most):
+                used.add(pat)
+            else:
+                missing.append((pat, shown[pat], most))
+    stale = sorted(set(waivers) - used - {p for p, _s, _m in missing})
+    return (sorted(set(missing)), sorted(too_many), sorted(set(undeclared)),
+            sorted(set(placeholders)), stale)
+
+
+def print_argument_drift(drift, waiver_path, scheduled):
+    """Print argument_drift()'s result; return True if it must fail the run."""
+    missing, too_many, undeclared, placeholders, stale = drift
+    print(f"no declared maximum      : {len(placeholders)} placeholder(s) "
+          f"({PLACEHOLDER_CALLBACK}), arguments not checked")
+    for pat in placeholders:
+        print(f"    {pat}")
+    if undeclared:
+        print(f"\n::error::{len(undeclared)} command(s) declare no SCPI_MAXP, "
+              f"so their wiki arguments CANNOT be checked (#1196):")
+        for pat in undeclared:
+            print(f"    {pat}")
+        print("\n  Run tools/lint/scpi_param_bound.py; it computes the maximum.")
+    if missing:
+        print(f"\n::error::{len(missing)} command(s) accept an argument the "
+              f"wiki does not show (#1196):")
+        for pat, n, most in missing:
+            which = (f"argument {most} of {most} is" if most == n + 1
+                     else f"arguments {n + 1} to {most} of {most} are")
+            print(f"    {pat}: accepts up to {most}, the row shows {n}; "
+                  f"{which} in neither the example nor the text")
+        print("\n  Write a use that shows it: in the Example cell, or in the")
+        print("  text as `CMD <a>[,<b>]` in backticks. If the callback reads it")
+        print(f"  only to refuse it, waive it with a reason in {waiver_path}.")
+    # Ordering, as for ghosts in main(): the wiki is pushed before the PR that
+    # adds an argument (or drops a waiver) merges, so on main both of these can
+    # be the process working. A scheduled run only warns.
+    level = "warning" if scheduled else "error"
+    if too_many:
+        print(f"\n::{level}::{len(too_many)} wiki example(s) send more "
+              f"arguments than the command accepts; the device answers -108:")
+        for cmd, n, most in too_many:
+            print(f"    {cmd}: the example sends {n}, the maximum is {most}")
+    if stale:
+        print(f"\n::{level}::{len(stale)} waiver(s) in {waiver_path} no longer "
+              f"match; remove or correct them:")
+        for pat in stale:
+            print(f"    {pat}")
+    return bool(missing or undeclared
+                or ((too_many or stale) and not scheduled))
+
+
 def load_allowlist(path):
     if not path or not os.path.exists(path):
         return set()
@@ -1691,16 +1865,18 @@ def _self_test_wiki_entry():
     import io
     import tempfile
 
+    # Each row declares its maximum, so the argument check (#1196 part 2) is
+    # clean too and cannot be what makes these exit non-zero.
     wiki_entry_cases = (
-        ('    {.pattern = "SYSTem:chanCALM", .callback = SCPI_A,},\n',
+        ('    {.pattern = "SYSTem:chanCALM", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n',
          ("SYSTem:chanCALM",), "S1"),
-        ('    {.pattern = "CONFigure:ADC:CHANnel", .callback = SCPI_A,},\n'
-         '    {.pattern = "CONFigure:ADC:CHANcalm", .callback = SCPI_B,},\n',
+        ('    {.pattern = "CONFigure:ADC:CHANnel", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n'
+         '    {.pattern = "CONFigure:ADC:CHANcalm", .callback = SCPI_B, .tag = SCPI_MAXP(0),},\n',
          ("CONFigure:ADC:CHANnel", "CONFigure:ADC:CHANcalm"), "S2"),
-        ('    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_A,},\n'
-         '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_B,},\n',
+        ('    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n'
+         '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_B, .tag = SCPI_MAXP(0),},\n',
          ("SYSTem:DEVice:NAME",), "S3"),
-        ('    {.pattern = "SYSTem:DEVice:NAME#", .callback = SCPI_A,},\n',
+        ('    {.pattern = "SYSTem:DEVice:NAME#", .callback = SCPI_A, .tag = SCPI_MAXP(0),},\n',
          ("SYSTem:DEVice:NAME#",), "domain guard"),
     )
     cases, failures = len(wiki_entry_cases), 0
@@ -1733,7 +1909,7 @@ def _self_test_wiki_entry():
             try:
                 self_test = _spy_pass
                 sys.argv = ["scpi_wiki_sync.py", "--wiki", wiki, "--scpi", c,
-                            "--allow", allow]
+                            "--allow", allow, "--arg-waivers", allow]
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = main()
             finally:
@@ -1844,7 +2020,8 @@ def _self_test_callbacks():
     import tempfile
 
     c_src = ('const scpi_command_t scpi_commands[] = {\n'
-             '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_Real,},\n'
+             '    {.pattern = "SYSTem:DEVice:NAME", .callback = SCPI_Real, '
+             '.tag = SCPI_MAXP(0),},\n'
              '    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n'
              '};\n')
     hdr4 = ("| SCPI Command | Description | Example | Firmware Callback |\n"
@@ -1906,7 +2083,7 @@ def _self_test_callbacks():
             try:
                 self_test = _spy_pass
                 sys.argv = ["scpi_wiki_sync.py", "--wiki", wiki, "--scpi", c,
-                            "--allow", allow]
+                            "--allow", allow, "--arg-waivers", allow]
                 with contextlib.redirect_stdout(io.StringIO()):
                     rc = main()
             finally:
@@ -2123,6 +2300,109 @@ def _self_test_callbacks():
     return cases, failures
 
 
+def _self_test_arguments():
+    """Pin the #1196 argument check, each case through `main() --wiki`.
+
+    One synthetic command per case, documented and with the right callback, so
+    the argument check alone decides the exit code. `want` is the exit code and
+    `says` a phrase stdout must (or, starting with "!", must not) contain: an
+    exit code alone cannot tell WHICH check failed.
+    """
+    import contextlib
+    import io
+    import tempfile
+
+    cmd = "SYSTem:DEVice:NAME"
+    real, none = "SCPI_Real, .tag = SCPI_MAXP(%d)", "SCPI_Real"
+    over, miss = "example(s) send more", "in neither the example nor"
+    # (callback and tag, description, example, waivers, extra argv, want, says, why)
+    table = [
+        (real % 1, "x", cmd + " 1", "", [], 0, "!" + miss, "shown in the example"),
+        (real % 0, "x", cmd, "", [], 0, "!" + miss, "takes none, shows none"),
+        (real % 1, "x", cmd + " 1,2", "", [], 1, over, "too many in the example"),
+        (real % 1, "x", cmd + " 1,2", "", ["--ghosts-warn-only"], 0, over,
+         "too many, scheduled: the wiki is pushed first"),
+        (real % 2, "`SYST:DEV:NAME <a>[,<b>]` sets it", cmd + " 1", "", [], 0,
+         "!" + miss, "missing in the example, named in the text"),
+        (real % 2, "`SYST:DEV:NAME \\<a\\|b\\>,<c>`", cmd + " 1", "", [], 0,
+         "!" + miss, "Markdown-escaped placeholder"),
+        (real % 2, "x", cmd + " 1", "", [], 1,
+         "shows 1; argument 2 of 2 is " + miss, "missing everywhere, and named"),
+        (real % 3, "x", cmd, "", ["--ghosts-warn-only"], 1,
+         "shows 0; arguments 1 to 3 of 3 are " + miss, "scheduled runs still fail on it"),
+        (real % 1, "Optional 1 applies it", cmd, "", [], 1, miss,
+         "prose about an argument is not a use of it"),
+        (real % 1, "SYST:DEV:NAME 1 outside a code span", cmd, "", [], 1, miss,
+         "only a code span counts in the text"),
+        (real % 1, "`SYST:DEV:OTHer 1`", cmd, "", [], 1, miss,
+         "another command's use"),
+        (real % 1, "`SYST:DEV:NAME? 1`", cmd, "", [], 1, miss,
+         "the query's use is not the setter's"),
+        (real % 1, "`SYST:DEV:NAME 1,2` answers -108", cmd + " 1", "", [], 0,
+         "!" + over, "the text may quote a refused use"),
+        (real % 1, "`SYST:DEV:NAME 1,2` answers -108", cmd, "", [], 1, miss,
+         "... and a refused use documents nothing"),
+        (real % 1, "x", cmd + ' "a,b [c]"', "", [], 0, "!" + over,
+         "a comma inside quotes separates nothing"),
+        (real % 1, "x", cmd + " turns it on", "", [], 1, miss,
+         "a lower-case word is prose"),
+        (real % 1, "x", cmd + "<br>" + cmd + " ON", "", [], 0, "!" + miss,
+         "the second of two examples"),
+        (none, "x", cmd + " 1", "", [], 1, "declare no SCPI_MAXP",
+         "no declared maximum is reported, not skipped"),
+        ("SCPI_NotImplemented", "x", cmd, "", [], 0,
+         "1 placeholder(s) (SCPI_NotImplemented), arguments not checked\n    "
+         + cmd, "a placeholder is listed by name"),
+        (real % 2, "x", cmd + " 1", cmd + " 1/2  # read to refuse it", [], 0,
+         "!" + miss, "waived"),
+        (real % 3, "x", cmd + " 1", cmd + " 1/2  # read to refuse it", [], 1,
+         miss, "a waiver does not cover a new argument"),
+        (real % 1, "x", cmd + " 1", cmd + " 0/1  # read to refuse it", [], 1,
+         "no longer match", "a stale waiver"),
+        (real % 1, "x", cmd + " 1", cmd + " 0/1  # read to refuse it",
+         ["--ghosts-warn-only"], 0, "no longer match",
+         "a stale waiver, scheduled"),
+        (real % 2, "x", cmd + " 1", cmd + " 1/2", [], "expected one", "",
+         "a waiver without a reason is refused"),
+    ]
+    cases, failures = len(table), 0
+    global self_test
+    for cb, text, example, waivers, extra, want, says, why in table:
+        with tempfile.TemporaryDirectory() as d:
+            paths = {}
+            for name, body in (
+                    ("scpi.c", "const scpi_command_t scpi_commands[] = {\n"
+                     '    {.pattern = "' + cmd + '", .callback = ' + cb + ",},\n"
+                     "    {.pattern = NULL, .callback = SCPI_NotImplemented,},\n"
+                     "};\n"),
+                    ("allow", ""), ("waivers", waivers + "\n"),
+                    ("01.md", "| SCPI Command | Description | Example | "
+                     "Callback |\n| -- | -- | -- | -- |\n| " + cmd + " | " + text
+                     + " | " + example + " | " + cb.split(",")[0] + " |\n")):
+                paths[name] = os.path.join(d, name)
+                with open(paths[name], "w", encoding="utf-8") as fh:
+                    fh.write(body)
+            real_self_test, argv_saved, out = self_test, sys.argv, io.StringIO()
+            try:
+                self_test = lambda: 0      # main() runs it; do not recurse
+                sys.argv = ["x", "--wiki", d, "--scpi", paths["scpi.c"],
+                            "--allow", paths["allow"],
+                            "--arg-waivers", paths["waivers"]] + extra
+                with contextlib.redirect_stdout(out):
+                    rc = main()
+            except SystemExit as e:
+                rc = want if isinstance(want, str) and want in str(e) else e
+            finally:
+                self_test, sys.argv = real_self_test, argv_saved
+        text_ok = (says[1:] not in out.getvalue() if says.startswith("!")
+                   else says in out.getvalue())
+        if rc != want or not text_ok:
+            failures += 1
+            print(f"  FAIL argument check ({why}): exit {rc}, expected {want}"
+                  + ("" if text_ok else f"; stdout vs {says!r}"))
+    return cases, failures
+
+
 def self_test():
     """Check the abbreviation rule and the #907 house-style gate.
 
@@ -2154,6 +2434,8 @@ def self_test():
     failures += stdout_failures
     stream_cases, stream_failures = _self_test_stream_table()
     failures += stream_failures
+    arg_cases, arg_failures = _self_test_arguments()
+    failures += arg_failures
     if failures:
         print(f"\n::error::{failures} self-test(s) failed")
         return 1
@@ -2166,7 +2448,8 @@ def self_test():
           f"{wiki_cases}/{wiki_cases} wiki-entry cases + "
           f"{cb_cases}/{cb_cases} callback-name cases + "
           f"{stdout_cases}/{stdout_cases} diagnostics-stdout cases + "
-          f"{stream_cases}/{stream_cases} stream-table cases pass")
+          f"{stream_cases}/{stream_cases} stream-table cases + "
+          f"{arg_cases}/{arg_cases} argument cases pass")
     return 0
 
 
@@ -2444,6 +2727,9 @@ def main():
                     help="path to a clone of the daqifi-nyquist-firmware.wiki repo")
     ap.add_argument("--allow", default="tools/lint/scpi-wiki-allow.txt",
                     help="commands intentionally left out of the wiki")
+    ap.add_argument("--arg-waivers", default="tools/lint/scpi-wiki-args.txt",
+                    help="arguments a callback reads that the wiki does not "
+                         "show, each with a reason")
     ap.add_argument("--ghosts-warn-only", action="store_true",
                     help="report ghost rows without failing (for scheduled "
                          "runs -- see the note in main())")
@@ -2515,6 +2801,10 @@ def main():
     cb_violations = callback_violations(
         registered_callbacks(args.scpi), wiki_callbacks(args.wiki))
 
+    # #1196: so are the arguments its rows show.
+    arg_drift = argument_drift(registered_maxima(args.scpi), args.wiki,
+                               load_argument_waivers(args.arg_waivers), allow)
+
     print(f"registered SCPI commands : {len(live)}")
     print(f"commented-out patterns   : {len(commented)} (not shipped, ignored)")
     print(f"wiki command rows        : {len(rows)}")
@@ -2543,12 +2833,18 @@ def main():
         for cmd in s_ghosts:
             print(f"    {cmd}")
 
+    args_fatal = print_argument_drift(arg_drift, args.arg_waivers,
+                                      args.ghosts_warn_only)
+    args_clean = not (arg_drift[0] or arg_drift[1] or arg_drift[2]
+                      or arg_drift[4])      # [3], placeholders, is information
+
     fatal_ghosts = ghosts and not args.ghosts_warn_only
     if (not undocumented and not ghosts and not style_violated
-            and not cb_violations
+            and not cb_violations and args_clean
             and not s_missing and not s_wrong and not s_ghosts):
-        print("\nOK: the wiki and the command table agree (callback names "
-              "included), and the #907 house-style gate is clean.")
+        print("\nOK: the wiki and the command table agree (callback names and "
+              "argument counts included), and the #907 house-style gate is "
+              "clean.")
         return 0
 
     if undocumented:
@@ -2588,7 +2884,7 @@ def main():
               "function name.")
 
     return 1 if (undocumented or fatal_ghosts or style_violated
-                 or cb_violations or stream_fatal) else 0
+                 or cb_violations or stream_fatal or args_fatal) else 0
 
 
 if __name__ == "__main__":

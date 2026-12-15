@@ -1,0 +1,30 @@
+# Arguments a callback reads that the wiki deliberately does not show (#1196).
+#
+#   PATTERN  shown/maximum  # reason
+#
+# shown   = the most arguments any use in the wiki row shows
+# maximum = the row's SCPI_MAXP(n) in SCPIInterface.c
+# Both are pinned, so a waiver covers the one gap that was reviewed: a new
+# optional argument raises the maximum and the row must show it.
+# Read by tools/lint/scpi_wiki_sync.py. An argument that DOES something belongs
+# in the wiki, not here.
+
+SYSTem:COMMunicate:I2C:ENAble     1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:I2C:FREQuency  1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:I2C:SCAN?      0/1  # one more is read only to refuse it
+SYSTem:COMMunicate:I2C:SEGment    2/3  # one more is read only to refuse it
+SYSTem:COMMunicate:I2C:SEGment?   1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:I2C:TRANsfer?  3/4  # one more is read only to refuse it
+SYSTem:COMMunicate:LAN:PASs       1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:LAN:SSID       1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:SPI:CONFig     6/7  # one more is read only to refuse it
+SYSTem:COMMunicate:SPI:ENAble     1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:SPI:TRANsfer?  1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:UART:CONFig    6/7  # one more is read only to refuse it
+SYSTem:COMMunicate:UART:ENAble    1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:UART:INVert    2/3  # one more is read only to refuse it
+SYSTem:COMMunicate:UART:READ?     1/2  # one more is read only to refuse it
+SYSTem:COMMunicate:UART:WRITe     1/2  # one more is read only to refuse it
+SYSTem:STORage:SD:GET             2/3  # one more is read only to refuse it
+SYSTem:LOG:TEST                   0/1  # read only in a CRASH_RECORD_TEST_HOOK test build
+SYSTem:SYSInfoPB?                 0/1  # parsed (a malformed one is refused), then unused
