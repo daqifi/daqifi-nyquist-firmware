@@ -2891,6 +2891,34 @@ static scpi_result_t SCPI_RefuseSessionStartBusy(scpi_t * context,
     return SCPI_RES_ERR;
 }
 
+/* #1506: no session starts while an iperf2 run is active -- the mirror of
+ * Iperf2_RefuseIfStreaming, which refuses every iperf2 start while a session
+ * is live. Without it a session could start under a saturating iperf2 load
+ * on the WINC, and the run's stop (Iperf2_Stop -> MaybeAutoReset, on by
+ * default) would then hard-reset the WiFi module under it.
+ *
+ * CALL IT WITH THE SESSION-START CLAIM HELD. That is what makes the read
+ * stable: while the claim is held the #1358 dispatch gate refuses every
+ * SYST:WIFI:IPERF:* command (they are untagged, and gSessionStartBusy makes
+ * the session read as live), and while an iperf2 command is in its callback
+ * it is counted in flight, so Streaming_BeginSessionStart answers BUSY. The
+ * iperf2 starts set gCtx.mode inside that callback, and nothing else moves the
+ * mode off IDLE. A run that ends on its own while we hold the claim only makes
+ * the answer stale in the safe direction.
+ *
+ * Every session, not only a WiFi one, so the pair is symmetric:
+ * Iperf2_RefuseIfStreaming refuses whatever the interface, and an SD session
+ * shares SPI4 with the WINC as well. */
+static bool SCPI_RefuseSessionStartIfIperf(scpi_t * context, const char *what) {
+    if (!Iperf2_IsActive()) {
+        return false;
+    }
+    LOG_E("%.40s refused (#1506): an iperf2 run is active. "
+          "SYST:WIFI:IPERF:STOP first.", what);
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+    return true;
+}
+
 /* --- #850: the session-start claim runner ---------------------------------
  *
  * Every command that arms a streaming session runs its body through here, so
@@ -3015,6 +3043,10 @@ static scpi_result_t SCPI_RunSessionStartClaimed(scpi_t * context,
 
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, what);
+    }
+    if (SCPI_RefuseSessionStartIfIperf(context, what)) {
+        Streaming_EndSessionStart();
+        return SCPI_RES_ERR;
     }
     scpi_result_t result = body(context, stopGenPinned, stopActivePinned);
     Streaming_EndSessionStart();
@@ -4795,7 +4827,11 @@ static scpi_result_t SCPI_Iperf2_TxBlast(scpi_t * context) {
     int32_t port, duration_sec;
     if (!SCPI_ParamInt32(context, &port, TRUE)) return SCPI_RES_ERR;
     if (!SCPI_ParamInt32(context, &duration_sec, TRUE)) return SCPI_RES_ERR;
-    if (port <= 0 || port > 65535 || duration_sec <= 0) {
+    /* #1506: the 3600 s ceiling is checked here as well as in
+     * Iperf2_StartTxBlast (IPERF2_MAX_DURATION_S), so an over-long duration
+     * answers -222 like the client commands (Iperf2_ParseClientArgs), not the
+     * -200 the module's refusal used to turn into. */
+    if (port <= 0 || port > 65535 || duration_sec <= 0 || duration_sec > 3600) {
         SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
         return SCPI_RES_ERR;
     }
@@ -7558,6 +7594,10 @@ static scpi_result_t SCPI_StartStreaming(scpi_t * context) {
 
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, "SYSTem:STReam:START");
+    }
+    if (SCPI_RefuseSessionStartIfIperf(context, "SYSTem:STReam:START")) {
+        Streaming_EndSessionStart();
+        return SCPI_RES_ERR;
     }
     scpi_result_t result = SCPI_StartStreamingClaimed(context, freq,
                                                       freqProvided,
