@@ -194,6 +194,27 @@ def preprocess(unit, incs, macros, mode="host", cwd=PROJECT, text=None):
     return p.stdout
 
 
+def assembly_problems(paths, readers):
+    """An assembly file is not parsed, so it may not name a reader at all."""
+    problems = []
+    for path in sorted(paths):
+        with open(path, encoding="latin-1") as fh:
+            words = set(_IDENT.findall(fh.read()))
+        for w in sorted(words & (set(readers) | {PRIMITIVE, DISPATCHER})):
+            problems.append("%s names the reader %s; assembly is not analysed"
+                            % (path, w))
+    return problems
+
+
+def assembly_files(repo=REPO):
+    """The .S/.s files configurations.xml compiles, as absolute paths."""
+    d = os.path.join(repo, "firmware", "daqifi.X")
+    root = ET.parse(os.path.join(d, "nbproject", "configurations.xml"))
+    return {os.path.normpath(os.path.join(d, ip.text.strip()))
+            for ip in root.getroot().iter("itemPath")
+            if re.search(r"\.[sS]$", (ip.text or "").strip())}
+
+
 def _refuse_other_flags(name, conf, incs, macros):
     """Refuse a setting that could change what the preprocessor sees and that
     configurations() does not pass on: free-form compiler options other than
@@ -1469,8 +1490,11 @@ def run_texts(sources, lists=None, variants=None):
 
 def _predefined():
     # __STDC__ and __STDC_VERSION__ are the host preprocessor's, from STD.
-    return set(re.findall(r"^#define (\w+)", _file_text(PREDEFS), re.M)) | {
-        "__STDC__", "__STDC_VERSION__"}
+    # The three that follow the optimisation level are left out: files are
+    # built at different levels, and predefs.h has only -O3's values.
+    return (set(re.findall(r"^#define (\w+)", _file_text(PREDEFS), re.M)) | {
+        "__STDC__", "__STDC_VERSION__"}) - {
+        "__OPTIMIZE__", "__OPTIMIZE_SIZE__", "__NO_INLINE__"}
 
 
 def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
@@ -1482,6 +1506,7 @@ def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
                       rx.read_list(rx.ADDR))
     unchecked, raw_ok, addr_ok = lists
     variants, never = variants or read_variants()
+    asm = assembly_files(repo) if confs is None else ()
     confs = confs or configurations(repo)
     src_root = os.path.join(repo, "firmware", "src")
     units = Units()
@@ -1521,6 +1546,8 @@ def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
         units, cwd, known, src_root, readers,
         [m for _u, _i, ms in confs.values() for m in ms] +
         [m for ms in variants.values() for m in ms])
+    problems += assembly_problems(asm, readers)
+    units.stats["assembly files"] = len(asm)
     problems += judge(result, unchecked, raw_ok)
     return result, problems, units
 
@@ -1662,9 +1689,10 @@ def main(argv):
         if 0 in seen:
             problems.append("[%s] one of those counts is 0: a rule looked at "
                             "nothing" % name)
-    print("  %d files had their #ifs checked; %d units did not parse or "
-          "preprocess" % (units.stats.get("files whose #ifs were checked", 0),
-                          len(units.fail)))
+    print("  %d files had their #ifs checked; %d assembly files searched; %d "
+          "units did not parse or preprocess"
+          % (units.stats.get("files whose #ifs were checked", 0),
+             units.stats.get("assembly files", 0), len(units.fail)))
     for p in problems:
         print("FAIL: %s" % p)
     print("%s: %d rows, %d problem(s)" % (

@@ -568,6 +568,79 @@ static scpi_result_t Un(scpi_t *context) { Elsewhere(context); return 0; }
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    # An assembly file that names a reader.
+    tmp = tempfile.mkdtemp(prefix="scpi_param_bound_ast_")
+    try:
+        for name, text in (("a.S", "  jal Help\n"), ("b.S", "  jal Other\n")):
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        p = A.assembly_problems([os.path.join(tmp, n) for n in
+                                 ("a.S", "b.S")], {"Help"})
+        ck("r2: an assembly file naming a reader fails, another does not",
+           len(p) == 1 and "a.S names the reader Help" in p[0], p)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    ck("r2: the project's assembly files are found",
+       len(A.assembly_files()) >= 3 and
+       all(os.path.exists(f) for f in A.assembly_files()),
+       A.assembly_files())
+    r, p = run(cb("#ifdef __OPTIMIZE__\n%s\n#endif" % read), row(1))
+    ck("r2: an #if on the optimisation level is reported",
+       has(p, "tests __OPTIMIZE__"), p)
+
+    # The rest of the construct list: (what, code, row's n, text expected).
+    more = "int more(void);\n"
+    one = "SCPI_Parameter(context, NULL, 1);"
+    for how, src, n, want in (
+            ("a K&R definition", cb("    Old(context);", "static int Old(c) "
+             "scpi_t *c; { SCPI_Parameter(c,0,1); SCPI_Parameter(c,0,1); "
+             "return 0; }\n"), 1, "can read 2"),
+            ("a conditional callee", cb("    (more() ? One : One)(context);",
+             ONE + more), 1, "takes the address of the reader One"),
+            ("a comma callee", cb("    (0, One)(context);", ONE), 1,
+             "takes the address of the reader One"),
+            ("a dereferenced callee", cb("    (*SCPI_Parameter)(context, 0, "
+             "1);"), 0, "a computed callee"),
+            ("a backward goto", cb("again:\n" + read +
+             "\n    if (more()) goto again;", more), 1, "in a loop"),
+            ("a loop made only of crossing gotos", cb(
+                "    goto b;\na:\n    goto d;\nc:\n" + read + "\n    goto a;"
+                "\nb:\n    goto c;\nd: if (more()) goto b;", more), 1,
+             "in a loop"),
+            ("mutual recursion", cb("    F(context, 3);",
+             "static int G(scpi_t *c, int n);\nstatic int F(scpi_t *c, int n)"
+             " { SCPI_Parameter(c,0,1); return n ? G(c, n) : 0; }\nstatic int "
+             "G(scpi_t *c, int n) { return F(c, n - 1); }\n"), 1,
+             "recursion through"),
+            ("a reader in a local table", cb("    scpi_command_callback_t t[] "
+             "= {One};\n    t[0](context);", ONE), 0,
+             "takes the address of the reader One"),
+            ("__builtin_choose_expr", cb("    __builtin_choose_expr(1, One, "
+             "One)(context);", ONE), 0, "takes the address of the reader One"),
+            ("a command built in a function", cb("    scpi_command_t t = "
+             '{"Z", One, 0};\n    (void)t;', ONE), 0,
+             "takes the address of the reader One"),
+            ("a digraph macro", "%:define Q(c) SCPI_Parameter(c, NULL, 1)\n" +
+             cb("    Q(context);"), 0, "can read 1"),
+            ("a name split over two lines", cb("    SCPI_Para\\\nmeter("
+             "context, NULL, 1);"), 0, "can read 1"),
+            ("a helper that calls its argument twice", cb(
+                "    Twice(One, context);", ONE + "static void Twice("
+                "scpi_command_callback_t f, scpi_t *c) { f(c); f(c); }\n"), 1,
+             "can read 2"),
+            ("a read in a for condition", cb("    for (; " + one + " ) { }"),
+             1, "in a loop"),
+            ("a context inside a struct", cb(
+                "    struct w { scpi_t *c; } w = {context};\n    W(&w);",
+                "struct w2 { scpi_t *c; };\nstatic void W(void *p) { "
+                "SCPI_Parameter(((struct w2 *)p)->c, NULL, 1); }\n"), 0,
+             "that is not its scpi_t* context")):
+        r, p = run(src, row(n))
+        ck("list: %s" % how, has(p, want), p)
+    r, p = run(cb("    for (" + one + " more(); ) { }", more), row(1))
+    ck("list: a for's first part runs once (green at 1)",
+       not p and r["X"][0] == 1, p)
+
     # ---- build variants and the drift guard (variants.txt) -----------------
     hook = """
 static scpi_result_t Hk(scpi_t *context) {
