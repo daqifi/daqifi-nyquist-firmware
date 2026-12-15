@@ -490,7 +490,8 @@ static volatile uint32_t gQuesBits = 0;
 
 // #397 Self-heal transport tracking.  Per-transport tick of "first observed
 // unhealthy"; 0 = healthy.  Once (now - downSince) exceeds the grace window,
-// the transport is considered dead.  If every transport in ActiveInterface
+// the transport is considered dead.  If every transport the session uses
+// (ActiveInterface, plus SD when USB also logs to it, #1425)
 // is dead at the same time, streaming auto-stops with QUES_BIT_TRANSPORT_DOWN.
 // Transient blips (router hiccup, brief USB unenum) ride out and recover.
 // Per-transport overflow QUES bits (USB/WiFi/SD) still fire as before for
@@ -2678,8 +2679,12 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
     bool wantUsb = (cfg->ActiveInterface == StreamingInterface_USB ||
                     cfg->ActiveInterface == StreamingInterface_UsbAndSd);
     bool wantWifi = (cfg->ActiveInterface == StreamingInterface_WiFi);
+    /* #1425: USB with SD logging on records too, so a pulled cable alone must
+     * not end the session. */
     bool wantSd  = (cfg->ActiveInterface == StreamingInterface_SD ||
-                    cfg->ActiveInterface == StreamingInterface_UsbAndSd);
+                    cfg->ActiveInterface == StreamingInterface_UsbAndSd ||
+                    (cfg->ActiveInterface == StreamingInterface_USB &&
+                     gSdExpectedThisSession));
 
     bool usbDead = false, wifiDead = false, sdDead = false;
 
