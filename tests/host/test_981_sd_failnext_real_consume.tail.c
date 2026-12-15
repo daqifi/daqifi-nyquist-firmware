@@ -45,6 +45,16 @@ int main(void) {
             ret, (int)MOCK_FS_WRITE_RETURN, writes);
         return 1;
     }
+    /* #1445: and it reported those bytes, once. The mock claims more bytes
+     * than it was offered; the real code folds only what was offered. */
+    if (gMockNoteCalls != 1u || gMockNoteBytes != 64u) {
+        fprintf(stderr,
+            "FAIL: a write that landed reported %u byte(s) in %u call(s) to "
+            "sd_NoteStreamWrite(), expected 64 in 1 -- a close that loses "
+            "them would not count them (#1445).\n",
+            (unsigned)gMockNoteBytes, gMockNoteCalls);
+        return 17;
+    }
 
     /* CASE 1 -- armed AND in UNMOUNT_DISK, the only state the real gate
      * admits. The hook must inject the failure AND skip the write entirely.
@@ -93,6 +103,13 @@ int main(void) {
             "that the payload block still ends in `goto __exit;`.\n",
             writes);
         return 3;
+    }
+    if (gMockNoteCalls != 1u) {
+        fprintf(stderr,
+            "FAIL: a failed write was reported to sd_NoteStreamWrite() -- its "
+            "bytes are already counted by the drain, so a lost file would "
+            "count them twice (#1445).\n");
+        return 18;
     }
     if (gFailNextWrite) {
         fprintf(stderr,

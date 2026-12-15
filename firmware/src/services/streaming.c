@@ -3366,11 +3366,10 @@ static void Streaming_EmitSessionSummaryImpl(bool recordDying) {
          * could only be made to fit by cutting the labels down to
          * encF/encD/dioD for 3 bytes of headroom. Split by MEANING instead --
          * headline, transport bytes, pipeline samples -- which keeps every
-         * label self-describing and leaves real margin: 114, 80 and 94 bytes
-         * (83/80/109 before r1 moved eos onto the headline -- a stale
-         * number in a comment is simply false to the next reader)
-         * worst-case. (The operator's ruling said two; it was given before
-         * this was measured. Reported rather than quietly re-decided.)
+         * label self-describing and fits. The exact worst-case lengths are
+         * pinned in test_1055_stream_end_summary_budget.c. (The operator's
+         * ruling said two; it was given before this was measured.
+         * Reported rather than quietly re-decided.)
          *
          * Each line repeats "(post-grace)" rather than stating it once: they
          * are separate log records, an operator may see any one of them alone,
@@ -3383,13 +3382,18 @@ static void Streaming_EmitSessionSummaryImpl(bool recordDying) {
          * deliberately EXCLUDES it from totalSampleLoss and the percentage
          * for exactly that reason. Printing it beneath a "samples lost"
          * heading contradicted the arithmetic two lines above it. */
-        LOG_E("Stream end (post-grace): lost %u/%llu samples (%u%%); "
-              "eos=%u stale not lost",
+        /* #1533: "before output" because this total stops there. Data dropped
+         * on the way out to USB, WiFi or SD is counted in bytes, on the next
+         * line, and cannot be added to a sample count; without the words, a
+         * recording that lost 10% at the card read "lost 0/N samples (0%)".
+         * "stale" was cut from the eos label to fit. */
+        LOG_E("Stream end (post-grace): lost %u/%llu samples (%u%%) before output; "
+              "eos=%u not lost",
               (unsigned)totalSampleLoss,
               (unsigned long long)totalAttempted,
               (unsigned)lossPercent,
               (unsigned)snap.eosOverruns);
-        LOG_E("Stream end (post-grace) bytes lost: USB=%u WiFi=%u SD=%u",
+        LOG_E("Stream end (post-grace) bytes lost in output: USB=%u WiFi=%u SD=%u",
               (unsigned)snap.usbDroppedBytesSteady,
               (unsigned)snap.wifiDroppedBytesSteady,
               (unsigned)snap.sdDroppedBytesSteady);
