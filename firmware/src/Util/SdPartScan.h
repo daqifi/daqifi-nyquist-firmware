@@ -276,6 +276,7 @@ typedef struct {
     bool sawBasePart;         /* (ii): a "<stem>-<N><ext>" here */
     const SdPartScan_Home *home;  /* (i) carried from the configured dir */
     bool homeHit;             /* (i): a carried part's data file is here */
+    bool nameHere;            /* #1532: any entry here names this family */
 } SdPartScan_Dir;
 
 static inline void SdPartScan_DirBegin(SdPartScan_Dir *d, SdPartScan_Masks masks,
@@ -307,6 +308,12 @@ static inline void SdPartScan_DirFeed(SdPartScan_Dir *d, const SdPartScan_Query 
     const SdPartScan_Kind kind = SdPartScan_Classify(entry, q->stem, q->stemLen,
                                                      q->ext, q->maxCand, &cand,
                                                      &part);
+    /* #1532: every kind, every candidate, files and directories alike. The
+     * rotation search asks about ONE of these names; counting them all can
+     * only list a folder too many, never one too few. */
+    if (kind != SDPARTSCAN_NONE) {
+        d->nameHere = true;
+    }
     if (isDirectory) {
         /* Buckets, ".", "..": a DIRECTORY named like the candidate still
          * takes it -- the stats this scan replaces match directories too.
@@ -445,6 +452,84 @@ static inline SdDefName_Cand SdPartScan_Probe(const char *candidate, void *ctx) 
  * by the open-time existing-target search (#1367 audit r6). */
 static inline bool SdPartScan_ReadPastAbsent(unsigned bucket) {
     return bucket != 0u;
+}
+
+/* ---- #1532: which folders can hold this session's names ------------------
+ *
+ * At every file change the open step looks for the next part name in each
+ * existing #689 folder. A missing name costs a read of the whole folder, and
+ * FAT keeps the entries of deleted files, so with about 20 emptied folders
+ * that search took longer than the SD buffer lasts and data was lost. The
+ * START scan has already read every name, so it records the folders that hold
+ * any name of this family, and a file change visits only those.
+ *
+ * It is a shortcut and nothing else: whenever it is not certain, MustProbe
+ * answers true and the full search runs as before. It belongs to one session
+ * (the manager clears it at every first open and every unmount) and to one
+ * directory and name, which are compared at each use. */
+#define SDNAMEFOLDERS_TEXT 41u    /* a configured name or directory + NUL */
+#define SDNAMEFOLDERS_MAX  64u    /* one bit per folder P001..P064 */
+
+typedef struct {
+    uint64_t folders;                 /* bit (n - 1): folder n holds a name */
+    bool valid;
+    char dir[SDNAMEFOLDERS_TEXT];
+    char name[SDNAMEFOLDERS_TEXT];
+} SdNameFolders;
+
+static inline void SdNameFolders_Clear(SdNameFolders *l) {
+    memset(l, 0, sizeof(*l));
+}
+
+/* Folder 0 is the configured directory. It is never listed: the search starts
+ * at the current folder, which is always visited. */
+static inline void SdNameFolders_Note(uint64_t *folders, unsigned folder) {
+    if (folder != 0u && folder <= SDNAMEFOLDERS_MAX) {
+        *folders |= ((uint64_t)1u << (folder - 1u));
+    }
+}
+
+/* Is this a name for which the scan's comparison and the card's own lookup
+ * agree? Not when it holds '/', a byte outside printable ASCII (FatFs folds
+ * those by code page, the scan does not) or '~' (it can be another file's 8.3
+ * name), nor when it ends in a space or a dot (FatFs drops them, ff.c
+ * create_name, so the name on the card is a different one). */
+static inline bool SdNameFolders_NameIsPlain(const char *name) {
+    if (name == NULL || name[0] == '\0' || strchr(name, '/') != NULL
+            || SdManifest_PathHasNonAscii(name) || SdManifest_PathHasAliasRisk(name)) {
+        return false;
+    }
+    const char last = name[strlen(name) - 1u];
+    return last != ' ' && last != '.';
+}
+
+/* Only after a scan that read every existing folder to its end. */
+static inline void SdNameFolders_Set(SdNameFolders *l, const char *dir,
+                                     const char *name, uint64_t folders) {
+    SdNameFolders_Clear(l);
+    if (dir == NULL || !SdNameFolders_NameIsPlain(name)
+            || strlen(dir) >= SDNAMEFOLDERS_TEXT || strlen(name) >= SDNAMEFOLDERS_TEXT) {
+        return;
+    }
+    memcpy(l->dir, dir, strlen(dir) + 1u);
+    memcpy(l->name, name, strlen(name) + 1u);
+    l->folders = folders;
+    l->valid = true;
+}
+
+/* Must the search visit `folder`? False only when the list is this session's,
+ * for this directory and name, this is a file change (`part` != 0), and the
+ * scan found no name of the family there. */
+static inline bool SdNameFolders_MustProbe(const SdNameFolders *l, const char *dir,
+                                           const char *name, uint32_t part,
+                                           unsigned current, unsigned folder) {
+    if (!l->valid || part == 0u || folder == current
+            || folder == 0u || folder > SDNAMEFOLDERS_MAX
+            || dir == NULL || name == NULL
+            || strcmp(dir, l->dir) != 0 || strcmp(name, l->name) != 0) {
+        return true;
+    }
+    return ((l->folders >> (folder - 1u)) & 1u) != 0u;
 }
 
 /* ---- the ",1" foreign-part test at the truncating open ------------------ */

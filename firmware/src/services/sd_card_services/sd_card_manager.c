@@ -845,6 +845,10 @@ typedef struct {
      * means the streaming header cache belongs to THIS session. Cleared by
      * DEINIT, which every session start and deliberate teardown passes. */
     bool sessionWriteIssued;
+    /* #1532: the folders that hold a name of this session's family, from the
+     * START scan; lets a file change skip the others. SD task only. Cleared
+     * at every first open and every unmount. */
+    SdNameFolders nameFolders;
 
     /* #924: running CRC-32 over every byte written to the CURRENT stream
      * file, the write-path twin of currentFileBytes above.
@@ -3541,6 +3545,11 @@ _Static_assert(SD_PARTSCAN_DIR_READ_MAX >= 65536u,
                "#1367 r5: a corruption guard at FAT's directory limit, never a capacity cap");
 _Static_assert(SD_CARD_MANAGER_DEFAULT_NAME_MAX <= SDPARTSCAN_MASK_BITS,
                "#1367: the taken-mask has one bit per candidate");
+_Static_assert(SD_CARD_MANAGER_MAX_BUCKET <= SDNAMEFOLDERS_MAX,
+               "#1532: one bit per folder");
+_Static_assert(SDNAMEFOLDERS_TEXT > SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX
+               && SDNAMEFOLDERS_TEXT > SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX,
+               "#1532: the list must hold a full directory and name");
 _Static_assert(SD_DEFNAME_SCRATCH_HALF
                >= SD_DEFNAME_BUCKET_PATH_MAX + SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX + 11u,
                "#1367: half of filePath must hold a bucket path joined to a part name");
@@ -3634,13 +3643,16 @@ static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
  * part already sat past it, and that session's rotation was then refused
  * (#1367 audit r6). The removed #1124 scan probed every index for the same
  * reason; an absent index costs one failed directory open, once per session.
- * Returns FAULT, or PRESENT when every directory that exists was read. */
+ * Returns FAULT, or PRESENT when every directory that exists was read (or
+ * *foreign is set, which refuses START).
+ * *folders: the buckets holding any name of the family (#1532). */
 static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *masks,
-                                  bool *foreign) {
+                                  bool *foreign, uint64_t *folders) {
     char *dirPath = gSDCardData.filePath;
     masks->part = 0u;
     masks->base = 0u;
     *foreign = false;
+    *folders = 0u;
     SdPartScan_Home home;           /* (i)'s carry: see SdPartScan_Home */
     memset(&home, 0, sizeof(home));
     for (uint32_t b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
@@ -3664,6 +3676,9 @@ static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *m
             continue;           /* a gap: later buckets may still exist */
         }
         *masks = d.masks;
+        if (d.nameHere) {
+            SdNameFolders_Note(folders, (unsigned)b);
+        }
         /* No stat runs under an open directory handle: the read closed it. */
         const SdPartScan_DirVerdict v = SdPartScan_DirFinish(
                 &d, q, dirPath, sd_PartGuardStat, NULL,
@@ -3736,9 +3751,17 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
     }
     SdPartScan_Masks masks = { 0u, 0u };
     bool foreign = false;
-    if (sd_PartScan(&q, &masks, &foreign) == SDDEFNAME_STAT_FAULT) {
+    uint64_t folders = 0u;
+    if (sd_PartScan(&q, &masks, &foreign, &folders) == SDDEFNAME_STAT_FAULT) {
         LOG_E("[SD] #1367 '%.40s' part names unverifiable - refusing", base);
         return SD_REFUSE_TARGET_UNREADABLE;
+    }
+    /* #1532: bound to the name this scan was for. If SD:FILE commits another
+     * one meanwhile, the compare at the file change fails and the full search
+     * runs. Rebound below when the walk moves the name. */
+    if (!foreign) {
+        SdNameFolders_Set(&gSDCardData.nameFolders, gpSDCardSettings->directory,
+                          base, folders);
     }
     if (granted) {
         return foreign ? SD_REFUSE_FOREIGN_PART : SD_REFUSE_NONE;
@@ -3795,6 +3818,11 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
             committed = true;
         }
         taskEXIT_CRITICAL();
+        if (committed) {
+            /* Same scan: it covers every candidate of the walk. */
+            SdNameFolders_Set(&gSDCardData.nameFolders,
+                              gpSDCardSettings->directory, chosen, folders);
+        }
         if (committed && tried > 1u) {
             LOG_I("[SD] #1367 '%.40s' taken - logging as '%.40s'", base, chosen);
         }
@@ -5180,6 +5208,9 @@ void sd_card_manager_ProcessState() {
             break;
 
         case SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK:
+            /* #1532: every session end and every error recovery passes here,
+             * and the card can be another one at the next mount. */
+            SdNameFolders_Clear(&gSDCardData.nameFolders);
             if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
                 // --- Drain all in-flight data before closing file ---
                 // 1. Flush pending writeBuffer (already extracted but not yet written)
@@ -6045,6 +6076,9 @@ void sd_card_manager_ProcessState() {
                  * branch below writes it. */
                 SdWriteRefuseReason defaultNameRefuseReason = SD_REFUSE_NONE;
                 if (isSessionFirstOpen) {
+                    /* #1532: an earlier session's list never reaches this one,
+                     * whichever path below runs. */
+                    SdNameFolders_Clear(&gSDCardData.nameFolders);
                     /* #1366 + #1367: CHOOSE THE SESSION'S NAME before
                      * extractBaseFilename and before anything derives the
                      * manifest path, so the data file, its rotation parts and
@@ -6175,6 +6209,20 @@ void sd_card_manager_ProcessState() {
                     char probePath[SD_CARD_MANAGER_FILE_PATH_LEN_MAX + 1];
                     for (uint32_t probe = gSDCardData.curBucket;
                          probe <= SD_CARD_MANAGER_MAX_BUCKET; probe++) {
+                        /* #1532: at a file change, skip a folder the START
+                         * scan found no name of this session in. Asking costs
+                         * a read of the whole folder, deleted entries
+                         * included, and over ~20 folders that outlasts the SD
+                         * buffer. A skipped folder is not asked whether it is
+                         * readable either; the ones visited still refuse. */
+                        if (!SdNameFolders_MustProbe(&gSDCardData.nameFolders,
+                                                     gpSDCardSettings->directory,
+                                                     gpSDCardSettings->file,
+                                                     gSDCardData.fileCounter,
+                                                     (unsigned)gSDCardData.curBucket,
+                                                     (unsigned)probe)) {
+                            continue;
+                        }
                         if (!sd_BuildBucketPath(probePath, sizeof(probePath),
                                                 gpSDCardSettings->directory,
                                                 probe)) {
