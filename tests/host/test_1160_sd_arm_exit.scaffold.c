@@ -190,6 +190,7 @@ STUB bool UsbCdc_ReopenAbandonInCommand(void) { return false; }
 STUB uint32_t sd_reply_FramingReset(void) { return 1u; }
 STUB uint32_t sd_reply_FramingClose(uint32_t gen) { (void)gen; return 0u; }
 STUB bool sd_card_manager_GetSpaceInfo(uint64_t *f, uint64_t *t) { gResultCalls++; *f = 0; *t = 0; return true; }
+STUB bool sd_card_manager_OpTicketSpace(sd_card_manager_op_ticket_t k, uint64_t *f, uint64_t *t) { (void)k; gResultCalls++; *f = 0; *t = 0; return true; }
 STUB void SCPI_ResultUInt64(scpi_t *c, uint64_t v) { (void)c; (void)v; gResultCalls++; }
 
 /* Upstream of the arm: every precondition passes. */

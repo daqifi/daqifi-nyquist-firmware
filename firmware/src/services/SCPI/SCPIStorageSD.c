@@ -4640,7 +4640,8 @@ scpi_result_t SCPI_StorageSDSpaceGet(scpi_t * context) {
 
     uint64_t freeBytes = 0;
     uint64_t totalBytes = 0;
-    if (!sd_card_manager_GetSpaceInfo(&freeBytes, &totalBytes)) {
+    /* #1479: this query's own reading, published with its result. */
+    if (!sd_card_manager_OpTicketSpace(ticket, &freeBytes, &totalBytes)) {
         LOG_E("[SD] SPACe? - No valid result");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;

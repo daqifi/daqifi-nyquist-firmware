@@ -72,14 +72,15 @@ SCPI_SD = os.path.normpath(os.path.join(
 GIVE = "xSemaphoreGive(gSDCardData.opCompleteSemaphore)"
 
 # Defined in this order in the scaffold (callees first).
-FUNCS = ("sd_OpSlot", "sd_OpPublishLocked", "sd_OpSignalComplete",
-         "sd_OpSignalFailed", "sd_OpTicketCollect",
+FUNCS = ("sd_OpSlot", "sd_OpPublishLocked", "sd_OpLatchRunning",
+         "sd_OpSignalComplete", "sd_OpSignalFailed", "sd_OpTicketCollect",
          "sd_card_manager_WaitForCompletionPumped",
          "sd_card_manager_WaitForCompletion",
-         "sd_card_manager_OpTicketOpen", "sd_card_manager_OpTicketAbandon",
+         "sd_card_manager_OpTicketOpen", "sd_card_manager_OpTicketSpace",
+         "sd_card_manager_OpTicketAbandon",
          "sd_card_manager_TryClaim", "sd_card_manager_ReleaseClaim")
 STATICS = ("gSdOpTicketSeq", "gSdOpTicket", "gSdOpTicketMode",
-           "gSdOpTicketPending", "gSdOpResult")
+           "gSdOpTicketPending", "gSdOpResult", "gSdOpRunGen")
 
 SCAFFOLD = r"""
 #include <stdbool.h>
@@ -107,6 +108,9 @@ typedef void *SemaphoreHandle_t;
 static struct {
     bool lastOperationSuccess;
     SemaphoreHandle_t opCompleteSemaphore;
+    bool spaceResultValid;
+    uint64_t spaceResultFreeBytes;
+    uint64_t spaceResultTotalBytes;
 } gSDCardData;
 
 /* The world while a waiter blocks: a tick, a binary token, and one hook that
@@ -161,14 +165,22 @@ static void reset(void) {
     gSdOpTicket.gen = 0u;
     gSdOpTicketMode = SD_CARD_MANAGER_MODE_NONE;
     gSdOpTicketPending = false;
+    gSdOpRunGen = 0u;
     memset(gSdOpResult, 0, sizeof(gSdOpResult));
     gSDCardData.lastOperationSuccess = true;
+    gSDCardData.spaceResultValid = false;
     gTick = 0u; gToken = false; gPumps = 0; gHook = NULL;
     gSdScpiClaim = false; gBusy = false;
 }
-static void complete(sd_card_manager_mode_t m, bool ok) {
+/* finish(): the SD task ends the operation it is running. run(): it starts
+ * the operation armed now (INIT latches the pending ticket), then ends it. */
+static void finish(sd_card_manager_mode_t m, bool ok) {
     gSDCardData.lastOperationSuccess = ok;
     sd_OpSignalComplete(m);
+}
+static void complete(sd_card_manager_mode_t m, bool ok) {
+    sd_OpLatchRunning();
+    finish(m, ok);
 }
 static bool claim_then_release(void) {
     bool got = sd_card_manager_TryClaim();
@@ -247,6 +259,7 @@ int main(void) {
     reset();
     a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_GET_SPACE);
     gSDCardData.lastOperationSuccess = true;     /* stale: some earlier success */
+    sd_OpLatchRunning();
     sd_OpSignalFailed();
     ok = true;
     CHECK("E1 ERROR fails the pending ticket, whatever the shared result says",
@@ -254,10 +267,11 @@ int main(void) {
 
     reset();
     a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    sd_OpLatchRunning();                          /* the operation starts */
     CHECK("F1 a wait with no completion times out",
           !sd_card_manager_WaitForCompletion(a, 30u, &ok));
     CHECK("F2 the timeout abandoned the ticket (claim granted)", claim_then_release());
-    complete(SD_CARD_MANAGER_MODE_DELETE_FILE, true);  /* the late completion */
+    finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);    /* the late completion */
     b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
     gToken = false;
     CHECK("F3 the late completion completes nothing",
@@ -293,6 +307,81 @@ int main(void) {
     sd_card_manager_OpTicketAbandon(a);
     CHECK("K1 abandoning an old ticket leaves the pending one", !claim_then_release());
     (void)b;
+
+    /* L: fw#1501 r1 HIGH. An operation outlives its waiter (abandoned),
+     * finishes, and is preempted before it signals; a new handler claims,
+     * opens a SAME-mode ticket and arms. The old completion must not land in
+     * the new ticket; the new operation's own completion must. */
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    sd_OpLatchRunning();
+    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);       /* abandons a */
+    b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);              /* a, late */
+    gToken = false;
+    CHECK("L1 a late same-mode completion does not complete a newer ticket",
+          !sd_card_manager_WaitForCompletion(b, 30u, &ok));
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    sd_OpLatchRunning();
+    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);
+    b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    finish(SD_CARD_MANAGER_MODE_DELETE_FILE, true);              /* a, late */
+    CHECK("L2 ... and leaves it pending (claim refused)", !claim_then_release());
+    complete(SD_CARD_MANAGER_MODE_DELETE_FILE, false);           /* b's own */
+    ok = true;
+    CHECK("L3 the newer ticket then gets its OWN result",
+          sd_card_manager_WaitForCompletion(b, 100u, &ok) && !ok);
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_GET_SPACE);
+    sd_OpLatchRunning();
+    (void)sd_card_manager_WaitForCompletion(a, 30u, &ok);
+    b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_GET_SPACE);
+    sd_OpSignalFailed();                                         /* a's ERROR, late */
+    CHECK("L4 a late ERROR does not fail a newer ticket", !claim_then_release());
+
+    /* S: fw#1501 r1 MED. SPACe? reads the counts its own query published, not
+     * the shared cache another operation can clear before the waiter runs. */
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_GET_SPACE);
+    gSDCardData.spaceResultValid = true;
+    gSDCardData.spaceResultFreeBytes = 1000u;
+    gSDCardData.spaceResultTotalBytes = 8000u;
+    complete(SD_CARD_MANAGER_MODE_GET_SPACE, true);
+    gSDCardData.spaceResultValid = false;          /* CURRENT_DRIVE clears it */
+    gSDCardData.spaceResultFreeBytes = 0u;
+    gSDCardData.spaceResultTotalBytes = 0u;
+    {
+        uint64_t fb = 0u, tb = 0u;
+        CHECK("S1 the query's own counts survive a cleared cache",
+              sd_card_manager_WaitForCompletion(a, 100u, &ok) && ok &&
+              sd_card_manager_OpTicketSpace(a, &fb, &tb) &&
+              fb == 1000u && tb == 8000u);
+        b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_WIFI_TCP, SD_CARD_MANAGER_MODE_GET_SPACE);
+        CHECK("S2 a newer ticket does not read the older counts",
+              !sd_card_manager_OpTicketSpace(b, &fb, &tb));
+    }
+    reset();
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_GET_SPACE);
+    gSDCardData.spaceResultValid = false;          /* the query failed */
+    complete(SD_CARD_MANAGER_MODE_GET_SPACE, false);
+    {
+        uint64_t fb = 0u, tb = 0u;
+        CHECK("S3 a failed query publishes no counts",
+              !sd_card_manager_OpTicketSpace(a, &fb, &tb));
+    }
+    reset();
+    b = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_GET_SPACE);
+    gSDCardData.spaceResultValid = true;           /* an earlier SPACe?, same slot */
+    complete(SD_CARD_MANAGER_MODE_GET_SPACE, true);
+    (void)sd_card_manager_WaitForCompletion(b, 100u, &ok);
+    a = sd_card_manager_OpTicketOpen(SD_CARD_REPLY_USB, SD_CARD_MANAGER_MODE_DELETE_FILE);
+    complete(SD_CARD_MANAGER_MODE_DELETE_FILE, true);
+    {
+        uint64_t fb = 0u, tb = 0u;
+        CHECK("S4 a non-SPACe? record carries no counts",
+              !sd_card_manager_OpTicketSpace(a, &fb, &tb));
+    }
 
     return gFails ? 1 : 0;
 }
@@ -395,6 +484,15 @@ def mgr_pins(mgr):
     for w in WAITED:
         if w not in seen:
             probs.append("no completion signal for the waited mode %s" % w)
+    init = re.search(r"case\s+SD_CARD_MANAGER_PROCESS_STATE_INIT\s*:", mgr)
+    nxt = init and re.search(r"case\s+SD_CARD_MANAGER_PROCESS_STATE_\w+\s*:",
+                             mgr[init.end():])
+    body = mgr[init.end():init.end() + nxt.start()] if nxt else ""
+    m_lat = re.search(r"mode\s*!=\s*SD_CARD_MANAGER_MODE_NONE\s*\)\s*\{\s*"
+                      r"sd_OpLatchRunning\s*\(\s*\)\s*;", body)
+    if not m_lat or len(re.findall(r"\bsd_OpLatchRunning\s*\(\s*\)\s*;", mgr)) != 1:
+        probs.append("INIT must latch the running ticket (sd_OpLatchRunning) "
+                     "first thing when it starts an operation, and nowhere else")
     if not re.search(r"got\s*=\s*!\s*gSdScpiClaim\s*&&\s*!\s*gSdOpTicketPending\s*&&"
                       r"\s*!\s*sd_card_manager_IsBusyLocked\s*\(\s*\)\s*;", mgr):
         probs.append("TryClaim does not refuse while a ticket is pending")
@@ -444,6 +542,13 @@ def scpi_pins(scpi):
                          % (fn, wait, "&" + out if out else "NULL"))
         if out and not re.search(r"if\s*\(\s*!\s*%s\s*\)" % out, body):
             probs.append("%s: must act on the wait's own result `%s`" % (fn, out))
+    sp = function_span(scpi, "SCPI_StorageSDSpaceGet")
+    if sp is not None:
+        body = scpi[sp[0]:sp[1]]
+        if (len(re.findall(r"\bsd_card_manager_OpTicketSpace\s*\(\s*ticket\s*,", body)) != 1
+                or "GetSpaceInfo" in body):
+            probs.append("SCPI_StorageSDSpaceGet: must read its counts once from "
+                         "its own ticket (OpTicketSpace), not the shared cache")
     return probs
 
 
@@ -488,8 +593,32 @@ MUTANTS = (
      "    if (ticket.gen != 0u && r->gen == ticket.gen) {",
      "    if (ticket.gen != 0u && r->gen != 0u) {"),
     ("publish ignores which operation completed", 0,
-     "    if (gSdOpTicketPending && gSdOpTicketMode == completed) {",
-     "    if (gSdOpTicketPending) {"),
+     "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen &&\n"
+     "            gSdOpTicketMode == completed) {",
+     "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {"),
+    ("publish ignores which ticket the operation started under", 0,
+     "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen &&\n"
+     "            gSdOpTicketMode == completed) {",
+     "    if (gSdOpTicketPending && gSdOpTicketMode == completed) {"),
+    ("ERROR fails whichever ticket is pending", 0,
+     "    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {\n"
+     "        sd_OpPublishLocked(false);",
+     "    if (gSdOpTicketPending) {\n        sd_OpPublishLocked(false);"),
+    ("INIT does not latch the running ticket", 0,
+     "                sd_OpLatchRunning();   /* #1479: the operation starts here */\n",
+     ""),
+    ("SPACe? counts are not published with the result", 0,
+     "        r->spaceValid = gSDCardData.spaceResultValid;",
+     "        r->spaceValid = false;"),
+    ("a non-SPACe? publish keeps the old counts", 0,
+     "    } else {\n        r->spaceValid = false;\n    }",
+     "    }"),
+    ("OpTicketSpace ignores the generation", 0,
+     "    if (ticket.gen != 0u && r->gen == ticket.gen && r->spaceValid) {",
+     "    if (r->spaceValid) {"),
+    ("SPACe? reads the shared cache again", 2,
+     "    if (!sd_card_manager_OpTicketSpace(ticket, &freeBytes, &totalBytes)) {",
+     "    if (!sd_card_manager_GetSpaceInfo(&freeBytes, &totalBytes)) {"),
     ("one slot for both transports", 0,
      "    return (waiter == SD_CARD_REPLY_WIFI_TCP) ? 1u : 0u;",
      "    return 0u;"),

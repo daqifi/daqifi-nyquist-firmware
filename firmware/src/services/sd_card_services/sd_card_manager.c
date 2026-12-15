@@ -1097,6 +1097,12 @@ sd_card_manager_settings_t *gpSDCardSettings;
 typedef struct {
     uint32_t gen;   /* the ticket this record completes; 0 = none */
     bool ok;        /* that operation's lastOperationSuccess */
+    /* GET_SPACE only: that query's own reading, copied at publish. The shared
+     * spaceResult* cache can be cleared by a later operation (CURRENT_DRIVE
+     * invalidates it) before a slow waiter collects -- fw#1501 r1. */
+    bool spaceValid;
+    uint64_t freeBytes;
+    uint64_t totalBytes;
 } sd_op_result_t;
 
 static uint32_t gSdOpTicketSeq;                  /* last generation issued */
@@ -1104,6 +1110,14 @@ static sd_card_manager_op_ticket_t gSdOpTicket;  /* the unpublished ticket */
 static sd_card_manager_mode_t gSdOpTicketMode;   /* the operation it waits on */
 static volatile bool gSdOpTicketPending;         /* opened, not yet published */
 static sd_op_result_t gSdOpResult[2];            /* [0] USB, [1] WiFi/TCP */
+/* The generation the SD task STARTED its current operation under (latched in
+ * INIT, sd_OpLatchRunning); 0 = not a ticketed operation. A completion
+ * publishes only into that generation. Matching on the mode alone let a late
+ * completion fill a NEWER ticket of the same mode: an operation outlives its
+ * waiter's timeout (the ticket is abandoned), finishes and stores IDLE, and
+ * before it signals a new handler claims, opens a same-mode ticket and arms --
+ * the old result then answered the new command (fw#1501 r1, both legs). */
+static uint32_t gSdOpRunGen;
 
 static unsigned sd_OpSlot(sd_card_manager_reply_target_t waiter) {
     return (waiter == SD_CARD_REPLY_WIFI_TCP) ? 1u : 0u;
@@ -1113,8 +1127,25 @@ static unsigned sd_OpSlot(sd_card_manager_reply_target_t waiter) {
 static void sd_OpPublishLocked(bool ok) {
     sd_op_result_t *r = &gSdOpResult[sd_OpSlot(gSdOpTicket.waiter)];
     r->ok = ok;
+    if (gSdOpTicketMode == SD_CARD_MANAGER_MODE_GET_SPACE) {
+        r->spaceValid = gSDCardData.spaceResultValid;
+        r->freeBytes = gSDCardData.spaceResultFreeBytes;
+        r->totalBytes = gSDCardData.spaceResultTotalBytes;
+    } else {
+        r->spaceValid = false;
+    }
     r->gen = gSdOpTicket.gen;
     gSdOpTicketPending = false;
+}
+
+/* #1479 (fw#1501 r1): the SD task calls this where it STARTS an operation
+ * (INIT, mode != NONE). The handler opens its ticket before it writes `mode`,
+ * so the pending ticket here is the one this operation completes; with none
+ * pending (a WRITE session, a FORMAT) nothing is waited on. */
+static void sd_OpLatchRunning(void) {
+    taskENTER_CRITICAL();
+    gSdOpRunGen = gSdOpTicketPending ? gSdOpTicket.gen : 0u;
+    taskEXIT_CRITICAL();
 }
 
 /* #1479: every completion signal goes through here, never a bare give.
@@ -1126,7 +1157,8 @@ static void sd_OpPublishLocked(bool ok) {
  * is, so the publish always names the operation that just ended. */
 static void sd_OpSignalComplete(sd_card_manager_mode_t completed) {
     taskENTER_CRITICAL();
-    if (gSdOpTicketPending && gSdOpTicketMode == completed) {
+    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen &&
+            gSdOpTicketMode == completed) {
         sd_OpPublishLocked(gSDCardData.lastOperationSuccess);
     }
     taskEXIT_CRITICAL();
@@ -1139,7 +1171,7 @@ static void sd_OpSignalComplete(sd_card_manager_mode_t completed) {
  * teardown replaced before it could complete. */
 static void sd_OpSignalFailed(void) {
     taskENTER_CRITICAL();
-    if (gSdOpTicketPending) {
+    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {
         sd_OpPublishLocked(false);
     }
     taskEXIT_CRITICAL();
@@ -2487,6 +2519,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
         gSdOpTicket.waiter = SD_CARD_REPLY_USB;
         gSdOpTicketMode = SD_CARD_MANAGER_MODE_NONE;
         gSdOpTicketPending = false;
+        gSdOpRunGen = 0u;
         memset(gSdOpResult, 0, sizeof(gSdOpResult));
 
         // Create operation mutex to serialize READ/WRITE/LIST on gSDSharedBuffer
@@ -4981,6 +5014,7 @@ void sd_card_manager_ProcessState() {
             // GET_SPACE is allowed even when disabled (transient read-only query)
             if ((gpSDCardSettings->enable || gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_GET_SPACE)
                 && gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_NONE) {
+                sd_OpLatchRunning();   /* #1479: the operation starts here */
                 // Validate directory and file settings.
                 // #724: READ/CRC/DELETE operate on the transient `opFile`; WRITE
                 // (logging) uses the persistent `file`. Validate the field the
@@ -9194,6 +9228,30 @@ sd_card_manager_op_ticket_t sd_card_manager_OpTicketOpen(
         LOG_E("[SD] #1479: ticket opened over an unpublished one");
     }
     return t;
+}
+
+bool sd_card_manager_OpTicketSpace(sd_card_manager_op_ticket_t ticket,
+                                   uint64_t *freeBytes, uint64_t *totalBytes) {
+    bool valid = false;
+    uint64_t freeLocal = 0u;
+    uint64_t totalLocal = 0u;
+    taskENTER_CRITICAL();
+    const sd_op_result_t *r = &gSdOpResult[sd_OpSlot(ticket.waiter)];
+    if (ticket.gen != 0u && r->gen == ticket.gen && r->spaceValid) {
+        valid = true;
+        freeLocal = r->freeBytes;
+        totalLocal = r->totalBytes;
+    }
+    taskEXIT_CRITICAL();
+    if (valid) {
+        if (freeBytes != NULL) {
+            *freeBytes = freeLocal;
+        }
+        if (totalBytes != NULL) {
+            *totalBytes = totalLocal;
+        }
+    }
+    return valid;
 }
 
 void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t ticket) {

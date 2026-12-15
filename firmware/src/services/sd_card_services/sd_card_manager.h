@@ -399,6 +399,13 @@ extern "C" {
      *  wait ended. A completion that arrives later publishes nothing. */
     void sd_card_manager_OpTicketAbandon(sd_card_manager_op_ticket_t ticket);
 
+    /** @brief #1479: the free/total bytes a completed SPACe? query published
+     *  with its own result. False unless `ticket`'s record is published and
+     *  holds a valid reading; the shared cache is not consulted, since another
+     *  operation may have cleared it after the publish. */
+    bool sd_card_manager_OpTicketSpace(sd_card_manager_op_ticket_t ticket,
+                                       uint64_t *freeBytes, uint64_t *totalBytes);
+
     /**
      * @brief Waits for the operation `ticket` names to complete.
      *
