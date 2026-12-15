@@ -359,7 +359,13 @@ returned `-113`.
 The gate runs only when `SCPIInterface.c` or the checker changes. It compares
 the *registered* patterns (comments stripped — the file has 16 commented-out
 `.pattern` entries that are **not** shipped) against the wiki, accepting either
-the full or the caps-only abbreviated form. A wiki row for an unregistered
+the full or the caps-only abbreviated form. It also fails if a row names the
+wrong callback, or if the row's Example cell does not show every argument the
+command accepts (counted against its `SCPI_MAXP`), written as plain commands
+separated by `<br>`; reviewed exceptions are in `tools/lint/scpi-wiki-args.txt`.
+**It does not check descriptions, allowed values, defaults, replies or error
+codes, so a green gate does not mean the row is right.** When one of those
+changes, update the row by hand. A wiki row for an unregistered
 command is allowed only if the row says `NOT IMPLEMENTED` and why. Run it
 locally with:
 
