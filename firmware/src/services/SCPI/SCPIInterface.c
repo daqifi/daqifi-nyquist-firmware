@@ -25,6 +25,7 @@
 #include "services/DaqifiPB/NanoPB_Encoder.h"
 //#include "Util/StringFormatters.h"
 #include "Util/SpiBusHealth.h"
+#include "Util/TestHooks.h"   /* #1486: HOOK_X() build switches */
 #include "Util/AdcDiagStale.h"
 #include "app_freertos.h"   /* #589 app_SDCard_SpiOwnedByWifi (reaches here
                               * transitively via PowerApi.h -> definitions.h;
@@ -2429,6 +2430,7 @@ static scpi_result_t SCPI_GetBQRegisters(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_BQ_ILIM()
 /**
  * SCPI Callback: Set BQ24297 ILIM (input current limit)
  * Command: SYSTem:POWer:BQ:ILIM <value>
@@ -2482,7 +2484,9 @@ static scpi_result_t SCPI_SetBQILim(scpi_t * context) {
     scpi_printf(context, "ILIM=%d HIZ=%d Readback=0x%02X OK\r\n", actual, hiz, readback);
     return SCPI_RES_OK;
 }
+#endif
 
+#if HOOK_BQ_DPDM()
 /**
  * SCPI Callback: Force DPDM detection
  * Command: SYSTem:POWer:BQ:DPDM
@@ -2553,6 +2557,7 @@ static scpi_result_t SCPI_ForceDPDM(scpi_t * context) {
              vbusStr[vbusStat], vbusStat, reg8);
     return SCPI_RES_OK;
 }
+#endif
 
 /**
  * SCPI Callback: Clear accumulated BQ24297 faults
@@ -2736,6 +2741,7 @@ static scpi_result_t SCPI_GetBQDiagnostics(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_TEST_PATTERN()
 static scpi_result_t SCPI_SetTestPattern(scpi_t * context) {
     int32_t pattern;
     if (!SCPI_ParamInt32(context, &pattern, TRUE)) {
@@ -2753,7 +2759,9 @@ static scpi_result_t SCPI_GetTestPattern(scpi_t * context) {
     SCPI_ResultInt32(context, (int32_t)Streaming_GetTestPattern());
     return SCPI_RES_OK;
 }
+#endif
 
+#if HOOK_STREAM_BENCHMARK()
 static scpi_result_t SCPI_SetBenchmarkMode(scpi_t * context) {
     int32_t val;
     if (!SCPI_ParamInt32(context, &val, TRUE)) return SCPI_RES_ERR;
@@ -2803,6 +2811,7 @@ static scpi_result_t SCPI_GetBenchmarkMode(scpi_t * context) {
     SCPI_ResultInt32(context, (int32_t)Streaming_GetBenchmarkMode());
     return SCPI_RES_OK;
 }
+#endif
 
 /**
  * Self-contained throughput benchmark.
@@ -8809,6 +8818,7 @@ scpi_result_t SCPI_GetSerialNumber(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_FORCE_5V5()
 scpi_result_t SCPI_Force5v5PowerStateSet(scpi_t * context) {
     tBoardRuntimeConfig * pBoardRuntimeConfig = BoardRunTimeConfig_Get(
             BOARDRUNTIMECONFIG_ALL_CONFIG);
@@ -8832,6 +8842,7 @@ scpi_result_t SCPI_Force5v5PowerStateSet(scpi_t * context) {
     Power_Write();
     return SCPI_RES_OK;
 }
+#endif
 
 //scpi_result_t SCPI_GetFreeRtosStats(scpi_t * context)
 //{
@@ -9813,6 +9824,7 @@ static scpi_result_t SCPI_GetStackStats(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_DIO_PROBE()
 // =============================================================================
 // DIO Debug Probe SCPI Callbacks
 // =============================================================================
@@ -9950,6 +9962,7 @@ static scpi_result_t SCPI_DioProbeList(scpi_t * context) {
     }
     return SCPI_RES_OK;
 }
+#endif
 
 static scpi_result_t SCPI_WincGateQ(scpi_t * context) {
     int status = 0;
@@ -10909,8 +10922,14 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         (unsigned)ENCODER_BUFFER_MIN, (unsigned)MIN_AIN_SAMPLE_COUNT,
         (unsigned)MAX_AIN_SAMPLE_COUNT);
 
+    /* #1486: empty when the command that sets a pattern is not in the image. */
+#if HOOK_TEST_PATTERN()
+#define CAP_TEST_PATTERNS "0,1,2,3,4,5,6"
+#else
+#define CAP_TEST_PATTERNS ""
+#endif
     scpi_printf(context,
-        "\"test_patterns\":[0,1,2,3,4,5,6],\"extensions\":{}},");
+        "\"test_patterns\":[" CAP_TEST_PATTERNS "],\"extensions\":{}},");
 
     /* ---- storage ----
      * Client cares about: can I write files, what filesystems do
@@ -11385,8 +11404,12 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:POWer:AUTOOn:SAVE", .callback = SCPI_SaveAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:AUTOOn:LOAD", .callback = SCPI_LoadAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:BQ:REGisters?", .callback = SCPI_GetBQRegisters, .tag = SCPI_MAXP(0),},
+#if HOOK_BQ_ILIM()
     {.pattern = "SYSTem:POWer:BQ:ILIM", .callback = SCPI_SetBQILim, .tag = SCPI_MAXP(1),},
+#endif
+#if HOOK_BQ_DPDM()
     {.pattern = "SYSTem:POWer:BQ:DPDM", .callback = SCPI_ForceDPDM, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:POWer:BQ:DIAGnostics?", .callback = SCPI_GetBQDiagnostics, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:BQ:FAULT:CLEar", .callback = SCPI_ClearBQFaults, .tag = SCPI_MAXP(0),},
     // OTG commands disabled - OTG mode is managed automatically by the power system
@@ -11395,7 +11418,9 @@ static const scpi_command_t scpi_commands[] = {
     // Manual control could be enabled in future if needed for testing
     // {.pattern = "SYSTem:POWer:OTG?", .callback = SCPI_GetOTGMode,},
     // {.pattern = "SYSTem:POWer:OTG", .callback = SCPI_SetOTGMode,},
+#if HOOK_FORCE_5V5()
     {.pattern = "SYSTem:FORce5V5POWer:STATe", .callback = SCPI_Force5v5PowerStateSet, .tag = SCPI_MAXP(1),},
+#endif
 
     // DIO
     {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
@@ -11644,10 +11669,14 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STReam:CONSumer:GRACe?", .callback = SCPI_GetTransportGrace, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STReam:LOSS:GRACe", .callback = SCPI_SetLossGrace, .tag = SCPI_MAXP(1),},  // #450
     {.pattern = "SYSTem:STReam:LOSS:GRACe?", .callback = SCPI_GetLossGrace, .tag = SCPI_MAXP(0),},
+#if HOOK_TEST_PATTERN()
     {.pattern = "SYSTem:STReam:TEST:PATtern", .callback = SCPI_SetTestPattern, .tag = SCPI_MAXP(1),}, // 0=off, 1=counter, 2=midscale, 3=fullscale, 4=walking, 5=triangle, 6=sine
     {.pattern = "SYSTem:STReam:TEST:PATtern?", .callback = SCPI_GetTestPattern, .tag = SCPI_MAXP(0),},
+#endif
+#if HOOK_STREAM_BENCHMARK()
     {.pattern = "SYSTem:STReam:BENCHmark", .callback = SCPI_SetBenchmarkMode, .tag = SCPI_MAXP(1),}, // 0=normal, 1=nocap, 2=pipeline (skip ADC)
     {.pattern = "SYSTem:STReam:BENCHmark?", .callback = SCPI_GetBenchmarkMode, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // <freq>,<duration_sec> — self-contained benchmark
     {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
     // #377 iperf2 wire-rate benchmarks (TCP + UDP).  Refuse if streaming.
@@ -11717,6 +11746,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:PROTect?", .callback = SCPI_StorageSDProtectGet, .tag = SCPI_MAXP(0),},  /* #1217 */
     {.pattern = "SYSTem:STORage:SD:INFO?", .callback = SCPI_StorageSDInfo, .tag = SCPI_MAXP(0),},
     // DIO debug probe framework
+#if HOOK_DIO_PROBE()
     {.pattern = "SYSTem:DIOProbe:MODE", .callback = SCPI_DioProbeModeSet, .tag = SCPI_MAXP(2),},
     {.pattern = "SYSTem:DIOProbe:MODE?", .callback = SCPI_DioProbeModeGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIOProbe:ROUTe", .callback = SCPI_DioProbeMap, .tag = SCPI_MAXP(3),},
@@ -11724,6 +11754,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DIOProbe:CLEar:ALL", .callback = SCPI_DioProbeClearAll, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIOProbe:PIPELine", .callback = SCPI_DioProbePipeline, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIOProbe:LIST?", .callback = SCPI_DioProbeList, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:WINC:GATE?", .callback = SCPI_WincGateQ, .tag = SCPI_MAXP(0),},
     // FreeRTOS
     //{.pattern = "SYSTem:OS:Stats?",           .callback = SCPI_GetFreeRtosStats,},

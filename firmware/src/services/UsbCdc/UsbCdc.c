@@ -198,6 +198,7 @@ void UsbCdc_GetWriteStallState(bool* stalled, bool* inFlight, uint32_t* ageMs)
 }
 static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client);
 static bool UsbCdc_ReopenDropInCommand(void);
+static bool UsbCdc_WaitSeesDtrEdge(UsbCdcData_t* client);   /* fw#1490 */
 
 /* A write DMA that hasn't completed within this long means the host has
  * stopped draining the CDC IN endpoint (not a transient hiccup). #525:
@@ -256,8 +257,15 @@ static uint32_t UsbCdc_TxCancel(void) {
  * lost. The handle re-check makes a stale one harmless.
  *
  * Slot: index 0 of app_USBDeviceTask, the only index
- * (configTASK_NOTIFICATION_ARRAY_ENTRIES == 1). Nothing else in firmware/src
- * notifies or waits on this task (audited for #185). Keep it that way.
+ * (configTASK_NOTIFICATION_ARRAY_ENTRIES == 1). Two notifiers give it, both
+ * through UsbCdc_WakeUsbTask and both meaning only "re-check now":
+ * UsbCdc_FinalizeWrite (#185) and, since fw#1490, the DTR handler
+ * (SET_CONTROL_LINE_STATE) on either DTR edge. A DTR give is as harmless to
+ * the handle check as a stale completion: it ends one wait step early. The
+ * handler stores its latch (dtrOpenEdge / dtrFell) BEFORE it gives, so a give
+ * that UsbCdc_WriteWaitBegin discards was for a latch the wait's first check
+ * already sees (UsbCdc_WaitSeesDtrEdge). Nothing else notifies or waits on
+ * this task. Keep it that way.
  *
  * Written once by UsbCdc_Initialize on app_USBDeviceTask, before any write
  * can be submitted. After that it is only read, and an aligned 32-bit load
@@ -272,7 +280,7 @@ static TaskHandle_t gUsbCdcTaskHandle = NULL;
  * add such a path. This port has no xPortIsInsideInterrupt(), so use
  * uxInterruptNesting (raised by portSAVE_CONTEXT), as Logger.c and
  * streaming.c do. */
-static void UsbCdc_NotifyWriteComplete(void) {
+static void UsbCdc_WakeUsbTask(void) {
     TaskHandle_t waiter = gUsbCdcTaskHandle;
     if (waiter == NULL) {
         return;
@@ -435,11 +443,19 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
              * for now. */
 
             controlLineStateData = (USB_CDC_CONTROL_LINE_STATE *) pData;
+            bool dtrEdge = false;               /* fw#1490 */
             {
-                /* fw#1361 item 4: a 0 -> 1 DTR edge is a new opener. */
+                /* fw#1361 item 4: a 0 -> 1 DTR edge is a new opener.
+                 * fw#1490: a 1 -> 0 edge is the opener leaving -- everything
+                 * armed or queued then is its output. */
                 bool dtrWasLow = (pUsbCdcDataObject->controlLineStateData.dtr == 0);
-                if (dtrWasLow && (controlLineStateData->dtr != 0)) {
+                bool dtrNowHigh = (controlLineStateData->dtr != 0);
+                if (dtrWasLow && dtrNowHigh) {
                     gRunTimeUsbSttings.dtrOpenEdge = true;
+                    dtrEdge = true;
+                } else if (!dtrWasLow && !dtrNowHigh) {
+                    gRunTimeUsbSttings.dtrFell = true;
+                    dtrEdge = true;
                 }
             }
             pUsbCdcDataObject->controlLineStateData.dtr = controlLineStateData->dtr;
@@ -457,6 +473,18 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
                 // latch from a prior session that disconnected mid-stall
                 // (where FinalizeWrite never ran to clear it).
                 gRunTimeUsbSttings.writeStalled = false;
+            }
+
+            /* fw#1490: wake a USB-task write wait at the edge, AFTER the
+             * latch and the CDC state above are stored, so the woken step
+             * sees them (UsbCdc_WaitSeesDtrEdge; the state check). Nothing
+             * else reacted at the moment of the edge: a wait noticed it only
+             * at its next 5 ms / 10 ms step, and an armed transfer could
+             * complete to the new opener meanwhile. The barrier keeps the
+             * compiler from sinking those stores past the give. */
+            if (dtrEdge) {
+                __asm__ __volatile__ ("" ::: "memory");
+                UsbCdc_WakeUsbTask();
             }
 
             USB_DEVICE_ControlStatus(pUsbCdcDataObject->deviceHandle, USB_DEVICE_CONTROL_STATUS_OK);
@@ -514,7 +542,7 @@ USB_DEVICE_CDC_EVENT_RESPONSE UsbCdc_CDCEventHandler
              * 64-bit counter below is not touched; the reopen holds wMutex,
              * so no other task's UsbCdc_BeginWrite can run against
              * UsbCdc_FinalizeWrite. RTOS calls on this path, both contexts:
-             * LOG_E_ONCE and UsbCdc_NotifyWriteComplete branch on
+             * LOG_E_ONCE and UsbCdc_WakeUsbTask branch on
              * uxInterruptNesting; the PB profile accumulator is compiled out
              * (PB_PROFILE_COUNTERS 0). Nothing here takes the driver mutex
              * the abort holds or calls into the driver; keep it that way. */
@@ -930,6 +958,9 @@ static bool UsbCdc_WaitForWrite(UsbCdcData_t* client) {
 
     TickType_t start = xTaskGetTickCount();
     while (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
+        if (UsbCdc_WaitSeesDtrEdge(client)) {   /* fw#1490 */
+            return false;
+        }
         if (client->state != USB_CDC_STATE_PROCESS) {
             return false;
         }
@@ -987,7 +1018,7 @@ static bool UsbCdc_FinalizeWrite(UsbCdcData_t* client) {
      * the notify. LTO is off today, so the out-of-line kernel call alone
      * would do, but that is not a property of this file. */
     __asm__ __volatile__ ("" ::: "memory");
-    UsbCdc_NotifyWriteComplete();
+    UsbCdc_WakeUsbTask();
     return true;
 }
 
@@ -1394,6 +1425,9 @@ bool UsbCdc_FlushWriteBuffer(void) {
     while (true) {
         // Wait for any in-flight DMA transfer to complete.
         while (client->writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
+            if (UsbCdc_WaitSeesDtrEdge(client)) {   /* fw#1490 */
+                return false;
+            }
             if (client->state != USB_CDC_STATE_PROCESS) {
                 return false;
             }
@@ -1876,8 +1910,10 @@ bool UsbCdc_ReopenAbandonInCommand(void) {
      * atomic, and a stale false only delays the caller by one poll. Same
      * order as UsbCdc_ReopenRecover: the SD reply is marked abandoned BEFORE
      * the queue is reset, so an SD enqueue either lands before the reset or
-     * is refused (UsbCdc_WriteToBufferUnless). */
-    if (!gRunTimeUsbSttings.dtrOpenEdge) {
+     * is refused (UsbCdc_WriteToBufferUnless). fw#1490: a DTR FALL counts
+     * too -- the listing's opener has left, so it is abandoned at once, not
+     * when a next opener raises DTR. */
+    if (!gRunTimeUsbSttings.dtrOpenEdge && !gRunTimeUsbSttings.dtrFell) {
         return false;
     }
     bool aborted = sd_card_manager_AbortUsbReply();
@@ -1919,6 +1955,35 @@ static bool UsbCdc_ReopenDropInCommand(void) {
     return true;
 }
 
+/* fw#1490: a USB-task write wait's per-step check for a DTR edge (either
+ * direction), latched by the CDC event handler, which also wakes the wait.
+ * -> true when an edge is latched: the wait must stop waiting for a transfer
+ * that belongs to an opener that has gone. On the USB task the in-flight
+ * write is cancelled and the queue dropped AT ONCE (UsbCdc_ReopenDropWrites),
+ * instead of after the command returns, so an armed transfer cannot complete
+ * to the next opener while the wait sleeps (#1472's residual: the final
+ * SCPI_USB_Flush). These are the waits that step through
+ * UsbCdc_WriteWaitStep, which the edge's notification wakes. A pumped
+ * SD:LISt? is NOT one of them: it blocks on the SD completion semaphore in
+ * 2 ms slices (sd_card_manager_WaitForCompletionPumped), which the
+ * notification does not wake, so it sees the edge through
+ * UsbCdc_ReopenAbandonInCommand at its next slice -- up to one slice after
+ * the edge, not at it (open: #1509). The transport's drop only: these waits
+ * sit on the USB write path, which must not reach sd_card_manager_* (#1353).
+ * The drop is remembered so the edge's open counts it once in
+ * UsbReopenAborts. The latches are left for UsbCdc_ServiceReopenEdge, which
+ * runs between commands. Another task (the TCP STOP flush) only stops
+ * waiting; the drop is the USB task's. */
+static bool UsbCdc_WaitSeesDtrEdge(UsbCdcData_t* client) {
+    if (!client->dtrOpenEdge && !client->dtrFell) {
+        return false;
+    }
+    if (UsbCdc_CallerIsUsbTask() && (UsbCdc_ReopenDropWrites(client) > 0)) {
+        gUsbReopenAbandonedEarly = true;
+    }
+    return true;
+}
+
 /* fw#1361 item 4: act on a latched DTR 0 -> 1 edge. Called at the top of each
  * pass, immediately before a received command is dispatched, and immediately
  * after the dispatch returns -- never INSIDE a command. Before dispatch: the
@@ -1946,6 +2011,22 @@ static bool UsbCdc_ReopenDropInCommand(void) {
  * dmaWriteBufferSize, and not zero, because a host can read an armed
  * transfer before it raises DTR. */
 static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
+    /* fw#1490: a DTR FALL first -- the opener left. The same abort and drop
+     * as the recovery, but not counted here: UsbReopenAborts counts OPENS
+     * (the wiki row), so the drop is remembered and the next open's recovery
+     * counts it once. A fall and a rise latched in one pass are serviced in
+     * that order, as they happened. The drop runs whatever the abort
+     * returned, as in the two siblings: aborting the SD reply only marks its
+     * producer, it cancels no USB transfer, so `aborted || drop()` would leave
+     * the armed transfer and the queue for the next opener (fw#1503 r1). */
+    if (client->dtrFell) {
+        client->dtrFell = false;
+        bool aborted = sd_card_manager_AbortUsbReply();
+        int dropped = UsbCdc_ReopenDropWrites(client);
+        if (aborted || (dropped > 0)) {
+            gUsbReopenAbandonedEarly = true;
+        }
+    }
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;
         UsbCdc_ReopenRecover(client);

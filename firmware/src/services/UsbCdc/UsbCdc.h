@@ -120,6 +120,15 @@ extern "C" {
          * opener does not receive the old file's tail. */
         volatile bool dtrOpenEdge;
 
+        /** fw#1490: DTR went 1 -> 0 (the opener left). Set by the CDC event
+         * handler, which then wakes the USB task. While it (or dtrOpenEdge)
+         * is set, every USB-task write wait cancels the in-flight write and
+         * drops the queue at once (UsbCdc_WaitSeesDtrEdge), and the pumped
+         * SD wait abandons a USB SD reply (UsbCdc_ReopenAbandonInCommand);
+         * UsbCdc_ServiceReopenEdge clears it between commands after the same
+         * full recovery. The drop is counted once, at the next open. */
+        volatile bool dtrFell;
+
         /** Break data */
         uint16_t breakData;
 

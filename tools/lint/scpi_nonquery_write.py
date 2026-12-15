@@ -269,7 +269,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cdef import (AmbiguousDefinition, _open_paren_of,  # noqa: E402
                   compiler_view, line_comment_end, literal_end,
-                  parameters_before, splice)
+                  open_hook_rows, parameters_before, splice)
 
 # ---------------------------------------------------------------------------
 # The command table.
@@ -512,8 +512,10 @@ def _array_items(text, body_start):
     `items` is the inner text of each top-level brace group, in order.
     Anything at the top level that is not one brace group, or a comma between
     groups, is returned in `problems` as its (truncated) text -- including
-    every preprocessor directive line, which is refused regardless of content.
+    every preprocessor directive line, which is refused regardless of content
+    unless it is a test-hook switch around whole rows (cdef.open_hook_rows).
     """
+    text = open_hook_rows(text)
     n = len(text)
     i = body_start
     items, problems = [], []
@@ -3298,6 +3300,14 @@ _R7_ROWS = [
      ".tag = 1", None),
     ("a bare #if 0 / #endif pair inside the table is REFUSED",
      _R7_OPEN + _R7_LIVE + '#if 0\n#endif\n' + _R7_END,
+     "preprocessor directive", None),
+    ("rows behind a test-hook switch are accepted (#1486)",
+     _R7_OPEN + _R7_LIVE + '#if HOOK_X()\n'
+     '    {.pattern = "SYST:B", .callback = CbB,},\n#endif\n' + _R7_END,
+     None, [("SYST:A", "CbA"), ("SYST:B", "CbB")]),
+    ("...but not with an #else (#1486)",
+     _R7_OPEN + '#if HOOK_X()\n' + _R7_LIVE + '#else\n'
+     '    {.pattern = "SYST:B", .callback = CbB,},\n#endif\n' + _R7_END,
      "preprocessor directive", None),
     ("designated rows plus the real-style terminator are accepted",
      _R7_OPEN + _R7_LIVE + '    {.pattern = "SYST:B", .callback = CbB,},\n'

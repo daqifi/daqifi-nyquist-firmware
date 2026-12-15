@@ -108,6 +108,19 @@ When the SD task leaves its wait-for-power state it now calls `DRV_SDSPI_MediaPo
 
 Bench (2026-11-11), one `SD:SPACe?` at a fixed delay after `SYST:POW:STAT?` first reads 1, from a client sending nothing in between: before, 0/4 at 0.3 s and at 0.7 s, 4/4 at 1.5 s; after, 0/4 at 0.1 s and 4/4 at 0.3 s. A client that queries in the first ~0.2 s still gets the "not detected" answer, so client-side retry after power-on remains worthwhile. Regression test: `test_756_sd_detect_after_powerup.py` in the test suite.
 
+### A waited command's answer is final (#1479, #1474)
+
+`SD:LISt?`, `SD:DELete` and `SD:SPACe?` wait for their operation. Each opens a ticket, and the SD task publishes that operation's own result into it. **Once a result is published, the operation can no longer run.** Two places keep that true:
+
+- **`ERROR`** (`sd_OpSignalFailed`): a failed drive select leaves the mode armed so the re-mount can retry it (up to `SD_DRIVE_SELECT_MAX_FAILURES`, #1478). While that retry is coming, nothing is published; the retry's own result answers. With no retry coming, a mode still armed is cleared in the same critical section that publishes the failure.
+- **The end of `UNMOUNT_DISK`** (`sd_OpSignalTornDown`): a teardown during the retry (standby, a suspend, `SD:ENAble 1` from the other transport) clears the mode, so no retry will answer. The failure is published there, not at the waiter's timeout.
+
+If the wait itself times out, `sd_card_manager_OpTicketCancel` disarms the operation before the command returns its error. The one exception is an operation already inside FatFs at that moment: it cannot be recalled, so a delete may still complete.
+
+Before #1474 a failed drive select answered at once and the operation still ran: `SD:DELete` returned `-200` and then deleted the file, and `SD:LISt?` sent a whole listing after it had returned. `SD:LISt?` also ignored its result, so a failed mount was a blank line with no error; it now answers `-200`.
+
+Host coverage: `tests/host/check_1479_op_completion_bound.py`, cases R1-R15. No SCPI command can force a mount or drive-select failure, so there is no durable hardware must-fail.
+
 ### SD Card File Splitting
 
 **Feature:** Automatic file splitting prevents FAT32 4GB file size limit issues during long logging sessions.
