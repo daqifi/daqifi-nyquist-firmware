@@ -56,6 +56,13 @@ jobs:
       - name: Check log literals are ASCII
         run: python3 tools/lint/check_log_ascii.py
 
+      # #1486: a test-hook switch tested any way but `#if HOOK_X()` compiles
+      # with the hook silently off where Util/TestHooks.h is not included.
+      - name: Check test-hook switches are tested as HOOK_X()
+        run: |
+          python3 tools/lint/test_hook_switch.py --self-test
+          python3 tools/lint/test_hook_switch.py
+
       # #1309 Phase 2: proves, with the gate's own flags, that a file
       # including FreeRTOS is ANALYSED (a planted bug is reported) and that a
       # cppcheck #error -- which drops the file from analysis -- fails the
