@@ -1101,7 +1101,8 @@ _MAXP = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
 PLACEHOLDER_CALLBACK = "SCPI_NotImplemented"  # answers an error, reads nothing
 # Each argument form is a subset of one token in libscpi's lexer.c, except the
 # wiki's own <placeholder>. Not plain, on purpose: block data, expressions,
-# units, spaces inside a number, 0x48 (the device refuses it; #H48 is right).
+# units, a space inside a number or before a comma (`1 ,2` is refused with
+# -151), 0x48 (refused with -101; #H48 is right).
 _PLAIN_ARGUMENT = (
     r"""(?:"(?:[ !#-~]|"")*"|'(?:[ -&(-~]|'')*'"""
     r"|<[^<>,]+>"
@@ -1110,7 +1111,7 @@ _PLAIN_ARGUMENT = (
     r"|[A-Za-z][A-Za-z0-9_]*)")
 _PLAIN_USE = re.compile(
     r":?(\*?[A-Za-z][A-Za-z0-9_]*(?::[A-Za-z][A-Za-z0-9_]*)*\??)"
-    r"(?: +(" + _PLAIN_ARGUMENT + r"(?: *, *" + _PLAIN_ARGUMENT + r")*))? *")
+    r"(?: +(" + _PLAIN_ARGUMENT + r"(?:, *" + _PLAIN_ARGUMENT + r")*))? *")
 NO_EXAMPLE = ("", "-")
 
 
@@ -2385,8 +2386,8 @@ def _self_test_arguments():
         (real % 1, "`SYST:OTH \"SYST:DEV:NAME 1\"`", cmd, "", [], 1, miss,
          "... nor inside another command's argument"),
         (real % 0, "x", cmd + " on", "", [], 1, over, "a lower-case word"),
-        (real % 3, "x", cmd + " #H48,#q17,#B01", "", [], 0, "!" + miss,
-         "#H, #Q and #B numbers"),
+        (real % 3, "x", cmd + "  #H48, #q17,  #B01", "", [], 0, "!" + miss,
+         "#H, #Q and #B numbers, and spaces after a comma"),
         (real % 1, "x", cmd + "<br>`" + cmd + " ON`", "", [], 0, "!" + miss,
          "the second of two examples, in backticks"),
         (real % 2, (" \\<a\\>[,\\<b\\>]",), "-", "", [], 0, "!" + miss,
@@ -2421,6 +2422,7 @@ def _self_test_arguments():
             ("(@1,2)", "an expression"),
             ("1,", "nothing after a comma"),
             ("1 2", "no comma"),
+            ("1 ,2", "a space before a comma"),
             ('"a', "an open quote"),
             ("<a,b>", "a comma inside a placeholder"),
             ("1;NAME 1,2", "a relative command after a semicolon"),
