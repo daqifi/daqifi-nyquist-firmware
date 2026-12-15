@@ -1090,29 +1090,28 @@ def _self_test_stream_table():
 # callback can read, SCPI_MAXP(n), and scpi_param_bound.py pins that n to the
 # code. So a new optional argument raises n, and a wiki row that does not show
 # it is found here instead of passing. The table does not NAME its parameters,
-# so the check counts: an argument is documented when a written-out use of the
-# command shows it, in the Example cell or, in any other cell, inside a
-# `code span` (`SYST:COMM:LAN:APPLY <save>`). Optional brackets are read as
-# present, so `CMD <a>[,<b>]` shows two. Prose that only talks about an
-# argument cannot be counted and does not pass.
+# so the check counts the arguments of each written-out use.
+#
+# It counts only a PLAIN use: one command and simple arguments, and nothing
+# else on the line. It does not look for a command inside free text: every form
+# a partial SCPI grammar did not know was a way to pass wrongly (two audit
+# rounds, nine findings). So anything else FAILS in the Example column, and
+# counts for nothing in the other cells, where it can only lead to a failure.
 _MAXP = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
 PLACEHOLDER_CALLBACK = "SCPI_NotImplemented"  # answers an error, reads nothing
-# A header as libscpi reads one: an optional root colon, then the nodes.
-_SPELLING = re.compile(r"(?<![\w:*]):?(\*?[A-Za-z]\w*(?::\w+)*\??)(?![\w:])")
-_QUOTED = r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'"     # a doubled quote stays inside
-# One written argument, after libscpi's lexer.c: a string, a number (.5 and
-# -.5 included), #H/#B/#Q, (an expression) or a mnemonic -- plus the wiki's own
-# <placeholder>. A lower-case word is a mnemonic only where an argument could
-# end; otherwise it is prose ("CMD turns echo off").
-_ARGUMENT = re.compile(
-    _QUOTED + r"|<[^<>]+>|\([^()]*\)"
-    r"|[-+]?\.?\d[\w.+-]*(?:\|[\w.+-]+)*|#\w+"
-    r"|[A-Z][A-Z0-9_]*(?:\|[A-Z0-9_]+)*(?![\w:])"
-    r"|[A-Za-z]\w*(?:\|\w+)*(?=\s*(?:$|[,;/]))")
-_COMMA = re.compile(r"\s*,\s*")
-# A comma tight against what follows, further on in the same use: arguments
-# this did not read (`10 ms,2`), unlike prose ("CMD 1 sets it, then ...").
-_MORE = re.compile(r"[^;,:]*,\S")
+# Each argument form is a subset of one token in libscpi's lexer.c, except the
+# wiki's own <placeholder>. Not plain, on purpose: block data, expressions,
+# units, spaces inside a number, 0x48 (the device refuses it; #H48 is right).
+_PLAIN_ARGUMENT = (
+    r"""(?:"(?:[ !#-~]|"")*"|'(?:[ -&(-~]|'')*'"""
+    r"|<[^<>,]+>"
+    r"|#[Hh][0-9A-Fa-f]+|#[Qq][0-7]+|#[Bb][01]+"
+    r"|[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[Ee][-+]?[0-9]+)?"
+    r"|[A-Za-z][A-Za-z0-9_]*)")
+_PLAIN_USE = re.compile(
+    r":?(\*?[A-Za-z][A-Za-z0-9_]*(?::[A-Za-z][A-Za-z0-9_]*)*\??)"
+    r"(?: +(" + _PLAIN_ARGUMENT + r"(?: *, *" + _PLAIN_ARGUMENT + r")*))? *")
+NO_EXAMPLE = ("", "-")
 
 
 def registered_maxima(scpi_c):
@@ -1127,52 +1126,36 @@ def registered_maxima(scpi_c):
     return out
 
 
-def read_arguments(text, pos):
-    """(count, end, readable) of the arguments at `pos`, just after a header.
-
-    Unreadable means a comma promises an argument this grammar cannot read:
-    the count would be a guess, so the caller must not use it. Not followed:
-    a header relative to the one before it (`SYST:A 1;B 2`)."""
-    start = re.compile(r"\s+").match(text, pos)
-    if not start:
-        return 0, pos, text[pos:pos + 1] not in ("'", '"')
-    pos, n = start.end(), 0
-    while True:
-        m = _ARGUMENT.match(text, pos)
-        if not m:
-            return n, pos, not (n or _MORE.match(text, pos))
-        n += 1
-        sep = _COMMA.match(text, m.end())
-        if not sep:
-            return n, m.end(), not _MORE.match(text, m.end())
-        pos = sep.end()
+def plain_use(text):
+    """(header, number of arguments) if `text` is one plain use, else None."""
+    m = _PLAIN_USE.fullmatch(text)
+    if not m:
+        return None
+    return m.group(1), len(re.findall(_PLAIN_ARGUMENT, m.group(2) or ""))
 
 
-def _plain(cell):
-    """A cell's text with Markdown escapes and optional-argument brackets
-    removed; quoted text keeps its brackets."""
+def _unescaped(cell):
+    """A cell's text with its Markdown escapes undone."""
     cell = re.sub(r"\\([|<>_*\[\]])", r"\1", cell)
-    cell = cell.replace("&lt;", "<").replace("&gt;", ">")
-    cell = re.sub(r"<br\s*/?>", " ; ", cell)
-    return "".join(p if i % 2 else re.sub(r"[\[\]]", "", p)
-                   for i, p in enumerate(
-                       re.split(r"(\"(?:[^\"]|\"\")*\")", cell)))
+    return cell.replace("&lt;", "<").replace("&gt;", ">")
 
 
-def shown_arguments(text, pattern):
-    """[argument count, or None if unreadable] for each written-out use of
-    `pattern` in `text`. Every command's arguments are stepped over, so a
-    header inside a quoted argument is not taken for a command."""
-    out, pos = [], 0
-    while True:
-        m = _SPELLING.search(text, pos)
-        if not m:
-            return out
-        pos, ours = m.end(), is_form_of(m.group(1), pattern)
-        if ours or ":" in m.group(0) or "*" in m.group(0):
-            n, pos, readable = read_arguments(text, pos)
-            if ours:
-                out.append(n if readable else None)
+def example_lines(cell):
+    """The lines of an Example cell; none if it says there is no example."""
+    lines = [re.sub(r"^`([^`]*)`$", r"\1", part.strip()).strip()
+             for part in re.split(r"<br\s*/?>", _unescaped(cell))]
+    return [ln for ln in lines if ln not in NO_EXAMPLE]
+
+
+def text_uses(cell, whole=False):
+    """[(header, arguments)] for each `code span` that is a plain use once its
+    [optional] brackets are dropped. Other spans count for nothing. `whole`
+    reads the cell as one use: a command cell may be `CMD <bytes>`."""
+    cell = _unescaped(cell)
+    spans = ([re.sub(r"\s*<br\s*/?>\s*", " ", cell.replace("`", ""))] if whole
+             else re.findall(r"`([^`]+)`", cell))
+    uses = (plain_use(re.sub(r"[\[\]]", "", s).strip()) for s in spans)
+    return [u for u in uses if u]
 
 
 def load_argument_waivers(path):
@@ -1196,7 +1179,7 @@ def load_argument_waivers(path):
 
 
 def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
-    """(missing, too_many, undeclared, placeholders, stale, unreadable).
+    """(missing, too_many, undeclared, placeholders, stale, not_plain).
 
     missing      [(pattern, shown, maximum)] -- shown is the most any row shows
     too_many     [(written command, shown, maximum)] -- an Example the firmware
@@ -1204,9 +1187,11 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
     undeclared   [pattern] live, no SCPI_MAXP, and not a placeholder: UNCHECKED
     placeholders [pattern] SCPI_NotImplemented rows, which read nothing
     stale        [pattern] waivers that no longer describe the gap they name
-    unreadable   [written command] an Example whose arguments cannot be counted
+    not_plain    [(written command, line)] an Example line that is not one
+                 plain use of the row's command
+    A row whose command is not registered, or declares no maximum, is skipped.
     """
-    shown, too_many, unreadable = {}, set(), set()
+    shown, too_many, not_plain = {}, set(), set()
     for cmd, row, hdr in _iter_command_rows(wiki_dir):
         # The FIRST accepting registration is the one libscpi dispatches to.
         hit = next((x for x in maxima if is_form_of(cmd, x[0])), None)
@@ -1215,21 +1200,20 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
         pat, _cb, most = hit
         best = shown.setdefault(pat, 0)
         for i, cell in enumerate(split_row(row)):
-            if i == 0 or (i < len(hdr) and hdr[i].startswith("example")):
-                texts, example = [_plain(cell).replace("`", "")], i != 0
-            else:
-                texts, example = re.findall(r"`([^`]+)`", _plain(cell)), False
-            for n in (k for t in texts for k in shown_arguments(t, pat)):
-                if n is None:
-                    if example:
-                        unreadable.add(cmd)
-                elif n <= most:
-                    best = max(best, n)
-                elif example:
-                    too_many.add((cmd, n, most))
-                    best = most          # it does show every one there is
-                # else: prose quoting a use the firmware refuses documents
-                # nothing, so it is neither an error nor a vote.
+            if i == 0 or not (i < len(hdr) and hdr[i].startswith("example")):
+                # A use the firmware refuses, quoted in the text, is not an
+                # error, and it documents nothing.
+                best = max([best] + [n for head, n in text_uses(cell, i == 0)
+                                     if n <= most and is_form_of(head, pat)])
+                continue
+            for line in example_lines(cell):
+                use = plain_use(line)
+                if use is None or not is_form_of(use[0], pat):
+                    not_plain.add((cmd, line))
+                    continue
+                if use[1] > most:
+                    too_many.add((cmd, use[1], most))
+                best = max(best, min(use[1], most))
         shown[pat] = best
 
     missing, undeclared, placeholders, used = [], [], [], set()
@@ -1244,16 +1228,17 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
                 missing.append((pat, shown[pat], most))
     stale = sorted(set(waivers) - used - {p for p, _s, _m in missing})
     return (sorted(set(missing)), sorted(too_many), sorted(set(undeclared)),
-            sorted(set(placeholders)), stale, sorted(unreadable))
+            sorted(set(placeholders)), stale, sorted(not_plain))
 
 
 def print_argument_drift(drift, waiver_path, scheduled):
     """Print argument_drift()'s result; return True if it must fail the run."""
-    missing, too_many, undeclared, placeholders, stale, unreadable = drift
+    missing, too_many, undeclared, placeholders, stale, not_plain = drift
     print(f"no declared maximum      : {len(placeholders)} placeholder(s) "
           f"({PLACEHOLDER_CALLBACK}), arguments not checked")
     for pat in placeholders:
         print(f"    {pat}")
+    print("    (nor are those of a row for a command that is not registered)")
     if undeclared:
         print(f"\n::error::{len(undeclared)} command(s) declare no SCPI_MAXP, "
               f"so their wiki arguments CANNOT be checked (#1196):")
@@ -1271,13 +1256,16 @@ def print_argument_drift(drift, waiver_path, scheduled):
         print("\n  Write a use that shows it: in the Example cell, or in the")
         print("  text as `CMD <a>[,<b>]` in backticks. If the callback reads it")
         print(f"  only to refuse it, waive it with a reason in {waiver_path}.")
-    if unreadable:
-        print(f"\n::error::{len(unreadable)} wiki example(s) have arguments "
-              f"this check cannot read, so it cannot count them:")
-        for cmd in unreadable:
-            print(f"    {cmd}")
-        print("\n  Write them as the device takes them: quote strings, and")
-        print("  put nothing but arguments after a comma.")
+    if not_plain:
+        print(f"\n::error::{len(not_plain)} Example line(s) are not one plain "
+              f"use of the row's command, so this check cannot count them:")
+        for cmd, line in not_plain:
+            print(f"    {cmd}: {line}")
+        print('\n  Write exactly one command per line, for example:\n'
+              '    SYST:COMM:I2C:TRAN? 72,"00",2\n'
+              '  An argument is a "string", a number (72, -0.5, #H48), a word or'
+              '\n  a <placeholder>. Separate two examples with <br>, put notes'
+              ' and\n  replies in the description, and write - for no example.')
     # Ordering, as for ghosts in main(): the wiki is pushed before the PR that
     # adds an argument (or drops a waiver) merges, so on main both of these can
     # be the process working. A scheduled run only warns.
@@ -1292,7 +1280,7 @@ def print_argument_drift(drift, waiver_path, scheduled):
               f"match; remove or correct them:")
         for pat in stale:
             print(f"    {pat}")
-    return bool(missing or undeclared or unreadable
+    return bool(missing or undeclared or not_plain
                 or ((too_many or stale) and not scheduled))
 
 
@@ -2063,34 +2051,34 @@ def _self_test_callbacks():
     hdr4 = ("| SCPI Command | Description | Example | Firmware Callback |\n"
             "| -- | -- | -- | -- |\n")
     cases_def = (
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Real |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Real |\n", 0,
          "registered callback"),
-        (hdr4 + "| SYST:DEV:NAME | x | y | SCPI_Real |\n", 0,
+        (hdr4 + "| SYST:DEV:NAME | x | - | SCPI_Real |\n", 0,
          "abbreviated command"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Real (see note) |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Real (see note) |\n", 0,
          "trailing prose"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Imaginary |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Imaginary |\n", 1,
          "nonexistent callback"),
-        (hdr4 + "| SYST:DEV:NAME | x | y | SCPI_Imaginary |\n", 1,
+        (hdr4 + "| SYST:DEV:NAME | x | - | SCPI_Imaginary |\n", 1,
          "abbreviated command, wrong callback"),
         ("| Command | Description | Example | Callback |\n| -- | -- | -- | -- |\n"
-         "| SYSTem:DEVice:NAME | x | y | SCPI_Imaginary |\n", 1,
+         "| SYSTem:DEVice:NAME | x | - | SCPI_Imaginary |\n", 1,
          "short 'Callback' header, wrong callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | |\n", 1,
          "empty callback cell"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI_Real\\_Bogus |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI_Real\\_Bogus |\n", 1,
          "markdown-escaped nonexistent callback (not cut at the backslash)"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | SCPI\\_Real |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | SCPI\\_Real |\n", 0,
          "markdown-escaped real callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | _SCPI_Real_ |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | _SCPI_Real_ |\n", 0,
          "underscore-emphasised real callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | __SCPI_Real__ |\n", 0,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | __SCPI_Real__ |\n", 0,
          "double-underscore-emphasised real callback"),
-        (hdr4 + "| SYSTem:DEVice:NAME | x | y | _SCPI_Bogus_ |\n", 1,
+        (hdr4 + "| SYSTem:DEVice:NAME | x | - | _SCPI_Bogus_ |\n", 1,
          "underscore-emphasised nonexistent callback"),
         ("| SCPI Command | Description | Example | **Firmware Callback** |\n"
          "| -- | -- | -- | -- |\n"
-         "| SYSTem:DEVice:NAME | x | y | SCPI_Imaginary |\n", 1,
+         "| SYSTem:DEVice:NAME | x | - | SCPI_Imaginary |\n", 1,
          "bold callback header, wrong callback"),
         ("| SCPI Command | Description |\n| -- | -- |\n"
          "| SYSTem:DEVice:NAME | x |\n", 0, "no callback column"),
@@ -2351,6 +2339,8 @@ def _self_test_arguments():
     cmd = "SYSTem:DEVice:NAME"
     real, none = "SCPI_Real, .tag = SCPI_MAXP(%d)", "SCPI_Real"
     over, miss = "example(s) send more", "in neither the example nor"
+    plain = "not one plain use of the row's command"
+    # `description` in a 1-tuple goes in the command cell, after the command.
     # (callback and tag, description, example, waivers, extra argv, want, says, why)
     table = [
         (real % 1, "x", cmd + " 1", "", [], 0, "!" + miss, "shown in the example"),
@@ -2392,23 +2382,68 @@ def _self_test_arguments():
          "a header with the root colon"),
         (real % 1, "x", cmd + ' "SYST:DEV:NAME 1,2"', "", [], 0, "!" + over,
          "a command inside a quoted argument is not a use"),
-        (real % 1, "x", 'SYST:OTHer "SYST:DEV:NAME 1"', "", [], 1, miss,
+        (real % 1, "`SYST:OTH \"SYST:DEV:NAME 1\"`", cmd, "", [], 1, miss,
          "... nor inside another command's argument"),
-        (real % 0, "x", cmd + " on", "", [], 1, over, "a lower-case mnemonic"),
-        (real % 2, "`SYST:DEV:NAME <a>,<b>`", cmd + " 1,@b", "", [], 1,
-         "cannot read", "an unreadable argument fails, it is not dropped"),
-        (real % 2, "`SYST:DEV:NAME <a>,<b>`", cmd + " @a,2", "", [], 1,
-         "cannot read", "... in first position too"),
-        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " 10 ms,2", "", [], 1,
-         "cannot read", "... nor is one behind a unit"),
-        (real % 1, "`SYST:DEV:NAME <a>`", cmd + '"a",2', "", [], 1,
-         "cannot read", "... nor one with no space after the header"),
-        (real % 1, "x", cmd + " 1 sets it, then wait", "", [], 0,
-         "!cannot read", "prose with a comma is not an argument"),
-        (real % 1, "x", cmd + " turns it on", "", [], 1, miss,
-         "a lower-case word is prose"),
-        (real % 1, "x", cmd + "<br>" + cmd + " ON", "", [], 0, "!" + miss,
-         "the second of two examples"),
+        (real % 0, "x", cmd + " on", "", [], 1, over, "a lower-case word"),
+        (real % 3, "x", cmd + " #H48,#q17,#B01", "", [], 0, "!" + miss,
+         "#H, #Q and #B numbers"),
+        (real % 1, "x", cmd + "<br>`" + cmd + " ON`", "", [], 0, "!" + miss,
+         "the second of two examples, in backticks"),
+        (real % 2, (" \\<a\\>[,\\<b\\>]",), "-", "", [], 0, "!" + miss,
+         "arguments in the command cell"),
+        (real % 2, (" <br> \\<a\\>",), "-", "", [], 1,
+         "shows 1; argument 2 of 2 is " + miss, "... counted, not assumed"),
+        (real % 1, (" (see \\<a\\>)",), "-", "", [], 1, miss,
+         "... and only as one plain use"),
+        (real % 1, "x", "-", "", [], 1, miss,
+         "`-` does not hide an argument"),
+        (real % 1, "x", "", "", [], 1, miss, "... nor does an empty cell"),
+        (real % 1, "`SYST:DEV:NAME <a>`", "-", "", [], 0, "!" + miss,
+         "... but the text may show it"),
+        (real % 0, "x", "-", "", [], 0, "!" + plain, "no example, no argument"),
+        (real % 1, "x", cmd + " 0x48", "", [], 1,
+         "SYSTem:DEVice:NAME: " + cmd + " 0x48\n\n  Write exactly one command "
+         'per line, for example:\n    SYST:COMM:I2C:TRAN? 72,"00",2',
+         "0x is not a number; the line and a good one are shown"),
+        (real % 1, "`SYST:DEV:NAME 0x48`", cmd, "", [], 1, miss,
+         "... and documents nothing in the text"),
+        ("SCPI_NotImplemented", "x", cmd + " 0xFF,0x00", "", [], 0,
+         "!" + plain, "a placeholder's example is not checked"),
+    ] + [
+        # Each of these fails as an example, whatever the maximum allows, and
+        # documents nothing in the text.
+        row for use, why in (
+            ("1,@b", "an unknown character"),
+            ("#15a,b,c", "block data"),
+            ("1 E0, 0", "a space inside a number"),
+            ("10 ms,2", "a unit"),
+            ("10ms", "a unit with no space"),
+            ("(@1,2)", "an expression"),
+            ("1,", "nothing after a comma"),
+            ("1 2", "no comma"),
+            ('"a', "an open quote"),
+            ("<a,b>", "a comma inside a placeholder"),
+            ("1;NAME 1,2", "a relative command after a semicolon"),
+            ("1;:SYST:DEV:NAME 1", "a second command"),
+            ("\u2192 1,2", "a reply after the command"),
+            ("1 sets it, then wait", "prose after the arguments"),
+            ("turns it on", "prose for arguments"),
+            ("1,\u00a02", "a no-break space"),
+            ("\u0661", "a digit that is not ASCII"))
+        for row in (
+            (real % 3, "`SYST:DEV:NAME <a>,<b>,<c>`", cmd + " " + use, "", [],
+             1, plain, "not plain: " + why),
+            (real % 1, "`SYST:DEV:NAME " + use + "`", cmd, "", [], 1, miss,
+             "in the text, documents nothing: " + why))
+    ] + [
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + '"a"', "", [], 1, plain,
+         "not plain: no space after the header"),
+        (real % 1, "`SYST:DEV:NAME <a>`", "Set it: " + cmd + " 1", "", [], 1,
+         plain, "not plain: prose before the command"),
+        (real % 1, "`SYST:DEV:NAME <a>`", "SYST:OTHer 1", "", [], 1, plain,
+         "another command is not an example of this one"),
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " @", "", ["--ghosts-warn-only"],
+         1, plain, "not plain, scheduled: still fails"),
         (none, "x", cmd + " 1", "", [], 1, "declare no SCPI_MAXP",
          "no declared maximum is reported, not skipped"),
         ("SCPI_NotImplemented", "x", cmd, "", [], 0,
@@ -2438,7 +2473,9 @@ def _self_test_arguments():
                      "};\n"),
                     ("allow", ""), ("waivers", waivers + "\n"),
                     ("01.md", "| SCPI Command | Description | Example | "
-                     "Callback |\n| -- | -- | -- | -- |\n| " + cmd + " | " + text
+                     "Callback |\n| -- | -- | -- | -- |\n| " + cmd
+                     + (" | " + text if isinstance(text, str)
+                        else text[0] + " | x")
                      + " | " + example + " | " + cb.split(",")[0] + " |\n")):
                 paths[name] = os.path.join(d, name)
                 with open(paths[name], "w", encoding="utf-8") as fh:
