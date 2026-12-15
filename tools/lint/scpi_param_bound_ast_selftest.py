@@ -855,6 +855,12 @@ void Help(void *p) { }
                                 "#define AGAIN 0\n#endif\n"})
     ck("r3: drift: a hook that changes a loop's condition is found",
        has(p, hook), p)
+    r, p = run('#include "opts.h"\n' + ONE + cb(loop % "AGAIN"), row(1),
+               extra={"deep.h": "#ifdef T_HOOK\n#define OPT_A 1\n#endif\n",
+                      "opts.h": "#include \"deep.h\"\n#ifdef OPT_A\n"
+                                "#define AGAIN 1\n#else\n"
+                                "#define AGAIN 0\n#endif\n"})
+    ck("r3: drift: ...also when a second header decides it", has(p, hook), p)
     r, p = run(ONE + cb("One(context);"), row(1), extra={
         "lone.c": "#ifdef T_HOOK\nint a;\n#endif\nint b;\n"})
     ck("r3: ...a unit that leads to no SCPI code needs no entry (green)",
