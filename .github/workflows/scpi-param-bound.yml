@@ -23,6 +23,10 @@ on:
       - 'tools/lint/scpi_param_bound.py'
       - 'tools/lint/scpi_param_bound-*.txt'
       - 'tools/lint/cdef.py'
+      - 'tools/lint/scpi_param_bound_ast.py'
+      - 'tools/lint/scpi_param_bound_ast_selftest.py'
+      - 'tools/lint/scpi_param_bound_cpp/**'
+      - 'tools/lint/requirements-lint.txt'
       - '.github/workflows/scpi-param-bound.yml'
   push:
     branches: [main]
@@ -32,6 +36,10 @@ on:
       - 'tools/lint/scpi_param_bound.py'
       - 'tools/lint/scpi_param_bound-*.txt'
       - 'tools/lint/cdef.py'
+      - 'tools/lint/scpi_param_bound_ast.py'
+      - 'tools/lint/scpi_param_bound_ast_selftest.py'
+      - 'tools/lint/scpi_param_bound_cpp/**'
+      - 'tools/lint/requirements-lint.txt'
       - '.github/workflows/scpi-param-bound.yml'
 
 permissions:
@@ -52,3 +60,22 @@ jobs:
 
       - name: Check every row's SCPI_MAXP against its callback
         run: python3 tools/lint/scpi_param_bound.py
+
+      # #1456: the same bound, computed on PREPROCESSED C with a real parser,
+      # so a macro, digraph, label or loop spelling cannot hide a read. Runs
+      # ALONGSIDE the regex checker above; both must pass. The host gcc -E
+      # stands in for XC32's (tools/lint/scpi_param_bound_cpp/); --xc32 is the
+      # local equivalence run each PR touching this lint quotes.
+      - name: Set up Python for the AST checker
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pycparser (pinned, hash-locked)
+        run: python3 -m pip install --require-hashes --no-deps -r tools/lint/requirements-lint.txt
+
+      - name: Self-test the AST checker
+        run: python3 tools/lint/scpi_param_bound_ast.py --self-test
+
+      - name: Check every row's SCPI_MAXP on preprocessed C
+        run: python3 tools/lint/scpi_param_bound_ast.py
