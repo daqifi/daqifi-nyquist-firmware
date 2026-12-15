@@ -1042,6 +1042,17 @@ uint8_t socketDaqifiRecvPendingAtAccept(SOCKET sock)
     return ((sock >= 0) && (sock < MAX_SOCKET)) ? gastrSockets[sock].u8DaqifiRecvPendingAtAccept : 0;
 }
 
+/* DAQiFi #1407: shutdown() without SOCKET_CMD_CLOSE, for a connection the WiFi
+ * module has already reported as ended (SOCK_ERR_CONN_ABORTED). Only the
+ * caller in wifi_tcp_server_ClientGone(), which says why. WINC task only. */
+void socketDaqifiForget(SOCKET sock)
+{
+    if((sock >= 0) && (sock < MAX_SOCKET))
+    {
+        memset((uint8_t*)&gastrSockets[sock], 0, sizeof(tstrSocket));
+    }
+}
+
 int8_t shutdown(SOCKET sock)
 {
     int8_t  s8Ret = SOCK_ERR_INVALID_ARG;

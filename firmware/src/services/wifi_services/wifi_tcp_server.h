@@ -466,6 +466,13 @@ void wifi_tcp_server_ServiceRearm(void);
  */
 bool wifi_tcp_server_TakeAdoptedLatchedAbort(SOCKET sock, int16_t status);
 
+/**
+ * #1407: the WiFi module reported `sock` ended (SOCK_ERR_CONN_ABORTED). Frees
+ * the client slot like CloseClientSocket, but sends the module no close: it may
+ * already have given the number to the next client. WINC task only.
+ */
+void wifi_tcp_server_ClientGone(SOCKET sock);
+
 /** #1418: the client delivered data; any later error is its own.
  *  WINC task only (SocketEventCallback). */
 void wifi_tcp_server_NoteRecvData(void);

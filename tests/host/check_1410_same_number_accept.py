@@ -35,7 +35,8 @@ SIGS = ("void wifi_tcp_server_PublishAccepted(",
         "void wifi_tcp_server_CloseClientSocket(",
         "bool wifi_tcp_server_AdmitAccepted(",
         "bool wifi_tcp_server_TakeAdoptedLatchedAbort(",   # #1418
-        "void wifi_tcp_server_NoteRecvData(")              # #1418
+        "void wifi_tcp_server_NoteRecvData(",              # #1418
+        "void wifi_tcp_server_ClientGone(")                # #1407
 SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
 
 DECIDE = "    adopt = (held >= 0 && held == sock);\n"
@@ -106,8 +107,8 @@ MUTANTS = (
     # section, so the idle watchdog cannot close the reused number between
     # them and leave the adoption to republish it.
     ("no_critical_section",
-     "    taskENTER_CRITICAL();\n    held =",
-     "    held =",
+     "    taskENTER_CRITICAL();\n    held = gpServerData",
+     "    held = gpServerData",
      "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
     ("clear_outside_the_section",
      "        gpServerData->client.clientSocket = -1;\n" + SECTION,
@@ -163,6 +164,28 @@ MUTANTS = (
      "    if (take) {\n        gpServerData->adoptLatchedAbortSkips++;   // STATS:CLEar zeroes it from SCPI\n    }\n    taskEXIT_CRITICAL();\n",
      "    taskEXIT_CRITICAL();\n    if (take) {\n        gpServerData->adoptLatchedAbortSkips++;\n    }\n",
      "the_skip_is_counted_inside_the_critical_section"),
+    # #1407: a client the module reported as ended gets no close.
+    ("gone_client_closed_as_before",
+     "        gpServerData->client.clientSocket = -1;\n    }\n    taskEXIT_CRITICAL();\n    if (held) {",
+     "    }\n    taskEXIT_CRITICAL();\n    if (held) {",
+     "a_client_the_module_reported_gone_frees_the_slot_with_no_close"),
+    ("gone_client_driver_entry_kept",
+     "        socketDaqifiForget(sock);\n", "",
+     "a_client_the_module_reported_gone_frees_the_slot_with_no_close"),
+    ("gone_client_keeps_its_buffers",
+     "    // Resets the buffers; sends a close only if another number is held.\n"
+     "    wifi_tcp_server_CloseClientSocket();\n", "",
+     "a_client_the_module_reported_gone_frees_the_slot_with_no_close"),
+    ("gone_report_for_any_number",
+     "    held = (sock >= 0) && (gpServerData->client.clientSocket == sock);",
+     "    held = (gpServerData->client.clientSocket >= 0);",
+     "a_report_for_another_number_still_closes_the_held_client"),
+    ("gone_report_matches_an_empty_slot",
+     "    held = (sock >= 0) && (", "    held = (",
+     "a_gone_report_with_no_client_held_does_nothing_to_the_module"),
+    ("gone_slot_taken_outside_a_section",
+     "    taskENTER_CRITICAL();\n    held = (sock", "    held = (sock",
+     "a_watchdog_preempting_the_release_never_sends_the_close"),
 )
 
 # The accept handler must route every accept through AdmitAccepted and keep no
@@ -216,6 +239,32 @@ def stale_rx_clear_problems(src):
     return []
 
 
+def gone_problems(src):
+    """#1407: the receive handler sends SOCK_ERR_CONN_ABORTED, and only that, to
+    ClientGone; a status of 0 still closes."""
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", " ", src, flags=re.S)
+    want = (r"if \(pRecvMessage->s16BufferSize == SOCK_ERR_CONN_ABORTED\) \{\s*"
+            r"wifi_tcp_server_ClientGone\(socket\);\s*\} else \{\s*"
+            r"wifi_tcp_server_CloseClientSocket\(\);\s*\}")
+    if len(re.findall(want, code)) != 1 or code.count("ClientGone(") != 1:
+        return ["wifi_manager.c: the receive handler must send a status of "
+                "SOCK_ERR_CONN_ABORTED, and nothing else, to "
+                "wifi_tcp_server_ClientGone (#1407)"]
+    return []
+
+
+def gone_self_test():
+    good = ("if (pRecvMessage->s16BufferSize == SOCK_ERR_CONN_ABORTED) {\n"
+            "    wifi_tcp_server_ClientGone(socket);   // why\n} else {\n"
+            "    wifi_tcp_server_CloseClientSocket();\n}\n")
+    cases = (("expected shape", good, True),
+             ("closed as before", good.replace("ClientGone(socket)", "CloseClientSocket()"), False),
+             ("status 0 too", good.replace("== SOCK_ERR_CONN_ABORTED", "<= 0"), False),
+             ("only in a comment", "/* " + good.replace("// why", "") + " */", False),
+             ("another caller", good + "wifi_tcp_server_ClientGone(s);\n", False))
+    return [label for label, text, ok in cases if (not gone_problems(text)) != ok]
+
+
 def stale_rx_self_test():
     good = ("if (!wifi_tcp_server_AdmitAccepted(pAcceptMessage->sock)) {\n"
             "    break;\n}\n// gTcpRxPending = false; (comment)\n"
@@ -238,6 +287,10 @@ def check_manager():
     if bad:
         raise Refused("stale-RX pin failed its own self-test: %s" % bad)
     problems += stale_rx_clear_problems(src)
+    bad = gone_self_test()
+    if bad:
+        raise Refused("#1407 pin failed its own self-test: %s" % bad)
+    problems += gone_problems(src)
     for text in MANAGER_REQUIRED:
         if src.count(text) != 1:
             problems.append("wifi_manager.c: %r found %d times, need 1"
