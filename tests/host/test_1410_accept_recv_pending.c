@@ -235,6 +235,27 @@ TEST(residual_a_recv_before_the_handler_still_carries_the_old_session) {
     ASSERT_EQ(gLastRecvSession, gastrSockets[1].u16SessionID);
 }
 
+/* #1407: the module already ended this connection, so the entry is cleared
+ * with no close; the next accept on the number then starts clean. */
+TEST(forgetting_a_socket_clears_the_entry_and_sends_no_close) {
+    fresh();
+    winc_accepts(1);
+    ASSERT_EQ(recv(1, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
+    tstrSocket zero;
+    memset(&zero, 0, sizeof zero);
+    socketDaqifiForget(1);
+    ASSERT_EQ(gCloseCmds, 0u);
+    ASSERT_EQ(memcmp((const void *) &gastrSockets[1], &zero, sizeof zero), 0);
+    ASSERT_EQ(gastrSockets[0].bIsUsed, 1);    /* the listen socket is kept */
+    socketDaqifiForget(-1);                   /* out of range: nothing */
+    socketDaqifiForget(MAX_SOCKET);
+    ASSERT_EQ(gastrSockets[0].bIsUsed, 1);
+    winc_accepts(1);
+    ASSERT_EQ(recv(1, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gRecvCmds, 2u);
+    ASSERT_EQ(gCloseCmds, 0u);
+}
+
 /* #1492 r3: the accept handler stores the new session ID before it calls the
  * application. A higher-priority task sending for the OLD client in that gap
  * (here: at the top of the callback, before the application has retired A)
@@ -285,6 +306,7 @@ TEST(send_without_an_expectation_is_the_vendors) {
 }
 
 int main(void) {
+    RUN(forgetting_a_socket_clears_the_entry_and_sends_no_close);
     RUN(an_adopted_reused_number_arms_a_receive);
     RUN(a_fresh_entry_after_shutdown_arms_a_receive_as_before);
     RUN(a_second_recv_while_one_is_outstanding_still_sends_nothing);
