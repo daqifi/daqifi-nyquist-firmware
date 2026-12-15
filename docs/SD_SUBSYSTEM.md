@@ -380,8 +380,8 @@ absent.
   @2 kHz with `MAXSize=20000`. #824 writes the header directly into the new
   file at open instead, so byte 0 is guaranteed by call order, the reset is
   gone, and those bytes simply become the new file's first data rows. Rotation
-  now contributes nothing to `SdDroppedBytes`; what remains there is genuine
-  buffer-full loss. (`test_824_rotation_no_discard.py` measures this as an A/B
+  now contributes nothing to `SdDroppedBytes`; what remains there is buffer-full
+  loss and the end of a file whose sync failed (#1445, below). (`test_824_rotation_no_discard.py` measures this as an A/B
   — same config with and without rotation — because the counter aggregates both
   and a bare `== 0` would fail at any saturating shape.)
 - Unconditional filesystem flush before file close
