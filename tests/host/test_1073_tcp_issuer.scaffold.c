@@ -110,6 +110,7 @@ typedef struct { int unused; } CircularBuf_t;
 typedef struct {
     volatile SOCKET clientSocket;
     volatile uint32_t connGeneration;
+    volatile uint16_t sessionId;   /* #1492 */
     uint32_t lastActivityTick;
     size_t readBufferLength;
     uint8_t readBuffer[WIFI_RBUFFER_SIZE + 1];
@@ -190,6 +191,7 @@ static void (*gOnDelay)(void);       /* during the SD reply's retry wait */
 static void ring_reset(void) { gRingLen = 0; }
 
 void wifi_tcp_server_PublishAccepted(SOCKET sock);   /* extracted, below */
+static uint16_t socketDaqifiSessionId(SOCKET s) { (void) s; return 1; }   /* #1492 */
 
 static void close_client(void) {
     /* CloseClientSocket: the ring is reset now if wMutex is free, else
@@ -797,9 +799,10 @@ static void reader_for_the_old_connection(void) {
 TEST(a_reader_between_accepts_two_stores_never_sees_the_old_connection_current) {
     reset();
     close_client();                          /* A gone: socket -1 */
-    /* PublishAccepted's accesses: tick (1), generation (2), socket (3) --
-     * preempt just before the third, i.e. between the two publication stores. */
-    arm_preempt(3, reader_for_the_old_connection);
+    /* PublishAccepted's accesses: tick (1), session (2, #1492), generation
+     * (3), socket (4) -- preempt just before the fourth, i.e. between the two
+     * publication stores. */
+    arm_preempt(4, reader_for_the_old_connection);
     wifi_tcp_server_PublishAccepted(1);
     ASSERT_EQ(gSeenCurrent, 0);
     ASSERT_EQ(gServer.client.connGeneration, 8u);

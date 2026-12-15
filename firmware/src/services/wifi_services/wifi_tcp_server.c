@@ -10,6 +10,10 @@
 // #1428: defined in the vendored WINC socket.c (its RECV discard branch).
 extern volatile uint32_t gu32DaqifiRecvSessionDiscards;
 extern uint8_t socketDaqifiRecvPendingAtAccept(SOCKET sock);   // #1418, socket.c
+extern void socketDaqifiForget(SOCKET sock);                   // #1407, socket.c
+extern uint16_t socketDaqifiSessionId(SOCKET sock);             // #1492, socket.c
+extern int16_t socketDaqifiSendOnSession(SOCKET sock, void *pvSendBuffer, uint16_t u16SendLength,
+                                         uint16_t flags, uint16_t u16Expected);   // #1492, socket.c
 
 #ifndef min
 #define min(x,y) x <= y ? x : y
@@ -177,9 +181,27 @@ static bool TcpServerFlush(void) {
     // Non-blocking send: try once, return immediately if WINC buffer is full
     // This prevents the streaming task from blocking for multiple milliseconds
     // during high-rate streaming when WiFi bandwidth is saturated
-    sockRet = send(gpServerData->client.clientSocket, (char*) gpServerData->client.writeBuffer, gpServerData->client.writeBufferLength, 0);
+    // #1492: these bytes may go only to the connection they were queued for.
+    // The WINC can give its number to a new client at any point, including
+    // while this task holds wMutex. From the driver's session store on, the
+    // ORDER closes every interleaving, whatever the task priorities: an adoption
+    // that finds wMutex held sets pendingBufferReset, then publishes the new
+    // session. So a new session copied here comes with the flag set, and an old
+    // one is refused. Sends made before that store: see WriteStream's header.
+    const uint16_t session = gpServerData->client.sessionId;
+    if (gpServerData->client.pendingBufferReset) {
+        return false;   // the next wMutex holder discards the old client's bytes
+    }
+    sockRet = socketDaqifiSendOnSession(gpServerData->client.clientSocket,
+                                        (char*) gpServerData->client.writeBuffer,
+                                        gpServerData->client.writeBufferLength, 0, session);
 
     if (sockRet == SOCK_ERR_CONN_ABORTED) {
+        static uint32_t refusedCount = 0;
+        if ((refusedCount++ % 100) == 0) {
+            LOG_E("TcpServerFlush: send refused, the client was replaced (#1492, count=%u)",
+                  (unsigned)refusedCount);
+        }
         funRet = false;
     } else if (sockRet == SOCK_ERR_NO_ERROR) {
         // Update stats, ring slot, and inflight counter atomically so
@@ -192,6 +214,7 @@ static bool TcpServerFlush(void) {
             (gpServerData->client.inflightHead + 1) % WIFI_TCP_MAX_IN_FLIGHT;
         gpServerData->client.wifiTcpBytesSent += gpServerData->client.writeBufferLength;
         gpServerData->client.tcpInFlight++;
+        gpServerData->client.sendsHanded++;   // #1492
         taskEXIT_CRITICAL();
         gpServerData->client.writeBufferLength = 0;
         gpServerData->client.lastActivityTick = xTaskGetTickCount(); // #663: TX keeps a streaming client non-idle
@@ -307,6 +330,7 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock) {
     // protocol in wifi_tcp_server_ConnIsCurrent.  Publishing the socket first
     // left a window in which a writer still holding the previous connection's
     // generation saw it current on this socket and queued into its ring.
+    gpServerData->client.sessionId = socketDaqifiSessionId(sock);   // #1492: TcpServerFlush
     gpServerData->client.connGeneration++;
     gpServerData->client.clientSocket = sock;
 }
@@ -646,6 +670,8 @@ void wifi_tcp_server_Initialize(wifi_tcp_server_context_t *pServerData) {
         gpServerData->client.wifiWriteBufferRejectedBytes = 0;
         gpServerData->client.inflightHead = 0;
         gpServerData->client.inflightTail = 0;
+        gpServerData->client.sendsHanded = 0;       // #1492
+        gpServerData->client.sendsConfirmed = 0;    // #1492
         gpServerData->client.connGeneration = 0;
         gpServerData->client.lastActivityTick = xTaskGetTickCount(); // #663 (idleClosed persists across connections — not reset)
         for (uint8_t i = 0; i < WIFI_TCP_MAX_IN_FLIGHT; i++) {
@@ -802,6 +828,31 @@ void wifi_tcp_server_CloseClientSocket() {
     }
 }
 
+/* #1407: the WiFi module reported SOCK_ERR_CONN_ABORTED for `sock`. It has then
+ * already freed that number and may have given it to the next client, whose
+ * accept we have not been told of yet. SOCKET_CMD_CLOSE names only the number
+ * in effect -- the module ignores the session ID in it -- so a close sent now
+ * ends the NEW client. E, one board, 2026-12-15: 287 of 1660 immediate
+ * reconnects were ended that way, 1 of 1660 without the close. So send none,
+ * against socket.h's advice for this status; only our own state is cleared.
+ * Any other end still closes, as before.
+ * WINC task only (SocketEventCallback), like every accept. The slot is taken in
+ * a critical section because the idle watchdog on WifiTask closes it too. */
+void wifi_tcp_server_ClientGone(SOCKET sock) {
+    bool held;
+    taskENTER_CRITICAL();
+    held = (sock >= 0) && (gpServerData->client.clientSocket == sock);
+    if (held) {
+        gpServerData->client.clientSocket = -1;
+    }
+    taskEXIT_CRITICAL();
+    if (held) {
+        socketDaqifiForget(sock);
+    }
+    // Resets the buffers; sends a close only if another number is held.
+    wifi_tcp_server_CloseClientSocket();
+}
+
 // #437: helper called at the start of every wMutex critical section.
 // Drains a deferred CircularBuf_Reset that CloseClientSocket /
 // CloseSocket couldn't perform from a non-blocking context.  Caller
@@ -933,6 +984,34 @@ size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len) {
 
 size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len) {
     return WriteBufferChecked(&generation, data, len);
+}
+
+/* #1492: the stream's binding. Written only by the binder, which holds the
+ * #850 session claim. It binds before its first arm, and unbinds after its last
+ * teardown and a bounded wait for the encoder to go quiescent, so no stream
+ * runs while either changes -- except that a wait that times out (200 ms) is
+ * logged and released anyway, so a packet then still being written may go to
+ * the client holding the slot. Generation first, then the
+ * flag (and the flag cleared alone), so a reader that sees the flag set reads
+ * the generation it was set with. Each is one aligned store, atomic on this
+ * MCU (docs/MCU_REFERENCE.md). */
+static volatile uint32_t gStreamBoundGeneration = 0u;
+static volatile bool gStreamBound = false;
+
+void wifi_tcp_server_BindStream(uint32_t generation) {
+    gStreamBoundGeneration = generation;
+    gStreamBound = true;
+}
+
+void wifi_tcp_server_UnbindStream(void) {
+    gStreamBound = false;
+}
+
+size_t wifi_tcp_server_WriteStream(const char* data, size_t len) {
+    if (gStreamBound) {
+        return wifi_tcp_server_WriteBufferFor(gStreamBoundGeneration, data, len);
+    }
+    return wifi_tcp_server_WriteBuffer(data, len);
 }
 
 // #1073: the chunk being executed.  readBuffer is where the WINC delivers the
@@ -1165,6 +1244,9 @@ void wifi_tcp_server_SendCompleted(int16_t sentBytes) {
         client->inflightTail =
             (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;
     }
+    if (sentBytes > 0) {
+        client->sendsConfirmed++;   // #1492
+    }
     if (sentBytes >= 0) {
         client->wifiTcpBytesConfirmed += (uint16_t)sentBytes;
         if (sendSize > 0 && (uint16_t)sentBytes < sendSize) {
@@ -1220,6 +1302,16 @@ void wifi_tcp_server_SendCompleted(int16_t sentBytes) {
     } else if (isError && errorCount == 1) {
         LOG_E("WiFi TCP send error: %d", (int)sentBytes);
     }
+}
+
+void wifi_tcp_server_GetSendProgress(wifi_tcp_server_sendProgress_t* out) {
+    memset(out, 0, sizeof(*out));
+    if (gpServerData == NULL) return;
+    taskENTER_CRITICAL();
+    out->handed = gpServerData->client.sendsHanded;
+    out->confirmed = gpServerData->client.sendsConfirmed;
+    out->inFlight = gpServerData->client.tcpInFlight;
+    taskEXIT_CRITICAL();
 }
 
 void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out) {

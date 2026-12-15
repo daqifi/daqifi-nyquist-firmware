@@ -812,7 +812,11 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 // a session, not a device fault: close at INFO, with the code.
                 LOG_I("TCP: client sock=%d closed by the peer (recv status %d)",
                       (int)socket, (int)pRecvMessage->s16BufferSize);
-                wifi_tcp_server_CloseClientSocket();
+                if (pRecvMessage->s16BufferSize == SOCK_ERR_CONN_ABORTED) {
+                    wifi_tcp_server_ClientGone(socket);   // #1407: no close to the module
+                } else {
+                    wifi_tcp_server_CloseClientSocket();
+                }
             } else {
                 // A NULL message, or any other negative status: a receive
                 // error. Keep the error, and say which one (#1381).
@@ -3534,7 +3538,9 @@ size_t wifi_manager_GetWriteBuffFreeSize() {
 }
 
 size_t wifi_manager_WriteToBuffer(const char* pData, size_t len) {
-    return wifi_tcp_server_WriteBuffer(pData, len);
+    /* #1492: the stream writer, which honours a FINd? sweep's binding to the
+     * TCP client that issued it. Unbound it is wifi_tcp_server_WriteBuffer. */
+    return wifi_tcp_server_WriteStream(pData, len);
 }
 
 // #382 sub-bug 1: periodically reconcile STA_CONNECTED with chip reality.

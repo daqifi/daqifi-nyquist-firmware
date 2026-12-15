@@ -895,6 +895,14 @@ typedef struct {
      * as "do not expect an exact match", NOT as "expect a prefix". */
     bool fileRecordIsPrefix;
 
+    /* #1445: what the card may not hold of the CURRENT stream file, so a close
+     * that loses it can count it. Owned by the sd_*StreamFile helpers below;
+     * reset at every open, touched only by the SD task.
+     * fileUnsyncedBytes: bytes written since the last sync that really ran.
+     * fileSyncFailed: a sync or close has failed since the last write. */
+    bool fileSyncFailed;
+    uint32_t fileUnsyncedBytes;
+
     /* #924: the session's manifest. ONE file per streaming session, opened at
      * the session's first stream-file open and closed in UNMOUNT_DISK, so the
      * feature costs exactly one extra f_open(CREATE) per session -- NOT one
@@ -1172,14 +1180,51 @@ static void sd_OpSignalComplete(sd_card_manager_mode_t completed) {
 /* #1479: the ERROR state. It can run after the failing site has already
  * cleared `mode`, so it cannot name the operation; it fails whichever ticket
  * is pending -- the operation that ended in ERROR, or one an un-claimed
- * teardown replaced before it could complete. */
+ * teardown replaced before it could complete.
+ *
+ * #1474: AN ANSWERED OPERATION MUST NOT STILL BE ABLE TO RUN. A failed drive
+ * select leaves the mode armed for the re-mount to retry (#1478). Failing the
+ * ticket there answered the command while its operation was still to come:
+ * SD:DELete said -200 and then deleted the file, and SD:LISt? sent a whole
+ * listing after it had returned. So a waited operation that is still armed
+ * either has that retry coming (driveSelectFailures != 0: a successful select
+ * zeroes it) and keeps its ticket -- INIT latches the same generation again
+ * and the retry's own result answers -- or it is disarmed here, in the same
+ * critical section that answers it. */
 static void sd_OpSignalFailed(void) {
     taskENTER_CRITICAL();
     if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {
-        sd_OpPublishLocked(false);
+        const bool armed = (gpSDCardSettings->mode == gSdOpTicketMode);
+        if (!armed || gSDCardData.driveSelectFailures == 0U) {
+            if (armed) {
+                gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+            }
+            sd_OpPublishLocked(false);
+        }
     }
     taskEXIT_CRITICAL();
     xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+}
+
+/* #1474: the end of UNMOUNT_DISK, the one state every teardown and every
+ * retry passes through. A started operation whose mode is gone by here was
+ * torn down (standby, a suspend, SD:ENAble 1 from the other transport), so no
+ * retry will answer it: fail it now, not at its waiter's timeout. A mode still
+ * armed is a retry on its way to INIT, and a ticket opened since the last
+ * INIT has not started (its generation is not the running one); both are left
+ * alone. */
+static void sd_OpSignalTornDown(void) {
+    bool failed = false;
+    taskENTER_CRITICAL();
+    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen
+            && gpSDCardSettings->mode != gSdOpTicketMode) {
+        sd_OpPublishLocked(false);
+        failed = true;
+    }
+    taskEXIT_CRITICAL();
+    if (failed) {
+        xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+    }
 }
 
 /* #914: file-scope so the open-failure path (below) and the READ_FROM_FILE
@@ -1462,6 +1507,7 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
  * fires once, at SD_FAILNEXT_CARD_DROP_AFTER_BYTES. Kept out of SDCardWrite so
  * the host harnesses that compile SDCardWrite's real body stub one call. */
 extern void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
+extern bool DRV_SDSPI_CancelDetach(SYS_MODULE_OBJ object);
 
 static void sd_FailNextCardDropAfterWrite(uint32_t written) {
     bool dropNow = false;
@@ -1481,9 +1527,9 @@ static void sd_FailNextCardDropAfterWrite(uint32_t written) {
     taskEXIT_CRITICAL();
     if (dropNow) {
         DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);
-        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card dropped "
-              "for %u ms. NOT a card fault.",
-              (unsigned)SD_FAILNEXT_CARD_DROP_HOLD_MS);
+        /* #1518: only requested. The driver logs the drop when it happens. */
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card drop "
+              "requested.");
     }
 }
 
@@ -1560,6 +1606,65 @@ static void sd_get_fail_before_open(int32_t scpiError) {
     } else {
         sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ,
                 (uint8_t*)eofMarker, sizeof(eofMarker) - 1);
+    }
+}
+
+/* #1445: the stream file's bytes since its last real sync.
+ *
+ * A written byte reaches the card only when FatFs syncs the file (a close
+ * syncs too). When a card is lost, everything since the last sync is lost with
+ * it, and nothing used to count it. The close's own result cannot tell: after
+ * a failed sync it usually returns success, because f_sync clears FA_MODIFIED
+ * even when its directory write failed (ff.c), so the sync inside f_close has
+ * nothing left to do. Hence the rule in sd_NoteStreamSync: after a failure, a
+ * success proves nothing until something more has been written.
+ *
+ * totalBytesFlushPending is not this number. It counts a chunk when it is
+ * extracted, so it includes one whose write failed (already counted as a
+ * discard), and a periodic sync zeroes it while an extracted chunk can still
+ * be waiting to be written.
+ *
+ * The count is an upper bound when a sync reports failure after its data
+ * landed, or when the close's retry of a failed sync really worked. */
+static void sd_NoteStreamWrite(uint32_t written) {
+    if (written > 0u) {
+        gSDCardData.fileUnsyncedBytes += written;
+        gSDCardData.fileSyncFailed = false;
+    }
+}
+
+static void sd_NoteStreamSync(SYS_FS_RESULT result) {
+    if (result != SYS_FS_RES_SUCCESS) {
+        gSDCardData.fileSyncFailed = true;
+    } else if (!gSDCardData.fileSyncFailed) {
+        gSDCardData.fileUnsyncedBytes = 0u;
+    }
+}
+
+static SYS_FS_RESULT sd_SyncStreamFile(void) {
+    const SYS_FS_RESULT result = SYS_FS_FileSync(gSDCardData.fileHandle);
+    sd_NoteStreamSync(result);
+    return result;
+}
+
+static SYS_FS_RESULT sd_CloseStreamFile(void) {
+    const SYS_FS_RESULT result = SYS_FS_FileClose(gSDCardData.fileHandle);
+    sd_NoteStreamSync(result);
+    return result;
+}
+
+/* Call where the handle is given up, before the file's manifest record: the
+ * record is marked, because the file may be shorter than it states.
+ * A close that fails and KEEPS the handle (rotation) must not call this; the
+ * unmount that follows does. */
+static void sd_BookUnsyncedTail(void) {
+    const uint32_t lost = gSDCardData.fileUnsyncedBytes;
+    gSDCardData.fileUnsyncedBytes = 0u;
+    if (lost > 0u) {
+        gSDCardData.fileRecordIsPrefix = true;
+        Streaming_ReportSdDiscard(lost);
+        LOG_E("[SD] file closed with %u byte(s) not confirmed on the card - "
+              "counted as dropped", (unsigned)lost);
     }
 }
 
@@ -1771,6 +1876,7 @@ static int SDCardWrite() {
         }
         gSDCardData.fileCrcRunning =
                 CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
+        sd_NoteStreamWrite((uint32_t)folded);                /* #1445 */
         sd_FailNextCardDropAfterWrite((uint32_t)writeLen);   /* #1422 */
     }
 __exit:
@@ -5389,7 +5495,7 @@ void sd_card_manager_ProcessState() {
                 if (hasPendingData) {
                     LOG_D("[SD] Flushing %u bytes before unmount\r\n", (unsigned)gSDCardData.totalBytesFlushPending);
                     TickType_t syncStart = xTaskGetTickCount();
-                    int syncResult = SYS_FS_FileSync(gSDCardData.fileHandle);
+                    int syncResult = sd_SyncStreamFile();
                     SD_CheckFsOpDuration(syncStart, "FileSync(unmount)", syncResult);
                     if (syncResult != -1) {
                         SD_TakeMutexDebug(gSDCardData.wMutex, "unmount_flush");
@@ -5408,13 +5514,14 @@ void sd_card_manager_ProcessState() {
                 }
 
                 LOG_D("[SD] Closing file '%s'\r\n", gSDCardData.filePath);
-                if (SYS_FS_FileClose(gSDCardData.fileHandle) == SYS_FS_RES_FAILURE) {
+                if (sd_CloseStreamFile() == SYS_FS_RES_FAILURE) {
                     LOG_E("[SD] Failed to close file during unmount: '%s', error=%d", gSDCardData.filePath, SYS_FS_Error());
                     /* #1124 r10 finding 3: a close that FAILED did not flush
                      * the cache either, so the same doubt applies. */
                     gSDCardData.fileRecordIsPrefix = true;
                 }
                 gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+                sd_BookUnsyncedTail();   /* #1445 */
                 /* #924: the SESSION'S LAST FILE gets its line here. The
                  * rotation path records every file it retires, but the final
                  * one is never rotated -- it is closed by this stop path -- so
@@ -5676,6 +5783,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.fileSplittingEnabled = false;
                 LOG_D("[SD] File splitting state reset for next session\r\n");
 
+                sd_OpSignalTornDown();   /* #1474 */
                 // Always go back to INIT after unmounting
                 // INIT will decide whether to mount based on enable flag and mode
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_INIT;
@@ -6679,8 +6787,9 @@ void sd_card_manager_ProcessState() {
                     gSDCardData.startupDirFull = true;
                     gSDCardData.lastOperationSuccess = false;
                     if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
-                        (void)SYS_FS_FileClose(gSDCardData.fileHandle);
+                        (void)sd_CloseStreamFile();
                         gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+                        sd_BookUnsyncedTail();   /* #1445 */
                     }
                     gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
                     /* #757: this exits OPEN_FILE without ever reaching the
@@ -7091,6 +7200,8 @@ void sd_card_manager_ProcessState() {
                  * here, and the header written below is guaranteed to be the
                  * file's first bytes. */
                 gSDCardData.totalBytesFlushPending = 0;
+                gSDCardData.fileUnsyncedBytes = 0u;    /* #1445 */
+                gSDCardData.fileSyncFailed = false;
                 /* #924: arm this file's byte counter and running CRC in the
                  * same breath, through SdManifest_FreshFileAccounting (also
                  * called from the openAborted arm above -- see its own
@@ -7217,6 +7328,7 @@ void sd_card_manager_ProcessState() {
                         }
                         if (hdrWritten > 0) {
                             gSDCardData.currentFileBytes += (uint32_t)hdrWritten;
+                            sd_NoteStreamWrite((uint32_t)hdrWritten);   /* #1445 */
                             /* #924: the header is the only stream-file byte
                              * range that does NOT pass through SDCardWrite(),
                              * so it folds here -- beside the counter it
@@ -7857,7 +7969,7 @@ void sd_card_manager_ProcessState() {
                     // Always sync before close - ensures all filesystem buffers flushed
                     // Not just our counter, but also FS driver and SD card controller caches
                     TickType_t syncStart = xTaskGetTickCount();
-                    int syncResult = SYS_FS_FileSync(gSDCardData.fileHandle);
+                    int syncResult = sd_SyncStreamFile();
                     SD_CheckFsOpDuration(syncStart, "FileSync(rotation)", syncResult);
                     if (syncResult == -1) {
                         LOG_E("[%s:%d]Error flushing before file rotation", __FILE__, __LINE__);
@@ -7868,7 +7980,7 @@ void sd_card_manager_ProcessState() {
                     }
 
                     // Close current file with error checking
-                    if (SYS_FS_FileClose(gSDCardData.fileHandle) == SYS_FS_RES_FAILURE) {
+                    if (sd_CloseStreamFile() == SYS_FS_RES_FAILURE) {
                         LOG_E("[%s:%d]Error closing file before rotation", __FILE__, __LINE__);
                         /* #757: the window was opened above, BEFORE this close,
                          * so that bytes produced during the sync are kept. This
@@ -7882,6 +7994,7 @@ void sd_card_manager_ProcessState() {
                         break;
                     }
                     gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+                    sd_BookUnsyncedTail();   /* #1445: a sync above failed */
                     LOG_D("[SD] Closed file '%s' (wrote %llu bytes)\r\n",
                          gSDCardData.filePath, gSDCardData.currentFileBytes);
                     /* #924: record the file this rotation has just RETIRED.
@@ -7941,15 +8054,16 @@ void sd_card_manager_ProcessState() {
                     // Cleanly stop: close file if open and signal completion to prevent deadlock
                     if (gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID) {
                         TickType_t syncStart = xTaskGetTickCount();
-                        int syncResult = SYS_FS_FileSync(gSDCardData.fileHandle);
+                        int syncResult = sd_SyncStreamFile();
                         SD_CheckFsOpDuration(syncStart, "FileSync(limit_stop)", syncResult);
                         if (syncResult == -1) {
                             LOG_E("[SD] Failed to sync file at split limit, error=%d", SYS_FS_Error());
                         }
-                        if (SYS_FS_FileClose(gSDCardData.fileHandle) == SYS_FS_RES_FAILURE) {
+                        if (sd_CloseStreamFile() == SYS_FS_RES_FAILURE) {
                             LOG_E("[SD] Failed to close file at split limit, error=%d", SYS_FS_Error());
                         }
                         gSDCardData.fileHandle = SYS_FS_HANDLE_INVALID;
+                        sd_BookUnsyncedTail();   /* #1445 */
                     }
                     /* #825: the split limit means no further file will EVER be opened, so
                      * anything still in the circular buffer is unwritable -- and routing
@@ -7997,7 +8111,7 @@ void sd_card_manager_ProcessState() {
                 xSemaphoreGive(gSDCardData.wMutex);
 
                 TickType_t syncStart = xTaskGetTickCount();
-                int syncResult = SYS_FS_FileSync(gSDCardData.fileHandle);
+                int syncResult = sd_SyncStreamFile();
                 SD_CheckFsOpDuration(syncStart, "FileSync(periodic)", syncResult);
                 if (syncResult == -1) {
                     gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_ERROR;
@@ -8603,6 +8717,13 @@ void sd_card_manager_ProcessState() {
             }
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+            /* #1518: a FAILNext 3 drop the driver never found a quiet moment
+             * for ends with its session. Left pending, it dropped the card
+             * under the next one. */
+            if (DRV_SDSPI_CancelDetach(0)) {
+                LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 - the requested "
+                      "card drop did not happen - cancelled.");
+            }
             /* #1031: a deliberate teardown ends the session; never continue it. */
             gSDCardData.errorRemountPending = false;
             gSDCardData.resumingAfterError = false;

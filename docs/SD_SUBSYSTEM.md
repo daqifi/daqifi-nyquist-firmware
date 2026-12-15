@@ -108,6 +108,19 @@ When the SD task leaves its wait-for-power state it now calls `DRV_SDSPI_MediaPo
 
 Bench (2026-11-11), one `SD:SPACe?` at a fixed delay after `SYST:POW:STAT?` first reads 1, from a client sending nothing in between: before, 0/4 at 0.3 s and at 0.7 s, 4/4 at 1.5 s; after, 0/4 at 0.1 s and 4/4 at 0.3 s. A client that queries in the first ~0.2 s still gets the "not detected" answer, so client-side retry after power-on remains worthwhile. Regression test: `test_756_sd_detect_after_powerup.py` in the test suite.
 
+### A waited command's answer is final (#1479, #1474)
+
+`SD:LISt?`, `SD:DELete` and `SD:SPACe?` wait for their operation. Each opens a ticket, and the SD task publishes that operation's own result into it. **Once a result is published, the operation can no longer run.** Two places keep that true:
+
+- **`ERROR`** (`sd_OpSignalFailed`): a failed drive select leaves the mode armed so the re-mount can retry it (up to `SD_DRIVE_SELECT_MAX_FAILURES`, #1478). While that retry is coming, nothing is published; the retry's own result answers. With no retry coming, a mode still armed is cleared in the same critical section that publishes the failure.
+- **The end of `UNMOUNT_DISK`** (`sd_OpSignalTornDown`): a teardown during the retry (standby, a suspend, `SD:ENAble 1` from the other transport) clears the mode, so no retry will answer. The failure is published there, not at the waiter's timeout.
+
+If the wait itself times out, `sd_card_manager_OpTicketCancel` disarms the operation before the command returns its error. The one exception is an operation already inside FatFs at that moment: it cannot be recalled, so a delete may still complete.
+
+Before #1474 a failed drive select answered at once and the operation still ran: `SD:DELete` returned `-200` and then deleted the file, and `SD:LISt?` sent a whole listing after it had returned. `SD:LISt?` also ignored its result, so a failed mount was a blank line with no error; it now answers `-200`.
+
+Host coverage: `tests/host/check_1479_op_completion_bound.py`, cases R1-R15. No SCPI command can force a mount or drive-select failure, so there is no durable hardware must-fail.
+
 ### SD Card File Splitting
 
 **Feature:** Automatic file splitting prevents FAT32 4GB file size limit issues during long logging sessions.
@@ -380,8 +393,8 @@ absent.
   @2 kHz with `MAXSize=20000`. #824 writes the header directly into the new
   file at open instead, so byte 0 is guaranteed by call order, the reset is
   gone, and those bytes simply become the new file's first data rows. Rotation
-  now contributes nothing to `SdDroppedBytes`; what remains there is genuine
-  buffer-full loss. (`test_824_rotation_no_discard.py` measures this as an A/B
+  now contributes nothing to `SdDroppedBytes`; what remains there is buffer-full
+  loss and the end of a file whose sync failed (#1445, below). (`test_824_rotation_no_discard.py` measures this as an A/B
   — same config with and without rotation — because the counter aggregates both
   and a bare `== 0` would fail at any saturating shape.)
 - Unconditional filesystem flush before file close
@@ -417,7 +430,7 @@ card may disagree about the length, in **either** direction* — `<CRC32>` cover
 the first `<bytes>` bytes **as the firmware counted them**, and nothing
 guarantees the file is that long. It is appended as a fourth field rather than
 by altering the first three, so a reader indexing `[0..2]` is unaffected and the
-CRC stays verifiable. Four conditions set it:
+CRC stays verifiable. Five conditions set it:
 
 | condition | the file may be |
 |---|---|
@@ -425,11 +438,27 @@ CRC stays verifiable. Four conditions set it:
 | the #824 header write returned an error | **longer** than `<bytes>` |
 | a `FileSync` before unmount failed | **shorter** than `<bytes>` |
 | a `FileClose` during unmount failed | **shorter** than `<bytes>` |
+| a part was closed with bytes its last good sync did not cover (#1445) | **shorter** than `<bytes>` |
 
 The first two are Harmony destroying FatFs's partial byte count (it overwrites
 `*bw` with `0xFFFFFFFF` on any error, so bytes may be on the card that nothing
-can count); the last two are `FF_FS_TINY == 0`, so counted bytes may still be in
-FatFs's per-file sector cache when the unmount discards them.
+can count); the next two are `FF_FS_TINY == 0`, so counted bytes may still be in
+FatFs's per-file sector cache when the unmount discards them. The last also
+covers a rotation whose sync failed, which used to leave its record unmarked.
+
+**Those bytes are counted (#1445).** A written byte reaches the card only at a
+sync, so a lost card takes everything since the last one with it. When a part is
+closed, the firmware adds the bytes written since the last sync that really ran
+to `SdDroppedBytes`. A close counts as a sync, so a healthy recording adds
+nothing. The close's own result is not enough: after a failed sync it usually
+returns success, because `f_sync` clears FatFs's "modified" flag even when its
+directory write failed, and the sync inside the close then does nothing. So
+after a failure, a success counts only once something more has been written. The
+count is an upper bound when the failed sync's data did land. Each part after
+the first also starts with a header that is not in `TotalBytesStreamed`, so the
+byte balance for an SD-only CSV session is `TotalBytesStreamed + header x
+(parts - 1) = bytes on the card + SdDroppedBytes`, plus any packet STOP
+abandoned.
 
 **A verifier should therefore** read `min(bytes, filesize)` bytes of a marked
 file, CRC them, and expect a match only when `filesize >= bytes`. An *unmarked*
