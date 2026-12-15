@@ -59,10 +59,16 @@
  * The formats, exactly as streaming.c carries them.
  * ------------------------------------------------------------------ */
 #define FMT_HEADLINE \
+    "Stream end (post-grace): lost %u/%llu samples (%u%%) before output; " \
+    "eos=%u not lost"
+#define FMT_BYTES \
+    "Stream end (post-grace) bytes lost in output: USB=%u WiFi=%u SD=%u"
+/* The headline before #1533, kept ONLY as a negative control: it printed
+ * "lost 0/375012 samples (0%)" for a recording that lost 663,732 bytes on the
+ * way to the card, with nothing saying what the 0% covers. */
+#define FMT_HEADLINE_PRE_1533 \
     "Stream end (post-grace): lost %u/%llu samples (%u%%); " \
     "eos=%u stale not lost"
-#define FMT_BYTES \
-    "Stream end (post-grace) bytes lost: USB=%u WiFi=%u SD=%u"
 /* ⛔ #1018: encFail MOVED OUT of the loss line. It is not a loss --
  * totalSampleLoss sums queueDropped + encoderDropped + dioDropped + scanStale
  * and encoderFailures is not a term -- and printing it beneath "samples lost"
@@ -258,8 +264,8 @@ TEST(each_summary_line_fits_the_logger_ceiling)
      * be made to fit by cutting the labels to encF/encD/dioD for 3 bytes of
      * margin, which is why this was three -- and FOUR since #1018 moved encFail
      * onto its own line rather than lengthening one. */
-    ASSERT_EQ(worst_case_len(FMT_HEADLINE), 114u);
-    ASSERT_EQ(worst_case_len(FMT_BYTES), 80u);
+    ASSERT_EQ(worst_case_len(FMT_HEADLINE), 122u);        /* #1533: was 114 */
+    ASSERT_EQ(worst_case_len(FMT_BYTES), 90u);            /* #1533: was 80 */
     ASSERT_EQ(worst_case_len(FMT_SAMPLES), 75u);          /* #1018: was 94 */
     ASSERT_EQ(worst_case_len(FMT_ENCODER_EVENTS), 96u);   /* #1018; #1233 r1 reworded */
     ASSERT_EQ(worst_case_len(FMT_SD_INCOMPLETE), 93u);   /* #1055 r6 */
@@ -316,8 +322,17 @@ TEST(the_loss_heading_covers_only_quantities_the_total_includes)
 
     /* The same rule the #1055 r1 review applied to eos, which is why that
      * quantity is on the headline with its own words rather than here. */
-    ASSERT_TRUE(strstr(FMT_HEADLINE, "stale not lost") != NULL);
+    ASSERT_TRUE(strstr(FMT_HEADLINE, "eos=%u not lost") != NULL);
     ASSERT_TRUE(strstr(FMT_HEADLINE, "samples lost") == NULL);
+}
+
+/* #1533: the headline says what its percentage covers, right after it, and
+ * the bytes line names the part the headline leaves out. */
+TEST(the_headline_says_it_stops_before_output)
+{
+    ASSERT_TRUE(strstr(FMT_HEADLINE, "(%u%%) before output;") != NULL);
+    ASSERT_TRUE(strstr(FMT_BYTES, "bytes lost in output:") != NULL);
+    ASSERT_TRUE(strstr(FMT_HEADLINE_PRE_1533, "output") == NULL);
 }
 
 TEST(the_split_lost_none_of_the_ten_quantities)
@@ -378,8 +393,7 @@ TEST(eos_is_not_reported_as_a_lost_sample)
      * to be printed under the "samples lost" heading, contradicting the
      * arithmetic. It now sits on the headline, labelled. */
     ASSERT_TRUE(strstr(FMT_SAMPLES, "eos") == NULL);
-    ASSERT_TRUE(strstr(FMT_HEADLINE, "eos=") != NULL);
-    ASSERT_TRUE(strstr(FMT_HEADLINE, "stale not lost") != NULL);
+    ASSERT_TRUE(strstr(FMT_HEADLINE, "eos=%u not lost") != NULL);
     /* and the "samples lost" line still carries only genuine losses.
      *
      * ⭐ #1018 REDUCED THIS FROM 3 TO 2, and the reduction is the point: eos
@@ -460,6 +474,7 @@ int main(void)
     RUN(the_loss_heading_covers_only_quantities_the_total_includes);
     RUN(the_split_lost_none_of_the_ten_quantities);
     RUN(eos_is_not_reported_as_a_lost_sample);
+    RUN(the_headline_says_it_stops_before_output);
     /* ⛔ A TEST THAT IS DEFINED BUT NOT RUN IS NOT A TEST. #1018's property
      * test was added without this line and the suite stayed green on 8 tests:
      * its assertions AND its negative control never executed, and the run

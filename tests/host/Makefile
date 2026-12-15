@@ -9510,11 +9510,11 @@ $(SUMBUDGET_BIN): test_1055_stream_end_summary_budget.c test_framework.h \
 	@# is a test of itself, so each literal must still be present in the real
 	@# source -- a reword comes back as a BUILD error that forces re-measurement
 	@# against the ceiling, not as a silently stale pass.
-	@for s in 'Stream end (post-grace): lost %u/%llu samples (%u%%); ' \
-	          'Stream end (post-grace) bytes lost: USB=%u WiFi=%u SD=%u' \
+	@for s in 'Stream end (post-grace): lost %u/%llu samples (%u%%) before output; ' \
+	          'Stream end (post-grace) bytes lost in output: USB=%u WiFi=%u SD=%u' \
 	          'Stream end (post-grace) samples lost: encDrop=%u dioDrop=%u' \
 	          'Stream end (post-grace) encoder events: encFail=%u (drops already counted in loss above)' \
-	          'eos=%u stale not lost' \
+	          'eos=%u not lost' \
 	          'Stream end (post-grace): SD teardown incomplete after %u ms; ' \
 	          'SD discards not included'; do \
 	   grep -qF "$$s" $(STREAMING_SRC) \
