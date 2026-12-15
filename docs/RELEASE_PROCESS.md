@@ -123,7 +123,7 @@ the USB link, or to what is wired to the board.
 | `POWer:BQ:DPDM` | harmful | Can drop USB until the cable is replugged. |
 | `POWer:BQ:ILIM` | harmful (inferred) | A low limit may brown out the board, and it stops the automatic input-current limit until a reboot. |
 | `WIFI:IPERF:*` | harmless | Loads the radio. Stopping a run resets the WiFi module. |
-| `STORage:SD:FAILNext` | harmful by design, gated | Injects an SD fault: USB only, one-shot, cleared at boot, logged. |
+| `STORage:SD:FAILNext` | harmful by design, gated | Injects an SD fault or a pause: USB only, one-shot, cleared at boot, logged. |
 | `STORage:SD:BENCHmark` | harmless | Writes its own scratch file; overwrites no user file. |
 | `STReam:THRoughput` | harmless | Bounded synthetic run; restores the settings it changes. Clears the previous session's statistics. |
 | `LOG:TEST` | harmless | Adds log entries. Its crash branch is a separate compile-time switch (`CRASH_RECORD_TEST_HOOK`) that is never defined in a shipped build. |
