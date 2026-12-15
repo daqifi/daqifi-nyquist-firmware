@@ -2176,6 +2176,55 @@ $(EVTFLAG1182_BIN): test_1182_event_flag_atomic.c test_framework.h $(WIFI_MGR_SR
 	 || { echo "ERROR: #1182 -- could not splice the flag enum out of $(WIFI_MGR_SRC)"; exit 1; }
 	$(CC) $(CFLAGS) -o $@ test_1182_event_flag_atomic.c
 
+# #1506: the WiFi-reset window around a session start. The REAL iperf2 end
+# path (ResetContext, MaybeAutoReset, EndSession, Iperf2_IsBusy, Iperf2_Stop,
+# with Iperf2_Context and gEndInFlight) and the REAL owed-DEINIT accounting in
+# wifi_manager.c (ArmHardResetLocked, ReleaseHardResetDeinit,
+# wifi_manager_IsHardResetPending) are spliced VERBATIM and run against
+# stand-ins. EndSession / Iperf2_IsBusy / ReleaseHardResetDeinit /
+# wifi_manager_IsHardResetPending do not exist without the fix, so a splice
+# finds nothing and the build fails there. The wiring counts pin that EVERY
+# iperf2 end goes through EndSession (MaybeAutoReset called nowhere else) and
+# that every owed DEINIT has its release sites.
+IPERF2_SRC := ../../firmware/src/services/wifi_services/iperf2/iperf2.c
+WRW1506_BIN := run_1506_wifi_reset_window_tests
+WRW1506_GEN := gen_1506_ip2_ctx.h gen_1506_ip2_counter.h gen_1506_ip2_funcs.h gen_1506_wm_state.h gen_1506_wm_funcs.h
+$(WRW1506_BIN): test_1506_wifi_reset_window.c test_framework.h stubs/iperf2_1506/socket.h $(IPERF2_SRC) $(WIFI_MGR_SRC) $(RECIPES)
+	@tr -d '\r' < $(IPERF2_SRC) > gen_1506_ip2.c.tmp; tr -d '\r' < $(WIFI_MGR_SRC) > gen_1506_wm.c.tmp; \
+	 fail() { echo "ERROR: #1506 -- $$1"; rm -f gen_1506_*.tmp $(WRW1506_GEN); exit 1; }; \
+	 test "`grep -c '^typedef struct {' gen_1506_ip2.c.tmp`" = 1 || fail "expected one typedef struct in iperf2.c"; \
+	 sed -n '/^typedef struct {/,/^} Iperf2_Context;/p' gen_1506_ip2.c.tmp > gen_1506_ip2_ctx.h; \
+	 test "`grep -c '^} Iperf2_Context;' gen_1506_ip2_ctx.h`" = 1 || fail "could not splice Iperf2_Context"; \
+	 grep '^static volatile uint32_t gEndInFlight = 0;' gen_1506_ip2.c.tmp > gen_1506_ip2_counter.h; \
+	 test "`wc -l < gen_1506_ip2_counter.h`" -eq 1 || fail "no gEndInFlight (absent on a tree without the fix)"; \
+	 : > gen_1506_ip2_funcs.h; \
+	 for fn in ResetContext MaybeAutoReset EndSession Iperf2_IsBusy Iperf2_Stop; do \
+	   sed -n "/^[a-z].*[ ]$$fn(void) {[ ]*$$/,/^}/p" gen_1506_ip2.c.tmp > gen_1506_fn.tmp; \
+	   test "`grep -c '^}' gen_1506_fn.tmp`" = 1 || fail "could not splice $$fn out of iperf2.c (absent without the fix?)"; \
+	   cat gen_1506_fn.tmp >> gen_1506_ip2_funcs.h; \
+	 done; \
+	 : > gen_1506_wm_state.h; \
+	 for pat in '^static volatile uint32_t gHardResetDeinitsOwed = 0;' '^static volatile TickType_t gHardResetArmTick = 0;' '^#define HARD_RESET_OWED_FALLBACK_MS '; do \
+	   test "`grep -c "$$pat" gen_1506_wm.c.tmp`" = 1 || fail "no '$$pat' in wifi_manager.c"; \
+	   grep "$$pat" gen_1506_wm.c.tmp >> gen_1506_wm_state.h; \
+	 done; \
+	 : > gen_1506_wm_funcs.h; \
+	 for fn in ArmHardResetLocked ReleaseHardResetDeinit wifi_manager_IsHardResetPending; do \
+	   sed -n "/^[a-z].*[ ]$$fn(void) {[ ]*$$/,/^}/p" gen_1506_wm.c.tmp > gen_1506_fn.tmp; \
+	   test "`grep -c '^}' gen_1506_fn.tmp`" = 1 || fail "could not splice $$fn out of wifi_manager.c (absent without the fix?)"; \
+	   cat gen_1506_fn.tmp >> gen_1506_wm_funcs.h; \
+	 done; \
+	 test "`grep -c '^ *EndSession();' gen_1506_ip2.c.tmp`" = 6 || fail "expected all six iperf2 ends to call EndSession()"; \
+	 test "`grep -c '^ *MaybeAutoReset();' gen_1506_ip2.c.tmp`" = 1 || fail "MaybeAutoReset() called outside EndSession"; \
+	 test "`grep -c '^ *ResetContext();' gen_1506_ip2.c.tmp`" = 2 || fail "ResetContext() called outside EndSession and Iperf2_Initialize"; \
+	 test "`grep -c '^ *ReleaseHardResetDeinit();' gen_1506_wm.c.tmp`" = 3 || fail "expected 3 ReleaseHardResetDeinit() sites (2 failed sends + the DEINIT handler)"; \
+	 awk '/case WIFI_MANAGER_EVENT_DEINIT:/{d=1} d&&/WDRV_WINC_Deinitialize\(/{w=1} d&&w&&/ReleaseHardResetDeinit\(\);/{ok=1} d&&/case WIFI_MANAGER_EVENT_UDP_SOCKET_CONNECTED:/{exit} END{exit !ok}' gen_1506_wm.c.tmp \
+	   || fail "the DEINIT handler must release AFTER WDRV_WINC_Deinitialize (its completed branch)"; \
+	 awk '/case WIFI_MANAGER_EVENT_DEINIT:/{d=1} d&&/SYS_STATUS_BUSY\) {/{b=1} b&&/ReleaseHardResetDeinit/{bad=1} b&&/break;/{b=0} d&&/case WIFI_MANAGER_EVENT_UDP_SOCKET_CONNECTED:/{exit} END{exit bad}' gen_1506_wm.c.tmp \
+	   || fail "the DEINIT handler's BUSY re-queue branch must not release"; \
+	 rm -f gen_1506_*.tmp
+	$(CC) $(CFLAGS) -Istubs/iperf2_1506 -I../../firmware/src/services/wifi_services/iperf2 -o $@ test_1506_wifi_reset_window.c
+
 $(BIN): test_circularbuffer.c test_framework.h stubs/Logger.h stubs/osal/osal.h $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h $(RECIPES)
 	cp $(FW_UTIL)/CircularBuffer.c $(UUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $(BIN) test_circularbuffer.c $(UUT)
@@ -9250,7 +9299,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1385-list-reopen \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(WRW1506_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1385-list-reopen \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9287,6 +9336,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(DIO1377_BIN)
 	./$(APSTA1060_BIN)
 	./$(EVTFLAG1182_BIN)
+	./$(WRW1506_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
 	./$(SUMBUDGET_BIN)
@@ -9983,7 +10033,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(WRW1506_BIN) $(WRW1506_GEN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders

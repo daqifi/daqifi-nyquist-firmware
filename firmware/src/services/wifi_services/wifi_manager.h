@@ -460,6 +460,10 @@ extern "C" {
      */
     bool wifi_manager_HardReset(void);
 
+    /* #1506: true while an armed hard reset's deferred INIT is pending or a
+     * DEINIT it queued has not run yet; a session start is refused then. */
+    bool wifi_manager_IsHardResetPending(void);
+
     /**
      * @brief Updates the WiFi network settings.
      * 

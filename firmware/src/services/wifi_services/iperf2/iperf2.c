@@ -110,6 +110,14 @@ static TaskHandle_t gIperf2TaskHandle = NULL;
 // Forward decl — body lives below the public API setters/getters.
 static void MaybeAutoReset(void);
 
+// #1506: how many session ends are between publishing IDLE (ResetContext)
+// and returning from MaybeAutoReset. Iperf2_IsBusy() reads it AFTER the mode,
+// so a session start that sees IDLE and 0 here knows that any auto-reset of
+// the run it saw end is already armed (wifi_manager_IsHardResetPending()). A
+// counter, not a flag, because the ends can nest: MaybeAutoReset ->
+// wifi_manager_HardReset -> Iperf2_Stop. Changed only in a critical section.
+static volatile uint32_t gEndInFlight = 0;
+
 static void FillTxBuffer(void) {
     // Counter pattern — defeats PC-side TCP coalescing optimizations and gives
     // a predictable wire stream.  Pre-filled at init.
@@ -424,6 +432,28 @@ bool Iperf2_IsActive(void) {
     return gCtx.mode != IPERF2_MODE_IDLE;
 }
 
+// #1506: see gEndInFlight. The ORDER inside is unchanged and load-bearing:
+// IDLE is published BEFORE the auto-reset because wifi_manager's
+// HardResetImpl calls Iperf2_Stop() first, and only an IDLE mode makes that
+// nested call return at once instead of finalizing, closing and arming twice.
+static void EndSession(void) {
+    taskENTER_CRITICAL();
+    gEndInFlight++;
+    taskEXIT_CRITICAL();
+    ResetContext();
+    MaybeAutoReset();
+    taskENTER_CRITICAL();
+    gEndInFlight--;
+    taskEXIT_CRITICAL();
+}
+
+bool Iperf2_IsBusy(void) {
+    if (gCtx.mode != IPERF2_MODE_IDLE) {
+        return true;
+    }
+    return gEndInFlight != 0;  // read after the mode; see gEndInFlight
+}
+
 void Iperf2_Stop(void) {
     if (gCtx.mode == IPERF2_MODE_IDLE) {
         return;
@@ -432,8 +462,7 @@ void Iperf2_Stop(void) {
           (int)gCtx.mode, (unsigned long long)gCtx.bytes_confirmed);
     FinalizeStats();
     CloseAll();
-    ResetContext();
-    MaybeAutoReset();
+    EndSession();
 }
 
 void Iperf2_GetStats(Iperf2_Stats* out) {
@@ -818,8 +847,7 @@ static void TasksTxBlast(void) {
               (unsigned long long)gCtx.bytes_confirmed);
         FinalizeStats();
         CloseAll();
-        ResetContext();
-        MaybeAutoReset();
+        EndSession();
         return;
     }
 
@@ -854,8 +882,7 @@ static void TasksTcpClient(void) {
                   (unsigned)(elapsed * portTICK_PERIOD_MS));
             FinalizeStats();
             CloseAll();
-            ResetContext();
-            MaybeAutoReset();
+            EndSession();
         }
         return;
     }
@@ -868,8 +895,7 @@ static void TasksTcpClient(void) {
               (unsigned long long)gCtx.bytes_confirmed);
         FinalizeStats();
         CloseAll();
-        ResetContext();
-        MaybeAutoReset();
+        EndSession();
         return;
     }
 
@@ -932,8 +958,7 @@ static void TasksUdpClient(void) {
                   (unsigned)gCtx.udp_id);
             FinalizeStats();
             CloseAll();
-            ResetContext();
-            MaybeAutoReset();
+            EndSession();
             return;
         }
         if (gCtx.pending_tx < (gMaxPendingOverride ? gMaxPendingOverride : IPERF2_MAX_PENDING_TX)) {
@@ -1002,8 +1027,7 @@ void Iperf2_Tasks(void) {
               (int)gCtx.mode, (unsigned long long)snap_bytes);
         FinalizeStats();
         CloseAll();
-        ResetContext();
-        MaybeAutoReset();
+        EndSession();
         return;
     }
 
