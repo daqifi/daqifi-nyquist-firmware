@@ -3103,5 +3103,21 @@ extern volatile uint32_t gDrvUsbhsTxHaltClearCount;
 /* fw#1455: host CLEAR_FEATURE(ENDPOINT_HALT) requests on an RX (OUT) endpoint.
  * Aligned 32-bit: atomic reads. */
 extern volatile uint32_t gDrvUsbhsRxHaltClearCount;
+/* fw#1449: USB-DMA bus errors the vendor ISR skipped, by direction. Aligned
+ * 32-bit: atomic reads. */
+extern volatile uint32_t gDrvUsbhsRxDmaErrorCount;
+extern volatile uint32_t gDrvUsbhsTxDmaErrorCount;
+/* fw#1449: read-only snapshot of an OUT endpoint. In the masks, bit n is DMA
+ * channel n + 1. */
+typedef struct
+{
+    bool irpQueued;         /* the driver holds a read for the endpoint */
+    bool packetReady;       /* RXPKTRDY: a packet is in the FIFO */
+    uint8_t dmaInUseMask;   /* channels the driver assigned to the endpoint */
+    uint8_t dmaEnabledMask; /* of those, channels with DMAEN still set */
+    uint32_t dmaRemaining;  /* bytes those channels have still to copy */
+} DRV_USBHS_RX_STATE;
+/* Call inside a critical section. false: bad argument, *state untouched. */
+bool DRV_USBHS_DEVICE_EndpointRxStateGet(uint8_t endpoint, DRV_USBHS_RX_STATE * state);
 
 #endif

@@ -5571,6 +5571,34 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "UsbConfigured=%u\r\n", (unsigned)(ev.configured ? 1U : 0U));
     }
     {
+        /* #1449: the USB receive path, readable over TCP while USB input is
+         * not answering. Read over USB, UsbReadArmed is always 0 and
+         * UsbReadPendingBytes is this command's own length.
+         * On a board whose input has stopped, with UsbReadArmed=1:
+         *   UsbRxIrpQueued=0: the driver lost or finished the read without
+         *     telling the CDC layer.
+         *   =1, UsbRxPacketReady=0: no packet arrived.
+         *   =1, =1, UsbRxDmaChannels=0: the arrival interrupt was lost.
+         *   =1, =1, a channel set: UsbRxDmaErrors up: a DMA bus error the
+         *     driver skipped; otherwise UsbRxDmaRemaining above 0: the copy
+         *     never finished; 0: its completion interrupt was lost. */
+        UsbCdcRxSnapshot_t rx;
+        UsbCdc_GetRxSnapshot(&rx);
+        scpi_printf(context, "UsbTaskPasses=%lu\r\n", (unsigned long)rx.taskPasses);
+        scpi_printf(context, "UsbReadArmed=%u\r\n", (unsigned)(rx.readArmed ? 1U : 0U));
+        scpi_printf(context, "UsbReadPendingBytes=%lu\r\n", (unsigned long)rx.readPendingBytes);
+        scpi_printf(context, "UsbReadSubmitFails=%lu\r\n", (unsigned long)rx.readSubmitFails);
+        scpi_printf(context, "UsbReadLastResult=%ld\r\n", (long)rx.readLastResult);
+        scpi_printf(context, "UsbReadsCompleted=%lu\r\n", (unsigned long)rx.readsCompleted);
+        scpi_printf(context, "UsbRxIrpQueued=%u\r\n", (unsigned)(rx.irpQueued ? 1U : 0U));
+        scpi_printf(context, "UsbRxPacketReady=%u\r\n", (unsigned)(rx.packetReady ? 1U : 0U));
+        scpi_printf(context, "UsbRxDmaChannels=%u\r\n", (unsigned)rx.rxDmaInUseMask);
+        scpi_printf(context, "UsbRxDmaEnabled=%u\r\n", (unsigned)rx.rxDmaEnabledMask);
+        scpi_printf(context, "UsbRxDmaRemaining=%lu\r\n", (unsigned long)rx.rxDmaRemaining);
+        scpi_printf(context, "UsbRxDmaErrors=%lu\r\n", (unsigned long)rx.rxDmaErrors);
+        scpi_printf(context, "UsbTxDmaErrors=%lu\r\n", (unsigned long)rx.txDmaErrors);
+    }
+    {
         /* #1234: USB write state, readable over TCP while USB is not
          * answering. UsbWriteStalled=1: a write waited past its timeout (the
          * #525 latch), so later waits return at once. UsbWriteInFlight=1: a
