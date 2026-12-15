@@ -25,6 +25,7 @@
 #include "services/DaqifiPB/NanoPB_Encoder.h"
 //#include "Util/StringFormatters.h"
 #include "Util/SpiBusHealth.h"
+#include "Util/TestHooks.h"   /* #1486: HOOK_X() build switches */
 #include "Util/AdcDiagStale.h"
 #include "app_freertos.h"   /* #589 app_SDCard_SpiOwnedByWifi (reaches here
                               * transitively via PowerApi.h -> definitions.h;
@@ -2429,6 +2430,7 @@ static scpi_result_t SCPI_GetBQRegisters(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_BQ_ILIM()
 /**
  * SCPI Callback: Set BQ24297 ILIM (input current limit)
  * Command: SYSTem:POWer:BQ:ILIM <value>
@@ -2482,7 +2484,9 @@ static scpi_result_t SCPI_SetBQILim(scpi_t * context) {
     scpi_printf(context, "ILIM=%d HIZ=%d Readback=0x%02X OK\r\n", actual, hiz, readback);
     return SCPI_RES_OK;
 }
+#endif
 
+#if HOOK_BQ_DPDM()
 /**
  * SCPI Callback: Force DPDM detection
  * Command: SYSTem:POWer:BQ:DPDM
@@ -2553,6 +2557,7 @@ static scpi_result_t SCPI_ForceDPDM(scpi_t * context) {
              vbusStr[vbusStat], vbusStat, reg8);
     return SCPI_RES_OK;
 }
+#endif
 
 /**
  * SCPI Callback: Clear accumulated BQ24297 faults
@@ -2736,6 +2741,7 @@ static scpi_result_t SCPI_GetBQDiagnostics(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_TEST_PATTERN()
 static scpi_result_t SCPI_SetTestPattern(scpi_t * context) {
     int32_t pattern;
     if (!SCPI_ParamInt32(context, &pattern, TRUE)) {
@@ -2753,7 +2759,9 @@ static scpi_result_t SCPI_GetTestPattern(scpi_t * context) {
     SCPI_ResultInt32(context, (int32_t)Streaming_GetTestPattern());
     return SCPI_RES_OK;
 }
+#endif
 
+#if HOOK_STREAM_BENCHMARK()
 static scpi_result_t SCPI_SetBenchmarkMode(scpi_t * context) {
     int32_t val;
     if (!SCPI_ParamInt32(context, &val, TRUE)) return SCPI_RES_ERR;
@@ -2803,6 +2811,7 @@ static scpi_result_t SCPI_GetBenchmarkMode(scpi_t * context) {
     SCPI_ResultInt32(context, (int32_t)Streaming_GetBenchmarkMode());
     return SCPI_RES_OK;
 }
+#endif
 
 /**
  * Self-contained throughput benchmark.
@@ -2889,6 +2898,35 @@ static scpi_result_t SCPI_RefuseSessionStartBusy(scpi_t * context,
           "in flight. Retry.", what);
     SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     return SCPI_RES_ERR;
+}
+
+/* #1506: no session starts while an iperf2 run is active -- the mirror of
+ * Iperf2_RefuseIfStreaming, which refuses every iperf2 start while a session
+ * is live.
+ *
+ * CALL IT WITH THE SESSION-START CLAIM HELD. While it is held the #1358
+ * dispatch gate refuses every SYST:WIFI:IPERF:* command (all untagged), and an
+ * iperf2 command already in its callback is counted in flight, so the claim is
+ * BUSY. No run can therefore begin between this read and the session arming.
+ *
+ * NOT COVERED: the end of a run. Iperf2_IsActive() reads false as soon as the
+ * run ends, but the WiFi hard reset that follows it (MaybeAutoReset, on by
+ * default) is queued and runs later on the WifiTask, so a session started in
+ * that short window can still lose its WiFi to the reset. The same holds for
+ * every other queued WiFi teardown (LAN:APPLY, LAN:HRESet, the HIF-layer
+ * reset).
+ *
+ * Every session, not only a WiFi one, so the pair is symmetric:
+ * Iperf2_RefuseIfStreaming refuses whatever the interface, and an SD session
+ * shares SPI4 with the WINC as well. */
+static bool SCPI_RefuseSessionStartIfIperf(scpi_t * context, const char *what) {
+    if (!Iperf2_IsActive()) {
+        return false;
+    }
+    LOG_E("%.40s refused (#1506): an iperf2 run is active. "
+          "SYST:WIFI:IPERF:STOP first.", what);
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+    return true;
 }
 
 /* --- #850: the session-start claim runner ---------------------------------
@@ -3015,6 +3053,10 @@ static scpi_result_t SCPI_RunSessionStartClaimed(scpi_t * context,
 
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, what);
+    }
+    if (SCPI_RefuseSessionStartIfIperf(context, what)) {
+        Streaming_EndSessionStart();
+        return SCPI_RES_ERR;
     }
     scpi_result_t result = body(context, stopGenPinned, stopActivePinned);
     Streaming_EndSessionStart();
@@ -3516,7 +3558,8 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 //                        never cleared on a streak reset. Read it as a
 //                        recommendation only when recommendedHz > 0 (#1239).
 //   reason             = START_REFUSED | START_FAIL | NO_LINK | NO_CLEAN_SOAK |
-//                        BENCH_CAP | LINK_SATURATED | HIT_MAX | NO_SAMPLES
+//                        BENCH_CAP | LINK_SATURATED | HIT_MAX | NO_SAMPLES |
+//                        LINK_STALLED
 //                        #895 splits what used to be one START_FAIL token in
 //                        two: START_REFUSED = the sweep never measured
 //                        anything, its FIRST step's arm was withheld;
@@ -3540,6 +3583,17 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 //                        usual saturation tokens, since a dry step is a trip.
 //                        The per-step cause is also in SYSTem:LOG? (a dry
 //                        step line ends in NO_SAMPLES, samp=0).
+//                        LINK_STALLED (#1492, appended; the tokens above and
+//                        their conditions are unchanged) = a TCP-issued sweep
+//                        ended early because the WiFi module had been handed
+//                        data and no byte of it was confirmed delivered for
+//                        FIND_LINK_STALL_MS: the link was down, or the client
+//                        had stopped reading or gone. The step in progress is
+//                        discarded; the ceiling fields describe the steps
+//                        finished before it. A client that still isn't reading
+//                        may not get this line (the write gives up after
+//                        ~1 s); the cause is also in SYSTem:LOG?. Never
+//                        reported for a USB-issued sweep.
 //   ceilingHz/KBps     = raw arc/refine ceiling (the pre-soak, pre-clamp
 //                        overestimate) — kept unclamped for diagnostics/testing.
 //
@@ -3607,6 +3661,57 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 #define FIND_SOAK_MAX_ITERS     12u     // bound total soaks (≤12 × 60s) so a flaky link can't spin
 #define FIND_SOAK_MIN_HZ        100u    // absolute floor — below this, report NO_CLEAN_SOAK
 
+/* #1492: a TCP-issued sweep ends once the WiFi module has held data for this
+ * long with no byte confirmed. The connection generation alone misses two
+ * clients. One sent another command mid-sweep and then left: that command
+ * completes the only armed receive and stays unread while the sweep holds
+ * WifiTask, so no receive is left to report the disconnect, and the generation
+ * moves only if a new client arrives on the same socket number and is adopted
+ * (wifi_tcp_server_AdmitAccepted). The other stays connected and stops reading.
+ * 10 s is about three times the longest gap between confirmations measured over
+ * a healthy sweep (under 3.3 s, one board, one good link). */
+#define FIND_LINK_STALL_MS      10000u
+
+/* BEGIN #1492 stall clock -- compiled as is by tests/host/test_1492_stall_clock.c.
+ * "Held" means handed to the module and not confirmed since: bytes waiting in
+ * our own ring do not count, because a slow sweep can sit below the ring's
+ * flush threshold for a long time on a healthy link. */
+typedef struct {
+    uint32_t handed;      /* sends handed over when a confirmation was last seen */
+    uint32_t confirmed;   /* confirmations seen so far */
+    uint32_t since;       /* tick the clock started; meaningful while running */
+    bool     running;
+    bool     tripped;     /* latched: the sweep is over */
+} FindStallClock;
+
+static inline void FindStallClockInit(FindStallClock* c, uint32_t handed,
+                                      uint32_t confirmed) {
+    c->handed = handed;
+    c->confirmed = confirmed;
+    c->since = 0u;
+    c->running = false;
+    c->tripped = false;
+}
+
+static inline bool FindStallClockUpdate(FindStallClock* c, uint32_t now,
+                                        uint32_t handed, uint32_t confirmed,
+                                        uint32_t inFlight, uint32_t limit) {
+    if (confirmed != c->confirmed) {
+        c->confirmed = confirmed;
+        c->handed = handed;
+        c->running = false;
+    }
+    if (!c->running && (inFlight > 0u || handed != c->handed)) {
+        c->running = true;
+        c->since = now;
+    }
+    if (c->running && (now - c->since) >= limit) {
+        c->tripped = true;
+    }
+    return c->tripped;
+}
+/* END #1492 stall clock */
+
 /* #868: what the sweep's channel mapping and sample-pool partition were built
  * from, carried into every measurement step so each arm can re-check it.
  *
@@ -3631,7 +3736,63 @@ typedef struct {
      * between two steps; see that function's header. */
     uint32_t               stopGenAtBuild;
     bool                   stopActiveAtBuild;
+    /* #1492: the TCP client that issued the sweep, when one did. Its stream
+     * output is bound to this connection (wifi_tcp_server_BindStream), and
+     * once the connection is gone every later arm is refused and an
+     * observation in progress is discarded, so the sweep ends instead of
+     * running on -- holding the WiFi task -- for a client that left. A
+     * USB-issued sweep has issuerTcp false and none of this applies. */
+    bool                   issuerTcp;
+    uint32_t               issuerGeneration;
+    /* #1492: the sweep's one stall clock. It carries across steps, so a link
+     * that dies late in one step is still caught in the next. */
+    FindStallClock*        stall;
 } FindStepBasis;
+
+/* #1492: the issuing TCP client has left (disconnected, timed out, or its slot
+ * was taken by another client). Two aligned volatile loads, no blocking, so it
+ * is safe inside a critical section. Never true for a USB-issued sweep. */
+static inline bool FindIssuerGone(const FindStepBasis* basis) {
+    return basis->issuerTcp &&
+           !wifi_tcp_server_ConnIsCurrent(basis->issuerGeneration);
+}
+
+/* #1492: how often a dwell looks for its issuer leaving. A soak dwell is 60 s;
+ * without this the sweep would notice only between steps, holding the WiFi
+ * task -- and so every later client's commands -- for up to a minute. */
+#define FIND_ISSUER_POLL_MS     100u
+
+/* #1492: has the issuer's link confirmed nothing for FIND_LINK_STALL_MS while
+ * the WiFi module held data for it? Advances the sweep's stall clock, so it
+ * belongs to the wait loop only. Never true for a USB-issued sweep. */
+static bool FindLinkStalled(const FindStepBasis* basis) {
+    if (!basis->issuerTcp) {
+        return false;
+    }
+    wifi_tcp_server_sendProgress_t p;
+    wifi_tcp_server_GetSendProgress(&p);
+    return FindStallClockUpdate(basis->stall, (uint32_t)xTaskGetTickCount(),
+                                p.handed, p.confirmed, p.inFlight,
+                                (uint32_t)pdMS_TO_TICKS(FIND_LINK_STALL_MS));
+}
+
+/* #1492: wait `ticks`, in slices of at most FIND_ISSUER_POLL_MS, and return
+ * true as soon as the issuer is gone or its link has stalled (the rest of the
+ * wait is skipped). */
+static bool FindWaitWhileIssuerPresent(const FindStepBasis* basis,
+                                       TickType_t ticks) {
+    const TickType_t slice = (pdMS_TO_TICKS(FIND_ISSUER_POLL_MS) > 0)
+                           ? pdMS_TO_TICKS(FIND_ISSUER_POLL_MS) : 1;
+    while (ticks > 0) {
+        const TickType_t d = (ticks < slice) ? ticks : slice;
+        vTaskDelay(d);
+        ticks -= d;
+        if (FindIssuerGone(basis) || FindLinkStalled(basis)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /* #1201: FindMeasureStep's own tentative forward declarations of
  * gStreamStopGen/gStreamStopsActive USED TO BE HERE, and are gone because it
@@ -3762,7 +3923,10 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     bool inputsGone = false;
     bool stopInFlight = false;
     bool stopRequested = false;
+    bool issuerLeft = false;
     taskENTER_CRITICAL();
+    /* #1492: the issuing TCP client is gone -- nothing to arm for. */
+    issuerLeft = FindIssuerGone(basis);
     /* #938: same three-way split SCPI_StartStreamingClaimed uses -- see
      * gStreamStopsActive's declaration below for why all three terms are
      * each needed. The two PINNED terms are the SWEEP's, not this step's:
@@ -3825,7 +3989,8 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
          * the more actionable of the two statements. */
         inputsGone = (selNow == 0u);
     }
-    if (!cfgBusy && !mappingMoved && !inputsGone && !stopRequested) {
+    if (!cfgBusy && !mappingMoved && !inputsGone && !stopRequested &&
+        !issuerLeft) {
         cfg->ClockPeriod = periodCycles - 1;
         cfg->Frequency = (uint64_t)freq;
         cfg->IsEnabled = true;
@@ -3833,7 +3998,8 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     taskEXIT_CRITICAL();
     /* #868/#891/#938: this step armed nothing on any of the four refusals, so
      * every "did WE arm it?" test below is this rather than cfgBusy alone. */
-    const bool armRefused = cfgBusy || mappingMoved || inputsGone || stopRequested;
+    const bool armRefused = cfgBusy || mappingMoved || inputsGone || stopRequested ||
+                            issuerLeft;
     /* Only pump the state machine if we actually armed -- on the refused path
      * Streaming_UpdateState() would Streaming_Stop() a concurrent session. */
     if (!armRefused) {
@@ -3859,9 +4025,14 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
              * fired at all it is reported as the cause, even when cfgBusy/
              * mappingMoved/inputsGone also happen to be true, because it is
              * the one deliberate operator instruction of the four. */
-            *outStopRequested = stopRequested;
+            /* #1492: an issuer that left takes precedence, and queues no
+             * error: the TCP transport's error queue now serves the NEXT
+             * client, which must not read this sweep's -200. */
+            *outStopRequested = stopRequested && !issuerLeft;
             LOG_E("WIFI:FIND %u Hz: arm refused - %s", (unsigned)freq,
-                  stopRequested
+                  issuerLeft
+                      ? "the TCP client that issued this sweep is gone (#1492)"
+                      : stopRequested
                       ? (stopInFlight ? "a stop is still in flight on the other transport (#938/#861)"
                                       : "a stop was issued and completed after this sweep began (#938/#861)")
                       : cfgBusy ? "a streaming config change is in flight (#847)"
@@ -3933,13 +4104,17 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     // Prime to steady state, THEN zero the pool high-water mark so the dwell's
     // peak reflects this rate (not the priming transient).  Observe across the
     // dwell; the pool's running-max captures the peak whenever it occurs.
-    vTaskDelay(pdMS_TO_TICKS(FIND_SETTLE_MS));
+    /* #1492: the settle and the dwell wait in slices and stop early once
+     * the issuing TCP client is gone or its link has stalled; the observation
+     * is then discarded below. */
+    bool issuerLeftInDwell =
+        FindWaitWhileIssuerPresent(basis, pdMS_TO_TICKS(FIND_SETTLE_MS));
     AInSampleList_PoolResetMaxUsed();
     uint32_t occMax = 0;   // WiFi-ring high-water mark across the dwell
     TickType_t stepTicks = pdMS_TO_TICKS(obsMs) / FIND_OCC_SAMPLES;  // convert then divide — less truncation (Qodo)
     if (stepTicks == 0) stepTicks = 1;   // never busy-spin on a zero-tick delay (Qodo)
-    for (uint32_t i = 0; i < FIND_OCC_SAMPLES; i++) {
-        vTaskDelay(stepTicks);
+    for (uint32_t i = 0; i < FIND_OCC_SAMPLES && !issuerLeftInDwell; i++) {
+        issuerLeftInDwell = FindWaitWhileIssuerPresent(basis, stepTicks);
         uint32_t occ = wifi_tcp_server_GetCircularBufferAvailable();
         if (occ > occMax) occMax = occ;
     }
@@ -4041,6 +4216,23 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
      * produced data the reply reports, and a sweep stopped during its first
      * dwell produced none. Spelled out because the discrepancy with the issue
      * is deliberate rather than an oversight. */
+    /* #1492: read at the same point as the stop -- after the last statistic
+     * and the teardown, before the verdict -- and ahead of it, for the arm's
+     * reason: no queued error once the issuer is gone. A stalled link queues
+     * none either, because its client may be gone too; a client that is still
+     * there reads LINK_STALLED in the reply. */
+    if (issuerLeftInDwell || FindIssuerGone(basis)) {
+        /* log_budget: max=63 -- the longer string; the prefix with a 10-digit
+         * freq is 49, so 112 of Logger's 125. */
+        LOG_E("WIFI:FIND %u Hz: observation discarded - %s", (unsigned)freq,
+              FindIssuerGone(basis)
+                  ? "issuing TCP client left (#1492)"
+                  : "no byte confirmed for 10 s, link stalled or client gone (#1492)");
+        *outStopRequested = false;
+        *outStartFailed = true;
+        *outKBps = 0;
+        return false;   // not "saturated" -- see *outStartFailed
+    }
     if (stopAfterObs) {
         /* log_budget: max=61 -- both candidate strings below are exactly 61
          * bytes, and the prefix with a 10-digit uint32 freq is 49, so the
@@ -4243,8 +4435,13 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // #939: with no client, a sweep whose climb steps score clean soaks until the
     // transport auto-stop (#1072), up to 12 times, holding the sending port for
     // ~12 min (measured). A TCP caller is its own client, so it passes. This sees
-    // a socket, not a reader: a client that stops reading or leaves mid-sweep is
-    // not caught.
+    // a socket, not a reader. A TCP caller that leaves mid-sweep, or stops
+    // reading for FIND_LINK_STALL_MS, is caught by #1492 below: the sweep ends
+    // and its stream is not sent to a client accepted later
+    // (one chip-side limit: wifi_tcp_server_WriteStream). Nothing drops a client for
+    // not reading, so one that stays connected keeps the slot until the console
+    // idle timeout. A USB caller's sweep still runs on for whichever TCP client
+    // holds the slot.
     if (!wifi_tcp_server_HasActiveClient()) {
         SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: connect a TCP client first");
         return SCPI_RES_ERR;
@@ -4290,6 +4487,12 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // auto-balance-partition with the actual channel count.
     volatile AInRuntimeArray* pRtAin =
         BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_AIN_CHANNELS);
+    FindStallClock stallClock;   /* #1492 */
+    {
+        wifi_tcp_server_sendProgress_t p;
+        wifi_tcp_server_GetSendProgress(&p);
+        FindStallClockInit(&stallClock, p.handed, p.confirmed);
+    }
     FindStepBasis basis = {
         .pBoardConfig     = pBoardConfig,
         .pRuntimeChannels = (const AInRuntimeArray*)pRtAin,
@@ -4306,6 +4509,12 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
          * its claim). */
         .stopGenAtBuild    = pinnedStopGen,
         .stopActiveAtBuild = pinnedStopActive,
+        /* #1492: the issuer, not the current connection -- see
+         * wifi_tcp_server_GetIssuerGeneration. */
+        .issuerTcp         = wifi_tcp_server_ContextIsTcp(context),
+        .issuerGeneration  = wifi_tcp_server_ContextIsTcp(context)
+                             ? wifi_tcp_server_GetIssuerGeneration() : 0u,
+        .stall             = &stallClock,
     };
     {
         Streaming_BuildChannelMapping(pBoardConfig, (const AInRuntimeArray*)pRtAin);
@@ -4328,6 +4537,13 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+    }
+
+    /* #1492: from here to the restore below no stream byte reaches any client
+     * but the issuer. Bound inside the session claim, before the first arm;
+     * released at the one exit below, after the last teardown. */
+    if (basis.issuerTcp) {
+        wifi_tcp_server_BindStream(basis.issuerGeneration);
     }
 
     uint32_t lastGoodHz = 0;
@@ -4494,6 +4710,28 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
     // false here (FindMeasureStep stops streaming each step); Frequency/
     // ClockPeriod are restored so the finder leaves no side effect on a
     // subsequent no-arg SYST:STR:START (Qodo #521).
+    /* #1492: every step has torn its stream down by now (each FindMeasureStep
+     * clears IsEnabled before it returns), so the stream is device-wide again
+     * for whatever runs next. But the step's teardown does not wait for the
+     * encoder, so an iteration that began before IsEnabled cleared can still
+     * be writing a packet; released now, that packet would go to whichever
+     * client holds the slot -- the issuer's successor when the issuer left.
+     * Wait for the encoder first, bounded like SYST:STR:STOP's identical
+     * wait (#1227): once quiescent it re-checks IsEnabled and starts no
+     * further packet. On timeout release anyway rather than hold the binding
+     * for the device's whole next session, and say so. */
+    if (basis.issuerTcp) {
+        const TickType_t qStart = xTaskGetTickCount();
+        while (!Streaming_TasksAreQuiescent()) {
+            if ((xTaskGetTickCount() - qStart) > pdMS_TO_TICKS(200)) {
+                LOG_E("WIFI:FIND: encoder not quiescent after 200 ms - "
+                      "releasing the stream binding anyway (#1492)");
+                break;
+            }
+            vTaskDelay(1);
+        }
+        wifi_tcp_server_UnbindStream();
+    }
     Streaming_TestModeRestore(&savedTestMode);
     StreamFreq_Set(cfg, savedFrequency);
     cfg->ClockPeriod = savedClockPeriod;
@@ -4551,7 +4789,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
      * code did not keep on one of its own paths. Every producer logs now; grep
      * `outStartFailed` in FindMeasureStep to check that rather than trusting
      * this sentence. */
-    if (startFailed && !anyStepMeasured)
+    if (stallClock.tripped)     reason = "LINK_STALLED";  // #1492: the link confirmed nothing; not an arm refusal
+    else if (startFailed && !anyStepMeasured)
                                 reason = "START_REFUSED"; // refused at the first arm — nothing was measured
     else if (startFailed)       reason = "START_FAIL";    // refused mid-sweep — the fields are a partial sweep
     else if (lastGoodHz == 0)   reason = (anyStepMeasured && !anyStepNotDry)
@@ -4790,7 +5029,11 @@ static scpi_result_t SCPI_Iperf2_TxBlast(scpi_t * context) {
     int32_t port, duration_sec;
     if (!SCPI_ParamInt32(context, &port, TRUE)) return SCPI_RES_ERR;
     if (!SCPI_ParamInt32(context, &duration_sec, TRUE)) return SCPI_RES_ERR;
-    if (port <= 0 || port > 65535 || duration_sec <= 0) {
+    /* #1506: the 3600 s ceiling is checked here as well as in
+     * Iperf2_StartTxBlast (IPERF2_MAX_DURATION_S), so an over-long duration
+     * answers -222 like the client commands (Iperf2_ParseClientArgs), not the
+     * -200 the module's refusal used to turn into. */
+    if (port <= 0 || port > 65535 || duration_sec <= 0 || duration_sec > 3600) {
         SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
         return SCPI_RES_ERR;
     }
@@ -7554,6 +7797,10 @@ static scpi_result_t SCPI_StartStreaming(scpi_t * context) {
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, "SYSTem:STReam:START");
     }
+    if (SCPI_RefuseSessionStartIfIperf(context, "SYSTem:STReam:START")) {
+        Streaming_EndSessionStart();
+        return SCPI_RES_ERR;
+    }
     scpi_result_t result = SCPI_StartStreamingClaimed(context, freq,
                                                       freqProvided,
                                                       stopGenPinned,
@@ -8740,6 +8987,7 @@ scpi_result_t SCPI_GetSerialNumber(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_FORCE_5V5()
 scpi_result_t SCPI_Force5v5PowerStateSet(scpi_t * context) {
     tBoardRuntimeConfig * pBoardRuntimeConfig = BoardRunTimeConfig_Get(
             BOARDRUNTIMECONFIG_ALL_CONFIG);
@@ -8763,6 +9011,7 @@ scpi_result_t SCPI_Force5v5PowerStateSet(scpi_t * context) {
     Power_Write();
     return SCPI_RES_OK;
 }
+#endif
 
 //scpi_result_t SCPI_GetFreeRtosStats(scpi_t * context)
 //{
@@ -9744,6 +9993,7 @@ static scpi_result_t SCPI_GetStackStats(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+#if HOOK_DIO_PROBE()
 // =============================================================================
 // DIO Debug Probe SCPI Callbacks
 // =============================================================================
@@ -9881,6 +10131,7 @@ static scpi_result_t SCPI_DioProbeList(scpi_t * context) {
     }
     return SCPI_RES_OK;
 }
+#endif
 
 static scpi_result_t SCPI_WincGateQ(scpi_t * context) {
     int status = 0;
@@ -10840,8 +11091,14 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         (unsigned)ENCODER_BUFFER_MIN, (unsigned)MIN_AIN_SAMPLE_COUNT,
         (unsigned)MAX_AIN_SAMPLE_COUNT);
 
+    /* #1486: empty when the command that sets a pattern is not in the image. */
+#if HOOK_TEST_PATTERN()
+#define CAP_TEST_PATTERNS "0,1,2,3,4,5,6"
+#else
+#define CAP_TEST_PATTERNS ""
+#endif
     scpi_printf(context,
-        "\"test_patterns\":[0,1,2,3,4,5,6],\"extensions\":{}},");
+        "\"test_patterns\":[" CAP_TEST_PATTERNS "],\"extensions\":{}},");
 
     /* ---- storage ----
      * Client cares about: can I write files, what filesystems do
@@ -11316,8 +11573,12 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:POWer:AUTOOn:SAVE", .callback = SCPI_SaveAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:AUTOOn:LOAD", .callback = SCPI_LoadAutoPowerOnUsb, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:BQ:REGisters?", .callback = SCPI_GetBQRegisters, .tag = SCPI_MAXP(0),},
+#if HOOK_BQ_ILIM()
     {.pattern = "SYSTem:POWer:BQ:ILIM", .callback = SCPI_SetBQILim, .tag = SCPI_MAXP(1),},
+#endif
+#if HOOK_BQ_DPDM()
     {.pattern = "SYSTem:POWer:BQ:DPDM", .callback = SCPI_ForceDPDM, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:POWer:BQ:DIAGnostics?", .callback = SCPI_GetBQDiagnostics, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:POWer:BQ:FAULT:CLEar", .callback = SCPI_ClearBQFaults, .tag = SCPI_MAXP(0),},
     // OTG commands disabled - OTG mode is managed automatically by the power system
@@ -11326,7 +11587,9 @@ static const scpi_command_t scpi_commands[] = {
     // Manual control could be enabled in future if needed for testing
     // {.pattern = "SYSTem:POWer:OTG?", .callback = SCPI_GetOTGMode,},
     // {.pattern = "SYSTem:POWer:OTG", .callback = SCPI_SetOTGMode,},
+#if HOOK_FORCE_5V5()
     {.pattern = "SYSTem:FORce5V5POWer:STATe", .callback = SCPI_Force5v5PowerStateSet, .tag = SCPI_MAXP(1),},
+#endif
 
     // DIO
     {.pattern = "DIO:PORt:DIRection", .callback = SCPI_GPIODirectionSet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(2),},
@@ -11575,10 +11838,14 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STReam:CONSumer:GRACe?", .callback = SCPI_GetTransportGrace, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STReam:LOSS:GRACe", .callback = SCPI_SetLossGrace, .tag = SCPI_MAXP(1),},  // #450
     {.pattern = "SYSTem:STReam:LOSS:GRACe?", .callback = SCPI_GetLossGrace, .tag = SCPI_MAXP(0),},
+#if HOOK_TEST_PATTERN()
     {.pattern = "SYSTem:STReam:TEST:PATtern", .callback = SCPI_SetTestPattern, .tag = SCPI_MAXP(1),}, // 0=off, 1=counter, 2=midscale, 3=fullscale, 4=walking, 5=triangle, 6=sine
     {.pattern = "SYSTem:STReam:TEST:PATtern?", .callback = SCPI_GetTestPattern, .tag = SCPI_MAXP(0),},
+#endif
+#if HOOK_STREAM_BENCHMARK()
     {.pattern = "SYSTem:STReam:BENCHmark", .callback = SCPI_SetBenchmarkMode, .tag = SCPI_MAXP(1),}, // 0=normal, 1=nocap, 2=pipeline (skip ADC)
     {.pattern = "SYSTem:STReam:BENCHmark?", .callback = SCPI_GetBenchmarkMode, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:STReam:THRoughput", .callback = SCPI_RunThroughputBench, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // <freq>,<duration_sec> — self-contained benchmark
     {.pattern = "SYSTem:STReam:WIFI:FINd?", .callback = SCPI_WifiFindRate, .tag = SCPI_TAG_SESSION | SCPI_MAXP(2),}, // #520 [startHz][,maxHz] -> recommendedHz,KBps,reason
     // #377 iperf2 wire-rate benchmarks (TCP + UDP).  Refuse if streaming.
@@ -11648,6 +11915,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:PROTect?", .callback = SCPI_StorageSDProtectGet, .tag = SCPI_MAXP(0),},  /* #1217 */
     {.pattern = "SYSTem:STORage:SD:INFO?", .callback = SCPI_StorageSDInfo, .tag = SCPI_MAXP(0),},
     // DIO debug probe framework
+#if HOOK_DIO_PROBE()
     {.pattern = "SYSTem:DIOProbe:MODE", .callback = SCPI_DioProbeModeSet, .tag = SCPI_MAXP(2),},
     {.pattern = "SYSTem:DIOProbe:MODE?", .callback = SCPI_DioProbeModeGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIOProbe:ROUTe", .callback = SCPI_DioProbeMap, .tag = SCPI_MAXP(3),},
@@ -11655,6 +11923,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DIOProbe:CLEar:ALL", .callback = SCPI_DioProbeClearAll, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIOProbe:PIPELine", .callback = SCPI_DioProbePipeline, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIOProbe:LIST?", .callback = SCPI_DioProbeList, .tag = SCPI_MAXP(0),},
+#endif
     {.pattern = "SYSTem:WINC:GATE?", .callback = SCPI_WincGateQ, .tag = SCPI_MAXP(0),},
     // FreeRTOS
     //{.pattern = "SYSTem:OS:Stats?",           .callback = SCPI_GetFreeRtosStats,},

@@ -1176,14 +1176,51 @@ static void sd_OpSignalComplete(sd_card_manager_mode_t completed) {
 /* #1479: the ERROR state. It can run after the failing site has already
  * cleared `mode`, so it cannot name the operation; it fails whichever ticket
  * is pending -- the operation that ended in ERROR, or one an un-claimed
- * teardown replaced before it could complete. */
+ * teardown replaced before it could complete.
+ *
+ * #1474: AN ANSWERED OPERATION MUST NOT STILL BE ABLE TO RUN. A failed drive
+ * select leaves the mode armed for the re-mount to retry (#1478). Failing the
+ * ticket there answered the command while its operation was still to come:
+ * SD:DELete said -200 and then deleted the file, and SD:LISt? sent a whole
+ * listing after it had returned. So a waited operation that is still armed
+ * either has that retry coming (driveSelectFailures != 0: a successful select
+ * zeroes it) and keeps its ticket -- INIT latches the same generation again
+ * and the retry's own result answers -- or it is disarmed here, in the same
+ * critical section that answers it. */
 static void sd_OpSignalFailed(void) {
     taskENTER_CRITICAL();
     if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen) {
-        sd_OpPublishLocked(false);
+        const bool armed = (gpSDCardSettings->mode == gSdOpTicketMode);
+        if (!armed || gSDCardData.driveSelectFailures == 0U) {
+            if (armed) {
+                gpSDCardSettings->mode = SD_CARD_MANAGER_MODE_NONE;
+            }
+            sd_OpPublishLocked(false);
+        }
     }
     taskEXIT_CRITICAL();
     xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+}
+
+/* #1474: the end of UNMOUNT_DISK, the one state every teardown and every
+ * retry passes through. A started operation whose mode is gone by here was
+ * torn down (standby, a suspend, SD:ENAble 1 from the other transport), so no
+ * retry will answer it: fail it now, not at its waiter's timeout. A mode still
+ * armed is a retry on its way to INIT, and a ticket opened since the last
+ * INIT has not started (its generation is not the running one); both are left
+ * alone. */
+static void sd_OpSignalTornDown(void) {
+    bool failed = false;
+    taskENTER_CRITICAL();
+    if (gSdOpTicketPending && gSdOpTicket.gen == gSdOpRunGen
+            && gpSDCardSettings->mode != gSdOpTicketMode) {
+        sd_OpPublishLocked(false);
+        failed = true;
+    }
+    taskEXIT_CRITICAL();
+    if (failed) {
+        xSemaphoreGive(gSDCardData.opCompleteSemaphore);
+    }
 }
 
 /* #914: file-scope so the open-failure path (below) and the READ_FROM_FILE
@@ -1466,6 +1503,7 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
  * fires once, at SD_FAILNEXT_CARD_DROP_AFTER_BYTES. Kept out of SDCardWrite so
  * the host harnesses that compile SDCardWrite's real body stub one call. */
 extern void DRV_SDSPI_RequestDetach(SYS_MODULE_OBJ object, uint32_t holdMs);
+extern bool DRV_SDSPI_CancelDetach(SYS_MODULE_OBJ object);
 
 static void sd_FailNextCardDropAfterWrite(uint32_t written) {
     bool dropNow = false;
@@ -1485,9 +1523,9 @@ static void sd_FailNextCardDropAfterWrite(uint32_t written) {
     taskEXIT_CRITICAL();
     if (dropNow) {
         DRV_SDSPI_RequestDetach(0, SD_FAILNEXT_CARD_DROP_HOLD_MS);
-        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card dropped "
-              "for %u ms. NOT a card fault.",
-              (unsigned)SD_FAILNEXT_CARD_DROP_HOLD_MS);
+        /* #1518: only requested. The driver logs the drop when it happens. */
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 consumed - card drop "
+              "requested.");
     }
 }
 
@@ -5714,6 +5752,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.fileSplittingEnabled = false;
                 LOG_D("[SD] File splitting state reset for next session\r\n");
 
+                sd_OpSignalTornDown();   /* #1474 */
                 // Always go back to INIT after unmounting
                 // INIT will decide whether to mount based on enable flag and mode
                 gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_INIT;
@@ -8630,6 +8669,13 @@ void sd_card_manager_ProcessState() {
             }
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+            /* #1518: a FAILNext 3 drop the driver never found a quiet moment
+             * for ends with its session. Left pending, it dropped the card
+             * under the next one. */
+            if (DRV_SDSPI_CancelDetach(0)) {
+                LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 3 - the requested "
+                      "card drop did not happen - cancelled.");
+            }
             /* #1031: a deliberate teardown ends the session; never continue it. */
             gSDCardData.errorRemountPending = false;
             gSDCardData.resumingAfterError = false;

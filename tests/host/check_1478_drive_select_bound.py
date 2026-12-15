@@ -296,7 +296,7 @@ def pins(mgr):
     arm = enclosing_block(mgr, ANCHOR, "arm")
     arm_lo = mgr.index(arm)
     arm_hi = arm_lo + len(arm)
-    for w in re.finditer(r"\b%s\s*(=|\+\+|--|\+=|-=)|(\+\+|--)\s*"
+    for w in re.finditer(r"\b%s\s*(=(?!=)|\+\+|--|\+=|-=)|(\+\+|--)\s*"
                          r"gSDCardData\s*\.\s*%s\b" % (COUNTER, COUNTER), mgr):
         if not (sel_lo <= w.start() <= sel_hi or arm_lo <= w.start() <= arm_hi):
             line = mgr.count("\n", 0, w.start()) + 1

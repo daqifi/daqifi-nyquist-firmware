@@ -198,6 +198,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cdef import open_hook_rows            # noqa: E402
 # Reused rather than re-implemented: SCPIInterface.c has commented-out
 # `.pattern` entries, so a checker that does not strip comments counts
 # commands that are not shipped. `_REGISTRATION` / `_joined` handle adjacent
@@ -517,6 +518,8 @@ def parse_registrations(text):
     it cannot check.
     """
     regs, unparsed = [], 0
+    # #1486: rows behind a test-hook switch count as registered.
+    text = open_hook_rows(text)
     tables = _command_tables(text)
     # One table. Rows in a second, unregistered table were counted as
     # registered commands (codex r5, PR #1450), and which table SCPI_Init
@@ -2435,6 +2438,14 @@ def self_test_claims():
             '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',
             '    EXTRA_ROW,\n    {.pattern = "*IDN?", .callback = SCPI_Idn,},')),
             "1 unreadable row(s)"), True)
+    hook_row = '    {.pattern = "*IDN?", .callback = SCPI_Idn,},'
+    _ck("#1486: a row behind a test-hook switch is read",
+        _claims(iface=_CL_IF.replace(
+            hook_row, "#if HOOK_X()\n" + hook_row + "\n#endif")), [])
+    _ck("#1486: ...but any other directive in the table is unreadable",
+        _red(_claims(iface=_CL_IF.replace(
+            hook_row, "#if !HOOK_X()\n" + hook_row + "\n#endif")),
+            "unreadable row(s)"), True)
     _ck("#896 r3: ...but SCPI_CMD_LIST_END NOT last is unreadable",
         _red(_claims(iface=_CL_IF.replace(
             '    {.pattern = "*IDN?", .callback = SCPI_Idn,},',

@@ -68,3 +68,68 @@ The updater deterministically picks the `.hex`; the `.zip` stays for archival/ma
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`
 → confirm the new tag is the newest **non-draft, non-prerelease** release that **has a `.hex` asset**.
 Otherwise the in-app updater will silently keep offering the prior version.
+
+### Test and diagnostic hooks: what a release contains (#1486)
+
+Test and diagnostic commands **ship in release images** when they are harmless,
+because they help diagnose boards in the field. A hook that turns out to be
+harmful can be left out of an image without deleting its code.
+
+**Every hook is ON today, in every configuration, release included.** No
+configuration sets any of the switches below.
+
+| Switch (`firmware/src/Util/TestHooks.h`) | Commands it removes |
+|---|---|
+| `DAQIFI_TEST_HOOKS` | all of the families below that are not set on their own |
+| `DAQIFI_HOOK_TEST_PATTERN` | `SYSTem:STReam:TEST:PATtern` and its query |
+| `DAQIFI_HOOK_STREAM_BENCHMARK` | `SYSTem:STReam:BENCHmark` and its query |
+| `DAQIFI_HOOK_DIO_PROBE` | `SYSTem:DIOProbe:*`, the probe table and its streaming hot-path calls |
+| `DAQIFI_HOOK_FORCE_5V5` | `SYSTem:FORce5V5POWer:STATe` |
+| `DAQIFI_HOOK_BQ_DPDM` | `SYSTem:POWer:BQ:DPDM` |
+| `DAQIFI_HOOK_BQ_ILIM` | `SYSTem:POWer:BQ:ILIM` |
+
+- **Values.** 1 (in the image, the default) or 0 (left out). Anything else does
+  not compile. A removed command answers `-113`, like any unregistered one, and
+  with the test pattern off `CONF:CAP:JSON?` reports `"test_patterns":[]`.
+- **To leave one out of a release**, set it to 0 in the compiler's preprocessor
+  macros for that configuration (or in `TestHooks.h`), and build clean. Then run
+  `test_1486_hooks_off.py <port> --expect-hooks-off` from the test suite on the
+  image. It expects ALL six families gone; with fewer off it names the ones
+  still present.
+- **What stays.** The test-pattern and benchmark *setters* in `streaming.c` stay
+  in every image: `SYSTem:STReam:THRoughput` and the WiFi rate finder use them.
+- **In code**, test a switch only as `#if HOOK_X()`. `#if HOOK_X` in a file that
+  forgot the include is silently off; the function form does not compile there.
+  `tools/lint/test_hook_switch.py` (CI) refuses every other form.
+
+#### Classification
+
+From a source-level census of the whole command table. Nothing in it was
+measured on a board. A hook is **harmful** if triggering it by mistake could
+lose or corrupt user data, change persisted settings, or leave the device in a
+state a reset does not clear. No hook changes persisted settings.
+
+Every command below except `THRoughput` is refused (`-221`) while a streaming
+session is live, by the mid-stream gate (`SCPI_DispatchEnter`, #1353);
+`THRoughput` has its own refusal. So the harm left is to the *next* session, to
+the USB link, or to what is wired to the board.
+
+| Hook | Class | Why |
+|---|---|---|
+| `STReam:TEST:PATtern` | harmful | Stays set until `0` or a reboot, and later sessions record synthetic values that nothing marks. |
+| `STReam:BENCHmark` | harmful at level 2 | Level 2 replaces ADC values for as long as it is on. Leaving it clears the pattern it forced (#1504). |
+| `DIOProbe:*` | harmful | Drives a header pin as an output even if the user configured it as an input: possible contention with whatever is wired there. |
+| `FORce5V5POWer:STATe` | harmful (inferred) | Switches the 5/10 V rail, which the analog front end and the DAC outputs depend on. |
+| `POWer:BQ:DPDM` | harmful | Can drop USB until the cable is replugged. |
+| `POWer:BQ:ILIM` | harmful (inferred) | A low limit may brown out the board, and it stops the automatic input-current limit until a reboot. |
+| `WIFI:IPERF:*` | harmless | Loads the radio. Stopping a run resets the WiFi module. |
+| `STORage:SD:FAILNext` | harmful by design, gated | Injects an SD fault: USB only, one-shot, cleared at boot, logged. |
+| `STORage:SD:BENCHmark` | harmless | Writes its own scratch file; overwrites no user file. |
+| `STReam:THRoughput` | harmless | Bounded synthetic run; restores the settings it changes. Clears the previous session's statistics. |
+| `LOG:TEST` | harmless | Adds log entries. Its crash branch is a separate compile-time switch (`CRASH_RECORD_TEST_HOOK`) that is never defined in a shipped build. |
+| `POWer:BQ:FAULT:CLEar` | harmless | Clears diagnostic fault latches. |
+| `DIAGnostic:SPIBus:MISOFight?`, `CROSScs?` | harmless | Needs WiFi off, no stream and an idle SD card. |
+
+The six families classed harmful without a gate of their own are the six with a
+switch. Whether any of them should be off in a release, or get a stronger
+runtime gate instead, is not decided yet (#1486 step 2).

@@ -50,6 +50,7 @@ typedef struct {
     bool pendingBufferReset;
     TickType_t lastActivityTick;
     volatile uint32_t connGeneration;
+    volatile uint16_t sessionId;   /* #1492 */
 } client_t;
 
 typedef struct {
@@ -86,6 +87,7 @@ static TickType_t xTaskGetTickCount(void) { return 4242; }
  * receive-pending-at-accept flag; the flag itself is file scope there. */
 static uint8_t gRecvPendingAtAccept;
 static uint8_t socketDaqifiRecvPendingAtAccept(SOCKET s) { (void) s; return gRecvPendingAtAccept; }
+static uint16_t socketDaqifiSessionId(SOCKET s) { (void) s; return 1; }   /* #1492 */
 static volatile bool gLatchedAbortExpected;
 
 void wifi_tcp_server_PublishAccepted(SOCKET sock);

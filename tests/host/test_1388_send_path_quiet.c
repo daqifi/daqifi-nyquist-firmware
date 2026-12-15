@@ -131,8 +131,11 @@ static uint64_t gAccepted;      /* bytes WriteBuffer accepted */
 static uint64_t gWincDone;      /* bytes of sends the WINC completed */
 static uint64_t gDiscarded;     /* bytes a teardown threw away */
 
-static int16_t send(SOCKET s, void* buf, uint16_t len, uint16_t flags) {
-    (void)s; (void)buf; (void)flags;
+/* #1492: the flush sends through the session-checked call; this model has one
+ * connection at a time, so the session always matches. */
+static int16_t socketDaqifiSendOnSession(SOCKET s, void* buf, uint16_t len, uint16_t flags,
+                                         uint16_t expected) {
+    (void)s; (void)buf; (void)flags; (void)expected;
     preempt("in-send");
     if (gSendBusy) return SOCK_ERR_BUFFER_FULL;
     if (gWqCount == WQ_MAX) { printf("    MODEL: WINC queue overflow\n"); gViolations++; return SOCK_ERR_BUFFER_FULL; }
