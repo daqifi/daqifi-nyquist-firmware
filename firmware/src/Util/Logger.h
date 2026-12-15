@@ -251,6 +251,7 @@ extern "C" {
         LOG_SESSION_USB_DROP,              /**< streaming.c: USB buffer overflow */
         LOG_SESSION_WIFI_DROP,             /**< streaming.c: WiFi buffer overflow */
         LOG_SESSION_SD_DROP,               /**< streaming.c: SD write overflow */
+        LOG_SESSION_SD_WAIT_LOSS,          /**< streaming.c: samples lost while SD stalled (#1526) */
         LOG_SESSION_ENCODER_FAIL,          /**< streaming.c: encoder returned 0 bytes */
         LOG_SESSION_STREAM_STARTED,        /**< streaming.c: "Streaming started" info */
         LOG_SESSION_AD7609_BUSY,           /**< AD7609.c: conversion busy, skipping */

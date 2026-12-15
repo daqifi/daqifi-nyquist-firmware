@@ -100,7 +100,7 @@
 #define QUES_DATA_LOSS      (1 << 4)   // Bit 4: windowed sample loss >= 5%
 #define QUES_USB_OVERFLOW   (1 << 8)   // Bit 8: USB buffer overflow
 #define QUES_WIFI_OVERFLOW  (1 << 9)   // Bit 9: WiFi buffer overflow
-#define QUES_SD_OVERFLOW    (1 << 10)  // Bit 10: SD write failure
+#define QUES_SD_OVERFLOW    (1 << 10)  // Bit 10: SD could not keep up or write failure
 #define QUES_ENCODER_FAIL   (1 << 11)  // Bit 11: Encoder failure
 #define QUES_TRANSPORT_DOWN (1 << 12)  // Bit 12: all configured transports down >grace (#397 auto-stop)
 #define QUES_SPI_BUS_FAULT  (1 << 13)  // Bit 13: shared SPI4 bus jammed (#589 — suspect SD card)

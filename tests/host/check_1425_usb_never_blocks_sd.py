@@ -45,8 +45,9 @@ static bool Streaming_PastStartupGrace(void) { return true; }
 static size_t Streaming_UsbWrite(const char *b, size_t n) {
     (void)b; tries++; return ringFull ? 0u : n; }
 typedef size_t (*WriteFn)(const char *, size_t);
-static size_t Streaming_WriteWithRetry(WriteFn f, const uint8_t *b, size_t n, size_t cap) {
-    (void)f; (void)b; (void)cap; waits++; return ringFull ? STREAM_WRITE_RETURN_TIMEOUT : n; }
+static size_t Streaming_WriteWithRetry(WriteFn f, const uint8_t *b, size_t n, size_t cap,
+                                       bool (*mayWait)(void)) {
+    (void)f; (void)b; (void)cap; (void)mayWait; waits++; return ringFull ? STREAM_WRITE_RETURN_TIMEOUT : n; }
 '''
 
 MAIN = r'''
