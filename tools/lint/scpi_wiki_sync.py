@@ -1097,13 +1097,22 @@ def _self_test_stream_table():
 # argument cannot be counted and does not pass.
 _MAXP = re.compile(r"SCPI_MAXP\(\s*(\d+)\s*\)")
 PLACEHOLDER_CALLBACK = "SCPI_NotImplemented"  # answers an error, reads nothing
-_SPELLING = re.compile(r"(?<![\w:*])\*?[A-Za-z]\w*(?::\w+)*\??(?![\w:])")
-# One written argument: quoted text, <placeholder>, or a value -- a number, or
-# a mnemonic in capitals. A lower-case word is prose ("CMD turns echo off").
+# A header as libscpi reads one: an optional root colon, then the nodes.
+_SPELLING = re.compile(r"(?<![\w:*]):?(\*?[A-Za-z]\w*(?::\w+)*\??)(?![\w:])")
+_QUOTED = r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'"     # a doubled quote stays inside
+# One written argument, after libscpi's lexer.c: a string, a number (.5 and
+# -.5 included), #H/#B/#Q, (an expression) or a mnemonic -- plus the wiki's own
+# <placeholder>. A lower-case word is a mnemonic only where an argument could
+# end; otherwise it is prose ("CMD turns echo off").
 _ARGUMENT = re.compile(
-    r"\"[^\"]*\"|'[^']*'|<[^<>]+>"
-    r"|[-+#.]?\d[\w.+-]*(?:\|[\w.+-]+)*|#[HBQ]\w+"
-    r"|[A-Z][A-Z0-9_]*(?:\|[A-Z0-9_]+)*(?![\w:])")
+    _QUOTED + r"|<[^<>]+>|\([^()]*\)"
+    r"|[-+]?\.?\d[\w.+-]*(?:\|[\w.+-]+)*|#\w+"
+    r"|[A-Z][A-Z0-9_]*(?:\|[A-Z0-9_]+)*(?![\w:])"
+    r"|[A-Za-z]\w*(?:\|\w+)*(?=\s*(?:$|[,;/]))")
+_COMMA = re.compile(r"\s*,\s*")
+# A comma tight against what follows, further on in the same use: arguments
+# this did not read (`10 ms,2`), unlike prose ("CMD 1 sets it, then ...").
+_MORE = re.compile(r"[^;,:]*,\S")
 
 
 def registered_maxima(scpi_c):
@@ -1118,19 +1127,24 @@ def registered_maxima(scpi_c):
     return out
 
 
-def count_arguments(text):
-    """How many arguments `text` starts with; it is what follows a command."""
-    if not text[:1].isspace():
-        return 0
-    pos, n = len(text) - len(text.lstrip()), 0
+def read_arguments(text, pos):
+    """(count, end, readable) of the arguments at `pos`, just after a header.
+
+    Unreadable means a comma promises an argument this grammar cannot read:
+    the count would be a guess, so the caller must not use it. Not followed:
+    a header relative to the one before it (`SYST:A 1;B 2`)."""
+    start = re.compile(r"\s+").match(text, pos)
+    if not start:
+        return 0, pos, text[pos:pos + 1] not in ("'", '"')
+    pos, n = start.end(), 0
     while True:
         m = _ARGUMENT.match(text, pos)
         if not m:
-            return n
+            return n, pos, not (n or _MORE.match(text, pos))
         n += 1
-        sep = re.compile(r"\s*,\s*").match(text, m.end())
+        sep = _COMMA.match(text, m.end())
         if not sep:
-            return n
+            return n, m.end(), not _MORE.match(text, m.end())
         pos = sep.end()
 
 
@@ -1141,13 +1155,24 @@ def _plain(cell):
     cell = cell.replace("&lt;", "<").replace("&gt;", ">")
     cell = re.sub(r"<br\s*/?>", " ; ", cell)
     return "".join(p if i % 2 else re.sub(r"[\[\]]", "", p)
-                   for i, p in enumerate(re.split(r"(\"[^\"]*\")", cell)))
+                   for i, p in enumerate(
+                       re.split(r"(\"(?:[^\"]|\"\")*\")", cell)))
 
 
 def shown_arguments(text, pattern):
-    """[argument count] for each written-out use of `pattern` in `text`."""
-    return [count_arguments(text[m.end():]) for m in _SPELLING.finditer(text)
-            if is_form_of(m.group(0), pattern)]
+    """[argument count, or None if unreadable] for each written-out use of
+    `pattern` in `text`. Every command's arguments are stepped over, so a
+    header inside a quoted argument is not taken for a command."""
+    out, pos = [], 0
+    while True:
+        m = _SPELLING.search(text, pos)
+        if not m:
+            return out
+        pos, ours = m.end(), is_form_of(m.group(1), pattern)
+        if ours or ":" in m.group(0) or "*" in m.group(0):
+            n, pos, readable = read_arguments(text, pos)
+            if ours:
+                out.append(n if readable else None)
 
 
 def load_argument_waivers(path):
@@ -1171,7 +1196,7 @@ def load_argument_waivers(path):
 
 
 def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
-    """(missing, too_many, undeclared, placeholders, stale).
+    """(missing, too_many, undeclared, placeholders, stale, unreadable).
 
     missing      [(pattern, shown, maximum)] -- shown is the most any row shows
     too_many     [(written command, shown, maximum)] -- an Example the firmware
@@ -1179,8 +1204,9 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
     undeclared   [pattern] live, no SCPI_MAXP, and not a placeholder: UNCHECKED
     placeholders [pattern] SCPI_NotImplemented rows, which read nothing
     stale        [pattern] waivers that no longer describe the gap they name
+    unreadable   [written command] an Example whose arguments cannot be counted
     """
-    shown, too_many = {}, set()
+    shown, too_many, unreadable = {}, set(), set()
     for cmd, row, hdr in _iter_command_rows(wiki_dir):
         # The FIRST accepting registration is the one libscpi dispatches to.
         hit = next((x for x in maxima if is_form_of(cmd, x[0])), None)
@@ -1194,7 +1220,10 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
             else:
                 texts, example = re.findall(r"`([^`]+)`", _plain(cell)), False
             for n in (k for t in texts for k in shown_arguments(t, pat)):
-                if n <= most:
+                if n is None:
+                    if example:
+                        unreadable.add(cmd)
+                elif n <= most:
                     best = max(best, n)
                 elif example:
                     too_many.add((cmd, n, most))
@@ -1215,12 +1244,12 @@ def argument_drift(maxima, wiki_dir, waivers, allow=frozenset()):
                 missing.append((pat, shown[pat], most))
     stale = sorted(set(waivers) - used - {p for p, _s, _m in missing})
     return (sorted(set(missing)), sorted(too_many), sorted(set(undeclared)),
-            sorted(set(placeholders)), stale)
+            sorted(set(placeholders)), stale, sorted(unreadable))
 
 
 def print_argument_drift(drift, waiver_path, scheduled):
     """Print argument_drift()'s result; return True if it must fail the run."""
-    missing, too_many, undeclared, placeholders, stale = drift
+    missing, too_many, undeclared, placeholders, stale, unreadable = drift
     print(f"no declared maximum      : {len(placeholders)} placeholder(s) "
           f"({PLACEHOLDER_CALLBACK}), arguments not checked")
     for pat in placeholders:
@@ -1242,6 +1271,13 @@ def print_argument_drift(drift, waiver_path, scheduled):
         print("\n  Write a use that shows it: in the Example cell, or in the")
         print("  text as `CMD <a>[,<b>]` in backticks. If the callback reads it")
         print(f"  only to refuse it, waive it with a reason in {waiver_path}.")
+    if unreadable:
+        print(f"\n::error::{len(unreadable)} wiki example(s) have arguments "
+              f"this check cannot read, so it cannot count them:")
+        for cmd in unreadable:
+            print(f"    {cmd}")
+        print("\n  Write them as the device takes them: quote strings, and")
+        print("  put nothing but arguments after a comma.")
     # Ordering, as for ghosts in main(): the wiki is pushed before the PR that
     # adds an argument (or drops a waiver) merges, so on main both of these can
     # be the process working. A scheduled run only warns.
@@ -1256,7 +1292,7 @@ def print_argument_drift(drift, waiver_path, scheduled):
               f"match; remove or correct them:")
         for pat in stale:
             print(f"    {pat}")
-    return bool(missing or undeclared
+    return bool(missing or undeclared or unreadable
                 or ((too_many or stale) and not scheduled))
 
 
@@ -2344,6 +2380,31 @@ def _self_test_arguments():
          "... and a refused use documents nothing"),
         (real % 1, "x", cmd + ' "a,1,B"', "", [], 0, "!" + over,
          "a comma inside quotes separates nothing"),
+        (real % 1, "x", cmd + ' "a""b",1,2', "", [], 1, over,
+         "a doubled quote does not end the string"),
+        (real % 1, "x", cmd + " 'a''b',1", "", [], 1, over,
+         "... nor does a doubled single quote"),
+        (real % 2, "x", cmd + " 0,-.5", "", [], 0, "!" + miss,
+         "a signed fraction is a number"),
+        (real % 2, "x", cmd + " 0,-.5,1", "", [], 1, over,
+         "... and does not stop the count"),
+        (real % 1, "`SYST:DEV:NAME <a>`", ":" + cmd + " 1,2", "", [], 1, over,
+         "a header with the root colon"),
+        (real % 1, "x", cmd + ' "SYST:DEV:NAME 1,2"', "", [], 0, "!" + over,
+         "a command inside a quoted argument is not a use"),
+        (real % 1, "x", 'SYST:OTHer "SYST:DEV:NAME 1"', "", [], 1, miss,
+         "... nor inside another command's argument"),
+        (real % 0, "x", cmd + " on", "", [], 1, over, "a lower-case mnemonic"),
+        (real % 2, "`SYST:DEV:NAME <a>,<b>`", cmd + " 1,@b", "", [], 1,
+         "cannot read", "an unreadable argument fails, it is not dropped"),
+        (real % 2, "`SYST:DEV:NAME <a>,<b>`", cmd + " @a,2", "", [], 1,
+         "cannot read", "... in first position too"),
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + " 10 ms,2", "", [], 1,
+         "cannot read", "... nor is one behind a unit"),
+        (real % 1, "`SYST:DEV:NAME <a>`", cmd + '"a",2', "", [], 1,
+         "cannot read", "... nor one with no space after the header"),
+        (real % 1, "x", cmd + " 1 sets it, then wait", "", [], 0,
+         "!cannot read", "prose with a comma is not an argument"),
         (real % 1, "x", cmd + " turns it on", "", [], 1, miss,
          "a lower-case word is prose"),
         (real % 1, "x", cmd + "<br>" + cmd + " ON", "", [], 0, "!" + miss,
@@ -2836,7 +2897,7 @@ def main():
     args_fatal = print_argument_drift(arg_drift, args.arg_waivers,
                                       args.ghosts_warn_only)
     args_clean = not (arg_drift[0] or arg_drift[1] or arg_drift[2]
-                      or arg_drift[4])      # [3], placeholders, is information
+                      or arg_drift[4] or arg_drift[5])  # [3] is information
 
     fatal_ghosts = ghosts and not args.ghosts_warn_only
     if (not undocumented and not ghosts and not style_violated
