@@ -9120,12 +9120,13 @@ $(RECVPEND1410_BIN): test_1410_accept_recv_pending.c test_framework.h $(HIF881_D
 # build fails: a test that compiles against nothing must not pass.
 WIFI881_BIN := run_881_wifi_tests
 WIFI881_GEN := gen_881_wifi_reset.h
-IPERF2_SRC  := ../../firmware/src/services/wifi_services/iperf2/iperf2.c
+# IPERF2_SRC is defined with the #1506 recipe, earlier in this file.
 WIFI881_FNS := 'static bool ArmHardResetLocked(void) {' \
                'static hard_reset_result_t HardResetImpl(void) {' \
                'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
-               'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {'
-IPERF881_FNS := 'static void MaybeAutoReset(void) {' 'void Iperf2_Stop(void) {'
+               'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {' \
+               'static void ReleaseHardResetDeinit(void) {'
+IPERF881_FNS := 'static void MaybeAutoReset(void) {' 'static void EndSession(void) {' 'void Iperf2_Stop(void) {'
 $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_SRC) $(RECIPES)
 	@rm -f $(WIFI881_GEN); \
 	 splice() { src=$$1; f=$$2; \

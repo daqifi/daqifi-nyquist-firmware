@@ -72,6 +72,10 @@ typedef enum {
     HARD_RESET_QUEUE_FAILED,
 } hard_reset_result_t;
 static hard_reset_result_t HardResetImpl(void);
+/* #1506: the owed-DEINIT accounting the arm and the send-failure paths use. */
+static volatile uint32_t gHardResetDeinitsOwed;
+static volatile TickType_t gHardResetArmTick;
+static void ReleaseHardResetDeinit(void);
 
 /* iperf2.c's side. */
 enum { IPERF2_MODE_IDLE, IPERF2_MODE_ACTIVE };
@@ -90,6 +94,9 @@ static void ResetContext(void) { gCtx.mode = IPERF2_MODE_IDLE; }
 
 void Iperf2_Stop(void);
 static void MaybeAutoReset(void);
+/* #1506: the real EndSession() is spliced too; Iperf2_Stop() ends through it. */
+static volatile uint32_t gEndInFlight;
+static void EndSession(void);
 bool wifi_manager_HardReset(void);
 
 #include "gen_881_wifi_reset.h"
@@ -107,6 +114,8 @@ static void wifi_up(void)
     gCtx.mode = IPERF2_MODE_IDLE;
     gAutoResetOnStop = true;
     gPreemptPowerOff = 0;
+    gHardResetDeinitsOwed = 0;
+    gEndInFlight = 0;
 }
 
 static int reset_armed(void) { return gWifiReinitDeadlineTick != 0; }
