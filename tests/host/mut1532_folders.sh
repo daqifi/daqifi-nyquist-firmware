@@ -50,18 +50,19 @@ mh note_everything '    if (kind != SDPARTSCAN_NONE) {
         d->nameHere = true;' '    if (true) {
         d->nameHere = true;'
 mh note_last_folder_lost 'folder != 0u && folder <= SDNAMEFOLDERS_MAX' 'folder != 0u && folder < SDNAMEFOLDERS_MAX'
-mh note_32_bits '*folders |= ((uint64_t)1u << (folder - 1u));' '*folders |= ((uint32_t)1u << ((folder - 1u) & 31u));'
+mh note_32_bits '*bits |= ((uint64_t)1u << (folder - 1u));' '*bits |= ((uint32_t)1u << ((folder - 1u) & 31u));'
 mh plain_slash "|| strchr(name, '/') != NULL
             || SdManifest_PathHasNonAscii" "|| SdManifest_PathHasNonAscii"
 mh plain_nonascii 'SdManifest_PathHasNonAscii(name) || SdManifest_PathHasAliasRisk(name)' 'SdManifest_PathHasAliasRisk(name)'
 mh plain_tilde 'SdManifest_PathHasNonAscii(name) || SdManifest_PathHasAliasRisk(name)' 'SdManifest_PathHasNonAscii(name)'
 mh plain_space "return last != ' ' && last != '.';" "return last != '.';"
 mh plain_dot "return last != ' ' && last != '.';" "return last != ' ';"
-mh set_keeps_old '                                     const char *name, uint64_t folders) {
-    SdNameFolders_Clear(l);' '                                     const char *name, uint64_t folders) {'
+mh set_keeps_old '                                     const char *name, const SdFolderBits *bits) {
+    SdNameFolders_Clear(l);' '                                     const char *name, const SdFolderBits *bits) {'
 mh set_long_dir 'strlen(dir) >= SDNAMEFOLDERS_TEXT || ' ''
 mh set_long_name ' || strlen(name) >= SDNAMEFOLDERS_TEXT' ''
-mh set_no_folders '    l->folders = folders;' '    l->folders = 0u;'
+mh set_no_named '    l->bits = *bits;' '    l->bits.missing = bits->missing;'
+mh set_no_missing '    l->bits = *bits;' '    l->bits.named = bits->named;'
 mh probe_ignores_valid 'if (!l->valid || part == 0u' 'if (part == 0u'
 mh probe_first_open 'if (!l->valid || part == 0u || ' 'if (!l->valid || '
 mh probe_current ' || folder == current
@@ -69,7 +70,10 @@ mh probe_current ' || folder == current
 '
 mh probe_dir '            || strcmp(dir, l->dir) != 0 || strcmp(name, l->name) != 0) {' '            || strcmp(name, l->name) != 0) {'
 mh probe_name '            || strcmp(dir, l->dir) != 0 || strcmp(name, l->name) != 0) {' '            || strcmp(dir, l->dir) != 0) {'
-mh probe_bit 'return ((l->folders >> (folder - 1u)) & 1u) != 0u;' 'return ((l->folders >> (folder & 63u)) & 1u) != 0u;'
+mh probe_bit 'return ((l->bits.named >> (folder - 1u)) & 1u) != 0u' 'return ((l->bits.named >> (folder & 63u)) & 1u) != 0u'
+mh missing_bit 'if (((l->bits.missing >> (folder - 1u)) & 1u) != 0u) {' 'if (((l->bits.missing >> (folder & 63u)) & 1u) != 0u) {'
+mh missing_steps_over '        return SDFOLDER_END;' '        return SDFOLDER_SKIP;'
+mh skip_ends '                                                         : SDFOLDER_SKIP;' '                                                         : SDFOLDER_END;'
 
 ms no_clear_at_first_open '                     * whichever path below runs. */
                     SdNameFolders_Clear(&gSDCardData.nameFolders);' '                     * whichever path below runs. */'
@@ -82,9 +86,15 @@ ms set_uncommitted '        if (committed) {
             /* Same scan' '        if (true) {
             /* Same scan'
 ms scan_not_noted '        if (d.nameHere) {' '        if (d.nameHere && false) {'
-ms skip_ends_search '                                                     (unsigned)probe)) {
-                            continue;' '                                                     (unsigned)probe)) {
+ms gap_not_noted '            SdNameFolders_Note(&folders->missing, (unsigned)b);' '            (void)0;'
+ms no_directory_not_noted '                folders->missing = UINT64_MAX;' '                (void)0;'
+ms skip_ends_search '                        if (ask == SDFOLDER_SKIP) {
+                            continue;' '                        if (ask == SDFOLDER_SKIP) {
                             break;'
+ms end_only_skips '                        if (ask == SDFOLDER_END) {
+                            break;' '                        if (ask == SDFOLDER_END) {
+                            continue;'
+ms jumps_a_folder 'gSDCardData.curBucket + 1u);' 'gSDCardData.curBucket + 2u);'
 ms altname_not_fed '            SdPartScan_DirFeed(d, q, st.altname, isDir);' '            (void)0;'
 echo "killed $pass, not killed $fail"
 [ "$fail" -eq 0 ]

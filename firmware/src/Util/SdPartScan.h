@@ -463,15 +463,34 @@ static inline bool SdPartScan_ReadPastAbsent(unsigned bucket) {
  * START scan has already read every name, so it records the folders that hold
  * any name of this family, and a file change visits only those.
  *
- * It is a shortcut and nothing else: whenever it is not certain, MustProbe
- * answers true and the full search runs as before. It belongs to one session
+ * The search also ends at the first folder that does not exist, so the scan
+ * records the missing ones too. A folder past the current one that was missing
+ * at START is missing still: during a session only sd_EnterBucket creates
+ * folders, one after the other, and the current folder moves with it. Without
+ * this the shortcut would step over a gap (folders deleted on a PC) into a
+ * folder the full search never reaches.
+ *
+ * It is a shortcut and nothing else: whenever it is not certain, Ask answers
+ * SEARCH and the full search runs as before. It belongs to one session
  * (the manager clears it at every first open and every unmount) and to one
  * directory and name, which are compared at each use. */
 #define SDNAMEFOLDERS_TEXT 41u    /* a configured name or directory + NUL */
 #define SDNAMEFOLDERS_MAX  64u    /* one bit per folder P001..P064 */
 
+/* One scan's answer. Bit (n - 1) is folder n. */
 typedef struct {
-    uint64_t folders;                 /* bit (n - 1): folder n holds a name */
+    uint64_t named;                   /* holds a name of the family */
+    uint64_t missing;                 /* does not exist */
+} SdFolderBits;
+
+typedef enum {
+    SDFOLDER_SEARCH = 0,              /* look for the name in it */
+    SDFOLDER_SKIP,                    /* it exists and cannot hold the name */
+    SDFOLDER_END                      /* it does not exist: the search is over */
+} SdFolderAsk;
+
+typedef struct {
+    SdFolderBits bits;
     bool valid;
     char dir[SDNAMEFOLDERS_TEXT];
     char name[SDNAMEFOLDERS_TEXT];
@@ -483,9 +502,9 @@ static inline void SdNameFolders_Clear(SdNameFolders *l) {
 
 /* Folder 0 is the configured directory. It is never listed: the search starts
  * at the current folder, which is always visited. */
-static inline void SdNameFolders_Note(uint64_t *folders, unsigned folder) {
+static inline void SdNameFolders_Note(uint64_t *bits, unsigned folder) {
     if (folder != 0u && folder <= SDNAMEFOLDERS_MAX) {
-        *folders |= ((uint64_t)1u << (folder - 1u));
+        *bits |= ((uint64_t)1u << (folder - 1u));
     }
 }
 
@@ -505,7 +524,7 @@ static inline bool SdNameFolders_NameIsPlain(const char *name) {
 
 /* Only after a scan that read every existing folder to its end. */
 static inline void SdNameFolders_Set(SdNameFolders *l, const char *dir,
-                                     const char *name, uint64_t folders) {
+                                     const char *name, const SdFolderBits *bits) {
     SdNameFolders_Clear(l);
     if (dir == NULL || !SdNameFolders_NameIsPlain(name)
             || strlen(dir) >= SDNAMEFOLDERS_TEXT || strlen(name) >= SDNAMEFOLDERS_TEXT) {
@@ -513,23 +532,27 @@ static inline void SdNameFolders_Set(SdNameFolders *l, const char *dir,
     }
     memcpy(l->dir, dir, strlen(dir) + 1u);
     memcpy(l->name, name, strlen(name) + 1u);
-    l->folders = folders;
+    l->bits = *bits;
     l->valid = true;
 }
 
-/* Must the search visit `folder`? False only when the list is this session's,
- * for this directory and name, this is a file change (`part` != 0), and the
- * scan found no name of the family there. */
-static inline bool SdNameFolders_MustProbe(const SdNameFolders *l, const char *dir,
-                                           const char *name, uint32_t part,
-                                           unsigned current, unsigned folder) {
+/* What does the search do with `folder`? Anything but SEARCH only when the
+ * list is this session's, for this directory and name, and this is a file
+ * change (`part` != 0). `folder` is never below `current`. */
+static inline SdFolderAsk SdNameFolders_Ask(const SdNameFolders *l, const char *dir,
+                                            const char *name, uint32_t part,
+                                            unsigned current, unsigned folder) {
     if (!l->valid || part == 0u || folder == current
             || folder == 0u || folder > SDNAMEFOLDERS_MAX
             || dir == NULL || name == NULL
             || strcmp(dir, l->dir) != 0 || strcmp(name, l->name) != 0) {
-        return true;
+        return SDFOLDER_SEARCH;
     }
-    return ((l->folders >> (folder - 1u)) & 1u) != 0u;
+    if (((l->bits.missing >> (folder - 1u)) & 1u) != 0u) {
+        return SDFOLDER_END;
+    }
+    return ((l->bits.named >> (folder - 1u)) & 1u) != 0u ? SDFOLDER_SEARCH
+                                                         : SDFOLDER_SKIP;
 }
 
 /* ---- the ",1" foreign-part test at the truncating open ------------------ */

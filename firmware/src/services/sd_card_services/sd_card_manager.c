@@ -3751,14 +3751,15 @@ static __attribute__((noinline)) SdDefName_Stat sd_PartScanDir(
  * reason; an absent index costs one failed directory open, once per session.
  * Returns FAULT, or PRESENT when every directory that exists was read (or
  * *foreign is set, which refuses START).
- * *folders: the buckets holding any name of the family (#1532). */
+ * *folders: the buckets holding any name of the family, and the absent ones
+ * (#1532). */
 static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *masks,
-                                  bool *foreign, uint64_t *folders) {
+                                  bool *foreign, SdFolderBits *folders) {
     char *dirPath = gSDCardData.filePath;
     masks->part = 0u;
     masks->base = 0u;
     *foreign = false;
-    *folders = 0u;
+    memset(folders, 0, sizeof(*folders));
     SdPartScan_Home home;           /* (i)'s carry: see SdPartScan_Home */
     memset(&home, 0, sizeof(home));
     for (uint32_t b = 0u; b <= SD_CARD_MANAGER_MAX_BUCKET; b++) {
@@ -3777,13 +3778,15 @@ static SdDefName_Stat sd_PartScan(const SdPartScan_Query *q, SdPartScan_Masks *m
         }
         if (s == SDDEFNAME_STAT_ABSENT) {
             if (!SdPartScan_ReadPastAbsent(b)) {
+                folders->missing = UINT64_MAX;   /* #1532: not one of them */
                 break;          /* no configured directory: no bucket under it */
             }
+            SdNameFolders_Note(&folders->missing, (unsigned)b);
             continue;           /* a gap: later buckets may still exist */
         }
         *masks = d.masks;
         if (d.nameHere) {
-            SdNameFolders_Note(folders, (unsigned)b);
+            SdNameFolders_Note(&folders->named, (unsigned)b);
         }
         /* No stat runs under an open directory handle: the read closed it. */
         const SdPartScan_DirVerdict v = SdPartScan_DirFinish(
@@ -3857,7 +3860,7 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
     }
     SdPartScan_Masks masks = { 0u, 0u };
     bool foreign = false;
-    uint64_t folders = 0u;
+    SdFolderBits folders;
     if (sd_PartScan(&q, &masks, &foreign, &folders) == SDDEFNAME_STAT_FAULT) {
         LOG_E("[SD] #1367 '%.40s' part names unverifiable - refusing", base);
         return SD_REFUSE_TARGET_UNREADABLE;
@@ -3867,7 +3870,7 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
      * runs. Rebound below when the walk moves the name. */
     if (!foreign) {
         SdNameFolders_Set(&gSDCardData.nameFolders, gpSDCardSettings->directory,
-                          base, folders);
+                          base, &folders);
     }
     if (granted) {
         return foreign ? SD_REFUSE_FOREIGN_PART : SD_REFUSE_NONE;
@@ -3927,7 +3930,7 @@ static SdWriteRefuseReason sd_ChooseSessionName(SdName_Mode mode) {
         if (committed) {
             /* Same scan: it covers every candidate of the walk. */
             SdNameFolders_Set(&gSDCardData.nameFolders,
-                              gpSDCardSettings->directory, chosen, folders);
+                              gpSDCardSettings->directory, chosen, &folders);
         }
         if (committed && tried > 1u) {
             LOG_I("[SD] #1367 '%.40s' taken - logging as '%.40s'", base, chosen);
@@ -6322,13 +6325,18 @@ void sd_card_manager_ProcessState() {
                          * a read of the whole folder, deleted entries
                          * included, and over ~20 folders that outlasts the SD
                          * buffer. A skipped folder is not asked whether it is
-                         * readable either; the ones visited still refuse. */
-                        if (!SdNameFolders_MustProbe(&gSDCardData.nameFolders,
-                                                     gpSDCardSettings->directory,
-                                                     gpSDCardSettings->file,
-                                                     gSDCardData.fileCounter,
-                                                     (unsigned)gSDCardData.curBucket,
-                                                     (unsigned)probe)) {
+                         * readable either; the ones visited still refuse. A
+                         * folder that does not exist ends the search, as the
+                         * check below does. */
+                        const SdFolderAsk ask = SdNameFolders_Ask(
+                                &gSDCardData.nameFolders,
+                                gpSDCardSettings->directory,
+                                gpSDCardSettings->file, gSDCardData.fileCounter,
+                                (unsigned)gSDCardData.curBucket, (unsigned)probe);
+                        if (ask == SDFOLDER_END) {
+                            break;
+                        }
+                        if (ask == SDFOLDER_SKIP) {
                             continue;
                         }
                         if (!sd_BuildBucketPath(probePath, sizeof(probePath),

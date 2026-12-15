@@ -1,7 +1,9 @@
 /* #1532: the list of folders a file change must search.
  *
  * The one dangerous error is a folder that is NOT listed although the card
- * would find one of the session's names in it. So the judge here is the card
+ * would find one of the session's names in it, or the other way round, a folder
+ * that is searched although main's search never gets there (section 6). For
+ * the first, the judge here is the card
  * driver itself: the REAL ff.c, on a RAM disk, answers f_stat for every name a
  * session can ask for, and every hit must be in a listed folder. The entries
  * are fed to the REAL SdPartScan_DirFeed the way sd_PartScanDir feeds them
@@ -74,16 +76,20 @@ static void split(const char *base, SdPartScan_Query *q) {
     q->ext = (dot != NULL) ? dot : "";
     q->maxCand = MAXCAND;
 }
-static uint64_t scan(const char *base) {
+static bool looks_in(const SdNameFolders *l, const char *dir, const char *name,
+                     uint32_t part, unsigned cur, unsigned folder) {
+    return SdNameFolders_Ask(l, dir, name, part, cur, folder) == SDFOLDER_SEARCH;
+}
+static SdFolderBits scan_bits(const char *base) {
     SdPartScan_Query q;
     split(base, &q);
-    uint64_t folders = 0u;
+    SdFolderBits folders = { 0u, 0u };
     SdPartScan_Masks m = { 0u, 0u };
     for (unsigned b = 0u; b <= 64u; b++) {
         char dir[32];
         if (b == 0u) { strcpy(dir, "D"); } else { snprintf(dir, sizeof(dir), "D/P%03u", b); }
         DIR dh;
-        if (f_opendir(&dh, dir) != FR_OK) { continue; }
+        if (f_opendir(&dh, dir) != FR_OK) { SdNameFolders_Note(&folders.missing, b); continue; }
         SdPartScan_Dir d;
         SdPartScan_DirBegin(&d, m, b != 0u);
         FILINFO st;
@@ -101,9 +107,14 @@ static uint64_t scan(const char *base) {
         }
         (void)f_closedir(&dh);
         m = d.masks;
-        if (d.nameHere) { SdNameFolders_Note(&folders, b); }
+        if (d.nameHere) { SdNameFolders_Note(&folders.named, b); }
     }
     return folders;
+}
+static uint64_t scan(const char *base) { return scan_bits(base).named; }
+static void set(SdNameFolders *l, const char *dir, const char *name, uint64_t named) {
+    const SdFolderBits bits = { named, 0u };
+    SdNameFolders_Set(l, dir, name, &bits);
 }
 
 /* "<stem>[_NNN]<ext>", the walk's candidate k, as a session name. */
@@ -118,13 +129,13 @@ static unsigned hits, misses;
 static void judge(const char *base, const uint32_t *parts, unsigned nParts) {
     SdPartScan_Query q;
     split(base, &q);
-    const uint64_t folders = scan(base);
+    const SdFolderBits folders = scan_bits(base);
     for (unsigned k = 0u; k < MAXCAND; k++) {
         char name[80];
         cand_name(name, sizeof(name), &q, k);
         if (strlen(name) >= SDNAMEFOLDERS_TEXT) { continue; }
         SdNameFolders l;
-        SdNameFolders_Set(&l, "D", name, folders);
+        SdNameFolders_Set(&l, "D", name, &folders);
         SdPartScan_Query s;
         split(name, &s);
         for (unsigned b = 1u; b <= 64u; b++) {
@@ -137,7 +148,7 @@ static void judge(const char *base, const uint32_t *parts, unsigned nParts) {
                          (unsigned)parts[i], s.ext);
                 if (!card_finds(path)) { continue; }
                 hits++;
-                if (!SdNameFolders_MustProbe(&l, "D", name, parts[i], 0u, b)) {
+                if (!looks_in(&l, "D", name, parts[i], 0u, b)) {
                     misses++;
                     printf("    the card finds '%s' and the list leaves it out\n", path);
                 }
@@ -241,10 +252,10 @@ TEST(emptied_and_unrelated_folders_are_skipped) {
     }
     ASSERT_EQ(scan("exp.csv"), 1u << 6);
     SdNameFolders l;
-    SdNameFolders_Set(&l, "D", "exp.csv", scan("exp.csv"));
+    set(&l, "D", "exp.csv", scan("exp.csv"));
     unsigned visited = 0u;
     for (unsigned b = 0u; b <= 64u; b++) {
-        visited += SdNameFolders_MustProbe(&l, "D", "exp.csv", 3u, 0u, b) ? 1u : 0u;
+        visited += looks_in(&l, "D", "exp.csv", 3u, 0u, b) ? 1u : 0u;
     }
     ASSERT_EQ(visited, 2);      /* the current folder and P007 */
 }
@@ -269,14 +280,14 @@ static unsigned searched(const SdNameFolders *l, const char *dir, const char *na
                          uint32_t part, unsigned cur) {
     unsigned n = 0u;
     for (unsigned b = cur; b <= 64u; b++) {
-        n += SdNameFolders_MustProbe(l, dir, name, part, cur, b) ? 1u : 0u;
+        n += looks_in(l, dir, name, part, cur, b) ? 1u : 0u;
     }
     return n;
 }
 TEST(an_old_list_never_serves_a_new_session) {
     SdNameFolders l;
     memset(&l, 0xA5, sizeof(l));
-    SdNameFolders_Set(&l, "D", "old.csv", 0u);
+    set(&l, "D", "old.csv", 0u);
     ASSERT_EQ(searched(&l, "D", "old.csv", 1u, 0u), 1);
     ASSERT_EQ(searched(&l, "D", "new.csv", 1u, 0u), 65);        /* other name */
     ASSERT_EQ(searched(&l, "D2", "old.csv", 1u, 0u), 65);       /* other directory */
@@ -289,22 +300,22 @@ TEST(an_old_list_never_serves_a_new_session) {
 }
 TEST(a_set_that_fails_leaves_no_list_behind) {
     SdNameFolders l;
-    SdNameFolders_Set(&l, "D", "exp.csv", 0u);
+    set(&l, "D", "exp.csv", 0u);
     ASSERT_TRUE(l.valid);
-    SdNameFolders_Set(&l, "D", "data~1.csv", 0u);
+    set(&l, "D", "data~1.csv", 0u);
     ASSERT_FALSE(l.valid);
     ASSERT_EQ(searched(&l, "D", "exp.csv", 1u, 0u), 65);
 }
 TEST(the_first_open_searches_everything) {
     SdNameFolders l;
-    SdNameFolders_Set(&l, "D", "exp.csv", 0u);
+    set(&l, "D", "exp.csv", 0u);
     ASSERT_EQ(searched(&l, "D", "exp.csv", 0u, 0u), 65);
 }
 TEST(the_current_folder_is_always_searched) {
     SdNameFolders l;
-    SdNameFolders_Set(&l, "D", "exp.csv", 0u);
+    set(&l, "D", "exp.csv", 0u);
     for (unsigned cur = 0u; cur <= 64u; cur++) {
-        ASSERT_TRUE(SdNameFolders_MustProbe(&l, "D", "exp.csv", 5u, cur, cur));
+        ASSERT_TRUE(looks_in(&l, "D", "exp.csv", 5u, cur, cur));
         ASSERT_EQ(searched(&l, "D", "exp.csv", 5u, cur), 1);
     }
 }
@@ -313,9 +324,9 @@ TEST(every_folder_has_its_own_bit) {
         uint64_t f = 0u;
         SdNameFolders_Note(&f, b);
         SdNameFolders l;
-        SdNameFolders_Set(&l, "D", "exp.csv", f);
+        set(&l, "D", "exp.csv", f);
         for (unsigned p = 1u; p <= 64u; p++) {
-            ASSERT_EQ(SdNameFolders_MustProbe(&l, "D", "exp.csv", 1u, 0u, p), p == b);
+            ASSERT_EQ(looks_in(&l, "D", "exp.csv", 1u, 0u, p), p == b);
         }
     }
     uint64_t f = 0u;
@@ -329,7 +340,7 @@ TEST(a_name_the_card_reads_differently_gets_no_list) {
                                       "exp.", "\x82xp.csv", "e\x7Fp.csv" };
     for (unsigned i = 0u; i < sizeof(no) / sizeof(no[0]); i++) {
         SdNameFolders l;
-        SdNameFolders_Set(&l, "D", no[i], 0u);
+        set(&l, "D", no[i], 0u);
         ASSERT_FALSE(l.valid);
     }
     ASSERT_FALSE(SdNameFolders_NameIsPlain(NULL));
@@ -341,14 +352,123 @@ TEST(a_name_the_card_reads_differently_gets_no_list) {
     char longest[42];
     memset(longest, 'a', sizeof(longest));
     longest[41] = '\0';
-    SdNameFolders_Set(&l, "D", longest, 0u);      /* 41: longer than the field */
+    set(&l, "D", longest, 0u);      /* 41: longer than the field */
     ASSERT_FALSE(l.valid);
-    SdNameFolders_Set(&l, longest, "exp.csv", 0u);
+    set(&l, longest, "exp.csv", 0u);
     ASSERT_FALSE(l.valid);
     longest[40] = '\0';
-    SdNameFolders_Set(&l, longest, longest, 0u);
+    set(&l, longest, longest, 0u);
     ASSERT_TRUE(l.valid);
     ASSERT_EQ(searched(&l, longest, longest, 1u, 0u), 1);
+}
+
+/* ---- 6. the search gives main's answer, gaps included ----------------------- */
+/* Main's search ends at the first folder that does not exist. Folders deleted
+ * on a PC leave gaps, and a list that steps over one reaches a folder main
+ * never would: the recording moved there and stopped when that was the last
+ * one and full (#1538 review r2).
+ *
+ * So both searches run on the same model card, for EVERY combination of these
+ * folder states over six folders and the configured directory, from every
+ * current folder, for four file changes in a row, so folders the recording
+ * creates itself are covered as well. A folder is full with two files here. */
+#define GF 6u                           /* numbered folders; past the last: refused */
+#define GFULL 2u
+typedef enum { G_MISSING = 0, G_EMPTY, G_FULL, G_PART1, G_PART1_FULL, G_PART2, G_STATES } GState;
+typedef struct { bool there[GF + 1u]; unsigned files[GF + 1u]; uint32_t parts[GF + 1u]; } GCard;
+
+static void g_put(GCard *c, unsigned f, GState s) {
+    c->there[f] = (s != G_MISSING);
+    c->files[f] = (s == G_FULL || s == G_PART1_FULL) ? 2u
+                : (s == G_PART1 || s == G_PART2) ? 1u : 0u;
+    c->parts[f] = (s == G_PART1 || s == G_PART1_FULL) ? 2u : (s == G_PART2) ? 4u : 0u;
+}
+/* One file change, in the order of the open step. `l` NULL: main's search.
+ * Returns the folder the part goes to, or -1 when the recording is refused. */
+static int g_change(GCard *c, unsigned *cur, uint32_t part, const SdNameFolders *l) {
+    bool reopen = false;
+    for (unsigned probe = *cur; probe <= GF; probe++) {
+        if (l != NULL) {
+            const SdFolderAsk ask = SdNameFolders_Ask(l, "D", "exp.csv", part, *cur, probe);
+            if (ask == SDFOLDER_END) { break; }
+            if (ask == SDFOLDER_SKIP) { continue; }
+        }
+        if (probe != *cur && !c->there[probe]) { break; }
+        if ((c->parts[probe] & (1u << part)) != 0u) { reopen = true; *cur = probe; break; }
+    }
+    while (!reopen && c->files[*cur] >= GFULL) {
+        if (*cur >= GF) { return -1; }
+        (*cur)++;
+        c->there[*cur] = true;
+    }
+    if (!reopen) { c->files[*cur]++; c->parts[*cur] |= 1u << part; }
+    return (int)*cur;
+}
+static void g_list(SdNameFolders *l, const GCard *c) {
+    SdFolderBits bits = { 0u, 0u };
+    for (unsigned f = 1u; f <= SDNAMEFOLDERS_MAX; f++) {
+        if (f > GF || !c->there[f]) { SdNameFolders_Note(&bits.missing, f); }
+        else if (c->parts[f] != 0u) { SdNameFolders_Note(&bits.named, f); }
+    }
+    SdNameFolders_Set(l, "D", "exp.csv", &bits);
+}
+TEST(every_layout_of_six_folders_gets_mains_answer) {
+    unsigned long runs = 0u, differ = 0u, refused = 0u, gaps = 0u;
+    for (unsigned layout = 0u; layout < 46656u * 3u; layout++) {   /* 6^6, and the directory */
+        GCard card;
+        static const GState home[3] = { G_EMPTY, G_FULL, G_PART1 };
+        g_put(&card, 0u, home[layout / 46656u]);
+        unsigned r = layout % 46656u;
+        bool gap = false;
+        for (unsigned f = 1u; f <= GF; f++) {
+            g_put(&card, f, (GState)(r % G_STATES));
+            r /= G_STATES;
+            gap = gap || (f > 1u && card.there[f] && !card.there[f - 1u]);
+        }
+        SdNameFolders l;
+        g_list(&l, &card);
+        for (unsigned from = 0u; from <= GF; from++) {
+            if (!card.there[from]) { continue; }
+            GCard a = card, b = card;
+            unsigned curA = from, curB = from;
+            /* from 0: the session's first open comes first, as in a recording */
+            for (uint32_t part = (from == 0u) ? 0u : 1u; part <= 4u; part++) {
+                const int m = g_change(&a, &curA, part, NULL);
+                const int n = g_change(&b, &curB, part, &l);
+                if (m != n) {
+                    if (differ++ == 0u) {
+                        printf("    layout %u from %u part %u: main %d, with the list %d\n",
+                               layout, from, (unsigned)part, m, n);
+                    }
+                    break;
+                }
+                if (m < 0) { refused++; break; }
+            }
+            runs++;
+            gaps += gap ? 1u : 0u;
+        }
+    }
+    printf("  searches compared with main: %lu recordings, %lu with a gap, %lu refused\n",
+           runs, gaps, refused);
+    ASSERT_EQ(differ, 0);
+    ASSERT_TRUE(runs > 400000u && gaps > 100000u && refused > 1000u);
+}
+/* The reviewer's card, with the real reader: only P064 exists, full, and it
+ * holds an old part 1. Main ends at P001, so the part goes to the directory. */
+TEST(a_gap_ends_the_search_on_the_real_card) {
+    card_format();
+    must(f_mkdir("D"), "D");
+    must(f_mkdir("D/P064"), "D/P064");
+    touch("D/P064/exp-1.csv");
+    const SdFolderBits bits = scan_bits("exp.csv");
+    ASSERT_TRUE(bits.named == ((uint64_t)1u << 63));
+    ASSERT_TRUE(bits.missing == UINT64_MAX >> 1);
+    SdNameFolders l;
+    SdNameFolders_Set(&l, "D", "exp.csv", &bits);
+    ASSERT_EQ(SdNameFolders_Ask(&l, "D", "exp.csv", 1u, 0u, 0u), SDFOLDER_SEARCH);
+    ASSERT_EQ(SdNameFolders_Ask(&l, "D", "exp.csv", 1u, 0u, 1u), SDFOLDER_END);
+    ASSERT_EQ(SdNameFolders_Ask(&l, "D", "exp.csv", 1u, 63u, 64u), SDFOLDER_SEARCH);
+    ASSERT_EQ(SdNameFolders_Ask(&l, "D", "exp.csv", 0u, 0u, 1u), SDFOLDER_SEARCH);
 }
 
 int main(void) {
@@ -362,6 +482,8 @@ int main(void) {
     RUN(the_current_folder_is_always_searched);
     RUN(every_folder_has_its_own_bit);
     RUN(a_name_the_card_reads_differently_gets_no_list);
+    RUN(every_layout_of_six_folders_gets_mains_answer);
+    RUN(a_gap_ends_the_search_on_the_real_card);
     printf("  names the card found: %u, left out by the list: %u\n", hits, misses);
     return TEST_SUMMARY();
 }
