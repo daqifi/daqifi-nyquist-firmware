@@ -3620,12 +3620,14 @@ static scpi_result_t SCPI_RunThroughputBench(scpi_t * context) {
 #define FIND_SOAK_MIN_HZ        100u    // absolute floor — below this, report NO_CLEAN_SOAK
 
 /* #1492: a TCP-issued sweep ends once the WiFi module has held data for this
- * long with no byte confirmed. The connection generation alone misses a client
- * that sent another command mid-sweep and then left: that command completes the
- * only armed receive and stays unread while the sweep holds WifiTask, so no
- * receive is left to report the disconnect. 10 s is about three times the
- * longest gap between confirmations measured over a healthy sweep (under
- * 3.3 s, one board, one good link). */
+ * long with no byte confirmed. The connection generation alone misses two
+ * clients. One sent another command mid-sweep and then left: that command
+ * completes the only armed receive and stays unread while the sweep holds
+ * WifiTask, so no receive is left to report the disconnect, and the generation
+ * moves only if a new client arrives on the same socket number and is adopted
+ * (wifi_tcp_server_AdmitAccepted). The other stays connected and stops reading.
+ * 10 s is about three times the longest gap between confirmations measured over
+ * a healthy sweep (under 3.3 s, one board, one good link). */
 #define FIND_LINK_STALL_MS      10000u
 
 /* BEGIN #1492 stall clock -- compiled as is by tests/host/test_1492_stall_clock.c.
