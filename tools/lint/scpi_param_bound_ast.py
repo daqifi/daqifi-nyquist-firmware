@@ -36,9 +36,14 @@ WHERE THE PREPROCESSOR COMES FROM. CI has no XC32, so CI runs the HOST
     and every __*_TYPE__ are XC32's;
   - tools/lint/scpi_param_bound_cpp/include/ -- parse-level stand-ins for
     XC32's system headers (see _xc32_stub.h for what they hold and why).
+    Every macro they define is XC32's own: xc32_macros.txt has XC32's side,
+    from --regen-predefs, and each run compares the two. They declare no
+    function, so a macro they leave out shows up as a call to an undeclared
+    name, and such a call may not have a read or a context in its operand.
 The firmware's own headers -- every macro SCPI code can invoke -- are the real
-ones. `--xc32` re-runs everything on XC32's own preprocessor output and
-requires identical per-row bounds; each PR that changes this lint quotes it.
+ones. `--xc32` re-runs everything on XC32's own preprocessor output, requires
+identical per-row bounds and checks xc32_macros.txt against XC32's headers;
+each PR that changes this lint quotes it.
 
 SCOPE OF THE PARSE. Parsing all ~280 units costs minutes, and almost none can
 matter: a unit can define, call or take the address of a reader only if its
@@ -46,7 +51,9 @@ preprocessed text NAMES one. So the units parsed are those naming
 SCPI_Parameter, scpi_t, a command-table token or raw program data, then, to a
 fixed point, any unit naming a reader found so far or a function a context is
 handed to. A unit never parsed names none of those; that is checked, not
-assumed (it is the fixed point's exit condition).
+assumed (it is the fixed point's exit condition). Its #ifs are still checked
+against variants.txt: with a hook off it may name none of them only because
+the hook is off (drift_problems).
 
 OUT OF SCOPE. The check stops honest mistakes; these are not looked for:
   - reaching a callback by type punning or pointer arithmetic that never names
@@ -96,6 +103,7 @@ CPP_DIR = os.path.join(HERE, "scpi_param_bound_cpp")
 STUB_INC = os.path.join(CPP_DIR, "include")
 PREDEFS = os.path.join(CPP_DIR, "predefs.h")
 VARIANTS = os.path.join(CPP_DIR, "variants.txt")
+XC32_MACROS = os.path.join(CPP_DIR, "xc32_macros.txt")
 PROJECT = os.path.join(REPO, "firmware", "daqifi.X")
 CONFIG_XML = os.path.join(PROJECT, "nbproject", "configurations.xml")
 GATE_H = rx.GATE_H
@@ -106,6 +114,10 @@ DISPATCHER = rx.DISPATCHER
 TABLE_TOKENS = rx.TABLE_TOKENS
 CTX_INTERFACE_CALLS = rx.CTX_INTERFACE_CALLS
 CTX_LIBC_CALLS = rx.CTX_LIBC_CALLS
+# System names that may take an operand holding a context: real functions in
+# XC32's headers, not macros, so the operand is evaluated once. stub_problems()
+# checks that against XC32's own headers (xc32_macros.txt).
+PLAIN_LIBC = CTX_LIBC_CALLS | {"strlen"}
 RAW_NAME = re.compile(r"^(?:lex_state|programData|cmd_raw|scpiLex_\w+|"
                       r"scpiParser_\w+)$")
 TABLE_NAME = "scpi_commands"
@@ -490,12 +502,29 @@ def _is_fnptr(t, typedefs):
         return False
 
 
+def _is_function(decl):
+    return isinstance(getattr(decl, "type", None), c_ast.FuncDecl)
+
+
+def file_names(ast):
+    """(functions, objects) a unit declares at file scope."""
+    funcs, objs = set(), set()
+    for e in ast.ext:
+        if isinstance(e, c_ast.FuncDef):
+            funcs.add(e.decl.name)
+        elif isinstance(e, c_ast.Decl) and e.name:
+            (funcs if _is_function(e) else objs).add(e.name)
+    return funcs, objs
+
+
 class Func(object):
     """One definition: its parameters and every fact about its body the
     bound needs, in source order (DFS pre-order index)."""
 
-    def __init__(self, unit, node, typedefs):
+    def __init__(self, unit, node, typedefs, names=((), ())):
         self.unit = unit
+        # What its unit declares at file scope: functions, and objects.
+        self.file_funcs, self.file_objs = names
         self.node = node
         self.name = node.decl.name
         self.coord = str(node.decl.coord)
@@ -568,6 +597,21 @@ class Func(object):
         self.ids = [n for n in order if isinstance(n, c_ast.ID)]
         self.calls = [n for n in order if isinstance(n, c_ast.FuncCall)]
         self.fields = [n for n in order if isinstance(n, c_ast.StructRef)]
+        # Declared inside the definition, parameters included: objects, which
+        # hide a file-scope name, and block-scope prototypes.
+        decls = [n for n in order if isinstance(n, c_ast.Decl) and n.name and
+                 n is not self.node.decl]
+        self.objs = [n for n in decls if not _is_function(n)]
+        self.obj_names = {n.name for n in self.objs}
+        self.protos = {n.name for n in decls if _is_function(n)}
+
+    def declares(self, name):
+        return name in self.file_funcs or name in self.protos or \
+            self.hides(name)
+
+    def hides(self, name):
+        """`name` is an object here, so not the function of that name."""
+        return name in self.obj_names or name in self.file_objs
 
     def in_loop(self, n):
         k = self.index[id(n)]
@@ -586,6 +630,16 @@ class Func(object):
 _JUMPS = frozenset("""setjmp _setjmp sigsetjmp __sigsetjmp longjmp _longjmp
     siglongjmp __builtin_setjmp __builtin_longjmp getcontext setcontext
     swapcontext makecontext""".split())
+
+
+def _ids_under(node):
+    out, todo = [], [node]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, c_ast.ID):
+            out.append(n)
+        todo += [c for _n, c in n.children()]
+    return out
 
 
 def _args(call):
@@ -842,8 +896,61 @@ class Graph(object):
                         out.append((c.coord, f.name, "a computed callee"))
         return out
 
+    def name_problems(self, f):
+        """Names that do not mean, in `f`, what the bound takes them to mean.
+
+        An UNDECLARED callee is a system macro the stub headers leave out:
+        they declare no function, and XC32's macro may use its operand twice
+        or not at all, so the operand may hold nothing that reads or could.
+        A HIDDEN function name is an object's, so a call through it, or a
+        reader passed by that name, goes elsewhere. A context that is changed
+        or redeclared may no longer be this command's."""
+        problems = []
+        reads = self.readers | {PRIMITIVE} | f.ctx | f.fnp
+        for c in f.calls:
+            g = _callee_id(c)
+            if g is None or g in PLAIN_LIBC or f.declares(g):
+                continue
+            hit = sorted({i.name for a in _args(c) for i in _ids_under(a)} &
+                         reads)
+            if hit:
+                problems.append(
+                    "%s: %s calls %s, which its unit does not declare, with "
+                    "%s in the operand. A system macro may use its operand "
+                    "twice or not at all; give it a plain value"
+                    % (c.coord, f.name, g, ", ".join(hit)))
+        for n in sorted(f.names()):
+            if f.hides(n) and (n in self.defs or n in self.readers or
+                               n == PRIMITIVE):
+                problems.append(
+                    "%s: %s uses %s, which is an object here and a function "
+                    "elsewhere; the bound cannot tell them apart. Rename the "
+                    "object" % (f.coord, f.name, n))
+        own = getattr(f.node.decl.type, "args", None)
+        own = {id(p) for p in (own.params if own is not None else ())}
+        for n in f.objs:
+            if n.name in f.ctx | f.fnp and id(n) not in own:
+                problems.append("%s: %s redeclares its parameter %s, which the "
+                                "bound follows by name" % (n.coord, f.name,
+                                                           n.name))
+        for n in f.order:
+            lv = None
+            if isinstance(n, c_ast.Assignment):
+                lv = n.lvalue
+            elif isinstance(n, c_ast.UnaryOp) and n.op in (
+                    "&", "++", "--", "p++", "p--"):
+                lv = n.expr
+            if isinstance(lv, c_ast.ID) and lv.name in f.ctx:
+                problems.append("%s: %s changes its scpi_t* %s or takes its "
+                                "address; a read through it may not be this "
+                                "command's" % (n.coord, f.name, lv.name))
+        return problems
+
     def global_problems(self):
         problems, used = [], set()
+        for fs in self.defs.values():
+            for f in fs:
+                problems += self.name_problems(f)
         for coord, fn, g in self.handoffs():
             problems.append("%s: %s hands its scpi_t* to %s, which the bound "
                             "cannot follow (not defined in any unit that "
@@ -1172,9 +1279,10 @@ def analyse(units, members, addr_ok):
             for e in ast.ext:
                 if isinstance(e, c_ast.Typedef):
                     typedefs[e.name] = e.type
+            names = file_names(ast)
             for e in ast.ext:
                 if isinstance(e, c_ast.FuncDef):
-                    funcs.append(Func(u, e, typedefs))
+                    funcs.append(Func(u, e, typedefs, names))
             file_scope.append((u, _table_ids(ast)))
         graph = Graph(funcs, file_scope, addr_ok,
                       [(u[0], units.dropped.get(u, set()))
@@ -1266,7 +1374,7 @@ def conf_result(units, members, incs, macros, mode, addr_ok, name, result,
 
 
 def read_variants(path=VARIANTS):
-    """({variant: [MACRO[=v], ...]}, {never-built macro}) from variants.txt;
+    """({variant: [MACRO[=v], ...]}, {macro accounted for}) from variants.txt;
     every entry needs a reason comment directly above it."""
     variants, never = {}, set()
     for entry in rx.read_list(path):
@@ -1278,8 +1386,13 @@ def read_variants(path=VARIANTS):
         if m:
             never.add(m.group(1))
             continue
-        raise Refused("variants.txt: %r is neither `variant NAME = -D...` "
-                      "nor `never MACRO`" % entry)
+        m = re.match(r"^system\s+(\w+)$", entry)
+        if m and m.group(1) in read_xc32_macros()[0]:
+            never.add(m.group(1))
+            continue
+        raise Refused("variants.txt: %r is neither `variant NAME = -D...`, "
+                      "`never MACRO` nor `system MACRO` (one xc32_macros.txt "
+                      "lists)" % entry)
     return variants, never
 
 
@@ -1311,12 +1424,25 @@ def _file_text(path):
     return _FILE_CACHE[path]
 
 
+_MASK_CACHE = {}
+
+
+def _masked(path):
+    """The file after C's translation phase 2 (a backslash-newline is REMOVED,
+    so a directive word split by one is whole again), comments and literals
+    blanked."""
+    if path not in _MASK_CACHE:
+        _MASK_CACHE[path] = rx.cdef.mask(
+            re.sub(r"\\[ \t]*\n", "", _file_text(path)))
+    return _MASK_CACHE[path]
+
+
 def _macro_names(defs):
     return {d.split("=", 1)[0] for d in defs}
 
 
-_IF_LINE = re.compile(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif)\b([^\n]*)",
-                      re.M)
+_IF_LINE = re.compile(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|elifdef|"
+                      r"elifndef)\b([^\n]*)", re.M)
 
 
 _DEFINED_OP = re.compile(r"\bdefined\b\s*\(?\s*\w+\s*\)?")
@@ -1349,14 +1475,12 @@ def untested_macros(files, known, bodies=None):
     (comments and literals masked first)."""
     out = {}
     for f in sorted(files):
-        text = _file_text(f).replace("\\\n", " ")
-        masked = rx.cdef.mask(text)
-        for m in _IF_LINE.finditer(masked):
+        for m in _IF_LINE.finditer(_masked(f)):
             # (?<![\w.]) skips a literal's suffix: the `u` of `0u`.
             for n in re.findall(r"(?<![\w.])[A-Za-z_]\w*", m.group(1)):
                 if n != "defined" and n not in known:
                     out.setdefault(n, []).append(f)
-            if not re.match(r"[ \t]*#[ \t]*ifn?def\b", m.group(0)):
+            if not re.match(r"[ \t]*#[ \t]*(?:el)?ifn?def\b", m.group(0)):
                 for n in _tested_through(m.group(1), known, bodies or {}):
                     out.setdefault(n, []).append(f)
     return out
@@ -1373,11 +1497,7 @@ def macro_bodies(root, macros=()):
     for dirpath, _dirs, files in os.walk(root):
         for fn in files:
             if fn.endswith((".c", ".h")):
-                text = _file_text(os.path.join(dirpath, fn))
-                if "define" not in text:
-                    continue
-                text = rx.cdef.mask(text.replace("\\\n", " "))
-                for m in _DEFINE.finditer(text):
+                for m in _DEFINE.finditer(_masked(os.path.join(dirpath, fn))):
                     out.setdefault(m.group(1), []).append(
                         (set(_IDENT.findall(m.group(2) or "")), m.group(3)))
     for d in macros:
@@ -1399,27 +1519,24 @@ def defined_anywhere(root):
 
 def gating_files(files, scpi, bodies):
     """The files of `files` whose #ifs can change what SCPI code does: the
-    `scpi` files, each file defining a function-like macro they use (it could
-    drop an operand that reads), and, to a fixed point, each file defining a
-    macro one of those tests."""
-    masked = {f: rx.cdef.mask(_file_text(f).replace("\\\n", " "))
-              for f in files}
-    defs, fnlike, tests = {}, {}, {}
-    for f, text in masked.items():
+    `scpi` files, each file defining a macro they use (it could drop an operand
+    that reads, or be a loop's condition), and, to a fixed point, each file
+    defining a macro one of those tests."""
+    defs, tests = {}, {}
+    for f in files:
+        text = _masked(f)
         for m in _DEFINE.finditer(text):
             defs.setdefault(m.group(1), set()).add(f)
-            if m.group(2) is not None:
-                fnlike.setdefault(m.group(1), set()).add(f)
         tests[f] = {n for m in _IF_LINE.finditer(text)
                     for n in _IDENT.findall(m.group(1))}
-    todo = [n for f in scpi for n in _IDENT.findall(masked[f])]
+    todo = [n for f in scpi for n in _IDENT.findall(_masked(f))]
     out, seen = set(scpi), set()
     while todo:
         n = todo.pop()
         if n in seen:
             continue
         seen.add(n)
-        out |= fnlike.get(n, set())
+        out |= defs.get(n, set())
         for _params, body in bodies.get(n, ()):
             todo += _IDENT.findall(body)
     size = 0
@@ -1433,23 +1550,85 @@ def gating_files(files, scpi, bodies):
 _SCPI_WORD = re.compile(r"\b(?:scpi_t|SCPI_Param\w*)\b")
 
 
+_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"\n]+)[>"]', re.M)
+_DIGRAPH = re.compile(r"%:")
+
+
+def _included(path, by_name):
+    """The tree's files an #include in `path` could name, taken or not: the
+    one beside it, else every file whose path ends in the name given."""
+    out = set()
+    text = re.sub(r"\\[ \t]*\n", "", _file_text(path))
+    for m in _INCLUDE.finditer(text):
+        same = by_name.get(os.path.basename(m.group(1)), ())
+        beside = os.path.normpath(os.path.join(os.path.dirname(path),
+                                               m.group(1)))
+        tail = "/" + re.sub(r"^(?:\.\.?/)+", "", m.group(1))
+        out |= {beside} if beside in same else {
+            f for f in same if f.replace(os.sep, "/").endswith(tail)}
+    return out
+
+
+def scpi_files(files, taken, by_name, leads):
+    """Those of `files`, and of every file they could include, whose #ifs can
+    hide SCPI code: one that names SCPI code, a reader or a macro that leads
+    to either (`leads`), or includes such a file no build included."""
+    files, todo = set(files), list(files)
+    while todo:
+        new = _included(todo.pop(), by_name) - files
+        files |= new
+        todo += new
+    def naming(text_of):
+        return {f for f in files if _SCPI_WORD.search(text_of(f)) or
+                leads & set(_IDENT.findall(text_of(f)))}
+    out = naming(_masked)
+    if not out:
+        return out
+    # With some found, a mention in a comment or a string counts too: that can
+    # only check more #ifs.
+    out |= naming(_file_text)
+    size = 0
+    while size != len(out):
+        size = len(out)
+        out |= {f for f in files - out
+                if (_included(f, by_name) & out) - taken}
+    return out
+
+
 def drift_problems(units, cwd, known, src_root, readers=(), macros=()):
     """The guard that keeps variants.txt complete: an #if that can change
     what SCPI code does may test only a macro the tree, a configuration, XC32
-    or variants.txt accounts for. Those are the #ifs of every file a parsed
-    unit includes that NAMES SCPI code (scpi_t, the SCPI_Param* API or a
-    reader), and of the files gating_files() reaches from them."""
-    files = set()
-    for key in units.ast:
-        files |= {f for f in closure(units.text[key], cwd)
-                  if f.startswith(src_root + os.sep)}
-    rd = set(readers)
+    or variants.txt accounts for. Checked for EVERY unit, parsed or not: with
+    the hook off, a file's preprocessed text may name nothing that would get
+    it parsed. The #ifs are those of scpi_files() and of the files
+    gating_files() reaches from them."""
+    by_name = {}
+    for dirpath, _dirs, names in os.walk(src_root):
+        for fn in names:
+            if fn.endswith((".c", ".h")):
+                by_name.setdefault(fn, set()).add(
+                    os.path.normpath(os.path.join(dirpath, fn)))
     bodies = macro_bodies(src_root, macros)
-    files = gating_files(files, {
-        f for f in files if _SCPI_WORD.search(_file_text(f)) or (
-            rd & set(_IDENT.findall(_file_text(f))))}, bodies)
+    leads, size = set(readers) | {PRIMITIVE}, 0
+    while size != len(leads):
+        size = len(leads)
+        leads |= {n for n, bs in bodies.items() for _p, b in bs
+                  if _SCPI_WORD.search(b) or leads & set(_IDENT.findall(b))}
+    closures = {frozenset(f for f in closure(t, cwd)
+                          if f.startswith(src_root + os.sep))
+                for t in units.text.values()}
+    taken = set().union(*closures)
+    files = set()
+    for some in closures:
+        scpi = scpi_files(some, taken, by_name, leads)
+        if scpi:
+            files |= gating_files(some | scpi, scpi, bodies)
     units.stats["files whose #ifs were checked"] = len(files)
-    problems = []
+    units.stats["files compiled"] = len(taken)
+    problems = [
+        "%s spells a `#` as the digraph `%%:`, which this check does not read"
+        % os.path.relpath(f, src_root)
+        for f in sorted(taken | files) if _DIGRAPH.search(_masked(f))]
     for n, fs in sorted(untested_macros(files, known, bodies).items()):
         problems.append(
             "an #if in %s tests %s, which no configuration, variant or "
@@ -1559,6 +1738,7 @@ def run(mode="host", repo=REPO, lists=None, variants=None, confs=None,
         [m for _u, _i, ms in confs.values() for m in ms] +
         [m for ms in variants.values() for m in ms])
     problems += assembly_problems(asm, readers)
+    problems += stub_problems()
     units.stats["assembly files"] = len(asm)
     problems += judge(result, unchecked, raw_ok)
     return result, problems, units
@@ -1659,7 +1839,117 @@ def regen_predefs():
             "predefined set. */\n" % XC32_PROC)
     with open(PREDEFS, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(head + "\n".join(lines) + "\n")
+    with open(XC32_MACROS, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(xc32_macros())
     return len(lines)
+
+
+# ---------------------------------------------------------------------------
+# the stub headers' macros against XC32's own
+# ---------------------------------------------------------------------------
+_HDEF = re.compile(r"^#define (\w+)(\([^)]*\))? ?(.*)$", re.M)
+_XC32 = [XC32_GCC, "-E", "-x", "c", "-mprocessor=%s" % XC32_PROC,
+         "-mdfp=%s" % XC32_DFP]
+
+
+def _cpp(cmd, text):
+    p = subprocess.run(cmd + ["-"], input=text, capture_output=True, text=True,
+                       encoding="latin-1")
+    if p.returncode:
+        raise Refused("%s failed: %s" % (
+            os.path.basename(cmd[0]), (p.stderr.splitlines() or ["?"])[0]))
+    return p.stdout
+
+
+def _system_includes():
+    out = []
+    for d, _dirs, files in os.walk(STUB_INC):
+        out += [os.path.relpath(os.path.join(d, f), STUB_INC).replace(
+            os.sep, "/") for f in files if not f.startswith("_")]
+    return "".join("#if __has_include(<%s>)\n#include <%s>\n#endif\n" % (h, h)
+                   for h in sorted(out))
+
+
+def header_macros(cmd, includes):
+    """{macro: (parameter list or None, body fully expanded)} that `includes`
+    define, the compiler's own predefined macros left out. A function-like
+    macro's body is as written."""
+    own = {m.group(1) for m in _HDEF.finditer(_cpp(cmd + ["-dM"], ""))}
+    defs = {m.group(1): (m.group(2), m.group(3).strip())
+            for m in _HDEF.finditer(_cpp(cmd + ["-dM"], includes))
+            if m.group(1) not in own}
+    objs = sorted(n for n, (params, _b) in defs.items() if params is None)
+    text = _cpp(cmd + ["-P"], includes + "".join(
+        "\n__q_%d__ %s __z__\n" % (k, n) for k, n in enumerate(objs)))
+    for m in re.finditer(r"__q_(\d+)__(.*?)__z__", text, re.S):
+        defs[objs[int(m.group(1))]] = (None, " ".join(m.group(2).split()))
+    return defs
+
+
+def _host_cmd():
+    return [HOST_CC, "-E", "-x", "c", STD, "-undef", "-nostdinc", "-isystem",
+            STUB_INC, "-include", PREDEFS]
+
+
+def _same(a, b):
+    """Two macro definitions are the same, up to white space and the joining
+    of adjacent string literals."""
+    def norm(d):
+        return d and tuple(None if x is None else re.sub(
+            r"\s+", "", re.sub(r'"\s*"', "", x)) for x in d)
+    return norm(a) == norm(b)
+
+
+def read_xc32_macros(path=XC32_MACROS):
+    """({macro: (params, body)}, {plain function names}) from the fixture."""
+    defs, plain = {}, set()
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh.read().splitlines():
+            m = _HDEF.match(ln)
+            if m:
+                defs[m.group(1)] = (m.group(2), m.group(3))
+            elif ln.startswith("function "):
+                plain.add(ln.split()[1])
+            elif ln.strip() and not ln.startswith("//"):
+                raise Refused("%s: cannot read %r" % (path, ln))
+    return defs, plain
+
+
+def stub_problems(stub=None, fixture=None):
+    """Every macro the stub headers define must be XC32's, and every name in
+    PLAIN_LIBC a function there. Needs no XC32: the fixture has its side."""
+    stub = stub or header_macros(_host_cmd(), _system_includes())
+    defs, plain = fixture or read_xc32_macros()
+    stub = {n: d for n, d in stub.items() if n != "XC32_STUB_H"}
+    out = []
+    for n in sorted(set(stub) | set(defs)):
+        if not _same(stub.get(n), defs.get(n)):
+            out.append("the stub headers' %s is %s, XC32's is %s"
+                       % (n, stub.get(n, "missing"), defs.get(n, "missing")))
+    for n in sorted(PLAIN_LIBC - plain):
+        out.append("%s is in PLAIN_LIBC, but xc32_macros.txt does not show it "
+                   "as a plain function in XC32" % n)
+    return out
+
+
+def xc32_macros():
+    """The fixture's text, from XC32's own headers (needs XC32): its
+    definition of every macro the stub headers define."""
+    inc = _system_includes()
+    real = header_macros(_XC32, inc)
+    lines = ["// GENERATED by `python3 tools/lint/scpi_param_bound_ast.py "
+             "--regen-predefs` (needs XC32).",
+             "// XC32's definition of every macro the stub headers in include/ "
+             "define, values",
+             "// fully expanded, and the system functions PLAIN_LIBC names "
+             "that XC32 does not",
+             "// define as macros. CI compares the stubs with this; --xc32 "
+             "compares this with XC32."]
+    for n in sorted(header_macros(_host_cmd(), inc)):
+        if n in real:
+            lines.append("#define %s%s %s" % (n, real[n][0] or "", real[n][1]))
+    lines += ["function %s" % n for n in sorted(PLAIN_LIBC) if n not in real]
+    return "\n".join(ln.rstrip() for ln in lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -1676,6 +1966,12 @@ def main(argv):
     if "--xc32" in argv:
         host, hp, _u = run("host")
         xc, xp, _u = run("xc32")
+        with open(XC32_MACROS, encoding="utf-8") as fh:
+            if fh.read() != xc32_macros():
+                xp.append("xc32_macros.txt is not what XC32's headers give; "
+                          "run --regen-predefs")
+        for p in hp + xp:
+            print("FAIL: %s" % p)
         diff = [p for p in sorted(set(host) | set(xc))
                 if host.get(p, (0,))[0:1] != xc.get(p, (0,))[0:1]]
         for p in diff:

@@ -5,11 +5,15 @@
  * It declares what PARSING the firmware needs and nothing about behaviour:
  * typedef names (a C parser must know them), function-like macros whose
  * arguments are types (va_arg, offsetof), macros that build string literals
- * (PRIu32), and the values the firmware tests in #if. An identifier a stub
- * leaves undefined parses as an ordinary name or call, which reads 0
- * parameters -- and a system header can never name a SCPI reader.
+ * (PRIu32), and the values the firmware tests in #if. It declares no function:
+ * a system macro or function it leaves out is then a call to an undeclared
+ * name, and the checker refuses one with a read or a context in its operand
+ * (XC32's macro could use that operand twice).
  *
- * It can drift from the real headers. Two things keep that honest:
+ * It can drift from the real headers. Three things keep that honest:
+ *   - every macro here must have XC32's own definition, kept in
+ *     ../xc32_macros.txt; each run compares them (copy XC32's text, then
+ *     run --regen-predefs);
  *   - a typedef name the stub lacks makes the unit fail to parse, and a unit
  *     that does not parse fails the check (fail-closed);
  *   - `scpi_param_bound_ast.py --xc32` re-runs the analysis on XC32's own
@@ -27,7 +31,7 @@ typedef __PTRDIFF_TYPE__ ptrdiff_t;
 typedef __WCHAR_TYPE__ wchar_t;
 typedef long long max_align_t;
 #define NULL ((void *)0)
-#define offsetof(t, m) __builtin_offsetof(t, m)
+#define offsetof(type,member) __builtin_offsetof(type, member)
 
 typedef __INT8_TYPE__ int8_t;
 typedef __INT16_TYPE__ int16_t;
@@ -58,34 +62,34 @@ typedef __UINTPTR_TYPE__ uintptr_t;
 typedef __INTMAX_TYPE__ intmax_t;
 typedef __UINTMAX_TYPE__ uintmax_t;
 
-#define INT8_MIN (-1 - 0x7f)
-#define INT16_MIN (-1 - 0x7fff)
-#define INT32_MIN (-1 - 0x7fffffff)
-#define INT64_MIN (-1 - 0x7fffffffffffffffLL)
+#define INT8_MIN (-0x7f - 1)
+#define INT16_MIN (-0x7fff -1)
+#define INT32_MIN (-0x7fffffff -1)
+#define INT64_MIN (-0x7fffffffffffffffLL -1)
 #define INT8_MAX 0x7f
 #define INT16_MAX 0x7fff
 #define INT32_MAX 0x7fffffff
 #define INT64_MAX 0x7fffffffffffffffLL
 #define UINT8_MAX 0xff
 #define UINT16_MAX 0xffff
-#define UINT32_MAX 0xffffffffu
+#define UINT32_MAX 0xffffffffU
 #define UINT64_MAX 0xffffffffffffffffULL
-#define INTPTR_MIN INT32_MIN
+#define INTPTR_MIN (-0x7fffffff -1)
 #define INTPTR_MAX INT32_MAX
-#define UINTPTR_MAX UINT32_MAX
+#define UINTPTR_MAX 0xffffffffU
 #define INTMAX_MAX INT64_MAX
 #define UINTMAX_MAX UINT64_MAX
-#define SIZE_MAX UINT32_MAX
+#define SIZE_MAX 0xffffffffU
 #define PTRDIFF_MAX INT32_MAX
-#define PTRDIFF_MIN INT32_MIN
-#define INT8_C(c) c
-#define INT16_C(c) c
-#define INT32_C(c) c
-#define INT64_C(c) c ## LL
-#define UINT8_C(c) c
-#define UINT16_C(c) c
-#define UINT32_C(c) c ## U
-#define UINT64_C(c) c ## ULL
+#define PTRDIFF_MIN (-0x7fffffff -1)
+#define INT8_C(c) __INT8_C(c)
+#define INT16_C(c) __INT16_C(c)
+#define INT32_C(c) __INT32_C(c)
+#define INT64_C(c) __INT64_C(c)
+#define UINT8_C(c) __UINT8_C(c)
+#define UINT16_C(c) __UINT16_C(c)
+#define UINT32_C(c) __UINT32_C(c)
+#define UINT64_C(c) __UINT64_C(c)
 
 #define bool _Bool
 #define true 1
@@ -104,14 +108,14 @@ typedef __builtin_va_list __gnuc_va_list;
 #define SCHAR_MIN (-128)
 #define SCHAR_MAX 127
 #define UCHAR_MAX 255
-#define CHAR_MIN 0
-#define CHAR_MAX 255
+#define CHAR_MIN (-128)
+#define CHAR_MAX 127
 #define SHRT_MIN (-1 - 0x7fff)
 #define SHRT_MAX 0x7fff
 #define USHRT_MAX 0xffff
-#define INT_MIN (-1 - 0x7fffffff)
+#define INT_MIN (-0x7fffffff -1)
 #define INT_MAX 0x7fffffff
-#define UINT_MAX 0xffffffffU
+#define UINT_MAX (2U*0x7fffffff +1)
 #define LONG_MIN (-LONG_MAX - 1)
 #define LONG_MAX 0x7fffffffL
 #define ULONG_MAX (2UL * LONG_MAX + 1)
@@ -177,19 +181,18 @@ typedef struct { long long quot, rem; } lldiv_t;
 #define SEEK_END 2
 #define EXIT_SUCCESS 0
 #define EXIT_FAILURE 1
-#define RAND_MAX 0x7fffffff
+#define RAND_MAX (0x7fff)
 #define CLOCKS_PER_SEC 1000000L
-#define errno (*__errno_location())
 #define EINVAL 22
 #define ERANGE 34
 #define ENOMEM 12
 #define EIO 5
-#define HUGE_VAL __builtin_huge_val()
-#define HUGE_VALF __builtin_huge_valf()
+#define HUGE_VAL ((double)__builtin_inff())
+#define HUGE_VALF __builtin_inff()
 #define INFINITY __builtin_inff()
 #define NAN __builtin_nanf("")
 #define M_PI 3.14159265358979323846
-#define alloca(n) __builtin_alloca(n)
+#define alloca __builtin_alloca
 
 /* ---- endian ------------------------------------------------------------ */
 #define __LITTLE_ENDIAN 1234
@@ -205,25 +208,14 @@ typedef struct { long long quot, rem; } lldiv_t;
 #define _CP0_TAGLO 28
 /* sys/attribs.h: the declaration-position attribute macros. Their arguments are
  * vectors and priorities, never code. */
-#define __ISR(...)
-#define __ISR_AT_VECTOR(...)
-#define __ISR_SINGLE(...)
-#define __longramfunc__
-#define __ramfunc__
-#define __section__(s)
-#define __unique_section__
-#define __at_vector(v)
-#define __vector(...)
-#define __interrupt(...)
-#define __longcall__
-#define __shortcall__
-#define __mips16
-#define __nomips16
-#define __micromips
-#define __nomicromips
-#define __keep
-#define __persistent
-#define __coherent
+#define __ISR(v,...) __attribute__((vector(v), interrupt(__VA_ARGS__), nomips16))
+#define __ISR_AT_VECTOR(v,...) __attribute__((at_vector(v), interrupt(__VA_ARGS__), nomips16))
+#define __ISR_SINGLE() __ISR_SINGLE__
+#define __longramfunc__ __attribute__ ((ramfunc,section(".ramfunc"),far, unique_section,noinline))
+#define __ramfunc__ __attribute__ ((ramfunc,section(".ramfunc"),unique_section,noinline))
+#define __section__(n) __attribute__ ((section (n)))
+#define __unique_section__ __attribute__ ((unique_section))
+#define __longcall__ __attribute__ ((far))
 /* The device header's bitfield structs, as opaque typedefs: the firmware names
  * these two as TYPES, so the parser must know them. A new one fails to parse,
  * which is fail-closed and tells you to add it here. */

@@ -11,6 +11,8 @@
 #   variant <name> = MACRO[=value] ...   analyse with these -D on top of each
 #                                        configuration
 #   never <MACRO>                        tested, never defined by any build
+#   system <MACRO>                       tested, XC32's system headers' own; the
+#                                        stub headers have XC32's value
 
 # The MPLAB X DEBUG build (the generated makefile's debug recipe adds these);
 # used for on-board debugging, so its images must accept every valid command.
@@ -169,3 +171,82 @@ never portALT_GET_RUN_TIME_COUNTER_VALUE
 
 # An Armv8-M port macro (task.h); this is a MIPS port.
 never portARMV8M_MINOR_VERSION
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_BYTE_T_OVERRIDE
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_C99_STATIC_ASSERT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_CONVERT_DOUBLE_FLOAT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_ENABLE_MALLOC
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_FIELD_32BIT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_NO_ERRMSG
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_NO_PACKED_STRUCTS
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_NO_STATIC_ASSERT
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_SYSTEM_HEADER
+
+# nanopb's build options (pb.h); this project sets none of them.
+never PB_WITHOUT_64BIT
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _MSC_VER
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _M_ARM
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _M_IX86
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never _M_X64
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __AARCH64EL__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __ARMEL__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __ICCARM__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __LITTLE_ENDIAN__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __THUMBEL__
+
+# nanopb's branches for other compilers and CPUs (pb.h); never XC32.
+never __clang__
+
+# nanopb's byte-order and byte-type tests (pb.h).
+system UINT8_MAX
+
+# nanopb's byte-order and byte-type tests (pb.h).
+system __BYTE_ORDER
+
+# nanopb's byte-order and byte-type tests (pb.h).
+system __LITTLE_ENDIAN
+
+# Picks the WINC driver's byte-order macros (nm_common.h); each uses its
+# operand once whichever way it goes.
+system BIG_ENDIAN
+
+# WINC driver option for a smaller driver (wdrv_winc.c); not set here.
+never WDRV_WINC_DEVICE_LITE_DRIVER
+
+# microrl's Ctrl-C callback option; commented out in its config.h.
+never _USE_CTLR_C

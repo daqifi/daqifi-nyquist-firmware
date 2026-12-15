@@ -690,6 +690,176 @@ static scpi_result_t Hk(scpi_t *context) {
         ck("r2: ...listed as never built, it is accounted for",
            not has(p, "tests UNKNOWN_HOOK"), p)
 
+    # ---- r3: a system macro the stub headers leave out ----------------------
+    sysm = "#include <sys/sysmacros.h>\n"
+    for what, body in (
+            ("a call to a reader", "minor(One(context));"),
+            ("SCPI_Parameter itself",
+             "minor(SCPI_Parameter(context, 0, 1));"),
+            ("a read deep in an expression", "major(1 + (One(context) | 2));"),
+            ("a bare context", "makedev(context, 0);")):
+        r, p = run(sysm + ONE + cb(body), row(1))
+        ck("r3: %s in an undeclared call's operand is refused" % what,
+           has(p, "which its unit does not declare"), p)
+    r, p = run(sysm + ONE + "int Plain(int);\n" + cb("Plain(One(context));"),
+               row(1))
+    ck("r3: ...the same operand to a declared function counts once (green)",
+       not p and r["X"][0] == 1, p)
+    r, p = run(sysm + ONE + cb("int n = One(context); minor(n);"), row(1))
+    ck("r3: ...and a plain value in an undeclared call is fine (green)",
+       not p and r["X"][0] == 1, p)
+    r, p = run("#include <string.h>\n" + ONE + cb(
+        "strlen((const char *)context); One(context);"), row(1))
+    ck("r3: ...strlen is a plain function in XC32 (green)",
+       not p and r["X"][0] == 1, p)
+    r, p = run(sysm + ONE + """
+static scpi_result_t RunM(scpi_command_callback_t fn, scpi_t *c) {
+    return minor(fn(c));
+}
+""" + cb("RunM(One, context);"), row(1))
+    ck("r3: a runner that calls its pointer inside one is refused",
+       has(p, "calls minor, which its unit does not declare"), p)
+
+    # ---- r3: the stub headers' values are XC32's ----------------------------
+    p = A.stub_problems()
+    ck("r3: every macro the stub headers define is XC32's", not p, p)
+    defs, plain = A.read_xc32_macros()
+    ck("r3: ...and the fixture holds them, CHAR_MIN among them",
+       len(defs) > 100 and defs["CHAR_MIN"] == (None, "(-128)") and
+       "strlen" in plain, (len(defs), defs.get("CHAR_MIN")))
+    for what, stub, want in (
+            ("another value", dict(defs, CHAR_MIN=(None, "0")), "CHAR_MIN is"),
+            ("a macro XC32 lacks", dict(defs, EXTRA=(None, "1")), "EXTRA is"),
+            ("a missing macro", {n: d for n, d in defs.items()
+                                 if n != "RAND_MAX"}, "RAND_MAX is missing"),
+            ("another parameter list",
+             dict(defs, va_end=("(a,b)", defs["va_end"][1])), "va_end is")):
+        ck("r3: the stub check reports %s" % what,
+           has(A.stub_problems(stub, (defs, plain)), want), want)
+    ck("r3: the stub check reports a plain name that became a macro",
+       has(A.stub_problems(defs, (defs, plain - {"strlen"})),
+           "strlen is in PLAIN_LIBC"))
+    loop = ("int n = 0; do { One(context); if (++n == 2) break; } "
+            "while (%s);")
+    r, p = run("#include <limits.h>\n" + ONE + cb(loop % "CHAR_MIN"), row(1))
+    ck("r3: a loop on CHAR_MIN, -128 in XC32, has no bound",
+       r["X"][0] is None and has(p, "in a loop"), p)
+    r, p = run("#include <limits.h>\n" + ONE + cb(loop % "0"), row(1))
+    ck("r3: ...the same loop on 0 runs once (green)",
+       not p and r["X"][0] == 1, p)
+
+    # ---- r3: a name that does not mean the function of that name ------------
+    runners = ONE + """
+typedef scpi_result_t (*runner_t)(scpi_command_callback_t, scpi_t *);
+static scpi_result_t Run(scpi_command_callback_t f, scpi_t *c) {
+    return f(c);
+}
+static scpi_result_t Many(scpi_command_callback_t f, scpi_t *c) {
+    f(c); f(c); return f(c);
+}
+static scpi_result_t Two(scpi_t *c) { One(c); return One(c); }
+"""
+    r, p = run(runners + cb("Run(One, context);"), row(1))
+    ck("r3: a runner called by its own name (green)",
+       not p and r["X"][0] == 1, p)
+    hid = "which is an object here and a function elsewhere"
+    r, p = run(runners + cb("runner_t Run = Many; Run(One, context);"), row(1))
+    ck("r3: a local pointer named like a function is refused", has(p, hid), p)
+    r, p = run(runners + cb("{ runner_t Run = Many; Run(One, context); }"),
+               row(1))
+    ck("r3: ...in an inner block too", has(p, hid), p)
+    r, p = run(runners + """
+static scpi_result_t Via(runner_t Run, scpi_t *context) {
+    return Run(One, context);
+}
+""" + cb("Via(Many, context);"), row(1))
+    ck("r3: ...and a parameter", has(p, hid), p)
+    r, p = run(runners + cb("scpi_command_callback_t One = Two; "
+                            "Run(One, context);"), row(1))
+    ck("r3: a pointer named like the reader it is passed as is refused",
+       has(p, hid), p)
+    r, p = run("#include \"scpi.h\"\n" + cb("""
+    Run(One, context);""").replace("static scpi_result_t X", """
+typedef scpi_result_t (*runner_t)(scpi_command_callback_t, scpi_t *);
+extern runner_t Run;
+scpi_result_t One(scpi_t *);
+static scpi_result_t X"""), row(1), extra={
+        "other.c": '#include "scpi.h"\n' + runners.replace(
+            "static scpi_result_t One", "scpi_result_t One")})
+    ck("r3: a file-scope pointer named like another unit's function is "
+       "refused", has(p, hid), p)
+    for what, body in (
+            ("assigned", "context = gOther; One(context);"),
+            ("stepped", "context++; One(context);"),
+            ("given away by address", "Swap(&context); One(context);")):
+        r, p = run(ONE + "static scpi_t *gOther; void Swap(scpi_t **);\n" +
+                   cb(body), row(1))
+        ck("r3: a context that is %s is refused" % what,
+           has(p, "changes its scpi_t* context"), p)
+    r, p = run(ONE + "static scpi_t *gOther;\n" + cb(
+        "{ scpi_t *context = gOther; One(context); }"), row(1))
+    ck("r3: a context redeclared in a block is refused",
+       has(p, "redeclares its parameter context"), p)
+
+    # ---- r3: an #if the drift guard did not read ----------------------------
+    hook = "tests T_HOOK, which no configuration"
+    for what, opening in (
+            ("split after '#i'", "#i\\\nfdef T_HOOK"),
+            ("split with a space after the backslash",
+             "#if\\ \ndef T_HOOK"),
+            ("whose macro name is split", "#ifdef T_H\\\nOOK"),
+            ("spelled #elifdef", "#if 0\n#elifdef T_HOOK")):
+        r, p = run(ONE + cb(opening + "\nOne(context);\n#endif"), row(0))
+        ck("r3: drift: a directive %s is read" % what, has(p, hook), p)
+    r, p = run(ONE + cb("%:ifdef T_HOOK\nOne(context);\n%:endif"), row(0))
+    ck("r3: a digraph directive is refused", has(p, "the digraph `%:`"), p)
+    r, p = run(ONE + cb('(void)"%:"; One(context);'), row(1))
+    ck("r3: ...the same characters in a string are not (green)", not p, p)
+
+    # A #1486-style hook in a helper that takes the context as void*: with the
+    # hook off nothing in helper.c's preprocessed text gets it parsed.
+    caller = "void Help(void *p);\n" + cb("Help((void *)context);")
+    body = "SCPI_Parameter((scpi_t *)p, 0, 1);"
+    helper = """
+#ifdef %s
+#include "scpi.h"
+void Help(void *p) { %s }
+#else
+void Help(void *p) { }
+#endif
+"""
+    files = {
+        "in the file itself": {"helper.c": helper % ("T_HOOK", body)},
+        "through a function-style switch": {
+            "hooks.h": "#define HOOK_HELP() (T_HOOK)\n",
+            "helper.c": '#include "hooks.h"\n' + (
+                helper % ("T_HOOK", body)).replace("#ifdef T_HOOK",
+                                                   "#if HOOK_HELP()")},
+        "naming only a macro that reads": {
+            "reads.h": "#define READ_ONE(c) SCPI_Parameter(c, 0, 1)\n",
+            "helper.c": '#include "reads.h"\n' + helper % (
+                "T_HOOK", "READ_ONE(p);")},
+        "around an #include": {
+            "impl.h": '#include "scpi.h"\nvoid Help(void *p) { %s }\n' % body,
+            "helper.c": "#ifdef T_HOOK\n#include \"impl.h\"\n#else\n"
+                        "void Help(void *p) { }\n#endif\n"}}
+    for what, extra in files.items():
+        r, p = run(caller, row(0), extra=extra)
+        ck("r3: drift: a hook in an unparsed helper is found, %s" % what,
+           has(p, hook), p)
+        r, p = run(caller, row(0), extra=extra, variants=({}, {"T_HOOK"}))
+        ck("r3: ...listed as never built, it is accounted for (green)",
+           not has(p, hook), p)
+    r, p = run('#include "opts.h"\n' + ONE + cb(loop % "AGAIN"), row(1),
+               extra={"opts.h": "#ifdef T_HOOK\n#define AGAIN 1\n#else\n"
+                                "#define AGAIN 0\n#endif\n"})
+    ck("r3: drift: a hook that changes a loop's condition is found",
+       has(p, hook), p)
+    r, p = run(ONE + cb("One(context);"), row(1), extra={
+        "lone.c": "#ifdef T_HOOK\nint a;\n#endif\nint b;\n"})
+    ck("r3: ...a unit that leads to no SCPI code needs no entry (green)",
+       not p, p)
+
     # ---- the committed variants file parses, every entry with a reason ------
     v, nv = A.read_variants()
     ck("variants.txt: parses, with the debug and crash-hook variants",
