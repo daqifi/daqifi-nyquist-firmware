@@ -34,7 +34,7 @@ And the FAILNext 3 card-drop arm the companion HW test uses (W6-W9):
   W7  the SD driver's CHECK_DEVICE leaves a held drop for the poll timer
       BEFORE any detect command, and takes a requested drop only under the
       same quiet-driver condition as #1217's reinitRequested.
-  W8  FAILNext's setter takes 0..3 and maps 3 to SetFailNextCardDrop.
+  W8  FAILNext's setter takes 0..5 and maps 3 to SetFailNextCardDrop.
   W10 (#1518) a drop the driver never acted on ends with its session: DEINIT
       calls DRV_SDSPI_CancelDetach and logs a cancelled one, and only the
       driver, where the drop happens, logs "card dropped".
@@ -320,8 +320,8 @@ def wiring_failnext(mgr, drv, scpi, cfg):
         problems.append("W10: the consume claims a drop it has only requested")
     # W8
     st = flat(fn_body(scpi, "SCPI_StorageSDFailNextSet"))
-    # the range grew to 0..4 when #1437's FAILNext 4 merged; 3 stays the drop
-    if "if (param1 < 0 || param1 > 4)" not in st or \
+    # the range grew with #1437 (4) and #1526 (5); 3 stays the drop
+    if "if (param1 < 0 || param1 > 5)" not in st or \
        "sd_card_manager_SetFailNextCardDrop(param1 == 3);" not in st:
         problems.append("W8: FAILNext does not take 3 and map it to SetFailNextCardDrop")
     # W9
