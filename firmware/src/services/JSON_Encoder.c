@@ -5,11 +5,14 @@
  * This file implements the functions to manage the JSON encoder
  */
 
+#include <string.h>
+
 #include "../services/DaqifiPB/DaqifiOutMessage.pb.h"
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
 #include "state/runtime/BoardRuntimeConfig.h"
 #include "Util/StringFormatters.h"
+#include "Util/FixedPointFmt.h"
 #include "Util/SampleEmit.h"   /* #1199 non-finite guard */
 #include "Util/Logger.h"
 #include "encoder.h"
@@ -237,6 +240,38 @@ static bool json_CloseObject(char *charBuffer, size_t buffSize,
         *pOutIndex = fits ? (endIndex + (size_t) written) : endIndex;
     }
     return fits;
+}
+
+/**
+ * @brief Write one channel as  {"ch":<ch>, "val":<volts>},\n  with
+ *        @p precision decimals (1 or more).
+ *
+ * Same bytes and same result as the snprintf at the end, which costs too much
+ * per channel and sample (#1550). That snprintf stays for the values
+ * Util/FixedPointFmt.h does not cover.
+ *
+ * @param volts must be finite.
+ * @return the length written. A result of @p room or more means it did not fit
+ *         (snprintf's rule: one byte is needed for the NUL).
+ */
+static int json_WriteVolts(char *out, size_t room, uint8_t ch,
+        uint8_t precision, double volts) {
+    if (fixedfmt_can_format(volts, precision)) {
+        static const char tail[] = "},\n";
+        int head = snprintf(out, room, "{\"ch\":%u, \"val\":", ch);
+        if (head < 0 || (size_t) head >= room) {
+            return (int) room;
+        }
+        char *p = fixedfmt_to_str(volts, precision, out + head,
+                room - (size_t) head);
+        if (p == NULL || room - (size_t) (p - out) < sizeof(tail)) {
+            return (int) room;
+        }
+        memcpy(p, tail, sizeof(tail));
+        return (int) (p - out) + (int) (sizeof(tail) - 1u);
+    }
+    return snprintf(out, room, "{\"ch\":%u, \"val\":%.*f},\n",
+            ch, (int) precision, volts);
 }
 
 size_t Json_Encode(tBoardData* state,
@@ -929,11 +964,9 @@ size_t Json_Encode(tBoardData* state,
                     // message unparseable for every client, not just this
                     // channel. `null` is the only valid stand-in.
                     if (sample_emit_is_numeric(voltage)) {
-                        written = snprintf(charBuffer + startIndex,
+                        written = json_WriteVolts(charBuffer + startIndex,
                                 buffSize - startIndex,
-                                "{\"ch\":%u, \"val\":%.*f},\n",
-                                channelId,
-                                (int)precision, voltage);
+                                channelId, precision, voltage);
                     } else {
                         written = snprintf(charBuffer + startIndex,
                                 buffSize - startIndex,

@@ -1,5 +1,6 @@
 /* ==========================================================================
- * FixedPointFmt.h — decimal formatting for the CSV streaming hot path (#250)
+ * FixedPointFmt.h — decimal formatting for the CSV (#250) and JSON (#1550)
+ * streaming hot paths
  *
  * Replaces snprintf("%.*f", p, v) for the value column. That call is the
  * measured bottleneck on the path every NQ1 ships with: at 5 channels, CSV to
@@ -228,14 +229,14 @@ static inline char* fixedfmt_to_str(double v, unsigned precision,
      * caller's buffer would corrupt the row rather than cleanly failing.
      * 20 bytes is retained deliberately: it outlives any future widening of
      * the bound above, and a 10-digit uint32 cannot overrun it. */
-    char tmp[20];
+    char digits[20];
     int wlen = 0;
     uint32_t w = (uint32_t)whole;
     if (w == 0u) {
-        tmp[wlen++] = '0';
+        digits[wlen++] = '0';
     } else {
         while (w > 0u) {
-            tmp[wlen++] = (char)('0' + (int)(w % 10u));
+            digits[wlen++] = (char)('0' + (int)(w % 10u));
             w /= 10u;
         }
     }
@@ -250,7 +251,7 @@ static inline char* fixedfmt_to_str(double v, unsigned precision,
         *buf++ = '-';
     }
     while (wlen > 0) {
-        *buf++ = tmp[--wlen];
+        *buf++ = digits[--wlen];
     }
     *buf++ = '.';
 
