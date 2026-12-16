@@ -114,19 +114,30 @@ void DIO_StreamingTrigger( DIOSample* latest, DIOSampleList* streamingSamples );
  * @param[in] Data channel index
  */
 bool DIO_PWMWriteStateSingle( uint8_t dataIndex );
-/*!
- * Set duty cycle of PWM channel
- * @param[in] Data channel index
- */
-bool DIO_PWMDutyCycleSetSingle(uint8_t dataIndex);
+/*! Why a PWM setter refused (#1544). Nothing was changed unless it is OK. */
+typedef enum {
+    DIO_PWM_OK = 0,
+    DIO_PWM_BAD_ARGUMENT,       /* no such channel, or a duty above 100 */
+    DIO_PWM_NOT_A_PWM_PIN,
+    DIO_PWM_FREQUENCY_RANGE,    /* TMR3 cannot generate it */
+    DIO_PWM_DUTY_TOO_FINE       /* the period has too few ticks for the duty */
+} DioPwmResult_t;
 
 /*!
- * Set frequency of the PWM timer
- * @param[in] Data channel index
- * @return false, with TMR3 untouched, when the frequency is outside what
- *         TMR3 can generate (see DIO_PwmMinFrequencyHz)
+ * Set the duty of a PWM channel, in percent. 0 keeps the pin low, 100 high.
+ * A running output changes at the end of its current period.
+ * @param[in] channel Data channel index
+ * @param[in] percent 0..100
  */
-bool DIO_PWMFrequencySet(uint8_t dataIndex);
+DioPwmResult_t DIO_PWMDutyCycleSet(uint8_t channel, uint16_t percent);
+
+/*!
+ * Set the frequency of every PWM channel: they share one timer.
+ * @param[in]  hz      Frequency
+ * @param[out] channel The channel whose duty does not fit, for
+ *                     DIO_PWM_DUTY_TOO_FINE only
+ */
+DioPwmResult_t DIO_PWMFrequencySet(uint32_t hz, uint8_t* channel);
 
 /*!
  * Lowest PWM frequency TMR3 can generate (#902): its period register is
