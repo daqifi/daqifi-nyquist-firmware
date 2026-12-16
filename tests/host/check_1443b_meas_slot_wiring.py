@@ -222,9 +222,13 @@ MUTANTS = [
     ('helper keys on the stamp', 'sa', [(
         'MeasSlot_Decide(enabled, BoardData_AInLatestConverted(index))',
         'MeasSlot_Decide(enabled, pAInLatest->Timestamp >= 1u)')]),
+    # The anchor includes the case label: #1485 emits MEAS_NAN_TEXT a second
+    # time (the 10V slot in standby), so the bare call is no longer unique.
     ('NaN case answers 0', 'sa', [(
+        '            case MEAS_SLOT_NAN:\n'
         '                SCPI_ResultCharacters(context, MEAS_NAN_TEXT,\n'
         '                        sizeof (MEAS_NAN_TEXT) - 1u);',
+        '            case MEAS_SLOT_NAN:\n'
         '                SCPI_ResultVoltage(context, 0.0, precision);')]),
     ('flag set outside the case (any writer)', 'other', [('', '')]),
     ('a second memset clears every flag', 'other2', [('', '')]),
