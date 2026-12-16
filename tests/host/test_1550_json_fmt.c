@@ -10,7 +10,11 @@
 #include <string.h>
 
 #include "FixedPointFmt.h"
+#include "IntFmt.h"
+static long slowCalls;      /* the firmware's calls of snprintf */
+#define snprintf(...) (slowCalls++, snprintf(__VA_ARGS__))
 #include "gen_1550_json_fmt.h"
+#undef snprintf
 
 #define MAX_PRECISION 10u   /* one above what the fixed-point code covers */
 #define GUARD 0x5A
@@ -49,8 +53,12 @@ static void volts_in_room(double v, unsigned p, unsigned ch, const char *ref,
                           int len, size_t room) {
     static char got[512];
     memset(got, GUARD, room + 8);
+    slowCalls = 0;
     int n = json_WriteVolts(got, room, (uint8_t) ch, (uint8_t) p, v);
     compare(ref, len, got, n, room, v, p, ch);
+    if (slowCalls != !fixedfmt_can_format(v, p)) {
+        fail("snprintf although not needed", v, p, ch, room);
+    }
 }
 
 static void volts(double v, unsigned p, unsigned ch, bool everyRoom) {
@@ -65,7 +73,28 @@ static void volts(double v, unsigned p, unsigned ch, bool everyRoom) {
     volts_in_room(v, p, ch, ref, len, 500);
 }
 
+static void head(uint32_t timestamp) {
+    static char ref[64], got[128];
+    int len = snprintf(ref, sizeof(ref), "\"ts\":%u,\n" "\"ai\":[\n", timestamp);
+    for (size_t room = 0; room <= (size_t) len + 3; room++) {
+        memset(got, GUARD, room + 8);
+        int n = json_WriteAinHead(got, room, timestamp);
+        compare(ref, len, got, n, room, timestamp, 0, 0);
+    }
+}
+
 int main(void) {
+    /* Timestamps around every change in length, and the largest. */
+    head(0);
+    for (uint64_t ten = 1; ten <= UINT32_MAX; ten *= 10) {
+        for (uint32_t k = 0; k < 10; k++) {
+            head((uint32_t) (ten * k));
+            head((uint32_t) (ten * k - 1));
+        }
+    }
+    head(UINT32_MAX);
+    head(1234567890u);
+
     /* NQ1: every code, plain and with ordinary calibrations. Resolution is
      * 4096, so exact rounding ties occur. */
     static const double nq1[][2] = {

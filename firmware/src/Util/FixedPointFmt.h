@@ -147,9 +147,9 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
 /**
  * @brief Formats @p v with exactly @p precision decimals, like "%.*f".
  *
- * Writes without a NUL terminator (the CSV encoder appends its own separators)
+ * Writes without a NUL terminator (the encoders append their own separators)
  * and returns the new write pointer, or NULL if @p rem is too small -- the same
- * contract as uint32_to_str/int_to_str in csv_encoder.c.
+ * contract as uint32_to_str/int_to_str in IntFmt.h.
  *
  * Rounding is half-to-EVEN on the scaled value (nearbyint under the default
  * FE_TONEAREST), which is what printf does. Exact ties are the only place the

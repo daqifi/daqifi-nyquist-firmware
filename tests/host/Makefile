@@ -9365,7 +9365,7 @@ JSONFMT1550_GEN := gen_1550_json_fmt.h
 $(JSONFMT1550_GEN): gen_1550_json_fmt.py $(JSON_ENC_SRC) $(RECIPES)
 	python3 gen_1550_json_fmt.py $(JSON_ENC_SRC) > $@ || { rm -f $@; exit 1; }
 
-$(JSONFMT1550_BIN): test_1550_json_fmt.c $(JSONFMT1550_GEN) $(FW_UTIL)/FixedPointFmt.h $(RECIPES)
+$(JSONFMT1550_BIN): test_1550_json_fmt.c $(JSONFMT1550_GEN) $(FW_UTIL)/FixedPointFmt.h $(FW_UTIL)/IntFmt.h $(RECIPES)
 	$(CC) $(CFLAGS) -I. -I$(FW_UTIL) -o $@ test_1550_json_fmt.c -lm
 
 .PHONY: check-1377-dio-wiring

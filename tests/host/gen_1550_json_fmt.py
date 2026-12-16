@@ -7,7 +7,9 @@ import sys
 
 src = open(sys.argv[1], encoding='utf-8').read().replace('\r\n', '\n')
 encode = src[src.index('\nsize_t Json_Encode('):]
-for name, called in (('json_WriteVolts', True),):
+for name, called in (('json_PutText', False), ('json_PutUint', False),
+                     ('json_PutEnd', False), ('json_WriteAinHead', True),
+                     ('json_WriteVolts', True)):
     hits = list(re.finditer(r'^static [^\n;]*\b%s\([^;{]*\{' % name, src, re.M))
     if len(hits) != 1:
         sys.exit('gen_1550: %d definitions of %s' % (len(hits), name))
