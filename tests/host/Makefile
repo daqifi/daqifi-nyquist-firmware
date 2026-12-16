@@ -944,6 +944,16 @@ MANIFEST1422_BIN := run_1422_manifest_tests
 $(MANIFEST1422_BIN): check_1422_manifest_rewrite.py check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC)
 	python3 check_1422_manifest_rewrite.py --out $(MANIFEST1422_BIN)
 
+# #1445: the bytes a closed stream file never got onto the card are counted.
+# check_1445_unsynced_tail.py compiles the REAL sd_NoteStreamWrite ..
+# sd_BookUnsyncedTail against a fake file layer that models f_sync, states the
+# bytes on the card and the bytes booked for each case, kills its behaviour
+# and wiring mutants, and pins W1-W6.
+TAIL1445_BIN := run_1445_tests
+
+$(TAIL1445_BIN): check_1445_unsynced_tail.py check_1422_manifest_rewrite.py check_1422_remount_step.py check_1427_mask_width_wiring.py $(SD_MANAGER_SRC)
+	python3 check_1445_unsynced_tail.py --out $(TAIL1445_BIN)
+
 MASK1427_BIN := run_1427_tests
 
 $(MASK1427_BIN): test_1427_adc_mask_range.c test_framework.h $(FW_UTIL)/AdcEnableMask.h check_1427_mask_width_wiring.py $(FW_ADC_SCPI) $(RECIPES)
@@ -3786,27 +3796,34 @@ test "$$raw" -eq 0 && test "$$canon" -eq $(SD1124_CANON) && test "$$acc" -eq $(S
 	@# Distances are measured on the PREPROCESSED text, where comments are gone:
 	@# the header marker sits 6 lines past its LOG_E in that form and the nearest
 	@# other assignment is ~500 lines away, so these windows cannot cross-match.
+	@#
+	@# 4 -> 5 at #1445: sd_BookUnsyncedTail marks a file closed with bytes that
+	@# never reached the card, which covers the ROTATION's failed sync (it had no
+	@# mark). Its position arm is the function itself.
 	@pp=`$(CC) -fpreprocessed -E $(SD_MANAGER_SRC) 2>/dev/null`; \
 	 n=`printf '%s\n' "$$pp" | grep -c 'fileRecordIsPrefix = true'`; \
 	 sl=`printf '%s\n' "$$pp" | grep -n 'Error flushing before unmount' | head -1 | cut -d: -f1`; \
 	 cl=`printf '%s\n' "$$pp" | grep -n 'Failed to close file during unmount' | head -1 | cut -d: -f1`; \
 	 hl=`printf '%s\n' "$$pp" | grep -n 'header write short' | head -1 | cut -d: -f1`; \
-	 sm=0; cm=0; hm=0; \
+	 bl=`printf '%s\n' "$$pp" | grep -n 'static void sd_BookUnsyncedTail(void)' | head -1 | cut -d: -f1`; \
+	 sm=0; cm=0; hm=0; bm=0; \
 	 if [ -n "$$sl" ]; then sm=`printf '%s\n' "$$pp" | sed -n "$$sl,$$((sl+6))p" | grep -c 'fileRecordIsPrefix = true'`; fi; \
 	 if [ -n "$$cl" ]; then cm=`printf '%s\n' "$$pp" | sed -n "$$cl,$$((cl+6))p" | grep -c 'fileRecordIsPrefix = true'`; fi; \
 	 if [ -n "$$hl" ]; then hm=`printf '%s\n' "$$pp" | sed -n "$$hl,$$((hl+8))p" | grep -c 'fileRecordIsPrefix = true'`; fi; \
-	 test "$$n" -eq 4 && test "$$sm" -ge 1 && test "$$cm" -ge 1 && test "$$hm" -ge 1 \
+	 if [ -n "$$bl" ]; then bm=`printf '%s\n' "$$pp" | sed -n "$$bl,$$((bl+6))p" | grep -c 'fileRecordIsPrefix = true'`; fi; \
+	 test "$$n" -eq 5 && test "$$sm" -ge 1 && test "$$cm" -ge 1 && test "$$hm" -ge 1 && test "$$bm" -ge 1 \
 	  || { echo "ERROR: #1124 r10 finding 3 -- the unmount manifest record is no"; \
 	       echo "       longer marked when its byte count is in doubt."; \
-	       echo "         fileRecordIsPrefix = true assignments: $$n (expected 4)"; \
+	       echo "         fileRecordIsPrefix = true assignments: $$n (expected 5)"; \
 	       echo "         within 6 lines of the SYNC failure LOG_E:  $$sm (need >= 1)"; \
 	       echo "         within 6 lines of the CLOSE failure LOG_E: $$cm (need >= 1)"; \
 	       echo "         within 8 lines of the HEADER-write LOG_E:   $$hm (need >= 1)"; \
+	       echo "         in sd_BookUnsyncedTail (#1445):             $$bm (need >= 1)"; \
 	       echo "       FF_FS_TINY is 0, so a failed sync or close can leave"; \
 	       echo "       counted bytes in FatFs's sector cache for the unmount to"; \
 	       echo "       discard. An unmarked record then OVERSTATES the bytes and"; \
 	       echo "       its CRC covers data the card never received."; \
-	       echo "       Position is asserted, not just the count: four"; \
+	       echo "       Position is asserted, not just the count: five"; \
 	       echo "       assignments in the wrong branches satisfy a count."; \
 	       exit 1; }
 	@# ARM 2 -- the asymmetry is not interchangeable. If someone ever "unifies"
@@ -9353,23 +9370,38 @@ check-1377-dio-mutant: $(DIO1377_MUT_BIN)
 	   echo "ERROR: #1377 -- the always-true mutant PASSED test_1377_sd_header_digital_port.c"; exit 1; \
 	 else echo "#1377 always-true mutant: killed"; fi
 
+# #1544: the PWM pin does what DUTY? and FREQuency? say. The real setters and
+# SCPI callbacks, cut out of their files, against a model of TMR3 and the output
+# compare units.
+PWM1544_BIN := run_1544_pwm_tests
+PWM1544_GEN := gen_1544_pwm.h
+PWM1544_SRCS := ../../firmware/src/HAL/DIO.h ../../firmware/src/HAL/DIO.c \
+                ../../firmware/src/services/SCPI/SCPIDIO.c
+
+$(PWM1544_GEN): gen_1544_pwm.py $(PWM1544_SRCS) $(RECIPES)
+	python3 gen_1544_pwm.py $(PWM1544_SRCS) > $@ || { rm -f $@; exit 1; }
+
+$(PWM1544_BIN): test_1544_pwm_duty.c $(PWM1544_GEN) ../../firmware/src/HAL/DioPwmMath.h $(RECIPES)
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -o $@ test_1544_pwm_duty.c
+
 .PHONY: check-1377-dio-wiring
 check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
 	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
 	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
 	@python3 check_1377_dio_wiring.py
 
-run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1385-list-reopen check-1490-dtr-wait-cancel \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1485-standby-health check-1492-find-issuer-binding $(STALL1492_BIN) $(SESSION1492_BIN)
+	./$(PWM1544_BIN)
 	./$(STALL1492_BIN)
 	./$(SESSION1492_BIN)
 	./$(POWERSET1481_BIN)
@@ -9456,6 +9488,7 @@ run: $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $
 	./$(MASK1427_BIN)
 	./$(REMOUNT1422_BIN)
 	./$(MANIFEST1422_BIN)
+	./$(TAIL1445_BIN)
 	./$(IDLE1443_BIN)
 	./$(MEAS1443B_BIN)
 	./$(STALE1485_BIN)
@@ -10073,6 +10106,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(PWM1544_BIN) $(PWM1544_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
@@ -10094,7 +10128,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
@@ -10186,6 +10220,15 @@ check-1455-rx-halt-clear: check_1455_rx_halt_clear_wiring.py check_1427_mask_wid
 	@python3 check_1455_rx_halt_clear_wiring.py --self-test >/dev/null \
 	  || { python3 check_1455_rx_halt_clear_wiring.py --self-test; exit 1; }
 	@python3 check_1455_rx_halt_clear_wiring.py
+
+# #1449: the USB receive-path fields of SYST:STR:STATS? are wired to what they
+# name, and the vendored driver additions behind them only observe. Self-test
+# first: each pin kills a mutant.
+.PHONY: check-1449-usb-rx-diag
+check-1449-usb-rx-diag: check_1449_usb_rx_diag_wiring.py check_1455_rx_halt_clear_wiring.py check_1427_mask_width_wiring.py $(RXHALT1455_SRCS) $(RECIPES)
+	@python3 check_1449_usb_rx_diag_wiring.py --self-test >/dev/null \
+	  || { python3 check_1449_usb_rx_diag_wiring.py --self-test; exit 1; }
+	@python3 check_1449_usb_rx_diag_wiring.py
 
 # #1399: the SD:LISt? timeout reconciles the line state from the bytes the
 # transport accepted. test_1003_1010 proves the helper (Util/SdReplyFraming.h);
