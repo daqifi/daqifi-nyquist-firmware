@@ -16,6 +16,8 @@ reads the real source, comments stripped, and pins:
       pending, settles POWER_HEALTH_REF_SETTLE_MS (20) with the reference ON,
       scans, and turns the reference OFF again; Power_Tasks calls it;
   S4  the requester never writes a rail (pWriteVariables / Power_Write);
+  S13 (r8) the scan trigger is a read-modify-write of ADCCON3, which also holds
+      the module enables a SCPI task writes, so it is in a critical section;
   S12 (r6) the power task drops a sample past its reuse time on EVERY pass,
       before the no-request return, so tick wrap cannot make it recent again;
   S11 (r5) a requester never waits across a stream: it refuses BEFORE waiting,
@@ -101,6 +103,11 @@ def problems(src):
     if not re.search(r'^\{ if \(Streaming_IsActiveOnNonWifiInterface\(\) \|\| '
                      r'Streaming_IsActiveOnWifiInterface\(\)\) \{ return false; \}', scan):
         out.append('S10: the scan must refuse, first, while any stream is enabled')
+    if not re.search(r'taskENTER_CRITICAL\(\); gHealthScanHold = true; \(void\)MC12b_TriggerConversion\('
+                     r'&gpBoardRuntimeConfig->AInChannels, &gpBoardConfig->AInChannels, \w+\); '
+                     r'taskEXIT_CRITICAL\(\);', scan):
+        out.append('S13: the trigger is a read-modify-write of ADCCON3 and must be in a '
+                   'critical section')
     if not re.search(r'gHealthScanHold = true; \(void\)MC12b_TriggerConversion\(', scan):
         out.append('S10: the hold must be set immediately before the trigger')
     if not re.search(r'return false; \} vTaskDelay\(1\); \} gHealthScanHold = false; '
@@ -262,6 +269,11 @@ MUTANTS = [
     ('S10 hold dropped on a timeout', 'adc',
      '            return false;      /* hold KEPT: see gHealthScanHold */',
      '            gHealthScanHold = false; return false;'),
+    ('S13 trigger outside the critical section', 'adc',
+     '    taskENTER_CRITICAL();\n    gHealthScanHold = true;\n', '    gHealthScanHold = true;\n'),
+    ('S13 the section ends before the trigger', 'adc',
+     '    taskENTER_CRITICAL();\n    gHealthScanHold = true;\n',
+     '    taskENTER_CRITICAL();\n    taskEXIT_CRITICAL();\n    gHealthScanHold = true;\n'),
     ('S10 hold never set', 'adc',
      '    gHealthScanHold = true;\n', ''),
     ('S10 Power_Up does not release the hold', 'pwr',
@@ -345,7 +357,7 @@ def main():
         print('#1485: ' + p)
     if probs:
         sys.exit(1)
-    print('#1485: standby health read wired (S1-S12)')
+    print('#1485: standby health read wired (S1-S13)')
 
 
 if __name__ == '__main__':

@@ -879,9 +879,15 @@ bool ADC_StandbyMonitorScan(uint32_t timeoutMs) {
     }
     const uint32_t seqBefore = gMc12bConvDoneSeq;
     const uint32_t tickBefore = gLastDiagScanTick;
+    /* Critical section, as for the idle trigger: GSWTRG is set by a
+     * read-modify-write of ADCCON3, which also holds the module enables that
+     * CONF:ADC:CHANnel writes. A SCPI task of equal priority running between
+     * the read and the write would have its enable undone. */
+    taskENTER_CRITICAL();
     gHealthScanHold = true;
     (void)MC12b_TriggerConversion(&gpBoardRuntimeConfig->AInChannels,
             &gpBoardConfig->AInChannels, MC12B_ADC_TYPE_SHARED);
+    taskEXIT_CRITICAL();
     const TickType_t t0 = xTaskGetTickCount();
     while (gMc12bConvDoneSeq == seqBefore) {
         if ((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(timeoutMs)) {
