@@ -2285,8 +2285,9 @@ $(SESSION1492_BIN): test_1492_session_send.c test_framework.h splice_c_funcs.py 
 	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1492_uut.c
 	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1492_session_send.c CircularBuffer_1492_uut.c
 
-# #1425: USB never holds up a session that also records to SD. Compiles the USB
-# write block out of streaming.c and runs every output / SD state.
+# #1425: USB never holds up a session that also records to SD, and a packet is
+# booked once. Compiles the output writes out of streaming.c and runs every
+# output / SD state, with STOP at every point.
 .PHONY: check-1425-usb-sd
 check-1425-usb-sd: check_1425_usb_never_blocks_sd.py \
                    ../../firmware/src/services/streaming.c $(RECIPES)
