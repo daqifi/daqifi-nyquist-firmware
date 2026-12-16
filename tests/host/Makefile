@@ -2306,6 +2306,14 @@ check-1494-no-power-self-copy: check_1494_no_power_self_copy.py $(RECIPES)
 	  || { python3 check_1494_no_power_self_copy.py --self-test; exit 1; }
 	@python3 check_1494_no_power_self_copy.py
 
+# #1556: a low battery ends a recording with its file closed, also when OBDiag 0
+# keeps an old battery percentage. Runs PowerApi.c's two state handlers.
+.PHONY: check-1556-low-battery
+check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c $(RECIPES)
+	@python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c >/dev/null \
+	  || { python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
+	@python3 check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
+
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
                              ../../firmware/src/services/SCPI/SCPIInterface.c \
@@ -9387,7 +9395,7 @@ run: $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN)
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1492-find-issuer-binding $(STALL1492_BIN) $(SESSION1492_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1492-find-issuer-binding $(STALL1492_BIN) $(SESSION1492_BIN)
 	./$(PWM1544_BIN)
 	./$(STALL1492_BIN)
 	./$(SESSION1492_BIN)
