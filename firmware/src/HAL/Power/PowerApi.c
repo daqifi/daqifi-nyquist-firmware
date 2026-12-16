@@ -1039,6 +1039,17 @@ static void Power_FinishStreamingBeforeRailsOff(void) {
     }
 }
 
+/* May the external rails come back on? USB power, or a battery that charged
+ * above the threshold plus hysteresis. #1425: never on the percentage while the
+ * charger reports the battery under 3.0 V -- with OBDiag 0 the percentage
+ * stands still during a stream, and an old one kept this state from reaching
+ * its critical check, so the SD log was never closed. */
+static bool Power_BatteryRecovered(void) {
+    return pData->BQ24297Data.status.pgStat ||
+           (!pData->BQ24297Data.status.vsysStat &&
+            pData->chargePct >= (BATT_EXT_DOWN_TH + BATT_HYST));
+}
+
 static void Power_HandlePoweredUpExtDownState(void) {
     /* #1481: clear a request this state already satisfies, the mirror of the
      * POWERED_UP handler's. Without it a DO_POWER_UP_EXT_DOWN can stay pending
@@ -1061,7 +1072,7 @@ static void Power_HandlePoweredUpExtDownState(void) {
     /* Check for automatic recovery if auto external power control is enabled */
     if (pData->autoExtPowerEnabled) {
         /* Check recovery conditions (with hysteresis to prevent oscillation) */
-        if (hasExternalPower || pData->chargePct >= (BATT_EXT_DOWN_TH + BATT_HYST)) {
+        if (Power_BatteryRecovered()) {
             /* Auto-recovery - re-enable external power */
             LOG_D("Auto-recovery: Enabling external power - %s, battery at %d%%",
                   hasExternalPower ? "external power present" : "battery recovered", pData->chargePct);
@@ -1079,7 +1090,7 @@ static void Power_HandlePoweredUpExtDownState(void) {
         hasExternalPower = pData->BQ24297Data.status.pgStat;
 
         /* Check recovery conditions (with hysteresis to prevent oscillation) */
-        if (hasExternalPower || pData->chargePct >= (BATT_EXT_DOWN_TH + BATT_HYST)) {
+        if (Power_BatteryRecovered()) {
             /* Manual recovery - re-enable external power */
             LOG_D("Manual recovery: Enabling external power - %s, battery at %d%%",
                   hasExternalPower ? "external power present" : "battery sufficient", pData->chargePct);

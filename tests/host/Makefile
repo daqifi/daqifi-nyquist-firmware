@@ -2287,9 +2287,11 @@ $(SESSION1492_BIN): test_1492_session_send.c test_framework.h splice_c_funcs.py 
 
 # #1425: USB never holds up a session that also records to SD, a packet is booked
 # once, and a pulled cable does not end such a session. Each check compiles its
-# code out of streaming.c and runs every output / SD state.
+# code out of streaming.c and runs every output / SD state. And a low battery
+# ends such a session with its file closed (PowerApi.c's state handlers).
 .PHONY: check-1425-usb-sd
 check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.py \
+                   check_1425_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c \
                    ../../firmware/src/services/streaming.c $(RECIPES)
 	@python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
@@ -2297,6 +2299,9 @@ check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.
 	@python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1425_unplug_keeps_sd.py ../../firmware/src/services/streaming.c
+	@python3 check_1425_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c >/dev/null \
+	  || { python3 check_1425_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
+	@python3 check_1425_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
 
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
