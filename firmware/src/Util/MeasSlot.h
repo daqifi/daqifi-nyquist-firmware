@@ -2,8 +2,8 @@
  *
  * A slot is reported as one of three things:
  *   - ZERO   the channel is disabled. Unchanged wire behaviour: 0.
- *   - NAN    the channel is enabled but its slot has never held a real
- *            conversion since boot. Reported as the SCPI not-a-number value
+ *   - NAN    the channel is enabled but its slot has not held a real
+ *            conversion since boot or the last power-up (#1485). Reported as the SCPI not-a-number value
  *            (MEAS_NAN_TEXT), so a reading that does not exist yet can no
  *            longer be mistaken for 0 V.
  *   - VALUE  the slot's latest conversion.

@@ -23,6 +23,13 @@ bool BoardData_AInLatestConverted(size_t index) {
            (g_BoardData.AInLatestConverted[index] != 0u);
 }
 
+void BoardData_AInForgetConverted(void) {
+    taskENTER_CRITICAL();
+    memset(g_BoardData.AInLatestConverted, 0,
+           sizeof (g_BoardData.AInLatestConverted));
+    taskEXIT_CRITICAL();
+}
+
 void InitializeBoardData(tBoardData* boardData) {
     // Initialize variable to known state
     memset(&g_BoardData, 0, sizeof (g_BoardData));

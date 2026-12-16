@@ -757,6 +757,13 @@ static void Power_Up(bool enableExtPower) {
     Power_Write();
     vTaskDelay(pdMS_TO_TICKS(50));
 
+    /* #1485: no value from before or during standby may be answered as a
+     * measurement of the powered board. After the Vref delay, so a result
+     * that still lands behind this call was converted with a settled
+     * reference; before the powered state is published, so no reader sees
+     * POWERED_UP with an old slot still marked as converted. */
+    BoardData_AInForgetConverted();
+
     // Set power state based on actual hardware outcome
     // If we requested external power but couldn't enable it due to low battery,
     // we should be in POWERED_UP_EXT_DOWN state to reflect reality
