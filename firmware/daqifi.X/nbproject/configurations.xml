@@ -356,6 +356,7 @@
           <itemPath>../src/HAL/UserUart/UserUart.h</itemPath>
         </logicalFolder>
         <itemPath>../src/HAL/DIO.h</itemPath>
+        <itemPath>../src/HAL/DioPwmMath.h</itemPath>
         <itemPath>../src/HAL/ADC.h</itemPath>
         <itemPath>../src/HAL/DioProbe.h</itemPath>
       </logicalFolder>

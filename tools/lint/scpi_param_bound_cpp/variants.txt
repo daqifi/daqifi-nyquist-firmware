@@ -26,6 +26,10 @@ variant crash-hook = CRASH_RECORD_TEST_HOOK=1
 # macros in DIO.h that app_freertos.c and streaming.c expand.
 variant dio-timing = DIO_TIMING_TEST=1
 
+# An image built without the test commands (#1486, TestHooks.h): every switch
+# is on by default, and the code behind it is gone with this.
+variant hooks-off = DAQIFI_TEST_HOOKS=0
+
 # C++ guards in shared headers; this firmware is C only.
 never __cplusplus
 

@@ -4736,6 +4736,8 @@ void streaming_Task(void) {
         }
         DIO_TIMING_TEST_WRITE_STATE(1);
         if (packetSize > 0) {
+            /* #1425, two outputs: what each of them did with this packet. */
+            bool usbRefused = false, sdTook = false, sdDropCounted = false;
             DioProbe_PulseStart(9);  /* probe 9: output write duration */
             // All-or-nothing output writes. On timeout (10s), the interface
             // is assumed dead. Backpressure propagates to sample queue —
@@ -4782,25 +4784,11 @@ void streaming_Task(void) {
                 // else: STOPPED (stop-abort) -- pktFate stays NONE (#1390).
             } else if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_USB ||
                        pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd) {
-                // Multi-output: keep per-output all-or-nothing drop (unchanged —
-                // SD path below already backpressures via WriteWithRetry).
+                // Multi-output: per-output all-or-nothing drop, no waiting.
                 if (Streaming_UsbWrite((const char*)buffer, packetSize) == packetSize) {
                     pktFate = PKT_FATE_WRITTEN;  // #1390: USB is the host-facing output
                 } else {
-                    pktFate = PKT_FATE_DROPPED;
-                    bool pastGrace = Streaming_PastStartupGrace();
-                    // docs/MCU_REFERENCE.md atomicity: 32-bit RMW (+=) is not atomic.
-                    // Single critical section covers both counter bumps so
-                    // a concurrent Streaming_GetStats snapshot sees the
-                    // pair coherently (steady never > total).
-                    taskENTER_CRITICAL();
-                    gStreamStats.usbDroppedBytes += packetSize;
-                    if (pastGrace) {
-                        gStreamStats.usbDroppedBytesSteady += packetSize;
-                    }
-                    gQuesBits |= QUES_BIT_USB_OVERFLOW;
-                    taskEXIT_CRITICAL();
-                    LOG_E_SESSION(LOG_SESSION_USB_DROP, "Streaming: USB buffer overflow detected");
+                    usbRefused = true;  // #1425: booked once SD's outcome is known
                 }
             }
             // #371: ActiveInterface == WiFi means we should ALWAYS push to WiFi
@@ -4882,6 +4870,7 @@ void streaming_Task(void) {
                     size_t sdWr = sd_card_manager_WriteToBuffer(
                             (const char*)buffer, packetSize);
                     if (sdWr == packetSize) {
+                        sdTook = true;
                         Streaming_SdFirstDataWritten(sdSize, packetSize);
                     } else {
                         /* Skip the bookkeeping when streaming was stopped
@@ -4890,6 +4879,7 @@ void streaming_Task(void) {
                          * closing, buffers being torn down) is not an SD
                          * fault and must not pollute the session stats. */
                         if (pRunTimeStreamConf->IsEnabled) {
+                            sdDropCounted = true;
                             Streaming_CountSdDrop(packetSize);
                             LOG_E_SESSION(LOG_SESSION_SD_DROP,
                                 "Streaming: SD buffer overflow (multi-output no-retry)");
@@ -4945,10 +4935,32 @@ void streaming_Task(void) {
                         if (pRunTimeStreamConf->ActiveInterface == StreamingInterface_SD) {
                             pktFate = PKT_FATE_DROPPED;  // #1390: SD is host-facing
                         }
+                        sdDropCounted = true;
                         Streaming_CountSdDrop(packetSize);
                         LOG_E_SESSION(LOG_SESSION_SD_DROP, "Streaming: SD output skipped (buffer full or file not ready)");
                     }
                 }
+            }
+
+            /* #1425: USB refused the packet. If SD took it, or its loss on SD
+             * was counted, it is a USB drop. Otherwise STOP landed before SD
+             * could take it: neither output has it, pktFate stays NONE and it
+             * is booked below as discarded by the stop, not as a loss. */
+            if (usbRefused && (sdTook || sdDropCounted)) {
+                pktFate = PKT_FATE_DROPPED;
+                bool pastGrace = Streaming_PastStartupGrace();
+                // docs/MCU_REFERENCE.md atomicity: 32-bit RMW (+=) is not atomic.
+                // Single critical section covers both counter bumps so
+                // a concurrent Streaming_GetStats snapshot sees the
+                // pair coherently (steady never > total).
+                taskENTER_CRITICAL();
+                gStreamStats.usbDroppedBytes += packetSize;
+                if (pastGrace) {
+                    gStreamStats.usbDroppedBytesSteady += packetSize;
+                }
+                gQuesBits |= QUES_BIT_USB_OVERFLOW;
+                taskEXIT_CRITICAL();
+                LOG_E_SESSION(LOG_SESSION_USB_DROP, "Streaming: USB buffer overflow detected");
             }
 
             /* #1390 (audit r1 F2, r3): the packet was encoded -- its samples
@@ -4957,8 +4969,9 @@ void streaming_Task(void) {
              * it, because STOP landed during this iteration. That covers
              * WriteWithRetry's STOPPED return and every skip that defers to
              * IsEnabled (solo SD with its ring under 128 B free, the file
-             * mid-close). Book its samples as discarded by the stop. Every
-             * writeFn is all-or-nothing, so none of its bytes reached a ring. */
+             * mid-close, and with two outputs a packet that neither took).
+             * Book its samples as discarded by the stop. Every writeFn is
+             * all-or-nothing, so none of its bytes reached a ring. */
             if (pktFate == PKT_FATE_NONE && !pRunTimeStreamConf->IsEnabled) {
                 Streaming_BookAbandonedPacket();
             }
