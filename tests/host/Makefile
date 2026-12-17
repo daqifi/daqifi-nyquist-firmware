@@ -425,6 +425,8 @@ POWERSET1481_HDR := ../../firmware/src/HAL/Power/PowerSetGate.h \
 # uses to log a refusal reason longer than Logger's 125-byte ceiling. Pure
 # header, compiled directly; no UUT copy, no stubs.
 LOGCHUNK1480_BIN := run_1480_log_chunk_tests
+# #910: a blank settings page gives the board's own voltage precision
+BOOTPREC910_BIN := run_910_boot_precision_tests
 
 # #947: SCPI_SysInfoTextGet's shared-response-buffer write-abort bound. Same
 # situation as #943 -- SCPIInterface.c is NOT includable on the host (libscpi
@@ -2305,11 +2307,9 @@ $(SESSION1492_BIN): test_1492_session_send.c test_framework.h splice_c_funcs.py 
 
 # #1425: USB never holds up a session that also records to SD, a packet is booked
 # once, and a pulled cable does not end such a session. Each check compiles its
-# code out of streaming.c and runs every output / SD state. And a low battery
-# ends such a session with its file closed (PowerApi.c's state handlers).
+# code out of streaming.c and runs every output / SD state.
 .PHONY: check-1425-usb-sd
 check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.py \
-                   check_1425_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c \
                    ../../firmware/src/services/streaming.c $(RECIPES)
 	@python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
@@ -2317,9 +2317,6 @@ check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.
 	@python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1425_unplug_keeps_sd.py ../../firmware/src/services/streaming.c
-	@python3 check_1425_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c >/dev/null \
-	  || { python3 check_1425_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
-	@python3 check_1425_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
 
 # #1526: a session that records to SD alone waits for the card instead of
 # throwing packets away. Compiles the deciding functions out of streaming.c.
@@ -2351,6 +2348,27 @@ check-1494-no-power-self-copy: check_1494_no_power_self_copy.py $(RECIPES)
 	  || { python3 check_1494_no_power_self_copy.py --self-test; exit 1; }
 	@python3 check_1494_no_power_self_copy.py
 
+# #1485: the standby health read -- reference on from the power task only,
+# a 20 ms settle, one SHARED scan, reference off; user results not stored in
+# standby; BAT:LEVel?/DIAG:ADC?/MEAS/SYST:INFo? answer fresh or refuse.
+.PHONY: check-1485-standby-health
+check-1485-standby-health: check_1485_standby_health_wiring.py \
+                           ../../firmware/src/HAL/ADC.c \
+                           ../../firmware/src/HAL/Power/PowerApi.c \
+                           ../../firmware/src/services/SCPI/SCPIInterface.c \
+                           ../../firmware/src/services/SCPI/SCPIADC.c $(RECIPES)
+	@python3 check_1485_standby_health_wiring.py --self-test >/dev/null \
+	  || { python3 check_1485_standby_health_wiring.py --self-test; exit 1; }
+	@python3 check_1485_standby_health_wiring.py
+
+# #1556: a low battery ends a recording with its file closed, also when OBDiag 0
+# keeps an old battery percentage. Runs PowerApi.c's two state handlers.
+.PHONY: check-1556-low-battery
+check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c $(RECIPES)
+	@python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c >/dev/null \
+	  || { python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
+	@python3 check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
+
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
                              ../../firmware/src/services/SCPI/SCPIInterface.c \
@@ -2364,6 +2382,28 @@ $(JSONESC_BIN): test_json_string_escape.c test_framework.h $(FW_SVC)/JSON_String
 
 $(LOGCHUNK1480_BIN): test_1480_log_chunk.c test_framework.h $(FW_UTIL)/LogChunk.h $(RECIPES)
 	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(LOGCHUNK1480_BIN) test_1480_log_chunk.c
+
+# #910: the real settings functions and the real boot callback, run in the
+# order app_SystemInit has them, against a modelled flash page. The grep pins
+# the one value the model states itself: the runtime default is 4 everywhere.
+BOOT910_APP      := ../../firmware/src/app_freertos.c
+BOOT910_SETTINGS := ../../firmware/src/services/daqifi_settings.c
+BOOT910_BOARDS   := ../../firmware/src/state/board
+BOOT910_RUNTIME  := ../../firmware/src/state/runtime/CommonRuntimeDefaults.h
+$(BOOTPREC910_BIN): test_910_boot_precision.c test_framework.h splice_c_funcs.py \
+                    gen_910_boot_steps.py $(BOOT910_APP) $(BOOT910_SETTINGS) \
+                    $(BOOT910_RUNTIME) $(wildcard $(BOOT910_BOARDS)/NQ?BoardConfig.c) $(RECIPES)
+	@grep -q '^ *\.VoltagePrecision = 4,' $(BOOT910_RUNTIME) \
+	  || { echo "ERROR: the runtime default precision is no longer 4; update"; \
+	       echo "       InitBoardRuntimeConfig in test_910_boot_precision.c"; exit 1; }
+	python3 gen_910_boot_steps.py $(BOOT910_APP) $(BOOT910_BOARDS) gen_910_boot_steps.h
+	python3 splice_c_funcs.py $(BOOT910_SETTINGS) gen_910_settings.h \
+	  daqifi_settings_LoadFromNvm daqifi_settings_LoadFactoryDeafult \
+	  daqifi_settings_SaveToNvm daqifi_settings_Update daqifi_settings_ClearNvm
+	python3 splice_c_funcs.py $(BOOT910_APP) gen_910_app.h \
+	  ApplySavedVoltagePrecision BootLoadOrFactoryDefaultFn
+	cat gen_910_settings.h gen_910_app.h | sed 's/^bool daqifi_settings_/static &/' > gen_910_funcs.h
+	$(CC) $(CFLAGS) -o $@ test_910_boot_precision.c
 
 $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
                  $(SD_MANAGER_SRC) $(SD_MGR_HDR) $(SD_BENCH_SRC) $(RECIPES)
@@ -9408,6 +9448,17 @@ check-1377-dio-mutant: $(DIO1377_MUT_BIN)
 	   echo "ERROR: #1377 -- the always-true mutant PASSED test_1377_sd_header_digital_port.c"; exit 1; \
 	 else echo "#1377 always-true mutant: killed"; fi
 
+# #1550: the JSON stream's number writing is byte-identical to snprintf. The
+# real functions, cut out of JSON_Encoder.c.
+JSONFMT1550_BIN := run_1550_json_fmt_tests
+JSONFMT1550_GEN := gen_1550_json_fmt.h
+
+$(JSONFMT1550_GEN): gen_1550_json_fmt.py $(JSON_ENC_SRC) $(RECIPES)
+	python3 gen_1550_json_fmt.py $(JSON_ENC_SRC) > $@ || { rm -f $@; exit 1; }
+
+$(JSONFMT1550_BIN): test_1550_json_fmt.c $(JSONFMT1550_GEN) $(FW_UTIL)/FixedPointFmt.h $(FW_UTIL)/IntFmt.h $(RECIPES)
+	$(CC) $(CFLAGS) -I. -I$(FW_UTIL) -o $@ test_1550_json_fmt.c -lm
+
 # #1544: the PWM pin does what DUTY? and FREQuency? say. The real setters and
 # SCPI callbacks, cut out of their files, against a model of TMR3 and the output
 # compare units.
@@ -9428,7 +9479,13 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
 	@python3 check_1377_dio_wiring.py
 
-run: $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+# #1561: GPIO_PortWrite() must not write back pins outside its mask. The real
+# function, cut out of the generated file, plus mutants of it.
+.PHONY: check-1561-port-write
+check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_framework.h ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c $(RECIPES)
+	@CC="$(CC)" python3 check_1561_port_write.py
+
+run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9438,7 +9495,8 @@ run: $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN)
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1492-find-issuer-binding check-1425-usb-sd check-1526-sd-only-waits $(STALL1492_BIN) $(SESSION1492_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1526-sd-only-waits $(STALL1492_BIN) $(SESSION1492_BIN)
+	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
 	./$(STALL1492_BIN)
 	./$(SESSION1492_BIN)
@@ -9489,6 +9547,7 @@ run: $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN)
 	./$(FORCEGATE_BIN)
 	./$(JSONESC_BIN)
 	./$(LOGCHUNK1480_BIN)
+	./$(BOOTPREC910_BIN)
 	./$(SYSINFO_BIN)
 	./$(SUSPEND_BIN)
 	./$(DAC980_BIN)
@@ -10145,6 +10204,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
@@ -10164,7 +10224,7 @@ clean:
 	rm -f $(TEAR904_BIN)
 	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
 	rm -f $(CRASH1190_BIN)
-	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
+	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
 	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \

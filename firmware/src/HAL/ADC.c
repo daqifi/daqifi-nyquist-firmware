@@ -58,6 +58,28 @@ static uint32_t gIdleRearmTimeouts;
 static uint32_t gIdleDrainTimeouts;
 static bool gIdleNoCfgLogged;
 
+/* #1485: while a standby health scan is in flight, no user-channel result is
+ * stored and no threshold event acts. The shared-core scan that scan uses
+ * also converts the user inputs in its scan list; storing those would change
+ * user values in standby, which the health read must not do.
+ *
+ * r3: keyed on the scan itself, NOT on powerState == STANDBY. The power task
+ * publishes STANDBY BEFORE it finishes a running stream (the DO_POWER_DOWN
+ * common handler, and the low-battery path, both publish first and drain
+ * later), so a powerState gate discarded the draining stream's real samples
+ * and real threshold crossings (fw#1499 r2 audit, blind leg).
+ *
+ * Written only by the power task: set immediately before the trigger, cleared
+ * when the scan's results have been stored. A scan that TIMES OUT keeps it set
+ * -- its results could still land late -- and Power_Up() releases it, before
+ * any stream can start (a START is refused in STANDBY). An aligned bool load:
+ * atomic on PIC32MZ, safe in an ISR. */
+static volatile bool gHealthScanHold;
+
+static inline bool ADC_HealthScanHeld(void) {
+    return gHealthScanHold;
+}
+
 /* #1443: no completion within this bound -> re-arm anyway (counted). The bound
  * runs from the moment the trigger was issued (the tick is read inside the
  * admission section), and a trigger that starts nothing leaves the module
@@ -227,6 +249,7 @@ void MC12bADC_EosInterruptTask(void) {
 
             if (isMonitoring && !diagScanning) continue;
             if (!isMonitoring && !isType1User) continue; // T2 user → pri-1 ISRs
+            if (!isMonitoring && ADC_HealthScanHeld()) continue;   // #1485
             // #541 D-A/D-E: while streaming, T1 user results are read
             // directly by the deferred streaming task via per-input ARDY.
             // Reading them here too would clear ARDY before that task gets
@@ -726,11 +749,15 @@ static uint8_t ADC_FindModuleIndex(const AInModule* pModule) {
     return (uint8_t) - 1;
 }
 
+
 bool ADC_ReadADCSampleFromISR(uint32_t value, uint8_t bufferIndex) {
 
     AInSample sample;
     bool status = false;
     int i = 0;
+    if (ADC_HealthScanHeld()) {
+        return false;          /* #1485: see gHealthScanHold */
+    }
     sample.Value = value;
     uint32_t *valueTMR = (uint32_t*) BoardData_Get(BOARDDATA_STREAMING_TIMESTAMP, 0);
     for (i = 0; i < gpBoardConfig->AInChannels.Size; i++) {
@@ -827,6 +854,49 @@ void ADC_EOSInterruptCB(uintptr_t context) {
         portEND_SWITCHING_ISR(xHigherPriorityTaskWoken);
     }
     // If task creation failed, interrupt still clears but no notification sent
+}
+
+bool ADC_IsHealthScanHeld(void) {
+    return ADC_HealthScanHeld();
+}
+
+void ADC_ReleaseHealthScanHold(void) {
+    gHealthScanHold = false;
+}
+
+bool ADC_StandbyMonitorScan(uint32_t timeoutMs) {
+    /* Completion is the EOS task's sequence moving, not the diag tick: the
+     * sequence advances on every stored scan, so a scan that stored no
+     * monitor (none enabled) still ends the wait, and is then reported as a
+     * failure by the tick comparison below. */
+    /* Never while a stream is enabled: its user results must be stored, and
+     * the hold below would discard them. The caller already requires STANDBY
+     * with no power change pending, where no stream runs; this keeps that
+     * true by construction rather than by the caller's ordering. */
+    if (Streaming_IsActiveOnNonWifiInterface() ||
+        Streaming_IsActiveOnWifiInterface()) {
+        return false;
+    }
+    const uint32_t seqBefore = gMc12bConvDoneSeq;
+    const uint32_t tickBefore = gLastDiagScanTick;
+    /* Critical section, as for the idle trigger: GSWTRG is set by a
+     * read-modify-write of ADCCON3, which also holds the module enables that
+     * CONF:ADC:CHANnel writes. A SCPI task of equal priority running between
+     * the read and the write would have its enable undone. */
+    taskENTER_CRITICAL();
+    gHealthScanHold = true;
+    (void)MC12b_TriggerConversion(&gpBoardRuntimeConfig->AInChannels,
+            &gpBoardConfig->AInChannels, MC12B_ADC_TYPE_SHARED);
+    taskEXIT_CRITICAL();
+    const TickType_t t0 = xTaskGetTickCount();
+    while (gMc12bConvDoneSeq == seqBefore) {
+        if ((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(timeoutMs)) {
+            return false;      /* hold KEPT: see gHealthScanHold */
+        }
+        vTaskDelay(1);
+    }
+    gHealthScanHold = false;   /* the EOS task stored this scan's results */
+    return gLastDiagScanTick != tickBefore;
 }
 
 uint32_t ADC_GetLastDiagScanTick(void) {

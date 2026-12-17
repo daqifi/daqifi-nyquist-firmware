@@ -30,7 +30,7 @@ The PIC32MZ ADCHS peripheral has two classes of ADC channels with different read
 - NQ1 channels: ch4 (MODULE4), ch8 (MODULE0), ch10 (MODULE1), ch12 (MODULE2), ch14 (MODULE3)
 - Each channel has its own SAR ADC module — all convert simultaneously on the streaming-timer hardware trigger (TMR5 match, #282); conversion completes ~1.3 µs later
 - **Streaming reads (#541 D-A)**: the deferred streaming task reads `ADCDATAx` directly, gated on the per-input `ARDY` flag (sets at conversion end, clears on read — fresh-per-tick by construction, no interrupt dependency). A not-ready miss leaves that channel's validMask bit 0 for the tick and bumps the `T1ArdyMisses` stat (expected ~0; <0.1% under pool saturation)
-- **Idle reads**: `MC12bADC_EosInterruptTask` still reads T1 into `BOARDDATA_AIN_LATEST` between sessions so `MEAS:VOLT:DC?` works; while streaming the deferred task refreshes LATEST itself
+- **Idle reads**: `MC12bADC_EosInterruptTask` still reads T1 into `BOARDDATA_AIN_LATEST` between sessions so `MEAS:VOLT:DC?` works; while streaming the deferred task refreshes LATEST itself. In standby no input is converted: `MEAS:VOLT:DC? <input>` refuses with `-200`, the list form reads `9.91E+37` for an enabled input, and `Power_Up()` forgets which slots were converted, so an old value is never answered as new (#1485)
 - The per-channel `ADC_DATA0-4` ISR handlers are stubs (#292 removed the batch ISR; ~5 µs entry/exit per tick was the T1 bottleneck)
 
 **Type 2 — Shared MODULE7 (sequential mux scan):**
@@ -124,29 +124,33 @@ CONFigure:VOLTage:LOAD               # Load from NVM
 | 6 | Volts, 6 decimal places | `1.220703` (NQ3 default, 18-bit AD7609) |
 | 7 | Volts, 7 decimal places | `1.2207031` (NQ2 default, 24-bit AD7173) |
 
-**Board-specific defaults** (`tBoardConfig.DefaultVoltagePrecision`): NQ1=4, NQ3=6, NQ2=7 — but see the warning below: these are what the board config *declares*, not what a fresh device actually comes up with.
+**Board-specific defaults** (`tBoardConfig.DefaultVoltagePrecision`): NQ1=4, NQ3=6, NQ2=7.
 
-**NVM persistence**: Stored in `TopLevelSettings.voltagePrecision`. Saved via `CONF:DATA:SAVE`, loaded at boot from NVM.
+**NVM persistence**: Stored in `TopLevelSettings.voltagePrecision`. Saved via `CONFigure:VOLTage:SAVE`, loaded at boot from NVM.
 
-⚠️ **A fresh device boots at precision 0, NOT the board default** (#910). This
-file previously said "falls back to board config default on first boot"; that is
-wrong. On the first-boot path `daqifi_settings_SaveToNvm` runs at
-`app_freertos.c:593`, five lines *before* `InitBoardRuntimeConfig` at 598 — and
-it captures precision from the not-yet-initialised runtime config, overwriting
-the 4 that `LoadFactoryDeafult` just set with 0, in NVM and in the in-memory
-`tmpTopLevelSettings`. The guard at line 628 is `if (savedPrec <= 10)`, and 0
-satisfies it, so the already-corrupted 0 is what gets written into the runtime
-config a few lines later — nothing along this path can tell "deliberately
-integer millivolts" from "never initialised". Verified on hardware
-2026-08-30/31: NQ1 reads `CONF:VOLT:PREC?` = 0 on v3.7.2 and v3.7.3, after a
-PICkit flash and after an in-app bootloader update.
+**A board without valid saved settings starts at its board default** (#910): a
+blank settings page, a damaged one, or one erased by an update. Boot puts the
+default into the runtime config before the first save, because
+`daqifi_settings_SaveToNvm` stores the live precision. A stored 0 is the owner's
+choice and is kept; a stored value above 10 is not valid and gives the board
+default, in memory only.
 
-Practical consequences: **0 is the de facto shipped default** for every text
-consumer of it — CSV/JSON streaming and the `MEAS:VOLT:DC?` / `SOUR:VOLT:LEV?`
-replies — since ProtoBuf ships raw ADC codes and is agnostic to this setting;
-daqifi-core and the desktop app have always seen 0 through those text paths, so
-it is not safe to "fix" unilaterally (#910 explains the coordination needed).
-And **any cap or ceiling measurement must pin
+⚠️ **Firmware up to and including v3.9.1 stored 0 when the page was missing or
+damaged**: the first save ran before the runtime config existed. Two
+consequences remain:
+
+- A board that first started on such firmware holds a 0 its owner never chose,
+  and keeps it. Nothing can tell that 0 from a deliberate one.
+- The bootloader before v3.9.0 erases the saved settings on every in-app
+  update. A board that has it therefore gets its board default, not 0, after
+  each update, even if the owner had saved 0.
+
+This changes the text outputs only: CSV and JSON streaming and the
+`MEAS:VOLT:DC?` / `SOUR:VOLT:LEV?` replies go from whole millivolts to volts with
+decimals. ProtoBuf carries raw ADC codes and does not use this setting. To go
+back: `CONFigure:VOLTage:PRECision 0`, then `CONFigure:VOLTage:SAVE`.
+
+**Any cap or ceiling measurement must pin
 precision explicitly** — 0 takes the `int_to_str` fast path while 4 formats a
 float per channel per sample, a first-order encoder cost, so an unpinned board
 silently measures the cheap path (`--precision` in
@@ -286,6 +290,8 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 - **STOP**, over USB after plugging in again or over WiFi: the file is closed as always.
 - **Card error or full card:** the SD task unmounts the card and closes the file at once, then tries to go on in the next part. If no part can be opened for the grace time, the session stops (bit 12). Not so when `SD:FILE` allowed overwriting (`,1`) and the card is full: each retry opens the same empty part again, which counts as a working card, so the session goes on until a STOP or a low battery. What was recorded before that is closed and kept.
 - **Battery low:** below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. Below 15 % the 5 V and 10 V rails go off first (`POWERED_UP_EXT_DOWN`); the recording goes on.
+
+**A low battery ends a recording** (#1556): below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. The 5 V and 10 V rails go off first, below 15 % or on that signal (`POWERED_UP_EXT_DOWN`), and the signal is read again without their load, so one dip does not shut the board down.
 
 **When the card pauses** (#1526): with SD as the only output the encoder waits for room in the SD ring, and the samples wait in the queue behind it. Data is lost only once both are full. Before, a packet was thrown away as soon as the ring had under 128 bytes free. The wait ends when
 - SD stops accepting data (`sd_card_manager_IsBufferAccepting`: card gone, file could not be opened). A file change does accept data, so the wait goes on there.
