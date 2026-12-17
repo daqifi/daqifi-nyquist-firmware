@@ -19,6 +19,7 @@
 #include "../../services/daqifi_settings.h"  // #454: load autoPowerOnUsb from NVM
 #include "../../services/sd_card_services/sd_card_manager.h"
 #include "../../services/SCPI/SCPIInterface.h"  // SCPI_StopStreamingForPowerDown
+#include "../../services/streaming.h"  // #1485: Streaming_IsActiveOn*Interface
 
 static void Power_FinishStreamingBeforeRailsOff(void);
 #include "driver/usb/usbhs/src/plib_usbhs_header.h"
@@ -75,6 +76,29 @@ static void Power_FinishStreamingBeforeRailsOff(void);
  * comparisons guard on battVoltageValid (chargePct holds UNKNOWN exactly when
  * !battVoltageValid), so a stale UNKNOWN never reads as a dead battery. */
 #define BATT_CHARGE_UNKNOWN (-1)
+
+/* #1485: the standby health read (Power_StandbyHealthSample).
+ * REF_SETTLE: measured on one NQ1 in standby (2026-12-14, #1485), the
+ * monitors read settled ~7 ms after EN_Vref and up to 11 % high before that;
+ * 20 ms is ~3x that, fixed rather than polled because the 2.5VREF monitor is
+ * ratiometric to the reference it would be checking and reads 2.5012 even
+ * unsettled. SCAN: the #1443 idle re-arm bound for one scan. WAIT: the
+ * caller's bound -- one power-task pass (~100 ms), the settle and the scan,
+ * with margin. REUSE: a client polling quickly does not cycle the reference
+ * continuously. */
+#define POWER_HEALTH_REF_SETTLE_MS  20u
+#define POWER_HEALTH_SCAN_MS        50u
+#define POWER_HEALTH_WAIT_MS        1500u
+#define POWER_HEALTH_REUSE_MS       1000u
+
+/* Written by the power task (sHealthGen/Ok/Tick, inside one critical
+ * section) and by requesters (sHealthWanted); every field is one aligned
+ * 32-bit or smaller store. A requester snapshots sHealthGen and waits for it
+ * to move, so any number of requesters are served by one scan. */
+static volatile bool sHealthWanted = false;
+static volatile uint32_t sHealthGen = 0u;
+static volatile bool sHealthOk = false;
+static volatile TickType_t sHealthTick = 0u;
 #define BATT_HYST 10.0         /* Must charge 10% above threshold to re-enable */
 
 //! Pointer to a data structure for storing the configuration data
@@ -400,6 +424,130 @@ void Power_Init(
     // For now, keeping the basic initialization
 }
 
+/* #1485: the power task's half of Power_StandbyHealthSample. The rails have
+ * one writer, this task, so the reference is driven here and never from the
+ * requester. Refused (no rail touched) unless the board is in STANDBY with no
+ * power change pending: a pending power-up makes the data fresh anyway, and a
+ * transition requested during the settle is serviced on the next pass, after
+ * EN_Vref is put back. Power_Up() sets EN_Vref itself, so it cannot be left
+ * off by an interleaving. */
+/* #1485 r2: drive the ADC reference pin and NOTHING else. Power_Write()
+ * reconciles every rail against pWriteVariables, and after a cold boot with
+ * no power cycle those are Power_Init's zeroes, not the pins: EN_12V_Val=false
+ * is "12 V ON" for that active-low enable while GPIO init left RH15 high
+ * (off), so an all-rail write here turned the 12 V rail on and left it on
+ * (fw#1499 r1 audit, both legs). This mirrors Power_Write's EN_Vref branch
+ * only, and keeps EN_Vref_Val in step with the pin. */
+static void Power_DriveVrefOnly(bool on) {
+    pWriteVariables->EN_Vref_Val = on;
+    if (on) {
+        PWR_VREF_EN_OutputEnable();
+        PWR_VREF_EN_Set();
+    } else {
+        PWR_VREF_EN_Clear();
+    }
+}
+
+static void Power_ServiceStandbyHealth(void) {
+    /* A sample past its reuse time is dropped here, on every pass (~100 ms).
+     * Judged only by tick age at the next request, it would read as recent
+     * again for 1 s once per 2^32 ticks (49.7 days). */
+    taskENTER_CRITICAL();
+    if (sHealthOk && (xTaskGetTickCount() - sHealthTick) >=
+            pdMS_TO_TICKS(POWER_HEALTH_REUSE_MS)) {
+        sHealthOk = false;
+    }
+    taskEXIT_CRITICAL();
+    if (!sHealthWanted) {
+        return;
+    }
+    sHealthWanted = false;
+    bool ok = false;
+    if (pData->powerState == STANDBY &&
+        pData->requestedPowerState == NO_CHANGE) {
+        /* Put back exactly the pin state found -- off in standby, but read
+         * rather than assumed. */
+        const bool vrefWas = ReadGpioPinStateLatched(pConfig->EN_Vref_Ch,
+                                                     pConfig->EN_Vref_Bit);
+        Power_DriveVrefOnly(true);
+        vTaskDelay(pdMS_TO_TICKS(POWER_HEALTH_REF_SETTLE_MS));
+        ok = ADC_StandbyMonitorScan(POWER_HEALTH_SCAN_MS);
+        Power_DriveVrefOnly(vrefWas);
+        if (!ok) {
+            LOG_E("[POWER] standby health read: no monitor scan stored "
+                  "within %u ms (#1485)", (unsigned)POWER_HEALTH_SCAN_MS);
+        }
+    }
+    taskENTER_CRITICAL();
+    if (ok) {
+        sHealthTick = xTaskGetTickCount();
+    }
+    sHealthOk = ok;
+    sHealthGen++;
+    taskEXIT_CRITICAL();
+}
+
+/* May a requester wait for a standby health sample? The wait blocks the
+ * caller, and on the USB task that stops the transmit pump, so it must never
+ * overlap a stream. STANDBY is published while a running stream is still being
+ * drained: the request covers a SCPI/button power-down, the stream check the
+ * critical-battery one, which posts no request. */
+static bool Power_HealthWaitAllowed(void) {
+    return pData->powerState == STANDBY &&
+           pData->requestedPowerState == NO_CHANGE &&
+           !Streaming_IsActiveOnNonWifiInterface() &&
+           !Streaming_IsActiveOnWifiInterface();
+}
+
+bool Power_StandbyHealthSample(void) {
+    if (!Power_HealthWaitAllowed()) {
+        return false;
+    }
+    taskENTER_CRITICAL();
+    const bool recent = sHealthOk &&
+        (xTaskGetTickCount() - sHealthTick) < pdMS_TO_TICKS(POWER_HEALTH_REUSE_MS);
+    const uint32_t gen = sHealthGen;
+    if (!recent) {
+        sHealthWanted = true;
+    }
+    taskEXIT_CRITICAL();
+    if (recent) {
+        return true;
+    }
+    const TickType_t t0 = xTaskGetTickCount();
+    while (sHealthGen == gen) {
+        /* Re-checked on every poll, so a power-up posted meanwhile releases
+         * this caller before a stream can start: STANDBY is left only through
+         * a posted request, which stays pending across Power_Up()'s 200 ms of
+         * delays, and a stream START refuses until Power_Up() has published
+         * the powered state. The request left in sHealthWanted is harmless:
+         * the power task refuses it outside STANDBY. */
+        if (!Power_HealthWaitAllowed()) {
+            return false;
+        }
+        if ((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(POWER_HEALTH_WAIT_MS)) {
+            LOG_E("[POWER] standby health read: not serviced within %u ms (#1485)",
+                  (unsigned)POWER_HEALTH_WAIT_MS);
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return sHealthOk;
+}
+
+int16_t Power_ChargePctFromVoltage(double voltage) {
+    if (!(voltage > 0.1)) {
+        return BATT_CHARGE_UNKNOWN;
+    }
+    if (voltage < 3.17) {
+        return 0;
+    }
+    if (voltage > 3.868) {
+        return 100;
+    }
+    return (int16_t)(142.92 * voltage - 452.93);
+}
+
 void Power_Tasks(void) {
     /* Initialize battery management if needed */
     if (pData->BQ24297Data.initComplete == false) {
@@ -441,6 +589,11 @@ void Power_Tasks(void) {
         BQ24297_UpdateStatus();
         BQ24297_UpdateBatteryStatus();
     }
+
+    /* #1485: a standby health read, if one was asked for. Before the state
+     * update, so a sample asked for while a transition is pending is refused
+     * by its own check rather than taken across it. */
+    Power_ServiceStandbyHealth();
 
     /* Update power state at 1 second intervals */
     static TickType_t lastUpdateTime = 0;
@@ -533,7 +686,11 @@ void Power_Write(void) {
 }
 
 static void Power_Up(bool enableExtPower) {
-    
+    /* #1485: a timed-out standby health scan keeps its hold so a late result
+     * cannot reach a user slot; leaving STANDBY releases it, before any
+     * stream can start. */
+    ADC_ReleaseHealthScanHold();
+
     /* Wait for battery management initialization with timeout
      * Prevents indefinite blocking if BQ24297 fails to initialize
      * Timeout: 5 seconds (50 x 100ms)
@@ -1267,15 +1424,11 @@ static void Power_UpdateChgPct(void) {
      * stale 0 — report UNKNOWN, NOT 0%, so no consumer treats it as a dead
      * battery. (The power-up gate uses the BQ's authoritative vsysStat, not this.)
      */
-    if (!pData->battVoltageValid) {
-        pData->chargePct = BATT_CHARGE_UNKNOWN;
-    } else if (pData->battVoltage < 3.17) {
-        pData->chargePct = 0;
-    } else if (pData->battVoltage > 3.868) {
-        pData->chargePct = 100;
-    } else {
-        pData->chargePct = (int16_t)(142.92 * pData->battVoltage - 452.93);
-    }
+    /* #1485: the map itself is Power_ChargePctFromVoltage, shared with the
+     * standby BAT:LEVel? read so the two cannot drift. */
+    pData->chargePct = pData->battVoltageValid
+        ? Power_ChargePctFromVoltage(pData->battVoltage)
+        : BATT_CHARGE_UNKNOWN;
 }
 
 static void Power_Update_Settings(void) {
