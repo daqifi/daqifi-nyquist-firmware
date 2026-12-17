@@ -89,6 +89,35 @@ void ADC_EOSInterruptCB(uintptr_t context);
  *  read yet.  Use with xTaskGetTickCount() to compute stale age. */
 uint32_t ADC_GetLastDiagScanTick(void);
 
+/*!
+ * #1485: one scan of the shared-core inputs for the power task's standby
+ * health read, then wait (at most timeoutMs) for the end-of-scan task to
+ * store it. Power task only, in STANDBY with no power change pending, with
+ * the ADC reference already settled. Refuses (returns false, no trigger) while
+ * any stream is enabled. The idle scan does not run in standby (measured:
+ * DIAG:ADC? AGE climbs there on main), so the scan does not collide with one.
+ * While it is in flight a hold (ADC_IsHealthScanHeld) keeps user-channel
+ * results out of both result paths and threshold events from acting, so only
+ * the monitoring channels change. Returns true when a monitor result was
+ * stored, i.e. ADC_GetLastDiagScanTick() moved.
+ */
+bool ADC_StandbyMonitorScan(uint32_t timeoutMs);
+
+/*!
+ * #1485: true while a standby health scan is in flight (or timed out and has
+ * not been released). ISR-safe. A consumer of conversion EVENTS (the threshold
+ * comparators) uses this so a health scan never acts on user state. It is NOT
+ * "in standby": a stream still draining after STANDBY is published is real
+ * data and must not be gated.
+ */
+bool ADC_IsHealthScanHeld(void);
+
+/*!
+ * #1485: release a hold left by a timed-out health scan. Power task only,
+ * called from Power_Up() before any stream can start.
+ */
+void ADC_ReleaseHealthScanHold(void);
+
 /* #1443: wait (bounded) until no idle conversion is in flight; Streaming_Start
  * calls it before invalidating LATEST, Streaming_Stop before clearing Running.
  * False if a wait expired (the caller logs and proceeds). Task context only. */

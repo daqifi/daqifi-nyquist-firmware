@@ -30,7 +30,7 @@ The PIC32MZ ADCHS peripheral has two classes of ADC channels with different read
 - NQ1 channels: ch4 (MODULE4), ch8 (MODULE0), ch10 (MODULE1), ch12 (MODULE2), ch14 (MODULE3)
 - Each channel has its own SAR ADC module — all convert simultaneously on the streaming-timer hardware trigger (TMR5 match, #282); conversion completes ~1.3 µs later
 - **Streaming reads (#541 D-A)**: the deferred streaming task reads `ADCDATAx` directly, gated on the per-input `ARDY` flag (sets at conversion end, clears on read — fresh-per-tick by construction, no interrupt dependency). A not-ready miss leaves that channel's validMask bit 0 for the tick and bumps the `T1ArdyMisses` stat (expected ~0; <0.1% under pool saturation)
-- **Idle reads**: `MC12bADC_EosInterruptTask` still reads T1 into `BOARDDATA_AIN_LATEST` between sessions so `MEAS:VOLT:DC?` works; while streaming the deferred task refreshes LATEST itself
+- **Idle reads**: `MC12bADC_EosInterruptTask` still reads T1 into `BOARDDATA_AIN_LATEST` between sessions so `MEAS:VOLT:DC?` works; while streaming the deferred task refreshes LATEST itself. In standby no input is converted: `MEAS:VOLT:DC? <input>` refuses with `-200`, the list form reads `9.91E+37` for an enabled input, and `Power_Up()` forgets which slots were converted, so an old value is never answered as new (#1485)
 - The per-channel `ADC_DATA0-4` ISR handlers are stubs (#292 removed the batch ISR; ~5 µs entry/exit per tick was the T1 bottleneck)
 
 **Type 2 — Shared MODULE7 (sequential mux scan):**
@@ -286,6 +286,8 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 - **STOP**, over USB after plugging in again or over WiFi: the file is closed as always.
 - **Card error or full card:** the SD task unmounts the card and closes the file at once, then tries to go on in the next part. If no part can be opened for the grace time, the session stops (bit 12). Not so when `SD:FILE` allowed overwriting (`,1`) and the card is full: each retry opens the same empty part again, which counts as a working card, so the session goes on until a STOP or a low battery. What was recorded before that is closed and kept.
 - **Battery low:** below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. Below 15 % the 5 V and 10 V rails go off first (`POWERED_UP_EXT_DOWN`); the recording goes on.
+
+**A low battery ends a recording** (#1556): below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. The 5 V and 10 V rails go off first, below 15 % or on that signal (`POWERED_UP_EXT_DOWN`), and the signal is read again without their load, so one dip does not shut the board down.
 
 QUES bits are set in real-time during streaming and cleared when streaming stops. The QUES CONDition register reflects the *current* health; the QUES EVENt register latches transitions (clears on read).
 
