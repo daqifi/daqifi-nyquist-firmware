@@ -22,13 +22,13 @@ import sys
 from check_1425_usb_never_blocks_sd import run_c, run_main
 
 PARTS = (
-    ('Streaming_SdWaits', r'^static inline bool Streaming_SdWaits\(.*?^\}\n'),
+    ('Streaming_SdWaits', r'^#define STREAM_SD_RING_TAIL_MAX.*?^\}\n'),
     ('Streaming_SdTakesPacket', r'^static inline bool Streaming_SdTakesPacket\(.*?^\}\n'),
     ('Streaming_SdMayWait', r'^#define STREAM_SD_WAIT_DIO_LIMIT.*?^\}\n'),
     ('the write results', r'^#define STREAM_WRITE_RETURN_TIMEOUT.*?^#define STREAM_WRITE_RETURN_STOPPED[^\n]*\n'),
     ('Streaming_WriteWithRetry',
      r'^typedef bool \(\*StreamMayWaitFn\)\(void\);.*?^static size_t Streaming_WriteWithRetry\(.*?^\}\n'),
-    ('Streaming_NoteSdWait', r'^static void Streaming_NoteSdWait\(.*?^\}\n'),
+    ('Streaming_NoteSdWait', r'^/\* #1526: what Streaming_NoteSdWait remembers.*?^static void Streaming_NoteSdWait\(.*?^\}\n'),
 )
 TEXT = (
     (2, 'hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);'),
@@ -37,6 +37,9 @@ TEXT = (
     (1, 'packetSize, usbCap, NULL);'),
     (1, 'packetSize, wifiCap,\n                    NULL);'),
     (1, 'sdCap, Streaming_SdMayWait);\n                    Streaming_NoteSdWait('),
+    # Boot and Streaming_ClearStats (inside its critical section) zero the
+    # note together with the counter.
+    (2, 'memset((void*)&gStreamStats, 0, sizeof(gStreamStats));\n    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));'),
 )
 
 PRE = r'''
@@ -44,6 +47,7 @@ PRE = r'''
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 typedef enum { StreamingInterface_USB = 0, StreamingInterface_WiFi = 1,
                StreamingInterface_SD = 2, StreamingInterface_UsbAndSd = 3 } StreamingInterface;
 typedef enum { Streaming_ProtoBuffer = 0, Streaming_Json = 1, Streaming_Csv = 2,
@@ -96,7 +100,11 @@ int main(void) {
             const bool w = !d && (e == Streaming_Csv || e == Streaming_CsvCompact
                                   || e == Streaming_ProtoBuffer);
             EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 32768, 8192) == w);
-            EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8192, 8192) == w);
+            /* The SD task leaves up to 511 bytes in the ring (whole sectors only). */
+            EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8192 + 511, 8192) == w);
+            EXPECT(!Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8192 + 510, 8192));
+            EXPECT(!Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8192, 8192));
+            EXPECT(!Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 4096, 4096));
             /* a ring smaller than the encoder buffer never waits (#1568) */
             EXPECT(!Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8191, 8192));
             EXPECT(!Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 4096, 8192));
@@ -152,8 +160,13 @@ int main(void) {
     gStreamStats.queueDroppedSamples = 20; Streaming_NoteSdWait(0);
     EXPECT(logs == 1);
     what = "loss during the wait, statistics cleared before";
+    gStreamStats.queueDroppedSamples = 0; memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));
     gStreamStats.queueDroppedSamples = 5; gSdWriteWaited = true; Streaming_NoteSdWait(900);
     EXPECT(logs == 2 && loggedMs == 900 && loggedLost == 5);
+    what = "cleared, then exactly as many lost again";
+    gStreamStats.queueDroppedSamples = 0; memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));
+    gStreamStats.queueDroppedSamples = 5; gSdWriteWaited = true; Streaming_NoteSdWait(700);
+    EXPECT(logs == 3 && loggedMs == 700 && loggedLost == 5);
     return bad;
 }
 '''
@@ -246,8 +259,10 @@ MUTANTS = (
     ('an unchecked encoding waits', '            (Streaming_EncodingIsCsv(encoding) ||\n', '            (encoding != Streaming_Json ||\n'),
     ('CSV does not wait', '            (Streaming_EncodingIsCsv(encoding) ||\n', '            (false ||\n'),
     ('protobuf never waits', '             (encoding == Streaming_ProtoBuffer));', '             false);'),
-    ('a small ring waits', '           (sdCap >= encoderBuffer);', '           true;'),
-    ('a ring the size of the buffer does not wait', '(sdCap >= encoderBuffer)', '(sdCap > encoderBuffer)'),
+    ('a small ring waits', '           (sdCap >= encoderBuffer + STREAM_SD_RING_TAIL_MAX);', '           true;'),
+    ('the sector tail is forgotten', '(sdCap >= encoderBuffer + STREAM_SD_RING_TAIL_MAX)', '(sdCap >= encoderBuffer)'),
+    ('a ring just big enough does not wait', '(sdCap >= encoderBuffer + STREAM_SD_RING_TAIL_MAX)', '(sdCap > encoderBuffer + STREAM_SD_RING_TAIL_MAX)'),
+    ('the tail is one byte short', '#define STREAM_SD_RING_TAIL_MAX 511U', '#define STREAM_SD_RING_TAIL_MAX 510U'),
     ('the rule judges the free space', '                Streaming_RingCapacity(StreamingBufferPool_SdCircularSize(),\n                                       sdSize),',
      '                sdSize,'),
     ('waits although SD does not accept', 'return sd_card_manager_IsBufferAccepting() &&\n',
@@ -259,10 +274,12 @@ MUTANTS = (
     ('never gives up the wait', '    return refused;', '    return false;'),
     ('a stop is booked as a loss', '    if (cfg && !cfg->IsEnabled) {\n        *result = STREAM_WRITE_RETURN_STOPPED;\n        return true;',
      '    if (cfg && !cfg->IsEnabled) {\n        *result = STREAM_WRITE_RETURN_TIMEOUT;\n        return true;'),
-    ('loss after the wait is missed', 'const bool blamed = waited || waitedBefore;',
-     'const bool blamed = waited;'),
-    ('any queue loss is blamed on SD', 'const bool blamed = waited || waitedBefore;',
-     'const bool blamed = true;'),
+    ('loss after the wait is missed', 'blamed = waited || gSdWaitNote.waitedBefore;',
+     'blamed = waited;'),
+    ('any queue loss is blamed on SD', 'blamed = waited || gSdWaitNote.waitedBefore;',
+     'blamed = true;'),
+    ('a clear is not seen', 'memset((void*)&gStreamStats, 0, sizeof(gStreamStats));\n    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));  // #1526: zeroed with the counter\n    Streaming_EpochHorizonResetIfIdle();',
+     'memset((void*)&gStreamStats, 0, sizeof(gStreamStats));\n    Streaming_EpochHorizonResetIfIdle();'),
     ('a wait counts for ever', '    gSdWriteWaited = false;\n    if ((lost', '    if ((lost'),
     ('no status bit', '    gQuesBits |= QUES_BIT_SD_OVERFLOW;\n    taskEXIT_CRITICAL();\n    LOG_E_SESSION(LOG_SESSION_SD_WAIT',
      '    taskEXIT_CRITICAL();\n    LOG_E_SESSION(LOG_SESSION_SD_WAIT'),

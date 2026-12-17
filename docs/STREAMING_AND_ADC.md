@@ -296,7 +296,7 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 **When the card pauses** (#1526): with SD as the only output the encoder waits for room in the SD ring, and the samples wait in the queue behind it. Data is lost only once both are full. Before, a packet was thrown away as soon as the ring had under 128 bytes free. It waits only with CSV or protobuf, and only while the digital port is off. The other sessions keep the old rule (`Streaming_SdWaits`), because the backlog a wait leaves in the queue would cost data of its own:
 - JSON: `Json_Encode` writes every queued sample's `"ts"`/`"ai"` pair into one object, and a JSON parser keeps only the last (#1569);
 - the digital port on, any encoding. The protobuf encoder takes one digital sample per call, so after a backlog the digital values would go out with later timestamps (#1567). CSV pairs the analog and digital queues by order, so a sample one queue loses and the other keeps shifts every later pair (#1570);
-- an SD ring smaller than the encoder buffer: the first encode of a batch could fill the whole encoder buffer from the backlog, a packet the ring can never hold (#1568).
+- an SD ring that cannot hold a full encoder buffer plus 511 bytes: the first encode of a batch can fill the whole encoder buffer from the backlog (#1568), and the SD task writes whole 512-byte sectors only, so up to 511 bytes stay in the ring while the encoder waits. Such a packet would wait the full 10 s on a healthy card. With the defaults (32 KB ring, 8 KB encoder buffer) it waits; only rings set smaller with `SYSTem:MEMory:*` do not.
 
 The wait ends when
 - SD stops accepting data (`sd_card_manager_IsBufferAccepting`: card gone, file could not be opened). A file change does accept data, so the wait goes on there.

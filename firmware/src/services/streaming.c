@@ -2096,11 +2096,15 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
  *   digital values go out with later timestamps (#1567). CSV pairs the two
  *   queues by order, so a sample one queue loses and the other keeps, which a
  *   backlog makes routine, shifts every later pair (#1570);
- * - an SD ring smaller than the encoder buffer: the first encode of a batch
- *   may fill the whole encoder buffer from the backlog, and a packet larger
- *   than the ring can never be written (#1568).
+ * - an SD ring that cannot take a full encoder buffer on top of the tail the
+ *   SD task leaves in it: the first encode of a batch may fill the whole
+ *   encoder buffer from the backlog (#1568), and the SD task drains whole
+ *   512-byte sectors only (sd_card_manager.c's steady-state write loop rounds
+ *   maxExtract down to a sector), so up to 511 bytes stay in the ring while the
+ *   encoder waits. Such a packet would wait the full 10 s on a healthy card.
  * Encodings are listed, not excluded, so one added later does not wait until
  * someone checks its encoder. */
+#define STREAM_SD_RING_TAIL_MAX 511U
 static inline bool Streaming_SdWaits(StreamingInterface active,
                                      StreamingEncoding encoding,
                                      bool dioLogged, size_t sdCap,
@@ -2109,7 +2113,7 @@ static inline bool Streaming_SdWaits(StreamingInterface active,
             (Streaming_EncodingIsCsv(encoding) ||
              (encoding == Streaming_ProtoBuffer));
     return (active == StreamingInterface_SD) && backlogSafe &&
-           (sdCap >= encoderBuffer);
+           (sdCap >= encoderBuffer + STREAM_SD_RING_TAIL_MAX);
 }
 
 /* #1526: does SD get this packet? In a session that waits, yes whenever the SD
@@ -2899,6 +2903,16 @@ static void Streaming_CountSdDrop(size_t packetSize) {
     taskEXIT_CRITICAL();
 }
 
+/* #1526: what Streaming_NoteSdWait remembers from the previous SD write:
+ * queueDroppedSamples then, and whether and how long that write waited.
+ * Written only under a critical section, by Streaming_NoteSdWait and by
+ * Streaming_ClearStats (which zeroes it with the counter), and zeroed at boot. */
+static struct {
+    uint32_t lostSeen;
+    bool waitedBefore;
+    TickType_t ticksBefore;
+} gSdWaitNote = {0U, false, 0U};
+
 /**
  * #1526: called after every write of a session that records to SD alone, with
  * how long the write waited. While the encoder waits for the card the samples
@@ -2907,21 +2921,24 @@ static void Streaming_CountSdDrop(size_t packetSize) {
  *
  * Counts from the previous write, not from the start of this wait: the queue
  * is still full just after a wait, so the loss can land between two writes.
- * Hence also the previous write's wait. A smaller counter means the statistics
- * were cleared in between.
+ * Hence also the previous write's wait. gSdWaitNote is zeroed with the
+ * counter, in Streaming_ClearStats' critical section, and read and updated
+ * here under the same lock, so a clear between two writes is never mistaken
+ * for "nothing lost".
  */
 static void Streaming_NoteSdWait(TickType_t ticks) {
-    static uint32_t lostSeen = 0U;
-    static bool waitedBefore = false;
-    static TickType_t ticksBefore = 0U;
     const bool waited = gSdWriteWaited;
-    const bool blamed = waited || waitedBefore;
-    const uint32_t lostNow = gStreamStats.queueDroppedSamples;
-    const uint32_t lost = (lostNow < lostSeen) ? lostNow : (lostNow - lostSeen);
-    const TickType_t longest = (ticks > ticksBefore) ? ticks : ticksBefore;
-    lostSeen = lostNow;
-    waitedBefore = waited;
-    ticksBefore = ticks;
+    bool blamed;
+    uint32_t lost;
+    TickType_t longest;
+    taskENTER_CRITICAL();
+    blamed = waited || gSdWaitNote.waitedBefore;
+    lost = gStreamStats.queueDroppedSamples - gSdWaitNote.lostSeen;
+    longest = (ticks > gSdWaitNote.ticksBefore) ? ticks : gSdWaitNote.ticksBefore;
+    gSdWaitNote.lostSeen = gStreamStats.queueDroppedSamples;
+    gSdWaitNote.waitedBefore = waited;
+    gSdWaitNote.ticksBefore = ticks;
+    taskEXIT_CRITICAL();
     gSdWriteWaited = false;
     if ((lost == 0U) || !blamed) {
         return;
@@ -3607,6 +3624,7 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gSdHeaderValid = false;
     gSdFirstFileHeaderPending = false;
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
+    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));  // #1526: zeroed with the counter
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018
@@ -4064,6 +4082,7 @@ void Streaming_ClearStats(void) {
     // for the duration of the clear.
     taskENTER_CRITICAL();
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
+    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));  // #1526: zeroed with the counter
     Streaming_EpochHorizonResetIfIdle();  // #1390: idle clears never alias
     gStatsEpoch++;  // #1390: samples queued before this belong to the cleared stats
     if (gStatsEpoch == gOldestLiveEpoch) {
