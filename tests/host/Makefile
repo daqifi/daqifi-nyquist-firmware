@@ -1245,6 +1245,29 @@ $(STANDBY1353_BIN): test_1353_standby_value.c test_framework.h \
                     $(STANDBY1353_HDR) $(RECIPES)
 	$(CC) $(CFLAGS) -o $(STANDBY1353_BIN) test_1353_standby_value.c
 
+# #1536: the interface a START picked by itself is not the user's INTerface 1.
+# Compiles the REAL decisions (StreamIfaceChoice.h, included as-is). The check
+# pins that SCPIInterface.c uses them, and START's #1529 refusal of WiFi while
+# SD is enabled. Two empty Harmony headers stand in for the ones
+# StreamingRuntimeConfig.h includes.
+IFACE1536_BIN := run_1536_iface_tests
+IFACE1536_HDR := ../../firmware/src/services/SCPI/StreamIfaceChoice.h
+
+$(IFACE1536_BIN): test_1536_stream_iface_choice.c test_framework.h \
+                  $(IFACE1536_HDR) $(wildcard stubs/iface_1536/*.h) \
+                  ../../firmware/src/state/runtime/StreamingRuntimeConfig.h \
+                  $(RECIPES)
+	$(CC) $(CFLAGS) -Istubs/iface_1536 -I../../firmware/src \
+	      -o $(IFACE1536_BIN) test_1536_stream_iface_choice.c
+
+.PHONY: check-1536-stream-iface-wiring
+check-1536-stream-iface-wiring: check_1536_stream_iface_wiring.py \
+                                ../../firmware/src/services/SCPI/SCPIInterface.c \
+                                $(RECIPES)
+	@python3 check_1536_stream_iface_wiring.py --self-test >/dev/null \
+	  || { python3 check_1536_stream_iface_wiring.py --self-test; exit 1; }
+	@python3 check_1536_stream_iface_wiring.py
+
 # #1279: SD operations restore the idle SD buffers a non-SD stream shrank.
 #
 # The REAL sizing (Streaming_ComputeAutoBuffers, streaming.c) and the REAL
@@ -9483,7 +9506,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEA
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(STALL1492_BIN) $(SESSION1492_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
 	./$(STALL1492_BIN)
@@ -9586,6 +9609,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEA
 	./$(GROW1349_BIN)
 	./$(SWAP1390_BIN)
 	./$(STANDBY1353_BIN)
+	./$(IFACE1536_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
@@ -10196,6 +10220,7 @@ clean:
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
+	rm -f $(IFACE1536_BIN)
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
