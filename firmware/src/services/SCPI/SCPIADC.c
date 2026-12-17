@@ -23,6 +23,7 @@
 #include "HAL/ADC/AdcThreshold.h"
 #include "state/runtime/BoardRuntimeConfig.h"
 #include "HAL/ADC.h"
+#include "HAL/Power/PowerApi.h"   /* #1485: Power_StandbyHealthSample */
 #include "../daqifi_settings.h"
 #include "HAL/TimerApi/TimerApi.h"
 #include "../streaming.h"
@@ -303,6 +304,31 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
             return SCPI_RES_ERR;
         }
 
+        /* #1485: a monitoring channel in standby. No monitor converts there,
+         * so the stored value is frozen and has no age. Answer a fresh one
+         * (Power_StandbyHealthSample), or refuse: a frozen value presented
+         * as a measurement is exactly what the standby rule forbids. The 10V
+         * monitor refuses outright -- it does not follow its rail (10.69-
+         * 11.22 V read with the rail off, one NQ1, 2026-12-14). User
+         * channels are not touched here. */
+        if (ch >= ADC_CHANNEL_3_3V) {
+            const tPowerData *pPower = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+            if (pPower != NULL && pPower->powerState == STANDBY) {
+                if (ch == ADC_CHANNEL_10V) {
+                    LOG_E("MEAS:VOLT:DC? ch%d: 10V monitor not available in standby (#1485)",
+                          (int)ch);
+                    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                    return SCPI_RES_ERR;
+                }
+                if (!Power_StandbyHealthSample()) {
+                    LOG_E("MEAS:VOLT:DC? ch%d: no fresh reading in standby (#1485)",
+                          (int)ch);
+                    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                    return SCPI_RES_ERR;
+                }
+            }
+        }
+
         MeasEmitSlot(context,
                 pRuntimeAInChannels->Data[index].IsEnabled, index, precision);
     } else {
@@ -313,7 +339,30 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
                 BOARDDATA_AIN_LATEST_SIZE,
                 0);
 
+        /* #1485 r2: the monitoring slots follow the single-channel contract
+         * in standby (fw#1499 r1 audit): a fresh sample first, or -200 when
+         * none can be taken. A list has no per-slot error, so the 10V
+         * monitor's slot answers the SCPI not-a-number value -- it does not
+         * follow its rail in standby. User slots are emitted as before. */
+        const tPowerData *pPowerAll = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+        const bool standbyAll = (pPowerAll != NULL) &&
+                                (pPowerAll->powerState == STANDBY);
+        const AInArray *pAInConfig = BoardConfig_Get(BOARDCONFIG_AIN_CHANNELS, 0);
+        if (standbyAll && !Power_StandbyHealthSample()) {
+            LOG_E("MEAS:VOLT:DC?: no fresh monitor reading in standby (#1485)");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            return SCPI_RES_ERR;
+        }
+
         for (i = 0; i<*pAInLatestSize; ++i) {
+            if (standbyAll && pAInConfig != NULL &&
+                pRuntimeAInChannels->Data[i].IsEnabled &&
+                i < pAInConfig->Size &&
+                pAInConfig->Data[i].DaqifiAdcChannelId == ADC_CHANNEL_10V) {
+                SCPI_ResultCharacters(context, MEAS_NAN_TEXT,
+                        sizeof (MEAS_NAN_TEXT) - 1u);
+                continue;
+            }
             MeasEmitSlot(context,
                     pRuntimeAInChannels->Data[i].IsEnabled, i, precision);
         }

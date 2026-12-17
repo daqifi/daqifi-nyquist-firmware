@@ -226,7 +226,12 @@ uint32_t GPIO_PortRead(GPIO_PORT port)
 */
 void GPIO_PortWrite(GPIO_PORT port, uint32_t mask, uint32_t value)
 {
-    *(volatile uint32_t *)(&LATA + (port * 0x40U)) = (*(volatile uint32_t *)(&LATA + (port * 0x40U)) & (~mask)) | (mask & value);
+    /* DAQiFi patch (#1561): the generated code rewrote the whole LATx register,
+     * which could undo a change another task or an ISR made to a different pin
+     * of the port. SET and CLR touch only the pins in the mask. Re-apply after a
+     * regeneration: see docs/BUILD_AND_TOOLCHAIN.md. */
+    *(volatile uint32_t *)(&LATASET + (port * 0x40U)) = mask & value;
+    *(volatile uint32_t *)(&LATACLR + (port * 0x40U)) = mask & ~value;
 }
 
 // *****************************************************************************
