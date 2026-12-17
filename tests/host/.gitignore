@@ -101,3 +101,4 @@ gen_1403_framing_gate.h
 run_1403_gate_tests
 run_1544_pwm_tests
 gen_1544_pwm.h
+run_1547_pwm_off_tests

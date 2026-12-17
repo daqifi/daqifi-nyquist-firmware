@@ -407,8 +407,19 @@ bool DIO_PWMWriteStateSingle(uint8_t dataIndex) {
         OcmpApi_Enable(pwmModId, pwmPPSPinNo);
         WriteGpioPin(enableChannel, enableBitPos, !enableInverted);
     } else {
+        /* #1547: the pin goes back to its DIO setting at once, not at the next
+         * stream: an output is driven at the stored level (the PWM setter has
+         * just stored 0), an input is released. Switching the driver off
+         * instead left an output floating while DIO:PORt:STATe? read its old
+         * latch. The latch is written first, so that the pin shows the new
+         * level, not the old one, from the moment the compare unit lets go. */
+        WriteGpioPin(gpBoardConfig->DIOChannels.Data[ dataIndex ].DataChannel,
+                     gpBoardConfig->DIOChannels.Data[ dataIndex ].DataBitPos,
+                     gpRuntimeBoardConfig->DIOChannels.Data[ dataIndex ].Value);
         OcmpApi_Disable(pwmModId, pwmPPSPinNo);
-        WriteGpioPin(enableChannel, enableBitPos, enableInverted);
+        /* Cannot refuse: the index and the claim were checked above and
+         * IsPwmActive is 0 here. */
+        (void)DIO_WriteStateSingle(dataIndex);
     }
     return true;
 }
