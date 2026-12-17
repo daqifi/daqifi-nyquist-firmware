@@ -19,6 +19,7 @@
 #include "UserI2c/UserI2c.h"   // #15 Phase-0: PCA9516A hub-enable boot hygiene
 #include "Util/Logger.h"
 #include "DioProbe.h"
+#include "DioPwmMath.h"
 #include "Util/TestHooks.h"
 //! Pointer to the board configuration. It must be set in the initialization
 static tBoardConfig *gpBoardConfig;
@@ -268,6 +269,11 @@ bool DIO_InitHardware(const tBoardConfig *pInitBoardConfiguration,
      * segments are isolated until the user I2C master claims them. */
     UserI2c_InitEnablesLow();
 
+    /* TMR3_Initialize (generated code) switches TMR3's interrupt on and nothing
+     * uses it. At one interrupt per PWM period, a PWM frequency in the MHz range
+     * would leave the CPU no time for any task. */
+    TimerApi_InterruptDisable(3);
+
     return true;
 }
 
@@ -407,88 +413,89 @@ bool DIO_PWMWriteStateSingle(uint8_t dataIndex) {
     return true;
 }
 
-bool DIO_PWMDutyCycleSetSingle(uint8_t dataIndex) {
-    /* Bounds-guard the table indexing below — see DIO_WriteStateSingle. */
-    if (gpBoardConfig == NULL || dataIndex >= gpBoardConfig->DIOChannels.Size) {
-        return false;
-    }
-    if (DIO_ChannelBlocked(dataIndex)) {
-        return false;
-    }
-    uint8_t pwmDriverInstance = gpBoardConfig->DIOChannels.Data[ dataIndex ].PwmOcmpId;
-    uint32_t timerFreq = TimerApi_FrequencyGet(3);
-    uint16_t pwmDutyCycle = gpRuntimeBoardConfig->DIOChannels.Data[ dataIndex ].PwmDutyCycle;
-    uint32_t pwmFrequency = gpRuntimeBoardConfig->DIOChannels.Data[ dataIndex ].PwmFrequency;
-    if (pwmFrequency == 0 || pwmDutyCycle == 0) {
-        return false;
-    }
-    uint16_t period = (timerFreq / pwmFrequency)*(pwmDutyCycle / 100.00);
-    OcmpApi_CompareValueSet(pwmDriverInstance, period);
-    return true;
-}
-
-/* TMR3, the shared PWM timebase: 16-bit period register, largest prescaler
- * /256 (the last entry of tim3PreScalers below). */
-#define DIO_PWM_TMR3_MAX_PERIOD   0xFFFFu
-#define DIO_PWM_TMR3_MAX_PRESCALE 256u
-
 uint32_t DIO_PwmMinFrequencyHz(void) {
-    uint32_t scaled = TimerApi_PeripheralClockHz() / DIO_PWM_TMR3_MAX_PRESCALE;
+    uint32_t scaled = TimerApi_PeripheralClockHz() / DIO_PWM_MAX_PRESCALE;
     /* ceil(scaled / max period): the smallest frequency whose period fits. */
-    uint32_t minHz = (scaled + DIO_PWM_TMR3_MAX_PERIOD - 1u) / DIO_PWM_TMR3_MAX_PERIOD;
+    uint32_t minHz = (scaled + DIO_PWM_MAX_COUNTS - 1u) / DIO_PWM_MAX_COUNTS;
     return (minHz == 0u) ? 1u : minHz;
 }
 
-bool DIO_PWMFrequencySet(uint8_t dataIndex) {
-    /* Bounds-guard the table indexing below — see DIO_WriteStateSingle. */
-    if (gpBoardConfig == NULL || dataIndex >= gpBoardConfig->DIOChannels.Size) {
-        return false;
+/* #1544: both setters check, store and program in one critical section, so a
+ * stored duty or frequency never differs from what the hardware was given. They
+ * do not ask DIO_ChannelBlocked: a compare register drives nothing while its
+ * PWM is off, and skipping a pin that a bus has borrowed would leave it with an
+ * old duty for later. The sections are bounded register work over 16 channels. */
+DioPwmResult_t DIO_PWMDutyCycleSet(uint8_t channel, uint16_t percent) {
+    if (gpBoardConfig == NULL || channel >= gpBoardConfig->DIOChannels.Size ||
+        percent > 100u) {
+        return DIO_PWM_BAD_ARGUMENT;
     }
-    if (DIO_ChannelBlocked(dataIndex)) {
-        return false;
+    const DIOConfig* pin = &gpBoardConfig->DIOChannels.Data[channel];
+    if (!pin->IsPwmCapable) {
+        return DIO_PWM_NOT_A_PWM_PIN;
+    }
+    DioPwmResult_t result = DIO_PWM_OK;
+    taskENTER_CRITICAL();
+    DIORuntimeConfig* state = &gpRuntimeBoardConfig->DIOChannels.Data[channel];
+    if (state->PwmFrequency != 0u) {
+        uint16_t compare = 0;
+        if (DioPwm_Compare(TimerApi_PeriodGet(3) + 1u, percent, &compare)) {
+            OcmpApi_CompareValueSet(pin->PwmOcmpId, compare);
+        } else {
+            result = DIO_PWM_DUTY_TOO_FINE;
+        }
+    }
+    /* Without a frequency TMR3 is stopped and there is no period to take a
+     * share of: DIO_PWMFrequencySet programs the stored duty later. */
+    if (result == DIO_PWM_OK) {
+        state->PwmDutyCycle = percent;
+    }
+    taskEXIT_CRITICAL();
+    return result;
+}
+
+DioPwmResult_t DIO_PWMFrequencySet(uint32_t hz, uint8_t* channel) {
+    if (gpBoardConfig == NULL) {
+        return DIO_PWM_BAD_ARGUMENT;
+    }
+    /* #716: the real PBCLK3, not the built-for constant -- otherwise a PWM
+     * frequency request is off by the same 1.26x as everything else on a
+     * config-word/application clock mismatch. */
+    uint8_t prescalerIndex = 0;
+    uint32_t counts = 0;
+    if (!DioPwm_Timebase(TimerApi_PeripheralClockHz(), hz, &prescalerIndex, &counts)) {
+        return DIO_PWM_FREQUENCY_RANGE;   /* #902: TMR3 untouched */
     }
 
-    const uint16_t tim3PreScalers[8] = {1, 2, 4, 8, 16, 32, 64, 256};
-    /* #716: the real PBCLK3, not the built-for constant — otherwise a PWM
-     * frequency request is off by the same 1.26x as everything else on a
-     * config-word/application clock mismatch. (The commented-out
-     * TimerApi_FrequencyGet(3) alternative would additionally divide by TMR3's
-     * prescaler, which this calculation applies itself just below.) */
-    uint32_t timerClock = TimerApi_PeripheralClockHz();
-    uint32_t pwmFrequency = gpRuntimeBoardConfig->DIOChannels.Data[ dataIndex ].PwmFrequency;
-    // #671 defense-in-depth: never divide the shared PWM timebase by zero — a
-    // MIPS integer div-by-zero traps to a general exception (device reset). The
-    // SCPI boundary now range-checks the channel index (SCPIDIO.c), so a valid
-    // channel's frequency is always > 0 here; this guards any other caller.
-    if (pwmFrequency == 0) {
-        return false;
-    }
-    uint32_t timer3ScaledClock = timerClock;
-    uint64_t temp;
-    uint8_t preScalerIndex = (sizeof (tim3PreScalers) / sizeof (tim3PreScalers[0])) - 1;
-    uint16_t period = 2000;
-    temp = (uint64_t)period * pwmFrequency; //2000 is kept as the ideal minimum period value
-    for (; preScalerIndex > 0; preScalerIndex--) {
-        timer3ScaledClock = timerClock / tim3PreScalers[preScalerIndex];
-        if (timer3ScaledClock > temp) {
+    const size_t size = gpBoardConfig->DIOChannels.Size;
+    uint16_t compare[MAX_DIO_CHANNEL] = {0};
+    DioPwmResult_t result = DIO_PWM_OK;
+    taskENTER_CRITICAL();
+    /* TMR3 drives every PWM pin, so the new period has to suit all duties. */
+    for (size_t i = 0; i < size; i++) {
+        if (gpBoardConfig->DIOChannels.Data[i].IsPwmCapable &&
+            !DioPwm_Compare(counts, gpRuntimeBoardConfig->DIOChannels.Data[i].PwmDutyCycle,
+                            &compare[i])) {
+            *channel = (uint8_t)i;
+            result = DIO_PWM_DUTY_TOO_FINE;
             break;
         }
     }
-    timer3ScaledClock = timerClock / tim3PreScalers[preScalerIndex];
-    /* #902: the quotient was assigned straight to the 16-bit period, so below
-     * the floor it truncated and the pin ran at an unrelated frequency with no
-     * error. Reject it before touching TMR3, so the running waveform stays. */
-    uint32_t fullPeriod = timer3ScaledClock / pwmFrequency;
-    if (fullPeriod == 0u || fullPeriod > DIO_PWM_TMR3_MAX_PERIOD) {
-        return false;
+    if (result == DIO_PWM_OK) {
+        TimerApi_Stop(3);
+        TimerApi_PreScalerSet(3, prescalerIndex);
+        TimerApi_PeriodSet(3, counts - 1u);
+        for (size_t i = 0; i < size; i++) {
+            gpRuntimeBoardConfig->DIOChannels.Data[i].PwmFrequency = hz;
+            if (gpBoardConfig->DIOChannels.Data[i].IsPwmCapable) {
+                OcmpApi_CompareValueSet(gpBoardConfig->DIOChannels.Data[i].PwmOcmpId,
+                                        compare[i]);
+            }
+        }
+        TimerApi_Start(3);
     }
-    period = (uint16_t)fullPeriod;
-    TimerApi_Stop(3);
-    TimerApi_PreScalerSet(3, preScalerIndex);
-    TimerApi_PeriodSet(3, period);
-    TimerApi_Start(3);
-
-    return true;
+    taskEXIT_CRITICAL();
+    return result;
 }
 
 void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples) {

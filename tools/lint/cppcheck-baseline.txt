@@ -17,7 +17,6 @@ firmware/src/HAL/DAC7718/DAC7718.c:379:43: style: Parameter 'ctx' can be declare
 firmware/src/HAL/DIO.c:235:10: style: The scope of the variable 'enableInverted' can be reduced. [variableScope]
 firmware/src/HAL/DIO.c:236:15: style: The scope of the variable 'enableChannel' can be reduced. [variableScope]
 firmware/src/HAL/DIO.c:237:13: style: The scope of the variable 'enableBitPos' can be reduced. [variableScope]
-firmware/src/HAL/DIO.c:474:23: style: Redundant initialization for 'timer3ScaledClock'. The initialized value is overwritten before it is read. [redundantInitialization]
 firmware/src/HAL/DIO.c:495:22: style: Variable 'DIOChruntimeConfig' can be declared as pointer to const [constVariablePointer]
 firmware/src/HAL/DIO.c:512:29: style: Condition 'DIO_ReadSampleByMask(latest,0xFFFF)' is always true [knownConditionTrueFalse]
 firmware/src/HAL/DioProbe.c:147:30: style: Variable 'rt' can be declared as pointer to const [constVariablePointer]

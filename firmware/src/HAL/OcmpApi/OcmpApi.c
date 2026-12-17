@@ -67,6 +67,17 @@ void OcmpApi_Initialize(OcmpApi_id_t id) {
     }
 }
 
+/* #1544: a PWM's first period uses OCxR; OCxRS only reaches it when a period
+ * ends (FRM DS61111E 16.3.3). Without this, a pin switched on after its duty
+ * changed would send one period of the old duty. OCxR is read-only while the
+ * PWM runs and writable while ON = 0 (Register 16-1). */
+#define OCMP_LOAD_FIRST_PERIOD(n)                       \
+    do {                                                \
+        if ((OC##n##CON & _OC##n##CON_ON_MASK) == 0u) { \
+            OC##n##R = OC##n##RS;                       \
+        }                                               \
+    } while (0)
+
 /* #902: every branch of OcmpApi_Enable/_Disable clears IOLOCK before its RPnR
  * write. Only OC1 did; the other five units' remap was dropped whenever IOLOCK
  * happened to be set (latent since #762 removed the lock-set sites, live
@@ -79,6 +90,7 @@ void OcmpApi_Enable(OcmpApi_id_t id, uint16_t portRemapPin) {
             DeviceRegistersUnlock();
             PORTS_RemapOutput(OUTPUT_FUNC_OC1,portRemapPin);
             SystemLock();
+            OCMP_LOAD_FIRST_PERIOD(1);
             OCMP1_Enable();
             break;
         case OCMPAPI_ID_3:
@@ -86,6 +98,7 @@ void OcmpApi_Enable(OcmpApi_id_t id, uint16_t portRemapPin) {
             DeviceRegistersUnlock();
             PORTS_RemapOutput(OUTPUT_FUNC_OC3,portRemapPin);
             SystemLock();
+            OCMP_LOAD_FIRST_PERIOD(3);
             OCMP3_Enable();
             break;
         case OCMPAPI_ID_4:
@@ -93,6 +106,7 @@ void OcmpApi_Enable(OcmpApi_id_t id, uint16_t portRemapPin) {
             DeviceRegistersUnlock();
             PORTS_RemapOutput(OUTPUT_FUNC_OC4,portRemapPin);
             SystemLock();
+            OCMP_LOAD_FIRST_PERIOD(4);
             OCMP4_Enable();
             break;
         case OCMPAPI_ID_6:
@@ -100,6 +114,7 @@ void OcmpApi_Enable(OcmpApi_id_t id, uint16_t portRemapPin) {
             DeviceRegistersUnlock();
             PORTS_RemapOutput(OUTPUT_FUNC_OC6,portRemapPin);
             SystemLock();
+            OCMP_LOAD_FIRST_PERIOD(6);
             OCMP6_Enable();
             break;
         case OCMPAPI_ID_7:
@@ -107,6 +122,7 @@ void OcmpApi_Enable(OcmpApi_id_t id, uint16_t portRemapPin) {
             DeviceRegistersUnlock();
             PORTS_RemapOutput(OUTPUT_FUNC_OC7,portRemapPin);
             SystemLock();
+            OCMP_LOAD_FIRST_PERIOD(7);
             OCMP7_Enable();
             break;
         case OCMPAPI_ID_8:
@@ -114,6 +130,7 @@ void OcmpApi_Enable(OcmpApi_id_t id, uint16_t portRemapPin) {
             DeviceRegistersUnlock();
             PORTS_RemapOutput(OUTPUT_FUNC_OC8,portRemapPin);
             SystemLock();
+            OCMP_LOAD_FIRST_PERIOD(8);
             OCMP8_Enable();
             break;
         default:
