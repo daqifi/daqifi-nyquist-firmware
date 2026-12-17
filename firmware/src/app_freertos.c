@@ -27,6 +27,7 @@
 #include "services/wifi_services/wifi_tcp_server.h"
 #include "services/wifi_services/iperf2/iperf2.h"
 #include "HAL/NVM/nvm.h"   /* #1153: nvm_MutexInit() */
+#include "state/board/NQ3BoardConfig.h"   /* NqBoardConfig_Get(), for every board */
 
 /*
  * SPI Coordination Framework for Future Extensibility
@@ -1047,6 +1048,18 @@ void app_PowerAndUITask(void) {
     }
 }
 
+/* Put a stored voltage precision into the runtime config. A value above 10
+ * cannot come from CONFigure:VOLTage:PRECision, so it is corrupt, and the
+ * board's own default is used instead. The runtime defaults are no fallback:
+ * they hold 4 on every board, while NQ3 declares 6 and NQ2 declares 7. */
+static void ApplySavedVoltagePrecision(uint8_t savedPrec) {
+    const tBoardConfig* pConfig = (const tBoardConfig*)NqBoardConfig_Get();
+    StreamingRuntimeConfig* pStreamCfg = BoardRunTimeConfig_Get(
+            BOARDRUNTIME_STREAMING_CONFIGURATION);
+    pStreamCfg->VoltagePrecision =
+            (savedPrec <= 10) ? savedPrec : pConfig->DefaultVoltagePrecision;
+}
+
 /* #1153: app_SystemInit()'s boot-time "load this record; if that failed,
  * fall back to factory defaults and persist them" sequence, below, for
  * BOTH TopLevelSettings and Wifi -- identical shape, parameterized by
@@ -1062,6 +1075,14 @@ static DaqifiSettingsUpdateDecision BootLoadOrFactoryDefaultFn(
     }
     DaqifiSettingsType* pType = (DaqifiSettingsType*)context;
     daqifi_settings_LoadFactoryDeafult(*pType, settings);
+    if (*pType == DaqifiSettings_TopLevelSettings) {
+        /* #910: the save that follows captures the precision from the runtime
+         * config, which InitBoardRuntimeConfig has not filled yet. Without
+         * this, the capture replaced the board default with whatever that RAM
+         * held: 0, a legal value (integer millivolts). */
+        ApplySavedVoltagePrecision(
+                settings->settings.topLevelSettings.voltagePrecision);
+    }
     return DAQIFI_SETTINGS_UPDATE_SAVE;
 }
 
@@ -1263,16 +1284,8 @@ void app_SystemInit() {
     InitializeBoardData(gpBoardData);
 
     // Apply persisted voltage precision to streaming runtime config
-    {
-        uint8_t savedPrec = tmpTopLevelSettings.settings.topLevelSettings.voltagePrecision;
-        if (savedPrec <= 10) {
-            StreamingRuntimeConfig *pStreamCfg = BoardRunTimeConfig_Get(
-                    BOARDRUNTIME_STREAMING_CONFIGURATION);
-            if (pStreamCfg != NULL) {
-                pStreamCfg->VoltagePrecision = savedPrec;
-            }
-        }
-    }
+    ApplySavedVoltagePrecision(
+            tmpTopLevelSettings.settings.topLevelSettings.voltagePrecision);
 
     // #14: Seed the runtime friendly-name cache from persisted NVM.
     daqifi_settings_SeedFriendlyName(
