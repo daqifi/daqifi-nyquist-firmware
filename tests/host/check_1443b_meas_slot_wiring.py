@@ -11,8 +11,9 @@ that both MEAS forms ask it. This checks the real sources:
       exit (ISR: taskEXIT_CRITICAL_FROM_ISR; task: taskEXIT_CRITICAL) -- so a
       reader that sees the flag sees a complete sample;
   W2  those are the ONLY assignments to AInLatestConverted in firmware/src
-      (third_party/libraries/config excluded), and init's memset is the only
-      memset/memcpy/memmove of it: nothing clears it, nothing else sets it;
+      (third_party/libraries/config excluded), and it is cleared in bulk in
+      two places only: init's memset and BoardData_AInForgetConverted's
+      (#1485, the power-up), the latter in a critical section;
   W3  InitializeBoardData clears it with a memset;
   W4  SCPI_ADCVoltageGet calls MeasEmitSlot exactly twice (single and
       all-channel form) and no longer reads a slot itself: no `Timestamp`,
@@ -115,13 +116,22 @@ def check(boarddata, scpiadc, others=()):
                         'setter\'s "= 1u"; want exactly the 2 in BoardData_Set (%s)'
                         % (len(writes), len(sets), sorted({w[0] for w in writes})))
 
-    # W2b: the one bulk write is init's memset
+    # W2b: the bulk writes are init's memset and the power-up's
     texts = [bd, sa] + [strip_comments(x) for _, x in others]
     bulk = sum(len(re.findall(r'\b(?:memset|memcpy|memmove)\s*\([^;]*AInLatestConverted', x))
                for x in texts)
-    if bulk != 1:
-        findings.append('W2: %d memset/memcpy/memmove of AInLatestConverted; want only '
-                        'the one in InitializeBoardData' % bulk)
+    if bulk != 2:
+        findings.append('W2: %d memset/memcpy/memmove of AInLatestConverted; want the '
+                        'ones in InitializeBoardData and BoardData_AInForgetConverted'
+                        % bulk)
+    forget = function_span(bd, 'BoardData_AInForgetConverted')
+    if forget is None or not re.fullmatch(
+            r'\s*\{?\s*taskENTER_CRITICAL\s*\(\s*\)\s*;\s*memset\s*\(\s*'
+            r'g_BoardData\s*\.\s*AInLatestConverted\s*,\s*0\s*,\s*sizeof\s*\(\s*'
+            r'g_BoardData\s*\.\s*AInLatestConverted\s*\)\s*\)\s*;\s*'
+            r'taskEXIT_CRITICAL\s*\(\s*\)\s*;\s*\}?\s*', bd[forget[0]:forget[1]]):
+        findings.append('W2: BoardData_AInForgetConverted must clear every mark, in a '
+                        'critical section, and do nothing else')
 
     # W3
     init = function_span(bd, 'InitializeBoardData')
@@ -202,6 +212,9 @@ MUTANTS = [
         '                g_BoardData.AInLatestConverted[index] = 0u;\n')]),
     ('init no longer clears the flag', 'bd', [(
         '    memset(boardData->AInLatestConverted, 0, sizeof (boardData->AInLatestConverted));\n', '')]),
+    ('the power-up forgets only half of the marks', 'bd', [(
+        '           sizeof (g_BoardData.AInLatestConverted));\n    taskEXIT_CRITICAL();',
+        '           sizeof (g_BoardData.AInLatestConverted) / 2u);\n    taskEXIT_CRITICAL();')]),
     ('all-channel form back on the Timestamp gate', 'sa', [(
         '            MeasEmitSlot(context,\n'
         '                    pRuntimeAInChannels->Data[i].IsEnabled, i, precision);',

@@ -30,8 +30,8 @@ reads the real source, comments stripped, and pins:
       VBATT sample or -1, and never writes chargePct;
   S6  DIAG:ADC? samples BEFORE it reads the snapshot, and prints 10V=NA in
       standby; SYST:INFo? prints NA for +10V in standby;
-  S7  MEAS:VOLT:DC? on a monitor in standby refuses the 10V channel and
-      refuses when no fresh sample was taken;
+  S7  MEAS:VOLT:DC? of one channel in standby refuses a user input, refuses
+      the 10V monitor, and refuses when no fresh sample was taken;
   S10 (r3) the gates key on the health-scan HOLD, never on powerState: STANDBY
       is published before a running stream is drained, so a powerState gate
       discards real stream samples and real crossings. The scan refuses while
@@ -40,7 +40,10 @@ reads the real source, comments stripped, and pins:
   S8  (r2) the threshold comparator ISR acknowledges a health-scan event but does
       not count, latch or mask -- a health scan must not consume a user alarm;
   S9  (r2) the all-channel MEAS:VOLT:DC? samples first in standby (or -200)
-      and answers the SCPI NaN for the 10V slot.
+      and answers the SCPI NaN for the 10V slot and every enabled user input;
+  S14 Power_Up forgets every "converted" mark after the last rail delay and
+      before it publishes the powered state, so no value from before or during
+      standby is answered as new; nothing else calls that function.
   S3 also pins (r2) that the service drives ONLY the reference pin and puts
   back the state it found: an all-rail Power_Write() there turned the active-
   low 12 V enable on after a cold boot.
@@ -182,12 +185,24 @@ def problems(src):
                             '{ return false; }') not in req:
         out.append('S11: the wait must re-check the refusal on every poll')
     if up is None or not re.search(
-            r'vTaskDelay\(pdMS_TO_TICKS\(50\)\); if \(enableExtPower && '
+            r'vTaskDelay\(pdMS_TO_TICKS\(50\)\); '
+            r'(?:BoardData_AInForgetConverted\(\); )?if \(enableExtPower && '
             r'pWriteVariables->EN_5_10V_Val\) \{ pData->powerState = POWERED_UP; \} '
             r'else \{ pData->powerState = POWERED_UP_EXT_DOWN; \} \}$', up) \
             or up.count('pData->powerState =') != 2 or 'requestedPowerState =' in up:
         out.append('S11: Power_Up must publish the powered state last, its request '
                    'still pending')
+
+    # S14
+    if up is None or not re.search(
+            r'EN_Vref_Val = true; Power_Write\(\); vTaskDelay\(pdMS_TO_TICKS\(50\)\); '
+            r'BoardData_AInForgetConverted\(\); if \(enableExtPower && ', up):
+        out.append('S14: Power_Up must forget the converted marks after the reference '
+                   'settled and before it publishes the powered state')
+    uses = sum(x.count('BoardData_AInForgetConverted(') for x in t.values())
+    if uses != 1:
+        out.append('S14: BoardData_AInForgetConverted is called %d times, want 1' % uses)
+
     calls = [t[k].count('Power_StandbyHealthSample()') for k in ('scpi', 'adcs')]
     if calls != [2, 2]:
         out.append('S11: expected 2+2 callers of Power_StandbyHealthSample, got %r' % calls)
@@ -223,11 +238,14 @@ def problems(src):
     # S7
     meas = re.sub(r'\s+', ' ', t['adcs'])
     if not re.search(r'if \(pPower != NULL && pPower->powerState == STANDBY\) \{ '
-                     r'if \(ch == ADC_CHANNEL_10V\) \{.*?SCPI_ErrorPush\(context, '
+                     r'if \(ch < ADC_CHANNEL_3_3V\) \{ LOG_E\([^;]*; SCPI_ErrorPush\(context, '
+                     r'SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \} '
+                     r'if \(ch == ADC_CHANNEL_10V\) \{ LOG_E\([^;]*; SCPI_ErrorPush\(context, '
                      r'SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \} '
                      r'if \(!Power_StandbyHealthSample\(\)\) \{.*?SCPI_ErrorPush\(context, '
                      r'SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \}', meas):
-        out.append('S7: MEAS:VOLT:DC? must refuse 10V and an unsampled monitor in standby')
+        out.append('S7: MEAS:VOLT:DC? must refuse a user input, 10V and an unsampled '
+                   'monitor in standby')
 
     # S8
     trip = body(t['thr'], 'void AdcThreshold_IsrTrip(')
@@ -242,9 +260,13 @@ def problems(src):
                      r'SCPI_ErrorPush\(context, SCPI_ERROR_EXECUTION_ERROR\); return SCPI_RES_ERR; \}',
                      meas):
         out.append('S9: the all-channel MEAS must sample first in standby or refuse')
-    if not re.search(r'DaqifiAdcChannelId == ADC_CHANNEL_10V\) \{ SCPI_ResultCharacters\(context, '
-                     r'MEAS_NAN_TEXT,', meas):
-        out.append('S9: the all-channel MEAS must answer NaN for the 10V slot in standby')
+    if not re.search(r'if \(standbyAll && pAInConfig != NULL && '
+                     r'pRuntimeAInChannels->Data\[i\]\.IsEnabled && i < pAInConfig->Size && '
+                     r'\(pAInConfig->Data\[i\]\.DaqifiAdcChannelId < ADC_CHANNEL_3_3V \|\| '
+                     r'pAInConfig->Data\[i\]\.DaqifiAdcChannelId == ADC_CHANNEL_10V\)\) '
+                     r'\{ SCPI_ResultCharacters\(context, MEAS_NAN_TEXT,', meas):
+        out.append('S9: the all-channel MEAS must answer NaN for the 10V slot and every '
+                   'enabled user input in standby')
     return out
 
 
@@ -292,8 +314,27 @@ MUTANTS = [
      '        if (standbyAll && !Power_StandbyHealthSample()) {',
      '        if (0) {'),
     ('S9 all-channel answers the 10V number in standby', 'adcs',
-     'pAInConfig->Data[i].DaqifiAdcChannelId == ADC_CHANNEL_10V) {',
-     'pAInConfig->Data[i].DaqifiAdcChannelId == 0xFFFFu) {'),
+     'pAInConfig->Data[i].DaqifiAdcChannelId == ADC_CHANNEL_10V)) {',
+     'pAInConfig->Data[i].DaqifiAdcChannelId == 0xFFFFu)) {'),
+    ('S9 all-channel answers frozen user inputs in standby', 'adcs',
+     '(pAInConfig->Data[i].DaqifiAdcChannelId < ADC_CHANNEL_3_3V ||',
+     '(false ||'),
+    ('S7 a frozen user input is answered in standby', 'adcs',
+     '            if (ch < ADC_CHANNEL_3_3V) {', '            if (0) {'),
+    ('S7 the user-input refusal pushes no error', 'adcs',
+     'inputs are not measured in standby (#1485)",\n                      (int)ch);\n'
+     '                SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n',
+     'inputs are not measured in standby (#1485)",\n                      (int)ch);\n'),
+    ('S14 Power_Up keeps the marks from before standby', 'pwr',
+     '    BoardData_AInForgetConverted();\n', ''),
+    ('S14 the marks are forgotten before the rails settle', 'pwr',
+     '    // Vref Enable\n    pWriteVariables->EN_Vref_Val = true;\n    Power_Write();\n'
+     '    vTaskDelay(pdMS_TO_TICKS(50));\n',
+     '    // Vref Enable\n    pWriteVariables->EN_Vref_Val = true;\n    Power_Write();\n'
+     '    BoardData_AInForgetConverted();\n    vTaskDelay(pdMS_TO_TICKS(50));\n'),
+    ('S14 a second caller forgets the marks', 'pwr',
+     '    pData->powerState = STANDBY;\n    /* #1481: publish',
+     '    pData->powerState = STANDBY;\n    BoardData_AInForgetConverted();\n    /* #1481: publish'),
     ('S3 settle shortened to 2 ms', 'pwr',
      '#define POWER_HEALTH_REF_SETTLE_MS  20u', '#define POWER_HEALTH_REF_SETTLE_MS  2u'),
     ('S3 serviced with a power change pending', 'pwr',
@@ -324,8 +365,8 @@ MUTANTS = [
     ('S6 10V printed as a number in standby', 'scpi',
      'if (standby && channelId == ADC_CHANNEL_10V) {', 'if (0) {'),
     ('S7 unsampled monitor answered from the frozen value', 'adcs',
-     '                if (!Power_StandbyHealthSample()) {',
-     '                if (0) {'),
+     '            if (!Power_StandbyHealthSample()) {',
+     '            if (0) {'),
 ]
 
 
@@ -357,7 +398,7 @@ def main():
         print('#1485: ' + p)
     if probs:
         sys.exit(1)
-    print('#1485: standby health read wired (S1-S13)')
+    print('#1485: standby health read wired (S1-S14)')
 
 
 if __name__ == '__main__':

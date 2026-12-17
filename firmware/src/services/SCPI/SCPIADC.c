@@ -227,8 +227,8 @@ static bool AdcCalCoefficientFinite(scpi_t * context, double value, const char *
 /* #1443(b): one slot of a MEAS:VOLT:DC? reply, for both the single- and the
  * all-channel form, so the two cannot disagree about a slot:
  *   disabled                      -> 0 (unchanged);
- *   enabled, never converted      -> MEAS_NAN_TEXT, the SCPI not-a-number
- *                                    value, at every precision;
+ *   enabled, not converted since  -> MEAS_NAN_TEXT, the SCPI not-a-number
+ *   boot or the last power-up        value, at every precision;
  *   enabled and converted         -> the latest conversion.
  * "Converted" is BoardData_AInLatestConverted, never the slot's Timestamp:
  * idle results are stamped with the stream timer, which is 0 until the first
@@ -304,28 +304,32 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
             return SCPI_RES_ERR;
         }
 
-        /* #1485: a monitoring channel in standby. No monitor converts there,
-         * so the stored value is frozen and has no age. Answer a fresh one
-         * (Power_StandbyHealthSample), or refuse: a frozen value presented
-         * as a measurement is exactly what the standby rule forbids. The 10V
-         * monitor refuses outright -- it does not follow its rail (10.69-
-         * 11.22 V read with the rail off, one NQ1, 2026-12-14). User
-         * channels are not touched here. */
-        if (ch >= ADC_CHANNEL_3_3V) {
-            const tPowerData *pPower = BoardData_Get(BOARDDATA_POWER_DATA, 0);
-            if (pPower != NULL && pPower->powerState == STANDBY) {
-                if (ch == ADC_CHANNEL_10V) {
-                    LOG_E("MEAS:VOLT:DC? ch%d: 10V monitor not available in standby (#1485)",
-                          (int)ch);
-                    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-                    return SCPI_RES_ERR;
-                }
-                if (!Power_StandbyHealthSample()) {
-                    LOG_E("MEAS:VOLT:DC? ch%d: no fresh reading in standby (#1485)",
-                          (int)ch);
-                    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-                    return SCPI_RES_ERR;
-                }
+        /* #1485: in standby the stored values are frozen and have no age, and
+         * a frozen value presented as a measurement is exactly what the
+         * standby rule forbids. A user input is not measured there, so it
+         * refuses, enabled or not. A monitoring channel answers a fresh value
+         * (Power_StandbyHealthSample) or refuses. The 10V monitor refuses
+         * outright -- it does not follow its rail (10.69-11.22 V read with
+         * the rail off, one NQ1, 2026-12-14). */
+        const tPowerData *pPower = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+        if (pPower != NULL && pPower->powerState == STANDBY) {
+            if (ch < ADC_CHANNEL_3_3V) {
+                LOG_E("MEAS:VOLT:DC? ch%d: inputs are not measured in standby (#1485)",
+                      (int)ch);
+                SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                return SCPI_RES_ERR;
+            }
+            if (ch == ADC_CHANNEL_10V) {
+                LOG_E("MEAS:VOLT:DC? ch%d: 10V monitor not available in standby (#1485)",
+                      (int)ch);
+                SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                return SCPI_RES_ERR;
+            }
+            if (!Power_StandbyHealthSample()) {
+                LOG_E("MEAS:VOLT:DC? ch%d: no fresh reading in standby (#1485)",
+                      (int)ch);
+                SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+                return SCPI_RES_ERR;
             }
         }
 
@@ -341,9 +345,9 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
 
         /* #1485 r2: the monitoring slots follow the single-channel contract
          * in standby (fw#1499 r1 audit): a fresh sample first, or -200 when
-         * none can be taken. A list has no per-slot error, so the 10V
-         * monitor's slot answers the SCPI not-a-number value -- it does not
-         * follow its rail in standby. User slots are emitted as before. */
+         * none can be taken. A list has no per-slot error, so what the
+         * single form refuses answers the SCPI not-a-number value here: the
+         * 10V monitor and every enabled user input. */
         const tPowerData *pPowerAll = BoardData_Get(BOARDDATA_POWER_DATA, 0);
         const bool standbyAll = (pPowerAll != NULL) &&
                                 (pPowerAll->powerState == STANDBY);
@@ -358,7 +362,8 @@ scpi_result_t SCPI_ADCVoltageGet(scpi_t * context) {
             if (standbyAll && pAInConfig != NULL &&
                 pRuntimeAInChannels->Data[i].IsEnabled &&
                 i < pAInConfig->Size &&
-                pAInConfig->Data[i].DaqifiAdcChannelId == ADC_CHANNEL_10V) {
+                (pAInConfig->Data[i].DaqifiAdcChannelId < ADC_CHANNEL_3_3V ||
+                 pAInConfig->Data[i].DaqifiAdcChannelId == ADC_CHANNEL_10V)) {
                 SCPI_ResultCharacters(context, MEAS_NAN_TEXT,
                         sizeof (MEAS_NAN_TEXT) - 1u);
                 continue;
