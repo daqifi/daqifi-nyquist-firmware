@@ -282,6 +282,8 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 | 11  | 2048  | Encoder Fail | Encoder returned 0 bytes with data available |
 | 12  | 4096  | Transport Down | All configured transports unhealthy >grace; streaming auto-stopped (#397). WiFi counts as healthy only while associated **and** a TCP client holds the slot, so a client that vanishes without a stop ends the session after the grace window (#1072). Cleared on next start. Grace tunable via `SYST:STR:CONSumer:GRACe <sec>` (5..300, default 60). LOG_E line `Streaming: all configured transports down >Ns — auto-stop` captures the stop reason. |
 
+**A low battery ends a recording** (#1556): below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. The 5 V and 10 V rails go off first, below 15 % or on that signal (`POWERED_UP_EXT_DOWN`), and the signal is read again without their load, so one dip does not shut the board down.
+
 QUES bits are set in real-time during streaming and cleared when streaming stops. The QUES CONDition register reflects the *current* health; the QUES EVENt register latches transitions (clears on read).
 
 **Windowed Data Flow Tracking:**
