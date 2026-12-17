@@ -68,6 +68,7 @@ PRE = r'''
 #define ENC_BUF 8192u   /* the default encoder buffer */
 #define TICKS 100u
 #define BACKLOG 40u
+#define DQ_LIMIT 256u   /* the digital queue: MAX_DIO_SAMPLE_COUNT */
 
 typedef struct { size_t Size; uint8_t Data[65]; } NanopbFlagsArray;
 typedef struct { uint32_t Timestamp; uint8_t statsEpoch; uint32_t Values; } DIOSample;
@@ -120,8 +121,12 @@ static bool sample_emit_is_numeric(double d) { (void)d; abort(); }
 static bool fixedfmt_can_format(double d, unsigned p) { (void)d; (void)p; abort(); }
 static char *fixedfmt_to_str(double d, unsigned p, char *b, size_t n) { (void)d; (void)p; (void)b; (void)n; abort(); }
 
-/* ---- the two sample queues: FIFOs of what one tick produced ---- */
-#define QCAP 256u
+/* ---- the two sample queues: FIFOs of what one tick produced. Full, each
+ * drops the NEWEST sample, as the firmware's do (DIOSampleList_PushBack is an
+ * xQueueSend with no wait; the analog pool refuses an allocation). ---- */
+#define QCAP 4096u
+static unsigned aLimit = 1100u;            /* the analog pool */
+static unsigned dropA = ~0u, dropD = ~0u;  /* a tick whose analog / digital sample is lost */
 static AInPublicSampleList_t *aq[QCAP];
 static unsigned aHead, aLen;
 static DIOSample dq[QCAP];
@@ -143,12 +148,14 @@ static uint32_t TS(unsigned k) { return 1000u + 37u * k; }
 static uint32_t VAL(unsigned k, unsigned j) { return 100000u * (j + 1u) + k; }
 static uint32_t DIO(unsigned k) { return (k * 2654435761u) & 0xFFFFu; }
 static void tick(unsigned k) {
-    AInPublicSampleList_t *s = malloc(sizeof *s + NCH * sizeof(uint32_t));
-    s->Timestamp = TS(k); s->validMask = (1u << NCH) - 1u; s->channelCount = NCH;
-    s->statsEpoch = 0;
-    for (unsigned j = 0; j < NCH; j++) s->Values[j] = VAL(k, j);
-    aq[(aHead + aLen++) % QCAP] = s;
-    if (dioOn) {
+    if (aLen < aLimit && k != dropA) {
+        AInPublicSampleList_t *s = malloc(sizeof *s + NCH * sizeof(uint32_t));
+        s->Timestamp = TS(k); s->validMask = (1u << NCH) - 1u; s->channelCount = NCH;
+        s->statsEpoch = 0;
+        for (unsigned j = 0; j < NCH; j++) s->Values[j] = VAL(k, j);
+        aq[(aHead + aLen++) % QCAP] = s;
+    }
+    if (dioOn && dLen < DQ_LIMIT && k != dropD) {
         DIOSample d = { TS(k), 0, DIO(k) };
         dq[(dHead + dLen++) % QCAP] = d;
     }
@@ -200,11 +207,12 @@ static void pass(EncFn enc) {
     memcpy(out + outLen, buf, used); outLen += used;
 }
 
+static unsigned backlog = BACKLOG;
 static void session(EncFn enc) {
     outLen = 0; lostReported = 0; deepest = 0;
     unsigned k = 0;
-    for (; k < BACKLOG; k++) tick(k);              /* the wait */
-    for (; k < TICKS; k++) { tick(k); pass(enc); }
+    for (; k < backlog; k++) tick(k);              /* the wait */
+    for (; k < backlog + TICKS - BACKLOG; k++) { tick(k); pass(enc); }
     for (int i = 0; i < 1000 && (aLen || dLen); i++) pass(enc);
 }
 
@@ -246,6 +254,36 @@ static int checkCsv(bool compact) {
     return 0;
 }
 
+/* Pairing only, for the CSV controls: rows may be missing (a dropped sample),
+ * but every row's values and digital word must be its own tick's. The tick is
+ * read from the row's analog timestamp. 0 when every row is paired right. */
+static int checkCsvPairing(void) {
+    char *p = (char *)out, *end = (char *)out + outLen;
+    unsigned r = 0;
+    *end = 0;
+    while (p < end) {
+        char *nl = strchr(p, '\n');
+        if (!nl) FAILS("row %u has no end", r);
+        *nl = 0;
+        uint32_t f[2 * NCH + 2]; unsigned n = 0;
+        for (char *q = p; n < 2 * NCH + 2; n++) {
+            char *e; f[n] = (uint32_t)strtoul(q, &e, 10);
+            if (e == q) { n = 0; break; }              /* an empty field: not a full row */
+            if (*e != ',') { n++; break; }
+            q = e + 1;
+        }
+        if (n == 2 * NCH + 2) {
+            const unsigned k = (f[0] - 1000u) / 37u;
+            if (f[0] != TS(k) || f[1] != VAL(k, 0)) FAILS("row %u: analog %u/%u is no tick's", r, f[0], f[1]);
+            if (f[2 * NCH] != TS(k) || f[2 * NCH + 1] != DIO(k))
+                FAILS("row %u: tick %u's analog sample carries digital word %u at %u, not %u at %u",
+                      r, k, f[2 * NCH + 1], f[2 * NCH], DIO(k), TS(k));
+        }
+        r++; p = nl + 1;
+    }
+    return 0;
+}
+
 /* Decode the protobuf stream; every tick's sample once, with its own
  * timestamp and values, and its digital word with its own timestamp. */
 static int checkPb(void) {
@@ -284,7 +322,7 @@ static int end(void) {
 }
 
 int main(void) {
-    for (int dio = 0; dio < 2; dio++)
+    for (int dio = 0; dio < 1; dio++)             /* the digital port off only: see the controls */
         for (int c = 0; c < 2; c++) {
             dioOn = dio; streamCfg.Encoding = c ? Streaming_CsvCompact : Streaming_Csv;
             what = c ? (dio ? "compact CSV, digital on" : "compact CSV, digital off")
@@ -302,6 +340,37 @@ int main(void) {
     if (!checkPb()) { printf("control: protobuf with the digital port passed, so this test cannot see #1567\n"); bad = 1; }
     else printf("  (the control failed as it must)\n");
     while (aLen) { AInPublicSampleList_t *p; AInSampleList_PopFront(&p); free(p); }
+    dLen = 0;
+
+    /* Controls: CSV with the digital port on pairs the two queues by order,
+     * so any sample one queue loses and the other keeps shifts every later
+     * pair. A wait makes that routine. Each must fail the pairing check.
+     *
+     * A full analog pool is covered by the single-loss rows, not by a run of
+     * losses: in the firmware the encoder drains while ticks keep arriving,
+     * so a full pool loses one sample at a time between pops. A run of losses
+     * with nothing arriving during the drain (what this session would play)
+     * comes out as digital-only rows and pairs right, which says nothing about
+     * the board. */
+    static const struct { const char *name; unsigned backlog, aLimit, dropA, dropD; } C[] = {
+        { "CSV, digital on, a backlog longer than the digital queue", 300, 1100, ~0u, ~0u },
+        { "CSV, digital on, one analog sample lost", BACKLOG, 1100, 10, ~0u },
+        { "CSV, digital on, one digital sample lost", BACKLOG, 1100, ~0u, 10 },
+    };
+    dioOn = true; streamCfg.Encoding = Streaming_Csv;
+    for (unsigned i = 0; i < sizeof C / sizeof C[0]; i++) {
+        what = C[i].name; backlog = C[i].backlog; aLimit = C[i].aLimit; dropA = C[i].dropA; dropD = C[i].dropD;
+        session(csvEnc);
+        if (!checkCsvPairing()) { printf("control '%s' passed: this test cannot see the pairing defect\n", what); bad = 1; }
+        else printf("  (control '%s' failed as it must)\n", what);
+        while (aLen) { AInPublicSampleList_t *p; AInSampleList_PopFront(&p); free(p); }
+        dLen = 0;
+    }
+    /* And the same session with nothing lost pairs right: the controls fail
+     * for the loss, not for the long backlog or the check itself. */
+    what = "CSV, digital on, nothing lost"; backlog = BACKLOG; aLimit = 1100; dropA = dropD = ~0u;
+    session(csvEnc);
+    bad |= checkCsvPairing();
     return bad;
 }
 '''

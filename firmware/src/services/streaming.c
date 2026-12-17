@@ -2091,9 +2091,11 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
  * keep the old rule:
  * - JSON: Json_Encode writes every queued sample's "ts"/"ai" pair into ONE
  *   object, and a JSON parser keeps only the last (#1569);
- * - protobuf with the digital port on: Nanopb_EncodeStreamingFast takes one
- *   digital sample per call, however many analog samples it drains, so after
- *   a backlog the digital values go out with later timestamps (#1567);
+ * - any encoding with the digital port on. Protobuf takes one digital sample
+ *   per call, however many analog samples it drains, so after a backlog the
+ *   digital values go out with later timestamps (#1567). CSV pairs the two
+ *   queues by order, so a sample one queue loses and the other keeps, which a
+ *   backlog makes routine, shifts every later pair (#1570);
  * - an SD ring smaller than the encoder buffer: the first encode of a batch
  *   may fill the whole encoder buffer from the backlog, and a packet larger
  *   than the ring can never be written (#1568).
@@ -2103,8 +2105,9 @@ static inline bool Streaming_SdWaits(StreamingInterface active,
                                      StreamingEncoding encoding,
                                      bool dioLogged, size_t sdCap,
                                      size_t encoderBuffer) {
-    const bool backlogSafe = Streaming_EncodingIsCsv(encoding) ||
-            ((encoding == Streaming_ProtoBuffer) && !dioLogged);
+    const bool backlogSafe = !dioLogged &&
+            (Streaming_EncodingIsCsv(encoding) ||
+             (encoding == Streaming_ProtoBuffer));
     return (active == StreamingInterface_SD) && backlogSafe &&
            (sdCap >= encoderBuffer);
 }
@@ -2122,12 +2125,13 @@ static inline bool Streaming_SdTakesPacket(bool waits, bool accepting,
  * Not once SD stops accepting: card gone, file not opened, session ended. A
  * file change does accept (IsWriteReady would be false there).
  *
- * And not once the digital queue is nearly full. It holds 256 samples, the
- * analog queue up to 1100, and the CSV encoder pairs the two by order, so
- * losing digital samples alone would put wrong pairs in the file. Dropping the
- * packet keeps them right. The 64 left are the ticks that can arrive between
- * two checks, 1 ms apart, plus one encode: 10 ms at 6227 Hz. The queue stays
- * empty while the digital port is off. */
+ * And not once the digital queue is nearly full. Streaming_SdWaits keeps
+ * every session with the digital port on out of the wait, and the queue stays
+ * empty while the port is off, so this is a backstop for a session that
+ * reaches here otherwise: the queue holds 256 samples, and losing digital
+ * samples alone would put wrong pairs in a CSV file. The 64 left are the
+ * ticks that can arrive between two checks, 1 ms apart, plus one encode:
+ * 10 ms at 6227 Hz. */
 #define STREAM_SD_WAIT_DIO_LIMIT  (MAX_DIO_SAMPLE_COUNT - 64)
 static bool gSdWriteWaited = false;  /* streaming task only */
 static bool Streaming_SdMayWait(void) {

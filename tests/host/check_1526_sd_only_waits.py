@@ -9,7 +9,8 @@ streaming.c is not host-compilable, so this takes the functions that decide it
 out of the file verbatim, compiles them against stubs and runs them: who waits,
 what ends a wait, that a STOP is never booked as a loss, and which queue loss
 is put down to the card. A second program plays whole pauses at several rates:
-with the digital port on, the wait never costs digital samples. The two places that decide hasSD and the three
+with the digital port on, the wait's backstop never costs digital samples
+(no session with the digital port on waits; see Streaming_SdWaits). The two places that decide hasSD and the three
 callers are checked as text.
 
 Usage:  check_1526_sd_only_waits.py <streaming.c>
@@ -88,11 +89,12 @@ int main(void) {
     const char *what = "who waits";
     for (int e = 0; e <= Streaming_Encoding_COUNT; e++)
         for (int d = 0; d < 2; d++) {
-            /* SD alone waits with CSV, and protobuf without the digital port.
-             * Not JSON (#1569), not protobuf with it (#1567), not an encoding
-             * nobody has checked (COUNT stands in for one added later). */
-            const bool w = (e == Streaming_Csv || e == Streaming_CsvCompact)
-                           || (e == Streaming_ProtoBuffer && !d);
+            /* SD alone waits with CSV and protobuf, the digital port off.
+             * Not JSON (#1569), not the digital port on (#1567, #1570), not
+             * an encoding nobody has checked (COUNT stands in for one added
+             * later). */
+            const bool w = !d && (e == Streaming_Csv || e == Streaming_CsvCompact
+                                  || e == Streaming_ProtoBuffer);
             EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 32768, 8192) == w);
             EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8192, 8192) == w);
             /* a ring smaller than the encoder buffer never waits (#1568) */
@@ -237,13 +239,13 @@ MUTANTS = (
      'return accepting && (freeBytes >= 128u);'),
     ('USB+SD waits too', '    return (active == StreamingInterface_SD) && backlogSafe &&',
      '    return backlogSafe &&'),
-    ('protobuf with the digital port waits', '((encoding == Streaming_ProtoBuffer) && !dioLogged)',
-     '(encoding == Streaming_ProtoBuffer)'),
-    ('the digital port stops CSV too', 'Streaming_EncodingIsCsv(encoding) ||', '(Streaming_EncodingIsCsv(encoding) && !dioLogged) ||'),
-    ('JSON waits', 'Streaming_EncodingIsCsv(encoding) ||', '(Streaming_EncodingIsCsv(encoding) || encoding == Streaming_Json) ||'),
-    ('an unchecked encoding waits', 'Streaming_EncodingIsCsv(encoding) ||', '(encoding != Streaming_Json) ||'),
-    ('CSV does not wait', 'Streaming_EncodingIsCsv(encoding) ||', 'false ||'),
-    ('protobuf never waits', '((encoding == Streaming_ProtoBuffer) && !dioLogged)', 'false'),
+    ('the digital port no longer matters', '    const bool backlogSafe = !dioLogged &&\n', '    const bool backlogSafe = true &&\n'),
+    ('CSV with the digital port waits', '    const bool backlogSafe = !dioLogged &&\n            (Streaming_EncodingIsCsv(encoding) ||',
+     '    const bool backlogSafe = Streaming_EncodingIsCsv(encoding) || !dioLogged &&\n            (Streaming_EncodingIsCsv(encoding) ||'),
+    ('JSON waits', '            (Streaming_EncodingIsCsv(encoding) ||\n', '            (Streaming_EncodingIsCsv(encoding) || encoding == Streaming_Json ||\n'),
+    ('an unchecked encoding waits', '            (Streaming_EncodingIsCsv(encoding) ||\n', '            (encoding != Streaming_Json ||\n'),
+    ('CSV does not wait', '            (Streaming_EncodingIsCsv(encoding) ||\n', '            (false ||\n'),
+    ('protobuf never waits', '             (encoding == Streaming_ProtoBuffer));', '             false);'),
     ('a small ring waits', '           (sdCap >= encoderBuffer);', '           true;'),
     ('a ring the size of the buffer does not wait', '(sdCap >= encoderBuffer)', '(sdCap > encoderBuffer)'),
     ('the rule judges the free space', '                Streaming_RingCapacity(StreamingBufferPool_SdCircularSize(),\n                                       sdSize),',

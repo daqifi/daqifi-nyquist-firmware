@@ -293,15 +293,15 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 
 **A low battery ends a recording** (#1556): below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. The 5 V and 10 V rails go off first, below 15 % or on that signal (`POWERED_UP_EXT_DOWN`), and the signal is read again without their load, so one dip does not shut the board down.
 
-**When the card pauses** (#1526): with SD as the only output the encoder waits for room in the SD ring, and the samples wait in the queue behind it. Data is lost only once both are full. Before, a packet was thrown away as soon as the ring had under 128 bytes free. It waits only with CSV, and with protobuf while the digital port is off. The other sessions keep the old rule (`Streaming_SdWaits`), because the backlog a wait leaves in the queue would cost data of its own:
+**When the card pauses** (#1526): with SD as the only output the encoder waits for room in the SD ring, and the samples wait in the queue behind it. Data is lost only once both are full. Before, a packet was thrown away as soon as the ring had under 128 bytes free. It waits only with CSV or protobuf, and only while the digital port is off. The other sessions keep the old rule (`Streaming_SdWaits`), because the backlog a wait leaves in the queue would cost data of its own:
 - JSON: `Json_Encode` writes every queued sample's `"ts"`/`"ai"` pair into one object, and a JSON parser keeps only the last (#1569);
-- protobuf with the digital port on: the protobuf encoder takes one digital sample per call, so after a backlog the digital values would go out with later timestamps (#1567);
+- the digital port on, any encoding. The protobuf encoder takes one digital sample per call, so after a backlog the digital values would go out with later timestamps (#1567). CSV pairs the analog and digital queues by order, so a sample one queue loses and the other keeps shifts every later pair (#1570);
 - an SD ring smaller than the encoder buffer: the first encode of a batch could fill the whole encoder buffer from the backlog, a packet the ring can never hold (#1568).
 
 The wait ends when
 - SD stops accepting data (`sd_card_manager_IsBufferAccepting`: card gone, file could not be opened). A file change does accept data, so the wait goes on there.
 - streaming stops. What is still in the queue is counted in `StopDiscardedSamples`.
-- the digital queue is nearly full: 192 of 256 samples (`STREAM_SD_WAIT_DIO_LIMIT`). CSV pairs the analog and digital queues by order, so losing digital samples alone would put wrong pairs in the file. With the digital port on, the wait therefore covers only those 192 samples.
+- the digital queue is nearly full: 192 of 256 samples (`STREAM_SD_WAIT_DIO_LIMIT`). A backstop: no session with the digital port on waits, and the queue stays empty while the port is off.
 - 10 s have passed.
 
 Unless streaming stopped, the packet is then dropped and counted in `SdDroppedBytes`. Samples lost from the full queue during a wait are in `QueueDroppedSamples`; they also set bit 10 and log `SD card too slow (write waited N ms)`. So "nothing lost" needs both counters at 0. USB+SD never waits for SD, because a slow card must not hold up USB (#534).
