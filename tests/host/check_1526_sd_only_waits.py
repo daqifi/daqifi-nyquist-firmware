@@ -45,8 +45,10 @@ PRE = r'''
 #include <stdio.h>
 typedef enum { StreamingInterface_USB = 0, StreamingInterface_WiFi = 1,
                StreamingInterface_SD = 2, StreamingInterface_UsbAndSd = 3 } StreamingInterface;
-typedef enum { Streaming_ProtoBuffer = 0, Streaming_Csv = 1, Streaming_Json = 2,
-               Streaming_CsvCompact = 3 } StreamingEncoding;
+typedef enum { Streaming_ProtoBuffer = 0, Streaming_Json = 1, Streaming_Csv = 2,
+               Streaming_CsvCompact = 3, Streaming_Encoding_COUNT } StreamingEncoding;
+static bool Streaming_EncodingIsCsv(StreamingEncoding e)
+{ return (e == Streaming_Csv) || (e == Streaming_CsvCompact); }
 typedef uint32_t TickType_t;
 typedef struct { bool IsEnabled; } StreamingRuntimeConfig;
 typedef size_t (*StreamWriteFn)(const char *, size_t);
@@ -84,10 +86,13 @@ static size_t go(uint32_t room, uint32_t refuse, uint32_t stop, uint32_t dio,
 }
 int main(void) {
     const char *what = "who waits";
-    for (int e = 0; e < 4; e++)
+    for (int e = 0; e <= Streaming_Encoding_COUNT; e++)
         for (int d = 0; d < 2; d++) {
-            /* SD alone waits, unless protobuf with the digital port on (#1567) */
-            const bool w = !(e == Streaming_ProtoBuffer && d);
+            /* SD alone waits with CSV, and protobuf without the digital port.
+             * Not JSON (#1569), not protobuf with it (#1567), not an encoding
+             * nobody has checked (COUNT stands in for one added later). */
+            const bool w = (e == Streaming_Csv || e == Streaming_CsvCompact)
+                           || (e == Streaming_ProtoBuffer && !d);
             EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 32768, 8192) == w);
             EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8192, 8192) == w);
             /* a ring smaller than the encoder buffer never waits (#1568) */
@@ -230,11 +235,15 @@ def check(src):
 MUTANTS = (
     ('SD alone needs room again', 'return accepting && (waits || (freeBytes >= 128u));',
      'return accepting && (freeBytes >= 128u);'),
-    ('USB+SD waits too', '    return (active == StreamingInterface_SD) &&\n           !((encoding',
-     '    return true &&\n           !((encoding'),
-    ('protobuf with the digital port waits', '           !((encoding == Streaming_ProtoBuffer) && dioLogged) &&\n',
-     '           true &&\n'),
-    ('any digital port stops the wait', '!((encoding == Streaming_ProtoBuffer) && dioLogged)', '!dioLogged'),
+    ('USB+SD waits too', '    return (active == StreamingInterface_SD) && backlogSafe &&',
+     '    return backlogSafe &&'),
+    ('protobuf with the digital port waits', '((encoding == Streaming_ProtoBuffer) && !dioLogged)',
+     '(encoding == Streaming_ProtoBuffer)'),
+    ('the digital port stops CSV too', 'Streaming_EncodingIsCsv(encoding) ||', '(Streaming_EncodingIsCsv(encoding) && !dioLogged) ||'),
+    ('JSON waits', 'Streaming_EncodingIsCsv(encoding) ||', '(Streaming_EncodingIsCsv(encoding) || encoding == Streaming_Json) ||'),
+    ('an unchecked encoding waits', 'Streaming_EncodingIsCsv(encoding) ||', '(encoding != Streaming_Json) ||'),
+    ('CSV does not wait', 'Streaming_EncodingIsCsv(encoding) ||', 'false ||'),
+    ('protobuf never waits', '((encoding == Streaming_ProtoBuffer) && !dioLogged)', 'false'),
     ('a small ring waits', '           (sdCap >= encoderBuffer);', '           true;'),
     ('a ring the size of the buffer does not wait', '(sdCap >= encoderBuffer)', '(sdCap > encoderBuffer)'),
     ('the rule judges the free space', '                Streaming_RingCapacity(StreamingBufferPool_SdCircularSize(),\n                                       sdSize),',

@@ -2086,21 +2086,26 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
 
 /* #1526: does this session wait for room in the SD ring instead of dropping a
  * packet once under 128 bytes are free? Only when SD is the one output (with
- * USB as well, SD must not hold up USB, #534), and not in two cases where the
- * backlog a wait builds in the sample queue would cost data of its own. Those
+ * USB as well, SD must not hold up USB, #534), and only where the backlog a
+ * wait builds in the sample queue is encoded correctly afterwards. The rest
  * keep the old rule:
+ * - JSON: Json_Encode writes every queued sample's "ts"/"ai" pair into ONE
+ *   object, and a JSON parser keeps only the last (#1569);
  * - protobuf with the digital port on: Nanopb_EncodeStreamingFast takes one
  *   digital sample per call, however many analog samples it drains, so after
  *   a backlog the digital values go out with later timestamps (#1567);
  * - an SD ring smaller than the encoder buffer: the first encode of a batch
  *   may fill the whole encoder buffer from the backlog, and a packet larger
- *   than the ring can never be written (#1568). */
+ *   than the ring can never be written (#1568).
+ * Encodings are listed, not excluded, so one added later does not wait until
+ * someone checks its encoder. */
 static inline bool Streaming_SdWaits(StreamingInterface active,
                                      StreamingEncoding encoding,
                                      bool dioLogged, size_t sdCap,
                                      size_t encoderBuffer) {
-    return (active == StreamingInterface_SD) &&
-           !((encoding == Streaming_ProtoBuffer) && dioLogged) &&
+    const bool backlogSafe = Streaming_EncodingIsCsv(encoding) ||
+            ((encoding == Streaming_ProtoBuffer) && !dioLogged);
+    return (active == StreamingInterface_SD) && backlogSafe &&
            (sdCap >= encoderBuffer);
 }
 
