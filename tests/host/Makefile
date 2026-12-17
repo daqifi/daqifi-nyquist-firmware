@@ -9412,6 +9412,17 @@ check-1377-dio-mutant: $(DIO1377_MUT_BIN)
 	   echo "ERROR: #1377 -- the always-true mutant PASSED test_1377_sd_header_digital_port.c"; exit 1; \
 	 else echo "#1377 always-true mutant: killed"; fi
 
+# #1550: the JSON stream's number writing is byte-identical to snprintf. The
+# real functions, cut out of JSON_Encoder.c.
+JSONFMT1550_BIN := run_1550_json_fmt_tests
+JSONFMT1550_GEN := gen_1550_json_fmt.h
+
+$(JSONFMT1550_GEN): gen_1550_json_fmt.py $(JSON_ENC_SRC) $(RECIPES)
+	python3 gen_1550_json_fmt.py $(JSON_ENC_SRC) > $@ || { rm -f $@; exit 1; }
+
+$(JSONFMT1550_BIN): test_1550_json_fmt.c $(JSONFMT1550_GEN) $(FW_UTIL)/FixedPointFmt.h $(FW_UTIL)/IntFmt.h $(RECIPES)
+	$(CC) $(CFLAGS) -I. -I$(FW_UTIL) -o $@ test_1550_json_fmt.c -lm
+
 # #1544: the PWM pin does what DUTY? and FREQuency? say. The real setters and
 # SCPI callbacks, cut out of their files, against a model of TMR3 and the output
 # compare units.
@@ -9455,7 +9466,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_framework.h ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c $(RECIPES)
 	@CC="$(CC)" python3 check_1561_port_write.py
 
-run: check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9466,6 +9477,7 @@ run: check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM154
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(STALL1492_BIN) $(SESSION1492_BIN)
+	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
 	./$(PWMOFF1547_BIN)
 	./$(STALL1492_BIN)
@@ -10173,6 +10185,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
