@@ -2329,7 +2329,7 @@ $(UNDELIV1021_BIN): test_1021_undeliverable_batch.c test_framework.h splice_c_fu
 	  || { echo "ERROR: #1021: StreamWriteFn or StreamingInterface not found" >&2; \
 	       rm -f gen_1021_defs.h; exit 1; }
 	$(PYTHON) splice_c_funcs.py $(UNDELIV1021_SRC) gen_1021_funcs.h \
-	  Streaming_RingCapacity Streaming_WriteWithRetry
+	  Streaming_RingCapacity Streaming_WriteWithRetry Streaming_UsbMayWait
 	@# From the sizing of the batch up to the label after its last write. Both
 	@# ends must be there exactly once, and the write sites in between.
 	@tr -d '\r' < $(UNDELIV1021_SRC) \

@@ -187,11 +187,23 @@ static void arrange(StreamingInterface iface)
     gDrainPerTick = gStopAt = 0;
     gStopInEncoder = false;
     gMsgs = gNext = 0;
+    /* The session latch, as streaming.c sets it at START: SD logging on, in
+     * WRITE mode, and not a WiFi session. The tests below that log to SD
+     * beside StreamingInterface_USB set it themselves. */
+    gSdExpectedThisSession = (iface == StreamingInterface_SD ||
+                              iface == StreamingInterface_UsbAndSd);
 }
 static size_t send(uint32_t len)
 {
     gMsg[0] = len; gMsgs = 1; gNext = 0;
     return one_batch(gCfg.ActiveInterface >= StreamingInterface_SD);
+}
+/* send() with SD logging on whatever the interface: USB with SD logging is
+ * StreamingInterface_USB, which send() would treat as no SD at all. */
+static size_t send_logging(uint32_t len)
+{
+    gMsg[0] = len; gMsgs = 1; gNext = 0;
+    return one_batch(true);
 }
 static void fill(Out *o, uint32_t n)
 {
@@ -353,6 +365,7 @@ TEST(with_two_outputs_each_ring_decides_for_itself)
     const StreamingInterface both[] = { StreamingInterface_UsbAndSd, StreamingInterface_USB };
     for (int i = 0; i < 2; i++) {               /* the second: SD logging beside USB */
         arrange(both[i]);
+        gSdExpectedThisSession = true;          /* SD logging is on */
         gMsg[0] = SD_CAP + 1u; gMsgs = 1;
         ASSERT_EQ(one_batch(true), SD_CAP + 1u);
         ASSERT_EQ(gNow, 5000);
@@ -361,6 +374,54 @@ TEST(with_two_outputs_each_ring_decides_for_itself)
         ASSERT_EQ(queued(&gSd), 0);
         ASSERT_EQ(gSdDropped, SD_CAP + 1u);
         ASSERT_EQ(gLogged[LOG_SESSION_XPORT_UNDELIVERABLE], 1);
+    }
+}
+
+TEST(a_usb_refusal_beside_sd_is_booked_after_sd_and_never_waits)
+{
+    /* #1425 (PR #1552): with SD in the session, USB never waits, and a packet
+     * USB refuses is booked as a USB drop only once SD's outcome is known --
+     * SD took it, or SD's loss of it was counted. A STOP that lands first
+     * leaves it with neither output: discarded by the stop, not a USB loss. */
+    const StreamingInterface both[] = { StreamingInterface_UsbAndSd, StreamingInterface_USB };
+    for (int i = 0; i < 2; i++) {
+        /* SD takes it. */
+        arrange(both[i]);
+        gSdExpectedThisSession = true;
+        fill(&gUsb, USB_CAP - 500u);
+        ASSERT_EQ(send_logging(1000), 1000);
+        ASSERT_EQ(gNow, 5000);                  /* no wait on the full USB ring */
+        ASSERT_EQ(queued(&gUsb), USB_CAP - 500u);
+        ASSERT_EQ(queued(&gSd), 1000);
+        ASSERT_EQ(gStreamStats.usbDroppedBytes, 1000);   /* once, not twice */
+        ASSERT_TRUE((gQuesBits & QUES_BIT_USB_OVERFLOW) != 0u);
+        ASSERT_EQ(gSdDropped, 0);
+        ASSERT_EQ(gAbandoned, 0);
+
+        /* SD's loss of it is counted: a USB drop as well. */
+        arrange(both[i]);
+        gSdExpectedThisSession = true;
+        fill(&gUsb, USB_CAP - 500u);
+        fill(&gSd, SD_CAP - 127u);              /* under 128 B: SD skips it */
+        ASSERT_EQ(send_logging(1000), 1000);
+        ASSERT_EQ(gNow, 5000);
+        ASSERT_EQ(gStreamStats.usbDroppedBytes, 1000);
+        ASSERT_EQ(gSdDropped, 1000);
+        ASSERT_EQ(gAbandoned, 0);
+
+        /* STOP lands first: SD neither takes it nor counts it, so USB's
+         * refusal is not a loss and the packet is booked as abandoned. */
+        arrange(both[i]);
+        gSdExpectedThisSession = true;
+        fill(&gUsb, USB_CAP - 500u);
+        fill(&gSd, SD_CAP - 127u);
+        gStopInEncoder = true;
+        send_logging(1000);
+        ASSERT_EQ(gNow, 5000);
+        ASSERT_EQ(gStreamStats.usbDroppedBytes, 0);
+        ASSERT_EQ(gQuesBits & QUES_BIT_USB_OVERFLOW, 0u);
+        ASSERT_EQ(gSdDropped, 0);
+        ASSERT_EQ(gAbandoned, 1);
     }
 }
 
@@ -396,6 +457,7 @@ int main(void)
     RUN(an_appended_message_never_makes_the_packet_too_large);
     RUN(a_pool_figure_that_is_too_small_condemns_nothing);
     RUN(with_two_outputs_each_ring_decides_for_itself);
+    RUN(a_usb_refusal_beside_sd_is_booked_after_sd_and_never_waits);
     RUN(a_busy_second_ring_still_counts_as_the_smallest);
     RUN(an_unknown_capacity_condemns_nothing);
     return TEST_SUMMARY();
