@@ -1256,6 +1256,12 @@ and a rejection that erases first).
 
 The stubs are in `stubs/sdspi_1217/`, separate from `stubs/` because this test needs much more of Harmony's surface than the others.
 
+### A packet no ring can hold (#1021)
+
+| File | What it does |
+|---|---|
+| `test_1021_undeliverable_batch.c` | The **real** `Streaming_WriteWithRetry()`, `Streaming_RingCapacity()` and the part of `streaming_Task()` from the sizing of a batch to the end of its output writes, spliced out of `streaming.c`, against the **real** `CircularBuffer.c`. A packet one byte over a ring's total capacity is given up without waiting and counted once; one of exactly the capacity is written; one that fits later waits. The encoders, the clock and the transports are stand-ins. |
+
 ### Bounded NVM waits (#1206)
 
 | File | What it does |
