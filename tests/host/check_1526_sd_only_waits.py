@@ -8,7 +8,8 @@ while the sample queue behind it stood empty.
 streaming.c is not host-compilable, so this takes the functions that decide it
 out of the file verbatim, compiles them against stubs and runs them: who waits,
 what ends a wait, that a STOP is never booked as a loss, and which queue loss
-is put down to the card. The two places that decide hasSD and the three
+is put down to the card. A second program plays whole pauses at several rates:
+with the digital port on, the wait never costs digital samples. The two places that decide hasSD and the three
 callers are checked as text.
 
 Usage:  check_1526_sd_only_waits.py <streaming.c>
@@ -62,7 +63,7 @@ static TickType_t xTaskGetTickCount(void) { return now; }
 static void vTaskDelay(TickType_t t) { now += t; if (now >= stopAt) cfgStore.IsEnabled = false; }
 /* As in the firmware: the stop ends the SD session too. */
 static bool sd_card_manager_IsBufferAccepting(void) { return now < refuseAt && now < stopAt; }
-static size_t DIOSampleList_Size(void *l) { (void)l; return now >= dioFrom ? 200u : 100u; }
+static size_t DIOSampleList_Size(void *l) { (void)l; return now >= dioFrom ? 192u : 191u; }  /* at and just below the limit */
 static size_t wr(const char *b, size_t n) { (void)b; return now >= roomAt ? n : 0u; }
 '''
 
@@ -103,6 +104,10 @@ int main(void) {
     for (uint32_t t = 20; t < 400; t += 300)
         EXPECT(go(NEVER, NEVER, t, NEVER, 4096, Streaming_SdMayWait)
                == STREAM_WRITE_RETURN_STOPPED && now == t);
+    what = "STOP in the same moment the digital queue is nearly full";
+    for (uint32_t t = 20; t < 400; t += 300)
+        EXPECT(go(NEVER, NEVER, t, t, 4096, Streaming_SdMayWait)
+               == STREAM_WRITE_RETURN_STOPPED && now == t);
     what = "packet larger than the ring";
     EXPECT(go(0, NEVER, NEVER, NEVER, 100, Streaming_SdMayWait)
            == STREAM_WRITE_RETURN_TIMEOUT && now == 0);
@@ -130,17 +135,74 @@ int main(void) {
 }
 '''
 
+# Whole pauses. One step is 1 ms: samples arrive in both queues, and the card
+# takes whole sectors unless it pauses. The encoder is the loop in main().
+PAUSE_PRE = PRE[:PRE.index('static void vTaskDelay')] + r'''
+static unsigned ring, aq, dq, rate, pause, lostAnalog, lostDigital, acc;
+static void step(void) {
+    now++;
+    for (acc += rate; acc >= 1000u; acc -= 1000u) {
+        if (aq < 1100u) aq++; else lostAnalog++;
+        if (dq < MAX_DIO_SAMPLE_COUNT) dq++; else lostDigital++;
+    }
+    if (now < 500u || now >= 500u + pause) ring %= 512u;
+}
+static void vTaskDelay(TickType_t t) { while (t--) step(); }
+static bool sd_card_manager_IsBufferAccepting(void) { return true; }
+static size_t DIOSampleList_Size(void *l) { (void)l; return dq; }
+static size_t wr(const char *b, size_t n) {
+    (void)b;
+    if (32768u - ring < n) return 0u;
+    ring += n; return n; }
+'''
+PAUSE_MAIN = r'''
+int main(void) {
+    /* rate, bytes per row, how long the ring and 192 digital samples last */
+    static const unsigned CASES[][3] = { { 1285, 220, 264 }, { 1800, 108, 274 },
+                                         { 5000, 30, 256 }, { 6227, 30, 206 } };
+    static const uint8_t buf[8 * 220];
+    int bad = 0;
+    for (unsigned k = 0; k < 4; k++)
+        for (pause = 100; pause <= 1500; pause += 50)
+            for (unsigned start = 0; start < 512u; start += 16u) {
+                unsigned lost = 0;
+                rate = CASES[k][0]; ring = start;
+                now = aq = dq = acc = lostAnalog = lostDigital = 0;
+                while (now < pause + 3000u) {
+                    step();
+                    while (aq) {
+                        unsigned n = aq < 8u ? aq : 8u;
+                        size_t len = n * CASES[k][1];
+                        aq -= n; dq -= n;
+                        if (!Streaming_SdTakesPacket(StreamingInterface_SD, true, 32768u - ring)
+                            || Streaming_WriteWithRetry(wr, buf, len, 32768u, Streaming_SdMayWait) != len)
+                            lost += n;
+                    }
+                }
+                /* A pause the ring and the queue cover loses nothing; a longer
+                 * one loses whole rows, at most what came after that. */
+                unsigned over = pause + 10u > CASES[k][2] ? pause + 10u - CASES[k][2] : 0u;
+                if (lostAnalog || lostDigital || lost > over * rate / 1000u + 16u) {
+                    printf("%u Hz, pause %u ms, ring %u: %u rows, %u analog, %u digital lost\n",
+                           rate, pause, start, lost, lostAnalog, lostDigital);
+                    bad = 1;
+                }
+            }
+    return bad;
+}
+'''
+
 
 def check(src):
     """'' when every case behaves, else what went wrong."""
     src = src.replace('\r\n', '\n')
-    code = PRE
+    code = ''
     for name, pattern in PARTS:
         found = re.findall(pattern, src, re.M | re.S)
         if len(found) != 1:
             return '%s found %d times, not once' % (name, len(found))
         code += found[0]
-    why = run_c(code + MAIN)
+    why = run_c(PRE + code + MAIN) or run_c(PAUSE_PRE + code + PAUSE_MAIN)
     if why:
         return why
     for want, text in TEXT:
@@ -157,6 +219,8 @@ MUTANTS = (
      'return true &&\n'),
     ('ignores the digital queue', '(DIOSampleList_Size(NULL) < (size_t)STREAM_SD_WAIT_DIO_LIMIT)',
      'true'),
+    ('waits until the digital queue is full', '(MAX_DIO_SAMPLE_COUNT - 64)', '(MAX_DIO_SAMPLE_COUNT + 1)'),
+    ('gives up one sample early', 'STREAM_SD_WAIT_DIO_LIMIT);', 'STREAM_SD_WAIT_DIO_LIMIT - 1);'),
     ('never gives up the wait', '    return refused;', '    return false;'),
     ('a stop is booked as a loss', '    if (cfg && !cfg->IsEnabled) {\n        *result = STREAM_WRITE_RETURN_STOPPED;\n        return true;',
      '    if (cfg && !cfg->IsEnabled) {\n        *result = STREAM_WRITE_RETURN_TIMEOUT;\n        return true;'),
