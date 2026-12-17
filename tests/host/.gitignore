@@ -102,3 +102,4 @@ run_1403_gate_tests
 run_1550_json_fmt_tests
 run_1544_pwm_tests
 gen_1544_pwm.h
+run_1547_pwm_off_tests

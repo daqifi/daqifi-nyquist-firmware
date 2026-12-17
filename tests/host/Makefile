@@ -9484,6 +9484,23 @@ $(PWM1544_GEN): gen_1544_pwm.py $(PWM1544_SRCS) $(RECIPES)
 $(PWM1544_BIN): test_1544_pwm_duty.c $(PWM1544_GEN) ../../firmware/src/HAL/DioPwmMath.h $(RECIPES)
 	$(CC) $(CFLAGS) -I. -I../../firmware/src -o $@ test_1544_pwm_duty.c
 
+# #1547: PWM off drives an output pin at once and leaves an input floating. The
+# real PWM on/off path, cut out of its files, against a model of one terminal,
+# plus mutants of the PWM-off branch (each must fail, the control must pass).
+PWMOFF1547_BIN := run_1547_pwm_off_tests
+PWMOFF1547_GEN := gen_1547_pwm_off.h
+PWMOFF1547_SRCS := ../../firmware/src/HAL/DIO.c ../../firmware/src/services/SCPI/SCPIDIO.c
+
+$(PWMOFF1547_GEN): gen_1547_pwm_off.py $(PWMOFF1547_SRCS) $(RECIPES)
+	python3 gen_1547_pwm_off.py $(PWMOFF1547_SRCS) > $@ || { rm -f $@; exit 1; }
+
+$(PWMOFF1547_BIN): test_1547_pwm_off.c $(PWMOFF1547_GEN) $(RECIPES)
+	$(CC) $(CFLAGS) -I. -o $@ test_1547_pwm_off.c
+
+.PHONY: check-1547-pwm-off-mutants
+check-1547-pwm-off-mutants: check_1547_mutants.py gen_1547_pwm_off.py test_1547_pwm_off.c $(PWMOFF1547_SRCS) $(RECIPES)
+	@CC="$(CC)" python3 check_1547_mutants.py
+
 .PHONY: check-1377-dio-wiring
 check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
 	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
@@ -9496,7 +9513,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_framework.h ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c $(RECIPES)
 	@CC="$(CC)" python3 check_1561_port_write.py
 
-run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9509,6 +9526,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEA
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
+	./$(PWMOFF1547_BIN)
 	./$(STALL1492_BIN)
 	./$(SESSION1492_BIN)
 	./$(POWERSET1481_BIN)
@@ -10217,7 +10235,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 
 clean:
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
-	rm -f $(PWM1544_BIN) $(PWM1544_GEN)
+	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
 	rm -f $(IFACE1536_BIN)
