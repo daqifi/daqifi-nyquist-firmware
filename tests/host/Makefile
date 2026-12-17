@@ -2327,6 +2327,20 @@ check-1526-sd-only-waits: check_1526_sd_only_waits.py check_1425_usb_never_block
 	  || { python3 check_1526_sd_only_waits.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1526_sd_only_waits.py ../../firmware/src/services/streaming.c
 
+# #1526: the encodings an SD-only session waits with (CSV, and protobuf with
+# the digital port off) encode a wait's backlog sample by sample. The REAL
+# csv_Encode/tryWriteRow and Nanopb_EncodeStreamingFast (with its message
+# writer) are taken verbatim, linked with the real nanopb and the generated
+# DaqifiOutMessage.pb.c, and driven by streaming.c's own batch-loop constants.
+# Protobuf WITH the digital port is the control and must fail (#1567).
+.PHONY: check-1526-backlog-encoders
+check-1526-backlog-encoders: check_1526_backlog_encoders.py ../../firmware/src/services/csv_encoder.c \
+                             ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c \
+                             ../../firmware/src/services/streaming.c $(RECIPES)
+	@python3 check_1526_backlog_encoders.py --self-test ../../firmware/src/services/csv_encoder.c ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c >/dev/null \
+	  || { python3 check_1526_backlog_encoders.py --self-test ../../firmware/src/services/csv_encoder.c ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c; exit 1; }
+	@python3 check_1526_backlog_encoders.py ../../firmware/src/services/csv_encoder.c ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c
+
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
 # stops confirming, and no
@@ -9495,7 +9509,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEA
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1526-sd-only-waits $(STALL1492_BIN) $(SESSION1492_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1526-sd-only-waits check-1526-backlog-encoders $(STALL1492_BIN) $(SESSION1492_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
 	./$(STALL1492_BIN)
