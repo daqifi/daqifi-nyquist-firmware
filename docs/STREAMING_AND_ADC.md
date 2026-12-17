@@ -293,7 +293,11 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 
 **A low battery ends a recording** (#1556): below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. The 5 V and 10 V rails go off first, below 15 % or on that signal (`POWERED_UP_EXT_DOWN`), and the signal is read again without their load, so one dip does not shut the board down.
 
-**When the card pauses** (#1526): with SD as the only output the encoder waits for room in the SD ring, and the samples wait in the queue behind it. Data is lost only once both are full. Before, a packet was thrown away as soon as the ring had under 128 bytes free. The wait ends when
+**When the card pauses** (#1526): with SD as the only output the encoder waits for room in the SD ring, and the samples wait in the queue behind it. Data is lost only once both are full. Before, a packet was thrown away as soon as the ring had under 128 bytes free. Two sessions keep the old rule and do not wait (`Streaming_SdWaits`), because the backlog a wait leaves in the queue would cost data of its own:
+- protobuf with the digital port on: the protobuf encoder takes one digital sample per call, so after a backlog the digital values would go out with later timestamps (#1567);
+- an SD ring smaller than the encoder buffer: the first encode of a batch could fill the whole encoder buffer from the backlog, a packet the ring can never hold (#1568).
+
+The wait ends when
 - SD stops accepting data (`sd_card_manager_IsBufferAccepting`: card gone, file could not be opened). A file change does accept data, so the wait goes on there.
 - streaming stops. What is still in the queue is counted in `StopDiscardedSamples`.
 - the digital queue is nearly full: 192 of 256 samples (`STREAM_SD_WAIT_DIO_LIMIT`). CSV pairs the analog and digital queues by order, so losing digital samples alone would put wrong pairs in the file. With the digital port on, the wait therefore covers only those 192 samples.

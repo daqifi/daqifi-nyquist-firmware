@@ -21,6 +21,7 @@ import sys
 from check_1425_usb_never_blocks_sd import run_c, run_main
 
 PARTS = (
+    ('Streaming_SdWaits', r'^static inline bool Streaming_SdWaits\(.*?^\}\n'),
     ('Streaming_SdTakesPacket', r'^static inline bool Streaming_SdTakesPacket\(.*?^\}\n'),
     ('Streaming_SdMayWait', r'^#define STREAM_SD_WAIT_DIO_LIMIT.*?^\}\n'),
     ('the write results', r'^#define STREAM_WRITE_RETURN_TIMEOUT.*?^#define STREAM_WRITE_RETURN_STOPPED[^\n]*\n'),
@@ -29,7 +30,8 @@ PARTS = (
     ('Streaming_NoteSdWait', r'^static void Streaming_NoteSdWait\(.*?^\}\n'),
 )
 TEXT = (
-    (2, 'hasSD = Streaming_SdTakesPacket('),
+    (2, 'hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);'),
+    (1, 'const bool sdWaits = Streaming_SdWaits(\n                pRunTimeStreamConf->ActiveInterface,\n                pRunTimeStreamConf->Encoding, gChannelMappingDio,\n                Streaming_RingCapacity(StreamingBufferPool_SdCircularSize(),\n                                       sdSize),\n                (size_t)bufferSize);'),
     (0, 'hasSD = (sdSize'),
     (1, 'packetSize, usbCap, NULL);'),
     (1, 'packetSize, wifiCap,\n                    NULL);'),
@@ -43,6 +45,8 @@ PRE = r'''
 #include <stdio.h>
 typedef enum { StreamingInterface_USB = 0, StreamingInterface_WiFi = 1,
                StreamingInterface_SD = 2, StreamingInterface_UsbAndSd = 3 } StreamingInterface;
+typedef enum { Streaming_ProtoBuffer = 0, Streaming_Csv = 1, Streaming_Json = 2,
+               Streaming_CsvCompact = 3 } StreamingEncoding;
 typedef uint32_t TickType_t;
 typedef struct { bool IsEnabled; } StreamingRuntimeConfig;
 typedef size_t (*StreamWriteFn)(const char *, size_t);
@@ -79,14 +83,26 @@ static size_t go(uint32_t room, uint32_t refuse, uint32_t stop, uint32_t dio,
     return Streaming_WriteWithRetry(wr, buf, sizeof buf, cap, f);
 }
 int main(void) {
-    const char *what = "who takes a packet";
-    EXPECT(Streaming_SdTakesPacket(StreamingInterface_SD, true, 0));
-    EXPECT(!Streaming_SdTakesPacket(StreamingInterface_SD, false, 4096));
-    for (int i = 0; i < 4; i += 3) {
-        EXPECT(!Streaming_SdTakesPacket((StreamingInterface)i, true, 127));
-        EXPECT(Streaming_SdTakesPacket((StreamingInterface)i, true, 128));
-        EXPECT(!Streaming_SdTakesPacket((StreamingInterface)i, false, 128));
-    }
+    const char *what = "who waits";
+    for (int e = 0; e < 4; e++)
+        for (int d = 0; d < 2; d++) {
+            /* SD alone waits, unless protobuf with the digital port on (#1567) */
+            const bool w = !(e == Streaming_ProtoBuffer && d);
+            EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 32768, 8192) == w);
+            EXPECT(Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8192, 8192) == w);
+            /* a ring smaller than the encoder buffer never waits (#1568) */
+            EXPECT(!Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 8191, 8192));
+            EXPECT(!Streaming_SdWaits(StreamingInterface_SD, (StreamingEncoding)e, d, 4096, 8192));
+            for (int i = 0; i < 4; i++)
+                if (i != StreamingInterface_SD)
+                    EXPECT(!Streaming_SdWaits((StreamingInterface)i, (StreamingEncoding)e, d, 65536, 8192));
+        }
+    what = "who takes a packet";
+    EXPECT(Streaming_SdTakesPacket(true, true, 0));
+    EXPECT(!Streaming_SdTakesPacket(true, false, 4096));
+    EXPECT(!Streaming_SdTakesPacket(false, true, 127));
+    EXPECT(Streaming_SdTakesPacket(false, true, 128));
+    EXPECT(!Streaming_SdTakesPacket(false, false, 128));
     what = "stall of 400 ms";
     EXPECT(go(400, NEVER, NEVER, NEVER, 4096, Streaming_SdMayWait) == 200 && now == 400);
     what = "card hangs but accepts";
@@ -174,7 +190,7 @@ int main(void) {
                         unsigned n = aq < 8u ? aq : 8u;
                         size_t len = n * CASES[k][1];
                         aq -= n; dq -= n;
-                        if (!Streaming_SdTakesPacket(StreamingInterface_SD, true, 32768u - ring)
+                        if (!Streaming_SdTakesPacket(true, true, 32768u - ring)
                             || Streaming_WriteWithRetry(wr, buf, len, 32768u, Streaming_SdMayWait) != len)
                             lost += n;
                     }
@@ -212,9 +228,17 @@ def check(src):
 
 
 MUTANTS = (
-    ('SD alone needs room again', '((active == StreamingInterface_SD) || (freeBytes >= 128u))',
-     '(freeBytes >= 128u)'),
-    ('USB+SD waits too', '((active == StreamingInterface_SD) || (freeBytes >= 128u))', 'true'),
+    ('SD alone needs room again', 'return accepting && (waits || (freeBytes >= 128u));',
+     'return accepting && (freeBytes >= 128u);'),
+    ('USB+SD waits too', '    return (active == StreamingInterface_SD) &&\n           !((encoding',
+     '    return true &&\n           !((encoding'),
+    ('protobuf with the digital port waits', '           !((encoding == Streaming_ProtoBuffer) && dioLogged) &&\n',
+     '           true &&\n'),
+    ('any digital port stops the wait', '!((encoding == Streaming_ProtoBuffer) && dioLogged)', '!dioLogged'),
+    ('a small ring waits', '           (sdCap >= encoderBuffer);', '           true;'),
+    ('a ring the size of the buffer does not wait', '(sdCap >= encoderBuffer)', '(sdCap > encoderBuffer)'),
+    ('the rule judges the free space', '                Streaming_RingCapacity(StreamingBufferPool_SdCircularSize(),\n                                       sdSize),',
+     '                sdSize,'),
     ('waits although SD does not accept', 'return sd_card_manager_IsBufferAccepting() &&\n',
      'return true &&\n'),
     ('ignores the digital queue', '(DIOSampleList_Size(NULL) < (size_t)STREAM_SD_WAIT_DIO_LIMIT)',
@@ -232,8 +256,10 @@ MUTANTS = (
     ('no status bit', '    gQuesBits |= QUES_BIT_SD_OVERFLOW;\n    taskEXIT_CRITICAL();\n    LOG_E_SESSION(LOG_SESSION_SD_WAIT',
      '    taskEXIT_CRITICAL();\n    LOG_E_SESSION(LOG_SESSION_SD_WAIT'),
     ('the write does not ask', 'sdCap, Streaming_SdMayWait);', 'sdCap, NULL);'),
-    ('one hasSD keeps the old rule', '                hasSD = Streaming_SdTakesPacket(\n                        pRunTimeStreamConf->ActiveInterface, sdAccepting, sdSize);\n                break;',
+    ('one hasSD keeps the old rule', '                hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);\n                break;',
      '                hasSD = (sdSize >= 128);\n                break;'),
+    ('the rule is told the wrong encoding', '                pRunTimeStreamConf->Encoding, gChannelMappingDio,',
+     '                Streaming_Csv, gChannelMappingDio,'),
 )
 
 if __name__ == '__main__':

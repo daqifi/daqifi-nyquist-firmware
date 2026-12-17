@@ -2084,14 +2084,32 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
     return (active == StreamingInterface_USB) && !sdExpected;
 }
 
-/* #1526: does SD get this packet? Recording to SD alone, yes whenever the SD
+/* #1526: does this session wait for room in the SD ring instead of dropping a
+ * packet once under 128 bytes are free? Only when SD is the one output (with
+ * USB as well, SD must not hold up USB, #534), and not in two cases where the
+ * backlog a wait builds in the sample queue would cost data of its own. Those
+ * keep the old rule:
+ * - protobuf with the digital port on: Nanopb_EncodeStreamingFast takes one
+ *   digital sample per call, however many analog samples it drains, so after
+ *   a backlog the digital values go out with later timestamps (#1567);
+ * - an SD ring smaller than the encoder buffer: the first encode of a batch
+ *   may fill the whole encoder buffer from the backlog, and a packet larger
+ *   than the ring can never be written (#1568). */
+static inline bool Streaming_SdWaits(StreamingInterface active,
+                                     StreamingEncoding encoding,
+                                     bool dioLogged, size_t sdCap,
+                                     size_t encoderBuffer) {
+    return (active == StreamingInterface_SD) &&
+           !((encoding == Streaming_ProtoBuffer) && dioLogged) &&
+           (sdCap >= encoderBuffer);
+}
+
+/* #1526: does SD get this packet? In a session that waits, yes whenever the SD
  * side accepts data, however full its ring is: the write below then waits for
- * room. With USB as well, only when there is room, because SD must not hold up
- * USB (#534). */
-static inline bool Streaming_SdTakesPacket(StreamingInterface active,
-                                           bool accepting, size_t freeBytes) {
-    return accepting &&
-           ((active == StreamingInterface_SD) || (freeBytes >= 128u));
+ * room. Otherwise only when there is room. */
+static inline bool Streaming_SdTakesPacket(bool waits, bool accepting,
+                                           size_t freeBytes) {
+    return accepting && (waits || (freeBytes >= 128u));
 }
 
 /* #1526: may the encoder keep waiting for room in the SD ring?
@@ -4414,6 +4432,15 @@ void streaming_Task(void) {
          * the new file's first data. */
         const bool sdAccepting = sd_card_manager_IsBufferAccepting();
         sdSize = sdAccepting ? sd_card_manager_GetWriteBuffFreeSize() : 0;
+        /* #1526: the session's encoding and digital port do not change while
+         * it runs (both are refused during a session), nor do the ring sizes
+         * (SYSTem:MEMory:* is refused while streaming). */
+        const bool sdWaits = Streaming_SdWaits(
+                pRunTimeStreamConf->ActiveInterface,
+                pRunTimeStreamConf->Encoding, gChannelMappingDio,
+                Streaming_RingCapacity(StreamingBufferPool_SdCircularSize(),
+                                       sdSize),
+                (size_t)bufferSize);
 
         /* #824: the per-file SD header no longer travels through the SD
          * circular buffer. The SD task now writes it straight into each new
@@ -4469,8 +4496,7 @@ void streaming_Task(void) {
         switch (pRunTimeStreamConf->ActiveInterface) {
             case StreamingInterface_SD:
             case StreamingInterface_UsbAndSd:
-                hasSD = Streaming_SdTakesPacket(
-                        pRunTimeStreamConf->ActiveInterface, sdAccepting, sdSize);
+                hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);
                 break;
             default:
                 hasSD = false;
@@ -4485,8 +4511,7 @@ void streaming_Task(void) {
             pSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
             // Only enable SD if we're not streaming to WiFi (SPI bus conflict)
             if (pRunTimeStreamConf->ActiveInterface != StreamingInterface_WiFi) {
-                hasSD = Streaming_SdTakesPacket(
-                        pRunTimeStreamConf->ActiveInterface, sdAccepting, sdSize);
+                hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);
             }
         }
 
