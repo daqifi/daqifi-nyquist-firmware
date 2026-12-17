@@ -124,29 +124,33 @@ CONFigure:VOLTage:LOAD               # Load from NVM
 | 6 | Volts, 6 decimal places | `1.220703` (NQ3 default, 18-bit AD7609) |
 | 7 | Volts, 7 decimal places | `1.2207031` (NQ2 default, 24-bit AD7173) |
 
-**Board-specific defaults** (`tBoardConfig.DefaultVoltagePrecision`): NQ1=4, NQ3=6, NQ2=7 — but see the warning below: these are what the board config *declares*, not what a fresh device actually comes up with.
+**Board-specific defaults** (`tBoardConfig.DefaultVoltagePrecision`): NQ1=4, NQ3=6, NQ2=7.
 
-**NVM persistence**: Stored in `TopLevelSettings.voltagePrecision`. Saved via `CONF:DATA:SAVE`, loaded at boot from NVM.
+**NVM persistence**: Stored in `TopLevelSettings.voltagePrecision`. Saved via `CONFigure:VOLTage:SAVE`, loaded at boot from NVM.
 
-⚠️ **A fresh device boots at precision 0, NOT the board default** (#910). This
-file previously said "falls back to board config default on first boot"; that is
-wrong. On the first-boot path `daqifi_settings_SaveToNvm` runs at
-`app_freertos.c:593`, five lines *before* `InitBoardRuntimeConfig` at 598 — and
-it captures precision from the not-yet-initialised runtime config, overwriting
-the 4 that `LoadFactoryDeafult` just set with 0, in NVM and in the in-memory
-`tmpTopLevelSettings`. The guard at line 628 is `if (savedPrec <= 10)`, and 0
-satisfies it, so the already-corrupted 0 is what gets written into the runtime
-config a few lines later — nothing along this path can tell "deliberately
-integer millivolts" from "never initialised". Verified on hardware
-2026-08-30/31: NQ1 reads `CONF:VOLT:PREC?` = 0 on v3.7.2 and v3.7.3, after a
-PICkit flash and after an in-app bootloader update.
+**A board without valid saved settings starts at its board default** (#910): a
+blank settings page, a damaged one, or one erased by an update. Boot puts the
+default into the runtime config before the first save, because
+`daqifi_settings_SaveToNvm` stores the live precision. A stored 0 is the owner's
+choice and is kept; a stored value above 10 is not valid and gives the board
+default, in memory only.
 
-Practical consequences: **0 is the de facto shipped default** for every text
-consumer of it — CSV/JSON streaming and the `MEAS:VOLT:DC?` / `SOUR:VOLT:LEV?`
-replies — since ProtoBuf ships raw ADC codes and is agnostic to this setting;
-daqifi-core and the desktop app have always seen 0 through those text paths, so
-it is not safe to "fix" unilaterally (#910 explains the coordination needed).
-And **any cap or ceiling measurement must pin
+⚠️ **Firmware up to and including v3.9.1 stored 0 when the page was missing or
+damaged**: the first save ran before the runtime config existed. Two
+consequences remain:
+
+- A board that first started on such firmware holds a 0 its owner never chose,
+  and keeps it. Nothing can tell that 0 from a deliberate one.
+- The bootloader before v3.9.0 erases the saved settings on every in-app
+  update. A board that has it therefore gets its board default, not 0, after
+  each update, even if the owner had saved 0.
+
+This changes the text outputs only: CSV and JSON streaming and the
+`MEAS:VOLT:DC?` / `SOUR:VOLT:LEV?` replies go from whole millivolts to volts with
+decimals. ProtoBuf carries raw ADC codes and does not use this setting. To go
+back: `CONFigure:VOLTage:PRECision 0`, then `CONFigure:VOLTage:SAVE`.
+
+**Any cap or ceiling measurement must pin
 precision explicitly** — 0 takes the `int_to_str` fast path while 4 formats a
 float per channel per sample, a first-order encoder cost, so an unpinned board
 silently measures the cheap path (`--precision` in
