@@ -395,8 +395,8 @@ absent.
   @2 kHz with `MAXSize=20000`. #824 writes the header directly into the new
   file at open instead, so byte 0 is guaranteed by call order, the reset is
   gone, and those bytes simply become the new file's first data rows. Rotation
-  now contributes nothing to `SdDroppedBytes`; what remains there is genuine
-  buffer-full loss. (`test_824_rotation_no_discard.py` measures this as an A/B
+  now contributes nothing to `SdDroppedBytes`; what remains there is buffer-full
+  loss and the end of a file whose sync failed (#1445, below). (`test_824_rotation_no_discard.py` measures this as an A/B
   — same config with and without rotation — because the counter aggregates both
   and a bare `== 0` would fail at any saturating shape.)
 - Unconditional filesystem flush before file close
@@ -432,7 +432,7 @@ card may disagree about the length, in **either** direction* — `<CRC32>` cover
 the first `<bytes>` bytes **as the firmware counted them**, and nothing
 guarantees the file is that long. It is appended as a fourth field rather than
 by altering the first three, so a reader indexing `[0..2]` is unaffected and the
-CRC stays verifiable. Four conditions set it:
+CRC stays verifiable. Five conditions set it:
 
 | condition | the file may be |
 |---|---|
@@ -440,11 +440,27 @@ CRC stays verifiable. Four conditions set it:
 | the #824 header write returned an error | **longer** than `<bytes>` |
 | a `FileSync` before unmount failed | **shorter** than `<bytes>` |
 | a `FileClose` during unmount failed | **shorter** than `<bytes>` |
+| a part was closed with bytes its last good sync did not cover (#1445) | **shorter** than `<bytes>` |
 
 The first two are Harmony destroying FatFs's partial byte count (it overwrites
 `*bw` with `0xFFFFFFFF` on any error, so bytes may be on the card that nothing
-can count); the last two are `FF_FS_TINY == 0`, so counted bytes may still be in
-FatFs's per-file sector cache when the unmount discards them.
+can count); the next two are `FF_FS_TINY == 0`, so counted bytes may still be in
+FatFs's per-file sector cache when the unmount discards them. The last also
+covers a rotation whose sync failed, which used to leave its record unmarked.
+
+**Those bytes are counted (#1445).** A written byte reaches the card only at a
+sync, so a lost card takes everything since the last one with it. When a part is
+closed, the firmware adds the bytes written since the last sync that really ran
+to `SdDroppedBytes`. A close counts as a sync, so a healthy recording adds
+nothing. The close's own result is not enough: after a failed sync it usually
+returns success, because `f_sync` clears FatFs's "modified" flag even when its
+directory write failed, and the sync inside the close then does nothing. So
+after a failure, a success counts only once something more has been written. The
+count is an upper bound when the failed sync's data did land. Each part after
+the first also starts with a header that is not in `TotalBytesStreamed`, so the
+byte balance for an SD-only CSV session is `TotalBytesStreamed + header x
+(parts - 1) = bytes on the card + SdDroppedBytes`, plus any packet STOP
+abandoned.
 
 **A verifier should therefore** read `min(bytes, filesize)` bytes of a marked
 file, CRC them, and expect a match only when `filesize >= bytes`. An *unmarked*
@@ -630,6 +646,7 @@ still produces a one-line manifest.
 
 - **Without `,1`, a part-name collision renames the session, never the part.** If any rotation-part name of the configured name exists (data or `.mfst`), START walks the #1366 sequence (`<stem>_001<ext>`, ... `<stem>_063<ext>`) and commits the first name whose base and part names are all free, so `SYST:STOR:SD:FILE?` reports it and a `LOG_I` names it. Before this, the session opened its base and then stopped at the first rotation, because #1124 refused the existing part. **The user's own configured name is never renamed.** If `<dir>/<name>` itself exists, the #1124 gate still refuses it as `SD_REFUSE_TARGET_EXISTS`. Renaming that case too ("always rename") is deferred until the shipped clients read `SD:FILE?`. Today they all download by the name they configured. On the default name the #1366 walk already covers both.
 - **The same pass answers the #1366 walk.** The pass also records which candidates (`<stem>`, `<stem>_001` ... `<stem>_063`, with the configured extension) are themselves taken: a file or directory of that name in any scanned directory, or `<candidate>.mfst` in the configured directory. Those are the questions the #1366 walk used to ask one candidate at a time with `f_stat`, one per bucket. The walk now asks only whether a candidate is a recorded rotation part, which needs no `f_stat` for a `_NNN` name. Measured on a card filled to the #689 ceiling (about 4,160 names in 65 directories), from the first open to the bucket choice: the pass took 581–590 ms, and the walk took 0 ms whether it tried one candidate or two. On main with #1366 alone, the walk took 895 ms for one candidate, about 0.9 s per further candidate, so two renames ran past START's 5 s wait. `tests/host/test_1367_part_scan.c` checks that the pass plus the probe give `SdDefName_CheckCandidate`'s answer for every candidate, on 3,000 random cards.
+- **The same pass tells a file change which folders to search (#1532).** At every file change the open step looks for the next part name in the current folder and the numbered folders after it. A name that is not there costs a read of the whole folder, and FAT keeps the entries of deleted files, so emptied folders cost as much as full ones. With about 20 of them the search outlasted the 32 KB SD buffer and data was lost at every file change. The pass now records the folders that hold any name of the session's family (`SdNameFolders` in `Util/SdPartScan.h`), and a file change visits only those and the current folder. It also records the folders that do not exist, because the search ends at the first of them: a gap, left by folders deleted on a PC, must not be stepped over into a folder the full search never reaches. A folder past the current one that was missing at START is still missing, since only `sd_EnterBucket` creates numbered folders, one after the other. The list is used only when it is certain: it is cleared at every first open and every unmount, and it must match the configured directory and name. Otherwise every folder is searched as before. That covers a name holding `/`, `~` or a non-ASCII byte, or ending in a space or dot, `SD:BENCHmark`, and the rest of a session that recovered from a card error. A folder that is skipped is not checked for readability either, so an unreadable folder the session does not need no longer ends a running recording; START still refuses on it, and so does a file change that visits it. If the list were wrong, the open itself still refuses an existing file without a `,1` grant, and the part would exist twice, in two folders. The session's first open still searches every folder.
 - **With `,1`, a foreign part refuses (`SD_REFUSE_FOREIGN_PART`).** A `,1` grant covers every file the session writes, including its rotation parts. A rotation-part name is **another capture's** file when it has its own manifest, `<stem>-<N><ext>.mfst`, and that data file exists. A session never writes a manifest for a part, so the test cannot fire on the session's own earlier parts. A manifest always lives in the configured directory, but #689 can place that capture's *first file* in a bucket when the configured directory is full, so a part manifest in the configured directory is matched against that part's data file in the configured directory **or any bucket**. START checks this in the name-only pass. The open checks it again for every target other than `<dir>/<name>` (`SdPartGuard_Check`), which costs one `f_stat` per part in the configured directory and up to three per part in a bucket, and only under `,1`. Every session writes one manifest, at `<its configured dir>/<its name>.mfst`, and its data lands in that directory or one of its buckets. So a manifest recording an existing target `<X>/<leaf>` sits in X, or in the directory X is a bucket of. Its name is either the leaf (the target is that session's first file) or the leaf's **owner**: `<stem><ext>` when the leaf parses as `<stem>-<N><ext>` (the target is that session's part N). The `,1` narrowings put X at the configured directory or one of its buckets, which leaves four paths. Only a regular **file** at one of them is a manifest: a directory wearing a manifest's name records nothing, and both the START pass and the open-time check ignore one (`SdPartGuard_Ask`; audit r6: a directory named `exp-1.csv.mfst` used to refuse a `,1` re-run at its first rotation). (i) is `<X>/<leaf>.mfst`. For a target inside a bucket, the open-time check also asks:
 - **(iii)** Is there a `<configured dir>/<target leaf>.mfst`? That is a capture named after the part whose first file #689 placed in this bucket. This question is skipped when the leaf is the configured name, because then the target is this session's own first file and that manifest is its own.
 - **(ii)** Does the bucket hold `<owner of the leaf>.mfst`? That is a session configured in the bucket itself, of which the target is a rotation part. For one of this session's own parts the owner is the configured name, so this asks for `<name>.mfst` in the bucket. For this session's own first file it is the owner of the configured name, when that name parses as a part (audit r3: a `,1` session named `exp-1.csv` whose first file lands in a bucket that holds another session's `exp.csv.mfst`, and that session's `exp-1.csv`).

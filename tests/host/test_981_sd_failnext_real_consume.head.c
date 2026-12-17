@@ -166,6 +166,17 @@ static bool gFailNextSessionWrite = false;
  * pinned by check_1422_remount_step.py). Nothing here arms it. */
 static void sd_FailNextCardDropAfterWrite(uint32_t written) { (void)written; }
 
+/* #1445: the real SDCardWrite reports every byte that landed, so a close that
+ * loses them can count them. This records what it was told; the tail checks a
+ * write reports once and an injected failure reports nothing. What the helper
+ * does with the number is check_1445_unsynced_tail.py's job. */
+static unsigned gMockNoteCalls = 0u;
+static uint32_t gMockNoteBytes = 0u;
+static void sd_NoteStreamWrite(uint32_t written) {
+    gMockNoteCalls++;
+    gMockNoteBytes += written;
+}
+
 /* The real consume gates on `gSDCardData.currentProcessState ==
  * SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK` -- the arm may only be taken by
  * a write issued while the manager is ALREADY tearing down, never by an

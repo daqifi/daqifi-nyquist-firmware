@@ -30,7 +30,7 @@ The PIC32MZ ADCHS peripheral has two classes of ADC channels with different read
 - NQ1 channels: ch4 (MODULE4), ch8 (MODULE0), ch10 (MODULE1), ch12 (MODULE2), ch14 (MODULE3)
 - Each channel has its own SAR ADC module — all convert simultaneously on the streaming-timer hardware trigger (TMR5 match, #282); conversion completes ~1.3 µs later
 - **Streaming reads (#541 D-A)**: the deferred streaming task reads `ADCDATAx` directly, gated on the per-input `ARDY` flag (sets at conversion end, clears on read — fresh-per-tick by construction, no interrupt dependency). A not-ready miss leaves that channel's validMask bit 0 for the tick and bumps the `T1ArdyMisses` stat (expected ~0; <0.1% under pool saturation)
-- **Idle reads**: `MC12bADC_EosInterruptTask` still reads T1 into `BOARDDATA_AIN_LATEST` between sessions so `MEAS:VOLT:DC?` works; while streaming the deferred task refreshes LATEST itself
+- **Idle reads**: `MC12bADC_EosInterruptTask` still reads T1 into `BOARDDATA_AIN_LATEST` between sessions so `MEAS:VOLT:DC?` works; while streaming the deferred task refreshes LATEST itself. In standby no input is converted: `MEAS:VOLT:DC? <input>` refuses with `-200`, the list form reads `9.91E+37` for an enabled input, and `Power_Up()` forgets which slots were converted, so an old value is never answered as new (#1485)
 - The per-channel `ADC_DATA0-4` ISR handlers are stubs (#292 removed the batch ISR; ~5 µs entry/exit per tick was the T1 bottleneck)
 
 **Type 2 — Shared MODULE7 (sequential mux scan):**
@@ -124,29 +124,33 @@ CONFigure:VOLTage:LOAD               # Load from NVM
 | 6 | Volts, 6 decimal places | `1.220703` (NQ3 default, 18-bit AD7609) |
 | 7 | Volts, 7 decimal places | `1.2207031` (NQ2 default, 24-bit AD7173) |
 
-**Board-specific defaults** (`tBoardConfig.DefaultVoltagePrecision`): NQ1=4, NQ3=6, NQ2=7 — but see the warning below: these are what the board config *declares*, not what a fresh device actually comes up with.
+**Board-specific defaults** (`tBoardConfig.DefaultVoltagePrecision`): NQ1=4, NQ3=6, NQ2=7.
 
-**NVM persistence**: Stored in `TopLevelSettings.voltagePrecision`. Saved via `CONF:DATA:SAVE`, loaded at boot from NVM.
+**NVM persistence**: Stored in `TopLevelSettings.voltagePrecision`. Saved via `CONFigure:VOLTage:SAVE`, loaded at boot from NVM.
 
-⚠️ **A fresh device boots at precision 0, NOT the board default** (#910). This
-file previously said "falls back to board config default on first boot"; that is
-wrong. On the first-boot path `daqifi_settings_SaveToNvm` runs at
-`app_freertos.c:593`, five lines *before* `InitBoardRuntimeConfig` at 598 — and
-it captures precision from the not-yet-initialised runtime config, overwriting
-the 4 that `LoadFactoryDeafult` just set with 0, in NVM and in the in-memory
-`tmpTopLevelSettings`. The guard at line 628 is `if (savedPrec <= 10)`, and 0
-satisfies it, so the already-corrupted 0 is what gets written into the runtime
-config a few lines later — nothing along this path can tell "deliberately
-integer millivolts" from "never initialised". Verified on hardware
-2026-08-30/31: NQ1 reads `CONF:VOLT:PREC?` = 0 on v3.7.2 and v3.7.3, after a
-PICkit flash and after an in-app bootloader update.
+**A board without valid saved settings starts at its board default** (#910): a
+blank settings page, a damaged one, or one erased by an update. Boot puts the
+default into the runtime config before the first save, because
+`daqifi_settings_SaveToNvm` stores the live precision. A stored 0 is the owner's
+choice and is kept; a stored value above 10 is not valid and gives the board
+default, in memory only.
 
-Practical consequences: **0 is the de facto shipped default** for every text
-consumer of it — CSV/JSON streaming and the `MEAS:VOLT:DC?` / `SOUR:VOLT:LEV?`
-replies — since ProtoBuf ships raw ADC codes and is agnostic to this setting;
-daqifi-core and the desktop app have always seen 0 through those text paths, so
-it is not safe to "fix" unilaterally (#910 explains the coordination needed).
-And **any cap or ceiling measurement must pin
+⚠️ **Firmware up to and including v3.9.1 stored 0 when the page was missing or
+damaged**: the first save ran before the runtime config existed. Two
+consequences remain:
+
+- A board that first started on such firmware holds a 0 its owner never chose,
+  and keeps it. Nothing can tell that 0 from a deliberate one.
+- The bootloader before v3.9.0 erases the saved settings on every in-app
+  update. A board that has it therefore gets its board default, not 0, after
+  each update, even if the owner had saved 0.
+
+This changes the text outputs only: CSV and JSON streaming and the
+`MEAS:VOLT:DC?` / `SOUR:VOLT:LEV?` replies go from whole millivolts to volts with
+decimals. ProtoBuf carries raw ADC codes and does not use this setting. To go
+back: `CONFigure:VOLTage:PRECision 0`, then `CONFigure:VOLTage:SAVE`.
+
+**Any cap or ceiling measurement must pin
 precision explicitly** — 0 takes the `int_to_str` fast path while 4 formats a
 float per channel per sample, a first-order encoder cost, so an unpinned board
 silently measures the cheap path (`--precision` in
@@ -172,9 +176,9 @@ SYSTem:STReam:STATS:CLEar  # Reset all counters
 | `StopDiscardedDioSamples` | uint32 | #1390: DIO samples the same drain frees unsent. Same exclusions. |
 | `TotalBytesStreamed` | uint64 | Total bytes encoded (offered to outputs) |
 | `QueueDroppedSamples` | uint32 | Samples lost due to pool exhaustion or full sample queue (pool defaults 1100, re-partitioned per session) |
-| `UsbDroppedBytes` | uint32 | Data lost due to USB circular buffer full (16KB default; auto-balance raises it to 64KB whenever USB is active — `hasUsb` covers **USB+SD** too, which is why the auto-balance table shows 65,536 in that column as well) |
+| `UsbDroppedBytes` | uint32 | Data lost due to USB circular buffer full (16KB default; auto-balance raises it to 64KB whenever USB is active — `hasUsb` covers **USB+SD** too, which is why the auto-balance table shows 65,536 in that column as well). With USB as the only output the encoder first waits up to 10 s for room. When SD records too, with `INTerface 3` or with `INTerface 0` and SD logging on (#1425), it does not wait: the packet is dropped for USB and counted here, and the recording carries on. One exception: if STOP lands before SD could take that packet either, neither output has it, and its samples are counted in `StopDiscardedSamples` instead |
 | `WifiDroppedBytes` | uint32 | Data lost due to WiFi circular buffer full (14KB default; auto-balance raises it to 96KB when WiFi is the only active interface — `STREAMING_WIFI_WIFI_ONLY`, #497) |
-| `SdDroppedBytes` | uint32 | Data the SD path could not take. **There is no fixed retry count** — an earlier revision of this row said "3 retries", which matches nothing on this path (the SD manager's only retry constants are `SD_MOUNT_MAX_RETRIES` 10 and `SD_UNMOUNT_MAX_RETRIES` 40, neither governing writes; other subsystems have their own — `SCPI_WRITE_MAX_RETRIES`, `SPI_RETRY_COUNT` — none of them 3). The two real paths differ: **multi-output** (USB+SD) counts a short write **immediately, with no retry at all** (`streaming.c` — `LOG_E_SESSION "SD buffer overflow (multi-output no-retry)"`), which is deliberate so a stalled SD cannot block USB (#534/#536); **SD-only** goes through `Streaming_WriteWithRetry`, which spins, then backs off on `vTaskDelay(1)` up to `STREAM_WRITE_TIMEOUT_MS` (10 s) before counting. It no longer carries a split-file rotation strand: #823 made that visible here and **#824 eliminated it** by writing each file's header at open instead of through the ring (see "SD Card File Splitting" in `docs/SD_SUBSYSTEM.md`). The **stop-time** drain (`UNMOUNT_DISK`) is also counted now: it was the surviving twin of the #838 fix — the *rotation* drain's failure exits already called `Streaming_ReportSdDiscard()` before clearing, but the stop-time drain's identically-shaped exits (`sd_card_manager.c` "Error flushing pending write before unmount" and "Error draining buffer before unmount") logged once and zeroed the length with no report. **#915 closed this gap**: both stop-time exits now report their in-flight chunk the same way, and — because a write failure or an exhausted bounded-retry loop can also leave bytes the drain never got to extract from the ring at all — the `UNMOUNT_DISK` case additionally snapshots and reports any circular-buffer remainder after both drain loops, gated on either loop having logged an error or exhausted its retry bound (a clean drain leaves the ring empty and reports nothing). This was the last silent SD loss path named in this row. |
+| `SdDroppedBytes` | uint32 | Data the SD path could not take. **There is no fixed retry count** — an earlier revision of this row said "3 retries", which matches nothing on this path (the SD manager's only retry constants are `SD_MOUNT_MAX_RETRIES` 10 and `SD_UNMOUNT_MAX_RETRIES` 40, neither governing writes; other subsystems have their own — `SCPI_WRITE_MAX_RETRIES`, `SPI_RETRY_COUNT` — none of them 3). The two real paths differ: **multi-output** (USB+SD) counts a short write **immediately, with no retry at all** (`streaming.c` — `LOG_E_SESSION "SD buffer overflow (multi-output no-retry)"`), which is deliberate so a stalled SD cannot block USB (#534/#536); **SD-only** goes through `Streaming_WriteWithRetry`, which spins, then backs off on `vTaskDelay(1)` up to `STREAM_WRITE_TIMEOUT_MS` (10 s) before counting. It no longer carries a split-file rotation strand: #823 made that visible here and **#824 eliminated it** by writing each file's header at open instead of through the ring (see "SD Card File Splitting" in `docs/SD_SUBSYSTEM.md`). The **stop-time** drain (`UNMOUNT_DISK`) is also counted now: it was the surviving twin of the #838 fix — the *rotation* drain's failure exits already called `Streaming_ReportSdDiscard()` before clearing, but the stop-time drain's identically-shaped exits (`sd_card_manager.c` "Error flushing pending write before unmount" and "Error draining buffer before unmount") logged once and zeroed the length with no report. **#915 closed this gap**: both stop-time exits now report their in-flight chunk the same way, and — because a write failure or an exhausted bounded-retry loop can also leave bytes the drain never got to extract from the ring at all — the `UNMOUNT_DISK` case additionally snapshots and reports any circular-buffer remainder after both drain loops, gated on either loop having logged an error or exhausted its retry bound (a clean drain leaves the ring empty and reports nothing). **#1445** added the bytes a closed file never got onto the card: those written since its last sync that worked, which a lost card takes with it (see "Those bytes are counted" in `docs/SD_SUBSYSTEM.md`). |
 | `EncoderFailures` | uint32 | Encoding attempts that returned 0 bytes with data available — the event only; it implies nothing about how many samples that call consumed (#970) |
 | `EncoderDroppedSamples` | uint32 | Samples an encoder consumed from a queue and then failed to emit (a real loss). Since #970 it is booked by the encoder that destroyed the sample (`Streaming_ReportEncoderSampleLoss()`), not inferred from a zero-byte return — so it no longer counts still-queued samples that a later call re-encodes successfully. Reads 0 in sessions where nothing was actually destroyed, including sustained encoder-buffer-full conditions. All three encoders report. `Json_Encode` from its oversize-sample drop arm; `csv_Encode` from its row-eviction arm (#1200 — this line previously said `csv_Encode` "destroys nothing on any zero-return path", which was stale from the moment #970/#991 added that booking); `Nanopb_EncodeStreamingFast` from both paths that destroy an already-popped sample (the AIN-message encode failure and the standalone-DIO fallback). The unit is **samples, i.e. popped queue entries** — not rows or messages — so a discarded row carrying both an AIN and a DIO entry books **two**. #1200 brought `csv_Encode` into line: it booked one per row and so under-reported exactly that case. The protobuf AIN path can return a non-zero byte count while booking a loss, so this counter can move while `EncoderFailures` does not — do not treat the two as paired. |
 | `TimerISRCalls` | uint64 | Actual streaming timer ISR entry count this session (#265). Invariant: `TimerISRCalls == TotalSamplesStreamed + QueueDroppedSamples`. |
@@ -281,6 +285,8 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 | 10  | 1024  | SD Overflow | SD write failure detected |
 | 11  | 2048  | Encoder Fail | Encoder returned 0 bytes with data available |
 | 12  | 4096  | Transport Down | All configured transports unhealthy >grace; streaming auto-stopped (#397). WiFi counts as healthy only while associated **and** a TCP client holds the slot, so a client that vanishes without a stop ends the session after the grace window (#1072). Cleared on next start. Grace tunable via `SYST:STR:CONSumer:GRACe <sec>` (5..300, default 60). LOG_E line `Streaming: all configured transports down >Ns — auto-stop` captures the stop reason. |
+
+**A low battery ends a recording** (#1556): below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. The 5 V and 10 V rails go off first, below 15 % or on that signal (`POWERED_UP_EXT_DOWN`), and the signal is read again without their load, so one dip does not shut the board down.
 
 QUES bits are set in real-time during streaming and cleared when streaming stops. The QUES CONDition register reflects the *current* health; the QUES EVENt register latches transitions (clears on read).
 

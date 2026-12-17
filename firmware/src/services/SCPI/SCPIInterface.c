@@ -1327,6 +1327,15 @@ static scpi_result_t SCPI_SysInfoTextGet(scpi_t * context) {
             } else {
                 strcpy(str10, "--");
             }
+            /* #1485: the 10V monitor does not follow its rail, which standby
+             * turns off (it read above its powered value there), so in
+             * standby its number would be a silent wrong value. */
+            {
+                const tPowerData *pPw = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+                if (pPw != NULL && pPw->powerState == STANDBY) {
+                    strcpy(str10, "NA");
+                }
+            }
 
             if (foundSys) {
                 snprintf(strSys, sizeof(strSys), "%.2fV", voltSys);
@@ -1833,9 +1842,21 @@ static scpi_result_t SCPI_BatteryLevelGet(scpi_t * context) {
             BOARDDATA_POWER_DATA,
             0);
     
-    // Battery monitoring is only active when powered up
+    /* #1485: in standby no monitor converts, so chargePct is frozen. Answer
+     * from a fresh VBATT sample (Power_StandbyHealthSample), by the powered
+     * path's own map, or -1 when no fresh sample could be taken -- never a
+     * synthesized value. chargePct itself is not written here: the power
+     * task's decisions keep reading what they read before. */
     if (pPowerData->powerState == STANDBY) {
-        SCPI_ResultInt32(context, -1);
+        int16_t pct = -1;
+        if (Power_StandbyHealthSample()) {
+            const AInSample *pVb = BoardData_Get(BOARDDATA_AIN_LATEST,
+                    ADC_FindChannelIndex(ADC_CHANNEL_VBATT));
+            if (pVb != NULL) {
+                pct = Power_ChargePctFromVoltage(ADC_ConvertToVoltage(pVb));
+            }
+        }
+        SCPI_ResultInt32(context, (int) pct);
     } else {
         SCPI_ResultInt32(context, (int) (pPowerData->chargePct));
     }
@@ -5570,6 +5591,34 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "UsbDeconfiguredEvents=%lu\r\n", (unsigned long)ev.deconfiguredEvents);
         scpi_printf(context, "UsbCdcState=%lu\r\n", (unsigned long)ev.cdcState);
         scpi_printf(context, "UsbConfigured=%u\r\n", (unsigned)(ev.configured ? 1U : 0U));
+    }
+    {
+        /* #1449: the USB receive path, readable over TCP while USB input is
+         * not answering. Read over USB, UsbReadArmed is always 0 and
+         * UsbReadPendingBytes is this command's own length.
+         * On a board whose input has stopped, with UsbReadArmed=1:
+         *   UsbRxIrpQueued=0: the driver lost or finished the read without
+         *     telling the CDC layer.
+         *   =1, UsbRxPacketReady=0: no packet arrived.
+         *   =1, =1, UsbRxDmaChannels=0: the arrival interrupt was lost.
+         *   =1, =1, a channel set: UsbRxDmaErrors up: a DMA bus error the
+         *     driver skipped; otherwise UsbRxDmaRemaining above 0: the copy
+         *     never finished; 0: its completion interrupt was lost. */
+        UsbCdcRxSnapshot_t rx;
+        UsbCdc_GetRxSnapshot(&rx);
+        scpi_printf(context, "UsbTaskPasses=%lu\r\n", (unsigned long)rx.taskPasses);
+        scpi_printf(context, "UsbReadArmed=%u\r\n", (unsigned)(rx.readArmed ? 1U : 0U));
+        scpi_printf(context, "UsbReadPendingBytes=%lu\r\n", (unsigned long)rx.readPendingBytes);
+        scpi_printf(context, "UsbReadSubmitFails=%lu\r\n", (unsigned long)rx.readSubmitFails);
+        scpi_printf(context, "UsbReadLastResult=%ld\r\n", (long)rx.readLastResult);
+        scpi_printf(context, "UsbReadsCompleted=%lu\r\n", (unsigned long)rx.readsCompleted);
+        scpi_printf(context, "UsbRxIrpQueued=%u\r\n", (unsigned)(rx.irpQueued ? 1U : 0U));
+        scpi_printf(context, "UsbRxPacketReady=%u\r\n", (unsigned)(rx.packetReady ? 1U : 0U));
+        scpi_printf(context, "UsbRxDmaChannels=%u\r\n", (unsigned)rx.rxDmaInUseMask);
+        scpi_printf(context, "UsbRxDmaEnabled=%u\r\n", (unsigned)rx.rxDmaEnabledMask);
+        scpi_printf(context, "UsbRxDmaRemaining=%lu\r\n", (unsigned long)rx.rxDmaRemaining);
+        scpi_printf(context, "UsbRxDmaErrors=%lu\r\n", (unsigned long)rx.rxDmaErrors);
+        scpi_printf(context, "UsbTxDmaErrors=%lu\r\n", (unsigned long)rx.txDmaErrors);
     }
     {
         /* #1234: USB write state, readable over TCP while USB is not
@@ -11282,6 +11331,16 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
             BOARDRUNTIME_STREAMING_CONFIGURATION);
     size_t* pAInLatestSize = BoardData_Get(BOARDDATA_AIN_LATEST_SIZE, 0);
     size_t sampleCount = pAInLatestSize ? *pAInLatestSize : 0;
+    const tPowerData *pPower = BoardData_Get(BOARDDATA_POWER_DATA, 0);
+    const bool standby = (pPower != NULL) && (pPower->powerState == STANDBY);
+
+    /* #1485: in standby, take a fresh sample first. On success the snapshot
+     * below is new, so AGE reads 0 and STALE 0; on failure it is the frozen
+     * one, and AGE/STALE say so (#1493's rule) -- nothing is presented as
+     * fresh that is not. */
+    if (standby) {
+        (void) Power_StandbyHealthSample();
+    }
 
     char out[192];
     int len = 0;
@@ -11298,6 +11357,14 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
         const char* name = SCPI_DiagAdcChannelName(channelId);
         if (name == NULL) continue;
 
+        /* #1485: the 10V monitor does not follow its rail: with that rail
+         * off in standby it read 10.69-11.22 V (one NQ1, 2026-12-14), above
+         * its powered 8.9 V. A number there would be a silent wrong value. */
+        if (standby && channelId == ADC_CHANNEL_10V) {
+            len += snprintf(out + len, sizeof(out) - (size_t)len, "%s%s=NA",
+                            (len > 0) ? "," : "", name);
+            continue;
+        }
         AInSample* sample = BoardData_Get(BOARDDATA_AIN_LATEST, i);
         double voltage = sample ? ADC_ConvertToVoltageByIndex(i, sample->Value)
                                 : 0.0;

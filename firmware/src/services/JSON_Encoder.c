@@ -5,11 +5,15 @@
  * This file implements the functions to manage the JSON encoder
  */
 
+#include <string.h>
+
 #include "../services/DaqifiPB/DaqifiOutMessage.pb.h"
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
 #include "state/runtime/BoardRuntimeConfig.h"
 #include "Util/StringFormatters.h"
+#include "Util/FixedPointFmt.h"
+#include "Util/IntFmt.h"
 #include "Util/SampleEmit.h"   /* #1199 non-finite guard */
 #include "Util/Logger.h"
 #include "encoder.h"
@@ -237,6 +241,72 @@ static bool json_CloseObject(char *charBuffer, size_t buffSize,
         *pOutIndex = fits ? (endIndex + (size_t) written) : endIndex;
     }
     return fits;
+}
+
+/* Building blocks for the per-sample text, instead of snprintf (#1550). A NULL
+ * position means "did not fit" and is passed on, so only the end is checked. */
+static inline char *json_PutText(char *p, const char *end, const char *text) {
+    size_t len = strlen(text);
+    if (p == NULL || len > (size_t) (end - p)) {
+        return NULL;
+    }
+    memcpy(p, text, len);
+    return p + len;
+}
+
+static inline char *json_PutUint(char *p, const char *end, uint32_t value) {
+    return (p == NULL) ? NULL : uint32_to_str(value, p, (size_t) (end - p));
+}
+
+/* The result snprintf would give: the length, or `room` if the text and its NUL
+ * did not fit. */
+static inline int json_PutEnd(char *out, size_t room, char *p) {
+    if (p == NULL || p == out + room) {
+        return (int) room;
+    }
+    *p = '\0';
+    return (int) (p - out);
+}
+
+/**
+ * @brief Write  "ts":<timestamp>,\n"ai":[\n , which starts a sample's values.
+ * @return the length written. A result of @p room or more means it did not fit
+ *         (snprintf's rule: one byte is needed for the NUL).
+ */
+static int json_WriteAinHead(char *out, size_t room, uint32_t timestamp) {
+    const char *end = out + room;
+    char *p = json_PutText(out, end, "\"ts\":");
+    p = json_PutUint(p, end, timestamp);
+    p = json_PutText(p, end, ",\n\"ai\":[\n");
+    return json_PutEnd(out, room, p);
+}
+
+/**
+ * @brief Write one channel as  {"ch":<ch>, "val":<volts>},\n  with
+ *        @p precision decimals (1 or more).
+ *
+ * Same bytes and same result as the snprintf at the end, which costs too much
+ * per channel and sample (#1550). That snprintf stays for the values
+ * Util/FixedPointFmt.h does not cover.
+ *
+ * @param volts must be finite.
+ * @return as json_WriteAinHead().
+ */
+static int json_WriteVolts(char *out, size_t room, uint8_t ch,
+        uint8_t precision, double volts) {
+    if (fixedfmt_can_format(volts, precision)) {
+        const char *end = out + room;
+        char *p = json_PutText(out, end, "{\"ch\":");
+        p = json_PutUint(p, end, ch);
+        p = json_PutText(p, end, ", \"val\":");
+        if (p != NULL) {
+            p = fixedfmt_to_str(volts, precision, p, (size_t) (end - p));
+        }
+        p = json_PutText(p, end, "},\n");
+        return json_PutEnd(out, room, p);
+    }
+    return snprintf(out, room, "{\"ch\":%u, \"val\":%.*f},\n",
+            ch, (int) precision, volts);
 }
 
 size_t Json_Encode(tBoardData* state,
@@ -863,19 +933,9 @@ size_t Json_Encode(tBoardData* state,
                 uint32_t rawValue = pPublicSampleList->Values[j];
 
                 if (!timestampAdded) {
-                    int written = snprintf(charBuffer + startIndex,
+                    int written = json_WriteAinHead(charBuffer + startIndex,
                             buffSize - startIndex,
-                            "\"ts\":%u,\n",
                             pPublicSampleList->Timestamp);
-                    if (written < 0 || written >= (int)(buffSize - startIndex)) {
-                        sampleOk = false;
-                        break;
-                    }
-                    startIndex += written;
-
-                    written = snprintf(charBuffer + startIndex,
-                            buffSize - startIndex,
-                            "\"ai\":[\n");
                     if (written < 0 || written >= (int)(buffSize - startIndex)) {
                         sampleOk = false;
                         break;
@@ -929,11 +989,9 @@ size_t Json_Encode(tBoardData* state,
                     // message unparseable for every client, not just this
                     // channel. `null` is the only valid stand-in.
                     if (sample_emit_is_numeric(voltage)) {
-                        written = snprintf(charBuffer + startIndex,
+                        written = json_WriteVolts(charBuffer + startIndex,
                                 buffSize - startIndex,
-                                "{\"ch\":%u, \"val\":%.*f},\n",
-                                channelId,
-                                (int)precision, voltage);
+                                channelId, precision, voltage);
                     } else {
                         written = snprintf(charBuffer + startIndex,
                                 buffSize - startIndex,
