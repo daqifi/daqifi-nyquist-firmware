@@ -99,6 +99,11 @@ extern "C" {
      */
     bool BoardData_AInLatestConverted(size_t index);
 
+    /* #1485: forget that any slot was converted, so MEAS:VOLT:DC? answers the
+     * SCPI not-a-number value until the slot's next conversion. Power_Up()
+     * calls it; the stored samples themselves stay. Task context only. */
+    void BoardData_AInForgetConverted(void);
+
     /*!
      * Initializes the board data 
      * @param[in] boardData Pointer to data space 
