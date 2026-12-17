@@ -106,8 +106,12 @@ bool DIO_ReadChannelLevel(uint8_t channel, bool* level);
  * Performs periodic tasks for DIO
  * @param latest Storage for the latest values
  * @param streamingSamples Storage for the latest streaming values
+ * @param tickStamp The tick's trigStamp. The queued streaming sample carries it,
+ *        so an encoder can match the sample to the analog set of the same tick
+ *        (#1567); `latest` keeps the time the pins were read.
  */
-void DIO_StreamingTrigger( DIOSample* latest, DIOSampleList* streamingSamples );
+void DIO_StreamingTrigger( DIOSample* latest, DIOSampleList* streamingSamples,
+                           uint32_t tickStamp );
 
 /*!
  * Enable PWM on a single PWM channel

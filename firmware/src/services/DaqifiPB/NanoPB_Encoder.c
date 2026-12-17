@@ -1596,6 +1596,68 @@ static size_t encode_streaming_msg_delimited(
 }
 
 /**
+ * @brief #1567: one digital sample in a message of its own, with its own stamp.
+ *
+ * @return false when the encode produced nothing: the sample was already
+ *         popped, so it is destroyed, and it is booked here (#970).
+ */
+static bool encode_dio_standalone(uint8_t* pBuffer, size_t buffSize,
+        uint32_t* pOffset, const DIOSample* sample,
+        const uint8_t* dioDir, size_t dioDirSize) {
+    uint8_t dioValues[2];
+    memcpy(dioValues, &sample->Values, sizeof(dioValues));
+    size_t written = encode_streaming_msg_delimited(
+        pBuffer + *pOffset, buffSize - *pOffset,
+        sample->Timestamp, NULL, 0, 0, 0,
+        dioValues, sizeof(dioValues), dioDir, dioDirSize);
+    if (written == 0) {
+        /* #970: a popped DIO sample cannot be put back, so a zero return
+         * destroys it. This arm once had no else at all: no counter, no log. */
+        Streaming_ReportEncoderSampleLoss(1u);
+        LOG_E_SESSION(LOG_SESSION_PB_DIO_DESTROYED,
+            "PB: standalone DIO encode produced 0 bytes - sample destroyed");
+        return false;
+    }
+    *pOffset += (uint32_t)written;
+    Streaming_NoteDioEncoded(sample->statsEpoch);  // #1390: committed
+    return true;
+}
+
+/**
+ * @brief #1567: send the queued digital samples that no analog set will claim.
+ *
+ * With `bounded`, only those stamped before `before` (the stamp of the analog
+ * set about to be encoded): their own analog set was dropped, or already went
+ * out before they were queued. Without it, all of them -- for when the analog
+ * queue is empty. Each goes out alone with its own stamp. Stops early, leaving
+ * the rest queued, when a message would not fit.
+ *
+ * @return false when an encode failed (the sample is booked as destroyed).
+ */
+static bool encode_dio_backlog(tBoardData* state, bool bounded, uint32_t before,
+        uint8_t* pBuffer, size_t buffSize, uint32_t* pOffset,
+        const uint8_t* dioDir, size_t dioDirSize) {
+    DIOSample sample;
+    while (DIOSampleList_PeekFront(&state->DIOSamples, &sample)) {
+        /* Wrap-safe "stamped before": stamps are a free-running 32-bit count. */
+        if (bounded && (int32_t)(sample.Timestamp - before) >= 0) {
+            return true;
+        }
+        if (buffSize - *pOffset < STREAMING_MSG_MAX_SIZE) {
+            return true;                /* the rest goes in the next call */
+        }
+        if (!DIOSampleList_PopFront(&state->DIOSamples, &sample)) {
+            return true;
+        }
+        if (!encode_dio_standalone(pBuffer, buffSize, pOffset, &sample,
+                                   dioDir, dioDirSize)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * @brief Fast-path protobuf encoder for streaming data.
  *
  * Encodes one length-delimited PB message per queued sample set, each with
@@ -1608,7 +1670,9 @@ static size_t encode_streaming_msg_delimited(
  *   2. For each sample set: extract enabled channel values + timestamp
  *   3. Encode as a length-delimited DaqifiOutMessage (fast wire-format path)
  *   4. Append to output buffer (may contain multiple delimited messages)
- *   5. DIO data (if available) is included in the first AIN message
+ *   5. Each sample set carries the digital sample of its own tick, matched
+ *      by timestamp (#1567); a digital sample with no analog set goes out
+ *      alone, with its own stamp
  *
  * Called from: streaming_Task (priority 2) in the encode loop.
  * Replaces: Nanopb_Encode() for the streaming hot path only.
@@ -1646,25 +1710,10 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
     const tBoardConfig* pBoardConfig = BoardConfig_Get(BOARDCONFIG_ALL_CONFIG, 0);
     DIORuntimeArray* pRuntimeDIOChannels = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_CHANNELS);
 
-    uint8_t dioValues[2] = {0};
-    size_t dioSize = 0;
     uint8_t dioDir[2] = {0};
     size_t dioDirSize = 0;
-    uint32_t dioTimestamp = state->StreamTrigStamp;  /* #614: fallback if no DIO sample */
-    uint8_t dioStatsEpoch = 0u;  /* #1390: noted once the message carrying it is written */
 
     if (hasDIO) {
-        DIOSample DIOdata;
-        if (DIOSampleList_PopFront(&state->DIOSamples, &DIOdata)) {
-            memcpy(dioValues, &DIOdata.Values, sizeof(dioValues));
-            dioSize = sizeof(dioValues);
-            dioStatsEpoch = DIOdata.statsEpoch;
-            /* #614 (Qodo): stamp the standalone DIO frame with the tick that
-             * captured this sample, not the live StreamTrigStamp, which drifts
-             * ahead under encoder lag. */
-            dioTimestamp = DIOdata.Timestamp;
-        }
-
         /* Build port direction bitmap (1=input per channel) */
         uint32_t dirData = 0;
         for (uint32_t x = 0; x < pBoardConfig->DIOChannels.Size && x < MAX_DIO_CHANNEL; x++) {
@@ -1680,10 +1729,16 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
 
     /* Encode one PB message per sample set (ISR trigger).
      * Each sample set has its own timestamp that must be preserved.
-     * DIO data is included in the first AIN message if available,
-     * or in a standalone message if no AIN data is present. */
-    bool dioIncluded = false;
-
+     *
+     * #1567: a set carries the digital sample of ITS OWN tick. A tick queues
+     * its analog set and then its digital sample, both stamped with the tick's
+     * trigStamp (streaming.c, DIO_StreamingTrigger), so the two are matched by
+     * stamp, not by position: either queue can drop a sample (the digital one
+     * holds 256, the analog one ~1100), and a position match would then pair
+     * every later set with another tick's digital value. This used to pop ONE
+     * digital sample per call and put it in the call's first message, so after
+     * a backlog each digital value rode in a later tick's message, with that
+     * tick's stamp. */
     if (hasAIN) {
         _Static_assert(MAX_AIN_PUBLIC_CHANNELS < 32,
                        "#62: the valid-mask shift needs chCount < 32");
@@ -1691,6 +1746,18 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
         AInPublicSampleList_t *pPublicSampleList;
 
         while (queueSize > 0) {
+            /* #1567: digital samples stamped before this set have no set of
+             * their own left; they go out first, alone, so order is kept. */
+            if (hasDIO) {
+                AInPublicSampleList_t *pFront = NULL;
+                if (!AInSampleList_PeekFront(&pFront) || pFront == NULL) break;
+                if (!encode_dio_backlog(state, true, pFront->Timestamp,
+                        pBuffer, buffSize, &bufferOffset,
+                        dioDir, dioDirSize)) {
+                    return bufferOffset;
+                }
+            }
+
             /* Check buffer space BEFORE consuming a sample from the queue.
              * If we pop first and then can't encode, the sample is lost. */
             if (buffSize - bufferOffset < STREAMING_MSG_MAX_SIZE) {
@@ -1744,13 +1811,23 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
 
             AInSampleList_FreeToPool(pPublicSampleList);
 
+            /* #1567: this tick's own digital sample, if it is next in line.
+             * Absent when it was dropped, or not queued yet. */
+            DIOSample dioSample = {0};
+            uint8_t dioValues[2] = {0};
+            size_t dioS = 0;
+            if (hasDIO &&
+                    DIOSampleList_PeekFront(&state->DIOSamples, &dioSample) &&
+                    dioSample.Timestamp == timestamp &&
+                    DIOSampleList_PopFront(&state->DIOSamples, &dioSample)) {
+                memcpy(dioValues, &dioSample.Values, sizeof(dioValues));
+                dioS = sizeof(dioValues);
+            }
+
             if (count > 0) {
-                /* Include DIO in the first AIN message only */
-                const uint8_t* dioV = (!dioIncluded && dioSize > 0) ? dioValues : NULL;
-                size_t dioS = (!dioIncluded && dioSize > 0) ? dioSize : 0;
-                const uint8_t* dioD = (!dioIncluded && dioDirSize > 0) ? dioDir : NULL;
-                size_t dioDS = (!dioIncluded && dioDirSize > 0) ? dioDirSize : 0;
-                if (dioS > 0) dioIncluded = true;
+                const uint8_t* dioV = (dioS > 0) ? dioValues : NULL;
+                const uint8_t* dioD = (dioS > 0 && dioDirSize > 0) ? dioDir : NULL;
+                size_t dioDS = (dioS > 0) ? dioDirSize : 0;
 
                 size_t written = encode_streaming_msg_delimited(
                     pBuffer + bufferOffset, buffSize - bufferOffset,
@@ -1778,35 +1855,31 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
                 bufferOffset += written;
                 Streaming_NoteAinEncoded(ainStatsEpoch);       // #1390: committed
                 if (dioS > 0) {
-                    Streaming_NoteDioEncoded(dioStatsEpoch);   // #1390: rode in this message
+                    Streaming_NoteDioEncoded(dioSample.statsEpoch);  // #1390: rode in this message
+                }
+            } else if (dioS > 0) {
+                /* #593: a digital-only session enqueues an EMPTY analog set
+                 * every tick, which encodes nothing, so its digital sample
+                 * goes out alone (it was destroyed here once, silently). The
+                 * room check above covers this message too. */
+                if (!encode_dio_standalone(pBuffer, buffSize, &bufferOffset,
+                        &dioSample, dioDir, dioDirSize)) {
+                    return bufferOffset;
                 }
             }
         }
     }
 
-    /* Standalone DIO message whenever no AIN message consumed it. #593: the
-     * old !hasAIN gate was unreachable in DIO-only sessions - the deferred
-     * tick task enqueues an EMPTY AIn list every tick (timestamp fallback),
-     * so hasAIN was always true, the AIN branch popped the DIO sample, every
-     * empty list skipped encoding at count>0, and the popped DIO sample was
-     * destroyed. Zero bytes forever, no SCPI error. Gate on dioIncluded. */
-    if (!dioIncluded && dioSize > 0) {
-        size_t written = encode_streaming_msg_delimited(
-            pBuffer + bufferOffset, buffSize - bufferOffset,
-            dioTimestamp, NULL, 0, 0, 0,
-            dioValues, dioSize, dioDir, dioDirSize);
-
-        if (written > 0) {
-            bufferOffset += written;
-            Streaming_NoteDioEncoded(dioStatsEpoch);  // #1390: committed
-        } else {
-            /* #970: the DIO sample was popped into dioValues at the top of this
-             * function and cannot be put back, so a zero return destroys it.
-             * This arm previously had no else at all: no counter, no log. */
-            Streaming_ReportEncoderSampleLoss(1u);
-            LOG_E_SESSION(LOG_SESSION_PB_DIO_DESTROYED,
-                "PB: standalone DIO encode produced 0 bytes - sample destroyed");
-        }
+    /* #1567: with the analog queue empty, the digital samples still queued
+     * belong to no set that is coming (theirs was dropped or already sent), so
+     * they go out alone. With sets still queued (the loop stopped for room),
+     * only those stamped before the next set do. */
+    if (hasDIO) {
+        AInPublicSampleList_t *pFront = NULL;
+        bool setsLeft = AInSampleList_PeekFront(&pFront) && pFront != NULL;
+        (void)encode_dio_backlog(state, setsLeft,
+                setsLeft ? pFront->Timestamp : 0u,
+                pBuffer, buffSize, &bufferOffset, dioDir, dioDirSize);
     }
 
     return bufferOffset;
