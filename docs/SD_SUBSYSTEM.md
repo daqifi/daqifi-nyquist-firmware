@@ -48,6 +48,8 @@ makes a lost race visible instead of a false success — `FORmat`, `CRC` and
 `GET` all return OK without waiting, so an unchecked arm reports success having
 queued nothing.
 
+**A WiFi stream does not start while SD is enabled (#1529).** `STR:START` that resolves to WiFi answers `-221` if `SD:ENAble` is 1, before it stops or changes anything. It used to start and record nothing. `SD:ENAble` alone counts, because the file name has a default. The log names both ways out: `SD:ENAble 0` to stream over WiFi, or `STR:INTerface 2` to record. The gate above keeps SD from being enabled during the stream, so the two cannot meet later either. A finished `SD:FORmat` leaves SD enabled, so a client that formats and then streams over WiFi has to send `SD:ENAble 0` first, and only once the format has finished (it is refused with `-200` until then).
+
 ### Abandoned writes and CRC (#1217)
 
 An abandoned CMD24 or CMD25 leaves the card waiting for data, and it stores whatever is clocked next as that sector. `#1217` found FAT sectors full of SPI commands and WINC traffic this way. What makes the driver abandon a write in the field is still unknown, but the damage needs nothing else: on the bench SanDisk SP32G in the default mode, one CMD24 abandoned after a good R1 (a bench-only injection) left the sector holding the mount's CMD17 retries, the CMD10 detect poll and CMD0, the same pattern as the reported sectors without WiFi involved (2026-11-09).

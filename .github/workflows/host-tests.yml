@@ -419,6 +419,9 @@ on:
       # AD7609Scale.h.
       - 'firmware/src/app_freertos.c'
       - 'firmware/src/app_freertos.h'   # #1362: app_SDCard_PowerAllowsSd
+      # #910: the boards' declared voltage precision, and the runtime default
+      - 'firmware/src/state/board/NQ*BoardConfig.c'
+      - 'firmware/src/state/runtime/CommonRuntimeDefaults.h'
       - 'firmware/src/services/wifi_services/wifi_manager.c'
       - 'firmware/src/HAL/ADC/**'
       - 'firmware/src/HAL/DAC7718/**'
@@ -626,6 +629,9 @@ on:
       # comment under pull_request above).
       - 'firmware/src/app_freertos.c'
       - 'firmware/src/app_freertos.h'   # #1362: app_SDCard_PowerAllowsSd
+      # #910: the boards' declared voltage precision, and the runtime default
+      - 'firmware/src/state/board/NQ*BoardConfig.c'
+      - 'firmware/src/state/runtime/CommonRuntimeDefaults.h'
       - 'firmware/src/services/wifi_services/wifi_manager.c'
       - 'firmware/src/HAL/ADC/**'
       - 'firmware/src/HAL/DAC7718/**'
