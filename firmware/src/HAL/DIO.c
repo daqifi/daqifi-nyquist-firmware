@@ -411,11 +411,18 @@ bool DIO_PWMWriteStateSingle(uint8_t dataIndex) {
          * stream: an output is driven at the stored level (the PWM setter has
          * just stored 0), an input is released. Switching the driver off
          * instead left an output floating while DIO:PORt:STATe? read its old
-         * latch. The latch is written first, so that the pin shows the new
-         * level, not the old one, from the moment the compare unit lets go. */
-        WriteGpioPin(gpBoardConfig->DIOChannels.Data[ dataIndex ].DataChannel,
-                     gpBoardConfig->DIOChannels.Data[ dataIndex ].DataBitPos,
-                     gpRuntimeBoardConfig->DIOChannels.Data[ dataIndex ].Value);
+         * latch. What the terminal shows from the moment the compare unit lets
+         * go is set first: an output's new level, or, for an input, the buffer
+         * off. The pin can still be a hardware output here although it is now
+         * an input -- a direction set while the PWM ran is stored but not
+         * applied -- so writing the latch alone would drive it for a moment. */
+        if (gpRuntimeBoardConfig->DIOChannels.Data[ dataIndex ].IsInput) {
+            WriteGpioPin(enableChannel, enableBitPos, enableInverted);
+        } else {
+            WriteGpioPin(gpBoardConfig->DIOChannels.Data[ dataIndex ].DataChannel,
+                         gpBoardConfig->DIOChannels.Data[ dataIndex ].DataBitPos,
+                         gpRuntimeBoardConfig->DIOChannels.Data[ dataIndex ].Value);
+        }
         OcmpApi_Disable(pwmModId, pwmPPSPinNo);
         /* Cannot refuse: the index and the claim were checked above and
          * IsPwmActive is 0 here. */

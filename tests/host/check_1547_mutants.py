@@ -5,6 +5,7 @@ of DIO_PWMWriteStateSingle, and pass on the unmutated file (the control).
   main     -- the branch as it was before #1547: buffer off, nothing else
   no-drive -- the latch is written but the pin is not given back to DIO
   late     -- the latch is written after the compare unit lets go
+  latch-in -- an input gets its latch written first too, not its buffer off
 """
 import os
 import re
@@ -23,11 +24,13 @@ m = re.search(r'    \} else \{\n        /\* #1547:.*?\n    \}\n    return true;\
 if not m:
     sys.exit('check_1547: the PWM-off branch was not found')
 branch = m.group(0)
-latch = re.search(r'        WriteGpioPin\(gpBoardConfig->DIOChannels\.Data\[ dataIndex \]'
-                  r'\.DataChannel,.*?\);\n', branch, re.S).group(0)
+first = re.search(r'        if \(gpRuntimeBoardConfig->DIOChannels\.Data\[ dataIndex \]\.IsInput\) \{\n'
+                  r'.*?\n        \}\n', branch, re.S).group(0)
+latch = re.search(r'            WriteGpioPin\(gpBoardConfig->DIOChannels\.Data\[ dataIndex \]'
+                  r'\.DataChannel,.*?\);\n', first, re.S).group(0)
 unmap = '        OcmpApi_Disable(pwmModId, pwmPPSPinNo);\n'
 drive = '        (void)DIO_WriteStateSingle(dataIndex);\n'
-for part in (latch, unmap, drive):
+for part in (first, unmap, drive):
     if branch.count(part) != 1:
         sys.exit('check_1547: a statement of the branch moved: %r' % part[:60])
 
@@ -37,7 +40,8 @@ MUTANTS = {
             '        WriteGpioPin(enableChannel, enableBitPos, enableInverted);\n'
             '    }\n    return true;\n}',
     'no-drive': branch.replace(drive, ''),
-    'late': branch.replace(latch, '').replace(unmap, unmap + latch),
+    'late': branch.replace(first, '').replace(unmap, unmap + first),
+    'latch-in': branch.replace(first, latch.replace('            ', '        ', 1)),
 }
 
 
