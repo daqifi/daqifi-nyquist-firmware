@@ -2301,6 +2301,50 @@ $(STALL1492_BIN): test_1492_stall_clock.c test_framework.h $(STALL1492_SRC) $(RE
 	       rm -f $(STALL1492_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(STALL1492_BIN) test_1492_stall_clock.c
 
+# #1021: a packet larger than a ring's total capacity is given up at once and
+# counted; one that fits later waits. The REAL helpers, and the REAL part of
+# streaming_Task() from the sizing of a batch to the end of its output writes,
+# against the REAL CircularBuffer.c. UNDELIV1021_SRC is overridable for mutants.
+UNDELIV1021_BIN := run_1021_tests
+UNDELIV1021_GEN := gen_1021_defs.h gen_1021_funcs.h gen_1021_batch.h CircularBuffer_1021_uut.c
+UNDELIV1021_SRC ?= $(STREAMING_SRC)
+UNDELIV1021_CFG := ../../firmware/src/state/runtime/StreamingRuntimeConfig.h
+$(UNDELIV1021_BIN): test_1021_undeliverable_batch.c test_framework.h splice_c_funcs.py \
+                    $(UNDELIV1021_SRC) $(UNDELIV1021_CFG) \
+                    $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
+                    stubs/Logger.h stubs/osal/osal.h $(RECIPES)
+	@for n in STREAM_WRITE_TIMEOUT_MS STREAM_WRITE_RETURN_TIMEOUT STREAM_WRITE_RETURN_STOPPED \
+	          STREAMING_BATCH_MAX STREAMING_BATCH_MIN_ROOM PKT_FATE_NONE PKT_FATE_WRITTEN \
+	          PKT_FATE_DROPPED QUES_BIT_USB_OVERFLOW QUES_BIT_WIFI_OVERFLOW \
+	          QUES_BIT_SD_OVERFLOW QUES_BIT_ENCODER_FAIL; do \
+	   test "`tr -d '\r' < $(UNDELIV1021_SRC) | grep -c "^#define $$n "`" = 1 \
+	     || { echo "ERROR: #1021: $$n is not defined exactly once in $(UNDELIV1021_SRC)" >&2; exit 1; }; \
+	   tr -d '\r' < $(UNDELIV1021_SRC) | grep "^#define $$n "; \
+	 done > gen_1021_defs.h
+	@grep -q '^typedef size_t (\*StreamWriteFn)(const char\* buf, size_t len);' $(UNDELIV1021_SRC) \
+	  && tr -d '\r' < $(UNDELIV1021_SRC) | grep '^typedef size_t (\*StreamWriteFn)' >> gen_1021_defs.h \
+	  && tr -d '\r' < $(UNDELIV1021_CFG) | sed -n '/typedef enum eStreamingInterface/,/} StreamingInterface;/p' \
+	       >> gen_1021_defs.h \
+	  && grep -q '} StreamingInterface;' gen_1021_defs.h \
+	  || { echo "ERROR: #1021: StreamWriteFn or StreamingInterface not found" >&2; \
+	       rm -f gen_1021_defs.h; exit 1; }
+	$(PYTHON) splice_c_funcs.py $(UNDELIV1021_SRC) gen_1021_funcs.h \
+	  Streaming_RingCapacity Streaming_WriteWithRetry Streaming_UsbMayWait
+	@# From the sizing of the batch up to the label after its last write. Both
+	@# ends must be there exactly once, and the write sites in between.
+	@tr -d '\r' < $(UNDELIV1021_SRC) \
+	  | sed -n '/^        size_t batchXportFree = bufferSize;$$/,/^iter_done:$$/p' > gen_1021_batch.h
+	@test "`grep -c 'size_t batchXportFree = bufferSize;' gen_1021_batch.h`" = 1 \
+	   && test "`grep -c '^iter_done:$$' gen_1021_batch.h`" = 1 \
+	   && test "`tail -1 gen_1021_batch.h`" = 'iter_done:' \
+	   && test "`grep -c '= Streaming_WriteWithRetry($$' gen_1021_batch.h`" = 3 \
+	  || { echo "ERROR: #1021: could not splice the batch and its writes out of" >&2; \
+	       echo "       $(UNDELIV1021_SRC). A test of nothing must not pass." >&2; \
+	       rm -f gen_1021_batch.h; exit 1; }
+	@sed -i '$$d' gen_1021_batch.h
+	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1021_uut.c
+	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1021_undeliverable_batch.c CircularBuffer_1021_uut.c
+
 # #1492 r3: a client replaced mid-flush. The REAL flush, ring, close and publish
 # functions, with the accept injected at every ordered triple of the subject's
 # accesses to the server context. WIFI_TCP_1492_SRC is overridable for mutants.
@@ -9523,12 +9567,13 @@ run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOF
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
 	./$(PWMOFF1547_BIN)
 	./$(STALL1492_BIN)
 	./$(SESSION1492_BIN)
+	./$(UNDELIV1021_BIN)
 	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
@@ -10258,7 +10303,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
