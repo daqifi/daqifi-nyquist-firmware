@@ -9438,7 +9438,7 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 # #1567: PB streaming pairs each digital value with its own tick's analog
 # message, also after a backlog. The REAL Nanopb_EncodeStreamingFast and its
 # helpers (encode_streaming_fields, encode_streaming_msg_delimited,
-# encode_dio_standalone, encode_dio_backlog), and the STREAMING_MSG_MAX_SIZE
+# encode_dio_standalone), and the STREAMING_MSG_MAX_SIZE
 # block, are spliced verbatim out of NanoPB_Encoder.c and linked with the REAL
 # nanopb and generated DaqifiOutMessage.pb.c; the test stubs only the two
 # sample queues, the board configuration and the stats hooks. Each splice must
@@ -9446,9 +9446,12 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 # stops rather than compile a fragment.
 #
 # The test MODELS the producer: a tick stamps its analog set and its digital
-# sample with the same trigStamp, and the encoder matches them on that. The
-# three greps below pin that, so a change to either stamp reds the build
-# instead of leaving the test checking a pairing the firmware no longer makes.
+# sample with the same trigStamp, the encoder matches them on that, and a tick
+# whose set is not queued queues no digital sample (tickStamp stays 0 until
+# the push succeeds, and DIO.c skips its push on 0) -- the encoder relies on
+# that to never order the two queues by stamp. The greps below pin all of it,
+# so a change to either stamp or to that gate reds the build instead of
+# leaving the test checking a pairing the firmware no longer makes.
 PB1567_BIN := run_1567_tests
 PB1567_STREAMING := ../../firmware/src/services/streaming.c
 PB1567_DIO := ../../firmware/src/HAL/DIO.c
@@ -9460,18 +9463,22 @@ $(PB1567_BIN): test_1567_pb_dio_pairing.c test_framework.h $(PBMASK62_SRC) \
                $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
                $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_DIO) $(RECIPES)
 	@grep -qF 'pPublicSampleList->Timestamp = trigStamp;' $(PB1567_STREAMING) \
-	  && grep -qF 'tickStamp = trigStamp;' $(PB1567_STREAMING) \
+	  && grep -qF 'tickStamp = trigStamp;   /* #1567: the set is queued */' $(PB1567_STREAMING) \
+	  && [ "`tr -d '\r' < $(PB1567_STREAMING) | grep -c 'tickStamp = trigStamp'`" = 1 ] \
+	  && tr -d '\r' < $(PB1567_STREAMING) | grep -B1 -F 'tickStamp = trigStamp;   /* #1567: the set is queued */' | grep -qF '} else {' \
 	  && grep -qF 'streamingSample.Timestamp = tickStamp;' $(PB1567_DIO) \
+	  && grep -qF 'tickStamp != 0u) {' $(PB1567_DIO) \
 	  || { echo "ERROR: #1567 -- the analog set and the digital sample of a tick are no"; \
 	       echo "       longer both stamped with that tick's trigStamp (streaming.c:"; \
 	       echo "       'pPublicSampleList->Timestamp = trigStamp;' and 'tickStamp ="; \
-	       echo "       trigStamp;'; DIO.c: 'streamingSample.Timestamp = tickStamp;')."; \
+	       echo "       trigStamp;' once, in the queued-set branch; DIO.c:"; \
+	       echo "       'streamingSample.Timestamp = tickStamp;' and no push on 0)."; \
 	       echo "       test_1567_pb_dio_pairing.c models exactly that, and the PB"; \
 	       echo "       encoder pairs the two by it. Re-derive the test first."; \
 	       exit 1; }
 	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PB1567_DEFS)
 	@: > $(PB1567_FNS); \
-	 for f in 'static bool encode_streaming_fields(' 'static size_t encode_streaming_msg_delimited(' 'static bool encode_dio_standalone(' 'static bool encode_dio_backlog(' 'size_t Nanopb_EncodeStreamingFast('; do \
+	 for f in 'static bool encode_streaming_fields(' 'static size_t encode_streaming_msg_delimited(' 'static bool encode_dio_standalone(' 'size_t Nanopb_EncodeStreamingFast('; do \
 	   tr -d '\r' < $(PBMASK62_SRC) \
 	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > $(PB1567_FNS).part; \
 	   n=`wc -l < $(PB1567_FNS).part | tr -d ' '`; last=`tail -1 $(PB1567_FNS).part | tr -d '[:space:]'`; \

@@ -14,19 +14,21 @@
  * THE FIX, AND WHAT A TICK PRODUCES
  *
  * One pass of the deferred tick (streaming.c) queues the tick's analog set,
- * stamped trigStamp, then its digital sample (DIO_StreamingTrigger). The fix
- * stamps that digital sample with the same trigStamp, and the encoder pairs a
- * set with the digital sample whose stamp equals the set's. A digital sample
- * stamped before the next set (its own set was dropped, or already sent) goes
- * out alone with its own stamp; a set whose digital sample was dropped goes
- * out without one. The Makefile pins the producer side (both stamps come from
- * trigStamp) because this test models it.
+ * stamped trigStamp, then its digital sample (DIO_StreamingTrigger), stamped
+ * with the same trigStamp -- and only if the set was queued: a tick is queued
+ * whole or not at all. So a queued digital sample always has its set queued
+ * ahead of it, and the encoder pairs the front set with the front digital
+ * sample when their stamps are equal; otherwise that set's digital sample was
+ * dropped and the set goes out without one. A digital sample with no set (a
+ * digital-only tick's empty set, or one left after STOP flushed the analog
+ * queue) goes out alone with its own stamp, one per call. The Makefile pins
+ * the producer side because this test models it.
  *
  * HOW IT IS TESTED
  *
  * The Makefile splices the REAL Nanopb_EncodeStreamingFast and its helpers
  * (encode_streaming_fields, encode_streaming_msg_delimited,
- * encode_dio_standalone, encode_dio_backlog) and the STREAMING_MSG_MAX_SIZE
+ * encode_dio_standalone) and the STREAMING_MSG_MAX_SIZE
  * block out of NanoPB_Encoder.c, and links them with the REAL nanopb and the
  * REAL generated DaqifiOutMessage.pb.c. Only the two sample queues, the board
  * configuration and the stats hooks are stubbed. Every message is decoded
@@ -107,10 +109,18 @@ static size_t gAinHead, gAinTail;
 static DIOSample gDio[QCAP];
 static size_t gDioHead, gDioTail;
 
+/* Set by a case: the producer runs one whole tick just as the encoder peeks
+ * the analog (or digital) queue for the Nth time. The producer is a
+ * higher-priority task, so it can land between any two encoder steps, but it
+ * always runs a whole tick. */
+static int gTickAtSetPeek, gTickAtDioPeek;
+static void tick(void);
+
 static uint32_t AInSampleList_Size(void) { return (uint32_t)(gAinTail - gAinHead); }
 
 static bool AInSampleList_PeekFront(AInPublicSampleList_t** out)
 {
+    if (gTickAtSetPeek > 0 && --gTickAtSetPeek == 0) tick();
     if (gAinHead == gAinTail) return false;
     *out = &gAin[gAinHead % QCAP];
     return true;
@@ -128,6 +138,7 @@ static void AInSampleList_FreeToPool(AInPublicSampleList_t* p) { (void)p; }
 static bool DIOSampleList_PeekFront(DIOSampleList* list, DIOSample* out)
 {
     (void)list;
+    if (gTickAtDioPeek > 0 && --gTickAtDioPeek == 0) tick();
     if (gDioHead == gDioTail) return false;
     *out = gDio[gDioHead % QCAP];
     return true;
@@ -179,6 +190,7 @@ static void reset(uint32_t base)
     gBase = base;
     gMsgCount = 0;
     gLoss = 0;
+    gTickAtSetPeek = gTickAtDioPeek = 0;
     memset(&gBoard, 0, sizeof gBoard);
     memset(gAinQueued, 0, sizeof gAinQueued);
     memset(gDioQueued, 0, sizeof gDioQueued);
@@ -210,11 +222,13 @@ static void push_dio(uint32_t k)
 }
 
 /* One deferred tick: analog set first, then the digital sample, as
- * streaming.c queues them. Either push can fail, as the real queues' can. */
+ * streaming.c queues them. Either push can fail, as the real queues' can; a
+ * tick whose set is not queued queues no digital sample (tickStamp stays 0,
+ * and DIO_StreamingTrigger skips its push). */
 static void tick_ex(bool withAnalog, bool ainDropped, bool dioDropped)
 {
     if (!ainDropped) push_ain(gTick, withAnalog);
-    if (!dioDropped) push_dio(gTick);
+    if (!ainDropped && !dioDropped) push_dio(gTick);
     gTick++;
 }
 
@@ -344,12 +358,19 @@ TEST(after_a_backlog_later_ticks_keep_their_own_dio)
     check_stream();
 }
 
-TEST(a_digital_only_backlog_sends_every_dio_once)
+/* A digital-only session queues an empty set per tick: each digital sample
+ * goes out alone, ONE per call, as on main -- a backlog of them in one call
+ * could build a packet larger than the smallest transport ring, which is then
+ * refused whole (audit round 1). */
+TEST(a_digital_only_backlog_one_message_per_call)
 {
     reset(0);
-    for (int i = 0; i < 3; i++) tick_ex(false, false, false);
+    for (int i = 0; i < 100; i++) tick_ex(false, false, false);
     encode();
-    ASSERT_EQ(gMsgCount, (size_t)3);
+    ASSERT_EQ(gMsgCount, (size_t)1);
+    drain();
+    ASSERT_EQ(gMsgCount, (size_t)100);
+    ASSERT_EQ(paired(), (size_t)0);
     check_stream();
 }
 
@@ -383,9 +404,9 @@ TEST(digital_drops_leave_their_sets_without_a_digital_value)
     check_stream();
 }
 
-/* An analog push fails: that tick's digital sample goes out alone, with its
- * own stamp, and the next tick pairs normally. */
-TEST(analog_drops_send_their_digital_sample_alone)
+/* An analog push fails: the whole tick is dropped (its digital sample is not
+ * queued either), and the ticks around it pair normally. */
+TEST(a_dropped_set_drops_its_tick_whole)
 {
     reset(0);
     tick(); tick();
@@ -393,69 +414,66 @@ TEST(analog_drops_send_their_digital_sample_alone)
     tick_ex(true, true, false);
     tick(); tick();
     drain();
-    ASSERT_EQ(gMsgCount, (size_t)6);
+    ASSERT_EQ(gMsgCount, (size_t)4);
     ASSERT_EQ(paired(), (size_t)4);
     check_stream();
 }
 
-/* The encoder takes a set before its digital sample is queued: the sample
- * then goes out alone with that tick's stamp, never on the next tick. */
-TEST(a_set_sent_before_its_digital_sample_was_queued)
+/* STOP flushed the analog queue and left a digital sample behind: no set will
+ * claim it, so it goes out alone, with its own stamp. */
+TEST(a_digital_sample_left_with_no_set_goes_out_alone)
 {
     reset(0);
-    push_ain(0, true);
-    gTick = 1;
-    encode();
-    push_dio(0);
-    tick();
-    encode();
+    tick(); tick();
+    push_dio(gTick);
+    gTick++;
+    drain();
     ASSERT_EQ(gMsgCount, (size_t)3);
+    ASSERT_EQ(paired(), (size_t)2);
+    check_stream();
+}
+
+/* A tick lands between the encoder's two peeks: the set peek finds nothing,
+ * the digital peek finds the new tick's sample. It must wait for its set,
+ * which is now queued, not go out alone ahead of it (audit round 1). */
+TEST(a_tick_landing_between_the_peeks_stays_paired)
+{
+    reset(0);
+    gTickAtDioPeek = 1;
+    encode();
+    ASSERT_EQ(gMsgCount, (size_t)1);
     ASSERT_EQ(paired(), (size_t)1);
     check_stream();
 }
 
-/* The last tick's analog set was dropped: with the analog queue empty, its
- * digital sample still goes out, alone. */
-TEST(a_trailing_orphan_goes_out_alone)
+/* A tick lands as the encoder peeks the analog queue: the set is peeked
+ * before the digital sample, so the encoder sees the whole tick, never its
+ * digital sample missing beside its set. */
+TEST(a_tick_landing_at_the_set_peek_stays_paired)
 {
     reset(0);
-    tick(); tick();
-    tick_ex(true, true, false);
+    gTickAtSetPeek = 1;
+    encode();
     drain();
-    ASSERT_EQ(gMsgCount, (size_t)3);
-    ASSERT_EQ(paired(), (size_t)2);
+    ASSERT_EQ(gMsgCount, (size_t)1);
+    ASSERT_EQ(paired(), (size_t)1);
     check_stream();
 }
 
 /* streaming.c reads the queues, then calls the encoder: a tick can queue its
  * set and its digital sample in between, so the call has no analog flag while
- * a set is queued. That set's digital sample must wait for it, not go out
- * alone ahead of it. */
-TEST(a_call_with_a_stale_analog_flag_leaves_the_pair_together)
+ * a set is queued. The encoder reads the queues itself, so the pair goes out
+ * together, in this call -- a call that returned nothing here would be booked
+ * as an encoder failure (audit round 1). */
+TEST(a_call_with_a_stale_analog_flag_sends_the_pair)
 {
     reset(0);
     tick();
     encode();
     tick();
-    (void)encode_with(ENC_BUF, false);
-    ASSERT_EQ(gMsgCount, (size_t)1);
-    encode();
+    ASSERT_TRUE(encode_with(ENC_BUF, false) > 0);
+    ASSERT_EQ(gMsgCount, (size_t)2);
     ASSERT_EQ(paired(), (size_t)2);
-    check_stream();
-}
-
-/* Many orphans and little room: each call sends what fits and keeps the
- * rest queued; none is destroyed. */
-TEST(an_orphan_backlog_over_room_limited_calls)
-{
-    reset(0);
-    for (int i = 0; i < 20; i++) tick_ex(true, true, false);
-    tick();
-    for (int i = 0; i < 40 && (gAinHead != gAinTail || gDioHead != gDioTail); i++) {
-        (void)encode_room(2 * STREAMING_MSG_MAX_SIZE);
-    }
-    ASSERT_EQ(gMsgCount, (size_t)21);
-    ASSERT_EQ(paired(), (size_t)1);
     check_stream();
 }
 
@@ -463,9 +481,11 @@ TEST(stamps_that_wrap_past_zero)
 {
     reset(0xFFFFFFFFu - 5u * TICK_PERIOD);
     for (int i = 0; i < 4; i++) tick();
-    tick_ex(true, true, false);                  /* an orphan across the wrap */
+    tick_ex(true, false, true);                  /* a digital drop across the wrap */
+    tick_ex(true, true, false);                  /* and a dropped tick */
     for (int i = 0; i < 6; i++) tick();
     drain();
+    ASSERT_EQ(gMsgCount, (size_t)11);
     ASSERT_EQ(paired(), (size_t)10);
     check_stream();
 }
@@ -477,14 +497,14 @@ int main(void)
     RUN(control_one_tick_per_call);
     RUN(a_backlog_drained_in_one_call);
     RUN(after_a_backlog_later_ticks_keep_their_own_dio);
-    RUN(a_digital_only_backlog_sends_every_dio_once);
+    RUN(a_digital_only_backlog_one_message_per_call);
     RUN(a_backlog_spread_over_room_limited_calls);
     RUN(digital_drops_leave_their_sets_without_a_digital_value);
-    RUN(analog_drops_send_their_digital_sample_alone);
-    RUN(a_set_sent_before_its_digital_sample_was_queued);
-    RUN(a_trailing_orphan_goes_out_alone);
-    RUN(a_call_with_a_stale_analog_flag_leaves_the_pair_together);
-    RUN(an_orphan_backlog_over_room_limited_calls);
+    RUN(a_dropped_set_drops_its_tick_whole);
+    RUN(a_digital_sample_left_with_no_set_goes_out_alone);
+    RUN(a_tick_landing_between_the_peeks_stays_paired);
+    RUN(a_tick_landing_at_the_set_peek_stays_paired);
+    RUN(a_call_with_a_stale_analog_flag_sends_the_pair);
     RUN(stamps_that_wrap_past_zero);
     return TEST_SUMMARY();
 }

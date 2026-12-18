@@ -1311,10 +1311,16 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * SFRs, none of which re-partition tears down. */
             gDeferredTaskInCritical = 1;
             __asm__ __volatile__ ("" ::: "memory");
-            /* #1567: this tick's stamp for its digital sample. Declared ahead
-             * of the goto below, which jumps past trigStamp's initialiser; on
-             * that path streaming is off and DIO_StreamingTrigger queues
-             * nothing, so the 0 is never used. */
+            /* #1567: this tick's stamp for its digital sample, set only once
+             * the tick's analog set is QUEUED. A tick is queued whole or not at
+             * all: while this stays 0 (streaming off, pool exhausted, priming
+             * suppressed, or the push refused) DIO_StreamingTrigger queues no
+             * digital sample, so every queued digital sample has its set queued
+             * ahead of it and the PB encoder pairs the two by stamp without
+             * ever ordering them by stamp (NanoPB_Encoder.c). The pool-exhausted
+             * path already skipped DIO_StreamingTrigger altogether; the dropped
+             * tick is booked once, in queueDroppedSamples. Declared ahead of the
+             * goto below, which jumps past trigStamp's initialiser. */
             uint32_t tickStamp = 0u;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
@@ -1347,7 +1353,6 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * IsEnabled gate (same invariant as TimerISRCalls == Total+Dropped). */
             uint32_t trigStamp = gStreamBaseTS + gStreamTickIndex * gStreamPeriodTicks;
             if (trigStamp == 0u) trigStamp = 1u;
-            tickStamp = trigStamp;   /* #1567: the same stamp as this tick's analog set */
             /* gStreamTickIndex is also written (=0) by Streaming_Start on the
              * SCPI task (pri<=7). The pri-9 deferred task can't be preempted
              * mid-RMW by a lower-priority writer, and that store only runs while
@@ -1800,6 +1805,7 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 AInSampleList_FreeToPool(pPublicSampleList);  // Use pool!
                 Streaming_UpdateFlowWindow(true);
             } else {
+                tickStamp = trigStamp;   /* #1567: the set is queued */
                 taskENTER_CRITICAL();
                 gStreamStats.totalSamplesStreamed++;
                 /* #814: publish the rail state for THIS delivered sample.

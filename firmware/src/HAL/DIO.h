@@ -108,7 +108,9 @@ bool DIO_ReadChannelLevel(uint8_t channel, bool* level);
  * @param streamingSamples Storage for the latest streaming values
  * @param tickStamp The tick's trigStamp. The queued streaming sample carries it,
  *        so an encoder can match the sample to the analog set of the same tick
- *        (#1567); `latest` keeps the time the pins were read.
+ *        (#1567); `latest` keeps the time the pins were read. 0 = this tick's
+ *        analog set was not queued: no streaming sample is queued either, so a
+ *        tick is queued whole or not at all. `latest` is updated regardless.
  */
 void DIO_StreamingTrigger( DIOSample* latest, DIOSampleList* streamingSamples,
                            uint32_t tickStamp );

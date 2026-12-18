@@ -540,8 +540,12 @@ void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples,
     // Read DIO values
     if (DIO_ReadSampleByMask(latest, 0xFFFF)) {
         // If streaming and the DIO is globally enabled, push the values onto the list
+        /* #1567: and only when this tick's analog set was queued (a
+         * non-zero stamp; streaming.c clamps real stamps to >= 1), so a
+         * tick is queued whole or not at all. */
         if (gpRuntimeBoardConfig->DIOGlobalEnable &&
-                gpRuntimeBoardConfig->StreamingConfig.IsEnabled) {
+                gpRuntimeBoardConfig->StreamingConfig.IsEnabled &&
+                tickStamp != 0u) {
             DIOSample streamingSample;
             /* Use the mask DIO_ReadSampleByMask actually populated, not a
              * hardcoded 0xFFFF: it has probe- and peripheral-owned (SPI/#665)
