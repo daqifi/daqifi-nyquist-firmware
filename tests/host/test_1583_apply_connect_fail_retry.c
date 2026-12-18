@@ -80,6 +80,19 @@ static volatile uint8_t gLastRssiPercentage;
 static volatile uint8_t gLastBssid[WDRV_WINC_MAC_ADDR_LEN];
 static t_settings g_settings;
 
+/* DhcpEventCallback's dependencies. The lease reaches mDNS only through
+ * mdns_responder_UpdateIp (pinned, with the responder's silence while its
+ * address is 0, by the Makefile). */
+#define UNUSED(x) ((void)(x))
+#define INET_ADDRSTRLEN 16
+#define AF_INET 2
+static const char *inet_ntop(int af, const void *src, char *dst, unsigned n) {
+    (void)af; (void)src; (void)n; return dst;
+}
+static uint32_t g_mdns_ip;
+static int g_mdns_updates;
+static void mdns_responder_UpdateIp(uint32_t ip) { g_mdns_ip = ip; g_mdns_updates++; }
+
 static struct {
     wifi_manager_stateFlag_t eventFlags;
     WDRV_WINC_ASSOC_HANDLE assocHandle;
@@ -145,6 +158,8 @@ static void reset(bool staStarted) {
     g_now = 10000;
     g_preempt = NULL;
     g_cs_depth = 0;
+    g_mdns_ip = 0;
+    g_mdns_updates = 0;
     ArmApplyTeardownDeadline();         /* the restart path arms the window */
 }
 
@@ -342,6 +357,47 @@ TEST(a_teardown_handled_after_the_new_connect_keeps_the_new_link) {
     ASSERT_EQ(g_cs_depth, 0);
 }
 
+/* The old link HAD an address, and the new link's lease has not landed when
+ * the queued teardown is handled: the address kept must not be the old one. */
+TEST(a_late_teardown_never_keeps_the_old_links_address) {
+    reset(true);
+    seed_link(5, 0x0A000005u);                          /* old link, with a lease */
+    disconnect_old(0, 10000 + 1998);
+    g_now = 10000 + 1999;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    InvalidateStaLinkStateForDisconnect(g_disc_event);  /* no DHCP yet */
+    ASSERT_EQ(gStateMachineContext.assocHandle, 7u);
+    ASSERT_EQ(g_settings.ipAddr.Val, 0u);
+}
+
+/* mDNS (coordinator, r4): the STA_CONNECTED handler starts the responder with
+ * the settings address (pinned), and the responder stays silent while that is
+ * 0 (pinned). After a late teardown it must start with 0, never the old link's
+ * address, and the new lease must then reach it. */
+TEST(mdns_starts_silent_after_a_late_teardown_then_gets_the_lease) {
+    reset(true);
+    seed_link(5, 0x0A000005u);
+    disconnect_old(0, 10000 + 1998);
+    g_now = 10000 + 1999;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    InvalidateStaLinkStateForDisconnect(g_disc_event);
+    const uint32_t mdnsStart = g_settings.ipAddr.Val;  /* what the handler passes */
+    ASSERT_EQ(mdnsStart, 0u);
+    DhcpEventCallback(0, 0x0A00000Bu);                  /* the new lease */
+    ASSERT_EQ(g_mdns_updates, 1);
+    ASSERT_EQ(g_mdns_ip, 0x0A00000Bu);
+    ASSERT_EQ(g_settings.ipAddr.Val, 0x0A00000Bu);
+}
+
+/* While an AP is up the address is the AP's own: CONNECTED must not clear it. */
+TEST(connected_leaves_an_ap_address_alone) {
+    reset(true);
+    gStateMachineContext.eventFlags.value |= WIFI_MANAGER_STATE_FLAG_AP_STARTED;
+    g_settings.ipAddr.Val = 0xC0A80101u;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    ASSERT_EQ(g_settings.ipAddr.Val, 0xC0A80101u);
+}
+
 /* Control: the usual order (handled before any new connect) clears it all. */
 TEST(a_teardown_handled_before_the_new_connect_clears_the_link) {
     reset(true);
@@ -379,6 +435,9 @@ int main(void) {
     RUN(a_teardown_disconnect_stays_demoted_when_the_new_link_connects_first);
     RUN(a_connected_preempted_across_a_newer_arm_leaves_its_window);
     RUN(a_teardown_handled_after_the_new_connect_keeps_the_new_link);
+    RUN(a_late_teardown_never_keeps_the_old_links_address);
+    RUN(connected_leaves_an_ap_address_alone);
+    RUN(mdns_starts_silent_after_a_late_teardown_then_gets_the_lease);
     RUN(a_teardown_handled_before_the_new_connect_clears_the_link);
     RUN(a_plain_disconnect_still_clears_everything);
     RUN(a_failure_preempted_across_a_newer_arm_leaves_its_window);

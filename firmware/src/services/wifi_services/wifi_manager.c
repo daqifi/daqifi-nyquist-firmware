@@ -613,8 +613,9 @@ static void InvalidateStaLinkState(void) {
 // link when it queues a disconnect, so a valid handle here, on a teardown
 // event, is the NEW link's.  Keep it and its address (a DHCP callback rejects
 // an invalid handle, so erasing it left the new link without an address,
-// RSSI or BSSID until another connection cycle); clear only the old link's
-// cached RSSI/BSSID.  A plain STA_DISCONNECTED is unchanged.  One critical
+// RSSI or BSSID until another connection cycle); the CONNECTED callback
+// cleared any older address, so the address kept is the new lease or 0.
+// Clear only the old link's cached RSSI/BSSID.  A plain STA_DISCONNECTED is unchanged.  One critical
 // section, so a Deinit on a higher-priority task cannot clear the handle
 // between the read and the restore and have it put back.
 static void InvalidateStaLinkStateForDisconnect(uint16_t event) {
@@ -670,6 +671,14 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         // teardown was armed since this callback began: one preempted across
         // a newer APPLY must not end that APPLY's window.
         EndApplyTeardownWindowIfUnchanged(windowAtEntry);
+        // #1583: a new association has no lease yet (STA is DHCP-only, and
+        // DhcpEventCallback sets the address after this callback), so an
+        // address still here is an older link's. Clearing it means a queued
+        // teardown handled after this callback keeps only the new link's.
+        if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_AP_STARTED) &&
+            (NULL != gStateMachineContext.pWifiSettings)) {
+            gStateMachineContext.pWifiSettings->ipAddr.Val = 0;
+        }
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {

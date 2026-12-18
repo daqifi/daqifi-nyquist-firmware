@@ -2244,8 +2244,9 @@ APPLY1583_WIN := gen_1583_window_ms.h
 APPLY1583_M2M := ../../firmware/src/config/default/driver/winc/include/drv/driver/m2m_types.h
 APPLY1583_WDRV := ../../firmware/src/config/default/driver/winc/include/wdrv_winc_common.h
 APPLY1583_RTOS := ../../firmware/src/config/default/FreeRTOSConfig.h
+MDNS_SRC_1583 := ../../firmware/src/services/wifi_services/mdns_responder.c
 $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_MGR_SRC) \
-                  $(APPLY1583_M2M) $(APPLY1583_WDRV) $(APPLY1583_RTOS) $(RECIPES)
+                  $(APPLY1583_M2M) $(APPLY1583_WDRV) $(APPLY1583_RTOS) $(MDNS_SRC_1583) $(RECIPES)
 	@tr -d '\r' < $(APPLY1583_M2M) | tr -s ' \t' ' ' | grep -qF 'M2M_ERR_SCAN_FAIL = ((uint8_t)1),' \
 	  && tr -d '\r' < $(APPLY1583_M2M) | sed -n '/M2M_ERR_SCAN_FAIL = /,/M2M_ERR_CONN_INPROGRESS/p' \
 	     | grep -oE 'M2M_ERR_[A-Z_]+' | tr '\n' ' ' \
@@ -2268,6 +2269,14 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	 || { echo "ERROR: #1583 -- the STA_DISCONNECTED handler no longer queues its ERROR"; \
 	      echo "       for STA_DISCONNECTED only. This test models a teardown-classified"; \
 	      echo "       disconnect as queuing NO ERROR. Re-derive it."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 mp=`$(CC) -fpreprocessed -E $(MDNS_SRC_1583) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 printf '%s' "$$pp" | grep -qF 'mid.ipAddr = pInstance->pWifiSettings->ipAddr.Val;' \
+	 && printf '%s' "$$mp" | grep -qF 'if (gMdns.id.ipAddr == 0u) { return false; }' \
+	 && printf '%s' "$$mp" | grep -qF 'void mdns_responder_UpdateIp(uint32_t ipAddrNetworkOrder) { gMdns.id.ipAddr = ipAddrNetworkOrder; }' \
+	 || { echo "ERROR: #1583 -- mDNS no longer starts from the settings address, stays"; \
+	      echo "       silent while it is 0, and takes the lease from DhcpEventCallback."; \
+	      echo "       The test models those three. Re-derive it."; exit 1; }
 	@sed -n '/enum app_eventFlag {/,/} wifi_manager_stateFlag_t;/p' $(WIFI_MGR_SRC) \
 	   | tr -d '\r' | sed '$$d' > $(APPLY1583_FLAGS); \
 	 test "`grep -c 'WIFI_MANAGER_STATE_FLAG_STA_STARTED' $(APPLY1583_FLAGS)`" -ge 1 \
@@ -2282,7 +2291,8 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	          'static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {' \
 	          'static void InvalidateStaLinkState(void) {' \
 	          'static void InvalidateStaLinkStateForDisconnect(uint16_t event) {' \
-	          'static void StaEventCallback(DRV_HANDLE handle,'; do \
+	          'static void StaEventCallback(DRV_HANDLE handle,' \
+	          'static void DhcpEventCallback(DRV_HANDLE handle, uint32_t ipAddress) {'; do \
 	   tr -d '\r' < $(WIFI_MGR_SRC) \
 	     | awk -v f="$$f" 'index($$0, f) == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
 	     > $(APPLY1583_FNS).part \
