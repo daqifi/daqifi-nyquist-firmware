@@ -4459,6 +4459,10 @@ void streaming_Task(void) {
         // an undeliverable first message is dropped at once with a diagnostic
         // instead of stalling the encoder for 10 s first, and ADDITIONAL
         // messages are bounded so they can never build one.
+        // #1568 then bounds the PROTOBUF encode by the ring too: it has no
+        // full-capacity test to protect, so for protobuf the "cannot be
+        // bounded away" above no longer holds -- see the #1568 block below.
+        // CSV and JSON keep the whole buffer.
         size_t batchXportFree = bufferSize;
         /* #1021: each active ring's capacity, computed once. Read here rather
          * than at the four places that want one, because the write sites below
@@ -4578,6 +4582,38 @@ void streaming_Task(void) {
                 sdSize >= sdHdrReserve + STREAMING_BATCH_MIN_ROOM &&
                 sdSize - sdHdrReserve < encRoom) {
                 encRoom = sdSize - sdHdrReserve;
+            }
+            /* #1568 (protobuf part): bound the protobuf encode by the smallest
+             * active ring's capacity, so a backlog can never build a packet
+             * that ring can never hold. The fast path fills whatever room it
+             * gets, so at batchIdx == 0 -- handed the WHOLE encoder buffer
+             * above -- a queue backlog used to come back as one packet larger
+             * than a small ring (WiFi can be 1,400 B), which #1021 then gives
+             * up whole: every sample in it lost. Bounded, the encoder stops at
+             * the cap and the rest stays queued for the next batch.
+             *
+             * Protobuf only, matching the dispatch below (neither CSV nor
+             * JSON): those two judge "this row can never fit" only on a call
+             * offered the full buffer (the #164/#961/#978 tests named above),
+             * so bounding them would switch that test off. They stay open on
+             * #1568.
+             *
+             * Only when the cap is at least STREAMING_BATCH_MIN_ROOM: the fast
+             * path emits nothing while less than one STREAMING_MSG_MAX_SIZE
+             * message fits (NanoPB_Encoder.c), and the 1,024 B floor is the
+             * room the batchIdx > 0 path already relies on for one message.
+             * A cap below it (or 0, the "Pool too small" case) leaves the room
+             * as it was. And only when it is smaller than the room: a ring
+             * larger than the encoder buffer must not widen the room past it.
+             *
+             * Not limited to batchIdx == 0, because it changes nothing later:
+             * there the ringRoom cap below is cap - packetSize, never above
+             * this one. */
+            if (!Streaming_EncodingIsCsv(pRunTimeStreamConf->Encoding) &&
+                pRunTimeStreamConf->Encoding != Streaming_Json &&
+                batchXportCap >= STREAMING_BATCH_MIN_ROOM &&
+                batchXportCap < encRoom) {
+                encRoom = batchXportCap;
             }
             if (batchIdx > 0) {
                 if (encRoom < STREAMING_BATCH_MIN_ROOM) {
