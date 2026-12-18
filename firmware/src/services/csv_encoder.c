@@ -299,12 +299,32 @@ static size_t tryWriteRow(
     bool        rawMode,             /* #158/#270: emit raw ADC codes */
     bool        compact              /* #619: one leading ts, not one per channel */
 ) {
-    // 1) peek queues
+    // 1) peek queues: the set first, then the digital sample, so a tick that
+    //    lands between the two peeks shows its set to this look (#1570).
     AInPublicSampleList_t *ainPeek = NULL;
     *hadAIN = AInSampleList_PeekFront(&ainPeek);
 
     DIOSample dioPeek = {0};
     *hadDIO = DIOSampleList_PeekFront(&state->DIOSamples, &dioPeek);
+
+    if (dioEnabled && *hadDIO) {
+        // #1570: pair a set with a digital sample only when their stamps are
+        // EQUAL -- the rule the PB encoder uses.  A tick queues its set, then
+        // its digital sample with the same stamp, and only if the set was
+        // queued (streaming.c, #1567), so the two queues hold the same ticks
+        // in the same order except where the digital queue dropped one.
+        // Pairing by position put a later tick's digital value beside an
+        // earlier tick's set after such a drop, for the rest of the session.
+        if (!*hadAIN) {
+            *hadAIN = AInSampleList_PeekFront(&ainPeek);  // its set landed meanwhile?
+        }
+        if (*hadAIN && ainPeek != NULL && dioPeek.Timestamp != ainPeek->Timestamp) {
+            // That set's digital sample was dropped: this row carries the set
+            // with blank digital fields, and the digital sample stays queued
+            // for the set it belongs to.
+            *hadDIO = false;
+        }
+    }
 
     if (!*hadAIN && !*hadDIO) {
         return 0;
