@@ -633,8 +633,26 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         // This decouples the demotion decision from gApplyInProgress /
         // STA_CONNECTED, both of which are cleared synchronously by the
         // REINIT and HardReset paths before the async callback fires
-        // (Qodo round-2 finding #1).  Past the window, fresh BSSConnect
-        // failures on new settings still surface as LOG_E.
+        // (Qodo round-2 finding #1).
+        //
+        // #1583: but a fresh BSSConnect can fail INSIDE the window: the
+        // STA restart path connects ~500 ms after arming it, and an absent
+        // AP fails the scan ~1.5 s later.  Demoted, its ERROR then dropped
+        // the retry and the STA never reconnected.  A nonzero code is a
+        // connect attempt failing (scan/join/auth/assoc, m2m_types.h); the
+        // disconnect a teardown requests reports 0.  STA_STARTED set means
+        // the teardown already issued its new connect.  Both, read here at
+        // the callback (by the time the queued ERROR runs, a REINIT may
+        // have changed the flags), mean the teardown is over: end the
+        // window, so this logs as LOG_E and the ERROR takes the normal
+        // backoff retry.
+        const bool connectFailed =
+                (0 != (int) errorCode) &&
+                GetEventFlagStatus(gStateMachineContext.eventFlags,
+                                   WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+        if (connectFailed) {
+            gApplyTeardownStartTick = 0;
+        }
         bool isApplyTeardown = IsWithinApplyTeardownWindow();
         if (isApplyTeardown) {
             LOG_I("WiFi STA Disconnected during APPLY teardown - errorCode=%d (%s)\r\n",
@@ -2617,11 +2635,11 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 // failures (wrong password etc.) past the window still
                 // LOG_E and bump the counter.  Short-circuit the rest of
                 // the recovery pipeline as well: the existing power-
-                // efficient reconnect logic below is already gated on
-                // STA_STARTED (cleared by the teardown) so it's a no-op
-                // in practice, but breaking here makes the intent
-                // explicit and stops future refactors from accidentally
-                // driving reconnects during a deliberate teardown.
+                // efficient reconnect logic below would otherwise queue
+                // a REINIT that restarts the STA in the middle of the
+                // teardown.  A connect that FAILED after the teardown
+                // ended the window in StaEventCallback (#1583), so its
+                // ERROR does not take this branch and is retried.
                 if (IsWithinApplyTeardownWindow()) {
                     LOG_I("WiFi event ERROR during APPLY teardown\r\n");
                     returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;

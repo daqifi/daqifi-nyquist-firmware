@@ -2229,6 +2229,60 @@ $(EVTFLAG1182_BIN): test_1182_event_flag_atomic.c test_framework.h $(WIFI_MGR_SR
 	 || { echo "ERROR: #1182 -- could not splice the flag enum out of $(WIFI_MGR_SRC)"; exit 1; }
 	$(CC) $(CFLAGS) -o $@ test_1182_event_flag_atomic.c
 
+# #1583: a STA connect that FAILS inside the APPLY teardown window must still
+# be retried. StaEventCallback, ArmApplyTeardownDeadline,
+# IsWithinApplyTeardownWindow and GetEventFlagStatus are spliced VERBATIM
+# out of wifi_manager.c. The ERROR handler retries only when
+# IsWithinApplyTeardownWindow() is false -- the pin below holds that branch
+# -- so the test asks the callback the deciding question: is the window
+# still open after it ran? The WINC error codes and the 1 kHz tick the test
+# assumes are pinned against their headers.
+APPLY1583_BIN := run_1583_apply_connect_fail_tests
+APPLY1583_FNS := gen_1583_fns.h
+APPLY1583_FLAGS := gen_1583_flags.h
+APPLY1583_WIN := gen_1583_window_ms.h
+APPLY1583_M2M := ../../firmware/src/config/default/driver/winc/include/drv/driver/m2m_types.h
+APPLY1583_WDRV := ../../firmware/src/config/default/driver/winc/include/wdrv_winc_common.h
+APPLY1583_RTOS := ../../firmware/src/config/default/FreeRTOSConfig.h
+$(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_MGR_SRC) \
+                  $(APPLY1583_M2M) $(APPLY1583_WDRV) $(APPLY1583_RTOS) $(RECIPES)
+	@tr -d '\r' < $(APPLY1583_M2M) | tr -s ' \t' ' ' | grep -qF 'M2M_ERR_SCAN_FAIL = ((uint8_t)1),' \
+	  && tr -d '\r' < $(APPLY1583_M2M) | sed -n '/M2M_ERR_SCAN_FAIL = /,/M2M_ERR_CONN_INPROGRESS/p' \
+	     | grep -oE 'M2M_ERR_[A-Z_]+' | tr '\n' ' ' \
+	     | grep -qx 'M2M_ERR_SCAN_FAIL M2M_ERR_JOIN_FAIL M2M_ERR_AUTH_FAIL M2M_ERR_ASSOC_FAIL M2M_ERR_CONN_INPROGRESS ' \
+	  && grep -q 'WDRV_WINC_CONN_ERROR_SCAN .*= M2M_ERR_SCAN_FAIL' $(APPLY1583_WDRV) \
+	  && grep -q 'WDRV_WINC_CONN_ERROR_INPROGRESS .*= M2M_ERR_CONN_INPROGRESS' $(APPLY1583_WDRV) \
+	  && grep -qE '#define configTICK_RATE_HZ +\( \( TickType_t \) 1000 \)' $(APPLY1583_RTOS) \
+	  || { echo "ERROR: #1583 -- the WINC connect error codes (m2m_types.h /"; \
+	       echo "       wdrv_winc_common.h) or the 1 kHz tick changed. The test models"; \
+	       echo "       them; re-derive it first."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 printf '%s' "$$pp" | grep -qF 'if (IsWithinApplyTeardownWindow()) { LOG_I("WiFi event ERROR during APPLY teardown\r\n"); returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED; break; }' \
+	 || { echo "ERROR: #1583 -- the ERROR handler no longer decides its retry by"; \
+	      echo "       IsWithinApplyTeardownWindow() alone. This test models that"; \
+	      echo "       decision as 'retried iff the window is closed'. Re-derive it."; exit 1; }
+	@sed -n '/enum app_eventFlag {/,/} wifi_manager_stateFlag_t;/p' $(WIFI_MGR_SRC) \
+	   | tr -d '\r' | sed '$$d' > $(APPLY1583_FLAGS); \
+	 test "`grep -c 'WIFI_MANAGER_STATE_FLAG_STA_STARTED' $(APPLY1583_FLAGS)`" -ge 1 \
+	 || { echo "ERROR: #1583 -- could not splice the flag enum out of $(WIFI_MGR_SRC)"; exit 1; }
+	@tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WIFI_APPLY_TEARDOWN_WINDOW_MS [0-9]+u' > $(APPLY1583_WIN); \
+	 test "`wc -l < $(APPLY1583_WIN)`" = 1 \
+	 || { echo "ERROR: #1583 -- could not find WIFI_APPLY_TEARDOWN_WINDOW_MS"; exit 1; }
+	@: > $(APPLY1583_FNS); \
+	 for f in 'static uint8_t __attribute__((unused)) GetEventFlagStatus(wifi_manager_stateFlag_t eventFlagState, uint16_t flag) {' \
+	          'static inline void ArmApplyTeardownDeadline(void) {' \
+	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
+	          'static void StaEventCallback(DRV_HANDLE handle,'; do \
+	   tr -d '\r' < $(WIFI_MGR_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	     > $(APPLY1583_FNS).part \
+	   && last=`tail -1 $(APPLY1583_FNS).part` && [ "$$last" = "}" ] \
+	   || { echo "ERROR: #1583 -- could not splice exactly one '$$f' out of $(WIFI_MGR_SRC)."; \
+	        rm -f $(APPLY1583_FNS) $(APPLY1583_FNS).part; exit 1; }; \
+	   cat $(APPLY1583_FNS).part >> $(APPLY1583_FNS); \
+	 done; rm -f $(APPLY1583_FNS).part
+	$(CC) $(CFLAGS) -I. -o $@ test_1583_apply_connect_fail_retry.c
+
 $(BIN): test_circularbuffer.c test_framework.h stubs/Logger.h stubs/osal/osal.h $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h $(RECIPES)
 	cp $(FW_UTIL)/CircularBuffer.c $(UUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -o $(BIN) test_circularbuffer.c $(UUT)
@@ -9561,7 +9615,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOF
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9604,6 +9658,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOF
 	./$(DIO1377_BIN)
 	./$(APSTA1060_BIN)
 	./$(EVTFLAG1182_BIN)
+	./$(APPLY1583_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
 	./$(SUMBUDGET_BIN)
@@ -10308,7 +10363,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
