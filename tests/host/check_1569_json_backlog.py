@@ -44,7 +44,17 @@ goes where):
              must be dropped by the oversize recovery (a call with the whole
              buffer, the digital sample deferred), not left queued, and every
              digital sample delivered and timed at its own tick, including
-             in the objects whose set did not fit (audit round 3)
+             in the objects whose set did not fit (audit round 3). One wake
+             per tick, and the digital queue may not build up: it did when an
+             object that dropped a set ended the call (audit round 4)
+  invalid    as "digital", but every 7th tick's set has no valid channel (an
+             ARDY miss): no "ai" for it, and every digital sample still timed
+             at its own tick (audit round 4)
+  dioonly    as "digital", but every set is empty, as a digital-only session
+             queues them: no "ai" at all, every digital sample timed
+
+Every session runs the digital queue at its real depth (MAX_DIO_SAMPLE_COUNT,
+read from DIOConfig.h), and a sample it would have dropped fails the session.
 
 Usage:  check_1569_json_backlog.py <JSON_Encoder.c>
         check_1569_json_backlog.py --self-test <JSON_Encoder.c>
@@ -62,6 +72,7 @@ PB_DIR = os.path.join(FW, 'services', 'DaqifiPB')
 NANOPB = os.path.join(FW, 'libraries', 'nanopb')
 STREAMING_C = os.path.join(FW, 'services', 'streaming.c')
 POOL_H = os.path.join(FW, 'Util', 'StreamingBufferPool.h')
+DIOCFG_H = os.path.join(FW, 'state', 'board', 'DIOConfig.h')
 
 NCH = 5
 TICKS = 60
@@ -71,6 +82,7 @@ OVERSIZE_BUF = 120   # under one analog set's object (143 B) with no digital ele
 
 PARTS = (
     ('the closer defines', r'^#define JSON_OBJ_CLOSE .*?^#define JSON_TS_FIELD_MAX_LEN[^\n]*\n'),
+    ('jsonSetConsumed', r'^static bool jsonSetConsumed = false;\n'),
     ('json_CloseObject', r'^static bool json_CloseObject\(.*?^\}\n'),
     ('json_PutText', r'^static inline char \*json_PutText\(.*?^\}\n'),
     ('json_PutUint', r'^static inline char \*json_PutUint\(.*?^\}\n'),
@@ -140,6 +152,9 @@ static char *fixedfmt_to_str(double d, unsigned p, char *b, size_t n) { (void)d;
 
 #define QCAP 4096u
 static bool dioOn;
+static unsigned invalidEvery;   /* "invalid": every Nth tick's set has no valid channel */
+static bool emptySets;          /* "dioonly": every set is empty */
+static unsigned dioDropped;     /* digital samples the real-depth queue would drop */
 static AInPublicSampleList_t *aq[QCAP];
 static unsigned aHead, aLen;
 static DIOSample dq[QCAP];
@@ -165,12 +180,15 @@ static uint32_t DIO(unsigned k) { return (k * 2654435761u) & 0xFFFFu; }
 static void tick(unsigned k) {
     AInPublicSampleList_t *s = malloc(sizeof *s + NCH * sizeof(uint32_t));
     s->Timestamp = TS(k); s->validMask = (1u << NCH) - 1u; s->channelCount = NCH;
+    if (emptySets || (invalidEvery && k % invalidEvery == 3u)) s->validMask = 0;
+    if (emptySets) s->channelCount = 0;
     s->statsEpoch = 0;
     for (unsigned j = 0; j < NCH; j++) s->Values[j] = VAL(k, j);
     aq[(aHead + aLen++) % QCAP] = s;
     if (dioOn) {
         DIOSample d = { TS(k), 0, 0xFFFFu, DIO(k) };
-        dq[(dHead + dLen++) % QCAP] = d;
+        if (dLen >= MAX_DIO_SAMPLE_COUNT) dioDropped++;
+        else dq[(dHead + dLen++) % QCAP] = d;
     }
     board.StreamTrigStamp = TS(k);
 }
@@ -212,16 +230,19 @@ int main(int argc, char **argv) {
     const bool steady = !strcmp(argv[1], "steady");
     const bool tight = !strcmp(argv[1], "tight");
     const bool oversize = !strcmp(argv[1], "oversize");
-    dioOn = !strcmp(argv[1], "digital") || tight || oversize;
+    if (!strcmp(argv[1], "invalid")) invalidEvery = 7;
+    if (!strcmp(argv[1], "dioonly")) emptySets = true;
+    dioOn = !strcmp(argv[1], "digital") || tight || oversize || invalidEvery || emptySets;
     if (tight) encBuf = ENCODER_BUFFER_MIN;
     if (oversize) encBuf = OVERSIZE_BUF;
     unsigned k = 0;
     if (!steady && !oversize) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
     for (; k < TICKS; k++) { tick(k); pass(); }
-    const unsigned grew = aLen;
+    const unsigned grew = aLen, dgrew = dLen;
     for (int i = 0; i < 1000 && (aLen || dLen); i++) pass();
     fwrite(out, 1, outLen, stdout);
-    fprintf(stderr, "%u %u %u %u %u\n", deepest, aLen, dLen, lostReported, grew);
+    fprintf(stderr, "%u %u %u %u %u %u %u\n", deepest, aLen, dLen, lostReported, grew,
+            dgrew, dioDropped);
     return 0;
 }
 '''
@@ -246,6 +267,14 @@ def pool_min():
         src = f.read().replace('\r\n', '\n')
     found = re.findall(r'^#define ENCODER_BUFFER_MIN\s+\d+', src, re.M)
     return found[0] + '\n' if len(found) == 1 else None
+
+
+def dio_depth():
+    """DIOConfig.h's MAX_DIO_SAMPLE_COUNT define, verbatim, or None."""
+    with open(DIOCFG_H, encoding='utf-8', newline='') as f:
+        src = f.read().replace('\r\n', '\n')
+    found = re.findall(r'^\s*#define MAX_DIO_SAMPLE_COUNT\s+\d+', src, re.M)
+    return found[0].strip() + '\n' if len(found) == 1 else None
 
 
 def streaming_tags():
@@ -286,6 +315,9 @@ def build(src, tmp):
     if pmin is None:
         return 'StreamingBufferPool.h: ENCODER_BUFFER_MIN is not found once'
     defs += pmin
+    depth = dio_depth()
+    if depth is None:
+        return 'DIOConfig.h: MAX_DIO_SAMPLE_COUNT is not found once'
     tags = streaming_tags()
     if not tags or not tags <= STREAMING_TAGS:
         return ('streaming.c sets field tags %s; this test covers only %s'
@@ -295,7 +327,7 @@ def build(src, tmp):
         return why
     c, exe = os.path.join(tmp, 'uut.c'), os.path.join(tmp, 'uut')
     with open(c, 'w') as f:
-        f.write(PRE + '#define BACKLOG %du\n#define TICKS %du\n#define TIGHT_BACKLOG %du\n'
+        f.write(depth + PRE + '#define BACKLOG %du\n#define TICKS %du\n#define TIGHT_BACKLOG %du\n'
                 '#define OVERSIZE_BUF %du\n' % (BACKLOG, TICKS, TIGHT_BACKLOG, OVERSIZE_BUF)
                 + defs + code + MAIN)
     r = subprocess.run([os.environ.get('CC', 'gcc'), '-std=c11', '-Wall',
@@ -354,14 +386,20 @@ def steady_text(k):
 
 def judge(kind, raw, tail):
     """'' when the session is right, else what is wrong."""
-    deepest, aleft, dleft, lost, grew = (int(x) for x in tail.split())
+    deepest, aleft, dleft, lost, grew, dgrew, ddrop = (int(x) for x in tail.split())
+    if ddrop:
+        return ('%d digital samples dropped at the real queue depth: the digital '
+                'queue is not drained' % ddrop)
+    if kind == 'oversize' and dgrew > 1:
+        return ('one wake per tick left %d digital samples queued after %d ticks: '
+                'the digital queue builds up until it drops' % (dgrew, TICKS))
     if kind == 'tight' and grew:
         return ('one wake per tick left %d analog sample sets queued after %d '
                 'ticks, from %d: a backlog that does not drain grows with every '
                 'tick whose call writes nothing, until the pool is full and '
                 'nothing wakes the encoder' % (grew, TICKS - TIGHT_BACKLOG,
                                                TIGHT_BACKLOG))
-    if kind in ('backlog', 'digital') and deepest < BACKLOG:
+    if kind in ('backlog', 'digital', 'invalid', 'dioonly') and deepest < BACKLOG:
         return 'the deepest queue at an encode was %d, under the %d backlog' % (deepest, BACKLOG)
     if aleft or dleft:
         return '%d analog and %d digital samples never encoded' % (aleft, dleft)
@@ -382,7 +420,8 @@ def judge(kind, raw, tail):
                 'only the last' % (len(dup), len(objs), n, ', '.join(d)))
     got = [(o['ts'], o['ai']) for o, _t, _d in objs if 'ai' in o]
     want = [(ts(k), [{'ch': j, 'val': val(k, j)} for j in range(NCH)])
-            for k in range(TICKS)] if kind != 'oversize' else []
+            for k in range(TICKS)
+            if kind == 'invalid' and k % 7 != 3 or kind not in ('invalid', 'oversize', 'dioonly')]
     if got != want:
         miss = [w[0] for w in want if w not in got]
         return ('%d analog sample sets parsed, %d sent; first missing or wrong at '
@@ -394,7 +433,7 @@ def judge(kind, raw, tail):
                      if raw[i:i + 1] != want_text[i:i + 1])
             return ('the no-backlog bytes changed, first at byte %d: %r, not %r'
                     % (n, raw[n:n + 24], want_text[n:n + 24]))
-    if kind in ('digital', 'tight', 'oversize'):
+    if kind in ('digital', 'tight', 'oversize', 'invalid', 'dioonly'):
         vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
         if vals != sorted(dio(k) for k in range(TICKS)):
             return '%d digital samples parsed, %d sent' % (len(vals), TICKS)
@@ -417,7 +456,8 @@ def check(src):
         exe = build(src, tmp)
         if not os.path.isabs(exe):
             return exe
-        for kind in ('steady', 'backlog', 'digital', 'tight', 'oversize'):
+        for kind in ('steady', 'backlog', 'digital', 'tight', 'oversize', 'invalid',
+                     'dioonly'):
             r = subprocess.run([exe, kind], capture_output=True, timeout=60)
             if r.returncode:
                 return '%s: the program failed (%d)' % (kind, r.returncode)
@@ -445,12 +485,15 @@ MUTANTS = (
     ('digital ages measured from the trigger stamp',
      '                    diRef - data.Timestamp,',
      '                    trigStamp - data.Timestamp,'),
-    ('the reference is the trigger stamp, not the front set\'s',
-     '            diRef = pFront->Timestamp;',
-     '            (void)pFront;'),
-    ('a digital sample newer than the set rides with it',
-     '            if ((int32_t) (diRef - data.Timestamp) < 0) {',
-     '            if (0) {'),
+    ('a digital sample of a later set rides with this one',
+     '            if (diHaveSet && data.Timestamp != diRef) {',
+     '            if (0 && data.Timestamp != diRef) {'),
+    ('round 4: an invalid set does not end its object',
+     '                 * the call the way the Qodo note above warns of. */\n                break;',
+     '                 * the call the way the Qodo note above warns of. */\n                continue;'),
+    ('round 4: the run ends at an object that consumed a set but wrote nothing',
+     '        if (n == 0 && !jsonSetConsumed) {',
+     '        if (n == 0) {'),
     ('a set-less object is stamped with the trigger stamp',
      '                    diRef);',
      '                    trigStamp);'),

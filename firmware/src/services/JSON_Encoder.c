@@ -89,12 +89,19 @@ static bool jsonHeaderSent = false;
  * (streaming.c, beside csv_ResetEncoder()). */
 static bool jsonDioDeferred = false;
 
+/* #1569: set by json_EncodeOne whenever it consumes an analog set (committed,
+ * all-invalid, or dropped as oversize), so Json_Encode can tell an object that
+ * consumed a set but wrote no bytes from one that found nothing to do. Same
+ * single-writer discipline as the two flags above. */
+static bool jsonSetConsumed = false;
+
 /**
  * @brief Reset JSON encoder state (call when streaming stops)
  */
 void json_ResetEncoder(void) {
     jsonHeaderSent = false;
     jsonDioDeferred = false;
+    jsonSetConsumed = false;
 }
 
 /**
@@ -402,42 +409,49 @@ static size_t json_EncodeOne(tBoardData* state,
         }
     }
 
-    /* #1569: the stamp this object's "di" ages are measured back from, which
-     * must be the stamp the object's one "ts" carries. A client times a "di"
-     * element as object.ts - age.
+    /* #1569: which digital samples this object carries, and the stamp their
+     * "di" ages are measured back from. A client times a "di" element as
+     * object.ts - age, so that stamp must be the one the object's "ts"
+     * carries.
      *
-     * In an object that carries an analog set, object.ts is that set's own
-     * stamp, and with one set per object (the ADC block below) the set is the
-     * OLDEST queued one: the front of the queue, peeked here, which the ADC
-     * block peeks again (this task is the queue's only consumer). Measuring
-     * the ages from the trigger stamp instead put every digital sample off by
-     * the whole analog backlog. So the reference is that set's stamp, and the
-     * "di" block takes only digital samples stamped AT OR BEFORE it: the one
-     * from the set's own tick (#1571 queues a tick's analog set and digital
-     * sample together), plus any older one whose set was not sent with it.
-     * Newer digital samples wait for the object carrying their own tick's set,
-     * as the PB encoder pairs them (#1567).
+     * An object carries at most one analog set (the ADC block below), the
+     * front of the queue, peeked here; this task is the queue's only consumer,
+     * so the ADC block sees the same set. Its "ts" is that set's own stamp.
+     * The "di" block takes only the front digital sample whose stamp EQUALS
+     * that set's: the set's own tick. #1571 queues a tick whole or not at
+     * all, analog set first, so any other front sample belongs to a set still
+     * queued behind this one (this set's own was dropped on a full digital
+     * queue) and waits for that set's object, as the PB encoder pairs them
+     * (#1567). No set leaves without its own queued sample: one that does not
+     * fit holds the set back (adcHold), an all-invalid set carries it in a
+     * "di"-only object, and the DIO deferral below re-tries the very set
+     * whose sample the previous call already wrote.
+     * Only EQUALITY of stamps is used, never their order: a 32-bit stamp
+     * cannot order samples more than half its range apart (audit round 4,
+     * 51 s at the 42 MHz stamp).
      *
-     * Audit rounds 2 and 3 are why it is not done any other way. Round 1 put
-     * the digital samples in a digital-only object while sets were
-     * backlogged; such an object takes no analog set, and with the smallest
-     * encoder buffer, where a wake makes one call, the backlog then grew by a
-     * set per tick until the pool was full and the stream stopped. Following
-     * it with a second, analog-only object in the same call kept the backlog
-     * down but not the oversize-sample recovery below, which needs a call
-     * with the whole buffer. Here every object that is offered a set carries
-     * one, and a digital-only object is written only when no set is queued.
+     * With no set to peek (none queued, or a stop drained the queue mid-call)
+     * this is a digital-only object, as before #1569: every queued digital
+     * sample, aged from the trigger stamp.
      *
-     * Without a set to peek (none requested, or a stop drained the queue
-     * mid-call) the reference is the trigger stamp, as it has always been for
-     * a digital-only object. */
+     * Audit rounds 1-4 are why it is done this way. Ages measured from the
+     * trigger stamp put every digital sample off by the analog backlog
+     * (round 1). Digital-only objects while sets wait took no set, so at one
+     * call per tick the backlog only grew (round 2). Splitting them off
+     * defeated the oversize-sample recovery (round 3). Ordering by stamp
+     * misread samples over 51 s old and starved the digital queue (round 4). */
     uint32_t diRef = trigStamp;
+    bool diHaveSet = false;
     if (adcRequested && dioRequested) {
         AInPublicSampleList_t *pFront = NULL;
         if (AInSampleList_PeekFront(&pFront) && pFront != NULL) {
             diRef = pFront->Timestamp;
+            diHaveSet = true;
         }
     }
+    /* Set when a digital sample this object should carry did not fit: the
+     * set then waits with it, so no set leaves without its own sample. */
+    bool adcHold = false;
 
     for (i = 0; i < fields->Size; ++i) {
         switch (fields->Data[i]) {
@@ -818,11 +832,9 @@ static size_t json_EncodeOne(tBoardData* state,
             }
             elemRoom -= diReserve;
 
-            /* #1569: a sample newer than the reference waits for a later
-             * object: the one carrying its own tick's analog set, or a
-             * digital-only object with a later trigger stamp. Stamps are
-             * free-running and wrap, hence the signed difference. */
-            if ((int32_t) (diRef - data.Timestamp) < 0) {
+            /* #1569: with a set, only that set's own sample (see diRef); any
+             * other belongs to a set still queued and waits for its object. */
+            if (diHaveSet && data.Timestamp != diRef) {
                 break;
             }
 
@@ -915,6 +927,17 @@ static size_t json_EncodeOne(tBoardData* state,
             }
         }
 
+        /* #1569: a sample this object should carry is still queued, so it did
+         * not fit; hold the set back with it rather than send the set alone.
+         * Nothing is consumed, and a call with the whole buffer fits both. */
+        if (diHaveSet) {
+            DIOSample next;
+            if (DIOSampleList_PeekFront(&state->DIOSamples, &next)
+                    && next.Timestamp == diRef) {
+                adcHold = true;
+            }
+        }
+
         initialOffsetIndex = startIndex; // so that analog data can be appended
     }
 
@@ -925,7 +948,7 @@ static size_t json_EncodeOne(tBoardData* state,
          * field is not written at all when analog_in_data is requested. */
         startIndex = initialOffsetIndex;
 
-        uint32_t qSize = AInSampleList_Size();
+        uint32_t qSize = adcHold ? 0u : AInSampleList_Size();   /* #1569 */
         AInPublicSampleList_t *pPublicSampleList;
         // Cache mapping pointer and fields in locals (#269)
         const AInChannelMapping* mapping = Streaming_GetChannelMapping();
@@ -1073,10 +1096,15 @@ static size_t json_EncodeOne(tBoardData* state,
                  * all-invalid tick, one sample per call, while the queue
                  * behind it kept growing.) */
                 if (AInSampleList_PopFront(&pPublicSampleList)) {
+                    jsonSetConsumed = true;                 // #1569
                     AInSampleList_FreeToPool(pPublicSampleList);
                 }
-                qSize--;
-                continue;
+                /* #1569: one set per object, this one included: the "di"
+                 * block above was chosen for THIS set's stamp, so the next set
+                 * starts its own object. Json_Encode continues with it, since
+                 * a set was consumed (jsonSetConsumed), so this no longer ends
+                 * the call the way the Qodo note above warns of. */
+                break;
             }
 
             // Remove trailing comma and close adc array
@@ -1141,6 +1169,7 @@ static size_t json_EncodeOne(tBoardData* state,
             startIndex = afterAiClose;
             objHasPayload = true;
             Streaming_NoteAinEncoded(pPublicSampleList->statsEpoch);  // #1390: committed
+            jsonSetConsumed = true;                                     // #1569
             AInSampleList_FreeToPool(pPublicSampleList);
             /* #1569: ONE sample set per object. A second one would go into
              * this object as a repeated "ts" / "ai" key, and a JSON parser
@@ -1260,6 +1289,7 @@ static size_t json_EncodeOne(tBoardData* state,
         if (sampleDidNotFit && fullCapacityCall && objStart == 0) {
             if (!objHasPayload) {
                 if (AInSampleList_PopFront(&pPublicSampleList)) {
+                    jsonSetConsumed = true;                         // #1569
                     AInSampleList_FreeToPool(pPublicSampleList);
                     /* #970: this arm is the one place an encoder knowingly
                      * destroys a sample, so it books it -- inside the
@@ -1422,15 +1452,19 @@ static size_t json_EncodeOne(tBoardData* state,
  * notifying. Before #1569 one call put every set that fit into one object, so
  * it drained; this writes them as separate objects instead.
  *
- * Only the first object is offered the whole buffer, so only it can take
- * json_EncodeOne's oversize-sample drop or digital-deferral arms (both need a
- * call with the whole buffer). A set that does not fit what is left after
- * earlier objects stays queued for the next call, as it always has.
+ * Only an object started before anything was written is offered the whole
+ * buffer, so only it can take json_EncodeOne's oversize-sample drop or
+ * digital-deferral arms (both need a call with the whole buffer). A set that
+ * does not fit what is left after earlier objects stays queued for the next
+ * call, as it always has.
  *
- * Ends when an object writes nothing: nothing queued, nothing fits, or a set
- * whose channels were all invalid (consumed, no bytes). Every object that
- * writes bytes consumed a sample, but for the metadata header on a session's
- * first call, so the loop is bounded by the queues and the buffer.
+ * Ends when an object neither writes bytes nor consumes a set: nothing
+ * queued, or nothing fits. An object can consume a set and write nothing (a
+ * set whose channels were all invalid, or the oversize drop); the run goes on
+ * after it, or with every set oversized the digital samples drained at half
+ * the tick rate and overflowed their queue (audit round 4). At most one object
+ * per set queued at entry, plus one tick landing mid-call and one digital-only
+ * object: a call never chases the producer (the PB encoder's bound, #1567).
  *
  * @return total bytes written
  */
@@ -1438,13 +1472,15 @@ size_t Json_Encode(tBoardData* state,
         NanopbFlagsArray* fields,
         uint8_t* pBuffer, size_t buffSize) {
     size_t written = 0;
-    while (written < buffSize) {
+    uint32_t objects = AInSampleList_Size() + 2u;
+    while (written < buffSize && objects-- > 0u) {
+        jsonSetConsumed = false;
         size_t n = json_EncodeOne(state, fields, pBuffer + written,
                 buffSize - written);
-        if (n == 0) {
+        written += n;
+        if (n == 0 && !jsonSetConsumed) {
             break;
         }
-        written += n;
     }
     return written;
 }
