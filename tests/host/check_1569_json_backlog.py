@@ -52,6 +52,9 @@ goes where):
              at its own tick (audit round 4)
   dioonly    as "digital", but every set is empty, as a digital-only session
              queues them: no "ai" at all, every digital sample timed
+  race       the port on, and the next tick lands just after the encoder
+             finds the analog queue empty, as the higher-priority producer
+             can (audit round 5): every set once, every digital sample timed
 
 Every session runs the digital queue at its real depth (MAX_DIO_SAMPLE_COUNT,
 read from DIOConfig.h), and a sample it would have dropped fails the session.
@@ -159,8 +162,19 @@ static AInPublicSampleList_t *aq[QCAP];
 static unsigned aHead, aLen;
 static DIOSample dq[QCAP];
 static unsigned dHead, dLen;
+/* "race": the producer runs above the encoder, so a tick can land right after
+ * the encoder found the analog queue empty. raceArm makes the next empty peek
+ * land the next tick (nextK) just after it answers. */
+static bool raceArm;
+static unsigned nextK;
+static void tick(unsigned k);
 static bool AInSampleList_PeekFront(AInPublicSampleList_t **p) {
-    if (!aLen) { *p = NULL; return false; } *p = aq[aHead]; return true; }
+    if (!aLen) {
+        *p = NULL;
+        if (raceArm && nextK < TICKS) { raceArm = false; tick(nextK++); }
+        return false;
+    }
+    *p = aq[aHead]; return true; }
 static bool AInSampleList_PopFront(AInPublicSampleList_t **p) {
     if (!aLen) { *p = NULL; return false; }
     *p = aq[aHead]; aHead = (aHead + 1) % QCAP; aLen--; return true; }
@@ -236,7 +250,17 @@ int main(int argc, char **argv) {
     if (tight) encBuf = ENCODER_BUFFER_MIN;
     if (oversize) encBuf = OVERSIZE_BUF;
     unsigned k = 0;
-    if (!steady && !oversize) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
+    const bool race = !strcmp(argv[1], "race");
+    if (!steady && !oversize && !race) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
+    if (race) {
+        dioOn = true;
+        while (nextK < TICKS) {
+            if (!aLen) tick(nextK++);
+            raceArm = true;
+            pass();
+        }
+        k = TICKS;
+    }
     for (; k < TICKS; k++) { tick(k); pass(); }
     const unsigned grew = aLen, dgrew = dLen;
     for (int i = 0; i < 1000 && (aLen || dLen); i++) pass();
@@ -327,9 +351,9 @@ def build(src, tmp):
         return why
     c, exe = os.path.join(tmp, 'uut.c'), os.path.join(tmp, 'uut')
     with open(c, 'w') as f:
-        f.write(depth + PRE + '#define BACKLOG %du\n#define TICKS %du\n#define TIGHT_BACKLOG %du\n'
+        f.write(depth + '#define BACKLOG %du\n#define TICKS %du\n#define TIGHT_BACKLOG %du\n'
                 '#define OVERSIZE_BUF %du\n' % (BACKLOG, TICKS, TIGHT_BACKLOG, OVERSIZE_BUF)
-                + defs + code + MAIN)
+                + PRE + defs + code + MAIN)
     r = subprocess.run([os.environ.get('CC', 'gcc'), '-std=c11', '-Wall',
                         '-Wno-unused-function', '-Wno-unused-variable',
                         '-I' + NANOPB, '-I' + PB_DIR, '-I' + FW, '-o', exe, c],
@@ -433,7 +457,7 @@ def judge(kind, raw, tail):
                      if raw[i:i + 1] != want_text[i:i + 1])
             return ('the no-backlog bytes changed, first at byte %d: %r, not %r'
                     % (n, raw[n:n + 24], want_text[n:n + 24]))
-    if kind in ('digital', 'tight', 'oversize', 'invalid', 'dioonly'):
+    if kind in ('digital', 'tight', 'oversize', 'invalid', 'dioonly', 'race'):
         vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
         if vals != sorted(dio(k) for k in range(TICKS)):
             return '%d digital samples parsed, %d sent' % (len(vals), TICKS)
@@ -447,6 +471,18 @@ def judge(kind, raw, tail):
             t, v = bad[0]
             return ('%d digital samples time out wrong (object ts - age); first: '
                     'at %d, sampled at %d' % (len(bad), t, when[v]))
+        # And each rides in the object that carries its own tick's set, when
+        # that set is sent (#1567's pairing). A sample left behind its set
+        # goes out later in a digital-only object -- timed right, but only
+        # once the analog queue runs empty, which under a sustained backlog is
+        # never, until the digital queue overflows.
+        home = {o['ts']: n for n, (o, _t, _d) in enumerate(objs) if 'ai' in o}
+        split = [o['ts'] - e['ts'] for n, (o, _t, _d) in enumerate(objs)
+                 for e in o.get('di', [])
+                 if home.get(o['ts'] - e['ts'], n) != n]
+        if split:
+            return ('%d digital samples went out apart from their own set\'s '
+                    'object; first: sampled at %d' % (len(split), split[0]))
     return ''
 
 
@@ -457,7 +493,7 @@ def check(src):
         if not os.path.isabs(exe):
             return exe
         for kind in ('steady', 'backlog', 'digital', 'tight', 'oversize', 'invalid',
-                     'dioonly'):
+                     'dioonly', 'race'):
             r = subprocess.run([exe, kind], capture_output=True, timeout=60)
             if r.returncode:
                 return '%s: the program failed (%d)' % (kind, r.returncode)
@@ -486,8 +522,14 @@ MUTANTS = (
      '                    diRef - data.Timestamp,',
      '                    trigStamp - data.Timestamp,'),
     ('a digital sample of a later set rides with this one',
-     '            if (diHaveSet && data.Timestamp != diRef) {',
-     '            if (0 && data.Timestamp != diRef) {'),
+     '                if (data.Timestamp != diRef) {',
+     '                if (0) {'),
+    ('round 5: a digital-only object takes a set landed meanwhile',
+     '    bool adcHold = adcRequested && dioRequested && !diHaveSet;',
+     '    bool adcHold = false;'),
+    ('round 5: a digital-only object takes the sample of a set landed meanwhile',
+     '                        && pLanded->Timestamp == data.Timestamp) {',
+     '                        && 0) {'),
     ('round 4: an invalid set does not end its object',
      '                 * the call the way the Qodo note above warns of. */\n                break;',
      '                 * the call the way the Qodo note above warns of. */\n                continue;'),

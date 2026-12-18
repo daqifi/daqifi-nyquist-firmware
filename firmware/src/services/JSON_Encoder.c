@@ -431,8 +431,14 @@ static size_t json_EncodeOne(tBoardData* state,
      * 51 s at the 42 MHz stamp).
      *
      * With no set to peek (none queued, or a stop drained the queue mid-call)
-     * this is a digital-only object, as before #1569: every queued digital
-     * sample, aged from the trigger stamp.
+     * this is a digital-only object, as before #1569: the queued digital
+     * samples, aged from the trigger stamp, and NO analog set (adcHold). The
+     * producer runs above this task and can land a tick after the peek
+     * (audit round 5): its set then waits for the next object, and so does
+     * its digital sample -- the "di" loop re-peeks the set queue and stops at
+     * the sample whose stamp equals the front set's, as the PB encoder does
+     * ("its set landed meanwhile", #1567). Every earlier digital sample
+     * belongs to a set already consumed, so it goes now.
      *
      * Audit rounds 1-4 are why it is done this way. Ages measured from the
      * trigger stamp put every digital sample off by the analog backlog
@@ -449,9 +455,10 @@ static size_t json_EncodeOne(tBoardData* state,
             diHaveSet = true;
         }
     }
-    /* Set when a digital sample this object should carry did not fit: the
-     * set then waits with it, so no set leaves without its own sample. */
-    bool adcHold = false;
+    /* Set when a digital sample this object should carry did not fit, so no
+     * set leaves without its own sample; and for a digital-only object, which
+     * must not take a set that lands mid-call (see above). */
+    bool adcHold = adcRequested && dioRequested && !diHaveSet;
 
     for (i = 0; i < fields->Size; ++i) {
         switch (fields->Data[i]) {
@@ -833,9 +840,18 @@ static size_t json_EncodeOne(tBoardData* state,
             elemRoom -= diReserve;
 
             /* #1569: with a set, only that set's own sample (see diRef); any
-             * other belongs to a set still queued and waits for its object. */
-            if (diHaveSet && data.Timestamp != diRef) {
-                break;
+             * other belongs to a set still queued and waits for its object.
+             * Without one, every sample but that of a set landed meanwhile. */
+            if (diHaveSet) {
+                if (data.Timestamp != diRef) {
+                    break;
+                }
+            } else {
+                AInPublicSampleList_t *pLanded = NULL;
+                if (AInSampleList_PeekFront(&pLanded) && pLanded != NULL
+                        && pLanded->Timestamp == data.Timestamp) {
+                    break;
+                }
             }
 
             /* The element's "ts" is an AGE measured back from diRef, the
