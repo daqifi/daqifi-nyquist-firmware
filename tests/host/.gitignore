@@ -36,6 +36,7 @@ run_970_tests
 CircularBuffer_uut.c
 CircularBuffer_1388_uut.c
 CircularBuffer_1492_uut.c
+CircularBuffer_1021_uut.c
 gen_1000_log_budget.h
 # Generated at build time by gen_1029_log_budget.py from the real firmware
 # sources. Committing it would reintroduce exactly the stale-hand-copy failure
@@ -102,3 +103,4 @@ run_1403_gate_tests
 run_1550_json_fmt_tests
 run_1544_pwm_tests
 gen_1544_pwm.h
+run_1547_pwm_off_tests
