@@ -1087,8 +1087,8 @@ size_t Json_Encode(tBoardData* state,
              * mid-encode), and if it returns false the entry we just wrote
              * is STILL queued. Returning those bytes anyway would let the
              * same sample be encoded and transmitted again on the next
-             * call (Qodo catch). Only commit startIndex, free the pool
-             * entry and decrement qSize once the pop actually succeeds. */
+             * call (Qodo catch). Only commit startIndex and free the pool
+             * entry once the pop actually succeeds. */
             if (!AInSampleList_PopFront(&pPublicSampleList)) {
                 startIndex = sampleStart;
                 break;
@@ -1097,7 +1097,6 @@ size_t Json_Encode(tBoardData* state,
             objHasPayload = true;
             Streaming_NoteAinEncoded(pPublicSampleList->statsEpoch);  // #1390: committed
             AInSampleList_FreeToPool(pPublicSampleList);
-            qSize--;
             /* #1569: ONE sample set per object. A second one would go into
              * this object as a repeated "ts" / "ai" key, and a JSON parser
              * keeps only the last value of a repeated key (json.loads does),

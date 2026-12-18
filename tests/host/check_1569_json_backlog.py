@@ -373,7 +373,7 @@ def check(src):
 MUTANTS = (
     ('main: every queued sample set into one object',
      '            /* #1569: ONE sample set per object.',
-     '            if (0) /* #1569: ONE sample set per object.'),
+     '            qSize--; if (0) /* #1569: ONE sample set per object.'),
     ('a sample set is popped twice',
      '            startIndex = afterAiClose;\n',
      '            startIndex = afterAiClose;\n'
