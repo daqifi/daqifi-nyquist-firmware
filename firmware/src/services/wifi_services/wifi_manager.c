@@ -613,6 +613,10 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
             return;  // Ignore callbacks when not in STA mode (e.g., during mode switching)
         }
         LOG_D("STA mode: Station connected\r\n");
+        // #1583: the new connect completed, so any APPLY teardown is over.
+        // End its window: losing THIS association is a genuine link loss,
+        // to be logged and retried, not the teardown's own disconnect.
+        gApplyTeardownStartTick = 0;
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {

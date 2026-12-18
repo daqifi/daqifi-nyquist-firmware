@@ -191,14 +191,20 @@ TEST(a_later_restart_arms_a_new_window) {
     ASSERT_TRUE(IsWithinApplyTeardownWindow());
 }
 
-/* A connect success is unaffected. */
-TEST(a_connect_success_is_unaffected) {
+/* The new connect succeeds inside the window: the teardown is over, so
+ * losing that new link moments later is a genuine loss and is retried. */
+TEST(losing_the_new_link_inside_the_window_is_retried) {
     reset(true);
-    g_now = 10000 + 1500;
+    g_now = 10000 + 1300;
     StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
     ASSERT_EQ(g_sent_conn, 1);
     ASSERT_EQ(gStateMachineContext.assocHandle, 7u);
-    ASSERT_TRUE(IsWithinApplyTeardownWindow());
+    g_now = 10000 + 1500;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_DISCONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    ASSERT_EQ(g_sent_disc, 1);
+    ASSERT_EQ(g_log_e, 1);
+    ASSERT_EQ(g_log_i, 0);
+    ASSERT_TRUE(error_is_retried());
 }
 
 int main(void) {
@@ -211,6 +217,6 @@ int main(void) {
     RUN(a_failure_outside_the_window_is_retried);
     RUN(in_progress_is_ignored);
     RUN(a_later_restart_arms_a_new_window);
-    RUN(a_connect_success_is_unaffected);
+    RUN(losing_the_new_link_inside_the_window_is_retried);
     return TEST_SUMMARY();
 }
