@@ -554,8 +554,9 @@ extern "C" {
      * STATS:CLEar (not zeroed at stream START).  A disconnect is the WINC
      * ending an established association outside an APPLY; an attempt is a
      * connect request issued before the link is back; a reconnect is the
-     * re-association that ends it.  A WiFi power-down, hard reset or APPLY in
-     * between abandons the episode uncounted.
+     * re-association that ends it.  A WiFi module reset in between (standby,
+     * reboot, hard reset, WiFi firmware update) or an APPLY abandons the
+     * episode uncounted.
      */
     typedef struct {
         uint32_t disconnects;        /* WifiStaDisconnects */

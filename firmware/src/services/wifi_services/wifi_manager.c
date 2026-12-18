@@ -365,16 +365,21 @@ static volatile TickType_t gApplyInProgressDeadlineTick = 0;
 // StaEventCallback, taken while the association handle is still valid.  A
 // failed connect attempt arrives with the handle already invalid, so it does
 // not open one.  Each connect request issued while an episode is open counts
-// as an attempt.  The episode CLOSES at the next STA_CONNECTED, which counts a
-// reconnect, records its duration and logs one LOG_E line (the WIFI module's
-// default level is ERROR, so a LOG_I would never reach a field log).  A DEINIT
-// (POW 0, WINC hard reset, reboot) or an APPLY ABANDONS it, uncounted: what
-// follows is a fresh start, not the recovery of that link.
+// as an attempt.  The episode CLOSES at the next connected callback, which
+// counts a reconnect, records its duration and logs one LOG_E line (the WIFI
+// module's default level is ERROR, so a LOG_I would never reach a field log).
+// Open and close both run in StaEventCallback, so they follow the WINC's own
+// event order: closing on the app task's queued STA_CONNECTED instead would let
+// a second drop, arriving before that event is processed, open over the first
+// episode and then be closed by the stale event while the link is down.  A
+// DEINIT (standby, reboot, WINC hard reset including the lost-transfer reset,
+// WiFi firmware update) or an APPLY ABANDONS it, uncounted: what follows is a
+// fresh start, not the recovery of that link.
 //
-// Writers: StaEventCallback on WDRV_WINC_Tasks (open), app_WifiTask
-// (attempt, close, abandon) and STATS:CLEar on a SCPI task (clear).  So not
-// one writer task: every read-modify-write runs in a critical section, and
-// the reader copies the counters in one.  Zeroed in wifi_manager_BootInit
+// Writers: StaEventCallback on WDRV_WINC_Tasks (open, close), app_WifiTask
+// (attempt, abandon) and STATS:CLEar on a SCPI task (clear).  So not one
+// writer task: every read-modify-write runs in a critical section, and the
+// reader copies the counters in one.  Zeroed in wifi_manager_BootInit
 // (#409) and by STATS:CLEar; NOT at stream START (device health, like the
 // listener counters).  A clear leaves an open episode open.
 typedef struct {
@@ -687,6 +692,16 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         }
         LOG_D("STA mode: Station connected\r\n");
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
+        {
+            // #1580: close the link-loss episode, if one is open, with one line
+            // that pairs with its "STA Disconnected" LOG_E.
+            uint32_t episodeAttempts = 0;
+            uint32_t episodeMs = 0;
+            if (StaLinkEpisodeClose(&episodeAttempts, &episodeMs)) {
+                LOG_E("WiFi STA link restored: re-associated after %lu attempts, %lu ms",
+                      (unsigned long)episodeAttempts, (unsigned long)episodeMs);
+            }
+        }
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {
         // Only process disconnect for our current connection or if already invalid
@@ -1688,16 +1703,6 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             // Reset reconnect attempts on successful connection
             pInstance->staReconnectAttempts = 0;
             LOG_D("STA connection successful, reset reconnect counter\r\n");
-            if (WIFI_MANAGER_EVENT_STA_CONNECTED == event) {
-                // #1580: close the link-loss episode, if one is open, with one
-                // line that pairs with its "STA Disconnected" LOG_E.
-                uint32_t episodeAttempts = 0;
-                uint32_t episodeMs = 0;
-                if (StaLinkEpisodeClose(&episodeAttempts, &episodeMs)) {
-                    LOG_E("WiFi STA link restored: re-associated after %lu attempts, %lu ms",
-                          (unsigned long)episodeAttempts, (unsigned long)episodeMs);
-                }
-            }
             
             // Request initial RSSI after connection
             if (pInstance->assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -2652,7 +2657,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             }
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_TRAN;
             pInstance->nextState = MainState;
-            StaLinkEpisodeAbandon();     // #1580: a restart, not a recovery
+            StaLinkEpisodeAbandon();     // #1580: a restart, not a recovery (standby, reboot, hard reset)
             mdns_responder_Stop();       // #345: full teardown — free the mDNS socket
             if (GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_UDP_SOCKET_OPEN))
                 CloseUdpSocket(&pInstance->udpServerSocket);
