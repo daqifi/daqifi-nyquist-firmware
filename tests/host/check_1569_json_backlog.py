@@ -9,7 +9,7 @@ counted it as delivered.
 
 This takes Json_Encode and the helpers it calls out of JSON_Encoder.c
 verbatim, compiles them against stub sample queues, and plays sessions in the
-shape of streaming.c's batch loop (at most STREAMING_BATCH_MAX_JSON calls a pass,
+shape of streaming.c's batch loop (at most STREAMING_BATCH_MAX calls a pass,
 none after the first once less than STREAMING_BATCH_MIN_ROOM is left; both
 read out of streaming.c). The output is parsed as a stream of JSON objects,
 the way daqifi-core's SD log reader does, with every repeated key reported,
@@ -166,7 +166,7 @@ static unsigned deepest;   /* most samples queued at any encode call */
 static void pass(void) {
     static uint8_t buf[ENC_BUF + 1];
     size_t used = 0;
-    for (unsigned b = 0; b < STREAMING_BATCH_MAX_JSON; b++) {
+    for (unsigned b = 0; b < STREAMING_BATCH_MAX; b++) {
         const bool ainNow = aLen > 0, dioNow = dLen > 0;
         if (aLen > deepest) deepest = aLen;
         if (!ainNow && !dioNow) break;
@@ -203,11 +203,11 @@ int main(int argc, char **argv) {
 
 
 def batch_defines():
-    """streaming.c's JSON batch bound and room floor, verbatim, or None."""
+    """streaming.c's two batch-loop constants, verbatim, or None."""
     with open(STREAMING_C, encoding='utf-8', newline='') as f:
         src = f.read().replace('\r\n', '\n')
     out = ''
-    for name in ('STREAMING_BATCH_MAX_JSON', 'STREAMING_BATCH_MIN_ROOM'):
+    for name in ('STREAMING_BATCH_MAX', 'STREAMING_BATCH_MIN_ROOM'):
         found = re.findall(r'^#define %s\s+\d+u?\s*$' % name, src, re.M)
         if len(found) != 1:
             return None

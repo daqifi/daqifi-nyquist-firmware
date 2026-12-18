@@ -4197,15 +4197,6 @@ void Streaming_UpdateState(void) {
 // encode that isn't guaranteed to fit, so a 0 encoder return unambiguously
 // means empty-queue/failure rather than truncation.
 #define STREAMING_BATCH_MAX      8u
-/* #1569: JSON's per-wake bound. A JSON object is now one sample set, like a
- * PB message or a CSV row, but it costs more per call; at 8 a wake a real
- * backlog (a host that stops reading for 0.25 s at the 1-channel cap, ~600
- * sets) took 1.7x as long to drain as the old encoder, which put every queued
- * set into one call (4 of 4 trials, pre-registered on #1569). 128 is about
- * what that one call held in the default 8 KB encoder buffer, so a wake does
- * no more than it did before; STREAMING_BATCH_MIN_ROOM still ends the batch
- * first when the room runs out. */
-#define STREAMING_BATCH_MAX_JSON 128u
 #define STREAMING_BATCH_MIN_ROOM 1024u
 
 void streaming_Task(void) {
@@ -4535,10 +4526,7 @@ void streaming_Task(void) {
          * the end of the output section with streaming disabled means STOP
          * abandoned it: see the booking just before DioProbe_PulseEnd(9). */
         uint8_t pktFate = PKT_FATE_NONE;
-        const uint32_t batchMax =
-                (pRunTimeStreamConf->Encoding == Streaming_Json)
-                ? STREAMING_BATCH_MAX_JSON : STREAMING_BATCH_MAX;   // #1569
-        for (uint32_t batchIdx = 0; batchIdx < batchMax; batchIdx++) {
+        for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
             bool ainNow = !AInSampleList_IsEmpty();
             bool dioNow = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
             if (!ainNow && !dioNow) {
