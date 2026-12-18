@@ -65,6 +65,9 @@ static uint32_t bufferSize = sizeof gEncoderBuffer;
 
 /* ---- the clock: one vTaskDelay(1) is one tick, and the rings drain -------- */
 static uint32_t gNow, gDrainPerTick, gStopAt;
+/* fw#1573 audit r2: sd_card_manager.c drains its ring in whole 512 B sectors
+ * only. Off by default; the rows that need it set it. */
+static bool     gSdWholeSectors;
 typedef struct { CircularBuf_t ring; uint8_t mem[8192]; uint32_t pool, refused; } Out;
 static Out gUsb, gWifi, gSd;
 
@@ -81,7 +84,11 @@ static void vTaskDelay(TickType_t t)
     gNow += t;
     drain(&gUsb, gDrainPerTick);
     drain(&gWifi, gDrainPerTick);
-    drain(&gSd, gDrainPerTick);
+    drain(&gSd, gSdWholeSectors
+                ? ((gDrainPerTick < CircularBuf_NumBytesAvailable(&gSd.ring)
+                    ? gDrainPerTick : CircularBuf_NumBytesAvailable(&gSd.ring))
+                   / 512u) * 512u
+                : gDrainPerTick);
     if (gStopAt != 0u && gNow >= gStopAt) gCfg.IsEnabled = false;
 }
 static TickType_t xTaskGetTickCount(void) { return gNow; }
@@ -214,6 +221,7 @@ static void arrange(StreamingInterface iface)
     gQuesBits = gSdDropped = gAbandoned = gTimeoutLogs = 0;
     gNow = 5000;
     gDrainPerTick = gStopAt = 0;
+    gSdWholeSectors = false;
     gStopInEncoder = false;
     gMsgs = gNext = 0;
     /* The session latch, as streaming.c sets it at START: SD logging on, in
@@ -558,6 +566,43 @@ TEST(a_ring_larger_than_the_encoder_buffer_never_widens_the_room)
     ASSERT_EQ(dropped(), 0);
 }
 
+/* fw#1573 audit r2: the SD manager writes whole sectors, so a sub-sector tail
+ * (here 406 B) stays in the ring while the encoder waits. A batch of the full
+ * 2,048 B capacity (107 messages, 2,033 B) then never fits the 1,642 B free:
+ * it waits the whole 10 s and is dropped. The bound leaves the tail's room. */
+TEST(an_sd_batch_leaves_room_for_the_sector_tail_the_manager_cannot_drain)
+{
+    size_t first;
+    arrange(StreamingInterface_SD);
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    gSdWholeSectors = true;
+    gDrainPerTick = 512u;
+    fill(&gSd, 406u);
+    backlog(200);
+    first = one_batch(true);
+    ASSERT_TRUE(first > 0 && first <= SD_CAP - STREAMING_SD_UNDRAINED_MAX);
+    ASSERT_EQ(first % PB_MSG, 0);
+    ASSERT_EQ(dropped(), 0);
+    ASSERT_EQ(gTimeoutLogs, 0);                        /* never waited 10 s */
+    ASSERT_TRUE(gNow - 5000u < STREAM_WRITE_TIMEOUT_MS);
+    ASSERT_TRUE(gPackLeft > 0);                        /* the rest waits */
+}
+
+/* The same through USB beside SD logging: the SD ring is the one that bounds. */
+TEST(an_sd_logging_session_is_bounded_by_the_sd_tail_too)
+{
+    arrange(StreamingInterface_USB);
+    gSdExpectedThisSession = true;
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    gSdWholeSectors = true;
+    gDrainPerTick = 512u;
+    fill(&gSd, 406u);
+    backlog(400);
+    ASSERT_TRUE(one_batch(true) <= SD_CAP - STREAMING_SD_UNDRAINED_MAX);
+    ASSERT_EQ(dropped(), 0);
+    ASSERT_EQ(gTimeoutLogs, 0);
+}
+
 int main(void)
 {
     printf("\n== #1021: a packet no ring can hold ==\n");
@@ -579,5 +624,7 @@ int main(void)
     RUN(a_session_streaming_the_digital_port_is_not_bounded);
     RUN(a_ring_below_the_1024_floor_is_not_used_as_the_bound);
     RUN(a_ring_larger_than_the_encoder_buffer_never_widens_the_room);
+    RUN(an_sd_batch_leaves_room_for_the_sector_tail_the_manager_cannot_drain);
+    RUN(an_sd_logging_session_is_bounded_by_the_sd_tail_too);
     return TEST_SUMMARY();
 }

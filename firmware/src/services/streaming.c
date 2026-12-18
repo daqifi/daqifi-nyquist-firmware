@@ -4198,6 +4198,11 @@ void Streaming_UpdateState(void) {
 // means empty-queue/failure rather than truncation.
 #define STREAMING_BATCH_MAX      8u
 #define STREAMING_BATCH_MIN_ROOM 1024u
+// fw#1573 audit r2: the most the SD ring can hold that nothing will drain.
+// sd_card_manager.c's write loop extracts whole SD_SECTOR_SIZE_BYTES (512 B)
+// sectors only, so up to 511 B stay behind until more data arrives -- and
+// while the encoder waits on that ring, none does.
+#define STREAMING_SD_UNDRAINED_MAX 511u
 
 void streaming_Task(void) {
     // Enable FPU context saving for this task (required for ADC voltage conversion)
@@ -4517,6 +4522,22 @@ void streaming_Task(void) {
          * must not shrink. */
         size_t sdHdrReserve = (hasSD && gSdFirstFileHeaderPending)
                             ? (size_t)gSdHeaderLen : 0u;
+        /* #1568: the bound for the protobuf encode below. It is batchXportCap,
+         * except that a batch the SD ring takes must also leave room for the
+         * sub-sector tail the SD manager cannot drain (fw#1573 audit r2) and
+         * for a pending file header, as the batchIdx > 0 room does. A batch of
+         * exactly the capacity would otherwise wait the full 10 s behind that
+         * tail and then be dropped. */
+        size_t pbBound = batchXportCap;
+        if (hasSD ||
+            pRunTimeStreamConf->ActiveInterface == StreamingInterface_SD ||
+            pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd) {
+            size_t sdKeep = STREAMING_SD_UNDRAINED_MAX + sdHdrReserve;
+            size_t sdBound = (sdCap > sdKeep) ? (sdCap - sdKeep) : 0u;
+            if (sdBound < pbBound) {
+                pbBound = sdBound;
+            }
+        }
         packetSize = 0;
         /* #1390: a new packet -- see Streaming_BookAbandonedPacket. It holds
          * stamps until iter_done, so the wrap horizon must not move. */
@@ -4617,13 +4638,17 @@ void streaming_Task(void) {
              * and the digital samples behind it went out alone with their own
              * stamps; bounded, the backlog takes several calls and each
              * attaches a digital sample to the wrong tick (fw#1573 audit r1).
-             * The fix for #1567 pairs by stamp, and lifts this condition. */
+             * The fix for #1567 pairs by stamp, and lifts this condition.
+             *
+             * The bound is pbBound, not batchXportCap: where the SD ring takes
+             * the batch it also leaves room for that ring's undrainable
+             * sub-sector tail (fw#1573 audit r2, see pbBound above). */
             if (!Streaming_EncodingIsCsv(pRunTimeStreamConf->Encoding) &&
                 pRunTimeStreamConf->Encoding != Streaming_Json &&
                 !gChannelMappingDio &&
-                batchXportCap >= STREAMING_BATCH_MIN_ROOM &&
-                batchXportCap < encRoom) {
-                encRoom = batchXportCap;
+                pbBound >= STREAMING_BATCH_MIN_ROOM &&
+                pbBound < encRoom) {
+                encRoom = pbBound;
             }
             if (batchIdx > 0) {
                 if (encRoom < STREAMING_BATCH_MIN_ROOM) {

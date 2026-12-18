@@ -224,7 +224,11 @@ the named interface's buffer, or lower `SYSTem:MEMory:ENCoder:BUFfer` below it.
 protobuf encode is bounded by the smallest active ring's capacity whenever that
 capacity is at least `STREAMING_BATCH_MIN_ROOM` (1,024 B) and below the room
 it would otherwise get, so a protobuf backlog is cut at whole messages and the
-rest stays queued for the next wake rather than being dropped whole. The
+rest stays queued for the next wake rather than being dropped whole. Where the
+SD ring takes the batch, the bound is that ring's capacity less 511 B (and any
+pending file header): the SD manager drains whole 512 B sectors only, so a
+sub-sector tail can stay in the ring while the encoder waits, and a batch of
+the full capacity would wait the 10 s write timeout behind it and be dropped. The
 full-buffer first encode is kept for **CSV and JSON**, whose "this row fits no
 buffer" test needs it; for them the paragraph above still applies, and #1568
 stays open on them. It is also kept for a session that **streams the digital
