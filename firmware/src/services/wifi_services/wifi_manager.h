@@ -550,6 +550,27 @@ extern "C" {
     void wifi_manager_ClearIpConflicts(void);
 
     /**
+     * @brief #1580: STA link-loss counters, since boot or the last
+     * STATS:CLEar (not zeroed at stream START).  A disconnect is the WINC
+     * ending an established association outside an APPLY; an attempt is a
+     * connect request issued before the link is back; a reconnect is the
+     * re-association that ends it.  A WiFi power-down, hard reset or APPLY in
+     * between abandons the episode uncounted.
+     */
+    typedef struct {
+        uint32_t disconnects;        /* WifiStaDisconnects */
+        uint32_t reconnectAttempts;  /* WifiStaReconnectAttempts */
+        uint32_t reconnects;         /* WifiStaReconnects */
+        uint32_t lastReconnectMs;    /* WifiStaLastReconnectMs, 0 = none yet */
+    } wifi_manager_sta_link_stats_t;
+
+    /** @brief #1580: copy the STA link-loss counters (one critical section). */
+    void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out);
+
+    /** @brief #1580: zero the STA link-loss counters (STATS:CLEar). */
+    void wifi_manager_ClearStaLinkStats(void);
+
+    /**
      * @brief Formats a UDP announcement packet with the provided WiFi settings.
      * 
      * This callback function prepares a UDP packet containing relevant network information, such as IP address,

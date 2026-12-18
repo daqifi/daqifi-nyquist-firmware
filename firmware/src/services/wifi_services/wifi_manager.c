@@ -358,6 +358,78 @@ static volatile bool gApplyInProgress = false;
 #define WIFI_APPLY_GATE_TIMEOUT_MS 30000u
 static volatile TickType_t gApplyInProgressDeadlineTick = 0;
 
+// #1580: STA link-loss episodes, reported in SYSTem:STReam:STATS?.
+//
+// An episode OPENS when the WINC reports the end of an ESTABLISHED
+// association outside an APPLY teardown: the LOG_E branch of
+// StaEventCallback, taken while the association handle is still valid.  A
+// failed connect attempt arrives with the handle already invalid, so it does
+// not open one.  Each connect request issued while an episode is open counts
+// as an attempt.  The episode CLOSES at the next STA_CONNECTED, which counts a
+// reconnect, records its duration and logs one LOG_E line (the WIFI module's
+// default level is ERROR, so a LOG_I would never reach a field log).  A DEINIT
+// (POW 0, WINC hard reset, reboot) or an APPLY ABANDONS it, uncounted: what
+// follows is a fresh start, not the recovery of that link.
+//
+// Writers: StaEventCallback on WDRV_WINC_Tasks (open), app_WifiTask
+// (attempt, close, abandon) and STATS:CLEar on a SCPI task (clear).  So not
+// one writer task: every read-modify-write runs in a critical section, and
+// the reader copies the counters in one.  Zeroed in wifi_manager_BootInit
+// (#409) and by STATS:CLEar; NOT at stream START (device health, like the
+// listener counters).  A clear leaves an open episode open.
+typedef struct {
+    uint32_t disconnects;
+    uint32_t reconnectAttempts;
+    uint32_t reconnects;
+    uint32_t lastReconnectMs;
+    TickType_t episodeStartTick;
+    uint32_t episodeAttempts;
+    bool episodeOpen;
+} sta_link_state_t;
+static sta_link_state_t gStaLink;
+
+static void StaLinkEpisodeOpen(void) {
+    taskENTER_CRITICAL();
+    gStaLink.disconnects++;
+    gStaLink.episodeOpen = true;
+    gStaLink.episodeStartTick = xTaskGetTickCount();
+    gStaLink.episodeAttempts = 0;
+    taskEXIT_CRITICAL();
+}
+
+static void StaLinkNoteAttempt(void) {
+    taskENTER_CRITICAL();
+    if (gStaLink.episodeOpen) {
+        gStaLink.reconnectAttempts++;
+        gStaLink.episodeAttempts++;
+    }
+    taskEXIT_CRITICAL();
+}
+
+static void StaLinkEpisodeAbandon(void) {
+    taskENTER_CRITICAL();
+    gStaLink.episodeOpen = false;
+    taskEXIT_CRITICAL();
+}
+
+// True if an episode was open; it is then closed and counted, and *attempts
+// and *ms describe it.  Unsigned tick subtraction is wrap-safe.
+static bool StaLinkEpisodeClose(uint32_t *attempts, uint32_t *ms) {
+    bool closed = false;
+    taskENTER_CRITICAL();
+    if (gStaLink.episodeOpen) {
+        gStaLink.episodeOpen = false;
+        gStaLink.reconnects++;
+        gStaLink.lastReconnectMs = (uint32_t)((xTaskGetTickCount() -
+                gStaLink.episodeStartTick) * portTICK_PERIOD_MS);
+        *attempts = gStaLink.episodeAttempts;
+        *ms = gStaLink.lastReconnectMs;
+        closed = true;
+    }
+    taskEXIT_CRITICAL();
+    return closed;
+}
+
 // #423 round-3: bounded window opened immediately before each APPLY-
 // driven BSSDisconnect / HardReset call site.  The async WINC disconnect
 // callback that ensues should be demoted (deliberate teardown, not a
@@ -384,6 +456,7 @@ static inline void ArmApplyTeardownDeadline(void) {
             start = 1;  // keep 0 reserved as the disarmed sentinel
         }
         gApplyTeardownStartTick = start;
+        StaLinkEpisodeAbandon();  // #1580: new settings, not a recovery
     }
 }
 
@@ -621,6 +694,10 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
             gStateMachineContext.assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID) {
             return;  // Stale disconnect callback from previous connection
         }
+        // #1580: a valid handle here means an established association ended;
+        // a failed connect attempt arrives with it already invalid.
+        const bool wasAssociated =
+            (gStateMachineContext.assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID);
         const char *reason =
               (errorCode == WDRV_WINC_CONN_ERROR_AUTH) ? "Auth Failed" :
               (errorCode == WDRV_WINC_CONN_ERROR_ASSOC) ? "Association Failed" :
@@ -642,6 +719,9 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         } else {
             LOG_E("WiFi STA Disconnected - Error Code: %d, Time: %u ticks, Reason: %s\r\n",
                   errorCode, (unsigned int)xTaskGetTickCount(), reason);
+            if (wasAssociated) {
+                StaLinkEpisodeOpen();  // #1580
+            }
         }
         gStateMachineContext.assocHandle = WDRV_WINC_ASSOC_HANDLE_INVALID;  // Clear association handle
         SendEvent(WIFI_MANAGER_EVENT_STA_DISCONNECTED);
@@ -1453,6 +1533,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     break;
                 }
                 SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+                StaLinkNoteAttempt();  // #1580: counts only inside an episode
 
             } else {
                 if (WDRV_WINC_STATUS_OK != WDRV_WINC_BSSCtxSetSSID(&pInstance->bssCtx, (uint8_t*) pInstance->pWifiSettings->ssid, strlen(pInstance->pWifiSettings->ssid))) {
@@ -1607,6 +1688,16 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             // Reset reconnect attempts on successful connection
             pInstance->staReconnectAttempts = 0;
             LOG_D("STA connection successful, reset reconnect counter\r\n");
+            if (WIFI_MANAGER_EVENT_STA_CONNECTED == event) {
+                // #1580: close the link-loss episode, if one is open, with one
+                // line that pairs with its "STA Disconnected" LOG_E.
+                uint32_t episodeAttempts = 0;
+                uint32_t episodeMs = 0;
+                if (StaLinkEpisodeClose(&episodeAttempts, &episodeMs)) {
+                    LOG_E("WiFi STA link restored: re-associated after %lu attempts, %lu ms",
+                          (unsigned long)episodeAttempts, (unsigned long)episodeMs);
+                }
+            }
             
             // Request initial RSSI after connection
             if (pInstance->assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -2560,6 +2651,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             }
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_TRAN;
             pInstance->nextState = MainState;
+            StaLinkEpisodeAbandon();     // #1580: a restart, not a recovery
             mdns_responder_Stop();       // #345: full teardown — free the mDNS socket
             if (GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_UDP_SOCKET_OPEN))
                 CloseUdpSocket(&pInstance->udpServerSocket);
@@ -2747,6 +2839,7 @@ void wifi_manager_BootInit(void) {
     gLastRssiPercentage = 0;
     gWifiReinitDeadlineTick = 0;
     gWincDeepPowerOff = false;  // #334 — retained-RAM scrub
+    memset(&gStaLink, 0, sizeof(gStaLink));  // #1580
     gApplyInProgress = false;
     gApplyInProgressDeadlineTick = 0;
     gApplyTeardownStartTick = 0;
@@ -4007,6 +4100,27 @@ uint32_t wifi_manager_GetIpConflicts(void) {
 
 void wifi_manager_ClearIpConflicts(void) {
     gWifiIpConflicts = 0;
+}
+
+void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    out->disconnects = gStaLink.disconnects;
+    out->reconnectAttempts = gStaLink.reconnectAttempts;
+    out->reconnects = gStaLink.reconnects;
+    out->lastReconnectMs = gStaLink.lastReconnectMs;
+    taskEXIT_CRITICAL();
+}
+
+void wifi_manager_ClearStaLinkStats(void) {
+    taskENTER_CRITICAL();
+    gStaLink.disconnects = 0;
+    gStaLink.reconnectAttempts = 0;
+    gStaLink.reconnects = 0;
+    gStaLink.lastReconnectMs = 0;
+    taskEXIT_CRITICAL();
 }
 
 uint32_t wifi_manager_GetListenSocketUptimeSec(void) {
