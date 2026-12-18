@@ -407,6 +407,17 @@ static inline bool IsWithinApplyTeardownWindow(void) {
     return true;
 }
 
+// #1580/#1583: end the APPLY teardown window, unless a newer teardown armed
+// it after `seen` was read.  Compare and clear are one critical section, so
+// an arm on app_WifiTask cannot land between them.
+static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {
+    taskENTER_CRITICAL();
+    if (gApplyTeardownStartTick == seen) {
+        gApplyTeardownStartTick = 0;
+    }
+    taskEXIT_CRITICAL();
+}
+
 //===========================================================
 //=====================Private Callbacks=====================
 
@@ -608,18 +619,26 @@ static void ApEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandl
 
 static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandle, WDRV_WINC_CONN_STATE currentState, WDRV_WINC_CONN_ERROR errorCode) {
     if (WDRV_WINC_CONN_STATE_CONNECTED == currentState) {
+        // #1580/#1583: read first.  Every teardown clears STA_STARTED before
+        // it arms, so a callback preempted before this read fails the check
+        // below; one preempted after it sees a changed window.
+        const TickType_t windowAtEntry = gApplyTeardownStartTick;
         // Validate we're in STA mode before accepting connection
         if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED)) {
             return;  // Ignore callbacks when not in STA mode (e.g., during mode switching)
         }
         LOG_D("STA mode: Station connected\r\n");
-        // #1583: the new connect completed, so any APPLY teardown is over.
-        // End its window: losing THIS association is a genuine link loss,
-        // to be logged and retried, not the teardown's own disconnect.
-        gApplyTeardownStartTick = 0;
+        // #1580/#1583: the new connect completed, so the APPLY teardown it
+        // belongs to is over.  End its window, so losing THIS association is
+        // a genuine link loss, not the teardown's own disconnect.  Only if no
+        // teardown was armed since this callback began: one preempted across
+        // a newer APPLY must not end that APPLY's window.
+        EndApplyTeardownWindowIfUnchanged(windowAtEntry);
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {
+        // #1583: read first, before STA_STARTED is (see the CONNECTED branch).
+        const TickType_t windowAtEntry = gApplyTeardownStartTick;
         // Only process disconnect for our current connection or if already invalid
         if (assocHandle != gStateMachineContext.assocHandle &&
             gStateMachineContext.assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -655,7 +674,7 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
                 GetEventFlagStatus(gStateMachineContext.eventFlags,
                                    WIFI_MANAGER_STATE_FLAG_STA_STARTED);
         if (connectFailed) {
-            gApplyTeardownStartTick = 0;
+            EndApplyTeardownWindowIfUnchanged(windowAtEntry);
         }
         bool isApplyTeardown = IsWithinApplyTeardownWindow();
         if (isApplyTeardown) {

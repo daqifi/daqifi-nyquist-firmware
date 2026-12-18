@@ -85,6 +85,22 @@ static bool SendEvent(wifi_manager_event_t e) {
     return true;
 }
 
+/* Critical-section stub. A test can make another task (app_WifiTask) run
+ * just before the section is taken: g_preempt is called once, there. */
+static void (*g_preempt)(void);
+static int g_cs_depth;
+static void cs_enter(void) {
+    if (g_cs_depth == 0 && g_preempt != NULL) {
+        void (*f)(void) = g_preempt;
+        g_preempt = NULL;
+        f();
+    }
+    g_cs_depth++;
+}
+static void cs_exit(void) { g_cs_depth--; }
+#define taskENTER_CRITICAL() cs_enter()
+#define taskEXIT_CRITICAL() cs_exit()
+
 static volatile bool gApplyInProgress;
 static volatile TickType_t gApplyTeardownStartTick;
 #include "gen_1583_window_ms.h"
@@ -101,6 +117,8 @@ static void reset(bool staStarted) {
     g_log_e = g_log_i = g_log_d = 0;
     g_sent_disc = g_sent_conn = 0;
     g_now = 10000;
+    g_preempt = NULL;
+    g_cs_depth = 0;
     ArmApplyTeardownDeadline();         /* the restart path arms the window */
 }
 
@@ -207,6 +225,33 @@ TEST(losing_the_new_link_inside_the_window_is_retried) {
     ASSERT_TRUE(error_is_retried());
 }
 
+/* A newer APPLY arms its window while the callback is preempted after its
+ * entry read. The callback must not end the NEWER window. */
+static void newer_apply_arms(void) {
+    g_now = 10000 + 1600;
+    ArmApplyTeardownDeadline();
+}
+
+TEST(a_connected_preempted_across_a_newer_arm_leaves_its_window) {
+    reset(true);
+    g_now = 10000 + 1300;
+    g_preempt = newer_apply_arms;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    ASSERT_EQ(g_sent_conn, 1);
+    ASSERT_EQ(gApplyTeardownStartTick, (TickType_t)(10000 + 1600));
+    g_now = 10000 + 1700;
+    ASSERT_TRUE(IsWithinApplyTeardownWindow());
+}
+
+TEST(a_failure_preempted_across_a_newer_arm_leaves_its_window) {
+    reset(true);
+    g_preempt = newer_apply_arms;
+    disconnect(T_M2M_ERR_SCAN_FAIL, 10000 + 1500);
+    ASSERT_EQ(gApplyTeardownStartTick, (TickType_t)(10000 + 1600));
+    g_now = 10000 + 1700;
+    ASSERT_TRUE(IsWithinApplyTeardownWindow());
+}
+
 int main(void) {
     printf("#1583 connect failure inside the APPLY teardown window (real StaEventCallback)\n");
     RUN(scan_failure_of_the_new_connect_inside_the_window_is_retried);
@@ -218,5 +263,7 @@ int main(void) {
     RUN(in_progress_is_ignored);
     RUN(a_later_restart_arms_a_new_window);
     RUN(losing_the_new_link_inside_the_window_is_retried);
+    RUN(a_connected_preempted_across_a_newer_arm_leaves_its_window);
+    RUN(a_failure_preempted_across_a_newer_arm_leaves_its_window);
     return TEST_SUMMARY();
 }

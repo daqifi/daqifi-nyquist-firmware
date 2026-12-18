@@ -2272,6 +2272,7 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	 for f in 'static uint8_t __attribute__((unused)) GetEventFlagStatus(wifi_manager_stateFlag_t eventFlagState, uint16_t flag) {' \
 	          'static inline void ArmApplyTeardownDeadline(void) {' \
 	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
+	          'static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {' \
 	          'static void StaEventCallback(DRV_HANDLE handle,'; do \
 	   tr -d '\r' < $(WIFI_MGR_SRC) \
 	     | awk -v f="$$f" 'index($$0, f) == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
