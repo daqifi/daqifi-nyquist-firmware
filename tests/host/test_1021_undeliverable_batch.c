@@ -527,19 +527,24 @@ TEST(json_and_csv_are_not_bounded_and_stay_open_on_1568)
     }
 }
 
-/* fw#1573 audit r1: on this firmware the protobuf fast path attaches ONE
- * digital sample per call to that call's first analog message (#1567), so
- * splitting a backlog over several calls would put digital values on the
- * wrong ticks. With the digital port streaming, the room stays whole. */
-TEST(a_session_streaming_the_digital_port_is_not_bounded)
+/* #1567: the fast path pairs each digital sample by stamp, so a session
+ * streaming the digital port is bounded like any other (fw#1573 excluded it
+ * while pairing was positional). This is fw#1571 audit r2's case: an 80-tick
+ * paired backlog of 1,520 B on a 1,400 B WiFi ring, once refused whole. */
+TEST(a_session_streaming_the_digital_port_is_bounded_once_pairing_is_by_stamp)
 {
+    size_t first, second;
     arrange(StreamingInterface_WiFi);
     gCfg.Encoding = Streaming_ProtoBuffer;
     gChannelMappingDio = true;
     backlog(PB_BACKLOG);
-    ASSERT_EQ(one_batch(false), PB_BACKLOG * PB_MSG);
-    ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);        /* the whole buffer */
-    ASSERT_EQ(dropped(), PB_BACKLOG * PB_MSG);         /* #1021, as on main */
+    first = one_batch(false);
+    ASSERT_TRUE(first > 0 && first <= WIFI_CAP);
+    ASSERT_EQ(dropped(), 0);
+    drain(&gWifi, WIFI_CAP);
+    second = one_batch(false);
+    ASSERT_EQ(first + second, PB_BACKLOG * PB_MSG);    /* every message */
+    ASSERT_EQ(dropped(), 0);
 }
 
 TEST(a_ring_below_the_1024_floor_is_not_used_as_the_bound)
@@ -653,7 +658,7 @@ int main(void)
     printf("\n== #1568: the protobuf encode is bounded by the smallest ring ==\n");
     RUN(a_protobuf_backlog_larger_than_the_ring_is_bounded_not_dropped);
     RUN(json_and_csv_are_not_bounded_and_stay_open_on_1568);
-    RUN(a_session_streaming_the_digital_port_is_not_bounded);
+    RUN(a_session_streaming_the_digital_port_is_bounded_once_pairing_is_by_stamp);
     RUN(a_ring_below_the_1024_floor_is_not_used_as_the_bound);
     RUN(a_ring_larger_than_the_encoder_buffer_never_widens_the_room);
     RUN(a_session_writing_sd_is_not_bounded_and_keeps_main_behaviour);
