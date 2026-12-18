@@ -363,7 +363,9 @@ absent.
   carry `digital_data` (#1377). Frozen at stream start with the analog mask
   above (`Streaming_BuildChannelMapping`), and encoded when false too, so
   ABSENT means firmware older than #1377, not "no DIO". A reader cannot infer
-  it from the data: a session with DIO on carries one DIO sample per batch, on
+  it from the data: a message carries `digital_data` only when its tick's
+  digital sample was queued (a dropped one leaves the message without it),
+  and before #1567 a session with DIO on carried one DIO sample per batch, on
   the first analog message only. A `SYST:STR:BENCH 2` (PIPELINE) session
   takes no DIO samples at all, so its header says false even with DIO
   enabled (`Streaming_SessionLogsDio`)

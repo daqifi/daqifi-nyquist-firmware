@@ -1311,6 +1311,17 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * SFRs, none of which re-partition tears down. */
             gDeferredTaskInCritical = 1;
             __asm__ __volatile__ ("" ::: "memory");
+            /* #1567: this tick's stamp for its digital sample, set only once
+             * the tick's analog set is QUEUED. A tick is queued whole or not at
+             * all: while this stays 0 (streaming off, pool exhausted, priming
+             * suppressed, or the push refused) DIO_StreamingTrigger queues no
+             * digital sample, so every queued digital sample has its set queued
+             * ahead of it and the PB encoder pairs the two by stamp without
+             * ever ordering them by stamp (NanoPB_Encoder.c). The pool-exhausted
+             * path already skipped DIO_StreamingTrigger altogether; the dropped
+             * tick is booked once, in queueDroppedSamples. Declared ahead of the
+             * goto below, which jumps past trigStamp's initialiser. */
+            uint32_t tickStamp = 0u;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
             }
@@ -1794,6 +1805,7 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 AInSampleList_FreeToPool(pPublicSampleList);  // Use pool!
                 Streaming_UpdateFlowWindow(true);
             } else {
+                tickStamp = trigStamp;   /* #1567: the set is queued */
                 taskENTER_CRITICAL();
                 gStreamStats.totalSamplesStreamed++;
                 /* #814: publish the rail state for THIS delivered sample.
@@ -1891,7 +1903,8 @@ pool_done:
                         ChannelScanFreqDivCount++;
                     }
                 }
-                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples);
+                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,
+                                     tickStamp);
                 DioProbe_PulseEnd(4);
             }
 
@@ -4620,21 +4633,18 @@ void streaming_Task(void) {
              * there the ringRoom cap below is cap - packetSize, never above
              * this one.
              *
-             * And only when the session does not stream the digital port
-             * (gChannelMappingDio, frozen at START). The fast path pops ONE
-             * digital sample per call and attaches it to that call's first
-             * analog message (#1567). Unbounded, a backlog left in one call,
-             * and the digital samples behind it went out alone with their own
-             * stamps; bounded, the backlog takes several calls and each
-             * attaches a digital sample to the wrong tick (fw#1573 audit r1).
-             * The fix for #1567 pairs by stamp, and lifts this condition.
+             * A session streaming the digital port is bounded too: the fast
+             * path pairs each digital sample with the analog set carrying its
+             * stamp (#1567), so a backlog split over several calls keeps every
+             * pair. (fw#1573 excluded such sessions while the fast path still
+             * attached one digital sample per call to that call's first
+             * message; #1567 lifted that condition.)
              *
              * And only when the session does not write the SD ring
              * (sdSession above): there #1568 stays open, as for CSV and
              * JSON. */
             if (!Streaming_EncodingIsCsv(pRunTimeStreamConf->Encoding) &&
                 pRunTimeStreamConf->Encoding != Streaming_Json &&
-                !gChannelMappingDio &&
                 !sdSession &&
                 batchXportCap >= STREAMING_BATCH_MIN_ROOM &&
                 batchXportCap < encRoom) {
