@@ -63,9 +63,27 @@ typedef enum {
     WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED
 } wifi_manager_event_t;
 
+/* What InvalidateStaLinkState touches (r3): the settings fields, the RSSI/BSSID
+ * caches. Field names are the firmware's; the spliced code uses nothing else. */
+typedef enum {
+    WIFI_MANAGER_NETWORK_MODE_STA = 1,
+    WIFI_MANAGER_NETWORK_MODE_AP = 4
+} wifi_manager_networkMode_t;
+typedef struct {
+    wifi_manager_networkMode_t networkMode;
+    union { uint32_t Val; } ipAddr;
+    uint8_t rssi_percent;
+} t_settings;
+#define WDRV_WINC_MAC_ADDR_LEN 6
+static volatile bool gRssiUpdatePending, gRssiUpdateComplete, gBssidUpdateComplete;
+static volatile uint8_t gLastRssiPercentage;
+static volatile uint8_t gLastBssid[WDRV_WINC_MAC_ADDR_LEN];
+static t_settings g_settings;
+
 static struct {
     wifi_manager_stateFlag_t eventFlags;
     WDRV_WINC_ASSOC_HANDLE assocHandle;
+    t_settings *pWifiSettings;
 } gStateMachineContext;
 
 /* Tick: the firmware runs configTICK_RATE_HZ 1000 (pinned), so 1 tick = 1 ms. */
@@ -113,6 +131,9 @@ static volatile TickType_t gApplyTeardownStartTick;
 
 static void reset(bool staStarted) {
     memset(&gStateMachineContext, 0, sizeof(gStateMachineContext));
+    memset(&g_settings, 0, sizeof(g_settings));
+    g_settings.networkMode = WIFI_MANAGER_NETWORK_MODE_STA;
+    gStateMachineContext.pWifiSettings = &g_settings;
     if (staStarted) {
         gStateMachineContext.eventFlags.value = WIFI_MANAGER_STATE_FLAG_STA_STARTED;
     }
@@ -280,6 +301,70 @@ TEST(a_failure_preempted_across_a_newer_arm_leaves_its_window) {
     ASSERT_TRUE(IsWithinApplyTeardownWindow());
 }
 
+/* r3: the queued handler's link-state clear (the REAL InvalidateStaLinkState
+ * and its #1583 wrapper, spliced). */
+static void seed_link(WDRV_WINC_ASSOC_HANDLE h, uint32_t ip) {
+    gStateMachineContext.assocHandle = h;
+    g_settings.ipAddr.Val = ip;
+    g_settings.rssi_percent = 60;
+    gLastRssiPercentage = 60;
+    gRssiUpdateComplete = true;
+    gBssidUpdateComplete = true;
+    gLastBssid[0] = 0xAA;
+}
+/* The old link's disconnect: delivered for ITS handle, as the WINC does (a
+ * disconnect for another association is ignored while one is current). */
+static void disconnect_old(int code, TickType_t at) {
+    g_now = at;
+    StaEventCallback(0, 5, WDRV_WINC_CONN_STATE_DISCONNECTED, (WDRV_WINC_CONN_ERROR)code);
+}
+static bool caches_cleared(void) {
+    return g_settings.rssi_percent == 0 && gLastRssiPercentage == 0 &&
+           !gRssiUpdateComplete && !gBssidUpdateComplete && gLastBssid[0] == 0;
+}
+
+/* Audit r2: the teardown's own disconnect and the new link's CONNECTED both
+ * land before WifiTask drains either; the queued teardown event is handled
+ * second. The new association's handle and address must survive it. */
+TEST(a_teardown_handled_after_the_new_connect_keeps_the_new_link) {
+    reset(true);
+    seed_link(5, 0);                                   /* old link */
+    disconnect_old(0, 10000 + 1998);                   /* the teardown's own */
+    ASSERT_EQ(g_disc_event, WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED);
+    ASSERT_EQ(gStateMachineContext.assocHandle, WDRV_WINC_ASSOC_HANDLE_INVALID);
+    g_now = 10000 + 1999;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    g_settings.ipAddr.Val = 0x0A00000Bu;               /* its DHCP landed too */
+    InvalidateStaLinkStateForDisconnect(g_disc_event); /* the queued handler */
+    ASSERT_EQ(gStateMachineContext.assocHandle, 7u);
+    ASSERT_EQ(g_settings.ipAddr.Val, 0x0A00000Bu);
+    ASSERT_TRUE(caches_cleared());                     /* the old link's caches */
+    ASSERT_EQ(g_cs_depth, 0);
+}
+
+/* Control: the usual order (handled before any new connect) clears it all. */
+TEST(a_teardown_handled_before_the_new_connect_clears_the_link) {
+    reset(true);
+    seed_link(5, 0x0A000005u);
+    disconnect_old(0, 10000 + 300);
+    ASSERT_EQ(g_disc_event, WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED);
+    InvalidateStaLinkStateForDisconnect(g_disc_event);
+    ASSERT_EQ(gStateMachineContext.assocHandle, WDRV_WINC_ASSOC_HANDLE_INVALID);
+    ASSERT_EQ(g_settings.ipAddr.Val, 0u);
+    ASSERT_TRUE(caches_cleared());
+}
+
+/* Control: a plain STA_DISCONNECTED is unchanged -- it clears a valid handle
+ * too (its ERROR's recovery reconnects). */
+TEST(a_plain_disconnect_still_clears_everything) {
+    reset(true);
+    seed_link(7, 0x0A00000Bu);
+    InvalidateStaLinkStateForDisconnect(WIFI_MANAGER_EVENT_STA_DISCONNECTED);
+    ASSERT_EQ(gStateMachineContext.assocHandle, WDRV_WINC_ASSOC_HANDLE_INVALID);
+    ASSERT_EQ(g_settings.ipAddr.Val, 0u);
+    ASSERT_TRUE(caches_cleared());
+}
+
 int main(void) {
     printf("#1583 connect failure inside the APPLY teardown window (real StaEventCallback)\n");
     RUN(scan_failure_of_the_new_connect_inside_the_window_is_retried);
@@ -293,6 +378,9 @@ int main(void) {
     RUN(losing_the_new_link_inside_the_window_is_retried);
     RUN(a_teardown_disconnect_stays_demoted_when_the_new_link_connects_first);
     RUN(a_connected_preempted_across_a_newer_arm_leaves_its_window);
+    RUN(a_teardown_handled_after_the_new_connect_keeps_the_new_link);
+    RUN(a_teardown_handled_before_the_new_connect_clears_the_link);
+    RUN(a_plain_disconnect_still_clears_everything);
     RUN(a_failure_preempted_across_a_newer_arm_leaves_its_window);
     return TEST_SUMMARY();
 }

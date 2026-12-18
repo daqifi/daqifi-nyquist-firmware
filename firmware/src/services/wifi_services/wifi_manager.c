@@ -605,6 +605,34 @@ static void InvalidateStaLinkState(void) {
     taskEXIT_CRITICAL();
 }
 
+// #1583: the STA link-state clear for a queued disconnect event.
+//
+// A teardown's own disconnect can be HANDLED after the new link's CONNECTED
+// callback has stored the new association: both callbacks can land between
+// two WifiTask iterations.  StaEventCallback clears assocHandle for the old
+// link when it queues a disconnect, so a valid handle here, on a teardown
+// event, is the NEW link's.  Keep it and its address (a DHCP callback rejects
+// an invalid handle, so erasing it left the new link without an address,
+// RSSI or BSSID until another connection cycle); clear only the old link's
+// cached RSSI/BSSID.  A plain STA_DISCONNECTED is unchanged.  One critical
+// section, so a Deinit on a higher-priority task cannot clear the handle
+// between the read and the restore and have it put back.
+static void InvalidateStaLinkStateForDisconnect(uint16_t event) {
+    taskENTER_CRITICAL();
+    const WDRV_WINC_ASSOC_HANDLE current = gStateMachineContext.assocHandle;
+    const bool newerLink =
+            (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) &&
+            (WDRV_WINC_ASSOC_HANDLE_INVALID != current) &&
+            (NULL != gStateMachineContext.pWifiSettings);
+    const uint32_t ip = newerLink ? gStateMachineContext.pWifiSettings->ipAddr.Val : 0u;
+    InvalidateStaLinkState();
+    if (newerLink) {
+        gStateMachineContext.assocHandle = current;
+        gStateMachineContext.pWifiSettings->ipAddr.Val = ip;
+    }
+    taskEXIT_CRITICAL();
+}
+
 static void ApEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandle, WDRV_WINC_CONN_STATE currentState, WDRV_WINC_CONN_ERROR errorCode) {
     // Validate this callback is for a valid association and we're in AP mode
     if (assocHandle == WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -1742,7 +1770,9 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
         case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED:
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
             ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
-            InvalidateStaLinkState();  // #517: clear cached RSSI/IP/assocHandle
+            // #517: clear cached RSSI/IP/assocHandle -- but never a newer
+            // link's handle and address (#1583, see the helper).
+            InvalidateStaLinkStateForDisconnect(event);
             CloseUdpSocket(&pInstance->udpServerSocket);
             mdns_responder_Stop();     // #345: leave the mDNS group + close socket
             wifi_tcp_server_CloseSocket();
@@ -1761,7 +1791,8 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             }
             
             // #1583: a teardown's own disconnect queues no ERROR (see the
-            // event's comment); the teardown reconnects by itself.
+            // event's comment); the teardown issues its own connect, and a
+            // new link that already connected keeps its state (above).
             if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) {
                 break;
             }

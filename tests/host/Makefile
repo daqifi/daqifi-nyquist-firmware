@@ -2262,7 +2262,8 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	      echo "       IsWithinApplyTeardownWindow() alone. This test models that"; \
 	      echo "       decision as 'retried iff the window is closed'. Re-derive it."; exit 1; }
 	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_STA_DISCONNECTED: case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED: returnStatus' \
+	 printf '%s' "$$pp" | grep -qF 'InvalidateStaLinkStateForDisconnect(event); CloseUdpSocket(&pInstance->udpServerSocket);' \
+	 && printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_STA_DISCONNECTED: case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED: returnStatus' \
 	 && printf '%s' "$$pp" | grep -qF 'if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) { break; } SendEvent(WIFI_MANAGER_EVENT_ERROR); break;' \
 	 || { echo "ERROR: #1583 -- the STA_DISCONNECTED handler no longer queues its ERROR"; \
 	      echo "       for STA_DISCONNECTED only. This test models a teardown-classified"; \
@@ -2279,6 +2280,8 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	          'static inline void ArmApplyTeardownDeadline(void) {' \
 	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
 	          'static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {' \
+	          'static void InvalidateStaLinkState(void) {' \
+	          'static void InvalidateStaLinkStateForDisconnect(uint16_t event) {' \
 	          'static void StaEventCallback(DRV_HANDLE handle,'; do \
 	   tr -d '\r' < $(WIFI_MGR_SRC) \
 	     | awk -v f="$$f" 'index($$0, f) == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
