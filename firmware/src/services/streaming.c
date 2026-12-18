@@ -5660,6 +5660,12 @@ bool Streaming_IsActiveOnNonWifiInterface(void) {
 // policy (app_WifiTask) to keep the WINC at full power while the WiFi data
 // path is carrying a stream.  Same volatile-view / staleness reasoning as
 // Streaming_IsActiveOnNonWifiInterface().
+bool Streaming_IsActiveAnyInterface(void) {
+    const volatile StreamingRuntimeConfig* cfg =
+        (const volatile StreamingRuntimeConfig*)gpRuntimeConfigStream;
+    return (cfg != NULL) && cfg->IsEnabled;
+}
+
 bool Streaming_IsActiveOnWifiInterface(void) {
     const volatile StreamingRuntimeConfig* cfg =
         (const volatile StreamingRuntimeConfig*)gpRuntimeConfigStream;

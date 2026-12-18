@@ -630,7 +630,8 @@ def check_quiet(usb_src, tcp_src, streaming_h):
     u = _strip_comments(usb_src)
     for ret, name in (("bool", "Streaming_BeginUsbErrorEcho"),
                       ("bool", "Streaming_BeginUsbFraming"),
-                      ("void", "Streaming_ExitGatedCommand")):
+                      ("void", "Streaming_ExitGatedCommand"),
+                      ("bool", "Streaming_IsActiveAnyInterface")):  # #1576
         hd = re.findall(r"\b%s\s+" % ret + _PROTO % name, h)
         ud = re.findall(r"\b%s\s+" % ret + _PROTO % name, u)
         if len(hd) != 1 or len(ud) != 1:

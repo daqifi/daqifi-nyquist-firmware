@@ -35,6 +35,11 @@ SYST:LOG:LEVel:ALL <level>        # Set all modules at once
 
 Both use `volatile uint32_t` bitmasks (up to 32 call sites each). Bit indices defined in `LogOnceBit_t` and `LogSessionBit_t` enums in `Logger.h`. **`gLogOneShot`'s bit is claimed by `Logger_OneShotClaim()` (#1125)**, an atomic test-and-set under `taskENTER_CRITICAL`/`taskENTER_CRITICAL_FROM_ISR` (picked at runtime by `uxInterruptNesting`, since this family — unlike `LOG_x_SESSION` — is documented ISR-callable): a preemption between an unguarded `|=`'s load and store can no longer erase another context's bit. **`gSessionOneShot`'s `|=` is still unguarded** as of this writing — a preemption there can still lose a bit, re-arming that session's one-shot for a second fire (task-context only, so a `taskENTER_CRITICAL`-only fix applies; tracked in #1028, not yet merged). Also available: `LOG_I_ONCE`, `LOG_D_ONCE`, `LOG_I_SESSION`, `LOG_D_SESSION`.
 
+**SCPI error lines (#1576):** each transport's error callback (`SCPI_USB_Error` in `UsbCdc.c`, `SCPI_TCP_Error` in `wifi_tcp_server.c`) logs `SCPI Error <code>: <text>`.
+- **No stream running:** one line per error, so a refused command can be looked up in `SYST:LOG?`.
+- **A stream running on any interface:** only the first error of the stream is logged (`LOG_SESSION_SCPI_ERROR_MIDSTREAM`, shared by both transports), and later ones are not. Before this, a client polling during a stream without reading `SYSTem:ERRor?` wrote one line per refusal plus one per `-350 Queue overflow`, and flushed every other line out of the 64-entry ring.
+- When the error queue is full, libscpi stores `-350` in place of the new error (`SCPI_ErrorAddInternal`, `error.c`), so a mid-stream error after the first one is in neither the log nor the queue.
+
 **Module Mapping:**
 
 | Module | Files |

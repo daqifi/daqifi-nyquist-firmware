@@ -514,8 +514,20 @@ static int SCPI_TCP_Error(scpi_t * context, int_fast16_t err) {
         if (counted) {
             Streaming_ExitGatedCommand();
         }
-        // Also log to our Logger so errors appear in SYST:LOG?
-        LOG_E("SCPI Error %d: %s\r\n", (int32_t) err, err_str);
+        /* #1576: one log line per error while no stream runs -- a user reads
+         * what a refused command was from SYSTem:LOG? -- but only the first
+         * error of a stream while one does. A client that polls during a
+         * stream without reading SYSTem:ERRor? raised one line per refusal,
+         * plus one per -350 queue overflow, and flushed every other line out
+         * of the 64-entry ring. The bit is shared with the USB twin
+         * (SCPI_USB_Error, UsbCdc.c) and re-arms at each stream start. */
+        if (Streaming_IsActiveAnyInterface()) {
+            LOG_E_SESSION(LOG_SESSION_SCPI_ERROR_MIDSTREAM,
+                          "SCPI Error %d: %.48s (first this stream; later ones not logged)",
+                          (int32_t) err, err_str);
+        } else {
+            LOG_E("SCPI Error %d: %s\r\n", (int32_t) err, err_str);
+        }
     }
     return 0;
 }

@@ -268,6 +268,7 @@ extern "C" {
         LOG_SESSION_PB_DIO_DESTROYED,      /**< NanoPB_Encoder.c: standalone DIO encode produced 0 bytes, sample destroyed (#970). Its OWN bit, not LOG_SESSION_NANOPB_FAIL: encode_streaming_msg_delimited latches that one at all three of its own zero-return exits before the caller can reach this site, so sharing it made this message dead on arrival in every session. */
         LOG_SESSION_MIDSTREAM_REFUSED,     /**< SCPIInterface.c: first command the #1353 mid-stream gate refused this session */
         LOG_SESSION_INBAND_ERROR_QUIET,    /**< UsbCdc.c / wifi_tcp_server.c: first SCPI error not written in-band because the transport carries the stream (#1353) */
+        LOG_SESSION_SCPI_ERROR_MIDSTREAM,  /**< UsbCdc.c / wifi_tcp_server.c: first SCPI error logged while any stream runs; later ones are not, so a polling client cannot flush SYSTem:LOG? (#1576) */
         /* Add new entries above this line */
         LOG_SESSION_COUNT                  /**< Must be <= 32 */
     } LogSessionBit_t;

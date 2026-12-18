@@ -1789,6 +1789,14 @@ bool Streaming_IsActiveOnNonWifiInterface(void);
 bool Streaming_IsActiveOnWifiInterface(void);
 
 /**
+ * True while a streaming session is active, on any interface. The same read
+ * as the two queries above without the interface test. Used by both SCPI
+ * error callbacks to log a mid-stream error once per stream rather than once
+ * per error (#1576). Safe to call from any context.
+ */
+bool Streaming_IsActiveAnyInterface(void);
+
+/**
  * Build channel mapping from current board config and runtime config.
  * Must be called before streaming starts (from SCPI_StartStreaming).
  * Stores mapping globally for ISR and encoder access.
