@@ -30,7 +30,8 @@ goes where):
              Every sample set exactly once, in order, its own timestamp and
              values, and no object with a repeated key
   digital    the same with the digital port on: every analog sample set
-             once and every digital sample once, no repeated key
+             once and every digital sample once, no repeated key, and every
+             digital sample timed (object "ts" minus its age) at its own tick
 
 Usage:  check_1569_json_backlog.py <JSON_Encoder.c>
         check_1569_json_backlog.py --self-test <JSON_Encoder.c>
@@ -350,6 +351,16 @@ def judge(kind, raw, tail):
         vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
         if vals != sorted(dio(k) for k in range(TICKS)):
             return '%d digital samples parsed, %d sent' % (len(vals), TICKS)
+        # A "di" element's "ts" is an age; a client times it as the object's
+        # "ts" minus that age. Every digital sample must come out at the tick
+        # that produced it (each tick's value is distinct).
+        when = {dio(k): ts(k) for k in range(TICKS)}
+        bad = [(o['ts'] - e['ts'], e['val']) for o, _t, _d in objs
+               for e in o.get('di', []) if o['ts'] - e['ts'] != when[e['val']]]
+        if bad:
+            t, v = bad[0]
+            return ('%d digital samples time out wrong (object ts - age); first: '
+                    'at %d, sampled at %d' % (len(bad), t, when[v]))
     return ''
 
 
@@ -381,6 +392,9 @@ MUTANTS = (
     ('a sample set carries the next one\'s timestamp',
      '                            pPublicSampleList->Timestamp);',
      '                            pPublicSampleList->Timestamp + 37u);'),
+    ('round 1: digital rides with the oldest backlogged set',
+     '            && AInSampleList_Size() > 1u\n',
+     '            && AInSampleList_Size() > 1u && 0\n'),
     ('a digital sample is not consumed',
      '            if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;',
      '            if (!DIOSampleList_PeekFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;'),

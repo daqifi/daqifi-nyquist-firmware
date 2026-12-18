@@ -390,11 +390,31 @@ size_t Json_Encode(tBoardData* state,
      * loop reaches the timestamp before analog_in_data_tag sets encodeADC.
      * Holds the same predicate encodeADC ends up holding. */
     bool adcRequested = false;
+    bool dioRequested = false;
     for (i = 0; i < fields->Size; ++i) {
         if (fields->Data[i] == DaqifiOutMessage_analog_in_data_tag) {
             adcRequested = true;
-            break;
+        } else if (fields->Data[i] == DaqifiOutMessage_digital_data_tag) {
+            dioRequested = true;
         }
+    }
+
+    /* #1569 (audit round 1): while analog sample sets are backlogged, the
+     * digital samples go in an object of their own. A "di" element's "ts" is
+     * an age measured back from the trigger stamp (below), and a client times
+     * it as object.ts - age. In an object that also carries an analog set,
+     * object.ts is that set's own -- and with one set per object (below),
+     * the object holding the "di" block holds the OLDEST queued set, so every
+     * digital time would be off by the whole backlog. Writing them as a
+     * DIO-only object puts the trigger stamp itself in "ts", ahead of "di",
+     * which is the reference the ages are measured from; the analog sets
+     * follow in their own objects on the next calls. With at most one analog
+     * set queued nothing changes: that set is the newest, as before. */
+    const bool digitalAlone = adcRequested && dioRequested
+            && AInSampleList_Size() > 1u
+            && !DIOSampleList_IsEmpty(&state->DIOSamples);
+    if (digitalAlone) {
+        adcRequested = false;
     }
 
     for (i = 0; i < fields->Size; ++i) {
@@ -439,7 +459,7 @@ size_t Json_Encode(tBoardData* state,
                 break;
             }
             case DaqifiOutMessage_analog_in_data_tag:
-                encodeADC = true;
+                encodeADC = !digitalAlone;      /* #1569: see digitalAlone */
                 break;
             case DaqifiOutMessage_digital_data_tag:
                 encodeDIO = true;
