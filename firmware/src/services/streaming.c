@@ -4633,21 +4633,18 @@ void streaming_Task(void) {
              * there the ringRoom cap below is cap - packetSize, never above
              * this one.
              *
-             * And only when the session does not stream the digital port
-             * (gChannelMappingDio, frozen at START). The fast path pops ONE
-             * digital sample per call and attaches it to that call's first
-             * analog message (#1567). Unbounded, a backlog left in one call,
-             * and the digital samples behind it went out alone with their own
-             * stamps; bounded, the backlog takes several calls and each
-             * attaches a digital sample to the wrong tick (fw#1573 audit r1).
-             * The fix for #1567 pairs by stamp, and lifts this condition.
+             * A session streaming the digital port is bounded too: the fast
+             * path pairs each digital sample with the analog set carrying its
+             * stamp (#1567), so a backlog split over several calls keeps every
+             * pair. (fw#1573 excluded such sessions while the fast path still
+             * attached one digital sample per call to that call's first
+             * message; #1567 lifted that condition.)
              *
              * And only when the session does not write the SD ring
              * (sdSession above): there #1568 stays open, as for CSV and
              * JSON. */
             if (!Streaming_EncodingIsCsv(pRunTimeStreamConf->Encoding) &&
                 pRunTimeStreamConf->Encoding != Streaming_Json &&
-                !gChannelMappingDio &&
                 !sdSession &&
                 batchXportCap >= STREAMING_BATCH_MIN_ROOM &&
                 batchXportCap < encRoom) {

@@ -227,12 +227,10 @@ it would otherwise get, so a protobuf backlog is cut at whole messages and the
 rest stays queued for the next wake rather than being dropped whole. The
 full-buffer first encode is kept for **CSV and JSON**, whose "this row fits no
 buffer" test needs it; for them the paragraph above still applies, and #1568
-stays open on them. It is also kept for a session that **streams the digital
-port**: this firmware's protobuf fast path attaches one digital sample per call
-to that call's first analog message (#1567), so cutting a backlog over several
-calls would put digital values on the wrong ticks. The #1567 fix pairs by stamp
-and lifts that condition. And it is kept for a session that **writes the SD
-ring** (SD, USB+SD, or SD logging beside USB): the SD manager drains whole
+stays open on them. A session that **streams the digital port** is bounded
+like any other: the fast path pairs each digital sample by stamp (#1567), so a
+backlog cut over several calls keeps every pair. The full buffer is kept for a
+session that **writes the SD ring** (SD, USB+SD, or SD logging beside USB): the SD manager drains whole
 512 B sectors only, and an iteration that finds under 128 B free in the SD ring
 sheds its batch, so splitting a backlog that one write used to hold could strand
 a sub-sector tail or shed the remainder. #1568 stays open there too.
