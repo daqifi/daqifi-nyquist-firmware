@@ -135,6 +135,8 @@ static size_t encode(uint8_t *out, size_t room)
 #define Nanopb_EncodeStreamingFast(d, f, out, room) encode(out, room)
 static bool gCsv;
 static bool Streaming_EncodingIsCsv(int e)     { (void)e; return gCsv; }
+/* streaming.c: does this session stream the digital port (frozen at START) */
+static bool gChannelMappingDio;
 
 /* ---- the rest ------------------------------------------------------------- */
 static uint32_t gLogged[LOG_BITS], gTimeoutLogs;
@@ -203,6 +205,7 @@ static void arrange(StreamingInterface iface)
     /* JSON: it can still build a packet larger than a ring (see the top). */
     gCfg = (StreamingRuntimeConfig){ true, iface, Streaming_Json };
     gCsv = false;
+    gChannelMappingDio = false;
     gPackSize = gPackLeft = 0;
     gMaxRoom = 0;
     memset(&gStreamStats, 0, sizeof gStreamStats);
@@ -516,6 +519,21 @@ TEST(json_and_csv_are_not_bounded_and_stay_open_on_1568)
     }
 }
 
+/* fw#1573 audit r1: on this firmware the protobuf fast path attaches ONE
+ * digital sample per call to that call's first analog message (#1567), so
+ * splitting a backlog over several calls would put digital values on the
+ * wrong ticks. With the digital port streaming, the room stays whole. */
+TEST(a_session_streaming_the_digital_port_is_not_bounded)
+{
+    arrange(StreamingInterface_WiFi);
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    gChannelMappingDio = true;
+    backlog(PB_BACKLOG);
+    ASSERT_EQ(one_batch(false), PB_BACKLOG * PB_MSG);
+    ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);        /* the whole buffer */
+    ASSERT_EQ(dropped(), PB_BACKLOG * PB_MSG);         /* #1021, as on main */
+}
+
 TEST(a_ring_below_the_1024_floor_is_not_used_as_the_bound)
 {
     arrange(StreamingInterface_WiFi);
@@ -558,6 +576,7 @@ int main(void)
     printf("\n== #1568: the protobuf encode is bounded by the smallest ring ==\n");
     RUN(a_protobuf_backlog_larger_than_the_ring_is_bounded_not_dropped);
     RUN(json_and_csv_are_not_bounded_and_stay_open_on_1568);
+    RUN(a_session_streaming_the_digital_port_is_not_bounded);
     RUN(a_ring_below_the_1024_floor_is_not_used_as_the_bound);
     RUN(a_ring_larger_than_the_encoder_buffer_never_widens_the_room);
     return TEST_SUMMARY();
