@@ -2261,6 +2261,12 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	 || { echo "ERROR: #1583 -- the ERROR handler no longer decides its retry by"; \
 	      echo "       IsWithinApplyTeardownWindow() alone. This test models that"; \
 	      echo "       decision as 'retried iff the window is closed'. Re-derive it."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_STA_DISCONNECTED: case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED: returnStatus' \
+	 && printf '%s' "$$pp" | grep -qF 'if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) { break; } SendEvent(WIFI_MANAGER_EVENT_ERROR); break;' \
+	 || { echo "ERROR: #1583 -- the STA_DISCONNECTED handler no longer queues its ERROR"; \
+	      echo "       for STA_DISCONNECTED only. This test models a teardown-classified"; \
+	      echo "       disconnect as queuing NO ERROR. Re-derive it."; exit 1; }
 	@sed -n '/enum app_eventFlag {/,/} wifi_manager_stateFlag_t;/p' $(WIFI_MGR_SRC) \
 	   | tr -d '\r' | sed '$$d' > $(APPLY1583_FLAGS); \
 	 test "`grep -c 'WIFI_MANAGER_STATE_FLAG_STA_STARTED' $(APPLY1583_FLAGS)`" -ge 1 \

@@ -59,7 +59,8 @@ typedef struct {
 
 typedef enum {
     WIFI_MANAGER_EVENT_STA_CONNECTED = 100,
-    WIFI_MANAGER_EVENT_STA_DISCONNECTED
+    WIFI_MANAGER_EVENT_STA_DISCONNECTED,
+    WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED
 } wifi_manager_event_t;
 
 static struct {
@@ -78,10 +79,13 @@ static void log_sink(int *count, const char *fmt, ...) { (void)fmt; (*count)++; 
 #define LOG_I(...) log_sink(&g_log_i, __VA_ARGS__)
 #define LOG_D(...) log_sink(&g_log_d, __VA_ARGS__)
 
-static int g_sent_disc, g_sent_conn;
+static int g_sent_disc, g_sent_teardown, g_sent_conn;
+static wifi_manager_event_t g_disc_event;   /* the last disconnect event sent */
 static bool SendEvent(wifi_manager_event_t e) {
     if (e == WIFI_MANAGER_EVENT_STA_DISCONNECTED) g_sent_disc++;
+    if (e == WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED) g_sent_teardown++;
     if (e == WIFI_MANAGER_EVENT_STA_CONNECTED) g_sent_conn++;
+    if (e != WIFI_MANAGER_EVENT_STA_CONNECTED) g_disc_event = e;
     return true;
 }
 
@@ -115,15 +119,22 @@ static void reset(bool staStarted) {
     gApplyInProgress = true;
     gApplyTeardownStartTick = 0;
     g_log_e = g_log_i = g_log_d = 0;
-    g_sent_disc = g_sent_conn = 0;
+    g_sent_disc = g_sent_teardown = g_sent_conn = 0;
+    g_disc_event = WIFI_MANAGER_EVENT_STA_CONNECTED;   /* none yet */
     g_now = 10000;
     g_preempt = NULL;
     g_cs_depth = 0;
     ArmApplyTeardownDeadline();         /* the restart path arms the window */
 }
 
-/* What the ERROR handler does with the ERROR this disconnect queues. */
-static bool error_is_retried(void) { return !IsWithinApplyTeardownWindow(); }
+/* Whether this disconnect ends in a retry. The STA_DISCONNECTED handler
+ * queues an ERROR only for STA_DISCONNECTED, not for the teardown event, and
+ * the ERROR handler retries iff the window is closed when it runs. Both are
+ * pinned against the firmware text by the Makefile. */
+static bool error_is_retried(void) {
+    return g_disc_event == WIFI_MANAGER_EVENT_STA_DISCONNECTED &&
+           !IsWithinApplyTeardownWindow();
+}
 
 static void disconnect(int code, TickType_t at) {
     g_now = at;
@@ -157,7 +168,8 @@ TEST(join_auth_and_assoc_failures_inside_the_window_are_retried) {
 TEST(the_teardowns_own_disconnect_stays_demoted) {
     reset(false);
     disconnect(0, 10000 + 300);
-    ASSERT_EQ(g_sent_disc, 1);
+    ASSERT_EQ(g_sent_teardown, 1);
+    ASSERT_EQ(g_sent_disc, 0);
     ASSERT_EQ(g_log_i, 1);
     ASSERT_EQ(g_log_e, 0);
     ASSERT_TRUE(!error_is_retried());
@@ -232,6 +244,22 @@ static void newer_apply_arms(void) {
     ArmApplyTeardownDeadline();
 }
 
+/* Audit r1: the teardown's own disconnect (code 0) arrives after the new
+ * connect was issued, and the new link's CONNECTED then ends the window
+ * before the disconnect's queued work runs. The classification travels with
+ * the event, so no ERROR is queued and nothing restarts the healthy link. */
+TEST(a_teardown_disconnect_stays_demoted_when_the_new_link_connects_first) {
+    reset(true);
+    disconnect(0, 10000 + 1500);
+    ASSERT_EQ(g_sent_teardown, 1);
+    ASSERT_EQ(g_sent_disc, 0);
+    ASSERT_EQ(g_log_i, 1);
+    g_now = 10000 + 1506;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    ASSERT_TRUE(!IsWithinApplyTeardownWindow());   /* the window has ended */
+    ASSERT_TRUE(!error_is_retried());              /* but no ERROR was queued */
+}
+
 TEST(a_connected_preempted_across_a_newer_arm_leaves_its_window) {
     reset(true);
     g_now = 10000 + 1300;
@@ -263,6 +291,7 @@ int main(void) {
     RUN(in_progress_is_ignored);
     RUN(a_later_restart_arms_a_new_window);
     RUN(losing_the_new_link_inside_the_window_is_retried);
+    RUN(a_teardown_disconnect_stays_demoted_when_the_new_link_connects_first);
     RUN(a_connected_preempted_across_a_newer_arm_leaves_its_window);
     RUN(a_failure_preempted_across_a_newer_arm_leaves_its_window);
     return TEST_SUMMARY();

@@ -48,6 +48,14 @@ typedef enum {
     // Appended, not inserted, so the numbers SendEvent's "event=%u" log lines
     // print for the existing events do not change.
     WIFI_MANAGER_EVENT_AP_CLIENT_CONNECTED,
+    // #1583: an STA disconnect that StaEventCallback classified as an APPLY
+    // teardown's own.  Handled by the STA_DISCONNECTED code minus the ERROR
+    // it queues.  The classification travels WITH the event: the ERROR
+    // handler re-reads the teardown window when it runs, and by then a new
+    // link's CONNECTED may have ended it, which would turn the teardown into
+    // a recovery request (a REINIT, and a HardReset of the healthy new link).
+    // Appended for the same reason as the one above.
+    WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED,
 } wifi_manager_event_t;
 
 typedef struct {
@@ -685,7 +693,8 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
                   errorCode, (unsigned int)xTaskGetTickCount(), reason);
         }
         gStateMachineContext.assocHandle = WDRV_WINC_ASSOC_HANDLE_INVALID;  // Clear association handle
-        SendEvent(WIFI_MANAGER_EVENT_STA_DISCONNECTED);
+        SendEvent(isApplyTeardown ? WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED
+                                  : WIFI_MANAGER_EVENT_STA_DISCONNECTED);
     }
 }
 
@@ -1730,6 +1739,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             }
             break;
         case WIFI_MANAGER_EVENT_STA_DISCONNECTED:
+        case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED:
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
             ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
             InvalidateStaLinkState();  // #517: clear cached RSSI/IP/assocHandle
@@ -1750,6 +1760,11 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 LOG_D("STA reconnect attempt #%d\r\n", pInstance->staReconnectAttempts);
             }
             
+            // #1583: a teardown's own disconnect queues no ERROR (see the
+            // event's comment); the teardown reconnects by itself.
+            if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) {
+                break;
+            }
             SendEvent(WIFI_MANAGER_EVENT_ERROR);
             break;
         case WIFI_MANAGER_EVENT_REINIT:
