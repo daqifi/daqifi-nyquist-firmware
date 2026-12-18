@@ -9740,6 +9740,43 @@ $(PB1567_BIN): test_1567_pb_dio_pairing.c test_framework.h $(PBMASK62_SRC) \
 	  test_1567_pb_dio_pairing.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
+# #1570: CSV rows pair each digital value with its own tick's analog set, by
+# equal stamp, also after a backlog. The REAL tryWriteRow and csv_Encode are
+# spliced verbatim out of csv_encoder.c; the test stubs only the two sample
+# queues, the board configuration, the channel mapping and the stats hooks,
+# and parses the CSV text a client receives. Each splice must end in '}' and
+# stay within a sane size, or the build stops rather than compile a fragment.
+# The producer half the pairing relies on (a tick's set and digital sample
+# share trigStamp; no digital sample without its set) is pinned by the same
+# greps as #1567, so a change there reds this build too.
+CSV1570_BIN := run_1570_tests
+CSV1570_FNS := gen_1570_fns.h
+
+$(CSV1570_BIN): test_1570_csv_dio_pairing.c test_framework.h $(CSV_ENC_SRC) \
+                $(PB1567_STREAMING) $(PB1567_DIO) $(RECIPES)
+	@grep -qF 'pPublicSampleList->Timestamp = trigStamp;' $(PB1567_STREAMING) \
+	  && grep -qF 'tickStamp = trigStamp;   /* #1567: the set is queued */' $(PB1567_STREAMING) \
+	  && [ "`tr -d '\r' < $(PB1567_STREAMING) | grep -c 'tickStamp = trigStamp'`" = 1 ] \
+	  && grep -qF 'streamingSample.Timestamp = tickStamp;' $(PB1567_DIO) \
+	  && grep -qF 'tickStamp != 0u) {' $(PB1567_DIO) \
+	  || { echo "ERROR: #1570 -- a tick's analog set and digital sample are no longer"; \
+	       echo "       both stamped with its trigStamp, or a digital sample can be"; \
+	       echo "       queued without its set (streaming.c / DIO.c). The CSV encoder"; \
+	       echo "       pairs the two by that stamp. Re-derive the test first."; \
+	       exit 1; }
+	@: > $(CSV1570_FNS); \
+	 for f in 'static size_t tryWriteRow(' 'size_t csv_Encode('; do \
+	   tr -d '\r' < $(CSV_ENC_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > $(CSV1570_FNS).part; \
+	   n=`wc -l < $(CSV1570_FNS).part | tr -d ' '`; last=`tail -1 $(CSV1570_FNS).part | tr -d '[:space:]'`; \
+	   if [ "$$n" -lt 30 ] || [ "$$n" -gt 500 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1570 -- could not splice '$$f' out of $(CSV_ENC_SRC) ($$n line(s), ending in '$$last')."; \
+	     rm -f $(CSV1570_FNS) $(CSV1570_FNS).part; exit 1; \
+	   fi; \
+	   cat $(CSV1570_FNS).part >> $(CSV1570_FNS); \
+	 done; rm -f $(CSV1570_FNS).part
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -o $@ test_1570_csv_dio_pairing.c -lm
+
 # #1377 (DIO half): the SD header's digital_port_logged (tag 77). The REAL
 # NanopbSdSession typedef (NanoPB_Encoder.h) and the REAL
 # encode_digital_port_logged() (NanoPB_Encoder.c) are spliced verbatim and
@@ -9869,7 +9906,7 @@ check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_fram
 check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml ../../bootloader/firmware/src/system_config/usbdevice_pic32mz_ef_sk/system_config.h $(RECIPES)
 	@python3 check_1626_dio_enable_boot_latch.py
 
-run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(CSV1570_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9880,6 +9917,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+	./$(CSV1570_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
@@ -10599,7 +10637,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
-	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
+	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS) $(CSV1570_BIN) $(CSV1570_FNS)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
