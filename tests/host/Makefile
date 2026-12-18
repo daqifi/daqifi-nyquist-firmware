@@ -9435,6 +9435,68 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
+# #1567: PB streaming pairs each digital value with its own tick's analog
+# message, also after a backlog. The REAL Nanopb_EncodeStreamingFast and its
+# helpers (encode_streaming_fields, encode_streaming_msg_delimited,
+# encode_dio_standalone), and the STREAMING_MSG_MAX_SIZE
+# block, are spliced verbatim out of NanoPB_Encoder.c and linked with the REAL
+# nanopb and generated DaqifiOutMessage.pb.c; the test stubs only the two
+# sample queues, the board configuration and the stats hooks. Each splice must
+# end in '}' (or ')' for the defs) and stay within a sane size, or the build
+# stops rather than compile a fragment.
+#
+# The test MODELS the producer: a tick stamps its analog set and its digital
+# sample with the same trigStamp, the encoder matches them on that, and a tick
+# whose set is not queued queues no digital sample (tickStamp stays 0 until
+# the push succeeds, and DIO.c skips its push on 0) -- the encoder relies on
+# that to never order the two queues by stamp. The greps below pin all of it,
+# so a change to either stamp or to that gate reds the build instead of
+# leaving the test checking a pairing the firmware no longer makes.
+PB1567_BIN := run_1567_tests
+PB1567_STREAMING := ../../firmware/src/services/streaming.c
+PB1567_DIO := ../../firmware/src/HAL/DIO.c
+PB1567_DEFS := gen_1567_defs.h
+PB1567_FNS := gen_1567_fns.h
+
+$(PB1567_BIN): test_1567_pb_dio_pairing.c test_framework.h $(PBMASK62_SRC) \
+               $(PBMASK62_PB) ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
+               $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+               $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_DIO) $(RECIPES)
+	@grep -qF 'pPublicSampleList->Timestamp = trigStamp;' $(PB1567_STREAMING) \
+	  && grep -qF 'tickStamp = trigStamp;   /* #1567: the set is queued */' $(PB1567_STREAMING) \
+	  && [ "`tr -d '\r' < $(PB1567_STREAMING) | grep -c 'tickStamp = trigStamp'`" = 1 ] \
+	  && tr -d '\r' < $(PB1567_STREAMING) | grep -B1 -F 'tickStamp = trigStamp;   /* #1567: the set is queued */' | grep -qF '} else {' \
+	  && grep -qF 'streamingSample.Timestamp = tickStamp;' $(PB1567_DIO) \
+	  && grep -qF 'tickStamp != 0u) {' $(PB1567_DIO) \
+	  || { echo "ERROR: #1567 -- the analog set and the digital sample of a tick are no"; \
+	       echo "       longer both stamped with that tick's trigStamp (streaming.c:"; \
+	       echo "       'pPublicSampleList->Timestamp = trigStamp;' and 'tickStamp ="; \
+	       echo "       trigStamp;' once, in the queued-set branch; DIO.c:"; \
+	       echo "       'streamingSample.Timestamp = tickStamp;' and no push on 0)."; \
+	       echo "       test_1567_pb_dio_pairing.c models exactly that, and the PB"; \
+	       echo "       encoder pairs the two by it. Re-derive the test first."; \
+	       exit 1; }
+	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PB1567_DEFS)
+	@: > $(PB1567_FNS); \
+	 for f in 'static bool encode_streaming_fields(' 'static size_t encode_streaming_msg_delimited(' 'static bool encode_dio_standalone(' 'size_t Nanopb_EncodeStreamingFast('; do \
+	   tr -d '\r' < $(PBMASK62_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > $(PB1567_FNS).part; \
+	   n=`wc -l < $(PB1567_FNS).part | tr -d ' '`; last=`tail -1 $(PB1567_FNS).part | tr -d '[:space:]'`; \
+	   if [ "$$n" -lt 15 ] || [ "$$n" -gt 400 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1567 -- could not splice '$$f' out of $(PBMASK62_SRC) ($$n line(s), ending in '$$last')."; \
+	     rm -f $(PB1567_FNS) $(PB1567_FNS).part; exit 1; \
+	   fi; \
+	   cat $(PB1567_FNS).part >> $(PB1567_FNS); \
+	 done; rm -f $(PB1567_FNS).part
+	@d=`wc -l < $(PB1567_DEFS) | tr -d ' '`; \
+	 if [ "$$d" -lt 8 ] || [ "$$d" -gt 40 ]; then \
+	   echo "ERROR: #1567 -- the STREAMING_MSG_MAX_SIZE block splice is $$d line(s)."; \
+	   rm -f $(PB1567_DEFS); exit 1; \
+	 fi
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB -I$(PBMASK62_NANOPB) -o $@ \
+	  test_1567_pb_dio_pairing.c $(PBMASK62_PB) \
+	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
+
 # #1377 (DIO half): the SD header's digital_port_logged (tag 77). The REAL
 # NanopbSdSession typedef (NanoPB_Encoder.h) and the REAL
 # encode_digital_port_logged() (NanoPB_Encoder.c) are spliced verbatim and
@@ -9557,7 +9619,7 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_framework.h ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c $(RECIPES)
 	@CC="$(CC)" python3 check_1561_port_write.py
 
-run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9568,6 +9630,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOF
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
 	./$(PWMOFF1547_BIN)
@@ -10279,6 +10342,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)

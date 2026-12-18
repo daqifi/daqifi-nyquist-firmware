@@ -17,6 +17,12 @@
  * real CircularBuffer.c. The encoders, the clock and the three writers are
  * stand-ins; the writers keep the one property that matters, all or nothing.
  *
+ * #1568 (protobuf part): the protobuf encode is bounded by the smallest
+ * active ring's capacity, so protobuf can no longer BUILD a packet a ring
+ * cannot hold. The #1021 rows below therefore run under JSON, which (like
+ * CSV) is still offered the whole buffer and can; the #1568 rows at the end
+ * use a stand-in that packs whole messages, as the protobuf fast path does.
+ *
  * NOT covered: the real encoders, the real transports, and real time.
  * ========================================================================== */
 #include <stdarg.h>
@@ -59,6 +65,9 @@ static uint32_t bufferSize = sizeof gEncoderBuffer;
 
 /* ---- the clock: one vTaskDelay(1) is one tick, and the rings drain -------- */
 static uint32_t gNow, gDrainPerTick, gStopAt;
+/* fw#1573 audit r2: sd_card_manager.c drains its ring in whole 512 B sectors
+ * only. Off by default; the rows that need it set it. */
+static bool     gSdWholeSectors;
 typedef struct { CircularBuf_t ring; uint8_t mem[8192]; uint32_t pool, refused; } Out;
 static Out gUsb, gWifi, gSd;
 
@@ -75,7 +84,11 @@ static void vTaskDelay(TickType_t t)
     gNow += t;
     drain(&gUsb, gDrainPerTick);
     drain(&gWifi, gDrainPerTick);
-    drain(&gSd, gDrainPerTick);
+    drain(&gSd, gSdWholeSectors
+                ? ((gDrainPerTick < CircularBuf_NumBytesAvailable(&gSd.ring)
+                    ? gDrainPerTick : CircularBuf_NumBytesAvailable(&gSd.ring))
+                   / 512u) * 512u
+                : gDrainPerTick);
     if (gStopAt != 0u && gNow >= gStopAt) gCfg.IsEnabled = false;
 }
 static TickType_t xTaskGetTickCount(void) { return gNow; }
@@ -99,10 +112,25 @@ static uint32_t StreamingBufferPool_SdCircularSize(void) { return gSd.pool; }
 /* ---- the encoders: the next message, cut to the room it is offered -------- */
 static uint32_t gMsg[8], gMsgs, gNext;
 static bool     gStopInEncoder;
-static bool AInSampleList_IsEmpty(void)        { return gNext >= gMsgs; }
+/* #1568: a backlog of gPackLeft messages of gPackSize bytes, packed WHOLE
+ * into the room offered, as the protobuf fast path does. gMaxRoom is the most
+ * room any encode was offered. */
+static uint32_t gPackSize, gPackLeft;
+static size_t   gMaxRoom;
+static bool AInSampleList_IsEmpty(void)        { return gNext >= gMsgs && gPackLeft == 0; }
 static bool DIOSampleList_IsEmpty(int *unused) { (void)unused; return true; }
 static size_t encode(uint8_t *out, size_t room)
 {
+    if (room > gMaxRoom) gMaxRoom = room;
+    if (gPackLeft != 0u) {
+        size_t k = room / gPackSize, b;
+        if (k > gPackLeft) k = gPackLeft;
+        gPackLeft -= (uint32_t)k;
+        b = k * gPackSize;
+        if (room > sizeof gEncoderBuffer) return b;   /* never written past */
+        memset(out, 0x5A, b);
+        return b;
+    }
     size_t n = gMsg[gNext++];
     if (n > room) n = room;         /* the real ones fill the room they get */
     memset(out, (int)gNext, n);
@@ -112,7 +140,10 @@ static size_t encode(uint8_t *out, size_t room)
 #define csv_Encode(d, f, out, room)                 encode(out, room)
 #define Json_Encode(d, f, out, room)                encode(out, room)
 #define Nanopb_EncodeStreamingFast(d, f, out, room) encode(out, room)
-static bool Streaming_EncodingIsCsv(int e)     { (void)e; return false; }
+static bool gCsv;
+static bool Streaming_EncodingIsCsv(int e)     { (void)e; return gCsv; }
+/* streaming.c: does this session stream the digital port (frozen at START) */
+static bool gChannelMappingDio;
 
 /* ---- the rest ------------------------------------------------------------- */
 static uint32_t gLogged[LOG_BITS], gTimeoutLogs;
@@ -178,13 +209,19 @@ static void arrange(StreamingInterface iface)
     ring_init(&gUsb, USB_CAP);
     ring_init(&gWifi, WIFI_CAP);
     ring_init(&gSd, SD_CAP);
-    gCfg = (StreamingRuntimeConfig){ true, iface, Streaming_ProtoBuffer };
+    /* JSON: it can still build a packet larger than a ring (see the top). */
+    gCfg = (StreamingRuntimeConfig){ true, iface, Streaming_Json };
+    gCsv = false;
+    gChannelMappingDio = false;
+    gPackSize = gPackLeft = 0;
+    gMaxRoom = 0;
     memset(&gStreamStats, 0, sizeof gStreamStats);
     memset(gLogged, 0, sizeof gLogged);
     gUndeliverable[0] = '\0';
     gQuesBits = gSdDropped = gAbandoned = gTimeoutLogs = 0;
     gNow = 5000;
     gDrainPerTick = gStopAt = 0;
+    gSdWholeSectors = false;
     gStopInEncoder = false;
     gMsgs = gNext = 0;
     /* The session latch, as streaming.c sets it at START: SD logging on, in
@@ -445,6 +482,164 @@ TEST(an_unknown_capacity_condemns_nothing)
     ASSERT_EQ(queued(&gUsb), 1000);
 }
 
+/* ---- #1568: the protobuf encode is bounded by the smallest ring ------------- */
+/* 80 messages of 19 B: one analog channel and a digital value per tick, after
+ * an 80 ms stall at 1 kHz -- 1,520 B, more than a 1,400 B WiFi ring. */
+enum { PB_MSG = 19, PB_BACKLOG = 80 };
+static void backlog(uint32_t n) { gPackSize = PB_MSG; gPackLeft = n; }
+
+TEST(a_protobuf_backlog_larger_than_the_ring_is_bounded_not_dropped)
+{
+    size_t first, second;
+    arrange(StreamingInterface_WiFi);
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    backlog(PB_BACKLOG);
+    first = one_batch(false);
+    ASSERT_TRUE(first > 0 && first <= WIFI_CAP);       /* main: 1,520, dropped */
+    ASSERT_EQ(first % PB_MSG, 0);                      /* whole messages */
+    ASSERT_EQ(dropped(), 0);
+    ASSERT_EQ(gLogged[LOG_SESSION_XPORT_UNDELIVERABLE], 0);
+    ASSERT_EQ(queued(&gWifi), first);
+    ASSERT_TRUE(gPackLeft > 0);                        /* the rest waits */
+    drain(&gWifi, WIFI_CAP);
+    second = one_batch(false);
+    ASSERT_EQ(first + second, PB_BACKLOG * PB_MSG);    /* every message */
+    ASSERT_EQ(gPackLeft, 0);
+    ASSERT_EQ(dropped(), 0);
+}
+
+TEST(json_and_csv_are_not_bounded_and_stay_open_on_1568)
+{
+    for (int csv = 0; csv <= 1; csv++) {
+        arrange(StreamingInterface_WiFi);
+        gCsv = (csv != 0);
+        if (gCsv) {
+            /* CSV as the firmware sees it: not Streaming_Json, and
+             * Streaming_EncodingIsCsv() says so -- so the JSON test alone
+             * does not exclude it. */
+            gCfg.Encoding = 99;
+        }
+        backlog(PB_BACKLOG);
+        ASSERT_EQ(one_batch(false), PB_BACKLOG * PB_MSG);
+        ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);    /* the whole buffer */
+        ASSERT_EQ(dropped(), PB_BACKLOG * PB_MSG);     /* #1021: given up */
+        ASSERT_EQ(gLogged[LOG_SESSION_XPORT_UNDELIVERABLE], 1);
+    }
+}
+
+/* #1567: the fast path pairs each digital sample by stamp, so a session
+ * streaming the digital port is bounded like any other (fw#1573 excluded it
+ * while pairing was positional). This is fw#1571 audit r2's case: an 80-tick
+ * paired backlog of 1,520 B on a 1,400 B WiFi ring, once refused whole. */
+TEST(a_session_streaming_the_digital_port_is_bounded_once_pairing_is_by_stamp)
+{
+    size_t first, second;
+    arrange(StreamingInterface_WiFi);
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    gChannelMappingDio = true;
+    backlog(PB_BACKLOG);
+    first = one_batch(false);
+    ASSERT_TRUE(first > 0 && first <= WIFI_CAP);
+    ASSERT_EQ(dropped(), 0);
+    drain(&gWifi, WIFI_CAP);
+    second = one_batch(false);
+    ASSERT_EQ(first + second, PB_BACKLOG * PB_MSG);    /* every message */
+    ASSERT_EQ(dropped(), 0);
+}
+
+TEST(a_ring_below_the_1024_floor_is_not_used_as_the_bound)
+{
+    arrange(StreamingInterface_WiFi);
+    ring_init(&gWifi, 512);                            /* below MIN_ROOM */
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    backlog(PB_BACKLOG);
+    ASSERT_EQ(gMaxRoom, 0);
+    ASSERT_EQ(one_batch(false), PB_BACKLOG * PB_MSG);
+    ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);        /* unbounded, as before */
+    ASSERT_EQ(dropped(), PB_BACKLOG * PB_MSG);
+}
+
+TEST(a_ring_larger_than_the_encoder_buffer_never_widens_the_room)
+{
+    arrange(StreamingInterface_USB);
+    ring_init(&gUsb, sizeof gEncoderBuffer);           /* 8 KB really */
+    gUsb.pool = 4u * sizeof gEncoderBuffer;            /* reported 32 KB */
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    backlog(1000);
+    (void)one_batch(false);
+    ASSERT_TRUE(gMaxRoom <= sizeof gEncoderBuffer);
+    ASSERT_EQ(dropped(), 0);
+}
+
+/* fw#1573 audits r2, r3: a session that writes the SD ring is not bounded.
+ * The SD manager drains whole sectors only (a sub-sector tail stays while the
+ * encoder waits), and an iteration finding under 128 B free sheds its batch;
+ * splitting a backlog one write used to hold would lose data there. The r3
+ * case: a 4,096 B ring with 510 B left in it and 350 messages of 10 B -- main
+ * writes all 3,500 B at once into the 3,586 B free. */
+TEST(a_session_writing_sd_is_not_bounded_and_keeps_main_behaviour)
+{
+    const StreamingInterface ifs[] = { StreamingInterface_SD,
+                                       StreamingInterface_UsbAndSd };
+    for (int i = 0; i < 2; i++) {
+        arrange(ifs[i]);
+        ring_init(&gSd, 4096u);
+        gCfg.Encoding = Streaming_ProtoBuffer;
+        gSdWholeSectors = true;
+        fill(&gSd, 510u);
+        gPackSize = 10u; gPackLeft = 350u;
+        ASSERT_EQ(one_batch(true), 3500u);
+        ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);    /* the whole buffer */
+        ASSERT_EQ(gPackLeft, 0);
+        ASSERT_EQ(queued(&gSd), 510u + 3500u);         /* one write, no loss */
+        ASSERT_EQ(dropped(), 0);
+    }
+}
+
+/* SD logging beside USB: the session latch alone excludes it, so a ring
+ * momentarily under 128 B free (hasSD false) does not switch the bound on. */
+TEST(sd_logging_beside_usb_is_not_bounded_even_when_sd_is_full)
+{
+    arrange(StreamingInterface_USB);
+    ring_init(&gUsb, 2048u);
+    gSdExpectedThisSession = true;
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    fill(&gSd, SD_CAP - 64u);                          /* hasSD false */
+    backlog(PB_BACKLOG);
+    (void)one_batch(true);
+    ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);
+}
+
+/* The SD interfaces alone exclude it too: latch off, ring momentarily under
+ * 128 B free (hasSD false), so only the interface says SD is in the session. */
+TEST(an_sd_interface_is_not_bounded_even_with_the_latch_off)
+{
+    const StreamingInterface ifs[] = { StreamingInterface_SD,
+                                       StreamingInterface_UsbAndSd };
+    for (int i = 0; i < 2; i++) {
+        arrange(ifs[i]);
+        gSdExpectedThisSession = false;
+        gCfg.Encoding = Streaming_ProtoBuffer;
+        fill(&gSd, SD_CAP - 64u);                      /* hasSD false */
+        backlog(PB_BACKLOG);
+        (void)one_batch(true);
+        ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);
+    }
+}
+
+/* And the live hasSD alone: SD logging switched on after START, so the latch
+ * is off on a USB session but this iteration writes SD. */
+TEST(a_live_sd_write_is_not_bounded_with_the_latch_off)
+{
+    arrange(StreamingInterface_USB);
+    ring_init(&gUsb, 2048u);
+    gSdExpectedThisSession = false;
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    backlog(PB_BACKLOG);
+    (void)one_batch(true);                             /* hasSD true */
+    ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);
+}
+
 int main(void)
 {
     printf("\n== #1021: a packet no ring can hold ==\n");
@@ -460,5 +655,15 @@ int main(void)
     RUN(a_usb_refusal_beside_sd_is_booked_after_sd_and_never_waits);
     RUN(a_busy_second_ring_still_counts_as_the_smallest);
     RUN(an_unknown_capacity_condemns_nothing);
+    printf("\n== #1568: the protobuf encode is bounded by the smallest ring ==\n");
+    RUN(a_protobuf_backlog_larger_than_the_ring_is_bounded_not_dropped);
+    RUN(json_and_csv_are_not_bounded_and_stay_open_on_1568);
+    RUN(a_session_streaming_the_digital_port_is_bounded_once_pairing_is_by_stamp);
+    RUN(a_ring_below_the_1024_floor_is_not_used_as_the_bound);
+    RUN(a_ring_larger_than_the_encoder_buffer_never_widens_the_room);
+    RUN(a_session_writing_sd_is_not_bounded_and_keeps_main_behaviour);
+    RUN(sd_logging_beside_usb_is_not_bounded_even_when_sd_is_full);
+    RUN(an_sd_interface_is_not_bounded_even_with_the_latch_off);
+    RUN(a_live_sd_write_is_not_bounded_with_the_latch_off);
     return TEST_SUMMARY();
 }

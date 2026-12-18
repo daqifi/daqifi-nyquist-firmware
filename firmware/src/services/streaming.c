@@ -1317,6 +1317,17 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * SFRs, none of which re-partition tears down. */
             gDeferredTaskInCritical = 1;
             __asm__ __volatile__ ("" ::: "memory");
+            /* #1567: this tick's stamp for its digital sample, set only once
+             * the tick's analog set is QUEUED. A tick is queued whole or not at
+             * all: while this stays 0 (streaming off, pool exhausted, priming
+             * suppressed, or the push refused) DIO_StreamingTrigger queues no
+             * digital sample, so every queued digital sample has its set queued
+             * ahead of it and the PB encoder pairs the two by stamp without
+             * ever ordering them by stamp (NanoPB_Encoder.c). The pool-exhausted
+             * path already skipped DIO_StreamingTrigger altogether; the dropped
+             * tick is booked once, in queueDroppedSamples. Declared ahead of the
+             * goto below, which jumps past trigStamp's initialiser. */
+            uint32_t tickStamp = 0u;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
             }
@@ -1800,6 +1811,7 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 AInSampleList_FreeToPool(pPublicSampleList);  // Use pool!
                 Streaming_UpdateFlowWindow(true);
             } else {
+                tickStamp = trigStamp;   /* #1567: the set is queued */
                 taskENTER_CRITICAL();
                 gStreamStats.totalSamplesStreamed++;
                 /* #814: publish the rail state for THIS delivered sample.
@@ -1897,7 +1909,8 @@ pool_done:
                         ChannelScanFreqDivCount++;
                     }
                 }
-                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples);
+                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,
+                                     tickStamp);
                 DioProbe_PulseEnd(4);
             }
 
@@ -4465,6 +4478,10 @@ void streaming_Task(void) {
         // an undeliverable first message is dropped at once with a diagnostic
         // instead of stalling the encoder for 10 s first, and ADDITIONAL
         // messages are bounded so they can never build one.
+        // #1568 then bounds the PROTOBUF encode by the ring too: it has no
+        // full-capacity test to protect, so for protobuf the "cannot be
+        // bounded away" above no longer holds -- see the #1568 block below.
+        // CSV and JSON keep the whole buffer.
         size_t batchXportFree = bufferSize;
         /* #1021: each active ring's capacity, computed once. Read here rather
          * than at the four places that want one, because the write sites below
@@ -4519,6 +4536,16 @@ void streaming_Task(void) {
          * must not shrink. */
         size_t sdHdrReserve = (hasSD && gSdFirstFileHeaderPending)
                             ? (size_t)gSdHeaderLen : 0u;
+        /* #1568: whether this session writes the SD ring. The #1568 bound
+         * below is not applied when it does (fw#1573 audits r2, r3): the SD
+         * manager drains whole 512 B sectors only, and an iteration that
+         * finds under 128 B free sheds its batch (hasSD above), so splitting
+         * a backlog that one write used to hold can strand a tail or shed the
+         * remainder. The latch and the interfaces as well as hasSD, so a
+         * momentarily full SD ring does not switch the exclusion off. */
+        bool sdSession = hasSD || gSdExpectedThisSession ||
+            pRunTimeStreamConf->ActiveInterface == StreamingInterface_SD ||
+            pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd;
         packetSize = 0;
         /* #1390: a new packet -- see Streaming_BookAbandonedPacket. It holds
          * stamps until iter_done, so the wrap horizon must not move. */
@@ -4584,6 +4611,50 @@ void streaming_Task(void) {
                 sdSize >= sdHdrReserve + STREAMING_BATCH_MIN_ROOM &&
                 sdSize - sdHdrReserve < encRoom) {
                 encRoom = sdSize - sdHdrReserve;
+            }
+            /* #1568 (protobuf part): bound the protobuf encode by the smallest
+             * active ring's capacity, so a backlog can never build a packet
+             * that ring can never hold. The fast path fills whatever room it
+             * gets, so at batchIdx == 0 -- handed the WHOLE encoder buffer
+             * above -- a queue backlog used to come back as one packet larger
+             * than a small ring (WiFi can be 1,400 B), which #1021 then gives
+             * up whole: every sample in it lost. Bounded, the encoder stops at
+             * the cap and the rest stays queued for the next batch.
+             *
+             * Protobuf only, matching the dispatch below (neither CSV nor
+             * JSON): those two judge "this row can never fit" only on a call
+             * offered the full buffer (the #164/#961/#978 tests named above),
+             * so bounding them would switch that test off. They stay open on
+             * #1568.
+             *
+             * Only when the cap is at least STREAMING_BATCH_MIN_ROOM: the fast
+             * path emits nothing while less than one STREAMING_MSG_MAX_SIZE
+             * message fits (NanoPB_Encoder.c), and the 1,024 B floor is the
+             * room the batchIdx > 0 path already relies on for one message.
+             * A cap below it (or 0, the "Pool too small" case) leaves the room
+             * as it was. And only when it is smaller than the room: a ring
+             * larger than the encoder buffer must not widen the room past it.
+             *
+             * Not limited to batchIdx == 0, because it changes nothing later:
+             * there the ringRoom cap below is cap - packetSize, never above
+             * this one.
+             *
+             * A session streaming the digital port is bounded too: the fast
+             * path pairs each digital sample with the analog set carrying its
+             * stamp (#1567), so a backlog split over several calls keeps every
+             * pair. (fw#1573 excluded such sessions while the fast path still
+             * attached one digital sample per call to that call's first
+             * message; #1567 lifted that condition.)
+             *
+             * And only when the session does not write the SD ring
+             * (sdSession above): there #1568 stays open, as for CSV and
+             * JSON. */
+            if (!Streaming_EncodingIsCsv(pRunTimeStreamConf->Encoding) &&
+                pRunTimeStreamConf->Encoding != Streaming_Json &&
+                !sdSession &&
+                batchXportCap >= STREAMING_BATCH_MIN_ROOM &&
+                batchXportCap < encRoom) {
+                encRoom = batchXportCap;
             }
             if (batchIdx > 0) {
                 if (encRoom < STREAMING_BATCH_MIN_ROOM) {
