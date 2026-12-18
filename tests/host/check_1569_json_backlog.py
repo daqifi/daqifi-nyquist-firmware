@@ -13,7 +13,9 @@ shape of streaming.c's batch loop (at most STREAMING_BATCH_MAX calls a pass,
 none after the first once less than STREAMING_BATCH_MIN_ROOM is left; both
 read out of streaming.c). The output is parsed as a stream of JSON objects,
 the way daqifi-core's SD log reader does, with every repeated key reported,
-and compared tick by tick.
+and compared tick by tick. Every object must carry ONE sample with its own
+"ts": an analog set ("ts", "ai") or a digital sample ("ts", and a "di" of one
+element aged 0), never both (audit rounds 1-7).
 
 The only text cut out of Json_Encode is the switch cases for fields the
 streaming path never asks for (IP and MAC address, host name, SSID, TCP port,
@@ -31,7 +33,8 @@ goes where):
              values, and no object with a repeated key
   digital    the same with the digital port on: every analog sample set
              once and every digital sample once, no repeated key, and every
-             digital sample timed (object "ts" minus its age) at its own tick
+             digital sample timed (object "ts" minus its age) at its own tick,
+             in an object of its own
   tight      the port on, the smallest encoder buffer the firmware allows
              (ENCODER_BUFFER_MIN, read from StreamingBufferPool.h), so a
              wake makes one encoder call, and ONE wake per tick, as the
@@ -55,11 +58,15 @@ goes where):
   race       the port on, and the next tick lands just after the encoder
              finds the analog queue empty, as the higher-priority producer
              can (audit round 5): every set once, every digital sample timed
-  stale      tick 0's set is queued with its digital sample already sent (as
-             the DIO deferral leaves it), so a call asks for no digital data,
+  stale      tick 0's set is queued with no digital sample (as the DIO
+             deferral used to leave it), so a call asks for no digital data,
              and each next tick lands just after the encoder pops a set
-             (audit round 6). Every later digital sample must still ride with
-             its own set
+             (audit round 6)
+  crowded    the port on, a buffer an analog set fits only alone (one set's
+             object and one digital sample's do not fit together), one wake
+             per tick, CROWD_TICKS ticks: the digital queue must not overflow
+             (audit round 7: one digital sample got out per two wakes). The
+             analog backlog may grow here, as it does on main
 
 Every session runs the digital queue at its real depth (MAX_DIO_SAMPLE_COUNT,
 read from DIOConfig.h), and a sample it would have dropped fails the session.
@@ -87,6 +94,8 @@ TICKS = 60
 BACKLOG = 40
 TIGHT_BACKLOG = 2
 OVERSIZE_BUF = 120   # under one analog set's object (143 B) with no digital element
+CROWD_BUF = 170      # one set's object (143-144 B) alone, or two digital objects (~56 B)
+CROWD_TICKS = 600    # one digital sample per two wakes overflows a 256-deep queue by ~512
 
 PARTS = (
     ('the closer defines', r'^#define JSON_OBJ_CLOSE .*?^#define JSON_TS_FIELD_MAX_LEN[^\n]*\n'),
@@ -175,8 +184,9 @@ static unsigned dHead, dLen;
 static bool raceArm, popArm;
 static unsigned nextK;
 static void tick(unsigned k);
+static unsigned ticks = TICKS;  /* "crowded": CROWD_TICKS */
 static void land(bool *arm) {
-    if (*arm && nextK < TICKS) { *arm = false; tick(nextK++); }
+    if (*arm && nextK < ticks) { *arm = false; tick(nextK++); }
 }
 static bool AInSampleList_PeekFront(AInPublicSampleList_t **p) {
     if (!aLen) { *p = NULL; land(&raceArm); return false; }
@@ -190,6 +200,7 @@ static uint32_t AInSampleList_Size(void) {
     if (!n) land(&raceArm);
     return n; }
 static bool DIOSampleList_IsEmpty(DIOSampleList *l) { (void)l; return dLen == 0; }
+static size_t DIOSampleList_Size(DIOSampleList *l) { (void)l; return dLen; }
 static bool DIOSampleList_PeekFront(DIOSampleList *l, DIOSample *s) {
     (void)l; if (!dLen) return false; *s = dq[dHead]; return true; }
 static bool DIOSampleList_PopFront(DIOSampleList *l, DIOSample *s) {
@@ -253,31 +264,35 @@ int main(int argc, char **argv) {
     const bool steady = !strcmp(argv[1], "steady");
     const bool tight = !strcmp(argv[1], "tight");
     const bool oversize = !strcmp(argv[1], "oversize");
+    const bool crowded = !strcmp(argv[1], "crowded");
     if (!strcmp(argv[1], "invalid")) invalidEvery = 7;
     if (!strcmp(argv[1], "dioonly")) emptySets = true;
-    dioOn = !strcmp(argv[1], "digital") || tight || oversize || invalidEvery || emptySets;
+    dioOn = !strcmp(argv[1], "digital") || tight || oversize || crowded
+            || invalidEvery || emptySets;
     if (tight) encBuf = ENCODER_BUFFER_MIN;
     if (oversize) encBuf = OVERSIZE_BUF;
+    if (crowded) { encBuf = CROWD_BUF; ticks = CROWD_TICKS; }
     unsigned k = 0;
     const bool stale = !strcmp(argv[1], "stale");
     if (stale) tick0Sent = true;
     const bool race = !strcmp(argv[1], "race") || stale;
-    if (!steady && !oversize && !race) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
+    if (!steady && !oversize && !crowded && !race)
+        for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
     if (race) {
         dioOn = true;
-        while (nextK < TICKS) {
+        while (nextK < ticks) {
             if (!aLen) tick(nextK++);
             if (stale) popArm = true; else raceArm = true;
             pass();
         }
-        k = TICKS;
+        k = ticks;
     }
-    for (; k < TICKS; k++) { tick(k); pass(); }
+    for (; k < ticks; k++) { tick(k); pass(); }
     const unsigned grew = aLen, dgrew = dLen;
-    for (int i = 0; i < 1000 && (aLen || dLen); i++) pass();
+    for (int i = 0; i < 2000 && (aLen || dLen); i++) pass();
     fwrite(out, 1, outLen, stdout);
-    fprintf(stderr, "%u %u %u %u %u %u %u\n", deepest, aLen, dLen, lostReported, grew,
-            dgrew, dioDropped);
+    fprintf(stderr, "%u %u %u %u %u %u %u %u\n", deepest, aLen, dLen, lostReported, grew,
+            dgrew, dioDropped, ticks);
     return 0;
 }
 '''
@@ -363,7 +378,8 @@ def build(src, tmp):
     c, exe = os.path.join(tmp, 'uut.c'), os.path.join(tmp, 'uut')
     with open(c, 'w') as f:
         f.write(depth + '#define BACKLOG %du\n#define TICKS %du\n#define TIGHT_BACKLOG %du\n'
-                '#define OVERSIZE_BUF %du\n' % (BACKLOG, TICKS, TIGHT_BACKLOG, OVERSIZE_BUF)
+                '#define OVERSIZE_BUF %du\n#define CROWD_BUF %du\n#define CROWD_TICKS %du\n'
+                % (BACKLOG, TICKS, TIGHT_BACKLOG, OVERSIZE_BUF, CROWD_BUF, CROWD_TICKS)
                 + PRE + defs + code + MAIN)
     r = subprocess.run([os.environ.get('CC', 'gcc'), '-std=c11', '-Wall',
                         '-Wno-unused-function', '-Wno-unused-variable',
@@ -421,13 +437,16 @@ def steady_text(k):
 
 def judge(kind, raw, tail):
     """'' when the session is right, else what is wrong."""
-    deepest, aleft, dleft, lost, grew, dgrew, ddrop = (int(x) for x in tail.split())
+    deepest, aleft, dleft, lost, grew, dgrew, ddrop, nticks = (int(x) for x in tail.split())
     if ddrop:
         return ('%d digital samples dropped at the real queue depth: the digital '
                 'queue is not drained' % ddrop)
     if kind == 'oversize' and dgrew > 1:
         return ('one wake per tick left %d digital samples queued after %d ticks: '
-                'the digital queue builds up until it drops' % (dgrew, TICKS))
+                'the digital queue builds up until it drops' % (dgrew, nticks))
+    if kind == 'oversize' and grew > 1:
+        return ('one wake per tick left %d analog sets queued after %d ticks: '
+                'oversized sets are not dropped as they arrive' % (grew, nticks))
     if kind == 'tight' and grew:
         return ('one wake per tick left %d analog sample sets queued after %d '
                 'ticks, from %d: a backlog that does not drain grows with every '
@@ -439,9 +458,9 @@ def judge(kind, raw, tail):
     if aleft or dleft:
         return '%d analog and %d digital samples never encoded' % (aleft, dleft)
     if kind == 'oversize':
-        if lost != TICKS:
+        if lost != nticks:
             return ('%d samples reported lost; every one of the %d sets is too '
-                    'big for the buffer' % (lost, TICKS))
+                    'big for the buffer' % (lost, nticks))
     elif lost:
         return '%d samples reported lost' % lost
     try:
@@ -455,46 +474,45 @@ def judge(kind, raw, tail):
                 'only the last' % (len(dup), len(objs), n, ', '.join(d)))
     got = [(o['ts'], o['ai']) for o, _t, _d in objs if 'ai' in o]
     want = [(ts(k), [{'ch': j, 'val': val(k, j)} for j in range(NCH)])
-            for k in range(TICKS)
+            for k in range(nticks)
             if kind == 'invalid' and k % 7 != 3 or kind not in ('invalid', 'oversize', 'dioonly')]
     if got != want:
         miss = [w[0] for w in want if w not in got]
         return ('%d analog sample sets parsed, %d sent; first missing or wrong at '
                 'ts %s' % (len(got), len(want), miss[0] if miss else '?'))
     if kind == 'steady':
-        want_text = ''.join(steady_text(k) for k in range(TICKS)).encode('ascii')
+        want_text = ''.join(steady_text(k) for k in range(nticks)).encode('ascii')
         if raw != want_text:
             n = next(i for i in range(min(len(raw), len(want_text)) + 1)
                      if raw[i:i + 1] != want_text[i:i + 1])
             return ('the no-backlog bytes changed, first at byte %d: %r, not %r'
                     % (n, raw[n:n + 24], want_text[n:n + 24]))
-    if kind in ('digital', 'tight', 'oversize', 'invalid', 'dioonly', 'race', 'stale'):
+    if kind in ('digital', 'tight', 'oversize', 'invalid', 'dioonly', 'race', 'stale',
+                'crowded'):
         vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
-        sent = [k for k in range(TICKS) if not (kind == 'stale' and k == 0)]
+        sent = [k for k in range(nticks) if not (kind == 'stale' and k == 0)]
         if vals != sorted(dio(k) for k in sent):
             return '%d digital samples parsed, %d sent' % (len(vals), len(sent))
         # A "di" element's "ts" is an age; a client times it as the object's
         # "ts" minus that age. Every digital sample must come out at the tick
         # that produced it (each tick's value is distinct).
-        when = {dio(k): ts(k) for k in range(TICKS)}
+        when = {dio(k): ts(k) for k in range(nticks)}
         bad = [(o['ts'] - e['ts'], e['val']) for o, _t, _d in objs
                for e in o.get('di', []) if o['ts'] - e['ts'] != when[e['val']]]
         if bad:
             t, v = bad[0]
             return ('%d digital samples time out wrong (object ts - age); first: '
                     'at %d, sampled at %d' % (len(bad), t, when[v]))
-        # And each rides in the object that carries its own tick's set, when
-        # that set is sent (#1567's pairing). A sample left behind its set
-        # goes out later in a digital-only object -- timed right, but only
-        # once the analog queue runs empty, which under a sustained backlog is
-        # never, until the digital queue overflows.
-        home = {o['ts']: n for n, (o, _t, _d) in enumerate(objs) if 'ai' in o}
-        split = [o['ts'] - e['ts'] for n, (o, _t, _d) in enumerate(objs)
-                 for e in o.get('di', [])
-                 if home.get(o['ts'] - e['ts'], n) != n]
-        if split:
-            return ('%d digital samples went out apart from their own set\'s '
-                    'object; first: sampled at %d' % (len(split), split[0]))
+    # One sample per object, with its own "ts": an analog set, or a digital
+    # sample aged 0 (#1569: no object pairs a set with a digital sample).
+    for n, (o, t, _d) in enumerate(objs):
+        di = o.get('di')
+        if 'ai' in o and di is None:
+            continue
+        if di is not None and 'ai' not in o and len(di) == 1 and di[0]['ts'] == 0:
+            continue
+        return ('object %d is not one analog set or one digital sample of its own: '
+                '%r' % (n, t[:120]))
     return ''
 
 
@@ -505,7 +523,7 @@ def check(src):
         if not os.path.isabs(exe):
             return exe
         for kind in ('steady', 'backlog', 'digital', 'tight', 'oversize', 'invalid',
-                     'dioonly', 'race', 'stale'):
+                     'dioonly', 'race', 'stale', 'crowded'):
             r = subprocess.run([exe, kind], capture_output=True, timeout=60)
             if r.returncode:
                 return '%s: the program failed (%d)' % (kind, r.returncode)
@@ -530,30 +548,33 @@ MUTANTS = (
     ('a sample set carries the next one\'s timestamp',
      '                            pPublicSampleList->Timestamp);',
      '                            pPublicSampleList->Timestamp + 37u);'),
-    ('digital ages measured from the trigger stamp',
-     '                    diRef - data.Timestamp,',
-     '                    trigStamp - data.Timestamp,'),
-    ('a digital sample of a later set rides with this one',
-     '                if (data.Timestamp != diRef) {',
-     '                if (0) {'),
-    ('round 6: every object uses the caller\'s flags',
-     '        NanopbFlagsArray now = base;\n        if (AInSampleList_Size() > 0u) {',
+    ('pairing: every object asks for both kinds, as the caller did',
+     '        NanopbFlagsArray now = base;\n        if (analog) {',
      '        NanopbFlagsArray now = *fields;\n        if (0) {'),
-    ('both queues empty: an object is written anyway',
-     '            break;          /* both queues empty: nothing for an object */',
-     '            ;'),
-    ('round 5: a digital-only object takes the sample of a set landed meanwhile',
-     '                        && pLanded->Timestamp == data.Timestamp) {',
-     '                        && 0) {'),
-    ('round 4: an invalid set does not end its object',
-     '                 * the call the way the Qodo note above warns of. */\n                break;',
-     '                 * the call the way the Qodo note above warns of. */\n                continue;'),
-    ('round 4: the run ends at an object that consumed a set but wrote nothing',
+    ('two digital samples in one object',
+     '                break;      /* #1569: one digital sample per object */',
+     '                ;'),
+    ('digital ages measured from the trigger stamp',
+     '                    diStamp - data.Timestamp,',
+     '                    trigStamp - data.Timestamp,'),
+    ('a digital object is stamped with the trigger stamp',
+     '                        diStamp);     /* #1569: the sample\'s own, see diStamp */',
+     '                        trigStamp);'),
+    ('round 4: an object that consumed a set but wrote nothing blocks its kind',
      '        if (n == 0 && !jsonSetConsumed) {',
      '        if (n == 0) {'),
-    ('a set-less object is stamped with the trigger stamp',
-     '                    diRef);',
-     '                    trigStamp);'),
+    ('round 7: a blocked set ends the call for digital samples too',
+     '                analogBlocked = true;\n',
+     '                analogBlocked = digitalBlocked = true;\n'),
+    ('round 7: a set blocked behind sets starts the next call',
+     '                if (digitalAhead) {',
+     '                if (1) {'),
+    ('round 3: a set blocked behind digital objects never gets the whole buffer',
+     '                    jsonDioDeferred = true;     /* start the next call with it */',
+     '                    ;'),
+    ('every call starts with a set',
+     '    bool analogNext = jsonDioDeferred;',
+     '    bool analogNext = true;'),
     ('a digital sample is not consumed',
      '            if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;',
      '            if (!DIOSampleList_PeekFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;'),

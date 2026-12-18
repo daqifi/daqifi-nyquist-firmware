@@ -10587,7 +10587,8 @@ check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
 .PHONY: check-1569-json-backlog
 check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c \
                          ../../firmware/src/services/streaming.c \
-                         ../../firmware/src/Util/StreamingBufferPool.h $(RECIPES)
+                         ../../firmware/src/Util/StreamingBufferPool.h \
+                         ../../firmware/src/state/board/DIOConfig.h $(RECIPES)
 	@python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c >/dev/null \
 	  || { python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c; exit 1; }
 	@python3 check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c
