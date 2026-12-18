@@ -380,7 +380,9 @@ static volatile TickType_t gApplyInProgressDeadlineTick = 0;
 // between, so a callback preempted across an abandon cannot undo it.
 //
 // Writers: StaEventCallback on WDRV_WINC_Tasks (open, close), app_WifiTask
-// (attempt, abandon) and STATS:CLEar on a SCPI task (clear).  So not one
+// (attempt; abandon at the start and end of DEINIT) and a SCPI task (abandon
+// at APPLY; clear at STATS:CLEar).  The WINC task runs below app_WifiTask
+// (priority 1 vs 2), so a callback can be preempted mid-decision.  So not one
 // writer task: every read-modify-write runs in a critical section, and the
 // reader copies the counters in one.  Zeroed in wifi_manager_BootInit
 // (#409) and by STATS:CLEar; NOT at stream START (device health, like the
@@ -2665,6 +2667,11 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
 
             break;
         case WIFI_MANAGER_EVENT_DEINIT:
+            // #1580: a restart, not a recovery (standby, reboot, hard reset).
+            // Abandoned FIRST, before anything here can yield: a CONNECTED
+            // callback preempted after reading the generation then fails
+            // its close instead of counting a reconnect mid-reset.
+            StaLinkEpisodeAbandon();
             if (GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {
                 //If WiFi firmware update is running and again initialized, then deinit WiFi firmware update
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY);
@@ -2711,8 +2718,9 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 WDRV_WINC_GPIOResetAssert();         // RESET_N LOW
                 LOG_I("WiFi: WINC held in deep power-down (CHIP_EN low)");
             }
-            // #1580: a restart, not a recovery (standby, reboot, hard reset).
-            // After the driver is closed, so no callback follows it.
+            // #1580: and again LAST. Closing the driver does not stop a
+            // callback that was already running; one that opened an episode
+            // during the yields above must not leave it open.
             StaLinkEpisodeAbandon();
             break;
         case WIFI_MANAGER_EVENT_UDP_SOCKET_CONNECTED:
