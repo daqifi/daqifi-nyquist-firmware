@@ -123,9 +123,12 @@ static bool SendEvent(wifi_manager_event_t e) {
 /* Critical-section stub. A test can make another task (app_WifiTask) run
  * just before the section is taken: g_preempt is called once, there. */
 static void (*g_preempt)(void);
+static int g_preempt_skip;   /* outermost sections to let pass before firing */
 static int g_cs_depth;
 static void cs_enter(void) {
-    if (g_cs_depth == 0 && g_preempt != NULL) {
+    if (g_cs_depth == 0 && g_preempt != NULL && g_preempt_skip > 0) {
+        g_preempt_skip--;
+    } else if (g_cs_depth == 0 && g_preempt != NULL) {
         void (*f)(void) = g_preempt;
         g_preempt = NULL;
         f();
@@ -157,6 +160,7 @@ static void reset(bool staStarted) {
     g_disc_event = WIFI_MANAGER_EVENT_STA_CONNECTED;   /* none yet */
     g_now = 10000;
     g_preempt = NULL;
+    g_preempt_skip = 0;
     g_cs_depth = 0;
     g_mdns_ip = 0;
     g_mdns_updates = 0;
@@ -389,6 +393,35 @@ TEST(mdns_starts_silent_after_a_late_teardown_then_gets_the_lease) {
     ASSERT_EQ(g_settings.ipAddr.Val, 0x0A00000Bu);
 }
 
+/* Audit r4: an APPLY to AP copies its settings (mode AP, the AP's own address)
+ * before its REINIT runs. A late STA CONNECTED in between must not clear that
+ * address: AP INIT reads it. */
+TEST(connected_keeps_a_pending_ap_applys_address) {
+    reset(true);
+    g_settings.networkMode = WIFI_MANAGER_NETWORK_MODE_AP;
+    g_settings.ipAddr.Val = 0x0A170001u;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    ASSERT_EQ(g_settings.ipAddr.Val, 0x0A170001u);
+}
+
+/* The settings copy runs on a higher-priority task, so it can land while the
+ * callback runs: here just before the clear's critical section (the second
+ * one; the first is the window's). The mode must be read inside it. */
+static void apply_to_ap_now(void) {
+    g_settings.networkMode = WIFI_MANAGER_NETWORK_MODE_AP;
+    g_settings.ipAddr.Val = 0x0A170001u;
+}
+TEST(an_ap_apply_landing_during_connected_keeps_its_address) {
+    reset(true);
+    g_settings.ipAddr.Val = 0x0A000005u;                 /* an old STA lease */
+    g_preempt = apply_to_ap_now;
+    g_preempt_skip = 1;
+    StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    ASSERT_TRUE(g_preempt == NULL);                      /* it did fire */
+    ASSERT_EQ(g_settings.ipAddr.Val, 0x0A170001u);
+    ASSERT_EQ(g_cs_depth, 0);
+}
+
 /* While an AP is up the address is the AP's own: CONNECTED must not clear it. */
 TEST(connected_leaves_an_ap_address_alone) {
     reset(true);
@@ -437,6 +470,8 @@ int main(void) {
     RUN(a_teardown_handled_after_the_new_connect_keeps_the_new_link);
     RUN(a_late_teardown_never_keeps_the_old_links_address);
     RUN(connected_leaves_an_ap_address_alone);
+    RUN(connected_keeps_a_pending_ap_applys_address);
+    RUN(an_ap_apply_landing_during_connected_keeps_its_address);
     RUN(mdns_starts_silent_after_a_late_teardown_then_gets_the_lease);
     RUN(a_teardown_handled_before_the_new_connect_clears_the_link);
     RUN(a_plain_disconnect_still_clears_everything);

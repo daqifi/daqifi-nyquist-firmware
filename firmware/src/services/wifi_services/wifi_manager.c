@@ -672,13 +672,21 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         // a newer APPLY must not end that APPLY's window.
         EndApplyTeardownWindowIfUnchanged(windowAtEntry);
         // #1583: a new association has no lease yet (STA is DHCP-only, and
-        // DhcpEventCallback sets the address after this callback), so an
-        // address still here is an older link's. Clearing it means a queued
-        // teardown handled after this callback keeps only the new link's.
+        // DhcpEventCallback sets the address after this callback), so in STA
+        // mode an address still here is an older link's. Clearing it means a
+        // queued teardown handled after this callback keeps only the new
+        // link's. Only while the configured mode is STA and no AP is up: the
+        // field is also the AP's address, and an APPLY to AP copies its
+        // settings in before its REINIT runs (audit r4). That copy runs on a
+        // higher-priority task, so the mode is read and the field cleared in
+        // one critical section.
+        taskENTER_CRITICAL();
         if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_AP_STARTED) &&
-            (NULL != gStateMachineContext.pWifiSettings)) {
+            (NULL != gStateMachineContext.pWifiSettings) &&
+            (WIFI_MANAGER_NETWORK_MODE_STA == gStateMachineContext.pWifiSettings->networkMode)) {
             gStateMachineContext.pWifiSettings->ipAddr.Val = 0;
         }
+        taskEXIT_CRITICAL();
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {
