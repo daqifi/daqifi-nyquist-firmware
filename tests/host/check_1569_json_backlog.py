@@ -7,7 +7,7 @@ the last value of a repeated key (Python's json.loads does), so every sample
 set but the last in that object was lost to the client, while the firmware
 counted it as delivered.
 
-This takes Json_Encode and the helpers it calls out of JSON_Encoder.c
+This takes Json_Encode, json_EncodeOne and the helpers they call out of JSON_Encoder.c
 verbatim, compiles them against stub sample queues, and plays sessions in the
 shape of streaming.c's batch loop (at most STREAMING_BATCH_MAX calls a pass,
 none after the first once less than STREAMING_BATCH_MIN_ROOM is left; both
@@ -32,6 +32,13 @@ goes where):
   digital    the same with the digital port on: every analog sample set
              once and every digital sample once, no repeated key, and every
              digital sample timed (object "ts" minus its age) at its own tick
+  tight      the port on, the smallest encoder buffer the firmware allows
+             (ENCODER_BUFFER_MIN, read from StreamingBufferPool.h), so a
+             wake makes one encoder call, and ONE wake per tick, as the
+             producer notifies. Two ticks queued first. The analog backlog
+             must not grow: on firmware it grows until the sample pool is
+             full, and then the producer stops notifying and the stream
+             stalls for good (audit round 2). Then as "digital"
 
 Usage:  check_1569_json_backlog.py <JSON_Encoder.c>
         check_1569_json_backlog.py --self-test <JSON_Encoder.c>
@@ -48,10 +55,12 @@ FW = os.path.join(HERE, '..', '..', 'firmware', 'src')
 PB_DIR = os.path.join(FW, 'services', 'DaqifiPB')
 NANOPB = os.path.join(FW, 'libraries', 'nanopb')
 STREAMING_C = os.path.join(FW, 'services', 'streaming.c')
+POOL_H = os.path.join(FW, 'Util', 'StreamingBufferPool.h')
 
 NCH = 5
 TICKS = 60
 BACKLOG = 40
+TIGHT_BACKLOG = 2
 
 PARTS = (
     ('the closer defines', r'^#define JSON_OBJ_CLOSE .*?^#define JSON_TS_FIELD_MAX_LEN[^\n]*\n'),
@@ -61,6 +70,7 @@ PARTS = (
     ('json_PutEnd', r'^static inline int json_PutEnd\(.*?^\}\n'),
     ('json_WriteAinHead', r'^static int json_WriteAinHead\(.*?^\}\n'),
     ('json_WriteVolts', r'^static int json_WriteVolts\(.*?^\}\n'),
+    ('json_EncodeOne', r'^static size_t json_EncodeOne\(.*?^\}\n'),
     ('Json_Encode', r'^size_t Json_Encode\(.*?^\}\n'),
 )
 
@@ -108,7 +118,8 @@ static StreamingRuntimeConfig streamCfg = { 4, true };
 static AInChannelMapping mapping = { NCH, {0, 1, 2, 3, 4}, {0} };
 static void *BoardRunTimeConfig_Get(int which) { (void)which; return &streamCfg; }
 static const AInChannelMapping *Streaming_GetChannelMapping(void) { return &mapping; }
-static uint32_t Streaming_GetEncoderBufferSize(void) { return ENC_BUF; }
+static size_t encBuf = ENC_BUF;   /* "tight": ENCODER_BUFFER_MIN */
+static uint32_t Streaming_GetEncoderBufferSize(void) { return (uint32_t)encBuf; }
 static unsigned lostReported;
 static void Streaming_ReportEncoderSampleLoss(uint32_t n) { lostReported += n; }
 static void Streaming_NoteAinEncoded(uint8_t e) { (void)e; }
@@ -171,7 +182,7 @@ static void pass(void) {
         const bool ainNow = aLen > 0, dioNow = dLen > 0;
         if (aLen > deepest) deepest = aLen;
         if (!ainNow && !dioNow) break;
-        if (b > 0 && ENC_BUF - used < STREAMING_BATCH_MIN_ROOM) break;
+        if (b > 0 && encBuf - used < STREAMING_BATCH_MIN_ROOM) break;
         NanopbFlagsArray f = { 0, {0} };
         f.Data[f.Size++] = DaqifiOutMessage_msg_time_stamp_tag;
         if (ainNow) f.Data[f.Size++] = DaqifiOutMessage_analog_in_data_tag;
@@ -179,25 +190,29 @@ static void pass(void) {
             f.Data[f.Size++] = DaqifiOutMessage_digital_data_tag;
             f.Data[f.Size++] = DaqifiOutMessage_digital_port_dir_tag;
         }
-        size_t n = Json_Encode(&board, &f, buf + used, ENC_BUF - used);
+        size_t n = Json_Encode(&board, &f, buf + used, encBuf - used);
         if (n == 0) break;
         used += n;
     }
     memcpy(out + outLen, buf, used); outLen += used;
 }
 
-/* argv[1]: steady | backlog | digital. Writes the encoder's output to stdout,
- * then on stderr: deepest queue, samples left queued, samples reported lost. */
+/* argv[1]: steady | backlog | digital | tight. Writes the encoder's output to
+ * stdout, then on stderr: deepest queue, samples left queued, samples reported
+ * lost, and the analog backlog after the last one-wake-per-tick pass. */
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const bool steady = !strcmp(argv[1], "steady");
-    dioOn = !strcmp(argv[1], "digital");
+    const bool tight = !strcmp(argv[1], "tight");
+    dioOn = !strcmp(argv[1], "digital") || tight;
+    if (tight) encBuf = ENCODER_BUFFER_MIN;
     unsigned k = 0;
-    if (!steady) for (; k < BACKLOG; k++) tick(k);
+    if (!steady) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
     for (; k < TICKS; k++) { tick(k); pass(); }
+    const unsigned grew = aLen;
     for (int i = 0; i < 1000 && (aLen || dLen); i++) pass();
     fwrite(out, 1, outLen, stdout);
-    fprintf(stderr, "%u %u %u %u\n", deepest, aLen, dLen, lostReported);
+    fprintf(stderr, "%u %u %u %u %u\n", deepest, aLen, dLen, lostReported, grew);
     return 0;
 }
 '''
@@ -214,6 +229,14 @@ def batch_defines():
             return None
         out += found[0] + '\n'
     return out
+
+
+def pool_min():
+    """StreamingBufferPool.h's ENCODER_BUFFER_MIN define, verbatim, or None."""
+    with open(POOL_H, encoding='utf-8', newline='') as f:
+        src = f.read().replace('\r\n', '\n')
+    found = re.findall(r'^#define ENCODER_BUFFER_MIN\s+\d+', src, re.M)
+    return found[0] + '\n' if len(found) == 1 else None
 
 
 def streaming_tags():
@@ -250,6 +273,10 @@ def build(src, tmp):
     defs = batch_defines()
     if defs is None:
         return 'streaming.c: the batch-loop constants are not found once each'
+    pmin = pool_min()
+    if pmin is None:
+        return 'StreamingBufferPool.h: ENCODER_BUFFER_MIN is not found once'
+    defs += pmin
     tags = streaming_tags()
     if not tags or not tags <= STREAMING_TAGS:
         return ('streaming.c sets field tags %s; this test covers only %s'
@@ -259,7 +286,8 @@ def build(src, tmp):
         return why
     c, exe = os.path.join(tmp, 'uut.c'), os.path.join(tmp, 'uut')
     with open(c, 'w') as f:
-        f.write(PRE + '#define BACKLOG %du\n#define TICKS %du\n' % (BACKLOG, TICKS)
+        f.write(PRE + '#define BACKLOG %du\n#define TICKS %du\n#define TIGHT_BACKLOG %du\n'
+                % (BACKLOG, TICKS, TIGHT_BACKLOG)
                 + defs + code + MAIN)
     r = subprocess.run([os.environ.get('CC', 'gcc'), '-std=c11', '-Wall',
                         '-Wno-unused-function', '-Wno-unused-variable',
@@ -317,8 +345,13 @@ def steady_text(k):
 
 def judge(kind, raw, tail):
     """'' when the session is right, else what is wrong."""
-    deepest, aleft, dleft, lost = (int(x) for x in tail.split())
-    if kind != 'steady' and deepest < BACKLOG:
+    deepest, aleft, dleft, lost, grew = (int(x) for x in tail.split())
+    if kind == 'tight' and grew > TIGHT_BACKLOG:
+        return ('one wake per tick left %d analog sample sets queued after %d '
+                'ticks, from %d: the backlog grows until the pool is full, and '
+                'then nothing wakes the encoder' % (grew, TICKS - TIGHT_BACKLOG,
+                                                    TIGHT_BACKLOG))
+    if kind in ('backlog', 'digital') and deepest < BACKLOG:
         return 'the deepest queue at an encode was %d, under the %d backlog' % (deepest, BACKLOG)
     if aleft or dleft:
         return '%d analog and %d digital samples never encoded' % (aleft, dleft)
@@ -347,7 +380,7 @@ def judge(kind, raw, tail):
                      if raw[i:i + 1] != want_text[i:i + 1])
             return ('the no-backlog bytes changed, first at byte %d: %r, not %r'
                     % (n, raw[n:n + 24], want_text[n:n + 24]))
-    if kind == 'digital':
+    if kind in ('digital', 'tight'):
         vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
         if vals != sorted(dio(k) for k in range(TICKS)):
             return '%d digital samples parsed, %d sent' % (len(vals), TICKS)
@@ -370,7 +403,7 @@ def check(src):
         exe = build(src, tmp)
         if not os.path.isabs(exe):
             return exe
-        for kind in ('steady', 'backlog', 'digital'):
+        for kind in ('steady', 'backlog', 'digital', 'tight'):
             r = subprocess.run([exe, kind], capture_output=True, timeout=60)
             if r.returncode:
                 return '%s: the program failed (%d)' % (kind, r.returncode)
@@ -385,6 +418,16 @@ MUTANTS = (
     ('main: every queued sample set into one object',
      '            /* #1569: ONE sample set per object.',
      '            qSize--; if (0) /* #1569: ONE sample set per object.'),
+    ('round 2: a digital-only call takes no analog set',
+     '    if (digitalAlone && written < buffSize) {',
+     '    if (0 && digitalAlone && written < buffSize) {'),
+    # NOT a mutant here: dropping the strip that keeps digital_data out of the
+    # second object. In this single-threaded model it is EQUIVALENT -- the
+    # first object has taken every pending digital sample, or it filled the
+    # buffer and the set would not fit anyway. The strip guards the producer
+    # (a higher-priority task) queueing a tick between the two calls, which
+    # this harness does not model: without it the second call could choose
+    # digitalAlone again and take no set.
     ('a sample set is popped twice',
      '            startIndex = afterAiClose;\n',
      '            startIndex = afterAiClose;\n'

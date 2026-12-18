@@ -309,9 +309,16 @@ static int json_WriteVolts(char *out, size_t room, uint8_t ch,
             ch, (int) precision, volts);
 }
 
-size_t Json_Encode(tBoardData* state,
+/* Writes ONE JSON object (after the metadata header, on a session's first
+ * call). Json_Encode, below, is the entry point; see it for when a call writes
+ * a second object. *pDigitalAlone (may be NULL) reports whether this object
+ * was the digital-only one written while analog sets are backlogged. */
+static size_t json_EncodeOne(tBoardData* state,
         NanopbFlagsArray* fields,
-        uint8_t* pBuffer, size_t buffSize) {
+        uint8_t* pBuffer, size_t buffSize, bool* pDigitalAlone) {
+    if (pDigitalAlone != NULL) {
+        *pDigitalAlone = false;
+    }
     int tmpLen = 0;
     char* charBuffer = (char*) pBuffer;
     size_t startIndex = 0;
@@ -407,14 +414,18 @@ size_t Json_Encode(tBoardData* state,
      * the object holding the "di" block holds the OLDEST queued set, so every
      * digital time would be off by the whole backlog. Writing them as a
      * DIO-only object puts the trigger stamp itself in "ts", ahead of "di",
-     * which is the reference the ages are measured from; the analog sets
-     * follow in their own objects on the next calls. With at most one analog
-     * set queued nothing changes: that set is the newest, as before. */
+     * which is the reference the ages are measured from; the oldest analog
+     * set follows in its own object in the same Json_Encode call (audit round
+     * 2: see Json_Encode). With at most one analog set queued nothing
+     * changes: that set is the newest, as before. */
     const bool digitalAlone = adcRequested && dioRequested
             && AInSampleList_Size() > 1u
             && !DIOSampleList_IsEmpty(&state->DIOSamples);
     if (digitalAlone) {
         adcRequested = false;
+    }
+    if (pDigitalAlone != NULL) {
+        *pDigitalAlone = digitalAlone;
     }
 
     for (i = 0; i < fields->Size; ++i) {
@@ -1378,4 +1389,49 @@ size_t Json_Encode(tBoardData* state,
         charBuffer[startIndex < buffSize ? startIndex : (buffSize - 1)] = '\0';
     }
     return startIndex; // Return the number of bytes written
+}
+
+/**
+ * Encode the queued streaming data as JSON objects into pBuffer: one object
+ * per analog sample set (#1569), written by json_EncodeOne.
+ *
+ * #1569 (audit round 2): when json_EncodeOne writes the digital-only object
+ * (its digitalAlone: analog sets are backlogged and digital samples wait),
+ * the oldest analog set follows in a second whole object in the SAME call.
+ * Before this, such a call consumed no analog set. With the smallest encoder
+ * buffer (ENCODER_BUFFER_MIN, 1024 B) any output leaves less than
+ * STREAMING_BATCH_MIN_ROOM, so a wake makes one call, and the producer wakes
+ * the encoder once per tick; each tick queues an analog set and a digital
+ * sample, so every call chose digitalAlone again and the analog backlog grew
+ * by one set per tick until the pool was full. Then the producer stopped
+ * notifying (it skips xTaskNotifyGive when it cannot allocate a set) and the
+ * stream stalled for good. Now every such call also takes an analog set, so
+ * one call per tick keeps up.
+ *
+ * The second object is a call without digital_data, i.e. the analog-only
+ * object this encoder has always written, inside the same buffSize, so a
+ * caller's bound holds for the pair. If the set does not fit in what is left
+ * it stays queued for the next call, as any set that does not fit.
+ *
+ * @return total bytes written (0, one object, or two)
+ */
+size_t Json_Encode(tBoardData* state,
+        NanopbFlagsArray* fields,
+        uint8_t* pBuffer, size_t buffSize) {
+    bool digitalAlone = false;
+    size_t written = json_EncodeOne(state, fields, pBuffer, buffSize,
+            &digitalAlone);
+    if (digitalAlone && written < buffSize) {
+        NanopbFlagsArray adcOnly;
+        adcOnly.Size = 0;
+        for (size_t f = 0; f < fields->Size; ++f) {
+            if (fields->Data[f] != DaqifiOutMessage_digital_data_tag &&
+                fields->Data[f] != DaqifiOutMessage_digital_port_dir_tag) {
+                adcOnly.Data[adcOnly.Size++] = fields->Data[f];
+            }
+        }
+        written += json_EncodeOne(state, &adcOnly, pBuffer + written,
+                buffSize - written, NULL);
+    }
+    return written;
 }
