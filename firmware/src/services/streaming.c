@@ -4198,11 +4198,6 @@ void Streaming_UpdateState(void) {
 // means empty-queue/failure rather than truncation.
 #define STREAMING_BATCH_MAX      8u
 #define STREAMING_BATCH_MIN_ROOM 1024u
-// fw#1573 audit r2: the most the SD ring can hold that nothing will drain.
-// sd_card_manager.c's write loop extracts whole SD_SECTOR_SIZE_BYTES (512 B)
-// sectors only, so up to 511 B stay behind until more data arrives -- and
-// while the encoder waits on that ring, none does.
-#define STREAMING_SD_UNDRAINED_MAX 511u
 
 void streaming_Task(void) {
     // Enable FPU context saving for this task (required for ADC voltage conversion)
@@ -4522,22 +4517,16 @@ void streaming_Task(void) {
          * must not shrink. */
         size_t sdHdrReserve = (hasSD && gSdFirstFileHeaderPending)
                             ? (size_t)gSdHeaderLen : 0u;
-        /* #1568: the bound for the protobuf encode below. It is batchXportCap,
-         * except that a batch the SD ring takes must also leave room for the
-         * sub-sector tail the SD manager cannot drain (fw#1573 audit r2) and
-         * for a pending file header, as the batchIdx > 0 room does. A batch of
-         * exactly the capacity would otherwise wait the full 10 s behind that
-         * tail and then be dropped. */
-        size_t pbBound = batchXportCap;
-        if (hasSD ||
+        /* #1568: whether this session writes the SD ring. The #1568 bound
+         * below is not applied when it does (fw#1573 audits r2, r3): the SD
+         * manager drains whole 512 B sectors only, and an iteration that
+         * finds under 128 B free sheds its batch (hasSD above), so splitting
+         * a backlog that one write used to hold can strand a tail or shed the
+         * remainder. The latch and the interfaces as well as hasSD, so a
+         * momentarily full SD ring does not switch the exclusion off. */
+        bool sdSession = hasSD || gSdExpectedThisSession ||
             pRunTimeStreamConf->ActiveInterface == StreamingInterface_SD ||
-            pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd) {
-            size_t sdKeep = STREAMING_SD_UNDRAINED_MAX + sdHdrReserve;
-            size_t sdBound = (sdCap > sdKeep) ? (sdCap - sdKeep) : 0u;
-            if (sdBound < pbBound) {
-                pbBound = sdBound;
-            }
-        }
+            pRunTimeStreamConf->ActiveInterface == StreamingInterface_UsbAndSd;
         packetSize = 0;
         /* #1390: a new packet -- see Streaming_BookAbandonedPacket. It holds
          * stamps until iter_done, so the wrap horizon must not move. */
@@ -4640,15 +4629,16 @@ void streaming_Task(void) {
              * attaches a digital sample to the wrong tick (fw#1573 audit r1).
              * The fix for #1567 pairs by stamp, and lifts this condition.
              *
-             * The bound is pbBound, not batchXportCap: where the SD ring takes
-             * the batch it also leaves room for that ring's undrainable
-             * sub-sector tail (fw#1573 audit r2, see pbBound above). */
+             * And only when the session does not write the SD ring
+             * (sdSession above): there #1568 stays open, as for CSV and
+             * JSON. */
             if (!Streaming_EncodingIsCsv(pRunTimeStreamConf->Encoding) &&
                 pRunTimeStreamConf->Encoding != Streaming_Json &&
                 !gChannelMappingDio &&
-                pbBound >= STREAMING_BATCH_MIN_ROOM &&
-                pbBound < encRoom) {
-                encRoom = pbBound;
+                !sdSession &&
+                batchXportCap >= STREAMING_BATCH_MIN_ROOM &&
+                batchXportCap < encRoom) {
+                encRoom = batchXportCap;
             }
             if (batchIdx > 0) {
                 if (encRoom < STREAMING_BATCH_MIN_ROOM) {

@@ -2314,8 +2314,7 @@ $(UNDELIV1021_BIN): test_1021_undeliverable_batch.c test_framework.h splice_c_fu
                     $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
                     stubs/Logger.h stubs/osal/osal.h $(RECIPES)
 	@for n in STREAM_WRITE_TIMEOUT_MS STREAM_WRITE_RETURN_TIMEOUT STREAM_WRITE_RETURN_STOPPED \
-	          STREAMING_BATCH_MAX STREAMING_BATCH_MIN_ROOM STREAMING_SD_UNDRAINED_MAX \
-	          PKT_FATE_NONE PKT_FATE_WRITTEN \
+	          STREAMING_BATCH_MAX STREAMING_BATCH_MIN_ROOM PKT_FATE_NONE PKT_FATE_WRITTEN \
 	          PKT_FATE_DROPPED QUES_BIT_USB_OVERFLOW QUES_BIT_WIFI_OVERFLOW \
 	          QUES_BIT_SD_OVERFLOW QUES_BIT_ENCODER_FAIL; do \
 	   test "`tr -d '\r' < $(UNDELIV1021_SRC) | grep -c "^#define $$n "`" = 1 \

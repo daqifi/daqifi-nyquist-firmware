@@ -566,41 +566,73 @@ TEST(a_ring_larger_than_the_encoder_buffer_never_widens_the_room)
     ASSERT_EQ(dropped(), 0);
 }
 
-/* fw#1573 audit r2: the SD manager writes whole sectors, so a sub-sector tail
- * (here 406 B) stays in the ring while the encoder waits. A batch of the full
- * 2,048 B capacity (107 messages, 2,033 B) then never fits the 1,642 B free:
- * it waits the whole 10 s and is dropped. The bound leaves the tail's room. */
-TEST(an_sd_batch_leaves_room_for_the_sector_tail_the_manager_cannot_drain)
+/* fw#1573 audits r2, r3: a session that writes the SD ring is not bounded.
+ * The SD manager drains whole sectors only (a sub-sector tail stays while the
+ * encoder waits), and an iteration finding under 128 B free sheds its batch;
+ * splitting a backlog one write used to hold would lose data there. The r3
+ * case: a 4,096 B ring with 510 B left in it and 350 messages of 10 B -- main
+ * writes all 3,500 B at once into the 3,586 B free. */
+TEST(a_session_writing_sd_is_not_bounded_and_keeps_main_behaviour)
 {
-    size_t first;
-    arrange(StreamingInterface_SD);
-    gCfg.Encoding = Streaming_ProtoBuffer;
-    gSdWholeSectors = true;
-    gDrainPerTick = 512u;
-    fill(&gSd, 406u);
-    backlog(200);
-    first = one_batch(true);
-    ASSERT_TRUE(first > 0 && first <= SD_CAP - STREAMING_SD_UNDRAINED_MAX);
-    ASSERT_EQ(first % PB_MSG, 0);
-    ASSERT_EQ(dropped(), 0);
-    ASSERT_EQ(gTimeoutLogs, 0);                        /* never waited 10 s */
-    ASSERT_TRUE(gNow - 5000u < STREAM_WRITE_TIMEOUT_MS);
-    ASSERT_TRUE(gPackLeft > 0);                        /* the rest waits */
+    const StreamingInterface ifs[] = { StreamingInterface_SD,
+                                       StreamingInterface_UsbAndSd };
+    for (int i = 0; i < 2; i++) {
+        arrange(ifs[i]);
+        ring_init(&gSd, 4096u);
+        gCfg.Encoding = Streaming_ProtoBuffer;
+        gSdWholeSectors = true;
+        fill(&gSd, 510u);
+        gPackSize = 10u; gPackLeft = 350u;
+        ASSERT_EQ(one_batch(true), 3500u);
+        ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);    /* the whole buffer */
+        ASSERT_EQ(gPackLeft, 0);
+        ASSERT_EQ(queued(&gSd), 510u + 3500u);         /* one write, no loss */
+        ASSERT_EQ(dropped(), 0);
+    }
 }
 
-/* The same through USB beside SD logging: the SD ring is the one that bounds. */
-TEST(an_sd_logging_session_is_bounded_by_the_sd_tail_too)
+/* SD logging beside USB: the session latch alone excludes it, so a ring
+ * momentarily under 128 B free (hasSD false) does not switch the bound on. */
+TEST(sd_logging_beside_usb_is_not_bounded_even_when_sd_is_full)
 {
     arrange(StreamingInterface_USB);
+    ring_init(&gUsb, 2048u);
     gSdExpectedThisSession = true;
     gCfg.Encoding = Streaming_ProtoBuffer;
-    gSdWholeSectors = true;
-    gDrainPerTick = 512u;
-    fill(&gSd, 406u);
-    backlog(400);
-    ASSERT_TRUE(one_batch(true) <= SD_CAP - STREAMING_SD_UNDRAINED_MAX);
-    ASSERT_EQ(dropped(), 0);
-    ASSERT_EQ(gTimeoutLogs, 0);
+    fill(&gSd, SD_CAP - 64u);                          /* hasSD false */
+    backlog(PB_BACKLOG);
+    (void)one_batch(true);
+    ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);
+}
+
+/* The SD interfaces alone exclude it too: latch off, ring momentarily under
+ * 128 B free (hasSD false), so only the interface says SD is in the session. */
+TEST(an_sd_interface_is_not_bounded_even_with_the_latch_off)
+{
+    const StreamingInterface ifs[] = { StreamingInterface_SD,
+                                       StreamingInterface_UsbAndSd };
+    for (int i = 0; i < 2; i++) {
+        arrange(ifs[i]);
+        gSdExpectedThisSession = false;
+        gCfg.Encoding = Streaming_ProtoBuffer;
+        fill(&gSd, SD_CAP - 64u);                      /* hasSD false */
+        backlog(PB_BACKLOG);
+        (void)one_batch(true);
+        ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);
+    }
+}
+
+/* And the live hasSD alone: SD logging switched on after START, so the latch
+ * is off on a USB session but this iteration writes SD. */
+TEST(a_live_sd_write_is_not_bounded_with_the_latch_off)
+{
+    arrange(StreamingInterface_USB);
+    ring_init(&gUsb, 2048u);
+    gSdExpectedThisSession = false;
+    gCfg.Encoding = Streaming_ProtoBuffer;
+    backlog(PB_BACKLOG);
+    (void)one_batch(true);                             /* hasSD true */
+    ASSERT_EQ(gMaxRoom, sizeof gEncoderBuffer);
 }
 
 int main(void)
@@ -624,7 +656,9 @@ int main(void)
     RUN(a_session_streaming_the_digital_port_is_not_bounded);
     RUN(a_ring_below_the_1024_floor_is_not_used_as_the_bound);
     RUN(a_ring_larger_than_the_encoder_buffer_never_widens_the_room);
-    RUN(an_sd_batch_leaves_room_for_the_sector_tail_the_manager_cannot_drain);
-    RUN(an_sd_logging_session_is_bounded_by_the_sd_tail_too);
+    RUN(a_session_writing_sd_is_not_bounded_and_keeps_main_behaviour);
+    RUN(sd_logging_beside_usb_is_not_bounded_even_when_sd_is_full);
+    RUN(an_sd_interface_is_not_bounded_even_with_the_latch_off);
+    RUN(a_live_sd_write_is_not_bounded_with_the_latch_off);
     return TEST_SUMMARY();
 }

@@ -224,18 +224,18 @@ the named interface's buffer, or lower `SYSTem:MEMory:ENCoder:BUFfer` below it.
 protobuf encode is bounded by the smallest active ring's capacity whenever that
 capacity is at least `STREAMING_BATCH_MIN_ROOM` (1,024 B) and below the room
 it would otherwise get, so a protobuf backlog is cut at whole messages and the
-rest stays queued for the next wake rather than being dropped whole. Where the
-SD ring takes the batch, the bound is that ring's capacity less 511 B (and any
-pending file header): the SD manager drains whole 512 B sectors only, so a
-sub-sector tail can stay in the ring while the encoder waits, and a batch of
-the full capacity would wait the 10 s write timeout behind it and be dropped. The
+rest stays queued for the next wake rather than being dropped whole. The
 full-buffer first encode is kept for **CSV and JSON**, whose "this row fits no
 buffer" test needs it; for them the paragraph above still applies, and #1568
 stays open on them. It is also kept for a session that **streams the digital
 port**: this firmware's protobuf fast path attaches one digital sample per call
 to that call's first analog message (#1567), so cutting a backlog over several
 calls would put digital values on the wrong ticks. The #1567 fix pairs by stamp
-and lifts that condition.
+and lifts that condition. And it is kept for a session that **writes the SD
+ring** (SD, USB+SD, or SD logging beside USB): the SD manager drains whole
+512 B sectors only, and an iteration that finds under 128 B free in the SD ring
+sheds its batch, so splitting a backlog that one write used to hold could strand
+a sub-sector tail or shed the remainder. #1568 stays open there too.
 
 **Thread safety:** `TotalSamplesStreamed`, `TotalBytesStreamed`, and `TimerISRCalls` are 64-bit counters (safe for million-year sessions). The first two are protected by `taskENTER_CRITICAL`/`taskEXIT_CRITICAL` on each increment and during snapshot reads. Drop counters remain 32-bit (atomic on PIC32MZ). `TimerISRCalls` lives in a separate `static volatile uint64_t gTimerISRCalls` global, incremented in true ISR context (TIMER_5 — the 32-bit TMR4/5 streaming-timer pair's vector, priority 3, ≤ max-syscall 4) by a single writer (no critical section needed because same-source can't preempt itself); the snapshot read uses `taskENTER_CRITICAL` which raises the syscall priority above the kernel-managed ISR threshold and blocks the timer, making the non-atomic 64-bit read coherent.
 
