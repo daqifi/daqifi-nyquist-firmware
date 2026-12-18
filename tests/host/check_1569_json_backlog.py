@@ -55,6 +55,11 @@ goes where):
   race       the port on, and the next tick lands just after the encoder
              finds the analog queue empty, as the higher-priority producer
              can (audit round 5): every set once, every digital sample timed
+  stale      tick 0's set is queued with its digital sample already sent (as
+             the DIO deferral leaves it), so a call asks for no digital data,
+             and each next tick lands just after the encoder pops a set
+             (audit round 6). Every later digital sample must still ride with
+             its own set
 
 Every session runs the digital queue at its real depth (MAX_DIO_SAMPLE_COUNT,
 read from DIOConfig.h), and a sample it would have dropped fails the session.
@@ -158,28 +163,32 @@ static bool dioOn;
 static unsigned invalidEvery;   /* "invalid": every Nth tick's set has no valid channel */
 static bool emptySets;          /* "dioonly": every set is empty */
 static unsigned dioDropped;     /* digital samples the real-depth queue would drop */
+static bool tick0Sent;          /* "stale": tick 0's digital sample went out before */
 static AInPublicSampleList_t *aq[QCAP];
 static unsigned aHead, aLen;
 static DIOSample dq[QCAP];
 static unsigned dHead, dLen;
-/* "race": the producer runs above the encoder, so a tick can land right after
- * the encoder found the analog queue empty. raceArm makes the next empty peek
- * land the next tick (nextK) just after it answers. */
-static bool raceArm;
+/* The producer runs above the encoder, so a tick can land at any point in an
+ * encoder call. raceArm lands the next tick (nextK) just after the encoder
+ * finds the analog queue empty ("race"); popArm, just after it pops a set
+ * ("stale"). */
+static bool raceArm, popArm;
 static unsigned nextK;
 static void tick(unsigned k);
+static void land(bool *arm) {
+    if (*arm && nextK < TICKS) { *arm = false; tick(nextK++); }
+}
 static bool AInSampleList_PeekFront(AInPublicSampleList_t **p) {
-    if (!aLen) {
-        *p = NULL;
-        if (raceArm && nextK < TICKS) { raceArm = false; tick(nextK++); }
-        return false;
-    }
+    if (!aLen) { *p = NULL; land(&raceArm); return false; }
     *p = aq[aHead]; return true; }
 static bool AInSampleList_PopFront(AInPublicSampleList_t **p) {
     if (!aLen) { *p = NULL; return false; }
-    *p = aq[aHead]; aHead = (aHead + 1) % QCAP; aLen--; return true; }
+    *p = aq[aHead]; aHead = (aHead + 1) % QCAP; aLen--; land(&popArm); return true; }
 static void AInSampleList_FreeToPool(AInPublicSampleList_t *p) { free(p); }
-static uint32_t AInSampleList_Size(void) { return aLen; }
+static uint32_t AInSampleList_Size(void) {
+    const uint32_t n = aLen;
+    if (!n) land(&raceArm);
+    return n; }
 static bool DIOSampleList_IsEmpty(DIOSampleList *l) { (void)l; return dLen == 0; }
 static bool DIOSampleList_PeekFront(DIOSampleList *l, DIOSample *s) {
     (void)l; if (!dLen) return false; *s = dq[dHead]; return true; }
@@ -199,7 +208,7 @@ static void tick(unsigned k) {
     s->statsEpoch = 0;
     for (unsigned j = 0; j < NCH; j++) s->Values[j] = VAL(k, j);
     aq[(aHead + aLen++) % QCAP] = s;
-    if (dioOn) {
+    if (dioOn && !(tick0Sent && k == 0u)) {
         DIOSample d = { TS(k), 0, 0xFFFFu, DIO(k) };
         if (dLen >= MAX_DIO_SAMPLE_COUNT) dioDropped++;
         else dq[(dHead + dLen++) % QCAP] = d;
@@ -250,13 +259,15 @@ int main(int argc, char **argv) {
     if (tight) encBuf = ENCODER_BUFFER_MIN;
     if (oversize) encBuf = OVERSIZE_BUF;
     unsigned k = 0;
-    const bool race = !strcmp(argv[1], "race");
+    const bool stale = !strcmp(argv[1], "stale");
+    if (stale) tick0Sent = true;
+    const bool race = !strcmp(argv[1], "race") || stale;
     if (!steady && !oversize && !race) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
     if (race) {
         dioOn = true;
         while (nextK < TICKS) {
             if (!aLen) tick(nextK++);
-            raceArm = true;
+            if (stale) popArm = true; else raceArm = true;
             pass();
         }
         k = TICKS;
@@ -457,10 +468,11 @@ def judge(kind, raw, tail):
                      if raw[i:i + 1] != want_text[i:i + 1])
             return ('the no-backlog bytes changed, first at byte %d: %r, not %r'
                     % (n, raw[n:n + 24], want_text[n:n + 24]))
-    if kind in ('digital', 'tight', 'oversize', 'invalid', 'dioonly', 'race'):
+    if kind in ('digital', 'tight', 'oversize', 'invalid', 'dioonly', 'race', 'stale'):
         vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
-        if vals != sorted(dio(k) for k in range(TICKS)):
-            return '%d digital samples parsed, %d sent' % (len(vals), TICKS)
+        sent = [k for k in range(TICKS) if not (kind == 'stale' and k == 0)]
+        if vals != sorted(dio(k) for k in sent):
+            return '%d digital samples parsed, %d sent' % (len(vals), len(sent))
         # A "di" element's "ts" is an age; a client times it as the object's
         # "ts" minus that age. Every digital sample must come out at the tick
         # that produced it (each tick's value is distinct).
@@ -493,7 +505,7 @@ def check(src):
         if not os.path.isabs(exe):
             return exe
         for kind in ('steady', 'backlog', 'digital', 'tight', 'oversize', 'invalid',
-                     'dioonly', 'race'):
+                     'dioonly', 'race', 'stale'):
             r = subprocess.run([exe, kind], capture_output=True, timeout=60)
             if r.returncode:
                 return '%s: the program failed (%d)' % (kind, r.returncode)
@@ -524,9 +536,12 @@ MUTANTS = (
     ('a digital sample of a later set rides with this one',
      '                if (data.Timestamp != diRef) {',
      '                if (0) {'),
-    ('round 5: a digital-only object takes a set landed meanwhile',
-     '    bool adcHold = adcRequested && dioRequested && !diHaveSet;',
-     '    bool adcHold = false;'),
+    ('round 6: every object uses the caller\'s flags',
+     '        NanopbFlagsArray now = base;\n        if (AInSampleList_Size() > 0u) {',
+     '        NanopbFlagsArray now = *fields;\n        if (0) {'),
+    ('both queues empty: an object is written anyway',
+     '            break;          /* both queues empty: nothing for an object */',
+     '            ;'),
     ('round 5: a digital-only object takes the sample of a set landed meanwhile',
      '                        && pLanded->Timestamp == data.Timestamp) {',
      '                        && 0) {'),
