@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""#1569: a JSON client gets every sample set, also after a backlog.
+
+When more than one sample set was queued at an encode, Json_Encode wrote all
+of them into ONE object as repeated "ts"/"ai" keys. A JSON parser keeps only
+the last value of a repeated key (Python's json.loads does), so every sample
+set but the last in that object was lost to the client, while the firmware
+counted it as delivered.
+
+This takes Json_Encode and the helpers it calls out of JSON_Encoder.c
+verbatim, compiles them against stub sample queues, and plays sessions in the
+shape of streaming.c's batch loop (at most STREAMING_BATCH_MAX calls a pass,
+none after the first once less than STREAMING_BATCH_MIN_ROOM is left; both
+read out of streaming.c). The output is parsed as a stream of JSON objects,
+the way daqifi-core's SD log reader does, with every repeated key reported,
+and compared tick by tick.
+
+The only text cut out of Json_Encode is the switch cases for fields the
+streaming path never asks for (IP and MAC address, host name, SSID, TCP port,
+security mode, friendly name), which need the WiFi settings. Both halves of
+that are checked, not assumed: the cut text must hold exactly those cases,
+and streaming.c's batch loop must set no field tag but the four this keeps.
+
+Sessions, all in raw mode (codes, not volts: the question is which sample
+goes where):
+  steady     one tick per pass, no backlog. Every object must be exactly
+             {"ts":t,"ai":[...]} in the bytes the encoder has always written:
+             the wire a client sees without a backlog does not change
+  backlog    40 samples queued before the first pass, then a tick per pass.
+             Every sample set exactly once, in order, its own timestamp and
+             values, and no object with a repeated key
+  digital    the same with the digital port on: every analog sample set
+             once and every digital sample once, no repeated key
+
+Usage:  check_1569_json_backlog.py <JSON_Encoder.c>
+        check_1569_json_backlog.py --self-test <JSON_Encoder.c>
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FW = os.path.join(HERE, '..', '..', 'firmware', 'src')
+PB_DIR = os.path.join(FW, 'services', 'DaqifiPB')
+NANOPB = os.path.join(FW, 'libraries', 'nanopb')
+STREAMING_C = os.path.join(FW, 'services', 'streaming.c')
+
+NCH = 5
+TICKS = 60
+BACKLOG = 40
+
+PARTS = (
+    ('the closer defines', r'^#define JSON_OBJ_CLOSE .*?^#define JSON_TS_FIELD_MAX_LEN[^\n]*\n'),
+    ('json_CloseObject', r'^static bool json_CloseObject\(.*?^\}\n'),
+    ('json_PutText', r'^static inline char \*json_PutText\(.*?^\}\n'),
+    ('json_PutUint', r'^static inline char \*json_PutUint\(.*?^\}\n'),
+    ('json_PutEnd', r'^static inline int json_PutEnd\(.*?^\}\n'),
+    ('json_WriteAinHead', r'^static int json_WriteAinHead\(.*?^\}\n'),
+    ('json_WriteVolts', r'^static int json_WriteVolts\(.*?^\}\n'),
+    ('Json_Encode', r'^size_t Json_Encode\(.*?^\}\n'),
+)
+
+# The field cases cut out of Json_Encode, and the tags the streaming path sets.
+CUT = (('            case DaqifiOutMessage_ip_addr_tag:\n',
+        '            case DaqifiOutMessage_digital_port_dir_tag:\n'),
+       ('            case DaqifiOutMessage_device_port_tag:\n',
+        '            default:\n'))
+CUT_CASES = {'ip_addr', 'host_name', 'mac_addr', 'ssid', 'device_port',
+             'wifi_security_mode', 'friendly_device_name'}
+STREAMING_TAGS = {'msg_time_stamp', 'analog_in_data', 'digital_data',
+                  'digital_port_dir'}
+
+PRE = r'''
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "DaqifiOutMessage.pb.h"
+#include "Util/IntFmt.h"
+
+#define NCH 5
+#define ENC_BUF 8192u   /* the default encoder buffer */
+#define TMP_MAX_LEN 64
+static char tmp[TMP_MAX_LEN];
+
+typedef struct { size_t Size; uint8_t Data[65]; } NanopbFlagsArray;
+typedef struct { uint32_t Timestamp; uint8_t statsEpoch; uint32_t Mask; uint32_t Values; } DIOSample;
+typedef struct { int unused; } DIOSampleList;
+typedef struct { DIOSampleList DIOSamples; uint32_t StreamTrigStamp; } tBoardData;
+typedef struct { uint32_t Timestamp; uint16_t validMask; uint8_t channelCount;
+                 uint8_t statsEpoch; uint32_t Values[]; } AInPublicSampleList_t;
+typedef struct { uint8_t count; uint8_t channelIds[16]; uint8_t configIndices[16]; } AInChannelMapping;
+typedef struct { uint8_t VoltagePrecision; bool RawOutputMode; } StreamingRuntimeConfig;
+enum { BOARDRUNTIME_STREAMING_CONFIGURATION };
+#define LOG_E_SESSION(...) ((void)0)
+
+static bool jsonHeaderSent = true;     /* the metadata header is not under test */
+static bool jsonDioDeferred = false;
+static size_t generateJsonHeader(char *o, size_t n) { (void)o; (void)n; abort(); }
+
+static StreamingRuntimeConfig streamCfg = { 4, true };
+static AInChannelMapping mapping = { NCH, {0, 1, 2, 3, 4}, {0} };
+static void *BoardRunTimeConfig_Get(int which) { (void)which; return &streamCfg; }
+static const AInChannelMapping *Streaming_GetChannelMapping(void) { return &mapping; }
+static uint32_t Streaming_GetEncoderBufferSize(void) { return ENC_BUF; }
+static unsigned lostReported;
+static void Streaming_ReportEncoderSampleLoss(uint32_t n) { lostReported += n; }
+static void Streaming_NoteAinEncoded(uint8_t e) { (void)e; }
+static void Streaming_NoteDioEncoded(uint8_t e) { (void)e; }
+/* Volts are never formatted: the sessions run in raw mode. */
+static double ADC_ConvertToVoltageByIndex(uint8_t i, uint32_t v) { (void)i; (void)v; abort(); }
+static bool sample_emit_to_int32(double d, int32_t *o) { (void)d; (void)o; abort(); }
+static bool sample_emit_is_numeric(double d) { (void)d; abort(); }
+static bool fixedfmt_can_format(double d, unsigned p) { (void)d; (void)p; abort(); }
+static char *fixedfmt_to_str(double d, unsigned p, char *b, size_t n) { (void)d; (void)p; (void)b; (void)n; abort(); }
+
+#define QCAP 4096u
+static bool dioOn;
+static AInPublicSampleList_t *aq[QCAP];
+static unsigned aHead, aLen;
+static DIOSample dq[QCAP];
+static unsigned dHead, dLen;
+static bool AInSampleList_PeekFront(AInPublicSampleList_t **p) {
+    if (!aLen) { *p = NULL; return false; } *p = aq[aHead]; return true; }
+static bool AInSampleList_PopFront(AInPublicSampleList_t **p) {
+    if (!aLen) { *p = NULL; return false; }
+    *p = aq[aHead]; aHead = (aHead + 1) % QCAP; aLen--; return true; }
+static void AInSampleList_FreeToPool(AInPublicSampleList_t *p) { free(p); }
+static uint32_t AInSampleList_Size(void) { return aLen; }
+static bool DIOSampleList_IsEmpty(DIOSampleList *l) { (void)l; return dLen == 0; }
+static bool DIOSampleList_PeekFront(DIOSampleList *l, DIOSample *s) {
+    (void)l; if (!dLen) return false; *s = dq[dHead]; return true; }
+static bool DIOSampleList_PopFront(DIOSampleList *l, DIOSample *s) {
+    (void)l; if (!dLen) return false; *s = dq[dHead]; dHead = (dHead + 1) % QCAP; dLen--; return true; }
+
+static tBoardData board;
+/* What tick k produced: every field differs from every other tick's. */
+static uint32_t TS(unsigned k) { return 1000u + 37u * k; }
+static uint32_t VAL(unsigned k, unsigned j) { return 100000u * (j + 1u) + k; }
+static uint32_t DIO(unsigned k) { return (k * 2654435761u) & 0xFFFFu; }
+static void tick(unsigned k) {
+    AInPublicSampleList_t *s = malloc(sizeof *s + NCH * sizeof(uint32_t));
+    s->Timestamp = TS(k); s->validMask = (1u << NCH) - 1u; s->channelCount = NCH;
+    s->statsEpoch = 0;
+    for (unsigned j = 0; j < NCH; j++) s->Values[j] = VAL(k, j);
+    aq[(aHead + aLen++) % QCAP] = s;
+    if (dioOn) {
+        DIOSample d = { TS(k), 0, 0xFFFFu, DIO(k) };
+        dq[(dHead + dLen++) % QCAP] = d;
+    }
+    board.StreamTrigStamp = TS(k);
+}
+'''
+
+MAIN = r'''
+static uint8_t out[1u << 20];
+static size_t outLen;
+static unsigned deepest;   /* most samples queued at any encode call */
+
+/* One pass of streaming.c's batch loop, in its shape. */
+static void pass(void) {
+    static uint8_t buf[ENC_BUF + 1];
+    size_t used = 0;
+    for (unsigned b = 0; b < STREAMING_BATCH_MAX; b++) {
+        const bool ainNow = aLen > 0, dioNow = dLen > 0;
+        if (aLen > deepest) deepest = aLen;
+        if (!ainNow && !dioNow) break;
+        if (b > 0 && ENC_BUF - used < STREAMING_BATCH_MIN_ROOM) break;
+        NanopbFlagsArray f = { 0, {0} };
+        f.Data[f.Size++] = DaqifiOutMessage_msg_time_stamp_tag;
+        if (ainNow) f.Data[f.Size++] = DaqifiOutMessage_analog_in_data_tag;
+        if (dioNow) {
+            f.Data[f.Size++] = DaqifiOutMessage_digital_data_tag;
+            f.Data[f.Size++] = DaqifiOutMessage_digital_port_dir_tag;
+        }
+        size_t n = Json_Encode(&board, &f, buf + used, ENC_BUF - used);
+        if (n == 0) break;
+        used += n;
+    }
+    memcpy(out + outLen, buf, used); outLen += used;
+}
+
+/* argv[1]: steady | backlog | digital. Writes the encoder's output to stdout,
+ * then on stderr: deepest queue, samples left queued, samples reported lost. */
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    const bool steady = !strcmp(argv[1], "steady");
+    dioOn = !strcmp(argv[1], "digital");
+    unsigned k = 0;
+    if (!steady) for (; k < BACKLOG; k++) tick(k);
+    for (; k < TICKS; k++) { tick(k); pass(); }
+    for (int i = 0; i < 1000 && (aLen || dLen); i++) pass();
+    fwrite(out, 1, outLen, stdout);
+    fprintf(stderr, "%u %u %u %u\n", deepest, aLen, dLen, lostReported);
+    return 0;
+}
+'''
+
+
+def batch_defines():
+    """streaming.c's two batch-loop constants, verbatim, or None."""
+    with open(STREAMING_C, encoding='utf-8', newline='') as f:
+        src = f.read().replace('\r\n', '\n')
+    out = ''
+    for name in ('STREAMING_BATCH_MAX', 'STREAMING_BATCH_MIN_ROOM'):
+        found = re.findall(r'^#define %s\s+\d+u?\s*$' % name, src, re.M)
+        if len(found) != 1:
+            return None
+        out += found[0] + '\n'
+    return out
+
+
+def streaming_tags():
+    """The field tags streaming.c's encoder calls can carry."""
+    with open(STREAMING_C, encoding='utf-8', newline='') as f:
+        src = f.read()
+    return set(re.findall(r'nanopbFlag\.Data\[nanopbFlag\.Size\+\+\]\s*=\s*'
+                          r'DaqifiOutMessage_(\w+)_tag', src))
+
+
+def extract(src):
+    """(code, '') with the non-streaming field cases cut, or (None, why)."""
+    code = ''
+    for name, pattern in PARTS:
+        found = re.findall(pattern, src, re.M | re.S)
+        if len(found) != 1:
+            return None, '%s found %d times, not once' % (name, len(found))
+        code += found[0]
+    cut = set()
+    for start, stop in CUT:
+        i = code.find(start)
+        j = code.find(stop, i + 1)
+        if i < 0 or j < 0 or code.count(start) != 1:
+            return None, 'the field cases to cut are not where they were'
+        cut |= set(re.findall(r'case DaqifiOutMessage_(\w+)_tag:', code[i:j]))
+        code = code[:i] + code[j:]
+    if cut != CUT_CASES:
+        return None, 'the cut field cases are %s, not %s' % (sorted(cut), sorted(CUT_CASES))
+    return code, ''
+
+
+def build(src, tmp):
+    """The path of the compiled program, or a string saying why not."""
+    defs = batch_defines()
+    if defs is None:
+        return 'streaming.c: the batch-loop constants are not found once each'
+    tags = streaming_tags()
+    if not tags or not tags <= STREAMING_TAGS:
+        return ('streaming.c sets field tags %s; this test covers only %s'
+                % (sorted(tags), sorted(STREAMING_TAGS)))
+    code, why = extract(src.replace('\r\n', '\n'))
+    if why:
+        return why
+    c, exe = os.path.join(tmp, 'uut.c'), os.path.join(tmp, 'uut')
+    with open(c, 'w') as f:
+        f.write(PRE + '#define BACKLOG %du\n#define TICKS %du\n' % (BACKLOG, TICKS)
+                + defs + code + MAIN)
+    r = subprocess.run([os.environ.get('CC', 'gcc'), '-std=c11', '-Wall',
+                        '-Wno-unused-function', '-Wno-unused-variable',
+                        '-I' + NANOPB, '-I' + PB_DIR, '-I' + FW, '-o', exe, c],
+                       capture_output=True, text=True)
+    if r.returncode:
+        return 'does not compile:\n' + r.stderr
+    return exe
+
+
+class Obj(dict):
+    """A parsed JSON object, as a parser keeps it (the LAST value of a
+    repeated key), plus the keys it repeated."""
+
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        keys = [k for k, _ in pairs]
+        self.repeated = sorted({k for k in keys if keys.count(k) > 1})
+
+
+def objects(text):
+    """[(object, its text, repeated keys)] of a stream of JSON objects, as a
+    parser reads them; raises ValueError on anything that is not one."""
+    out, dec, i = [], json.JSONDecoder(object_pairs_hook=Obj), 0
+    while True:
+        while i < len(text) and text[i] in ' \r\n\t':
+            i += 1
+        if i == len(text):
+            return out
+        obj, j = dec.raw_decode(text, i)
+        if not isinstance(obj, Obj):
+            raise ValueError('not an object at %d' % i)
+        out.append((obj, text[i:j], obj.repeated))
+        i = j
+
+
+def ts(k):
+    return 1000 + 37 * k
+
+
+def val(k, j):
+    return 100000 * (j + 1) + k
+
+
+def dio(k):
+    return (k * 2654435761) & 0xFFFF
+
+
+def steady_text(k):
+    """The bytes Json_Encode writes for one sample set, as it always has."""
+    return ('{\n"ts":%d,\n"ai":[\n' % ts(k)
+            + ',\n'.join('{"ch":%d, "val":%d}' % (j, val(k, j)) for j in range(NCH))
+            + '\n]\n}\n')
+
+
+def judge(kind, raw, tail):
+    """'' when the session is right, else what is wrong."""
+    deepest, aleft, dleft, lost = (int(x) for x in tail.split())
+    if kind != 'steady' and deepest < BACKLOG:
+        return 'the deepest queue at an encode was %d, under the %d backlog' % (deepest, BACKLOG)
+    if aleft or dleft:
+        return '%d analog and %d digital samples never encoded' % (aleft, dleft)
+    if lost:
+        return '%d samples reported lost' % lost
+    try:
+        objs = objects(raw.decode('ascii'))
+    except ValueError as e:
+        return 'not a stream of JSON objects: %s' % e
+    dup = [(n, d) for n, (_o, _t, d) in enumerate(objs) if d]
+    if dup:
+        n, d = dup[0]
+        return ('%d of %d objects repeat a key (object %d: %s), so a parser keeps '
+                'only the last' % (len(dup), len(objs), n, ', '.join(d)))
+    got = [(o['ts'], o['ai']) for o, _t, _d in objs if 'ai' in o]
+    want = [(ts(k), [{'ch': j, 'val': val(k, j)} for j in range(NCH)])
+            for k in range(TICKS)]
+    if got != want:
+        miss = [w[0] for w in want if w not in got]
+        return ('%d analog sample sets parsed, %d sent; first missing or wrong at '
+                'ts %s' % (len(got), TICKS, miss[0] if miss else '?'))
+    if kind == 'steady':
+        want_text = ''.join(steady_text(k) for k in range(TICKS)).encode('ascii')
+        if raw != want_text:
+            n = next(i for i in range(min(len(raw), len(want_text)) + 1)
+                     if raw[i:i + 1] != want_text[i:i + 1])
+            return ('the no-backlog bytes changed, first at byte %d: %r, not %r'
+                    % (n, raw[n:n + 24], want_text[n:n + 24]))
+    if kind == 'digital':
+        vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
+        if vals != sorted(dio(k) for k in range(TICKS)):
+            return '%d digital samples parsed, %d sent' % (len(vals), TICKS)
+    return ''
+
+
+def check(src):
+    """'' when every session is right, else what went wrong."""
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = build(src, tmp)
+        if not os.path.isabs(exe):
+            return exe
+        for kind in ('steady', 'backlog', 'digital'):
+            r = subprocess.run([exe, kind], capture_output=True, timeout=60)
+            if r.returncode:
+                return '%s: the program failed (%d)' % (kind, r.returncode)
+            why = judge(kind, r.stdout, r.stderr.decode())
+            if why:
+                return '%s: %s' % (kind, why)
+    return ''
+
+
+# (name, old, new). Each must make the check FAIL.
+MUTANTS = (
+    ('main: every queued sample set into one object',
+     '            /* #1569: ONE sample set per object.',
+     '            if (0) /* #1569: ONE sample set per object.'),
+    ('a sample set is popped twice',
+     '            startIndex = afterAiClose;\n',
+     '            startIndex = afterAiClose;\n'
+     '            if (AInSampleList_PopFront(&pPublicSampleList)) { AInSampleList_FreeToPool(pPublicSampleList); qSize--; }\n'),
+    ('a sample set carries the next one\'s timestamp',
+     '                            pPublicSampleList->Timestamp);',
+     '                            pPublicSampleList->Timestamp + 37u);'),
+    ('a digital sample is not consumed',
+     '            if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;',
+     '            if (!DIOSampleList_PeekFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;'),
+    ('a field case the streaming path asks for is cut',
+     '            case DaqifiOutMessage_ip_addr_tag:\n',
+     '            case DaqifiOutMessage_ip_addr_tag:\n            case DaqifiOutMessage_analog_in_data_tag:\n'),
+)
+
+
+def self_test(src):
+    s = src.replace('\r\n', '\n')
+    problems = []
+    why = check(s)
+    if why:
+        problems.append('the unmutated encoder fails: ' + why)
+    for name, old, new in MUTANTS:
+        if s.count(old) != 1:
+            problems.append('mutant "%s": its anchor is found %d times' % (name, s.count(old)))
+            continue
+        if not check(s.replace(old, new)):
+            problems.append('mutant "%s" passed' % name)
+    # The parser this test reads with must see a repeated key.
+    o = objects('{"ts":1,"ai":[],"ts":2,"ai":[]}\n')
+    if o[0][2] != ['ai', 'ts']:
+        problems.append('a repeated key went unseen')
+    for p in problems:
+        print('SELF-TEST FAIL: ' + p)
+    print('SELF-TEST %s (%d mutants)' % ('FAIL' if problems else 'PASS', len(MUTANTS)))
+    return 1 if problems else 0
+
+
+def main(argv):
+    if len(argv) == 3 and argv[1] == '--self-test':
+        with open(argv[2], encoding='utf-8', newline='') as f:
+            return self_test(f.read())
+    if len(argv) != 2:
+        print(__doc__)
+        return 2
+    with open(argv[1], encoding='utf-8', newline='') as f:
+        why = check(f.read())
+    print('check_1569_json_backlog: %s' % ('OK' if not why else 'FAIL: ' + why))
+    return 1 if why else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

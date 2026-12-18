@@ -1098,6 +1098,16 @@ size_t Json_Encode(tBoardData* state,
             Streaming_NoteAinEncoded(pPublicSampleList->statsEpoch);  // #1390: committed
             AInSampleList_FreeToPool(pPublicSampleList);
             qSize--;
+            /* #1569: ONE sample set per object. A second one would go into
+             * this object as a repeated "ts" / "ai" key, and a JSON parser
+             * keeps only the last value of a repeated key (json.loads does),
+             * so every sample set but the last was lost to the client while
+             * the firmware counted it delivered. Ending here closes the
+             * object below; streaming.c's batch loop calls again while the
+             * queue holds more, and each call writes its own object. Without
+             * a backlog nothing changes on the wire: a call found one sample
+             * set and wrote one object before as well. */
+            break;
         }
 
         /* #164 (audit, CONFIRMED HIGH): break the head-of-line block that a
