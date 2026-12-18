@@ -7,7 +7,7 @@ the last value of a repeated key (Python's json.loads does), so every sample
 set but the last in that object was lost to the client, while the firmware
 counted it as delivered.
 
-This takes Json_Encode, json_EncodeOne and the helpers they call out of JSON_Encoder.c
+This takes Json_Encode, json_EncodeOne and their helpers out of JSON_Encoder.c
 verbatim, compiles them against stub sample queues, and plays sessions in the
 shape of streaming.c's batch loop (at most STREAMING_BATCH_MAX calls a pass,
 none after the first once less than STREAMING_BATCH_MIN_ROOM is left; both
@@ -36,9 +36,15 @@ goes where):
              (ENCODER_BUFFER_MIN, read from StreamingBufferPool.h), so a
              wake makes one encoder call, and ONE wake per tick, as the
              producer notifies. Two ticks queued first. The analog backlog
-             must not grow: on firmware it grows until the sample pool is
-             full, and then the producer stops notifying and the stream
-             stalls for good (audit round 2). Then as "digital"
+             must drain: one that does not, grows by every tick whose call
+             wrote nothing, until the sample pool is full, and then the
+             producer stops notifying and the stream stalls for good (audit
+             rounds 2 and 3). Then as "digital"
+  oversize   the port on, a buffer too small for any analog set: every set
+             must be dropped by the oversize recovery (a call with the whole
+             buffer, the digital sample deferred), not left queued, and every
+             digital sample delivered and timed at its own tick, including
+             in the objects whose set did not fit (audit round 3)
 
 Usage:  check_1569_json_backlog.py <JSON_Encoder.c>
         check_1569_json_backlog.py --self-test <JSON_Encoder.c>
@@ -61,6 +67,7 @@ NCH = 5
 TICKS = 60
 BACKLOG = 40
 TIGHT_BACKLOG = 2
+OVERSIZE_BUF = 120   # under one analog set's object (143 B) with no digital element
 
 PARTS = (
     ('the closer defines', r'^#define JSON_OBJ_CLOSE .*?^#define JSON_TS_FIELD_MAX_LEN[^\n]*\n'),
@@ -204,10 +211,12 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const bool steady = !strcmp(argv[1], "steady");
     const bool tight = !strcmp(argv[1], "tight");
-    dioOn = !strcmp(argv[1], "digital") || tight;
+    const bool oversize = !strcmp(argv[1], "oversize");
+    dioOn = !strcmp(argv[1], "digital") || tight || oversize;
     if (tight) encBuf = ENCODER_BUFFER_MIN;
+    if (oversize) encBuf = OVERSIZE_BUF;
     unsigned k = 0;
-    if (!steady) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
+    if (!steady && !oversize) for (; k < (tight ? TIGHT_BACKLOG : BACKLOG); k++) tick(k);
     for (; k < TICKS; k++) { tick(k); pass(); }
     const unsigned grew = aLen;
     for (int i = 0; i < 1000 && (aLen || dLen); i++) pass();
@@ -287,7 +296,7 @@ def build(src, tmp):
     c, exe = os.path.join(tmp, 'uut.c'), os.path.join(tmp, 'uut')
     with open(c, 'w') as f:
         f.write(PRE + '#define BACKLOG %du\n#define TICKS %du\n#define TIGHT_BACKLOG %du\n'
-                % (BACKLOG, TICKS, TIGHT_BACKLOG)
+                '#define OVERSIZE_BUF %du\n' % (BACKLOG, TICKS, TIGHT_BACKLOG, OVERSIZE_BUF)
                 + defs + code + MAIN)
     r = subprocess.run([os.environ.get('CC', 'gcc'), '-std=c11', '-Wall',
                         '-Wno-unused-function', '-Wno-unused-variable',
@@ -346,16 +355,21 @@ def steady_text(k):
 def judge(kind, raw, tail):
     """'' when the session is right, else what is wrong."""
     deepest, aleft, dleft, lost, grew = (int(x) for x in tail.split())
-    if kind == 'tight' and grew > TIGHT_BACKLOG:
+    if kind == 'tight' and grew:
         return ('one wake per tick left %d analog sample sets queued after %d '
-                'ticks, from %d: the backlog grows until the pool is full, and '
-                'then nothing wakes the encoder' % (grew, TICKS - TIGHT_BACKLOG,
-                                                    TIGHT_BACKLOG))
+                'ticks, from %d: a backlog that does not drain grows with every '
+                'tick whose call writes nothing, until the pool is full and '
+                'nothing wakes the encoder' % (grew, TICKS - TIGHT_BACKLOG,
+                                               TIGHT_BACKLOG))
     if kind in ('backlog', 'digital') and deepest < BACKLOG:
         return 'the deepest queue at an encode was %d, under the %d backlog' % (deepest, BACKLOG)
     if aleft or dleft:
         return '%d analog and %d digital samples never encoded' % (aleft, dleft)
-    if lost:
+    if kind == 'oversize':
+        if lost != TICKS:
+            return ('%d samples reported lost; every one of the %d sets is too '
+                    'big for the buffer' % (lost, TICKS))
+    elif lost:
         return '%d samples reported lost' % lost
     try:
         objs = objects(raw.decode('ascii'))
@@ -368,11 +382,11 @@ def judge(kind, raw, tail):
                 'only the last' % (len(dup), len(objs), n, ', '.join(d)))
     got = [(o['ts'], o['ai']) for o, _t, _d in objs if 'ai' in o]
     want = [(ts(k), [{'ch': j, 'val': val(k, j)} for j in range(NCH)])
-            for k in range(TICKS)]
+            for k in range(TICKS)] if kind != 'oversize' else []
     if got != want:
         miss = [w[0] for w in want if w not in got]
         return ('%d analog sample sets parsed, %d sent; first missing or wrong at '
-                'ts %s' % (len(got), TICKS, miss[0] if miss else '?'))
+                'ts %s' % (len(got), len(want), miss[0] if miss else '?'))
     if kind == 'steady':
         want_text = ''.join(steady_text(k) for k in range(TICKS)).encode('ascii')
         if raw != want_text:
@@ -380,7 +394,7 @@ def judge(kind, raw, tail):
                      if raw[i:i + 1] != want_text[i:i + 1])
             return ('the no-backlog bytes changed, first at byte %d: %r, not %r'
                     % (n, raw[n:n + 24], want_text[n:n + 24]))
-    if kind in ('digital', 'tight'):
+    if kind in ('digital', 'tight', 'oversize'):
         vals = sorted(e['val'] for o, _t, _d in objs for e in o.get('di', []))
         if vals != sorted(dio(k) for k in range(TICKS)):
             return '%d digital samples parsed, %d sent' % (len(vals), TICKS)
@@ -403,7 +417,7 @@ def check(src):
         exe = build(src, tmp)
         if not os.path.isabs(exe):
             return exe
-        for kind in ('steady', 'backlog', 'digital', 'tight'):
+        for kind in ('steady', 'backlog', 'digital', 'tight', 'oversize'):
             r = subprocess.run([exe, kind], capture_output=True, timeout=60)
             if r.returncode:
                 return '%s: the program failed (%d)' % (kind, r.returncode)
@@ -418,16 +432,9 @@ MUTANTS = (
     ('main: every queued sample set into one object',
      '            /* #1569: ONE sample set per object.',
      '            qSize--; if (0) /* #1569: ONE sample set per object.'),
-    ('round 2: a digital-only call takes no analog set',
-     '    if (digitalAlone && written < buffSize) {',
-     '    if (0 && digitalAlone && written < buffSize) {'),
-    # NOT a mutant here: dropping the strip that keeps digital_data out of the
-    # second object. In this single-threaded model it is EQUIVALENT -- the
-    # first object has taken every pending digital sample, or it filled the
-    # buffer and the set would not fit anyway. The strip guards the producer
-    # (a higher-priority task) queueing a tick between the two calls, which
-    # this harness does not model: without it the second call could choose
-    # digitalAlone again and take no set.
+    ('round 3: one object per call',
+     '        written += n;\n',
+     '        written += n;\n        break;\n'),
     ('a sample set is popped twice',
      '            startIndex = afterAiClose;\n',
      '            startIndex = afterAiClose;\n'
@@ -435,9 +442,18 @@ MUTANTS = (
     ('a sample set carries the next one\'s timestamp',
      '                            pPublicSampleList->Timestamp);',
      '                            pPublicSampleList->Timestamp + 37u);'),
-    ('round 1: digital rides with the oldest backlogged set',
-     '            && AInSampleList_Size() > 1u\n',
-     '            && AInSampleList_Size() > 1u && 0\n'),
+    ('digital ages measured from the trigger stamp',
+     '                    diRef - data.Timestamp,',
+     '                    trigStamp - data.Timestamp,'),
+    ('the reference is the trigger stamp, not the front set\'s',
+     '            diRef = pFront->Timestamp;',
+     '            (void)pFront;'),
+    ('a digital sample newer than the set rides with it',
+     '            if ((int32_t) (diRef - data.Timestamp) < 0) {',
+     '            if (0) {'),
+    ('a set-less object is stamped with the trigger stamp',
+     '                    diRef);',
+     '                    trigStamp);'),
     ('a digital sample is not consumed',
      '            if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;',
      '            if (!DIOSampleList_PeekFront(&state->DIOSamples, &data)) {\n                break;\n            }\n            startIndex += elemWritten;'),

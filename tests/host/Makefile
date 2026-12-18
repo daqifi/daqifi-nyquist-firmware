@@ -10586,7 +10586,8 @@ check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
 # one object), so the check is known to fail on it.
 .PHONY: check-1569-json-backlog
 check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c \
-                         ../../firmware/src/services/streaming.c $(RECIPES)
+                         ../../firmware/src/services/streaming.c \
+                         ../../firmware/src/Util/StreamingBufferPool.h $(RECIPES)
 	@python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c >/dev/null \
 	  || { python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c; exit 1; }
 	@python3 check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c
@@ -10599,7 +10600,8 @@ check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/
 # main's function.
 .PHONY: check-1569-dio-json-cap
 check-1569-dio-json-cap: check_1569_dio_json_cap.py ../../firmware/src/services/streaming.h \
-                         ../../firmware/src/services/streaming.c $(RECIPES)
+                         ../../firmware/src/services/streaming.c \
+                         ../../firmware/src/Util/StreamingBufferPool.h $(RECIPES)
 	@CC="$(CC)" python3 check_1569_dio_json_cap.py
 
 .PHONY: check-1200-parity
