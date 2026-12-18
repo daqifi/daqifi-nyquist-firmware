@@ -1533,7 +1533,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     break;
                 }
                 SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
-                StaLinkNoteAttempt();  // #1580: counts only inside an episode
+                StaLinkNoteAttempt();  // #1580: counts only inside an episode (one of the two connect sites)
 
             } else {
                 if (WDRV_WINC_STATUS_OK != WDRV_WINC_BSSCtxSetSSID(&pInstance->bssCtx, (uint8_t*) pInstance->pWifiSettings->ssid, strlen(pInstance->pWifiSettings->ssid))) {
@@ -2625,6 +2625,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     }
 
                     SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+                    StaLinkNoteAttempt();  // #1580: the reconnect after a link drop issues here
                     LOG_D("STA mode connection initiated\r\n");
                 }
             }
