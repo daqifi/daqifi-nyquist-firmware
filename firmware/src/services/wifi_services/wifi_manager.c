@@ -710,6 +710,10 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         }
         const uint32_t linkGen = StaLinkGen();  // #1580: before anything is decided
         LOG_D("STA mode: Station connected\r\n");
+        // #1580: the new connect completed, so any APPLY teardown is over.
+        // End its window: losing THIS association is a genuine link loss,
+        // not the teardown's own disconnect, and must open an episode.
+        gApplyTeardownStartTick = 0;
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
         {
             // #1580: close the link-loss episode, if one is open, with one line
