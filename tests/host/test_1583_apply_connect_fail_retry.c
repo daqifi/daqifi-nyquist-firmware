@@ -120,17 +120,29 @@ static bool SendEvent(wifi_manager_event_t e) {
     return true;
 }
 
-/* Critical-section stub. A test can make another task (app_WifiTask) run
- * just before the section is taken: g_preempt is called once, there. */
+/* Critical-section stub. A test can make another task run just before an
+ * outermost section is entered: g_preempt is called once, there.
+ *
+ * WHICH section is chosen by STATE, never by count: with
+ * g_preempt_after_window_end set, the hook fires only at the first outermost
+ * section entered after the APPLY window has been cleared. Counting sections
+ * broke when a stacked change added one ahead of the window's (#1582). The hook
+ * records how often it fired, and whether the window was clear when it did, so
+ * a test can prove it fired exactly where intended rather than passing because
+ * it never fired. */
+static volatile TickType_t gApplyTeardownStartTick;   /* defined below too (tentative) */
 static void (*g_preempt)(void);
-static int g_preempt_skip;   /* outermost sections to let pass before firing */
+static bool g_preempt_after_window_end;
+static int g_preempt_fired;
+static bool g_preempt_fired_window_clear;
 static int g_cs_depth;
 static void cs_enter(void) {
-    if (g_cs_depth == 0 && g_preempt != NULL && g_preempt_skip > 0) {
-        g_preempt_skip--;
-    } else if (g_cs_depth == 0 && g_preempt != NULL) {
+    if (g_cs_depth == 0 && g_preempt != NULL &&
+        (!g_preempt_after_window_end || gApplyTeardownStartTick == 0)) {
         void (*f)(void) = g_preempt;
         g_preempt = NULL;
+        g_preempt_fired++;
+        g_preempt_fired_window_clear = (gApplyTeardownStartTick == 0);
         f();
     }
     g_cs_depth++;
@@ -160,7 +172,9 @@ static void reset(bool staStarted) {
     g_disc_event = WIFI_MANAGER_EVENT_STA_CONNECTED;   /* none yet */
     g_now = 10000;
     g_preempt = NULL;
-    g_preempt_skip = 0;
+    g_preempt_after_window_end = false;
+    g_preempt_fired = 0;
+    g_preempt_fired_window_clear = false;
     g_cs_depth = 0;
     g_mdns_ip = 0;
     g_mdns_updates = 0;
@@ -305,6 +319,7 @@ TEST(a_connected_preempted_across_a_newer_arm_leaves_its_window) {
     g_now = 10000 + 1300;
     g_preempt = newer_apply_arms;
     StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
+    ASSERT_EQ(g_preempt_fired, 1);
     ASSERT_EQ(g_sent_conn, 1);
     ASSERT_EQ(gApplyTeardownStartTick, (TickType_t)(10000 + 1600));
     g_now = 10000 + 1700;
@@ -315,6 +330,7 @@ TEST(a_failure_preempted_across_a_newer_arm_leaves_its_window) {
     reset(true);
     g_preempt = newer_apply_arms;
     disconnect(T_M2M_ERR_SCAN_FAIL, 10000 + 1500);
+    ASSERT_EQ(g_preempt_fired, 1);
     ASSERT_EQ(gApplyTeardownStartTick, (TickType_t)(10000 + 1600));
     g_now = 10000 + 1700;
     ASSERT_TRUE(IsWithinApplyTeardownWindow());
@@ -405,8 +421,8 @@ TEST(connected_keeps_a_pending_ap_applys_address) {
 }
 
 /* The settings copy runs on a higher-priority task, so it can land while the
- * callback runs: here just before the clear's critical section (the second
- * one; the first is the window's). The mode must be read inside it. */
+ * callback runs: here just before the clear's critical section, the first one
+ * entered after the window is cleared. The mode must be read inside it. */
 static void apply_to_ap_now(void) {
     g_settings.networkMode = WIFI_MANAGER_NETWORK_MODE_AP;
     g_settings.ipAddr.Val = 0x0A170001u;
@@ -415,9 +431,10 @@ TEST(an_ap_apply_landing_during_connected_keeps_its_address) {
     reset(true);
     g_settings.ipAddr.Val = 0x0A000005u;                 /* an old STA lease */
     g_preempt = apply_to_ap_now;
-    g_preempt_skip = 1;
+    g_preempt_after_window_end = true;
     StaEventCallback(0, 7, WDRV_WINC_CONN_STATE_CONNECTED, (WDRV_WINC_CONN_ERROR)0);
-    ASSERT_TRUE(g_preempt == NULL);                      /* it did fire */
+    ASSERT_EQ(g_preempt_fired, 1);                       /* it fired, once, */
+    ASSERT_TRUE(g_preempt_fired_window_clear);           /* after the window ended */
     ASSERT_EQ(g_settings.ipAddr.Val, 0x0A170001u);
     ASSERT_EQ(g_cs_depth, 0);
 }
