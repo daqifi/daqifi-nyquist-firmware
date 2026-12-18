@@ -2284,7 +2284,19 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	@tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WIFI_APPLY_TEARDOWN_WINDOW_MS [0-9]+u' > $(APPLY1583_WIN); \
 	 test "`wc -l < $(APPLY1583_WIN)`" = 1 \
 	 || { echo "ERROR: #1583 -- could not find WIFI_APPLY_TEARDOWN_WINDOW_MS"; exit 1; }
-	@: > $(APPLY1583_FNS); \
+	@printf '#ifndef portTICK_PERIOD_MS\n#define portTICK_PERIOD_MS 1u /* the 1 kHz tick, pinned above */\n#endif\n' > $(APPLY1583_FNS); \
+	 tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'prev == "typedef struct {" && $$0 == "    uint32_t disconnects;" { p = 1; n++; print prev } \
+	          p && index($$0, "static void StaLinkNoteAttempt(void) {") == 1 { skip = 1 } \
+	          p && !skip { print } \
+	          p && skip && /^}/ { skip = 0 } \
+	          p && done_close && /^}/ { p = 0 } \
+	          p && index($$0, "static bool StaLinkEpisodeClose(") == 1 { done_close = 1 } \
+	          { prev = $$0 } END { if (n != 1) exit 3 }' >> $(APPLY1583_FNS) \
+	   && grep -q 'static bool StaLinkEpisodeClose(' $(APPLY1583_FNS) \
+	   && grep -q 'static void StaLinkEpisodeAbandon(void) {' $(APPLY1583_FNS) \
+	   && [ "`tail -1 $(APPLY1583_FNS)`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice the STA link-episode block out of $(WIFI_MGR_SRC)"; exit 1; }; \
 	 for f in 'static uint8_t __attribute__((unused)) GetEventFlagStatus(wifi_manager_stateFlag_t eventFlagState, uint16_t flag) {' \
 	          'static inline void ArmApplyTeardownDeadline(void) {' \
 	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
