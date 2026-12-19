@@ -155,6 +155,10 @@ Each of these used to be accepted, partly applied, or answered with stale data.
 
 ## SD logging
 
+### SD recording with the interface left at USB (#1425, closed)
+
+Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (STOP discards are counted; see "Streaming and encoders").
+
 - **USB never holds up a session that records to SD** (#1425, PR #1552). With `INTerface 0` (USB) and SD logging on, a full USB buffer made the encoder wait up to 10 s, and a host that stopped reading cost the recording about 80–85% of its samples. Now a packet that finds no room is dropped for USB, counted in `UsbDroppedBytes`, and the recording carries on. `INTerface 3` never waited.
 - **A pulled USB cable no longer ends an SD recording** (#1425, PR #1555). Such a session ended by itself after the dead-interface grace time (60 s by default), although the card was taking every byte.
 - **A card drop mid-session no longer ends the logging or its manifest** (PR #1473). A FAILNext 3 drop ends with its own session (#1518, PR #1531).
@@ -270,7 +274,6 @@ These issues are open at the time of writing.
 - **#1234: a WiFi TCP control session stalls, and is reset, while SD is logging.** It is much worse with `SD:PROTect 1`.
 - **#1407: an immediate WiFi reconnect is sometimes accepted but never answered.** PR #1535 roughly halves how often it happens.
 - **#1433: a chip-side remainder of the socket-number adoption** (#1428): a re-arm the WINC task services before it learns of the reused number still carries the old session.
-- **#1425 (open):** PRs #1552 and #1555 fix the USB-held and cable-pull cases.
 - **#1530: START is refused after 5 s on a card with many recording folders,** though the card has room.
 - **#1534: `SD:FILE` can change the name of a recording that has just started** (found by reading the source, not reproduced).
 - **#1245: `SYSTem:STReam:THRoughput` over USB after repeated runs** can lose its result block, and host writes then stall. Reboot between long diagnostic sequences.
