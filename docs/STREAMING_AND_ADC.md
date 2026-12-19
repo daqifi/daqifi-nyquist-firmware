@@ -367,9 +367,13 @@ replaces. Every other JSON config (2–5 pure-T1 channels, any OBDiag-on
 config) still keeps the #563 law via the shared `else`, unmeasured at
 precision 4 and tracked as follow-ups; so is JSON at precisions 5–10, and
 JSON on NQ2/NQ3.
-**The digital port is a cap input for exactly one cell (#1569).** JSON writes
-one object per sample set, and with `DIO:PORt:ENAble 1` a single NQ1 channel
-over USB sustains 70 % of 8602 Hz and no more (6021 Hz fits; 6451 Hz drops).
+**The digital port is a cap input for exactly one cell (#1569).** With
+`DIO:PORt:ENAble 1`, JSON writes each digital sample as an object of its own
+beside each sample set's, so a steady stream carries two objects per tick, and a
+single NQ1 channel over USB is capped at 70 % of 8602 Hz. On the shipped encoder
+6021 Hz fits and so did 6451 Hz (characterisation only; 80 % was not tried).
+70 % was set on an earlier encoder version that failed at 6451 Hz, and the
+operator kept it after the re-fit.
 `TransportMax` therefore takes the port's flag, and the USB/NQ1 JSON single
 becomes `800e6 / (93001 × 100 / 70)` = **6021 Hz** while the port is on —
 derived from the same period as the 8602 branch, so the two cannot drift.
