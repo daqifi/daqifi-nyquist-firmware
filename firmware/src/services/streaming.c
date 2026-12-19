@@ -1107,6 +1107,12 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * this one keeps a single computation self-consistent, #844 keeps the
      * admitted computation true of the session that actually starts. */
     StreamingEncoding enc = sc->Encoding;
+    /* #1569: the digital port is a cap input too (the JSON transport term),
+     * read ONCE for the same reason as Encoding. DIO:PORt:ENAble takes the
+     * config-change claim, so it cannot move under an arm that re-validates
+     * this computation (#844/#847). */
+    const bool* pDio = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
+    uint32_t dioOn = (pDio != NULL && *pDio) ? 1u : 0u;
 
     /* #921: each term is ALSO recorded so the capability document can publish
      * which one binds. They are recorded where they are already computed --
@@ -1178,7 +1184,7 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * (their wider ADC samples push more PB bytes/sample per Hz). */
     uint32_t transportMax = Streaming_TransportMaxFreq(
             iface, enc, total,
-            (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u);
+            (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
     termTransport = transportMax;   /* #921 */
     if (transportMax < maxFreq) maxFreq = transportMax;
 

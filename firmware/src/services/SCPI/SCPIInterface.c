@@ -7438,8 +7438,9 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * can be taken away inside the window too -- DIO:PORT:ENABLE 0 on a
      * DIO-only session is the reachable case, since SCPI_GPIOEnableSet has no
      * stream-state guard and IsEnabled is still false. The cap recompute below
-     * cannot catch it: Streaming_ComputeMaxFreqForConfig ignores DIO entirely
-     * and returns a perfectly healthy max for zero analog channels, so the
+     * cannot catch it: with zero analog channels Streaming_ComputeMaxFreqForConfig
+     * returns a perfectly healthy max whatever the port's state (the port is
+     * a cap input for one analog cell only, #1569), so the
      * session would arm and then emit nothing at all -- the same "START says
      * OK, nothing comes out" failure as the interface case (merge-gate audit).
      *
