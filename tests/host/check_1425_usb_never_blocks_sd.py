@@ -154,11 +154,8 @@ def build(src):
     return PRE + helpers[0] + MAIN % src[start:end], ''
 
 
-def check(src):
-    """'' when every state behaves, else what went wrong."""
-    prog, why = build(src)
-    if prog is None:
-        return why
+def run_c(prog):
+    """Compile and run. '' when it exits 0, else what went wrong."""
     with tempfile.TemporaryDirectory() as tmp:
         c, exe = os.path.join(tmp, 'uut.c'), os.path.join(tmp, 'uut')
         with open(c, 'w') as f:
@@ -169,6 +166,12 @@ def check(src):
             return 'does not compile:\n' + r.stderr
         r = subprocess.run([exe], capture_output=True, text=True)
         return '' if r.returncode == 0 else 'wrong behaviour:\n' + r.stdout
+
+
+def check(src):
+    """'' when every state behaves, else what went wrong."""
+    prog, why = build(src)
+    return why if prog is None else run_c(prog)
 
 
 MUTANTS = (
@@ -195,13 +198,13 @@ MUTANTS = (
 )
 
 
-def self_test(src):
+def self_test(src, check, mutants):
     src = src.replace('\r\n', '\n')
     failed = []
     control = check(src)
     if control:
         failed.append('the unchanged source fails: ' + control)
-    for name, old, new in MUTANTS:
+    for name, old, new in mutants:
         if old not in src:
             failed.append('%s: nothing to change' % name)
             continue
@@ -211,24 +214,26 @@ def self_test(src):
             failed.append('%s: %s' % (name, why or 'not caught'))
     for line in failed:
         print('FAIL', line)
-    print('self-test: %d mutants, %d problems' % (len(MUTANTS), len(failed)))
+    print('self-test: %d mutants, %d problems' % (len(mutants), len(failed)))
     return 1 if failed else 0
 
 
-def main(argv):
+def run_main(argv, usage, check, mutants, ok):
     selftest = '--self-test' in argv
     paths = [a for a in argv if a != '--self-test']
     if len(paths) != 1:
-        print(__doc__)
+        print(usage)
         return 2
     with open(paths[0], encoding='utf-8', newline='') as f:
         src = f.read()
     if selftest:
-        return self_test(src)
+        return self_test(src, check, mutants)
     why = check(src)
-    print('FAIL ' + why if why else 'ok: USB waits only when it is the one output, and every packet is booked once')
+    print('FAIL ' + why if why else ok)
     return 1 if why else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run_main(sys.argv[1:], __doc__, check, MUTANTS,
+                      'ok: USB waits only when it is the one output, and '
+                      'every packet is booked once'))

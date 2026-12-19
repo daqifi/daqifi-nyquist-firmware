@@ -2372,15 +2372,18 @@ $(SESSION1492_BIN): test_1492_session_send.c test_framework.h splice_c_funcs.py 
 	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1492_uut.c
 	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1492_session_send.c CircularBuffer_1492_uut.c
 
-# #1425: USB never holds up a session that also records to SD, and a packet is
-# booked once. Compiles the output writes out of streaming.c and runs every
-# output / SD state, with STOP at every point.
+# #1425: USB never holds up a session that also records to SD, a packet is booked
+# once, and a pulled cable does not end such a session. Each check compiles its
+# code out of streaming.c and runs every output / SD state.
 .PHONY: check-1425-usb-sd
-check-1425-usb-sd: check_1425_usb_never_blocks_sd.py \
+check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.py \
                    ../../firmware/src/services/streaming.c $(RECIPES)
 	@python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1425_usb_never_blocks_sd.py ../../firmware/src/services/streaming.c
+	@python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1425_unplug_keeps_sd.py ../../firmware/src/services/streaming.c
 
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
