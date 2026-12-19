@@ -141,8 +141,8 @@ static inline uint32_t Streaming_ComputeMaxFreq(uint32_t type1Count, uint32_t to
  * from it, so the two cannot drift apart. */
 #define STREAMING_JSON_1T1_PERIOD_NS    93001ULL
 /* #1569 (operator decision A, 2026-12-18): with the digital port on, one JSON
- * channel over USB sustains 70 % of that cap and no more; see the derivation
- * at the term's use in Streaming_TransportMaxFreq. */
+ * channel over USB is capped at 70 % of that cap; see the basis at the term's
+ * use in Streaming_TransportMaxFreq. */
 #define STREAMING_JSON_DIO_1CH_FIT_PCT  70ULL
 
 static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
@@ -735,28 +735,32 @@ static inline uint32_t Streaming_TransportMaxFreq(StreamingInterface interface,
                  * They fall through to the CSV coefficients + the x0.5 below. */
                 single = 11000u; A = 32000u; B = 2u;
                 jsonFitted = 1u;
-                /* #1569 (A): THE DIGITAL PORT ON, ONE CHANNEL. JSON writes one
-                 * object per sample set, and a set that carries digital
-                 * samples costs more bytes; in a backlog it grows (~96 ->
-                 * 110-116 B/set measured), which keeps the backlog going. The
-                 * 1-channel cap (8602, the additive's #920 branch -- 11000
-                 * here is dormant) has no room for that.
+                /* #1569 (A): THE DIGITAL PORT ON, ONE CHANNEL. With the port
+                 * on, JSON writes each digital sample as an object of its own
+                 * beside each sample set's object, so a steady stream carries
+                 * two objects per tick (96-98 -> 111-113 B/tick measured at
+                 * one channel, about +15 %). The 1-channel cap (8602, the
+                 * additive's #920 branch -- 11000 here is dormant) has no
+                 * room for that.
                  *
-                 * BASIS: fit of fw#1575's image (crc32 831F9388), USB, 1xT1,
-                 * OBDiag off, precision 4, the port on, in steps of 5 % of
-                 * 8602. A step fits when 4 of 4 steady 10 s trials drop 0
-                 * (QueueDroppedSamples) and its 0.5 s-pause loss is within
-                 * main's mean + range at the same rate:
-                 *   75 %  6451 Hz  drops 225 / 3 / 87 / 0      fails
-                 *   70 %  6021 Hz  drops 0 / 0 / 0 / 0         fits
-                 *   65 %  5591 Hz  drops 0 / 0 / 0 / 0         fits
-                 * So the ceiling lies in [6021, 6451). The value is the
-                 * highest step that fit, derived from the same period the
-                 * additive branch uses, NOT written as a literal:
+                 * BASIS: fit of fw#1575's final head (3129ea44, crc32
+                 * A824606C), USB, 1xT1, OBDiag off, precision 4, the port on.
+                 * A step fits when 4 of 4 steady 10 s trials drop 0
+                 * (QueueDroppedSamples) and the mean 0.5 s-pause loss is
+                 * within main's mean + range at the same rate:
+                 *   70 %  6021 Hz  drops 0 / 0 / 0 / 0, pause 1191 <= 1228  fits
+                 *   75 %  6451 Hz  drops 0 / 0 / 0 / 0, pause 1411 <= 1474  fits
+                 * 75 % was characterisation only, on a build with this define
+                 * at 75; 80 % was not tried. 70 % was first chosen on an
+                 * earlier version of the encoder, which put digital samples
+                 * inside the set's object and failed at 75 % (drops 225 / 3 /
+                 * 87 / 0). After the re-fit the operator kept 6021, so the
+                 * cap sits at least one 5 % step below the measured ceiling.
+                 * The value is derived from the same period the additive
+                 * branch uses, NOT written as a literal:
                  *   93001 * 100 / 70 = 132858 ns -> 800e6/132858 = 6021 Hz
-                 * (= floor(0.70 * 8602.5)). No further margin: the trials were
-                 * 10 s, not the 600 s soaks behind the other JSON caps, and
-                 * 6021 is the value the operator chose with that disclosed.
+                 * (= floor(0.70 * 8602.5)). The trials were 10 s, not the
+                 * 600 s soaks behind the other JSON caps.
                  *
                  * WHAT IT DOES NOT COVER. 16 channels fit at their current
                  * 1416 with the port on (same fit), so the A/(B+n) arm is
