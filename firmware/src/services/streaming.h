@@ -136,6 +136,15 @@ static inline uint32_t Streaming_ComputeMaxFreq(uint32_t type1Count, uint32_t to
  * Margins verified per-config by the #557 at-cap revalidation. nMon = monitoring
  * channels in the scan (8 when OBDiag on, else 0); arm = any scanned channel.
  */
+/* #920: the 1xT1 JSON additive period, 800e6/93001 = 8602 Hz (see the branch
+ * that uses it). Named because #1569's DIO-aware transport term is derived
+ * from it, so the two cannot drift apart. */
+#define STREAMING_JSON_1T1_PERIOD_NS    93001ULL
+/* #1569 (operator decision A, 2026-12-18): with the digital port on, one JSON
+ * channel over USB sustains 70 % of that cap and no more; see the derivation
+ * at the term's use in Streaming_TransportMaxFreq. */
+#define STREAMING_JSON_DIO_1CH_FIT_PCT  70ULL
+
 static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
                                                     uint32_t nMon, uint32_t isProtoBuf,
                                                     uint32_t isJson,
@@ -325,7 +334,7 @@ static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2us
          * nT1 == 0 with armed == 0 is a zero-channel config. The caller never
          * passes it (Streaming_ComputeMaxFreqTermsForConfigIface gates on
          * total > 0), and `<= 1u` mirrors the #832 branch's shape. */
-        period_ns = 93001ULL;
+        period_ns = STREAMING_JSON_1T1_PERIOD_NS;
         num = 800000000ULL;   /* the 0.93 margin is in period_ns, not in num */
     } else if (isJson != 0u && armed != 0u && nMon == 0u) {
         /* #920 (2026-09-15): JSON, scan armed, OBDiag off -- ALL such configs,
@@ -555,6 +564,10 @@ static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2use
  *                       NQ1 only, and NQ2/NQ3 emit wider PB varints per sample, so
  *                       the same Hz pushes more transport bytes — the NQ1-raised Hz
  *                       cap would over-cap them and risk silent transport overflow.
+ * @param dioOn          1 when the digital port streams (DIO:PORt:ENAble 1).
+ *                       Moves exactly one value: 1-channel JSON on USB/NQ1
+ *                       (#1569). Every other cell ignores it -- no other cap
+ *                       accounts for the port (#1577).
  * @return transport-limited max frequency in Hz
  */
 /* #619: both CSV encodings share the CSV encoder, the CSV header and the CSV
@@ -569,7 +582,8 @@ static inline bool Streaming_EncodingIsCsv(StreamingEncoding e)
 static inline uint32_t Streaming_TransportMaxFreq(StreamingInterface interface,
                                                   StreamingEncoding encoding,
                                                   uint32_t totalChannels,
-                                                  uint32_t isNQ1) {
+                                                  uint32_t isNQ1,
+                                                  uint32_t dioOn) {
     if (totalChannels == 0) return STREAMING_ISR_MAX_HZ;
     /* Explicit encoding handling (Qodo): unknown encodings cap at 1 Hz so a
      * future/garbage value can never over-cap. */
@@ -721,6 +735,44 @@ static inline uint32_t Streaming_TransportMaxFreq(StreamingInterface interface,
                  * They fall through to the CSV coefficients + the x0.5 below. */
                 single = 11000u; A = 32000u; B = 2u;
                 jsonFitted = 1u;
+                /* #1569 (A): THE DIGITAL PORT ON, ONE CHANNEL. JSON writes one
+                 * object per sample set, and a set that carries digital
+                 * samples costs more bytes; in a backlog it grows (~96 ->
+                 * 110-116 B/set measured), which keeps the backlog going. The
+                 * 1-channel cap (8602, the additive's #920 branch -- 11000
+                 * here is dormant) has no room for that.
+                 *
+                 * BASIS: fit of fw#1575's image (crc32 831F9388), USB, 1xT1,
+                 * OBDiag off, precision 4, the port on, in steps of 5 % of
+                 * 8602. A step fits when 4 of 4 steady 10 s trials drop 0
+                 * (QueueDroppedSamples) and its 0.5 s-pause loss is within
+                 * main's mean + range at the same rate:
+                 *   75 %  6451 Hz  drops 225 / 3 / 87 / 0      fails
+                 *   70 %  6021 Hz  drops 0 / 0 / 0 / 0         fits
+                 *   65 %  5591 Hz  drops 0 / 0 / 0 / 0         fits
+                 * So the ceiling lies in [6021, 6451). The value is the
+                 * highest step that fit, derived from the same period the
+                 * additive branch uses, NOT written as a literal:
+                 *   93001 * 100 / 70 = 132858 ns -> 800e6/132858 = 6021 Hz
+                 * (= floor(0.70 * 8602.5)). No further margin: the trials were
+                 * 10 s, not the 600 s soaks behind the other JSON caps, and
+                 * 6021 is the value the operator chose with that disclosed.
+                 *
+                 * WHAT IT DOES NOT COVER. 16 channels fit at their current
+                 * 1416 with the port on (same fit), so the A/(B+n) arm is
+                 * untouched; 2..15 channels with the port on are unmeasured.
+                 * A 1-channel config that is not pure-T1 (1xT2, or OBDiag on)
+                 * takes this value too: it can only lower those caps, but it
+                 * is not measured there. Other interfaces already cap 1-channel
+                 * JSON below 6021 (WiFi 2337, SD 3750, USB+SD 3250), and
+                 * NQ2/NQ3 never reach this arm (USB JSON 7500 there, port on
+                 * or off). None of that is evidence those cells are DIO-safe.
+                 * #1577 tracks the rest. */
+                if (dioOn != 0u) {
+                    single = (uint32_t)(800000000ULL /
+                            ((STREAMING_JSON_1T1_PERIOD_NS * 100ULL)
+                             / STREAMING_JSON_DIO_1CH_FIT_PCT));
+                }
             }
             else {
                 if (isNQ1 && !json) { single = 20000u; A = 90000u; B = 1u; }
