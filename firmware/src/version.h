@@ -16,7 +16,7 @@ extern "C" {
 #define HARDWARE_REVISION "2.0.0"
 
 //! Firmware revision string
-#define FIRMWARE_REVISION "3.9.1"
+#define FIRMWARE_REVISION "3.10.0"
 
 #ifdef __cplusplus
 }
