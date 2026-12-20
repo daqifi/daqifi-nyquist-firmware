@@ -158,7 +158,7 @@ void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t 
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> (test hook build only):
  * 1 = the next n buffer requests lose their SPI response, 2 = the next n are
  * duplicated; 0 disarms both. Ended by any WINC (re)initialisation. */
-void hif_fault_arm(uint8_t u8Kind, uint32_t n);
+uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n);
 /**
 *   @fn         hif_register_cb
 *   @brief

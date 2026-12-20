@@ -144,10 +144,13 @@ void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t 
  * Cleared by hif_init()/hif_deinit(). */
 static volatile uint32_t s_u32FaultDupReq;
 
-void hif_fault_arm(uint8_t u8Kind, uint32_t n)
+uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n)
 {
-    nm_spi_fault_lose_write_rsp(WIFI_HOST_RCV_CTRL_2, (u8Kind == 1U) ? n : 0U);
+    uint32_t unused = nm_spi_fault_lose_write_rsp(WIFI_HOST_RCV_CTRL_2, (u8Kind == 1U) ? n : 0U);
+
+    unused += s_u32FaultDupReq;
     s_u32FaultDupReq = (u8Kind == 2U) ? n : 0U;
+    return unused;
 }
 
 static void hif_fault_dup_request(void)

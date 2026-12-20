@@ -11415,6 +11415,54 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
     return SCPI_RES_OK;
 }
 
+#if HOOK_WINC_FAULT()
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> -- BENCH/TEST-ONLY fault
+ * injection into the WINC's TX buffer handshake (m2m_hif.c hif_send()):
+ *   1  the next n buffer requests (CTRL_2 writes) land, and their SPI response
+ *      is then reported lost -- the bus fault that, resent, leaked a buffer
+ *      per occurrence. A correct driver does not resend, and leaks nothing.
+ *   2  the next n buffer requests are duplicated: the first grant is
+ *      abandoned (leaked) and the buffer asked for again. ~50 leave the WINC
+ *      with no TX buffers, which the zero-grant backstop must then reset.
+ *   0  disarm both (n ignored but required).
+ * Ended by any WINC (re)initialisation, so also by a reboot.
+ *
+ * Its own command, not a value of SYST:STOR:SD:FAILNext: that one is SD's,
+ * armed and consumed in the SD stack (drv_sdspi.c, sd_card_manager.c), and
+ * every other SYSTem:DIAGnostic node is a read-only query. USB only, for the
+ * reason FAILNext gives (SCPIStorageSD.c): it exists to break the device.
+ * Both edges are logged, never deduplicated. Behind HOOK_WINC_FAULT(). */
+#define WINC_FAULT_MAX_N 1000
+static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
+{
+    int32_t kind, n;
+    uint32_t unused;
+
+    if (wifi_tcp_server_ContextIsTcp(context)) {
+        LOG_E("SYST:DIAG:WINC:FAULT refused over TCP - USB only.");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    if (!SCPI_ParamInt32(context, &kind, TRUE) || !SCPI_ParamInt32(context, &n, TRUE)) {
+        return SCPI_RES_ERR;
+    }
+    if (kind < 0 || kind > 2 || n < 0 || n > WINC_FAULT_MAX_N) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    /* What the previous arm left unused, so a bench test can prove its
+     * injections were consumed rather than assume it. */
+    unused = hif_fault_arm((uint8_t)kind, (uint32_t)n);
+    if (kind == 0 || n == 0) {
+        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT disarmed; %lu unused.", (unsigned long)unused);
+    } else {
+        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT %ld,%ld ARMED - WiFi faults injected. Bench use only.",
+              (long)kind, (long)n);
+    }
+    return SCPI_RES_OK;
+}
+#endif
+
 /* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply, every number at its
  * 10-digit maximum and both rings full, plus the NUL:
  *   the eleven #589/#925/#930/#1262 fields                         241
@@ -11444,51 +11492,6 @@ _Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
                "SPIBus:STATs? snapshots do not fit the shared buffer");
 _Static_assert((SPIBUS_STATS_SNAP_OFFSET % 8U) == 0U,
                "SPIBus:STATs? snapshots must start 8-byte aligned (the buffer is)");
-
-#if HOOK_WINC_FAULT()
-/* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> -- BENCH/TEST-ONLY fault
- * injection into the WINC's TX buffer handshake (m2m_hif.c hif_send()):
- *   1  the next n buffer requests (CTRL_2 writes) land, and their SPI response
- *      is then reported lost -- the bus fault that, resent, leaked a buffer
- *      per occurrence. A correct driver does not resend, and leaks nothing.
- *   2  the next n buffer requests are duplicated: the first grant is
- *      abandoned (leaked) and the buffer asked for again. ~50 leave the WINC
- *      with no TX buffers, which the zero-grant backstop must then reset.
- *   0  disarm both (n ignored but required).
- * Ended by any WINC (re)initialisation, so also by a reboot.
- *
- * Its own command, not a value of SYST:STOR:SD:FAILNext: that one is SD's,
- * armed and consumed in the SD stack (drv_sdspi.c, sd_card_manager.c), and
- * every other SYSTem:DIAGnostic node is a read-only query. USB only, for the
- * reason FAILNext gives (SCPIStorageSD.c): it exists to break the device.
- * Both edges are logged, never deduplicated. Behind HOOK_WINC_FAULT(). */
-#define WINC_FAULT_MAX_N 1000
-static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
-{
-    int32_t kind, n;
-
-    if (wifi_tcp_server_ContextIsTcp(context)) {
-        LOG_E("SYST:DIAG:WINC:FAULT refused over TCP - USB only.");
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-        return SCPI_RES_ERR;
-    }
-    if (!SCPI_ParamInt32(context, &kind, TRUE) || !SCPI_ParamInt32(context, &n, TRUE)) {
-        return SCPI_RES_ERR;
-    }
-    if (kind < 0 || kind > 2 || n < 0 || n > WINC_FAULT_MAX_N) {
-        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
-        return SCPI_RES_ERR;
-    }
-    hif_fault_arm((uint8_t)kind, (uint32_t)n);
-    if (kind == 0 || n == 0) {
-        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT disarmed.");
-    } else {
-        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT %ld,%ld ARMED - WiFi faults injected. Bench use only.",
-              (long)kind, (long)n);
-    }
-    return SCPI_RES_OK;
-}
-#endif
 
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {

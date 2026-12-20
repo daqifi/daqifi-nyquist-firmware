@@ -31,7 +31,7 @@
 #include "Util/TestHooks.h"   /* HOOK_WINC_FAULT(), also for the old sources */
 #ifdef TEST1592_OLD_SOURCE
 void hif_zero_grant_state(uint32_t *a, uint32_t *b, uint32_t *c) { *a = *b = *c = 0; }
-void hif_fault_arm(uint8_t k, uint32_t n) { (void)k; (void)n; }
+uint32_t hif_fault_arm(uint8_t k, uint32_t n) { (void)k; (void)n; return 0U; }
 #endif
 #include "test_framework.h"
 
@@ -378,6 +378,20 @@ TEST(fault_kind_2_leaks_one_buffer_per_use)
     ASSERT_EQ(gGrants, 5);
 }
 
+/* Re-arming reports what the previous arm left unused, which is how the
+ * bench test proves its injections fired. */
+TEST(rearming_reports_unused_injections)
+{
+    setup(4);
+    hif_fault_arm(1, 10);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(hif_fault_arm(2, 5), 8);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(hif_fault_arm(0, 0), 4);
+    ASSERT_EQ(hif_fault_arm(0, 0), 0);
+}
+
 TEST(winc_init_disarms_the_faults)
 {
     setup(4);
@@ -411,6 +425,7 @@ int main(void)
 #if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
     RUN(fault_kind_1_loses_request_responses_and_leaks_nothing);
     RUN(fault_kind_2_leaks_one_buffer_per_use);
+    RUN(rearming_reports_unused_injections);
     RUN(winc_init_disarms_the_faults);
 #endif
     return TEST_SUMMARY();

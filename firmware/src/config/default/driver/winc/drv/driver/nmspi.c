@@ -1062,15 +1062,19 @@ int8_t nm_spi_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu
 #if HOOK_WINC_FAULT()
 /* #1592: arm SYSTem:DIAGnostic:WINC:FAULT 1 (see s_u32FaultRspCount); n = 0
  * disarms. */
-void nm_spi_fault_lose_write_rsp(uint32_t u32Addr, uint32_t n)
+uint32_t nm_spi_fault_lose_write_rsp(uint32_t u32Addr, uint32_t n)
 {
+    uint32_t unused;
+
     if (OSAL_RESULT_TRUE != OSAL_MUTEX_Lock(&s_spiLock, OSAL_WAIT_FOREVER))
     {
-        return;
+        return 0U;
     }
+    unused = s_u32FaultRspCount;
     s_u32FaultRspAddr = u32Addr;
     s_u32FaultRspCount = n;
     (void)OSAL_MUTEX_Unlock(&s_spiLock);
+    return unused;
 }
 #endif
 
