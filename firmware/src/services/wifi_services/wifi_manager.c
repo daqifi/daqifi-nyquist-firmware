@@ -56,6 +56,16 @@ typedef enum {
     // a recovery request (a REINIT, and a HardReset of the healthy new link).
     // Appended for the same reason as the one above.
     WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED,
+    // #1583 r2: an ERROR raised by a link or socket EVENT (the WINC's
+    // callbacks, and the ERROR a non-teardown disconnect queues), which an
+    // APPLY teardown can itself cause.  Handled by the ERROR code, and the
+    // ONLY kind the teardown window may drop.  A plain ERROR is raised
+    // synchronously by this task's own setup code (INIT, the STA restart
+    // path, the HardReset divert); a teardown never causes one, and it is
+    // always handled.  Keyed on origin, not time: the restart path fails
+    // inside the window by construction (it connects ~500 ms after arming
+    // it).  Appended for the same reason as the ones above.
+    WIFI_MANAGER_EVENT_LINK_ERROR,
 } wifi_manager_event_t;
 
 typedef struct {
@@ -424,6 +434,16 @@ static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {
         gApplyTeardownStartTick = 0;
     }
     taskEXIT_CRITICAL();
+}
+
+// #1583 r2: whether the ERROR handler drops this ERROR as an APPLY teardown's
+// own cascade.  Origin first (see WIFI_MANAGER_EVENT_LINK_ERROR), then the
+// window: a synchronous ERROR from a restart path is never dropped, so a
+// failure of the new connect's setup is retried rather than leaving the STA
+// down with nothing left to retry it.
+static bool IsApplyTeardownCascadeError(uint16_t event) {
+    return (WIFI_MANAGER_EVENT_LINK_ERROR == event) &&
+           IsWithinApplyTeardownWindow();
 }
 
 //===========================================================
@@ -797,7 +817,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                     gStateMachineContext.pTcpServerContext->socketOpenFails++;
                     taskEXIT_CRITICAL();
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -820,7 +840,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 if (gStateMachineContext.pTcpServerContext != NULL) {
                     gStateMachineContext.pTcpServerContext->listenFails++;  // #560 Opt 0
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -863,7 +883,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 if (gStateMachineContext.pTcpServerContext != NULL) {
                     gStateMachineContext.pTcpServerContext->acceptFails++;  // #560 Opt 0
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -1831,7 +1851,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) {
                 break;
             }
-            SendEvent(WIFI_MANAGER_EVENT_ERROR);
+            SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a link event
             break;
         case WIFI_MANAGER_EVENT_REINIT:
             // #416 / #446: deadline-based retry backoff.  The ERROR
@@ -2726,6 +2746,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
             break;
         case WIFI_MANAGER_EVENT_ERROR:
+        case WIFI_MANAGER_EVENT_LINK_ERROR:
             {
                 static bool errorLogged = false;
                 static int consecutiveErrors = 0;
@@ -2734,17 +2755,24 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 // triggered teardown (#440 HardReset divert path or
                 // BSSDisconnect-then-reconfig), demote the log and don't
                 // bump the consecutive-error counter — those events are
-                // intentional, not faults.  Same wrap-safe time-window
-                // discriminator used in StaEventCallback so genuine
-                // failures (wrong password etc.) past the window still
-                // LOG_E and bump the counter.  Short-circuit the rest of
-                // the recovery pipeline as well: the existing power-
-                // efficient reconnect logic below would otherwise queue
-                // a REINIT that restarts the STA in the middle of the
-                // teardown.  A connect that FAILED after the teardown
-                // ended the window in StaEventCallback (#1583), so its
-                // ERROR does not take this branch and is retried.
-                if (IsWithinApplyTeardownWindow()) {
+                // intentional, not faults.  Short-circuit the rest of the
+                // recovery pipeline as well: the existing power-efficient
+                // reconnect logic below would otherwise queue a REINIT that
+                // restarts the STA in the middle of the teardown.
+                //
+                // #1583: only a LINK_ERROR (a link or socket event) can be
+                // that cascade, and only inside the window
+                // (IsApplyTeardownCascadeError).  Every other failure is
+                // retried:
+                //  - a connect the WINC reports failed after the teardown
+                //    issued it ends the window in StaEventCallback;
+                //  - a synchronous failure of a restart path's own setup
+                //    (INIT, the STA restart's context/DHCP/connect calls,
+                //    the HardReset divert) is a plain ERROR, which this
+                //    branch never drops.  It lands inside the window by
+                //    construction, and STA_STARTED/STA_CONNECTED are clear
+                //    by then, so dropping it left nothing to retry it.
+                if (IsApplyTeardownCascadeError(event)) {
                     LOG_I("WiFi event ERROR during APPLY teardown\r\n");
                     returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
                     break;

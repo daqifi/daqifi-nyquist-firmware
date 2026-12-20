@@ -2278,14 +2278,26 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	       echo "       wdrv_winc_common.h) or the 1 kHz tick changed. The test models"; \
 	       echo "       them; re-derive it first."; exit 1; }
 	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
-	 printf '%s' "$$pp" | grep -qF 'if (IsWithinApplyTeardownWindow()) { LOG_I("WiFi event ERROR during APPLY teardown\r\n"); returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED; break; }' \
-	 || { echo "ERROR: #1583 -- the ERROR handler no longer decides its retry by"; \
-	      echo "       IsWithinApplyTeardownWindow() alone. This test models that"; \
-	      echo "       decision as 'retried iff the window is closed'. Re-derive it."; exit 1; }
+	 printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_ERROR: case WIFI_MANAGER_EVENT_LINK_ERROR: { static bool errorLogged = false;' \
+	 && printf '%s' "$$pp" | grep -qF 'if (IsApplyTeardownCascadeError(event)) { LOG_I("WiFi event ERROR during APPLY teardown\r\n"); returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED; break; }' \
+	 || { echo "ERROR: #1583 -- the ERROR handler no longer handles ERROR and LINK_ERROR"; \
+	      echo "       together, or no longer decides its retry by"; \
+	      echo "       IsApplyTeardownCascadeError(event) alone. This test models that"; \
+	      echo "       decision as 'retried iff that helper is false'. Re-derive it."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null`; \
+	 sk=`printf '%s\n' "$$pp" | awk 'index($$0, "static void SocketEventCallback(SOCKET socket,") == 1 { p = 1 } p { print } p && /^}/ { p = 0 }'`; \
+	 all=`printf '%s' "$$pp" | grep -o 'SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR)' | wc -l`; \
+	 sock=`printf '%s' "$$sk" | grep -o 'SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR)' | wc -l`; \
+	 test "$$all" = 4 && test "$$sock" = 3 \
+	 || { echo "ERROR: #1583 r2 -- LINK_ERROR, the only ERROR the APPLY teardown window"; \
+	      echo "       may drop, is sent from $$all place(s), $$sock in SocketEventCallback."; \
+	      echo "       Expected exactly 4: the 3 socket-event failures and the ERROR a"; \
+	      echo "       non-teardown disconnect queues. A synchronous failure (INIT, a"; \
+	      echo "       restart path) must send a plain ERROR, which is never dropped."; exit 1; }
 	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
 	 printf '%s' "$$pp" | grep -qF 'InvalidateStaLinkStateForDisconnect(event); CloseUdpSocket(&pInstance->udpServerSocket);' \
 	 && printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_STA_DISCONNECTED: case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED: returnStatus' \
-	 && printf '%s' "$$pp" | grep -qF 'if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) { break; } SendEvent(WIFI_MANAGER_EVENT_ERROR); break;' \
+	 && printf '%s' "$$pp" | grep -qF 'if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) { break; } SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR); break;' \
 	 || { echo "ERROR: #1583 -- the STA_DISCONNECTED handler no longer queues its ERROR"; \
 	      echo "       for STA_DISCONNECTED only. This test models a teardown-classified"; \
 	      echo "       disconnect as queuing NO ERROR. Re-derive it."; exit 1; }
@@ -2309,6 +2321,7 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	          'static inline void ArmApplyTeardownDeadline(void) {' \
 	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
 	          'static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {' \
+	          'static bool IsApplyTeardownCascadeError(uint16_t event) {' \
 	          'static void InvalidateStaLinkState(void) {' \
 	          'static void InvalidateStaLinkStateForDisconnect(uint16_t event) {' \
 	          'static void StaEventCallback(DRV_HANDLE handle,' \

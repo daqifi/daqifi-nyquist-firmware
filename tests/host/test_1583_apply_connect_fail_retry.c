@@ -8,11 +8,18 @@
  * error codes (their values pinned by the rule against m2m_types.h and
  * wdrv_winc_common.h), the tick counter, the logger and SendEvent.
  *
- * Whether the ERROR that follows a disconnect is retried is decided in the
- * ERROR handler by one test, IsWithinApplyTeardownWindow(): inside the window
- * it logs and breaks before queuing REINIT. The rule pins that branch, so the
- * question this test asks of the callback is the one that decides the retry:
- * after the callback, is the window still open?
+ * Whether an ERROR is retried is decided in the ERROR handler by one test,
+ * IsApplyTeardownCascadeError(event) (spliced verbatim): when it is true the
+ * handler logs and breaks before queuing REINIT. The rule pins that branch.
+ * The ERROR a disconnect queues is a LINK_ERROR (pinned), so the question this
+ * test asks of the callback is the one that decides the retry: after the
+ * callback, is the window still open?
+ *
+ * r2: an ERROR raised SYNCHRONOUSLY by a restart path (INIT, the STA restart's
+ * context/DHCP/connect calls, the HardReset divert) is a plain ERROR, and is
+ * retried even inside the window. The rule pins that LINK_ERROR is sent from
+ * exactly the 3 socket-event failures and the disconnect handler, so every
+ * synchronous site sends a plain ERROR.
  *
  * Without the fix, a scan failure that lands inside the window after the
  * restart path issued its new connect is logged at LOG_I and leaves the
@@ -60,7 +67,9 @@ typedef struct {
 typedef enum {
     WIFI_MANAGER_EVENT_STA_CONNECTED = 100,
     WIFI_MANAGER_EVENT_STA_DISCONNECTED,
-    WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED
+    WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED,
+    WIFI_MANAGER_EVENT_ERROR,
+    WIFI_MANAGER_EVENT_LINK_ERROR
 } wifi_manager_event_t;
 
 /* What InvalidateStaLinkState touches (r3): the settings fields, the RSSI/BSSID
@@ -181,13 +190,18 @@ static void reset(bool staStarted) {
     ArmApplyTeardownDeadline();         /* the restart path arms the window */
 }
 
+/* Whether an ERROR of this kind, handled now, is retried: the ERROR handler
+ * breaks before queuing REINIT iff IsApplyTeardownCascadeError (pinned). */
+static bool handled_error_is_retried(wifi_manager_event_t e) {
+    return !IsApplyTeardownCascadeError(e);
+}
+
 /* Whether this disconnect ends in a retry. The STA_DISCONNECTED handler
- * queues an ERROR only for STA_DISCONNECTED, not for the teardown event, and
- * the ERROR handler retries iff the window is closed when it runs. Both are
- * pinned against the firmware text by the Makefile. */
+ * queues a LINK_ERROR only for STA_DISCONNECTED, not for the teardown event.
+ * Both are pinned against the firmware text by the Makefile. */
 static bool error_is_retried(void) {
     return g_disc_event == WIFI_MANAGER_EVENT_STA_DISCONNECTED &&
-           !IsWithinApplyTeardownWindow();
+           handled_error_is_retried(WIFI_MANAGER_EVENT_LINK_ERROR);
 }
 
 static void disconnect(int code, TickType_t at) {
@@ -471,6 +485,63 @@ TEST(a_plain_disconnect_still_clears_everything) {
     ASSERT_TRUE(caches_cleared());
 }
 
+/* r2 (pin3 audit): the STA restart path arms the window, waits 500 ms, then
+ * sets up and issues its connect on this task. A synchronous failure there --
+ * the BSS/auth context, IPUseDHCPSet refusing because the old association
+ * completed during the wait, BSSConnect -- raises a plain ERROR inside the
+ * window with STA_STARTED/STA_CONNECTED already clear. It must queue REINIT. */
+TEST(a_synchronous_restart_failure_inside_the_window_queues_reinit) {
+    reset(false);                       /* the restart path cleared STA_STARTED */
+    g_now = 10000 + 500;                /* after its vTaskDelay(500) */
+    ASSERT_TRUE(IsWithinApplyTeardownWindow());
+    ASSERT_TRUE(handled_error_is_retried(WIFI_MANAGER_EVENT_ERROR));
+}
+
+/* ...at every millisecond of the window, including the HardReset divert's
+ * INIT path, whose timing is unmeasured. */
+TEST(a_synchronous_failure_is_retried_anywhere_in_the_window) {
+    TickType_t ms;
+    int dropped = 0;
+    for (ms = 0; ms < WIFI_APPLY_TEARDOWN_WINDOW_MS; ms++) {
+        reset(false);
+        g_now = 10000 + ms;
+        if (!IsWithinApplyTeardownWindow()) { dropped = -1; break; }
+        if (!handled_error_is_retried(WIFI_MANAGER_EVENT_ERROR)) dropped++;
+    }
+    ASSERT_EQ(dropped, 0);
+}
+
+/* It does not end the window either: the teardown's own late disconnect,
+ * still in flight, must stay demoted (no LOG_E, no second recovery). */
+TEST(a_synchronous_failure_leaves_the_window_for_the_teardowns_disconnect) {
+    reset(false);
+    TickType_t armed = gApplyTeardownStartTick;
+    g_now = 10000 + 500;
+    ASSERT_TRUE(handled_error_is_retried(WIFI_MANAGER_EVENT_ERROR));
+    ASSERT_EQ(gApplyTeardownStartTick, armed);
+    disconnect(0, 10000 + 900);
+    ASSERT_EQ(g_disc_event, WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED);
+    ASSERT_EQ(g_log_e, 0);
+}
+
+/* Control: a LINK_ERROR (a socket or link event a teardown can cause) is
+ * still dropped inside the window, and retried after it. */
+TEST(a_link_error_is_dropped_inside_the_window_and_retried_after) {
+    reset(true);
+    g_now = 10000 + 500;
+    ASSERT_FALSE(handled_error_is_retried(WIFI_MANAGER_EVENT_LINK_ERROR));
+    g_now = 10000 + WIFI_APPLY_TEARDOWN_WINDOW_MS;
+    ASSERT_TRUE(handled_error_is_retried(WIFI_MANAGER_EVENT_LINK_ERROR));
+}
+
+/* Control: with no APPLY, neither kind is ever dropped. */
+TEST(with_no_window_every_error_is_retried) {
+    reset(false);
+    gApplyTeardownStartTick = 0;
+    ASSERT_TRUE(handled_error_is_retried(WIFI_MANAGER_EVENT_ERROR));
+    ASSERT_TRUE(handled_error_is_retried(WIFI_MANAGER_EVENT_LINK_ERROR));
+}
+
 int main(void) {
     printf("#1583 connect failure inside the APPLY teardown window (real StaEventCallback)\n");
     RUN(scan_failure_of_the_new_connect_inside_the_window_is_retried);
@@ -493,5 +564,10 @@ int main(void) {
     RUN(a_teardown_handled_before_the_new_connect_clears_the_link);
     RUN(a_plain_disconnect_still_clears_everything);
     RUN(a_failure_preempted_across_a_newer_arm_leaves_its_window);
+    RUN(a_synchronous_restart_failure_inside_the_window_queues_reinit);
+    RUN(a_synchronous_failure_is_retried_anywhere_in_the_window);
+    RUN(a_synchronous_failure_leaves_the_window_for_the_teardowns_disconnect);
+    RUN(a_link_error_is_dropped_inside_the_window_and_retried_after);
+    RUN(with_no_window_every_error_is_retried);
     return TEST_SUMMARY();
 }
