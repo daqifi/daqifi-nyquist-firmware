@@ -569,7 +569,11 @@ extern "C" {
     /** @brief #1580: copy the STA link-loss counters (one critical section). */
     void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out);
 
-    /** @brief #1580: zero the STA link-loss counters (STATS:CLEar). */
+    /**
+     * @brief #1580: zero the STA link-loss counters (STATS:CLEar).  An
+     * episode still open re-counts as one disconnect with its attempts so far,
+     * so Reconnects never exceeds Disconnects.
+     */
     void wifi_manager_ClearStaLinkStats(void);
 
     /**

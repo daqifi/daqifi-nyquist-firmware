@@ -394,7 +394,11 @@ static volatile TickType_t gApplyInProgressDeadlineTick = 0;
 // writer task: every read-modify-write runs in a critical section, and the
 // reader copies the counters in one.  Zeroed in wifi_manager_BootInit
 // (#409) and by STATS:CLEar; NOT at stream START (device health, like the
-// listener counters).  A clear leaves an open episode open.
+// listener counters).  A clear during an open episode RE-COUNTS it: the
+// counters restart as if that episode had begun after the clear (one
+// disconnect, its attempts so far, its start tick kept), so Reconnects never
+// exceeds Disconnects and its close still logs the line that pairs with the
+// already-logged disconnect.
 typedef struct {
     uint32_t disconnects;
     uint32_t reconnectAttempts;
@@ -4260,8 +4264,9 @@ void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out) {
 
 void wifi_manager_ClearStaLinkStats(void) {
     taskENTER_CRITICAL();
-    gStaLink.disconnects = 0;
-    gStaLink.reconnectAttempts = 0;
+    // An open episode is re-counted, not dropped (see sta_link_state_t).
+    gStaLink.disconnects = gStaLink.episodeOpen ? 1u : 0u;
+    gStaLink.reconnectAttempts = gStaLink.episodeOpen ? gStaLink.episodeAttempts : 0u;
     gStaLink.reconnects = 0;
     gStaLink.lastReconnectMs = 0;
     taskEXIT_CRITICAL();
