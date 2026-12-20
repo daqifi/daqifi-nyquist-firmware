@@ -48,6 +48,24 @@ typedef enum {
     // Appended, not inserted, so the numbers SendEvent's "event=%u" log lines
     // print for the existing events do not change.
     WIFI_MANAGER_EVENT_AP_CLIENT_CONNECTED,
+    // #1583: an STA disconnect that StaEventCallback classified as an APPLY
+    // teardown's own.  Handled by the STA_DISCONNECTED code minus the ERROR
+    // it queues.  The classification travels WITH the event: the ERROR
+    // handler re-reads the teardown window when it runs, and by then a new
+    // link's CONNECTED may have ended it, which would turn the teardown into
+    // a recovery request (a REINIT, and a HardReset of the healthy new link).
+    // Appended for the same reason as the one above.
+    WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED,
+    // #1583 r2: an ERROR raised by a link or socket EVENT (the WINC's
+    // callbacks, and the ERROR a non-teardown disconnect queues), which an
+    // APPLY teardown can itself cause.  Handled by the ERROR code, and the
+    // ONLY kind the teardown window may drop.  A plain ERROR is raised
+    // synchronously by this task's own setup code (INIT, the STA restart
+    // path, the HardReset divert); a teardown never causes one, and it is
+    // always handled.  Keyed on origin, not time: the restart path fails
+    // inside the window by construction (it connects ~500 ms after arming
+    // it).  Appended for the same reason as the ones above.
+    WIFI_MANAGER_EVENT_LINK_ERROR,
 } wifi_manager_event_t;
 
 typedef struct {
@@ -407,6 +425,27 @@ static inline bool IsWithinApplyTeardownWindow(void) {
     return true;
 }
 
+// #1580/#1583: end the APPLY teardown window, unless a newer teardown armed
+// it after `seen` was read.  Compare and clear are one critical section, so
+// an arm on app_WifiTask cannot land between them.
+static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {
+    taskENTER_CRITICAL();
+    if (gApplyTeardownStartTick == seen) {
+        gApplyTeardownStartTick = 0;
+    }
+    taskEXIT_CRITICAL();
+}
+
+// #1583 r2: whether the ERROR handler drops this ERROR as an APPLY teardown's
+// own cascade.  Origin first (see WIFI_MANAGER_EVENT_LINK_ERROR), then the
+// window: a synchronous ERROR from a restart path is never dropped, so a
+// failure of the new connect's setup is retried rather than leaving the STA
+// down with nothing left to retry it.
+static bool IsApplyTeardownCascadeError(uint16_t event) {
+    return (WIFI_MANAGER_EVENT_LINK_ERROR == event) &&
+           IsWithinApplyTeardownWindow();
+}
+
 //===========================================================
 //=====================Private Callbacks=====================
 
@@ -586,6 +625,35 @@ static void InvalidateStaLinkState(void) {
     taskEXIT_CRITICAL();
 }
 
+// #1583: the STA link-state clear for a queued disconnect event.
+//
+// A teardown's own disconnect can be HANDLED after the new link's CONNECTED
+// callback has stored the new association: both callbacks can land between
+// two WifiTask iterations.  StaEventCallback clears assocHandle for the old
+// link when it queues a disconnect, so a valid handle here, on a teardown
+// event, is the NEW link's.  Keep it and its address (a DHCP callback rejects
+// an invalid handle, so erasing it left the new link without an address,
+// RSSI or BSSID until another connection cycle); the CONNECTED callback
+// cleared any older address, so the address kept is the new lease or 0.
+// Clear only the old link's cached RSSI/BSSID.  A plain STA_DISCONNECTED is unchanged.  One critical
+// section, so a Deinit on a higher-priority task cannot clear the handle
+// between the read and the restore and have it put back.
+static void InvalidateStaLinkStateForDisconnect(uint16_t event) {
+    taskENTER_CRITICAL();
+    const WDRV_WINC_ASSOC_HANDLE current = gStateMachineContext.assocHandle;
+    const bool newerLink =
+            (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) &&
+            (WDRV_WINC_ASSOC_HANDLE_INVALID != current) &&
+            (NULL != gStateMachineContext.pWifiSettings);
+    const uint32_t ip = newerLink ? gStateMachineContext.pWifiSettings->ipAddr.Val : 0u;
+    InvalidateStaLinkState();
+    if (newerLink) {
+        gStateMachineContext.assocHandle = current;
+        gStateMachineContext.pWifiSettings->ipAddr.Val = ip;
+    }
+    taskEXIT_CRITICAL();
+}
+
 static void ApEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandle, WDRV_WINC_CONN_STATE currentState, WDRV_WINC_CONN_ERROR errorCode) {
     // Validate this callback is for a valid association and we're in AP mode
     if (assocHandle == WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -608,14 +676,42 @@ static void ApEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandl
 
 static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandle, WDRV_WINC_CONN_STATE currentState, WDRV_WINC_CONN_ERROR errorCode) {
     if (WDRV_WINC_CONN_STATE_CONNECTED == currentState) {
+        // #1580/#1583: read first.  Every teardown clears STA_STARTED before
+        // it arms, so a callback preempted before this read fails the check
+        // below; one preempted after it sees a changed window.
+        const TickType_t windowAtEntry = gApplyTeardownStartTick;
         // Validate we're in STA mode before accepting connection
         if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED)) {
             return;  // Ignore callbacks when not in STA mode (e.g., during mode switching)
         }
         LOG_D("STA mode: Station connected\r\n");
+        // #1580/#1583: the new connect completed, so the APPLY teardown it
+        // belongs to is over.  End its window, so losing THIS association is
+        // a genuine link loss, not the teardown's own disconnect.  Only if no
+        // teardown was armed since this callback began: one preempted across
+        // a newer APPLY must not end that APPLY's window.
+        EndApplyTeardownWindowIfUnchanged(windowAtEntry);
+        // #1583: a new association has no lease yet (STA is DHCP-only, and
+        // DhcpEventCallback sets the address after this callback), so in STA
+        // mode an address still here is an older link's. Clearing it means a
+        // queued teardown handled after this callback keeps only the new
+        // link's. Only while the configured mode is STA and no AP is up: the
+        // field is also the AP's address, and an APPLY to AP copies its
+        // settings in before its REINIT runs (audit r4). That copy runs on a
+        // higher-priority task, so the mode is read and the field cleared in
+        // one critical section.
+        taskENTER_CRITICAL();
+        if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_AP_STARTED) &&
+            (NULL != gStateMachineContext.pWifiSettings) &&
+            (WIFI_MANAGER_NETWORK_MODE_STA == gStateMachineContext.pWifiSettings->networkMode)) {
+            gStateMachineContext.pWifiSettings->ipAddr.Val = 0;
+        }
+        taskEXIT_CRITICAL();
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {
+        // #1583: read first, before STA_STARTED is (see the CONNECTED branch).
+        const TickType_t windowAtEntry = gApplyTeardownStartTick;
         // Only process disconnect for our current connection or if already invalid
         if (assocHandle != gStateMachineContext.assocHandle &&
             gStateMachineContext.assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -633,8 +729,26 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         // This decouples the demotion decision from gApplyInProgress /
         // STA_CONNECTED, both of which are cleared synchronously by the
         // REINIT and HardReset paths before the async callback fires
-        // (Qodo round-2 finding #1).  Past the window, fresh BSSConnect
-        // failures on new settings still surface as LOG_E.
+        // (Qodo round-2 finding #1).
+        //
+        // #1583: but a fresh BSSConnect can fail INSIDE the window: the
+        // STA restart path connects ~500 ms after arming it, and an absent
+        // AP fails the scan ~1.5 s later.  Demoted, its ERROR then dropped
+        // the retry and the STA never reconnected.  A nonzero code is a
+        // connect attempt failing (scan/join/auth/assoc, m2m_types.h); the
+        // disconnect a teardown requests reports 0.  STA_STARTED set means
+        // the teardown already issued its new connect.  Both, read here at
+        // the callback (by the time the queued ERROR runs, a REINIT may
+        // have changed the flags), mean the teardown is over: end the
+        // window, so this logs as LOG_E and the ERROR takes the normal
+        // backoff retry.
+        const bool connectFailed =
+                (0 != (int) errorCode) &&
+                GetEventFlagStatus(gStateMachineContext.eventFlags,
+                                   WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+        if (connectFailed) {
+            EndApplyTeardownWindowIfUnchanged(windowAtEntry);
+        }
         bool isApplyTeardown = IsWithinApplyTeardownWindow();
         if (isApplyTeardown) {
             LOG_I("WiFi STA Disconnected during APPLY teardown - errorCode=%d (%s)\r\n",
@@ -644,7 +758,8 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
                   errorCode, (unsigned int)xTaskGetTickCount(), reason);
         }
         gStateMachineContext.assocHandle = WDRV_WINC_ASSOC_HANDLE_INVALID;  // Clear association handle
-        SendEvent(WIFI_MANAGER_EVENT_STA_DISCONNECTED);
+        SendEvent(isApplyTeardown ? WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED
+                                  : WIFI_MANAGER_EVENT_STA_DISCONNECTED);
     }
 }
 
@@ -702,7 +817,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                     gStateMachineContext.pTcpServerContext->socketOpenFails++;
                     taskEXIT_CRITICAL();
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -725,7 +840,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 if (gStateMachineContext.pTcpServerContext != NULL) {
                     gStateMachineContext.pTcpServerContext->listenFails++;  // #560 Opt 0
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -768,7 +883,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 if (gStateMachineContext.pTcpServerContext != NULL) {
                     gStateMachineContext.pTcpServerContext->acceptFails++;  // #560 Opt 0
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -1707,9 +1822,12 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             }
             break;
         case WIFI_MANAGER_EVENT_STA_DISCONNECTED:
+        case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED:
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
             ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
-            InvalidateStaLinkState();  // #517: clear cached RSSI/IP/assocHandle
+            // #517: clear cached RSSI/IP/assocHandle -- but never a newer
+            // link's handle and address (#1583, see the helper).
+            InvalidateStaLinkStateForDisconnect(event);
             CloseUdpSocket(&pInstance->udpServerSocket);
             mdns_responder_Stop();     // #345: leave the mDNS group + close socket
             wifi_tcp_server_CloseSocket();
@@ -1727,7 +1845,13 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 LOG_D("STA reconnect attempt #%d\r\n", pInstance->staReconnectAttempts);
             }
             
-            SendEvent(WIFI_MANAGER_EVENT_ERROR);
+            // #1583: a teardown's own disconnect queues no ERROR (see the
+            // event's comment); the teardown issues its own connect, and a
+            // new link that already connected keeps its state (above).
+            if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) {
+                break;
+            }
+            SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a link event
             break;
         case WIFI_MANAGER_EVENT_REINIT:
             // #416 / #446: deadline-based retry backoff.  The ERROR
@@ -2622,6 +2746,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
             break;
         case WIFI_MANAGER_EVENT_ERROR:
+        case WIFI_MANAGER_EVENT_LINK_ERROR:
             {
                 static bool errorLogged = false;
                 static int consecutiveErrors = 0;
@@ -2630,17 +2755,24 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 // triggered teardown (#440 HardReset divert path or
                 // BSSDisconnect-then-reconfig), demote the log and don't
                 // bump the consecutive-error counter — those events are
-                // intentional, not faults.  Same wrap-safe time-window
-                // discriminator used in StaEventCallback so genuine
-                // failures (wrong password etc.) past the window still
-                // LOG_E and bump the counter.  Short-circuit the rest of
-                // the recovery pipeline as well: the existing power-
-                // efficient reconnect logic below is already gated on
-                // STA_STARTED (cleared by the teardown) so it's a no-op
-                // in practice, but breaking here makes the intent
-                // explicit and stops future refactors from accidentally
-                // driving reconnects during a deliberate teardown.
-                if (IsWithinApplyTeardownWindow()) {
+                // intentional, not faults.  Short-circuit the rest of the
+                // recovery pipeline as well: the existing power-efficient
+                // reconnect logic below would otherwise queue a REINIT that
+                // restarts the STA in the middle of the teardown.
+                //
+                // #1583: only a LINK_ERROR (a link or socket event) can be
+                // that cascade, and only inside the window
+                // (IsApplyTeardownCascadeError).  Every other failure is
+                // retried:
+                //  - a connect the WINC reports failed after the teardown
+                //    issued it ends the window in StaEventCallback;
+                //  - a synchronous failure of a restart path's own setup
+                //    (INIT, the STA restart's context/DHCP/connect calls,
+                //    the HardReset divert) is a plain ERROR, which this
+                //    branch never drops.  It lands inside the window by
+                //    construction, and STA_STARTED/STA_CONNECTED are clear
+                //    by then, so dropping it left nothing to retry it.
+                if (IsApplyTeardownCascadeError(event)) {
                     LOG_I("WiFi event ERROR during APPLY teardown\r\n");
                     returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
                     break;
