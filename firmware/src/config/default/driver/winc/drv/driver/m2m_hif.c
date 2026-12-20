@@ -84,9 +84,18 @@ volatile tstrHifContext gstrHifCxt;
  * a new message is claimed, or the HIF layer is (de)initialised. */
 static uint8_t s_u8RxDoneUnsure;
 /* #881: count of WINC resets requested -- after a dropped message, or an RX
- * done that could not be confirmed. Written only here (WINC task), read by
- * wifi_manager, which performs the reset; see hif_rx_reset_requests(). */
+ * done that could not be confirmed -- read by wifi_manager, which performs the
+ * reset; see hif_rx_reset_requests(). #1592: hif_send() also requests resets,
+ * on whichever task sends, and hif_receive() runs outside hifSemaphore, so
+ * every increment goes through hif_count_reset_request(). */
 static volatile uint32_t s_u32RxResetRequests;
+
+static void hif_count_reset_request(void)
+{
+    OSAL_CRITSECT_DATA_TYPE crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+    s_u32RxResetRequests++;
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
+}
 
 uint32_t hif_rx_reset_requests(void)
 {
@@ -119,7 +128,7 @@ static const char * volatile s_pSendResetWhy;
 static void hif_request_reset(const char *why)
 {
     s_pSendResetWhy = why;
-    s_u32RxResetRequests++;
+    hif_count_reset_request();
 }
 
 const char *hif_take_send_reset_reason(void)
@@ -212,7 +221,7 @@ static int8_t hif_set_rx_done(void)
         s_u8RxDoneUnsure = 0;
         if(!(reg & (NBIT0 | NBIT1)))
         {
-            s_u32RxResetRequests++;
+            hif_count_reset_request();
             LOG_E("WiFi: WINC RX done unconfirmed after a bus error; resetting the WINC");
         }
         return M2M_SUCCESS;
@@ -253,7 +262,7 @@ static int8_t hif_drop_rx(const char *why)
     if(!gstrHifCxt.u8HifRXDone)
         return M2M_SUCCESS;
     ret = hif_set_rx_done();
-    s_u32RxResetRequests++;
+    hif_count_reset_request();
     /* log_budget: max=11 */
     LOG_E("WiFi: dropped unreadable WINC message (%s), RX done rc=%d; resetting the WINC", why, (int)ret);
     return ret;

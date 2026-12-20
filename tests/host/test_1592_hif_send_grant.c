@@ -329,6 +329,32 @@ TEST(unanswered_request_times_out_and_requests_a_reset)
     ASSERT_EQ(resets(), 1);
 }
 
+/* The request count now has writers on two tasks (any sender, and the WINC
+ * task's hif_receive(), outside hifSemaphore): every increment must happen
+ * inside a critical section, never between two. */
+static uint32_t gCritAt, gCritDepth, gCountedInside, gCountedOutside;
+static void crit_probe(int entering)
+{
+    if (entering) { if (gCritDepth++ == 0) gCritAt = resets(); }
+    else if (--gCritDepth == 0) gCountedInside += resets() - gCritAt;
+}
+
+TEST(reset_requests_are_counted_inside_a_critical_section)
+{
+    uint32_t before;
+    setup(4);
+    gCritDepth = gCountedInside = 0;
+    osal_crit_hook = crit_probe;
+    before = resets();
+    gNoGrant = 1;
+    ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
+    osal_crit_hook = NULL;
+    gCountedOutside = (resets() - before) - gCountedInside;
+    ASSERT_EQ(resets() - before, 1);
+    ASSERT_EQ(gCountedInside, 1);
+    ASSERT_EQ(gCountedOutside, 0);
+}
+
 /* Address 0 is the WINC's answer when it has no buffer: not a fault of the
  * handshake, so no reset here; it is counted for wifi_manager's backstop. */
 TEST(zero_grants_are_counted_as_a_streak_without_a_reset)
@@ -421,6 +447,7 @@ int main(void)
     RUN(unreadable_poll_gives_up_and_requests_a_reset);
     RUN(unreadable_grant_address_is_read_again);
     RUN(unanswered_request_times_out_and_requests_a_reset);
+    RUN(reset_requests_are_counted_inside_a_critical_section);
     RUN(zero_grants_are_counted_as_a_streak_without_a_reset);
 #if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
     RUN(fault_kind_1_loses_request_responses_and_leaks_nothing);
