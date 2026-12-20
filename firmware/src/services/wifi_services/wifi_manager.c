@@ -3966,6 +3966,9 @@ static void MaybeResetWincForZeroGrants(void) {
     if (gStateMachineContext.pWifiSettings->isEnabled) {
         doReset = ArmHardResetLocked();
     }
+    if (doReset) {
+        gWincZeroGrantResets++;   // RMW; STATS:CLEar writes it from SCPI
+    }
     taskEXIT_CRITICAL();
     // Time this streak afresh either way: the reset (or the user's own
     // teardown) ends it, and a refused one is not retried every pass.
@@ -3973,7 +3976,6 @@ static void MaybeResetWincForZeroGrants(void) {
     if (!doReset) {
         return;
     }
-    gWincZeroGrantResets++;
     Iperf2_Stop();
     LOG_E("WiFi: WINC has no TX buffers (%lu grants of address 0); resetting the WINC",
           (unsigned long)streak);
