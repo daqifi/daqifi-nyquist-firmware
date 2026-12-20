@@ -1132,32 +1132,50 @@ const char *wifi_manager_ReportedName(const char *name, char *buf, size_t bufLen
  * hostname ("DAQiFi" → "DAQiFi-95A7") so multiple devices are distinguishable.
  * Also syncs the result to the runtime config and sets the WINC device name.
  * The strcmp guard prevents double-appending on repeated calls.
+ *
+ * #1585: runs on every INIT and REINIT, and a failed connect's retry is a
+ * REINIT.  The runtime config is the STAGING copy that LAN:SSID writes and
+ * APPLY/SAVE read, so syncing it unconditionally put back the SSID in use
+ * over a value the user had staged but not yet applied, and the next APPLY
+ * re-applied the old one.  A field is synced only when this call appended
+ * the suffix AND the staged value is still the bare default it came from,
+ * which is the one case the sync exists for.
  */
 static void ApplyDefaultSuffixAndDeviceName(stateMachineInst_t *pInstance) {
     char macSuffix[6];
     uint8_t *mac = pInstance->pWifiSettings->macAddr.addr;
     snprintf(macSuffix, sizeof(macSuffix), "-%02X%02X", mac[4], mac[5]);
 
+    bool ssidSuffixed = false;
+    bool hostNameSuffixed = false;
     if (strcmp(pInstance->pWifiSettings->ssid, "DAQiFi") == 0) {
         strncat(pInstance->pWifiSettings->ssid, macSuffix,
                 WDRV_WINC_MAX_SSID_LEN - strlen(pInstance->pWifiSettings->ssid));
+        ssidSuffixed = true;
     }
     if (strcmp(pInstance->pWifiSettings->hostName, "DAQiFi") == 0) {
         strncat(pInstance->pWifiSettings->hostName, macSuffix,
                 WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN - strlen(pInstance->pWifiSettings->hostName));
+        hostNameSuffixed = true;
     }
 
-    // Sync runtime config copy so SCPI queries reflect the suffixed values
+    // Sync the runtime (staging) copy so SCPI queries reflect the suffixed
+    // values -- only for a field suffixed just now whose staged value is
+    // still the bare default (#1585, see above).
     wifi_manager_settings_t *pRtWifi = BoardRunTimeConfig_Get(
             BOARDRUNTIME_WIFI_SETTINGS);
     if (pRtWifi != NULL) {
         taskENTER_CRITICAL();
-        strncpy(pRtWifi->ssid, pInstance->pWifiSettings->ssid,
-                WDRV_WINC_MAX_SSID_LEN);
-        pRtWifi->ssid[WDRV_WINC_MAX_SSID_LEN] = '\0';
-        strncpy(pRtWifi->hostName, pInstance->pWifiSettings->hostName,
-                WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN);
-        pRtWifi->hostName[WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN] = '\0';
+        if (ssidSuffixed && (strcmp(pRtWifi->ssid, "DAQiFi") == 0)) {
+            strncpy(pRtWifi->ssid, pInstance->pWifiSettings->ssid,
+                    WDRV_WINC_MAX_SSID_LEN);
+            pRtWifi->ssid[WDRV_WINC_MAX_SSID_LEN] = '\0';
+        }
+        if (hostNameSuffixed && (strcmp(pRtWifi->hostName, "DAQiFi") == 0)) {
+            strncpy(pRtWifi->hostName, pInstance->pWifiSettings->hostName,
+                    WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN);
+            pRtWifi->hostName[WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN] = '\0';
+        }
         taskEXIT_CRITICAL();
     }
     taskENTER_CRITICAL();

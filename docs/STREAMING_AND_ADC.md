@@ -220,6 +220,21 @@ the queue behind it overflowed and the visible loss was mostly
 is now dropped immediately and the counters reflect only it. **Remedy:** raise
 the named interface's buffer, or lower `SYSTem:MEMory:ENCoder:BUFfer` below it.
 
+**Protobuf no longer builds such a packet (#1568, protobuf part).** The
+protobuf encode is bounded by the smallest active ring's capacity whenever that
+capacity is at least `STREAMING_BATCH_MIN_ROOM` (1,024 B) and below the room
+it would otherwise get, so a protobuf backlog is cut at whole messages and the
+rest stays queued for the next wake rather than being dropped whole. The
+full-buffer first encode is kept for **CSV and JSON**, whose "this row fits no
+buffer" test needs it; for them the paragraph above still applies, and #1568
+stays open on them. A session that **streams the digital port** is bounded
+like any other: the fast path pairs each digital sample by stamp (#1567), so a
+backlog cut over several calls keeps every pair. The full buffer is kept for a
+session that **writes the SD ring** (SD, USB+SD, or SD logging beside USB): the SD manager drains whole
+512 B sectors only, and an iteration that finds under 128 B free in the SD ring
+sheds its batch, so splitting a backlog that one write used to hold could strand
+a sub-sector tail or shed the remainder. #1568 stays open there too.
+
 **Thread safety:** `TotalSamplesStreamed`, `TotalBytesStreamed`, and `TimerISRCalls` are 64-bit counters (safe for million-year sessions). The first two are protected by `taskENTER_CRITICAL`/`taskEXIT_CRITICAL` on each increment and during snapshot reads. Drop counters remain 32-bit (atomic on PIC32MZ). `TimerISRCalls` lives in a separate `static volatile uint64_t gTimerISRCalls` global, incremented in true ISR context (TIMER_5 — the 32-bit TMR4/5 streaming-timer pair's vector, priority 3, ≤ max-syscall 4) by a single writer (no critical section needed because same-source can't preempt itself); the snapshot read uses `taskENTER_CRITICAL` which raises the syscall priority above the kernel-managed ISR threshold and blocks the timer, making the non-atomic 64-bit read coherent.
 
 **Session-end logging:** When streaming stops, if any data was lost during the session, a `LOG_E` summary is automatically written. Retrieve via `SYST:LOG?`.
@@ -284,7 +299,12 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 | 9   | 512   | WiFi Overflow | WiFi circular buffer overflow detected |
 | 10  | 1024  | SD Overflow | SD write failure detected |
 | 11  | 2048  | Encoder Fail | Encoder returned 0 bytes with data available |
-| 12  | 4096  | Transport Down | All configured transports unhealthy >grace; streaming auto-stopped (#397). WiFi counts as healthy only while associated **and** a TCP client holds the slot, so a client that vanishes without a stop ends the session after the grace window (#1072). Cleared on next start. Grace tunable via `SYST:STR:CONSumer:GRACe <sec>` (5..300, default 60). LOG_E line `Streaming: all configured transports down >Ns — auto-stop` captures the stop reason. |
+| 12  | 4096  | Transport Down | All configured transports unhealthy >grace; streaming auto-stopped (#397). WiFi counts as healthy only while associated **and** a TCP client holds the slot, so a client that vanishes without a stop ends the session after the grace window (#1072). `INTerface 0` with SD logging on counts the card too, as `INTerface 3` does: with the USB cable pulled the recording goes on (#1425), until a STOP, until no file can be opened on the card for the grace time, or until the battery is low (details and one exception below). Cleared on next start. Grace tunable via `SYST:STR:CONSumer:GRACe <sec>` (5..300, default 60). LOG_E line `Streaming: all configured transports down >Ns — auto-stop` captures the stop reason. |
+
+**How a recording ends once the USB cable is out** (#1425; `INTerface 0` with SD logging on, or `INTerface 3`):
+- **STOP**, over USB after plugging in again or over WiFi: the file is closed as always.
+- **Card error or full card:** the SD task unmounts the card and closes the file at once, then tries to go on in the next part. If no part can be opened for the grace time, the session stops (bit 12). Not so when `SD:FILE` allowed overwriting (`,1`) and the card is full: each retry opens the same empty part again, which counts as a working card, so the session goes on until a STOP or a low battery. What was recorded before that is closed and kept.
+- **Battery low:** below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. Below 15 % the 5 V and 10 V rails go off first (`POWERED_UP_EXT_DOWN`); the recording goes on.
 
 **A low battery ends a recording** (#1556): below 5 %, or when the charger reports the battery under 3.0 V (REG08 `VSYS_STAT`), the power task stops the stream and waits up to 10 s for the file to be closed before it turns the rails off (`Power_FinishStreamingBeforeRailsOff`). With `OBDiag 0` the battery percentage is not updated during a stream, so only the 3.0 V signal, read every second, ends it; while it is set, an old percentage does not bring the rails back. The 5 V and 10 V rails go off first, below 15 % or on that signal (`POWERED_UP_EXT_DOWN`), and the signal is read again without their load, so one dip does not shut the board down.
 
@@ -347,6 +367,15 @@ replaces. Every other JSON config (2–5 pure-T1 channels, any OBDiag-on
 config) still keeps the #563 law via the shared `else`, unmeasured at
 precision 4 and tracked as follow-ups; so is JSON at precisions 5–10, and
 JSON on NQ2/NQ3.
+**The digital port is a cap input for exactly one cell (#1569).** JSON writes
+one object per sample set, and with `DIO:PORt:ENAble 1` a single NQ1 channel
+over USB sustains 70 % of 8602 Hz and no more (6021 Hz fits; 6451 Hz drops).
+`TransportMax` therefore takes the port's flag, and the USB/NQ1 JSON single
+becomes `800e6 / (93001 × 100 / 70)` = **6021 Hz** while the port is on —
+derived from the same period as the 8602 branch, so the two cannot drift.
+Every other cell ignores the port: 16 channels were measured to fit at their
+unchanged cap, 2–15 channels and every other interface are unmeasured with the
+port on, and #1577 tracks that no other cap accounts for it.
 `voltagePrecision` gates the **CSV** refit to `<= 4`: 0 is `int_to_str` and
 1..4 emit fewer or equal characters than the precision-4 basis, while 5..10
 emit **more** and were never measured, so they fall through to the #563 law.

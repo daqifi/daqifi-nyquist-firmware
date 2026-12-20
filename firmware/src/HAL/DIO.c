@@ -516,7 +516,8 @@ DioPwmResult_t DIO_PWMFrequencySet(uint32_t hz, uint8_t* channel) {
     return result;
 }
 
-void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples) {
+void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples,
+                          uint32_t tickStamp) {
     //    // For debugging streaming frequency only!
     //    runtimeConfig->Data[0].Value = !runtimeConfig->Data[0].Value;
 
@@ -539,8 +540,12 @@ void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples) {
     // Read DIO values
     if (DIO_ReadSampleByMask(latest, 0xFFFF)) {
         // If streaming and the DIO is globally enabled, push the values onto the list
+        /* #1567: and only when this tick's analog set was queued (a
+         * non-zero stamp; streaming.c clamps real stamps to >= 1), so a
+         * tick is queued whole or not at all. */
         if (gpRuntimeBoardConfig->DIOGlobalEnable &&
-                gpRuntimeBoardConfig->StreamingConfig.IsEnabled) {
+                gpRuntimeBoardConfig->StreamingConfig.IsEnabled &&
+                tickStamp != 0u) {
             DIOSample streamingSample;
             /* Use the mask DIO_ReadSampleByMask actually populated, not a
              * hardcoded 0xFFFF: it has probe- and peripheral-owned (SPI/#665)
@@ -550,7 +555,11 @@ void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples) {
              * normal DIO streaming is unchanged. */
             streamingSample.Mask = latest->Mask;
             streamingSample.Values = latest->Values;
-            streamingSample.Timestamp = latest->Timestamp;
+            /* #1567: the tick's stamp, not the time of the pin read, which
+             * trails it and under deferred-task lag can pass the NEXT tick's
+             * stamp. The PB encoder pairs this sample with its tick's analog
+             * set by this value (CSV still pairs by position: #1570). */
+            streamingSample.Timestamp = tickStamp;
             streamingSample.statsEpoch = Streaming_StatsEpoch();  // #1390
             if (!DIOSampleList_PushBack(
                     streamingSamples,

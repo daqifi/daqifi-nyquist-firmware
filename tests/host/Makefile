@@ -2203,6 +2203,26 @@ $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
 	       exit 1; }
 	$(CC) $(CFLAGS) -o $(APSTA1060_BIN) test_1060_apsta_disconnect_retry.c
 
+# #1585: ApplyDefaultSuffixAndDeviceName is spliced VERBATIM out of
+# wifi_manager.c and run against stub settings structs and a critical-section
+# recorder. It runs on every WiFi INIT/REINIT (a connect retry is a REINIT), and
+# on a tree without the fix it copies the live SSID over a staged one, so the
+# survival cases fail there.
+SUFFIX1585_BIN := run_1585_staged_ssid_tests
+SUFFIX1585_FN := gen_1585_fn.h
+$(SUFFIX1585_BIN): test_1585_staged_ssid_survives_retry.c test_framework.h $(WIFI_MGR_SRC) $(RECIPES)
+	@sed -n "/^static void ApplyDefaultSuffixAndDeviceName(.*{ *\r*$$/,/^}/p" $(WIFI_MGR_SRC) | tr -d '\r' > $(SUFFIX1585_FN); \
+	 test "`grep -c '^}' $(SUFFIX1585_FN)`" = 1 \
+	 || { echo "ERROR: #1585 -- could not splice ApplyDefaultSuffixAndDeviceName out of $(WIFI_MGR_SRC)"; \
+	      rm -f $(SUFFIX1585_FN); exit 1; }
+	@# Pin: the sync must still be called on every INIT and every REINIT --
+	@# the retry path is the one #1585 is about.  If a call site moves, this
+	@# test no longer models where the function runs; re-check the property.
+	@test "`grep -c '^ *ApplyDefaultSuffixAndDeviceName(pInstance);' $(WIFI_MGR_SRC)`" = 2 \
+	 || { echo "ERROR: #1585 -- expected exactly 2 call sites (INIT and REINIT) of"; \
+	      echo "       ApplyDefaultSuffixAndDeviceName in $(WIFI_MGR_SRC)."; exit 1; }
+	$(CC) $(CFLAGS) -o $@ test_1585_staged_ssid_survives_retry.c
+
 # #1182: SetEventFlag / ResetEventFlag / ResetEventFlagsExcept are spliced
 # VERBATIM out of wifi_manager.c and run against a recording critical-section
 # stub. ResetEventFlagsExcept does not exist on a tree without the fix, so the
@@ -2446,15 +2466,18 @@ $(SESSION1492_BIN): test_1492_session_send.c test_framework.h splice_c_funcs.py 
 	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1492_uut.c
 	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1492_session_send.c CircularBuffer_1492_uut.c
 
-# #1425: USB never holds up a session that also records to SD, and a packet is
-# booked once. Compiles the output writes out of streaming.c and runs every
-# output / SD state, with STOP at every point.
+# #1425: USB never holds up a session that also records to SD, a packet is booked
+# once, and a pulled cable does not end such a session. Each check compiles its
+# code out of streaming.c and runs every output / SD state.
 .PHONY: check-1425-usb-sd
-check-1425-usb-sd: check_1425_usb_never_blocks_sd.py \
+check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.py \
                    ../../firmware/src/services/streaming.c $(RECIPES)
 	@python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1425_usb_never_blocks_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1425_usb_never_blocks_sd.py ../../firmware/src/services/streaming.c
+	@python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1425_unplug_keeps_sd.py ../../firmware/src/services/streaming.c
 
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
@@ -9509,6 +9532,68 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
+# #1567: PB streaming pairs each digital value with its own tick's analog
+# message, also after a backlog. The REAL Nanopb_EncodeStreamingFast and its
+# helpers (encode_streaming_fields, encode_streaming_msg_delimited,
+# encode_dio_standalone), and the STREAMING_MSG_MAX_SIZE
+# block, are spliced verbatim out of NanoPB_Encoder.c and linked with the REAL
+# nanopb and generated DaqifiOutMessage.pb.c; the test stubs only the two
+# sample queues, the board configuration and the stats hooks. Each splice must
+# end in '}' (or ')' for the defs) and stay within a sane size, or the build
+# stops rather than compile a fragment.
+#
+# The test MODELS the producer: a tick stamps its analog set and its digital
+# sample with the same trigStamp, the encoder matches them on that, and a tick
+# whose set is not queued queues no digital sample (tickStamp stays 0 until
+# the push succeeds, and DIO.c skips its push on 0) -- the encoder relies on
+# that to never order the two queues by stamp. The greps below pin all of it,
+# so a change to either stamp or to that gate reds the build instead of
+# leaving the test checking a pairing the firmware no longer makes.
+PB1567_BIN := run_1567_tests
+PB1567_STREAMING := ../../firmware/src/services/streaming.c
+PB1567_DIO := ../../firmware/src/HAL/DIO.c
+PB1567_DEFS := gen_1567_defs.h
+PB1567_FNS := gen_1567_fns.h
+
+$(PB1567_BIN): test_1567_pb_dio_pairing.c test_framework.h $(PBMASK62_SRC) \
+               $(PBMASK62_PB) ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
+               $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+               $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_DIO) $(RECIPES)
+	@grep -qF 'pPublicSampleList->Timestamp = trigStamp;' $(PB1567_STREAMING) \
+	  && grep -qF 'tickStamp = trigStamp;   /* #1567: the set is queued */' $(PB1567_STREAMING) \
+	  && [ "`tr -d '\r' < $(PB1567_STREAMING) | grep -c 'tickStamp = trigStamp'`" = 1 ] \
+	  && tr -d '\r' < $(PB1567_STREAMING) | grep -B1 -F 'tickStamp = trigStamp;   /* #1567: the set is queued */' | grep -qF '} else {' \
+	  && grep -qF 'streamingSample.Timestamp = tickStamp;' $(PB1567_DIO) \
+	  && grep -qF 'tickStamp != 0u) {' $(PB1567_DIO) \
+	  || { echo "ERROR: #1567 -- the analog set and the digital sample of a tick are no"; \
+	       echo "       longer both stamped with that tick's trigStamp (streaming.c:"; \
+	       echo "       'pPublicSampleList->Timestamp = trigStamp;' and 'tickStamp ="; \
+	       echo "       trigStamp;' once, in the queued-set branch; DIO.c:"; \
+	       echo "       'streamingSample.Timestamp = tickStamp;' and no push on 0)."; \
+	       echo "       test_1567_pb_dio_pairing.c models exactly that, and the PB"; \
+	       echo "       encoder pairs the two by it. Re-derive the test first."; \
+	       exit 1; }
+	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PB1567_DEFS)
+	@: > $(PB1567_FNS); \
+	 for f in 'static bool encode_streaming_fields(' 'static size_t encode_streaming_msg_delimited(' 'static bool encode_dio_standalone(' 'size_t Nanopb_EncodeStreamingFast('; do \
+	   tr -d '\r' < $(PBMASK62_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > $(PB1567_FNS).part; \
+	   n=`wc -l < $(PB1567_FNS).part | tr -d ' '`; last=`tail -1 $(PB1567_FNS).part | tr -d '[:space:]'`; \
+	   if [ "$$n" -lt 15 ] || [ "$$n" -gt 400 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1567 -- could not splice '$$f' out of $(PBMASK62_SRC) ($$n line(s), ending in '$$last')."; \
+	     rm -f $(PB1567_FNS) $(PB1567_FNS).part; exit 1; \
+	   fi; \
+	   cat $(PB1567_FNS).part >> $(PB1567_FNS); \
+	 done; rm -f $(PB1567_FNS).part
+	@d=`wc -l < $(PB1567_DEFS) | tr -d ' '`; \
+	 if [ "$$d" -lt 8 ] || [ "$$d" -gt 40 ]; then \
+	   echo "ERROR: #1567 -- the STREAMING_MSG_MAX_SIZE block splice is $$d line(s)."; \
+	   rm -f $(PB1567_DEFS); exit 1; \
+	 fi
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB -I$(PBMASK62_NANOPB) -o $@ \
+	  test_1567_pb_dio_pairing.c $(PBMASK62_PB) \
+	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
+
 # #1377 (DIO half): the SD header's digital_port_logged (tag 77). The REAL
 # NanopbSdSession typedef (NanoPB_Encoder.h) and the REAL
 # encode_digital_port_logged() (NanoPB_Encoder.c) are spliced verbatim and
@@ -9631,17 +9716,18 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_framework.h ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c $(RECIPES)
 	@CC="$(CC)" python3 check_1561_port_write.py
 
-run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
 	./$(PWMOFF1547_BIN)
@@ -9679,6 +9765,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOF
 	./$(APSTA1060_BIN)
 	./$(EVTFLAG1182_BIN)
 	./$(APPLY1583_BIN)
+	./$(SUFFIX1585_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
 	./$(SUMBUDGET_BIN)
@@ -10354,6 +10441,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
@@ -10383,7 +10471,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
@@ -10587,6 +10675,34 @@ check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
 	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS); exit 1; }
 	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants >/dev/null \
 	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants; exit 1; }
+
+# #1569: a JSON client gets every sample set, also after a backlog. The REAL
+# Json_Encode and its helpers are taken verbatim (only the switch cases for
+# fields streaming never asks for are cut, and the check verifies both halves
+# of that), driven by streaming.c's own batch-loop constants, and the output is
+# parsed as a stream of JSON objects with every repeated key reported. The
+# self-test's first mutant is main's behaviour (every queued sample set into
+# one object), so the check is known to fail on it.
+.PHONY: check-1569-json-backlog
+check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c \
+                         ../../firmware/src/services/streaming.c \
+                         ../../firmware/src/Util/StreamingBufferPool.h \
+                         ../../firmware/src/state/board/DIOConfig.h $(RECIPES)
+	@python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c >/dev/null \
+	  || { python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c; exit 1; }
+	@python3 check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c
+
+# #1569 (A): the 1-channel JSON-over-USB cap with the digital port on is 70 % of
+# the 8602 Hz additive cap, derived from the same 93001 ns period. The REAL
+# Streaming_TransportMaxFreq and its two constants are taken verbatim from
+# streaming.h and run over every interface/encoding/variant; the call site in
+# streaming.c is pinned to pass the DIO global-enable flag. The first mutant is
+# main's function.
+.PHONY: check-1569-dio-json-cap
+check-1569-dio-json-cap: check_1569_dio_json_cap.py ../../firmware/src/services/streaming.h \
+                         ../../firmware/src/services/streaming.c \
+                         ../../firmware/src/Util/StreamingBufferPool.h $(RECIPES)
+	@CC="$(CC)" python3 check_1569_dio_json_cap.py
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \
