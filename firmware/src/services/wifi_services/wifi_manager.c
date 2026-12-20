@@ -3059,6 +3059,7 @@ void wifi_manager_BootInit(void) {
     memset(&gStaLink, 0, sizeof(gStaLink));  // #1580
     {   // #1592 -- retained-RAM scrub; the HIF total is only ever differenced
         uint32_t streak, streaks, total;
+        hif_boot_scrub();   // its streak must not arm the backstop
         hif_zero_grant_state(&streak, &streaks, &total);
         gZeroGrantsBase = total;
         gZeroGrantStreakTimed = streaks;

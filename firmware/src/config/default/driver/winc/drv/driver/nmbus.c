@@ -187,10 +187,10 @@ int8_t nm_write_reg_once(uint32_t u32Addr, uint32_t u32Val)
     return nm_spi_write_reg_once(u32Addr,u32Val);
 }
 
-/* #1592 (DAQiFi): never resend a sent command; see nm_spi_write_reg_no_resend(). */
-int8_t nm_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu8Sent)
+/* #1592 (DAQiFi): resend only an unexecuted command; see nm_spi_write_reg_no_resend(). */
+int8_t nm_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu8Outcome)
 {
-    return nm_spi_write_reg_no_resend(u32Addr,u32Val,pu8Sent);
+    return nm_spi_write_reg_no_resend(u32Addr,u32Val,pu8Outcome);
 }
 
 static int8_t p_nm_read_block(uint32_t u32Addr, uint8_t *puBuf, uint16_t u16Sz)

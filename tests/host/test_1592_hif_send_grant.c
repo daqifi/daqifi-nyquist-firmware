@@ -32,6 +32,10 @@
 #ifdef TEST1592_OLD_SOURCE
 void hif_zero_grant_state(uint32_t *a, uint32_t *b, uint32_t *c) { *a = *b = *c = 0; }
 uint32_t hif_fault_arm(uint8_t k, uint32_t n) { (void)k; (void)n; return 0U; }
+const char *hif_take_send_reset_reason(void) { return NULL; }
+#endif
+#if defined(TEST1592_OLD_SOURCE) || defined(TEST1592_R1_SOURCE)
+void hif_boot_scrub(void) { }   /* absent before #1592 r2 */
 #endif
 #include "test_framework.h"
 
@@ -99,6 +103,13 @@ static uint32_t gLoseRspAddr;  static int gLoseRspN;   /* command lands, respons
 static uint32_t gFailCmdAddr;  static int gFailCmdN;   /* command never leaves the host */
 static uint32_t gFailReadAddr; static int gFailReadN;  /* register read fails */
 static int gFailDmaN;                                  /* block write command fails */
+/* The WINC's answer to a single write (ATWINC15x0 Software Design Guide,
+ * 14.1.2/14.1.4): an echo, then a state byte -- low nibble 0 none, 1-3 refused
+ * (not executed), 5 internal error; high nibble 1 = DMA busy. */
+static uint32_t gStateAddr; static int gStateN;        /* echo + this state */
+static uint8_t  gStateByte; static int gStateActs, gStateRepeat;
+static uint32_t gNoEchoAddr; static int gNoEchoN;      /* no answer at all */
+static int      gNoEchoActs;
 
 /* ---- fake WINC: the SPI slave ---------------------------------------- */
 static uint8_t  gRsp[32];
@@ -126,10 +137,16 @@ bool WDRV_WINC_SPISend(void *p, size_t sz)
     case CMD_SINGLE_WRITE: {
         uint32_t v = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) |
                      ((uint32_t)b[6] << 8) | b[7];
+        int acts = 1, quiet = 0, state = -1;
         if (gFailCmdN && addr == gFailCmdAddr) { gFailCmdN--; return false; }
-        if (addr == WIFI_HOST_RCV_CTRL_2 && (v & NBIT1)) request();
-        else if (addr == WIFI_HOST_RCV_CTRL_3 && (v & NBIT1)) commit(v);
-        rspByte(CMD_SINGLE_WRITE); rspByte(0);
+        if (gStateN && addr == gStateAddr) { gStateN--; acts = gStateActs; state = gStateByte; }
+        else if (gNoEchoN && addr == gNoEchoAddr) { gNoEchoN--; acts = gNoEchoActs; quiet = 1; }
+        if (acts && addr == WIFI_HOST_RCV_CTRL_2 && (v & NBIT1)) request();
+        else if (acts && addr == WIFI_HOST_RCV_CTRL_3 && (v & NBIT1)) commit(v);
+        if (quiet) return true;                 /* every read sees 0xFF */
+        rspByte(CMD_SINGLE_WRITE);
+        if (state < 0) rspByte(0);
+        else { int k; for (k = 0; k < (gStateRepeat ? 12 : 1); k++) rspByte((uint8_t)state); }
         if (gLoseRspN && addr == gLoseRspAddr) { gLoseRspN--; gFailNextReceive = 1; }
         return true;
     }
@@ -183,6 +200,8 @@ static void setup(unsigned pool)
     gGrants = gZeroGrantsSeen = gCommits = gBadCommits = 0;
     gNoGrant = 0;
     gLoseRspN = gFailCmdN = gFailReadN = gFailDmaN = 0;
+    gStateN = gNoEchoN = 0;
+    gStateActs = gStateRepeat = gNoEchoActs = 0;
     gFailNextReceive = 0;
     gDma = IDLE;
     gResetBase = hif_rx_reset_requests();
@@ -329,6 +348,142 @@ TEST(unanswered_request_times_out_and_requests_a_reset)
     ASSERT_EQ(resets(), 1);
 }
 
+/* #1592 r2: a write can fail in ways that say different things about whether
+ * the WINC acted. Each test first completes one send, so CTRL_4 holds the
+ * address of a buffer already handed back: a host that polls after a request
+ * the WINC never ran takes that stale address and writes into a buffer it
+ * does not own (gBadCommits). */
+static void state_fault(uint32_t addr, int n, uint8_t state, int acts, int repeat)
+{
+    gStateAddr = addr; gStateN = n; gStateByte = state;
+    gStateActs = acts; gStateRepeat = repeat;
+}
+
+/* Refused (CRC7 error): not executed, so it is asked again -- and the state
+ * byte decides, not the filler the vendor's retry loop reads after it. */
+TEST(refused_request_is_asked_again_and_no_stale_buffer_is_used)
+{
+    setup(4);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    state_fault(WIFI_HOST_RCV_CTRL_2, 1, 0x03, 0, 0);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 2);
+    ASSERT_EQ(gCommits, 2);
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+TEST(request_refused_every_time_fails_without_a_reset)
+{
+    setup(4);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    state_fault(WIFI_HOST_RCV_CTRL_2, SPI_RETRY_COUNT, 0x01, 0, 0);
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 1);
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(resets(), 0);          /* nothing was asked, nothing is owed */
+}
+
+/* No echo: the host cannot know whether the request ran. It may not poll
+ * (stale address) nor ask again (two grants): it resets the WINC. */
+TEST(unanswered_request_that_did_not_run_resets_and_uses_no_buffer)
+{
+    setup(4);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    gNoEchoAddr = WIFI_HOST_RCV_CTRL_2; gNoEchoN = 1; gNoEchoActs = 0;
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 1);
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(resets(), 1);
+}
+
+TEST(unanswered_request_that_ran_resets_and_is_not_asked_again)
+{
+    setup(4);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    gNoEchoAddr = WIFI_HOST_RCV_CTRL_2; gNoEchoN = 1; gNoEchoActs = 1;
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 2);           /* one grant, recovered by the reset */
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(resets(), 1);
+}
+
+/* Internal error (5): the guide's remedy is a soft reset of the WINC. */
+TEST(request_internal_error_resets)
+{
+    setup(4);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    state_fault(WIFI_HOST_RCV_CTRL_2, 1, 0x05, 0, 1);
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(resets(), 1);
+}
+
+/* No error with the DMA busy throughout: accepted, so it is polled, once. */
+TEST(request_accepted_with_dma_busy_is_polled_not_asked_again)
+{
+    setup(4);
+    state_fault(WIFI_HOST_RCV_CTRL_2, 1, 0x10, 1, 1);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 1);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+/* A refused hand-back is handed back again; it is not a sent message. */
+TEST(refused_hand_back_is_handed_back_again)
+{
+    setup(4);
+    state_fault(WIFI_HOST_RCV_CTRL_3, 1, 0x03, 0, 0);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gCommits, 1);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+/* An unanswered hand-back may never have run: the send is not reported as
+ * sent (the caller would count it and wait for its send callback), and the
+ * WINC is reset to recover the buffer. */
+TEST(unanswered_hand_back_resets_and_is_not_reported_sent)
+{
+    setup(4);
+    gNoEchoAddr = WIFI_HOST_RCV_CTRL_3; gNoEchoN = 1; gNoEchoActs = 0;
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gCommits, 0);
+    ASSERT_EQ(resets(), 1);
+}
+
+TEST(hand_back_internal_error_resets_and_is_not_reported_sent)
+{
+    setup(4);
+    state_fault(WIFI_HOST_RCV_CTRL_3, 1, 0x05, 1, 1);
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gCommits, 1);
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(resets(), 1);
+}
+
+/* .bss is not zeroed on every reset (#409): boot must clear a retained
+ * zero-grant streak, or wifi_manager's backstop could fire during bring-up,
+ * and a retained reset reason, or a later reset would be logged with it. */
+TEST(boot_scrub_clears_a_retained_streak_and_reset_reason)
+{
+    uint32_t s, n, total;
+    setup(1);
+    gOut[0] = 1;                     /* the only buffer is in use */
+    ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
+    ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
+    gNoGrant = 1;
+    (void)send1();                   /* leaves a reset reason behind */
+    hif_boot_scrub();
+    hif_zero_grant_state(&s, &n, &total);
+    ASSERT_EQ(s, 0);
+    ASSERT_EQ(n, 0);
+    ASSERT_EQ(total, 0);
+    ASSERT_TRUE(hif_take_send_reset_reason() == NULL);
+}
+
 /* The request count now has writers on two tasks (any sender, and the WINC
  * task's hif_receive(), outside hifSemaphore): every increment must happen
  * inside a critical section, never between two. */
@@ -449,6 +604,16 @@ int main(void)
     RUN(unanswered_request_times_out_and_requests_a_reset);
     RUN(reset_requests_are_counted_inside_a_critical_section);
     RUN(zero_grants_are_counted_as_a_streak_without_a_reset);
+    RUN(refused_request_is_asked_again_and_no_stale_buffer_is_used);
+    RUN(request_refused_every_time_fails_without_a_reset);
+    RUN(unanswered_request_that_did_not_run_resets_and_uses_no_buffer);
+    RUN(unanswered_request_that_ran_resets_and_is_not_asked_again);
+    RUN(request_internal_error_resets);
+    RUN(request_accepted_with_dma_busy_is_polled_not_asked_again);
+    RUN(refused_hand_back_is_handed_back_again);
+    RUN(unanswered_hand_back_resets_and_is_not_reported_sent);
+    RUN(hand_back_internal_error_resets_and_is_not_reported_sent);
+    RUN(boot_scrub_clears_a_retained_streak_and_reset_reason);
 #if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
     RUN(fault_kind_1_loses_request_responses_and_leaks_nothing);
     RUN(fault_kind_2_leaks_one_buffer_per_use);

@@ -58,6 +58,7 @@ uint32_t hif_rx_reset_requests(void) { return gHifRequests; }
 /* #1592: the HIF's send-side reason, and its zero-grant streak. */
 static const char *gHifWhy;
 const char *hif_take_send_reset_reason(void) { const char *w = gHifWhy; gHifWhy = NULL; return w; }
+void hif_boot_scrub(void) { }
 static uint32_t gStreak, gStreaks, gZeroTotal;
 void hif_zero_grant_state(uint32_t *s, uint32_t *n, uint32_t *t)
 {

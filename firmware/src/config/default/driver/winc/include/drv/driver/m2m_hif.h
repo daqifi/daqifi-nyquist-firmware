@@ -155,6 +155,8 @@ const char *hif_take_send_reset_reason(void);
  * Streak = consecutive ones now (a nonzero grant or a WINC init ends it);
  * streaks = how many streaks have begun; total = all of them. */
 void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t *pu32Total);
+/* #1592: zero the #1592 HIF state at boot (pre-scheduler; see m2m_hif.c). */
+void hif_boot_scrub(void);
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> (test hook build only):
  * 1 = the next n buffer requests lose their SPI response, 2 = the next n are
  * duplicated; 0 disarms both. Ended by any WINC (re)initialisation. */

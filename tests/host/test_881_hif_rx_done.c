@@ -129,9 +129,9 @@ int8_t nm_write_reg(uint32_t addr, uint32_t val)
 int8_t nm_write_reg_once(uint32_t addr, uint32_t val) { return nm_write_reg(addr, val); }
 /* #1592: hif_send()'s no-resend write and fault hook; hif_send() is not
  * exercised here (test_1592_hif_send_grant.c runs it on the real SPI layer). */
-int8_t nm_write_reg_no_resend(uint32_t addr, uint32_t val, uint8_t *sent)
+int8_t nm_write_reg_no_resend(uint32_t addr, uint32_t val, uint8_t *outcome)
 {
-    *sent = 1;
+    *outcome = NM_SPI_WR_LANDED;
     return nm_write_reg(addr, val);
 }
 uint32_t nm_spi_fault_lose_write_rsp(uint32_t addr, uint32_t n) { (void)addr; (void)n; return 0U; }

@@ -138,6 +138,19 @@ const char *hif_take_send_reset_reason(void)
     return why;
 }
 
+/* #1592: zero this layer's #1592 state at boot. .bss is not zeroed on every
+ * reset (#409), and a retained streak of 20 or more would arm wifi_manager's
+ * backstop before the first hif_init(). Pre-scheduler only:
+ * wifi_manager_BootInit(). */
+void hif_boot_scrub(void)
+{
+    s_u32ZeroGrants = 0;
+    s_u32ZeroGrantStreak = 0;
+    s_u32ZeroGrantStreaks = 0;
+    s_pSendResetWhy = NULL;
+    s_u8HeldReadFails = 0;
+}
+
 void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t *pu32Total)
 {
     *pu32Streak = s_u32ZeroGrantStreak;
@@ -488,7 +501,7 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
 {
     int8_t     ret = M2M_ERR_SEND;
     tstrHifHdr strHif;
-    uint8_t    u8Sent = 0;        /* #1592 */
+    uint8_t    u8Wr = 0;          /* #1592: NM_SPI_WR_* of a failed write */
     uint8_t    u8ReadFails = 0;   /* #1592 */
     uint8_t    u8Granted = 0;     /* #1592 */
 
@@ -531,11 +544,19 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
 
             reg = 0UL;
             reg |= NBIT1;
-            /* #1592: ask for the buffer ONCE. A request whose command was sent
-             * is answered by the poll below, response or not; resending it
-             * made the WINC grant twice and lose the first buffer. */
-            ret = nm_write_reg_no_resend(WIFI_HOST_RCV_CTRL_2, reg, &u8Sent);
-            if((M2M_SUCCESS != ret) && !u8Sent) goto ERR1;
+            /* #1592: ask for the buffer ONCE. A request that landed is answered
+             * by the poll below, response or not; resending it made the WINC
+             * grant twice and lose the first buffer. One the WINC refused, or
+             * that never left the host, asked for nothing. One whose fate is
+             * unknown cannot be polled -- if it never ran, the poll would see
+             * no request pending and take CTRL_4's stale address -- nor resent,
+             * so the WINC is reset. */
+            ret = nm_write_reg_no_resend(WIFI_HOST_RCV_CTRL_2, reg, &u8Wr);
+            if(M2M_SUCCESS != ret)
+            {
+                if(u8Wr == NM_SPI_WR_UNKNOWN) hif_request_reset("request unconfirmed");
+                if(u8Wr != NM_SPI_WR_LANDED) goto ERR1;
+            }
 #if HOOK_WINC_FAULT()
             hif_fault_dup_request();
 #endif
@@ -607,13 +628,16 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
                 reg = dma_addr << 2;
                 reg |= NBIT1;
                 /* #1592: hand the buffer back ONCE, for the same reason as
-                 * CTRL_2. A command that was sent landed; the message is the
-                 * WINC's, so this send succeeded. One that never left the
-                 * host leaves the buffer granted and unreturned. */
-                ret = nm_write_reg_no_resend(WIFI_HOST_RCV_CTRL_3, reg, &u8Sent);
+                 * CTRL_2. One that landed is the WINC's message, so this send
+                 * succeeded. One refused or never sent leaves the buffer
+                 * granted and unreturned; one whose fate is unknown may have
+                 * done either. Both reset the WINC, and neither is reported
+                 * as sent: the caller would count bytes the WINC may never
+                 * send, and wait for a send callback that may never come. */
+                ret = nm_write_reg_no_resend(WIFI_HOST_RCV_CTRL_3, reg, &u8Wr);
                 if(M2M_SUCCESS != ret)
                 {
-                    if(!u8Sent) goto ERR_GRANTED;
+                    if(u8Wr != NM_SPI_WR_LANDED) goto ERR_GRANTED;
                     ret = M2M_SUCCESS;
                 }
             }
@@ -656,7 +680,8 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
     OSAL_SEM_Post(&hifSemaphore);
     return ret;
 ERR_GRANTED:
-    /* #1592: a granted buffer that cannot be handed back is lost to the WINC. */
+    /* #1592: a granted buffer that cannot be handed back -- or whose hand-back
+     * is unconfirmed -- is lost to the WINC. */
     hif_request_reset("buffer not returned");
 ERR1:
     /*reset the count but no actual sleep as it already bus error*/
