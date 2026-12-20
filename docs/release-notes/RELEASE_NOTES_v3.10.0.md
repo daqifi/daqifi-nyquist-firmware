@@ -1,7 +1,7 @@
 # DAQiFi Nyquist Firmware v3.10.0
 
-**Release date:** not yet released.
-**Status:** DRAFT. The release gate has not been run on this image yet; see "Validation".
+**Release date:** 2026-12-20.
+**Status:** released with known issues; see "Validation" and "Known issues and caveats".
 **Baseline:** v3.9.1. **162 commits** on `main` since `v3.9.1`, besides this bump: 113 fixes, 21 features, 1 performance change, and the rest docs, tests, CI, lint and build.
 
 3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in five places:
@@ -262,13 +262,59 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Validation
 
-**Not yet run.** The release gate (`release_gate.py` in `daqifi-python-test-suite`) has not been run on this image. This section is to be filled in from that run: the image's `firmware_crc32` and `firmware_rev` read back by `CONF:CAP:JSON?`, the test-suite SHA, and the per-test results.
+**Image under test.** The firmware sources of this release (commit `c92938e2`; the later commits change only these notes), built as a standalone image. Every run below began by reading the identity back from the board: `firmware 3.10.0`, image CRC `4B5C89AD`. One NQ1 bench board, USB plus WiFi in station mode. The published `.hex` is the bootloader-linked build of the same sources.
 
-The changes listed above each carry the board or host evidence in their own PR. That is evidence per change, not evidence for this image as a whole.
+The full record, with every CSV and its sha256, is the release-gate summary on PR #1589.
+
+### 1. Full release gate: 225 of 237 OK
+
+`release_gate.py` from `daqifi-python-test-suite`. 10 tests failed or errored and 2 were not judged:
+
+| | tests |
+|---|---|
+| FAIL | #164, #1425, #780, #691, #844 |
+| ERROR | #959, #1148, #1152, #1395, #1532 |
+| not judged | #1060 (needs a WiFi peer), #1158 (NQ3 only) |
+
+### 2. Triage of the 10, same image
+
+- **#164, #691, #780, #959: test defects,** fixed in the test suite. #164's fixed rate formed no backlog on this board. #691 and #780 waited a fixed time after formatting the card, and a large card takes about 100 s to format. #959 is fixed too.
+- **#1395: a launch error on the bench** (the WiFi credentials were not passed to the run). It PASSed in every later run.
+- **#844, #1532:** PASS when re-run.
+- **#1425:** intermittent, one sample missing at STOP; see #1590 below.
+- **#1148, #1152:** not judged, because they need a factory calibration and no bench board has one.
+
+### 3. Soaks, same image: all PASS
+
+| run | result |
+|---|---|
+| #1217 SD stale-abort ring soak (20 min, TCP poller) | PASS; 0 SD write errors, 0 SD dropped bytes, 0 TCP errors in 4013 replies |
+| #1255 SD chip-select / TCP soak (12 min) | PASS; 22.4 MB written, 0 errors, 0 dropped |
+| #1262 SD MISO release / WiFi soak (90 min, 8 channels at 1000 Hz) | PASS; 168.9 MB written, 0 SD write errors, 0 SD dropped bytes, maximum write latency 117 ms |
+
+Hand runs on the same image also PASSed: #589 (SD suspended contract; WiFi and SD concurrent) and #907 (SCPI house-style respellings). #1227's check read INCONCLUSIVE; that is #1591 below.
+
+### 4. Re-runs with the fixed tests, same image
+
+These are filtered runs (`--only`), so they are not a full release-gate result.
+
+- **The 8 tests the first fixes covered: 7 PASS.** #164 (both checks), #691, #780, #844, #1395 and #1532 PASS. #1425 failed with one sample missing (#1590).
+- **#959** on the test suite with its fix: PASS.
+
+So of the 10 tests that failed or errored in the full gate, 7 now pass on this image; #1425 is #1590; #1148 and #1152 need a calibrated board.
 
 ## Known issues and caveats
 
 These issues are open at the time of writing.
+
+**Found while validating this release:**
+
+- **#1590: a USB+SD recording can end one sample short, with no counter showing it.** Seen in the release gate's #1425 test, 2 failing runs out of 6 on this image, both inside multi-test gate runs; 10 standalone runs reproduced nothing. One sample at STOP; the file and its CRC are intact.
+- **#1591: `TotalBytesStreamed` can count one packet that never left** when a stream is stopped while that packet is held back, and no drop is booked. Over USB this shows as the device reporting one packet (17 bytes in the test) more than the host received. 3.9.1 counts the same packet and sends it zero-filled (#1227), so this release is better here: no corrupt data, only the over-count.
+- **#1592: after a long test session the WiFi module can latch into a storm of `[mDNS] bind() failed` log lines,** with some TCP replies unreadable. It persisted across tests for about an hour; a standby cycle (`SYSTem:POWer:STATe 0`, then `1`), which powers the WiFi module off and on, cleared it without a reboot. Seen in one session on one board; the trigger has not been found.
+- **Calibration was not tested.** The calibration tests (#1148, #1152) need a board with a factory calibration, and no bench board has one.
+
+**Open from earlier:**
 
 - **#1568 (SD part): a paired protobuf backlog in an SD session whose SD ring was set by hand smaller than the encoder buffer** (for example a 4,096 B ring with an 8,192 B encoder) produces a batch larger than the ring, and the batch is rejected whole. This needs a manual memory configuration; auto mode never sets a ring smaller than the encoder buffer. It was accepted as a residual of PR #1571.
 - **#1586: once the sample pool fills, the encoder task can stop being woken** and the stream stalls until it is restarted.
