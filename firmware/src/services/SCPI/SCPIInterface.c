@@ -5202,6 +5202,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
         taskEXIT_CRITICAL();
         wifi_manager_ClearIpConflicts();  // #1324
     }
+    wifi_manager_ClearStaLinkStats();  // #1580: device health, so CLEar only, never START
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
     AInSampleList_PoolResetMaxUsed();
@@ -5558,6 +5559,16 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "WifiListenHardResets=%u\r\n", (unsigned)ws.listenHardResets);
         scpi_printf(context, "WifiIdleClosed=%u\r\n", (unsigned)ws.idleClosed);  // #663/#676
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
+        {
+            // #1580: STA link-loss episodes (since boot / STATS:CLEar, not
+            // stream START); definitions at wifi_manager_sta_link_stats_t.
+            wifi_manager_sta_link_stats_t ls;
+            wifi_manager_GetStaLinkStats(&ls);
+            scpi_printf(context, "WifiStaDisconnects=%lu\r\n", (unsigned long)ls.disconnects);
+            scpi_printf(context, "WifiStaReconnectAttempts=%lu\r\n", (unsigned long)ls.reconnectAttempts);
+            scpi_printf(context, "WifiStaReconnects=%lu\r\n", (unsigned long)ls.reconnects);
+            scpi_printf(context, "WifiStaLastReconnectMs=%lu\r\n", (unsigned long)ls.lastReconnectMs);
+        }
         // #1428: accepts that adopted a reused held number (#1410), and RECV
         // replies the WINC driver discarded on a session-ID mismatch.
         scpi_printf(context, "WifiAcceptAdopted=%u\r\n", (unsigned)ws.acceptAdopted);

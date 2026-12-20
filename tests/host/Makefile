@@ -2316,7 +2316,19 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	@tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WIFI_APPLY_TEARDOWN_WINDOW_MS [0-9]+u' > $(APPLY1583_WIN); \
 	 test "`wc -l < $(APPLY1583_WIN)`" = 1 \
 	 || { echo "ERROR: #1583 -- could not find WIFI_APPLY_TEARDOWN_WINDOW_MS"; exit 1; }
-	@: > $(APPLY1583_FNS); \
+	@printf '#ifndef portTICK_PERIOD_MS\n#define portTICK_PERIOD_MS 1u /* the 1 kHz tick, pinned above */\n#endif\n' > $(APPLY1583_FNS); \
+	 tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'prev == "typedef struct {" && $$0 == "    uint32_t disconnects;" { p = 1; n++; print prev } \
+	          p && index($$0, "static void StaLinkNoteAttempt(void) {") == 1 { skip = 1 } \
+	          p && !skip { print } \
+	          p && skip && /^}/ { skip = 0 } \
+	          p && done_close && /^}/ { p = 0 } \
+	          p && index($$0, "static bool StaLinkEpisodeClose(") == 1 { done_close = 1 } \
+	          { prev = $$0 } END { if (n != 1) exit 3 }' >> $(APPLY1583_FNS) \
+	   && grep -q 'static bool StaLinkEpisodeClose(' $(APPLY1583_FNS) \
+	   && grep -q 'static void StaLinkEpisodeAbandon(void) {' $(APPLY1583_FNS) \
+	   && [ "`tail -1 $(APPLY1583_FNS)`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice the STA link-episode block out of $(WIFI_MGR_SRC)"; exit 1; }; \
 	 for f in 'static uint8_t __attribute__((unused)) GetEventFlagStatus(wifi_manager_stateFlag_t eventFlagState, uint16_t flag) {' \
 	          'static inline void ArmApplyTeardownDeadline(void) {' \
 	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
@@ -2335,6 +2347,73 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	   cat $(APPLY1583_FNS).part >> $(APPLY1583_FNS); \
 	 done; rm -f $(APPLY1583_FNS).part
 	$(CC) $(CFLAGS) -I. -o $@ test_1583_apply_connect_fail_retry.c
+
+# #1580 (option B): STATS:CLEar during an OPEN STA link-loss episode re-counts
+# it (Disconnects=1, its attempts so far, start tick kept), so Reconnects never
+# exceeds Disconnects. sta_link_state_t through StaLinkEpisodeClose, and the
+# two public stats functions, are spliced VERBATIM out of wifi_manager.c; the
+# public stats struct out of wifi_manager.h.
+CLEAR1580_BIN := run_1580_clear_mid_episode_tests
+CLEAR1580_FNS := gen_1580_fns.h
+WIFI_MGR_HDR_1580 := ../../firmware/src/services/wifi_services/wifi_manager.h
+$(CLEAR1580_BIN): test_1580_clear_mid_episode.c test_framework.h $(WIFI_MGR_SRC) $(WIFI_MGR_HDR_1580) $(RECIPES)
+	@printf '#ifndef portTICK_PERIOD_MS\n#define portTICK_PERIOD_MS 1u\n#endif\n' > $(CLEAR1580_FNS); \
+	 tr -d '\r' < $(WIFI_MGR_HDR_1580) \
+	   | awk '$$0 == "    typedef struct {" { buf = $$0; next } \
+	          buf != "" && index($$0, "        uint32_t disconnects;") == 1 { p = 1; n++; print buf } \
+	          { buf = "" } \
+	          p { print } p && index($$0, "} wifi_manager_sta_link_stats_t;") > 0 { p = 0 } \
+	          END { if (n != 1) exit 3 }' >> $(CLEAR1580_FNS) \
+	   && grep -q '} wifi_manager_sta_link_stats_t;' $(CLEAR1580_FNS) \
+	   || { echo "ERROR: #1580 -- could not splice wifi_manager_sta_link_stats_t out of $(WIFI_MGR_HDR_1580)"; \
+	        rm -f $(CLEAR1580_FNS); exit 1; }; \
+	 tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'prev == "typedef struct {" && $$0 == "    uint32_t disconnects;" { p = 1; n++; print prev } \
+	          p { print } \
+	          p && done_close && /^}/ { p = 0 } \
+	          p && index($$0, "static bool StaLinkEpisodeClose(") == 1 { done_close = 1 } \
+	          { prev = $$0 } END { if (n != 1) exit 3 }' >> $(CLEAR1580_FNS) \
+	   && grep -q 'static void StaLinkNoteAttempt(void) {' $(CLEAR1580_FNS) \
+	   && [ "`tail -1 $(CLEAR1580_FNS)`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice the STA link-episode block out of $(WIFI_MGR_SRC)"; \
+	        rm -f $(CLEAR1580_FNS); exit 1; }; \
+	 for f in 'void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out) {' \
+	          'void wifi_manager_ClearStaLinkStats(void) {'; do \
+	   tr -d '\r' < $(WIFI_MGR_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	     > $(CLEAR1580_FNS).part \
+	   && [ "`tail -1 $(CLEAR1580_FNS).part`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice exactly one '$$f' out of $(WIFI_MGR_SRC)."; \
+	        rm -f $(CLEAR1580_FNS) $(CLEAR1580_FNS).part; exit 1; }; \
+	   cat $(CLEAR1580_FNS).part >> $(CLEAR1580_FNS); \
+	 done; rm -f $(CLEAR1580_FNS).part
+	$(CC) $(CFLAGS) -I. -o $@ test_1580_clear_mid_episode.c
+
+# #1580 r2: an episode opens only when an ESTABLISHED link (one holding a DHCP
+# lease) is lost, and closes at the next lease; a handshake the WINC reports
+# CONNECTED for and then fails (#467) counts nothing. Driven through the real
+# StaEventCallback and DhcpEventCallback: the test includes the #1583 test
+# (its stubs, and the headers its rule splices out of wifi_manager.c, which
+# carry both callbacks and the episode block), so it is built after it.
+LINK1580_BIN := run_1580_link_established_tests
+$(LINK1580_BIN): test_1580_link_established.c test_1583_apply_connect_fail_retry.c test_framework.h $(APPLY1583_BIN)
+	$(CC) $(CFLAGS) -I. -o $@ test_1580_link_established.c
+
+# #1580 r2: a settings update whose REINIT enqueue fails returns false with no
+# state changed, so it must not abandon the open link-loss episode. The real
+# wifi_manager_UpdateNetworkSettings is spliced verbatim; the episode block
+# comes from the #1580 clear rule's header, so that rule runs first.
+UPDATE1580_BIN := run_1580_update_rollback_tests
+UPDATE1580_FN := gen_1580_update.h
+$(UPDATE1580_BIN): test_1580_update_rollback.c test_framework.h $(WIFI_MGR_SRC) $(CLEAR1580_BIN)
+	@tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'index($$0, "bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	   > $(UPDATE1580_FN) \
+	   && grep -q 'StaLinkEpisodeAbandon();' $(UPDATE1580_FN) \
+	   && [ "`tail -1 $(UPDATE1580_FN)`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice wifi_manager_UpdateNetworkSettings (with its abandon) out of $(WIFI_MGR_SRC)"; \
+	        rm -f $(UPDATE1580_FN); exit 1; }
+	$(CC) $(CFLAGS) -I. -o $@ test_1580_update_rollback.c
 
 $(BIN): test_circularbuffer.c test_framework.h stubs/Logger.h stubs/osal/osal.h $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h $(RECIPES)
 	cp $(FW_UTIL)/CircularBuffer.c $(UUT)
@@ -9733,7 +9812,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-m
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -9778,6 +9857,9 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-m
 	./$(APSTA1060_BIN)
 	./$(EVTFLAG1182_BIN)
 	./$(APPLY1583_BIN)
+	./$(CLEAR1580_BIN)
+	./$(LINK1580_BIN)
+	./$(UPDATE1580_BIN)
 	./$(SUFFIX1585_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
@@ -10484,7 +10566,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(CLEAR1580_BIN) $(CLEAR1580_FNS) $(LINK1580_BIN) $(UPDATE1580_BIN) $(UPDATE1580_FN) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
