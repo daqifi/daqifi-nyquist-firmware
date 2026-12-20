@@ -212,10 +212,12 @@ S_MUTANTS = [
      '           (gBenchmarkMode != BENCHMARK_PIPELINE);\n',
      '           (gBenchmarkMode == BENCHMARK_PIPELINE);\n'),
     ('DIO_StreamingTrigger moves out of the PIPELINE skip block',
-     '                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples);\n'
+     '                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,\n'
+     '                                     tickStamp);\n'
      '                DioProbe_PulseEnd(4);\n            }\n',
      '                DioProbe_PulseEnd(4);\n            }\n'
-     '            DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples);\n'),
+     '            DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,\n'
+     '                                 tickStamp);\n'),
     ('the mapping build never freezes the flag',
      '    gChannelMappingDio = *pDioGlobalEnable;\n', ''),
     ('the mapping build freezes a constant',
