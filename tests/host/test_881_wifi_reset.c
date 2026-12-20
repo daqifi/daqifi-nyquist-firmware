@@ -66,6 +66,8 @@ void hif_zero_grant_state(uint32_t *s, uint32_t *n, uint32_t *t)
 }
 static uint32_t gZeroGrantStreakTimed;
 static TickType_t gZeroGrantStreakTick;
+static uint32_t gZeroGrantTotalSeen;
+static TickType_t gZeroGrantFreshTick;
 static volatile uint32_t gWincZeroGrantResets;
 
 struct wifi_settings { uint8_t isEnabled; };
@@ -129,12 +131,32 @@ static void zero_streak(uint32_t n, uint32_t s)
     gStreak = n; gStreaks = s; gZeroTotal += n;
 }
 
+/* The same streak, ms later, one zero grant longer: still being refused. */
+static void zero_grants_continue(uint32_t ms)
+{
+    gNow += ms;
+    gStreak++; gZeroTotal++;
+}
+
+/* Keep the streak growing for ms, one zero grant and one backstop pass
+ * every 100 ms. */
+static void zero_grants_keep_coming(uint32_t ms)
+{
+    uint32_t t;
+    for (t = 0; t < ms; t += 100u) {
+        zero_grants_continue(100u);
+        MaybeResetWincForZeroGrants();
+    }
+}
+
 static void zero_grants_reset_clean(void)
 {
     wifi_up();
     gStreak = gStreaks = gZeroTotal = 0;
     gZeroGrantStreakTimed = 0;
     gZeroGrantStreakTick = 0;
+    gZeroGrantTotalSeen = 0;
+    gZeroGrantFreshTick = 0;
     gWincZeroGrantResets = 0;
 }
 
@@ -350,17 +372,16 @@ TEST(hif_request_deadline_that_wraps_to_zero_is_still_armed)
 /* ---- #1592: MaybeResetWincForZeroGrants ------------------------------ */
 
 /* The backstop: WINC_ZERO_GRANT_RESET_COUNT zero grants in a row, first seen
- * WINC_ZERO_GRANT_RESET_MS ago, reset the WINC -- once. */
-TEST(zero_grant_streak_resets_the_winc_after_its_time)
+ * WINC_ZERO_GRANT_RESET_MS ago and still coming, reset the WINC -- once. */
+TEST(growing_zero_grant_streak_resets_the_winc_after_its_time)
 {
     zero_grants_reset_clean();
     zero_streak(WINC_ZERO_GRANT_RESET_COUNT + 5u, 1);
     MaybeResetWincForZeroGrants();          /* first sighting starts the clock */
     ASSERT_EQ(reset_armed(), 0);
-    gNow += WINC_ZERO_GRANT_RESET_MS - 1u;
-    MaybeResetWincForZeroGrants();
+    zero_grants_keep_coming(WINC_ZERO_GRANT_RESET_MS - 100u);
     ASSERT_EQ(reset_armed(), 0);
-    gNow += 1u;
+    zero_grants_continue(100u);
     MaybeResetWincForZeroGrants();
     ASSERT_EQ(reset_armed(), 1);
     ASSERT_EQ(gDeinits, 1);
@@ -370,6 +391,49 @@ TEST(zero_grant_streak_resets_the_winc_after_its_time)
     ASSERT_EQ(gDeinits, 1);                  /* the reset in flight is not re-armed */
     ASSERT_EQ(gWincZeroGrantResets, 1);
     ASSERT_EQ(gCritical, 0);
+}
+
+/* #1592 r3: a streak that has stopped growing is not a WINC refusing sends:
+ * its senders went away (a client lost, an idle device), and the streak only
+ * ends at the next real grant. However long it stands, no reset; and once
+ * zero grants come again, the reset follows within the fresh window. */
+TEST(standing_zero_grant_streak_never_resets)
+{
+    zero_grants_reset_clean();
+    zero_streak(WINC_ZERO_GRANT_RESET_COUNT, 1);
+    MaybeResetWincForZeroGrants();
+    gNow += 100u * WINC_ZERO_GRANT_RESET_MS;   /* nothing sent since */
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+    zero_grants_continue(10u);                 /* a send is refused again */
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 1);
+    ASSERT_EQ(gWincZeroGrantResets, 1);
+}
+
+/* The last zero grant must be within WINC_ZERO_GRANT_RESET_FRESH_MS. */
+TEST(zero_grant_streak_quiet_for_the_fresh_window_does_not_reset)
+{
+    zero_grants_reset_clean();
+    zero_streak(WINC_ZERO_GRANT_RESET_COUNT, 1);
+    MaybeResetWincForZeroGrants();
+    zero_grants_keep_coming(WINC_ZERO_GRANT_RESET_MS - 100u);
+    ASSERT_EQ(reset_armed(), 0);
+    gNow += WINC_ZERO_GRANT_RESET_FRESH_MS;    /* then silence */
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+
+    /* One ms less silence, and the same streak is still fresh: reset. */
+    zero_grants_reset_clean();
+    zero_streak(WINC_ZERO_GRANT_RESET_COUNT, 1);
+    MaybeResetWincForZeroGrants();
+    zero_grants_keep_coming(WINC_ZERO_GRANT_RESET_MS - 100u);
+    gNow += WINC_ZERO_GRANT_RESET_FRESH_MS - 1u;
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 1);
+    ASSERT_EQ(gWincZeroGrantResets, 1);
 }
 
 /* A short streak is a busy WINC, however long it lasts. */
@@ -407,8 +471,7 @@ TEST(zero_grant_reset_is_refused_while_wifi_is_disabled)
     gSettings.isEnabled = 0;
     zero_streak(WINC_ZERO_GRANT_RESET_COUNT, 1);
     MaybeResetWincForZeroGrants();
-    gNow += WINC_ZERO_GRANT_RESET_MS;
-    MaybeResetWincForZeroGrants();
+    zero_grants_keep_coming(WINC_ZERO_GRANT_RESET_MS + 100u);
     ASSERT_EQ(reset_armed(), 0);
     ASSERT_EQ(gDeinits, 0);
     ASSERT_EQ(gWincZeroGrantResets, 0);
@@ -420,11 +483,11 @@ TEST(zero_grant_reset_waits_out_an_apply)
     zero_grants_reset_clean();
     zero_streak(WINC_ZERO_GRANT_RESET_COUNT, 1);
     MaybeResetWincForZeroGrants();
-    gNow += WINC_ZERO_GRANT_RESET_MS;
     gApplyInProgress = true;
-    MaybeResetWincForZeroGrants();
+    zero_grants_keep_coming(WINC_ZERO_GRANT_RESET_MS);
     ASSERT_EQ(reset_armed(), 0);
     gApplyInProgress = false;
+    zero_grants_continue(100u);
     MaybeResetWincForZeroGrants();
     ASSERT_EQ(reset_armed(), 1);
 }
@@ -439,6 +502,18 @@ TEST(send_side_reason_is_taken_whether_or_not_served)
     gHifRequests++;
     MaybeResetWincForRxDone();
     ASSERT_EQ(reset_armed(), 0);
+    ASSERT_TRUE(gHifWhy == NULL);
+}
+
+/* #1592 r3: wifi_manager_Deinit() consumes a pending HIF request
+ * (gRxResetHandled); its send-side reason must go with it, or the next,
+ * unrelated RX-side reset would be logged with a stale reason. */
+TEST(deinit_takes_a_pending_send_side_reason)
+{
+    wifi_up();
+    gHifWhy = "request unconfirmed";
+    gHifRequests++;
+    ASSERT_TRUE(wifi_manager_Deinit());
     ASSERT_TRUE(gHifWhy == NULL);
 }
 
@@ -461,11 +536,14 @@ int main(void)
     RUN(hard_reset_is_refused_while_wifi_is_disabled);
     RUN(deadline_that_wraps_to_zero_is_still_armed);
     RUN(hif_request_deadline_that_wraps_to_zero_is_still_armed);
-    RUN(zero_grant_streak_resets_the_winc_after_its_time);
+    RUN(growing_zero_grant_streak_resets_the_winc_after_its_time);
+    RUN(standing_zero_grant_streak_never_resets);
+    RUN(zero_grant_streak_quiet_for_the_fresh_window_does_not_reset);
     RUN(short_zero_grant_streak_never_resets);
     RUN(each_new_zero_grant_streak_is_timed_afresh);
     RUN(zero_grant_reset_is_refused_while_wifi_is_disabled);
     RUN(zero_grant_reset_waits_out_an_apply);
     RUN(send_side_reason_is_taken_whether_or_not_served);
+    RUN(deinit_takes_a_pending_send_side_reason);
     return TEST_SUMMARY();
 }

@@ -484,6 +484,27 @@ TEST(boot_scrub_clears_a_retained_streak_and_reset_reason)
     ASSERT_TRUE(hif_take_send_reset_reason() == NULL);
 }
 
+/* #1592 r3: a WINC (de)init also drops a send-side reason. wifi_manager's
+ * Deinit consumes the pending request; a reason left behind would be logged
+ * against the next, unrelated RX-side reset. */
+#if !defined(TEST1592_OLD_SOURCE) && !defined(TEST1592_R1_SOURCE)
+TEST(winc_init_and_deinit_drop_a_send_side_reason)
+{
+    setup(1);
+    gOut[0] = 1;
+    gNoGrant = 1;
+    (void)send1();                   /* leaves a reset reason behind */
+    hif_deinit(NULL);
+    ASSERT_TRUE(hif_take_send_reset_reason() == NULL);
+    setup(1);
+    gOut[0] = 1;
+    gNoGrant = 1;
+    (void)send1();
+    hif_init(NULL);
+    ASSERT_TRUE(hif_take_send_reset_reason() == NULL);
+}
+#endif
+
 /* The request count now has writers on two tasks (any sender, and the WINC
  * task's hif_receive(), outside hifSemaphore): every increment must happen
  * inside a critical section, never between two. */
@@ -614,6 +635,9 @@ int main(void)
     RUN(unanswered_hand_back_resets_and_is_not_reported_sent);
     RUN(hand_back_internal_error_resets_and_is_not_reported_sent);
     RUN(boot_scrub_clears_a_retained_streak_and_reset_reason);
+#if !defined(TEST1592_OLD_SOURCE) && !defined(TEST1592_R1_SOURCE)
+    RUN(winc_init_and_deinit_drop_a_send_side_reason);
+#endif
 #if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
     RUN(fault_kind_1_loses_request_responses_and_leaks_nothing);
     RUN(fault_kind_2_leaks_one_buffer_per_use);

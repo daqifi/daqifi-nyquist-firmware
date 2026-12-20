@@ -9557,11 +9557,11 @@ $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_
 	   cat $(WIFI881_GEN).part >> $(WIFI881_GEN); }; \
 	 for f in $(WIFI881_FNS); do splice $(WIFI_MGR_SRC) "$$f" || exit 1; done; \
 	 for f in $(IPERF881_FNS); do splice $(IPERF2_SRC) "$$f" || exit 1; done; \
-	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS) '`; \
-	 test "$$n" = 2 || { echo "ERROR: the two #1592 WINC_ZERO_GRANT_RESET_* defines"; \
-	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly two."; \
+	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS|FRESH_MS) '`; \
+	 test "$$n" = 3 || { echo "ERROR: the three #1592 WINC_ZERO_GRANT_RESET_* defines"; \
+	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly three."; \
 	   rm -f $(WIFI881_GEN) $(WIFI881_GEN).part; exit 1; }; \
-	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS) ' \
+	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS|FRESH_MS) ' \
 	   | cat - $(WIFI881_GEN) > $(WIFI881_GEN).part && mv $(WIFI881_GEN).part $(WIFI881_GEN); \
 	 rm -f $(WIFI881_GEN).part
 	$(CC) $(CFLAGS) -o $@ test_881_wifi_reset.c

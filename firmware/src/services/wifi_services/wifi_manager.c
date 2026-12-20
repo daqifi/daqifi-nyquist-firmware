@@ -289,9 +289,12 @@ static uint32_t gRxResetHandled = 0;
 // STATS:CLEar (the HIF's own total is never cleared, so a base is kept).
 // Written on app_WifiTask; read by the SCPI tasks (aligned 32-bit).
 #define WINC_ZERO_GRANT_RESET_COUNT 20U    // consecutive grants of address 0 ...
-#define WINC_ZERO_GRANT_RESET_MS    5000U  // ... over at least this long
+#define WINC_ZERO_GRANT_RESET_MS    5000U  // ... over at least this long ...
+#define WINC_ZERO_GRANT_RESET_FRESH_MS 1000U // ... and the last one this recent
 static uint32_t gZeroGrantStreakTimed;     // HIF streak number being timed
 static TickType_t gZeroGrantStreakTick;    // when this task first saw it
+static uint32_t gZeroGrantTotalSeen;       // HIF zero-grant total, last pass
+static TickType_t gZeroGrantFreshTick;     // when that total last advanced
 static volatile uint32_t gZeroGrantsBase;
 static volatile uint32_t gWincZeroGrantResets;
 
@@ -3064,6 +3067,8 @@ void wifi_manager_BootInit(void) {
         gZeroGrantsBase = total;
         gZeroGrantStreakTimed = streaks;
         gZeroGrantStreakTick = 0;
+        gZeroGrantTotalSeen = total;
+        gZeroGrantFreshTick = 0;
         gWincZeroGrantResets = 0;
     }
     gApplyInProgress = false;
@@ -3591,6 +3596,9 @@ bool wifi_manager_Deinit() {
     gStateMachineContext.pWifiSettings->isEnabled = 0;
     // #881: a pending HIF reset request must not re-power the WINC after this.
     gRxResetHandled = hif_rx_reset_requests();
+    // #1592: and its send-side reason goes with it, or a later, unrelated
+    // RX-side reset would be logged with it.
+    (void)hif_take_send_reset_reason();
     // Explicit teardown — release APPLY gate so a follow-up APPLY isn't
     // blocked by the 30 s safety timeout.  Reverse store order (#425).
     gApplyInProgressDeadlineTick = 0;
@@ -3935,8 +3943,15 @@ static void MaybeResetWincForRxDone(void) {
 // WINC under load can answer 0 too (all buffers in flight), but not for
 // seconds on end: any buffer it frees ends the streak.
 //
-// The time runs from when THIS task first sees the streak, so it can only
-// overstate how long a streak has lasted by one pass of this loop. Same
+// The streak must also still be growing: its last zero grant no more than
+// WINC_ZERO_GRANT_RESET_FRESH_MS ago. A streak ends only at a real grant or
+// a WINC init, so one whose senders have stopped (the client gone, the device
+// idle) would otherwise stand for ever and reset a WINC that has since
+// recovered. A dead WINC with nobody sending is left alone until someone
+// sends again; then the grants are fresh and the reset follows.
+//
+// The times run from when THIS task sees the streak begin and grow, so they
+// can each be off by one pass of this loop (~5 ms). Same
 // rules as MaybeResetWincForRxDone(): not inside an APPLY, only while WiFi
 // is enabled, and a reset already in flight is not re-armed.
 static void MaybeResetWincForZeroGrants(void) {
@@ -3951,10 +3966,17 @@ static void MaybeResetWincForZeroGrants(void) {
     if (streaks != gZeroGrantStreakTimed) {
         gZeroGrantStreakTimed = streaks;
         gZeroGrantStreakTick = now;
+        gZeroGrantTotalSeen = total;
+        gZeroGrantFreshTick = now;
         return;
     }
+    if (total != gZeroGrantTotalSeen) {
+        gZeroGrantTotalSeen = total;
+        gZeroGrantFreshTick = now;
+    }
     if (streak < WINC_ZERO_GRANT_RESET_COUNT ||
-        (now - gZeroGrantStreakTick) < pdMS_TO_TICKS(WINC_ZERO_GRANT_RESET_MS)) {
+        (now - gZeroGrantStreakTick) < pdMS_TO_TICKS(WINC_ZERO_GRANT_RESET_MS) ||
+        (now - gZeroGrantFreshTick) >= pdMS_TO_TICKS(WINC_ZERO_GRANT_RESET_FRESH_MS)) {
         return;
     }
     if (gApplyInProgress || IsWithinApplyTeardownWindow()) {

@@ -426,6 +426,7 @@ int8_t hif_init(void * arg)
     s_u8RxDoneUnsure = 0;   /* #881: no message is held after (de)init */
     s_u8HeldReadFails = 0;
     s_u32ZeroGrantStreak = 0;   /* #1592: a reset WINC has its buffers back */
+    s_pSendResetWhy = NULL;     /* #1592: no request survives a (de)init */
 #if HOOK_WINC_FAULT()
     s_u32FaultDupReq = 0;
 #endif
@@ -469,6 +470,7 @@ int8_t hif_deinit(void * arg)
     s_u8RxDoneUnsure = 0;   /* #881: no message is held after (de)init */
     s_u8HeldReadFails = 0;
     s_u32ZeroGrantStreak = 0;
+    s_pSendResetWhy = NULL;
 #if HOOK_WINC_FAULT()
     s_u32FaultDupReq = 0;
 #endif
