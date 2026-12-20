@@ -378,18 +378,25 @@ static volatile TickType_t gApplyInProgressDeadlineTick = 0;
 
 // #1580: STA link-loss episodes, reported in SYSTem:STReam:STATS?.
 //
-// An episode OPENS when the WINC reports the end of an ESTABLISHED
-// association outside an APPLY teardown: the LOG_E branch of
-// StaEventCallback, taken while the association handle is still valid.  A
-// failed connect attempt arrives with the handle already invalid, so it does
-// not open one.  Each connect request issued while an episode is open counts
-// as an attempt.  The episode CLOSES at the next connected callback, which
-// counts a reconnect, records its duration and logs one LOG_E line (the WIFI
-// module's default level is ERROR, so a LOG_I would never reach a field log).
-// Open and close both run in StaEventCallback, so they follow the WINC's own
-// event order: closing on the app task's queued STA_CONNECTED instead would let
-// a second drop, arriving before that event is processed, open over the first
-// episode and then be closed by the stale event while the link is down.  A
+// A link is ESTABLISHED when it holds a DHCP lease (STA is DHCP-only):
+// DhcpEventCallback in STA mode sets `linkUp`.  A connected callback alone is
+// not enough: the WINC can report CONNECTED during the 4-way handshake and
+// then fail it (a wrong passphrase, #467), and such an attempt never gets a
+// lease (r1 audit).
+//
+// An episode OPENS when the WINC reports the end of an ESTABLISHED link
+// outside an APPLY teardown: the LOG_E branch of StaEventCallback, with
+// `linkUp` set.  Every non-stale disconnect clears `linkUp`, so a connect
+// attempt that fails, however far it got, opens nothing.  Each connect request
+// issued while an episode is open counts as an attempt.  The episode CLOSES
+// when the link is established again (the next STA lease), which counts a
+// reconnect, records its duration and logs one LOG_E line (the WIFI module's
+// default level is ERROR, so a LOG_I would never reach a field log).
+// Open and close both run in WINC driver callbacks, so they follow the WINC's
+// own event order: closing on the app task's queued STA_CONNECTED instead would
+// let a second drop, arriving before that event is processed, open over the
+// first episode and then be closed by the stale event while the link is down.
+// A
 // DEINIT (standby, reboot, WINC hard reset including the lost-transfer reset,
 // WiFi firmware update) or an accepted settings update (APPLY, also one that
 // does not reinit) ABANDONS it, uncounted: what follows is a fresh start, not
@@ -397,7 +404,8 @@ static volatile TickType_t gApplyInProgressDeadlineTick = 0;
 // `gen` before it decides, and opens or closes only if no abandon came in
 // between, so a callback preempted across an abandon cannot undo it.
 //
-// Writers: StaEventCallback on WDRV_WINC_Tasks (open, close), app_WifiTask
+// Writers: StaEventCallback (open) and DhcpEventCallback (established, close)
+// on WDRV_WINC_Tasks, app_WifiTask
 // (attempt; abandon at the start and end of DEINIT) and a SCPI task (abandon
 // at APPLY; clear at STATS:CLEar).  The WINC task runs below app_WifiTask
 // (priority 1 vs 2), so a callback can be preempted mid-decision.  So not one
@@ -418,6 +426,7 @@ typedef struct {
     uint32_t episodeAttempts;
     uint32_t gen;            // advanced by every abandon
     bool episodeOpen;
+    bool linkUp;             // an established link: an STA lease since the last disconnect
 } sta_link_state_t;
 static sta_link_state_t gStaLink;
 
@@ -429,14 +438,18 @@ static uint32_t StaLinkGen(void) {
     return gen;
 }
 
-static void StaLinkEpisodeOpen(uint32_t genAtDecision) {
+// The link went down (any non-stale disconnect).  Opens an episode only for a
+// genuine loss (not an APPLY teardown's own disconnect) of an ESTABLISHED link;
+// always clears `linkUp`.
+static void StaLinkEpisodeOpen(uint32_t genAtDecision, bool genuineLoss) {
     taskENTER_CRITICAL();
-    if (gStaLink.gen == genAtDecision) {
+    if (genuineLoss && gStaLink.linkUp && gStaLink.gen == genAtDecision) {
         gStaLink.disconnects++;
         gStaLink.episodeOpen = true;
         gStaLink.episodeStartTick = xTaskGetTickCount();
         gStaLink.episodeAttempts = 0;
     }
+    gStaLink.linkUp = false;
     taskEXIT_CRITICAL();
 }
 
@@ -452,16 +465,21 @@ static void StaLinkNoteAttempt(void) {
 static void StaLinkEpisodeAbandon(void) {
     taskENTER_CRITICAL();
     gStaLink.episodeOpen = false;
+    gStaLink.linkUp = false;
     gStaLink.gen++;
     taskEXIT_CRITICAL();
 }
 
-// True if an episode was open (and no abandon came after genAtDecision); it
-// is then closed and counted, and *attempts and *ms describe it.  Unsigned
-// tick subtraction is wrap-safe.
+// The link is established (an STA lease).  If no abandon came after
+// genAtDecision, marks it so; and if an episode was open, closes and counts it
+// and returns true, with *attempts and *ms describing it.  Unsigned tick
+// subtraction is wrap-safe.
 static bool StaLinkEpisodeClose(uint32_t genAtDecision, uint32_t *attempts, uint32_t *ms) {
     bool closed = false;
     taskENTER_CRITICAL();
+    if (gStaLink.gen == genAtDecision) {
+        gStaLink.linkUp = true;
+    }
     if (gStaLink.episodeOpen && gStaLink.gen == genAtDecision) {
         gStaLink.episodeOpen = false;
         gStaLink.reconnects++;
@@ -621,6 +639,7 @@ static void BssidEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHa
 static void DhcpEventCallback(DRV_HANDLE handle, uint32_t ipAddress) {
     char s[INET_ADDRSTRLEN] = {0};
     UNUSED(s);
+    const uint32_t linkGen = StaLinkGen();  // #1580: before anything is decided
 
     // Validate we have an active association before processing DHCP
     if (gStateMachineContext.assocHandle == WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -635,6 +654,15 @@ static void DhcpEventCallback(DRV_HANDLE handle, uint32_t ipAddress) {
         gStateMachineContext.pWifiSettings->ipAddr.Val = ipAddress;
         mdns_responder_UpdateIp(ipAddress);  // #345: A record valid once lease known
         LOG_D("STA Mode: Station IP address is %s\r\n", inet_ntop(AF_INET, &ipAddress, s, sizeof (s)));
+        // #1580: the link is established; close the link-loss episode, if
+        // one is open, with one line that pairs with its "STA Disconnected"
+        // LOG_E.
+        uint32_t episodeAttempts = 0;
+        uint32_t episodeMs = 0;
+        if (StaLinkEpisodeClose(linkGen, &episodeAttempts, &episodeMs)) {
+            LOG_E("WiFi STA link restored: re-associated after %lu attempts, %lu ms",
+                  (unsigned long)episodeAttempts, (unsigned long)episodeMs);
+        }
     }
 }
 
@@ -784,7 +812,6 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED)) {
             return;  // Ignore callbacks when not in STA mode (e.g., during mode switching)
         }
-        const uint32_t linkGen = StaLinkGen();  // #1580: before anything is decided
         LOG_D("STA mode: Station connected\r\n");
         // #1580/#1583: the new connect completed, so the APPLY teardown it
         // belongs to is over.  End its window, so losing THIS association is
@@ -809,16 +836,8 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         }
         taskEXIT_CRITICAL();
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
-        {
-            // #1580: close the link-loss episode, if one is open, with one line
-            // that pairs with its "STA Disconnected" LOG_E.
-            uint32_t episodeAttempts = 0;
-            uint32_t episodeMs = 0;
-            if (StaLinkEpisodeClose(linkGen, &episodeAttempts, &episodeMs)) {
-                LOG_E("WiFi STA link restored: re-associated after %lu attempts, %lu ms",
-                      (unsigned long)episodeAttempts, (unsigned long)episodeMs);
-            }
-        }
+        // #1580: an association is not yet a link; the episode closes at the
+        // lease (DhcpEventCallback).
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {
         // #1583: read first, before STA_STARTED is (see the CONNECTED branch).
@@ -828,12 +847,11 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
             gStateMachineContext.assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID) {
             return;  // Stale disconnect callback from previous connection
         }
-        // #1580: a valid handle here means an established association ended;
-        // a failed connect attempt arrives with it already invalid.  The
-        // generation is read first, so an abandon after this point wins.
+        // #1580: whether an ESTABLISHED link ended is decided by `linkUp`
+        // (an STA lease), not by the handle: the WINC can report CONNECTED
+        // during a handshake it then fails.  The generation is read first, so
+        // an abandon after this point wins.
         const uint32_t linkGen = StaLinkGen();
-        const bool wasAssociated =
-            (gStateMachineContext.assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID);
         const char *reason =
               (errorCode == WDRV_WINC_CONN_ERROR_AUTH) ? "Auth Failed" :
               (errorCode == WDRV_WINC_CONN_ERROR_ASSOC) ? "Association Failed" :
@@ -873,10 +891,8 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         } else {
             LOG_E("WiFi STA Disconnected - Error Code: %d, Time: %u ticks, Reason: %s\r\n",
                   errorCode, (unsigned int)xTaskGetTickCount(), reason);
-            if (wasAssociated) {
-                StaLinkEpisodeOpen(linkGen);  // #1580
-            }
         }
+        StaLinkEpisodeOpen(linkGen, !isApplyTeardown);  // #1580: also ends `linkUp`
         gStateMachineContext.assocHandle = WDRV_WINC_ASSOC_HANDLE_INVALID;  // Clear association handle
         SendEvent(isApplyTeardown ? WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED
                                   : WIFI_MANAGER_EVENT_STA_DISCONNECTED);
@@ -2814,7 +2830,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             break;
         case WIFI_MANAGER_EVENT_DEINIT:
             // #1580: a restart, not a recovery (standby, reboot, hard reset).
-            // Abandoned FIRST, before anything here can yield: a CONNECTED
+            // Abandoned FIRST, before anything here can yield: a lease
             // callback preempted after reading the generation then fails
             // its close instead of counting a reconnect mid-reset.
             StaLinkEpisodeAbandon();
@@ -3781,11 +3797,6 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
     // Also update BoardData so the app task sees the changes
     BoardData_Set(BOARDDATA_WIFI_SETTINGS, 0, gStateMachineContext.pWifiSettings);
 
-    // #1580: new settings end any link-loss episode, whether or not this
-    // reinits (WiFi disabled, or no power), and before REINIT is queued so its
-    // connect can never count against the old episode.
-    StaLinkEpisodeAbandon();
-
     if (willReinit) {
         if (!SendEvent(WIFI_MANAGER_EVENT_REINIT)) {
             // Queue full or queue not initialized — REINIT won't fire.
@@ -3801,6 +3812,13 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
             return false;
         }
     }
+    // #1580: new settings end any link-loss episode, whether or not this
+    // reinits (WiFi disabled, or no power).  Only once nothing can roll the
+    // update back (r1 audit): a false return means no state changed.  An
+    // APPLY's teardown abandons again at each of its sites
+    // (ArmApplyTeardownDeadline), so the new connect still cannot count
+    // against the old episode.
+    StaLinkEpisodeAbandon();
     // #29: LAN:LOAD 1 / FACRESET 1 pass a fresh NVM/factory struct that this
     // function memcpys into the state-machine (BoardData) copy — propagate its
     // powerSaveDisabled to the RUNTIME-CONFIG copy, the single authority the

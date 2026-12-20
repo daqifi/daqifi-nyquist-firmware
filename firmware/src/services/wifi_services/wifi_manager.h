@@ -552,9 +552,9 @@ extern "C" {
     /**
      * @brief #1580: STA link-loss counters, since boot or the last
      * STATS:CLEar (not zeroed at stream START).  A disconnect is the WINC
-     * ending an established association outside an APPLY; an attempt is a
-     * connect request issued before the link is back; a reconnect is the
-     * re-association that ends it.  A WiFi module reset in between (standby,
+     * ending an established link (one that got a DHCP lease) outside an
+     * APPLY; an attempt is a connect request issued before the link is back;
+     * a reconnect is the new lease that ends it.  A WiFi module reset in between (standby,
      * reboot, hard reset, WiFi firmware update) or an accepted settings update
      * (APPLY, including one that does not reinit) abandons the episode
      * uncounted.

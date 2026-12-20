@@ -3,7 +3,8 @@
  * that episode instead of leaving it uncounted.
  *
  * The REAL sta_link_state_t, the episode helpers (StaLinkGen, Open,
- * NoteAttempt, Abandon, Close) and wifi_manager_GetStaLinkStats /
+ * NoteAttempt, Abandon, Close; Close also marks the link established at a
+ * lease) and wifi_manager_GetStaLinkStats /
  * wifi_manager_ClearStaLinkStats are spliced verbatim out of wifi_manager.c,
  * and wifi_manager_sta_link_stats_t out of wifi_manager.h (see the Makefile
  * rule). Stubbed here: the tick counter and the critical-section macros.
@@ -39,9 +40,12 @@ static wifi_manager_sta_link_stats_t read_stats(void) {
     return s;
 }
 
-/* A link drop as StaEventCallback records it, then n reconnect attempts. */
+/* An established link (its lease, as DhcpEventCallback records it), a genuine
+ * drop as StaEventCallback records it, then n reconnect attempts. */
 static void drop_with_attempts(uint32_t n) {
-    StaLinkEpisodeOpen(StaLinkGen());
+    uint32_t a = 0, ms = 0;
+    (void)StaLinkEpisodeClose(StaLinkGen(), &a, &ms);   /* the link is up */
+    StaLinkEpisodeOpen(StaLinkGen(), true);
     for (uint32_t i = 0; i < n; i++) {
         StaLinkNoteAttempt();
     }
