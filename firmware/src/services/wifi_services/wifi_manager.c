@@ -283,6 +283,18 @@ static volatile bool gWincDeepPowerOff = false;
 // Read and written only inside critical sections.
 static uint32_t gRxResetHandled = 0;
 
+// #1592: zero-address TX buffer grants. A WINC that has lost its TX buffers
+// answers every request with address 0, and stays so until it is reset; see
+// MaybeResetWincForZeroGrants(). The counts below are since boot or the last
+// STATS:CLEar (the HIF's own total is never cleared, so a base is kept).
+// Written on app_WifiTask; read by the SCPI tasks (aligned 32-bit).
+#define WINC_ZERO_GRANT_RESET_COUNT 20U    // consecutive grants of address 0 ...
+#define WINC_ZERO_GRANT_RESET_MS    5000U  // ... over at least this long
+static uint32_t gZeroGrantStreakTimed;     // HIF streak number being timed
+static TickType_t gZeroGrantStreakTick;    // when this task first saw it
+static volatile uint32_t gZeroGrantsBase;
+static volatile uint32_t gWincZeroGrantResets;
+
 // #881: outcome of arming a hard reset; see HardResetImpl().
 typedef enum {
     HARD_RESET_QUEUED,       // armed, DEINIT queued
@@ -3045,6 +3057,14 @@ void wifi_manager_BootInit(void) {
     gWifiReinitDeadlineTick = 0;
     gWincDeepPowerOff = false;  // #334 — retained-RAM scrub
     memset(&gStaLink, 0, sizeof(gStaLink));  // #1580
+    {   // #1592 -- retained-RAM scrub; the HIF total is only ever differenced
+        uint32_t streak, streaks, total;
+        hif_zero_grant_state(&streak, &streaks, &total);
+        gZeroGrantsBase = total;
+        gZeroGrantStreakTimed = streaks;
+        gZeroGrantStreakTick = 0;
+        gWincZeroGrantResets = 0;
+    }
     gApplyInProgress = false;
     gApplyInProgressDeadlineTick = 0;
     gApplyTeardownStartTick = 0;
@@ -3869,6 +3889,7 @@ size_t wifi_manager_WriteToBuffer(const char* pData, size_t len) {
 // -- is refused by ArmHardResetLocked().
 static void MaybeResetWincForRxDone(void) {
     bool doReset = false;
+    const char *why;
     if (hif_rx_reset_requests() == gRxResetHandled) {
         return;
     }
@@ -3884,15 +3905,99 @@ static void MaybeResetWincForRxDone(void) {
         doReset = ArmHardResetLocked();
     }
     taskEXIT_CRITICAL();
+    // #1592: a send-side request carries its reason (the HIF formats nothing;
+    // see hif_take_send_reset_reason()); RX-side ones log at the source. Taken
+    // whether or not this request is served, so it is never logged later
+    // against a different one.
+    why = hif_take_send_reset_reason();
     if (!doReset) {
         return;
     }
     Iperf2_Stop();
+    if (why != NULL) {
+        /* log_budget: max=20 */
+        LOG_E("WiFi: WINC buffer handshake lost (%s); resetting the WINC", why);
+    }
     LOG_I("WiFi: hard reset for the WINC HIF layer (DEINIT -> REINIT in 2 s)");
     InvalidateStaLinkState();
     if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
         LOG_E("WiFi: WINC reset for the HIF layer failed to queue");
     }
+}
+
+// #1592: the backstop. A WINC that answers every TX buffer request with
+// address 0 has lost its buffers -- to a host that gave up on a grant, or
+// any cause not yet found -- and nothing short of a reset gives them back:
+// measured, WiFi then stays dead (every send fails, mDNS storms rc=-9) until
+// APPLY. So WINC_ZERO_GRANT_RESET_COUNT consecutive zero grants, the first of
+// them seen at least WINC_ZERO_GRANT_RESET_MS ago, reset the WINC. A healthy
+// WINC under load can answer 0 too (all buffers in flight), but not for
+// seconds on end: any buffer it frees ends the streak.
+//
+// The time runs from when THIS task first sees the streak, so it can only
+// overstate how long a streak has lasted by one pass of this loop. Same
+// rules as MaybeResetWincForRxDone(): not inside an APPLY, only while WiFi
+// is enabled, and a reset already in flight is not re-armed.
+static void MaybeResetWincForZeroGrants(void) {
+    uint32_t streak, streaks, total;
+    bool doReset = false;
+    const TickType_t now = xTaskGetTickCount();
+
+    hif_zero_grant_state(&streak, &streaks, &total);
+    if (streak == 0U) {
+        return;
+    }
+    if (streaks != gZeroGrantStreakTimed) {
+        gZeroGrantStreakTimed = streaks;
+        gZeroGrantStreakTick = now;
+        return;
+    }
+    if (streak < WINC_ZERO_GRANT_RESET_COUNT ||
+        (now - gZeroGrantStreakTick) < pdMS_TO_TICKS(WINC_ZERO_GRANT_RESET_MS)) {
+        return;
+    }
+    if (gApplyInProgress || IsWithinApplyTeardownWindow()) {
+        return;
+    }
+    if (gStateMachineContext.pWifiSettings == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    if (gStateMachineContext.pWifiSettings->isEnabled) {
+        doReset = ArmHardResetLocked();
+    }
+    taskEXIT_CRITICAL();
+    // Time this streak afresh either way: the reset (or the user's own
+    // teardown) ends it, and a refused one is not retried every pass.
+    gZeroGrantStreakTick = now;
+    if (!doReset) {
+        return;
+    }
+    gWincZeroGrantResets++;
+    Iperf2_Stop();
+    LOG_E("WiFi: WINC has no TX buffers (%lu grants of address 0); resetting the WINC",
+          (unsigned long)streak);
+    InvalidateStaLinkState();
+    if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
+        LOG_E("WiFi: WINC reset for the HIF layer failed to queue");
+    }
+}
+
+uint32_t wifi_manager_GetWincZeroGrants(void) {
+    uint32_t streak, streaks, total;
+    hif_zero_grant_state(&streak, &streaks, &total);
+    return total - gZeroGrantsBase;
+}
+
+uint32_t wifi_manager_GetWincZeroGrantResets(void) {
+    return gWincZeroGrantResets;
+}
+
+void wifi_manager_ClearWincZeroGrantStats(void) {
+    uint32_t streak, streaks, total;
+    hif_zero_grant_state(&streak, &streaks, &total);
+    gZeroGrantsBase = total;
+    gWincZeroGrantResets = 0;
 }
 
 static void MaybeReconcileStaConnected(void) {
@@ -4216,6 +4321,7 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
     // reality.  Runs at most every WIFI_STA_RECONCILE_PERIOD_TICKS.
     MaybeReconcileStaConnected();
     MaybeResetWincForRxDone();
+    MaybeResetWincForZeroGrants();  // #1592
 
     wifi_tcp_server_TransmitBufferedData();
 

@@ -9506,6 +9506,18 @@ $(HIF881SPI_BIN): test_881_spi_socket.c test_framework.h $(HIF881SPI_SRC) \
                   stubs/hif_881_spi/wdrv_winc_common.h stubs/hif_881_spi/wdrv_winc_spi.h
 	$(CC) $(CFLAGS) -Istubs/hif_881_spi $(HIF881_INC) -I$(HIF881_DIR)/drv/socket -o $@ test_881_spi_socket.c
 
+# #1592: the WINC TX buffer handshake (hif_send) through the same real HIF,
+# bus and SPI layers, against a fake WINC with a pool of TX buffers: a lost
+# SPI response must never make the host ask for, or hand back, a buffer twice.
+HIF1592_BIN := run_1592_tests
+$(HIF1592_BIN): test_1592_hif_send_grant.c test_framework.h \
+                $(addprefix ../../firmware/src/config/default/driver/winc/drv/,driver/m2m_hif.c driver/nmbus.c driver/nmspi.c) \
+                ../../firmware/src/Util/TestHooks.h stubs/hif_881/Util/TestHooks.h \
+                stubs/hif_881/osal/osal.h stubs/hif_881/Util/Logger.h stubs/hif_881/definitions.h \
+                stubs/hif_881_spi/wdrv_winc_common.h stubs/hif_881_spi/wdrv_winc_spi.h
+	$(CC) $(CFLAGS) -Istubs/hif_881_spi $(HIF881_INC) -o $@ test_1592_hif_send_grant.c
+	$(CC) $(CFLAGS) -DDAQIFI_HOOK_WINC_FAULT=0 -Istubs/hif_881_spi $(HIF881_INC) -o $@_nohook test_1592_hif_send_grant.c
+
 # fw#1410: the REAL socket.c accept handler leaves a reused entry able to arm a
 # recv() (see the ADMIT1410 comment above).
 RECVPEND1410_BIN := run_1410_recv_pending_tests
@@ -9527,7 +9539,8 @@ IPERF2_SRC  := ../../firmware/src/services/wifi_services/iperf2/iperf2.c
 WIFI881_FNS := 'static bool ArmHardResetLocked(void) {' \
                'static hard_reset_result_t HardResetImpl(void) {' \
                'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
-               'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {'
+               'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {' \
+               'static void MaybeResetWincForZeroGrants(void) {'
 IPERF881_FNS := 'static void MaybeAutoReset(void) {' 'void Iperf2_Stop(void) {'
 $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_SRC) $(RECIPES)
 	@rm -f $(WIFI881_GEN); \
@@ -9544,6 +9557,12 @@ $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_
 	   cat $(WIFI881_GEN).part >> $(WIFI881_GEN); }; \
 	 for f in $(WIFI881_FNS); do splice $(WIFI_MGR_SRC) "$$f" || exit 1; done; \
 	 for f in $(IPERF881_FNS); do splice $(IPERF2_SRC) "$$f" || exit 1; done; \
+	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS) '`; \
+	 test "$$n" = 2 || { echo "ERROR: the two #1592 WINC_ZERO_GRANT_RESET_* defines"; \
+	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly two."; \
+	   rm -f $(WIFI881_GEN) $(WIFI881_GEN).part; exit 1; }; \
+	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS) ' \
+	   | cat - $(WIFI881_GEN) > $(WIFI881_GEN).part && mv $(WIFI881_GEN).part $(WIFI881_GEN); \
 	 rm -f $(WIFI881_GEN).part
 	$(CC) $(CFLAGS) -o $@ test_881_wifi_reset.c
 
@@ -9814,7 +9833,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-m
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
+     $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
@@ -9829,6 +9848,8 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-m
 	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
+	./$(HIF1592_BIN)
+	./$(HIF1592_BIN)_nohook
 	./$(WIFI881_BIN)
 	./$(SDLEAF1187_BIN)
 	./$(CRASH1190_BIN)
@@ -10545,7 +10566,7 @@ clean:
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
-	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
+	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
 	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)

@@ -51,6 +51,7 @@
 #include "SCPIDIO.h"
 #include "SCPILAN.h"
 #include "services/wifi_services/wifi_manager.h"
+#include "driver/winc/include/drv/driver/m2m_hif.h"  /* #1592 hif_fault_arm */
 #include "SCPIStorageSD.h"
 #include "../sd_card_services/sd_card_manager.h"
 
@@ -106,10 +107,11 @@
 #define QUES_TRANSPORT_DOWN (1 << 12)  // Bit 12: all configured transports down >grace (#397 auto-stop)
 #define QUES_SPI_BUS_FAULT  (1 << 13)  // Bit 13: shared SPI4 bus jammed (#589 — suspect SD card)
 #define QUES_ANALOG_LIMIT   (1 << 14)  // Bit 14: an ADC digital-comparator threshold has tripped (#670)
+#define QUES_WINC_NO_BUFFERS (1 << 7)  // Bit 7: the WINC was reset for having no TX buffers (#1592)
 #define QUES_ALL_BITS       (QUES_DATA_LOSS | QUES_USB_OVERFLOW | QUES_WIFI_OVERFLOW | \
                              QUES_SD_OVERFLOW | QUES_ENCODER_FAIL | QUES_TRANSPORT_DOWN | \
                              QUES_SPI_BUS_FAULT | QUES_ANALOG_LIMIT | \
-                             QUES_VOLT_CLIPPED)
+                             QUES_VOLT_CLIPPED | QUES_WINC_NO_BUFFERS)
 
 #define UNUSED(x) (void)(x)
 //
@@ -475,6 +477,10 @@ static scpi_reg_val_t SCPI_ComputeQuesBits(void) {
      * already means 'this measurement is suspect', and it is queryable at any
      * time with STAT:QUES:COND?. */
     if (Streaming_IsClipping()) { bits |= QUES_VOLT_CLIPPED; }
+    /* #1592: derived too. Set from the first WINC reset for want of TX
+     * buffers (WincZeroGrantResets) until STATS:CLEar: WiFi was dead for
+     * seconds, and a client that saw its connection drop can tell why. */
+    if (wifi_manager_GetWincZeroGrantResets() != 0U) { bits |= QUES_WINC_NO_BUFFERS; }
     /* Every QUES_* bit is <= bit 14, so the narrowing to scpi_reg_val_t
      * (uint16_t) cannot drop one. */
     return (scpi_reg_val_t)bits;
@@ -5203,6 +5209,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
         wifi_manager_ClearIpConflicts();  // #1324
     }
     wifi_manager_ClearStaLinkStats();  // #1580: device health, so CLEar only, never START
+    wifi_manager_ClearWincZeroGrantStats();  // #1592: likewise
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
     AInSampleList_PoolResetMaxUsed();
@@ -5559,6 +5566,10 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "WifiListenHardResets=%u\r\n", (unsigned)ws.listenHardResets);
         scpi_printf(context, "WifiIdleClosed=%u\r\n", (unsigned)ws.idleClosed);  // #663/#676
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
+        // #1592: TX buffer grants of address 0, and the WINC resets made for
+        // them (since boot / STATS:CLEar, not stream START).
+        scpi_printf(context, "WincZeroGrants=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrants());
+        scpi_printf(context, "WincZeroGrantResets=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrantResets());
         {
             // #1580: STA link-loss episodes (since boot / STATS:CLEar, not
             // stream START); definitions at wifi_manager_sta_link_stats_t.
@@ -11434,6 +11445,51 @@ _Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
 _Static_assert((SPIBUS_STATS_SNAP_OFFSET % 8U) == 0U,
                "SPIBus:STATs? snapshots must start 8-byte aligned (the buffer is)");
 
+#if HOOK_WINC_FAULT()
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> -- BENCH/TEST-ONLY fault
+ * injection into the WINC's TX buffer handshake (m2m_hif.c hif_send()):
+ *   1  the next n buffer requests (CTRL_2 writes) land, and their SPI response
+ *      is then reported lost -- the bus fault that, resent, leaked a buffer
+ *      per occurrence. A correct driver does not resend, and leaks nothing.
+ *   2  the next n buffer requests are duplicated: the first grant is
+ *      abandoned (leaked) and the buffer asked for again. ~50 leave the WINC
+ *      with no TX buffers, which the zero-grant backstop must then reset.
+ *   0  disarm both (n ignored but required).
+ * Ended by any WINC (re)initialisation, so also by a reboot.
+ *
+ * Its own command, not a value of SYST:STOR:SD:FAILNext: that one is SD's,
+ * armed and consumed in the SD stack (drv_sdspi.c, sd_card_manager.c), and
+ * every other SYSTem:DIAGnostic node is a read-only query. USB only, for the
+ * reason FAILNext gives (SCPIStorageSD.c): it exists to break the device.
+ * Both edges are logged, never deduplicated. Behind HOOK_WINC_FAULT(). */
+#define WINC_FAULT_MAX_N 1000
+static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
+{
+    int32_t kind, n;
+
+    if (wifi_tcp_server_ContextIsTcp(context)) {
+        LOG_E("SYST:DIAG:WINC:FAULT refused over TCP - USB only.");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    if (!SCPI_ParamInt32(context, &kind, TRUE) || !SCPI_ParamInt32(context, &n, TRUE)) {
+        return SCPI_RES_ERR;
+    }
+    if (kind < 0 || kind > 2 || n < 0 || n > WINC_FAULT_MAX_N) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    hif_fault_arm((uint8_t)kind, (uint32_t)n);
+    if (kind == 0 || n == 0) {
+        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT disarmed.");
+    } else {
+        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT %ld,%ld ARMED - WiFi faults injected. Bench use only.",
+              (long)kind, (long)n);
+    }
+    return SCPI_RES_OK;
+}
+#endif
+
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {
     extern void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
@@ -12021,6 +12077,9 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:ADC?", .callback = SCPI_DiagADCGet, .tag = SCPI_MAXP(0),},
+#if HOOK_WINC_FAULT()
+    {.pattern = "SYSTem:DIAGnostic:WINC:FAULT", .callback = SCPI_DiagWincFaultSet, .tag = SCPI_MAXP(2),},  // #1592
+#endif
     {.pattern = "SYSTem:STORage:SD:ENAble", .callback = SCPI_StorageSDEnableSet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     /* #981: BENCH/TEST-ONLY fault injection -- arms a one-shot that forces

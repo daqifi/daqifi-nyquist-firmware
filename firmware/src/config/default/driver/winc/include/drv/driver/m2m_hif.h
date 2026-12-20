@@ -145,6 +145,20 @@ int8_t hif_receive(uint32_t u32Addr, uint8_t *pu8Buf, uint16_t u16Sz, uint8_t is
  * confirmed after a bus error. wifi_manager performs a hard reset each time
  * this count advances. */
 uint32_t hif_rx_reset_requests(void);
+/* #1592 (DAQiFi): hif_send() also advances that count, when it abandons a
+ * buffer request the WINC may still grant or a granted buffer it could not
+ * hand back, and hif_isr() when a held message's RX done stays unresolvable.
+ * This returns the reason for the latest such request, once (NULL if none),
+ * for wifi_manager to log. */
+const char *hif_take_send_reset_reason(void);
+/* #1592 (DAQiFi): TX buffer grants of address 0 -- the WINC has no buffer.
+ * Streak = consecutive ones now (a nonzero grant or a WINC init ends it);
+ * streaks = how many streaks have begun; total = all of them. */
+void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t *pu32Total);
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> (test hook build only):
+ * 1 = the next n buffer requests lose their SPI response, 2 = the next n are
+ * duplicated; 0 disarms both. Ended by any WINC (re)initialisation. */
+void hif_fault_arm(uint8_t u8Kind, uint32_t n);
 /**
 *   @fn         hif_register_cb
 *   @brief

@@ -42,6 +42,7 @@ Microchip or any third party.
 #include "nmasic.h"
 #include "wdrv_winc_common.h"
 #include "wdrv_winc_spi.h"
+#include "Util/TestHooks.h"   /* #1592: HOOK_WINC_FAULT() */
 
 #define NMI_PERIPH_REG_BASE 0x1000
 #define NMI_INTR_REG_BASE (NMI_PERIPH_REG_BASE+0xa00)
@@ -93,6 +94,21 @@ Microchip or any third party.
 static uint8_t gu8Crc_off = 0;
 
 static OSAL_MUTEX_HANDLE_TYPE s_spiLock;
+
+/* #1592 (DAQiFi): set by spi_write_reg() once its command has been clocked
+ * out, so a failure after that point (the response stage) is told apart from
+ * one before it. Read only under s_spiLock, by the caller of spi_write_reg(). */
+static uint8_t s_u8WriteRegCmdSent;
+
+#if HOOK_WINC_FAULT()
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT 1 -- the next n writes to this register
+ * land, and their SPI response is then reported lost, after the same ~100 ms a
+ * real give-up takes (WINC_SPI_ADD_RETRIES x 1 ms in wdrv_winc_spi.c). Written
+ * and read only under s_spiLock; cleared by nm_spi_init(). */
+#define WINC_FAULT_RSP_LOSS_MS  100U
+static uint32_t s_u32FaultRspAddr;
+static uint32_t s_u32FaultRspCount;
+#endif
 
 static inline int8_t spi_read(uint8_t *b, uint16_t sz)
 {
@@ -578,11 +594,15 @@ static int8_t spi_write_reg(uint32_t u32Addr, uint32_t u32Val)
         clockless = 1;
     }
 
+    s_u8WriteRegCmdSent = 0;
     if (spi_cmd(cmd, u32Addr, u32Val, 4, clockless) != N_OK)
     {
         M2M_ERR("[spi_write_reg]: Failed cmd, write reg (%08" PRIx32 ")...\r\n", u32Addr);
         return N_FAIL;
     }
+    /* #1592: WDRV_WINC_SPISend() fails only before a transfer is queued, so a
+     * command that returned N_OK was clocked out whole. */
+    s_u8WriteRegCmdSent = 1;
 
     if (rNMI_GLB_RESET == u32Addr)
     {
@@ -595,6 +615,14 @@ static int8_t spi_write_reg(uint32_t u32Addr, uint32_t u32Val)
         return N_FAIL;
     }
 
+#if HOOK_WINC_FAULT()
+    if ((s_u32FaultRspCount != 0U) && (u32Addr == s_u32FaultRspAddr))
+    {
+        s_u32FaultRspCount--;
+        nm_sleep(WINC_FAULT_RSP_LOSS_MS);
+        return N_FAIL;
+    }
+#endif
     return N_OK;
 }
 
@@ -787,6 +815,11 @@ int8_t nm_spi_init(void)
         configure protocol
     **/
     gu8Crc_off = 0;
+#if HOOK_WINC_FAULT()
+    /* #1592: a WINC (re)initialisation ends any armed fault; .bss is not
+     * zeroed on every reset (#409), so this is the clear at boot too. */
+    s_u32FaultRspCount = 0;
+#endif
 
     if (nm_spi_read_reg_with_ret(NMI_SPI_PROTOCOL_CONFIG, &reg) != M2M_SUCCESS)
     {
@@ -978,6 +1011,68 @@ int8_t nm_spi_write_reg_once(uint32_t u32Addr, uint32_t u32Val)
 
     return ret;
 }
+
+/* #1592 (DAQiFi): write a register, resending ONLY attempts whose command never
+ * left the host. nm_spi_write_reg() also resends after a lost RESPONSE, when
+ * the command was already clocked out and has almost certainly landed. For a
+ * register that asks the WINC to act -- WIFI_HOST_RCV_CTRL_2 (grant a buffer)
+ * and WIFI_HOST_RCV_CTRL_3 (take the filled buffer), m2m_hif.c hif_send() --
+ * that resend asks twice: the WINC grants a second buffer and the first is
+ * never given back. Measured: after ~50 such leaks every grant is address 0
+ * and WiFi stays dead until the WINC is reset (#1592).
+ *
+ * Returns M2M_SUCCESS, or M2M_ERR_BUS_FAIL with *pu8Sent saying whether the
+ * failed attempt's command was sent (1: only its response failed, so the
+ * write almost certainly took effect; 0: it never left the host, after
+ * SPI_RETRY_COUNT attempts). The bus is resynchronised after every failure. */
+int8_t nm_spi_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu8Sent)
+{
+    uint8_t retry = SPI_RETRY_COUNT;
+    int8_t ret = M2M_ERR_BUS_FAIL;
+
+    *pu8Sent = 0;
+    if (OSAL_RESULT_TRUE != OSAL_MUTEX_Lock(&s_spiLock, OSAL_WAIT_FOREVER))
+    {
+        return M2M_ERR_BUS_FAIL;
+    }
+
+    while(retry-- > 0)
+    {
+        if (spi_write_reg(u32Addr, u32Val) == N_OK)
+        {
+            *pu8Sent = 1;
+            ret = M2M_SUCCESS;
+            break;
+        }
+        spi_reset();
+        if (s_u8WriteRegCmdSent)
+        {
+            *pu8Sent = 1;
+            M2M_ERR("Write response lost, not resent %" PRIx32 " %" PRIx32 "\r\n", u32Addr, u32Val);
+            break;
+        }
+        M2M_ERR("Reset and retry %d %" PRIx32 " %" PRIx32 "\r\n", retry, u32Addr, u32Val);
+    }
+
+    (void)OSAL_MUTEX_Unlock(&s_spiLock);
+
+    return ret;
+}
+
+#if HOOK_WINC_FAULT()
+/* #1592: arm SYSTem:DIAGnostic:WINC:FAULT 1 (see s_u32FaultRspCount); n = 0
+ * disarms. */
+void nm_spi_fault_lose_write_rsp(uint32_t u32Addr, uint32_t n)
+{
+    if (OSAL_RESULT_TRUE != OSAL_MUTEX_Lock(&s_spiLock, OSAL_WAIT_FOREVER))
+    {
+        return;
+    }
+    s_u32FaultRspAddr = u32Addr;
+    s_u32FaultRspCount = n;
+    (void)OSAL_MUTEX_Unlock(&s_spiLock);
+}
+#endif
 
 /*
 *   @fn     nm_spi_read_block

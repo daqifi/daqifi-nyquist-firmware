@@ -55,6 +55,17 @@ static bool IsWithinApplyTeardownWindow(void) { return false; }
 
 static uint32_t gHifRequests;
 uint32_t hif_rx_reset_requests(void) { return gHifRequests; }
+/* #1592: the HIF's send-side reason, and its zero-grant streak. */
+static const char *gHifWhy;
+const char *hif_take_send_reset_reason(void) { const char *w = gHifWhy; gHifWhy = NULL; return w; }
+static uint32_t gStreak, gStreaks, gZeroTotal;
+void hif_zero_grant_state(uint32_t *s, uint32_t *n, uint32_t *t)
+{
+    *s = gStreak; *n = gStreaks; *t = gZeroTotal;
+}
+static uint32_t gZeroGrantStreakTimed;
+static TickType_t gZeroGrantStreakTick;
+static volatile uint32_t gWincZeroGrantResets;
 
 struct wifi_settings { uint8_t isEnabled; };
 static struct wifi_settings gSettings;
@@ -110,6 +121,21 @@ static void wifi_up(void)
 }
 
 static int reset_armed(void) { return gWifiReinitDeadlineTick != 0; }
+
+/* #1592: a zero-grant streak of n, the s-th to begin, as the HIF reports it. */
+static void zero_streak(uint32_t n, uint32_t s)
+{
+    gStreak = n; gStreaks = s; gZeroTotal += n;
+}
+
+static void zero_grants_reset_clean(void)
+{
+    wifi_up();
+    gStreak = gStreaks = gZeroTotal = 0;
+    gZeroGrantStreakTimed = 0;
+    gZeroGrantStreakTick = 0;
+    gWincZeroGrantResets = 0;
+}
 
 static void assert_wifi_stays_off(void)
 {
@@ -320,6 +346,101 @@ TEST(hif_request_deadline_that_wraps_to_zero_is_still_armed)
     ASSERT_EQ(reset_armed(), 1);
 }
 
+/* ---- #1592: MaybeResetWincForZeroGrants ------------------------------ */
+
+/* The backstop: WINC_ZERO_GRANT_RESET_COUNT zero grants in a row, first seen
+ * WINC_ZERO_GRANT_RESET_MS ago, reset the WINC -- once. */
+TEST(zero_grant_streak_resets_the_winc_after_its_time)
+{
+    zero_grants_reset_clean();
+    zero_streak(WINC_ZERO_GRANT_RESET_COUNT + 5u, 1);
+    MaybeResetWincForZeroGrants();          /* first sighting starts the clock */
+    ASSERT_EQ(reset_armed(), 0);
+    gNow += WINC_ZERO_GRANT_RESET_MS - 1u;
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 0);
+    gNow += 1u;
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 1);
+    ASSERT_EQ(gDeinits, 1);
+    ASSERT_EQ(gWincZeroGrantResets, 1);
+    gNow += 10u * WINC_ZERO_GRANT_RESET_MS;  /* the streak lingers until reinit */
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(gDeinits, 1);                  /* the reset in flight is not re-armed */
+    ASSERT_EQ(gWincZeroGrantResets, 1);
+    ASSERT_EQ(gCritical, 0);
+}
+
+/* A short streak is a busy WINC, however long it lasts. */
+TEST(short_zero_grant_streak_never_resets)
+{
+    zero_grants_reset_clean();
+    zero_streak(WINC_ZERO_GRANT_RESET_COUNT - 1u, 1);
+    MaybeResetWincForZeroGrants();
+    gNow += 100u * WINC_ZERO_GRANT_RESET_MS;
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+}
+
+/* Streaks broken by a real grant are separate: each is timed from its own
+ * first sighting, so many short ones never add up to a reset. */
+TEST(each_new_zero_grant_streak_is_timed_afresh)
+{
+    uint32_t i;
+    zero_grants_reset_clean();
+    for (i = 1; i <= 10; i++) {
+        zero_streak(WINC_ZERO_GRANT_RESET_COUNT + 1u, i);
+        MaybeResetWincForZeroGrants();
+        gNow += WINC_ZERO_GRANT_RESET_MS - 1u;
+        MaybeResetWincForZeroGrants();
+    }
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+}
+
+/* Not while the user has WiFi off, and not inside an APPLY. */
+TEST(zero_grant_reset_is_refused_while_wifi_is_disabled)
+{
+    zero_grants_reset_clean();
+    gSettings.isEnabled = 0;
+    zero_streak(WINC_ZERO_GRANT_RESET_COUNT, 1);
+    MaybeResetWincForZeroGrants();
+    gNow += WINC_ZERO_GRANT_RESET_MS;
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_EQ(gDeinits, 0);
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+    ASSERT_EQ(gCritical, 0);
+}
+
+TEST(zero_grant_reset_waits_out_an_apply)
+{
+    zero_grants_reset_clean();
+    zero_streak(WINC_ZERO_GRANT_RESET_COUNT, 1);
+    MaybeResetWincForZeroGrants();
+    gNow += WINC_ZERO_GRANT_RESET_MS;
+    gApplyInProgress = true;
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 0);
+    gApplyInProgress = false;
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 1);
+}
+
+/* A send-side HIF request is served like any other, and its reason taken
+ * even when it cannot be served, so it is never logged against another. */
+TEST(send_side_reason_is_taken_whether_or_not_served)
+{
+    wifi_up();
+    gSettings.isEnabled = 0;
+    gHifWhy = "poll timeout";
+    gHifRequests++;
+    MaybeResetWincForRxDone();
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_TRUE(gHifWhy == NULL);
+}
+
 int main(void)
 {
     printf("#881 WINC resets vs. an explicit power-off\n");
@@ -339,5 +460,11 @@ int main(void)
     RUN(hard_reset_is_refused_while_wifi_is_disabled);
     RUN(deadline_that_wraps_to_zero_is_still_armed);
     RUN(hif_request_deadline_that_wraps_to_zero_is_still_armed);
+    RUN(zero_grant_streak_resets_the_winc_after_its_time);
+    RUN(short_zero_grant_streak_never_resets);
+    RUN(each_new_zero_grant_streak_is_timed_afresh);
+    RUN(zero_grant_reset_is_refused_while_wifi_is_disabled);
+    RUN(zero_grant_reset_waits_out_an_apply);
+    RUN(send_side_reason_is_taken_whether_or_not_served);
     return TEST_SUMMARY();
 }

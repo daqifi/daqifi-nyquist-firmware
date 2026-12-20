@@ -43,6 +43,10 @@ Microchip or any third party.
 #include "osal/osal.h"
 #define LOG_MODULE LOG_MODULE_WIFI
 #include "Util/Logger.h"
+#include "Util/TestHooks.h"   /* #1592: HOOK_WINC_FAULT() */
+#if HOOK_WINC_FAULT()
+#include "nmspi.h"            /* #1592: nm_spi_fault_lose_write_rsp() */
+#endif
 
 #define NMI_AHB_DATA_MEM_BASE  0x30000
 #define NMI_AHB_SHARE_MEM_BASE 0xd0000
@@ -88,6 +92,87 @@ uint32_t hif_rx_reset_requests(void)
 {
     return s_u32RxResetRequests;
 }
+
+/* #1592: hif_send() asks the WINC for a TX buffer (CTRL_2), polls for the
+ * grant and reads its address (CTRL_4), fills it, and hands it back (CTRL_3).
+ * A buffer the WINC granted but never got back is lost to it until it is
+ * reset; enough of them and every grant is address 0 (#1592). So where
+ * hif_send() gives up on a request the WINC may still grant, or on a granted
+ * buffer it could not hand back, it asks wifi_manager for a WINC reset, as
+ * the RX side does (#881). Outside these, hif_send() never resends CTRL_2 or
+ * CTRL_3 (nm_write_reg_no_resend()). Counters below are written only inside
+ * hif_send(), which hifSemaphore serialises, and read by wifi_manager. */
+#define HIF_GRANT_READ_TRIES  3U   /* failed CTRL_2/CTRL_4 reads per request */
+static volatile uint32_t s_u32ZeroGrants;       /* grants of address 0 */
+static volatile uint32_t s_u32ZeroGrantStreak;  /* consecutive ones, now */
+static volatile uint32_t s_u32ZeroGrantStreaks; /* streaks begun */
+/* #1592: consecutive failed CTRL_0 reads in hif_isr() while a message is
+ * held (RX done pending or unconfirmed). Written only by the WINC task. */
+#define HIF_HELD_READ_TRIES   3U
+static uint8_t s_u8HeldReadFails;
+
+/* The reason is logged by wifi_manager when it serves the request: hif_send()
+ * runs on whichever task sends, some with small stacks, so it formats nothing.
+ * A reason overwritten before it is taken is lost from the log only. */
+static const char * volatile s_pSendResetWhy;
+
+static void hif_request_reset(const char *why)
+{
+    s_pSendResetWhy = why;
+    s_u32RxResetRequests++;
+}
+
+const char *hif_take_send_reset_reason(void)
+{
+    const char *why = s_pSendResetWhy;
+    s_pSendResetWhy = NULL;
+    return why;
+}
+
+void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t *pu32Total)
+{
+    *pu32Streak = s_u32ZeroGrantStreak;
+    *pu32Streaks = s_u32ZeroGrantStreaks;
+    *pu32Total = s_u32ZeroGrants;
+}
+
+#if HOOK_WINC_FAULT()
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT 2 -- the next n buffer requests are
+ * duplicated: the first grant is abandoned and the buffer asked for again,
+ * which is what a resent CTRL_2 write used to do. Set by the SCPI task, used
+ * by hif_send(); a lost update between the two only miscounts the hook.
+ * Cleared by hif_init()/hif_deinit(). */
+static volatile uint32_t s_u32FaultDupReq;
+
+void hif_fault_arm(uint8_t u8Kind, uint32_t n)
+{
+    nm_spi_fault_lose_write_rsp(WIFI_HOST_RCV_CTRL_2, (u8Kind == 1U) ? n : 0U);
+    s_u32FaultDupReq = (u8Kind == 2U) ? n : 0U;
+}
+
+static void hif_fault_dup_request(void)
+{
+    uint32_t reg = 0, addr = 0;
+    uint16_t cnt;
+
+    if (s_u32FaultDupReq == 0U)
+        return;
+    s_u32FaultDupReq--;
+    for (cnt = 0; cnt < 1000U; cnt++)
+    {
+        if (nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_2, &reg) != M2M_SUCCESS)
+            return;
+        if (!(reg & NBIT1))
+        {
+            if (nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_4, &addr) != M2M_SUCCESS)
+                return;
+            /* abandon the grant at addr, and ask again */
+            (void)nm_write_reg(WIFI_HOST_RCV_CTRL_2, NBIT1);
+            return;
+        }
+    }
+}
+#endif
 
 /* #881: acknowledge the message the host holds by setting RX done
  * (CTRL_0 bit 1), with a read-modify-write of a register the WINC also writes.
@@ -314,6 +399,11 @@ int8_t hif_init(void * arg)
 {
     memset((uint8_t*)&gstrHifCxt,0,sizeof(tstrHifContext));
     s_u8RxDoneUnsure = 0;   /* #881: no message is held after (de)init */
+    s_u8HeldReadFails = 0;
+    s_u32ZeroGrantStreak = 0;   /* #1592: a reset WINC has its buffers back */
+#if HOOK_WINC_FAULT()
+    s_u32FaultDupReq = 0;
+#endif
 
     if (OSAL_RESULT_TRUE != OSAL_SEM_Create(&hifSemaphore, OSAL_SEM_TYPE_BINARY, 1, 1))
         return M2M_ERR_INIT;
@@ -352,6 +442,11 @@ int8_t hif_deinit(void * arg)
     }
     memset((uint8_t*)&gstrHifCxt,0,sizeof(tstrHifContext));
     s_u8RxDoneUnsure = 0;   /* #881: no message is held after (de)init */
+    s_u8HeldReadFails = 0;
+    s_u32ZeroGrantStreak = 0;
+#if HOOK_WINC_FAULT()
+    s_u32FaultDupReq = 0;
+#endif
     return ret;
 }
 /**
@@ -381,6 +476,9 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
 {
     int8_t     ret = M2M_ERR_SEND;
     tstrHifHdr strHif;
+    uint8_t    u8Sent = 0;        /* #1592 */
+    uint8_t    u8ReadFails = 0;   /* #1592 */
+    uint8_t    u8Granted = 0;     /* #1592 */
 
     /* #684: bail if the HIF semaphore was deleted by hif_deinit() (WINC powered
      * off). OSAL_SEM_Pend returns FAIL on a NULL handle, so the wait loop below
@@ -421,15 +519,27 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
 
             reg = 0UL;
             reg |= NBIT1;
-            ret = nm_write_reg(WIFI_HOST_RCV_CTRL_2, reg);
-            if(M2M_SUCCESS != ret) goto ERR1;
+            /* #1592: ask for the buffer ONCE. A request whose command was sent
+             * is answered by the poll below, response or not; resending it
+             * made the WINC grant twice and lose the first buffer. */
+            ret = nm_write_reg_no_resend(WIFI_HOST_RCV_CTRL_2, reg, &u8Sent);
+            if((M2M_SUCCESS != ret) && !u8Sent) goto ERR1;
+#if HOOK_WINC_FAULT()
+            hif_fault_dup_request();
+#endif
 
             dma_addr = 0;
 
             for(cnt = 0; cnt < 1000; cnt ++)
             {
                 ret = nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_2,(uint32_t *)&reg);
-                if(ret != M2M_SUCCESS) break;
+                /* #1592: the request is outstanding whatever this read did,
+                 * so keep polling; a grant nobody reads is a lost buffer. */
+                if(ret != M2M_SUCCESS)
+                {
+                    if(++u8ReadFails < HIF_GRANT_READ_TRIES) continue;
+                    break;
+                }
                 /*
                  * If it takes too long to get a response, the slow down to
                  * avoid back-to-back register read operations.
@@ -442,12 +552,18 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
                 }
                 if (!(reg & NBIT1))
                 {
-                    ret = nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_4,(uint32_t *)&dma_addr);
+                    /* #1592: the grant is made; its address is read until it
+                     * is known (a read changes nothing), within the budget. */
+                    do {
+                        ret = nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_4,(uint32_t *)&dma_addr);
+                    } while((ret != M2M_SUCCESS) && (++u8ReadFails < HIF_GRANT_READ_TRIES));
                     if(ret != M2M_SUCCESS) {
                         /*in case of read error clear the DMA address and return error*/
                         dma_addr = 0;
+                        hif_request_reset("grant unreadable");
                         goto ERR1;
                     }
+                    u8Granted = 1;
                     /*in case of success break */
                     break;
                 }
@@ -455,33 +571,55 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
 
             if (dma_addr != 0)
             {
+                s_u32ZeroGrantStreak = 0;   /* #1592 */
                 volatile uint32_t u32CurrAddr;
                 u32CurrAddr = dma_addr;
                 strHif.u16Length=NM_BSP_B_L_16(strHif.u16Length);
                 ret = nm_write_block(u32CurrAddr, (uint8_t*)&strHif, M2M_HIF_HDR_OFFSET);
-                if(M2M_SUCCESS != ret) goto ERR1;
+                if(M2M_SUCCESS != ret) goto ERR_GRANTED;
                 u32CurrAddr += M2M_HIF_HDR_OFFSET;
                 if(pu8CtrlBuf != NULL)
                 {
                     ret = nm_write_block(u32CurrAddr, pu8CtrlBuf, u16CtrlBufSize);
-                    if(M2M_SUCCESS != ret) goto ERR1;
+                    if(M2M_SUCCESS != ret) goto ERR_GRANTED;
                     u32CurrAddr += u16CtrlBufSize;
                 }
                 if(pu8DataBuf != NULL)
                 {
                     u32CurrAddr += (u16DataOffset - u16CtrlBufSize);
                     ret = nm_write_block(u32CurrAddr, pu8DataBuf, u16DataSize);
-                    if(M2M_SUCCESS != ret) goto ERR1;
+                    if(M2M_SUCCESS != ret) goto ERR_GRANTED;
                     u32CurrAddr += u16DataSize;
                 }
 
                 reg = dma_addr << 2;
                 reg |= NBIT1;
-                ret = nm_write_reg(WIFI_HOST_RCV_CTRL_3, reg);
-                if(M2M_SUCCESS != ret) goto ERR1;
+                /* #1592: hand the buffer back ONCE, for the same reason as
+                 * CTRL_2. A command that was sent landed; the message is the
+                 * WINC's, so this send succeeded. One that never left the
+                 * host leaves the buffer granted and unreturned. */
+                ret = nm_write_reg_no_resend(WIFI_HOST_RCV_CTRL_3, reg, &u8Sent);
+                if(M2M_SUCCESS != ret)
+                {
+                    if(!u8Sent) goto ERR_GRANTED;
+                    ret = M2M_SUCCESS;
+                }
             }
             else
             {
+                /* #1592: NBIT1 cleared with address 0 is the WINC saying it
+                 * has no buffer. No grant seen at all means the request is
+                 * still outstanding, and a later grant would be lost. */
+                if(u8Granted)
+                {
+                    s_u32ZeroGrants++;
+                    if(s_u32ZeroGrantStreak++ == 0U)
+                        s_u32ZeroGrantStreaks++;
+                }
+                else
+                {
+                    hif_request_reset((u8ReadFails != 0U) ? "poll unreadable" : "poll timeout");
+                }
                 ret = hif_chip_sleep();
                 M2M_DBG("Failed to alloc rx size %d\r\n", ret);
                 ret = M2M_ERR_MEM_ALLOC;
@@ -505,6 +643,9 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
     ret = hif_chip_sleep();
     OSAL_SEM_Post(&hifSemaphore);
     return ret;
+ERR_GRANTED:
+    /* #1592: a granted buffer that cannot be handed back is lost to the WINC. */
+    hif_request_reset("buffer not returned");
 ERR1:
     /*reset the count but no actual sleep as it already bus error*/
     hif_chip_sleep_sc();
@@ -541,6 +682,7 @@ static int8_t hif_isr(void)
     ret = nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_0, &reg);
     if(M2M_SUCCESS == ret)
     {
+        s_u8HeldReadFails = 0;   /* #1592 */
         if(reg & 0x1)   /* New interrupt has been received */
         {
             uint16_t size;
@@ -670,6 +812,16 @@ static int8_t hif_isr(void)
     else
     {
         M2M_ERR("(hif) Failed to read interrupt reg\r\n");
+        /* #1592: while a message is held, its RX done can be neither written
+         * nor confirmed without this read. Give up after a few passes and
+         * reset the WINC, rather than retry for as long as the bus fails. */
+        if(gstrHifCxt.u8HifRXDone && (++s_u8HeldReadFails >= HIF_HELD_READ_TRIES))
+        {
+            s_u8HeldReadFails = 0;
+            s_u8RxDoneUnsure = 0;
+            gstrHifCxt.u8HifRXDone = 0;
+            hif_request_reset("RX done unresolved");
+        }
         goto ERR1;
     }
 

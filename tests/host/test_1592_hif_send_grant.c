@@ -1,0 +1,417 @@
+/*
+ * #1592: the WINC's TX buffer handshake must not lose buffers to a bus fault.
+ *
+ * hif_send() asks the WINC for a buffer (WIFI_HOST_RCV_CTRL_2 bit 1), polls
+ * until it is granted, reads the address (CTRL_4), fills it, and hands it
+ * back (CTRL_3). nm_spi_write_reg() used to resend any write whose SPI
+ * response was lost -- after the command had landed. A resent CTRL_2 asks
+ * twice: the WINC grants two buffers and the host uses one. On hardware,
+ * ~50 such leaks left every grant at address 0 and WiFi dead until the WINC
+ * was reset (SYSTem:DIAGnostic:HIF:DUPREQ, 2 runs, 2026-12-20).
+ *
+ * One translation unit with the REAL m2m_hif.c, nmbus.c and nmspi.c. The fake
+ * sits under all of them, at WDRV_WINC_SPISend / WDRV_WINC_SPIReceive, and
+ * plays the WINC's side of the SPI protocol against a register file and a
+ * pool of TX buffers, so the vendor retry loops run exactly as on the board.
+ * The WINC acts on a request the moment the command arrives, which is what
+ * the hardware showed: a lost response costs the host ~100 ms (the SPI
+ * driver's add-retry budget) before it can resend, ample for a grant.
+ *
+ * Build with -DTEST1592_OLD_SOURCE against the pre-#1592 sources to see the
+ * tests that pin the fix fail.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "m2m_hif.c"
+#include "nmbus.c"
+#include "nmspi.c"
+#include "Util/TestHooks.h"   /* HOOK_WINC_FAULT(), also for the old sources */
+#ifdef TEST1592_OLD_SOURCE
+void hif_zero_grant_state(uint32_t *a, uint32_t *b, uint32_t *c) { *a = *b = *c = 0; }
+void hif_fault_arm(uint8_t k, uint32_t n) { (void)k; (void)n; }
+#endif
+#include "test_framework.h"
+
+unsigned gTest881LogE;
+void nm_sleep(uint32_t ms) { (void)ms; }
+int8_t chip_wake(void) { return M2M_SUCCESS; }
+int8_t chip_sleep(void) { return M2M_SUCCESS; }
+void nm_reset(void) { }
+WDRV_WINC_DEBUG_PRINT_CALLBACK pfWINCDebugPrintCb;
+
+/* ---- fake WINC: TX buffers ------------------------------------------- */
+#define POOL_MAX   8u
+#define BUF_BASE   0x40000u
+#define BUF_STEP   0x100u
+
+static unsigned gPoolSize;
+static int      gOut[POOL_MAX];     /* buffer i granted, not yet handed back */
+static uint32_t gCtrl2, gCtrl4, gCtrl3;
+static unsigned gGrants;            /* grants of a real buffer */
+static unsigned gZeroGrantsSeen;    /* grants of address 0 */
+static unsigned gCommits;           /* CTRL_3 hand-backs of a granted buffer */
+static unsigned gBadCommits;        /* hand-backs of a buffer not granted */
+static int      gNoGrant;           /* the WINC never answers a request */
+
+static unsigned outstanding(void)
+{
+    unsigned i, n = 0;
+    for (i = 0; i < gPoolSize; i++) n += gOut[i] ? 1u : 0u;
+    return n;
+}
+
+static void request(void)
+{
+    unsigned i;
+    if (gNoGrant) { gCtrl2 = NBIT1; return; }
+    for (i = 0; i < gPoolSize; i++) {
+        if (!gOut[i]) {
+            gOut[i] = 1;
+            gCtrl4 = BUF_BASE + i * BUF_STEP;
+            gGrants++;
+            gCtrl2 = 0;
+            return;
+        }
+    }
+    gCtrl4 = 0;                     /* no buffer: grant address 0 */
+    gZeroGrantsSeen++;
+    gCtrl2 = 0;
+}
+
+static void commit(uint32_t val)
+{
+    uint32_t addr = val >> 2;
+    unsigned i = (addr - BUF_BASE) / BUF_STEP;
+    gCtrl3 = val;
+    if (addr >= BUF_BASE && i < gPoolSize && gOut[i]) {
+        gOut[i] = 0;                /* sent and freed at once */
+        gCommits++;
+    } else {
+        gBadCommits++;
+    }
+}
+
+/* ---- faults, each counted per SPI attempt ----------------------------- */
+static uint32_t gLoseRspAddr;  static int gLoseRspN;   /* command lands, response lost */
+static uint32_t gFailCmdAddr;  static int gFailCmdN;   /* command never leaves the host */
+static uint32_t gFailReadAddr; static int gFailReadN;  /* register read fails */
+static int gFailDmaN;                                  /* block write command fails */
+
+/* ---- fake WINC: the SPI slave ---------------------------------------- */
+static uint8_t  gRsp[32];
+static unsigned gRspLen, gRspPos;
+static int      gFailNextReceive;
+static enum { IDLE, D_HDR, D_DATA, D_CRC } gDma;
+static uint32_t gDmaLeft;
+
+static void rspByte(uint8_t b) { gRsp[gRspLen++] = b; }
+
+bool WDRV_WINC_SPISend(void *p, size_t sz)
+{
+    const uint8_t *b = p;
+    uint32_t addr = ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+
+    if (gDma == D_HDR) { gDma = D_DATA; return true; }
+    if (gDma == D_DATA) { gDmaLeft -= (uint32_t)sz; gDma = D_CRC; return true; }
+    if (gDma == D_CRC) {
+        gDma = gDmaLeft ? D_HDR : IDLE;
+        if (!gDmaLeft) { gRspLen = gRspPos = 0; rspByte(0xC3); rspByte(0); }
+        return true;
+    }
+    gRspLen = gRspPos = 0;
+    switch (b[0]) {
+    case CMD_SINGLE_WRITE: {
+        uint32_t v = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) |
+                     ((uint32_t)b[6] << 8) | b[7];
+        if (gFailCmdN && addr == gFailCmdAddr) { gFailCmdN--; return false; }
+        if (addr == WIFI_HOST_RCV_CTRL_2 && (v & NBIT1)) request();
+        else if (addr == WIFI_HOST_RCV_CTRL_3 && (v & NBIT1)) commit(v);
+        rspByte(CMD_SINGLE_WRITE); rspByte(0);
+        if (gLoseRspN && addr == gLoseRspAddr) { gLoseRspN--; gFailNextReceive = 1; }
+        return true;
+    }
+    case CMD_SINGLE_READ: {
+        uint32_t v = 0;
+        if (gFailReadN && addr == gFailReadAddr) { gFailReadN--; return false; }
+        if (addr == WIFI_HOST_RCV_CTRL_2) v = gCtrl2;
+        else if (addr == WIFI_HOST_RCV_CTRL_4) v = gCtrl4;
+        else if (addr == WIFI_HOST_RCV_CTRL_3) v = gCtrl3;
+        rspByte(CMD_SINGLE_READ); rspByte(0);
+        rspByte(0xF3);
+        rspByte((uint8_t)v); rspByte((uint8_t)(v >> 8));
+        rspByte((uint8_t)(v >> 16)); rspByte((uint8_t)(v >> 24));
+        rspByte(0); rspByte(0);
+        return true;
+    }
+    case CMD_DMA_EXT_WRITE:
+        if (gFailDmaN) { gFailDmaN--; return false; }
+        gDmaLeft = ((uint32_t)b[4] << 16) | ((uint32_t)b[5] << 8) | b[6];
+        gDma = D_HDR;
+        rspByte(CMD_DMA_EXT_WRITE); rspByte(0);
+        return true;
+    case CMD_RESET:
+        gDma = IDLE;
+        rspByte(0xFF); rspByte(CMD_RESET); rspByte(0);
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool WDRV_WINC_SPIReceive(void *p, size_t sz)
+{
+    uint8_t *b = p;
+    if (gFailNextReceive) { gFailNextReceive = 0; return false; }
+    for (size_t i = 0; i < sz; i++)
+        b[i] = gRspPos < gRspLen ? gRsp[gRspPos++] : 0xFF;
+    return true;
+}
+
+/* ---- helpers ---------------------------------------------------------- */
+static uint32_t gResetBase;
+static uint32_t resets(void) { return hif_rx_reset_requests() - gResetBase; }
+
+static void setup(unsigned pool)
+{
+    hif_init(NULL);
+    memset(gOut, 0, sizeof gOut);
+    gPoolSize = pool;
+    gCtrl2 = gCtrl4 = gCtrl3 = 0;
+    gGrants = gZeroGrantsSeen = gCommits = gBadCommits = 0;
+    gNoGrant = 0;
+    gLoseRspN = gFailCmdN = gFailReadN = gFailDmaN = 0;
+    gFailNextReceive = 0;
+    gDma = IDLE;
+    gResetBase = hif_rx_reset_requests();
+}
+
+static int8_t send1(void)
+{
+    uint8_t ctrl[16] = { 0 };
+    return hif_send(M2M_REQ_GROUP_IP, 0x48, ctrl, sizeof ctrl, NULL, 0, 0);
+}
+
+static uint32_t streak(void)
+{
+    uint32_t s, n, t;
+    hif_zero_grant_state(&s, &n, &t);
+    return s;
+}
+
+/* ---- tests ------------------------------------------------------------ */
+
+TEST(sends_use_one_buffer_each_and_hand_it_back)
+{
+    setup(4);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 3);
+    ASSERT_EQ(gCommits, 3);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+/* The fix: a buffer request whose response is lost is not asked again. */
+TEST(lost_request_response_does_not_leak_a_buffer)
+{
+    setup(4);
+    gLoseRspAddr = WIFI_HOST_RCV_CTRL_2; gLoseRspN = 1;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 1);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+/* The field failure, compressed: every request's response lost, many times
+ * the pool. Resending leaks a buffer per send and ends in address-0 grants. */
+TEST(repeated_lost_request_responses_never_exhaust_the_pool)
+{
+    unsigned i;
+    setup(4);
+    for (i = 0; i < 60; i++) {
+        gLoseRspAddr = WIFI_HOST_RCV_CTRL_2; gLoseRspN = 1;
+        ASSERT_EQ(send1(), M2M_SUCCESS);
+    }
+    ASSERT_EQ(gZeroGrantsSeen, 0);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+/* A request whose command never left the host is retried, and costs nothing. */
+TEST(request_command_not_sent_is_retried)
+{
+    setup(4);
+    gFailCmdAddr = WIFI_HOST_RCV_CTRL_2; gFailCmdN = 3;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 1);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+TEST(request_command_never_sent_fails_without_a_reset)
+{
+    setup(4);
+    gFailCmdAddr = WIFI_HOST_RCV_CTRL_2; gFailCmdN = SPI_RETRY_COUNT;
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 0);
+    ASSERT_EQ(resets(), 0);          /* nothing was asked, nothing is owed */
+}
+
+/* The hand-back is not resent either: its command landed, so the message is
+ * the WINC's and the send succeeded. Resending hands back a buffer twice. */
+TEST(lost_commit_response_is_not_resent_and_the_send_succeeds)
+{
+    setup(4);
+    gLoseRspAddr = WIFI_HOST_RCV_CTRL_3; gLoseRspN = 1;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gCommits, 1);
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+/* A buffer granted and never handed back is lost to the WINC: reset it. */
+TEST(commit_never_sent_requests_a_reset)
+{
+    setup(4);
+    gFailCmdAddr = WIFI_HOST_RCV_CTRL_3; gFailCmdN = SPI_RETRY_COUNT;
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(outstanding(), 1);
+    ASSERT_EQ(resets(), 1);
+}
+
+TEST(buffer_write_failure_after_a_grant_requests_a_reset)
+{
+    setup(4);
+    gFailDmaN = SPI_RETRY_COUNT;
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(outstanding(), 1);
+    ASSERT_EQ(resets(), 1);
+}
+
+/* A failed poll read does not end the request: the grant is still used. */
+TEST(failed_poll_reads_keep_polling_and_use_the_grant)
+{
+    setup(4);
+    gFailReadAddr = WIFI_HOST_RCV_CTRL_2; gFailReadN = 2 * SPI_RETRY_COUNT;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 1);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+TEST(unreadable_poll_gives_up_and_requests_a_reset)
+{
+    setup(4);
+    gFailReadAddr = WIFI_HOST_RCV_CTRL_2; gFailReadN = 100 * SPI_RETRY_COUNT;
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(resets(), 1);
+}
+
+TEST(unreadable_grant_address_is_read_again)
+{
+    setup(4);
+    gFailReadAddr = WIFI_HOST_RCV_CTRL_4; gFailReadN = 2 * SPI_RETRY_COUNT;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+TEST(unanswered_request_times_out_and_requests_a_reset)
+{
+    setup(4);
+    gNoGrant = 1;
+    ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
+    ASSERT_EQ(resets(), 1);
+}
+
+/* Address 0 is the WINC's answer when it has no buffer: not a fault of the
+ * handshake, so no reset here; it is counted for wifi_manager's backstop. */
+TEST(zero_grants_are_counted_as_a_streak_without_a_reset)
+{
+    uint32_t s, n0, n1, t0, t1;
+    setup(1);
+    gOut[0] = 1;                     /* the only buffer is in use */
+    hif_zero_grant_state(&s, &n0, &t0);
+    ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
+    ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
+    hif_zero_grant_state(&s, &n1, &t1);
+    ASSERT_EQ(s, 2);
+    ASSERT_EQ(n1 - n0, 1);
+    ASSERT_EQ(t1 - t0, 2);
+    ASSERT_EQ(resets(), 0);
+    gOut[0] = 0;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(streak(), 0);
+    hif_init(NULL);                  /* and a WINC init ends any streak */
+    ASSERT_EQ(streak(), 0);
+}
+
+#if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
+/* Hook kind 1 loses the next request's response after it landed: the fix
+ * leaks nothing, so this is what the bench test uses to prove it. */
+TEST(fault_kind_1_loses_request_responses_and_leaks_nothing)
+{
+    unsigned i;
+    setup(4);
+    hif_fault_arm(1, 10);
+    for (i = 0; i < 12; i++) ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(s_u32FaultRspCount, 0);   /* all ten were used */
+    ASSERT_EQ(gGrants, 12);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
+/* Hook kind 2 duplicates the next request: one buffer leaked per use. */
+TEST(fault_kind_2_leaks_one_buffer_per_use)
+{
+    setup(4);
+    hif_fault_arm(2, 2);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(outstanding(), 2);
+    ASSERT_EQ(gGrants, 5);
+}
+
+TEST(winc_init_disarms_the_faults)
+{
+    setup(4);
+    hif_fault_arm(2, 5);
+    hif_init(NULL);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(outstanding(), 0);
+    hif_fault_arm(1, 5);
+    ASSERT_EQ(s_u32FaultRspCount, 5);
+    (void)nm_spi_init();             /* WINC (re)init clears kind 1 */
+    ASSERT_EQ(s_u32FaultRspCount, 0);
+}
+#endif
+
+int main(void)
+{
+    printf("#1592 TX buffer handshake through the real HIF and SPI layers\n");
+    RUN(sends_use_one_buffer_each_and_hand_it_back);
+    RUN(lost_request_response_does_not_leak_a_buffer);
+    RUN(repeated_lost_request_responses_never_exhaust_the_pool);
+    RUN(request_command_not_sent_is_retried);
+    RUN(request_command_never_sent_fails_without_a_reset);
+    RUN(lost_commit_response_is_not_resent_and_the_send_succeeds);
+    RUN(commit_never_sent_requests_a_reset);
+    RUN(buffer_write_failure_after_a_grant_requests_a_reset);
+    RUN(failed_poll_reads_keep_polling_and_use_the_grant);
+    RUN(unreadable_poll_gives_up_and_requests_a_reset);
+    RUN(unreadable_grant_address_is_read_again);
+    RUN(unanswered_request_times_out_and_requests_a_reset);
+    RUN(zero_grants_are_counted_as_a_streak_without_a_reset);
+#if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
+    RUN(fault_kind_1_loses_request_responses_and_leaks_nothing);
+    RUN(fault_kind_2_leaks_one_buffer_per_use);
+    RUN(winc_init_disarms_the_faults);
+#endif
+    return TEST_SUMMARY();
+}

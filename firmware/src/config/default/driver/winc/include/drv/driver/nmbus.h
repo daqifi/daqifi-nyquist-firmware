@@ -109,6 +109,10 @@ int8_t nm_write_reg(uint32_t u32Addr, uint32_t u32Val);
  * nm_spi_write_reg_once(). */
 int8_t nm_write_reg_once(uint32_t u32Addr, uint32_t u32Val);
 
+/* #1592 (DAQiFi): never resend a write whose command was sent; see
+ * nm_spi_write_reg_no_resend(). */
+int8_t nm_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu8Sent);
+
 /**
 *   @fn     nm_read_block
 *   @brief  Read block of data

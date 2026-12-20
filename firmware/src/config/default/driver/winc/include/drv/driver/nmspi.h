@@ -108,6 +108,14 @@ int8_t nm_spi_write_reg(uint32_t u32Addr, uint32_t u32Val);
  * failure (which may have landed) is always returned. See nmspi.c. */
 int8_t nm_spi_write_reg_once(uint32_t u32Addr, uint32_t u32Val);
 
+/* #1592 (DAQiFi): as nm_spi_write_reg, but an attempt whose command was sent
+ * is never resent; *pu8Sent says whether a failed write's command was sent.
+ * See nmspi.c. */
+int8_t nm_spi_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu8Sent);
+
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT 1 (test hook build only; see nmspi.c). */
+void nm_spi_fault_lose_write_rsp(uint32_t u32Addr, uint32_t n);
+
 /* #1262: non-zero command-response state bytes seen since boot (all retried). */
 uint32_t nm_spi_rsp_state_errors(void);
 
