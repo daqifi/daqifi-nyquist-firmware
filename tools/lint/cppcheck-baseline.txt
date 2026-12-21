@@ -200,7 +200,6 @@ firmware/src/services/wifi_services/wifi_manager.c:1345:35: style: The scope of 
 firmware/src/services/wifi_services/wifi_manager.c:226:30: style: Variable 'pRt' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/wifi_services/wifi_manager.c:2822:50: style: Function 'wifi_manager_Init' argument 1 names different: declaration 'settings' definition 'pSettings'. [funcArgNamesDifferent]
 firmware/src/services/wifi_services/wifi_manager.c:2858:34: style: Variable 'pRtWifi' can be declared as pointer to const [constVariablePointer]
-firmware/src/services/wifi_services/wifi_manager.c:3469:18: style: Condition 'deadline==0' is always false [knownConditionTrueFalse]
 firmware/src/services/wifi_services/wifi_manager.c:3501:67: style: Parameter 'pSettings' can be declared as pointer to const [constParameterPointer]
 firmware/src/services/wifi_services/wifi_manager.c:3531:22: style: Condition 'deadline==0' is always false [knownConditionTrueFalse]
 firmware/src/services/wifi_services/wifi_manager.c:3606:47: style: Function 'wifi_manager_WriteToBuffer' argument 1 names different: declaration 'data' definition 'pData'. [funcArgNamesDifferent]
