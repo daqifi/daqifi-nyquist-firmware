@@ -683,6 +683,71 @@ TEST(winc_init_disarms_the_faults)
     ASSERT_EQ(s_u32FaultRspCount, 0);
 }
 
+/* #1592 r6: the kind-2 count is armed by the SCPI task and taken by the
+ * sender, so its check and decrement are one critical section. The probe
+ * sees each section's entry and exit: the decrement must fall inside one,
+ * and a disarm injected at a section's entry (the preemption the section
+ * exists to exclude) must be seen by the check, never wrapped past 0. */
+static uint32_t gDupAtEnter, gDupDecInside, gInjectDisarm;
+static void dup_probe(int entering)
+{
+    if (entering) {
+        if (gInjectDisarm) { gInjectDisarm = 0; s_u32FaultDupReq = 0; }
+        gDupAtEnter = s_u32FaultDupReq;
+    } else if (s_u32FaultDupReq + 1U == gDupAtEnter) {
+        gDupDecInside++;
+    }
+}
+
+TEST(fault_dup_count_is_taken_inside_a_critical_section)
+{
+    setup(4);
+    hif_fault_arm(2, 3);
+    gDupDecInside = 0;
+    osal_crit_hook = dup_probe;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    osal_crit_hook = NULL;
+    ASSERT_EQ(gDupDecInside, 1);
+    ASSERT_EQ(s_u32FaultDupReq, 2);
+}
+
+TEST(a_disarm_racing_the_dup_take_never_wraps_the_count)
+{
+    uint32_t used, reinit;
+    setup(4);
+    hif_fault_arm(2, 1);
+    gInjectDisarm = 1;
+    osal_crit_hook = dup_probe;
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    osal_crit_hook = NULL;
+    ASSERT_EQ(s_u32FaultDupReq, 0);          /* not 0xFFFFFFFF */
+    ASSERT_EQ(gGrants, 1);                   /* nothing duplicated */
+    hif_fault_report(&used, &reinit);
+    ASSERT_EQ(used, 0);
+}
+
+/* nm_spi_init()'s clear of the kind-1 count must hold s_spiLock, which
+ * spi_write_reg()'s check and decrement run under. */
+static uint32_t gRspAtLock, gRspClearedLocked, gLockDepth;
+static void rsp_lock_probe(int locking)
+{
+    if (locking) { if (gLockDepth++ == 0) gRspAtLock = s_u32FaultRspCount; }
+    else if (--gLockDepth == 0 && gRspAtLock != 0U && s_u32FaultRspCount == 0U)
+        gRspClearedLocked++;
+}
+
+TEST(spi_init_clears_the_kind_1_count_under_the_spi_lock)
+{
+    setup(4);
+    hif_fault_arm(1, 5);
+    gRspClearedLocked = gLockDepth = 0;
+    osal_mutex_hook = rsp_lock_probe;
+    (void)nm_spi_init();
+    osal_mutex_hook = NULL;
+    ASSERT_EQ(s_u32FaultRspCount, 0);
+    ASSERT_EQ(gRspClearedLocked, 1);
+}
+
 /* #1592 r5: a WINC re-init clears the armed count, so "0 unused" cannot tell
  * consumed from cleared. The report counts consumption, which only an arm
  * resets, and the driver re-inits since the arm. */
@@ -774,6 +839,9 @@ int main(void)
     RUN(fault_kind_2_leaks_one_buffer_per_use);
     RUN(rearming_reports_unused_injections);
     RUN(winc_init_disarms_the_faults);
+    RUN(fault_dup_count_is_taken_inside_a_critical_section);
+    RUN(a_disarm_racing_the_dup_take_never_wraps_the_count);
+    RUN(spi_init_clears_the_kind_1_count_under_the_spi_lock);
     RUN(fault_report_counts_consumption_that_a_reinit_does_not_clear);
     RUN(fault_report_counts_kind_2_and_a_deinit);
     RUN(fault_report_is_zero_until_armed_after_boot);

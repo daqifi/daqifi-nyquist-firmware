@@ -168,9 +168,11 @@ void hif_grant_counts(uint32_t *pu32Zero, uint32_t *pu32Real, uint32_t *pu32Epoc
 #if HOOK_WINC_FAULT()
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT 2 -- the next n buffer requests are
  * duplicated: the first grant is abandoned and the buffer asked for again,
- * which is what a resent CTRL_2 write used to do. Set by the SCPI task, used
- * by hif_send(); a lost update between the two only miscounts the hook.
- * Cleared by hif_init()/hif_deinit(). */
+ * which is what a resent CTRL_2 write used to do. Set by the SCPI task and
+ * decremented by hif_send() on the sending task, so the check and the
+ * decrement are one critical section (round 6): a disarm landing between
+ * them used to wrap the count to 0xFFFFFFFF, duplicating every request
+ * until the backstop reset the WINC. Cleared by hif_init()/hif_deinit(). */
 static volatile uint32_t s_u32FaultDupReq;
 /* #1592 r5: what the hook consumed since its last arm, which only an arm
  * resets (a WINC re-init clears the armed count, never this), and how many
@@ -182,15 +184,20 @@ static uint32_t s_u32FaultArmEpoch, s_u32FaultArmSpiInits;
 
 uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n)
 {
-    uint32_t used;
+    uint32_t used, spiInits;
+    OSAL_CRITSECT_DATA_TYPE crit;
+    /* the nm_spi_* calls take s_spiLock, a mutex: never inside the section */
     uint32_t unused = nm_spi_fault_lose_write_rsp(WIFI_HOST_RCV_CTRL_2, (u8Kind == 1U) ? n : 0U);
 
+    nm_spi_fault_counts(&used, &spiInits);
+    crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
     unused += s_u32FaultDupReq;
     s_u32FaultDupReq = (u8Kind == 2U) ? n : 0U;
     s_u32FaultDupUsed = 0;
     s_u32FaultArmEpoch = s_u32HifEpoch;
-    nm_spi_fault_counts(&used, &s_u32FaultArmSpiInits);
+    s_u32FaultArmSpiInits = spiInits;
     s_u8FaultArmed = 1;
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
     return unused;
 }
 
@@ -202,20 +209,32 @@ void hif_fault_report(uint32_t *pu32Used, uint32_t *pu32Reinit)
     *pu32Reinit = 0U;
     if (!s_u8FaultArmed)
         return;
+    OSAL_CRITSECT_DATA_TYPE crit;
+
     nm_spi_fault_counts(&rspUsed, &spiInits);
+    crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
     *pu32Used = rspUsed + s_u32FaultDupUsed;
     *pu32Reinit = (s_u32HifEpoch - s_u32FaultArmEpoch) + (spiInits - s_u32FaultArmSpiInits);
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
 }
 
 static void hif_fault_dup_request(void)
 {
     uint32_t reg = 0, addr = 0;
     uint16_t cnt;
+    uint8_t take = 0;
+    OSAL_CRITSECT_DATA_TYPE crit;
 
-    if (s_u32FaultDupReq == 0U)
+    crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);   /* see s_u32FaultDupReq */
+    if (s_u32FaultDupReq != 0U)
+    {
+        s_u32FaultDupReq--;
+        s_u32FaultDupUsed++;
+        take = 1;
+    }
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
+    if (!take)
         return;
-    s_u32FaultDupReq--;
-    s_u32FaultDupUsed++;
     for (cnt = 0; cnt < 1000U; cnt++)
     {
         if (nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_2, &reg) != M2M_SUCCESS)

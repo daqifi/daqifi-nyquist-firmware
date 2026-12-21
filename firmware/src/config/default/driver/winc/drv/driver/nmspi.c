@@ -127,7 +127,9 @@ static uint8_t s_u8RspErrThenOk;
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT 1 -- the next n writes to this register
  * land, and their SPI response is then reported lost, after the same ~100 ms a
  * real give-up takes (WINC_SPI_ADD_RETRIES x 1 ms in wdrv_winc_spi.c). Written
- * and read only under s_spiLock; cleared by nm_spi_init(). */
+ * and read only under s_spiLock -- including nm_spi_init()'s clear (round 6),
+ * which otherwise could land between spi_write_reg()'s check and decrement
+ * and wrap the count to 0xFFFFFFFF. */
 #define WINC_FAULT_RSP_LOSS_MS  100U
 static uint32_t s_u32FaultRspAddr;
 static uint32_t s_u32FaultRspCount;
@@ -884,9 +886,15 @@ int8_t nm_spi_init(void)
     gu8Crc_off = 0;
 #if HOOK_WINC_FAULT()
     /* #1592: a WINC (re)initialisation ends any armed fault; .bss is not
-     * zeroed on every reset (#409), so this is the clear at boot too. */
-    s_u32FaultRspCount = 0;
-    s_u32FaultSpiInits++;   /* r5: the hook reports re-inits since its arm */
+     * zeroed on every reset (#409), so this is the clear at boot too. Under
+     * s_spiLock (every caller creates it first, nmdrv.c) and released before
+     * the reads below, which take it themselves. */
+    if (OSAL_RESULT_TRUE == OSAL_MUTEX_Lock(&s_spiLock, OSAL_WAIT_FOREVER))
+    {
+        s_u32FaultRspCount = 0;
+        s_u32FaultSpiInits++;   /* r5: the hook reports re-inits since its arm */
+        (void)OSAL_MUTEX_Unlock(&s_spiLock);
+    }
 #endif
 
     if (nm_spi_read_reg_with_ret(NMI_SPI_PROTOCOL_CONFIG, &reg) != M2M_SUCCESS)
