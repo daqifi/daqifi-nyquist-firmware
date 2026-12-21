@@ -113,8 +113,9 @@ uint32_t hif_rx_reset_requests(void)
  * hif_send(), which hifSemaphore serialises, and read by wifi_manager. */
 #define HIF_GRANT_READ_TRIES  3U   /* failed CTRL_2/CTRL_4 reads per request */
 static volatile uint32_t s_u32ZeroGrants;       /* grants of address 0 */
-static volatile uint32_t s_u32ZeroGrantStreak;  /* consecutive ones, now */
-static volatile uint32_t s_u32ZeroGrantStreaks; /* streaks begun */
+static volatile uint32_t s_u32RealGrants;       /* grants of a buffer */
+static volatile uint32_t s_u32HifEpoch;         /* hif_init()s + hif_deinit()s;
+                                                 * written there, not in hif_send() */
 /* #1592: consecutive failed CTRL_0 reads in hif_isr() while a message is
  * held (RX done pending or unconfirmed). Written only by the WINC task. */
 #define HIF_HELD_READ_TRIES   3U
@@ -139,23 +140,23 @@ const char *hif_take_send_reset_reason(void)
 }
 
 /* #1592: zero this layer's #1592 state at boot. .bss is not zeroed on every
- * reset (#409), and a retained streak of 20 or more would arm wifi_manager's
- * backstop before the first hif_init(). Pre-scheduler only:
+ * reset (#409), and retained counts must not reach wifi_manager's backstop
+ * (it only differences them, but a stale value is still noise). Pre-scheduler only:
  * wifi_manager_BootInit(). */
 void hif_boot_scrub(void)
 {
     s_u32ZeroGrants = 0;
-    s_u32ZeroGrantStreak = 0;
-    s_u32ZeroGrantStreaks = 0;
+    s_u32RealGrants = 0;
+    s_u32HifEpoch = 0;
     s_pSendResetWhy = NULL;
     s_u8HeldReadFails = 0;
 }
 
-void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t *pu32Total)
+void hif_grant_counts(uint32_t *pu32Zero, uint32_t *pu32Real, uint32_t *pu32Epoch)
 {
-    *pu32Streak = s_u32ZeroGrantStreak;
-    *pu32Streaks = s_u32ZeroGrantStreaks;
-    *pu32Total = s_u32ZeroGrants;
+    *pu32Zero = s_u32ZeroGrants;
+    *pu32Real = s_u32RealGrants;
+    *pu32Epoch = s_u32HifEpoch;
 }
 
 #if HOOK_WINC_FAULT()
@@ -425,7 +426,7 @@ int8_t hif_init(void * arg)
     memset((uint8_t*)&gstrHifCxt,0,sizeof(tstrHifContext));
     s_u8RxDoneUnsure = 0;   /* #881: no message is held after (de)init */
     s_u8HeldReadFails = 0;
-    s_u32ZeroGrantStreak = 0;   /* #1592: a reset WINC has its buffers back */
+    s_u32HifEpoch++;            /* #1592: a reset WINC has its buffers back */
     s_pSendResetWhy = NULL;     /* #1592: no request survives a (de)init */
 #if HOOK_WINC_FAULT()
     s_u32FaultDupReq = 0;
@@ -469,7 +470,7 @@ int8_t hif_deinit(void * arg)
     memset((uint8_t*)&gstrHifCxt,0,sizeof(tstrHifContext));
     s_u8RxDoneUnsure = 0;   /* #881: no message is held after (de)init */
     s_u8HeldReadFails = 0;
-    s_u32ZeroGrantStreak = 0;
+    s_u32HifEpoch++;
     s_pSendResetWhy = NULL;
 #if HOOK_WINC_FAULT()
     s_u32FaultDupReq = 0;
@@ -606,7 +607,7 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
 
             if (dma_addr != 0)
             {
-                s_u32ZeroGrantStreak = 0;   /* #1592 */
+                s_u32RealGrants++;          /* #1592 */
                 volatile uint32_t u32CurrAddr;
                 u32CurrAddr = dma_addr;
                 strHif.u16Length=NM_BSP_B_L_16(strHif.u16Length);
@@ -651,8 +652,6 @@ int8_t hif_send(uint8_t u8Gid,uint8_t u8Opcode,uint8_t *pu8CtrlBuf,uint16_t u16C
                 if(u8Granted)
                 {
                     s_u32ZeroGrants++;
-                    if(s_u32ZeroGrantStreak++ == 0U)
-                        s_u32ZeroGrantStreaks++;
                 }
                 else
                 {

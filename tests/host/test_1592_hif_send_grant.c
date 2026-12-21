@@ -30,12 +30,15 @@
 #include "nmspi.c"
 #include "Util/TestHooks.h"   /* HOOK_WINC_FAULT(), also for the old sources */
 #ifdef TEST1592_OLD_SOURCE
-void hif_zero_grant_state(uint32_t *a, uint32_t *b, uint32_t *c) { *a = *b = *c = 0; }
 uint32_t hif_fault_arm(uint8_t k, uint32_t n) { (void)k; (void)n; return 0U; }
 const char *hif_take_send_reset_reason(void) { return NULL; }
 #endif
 #if defined(TEST1592_OLD_SOURCE) || defined(TEST1592_R1_SOURCE)
 void hif_boot_scrub(void) { }   /* absent before #1592 r2 */
+#endif
+#if defined(TEST1592_OLD_SOURCE) || defined(TEST1592_R1_SOURCE) || defined(TEST1592_R3_SOURCE)
+/* absent before #1592 r4, which replaced the zero-grant streak */
+void hif_grant_counts(uint32_t *a, uint32_t *b, uint32_t *c) { *a = *b = *c = 0; }
 #endif
 #include "test_framework.h"
 
@@ -211,13 +214,6 @@ static int8_t send1(void)
 {
     uint8_t ctrl[16] = { 0 };
     return hif_send(M2M_REQ_GROUP_IP, 0x48, ctrl, sizeof ctrl, NULL, 0, 0);
-}
-
-static uint32_t streak(void)
-{
-    uint32_t s, n, t;
-    hif_zero_grant_state(&s, &n, &t);
-    return s;
 }
 
 /* ---- tests ------------------------------------------------------------ */
@@ -464,23 +460,24 @@ TEST(hand_back_internal_error_resets_and_is_not_reported_sent)
     ASSERT_EQ(resets(), 1);
 }
 
-/* .bss is not zeroed on every reset (#409): boot must clear a retained
- * zero-grant streak, or wifi_manager's backstop could fire during bring-up,
+/* .bss is not zeroed on every reset (#409): boot must clear the retained
+ * grant counts (wifi_manager's backstop differences them),
  * and a retained reset reason, or a later reset would be logged with it. */
-TEST(boot_scrub_clears_a_retained_streak_and_reset_reason)
+TEST(boot_scrub_clears_retained_counts_and_reset_reason)
 {
-    uint32_t s, n, total;
+    uint32_t z, r, e;
     setup(1);
+    ASSERT_EQ(send1(), M2M_SUCCESS); /* a real grant */
     gOut[0] = 1;                     /* the only buffer is in use */
     ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
     ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
     gNoGrant = 1;
     (void)send1();                   /* leaves a reset reason behind */
     hif_boot_scrub();
-    hif_zero_grant_state(&s, &n, &total);
-    ASSERT_EQ(s, 0);
-    ASSERT_EQ(n, 0);
-    ASSERT_EQ(total, 0);
+    hif_grant_counts(&z, &r, &e);
+    ASSERT_EQ(z, 0);
+    ASSERT_EQ(r, 0);
+    ASSERT_EQ(e, 0);
     ASSERT_TRUE(hif_take_send_reset_reason() == NULL);
 }
 
@@ -532,25 +529,31 @@ TEST(reset_requests_are_counted_inside_a_critical_section)
 }
 
 /* Address 0 is the WINC's answer when it has no buffer: not a fault of the
- * handshake, so no reset here; it is counted for wifi_manager's backstop. */
-TEST(zero_grants_are_counted_as_a_streak_without_a_reset)
+ * handshake, so no reset here; it is counted for wifi_manager's backstop,
+ * which judges zero grants against real ones over a window, and restarts
+ * that window when a WINC (de)init advances the epoch. */
+TEST(grants_are_counted_zero_and_real_without_a_reset)
 {
-    uint32_t s, n0, n1, t0, t1;
+    uint32_t z0, r0, e0, z1, r1, e1;
     setup(1);
+    hif_grant_counts(&z0, &r0, &e0);
     gOut[0] = 1;                     /* the only buffer is in use */
-    hif_zero_grant_state(&s, &n0, &t0);
     ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
     ASSERT_EQ(send1(), M2M_ERR_MEM_ALLOC);
-    hif_zero_grant_state(&s, &n1, &t1);
-    ASSERT_EQ(s, 2);
-    ASSERT_EQ(n1 - n0, 1);
-    ASSERT_EQ(t1 - t0, 2);
-    ASSERT_EQ(resets(), 0);
     gOut[0] = 0;
     ASSERT_EQ(send1(), M2M_SUCCESS);
-    ASSERT_EQ(streak(), 0);
-    hif_init(NULL);                  /* and a WINC init ends any streak */
-    ASSERT_EQ(streak(), 0);
+    hif_grant_counts(&z1, &r1, &e1);
+    ASSERT_EQ(z1 - z0, 2);
+    ASSERT_EQ(r1 - r0, 1);
+    ASSERT_EQ(e1, e0);
+    ASSERT_EQ(resets(), 0);
+    hif_init(NULL);
+    hif_grant_counts(&z1, &r1, &e1);
+    ASSERT_EQ(e1 - e0, 1);
+    hif_deinit(NULL);
+    hif_grant_counts(&z1, &r1, &e1);
+    ASSERT_EQ(e1 - e0, 2);
+    ASSERT_EQ(z1 - z0, 2);           /* totals are never cleared, only differenced */
 }
 
 #if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
@@ -624,7 +627,7 @@ int main(void)
     RUN(unreadable_grant_address_is_read_again);
     RUN(unanswered_request_times_out_and_requests_a_reset);
     RUN(reset_requests_are_counted_inside_a_critical_section);
-    RUN(zero_grants_are_counted_as_a_streak_without_a_reset);
+    RUN(grants_are_counted_zero_and_real_without_a_reset);
     RUN(refused_request_is_asked_again_and_no_stale_buffer_is_used);
     RUN(request_refused_every_time_fails_without_a_reset);
     RUN(unanswered_request_that_did_not_run_resets_and_uses_no_buffer);
@@ -634,7 +637,7 @@ int main(void)
     RUN(refused_hand_back_is_handed_back_again);
     RUN(unanswered_hand_back_resets_and_is_not_reported_sent);
     RUN(hand_back_internal_error_resets_and_is_not_reported_sent);
-    RUN(boot_scrub_clears_a_retained_streak_and_reset_reason);
+    RUN(boot_scrub_clears_retained_counts_and_reset_reason);
 #if !defined(TEST1592_OLD_SOURCE) && !defined(TEST1592_R1_SOURCE)
     RUN(winc_init_and_deinit_drop_a_send_side_reason);
 #endif

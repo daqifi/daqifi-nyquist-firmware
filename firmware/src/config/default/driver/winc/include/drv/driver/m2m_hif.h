@@ -151,10 +151,10 @@ uint32_t hif_rx_reset_requests(void);
  * This returns the reason for the latest such request, once (NULL if none),
  * for wifi_manager to log. */
 const char *hif_take_send_reset_reason(void);
-/* #1592 (DAQiFi): TX buffer grants of address 0 -- the WINC has no buffer.
- * Streak = consecutive ones now (a nonzero grant or a WINC init ends it);
- * streaks = how many streaks have begun; total = all of them. */
-void hif_zero_grant_state(uint32_t *pu32Streak, uint32_t *pu32Streaks, uint32_t *pu32Total);
+/* #1592 (DAQiFi): TX buffer grant totals since boot -- zero = grants of
+ * address 0 (the WINC had no buffer), real = grants of a buffer -- and epoch,
+ * which every hif_init()/hif_deinit() advances. Only ever differenced. */
+void hif_grant_counts(uint32_t *pu32Zero, uint32_t *pu32Real, uint32_t *pu32Epoch);
 /* #1592: zero the #1592 HIF state at boot (pre-scheduler; see m2m_hif.c). */
 void hif_boot_scrub(void);
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> (test hook build only):

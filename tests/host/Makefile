@@ -9535,15 +9535,17 @@ $(RECVPEND1410_BIN): test_1410_accept_recv_pending.c test_framework.h $(HIF881_D
 # build fails: a test that compiles against nothing must not pass.
 WIFI881_BIN := run_881_wifi_tests
 WIFI881_GEN := gen_881_wifi_reset.h
+WIFI881_DEFS := gen_881_wifi_defs.h
 IPERF2_SRC  := ../../firmware/src/services/wifi_services/iperf2/iperf2.c
 WIFI881_FNS := 'static bool ArmHardResetLocked(void) {' \
                'static hard_reset_result_t HardResetImpl(void) {' \
                'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
                'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {' \
+               'static void ZeroGrantWindowRestart(void) {' \
                'static void MaybeResetWincForZeroGrants(void) {'
 IPERF881_FNS := 'static void MaybeAutoReset(void) {' 'void Iperf2_Stop(void) {'
 $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_SRC) $(RECIPES)
-	@rm -f $(WIFI881_GEN); \
+	@rm -f $(WIFI881_GEN) $(WIFI881_DEFS); \
 	 splice() { src=$$1; f=$$2; \
 	   n=`tr -d '\r' < $$src | grep -cxF "$$f"`; \
 	   test "$$n" = 1 || { echo "ERROR: '$$f' found $$n time(s) in"; \
@@ -9557,12 +9559,11 @@ $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_
 	   cat $(WIFI881_GEN).part >> $(WIFI881_GEN); }; \
 	 for f in $(WIFI881_FNS); do splice $(WIFI_MGR_SRC) "$$f" || exit 1; done; \
 	 for f in $(IPERF881_FNS); do splice $(IPERF2_SRC) "$$f" || exit 1; done; \
-	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS|FRESH_MS) '`; \
-	 test "$$n" = 3 || { echo "ERROR: the three #1592 WINC_ZERO_GRANT_RESET_* defines"; \
-	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly three."; \
+	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_ZERO_GRANT_[A-Z_]+ '`; \
+	 test "$$n" = 6 || { echo "ERROR: the six #1592 WINC_ZERO_GRANT_* defines"; \
+	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly six."; \
 	   rm -f $(WIFI881_GEN) $(WIFI881_GEN).part; exit 1; }; \
-	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_ZERO_GRANT_RESET_(COUNT|MS|FRESH_MS) ' \
-	   | cat - $(WIFI881_GEN) > $(WIFI881_GEN).part && mv $(WIFI881_GEN).part $(WIFI881_GEN); \
+	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_ZERO_GRANT_[A-Z_]+ ' > $(WIFI881_DEFS); \
 	 rm -f $(WIFI881_GEN).part
 	$(CC) $(CFLAGS) -o $@ test_881_wifi_reset.c
 
@@ -10566,7 +10567,7 @@ clean:
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
-	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN)
+	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN) $(WIFI881_DEFS)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
 	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
