@@ -84,11 +84,11 @@
 - **Extended: `CONF:CAP:JSON?`:**
   - `identity.cal.cal_channel_ids` lists every channel ID the calibration commands accept, including the monitoring IDs (#1272, PR #1294);
   - `identity.cal.factory_slot` is `"blank"`, `"valid"`, `"invalid"` or `"unknown"`, so "never calibrated" and "calibration damaged" can be told apart (#1185, PR #1318).
-- **Test and diagnostic hooks ship in this image** (#1486, PR #1519). PR #1519 adds compile-time switches that can leave them out, but **every hook is on in every configuration, the release included,** `SYSTem:DIAGnostic:WINC:FAULT` among them (below). PR #1473 adds a bench-only card-drop arm, `SYSTem:STORage:SD:FAILNext 3`.
+- **Test and diagnostic hooks ship in this image** (#1486, PR #1519). PR #1519 adds compile-time switches that can leave them out, but **every hook is on in every configuration, the release included,** `SYSTem:DIAGnostic:WINC:FAULT` among them (above). PR #1473 adds a bench-only card-drop arm, `SYSTem:STORage:SD:FAILNext 3`.
 
 ### New `SYSTem:STReam:STATS?` fields (44)
 
-Every new field is appended; no field was renamed or removed. A client that reads fields by name is unaffected.
+New fields are inserted among the existing ones, not only at the end: `StopDiscardedSamples` and `StopDiscardedDioSamples`, for example, come between `TotalSamplesStreamed` and `TotalBytesStreamed`. No field was renamed or removed, and the existing fields keep their order relative to each other. A client that reads fields by name is unaffected; a client that reads them by position must switch to reading by name.
 
 | Field(s) | Says | Issue / PR |
 |---|---|---|
@@ -309,7 +309,7 @@ The run below is on an earlier image (commit `c92938e2`, CRC `4B5C89AD`), before
 - **#1395: a launch error on the bench** (the WiFi credentials were not passed to the run). It PASSed in every later run.
 - **#844, #1532:** PASS when re-run.
 - **#1425:** intermittent, one sample missing at STOP; see #1590 below.
-- **#1148, #1152:** not judged, because they need a factory calibration and no bench board has one.
+- **#1148, #1152:** errored, because they need a factory calibration and no bench board has one.
 
 #### 3. Soaks, same image: all PASS
 
@@ -325,7 +325,7 @@ Hand runs on the same image also PASSed: #589 (SD suspended contract; WiFi and S
 
 These are filtered runs (`--only`), so they are not a full release-gate result.
 
-- **The 8 tests the first fixes covered: 7 PASS.** #164 (both checks), #691, #780, #844, #1395 and #1532 PASS. #1425 failed with one sample missing (#1590).
+- **The 8 tests the first fixes covered: 7 PASS.** #164 (2 checks), #691, #780, #844, #1395 and #1532 PASS. #1425 failed with one sample missing (#1590).
 - **#959** on the test suite with its fix: PASS.
 
 So of the 10 tests that failed or errored in the full gate, 7 now pass on this image; #1425 is #1590; #1148 and #1152 need a calibrated board.
