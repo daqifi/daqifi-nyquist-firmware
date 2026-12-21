@@ -11853,9 +11853,9 @@ static const scpi_command_t scpi_commands[] = {
      *   INIT       WINC bring-up in progress; transient, poll again
      *   INITFAULT  WINC answers SPI but m2m_wifi_init_start never completed.
      *              #1602: the firmware now resets the WINC and retries with a
-     *              backoff (2 s doubling to 60 s), so between retries this can
-     *              be refused (-200, WiFi held off) or read INIT; it clears
-     *              only when an init succeeds.
+     *              backoff (2 s doubling to 60 s). It reads INITFAULT for the
+     *              whole episode, backoff included, and INIT while a retry's
+     *              init runs; it clears when an init succeeds.
      *              STATS? WincInitFaultResets counts the resets.
      *   NOLINK     radio up; STA not associated, or the soft-AP never started
      *   APIDLE     soft-AP up and BEACONING with nobody on it -- no station

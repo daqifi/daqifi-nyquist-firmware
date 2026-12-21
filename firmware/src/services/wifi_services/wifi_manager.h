@@ -576,6 +576,15 @@ extern "C" {
     void wifi_manager_ClearWincInitFaultResets(void);
 
     /**
+     * @brief #1602: true while the WINC is being reset and retried because
+     * an init failed -- from the first such reset until an init succeeds,
+     * WiFi is turned off (wifi_manager_Deinit) or an applied update takes
+     * over. CONnected? answers INITFAULT for the whole of it, including the
+     * backoff, when the link state itself reads DISABLED.
+     */
+    bool wifi_manager_InitFaultEpisodeOpen(void);
+
+    /**
      * @brief #1580: STA link-loss counters, since boot or the last
      * STATS:CLEar (not zeroed at stream START).  A disconnect is the WINC
      * ending an established link (one that got a DHCP lease) outside an

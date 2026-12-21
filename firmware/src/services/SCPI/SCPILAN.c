@@ -739,11 +739,12 @@ scpi_result_t SCPI_LANBssidGet(scpi_t * context) {
  *              completed. #1602: wifi_manager no longer re-queues INIT for as
  *              long as the board is powered; it resets the WINC and retries,
  *              the delay doubling from 2 s to 60 s, until an init succeeds.
- *              During each reset it is refused like any LAN getter while
- *              WiFi is off (-200: the reset holds WiFi off) and during each
- *              retry it reads INIT, so a sample that misses
- *              INITFAULT proves nothing; SYST:STR:STATS? WincInitFaultResets
- *              counts the resets. A module that never initialises (blank or
+ *              The reset holds WiFi off for the backoff, so the link state
+ *              reads DISABLED then; CONnected? still answers INITFAULT for
+ *              the whole episode (wifi_manager_InitFaultEpisodeOpen()), and
+ *              INIT while a retry's init is in progress. Every other LAN
+ *              getter refuses with -200 during the reset, as when WiFi is
+ *              off. SYST:STR:STATS? WincInitFaultResets counts the resets. A module that never initialises (blank or
  *              mismatched WINC firmware) keeps failing: reflash it.
  *              The module-object validity requirement is not a detail: the
  *              status call reports an error for an INVALID object too, and
@@ -839,6 +840,15 @@ scpi_result_t SCPI_LANConnectedGet(scpi_t * context) {
             SCPI_ResultMnemonic(context, "INIT");
             return SCPI_RES_OK;
         case WIFI_LINK_STATE_DISABLED:
+            // #1602: a WINC reset for a failed init holds WiFi off for the
+            // whole 2-60 s backoff, so the link state reads DISABLED nearly
+            // all the time the module is down. Report the fault, not "off".
+            // Only this query: the shared gate still refuses DISABLED, so
+            // ADDRess? and the other getters keep refusing during a reset.
+            if (wifi_manager_InitFaultEpisodeOpen()) {
+                SCPI_ResultMnemonic(context, "INITFAULT");
+                return SCPI_RES_OK;
+            }
             break;  // fall out to the shared refusal below
     }
 

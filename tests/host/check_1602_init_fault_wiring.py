@@ -21,6 +21,12 @@ end the episode. This reads the real source, comments stripped:
   W5  SYST:STR:STATS? prints WincInitFaultResets from
       wifi_manager_GetWincInitFaultResets(), and STATS:CLEar calls
       wifi_manager_ClearWincInitFaultResets().
+  W6  CONnected? (SCPI_LANConnectedGet) answers INITFAULT from its DISABLED arm
+      while wifi_manager_InitFaultEpisodeOpen() is true -- the reset holds WiFi
+      off for the whole backoff, so without it the fault reads as "WiFi off".
+      That getter returns gWincInitFaultEpisode, and nothing else in the SCPI
+      layer calls it: the shared WiFi-ready gate must keep refusing DISABLED,
+      or ADDRess? would answer during a reset.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -32,6 +38,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 WM = REPO / 'firmware/src/services/wifi_services/wifi_manager.c'
 SI = REPO / 'firmware/src/services/SCPI/SCPIInterface.c'
+SL = REPO / 'firmware/src/services/SCPI/SCPILAN.c'
 
 ESC = 'MaybeResetWincForInitFault'
 END = 'WincInitFaultEpisodeEndLocked'
@@ -74,9 +81,10 @@ def crit_holds(region, call):
     return False
 
 
-def problems(wm_raw, si_raw):
+def problems(wm_raw, si_raw, sl_raw):
     wm = strip_comments(wm_raw)
     si = strip_comments(si_raw)
+    sl = strip_comments(sl_raw)
     out = []
 
     # W1/W2 -- the INIT case of MainState
@@ -136,16 +144,40 @@ def problems(wm_raw, si_raw):
         out.append('W5: SYST:STR:STATS? does not print WincInitFaultResets')
     if clear is None or 'wifi_manager_ClearWincInitFaultResets();' not in clear:
         out.append('W5: STATS:CLEar does not clear WincInitFaultResets')
+
+    # W6 -- CONnected? reports the fault through the backoff
+    OPEN = 'wifi_manager_InitFaultEpisodeOpen'
+    conn = body(sl, 'scpi_result_t SCPI_LANConnectedGet(scpi_t * context) {')
+    arm = None
+    if conn is not None:
+        ai = conn.find('case WIFI_LINK_STATE_DISABLED:')
+        if ai >= 0:
+            bk = conn.find('break;', ai)
+            arm = conn[ai:bk] if bk >= 0 else None
+    if arm is None:
+        out.append('W6: SCPI_LANConnectedGet has no DISABLED arm ending in break')
+    elif not re.search(r'if\s*\(\s*%s\(\)\s*\)\s*\{\s*SCPI_ResultMnemonic\(context,\s*"INITFAULT"\);'
+                       r'\s*return SCPI_RES_OK;\s*\}' % OPEN, arm):
+        out.append('W6: the DISABLED arm does not answer INITFAULT while %s()' % OPEN)
+    getter = body(wm, 'bool %s(void) {' % OPEN)
+    if getter is None or not re.search(r'return\s+gWincInitFaultEpisode\s*;', getter):
+        out.append('W6: %s() does not return gWincInitFaultEpisode' % OPEN)
+    calls = (len(re.findall(r'\b%s\(\)' % OPEN, sl))
+             + len(re.findall(r'\b%s\(\)' % OPEN, si)))
+    if calls != 1:
+        out.append('W6: %s() has %d callers in the SCPI layer, want 1 '
+                   '(CONnected? only; the shared gate must not consult it)' % (OPEN, calls))
     return out
 
 
-def mutants(wm, si):
-    """(name, wm, si) -- each must produce at least one problem."""
+def mutants(wm, si, sl):
+    """(name, wm, si, sl) -- each must produce at least one problem."""
     def m(name, old, new, which='wm', count=1):
-        src = wm if which == 'wm' else si
+        src = {'wm': wm, 'si': si, 'sl': sl}[which]
         assert src.count(old) >= 1, 'mutant %s: anchor missing' % name
         mut = src.replace(old, new, count)
-        return (name, mut, si) if which == 'wm' else (name, wm, mut)
+        return (name, mut if which == 'wm' else wm, mut if which == 'si' else si,
+                mut if which == 'sl' else sl)
 
     # read_text() translates CRLF, so both sources are LF here.
     nl = '\n'
@@ -161,7 +193,7 @@ def mutants(wm, si):
         m('W1 escalation dropped', esc_call, ''),
         m('W1 escalation without its break', esc_call,
           esc_call.replace('break;', ';')),
-        ('W1 escalation after the re-queue', late, si),
+        ('W1 escalation after the re-queue', late, si, sl),
         m('W2 success does not end the episode',
           '                    WincInitFaultEpisodeEndLocked();' + nl +
           '                    taskEXIT_CRITICAL();' + nl +
@@ -192,36 +224,55 @@ def mutants(wm, si):
           '"WincInitFaultResetz=%lu\\r\\n"', 'si'),
         m('W5 STATS:CLEar drops the clear',
           '    wifi_manager_ClearWincInitFaultResets();', '', 'si'),
+        m('W6 CONnected? drops the episode arm',
+          '            if (wifi_manager_InitFaultEpisodeOpen()) {' + nl +
+          '                SCPI_ResultMnemonic(context, "INITFAULT");' + nl +
+          '                return SCPI_RES_OK;' + nl +
+          '            }' + nl, '', 'sl'),
+        m('W6 the arm answers the wrong mnemonic',
+          'SCPI_ResultMnemonic(context, "INITFAULT");' + nl +
+          '                return SCPI_RES_OK;' + nl + '            }' + nl +
+          '            break;',
+          'SCPI_ResultMnemonic(context, "INIT");' + nl +
+          '                return SCPI_RES_OK;' + nl + '            }' + nl +
+          '            break;', 'sl'),
+        m('W6 the getter reports no episode',
+          '    return gWincInitFaultEpisode;', '    return false;'),
+        m('W6 the shared gate consults the episode',
+          'scpi_result_t SCPI_LANConnectedGet(scpi_t * context) {',
+          'static bool Leak(void) { return wifi_manager_InitFaultEpisodeOpen(); }' + nl +
+          'scpi_result_t SCPI_LANConnectedGet(scpi_t * context) {', 'sl'),
     ]
 
 
 def main():
     wm = WM.read_text(encoding='utf-8')
     si = SI.read_text(encoding='utf-8')
+    sl = SL.read_text(encoding='utf-8')
     if '--self-test' in sys.argv:
-        base = problems(wm, si)
+        base = problems(wm, si, sl)
         if base:
             print('CONTROL FAILED (unmutated source):')
             for p in base:
                 print('  ' + p)
             return 1
         bad = 0
-        for name, mwm, msi in mutants(wm, si):
-            if mwm == wm and msi == si:
+        for name, mwm, msi, msl in mutants(wm, si, sl):
+            if mwm == wm and msi == si and msl == sl:
                 print('MUTANT INERT (no change): ' + name)
                 bad += 1
                 continue
-            if not problems(mwm, msi):
+            if not problems(mwm, msi, msl):
                 print('MUTANT SURVIVED: ' + name)
                 bad += 1
-        n = len(mutants(wm, si))
+        n = len(mutants(wm, si, sl))
         print('self-test: control passes, %d/%d mutants killed' % (n - bad, n))
         return 1 if bad else 0
-    out = problems(wm, si)
+    out = problems(wm, si, sl)
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1602_init_fault_wiring: W1-W5 OK')
+        print('check_1602_init_fault_wiring: W1-W6 OK')
     return 1 if out else 0
 
 

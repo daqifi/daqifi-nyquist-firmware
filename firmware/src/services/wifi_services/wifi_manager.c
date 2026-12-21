@@ -322,7 +322,9 @@ static volatile uint32_t gWincZeroGrantResets;
 // (wifi_manager_UpdateNetworkSettings). Backoff: 2, 4, 8, 16, 32, 60, 60 ... s.
 #define WINC_INIT_FAULT_BACKOFF_MIN_MS  2000U
 #define WINC_INIT_FAULT_BACKOFF_MAX_MS  60000U
-static bool gWincInitFaultEpisode;          // a reset for a failed init is open
+// Read without a lock by wifi_manager_InitFaultEpisodeOpen() (CONnected?): a
+// one-byte aligned load is atomic, and volatile makes every read reload it.
+static volatile bool gWincInitFaultEpisode;  // a reset for a failed init is open
 static uint32_t gWincInitFaultBackoffMs;    // the next reset's delay; 0 = MIN
 static volatile uint32_t gWincInitFaultResets;  // since boot / STATS:CLEar
 static bool MaybeResetWincForInitFault(void);
@@ -4200,6 +4202,10 @@ static void WincInitFaultEpisodeEndLocked(void) {
 
 uint32_t wifi_manager_GetWincInitFaultResets(void) {
     return gWincInitFaultResets;
+}
+
+bool wifi_manager_InitFaultEpisodeOpen(void) {
+    return gWincInitFaultEpisode;
 }
 
 void wifi_manager_ClearWincInitFaultResets(void) {
