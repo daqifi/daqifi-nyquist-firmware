@@ -141,6 +141,7 @@ static uint32_t gWincInitFaultBackoffMs;
 static volatile uint32_t gWincInitFaultResets;
 static bool ArmHardResetForLocked(uint32_t delayMs);
 static void WincInitFaultEpisodeEndLocked(void);
+static bool StandbyReinitRequestLocked(bool userEnabled);
 
 #include "gen_881_wifi_reset.h"
 
@@ -743,6 +744,53 @@ TEST(other_resets_keep_their_2_s_delay)
     ASSERT_EQ(gWifiReinitDeadlineTick - gNow, 2000u);
 }
 
+/* fw#1605 audit round 2, bench leg S (2 of 2): the standby's PowerOff()
+ * leaves the deep-power-down latch set, and ArmHardResetForLocked() refuses
+ * while it is. So when the power-up's init failed, nothing reset the WINC.
+ * The power-up's bring-up request clears the latch, as PowerOn() does. */
+TEST(a_failed_init_after_a_standby_power_up_is_reset)
+{
+    latched();
+    ASSERT_TRUE(wifi_manager_PowerOff());           /* standby entry */
+    ASSERT_EQ(gWincDeepPowerOff, true);
+    ASSERT_EQ(gSettings.isEnabled, 0);
+    ASSERT_TRUE(StandbyReinitRequestLocked(true));   /* power-up, user has WiFi on */
+    ASSERT_EQ(gSettings.isEnabled, 1);
+    ASSERT_EQ(gWincDeepPowerOff, false);
+    gDeinits = 0;
+    gDrvStatus = SYS_STATUS_ERROR;                  /* its init failed */
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gDeinits, 1);
+    ASSERT_EQ(gWincInitFaultResets, 1);
+    ASSERT_EQ(gWincInitFaultEpisode, true);
+    ASSERT_EQ(gCritical, 0);
+}
+
+/* A user who had WiFi off stays off across the power cycle, latch and all. */
+TEST(a_standby_power_up_with_wifi_disabled_brings_nothing_up)
+{
+    latched();
+    ASSERT_TRUE(wifi_manager_PowerOff());
+    ASSERT_EQ(StandbyReinitRequestLocked(false), false);
+    ASSERT_EQ(gSettings.isEnabled, 0);
+    ASSERT_EQ(gWincDeepPowerOff, true);
+    gDeinits = 0;
+    ASSERT_EQ(MaybeResetWincForInitFault(), false);
+    ASSERT_EQ(gDeinits, 0);
+}
+
+/* The power-up cancels a deferred INIT either way (#656). */
+TEST(a_standby_power_up_cancels_a_pending_deferred_init)
+{
+    wifi_up();
+    gWifiReinitDeadlineTick = 5;
+    (void)StandbyReinitRequestLocked(true);
+    ASSERT_EQ(gWifiReinitDeadlineTick, 0);
+    gWifiReinitDeadlineTick = 5;
+    (void)StandbyReinitRequestLocked(false);
+    ASSERT_EQ(gWifiReinitDeadlineTick, 0);
+}
+
 int main(void)
 {
     printf("#881 WINC resets vs. an explicit power-off\n");
@@ -786,5 +834,8 @@ int main(void)
     RUN(a_reset_in_flight_is_not_doubled);
     RUN(power_off_ends_an_episode_and_stays_off);
     RUN(other_resets_keep_their_2_s_delay);
+    RUN(a_failed_init_after_a_standby_power_up_is_reset);
+    RUN(a_standby_power_up_with_wifi_disabled_brings_nothing_up);
+    RUN(a_standby_power_up_cancels_a_pending_deferred_init);
     return TEST_SUMMARY();
 }

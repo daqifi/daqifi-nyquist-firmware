@@ -9556,6 +9556,7 @@ WIFI881_FNS := 'static bool ArmHardResetForLocked(uint32_t delayMs) {' \
                'static bool ArmHardResetLocked(void) {' \
                'static void WincInitFaultEpisodeEndLocked(void) {' \
                'static bool MaybeResetWincForInitFault(void) {' \
+               'static bool StandbyReinitRequestLocked(bool userEnabled) {' \
                'static hard_reset_result_t HardResetImpl(void) {' \
                'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
                'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {' \

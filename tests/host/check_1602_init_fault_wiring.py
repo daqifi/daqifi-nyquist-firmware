@@ -33,6 +33,11 @@ end the episode. This reads the real source, comments stripped:
       same exit (ret = M2M_ERR_BUS_FAIL; goto ERR1), so nothing a real failure
       would have set up is skipped or torn down differently.
   W8  the setter accepts kind 3, with n bounded by WINC_FAULT_INIT_MAX_N (5).
+  W9  the standby power-up's re-init (wifi_manager_Init, queue already made)
+      takes its bring-up request through StandbyReinitRequestLocked() inside
+      one critical section, and queues INIT only on its result; the helper
+      clears the deep-power-down latch when it re-arms isEnabled (fw#1605
+      audit round 2: left set, a failed init after a standby was never reset).
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -112,6 +117,22 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
         if spi_err is None or spi_err.group(1) != 'ERR1':
             out.append('W7: nm_spi_init()\'s own failure no longer exits through ERR1, '
                        'so the hook no longer takes the same path')
+
+    # W9 -- the standby power-up's bring-up request
+    init = body(wm, 'bool wifi_manager_Init(wifi_manager_settings_t * pSettings) {')
+    if init is None:
+        out.append('W9: wifi_manager_Init not found')
+    elif not re.search(r'taskENTER_CRITICAL\(\);\s*bringUp = StandbyReinitRequestLocked\(userEnabled\);'
+                       r'\s*taskEXIT_CRITICAL\(\);\s*if \(bringUp\) \{\s*SendEvent\(WIFI_MANAGER_EVENT_INIT\);',
+                       init):
+        out.append('W9: wifi_manager_Init does not request the standby bring-up through '
+                   'StandbyReinitRequestLocked() in one critical section, INIT on its result')
+    helper = body(wm, 'static bool StandbyReinitRequestLocked(bool userEnabled) {')
+    if helper is None:
+        out.append('W9: StandbyReinitRequestLocked not found')
+    elif not re.search(r'->isEnabled = 1;\s*gWincDeepPowerOff = false;\s*return true;', helper):
+        out.append('W9: StandbyReinitRequestLocked does not clear the deep-power-down latch '
+                   'when it re-arms isEnabled')
 
     # W8 -- the setter's range
     setter = body(si, 'static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)')
@@ -289,6 +310,15 @@ def mutants(wm, si, sl, nd):
           '    /* Must do this after global reset to set SPI data packet size. */' + nl +
           '    ret = nm_spi_init();' + nl,
           '', 'nd'),
+        m('W9 the request outside the lock',
+          '        taskENTER_CRITICAL();' + nl + '        bringUp = StandbyReinitRequestLocked(userEnabled);' + nl +
+          '        taskEXIT_CRITICAL();',
+          '        bringUp = StandbyReinitRequestLocked(userEnabled);'),
+        m('W9 INIT whatever the result', '        if (bringUp) {' + nl + '            SendEvent(WIFI_MANAGER_EVENT_INIT);',
+          '        if (userEnabled) {' + nl + '            SendEvent(WIFI_MANAGER_EVENT_INIT);'),
+        m('W9 the latch left set', '    gStateMachineContext.pWifiSettings->isEnabled = 1;' + nl +
+          '    gWincDeepPowerOff = false;' + nl + '    return true;',
+          '    gStateMachineContext.pWifiSettings->isEnabled = 1;' + nl + '    return true;'),
         m('W8 kind 3 refused', 'kind < 0 || kind > 3 ||', 'kind < 0 || kind > 2 ||', 'si'),
         m('W8 kind 3 unbounded', '            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {',
           ') {', 'si'),
@@ -323,7 +353,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1602_init_fault_wiring: W1-W8 OK')
+        print('check_1602_init_fault_wiring: W1-W9 OK')
     return 1 if out else 0
 
 

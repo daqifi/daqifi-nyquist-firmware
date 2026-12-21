@@ -329,6 +329,7 @@ static uint32_t gWincInitFaultBackoffMs;    // the next reset's delay; 0 = MIN
 static volatile uint32_t gWincInitFaultResets;  // since boot / STATS:CLEar
 static bool MaybeResetWincForInitFault(void);
 static void WincInitFaultEpisodeEndLocked(void);
+static bool StandbyReinitRequestLocked(bool userEnabled);
 
 // #881: outcome of arming a hard reset; see HardResetImpl().
 typedef enum {
@@ -3175,13 +3176,11 @@ bool wifi_manager_Init(wifi_manager_settings_t * pSettings) {
         bool userEnabled = (pRtWifi != NULL && pRtWifi->isEnabled);
         // #29: no power-save seed here either — the policy reads the runtime
         // copy directly, so a standby->powered re-init already preserves it.
+        bool bringUp;
         taskENTER_CRITICAL();
-        gWifiReinitDeadlineTick = 0;  // cancel any pending deferred-INIT
-        if (gStateMachineContext.pWifiSettings != NULL && userEnabled) {
-            gStateMachineContext.pWifiSettings->isEnabled = 1;
-        }
+        bringUp = StandbyReinitRequestLocked(userEnabled);
         taskEXIT_CRITICAL();
-        if (userEnabled) {
+        if (bringUp) {
             SendEvent(WIFI_MANAGER_EVENT_INIT);
         }
         return true;
@@ -4135,6 +4134,27 @@ void wifi_manager_ClearWincZeroGrantStats(void) {
 // keeps re-queueing INIT, and the next pass after the APPLY gate drops tries
 // again), only while WiFi is enabled, and ArmHardResetForLocked() refuses
 // while the WINC is held in deep power-down. Logs once per episode.
+// #656: the standby->powered re-init's bring-up request, under the caller's
+// critical section. Cancels any pending deferred INIT; when the user has WiFi
+// enabled, re-arms isEnabled and -> true (the caller queues INIT).
+// #1602 (fw#1605 audit round 2): and clears the deep-power-down latch the
+// standby's wifi_manager_PowerOff() set, as wifi_manager_PowerOn() does.
+// Left set, it made ArmHardResetForLocked() refuse, so if this bring-up's
+// init failed nothing reset the WINC and WiFi stayed down (bench: 2 of 2).
+// A successful init clears the latch anyway (MainState's INIT case). This
+// runs on the WiFi task after the standby teardown, so unlike a clear inside
+// the escalation it cannot land between a concurrent LAN:POWer 0's latch and
+// its Deinit.
+static bool StandbyReinitRequestLocked(bool userEnabled) {
+    gWifiReinitDeadlineTick = 0;  // cancel any pending deferred-INIT
+    if (gStateMachineContext.pWifiSettings == NULL || !userEnabled) {
+        return false;
+    }
+    gStateMachineContext.pWifiSettings->isEnabled = 1;
+    gWincDeepPowerOff = false;
+    return true;
+}
+
 static bool MaybeResetWincForInitFault(void) {
     SYS_STATUS status;
     uint32_t delayMs = 0;
