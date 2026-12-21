@@ -76,7 +76,7 @@
   - logged: every arm and every disarm writes a `TEST HOOK` line to `SYSTem:LOG?`;
   - ended by any WiFi-module re-initialisation, and so by a reboot.
 
-  It is the first `SYSTem:DIAGnostic` node that is a setter. The intent is to move the bench-only hooks to development builds; that is tracked in #1486.
+  Kind 2 takes WiFi down for about 20 s, until the module is reset. It is the first `SYSTem:DIAGnostic` node that is a setter. It ships for now on the strength of that gate; the intent is to move hooks like it to development builds only, revisited under #1486.
 - These are the only two new command patterns since v3.9.1; nothing was renamed or removed.
 - **Extended: `SYSTem:STORage:SD:GET "<file>",<tag>`** (#1265, PR #1355). An optional numeric tag gives explicit framing: a `#SDGET <tag>` header line, an IEEE 488.2 definite-length block, and `__END_OF_FILE__ OK <bytes>` at the end. Untagged `SD:GET` is unchanged.
 - **Extended: `SYSTem:STORage:SD:BENCHmark? 1`** (#1336, PR #1451) adds `"<path>",<parts>`, the file the benchmark wrote. Without the argument the reply is byte-identical.
@@ -84,7 +84,7 @@
 - **Extended: `CONF:CAP:JSON?`:**
   - `identity.cal.cal_channel_ids` lists every channel ID the calibration commands accept, including the monitoring IDs (#1272, PR #1294);
   - `identity.cal.factory_slot` is `"blank"`, `"valid"`, `"invalid"` or `"unknown"`, so "never calibrated" and "calibration damaged" can be told apart (#1185, PR #1318).
-- **Test and diagnostic hooks ship in this image** (#1486, PR #1519). PR #1519 adds compile-time switches that can leave them out, but **every hook is on in every configuration, the release included.** PR #1473 adds a bench-only card-drop arm, `SYSTem:STORage:SD:FAILNext 3`.
+- **Test and diagnostic hooks ship in this image** (#1486, PR #1519). PR #1519 adds compile-time switches that can leave them out, but **every hook is on in every configuration, the release included,** `SYSTem:DIAGnostic:WINC:FAULT` among them (below). PR #1473 adds a bench-only card-drop arm, `SYSTem:STORage:SD:FAILNext 3`.
 
 ### New `SYSTem:STReam:STATS?` fields (44)
 
