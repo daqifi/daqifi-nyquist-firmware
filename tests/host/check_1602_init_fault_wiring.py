@@ -282,6 +282,30 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
         out.append('W11: the INIT case does not stop before INITIALIZED and the AP/STA start '
                    'when WiFi was disabled during the init')
 
+    # W14 -- a disable that lands during the start is acted on after it
+    tail = re.search(r'if \(!pInstance->pWifiSettings->isEnabled\) \{\s*LOG_I\([^;]*\);\s*'
+                     r'SendEvent\(WIFI_MANAGER_EVENT_REINIT\);\s*\}\s*break;\s*$', initc)
+    last_start = max(initc.rfind('WDRV_WINC_APStart('), initc.rfind('WDRV_WINC_BSSConnect('))
+    if tail is None or last_start < 0 or tail.start() < last_start:
+        out.append('W14: the INIT case does not re-check isEnabled after the AP/STA start '
+                   'and queue REINIT as its last act')
+
+    # W15 -- the deferred INIT stands down while a WiFi firmware update owns the chip
+    ok15 = False
+    for cm in re.finditer(r'taskENTER_CRITICAL\(\);(.*?)taskEXIT_CRITICAL\(\);', wm, flags=re.S):
+        if re.search(r'gWifiReinitDeadlineTick = 0;\s*'
+                     r'if \(GetEventFlagStatus\(gStateMachineContext\.eventFlags,\s*'
+                     r'WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED\) \|\|\s*'
+                     r'GetEventFlagStatus\(gStateMachineContext\.eventFlags,\s*'
+                     r'WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY\)\) \{\s*\}\s*'
+                     r'else if \(gStateMachineContext\.pWifiSettings != NULL\) \{\s*'
+                     r'gStateMachineContext\.pWifiSettings->isEnabled = 1;\s*doInit = true;',
+                     cm.group(1)):
+            ok15 = True
+    if not ok15:
+        out.append('W15: the deferred INIT does not stand down, inside its critical section, '
+                   'while a WiFi firmware update is requested or running')
+
     # W13 -- the latch, on every reset but the escalation
     fl = body(wm, 'static bool ArmHardResetForLocked(uint32_t delayMs) {')
     lk = body(wm, 'static bool ArmHardResetLocked(void) {')
@@ -421,6 +445,23 @@ def mutants(wm, si, sl, nd):
         m('W13 HRESet loses the latch',
           '    if (gWincDeepPowerOff) {' + nl + '        return false;' + nl + '    }' + nl +
           '    return ArmHardResetForLocked(2000U);', '    return ArmHardResetForLocked(2000U);'),
+        m('W14 no re-check after the start',
+          '            if (!pInstance->pWifiSettings->isEnabled) {' + nl +
+          '                LOG_I("WiFi: disabled while it started - stopping it");' + nl +
+          '                SendEvent(WIFI_MANAGER_EVENT_REINIT);' + nl + '            }' + nl, ''),
+        m('W14 re-check queues INIT',
+          '                LOG_I("WiFi: disabled while it started - stopping it");' + nl +
+          '                SendEvent(WIFI_MANAGER_EVENT_REINIT);',
+          '                LOG_I("WiFi: disabled while it started - stopping it");' + nl +
+          '                SendEvent(WIFI_MANAGER_EVENT_INIT);'),
+        m('W15 no stand-down', 'GetEventFlagStatus(gStateMachineContext.eventFlags,' + nl +
+          '                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED) ||', '0 &&'),
+        m('W15 bridge not covered', ' ||' + nl + '                GetEventFlagStatus(gStateMachineContext.eventFlags,' + nl +
+          '                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {', ') {'),
+        m('W15 stand-down still re-enables', '            } else if (gStateMachineContext.pWifiSettings != NULL) {' + nl +
+          '                gStateMachineContext.pWifiSettings->isEnabled = 1;',
+          '            }' + nl + '            if (gStateMachineContext.pWifiSettings != NULL) {' + nl +
+          '                gStateMachineContext.pWifiSettings->isEnabled = 1;'),
         m('W8 kind 3 refused', 'kind < 0 || kind > 3 ||', 'kind < 0 || kind > 2 ||', 'si'),
         m('W8 kind 3 unbounded', '            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {',
           ') {', 'si'),
@@ -455,7 +496,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1602_init_fault_wiring: W1-W13 OK')
+        print('check_1602_init_fault_wiring: W1-W15 OK')
     return 1 if out else 0
 
 

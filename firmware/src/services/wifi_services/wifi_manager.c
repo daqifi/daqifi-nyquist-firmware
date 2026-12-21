@@ -1931,6 +1931,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     }
                 }
             }
+            // #1602 (fw#1605 re-gate): the check above runs before the start,
+            // and an ENAbled 0 + APPLY can land while the start runs (the AP
+            // path sleeps 100 ms before APStart). That APPLY queues no REINIT,
+            // so nothing would stop the radio. Re-check now that it is
+            // started and queue the REINIT the disable did not: its
+            // !isEnabled branch stops the AP or the STA. A disable after this
+            // check meets a running radio, the same as on the base.
+            if (!pInstance->pWifiSettings->isEnabled) {
+                LOG_I("WiFi: disabled while it started - stopping it");
+                SendEvent(WIFI_MANAGER_EVENT_REINIT);
+            }
             break;
         case WIFI_MANAGER_EVENT_AP_CLIENT_CONNECTED:
         case WIFI_MANAGER_EVENT_STA_CONNECTED:
@@ -4559,7 +4570,18 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
         if (gWifiReinitDeadlineTick != 0 &&
             (int32_t)(xTaskGetTickCount() - gWifiReinitDeadlineTick) >= 0) {
             gWifiReinitDeadlineTick = 0;
-            if (gStateMachineContext.pWifiSettings != NULL) {
+            // #1602 (fw#1605 re-gate): a WiFi firmware update owns the chip
+            // once it is requested. A reset's DEINIT can carry MainState's
+            // ENTRY into the bridge before the update's APPLY, and an INIT
+            // queued now would run against the chip in download mode (or,
+            // before the bridge, fail and reset again). The update's APPLY or
+            // its reboot brings WiFi back, so the deferred INIT stands down.
+            if (GetEventFlagStatus(gStateMachineContext.eventFlags,
+                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED) ||
+                GetEventFlagStatus(gStateMachineContext.eventFlags,
+                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {
+                /* stand down: nothing to queue */
+            } else if (gStateMachineContext.pWifiSettings != NULL) {
                 gStateMachineContext.pWifiSettings->isEnabled = 1;
                 doInit = true;
             }
