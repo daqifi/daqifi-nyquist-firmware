@@ -738,13 +738,13 @@ static inline uint32_t Streaming_TransportMaxFreq(StreamingInterface interface,
                 /* #1569 (A): THE DIGITAL PORT ON, ONE CHANNEL. With the port
                  * on, JSON writes each digital sample as an object of its own
                  * beside each sample set's object, so a steady stream carries
-                 * two objects per tick (96-98 -> 111-113 B/tick measured at
-                 * one channel, about +15 %). Whether the 1-channel cap (8602,
-                 * the additive's #920 branch -- 11000 here is dormant) can
-                 * carry that is NOT measured on this encoder: the fit below
-                 * stops at 75 %, and only an earlier encoder failed there.
-                 * (Inference, untested: if the cost scales with bytes, +15 %
-                 * leaves little headroom at 100 %.)
+                 * two objects per tick (measured at one channel: 96-98 B/tick
+                 * for the earlier encoder's single port-on object -> 111-113
+                 * B/tick for the two). The 1-channel cap (8602, the
+                 * additive's #920 branch -- 11000 here is dormant) was fitted
+                 * with the port OFF, so neither figure is a margin against
+                 * it. Whether 8602 carries the port-on stream is NOT measured
+                 * on this encoder: the fit below stops at 75 %.
                  *
                  * BASIS: fit of fw#1575's final head (3129ea44, crc32
                  * A824606C), USB, 1xT1, OBDiag off, precision 4, the port on.
