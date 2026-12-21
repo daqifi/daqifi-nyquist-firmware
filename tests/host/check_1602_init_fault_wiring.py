@@ -27,6 +27,12 @@ end the episode. This reads the real source, comments stripped:
       That getter returns gWincInitFaultEpisode, and nothing else in the SCPI
       layer calls it: the shared WiFi-ready gate must keep refusing DISABLED,
       or ADDRess? would answer during a reset.
+  W7  the test hook's kind 3 (SYSTem:DIAGnostic:WINC:FAULT 3,<n>) fails an init
+      where a real one fails: nm_drv_init_hold(), inside #if HOOK_WINC_FAULT(),
+      checks hif_fault_take_init_fail() BEFORE nm_spi_init() and takes the
+      same exit (ret = M2M_ERR_BUS_FAIL; goto ERR1), so nothing a real failure
+      would have set up is skipped or torn down differently.
+  W8  the setter accepts kind 3, with n bounded by WINC_FAULT_INIT_MAX_N (5).
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -39,6 +45,7 @@ REPO = Path(__file__).resolve().parents[2]
 WM = REPO / 'firmware/src/services/wifi_services/wifi_manager.c'
 SI = REPO / 'firmware/src/services/SCPI/SCPIInterface.c'
 SL = REPO / 'firmware/src/services/SCPI/SCPILAN.c'
+ND = REPO / 'firmware/src/config/default/driver/winc/drv/driver/nmdrv.c'
 
 ESC = 'MaybeResetWincForInitFault'
 END = 'WincInitFaultEpisodeEndLocked'
@@ -81,11 +88,42 @@ def crit_holds(region, call):
     return False
 
 
-def problems(wm_raw, si_raw, sl_raw):
+def problems(wm_raw, si_raw, sl_raw, nd_raw):
     wm = strip_comments(wm_raw)
     si = strip_comments(si_raw)
     sl = strip_comments(sl_raw)
     out = []
+
+    # W7 -- the kind-3 injection site (preprocessor lines kept: they are code)
+    nd = strip_comments(nd_raw)
+    hold = body(nd, 'int8_t nm_drv_init_hold(void)')
+    if hold is None:
+        out.append('W7: nm_drv_init_hold not found')
+    else:
+        inj = re.search(r'#if HOOK_WINC_FAULT\(\)\s*if \(hif_fault_take_init_fail\(\)\) \{'
+                        r'[^{}]*?ret = M2M_ERR_BUS_FAIL;\s*goto ERR1;\s*\}\s*#endif', hold)
+        spi = hold.find('ret = nm_spi_init();')
+        if inj is None:
+            out.append('W7: nm_drv_init_hold has no hooked "if (hif_fault_take_init_fail()) '
+                       '{ ret = M2M_ERR_BUS_FAIL; goto ERR1; }"')
+        elif spi < 0 or inj.start() > spi:
+            out.append('W7: the kind-3 check is not before nm_spi_init()')
+        spi_err = re.search(r'ret = nm_spi_init\(\);\s*if \(M2M_SUCCESS != ret\) \{[^{}]*goto (ERR\d)', hold)
+        if spi_err is None or spi_err.group(1) != 'ERR1':
+            out.append('W7: nm_spi_init()\'s own failure no longer exits through ERR1, '
+                       'so the hook no longer takes the same path')
+
+    # W8 -- the setter's range
+    setter = body(si, 'static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)')
+    if setter is None:
+        out.append('W8: SCPI_DiagWincFaultSet not found')
+    else:
+        if not re.search(r'kind < 0 \|\| kind > 3 \|\|', setter):
+            out.append('W8: the setter does not accept exactly kinds 0-3')
+        if not re.search(r'\(kind == 3 && n > WINC_FAULT_INIT_MAX_N\)', setter):
+            out.append('W8: kind 3 is not bounded by WINC_FAULT_INIT_MAX_N')
+    if not re.search(r'#define WINC_FAULT_INIT_MAX_N 5\b', si):
+        out.append('W8: WINC_FAULT_INIT_MAX_N is not 5')
 
     # W1/W2 -- the INIT case of MainState
     main = body(wm, 'static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * const pInstance, uint16_t event) {')
@@ -170,14 +208,14 @@ def problems(wm_raw, si_raw, sl_raw):
     return out
 
 
-def mutants(wm, si, sl):
-    """(name, wm, si, sl) -- each must produce at least one problem."""
+def mutants(wm, si, sl, nd):
+    """(name, wm, si, sl, nd) -- each must produce at least one problem."""
     def m(name, old, new, which='wm', count=1):
-        src = {'wm': wm, 'si': si, 'sl': sl}[which]
+        src = {'wm': wm, 'si': si, 'sl': sl, 'nd': nd}[which]
         assert src.count(old) >= 1, 'mutant %s: anchor missing' % name
         mut = src.replace(old, new, count)
         return (name, mut if which == 'wm' else wm, mut if which == 'si' else si,
-                mut if which == 'sl' else sl)
+                mut if which == 'sl' else sl, mut if which == 'nd' else nd)
 
     # read_text() translates CRLF, so both sources are LF here.
     nl = '\n'
@@ -193,7 +231,7 @@ def mutants(wm, si, sl):
         m('W1 escalation dropped', esc_call, ''),
         m('W1 escalation without its break', esc_call,
           esc_call.replace('break;', ';')),
-        ('W1 escalation after the re-queue', late, si, sl),
+        ('W1 escalation after the re-queue', late, si, sl, nd),
         m('W2 success does not end the episode',
           '                    WincInitFaultEpisodeEndLocked();' + nl +
           '                    taskEXIT_CRITICAL();' + nl +
@@ -242,6 +280,18 @@ def mutants(wm, si, sl):
           'scpi_result_t SCPI_LANConnectedGet(scpi_t * context) {',
           'static bool Leak(void) { return wifi_manager_InitFaultEpisodeOpen(); }' + nl +
           'scpi_result_t SCPI_LANConnectedGet(scpi_t * context) {', 'sl'),
+        m('W7 the injection dropped', '    if (hif_fault_take_init_fail()) {',
+          '    if (0) {', 'nd'),
+        m('W7 the injection takes another exit',
+          '        ret = M2M_ERR_BUS_FAIL;' + nl + '        goto ERR1;',
+          '        ret = M2M_ERR_BUS_FAIL;' + nl + '        return ret;', 'nd'),
+        m('W7 the injection after nm_spi_init()',
+          '    /* Must do this after global reset to set SPI data packet size. */' + nl +
+          '    ret = nm_spi_init();' + nl,
+          '', 'nd'),
+        m('W8 kind 3 refused', 'kind < 0 || kind > 3 ||', 'kind < 0 || kind > 2 ||', 'si'),
+        m('W8 kind 3 unbounded', '            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {',
+          ') {', 'si'),
     ]
 
 
@@ -249,30 +299,31 @@ def main():
     wm = WM.read_text(encoding='utf-8')
     si = SI.read_text(encoding='utf-8')
     sl = SL.read_text(encoding='utf-8')
+    nd = ND.read_text(encoding='utf-8')
     if '--self-test' in sys.argv:
-        base = problems(wm, si, sl)
+        base = problems(wm, si, sl, nd)
         if base:
             print('CONTROL FAILED (unmutated source):')
             for p in base:
                 print('  ' + p)
             return 1
         bad = 0
-        for name, mwm, msi, msl in mutants(wm, si, sl):
-            if mwm == wm and msi == si and msl == sl:
+        for name, mwm, msi, msl, mnd in mutants(wm, si, sl, nd):
+            if mwm == wm and msi == si and msl == sl and mnd == nd:
                 print('MUTANT INERT (no change): ' + name)
                 bad += 1
                 continue
-            if not problems(mwm, msi, msl):
+            if not problems(mwm, msi, msl, mnd):
                 print('MUTANT SURVIVED: ' + name)
                 bad += 1
-        n = len(mutants(wm, si, sl))
+        n = len(mutants(wm, si, sl, nd))
         print('self-test: control passes, %d/%d mutants killed' % (n - bad, n))
         return 1 if bad else 0
-    out = problems(wm, si, sl)
+    out = problems(wm, si, sl, nd)
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1602_init_fault_wiring: W1-W6 OK')
+        print('check_1602_init_fault_wiring: W1-W8 OK')
     return 1 if out else 0
 
 

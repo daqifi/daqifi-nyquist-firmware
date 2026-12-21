@@ -145,11 +145,23 @@ const char *hif_take_send_reset_reason(void)
  * wifi_manager_BootInit(). */
 #if HOOK_WINC_FAULT()
 static uint8_t s_u8FaultArmed;   /* r5: the hook armed since boot */
+/* #1602: SYSTem:DIAGnostic:WINC:FAULT 3 -- the next n WINC inits fail the way
+ * a dead first SPI read fails them (nm_drv_init_hold(), see
+ * hif_fault_take_init_fail()). Unlike kinds 1 and 2 it is NOT cleared by
+ * hif_init()/hif_deinit() or nm_spi_init(): a re-init is what it fails, so
+ * each one consumes one. Only an arm, a disarm, or this scrub resets it --
+ * and since nothing else does, this scrub is what keeps a stale .bss count
+ * (#409) from failing a real boot's init. Set by the SCPI task, consumed by
+ * the WINC driver task: under a critical section, like s_u32FaultDupReq. */
+static volatile uint32_t s_u32FaultInitFail;
+static volatile uint32_t s_u32FaultInitFailUsed;
 #endif
 void hif_boot_scrub(void)
 {
 #if HOOK_WINC_FAULT()
     s_u8FaultArmed = 0;
+    s_u32FaultInitFail = 0;
+    s_u32FaultInitFailUsed = 0;
 #endif
     s_u32ZeroGrants = 0;
     s_u32RealGrants = 0;
@@ -191,9 +203,11 @@ uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n)
 
     nm_spi_fault_counts(&used, &spiInits);
     crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
-    unused += s_u32FaultDupReq;
+    unused += s_u32FaultDupReq + s_u32FaultInitFail;
     s_u32FaultDupReq = (u8Kind == 2U) ? n : 0U;
     s_u32FaultDupUsed = 0;
+    s_u32FaultInitFail = (u8Kind == 3U) ? n : 0U;   /* #1602 */
+    s_u32FaultInitFailUsed = 0;
     s_u32FaultArmEpoch = s_u32HifEpoch;
     s_u32FaultArmSpiInits = spiInits;
     s_u8FaultArmed = 1;
@@ -213,9 +227,31 @@ void hif_fault_report(uint32_t *pu32Used, uint32_t *pu32Reinit)
 
     nm_spi_fault_counts(&rspUsed, &spiInits);
     crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
-    *pu32Used = rspUsed + s_u32FaultDupUsed;
+    *pu32Used = rspUsed + s_u32FaultDupUsed + s_u32FaultInitFailUsed;
     *pu32Reinit = (s_u32HifEpoch - s_u32FaultArmEpoch) + (spiInits - s_u32FaultArmSpiInits);
     OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
+}
+
+/* #1602: consume one WINC:FAULT 3 injection, if one is armed. 1 = fail this
+ * init (the caller, nm_drv_init_hold(), takes its nm_spi_init() failure
+ * path). Gated on s_u8FaultArmed as well as the count: the count is scrubbed
+ * at boot, but an init must never fail on a hook nobody armed. */
+uint8_t hif_fault_take_init_fail(void)
+{
+    uint8_t take = 0;
+    OSAL_CRITSECT_DATA_TYPE crit;
+
+    if (!s_u8FaultArmed)
+        return 0;
+    crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+    if (s_u32FaultInitFail != 0U)
+    {
+        s_u32FaultInitFail--;
+        s_u32FaultInitFailUsed++;
+        take = 1;
+    }
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
+    return take;
 }
 
 static void hif_fault_dup_request(void)

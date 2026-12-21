@@ -11428,8 +11428,14 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  *   2  the next n buffer requests are duplicated: the first grant is
  *      abandoned (leaked) and the buffer asked for again. ~50 leave the WINC
  *      with no TX buffers, which the zero-grant backstop must then reset.
- *   0  disarm both (n ignored but required).
- * Ended by any WINC (re)initialisation, so also by a reboot.
+ *   3  #1602: the next n WINC inits fail, the way a dead first SPI read
+ *      fails them (nmdrv.c), which latches the WINC driver's error state.
+ *      n is at most WINC_FAULT_INIT_MAX_N: each failure costs one reset
+ *      and a backoff step (2 s doubling to 60 s).
+ *   0  disarm all (n ignored but required).
+ * Kinds 1 and 2 are ended by any WINC (re)initialisation; kind 3 is consumed
+ * by them, one per init. Arming any kind disarms the others; a reboot ends
+ * all of them.
  *
  * Its own command, not a value of SYST:STOR:SD:FAILNext: that one is SD's,
  * armed and consumed in the SD stack (drv_sdspi.c, sd_card_manager.c), and
@@ -11437,6 +11443,7 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  * reason FAILNext gives (SCPIStorageSD.c): it exists to break the device.
  * Both edges are logged, never deduplicated. Behind HOOK_WINC_FAULT(). */
 #define WINC_FAULT_MAX_N 1000
+#define WINC_FAULT_INIT_MAX_N 5   /* kind 3: 2+4+8+16+32 s of backoff at most */
 static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
 {
     int32_t kind, n;
@@ -11450,7 +11457,8 @@ static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
     if (!SCPI_ParamInt32(context, &kind, TRUE) || !SCPI_ParamInt32(context, &n, TRUE)) {
         return SCPI_RES_ERR;
     }
-    if (kind < 0 || kind > 2 || n < 0 || n > WINC_FAULT_MAX_N) {
+    if (kind < 0 || kind > 3 || n < 0 || n > WINC_FAULT_MAX_N
+            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }

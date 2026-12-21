@@ -2616,10 +2616,14 @@ check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/H
 .PHONY: check-1602-init-fault-wiring
 # #1602: MainState's INIT case calls the failed-init escalation before it
 # re-queues INIT, a successful init and wifi_manager_Deinit end the episode,
-# and STATS?/STATS:CLEar carry WincInitFaultResets. The escalation itself is
-# driven for real by $(WIFI881_BIN), the APPLY cancel by $(UPDATE1580_BIN).
+# and STATS?/STATS:CLEar carry WincInitFaultResets; CONnected? answers INITFAULT
+# for the whole episode; the WINC:FAULT kind-3 injection sits where a real
+# init fails. The escalation itself is driven for real by $(WIFI881_BIN), the
+# APPLY cancel by $(UPDATE1580_BIN), kind 3's state by $(HIF1592_BIN).
 check-1602-init-fault-wiring: check_1602_init_fault_wiring.py \
-                              $(WIFI_MGR_SRC) ../../firmware/src/services/SCPI/SCPIInterface.c
+                              $(WIFI_MGR_SRC) ../../firmware/src/services/SCPI/SCPIInterface.c \
+                              ../../firmware/src/services/SCPI/SCPILAN.c \
+                              ../../firmware/src/config/default/driver/winc/drv/driver/nmdrv.c
 	@python3 check_1602_init_fault_wiring.py --self-test >/dev/null \
 	  || { python3 check_1602_init_fault_wiring.py --self-test; exit 1; }
 	@python3 check_1602_init_fault_wiring.py

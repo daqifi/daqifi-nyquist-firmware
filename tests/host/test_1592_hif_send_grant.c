@@ -800,6 +800,73 @@ TEST(fault_report_is_zero_until_armed_after_boot)
 }
 #endif
 
+#if HOOK_WINC_FAULT() && !defined(TEST1592_OLD_SOURCE)
+/* #1602: kind 3 fails the next n WINC inits. Each init consumes one, so a
+ * re-init must NOT clear it (it is what the hook fails), and the count must
+ * be checked and taken in one critical section (SCPI task arms, the WINC
+ * driver task takes). */
+TEST(fault_kind_3_fails_the_next_n_inits_and_survives_a_reinit)
+{
+    uint32_t used, reinit;
+    setup(4);
+    hif_fault_arm(3, 2);
+    ASSERT_EQ(hif_fault_take_init_fail(), 1);
+    hif_init(NULL);                  /* a re-init does not clear kind 3 */
+    (void)nm_spi_init();
+    hif_deinit(NULL);
+    ASSERT_EQ(hif_fault_take_init_fail(), 1);
+    ASSERT_EQ(hif_fault_take_init_fail(), 0);   /* the third init proceeds */
+    hif_fault_report(&used, &reinit);
+    ASSERT_EQ(used, 2);
+    ASSERT_EQ(hif_fault_arm(0, 0), 0);          /* nothing left unused */
+}
+
+TEST(arming_another_kind_or_disarming_drops_kind_3)
+{
+    setup(4);
+    hif_fault_arm(3, 4);
+    ASSERT_EQ(hif_fault_take_init_fail(), 1);
+    ASSERT_EQ(hif_fault_arm(1, 1), 3);          /* reports the 3 left */
+    ASSERT_EQ(hif_fault_take_init_fail(), 0);
+    hif_fault_arm(3, 2);
+    ASSERT_EQ(hif_fault_arm(0, 0), 2);
+    ASSERT_EQ(hif_fault_take_init_fail(), 0);
+}
+
+/* .bss is not zeroed on every reset (#409) and nothing but an arm or the
+ * boot scrub resets kind 3: a stale count must never fail a real boot. */
+TEST(a_stale_kind_3_count_fails_no_init)
+{
+    hif_boot_scrub();
+    ASSERT_EQ(s_u32FaultInitFail, 0);
+    s_u32FaultInitFail = 7;          /* retained garbage, never armed */
+    ASSERT_EQ(hif_fault_take_init_fail(), 0);
+    ASSERT_EQ(s_u32FaultInitFail, 7);
+    hif_boot_scrub();
+    ASSERT_EQ(s_u32FaultInitFail, 0);
+}
+
+static uint32_t gInitAtEnter, gInitDecInside;
+static void init_probe(int entering)
+{
+    if (entering) gInitAtEnter = s_u32FaultInitFail;
+    else if (s_u32FaultInitFail + 1U == gInitAtEnter) gInitDecInside++;
+}
+
+TEST(the_kind_3_count_is_taken_inside_a_critical_section)
+{
+    setup(4);
+    hif_fault_arm(3, 3);
+    gInitDecInside = 0;
+    osal_crit_hook = init_probe;
+    ASSERT_EQ(hif_fault_take_init_fail(), 1);
+    osal_crit_hook = NULL;
+    ASSERT_EQ(gInitDecInside, 1);
+    ASSERT_EQ(s_u32FaultInitFail, 2);
+    hif_fault_arm(0, 0);
+}
+#endif
+
 int main(void)
 {
     printf("#1592 TX buffer handshake through the real HIF and SPI layers\n");
@@ -845,6 +912,10 @@ int main(void)
     RUN(fault_report_counts_consumption_that_a_reinit_does_not_clear);
     RUN(fault_report_counts_kind_2_and_a_deinit);
     RUN(fault_report_is_zero_until_armed_after_boot);
+    RUN(fault_kind_3_fails_the_next_n_inits_and_survives_a_reinit);
+    RUN(arming_another_kind_or_disarming_drops_kind_3);
+    RUN(a_stale_kind_3_count_fails_no_init);
+    RUN(the_kind_3_count_is_taken_inside_a_critical_section);
 #endif
     return TEST_SUMMARY();
 }
