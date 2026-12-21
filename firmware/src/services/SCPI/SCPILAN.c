@@ -740,12 +740,14 @@ scpi_result_t SCPI_LANBssidGet(scpi_t * context) {
  *              long as the board is powered; it resets the WINC and retries,
  *              the delay doubling from 2 s to 60 s, until an init succeeds.
  *              The reset holds WiFi off for the backoff, so the link state
- *              reads DISABLED then; CONnected? still answers INITFAULT for
- *              the whole episode (wifi_manager_InitFaultEpisodeOpen()), and
+ *              reads DISABLED then, or NO_LINK where a late failure left
+ *              START behind; CONnected? answers INITFAULT for the whole
+ *              episode either way (wifi_manager_InitFaultEpisodeOpen()), and
  *              INIT while a retry's init is in progress. Every other LAN
  *              getter refuses with -200 during the reset, as when WiFi is
- *              off. SYST:STR:STATS? WincInitFaultResets counts the resets. A module that never initialises (blank or
- *              mismatched WINC firmware) keeps failing: reflash it.
+ *              off. SYST:STR:STATS? WincInitFaultResets counts the resets.
+ *              A module that never initialises (blank or mismatched WINC
+ *              firmware) keeps failing: reflash it.
  *              The module-object validity requirement is not a detail: the
  *              status call reports an error for an INVALID object too, and
  *              REINIT and the FW-update teardown both park one briefly on a
@@ -831,7 +833,13 @@ scpi_result_t SCPI_LANConnectedGet(scpi_t * context) {
             SCPI_ResultMnemonic(context, "APIDLE");
             return SCPI_RES_OK;
         case WIFI_LINK_STATE_NO_LINK:
-            SCPI_ResultMnemonic(context, "NOLINK");
+            // #1602 (fw#1605 final gate): a LATE init failure leaves the m2m
+            // state at START, and that stale START outlives the reset's DEINIT
+            // until the driver task's teardown runs, so a retry window can read
+            // NO_LINK. An episode ends only when an init succeeds, so while it
+            // is open the radio is not up: report the fault.
+            SCPI_ResultMnemonic(context,
+                    wifi_manager_InitFaultEpisodeOpen() ? "INITFAULT" : "NOLINK");
             return SCPI_RES_OK;
         case WIFI_LINK_STATE_INIT_FAULT:
             SCPI_ResultMnemonic(context, "INITFAULT");

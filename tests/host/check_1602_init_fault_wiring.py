@@ -38,6 +38,21 @@ end the episode. This reads the real source, comments stripped:
       one critical section, and queues INIT only on its result; the helper
       clears the deep-power-down latch when it re-arms isEnabled (fw#1605
       audit round 2: left set, a failed init after a standby was never reset).
+  W10 FW_UPDATE_READY re-initialises an UNINITIALIZED descriptor (invalidating
+      the object first) and waits on it under the BUSY budget: FW_UPDATE_INIT's
+      Initialize() hands back a descriptor whose teardown is still pending
+      after a DEINIT, and the bridge then ran with SPI closed (final gate F0).
+  W11 MainState's INIT case does not start the AP/STA when WiFi was disabled
+      during the init: the isEnabled test breaks out before INITIALIZED is set
+      and before the firmware-version read that begins the start (F2).
+  W12 CONnected?'s NO_LINK arm answers INITFAULT while an episode is open: a
+      late failure's stale START reads NO_LINK through a retry window (F4).
+      With W6 that makes exactly two callers of the episode getter in the SCPI
+      layer, both inside SCPI_LANConnectedGet.
+  W13 the failed-init escalation does not honour the deep-power-down latch;
+      every other reset does. ArmHardResetForLocked() does not test it,
+      ArmHardResetLocked() tests it before calling it with 2 s, and
+      ArmHardResetForLocked() has exactly those two callers (F1).
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -223,9 +238,63 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
         out.append('W6: %s() does not return gWincInitFaultEpisode' % OPEN)
     calls = (len(re.findall(r'\b%s\(\)' % OPEN, sl))
              + len(re.findall(r'\b%s\(\)' % OPEN, si)))
-    if calls != 1:
-        out.append('W6: %s() has %d callers in the SCPI layer, want 1 '
-                   '(CONnected? only; the shared gate must not consult it)' % (OPEN, calls))
+    inside = len(re.findall(r'\b%s\(\)' % OPEN, conn)) if conn is not None else 0
+    if calls != 2 or inside != 2:
+        out.append('W6: %s() has %d callers in the SCPI layer (%d in CONnected?), want 2, '
+                   'both in CONnected? (the shared gate must not consult it)'
+                   % (OPEN, calls, inside))
+
+    # W12 -- CONnected?'s NO_LINK arm
+    nolink = None
+    if conn is not None:
+        ni = conn.find('case WIFI_LINK_STATE_NO_LINK:')
+        if ni >= 0:
+            nr = conn.find('return SCPI_RES_OK;', ni)
+            nolink = conn[ni:nr] if nr >= 0 else None
+    if nolink is None or not re.search(
+            r'SCPI_ResultMnemonic\(context,\s*%s\(\)\s*\?\s*"INITFAULT"\s*:\s*"NOLINK"\);' % OPEN,
+            nolink):
+        out.append('W12: the NO_LINK arm does not answer INITFAULT while %s()' % OPEN)
+
+    # W10 -- FW_UPDATE_READY re-initialises a stale descriptor
+    fi = wm.find('case WIFI_MANAGER_EVENT_WIFI_FW_UPDATE_READY:')
+    fe = wm.find('case WIFI_MANAGER_EVENT_', fi + 10) if fi >= 0 else -1
+    fwr = wm[fi:fe] if fi >= 0 and fe > fi else None
+    if fwr is None or not re.search(
+            r'SYS_STATUS wincStatus = WDRV_WINC_Status\(sysObj\.drvWifiWinc\);\s*'
+            r'if \(wincStatus == SYS_STATUS_UNINITIALIZED\) \{\s*'
+            r'sysObj\.drvWifiWinc = SYS_MODULE_OBJ_INVALID;\s*'
+            r'sysObj\.drvWifiWinc = WDRV_WINC_Initialize\(0, NULL\);\s*'
+            r'wincStatus = WDRV_WINC_Status\(sysObj\.drvWifiWinc\);\s*\}', fwr):
+        out.append('W10: FW_UPDATE_READY does not re-initialise an UNINITIALIZED descriptor '
+                   '(object invalidated first) before its wait')
+    elif not re.search(r'if \(wincStatus == SYS_STATUS_BUSY \|\| wincStatus == SYS_STATUS_UNINITIALIZED\) \{',
+                       fwr):
+        out.append('W10: FW_UPDATE_READY does not wait on UNINITIALIZED under the BUSY budget')
+
+    # W11 -- INIT does not start a radio disabled during its init
+    ii = wm.find('case WIFI_MANAGER_EVENT_INIT:')
+    ie = wm.find('case WIFI_MANAGER_EVENT_', ii + 10) if ii >= 0 else -1
+    initc = wm[ii:ie] if ii >= 0 and ie > ii else ''
+    if not re.search(r'if \(!pInstance->pWifiSettings->isEnabled\) \{\s*LOG_I\([^;]*\);\s*break;\s*\}\s*'
+                     r'SetEventFlag\(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_INITIALIZED\);\s*'
+                     r'if \(m2m_wifi_get_firmware_version', initc):
+        out.append('W11: the INIT case does not stop before INITIALIZED and the AP/STA start '
+                   'when WiFi was disabled during the init')
+
+    # W13 -- the latch, on every reset but the escalation
+    fl = body(wm, 'static bool ArmHardResetForLocked(uint32_t delayMs) {')
+    lk = body(wm, 'static bool ArmHardResetLocked(void) {')
+    if fl is None or 'gWincDeepPowerOff' in fl:
+        out.append('W13: ArmHardResetForLocked() missing or tests the latch')
+    if lk is None or not re.search(r'if \(gWincDeepPowerOff\) \{\s*return false;\s*\}\s*'
+                                   r'return ArmHardResetForLocked\(2000U\);', lk):
+        out.append('W13: ArmHardResetLocked() does not refuse on the latch before arming 2 s')
+    callers = [l for l in wm.splitlines()
+               if 'ArmHardResetForLocked(' in l and not l.lstrip().startswith('static bool ArmHardResetForLocked(')]
+    if len(callers) != 2:
+        out.append('W13: ArmHardResetForLocked() has %d callers, want 2 '
+                   '(ArmHardResetLocked and the escalation)' % len(callers))
     return out
 
 
@@ -245,6 +314,11 @@ def mutants(wm, si, sl, nd):
                 '                    }' + nl)
     requeue = ('                    SendEvent(WIFI_MANAGER_EVENT_INIT);' + nl +
                '                    break;' + nl + '                }')
+    w11 = ('            if (!pInstance->pWifiSettings->isEnabled) {' + nl +
+           '                LOG_I("WiFi: disabled during its init - radio not started");' + nl +
+           '                break;' + nl + '            }' + nl)
+    setinit = '            SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_INITIALIZED);' + nl
+    assert wm.count(w11) == 1 and (w11 + setinit) in wm, 'W11 mutant anchors missing'
     late = wm.replace(esc_call, '', 1).replace(
         requeue, '                    SendEvent(WIFI_MANAGER_EVENT_INIT);' + nl +
         esc_call + '                    break;' + nl + '                }', 1)
@@ -319,6 +393,34 @@ def mutants(wm, si, sl, nd):
         m('W9 the latch left set', '    gStateMachineContext.pWifiSettings->isEnabled = 1;' + nl +
           '    gWincDeepPowerOff = false;' + nl + '    return true;',
           '    gStateMachineContext.pWifiSettings->isEnabled = 1;' + nl + '    return true;'),
+        m('W12 NO_LINK always NOLINK',
+          'wifi_manager_InitFaultEpisodeOpen() ? "INITFAULT" : "NOLINK"', '"NOLINK"', 'sl'),
+        m('W12 NO_LINK always INITFAULT',
+          'wifi_manager_InitFaultEpisodeOpen() ? "INITFAULT" : "NOLINK"',
+          'wifi_manager_InitFaultEpisodeOpen() ? "INITFAULT" : "INITFAULT"', 'sl'),
+        m('W10 no re-init at FW-update entry',
+          '                sysObj.drvWifiWinc = WDRV_WINC_Initialize(0, NULL);' + nl +
+          '                wincStatus = WDRV_WINC_Status(sysObj.drvWifiWinc);', ''),
+        m('W10 re-init without invalidating first',
+          '                sysObj.drvWifiWinc = SYS_MODULE_OBJ_INVALID;' + nl, ''),
+        m('W10 no wait on UNINITIALIZED',
+          'if (wincStatus == SYS_STATUS_BUSY || wincStatus == SYS_STATUS_UNINITIALIZED) {',
+          'if (wincStatus == SYS_STATUS_BUSY) {'),
+        m('W11 the radio started anyway',
+          '            if (!pInstance->pWifiSettings->isEnabled) {' + nl +
+          '                LOG_I("WiFi: disabled during its init - radio not started");' + nl +
+          '                break;' + nl + '            }' + nl, ''),
+        ('W11 the test after INITIALIZED', wm.replace(w11, '', 1).replace(
+            setinit, setinit + w11, 1), si, sl, nd),
+        m('W13 the escalation honours the latch',
+          '        armed = ArmHardResetForLocked(delayMs);', '        armed = ArmHardResetLocked();'),
+        m('W13 the latch back in the shared arm',
+          'static bool ArmHardResetForLocked(uint32_t delayMs) {' + nl + '    TickType_t deadline;' + nl,
+          'static bool ArmHardResetForLocked(uint32_t delayMs) {' + nl + '    TickType_t deadline;' + nl +
+          '    if (gWincDeepPowerOff) { return false; }' + nl),
+        m('W13 HRESet loses the latch',
+          '    if (gWincDeepPowerOff) {' + nl + '        return false;' + nl + '    }' + nl +
+          '    return ArmHardResetForLocked(2000U);', '    return ArmHardResetForLocked(2000U);'),
         m('W8 kind 3 refused', 'kind < 0 || kind > 3 ||', 'kind < 0 || kind > 2 ||', 'si'),
         m('W8 kind 3 unbounded', '            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {',
           ') {', 'si'),
@@ -353,7 +455,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1602_init_fault_wiring: W1-W9 OK')
+        print('check_1602_init_fault_wiring: W1-W13 OK')
     return 1 if out else 0
 
 

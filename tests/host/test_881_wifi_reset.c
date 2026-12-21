@@ -688,12 +688,60 @@ TEST(no_reset_while_wifi_is_disabled)
     assert_nothing_done();
 }
 
+/* A completed LAN:POWer 0 is never reset: Deinit zeroed isEnabled. */
 TEST(no_reset_while_the_winc_is_powered_off)
 {
     latched();
-    gWincDeepPowerOff = true;
+    ASSERT_TRUE(wifi_manager_PowerOff());
+    gDeinits = 0;
     ASSERT_FALSE(MaybeResetWincForInitFault());
     assert_nothing_done();
+    assert_wifi_stays_off();
+    ASSERT_EQ(gWincDeepPowerOff, true);
+}
+
+/* fw#1605 final gate (F1): LAN:POWer 0, then ENAbled 1 + APPLY. The update
+ * re-enables WiFi but only a successful init clears the latch, so when that
+ * init failed the escalation used to refuse on the latch, forever. */
+TEST(a_failed_init_after_an_apply_bring_up_from_power_off_is_reset)
+{
+    latched();
+    ASSERT_TRUE(wifi_manager_PowerOff());
+    gSettings.isEnabled = 1;               /* the APPLY's settings copy */
+    ASSERT_EQ(gWincDeepPowerOff, true);
+    gDeinits = 0;
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gDeinits, 1);
+    ASSERT_EQ(gWincInitFaultResets, 1);
+    ASSERT_EQ(reset_armed(), 1);
+    ASSERT_EQ(gCritical, 0);
+}
+
+/* Ignoring the latch cannot override a power-off in progress. PowerOff()
+ * sets the latch, then Deinit(); an escalation between the two arms, and the
+ * Deinit cancels it: WiFi stays off and the latch is kept for the DEINIT. */
+TEST(a_reset_armed_inside_a_power_off_is_cancelled_by_its_deinit)
+{
+    latched();
+    gWincDeepPowerOff = true;               /* PowerOff's first store */
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(reset_armed(), 1);
+    ASSERT_TRUE(wifi_manager_Deinit());     /* PowerOff's second step */
+    assert_wifi_stays_off();
+    ASSERT_EQ(gWincDeepPowerOff, true);
+    ASSERT_EQ(gWincInitFaultEpisode, false);
+}
+
+/* ...and in the other order the escalation is refused outright. */
+TEST(a_reset_after_a_power_offs_deinit_is_refused)
+{
+    latched();
+    gWincDeepPowerOff = true;
+    ASSERT_TRUE(wifi_manager_Deinit());
+    gDeinits = 0;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    assert_nothing_done();
+    assert_wifi_stays_off();
 }
 
 /* A reset already armed (any cause): drop this INIT -- the armed reset's
@@ -745,9 +793,10 @@ TEST(other_resets_keep_their_2_s_delay)
 }
 
 /* fw#1605 audit round 2, bench leg S (2 of 2): the standby's PowerOff()
- * leaves the deep-power-down latch set, and ArmHardResetForLocked() refuses
- * while it is. So when the power-up's init failed, nothing reset the WINC.
- * The power-up's bring-up request clears the latch, as PowerOn() does. */
+ * leaves the deep-power-down latch set, and the escalation then refused while
+ * it was. So when the power-up's init failed, nothing reset the WINC. The
+ * power-up's bring-up request clears the latch, as PowerOn() does (and the
+ * escalation no longer honours it, final gate). */
 TEST(a_failed_init_after_a_standby_power_up_is_reset)
 {
     latched();
@@ -831,6 +880,9 @@ int main(void)
     RUN(no_reset_inside_an_apply);
     RUN(no_reset_while_wifi_is_disabled);
     RUN(no_reset_while_the_winc_is_powered_off);
+    RUN(a_failed_init_after_an_apply_bring_up_from_power_off_is_reset);
+    RUN(a_reset_armed_inside_a_power_off_is_cancelled_by_its_deinit);
+    RUN(a_reset_after_a_power_offs_deinit_is_refused);
     RUN(a_reset_in_flight_is_not_doubled);
     RUN(power_off_ends_an_episode_and_stays_off);
     RUN(other_resets_keep_their_2_s_delay);

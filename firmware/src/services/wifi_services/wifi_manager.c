@@ -317,6 +317,9 @@ static volatile uint32_t gWincZeroGrantResets;
 // descriptor, and only WDRV_WINC_Deinitialize() -- a DEINIT -- resets it. So
 // MaybeResetWincForInitFault() issues that DEINIT through the hard-reset path,
 // with the deferred INIT's delay doubling from MIN to MAX across one episode.
+// A reset retries the init; it does not clear what the vendor driver caches.
+// nmi_get_chipid() (nmasic.c) keeps the first non-zero chip ID it reads in a
+// function static, so a misread chip ID fails every retry until a reboot.
 // An episode opens at its first such reset and ends when an init succeeds, the
 // user turns WiFi off (wifi_manager_Deinit) or an APPLY takes over
 // (wifi_manager_UpdateNetworkSettings). Backoff: 2, 4, 8, 16, 32, 60, 60 ... s.
@@ -1543,12 +1546,31 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
         case WIFI_MANAGER_EVENT_WIFI_FW_UPDATE_READY:
         {
             SYS_STATUS wincStatus = WDRV_WINC_Status(sysObj.drvWifiWinc);
+            // #1602 (fw#1605 final gate): UNINITIALIZED here means the
+            // Initialize() in FW_UPDATE_INIT returned a descriptor whose
+            // teardown was still pending: after a DEINIT the object is
+            // INVALID, so WDRV_WINC_Tasks() returns early and cannot run the
+            // UNINITIALIZED case that clears isInit, and Initialize() returns
+            // an isInit descriptor unchanged. The driver task tears it down as
+            // soon as the object is valid again -- SPI included -- so the
+            // bridge would then run against a closed SPI. Re-initialise, as
+            // MainState's INIT case does for an UNINITIALIZED object, and wait
+            // under the same budget as BUSY. Reachable with a hard reset or a
+            // failed-init backoff pending when the update is requested.
+            // The object is invalidated first: Initialize() sets isInit before
+            // it sets BUSY, and a driver task that ran between the two would
+            // see isInit with UNINITIALIZED and tear the new init down.
+            if (wincStatus == SYS_STATUS_UNINITIALIZED) {
+                sysObj.drvWifiWinc = SYS_MODULE_OBJ_INVALID;
+                sysObj.drvWifiWinc = WDRV_WINC_Initialize(0, NULL);
+                wincStatus = WDRV_WINC_Status(sysObj.drvWifiWinc);
+            }
             // Same tick-deadline hot re-queue as the INIT wait above; still
             // re-queues READY, not INIT (Qodo #592 imp-0: re-entering INIT
             // re-runs Initialize and compounds the waits into minutes).
             static TickType_t sFwUpdReadySince = 0;
             static bool sFwUpdReadyWaiting = false;
-            if (wincStatus == SYS_STATUS_BUSY) {
+            if (wincStatus == SYS_STATUS_BUSY || wincStatus == SYS_STATUS_UNINITIALIZED) {
                 if (!sFwUpdReadyWaiting) {
                     sFwUpdReadyWaiting = true;
                     sFwUpdReadySince = xTaskGetTickCount();
@@ -1715,6 +1737,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     LOG_D("WiFi driver initialization succeeded\r\n");
                     initErrorLogged = false;
                 }
+            }
+            // #1602 (fw#1605 final gate): WiFi was disabled while this init
+            // ran -- ENAbled 0 + APPLY, which queues no REINIT, or a reset
+            // armed meanwhile. Starting the AP or STA now would bring the radio
+            // up against that request, and nothing would stop it. Leave the
+            // driver initialised and the radio unstarted; the next INIT (a
+            // deferred one, PowerOn(), or an enabled APPLY's REINIT) starts it.
+            // INITIALIZED stays clear so that INIT takes the full path.
+            if (!pInstance->pWifiSettings->isEnabled) {
+                LOG_I("WiFi: disabled during its init - radio not started");
+                break;
             }
             SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_INITIALIZED);
             if (m2m_wifi_get_firmware_version(&pInstance->wifiFirmwareVersion) != M2M_SUCCESS) {
@@ -3758,12 +3791,12 @@ bool wifi_manager_HardReset(void) {
 // #881: arm a hard reset, inside the caller's critical section. EVERY path
 // that arms the deferred INIT comes through here -- wifi_manager_HardReset()
 // (SCPI LAN:HRESet, the APPLY divert in ProcessState, iperf2's auto-reset on
-// every session end) and MaybeResetWincForRxDone() -- so the power-off rule
-// lives in one place and no caller can bypass it.
+// every session end), MaybeResetWincForRxDone() and, without the latch test,
+// MaybeResetWincForInitFault() -- so the power-off rule lives in one place.
 //
 // Refuses while WiFi is off by request: the deep-power-down latch is set
-// (LAN:POWer 0), or WiFi is disabled with no reset in flight (Deinit: user
-// disable, standby). Arming then would bring WiFi back 2 s later against the
+// (LAN:POWer 0; ArmHardResetLocked() only), or WiFi is disabled with no reset
+// in flight (Deinit: user disable, standby). Arming then would bring WiFi back 2 s later against the
 // user's explicit request -- e.g. iperf2's auto-reset firing after a LAN:POWer
 // 0 that preempted Iperf2_Stop() (codex r5 on #1259). A disabled WiFi WITH a
 // deadline pending is a reset in flight; re-arming it only restarts its 2 s.
@@ -3776,11 +3809,13 @@ bool wifi_manager_HardReset(void) {
 //
 // #1602: the deferred INIT runs delayMs after the arm. Every caller but
 // MaybeResetWincForInitFault() (its backoff) takes 2 s, via ArmHardResetLocked().
+//
+// ArmHardResetForLocked() does NOT test the deep-power-down latch;
+// ArmHardResetLocked() does, for every caller but the failed-init escalation
+// (fw#1605 final gate: the latch outlives an APPLY/ENAbled bring-up after
+// LAN:POWer 0, so honouring it there left a failed init unreset forever).
 static bool ArmHardResetForLocked(uint32_t delayMs) {
     TickType_t deadline;
-    if (gWincDeepPowerOff) {
-        return false;
-    }
     if (!gStateMachineContext.pWifiSettings->isEnabled && gWifiReinitDeadlineTick == 0) {
         return false;
     }
@@ -3797,6 +3832,9 @@ static bool ArmHardResetForLocked(uint32_t delayMs) {
 }
 
 static bool ArmHardResetLocked(void) {
+    if (gWincDeepPowerOff) {
+        return false;
+    }
     return ArmHardResetForLocked(2000U);
 }
 
@@ -4122,29 +4160,18 @@ void wifi_manager_ClearWincZeroGrantStats(void) {
     gWincZeroGrantResets = 0;
 }
 
-// #1602: called by MainState's INIT case while the driver is not READY. If the
-// driver is latched in an error state (a VALID object whose status is negative,
-// the same test as the INIT_FAULT link state), reset the WINC: arm a hard reset
-// whose deferred INIT runs after the episode's backoff, and queue DEINIT, which
-// is what calls WDRV_WINC_Deinitialize(). Returns true when the caller must not
-// re-queue INIT: a reset is now armed, or one already was (its deferred INIT
-// re-enters INIT; re-queueing would race the DEINIT and double the reset).
-//
-// Same rules as MaybeResetWincForRxDone(): not inside an APPLY (the caller
-// keeps re-queueing INIT, and the next pass after the APPLY gate drops tries
-// again), only while WiFi is enabled, and ArmHardResetForLocked() refuses
-// while the WINC is held in deep power-down. Logs once per episode.
 // #656: the standby->powered re-init's bring-up request, under the caller's
 // critical section. Cancels any pending deferred INIT; when the user has WiFi
 // enabled, re-arms isEnabled and -> true (the caller queues INIT).
 // #1602 (fw#1605 audit round 2): and clears the deep-power-down latch the
 // standby's wifi_manager_PowerOff() set, as wifi_manager_PowerOn() does.
-// Left set, it made ArmHardResetForLocked() refuse, so if this bring-up's
-// init failed nothing reset the WINC and WiFi stayed down (bench: 2 of 2).
-// A successful init clears the latch anyway (MainState's INIT case). This
-// runs on the WiFi task after the standby teardown, so unlike a clear inside
-// the escalation it cannot land between a concurrent LAN:POWer 0's latch and
-// its Deinit.
+// Left set, the escalation refused as it then did under the latch, so if this
+// bring-up's init failed nothing reset the WINC and WiFi stayed down (bench:
+// 2 of 2). The escalation no longer honours the latch (final gate), and this
+// clear keeps SYST:COMM:LAN:POWer? truthful, as after PowerOn(). A successful
+// init clears the latch anyway (MainState's INIT case). This runs on the WiFi
+// task after the standby teardown, so it cannot land between a concurrent
+// LAN:POWer 0's latch and its Deinit.
 static bool StandbyReinitRequestLocked(bool userEnabled) {
     gWifiReinitDeadlineTick = 0;  // cancel any pending deferred-INIT
     if (gStateMachineContext.pWifiSettings == NULL || !userEnabled) {
@@ -4155,6 +4182,27 @@ static bool StandbyReinitRequestLocked(bool userEnabled) {
     return true;
 }
 
+// #1602: called by MainState's INIT case while the driver is not READY. If the
+// driver is latched in an error state (a VALID object whose status is negative,
+// the same test as the INIT_FAULT link state), reset the WINC: arm a hard reset
+// whose deferred INIT runs after the episode's backoff, and queue DEINIT, which
+// is what calls WDRV_WINC_Deinitialize(). Returns true when the caller must not
+// re-queue INIT: a reset is now armed, or one already was (its deferred INIT
+// re-enters INIT; re-queueing would race the DEINIT and double the reset).
+//
+// Same rules as MaybeResetWincForRxDone(): not inside an APPLY (the caller
+// keeps re-queueing INIT, and the next pass after the APPLY gate drops tries
+// again), and only while WiFi is enabled. Logs once per episode.
+//
+// Unlike the other resets it does NOT honour the deep-power-down latch
+// (fw#1605 final gate). Only a successful init clears it after an APPLY or
+// ENAbled bring-up that follows LAN:POWer 0, so honouring it here left a
+// failed init there unreset. Ignoring it cannot override a power-off: the
+// isEnabled test below runs in the same critical section as the arm, and
+// wifi_manager_Deinit() (which PowerOff() runs right after setting the
+// latch) zeroes isEnabled and cancels the deadline in one critical section.
+// So an arm after that Deinit is refused, and one before it is cancelled by
+// it, and the DEINIT then honours the latch.
 static bool MaybeResetWincForInitFault(void) {
     SYS_STATUS status;
     uint32_t delayMs = 0;
