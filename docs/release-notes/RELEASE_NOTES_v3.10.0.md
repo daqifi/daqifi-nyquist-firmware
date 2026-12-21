@@ -70,7 +70,13 @@
 - **Added: `SYSTem:STORage:SD:FILE?`** (#1176, PR #1299). It reports the staged logging file name as the setter accepts it, quoted.
   - Since PR #1436 (#1426) it answers `"<name>",<overwrite>,<isDefault>`, for example `"default.bin",0,1`.
   - `SD:FILE` takes the third field back, so sending the query's reply back restores the whole state.
-- **Added, test hook: `SYSTem:DIAGnostic:WINC:FAULT <kind>,<n>`** (#1592, PR #1596). USB only. It injects WiFi-module bus faults for the #1592 regression test: kind 1 loses the reply to the next *n* buffer requests, kind 2 duplicates them. It is the first `SYSTem:DIAGnostic` node that is a setter.
+- **Added, test hook: `SYSTem:DIAGnostic:WINC:FAULT <kind>,<n>`** (#1592, PR #1596). It injects WiFi-module bus faults for the #1592 regression test: kind 1 loses the reply to the next *n* buffer requests, kind 2 duplicates them, kind 0 disarms. It ships in this image, gated:
+  - USB only: over TCP it is refused (`-200`) and the refusal is logged;
+  - bounded: kind 0 to 2, *n* at most 1000 per arm, anything else refused with `-224`;
+  - logged: every arm and every disarm writes a `TEST HOOK` line to `SYSTem:LOG?`;
+  - ended by any WiFi-module re-initialisation, and so by a reboot.
+
+  It is the first `SYSTem:DIAGnostic` node that is a setter. The intent is to move the bench-only hooks to development builds; that is tracked in #1486.
 - These are the only two new command patterns since v3.9.1; nothing was renamed or removed.
 - **Extended: `SYSTem:STORage:SD:GET "<file>",<tag>`** (#1265, PR #1355). An optional numeric tag gives explicit framing: a `#SDGET <tag>` header line, an IEEE 488.2 definite-length block, and `__END_OF_FILE__ OK <bytes>` at the end. Untagged `SD:GET` is unchanged.
 - **Extended: `SYSTem:STORage:SD:BENCHmark? 1`** (#1336, PR #1451) adds `"<path>",<parts>`, the file the benchmark wrote. Without the argument the reply is byte-identical.
@@ -336,6 +342,7 @@ These issues are open at the time of writing.
 
 **Open from earlier:**
 
+- **#1581: during a long WiFi outage, every failed reconnect attempt writes its own error line,** and those lines can fill the 64-entry `SYSTem:LOG?` ring and push out older entries. Read the log soon after an outage if the earlier lines matter.
 - **#1568 (SD part): a paired protobuf backlog in an SD session whose SD ring was set by hand smaller than the encoder buffer** (for example a 4,096 B ring with an 8,192 B encoder) produces a batch larger than the ring, and the batch is rejected whole. This needs a manual memory configuration; auto mode never sets a ring smaller than the encoder buffer. It was accepted as a residual of PR #1571.
 - **#1586: once the sample pool fills, the encoder task can stop being woken** and the stream stalls until it is restarted.
 - **#1570: CSV still pairs analog and digital values by position,** so after a drop a row can pair one tick's analog values with another tick's digital value. JSON (#1569) and protobuf (#1567) are fixed in this release; CSV is not.
