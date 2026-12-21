@@ -5210,6 +5210,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
     }
     wifi_manager_ClearStaLinkStats();  // #1580: device health, so CLEar only, never START
     wifi_manager_ClearWincZeroGrantStats();  // #1592: likewise
+    wifi_manager_ClearWincInitFaultResets();  // #1602: likewise
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
     AInSampleList_PoolResetMaxUsed();
@@ -5570,6 +5571,9 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         // them (since boot / STATS:CLEar, not stream START).
         scpi_printf(context, "WincZeroGrants=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrants());
         scpi_printf(context, "WincZeroGrantResets=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrantResets());
+        // #1602: WINC resets made for a failed WINC init (since boot /
+        // STATS:CLEar, not stream START).
+        scpi_printf(context, "WincInitFaultResets=%lu\r\n", (unsigned long)wifi_manager_GetWincInitFaultResets());
         {
             // #1580: STA link-loss episodes (since boot / STATS:CLEar, not
             // stream START); definitions at wifi_manager_sta_link_stats_t.
@@ -11847,8 +11851,11 @@ static const scpi_command_t scpi_commands[] = {
      * documented) against SCPI_NotImplemented, so this costs no new command
      * table entry. Reply is a bare mnemonic -- match it WHOLE, not by prefix:
      *   INIT       WINC bring-up in progress; transient, poll again
-     *   INITFAULT  WINC answers SPI but m2m_wifi_init_start never completed;
-     *              wifi_manager re-queues INIT forever. Does NOT self-clear.
+     *   INITFAULT  WINC answers SPI but m2m_wifi_init_start never completed.
+     *              #1602: the firmware now resets the WINC and retries with a
+     *              backoff (2 s doubling to 60 s), so between retries this can
+     *              read DISABLED or INIT; it clears only when an init succeeds.
+     *              STATS? WincInitFaultResets counts the resets.
      *   NOLINK     radio up; STA not associated, or the soft-AP never started
      *   APIDLE     soft-AP up and BEACONING with nobody on it -- no station
      *              associated and no TCP client

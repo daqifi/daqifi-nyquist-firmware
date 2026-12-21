@@ -566,6 +566,16 @@ extern "C" {
     void wifi_manager_ClearWincZeroGrantStats(void);
 
     /**
+     * @brief #1602: WINC resets made because a WINC init failed and latched
+     * the driver in an error state, since boot or the last STATS:CLEar.
+     * WincInitFaultResets in SYST:STR:STATS?.
+     */
+    uint32_t wifi_manager_GetWincInitFaultResets(void);
+
+    /** @brief #1602: zero the counter above (STATS:CLEar). */
+    void wifi_manager_ClearWincInitFaultResets(void);
+
+    /**
      * @brief #1580: STA link-loss counters, since boot or the last
      * STATS:CLEar (not zeroed at stream START).  A disconnect is the WINC
      * ending an established link (one that got a DHCP lease) outside an

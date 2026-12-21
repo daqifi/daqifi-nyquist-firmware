@@ -24,6 +24,11 @@
  * asserted as: the deferred-INIT deadline is disarmed and no INIT is queued.
  * ProcessState's deferred INIT fires only while gWifiReinitDeadlineTick is
  * nonzero, and nothing else in these sequences queues INIT.
+ *
+ * #1602: MaybeResetWincForInitFault() -- the escalation for a WINC init that
+ * latched the driver in an error state -- is spliced too, with
+ * ArmHardResetForLocked() (its backoff) and WincInitFaultEpisodeEndLocked().
+ * The driver's status is gDrvStatus behind a stubbed WDRV_WINC_Status().
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -43,7 +48,8 @@ static unsigned gCritEntries;
 #define taskENTER_CRITICAL() (gCritical++, gCritEntries++)
 #define taskEXIT_CRITICAL()  (gCritical--)
 #define LOG_I(...) ((void)0)
-#define LOG_E(...) ((void)0)
+static unsigned gLogE;
+#define LOG_E(...) (gLogE++)
 
 typedef enum { WIFI_MANAGER_EVENT_INIT, WIFI_MANAGER_EVENT_DEINIT } wifi_manager_event_t;
 static unsigned gInits, gDeinits;
@@ -53,7 +59,8 @@ static bool SendEvent(wifi_manager_event_t e)
     return true;
 }
 static void InvalidateStaLinkState(void) {}
-static bool IsWithinApplyTeardownWindow(void) { return false; }
+static bool gTeardownWindow;
+static bool IsWithinApplyTeardownWindow(void) { return gTeardownWindow; }
 
 static uint32_t gHifRequests;
 uint32_t hif_rx_reset_requests(void) { return gHifRequests; }
@@ -113,6 +120,28 @@ void Iperf2_Stop(void);
 static void MaybeAutoReset(void);
 bool wifi_manager_HardReset(void);
 
+/* #1602: the WINC driver's side, and the escalation's state. */
+typedef enum {
+    SYS_STATUS_ERROR_EXTENDED = -10,
+    SYS_STATUS_ERROR = -1,
+    SYS_STATUS_UNINITIALIZED = 0,
+    SYS_STATUS_BUSY = 1,
+    SYS_STATUS_READY = 2,
+} SYS_STATUS;
+typedef uintptr_t SYS_MODULE_OBJ;
+#define SYS_MODULE_OBJ_INVALID ((SYS_MODULE_OBJ)-1)
+static struct { SYS_MODULE_OBJ drvWifiWinc; } sysObj;
+static SYS_STATUS gDrvStatus;
+static SYS_STATUS WDRV_WINC_Status(SYS_MODULE_OBJ o)
+{
+    return o == SYS_MODULE_OBJ_INVALID ? SYS_STATUS_ERROR : gDrvStatus;
+}
+static bool gWincInitFaultEpisode;
+static uint32_t gWincInitFaultBackoffMs;
+static volatile uint32_t gWincInitFaultResets;
+static bool ArmHardResetForLocked(uint32_t delayMs);
+static void WincInitFaultEpisodeEndLocked(void);
+
 #include "gen_881_wifi_reset.h"
 
 /* ---- helpers ---------------------------------------------------------- */
@@ -128,6 +157,8 @@ static void wifi_up(void)
     gCtx.mode = IPERF2_MODE_IDLE;
     gAutoResetOnStop = true;
     gPreemptPowerOff = 0;
+    gTeardownWindow = false;
+    gLogE = 0;
 }
 
 static int reset_armed(void) { return gWifiReinitDeadlineTick != 0; }
@@ -503,6 +534,215 @@ TEST(deinit_takes_a_pending_send_side_reason)
     ASSERT_TRUE(gHifWhy == NULL);
 }
 
+/* ---- MaybeResetWincForInitFault (#1602) ------------------------------ */
+
+/* WiFi up, the driver latched in an error state, no episode open. */
+static void latched(void)
+{
+    wifi_up();
+    sysObj.drvWifiWinc = 1;
+    gDrvStatus = SYS_STATUS_ERROR;
+    gWincInitFaultEpisode = false;
+    gWincInitFaultBackoffMs = 0;
+    gWincInitFaultResets = 0;
+}
+
+/* What ProcessState's deferred INIT does when the deadline expires. */
+static void deferred_init_fires(void)
+{
+    gNow = gWifiReinitDeadlineTick;
+    gWifiReinitDeadlineTick = 0;
+    gSettings.isEnabled = 1;
+}
+
+static void assert_nothing_done(void)
+{
+    ASSERT_EQ(gDeinits, 0);
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_EQ(gWincInitFaultResets, 0);
+    ASSERT_EQ(gWincInitFaultEpisode, false);
+    ASSERT_EQ(gCritical, 0);
+}
+
+/* The defect: a latched driver gets ONE DEINIT, the deferred INIT is armed
+ * for the minimum backoff, and no INIT is queued (it would race the DEINIT). */
+TEST(a_latched_driver_error_queues_one_deinit)
+{
+    latched();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gDeinits, 1);
+    ASSERT_EQ(gInits, 0);
+    ASSERT_EQ(gWifiReinitDeadlineTick, gNow + WINC_INIT_FAULT_BACKOFF_MIN_MS);
+    ASSERT_EQ(gSettings.isEnabled, 0);
+    ASSERT_EQ(gWincInitFaultResets, 1);
+    ASSERT_EQ(gWincInitFaultEpisode, true);
+    ASSERT_EQ(gCritical, 0);
+}
+
+/* Every negative status is a latch, not just SYS_STATUS_ERROR. */
+TEST(an_extended_error_status_is_a_latch_too)
+{
+    latched();
+    gDrvStatus = SYS_STATUS_ERROR_EXTENDED;
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gDeinits, 1);
+}
+
+/* Each failed retry doubles the delay: 2, 4, 8, 16, 32, then 60 s, capped. */
+TEST(the_backoff_doubles_to_a_60_s_cap)
+{
+    static const uint32_t want[] = { 2000u, 4000u, 8000u, 16000u, 32000u,
+                                     60000u, 60000u, 60000u };
+    unsigned i;
+    latched();
+    for (i = 0; i < sizeof want / sizeof want[0]; i++) {
+        ASSERT_TRUE(MaybeResetWincForInitFault());
+        ASSERT_EQ(gWifiReinitDeadlineTick - gNow, want[i]);
+        deferred_init_fires();      /* ... and the init fails again */
+    }
+    ASSERT_EQ(gDeinits, 8);
+    ASSERT_EQ(gWincInitFaultResets, 8);
+}
+
+/* A successful init (or a user's off, or an APPLY) ends the episode, and the
+ * next one starts from the minimum again. */
+TEST(an_ended_episode_restarts_the_backoff)
+{
+    latched();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    deferred_init_fires();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gWifiReinitDeadlineTick - gNow, 4000u);
+    deferred_init_fires();
+    WincInitFaultEpisodeEndLocked();        /* the init succeeded */
+    ASSERT_EQ(gWincInitFaultEpisode, false);
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gWifiReinitDeadlineTick - gNow, 2000u);
+    ASSERT_EQ(gWincInitFaultResets, 3);     /* the counter is not reset */
+}
+
+/* Logged once per episode, not once per retry. */
+TEST(the_failure_is_logged_once_per_episode)
+{
+    latched();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gLogE, 1);
+    deferred_init_fires();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    deferred_init_fires();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gLogE, 1);
+    deferred_init_fires();
+    WincInitFaultEpisodeEndLocked();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gLogE, 2);
+}
+
+/* An init still in progress is not a fault. */
+TEST(a_busy_or_uninitialised_driver_is_left_alone)
+{
+    latched();
+    gDrvStatus = SYS_STATUS_BUSY;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    gDrvStatus = SYS_STATUS_UNINITIALIZED;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    gDrvStatus = SYS_STATUS_READY;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    assert_nothing_done();
+}
+
+/* No driver object: the status call reports an error for it, but that is not
+ * a latched driver (REINIT parks an invalid object on a healthy board). */
+TEST(an_invalid_driver_object_is_left_alone)
+{
+    latched();
+    sysObj.drvWifiWinc = SYS_MODULE_OBJ_INVALID;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    assert_nothing_done();
+}
+
+/* Not inside an APPLY: the caller keeps re-queueing INIT and tries again once
+ * the gate drops. */
+TEST(no_reset_inside_an_apply)
+{
+    latched();
+    gApplyInProgress = true;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    assert_nothing_done();
+    gApplyInProgress = false;
+    gTeardownWindow = true;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    assert_nothing_done();
+    gTeardownWindow = false;
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_EQ(gDeinits, 1);
+}
+
+/* WiFi off by request: refused, nothing re-enables it. */
+TEST(no_reset_while_wifi_is_disabled)
+{
+    latched();
+    gSettings.isEnabled = 0;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    assert_nothing_done();
+}
+
+TEST(no_reset_while_the_winc_is_powered_off)
+{
+    latched();
+    gWincDeepPowerOff = true;
+    ASSERT_FALSE(MaybeResetWincForInitFault());
+    assert_nothing_done();
+}
+
+/* A reset already armed (any cause): drop this INIT -- the armed reset's
+ * deferred INIT re-enters -- and arm nothing more. */
+TEST(a_reset_in_flight_is_not_doubled)
+{
+    latched();
+    gHifRequests++;
+    MaybeResetWincForRxDone();              /* armed, DEINIT queued */
+    ASSERT_EQ(gDeinits, 1);
+    {
+        const TickType_t deadline = gWifiReinitDeadlineTick;
+        ASSERT_TRUE(MaybeResetWincForInitFault());
+        ASSERT_EQ(gDeinits, 1);
+        ASSERT_EQ(gWifiReinitDeadlineTick, deadline);
+        ASSERT_EQ(gWincInitFaultResets, 0);
+        ASSERT_EQ(gWincInitFaultEpisode, false);
+    }
+}
+
+/* LAN:POWer 0 during an episode: the pending reset is cancelled, the episode
+ * ends, and a latched driver seen afterwards is not reset. */
+TEST(power_off_ends_an_episode_and_stays_off)
+{
+    latched();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    deferred_init_fires();
+    ASSERT_TRUE(MaybeResetWincForInitFault());
+    ASSERT_TRUE(wifi_manager_PowerOff());
+    ASSERT_EQ(gWincInitFaultEpisode, false);
+    ASSERT_EQ(gWincInitFaultBackoffMs, 0);
+    assert_wifi_stays_off();
+    {
+        const unsigned deinits = gDeinits;
+        ASSERT_FALSE(MaybeResetWincForInitFault());
+        ASSERT_EQ(gDeinits, deinits);
+        assert_wifi_stays_off();
+    }
+}
+
+/* The other callers keep their 2 s. */
+TEST(other_resets_keep_their_2_s_delay)
+{
+    latched();
+    ASSERT_TRUE(MaybeResetWincForInitFault());   /* backoff now 4 s */
+    deferred_init_fires();
+    ASSERT_TRUE(wifi_manager_HardReset());
+    ASSERT_EQ(gWifiReinitDeadlineTick - gNow, 2000u);
+}
+
 int main(void)
 {
     printf("#881 WINC resets vs. an explicit power-off\n");
@@ -533,5 +773,18 @@ int main(void)
     RUN(zero_grant_reset_waits_out_an_apply);
     RUN(send_side_reason_is_taken_whether_or_not_served);
     RUN(deinit_takes_a_pending_send_side_reason);
+    RUN(a_latched_driver_error_queues_one_deinit);
+    RUN(an_extended_error_status_is_a_latch_too);
+    RUN(the_backoff_doubles_to_a_60_s_cap);
+    RUN(an_ended_episode_restarts_the_backoff);
+    RUN(the_failure_is_logged_once_per_episode);
+    RUN(a_busy_or_uninitialised_driver_is_left_alone);
+    RUN(an_invalid_driver_object_is_left_alone);
+    RUN(no_reset_inside_an_apply);
+    RUN(no_reset_while_wifi_is_disabled);
+    RUN(no_reset_while_the_winc_is_powered_off);
+    RUN(a_reset_in_flight_is_not_doubled);
+    RUN(power_off_ends_an_episode_and_stays_off);
+    RUN(other_resets_keep_their_2_s_delay);
     return TEST_SUMMARY();
 }

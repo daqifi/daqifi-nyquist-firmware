@@ -735,11 +735,15 @@ scpi_result_t SCPI_LANBssidGet(scpi_t * context) {
  *                  the state is assigned before the firmware-version read, so
  *                  a blank or mismatched WINC leaves START behind while the
  *                  driver latches the error.
- *              Either way the chip answers SPI, m2m_wifi_init_start never
- *              completed, and wifi_manager re-queues its INIT event roughly
- *              every 10 ms for as long as the board is powered without ever
- *              starting AP or STA. This does NOT self-clear -- treat it as
- *              "the module is down" and reset/reflash.
+ *              Either way the chip answers SPI and m2m_wifi_init_start never
+ *              completed. #1602: wifi_manager no longer re-queues INIT for as
+ *              long as the board is powered; it resets the WINC and retries,
+ *              the delay doubling from 2 s to 60 s, until an init succeeds.
+ *              During each reset this reads DISABLED (the reset holds WiFi
+ *              off) and during each retry INIT, so a sample that misses
+ *              INITFAULT proves nothing; SYST:STR:STATS? WincInitFaultResets
+ *              counts the resets. A module that never initialises (blank or
+ *              mismatched WINC firmware) keeps failing: reflash it.
  *              The module-object validity requirement is not a detail: the
  *              status call reports an error for an INVALID object too, and
  *              REINIT and the FW-update teardown both park one briefly on a

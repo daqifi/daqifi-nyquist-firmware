@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""#1602 wiring pins: the INIT case must USE the failed-init escalation.
+
+test_881_wifi_reset.c drives the real MaybeResetWincForInitFault(), and
+test_1580_update_rollback.c the real wifi_manager_UpdateNetworkSettings(). They
+cannot see MainState's INIT case (wifi_manager.c does not build on the host),
+which is where the escalation must be called and where a successful init must
+end the episode. This reads the real source, comments stripped:
+
+  W1  MainState's INIT case, in its not-READY branch, calls
+      MaybeResetWincForInitFault() and breaks when it returns true, BEFORE the
+      branch re-queues INIT. (Queueing INIT after an armed reset would race
+      the DEINIT; not calling it at all is the #1602 defect.)
+  W2  the same case, past that branch (an init that reached READY), ends the
+      episode: WincInitFaultEpisodeEndLocked() inside one
+      taskENTER_CRITICAL/taskEXIT_CRITICAL pair.
+  W3  wifi_manager_Deinit() ends the episode inside its critical section.
+  W4  WincInitFaultEpisodeEndLocked() has exactly three callers (W2, W3 and
+      wifi_manager_UpdateNetworkSettings) and MaybeResetWincForInitFault()
+      exactly one (W1): a new caller is a new path that needs its own review.
+  W5  SYST:STR:STATS? prints WincInitFaultResets from
+      wifi_manager_GetWincInitFaultResets(), and STATS:CLEar calls
+      wifi_manager_ClearWincInitFaultResets().
+
+--self-test first checks the UNMUTATED source passes (the control), then runs
+every pin against mutated copies, each of which must fail.
+"""
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+WM = REPO / 'firmware/src/services/wifi_services/wifi_manager.c'
+SI = REPO / 'firmware/src/services/SCPI/SCPIInterface.c'
+
+ESC = 'MaybeResetWincForInitFault'
+END = 'WincInitFaultEpisodeEndLocked'
+
+
+def strip_comments(text):
+    text = re.sub(r'/\*.*?\*/', lambda m: re.sub(r'[^\n]', ' ', m.group(0)),
+                  text, flags=re.S)
+    return re.sub(r'//[^\n]*', '', text)
+
+
+def block(text, start):
+    """The brace block that opens at the first '{' at or after start."""
+    j = text.index('{', start)
+    depth = 0
+    for k in range(j, len(text)):
+        if text[k] == '{':
+            depth += 1
+        elif text[k] == '}':
+            depth -= 1
+            if depth == 0:
+                return j, k + 1
+    return None
+
+
+def body(text, signature):
+    i = text.find(signature)
+    if i < 0:
+        return None
+    span = block(text, i)
+    return text[span[0]:span[1]] if span else None
+
+
+def crit_holds(region, call):
+    """True if some ENTER..EXIT critical pair in region contains call()."""
+    for m in re.finditer(r'taskENTER_CRITICAL\(\);(.*?)taskEXIT_CRITICAL\(\);',
+                         region, flags=re.S):
+        if re.search(r'\b%s\(\)\s*;' % call, m.group(1)):
+            return True
+    return False
+
+
+def problems(wm_raw, si_raw):
+    wm = strip_comments(wm_raw)
+    si = strip_comments(si_raw)
+    out = []
+
+    # W1/W2 -- the INIT case of MainState
+    main = body(wm, 'static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * const pInstance, uint16_t event) {')
+    if main is None:
+        return ['MainState not found']
+    ci = main.find('case WIFI_MANAGER_EVENT_INIT:')
+    if ci < 0:
+        return ['MainState: case WIFI_MANAGER_EVENT_INIT not found']
+    nxt = re.search(r'\n\s*case WIFI_MANAGER_EVENT_\w+:', main[ci + 1:])
+    case = main[ci:ci + 1 + nxt.start()] if nxt else main[ci:]
+    bi = case.find('if (wincStatus != SYS_STATUS_READY) {')
+    if bi < 0:
+        out.append('W1: the INIT case has no "if (wincStatus != SYS_STATUS_READY)" branch')
+    else:
+        span = block(case, bi)
+        branch = case[span[0]:span[1]]
+        after = case[span[1]:]
+        m = re.search(r'if\s*\(\s*%s\(\)\s*\)\s*\{\s*break;\s*\}' % ESC, branch)
+        q = list(re.finditer(r'SendEvent\(WIFI_MANAGER_EVENT_INIT\);', branch))
+        if m is None:
+            out.append('W1: the not-READY branch does not "if (%s()) { break; }"' % ESC)
+        elif not q:
+            out.append('W1: the not-READY branch no longer re-queues INIT at all')
+        elif m.start() > q[-1].start():
+            out.append('W1: %s() is called after the branch re-queues INIT' % ESC)
+        if not crit_holds(after, END):
+            out.append('W2: an init that reached READY does not end the episode '
+                       'inside a critical section')
+
+    # W3 -- Deinit
+    deinit = body(wm, 'bool wifi_manager_Deinit() {')
+    if deinit is None:
+        out.append('W3: wifi_manager_Deinit not found')
+    elif not crit_holds(deinit, END):
+        out.append('W3: wifi_manager_Deinit does not end the episode inside its '
+                   'critical section')
+
+    # W4 -- caller census
+    ends = len(re.findall(r'\b%s\(\)\s*;' % END, wm))
+    escs = len(re.findall(r'\b%s\(\)' % ESC, wm))   # (void) decls do not match
+    upd = body(wm, 'bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {')
+    if ends != 3:
+        out.append('W4: %s() has %d callers, want 3' % (END, ends))
+    if upd is None or not crit_holds(upd, END):
+        out.append('W4: wifi_manager_UpdateNetworkSettings does not end the '
+                   'episode inside a critical section')
+    if escs != 1:
+        out.append('W4: %s() has %d callers, want 1' % (ESC, escs))
+
+    # W5 -- STATS? and STATS:CLEar
+    stats = body(si, 'scpi_result_t SCPI_GetStreamStats(scpi_t * context) {')
+    clear = body(si, 'static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {')
+    if stats is None or not re.search(
+            r'"WincInitFaultResets=%lu\\r\\n",\s*\(unsigned long\)'
+            r'wifi_manager_GetWincInitFaultResets\(\)', stats):
+        out.append('W5: SYST:STR:STATS? does not print WincInitFaultResets')
+    if clear is None or 'wifi_manager_ClearWincInitFaultResets();' not in clear:
+        out.append('W5: STATS:CLEar does not clear WincInitFaultResets')
+    return out
+
+
+def mutants(wm, si):
+    """(name, wm, si) -- each must produce at least one problem."""
+    def m(name, old, new, which='wm', count=1):
+        src = wm if which == 'wm' else si
+        assert src.count(old) >= 1, 'mutant %s: anchor missing' % name
+        mut = src.replace(old, new, count)
+        return (name, mut, si) if which == 'wm' else (name, wm, mut)
+
+    # read_text() translates CRLF, so both sources are LF here.
+    nl = '\n'
+    esc_call = ('                    if (MaybeResetWincForInitFault()) {' + nl +
+                '                        break;' + nl +
+                '                    }' + nl)
+    requeue = ('                    SendEvent(WIFI_MANAGER_EVENT_INIT);' + nl +
+               '                    break;' + nl + '                }')
+    late = wm.replace(esc_call, '', 1).replace(
+        requeue, '                    SendEvent(WIFI_MANAGER_EVENT_INIT);' + nl +
+        esc_call + '                    break;' + nl + '                }', 1)
+    return [
+        m('W1 escalation dropped', esc_call, ''),
+        m('W1 escalation without its break', esc_call,
+          esc_call.replace('break;', ';')),
+        ('W1 escalation after the re-queue', late, si),
+        m('W2 success does not end the episode',
+          '                    WincInitFaultEpisodeEndLocked();' + nl +
+          '                    taskEXIT_CRITICAL();' + nl +
+          '                    if (wasFault) {',
+          '                    taskEXIT_CRITICAL();' + nl +
+          '                    if (wasFault) {'),
+        m('W2 success ends it outside the critical section',
+          '                    taskENTER_CRITICAL();' + nl +
+          '                    wasFault = gWincInitFaultEpisode;' + nl +
+          '                    WincInitFaultEpisodeEndLocked();' + nl +
+          '                    taskEXIT_CRITICAL();',
+          '                    taskENTER_CRITICAL();' + nl +
+          '                    wasFault = gWincInitFaultEpisode;' + nl +
+          '                    taskEXIT_CRITICAL();' + nl +
+          '                    WincInitFaultEpisodeEndLocked();'),
+        m('W3 Deinit does not end the episode',
+          '    WincInitFaultEpisodeEndLocked();' + nl +
+          '    // Explicit teardown', '    // Explicit teardown'),
+        m('W4 a fourth caller',
+          'uint32_t wifi_manager_GetWincInitFaultResets(void) {' + nl,
+          'uint32_t wifi_manager_GetWincInitFaultResets(void) {' + nl +
+          '    WincInitFaultEpisodeEndLocked();' + nl),
+        m('W4 a second escalation caller',
+          'uint32_t wifi_manager_GetWincInitFaultResets(void) {' + nl,
+          'uint32_t wifi_manager_GetWincInitFaultResets(void) {' + nl +
+          '    (void)MaybeResetWincForInitFault();' + nl),
+        m('W5 STATS? drops the field', '"WincInitFaultResets=%lu\\r\\n"',
+          '"WincInitFaultResetz=%lu\\r\\n"', 'si'),
+        m('W5 STATS:CLEar drops the clear',
+          '    wifi_manager_ClearWincInitFaultResets();', '', 'si'),
+    ]
+
+
+def main():
+    wm = WM.read_text(encoding='utf-8')
+    si = SI.read_text(encoding='utf-8')
+    if '--self-test' in sys.argv:
+        base = problems(wm, si)
+        if base:
+            print('CONTROL FAILED (unmutated source):')
+            for p in base:
+                print('  ' + p)
+            return 1
+        bad = 0
+        for name, mwm, msi in mutants(wm, si):
+            if mwm == wm and msi == si:
+                print('MUTANT INERT (no change): ' + name)
+                bad += 1
+                continue
+            if not problems(mwm, msi):
+                print('MUTANT SURVIVED: ' + name)
+                bad += 1
+        n = len(mutants(wm, si))
+        print('self-test: control passes, %d/%d mutants killed' % (n - bad, n))
+        return 1 if bad else 0
+    out = problems(wm, si)
+    for p in out:
+        print('FAIL ' + p)
+    if not out:
+        print('check_1602_init_fault_wiring: W1-W5 OK')
+    return 1 if out else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
