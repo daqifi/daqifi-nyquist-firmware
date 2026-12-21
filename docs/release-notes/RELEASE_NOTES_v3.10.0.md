@@ -137,7 +137,7 @@ Each of these used to be accepted, partly applied, or answered with stale data.
   - **SD operations are refused** (#1439, PR #1475). In particular, an SD command sent at once after `SYSTem:POWer:STATe 1` now gets `-200` instead of an empty answer, because the power setter is asynchronous. **Poll `SYSTem:POWer:STATe?` for 1 first.**
   - **`MEASure:VOLTage:DC? <ch>` answers `-200`**, with the reason in `SYSTem:LOG?`. The whole-list form answers `9.91E+37`, SCPI's not-a-number, for an enabled input (PR #1563).
   - **Health readings in standby** come from a fresh reading by the power task (#1485, PR #1499). `SYSTem:DIAGnostic:ADC?` reports `STALE=1` once its snapshot is old (PR #1493).
-- **`MEASure:VOLTage:DC?` reports an enabled channel that has never converted since boot as `9.91E+37`** instead of `0` (#1443, PR #1447). A disabled channel still reads `0`.
+- **`MEASure:VOLTage:DC?` reports an enabled channel that has never converted since boot as `9.91E+37`** instead of `0` (PR #1447). A disabled channel still reads `0`. This and PR #1444 below improve #1443, which remains open.
 - **Channel masks** (`-222`, nothing staged):
   - `CONF:ADC:SINGleend <mask>` refuses a mask that is negative or has a bit its query cannot report (#1434, PR #1438);
   - the channel-enable mask is refused the same way (#1427, PR #1431).
@@ -220,7 +220,7 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 - **A client that resets mid-batch frees the single TCP slot** instead of holding it for the 300 s idle timeout (PR #1406). The PR notes the hold can still happen when the reset coincides with an SD benchmark's SPI hold.
 - **`SYSTem:STReam:WIFI:FINd?`:**
   - its stream goes only to the TCP client that issued it (#1492, PR #1513);
-  - it refuses out-of-range rates and a missing TCP client (#939, PR #1341);
+  - it refuses out-of-range rates and a missing TCP client (PR #1341); #939 remains open (see Known issues);
   - it never scores a zero-sample step clean (#1339, PR #1340).
 - **The default name is reported as the suffixed one the module will use** (#1351, PR #1435). Before the MAC suffix is known, `LAN:SSID?` and `SYSInfoPB?` field 58 report an empty SSID instead of the bare `DAQiFi` (#1266, PR #1288).
 - **`LAN:LOAD 1` and `LAN:FACRESET 1` update the runtime settings copy** that the getters, `APPLY` and `SAVE` use (#1347, PR #1348).
@@ -250,7 +250,7 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Calibration, ADC, DIO and power
 
-- **Idle conversions are re-armed** once the last one has completed (#1443, PR #1444).
+- **Idle conversions are re-armed** once the last one has completed, so idle `MEASure:VOLTage:DC?` reads no longer freeze (PR #1444). This improves #1443, which remains open.
 - **PWM outputs do exactly what was set** (PR #1545). From the PR:
   - a PWM frequency in the MHz range could stop the whole board, even with the PWM off;
   - every PWM frequency was slightly low, because each period was one timer tick long (1 kHz came out as 999.68 Hz at a 100 MHz peripheral clock, and is now 1000.00 Hz), so every PWM output changes a little;
@@ -351,6 +351,9 @@ These issues are open at the time of writing.
 - **#1433: a chip-side remainder of the socket-number adoption** (#1428): a re-arm the WINC task services before it learns of the reused number still carries the old session.
 - **#1530: START is refused after 5 s on a card with many recording folders,** though the card has room.
 - **#1534: `SD:FILE` can change the name of a recording that has just started** (found by reading the source, not reproduced).
+- **#1464: a board can drop to standby, with its stream rate reset, or its USB session can stop accepting commands, when the host PC sleeps for a few seconds.** No root cause is known. Keep the host PC awake during long sessions.
+- **#1449: rarely, the USB session can stop accepting host writes** until the board is rebooted; reopening the port does not bring it back, and `SYSTem:REboot` over WiFi does. It was seen on a bench board that had test leads attached to its USB lines and has not been reproduced without them. The trigger first reported, a write while `SYSTem:STORage:SD:SPACe?` waited in standby, no longer applies in this release: SD commands in standby are refused at once (PR #1475).
+- **#939: `SYSTem:STReam:WIFI:FINd?` can hang if its TCP client disconnects or stops reading during the sweep** (#1342, found by reading the source). A sweep with no client, or above 25000 Hz, is now refused (PR #1341). Keep the client connected and reading until the sweep replies.
 - **#1245: `SYSTem:STReam:THRoughput` over USB after repeated runs** can lose its result block, and host writes then stall. Reboot between long diagnostic sequences.
 - **`SD:PROTect` is opt-in (default 0),** as in 3.9.0.
   - **Without it,** the stray-block overwrite #1217 describes can still happen.
