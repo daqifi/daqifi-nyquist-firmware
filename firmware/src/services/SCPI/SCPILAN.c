@@ -739,8 +739,9 @@ scpi_result_t SCPI_LANBssidGet(scpi_t * context) {
  *              completed. #1602: wifi_manager no longer re-queues INIT for as
  *              long as the board is powered; it resets the WINC and retries,
  *              the delay doubling from 2 s to 60 s, until an init succeeds.
- *              During each reset this reads DISABLED (the reset holds WiFi
- *              off) and during each retry INIT, so a sample that misses
+ *              During each reset it is refused like any LAN getter while
+ *              WiFi is off (-200: the reset holds WiFi off) and during each
+ *              retry it reads INIT, so a sample that misses
  *              INITFAULT proves nothing; SYST:STR:STATS? WincInitFaultResets
  *              counts the resets. A module that never initialises (blank or
  *              mismatched WINC firmware) keeps failing: reflash it.
