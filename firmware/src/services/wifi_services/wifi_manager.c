@@ -283,6 +283,34 @@ static volatile bool gWincDeepPowerOff = false;
 // Read and written only inside critical sections.
 static uint32_t gRxResetHandled = 0;
 
+// #1592: zero-address TX buffer grants. A WINC that has lost its TX buffers
+// answers every request with address 0, and stays so until it is reset; see
+// MaybeResetWincForZeroGrants(). The counts below are since boot or the last
+// STATS:CLEar (the HIF's own total is never cleared, so a base is kept).
+// Written on app_WifiTask; read by the SCPI tasks (aligned 32-bit).
+// The backstop's window (see MaybeResetWincForZeroGrants()): over the last
+// WINDOW_MS, at least MIN grants of address 0, at least PERCENT of all
+// grants, and the newest under FRESH_MS old.
+#define WINC_ZERO_GRANT_WINDOW_MS  5000U
+#define WINC_ZERO_GRANT_SLOT_MS    500U    // the window slides in these steps
+#define WINC_ZERO_GRANT_MIN        100U
+#define WINC_ZERO_GRANT_PERCENT    95U
+#define WINC_ZERO_GRANT_FRESH_MS   1000U
+#define WINC_ZERO_GRANT_SNAPS      (WINC_ZERO_GRANT_WINDOW_MS / WINC_ZERO_GRANT_SLOT_MS + 1U)
+// HIF grant totals sampled every SLOT_MS: a ring, oldest first from
+// gZgSnapNext once full. Restarted at a WINC (de)init and after a decision.
+static uint32_t gZgSnapZero[WINC_ZERO_GRANT_SNAPS];
+static uint32_t gZgSnapReal[WINC_ZERO_GRANT_SNAPS];
+static TickType_t gZgSnapTick[WINC_ZERO_GRANT_SNAPS];
+static uint32_t gZgSnapNext;               // where the next sample goes
+static uint32_t gZgSnapCount;              // samples held
+static uint32_t gZgEpoch;                  // HIF (de)init count, last pass
+static uint32_t gZgZeroSeen;               // HIF zero-grant total, last pass
+static TickType_t gZgFreshTick;            // when that total last advanced
+static void ZeroGrantWindowRestart(void);
+static volatile uint32_t gZeroGrantsBase;
+static volatile uint32_t gWincZeroGrantResets;
+
 // #881: outcome of arming a hard reset; see HardResetImpl().
 typedef enum {
     HARD_RESET_QUEUED,       // armed, DEINIT queued
@@ -3045,6 +3073,17 @@ void wifi_manager_BootInit(void) {
     gWifiReinitDeadlineTick = 0;
     gWincDeepPowerOff = false;  // #334 — retained-RAM scrub
     memset(&gStaLink, 0, sizeof(gStaLink));  // #1580
+    {   // #1592 -- retained-RAM scrub; the HIF totals are only ever differenced
+        uint32_t zero, real, epoch;
+        hif_boot_scrub();   // retained counts must not arm the backstop
+        hif_grant_counts(&zero, &real, &epoch);
+        gZeroGrantsBase = zero;
+        gZgEpoch = epoch;
+        gZgZeroSeen = zero;
+        gZgFreshTick = 0;
+        ZeroGrantWindowRestart();
+        gWincZeroGrantResets = 0;
+    }
     gApplyInProgress = false;
     gApplyInProgressDeadlineTick = 0;
     gApplyTeardownStartTick = 0;
@@ -3570,6 +3609,9 @@ bool wifi_manager_Deinit() {
     gStateMachineContext.pWifiSettings->isEnabled = 0;
     // #881: a pending HIF reset request must not re-power the WINC after this.
     gRxResetHandled = hif_rx_reset_requests();
+    // #1592: and its send-side reason goes with it, or a later, unrelated
+    // RX-side reset would be logged with it.
+    (void)hif_take_send_reset_reason();
     // Explicit teardown — release APPLY gate so a follow-up APPLY isn't
     // blocked by the 30 s safety timeout.  Reverse store order (#425).
     gApplyInProgressDeadlineTick = 0;
@@ -3869,6 +3911,7 @@ size_t wifi_manager_WriteToBuffer(const char* pData, size_t len) {
 // -- is refused by ArmHardResetLocked().
 static void MaybeResetWincForRxDone(void) {
     bool doReset = false;
+    const char *why;
     if (hif_rx_reset_requests() == gRxResetHandled) {
         return;
     }
@@ -3884,15 +3927,138 @@ static void MaybeResetWincForRxDone(void) {
         doReset = ArmHardResetLocked();
     }
     taskEXIT_CRITICAL();
+    // #1592: a send-side request carries its reason (the HIF formats nothing;
+    // see hif_take_send_reset_reason()); RX-side ones log at the source. Taken
+    // whether or not this request is served, so it is never logged later
+    // against a different one.
+    why = hif_take_send_reset_reason();
     if (!doReset) {
         return;
     }
     Iperf2_Stop();
+    if (why != NULL) {
+        /* log_budget: max=20 */
+        LOG_E("WiFi: WINC buffer handshake lost (%s); resetting the WINC", why);
+    }
     LOG_I("WiFi: hard reset for the WINC HIF layer (DEINIT -> REINIT in 2 s)");
     InvalidateStaLinkState();
     if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
         LOG_E("WiFi: WINC reset for the HIF layer failed to queue");
     }
+}
+
+// #1592: the backstop. A WINC that answers TX buffer requests with address 0
+// has lost its buffers -- to a host that gave up on a grant, or any cause not
+// yet found -- and nothing short of a reset gives them back: measured, WiFi
+// then stays dead (every send fails, mDNS storms rc=-9) until APPLY.
+//
+// It is judged on a window, not a run: over the last WINC_ZERO_GRANT_WINDOW_MS,
+// at least WINC_ZERO_GRANT_MIN zero grants making up at least
+// WINC_ZERO_GRANT_PERCENT of all grants. A drained WINC still frees the odd
+// buffer -- measured on the bench, ~1 real grant/s among ~165 zero grants/s --
+// so a rule of N in a row restarted at every real grant and fired only on a
+// chance gap (8 resets, 1 miss in 9 runs, #1597). A healthy WINC under load
+// answers 0 only while its buffers are in flight, with real grants between;
+// a client that stops reading produced no zero grants at all (the TCP server
+// caps itself at 4 sends in flight).
+//
+// The newest zero grant must also be under WINC_ZERO_GRANT_FRESH_MS old, so
+// a WINC nobody is sending to is not reset on old evidence; once someone
+// sends, the grants are fresh and the reset follows. (A full window holds
+// at least MIN zero grants, each of which refreshes that time, so a time
+// from before the window restarted can never pass.)
+//
+// Samples are taken every WINC_ZERO_GRANT_SLOT_MS, so the window is between
+// WINDOW_MS and WINDOW_MS + SLOT_MS + one pass of this loop (~5 ms) long. The
+// window restarts at a WINC (de)init -- an APPLY, or any reset -- and after
+// each decision, so a refused reset is not retried every pass and evidence
+// from before a reset is never counted after it. Same rules as
+// MaybeResetWincForRxDone(): not inside an APPLY, only while WiFi is
+// enabled, and a reset already in flight is not re-armed.
+static void ZeroGrantWindowRestart(void) {
+    gZgSnapNext = 0;
+    gZgSnapCount = 0;
+}
+
+static void MaybeResetWincForZeroGrants(void) {
+    uint32_t zero, real, epoch, oldest, newest, dZero, dReal;
+    bool doReset = false;
+    const TickType_t now = xTaskGetTickCount();
+
+    hif_grant_counts(&zero, &real, &epoch);
+    if (epoch != gZgEpoch) {
+        gZgEpoch = epoch;
+        gZgZeroSeen = zero;
+        ZeroGrantWindowRestart();
+    }
+    if (zero != gZgZeroSeen) {
+        gZgZeroSeen = zero;
+        gZgFreshTick = now;
+    }
+    newest = (gZgSnapNext + WINC_ZERO_GRANT_SNAPS - 1U) % WINC_ZERO_GRANT_SNAPS;
+    if (gZgSnapCount == 0U ||
+        (now - gZgSnapTick[newest]) >= pdMS_TO_TICKS(WINC_ZERO_GRANT_SLOT_MS)) {
+        gZgSnapZero[gZgSnapNext] = zero;
+        gZgSnapReal[gZgSnapNext] = real;
+        gZgSnapTick[gZgSnapNext] = now;
+        gZgSnapNext = (gZgSnapNext + 1U) % WINC_ZERO_GRANT_SNAPS;
+        if (gZgSnapCount < WINC_ZERO_GRANT_SNAPS) {
+            gZgSnapCount++;
+        }
+    }
+    oldest = (gZgSnapCount < WINC_ZERO_GRANT_SNAPS) ? 0U : gZgSnapNext;
+    if ((now - gZgSnapTick[oldest]) < pdMS_TO_TICKS(WINC_ZERO_GRANT_WINDOW_MS)) {
+        return;   // the window is not full yet
+    }
+    dZero = zero - gZgSnapZero[oldest];
+    dReal = real - gZgSnapReal[oldest];
+    if (dZero < WINC_ZERO_GRANT_MIN ||
+        (uint64_t)dZero * 100U < (uint64_t)WINC_ZERO_GRANT_PERCENT * ((uint64_t)dZero + dReal) ||
+        (now - gZgFreshTick) >= pdMS_TO_TICKS(WINC_ZERO_GRANT_FRESH_MS)) {
+        return;
+    }
+    if (gApplyInProgress || IsWithinApplyTeardownWindow()) {
+        return;
+    }
+    if (gStateMachineContext.pWifiSettings == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    if (gStateMachineContext.pWifiSettings->isEnabled) {
+        doReset = ArmHardResetLocked();
+    }
+    if (doReset) {
+        gWincZeroGrantResets++;   // RMW; STATS:CLEar writes it from SCPI
+    }
+    taskEXIT_CRITICAL();
+    ZeroGrantWindowRestart();     // decided either way: judge a fresh window
+    if (!doReset) {
+        return;
+    }
+    Iperf2_Stop();
+    LOG_E("WiFi: WINC has no TX buffers (%lu of %lu grants were address 0); resetting the WINC",
+          (unsigned long)dZero, (unsigned long)(dZero + dReal));
+    InvalidateStaLinkState();
+    if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
+        LOG_E("WiFi: WINC reset for the HIF layer failed to queue");
+    }
+}
+
+uint32_t wifi_manager_GetWincZeroGrants(void) {
+    uint32_t zero, real, epoch;
+    hif_grant_counts(&zero, &real, &epoch);
+    return zero - gZeroGrantsBase;
+}
+
+uint32_t wifi_manager_GetWincZeroGrantResets(void) {
+    return gWincZeroGrantResets;
+}
+
+void wifi_manager_ClearWincZeroGrantStats(void) {
+    uint32_t zero, real, epoch;
+    hif_grant_counts(&zero, &real, &epoch);
+    gZeroGrantsBase = zero;
+    gWincZeroGrantResets = 0;
 }
 
 static void MaybeReconcileStaConnected(void) {
@@ -4216,6 +4382,7 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
     // reality.  Runs at most every WIFI_STA_RECONCILE_PERIOD_TICKS.
     MaybeReconcileStaConnected();
     MaybeResetWincForRxDone();
+    MaybeResetWincForZeroGrants();  // #1592
 
     wifi_tcp_server_TransmitBufferedData();
 
