@@ -111,6 +111,7 @@ static int gFailDmaN;                                  /* block write command fa
  * (not executed), 5 internal error; high nibble 1 = DMA busy. */
 static uint32_t gStateAddr; static int gStateN;        /* echo + this state */
 static uint8_t  gStateByte; static int gStateActs, gStateRepeat;
+static int      gStateThenOk;  /* r5: then a 0x00 byte, not 0xFF filler */
 static uint32_t gNoEchoAddr; static int gNoEchoN;      /* no answer at all */
 static int      gNoEchoActs;
 
@@ -149,7 +150,11 @@ bool WDRV_WINC_SPISend(void *p, size_t sz)
         if (quiet) return true;                 /* every read sees 0xFF */
         rspByte(CMD_SINGLE_WRITE);
         if (state < 0) rspByte(0);
-        else { int k; for (k = 0; k < (gStateRepeat ? 12 : 1); k++) rspByte((uint8_t)state); }
+        else {
+            int k;
+            for (k = 0; k < (gStateRepeat ? 12 : 1); k++) rspByte((uint8_t)state);
+            if (gStateThenOk) rspByte(0x00);
+        }
         if (gLoseRspN && addr == gLoseRspAddr) { gLoseRspN--; gFailNextReceive = 1; }
         return true;
     }
@@ -205,8 +210,11 @@ static void setup(unsigned pool)
     gLoseRspN = gFailCmdN = gFailReadN = gFailDmaN = 0;
     gStateN = gNoEchoN = 0;
     gStateActs = gStateRepeat = gNoEchoActs = 0;
+    gStateThenOk = 0;
     gFailNextReceive = 0;
     gDma = IDLE;
+    gu8Crc_off = 0;   /* r5: a test that ran nm_spi_init() left CRC off; the fake
+                       * expects the boot state every other test starts in */
     gResetBase = hif_rx_reset_requests();
 }
 
@@ -460,6 +468,71 @@ TEST(hand_back_internal_error_resets_and_is_not_reported_sent)
     ASSERT_EQ(resets(), 1);
 }
 
+/* #1592 r5: the vendor's response loop reads until some byte is 0x00, so an
+ * error state followed by a 0x00 returned success, and the classifier never
+ * ran. The guide (14.1.2) defines only two response bytes, echo and state, so
+ * nothing settles whether that 0x00 means "busy, then executed". Such a write
+ * is UNKNOWN: not resent, not success, and the WINC is reset. Each case is
+ * run with the WINC acting and not acting, which the host cannot tell apart. */
+static void state_then_ok(uint32_t addr, uint8_t state, int acts)
+{
+    state_fault(addr, 1, state, acts, 0);
+    gStateThenOk = 1;
+}
+
+TEST(request_refused_then_zero_is_unknown_whether_or_not_it_ran)
+{
+    int acts;
+    for (acts = 0; acts <= 1; acts++) {
+        setup(4);
+        ASSERT_EQ(send1(), M2M_SUCCESS);        /* CTRL_4 now holds a stale address */
+        state_then_ok(WIFI_HOST_RCV_CTRL_2, 0x03, acts);
+        ASSERT_TRUE(send1() != M2M_SUCCESS);
+        ASSERT_EQ(gGrants, 1u + (unsigned)acts);  /* asked once, never twice */
+        ASSERT_EQ(gBadCommits, 0);              /* no stale buffer written */
+        ASSERT_EQ(gCommits, 1);                 /* only the first send's */
+        ASSERT_EQ(resets(), 1);
+    }
+}
+
+TEST(hand_back_refused_then_zero_is_unknown_whether_or_not_it_ran)
+{
+    int acts;
+    for (acts = 0; acts <= 1; acts++) {
+        setup(4);
+        state_then_ok(WIFI_HOST_RCV_CTRL_3, 0x01, acts);
+        ASSERT_TRUE(send1() != M2M_SUCCESS);    /* not reported as sent */
+        ASSERT_EQ(gCommits, (unsigned)acts);    /* handed back once at most */
+        ASSERT_EQ(gBadCommits, 0);
+        ASSERT_EQ(resets(), 1);                 /* recovers a buffer not returned */
+    }
+}
+
+/* Internal error 5, then 0x00: also UNKNOWN (it already was when no 0x00
+ * followed). */
+TEST(request_internal_error_then_zero_resets)
+{
+    setup(4);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    state_then_ok(WIFI_HOST_RCV_CTRL_2, 0x05, 0);
+    ASSERT_TRUE(send1() != M2M_SUCCESS);
+    ASSERT_EQ(gBadCommits, 0);
+    ASSERT_EQ(resets(), 1);
+}
+
+/* The control: no error with the DMA busy, then 0x00, is the guide's "no
+ * error" -- a success, polled once, no reset. */
+TEST(request_dma_busy_then_zero_is_success)
+{
+    setup(4);
+    state_then_ok(WIFI_HOST_RCV_CTRL_2, 0x10, 1);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(gGrants, 1);
+    ASSERT_EQ(gCommits, 1);
+    ASSERT_EQ(outstanding(), 0);
+    ASSERT_EQ(resets(), 0);
+}
+
 /* .bss is not zeroed on every reset (#409): boot must clear the retained
  * grant counts (wifi_manager's backstop differences them),
  * and a retained reset reason, or a later reset would be logged with it. */
@@ -609,6 +682,57 @@ TEST(winc_init_disarms_the_faults)
     (void)nm_spi_init();             /* WINC (re)init clears kind 1 */
     ASSERT_EQ(s_u32FaultRspCount, 0);
 }
+
+/* #1592 r5: a WINC re-init clears the armed count, so "0 unused" cannot tell
+ * consumed from cleared. The report counts consumption, which only an arm
+ * resets, and the driver re-inits since the arm. */
+TEST(fault_report_counts_consumption_that_a_reinit_does_not_clear)
+{
+    uint32_t used, reinit;
+    setup(4);
+    hif_fault_arm(1, 10);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    hif_fault_report(&used, &reinit);
+    ASSERT_EQ(used, 2);
+    ASSERT_EQ(reinit, 0);
+    (void)nm_spi_init();             /* clears the armed count ... */
+    hif_init(NULL);
+    hif_fault_report(&used, &reinit);
+    ASSERT_EQ(used, 2);              /* ... never the consumed one */
+    ASSERT_EQ(reinit, 2);
+    ASSERT_EQ(hif_fault_arm(0, 0), 0);   /* "unused" alone reads as all 10 used */
+    hif_fault_report(&used, &reinit);
+    ASSERT_EQ(used, 0);              /* the arm resets both */
+    ASSERT_EQ(reinit, 0);
+}
+
+TEST(fault_report_counts_kind_2_and_a_deinit)
+{
+    uint32_t used, reinit;
+    setup(4);
+    hif_fault_arm(2, 3);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    hif_deinit(NULL);
+    hif_fault_report(&used, &reinit);
+    ASSERT_EQ(used, 2);
+    ASSERT_EQ(reinit, 1);
+}
+
+/* Retained RAM (#409) must not pass for a report: nothing before the first
+ * arm after boot. */
+TEST(fault_report_is_zero_until_armed_after_boot)
+{
+    uint32_t used, reinit;
+    setup(4);
+    hif_fault_arm(2, 3);
+    ASSERT_EQ(send1(), M2M_SUCCESS);
+    hif_boot_scrub();
+    hif_fault_report(&used, &reinit);
+    ASSERT_EQ(used, 0);
+    ASSERT_EQ(reinit, 0);
+}
 #endif
 
 int main(void)
@@ -637,6 +761,10 @@ int main(void)
     RUN(refused_hand_back_is_handed_back_again);
     RUN(unanswered_hand_back_resets_and_is_not_reported_sent);
     RUN(hand_back_internal_error_resets_and_is_not_reported_sent);
+    RUN(request_refused_then_zero_is_unknown_whether_or_not_it_ran);
+    RUN(hand_back_refused_then_zero_is_unknown_whether_or_not_it_ran);
+    RUN(request_internal_error_then_zero_resets);
+    RUN(request_dma_busy_then_zero_is_success);
     RUN(boot_scrub_clears_retained_counts_and_reset_reason);
 #if !defined(TEST1592_OLD_SOURCE) && !defined(TEST1592_R1_SOURCE)
     RUN(winc_init_and_deinit_drop_a_send_side_reason);
@@ -646,6 +774,9 @@ int main(void)
     RUN(fault_kind_2_leaks_one_buffer_per_use);
     RUN(rearming_reports_unused_injections);
     RUN(winc_init_disarms_the_faults);
+    RUN(fault_report_counts_consumption_that_a_reinit_does_not_clear);
+    RUN(fault_report_counts_kind_2_and_a_deinit);
+    RUN(fault_report_is_zero_until_armed_after_boot);
 #endif
     return TEST_SUMMARY();
 }

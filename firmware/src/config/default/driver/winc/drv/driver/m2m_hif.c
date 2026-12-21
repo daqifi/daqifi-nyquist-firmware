@@ -143,8 +143,14 @@ const char *hif_take_send_reset_reason(void)
  * reset (#409), and retained counts must not reach wifi_manager's backstop
  * (it only differences them, but a stale value is still noise). Pre-scheduler only:
  * wifi_manager_BootInit(). */
+#if HOOK_WINC_FAULT()
+static uint8_t s_u8FaultArmed;   /* r5: the hook armed since boot */
+#endif
 void hif_boot_scrub(void)
 {
+#if HOOK_WINC_FAULT()
+    s_u8FaultArmed = 0;
+#endif
     s_u32ZeroGrants = 0;
     s_u32RealGrants = 0;
     s_u32HifEpoch = 0;
@@ -166,14 +172,39 @@ void hif_grant_counts(uint32_t *pu32Zero, uint32_t *pu32Real, uint32_t *pu32Epoc
  * by hif_send(); a lost update between the two only miscounts the hook.
  * Cleared by hif_init()/hif_deinit(). */
 static volatile uint32_t s_u32FaultDupReq;
+/* #1592 r5: what the hook consumed since its last arm, which only an arm
+ * resets (a WINC re-init clears the armed count, never this), and how many
+ * driver (re)initialisations happened since that arm -- so a bench test
+ * measures consumption instead of inferring it from what was left unused.
+ * Reported only once armed since boot (s_u8FaultArmed, scrubbed at boot). */
+static volatile uint32_t s_u32FaultDupUsed;
+static uint32_t s_u32FaultArmEpoch, s_u32FaultArmSpiInits;
 
 uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n)
 {
+    uint32_t used;
     uint32_t unused = nm_spi_fault_lose_write_rsp(WIFI_HOST_RCV_CTRL_2, (u8Kind == 1U) ? n : 0U);
 
     unused += s_u32FaultDupReq;
     s_u32FaultDupReq = (u8Kind == 2U) ? n : 0U;
+    s_u32FaultDupUsed = 0;
+    s_u32FaultArmEpoch = s_u32HifEpoch;
+    nm_spi_fault_counts(&used, &s_u32FaultArmSpiInits);
+    s_u8FaultArmed = 1;
     return unused;
+}
+
+void hif_fault_report(uint32_t *pu32Used, uint32_t *pu32Reinit)
+{
+    uint32_t rspUsed, spiInits;
+
+    *pu32Used = 0U;
+    *pu32Reinit = 0U;
+    if (!s_u8FaultArmed)
+        return;
+    nm_spi_fault_counts(&rspUsed, &spiInits);
+    *pu32Used = rspUsed + s_u32FaultDupUsed;
+    *pu32Reinit = (s_u32HifEpoch - s_u32FaultArmEpoch) + (spiInits - s_u32FaultArmSpiInits);
 }
 
 static void hif_fault_dup_request(void)
@@ -184,6 +215,7 @@ static void hif_fault_dup_request(void)
     if (s_u32FaultDupReq == 0U)
         return;
     s_u32FaultDupReq--;
+    s_u32FaultDupUsed++;
     for (cnt = 0; cnt < 1000U; cnt++)
     {
         if (nm_read_reg_with_ret(WIFI_HOST_RCV_CTRL_2, &reg) != M2M_SUCCESS)

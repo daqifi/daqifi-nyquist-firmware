@@ -115,6 +115,8 @@ int8_t nm_spi_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu
 
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT 1 (test hook build only; see nmspi.c). */
 uint32_t nm_spi_fault_lose_write_rsp(uint32_t u32Addr, uint32_t n);
+/* #1592 r5: kind-1 injections used since the last arm; nm_spi_init() calls. */
+void nm_spi_fault_counts(uint32_t *pu32Used, uint32_t *pu32SpiInits);
 
 /* #1262: non-zero command-response state bytes seen since boot (all retried). */
 uint32_t nm_spi_rsp_state_errors(void);

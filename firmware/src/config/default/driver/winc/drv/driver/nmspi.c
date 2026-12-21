@@ -115,6 +115,13 @@ static uint8_t s_u8RspFail;
 static uint8_t s_u8RspHaveState;   /* a state byte followed the echo */
 static uint8_t s_u8RspState;       /* that byte: the WINC's verdict */
 static uint8_t s_u8WriteRegOutcome;
+/* #1592 r5: the write's state byte reported an error, yet spi_cmd_rsp()
+ * returned N_OK because a LATER byte read 0x00 (its loop reads until one
+ * does). The guide (14.1.2) defines the response as two bytes, echo and state,
+ * and says nothing of bytes after it, so whether that 0x00 means "busy, then
+ * executed" is not settled: nm_spi_write_reg_no_resend() treats the write as
+ * UNKNOWN, not as success. Set by spi_write_reg() under s_spiLock. */
+static uint8_t s_u8RspErrThenOk;
 
 #if HOOK_WINC_FAULT()
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT 1 -- the next n writes to this register
@@ -124,6 +131,11 @@ static uint8_t s_u8WriteRegOutcome;
 #define WINC_FAULT_RSP_LOSS_MS  100U
 static uint32_t s_u32FaultRspAddr;
 static uint32_t s_u32FaultRspCount;
+/* #1592 r5: injections consumed since the last arm, which only an arm resets
+ * -- NOT nm_spi_init(), so a WINC re-init cannot pass for consumption -- and
+ * nm_spi_init() calls, ever (only differenced). */
+static uint32_t s_u32FaultRspUsed;
+static uint32_t s_u32FaultSpiInits;
 #endif
 
 static inline int8_t spi_read(uint8_t *b, uint16_t sz)
@@ -643,6 +655,7 @@ static int8_t spi_write_reg(uint32_t u32Addr, uint32_t u32Val)
     }
 
     s_u8WriteRegOutcome = NM_SPI_WR_NOT_EXECUTED;
+    s_u8RspErrThenOk = 0;
     if (spi_cmd(cmd, u32Addr, u32Val, 4, clockless) != N_OK)
     {
         M2M_ERR("[spi_write_reg]: Failed cmd, write reg (%08" PRIx32 ")...\r\n", u32Addr);
@@ -662,11 +675,16 @@ static int8_t spi_write_reg(uint32_t u32Addr, uint32_t u32Val)
         s_u8WriteRegOutcome = spi_classify_write_fail();   /* #1592 */
         return N_FAIL;
     }
+    if (!clockless && s_u8RspHaveState && (s_u8RspState & 0x0FU) != 0U)
+    {
+        s_u8RspErrThenOk = 1;   /* #1592 r5: see its declaration */
+    }
 
 #if HOOK_WINC_FAULT()
     if ((s_u32FaultRspCount != 0U) && (u32Addr == s_u32FaultRspAddr))
     {
         s_u32FaultRspCount--;
+        s_u32FaultRspUsed++;
         nm_sleep(WINC_FAULT_RSP_LOSS_MS);
         s_u8WriteRegOutcome = NM_SPI_WR_LANDED;   /* an unread answer */
         return N_FAIL;
@@ -868,6 +886,7 @@ int8_t nm_spi_init(void)
     /* #1592: a WINC (re)initialisation ends any armed fault; .bss is not
      * zeroed on every reset (#409), so this is the clear at boot too. */
     s_u32FaultRspCount = 0;
+    s_u32FaultSpiInits++;   /* r5: the hook reports re-inits since its arm */
 #endif
 
     if (nm_spi_read_reg_with_ret(NMI_SPI_PROTOCOL_CONFIG, &reg) != M2M_SUCCESS)
@@ -1073,7 +1092,9 @@ int8_t nm_spi_write_reg_once(uint32_t u32Addr, uint32_t u32Val)
  * Returns M2M_SUCCESS, or M2M_ERR_BUS_FAIL with *pu8Outcome classifying the
  * last attempt (spi_classify_write_fail()): NM_SPI_WR_NOT_EXECUTED after
  * SPI_RETRY_COUNT attempts that never left the host or that the WINC refused;
- * NM_SPI_WR_LANDED or NM_SPI_WR_UNKNOWN at once, unresent. The bus is
+ * NM_SPI_WR_LANDED or NM_SPI_WR_UNKNOWN at once, unresent. A write whose
+ * state byte reported an error and whose response loop then read 0x00 is
+ * NM_SPI_WR_UNKNOWN too (s_u8RspErrThenOk). The bus is
  * resynchronised after every failure. */
 int8_t nm_spi_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu8Outcome)
 {
@@ -1090,8 +1111,18 @@ int8_t nm_spi_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu
     {
         if (spi_write_reg(u32Addr, u32Val) == N_OK)
         {
-            *pu8Outcome = 0U;
-            ret = M2M_SUCCESS;
+            if (!s_u8RspErrThenOk)
+            {
+                *pu8Outcome = 0U;
+                ret = M2M_SUCCESS;
+                break;
+            }
+            /* #1592 r5: an error state, then 0x00. It may have run or not;
+             * neither a resend nor success is safe (see s_u8RspErrThenOk). */
+            spi_reset();
+            *pu8Outcome = NM_SPI_WR_UNKNOWN;
+            M2M_ERR("Write state %02x then ok, not resent %" PRIx32 " %" PRIx32 "\r\n",
+                    s_u8RspState, u32Addr, u32Val);
             break;
         }
         spi_reset();
@@ -1123,8 +1154,24 @@ uint32_t nm_spi_fault_lose_write_rsp(uint32_t u32Addr, uint32_t n)
     unused = s_u32FaultRspCount;
     s_u32FaultRspAddr = u32Addr;
     s_u32FaultRspCount = n;
+    s_u32FaultRspUsed = 0;
     (void)OSAL_MUTEX_Unlock(&s_spiLock);
     return unused;
+}
+
+/* #1592 r5: kind-1 injections consumed since the last arm, and nm_spi_init()
+ * calls so far (only differenced). */
+void nm_spi_fault_counts(uint32_t *pu32Used, uint32_t *pu32SpiInits)
+{
+    *pu32Used = 0U;
+    *pu32SpiInits = 0U;
+    if (OSAL_RESULT_TRUE != OSAL_MUTEX_Lock(&s_spiLock, OSAL_WAIT_FOREVER))
+    {
+        return;
+    }
+    *pu32Used = s_u32FaultRspUsed;
+    *pu32SpiInits = s_u32FaultSpiInits;
+    (void)OSAL_MUTEX_Unlock(&s_spiLock);
 }
 #endif
 

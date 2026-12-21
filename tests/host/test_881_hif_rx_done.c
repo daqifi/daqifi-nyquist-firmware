@@ -135,6 +135,7 @@ int8_t nm_write_reg_no_resend(uint32_t addr, uint32_t val, uint8_t *outcome)
     return nm_write_reg(addr, val);
 }
 uint32_t nm_spi_fault_lose_write_rsp(uint32_t addr, uint32_t n) { (void)addr; (void)n; return 0U; }
+void nm_spi_fault_counts(uint32_t *used, uint32_t *inits) { *used = *inits = 0U; }
 
 int8_t nm_read_block(uint32_t addr, uint8_t *buf, uint32_t sz)
 {

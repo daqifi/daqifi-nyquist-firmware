@@ -161,6 +161,10 @@ void hif_boot_scrub(void);
  * 1 = the next n buffer requests lose their SPI response, 2 = the next n are
  * duplicated; 0 disarms both. Ended by any WINC (re)initialisation. */
 uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n);
+/* #1592 r5: injections consumed since the last arm (never cleared by a WINC
+ * re-init) and driver (re)initialisations since it; both 0 before the first
+ * arm after boot. Read it BEFORE the next hif_fault_arm(), which resets it. */
+void hif_fault_report(uint32_t *pu32Used, uint32_t *pu32Reinit);
 /**
 *   @fn         hif_register_cb
 *   @brief

@@ -11436,7 +11436,7 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
 static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
 {
     int32_t kind, n;
-    uint32_t unused;
+    uint32_t unused, used, reinit;
 
     if (wifi_tcp_server_ContextIsTcp(context)) {
         LOG_E("SYST:DIAG:WINC:FAULT refused over TCP - USB only.");
@@ -11450,11 +11450,16 @@ static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
-    /* What the previous arm left unused, so a bench test can prove its
-     * injections were consumed rather than assume it. */
+    /* What the previous arm consumed (a count a WINC re-init does not clear),
+     * how many driver re-inits happened since it, and what it left unused, so
+     * a bench test measures its injections rather than infers them. A re-init
+     * also clears the armed count, so "unused" alone cannot tell consumed
+     * from cleared (#1592 r5). Read before the arm, which resets them. */
+    hif_fault_report(&used, &reinit);
     unused = hif_fault_arm((uint8_t)kind, (uint32_t)n);
     if (kind == 0 || n == 0) {
-        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT disarmed; %lu unused.", (unsigned long)unused);
+        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT disarmed; %lu unused, %lu used, %lu reinit.",
+              (unsigned long)unused, (unsigned long)used, (unsigned long)reinit);
     } else {
         LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT %ld,%ld ARMED - WiFi faults injected. Bench use only.",
               (long)kind, (long)n);
