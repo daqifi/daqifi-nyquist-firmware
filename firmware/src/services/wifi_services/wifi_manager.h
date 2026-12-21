@@ -550,6 +550,22 @@ extern "C" {
     void wifi_manager_ClearIpConflicts(void);
 
     /**
+     * @brief #1592: TX buffer grants of address 0 from the WINC (it had no
+     * buffer), since boot or the last STATS:CLEar.  WincZeroGrants.
+     */
+    uint32_t wifi_manager_GetWincZeroGrants(void);
+
+    /**
+     * @brief #1592: WINC resets made because every TX buffer grant was
+     * address 0 for seconds on end, since boot or the last STATS:CLEar.
+     * WincZeroGrantResets; non-zero also sets STAT:QUES bit 7.
+     */
+    uint32_t wifi_manager_GetWincZeroGrantResets(void);
+
+    /** @brief #1592: zero both counters above (STATS:CLEar). */
+    void wifi_manager_ClearWincZeroGrantStats(void);
+
+    /**
      * @brief #1580: STA link-loss counters, since boot or the last
      * STATS:CLEar (not zeroed at stream START).  A disconnect is the WINC
      * ending an established link (one that got a DHCP lease) outside an

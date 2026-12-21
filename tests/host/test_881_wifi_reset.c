@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "test_framework.h"
+#include "gen_881_wifi_defs.h"   /* #1592: the backstop window's defines */
 
 /* ---- prelude: what the spliced functions reference ------------------- */
 typedef uint32_t TickType_t;
@@ -38,7 +39,8 @@ static TickType_t gNow = 1000;
 static TickType_t xTaskGetTickCount(void) { return gNow; }
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 static int gCritical;
-#define taskENTER_CRITICAL() (gCritical++)
+static unsigned gCritEntries;
+#define taskENTER_CRITICAL() (gCritical++, gCritEntries++)
 #define taskEXIT_CRITICAL()  (gCritical--)
 #define LOG_I(...) ((void)0)
 #define LOG_E(...) ((void)0)
@@ -55,6 +57,25 @@ static bool IsWithinApplyTeardownWindow(void) { return false; }
 
 static uint32_t gHifRequests;
 uint32_t hif_rx_reset_requests(void) { return gHifRequests; }
+/* #1592: the HIF's send-side reason, and its zero-grant streak. */
+static const char *gHifWhy;
+const char *hif_take_send_reset_reason(void) { const char *w = gHifWhy; gHifWhy = NULL; return w; }
+void hif_boot_scrub(void) { }
+static uint32_t gZeroTotal, gRealTotal, gEpoch;
+void hif_grant_counts(uint32_t *z, uint32_t *r, uint32_t *e)
+{
+    *z = gZeroTotal; *r = gRealTotal; *e = gEpoch;
+}
+static uint32_t gZgSnapZero[WINC_ZERO_GRANT_SNAPS];
+static uint32_t gZgSnapReal[WINC_ZERO_GRANT_SNAPS];
+static TickType_t gZgSnapTick[WINC_ZERO_GRANT_SNAPS];
+static uint32_t gZgSnapNext;
+static uint32_t gZgSnapCount;
+static uint32_t gZgEpoch;
+static uint32_t gZgZeroSeen;
+static TickType_t gZgFreshTick;
+static void ZeroGrantWindowRestart(void);
+static volatile uint32_t gWincZeroGrantResets;
 
 struct wifi_settings { uint8_t isEnabled; };
 static struct wifi_settings gSettings;
@@ -110,6 +131,39 @@ static void wifi_up(void)
 }
 
 static int reset_armed(void) { return gWifiReinitDeadlineTick != 0; }
+
+/* #1592: drive the backstop for ms, one pass per 100 ms. Each step adds z
+ * zero grants, and r real ones on every real_every_ms-th ms (0 = never).
+ * -> ms into the drive when a reset first armed, or -1. */
+static long drive(uint32_t ms, uint32_t z, uint32_t r, uint32_t real_every_ms)
+{
+    long first = -1;
+    uint32_t t;
+    for (t = 100u; t <= ms; t += 100u) {
+        gNow += 100u;
+        gZeroTotal += z;
+        if (r != 0u && real_every_ms != 0u && t % real_every_ms == 0u)
+            gRealTotal += r;
+        MaybeResetWincForZeroGrants();
+        if (first < 0 && reset_armed())
+            first = (long)t;
+    }
+    return first;
+}
+
+/* The drained WINC measured on the bench: ~165 zero grants/s with ~1 real
+ * grant/s among them (>99% zero). */
+static long drive_drained(uint32_t ms) { return drive(ms, 17u, 1u, 1000u); }
+
+static void zero_grants_reset_clean(void)
+{
+    wifi_up();
+    gZeroTotal = gRealTotal = 0;
+    gZgEpoch = gEpoch;
+    gZgZeroSeen = gZeroTotal;
+    ZeroGrantWindowRestart();
+    gWincZeroGrantResets = 0;
+}
 
 static void assert_wifi_stays_off(void)
 {
@@ -320,6 +374,135 @@ TEST(hif_request_deadline_that_wraps_to_zero_is_still_armed)
     ASSERT_EQ(reset_armed(), 1);
 }
 
+/* ---- #1592: MaybeResetWincForZeroGrants ------------------------------ */
+
+/* The backstop judges a window: a drained WINC that still frees the odd
+ * buffer (the #1597 case: real grants interleaved) is reset within one
+ * window and a slot of the drain starting -- once. */
+TEST(drained_winc_with_interleaved_real_grants_resets_within_a_window)
+{
+    long at;
+    zero_grants_reset_clean();
+    at = drive_drained(3u * WINC_ZERO_GRANT_WINDOW_MS);
+    ASSERT_TRUE(at >= (long)WINC_ZERO_GRANT_WINDOW_MS);
+    ASSERT_TRUE(at <= (long)(WINC_ZERO_GRANT_WINDOW_MS + WINC_ZERO_GRANT_SLOT_MS + 100u));
+    ASSERT_EQ(gDeinits, 1);
+    ASSERT_EQ(gWincZeroGrantResets, 1);       /* the reset in flight is not re-armed */
+    ASSERT_EQ(gCritical, 0);
+}
+
+/* A healthy busy WINC answers 0 now and then, between real grants. */
+TEST(few_zero_grants_among_many_real_ones_never_reset)
+{
+    zero_grants_reset_clean();
+    ASSERT_EQ(drive(60000u, 5u, 20u, 100u), -1);   /* 20% zero, 250 per window */
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+}
+
+/* The fraction boundary: 94% zero is a busy WINC, 96% is a drained one. */
+TEST(zero_fraction_just_under_the_threshold_never_resets)
+{
+    zero_grants_reset_clean();
+    ASSERT_EQ(drive(60000u, 47u, 3u, 100u), -1);   /* 94% */
+    zero_grants_reset_clean();
+    ASSERT_TRUE(drive(60000u, 48u, 2u, 100u) > 0);  /* 96% */
+}
+
+/* All zero, but too few to be a WINC refusing a sender: no reset. */
+TEST(all_zero_but_fewer_than_the_minimum_never_resets)
+{
+    zero_grants_reset_clean();
+    ASSERT_EQ(drive(60000u, 1u, 0u, 0u), -1);      /* 10/s: 50-56 per window */
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+}
+
+/* Old evidence does not reset a WINC nobody is sending to; once a send is
+ * refused again the grants are fresh and the reset follows. */
+TEST(stale_zero_grants_never_reset_until_they_resume)
+{
+    zero_grants_reset_clean();
+    ASSERT_EQ(drive(3000u, 17u, 0u, 0u), -1);      /* drained, then the senders stop */
+    ASSERT_EQ(drive(60000u, 0u, 0u, 0u), -1);
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+    ASSERT_TRUE(drive(WINC_ZERO_GRANT_WINDOW_MS + WINC_ZERO_GRANT_SLOT_MS + 100u,
+                      17u, 0u, 0u) > 0);
+}
+
+/* The freshness boundary: the newest zero grant just inside FRESH_MS
+ * counts, one exactly FRESH_MS old does not. */
+TEST(freshness_boundary)
+{
+    zero_grants_reset_clean();
+    ASSERT_EQ(drive(WINC_ZERO_GRANT_WINDOW_MS - 1000u, 30u, 0u, 0u), -1);
+    ASSERT_EQ(drive(WINC_ZERO_GRANT_FRESH_MS + 1000u, 0u, 0u, 0u), -1);
+    zero_grants_reset_clean();
+    ASSERT_EQ(drive(WINC_ZERO_GRANT_WINDOW_MS - 100u, 30u, 0u, 0u), -1);
+    gNow += WINC_ZERO_GRANT_FRESH_MS - 1u;          /* window now full, grant still fresh */
+    MaybeResetWincForZeroGrants();
+    ASSERT_EQ(reset_armed(), 1);
+}
+
+/* A WINC (de)init -- an APPLY, or any reset -- restarts the window: zero
+ * grants from before it never count after it. */
+TEST(a_winc_init_restarts_the_window)
+{
+    long at;
+    zero_grants_reset_clean();
+    ASSERT_EQ(drive(WINC_ZERO_GRANT_WINDOW_MS - 200u, 17u, 0u, 0u), -1);
+    gEpoch++;                                       /* hif_init() */
+    at = drive(2u * WINC_ZERO_GRANT_WINDOW_MS, 17u, 0u, 0u);
+    ASSERT_TRUE(at >= (long)WINC_ZERO_GRANT_WINDOW_MS);
+}
+
+/* Not while the user has WiFi off, and not inside an APPLY. */
+TEST(zero_grant_reset_is_refused_while_wifi_is_disabled)
+{
+    zero_grants_reset_clean();
+    gSettings.isEnabled = 0;
+    gCritEntries = 0;
+    ASSERT_EQ(drive_drained(3u * WINC_ZERO_GRANT_WINDOW_MS), -1);
+    ASSERT_EQ(gDeinits, 0);
+    ASSERT_EQ(gWincZeroGrantResets, 0);
+    ASSERT_EQ(gCritical, 0);
+    /* A refused reset starts a fresh window: it is asked again once per
+     * window, not on every pass (100 passes here). */
+    ASSERT_TRUE(gCritEntries >= 1u && gCritEntries <= 3u);
+}
+
+TEST(zero_grant_reset_waits_out_an_apply)
+{
+    zero_grants_reset_clean();
+    gApplyInProgress = true;
+    ASSERT_EQ(drive_drained(2u * WINC_ZERO_GRANT_WINDOW_MS), -1);
+    gApplyInProgress = false;
+    ASSERT_TRUE(drive_drained(200u) > 0);
+}
+
+/* A send-side HIF request is served like any other, and its reason taken
+ * even when it cannot be served, so it is never logged against another. */
+TEST(send_side_reason_is_taken_whether_or_not_served)
+{
+    wifi_up();
+    gSettings.isEnabled = 0;
+    gHifWhy = "poll timeout";
+    gHifRequests++;
+    MaybeResetWincForRxDone();
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_TRUE(gHifWhy == NULL);
+}
+
+/* #1592 r3: wifi_manager_Deinit() consumes a pending HIF request
+ * (gRxResetHandled); its send-side reason must go with it, or the next,
+ * unrelated RX-side reset would be logged with a stale reason. */
+TEST(deinit_takes_a_pending_send_side_reason)
+{
+    wifi_up();
+    gHifWhy = "request unconfirmed";
+    gHifRequests++;
+    ASSERT_TRUE(wifi_manager_Deinit());
+    ASSERT_TRUE(gHifWhy == NULL);
+}
+
 int main(void)
 {
     printf("#881 WINC resets vs. an explicit power-off\n");
@@ -339,5 +522,16 @@ int main(void)
     RUN(hard_reset_is_refused_while_wifi_is_disabled);
     RUN(deadline_that_wraps_to_zero_is_still_armed);
     RUN(hif_request_deadline_that_wraps_to_zero_is_still_armed);
+    RUN(drained_winc_with_interleaved_real_grants_resets_within_a_window);
+    RUN(few_zero_grants_among_many_real_ones_never_reset);
+    RUN(zero_fraction_just_under_the_threshold_never_resets);
+    RUN(all_zero_but_fewer_than_the_minimum_never_resets);
+    RUN(stale_zero_grants_never_reset_until_they_resume);
+    RUN(freshness_boundary);
+    RUN(a_winc_init_restarts_the_window);
+    RUN(zero_grant_reset_is_refused_while_wifi_is_disabled);
+    RUN(zero_grant_reset_waits_out_an_apply);
+    RUN(send_side_reason_is_taken_whether_or_not_served);
+    RUN(deinit_takes_a_pending_send_side_reason);
     return TEST_SUMMARY();
 }

@@ -127,6 +127,15 @@ int8_t nm_write_reg(uint32_t addr, uint32_t val)
 /* The RX done write is a single SPI attempt (nm_write_reg_once); this fake
  * makes no retries either way. test_881_spi_socket.c runs the real SPI layer. */
 int8_t nm_write_reg_once(uint32_t addr, uint32_t val) { return nm_write_reg(addr, val); }
+/* #1592: hif_send()'s no-resend write and fault hook; hif_send() is not
+ * exercised here (test_1592_hif_send_grant.c runs it on the real SPI layer). */
+int8_t nm_write_reg_no_resend(uint32_t addr, uint32_t val, uint8_t *outcome)
+{
+    *outcome = NM_SPI_WR_LANDED;
+    return nm_write_reg(addr, val);
+}
+uint32_t nm_spi_fault_lose_write_rsp(uint32_t addr, uint32_t n) { (void)addr; (void)n; return 0U; }
+void nm_spi_fault_counts(uint32_t *used, uint32_t *inits) { *used = *inits = 0U; }
 
 int8_t nm_read_block(uint32_t addr, uint8_t *buf, uint32_t sz)
 {
@@ -274,6 +283,26 @@ TEST(unreadable_ctrl0_keeps_the_retry_pass_failing)
     ASSERT_EQ(gRxDoneWrites, 0);
 }
 
+/* #1592: but not for as long as the bus fails. While a message is held, its
+ * RX done can be neither written nor confirmed without that read; after
+ * HIF_HELD_READ_TRIES failed passes the WINC is reset instead, once. */
+TEST(held_message_with_ctrl0_unreadable_ends_in_a_reset)
+{
+    unsigned i;
+    post(16, 0x82, 0x45, 16);
+    gFailRxDoneWrites = 1;
+    ASSERT_TRUE(hif_handle_isr() != M2M_SUCCESS);
+    ASSERT_EQ(resets(), 1);                         /* the drop's */
+    gFailCtrl0Reads = 100;
+    for (i = 0; i < HIF_HELD_READ_TRIES; i++)
+        ASSERT_TRUE(hif_handle_isr() != M2M_SUCCESS);
+    ASSERT_EQ(resets(), 2);
+    ASSERT_EQ(gstrHifCxt.u8HifRXDone, 0);
+    ASSERT_TRUE(hif_handle_isr() != M2M_SUCCESS);   /* nothing held now */
+    ASSERT_EQ(resets(), 2);
+    ASSERT_EQ(gRxDoneWrites, 0);
+}
+
 /* Same, for a good message whose acknowledgement (by the callback, through
  * hif_receive) fails without landing. */
 TEST(failed_acknowledgement_of_a_good_message_requests_a_reset)
@@ -377,6 +406,7 @@ int main(void)
     RUN(header_read_failure_is_acknowledged);
     RUN(failed_acknowledgement_that_did_not_land_requests_a_reset);
     RUN(unreadable_ctrl0_keeps_the_retry_pass_failing);
+    RUN(held_message_with_ctrl0_unreadable_ends_in_a_reset);
     RUN(failed_acknowledgement_of_a_good_message_requests_a_reset);
     RUN(landed_ack_with_lost_response_does_not_release_the_next_message);
     RUN(landed_ack_not_yet_consumed_is_not_written_again);
