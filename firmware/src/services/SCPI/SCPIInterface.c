@@ -11443,7 +11443,9 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  * reason FAILNext gives (SCPIStorageSD.c): it exists to break the device.
  * Both edges are logged, never deduplicated. Behind HOOK_WINC_FAULT(). */
 #define WINC_FAULT_MAX_N 1000
-#define WINC_FAULT_INIT_MAX_N 5   /* kind 3: 2+4+8+16+32 s of backoff at most */
+/* kind 3: from a fresh episode, 2+4+8+16+32 s of backoff at most. A re-arm
+ * inside an open episode continues its backoff, up to 60 s per failure. */
+#define WINC_FAULT_INIT_MAX_N 5
 static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
 {
     int32_t kind, n;

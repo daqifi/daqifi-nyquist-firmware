@@ -15,8 +15,8 @@ end the episode. This reads the real source, comments stripped:
       episode: WincInitFaultEpisodeEndLocked() inside one
       taskENTER_CRITICAL/taskEXIT_CRITICAL pair.
   W3  wifi_manager_Deinit() ends the episode inside its critical section.
-  W4  WincInitFaultEpisodeEndLocked() has exactly three callers (W2, W3 and
-      wifi_manager_UpdateNetworkSettings) and MaybeResetWincForInitFault()
+  W4  WincInitFaultEpisodeEndLocked() has exactly four callers (W2, W3,
+      wifi_manager_UpdateNetworkSettings and the FW-update request, W18) and MaybeResetWincForInitFault()
       exactly one (W1): a new caller is a new path that needs its own review.
   W5  SYST:STR:STATS? prints WincInitFaultResets from
       wifi_manager_GetWincInitFaultResets(), and STATS:CLEar calls
@@ -53,6 +53,18 @@ end the episode. This reads the real source, comments stripped:
       every other reset does. ArmHardResetForLocked() does not test it,
       ArmHardResetLocked() tests it before calling it with 2 s, and
       ArmHardResetForLocked() has exactly those two callers (F1).
+  W14 MainState's INIT case re-checks isEnabled after the AP/STA start and
+      queues REINIT as its last act (Codex re-gate, A).
+  W15 ProcessState's deferred INIT stands down, inside its critical section,
+      while a WiFi firmware update is requested or running (re-gate, B).
+  W16 after its re-init, FW_UPDATE_READY waits 30 s (a full driver init) from
+      the re-init, 3 s otherwise, and clears the mark when it proceeds.
+  W17 the escalation stands down first in its critical section while a WiFi
+      firmware update is requested or running.
+  W18 the FW-update request cancels the deferred INIT and ends the episode in
+      one critical section with its flag.
+  W19 with WiFi disabled, a latched failure (status < UNINITIALIZED) stops
+      re-queuing INIT; a BUSY init still does.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -201,8 +213,8 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
     ends = len(re.findall(r'\b%s\(\)\s*;' % END, wm))
     escs = len(re.findall(r'\b%s\(\)' % ESC, wm))   # (void) decls do not match
     upd = body(wm, 'bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {')
-    if ends != 3:
-        out.append('W4: %s() has %d callers, want 3' % (END, ends))
+    if ends != 4:
+        out.append('W4: %s() has %d callers, want 4' % (END, ends))
     if upd is None or not crit_holds(upd, END):
         out.append('W4: wifi_manager_UpdateNetworkSettings does not end the '
                    'episode inside a critical section')
@@ -261,16 +273,42 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
     fe = wm.find('case WIFI_MANAGER_EVENT_', fi + 10) if fi >= 0 else -1
     fwr = wm[fi:fe] if fi >= 0 and fe > fi else None
     if fwr is None or not re.search(
-            r'SYS_STATUS wincStatus = WDRV_WINC_Status\(sysObj\.drvWifiWinc\);\s*'
             r'if \(wincStatus == SYS_STATUS_UNINITIALIZED\) \{\s*'
             r'sysObj\.drvWifiWinc = SYS_MODULE_OBJ_INVALID;\s*'
             r'sysObj\.drvWifiWinc = WDRV_WINC_Initialize\(0, NULL\);\s*'
-            r'wincStatus = WDRV_WINC_Status\(sysObj\.drvWifiWinc\);\s*\}', fwr):
+            r'wincStatus = WDRV_WINC_Status\(sysObj\.drvWifiWinc\);\s*'
+            r'sFwUpdReadyReinit = true;\s*sFwUpdReadyWaiting = true;\s*'
+            r'sFwUpdReadySince = xTaskGetTickCount\(\);\s*\}', fwr):
         out.append('W10: FW_UPDATE_READY does not re-initialise an UNINITIALIZED descriptor '
                    '(object invalidated first) before its wait')
     elif not re.search(r'if \(wincStatus == SYS_STATUS_BUSY \|\| wincStatus == SYS_STATUS_UNINITIALIZED\) \{',
                        fwr):
         out.append('W10: FW_UPDATE_READY does not wait on UNINITIALIZED under the BUSY budget')
+    # W16 -- after a re-init, READY waits out a full driver init, from the re-init
+    elif not re.search(r'pdMS_TO_TICKS\(sFwUpdReadyReinit \? 30000U : 3000U\)', fwr) \
+            or not re.search(r'sFwUpdReadyWaiting = false;\s*sFwUpdReadyReinit = false;', fwr):
+        out.append('W16: FW_UPDATE_READY does not wait 30 s after its re-init (3 s otherwise), '
+                   'or does not clear the re-init mark when it proceeds')
+
+    # W17 -- the escalation stands down, in its critical section, for a FW update
+    esc = body(wm, 'static bool MaybeResetWincForInitFault(void) {') or ''
+    if not re.search(r'taskENTER_CRITICAL\(\);\s*'
+                     r'if \(GetEventFlagStatus\(gStateMachineContext\.eventFlags,\s*'
+                     r'WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED\) \|\|\s*'
+                     r'GetEventFlagStatus\(gStateMachineContext\.eventFlags,\s*'
+                     r'WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY\)\) \{\s*\}\s*'
+                     r'else if \(gWifiReinitDeadlineTick != 0\) \{', esc):
+        out.append('W17: the escalation does not stand down, first in its critical section, '
+                   'while a WiFi firmware update is requested or running')
+
+    # W18 -- the request cancels a pending reset and ends the episode, atomically
+    req = body(wm, 'void wifi_manager_RequestWifiFirmwareUpdate(void) {') or ''
+    if not re.search(r'taskENTER_CRITICAL\(\);\s*SetEventFlag\(&gStateMachineContext\.eventFlags, '
+                     r'WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED\);\s*'
+                     r'gWifiReinitDeadlineTick = 0;\s*WincInitFaultEpisodeEndLocked\(\);\s*'
+                     r'taskEXIT_CRITICAL\(\);', req):
+        out.append('W18: the FW-update request does not cancel the deferred INIT and end the '
+                   'episode in one critical section with its flag')
 
     # W11 -- INIT does not start a radio disabled during its init
     ii = wm.find('case WIFI_MANAGER_EVENT_INIT:')
@@ -281,6 +319,13 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
                      r'if \(m2m_wifi_get_firmware_version', initc):
         out.append('W11: the INIT case does not stop before INITIALIZED and the AP/STA start '
                    'when WiFi was disabled during the init')
+
+    # W19 -- disabled, a latched failure stops re-queuing INIT
+    if not re.search(r'if \(MaybeResetWincForInitFault\(\)\) \{\s*break;\s*\}\s*'
+                     r'if \(wincStatus < SYS_STATUS_UNINITIALIZED &&\s*'
+                     r'!pInstance->pWifiSettings->isEnabled\) \{\s*LOG_I\([^;]*\);\s*break;\s*\}\s*'
+                     r'vTaskDelay\(pdMS_TO_TICKS\(10\)\);', initc):
+        out.append('W19: a latched failure with WiFi disabled still re-queues INIT')
 
     # W14 -- a disable that lands during the start is acted on after it
     tail = re.search(r'if \(!pInstance->pWifiSettings->isEnabled\) \{\s*LOG_I\([^;]*\);\s*'
@@ -369,7 +414,7 @@ def mutants(wm, si, sl, nd):
         m('W3 Deinit does not end the episode',
           '    WincInitFaultEpisodeEndLocked();' + nl +
           '    // Explicit teardown', '    // Explicit teardown'),
-        m('W4 a fourth caller',
+        m('W4 a fifth caller',
           'uint32_t wifi_manager_GetWincInitFaultResets(void) {' + nl,
           'uint32_t wifi_manager_GetWincInitFaultResets(void) {' + nl +
           '    WincInitFaultEpisodeEndLocked();' + nl),
@@ -462,6 +507,25 @@ def mutants(wm, si, sl, nd):
           '                gStateMachineContext.pWifiSettings->isEnabled = 1;',
           '            }' + nl + '            if (gStateMachineContext.pWifiSettings != NULL) {' + nl +
           '                gStateMachineContext.pWifiSettings->isEnabled = 1;'),
+        m('W16 the 3 s budget after a re-init', 'sFwUpdReadyReinit ? 30000U : 3000U', 'sFwUpdReadyReinit ? 3000U : 3000U'),
+        m('W16 the clock not restarted at the re-init',
+          '                sFwUpdReadyWaiting = true;' + nl + '                sFwUpdReadySince = xTaskGetTickCount();' + nl +
+          '            }' + nl + '            // Same tick-deadline', '            }' + nl + '            // Same tick-deadline'),
+        m('W16 the mark kept', '            sFwUpdReadyReinit = false;' + nl, ''),
+        m('W17 no stand-down in the escalation',
+          '    if (GetEventFlagStatus(gStateMachineContext.eventFlags,' + nl +
+          '            WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED) ||', '    if (0 &&'),
+        m('W17 the bridge not covered', ' ||' + nl + '        GetEventFlagStatus(gStateMachineContext.eventFlags,' + nl +
+          '            WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {', ') {'),
+        m('W18 the request leaves the reset armed',
+          '    gWifiReinitDeadlineTick = 0;' + nl + '    WincInitFaultEpisodeEndLocked();' + nl + '    taskEXIT_CRITICAL();' + nl + '}',
+          '    WincInitFaultEpisodeEndLocked();' + nl + '    taskEXIT_CRITICAL();' + nl + '}'),
+        m('W18 the request outside the section',
+          '    taskENTER_CRITICAL();' + nl + '    SetEventFlag(&gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED);',
+          '    SetEventFlag(&gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED);' + nl + '    taskENTER_CRITICAL();'),
+        m('W19 the loop keeps going', '                        LOG_I("WiFi: init failed with WiFi disabled - not retrying");' + nl +
+          '                        break;', '                        LOG_I("WiFi: init failed with WiFi disabled - not retrying");'),
+        m('W19 stops on BUSY too', 'if (wincStatus < SYS_STATUS_UNINITIALIZED &&', 'if (wincStatus != SYS_STATUS_READY &&'),
         m('W8 kind 3 refused', 'kind < 0 || kind > 3 ||', 'kind < 0 || kind > 2 ||', 'si'),
         m('W8 kind 3 unbounded', '            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {',
           ') {', 'si'),
@@ -496,7 +560,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1602_init_fault_wiring: W1-W15 OK')
+        print('check_1602_init_fault_wiring: W1-W19 OK')
     return 1 if out else 0
 
 

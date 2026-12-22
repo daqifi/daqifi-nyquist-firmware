@@ -86,7 +86,23 @@ static volatile uint32_t gWincZeroGrantResets;
 
 struct wifi_settings { uint8_t isEnabled; };
 static struct wifi_settings gSettings;
-static struct { struct wifi_settings *pWifiSettings; } gStateMachineContext = { &gSettings };
+/* fw#1605 re-gate 2: the escalation tests the FW-update flags. A copy of the
+ * union and its accessor (wifi_manager.c); only these two bits are used. */
+typedef union {
+    enum {
+        WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED = 1 << 8,
+        WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY = 1 << 9,
+    } flag;
+    uint16_t value;
+} wifi_manager_stateFlag_t;
+static uint8_t GetEventFlagStatus(wifi_manager_stateFlag_t s, uint16_t flag)
+{
+    return (s.value & flag) ? 1 : 0;
+}
+static struct {
+    struct wifi_settings *pWifiSettings;
+    wifi_manager_stateFlag_t eventFlags;
+} gStateMachineContext = { &gSettings, { .value = 0 } };
 static volatile TickType_t gWifiReinitDeadlineTick;
 static volatile bool gApplyInProgress;
 static volatile TickType_t gApplyInProgressDeadlineTick;
@@ -160,6 +176,7 @@ static void wifi_up(void)
     gPreemptPowerOff = 0;
     gTeardownWindow = false;
     gLogE = 0;
+    gStateMachineContext.eventFlags.value = 0;
 }
 
 static int reset_armed(void) { return gWifiReinitDeadlineTick != 0; }
@@ -565,6 +582,30 @@ static void assert_nothing_done(void)
     ASSERT_EQ(gCritical, 0);
 }
 
+/* fw#1605 re-gate 2: a WiFi firmware update owns the chip once requested.
+ * The escalation's DEINIT would carry MainState into the bridge before the
+ * update's APPLY, so it stands down: no DEINIT, nothing armed, no episode. */
+static void escalation_stands_down_for(uint16_t flag)
+{
+    latched();
+    gStateMachineContext.eventFlags.value = flag;
+    ASSERT_TRUE(!MaybeResetWincForInitFault());
+    ASSERT_EQ(gDeinits, 0);
+    ASSERT_EQ(reset_armed(), 0);
+    ASSERT_EQ(gSettings.isEnabled, 1);
+    ASSERT_EQ(gWincInitFaultResets, 0);
+    ASSERT_EQ(gWincInitFaultEpisode, false);
+    ASSERT_EQ(gCritical, 0);
+}
+TEST(no_reset_while_a_wifi_fw_update_is_requested)
+{
+    escalation_stands_down_for(WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED);
+}
+TEST(no_reset_while_the_wifi_fw_update_bridge_runs)
+{
+    escalation_stands_down_for(WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY);
+}
+
 /* The defect: a latched driver gets ONE DEINIT, the deferred INIT is armed
  * for the minimum backoff, and no INIT is queued (it would race the DEINIT). */
 TEST(a_latched_driver_error_queues_one_deinit)
@@ -884,6 +925,8 @@ int main(void)
     RUN(a_reset_armed_inside_a_power_off_is_cancelled_by_its_deinit);
     RUN(a_reset_after_a_power_offs_deinit_is_refused);
     RUN(a_reset_in_flight_is_not_doubled);
+    RUN(no_reset_while_a_wifi_fw_update_is_requested);
+    RUN(no_reset_while_the_wifi_fw_update_bridge_runs);
     RUN(power_off_ends_an_episode_and_stays_off);
     RUN(other_resets_keep_their_2_s_delay);
     RUN(a_failed_init_after_a_standby_power_up_is_reset);

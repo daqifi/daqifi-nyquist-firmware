@@ -747,7 +747,11 @@ scpi_result_t SCPI_LANBssidGet(scpi_t * context) {
  *              getter refuses with -200 during the reset, as when WiFi is
  *              off. SYST:STR:STATS? WincInitFaultResets counts the resets.
  *              A module that never initialises (blank or mismatched WINC
- *              firmware) keeps failing: reflash it.
+ *              firmware) keeps failing: reflash it. A LAN:FWUpdate request
+ *              ends the episode and stops the resets, so its APPLY takes the
+ *              rescue path. Resets run only while WiFi is enabled: an APPLY
+ *              does not recover an init fault that latched while WiFi was
+ *              disabled; LAN:POWer 0/1, standby, HRESet or a reboot do.
  *              The module-object validity requirement is not a detail: the
  *              status call reports an error for an INVALID object too, and
  *              REINIT and the FW-update teardown both park one briefly on a
