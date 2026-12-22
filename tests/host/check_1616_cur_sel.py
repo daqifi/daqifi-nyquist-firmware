@@ -42,6 +42,7 @@ compiler.
 
 Usage: check_1616_cur_sel.py [--self-test]
 """
+import functools
 import os
 import re
 import sys
@@ -75,6 +76,7 @@ def read(rel):
         return f.read()
 
 
+@functools.lru_cache(maxsize=None)   # the self-test re-checks the same texts many times
 def preprocess(text):
     """Join backslash-newlines, then strip comments outside string and char
     literals, in that order (C phases 2 then 3). Comments become a space."""
@@ -306,22 +308,35 @@ def check_variants(src):
 
 # ---------------------------------------------------------------- C5
 # What this scan can and cannot see. It reads the C text, not the compiled
-# program: it catches every ordinary way of naming RK6 or a port K register
-# (names, casts of the pin number, port-K calls, bitfields, address-of, table
-# entries), but not code built to hide it (token pasting such as LAT##p##SET,
-# pointer arithmetic from another port's register). Those are not edits a
-# reviewer would let through, and this check does not claim to.
+# program: it catches the ordinary ways of naming RK6 or a port K (names,
+# the generated aliases, casts and bare uses of the pin number, arithmetic on
+# a pin name, port-K calls, register tokens incl. bitfields and address-of,
+# table entries, redefinition of what the reviewed code calls), but not code
+# built to hide it (token pasting such as LAT##p##SET, pointer arithmetic
+# from another port's register). Those are not edits a reviewer would let
+# through, and this check does not claim to.
 ALLOWED = {
     # file -> {token class: count it may hold}. Anything not listed: 0.
     'firmware/src/state/board/CommonBoardPinDefs.h': {'pin': 2},     # the #define line
     'firmware/src/state/board/CommonBoardConfig.h': {'pin': 2, 'flag': 1},  # COMMON_POWER_CONFIG
     'firmware/src/HAL/Power/PowerApi.h': {'pin': 1, 'flag': 1},      # the two fields
     'firmware/src/HAL/Power/PowerApi.c': {'pin': 4, 'flag': 1, 'helper': 4},  # the helper and its calls
-    'firmware/src/services/SCPI/SCPIInterface.c': {'kreg': 1},       # a read of TRISK bit 5
 }
+# Exact statements that may name a port K register, each removed (once, and it
+# must be there) before counting, so the allowance cannot be traded for a write.
+EXEMPT_TEXT = {
+    'firmware/src/services/SCPI/SCPIInterface.c': ['(TRISK >> 5) & 1'],
+}
+# Generated headers the scan skips but whose port K aliases it must know.
+ALIAS_SOURCES = ('firmware/src/config/default/peripheral/gpio/pin_definitions.h',
+                 'firmware/src/config/default/system/ports/sys_ports.h')
+BASE_KPORTS = ('GPIO_PORT_K', 'PORT_CHANNEL_K', 'SYS_PORT_K')
+PIN_NUM = r'(?:150|0x96)[uU]?\b'
 TOKENS = {
     'pin': re.compile(r'\bGPIO_PIN_RK6\b|\bSYS_PORT_PIN_RK6\b|\bPWR_5V_CUR_SEL_PIN\b|\bCUR_SEL_Pin\b'
-                      r'|\(\s*GPIO_PIN\s*\)\s*\(?\s*(?:150|0x96)[uU]?\b'),
+                      r'|\(\s*(?:GPIO_PIN|SYS_PORT_PIN|uint32_t|unsigned)\s*\)\s*\(?\s*' + PIN_NUM +
+                      r'|\b(?:GPIO_Pin|SYS_PORT_Pin|PLIB_PORTS_Pin)\w*\s*\(\s*\(?\s*' + PIN_NUM +
+                      r'|\b(?:GPIO_PIN|SYS_PORT_PIN)_R[A-K]\d+\s*[-+]'),
     'flag': re.compile(r'\bCUR_SEL_Driven\b'),
     'helper': re.compile(r'\bPower_SelectRailCurrentLimit\b'),
     'kreg': re.compile(r'\b(?:LAT|TRIS|ODC|CNPU|CNPD|ANSEL|CNEN|PORT)K(?:SET|CLR|INV|bits)?\b'),
@@ -329,21 +344,56 @@ TOKENS = {
 }
 TOKEN_WHAT = {'pin': 'names the RK6/CUR_SEL pin', 'flag': 'names CUR_SEL_Driven',
               'helper': 'names Power_SelectRailCurrentLimit',
-              'kreg': 'names a port K register', 'kcall': 'passes a port K to a GPIO_Port call'}
+              'kreg': 'names a port K register', 'kcall': 'passes a port K to a port call'}
+# What the reviewed code calls: redefining any of these where it is compiled
+# would change it without touching its text.
+REVIEWED_NAMES = ('GPIO_PinClear', 'GPIO_PinOutputEnable', 'GPIO_PinInputEnable', 'GPIO_PinSet',
+                  'taskENTER_CRITICAL', 'taskEXIT_CRITICAL', 'ReadGpioPinStateLatched',
+                  'PWR_5V_EN_OutputEnable', 'PWR_5V_EN_Set', 'PWR_5V_EN_Clear',
+                  'Power_SelectRailCurrentLimit', 'CUR_SEL_Driven', 'CUR_SEL_Pin', 'pConfig',
+                  'PWR_5V_CUR_SEL_PIN', 'GPIO_PIN_RK6', 'COMMON_POWER_CONFIG', 'true', 'false')
+NO_REDEFINE_IN = ('firmware/src/HAL/Power/PowerApi.c', 'firmware/src/HAL/Power/PowerApi.h',
+                  'firmware/src/state/board/CommonBoardPinDefs.h',
+                  'firmware/src/state/board/CommonBoardConfig.h')
 
 
-def scan_tree(files):
+def strip_strings(src):
+    """Blank string and char literals: a name inside a LOG format is not a use."""
+    return re.sub(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', '""', src)
+
+
+def k_aliases(texts):
+    """Every name #defined (directly or through another alias) as a port K."""
+    known = set(BASE_KPORTS) | {r'\(\s*(?:GPIO_PORT|SYS_PORT)\s*\)\s*9[uU]?'}
+    defs = []
+    for text in texts:
+        defs += re.findall(r'^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+\(?\s*(\w+)\s*\)?[ \t]*$',
+                           preprocess(text), re.M)
+    grew = True
+    while grew:
+        grew = False
+        for name, val in defs:
+            if val in known and name not in known:
+                known.add(name)
+                grew = True
+    return sorted(known)
+
+
+def scan_tree(files, alias_texts=()):
     errs = []
-    pins = preprocess(files.get(P['pins'], ''))
-    kports = sorted(set(re.findall(r'^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+GPIO_PORT_K\b', pins, re.M))
-                    | {'GPIO_PORT_K'})
-    kalt = '|'.join(re.escape(k) for k in kports)
+    kports = k_aliases(list(files.values()) + list(alias_texts))
+    kalt = '|'.join(k if k.startswith('\\(') else re.escape(k) for k in kports)
     tokens = dict(TOKENS)
-    tokens['kcall'] = re.compile(r'\bGPIO_Port\w*\s*\(\s*(?:%s)\b' % kalt)
-    kbit = [re.compile(r'\b(?:%s)\s*,\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt),
-            re.compile(r'=\s*(?:%s)\s*,\s*\.\w+\s*=\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt)]
+    tokens['kcall'] = re.compile(r'\b(?:GPIO_Port|SYS_PORT_|PLIB_PORTS_)\w*\s*\(\s*(?:\w+\s*,\s*)?(?:%s)(?!\w)' % kalt)
+    kbit = [re.compile(r'(?:%s)(?!\w)\s*,\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt),
+            re.compile(r'=\s*(?:%s)(?!\w)\s*,\s*\.\w+\s*=\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt)]
+    redefine = re.compile(r'^[ \t]*#[ \t]*(?:define|undef)[ \t]+(%s)\b' % '|'.join(REVIEWED_NAMES), re.M)
     for rel, text in sorted(files.items()):
-        src = preprocess(text)
+        src = strip_strings(preprocess(text))
+        for exempt in EXEMPT_TEXT.get(rel, []):
+            if src.count(exempt) != 1:
+                errs.append('C5 %s: expected the exempt statement %r exactly once' % (rel, exempt))
+            src = src.replace(exempt, ' ', 1)
         allowed = ALLOWED.get(rel, {})
         for cls, rx in tokens.items():
             n = len(rx.findall(src))
@@ -354,8 +404,12 @@ def scan_tree(files):
             for b in rx.findall(src):
                 if int(b) == CUR_SEL_BIT:
                     errs.append('C5 %s: an entry puts port K bit %s (RK6) under another driver' % (rel, b))
+        if rel in NO_REDEFINE_IN:
+            for name in redefine.findall(src):
+                if not (rel == P['pins'] and name == 'PWR_5V_CUR_SEL_PIN') and \
+                        not (rel == P['common'] and name == 'COMMON_POWER_CONFIG'):
+                    errs.append('C5 %s: #define/#undef of %s, which the reviewed code uses' % (rel, name))
     return errs
-
 
 def check_core(core):
     m = re.search(r'BSP_PIN_%d_FUNCTION_TYPE:\n(?:.*\n){0,6}?\s+value: (.*)\n' % RK6_PACKAGE_PIN, core)
@@ -379,12 +433,14 @@ def load():
     return src, files
 
 
-def check(src, files):
+def check(src, files, alias_texts=None):
     files = dict(files)
+    if alias_texts is None:
+        alias_texts = [read(rel) for rel in ALIAS_SOURCES]
     for key in ('pins', 'common', 'nq1', 'nq2', 'nq3', 'power_c'):
         files[P[key]] = src[key]           # mutants edit `src`; keep the scan in step
     return (check_gpio_init(src['plib_c']) + check_bootloader(src['btl']) + check_power(src['power_c'])
-            + check_variants(src) + scan_tree(files) + check_core(src['core']))
+            + check_variants(src) + scan_tree(files, alias_texts) + check_core(src['core']))
 
 
 def _swap(old, new, count=1):
@@ -508,6 +564,28 @@ MUTANTS = [
     ('NQ3 overrides the flag after the macro', 'nq3',
      _swap('COMMON_POWER_CONFIG(false),', 'COMMON_POWER_CONFIG(false), .PowerConfig.CUR_SEL_Driven = true,'),
      'names CUR_SEL_Driven'),
+    # C5, review round 2: aliases that already exist or compile as-is
+    ('the generated PORT_CHANNEL_K alias', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet(PORT_CHANNEL_K, 0x40U); }\n', 'passes a port K'),
+    ('the SYS_PORT layer on port K', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { SYS_PORT_Set(SYS_PORT_K, 0x40U); }\n', 'passes a port K'),
+    ('a SYS_PORT_PIN cast of the pin number', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { SYS_PORT_PinSet((SYS_PORT_PIN)150); }\n', 'names the RK6/CUR_SEL pin'),
+    ('the bare pin number', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PinSet(150U); }\n', 'names the RK6/CUR_SEL pin'),
+    ('arithmetic on a neighbouring pin name', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PinSet(GPIO_PIN_RK7 - 1U); }\n', 'names the RK6/CUR_SEL pin'),
+    ('a GPIO_PORT cast of port K', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet((GPIO_PORT)9, 0x40U); }\n', 'passes a port K'),
+    ('a port K alias defined in another header', 'files:firmware/src/state/board/NQ1BoardConfig.h',
+     lambda t: t + '\n#define DIO_EN_X_PORT GPIO_PORT_K\nstatic const int x[] = { DIO_EN_X_PORT, PORTS_BIT_POS_6 };\n',
+     'under another driver'),
+    ('the SCPI TRISK allowance traded for a write', 'files:firmware/src/services/SCPI/SCPIInterface.c',
+     lambda t: t.replace('(TRISK >> 5) & 1', '(TRISKCLR = 0x40U)', 1), 'exempt statement'),
+    ('GPIO_PinClear redefined in PowerApi.c', 'power_c',
+     lambda t: '#define GPIO_PinClear GPIO_PinSet\n' + t, '#define/#undef of GPIO_PinClear'),
+    ('the critical section defined away', 'power_c',
+     lambda t: '#undef taskENTER_CRITICAL\n#define taskENTER_CRITICAL()\n' + t, 'taskENTER_CRITICAL'),
     ('MCC assigns pin 94', 'core',
      lambda t: re.sub(r"(BSP_PIN_94_FUNCTION_TYPE:\n(?:.*\n){0,6}?\s+value: )''", r'\1GPIO', t, count=1),
      'package pin 94'),
