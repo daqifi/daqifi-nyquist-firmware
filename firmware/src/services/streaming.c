@@ -1165,8 +1165,8 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
         /* #574: SD-PB writer-vs-scan cap. The SD writer task loses CPU to the
          * scan's data-ready/EOS ISRs, so scan-armed configs sustain a lower
          * zero-loss SD rate than the ADC/transport terms predict. SD interface,
-         * and since #1628 a USB session that also logs to SD (same writer, same
-         * ISRs). UsbAndSd is uncharacterized (separate follow-up). */
+         * and since #1628 any USB or USB+SD session that also logs to SD (same
+         * writer, same ISRs). */
         if (Streaming_SdAdditiveApplies(iface, sdLogging)) {
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
@@ -1195,8 +1195,8 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * shared state (#524 Qodo). The isNQ1 flag selects the 252 MHz PB refit
      * (#595 — NQ1-only basis) vs the conservative pre-#595 PB caps for NQ2/NQ3
      * (their wider ADC samples push more PB bytes/sample per Hz). */
-    /* #1628: with an SD log, the session's transport term also includes the
-     * SD and USB+SD curves (see Streaming_SessionTransportMaxFreq). */
+    /* #1628: a USB session with an SD log takes the USB+SD curve, the one
+     * measured on that workload (see Streaming_SessionTransportMaxFreq). */
     uint32_t transportMax = Streaming_SessionTransportMaxFreq(
             iface, sdLogging, enc, total,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);

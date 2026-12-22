@@ -10,8 +10,8 @@ The fix has three parts in streaming.h, all `static inline` so this check
 compiles the real code:
 
   Streaming_SdLoggingFor            the one predicate START and the cap share
-  Streaming_SdAdditiveApplies       the NQ1 SD writer term: SD, or USB + log
-  Streaming_SessionTransportMaxFreq USB + log = min(USB, SD, USB+SD curves)
+  Streaming_SdAdditiveApplies       the NQ1 SD writer term: SD, or USB / USB+SD + log
+  Streaming_SessionTransportMaxFreq USB + log takes the USB+SD curve
 
 This cuts those three functions, Streaming_TransportMaxFreq and the constants it
 reads out of streaming.h verbatim, compiles them, and requires, for EVERY
@@ -19,12 +19,14 @@ interface x format x channel count (0, 1, 2, 3, 5, 8, 10, 16) x board variant x
 digital-port flag:
 
   - without a log, the session term equals the interface's own term (unchanged);
-  - USB with a log equals min(USB, SD, USB+SD), so it is never above the SD
-    term (the issue's rule) and never above the measured USB+SD term (#719);
+  - USB with a log equals the USB+SD term: the same workload gets the same
+    cap under either spelling, and it is the curve measured on it (#719);
+  - that term is at or below USB's own in every cell, so adding a log can only
+    lower a USB session's cap;
   - SD, USB+SD and WiFi are unchanged with or without the flag;
   - the predicate is false for WiFi and true elsewhere only with SD enabled and
-    a file named; the SD writer term applies to SD always, to USB only with a
-    log, never to WiFi or USB+SD;
+    a file named; the SD writer term applies to SD always, to USB and USB+SD
+    only with a log, never to WiFi;
   - the issue's cell (USB, CSV, 5 channels, NQ1, log on) is at or below
     3475 Hz, the highest rate measured clean there.
 
@@ -67,9 +69,6 @@ MAIN = r'''
 static int fails;
 #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL "); printf(__VA_ARGS__); \
                               printf("\n"); fails++; } } while (0)
-static uint32_t min3(uint32_t a, uint32_t b, uint32_t c) {
-    uint32_t m = a < b ? a : b; return m < c ? m : c;
-}
 int main(void) {
     const StreamingInterface ifs[] = { StreamingInterface_USB, StreamingInterface_WiFi,
         StreamingInterface_SD, StreamingInterface_UsbAndSd };
@@ -83,16 +82,16 @@ int main(void) {
     for (uint32_t dio = 0; dio < 2; dio++) {
         StreamingInterface i = ifs[a]; StreamingEncoding e = encs[b]; uint32_t n = chans[c];
         uint32_t own  = Streaming_TransportMaxFreq(i, e, n, nq1, dio);
-        uint32_t sd   = Streaming_TransportMaxFreq(StreamingInterface_SD, e, n, nq1, dio);
         uint32_t both = Streaming_TransportMaxFreq(StreamingInterface_UsbAndSd, e, n, nq1, dio);
         uint32_t off  = Streaming_SessionTransportMaxFreq(i, false, e, n, nq1, dio);
         uint32_t on   = Streaming_SessionTransportMaxFreq(i, true, e, n, nq1, dio);
         CHECK(off == own, "iface %d enc %d n %u nq1 %u dio %u: no log %u != own %u",
               i, e, n, nq1, dio, off, own);
         if (i == StreamingInterface_USB) {
-            CHECK(on == min3(own, sd, both), "USB+log enc %d n %u nq1 %u dio %u: %u != min(%u,%u,%u)",
-                  e, n, nq1, dio, on, own, sd, both);
-            CHECK(on <= sd && on <= both, "USB+log above SD or USB+SD: %u", on);
+            CHECK(on == both, "USB+log enc %d n %u nq1 %u dio %u: %u != USB+SD %u",
+                  e, n, nq1, dio, on, both);
+            CHECK(on <= own, "USB+log enc %d n %u nq1 %u dio %u: %u above USB alone %u",
+                  e, n, nq1, dio, on, own);
         } else {
             CHECK(on == own, "iface %d enc %d n %u: flag changed it %u -> %u", i, e, n, own, on);
         }
@@ -108,12 +107,17 @@ int main(void) {
         CHECK(Streaming_SdAdditiveApplies(StreamingInterface_SD, lg), "SD term, SD, log %d", lg);
         CHECK(Streaming_SdAdditiveApplies(StreamingInterface_USB, lg) == (bool)lg, "SD term, USB, log %d", lg);
         CHECK(!Streaming_SdAdditiveApplies(StreamingInterface_WiFi, lg), "SD term, WiFi, log %d", lg);
-        CHECK(!Streaming_SdAdditiveApplies(StreamingInterface_UsbAndSd, lg), "SD term, USB+SD, log %d", lg);
+        CHECK(Streaming_SdAdditiveApplies(StreamingInterface_UsbAndSd, lg) == (bool)lg,
+              "SD term, USB+SD, log %d", lg);
     }
     /* the issue's cell: USB, CSV, 5 ch, NQ1, log on; clean at 3475, lossy at 3975 */
     uint32_t cell = Streaming_SessionTransportMaxFreq(StreamingInterface_USB, true,
                                                       Streaming_Csv, 5, 1, 0);
     CHECK(cell <= 3475u, "issue cell: %u > 3475 (the highest rate measured clean)", cell);
+    /* #719: USB+SD CSV 2 ch was walk-down validated clean at 7500 Hz */
+    uint32_t v2 = Streaming_SessionTransportMaxFreq(StreamingInterface_USB, true,
+                                                    Streaming_Csv, 2, 1, 0);
+    CHECK(v2 == 7500u, "USB+log CSV 2 ch: %u, not the 7500 Hz validated on USB+SD", v2);
     if (fails) return 1;
     printf("ok\n");
     return 0;
@@ -195,12 +199,14 @@ def sub(text, old, new):
 
 
 USB_LOG = '    if (iface == StreamingInterface_USB && sdLogging) {\n'
+ADD = ('((iface == StreamingInterface_USB ||\n'
+       '             iface == StreamingInterface_UsbAndSd) && sdLogging);')
 FN_MUTANTS = (
     ("main: no log term (session = the interface's own)",
      lambda c: sub(c, USB_LOG, '    if (0) {\n')),
-    ("SD curve dropped", lambda c: sub(c, '        if (sd < hz) hz = sd;\n', '        (void)sd;\n')),
-    ("USB+SD curve dropped (the #719 1-channel CSV cell)",
-     lambda c: sub(c, '        if (both < hz) hz = both;\n', '        (void)both;\n')),
+    ("the SD interface's curve instead of USB+SD's",
+     lambda c: sub(c, '        iface = StreamingInterface_UsbAndSd;\n',
+                   '        iface = StreamingInterface_SD;\n')),
     ("log term ignores the flag", lambda c: sub(c, USB_LOG, '    if (iface == StreamingInterface_USB) {\n')),
     ("log term on every interface", lambda c: sub(c, USB_LOG, '    if (sdLogging) {\n')),
     ("predicate lets WiFi log",
@@ -209,15 +215,13 @@ FN_MUTANTS = (
     ("predicate ignores the file name",
      lambda c: sub(c, 'return (iface != StreamingInterface_WiFi) && sdEnabled && fileNamed;',
                    'return (iface != StreamingInterface_WiFi) && sdEnabled;')),
-    ("main: SD writer term for SD only",
-     lambda c: sub(c, '(iface == StreamingInterface_USB && sdLogging);', 'false;')),
-    ("SD writer term for USB without a log",
-     lambda c: sub(c, '(iface == StreamingInterface_USB && sdLogging);',
-                   '(iface == StreamingInterface_USB);')),
-    ("SD writer term for USB+SD",
-     lambda c: sub(c, '(iface == StreamingInterface_USB && sdLogging);',
-                   '(iface == StreamingInterface_USB && sdLogging) || '
-                   '(iface == StreamingInterface_UsbAndSd);')),
+    ("main: SD writer term for SD only", lambda c: sub(c, ADD, 'false;')),
+    ("SD writer term for USB+SD left out",
+     lambda c: sub(c, ADD, '(iface == StreamingInterface_USB && sdLogging);')),
+    ("SD writer term for USB / USB+SD without a log",
+     lambda c: sub(c, ADD, '(iface == StreamingInterface_USB ||\n'
+                           '             iface == StreamingInterface_UsbAndSd);')),
+    ("SD writer term for WiFi with the flag", lambda c: sub(c, ADD, 'sdLogging;')),
 )
 
 C_MUTANTS = (

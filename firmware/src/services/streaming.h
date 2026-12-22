@@ -495,7 +495,10 @@ static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2us
  * their existing terms still bind (1ch=9000, 5ch=7500, 10ch, 16ch unchanged).
  * cMon fit to 0 — monitoring load is captured by `armed`. CSV is byte-bound
  * (the transport term binds it below this), so this is PB-only. Applied for the
- * SD interface only; UsbAndSd is uncharacterized (separate follow-up).
+ * SD interface and, since #1628, to any USB or USB+SD session that also writes
+ * the SD log (Streaming_SdAdditiveApplies). That extension is never-over by
+ * argument, not by measurement: the same writer task loses the same CPU, plus
+ * a USB stream's.
  */
 static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
                                                    uint32_t nMon, uint32_t isProtoBuf) {
@@ -923,31 +926,37 @@ static inline bool Streaming_SdLoggingFor(StreamingInterface iface,
 /**
  * Does the NQ1 SD writer-vs-scan term (#574) bound this session? (#1628)
  *
- * For the SD interface, always. For USB, when the session also logs to SD:
- * the same SD writer task runs, losing CPU to the same scan ISRs, and adding a
- * USB stream on top cannot make it faster, so a bound measured on SD alone is
- * an upper bound here too. UsbAndSd is deliberately unchanged: its SD side is
- * uncharacterized (see StreamingCapTerms.sdAdditiveHz) and its own measured
- * transport curve is what bounds it today; extending this to it is a separate,
- * measured decision.
+ * Whenever the session writes the SD log: the SD interface always does, and
+ * USB or UsbAndSd do when Streaming_SdLoggingFor says so. The term is a
+ * ceiling on the SD writer task, which loses CPU to the scan's ISRs; the same
+ * task does the same writes in all three, and a USB stream on top only adds
+ * load, so a ceiling measured on SD alone is never over for the others. It
+ * used to apply to the SD interface only, so a USB session that logged, with
+ * either spelling, could be admitted above the rate its own log sustains.
  */
 static inline bool Streaming_SdAdditiveApplies(StreamingInterface iface,
                                                bool sdLogging) {
     return (iface == StreamingInterface_SD) ||
-           (iface == StreamingInterface_USB && sdLogging);
+           ((iface == StreamingInterface_USB ||
+             iface == StreamingInterface_UsbAndSd) && sdLogging);
 }
 
 /**
  * The transport term for a session, including the SD log it writes (#1628).
  *
  * Without SD logging this is Streaming_TransportMaxFreq(iface, ...), unchanged.
- * A USB session that also logs to SD is, on the wire and on the card, the
- * USB+SD workload, so it is bounded by every transport curve measured on a
- * part of that workload or on all of it: USB (the stream), SD (the log alone)
- * and UsbAndSd (both at once). Each is an upper bound for this session, so
- * their min() is never over. UsbAndSd's curve is the one that catches a cell
- * the other two miss: CSV 1 channel, where the combined workload leaks between
- * 7000 and 8000 Hz (#719) while USB and SD alone allow more.
+ * A USB session that also logs to SD IS the UsbAndSd workload: the same
+ * buffer partition, the same no-wait USB branch in the encoder, the same SD
+ * writes. So it takes UsbAndSd's curve, the one transport curve measured on
+ * this workload (#719, walk-down validated with the SD side counted), and the
+ * two spellings of one session get one cap. That curve is at or below USB's
+ * in every cell (pinned by tests/host/check_1628_sd_logging_cap.py).
+ *
+ * Not the SD interface's curve: its CSV and JSON fits were pulled down by
+ * many-channel SD-only soaks (the CSV A 42000->36000 note above), so at low
+ * channel counts they sit far under rates measured clean on this workload
+ * (CSV 2 ch: 2571 Hz against 7500 Hz validated, #719). The SD writer's own
+ * ceiling is applied separately, as the #574 term (Streaming_SdAdditiveApplies).
  */
 static inline uint32_t Streaming_SessionTransportMaxFreq(StreamingInterface iface,
                                                          bool sdLogging,
@@ -955,18 +964,11 @@ static inline uint32_t Streaming_SessionTransportMaxFreq(StreamingInterface ifac
                                                          uint32_t totalChannels,
                                                          uint32_t isNQ1,
                                                          uint32_t dioOn) {
-    uint32_t hz = Streaming_TransportMaxFreq(iface, encoding, totalChannels,
-                                             isNQ1, dioOn);
     if (iface == StreamingInterface_USB && sdLogging) {
-        uint32_t sd = Streaming_TransportMaxFreq(StreamingInterface_SD, encoding,
-                                                 totalChannels, isNQ1, dioOn);
-        uint32_t both = Streaming_TransportMaxFreq(StreamingInterface_UsbAndSd,
-                                                   encoding, totalChannels,
-                                                   isNQ1, dioOn);
-        if (sd < hz) hz = sd;
-        if (both < hz) hz = both;
+        iface = StreamingInterface_UsbAndSd;
     }
-    return hz;
+    return Streaming_TransportMaxFreq(iface, encoding, totalChannels,
+                                      isNQ1, dioOn);
 }
 
 /**
@@ -1001,9 +1003,9 @@ typedef struct {
      *  instead -- the same POSITION in the min(), a different law. Never 0. */
     uint32_t adcAdditiveHz;
     /** Per-interface, per-format transport term. Streaming_TransportMaxFreq
-     *  for the interface, or, for a USB session that also logs to SD, the min
-     *  of the USB, SD and USB+SD curves (Streaming_SessionTransportMaxFreq,
-     *  #1628). Always applicable, so never 0. */
+     *  for the interface, or, for a USB session that also logs to SD, the
+     *  USB+SD curve (Streaming_SessionTransportMaxFreq, #1628). Always
+     *  applicable, so never 0. */
     uint32_t transportHz;
     /** Scan-retrigger bound, 0 when no MODULE7 scan is armed. NQ1:
      *  MC12b_HardwareScanMaxFreq (the FRM-documented #539 limit). NQ2/NQ3:
@@ -1011,9 +1013,9 @@ typedef struct {
      *  EOS/event terms). */
     uint32_t scanBoundHz;
     /** SD writer-vs-scan term (Streaming_SdAdditiveCap_NQ1, #574). Non-zero
-     *  only on NQ1, for the SD interface or a USB session that also logs to SD
-     *  (Streaming_SdAdditiveApplies, #1628); 0 everywhere else, including
-     *  UsbAndSd, which is uncharacterized and deliberately not bounded here. */
+     *  only on NQ1, and only for a session that writes the SD log: the SD
+     *  interface, or USB / UsbAndSd with SD logging on
+     *  (Streaming_SdAdditiveApplies, #1628). 0 everywhere else. */
     uint32_t sdAdditiveHz;
     /** Enabled public channel count THIS computation used.
      *
