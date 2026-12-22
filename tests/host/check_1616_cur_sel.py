@@ -31,8 +31,15 @@ the part's specified range. Checks, all read from the sources:
       helper; names a port K register; passes a port K to a GPIO_Port call; or
       puts an entry on bit 6 of a port K (alias or literal); and core.yml
       leaves package pin 94 (RK6) unassigned, so an MCC regeneration cannot
-      start driving it. Code written to hide a write (token pasting, pointer
-      arithmetic from another port) is out of scope.
+      start driving it. The 5 V rail enable (RD0) gets the same treatment:
+      only Power_Write's three reviewed writes may name a rail writer, no
+      file names a port D register (bar three exempt input-capture reads),
+      no table entry sits on port D bit 0 (bar the rail's own power-config
+      entry), and no port-D call has a literal mask with bit 0 set. Port
+      arguments may be parenthesised or cast. Port-D calls with RUNTIME masks
+      (DIO.h) take them from the DIO tables, which the entry check covers.
+      Code written to hide a write (token pasting, pointer arithmetic from
+      another port) is out of scope.
 Then each mutant must fail, with its own expected message.
 
 All parsing runs on a preprocessed copy: backslash-newline joined FIRST, then
@@ -320,23 +327,40 @@ ALLOWED = {
     'firmware/src/state/board/CommonBoardPinDefs.h': {'pin': 2},     # the #define line
     'firmware/src/state/board/CommonBoardConfig.h': {'pin': 2, 'flag': 1},  # COMMON_POWER_CONFIG
     'firmware/src/HAL/Power/PowerApi.h': {'pin': 1, 'flag': 1},      # the two fields
-    'firmware/src/HAL/Power/PowerApi.c': {'pin': 4, 'flag': 1, 'helper': 4},  # the helper and its calls
+    # the helper and its calls; the rail's three writes in Power_Write
+    'firmware/src/HAL/Power/PowerApi.c': {'pin': 4, 'flag': 1, 'helper': 4, 'rail': 3},
 }
-# Exact statements that may name a port K register, each removed (once, and it
-# must be there) before counting, so the allowance cannot be traded for a write.
+# Exact text that may name a port K/D register or a port D bit-0 entry, each
+# removed (exactly the stated number of times, and it must be there) before
+# counting, so the allowance cannot be traded for a write.
 EXEMPT_TEXT = {
-    'firmware/src/services/SCPI/SCPIInterface.c': ['(TRISK >> 5) & 1'],
+    'firmware/src/services/SCPI/SCPIInterface.c': [('(TRISK >> 5) & 1', 1)],
+    'firmware/src/HAL/UserIC/UserIC.c': [('&PORTD,', 3)],               # input-capture pin reads
+    'firmware/src/state/board/CommonBoardConfig.h':                     # the rail's own entry
+        [('.EN_5_10V_Ch = PWR_5V_EN_PORT, .EN_5_10V_Bit = PORTS_BIT_POS_0', 1)],
 }
 # Generated headers the scan skips but whose port K aliases it must know.
 ALIAS_SOURCES = ('firmware/src/config/default/peripheral/gpio/pin_definitions.h',
                  'firmware/src/config/default/system/ports/sys_ports.h')
 BASE_KPORTS = ('GPIO_PORT_K', 'PORT_CHANNEL_K', 'SYS_PORT_K')
+BASE_DPORTS = ('GPIO_PORT_D', 'PORT_CHANNEL_D', 'SYS_PORT_D')
+RAIL_BIT = 0           # RD0 = PWR_5V_EN
 PIN_NUM = r'(?:150|0x96)[uU]?\b'
+RD0_NUM = r'(?:48|0x30)[uU]?\b'
+# Opening parentheses and casts that may stand in front of a port argument.
+ARG_PREFIX = r'(?:\(\s*(?:(?:GPIO_PORT|SYS_PORT|uint32_t|unsigned|int)\s*\)\s*)?)*'
 TOKENS = {
     'pin': re.compile(r'\bGPIO_PIN_RK6\b|\bSYS_PORT_PIN_RK6\b|\bPWR_5V_CUR_SEL_PIN\b|\bCUR_SEL_Pin\b'
                       r'|\(\s*(?:GPIO_PIN|SYS_PORT_PIN|uint32_t|unsigned)\s*\)\s*\(?\s*' + PIN_NUM +
                       r'|\b(?:GPIO_Pin|SYS_PORT_Pin|PLIB_PORTS_Pin)\w*\s*\(\s*\(?\s*' + PIN_NUM +
                       r'|\b(?:GPIO_PIN|SYS_PORT_PIN)_R[A-K]\d+\s*[-+]'),
+    # The 5 V rail enable (RD0): only Power_Write may switch it, so that the
+    # current-limit select always rides with it (#1616 audit r1).
+    'rail': re.compile(r'\bPWR_5V_EN_(?:Set|Clear|Toggle|OutputEnable|InputEnable)\b'
+                       r'|\bPWR_5V_EN_PIN\b|\bGPIO_PIN_RD0\b|\bSYS_PORT_PIN_RD0\b'
+                       r'|\(\s*(?:GPIO_PIN|SYS_PORT_PIN|uint32_t|unsigned)\s*\)\s*\(?\s*' + RD0_NUM +
+                       r'|\b(?:GPIO_Pin|SYS_PORT_Pin|PLIB_PORTS_Pin)\w*\s*\(\s*\(?\s*' + RD0_NUM),
+    'dreg': re.compile(r'\b(?:LAT|TRIS|ODC|CNPU|CNPD|ANSEL|CNEN|PORT)D(?:SET|CLR|INV|bits)?\b'),
     'flag': re.compile(r'\bCUR_SEL_Driven\b'),
     'helper': re.compile(r'\bPower_SelectRailCurrentLimit\b'),
     'kreg': re.compile(r'\b(?:LAT|TRIS|ODC|CNPU|CNPD|ANSEL|CNEN|PORT)K(?:SET|CLR|INV|bits)?\b'),
@@ -344,7 +368,8 @@ TOKENS = {
 }
 TOKEN_WHAT = {'pin': 'names the RK6/CUR_SEL pin', 'flag': 'names CUR_SEL_Driven',
               'helper': 'names Power_SelectRailCurrentLimit',
-              'kreg': 'names a port K register', 'kcall': 'passes a port K to a port call'}
+              'kreg': 'names a port K register', 'kcall': 'passes a port K to a port call',
+              'rail': 'names a 5 V rail-enable (RD0) writer', 'dreg': 'names a port D register'}
 # What the reviewed code calls: redefining any of these where it is compiled
 # would change it without touching its text.
 REVIEWED_NAMES = ('GPIO_PinClear', 'GPIO_PinOutputEnable', 'GPIO_PinInputEnable', 'GPIO_PinSet',
@@ -362,9 +387,9 @@ def strip_strings(src):
     return re.sub(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', '""', src)
 
 
-def k_aliases(texts):
-    """Every name #defined (directly or through another alias) as a port K."""
-    known = set(BASE_KPORTS) | {r'\(\s*(?:GPIO_PORT|SYS_PORT)\s*\)\s*9[uU]?'}
+def port_aliases(texts, base, index):
+    """Every name #defined (directly or through another alias) as one port."""
+    known = set(base) | {r'\(\s*(?:GPIO_PORT|SYS_PORT)\s*\)\s*%d[uU]?' % index}
     defs = []
     for text in texts:
         defs += re.findall(r'^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+\(?\s*(\w+)\s*\)?[ \t]*$',
@@ -381,19 +406,32 @@ def k_aliases(texts):
 
 def scan_tree(files, alias_texts=()):
     errs = []
-    kports = k_aliases(list(files.values()) + list(alias_texts))
-    kalt = '|'.join(k if k.startswith('\\(') else re.escape(k) for k in kports)
+    texts = list(files.values()) + list(alias_texts)
+    def alt(names):
+        return '|'.join(k if k.startswith('\\(') else re.escape(k) for k in names)
+    kalt = alt(port_aliases(texts, BASE_KPORTS, 9))
+    dalt = alt(port_aliases(texts, BASE_DPORTS, 3))
+    call = r'\b(?:GPIO_Port|SYS_PORT_|PLIB_PORTS_)\w*\s*\(\s*(?:\w+\s*,\s*)?' + ARG_PREFIX
     tokens = dict(TOKENS)
-    tokens['kcall'] = re.compile(r'\b(?:GPIO_Port|SYS_PORT_|PLIB_PORTS_)\w*\s*\(\s*(?:\w+\s*,\s*)?(?:%s)(?!\w)' % kalt)
-    kbit = [re.compile(r'(?:%s)(?!\w)\s*,\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt),
-            re.compile(r'=\s*(?:%s)(?!\w)\s*,\s*\.\w+\s*=\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt)]
+    tokens['kcall'] = re.compile(call + r'(?:%s)(?!\w)' % kalt)
+    def entry(a):
+        tail = r'(?!\w)[\s)]*,\s*' + ARG_PREFIX + r'(?:PORTS_BIT_POS_)?(\d+)[uU]?\b'
+        return [re.compile(ARG_PREFIX + r'(?:%s)' % a + tail),
+                re.compile(r'=\s*' + ARG_PREFIX + r'(?:%s)(?!\w)[\s)]*,\s*\.\w+\s*=\s*' % a
+                           + ARG_PREFIX + r'(?:PORTS_BIT_POS_)?(\d+)[uU]?\b')]
+    kbit = entry(kalt)
+    dbit = entry(dalt)
+    # A port-D call whose mask is a literal with the rail bit set. DIO.h's
+    # port-D calls take runtime masks from the DIO tables, which dbit covers.
+    dmask = re.compile(call + r'(?:%s)(?!\w)[\s)]*,\s*\(?\s*(0x[0-9a-fA-F]+|\d+)[uU]?\s*'
+                       r'(?:<<\s*(\d+)[uU]?)?' % dalt)
     redefine = re.compile(r'^[ \t]*#[ \t]*(?:define|undef)[ \t]+(%s)\b' % '|'.join(REVIEWED_NAMES), re.M)
     for rel, text in sorted(files.items()):
         src = strip_strings(preprocess(text))
-        for exempt in EXEMPT_TEXT.get(rel, []):
-            if src.count(exempt) != 1:
-                errs.append('C5 %s: expected the exempt statement %r exactly once' % (rel, exempt))
-            src = src.replace(exempt, ' ', 1)
+        for exempt, times in EXEMPT_TEXT.get(rel, []):
+            if src.count(exempt) != times:
+                errs.append('C5 %s: expected the exempt text %r exactly %d time(s)' % (rel, exempt, times))
+            src = src.replace(exempt, ' ')
         allowed = ALLOWED.get(rel, {})
         for cls, rx in tokens.items():
             n = len(rx.findall(src))
@@ -404,6 +442,15 @@ def scan_tree(files, alias_texts=()):
             for b in rx.findall(src):
                 if int(b) == CUR_SEL_BIT:
                     errs.append('C5 %s: an entry puts port K bit %s (RK6) under another driver' % (rel, b))
+        for rx in dbit:
+            for b in rx.findall(src):
+                if int(b) == RAIL_BIT:
+                    errs.append('C5 %s: an entry puts port D bit %s (the 5 V rail enable) under '
+                                'another driver' % (rel, b))
+        for val, shift in dmask.findall(src):
+            mask = int(val, 0) << (int(shift) if shift else 0)
+            if mask & (1 << RAIL_BIT):
+                errs.append('C5 %s: a port D call with mask %s writes the 5 V rail enable' % (rel, val))
         if rel in NO_REDEFINE_IN:
             for name in redefine.findall(src):
                 if not (rel == P['pins'] and name == 'PWR_5V_CUR_SEL_PIN') and \
@@ -581,11 +628,37 @@ MUTANTS = [
      lambda t: t + '\n#define DIO_EN_X_PORT GPIO_PORT_K\nstatic const int x[] = { DIO_EN_X_PORT, PORTS_BIT_POS_6 };\n',
      'under another driver'),
     ('the SCPI TRISK allowance traded for a write', 'files:firmware/src/services/SCPI/SCPIInterface.c',
-     lambda t: t.replace('(TRISK >> 5) & 1', '(TRISKCLR = 0x40U)', 1), 'exempt statement'),
+     lambda t: t.replace('(TRISK >> 5) & 1', '(TRISKCLR = 0x40U)', 1), 'exempt text'),
     ('GPIO_PinClear redefined in PowerApi.c', 'power_c',
      lambda t: '#define GPIO_PinClear GPIO_PinSet\n' + t, '#define/#undef of GPIO_PinClear'),
     ('the critical section defined away', 'power_c',
      lambda t: '#undef taskENTER_CRITICAL\n#define taskENTER_CRITICAL()\n' + t, 'taskENTER_CRITICAL'),
+    # C5, Codex audit r1: a second rail writer, and prefixed port arguments
+    ('a second rail-on in Power_Init', 'power_c',
+     _swap('    PWR_3_3V_EN_Set();', '    PWR_5V_EN_Set();\n    PWR_3_3V_EN_Set();'), 'rail-enable (RD0) writer'),
+    ('rail-on ahead of the critical section', 'power_c',
+     _swap('    taskENTER_CRITICAL();\n    EN_5_10V_Val_Current',
+           '    if (pWriteVariables->EN_5_10V_Val) { PWR_5V_EN_Set(); }\n    taskENTER_CRITICAL();\n    EN_5_10V_Val_Current'),
+     'rail-enable (RD0) writer'),
+    ('the rail pin elsewhere', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PinSet(GPIO_PIN_RD0); }\n', 'rail-enable (RD0) writer'),
+    ('the rail pin by number', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PinSet((GPIO_PIN)48U); }\n', 'rail-enable (RD0) writer'),
+    ('a port D register write', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { LATDSET = 1U; }\n', 'names a port D register'),
+    ('a port D call with a literal rail mask', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet(GPIO_PORT_D, 0x1U); }\n', 'writes the 5 V rail enable'),
+    ('a port D call with a shifted literal mask', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet((GPIO_PORT_D), 1U << 0); }\n', 'writes the 5 V rail enable'),
+    ('a DIO enable moved onto RD0', 'common',
+     _swap('DIO_EN_4_PORT, PORTS_BIT_POS_7', 'DIO_EN_4_PORT, PORTS_BIT_POS_0'), 'port D bit 0'),
+    ('a parenthesised port K argument', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet((GPIO_PORT_K), 0x40U); }\n', 'passes a port K'),
+    ('a cast port K argument', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortOutputEnable((GPIO_PORT)GPIO_PORT_K, 0x40U); }\n',
+     'passes a port K'),
+    ('a parenthesised port K table entry', 'common',
+     _swap('DIO_EN_5_PORT, PORTS_BIT_POS_7,', '(GPIO_PORT_K), PORTS_BIT_POS_6,'), 'under another driver'),
     ('MCC assigns pin 94', 'core',
      lambda t: re.sub(r"(BSP_PIN_94_FUNCTION_TYPE:\n(?:.*\n){0,6}?\s+value: )''", r'\1GPIO', t, count=1),
      'package pin 94'),

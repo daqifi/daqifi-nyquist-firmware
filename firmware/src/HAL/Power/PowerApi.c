@@ -385,12 +385,14 @@ void Power_Init(
     pData = pInitData;
     pWriteVariables = pInitVars;
 
-    /* #1616: release CUR_SEL first, so the "high limit only while the 5 V
-     * rail is on" rule holds for the whole app run. The rail is off here
-     * (GPIO_Initialize latches PWR_5V_EN low). CUR_SEL is not released
-     * already: the bootloader's SYS_PORTS_Initialize makes RK6 an output at
-     * latch 0 and GPIO_Initialize never changes its direction, so after a
-     * bootloader handoff it would otherwise stay driven low (high limit). */
+    /* #1616: release CUR_SEL first, before anything here or later can turn
+     * the 5 V rail on. The bootloader's SYS_PORTS_Initialize makes RK6 an
+     * output at latch 0 and GPIO_Initialize never changes its direction, so
+     * after a bootloader handoff RK6 is driven low from reset until this line
+     * (CRC, settings load, scheduler start). That window is harmless: the
+     * rail is off throughout (GPIO_Initialize latches PWR_5V_EN low and only
+     * Power_Write turns it on), and the AP2553's limit only matters while it
+     * conducts. Without this release RK6 would stay driven for the whole run. */
     Power_SelectRailCurrentLimit(false);
 
     /* Defensive zero-init for retained-RAM safety (#409). tPowerData and
