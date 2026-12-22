@@ -2576,10 +2576,16 @@ check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.
 # throwing packets away. Compiles the deciding functions out of streaming.c.
 .PHONY: check-1526-sd-only-waits
 check-1526-sd-only-waits: check_1526_sd_only_waits.py check_1425_usb_never_blocks_sd.py \
-                          ../../firmware/src/services/streaming.c $(RECIPES)
+                          check_1526_hold_write.py \
+                          ../../firmware/src/services/streaming.c \
+                          ../../firmware/src/services/sd_card_services/sd_card_manager.c $(RECIPES)
 	@python3 check_1526_sd_only_waits.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1526_sd_only_waits.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1526_sd_only_waits.py ../../firmware/src/services/streaming.c
+	@# #1526 r7: FAILNext 5 holds the first write after 64 KiB LANDED.
+	@python3 check_1526_hold_write.py --self-test ../../firmware/src/services/sd_card_services/sd_card_manager.c >/dev/null \
+	  || { python3 check_1526_hold_write.py --self-test ../../firmware/src/services/sd_card_services/sd_card_manager.c; exit 1; }
+	@python3 check_1526_hold_write.py ../../firmware/src/services/sd_card_services/sd_card_manager.c
 
 # #1526: the encodings an SD-only session waits with (CSV, and protobuf with
 # the digital port off) encode a wait's backlog sample by sample. The REAL

@@ -2778,6 +2778,14 @@ static void Streaming_Start(void) {
     }
 }
 
+/* #1526 r7: how long a transport has been down. The trackers use 0 for
+ * "up", so one marked down at tick 0 stores 1, one tick ahead of now; plain
+ * now - since then reads that first tick as ~49 days and ends the session at
+ * once. Count it as 0 instead. Every other tick is exact or one tick short. */
+static TickType_t Streaming_DownTicks(TickType_t since, TickType_t now) {
+    return ((since == 1U) && (now == 0U)) ? 0U : (TickType_t)(now - since);
+}
+
 /*!
  * #397 Self-heal: check the health of every transport selected by
  * ActiveInterface.  Returns true if every configured transport has been
@@ -2811,7 +2819,7 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 // Use 1 as "armed" sentinel to disambiguate from 0=healthy.
                 gTransportDownSinceUsb = (now == 0) ? 1 : now;
             }
-            usbDead = ((now - gTransportDownSinceUsb) >= graceTicks);
+            usbDead = (Streaming_DownTicks(gTransportDownSinceUsb, now) >= graceTicks);
         }
     } else {
         gTransportDownSinceUsb = 0;
@@ -2835,7 +2843,7 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
             if (gTransportDownSinceWifi == 0) {
                 gTransportDownSinceWifi = (now == 0) ? 1 : now;
             }
-            wifiDead = ((now - gTransportDownSinceWifi) >= graceTicks);
+            wifiDead = (Streaming_DownTicks(gTransportDownSinceWifi, now) >= graceTicks);
         }
     } else {
         gTransportDownSinceWifi = 0;
@@ -2851,7 +2859,7 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
             if (gTransportDownSinceSd == 0) {
                 gTransportDownSinceSd = (now == 0) ? 1 : now;
             }
-            sdDead = ((now - gTransportDownSinceSd) >= graceTicks);
+            sdDead = (Streaming_DownTicks(gTransportDownSinceSd, now) >= graceTicks);
         }
     } else {
         gTransportDownSinceSd = 0;

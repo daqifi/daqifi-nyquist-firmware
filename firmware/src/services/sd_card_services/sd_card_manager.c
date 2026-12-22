@@ -1517,18 +1517,18 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
     return 0u;
 }
 
-/* #1526: FAILNext 5's consume, called by SDCardWrite before every write. */
-static void sd_FailNextHoldWrite(uint32_t writing) {
+/* #1526: FAILNext 5's consume, called by SDCardWrite before every write.
+ * It only decides; the bytes are counted after the write, by what landed
+ * (sd_FailNextHoldWriteCount), so a short write near a full card does not
+ * count bytes that never reached it (r7). */
+static void sd_FailNextHoldWrite(void) {
     uint32_t holdMs = 0U;
     taskENTER_CRITICAL();
     if ((gFailNextHoldWriteMs != 0U) && (gSDCardData.currentProcessState ==
-            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
-        if (gHoldWriteBytesSeen >= SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES) {
-            holdMs = gFailNextHoldWriteMs;
-            gFailNextHoldWriteMs = 0U;
-        } else {
-            gHoldWriteBytesSeen += writing;
-        }
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE) &&
+            (gHoldWriteBytesSeen >= SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES)) {
+        holdMs = gFailNextHoldWriteMs;
+        gFailNextHoldWriteMs = 0U;
     }
     taskEXIT_CRITICAL();
     if (holdMs != 0U) {
@@ -1536,6 +1536,18 @@ static void sd_FailNextHoldWrite(uint32_t writing) {
               "for %u ms. NOT a card fault.", (unsigned)holdMs);
         vTaskDelay(pdMS_TO_TICKS(holdMs));
     }
+}
+
+/* #1526: FAILNext 5's count, called by SDCardWrite after a write with the
+ * bytes that landed. Live session writes only, as the consume above. */
+static void sd_FailNextHoldWriteCount(uint32_t written) {
+    taskENTER_CRITICAL();
+    if ((gFailNextHoldWriteMs != 0U) && (gSDCardData.currentProcessState ==
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
+        uint32_t seen = gHoldWriteBytesSeen + written;
+        gHoldWriteBytesSeen = (seen < gHoldWriteBytesSeen) ? UINT32_MAX : seen;
+    }
+    taskEXIT_CRITICAL();
 }
 
 /* #1422: SYST:STOR:SD:FAILNext 3's consume, called by SDCardWrite after every
@@ -1840,7 +1852,7 @@ static int SDCardWrite() {
         goto __exit;
     }
 
-    sd_FailNextHoldWrite((uint32_t)gSDCardData.writeBufferLength);  /* #1526 */
+    sd_FailNextHoldWrite();  /* #1526 */
 
     const uint8_t* src = gSDCardData.writeBuffer
                        + gSDCardData.sdCardWriteBufferOffset;
@@ -1915,6 +1927,7 @@ static int SDCardWrite() {
         gSDCardData.fileCrcRunning =
                 CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
         sd_NoteStreamWrite((uint32_t)folded);                /* #1445 */
+        sd_FailNextHoldWriteCount((uint32_t)folded);         /* #1526 */
         sd_FailNextCardDropAfterWrite((uint32_t)writeLen);   /* #1422 */
     }
 __exit:

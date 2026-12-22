@@ -167,7 +167,8 @@ static bool gFailNextSessionWrite = false;
 static void sd_FailNextCardDropAfterWrite(uint32_t written) { (void)written; }
 
 /* #1526: FAILNext 5 holds a write before it is issued. Nothing here arms it. */
-static void sd_FailNextHoldWrite(uint32_t writing) { (void)writing; }
+static void sd_FailNextHoldWrite(void) { }
+static void sd_FailNextHoldWriteCount(uint32_t written) { (void)written; }
 
 /* #1445: the real SDCardWrite reports every byte that landed, so a close that
  * loses them can count them. This records what it was told; the tail checks a
