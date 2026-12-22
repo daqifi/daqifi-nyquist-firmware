@@ -362,6 +362,11 @@ name: host-tests
 #     same reasoning as the JSON_StringEscape.h entry above -- not the whole
 #     services/ directory. JSON_Encoder.c is already listed; this adds
 #     streaming.c and streaming.h, which were not previously triggers here.
+#   - check_1626_dio_enable_boot_latch.py (#1626): reads plib_gpio.c/.h
+#     (config/default/**), the DIO table (state/**) and the bootloader's port
+#     setup (bootloader/.../usbdevice_pic32mz_ef_sk/**), all already covered,
+#     AND the MCC project file firmware/daqifi.X/daqifi_default/components/
+#     core.yml, which is outside firmware/src and gets its own entry.
 
 on:
   pull_request:
@@ -578,6 +583,9 @@ on:
       # #881: test_881_wifi_reset.c splices Iperf2_Stop()/MaybeAutoReset() out
       # of this file (iperf2's auto-reset is one of the hard-reset callers).
       - 'firmware/src/services/wifi_services/iperf2/iperf2.c'
+      # #1626: check_1626_dio_enable_boot_latch.py reads the MCC project file the
+      # GPIO PLIB is generated from, so an MCC-only change must run it.
+      - 'firmware/daqifi.X/daqifi_default/components/core.yml'
   push:
     branches: [main]
     paths:
@@ -759,6 +767,9 @@ on:
       # #881: test_881_wifi_reset.c splices Iperf2_Stop()/MaybeAutoReset() out
       # of this file (iperf2's auto-reset is one of the hard-reset callers).
       - 'firmware/src/services/wifi_services/iperf2/iperf2.c'
+      # #1626: check_1626_dio_enable_boot_latch.py reads the MCC project file the
+      # GPIO PLIB is generated from, so an MCC-only change must run it.
+      - 'firmware/daqifi.X/daqifi_default/components/core.yml'
 
 permissions:
   contents: read   # checkout + gcc build + run only, no writes
