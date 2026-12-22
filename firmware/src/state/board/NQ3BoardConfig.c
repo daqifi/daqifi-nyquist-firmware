@@ -201,7 +201,7 @@ const tBoardConfig NQ3BoardConfig = {
         },
         .Size = 8
     },
-    .PowerConfig = COMMON_POWER_CONFIG,
+    .PowerConfig = COMMON_POWER_CONFIG(false), /* #1616: RK6 wiring not checked on this variant */
     .UIConfig = COMMON_UI_CONFIG,
     .StreamingConfig = COMMON_STREAMING_CONFIG,
     .csvChannelHeadersFirst = COMMON_CSV_CHANNEL_HEADERS_FIRST,
