@@ -77,7 +77,19 @@ static void* BoardRunTimeConfig_Get(int which) {
 
 uint32_t CoherentPool_TotalSize(void) { return COHERENT_POOL_DEFAULT_SIZE; }
 
+/* #1631: the two runtime inputs the SD-only ring sizing reads. The pool size
+ * is the REAL STATIC_POOL_SIZE (extracted from StreamingBufferPool.c); the
+ * queue depth is settable, defaulting to the real boot depth. */
+static uint32_t g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+uint32_t StreamingBufferPool_TotalSize(void) { return STATIC_POOL_SIZE; }
+uint32_t AInSampleList_QueueCapacity(void) { return g_queueCap; }
+/* AInSample.h is not host-includable. Only the sampleElemSize == 0 fallback
+ * reaches this; the tests below pass the element size explicitly. */
+#define MAX_AIN_PUBLIC_CHANNELS 16
+static size_t AInSampleList_ElementSize(uint8_t ch) { return 8u + 4u * ch; }
+
 /* ---- The REAL functions under test, spliced verbatim ---- */
+#include "gen_1631_ring.h"
 #include "gen_1279_autobuf.h"
 #include "gen_1279_due.h"
 
@@ -102,7 +114,7 @@ static SdLayout after_stream(StreamingInterface iface, bool sdEnable,
     strncpy(g_sd.file, file, sizeof(g_sd.file) - 1);
     g_sd.file[sizeof(g_sd.file) - 1] = '\0';
     Streaming_ComputeAutoBuffers(&usb, &wifi, &sdCirc, &sdDma, &usbDma,
-                                 &wifiDma, &enc);
+                                 &wifiDma, &enc, 0u);
     /* StreamingBufferPool_Partition clamps the SD circular to its floor. */
     if (sdCirc < STREAMING_SD_CIRCULAR_MIN) sdCirc = STREAMING_SD_CIRCULAR_MIN;
     SdLayout l = { sdCirc, prepare_sd_dma(sdDma) };
@@ -188,6 +200,86 @@ TEST(each_buffer_alone_triggers) {
                                  SD_CARD_MANAGER_MIN_WBUFFER_SIZE, 0u));
 }
 
+/* ---- #1631: the SD-only ring gets the pool memory the queue cannot use ---- */
+
+/* Slot cost = element + the int16_t free-list index, as Partition charges it.
+ * Element sizes from the device (#1631): 28 B at 5 channels, 72 B at 16. */
+#define ELEM_5CH  28u
+#define ELEM_16CH 72u
+
+typedef struct { uint32_t usb, wifi, sdCirc, enc; } AutoLayout;
+
+static AutoLayout auto_layout(StreamingInterface iface, size_t elem) {
+    uint32_t sdDma, usbDma, wifiDma;
+    AutoLayout l;
+    g_sc.ActiveInterface = iface;
+    g_sd.enable = true;
+    strcpy(g_sd.file, "log.bin");
+    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &sdDma, &usbDma,
+                                 &wifiDma, &l.enc, elem);
+    return l;
+}
+
+/* The slots the partition carves from what the rings leave (its own formula:
+ * 4-byte-aligned buffer total, then whole slots). */
+static uint32_t slots_left(AutoLayout l, size_t elem) {
+    uint32_t bufs = (l.usb + l.wifi + l.enc + l.sdCirc + 3u) & ~3u;
+    return (STATIC_POOL_SIZE - bufs) / (uint32_t)(elem + sizeof(int16_t));
+}
+
+TEST(sd_only_ring_takes_the_idle_pool_at_5_channels) {
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_5CH);
+    /* ~104 KB idle at 5 channels: the ring reaches its ceiling. */
+    ASSERT_EQ(l.sdCirc, STREAMING_SD_CIRCULAR_MAX);
+    ASSERT_TRUE(slots_left(l, ELEM_5CH) >= DEFAULT_AIN_SAMPLE_COUNT);
+}
+
+TEST(sd_only_ring_keeps_every_queue_slot_at_16_channels) {
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    ASSERT_TRUE(l.sdCirc > SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    ASSERT_TRUE(l.sdCirc < STREAMING_SD_CIRCULAR_MAX);
+    ASSERT_EQ(l.sdCirc % 512u, 0u);
+    ASSERT_TRUE(slots_left(l, ELEM_16CH) >= DEFAULT_AIN_SAMPLE_COUNT);
+    /* And it took all but less than one sector of what was idle. */
+    AutoLayout bigger = l;
+    bigger.sdCirc += 512u;
+    ASSERT_TRUE(slots_left(bigger, ELEM_16CH) < DEFAULT_AIN_SAMPLE_COUNT);
+}
+
+TEST(sd_only_ring_respects_a_grown_queue) {
+    /* If the heap ever let the queue grow, those slots are usable and kept. */
+    g_queueCap = 1300u;
+    AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    ASSERT_TRUE(l.sdCirc > SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    ASSERT_TRUE(slots_left(l, ELEM_16CH) >= 1300u);
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+}
+
+TEST(sd_only_ring_never_below_the_old_fixed_size) {
+    /* A queue so deep nothing is idle: the ring stays at the pre-#1631 32 KB. */
+    g_queueCap = 10000u;
+    AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    ASSERT_EQ(l.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    ASSERT_EQ(Streaming_SdOnlyRingSize(1000u, 2000u, 74u, 1100u),
+              SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+}
+
+TEST(usb_plus_sd_keeps_the_fixed_ring) {
+    /* USB is primary there; only SD-only changes. */
+    AutoLayout l = auto_layout(StreamingInterface_UsbAndSd, ELEM_5CH);
+    ASSERT_EQ(l.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+}
+
+TEST(ring_size_rounds_to_sectors_and_clamps) {
+    /* 50,000 B idle -> 49,664 (97 sectors). */
+    ASSERT_EQ(Streaming_SdOnlyRingSize(100003u, 50000u, 0u, 0u), 49664u);
+    /* Plenty idle -> the ceiling. */
+    ASSERT_EQ(Streaming_SdOnlyRingSize(1000000u, 0u, 1u, 1u), STREAMING_SD_CIRCULAR_MAX);
+}
+
 int main(void) {
     printf("test_1279_sd_idle_buffer_restore\n");
     RUN(boot_layout_needs_no_restore);
@@ -198,5 +290,11 @@ int main(void) {
     RUN(restore_converges);
     RUN(static_sd_buffer_config_is_honoured);
     RUN(each_buffer_alone_triggers);
+    RUN(sd_only_ring_takes_the_idle_pool_at_5_channels);
+    RUN(sd_only_ring_keeps_every_queue_slot_at_16_channels);
+    RUN(sd_only_ring_respects_a_grown_queue);
+    RUN(sd_only_ring_never_below_the_old_fixed_size);
+    RUN(usb_plus_sd_keeps_the_fixed_ring);
+    RUN(ring_size_rounds_to_sectors_and_clamps);
     return TEST_SUMMARY();
 }

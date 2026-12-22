@@ -237,6 +237,13 @@ extern "C" {
     size_t AInSampleList_PoolCapacity(void);
 
     /**
+     * #1631: slots the FreeRTOS sample queue holds now. The pool can be
+     * carved larger, but only this many slots can be in flight; it grows only
+     * when the heap allows (see AInSampleList_InitializeExternal).
+     */
+    uint32_t AInSampleList_QueueCapacity(void);
+
+    /**
      * @brief Returns the number of samples currently allocated (in use).
      */
     uint32_t AInSampleList_PoolInUse(void);

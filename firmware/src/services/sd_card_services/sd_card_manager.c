@@ -815,7 +815,10 @@ typedef struct {
     SYS_FS_HANDLE fileHandle;
 
     bool sdCardWritePending;
-    uint16_t sdCardWriteBufferOffset;
+    /* #1631: 32-bit. The write buffer it indexes is up to ~124 KB in the
+     * SD-only auto layout, so a partial write past 64 KB would wrap a 16-bit
+     * offset and re-send from the wrong place. */
+    uint32_t sdCardWriteBufferOffset;
     uint32_t totalBytesFlushPending;
     uint64_t lastFlushMillis;
     bool discMounted;

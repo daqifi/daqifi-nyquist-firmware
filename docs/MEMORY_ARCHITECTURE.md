@@ -104,6 +104,16 @@ Settings take effect at next `StartStreamData`. Runtime-only — not NVM-persist
 ```bash
 SYSTem:MEMory:SD:BUFfer <bytes>       # Set SD circular buffer size
 SYSTem:MEMory:SD:BUFfer?              # Query (default: 32768)
+
+**SD-only auto layout (#1631).** When SD is the only output, auto-balance gives
+the SD circular ring the pool memory the sample queue cannot use, instead of a
+fixed 32 KB: pool − (USB + WiFi + encoder rings) − (queue depth × slot size),
+rounded down to whole sectors and clamped to 32–128 KB
+(`Streaming_SdOnlyRingSize`). The queue depth is the live FreeRTOS queue
+capacity (1100 at boot), so no usable sample slot is given up. At 5 channels
+that is the 128 KB ceiling; at 16 channels about 86.5 KB. The ring is what rides
+out a card write stall (#1621), so this is ride-through the device already had
+the RAM for. USB+SD logging keeps the fixed 32 KB.
 SYSTem:MEMory:WIFI:BUFfer <bytes>     # Set WiFi circular buffer size
 SYSTem:MEMory:WIFI:BUFfer?            # Query (default: 14000)
 SYSTem:MEMory:USB:BUFfer <bytes>      # Set USB circular buffer size
@@ -122,7 +132,7 @@ All USB, WiFi, **SD**, encoder, and sample pool memory comes from the unified St
 
 | Command | Min | Max | Constraint |
 |---------|----:|----:|------------|
-| `SD:BUFfer` | 4096 | 65536 | Must be multiple of 512 (sector alignment). SD circular buffer is in streaming pool. |
+| `SD:BUFfer` | 4096 | 131072 | Must be multiple of 512 (sector alignment). SD circular buffer is in streaming pool. The maximum was 65536 before #1631. |
 | `WIFI:BUFfer` | 1400 | 65536 | Min = SOCKET_BUFFER_MAX_LENGTH |
 | `USB:BUFfer` | 4096 | 65536 | Min = `USBCDC_WBUFFER_SIZE` (the circular buffer must hold one full USB CDC write). Distinct from `STREAMING_USB_MIN` (2048), which is only the partition's inactive-interface floor. |
 | `ENCoder:BUFfer` | 0 or 1024 | 65536 | Encoder staging buffer (0 = auto). 8KB optimal for USB, 16KB helps SD throughput. |

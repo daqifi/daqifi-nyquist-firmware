@@ -9302,7 +9302,7 @@ static scpi_result_t SCPI_GetCommandHistory(scpi_t * context) {
 // reset on reboot to safe defaults).
 //
 // Bounds:
-//   SD buffer:     4096 - 65536 bytes, must be multiple of 512 (sector alignment)
+//   SD buffer:     4096 - 131072 bytes (STREAMING_SD_CIRCULAR_MAX, #1631), multiple of 512
 //   WiFi buffer:   1400 - 65536 bytes (min = SOCKET_BUFFER_MAX_LENGTH)
 //   USB buffer:    4096 - 65536 bytes (min = USBCDC_WBUFFER_SIZE)
 //   Sample pool:   0 (auto = DEFAULT_AIN_SAMPLE_COUNT), or 100 - MAX_AIN_SAMPLE_COUNT (10000)
@@ -9406,8 +9406,10 @@ static scpi_result_t SCPI_SetMemSdBufClaimed(scpi_t * context) {
      * SCPI_MemRunClaimed wrapper below, not here. */
     int32_t val;
     if (!SCPI_ParamInt32(context, &val, TRUE)) return SCPI_RES_ERR;
-    // Must be 4096-65536 and a multiple of 512 (SD sector alignment)
-    if (val < 4096 || val > 65536 || (val % 512) != 0) {
+    // Must be 4096..STREAMING_SD_CIRCULAR_MAX (128 KB, #1631; was 64 KB) and a
+    // multiple of 512 (SD sector alignment)
+    if (val < STREAMING_SD_CIRCULAR_MIN || val > (int32_t)STREAMING_SD_CIRCULAR_MAX
+            || (val % 512) != 0) {
         SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
         return SCPI_RES_ERR;
     }
@@ -9680,7 +9682,8 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * a stream. */
     if (isAutoMode && !idleLayout) {
         Streaming_ComputeAutoBuffers(&usbSize, &wifiSize, &sdCircSize,
-                                     &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize);
+                                     &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize,
+                                     sampleElemSize);
     } else {
         usbSize   = mc->usbCircularBufSize ? mc->usbCircularBufSize : USBCDC_CIRCULAR_BUFF_SIZE;
         wifiSize  = mc->wifiCircularBufSize ? mc->wifiCircularBufSize : WIFI_CIRCULAR_BUFF_SIZE;
