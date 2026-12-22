@@ -28,8 +28,10 @@
  *   level/update, and their queries); the live-measurement clears
  *   (STATS:CLEar, THREshold:CLEar, DIO:COUNter:CLEar); and the client
  *   session setting SYSTem:ECHO, which a client sends on connect to a board
- *   that may still be recording. Only its -1 passes: SCPI_SetEcho gates every
- *   other value itself, as if the row were untagged.
+ *   that may still be recording. Only a plain -1 passes: SCPI_SetEcho gates
+ *   every other program data itself (SCPI_GateProgramDataIsMinusOne below),
+ *   as if the row were untagged. SYSTem:SYSInfoPB? is a STREAM_OK query that
+ *   refuses itself on the transport carrying the stream (fw#1635).
  *   tools/lint/scpi_stream_gate.py pins which rows may carry it.
  * SCPI_TAG_SESSION: the commands that START a session (START and its alias,
  *   and the two benchmark launchers). They pass the gate because their own
@@ -117,6 +119,42 @@ static inline bool SCPI_GateProgramDataIsZero(const char *data, size_t len) {
         i++;
     }
     return digit && (i == len);
+}
+
+/*
+ * fw#1635: true when the program data is exactly a decimal minus one --
+ * optional blanks, '-', one or more '0' then a '1', or just '1', optional
+ * blanks: "-1", " -1 ", "-01". Anything else is false, including "+-1",
+ * "-1.0", "-1,0", "#H-1" and an empty parameter. SCPI_SetEcho lets only this
+ * through mid-session ungated, the same narrow shape as
+ * SCPI_GateProgramDataIsZero.
+ */
+static inline bool SCPI_GateProgramDataIsMinusOne(const char *data, size_t len) {
+    size_t i = 0u;
+
+    if (data == NULL) {
+        return false;
+    }
+    while ((i < len) && ((data[i] == ' ') || (data[i] == '\t') ||
+                         (data[i] == '\r') || (data[i] == '\n'))) {
+        i++;
+    }
+    if ((i >= len) || (data[i] != '-')) {
+        return false;
+    }
+    i++;
+    while ((i < len) && (data[i] == '0')) {
+        i++;
+    }
+    if ((i >= len) || (data[i] != '1')) {
+        return false;
+    }
+    i++;
+    while ((i < len) && ((data[i] == ' ') || (data[i] == '\t') ||
+                         (data[i] == '\r') || (data[i] == '\n'))) {
+        i++;
+    }
+    return i == len;
 }
 
 /*
