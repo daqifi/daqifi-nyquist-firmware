@@ -185,7 +185,6 @@ firmware/src/services/streaming.c:2050:29: style: Variable 'sc' can be declared 
 firmware/src/services/streaming.c:2493:75: style: Parameter 'cfg' can be declared as pointer to const [constParameterPointer]
 firmware/src/services/streaming.c:2590:13: style: Checking if unsigned expression 'sec' is less than zero. [unsignedLessThanZero]
 firmware/src/services/streaming.c:3283:16: style: Condition 'buffer==NULL' is always true [knownConditionTrueFalse]
-firmware/src/services/streaming.c:4111:37: style: Variable 'pSDCardSettings' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/streaming.c:4914:29: style: Variable 'pStreamCfg' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/streaming.c:5189:47: style: Condition 'periodCycles==0u' is always false [knownConditionTrueFalse]
 firmware/src/services/streaming.c:922:29: style: Variable 'sc' can be declared as pointer to const [constVariablePointer]

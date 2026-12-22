@@ -2157,8 +2157,18 @@ static inline bool Streaming_SdTakesPacket(bool waits, bool accepting,
  * 10 ms at 6227 Hz. */
 #define STREAM_SD_WAIT_DIO_LIMIT  (MAX_DIO_SAMPLE_COUNT - 64)
 static bool gSdWriteWaited = false;  /* streaming task only */
+static void Streaming_NoteSdWaitLossLive(void);
+static bool Streaming_SdWaitTransportDead(void);
 static bool Streaming_SdMayWait(void) {
     gSdWriteWaited = true;  /* asked only once the quick attempts have failed */
+    /* Samples lost while the encoder waits are SD's loss: show it now, not
+     * only once the write returns (STAT:QUES read during a stall). */
+    Streaming_NoteSdWaitLossLive();
+    /* The wait must not hide a dead transport from the #397 auto-stop: a file
+     * change still accepts data, but one that never finishes is a dead card. */
+    if (Streaming_SdWaitTransportDead()) {
+        return false;
+    }
     return sd_card_manager_IsBufferAccepting() &&
            (DIOSampleList_Size(NULL) < (size_t)STREAM_SD_WAIT_DIO_LIMIT);
 }
@@ -2293,8 +2303,11 @@ static size_t Streaming_WriteWithRetry(StreamWriteFn writeFn,
     // Phase 3: tick-based backoff — 1ms sleeps, up to 10s timeout.
     // If we reach here, the output is overwhelmed. Block the encoder
     // so backpressure propagates to sample drops (the only acceptable loss).
-    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(STREAM_WRITE_TIMEOUT_MS);
-    while (xTaskGetTickCount() < deadline) {
+    /* Elapsed-time form: `now < start + timeout` fails at once when the sum
+     * wraps (TickType_t is 32-bit, ~49.7 days at 1 kHz). */
+    const TickType_t phase3Start = xTaskGetTickCount();
+    while ((TickType_t)(xTaskGetTickCount() - phase3Start) <
+           pdMS_TO_TICKS(STREAM_WRITE_TIMEOUT_MS)) {
         vTaskDelay(1);
         if (writeFn((const char*)buf, len) == len) return len;
         if (Streaming_WaitIsOver(cfg, mayWait, &result)) return result;
@@ -2957,17 +2970,39 @@ static void Streaming_NoteSdWait(TickType_t ticks) {
     gSdWaitNote.lostSeen = gStreamStats.queueDroppedSamples;
     gSdWaitNote.waitedBefore = waited;
     gSdWaitNote.ticksBefore = ticks;
+    /* The bit is set under the SAME lock as the snapshot: a STATS:CLEar
+     * between two critical sections would otherwise be followed by a bit
+     * for loss the clear had already erased. */
+    if ((lost != 0U) && blamed) {
+        gQuesBits |= QUES_BIT_SD_OVERFLOW;
+    }
     taskEXIT_CRITICAL();
     gSdWriteWaited = false;
     if ((lost == 0U) || !blamed) {
         return;
     }
-    taskENTER_CRITICAL();
-    gQuesBits |= QUES_BIT_SD_OVERFLOW;
-    taskEXIT_CRITICAL();
     LOG_E_SESSION(LOG_SESSION_SD_WAIT_LOSS,
         "Streaming: SD card too slow (write waited %u ms), sample queue full, %u samples lost so far",
         (unsigned)pdTICKS_TO_MS(longest), (unsigned)lost);
+}
+
+/* #1526: during a wait, any sample lost since the last write is SD's loss;
+ * set its QUES bit at once. Same lock and same snapshot as
+ * Streaming_NoteSdWait, which a clear zeroes with the counter. */
+static void Streaming_NoteSdWaitLossLive(void) {
+    taskENTER_CRITICAL();
+    if (gStreamStats.queueDroppedSamples != gSdWaitNote.lostSeen) {
+        gQuesBits |= QUES_BIT_SD_OVERFLOW;
+    }
+    taskEXIT_CRITICAL();
+}
+
+/* #1526: the #397 check, run from inside an SD wait. True once every
+ * configured transport has been down past the grace window; the loop's own
+ * check then auto-stops the session on its next pass. */
+static bool Streaming_SdWaitTransportDead(void) {
+    StreamingRuntimeConfig *cfg = gpRuntimeConfigStream;
+    return (cfg != NULL) && Streaming_AllConfiguredTransportsDead(cfg);
 }
 
 /**
@@ -4552,7 +4587,9 @@ void streaming_Task(void) {
 
         // Override: If SD card logging is explicitly enabled, automatically enable SD output
         // Only allow USB+SD (not WiFi+SD, as they share the SPI bus)
-        sd_card_manager_settings_t* pSDCardSettings =
+        /* Read only. Const also keeps cppcheck's constVariablePointer from
+         * depending on how much else this function holds (#1526 r6). */
+        const sd_card_manager_settings_t* pSDCardSettings =
             BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
         if (pSDCardSettings && pSDCardSettings->enable &&
             pSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
@@ -5105,7 +5142,7 @@ void streaming_Task(void) {
                     const TickType_t waitStart = xTaskGetTickCount();
                     size_t wr = Streaming_WriteWithRetry(
                         sd_card_manager_WriteToBuffer, buffer, packetSize,
-                        sdCap, Streaming_SdMayWait);
+                        sdCap, sdWaits ? Streaming_SdMayWait : NULL);
                     Streaming_NoteSdWait(xTaskGetTickCount() - waitStart);
                     if (wr == STREAM_WRITE_RETURN_TIMEOUT) {
                         /* Gave up (pass-5 Qodo refinement): bump drop counters

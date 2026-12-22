@@ -8,19 +8,22 @@ every backlogged sample as itself: its own timestamp, its own values and, for
 CSV, its own digital word -- nothing merged, dropped or repeated.
 
 The encoders are taken out of the firmware verbatim (csv_Encode and
-tryWriteRow; Nanopb_EncodeStreamingFast with the message writer and the
-nanopb field encoder), compiled against stub sample queues, and linked with
+tryWriteRow; Nanopb_EncodeStreamingFast with the message writer, the
+standalone digital message and the nanopb field encoder), compiled against stub sample queues, and linked with
 the real nanopb and the real generated DaqifiOutMessage.pb.c, so the protobuf
 side is read back with the real decoder. A session is played: a 40-sample
 backlog builds, then 60 ticks each followed by an encode pass in the shape of
 streaming.c's batch loop (a full-buffer call, then calls with what is left),
 then the queues drain. The output is decoded and compared sample by sample.
 
-Two controls run every time:
-- protobuf WITH the digital port must FAIL: that is #1567, the reason it does
-  not wait. If it passed, this test could not see the defect it excludes.
-- the stub queues are checked to be empty at the end, so nothing is left
-  unencoded and silently uncounted.
+Also played, and required to decode right: protobuf WITH the digital port.
+#1567 (fixed on main) pairs each set with its own tick's digital sample, so a
+backlog no longer moves digital values to later timestamps. That session still
+does not wait in this PR; the result is recorded for that later decision.
+
+The stub queues are checked to be empty at the end of every session, so
+nothing is left unencoded and silently uncounted. The CSV-with-digital-port
+controls (#1570) must FAIL; see main() below.
 
 Values are written in raw mode (codes, not volts): the question is which
 sample goes where, not how a code becomes a voltage.
@@ -47,6 +50,7 @@ PB_PARTS = (
     ('the size defines', r'^#define PB_VARINT32_MAX.*?^\)\n'),
     ('encode_streaming_fields', r'^static bool encode_streaming_fields\(.*?^\}\n'),
     ('encode_streaming_msg_delimited', r'^static size_t encode_streaming_msg_delimited\(.*?^\}\n'),
+    ('encode_dio_standalone', r'^static bool encode_dio_standalone\(.*?^\}\n'),
     ('Nanopb_EncodeStreamingFast', r'^size_t Nanopb_EncodeStreamingFast\(.*?^\}\n'),
 )
 
@@ -334,13 +338,13 @@ int main(void) {
     what = "protobuf, digital off"; session(pbEnc);
     bad |= checkPb() | end();
 
-    /* Control: protobuf with the digital port must fail (#1567). */
+    /* Protobuf with the digital port: #1567 (fixed on main) pairs each set
+     * with the digital sample of its own tick, so a backlog decodes right.
+     * Recorded here for the later decision to let these sessions wait; they
+     * do NOT wait in this PR (Streaming_SdWaits keeps main's rule). */
     dioOn = true;
-    what = "control"; session(pbEnc);
-    if (!checkPb()) { printf("control: protobuf with the digital port passed, so this test cannot see #1567\n"); bad = 1; }
-    else printf("  (the control failed as it must)\n");
-    while (aLen) { AInPublicSampleList_t *p; AInSampleList_PopFront(&p); free(p); }
-    dLen = 0;
+    what = "protobuf, digital on (does not wait in this PR)"; session(pbEnc);
+    bad |= checkPb() | end();
 
     /* Controls: CSV with the digital port on pairs the two queues by order,
      * so any sample one queue loses and the other keeps shifts every later
@@ -447,14 +451,14 @@ MUTANTS = (
      'p = uint32_to_str(dioPeek.Timestamp, p, space);',
      'p = uint32_to_str(ainPeek ? ainPeek->Timestamp + 1u : 0u, p, space);'),
     ('PB: the samples of one call share the first timestamp (merged)', 'pb',
-     '            uint32_t timestamp = pPublicSampleList->Timestamp;\n',
-     '            static uint32_t firstTs;\n'
-     '            if (bufferOffset == 0) firstTs = pPublicSampleList->Timestamp;\n'
-     '            uint32_t timestamp = firstTs;\n'),
+     '        uint32_t timestamp = pPublicSampleList->Timestamp;\n',
+     '        static uint32_t firstTs;\n'
+     '        if (bufferOffset == 0) firstTs = pPublicSampleList->Timestamp;\n'
+     '        uint32_t timestamp = firstTs;\n'),
     ('PB: a sample is dropped after the first of a call', 'pb',
-     '            if (!AInSampleList_PopFront(&pPublicSampleList)) break;\n',
-     '            if (!AInSampleList_PopFront(&pPublicSampleList)) break;\n'
-     '            if (bufferOffset > 0 && queueSize > 1) { AInSampleList_FreeToPool(pPublicSampleList);'
+     '        if (!AInSampleList_PopFront(&pPublicSampleList)) break;\n',
+     '        if (!AInSampleList_PopFront(&pPublicSampleList)) break;\n'
+     '        if (bufferOffset > 0 && queueSize > 1) { AInSampleList_FreeToPool(pPublicSampleList);'
      ' if (!AInSampleList_PopFront(&pPublicSampleList)) break; queueSize--; }\n'),
     ('PB: values shifted by one channel', 'pb',
      'values[count] = pPublicSampleList->Values[j];',
@@ -476,7 +480,7 @@ def main(argv):
     if not selftest:
         why = check(csv_src, pb_src)
         print('FAIL ' + why if why else
-              'ok: CSV and protobuf without the digital port encode a backlog sample by sample')
+              'ok: CSV and protobuf without the digital port, and protobuf with it, encode a backlog sample by sample')
         return 1 if why else 0
     failed = []
     control = check(csv_src, pb_src)

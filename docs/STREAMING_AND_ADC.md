@@ -310,16 +310,19 @@ Set on `StartStreamData`, cleared on `StopStreamData`.
 
 **When the card pauses** (#1526): with SD as the only output the encoder waits for room in the SD ring, and the samples wait in the queue behind it. Data is lost only once both are full. Before, a packet was thrown away as soon as the ring had under 128 bytes free. It waits only with CSV or protobuf, and only while the digital port is off. The other sessions keep the old rule (`Streaming_SdWaits`), because the backlog a wait leaves in the queue would cost data of its own:
 - JSON: `Json_Encode` writes every queued sample's `"ts"`/`"ai"` pair into one object, and a JSON parser keeps only the last (#1569);
-- the digital port on, any encoding. The protobuf encoder takes one digital sample per call, so after a backlog the digital values would go out with later timestamps (#1567). CSV pairs the analog and digital queues by order, so a sample one queue loses and the other keeps shifts every later pair (#1570);
+- the digital port on, any encoding. CSV pairs the analog and digital queues by order, so a sample one queue loses and the other keeps shifts every later pair (#1570). Protobuf no longer has its #1567 defect (each set now carries its own tick's digital sample), but whether it should wait is a separate decision; for now it keeps the old rule;
 - an SD ring that cannot hold a full encoder buffer plus 511 bytes: the first encode of a batch can fill the whole encoder buffer from the backlog (#1568), and the SD task writes whole 512-byte sectors only, so up to 511 bytes stay in the ring while the encoder waits. Such a packet would wait the full 10 s on a healthy card. With the defaults (32 KB ring, 8 KB encoder buffer) it waits; only rings set smaller with `SYSTem:MEMory:*` do not.
+
+These other sessions keep the old rule exactly: a packet goes to SD only with at least 128 bytes free, and one that does not fit is retried for up to 10 s, as before.
 
 The wait ends when
 - SD stops accepting data (`sd_card_manager_IsBufferAccepting`: card gone, file could not be opened). A file change does accept data, so the wait goes on there.
+- every configured transport has been down past the grace time (`SYST:STR:CONSumer:GRACe`). The same check as the auto-stop (bit 12) runs inside the wait, so a file change that never finishes still ends the session.
 - streaming stops. What is still in the queue is counted in `StopDiscardedSamples`.
 - the digital queue is nearly full: 192 of 256 samples (`STREAM_SD_WAIT_DIO_LIMIT`). A backstop: no session with the digital port on waits, and the queue stays empty while the port is off.
 - 10 s have passed.
 
-Unless streaming stopped, the packet is then dropped and counted in `SdDroppedBytes`. Samples lost from the full queue during a wait are in `QueueDroppedSamples`; they also set bit 10 and log `SD card too slow (write waited N ms)`. So "nothing lost" needs both counters at 0. USB+SD never waits for SD, because a slow card must not hold up USB (#534).
+Unless streaming stopped, the packet is then dropped and counted in `SdDroppedBytes`. Samples lost from the full queue during a wait are in `QueueDroppedSamples`; they also set bit 10 at once, while the write is still waiting, and log `SD card too slow (write waited N ms)` once it returns. So "nothing lost" needs both counters at 0. USB+SD never waits for SD, because a slow card must not hold up USB (#534).
 
 QUES bits are set in real-time during streaming and cleared when streaming stops. The QUES CONDition register reflects the *current* health; the QUES EVENt register latches transitions (clears on read).
 

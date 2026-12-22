@@ -29,6 +29,8 @@ PARTS = (
     ('Streaming_WriteWithRetry',
      r'^typedef bool \(\*StreamMayWaitFn\)\(void\);.*?^static size_t Streaming_WriteWithRetry\(.*?^\}\n'),
     ('Streaming_NoteSdWait', r'^/\* #1526: what Streaming_NoteSdWait remembers.*?^static void Streaming_NoteSdWait\(.*?^\}\n'),
+    ('the wait helpers',
+     r'^/\* #1526: during a wait, any sample lost.*?^static bool Streaming_SdWaitTransportDead\(.*?^\}\n'),
 )
 TEXT = (
     (2, 'hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);'),
@@ -36,7 +38,8 @@ TEXT = (
     (0, 'hasSD = (sdSize'),
     (1, 'packetSize, usbCap, NULL);'),
     (1, 'packetSize, wifiCap,\n                    NULL);'),
-    (1, 'sdCap, Streaming_SdMayWait);\n                    Streaming_NoteSdWait('),
+    # Only a session that waits asks; any other keeps main's 10 s retry.
+    (1, 'sdCap, sdWaits ? Streaming_SdMayWait : NULL);\n                    Streaming_NoteSdWait('),
     # Boot and Streaming_ClearStats (inside its critical section) zero the
     # note together with the counter.
     (2, 'memset((void*)&gStreamStats, 0, sizeof(gStreamStats));\n    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));'),
@@ -69,23 +72,36 @@ typedef size_t (*StreamWriteFn)(const char *, size_t);
 static StreamingRuntimeConfig cfgStore = { true }, *gpRuntimeConfigStream = &cfgStore;
 static struct { uint32_t queueDroppedSamples; } gStreamStats;
 static uint32_t gQuesBits, now, roomAt, refuseAt, stopAt, dioFrom;
+static uint32_t deadAt = 0xFFFFFFFFu, lossAt = 0xFFFFFFFFu, quesAtRoom;
+/* Every time below is counted from t0, the tick the wait starts at. */
+static uint32_t t0;
 static unsigned logs, loggedMs, loggedLost;
+/* The #397 check: every configured transport down past its grace window. */
+static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *c)
+{ (void)c; return now - t0 >= deadAt; }
 static TickType_t xTaskGetTickCount(void) { return now; }
-static void vTaskDelay(TickType_t t) { now += t; if (now >= stopAt) cfgStore.IsEnabled = false; }
+static void vTaskDelay(TickType_t t) {
+    now += t; if (now - t0 >= stopAt) cfgStore.IsEnabled = false;
+    if (now - t0 >= lossAt) gStreamStats.queueDroppedSamples = 1u;  /* the queue overflows */
+}
 /* As in the firmware: the stop ends the SD session too. */
-static bool sd_card_manager_IsBufferAccepting(void) { return now < refuseAt && now < stopAt; }
-static size_t DIOSampleList_Size(void *l) { (void)l; return now >= dioFrom ? 192u : 191u; }  /* at and just below the limit */
-static size_t wr(const char *b, size_t n) { (void)b; return now >= roomAt ? n : 0u; }
+static bool sd_card_manager_IsBufferAccepting(void) { return now - t0 < refuseAt && now - t0 < stopAt; }
+static size_t DIOSampleList_Size(void *l) { (void)l; return now - t0 >= dioFrom ? 192u : 191u; }  /* at and just below the limit */
+static size_t wr(const char *b, size_t n) {
+    (void)b;
+    if (now - t0 < roomAt) return 0u;
+    quesAtRoom = gQuesBits; return n; }
 '''
 
 MAIN = r'''
 static int bad;
+static uint32_t gStart;   /* the tick a wait starts at */
 #define NEVER 0xFFFFFFFFu
 #define EXPECT(c) do { if (!(c)) { printf("%s: %s\n", what, #c); bad = 1; } } while (0)
 static size_t go(uint32_t room, uint32_t refuse, uint32_t stop, uint32_t dio,
                  size_t cap, StreamMayWaitFn f) {
     static const uint8_t buf[200];
-    now = 0; roomAt = room; refuseAt = refuse; stopAt = stop; dioFrom = dio;
+    now = t0 = gStart; roomAt = room; refuseAt = refuse; stopAt = stop; dioFrom = dio;
     cfgStore.IsEnabled = true;
     return Streaming_WriteWithRetry(wr, buf, sizeof buf, cap, f);
 }
@@ -144,6 +160,37 @@ int main(void) {
            == STREAM_WRITE_RETURN_TIMEOUT && now == 0);
     what = "USB and WiFi are not affected";
     EXPECT(go(400, 5, NEVER, 5, 4096, NULL) == 200 && now == 400);
+    what = "a stall of 400 ms across the tick wrap";
+    gStart = 0xFFFFFFFFu - 1000u;
+    EXPECT(go(400, NEVER, NEVER, NEVER, 4096, Streaming_SdMayWait) == 200 && now - gStart == 400);
+    what = "a hung card across the tick wrap still waits the full 10 s";
+    EXPECT(go(NEVER, NEVER, NEVER, NEVER, 4096, Streaming_SdMayWait)
+           == STREAM_WRITE_RETURN_TIMEOUT && now - gStart >= 10000 && now - gStart < 10100);
+    gStart = 0;
+    what = "every transport dead during the wait (#397 auto-stop)";
+    for (uint32_t t = 20; t < 400; t += 300) {
+        deadAt = t;
+        EXPECT(go(NEVER, NEVER, NEVER, NEVER, 4096, Streaming_SdMayWait)
+               == STREAM_WRITE_RETURN_TIMEOUT && now == t);
+    }
+    what = "STOP in the same moment every transport is dead";
+    deadAt = 20;
+    EXPECT(go(NEVER, NEVER, 20, NEVER, 4096, Streaming_SdMayWait)
+           == STREAM_WRITE_RETURN_STOPPED && now == 20);
+    deadAt = NEVER;
+    what = "queue loss during a wait shows in QUES before the write returns";
+    gQuesBits = 0; lossAt = 100;
+    EXPECT(go(400, NEVER, NEVER, NEVER, 4096, Streaming_SdMayWait) == 200
+           && quesAtRoom == QUES_BIT_SD_OVERFLOW);
+    what = "no queue loss during a wait, no bit";
+    gQuesBits = 0; lossAt = NEVER; gStreamStats.queueDroppedSamples = 0;
+    EXPECT(go(400, NEVER, NEVER, NEVER, 4096, Streaming_SdMayWait) == 200 && quesAtRoom == 0);
+    what = "loss counted before a clear is not shown after it";
+    gStreamStats.queueDroppedSamples = 0; memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));
+    gQuesBits = 0;
+    EXPECT(Streaming_SdMayWait() && gQuesBits == 0);
+    gStreamStats.queueDroppedSamples = 0; gQuesBits = 0; gSdWriteWaited = false;
+    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));
 
     what = "queue loss without a wait";
     gSdWriteWaited = false;
@@ -281,9 +328,16 @@ MUTANTS = (
     ('a clear is not seen', 'memset((void*)&gStreamStats, 0, sizeof(gStreamStats));\n    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));  // #1526: zeroed with the counter\n    Streaming_EpochHorizonResetIfIdle();',
      'memset((void*)&gStreamStats, 0, sizeof(gStreamStats));\n    Streaming_EpochHorizonResetIfIdle();'),
     ('a wait counts for ever', '    gSdWriteWaited = false;\n    if ((lost', '    if ((lost'),
-    ('no status bit', '    gQuesBits |= QUES_BIT_SD_OVERFLOW;\n    taskEXIT_CRITICAL();\n    LOG_E_SESSION(LOG_SESSION_SD_WAIT',
-     '    taskEXIT_CRITICAL();\n    LOG_E_SESSION(LOG_SESSION_SD_WAIT'),
-    ('the write does not ask', 'sdCap, Streaming_SdMayWait);', 'sdCap, NULL);'),
+    ('no status bit', '    if ((lost != 0U) && blamed) {\n        gQuesBits |= QUES_BIT_SD_OVERFLOW;\n    }\n', ''),
+    ('the write does not ask', 'sdCap, sdWaits ? Streaming_SdMayWait : NULL);', 'sdCap, NULL);'),
+    ('the 10 s deadline wraps', '    const TickType_t phase3Start = xTaskGetTickCount();\n    while ((TickType_t)(xTaskGetTickCount() - phase3Start) <\n           pdMS_TO_TICKS(STREAM_WRITE_TIMEOUT_MS)) {',
+     '    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(STREAM_WRITE_TIMEOUT_MS);\n    while (xTaskGetTickCount() < deadline) {'),
+    ('a session that does not wait asks too', 'sdCap, sdWaits ? Streaming_SdMayWait : NULL);',
+     'sdCap, Streaming_SdMayWait);'),
+    ('no live status bit during a wait', '    Streaming_NoteSdWaitLossLive();\n', ''),
+    ('a live bit for any count', 'if (gStreamStats.queueDroppedSamples != gSdWaitNote.lostSeen) {',
+     'if (true) {'),
+    ('the wait hides a dead transport', '    if (Streaming_SdWaitTransportDead()) {\n        return false;\n    }\n', ''),
     ('one hasSD keeps the old rule', '                hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);\n                break;',
      '                hasSD = (sdSize >= 128);\n                break;'),
     ('the rule is told the wrong encoding', '                pRunTimeStreamConf->Encoding, gChannelMappingDio,',

@@ -96,6 +96,9 @@ static void one(StreamingInterface itf, bool sdExpected, bool full, int sd, int 
     const size_t packetSize = 64, usbCap = 4096, wifiCap = 4096, sdCap = 4096, sdSize = 4096;
     uint8_t pktFate = PKT_FATE_NONE;
     bool hasSD = sd != 2;
+    /* The SD-only write asks Streaming_SdMayWait only when the session waits
+     * (#1526); that rule is check_1526_sd_only_waits.py's. Here it waits. */
+    const bool sdWaits = true;
     memset(&gStreamStats, 0, sizeof gStreamStats);
     gQuesBits = 0; waits = tries = 0; sdHasIt = false;
     gSdExpectedThisSession = sdExpected; usbFull = full; sdFull = sd == 1; stopAt = stop;

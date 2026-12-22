@@ -747,7 +747,9 @@ static volatile bool gFailNextHoldRotationOpen = false;
  * Same rails as the other arms. */
 #define SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES  (64U * 1024U)
 static volatile uint32_t gFailNextHoldWriteMs = 0U;
-static uint32_t gHoldWriteBytesSeen = 0U;  /* under the same critical section */
+static uint32_t gHoldWriteBytesSeen = 0U;  /* under the same critical section;
+                                            * zeroed by the setter and at each
+                                            * deliberate session teardown */
 
 /* #824: what a sd_UpdateSettingsImpl() caller is doing. See the three public
  * wrappers in sd_card_manager.h for why this is a parameter and not something
@@ -8774,6 +8776,11 @@ void sd_card_manager_ProcessState() {
             gSDCardData.resumingAfterError = false;
             gSDCardData.partOpenedByRecovery = false;
             gSDCardData.sessionWriteIssued = false;
+            /* #1526: FAILNext 5 counts THIS session's bytes; a count left
+             * at the threshold must not hold the next session's first write. */
+            taskENTER_CRITICAL();
+            gHoldWriteBytesSeen = 0U;
+            taskEXIT_CRITICAL();
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_ERROR:

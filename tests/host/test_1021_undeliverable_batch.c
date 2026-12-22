@@ -174,6 +174,12 @@ static void Streaming_BookAbandonedPacket(void)                { gAbandoned++; }
 static bool Streaming_WriteSdFirstFileHeader(size_t a, size_t b)
 { (void)a; (void)b; return true; }
 static void Streaming_SdFirstDataWritten(size_t a, size_t b)   { (void)a; (void)b; }
+/* #1526: the wait an SD-only session may take. Every session here keeps
+ * main's rule (sdWaits false in one_batch), so the retry gets no mayWait and
+ * this must never be asked; check_1526_sd_only_waits.py covers the wait. */
+static unsigned gSdMayWaitAsked;
+static bool Streaming_SdMayWait(void) { gSdMayWaitAsked++; return false; }
+static void Streaming_NoteSdWait(TickType_t t)                 { (void)t; }
 
 #include "gen_1021_funcs.h"         /* the two helpers, verbatim */
 
@@ -189,7 +195,9 @@ static size_t one_batch(bool sdLogging)
     size_t wifiSize = CircularBuf_NumBytesFree(&gWifi.ring);
     size_t sdSize   = CircularBuf_NumBytesFree(&gSd.ring);
     bool hasSD = sdLogging && sdSize >= 128;
+    const bool sdWaits = false;     /* #1526: main's rule, see above */
 #include "gen_1021_batch.h"
+    ASSERT_EQ(gSdMayWaitAsked, 0);
     return packetSize;
 }
 
@@ -478,7 +486,7 @@ TEST(a_busy_second_ring_still_counts_as_the_smallest)
 TEST(an_unknown_capacity_condemns_nothing)
 {
     arrange(StreamingInterface_USB);
-    ASSERT_EQ(Streaming_WriteWithRetry(Streaming_UsbWrite, buffer, 1000, 0), 1000);
+    ASSERT_EQ(Streaming_WriteWithRetry(Streaming_UsbWrite, buffer, 1000, 0, NULL), 1000);
     ASSERT_EQ(queued(&gUsb), 1000);
 }
 
