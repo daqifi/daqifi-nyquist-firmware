@@ -28,7 +28,8 @@
  *   level/update, and their queries); the live-measurement clears
  *   (STATS:CLEar, THREshold:CLEar, DIO:COUNter:CLEar); and the client
  *   session setting SYSTem:ECHO, which a client sends on connect to a board
- *   that may still be recording.
+ *   that may still be recording. Only its -1 passes: SCPI_SetEcho gates every
+ *   other value itself, as if the row were untagged.
  *   tools/lint/scpi_stream_gate.py pins which rows may carry it.
  * SCPI_TAG_SESSION: the commands that START a session (START and its alias,
  *   and the two benchmark launchers). They pass the gate because their own

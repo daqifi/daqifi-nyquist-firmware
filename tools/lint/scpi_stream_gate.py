@@ -93,9 +93,10 @@ LIVE_CLEAR_PATTERNS = frozenset((
 ))
 # Client-session settings: per-connection state a client sets when it
 # discovers or connects to a board, which may still be recording or
-# streaming (desktop 3.3.0 sends ECHO before SYSInfoPB? and before STOP).
-# Each changes only its own console, never acquisition state (operator
-# decision for v3.10.0).
+# streaming (desktop 3.3.0 sends ECHO -1 before SYSInfoPB? and before STOP).
+# Operator decision for v3.10.0. ECHO passes the gate for -1 only: any other
+# value makes microrl write the prompt and echo into the transport's ring, so
+# SCPI_SetEcho gates those values itself (Streaming_TryEnterGatedCommand).
 CLIENT_SESSION_PATTERNS = frozenset((
     "SYSTem:ECHO",
 ))

@@ -9016,9 +9016,21 @@ static scpi_result_t SCPI_GetIdentify(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+static void SCPI_RefuseMidStream(scpi_t * context);
+
+/* fw#1635: the row is STREAM_OK so a client can send `SYSTem:ECHO -1` to a
+ * board that is still recording, but only -1 (echo and prompt off) is safe
+ * mid-session. With 0 or 1, microrl writes the "DAQIFI> " prompt and every
+ * echoed keystroke straight into the transport's ring (terminal_print_line ->
+ * microrl_echo -> UsbCdc_WriteToBuffer), past the #1403 framing gate, so on the
+ * transport carrying a stream they land inside it. Every other value is
+ * therefore gated here exactly as an untagged row is in SCPI_DispatchEnter:
+ * refused with -221 while a session is live, otherwise counted in flight until
+ * it returns, so a START cannot arm underneath it. */
 static scpi_result_t SCPI_SetEcho(scpi_t * context) {
     int param1;
     microrl_t* console;
+    bool counted = false;
     if (!SCPI_ParamInt32(context, &param1, TRUE)) {
         return SCPI_RES_ERR;
     }
@@ -9028,7 +9040,17 @@ static scpi_result_t SCPI_SetEcho(scpi_t * context) {
     console = SCPI_GetMicroRLClient(context);
     if (console == NULL)
         return SCPI_RES_ERR;
+    if (param1 != -1) {
+        if (!Streaming_TryEnterGatedCommand()) {
+            SCPI_RefuseMidStream(context);
+            return SCPI_RES_ERR;
+        }
+        counted = true;
+    }
     microrl_set_echo(console, param1);
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
     return SCPI_RES_OK;
 }
 //
@@ -11739,8 +11761,9 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:REboot", .callback = SCPI_Reset, .tag = SCPI_MAXP(0),},
     {.pattern = "HELP", .callback = SCPI_Help, .tag = SCPI_MAXP(0),},
     /* Allowed mid-session: a client discovering or connecting to a board that
-     * is still recording sends ECHO then SYSInfoPB? (desktop 3.3.0). Both
-     * read or set RAM only; tools/lint/scpi_stream_gate.py walks them. */
+     * is still recording sends ECHO -1 then SYSInfoPB? (desktop 3.3.0).
+     * SYSInfoPB? reads RAM only (tools/lint/scpi_stream_gate.py walks it);
+     * SCPI_SetEcho gates every value but -1 itself (fw#1635). */
     {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
@@ -12540,6 +12563,19 @@ static bool SCPI_DispatchUncounted(const scpi_t * context) {
                                     lex->buffer, len);
 }
 
+/* The gate's refusal: -221 on the issuing transport's queue, counted in
+ * MidStreamRefusals, the first of a session logged. Shared by
+ * SCPI_DispatchEnter and SCPI_SetEcho's value check (fw#1635), so a refused
+ * `SYSTem:ECHO 0` looks exactly like any other refused command. Pushing the
+ * error sets cmd_error, which keeps processCommand from adding -108. */
+static void SCPI_RefuseMidStream(scpi_t * context) {
+    Streaming_NoteMidStreamRefusal();
+    LOG_E_SESSION(LOG_SESSION_MIDSTREAM_REFUSED,
+                  "%.40s refused: not allowed mid-stream (stop first)",
+                  context->param_list.cmd->pattern);
+    SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+}
+
 scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
     const scpi_command_t * const cmd = context->param_list.cmd;
 
@@ -12560,11 +12596,7 @@ scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
     if (Streaming_TryEnterGatedCommand()) {
         return TRUE;
     }
-    Streaming_NoteMidStreamRefusal();
-    LOG_E_SESSION(LOG_SESSION_MIDSTREAM_REFUSED,
-                  "%.40s refused: not allowed mid-stream (stop first)",
-                  cmd->pattern);
-    SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+    SCPI_RefuseMidStream(context);
     return FALSE;
 }
 
