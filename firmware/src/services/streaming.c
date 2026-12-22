@@ -1114,6 +1114,17 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * this computation (#844/#847). */
     const bool* pDio = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
     uint32_t dioOn = (pDio != NULL && *pDio) ? 1u : 0u;
+    /* #1628: will this session also write an SD log? The SAME predicate START
+     * uses to open the log, so the cap is computed for the session START sets
+     * up. Read once, like Encoding: every term below sees one answer. SD:ENAble
+     * and the file name cannot move under a START that holds its claim (the
+     * mid-stream gate, #1353), and the arm re-validates this computation
+     * (#844), so the admitted cap stays true of the session that runs. */
+    const sd_card_manager_settings_t* pSd =
+        BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+    bool sdLogging = Streaming_SdLoggingFor(iface,
+                                            pSd != NULL && pSd->enable,
+                                            pSd != NULL && pSd->file[0] != '\0');
 
     /* #921: each term is ALSO recorded so the capability document can publish
      * which one binds. They are recorded where they are already computed --
@@ -1153,9 +1164,10 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
         }
         /* #574: SD-PB writer-vs-scan cap. The SD writer task loses CPU to the
          * scan's data-ready/EOS ISRs, so scan-armed configs sustain a lower
-         * zero-loss SD rate than the ADC/transport terms predict. SD interface
-         * only — UsbAndSd is uncharacterized (separate follow-up). */
-        if (iface == StreamingInterface_SD) {
+         * zero-loss SD rate than the ADC/transport terms predict. SD interface,
+         * and since #1628 a USB session that also logs to SD (same writer, same
+         * ISRs). UsbAndSd is uncharacterized (separate follow-up). */
+        if (Streaming_SdAdditiveApplies(iface, sdLogging)) {
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
                     (enc == Streaming_ProtoBuffer) ? 1u : 0u);
@@ -1183,8 +1195,10 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * shared state (#524 Qodo). The isNQ1 flag selects the 252 MHz PB refit
      * (#595 — NQ1-only basis) vs the conservative pre-#595 PB caps for NQ2/NQ3
      * (their wider ADC samples push more PB bytes/sample per Hz). */
-    uint32_t transportMax = Streaming_TransportMaxFreq(
-            iface, enc, total,
+    /* #1628: with an SD log, the session's transport term also includes the
+     * SD and USB+SD curves (see Streaming_SessionTransportMaxFreq). */
+    uint32_t transportMax = Streaming_SessionTransportMaxFreq(
+            iface, sdLogging, enc, total,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
     termTransport = transportMax;   /* #921 */
     if (transportMax < maxFreq) maxFreq = transportMax;
