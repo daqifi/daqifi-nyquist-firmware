@@ -296,7 +296,32 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Validation
 
-**To be filled in from the release-gate run on the final image** (the release-commit sources including PRs #1596 and #1605, built as a standalone image, identity read back from the board). The published `.hex` will be the bootloader-linked build of the same sources, verified by flashing it through the bootloader.
+All runs below are on this release's sources, commit `0ca684b0`, on bench boards.
+
+- **The release gate** ran on the standalone build of those sources (firmware CRC `81BF09CC`, read back from the board).
+- **The published `.hex`** is the bootloader-linked build of the same sources (sha256 `4cd86afbff65f0a630691c8a13573ba9c5f11b6c8fe4e31f0f2695f86d5c4736`). It was flashed through the bootloader, and the CRC read back from the board, `CF57A068`, matched the CRC computed from the `.hex` before flashing.
+
+### 1. Full release gate: 235 of 242 PASS
+
+`release_gate.py` from `daqifi-python-test-suite` (commit `9d0fec44`). Record: `release_gate_20261221_220817.csv`, sha256 `af95cb6e4138c80a525a5f43f1b86b945cd05a65c110f4b7150edc765ff76b1e`.
+
+4 tests were skipped because the bench cannot run them: #1060 (needs a WiFi peer), #1148 and #1152 (need a factory calibration), and #1158 (NQ3 only).
+
+3 tests did not pass. Each was re-run on the same board and image, and none showed a firmware regression:
+
+- **#1592 (WiFi send-buffer test): a stale test.** It injected a WiFi-module start-up fault, which this release now handles as a real start-up failure (#1602, PR #1605). With the test changed to inject a different fault, it passed 9 of 9. The #1592 fix worked: the module was reset after 24.5 s, and TCP was back 1.2 s later.
+- **#860 (SD release test): skipped its check because a TCP connection did not complete.** That fits the immediate-reconnect issue (#1407, #1615) under "Known issues". Run alone, it passed 3 of 3.
+- **#164 (JSON encoder no-loss test): one framing break at 2.5 times the rate cap, in 1 of 7 runs.** Run alone, it passed 6 of 6. The break is thought to come from the host PC's reader losing whole USB packets rather than from the firmware, but that is not proven, and a longer run is planned.
+
+### 2. Soaks and focused runs, same image
+
+- **#1532 soak:** 5 of 5 PASS.
+- **#1602 (a WiFi module whose start-up fails is reset and retried):** 11 of 11 PASS.
+
+### 3. The published image, through the bootloader
+
+- **Bootloader flash:** the `.hex` was programmed through the bootloader (v2.0, whose sources are unchanged since `3895ab32`), with every one of its 63,613 records (1,256,972 bytes) acknowledged. The board then booted this release, answered `*IDN?` and streamed: 14 of 14 checks PASS.
+- **In-app update path (#909):** a board running 3.9.1 (CRC `EF508207`) was sent `SYSTem:FORceBoot` and updated to this image through the bootloader's USB HID protocol: 12 of 12 checks PASS, CRC `CF57A068` read back afterwards. A first attempt stopped on a test-tool fault before anything was written to the board; the fault is tracked in the test suite.
 
 ### Earlier run, on the image before the WiFi fixes
 
