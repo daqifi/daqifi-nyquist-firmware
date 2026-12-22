@@ -113,8 +113,9 @@ static SdLayout after_stream(StreamingInterface iface, bool sdEnable,
     g_sd.enable = sdEnable;
     strncpy(g_sd.file, file, sizeof(g_sd.file) - 1);
     g_sd.file[sizeof(g_sd.file) - 1] = '\0';
+    uint32_t poolCount;
     Streaming_ComputeAutoBuffers(&usb, &wifi, &sdCirc, &sdDma, &usbDma,
-                                 &wifiDma, &enc, 0u);
+                                 &wifiDma, &enc, 0u, &poolCount);
     /* StreamingBufferPool_Partition clamps the SD circular to its floor. */
     if (sdCirc < STREAMING_SD_CIRCULAR_MIN) sdCirc = STREAMING_SD_CIRCULAR_MIN;
     SdLayout l = { sdCirc, prepare_sd_dma(sdDma) };
@@ -207,7 +208,7 @@ TEST(each_buffer_alone_triggers) {
 #define ELEM_5CH  28u
 #define ELEM_16CH 72u
 
-typedef struct { uint32_t usb, wifi, sdCirc, enc; } AutoLayout;
+typedef struct { uint32_t usb, wifi, sdCirc, enc, poolCount; } AutoLayout;
 
 static AutoLayout auto_layout(StreamingInterface iface, size_t elem) {
     uint32_t sdDma, usbDma, wifiDma;
@@ -216,7 +217,7 @@ static AutoLayout auto_layout(StreamingInterface iface, size_t elem) {
     g_sd.enable = true;
     strcpy(g_sd.file, "log.bin");
     Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &sdDma, &usbDma,
-                                 &wifiDma, &l.enc, elem);
+                                 &wifiDma, &l.enc, elem, &l.poolCount);
     return l;
 }
 
@@ -267,6 +268,38 @@ TEST(sd_only_ring_never_below_the_old_fixed_size) {
               SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
 }
 
+TEST(sd_only_carves_exactly_the_queue) {
+    /* Maximizing would carve slots beyond the queue and make every SD-only
+     * START try to grow the queue at runtime (#1349's open window). */
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    AutoLayout a = auto_layout(StreamingInterface_SD, ELEM_5CH);
+    AutoLayout b = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    ASSERT_EQ(a.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_EQ(b.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
+    /* ... and the carved count fits what the rings leave. */
+    ASSERT_TRUE(slots_left(a, ELEM_5CH) >= a.poolCount);
+    ASSERT_TRUE(slots_left(b, ELEM_16CH) >= b.poolCount);
+    /* At the floor nothing is idle: keep the old maximize. */
+    g_queueCap = 10000u;
+    AutoLayout c = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    ASSERT_EQ(c.poolCount, 0u);
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    /* Other interfaces maximize, as before. */
+    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, ELEM_5CH).poolCount, 0u);
+    ASSERT_EQ(auto_layout(StreamingInterface_USB, ELEM_5CH).poolCount, 0u);
+    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, ELEM_5CH).poolCount, 0u);
+}
+
+TEST(unknown_element_size_sizes_for_16_channels) {
+    /* SYSTem:MEMory:AUTO passes 0, and the partition then charges the
+     * 16-channel slot; the ring must be sized for that, not a smaller one. */
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    AutoLayout z = auto_layout(StreamingInterface_SD, 0u);
+    AutoLayout m = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    ASSERT_EQ(z.sdCirc, m.sdCirc);
+    ASSERT_TRUE(slots_left(z, ELEM_16CH) >= DEFAULT_AIN_SAMPLE_COUNT);
+}
+
 TEST(usb_plus_sd_keeps_the_fixed_ring) {
     /* USB is primary there; only SD-only changes. */
     AutoLayout l = auto_layout(StreamingInterface_UsbAndSd, ELEM_5CH);
@@ -294,6 +327,8 @@ int main(void) {
     RUN(sd_only_ring_keeps_every_queue_slot_at_16_channels);
     RUN(sd_only_ring_respects_a_grown_queue);
     RUN(sd_only_ring_never_below_the_old_fixed_size);
+    RUN(sd_only_carves_exactly_the_queue);
+    RUN(unknown_element_size_sizes_for_16_channels);
     RUN(usb_plus_sd_keeps_the_fixed_ring);
     RUN(ring_size_rounds_to_sectors_and_clamps);
     return TEST_SUMMARY();

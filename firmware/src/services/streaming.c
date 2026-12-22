@@ -2257,7 +2257,9 @@ uint32_t Streaming_SdOnlyRingSize(uint32_t poolSize, uint32_t otherBufs,
 void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
                                    uint32_t* outSdSize, uint32_t* outSdDmaSize,
                                    uint32_t* outUsbDmaSize, uint32_t* outWifiDmaSize,
-                                   uint32_t* outEncoderSize, size_t sampleElemSize) {
+                                   uint32_t* outEncoderSize, size_t sampleElemSize,
+                                   uint32_t* outSampleCount) {
+    *outSampleCount = 0u;   /* maximize, unless the SD-only layout says otherwise */
     StreamingRuntimeConfig* sc = BoardRunTimeConfig_Get(
         BOARDRUNTIME_STREAMING_CONFIGURATION);
     sd_card_manager_settings_t* sd = BoardRunTimeConfig_Get(
@@ -2396,6 +2398,16 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
             *outUsbSize + *outWifiSize + *outEncoderSize,
             (uint32_t)(sampleElemSize + sizeof(int16_t)),   /* = Partition's slot cost */
             reserveSlots);
+        /* Carve exactly the slots the queue holds. Left to maximize, the
+         * partition would carve the sub-sector remainder (or, at the 128 KB
+         * ceiling, a few hundred slots) beyond the queue, and every SD-only
+         * START would then try to GROW the queue at runtime -- the
+         * delete/create window #1349 leaves open, a permanent heap cost, and
+         * a ring size that depends on the previous session. Only when the
+         * ring is at its floor (nothing idle) is the old maximize kept. */
+        if (*outSdSize > SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE) {
+            *outSampleCount = reserveSlots;
+        }
     }
 }
 

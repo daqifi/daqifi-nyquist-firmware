@@ -9681,9 +9681,13 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * SYSTem:MEMory:* config it is the user's sizes, honoured as they are for
      * a stream. */
     if (isAutoMode && !idleLayout) {
+        uint32_t autoPoolCount = 0u;
         Streaming_ComputeAutoBuffers(&usbSize, &wifiSize, &sdCircSize,
                                      &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize,
-                                     sampleElemSize);
+                                     sampleElemSize, &autoPoolCount);
+        if (autoPoolCount != 0u) {
+            poolCount = autoPoolCount;   /* #1631: SD-only carves exactly the queue */
+        }
     } else {
         usbSize   = mc->usbCircularBufSize ? mc->usbCircularBufSize : USBCDC_CIRCULAR_BUFF_SIZE;
         wifiSize  = mc->wifiCircularBufSize ? mc->wifiCircularBufSize : WIFI_CIRCULAR_BUFF_SIZE;
@@ -11210,7 +11214,8 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
        accept 0 as an auto sentinel — outside the emitted min/max by design,
        documented as a convention in the wiki schema + docs/MEMORY_ARCHITECTURE.md.) wifi/sd
        mins and the 65536 caps are literals in their setters too — keep them
-       literal here to match. */
+       literal here to match. The SD cap is STREAMING_SD_CIRCULAR_MAX, the
+       macro its setter validates against (#1631). */
     scpi_printf(context,
         "\"buffer_ranges_bytes\":{"
         "\"usb\":{\"min\":%u,\"max\":65536,\"default\":16384},"
@@ -11218,9 +11223,10 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         (unsigned)USBCDC_WBUFFER_SIZE);
 
     scpi_printf(context,
-        "\"sd\":{\"min\":4096,\"max\":65536,\"default\":32768},"
+        "\"sd\":{\"min\":4096,\"max\":%u,\"default\":32768},"
         "\"encoder\":{\"min\":%u,\"max\":65536,\"default\":8192},"
         "\"sample_pool\":{\"min\":%u,\"max\":%u,\"default\":1100}},",
+        (unsigned)STREAMING_SD_CIRCULAR_MAX,
         (unsigned)ENCODER_BUFFER_MIN, (unsigned)MIN_AIN_SAMPLE_COUNT,
         (unsigned)MAX_AIN_SAMPLE_COUNT);
 

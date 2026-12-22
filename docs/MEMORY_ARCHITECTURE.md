@@ -105,15 +105,6 @@ Settings take effect at next `StartStreamData`. Runtime-only — not NVM-persist
 SYSTem:MEMory:SD:BUFfer <bytes>       # Set SD circular buffer size
 SYSTem:MEMory:SD:BUFfer?              # Query (default: 32768)
 
-**SD-only auto layout (#1631).** When SD is the only output, auto-balance gives
-the SD circular ring the pool memory the sample queue cannot use, instead of a
-fixed 32 KB: pool − (USB + WiFi + encoder rings) − (queue depth × slot size),
-rounded down to whole sectors and clamped to 32–128 KB
-(`Streaming_SdOnlyRingSize`). The queue depth is the live FreeRTOS queue
-capacity (1100 at boot), so no usable sample slot is given up. At 5 channels
-that is the 128 KB ceiling; at 16 channels about 86.5 KB. The ring is what rides
-out a card write stall (#1621), so this is ride-through the device already had
-the RAM for. USB+SD logging keeps the fixed 32 KB.
 SYSTem:MEMory:WIFI:BUFfer <bytes>     # Set WiFi circular buffer size
 SYSTem:MEMory:WIFI:BUFfer?            # Query (default: 14000)
 SYSTem:MEMory:USB:BUFfer <bytes>      # Set USB circular buffer size
@@ -125,6 +116,25 @@ SYSTem:MEMory:SAMPle:POOL?            # Query (default: 1100)
 SYSTem:MEMory:FREE?                   # Full memory diagnostics
 SYSTem:MEMory:AUTO                    # Auto-balance for enabled interfaces
 ```
+
+**SD-only auto layout (#1631).** When SD is the only output, auto-balance gives
+the SD circular ring the pool memory the sample queue cannot use, instead of a
+fixed 32 KB: pool − (USB + WiFi + encoder rings) − (queue depth × slot size),
+rounded down to whole sectors and clamped to 32–128 KB
+(`Streaming_SdOnlyRingSize`). The queue depth is the live FreeRTOS queue
+capacity (1100 at boot), and the partition is asked for exactly that many slots
+rather than "maximize", so no usable sample slot is given up and no queue grow
+is ever attempted at START. At 5 channels the ring is the 128 KB ceiling; at 16
+channels about 86.5 KB. The ring is what rides out a card write stall (#1621).
+USB+SD logging keeps the fixed 32 KB. This changes the SD-only column in the
+capacity figures below: its `SamplePoolPartitioned` is now the queue depth
+(1100 at boot), not ~1,855.
+
+A static `SYSTem:MEMory:SD:BUFfer 131072` leaves room only for small other
+rings: with the default USB (16,384) and WiFi (14,000) rings it carves about
+274 slots at 16 channels, and with a USB ring above about 36 KB (or a WiFi ring above about 34 KB) the total
+overcommits the pool and every region falls back to its minimum (a 4 KB SD
+ring, logged). Prefer auto mode for SD-only logging.
 
 All USB, WiFi, **SD**, encoder, and sample pool memory comes from the unified Streaming Buffer Pool (189,952 B static BSS) — the SD *circular* buffer is in this pool; the separate SD *DMA write* buffer is not, it comes from the coherent pool. Setting any value carves it from the pool; remaining space goes to the sample pool. Setting any field to a non-zero value disables auto-balance for all fields.
 

@@ -1741,11 +1741,15 @@ bool Streaming_TasksAreQuiescent(void);
  * @param[out] outEncoderSize  Optimal encoder buffer size (bytes)
  * @param[in]  sampleElemSize  Per-sample element size the partition will use
  *                             (0 = the 16-channel size, as the partition does)
+ * @param[out] outSampleCount  Sample slots to carve: 0 = maximize (the partition's
+ *                             default); the SD-only layout asks for exactly the
+ *                             queue's capacity so no queue grow is attempted (#1631)
  */
 void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
                                    uint32_t* outSdSize, uint32_t* outSdDmaSize,
                                    uint32_t* outUsbDmaSize, uint32_t* outWifiDmaSize,
-                                   uint32_t* outEncoderSize, size_t sampleElemSize);
+                                   uint32_t* outEncoderSize, size_t sampleElemSize,
+                                   uint32_t* outSampleCount);
 
 /**
  * #1631: SD circular ring size for an SD-only auto layout: the streaming pool
