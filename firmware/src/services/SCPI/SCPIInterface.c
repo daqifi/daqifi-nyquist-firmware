@@ -11738,7 +11738,10 @@ static const scpi_command_t scpi_commands[] = {
     //    // System
     {.pattern = "SYSTem:REboot", .callback = SCPI_Reset, .tag = SCPI_MAXP(0),},
     {.pattern = "HELP", .callback = SCPI_Help, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_MAXP(1),},
+    /* Allowed mid-session: a client discovering or connecting to a board that
+     * is still recording sends ECHO then SYSInfoPB? (desktop 3.3.0). Both
+     * read or set RAM only; tools/lint/scpi_stream_gate.py walks them. */
+    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:LOG:TEST", .callback = SCPI_SysLogTest, .tag = SCPI_MAXP(1),},
@@ -11747,7 +11750,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:LOG:LEVel?", .callback = SCPI_SysLogLevelGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:LOG:LEVel:ALL", .callback = SCPI_SysLogLevelAllSet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:LOG:CMDHistory?", .callback = SCPI_GetCommandHistory, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:IDENtify", .callback = SCPI_SetIdentify, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:IDENtify?", .callback = SCPI_GetIdentify, .tag = SCPI_MAXP(0),},

@@ -10,8 +10,8 @@ operator ruled and the design recorded (#1353, "outputs allowed, quiet
 errors"):
 
   1. TAGS. A row tagged SCPI_TAG_STREAM_OK is a query, or one of a DECLARED
-     set of non-queries (the two stop spellings, the output-write class, and
-     the live-measurement clears). A row tagged SCPI_TAG_SESSION is exactly
+     set of non-queries (the two stop spellings, the output-write class, the
+     live-measurement clears, and the client-session settings). A row tagged SCPI_TAG_SESSION is exactly
      the start family, and SCPI_TAG_STANDBY is exactly SYSTem:POWer:STATe.
      All sets are compared in BOTH directions, so adding a non-query to the
      allowlist, or dropping a stop spelling from it, fails here by name.
@@ -91,8 +91,16 @@ LIVE_CLEAR_PATTERNS = frozenset((
     "CONFigure:ADC:THREshold:CLEar",
     "DIO:COUNter:CLEar",
 ))
+# Client-session settings: per-connection state a client sets when it
+# discovers or connects to a board, which may still be recording or
+# streaming (desktop 3.3.0 sends ECHO before SYSInfoPB? and before STOP).
+# Each changes only its own console, never acquisition state (operator
+# decision for v3.10.0).
+CLIENT_SESSION_PATTERNS = frozenset((
+    "SYSTem:ECHO",
+))
 STREAM_OK_NONQUERY = STOP_PATTERNS | OUTPUT_WRITE_PATTERNS | \
-    LIVE_CLEAR_PATTERNS
+    LIVE_CLEAR_PATTERNS | CLIENT_SESSION_PATTERNS
 
 # SCPI_TAG_STANDBY: passes mid-stream only with the value 0 (standby ends the
 # session); 1 and 2 are refused like an untagged row.
@@ -260,7 +268,8 @@ def check_tags(rows):
     for pat in sorted(stream_ok - STREAM_OK_NONQUERY):
         problems.append(
             "%s: a NON-query tagged SCPI_TAG_STREAM_OK that is not a stop, an "
-            "output write or a live-measurement clear. Allowing a setter "
+            "output write, a live-measurement clear or a client-session "
+            "setting. Allowing a setter "
             "mid-stream is a "
             "decision (#1353): add it to this checker's declared set and the "
             "wiki's 'allowed while streaming' column, or remove the tag" % pat)
@@ -853,6 +862,9 @@ def self_test(repo):
                          '.tag = SCPI_TAG_STREAM_OK,}',
                          '"DIO:COUNter:CLEar", .callback = SCPI_DioCounterClear,}')),
              "DIO:COUNter:CLEar: declared allowed mid-stream"), True)
+    _ck("tags: a client-session setting left untagged is refused",
+        _any(tags_of(untag(scpi, "SYSTem:ECHO", TAG_STREAM_OK)),
+             "SYSTem:ECHO: declared allowed mid-stream"), True)
 
     # Quiet errors.
     _ck("quiet: the real transports are clean", check_quiet(usb, tcp, sh), [])
