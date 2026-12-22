@@ -9,13 +9,16 @@ DIO_InitHardware() runs in the first task after the scheduler starts.
 
 Checks, all read from the sources:
   1. plib_gpio.c: after GPIO_Initialize() every DIO enable pin is an output
-     latched to its channel's DISABLED level.
+     latched to its channel's DISABLED level. Every LAT/TRIS write in the
+     function is simulated in order (pin macros expanded), and one it cannot
+     model fails the check.
   2. core.yml (the MCC project the file is generated from): each DIO_EN_n
      pin's BSP_PIN_<n>_LAT agrees with that latch, so a regeneration
      reproduces the fix instead of reverting it.
   3. The bootloader's system_config.h drives every enable pin to the same
      disabled level, so the bootloader-to-app handoff has no transition.
-Then requires each mutant (a reverted latch line, a dropped core.yml entry,
+Then requires each mutant (a reverted latch line, a later write that
+re-enables or floats a buffer, an unmodelled write, a dropped core.yml entry,
 a flipped EnableInverted) to fail.
 
 Usage: check_1626_dio_enable_boot_latch.py
@@ -42,6 +45,66 @@ def read(key):
         return f.read().replace('\r\n', '\n')
 
 
+ALL = 0xFFFFFFFF   # TRISx resets to all ones (every pin an input)
+
+
+def _value(text):
+    """Integer value of a constant the generator writes: 0x..U, decimal, or (1U<<n)."""
+    t = text.strip()
+    while t.startswith('(') and t.endswith(')'):
+        t = t[1:-1].strip()
+    m = re.fullmatch(r'0[xX]([0-9a-fA-F]+)[uU]?|(\d+)[uU]?|1[uU]?\s*<<\s*(\d+)', t)
+    if not m:
+        return None
+    if m.group(1):
+        return int(m.group(1), 16)
+    return int(m.group(2)) if m.group(2) else 1 << int(m.group(3))
+
+
+def simulate(plib_c, plib_h):
+    """Run every LAT/TRIS write in GPIO_Initialize() in order and return
+    (tris, lat, known) per port, or a list of failure strings. The plib_gpio.h
+    pin macros (DIO_EN_9_Clear() etc.) are expanded first. Any statement that
+    touches a LAT, TRIS or PORT register in a way this cannot model is a
+    failure, not something to skip: a write it cannot read is a write it
+    cannot clear."""
+    init = re.search(r'void GPIO_Initialize\s*\(\s*void\s*\)\s*\{(.*?)^\}', plib_c, re.S | re.M)
+    if not init:
+        return ['plib_gpio.c: GPIO_Initialize() not found']
+    body = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', init.group(1), flags=re.S)
+    macros = dict(re.findall(r'^#define (\w+)\(\)\s+(\(.*\))\s*$', plib_h, re.M))
+    body = re.sub(r'\b(\w+)\s*\(\s*\)', lambda m: macros.get(m.group(1), m.group(0)), body)
+    errs = ['plib_gpio.c GPIO_Initialize: unmodelled GPIO call %r' % c
+            for c in re.findall(r'\bGPIO_\w+\s*\(', body)]
+    tris, lat, known = {}, {}, {}
+    for stmt in body.split(';'):
+        s = stmt.strip()
+        while s.startswith('(') and s.endswith(')'):
+            s = s[1:-1].strip()
+        if not re.search(r'\b(LAT|TRIS|PORT)[A-K]', s) or re.fullmatch(r'PORT[A-K]', s):
+            continue                                  # unrelated, or a dummy PORT read
+        m = re.fullmatch(r'(LAT|TRIS)([A-K])(SET|CLR|INV)?\s*=\s*(.+)', s, re.S)
+        v = _value(m.group(4)) if m else None
+        if v is None:
+            errs.append('plib_gpio.c GPIO_Initialize: unmodelled write %r' % ' '.join(s.split()))
+            continue
+        reg, port, op = m.group(1), m.group(2), m.group(3)
+        if reg == 'TRIS':
+            t = tris.get(port, ALL)
+            tris[port] = {None: v, 'SET': t | v, 'CLR': t & ~v, 'INV': t ^ v}[op]
+        else:
+            l, k = lat.get(port, 0), known.get(port, 0)
+            if op is None:
+                lat[port], known[port] = v, ALL
+            elif op == 'SET':
+                lat[port], known[port] = l | v, k | v
+            elif op == 'CLR':
+                lat[port], known[port] = l & ~v, k | v
+            else:
+                lat[port] = l ^ v                     # INV of an unknown bit stays unknown
+    return errs or (tris, lat, known)
+
+
 def check(src):
     """Return a list of failure strings (empty = pass)."""
     errs = []
@@ -51,14 +114,10 @@ def check(src):
     if sorted(int(r[0]) for r in rows) != list(range(N_DIO)):
         return ['DIO table: expected rows for DIO 0..%d, parsed %s' % (N_DIO - 1, [r[0] for r in rows])]
 
-    init = re.search(r'void GPIO_Initialize\s*\(\s*void\s*\)\s*\{(.*?)^\}', src['plib_c'], re.S | re.M)
-    if not init:
-        return ['plib_gpio.c: GPIO_Initialize() not found']
-    body = init.group(1)
-
-    def reg(name):
-        m = re.findall(r'\b%s = 0x([0-9a-fA-F]+)U;' % name, body)
-        return int(m[0], 16) if len(m) == 1 else None
+    state = simulate(src['plib_c'], src['plib_h'])
+    if isinstance(state, list):
+        return state
+    tris, lat, known = state
 
     pin_of = {int(n): (p, int(b)) for n, p, b in re.findall(r'#define DIO_EN_(\d+)_PIN\s+GPIO_PIN_R([A-K])(\d+)\b', src['plib_h'])}
     core_lat = {}
@@ -74,12 +133,13 @@ def check(src):
         name = 'DIO%d enable R%s%d' % (dio, port, bit)
         if pin_of.get(dio) != (port, bit):
             errs.append('%s: plib_gpio.h names DIO_EN_%d_PIN %s' % (name, dio, pin_of.get(dio)))
-        tris_clr, lat = reg('TRIS%sCLR' % port), reg('LAT%s' % port)
-        if tris_clr is None or not (tris_clr >> bit) & 1:
-            errs.append('%s: not made an output by GPIO_Initialize (floats at boot)' % name)
-        elif lat is None or ((lat >> bit) & 1) != off:
-            errs.append('%s: GPIO_Initialize latches %s, which ENABLES the buffer (active-%s)'
-                        % (name, None if lat is None else (lat >> bit) & 1, 'low' if inv else 'high'))
+        if (tris.get(port, ALL) >> bit) & 1:
+            errs.append('%s: not an output when GPIO_Initialize returns (floats at boot)' % name)
+        elif not (known.get(port, 0) >> bit) & 1:
+            errs.append('%s: GPIO_Initialize never sets its latch (reset value decides)' % name)
+        elif ((lat[port] >> bit) & 1) != off:
+            errs.append('%s: GPIO_Initialize leaves latch %d, which ENABLES the buffer (active-%s)'
+                        % (name, (lat[port] >> bit) & 1, 'low' if inv else 'high'))
         want = 'High' if off else ''
         if core_lat.get(dio) != want:
             errs.append('%s: core.yml BSP_PIN LAT is %r, expected %r (a regeneration would revert plib_gpio.c)'
@@ -100,6 +160,17 @@ MUTANTS = [
      lambda t: re.sub(r'    BSP_PIN_135_LAT:\n(?:      .*\n)+?      type: String\n', '', t)),
     ('DIO9 EnableInverted flipped', 'table',
      lambda t: t.replace('DIO_EN_9_PORT, PORTS_BIT_POS_0, true,', 'DIO_EN_9_PORT, PORTS_BIT_POS_0, false,')),
+    # Later writes in GPIO_Initialize() that undo the initial latch (#1627 Codex gate, finding 2).
+    ('DIO_EN_9_Clear() after the port init', 'plib_c',
+     lambda t: t.replace('TRISJCLR = 0xb4b5U; /* Direction Control */',
+                         'TRISJCLR = 0xb4b5U; /* Direction Control */\n    DIO_EN_9_Clear();')),
+    ('LATECLR after LATE', 'plib_c', lambda t: t.replace('LATE = 0x5U;', 'LATE = 0x5U;\n    LATECLR = 0x1U;')),
+    ('LATJINV toggles an enable', 'plib_c', lambda t: t.replace('LATJ = 0x414U;', 'LATJ = 0x414U;\n    LATJINV = 0x4U;')),
+    ('TRISESET leaves an enable floating', 'plib_c',
+     lambda t: t.replace('TRISECLR = 0x85U;', 'TRISECLR = 0x85U;\n    TRISESET = 0x1U;')),
+    ('unmodelled LAT write', 'plib_c', lambda t: t.replace('LATE = 0x5U;', 'LATE = 0x5U;\n    LATE ^= 0x1U;')),
+    ('GPIO_PinWrite in GPIO_Initialize', 'plib_c',
+     lambda t: t.replace('LATE = 0x5U;', 'LATE = 0x5U;\n    GPIO_PinWrite(GPIO_PIN_RE0, false);')),
 ]
 
 
