@@ -67,7 +67,7 @@ void GPIO_Initialize ( void )
 
     /* PORTA Initialization */
     ODCASET = 0xcU; /* Open Drain Enable */
-    LATA = 0x0U; /* Initial Latch Value */
+    LATA = 0x20U; /* Initial Latch Value */
     TRISACLR = 0x20U; /* Direction Control */
     ANSELACLR = 0x20U; /* Digital Mode Enable */
     CNPUASET = 0x1cU; /* Pull-Up Enable */
@@ -90,7 +90,7 @@ void GPIO_Initialize ( void )
     TRISCCLR = 0x8008U; /* Direction Control */
     ANSELCCLR = 0xeU; /* Digital Mode Enable */
     /* PORTD Initialization */
-    LATD = 0x0U; /* Initial Latch Value */
+    LATD = 0x2080U; /* Initial Latch Value */
     TRISDCLR = 0x2285U; /* Direction Control */
     ANSELDCLR = 0x8000U; /* Digital Mode Enable */
     CNPUDSET = 0x800U; /* Pull-Up Enable */
@@ -99,7 +99,7 @@ void GPIO_Initialize ( void )
     CNCONDSET = _CNCOND_EDGEDETECT_MASK | _CNCOND_ON_MASK;
     IEC3SET = _IEC3_CNDIE_MASK;
     /* PORTE Initialization */
-    LATE = 0x0U; /* Initial Latch Value */
+    LATE = 0x5U; /* Initial Latch Value */
     TRISECLR = 0x85U; /* Direction Control */
     ANSELECLR = 0xf0U; /* Digital Mode Enable */
     /* PORTF Initialization */
@@ -115,7 +115,7 @@ void GPIO_Initialize ( void )
     TRISHCLR = 0xa19cU; /* Direction Control */
     ANSELHCLR = 0x10U; /* Digital Mode Enable */
     /* PORTJ Initialization */
-    LATJ = 0x0U; /* Initial Latch Value */
+    LATJ = 0x414U; /* Initial Latch Value */
     TRISJCLR = 0xb4b5U; /* Direction Control */
     /* PORTK Initialization */
     LATK = 0x37U; /* Initial Latch Value */

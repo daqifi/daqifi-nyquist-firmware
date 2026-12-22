@@ -1,10 +1,10 @@
 # DAQiFi Nyquist Firmware v3.10.0
 
-**Release date:** 2026-12-20.
-**Status:** released with known issues; see "Validation" and "Known issues and caveats".
-**Baseline:** v3.9.1. **162 commits** on `main` since `v3.9.1`, besides this bump: 113 fixes, 21 features, 1 performance change, and the rest docs, tests, CI, lint and build.
+**Release date:** not yet released.
+**Status:** Candidate. Validated on this release's sources (see "Validation"); not yet tagged or published.
+**Baseline:** v3.9.1. **168 commits** on `main` since `v3.9.1`, besides the release commits: 117 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
 
-3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in five places:
+3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in six places:
 
 1. **Streamed output a standard reader can trust.**
    - JSON streams no longer pack several samples into one object with repeated keys, which a standard JSON parser reads as only the last sample (#1569, PR #1575).
@@ -19,7 +19,11 @@
    - A command with a parameter too many is refused before it runs, instead of running and then erroring (#1401).
    - Replies no longer carry an extra empty line (#1452, #1465).
 4. **Standby is honest.** In standby, analog inputs and SD operations are refused instead of answering with old data (#1485, #1439).
-5. **USB and WiFi diagnostics.** `SYSTem:STReam:STATS?` gains 38 fields covering the USB device, receive and write paths, WiFi accept and in-flight state, SD free space, mid-stream refusals and sub-1% sample loss.
+5. **WiFi that recovers on its own.**
+   - A WiFi module that has run out of send buffers is no longer left that way. That state stopped TCP replies and filled the log with `[mDNS] bind() failed` lines until a WiFi power cycle (#1592, PR #1596).
+   - A WiFi module whose start-up fails is reset and retried, instead of WiFi staying off until a WiFi power cycle (#1602, PR #1605).
+   - A connect that fails while re-applying settings is retried (#1583, PR #1584), and a retry no longer reverts a staged SSID (#1585, PR #1587).
+6. **USB and WiFi diagnostics.** `SYSTem:STReam:STATS?` gains 45 fields covering the USB device, receive and write paths, WiFi accept, in-flight state, link losses, send-buffer grants and failed module start-ups, SD free space, mid-stream refusals and sub-1% sample loss.
 
 > **Read "Client-visible changes" before upgrading a client.** Several changes alter bytes on the wire or turn a silent acceptance into an error.
 
@@ -64,20 +68,28 @@
 
 ### SCPI commands: added, extended, renamed, removed
 
-- **Added: `SYSTem:STORage:SD:FILE?`** (#1176, PR #1299). It is the only new command pattern since v3.9.1; nothing was renamed or removed. It reports the staged logging file name as the setter accepts it, quoted.
+- **Added: `SYSTem:STORage:SD:FILE?`** (#1176, PR #1299). It reports the staged logging file name as the setter accepts it, quoted.
   - Since PR #1436 (#1426) it answers `"<name>",<overwrite>,<isDefault>`, for example `"default.bin",0,1`.
   - `SD:FILE` takes the third field back, so sending the query's reply back restores the whole state.
+- **Added, test hook: `SYSTem:DIAGnostic:WINC:FAULT <kind>,<n>`** (#1592, PR #1596; kind 3: #1602, PR #1605). It injects WiFi-module faults for the #1592 and #1602 regression tests: kind 1 loses the reply to the next *n* buffer requests, kind 2 duplicates them, kind 3 fails the next *n* WiFi-module start-ups, kind 0 disarms. It ships in this image, gated:
+  - USB only: over TCP it is refused (`-200`) and the refusal is logged;
+  - bounded: kind 0 to 3, *n* at most 1000 per arm and at most 5 for kind 3, anything else refused with `-224`;
+  - logged: every arm and every disarm writes a `TEST HOOK` line to `SYSTem:LOG?`;
+  - kinds 1 and 2 end at any WiFi-module re-initialisation; kind 3 is used up by them, one per start-up; a reboot ends all three.
+
+  Kind 2 takes WiFi down for about 20 s, until the module is reset. Kind 3 takes WiFi down until the reset-and-retry described under "WiFi" brings it back: from a fresh episode, at most about 62 s of retry delay in all. It is the first `SYSTem:DIAGnostic` node that is a setter. It ships for now on the strength of that gate; the intent is to move hooks like it to development builds only, revisited under #1486.
+- These are the only two new command patterns since v3.9.1; nothing was renamed or removed.
 - **Extended: `SYSTem:STORage:SD:GET "<file>",<tag>`** (#1265, PR #1355). An optional numeric tag gives explicit framing: a `#SDGET <tag>` header line, an IEEE 488.2 definite-length block, and `__END_OF_FILE__ OK <bytes>` at the end. Untagged `SD:GET` is unchanged.
 - **Extended: `SYSTem:STORage:SD:BENCHmark? 1`** (#1336, PR #1451) adds `"<path>",<parts>`, the file the benchmark wrote. Without the argument the reply is byte-identical.
 - **Extended: a leading `/` names an SD file from the card root** in `SD:GET`, `SD:CRC` and `SD:DELete` (#1387, PR #1495). Before, the operand was always resolved against the directory configured when the command ran, so a path listed by one client could reach a different file after another client changed the directory.
 - **Extended: `CONF:CAP:JSON?`:**
   - `identity.cal.cal_channel_ids` lists every channel ID the calibration commands accept, including the monitoring IDs (#1272, PR #1294);
   - `identity.cal.factory_slot` is `"blank"`, `"valid"`, `"invalid"` or `"unknown"`, so "never calibrated" and "calibration damaged" can be told apart (#1185, PR #1318).
-- **Test and diagnostic hooks ship in this image** (#1486, PR #1519). PR #1519 adds compile-time switches that can leave them out, but **every hook is on in every configuration, the release included.** PR #1473 adds a bench-only card-drop arm, `SYSTem:STORage:SD:FAILNext 3`.
+- **Test and diagnostic hooks ship in this image** (#1486, PR #1519). PR #1519 adds compile-time switches that can leave them out, but **every hook is on in every configuration, the release included,** `SYSTem:DIAGnostic:WINC:FAULT` among them (above). PR #1473 adds a bench-only card-drop arm, `SYSTem:STORage:SD:FAILNext 3`.
 
-### New `SYSTem:STReam:STATS?` fields (38)
+### New `SYSTem:STReam:STATS?` fields (45)
 
-Every new field is appended; no field was renamed or removed. A client that reads fields by name is unaffected.
+New fields are inserted among the existing ones, not only at the end: `StopDiscardedSamples` and `StopDiscardedDioSamples`, for example, come between `TotalSamplesStreamed` and `TotalBytesStreamed`. No field was renamed or removed, and the existing fields keep their order relative to each other. A client that reads fields by name is unaffected; a client that reads them by position must switch to reading by name.
 
 | Field(s) | Says | Issue / PR |
 |---|---|---|
@@ -89,6 +101,9 @@ Every new field is appended; no field was renamed or removed. A client that read
 | `WifiAcceptAdopted`, `WifiRecvSessionDiscards` | accepts that reused the held socket number; receive replies discarded for a stale session | #1410 / #1428 |
 | `WifiAdoptLatchedAbortSkips` | an adopted client's first receive that reported the old connection's reset | #1418 / #1471 |
 | `WifiIpConflicts` | the WiFi module's IP-conflict events | #1324 / #1325 |
+| `WifiStaDisconnects`, `WifiStaReconnectAttempts`, `WifiStaReconnects`, `WifiStaLastReconnectMs` | station-mode link-loss episodes, the connect attempts made during them, the episodes that ended with the link back, and how long the last one took | #1580 / #1582 |
+| `WincZeroGrants`, `WincZeroGrantResets` | send-buffer requests the WiFi module answered with no buffer, and the module resets that answer triggered | #1592 / #1596 |
+| `WincInitFaultResets` | WiFi-module resets made after a failed module start-up; it follows `WincZeroGrantResets` | #1602 / #1605 |
 | `UsbWriteStalled`, `UsbWriteStallAgeMs`, `UsbWriteInFlight` | the USB write-stall latch | #1234 / #1356 |
 | `UsbHostHaltClears`, `UsbReopenAborts`, `UsbWriteDropBytes` | host halt-clears on bulk IN; replies dropped at a port reopen | #1361 / #1384 |
 | `UsbHostRxHaltClears` | host halt-clears on the OUT pipe | #1455 / #1457 |
@@ -96,6 +111,8 @@ Every new field is appended; no field was renamed or removed. A client that read
 | `UsbReadArmed`, `UsbReadLastResult`, `UsbReadPendingBytes`, `UsbReadSubmitFails`, `UsbReadsCompleted`, `UsbRxDmaChannels`, `UsbRxDmaEnabled`, `UsbRxDmaErrors`, `UsbRxDmaRemaining`, `UsbRxIrpQueued`, `UsbRxPacketReady`, `UsbTaskPasses`, `UsbTxDmaErrors` | the USB receive path | #1449 / #1517 |
 
 The `Usb*` fields can be read over TCP while USB is not answering.
+
+The `WifiSta*` and `Winc*` fields are zeroed at boot and by `STATS:CLEar`, not by a stream START. A clear while a link-loss episode is open counts that episode again from the clear. While `WincZeroGrantResets` is above 0, bit 7 of `STATus:QUEStionable:CONDition?` is set.
 
 ### Inputs that now get an error
 
@@ -122,7 +139,7 @@ Each of these used to be accepted, partly applied, or answered with stale data.
   - **SD operations are refused** (#1439, PR #1475). In particular, an SD command sent at once after `SYSTem:POWer:STATe 1` now gets `-200` instead of an empty answer, because the power setter is asynchronous. **Poll `SYSTem:POWer:STATe?` for 1 first.**
   - **`MEASure:VOLTage:DC? <ch>` answers `-200`**, with the reason in `SYSTem:LOG?`. The whole-list form answers `9.91E+37`, SCPI's not-a-number, for an enabled input (PR #1563).
   - **Health readings in standby** come from a fresh reading by the power task (#1485, PR #1499). `SYSTem:DIAGnostic:ADC?` reports `STALE=1` once its snapshot is old (PR #1493).
-- **`MEASure:VOLTage:DC?` reports an enabled channel that has never converted since boot as `9.91E+37`** instead of `0` (#1443, PR #1447). A disabled channel still reads `0`.
+- **`MEASure:VOLTage:DC?` reports an enabled channel that has never converted since boot as `9.91E+37`** instead of `0` (PR #1447). A disabled channel still reads `0`. This and PR #1444 below improve #1443, which remains open.
 - **Channel masks** (`-222`, nothing staged):
   - `CONF:ADC:SINGleend <mask>` refuses a mask that is negative or has a bit its query cannot report (#1434, PR #1438);
   - the channel-enable mask is refused the same way (#1427, PR #1431).
@@ -205,10 +222,27 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 - **A client that resets mid-batch frees the single TCP slot** instead of holding it for the 300 s idle timeout (PR #1406). The PR notes the hold can still happen when the reset coincides with an SD benchmark's SPI hold.
 - **`SYSTem:STReam:WIFI:FINd?`:**
   - its stream goes only to the TCP client that issued it (#1492, PR #1513);
-  - it refuses out-of-range rates and a missing TCP client (#939, PR #1341);
+  - it refuses out-of-range rates and a missing TCP client (PR #1341); #939 remains open (see Known issues);
   - it never scores a zero-sample step clean (#1339, PR #1340).
 - **The default name is reported as the suffixed one the module will use** (#1351, PR #1435). Before the MAC suffix is known, `LAN:SSID?` and `SYSInfoPB?` field 58 report an empty SSID instead of the bare `DAQiFi` (#1266, PR #1288).
 - **`LAN:LOAD 1` and `LAN:FACRESET 1` update the runtime settings copy** that the getters, `APPLY` and `SAVE` use (#1347, PR #1348).
+- **A WiFi module out of send buffers is reset, and requests are not duplicated** (#1592, PR #1596).
+  - **The defect.** The vendor's bus driver resent a buffer request after any failure, even one that came after the module had already acted on it. The module then granted two buffers and the host used one, so a buffer leaked each time. Once the pool was gone, every send failed: TCP stopped answering and mDNS filled the log with `bind() failed ... rc=-9`. Only a WiFi power cycle cleared it.
+  - **Now:** a request or hand-back is resent only when the module did not act on it. When that cannot be told, the module is reset rather than guessed at. A backstop resets the module when, over 5 s, at least 100 buffer requests got no buffer and they were at least 95% of all requests. A field report shows the same storm on 3.9.1. A TCP client that simply stops reading does not trip it.
+  - The new `WincZeroGrants` and `WincZeroGrantResets` fields count both (see above).
+- **A WiFi module whose start-up fails is reset and retried** (#1602, PR #1605).
+  - **The defect.** When the module failed to start, for example with `m2m_wifi_init_hold failed (device not responding)` in the log, the WiFi driver kept that error and nothing cleared it. WiFi stayed off until `SYSTem:COMMunicate:LAN:POWer 0` and then `1`. It was seen in a long USB+SD recording soak while validating this release.
+  - **Now:** the board resets the module and tries again. The first retry waits 2 s and each later one doubles the wait, up to 60 s, until a start-up succeeds. The wait goes back to 2 s after a successful start-up, `LAN:POWer 0`, standby, or an applied network change.
+  - **`SYSTem:COMMunicate:LAN:CONnected?`** answers `INITFAULT` for the whole episode, the waits included, and `INIT` while a retry's start-up runs. It clears when a start-up succeeds. The other LAN queries, such as `ADDRess?`, refuse with `-200` during a reset, as when WiFi is off.
+  - The new `WincInitFaultResets` field counts the resets (see above).
+  - **Limit:** the retries run only while WiFi is enabled. If the start-up failed while WiFi was disabled, an `APPLY` that enables it does not recover it (#1609); `LAN:POWer 0` and then `1`, standby and back, `SYSTem:COMMunicate:LAN:HRESet`, or a reboot do.
+  - A module that never starts, for example one with blank or mismatched WiFi firmware, keeps failing: reflash its firmware.
+- **A failed connect while re-applying settings is retried** (#1583, PR #1584). With the station link already down, an `APPLY` whose connect failed was logged and never retried, so the board stayed offline even after the access point came back. 3.9.1 behaves the same way.
+- **A connect retry no longer reverts a staged SSID** (#1585, PR #1587).
+  - **The defect.** Every retry copied the SSID and hostname in use over the staged copy that `LAN:SSID` writes and `APPLY`/`SAVE` read. A corrected SSID staged after a failed join was replaced and the wrong one applied again (6 of 6 trials).
+  - **Now:** the staged copy is overwritten only to add the MAC suffix to the bare default `DAQiFi`.
+  - **One visible difference:** after `LAN:FACRESET` with no argument, `SAVE` stores the bare `DAQiFi`, not the suffixed name. The name after a reboot is the same.
+- **Station link losses are counted and their recovery is logged** (#1580, PR #1582). When the link comes back, one `LOG_E` line reads `WiFi STA link restored: re-associated after N attempts, T ms`.
 - **Other WiFi fixes:**
   - queued TCP output is no longer discarded when the pool is re-carved (#1223, PR #1329);
   - the WINC SPI client applies its own clock and mode (#1278, PR #1283);
@@ -225,7 +259,7 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Calibration, ADC, DIO and power
 
-- **Idle conversions are re-armed** once the last one has completed (#1443, PR #1444).
+- **Idle conversions are re-armed** once the last one has completed, so idle `MEASure:VOLTage:DC?` reads no longer freeze (PR #1444). This improves #1443, which remains open.
 - **PWM outputs do exactly what was set** (PR #1545). From the PR:
   - a PWM frequency in the MHz range could stop the whole board, even with the PWM off;
   - every PWM frequency was slightly low, because each period was one timer tick long (1 kHz came out as 999.68 Hz at a 100 MHz peripheral clock, and is now 1000.00 Hz), so every PWM output changes a little;
@@ -262,11 +296,38 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Validation
 
-**Image under test.** The firmware sources of this release (commit `c92938e2`; the later commits change only these notes), built as a standalone image. Every run below began by reading the identity back from the board: `firmware 3.10.0`, image CRC `4B5C89AD`. One NQ1 bench board, USB plus WiFi in station mode. The published `.hex` is the bootloader-linked build of the same sources.
+All runs below are on this release's sources, commit `0ca684b0`, on bench boards.
 
-The full record, with every CSV and its sha256, is the release-gate summary on PR #1589.
+- **The release gate** ran on the standalone build of those sources (firmware CRC `81BF09CC`, read back from the board).
+- **The published `.hex`** is the bootloader-linked build of the same sources (sha256 `4cd86afbff65f0a630691c8a13573ba9c5f11b6c8fe4e31f0f2695f86d5c4736`). It was flashed through the bootloader, and the CRC read back from the board, `CF57A068`, matched the CRC computed from the `.hex` before flashing.
 
-### 1. Full release gate: 225 of 237 OK
+### 1. Full release gate: 235 of 242 PASS
+
+`release_gate.py` from `daqifi-python-test-suite` (commit `9d0fec44`). Record: `release_gate_20261221_220817.csv`, sha256 `af95cb6e4138c80a525a5f43f1b86b945cd05a65c110f4b7150edc765ff76b1e`.
+
+4 tests were skipped because the bench cannot run them: #1060 (needs a WiFi peer), #1148 and #1152 (need a factory calibration), and #1158 (NQ3 only).
+
+3 tests did not pass. Each was re-run on the same board and image, and none showed a firmware regression:
+
+- **#1592 (WiFi send-buffer test): a stale test.** It injected a WiFi-module start-up fault, which this release now handles as a real start-up failure (#1602, PR #1605). With the test changed to inject a different fault, it passed 9 of 9. The #1592 fix worked: the module was reset after 24.5 s, and TCP was back 1.2 s later.
+- **#860 (SD release test): skipped its check because a TCP connection did not complete.** That fits the immediate-reconnect issue (#1407, #1615) under "Known issues". Run alone, it passed 3 of 3.
+- **#164 (JSON encoder no-loss test): one framing break at 2.5 times the rate cap, in 1 of 7 runs.** Run alone, it passed 6 of 6. The break is thought to come from the host PC's reader losing whole USB packets rather than from the firmware, but that is not proven, and a longer run is planned.
+
+### 2. Soaks and focused runs, same image
+
+- **#1532 soak:** 5 of 5 PASS.
+- **#1602 (a WiFi module whose start-up fails is reset and retried):** 11 of 11 PASS.
+
+### 3. The published image, through the bootloader
+
+- **Bootloader flash:** the `.hex` was programmed through the bootloader (v2.0, whose sources are unchanged since `3895ab32`), with every one of its 63,613 records (1,256,972 bytes) acknowledged. The board then booted this release, answered `*IDN?` and streamed: 14 of 14 checks PASS.
+- **In-app update path (#909):** a board running 3.9.1 (CRC `EF508207`) was sent `SYSTem:FORceBoot` and updated to this image through the bootloader's USB HID protocol: 12 of 12 checks PASS, CRC `CF57A068` read back afterwards. A first attempt stopped on a test-tool fault before anything was written to the board; the fault is tracked in the test suite.
+
+### Earlier run, on the image before the WiFi fixes
+
+The run below is on an earlier image (commit `c92938e2`, CRC `4B5C89AD`), before PRs #1582, #1584, #1587, #1596 and #1605. It is kept as history. The full record, with every CSV and its sha256, is the release-gate summary on PR #1589.
+
+#### 1. Full release gate: 225 of 237 OK
 
 `release_gate.py` from `daqifi-python-test-suite`. 10 tests failed or errored and 2 were not judged:
 
@@ -276,15 +337,15 @@ The full record, with every CSV and its sha256, is the release-gate summary on P
 | ERROR | #959, #1148, #1152, #1395, #1532 |
 | not judged | #1060 (needs a WiFi peer), #1158 (NQ3 only) |
 
-### 2. Triage of the 10, same image
+#### 2. Triage of the 10, same image
 
 - **#164, #691, #780, #959: test defects,** fixed in the test suite. #164's fixed rate formed no backlog on this board. #691 and #780 waited a fixed time after formatting the card, and a large card takes about 100 s to format. #959 is fixed too.
 - **#1395: a launch error on the bench** (the WiFi credentials were not passed to the run). It PASSed in every later run.
 - **#844, #1532:** PASS when re-run.
 - **#1425:** intermittent, one sample missing at STOP; see #1590 below.
-- **#1148, #1152:** not judged, because they need a factory calibration and no bench board has one.
+- **#1148, #1152:** errored, because they need a factory calibration and no bench board has one.
 
-### 3. Soaks, same image: all PASS
+#### 3. Soaks, same image: all PASS
 
 | run | result |
 |---|---|
@@ -294,11 +355,11 @@ The full record, with every CSV and its sha256, is the release-gate summary on P
 
 Hand runs on the same image also PASSed: #589 (SD suspended contract; WiFi and SD concurrent) and #907 (SCPI house-style respellings). #1227's check read INCONCLUSIVE; that is #1591 below.
 
-### 4. Re-runs with the fixed tests, same image
+#### 4. Re-runs with the fixed tests, same image
 
 These are filtered runs (`--only`), so they are not a full release-gate result.
 
-- **The 8 tests the first fixes covered: 7 PASS.** #164 (both checks), #691, #780, #844, #1395 and #1532 PASS. #1425 failed with one sample missing (#1590).
+- **The 8 tests the first fixes covered: 7 PASS.** #164 (2 checks), #691, #780, #844, #1395 and #1532 PASS. #1425 failed with one sample missing (#1590).
 - **#959** on the test suite with its fix: PASS.
 
 So of the 10 tests that failed or errored in the full gate, 7 now pass on this image; #1425 is #1590; #1148 and #1152 need a calibrated board.
@@ -307,15 +368,21 @@ So of the 10 tests that failed or errored in the full gate, 7 now pass on this i
 
 These issues are open at the time of writing.
 
-**Found while validating this release:**
+**Found while validating this release** (#1592 and #1602, also found then, are fixed; see "WiFi"):
 
-- **#1590: a USB+SD recording can end one sample short, with no counter showing it.** Seen in the release gate's #1425 test, 2 failing runs out of 6 on this image, both inside multi-test gate runs; 10 standalone runs reproduced nothing. One sample at STOP; the file and its CRC are intact.
+- **#1590: a USB+SD recording can end one sample short, with no counter showing it.** Seen in the release gate's #1425 test, 2 failing runs out of 6 on the earlier release-candidate image (CRC `4B5C89AD`), both inside multi-test gate runs; 10 standalone runs reproduced nothing. One sample at STOP; the file and its CRC are intact.
 - **#1591: `TotalBytesStreamed` can count one packet that never left** when a stream is stopped while that packet is held back, and no drop is booked. Over USB this shows as the device reporting one packet (17 bytes in the test) more than the host received. 3.9.1 counts the same packet and sends it zero-filled (#1227), so this release is better here: no corrupt data, only the over-count.
-- **#1592: after a long test session the WiFi module can latch into a storm of `[mDNS] bind() failed` log lines,** with some TCP replies unreadable. It persisted across tests for about an hour; a standby cycle (`SYSTem:POWer:STATe 0`, then `1`), which powers the WiFi module off and on, cleared it without a reboot. Seen in one session on one board; the trigger has not been found.
+- **#1609: an `APPLY` that enables WiFi does not recover a module start-up that failed while WiFi was disabled.** `LAN:POWer 0` and then `1`, standby and back, `LAN:HRESet` or a reboot do (see "WiFi").
+- **#1610: a WiFi-module firmware update requested while the board is retrying a failed module start-up can go wrong.** The update can start before its `APPLY`, switching USB to the update bridge, or the bridge's bus transfers can fail. Found by reading the source, not reproduced; a reboot recovers. Request a module firmware update only while `LAN:CONnected?` reads neither `INITFAULT` nor `INIT`.
+- **#1621: SD logging can lose data intermittently, in CSV and Protobuf, at and below the rate caps.** In 120 s recordings at 4 decimal places on this release's image, on one board and one card, mostly three runs per setting: CSV with 5 channels lost data in 1 of 3 runs even at 1,425 Hz, two thirds of its 2,117 Hz cap; CSV with 16 channels lost data in 1 of 3 runs at its 1,285 Hz cap; CSV with 10 channels lost data in 2 of 2 runs at its 1,636 Hz cap; and Protobuf at the caps lost data in some runs with 5 and 16 channels, and in one run with 1 channel. CSV with 1 channel at its cap, CSV with 10 channels at 1,425 Hz, and Protobuf with 10 channels at its cap were clean in 3 of 3 runs, but no SD rate is guaranteed loss-free. Every loss coincided with an SD write pause of more than about 0.15 s (`SdWriteMaxLatencyMs` in `SYSTem:STReam:STATS?`); not every long pause caused loss. SD write speed varies by card. The loss is not new in this release: on the same board and card, with Protobuf, 5 channels and 5,081 Hz, 3.9.1 lost data in 2 of 13 runs and this release in 3 of 13. The loss shows only in `SdDroppedBytes` in `SYSTem:STReam:STATS?`; `SampleLossPercent` stays at 0, because it counts only samples dropped before encoding. Workarounds: check `SdDroppedBytes` after every recording. Before an SD-only recording, send `SYSTem:MEMory:SD:BUFfer 65536` and `SYSTem:MEMory:ENCoder:BUFfer 16384`, which doubles the SD buffer. Tested only at 5 channels, with Protobuf at 5,081 Hz on one board and card, 17 runs each way: the default layout lost data in all 4 runs that had a long write pause, and the larger buffer rode out all 3 that had one. These settings are not saved, so send them again after every restart. They also take every memory setting out of automatic sizing for all later streams, so send `SYSTem:MEMory:RESet` before streaming over USB or WiFi. Where loss is not acceptable, stream over USB with SD logging off (for USB with SD logging on, see #1628 below). A firmware fix is planned in #1631.
+- **#1628: a USB stream with SD logging on is limited only by the USB rate cap, so the SD copy can lose most of its data.** With `SYSTem:STReam:INTerface 0` and `SYSTem:STORage:SD:ENAble 1`, the stream is also written to SD, but the rate check at START applies only the USB limit. Measured on this release's image with 5 channels of CSV at 4 decimal places, one 120 s run per rate: at the accepted 5,978 Hz, USB lost nothing and the SD log dropped about three quarters of its data. The SD loss fell as the rate came down and was zero at 3,475 Hz. Protobuf and other channel counts were not tested. 3.9.1 applies the same USB-only limit. Workaround: with SD logging on during a USB stream, keep the rate well below the USB cap, and judge the SD log by `SdDroppedBytes` in `SYSTem:STReam:STATS?`, not by `SampleLossPercent`, which stays at 0.
+- **#1629: `SYSTem:STORage:SD:FILE` sent straight after `SYSTem:STORage:SD:ENAble 1` is refused, and the recording then uses another name.** The card is still being mounted, so `SD:FILE` answers -200 and the name is not set. `START` still succeeds and records under the earlier name, or `default.bin`. Nothing reports it until a download of the requested name returns nothing and `SYSTem:ERRor?` reports -256; the data is on the card under the other name. Workarounds, both measured on this release's image: send `SD:FILE` before `SD:ENAble 1`, or read `SYSTem:ERRor?` after `SD:ENAble 1` and after `SD:FILE`, and send `SD:FILE` again if it was refused with -200.
+- **#1626: after a restart from the powered-up state, DIO 1, 2, 4, 6, 9, 11, 12 and 14 may be driven briefly to an undefined level.** This applies to `SYSTem:REboot`, a watchdog reset or a crash reset while the board is powered up (`SYSTem:POWer:STATe 1`): the firmware turns on those pins' output buffers before it configures them, while the 5 V supply that feeds the buffers may still hold charge. A normal power-up, or a restart from standby, should not drive them. Found by reading the source, not measured. DIO 9 and 11 are the SDA lines of the user I2C terminal. Before a commanded restart, disconnect from these pins anything that cannot tolerate 5 V. A fix is in progress for the next release.
 - **Calibration was not tested.** The calibration tests (#1148, #1152) need a board with a factory calibration, and no bench board has one.
 
 **Open from earlier:**
 
+- **#1581: during a long WiFi outage, every failed reconnect attempt writes its own error line,** and those lines can fill the 64-entry `SYSTem:LOG?` ring and push out older entries. Read the log soon after an outage if the earlier lines matter.
 - **#1568 (SD part): a paired protobuf backlog in an SD session whose SD ring was set by hand smaller than the encoder buffer** (for example a 4,096 B ring with an 8,192 B encoder) produces a batch larger than the ring, and the batch is rejected whole. This needs a manual memory configuration; auto mode never sets a ring smaller than the encoder buffer. It was accepted as a residual of PR #1571.
 - **#1586: once the sample pool fills, the encoder task can stop being woken** and the stream stalls until it is restarted.
 - **#1570: CSV still pairs analog and digital values by position,** so after a drop a row can pair one tick's analog values with another tick's digital value. JSON (#1569) and protobuf (#1567) are fixed in this release; CSV is not.
@@ -324,6 +391,9 @@ These issues are open at the time of writing.
 - **#1433: a chip-side remainder of the socket-number adoption** (#1428): a re-arm the WINC task services before it learns of the reused number still carries the old session.
 - **#1530: START is refused after 5 s on a card with many recording folders,** though the card has room.
 - **#1534: `SD:FILE` can change the name of a recording that has just started** (found by reading the source, not reproduced).
+- **#1464: when the host PC sleeps for a few seconds, the board can reboot,** coming back in standby with unsaved settings at their defaults (`SYSTem:LOG?` may show a `Reset cause` line), **or its USB session can stop accepting commands** until the board is rebooted. No root cause is known. Keep the host PC awake during long sessions.
+- **#1449: rarely, the USB session can stop accepting host writes** until the board is rebooted. Reopening the port does not bring it back; `SYSTem:REboot` over WiFi does, on a powered board that has joined a network. Unplugging USB does not restart a board that is running on its battery. Most observations came from one bench board later found to have test leads on its USB lines (when they were attached is not known); with them removed it has not recurred in 20 trials, and two other boards showed one or two similar stalls. The trigger first reported, a write while `SYSTem:STORage:SD:SPACe?` waited in standby, no longer applies in this release: `SD:SPACe?` is refused at once in standby (PR #1475).
+- **#939: the cause of a hang seen with `SYSTem:STReam:WIFI:FINd? 40000,40000` is not known.** `FINd?` now refuses rates above 25000 Hz and a sweep with no TCP client (PR #1341), so that request is refused; other ways to ask for 40000 Hz have not been tested. If the TCP client that started a sweep disconnects, the sweep ends and the console is free again within about a second. If it stays connected and stops reading, the sweep ends after about 10 s with `LINK_STALLED`, but that client keeps the only TCP connection until it disconnects or the console idle timeout (300 s by default) closes it (PR #1513).
 - **#1245: `SYSTem:STReam:THRoughput` over USB after repeated runs** can lose its result block, and host writes then stall. Reboot between long diagnostic sequences.
 - **`SD:PROTect` is opt-in (default 0),** as in 3.9.0.
   - **Without it,** the stray-block overwrite #1217 describes can still happen.
