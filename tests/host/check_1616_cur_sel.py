@@ -35,9 +35,11 @@ the part's specified range. Checks, all read from the sources:
       only Power_Write's three reviewed writes may name a rail writer, no
       file names a port D register (bar three exempt input-capture reads),
       no table entry sits on port D bit 0 (bar the rail's own power-config
-      entry), and no port-D call has a literal mask with bit 0 set. Port
-      arguments may be parenthesised or cast. Port-D calls with RUNTIME masks
-      (DIO.h) take them from the DIO tables, which the entry check covers.
+      entry), the rail's config fields (EN_5_10V_Ch/Bit) are named only where
+      reviewed, and no file passes a port D to a GPIO/SYS_PORT call except
+      DIO.h's seven DIO_TIMING_TEST calls, whose masks are runtime DIO-table
+      values that the entry check covers. Port arguments may be parenthesised
+      or cast.
       Code written to hide a write (token pasting, pointer arithmetic from
       another port) is out of scope.
 Then each mutant must fail, with its own expected message.
@@ -326,16 +328,21 @@ ALLOWED = {
     # file -> {token class: count it may hold}. Anything not listed: 0.
     'firmware/src/state/board/CommonBoardPinDefs.h': {'pin': 2},     # the #define line
     'firmware/src/state/board/CommonBoardConfig.h': {'pin': 2, 'flag': 1},  # COMMON_POWER_CONFIG
-    'firmware/src/HAL/Power/PowerApi.h': {'pin': 1, 'flag': 1},      # the two fields
+    'firmware/src/HAL/Power/PowerApi.h': {'pin': 1, 'flag': 1, 'railcfg': 2},  # the fields
     # the helper and its calls; the rail's three writes in Power_Write
-    'firmware/src/HAL/Power/PowerApi.c': {'pin': 4, 'flag': 1, 'helper': 4, 'rail': 3},
+    # (railcfg: the one latch read inside Power_Write's critical section)
+    'firmware/src/HAL/Power/PowerApi.c': {'pin': 4, 'flag': 1, 'helper': 4, 'rail': 3, 'railcfg': 2},
+    # DIO_TIMING_TEST's port-D calls, whose masks are runtime DIO-table values
+    'firmware/src/HAL/DIO.h': {'dcall': 7},
 }
 # Exact text that may name a port K/D register or a port D bit-0 entry, each
 # removed (exactly the stated number of times, and it must be there) before
 # counting, so the allowance cannot be traded for a write.
 EXEMPT_TEXT = {
     'firmware/src/services/SCPI/SCPIInterface.c': [('(TRISK >> 5) & 1', 1)],
-    'firmware/src/HAL/UserIC/UserIC.c': [('&PORTD,', 3)],               # input-capture pin reads
+    'firmware/src/HAL/UserIC/UserIC.c': [                               # input-capture pin reads
+        ('{  0,  0u, &PORTD, 1u,  M_G4 }', 1), ('{  2,  0u, &PORTD, 3u,  M_G2 }', 1),
+        ('{  3, 10u, &PORTD, 12u, M_G3 }', 1)],
     'firmware/src/state/board/CommonBoardConfig.h':                     # the rail's own entry
         [('.EN_5_10V_Ch = PWR_5V_EN_PORT, .EN_5_10V_Bit = PORTS_BIT_POS_0', 1)],
 }
@@ -361,6 +368,9 @@ TOKENS = {
                        r'|\(\s*(?:GPIO_PIN|SYS_PORT_PIN|uint32_t|unsigned)\s*\)\s*\(?\s*' + RD0_NUM +
                        r'|\b(?:GPIO_Pin|SYS_PORT_Pin|PLIB_PORTS_Pin)\w*\s*\(\s*\(?\s*' + RD0_NUM),
     'dreg': re.compile(r'\b(?:LAT|TRIS|ODC|CNPU|CNPD|ANSEL|CNEN|PORT)D(?:SET|CLR|INV|bits)?\b'),
+    # The rail's config fields: a generic writer handed these drives RD0.
+    'railcfg': re.compile(r'\bEN_5_10V_(?:Ch|Bit)\b'),
+    'dcall': None,                                   # built per run: needs the D port aliases
     'flag': re.compile(r'\bCUR_SEL_Driven\b'),
     'helper': re.compile(r'\bPower_SelectRailCurrentLimit\b'),
     'kreg': re.compile(r'\b(?:LAT|TRIS|ODC|CNPU|CNPD|ANSEL|CNEN|PORT)K(?:SET|CLR|INV|bits)?\b'),
@@ -369,7 +379,9 @@ TOKENS = {
 TOKEN_WHAT = {'pin': 'names the RK6/CUR_SEL pin', 'flag': 'names CUR_SEL_Driven',
               'helper': 'names Power_SelectRailCurrentLimit',
               'kreg': 'names a port K register', 'kcall': 'passes a port K to a port call',
-              'rail': 'names a 5 V rail-enable (RD0) writer', 'dreg': 'names a port D register'}
+              'rail': 'names a 5 V rail-enable (RD0) writer', 'dreg': 'names a port D register',
+              'railcfg': "names the rail's config fields (EN_5_10V_Ch/Bit)",
+              'dcall': 'passes a port D to a port call'}
 # What the reviewed code calls: redefining any of these where it is compiled
 # would change it without touching its text.
 REVIEWED_NAMES = ('GPIO_PinClear', 'GPIO_PinOutputEnable', 'GPIO_PinInputEnable', 'GPIO_PinSet',
@@ -414,6 +426,7 @@ def scan_tree(files, alias_texts=()):
     call = r'\b(?:GPIO_Port|SYS_PORT_|PLIB_PORTS_)\w*\s*\(\s*(?:\w+\s*,\s*)?' + ARG_PREFIX
     tokens = dict(TOKENS)
     tokens['kcall'] = re.compile(call + r'(?:%s)(?!\w)' % kalt)
+    tokens['dcall'] = re.compile(call + r'(?:%s)(?!\w)' % dalt)
     def entry(a):
         tail = r'(?!\w)[\s)]*,\s*' + ARG_PREFIX + r'(?:PORTS_BIT_POS_)?(\d+)[uU]?\b'
         return [re.compile(ARG_PREFIX + r'(?:%s)' % a + tail),
@@ -421,10 +434,6 @@ def scan_tree(files, alias_texts=()):
                            + ARG_PREFIX + r'(?:PORTS_BIT_POS_)?(\d+)[uU]?\b')]
     kbit = entry(kalt)
     dbit = entry(dalt)
-    # A port-D call whose mask is a literal with the rail bit set. DIO.h's
-    # port-D calls take runtime masks from the DIO tables, which dbit covers.
-    dmask = re.compile(call + r'(?:%s)(?!\w)[\s)]*,\s*\(?\s*(0x[0-9a-fA-F]+|\d+)[uU]?\s*'
-                       r'(?:<<\s*(\d+)[uU]?)?' % dalt)
     redefine = re.compile(r'^[ \t]*#[ \t]*(?:define|undef)[ \t]+(%s)\b' % '|'.join(REVIEWED_NAMES), re.M)
     for rel, text in sorted(files.items()):
         src = strip_strings(preprocess(text))
@@ -447,10 +456,6 @@ def scan_tree(files, alias_texts=()):
                 if int(b) == RAIL_BIT:
                     errs.append('C5 %s: an entry puts port D bit %s (the 5 V rail enable) under '
                                 'another driver' % (rel, b))
-        for val, shift in dmask.findall(src):
-            mask = int(val, 0) << (int(shift) if shift else 0)
-            if mask & (1 << RAIL_BIT):
-                errs.append('C5 %s: a port D call with mask %s writes the 5 V rail enable' % (rel, val))
         if rel in NO_REDEFINE_IN:
             for name in redefine.findall(src):
                 if not (rel == P['pins'] and name == 'PWR_5V_CUR_SEL_PIN') and \
@@ -647,9 +652,9 @@ MUTANTS = [
     ('a port D register write', 'files:firmware/src/app_freertos.c',
      lambda t: t + '\nvoid x(void) { LATDSET = 1U; }\n', 'names a port D register'),
     ('a port D call with a literal rail mask', 'files:firmware/src/app_freertos.c',
-     lambda t: t + '\nvoid x(void) { GPIO_PortSet(GPIO_PORT_D, 0x1U); }\n', 'writes the 5 V rail enable'),
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet(GPIO_PORT_D, 0x1U); }\n', 'passes a port D to a port call'),
     ('a port D call with a shifted literal mask', 'files:firmware/src/app_freertos.c',
-     lambda t: t + '\nvoid x(void) { GPIO_PortSet((GPIO_PORT_D), 1U << 0); }\n', 'writes the 5 V rail enable'),
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet((GPIO_PORT_D), 1U << 0); }\n', 'passes a port D to a port call'),
     ('a DIO enable moved onto RD0', 'common',
      _swap('DIO_EN_4_PORT, PORTS_BIT_POS_7', 'DIO_EN_4_PORT, PORTS_BIT_POS_0'), 'port D bit 0'),
     ('a parenthesised port K argument', 'files:firmware/src/app_freertos.c',
@@ -659,6 +664,22 @@ MUTANTS = [
      'passes a port K'),
     ('a parenthesised port K table entry', 'common',
      _swap('DIO_EN_5_PORT, PORTS_BIT_POS_7,', '(GPIO_PORT_K), PORTS_BIT_POS_6,'), 'under another driver'),
+    # C5, review round 3
+    ('a rail write through the config fields', 'power_c',
+     _swap('    PWR_3_3V_EN_Set();', '    GPIO_PortSet(pConfig->EN_5_10V_Ch, 1U << pConfig->EN_5_10V_Bit);\n    PWR_3_3V_EN_Set();'),
+     "names the rail's config fields"),
+    ('a rail write through the board config elsewhere', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet(gpBoardConfig->PowerConfig.EN_5_10V_Ch, 1U); }\n',
+     "names the rail's config fields"),
+    ('a port D call with an OR mask', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet(GPIO_PORT_D, 2U | 1U); }\n', 'passes a port D'),
+    ('a port D call with a macro mask', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\n#define RAIL_MASK 0x1U\nvoid x(void) { GPIO_PortSet(GPIO_PORT_D, RAIL_MASK); }\n',
+     'passes a port D'),
+    ('the UserIC PORTD exemption traded for a write', 'files:firmware/src/HAL/UserIC/UserIC.c',
+     lambda t: t.replace('{  3, 10u, &PORTD, 12u, M_G3 }', '{  3, 10u, &PORTE, 12u, M_G3 }', 1)
+               + '\nvoid x(void) { volatile uint32_t *p = &PORTD, *q = 0; *p = 1U; }\n',
+     'exempt text'),
     ('MCC assigns pin 94', 'core',
      lambda t: re.sub(r"(BSP_PIN_94_FUNCTION_TYPE:\n(?:.*\n){0,6}?\s+value: )''", r'\1GPIO', t, count=1),
      'package pin 94'),
