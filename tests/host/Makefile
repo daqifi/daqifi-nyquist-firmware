@@ -9852,7 +9852,14 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_framework.h ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c $(RECIPES)
 	@CC="$(CC)" python3 check_1561_port_write.py
 
-run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+# #1626: GPIO_Initialize() must leave every DIO terminal output buffer disabled.
+# Reads the DIO table, plib_gpio.c, the MCC core.yml and the bootloader's
+# port setup, then requires its mutants to fail.
+.PHONY: check-1626-dio-enable-latch
+check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml $(RECIPES)
+	@python3 check_1626_dio_enable_boot_latch.py
+
+run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
