@@ -1,7 +1,7 @@
 # DAQiFi Nyquist Firmware v3.10.0
 
 **Release date:** not yet released.
-**Status:** DRAFT. The release gate is being re-run on the image that carries the WiFi fixes; see "Validation".
+**Status:** Candidate. Validated on this release's sources (see "Validation"); not yet tagged or published.
 **Baseline:** v3.9.1. **168 commits** on `main` since `v3.9.1`, besides the release commits: 117 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
 
 3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in six places:
