@@ -1325,6 +1325,44 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 	  || { python3 check_1279_sd_idle_restore.py; exit 1; }
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1279_sd_idle_buffer_restore.c
 
+# #1621: the SD ring's high-water and longest-drain-wait metrics.
+#
+# sd_NoteRingLevel and sd_NoteRingDrained are spliced VERBATIM out of
+# sd_card_manager.c and run against a fake tick and a fake ring level, with
+# the real SD_SECTOR_SIZE_BYTES. On a tree without the metrics the splice
+# finds neither function and the build fails.
+RINGMET1621_BIN := run_1621_ring_metrics_tests
+RINGMET1621_NOTE := gen_1621_note.h
+RINGMET1621_DEFS := gen_1621_defs.h
+RINGMET1621_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
+
+$(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC) $(RECIPES)
+	@rm -f $(RINGMET1621_NOTE); \
+	 for fn in "static void sd_NoteRingLevel" "static void sd_NoteRingDrained"; do \
+	   n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \
+	   if [ "$$n" -ne 2 ]; then \
+	     echo "ERROR: #1621 -- '$$fn' must appear twice at column 0 in"; \
+	     echo "       $(RINGMET1621_SRC) (its declaration and its definition), got $$n."; \
+	     rm -f $(RINGMET1621_NOTE); exit 1; \
+	   fi; \
+	   sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE).tmp; \
+	   lines=`wc -l < $(RINGMET1621_NOTE).tmp | tr -d ' '`; \
+	   last=`tail -1 $(RINGMET1621_NOTE).tmp | tr -d '[:space:]'`; \
+	   if [ "$$lines" -lt 4 ] || [ "$$lines" -gt 60 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1621 -- could not splice '$$fn': $$lines line(s) ending in '$$last'."; \
+	     rm -f $(RINGMET1621_NOTE) $(RINGMET1621_NOTE).tmp; exit 1; \
+	   fi; \
+	   cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); \
+	 done; rm -f $(RINGMET1621_NOTE).tmp
+	@grep -hE '^#define SD_SECTOR_SIZE_BYTES[[:space:]]' $(RINGMET1621_SRC) \
+	   | tr -d '\r' | sed 's://.*$$::' > $(RINGMET1621_DEFS); \
+	 n=`grep -c '^#define' $(RINGMET1621_DEFS)`; \
+	 if [ "$$n" -ne 1 ]; then \
+	   echo "ERROR: #1621 -- expected 1 SD_SECTOR_SIZE_BYTES, got $$n."; \
+	   rm -f $(RINGMET1621_DEFS); exit 1; \
+	 fi
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1621_ring_metrics.c
+
 # #1279 (audit finding 1): the idle restore must not discard queued output.
 #
 # The re-partition resets the USB and TCP output rings, and an SD command's
@@ -9861,7 +9899,7 @@ check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/
 
 run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -9984,6 +10022,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
 	./$(STANDBY1353_BIN)
 	./$(IFACE1536_BIN)
 	./$(SDIDLE1279_BIN)
+	./$(RINGMET1621_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
 	./$(CAP1202_BIN)
@@ -10590,6 +10629,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 
 clean:
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
+	rm -f $(RINGMET1621_BIN) $(RINGMET1621_NOTE) $(RINGMET1621_DEFS)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)

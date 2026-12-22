@@ -1,0 +1,154 @@
+/*
+ * #1621: the SD ring's high-water and longest-drain-wait metrics.
+ *
+ * sd_NoteRingLevel (producer, after each add) and sd_NoteRingDrained
+ * (consumer, after an extraction, a reset or a ring swap) are spliced
+ * VERBATIM out of sd_card_manager.c by the Makefile and run here against a
+ * fake tick and a fake ring level. What they must do:
+ *   - the high-water is the largest fill seen, and the free space recorded
+ *     with it is the ring's free space at that moment, not a later one;
+ *   - a wait starts when the ring first holds a full sector, and a drain
+ *     records how long that sector waited;
+ *   - what is left after a drain waits from the drain, not from the first
+ *     sector's arrival;
+ *   - a reset or swap ends a wait without recording it (discarding is not
+ *     draining);
+ *   - less than a sector is never "waiting" (low-rate idle time is excluded);
+ *   - the span survives a tick-counter wrap.
+ */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "test_framework.h"
+
+typedef uint32_t TickType_t;
+#define configTICK_RATE_HZ ((TickType_t)1000)
+#define pdTICKS_TO_MS(xTimeInTicks) \
+    ((TickType_t)(((uint64_t)(xTimeInTicks) * (uint64_t)1000U) / (uint64_t)configTICK_RATE_HZ))
+
+#include "gen_1621_defs.h"   /* SD_SECTOR_SIZE_BYTES, from sd_card_manager.c */
+
+static TickType_t g_now;
+static uint32_t g_avail;     /* what the ring holds after the call */
+static int g_critical;       /* nesting: every enter must be matched */
+static TickType_t xTaskGetTickCount(void) { return g_now; }
+#define taskENTER_CRITICAL() (g_critical++)
+#define taskEXIT_CRITICAL()  (g_critical--)
+
+typedef struct { int unused; } CircularBuf_t;
+static uint32_t CircularBuf_NumBytesAvailable(CircularBuf_t *b) { (void)b; return g_avail; }
+static struct { CircularBuf_t wCirbuf; } gSDCardData;
+
+typedef struct {
+    uint32_t ringFillMaxBytes;
+    uint32_t ringMinFreeBytes;
+    uint32_t ringDrainWaitMaxMs;
+} sd_card_write_metrics_t;
+static sd_card_write_metrics_t gSdWriteMetrics;
+static bool gSdRingSectorWaiting;
+static TickType_t gSdRingSectorSince;
+
+#include "gen_1621_note.h"
+
+#define RING 32768u
+
+static void reset(TickType_t now) {
+    gSdWriteMetrics = (sd_card_write_metrics_t){0};
+    gSdRingSectorWaiting = false;
+    gSdRingSectorSince = 0;
+    g_now = now;
+    g_avail = 0;
+    g_critical = 0;
+}
+
+/* The producer added bytes: the ring now holds `used`. */
+static void add_to(uint32_t used, TickType_t at) {
+    g_now = at;
+    g_avail = used;
+    sd_NoteRingLevel(used, RING);
+}
+
+/* The consumer extracted, leaving `left`. */
+static void drain_to(uint32_t left, TickType_t at) {
+    g_now = at;
+    g_avail = left;
+    sd_NoteRingDrained(true);
+}
+
+TEST(high_water_and_its_free_space) {
+    reset(0);
+    add_to(1000, 1);
+    add_to(20000, 2);
+    add_to(5000, 3);                       /* lower: not a new high-water */
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 20000u);
+    ASSERT_EQ(gSdWriteMetrics.ringMinFreeBytes, RING - 20000u);
+    add_to(RING, 4);                       /* full, e.g. a refused add */
+    ASSERT_EQ(gSdWriteMetrics.ringMinFreeBytes, 0u);
+    ASSERT_EQ(g_critical, 0);
+}
+
+TEST(a_sector_waits_until_drained) {
+    reset(100);
+    add_to(200, 100);                      /* under a sector: no wait yet */
+    add_to(SD_SECTOR_SIZE_BYTES, 110);     /* a full sector: the wait starts */
+    add_to(3000, 150);                     /* more data does not restart it */
+    drain_to(0, 360);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 250u);
+    ASSERT_TRUE(!gSdRingSectorWaiting);
+}
+
+TEST(the_rest_waits_from_the_drain) {
+    reset(0);
+    add_to(4096, 10);
+    drain_to(1024, 40);                    /* 30 ms; a full sector is left */
+    ASSERT_TRUE(gSdRingSectorWaiting);
+    drain_to(0, 60);                       /* that sector waited 20 ms, not 50 */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 30u);
+    add_to(600, 100);
+    drain_to(0, 190);                      /* a longer one replaces it */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 90u);
+    add_to(600, 200);
+    drain_to(0, 210);                      /* a shorter one does not */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 90u);
+    ASSERT_EQ(g_critical, 0);
+}
+
+TEST(a_reset_is_not_a_drain) {
+    reset(0);
+    add_to(8192, 5);
+    g_now = 905;
+    g_avail = 0;
+    sd_NoteRingDrained(false);             /* ring reset or swapped */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 0u);
+    ASSERT_TRUE(!gSdRingSectorWaiting);
+    add_to(512, 1000);                     /* the next wait starts afresh */
+    drain_to(0, 1007);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 7u);
+}
+
+TEST(less_than_a_sector_never_waits) {
+    reset(0);
+    add_to(SD_SECTOR_SIZE_BYTES - 1u, 0);
+    drain_to(0, 5000);                     /* a slow trickle, drained late */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 0u);
+    drain_to(SD_SECTOR_SIZE_BYTES - 1u, 6000);
+    ASSERT_TRUE(!gSdRingSectorWaiting);
+}
+
+TEST(the_span_survives_a_tick_wrap) {
+    reset(0xFFFFFFF0u);
+    add_to(1024, 0xFFFFFFF0u);
+    drain_to(0, 0x10u);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 32u);
+}
+
+int main(void) {
+    printf("test_1621_ring_metrics\n");
+    RUN(high_water_and_its_free_space);
+    RUN(a_sector_waits_until_drained);
+    RUN(the_rest_waits_from_the_drain);
+    RUN(a_reset_is_not_a_drain);
+    RUN(less_than_a_sector_never_waits);
+    RUN(the_span_survives_a_tick_wrap);
+    return TEST_SUMMARY();
+}
