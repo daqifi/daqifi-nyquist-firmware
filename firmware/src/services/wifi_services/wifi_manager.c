@@ -48,6 +48,24 @@ typedef enum {
     // Appended, not inserted, so the numbers SendEvent's "event=%u" log lines
     // print for the existing events do not change.
     WIFI_MANAGER_EVENT_AP_CLIENT_CONNECTED,
+    // #1583: an STA disconnect that StaEventCallback classified as an APPLY
+    // teardown's own.  Handled by the STA_DISCONNECTED code minus the ERROR
+    // it queues.  The classification travels WITH the event: the ERROR
+    // handler re-reads the teardown window when it runs, and by then a new
+    // link's CONNECTED may have ended it, which would turn the teardown into
+    // a recovery request (a REINIT, and a HardReset of the healthy new link).
+    // Appended for the same reason as the one above.
+    WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED,
+    // #1583 r2: an ERROR raised by a link or socket EVENT (the WINC's
+    // callbacks, and the ERROR a non-teardown disconnect queues), which an
+    // APPLY teardown can itself cause.  Handled by the ERROR code, and the
+    // ONLY kind the teardown window may drop.  A plain ERROR is raised
+    // synchronously by this task's own setup code (INIT, the STA restart
+    // path, the HardReset divert); a teardown never causes one, and it is
+    // always handled.  Keyed on origin, not time: the restart path fails
+    // inside the window by construction (it connects ~500 ms after arming
+    // it).  Appended for the same reason as the ones above.
+    WIFI_MANAGER_EVENT_LINK_ERROR,
 } wifi_manager_event_t;
 
 typedef struct {
@@ -265,6 +283,62 @@ static volatile bool gWincDeepPowerOff = false;
 // Read and written only inside critical sections.
 static uint32_t gRxResetHandled = 0;
 
+// #1592: zero-address TX buffer grants. A WINC that has lost its TX buffers
+// answers every request with address 0, and stays so until it is reset; see
+// MaybeResetWincForZeroGrants(). The counts below are since boot or the last
+// STATS:CLEar (the HIF's own total is never cleared, so a base is kept).
+// Written on app_WifiTask; read by the SCPI tasks (aligned 32-bit).
+// The backstop's window (see MaybeResetWincForZeroGrants()): over the last
+// WINDOW_MS, at least MIN grants of address 0, at least PERCENT of all
+// grants, and the newest under FRESH_MS old.
+#define WINC_ZERO_GRANT_WINDOW_MS  5000U
+#define WINC_ZERO_GRANT_SLOT_MS    500U    // the window slides in these steps
+#define WINC_ZERO_GRANT_MIN        100U
+#define WINC_ZERO_GRANT_PERCENT    95U
+#define WINC_ZERO_GRANT_FRESH_MS   1000U
+#define WINC_ZERO_GRANT_SNAPS      (WINC_ZERO_GRANT_WINDOW_MS / WINC_ZERO_GRANT_SLOT_MS + 1U)
+// HIF grant totals sampled every SLOT_MS: a ring, oldest first from
+// gZgSnapNext once full. Restarted at a WINC (de)init and after a decision.
+static uint32_t gZgSnapZero[WINC_ZERO_GRANT_SNAPS];
+static uint32_t gZgSnapReal[WINC_ZERO_GRANT_SNAPS];
+static TickType_t gZgSnapTick[WINC_ZERO_GRANT_SNAPS];
+static uint32_t gZgSnapNext;               // where the next sample goes
+static uint32_t gZgSnapCount;              // samples held
+static uint32_t gZgEpoch;                  // HIF (de)init count, last pass
+static uint32_t gZgZeroSeen;               // HIF zero-grant total, last pass
+static TickType_t gZgFreshTick;            // when that total last advanced
+static void ZeroGrantWindowRestart(void);
+static volatile uint32_t gZeroGrantsBase;
+static volatile uint32_t gWincZeroGrantResets;
+
+// #1602: a WINC init that fails latches the WINC driver in an error state
+// (WDRV_WINC_Tasks: a failed m2m_wifi_init_hold(), a wrong chip ID, ...). Its
+// error case does nothing, WDRV_WINC_Initialize() hands back the latched
+// descriptor, and only WDRV_WINC_Deinitialize() -- a DEINIT -- resets it. So
+// MaybeResetWincForInitFault() issues that DEINIT through the hard-reset path,
+// with the deferred INIT's delay doubling from MIN to MAX across one episode.
+// A reset retries the init; it does not clear what the vendor driver caches.
+// nmi_get_chipid() (nmasic.c) keeps the first non-zero chip ID it reads in a
+// function static, so a misread chip ID fails every retry until a reboot.
+// An episode opens at its first such reset and ends when an init succeeds, the
+// user turns WiFi off (wifi_manager_Deinit), an APPLY takes over
+// (wifi_manager_UpdateNetworkSettings) or a WiFi firmware update is requested
+// (wifi_manager_RequestWifiFirmwareUpdate; the escalation then stands down
+// until the update's APPLY or reboot). Backoff: 2, 4, 8, 16, 32, 60, 60 ... s.
+// Resets run only while WiFi is enabled: an APPLY does not recover an init
+// fault that latched while WiFi was disabled; LAN:POWer 0/1, standby, HRESet or
+// a reboot do.
+#define WINC_INIT_FAULT_BACKOFF_MIN_MS  2000U
+#define WINC_INIT_FAULT_BACKOFF_MAX_MS  60000U
+// Read without a lock by wifi_manager_InitFaultEpisodeOpen() (CONnected?): a
+// one-byte aligned load is atomic, and volatile makes every read reload it.
+static volatile bool gWincInitFaultEpisode;  // a reset for a failed init is open
+static uint32_t gWincInitFaultBackoffMs;    // the next reset's delay; 0 = MIN
+static volatile uint32_t gWincInitFaultResets;  // since boot / STATS:CLEar
+static bool MaybeResetWincForInitFault(void);
+static void WincInitFaultEpisodeEndLocked(void);
+static bool StandbyReinitRequestLocked(bool userEnabled);
+
 // #881: outcome of arming a hard reset; see HardResetImpl().
 typedef enum {
     HARD_RESET_QUEUED,       // armed, DEINIT queued
@@ -358,6 +432,123 @@ static volatile bool gApplyInProgress = false;
 #define WIFI_APPLY_GATE_TIMEOUT_MS 30000u
 static volatile TickType_t gApplyInProgressDeadlineTick = 0;
 
+// #1580: STA link-loss episodes, reported in SYSTem:STReam:STATS?.
+//
+// A link is ESTABLISHED when it holds a DHCP lease (STA is DHCP-only):
+// DhcpEventCallback in STA mode sets `linkUp`.  A connected callback alone is
+// not enough: the WINC can report CONNECTED during the 4-way handshake and
+// then fail it (a wrong passphrase, #467), and such an attempt never gets a
+// lease (r1 audit).
+//
+// An episode OPENS when the WINC reports the end of an ESTABLISHED link
+// outside an APPLY teardown: the LOG_E branch of StaEventCallback, with
+// `linkUp` set.  Every non-stale disconnect clears `linkUp`, so a connect
+// attempt that fails, however far it got, opens nothing.  Each connect request
+// issued while an episode is open counts as an attempt.  The episode CLOSES
+// when the link is established again (the next STA lease), which counts a
+// reconnect, records its duration and logs one LOG_E line (the WIFI module's
+// default level is ERROR, so a LOG_I would never reach a field log).
+// Open and close both run in WINC driver callbacks, so they follow the WINC's
+// own event order: closing on the app task's queued STA_CONNECTED instead would
+// let a second drop, arriving before that event is processed, open over the
+// first episode and then be closed by the stale event while the link is down.
+// A
+// DEINIT (standby, reboot, WINC hard reset including the lost-transfer reset,
+// WiFi firmware update) or an accepted settings update (APPLY, also one that
+// does not reinit) ABANDONS it, uncounted: what follows is a fresh start, not
+// the recovery of that link.  Every abandon advances `gen`; the callback reads
+// `gen` before it decides, and opens or closes only if no abandon came in
+// between, so a callback preempted across an abandon cannot undo it.
+//
+// Writers: StaEventCallback (open) and DhcpEventCallback (established, close)
+// on WDRV_WINC_Tasks, app_WifiTask
+// (attempt; abandon at the start and end of DEINIT) and a SCPI task (abandon
+// at APPLY; clear at STATS:CLEar).  The WINC task runs below app_WifiTask
+// (priority 1 vs 2), so a callback can be preempted mid-decision.  So not one
+// writer task: every read-modify-write runs in a critical section, and the
+// reader copies the counters in one.  Zeroed in wifi_manager_BootInit
+// (#409) and by STATS:CLEar; NOT at stream START (device health, like the
+// listener counters).  A clear during an open episode RE-COUNTS it: the
+// counters restart as if that episode had begun after the clear (one
+// disconnect, its attempts so far, its start tick kept), so Reconnects never
+// exceeds Disconnects and its close still logs the line that pairs with the
+// already-logged disconnect.
+typedef struct {
+    uint32_t disconnects;
+    uint32_t reconnectAttempts;
+    uint32_t reconnects;
+    uint32_t lastReconnectMs;
+    TickType_t episodeStartTick;
+    uint32_t episodeAttempts;
+    uint32_t gen;            // advanced by every abandon
+    bool episodeOpen;
+    bool linkUp;             // an established link: an STA lease since the last disconnect
+} sta_link_state_t;
+static sta_link_state_t gStaLink;
+
+// Read before the callback decides anything; pass to Open/Close.
+static uint32_t StaLinkGen(void) {
+    taskENTER_CRITICAL();
+    const uint32_t gen = gStaLink.gen;
+    taskEXIT_CRITICAL();
+    return gen;
+}
+
+// The link went down (any non-stale disconnect).  Opens an episode only for a
+// genuine loss (not an APPLY teardown's own disconnect) of an ESTABLISHED link;
+// always clears `linkUp`.
+static void StaLinkEpisodeOpen(uint32_t genAtDecision, bool genuineLoss) {
+    taskENTER_CRITICAL();
+    if (genuineLoss && gStaLink.linkUp && gStaLink.gen == genAtDecision) {
+        gStaLink.disconnects++;
+        gStaLink.episodeOpen = true;
+        gStaLink.episodeStartTick = xTaskGetTickCount();
+        gStaLink.episodeAttempts = 0;
+    }
+    gStaLink.linkUp = false;
+    taskEXIT_CRITICAL();
+}
+
+static void StaLinkNoteAttempt(void) {
+    taskENTER_CRITICAL();
+    if (gStaLink.episodeOpen) {
+        gStaLink.reconnectAttempts++;
+        gStaLink.episodeAttempts++;
+    }
+    taskEXIT_CRITICAL();
+}
+
+static void StaLinkEpisodeAbandon(void) {
+    taskENTER_CRITICAL();
+    gStaLink.episodeOpen = false;
+    gStaLink.linkUp = false;
+    gStaLink.gen++;
+    taskEXIT_CRITICAL();
+}
+
+// The link is established (an STA lease).  If no abandon came after
+// genAtDecision, marks it so; and if an episode was open, closes and counts it
+// and returns true, with *attempts and *ms describing it.  Unsigned tick
+// subtraction is wrap-safe.
+static bool StaLinkEpisodeClose(uint32_t genAtDecision, uint32_t *attempts, uint32_t *ms) {
+    bool closed = false;
+    taskENTER_CRITICAL();
+    if (gStaLink.gen == genAtDecision) {
+        gStaLink.linkUp = true;
+    }
+    if (gStaLink.episodeOpen && gStaLink.gen == genAtDecision) {
+        gStaLink.episodeOpen = false;
+        gStaLink.reconnects++;
+        gStaLink.lastReconnectMs = (uint32_t)((xTaskGetTickCount() -
+                gStaLink.episodeStartTick) * portTICK_PERIOD_MS);
+        *attempts = gStaLink.episodeAttempts;
+        *ms = gStaLink.lastReconnectMs;
+        closed = true;
+    }
+    taskEXIT_CRITICAL();
+    return closed;
+}
+
 // #423 round-3: bounded window opened immediately before each APPLY-
 // driven BSSDisconnect / HardReset call site.  The async WINC disconnect
 // callback that ensues should be demoted (deliberate teardown, not a
@@ -384,6 +575,7 @@ static inline void ArmApplyTeardownDeadline(void) {
             start = 1;  // keep 0 reserved as the disarmed sentinel
         }
         gApplyTeardownStartTick = start;
+        StaLinkEpisodeAbandon();  // #1580: new settings, not a recovery
     }
 }
 
@@ -405,6 +597,27 @@ static inline bool IsWithinApplyTeardownWindow(void) {
         return false;
     }
     return true;
+}
+
+// #1580/#1583: end the APPLY teardown window, unless a newer teardown armed
+// it after `seen` was read.  Compare and clear are one critical section, so
+// an arm on app_WifiTask cannot land between them.
+static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {
+    taskENTER_CRITICAL();
+    if (gApplyTeardownStartTick == seen) {
+        gApplyTeardownStartTick = 0;
+    }
+    taskEXIT_CRITICAL();
+}
+
+// #1583 r2: whether the ERROR handler drops this ERROR as an APPLY teardown's
+// own cascade.  Origin first (see WIFI_MANAGER_EVENT_LINK_ERROR), then the
+// window: a synchronous ERROR from a restart path is never dropped, so a
+// failure of the new connect's setup is retried rather than leaving the STA
+// down with nothing left to retry it.
+static bool IsApplyTeardownCascadeError(uint16_t event) {
+    return (WIFI_MANAGER_EVENT_LINK_ERROR == event) &&
+           IsWithinApplyTeardownWindow();
 }
 
 //===========================================================
@@ -482,6 +695,7 @@ static void BssidEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHa
 static void DhcpEventCallback(DRV_HANDLE handle, uint32_t ipAddress) {
     char s[INET_ADDRSTRLEN] = {0};
     UNUSED(s);
+    const uint32_t linkGen = StaLinkGen();  // #1580: before anything is decided
 
     // Validate we have an active association before processing DHCP
     if (gStateMachineContext.assocHandle == WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -496,6 +710,15 @@ static void DhcpEventCallback(DRV_HANDLE handle, uint32_t ipAddress) {
         gStateMachineContext.pWifiSettings->ipAddr.Val = ipAddress;
         mdns_responder_UpdateIp(ipAddress);  // #345: A record valid once lease known
         LOG_D("STA Mode: Station IP address is %s\r\n", inet_ntop(AF_INET, &ipAddress, s, sizeof (s)));
+        // #1580: the link is established; close the link-loss episode, if
+        // one is open, with one line that pairs with its "STA Disconnected"
+        // LOG_E.
+        uint32_t episodeAttempts = 0;
+        uint32_t episodeMs = 0;
+        if (StaLinkEpisodeClose(linkGen, &episodeAttempts, &episodeMs)) {
+            LOG_E("WiFi STA link restored: re-associated after %lu attempts, %lu ms",
+                  (unsigned long)episodeAttempts, (unsigned long)episodeMs);
+        }
     }
 }
 
@@ -586,6 +809,35 @@ static void InvalidateStaLinkState(void) {
     taskEXIT_CRITICAL();
 }
 
+// #1583: the STA link-state clear for a queued disconnect event.
+//
+// A teardown's own disconnect can be HANDLED after the new link's CONNECTED
+// callback has stored the new association: both callbacks can land between
+// two WifiTask iterations.  StaEventCallback clears assocHandle for the old
+// link when it queues a disconnect, so a valid handle here, on a teardown
+// event, is the NEW link's.  Keep it and its address (a DHCP callback rejects
+// an invalid handle, so erasing it left the new link without an address,
+// RSSI or BSSID until another connection cycle); the CONNECTED callback
+// cleared any older address, so the address kept is the new lease or 0.
+// Clear only the old link's cached RSSI/BSSID.  A plain STA_DISCONNECTED is unchanged.  One critical
+// section, so a Deinit on a higher-priority task cannot clear the handle
+// between the read and the restore and have it put back.
+static void InvalidateStaLinkStateForDisconnect(uint16_t event) {
+    taskENTER_CRITICAL();
+    const WDRV_WINC_ASSOC_HANDLE current = gStateMachineContext.assocHandle;
+    const bool newerLink =
+            (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) &&
+            (WDRV_WINC_ASSOC_HANDLE_INVALID != current) &&
+            (NULL != gStateMachineContext.pWifiSettings);
+    const uint32_t ip = newerLink ? gStateMachineContext.pWifiSettings->ipAddr.Val : 0u;
+    InvalidateStaLinkState();
+    if (newerLink) {
+        gStateMachineContext.assocHandle = current;
+        gStateMachineContext.pWifiSettings->ipAddr.Val = ip;
+    }
+    taskEXIT_CRITICAL();
+}
+
 static void ApEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandle, WDRV_WINC_CONN_STATE currentState, WDRV_WINC_CONN_ERROR errorCode) {
     // Validate this callback is for a valid association and we're in AP mode
     if (assocHandle == WDRV_WINC_ASSOC_HANDLE_INVALID) {
@@ -608,19 +860,54 @@ static void ApEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandl
 
 static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHandle, WDRV_WINC_CONN_STATE currentState, WDRV_WINC_CONN_ERROR errorCode) {
     if (WDRV_WINC_CONN_STATE_CONNECTED == currentState) {
+        // #1580/#1583: read first.  Every teardown clears STA_STARTED before
+        // it arms, so a callback preempted before this read fails the check
+        // below; one preempted after it sees a changed window.
+        const TickType_t windowAtEntry = gApplyTeardownStartTick;
         // Validate we're in STA mode before accepting connection
         if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED)) {
             return;  // Ignore callbacks when not in STA mode (e.g., during mode switching)
         }
         LOG_D("STA mode: Station connected\r\n");
+        // #1580/#1583: the new connect completed, so the APPLY teardown it
+        // belongs to is over.  End its window, so losing THIS association is
+        // a genuine link loss, not the teardown's own disconnect.  Only if no
+        // teardown was armed since this callback began: one preempted across
+        // a newer APPLY must not end that APPLY's window.
+        EndApplyTeardownWindowIfUnchanged(windowAtEntry);
+        // #1583: a new association has no lease yet (STA is DHCP-only, and
+        // DhcpEventCallback sets the address after this callback), so in STA
+        // mode an address still here is an older link's. Clearing it means a
+        // queued teardown handled after this callback keeps only the new
+        // link's. Only while the configured mode is STA and no AP is up: the
+        // field is also the AP's address, and an APPLY to AP copies its
+        // settings in before its REINIT runs (audit r4). That copy runs on a
+        // higher-priority task, so the mode is read and the field cleared in
+        // one critical section.
+        taskENTER_CRITICAL();
+        if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_AP_STARTED) &&
+            (NULL != gStateMachineContext.pWifiSettings) &&
+            (WIFI_MANAGER_NETWORK_MODE_STA == gStateMachineContext.pWifiSettings->networkMode)) {
+            gStateMachineContext.pWifiSettings->ipAddr.Val = 0;
+        }
+        taskEXIT_CRITICAL();
         gStateMachineContext.assocHandle = assocHandle;  // Store association handle for RSSI queries
+        // #1580: an association is not yet a link; the episode closes at the
+        // lease (DhcpEventCallback).
         SendEvent(WIFI_MANAGER_EVENT_STA_CONNECTED);
     } else if (WDRV_WINC_CONN_STATE_DISCONNECTED == currentState && errorCode != WDRV_WINC_CONN_ERROR_INPROGRESS) {
+        // #1583: read first, before STA_STARTED is (see the CONNECTED branch).
+        const TickType_t windowAtEntry = gApplyTeardownStartTick;
         // Only process disconnect for our current connection or if already invalid
         if (assocHandle != gStateMachineContext.assocHandle &&
             gStateMachineContext.assocHandle != WDRV_WINC_ASSOC_HANDLE_INVALID) {
             return;  // Stale disconnect callback from previous connection
         }
+        // #1580: whether an ESTABLISHED link ended is decided by `linkUp`
+        // (an STA lease), not by the handle: the WINC can report CONNECTED
+        // during a handshake it then fails.  The generation is read first, so
+        // an abandon after this point wins.
+        const uint32_t linkGen = StaLinkGen();
         const char *reason =
               (errorCode == WDRV_WINC_CONN_ERROR_AUTH) ? "Auth Failed" :
               (errorCode == WDRV_WINC_CONN_ERROR_ASSOC) ? "Association Failed" :
@@ -633,8 +920,26 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         // This decouples the demotion decision from gApplyInProgress /
         // STA_CONNECTED, both of which are cleared synchronously by the
         // REINIT and HardReset paths before the async callback fires
-        // (Qodo round-2 finding #1).  Past the window, fresh BSSConnect
-        // failures on new settings still surface as LOG_E.
+        // (Qodo round-2 finding #1).
+        //
+        // #1583: but a fresh BSSConnect can fail INSIDE the window: the
+        // STA restart path connects ~500 ms after arming it, and an absent
+        // AP fails the scan ~1.5 s later.  Demoted, its ERROR then dropped
+        // the retry and the STA never reconnected.  A nonzero code is a
+        // connect attempt failing (scan/join/auth/assoc, m2m_types.h); the
+        // disconnect a teardown requests reports 0.  STA_STARTED set means
+        // the teardown already issued its new connect.  Both, read here at
+        // the callback (by the time the queued ERROR runs, a REINIT may
+        // have changed the flags), mean the teardown is over: end the
+        // window, so this logs as LOG_E and the ERROR takes the normal
+        // backoff retry.
+        const bool connectFailed =
+                (0 != (int) errorCode) &&
+                GetEventFlagStatus(gStateMachineContext.eventFlags,
+                                   WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+        if (connectFailed) {
+            EndApplyTeardownWindowIfUnchanged(windowAtEntry);
+        }
         bool isApplyTeardown = IsWithinApplyTeardownWindow();
         if (isApplyTeardown) {
             LOG_I("WiFi STA Disconnected during APPLY teardown - errorCode=%d (%s)\r\n",
@@ -643,8 +948,10 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
             LOG_E("WiFi STA Disconnected - Error Code: %d, Time: %u ticks, Reason: %s\r\n",
                   errorCode, (unsigned int)xTaskGetTickCount(), reason);
         }
+        StaLinkEpisodeOpen(linkGen, !isApplyTeardown);  // #1580: also ends `linkUp`
         gStateMachineContext.assocHandle = WDRV_WINC_ASSOC_HANDLE_INVALID;  // Clear association handle
-        SendEvent(WIFI_MANAGER_EVENT_STA_DISCONNECTED);
+        SendEvent(isApplyTeardown ? WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED
+                                  : WIFI_MANAGER_EVENT_STA_DISCONNECTED);
     }
 }
 
@@ -702,7 +1009,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                     gStateMachineContext.pTcpServerContext->socketOpenFails++;
                     taskEXIT_CRITICAL();
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -725,7 +1032,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 if (gStateMachineContext.pTcpServerContext != NULL) {
                     gStateMachineContext.pTcpServerContext->listenFails++;  // #560 Opt 0
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -768,7 +1075,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 if (gStateMachineContext.pTcpServerContext != NULL) {
                     gStateMachineContext.pTcpServerContext->acceptFails++;  // #560 Opt 0
                 }
-                SendEvent(WIFI_MANAGER_EVENT_ERROR);
+                SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a socket event
             }
             break;
         }
@@ -1037,32 +1344,50 @@ const char *wifi_manager_ReportedName(const char *name, char *buf, size_t bufLen
  * hostname ("DAQiFi" → "DAQiFi-95A7") so multiple devices are distinguishable.
  * Also syncs the result to the runtime config and sets the WINC device name.
  * The strcmp guard prevents double-appending on repeated calls.
+ *
+ * #1585: runs on every INIT and REINIT, and a failed connect's retry is a
+ * REINIT.  The runtime config is the STAGING copy that LAN:SSID writes and
+ * APPLY/SAVE read, so syncing it unconditionally put back the SSID in use
+ * over a value the user had staged but not yet applied, and the next APPLY
+ * re-applied the old one.  A field is synced only when this call appended
+ * the suffix AND the staged value is still the bare default it came from,
+ * which is the one case the sync exists for.
  */
 static void ApplyDefaultSuffixAndDeviceName(stateMachineInst_t *pInstance) {
     char macSuffix[6];
     uint8_t *mac = pInstance->pWifiSettings->macAddr.addr;
     snprintf(macSuffix, sizeof(macSuffix), "-%02X%02X", mac[4], mac[5]);
 
+    bool ssidSuffixed = false;
+    bool hostNameSuffixed = false;
     if (strcmp(pInstance->pWifiSettings->ssid, "DAQiFi") == 0) {
         strncat(pInstance->pWifiSettings->ssid, macSuffix,
                 WDRV_WINC_MAX_SSID_LEN - strlen(pInstance->pWifiSettings->ssid));
+        ssidSuffixed = true;
     }
     if (strcmp(pInstance->pWifiSettings->hostName, "DAQiFi") == 0) {
         strncat(pInstance->pWifiSettings->hostName, macSuffix,
                 WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN - strlen(pInstance->pWifiSettings->hostName));
+        hostNameSuffixed = true;
     }
 
-    // Sync runtime config copy so SCPI queries reflect the suffixed values
+    // Sync the runtime (staging) copy so SCPI queries reflect the suffixed
+    // values -- only for a field suffixed just now whose staged value is
+    // still the bare default (#1585, see above).
     wifi_manager_settings_t *pRtWifi = BoardRunTimeConfig_Get(
             BOARDRUNTIME_WIFI_SETTINGS);
     if (pRtWifi != NULL) {
         taskENTER_CRITICAL();
-        strncpy(pRtWifi->ssid, pInstance->pWifiSettings->ssid,
-                WDRV_WINC_MAX_SSID_LEN);
-        pRtWifi->ssid[WDRV_WINC_MAX_SSID_LEN] = '\0';
-        strncpy(pRtWifi->hostName, pInstance->pWifiSettings->hostName,
-                WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN);
-        pRtWifi->hostName[WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN] = '\0';
+        if (ssidSuffixed && (strcmp(pRtWifi->ssid, "DAQiFi") == 0)) {
+            strncpy(pRtWifi->ssid, pInstance->pWifiSettings->ssid,
+                    WDRV_WINC_MAX_SSID_LEN);
+            pRtWifi->ssid[WDRV_WINC_MAX_SSID_LEN] = '\0';
+        }
+        if (hostNameSuffixed && (strcmp(pRtWifi->hostName, "DAQiFi") == 0)) {
+            strncpy(pRtWifi->hostName, pInstance->pWifiSettings->hostName,
+                    WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN);
+            pRtWifi->hostName[WIFI_MANAGER_DNS_CLIENT_MAX_HOSTNAME_LEN] = '\0';
+        }
         taskEXIT_CRITICAL();
     }
     taskENTER_CRITICAL();
@@ -1226,22 +1551,59 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
         case WIFI_MANAGER_EVENT_WIFI_FW_UPDATE_READY:
         {
             SYS_STATUS wincStatus = WDRV_WINC_Status(sysObj.drvWifiWinc);
+            // #1602 (fw#1605 final gate): UNINITIALIZED here means the
+            // Initialize() in FW_UPDATE_INIT returned a descriptor whose
+            // teardown was still pending: after a DEINIT the object is
+            // INVALID, so WDRV_WINC_Tasks() returns early and cannot run the
+            // UNINITIALIZED case that clears isInit, and Initialize() returns
+            // an isInit descriptor unchanged. The driver task tears it down as
+            // soon as the object is valid again -- SPI included -- so the
+            // bridge would then run against a closed SPI. Re-initialise, as
+            // MainState's INIT case does for an UNINITIALIZED object, and wait
+            // under the same budget as BUSY. Reachable with a hard reset or a
+            // failed-init backoff pending when the update is requested.
+            // The object is invalidated first: Initialize() sets isInit before
+            // it sets BUSY, and a driver task that ran between the two would
+            // see isInit with UNINITIALIZED and tear the new init down.
+            //
+            // A re-init is a FULL driver init, so READY then waits for it to
+            // finish, not 3 s (fw#1605 re-gate 2): a failing init ends in
+            // nm_drv_init_start()'s error path, whose nm_spi_deinit() deletes
+            // the SPI mutex, and the bridge must not be running when it does.
+            // Its waits are up to TIMEOUT (0x2000) x 1 ms for the boot ROM and
+            // x 2 ms for firmware start (nmasic.c), ~24.6 s, so the budget is
+            // 30 s from the last re-init. Only this state takes it; the base's
+            // 3 s for an init already in flight is unchanged.
+            static TickType_t sFwUpdReadySince = 0;
+            static bool sFwUpdReadyWaiting = false;
+            static bool sFwUpdReadyReinit = false;
+            if (wincStatus == SYS_STATUS_UNINITIALIZED) {
+                sysObj.drvWifiWinc = SYS_MODULE_OBJ_INVALID;
+                sysObj.drvWifiWinc = WDRV_WINC_Initialize(0, NULL);
+                wincStatus = WDRV_WINC_Status(sysObj.drvWifiWinc);
+                sFwUpdReadyReinit = true;
+                sFwUpdReadyWaiting = true;
+                sFwUpdReadySince = xTaskGetTickCount();
+            }
             // Same tick-deadline hot re-queue as the INIT wait above; still
             // re-queues READY, not INIT (Qodo #592 imp-0: re-entering INIT
             // re-runs Initialize and compounds the waits into minutes).
-            static TickType_t sFwUpdReadySince = 0;
-            static bool sFwUpdReadyWaiting = false;
-            if (wincStatus == SYS_STATUS_BUSY) {
+            if (wincStatus == SYS_STATUS_BUSY || wincStatus == SYS_STATUS_UNINITIALIZED) {
                 if (!sFwUpdReadyWaiting) {
                     sFwUpdReadyWaiting = true;
                     sFwUpdReadySince = xTaskGetTickCount();
                 }
-                if ((xTaskGetTickCount() - sFwUpdReadySince) < pdMS_TO_TICKS(3000)) {
+                if ((xTaskGetTickCount() - sFwUpdReadySince) <
+                        pdMS_TO_TICKS(sFwUpdReadyReinit ? 30000U : 3000U)) {
                     SendEvent(WIFI_MANAGER_EVENT_WIFI_FW_UPDATE_READY);
                     break;
                 }
+                if (sFwUpdReadyReinit) {
+                    LOG_E("FW-update entry: driver re-init still BUSY after 30 s - arming bridge anyway");
+                }
             }
             sFwUpdReadyWaiting = false;
+            sFwUpdReadyReinit = false;
             SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_INITIALIZED);
             // Failures below used to be completely silent — the FW-update
             // bridge then ran against an unreachable chip and the PC-side
@@ -1356,6 +1718,23 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                             }
                         }
                     }
+                    // #1602: a driver latched in an error state never leaves
+                    // it on its own, so re-queueing INIT would spin here for as
+                    // long as the board is powered. Reset the WINC instead; its
+                    // deferred INIT re-enters this case, so queue nothing.
+                    if (MaybeResetWincForInitFault()) {
+                        break;
+                    }
+                    // fw#1605 re-gate 2: the escalation resets only while WiFi
+                    // is enabled. Disabled, a latched driver would re-queue
+                    // INIT here forever, so the loop stops. An APPLY does not
+                    // recover such a fault (its REINIT does not re-enter
+                    // INIT); LAN:POWer 0/1, standby, HRESet or a reboot do.
+                    if (wincStatus < SYS_STATUS_UNINITIALIZED &&
+                        !pInstance->pWifiSettings->isEnabled) {
+                        LOG_I("WiFi: init failed with WiFi disabled - not retrying");
+                        break;
+                    }
                     vTaskDelay(pdMS_TO_TICKS(10));  // pace the retry loop
                     //wait for initialization to complete
                     SendEvent(WIFI_MANAGER_EVENT_INIT);
@@ -1363,6 +1742,16 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 }
                 sInitFailTracking = false;
                 sJamCheckDone = false;
+                {   // #1602: an init succeeded -- a failed-init episode is over
+                    bool wasFault;
+                    taskENTER_CRITICAL();
+                    wasFault = gWincInitFaultEpisode;
+                    WincInitFaultEpisodeEndLocked();
+                    taskEXIT_CRITICAL();
+                    if (wasFault) {
+                        LOG_I("WiFi: WINC init succeeded after a failed init");
+                    }
+                }
                 // #334: the chip is powered and reachable again — clear any
                 // stale deep-power-down latch so SYST:COMM:LAN:POWer? reports
                 // the true state (covers bring-up via APPLY/ENAbled, not just
@@ -1381,6 +1770,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     LOG_D("WiFi driver initialization succeeded\r\n");
                     initErrorLogged = false;
                 }
+            }
+            // #1602 (fw#1605 final gate): WiFi was disabled while this init
+            // ran -- ENAbled 0 + APPLY, which queues no REINIT, or a reset
+            // armed meanwhile. Starting the AP or STA now would bring the radio
+            // up against that request, and nothing would stop it. Leave the
+            // driver initialised and the radio unstarted; the next INIT (a
+            // deferred one, PowerOn(), or an enabled APPLY's REINIT) starts it.
+            // INITIALIZED stays clear so that INIT takes the full path.
+            if (!pInstance->pWifiSettings->isEnabled) {
+                LOG_I("WiFi: disabled during its init - radio not started");
+                break;
             }
             SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_INITIALIZED);
             if (m2m_wifi_get_firmware_version(&pInstance->wifiFirmwareVersion) != M2M_SUCCESS) {
@@ -1453,6 +1853,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     break;
                 }
                 SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+                StaLinkNoteAttempt();  // #1580: counts only inside an episode (one of the two connect sites)
 
             } else {
                 if (WDRV_WINC_STATUS_OK != WDRV_WINC_BSSCtxSetSSID(&pInstance->bssCtx, (uint8_t*) pInstance->pWifiSettings->ssid, strlen(pInstance->pWifiSettings->ssid))) {
@@ -1562,6 +1963,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                         LOG_D("TCP server socket opened in AP mode on port %d\r\n", pInstance->pWifiSettings->tcpPort);
                     }
                 }
+            }
+            // #1602 (fw#1605 re-gate): the check above runs before the start,
+            // and an ENAbled 0 + APPLY can land while the start runs (the AP
+            // path sleeps 100 ms before APStart). That APPLY queues no REINIT,
+            // so nothing would stop the radio. Re-check now that it is
+            // started and queue the REINIT the disable did not: its
+            // !isEnabled branch stops the AP or the STA. A disable after this
+            // check meets a running radio, the same as on the base.
+            if (!pInstance->pWifiSettings->isEnabled) {
+                LOG_I("WiFi: disabled while it started - stopping it");
+                SendEvent(WIFI_MANAGER_EVENT_REINIT);
             }
             break;
         case WIFI_MANAGER_EVENT_AP_CLIENT_CONNECTED:
@@ -1689,9 +2101,12 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             }
             break;
         case WIFI_MANAGER_EVENT_STA_DISCONNECTED:
+        case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED:
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
             ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
-            InvalidateStaLinkState();  // #517: clear cached RSSI/IP/assocHandle
+            // #517: clear cached RSSI/IP/assocHandle -- but never a newer
+            // link's handle and address (#1583, see the helper).
+            InvalidateStaLinkStateForDisconnect(event);
             CloseUdpSocket(&pInstance->udpServerSocket);
             mdns_responder_Stop();     // #345: leave the mDNS group + close socket
             wifi_tcp_server_CloseSocket();
@@ -1709,7 +2124,13 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 LOG_D("STA reconnect attempt #%d\r\n", pInstance->staReconnectAttempts);
             }
             
-            SendEvent(WIFI_MANAGER_EVENT_ERROR);
+            // #1583: a teardown's own disconnect queues no ERROR (see the
+            // event's comment); the teardown issues its own connect, and a
+            // new link that already connected keeps its state (above).
+            if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) {
+                break;
+            }
+            SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR);  // #1583 r2: a link event
             break;
         case WIFI_MANAGER_EVENT_REINIT:
             // #416 / #446: deadline-based retry backoff.  The ERROR
@@ -2534,6 +2955,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     }
 
                     SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+                    StaLinkNoteAttempt();  // #1580: the reconnect after a link drop issues here
                     LOG_D("STA mode connection initiated\r\n");
                 }
             }
@@ -2549,6 +2971,11 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
 
             break;
         case WIFI_MANAGER_EVENT_DEINIT:
+            // #1580: a restart, not a recovery (standby, reboot, hard reset).
+            // Abandoned FIRST, before anything here can yield: a lease
+            // callback preempted after reading the generation then fails
+            // its close instead of counting a reconnect mid-reset.
+            StaLinkEpisodeAbandon();
             if (GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {
                 //If WiFi firmware update is running and again initialized, then deinit WiFi firmware update
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY);
@@ -2595,6 +3022,10 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 WDRV_WINC_GPIOResetAssert();         // RESET_N LOW
                 LOG_I("WiFi: WINC held in deep power-down (CHIP_EN low)");
             }
+            // #1580: and again LAST. Closing the driver does not stop a
+            // callback that was already running; one that opened an episode
+            // during the yields above must not leave it open.
+            StaLinkEpisodeAbandon();
             break;
         case WIFI_MANAGER_EVENT_UDP_SOCKET_CONNECTED:
             SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_UDP_SOCKET_CONNECTED);
@@ -2604,6 +3035,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
             break;
         case WIFI_MANAGER_EVENT_ERROR:
+        case WIFI_MANAGER_EVENT_LINK_ERROR:
             {
                 static bool errorLogged = false;
                 static int consecutiveErrors = 0;
@@ -2612,17 +3044,24 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 // triggered teardown (#440 HardReset divert path or
                 // BSSDisconnect-then-reconfig), demote the log and don't
                 // bump the consecutive-error counter — those events are
-                // intentional, not faults.  Same wrap-safe time-window
-                // discriminator used in StaEventCallback so genuine
-                // failures (wrong password etc.) past the window still
-                // LOG_E and bump the counter.  Short-circuit the rest of
-                // the recovery pipeline as well: the existing power-
-                // efficient reconnect logic below is already gated on
-                // STA_STARTED (cleared by the teardown) so it's a no-op
-                // in practice, but breaking here makes the intent
-                // explicit and stops future refactors from accidentally
-                // driving reconnects during a deliberate teardown.
-                if (IsWithinApplyTeardownWindow()) {
+                // intentional, not faults.  Short-circuit the rest of the
+                // recovery pipeline as well: the existing power-efficient
+                // reconnect logic below would otherwise queue a REINIT that
+                // restarts the STA in the middle of the teardown.
+                //
+                // #1583: only a LINK_ERROR (a link or socket event) can be
+                // that cascade, and only inside the window
+                // (IsApplyTeardownCascadeError).  Every other failure is
+                // retried:
+                //  - a connect the WINC reports failed after the teardown
+                //    issued it ends the window in StaEventCallback;
+                //  - a synchronous failure of a restart path's own setup
+                //    (INIT, the STA restart's context/DHCP/connect calls,
+                //    the HardReset divert) is a plain ERROR, which this
+                //    branch never drops.  It lands inside the window by
+                //    construction, and STA_STARTED/STA_CONNECTED are clear
+                //    by then, so dropping it left nothing to retry it.
+                if (IsApplyTeardownCascadeError(event)) {
                     LOG_I("WiFi event ERROR during APPLY teardown\r\n");
                     returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
                     break;
@@ -2747,6 +3186,21 @@ void wifi_manager_BootInit(void) {
     gLastRssiPercentage = 0;
     gWifiReinitDeadlineTick = 0;
     gWincDeepPowerOff = false;  // #334 — retained-RAM scrub
+    memset(&gStaLink, 0, sizeof(gStaLink));  // #1580
+    {   // #1592 -- retained-RAM scrub; the HIF totals are only ever differenced
+        uint32_t zero, real, epoch;
+        hif_boot_scrub();   // retained counts must not arm the backstop
+        hif_grant_counts(&zero, &real, &epoch);
+        gZeroGrantsBase = zero;
+        gZgEpoch = epoch;
+        gZgZeroSeen = zero;
+        gZgFreshTick = 0;
+        ZeroGrantWindowRestart();
+        gWincZeroGrantResets = 0;
+    }
+    gWincInitFaultEpisode = false;    // #1602 -- retained-RAM scrub
+    gWincInitFaultBackoffMs = 0;
+    gWincInitFaultResets = 0;
     gApplyInProgress = false;
     gApplyInProgressDeadlineTick = 0;
     gApplyTeardownStartTick = 0;
@@ -2799,13 +3253,11 @@ bool wifi_manager_Init(wifi_manager_settings_t * pSettings) {
         bool userEnabled = (pRtWifi != NULL && pRtWifi->isEnabled);
         // #29: no power-save seed here either — the policy reads the runtime
         // copy directly, so a standby->powered re-init already preserves it.
+        bool bringUp;
         taskENTER_CRITICAL();
-        gWifiReinitDeadlineTick = 0;  // cancel any pending deferred-INIT
-        if (gStateMachineContext.pWifiSettings != NULL && userEnabled) {
-            gStateMachineContext.pWifiSettings->isEnabled = 1;
-        }
+        bringUp = StandbyReinitRequestLocked(userEnabled);
         taskEXIT_CRITICAL();
-        if (userEnabled) {
+        if (bringUp) {
             SendEvent(WIFI_MANAGER_EVENT_INIT);
         }
         return true;
@@ -3074,8 +3526,10 @@ wifi_link_state_t wifi_manager_GetLinkState(void) {
             // winds it back to DEINIT. So a blank/mismatched WINC firmware
             // (reg==0 -> M2M_ERR_FAIL, or M2M_ERR_FW_VER_MISMATCH) returns an
             // error with the state still reading START, WDRV_WINC_Tasks latches
-            // SYS_STATUS_ERROR, and wifi_manager re-queues its INIT event about
-            // every 10 ms forever without ever starting AP or STA.
+            // SYS_STATUS_ERROR, and wifi_manager re-queued its INIT event about
+            // every 10 ms forever without ever starting AP or STA. (#1602: it
+            // now resets the WINC and retries with a backoff instead; see
+            // MaybeResetWincForInitFault().)
             //
             // That is exactly what INITFAULT was added for, and without this
             // test it could never be reported for it: the m2m state reads START,
@@ -3272,6 +3726,11 @@ bool wifi_manager_Deinit() {
     gStateMachineContext.pWifiSettings->isEnabled = 0;
     // #881: a pending HIF reset request must not re-power the WINC after this.
     gRxResetHandled = hif_rx_reset_requests();
+    // #1592: and its send-side reason goes with it, or a later, unrelated
+    // RX-side reset would be logged with it.
+    (void)hif_take_send_reset_reason();
+    // #1602: WiFi is off by request, so a failed-init episode is over.
+    WincInitFaultEpisodeEndLocked();
     // Explicit teardown — release APPLY gate so a follow-up APPLY isn't
     // blocked by the 30 s safety timeout.  Reverse store order (#425).
     gApplyInProgressDeadlineTick = 0;
@@ -3376,12 +3835,12 @@ bool wifi_manager_HardReset(void) {
 // #881: arm a hard reset, inside the caller's critical section. EVERY path
 // that arms the deferred INIT comes through here -- wifi_manager_HardReset()
 // (SCPI LAN:HRESet, the APPLY divert in ProcessState, iperf2's auto-reset on
-// every session end) and MaybeResetWincForRxDone() -- so the power-off rule
-// lives in one place and no caller can bypass it.
+// every session end), MaybeResetWincForRxDone() and, without the latch test,
+// MaybeResetWincForInitFault() -- so the power-off rule lives in one place.
 //
 // Refuses while WiFi is off by request: the deep-power-down latch is set
-// (LAN:POWer 0), or WiFi is disabled with no reset in flight (Deinit: user
-// disable, standby). Arming then would bring WiFi back 2 s later against the
+// (LAN:POWer 0; ArmHardResetLocked() only), or WiFi is disabled with no reset
+// in flight (Deinit: user disable, standby). Arming then would bring WiFi back 2 s later against the
 // user's explicit request -- e.g. iperf2's auto-reset firing after a LAN:POWer
 // 0 that preempted Iperf2_Stop() (codex r5 on #1259). A disabled WiFi WITH a
 // deadline pending is a reset in flight; re-arming it only restarts its 2 s.
@@ -3391,15 +3850,20 @@ bool wifi_manager_HardReset(void) {
 // and WiFi off for good. Same rule as the APPLY gate's deadline. Expiry is
 // tested with the wrap-safe signed difference in ProcessState, so a deadline
 // of 1 instead of 0 is one tick late, nothing more.
-static bool ArmHardResetLocked(void) {
+//
+// #1602: the deferred INIT runs delayMs after the arm. Every caller but
+// MaybeResetWincForInitFault() (its backoff) takes 2 s, via ArmHardResetLocked().
+//
+// ArmHardResetForLocked() does NOT test the deep-power-down latch;
+// ArmHardResetLocked() does, for every caller but the failed-init escalation
+// (fw#1605 final gate: the latch outlives an APPLY/ENAbled bring-up after
+// LAN:POWer 0, so honouring it there left a failed init unreset forever).
+static bool ArmHardResetForLocked(uint32_t delayMs) {
     TickType_t deadline;
-    if (gWincDeepPowerOff) {
-        return false;
-    }
     if (!gStateMachineContext.pWifiSettings->isEnabled && gWifiReinitDeadlineTick == 0) {
         return false;
     }
-    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(delayMs);
     if (deadline == 0) {
         deadline = 1;
     }
@@ -3409,6 +3873,13 @@ static bool ArmHardResetLocked(void) {
     gApplyInProgressDeadlineTick = 0;
     gApplyInProgress = false;
     return true;
+}
+
+static bool ArmHardResetLocked(void) {
+    if (gWincDeepPowerOff) {
+        return false;
+    }
+    return ArmHardResetForLocked(2000U);
 }
 
 static hard_reset_result_t HardResetImpl(void) {
@@ -3514,6 +3985,25 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
             return false;
         }
     }
+    // #1602: the update is applied, so it supersedes a hard reset still
+    // waiting for its deferred INIT. A reset for a failed init waits up to
+    // WINC_INIT_FAULT_BACKOFF_MAX_MS, and its deferred INIT sets isEnabled
+    // unconditionally: left armed, it would turn WiFi back on after an
+    // ENAbled 0 + APPLY, or queue a second INIT behind the REINIT this APPLY
+    // just queued (re-running BSSConnect on a live chip, #637). The REINIT
+    // brings WiFi up when it is enabled; when it is not, WiFi stays off. Not
+    // on the failure returns above: a rolled-back update leaves the reset armed.
+    taskENTER_CRITICAL();
+    gWifiReinitDeadlineTick = 0;
+    WincInitFaultEpisodeEndLocked();
+    taskEXIT_CRITICAL();
+    // #1580: new settings end any link-loss episode, whether or not this
+    // reinits (WiFi disabled, or no power).  Only once nothing can roll the
+    // update back (r1 audit): a false return means no state changed.  An
+    // APPLY's teardown abandons again at each of its sites
+    // (ArmApplyTeardownDeadline), so the new connect still cannot count
+    // against the old episode.
+    StaLinkEpisodeAbandon();
     // #29: LAN:LOAD 1 / FACRESET 1 pass a fresh NVM/factory struct that this
     // function memcpys into the state-machine (BoardData) copy — propagate its
     // powerSaveDisabled to the RUNTIME-CONFIG copy, the single authority the
@@ -3564,6 +4054,7 @@ size_t wifi_manager_WriteToBuffer(const char* pData, size_t len) {
 // -- is refused by ArmHardResetLocked().
 static void MaybeResetWincForRxDone(void) {
     bool doReset = false;
+    const char *why;
     if (hif_rx_reset_requests() == gRxResetHandled) {
         return;
     }
@@ -3579,15 +4070,267 @@ static void MaybeResetWincForRxDone(void) {
         doReset = ArmHardResetLocked();
     }
     taskEXIT_CRITICAL();
+    // #1592: a send-side request carries its reason (the HIF formats nothing;
+    // see hif_take_send_reset_reason()); RX-side ones log at the source. Taken
+    // whether or not this request is served, so it is never logged later
+    // against a different one.
+    why = hif_take_send_reset_reason();
     if (!doReset) {
         return;
     }
     Iperf2_Stop();
+    if (why != NULL) {
+        /* log_budget: max=20 */
+        LOG_E("WiFi: WINC buffer handshake lost (%s); resetting the WINC", why);
+    }
     LOG_I("WiFi: hard reset for the WINC HIF layer (DEINIT -> REINIT in 2 s)");
     InvalidateStaLinkState();
     if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
         LOG_E("WiFi: WINC reset for the HIF layer failed to queue");
     }
+}
+
+// #1592: the backstop. A WINC that answers TX buffer requests with address 0
+// has lost its buffers -- to a host that gave up on a grant, or any cause not
+// yet found -- and nothing short of a reset gives them back: measured, WiFi
+// then stays dead (every send fails, mDNS storms rc=-9) until APPLY.
+//
+// It is judged on a window, not a run: over the last WINC_ZERO_GRANT_WINDOW_MS,
+// at least WINC_ZERO_GRANT_MIN zero grants making up at least
+// WINC_ZERO_GRANT_PERCENT of all grants. A drained WINC still frees the odd
+// buffer -- measured on the bench, ~1 real grant/s among ~165 zero grants/s --
+// so a rule of N in a row restarted at every real grant and fired only on a
+// chance gap (8 resets, 1 miss in 9 runs, #1597). A healthy WINC under load
+// answers 0 only while its buffers are in flight, with real grants between;
+// a client that stops reading produced no zero grants at all (the TCP server
+// caps itself at 4 sends in flight).
+//
+// The newest zero grant must also be under WINC_ZERO_GRANT_FRESH_MS old, so
+// a WINC nobody is sending to is not reset on old evidence; once someone
+// sends, the grants are fresh and the reset follows. (A full window holds
+// at least MIN zero grants, each of which refreshes that time, so a time
+// from before the window restarted can never pass.)
+//
+// Samples are taken every WINC_ZERO_GRANT_SLOT_MS, so the window is between
+// WINDOW_MS and WINDOW_MS + SLOT_MS + one pass of this loop (~5 ms) long. The
+// window restarts at a WINC (de)init -- an APPLY, or any reset -- and after
+// each decision, so a refused reset is not retried every pass and evidence
+// from before a reset is never counted after it. Same rules as
+// MaybeResetWincForRxDone(): not inside an APPLY, only while WiFi is
+// enabled, and a reset already in flight is not re-armed.
+static void ZeroGrantWindowRestart(void) {
+    gZgSnapNext = 0;
+    gZgSnapCount = 0;
+}
+
+static void MaybeResetWincForZeroGrants(void) {
+    uint32_t zero, real, epoch, oldest, newest, dZero, dReal;
+    bool doReset = false;
+    const TickType_t now = xTaskGetTickCount();
+
+    hif_grant_counts(&zero, &real, &epoch);
+    if (epoch != gZgEpoch) {
+        gZgEpoch = epoch;
+        gZgZeroSeen = zero;
+        ZeroGrantWindowRestart();
+    }
+    if (zero != gZgZeroSeen) {
+        gZgZeroSeen = zero;
+        gZgFreshTick = now;
+    }
+    newest = (gZgSnapNext + WINC_ZERO_GRANT_SNAPS - 1U) % WINC_ZERO_GRANT_SNAPS;
+    if (gZgSnapCount == 0U ||
+        (now - gZgSnapTick[newest]) >= pdMS_TO_TICKS(WINC_ZERO_GRANT_SLOT_MS)) {
+        gZgSnapZero[gZgSnapNext] = zero;
+        gZgSnapReal[gZgSnapNext] = real;
+        gZgSnapTick[gZgSnapNext] = now;
+        gZgSnapNext = (gZgSnapNext + 1U) % WINC_ZERO_GRANT_SNAPS;
+        if (gZgSnapCount < WINC_ZERO_GRANT_SNAPS) {
+            gZgSnapCount++;
+        }
+    }
+    oldest = (gZgSnapCount < WINC_ZERO_GRANT_SNAPS) ? 0U : gZgSnapNext;
+    if ((now - gZgSnapTick[oldest]) < pdMS_TO_TICKS(WINC_ZERO_GRANT_WINDOW_MS)) {
+        return;   // the window is not full yet
+    }
+    dZero = zero - gZgSnapZero[oldest];
+    dReal = real - gZgSnapReal[oldest];
+    if (dZero < WINC_ZERO_GRANT_MIN ||
+        (uint64_t)dZero * 100U < (uint64_t)WINC_ZERO_GRANT_PERCENT * ((uint64_t)dZero + dReal) ||
+        (now - gZgFreshTick) >= pdMS_TO_TICKS(WINC_ZERO_GRANT_FRESH_MS)) {
+        return;
+    }
+    if (gApplyInProgress || IsWithinApplyTeardownWindow()) {
+        return;
+    }
+    if (gStateMachineContext.pWifiSettings == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    if (gStateMachineContext.pWifiSettings->isEnabled) {
+        doReset = ArmHardResetLocked();
+    }
+    if (doReset) {
+        gWincZeroGrantResets++;   // RMW; STATS:CLEar writes it from SCPI
+    }
+    taskEXIT_CRITICAL();
+    ZeroGrantWindowRestart();     // decided either way: judge a fresh window
+    if (!doReset) {
+        return;
+    }
+    Iperf2_Stop();
+    LOG_E("WiFi: WINC has no TX buffers (%lu of %lu grants were address 0); resetting the WINC",
+          (unsigned long)dZero, (unsigned long)(dZero + dReal));
+    InvalidateStaLinkState();
+    if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
+        LOG_E("WiFi: WINC reset for the HIF layer failed to queue");
+    }
+}
+
+uint32_t wifi_manager_GetWincZeroGrants(void) {
+    uint32_t zero, real, epoch;
+    hif_grant_counts(&zero, &real, &epoch);
+    return zero - gZeroGrantsBase;
+}
+
+uint32_t wifi_manager_GetWincZeroGrantResets(void) {
+    return gWincZeroGrantResets;
+}
+
+void wifi_manager_ClearWincZeroGrantStats(void) {
+    uint32_t zero, real, epoch;
+    hif_grant_counts(&zero, &real, &epoch);
+    gZeroGrantsBase = zero;
+    gWincZeroGrantResets = 0;
+}
+
+// #656: the standby->powered re-init's bring-up request, under the caller's
+// critical section. Cancels any pending deferred INIT; when the user has WiFi
+// enabled, re-arms isEnabled and -> true (the caller queues INIT).
+// #1602 (fw#1605 audit round 2): and clears the deep-power-down latch the
+// standby's wifi_manager_PowerOff() set, as wifi_manager_PowerOn() does.
+// Left set, the escalation refused as it then did under the latch, so if this
+// bring-up's init failed nothing reset the WINC and WiFi stayed down (bench:
+// 2 of 2). The escalation no longer honours the latch (final gate), and this
+// clear keeps SYST:COMM:LAN:POWer? truthful, as after PowerOn(). A successful
+// init clears the latch anyway (MainState's INIT case). This runs on the WiFi
+// task after the standby teardown, so it cannot land between a concurrent
+// LAN:POWer 0's latch and its Deinit.
+static bool StandbyReinitRequestLocked(bool userEnabled) {
+    gWifiReinitDeadlineTick = 0;  // cancel any pending deferred-INIT
+    if (gStateMachineContext.pWifiSettings == NULL || !userEnabled) {
+        return false;
+    }
+    gStateMachineContext.pWifiSettings->isEnabled = 1;
+    gWincDeepPowerOff = false;
+    return true;
+}
+
+// #1602: called by MainState's INIT case while the driver is not READY. If the
+// driver is latched in an error state (a VALID object whose status is negative,
+// the same test as the INIT_FAULT link state), reset the WINC: arm a hard reset
+// whose deferred INIT runs after the episode's backoff, and queue DEINIT, which
+// is what calls WDRV_WINC_Deinitialize(). Returns true when the caller must not
+// re-queue INIT: a reset is now armed, or one already was (its deferred INIT
+// re-enters INIT; re-queueing would race the DEINIT and double the reset).
+//
+// Same rules as MaybeResetWincForRxDone(): not inside an APPLY (the caller
+// keeps re-queueing INIT, and the next pass after the APPLY gate drops tries
+// again), and only while WiFi is enabled. Logs once per episode.
+//
+// Unlike the other resets it does NOT honour the deep-power-down latch
+// (fw#1605 final gate). Only a successful init clears it after an APPLY or
+// ENAbled bring-up that follows LAN:POWer 0, so honouring it here left a
+// failed init there unreset. Ignoring it cannot override a power-off: the
+// isEnabled test below runs in the same critical section as the arm, and
+// wifi_manager_Deinit() (which PowerOff() runs right after setting the
+// latch) zeroes isEnabled and cancels the deadline in one critical section.
+// So an arm after that Deinit is refused, and one before it is cancelled by
+// it, and the DEINIT then honours the latch.
+static bool MaybeResetWincForInitFault(void) {
+    SYS_STATUS status;
+    uint32_t delayMs = 0;
+    bool armed = false;
+    bool inFlight = false;
+    bool first = false;
+
+    if (SYS_MODULE_OBJ_INVALID == sysObj.drvWifiWinc) {
+        return false;
+    }
+    status = WDRV_WINC_Status(sysObj.drvWifiWinc);
+    if (status >= SYS_STATUS_UNINITIALIZED) {
+        return false;   // UNINITIALIZED / BUSY: the init is still moving
+    }
+    if (gApplyInProgress || IsWithinApplyTeardownWindow()) {
+        return false;
+    }
+    if (gStateMachineContext.pWifiSettings == NULL) {
+        return false;
+    }
+    taskENTER_CRITICAL();
+    if (GetEventFlagStatus(gStateMachineContext.eventFlags,
+            WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED) ||
+        GetEventFlagStatus(gStateMachineContext.eventFlags,
+            WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {
+        // fw#1605 re-gate 2: a WiFi firmware update owns the chip once it is
+        // requested. This reset's DEINIT would carry MainState's ENTRY into
+        // the bridge before the update's APPLY (USB goes transparent), so it
+        // stands down; the APPLY takes the rescue path. Tested in the same
+        // critical section as the request's (wifi_manager_Request...).
+    } else if (gWifiReinitDeadlineTick != 0) {
+        inFlight = true;
+    } else if (gStateMachineContext.pWifiSettings->isEnabled) {
+        delayMs = (gWincInitFaultBackoffMs == 0U) ?
+                WINC_INIT_FAULT_BACKOFF_MIN_MS : gWincInitFaultBackoffMs;
+        armed = ArmHardResetForLocked(delayMs);
+        if (armed) {
+            first = !gWincInitFaultEpisode;
+            gWincInitFaultEpisode = true;
+            gWincInitFaultResets++;   // RMW; STATS:CLEar writes it from SCPI
+            gWincInitFaultBackoffMs =
+                    (delayMs >= WINC_INIT_FAULT_BACKOFF_MAX_MS / 2U) ?
+                    WINC_INIT_FAULT_BACKOFF_MAX_MS : delayMs * 2U;
+        }
+    }
+    taskEXIT_CRITICAL();
+    if (inFlight) {
+        return true;
+    }
+    if (!armed) {
+        return false;
+    }
+    Iperf2_Stop();
+    if (first) {
+        LOG_E("WiFi: WINC init failed (driver status %d); resetting the WINC, retrying with backoff",
+              (int)status);
+    }
+    LOG_I("WiFi: hard reset for a failed WINC init (DEINIT -> INIT in %lu ms)",
+          (unsigned long)delayMs);
+    InvalidateStaLinkState();
+    if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
+        LOG_E("WiFi: WINC reset for a failed init failed to queue");
+    }
+    return true;
+}
+
+// #1602: end a failed-init episode; the next one starts at the minimum
+// backoff. The caller holds a critical section: the WifiTask and the SCPI
+// tasks both reach this.
+static void WincInitFaultEpisodeEndLocked(void) {
+    gWincInitFaultEpisode = false;
+    gWincInitFaultBackoffMs = 0U;
+}
+
+uint32_t wifi_manager_GetWincInitFaultResets(void) {
+    return gWincInitFaultResets;
+}
+
+bool wifi_manager_InitFaultEpisodeOpen(void) {
+    return gWincInitFaultEpisode;
+}
+
+void wifi_manager_ClearWincInitFaultResets(void) {
+    gWincInitFaultResets = 0;
 }
 
 static void MaybeReconcileStaConnected(void) {
@@ -3869,7 +4612,18 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
         if (gWifiReinitDeadlineTick != 0 &&
             (int32_t)(xTaskGetTickCount() - gWifiReinitDeadlineTick) >= 0) {
             gWifiReinitDeadlineTick = 0;
-            if (gStateMachineContext.pWifiSettings != NULL) {
+            // #1602 (fw#1605 re-gate): a WiFi firmware update owns the chip
+            // once it is requested. A reset's DEINIT can carry MainState's
+            // ENTRY into the bridge before the update's APPLY, and an INIT
+            // queued now would run against the chip in download mode (or,
+            // before the bridge, fail and reset again). The update's APPLY or
+            // its reboot brings WiFi back, so the deferred INIT stands down.
+            if (GetEventFlagStatus(gStateMachineContext.eventFlags,
+                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED) ||
+                GetEventFlagStatus(gStateMachineContext.eventFlags,
+                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {
+                /* stand down: nothing to queue */
+            } else if (gStateMachineContext.pWifiSettings != NULL) {
                 gStateMachineContext.pWifiSettings->isEnabled = 1;
                 doInit = true;
             }
@@ -3911,6 +4665,7 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
     // reality.  Runs at most every WIFI_STA_RECONCILE_PERIOD_TICKS.
     MaybeReconcileStaConnected();
     MaybeResetWincForRxDone();
+    MaybeResetWincForZeroGrants();  // #1592
 
     wifi_tcp_server_TransmitBufferedData();
 
@@ -4009,6 +4764,28 @@ void wifi_manager_ClearIpConflicts(void) {
     gWifiIpConflicts = 0;
 }
 
+void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    out->disconnects = gStaLink.disconnects;
+    out->reconnectAttempts = gStaLink.reconnectAttempts;
+    out->reconnects = gStaLink.reconnects;
+    out->lastReconnectMs = gStaLink.lastReconnectMs;
+    taskEXIT_CRITICAL();
+}
+
+void wifi_manager_ClearStaLinkStats(void) {
+    taskENTER_CRITICAL();
+    // An open episode is re-counted, not dropped (see sta_link_state_t).
+    gStaLink.disconnects = gStaLink.episodeOpen ? 1u : 0u;
+    gStaLink.reconnectAttempts = gStaLink.episodeOpen ? gStaLink.episodeAttempts : 0u;
+    gStaLink.reconnects = 0;
+    gStaLink.lastReconnectMs = 0;
+    taskEXIT_CRITICAL();
+}
+
 uint32_t wifi_manager_GetListenSocketUptimeSec(void) {
     // #475 step 3: report seconds the TCP listen socket has been
     // continuously open.  Returns 0 when not open.  The prerequisite
@@ -4020,7 +4797,15 @@ uint32_t wifi_manager_GetListenSocketUptimeSec(void) {
 }
 
 void wifi_manager_RequestWifiFirmwareUpdate(void) {
+    // fw#1605 re-gate 2: the request also cancels a reset's deferred INIT and
+    // ends a failed-init episode, in one critical section with the flag, so
+    // the update's APPLY takes the rescue path with no reset racing it. The
+    // escalation tests the flag in its own critical section.
+    taskENTER_CRITICAL();
     SetEventFlag(&gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED);
+    gWifiReinitDeadlineTick = 0;
+    WincInitFaultEpisodeEndLocked();
+    taskEXIT_CRITICAL();
 }
 
 bool wifi_manager_IsWifiFirmwareUpdateActive(void) {

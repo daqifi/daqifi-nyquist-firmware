@@ -145,6 +145,30 @@ int8_t hif_receive(uint32_t u32Addr, uint8_t *pu8Buf, uint16_t u16Sz, uint8_t is
  * confirmed after a bus error. wifi_manager performs a hard reset each time
  * this count advances. */
 uint32_t hif_rx_reset_requests(void);
+/* #1592 (DAQiFi): hif_send() also advances that count, when it abandons a
+ * buffer request the WINC may still grant or a granted buffer it could not
+ * hand back, and hif_isr() when a held message's RX done stays unresolvable.
+ * This returns the reason for the latest such request, once (NULL if none),
+ * for wifi_manager to log. */
+const char *hif_take_send_reset_reason(void);
+/* #1592 (DAQiFi): TX buffer grant totals since boot -- zero = grants of
+ * address 0 (the WINC had no buffer), real = grants of a buffer -- and epoch,
+ * which every hif_init()/hif_deinit() advances. Only ever differenced. */
+void hif_grant_counts(uint32_t *pu32Zero, uint32_t *pu32Real, uint32_t *pu32Epoch);
+/* #1592: zero the #1592 HIF state at boot (pre-scheduler; see m2m_hif.c). */
+void hif_boot_scrub(void);
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> (test hook build only):
+ * 1 = the next n buffer requests lose their SPI response, 2 = the next n are
+ * duplicated, 3 = the next n WINC inits fail (#1602); 0 disarms all. Kinds 1
+ * and 2 are ended by any WINC (re)initialisation; kind 3 is consumed by them,
+ * one per init. Arming any kind disarms the others. */
+uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n);
+/* #1602: 1 = fail this WINC init (WINC:FAULT 3 armed; consumes one). */
+uint8_t hif_fault_take_init_fail(void);
+/* #1592 r5: injections consumed since the last arm (never cleared by a WINC
+ * re-init) and driver (re)initialisations since it; both 0 before the first
+ * arm after boot. Read it BEFORE the next hif_fault_arm(), which resets it. */
+void hif_fault_report(uint32_t *pu32Used, uint32_t *pu32Reinit);
 /**
 *   @fn         hif_register_cb
 *   @brief

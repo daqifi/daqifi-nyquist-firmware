@@ -550,6 +550,68 @@ extern "C" {
     void wifi_manager_ClearIpConflicts(void);
 
     /**
+     * @brief #1592: TX buffer grants of address 0 from the WINC (it had no
+     * buffer), since boot or the last STATS:CLEar.  WincZeroGrants.
+     */
+    uint32_t wifi_manager_GetWincZeroGrants(void);
+
+    /**
+     * @brief #1592: WINC resets made because every TX buffer grant was
+     * address 0 for seconds on end, since boot or the last STATS:CLEar.
+     * WincZeroGrantResets; non-zero also sets STAT:QUES bit 7.
+     */
+    uint32_t wifi_manager_GetWincZeroGrantResets(void);
+
+    /** @brief #1592: zero both counters above (STATS:CLEar). */
+    void wifi_manager_ClearWincZeroGrantStats(void);
+
+    /**
+     * @brief #1602: WINC resets made because a WINC init failed and latched
+     * the driver in an error state, since boot or the last STATS:CLEar.
+     * WincInitFaultResets in SYST:STR:STATS?.
+     */
+    uint32_t wifi_manager_GetWincInitFaultResets(void);
+
+    /** @brief #1602: zero the counter above (STATS:CLEar). */
+    void wifi_manager_ClearWincInitFaultResets(void);
+
+    /**
+     * @brief #1602: true while the WINC is being reset and retried because
+     * an init failed -- from the first such reset until an init succeeds,
+     * WiFi is turned off (wifi_manager_Deinit) or an applied update takes
+     * over. CONnected? answers INITFAULT for the whole of it, including the
+     * backoff, when the link state itself reads DISABLED.
+     */
+    bool wifi_manager_InitFaultEpisodeOpen(void);
+
+    /**
+     * @brief #1580: STA link-loss counters, since boot or the last
+     * STATS:CLEar (not zeroed at stream START).  A disconnect is the WINC
+     * ending an established link (one that got a DHCP lease) outside an
+     * APPLY; an attempt is a connect request issued before the link is back;
+     * a reconnect is the new lease that ends it.  A WiFi module reset in between (standby,
+     * reboot, hard reset, WiFi firmware update) or an accepted settings update
+     * (APPLY, including one that does not reinit) abandons the episode
+     * uncounted.
+     */
+    typedef struct {
+        uint32_t disconnects;        /* WifiStaDisconnects */
+        uint32_t reconnectAttempts;  /* WifiStaReconnectAttempts */
+        uint32_t reconnects;         /* WifiStaReconnects */
+        uint32_t lastReconnectMs;    /* WifiStaLastReconnectMs, 0 = none yet */
+    } wifi_manager_sta_link_stats_t;
+
+    /** @brief #1580: copy the STA link-loss counters (one critical section). */
+    void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out);
+
+    /**
+     * @brief #1580: zero the STA link-loss counters (STATS:CLEar).  An
+     * episode still open re-counts as one disconnect with its attempts so far,
+     * so Reconnects never exceeds Disconnects.
+     */
+    void wifi_manager_ClearStaLinkStats(void);
+
+    /**
      * @brief Formats a UDP announcement packet with the provided WiFi settings.
      * 
      * This callback function prepares a UDP packet containing relevant network information, such as IP address,

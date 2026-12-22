@@ -1245,6 +1245,29 @@ $(STANDBY1353_BIN): test_1353_standby_value.c test_framework.h \
                     $(STANDBY1353_HDR) $(RECIPES)
 	$(CC) $(CFLAGS) -o $(STANDBY1353_BIN) test_1353_standby_value.c
 
+# #1536: the interface a START picked by itself is not the user's INTerface 1.
+# Compiles the REAL decisions (StreamIfaceChoice.h, included as-is). The check
+# pins that SCPIInterface.c uses them, and START's #1529 refusal of WiFi while
+# SD is enabled. Two empty Harmony headers stand in for the ones
+# StreamingRuntimeConfig.h includes.
+IFACE1536_BIN := run_1536_iface_tests
+IFACE1536_HDR := ../../firmware/src/services/SCPI/StreamIfaceChoice.h
+
+$(IFACE1536_BIN): test_1536_stream_iface_choice.c test_framework.h \
+                  $(IFACE1536_HDR) $(wildcard stubs/iface_1536/*.h) \
+                  ../../firmware/src/state/runtime/StreamingRuntimeConfig.h \
+                  $(RECIPES)
+	$(CC) $(CFLAGS) -Istubs/iface_1536 -I../../firmware/src \
+	      -o $(IFACE1536_BIN) test_1536_stream_iface_choice.c
+
+.PHONY: check-1536-stream-iface-wiring
+check-1536-stream-iface-wiring: check_1536_stream_iface_wiring.py \
+                                ../../firmware/src/services/SCPI/SCPIInterface.c \
+                                $(RECIPES)
+	@python3 check_1536_stream_iface_wiring.py --self-test >/dev/null \
+	  || { python3 check_1536_stream_iface_wiring.py --self-test; exit 1; }
+	@python3 check_1536_stream_iface_wiring.py
+
 # #1279: SD operations restore the idle SD buffers a non-SD stream shrank.
 #
 # The REAL sizing (Streaming_ComputeAutoBuffers, streaming.c) and the REAL
@@ -2180,6 +2203,26 @@ $(APSTA1060_BIN): test_1060_apsta_disconnect_retry.c test_framework.h \
 	       exit 1; }
 	$(CC) $(CFLAGS) -o $(APSTA1060_BIN) test_1060_apsta_disconnect_retry.c
 
+# #1585: ApplyDefaultSuffixAndDeviceName is spliced VERBATIM out of
+# wifi_manager.c and run against stub settings structs and a critical-section
+# recorder. It runs on every WiFi INIT/REINIT (a connect retry is a REINIT), and
+# on a tree without the fix it copies the live SSID over a staged one, so the
+# survival cases fail there.
+SUFFIX1585_BIN := run_1585_staged_ssid_tests
+SUFFIX1585_FN := gen_1585_fn.h
+$(SUFFIX1585_BIN): test_1585_staged_ssid_survives_retry.c test_framework.h $(WIFI_MGR_SRC) $(RECIPES)
+	@sed -n "/^static void ApplyDefaultSuffixAndDeviceName(.*{ *\r*$$/,/^}/p" $(WIFI_MGR_SRC) | tr -d '\r' > $(SUFFIX1585_FN); \
+	 test "`grep -c '^}' $(SUFFIX1585_FN)`" = 1 \
+	 || { echo "ERROR: #1585 -- could not splice ApplyDefaultSuffixAndDeviceName out of $(WIFI_MGR_SRC)"; \
+	      rm -f $(SUFFIX1585_FN); exit 1; }
+	@# Pin: the sync must still be called on every INIT and every REINIT --
+	@# the retry path is the one #1585 is about.  If a call site moves, this
+	@# test no longer models where the function runs; re-check the property.
+	@test "`grep -c '^ *ApplyDefaultSuffixAndDeviceName(pInstance);' $(WIFI_MGR_SRC)`" = 2 \
+	 || { echo "ERROR: #1585 -- expected exactly 2 call sites (INIT and REINIT) of"; \
+	      echo "       ApplyDefaultSuffixAndDeviceName in $(WIFI_MGR_SRC)."; exit 1; }
+	$(CC) $(CFLAGS) -o $@ test_1585_staged_ssid_survives_retry.c
+
 # #1182: SetEventFlag / ResetEventFlag / ResetEventFlagsExcept are spliced
 # VERBATIM out of wifi_manager.c and run against a recording critical-section
 # stub. ResetEventFlagsExcept does not exist on a tree without the fix, so the
@@ -2205,6 +2248,172 @@ $(EVTFLAG1182_BIN): test_1182_event_flag_atomic.c test_framework.h $(WIFI_MGR_SR
 	 test "`grep -c 'WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING' $(EVTFLAG1182_FLAGS)`" -ge 1 \
 	 || { echo "ERROR: #1182 -- could not splice the flag enum out of $(WIFI_MGR_SRC)"; exit 1; }
 	$(CC) $(CFLAGS) -o $@ test_1182_event_flag_atomic.c
+
+# #1583: a STA connect that FAILS inside the APPLY teardown window must still
+# be retried. StaEventCallback, ArmApplyTeardownDeadline,
+# IsWithinApplyTeardownWindow and GetEventFlagStatus are spliced VERBATIM
+# out of wifi_manager.c. The ERROR handler retries only when
+# IsWithinApplyTeardownWindow() is false -- the pin below holds that branch
+# -- so the test asks the callback the deciding question: is the window
+# still open after it ran? The WINC error codes and the 1 kHz tick the test
+# assumes are pinned against their headers.
+APPLY1583_BIN := run_1583_apply_connect_fail_tests
+APPLY1583_FNS := gen_1583_fns.h
+APPLY1583_FLAGS := gen_1583_flags.h
+APPLY1583_WIN := gen_1583_window_ms.h
+APPLY1583_M2M := ../../firmware/src/config/default/driver/winc/include/drv/driver/m2m_types.h
+APPLY1583_WDRV := ../../firmware/src/config/default/driver/winc/include/wdrv_winc_common.h
+APPLY1583_RTOS := ../../firmware/src/config/default/FreeRTOSConfig.h
+MDNS_SRC_1583 := ../../firmware/src/services/wifi_services/mdns_responder.c
+$(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_MGR_SRC) \
+                  $(APPLY1583_M2M) $(APPLY1583_WDRV) $(APPLY1583_RTOS) $(MDNS_SRC_1583) $(RECIPES)
+	@tr -d '\r' < $(APPLY1583_M2M) | tr -s ' \t' ' ' | grep -qF 'M2M_ERR_SCAN_FAIL = ((uint8_t)1),' \
+	  && tr -d '\r' < $(APPLY1583_M2M) | sed -n '/M2M_ERR_SCAN_FAIL = /,/M2M_ERR_CONN_INPROGRESS/p' \
+	     | grep -oE 'M2M_ERR_[A-Z_]+' | tr '\n' ' ' \
+	     | grep -qx 'M2M_ERR_SCAN_FAIL M2M_ERR_JOIN_FAIL M2M_ERR_AUTH_FAIL M2M_ERR_ASSOC_FAIL M2M_ERR_CONN_INPROGRESS ' \
+	  && grep -q 'WDRV_WINC_CONN_ERROR_SCAN .*= M2M_ERR_SCAN_FAIL' $(APPLY1583_WDRV) \
+	  && grep -q 'WDRV_WINC_CONN_ERROR_INPROGRESS .*= M2M_ERR_CONN_INPROGRESS' $(APPLY1583_WDRV) \
+	  && grep -qE '#define configTICK_RATE_HZ +\( \( TickType_t \) 1000 \)' $(APPLY1583_RTOS) \
+	  || { echo "ERROR: #1583 -- the WINC connect error codes (m2m_types.h /"; \
+	       echo "       wdrv_winc_common.h) or the 1 kHz tick changed. The test models"; \
+	       echo "       them; re-derive it first."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_ERROR: case WIFI_MANAGER_EVENT_LINK_ERROR: { static bool errorLogged = false;' \
+	 && printf '%s' "$$pp" | grep -qF 'if (IsApplyTeardownCascadeError(event)) { LOG_I("WiFi event ERROR during APPLY teardown\r\n"); returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED; break; }' \
+	 || { echo "ERROR: #1583 -- the ERROR handler no longer handles ERROR and LINK_ERROR"; \
+	      echo "       together, or no longer decides its retry by"; \
+	      echo "       IsApplyTeardownCascadeError(event) alone. This test models that"; \
+	      echo "       decision as 'retried iff that helper is false'. Re-derive it."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null`; \
+	 sk=`printf '%s\n' "$$pp" | awk 'index($$0, "static void SocketEventCallback(SOCKET socket,") == 1 { p = 1 } p { print } p && /^}/ { p = 0 }'`; \
+	 all=`printf '%s' "$$pp" | grep -o 'SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR)' | wc -l`; \
+	 sock=`printf '%s' "$$sk" | grep -o 'SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR)' | wc -l`; \
+	 test "$$all" = 4 && test "$$sock" = 3 \
+	 || { echo "ERROR: #1583 r2 -- LINK_ERROR, the only ERROR the APPLY teardown window"; \
+	      echo "       may drop, is sent from $$all place(s), $$sock in SocketEventCallback."; \
+	      echo "       Expected exactly 4: the 3 socket-event failures and the ERROR a"; \
+	      echo "       non-teardown disconnect queues. A synchronous failure (INIT, a"; \
+	      echo "       restart path) must send a plain ERROR, which is never dropped."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 printf '%s' "$$pp" | grep -qF 'InvalidateStaLinkStateForDisconnect(event); CloseUdpSocket(&pInstance->udpServerSocket);' \
+	 && printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_STA_DISCONNECTED: case WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED: returnStatus' \
+	 && printf '%s' "$$pp" | grep -qF 'if (WIFI_MANAGER_EVENT_STA_TEARDOWN_DISCONNECTED == event) { break; } SendEvent(WIFI_MANAGER_EVENT_LINK_ERROR); break;' \
+	 || { echo "ERROR: #1583 -- the STA_DISCONNECTED handler no longer queues its ERROR"; \
+	      echo "       for STA_DISCONNECTED only. This test models a teardown-classified"; \
+	      echo "       disconnect as queuing NO ERROR. Re-derive it."; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 mp=`$(CC) -fpreprocessed -E $(MDNS_SRC_1583) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 printf '%s' "$$pp" | grep -qF 'mid.ipAddr = pInstance->pWifiSettings->ipAddr.Val;' \
+	 && printf '%s' "$$mp" | grep -qF 'if (gMdns.id.ipAddr == 0u) { return false; }' \
+	 && printf '%s' "$$mp" | grep -qF 'void mdns_responder_UpdateIp(uint32_t ipAddrNetworkOrder) { gMdns.id.ipAddr = ipAddrNetworkOrder; }' \
+	 || { echo "ERROR: #1583 -- mDNS no longer starts from the settings address, stays"; \
+	      echo "       silent while it is 0, and takes the lease from DhcpEventCallback."; \
+	      echo "       The test models those three. Re-derive it."; exit 1; }
+	@sed -n '/enum app_eventFlag {/,/} wifi_manager_stateFlag_t;/p' $(WIFI_MGR_SRC) \
+	   | tr -d '\r' | sed '$$d' > $(APPLY1583_FLAGS); \
+	 test "`grep -c 'WIFI_MANAGER_STATE_FLAG_STA_STARTED' $(APPLY1583_FLAGS)`" -ge 1 \
+	 || { echo "ERROR: #1583 -- could not splice the flag enum out of $(WIFI_MGR_SRC)"; exit 1; }
+	@tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WIFI_APPLY_TEARDOWN_WINDOW_MS [0-9]+u' > $(APPLY1583_WIN); \
+	 test "`wc -l < $(APPLY1583_WIN)`" = 1 \
+	 || { echo "ERROR: #1583 -- could not find WIFI_APPLY_TEARDOWN_WINDOW_MS"; exit 1; }
+	@printf '#ifndef portTICK_PERIOD_MS\n#define portTICK_PERIOD_MS 1u /* the 1 kHz tick, pinned above */\n#endif\n' > $(APPLY1583_FNS); \
+	 tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'prev == "typedef struct {" && $$0 == "    uint32_t disconnects;" { p = 1; n++; print prev } \
+	          p && index($$0, "static void StaLinkNoteAttempt(void) {") == 1 { skip = 1 } \
+	          p && !skip { print } \
+	          p && skip && /^}/ { skip = 0 } \
+	          p && done_close && /^}/ { p = 0 } \
+	          p && index($$0, "static bool StaLinkEpisodeClose(") == 1 { done_close = 1 } \
+	          { prev = $$0 } END { if (n != 1) exit 3 }' >> $(APPLY1583_FNS) \
+	   && grep -q 'static bool StaLinkEpisodeClose(' $(APPLY1583_FNS) \
+	   && grep -q 'static void StaLinkEpisodeAbandon(void) {' $(APPLY1583_FNS) \
+	   && [ "`tail -1 $(APPLY1583_FNS)`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice the STA link-episode block out of $(WIFI_MGR_SRC)"; exit 1; }; \
+	 for f in 'static uint8_t __attribute__((unused)) GetEventFlagStatus(wifi_manager_stateFlag_t eventFlagState, uint16_t flag) {' \
+	          'static inline void ArmApplyTeardownDeadline(void) {' \
+	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
+	          'static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {' \
+	          'static bool IsApplyTeardownCascadeError(uint16_t event) {' \
+	          'static void InvalidateStaLinkState(void) {' \
+	          'static void InvalidateStaLinkStateForDisconnect(uint16_t event) {' \
+	          'static void StaEventCallback(DRV_HANDLE handle,' \
+	          'static void DhcpEventCallback(DRV_HANDLE handle, uint32_t ipAddress) {'; do \
+	   tr -d '\r' < $(WIFI_MGR_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	     > $(APPLY1583_FNS).part \
+	   && last=`tail -1 $(APPLY1583_FNS).part` && [ "$$last" = "}" ] \
+	   || { echo "ERROR: #1583 -- could not splice exactly one '$$f' out of $(WIFI_MGR_SRC)."; \
+	        rm -f $(APPLY1583_FNS) $(APPLY1583_FNS).part; exit 1; }; \
+	   cat $(APPLY1583_FNS).part >> $(APPLY1583_FNS); \
+	 done; rm -f $(APPLY1583_FNS).part
+	$(CC) $(CFLAGS) -I. -o $@ test_1583_apply_connect_fail_retry.c
+
+# #1580 (option B): STATS:CLEar during an OPEN STA link-loss episode re-counts
+# it (Disconnects=1, its attempts so far, start tick kept), so Reconnects never
+# exceeds Disconnects. sta_link_state_t through StaLinkEpisodeClose, and the
+# two public stats functions, are spliced VERBATIM out of wifi_manager.c; the
+# public stats struct out of wifi_manager.h.
+CLEAR1580_BIN := run_1580_clear_mid_episode_tests
+CLEAR1580_FNS := gen_1580_fns.h
+WIFI_MGR_HDR_1580 := ../../firmware/src/services/wifi_services/wifi_manager.h
+$(CLEAR1580_BIN): test_1580_clear_mid_episode.c test_framework.h $(WIFI_MGR_SRC) $(WIFI_MGR_HDR_1580) $(RECIPES)
+	@printf '#ifndef portTICK_PERIOD_MS\n#define portTICK_PERIOD_MS 1u\n#endif\n' > $(CLEAR1580_FNS); \
+	 tr -d '\r' < $(WIFI_MGR_HDR_1580) \
+	   | awk '$$0 == "    typedef struct {" { buf = $$0; next } \
+	          buf != "" && index($$0, "        uint32_t disconnects;") == 1 { p = 1; n++; print buf } \
+	          { buf = "" } \
+	          p { print } p && index($$0, "} wifi_manager_sta_link_stats_t;") > 0 { p = 0 } \
+	          END { if (n != 1) exit 3 }' >> $(CLEAR1580_FNS) \
+	   && grep -q '} wifi_manager_sta_link_stats_t;' $(CLEAR1580_FNS) \
+	   || { echo "ERROR: #1580 -- could not splice wifi_manager_sta_link_stats_t out of $(WIFI_MGR_HDR_1580)"; \
+	        rm -f $(CLEAR1580_FNS); exit 1; }; \
+	 tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'prev == "typedef struct {" && $$0 == "    uint32_t disconnects;" { p = 1; n++; print prev } \
+	          p { print } \
+	          p && done_close && /^}/ { p = 0 } \
+	          p && index($$0, "static bool StaLinkEpisodeClose(") == 1 { done_close = 1 } \
+	          { prev = $$0 } END { if (n != 1) exit 3 }' >> $(CLEAR1580_FNS) \
+	   && grep -q 'static void StaLinkNoteAttempt(void) {' $(CLEAR1580_FNS) \
+	   && [ "`tail -1 $(CLEAR1580_FNS)`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice the STA link-episode block out of $(WIFI_MGR_SRC)"; \
+	        rm -f $(CLEAR1580_FNS); exit 1; }; \
+	 for f in 'void wifi_manager_GetStaLinkStats(wifi_manager_sta_link_stats_t *out) {' \
+	          'void wifi_manager_ClearStaLinkStats(void) {'; do \
+	   tr -d '\r' < $(WIFI_MGR_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	     > $(CLEAR1580_FNS).part \
+	   && [ "`tail -1 $(CLEAR1580_FNS).part`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice exactly one '$$f' out of $(WIFI_MGR_SRC)."; \
+	        rm -f $(CLEAR1580_FNS) $(CLEAR1580_FNS).part; exit 1; }; \
+	   cat $(CLEAR1580_FNS).part >> $(CLEAR1580_FNS); \
+	 done; rm -f $(CLEAR1580_FNS).part
+	$(CC) $(CFLAGS) -I. -o $@ test_1580_clear_mid_episode.c
+
+# #1580 r2: an episode opens only when an ESTABLISHED link (one holding a DHCP
+# lease) is lost, and closes at the next lease; a handshake the WINC reports
+# CONNECTED for and then fails (#467) counts nothing. Driven through the real
+# StaEventCallback and DhcpEventCallback: the test includes the #1583 test
+# (its stubs, and the headers its rule splices out of wifi_manager.c, which
+# carry both callbacks and the episode block), so it is built after it.
+LINK1580_BIN := run_1580_link_established_tests
+$(LINK1580_BIN): test_1580_link_established.c test_1583_apply_connect_fail_retry.c test_framework.h $(APPLY1583_BIN)
+	$(CC) $(CFLAGS) -I. -o $@ test_1580_link_established.c
+
+# #1580 r2: a settings update whose REINIT enqueue fails returns false with no
+# state changed, so it must not abandon the open link-loss episode. The real
+# wifi_manager_UpdateNetworkSettings is spliced verbatim; the episode block
+# comes from the #1580 clear rule's header, so that rule runs first.
+UPDATE1580_BIN := run_1580_update_rollback_tests
+UPDATE1580_FN := gen_1580_update.h
+$(UPDATE1580_BIN): test_1580_update_rollback.c test_framework.h $(WIFI_MGR_SRC) $(CLEAR1580_BIN)
+	@tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'index($$0, "bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	   > $(UPDATE1580_FN) \
+	   && grep -q 'StaLinkEpisodeAbandon();' $(UPDATE1580_FN) \
+	   && [ "`tail -1 $(UPDATE1580_FN)`" = "}" ] \
+	   || { echo "ERROR: #1580 -- could not splice wifi_manager_UpdateNetworkSettings (with its abandon) out of $(WIFI_MGR_SRC)"; \
+	        rm -f $(UPDATE1580_FN); exit 1; }
+	$(CC) $(CFLAGS) -I. -o $@ test_1580_update_rollback.c
 
 $(BIN): test_circularbuffer.c test_framework.h stubs/Logger.h stubs/osal/osal.h $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h $(RECIPES)
 	cp $(FW_UTIL)/CircularBuffer.c $(UUT)
@@ -2277,6 +2486,50 @@ $(STALL1492_BIN): test_1492_stall_clock.c test_framework.h $(STALL1492_SRC) $(RE
 	       echo "       reworded or left column 0."; \
 	       rm -f $(STALL1492_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(STALL1492_BIN) test_1492_stall_clock.c
+
+# #1021: a packet larger than a ring's total capacity is given up at once and
+# counted; one that fits later waits. The REAL helpers, and the REAL part of
+# streaming_Task() from the sizing of a batch to the end of its output writes,
+# against the REAL CircularBuffer.c. UNDELIV1021_SRC is overridable for mutants.
+UNDELIV1021_BIN := run_1021_tests
+UNDELIV1021_GEN := gen_1021_defs.h gen_1021_funcs.h gen_1021_batch.h CircularBuffer_1021_uut.c
+UNDELIV1021_SRC ?= $(STREAMING_SRC)
+UNDELIV1021_CFG := ../../firmware/src/state/runtime/StreamingRuntimeConfig.h
+$(UNDELIV1021_BIN): test_1021_undeliverable_batch.c test_framework.h splice_c_funcs.py \
+                    $(UNDELIV1021_SRC) $(UNDELIV1021_CFG) \
+                    $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
+                    stubs/Logger.h stubs/osal/osal.h $(RECIPES)
+	@for n in STREAM_WRITE_TIMEOUT_MS STREAM_WRITE_RETURN_TIMEOUT STREAM_WRITE_RETURN_STOPPED \
+	          STREAMING_BATCH_MAX STREAMING_BATCH_MIN_ROOM PKT_FATE_NONE PKT_FATE_WRITTEN \
+	          PKT_FATE_DROPPED QUES_BIT_USB_OVERFLOW QUES_BIT_WIFI_OVERFLOW \
+	          QUES_BIT_SD_OVERFLOW QUES_BIT_ENCODER_FAIL; do \
+	   test "`tr -d '\r' < $(UNDELIV1021_SRC) | grep -c "^#define $$n "`" = 1 \
+	     || { echo "ERROR: #1021: $$n is not defined exactly once in $(UNDELIV1021_SRC)" >&2; exit 1; }; \
+	   tr -d '\r' < $(UNDELIV1021_SRC) | grep "^#define $$n "; \
+	 done > gen_1021_defs.h
+	@grep -q '^typedef size_t (\*StreamWriteFn)(const char\* buf, size_t len);' $(UNDELIV1021_SRC) \
+	  && tr -d '\r' < $(UNDELIV1021_SRC) | grep '^typedef size_t (\*StreamWriteFn)' >> gen_1021_defs.h \
+	  && tr -d '\r' < $(UNDELIV1021_CFG) | sed -n '/typedef enum eStreamingInterface/,/} StreamingInterface;/p' \
+	       >> gen_1021_defs.h \
+	  && grep -q '} StreamingInterface;' gen_1021_defs.h \
+	  || { echo "ERROR: #1021: StreamWriteFn or StreamingInterface not found" >&2; \
+	       rm -f gen_1021_defs.h; exit 1; }
+	$(PYTHON) splice_c_funcs.py $(UNDELIV1021_SRC) gen_1021_funcs.h \
+	  Streaming_RingCapacity Streaming_WriteWithRetry Streaming_UsbMayWait
+	@# From the sizing of the batch up to the label after its last write. Both
+	@# ends must be there exactly once, and the write sites in between.
+	@tr -d '\r' < $(UNDELIV1021_SRC) \
+	  | sed -n '/^        size_t batchXportFree = bufferSize;$$/,/^iter_done:$$/p' > gen_1021_batch.h
+	@test "`grep -c 'size_t batchXportFree = bufferSize;' gen_1021_batch.h`" = 1 \
+	   && test "`grep -c '^iter_done:$$' gen_1021_batch.h`" = 1 \
+	   && test "`tail -1 gen_1021_batch.h`" = 'iter_done:' \
+	   && test "`grep -c '= Streaming_WriteWithRetry($$' gen_1021_batch.h`" = 3 \
+	  || { echo "ERROR: #1021: could not splice the batch and its writes out of" >&2; \
+	       echo "       $(UNDELIV1021_SRC). A test of nothing must not pass." >&2; \
+	       rm -f gen_1021_batch.h; exit 1; }
+	@sed -i '$$d' gen_1021_batch.h
+	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1021_uut.c
+	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1021_undeliverable_batch.c CircularBuffer_1021_uut.c
 
 # #1492 r3: a client replaced mid-flush. The REAL flush, ring, close and publish
 # functions, with the accept injected at every ordered triple of the subject's
@@ -2382,6 +2635,21 @@ check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/H
 	@python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c >/dev/null \
 	  || { python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
 	@python3 check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
+
+.PHONY: check-1602-init-fault-wiring
+# #1602: MainState's INIT case calls the failed-init escalation before it
+# re-queues INIT, a successful init and wifi_manager_Deinit end the episode,
+# and STATS?/STATS:CLEar carry WincInitFaultResets; CONnected? answers INITFAULT
+# for the whole episode; the WINC:FAULT kind-3 injection sits where a real
+# init fails. The escalation itself is driven for real by $(WIFI881_BIN), the
+# APPLY cancel by $(UPDATE1580_BIN), kind 3's state by $(HIF1592_BIN).
+check-1602-init-fault-wiring: check_1602_init_fault_wiring.py \
+                              $(WIFI_MGR_SRC) ../../firmware/src/services/SCPI/SCPIInterface.c \
+                              ../../firmware/src/services/SCPI/SCPILAN.c \
+                              ../../firmware/src/config/default/driver/winc/drv/driver/nmdrv.c
+	@python3 check_1602_init_fault_wiring.py --self-test >/dev/null \
+	  || { python3 check_1602_init_fault_wiring.py --self-test; exit 1; }
+	@python3 check_1602_init_fault_wiring.py
 
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
@@ -9276,6 +9544,18 @@ $(HIF881SPI_BIN): test_881_spi_socket.c test_framework.h $(HIF881SPI_SRC) \
                   stubs/hif_881_spi/wdrv_winc_common.h stubs/hif_881_spi/wdrv_winc_spi.h
 	$(CC) $(CFLAGS) -Istubs/hif_881_spi $(HIF881_INC) -I$(HIF881_DIR)/drv/socket -o $@ test_881_spi_socket.c
 
+# #1592: the WINC TX buffer handshake (hif_send) through the same real HIF,
+# bus and SPI layers, against a fake WINC with a pool of TX buffers: a lost
+# SPI response must never make the host ask for, or hand back, a buffer twice.
+HIF1592_BIN := run_1592_tests
+$(HIF1592_BIN): test_1592_hif_send_grant.c test_framework.h \
+                $(addprefix ../../firmware/src/config/default/driver/winc/drv/,driver/m2m_hif.c driver/nmbus.c driver/nmspi.c) \
+                ../../firmware/src/Util/TestHooks.h stubs/hif_881/Util/TestHooks.h \
+                stubs/hif_881/osal/osal.h stubs/hif_881/Util/Logger.h stubs/hif_881/definitions.h \
+                stubs/hif_881_spi/wdrv_winc_common.h stubs/hif_881_spi/wdrv_winc_spi.h
+	$(CC) $(CFLAGS) -Istubs/hif_881_spi $(HIF881_INC) -o $@ test_1592_hif_send_grant.c
+	$(CC) $(CFLAGS) -DDAQIFI_HOOK_WINC_FAULT=0 -Istubs/hif_881_spi $(HIF881_INC) -o $@_nohook test_1592_hif_send_grant.c
+
 # fw#1410: the REAL socket.c accept handler leaves a reused entry able to arm a
 # recv() (see the ADMIT1410 comment above).
 RECVPEND1410_BIN := run_1410_recv_pending_tests
@@ -9293,14 +9573,21 @@ $(RECVPEND1410_BIN): test_1410_accept_recv_pending.c test_framework.h $(HIF881_D
 # build fails: a test that compiles against nothing must not pass.
 WIFI881_BIN := run_881_wifi_tests
 WIFI881_GEN := gen_881_wifi_reset.h
+WIFI881_DEFS := gen_881_wifi_defs.h
 IPERF2_SRC  := ../../firmware/src/services/wifi_services/iperf2/iperf2.c
-WIFI881_FNS := 'static bool ArmHardResetLocked(void) {' \
+WIFI881_FNS := 'static bool ArmHardResetForLocked(uint32_t delayMs) {' \
+               'static bool ArmHardResetLocked(void) {' \
+               'static void WincInitFaultEpisodeEndLocked(void) {' \
+               'static bool MaybeResetWincForInitFault(void) {' \
+               'static bool StandbyReinitRequestLocked(bool userEnabled) {' \
                'static hard_reset_result_t HardResetImpl(void) {' \
                'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
-               'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {'
+               'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {' \
+               'static void ZeroGrantWindowRestart(void) {' \
+               'static void MaybeResetWincForZeroGrants(void) {'
 IPERF881_FNS := 'static void MaybeAutoReset(void) {' 'void Iperf2_Stop(void) {'
 $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_SRC) $(RECIPES)
-	@rm -f $(WIFI881_GEN); \
+	@rm -f $(WIFI881_GEN) $(WIFI881_DEFS); \
 	 splice() { src=$$1; f=$$2; \
 	   n=`tr -d '\r' < $$src | grep -cxF "$$f"`; \
 	   test "$$n" = 1 || { echo "ERROR: '$$f' found $$n time(s) in"; \
@@ -9314,6 +9601,16 @@ $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_
 	   cat $(WIFI881_GEN).part >> $(WIFI881_GEN); }; \
 	 for f in $(WIFI881_FNS); do splice $(WIFI_MGR_SRC) "$$f" || exit 1; done; \
 	 for f in $(IPERF881_FNS); do splice $(IPERF2_SRC) "$$f" || exit 1; done; \
+	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_ZERO_GRANT_[A-Z_]+ '`; \
+	 test "$$n" = 6 || { echo "ERROR: the six #1592 WINC_ZERO_GRANT_* defines"; \
+	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly six."; \
+	   rm -f $(WIFI881_GEN) $(WIFI881_GEN).part; exit 1; }; \
+	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_ZERO_GRANT_[A-Z_]+ ' > $(WIFI881_DEFS); \
+	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_INIT_FAULT_BACKOFF_M[AI][XN]_MS '`; \
+	 test "$$n" = 2 || { echo "ERROR: the two #1602 WINC_INIT_FAULT_BACKOFF_* defines"; \
+	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly two."; \
+	   rm -f $(WIFI881_GEN) $(WIFI881_DEFS) $(WIFI881_GEN).part; exit 1; }; \
+	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_INIT_FAULT_BACKOFF_M[AI][XN]_MS ' >> $(WIFI881_DEFS); \
 	 rm -f $(WIFI881_GEN).part
 	$(CC) $(CFLAGS) -o $@ test_881_wifi_reset.c
 
@@ -9392,6 +9689,68 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	        echo "       (cap line '$$cap', pool-free line '$$pool')."; exit 1; }
 	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB -I$(PBMASK62_NANOPB) $(INCLUDES) -o $@ \
 	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
+	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
+
+# #1567: PB streaming pairs each digital value with its own tick's analog
+# message, also after a backlog. The REAL Nanopb_EncodeStreamingFast and its
+# helpers (encode_streaming_fields, encode_streaming_msg_delimited,
+# encode_dio_standalone), and the STREAMING_MSG_MAX_SIZE
+# block, are spliced verbatim out of NanoPB_Encoder.c and linked with the REAL
+# nanopb and generated DaqifiOutMessage.pb.c; the test stubs only the two
+# sample queues, the board configuration and the stats hooks. Each splice must
+# end in '}' (or ')' for the defs) and stay within a sane size, or the build
+# stops rather than compile a fragment.
+#
+# The test MODELS the producer: a tick stamps its analog set and its digital
+# sample with the same trigStamp, the encoder matches them on that, and a tick
+# whose set is not queued queues no digital sample (tickStamp stays 0 until
+# the push succeeds, and DIO.c skips its push on 0) -- the encoder relies on
+# that to never order the two queues by stamp. The greps below pin all of it,
+# so a change to either stamp or to that gate reds the build instead of
+# leaving the test checking a pairing the firmware no longer makes.
+PB1567_BIN := run_1567_tests
+PB1567_STREAMING := ../../firmware/src/services/streaming.c
+PB1567_DIO := ../../firmware/src/HAL/DIO.c
+PB1567_DEFS := gen_1567_defs.h
+PB1567_FNS := gen_1567_fns.h
+
+$(PB1567_BIN): test_1567_pb_dio_pairing.c test_framework.h $(PBMASK62_SRC) \
+               $(PBMASK62_PB) ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
+               $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
+               $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_DIO) $(RECIPES)
+	@grep -qF 'pPublicSampleList->Timestamp = trigStamp;' $(PB1567_STREAMING) \
+	  && grep -qF 'tickStamp = trigStamp;   /* #1567: the set is queued */' $(PB1567_STREAMING) \
+	  && [ "`tr -d '\r' < $(PB1567_STREAMING) | grep -c 'tickStamp = trigStamp'`" = 1 ] \
+	  && tr -d '\r' < $(PB1567_STREAMING) | grep -B1 -F 'tickStamp = trigStamp;   /* #1567: the set is queued */' | grep -qF '} else {' \
+	  && grep -qF 'streamingSample.Timestamp = tickStamp;' $(PB1567_DIO) \
+	  && grep -qF 'tickStamp != 0u) {' $(PB1567_DIO) \
+	  || { echo "ERROR: #1567 -- the analog set and the digital sample of a tick are no"; \
+	       echo "       longer both stamped with that tick's trigStamp (streaming.c:"; \
+	       echo "       'pPublicSampleList->Timestamp = trigStamp;' and 'tickStamp ="; \
+	       echo "       trigStamp;' once, in the queued-set branch; DIO.c:"; \
+	       echo "       'streamingSample.Timestamp = tickStamp;' and no push on 0)."; \
+	       echo "       test_1567_pb_dio_pairing.c models exactly that, and the PB"; \
+	       echo "       encoder pairs the two by it. Re-derive the test first."; \
+	       exit 1; }
+	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PB1567_DEFS)
+	@: > $(PB1567_FNS); \
+	 for f in 'static bool encode_streaming_fields(' 'static size_t encode_streaming_msg_delimited(' 'static bool encode_dio_standalone(' 'size_t Nanopb_EncodeStreamingFast('; do \
+	   tr -d '\r' < $(PBMASK62_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > $(PB1567_FNS).part; \
+	   n=`wc -l < $(PB1567_FNS).part | tr -d ' '`; last=`tail -1 $(PB1567_FNS).part | tr -d '[:space:]'`; \
+	   if [ "$$n" -lt 15 ] || [ "$$n" -gt 400 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1567 -- could not splice '$$f' out of $(PBMASK62_SRC) ($$n line(s), ending in '$$last')."; \
+	     rm -f $(PB1567_FNS) $(PB1567_FNS).part; exit 1; \
+	   fi; \
+	   cat $(PB1567_FNS).part >> $(PB1567_FNS); \
+	 done; rm -f $(PB1567_FNS).part
+	@d=`wc -l < $(PB1567_DEFS) | tr -d ' '`; \
+	 if [ "$$d" -lt 8 ] || [ "$$d" -gt 40 ]; then \
+	   echo "ERROR: #1567 -- the STREAMING_MSG_MAX_SIZE block splice is $$d line(s)."; \
+	   rm -f $(PB1567_DEFS); exit 1; \
+	 fi
+	$(CC) $(CFLAGS) -I. -I../../firmware/src -I../../firmware/src/services/DaqifiPB -I$(PBMASK62_NANOPB) -o $@ \
+	  test_1567_pb_dio_pairing.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
 # #1377 (DIO half): the SD header's digital_port_logged (tag 77). The REAL
@@ -9487,6 +9846,23 @@ $(PWM1544_GEN): gen_1544_pwm.py $(PWM1544_SRCS) $(RECIPES)
 $(PWM1544_BIN): test_1544_pwm_duty.c $(PWM1544_GEN) ../../firmware/src/HAL/DioPwmMath.h $(RECIPES)
 	$(CC) $(CFLAGS) -I. -I../../firmware/src -o $@ test_1544_pwm_duty.c
 
+# #1547: PWM off drives an output pin at once and leaves an input floating. The
+# real PWM on/off path, cut out of its files, against a model of one terminal,
+# plus mutants of the PWM-off branch (each must fail, the control must pass).
+PWMOFF1547_BIN := run_1547_pwm_off_tests
+PWMOFF1547_GEN := gen_1547_pwm_off.h
+PWMOFF1547_SRCS := ../../firmware/src/HAL/DIO.c ../../firmware/src/services/SCPI/SCPIDIO.c
+
+$(PWMOFF1547_GEN): gen_1547_pwm_off.py $(PWMOFF1547_SRCS) $(RECIPES)
+	python3 gen_1547_pwm_off.py $(PWMOFF1547_SRCS) > $@ || { rm -f $@; exit 1; }
+
+$(PWMOFF1547_BIN): test_1547_pwm_off.c $(PWMOFF1547_GEN) $(RECIPES)
+	$(CC) $(CFLAGS) -I. -o $@ test_1547_pwm_off.c
+
+.PHONY: check-1547-pwm-off-mutants
+check-1547-pwm-off-mutants: check_1547_mutants.py gen_1547_pwm_off.py test_1547_pwm_off.c $(PWMOFF1547_SRCS) $(RECIPES)
+	@CC="$(CC)" python3 check_1547_mutants.py
+
 .PHONY: check-1377-dio-wiring
 check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
 	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
@@ -9499,24 +9875,36 @@ check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/stre
 check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_framework.h ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c $(RECIPES)
 	@CC="$(CC)" python3 check_1561_port_write.py
 
-run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+# #1626: GPIO_Initialize() must leave every DIO terminal output buffer disabled.
+# Reads the DIO table, plib_gpio.c, the MCC core.yml and the bootloader's
+# port setup, then requires its mutants to fail.
+.PHONY: check-1626-dio-enable-latch
+check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml $(RECIPES)
+	@python3 check_1626_dio_enable_boot_latch.py
+
+run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
+     $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1526-sd-only-waits check-1526-backlog-encoders $(STALL1492_BIN) $(SESSION1492_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1526-sd-only-waits check-1526-backlog-encoders $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
+	./$(PWMOFF1547_BIN)
 	./$(STALL1492_BIN)
 	./$(SESSION1492_BIN)
+	./$(UNDELIV1021_BIN)
 	./$(POWERSET1481_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
+	./$(HIF1592_BIN)
+	./$(HIF1592_BIN)_nohook
 	./$(WIFI881_BIN)
 	./$(SDLEAF1187_BIN)
 	./$(CRASH1190_BIN)
@@ -9544,6 +9932,11 @@ run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEA
 	./$(DIO1377_BIN)
 	./$(APSTA1060_BIN)
 	./$(EVTFLAG1182_BIN)
+	./$(APPLY1583_BIN)
+	./$(CLEAR1580_BIN)
+	./$(LINK1580_BIN)
+	./$(UPDATE1580_BIN)
+	./$(SUFFIX1585_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
 	./$(SUMBUDGET_BIN)
@@ -9612,6 +10005,7 @@ run: $(JSONFMT1550_BIN) check-1561-port-write $(PWM1544_BIN) $(SEQ908_BIN) $(TEA
 	./$(GROW1349_BIN)
 	./$(SWAP1390_BIN)
 	./$(STANDBY1353_BIN)
+	./$(IFACE1536_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
@@ -10218,14 +10612,16 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
-	rm -f $(PWM1544_BIN) $(PWM1544_GEN)
+	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
+	rm -f $(IFACE1536_BIN)
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
-	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(WIFI881_BIN) $(WIFI881_GEN)
+	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN) $(WIFI881_DEFS)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
 	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
@@ -10241,12 +10637,12 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(CLEAR1580_BIN) $(CLEAR1580_FNS) $(LINK1580_BIN) $(UPDATE1580_BIN) $(UPDATE1580_FN) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
@@ -10450,6 +10846,34 @@ check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
 	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS); exit 1; }
 	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants >/dev/null \
 	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants; exit 1; }
+
+# #1569: a JSON client gets every sample set, also after a backlog. The REAL
+# Json_Encode and its helpers are taken verbatim (only the switch cases for
+# fields streaming never asks for are cut, and the check verifies both halves
+# of that), driven by streaming.c's own batch-loop constants, and the output is
+# parsed as a stream of JSON objects with every repeated key reported. The
+# self-test's first mutant is main's behaviour (every queued sample set into
+# one object), so the check is known to fail on it.
+.PHONY: check-1569-json-backlog
+check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c \
+                         ../../firmware/src/services/streaming.c \
+                         ../../firmware/src/Util/StreamingBufferPool.h \
+                         ../../firmware/src/state/board/DIOConfig.h $(RECIPES)
+	@python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c >/dev/null \
+	  || { python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c; exit 1; }
+	@python3 check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c
+
+# #1569 (A): the 1-channel JSON-over-USB cap with the digital port on is 70 % of
+# the 8602 Hz additive cap, derived from the same 93001 ns period. The REAL
+# Streaming_TransportMaxFreq and its two constants are taken verbatim from
+# streaming.h and run over every interface/encoding/variant; the call site in
+# streaming.c is pinned to pass the DIO global-enable flag. The first mutant is
+# main's function.
+.PHONY: check-1569-dio-json-cap
+check-1569-dio-json-cap: check_1569_dio_json_cap.py ../../firmware/src/services/streaming.h \
+                         ../../firmware/src/services/streaming.c \
+                         ../../firmware/src/Util/StreamingBufferPool.h $(RECIPES)
+	@CC="$(CC)" python3 check_1569_dio_json_cap.py
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \

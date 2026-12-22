@@ -87,6 +87,7 @@ configuration sets any of the switches below.
 | `DAQIFI_HOOK_FORCE_5V5` | `SYSTem:FORce5V5POWer:STATe` |
 | `DAQIFI_HOOK_BQ_DPDM` | `SYSTem:POWer:BQ:DPDM` |
 | `DAQIFI_HOOK_BQ_ILIM` | `SYSTem:POWer:BQ:ILIM` |
+| `DAQIFI_HOOK_WINC_FAULT` | `SYSTem:DIAGnostic:WINC:FAULT` (#1592) |
 
 - **Values.** 1 (in the image, the default) or 0 (left out). Anything else does
   not compile. A removed command answers `-113`, like any unregistered one, and
@@ -94,7 +95,7 @@ configuration sets any of the switches below.
 - **To leave one out of a release**, set it to 0 in the compiler's preprocessor
   macros for that configuration (or in `TestHooks.h`), and build clean. Then run
   `test_1486_hooks_off.py <port> --expect-hooks-off` from the test suite on the
-  image. It expects ALL six families gone; with fewer off it names the ones
+  image. It expects ALL seven families gone; with fewer off it names the ones
   still present.
 - **What stays.** The test-pattern and benchmark *setters* in `streaming.c` stay
   in every image: `SYSTem:STReam:THRoughput` and the WiFi rate finder use them.
@@ -124,6 +125,7 @@ the USB link, or to what is wired to the board.
 | `POWer:BQ:ILIM` | harmful (inferred) | A low limit may brown out the board, and it stops the automatic input-current limit until a reboot. |
 | `WIFI:IPERF:*` | harmless | Loads the radio. Stopping a run resets the WiFi module. |
 | `STORage:SD:FAILNext` | harmful by design, gated | Injects an SD fault or a pause: USB only, one-shot, cleared at boot, logged. |
+| `DIAGnostic:WINC:FAULT` | harmful by design, gated | Injects WiFi-module faults. Kinds 1 and 2 hit the TX-buffer handshake (#1592): kind 2 leaks buffers until the zero-grant backstop resets the module, so WiFi is down ~20 s. Kind 3 fails the next n module inits (#1602), so WiFi is down until the firmware's reset-and-retry brings it back, at most ~62 s of backoff from a fresh episode (a re-arm while one is still open continues its backoff, up to 60 s per failure). USB only (refused over TCP), at most 1000 injections per arm (5 for kind 3), and logged on every arm and disarm. Kinds 1 and 2 end at any WiFi-module re-initialisation; kind 3 is used up by re-initialisations, one per init. A reboot ends all three. |
 | `STORage:SD:BENCHmark` | harmless | Writes its own scratch file; overwrites no user file. |
 | `STReam:THRoughput` | harmless | Bounded synthetic run; restores the settings it changes. Clears the previous session's statistics. |
 | `LOG:TEST` | harmless | Adds log entries. Its crash branch is a separate compile-time switch (`CRASH_RECORD_TEST_HOOK`) that is never defined in a shipped build. |
@@ -133,3 +135,9 @@ the USB link, or to what is wired to the board.
 The six families classed harmful without a gate of their own are the six with a
 switch. Whether any of them should be off in a release, or get a stronger
 runtime gate instead, is not decided yet (#1486 step 2).
+
+The seventh switch, `DAQIFI_HOOK_WINC_FAULT`, guards a hook that is harmful
+but gated. **It ships in release images for now, on the strength of that
+runtime gate** (operator decision for #1592, 2026-12-21). The operator's
+direction is that hooks like this belong in development builds only, so this
+default is to be revisited with the rest under #1486 step 2.

@@ -220,6 +220,21 @@ the queue behind it overflowed and the visible loss was mostly
 is now dropped immediately and the counters reflect only it. **Remedy:** raise
 the named interface's buffer, or lower `SYSTem:MEMory:ENCoder:BUFfer` below it.
 
+**Protobuf no longer builds such a packet (#1568, protobuf part).** The
+protobuf encode is bounded by the smallest active ring's capacity whenever that
+capacity is at least `STREAMING_BATCH_MIN_ROOM` (1,024 B) and below the room
+it would otherwise get, so a protobuf backlog is cut at whole messages and the
+rest stays queued for the next wake rather than being dropped whole. The
+full-buffer first encode is kept for **CSV and JSON**, whose "this row fits no
+buffer" test needs it; for them the paragraph above still applies, and #1568
+stays open on them. A session that **streams the digital port** is bounded
+like any other: the fast path pairs each digital sample by stamp (#1567), so a
+backlog cut over several calls keeps every pair. The full buffer is kept for a
+session that **writes the SD ring** (SD, USB+SD, or SD logging beside USB): the SD manager drains whole
+512 B sectors only, and an iteration that finds under 128 B free in the SD ring
+sheds its batch, so splitting a backlog that one write used to hold could strand
+a sub-sector tail or shed the remainder. #1568 stays open there too.
+
 **Thread safety:** `TotalSamplesStreamed`, `TotalBytesStreamed`, and `TimerISRCalls` are 64-bit counters (safe for million-year sessions). The first two are protected by `taskENTER_CRITICAL`/`taskEXIT_CRITICAL` on each increment and during snapshot reads. Drop counters remain 32-bit (atomic on PIC32MZ). `TimerISRCalls` lives in a separate `static volatile uint64_t gTimerISRCalls` global, incremented in true ISR context (TIMER_5 — the 32-bit TMR4/5 streaming-timer pair's vector, priority 3, ≤ max-syscall 4) by a single writer (no critical section needed because same-source can't preempt itself); the snapshot read uses `taskENTER_CRITICAL` which raises the syscall priority above the kernel-managed ISR threshold and blocks the timer, making the non-atomic 64-bit read coherent.
 
 **Session-end logging:** When streaming stops, if any data was lost during the session, a `LOG_E` summary is automatically written. Retrieve via `SYST:LOG?`.
@@ -365,6 +380,19 @@ replaces. Every other JSON config (2–5 pure-T1 channels, any OBDiag-on
 config) still keeps the #563 law via the shared `else`, unmeasured at
 precision 4 and tracked as follow-ups; so is JSON at precisions 5–10, and
 JSON on NQ2/NQ3.
+**The digital port is a cap input for exactly one cell (#1569).** With
+`DIO:PORt:ENAble 1`, JSON writes each digital sample as an object of its own
+beside each sample set's, so a steady stream carries two objects per tick, and a
+single NQ1 channel over USB is capped at 70 % of 8602 Hz. On the shipped encoder
+6021 Hz fits and so did 6451 Hz (characterisation only; 80 % was not tried).
+70 % was set on an earlier encoder version that failed at 6451 Hz, and the
+operator kept it after the re-fit.
+`TransportMax` therefore takes the port's flag, and the USB/NQ1 JSON single
+becomes `800e6 / (93001 × 100 / 70)` = **6021 Hz** while the port is on —
+derived from the same period as the 8602 branch, so the two cannot drift.
+Every other cell ignores the port: 16 channels were measured to fit at their
+unchanged cap, 2–15 channels and every other interface are unmeasured with the
+port on, and #1577 tracks that no other cap accounts for it.
 `voltagePrecision` gates the **CSV** refit to `<= 4`: 0 is `int_to_str` and
 1..4 emit fewer or equal characters than the precision-4 basis, while 5..10
 emit **more** and were never measured, so they fall through to the #563 law.

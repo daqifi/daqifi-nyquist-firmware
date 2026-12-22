@@ -109,6 +109,15 @@ int8_t nm_write_reg(uint32_t u32Addr, uint32_t u32Val);
  * nm_spi_write_reg_once(). */
 int8_t nm_write_reg_once(uint32_t u32Addr, uint32_t u32Val);
 
+/* #1592 (DAQiFi): what a failed nm_spi_write_reg_no_resend() did. */
+#define NM_SPI_WR_NOT_EXECUTED  1U  /* never sent, or the WINC refused it */
+#define NM_SPI_WR_LANDED        2U  /* sent whole; almost certainly took effect */
+#define NM_SPI_WR_UNKNOWN       3U  /* sent; the WINC's answer says nothing */
+
+/* #1592 (DAQiFi): resend a write only if the WINC did not execute it; see
+ * nm_spi_write_reg_no_resend(). */
+int8_t nm_write_reg_no_resend(uint32_t u32Addr, uint32_t u32Val, uint8_t *pu8Outcome);
+
 /**
 *   @fn     nm_read_block
 *   @brief  Read block of data

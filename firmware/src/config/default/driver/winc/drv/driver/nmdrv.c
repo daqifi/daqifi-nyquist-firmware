@@ -42,6 +42,8 @@ Microchip or any third party.
 #include "spi_flash.h"
 
 #include "nmspi.h"
+#include "m2m_hif.h"          /* #1602: hif_fault_take_init_fail() */
+#include "Util/TestHooks.h"   /* #1602: HOOK_WINC_FAULT() */
 
 /**
 *   @fn     nm_get_firmware_info(tstrM2mRev* M2mRev)
@@ -340,6 +342,17 @@ int8_t nm_drv_init_hold(void)
     ret = chip_reset();
     if (M2M_SUCCESS != ret) {
         goto ERR2;
+    }
+#endif
+#if HOOK_WINC_FAULT()
+    /* #1602: SYSTem:DIAGnostic:WINC:FAULT 3 -- fail this init exactly where a
+     * dead first SPI read fails it: nm_spi_init()'s error, its return code,
+     * and its error path below (ERR1). WDRV_WINC_Tasks then latches the
+     * driver error, the state #1602 recovers from. */
+    if (hif_fault_take_init_fail()) {
+        M2M_ERR("[nmi start]: fail init spi (test hook WINC:FAULT 3)\r\n");
+        ret = M2M_ERR_BUS_FAIL;
+        goto ERR1;
     }
 #endif
     /* Must do this after global reset to set SPI data packet size. */

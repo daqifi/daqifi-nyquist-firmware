@@ -3,6 +3,7 @@
 
 #include "SCPIInterface.h"
 #include "SCPICmdGate.h"
+#include "StreamIfaceChoice.h"  /* #1536: who chose the interface, host-tested */
 #include "ScpiBoundedWrite.h"  /* #1098: pure bounded-write decision, host-tested */
 #include "semphr.h"  // #347: mutex for SysInfoGet static buffer
 
@@ -50,6 +51,7 @@
 #include "SCPIDIO.h"
 #include "SCPILAN.h"
 #include "services/wifi_services/wifi_manager.h"
+#include "driver/winc/include/drv/driver/m2m_hif.h"  /* #1592 hif_fault_arm */
 #include "SCPIStorageSD.h"
 #include "../sd_card_services/sd_card_manager.h"
 
@@ -105,10 +107,11 @@
 #define QUES_TRANSPORT_DOWN (1 << 12)  // Bit 12: all configured transports down >grace (#397 auto-stop)
 #define QUES_SPI_BUS_FAULT  (1 << 13)  // Bit 13: shared SPI4 bus jammed (#589 — suspect SD card)
 #define QUES_ANALOG_LIMIT   (1 << 14)  // Bit 14: an ADC digital-comparator threshold has tripped (#670)
+#define QUES_WINC_NO_BUFFERS (1 << 7)  // Bit 7: the WINC was reset for having no TX buffers (#1592)
 #define QUES_ALL_BITS       (QUES_DATA_LOSS | QUES_USB_OVERFLOW | QUES_WIFI_OVERFLOW | \
                              QUES_SD_OVERFLOW | QUES_ENCODER_FAIL | QUES_TRANSPORT_DOWN | \
                              QUES_SPI_BUS_FAULT | QUES_ANALOG_LIMIT | \
-                             QUES_VOLT_CLIPPED)
+                             QUES_VOLT_CLIPPED | QUES_WINC_NO_BUFFERS)
 
 #define UNUSED(x) (void)(x)
 //
@@ -474,6 +477,10 @@ static scpi_reg_val_t SCPI_ComputeQuesBits(void) {
      * already means 'this measurement is suspect', and it is queryable at any
      * time with STAT:QUES:COND?. */
     if (Streaming_IsClipping()) { bits |= QUES_VOLT_CLIPPED; }
+    /* #1592: derived too. Set from the first WINC reset for want of TX
+     * buffers (WincZeroGrantResets) until STATS:CLEar: WiFi was dead for
+     * seconds, and a client that saw its connection drop can tell why. */
+    if (wifi_manager_GetWincZeroGrantResets() != 0U) { bits |= QUES_WINC_NO_BUFFERS; }
     /* Every QUES_* bit is <= bit 14, so the narrowing to scpi_reg_val_t
      * (uint16_t) cannot drop one. */
     return (scpi_reg_val_t)bits;
@@ -5201,6 +5208,9 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
         taskEXIT_CRITICAL();
         wifi_manager_ClearIpConflicts();  // #1324
     }
+    wifi_manager_ClearStaLinkStats();  // #1580: device health, so CLEar only, never START
+    wifi_manager_ClearWincZeroGrantStats();  // #1592: likewise
+    wifi_manager_ClearWincInitFaultResets();  // #1602: likewise
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
     AInSampleList_PoolResetMaxUsed();
@@ -5557,6 +5567,23 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "WifiListenHardResets=%u\r\n", (unsigned)ws.listenHardResets);
         scpi_printf(context, "WifiIdleClosed=%u\r\n", (unsigned)ws.idleClosed);  // #663/#676
         scpi_printf(context, "WifiIpConflicts=%u\r\n", (unsigned)wifi_manager_GetIpConflicts());  // #1324
+        // #1592: TX buffer grants of address 0, and the WINC resets made for
+        // them (since boot / STATS:CLEar, not stream START).
+        scpi_printf(context, "WincZeroGrants=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrants());
+        scpi_printf(context, "WincZeroGrantResets=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrantResets());
+        // #1602: WINC resets made for a failed WINC init (since boot /
+        // STATS:CLEar, not stream START).
+        scpi_printf(context, "WincInitFaultResets=%lu\r\n", (unsigned long)wifi_manager_GetWincInitFaultResets());
+        {
+            // #1580: STA link-loss episodes (since boot / STATS:CLEar, not
+            // stream START); definitions at wifi_manager_sta_link_stats_t.
+            wifi_manager_sta_link_stats_t ls;
+            wifi_manager_GetStaLinkStats(&ls);
+            scpi_printf(context, "WifiStaDisconnects=%lu\r\n", (unsigned long)ls.disconnects);
+            scpi_printf(context, "WifiStaReconnectAttempts=%lu\r\n", (unsigned long)ls.reconnectAttempts);
+            scpi_printf(context, "WifiStaReconnects=%lu\r\n", (unsigned long)ls.reconnects);
+            scpi_printf(context, "WifiStaLastReconnectMs=%lu\r\n", (unsigned long)ls.lastReconnectMs);
+        }
         // #1428: accepts that adopted a reused held number (#1410), and RECV
         // replies the WINC driver discarded on a session-ID mismatch.
         scpi_printf(context, "WifiAcceptAdopted=%u\r\n", (unsigned)ws.acceptAdopted);
@@ -5935,6 +5962,13 @@ static volatile uint32_t gStreamIfaceSetCount = 0;
  * INSIDE one START's window, which is seconds long (Qodo). */
 static volatile StreamingInterface gStreamIfaceLastSet = StreamingInterface_USB;
 
+/* #1536: ActiveInterface holds a value START picked by itself (see
+ * StreamIfaceChoice.h), not one a SYST:STR:INT named. START's publish and
+ * rollback and the setter write it in the critical section that writes
+ * ActiveInterface, so the two describe one instant. The #759 fallback to USB
+ * needs no write here: it replaces only an SD value, which is never adopted. */
+static volatile bool gStreamIfaceAdopted = false;
+
 /* #861: bumped by every SCPI-issued stop -- both spellings, one body.
  *
  * A stop that lands while ANOTHER transport is inside a START's PRE-ARM window
@@ -6197,8 +6231,30 @@ static void SCPI_UnpublishStartInterface(StreamingRuntimeConfig *cfg,
         gStreamIfaceGen == expectedGen &&
         gStreamIfaceSetCount == expectedSets) {
         cfg->ActiveInterface = original;
+        gStreamIfaceAdopted = StreamIface_AdoptedAfterRestore(original); /* #1536 */
     }
     taskEXIT_CRITICAL();
+}
+
+/* #1536: the interface a START from this connection would stream on now.
+ * `stored` (may be NULL) receives the value it was decided from. */
+static StreamingInterface SCPI_ResolveStartInterface(scpi_t *context,
+                                        const StreamingRuntimeConfig *cfg,
+                                        StreamingInterface *stored) {
+    /* Outside the section: SCPI_GetInterface only compares the caller's
+     * context pointer against the two transports' contexts. */
+    const StreamingInterface caller = SCPI_GetInterface(context);
+    StreamingInterface active;
+    StreamingInterface chosen;
+    taskENTER_CRITICAL();
+    active = cfg->ActiveInterface;
+    chosen = StreamIface_ForStart(active, gStreamIfaceAdopted,
+                                  cfg->IsEnabled || cfg->Running, caller);
+    taskEXIT_CRITICAL();
+    if (stored != NULL) {
+        *stored = active;
+    }
+    return chosen;
 }
 
 /* #850: the session-start claim is taken by the SCPI_StartStreaming wrapper
@@ -6365,8 +6421,14 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
     // default from a prior session), we gate.  The auto-detect later
     // in this function may pick WiFi anyway — false negatives here are
     // acceptable since the floor is purely defensive.
-    StreamingInterface currentInterfaceAtCheck = pRunTimeStreamConfig->ActiveInterface;
-    if (currentInterfaceAtCheck == StreamingInterface_WiFi) {
+    //
+    // #1536: both the stored value AND where this START would go. A WiFi value
+    // an earlier START left behind does not make a USB start a WiFi one.
+    StreamingInterface currentInterfaceAtCheck;
+    const StreamingInterface startInterfaceAtCheck = SCPI_ResolveStartInterface(
+            context, pRunTimeStreamConfig, &currentInterfaceAtCheck);
+    if (currentInterfaceAtCheck == StreamingInterface_WiFi &&
+        startInterfaceAtCheck == StreamingInterface_WiFi) {
         size_t heapFreeAtStart = xPortGetFreeHeapSize();
         if (heapFreeAtStart < MIN_HEAP_FREE_FOR_STREAM_START_BYTES) {
             LOG_E("WiFi streaming start rejected: free heap %u < floor %u (#475 - bounce LAN:APPLY or reboot)",
@@ -6380,9 +6442,9 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
     // Auto-detect the streaming interface BEFORE the frequency cap (#524 Qodo
     // fix): the per-interface/per-format transport cap depends on the interface,
     // so it must be resolved first or the cap is computed for the wrong one.
-    // If the current setting matches the detected interface (or is the default
-    // USB), adopt auto-detection; otherwise keep the user's explicit choice
-    // (e.g. SD or USB+SD).
+    // If nobody chose an interface (the default USB, or a WiFi an earlier START
+    // picked by itself, #1536), adopt auto-detection; otherwise keep the user's
+    // explicit choice.
     /* #848: resolve it into a LOCAL, and publish it later.
      *
      * This used to store straight into the shared runtime config, several
@@ -6417,14 +6479,16 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * compares against describes one instant. */
         taskENTER_CRITICAL();
         ifaceAtDetect = pRunTimeStreamConfig->ActiveInterface;
+        /* #1536: the rule, and why a value START left behind is not the
+         * user's, are in StreamIfaceChoice.h. */
+        ifaceForStart = StreamIface_ForStart(ifaceAtDetect, gStreamIfaceAdopted,
+                pRunTimeStreamConfig->IsEnabled || pRunTimeStreamConfig->Running,
+                detectedInterface);
         ifaceGenPinned = gStreamIfaceGen;
         ifaceSetsPinned = gStreamIfaceSetCount;
         taskEXIT_CRITICAL();
         ifaceGenAtPublish = ifaceGenPinned;
         ifaceSetsAtPublish = ifaceSetsPinned;
-        ifaceForStart = (ifaceAtDetect == detectedInterface ||
-                         ifaceAtDetect == StreamingInterface_USB)
-                        ? detectedInterface : ifaceAtDetect;
     }
 
     // #524 (Qodo): a no-argument START reuses the stored frequency — resolve it
@@ -6589,11 +6653,20 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * the interface actually being set up (Qodo, importance 9). The arm site
      * is the one place that deliberately reads it live -- comparing against
      * this pin is the whole point there. */
+    /* #1529: SD and WiFi share one SPI bus, so nothing is recorded during a WiFi
+     * stream; START used to accept it and the file was simply missing later.
+     * SD enabled is enough, whether or not a file is being written or a
+     * name was set -- the name has a default, so ENAble 1 alone already asks
+     * for a recording. Nothing has been changed or stopped yet. One check is
+     * enough: the mid-stream gate (#1353) refuses SD:ENAble on the other
+     * connection for as long as this START holds its claim. */
     if (ifaceForStart == StreamingInterface_WiFi &&
-        pSDCardSettings != NULL && pSDCardSettings->enable &&
-        pSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
-        LOG_E("Cannot start WiFi streaming while SD logging is active (SPI bus conflict)");
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        pSDCardSettings != NULL && pSDCardSettings->enable) {
+        /* Both ways out, because a client library that does not read the error
+         * leaves SYST:LOG? as the only place to look. */
+        LOG_E("STR:START over WiFi refused: SD is enabled. SD:ENAble 0 to "
+              "stream, or STR:INT 2 to record to SD (#1529)");
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
         return SCPI_RES_ERR;
     }
 
@@ -6814,6 +6887,13 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
         /* nothing to publish */
     } else {
         pRunTimeStreamConfig->ActiveInterface = ifaceForStart;
+        /* #1536: unless a SYST:STR:INT landed since the detect. It named this
+         * interface (the contradiction test above passed), so it is the user's
+         * choice, and the setter has already said so. */
+        if (gStreamIfaceSetCount == ifaceSetsPinned) {
+            gStreamIfaceAdopted = StreamIface_AdoptedAfterStart(
+                    ifaceAtPublish, gStreamIfaceAdopted, ifaceForStart);
+        }
         /* RE-PIN for the arm. Everything between the detect and this line has
          * just been validated by the test above, so carrying the DETECT-time
          * counters forward would make the arm refuse a start for movement this
@@ -7384,8 +7464,9 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * can be taken away inside the window too -- DIO:PORT:ENABLE 0 on a
      * DIO-only session is the reachable case, since SCPI_GPIOEnableSet has no
      * stream-state guard and IsEnabled is still false. The cap recompute below
-     * cannot catch it: Streaming_ComputeMaxFreqForConfig ignores DIO entirely
-     * and returns a perfectly healthy max for zero analog channels, so the
+     * cannot catch it: with zero analog channels Streaming_ComputeMaxFreqForConfig
+     * returns a perfectly healthy max whatever the port's state (the port is
+     * a cap input for one analog cell only, #1569), so the
      * session would arm and then emit nothing at all -- the same "START says
      * OK, nothing comes out" failure as the interface case (merge-gate audit).
      *
@@ -8823,6 +8904,8 @@ static scpi_result_t SCPI_SetStreamInterface(scpi_t * context) {
          * not undo it. Same critical section, so the RMW is safe. */
         gStreamIfaceSetCount++;
         gStreamIfaceLastSet = newIface;
+        gStreamIfaceAdopted = false;    /* #1536: now the user's choice, even
+                                         * if it names the same value */
     }
     taskEXIT_CRITICAL();
 
@@ -10603,18 +10686,16 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
     Capabilities_GetDioSummary(&di);
     Capabilities_GetStreamingSummary(&st);
     /* current_max_rate_hz must reflect the cap for the interface the client will
-     * actually stream on. When ActiveInterface is still the default USB (or already
-     * matches the detected connection), START will auto-detect this connection — so
+     * actually stream on. When nobody has chosen an interface, START will
+     * auto-detect this connection — so
      * advertise the cap for the DETECTED interface, computed WITHOUT mutating the
      * shared runtime config (#524 Qodo). Skip when there is no streaming
      * input (st.maxFreqHz == 0). */
     if (st.maxFreqHz > 0) {
-        StreamingRuntimeConfig* scq =
+        const StreamingRuntimeConfig* scq =
             BoardRunTimeConfig_Get(BOARDRUNTIME_STREAMING_CONFIGURATION);
-        StreamingInterface detIf = SCPI_GetInterface(context);
         StreamingInterface effIf =
-            (scq->ActiveInterface == detIf || scq->ActiveInterface == StreamingInterface_USB)
-                ? detIf : scq->ActiveInterface;
+            SCPI_ResolveStartInterface(context, scq, NULL);     /* #1536 */
         /* #921: this recompute REPLACES the composite for effIf, so it must
          * replace the terms too -- otherwise the published terms would still
          * describe ActiveInterface while current_max_rate_hz describes effIf,
@@ -11338,6 +11419,69 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
     return SCPI_RES_OK;
 }
 
+#if HOOK_WINC_FAULT()
+/* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> -- BENCH/TEST-ONLY fault
+ * injection into the WINC's TX buffer handshake (m2m_hif.c hif_send()):
+ *   1  the next n buffer requests (CTRL_2 writes) land, and their SPI response
+ *      is then reported lost -- the bus fault that, resent, leaked a buffer
+ *      per occurrence. A correct driver does not resend, and leaks nothing.
+ *   2  the next n buffer requests are duplicated: the first grant is
+ *      abandoned (leaked) and the buffer asked for again. ~50 leave the WINC
+ *      with no TX buffers, which the zero-grant backstop must then reset.
+ *   3  #1602: the next n WINC inits fail, the way a dead first SPI read
+ *      fails them (nmdrv.c), which latches the WINC driver's error state.
+ *      n is at most WINC_FAULT_INIT_MAX_N: each failure costs one reset
+ *      and a backoff step (2 s doubling to 60 s).
+ *   0  disarm all (n ignored but required).
+ * Kinds 1 and 2 are ended by any WINC (re)initialisation; kind 3 is consumed
+ * by them, one per init. Arming any kind disarms the others; a reboot ends
+ * all of them.
+ *
+ * Its own command, not a value of SYST:STOR:SD:FAILNext: that one is SD's,
+ * armed and consumed in the SD stack (drv_sdspi.c, sd_card_manager.c), and
+ * every other SYSTem:DIAGnostic node is a read-only query. USB only, for the
+ * reason FAILNext gives (SCPIStorageSD.c): it exists to break the device.
+ * Both edges are logged, never deduplicated. Behind HOOK_WINC_FAULT(). */
+#define WINC_FAULT_MAX_N 1000
+/* kind 3: from a fresh episode, 2+4+8+16+32 s of backoff at most. A re-arm
+ * inside an open episode continues its backoff, up to 60 s per failure. */
+#define WINC_FAULT_INIT_MAX_N 5
+static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
+{
+    int32_t kind, n;
+    uint32_t unused, used, reinit;
+
+    if (wifi_tcp_server_ContextIsTcp(context)) {
+        LOG_E("SYST:DIAG:WINC:FAULT refused over TCP - USB only.");
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    if (!SCPI_ParamInt32(context, &kind, TRUE) || !SCPI_ParamInt32(context, &n, TRUE)) {
+        return SCPI_RES_ERR;
+    }
+    if (kind < 0 || kind > 3 || n < 0 || n > WINC_FAULT_MAX_N
+            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    /* What the previous arm consumed (a count a WINC re-init does not clear),
+     * how many driver re-inits happened since it, and what it left unused, so
+     * a bench test measures its injections rather than infers them. A re-init
+     * also clears the armed count, so "unused" alone cannot tell consumed
+     * from cleared (#1592 r5). Read before the arm, which resets them. */
+    hif_fault_report(&used, &reinit);
+    unused = hif_fault_arm((uint8_t)kind, (uint32_t)n);
+    if (kind == 0 || n == 0) {
+        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT disarmed; %lu unused, %lu used, %lu reinit.",
+              (unsigned long)unused, (unsigned long)used, (unsigned long)reinit);
+    } else {
+        LOG_E("TEST HOOK SYST:DIAG:WINC:FAULT %ld,%ld ARMED - WiFi faults injected. Bench use only.",
+              (long)kind, (long)n);
+    }
+    return SCPI_RES_OK;
+}
+#endif
+
 /* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply, every number at its
  * 10-digit maximum and both rings full, plus the NUL:
  *   the eleven #589/#925/#930/#1262 fields                         241
@@ -11717,8 +11861,12 @@ static const scpi_command_t scpi_commands[] = {
      * documented) against SCPI_NotImplemented, so this costs no new command
      * table entry. Reply is a bare mnemonic -- match it WHOLE, not by prefix:
      *   INIT       WINC bring-up in progress; transient, poll again
-     *   INITFAULT  WINC answers SPI but m2m_wifi_init_start never completed;
-     *              wifi_manager re-queues INIT forever. Does NOT self-clear.
+     *   INITFAULT  WINC answers SPI but m2m_wifi_init_start never completed.
+     *              #1602: the firmware now resets the WINC and retries with a
+     *              backoff (2 s doubling to 60 s). It reads INITFAULT for the
+     *              whole episode, backoff included, and INIT while a retry's
+     *              init runs; it clears when an init succeeds.
+     *              STATS? WincInitFaultResets counts the resets.
      *   NOLINK     radio up; STA not associated, or the soft-AP never started
      *   APIDLE     soft-AP up and BEACONING with nobody on it -- no station
      *              associated and no TCP client
@@ -11955,6 +12103,9 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:ADC?", .callback = SCPI_DiagADCGet, .tag = SCPI_MAXP(0),},
+#if HOOK_WINC_FAULT()
+    {.pattern = "SYSTem:DIAGnostic:WINC:FAULT", .callback = SCPI_DiagWincFaultSet, .tag = SCPI_MAXP(2),},  // #1592
+#endif
     {.pattern = "SYSTem:STORage:SD:ENAble", .callback = SCPI_StorageSDEnableSet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:STORage:SD:ENAble?", .callback = SCPI_StorageSDEnableGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     /* #981: BENCH/TEST-ONLY fault injection -- arms a one-shot that forces

@@ -1510,6 +1510,16 @@ data:
           type: User
         type: Values
       type: String
+    BSP_PIN_10_LAT:
+      attributes:
+        id: BSP_PIN_10_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
+          type: User
+        type: Values
+      type: String
     BSP_PIN_10_MODE:
       attributes:
         id: BSP_PIN_10_MODE
@@ -1660,6 +1670,16 @@ data:
           type: User
         type: Values
       type: String
+    BSP_PIN_113_LAT:
+      attributes:
+        id: BSP_PIN_113_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
+          type: User
+        type: Values
+      type: String
     BSP_PIN_113_MODE:
       attributes:
         id: BSP_PIN_113_MODE
@@ -1757,6 +1777,16 @@ data:
       - children:
         - attributes:
             value: GPIO
+          type: User
+        type: Values
+      type: String
+    BSP_PIN_116_LAT:
+      attributes:
+        id: BSP_PIN_116_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
           type: User
         type: Values
       type: String
@@ -1937,6 +1967,16 @@ data:
       - children:
         - attributes:
             value: GPIO
+          type: User
+        type: Values
+      type: String
+    BSP_PIN_121_LAT:
+      attributes:
+        id: BSP_PIN_121_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
           type: User
         type: Values
       type: String
@@ -2240,6 +2280,16 @@ data:
           type: User
         type: Values
       type: String
+    BSP_PIN_131_LAT:
+      attributes:
+        id: BSP_PIN_131_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
+          type: User
+        type: Values
+      type: String
     BSP_PIN_131_MODE:
       attributes:
         id: BSP_PIN_131_MODE
@@ -2397,6 +2447,16 @@ data:
       - children:
         - attributes:
             value: GPIO
+          type: User
+        type: Values
+      type: String
+    BSP_PIN_135_LAT:
+      attributes:
+        id: BSP_PIN_135_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
           type: User
         type: Values
       type: String
@@ -2577,6 +2637,16 @@ data:
       - children:
         - attributes:
             value: GPIO
+          type: User
+        type: Values
+      type: String
+    BSP_PIN_142_LAT:
+      attributes:
+        id: BSP_PIN_142_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
           type: User
         type: Values
       type: String
@@ -3007,6 +3077,16 @@ data:
       - children:
         - attributes:
             value: GPIO
+          type: User
+        type: Values
+      type: String
+    BSP_PIN_2_LAT:
+      attributes:
+        id: BSP_PIN_2_LAT
+      children:
+      - children:
+        - attributes:
+            value: High
           type: User
         type: Values
       type: String
