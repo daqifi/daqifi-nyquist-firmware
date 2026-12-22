@@ -331,6 +331,27 @@ _Static_assert(SD_MANIFEST_LINE_MAX <= 255u,
 #define SD_READ_ALIGNMENT_SIZE      4096U   // Chunk alignment (4KB) - matches USB transfer granularity
 #define SD_FLUSH_THRESHOLD          4096U   // Minimum bytes to trigger flush before unmount
 
+/* #1621 hypothesis 3: a sync every 4 KB (about 30 per second at 144 KB/s)
+ * rewrites the same FAT, directory and FSInfo sectors constantly, which may
+ * provoke the card's long internal stalls. SD_SYNC_DIAG=1 is a DIAGNOSTIC
+ * build for one A/B, NOT for shipping: it syncs by time only, every
+ * SD_SYNC_DIAG_PERIOD_MS, so a card pull or power loss can lose up to that
+ * much more data (#1445 counts it). The shipped values are the #147 ones. */
+#ifndef SD_SYNC_DIAG
+#define SD_SYNC_DIAG 0
+#endif
+#if SD_SYNC_DIAG
+#ifndef SD_SYNC_DIAG_PERIOD_MS
+#define SD_SYNC_DIAG_PERIOD_MS      1000U
+#endif
+#warning "SD_SYNC_DIAG build: periodic f_sync by time only -- diagnostic image, do not ship (#1621)"
+#define SD_STREAM_SYNC_BYTES        UINT32_MAX              /* byte trigger off */
+#define SD_STREAM_SYNC_MAX_MS       SD_SYNC_DIAG_PERIOD_MS
+#else
+#define SD_STREAM_SYNC_BYTES        SD_FLUSH_THRESHOLD      /* shipped: every 4 KB */
+#define SD_STREAM_SYNC_MAX_MS       5000U                   /* shipped: or 5 s */
+#endif
+
 /* #703: SD:GET reads into the streaming pool's SD circular buffer; the read
  * bails (maxRead==0) if that buffer is below one alignment unit. Pin the pool's
  * inactive SD floor at/above the read minimum so a non-SD stream can never
@@ -8112,8 +8133,8 @@ void sd_card_manager_ProcessState() {
             uint64_t currentMillis = pdTICKS_TO_MS(xTaskGetTickCount());
 
             SD_TakeMutexDebug(gSDCardData.wMutex, "periodic_flush_check");
-            bool needsFlush = (currentMillis - gSDCardData.lastFlushMillis > 5000 ||
-                    gSDCardData.totalBytesFlushPending > SD_FLUSH_THRESHOLD) &&
+            bool needsFlush = (currentMillis - gSDCardData.lastFlushMillis > SD_STREAM_SYNC_MAX_MS ||
+                    gSDCardData.totalBytesFlushPending > SD_STREAM_SYNC_BYTES) &&
                     gSDCardData.totalBytesFlushPending > 0;
             if (needsFlush) {
                 xSemaphoreGive(gSDCardData.wMutex);
