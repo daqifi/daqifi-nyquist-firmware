@@ -126,6 +126,15 @@ TEST(a_reset_is_not_a_drain) {
     ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 7u);
 }
 
+TEST(exactly_a_sector_left_still_waits) {
+    reset(0);
+    add_to(1536, 0);
+    drain_to(SD_SECTOR_SIZE_BYTES, 10);    /* one whole sector left over */
+    ASSERT_TRUE(gSdRingSectorWaiting);
+    drain_to(0, 75);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 65u);
+}
+
 TEST(less_than_a_sector_never_waits) {
     reset(0);
     add_to(SD_SECTOR_SIZE_BYTES - 1u, 0);
@@ -148,6 +157,7 @@ int main(void) {
     RUN(a_sector_waits_until_drained);
     RUN(the_rest_waits_from_the_drain);
     RUN(a_reset_is_not_a_drain);
+    RUN(exactly_a_sector_left_still_waits);
     RUN(less_than_a_sector_never_waits);
     RUN(the_span_survives_a_tick_wrap);
     return TEST_SUMMARY();

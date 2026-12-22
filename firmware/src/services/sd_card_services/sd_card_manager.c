@@ -10135,7 +10135,11 @@ static void sd_NoteRingLevel(uint32_t used, uint32_t size) {
 }
 
 /* Consumer, under wMutex, after an extraction (record=true) or a reset/swap
- * (record=false: discarding is not draining, so it ends the wait unmeasured). */
+ * (record=false: discarding is not draining, so it ends the wait unmeasured).
+ * What it records is the longest GAP BETWEEN DRAINS while at least a sector
+ * was buffered: after each drain the stamp restarts for what is left, so a
+ * backlog larger than one extraction is reported as its longest single gap,
+ * not as the total time its newest bytes waited. */
 static void sd_NoteRingDrained(bool record) {
     TickType_t now = xTaskGetTickCount();
     if (record && gSdRingSectorWaiting) {
@@ -10181,5 +10185,24 @@ void sd_card_manager_ResetWriteMetrics(void) {
     taskENTER_CRITICAL();
     memset(&gSdWriteMetrics, 0, sizeof(gSdWriteMetrics));
     taskEXIT_CRITICAL();
+}
+
+void sd_card_manager_ResetRingMetrics(void) {
+    /* #1621: under wMutex, so no producer add or consumer drain can land
+     * between the zeroing and the stamp restart. The stamp restarts from the
+     * ring as it is now: a gap in progress counts only from here. */
+    bool locked = (gSDCardData.wMutex != NULL);
+    if (locked) {
+        SD_TakeMutexDebug(gSDCardData.wMutex, "reset_ring_metrics");
+    }
+    taskENTER_CRITICAL();
+    gSdWriteMetrics.ringFillMaxBytes = 0u;
+    gSdWriteMetrics.ringMinFreeBytes = 0u;
+    gSdWriteMetrics.ringDrainWaitMaxMs = 0u;
+    taskEXIT_CRITICAL();
+    if (locked) {
+        sd_NoteRingDrained(false);
+        xSemaphoreGive(gSDCardData.wMutex);
+    }
 }
 

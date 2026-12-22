@@ -5213,6 +5213,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
     wifi_manager_ClearWincInitFaultResets();  // #1602: likewise
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
+    sd_card_manager_ResetRingMetrics();   /* #1621: and the drain-gap stamp */
     AInSampleList_PoolResetMaxUsed();
     SCPI_SyncQuesBits();
     return SCPI_RES_OK;
@@ -5673,11 +5674,14 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "SdWriteMaxLatencyMs=%u\r\n", (unsigned)sdm.writeMaxLatencyMs);
         scpi_printf(context, "SdWriteAlignedCopies=%u\r\n", (unsigned)sdm.writeAlignedCopies);
         /* #1621: the SD circular ring's high-water mark (SdRingMinFreeBytes=-1
-         * until a write reached it), and the longest a full sector waited in
-         * it before the SD task drained it -- the whole no-drain window
-         * (f_write + f_sync + scheduling), where SdWriteMaxLatencyMs is one
-         * disk_write. A long card stall the ring rode out shows here with
-         * SdDroppedBytes=0; one it did not shows SdRingMinFreeBytes near 0. */
+         * until a write reached it), and the longest gap between drains while
+         * a full sector was buffered -- the whole no-drain window (f_write +
+         * f_sync, a split's close and open, scheduling), where
+         * SdWriteMaxLatencyMs is one disk_write. A long card stall the ring
+         * rode out shows here with SdDroppedBytes=0; one that overflowed it
+         * shows SdRingMinFreeBytes near 0. NOT covered: a failed write's
+         * remount discards the ring (a reset, not a drain), so that loss
+         * shows only in SdDroppedBytes. */
         scpi_printf(context, "SdRingFillMaxBytes=%u\r\n", (unsigned)sdm.ringFillMaxBytes);
         scpi_printf(context, "SdRingMinFreeBytes=%ld\r\n",
                     (sdm.ringFillMaxBytes == 0u) ? -1L : (long)sdm.ringMinFreeBytes);
@@ -6993,6 +6997,13 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
              * SCPI_StartFailedAfterStop() at r4, with its twelve siblings. */
             return SCPI_StartFailedAfterStop();
         }
+
+        /* #1621: the SD ring metrics start with THIS session. The write
+         * metrics were zeroed far above, before the previous session was
+         * stopped, so its producer and its final drain could still land in
+         * them; here it is stopped and the ring re-partitioned, and nothing
+         * can write until IsEnabled is published below. */
+        sd_card_manager_ResetRingMetrics();
 
         /* #851: THE SD arm. Singular now -- START used to arm once before the
          * stop and again here, and the first of those is what let the outgoing

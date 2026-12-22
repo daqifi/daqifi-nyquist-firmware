@@ -1330,13 +1330,22 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 # sd_NoteRingLevel and sd_NoteRingDrained are spliced VERBATIM out of
 # sd_card_manager.c and run against a fake tick and a fake ring level, with
 # the real SD_SECTOR_SIZE_BYTES. On a tree without the metrics the splice
-# finds neither function and the build fails.
+# finds neither function and the build fails. check_1621_ring_wiring.py pins
+# their CALL SITES (every drain, reset and swap of the ring, both producer
+# notes inside wMutex, the START and STATS:CLEar resets), which running the
+# helpers cannot see.
 RINGMET1621_BIN := run_1621_ring_metrics_tests
 RINGMET1621_NOTE := gen_1621_note.h
 RINGMET1621_DEFS := gen_1621_defs.h
 RINGMET1621_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
+RINGMET1621_SCPI := ../../firmware/src/services/SCPI/SCPIInterface.c
 
-$(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC) $(RECIPES)
+$(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC) \
+                    check_1621_ring_wiring.py $(RINGMET1621_SCPI) $(RECIPES)
+	@python3 check_1621_ring_wiring.py --self-test >/dev/null \
+	  || { python3 check_1621_ring_wiring.py --self-test; exit 1; }
+	@python3 check_1621_ring_wiring.py >/dev/null \
+	  || { python3 check_1621_ring_wiring.py; exit 1; }
 	@rm -f $(RINGMET1621_NOTE); \
 	 for fn in "static void sd_NoteRingLevel" "static void sd_NoteRingDrained"; do \
 	   n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \

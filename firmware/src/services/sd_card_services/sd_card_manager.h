@@ -1022,9 +1022,9 @@ bool sd_card_manager_WriteIsStreamingLog(void);
          * "did a card stall outlast the ring" is read, not inferred. */
         uint32_t ringFillMaxBytes;    /**< Most bytes the ring held (producer side, incl. a refused add) */
         uint32_t ringMinFreeBytes;    /**< Ring free space at that high-water mark */
-        uint32_t ringDrainWaitMaxMs;  /**< Longest a full sector waited in the ring before a drain:
-                                           spans f_write + f_sync + scheduling, unlike writeMaxLatencyMs
-                                           (one disk_write) */
+        uint32_t ringDrainWaitMaxMs;  /**< Longest gap between drains while a full sector was
+                                           buffered: spans f_write + f_sync + a split's close/open +
+                                           scheduling, unlike writeMaxLatencyMs (one disk_write) */
     } sd_card_write_metrics_t;
 
     /**
@@ -1046,6 +1046,13 @@ bool sd_card_manager_WriteIsStreamingLog(void);
      * @brief Reset SD write metrics (for session start / ClearStats).
      */
     void sd_card_manager_ResetWriteMetrics(void);
+
+    /**
+     * @brief Zero the three SD ring metrics and restart the drain-gap stamp,
+     *        under wMutex (#1621). Called at STATS:CLEar and at stream start
+     *        after the re-partition, once the previous session has stopped.
+     */
+    void sd_card_manager_ResetRingMetrics(void);
 
     /**
      * @brief #1167: the card's free space as last read during an SD session,
