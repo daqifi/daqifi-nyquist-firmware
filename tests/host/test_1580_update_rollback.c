@@ -10,6 +10,10 @@
  * (gen_1580_fns.h, made by the #1580 clear rule) are spliced verbatim out of
  * wifi_manager.c. Stubbed here: board data, the settings struct, the flags,
  * SendEvent and the logger.
+ *
+ * #1602: an applied update also cancels a hard reset still waiting for its
+ * deferred INIT and ends a failed-init episode; a refused or rolled-back one
+ * must leave both as they were (a rolled-back update keeps WiFi's way back).
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -70,6 +74,11 @@ static bool SendEvent(wifi_manager_event_t e) {
     return true;
 }
 
+/* #1602 */
+static volatile TickType_t gWifiReinitDeadlineTick;
+static int g_episode_ends;
+static void WincInitFaultEpisodeEndLocked(void) { g_episode_ends++; }
+
 #include "gen_1580_update.h"
 
 /* An established link (its lease), lost: one open episode, 2 attempts in. */
@@ -90,6 +99,8 @@ static void fresh(bool enabled, bool queueFull) {
     g_reinits = 0;
     g_log_e = 0;
     g_power.powerState = POWERED_UP;
+    gWifiReinitDeadlineTick = 0;
+    g_episode_ends = 0;
     (void)enabled;
     open_episode();
 }
@@ -144,11 +155,60 @@ TEST(a_gate_refusal_leaves_the_episode_as_it_was) {
     ASSERT_EQ(gStaLink.gen, gen);
 }
 
+/* #1602: an accepted update that reinits supersedes a pending reset. */
+TEST(an_accepted_update_cancels_a_pending_reset) {
+    fresh(true, false);
+    gWifiReinitDeadlineTick = 5000u;
+    wifi_manager_settings_t s = { .isEnabled = true };
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
+    ASSERT_EQ(g_reinits, 1);
+    ASSERT_EQ(gWifiReinitDeadlineTick, 0);
+    ASSERT_EQ(g_episode_ends, 1);
+}
+
+/* #1602: ENAbled 0 + APPLY during a reset: WiFi must stay off, so the
+ * deferred INIT (which re-enables WiFi unconditionally) is cancelled. */
+TEST(an_accepted_disable_cancels_a_pending_reset) {
+    fresh(false, false);
+    gWifiReinitDeadlineTick = 5000u;
+    wifi_manager_settings_t s = { .isEnabled = false };
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
+    ASSERT_EQ(g_reinits, 0);
+    ASSERT_EQ(gWifiReinitDeadlineTick, 0);
+    ASSERT_EQ(g_episode_ends, 1);
+}
+
+/* #1602: a rolled-back update leaves the reset armed: it is WiFi's only way
+ * back, since the rollback restores the settings the reset disabled. */
+TEST(a_rolled_back_update_keeps_a_pending_reset) {
+    fresh(true, true);
+    gWifiReinitDeadlineTick = 5000u;
+    wifi_manager_settings_t s = { .isEnabled = true };
+    ASSERT_FALSE(wifi_manager_UpdateNetworkSettings(&s));
+    ASSERT_EQ(gWifiReinitDeadlineTick, 5000);
+    ASSERT_EQ(g_episode_ends, 0);
+}
+
+/* #1602: so does a gate refusal. */
+TEST(a_gate_refusal_keeps_a_pending_reset) {
+    fresh(true, false);
+    gApplyInProgress = true;
+    gWifiReinitDeadlineTick = 5000u;
+    wifi_manager_settings_t s = { .isEnabled = true };
+    ASSERT_FALSE(wifi_manager_UpdateNetworkSettings(&s));
+    ASSERT_EQ(gWifiReinitDeadlineTick, 5000);
+    ASSERT_EQ(g_episode_ends, 0);
+}
+
 int main(void) {
     printf("#1580 r2 a rolled-back settings update leaves the link episode alone\n");
     RUN(a_rolled_back_update_leaves_the_episode_as_it_was);
     RUN(an_accepted_update_abandons_the_episode);
     RUN(an_update_without_reinit_abandons_the_episode);
     RUN(a_gate_refusal_leaves_the_episode_as_it_was);
+    RUN(an_accepted_update_cancels_a_pending_reset);
+    RUN(an_accepted_disable_cancels_a_pending_reset);
+    RUN(a_rolled_back_update_keeps_a_pending_reset);
+    RUN(a_gate_refusal_keeps_a_pending_reset);
     return TEST_SUMMARY();
 }

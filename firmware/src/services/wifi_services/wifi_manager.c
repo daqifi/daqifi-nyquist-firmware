@@ -311,6 +311,34 @@ static void ZeroGrantWindowRestart(void);
 static volatile uint32_t gZeroGrantsBase;
 static volatile uint32_t gWincZeroGrantResets;
 
+// #1602: a WINC init that fails latches the WINC driver in an error state
+// (WDRV_WINC_Tasks: a failed m2m_wifi_init_hold(), a wrong chip ID, ...). Its
+// error case does nothing, WDRV_WINC_Initialize() hands back the latched
+// descriptor, and only WDRV_WINC_Deinitialize() -- a DEINIT -- resets it. So
+// MaybeResetWincForInitFault() issues that DEINIT through the hard-reset path,
+// with the deferred INIT's delay doubling from MIN to MAX across one episode.
+// A reset retries the init; it does not clear what the vendor driver caches.
+// nmi_get_chipid() (nmasic.c) keeps the first non-zero chip ID it reads in a
+// function static, so a misread chip ID fails every retry until a reboot.
+// An episode opens at its first such reset and ends when an init succeeds, the
+// user turns WiFi off (wifi_manager_Deinit), an APPLY takes over
+// (wifi_manager_UpdateNetworkSettings) or a WiFi firmware update is requested
+// (wifi_manager_RequestWifiFirmwareUpdate; the escalation then stands down
+// until the update's APPLY or reboot). Backoff: 2, 4, 8, 16, 32, 60, 60 ... s.
+// Resets run only while WiFi is enabled: an APPLY does not recover an init
+// fault that latched while WiFi was disabled; LAN:POWer 0/1, standby, HRESet or
+// a reboot do.
+#define WINC_INIT_FAULT_BACKOFF_MIN_MS  2000U
+#define WINC_INIT_FAULT_BACKOFF_MAX_MS  60000U
+// Read without a lock by wifi_manager_InitFaultEpisodeOpen() (CONnected?): a
+// one-byte aligned load is atomic, and volatile makes every read reload it.
+static volatile bool gWincInitFaultEpisode;  // a reset for a failed init is open
+static uint32_t gWincInitFaultBackoffMs;    // the next reset's delay; 0 = MIN
+static volatile uint32_t gWincInitFaultResets;  // since boot / STATS:CLEar
+static bool MaybeResetWincForInitFault(void);
+static void WincInitFaultEpisodeEndLocked(void);
+static bool StandbyReinitRequestLocked(bool userEnabled);
+
 // #881: outcome of arming a hard reset; see HardResetImpl().
 typedef enum {
     HARD_RESET_QUEUED,       // armed, DEINIT queued
@@ -1523,22 +1551,59 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
         case WIFI_MANAGER_EVENT_WIFI_FW_UPDATE_READY:
         {
             SYS_STATUS wincStatus = WDRV_WINC_Status(sysObj.drvWifiWinc);
+            // #1602 (fw#1605 final gate): UNINITIALIZED here means the
+            // Initialize() in FW_UPDATE_INIT returned a descriptor whose
+            // teardown was still pending: after a DEINIT the object is
+            // INVALID, so WDRV_WINC_Tasks() returns early and cannot run the
+            // UNINITIALIZED case that clears isInit, and Initialize() returns
+            // an isInit descriptor unchanged. The driver task tears it down as
+            // soon as the object is valid again -- SPI included -- so the
+            // bridge would then run against a closed SPI. Re-initialise, as
+            // MainState's INIT case does for an UNINITIALIZED object, and wait
+            // under the same budget as BUSY. Reachable with a hard reset or a
+            // failed-init backoff pending when the update is requested.
+            // The object is invalidated first: Initialize() sets isInit before
+            // it sets BUSY, and a driver task that ran between the two would
+            // see isInit with UNINITIALIZED and tear the new init down.
+            //
+            // A re-init is a FULL driver init, so READY then waits for it to
+            // finish, not 3 s (fw#1605 re-gate 2): a failing init ends in
+            // nm_drv_init_start()'s error path, whose nm_spi_deinit() deletes
+            // the SPI mutex, and the bridge must not be running when it does.
+            // Its waits are up to TIMEOUT (0x2000) x 1 ms for the boot ROM and
+            // x 2 ms for firmware start (nmasic.c), ~24.6 s, so the budget is
+            // 30 s from the last re-init. Only this state takes it; the base's
+            // 3 s for an init already in flight is unchanged.
+            static TickType_t sFwUpdReadySince = 0;
+            static bool sFwUpdReadyWaiting = false;
+            static bool sFwUpdReadyReinit = false;
+            if (wincStatus == SYS_STATUS_UNINITIALIZED) {
+                sysObj.drvWifiWinc = SYS_MODULE_OBJ_INVALID;
+                sysObj.drvWifiWinc = WDRV_WINC_Initialize(0, NULL);
+                wincStatus = WDRV_WINC_Status(sysObj.drvWifiWinc);
+                sFwUpdReadyReinit = true;
+                sFwUpdReadyWaiting = true;
+                sFwUpdReadySince = xTaskGetTickCount();
+            }
             // Same tick-deadline hot re-queue as the INIT wait above; still
             // re-queues READY, not INIT (Qodo #592 imp-0: re-entering INIT
             // re-runs Initialize and compounds the waits into minutes).
-            static TickType_t sFwUpdReadySince = 0;
-            static bool sFwUpdReadyWaiting = false;
-            if (wincStatus == SYS_STATUS_BUSY) {
+            if (wincStatus == SYS_STATUS_BUSY || wincStatus == SYS_STATUS_UNINITIALIZED) {
                 if (!sFwUpdReadyWaiting) {
                     sFwUpdReadyWaiting = true;
                     sFwUpdReadySince = xTaskGetTickCount();
                 }
-                if ((xTaskGetTickCount() - sFwUpdReadySince) < pdMS_TO_TICKS(3000)) {
+                if ((xTaskGetTickCount() - sFwUpdReadySince) <
+                        pdMS_TO_TICKS(sFwUpdReadyReinit ? 30000U : 3000U)) {
                     SendEvent(WIFI_MANAGER_EVENT_WIFI_FW_UPDATE_READY);
                     break;
                 }
+                if (sFwUpdReadyReinit) {
+                    LOG_E("FW-update entry: driver re-init still BUSY after 30 s - arming bridge anyway");
+                }
             }
             sFwUpdReadyWaiting = false;
+            sFwUpdReadyReinit = false;
             SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_INITIALIZED);
             // Failures below used to be completely silent — the FW-update
             // bridge then ran against an unreachable chip and the PC-side
@@ -1653,6 +1718,23 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                             }
                         }
                     }
+                    // #1602: a driver latched in an error state never leaves
+                    // it on its own, so re-queueing INIT would spin here for as
+                    // long as the board is powered. Reset the WINC instead; its
+                    // deferred INIT re-enters this case, so queue nothing.
+                    if (MaybeResetWincForInitFault()) {
+                        break;
+                    }
+                    // fw#1605 re-gate 2: the escalation resets only while WiFi
+                    // is enabled. Disabled, a latched driver would re-queue
+                    // INIT here forever, so the loop stops. An APPLY does not
+                    // recover such a fault (its REINIT does not re-enter
+                    // INIT); LAN:POWer 0/1, standby, HRESet or a reboot do.
+                    if (wincStatus < SYS_STATUS_UNINITIALIZED &&
+                        !pInstance->pWifiSettings->isEnabled) {
+                        LOG_I("WiFi: init failed with WiFi disabled - not retrying");
+                        break;
+                    }
                     vTaskDelay(pdMS_TO_TICKS(10));  // pace the retry loop
                     //wait for initialization to complete
                     SendEvent(WIFI_MANAGER_EVENT_INIT);
@@ -1660,6 +1742,16 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 }
                 sInitFailTracking = false;
                 sJamCheckDone = false;
+                {   // #1602: an init succeeded -- a failed-init episode is over
+                    bool wasFault;
+                    taskENTER_CRITICAL();
+                    wasFault = gWincInitFaultEpisode;
+                    WincInitFaultEpisodeEndLocked();
+                    taskEXIT_CRITICAL();
+                    if (wasFault) {
+                        LOG_I("WiFi: WINC init succeeded after a failed init");
+                    }
+                }
                 // #334: the chip is powered and reachable again — clear any
                 // stale deep-power-down latch so SYST:COMM:LAN:POWer? reports
                 // the true state (covers bring-up via APPLY/ENAbled, not just
@@ -1678,6 +1770,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                     LOG_D("WiFi driver initialization succeeded\r\n");
                     initErrorLogged = false;
                 }
+            }
+            // #1602 (fw#1605 final gate): WiFi was disabled while this init
+            // ran -- ENAbled 0 + APPLY, which queues no REINIT, or a reset
+            // armed meanwhile. Starting the AP or STA now would bring the radio
+            // up against that request, and nothing would stop it. Leave the
+            // driver initialised and the radio unstarted; the next INIT (a
+            // deferred one, PowerOn(), or an enabled APPLY's REINIT) starts it.
+            // INITIALIZED stays clear so that INIT takes the full path.
+            if (!pInstance->pWifiSettings->isEnabled) {
+                LOG_I("WiFi: disabled during its init - radio not started");
+                break;
             }
             SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_INITIALIZED);
             if (m2m_wifi_get_firmware_version(&pInstance->wifiFirmwareVersion) != M2M_SUCCESS) {
@@ -1860,6 +1963,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                         LOG_D("TCP server socket opened in AP mode on port %d\r\n", pInstance->pWifiSettings->tcpPort);
                     }
                 }
+            }
+            // #1602 (fw#1605 re-gate): the check above runs before the start,
+            // and an ENAbled 0 + APPLY can land while the start runs (the AP
+            // path sleeps 100 ms before APStart). That APPLY queues no REINIT,
+            // so nothing would stop the radio. Re-check now that it is
+            // started and queue the REINIT the disable did not: its
+            // !isEnabled branch stops the AP or the STA. A disable after this
+            // check meets a running radio, the same as on the base.
+            if (!pInstance->pWifiSettings->isEnabled) {
+                LOG_I("WiFi: disabled while it started - stopping it");
+                SendEvent(WIFI_MANAGER_EVENT_REINIT);
             }
             break;
         case WIFI_MANAGER_EVENT_AP_CLIENT_CONNECTED:
@@ -3084,6 +3198,9 @@ void wifi_manager_BootInit(void) {
         ZeroGrantWindowRestart();
         gWincZeroGrantResets = 0;
     }
+    gWincInitFaultEpisode = false;    // #1602 -- retained-RAM scrub
+    gWincInitFaultBackoffMs = 0;
+    gWincInitFaultResets = 0;
     gApplyInProgress = false;
     gApplyInProgressDeadlineTick = 0;
     gApplyTeardownStartTick = 0;
@@ -3136,13 +3253,11 @@ bool wifi_manager_Init(wifi_manager_settings_t * pSettings) {
         bool userEnabled = (pRtWifi != NULL && pRtWifi->isEnabled);
         // #29: no power-save seed here either — the policy reads the runtime
         // copy directly, so a standby->powered re-init already preserves it.
+        bool bringUp;
         taskENTER_CRITICAL();
-        gWifiReinitDeadlineTick = 0;  // cancel any pending deferred-INIT
-        if (gStateMachineContext.pWifiSettings != NULL && userEnabled) {
-            gStateMachineContext.pWifiSettings->isEnabled = 1;
-        }
+        bringUp = StandbyReinitRequestLocked(userEnabled);
         taskEXIT_CRITICAL();
-        if (userEnabled) {
+        if (bringUp) {
             SendEvent(WIFI_MANAGER_EVENT_INIT);
         }
         return true;
@@ -3411,8 +3526,10 @@ wifi_link_state_t wifi_manager_GetLinkState(void) {
             // winds it back to DEINIT. So a blank/mismatched WINC firmware
             // (reg==0 -> M2M_ERR_FAIL, or M2M_ERR_FW_VER_MISMATCH) returns an
             // error with the state still reading START, WDRV_WINC_Tasks latches
-            // SYS_STATUS_ERROR, and wifi_manager re-queues its INIT event about
-            // every 10 ms forever without ever starting AP or STA.
+            // SYS_STATUS_ERROR, and wifi_manager re-queued its INIT event about
+            // every 10 ms forever without ever starting AP or STA. (#1602: it
+            // now resets the WINC and retries with a backoff instead; see
+            // MaybeResetWincForInitFault().)
             //
             // That is exactly what INITFAULT was added for, and without this
             // test it could never be reported for it: the m2m state reads START,
@@ -3612,6 +3729,8 @@ bool wifi_manager_Deinit() {
     // #1592: and its send-side reason goes with it, or a later, unrelated
     // RX-side reset would be logged with it.
     (void)hif_take_send_reset_reason();
+    // #1602: WiFi is off by request, so a failed-init episode is over.
+    WincInitFaultEpisodeEndLocked();
     // Explicit teardown — release APPLY gate so a follow-up APPLY isn't
     // blocked by the 30 s safety timeout.  Reverse store order (#425).
     gApplyInProgressDeadlineTick = 0;
@@ -3716,12 +3835,12 @@ bool wifi_manager_HardReset(void) {
 // #881: arm a hard reset, inside the caller's critical section. EVERY path
 // that arms the deferred INIT comes through here -- wifi_manager_HardReset()
 // (SCPI LAN:HRESet, the APPLY divert in ProcessState, iperf2's auto-reset on
-// every session end) and MaybeResetWincForRxDone() -- so the power-off rule
-// lives in one place and no caller can bypass it.
+// every session end), MaybeResetWincForRxDone() and, without the latch test,
+// MaybeResetWincForInitFault() -- so the power-off rule lives in one place.
 //
 // Refuses while WiFi is off by request: the deep-power-down latch is set
-// (LAN:POWer 0), or WiFi is disabled with no reset in flight (Deinit: user
-// disable, standby). Arming then would bring WiFi back 2 s later against the
+// (LAN:POWer 0; ArmHardResetLocked() only), or WiFi is disabled with no reset
+// in flight (Deinit: user disable, standby). Arming then would bring WiFi back 2 s later against the
 // user's explicit request -- e.g. iperf2's auto-reset firing after a LAN:POWer
 // 0 that preempted Iperf2_Stop() (codex r5 on #1259). A disabled WiFi WITH a
 // deadline pending is a reset in flight; re-arming it only restarts its 2 s.
@@ -3731,15 +3850,20 @@ bool wifi_manager_HardReset(void) {
 // and WiFi off for good. Same rule as the APPLY gate's deadline. Expiry is
 // tested with the wrap-safe signed difference in ProcessState, so a deadline
 // of 1 instead of 0 is one tick late, nothing more.
-static bool ArmHardResetLocked(void) {
+//
+// #1602: the deferred INIT runs delayMs after the arm. Every caller but
+// MaybeResetWincForInitFault() (its backoff) takes 2 s, via ArmHardResetLocked().
+//
+// ArmHardResetForLocked() does NOT test the deep-power-down latch;
+// ArmHardResetLocked() does, for every caller but the failed-init escalation
+// (fw#1605 final gate: the latch outlives an APPLY/ENAbled bring-up after
+// LAN:POWer 0, so honouring it there left a failed init unreset forever).
+static bool ArmHardResetForLocked(uint32_t delayMs) {
     TickType_t deadline;
-    if (gWincDeepPowerOff) {
-        return false;
-    }
     if (!gStateMachineContext.pWifiSettings->isEnabled && gWifiReinitDeadlineTick == 0) {
         return false;
     }
-    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
+    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(delayMs);
     if (deadline == 0) {
         deadline = 1;
     }
@@ -3749,6 +3873,13 @@ static bool ArmHardResetLocked(void) {
     gApplyInProgressDeadlineTick = 0;
     gApplyInProgress = false;
     return true;
+}
+
+static bool ArmHardResetLocked(void) {
+    if (gWincDeepPowerOff) {
+        return false;
+    }
+    return ArmHardResetForLocked(2000U);
 }
 
 static hard_reset_result_t HardResetImpl(void) {
@@ -3854,6 +3985,18 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
             return false;
         }
     }
+    // #1602: the update is applied, so it supersedes a hard reset still
+    // waiting for its deferred INIT. A reset for a failed init waits up to
+    // WINC_INIT_FAULT_BACKOFF_MAX_MS, and its deferred INIT sets isEnabled
+    // unconditionally: left armed, it would turn WiFi back on after an
+    // ENAbled 0 + APPLY, or queue a second INIT behind the REINIT this APPLY
+    // just queued (re-running BSSConnect on a live chip, #637). The REINIT
+    // brings WiFi up when it is enabled; when it is not, WiFi stays off. Not
+    // on the failure returns above: a rolled-back update leaves the reset armed.
+    taskENTER_CRITICAL();
+    gWifiReinitDeadlineTick = 0;
+    WincInitFaultEpisodeEndLocked();
+    taskEXIT_CRITICAL();
     // #1580: new settings end any link-loss episode, whether or not this
     // reinits (WiFi disabled, or no power).  Only once nothing can roll the
     // update back (r1 audit): a false return means no state changed.  An
@@ -4059,6 +4202,135 @@ void wifi_manager_ClearWincZeroGrantStats(void) {
     hif_grant_counts(&zero, &real, &epoch);
     gZeroGrantsBase = zero;
     gWincZeroGrantResets = 0;
+}
+
+// #656: the standby->powered re-init's bring-up request, under the caller's
+// critical section. Cancels any pending deferred INIT; when the user has WiFi
+// enabled, re-arms isEnabled and -> true (the caller queues INIT).
+// #1602 (fw#1605 audit round 2): and clears the deep-power-down latch the
+// standby's wifi_manager_PowerOff() set, as wifi_manager_PowerOn() does.
+// Left set, the escalation refused as it then did under the latch, so if this
+// bring-up's init failed nothing reset the WINC and WiFi stayed down (bench:
+// 2 of 2). The escalation no longer honours the latch (final gate), and this
+// clear keeps SYST:COMM:LAN:POWer? truthful, as after PowerOn(). A successful
+// init clears the latch anyway (MainState's INIT case). This runs on the WiFi
+// task after the standby teardown, so it cannot land between a concurrent
+// LAN:POWer 0's latch and its Deinit.
+static bool StandbyReinitRequestLocked(bool userEnabled) {
+    gWifiReinitDeadlineTick = 0;  // cancel any pending deferred-INIT
+    if (gStateMachineContext.pWifiSettings == NULL || !userEnabled) {
+        return false;
+    }
+    gStateMachineContext.pWifiSettings->isEnabled = 1;
+    gWincDeepPowerOff = false;
+    return true;
+}
+
+// #1602: called by MainState's INIT case while the driver is not READY. If the
+// driver is latched in an error state (a VALID object whose status is negative,
+// the same test as the INIT_FAULT link state), reset the WINC: arm a hard reset
+// whose deferred INIT runs after the episode's backoff, and queue DEINIT, which
+// is what calls WDRV_WINC_Deinitialize(). Returns true when the caller must not
+// re-queue INIT: a reset is now armed, or one already was (its deferred INIT
+// re-enters INIT; re-queueing would race the DEINIT and double the reset).
+//
+// Same rules as MaybeResetWincForRxDone(): not inside an APPLY (the caller
+// keeps re-queueing INIT, and the next pass after the APPLY gate drops tries
+// again), and only while WiFi is enabled. Logs once per episode.
+//
+// Unlike the other resets it does NOT honour the deep-power-down latch
+// (fw#1605 final gate). Only a successful init clears it after an APPLY or
+// ENAbled bring-up that follows LAN:POWer 0, so honouring it here left a
+// failed init there unreset. Ignoring it cannot override a power-off: the
+// isEnabled test below runs in the same critical section as the arm, and
+// wifi_manager_Deinit() (which PowerOff() runs right after setting the
+// latch) zeroes isEnabled and cancels the deadline in one critical section.
+// So an arm after that Deinit is refused, and one before it is cancelled by
+// it, and the DEINIT then honours the latch.
+static bool MaybeResetWincForInitFault(void) {
+    SYS_STATUS status;
+    uint32_t delayMs = 0;
+    bool armed = false;
+    bool inFlight = false;
+    bool first = false;
+
+    if (SYS_MODULE_OBJ_INVALID == sysObj.drvWifiWinc) {
+        return false;
+    }
+    status = WDRV_WINC_Status(sysObj.drvWifiWinc);
+    if (status >= SYS_STATUS_UNINITIALIZED) {
+        return false;   // UNINITIALIZED / BUSY: the init is still moving
+    }
+    if (gApplyInProgress || IsWithinApplyTeardownWindow()) {
+        return false;
+    }
+    if (gStateMachineContext.pWifiSettings == NULL) {
+        return false;
+    }
+    taskENTER_CRITICAL();
+    if (GetEventFlagStatus(gStateMachineContext.eventFlags,
+            WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED) ||
+        GetEventFlagStatus(gStateMachineContext.eventFlags,
+            WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {
+        // fw#1605 re-gate 2: a WiFi firmware update owns the chip once it is
+        // requested. This reset's DEINIT would carry MainState's ENTRY into
+        // the bridge before the update's APPLY (USB goes transparent), so it
+        // stands down; the APPLY takes the rescue path. Tested in the same
+        // critical section as the request's (wifi_manager_Request...).
+    } else if (gWifiReinitDeadlineTick != 0) {
+        inFlight = true;
+    } else if (gStateMachineContext.pWifiSettings->isEnabled) {
+        delayMs = (gWincInitFaultBackoffMs == 0U) ?
+                WINC_INIT_FAULT_BACKOFF_MIN_MS : gWincInitFaultBackoffMs;
+        armed = ArmHardResetForLocked(delayMs);
+        if (armed) {
+            first = !gWincInitFaultEpisode;
+            gWincInitFaultEpisode = true;
+            gWincInitFaultResets++;   // RMW; STATS:CLEar writes it from SCPI
+            gWincInitFaultBackoffMs =
+                    (delayMs >= WINC_INIT_FAULT_BACKOFF_MAX_MS / 2U) ?
+                    WINC_INIT_FAULT_BACKOFF_MAX_MS : delayMs * 2U;
+        }
+    }
+    taskEXIT_CRITICAL();
+    if (inFlight) {
+        return true;
+    }
+    if (!armed) {
+        return false;
+    }
+    Iperf2_Stop();
+    if (first) {
+        LOG_E("WiFi: WINC init failed (driver status %d); resetting the WINC, retrying with backoff",
+              (int)status);
+    }
+    LOG_I("WiFi: hard reset for a failed WINC init (DEINIT -> INIT in %lu ms)",
+          (unsigned long)delayMs);
+    InvalidateStaLinkState();
+    if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
+        LOG_E("WiFi: WINC reset for a failed init failed to queue");
+    }
+    return true;
+}
+
+// #1602: end a failed-init episode; the next one starts at the minimum
+// backoff. The caller holds a critical section: the WifiTask and the SCPI
+// tasks both reach this.
+static void WincInitFaultEpisodeEndLocked(void) {
+    gWincInitFaultEpisode = false;
+    gWincInitFaultBackoffMs = 0U;
+}
+
+uint32_t wifi_manager_GetWincInitFaultResets(void) {
+    return gWincInitFaultResets;
+}
+
+bool wifi_manager_InitFaultEpisodeOpen(void) {
+    return gWincInitFaultEpisode;
+}
+
+void wifi_manager_ClearWincInitFaultResets(void) {
+    gWincInitFaultResets = 0;
 }
 
 static void MaybeReconcileStaConnected(void) {
@@ -4340,7 +4612,18 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
         if (gWifiReinitDeadlineTick != 0 &&
             (int32_t)(xTaskGetTickCount() - gWifiReinitDeadlineTick) >= 0) {
             gWifiReinitDeadlineTick = 0;
-            if (gStateMachineContext.pWifiSettings != NULL) {
+            // #1602 (fw#1605 re-gate): a WiFi firmware update owns the chip
+            // once it is requested. A reset's DEINIT can carry MainState's
+            // ENTRY into the bridge before the update's APPLY, and an INIT
+            // queued now would run against the chip in download mode (or,
+            // before the bridge, fail and reset again). The update's APPLY or
+            // its reboot brings WiFi back, so the deferred INIT stands down.
+            if (GetEventFlagStatus(gStateMachineContext.eventFlags,
+                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED) ||
+                GetEventFlagStatus(gStateMachineContext.eventFlags,
+                    WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_READY)) {
+                /* stand down: nothing to queue */
+            } else if (gStateMachineContext.pWifiSettings != NULL) {
                 gStateMachineContext.pWifiSettings->isEnabled = 1;
                 doInit = true;
             }
@@ -4514,7 +4797,15 @@ uint32_t wifi_manager_GetListenSocketUptimeSec(void) {
 }
 
 void wifi_manager_RequestWifiFirmwareUpdate(void) {
+    // fw#1605 re-gate 2: the request also cancels a reset's deferred INIT and
+    // ends a failed-init episode, in one critical section with the flag, so
+    // the update's APPLY takes the rescue path with no reset racing it. The
+    // escalation tests the flag in its own critical section.
+    taskENTER_CRITICAL();
     SetEventFlag(&gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED);
+    gWifiReinitDeadlineTick = 0;
+    WincInitFaultEpisodeEndLocked();
+    taskEXIT_CRITICAL();
 }
 
 bool wifi_manager_IsWifiFirmwareUpdateActive(void) {
