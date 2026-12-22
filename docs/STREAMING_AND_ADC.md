@@ -337,6 +337,8 @@ The firmware computes a maximum safe streaming frequency as a `min()` of an **AD
 
 **Effective limit (NQ1):** `min(Streaming_AdcAdditiveCap_NQ1(nT1, nT2user, nMon, isPB, isJson, voltagePrecision), MC12b_HardwareScanMaxFreq(scanCount) [only when a scan is armed], TransportMax(interface, encoding, n))`
 
+**A USB stream that also logs to SD is capped for the log too (#1628).** START logs to SD on any non-WiFi interface when `SD:ENAble 1` and a file name is set (`Streaming_SdLoggingFor`, the one predicate START and the cap share). For `INTerface 0` with the log on, the transport term is `min(USB, SD, USB+SD)` (`Streaming_SessionTransportMaxFreq`): each curve was measured on part or all of that workload, so each bounds it, and USB+SD's is the one that catches the 1-channel CSV cell (#719). On NQ1 the SD writer-vs-scan term `Streaming_SdAdditiveCap_NQ1` applies as well (`Streaming_SdAdditiveApplies`: SD always, USB only with the log). Before #1628 only the USB terms applied: at 5 channels of CSV the session was admitted at 5,978 Hz and the log dropped about three quarters of its data while the USB side stayed clean. The cap there is now 2,117 Hz (SD CSV transport, `36000/(12+5)`). `INTerface 3` (USB+SD), SD and WiFi are unchanged.
+
 The last two additive arguments are **#832** and both exist to keep a raise
 inside the conditions it was measured under. `isJson` excludes JSON from the
 pure-T1 CSV refit — it shares that branch and is *additive-bound* at USB 1ch,
