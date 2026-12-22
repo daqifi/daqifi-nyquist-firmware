@@ -5672,6 +5672,16 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "SdWriteErrors=%u\r\n", (unsigned)sdm.writeErrors);
         scpi_printf(context, "SdWriteMaxLatencyMs=%u\r\n", (unsigned)sdm.writeMaxLatencyMs);
         scpi_printf(context, "SdWriteAlignedCopies=%u\r\n", (unsigned)sdm.writeAlignedCopies);
+        /* #1621: the SD circular ring's high-water mark (SdRingMinFreeBytes=-1
+         * until a write reached it), and the longest a full sector waited in
+         * it before the SD task drained it -- the whole no-drain window
+         * (f_write + f_sync + scheduling), where SdWriteMaxLatencyMs is one
+         * disk_write. A long card stall the ring rode out shows here with
+         * SdDroppedBytes=0; one it did not shows SdRingMinFreeBytes near 0. */
+        scpi_printf(context, "SdRingFillMaxBytes=%u\r\n", (unsigned)sdm.ringFillMaxBytes);
+        scpi_printf(context, "SdRingMinFreeBytes=%ld\r\n",
+                    (sdm.ringFillMaxBytes == 0u) ? -1L : (long)sdm.ringMinFreeBytes);
+        scpi_printf(context, "SdRingDrainWaitMaxMs=%u\r\n", (unsigned)sdm.ringDrainWaitMaxMs);
     }
     {
         /* #1167: the card's free space during (and after) an SD session, and

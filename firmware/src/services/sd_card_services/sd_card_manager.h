@@ -1018,6 +1018,13 @@ bool sd_card_manager_WriteIsStreamingLog(void);
         uint32_t writeErrors;         /**< disk_write returned error */
         uint32_t writeMaxLatencyMs;   /**< Worst-case single write latency */
         uint32_t writeAlignedCopies;  /**< Writes needing aligned buffer copy */
+        /* #1621: the SD circular ring, measured where it fills and drains, so
+         * "did a card stall outlast the ring" is read, not inferred. */
+        uint32_t ringFillMaxBytes;    /**< Most bytes the ring held (producer side, incl. a refused add) */
+        uint32_t ringMinFreeBytes;    /**< Ring free space at that high-water mark */
+        uint32_t ringDrainWaitMaxMs;  /**< Longest a full sector waited in the ring before a drain:
+                                           spans f_write + f_sync + scheduling, unlike writeMaxLatencyMs
+                                           (one disk_write) */
     } sd_card_write_metrics_t;
 
     /**
