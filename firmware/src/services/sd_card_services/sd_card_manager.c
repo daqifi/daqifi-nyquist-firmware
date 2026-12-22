@@ -336,7 +336,8 @@ _Static_assert(SD_MANIFEST_LINE_MAX <= 255u,
  * provoke the card's long internal stalls. SD_SYNC_DIAG=1 is a DIAGNOSTIC
  * build for one A/B, NOT for shipping: it syncs by time only, every
  * SD_SYNC_DIAG_PERIOD_MS, so a card pull or power loss can lose up to that
- * much more data (#1445 counts it). The shipped values are the #147 ones. */
+ * much more data (#1445 counts it). The shipped values are the #147 ones.
+ * (A #pragma message, not #warning: the build runs with -Werror.) */
 #ifndef SD_SYNC_DIAG
 #define SD_SYNC_DIAG 0
 #endif
@@ -344,7 +345,7 @@ _Static_assert(SD_MANIFEST_LINE_MAX <= 255u,
 #ifndef SD_SYNC_DIAG_PERIOD_MS
 #define SD_SYNC_DIAG_PERIOD_MS      1000U
 #endif
-#warning "SD_SYNC_DIAG build: periodic f_sync by time only -- diagnostic image, do not ship (#1621)"
+#pragma message("SD_SYNC_DIAG build: periodic f_sync by time only -- diagnostic image, do not ship (#1621)")
 #define SD_STREAM_SYNC_BYTES        UINT32_MAX              /* byte trigger off */
 #define SD_STREAM_SYNC_MAX_MS       SD_SYNC_DIAG_PERIOD_MS
 #else
