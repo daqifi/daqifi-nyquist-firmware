@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """#1569 (A): the 1-channel JSON-over-USB cap with the digital port on.
 
-JSON writes one object per sample set (#1569), and with the digital port on a
-single NQ1 channel over USB sustains 70 % of the 8602 Hz cap and no more (fit
-of the #1569 image: 70 % = 6021 Hz fits, 75 % = 6451 Hz drops). So
+With the digital port on, a single NQ1 channel's JSON over USB is capped at
+70 % of the 8602 Hz cap; the basis is in streaming.h at the define. On the
+shipped encoder (two objects per tick with the port on) 70 % = 6021 Hz and
+75 % = 6451 Hz both fit and the operator kept 70 %; the 75 % drops were an
+earlier encoder's, which put digital samples inside the set's object. So
 Streaming_TransportMaxFreq takes a dioOn argument, and with it the USB/NQ1 JSON
 single becomes 800e6 / (93001 * 100 / 70) = 6021 Hz, derived from the same
 period the additive branch uses for 8602.

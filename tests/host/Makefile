@@ -2613,6 +2613,21 @@ check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/H
 	  || { python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
 	@python3 check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
 
+.PHONY: check-1602-init-fault-wiring
+# #1602: MainState's INIT case calls the failed-init escalation before it
+# re-queues INIT, a successful init and wifi_manager_Deinit end the episode,
+# and STATS?/STATS:CLEar carry WincInitFaultResets; CONnected? answers INITFAULT
+# for the whole episode; the WINC:FAULT kind-3 injection sits where a real
+# init fails. The escalation itself is driven for real by $(WIFI881_BIN), the
+# APPLY cancel by $(UPDATE1580_BIN), kind 3's state by $(HIF1592_BIN).
+check-1602-init-fault-wiring: check_1602_init_fault_wiring.py \
+                              $(WIFI_MGR_SRC) ../../firmware/src/services/SCPI/SCPIInterface.c \
+                              ../../firmware/src/services/SCPI/SCPILAN.c \
+                              ../../firmware/src/config/default/driver/winc/drv/driver/nmdrv.c
+	@python3 check_1602_init_fault_wiring.py --self-test >/dev/null \
+	  || { python3 check_1602_init_fault_wiring.py --self-test; exit 1; }
+	@python3 check_1602_init_fault_wiring.py
+
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
                              ../../firmware/src/services/SCPI/SCPIInterface.c \
@@ -9537,7 +9552,11 @@ WIFI881_BIN := run_881_wifi_tests
 WIFI881_GEN := gen_881_wifi_reset.h
 WIFI881_DEFS := gen_881_wifi_defs.h
 IPERF2_SRC  := ../../firmware/src/services/wifi_services/iperf2/iperf2.c
-WIFI881_FNS := 'static bool ArmHardResetLocked(void) {' \
+WIFI881_FNS := 'static bool ArmHardResetForLocked(uint32_t delayMs) {' \
+               'static bool ArmHardResetLocked(void) {' \
+               'static void WincInitFaultEpisodeEndLocked(void) {' \
+               'static bool MaybeResetWincForInitFault(void) {' \
+               'static bool StandbyReinitRequestLocked(bool userEnabled) {' \
                'static hard_reset_result_t HardResetImpl(void) {' \
                'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
                'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {' \
@@ -9564,6 +9583,11 @@ $(WIFI881_BIN): test_881_wifi_reset.c test_framework.h $(WIFI_MGR_SRC) $(IPERF2_
 	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly six."; \
 	   rm -f $(WIFI881_GEN) $(WIFI881_GEN).part; exit 1; }; \
 	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_ZERO_GRANT_[A-Z_]+ ' > $(WIFI881_DEFS); \
+	 n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -cE '^#define WINC_INIT_FAULT_BACKOFF_M[AI][XN]_MS '`; \
+	 test "$$n" = 2 || { echo "ERROR: the two #1602 WINC_INIT_FAULT_BACKOFF_* defines"; \
+	   echo "       found $$n time(s) in $(WIFI_MGR_SRC); need exactly two."; \
+	   rm -f $(WIFI881_GEN) $(WIFI881_DEFS) $(WIFI881_GEN).part; exit 1; }; \
+	 tr -d '\r' < $(WIFI_MGR_SRC) | grep -E '^#define WINC_INIT_FAULT_BACKOFF_M[AI][XN]_MS ' >> $(WIFI881_DEFS); \
 	 rm -f $(WIFI881_GEN).part
 	$(CC) $(CFLAGS) -o $@ test_881_wifi_reset.c
 
@@ -9838,7 +9862,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1547-pwm-off-m
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)

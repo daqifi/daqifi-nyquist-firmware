@@ -5210,6 +5210,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
     }
     wifi_manager_ClearStaLinkStats();  // #1580: device health, so CLEar only, never START
     wifi_manager_ClearWincZeroGrantStats();  // #1592: likewise
+    wifi_manager_ClearWincInitFaultResets();  // #1602: likewise
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
     AInSampleList_PoolResetMaxUsed();
@@ -5570,6 +5571,9 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         // them (since boot / STATS:CLEar, not stream START).
         scpi_printf(context, "WincZeroGrants=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrants());
         scpi_printf(context, "WincZeroGrantResets=%lu\r\n", (unsigned long)wifi_manager_GetWincZeroGrantResets());
+        // #1602: WINC resets made for a failed WINC init (since boot /
+        // STATS:CLEar, not stream START).
+        scpi_printf(context, "WincInitFaultResets=%lu\r\n", (unsigned long)wifi_manager_GetWincInitFaultResets());
         {
             // #1580: STA link-loss episodes (since boot / STATS:CLEar, not
             // stream START); definitions at wifi_manager_sta_link_stats_t.
@@ -11424,8 +11428,14 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  *   2  the next n buffer requests are duplicated: the first grant is
  *      abandoned (leaked) and the buffer asked for again. ~50 leave the WINC
  *      with no TX buffers, which the zero-grant backstop must then reset.
- *   0  disarm both (n ignored but required).
- * Ended by any WINC (re)initialisation, so also by a reboot.
+ *   3  #1602: the next n WINC inits fail, the way a dead first SPI read
+ *      fails them (nmdrv.c), which latches the WINC driver's error state.
+ *      n is at most WINC_FAULT_INIT_MAX_N: each failure costs one reset
+ *      and a backoff step (2 s doubling to 60 s).
+ *   0  disarm all (n ignored but required).
+ * Kinds 1 and 2 are ended by any WINC (re)initialisation; kind 3 is consumed
+ * by them, one per init. Arming any kind disarms the others; a reboot ends
+ * all of them.
  *
  * Its own command, not a value of SYST:STOR:SD:FAILNext: that one is SD's,
  * armed and consumed in the SD stack (drv_sdspi.c, sd_card_manager.c), and
@@ -11433,6 +11443,9 @@ static scpi_result_t SCPI_DiagADCGet(scpi_t * context)
  * reason FAILNext gives (SCPIStorageSD.c): it exists to break the device.
  * Both edges are logged, never deduplicated. Behind HOOK_WINC_FAULT(). */
 #define WINC_FAULT_MAX_N 1000
+/* kind 3: from a fresh episode, 2+4+8+16+32 s of backoff at most. A re-arm
+ * inside an open episode continues its backoff, up to 60 s per failure. */
+#define WINC_FAULT_INIT_MAX_N 5
 static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
 {
     int32_t kind, n;
@@ -11446,7 +11459,8 @@ static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
     if (!SCPI_ParamInt32(context, &kind, TRUE) || !SCPI_ParamInt32(context, &n, TRUE)) {
         return SCPI_RES_ERR;
     }
-    if (kind < 0 || kind > 2 || n < 0 || n > WINC_FAULT_MAX_N) {
+    if (kind < 0 || kind > 3 || n < 0 || n > WINC_FAULT_MAX_N
+            || (kind == 3 && n > WINC_FAULT_INIT_MAX_N)) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
@@ -11847,8 +11861,12 @@ static const scpi_command_t scpi_commands[] = {
      * documented) against SCPI_NotImplemented, so this costs no new command
      * table entry. Reply is a bare mnemonic -- match it WHOLE, not by prefix:
      *   INIT       WINC bring-up in progress; transient, poll again
-     *   INITFAULT  WINC answers SPI but m2m_wifi_init_start never completed;
-     *              wifi_manager re-queues INIT forever. Does NOT self-clear.
+     *   INITFAULT  WINC answers SPI but m2m_wifi_init_start never completed.
+     *              #1602: the firmware now resets the WINC and retries with a
+     *              backoff (2 s doubling to 60 s). It reads INITFAULT for the
+     *              whole episode, backoff included, and INIT while a retry's
+     *              init runs; it clears when an init succeeds.
+     *              STATS? WincInitFaultResets counts the resets.
      *   NOLINK     radio up; STA not associated, or the soft-AP never started
      *   APIDLE     soft-AP up and BEACONING with nobody on it -- no station
      *              associated and no TCP client

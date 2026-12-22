@@ -159,8 +159,12 @@ void hif_grant_counts(uint32_t *pu32Zero, uint32_t *pu32Real, uint32_t *pu32Epoc
 void hif_boot_scrub(void);
 /* #1592: SYSTem:DIAGnostic:WINC:FAULT <kind>,<n> (test hook build only):
  * 1 = the next n buffer requests lose their SPI response, 2 = the next n are
- * duplicated; 0 disarms both. Ended by any WINC (re)initialisation. */
+ * duplicated, 3 = the next n WINC inits fail (#1602); 0 disarms all. Kinds 1
+ * and 2 are ended by any WINC (re)initialisation; kind 3 is consumed by them,
+ * one per init. Arming any kind disarms the others. */
 uint32_t hif_fault_arm(uint8_t u8Kind, uint32_t n);
+/* #1602: 1 = fail this WINC init (WINC:FAULT 3 armed; consumes one). */
+uint8_t hif_fault_take_init_fail(void);
 /* #1592 r5: injections consumed since the last arm (never cleared by a WINC
  * re-init) and driver (re)initialisations since it; both 0 before the first
  * arm after boot. Read it BEFORE the next hif_fault_arm(), which resets it. */
