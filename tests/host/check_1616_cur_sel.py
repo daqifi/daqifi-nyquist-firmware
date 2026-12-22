@@ -18,16 +18,21 @@ the part's specified range. Checks, all read from the sources:
       RK6. Each macro body must be ONE hex literal.
   C3  PowerApi.c: Power_SelectRailCurrentLimit() is exactly the reviewed body
       (latch 0 BEFORE output-enable; release then latch 0; no-op unless
-      CUR_SEL_Driven). It is called exactly three times: as the LAST statement
-      of Power_Init() with false, and in Power_Write()'s 5 V branch AFTER
-      PWR_5V_EN_Set() with true and BEFORE PWR_5V_EN_Clear() with false.
+      CUR_SEL_Driven). It is named exactly four times: its definition, the
+      release right after Power_Init() stores its pointers, and Power_Write()'s
+      5 V branch, which must sit in ONE critical section with the latch read:
+      rail on THEN select(true); select(false) THEN rail off. None of the three
+      functions may contain a preprocessor directive, and each is defined once.
   C4  the per-variant gate: PWR_5V_CUR_SEL_PIN is GPIO_PIN_RK6, the common
       power config carries the flag through, NQ1 passes true and NQ2/NQ3 pass
       false (their RK6 wiring has not been checked).
-  C5  nothing else in firmware/src names RK6 or the CUR_SEL pin, writes a
-      port K register directly, or puts a DIO/power table entry on bit 6 of a
-      port K macro; and core.yml leaves package pin 94 (RK6) unassigned, so
-      an MCC regeneration cannot start driving it.
+  C5  nothing else in firmware/src names RK6 or the CUR_SEL pin (by name or
+      by a GPIO_PIN cast of its number), the CUR_SEL_Driven flag or the
+      helper; names a port K register; passes a port K to a GPIO_Port call; or
+      puts an entry on bit 6 of a port K (alias or literal); and core.yml
+      leaves package pin 94 (RK6) unassigned, so an MCC regeneration cannot
+      start driving it. Code written to hide a write (token pasting, pointer
+      arithmetic from another port) is out of scope.
 Then each mutant must fail, with its own expected message.
 
 All parsing runs on a preprocessed copy: backslash-newline joined FIRST, then
@@ -224,6 +229,8 @@ HELPER = norm('''
         GPIO_PinClear(pConfig->CUR_SEL_Pin);
     }''')
 RAIL_BLOCK = norm('''
+    taskENTER_CRITICAL();
+    EN_5_10V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_5_10V_Ch, pConfig->EN_5_10V_Bit);
     if (EN_5_10V_Val_Current != pWriteVariables->EN_5_10V_Val) {
         if (pWriteVariables->EN_5_10V_Val) {
             PWR_5V_EN_OutputEnable();
@@ -233,31 +240,48 @@ RAIL_BLOCK = norm('''
             Power_SelectRailCurrentLimit(false);
             PWR_5V_EN_Clear();
         }
-    }''')
+    }
+    taskEXIT_CRITICAL();''')
+INIT_HEAD = norm('''
+    pConfig = pInitConfig;
+    pData = pInitData;
+    pWriteVariables = pInitVars;
+    Power_SelectRailCurrentLimit(false);''')
 CALL = 'Power_SelectRailCurrentLimit'
 
 
 def check_power(power_c):
     errs = []
     src = preprocess(power_c)
-    defs = re.findall(r'\bstatic\s+void\s+%s\s*\(\s*bool\s+high\s*\)\s*\{' % CALL, src)
-    if len(defs) != 1:
-        return ['C3 PowerApi.c: expected one `static void %s(bool high)` definition, found %d' % (CALL, len(defs))]
-    helper = func_body(src, CALL)
-    if helper is None or norm(helper) != HELPER:
+    for name, rx in ((CALL, r'\bstatic\s+void\s+%s\s*\(\s*bool\s+high\s*\)\s*\{' % CALL),
+                     ('Power_Init', r'\bvoid\s+Power_Init\s*\([^;{)]*\)\s*\{'),
+                     ('Power_Write', r'\bvoid\s+Power_Write\s*\(\s*void\s*\)\s*\{')):
+        n = len(re.findall(rx, src))
+        if n != 1:
+            errs.append('C3 PowerApi.c: expected one definition of %s, found %d' % (name, n))
+    if errs:
+        return errs
+    # Every mention of the helper, not only the ones that look like calls: a
+    # call with a parenthesised argument or through a macro alias is still a
+    # mention. One definition plus the three reviewed calls.
+    n = len(re.findall(r'\b%s\b' % CALL, src))
+    if n != 4:
+        errs.append('C3 PowerApi.c: %s is named %d times, expected 4 (its definition and '
+                    'the three reviewed calls)' % (CALL, n))
+    bodies = {name: func_body(src, name) for name in (CALL, 'Power_Init', 'Power_Write')}
+    for name, body in bodies.items():
+        if body is not None and re.search(r'^[ \t]*#', body, re.M):
+            errs.append('C3 PowerApi.c: %s() contains a preprocessor directive; conditional '
+                        'compilation can drop the reviewed code' % name)
+    if bodies[CALL] is None or norm(bodies[CALL]) != HELPER:
         errs.append('C3 PowerApi.c: %s() is not the reviewed body (latch 0 before output-enable; '
                     'release then latch 0; no-op unless CUR_SEL_Driven)' % CALL)
-    calls = re.findall(r'\b%s\s*\(([^)]*)\)\s*;' % CALL, src)
-    if len(calls) != 3:
-        errs.append('C3 PowerApi.c: %s is called %d times, expected exactly 3 '
-                    '(Power_Init, and both arms of the 5 V rail branch)' % (CALL, len(calls)))
-    init = func_body(src, 'Power_Init')
-    if init is None or not norm(init).endswith(norm('%s(false);' % CALL)):
-        errs.append('C3 PowerApi.c: Power_Init() does not end by releasing CUR_SEL (%s(false))' % CALL)
-    write = func_body(src, 'Power_Write')
-    if write is None or RAIL_BLOCK not in norm(write):
-        errs.append('C3 PowerApi.c: Power_Write()\'s 5 V rail branch is not: rail on, THEN %s(true); '
-                    '%s(false), THEN rail off' % (CALL, CALL))
+    if bodies['Power_Init'] is None or not norm(bodies['Power_Init']).startswith(INIT_HEAD):
+        errs.append('C3 PowerApi.c: Power_Init() does not release CUR_SEL (%s(false)) right after '
+                    'storing its pointers' % CALL)
+    if bodies['Power_Write'] is None or RAIL_BLOCK not in norm(bodies['Power_Write']):
+        errs.append('C3 PowerApi.c: Power_Write()\'s 5 V rail branch is not, inside one critical '
+                    'section: rail on, THEN %s(true); %s(false), THEN rail off' % (CALL, CALL))
     return errs
 
 
@@ -281,37 +305,55 @@ def check_variants(src):
 
 
 # ---------------------------------------------------------------- C5
-ALLOWED_NAMES = {
-    # file -> number of occurrences of the RK6 / CUR_SEL pin names it may hold
-    'firmware/src/state/board/CommonBoardPinDefs.h': 2,   # the #define line
-    'firmware/src/state/board/CommonBoardConfig.h': 2,    # .CUR_SEL_Pin = PWR_5V_CUR_SEL_PIN
-    'firmware/src/HAL/Power/PowerApi.h': 1,
-    'firmware/src/HAL/Power/PowerApi.c': 4,               # the helper's four pin calls
+# What this scan can and cannot see. It reads the C text, not the compiled
+# program: it catches every ordinary way of naming RK6 or a port K register
+# (names, casts of the pin number, port-K calls, bitfields, address-of, table
+# entries), but not code built to hide it (token pasting such as LAT##p##SET,
+# pointer arithmetic from another port's register). Those are not edits a
+# reviewer would let through, and this check does not claim to.
+ALLOWED = {
+    # file -> {token class: count it may hold}. Anything not listed: 0.
+    'firmware/src/state/board/CommonBoardPinDefs.h': {'pin': 2},     # the #define line
+    'firmware/src/state/board/CommonBoardConfig.h': {'pin': 2, 'flag': 1},  # COMMON_POWER_CONFIG
+    'firmware/src/HAL/Power/PowerApi.h': {'pin': 1, 'flag': 1},      # the two fields
+    'firmware/src/HAL/Power/PowerApi.c': {'pin': 4, 'flag': 1, 'helper': 4},  # the helper and its calls
+    'firmware/src/services/SCPI/SCPIInterface.c': {'kreg': 1},       # a read of TRISK bit 5
 }
-PIN_NAMES = re.compile(r'\bGPIO_PIN_RK6\b|\bSYS_PORT_PIN_RK6\b|\bPWR_5V_CUR_SEL_PIN\b|\bCUR_SEL_Pin\b')
-K_WRITE = re.compile(r'\b(?:LAT|TRIS|ODC|CNPU|CNPD|ANSEL|CNEN)K(?:SET|CLR|INV)?\s*(?:[|&^]?=(?!=))'
-                     r'|\b(?:LAT|TRIS|ODC|CNPU|CNPD)Kbits\s*\.\s*\w*6\s*=(?!=)')
+TOKENS = {
+    'pin': re.compile(r'\bGPIO_PIN_RK6\b|\bSYS_PORT_PIN_RK6\b|\bPWR_5V_CUR_SEL_PIN\b|\bCUR_SEL_Pin\b'
+                      r'|\(\s*GPIO_PIN\s*\)\s*\(?\s*(?:150|0x96)[uU]?\b'),
+    'flag': re.compile(r'\bCUR_SEL_Driven\b'),
+    'helper': re.compile(r'\bPower_SelectRailCurrentLimit\b'),
+    'kreg': re.compile(r'\b(?:LAT|TRIS|ODC|CNPU|CNPD|ANSEL|CNEN|PORT)K(?:SET|CLR|INV|bits)?\b'),
+    'kcall': None,                                   # built per run: needs the K port aliases
+}
+TOKEN_WHAT = {'pin': 'names the RK6/CUR_SEL pin', 'flag': 'names CUR_SEL_Driven',
+              'helper': 'names Power_SelectRailCurrentLimit',
+              'kreg': 'names a port K register', 'kcall': 'passes a port K to a GPIO_Port call'}
 
 
 def scan_tree(files):
     errs = []
+    pins = preprocess(files.get(P['pins'], ''))
+    kports = sorted(set(re.findall(r'^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+GPIO_PORT_K\b', pins, re.M))
+                    | {'GPIO_PORT_K'})
+    kalt = '|'.join(re.escape(k) for k in kports)
+    tokens = dict(TOKENS)
+    tokens['kcall'] = re.compile(r'\bGPIO_Port\w*\s*\(\s*(?:%s)\b' % kalt)
+    kbit = [re.compile(r'\b(?:%s)\s*,\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt),
+            re.compile(r'=\s*(?:%s)\s*,\s*\.\w+\s*=\s*(?:PORTS_BIT_POS_)?(\d+)[uU]?\b' % kalt)]
     for rel, text in sorted(files.items()):
         src = preprocess(text)
-        n = len(PIN_NAMES.findall(src))
-        if n != ALLOWED_NAMES.get(rel, 0):
-            errs.append('C5 %s: names the RK6/CUR_SEL pin %d times, expected %d; only '
-                        'Power_SelectRailCurrentLimit may drive it' % (rel, n, ALLOWED_NAMES.get(rel, 0)))
-        for m in K_WRITE.finditer(src):
-            errs.append('C5 %s: writes a port K register directly (%r)' % (rel, m.group(0)))
-    pins = preprocess(files.get(P['pins'], ''))
-    kports = set(re.findall(r'^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+GPIO_PORT_K\b', pins, re.M))
-    for rel in (P['common'], P['nq1'], P['nq2'], P['nq3']):
-        src = preprocess(files.get(rel, ''))
-        for port in kports:
-            for b in re.findall(r'\b%s\s*,\s*PORTS_BIT_POS_(\d+)\b' % port, src) + \
-                    re.findall(r'=\s*%s\s*,\s*\.\w+\s*=\s*PORTS_BIT_POS_(\d+)\b' % port, src):
+        allowed = ALLOWED.get(rel, {})
+        for cls, rx in tokens.items():
+            n = len(rx.findall(src))
+            if n != allowed.get(cls, 0):
+                errs.append('C5 %s: %s %d times, expected %d; only Power_SelectRailCurrentLimit '
+                            'may drive RK6' % (rel, TOKEN_WHAT[cls], n, allowed.get(cls, 0)))
+        for rx in kbit:
+            for b in rx.findall(src):
                 if int(b) == CUR_SEL_BIT:
-                    errs.append('C5 %s: a table entry puts %s bit %s (RK6) under another driver' % (rel, port, b))
+                    errs.append('C5 %s: an entry puts port K bit %s (RK6) under another driver' % (rel, b))
     return errs
 
 
@@ -409,14 +451,31 @@ MUTANTS = [
      _swap('            Power_SelectRailCurrentLimit(false);\n            PWR_5V_EN_Clear();',
            '            PWR_5V_EN_Clear();\n            Power_SelectRailCurrentLimit(false);'), RAIL_MSG),
     ('Power_Init no longer releases', 'power_c',
-     _swap('    Power_SelectRailCurrentLimit(false);\n}\n\n/* #1485', '}\n\n/* #1485'), 'does not end by releasing'),
-    ('a fourth call', 'power_c',
-     _swap('    pWriteVariables->EN_3_3V_Val = true;\n', '    pWriteVariables->EN_3_3V_Val = true;\n'
-           '    Power_SelectRailCurrentLimit(true);\n'), 'expected exactly 3'),
+     _swap('    Power_SelectRailCurrentLimit(false);\n\n    /* Defensive zero-init', '    /* Defensive zero-init'),
+     'does not release CUR_SEL'),
+    ('release moved to the end of Power_Init', 'power_c',
+     lambda t: _swap('    pWriteVariables->EN_3_3V_Val = true;\n}\n',
+                     '    pWriteVariables->EN_3_3V_Val = true;\n    Power_SelectRailCurrentLimit(false);\n}\n')(
+         _swap('    Power_SelectRailCurrentLimit(false);\n\n    /* Defensive zero-init', '    /* Defensive zero-init')(t)),
+     'does not release CUR_SEL'),
+    ('a fourth call, argument in parentheses', 'power_c',
+     _swap('    pWriteVariables->EN_3_3V_Val = true;\n}\n',
+           '    pWriteVariables->EN_3_3V_Val = true;\n    Power_SelectRailCurrentLimit((true));\n}\n'), 'expected 4'),
+    ('a call through a macro alias', 'power_c',
+     _swap('    pWriteVariables->EN_3_3V_Val = true;\n}\n',
+           '    pWriteVariables->EN_3_3V_Val = true;\n#define SEL Power_SelectRailCurrentLimit\n    SEL(true);\n}\n'),
+     'expected 4'),
+    ('rail branch compiled out by #if 0', 'power_c',
+     lambda t: _swap('    taskEXIT_CRITICAL();\n    \n    if (EN_12V_Val_Current',
+                     '    taskEXIT_CRITICAL();\n#else\n    PWR_5V_EN_Set();\n#endif\n    \n    if (EN_12V_Val_Current')(
+         _swap('    taskENTER_CRITICAL();\n    EN_5_10V_Val_Current', '#if 0\n    taskENTER_CRITICAL();\n    EN_5_10V_Val_Current')(t)),
+     'preprocessor directive'),
+    ('rail branch outside the critical section', 'power_c',
+     _swap('    taskENTER_CRITICAL();\n    EN_5_10V_Val_Current', '    EN_5_10V_Val_Current'), RAIL_MSG),
     ('release hidden by a line splice', 'power_c',
      _swap('            Power_SelectRailCurrentLimit(false);\n            PWR_5V_EN_Clear();',
            '            // release \\\n            Power_SelectRailCurrentLimit(false);\n            PWR_5V_EN_Clear();'),
-     RAIL_MSG),
+     'expected 4'),
     # C4: variants
     ('NQ3 drives RK6', 'nq3', _swap('COMMON_POWER_CONFIG(false)', 'COMMON_POWER_CONFIG(true)'), 'variant NQ3'),
     ('NQ1 stops driving RK6', 'nq1', _swap('COMMON_POWER_CONFIG(true)', 'COMMON_POWER_CONFIG(false)'), 'variant NQ1'),
@@ -427,10 +486,28 @@ MUTANTS = [
     # C5: the rest of the tree
     ('another writer drives RK6', 'files:firmware/src/app_freertos.c',
      lambda t: t + '\nvoid x(void) { GPIO_PinSet(GPIO_PIN_RK6); }\n', 'names the RK6/CUR_SEL pin'),
+    ('the pin by number', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PinSet((GPIO_PIN)150U); }\n', 'names the RK6/CUR_SEL pin'),
+    ('a port-K call with the port literal', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortSet(GPIO_PORT_K, 0x40U); GPIO_PortOutputEnable(GPIO_PORT_K, 0x40U); }\n',
+     'passes a port K'),
+    ('a port-K call through a port alias', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { GPIO_PortWrite(DIO_EN_5_PORT, 1u<<6, 1u<<6); }\n', 'passes a port K'),
     ('direct LATK write elsewhere', 'files:firmware/src/HAL/DIO.c',
-     lambda t: t + '\nvoid y(void) { LATKSET = 0x40U; }\n', 'writes a port K register directly'),
+     lambda t: t + '\nvoid y(void) { LATKSET = 0x40U; }\n', 'names a port K register'),
+    ('a LATK bitfield word write', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { LATKbits.w = 0x40U; }\n', 'names a port K register'),
+    ('a pointer to LATKSET', 'files:firmware/src/app_freertos.c',
+     lambda t: t + '\nvoid x(void) { volatile uint32_t *p = &LATKSET; *p = 0x40U; }\n', 'names a port K register'),
     ('a DIO enable moved onto RK6', 'common',
      _swap('DIO_EN_5_PORT, PORTS_BIT_POS_7,', 'DIO_EN_5_PORT, PORTS_BIT_POS_6,'), 'under another driver'),
+    ('a table entry with the port literal', 'common',
+     _swap('DIO_EN_5_PORT, PORTS_BIT_POS_7,', 'GPIO_PORT_K, PORTS_BIT_POS_6,'), 'under another driver'),
+    ('a table entry with a bare bit number', 'common',
+     _swap('DIO_EN_5_PORT, PORTS_BIT_POS_7,', 'DIO_EN_5_PORT, 6,'), 'under another driver'),
+    ('NQ3 overrides the flag after the macro', 'nq3',
+     _swap('COMMON_POWER_CONFIG(false),', 'COMMON_POWER_CONFIG(false), .PowerConfig.CUR_SEL_Driven = true,'),
+     'names CUR_SEL_Driven'),
     ('MCC assigns pin 94', 'core',
      lambda t: re.sub(r"(BSP_PIN_94_FUNCTION_TYPE:\n(?:.*\n){0,6}?\s+value: )''", r'\1GPIO', t, count=1),
      'package pin 94'),

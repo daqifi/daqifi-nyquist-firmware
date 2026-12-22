@@ -385,6 +385,14 @@ void Power_Init(
     pData = pInitData;
     pWriteVariables = pInitVars;
 
+    /* #1616: release CUR_SEL first, so the "high limit only while the 5 V
+     * rail is on" rule holds for the whole app run. The rail is off here
+     * (GPIO_Initialize latches PWR_5V_EN low). CUR_SEL is not released
+     * already: the bootloader's SYS_PORTS_Initialize makes RK6 an output at
+     * latch 0 and GPIO_Initialize never changes its direction, so after a
+     * bootloader handoff it would otherwise stay driven low (high limit). */
+    Power_SelectRailCurrentLimit(false);
+
     /* Defensive zero-init for retained-RAM safety (#409). tPowerData and
      * tPowerWriteVars live in COHERENTBSS / kseg0 best-fit .bss.* — neither
      * is zeroed by crt0, so values survive MCLR / IPE flash unless we wipe
@@ -439,13 +447,6 @@ void Power_Init(
     PWR_3_3V_EN_Set();           // LATH bit 12 = 1 (no pin change yet — still input)
     PWR_3_3V_EN_OutputEnable();  // TRIS bit 12 = 0 (output, drives high)
     pWriteVariables->EN_3_3V_Val = true;
-
-    /* #1616: the 5 V rail is off here (GPIO_Initialize latches PWR_5V_EN low),
-     * so CUR_SEL must be released. It is not released already: the
-     * bootloader's SYS_PORTS_Initialize makes RK6 an output at latch 0 and
-     * GPIO_Initialize never changes its direction, so after a bootloader
-     * handoff it would otherwise stay driven low (high limit) forever. */
-    Power_SelectRailCurrentLimit(false);
 }
 
 /* #1485: the power task's half of Power_StandbyHealthSample. The rails have
@@ -641,7 +642,6 @@ void Power_Write(void) {
     bool EN_Vref_Val_Current;
 
     EN_3_3V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_3_3V_Ch, pConfig->EN_3_3V_Bit);
-    EN_5_10V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_5_10V_Ch, pConfig->EN_5_10V_Bit);
     EN_12V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_12V_Ch, pConfig->EN_12V_Bit);
     EN_Vref_Val_Current = ReadGpioPinStateLatched(pConfig->EN_Vref_Ch, pConfig->EN_Vref_Bit);
 
@@ -676,10 +676,17 @@ void Power_Write(void) {
     }
 
     // Check to see if we are changing the state of these power pins
+    // #1616: the high current limit is selected only while the rail is on:
+    // after PWR_5V_EN goes high, and released before it goes low. The read,
+    // the compare and both writes sit in one critical section because
+    // Power_Write also runs on the SCPI transports (SYSTem:FORce5V5POWer):
+    // a rail-off preempting between PWR_5V_EN_Set() and the select would
+    // otherwise leave CUR_SEL driven low with the rail off. Single SFR
+    // stores only.
+    taskENTER_CRITICAL();
+    EN_5_10V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_5_10V_Ch, pConfig->EN_5_10V_Bit);
     if (EN_5_10V_Val_Current != pWriteVariables->EN_5_10V_Val) {
         // PWR_5V_EN uses Port D, bit 0
-        // #1616: the high current limit is selected only while the rail is
-        // on: after PWR_5V_EN goes high, and released before it goes low.
         if (pWriteVariables->EN_5_10V_Val) {
             PWR_5V_EN_OutputEnable();
             PWR_5V_EN_Set();
@@ -689,6 +696,7 @@ void Power_Write(void) {
             PWR_5V_EN_Clear();
         }
     }
+    taskEXIT_CRITICAL();
     
     if (EN_12V_Val_Current != pWriteVariables->EN_12V_Val) {
         // PWR_12V_EN uses Port H, bit 15
