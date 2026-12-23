@@ -32,6 +32,10 @@ streaming.c:
       SCPIInterface.c every Streaming_SetDioInSet call passes a variable that
       was assigned `Streaming_SessionLogsDio()`. So the header's flag and the
       set layout are one frozen value.
+  (h) The pool-exhausted branch (`if (pPublicSampleList == NULL) {`) gives
+      `xTaskNotifyGive(gStreamingTaskHandle);` before its `continue;` (#1570
+      audit): an encoder that left a set queued must still be woken when
+      every slot is queued, or the session stalls with no data and no error.
   (d) fields_sd_metadata lists DaqifiOutMessage_digital_port_logged_tag, and
       its .Size equals the number of tags it lists (a tag past .Size is never
       encoded).
@@ -182,6 +186,23 @@ def check_streaming(src):
                              'block -- Streaming_SessionLogsDio would say false '
                              'for a PIPELINE session that DOES sample DIO')
 
+    pool = re.search(r'if\s*\(\s*pPublicSampleList\s*==\s*NULL\s*\)\s*\{', src)
+    if not pool:
+        fails.append('(h) the pool-exhausted `if (pPublicSampleList == NULL) {` '
+                     'block not found (NOT EVALUATED)')
+    else:
+        blk = src[pool.end():block_end(src, pool.end())]
+        give = re.search(r'\bxTaskNotifyGive\s*\(\s*gStreamingTaskHandle\s*\)\s*;', blk)
+        cont = [mm.start() for mm in re.finditer(r'\bcontinue\s*;', blk)]
+        if not cont:
+            fails.append('(h) the pool-exhausted block no longer ends in '
+                         '`continue;` (NOT EVALUATED)')
+        elif not give or give.start() > cont[-1]:
+            fails.append('(h) the pool-exhausted block reaches `continue;` '
+                         'without xTaskNotifyGive(gStreamingTaskHandle) -- an '
+                         'encoder that left a set queued is never woken again '
+                         'once every slot is queued (#1570 audit)')
+
     m = re.search(r'NanopbFlagsArray\s+fields_sd_metadata\s*=\s*\{\s*'
                   r'\.Size\s*=\s*(\d+)\s*,\s*\.Data\s*=\s*\{([^}]*)\}', src)
     if not m:
@@ -287,6 +308,15 @@ S_MUTANTS = [
      '        DaqifiOutMessage_digital_port_logged_tag,\n', ''),
     ('.Size is not bumped, so tag 77 is never encoded',
      '    .Size = 8,\n', '    .Size = 7,\n'),
+    ('the pool-exhausted path skips the encoder wake (#1570 audit)',
+     '                xTaskNotifyGive(gStreamingTaskHandle);\n'
+     '                __asm__ __volatile__ ("" ::: "memory");\n',
+     '                __asm__ __volatile__ ("" ::: "memory");\n'),
+    ('the pool-exhausted wake notifies the wrong task',
+     '                xTaskNotifyGive(gStreamingTaskHandle);\n'
+     '                __asm__ __volatile__ ("" ::: "memory");\n',
+     '                xTaskNotifyGive(gStreamingInterruptHandle);\n'
+     '                __asm__ __volatile__ ("" ::: "memory");\n'),
 ]
 C_MUTANTS = [
     ('a start path sizes the sets from the live enable',
@@ -350,7 +380,7 @@ def main():
     for f in fails:
         print('ERROR: #1377 --', f)
     if not fails:
-        print('check_1377_dio_wiring: OK (8 wiring checks)')
+        print('check_1377_dio_wiring: OK (9 wiring checks)')
     return 1 if fails else 0
 
 

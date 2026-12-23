@@ -1471,15 +1471,24 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                     taskEXIT_CRITICAL();
                 }
                 DioProbe_PulseEnd(3);
-                /* Pool exhausted: skip ADC trigger AND xTaskNotifyGive
-                 * by continuing to next loop iteration.  Goto-cleanup
-                 * is NOT used here because the pool_done label lands
-                 * before the ADC trigger code which the pool-exhausted
-                 * path MUST skip (preserves pre-PR behavior; the
-                 * original `continue` skipped both ADC trigger and
-                 * encoder-task notification).  Exit barrier
-                 * (pass-4 Qodo importance-9) pairs with the entry
-                 * barrier — see pool_done label below. */
+                /* Pool exhausted: skip the ADC trigger by continuing to the
+                 * next loop iteration.  Goto-cleanup is NOT used here
+                 * because the pool_done label lands before the ADC trigger
+                 * code, which the pool-exhausted path MUST skip.
+                 *
+                 * But WAKE THE ENCODER first (#1570 audit): it may have left a
+                 * set queued and gone back to waiting for a notification
+                 * (a JSON call that could fit only the metadata header
+                 * returns with its one set still queued). If every slot is
+                 * then in the queue, no later tick can allocate, so the
+                 * notification at the bottom of this loop never comes again
+                 * and the session stalls with no data and no error. The
+                 * wider digital-slot stride made that reachable with a pool
+                 * that used to have room for one more set. The give is the
+                 * same unconditional per-tick give the normal path makes.
+                 * Exit barrier (pass-4 Qodo importance-9) pairs with the
+                 * entry barrier -- see pool_done label below. */
+                xTaskNotifyGive(gStreamingTaskHandle);
                 __asm__ __volatile__ ("" ::: "memory");
                 gDeferredTaskInCritical = 0;
                 continue;
@@ -1892,7 +1901,9 @@ pool_done:
             // devices (AD7609, DIO) and divided-rate shared scans need software
             // triggers here.
             if (gBenchmarkMode != BENCHMARK_PIPELINE) {
-                DioProbe_PulseStart(4);  /* probe 4: ADC trigger duration */
+                DioProbe_PulseStart(4);  /* probe 4: ADC trigger, plus the DIO
+                                          * fallback below; a DIO-in-set tick
+                                          * sampled the port in probe 3 (#1570) */
                 bool hwDed = MC12b_IsHwTriggerDedicated();
                 bool hwShd = MC12b_IsHwTriggerShared();
                 // #537: the shared (MODULE7) scan carries BOTH the OBDiag
@@ -4701,12 +4712,12 @@ void streaming_Task(void) {
              * there the ringRoom cap below is cap - packetSize, never above
              * this one.
              *
-             * A session streaming the digital port is bounded too: the fast
-             * path pairs each digital sample with the analog set carrying its
-             * stamp (#1567), so a backlog split over several calls keeps every
-             * pair. (fw#1573 excluded such sessions while the fast path still
-             * attached one digital sample per call to that call's first
-             * message; #1567 lifted that condition.)
+             * A session streaming the digital port is bounded too: each
+             * tick's digital value rides in its set (#1570), so a backlog split
+             * over several calls splits between whole sets. (fw#1573 excluded
+             * such sessions while the fast path still attached one digital
+             * sample per call to that call's first message; #1567 lifted that
+             * condition, and #1570 retired the separate digital queue.)
              *
              * And only when the session does not write the SD ring
              * (sdSession above): there #1568 stays open, as for CSV and
