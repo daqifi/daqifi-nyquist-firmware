@@ -776,18 +776,56 @@ void SCPI_ResponseBuf_Give(void) {
     }
 }
 
+/* fw#1635: the #1353 gate's refusal, for the two STREAM_OK callbacks that gate
+ * part of their own input (SCPI_SysInfoGet, SCPI_SetEcho): the same -221, the
+ * same MidStreamRefusals count and the same one-shot log line as
+ * SCPI_DispatchEnter's, so the client sees no difference. DispatchEnter keeps
+ * its own copy because the host tests compile it extracted on its own.
+ * Pushing the error sets cmd_error, so processCommand adds no -108. */
+static void SCPI_RefuseMidStream(scpi_t * context) {
+    Streaming_NoteMidStreamRefusal();
+    LOG_E_SESSION(LOG_SESSION_MIDSTREAM_REFUSED,
+                  "%.40s refused: not allowed mid-stream (stop first)",
+                  context->param_list.cmd->pattern);
+    SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+}
+
 static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
     int param1;
     tBoardData * pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, 0);
+    bool counted = false;
+
+    /* fw#1635: STREAM_OK so a client can discover a board that is recording,
+     * over a transport that does NOT carry the stream. On the one that does,
+     * the binary reply would be followed by libscpi's CRLF (the #1403 framing
+     * gate lets it through after a payload), and a protobuf reader there would
+     * take 0x0D as the next frame's length. So it is refused there exactly as
+     * an untagged row is -- and also while another task is starting a session
+     * whose interface is not settled yet (the error-echo predicate's rule).
+     * When it does pass, the write is counted in flight when the predicate
+     * says so, so a START cannot arm this transport underneath it. */
+    const bool mayWrite = (SCPI_GetInterface(context) == StreamingInterface_WiFi)
+            ? Streaming_BeginWifiErrorEcho(&counted)
+            : Streaming_BeginUsbErrorEcho(&counted);
+    if (!mayWrite) {
+        SCPI_RefuseMidStream(context);
+        return SCPI_RES_ERR;
+    }
 
     // #876: an unparseable argument rejects; absent means the default (0).
     param1 = 0;
     if (SCPI_OptionalParamInt32(context, &param1) == SCPI_OPT_BAD) {
+        if (counted) {
+            Streaming_ExitGatedCommand();
+        }
         return SCPI_RES_ERR;
     }
 
     uint8_t* buf = SCPI_ResponseBuf_Take();
     if (buf == NULL) {
+        if (counted) {
+            Streaming_ExitGatedCommand();
+        }
         return SCPI_RES_ERR;
     }
 
@@ -804,6 +842,9 @@ static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
     }
 
     SCPI_ResponseBuf_Give();
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
     return result;
 }
 
@@ -9016,20 +9057,46 @@ static scpi_result_t SCPI_GetIdentify(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+/* fw#1635: the row is STREAM_OK so a client can send `SYSTem:ECHO -1` to a
+ * board that is still recording, but only -1 (echo and prompt off) is safe
+ * mid-session. With 0 or 1, microrl writes the "DAQIFI> " prompt and every
+ * echoed keystroke straight into the transport's ring (terminal_print_line ->
+ * microrl_echo -> UsbCdc_WriteToBuffer), past the #1403 framing gate, so on the
+ * transport carrying a stream they land inside it. Every other value is
+ * therefore gated here exactly as an untagged row is in SCPI_DispatchEnter:
+ * refused with -221 while a session is live, otherwise counted in flight until
+ * it returns, so a START cannot arm underneath it. */
 static scpi_result_t SCPI_SetEcho(scpi_t * context) {
     int param1;
-    microrl_t* console;
-    if (!SCPI_ParamInt32(context, &param1, TRUE)) {
-        return SCPI_RES_ERR;
+    bool counted = false;
+    scpi_result_t result = SCPI_RES_ERR;
+    const lex_state_t * const lex = &context->param_list.lex_state;
+    const size_t len = (lex->len > 0) ? (size_t)lex->len : 0u;
+
+    /* Decided on the program data as sent, BEFORE it is parsed, exactly like
+     * the gate's POW:STAT 0 exemption (SCPI_GateProgramDataIsMinusOne,
+     * SCPIGateValue.h): anything but a plain -1 -- another value, an
+     * out-of-range one, a bad or missing parameter -- meets the gate, so
+     * mid-session it gets -221 as the untagged row did, never -200. */
+    if (!SCPI_GateProgramDataIsMinusOne(lex->buffer, len)) {
+        if (!Streaming_TryEnterGatedCommand()) {
+            SCPI_RefuseMidStream(context);
+            return SCPI_RES_ERR;
+        }
+        counted = true;
     }
-    if (param1<-1 || param1 > 1) {
-        return SCPI_RES_ERR;
+    if (SCPI_ParamInt32(context, &param1, TRUE) &&
+            (param1 >= -1) && (param1 <= 1)) {
+        microrl_t * const console = SCPI_GetMicroRLClient(context);
+        if (console != NULL) {
+            microrl_set_echo(console, param1);
+            result = SCPI_RES_OK;
+        }
     }
-    console = SCPI_GetMicroRLClient(context);
-    if (console == NULL)
-        return SCPI_RES_ERR;
-    microrl_set_echo(console, param1);
-    return SCPI_RES_OK;
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
+    return result;
 }
 //
 //static scpi_result_t SCPI_NVMRead(scpi_t * context)
@@ -11738,7 +11805,12 @@ static const scpi_command_t scpi_commands[] = {
     //    // System
     {.pattern = "SYSTem:REboot", .callback = SCPI_Reset, .tag = SCPI_MAXP(0),},
     {.pattern = "HELP", .callback = SCPI_Help, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_MAXP(1),},
+    /* Allowed mid-session: a client discovering or connecting to a board that
+     * is still recording sends ECHO -1 then SYSInfoPB? (desktop 3.3.0).
+     * SYSInfoPB? reads RAM only (tools/lint/scpi_stream_gate.py walks it) and
+     * refuses on the transport carrying the stream; SCPI_SetEcho gates every
+     * value but -1 itself (fw#1635). */
+    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:LOG:TEST", .callback = SCPI_SysLogTest, .tag = SCPI_MAXP(1),},
@@ -11747,7 +11819,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:LOG:LEVel?", .callback = SCPI_SysLogLevelGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:LOG:LEVel:ALL", .callback = SCPI_SysLogLevelAllSet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:LOG:CMDHistory?", .callback = SCPI_GetCommandHistory, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:IDENtify", .callback = SCPI_SetIdentify, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:IDENtify?", .callback = SCPI_GetIdentify, .tag = SCPI_MAXP(0),},

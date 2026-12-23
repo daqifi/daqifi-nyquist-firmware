@@ -7,3 +7,10 @@
 # is the empty line. It reads no parameter that way: its file name and tag
 # come through SCPI_ParamCharacters / SCPI_Parameter, which the bound counts.
 SCPI_StorageSDGetData
+
+# SYSTem:ECHO (fw#1635) reads param_list.lex_state's buffer and length ONLY to
+# decide whether the program data is a plain -1 (SCPI_GateProgramDataIsMinusOne,
+# the same read SCPI_DispatchUncounted makes), which picks whether the command
+# meets the mid-stream gate. It reads no parameter that way: its one value comes
+# through SCPI_ParamInt32, which the bound counts.
+SCPI_SetEcho

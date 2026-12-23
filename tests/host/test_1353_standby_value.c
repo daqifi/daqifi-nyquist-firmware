@@ -92,6 +92,50 @@ TEST(stream_ok_and_session_pass_regardless_of_value)
     ASSERT_TRUE(passes(SCPI_TAG_SESSION, ""));
 }
 
+/* fw#1635: SYSTem:ECHO passes mid-session only for a plain -1, decided on the
+ * program data before parsing (SCPI_SetEcho). Same narrow shape as zero. */
+static bool minus_one(const char *text) {
+    return SCPI_GateProgramDataIsMinusOne(text, strlen(text));
+}
+
+TEST(echo_minus_one_spellings_that_pass)
+{
+    ASSERT_TRUE(minus_one("-1"));
+    ASSERT_TRUE(minus_one(" -1"));
+    ASSERT_TRUE(minus_one("-1 "));
+    ASSERT_TRUE(minus_one("-01"));
+    ASSERT_TRUE(minus_one("-1\r\n"));
+}
+
+TEST(echo_other_values_and_odd_spellings_are_gated)
+{
+    ASSERT_FALSE(minus_one(""));
+    ASSERT_FALSE(minus_one("   "));
+    ASSERT_FALSE(minus_one("0"));
+    ASSERT_FALSE(minus_one("1"));
+    ASSERT_FALSE(minus_one("2"));
+    ASSERT_FALSE(minus_one("-"));
+    ASSERT_FALSE(minus_one("-0"));
+    ASSERT_FALSE(minus_one("-2"));
+    ASSERT_FALSE(minus_one("-02"));
+    ASSERT_FALSE(minus_one("-1x"));
+    ASSERT_FALSE(minus_one("-10"));
+    ASSERT_FALSE(minus_one("-11"));
+    ASSERT_FALSE(minus_one("--1"));
+    ASSERT_FALSE(minus_one("+-1"));
+    ASSERT_FALSE(minus_one("-1.0"));
+    ASSERT_FALSE(minus_one("-1,0"));
+    ASSERT_FALSE(minus_one("- 1"));
+    ASSERT_FALSE(SCPI_GateProgramDataIsMinusOne(NULL, 2));
+}
+
+TEST(echo_minus_one_reads_only_len_bytes)
+{
+    /* "-1" followed by a second unit the lexer did not hand over. */
+    ASSERT_TRUE(SCPI_GateProgramDataIsMinusOne("-1;:SYST:ECHO 0", 2));
+    ASSERT_FALSE(SCPI_GateProgramDataIsMinusOne("-1", 1));
+}
+
 int main(void)
 {
     printf("#1353 standby value gate\n");
@@ -103,5 +147,8 @@ int main(void)
     RUN(standby_reads_only_len_bytes);
     RUN(zero_on_an_untagged_row_is_counted);
     RUN(stream_ok_and_session_pass_regardless_of_value);
+    RUN(echo_minus_one_spellings_that_pass);
+    RUN(echo_other_values_and_odd_spellings_are_gated);
+    RUN(echo_minus_one_reads_only_len_bytes);
     return TEST_SUMMARY();
 }
