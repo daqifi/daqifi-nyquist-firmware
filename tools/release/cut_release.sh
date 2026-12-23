@@ -323,6 +323,22 @@ sys.exit(0 if ok else 1)
 PY
 
 # --- 5. package assets ---
+# A dirty cut is refused BEFORE the release-named assets are written, so it
+# can never replace a validated cut's .hex/.zip under the same names.
+if [ -n "$SRC_DIRTY" ]; then
+    cat <<EOF
+
+================================================================================
+NOT PUBLISHABLE: the tree had tracked changes when this hex was cut, so no
+commit rebuilds to it and there is no commit to tag. The release-named
+.hex/.zip were NOT written (any earlier ones are untouched); the build is
+only in ${HEX}. Commit or discard the changes, then cut again from a clean
+tree. Changes at cut time:
+${SRC_DIRTY}
+================================================================================
+EOF
+    exit 1
+fi
 say "Packaging assets"
 ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
 ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
@@ -332,18 +348,6 @@ echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
 echo "  $ASSET_ZIP  ($(stat -c%s "$ASSET_ZIP") bytes)"
 
 # --- 6. hand off the irreversible step ---
-if [ -n "$SRC_DIRTY" ]; then
-    cat <<EOF
-
-================================================================================
-NOT PUBLISHABLE: the tree had tracked changes when this hex was cut, so no
-commit rebuilds to it and there is no commit to tag. Commit or discard the
-changes, then cut again from a clean tree. Changes at cut time:
-${SRC_DIRTY}
-================================================================================
-EOF
-    exit 1
-fi
 cat <<EOF
 
 ================================================================================
