@@ -14,10 +14,12 @@ SDCardWrite really calls them in that order, the count inside the
 "something landed" branch and with the folded length.
 
 #1649: the per-file header a stream file gets at its open is written straight
-into the file, not through SDCardWrite, so its bytes were not counted: with a
-small MAXSize the hold came late or not at all. The header write now counts
-what landed too; this drives a split recording (header in OPEN_FILE, then
-data) and checks the header site counts hdrWritten inside its landed branch.
+into the file, not through SDCardWrite, so its bytes were not counted and it
+was never held: with a small MAXSize the hold came late or not at all. The
+header write now decides and counts as SDCardWrite does; this drives a split
+recording (a header, then data, per part) and checks the header site decides
+before its write and counts hdrWritten inside its landed branch. Both source
+checks ignore code disabled by a block OR a line comment.
 
 Usage:  check_1526_hold_write.py <sd_card_manager.c>
         check_1526_hold_write.py --self-test <sd_card_manager.c>
@@ -31,8 +33,6 @@ PARTS = (
     ('the byte threshold',
      r'^#define SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES .*?\n'),
     ('the consume', r'^static void sd_FailNextHoldWrite\(void\) \{.*?^\}\n'),
-    ('the shared count',
-     r'^static void sd_FailNextHoldCount\(uint32_t written, bool stateOk\) \{.*?^\}\n'),
     ('the count', r'^static void sd_FailNextHoldWriteCount\(uint32_t written\) \{.*?^\}\n'),
 )
 WRITE = re.compile(r'^static int SDCardWrite\(\) \{.*?^\}\n', re.M | re.S)
@@ -44,7 +44,7 @@ PRE = r'''
 typedef uint32_t TickType_t;
 typedef enum { SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE = 1,
                SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK = 2,
-               SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE = 3 } State;
+               SD_CARD_MANAGER_PROCESS_STATE_DEINIT = 3 } State;
 static struct { State currentProcessState; } gSDCardData;
 static volatile uint32_t gFailNextHoldWriteMs;
 static uint32_t gHoldWriteBytesSeen;
@@ -103,22 +103,24 @@ int main(void) {
     for (int i = 0; i < 16; i++) EXPECT(wr(8 * K, 8 * K) == 0, "held while not armed");
     EXPECT(gHoldWriteBytesSeen == 0, "counted while not armed");
 
-    /* #1649: a split recording. Each part's open writes a 1 KiB header
-     * (OPEN_FILE, not through SDCardWrite) and then 7 KiB of data: 8 parts
-     * land 64 KiB, so the first write after them is held. Counting data only
-     * (56 KiB) holds nothing. */
+    /* #1649: a split recording. Each part's open writes a 1 KiB header (the
+     * header site decides and counts as wr() does, the source check pins
+     * that) and then 7 KiB of data: 8 parts land 64 KiB, so the first write
+     * after them is held. Counting data only (56 KiB) holds nothing. */
     arm(3000);
     for (int i = 0; i < 8; i++) {
-        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE;
-        sd_FailNextHoldCount(1 * K, true);           /* the header site */
-        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE;
+        EXPECT(wr(1 * K, 1 * K) == 0, "header of part %d held, before 64 KiB", i + 1);
         EXPECT(wr(7 * K, 7 * K) == 0, "held in part %d, before 64 KiB", i + 1);
     }
-    EXPECT(wr(8 * K, 8 * K) == 3000, "header bytes not counted: no hold after 8 parts (64 KiB)");
-    /* a header while not armed counts nothing */
-    gFailNextHoldWriteMs = 0; gHoldWriteBytesSeen = 0;
-    sd_FailNextHoldCount(1 * K, true);
-    EXPECT(gHoldWriteBytesSeen == 0, "a header counted while not armed");
+    /* the 64 KiB end with part 8: the next part's header is the held write */
+    EXPECT(wr(1 * K, 1 * K) == 3000, "the header after 64 KiB was not held");
+    /* an aborted open writes its header in DEINIT: neither held nor counted */
+    arm(400);
+    gHoldWriteBytesSeen = 64 * K;
+    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_DEINIT;
+    EXPECT(wr(1 * K, 1 * K) == 0, "an aborted open's header was held");
+    EXPECT(gHoldWriteBytesSeen == 64 * K, "an aborted open's header was counted");
+    gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE;
 
     /* the count saturates instead of wrapping back under the threshold */
     arm(400);
@@ -135,8 +137,7 @@ def order(src):
     bodies = WRITE.findall(src)
     if len(bodies) != 1:
         return 'SDCardWrite() found %d times, not once' % len(bodies)
-    body = re.sub(r'/\*.*?\*/', '', bodies[0], flags=re.S)
-    body = re.sub(r'\s+', ' ', body)
+    body = code_of(bodies[0])
     decide, write = body.find('sd_FailNextHoldWrite();'), body.find('SYS_FS_FileWrite(')
     landed = re.search(r'if \(writeLen > 0\) \{(.*?)\} __exit:', body)
     count = 'sd_FailNextHoldWriteCount((uint32_t)folded);'
@@ -147,18 +148,38 @@ def order(src):
     return header_site(src)
 
 
-HDR_COUNT = 'sd_FailNextHoldCount((uint32_t)hdrWritten, true);'
+HDR_DECIDE = 'sd_FailNextHoldWrite();'
+HDR_COUNT = 'sd_FailNextHoldWriteCount((uint32_t)hdrWritten);'
+HDR = re.compile(r'if \(hdrLen > 0u && hdr != NULL\) \{(.*?)if \(hdrWritten > 0\) \{(.*?)\}')
+
+
+def code_of(src):
+    """`src` without block or line comments, whitespace collapsed: a call
+    disabled by either kind of comment is not code."""
+    src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+    src = re.sub(r'//[^\n]*', '', src)
+    return re.sub(r'\s+', ' ', src)
 
 
 def header_site(src):
-    """'' when the header write counts what landed, once, in its landed branch."""
-    code = re.sub(r'\s+', ' ', re.sub(r'/\*.*?\*/', '', src, flags=re.S))
-    if code.count('sd_FailNextHoldCount(') != 3:   # definition, wrapper, header
-        return ('wrong behaviour:\nsd_FailNextHoldCount is called %d times outside its '
-                'definition and the SDCardWrite wrapper, not once (the header write)'
-                % (code.count('sd_FailNextHoldCount(') - 2))
-    landed = re.search(r'if \(hdrWritten > 0\) \{(.*?)\}', code)
-    if not landed or HDR_COUNT not in landed.group(1):
+    """'' when the header write decides before it writes and counts what
+    landed, once, in its landed branch (#1649)."""
+    code = code_of(src)
+    if code.count(HDR_DECIDE) != 2:      # SDCardWrite and the header
+        return ('wrong behaviour:\nsd_FailNextHoldWrite() is called %d times, not twice '
+                '(SDCardWrite and the header write)' % code.count(HDR_DECIDE))
+    if code.count('sd_FailNextHoldWriteCount(') != 3:   # definition, SDCardWrite, header
+        return ('wrong behaviour:\nsd_FailNextHoldWriteCount is called %d times outside '
+                'its definition and SDCardWrite, not once (the header write)'
+                % (code.count('sd_FailNextHoldWriteCount(') - 2))
+    m = HDR.search(code)
+    if not m:
+        return 'the header write was not found'
+    before, landed = m.group(1), m.group(2)
+    write = before.find('SYS_FS_FileWrite(')
+    if before.find(HDR_DECIDE) < 0 or write < 0 or before.find(HDR_DECIDE) > write:
+        return 'wrong behaviour:\nthe header write does not decide the hold before it writes'
+    if HDR_COUNT not in landed:
         return ('wrong behaviour:\nthe header write does not count the header bytes that '
                 'landed (#1649)')
     return ''
@@ -177,6 +198,8 @@ def check(src):
 
 
 COUNT = 'sd_FailNextHoldWriteCount((uint32_t)folded);         /* #1526 */'
+HDR_SITE_COUNT = 'sd_FailNextHoldWriteCount((uint32_t)hdrWritten); /* #1649 */'
+HDR_SITE_DECIDE = '                        sd_FailNextHoldWrite();'
 MUTANTS = (
     ('counts what was asked for',
      COUNT, 'sd_FailNextHoldWriteCount((uint32_t)gSDCardData.writeBufferLength);'),
@@ -192,17 +215,26 @@ MUTANTS = (
     ('stays armed after the hold', 'holdMs = gFailNextHoldWriteMs;\n        gFailNextHoldWriteMs = 0U;',
      'holdMs = gFailNextHoldWriteMs;'),
     ('counts teardown writes',
-     'sd_FailNextHoldCount(written, false);', 'sd_FailNextHoldCount(written, true);'),
-    ('the header is not counted (#1649)',
-     'sd_FailNextHoldCount((uint32_t)hdrWritten, true); /* #1649 */', ''),
+     '    if ((gFailNextHoldWriteMs != 0U) && (gSDCardData.currentProcessState ==\n'
+     '            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {\n        uint32_t seen',
+     '    if (gFailNextHoldWriteMs != 0U) {\n        uint32_t seen'),
+    ('the header is not counted (#1649)', HDR_SITE_COUNT, ''),
     ('the header counts what was asked for',
-     'sd_FailNextHoldCount((uint32_t)hdrWritten, true); /* #1649 */',
-     'sd_FailNextHoldCount((uint32_t)hdrLen, true);'),
-    ('the header count needs WRITE_TO_FILE',
-     'sd_FailNextHoldCount((uint32_t)hdrWritten, true); /* #1649 */',
-     'sd_FailNextHoldCount((uint32_t)hdrWritten, false);'),
-    ('the shared count ignores stateOk',
-     '(gFailNextHoldWriteMs != 0U) && (stateOk ||', '(gFailNextHoldWriteMs != 0U) && (false ||'),
+     HDR_SITE_COUNT, 'sd_FailNextHoldWriteCount((uint32_t)hdrLen);'),
+    ('the header count is disabled by a line comment', HDR_SITE_COUNT, '// ' + HDR_SITE_COUNT),
+    ('the header is not held (#1649)', HDR_SITE_DECIDE, ''),
+    ('the header hold is disabled by a line comment', HDR_SITE_DECIDE, '// ' + HDR_SITE_DECIDE),
+    ('the header decides after its write',
+     HDR_SITE_DECIDE + '\n                        TickType_t hdrStart = xTaskGetTickCount();\n'
+     '                        int hdrWritten = (int)SYS_FS_FileWrite(\n'
+     '                                gSDCardData.fileHandle, (const void*)hdr,\n'
+     '                                hdrLen);',
+     '\n                        TickType_t hdrStart = xTaskGetTickCount();\n'
+     '                        int hdrWritten = (int)SYS_FS_FileWrite(\n'
+     '                                gSDCardData.fileHandle, (const void*)hdr,\n'
+     '                                hdrLen); ' + HDR_SITE_DECIDE),
+    ('SDCardWrite decides in a line comment',
+     '    sd_FailNextHoldWrite();  /* #1526 */', '    // sd_FailNextHoldWrite();  /* #1526 */'),
     ('the count wraps',
      'gHoldWriteBytesSeen = (seen < gHoldWriteBytesSeen) ? UINT32_MAX : seen;',
      'gHoldWriteBytesSeen = seen;'),

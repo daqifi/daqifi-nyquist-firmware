@@ -1538,26 +1538,20 @@ static void sd_FailNextHoldWrite(void) {
     }
 }
 
-/* #1526: FAILNext 5's count, called by SDCardWrite after a write with the
- * bytes that landed (session data, so WRITE_TO_FILE only, as the consume
- * above), and by the OPEN_FILE header write of a stream file with the header
- * bytes that landed (#1649: the header does not pass through SDCardWrite, so
- * with a small MAXSize the hold came late or not at all). The header caller
- * passes stateOk true: it writes only into a live session's stream file, and
- * its state is OPEN_FILE, not WRITE_TO_FILE. Saturating add. */
-static void sd_FailNextHoldCount(uint32_t written, bool stateOk) {
+/* #1526: FAILNext 5's count, called after a write with the bytes that
+ * landed: by SDCardWrite, and (#1649) by the per-file header write of a stream
+ * file, which does not pass through SDCardWrite. Live session writes only
+ * (WRITE_TO_FILE), as the consume above: the header of a normal open runs in
+ * WRITE_TO_FILE, an aborted open's in DEINIT, which counts nothing.
+ * Saturating add. */
+static void sd_FailNextHoldWriteCount(uint32_t written) {
     taskENTER_CRITICAL();
-    if ((gFailNextHoldWriteMs != 0U) && (stateOk ||
-            (gSDCardData.currentProcessState ==
-             SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE))) {
+    if ((gFailNextHoldWriteMs != 0U) && (gSDCardData.currentProcessState ==
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
         uint32_t seen = gHoldWriteBytesSeen + written;
         gHoldWriteBytesSeen = (seen < gHoldWriteBytesSeen) ? UINT32_MAX : seen;
     }
     taskEXIT_CRITICAL();
-}
-
-static void sd_FailNextHoldWriteCount(uint32_t written) {
-    sd_FailNextHoldCount(written, false);
 }
 
 /* #1422: SYST:STOR:SD:FAILNext 3's consume, called by SDCardWrite after every
@@ -7348,6 +7342,10 @@ void sd_card_manager_ProcessState() {
                     size_t hdrLen = openNeedsStreamHeader
                                   ? Streaming_GetSdFileHeader(&hdr) : 0u;
                     if (hdrLen > 0u && hdr != NULL) {
+                        /* #1649: the header is a session write like any
+                         * other, so FAILNext 5 may hold it when it is the
+                         * first one after 64 KiB (as SDCardWrite does). */
+                        sd_FailNextHoldWrite();
                         TickType_t hdrStart = xTaskGetTickCount();
                         int hdrWritten = (int)SYS_FS_FileWrite(
                                 gSDCardData.fileHandle, (const void*)hdr,
@@ -7399,7 +7397,7 @@ void sd_card_manager_ProcessState() {
                         if (hdrWritten > 0) {
                             gSDCardData.currentFileBytes += (uint32_t)hdrWritten;
                             sd_NoteStreamWrite((uint32_t)hdrWritten);   /* #1445 */
-                            sd_FailNextHoldCount((uint32_t)hdrWritten, true); /* #1649 */
+                            sd_FailNextHoldWriteCount((uint32_t)hdrWritten); /* #1649 */
                             /* #924: the header is the only stream-file byte
                              * range that does NOT pass through SDCardWrite(),
                              * so it folds here -- beside the counter it
