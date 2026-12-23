@@ -13,6 +13,7 @@
 /* ************************************************************************** */
 
 #include "UI.h"
+#include "LedPattern.h"
 #include <string.h>  /* memset (#409 retained-RAM defensive init) */
 #include "state/runtime/StreamingRuntimeConfig.h"
 
@@ -256,7 +257,9 @@ void LED_Tasks(bool streamingFlag)
 
     streaming = streamingFlag;
     
-    battLow = gpPowerData->BQ24297Data.status.vsysStat;
+    // #1618: the power manager's own low-battery predicate, not VSYS_STAT
+    // alone (see Power_BatteryIsLow). Only the on-battery rows use it.
+    battLow = Power_BatteryIsLow();
 
     genError = false;
     
@@ -272,9 +275,17 @@ void LED_Tasks(bool streamingFlag)
         repeatSeqNum = 0;
         sequenceNum = 0;
         currentPattern = 0; 
-        // TODO: This should remain false until we've signaled to the user we are going down for any reason
-        // other than button power off
-        gpPowerData->shutdownNotified = true;    
+        // Release the power task to run Power_Down() now, with no LED
+        // warning first. That is deliberate (#1618): the only posters are the
+        // button, which sets this itself, and SYSTem:POWer:STATe 0, which the
+        // host asked for and which waits a bounded 2 s for the power-down.
+        // The battery shutdown that nobody asks for does not come through
+        // here: POWERED_UP_EXT_DOWN goes straight to STANDBY at 5%, and the
+        // low-battery pattern (10/11, from 15%) is its warning. That warning
+        // is only as early as the charge reading: with a frozen reading
+        // (OBDiag 0 while streaming) VSYS_STAT alone raises it, a few seconds
+        // before the shutdown.
+        gpPowerData->shutdownNotified = true;
     }
     // If we are directed to power up, turn on LED
     else if(gpPowerData->requestedPowerState == DO_POWER_UP){
@@ -283,46 +294,24 @@ void LED_Tasks(bool streamingFlag)
         sequenceNum = 0;
         currentPattern = 4; // Take over any other sequence and turn on power LED
     }
-    else if(pluggedIn && !poweredOn && charging && !streaming) // && !battLow)
-    {   // Plugged in and charging - TODO NOTE: This state has been 
-        // temporarily disabled to avoid confusion during debugging
-        if(currentPattern == 0) currentPattern = 3;
-    }
-    else if(pluggedIn && poweredOn && !charging && !streaming) //  && !battLow)
-    {   // Plugged in and powered on
-        if(currentPattern == 0) currentPattern = 4;
-    }
-    else if(pluggedIn && poweredOn && charging && !streaming) //  && !battLow)
-    {   // Plugged in, powered on, and charging
-        if(currentPattern == 0) currentPattern = 5;
-    }
-    else if(pluggedIn && poweredOn && !charging && streaming) //  && !battLow)
-    {   // Plugged in, powered on, and streaming
-        if(currentPattern == 0) currentPattern = 6;
-    }
-    else if(pluggedIn && poweredOn && charging && streaming) //  && !battLow)
-    {   // Plugged in, powered on, charging, and streaming
-        if(currentPattern == 0) currentPattern = 7;
-    }
-    else if(!pluggedIn && poweredOn && !charging && !streaming) //  && !battLow)
-    {   // Powered on
-        if(currentPattern == 0) currentPattern = 8;
-    }
-    else if(!pluggedIn && poweredOn && !charging && streaming) //  && !battLow)
-    {   // Powered on and streaming
-        if(currentPattern == 0) currentPattern = 9;
-    }
-    else if(!pluggedIn && poweredOn && !charging && !streaming && battLow)
-    {   // Powered on and batt low
-        if(currentPattern == 0) currentPattern = 10;
-    }
-    else if(!pluggedIn && poweredOn && !charging && streaming && battLow)
-    {   // Powered on, streaming, and batt low
-        if(currentPattern == 0) currentPattern = 11;
-    }
     else
     {
-        currentPattern = 0;
+        // #1618: one pure function picks the pattern (LedPattern.h, host
+        // tested over every input). A running sequence still finishes before
+        // a new pattern starts; a state with no pattern ends it at once.
+        const int8_t wanted = LED_SelectPattern(pluggedIn, poweredOn,
+                                                charging, streaming, battLow);
+        if (wanted == LED_PATTERN_NONE) {
+            currentPattern = 0;
+        } else if (LED_PatternTakesOver(wanted, currentPattern)) {
+            // A low-battery warning starts at once, from its first step.
+            repeatSeq = 0;
+            repeatSeqNum = 0;
+            sequenceNum = 0;
+            currentPattern = wanted;
+        } else if (currentPattern == 0) {
+            currentPattern = wanted;
+        }
     }
     
     // If we have an error, we want to allow the sequence to complete at 
@@ -413,7 +402,11 @@ void LED_Tasks(bool streamingFlag)
     
     // If we've waited the defined period time, execute sequence otherwise
     //exit and wait longer
-    if(periodCount == period){  
+    // >= rather than ==: rows have different periods since #1618 (row 3 is 4),
+    // so a pattern change can leave periodCount above the new period. With ==
+    // the count would then never match again and the LEDs would stop
+    // advancing until it wrapped.
+    if(periodCount >= period){
         periodCount = 1; // Reset period count to 1
         // If we are currently in a sequence, increase the sequence number
         // if we are beyond the maximum sequence number, reset the sequence

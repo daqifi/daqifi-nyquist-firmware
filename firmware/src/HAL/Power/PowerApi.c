@@ -821,6 +821,18 @@ uint32_t Power_DownCount(void) {
     return sPowerDownCount;
 }
 
+bool Power_BatteryIsLow(void) {
+    /* Once the rails are shed, they stay off until the battery recovers above
+     * the threshold plus hysteresis (Power_BatteryRecovered), so "low" uses
+     * the same 25% here; with 15% the warning would flicker off while the
+     * unloaded battery read 15-24% with the rails still off. In POWERED_UP,
+     * where the demote calls this, it is the plain 15%. */
+    const double threshold = (pData->powerState == POWERED_UP_EXT_DOWN)
+            ? (BATT_EXT_DOWN_TH + BATT_HYST) : BATT_EXT_DOWN_TH;
+    return pData->BQ24297Data.status.vsysStat ||
+           (pData->battVoltageValid && pData->chargePct < threshold);
+}
+
 /*
  * Update power status from GPIO and ADC (no I2C)
  *
@@ -1097,9 +1109,10 @@ static void Power_HandleStandbyState(void) {
         }
     }
     
-    /* Execute power-down sequence (one-shot flag)
-     * shutdownNotified is set by UI task after LED warning sequence completes
-     * This ensures user is notified before shutdown */
+    /* Execute power-down sequence (one-shot flag).
+     * shutdownNotified is set by the UI task: by the button handler with its
+     * power-off request, and by LED_Tasks() as soon as it sees DO_POWER_DOWN.
+     * No LED warning plays first (#1618, see LED_Tasks). */
     if (pData->shutdownNotified == true) {
         Power_FinishStreamingBeforeRailsOff();
         Power_Down();
@@ -1171,8 +1184,7 @@ static void Power_HandlePoweredUpState(void) {
          *   - a VALID chargePct below the conservation threshold. #564: only act
          *     on chargePct once the ADC reading is valid — at cold boot it reads
          *     a stale 0% that must not force a spurious demote/shutdown. */
-        if (pData->BQ24297Data.status.vsysStat ||
-            (pData->battVoltageValid && pData->chargePct < BATT_EXT_DOWN_TH)) {
+        if (Power_BatteryIsLow()) {
             LOG_D("Power_UpdateState: Battery low (vsysStat=%u, %d%%), transitioning to POWERED_UP_EXT_DOWN",
                   pData->BQ24297Data.status.vsysStat, pData->chargePct);
             pWriteVariables->EN_5_10V_Val = false;

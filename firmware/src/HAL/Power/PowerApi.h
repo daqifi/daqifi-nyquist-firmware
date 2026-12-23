@@ -86,7 +86,7 @@ typedef struct sPowerData{
     // Variables below are meant to be updated externally
     bool USBSleep;
     bool battLow;
-    bool shutdownNotified;  /* Set by UI task after LED warning shown */
+    bool shutdownNotified;  /* Set by the UI task on a power-down request; releases Power_Down() (#1618: no LED warning first) */
     double battVoltage;
     /* #564: false until the VBATT ADC has produced a real reading (>0.1V).
      * At cold boot the ADC may not be powered/sampled yet, so battVoltage
@@ -228,6 +228,16 @@ bool Power_IsVbusPresentFresh( void );
 /* #1481: completed power-downs since boot (Power_Down() bumps it, once per
  * completion). Compare two reads for inequality only; it wraps. */
 uint32_t Power_DownCount( void );
+
+/* #1618: is the battery low? The charger's VSYS_STAT bit, or a VALID charge
+ * reading below the conservation threshold: 15% in POWERED_UP (the
+ * POWERED_UP -> POWERED_UP_EXT_DOWN demote's own predicate), and in
+ * POWERED_UP_EXT_DOWN the 25% the rails need to come back, so it stays true
+ * for as long as low battery keeps them off. The low-battery LED uses the
+ * same call. It reads cached status only (no I2C) and does not look at
+ * external power: callers that care whether the board is on battery check
+ * that themselves. */
+bool Power_BatteryIsLow( void );
 
 /*!
  * #1485: a fresh reading of the monitoring channels while in STANDBY.

@@ -79,11 +79,16 @@ extern const char* const COMMON_CSV_CHANNEL_HEADERS_SUBSEQUENT[16];
     }, \
 }
 
+/* LED rows are indexed by LedPattern.h's LED_PATTERN_* values. A row's period
+ * is in LED_Tasks() passes (~100 ms each); a sequence is 8 steps of the larger
+ * of the two LEDs' periods. #1618: row 3 (plugged in, standby, charging) was
+ * all zeros, so a charging board in standby showed nothing; it is now a slow
+ * white blink, 1.6 s on and 1.6 s off. */
 #define COMMON_UI_CONFIG { \
     .LED1_Pin = LED_WHITE_PIN, .LED2_Pin = LED_BLUE_PIN, .button_Pin = BUTTON_PIN, \
     .LED1_Ind = { \
-        .patterns = {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,1,1,0,0,1,1},{0,0,0,0,0,0,0,0},{1,1,1,1,1,1,1,1},{0,1,1,1,1,1,1,1},{1,1,1,1,1,1,1,1},{0,1,1,1,1,1,1,1},{1,0,0,0,0,0,0,0},{1,0,0,0,0,0,0,0},{1,0,1,0,0,0,0,0},{1,0,1,0,0,0,0,0}}, \
-        .period = {2,0,2,2,2,2,2,2,2,2,2,2}, \
+        .patterns = {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,1,1,0,0,1,1},{1,1,1,1,0,0,0,0},{1,1,1,1,1,1,1,1},{0,1,1,1,1,1,1,1},{1,1,1,1,1,1,1,1},{0,1,1,1,1,1,1,1},{1,0,0,0,0,0,0,0},{1,0,0,0,0,0,0,0},{1,0,1,0,0,0,0,0},{1,0,1,0,0,0,0,0}}, \
+        .period = {2,0,2,4,2,2,2,2,2,2,2,2}, \
     }, \
     .LED2_Ind = { \
         .patterns = {{0,0,0,0,0,0,0,0},{1,0,1,0,1,0,1,0},{1,1,0,0,1,1,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{1,0,0,0,0,0,0,0},{1,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{1,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{1,0,0,0,0,0,0,0}}, \
