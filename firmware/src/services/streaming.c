@@ -1044,12 +1044,25 @@ bool Streaming_GetChannelMappingDio(void) {
  * slot) and tells the producer and every encoder whether a set carries one.
  * The SD header's digital_port_logged reads THAT flag (Streaming_DioInSet),
  * not this function, so the header and the set layout cannot disagree:
- * SYST:STR:BENCH takes no start claim, so it can still change in START's
- * pre-arm window, and recomputing this later could give a different answer
- * than the layout the session was sized with. */
+ * SYST:STR:BENCH takes no start claim, so it can still change in a start
+ * path's pre-arm window, and recomputing this later could give a different
+ * answer than the layout the session was sized with. Each start path
+ * therefore re-checks it at arm (Streaming_DioLayoutMoved) and refuses. */
 bool Streaming_SessionLogsDio(void) {
     return Streaming_GetChannelMappingDio() &&
            (gBenchmarkMode != BENCHMARK_PIPELINE);
+}
+
+/* #1570 audit: true when a session armed NOW would not match the layout
+ * frozen by Streaming_SetDioInSet -- a SYST:STR:BENCH change into or out of
+ * PIPELINE inside the pre-arm window. Read at arm, inside the same critical
+ * section as the publish; the BENCH setter tests and stores inside one too, so
+ * no change can land between this test and the publish. Arming anyway would
+ * run a DIO-enabled session with no digital slot (or the reverse), with no
+ * error and no counter, so the caller refuses as it does for a moved channel
+ * set. */
+bool Streaming_DioLayoutMoved(void) {
+    return Streaming_SessionLogsDio() != gDioInSet;
 }
 
 void Streaming_CountActiveChannels(uint16_t* out_type1Count,

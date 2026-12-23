@@ -1487,6 +1487,7 @@ uint8_t Streaming_StatsEpoch(void);
 bool Streaming_SessionLogsDio(void);
 void Streaming_SetDioInSet(bool on);
 bool Streaming_DioInSet(void);
+bool Streaming_DioLayoutMoved(void);
 
 /**
  * #1390: an encoder calls one of these, with the sample's statsEpoch, for

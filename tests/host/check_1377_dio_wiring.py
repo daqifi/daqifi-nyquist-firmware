@@ -230,6 +230,21 @@ def check_scpi(src):
             fails.append(f'(g) Streaming_SetDioInSet({v}) takes a value '
                          f'assigned from {[x.strip() for x in srcs]}, expected '
                          "only ['Streaming_SessionLogsDio()']")
+    # (i) #1570 audit: every start path that freezes the layout re-checks it
+    # at arm and refuses -- a SYST:STR:BENCH change in the pre-arm window
+    # would otherwise arm a DIO-enabled session with no digital slot.
+    moved = len(re.findall(r'\bStreaming_DioLayoutMoved\s*\(\s*\)', src))
+    if moved != len(sets):
+        fails.append(f'(i) {len(sets)} start path(s) freeze the DIO layout but '
+                     f'{moved} re-check it at arm (Streaming_DioLayoutMoved)')
+    for m in re.finditer(r'\bStreaming_DioLayoutMoved\s*\(\s*\)', src):
+        ctx = src[:m.start()]
+        # the call's own statement or condition: back to the last ; { or }
+        stmt = ctx[max(ctx.rfind(';'), ctx.rfind('{'), ctx.rfind('}')) + 1:]
+        if not re.search(r'\bmappingMoved\s*=(?!=)|\bmappingSelNow\s*!=\s*'
+                         r'mappingSelAtBuild\s*\|\|', stmt):
+            fails.append('(i) a Streaming_DioLayoutMoved() call is not part '
+                         'of a mappingMoved refusal')
     return fails
 
 
@@ -293,6 +308,22 @@ S_MUTANTS = [
      '    .Size = 8,\n', '    .Size = 7,\n'),
 ]
 C_MUTANTS = [
+    ('START arms without re-checking the DIO layout',
+     '    } else if (mappingSelNow != mappingSelAtBuild ||\n'
+     '               Streaming_DioLayoutMoved()) {\n',
+     '    } else if (mappingSelNow != mappingSelAtBuild) {\n'),
+    ('the throughput bench arms without re-checking the DIO layout',
+     '                        != mappingSelAtBuild) || Streaming_DioLayoutMoved();\n',
+     '                        != mappingSelAtBuild);\n'),
+    ('the rate finder arms without re-checking the DIO layout',
+     '        mappingMoved = (selNow != basis->mappingSelAtBuild) ||\n'
+     '                       Streaming_DioLayoutMoved();\n',
+     '        mappingMoved = (selNow != basis->mappingSelAtBuild);\n'),
+    ('the re-check is computed but not used in the refusal',
+     '        mappingMoved = (selNow != basis->mappingSelAtBuild) ||\n'
+     '                       Streaming_DioLayoutMoved();\n',
+     '        mappingMoved = (selNow != basis->mappingSelAtBuild);\n'
+     '        (void)Streaming_DioLayoutMoved();\n'),
     ('a start path sizes the sets from the live enable',
      '        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */\n'
      '        MemoryConfig* mc = ',
