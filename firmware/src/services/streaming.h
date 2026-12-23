@@ -498,7 +498,10 @@ static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2us
  * SD interface and, since #1628, to any USB or USB+SD session that also writes
  * the SD log (Streaming_SdAdditiveApplies). That extension is never-over by
  * argument, not by measurement: the same writer task loses the same CPU, plus
- * a USB stream's.
+ * a USB stream's. Only scan-armed sessions (at least one analog channel): the
+ * caller applies it in the NQ1 additive branch, so a DIO-only session, which
+ * arms no scan, gets no SD term on any interface (#1653: its SD rate is
+ * unmeasured; this fit was never made at zero channels).
  */
 static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
                                                    uint32_t nMon, uint32_t isProtoBuf) {
@@ -926,8 +929,11 @@ static inline bool Streaming_SdLoggingFor(StreamingInterface iface,
 /**
  * Does the NQ1 SD writer-vs-scan term (#574) bound this session? (#1628)
  *
- * Whenever the session writes the SD log: the SD interface always does, and
- * USB or UsbAndSd do when Streaming_SdLoggingFor says so. The term is a
+ * Whenever a scan-armed session writes the SD log: the SD interface always
+ * does, and USB or UsbAndSd do when Streaming_SdLoggingFor says so. The caller
+ * consults this only in the NQ1 additive branch (at least one analog channel);
+ * a DIO-only session arms no scan, so the writer-vs-scan mechanism is absent
+ * and no SD term applies to it on any interface (#1653). The term is a
  * ceiling on the SD writer task, which loses CPU to the scan's ISRs; the same
  * task does the same writes in all three, and a USB stream on top only adds
  * load, so a ceiling measured on SD alone is never over for the others. It
@@ -1013,9 +1019,10 @@ typedef struct {
      *  EOS/event terms). */
     uint32_t scanBoundHz;
     /** SD writer-vs-scan term (Streaming_SdAdditiveCap_NQ1, #574). Non-zero
-     *  only on NQ1, and only for a session that writes the SD log: the SD
-     *  interface, or USB / UsbAndSd with SD logging on
-     *  (Streaming_SdAdditiveApplies, #1628). 0 everywhere else. */
+     *  only on NQ1, only for a scan-armed session (at least one analog
+     *  channel), and only when it writes the SD log: the SD interface, or
+     *  USB / UsbAndSd with SD logging on (Streaming_SdAdditiveApplies,
+     *  #1628). 0 everywhere else, including DIO-only sessions (#1653). */
     uint32_t sdAdditiveHz;
     /** Enabled public channel count THIS computation used.
      *

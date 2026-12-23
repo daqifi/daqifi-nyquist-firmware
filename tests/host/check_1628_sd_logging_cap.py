@@ -32,7 +32,9 @@ digital-port flag:
 
 Then it checks the wiring: the cap computation derives `sdLogging` from that
 predicate with the SD settings' enable flag and file name, passes it to both
-helpers, and calls no bare Streaming_TransportMaxFreq; START derives
+helpers, calls no bare Streaming_TransportMaxFreq, and applies the SD writer
+term only inside the NQ1 additive branch, which needs an analog channel (a
+DIO-only session arms no scan and gets no SD term, #1653); START derives
 `sdLoggingRequested` from the same predicate. Finally it requires every mutant
 to fail, the first ones being main's code.
 
@@ -167,6 +169,18 @@ def wiring_ok(csrc, ssrc):
     for what, pat in need.items():
         if len(re.findall(pat, fn)) != 1:
             return 'streaming.c cap computation: %s not found exactly once' % what
+    # #1653: the SD writer term is a writer-vs-SCAN ceiling, so it belongs only
+    # in the NQ1 additive branch, which runs only with at least one analog
+    # channel. A DIO-only session arms no scan and gets no SD term; its SD rate
+    # is unmeasured. Applying one there (or anywhere outside this branch) must
+    # be a deliberate change that updates this check and the docs.
+    branch = re.search(r'if \(bc != NULL && bc->BoardVariant == 1u && total > 0u\) \{\n(.*?)\n    \} else \{',
+                       fn, re.S)
+    if branch is None:
+        return 'streaming.c cap computation: the NQ1 additive branch guarded by total > 0u not found'
+    if 'Streaming_SdAdditiveApplies(iface, sdLogging)' not in branch.group(1):
+        return ('streaming.c cap computation: the SD writer term is applied outside the scan-armed '
+                'NQ1 branch (#1653: a DIO-only session arms no scan)')
     if re.search(r'\bStreaming_TransportMaxFreq\(', fn):
         return 'streaming.c cap computation: a bare Streaming_TransportMaxFreq call bypasses the log'
     if re.search(r'iface == StreamingInterface_SD\)', fn):
@@ -224,6 +238,19 @@ FN_MUTANTS = (
     ("SD writer term for WiFi with the flag", lambda c: sub(c, ADD, 'sdLogging;')),
 )
 
+def _move_sd_gate(c):
+    """Cut the SD-term block out of the NQ1 branch and apply it after the
+    if/else, so it would also bind a DIO-only session."""
+    m = re.search(r'\n        if \(Streaming_SdAdditiveApplies\(iface, sdLogging\)\) \{\n.*?\n        \}\n', c, re.S)
+    if m is None:
+        return None
+    c = c[:m.start()] + '\n' + c[m.end():]
+    anchor = '    /* Per-interface, per-format TRANSPORT cap'
+    if c.count(anchor) != 1:
+        return None
+    return c.replace(anchor, m.group(0).replace('\n        ', '\n    ').lstrip('\n') + anchor, 1)
+
+
 C_MUTANTS = (
     ("main: the bare transport call",
      lambda c, s: (sub(c, 'Streaming_SessionTransportMaxFreq(\n            iface, sdLogging, enc, total,',
@@ -237,6 +264,11 @@ C_MUTANTS = (
     ("cap reads the ACTIVE interface, not the one asked about",
      lambda c, s: (sub(c, 'bool sdLogging = Streaming_SdLoggingFor(iface,',
                        'bool sdLogging = Streaming_SdLoggingFor(sc->ActiveInterface,'), s)),
+    ("NQ1 additive branch (and its SD term) taken with no analog channel",
+     lambda c, s: (sub(c, 'if (bc != NULL && bc->BoardVariant == 1u && total > 0u) {',
+                       'if (bc != NULL && bc->BoardVariant == 1u) {'), s)),
+    ("SD writer term moved out of the scan-armed branch",
+     lambda c, s: (_move_sd_gate(c), s)),
     ("main: START keeps its own copy of the predicate",
      lambda c, s: (c, sub(s, 'bool sdLoggingRequested = Streaming_SdLoggingFor(\n            ifaceForStart,',
                           'bool sdLoggingRequested = (ifaceForStart != StreamingInterface_WiFi) && Streaming_SdLoggingFor(\n            ifaceForStart,'))),
