@@ -432,7 +432,8 @@ LED1618_TASKS := gen_1618_led_tasks.h
 LED1618_SRC := ../../firmware/src/HAL/UI/LedPattern.h \
                ../../firmware/src/HAL/UI/UI.c \
                ../../firmware/src/HAL/UI/UI.h \
-               ../../firmware/src/state/board/CommonBoardConfig.h
+               ../../firmware/src/state/board/CommonBoardConfig.h \
+               ../../firmware/src/HAL/Power/PowerApi.c
 
 # #1480: Util/LogChunk.h, the word-split that sd_card_manager_LogWriteRefusal()
 # uses to log a refusal reason longer than Logger's 125-byte ceiling. Pure

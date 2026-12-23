@@ -281,7 +281,10 @@ void LED_Tasks(bool streamingFlag)
         // host asked for and which waits a bounded 2 s for the power-down.
         // The battery shutdown that nobody asks for does not come through
         // here: POWERED_UP_EXT_DOWN goes straight to STANDBY at 5%, and the
-        // low-battery pattern (10/11, from 15%) is its warning.
+        // low-battery pattern (10/11, from 15%) is its warning. That warning
+        // is only as early as the charge reading: with a frozen reading
+        // (OBDiag 0 while streaming) VSYS_STAT alone raises it, a few seconds
+        // before the shutdown.
         gpPowerData->shutdownNotified = true;
     }
     // If we are directed to power up, turn on LED
@@ -300,6 +303,12 @@ void LED_Tasks(bool streamingFlag)
                                                 charging, streaming, battLow);
         if (wanted == LED_PATTERN_NONE) {
             currentPattern = 0;
+        } else if (LED_PatternTakesOver(wanted, currentPattern)) {
+            // A low-battery warning starts at once, from its first step.
+            repeatSeq = 0;
+            repeatSeqNum = 0;
+            sequenceNum = 0;
+            currentPattern = wanted;
         } else if (currentPattern == 0) {
             currentPattern = wanted;
         }
