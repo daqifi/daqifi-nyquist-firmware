@@ -39,7 +39,17 @@ shape: headline, Highlights (per issue), "All changes since v<prev>", and a
 Commit it (it can ride in the same PR as the version bump, or its own).
 
 ### 4. Build + verify + package the bootloader-linked hex
-From the repo root, on `main`:
+From the repo root of a **clean checkout of the release commit**: the tip of
+`main` once the version bump has merged, for a first cut; the commit that
+`main`'s copy of the notes names on its **Release commit** line, for anything after that.
+
+⚠ **Never re-cut a version from a `main` that has moved past its release
+commit.** `version.h` still carries the version, so the script's version check
+passes, and it overwrites `daqifi-nyquist-firmware-<VERSION>.hex`/`.zip` at the
+repo root with whatever that later commit builds, an image no gate ran on. If
+those assets already exist, compare `sha256sum daqifi-nyquist-firmware-<VERSION>.hex`
+with the sha256 in `main`'s copy of the notes before cutting; if it matches, you already have
+the validated asset and there is nothing to cut.
 
 ```bash
 bash tools/release/cut_release.sh --version <VERSION>
@@ -61,15 +71,15 @@ This:
    build).
 
 ### 5. Publish (irreversible)
-`cut_release.sh` prints the exact command. It attaches **both** a raw `.hex`
+`cut_release.sh` prints a publish command to start from. `--target` must be the **full SHA** of the commit the `.hex` was cut from, passed explicitly. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The publish command `cut_release.sh` prints still names a branch, so do not paste it unedited: replace its `--target` with the SHA, and its `--notes-file` (the in-tree draft) with `main`'s copy, as below. Before publishing, confirm that `sha256sum daqifi-nyquist-firmware-<VERSION>.hex` equals the sha256 that `main`'s copy of the notes records in its Validation section for the published hex. If it does not, the asset is not the validated one: stop. `--notes-file` must be `main`'s copy of the notes, the final merged text: a checkout of the release commit carries an earlier draft. Write it out first, for example `git show origin/main:docs/release-notes/RELEASE_NOTES_v<VERSION>.md > ../notes-v<VERSION>.md`, and pass that path. The command attaches **both** a raw `.hex`
 (REQUIRED — the desktop in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):
 
 ```bash
-gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target main \
+gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target <RELEASE_COMMIT> \
   --title "v<VERSION> — <headline>" \
-  --notes-file docs/release-notes/RELEASE_NOTES_v<VERSION>.md --latest \
+  --notes-file ../notes-v<VERSION>.md --latest \
   "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
 ```
 
