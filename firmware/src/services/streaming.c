@@ -1347,8 +1347,10 @@ void _Streaming_Deferred_Interrupt_Task(void) {
             __asm__ __volatile__ ("" ::: "memory");
             /* #1570: set once this tick's digital port has been driven and
              * read into its set, so the trigger block below does not do it
-             * a second time. Declared ahead of the goto below, which jumps
-             * past trigStamp's initialiser. */
+             * a second time. A pool-exhausted tick (#1651) reaches the
+             * trigger block with this still false, so the fallback there
+             * drives and reads the port for it. Declared ahead of the gotos
+             * below, which jump past its initialiser. */
             bool dioSampled = false;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
@@ -1464,34 +1466,36 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 taskEXIT_CRITICAL();
                 LOG_E_SESSION(LOG_SESSION_POOL_EXHAUST, "Streaming: Sample pool exhausted");
                 Streaming_UpdateFlowWindow(true);
-                // Still increment test pattern counter to stay in sync
-                if (gTestPattern != 0) {
-                    taskENTER_CRITICAL();
-                    gTestPatternSampleCount++;
-                    taskEXIT_CRITICAL();
-                }
                 DioProbe_PulseEnd(3);
-                /* Pool exhausted: skip the ADC trigger by continuing to the
-                 * next loop iteration.  Goto-cleanup is NOT used here
-                 * because the pool_done label lands before the ADC trigger
-                 * code, which the pool-exhausted path MUST skip.
+                /* #1651: a dropped tick STILL starts its conversion. It used
+                 * to `continue` past the trigger block below, so no
+                 * software-triggered module (the AD7609 on NQ2/NQ3, a
+                 * divided-rate shared scan on NQ1) converted during the
+                 * stall. The first tick after it then read the latest value
+                 * from before the stall -- seconds old after a long SD or USB
+                 * stall -- under a fresh timestamp, and nothing counted it.
+                 * Going through pool_done keeps the next delivered sample one
+                 * period old, the normal lag, and keeps the divided shared
+                 * scan's count in step with the timer through a stall.
                  *
-                 * But WAKE THE ENCODER first (#1570 audit): it may have left a
-                 * set queued and gone back to waiting for a notification
-                 * (a JSON call that could fit only the metadata header
-                 * returns with its one set still queued). If every slot is
-                 * then in the queue, no later tick can allocate, so the
-                 * notification at the bottom of this loop never comes again
-                 * and the session stalls with no data and no error. The
-                 * wider digital-slot stride made that reachable with a pool
-                 * that used to have room for one more set. The give is the
-                 * same unconditional per-tick give the normal path makes.
-                 * Exit barrier (pass-4 Qodo importance-9) pairs with the
-                 * entry barrier -- see pool_done label below. */
-                xTaskNotifyGive(gStreamingTaskHandle);
-                __asm__ __volatile__ ("" ::: "memory");
-                gDeferredTaskInCritical = 0;
-                continue;
+                 * The trigger block touches no pool or queue state, which is
+                 * why it already runs outside the quiescence window. It also
+                 * advances the test pattern counter once per tick, so this
+                 * branch no longer does. dioSampled stays false, so the
+                 * trigger block's fallback drives and reads the digital port
+                 * (#1570); with no set, nothing is kept.
+                 *
+                 * The tick also WAKES THE ENCODER at the bottom of the loop,
+                 * like every tick (#1570 audit). The encoder may have left a
+                 * set queued and gone back to waiting for a notification (a
+                 * JSON call that could fit only the metadata header returns
+                 * with its one set still queued). If every slot is then in
+                 * the queue, no later tick can allocate, so a wake that only
+                 * delivered ticks give would never come again and the session
+                 * would stall with no data and no error. The wider
+                 * digital-slot stride made that reachable with a pool that
+                 * used to have room for one more set. */
+                goto pool_done;
             }
 
             // Fill packed sample using channel mapping (#177).
@@ -1885,7 +1889,10 @@ pool_done:
              * outside the quiescence window.  The IsEnabled-false
              * re-check `goto`s here to clear the flag without skipping
              * the ADC trigger — at this point streaming is being
-             * stopped, but the ADC trigger is idempotent.
+             * stopped, but the ADC trigger is idempotent.  The
+             * pool-exhausted path comes here too, and must not skip the
+             * trigger either (#1651): no path from the top of the loop
+             * may bypass this label.
              *
              * Exit barrier (pass-4 Qodo importance-9): pairs with the
              * entry barrier at line 476.  Without it, the compiler at
@@ -1958,8 +1965,8 @@ pool_done:
                 }
                 /* Drive and read the port on ticks that did not already do it
                  * for their set (#1570): no digital slot this session, or a
-                 * tick that never reached the queue (priming, STOP racing in).
-                 * Queues nothing. */
+                 * tick that never reached the queue (pool exhausted (#1651),
+                 * priming, STOP racing in). Queues nothing. */
                 if (!dioSampled) {
                     DIO_StreamingSample(&pBoardData->DIOLatest);
                 }
@@ -1979,6 +1986,8 @@ pool_done:
             }
         }
 
+        /* Every tick wakes the encoder, a dropped one included (#1570
+         * audit; see the pool-exhausted branch). */
         xTaskNotifyGive(gStreamingTaskHandle);
 
     }
