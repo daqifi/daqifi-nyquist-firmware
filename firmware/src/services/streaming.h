@@ -1575,7 +1575,11 @@ typedef struct {
      * has to test this counter directly rather than infer it. */
     uint32_t encoderDroppedSamples;
     uint32_t encoderDroppedSamplesSteady;
-    uint32_t dioDroppedSamples;     // DIO queue full — PushBack returned false (#296)
+    /* #296: DIO queue full. #1570 retired that queue: a tick's digital
+     * sample rides in its set and is lost or delivered with it, so nothing
+     * books these any more. Kept, reading 0, because STATS? prints them and
+     * clients parse the field. */
+    uint32_t dioDroppedSamples;
     uint32_t dioDroppedSamplesSteady;
     uint32_t queueDroppedSamplesSteady;  // post-grace subset of queueDroppedSamples
     uint32_t eosOverruns;      // EOS notifications coalesced (>1 per wake) (#295)
@@ -1746,9 +1750,6 @@ void Streaming_ClearStats(void);
 // #388 profile counter accumulator hooks are declared in
 // streaming_profile.h, included near the top of this file.
 
-// Increment DIO dropped sample counter (called from DIO_StreamingTrigger).
-// 32-bit increment on PIC32MZ — single writer (deferred ISR task, pri 9).
-void Streaming_IncrDioDropped(void);
 
 // Increment EOS coalesce counter (called from MC12bADC_EosInterruptTask).
 // @param missed Number of coalesced notifications (notifCount - 1).

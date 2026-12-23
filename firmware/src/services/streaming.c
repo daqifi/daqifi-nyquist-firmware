@@ -828,9 +828,9 @@ void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch) {
  * clear cannot land between the emptiness check and the reset. The emptiness
  * checks are 0-tick queue peeks and never block. */
 static void Streaming_EpochHorizonResetIfIdle(void) {
-    tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
-    if (!gEncoderPacketOpen && gDrainActive == 0u && AInSampleList_IsEmpty() &&
-            (pBd == NULL || DIOSampleList_IsEmpty(&pBd->DIOSamples))) {
+    /* #1570: digital samples ride in the sets, so the analog queue is all
+     * there is to check. */
+    if (!gEncoderPacketOpen && gDrainActive == 0u && AInSampleList_IsEmpty()) {
         gOldestLiveEpoch = gStatsEpoch;
         gEpochAliased = false;
     }
@@ -1351,20 +1351,10 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * SFRs, none of which re-partition tears down. */
             gDeferredTaskInCritical = 1;
             __asm__ __volatile__ ("" ::: "memory");
-            /* #1567: this tick's stamp for its digital sample, set only once
-             * the tick's analog set is QUEUED. A tick is queued whole or not at
-             * all: while this stays 0 (streaming off, pool exhausted, priming
-             * suppressed, or the push refused) DIO_StreamingTrigger queues no
-             * digital sample, so every queued digital sample has its set queued
-             * ahead of it and the PB encoder pairs the two by stamp without
-             * ever ordering them by stamp (NanoPB_Encoder.c). The pool-exhausted
-             * path already skipped DIO_StreamingTrigger altogether; the dropped
-             * tick is booked once, in queueDroppedSamples. Declared ahead of the
-             * goto below, which jumps past trigStamp's initialiser. */
-            uint32_t tickStamp = 0u;
             /* #1570: set once this tick's digital port has been driven and
              * read into its set, so the trigger block below does not do it
-             * a second time. */
+             * a second time. Declared ahead of the goto below, which jumps
+             * past trigStamp's initialiser. */
             bool dioSampled = false;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
@@ -1864,7 +1854,6 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 AInSampleList_FreeToPool(pPublicSampleList);  // Use pool!
                 Streaming_UpdateFlowWindow(true);
             } else {
-                tickStamp = trigStamp;   /* #1567: the set is queued */
                 taskENTER_CRITICAL();
                 gStreamStats.totalSamplesStreamed++;
                 /* #814: publish the rail state for THIS delivered sample.
@@ -3016,18 +3005,16 @@ static void Streaming_DrainSessionSampleQueues(void) {
     gDrainActive++;
     taskEXIT_CRITICAL();
     AInPublicSampleList_t* pStaleAin;
+    /* #1570: a set from a session with the digital port on carries its
+     * tick's digital sample, discarded with it and booked as one. */
+    const bool staleDio = Streaming_DioInSet();
     while (AInSampleList_PopFront(&pStaleAin)) {
         if (pStaleAin != NULL) {
             Streaming_BookStopDiscard(pStaleAin->statsEpoch, false);
+            if (staleDio) {
+                Streaming_BookStopDiscard(pStaleAin->statsEpoch, true);
+            }
             AInSampleList_FreeToPool(pStaleAin);
-        }
-    }
-    tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
-    if (pBd != NULL) {
-        DIOSample staleDio;
-        while (DIOSampleList_PopFront(&pBd->DIOSamples, &staleDio)) {
-            // discard — belongs to the previous session
-            Streaming_BookStopDiscard(staleDio.statsEpoch, true);
         }
     }
     taskENTER_CRITICAL();
@@ -4172,16 +4159,6 @@ uint32_t Streaming_GetQuesBits(void) {
     return gQuesBits;  // 32-bit read is atomic on PIC32MZ
 }
 
-void Streaming_IncrDioDropped(void) {
-    bool pastGrace = Streaming_PastStartupGrace();
-    taskENTER_CRITICAL();
-    gStreamStats.dioDroppedSamples++;  // Single writer (deferred ISR task, pri 9)
-    if (pastGrace) {
-        gStreamStats.dioDroppedSamplesSteady++;
-    }
-    taskEXIT_CRITICAL();
-}
-
 void Streaming_IncrEosOverruns(uint32_t missed) {
     gStreamStats.eosOverruns += missed;  // Single writer (EOS task, pri 9)
 }
@@ -4389,7 +4366,8 @@ void streaming_Task(void) {
         }
 
         AINDataAvailable = !AInSampleList_IsEmpty();
-        DIODataAvailable = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
+        /* #1570: a digital sample is only ever inside a queued set. */
+        DIODataAvailable = AINDataAvailable && Streaming_DioInSet();
 
         if (!AINDataAvailable && !DIODataAvailable) {
             goto iter_done;
@@ -4635,7 +4613,7 @@ void streaming_Task(void) {
         uint8_t pktFate = PKT_FATE_NONE;
         for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
             bool ainNow = !AInSampleList_IsEmpty();
-            bool dioNow = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
+            bool dioNow = ainNow && Streaming_DioInSet();   /* #1570 */
             if (!ainNow && !dioNow) {
                 break;                       // queue drained — normal batch end
             }

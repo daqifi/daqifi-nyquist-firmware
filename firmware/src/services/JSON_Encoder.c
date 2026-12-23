@@ -76,27 +76,10 @@ static char tmp[ TMP_MAX_LEN ];
 // Track whether JSON header has been sent (reset when streaming stops)
 static bool jsonHeaderSent = false;
 
-/* #164 (audit): one-call DIO deferral -- see the note beside `deferDio` in
- * Json_Encode. Set when an ADC sample failed to fit a max-room call ONLY
- * because a committed "di":[...] had already taken room ahead of it, which is
- * the one shape that leaves the permanence test at the end of the ADC loop
- * unable to fire. It makes the next max-room call skip the DIO block so that
- * test gets the whole-buffer measurement it needs, and is spent by that call
- * whether or not it changed the answer, so it can never latch DIO off.
- * #1569: Json_Encode writes digital samples in objects of their own, so the
- * shape above no longer arises; Json_Encode sets this when an analog object is
- * blocked behind a digital object written earlier in its call, and starts the
- * next call with an analog object, which spends it the same way.
- * Written and read only on streaming_Task inside Json_Encode, and cleared
- * below on the SCPI task at session start -- the same single-writer plus
- * quiescent-reset discipline jsonHeaderSent already relies on there
- * (streaming.c, beside csv_ResetEncoder()). */
-static bool jsonDioDeferred = false;
-
 /* #1569: set by json_EncodeOne whenever it consumes an analog set (committed,
  * all-invalid, or dropped as oversize), so Json_Encode can tell an object that
  * consumed a set but wrote no bytes from one that found nothing to do. Same
- * single-writer discipline as the two flags above. */
+ * single-writer discipline as jsonHeaderSent above. */
 static bool jsonSetConsumed = false;
 
 /**
@@ -104,7 +87,6 @@ static bool jsonSetConsumed = false;
  */
 void json_ResetEncoder(void) {
     jsonHeaderSent = false;
-    jsonDioDeferred = false;
     jsonSetConsumed = false;
 }
 
@@ -404,37 +386,9 @@ static size_t json_EncodeOne(tBoardData* state,
      * loop reaches the timestamp before analog_in_data_tag sets encodeADC.
      * Holds the same predicate encodeADC ends up holding. */
     bool adcRequested = false;
-    bool dioRequested = false;
     for (i = 0; i < fields->Size; ++i) {
         if (fields->Data[i] == DaqifiOutMessage_analog_in_data_tag) {
             adcRequested = true;
-        } else if (fields->Data[i] == DaqifiOutMessage_digital_data_tag) {
-            dioRequested = true;
-        }
-    }
-
-    /* #1569: a digital-only object (no analog_in_data asked for) carries ONE
-     * digital sample, the front of the queue, peeked here, and its "ts" is
-     * that sample's own stamp, so the element's age is 0 and a client's
-     * object.ts - age is the sample's own time. Json_Encode writes every
-     * digital sample this way and never asks for analog and digital data in
-     * one object, so no digital sample is ever placed against another
-     * sample's stamp. This task is the queue's only consumer, so the "di"
-     * block pops the sample peeked here (the age is still computed from what
-     * it pops, so a stop draining the queue in between cannot mistime one).
-     *
-     * Audit rounds 1-7 are why there is no pairing. Writing a set's digital
-     * sample into the set's own object meant choosing which sample belongs to
-     * which set, and every way of choosing failed under some interleaving of
-     * the producer, a backlog, or a set that fits the buffer only alone. A
-     * sample in an object of its own needs no choice. */
-    uint32_t diStamp = trigStamp;
-    bool oneDio = false;
-    if (dioRequested && !adcRequested) {
-        DIOSample front;
-        if (DIOSampleList_PeekFront(&state->DIOSamples, &front)) {
-            diStamp = front.Timestamp;
-            oneDio = true;
         }
     }
 
@@ -463,7 +417,7 @@ static size_t json_EncodeOne(tBoardData* state,
                 int written = snprintf(charBuffer + startIndex,
                         buffSize - startIndex,
                         "\"ts\":%u,\n",
-                        diStamp);     /* #1569: the sample's own, see diStamp */
+                        trigStamp);
                 if (written < 0 || written >= (int)(buffSize - startIndex)) {
                     /* #164: this used to `return startIndex`, which emitted a
                      * bare "{\n" -- an object opened and never closed. Roll the
@@ -744,177 +698,10 @@ static size_t json_EncodeOne(tBoardData* state,
     const bool fullCapacityCall =
             (buffSize == (size_t) Streaming_GetEncoderBufferSize());
 
-    /* #164 (audit): the permanence test needs the largest room that will ever
-     * exist, which means BOTH a full-capacity call AND nothing committed
-     * ahead of the ADC block in this object. A committed "di":[...] breaks
-     * the second half, and DIO_StreamingTrigger() (DIO.c) pushes one DIO
-     * sample per streaming tick whenever DIOGlobalEnable is set, so in a
-     * DIO-co-streaming session that can hold on every wake -- leaving a
-     * sample that fits NO buffer stalled at the head of the AIN queue
-     * forever, which is exactly the defect the test exists to break.
-     *
-     * Nothing inside a single call can tell that apart from an honestly-full
-     * buffer, and no bound on the DI array's share exists to test against:
-     * its worst case is MAX_DIO_SAMPLE_COUNT (256, DIOConfig.h) elements of
-     * ~50 B, past even the 65536 B maximum encoder buffer, and 21 of them
-     * already exceed the 1024 B ENCODER_BUFFER_MIN.
-     *
-     * So rather than guess, ARRANGE for the measurement: skip the DIO block
-     * for exactly one max-room call. Nothing is lost -- DI elements are
-     * popped only inside that block, so a skipped call leaves all of them
-     * queued for the next one, and an object carrying "ai" but no "di" while
-     * digital_data was requested is the same shape this encoder already
-     * emits whenever the DI array rolls back (see that path below). The skip
-     * is gated on encodeADC so a DIO-only message can never be turned into a
-     * payload-free object, and on the same fullCapacityCall/objStart == 0
-     * pair the test itself requires, so the latch is spent only on a call
-     * that can actually settle the question. */
-    const bool deferDio = jsonDioDeferred && encodeADC && fullCapacityCall
-            && objStart == 0;
-    if (encodeADC && fullCapacityCall && objStart == 0) {
-        jsonDioDeferred = false;
-    }
-
-    // Encode DIO if needed
-    if (encodeDIO && !deferDio) {
-        size_t diStart = startIndex;
-
-        int written = snprintf(charBuffer + startIndex,
-                buffSize - startIndex,
-                "\"di\":[");
-        if (written < 0 || written >= (int)(buffSize - startIndex)) {
-            /* #164: was `return startIndex`, i.e. a bare "{\n". Roll the object
-             * back instead -- if six bytes will not fit, nothing else will. */
-            startIndex = objStart;
-            if (buffSize > 0) {
-                size_t term = startIndex < buffSize ? startIndex : (buffSize - 1);
-                charBuffer[term] = '\0';
-            }
-            return startIndex;
-        }
-        startIndex += written;
-
-        size_t diElementsStart = startIndex;
-
-        /* #164: the ">= 65" pre-check is gone. A DIO element is popped as soon
-         * as it is written and cannot be put back, so instead of a magic
-         * margin each element reserves exactly what must still fit after it:
-         * this array's "],\n", the enclosing object's "\n}\n" and -- when
-         * analog_in_data is also requested (#959) -- one "ts" field, for the
-         * trigger-stamp fallback after the ADC block. That is what makes the
-         * two failure branches below unreachable rather than merely unlikely,
-         * and the fallback deterministic rather than room-dependent. */
-        const size_t diReserve = JSON_DI_CLOSE_LEN + JSON_OBJ_CLOSE_LEN
-                + (adcRequested ? JSON_TS_FIELD_MAX_LEN : 0u);
-        while (!DIOSampleList_IsEmpty(&state->DIOSamples)) {
-            DIOSample data;
-            // Peek first to avoid data loss if write fails
-            if (!DIOSampleList_PeekFront(&state->DIOSamples, &data)) break;
-
-            size_t elemRoom = buffSize - startIndex;
-            if (elemRoom <= diReserve) {
-                break;  // no room for an element plus what it owes after it
-            }
-            elemRoom -= diReserve;
-
-            /* The element's "ts" is an AGE measured back from the object's
-             * "ts". In a digital-only object that is the sample's own stamp
-             * (#1569, see diStamp), so the age is 0. Known limitation (#959,
-             * audit of #1076), for a combined object only, which Json_Encode
-             * no longer writes (#1569): its one "ts" is the ADC sample's own,
-             * so the trigger stamp these ages are measured from is not
-             * emitted, and object.ts - age is off by (ADC ts - trigger stamp)
-             * whenever the encoded ADC sample is older than the current
-             * trigger stamp. */
-            int elemWritten = snprintf(charBuffer + startIndex,
-                    elemRoom,
-                    "{\"ts\":%u, \"mask\":%u, \"val\":%u},",
-                    diStamp - data.Timestamp,
-                    data.Mask,
-                    data.Values);
-            if (elemWritten < 0 || elemWritten >= (int)elemRoom) {
-                break;  // Keep sample for next attempt
-            }
-
-            /* #970: COMMIT ONLY ON A SUCCESSFUL POP, mirroring the ADC loop
-             * below. The return was discarded here, so startIndex advanced past
-             * bytes whose source element this call had not consumed -- the twin
-             * of the site #164 fixed in the ADC loop, left behind.
-             *
-             * Reachable, not theoretical: Streaming_DrainSessionSampleQueues()
-             * (streaming.c) empties BOTH sample queues, and it runs from
-             * Streaming_Stop/Start on the SCPI task -- app_USBDeviceTask at
-             * priority 7, above streaming_Task's 6 -- so a SYST:STR:STOP
-             * landing between the snprintf above and this pop drains the
-             * element we just wrote. That is the same #484 shutdown race
-             * streaming.c's encoded == 0 arm names.
-             *
-             * What a false return means TODAY: DIOSampleList_PopFront is a
-             * 0-tick xQueueReceive with no NULL-handle guard (DIOSample.c), so
-             * false == "queue empty" == the element is gone and will NOT be
-             * re-encoded. Shipping its bytes anyway is therefore not a
-             * double-transmit yet -- it is a commit of output the call did not
-             * consume. It BECOMES a double-transmit the moment that function
-             * grows the NULL-handle guard AInSampleList_PopFront already has,
-             * where false means "torn-down queue, element still owned by it".
-             * Either way the invariant is the one #164 gave the ADC loop:
-             * output bytes commit only for elements this call actually took.
-             *
-             * Rollback is free here -- unlike the ADC loop there is no separate
-             * staging offset to restore, because not advancing startIndex IS
-             * the rollback; the bytes stay unreferenced past startIndex and are
-             * overwritten or NUL-terminated by the close-out. If this was the
-             * first element, the `startIndex == diElementsStart` test below
-             * then rolls back the "di":[ opener, exactly as it does for a
-             * buffer-full break. `data` is reused as the pop destination: it is
-             * dead after the snprintf, and the pop rewrites it with the element
-             * actually removed, so nothing stale is used. */
-            if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {
-                break;
-            }
-            startIndex += elemWritten;
-            Streaming_NoteDioEncoded(data.statsEpoch);  // #1390: committed to the packet
-            if (oneDio) {
-                break;      /* #1569: one digital sample per object */
-            }
-        }
-
-        if (startIndex == diElementsStart) {
-            // No elements were written; roll back emission of "di":[
-            startIndex = diStart;
-        } else {
-            // Remove trailing comma and close array
-            if (startIndex > 0 && charBuffer[startIndex - 1] == ',') {
-                startIndex -= 1;
-            }
-            /* Reserve the object closer here too: the elements above are
-             * already popped, so a `return 0` at the bottom of this function
-             * would destroy them. The element reservation guarantees this
-             * branch cannot be taken; it rolls back rather than emitting an
-             * unclosed array if that guarantee is ever broken. */
-            size_t closeRoom = buffSize - startIndex;
-            if (closeRoom <= JSON_OBJ_CLOSE_LEN) {
-                startIndex = diStart;
-            } else {
-                closeRoom -= JSON_OBJ_CLOSE_LEN;
-                int closeWritten = snprintf(charBuffer + startIndex,
-                        closeRoom,
-                        JSON_DI_CLOSE);
-                if (closeWritten < 0 || closeWritten >= (int)closeRoom) {
-                    startIndex = diStart;
-                } else {
-                    startIndex += closeWritten;
-                    /* Committed and closed. Nothing after this point rolls it
-                     * back: the ADC block rewinds only as far as
-                     * initialOffsetIndex, which is set to this post-DIO
-                     * position immediately below. */
-                    objHasPayload = true;
-                }
-            }
-        }
-
-        initialOffsetIndex = startIndex; // so that analog data can be appended
-    }
+    /* #1570: a set's digital sample rides in the set (AInSample_DioSlot) and
+     * is written into the SAME object as the set's analog values, inside the
+     * ADC block below; there is no separate digital queue and no "di" block
+     * ahead of it any more. */
 
     // Encode ADC if needed
     if (encodeADC) {
@@ -941,6 +728,7 @@ static size_t json_EncodeOne(tBoardData* state,
          * half the proof that a "did not fit" is PERMANENT rather than merely
          * "full right now". The other half is at this loop's end. */
         bool sampleDidNotFit = false;
+        bool frontDio = false;      /* #1570: the front set carries a digital sample */
         while (qSize > 0) {
             /* #164: PEEK -- never pop -- until this sample's whole block is on
              * the wire, exactly as csv_encoder.c's tryWriteRow() has always
@@ -962,6 +750,11 @@ static size_t json_EncodeOne(tBoardData* state,
             size_t sampleStart = startIndex;
             bool sampleOk = true;
             bool timestampAdded = false;
+            /* #1570: the tick's digital sample, carried in this set. */
+            const bool setDio = encodeDIO && Streaming_DioInSet();
+            const uint32_t dioSlot = setDio
+                    ? *AInSample_DioSlot(pPublicSampleList) : 0u;
+            frontDio = setDio;
             // Clamp to the sample's own channelCount in case the mapping and
             // the sample fall out of sync. Defensive — they should always match.
             uint8_t chCount = mapCount;
@@ -1058,6 +851,37 @@ static size_t json_EncodeOne(tBoardData* state,
                 break;
             }
 
+            if (!timestampAdded && setDio) {
+                /* #1570: no analog value to carry (a digital-only session, or
+                 * every channel invalid this tick), so the object carries the
+                 * tick's digital sample alone, stamped with its own tick: the
+                 * element's age is 0 (#1569's digital-only shape). One object
+                 * per set, so this ends the call's ADC block like a commit. */
+                int written = snprintf(charBuffer + startIndex,
+                        buffSize - startIndex,
+                        "\"ts\":%u,\n" "\"di\":[{\"ts\":0, \"mask\":%u, \"val\":%u}],\n",
+                        (unsigned) pPublicSampleList->Timestamp,
+                        (unsigned) AInSample_DioMask(dioSlot),
+                        (unsigned) AInSample_DioValues(dioSlot));
+                if (written < 0 || written >= (int)(buffSize - startIndex)
+                        || !json_CloseObject(charBuffer, buffSize,
+                                startIndex + (size_t) written,
+                                true /* trial -- restores the buffer */, NULL)) {
+                    startIndex = sampleStart;
+                    sampleDidNotFit = true;     /* #164 audit -- see loop end */
+                    break;
+                }
+                if (!AInSampleList_PopFront(&pPublicSampleList)) {
+                    startIndex = sampleStart;
+                    break;
+                }
+                startIndex += (size_t) written;
+                objHasPayload = true;
+                Streaming_NoteDioEncoded(pPublicSampleList->statsEpoch);  // #1390
+                jsonSetConsumed = true;                                     // #1569
+                AInSampleList_FreeToPool(pPublicSampleList);
+                break;
+            }
             if (!timestampAdded) {
                 /* validMask selected no channel: the sample is real but
                  * carries nothing to emit. Consume it and move on to the
@@ -1119,6 +943,22 @@ static size_t json_EncodeOne(tBoardData* state,
                 break;
             }
             size_t afterAiClose = closeIndex + (size_t) closeWritten;
+            if (setDio) {
+                /* #1570: the tick's digital sample, in the same object as its
+                 * analog values; the object's "ts" is the set's own stamp,
+                 * so the element's age is 0. */
+                size_t diRoom = buffSize - afterAiClose;
+                int diWritten = snprintf(charBuffer + afterAiClose, diRoom,
+                        "\"di\":[{\"ts\":0, \"mask\":%u, \"val\":%u}],\n",
+                        (unsigned) AInSample_DioMask(dioSlot),
+                        (unsigned) AInSample_DioValues(dioSlot));
+                if (diWritten < 0 || diWritten >= (int)diRoom) {
+                    startIndex = sampleStart;   // whole block rolls back
+                    sampleDidNotFit = true;     /* #164 audit -- see loop end */
+                    break;
+                }
+                afterAiClose += (size_t) diWritten;
+            }
             if (!json_CloseObject(charBuffer, buffSize, afterAiClose,
                     true /* trial -- restores the buffer */, NULL)) {
                 startIndex = sampleStart;   // whole block rolls back
@@ -1140,6 +980,9 @@ static size_t json_EncodeOne(tBoardData* state,
             startIndex = afterAiClose;
             objHasPayload = true;
             Streaming_NoteAinEncoded(pPublicSampleList->statsEpoch);  // #1390: committed
+            if (setDio) {
+                Streaming_NoteDioEncoded(pPublicSampleList->statsEpoch);  // #1570
+            }
             jsonSetConsumed = true;                                     // #1569
             AInSampleList_FreeToPool(pPublicSampleList);
             /* #1569: ONE sample set per object. A second one would go into
@@ -1266,70 +1109,17 @@ static size_t json_EncodeOne(tBoardData* state,
                      * destroys a sample, so it books it -- inside the
                      * successful-pop branch, because a failed pop consumed
                      * nothing. See the rewritten paragraph above. */
-                    Streaming_ReportEncoderSampleLoss(1);
+                    /* #1570: and the digital sample that rode in it. */
+                    Streaming_ReportEncoderSampleLoss(frontDio ? 2u : 1u);
                 }
                 LOG_E_SESSION(LOG_SESSION_JSON_SAMPLE_TOO_LARGE,
                         "JSON: sample (%u ch) does not fit a %u B encoder "
                         "buffer at precision %u - dropped",
                         (unsigned) mapCount, (unsigned) buffSize,
                         (unsigned) precision);
-            } else if (startIndex == initialOffsetIndex) {
-                /* #164 (audit): the DIO-blocked shape, and the reason the
-                 * `!objHasPayload` arm above stays exact instead of becoming
-                 * a residual. This call offered the most room that will ever
-                 * exist; the ADC block committed nothing into it (startIndex
-                 * never left initialOffsetIndex -- inside the loop it advances
-                 * only at the commit that also sets objHasPayload, and the
-                 * all-invalid-validMask path writes no bytes); yet
-                 * objHasPayload is set, so the payload can only be a
-                 * "di":[...] that took room ahead of us. Whether the sample is
-                 * oversized or the DI array merely happened to be large this
-                 * tick is not decidable here, so decide nothing: ask the next
-                 * max-room call to skip the DIO block and re-run the test
-                 * against the whole buffer. Bounded -- that call spends the
-                 * latch and either fits the sample or takes the drop arm
-                 * above -- so this cannot itself become a new unbounded
-                 * retry. */
-                jsonDioDeferred = true;
             }
         }
 
-        /* #959: the trigger-stamp fallback. The message-level "ts" was skipped
-         * on the promise that an ADC sample would supply the object's one
-         * "ts"; when the ADC block committed nothing while a "di":[...] did,
-         * nothing kept that promise. Same inference as the deferral arm
-         * above: objHasPayload set while startIndex never left
-         * initialOffsetIndex means the payload is a DI array. Write the stamp
-         * at the TAIL, where writing needs no erase, so the object carries
-         * exactly what a DIO-only message does -- one "ts", the stamp the
-         * elements' "ts" ages are measured back from -- instead of a "di"
-         * array no reader can place in time. Ordinary co-streaming reaches
-         * this: a DIO backlog can fill the buffer ahead of the first ADC
-         * sample (the DIO-blocked shape above), a sample whose validMask
-         * selected no channel commits nothing, and PopFront can fail on a
-         * teardown.
-         *
-         * The "di" element loop reserved JSON_TS_FIELD_MAX_LEN for this write,
-         * so it fits; it is still checked, and against the object closer
-         * (json_CloseObject() in trial mode, as at the ADC commit site),
-         * because the DI elements are already popped -- a "ts" that left the
-         * object unclosable would make the close-out return 0 and destroy
-         * them. If it does not fit, the field is omitted, never the object.
-         *
-         * Must stay BELOW the permanence block: its deferral arm reads
-         * `startIndex == initialOffsetIndex`, which this write changes. */
-        if (encodeDIO && objHasPayload && startIndex == initialOffsetIndex) {
-            int written = snprintf(charBuffer + startIndex,
-                    buffSize - startIndex,
-                    "\"ts\":%u,\n",
-                    trigStamp);
-            if (written >= 0 && written < (int)(buffSize - startIndex)
-                    && json_CloseObject(charBuffer, buffSize,
-                            startIndex + (size_t) written,
-                            true /* trial -- restores the buffer */, NULL)) {
-                startIndex += (size_t) written;
-            }
-        }
     }
 
     /* #164: an object that committed no sample payload must not ship at all.
@@ -1408,49 +1198,23 @@ static size_t json_EncodeOne(tBoardData* state,
 }
 
 /**
- * Encode the queued streaming data into pBuffer as a run of JSON objects,
- * written by json_EncodeOne: one per analog sample set, and one per digital
- * sample, each with its own "ts" (#1569). A JSON parser keeps only the last
- * value of a repeated key, so an object never carries two of either.
+ * @brief Encode queued sample sets into JSON objects, one object per set.
  *
- * No object pairs a set with a digital sample (audit rounds 1-7, at diStamp in
- * json_EncodeOne). A client places each sample by its own stamp, as it does
- * any digital-only object (the shape this encoder has always written when only
- * digital samples were queued).
+ * #1570: each set carries its tick's digital sample (AInSample_DioSlot) when
+ * the session has the digital port on, so a set's object holds its analog
+ * values and its own digital sample together ("di" age 0), or the digital
+ * sample alone when the set has no analog value. Nothing is paired: #1569
+ * wrote digital samples in objects of their own because a separate digital
+ * queue could not be matched to the sets, and that queue is gone.
  *
- * Several objects per call (audit round 3): streaming.c makes a further call
- * in a wake only while STREAMING_BATCH_MIN_ROOM (1024 B) is left, so with the
- * smallest encoder buffer (ENCODER_BUFFER_MIN, the same 1024 B) a wake makes
- * ONE call, and the producer wakes the encoder once per tick. A call that took
- * one set per tick could never drain a backlog. Before #1569 one call put
- * every set that fit into one object, so it drained; this writes them as
- * separate objects instead.
- *
- * Order: analog and digital objects alternate, digital first, so neither
- * queue waits behind the other's backlog. A kind whose object neither wrote
- * bytes nor consumed a set is blocked for the rest of the call (its front does
- * not fit what is left), and the other kind goes on (audit round 7: stopping
- * the call there let one digital sample out per two calls). Only an object
- * started before anything was written is offered the whole buffer, so only it
- * can take json_EncodeOne's oversize-sample drop (audit round 3). So when an
- * analog object is blocked behind a digital object written earlier in its
- * call, jsonDioDeferred asks the next call to start with an analog object;
- * json_EncodeOne spends the latch when that object gets the whole buffer, and
- * the set then fits or is dropped. Not when only analog objects were ahead of
- * it: the next call then starts with digital objects, or with no digital
- * sample queued gives the set the whole buffer anyway, and latching there
- * would start every call with a set that fills the buffer alone, so no
- * digital sample would get out.
- * A set consumed with no bytes written (all channels invalid, or the drop) is
- * progress, and the run goes on after it (audit round 4).
- *
- * At most one object per sample queued at entry, plus two: a call never chases
+ * A set consumed with no bytes written (all channels invalid and no digital
+ * port, or dropped as oversize) is progress, and the run goes on after it.
+ * At most one object per set queued at entry, plus two: a call never chases
  * the producer (the PB encoder's bound, #1567).
  *
  * The caller's analog_in_data, digital_data and digital_port_dir tags only say
- * which queues held samples; each object asks for one kind by what the queues
- * hold when it starts (audit round 6). The caller's other tags are kept, in
- * order.
+ * that sets are queued; each object asks for analog data, and for digital data
+ * when the session carries it. The caller's other tags are kept, in order.
  *
  * @return total bytes written
  */
@@ -1458,55 +1222,31 @@ size_t Json_Encode(tBoardData* state,
         NanopbFlagsArray* fields,
         uint8_t* pBuffer, size_t buffSize) {
     size_t written = 0;
-    uint32_t objects = AInSampleList_Size()
-            + (uint32_t) DIOSampleList_Size(&state->DIOSamples) + 2u;
+    uint32_t objects = AInSampleList_Size() + 2u;
     /* The caller's field list without the three queue-driven tags. */
-    NanopbFlagsArray base;
-    const size_t baseMax = (sizeof(base.Data) / sizeof(base.Data[0])) - 2u;
-    base.Size = 0;
-    for (size_t f = 0; f < fields->Size && base.Size < baseMax; ++f) {
+    NanopbFlagsArray now;
+    const size_t baseMax = (sizeof(now.Data) / sizeof(now.Data[0])) - 3u;
+    now.Size = 0;
+    for (size_t f = 0; f < fields->Size && now.Size < baseMax; ++f) {
         if (fields->Data[f] != DaqifiOutMessage_analog_in_data_tag &&
             fields->Data[f] != DaqifiOutMessage_digital_data_tag &&
             fields->Data[f] != DaqifiOutMessage_digital_port_dir_tag) {
-            base.Data[base.Size++] = fields->Data[f];
+            now.Data[now.Size++] = fields->Data[f];
         }
     }
-    bool analogNext = jsonDioDeferred;
-    bool analogBlocked = false;
-    bool digitalBlocked = false;
-    bool digitalAhead = false;      /* a digital object wrote bytes this call */
-    while (written < buffSize && objects-- > 0u) {
-        const bool haveAnalog = !analogBlocked && AInSampleList_Size() > 0u;
-        const bool haveDigital = !digitalBlocked
-                && !DIOSampleList_IsEmpty(&state->DIOSamples);
-        if (!haveAnalog && !haveDigital) {
-            break;
-        }
-        const bool analog = haveAnalog && (analogNext || !haveDigital);
-        NanopbFlagsArray now = base;
-        if (analog) {
-            now.Data[now.Size++] = DaqifiOutMessage_analog_in_data_tag;
-        } else {
-            now.Data[now.Size++] = DaqifiOutMessage_digital_data_tag;
-            now.Data[now.Size++] = DaqifiOutMessage_digital_port_dir_tag;
-        }
+    now.Data[now.Size++] = DaqifiOutMessage_analog_in_data_tag;
+    if (Streaming_DioInSet()) {
+        now.Data[now.Size++] = DaqifiOutMessage_digital_data_tag;
+        now.Data[now.Size++] = DaqifiOutMessage_digital_port_dir_tag;
+    }
+    while (written < buffSize && objects-- > 0u && AInSampleList_Size() > 0u) {
         jsonSetConsumed = false;
         size_t n = json_EncodeOne(state, &now, pBuffer + written,
                 buffSize - written);
         if (n == 0 && !jsonSetConsumed) {
-            if (!analog) {
-                digitalBlocked = true;
-            } else {
-                analogBlocked = true;
-                if (digitalAhead) {
-                    jsonDioDeferred = true;     /* start the next call with it */
-                }
-            }
-        } else if (!analog && n > 0u) {
-            digitalAhead = true;
+            break;                  /* the front set does not fit this call */
         }
         written += n;
-        analogNext = !analog;
     }
     return written;
 }
