@@ -19,10 +19,11 @@ was never held: with a small MAXSize the hold came late or not at all. The
 header write now decides and counts as SDCardWrite does; this drives a split
 recording (a header, then data, per part) and checks the header site decides
 before its write and counts hdrWritten inside its landed branch. Both source
-checks ignore code disabled by a block OR a line comment, and require each of
-the four calls (decide and count, at both sites) to be a plain statement of
-its block: one placed under an `if`, an `else` or a `&&`, or inside a nested
-block, is not taken as called.
+checks ignore code disabled by a block OR a line comment, and pin each of the
+four calls (decide and count, at both sites) to the blocks that enclose it,
+innermost first, each named by its own header: a call under an `if`, an
+`else` or a `&&`, inside an extra block, or in a branch moved under another
+condition, is not taken as called.
 
 Usage:  check_1526_hold_write.py <sd_card_manager.c>
         check_1526_hold_write.py --self-test <sd_card_manager.c>
@@ -142,20 +143,23 @@ def order(src):
         return 'SDCardWrite() found %d times, not once' % len(bodies)
     body = code_of(bodies[0])
     decide, write = body.find(HDR_DECIDE), body.find('SYS_FS_FileWrite(')
-    if decide < 0 or write < 0 or decide > write or not plain(body, body.find('{'), decide):
+    count = body.find('sd_FailNextHoldWriteCount((uint32_t)folded);')
+    if (body.count(HDR_DECIDE) != 1 or write < 0 or not 0 <= decide < write
+            or not called_in(body, decide, [FN], exact=True)):
         return 'wrong behaviour:\nSDCardWrite does not decide the hold before the write'
-    landed = block_after(body, 'if (writeLen > 0) {', write)
-    count = 'sd_FailNextHoldWriteCount((uint32_t)folded);'
-    if (body.count('sd_FailNextHoldWriteCount(') != 1 or landed is None
-            or not plain(body, landed, body.find(count, landed))):
+    if (body.count('sd_FailNextHoldWriteCount(') != 1 or count < write
+            or not called_in(body, count, [WR_LANDED, FN], exact=True)):
         return 'wrong behaviour:\nSDCardWrite does not count what landed, once, after the write'
     return header_site(src)
 
 
 HDR_DECIDE = 'sd_FailNextHoldWrite();'
 HDR_COUNT = 'sd_FailNextHoldWriteCount((uint32_t)hdrWritten);'
-HDR_OPEN = 'if (hdrLen > 0u && hdr != NULL) {'
-HDR_LANDED = 'if (hdrWritten > 0) {'
+HDR_WRITE = 'int hdrWritten = (int)SYS_FS_FileWrite('
+FN = 'static int SDCardWrite()'
+WR_LANDED = 'if (writeLen > 0)'
+HDR_OPEN = 'if (hdrLen > 0u && hdr != NULL)'
+HDR_LANDED = 'if (hdrWritten > 0)'
 LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
 
 
@@ -167,27 +171,38 @@ def code_of(src):
     return re.sub(r'\s+', ' ', src)
 
 
-def block_after(code, opener, at):
-    """Index of the `{` that ends the first `opener` at or after `at`, or None."""
-    i = code.find(opener, at)
-    return None if i < 0 else i + len(opener) - 1
+def enclosing(code, at):
+    """The headers of the blocks still open at `at`, innermost first. A
+    header is the text from the end of the previous statement or block to the
+    block's `{` (`if (x)`, `else`, a function signature). Braces inside string
+    and character literals do not count."""
+    code = LITERAL.sub(lambda m: m.group(0)[0] + 'x' * (len(m.group(0)) - 2)
+                       + m.group(0)[-1], code[:at])
+    opened = []
+    for i, ch in enumerate(code):
+        if ch == '{':
+            opened.append(i)
+        elif ch == '}' and opened:
+            opened.pop()
+    heads = []
+    for i in reversed(opened):
+        j = max(code.rfind(c, 0, i) for c in ';{}')
+        heads.append(code[j + 1:i].strip())
+    return heads
 
 
-def plain(code, open_at, call):
-    """True when the call at `call` is a plain statement of the block whose
-    `{` is at `open_at`: no unclosed `{` between them (braces inside string
-    and character literals do not count), and the code just before it ends a
-    statement or a block. A call under `if (...)`, `else` or `&&`, or inside
-    a nested block, runs only sometimes, so it is not one."""
-    if open_at < 0 or call < 0 or call <= open_at or code[open_at] != '{':
+def called_in(code, at, blocks, exact=False):
+    """True when the call at `at` runs every time the blocks `blocks`
+    (innermost first, by header) run: they are its innermost enclosing
+    blocks, exactly so when `exact`, and the code just before it ends a
+    statement or a block, so no `if (...)`, `else` or `&&` guards it."""
+    if at < 0:
         return False
-    seg, depth = LITERAL.sub('""', code[open_at + 1:call]), 0
-    for ch in seg:
-        depth += (ch == '{') - (ch == '}')
-        if depth < 0:
-            return False
-    last = seg.rstrip()[-1:]
-    return depth == 0 and (last == '' or last in ';{}')
+    heads = enclosing(code, at)
+    if (heads != blocks) if exact else (heads[:len(blocks)] != blocks):
+        return False
+    last = LITERAL.sub('""', code[:at]).rstrip()[-1:]
+    return last == '' or last in ';{}'
 
 
 def header_site(src):
@@ -201,15 +216,18 @@ def header_site(src):
         return ('wrong behaviour:\nsd_FailNextHoldWriteCount is called %d times outside '
                 'its definition and SDCardWrite, not once (the header write)'
                 % (code.count('sd_FailNextHoldWriteCount(') - 2))
-    if code.count(HDR_OPEN) != 1:
-        return 'the header write was found %d times, not once' % code.count(HDR_OPEN)
-    opened = block_after(code, HDR_OPEN, 0)
-    decide = code.find(HDR_DECIDE, opened)
-    write = code.find('SYS_FS_FileWrite(', opened)
-    if decide < 0 or write < 0 or decide > write or not plain(code, opened, decide):
+    if code.count(HDR_WRITE) != 1:
+        return 'the header write was found %d times, not once' % code.count(HDR_WRITE)
+    write = code.find(HDR_WRITE)
+    if not called_in(code, write, [HDR_OPEN]):
+        return 'the header write is not directly inside %r' % HDR_OPEN
+    decide = code.rfind(HDR_DECIDE, 0, write)
+    if decide < 0 or not called_in(code, decide, [HDR_OPEN]) \
+            or enclosing(code, decide) != enclosing(code, write):
         return 'wrong behaviour:\nthe header write does not decide the hold before it writes'
-    landed = block_after(code, HDR_LANDED, write)
-    if landed is None or not plain(code, landed, code.find(HDR_COUNT, landed)):
+    count = code.find(HDR_COUNT)
+    if count < write or not called_in(code, count, [HDR_LANDED, HDR_OPEN]) \
+            or enclosing(code, count)[1:] != enclosing(code, write):
         return ('wrong behaviour:\nthe header write does not count the header bytes that '
                 'landed (#1649)')
     return ''
@@ -230,6 +248,14 @@ def check(src):
 COUNT = 'sd_FailNextHoldWriteCount((uint32_t)folded);         /* #1526 */'
 HDR_SITE_COUNT = 'sd_FailNextHoldWriteCount((uint32_t)hdrWritten); /* #1649 */'
 HDR_SITE_DECIDE = '                        sd_FailNextHoldWrite();'
+I20, I24, I28 = ' ' * 20, ' ' * 24, ' ' * 28
+SHORT_END = 'hdrWritten, gSDCardData.filePath);\n'          # the short-write branch's LOG_E
+PREFIX_END = ('gSDCardData.fileRecordIsPrefix = true;\n' + I24 + '}\n'
+              + I24 + 'if (hdrWritten > 0) {')            # the < 0 block's end, the landed branch
+LANDED_END = '(size_t)hdrWritten);\n' + I24 + '}\n' + I20 + '}\n'
+HDR_LANDED_SRC = I24 + 'if (hdrWritten > 0) {\n' + I28 + 'gSDCardData.currentFileBytes'
+WR_LANDED_SRC = '    if (writeLen > 0) {\n        size_t folded'
+WR_LANDED_END = 'sd_FailNextCardDropAfterWrite((uint32_t)writeLen);   /* #1422 */\n    }\n'
 MUTANTS = (
     ('counts what was asked for',
      COUNT, 'sd_FailNextHoldWriteCount((uint32_t)gSDCardData.writeBufferLength);'),
@@ -277,6 +303,20 @@ MUTANTS = (
      COUNT, 'if (injectWriteFailure) { ' + COUNT + ' }'),
     ('SDCardWrite decides only under a condition',
      '    sd_FailNextHoldWrite();  /* #1526 */', '    if (injectWriteFailure) sd_FailNextHoldWrite();  /* #1526 */'),
+    # r3 audit: a branch that is itself under a dead condition.
+    ('the header count moves into the short-write branch (r3, steered)',
+     HDR_SITE_COUNT, '',
+     SHORT_END, SHORT_END + I28 + 'if (hdrWritten > 0) { ' + HDR_SITE_COUNT + ' }\n'),
+    ('the landed branch moves inside the hdrWritten < 0 block (r3, blind)',
+     PREFIX_END, PREFIX_END.replace(I24 + '}\n', '', 1),
+     LANDED_END, LANDED_END.replace(I20 + '}\n', I24 + '}\n' + I20 + '}\n', 1)),
+    ('the header landed branch sits under a brace-less dead if',
+     HDR_LANDED_SRC, HDR_LANDED_SRC.replace('if (', 'if (hdrWritten < -1) if (', 1)),
+    ('SDCardWrite\'s landed branch sits under a brace-less dead if',
+     WR_LANDED_SRC, WR_LANDED_SRC.replace('if (', 'if (writeLen < 0) if (', 1)),
+    ('SDCardWrite\'s landed branch moves inside a dead block',
+     WR_LANDED_SRC, '    if (writeLen < 0) {\n' + WR_LANDED_SRC,
+     WR_LANDED_END, WR_LANDED_END + '    }\n'),
     ('SDCardWrite decides in a line comment',
      '    sd_FailNextHoldWrite();  /* #1526 */', '    // sd_FailNextHoldWrite();  /* #1526 */'),
     ('the count wraps',

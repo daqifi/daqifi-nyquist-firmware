@@ -223,11 +223,18 @@ def self_test(src, check, mutants):
     control = check(src)
     if control:
         failed.append('the unchanged source fails: ' + control)
-    for name, old, new in mutants:
-        if old not in src:
+    # A mutant is (name, old, new), or (name, old1, new1, old2, new2, ...)
+    # for a change that needs several edits (moving a call is two).
+    for name, *edits in mutants:
+        pairs = list(zip(edits[0::2], edits[1::2]))
+        missing = [old for old, _new in pairs if old not in src]
+        if len(edits) % 2 or missing:
             failed.append('%s: nothing to change' % name)
             continue
-        why = check(src.replace(old, new))
+        mutated = src
+        for old, new in pairs:
+            mutated = mutated.replace(old, new)
+        why = check(mutated)
         # Only wrong behaviour counts: a mutant that does not build proves nothing.
         if not why.startswith('wrong behaviour'):
             failed.append('%s: %s' % (name, why or 'not caught'))
