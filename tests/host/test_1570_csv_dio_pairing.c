@@ -21,12 +21,10 @@
  * digital sample only when their stamps are EQUAL, the rule the PB encoder
  * uses:
  *   - equal stamps: one row carrying both;
- *   - the digital sample NEWER than the set: that set's digital sample was
- *     dropped, so the set's row has blank digital fields and the digital
- *     sample stays queued for its own set;
- *   - the digital sample OLDER than the set: its own set is not queued, so
- *     it gets a row of its own at once, rather than blanking every later
- *     set until the analog queue empties (wrap-safe signed difference);
+ *   - different stamps: that set's digital sample was dropped, so the set's
+ *     row has blank digital fields and the digital sample stays queued for
+ *     its own set. The two stamps are never ORDERED: a 32-bit stamp cannot
+ *     order samples more than half its range (~51 s) apart (fw#1661 review);
  *   - no set: the digital sample gets a row of its own, blank analog fields,
  *     its own stamp (a set that landed between the two peeks is re-peeked).
  * Every one of those shapes already existed on main; only which rows get
@@ -47,8 +45,7 @@
  *     dropped (or arrives separately, in the split case below).
  *
  * On main before this fix (position pairing) the two backlog cases and the
- * split case FAIL; the controls pass on both. Without the older-sample
- * branch the split case FAILs on its paired-row count.
+ * split case FAIL; the controls pass on both.
  * ========================================================================== */
 
 #define _POSIX_C_SOURCE 200809L
@@ -448,11 +445,37 @@ TEST(split_tick_orphan_is_never_paired_with_a_later_set)
     ASSERT_EQ(v.badValue, 0u);
     ASSERT_EQ(notOnce(v.setsSeen, gNSets), 0u);
     ASSERT_EQ(notOnce(v.dioSeen, gNDio), 0u);
-    /* The orphan gets its own row at once, so the five ticks behind it stay
-     * paired; it must not blank their digital fields until the analog queue
-     * empties. */
-    ASSERT_EQ(v.dioOnlyRows, 1u);
-    ASSERT_EQ(v.bothRows, 5u);
+}
+
+/* fw#1661 review: fronts more than half the 32-bit stamp range apart. Tick A's
+ * digital sample was dropped; tick B, 0x90000000 counts (~57 s at 42 MHz)
+ * later, queued both. A signed "older" test would call B's digital sample
+ * older than A's set and write it alone, ahead of both sets. Equality alone
+ * writes A's row with blank digital fields, then B's row paired. */
+TEST(fronts_over_half_the_stamp_range_apart_stay_in_order)
+{
+    reset(1000u, 2);
+    gStamp++;
+    const uint32_t A = gStamp;
+    AInPublicSampleList_t *s = &gPool[0];
+    memset(s, 0, sizeof(*s));
+    s->Timestamp = A; s->channelCount = 2; s->validMask = 3;
+    s->Values[0] = ainValueAt(A, 0); s->Values[1] = ainValueAt(A, 1);
+    gAin[0] = s; gAinCount = 1; gSetStamps[gNSets++] = A;  /* no digital */
+    gStamp = A + 0x90000000u - 1u;
+    const uint32_t B = tick();
+    encode(8192);
+    char first[16];
+    snprintf(first, sizeof first, "%u,", (unsigned)A);
+    ASSERT_TRUE(strncmp(gOut, first, strlen(first)) == 0);   /* A's row first */
+    Verdict v; judge(&v);
+    ASSERT_EQ(v.rows, 2u);
+    ASSERT_EQ(v.mispaired, 0u);
+    ASSERT_EQ(v.setOnlyRows, 1u);
+    ASSERT_EQ(v.bothRows, 1u);
+    ASSERT_EQ(v.dioOnlyRows, 0u);
+    ASSERT_EQ(notOnce(v.dioSeen, gNDio), 0u);
+    (void)B;
 }
 
 /* A digital-only session queues an EMPTY set every tick: each row is that
@@ -486,6 +509,7 @@ int main(void)
     RUN(backlog_across_stamp_wrap_never_mispairs);
     RUN(digital_samples_left_by_stop_get_their_own_rows);
     RUN(split_tick_orphan_is_never_paired_with_a_later_set);
+    RUN(fronts_over_half_the_stamp_range_apart_stay_in_order);
     RUN(digital_only_session_rows_carry_their_own_tick);
     RUN(no_sample_is_reported_lost_when_every_row_fits);
     return TEST_SUMMARY();

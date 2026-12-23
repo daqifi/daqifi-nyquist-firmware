@@ -314,22 +314,21 @@ static size_t tryWriteRow(
         // queued (streaming.c, #1567), so the two queues hold the same ticks
         // in the same order except where the digital queue dropped one.
         // Pairing by position put a later tick's digital value beside an
-        // earlier tick's set after such a drop, for the rest of the session.
+        // earlier tick's set after such a drop, until the backlog drained.
         if (!*hadAIN) {
             *hadAIN = AInSampleList_PeekFront(&ainPeek);  // its set landed meanwhile?
         }
         if (*hadAIN && ainPeek != NULL && dioPeek.Timestamp != ainPeek->Timestamp) {
-            if ((int32_t)(dioPeek.Timestamp - ainPeek->Timestamp) < 0) {
-                // The digital sample is OLDER than the front set, so its own
-                // set is not queued: it gets a row of its own now, rather than
-                // blanking every later set until the analog queue empties.
-                *hadAIN = false;
-            } else {
-                // The front set's digital sample was dropped: this row carries
-                // the set with blank digital fields, and the digital sample
-                // stays queued for the set it belongs to.
-                *hadDIO = false;
-            }
+            // That set's digital sample was dropped: this row carries the set
+            // with blank digital fields, and the digital sample stays queued
+            // for the set it belongs to.  Never ORDER the two by stamp: a
+            // 32-bit stamp cannot order samples more than half its range
+            // (~51 s) apart, so a deep, slow backlog would invert any "older"
+            // test (fw#1661 review; the PB encoder avoids it the same way).
+            // A digital sample whose set is not queued -- which the producer
+            // above never makes -- still gets its own row, once the analog
+            // queue is empty.
+            *hadDIO = false;
         }
     }
 
