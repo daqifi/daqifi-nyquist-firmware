@@ -10,11 +10,12 @@ DIO_InitHardware() runs in the first task after the scheduler starts.
 Checks, all read from the sources:
   1. plib_gpio.c: after GPIO_Initialize() every DIO enable pin is an output
      latched to its channel's DISABLED level, and NO write in the function
-     ever leaves one as an output at its enabled (or an unknown) level, or
-     turns one from an output back into an input, even briefly. The LAT/TRIS
-     writes are simulated in order from two starting points: the
-     bootloader's port state (the handoff) and reset (all inputs, latch
-     unknown; a standalone image).
+     ever leaves one as an output at its enabled (or an unknown) level,
+     open-drain at a disabled level of 1 (released, not driven high), or
+     turns one from an output back into an input, even briefly. The
+     LAT/TRIS/ODC writes are simulated in order from two starting points:
+     the bootloader's port state (the handoff) and reset (all inputs, latch
+     unknown, open-drain off; a standalone image).
      The simulation is only sound for straight-line code made of the
      statements the generator emits, so every statement in the function must
      match one of those shapes (SHAPES below). Anything else (a call, a
@@ -24,7 +25,12 @@ Checks, all read from the sources:
      pin's BSP_PIN_<n>_LAT agrees with that latch, so a regeneration
      reproduces the fix instead of reverting it.
   3. The bootloader's system_config.h drives every enable pin to the same
-     disabled level, so the bootloader-to-app handoff has no transition.
+     disabled level (not open-drain), so the bootloader-to-app handoff has
+     no transition.
+The C sources are read the way the compiler reads them: lines ending in a
+backslash are joined before comments are removed (SPLICE), and a #define the
+checks depend on must be exactly one literal or name (macro_values), so a
+macro body like `0x0005 & ~0x1U` is refused rather than read as 0x0005.
 Then requires each mutant to fail, and to fail with its own expected message.
 
 Usage: check_1626_dio_enable_boot_latch.py
@@ -53,13 +59,28 @@ def read(key):
         return f.read().replace('\r\n', '\n')
 
 
+# C translation phase 2: a backslash at the end of a line joins it to the
+# next, BEFORE comments are removed, so `// note \` swallows the next line.
+# GCC (XC32 is GCC-based) also joins when only blanks follow the backslash, with
+# a warning (GCC CPP manual, "Initial processing"). core.yml is YAML, not C.
+SPLICE = re.compile(r'\\[ \t\f\v]*\n')
+C_SOURCES = ('pins', 'table', 'plib_c', 'plib_h', 'btl')
+COMMENT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
+# A trigraph `??/` is a backslash in a standard-conforming -std mode; the
+# project builds in GCC's GNU default, where it is not. Either way the reading
+# would depend on a build flag, so GPIO_Initialize may not contain one.
+TRIGRAPH = re.compile(r"\?\?[=/'()!<>-]")
+
 HEX = r'0x[0-9a-fA-F]+U'
 DEC = r'(?:0|[1-9][0-9]*)'     # no leading zero: that would be octal
+WRITE = 'latch, direction or open-drain write'
+OPEN_DRAIN = 'open-drain at its disabled level 1 (released, not driven high)'
+NOT_LITERAL = 'literal or name'
 # The statement shapes GPIO_Initialize() is generated with. Each is matched
 # against a whole statement with its whitespace collapsed to single spaces.
 SHAPES = [
-    ('latch or direction write', r'(?P<reg>LAT|TRIS)(?P<port>[A-K])(?P<op>SET|CLR|INV)? = (?P<val>%s)' % HEX),
-    ('port configuration write', r'(?:ODC|ANSEL|CNPU|CNPD|CNEN)[A-K](?:SET|CLR)? = %s' % HEX),
+    (WRITE, r'(?P<reg>LAT|TRIS|ODC)(?P<port>[A-K])(?P<op>SET|CLR|INV)? = (?P<val>%s)' % HEX),
+    ('port configuration write', r'(?:ANSEL|CNPU|CNPD|CNEN)[A-K](?:SET|CLR)? = %s' % HEX),
     ('change-notice control', r'CNCON([A-K])SET = _CNCON\1_[A-Z]+_MASK(?: \| _CNCON\1_[A-Z]+_MASK)*'),
     ('change-notice interrupt enable', r'IEC\dSET = _IEC\d_CN[A-K]IE_MASK'),
     ('dummy port read', r'PORT[A-K]'),
@@ -82,7 +103,10 @@ def statements(plib_c):
     init = re.search(r'void GPIO_Initialize\s*\(\s*void\s*\)\s*\{(.*?)^\}', plib_c, re.S | re.M)
     if not init:
         return [], ['plib_gpio.c: GPIO_Initialize() not found']
-    body = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', init.group(1), flags=re.S)
+    if TRIGRAPH.search(init.group(1)):
+        return [], ['plib_gpio.c GPIO_Initialize: contains a trigraph, whose reading depends on -std; '
+                    'check it by hand']
+    body = COMMENT.sub(' ', init.group(1))
     body = LOOP.sub('@CALLBACK_TABLE_LOOP@;', body)
     out, errs = [], []
     for raw in body.split(';'):
@@ -100,21 +124,28 @@ def statements(plib_c):
     return out, errs
 
 
+def _apply(old, op, v):
+    return {None: v, 'SET': old | v, 'CLR': old & ~v, 'INV': old ^ v}[op]
+
+
 def simulate(stmts, start, watch):
-    """Run the latch/direction writes in order from `start` ((tris, lat,
-    known) dicts per port) and return (final_state, errors). After EACH
-    write, a watched enable (name, port, bit, off) must not be an output at
-    its enabled or an unknown level, and must not have gone from output to
-    input: either is a pulse or a float on the terminal, not a pass."""
-    tris, lat, known = (dict(d) for d in start)
+    """Run the latch/direction/open-drain writes in order from `start`
+    ((tris, lat, known, odc) dicts per port) and return (final_state,
+    errors). After EACH write, a watched enable (name, port, bit, off) must
+    not be an output at its enabled or an unknown level, nor open-drain at a
+    disabled level of 1, and must not have gone from output to input: each
+    is a pulse or a float on the terminal, not a pass."""
+    tris, lat, known, odc = (dict(d) for d in start)
     errs, flagged = [], set()
     for shape, m in stmts:
-        if shape != 'latch or direction write':
+        if shape != WRITE:
             continue
         reg, port, op, v = m.group('reg'), m.group('port'), m.group('op'), int(m.group('val')[2:-1], 16)
         before = tris.get(port, ALL)
         if reg == 'TRIS':
-            tris[port] = {None: v, 'SET': before | v, 'CLR': before & ~v, 'INV': before ^ v}[op]
+            tris[port] = _apply(before, op, v)
+        elif reg == 'ODC':
+            odc[port] = _apply(odc.get(port, 0), op, v)   # ODCx resets to 0
         else:
             l, k = lat.get(port, 0), known.get(port, 0)
             if op is None:
@@ -137,28 +168,57 @@ def simulate(stmts, start, watch):
                 why = 'an output at an UNKNOWN level'
             elif ((lat[port] >> bit) & 1) != off:
                 why = 'an output at its ENABLED level'
+            elif off and (odc.get(port, 0) >> bit) & 1:
+                why = OPEN_DRAIN
             else:
                 continue
             flagged.add(name)
             errs.append('%s: %s after %r' % (name, why, m.group(0)))
-    return (tris, lat, known), errs
+    return (tris, lat, known, odc), errs
+
+
+def macro_values(text, name_rx, body_rx, label):
+    """({name: body match}, errors) for every `#define <name_rx> ...` in
+    `text` (already spliced). The WHOLE body, comments removed, must match
+    `body_rx`; anything else (an expression, a cast, a function-like macro) is
+    an error, as is a name defined twice, because then the compiled value is
+    not the one a partial read would see."""
+    out, errs = {}, []
+    for m in re.finditer(r'^[ \t]*#[ \t]*define[ \t]+(?P<name>%s)\b(?P<body>.*)$' % name_rx,
+                         COMMENT.sub(' ', text), re.M):
+        name, body = m.group('name'), m.group('body')
+        b = re.fullmatch(r'\s*(?:%s)\s*' % body_rx, body)
+        if not b:
+            errs.append('%s: #define %s%s is not a single %s; check it by hand' % (label, name, body.rstrip(), NOT_LITERAL))
+        elif name in out:
+            errs.append('%s: %s is defined more than once' % (label, name))
+        else:
+            out[name] = b
+    return out, errs
 
 
 def check(src):
     """Return a list of failure strings (empty = pass)."""
-    errs = []
-    en_port = {int(n): p for n, p in re.findall(r'#define DIO_EN_(\d+)_PORT GPIO_PORT_([A-K])\b', src['pins'])}
+    src = {k: SPLICE.sub('', v) if k in C_SOURCES else v for k, v in src.items()}
+    defs, errs = macro_values(src['pins'], r'DIO_EN_\d+_PORT', r'GPIO_PORT_(?P<p>[A-K])', P['pins'])
+    en_port = {int(n.split('_')[2]): b.group('p') for n, b in defs.items()}
     rows = re.findall(r'\{\s*DIO_(\d+)_PORT,\s*PORTS_BIT_POS_\d+,\s*DIO_EN_(\d+)_PORT,\s*PORTS_BIT_POS_(\d+),\s*(true|false),',
                       src['table'])
     if sorted(int(r[0]) for r in rows) != list(range(N_DIO)):
         return ['DIO table: expected rows for DIO 0..%d, parsed %s' % (N_DIO - 1, [r[0] for r in rows])]
 
-    pin_of = {int(n): (p, int(b)) for n, p, b in re.findall(r'#define DIO_EN_(\d+)_PIN\s+GPIO_PIN_R([A-K])(\d+)\b', src['plib_h'])}
-    core_lat = {}
+    defs, e = macro_values(src['plib_h'], r'DIO_EN_\d+_PIN', r'GPIO_PIN_R(?P<p>[A-K])(?P<b>\d+)', P['plib_h'])
+    errs += e
+    pin_of = {int(n.split('_')[2]): (b.group('p'), int(b.group('b'))) for n, b in defs.items()}
+    core_lat, core_od = {}, {}
     for pin, name in re.findall(r'BSP_PIN_(\d+)_FUNCTION_NAME:\n(?:.*\n){0,6}?\s+value: (DIO_EN_\d+)\n', src['core']):
         m = re.search(r'BSP_PIN_%s_LAT:\n(?:.*\n){0,6}?\s+value: (.*)\n' % pin, src['core'])
         core_lat[int(name.split('_')[-1])] = (m.group(1).strip() if m else '')
-    btl = {k: int(v, 16) for k, v in re.findall(r'#define SYS_PORT_([A-K]_(?:TRIS|LAT))\s+0x([0-9A-Fa-f]+)', src['btl'])}
+        m = re.search(r'BSP_PIN_%s_OD:\n(?:.*\n){0,6}?\s+value: (.*)\n' % pin, src['core'])
+        core_od[int(name.split('_')[-1])] = (m.group(1).strip() if m else '')
+    defs, e = macro_values(src['btl'], r'SYS_PORT_[A-K]_(?:TRIS|LAT|ODC)', r'0x(?P<v>[0-9A-Fa-f]+)[uUlL]*', P['btl'])
+    errs += e
+    btl = {n[len('SYS_PORT_'):]: int(b.group('v'), 16) for n, b in defs.items()}
 
     enables = []
     for dio, en_dio, bit, inv in rows:
@@ -166,6 +226,9 @@ def check(src):
         # (dio, name, port, bit, off, active): `off` is the level that DISABLES the buffer
         enables.append((int(dio), 'DIO%s enable R%s%d' % (dio, port, bit), port, bit,
                         1 if inv == 'true' else 0, 'low' if inv == 'true' else 'high'))
+    unknown = sorted(int(en) for _, en, _, _ in rows if en_port.get(int(en)) is None)
+    if unknown:                                      # nothing sound to simulate
+        return errs + ['%s: no usable DIO_EN_%d_PORT definition' % (P['pins'], n) for n in unknown]
     watch = [(name, port, bit, off) for _, name, port, bit, off, _ in enables]
 
     stmts, shape_errs = statements(src['plib_c'])
@@ -176,8 +239,9 @@ def check(src):
     # a standalone image).
     starts = [('bootloader handoff', ({p: btl.get(p + '_TRIS', ALL) for p in PORTS},
                                       {p: btl.get(p + '_LAT', 0) for p in PORTS},
-                                      {p: ALL for p in PORTS if p + '_LAT' in btl})),
-              ('from reset', ({}, {}, {}))]
+                                      {p: ALL for p in PORTS if p + '_LAT' in btl},
+                                      {p: btl.get(p + '_ODC', 0) for p in PORTS})),
+              ('from reset', ({}, {}, {}, {}))]
     finals = []
     for label, start in starts:
         final, sim_errs = simulate(stmts, start, watch)
@@ -187,7 +251,7 @@ def check(src):
     for dio, name, port, bit, off, active in enables:
         if pin_of.get(dio) != (port, bit):
             errs.append('%s: plib_gpio.h names DIO_EN_%d_PIN %s' % (name, dio, pin_of.get(dio)))
-        for label, (tris, lat, known) in finals:
+        for label, (tris, lat, known, odc) in finals:
             if (tris.get(port, ALL) >> bit) & 1:
                 errs.append('%s: %s: not an output when GPIO_Initialize returns (floats at boot)' % (label, name))
             elif not (known.get(port, 0) >> bit) & 1:
@@ -195,13 +259,21 @@ def check(src):
             elif ((lat[port] >> bit) & 1) != off:
                 errs.append('%s: %s: GPIO_Initialize leaves latch %d, which ENABLES the buffer (active-%s)'
                             % (label, name, (lat[port] >> bit) & 1, active))
+            elif off and (odc.get(port, 0) >> bit) & 1:
+                errs.append('%s: %s: %s when GPIO_Initialize returns' % (label, name, OPEN_DRAIN))
         want = 'High' if off else ''
         if core_lat.get(dio) != want:
             errs.append('%s: core.yml BSP_PIN LAT is %r, expected %r (a regeneration would revert plib_gpio.c)'
                         % (name, core_lat.get(dio), want))
+        if off and core_od.get(dio) not in ('', "''"):
+            errs.append('%s: core.yml BSP_PIN OD is %r (a regeneration would make it open-drain)' % (name, core_od.get(dio)))
         bt, bl = btl.get(port + '_TRIS'), btl.get(port + '_LAT')
         if bt is None or bl is None or (bt >> bit) & 1 or ((bl >> bit) & 1) != off:
             errs.append('%s: the bootloader does not hold it at the disabled level %d' % (name, off))
+        bo = btl.get(port + '_ODC')
+        if off and (bo is None or (bo >> bit) & 1):
+            errs.append('%s: the bootloader leaves it %s' % (name, OPEN_DRAIN if bo is not None
+                                                             else 'with no SYS_PORT_%s_ODC defined' % port))
     return errs
 
 
@@ -216,6 +288,7 @@ def _swap(old, new, count=-1):
 
 ENABLED = 'an output at its ENABLED level'
 SHAPE = 'is not a generator statement shape'
+NOT_OUTPUT = 'not an output when GPIO_Initialize returns'
 # (name, file key(s), mutation(s), a substring the failure must contain)
 MUTANTS = [
     # The fix itself reverted.
@@ -255,7 +328,8 @@ MUTANTS = [
     ('a LAT write inside the callback-table loop', 'plib_c',
      _swap('portPinCbObj[i].callback = NULL;', 'portPinCbObj[i].callback = NULL;\n        LATECLR = 0x1U;'), SHAPE),
     # One near miss per remaining shape: each must be rejected, not matched loosely.
-    ('port configuration write, decimal', 'plib_c', _swap('ODCASET = 0xcU;', 'ODCASET = 12U;'), SHAPE),
+    ('open-drain write, decimal', 'plib_c', _swap('ODCASET = 0xcU;', 'ODCASET = 12U;'), SHAPE),
+    ('port configuration write, decimal', 'plib_c', _swap('ANSELACLR = 0x20U;', 'ANSELACLR = 32U;'), SHAPE),
     ('change-notice control, extra term', 'plib_c',
      _swap('CNCONASET = _CNCONA_EDGEDETECT_MASK | _CNCONA_ON_MASK;',
            'CNCONASET = _CNCONA_EDGEDETECT_MASK | _CNCONA_ON_MASK | 0x1U;'), SHAPE),
@@ -268,6 +342,39 @@ MUTANTS = [
     ('loop index declaration with initialiser', 'plib_c', _swap('uint32_t i;', 'uint32_t i = LATE;'), SHAPE),
     ('callback-table pin, non-pin value', 'plib_c',
      _swap('portPinCbObj[1 + 0].pin = GPIO_PIN_RB3;', 'portPinCbObj[1 + 0].pin = LATE;'), SHAPE),
+    # #1632: open-drain, line splicing and macro bodies (#1627 Codex round 7).
+    ('open-drain on an active-low enable', 'plib_c', _after('ANSELECLR = 0xf0U;', '\n    ODCESET = 0x1U;'), OPEN_DRAIN),
+    ('ODCEINV turns on open-drain', 'plib_c', _after('ANSELECLR = 0xf0U;', '\n    ODCEINV = 0x4U;'), OPEN_DRAIN),
+    ('core.yml makes an enable open-drain', 'core',
+     _swap('    BSP_PIN_135_MODE:\n',
+           "    BSP_PIN_135_OD:\n      attributes:\n        id: BSP_PIN_135_OD\n      children:\n      - children:\n"
+           "        - attributes:\n            value: 'True'\n          type: User\n        type: Values\n"
+           "      type: String\n    BSP_PIN_135_MODE:\n"), 'core.yml BSP_PIN OD'),
+    ('bootloader leaves an enable open-drain', 'btl',
+     _swap('#define SYS_PORT_E_ODC          0x0000', '#define SYS_PORT_E_ODC          0x0001'), OPEN_DRAIN),
+    ('line splice after a // comment', 'plib_c',
+     _swap('    LATD = 0x2080U; /* Initial Latch Value */\n', '    LATD = 0x2080U; // Initial Latch Value \\\n'), NOT_OUTPUT),
+    ('line splice, blank after the backslash', 'plib_c',
+     _swap('    LATD = 0x2080U; /* Initial Latch Value */\n', '    LATD = 0x2080U; // Initial Latch Value \\ \t\n'), NOT_OUTPUT),
+    ('trigraph backslash', 'plib_c',
+     _swap('    LATD = 0x2080U; /* Initial Latch Value */\n', '    LATD = 0x2080U; // Initial Latch Value ??/\n'), 'trigraph'),
+    ('bootloader latch as an expression', 'btl',
+     _swap('#define SYS_PORT_E_LAT          0x0005', '#define SYS_PORT_E_LAT          0x0005 & ~0x1U'), NOT_LITERAL),
+    ('bootloader latch defined twice', 'btl',
+     _after('#define SYS_PORT_E_LAT          0x0005', '\n#define SYS_PORT_E_LAT          0x0004'), 'defined more than once'),
+    ('enable port as an expression', 'pins', _swap('#define DIO_EN_9_PORT GPIO_PORT_E', '#define DIO_EN_9_PORT GPIO_PORT_E + 1'),
+     NOT_LITERAL),
+    ('enable pin as an expression', 'plib_h',
+     _swap('#define DIO_EN_9_PIN                  GPIO_PIN_RE0', '#define DIO_EN_9_PIN                  GPIO_PIN_RE0 + 1'),
+     NOT_LITERAL),
+]
+# Controls: legal variants of the same constructs, each required to PASS, so
+# the checks above refuse the defect and not the construct.
+CONTROLS = [
+    ('open-drain on an active-high enable (drives low)', 'plib_c', _after('ANSELECLR = 0xf0U;', '\n    ODCESET = 0x80U;')),
+    ('a statement split by a line splice', 'plib_c', _swap('    LATD = 0x2080U;', '    LATD = \\\n        0x2080U;')),
+    ('bootloader latch with a suffix and a comment', 'btl',
+     _swap('#define SYS_PORT_E_LAT          0x0005', '#define SYS_PORT_E_LAT          0x0005U /* RE0, RE2 high */')),
 ]
 
 
@@ -290,7 +397,16 @@ def main():
             sys.exit('#1626: mutant "%s" PASSED; the check cannot see that defect' % name)
         if not any(expect in e for e in got):
             sys.exit('#1626: mutant "%s" failed, but not with %r:\n%s' % (name, expect, '\n'.join(got)))
-    print('#1626: all %d DIO buffers disabled at GPIO_Initialize; %d mutants killed' % (N_DIO, len(MUTANTS)))
+    for name, key, mutate in CONTROLS:
+        m = dict(src)
+        m[key] = mutate(src[key])
+        if m[key] == src[key]:
+            sys.exit('#1626: control "%s" did not change %s (stale pattern)' % (name, P[key]))
+        got = check(m)
+        if got:
+            sys.exit('#1626: control "%s" FAILED; the check refuses a legal construct:\n%s' % (name, '\n'.join(got)))
+    print('#1626: all %d DIO buffers disabled at GPIO_Initialize; %d mutants killed, %d controls pass'
+          % (N_DIO, len(MUTANTS), len(CONTROLS)))
 
 
 if __name__ == '__main__':
