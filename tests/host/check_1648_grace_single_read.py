@@ -16,9 +16,10 @@ dead, whichever read the clear lands before. Two controls keep that from
 passing vacuously: with no clear, a transport down past the grace time is dead,
 and a tracker armed by one call is still armed at the next.
 
-Arming at tick 0 (once per 2^32 ms) stores the sentinel 1, and the pass that
-arms has been down for no time: it must not read as dead. The old arming pass
-measured now - since = 0 - 1, which wraps, and read dead at once.
+Arming at tick 0 (once per 2^32 ms) must not put the tracker ahead of now:
+the old sentinel 1 made now - since = 0 - 1 wrap, so the arming pass, and any
+later pass in that same tick, read as dead. Two passes at tick 0, then 1 s,
+then past the grace.
 
 Usage:  check_1648_grace_single_read.py <streaming.c>
         check_1648_grace_single_read.py --self-test <streaming.c>
@@ -90,10 +91,11 @@ int main(void) {
                 bad = 1;
             }
         }
-        /* arming at tick 0: not dead, armed as 1, dead once the grace runs */
+        /* arming at tick 0: two passes in that tick, then 1 s, then the grace */
         clearAt[t] = 0; trk[t] = 0; now_ = 0u;
         if (call(t)) { printf("%s: armed at tick 0, read as dead at once (0 - 1 wrapped)\n", NAME[t]); bad = 1; }
-        if (trk[t] != 1u) { printf("%s: armed at tick 0 as %u, not 1\n", NAME[t], (unsigned)trk[t]); bad = 1; }
+        if (trk[t] == 0u) { printf("%s: not armed at tick 0\n", NAME[t]); bad = 1; }
+        if (call(t)) { printf("%s: armed at tick 0, dead on a second pass in tick 0\n", NAME[t]); bad = 1; }
         now_ = 1000u;
         if (call(t)) { printf("%s: armed at tick 0, dead 1 s later\n", NAME[t]); bad = 1; }
         now_ = 61001u;
@@ -110,13 +112,13 @@ MUTANTS = tuple(
      '%sDead = ((now - gTransportDownSince%s) >= graceTicks);' % (n.lower(), n))
     for n in ('Usb', 'Wifi', 'Sd')
 ) + tuple(
-    ('%s tracker never armed' % n, 'gTransportDownSince%s = (now == 0) ? 1 : now;' % n, ';')
+    ('%s tracker never armed' % n, 'gTransportDownSince%s = since;' % n, ';')
     for n in ('Usb', 'Wifi', 'Sd')
 ) + tuple(
-    ('%s arming pass subtracts again' % n,
-     'gTransportDownSince%s = (now == 0) ? 1 : now;' % n,
-     'gTransportDownSince%s = (now == 0) ? 1 : now; '
-     '%sDead = ((now - ((now == 0) ? 1 : now)) >= graceTicks);' % (n, n.lower()))
+    # one site each: the arm and its store are the two lines that name it
+    ('%s arms at tick 0 ahead of now (sentinel 1)' % n,
+     '(now == 0) ? (TickType_t)-1 : now;\n' + ' ' * 16 + 'gTransportDownSince%s = since;' % n,
+     '(now == 0) ? 1 : now;\n' + ' ' * 16 + 'gTransportDownSince%s = since;' % n)
     for n in ('Usb', 'Wifi', 'Sd')
 )
 

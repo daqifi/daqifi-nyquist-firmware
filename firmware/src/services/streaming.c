@@ -2717,15 +2717,16 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
             /* #1648: read the tracker ONCE. Streaming_ClearStats() zeroes it from
              * the SCPI task, and a second read after that clear measured
              * now - 0, the whole uptime, so a transport down for a second read
-             * as dead. 0 = healthy; arming stores now (1 when now is 0). The pass
-             * that arms has been down for no time, so it is not dead and does no
-             * subtraction: 0 - 1 used to wrap and read dead at tick 0. */
+             * as dead. 0 = healthy; arming stores now. At tick 0 it stores the tick
+             * BEFORE (all ones), never 1: a tracker ahead of now makes now - since
+             * wrap to ~2^32 and read as dead on any later pass in that tick. One
+             * tick behind, it reads dead at most 1 ms early (the grace is >= 5 s). */
             TickType_t since = gTransportDownSinceUsb;
             if (since == 0) {
-                gTransportDownSinceUsb = (now == 0) ? 1 : now;
-            } else {
-                usbDead = ((now - since) >= graceTicks);
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceUsb = since;
             }
+            usbDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceUsb = 0;
@@ -2748,10 +2749,10 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
         } else {
             TickType_t since = gTransportDownSinceWifi;   /* once: #1648 */
             if (since == 0) {
-                gTransportDownSinceWifi = (now == 0) ? 1 : now;
-            } else {
-                wifiDead = ((now - since) >= graceTicks);
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceWifi = since;
             }
+            wifiDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceWifi = 0;
@@ -2766,10 +2767,10 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
         } else {
             TickType_t since = gTransportDownSinceSd;   /* once: #1648 */
             if (since == 0) {
-                gTransportDownSinceSd = (now == 0) ? 1 : now;
-            } else {
-                sdDead = ((now - since) >= graceTicks);
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceSd = since;
             }
+            sdDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceSd = 0;
