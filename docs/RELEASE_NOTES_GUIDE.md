@@ -34,8 +34,8 @@ Draft both files in this order:
    format itself changes, not for each release.
 
 After the release ships, the `RELEASE_NOTES_v<version>.md` body becomes the
-GitHub Release description (`gh release create vX.Y.Z --notes-file
-RELEASE_NOTES_vX.Y.Z.md`). The file stays in the repo as a historical
+GitHub Release description: the publish command in step 7 below passes
+`main`'s copy of it as `--notes-file`. The file stays in the repo as a historical
 record.
 
 ## The template
@@ -321,13 +321,14 @@ to need user input.
 
 Do not tag or zip by hand. Cut the release with `tools/release/cut_release.sh`
 from a clean checkout of the release commit, never a `main` that has moved past
-it, and check the `.hex` sha256 against the notes before publishing (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
+it, and check the `.hex` sha256 against `main`'s copy of the notes before publishing (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
 builds the bootloader-linked `.hex`, verifies its layout, packages
 `daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints a publish
 command to start from. Publish with `--target <full SHA of the commit the .hex
 was cut from>`, passed explicitly: never `HEAD`, `main` or a branch name, which
-can move. The printed command still names a branch, so replace its
-`--target`. Never attach the hex in
+can move. The printed command still names a branch and the in-tree draft of the
+notes, so replace its `--target` with the SHA and its `--notes-file` with
+`main`'s copy, written out first (`git show origin/main:docs/release-notes/RELEASE_NOTES_v<version>.md > ../notes-v<version>.md`). Never attach the hex in
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 
