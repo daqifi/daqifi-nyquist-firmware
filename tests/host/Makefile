@@ -2581,6 +2581,21 @@ check-1648-grace-single-read: check_1648_grace_single_read.py check_1425_usb_nev
 	  || { python3 check_1648_grace_single_read.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1648_grace_single_read.py ../../firmware/src/services/streaming.c
 
+# #1651: a pool-exhausted tick used to `continue` past the trigger block, so
+# no software-triggered module converted during a stall and the first sample
+# after it was the pre-stall reading under a fresh stamp; it now goes through
+# pool_done like every other path.
+.PHONY: check-1651-dropped-tick-triggers
+check-1651-dropped-tick-triggers: check_1651_dropped_tick_triggers.py check_1651_stall_replay.py \
+                                  check_1425_usb_never_blocks_sd.py \
+                                  ../../firmware/src/services/streaming.c $(RECIPES)
+	@python3 check_1651_dropped_tick_triggers.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1651_dropped_tick_triggers.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1651_dropped_tick_triggers.py ../../firmware/src/services/streaming.c
+	@python3 check_1651_stall_replay.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1651_stall_replay.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1651_stall_replay.py ../../firmware/src/services/streaming.c
+
 # #1650: the #397 transport auto-stop ended the stream but left the SD
 # recording open; it now requests the same claim-checked teardown as STOP,
 # through the one shared function in the SD manager.
@@ -9891,7 +9906,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)

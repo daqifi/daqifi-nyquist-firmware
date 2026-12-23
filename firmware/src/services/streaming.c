@@ -1295,6 +1295,10 @@ void _Streaming_Deferred_Interrupt_Task(void) {
          * phase alignment. */
         uint32_t pendingTicks = ulTaskNotifyTake(pdFALSE, xBlockTime);
         DioProbe_Toggle(2);  /* probe 2: deferred task wake rate */
+        /* #1651: set when the pool is exhausted and this tick builds no
+         * sample. The tick still starts its conversion (the trigger block
+         * below) but wakes no encoder, as the old early `continue` did. */
+        bool tickDropped = false;
 
         if (pRunTimeStreamConf->IsEnabled) {
             if (pendingTicks > 1u) {
@@ -1338,10 +1342,12 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * suppressed, or the push refused) DIO_StreamingTrigger queues no
              * digital sample, so every queued digital sample has its set queued
              * ahead of it and the PB encoder pairs the two by stamp without
-             * ever ordering them by stamp (NanoPB_Encoder.c). The pool-exhausted
-             * path already skipped DIO_StreamingTrigger altogether; the dropped
-             * tick is booked once, in queueDroppedSamples. Declared ahead of the
-             * goto below, which jumps past trigStamp's initialiser. */
+             * ever ordering them by stamp (NanoPB_Encoder.c). A pool-exhausted
+             * tick reaches DIO_StreamingTrigger with this still 0 (#1651), so
+             * it refreshes the DIO state without queuing a digital sample; the
+             * dropped tick is booked once, in queueDroppedSamples. Declared
+             * ahead of the gotos below, which jump past trigStamp's
+             * initialiser. */
             uint32_t tickStamp = 0u;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
@@ -1457,25 +1463,26 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 taskEXIT_CRITICAL();
                 LOG_E_SESSION(LOG_SESSION_POOL_EXHAUST, "Streaming: Sample pool exhausted");
                 Streaming_UpdateFlowWindow(true);
-                // Still increment test pattern counter to stay in sync
-                if (gTestPattern != 0) {
-                    taskENTER_CRITICAL();
-                    gTestPatternSampleCount++;
-                    taskEXIT_CRITICAL();
-                }
                 DioProbe_PulseEnd(3);
-                /* Pool exhausted: skip ADC trigger AND xTaskNotifyGive
-                 * by continuing to next loop iteration.  Goto-cleanup
-                 * is NOT used here because the pool_done label lands
-                 * before the ADC trigger code which the pool-exhausted
-                 * path MUST skip (preserves pre-PR behavior; the
-                 * original `continue` skipped both ADC trigger and
-                 * encoder-task notification).  Exit barrier
-                 * (pass-4 Qodo importance-9) pairs with the entry
-                 * barrier — see pool_done label below. */
-                __asm__ __volatile__ ("" ::: "memory");
-                gDeferredTaskInCritical = 0;
-                continue;
+                /* #1651: a dropped tick STILL starts its conversion. It used
+                 * to `continue` past the trigger block below, so no
+                 * software-triggered module (the AD7609 on NQ2/NQ3, a
+                 * divided-rate shared scan on NQ1) converted during the
+                 * stall. The first tick after it then read the latest value
+                 * from before the stall -- seconds old after a long SD or USB
+                 * stall -- under a fresh timestamp, and nothing counted it.
+                 * Going through pool_done keeps the next delivered sample one
+                 * period old, the normal lag, and keeps the divided shared
+                 * scan's count in step with the timer through a stall.
+                 *
+                 * The trigger block touches no pool or queue state, which is
+                 * why it already runs outside the quiescence window. It also
+                 * advances the test pattern counter once per tick, so this
+                 * branch no longer does. tickStamp stays 0, so
+                 * DIO_StreamingTrigger queues no digital sample (#1567), and
+                 * tickDropped skips the encoder wake, as before. */
+                tickDropped = true;
+                goto pool_done;
             }
 
             // Fill packed sample using channel mapping (#177).
@@ -1855,7 +1862,10 @@ pool_done:
              * outside the quiescence window.  The IsEnabled-false
              * re-check `goto`s here to clear the flag without skipping
              * the ADC trigger — at this point streaming is being
-             * stopped, but the ADC trigger is idempotent.
+             * stopped, but the ADC trigger is idempotent.  The
+             * pool-exhausted path comes here too, and must not skip the
+             * trigger either (#1651): no path from the top of the loop
+             * may bypass this label.
              *
              * Exit barrier (pass-4 Qodo importance-9): pairs with the
              * entry barrier at line 476.  Without it, the compiler at
@@ -1942,7 +1952,9 @@ pool_done:
             }
         }
 
-        xTaskNotifyGive(gStreamingTaskHandle);
+        if (!tickDropped) {
+            xTaskNotifyGive(gStreamingTaskHandle);
+        }
 
     }
 }

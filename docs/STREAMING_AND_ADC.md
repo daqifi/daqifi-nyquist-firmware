@@ -198,6 +198,7 @@ SYSTem:STReam:STATS:CLEar  # Reset all counters
 - `TimerISRCalls < freq × duration` → timer is rate-limited (PIC32MZ ~90 kHz hardware ceiling)
 - `TimerISRCalls == TotalSamples + QueueDropped` → every ISR is accounted for; nothing lost between ISR and deferred task (should always hold)
 - `QueueDroppedSamples > 0` → sample pool exhausted (encoder/output too slow for the rate the timer is firing)
+  - A dropped tick still starts that tick's conversions (#1651), so the first sample delivered after a stall is one period old, the normal cached-path lag. Before #1651 a dropped tick skipped the trigger, and on a software-triggered module (the AD7609 on NQ2/NQ3) the first sample after a stall carried the last conversion from before it under a fresh timestamp.
 - `UsbDroppedBytes / SdDroppedBytes > 0` → encoder is fine but transport can't keep up
 
 **One byte-drop cause is NOT back-pressure (#1021).** A `*DroppedBytes` rise
