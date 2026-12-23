@@ -3,7 +3,7 @@
 **Release date:** not yet released.
 **Status:** Candidate, re-cut to add PR #1627 and PR #1635, and validated on the re-cut image (see "Validation"); not yet tagged or published.
 **Release commit:** `d3ab1a87`, the source of the attached `.hex`. The `v3.10.0` tag goes on that commit, not on the tip of `main`: `main` has since taken PR #1654, PR #1639, PR #1662, PR #1667 and PR #1665, which ship in the next release.
-**Baseline:** v3.9.1. **171 commits** on `main` from `v3.9.1` to `d3ab1a87`, besides the release commits: 119 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
+**Baseline:** v3.9.1. **174 commits** on `main` from `v3.9.1` to `d3ab1a87`: 4 release commits (PR #1261, PR #1589, PR #1600 and PR #1652, which mark releases or carry notes and version bumps) and **170** others: 119 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
 
 3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in six places:
 

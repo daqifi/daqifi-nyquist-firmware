@@ -25,16 +25,15 @@ Open a release-notes draft when:
 
 Draft both files in this order:
 
-1. **`RELEASE_NOTES_<version>.md` at repo root** — the actual notes for this
-   release. One file per release. The root location keeps it visible and
-   easy for the release tagger to find. Committed alongside the release
+1. **`docs/release-notes/RELEASE_NOTES_v<version>.md`** — the actual notes for this
+   release. One file per release, in the directory the publish command reads. Committed alongside the release
    PR and kept in the repo as a historical record (this convention starts
    with v3.4.7b1; pre-v3.4.7b1 releases lived only in the GitHub release
    body and are not in the tree). Example: `RELEASE_NOTES_v3.4.7b1.md`.
 2. **`docs/RELEASE_NOTES_GUIDE.md`** — this guide. Update only when the
    format itself changes, not for each release.
 
-After the release ships, the `RELEASE_NOTES_<version>.md` body becomes the
+After the release ships, the `RELEASE_NOTES_v<version>.md` body becomes the
 GitHub Release description (`gh release create vX.Y.Z --notes-file
 RELEASE_NOTES_vX.Y.Z.md`). The file stays in the repo as a historical
 record.
@@ -282,7 +281,7 @@ terse-bullet style in `Fixed` / `Internal`.
 
 ### 5. Draft both files
 
-- `RELEASE_NOTES_<version>.md` at repo root
+- `docs/release-notes/RELEASE_NOTES_v<version>.md`
 - Update `docs/RELEASE_NOTES_GUIDE.md` only if the template itself
   changes
 
@@ -301,7 +300,7 @@ for smaller releases.
 ### 6. Commit and PR
 
 ```bash
-git add docs/RELEASE_NOTES_GUIDE.md RELEASE_NOTES_<version>.md
+git add docs/RELEASE_NOTES_GUIDE.md docs/release-notes/RELEASE_NOTES_v<version>.md
 git commit -m "$(cat <<'EOF'
 docs(release): vX.Y.Z release notes + format guide (#<TRACKER>)
 
@@ -321,7 +320,8 @@ to need user input.
 ### 7. After merge: cut, tag and publish
 
 Do not tag or zip by hand. Cut the release with `tools/release/cut_release.sh`
-from a clean tree (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
+from a clean checkout of the release commit, never a `main` that has moved past
+it, and check the `.hex` sha256 against the notes before publishing (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
 builds the bootloader-linked `.hex`, verifies its layout, packages
 `daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints a publish
 command to start from. Publish with `--target <full SHA of the commit the .hex
@@ -331,7 +331,7 @@ can move. The printed command still names a branch, so replace its
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 
-For `b1`/`b2` prereleases, use the script's pre-release form (`--prerelease`).
+For `b1`/`b2` prereleases, use the script's printed form (b), which carries `--prerelease`.
 
 ### 8. Update wiki SCPI page
 
@@ -399,7 +399,7 @@ If a release introduces a format change (new section, removed section,
 renamed bucket, new categorization rule):
 
 1. Make the change in `docs/RELEASE_NOTES_GUIDE.md` in the same PR as
-   the first `RELEASE_NOTES_<version>.md` that uses it.
+   the first `RELEASE_NOTES_v<version>.md` that uses it.
 2. Update the "examples from past releases" section if the change
    meaningfully alters how the previous releases would have looked.
 3. Mention the format change in the release notes themselves (so
