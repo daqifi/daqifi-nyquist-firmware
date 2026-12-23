@@ -13,6 +13,12 @@ way SDCardWrite does (decide, write, count what landed); and it checks that
 SDCardWrite really calls them in that order, the count inside the
 "something landed" branch and with the folded length.
 
+#1649: the per-file header a stream file gets at its open is written straight
+into the file, not through SDCardWrite, so its bytes were not counted: with a
+small MAXSize the hold came late or not at all. The header write now counts
+what landed too; this drives a split recording (header in OPEN_FILE, then
+data) and checks the header site counts hdrWritten inside its landed branch.
+
 Usage:  check_1526_hold_write.py <sd_card_manager.c>
         check_1526_hold_write.py --self-test <sd_card_manager.c>
 """
@@ -25,6 +31,8 @@ PARTS = (
     ('the byte threshold',
      r'^#define SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES .*?\n'),
     ('the consume', r'^static void sd_FailNextHoldWrite\(void\) \{.*?^\}\n'),
+    ('the shared count',
+     r'^static void sd_FailNextHoldCount\(uint32_t written, bool stateOk\) \{.*?^\}\n'),
     ('the count', r'^static void sd_FailNextHoldWriteCount\(uint32_t written\) \{.*?^\}\n'),
 )
 WRITE = re.compile(r'^static int SDCardWrite\(\) \{.*?^\}\n', re.M | re.S)
@@ -35,7 +43,8 @@ PRE = r'''
 #include <stdio.h>
 typedef uint32_t TickType_t;
 typedef enum { SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE = 1,
-               SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK = 2 } State;
+               SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK = 2,
+               SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE = 3 } State;
 static struct { State currentProcessState; } gSDCardData;
 static volatile uint32_t gFailNextHoldWriteMs;
 static uint32_t gHoldWriteBytesSeen;
@@ -94,6 +103,23 @@ int main(void) {
     for (int i = 0; i < 16; i++) EXPECT(wr(8 * K, 8 * K) == 0, "held while not armed");
     EXPECT(gHoldWriteBytesSeen == 0, "counted while not armed");
 
+    /* #1649: a split recording. Each part's open writes a 1 KiB header
+     * (OPEN_FILE, not through SDCardWrite) and then 7 KiB of data: 8 parts
+     * land 64 KiB, so the first write after them is held. Counting data only
+     * (56 KiB) holds nothing. */
+    arm(3000);
+    for (int i = 0; i < 8; i++) {
+        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE;
+        sd_FailNextHoldCount(1 * K, true);           /* the header site */
+        gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE;
+        EXPECT(wr(7 * K, 7 * K) == 0, "held in part %d, before 64 KiB", i + 1);
+    }
+    EXPECT(wr(8 * K, 8 * K) == 3000, "header bytes not counted: no hold after 8 parts (64 KiB)");
+    /* a header while not armed counts nothing */
+    gFailNextHoldWriteMs = 0; gHoldWriteBytesSeen = 0;
+    sd_FailNextHoldCount(1 * K, true);
+    EXPECT(gHoldWriteBytesSeen == 0, "a header counted while not armed");
+
     /* the count saturates instead of wrapping back under the threshold */
     arm(400);
     gHoldWriteBytesSeen = UINT32_MAX - 10u;
@@ -118,6 +144,23 @@ def order(src):
         return 'wrong behaviour:\nSDCardWrite does not decide the hold before the write'
     if body.count('sd_FailNextHoldWriteCount(') != 1 or not landed or count not in landed.group(1):
         return 'wrong behaviour:\nSDCardWrite does not count what landed, once, after the write'
+    return header_site(src)
+
+
+HDR_COUNT = 'sd_FailNextHoldCount((uint32_t)hdrWritten, true);'
+
+
+def header_site(src):
+    """'' when the header write counts what landed, once, in its landed branch."""
+    code = re.sub(r'\s+', ' ', re.sub(r'/\*.*?\*/', '', src, flags=re.S))
+    if code.count('sd_FailNextHoldCount(') != 3:   # definition, wrapper, header
+        return ('wrong behaviour:\nsd_FailNextHoldCount is called %d times outside its '
+                'definition and the SDCardWrite wrapper, not once (the header write)'
+                % (code.count('sd_FailNextHoldCount(') - 2))
+    landed = re.search(r'if \(hdrWritten > 0\) \{(.*?)\}', code)
+    if not landed or HDR_COUNT not in landed.group(1):
+        return ('wrong behaviour:\nthe header write does not count the header bytes that '
+                'landed (#1649)')
     return ''
 
 
@@ -149,9 +192,17 @@ MUTANTS = (
     ('stays armed after the hold', 'holdMs = gFailNextHoldWriteMs;\n        gFailNextHoldWriteMs = 0U;',
      'holdMs = gFailNextHoldWriteMs;'),
     ('counts teardown writes',
-     'if ((gFailNextHoldWriteMs != 0U) && (gSDCardData.currentProcessState ==\n'
-     '            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {\n        uint32_t seen',
-     'if (gFailNextHoldWriteMs != 0U) {\n        uint32_t seen'),
+     'sd_FailNextHoldCount(written, false);', 'sd_FailNextHoldCount(written, true);'),
+    ('the header is not counted (#1649)',
+     'sd_FailNextHoldCount((uint32_t)hdrWritten, true); /* #1649 */', ''),
+    ('the header counts what was asked for',
+     'sd_FailNextHoldCount((uint32_t)hdrWritten, true); /* #1649 */',
+     'sd_FailNextHoldCount((uint32_t)hdrLen, true);'),
+    ('the header count needs WRITE_TO_FILE',
+     'sd_FailNextHoldCount((uint32_t)hdrWritten, true); /* #1649 */',
+     'sd_FailNextHoldCount((uint32_t)hdrWritten, false);'),
+    ('the shared count ignores stateOk',
+     '(gFailNextHoldWriteMs != 0U) && (stateOk ||', '(gFailNextHoldWriteMs != 0U) && (false ||'),
     ('the count wraps',
      'gHoldWriteBytesSeen = (seen < gHoldWriteBytesSeen) ? UINT32_MAX : seen;',
      'gHoldWriteBytesSeen = seen;'),
