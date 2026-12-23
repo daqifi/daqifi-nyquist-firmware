@@ -61,13 +61,13 @@ This:
    build).
 
 ### 5. Publish (irreversible)
-`cut_release.sh` prints the exact command. It attaches **both** a raw `.hex`
+`cut_release.sh` prints the exact command, with `--target` set to the full SHA of the commit the `.hex` was cut from (it refuses to print one if that tree had tracked changes). Never `--target main`: once `main` moves past the cut, the tag would sit on source that does not rebuild to the attached `.hex`. It attaches **both** a raw `.hex`
 (REQUIRED — the desktop in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):
 
 ```bash
-gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target main \
+gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target <RELEASE_COMMIT> \
   --title "v<VERSION> — <headline>" \
   --notes-file docs/release-notes/RELEASE_NOTES_v<VERSION>.md --latest \
   "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"

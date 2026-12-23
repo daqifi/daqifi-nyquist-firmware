@@ -70,6 +70,9 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 # The commit the hex is cut from: the tag must go HERE, not on a main that has
 # moved on since, or the tagged source will not rebuild to the attached hex.
 SRC_SHA="$(git rev-parse HEAD)"
+# ...and only if the tree is clean: a hex built from tracked changes is not
+# reproducible from SRC_SHA, so the hand-off below refuses to name it.
+SRC_DIRTY="$(git status --porcelain --untracked-files=no)"
 [ "$BRANCH" = "main" ] || echo "WARNING: not on main (on '$BRANCH') — releases are normally cut from main."
 [ -z "$(git status --porcelain --untracked-files=no)" ] || echo "WARNING: working tree has tracked changes; configurations.xml will be restored to its pre-run state at the end."
 
@@ -329,6 +332,18 @@ echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
 echo "  $ASSET_ZIP  ($(stat -c%s "$ASSET_ZIP") bytes)"
 
 # --- 6. hand off the irreversible step ---
+if [ -n "$SRC_DIRTY" ]; then
+    cat <<EOF
+
+================================================================================
+NOT PUBLISHABLE: the tree had tracked changes when this hex was cut, so no
+commit rebuilds to it and there is no commit to tag. Commit or discard the
+changes, then cut again from a clean tree. Changes at cut time:
+${SRC_DIRTY}
+================================================================================
+EOF
+    exit 1
+fi
 cat <<EOF
 
 ================================================================================
@@ -348,7 +363,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
          "${ASSET_HEX}" "${ASSET_ZIP}"
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target release/v${VER} \\
+       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
          --prerelease \\
          --title "v${VER} (pre-release) — <headline>" \\
          --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md \\
@@ -356,9 +371,10 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
      Note --prerelease and --latest are mutually exclusive in intent: the
      updater picks the newest non-draft, NON-prerelease release carrying a
-     .hex, so omitting --prerelease on a soak build silently ships it. Form
-     (a) also targets main, which requires the version bump to have merged
-     there; a soak tag usually targets its release branch (see #906).
+     .hex, so omitting --prerelease on a soak build silently ships it. Both
+     forms target ${SRC_SHA}, the commit this hex was cut from, never a
+     branch name: main or release/v${VER} can move, and a tag on a later
+     commit would not rebuild to the attached .hex (see #906).
 
   3. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
      release that HAS a .hex asset):
