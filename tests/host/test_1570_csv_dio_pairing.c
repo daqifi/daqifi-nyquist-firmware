@@ -131,9 +131,19 @@ static bool AInSampleList_PopFront(AInPublicSampleList_t **pp)
     return true;
 }
 static void AInSampleList_FreeToPool(AInPublicSampleList_t *p) { (void)p; }
+/* fw#1661 r2: the pri-9 tick can preempt the encoder between its analog and
+ * digital peeks. Set gBetweenPeeks and the next digital peek first runs it
+ * (once): a tick queued in that window. */
+static uint32_t tick(void);
+static uint32_t (*gBetweenPeeks)(void);
 static bool DIOSampleList_PeekFront(DIOSampleList *l, DIOSample *d)
 {
     (void)l;
+    if (gBetweenPeeks) {
+        uint32_t (*f)(void) = gBetweenPeeks;
+        gBetweenPeeks = NULL;
+        (void)f();
+    }
     if (gDioCount == 0) return false;
     *d = gDio[gDioHead];
     return true;
@@ -250,6 +260,7 @@ static void reset(uint32_t firstStamp, uint8_t channels)
     gOutLen = 0; gOut[0] = '\0';
     gStamp = firstStamp;
     gReportedLoss = 0;
+    gBetweenPeeks = NULL;
     gMapping.count = channels;
     for (uint8_t c = 0; c < channels; c++) gMapping.configIndices[c] = c;
 }
@@ -447,6 +458,23 @@ TEST(split_tick_orphan_is_never_paired_with_a_later_set)
     ASSERT_EQ(notOnce(v.dioSeen, gNDio), 0u);
 }
 
+/* fw#1661 r2: a tick that lands between the encoder's analog peek (empty)
+ * and its digital peek must still go out as ONE paired row: tryWriteRow
+ * re-peeks the analog queue. Without the re-peek the tick is split into a
+ * digital-only row and a set row with blank digital fields. */
+TEST(tick_between_the_two_peeks_is_one_paired_row)
+{
+    reset(30000u, 2);
+    gBetweenPeeks = tick;
+    encode(8192);
+    ASSERT_TRUE(gBetweenPeeks == NULL);          /* the hook ran */
+    Verdict v; judge(&v);
+    ASSERT_EQ(v.rows, 1u);
+    ASSERT_EQ(v.bothRows, 1u);
+    ASSERT_EQ(v.mispaired, 0u);
+    ASSERT_EQ(v.badValue, 0u);
+}
+
 /* fw#1661 review: fronts more than half the 32-bit stamp range apart. Tick A's
  * digital sample was dropped; tick B, 0x90000000 counts (~57 s at 42 MHz)
  * later, queued both. A signed "older" test would call B's digital sample
@@ -510,6 +538,7 @@ int main(void)
     RUN(digital_samples_left_by_stop_get_their_own_rows);
     RUN(split_tick_orphan_is_never_paired_with_a_later_set);
     RUN(fronts_over_half_the_stamp_range_apart_stay_in_order);
+    RUN(tick_between_the_two_peeks_is_one_paired_row);
     RUN(digital_only_session_rows_carry_their_own_tick);
     RUN(no_sample_is_reported_lost_when_every_row_fits);
     return TEST_SUMMARY();
