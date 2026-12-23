@@ -30,6 +30,8 @@ bulk of code from `0x1D000480`. This matches every shipped release (v3.4.4 / v3.
 v3.5.0 are all identical in shape — only the top address grows with code size). The
 `kseg0_program_mem` origin in the `.map` must read `0x9d000480`.
 
+Then prove the hex through the bootloader, the route a customer's update takes. Program the bootloader built by `tools/release/build_bootloader.sh` (`bootloader/out/usb_bootloader-<sha>.hex`, v2.0), **not** the hex tracked under `usb_bootloader.X/dist/`, which is a stale v1.4 build (#1391; see `docs/BUILD_AND_TOOLCHAIN.md`). Confirm that the proof log reads `bootloader version = 2.0`.
+
 ### 2. Attach a raw **`.hex`** asset — REQUIRED for the Windows in-app updater
 
 The desktop app's in-app firmware update (`daqifi-core`
