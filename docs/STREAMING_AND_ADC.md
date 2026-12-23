@@ -228,12 +228,15 @@ rest stays queued for the next wake rather than being dropped whole. The
 full-buffer first encode is kept for **CSV and JSON**, whose "this row fits no
 buffer" test needs it; for them the paragraph above still applies, and #1568
 stays open on them. A session that **streams the digital port** is bounded
-like any other: the fast path pairs each digital sample by stamp (#1567), so a
-backlog cut over several calls keeps every pair. The full buffer is kept for a
+like any other: each tick's digital sample rides in its own sample set (#1570),
+so a backlog cut over several calls cannot separate a set from its digital
+value. The full buffer is kept for a
 session that **writes the SD ring** (SD, USB+SD, or SD logging beside USB): the SD manager drains whole
 512 B sectors only, and an iteration that finds under 128 B free in the SD ring
 sheds its batch, so splitting a backlog that one write used to hold could strand
 a sub-sector tail or shed the remainder. #1568 stays open there too.
+
+**The digital port rides in the sample set (#1570).** When a session starts with `DIO:PORt:ENAble 1` (and is not a PIPELINE benchmark), each analog sample set carries one more `uint32` after its analog values: the tick's digital sample, valid-pin mask in the high 16 bits and pin values in the low 16 (`AInSample_DioSlot`, `AInSample_PackDio`). The deferred task drives and reads the port and writes that slot **before** the set is queued, so a tick is delivered whole or lost whole. The flag (`Streaming_DioInSet`) is frozen by each start path after the quiesce, from `Streaming_SessionLogsDio`; it sizes the pool's stride (`AInSampleList_StreamElementSize`), and the SD header's `digital_port_logged` reads it too, so the header and the layout cannot disagree. All three encoders read the digital value out of the set they are encoding: PB puts it in the set's message, CSV in the set's row, and JSON in the set's object (`"di"`, aged 0). When a set has no valid analog channel, PB sends the digital sample as a message of its own and JSON as an object of its own, each stamped with the set's stamp. There is no digital queue any more. Before #1570 a separate 256-entry digital queue overflowed under backpressure while the 1100-entry set queue did not, and the CSV encoder, which paired the two queues by position, then wrote rows whose digital value belonged to another tick. An encoder that drops a set books it as **two** samples in `EncoderDroppedSamples` when the set carried a digital value. `DioDroppedSamples` and `DioDroppedSamplesSteady` stay in `SYSTem:STReam:STATS?` for clients that read them, and always read 0.
 
 **Thread safety:** `TotalSamplesStreamed`, `TotalBytesStreamed`, and `TimerISRCalls` are 64-bit counters (safe for million-year sessions). The first two are protected by `taskENTER_CRITICAL`/`taskEXIT_CRITICAL` on each increment and during snapshot reads. Drop counters remain 32-bit (atomic on PIC32MZ). `TimerISRCalls` lives in a separate `static volatile uint64_t gTimerISRCalls` global, incremented in true ISR context (TIMER_5 — the 32-bit TMR4/5 streaming-timer pair's vector, priority 3, ≤ max-syscall 4) by a single writer (no critical section needed because same-source can't preempt itself); the snapshot read uses `taskENTER_CRITICAL` which raises the syscall priority above the kernel-managed ISR threshold and blocks the timer, making the non-atomic 64-bit read coherent.
 
@@ -370,9 +373,12 @@ config) still keeps the #563 law via the shared `else`, unmeasured at
 precision 4 and tracked as follow-ups; so is JSON at precisions 5–10, and
 JSON on NQ2/NQ3.
 **The digital port is a cap input for exactly one cell (#1569).** With
-`DIO:PORt:ENAble 1`, JSON writes each digital sample as an object of its own
-beside each sample set's, so a steady stream carries two objects per tick, and a
-single NQ1 channel over USB is capped at 70 % of 8602 Hz. On the shipped encoder
+`DIO:PORt:ENAble 1`, JSON writes each tick's digital sample into its set's
+object as a one-element `"di"` aged 0 (#1570; under #1569 it was an object of
+its own beside each set's, two objects per tick), and a single NQ1 channel over
+USB is capped at 70 % of 8602 Hz. The cap was fitted to the two-object encoding;
+the one-object encoding writes fewer bytes and fewer objects per tick, so the
+cap is kept as an upper bound by argument, not by a new measurement. On the shipped encoder
 6021 Hz fits and so did 6451 Hz (characterisation only; 80 % was not tried).
 70 % was set on an earlier encoder version that failed at 6451 Hz, and the
 operator kept it after the re-fit.

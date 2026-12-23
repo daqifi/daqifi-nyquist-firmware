@@ -667,8 +667,8 @@ static uint64_t gChannelMappingSelection = 0;
  * the session that was started. It cannot disagree with the file: DIO:PORt:
  * ENAble is a claimed config setter, refused for the length of a session start
  * (#977) and for as long as IsEnabled || Running, and every build runs under
- * that start claim, so DIO_StreamingTrigger reads this same value for the whole
- * session. Written with the selection, under the same critical section. */
+ * that start claim, so the session's set layout (Streaming_SetDioInSet, #1570)
+ * is frozen from this same value. Written with the selection, under the same critical section. */
 static bool gChannelMappingDio = false;
 
 // Encoder buffer — allocated from StreamingBufferPool, runtime-adjustable.
@@ -1034,17 +1034,19 @@ bool Streaming_GetChannelMappingDio(void) {
     return gChannelMappingDio;     /* one byte: a single aligned load */
 }
 
-/* #1377: does THIS session log the digital port -- the SD header's
- * digital_port_logged. Two conditions, the same two the deferred task applies
- * each tick:
+/* #1377 / #1570: does a session started NOW carry the digital port? Two
+ * conditions:
  *  - DIO enabled, as frozen with the channel mapping (see gChannelMappingDio);
- *  - not a PIPELINE benchmark: that mode skips the whole trigger block,
- *    DIO_StreamingTrigger included, so no DIO sample is ever taken (audit r1).
- * Called only by Streaming_BuildSdFileHeader, on the streaming task while the
- * session runs. SYST:STR:BENCH is refused while IsEnabled || Running, so the
- * mode read here is the one the session runs in. It is NOT frozen at the
- * mapping build: that setter takes no start claim, so it can still change in
- * START's pre-arm window, and a value taken at build time could be stale. */
+ *  - not a PIPELINE benchmark: that mode skips the ADC trigger block, and a
+ *    session started in it takes no digital sample (#1377 audit r1).
+ * Called once by each start path, after the quiesce, and frozen there with
+ * Streaming_SetDioInSet: that flag sizes the sample pool's stride (the digital
+ * slot) and tells the producer and every encoder whether a set carries one.
+ * The SD header's digital_port_logged reads THAT flag (Streaming_DioInSet),
+ * not this function, so the header and the set layout cannot disagree:
+ * SYST:STR:BENCH takes no start claim, so it can still change in START's
+ * pre-arm window, and recomputing this later could give a different answer
+ * than the layout the session was sized with. */
 bool Streaming_SessionLogsDio(void) {
     return Streaming_GetChannelMappingDio() &&
            (gBenchmarkMode != BENCHMARK_PIPELINE);
@@ -3761,7 +3763,9 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
         } else {
             const NanopbSdSession session = {
                 .ainEnabledMask = (uint32_t)sel,
-                .digitalPortLogged = Streaming_SessionLogsDio(),
+                /* #1570: the session's frozen layout, not a recomputation
+                 * (see Streaming_SessionLogsDio). */
+                .digitalPortLogged = Streaming_DioInSet(),
             };
             tBoardData* pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, true);
             len = Nanopb_EncodeSdHeader(pBoardData, &fields_sd_metadata,

@@ -17,7 +17,7 @@ streaming.c:
       layout (Streaming_SessionLogsDio, #1570) uses for the whole session.
   (b) Streaming_GetChannelMappingDio returns gChannelMappingDio.
   (c) Streaming_BuildSdFileHeader sets `.digitalPortLogged =
-      Streaming_SessionLogsDio()` exactly once, passes that session to
+      Streaming_DioInSet()` exactly once (the session's frozen layout, #1570), passes that session to
       Nanopb_EncodeSdHeader, and does NOT read the live config
       (DIOGlobalEnable / BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE).
   (f) Streaming_SessionLogsDio returns exactly
@@ -31,7 +31,7 @@ streaming.c:
       the block of `if (gBenchmarkMode != BENCHMARK_PIPELINE) {`; and in
       SCPIInterface.c every Streaming_SetDioInSet call passes a variable that
       was assigned `Streaming_SessionLogsDio()`. So the header's flag and the
-      set layout come from one predicate.
+      set layout are one frozen value.
   (d) fields_sd_metadata lists DaqifiOutMessage_digital_port_logged_tag, and
       its .Size equals the number of tags it lists (a tag past .Size is never
       encoded).
@@ -114,11 +114,11 @@ def check_streaming(src):
                      '(NOT EVALUATED)')
     else:
         sets = re.findall(r'\.digitalPortLogged\s*=\s*([^,}]+)', hdr)
-        if [x.strip() for x in sets] != ['Streaming_SessionLogsDio()']:
+        if [x.strip() for x in sets] != ['Streaming_DioInSet()']:
             fails.append('(c) the header session sets .digitalPortLogged from '
                          f'{[x.strip() for x in sets]}, expected exactly '
-                         "['Streaming_SessionLogsDio()'] -- the frozen "
-                         'mapping and the session mode, not the live config')
+                         "['Streaming_DioInSet()'] -- the session's frozen "
+                         'layout, not a recomputation or the live config')
         if re.search(r'DIOGlobalEnable|BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE', hdr):
             fails.append('(c) Streaming_BuildSdFileHeader reads the LIVE DIO '
                          'config -- the header must describe the session started')
@@ -237,14 +237,17 @@ def checks(stream_raw, enc_raw, scpi_raw):
 
 S_MUTANTS = [
     ('the header reads the LIVE config instead of the frozen mapping',
-     '                .digitalPortLogged = Streaming_SessionLogsDio(),\n',
+     '                .digitalPortLogged = Streaming_DioInSet(),\n',
      '                .digitalPortLogged = *(bool*)BoardRunTimeConfig_Get(\n'
      '                        BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE),\n'),
     ('the header always says true',
-     '                .digitalPortLogged = Streaming_SessionLogsDio(),\n',
+     '                .digitalPortLogged = Streaming_DioInSet(),\n',
      '                .digitalPortLogged = true,\n'),
+    ('the header recomputes the predicate instead of reading the frozen layout',
+     '                .digitalPortLogged = Streaming_DioInSet(),\n',
+     '                .digitalPortLogged = Streaming_SessionLogsDio(),\n'),
     ('the header skips the session-mode term (audit r1 defect)',
-     '                .digitalPortLogged = Streaming_SessionLogsDio(),\n',
+     '                .digitalPortLogged = Streaming_DioInSet(),\n',
      '                .digitalPortLogged = Streaming_GetChannelMappingDio(),\n'),
     ('the PIPELINE term is dropped',
      '    return Streaming_GetChannelMappingDio() &&\n'

@@ -1416,8 +1416,9 @@ void int2PBByteArray(const size_t integer,
  * THREAD SAFETY:
  * --------------
  * Nanopb_EncodeStreamingFast() is called only from streaming_Task
- * (priority 2). It pops samples from the lock-free sample queue and
- * DIO queue. No shared mutable state beyond the queues themselves.
+ * (priority 2). It pops sample sets from the lock-free sample queue; each
+ * set carries its tick's digital sample (#1570). No shared mutable state
+ * beyond the queue itself.
  *
  * PERFORMANCE (PIC32MZ@200MHz, measured):
  * ----------------------------------------

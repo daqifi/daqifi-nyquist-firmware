@@ -1035,12 +1035,10 @@ static size_t json_EncodeOne(tBoardData* state,
          *      inside the loop startIndex advances only at the commit that
          *      sets objHasPayload (the all-invalid-validMask path consumes
          *      its sample without writing a byte), so !objHasPayload means
-         *      sampleStart was still initialOffsetIndex. It also means no
-         *      "di":[...] committed ahead of the ADC block and ate room --
-         *      without it a DIO-co-streaming session would drop samples a
-         *      DIO-free call could have carried, and DIO_StreamingTrigger()
-         *      pushes one sample per streaming tick, so that is the norm, not
-         *      a corner case.
+         *      sampleStart was still initialOffsetIndex. (Before #1570 it
+         *      also meant no separate "di":[...] block had committed ahead of
+         *      the ADC block and eaten room; that block is gone, and a set's
+         *      digital sample is measured as part of the set's own object.)
          *
          * The bound this buys: the room the sample got was
          * buffSize - initialOffsetIndex, and on this arm initialOffsetIndex is
