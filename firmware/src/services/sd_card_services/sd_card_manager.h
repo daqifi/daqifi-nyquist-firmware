@@ -819,8 +819,9 @@ bool sd_card_manager_StreamingLogArmed(const sd_card_manager_settings_t *sd);
  *
  * Does NOT wait for the close: SYST:STR:STOP waits for sd_card_manager_IsIdle
  * itself, and the #397 transport auto-stop must not, since it runs on the
- * encoder task. Never blocks (sd_UpdateSettingsImpl takes no lock and does not
- * wait), so it is safe from streaming_Task. The one place both stop paths
+ * encoder task. Never blocks: sd_UpdateSettingsImpl takes no mutex, only short
+ * critical sections and a zero-timeout semaphore take, so it is safe from
+ * streaming_Task. The one place both stop paths
  * tear the log down, so they cannot drift apart. */
 bool sd_card_manager_RequestStreamingLogTeardown(sd_card_manager_settings_t *sd);
 

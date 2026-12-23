@@ -6210,7 +6210,6 @@ static void SCPI_ClearStreamingOperBits(StreamingRuntimeConfig *cfg) {
     }
 }
 
-
 static void SCPI_ReleaseSdLoggingArm(sd_card_manager_settings_t *sd) {
     if (sd == NULL) {
         return;
