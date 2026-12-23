@@ -2714,11 +2714,19 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceUsb = 0;
             }
         } else {
-            if (gTransportDownSinceUsb == 0) {
-                // Use 1 as "armed" sentinel to disambiguate from 0=healthy.
-                gTransportDownSinceUsb = (now == 0) ? 1 : now;
+            /* #1648: read the tracker ONCE. Streaming_ClearStats() zeroes it from
+             * the SCPI task, and a second read after that clear measured
+             * now - 0, the whole uptime, so a transport down for a second read
+             * as dead. 0 = healthy; arming stores now. At tick 0 it stores the tick
+             * BEFORE (all ones), never 1: a tracker ahead of now makes now - since
+             * wrap to ~2^32 and read as dead on any later pass in that tick. One
+             * tick behind, it reads dead at most 1 ms early (the grace is >= 5 s). */
+            TickType_t since = gTransportDownSinceUsb;
+            if (since == 0) {
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceUsb = since;
             }
-            usbDead = ((now - gTransportDownSinceUsb) >= graceTicks);
+            usbDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceUsb = 0;
@@ -2739,10 +2747,12 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceWifi = 0;
             }
         } else {
-            if (gTransportDownSinceWifi == 0) {
-                gTransportDownSinceWifi = (now == 0) ? 1 : now;
+            TickType_t since = gTransportDownSinceWifi;   /* once: #1648 */
+            if (since == 0) {
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceWifi = since;
             }
-            wifiDead = ((now - gTransportDownSinceWifi) >= graceTicks);
+            wifiDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceWifi = 0;
@@ -2755,10 +2765,12 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceSd = 0;
             }
         } else {
-            if (gTransportDownSinceSd == 0) {
-                gTransportDownSinceSd = (now == 0) ? 1 : now;
+            TickType_t since = gTransportDownSinceSd;   /* once: #1648 */
+            if (since == 0) {
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceSd = since;
             }
-            sdDead = ((now - gTransportDownSinceSd) >= graceTicks);
+            sdDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceSd = 0;
