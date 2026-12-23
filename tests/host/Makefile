@@ -5035,12 +5035,6 @@ $(BIN970): check_ci_path_filters.py ../../.github/workflows/host-tests.yml \
 	       echo "       This is the #970 entry point encoders use to book a loss they"; \
 	       echo "       caused -- test_970_encoder_consume_accounting.c models it directly."; \
 	       exit 1; }
-	@grep -qF 'if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {' $(JSON_ENC_SRC) \
-	  || { echo "ERROR: $(JSON_ENC_SRC)'s DIO loop no longer gates the commit on"; \
-	       echo "       DIOSampleList_PopFront's return (the #970 fix, mirroring #164's"; \
-	       echo "       ADC-loop treatment). Update the guard or re-derive the DIO half of"; \
-	       echo "       test_970_encoder_consume_accounting.c."; \
-	       exit 1; }
 	@set -- "$(JSON_ENC_SRC)" 1 "$(NANOPB_ENC_SRC)" 2 "$(CSV_ENC_SRC)" 1; \
 	 while [ $$# -gt 0 ]; do \
 	   f=$$1; want=$$2; shift 2; \
@@ -9724,28 +9718,34 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 # leaving the test checking a pairing the firmware no longer makes.
 PB1567_BIN := run_1567_tests
 PB1567_STREAMING := ../../firmware/src/services/streaming.c
-PB1567_DIO := ../../firmware/src/HAL/DIO.c
+PB1567_AINSAMPLE := ../../firmware/src/state/data/AInSample.h
 PB1567_DEFS := gen_1567_defs.h
 PB1567_FNS := gen_1567_fns.h
 
 $(PB1567_BIN): test_1567_pb_dio_pairing.c test_framework.h $(PBMASK62_SRC) \
                $(PBMASK62_PB) ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
                $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
-               $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_DIO) $(RECIPES)
-	@grep -qF 'pPublicSampleList->Timestamp = trigStamp;' $(PB1567_STREAMING) \
-	  && grep -qF 'tickStamp = trigStamp;   /* #1567: the set is queued */' $(PB1567_STREAMING) \
-	  && [ "`tr -d '\r' < $(PB1567_STREAMING) | grep -c 'tickStamp = trigStamp'`" = 1 ] \
-	  && tr -d '\r' < $(PB1567_STREAMING) | grep -B1 -F 'tickStamp = trigStamp;   /* #1567: the set is queued */' | grep -qF '} else {' \
-	  && grep -qF 'streamingSample.Timestamp = tickStamp;' $(PB1567_DIO) \
-	  && grep -qF 'tickStamp != 0u) {' $(PB1567_DIO) \
-	  || { echo "ERROR: #1567 -- the analog set and the digital sample of a tick are no"; \
-	       echo "       longer both stamped with that tick's trigStamp (streaming.c:"; \
-	       echo "       'pPublicSampleList->Timestamp = trigStamp;' and 'tickStamp ="; \
-	       echo "       trigStamp;' once, in the queued-set branch; DIO.c:"; \
-	       echo "       'streamingSample.Timestamp = tickStamp;' and no push on 0)."; \
-	       echo "       test_1567_pb_dio_pairing.c models exactly that, and the PB"; \
-	       echo "       encoder pairs the two by it. Re-derive the test first."; \
+               $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_AINSAMPLE) $(RECIPES)
+	@# #1570: the producer side this test models -- the set is stamped with the
+	@# tick's stamp, and the tick's digital sample is written into the set's
+	@# slot BEFORE the set is pushed (one write, one push, in that order).
+	@src=`tr -d '\r' < $(PB1567_STREAMING)`; \
+	 n_ts=`printf '%s\n' "$$src" | grep -cF 'pPublicSampleList->Timestamp = trigStamp;'`; \
+	 slot=`printf '%s\n' "$$src" | grep -nF '*AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(' | cut -d: -f1`; \
+	 push=`printf '%s\n' "$$src" | grep -nF 'if(!AInSampleList_PushBack(pPublicSampleList)){' | cut -d: -f1`; \
+	 [ "$$n_ts" = 1 ] && [ `echo "$$slot" | wc -w` = 1 ] && [ `echo "$$push" | wc -w` = 1 ] \
+	   && [ "$$slot" -lt "$$push" ] \
+	  || { echo "ERROR: #1570 -- streaming.c no longer stamps the set with trigStamp and"; \
+	       echo "       writes the tick's digital sample into its slot BEFORE pushing it"; \
+	       echo "       (ts=$$n_ts slot=$$slot push=$$push). test_1567_pb_dio_pairing.c"; \
+	       echo "       models exactly that. Re-derive the test first."; \
 	       exit 1; }
+	@tr -d '\r' < $(PB1567_AINSAMPLE) \
+	  | awk '/static inline uint32_t AInSample_PackDio\(/ {p=1} p {print} p && /return &set->Values\[set->channelCount\];/ {q=1; next} q && /^    }$$/ {exit}' \
+	  > gen_1567_slot.h; \
+	 n=`grep -c 'static inline' gen_1567_slot.h`; \
+	 [ "$$n" = 4 ] && [ "`tail -1 gen_1567_slot.h | tr -d '[:space:]'`" = "}" ] \
+	  || { echo "ERROR: #1570 -- could not splice the 4 slot accessors out of $(PB1567_AINSAMPLE) (got $$n)."; rm -f gen_1567_slot.h; exit 1; }
 	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PB1567_DEFS)
 	@: > $(PB1567_FNS); \
 	 for f in 'static bool encode_streaming_fields(' 'static size_t encode_streaming_msg_delimited(' 'static bool encode_dio_standalone(' 'size_t Nanopb_EncodeStreamingFast('; do \
@@ -9878,7 +9878,7 @@ check-1547-pwm-off-mutants: check_1547_mutants.py gen_1547_pwm_off.py test_1547_
 	@CC="$(CC)" python3 check_1547_mutants.py
 
 .PHONY: check-1377-dio-wiring
-check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
+check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c ../../firmware/src/services/SCPI/SCPIInterface.c $(DIO1377_ENC) $(RECIPES)
 	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
 	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
 	@python3 check_1377_dio_wiring.py
@@ -10861,18 +10861,19 @@ check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
 	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants >/dev/null \
 	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants; exit 1; }
 
-# #1569: a JSON client gets every sample set, also after a backlog. The REAL
-# Json_Encode and its helpers are taken verbatim (only the switch cases for
-# fields streaming never asks for are cut, and the check verifies both halves
-# of that), driven by streaming.c's own batch-loop constants, and the output is
-# parsed as a stream of JSON objects with every repeated key reported. The
-# self-test's first mutant is main's behaviour (every queued sample set into
-# one object), so the check is known to fail on it.
+# #1569/#1570: a JSON client gets every sample set, also after a backlog, and
+# each tick's digital value in its own set's object. The REAL Json_Encode and
+# its helpers are taken verbatim (only the switch cases for fields streaming
+# never asks for are cut, and the check verifies both halves of that), with
+# AInSample.h's slot accessors, driven by streaming.c's own batch-loop
+# constants, and the output is parsed as a stream of JSON objects with every
+# repeated key reported. The self-test's first mutant is #1569's main
+# behaviour (every queued sample set into one object).
 .PHONY: check-1569-json-backlog
 check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c \
                          ../../firmware/src/services/streaming.c \
                          ../../firmware/src/Util/StreamingBufferPool.h \
-                         ../../firmware/src/state/board/DIOConfig.h $(RECIPES)
+                         ../../firmware/src/state/data/AInSample.h $(RECIPES)
 	@python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c >/dev/null \
 	  || { python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c; exit 1; }
 	@python3 check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c

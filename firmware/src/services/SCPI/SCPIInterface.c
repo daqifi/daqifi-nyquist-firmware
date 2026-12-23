@@ -3252,10 +3252,11 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
          * SCPI_StartStreamingClaimed). */
         mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
-        uint8_t ec = (chMap != NULL && chMap->count > 0) ? chMap->count : 1;
+        uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
-                                     AInSampleList_ElementSize(ec),
+                                     AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
             Streaming_TestModeRestore(&savedTestMode);
             StreamFreq_Set(pStreamCfg, savedFrequency);     // no-op here (poke is later), kept for consistency
@@ -3265,6 +3266,9 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
             SCPI_ExecutionError(context, "SYST:STR:THR: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
     }
 
     // Set frequency and start
@@ -3353,9 +3357,10 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
          * token here would be new reply syntax on a command nothing asked to
          * change -- again a deliberate behaviour change belonging at its own
          * front door, not inherited by symmetry. */
+        /* #1570 audit: a BENCH change in the window moves the DIO layout. */
         mappingMoved = (Streaming_ComputeChannelSelection(
                                 pBoardConfig, (const AInRuntimeArray*)pRtAin)
-                        != mappingSelAtBuild);
+                        != mappingSelAtBuild) || Streaming_DioLayoutMoved();
     }
     if (!cfgBusy && !mappingMoved && !stopRequested) {
         pStreamCfg->ClockPeriod = periodCycles - 1;
@@ -4027,7 +4032,9 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
          * the basis of a measurement already in progress. */
         const uint64_t selNow = Streaming_ComputeChannelSelection(
                 basis->pBoardConfig, basis->pRuntimeChannels);
-        mappingMoved = (selNow != basis->mappingSelAtBuild);
+        /* #1570 audit: a BENCH change in the window moves the DIO layout. */
+        mappingMoved = (selNow != basis->mappingSelAtBuild) ||
+                       Streaming_DioLayoutMoved();
         /* #891: the same mask is also the command's OTHER admission test, and
          * that one the comparison above cannot stand in for.  The front door
          * refused the sweep when no public ADC channel was enabled, but the
@@ -4596,16 +4603,20 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
          * mapping's count. */
         basis.mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
-        uint8_t ec = (chMap != NULL && chMap->count > 0) ? chMap->count : 1;
+        uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
-                                     AInSampleList_ElementSize(ec),
+                                     AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
             Streaming_TestModeRestore(&savedTestMode);
             RestoreSdMode(savedSdMode);
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
     }
 
     /* #1492: from here to the restore below no stream byte reaches any client
@@ -6993,10 +7004,11 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
     // timeout, #486) before the destructive re-partition.
     {
         const AInChannelMapping* chMapping = Streaming_GetChannelMapping();
-        uint8_t enabledChannels = (chMapping->count > 0) ? chMapping->count : 1;
+        uint8_t enabledChannels = chMapping->count;
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mc = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mc->samplePoolCount,
-                                     AInSampleList_ElementSize(enabledChannels),
+                                     AInSampleList_StreamElementSize(enabledChannels, dioInSet),
                                      false)) {
             /* An SD file can still be open here -- PrepareStreamingBuffers can
              * fail BEFORE the quiesce that tears it down (its USB-DMA wait
@@ -7021,6 +7033,9 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
              * SCPI_StartFailedAfterStop() at r4, with its twelve siblings. */
             return SCPI_StartFailedAfterStop();
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
 
         /* #851: THE SD arm. Singular now -- START used to arm once before the
          * stop and again here, and the first of those is what let the outgoing
@@ -7557,8 +7572,13 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * than its 96 KB one, or SD on the 4 KB inactive circular buffer, at a
          * rate the cap admitted for the real partition. */
         ifaceMoved = true;
-    } else if (mappingSelNow != mappingSelAtBuild) {
+    } else if (mappingSelNow != mappingSelAtBuild ||
+               Streaming_DioLayoutMoved()) {
         /* #846: the enabled-channel set moved after the mapping was built.
+         * #1570 audit: or the digital slot did -- a SYST:STR:BENCH change into
+         * or out of PIPELINE since the layout was frozen above, which would
+         * otherwise run a DIO-enabled session with no digital values and no
+         * error (see Streaming_DioLayoutMoved).
          * Tested BEFORE the rate below because it is the stronger statement:
          * the cap comparison only sees changes that move the NUMBER of
          * channels, and the corruption this catches is worst precisely when
@@ -7727,8 +7747,8 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * the #861 refusal was corrected in this branch's previous commit and
          * this twin was missed -- exactly the pattern that commit set out to
          * end. The logger truncates past the ceiling silently. */
-        LOG_E("STR:START refused (#846): the enabled-channel set changed during "
-              "start; the mapping and sample pool are stale. Retry.");
+        LOG_E("STR:START refused (#846/#1570): channel set or DIO layout "
+              "changed during start; mapping and pool are stale. Retry.");
         SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
         return SCPI_StartFailedAfterStop();
     }

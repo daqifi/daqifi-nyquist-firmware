@@ -16,12 +16,12 @@ checks the control flow the fix depends on:
   2. every `goto` in it targets pool_done, which appears once;
   3. between pool_done and the trigger block there is no control flow;
   4. the trigger block does not test the drop;
-  5. the pool-exhausted branch marks the drop and ends with `goto pool_done`,
-     and does not advance the test-pattern counter (the tail does, once per
-     tick);
-  6. the drop flag is reset at the top of every iteration, set only in that
-     branch, and the encoder wake is skipped when it is set (a dropped tick
-     queued nothing, so it has nothing to encode).
+  5. the pool-exhausted branch ends with `goto pool_done`, and does not
+     advance the test-pattern counter (the tail does, once per tick);
+  6. the encoder wake appears once in the loop, at the loop body's own
+     level, so every tick wakes the encoder, a dropped one included (#1570
+     audit: an encoder that left a set queued must still be woken when every
+     slot is queued, or the session stalls with no data and no error).
 
 Usage:  check_1651_dropped_tick_triggers.py <streaming.c>
         check_1651_dropped_tick_triggers.py --self-test <streaming.c>
@@ -172,7 +172,7 @@ def check(src):
         return 'wrong behaviour: control flow between pool_done and the trigger block'
     tbody_end = match_brace(loop, trig + len(TRIGGER_IF) - 1)
     tbody = loop[trig:tbody_end]
-    if 'tickDropped' in tbody or 'pPublicSampleList' in tbody:
+    if 'pPublicSampleList' in tbody:
         return 'wrong behaviour: the trigger block depends on the drop'
 
     nm = list(NULL_IF.finditer(loop))
@@ -180,8 +180,6 @@ def check(src):
         return 'wrong behaviour: the pool-exhausted branch is found %d times' % len(nm)
     nend = match_brace(loop, nm[0].end() - 1)
     nbody = loop[nm[0].end():nend]
-    if not re.search(r'\btickDropped\s*=\s*true\s*;', nbody):
-        return 'wrong behaviour: the pool-exhausted branch does not mark the drop'
     if not re.search(r'\bgoto\s+pool_done\s*;\s*$', nbody):
         return 'wrong behaviour: the pool-exhausted branch does not end at goto pool_done'
     if 'gTestPatternSampleCount' in nbody:
@@ -191,48 +189,53 @@ def check(src):
         return 'wrong behaviour: the test-pattern counter does not advance exactly ' \
                'once per iteration'
 
-    sets = re.findall(r'(?<!bool )\btickDropped\s*=\s*(\w+)\s*;', loop)
-    if sets != ['true']:
-        return 'wrong behaviour: the drop flag is assigned outside the ' \
-               'pool-exhausted branch (%s)' % sets
-    if not re.match(r'\s*uint32_t\s+pendingTicks\s*=\s*ulTaskNotifyTake\([^;]*;'
-                    r'\s*DioProbe_Toggle\(2\);\s*bool\s+tickDropped\s*=\s*false\s*;',
-                    loop):
-        return 'wrong behaviour: the drop flag is not reset at the top of every iteration'
     if loop.count(NOTIFY) != 1:
         return 'wrong behaviour: the encoder wake is not found exactly once'
-    if not re.search(r'if\s*\(\s*!\s*tickDropped\s*\)\s*\{\s*' + re.escape(NOTIFY) + r'\s*\}',
-                     loop):
-        return 'wrong behaviour: a dropped tick still wakes the encoder'
+    at = loop.index(NOTIFY)
+    if loop[:at].count('{') != loop[:at].count('}'):
+        return 'wrong behaviour: the encoder wake is inside a block, so a tick ' \
+               'can skip it'
+    lead = loop[:at].rstrip()
+    if not lead.endswith((';', '{', '}')) or re.search(r'\belse$', lead):
+        return 'wrong behaviour: the encoder wake is the body of a condition, ' \
+               'so a tick can skip it'
     return ''
 
 
-NULL_TAIL = '                tickDropped = true;\n                goto pool_done;\n            }\n'
+NULL_TAIL = ('                 * used to have room for one more set. */\n'
+             '                goto pool_done;\n            }\n')
+NULL_HEAD = '                 * used to have room for one more set. */\n'
+WAKE = '        ' + NOTIFY + '\n'
 
 MUTANTS = (
     ('the old early continue', NULL_TAIL,
-     '                tickDropped = true;\n                continue;\n            }\n'),
+     NULL_HEAD + '                continue;\n            }\n'),
     ('the branch breaks out of the loop', NULL_TAIL,
-     '                tickDropped = true;\n                break;\n            }\n'),
+     NULL_HEAD + '                break;\n            }\n'),
     ('the branch returns', NULL_TAIL,
-     '                tickDropped = true;\n                return;\n            }\n'),
+     NULL_HEAD + '                return;\n            }\n'),
     ('the branch jumps past the trigger', NULL_TAIL,
-     '                tickDropped = true;\n                goto trig_done;\n            }\n'),
-    ('the drop is never marked', NULL_TAIL,
-     '                goto pool_done;\n            }\n'),
+     NULL_HEAD + '                goto trig_done;\n            }\n'),
     ('the trigger is gated on the drop', TRIGGER_IF,
-     'if (gBenchmarkMode != BENCHMARK_PIPELINE && !tickDropped) {'),
+     'if (gBenchmarkMode != BENCHMARK_PIPELINE && pPublicSampleList != NULL) {'),
     ('a skip between the label and the trigger',
      '            gDeferredTaskInCritical = 0;\n\n            // Pipeline mode',
-     '            gDeferredTaskInCritical = 0;\n            if (tickDropped) goto pool_done;\n'
+     '            gDeferredTaskInCritical = 0;\n'
+     '            if (pPublicSampleList == NULL) goto pool_done;\n'
      '\n            // Pipeline mode'),
-    ('a dropped tick wakes the encoder',
-     '        if (!tickDropped) {\n            ' + NOTIFY + '\n        }',
-     '        ' + NOTIFY),
-    ('the flag is never reset', '        bool tickDropped = false;\n',
-     '        bool tickDropped;\n'),
+    ('a dropped tick wakes no encoder (fw#1667 before the merge)', WAKE,
+     '        if (pPublicSampleList != NULL) {\n    ' + WAKE + '        }\n'),
+    ('the wake is the unbraced body of a condition', WAKE,
+     '        if (pPublicSampleList != NULL)\n' + WAKE),
+    ('the wake is the body of an else', WAKE,
+     '        if (pPublicSampleList == NULL) { } else\n' + WAKE),
+    ('there is no encoder wake', WAKE, ''),
+    ('a dropped tick wakes the encoder twice', NULL_TAIL,
+     NULL_HEAD + '                ' + NOTIFY + '\n                goto pool_done;\n'
+     '            }\n'),
     ('the branch counts the test pattern too', NULL_TAIL,
-     '                gTestPatternSampleCount++;\n' + NULL_TAIL),
+     NULL_HEAD + '                gTestPatternSampleCount++;\n'
+     '                goto pool_done;\n            }\n'),
     ('a continue inside a nested loop is still allowed (control: must PASS)',
      'zzz-never-present', ''),
 )
@@ -245,9 +248,9 @@ def self_test(src, check, mutants):
     control = check(src)
     if control:
         failed.append('the unchanged source fails: ' + control)
-    nested = src.replace('        if (!tickDropped) {\n',
+    nested = src.replace(WAKE,
                          '        for (;;) { if (pendingTicks) continue; break; }\n'
-                         '        if (!tickDropped) {\n', 1)
+                         + WAKE, 1)
     why = check(nested)
     if why:
         failed.append('a continue/break in a nested loop is flagged: ' + why)
@@ -277,4 +280,4 @@ if __name__ == '__main__':
             sys.exit(self_test(fh.read(), check, MUTANTS))
     sys.exit(run_main(argv, __doc__, check, MUTANTS,
                       'ok: a pool-exhausted tick still reaches the trigger block, '
-                      'and wakes no encoder'))
+                      'and every tick wakes the encoder'))

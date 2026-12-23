@@ -35,7 +35,6 @@ void InitializeBoardData(tBoardData* boardData) {
     memset(&g_BoardData, 0, sizeof (g_BoardData));
 
     memset(&boardData->DIOLatest, 0, sizeof (DIOSample));
-    DIOSampleList_Initialize(&boardData->DIOSamples, MAX_DIO_SAMPLE_COUNT, false);
     //    
     memset(&boardData->AInState, 0, sizeof (AInModDataArray));
 

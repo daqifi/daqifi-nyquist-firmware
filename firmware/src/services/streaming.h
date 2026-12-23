@@ -1477,6 +1477,19 @@ void Streaming_ReportEncoderSampleLoss(uint32_t samples);
 uint8_t Streaming_StatsEpoch(void);
 
 /**
+ * #1377/#1570: whether this session logs the digital port: the enable frozen
+ * by the last Streaming_BuildChannelMapping, and not a PIPELINE benchmark
+ * (that mode never samples the port). The SD header's digital_port_logged and
+ * the stream-start choice of set layout (Streaming_SetDioInSet) both come from
+ * here, so a file says the port is logged exactly when its sets carry it.
+ * Every start path builds the mapping before it sizes the pool.
+ */
+bool Streaming_SessionLogsDio(void);
+void Streaming_SetDioInSet(bool on);
+bool Streaming_DioInSet(void);
+bool Streaming_DioLayoutMoved(void);
+
+/**
  * #1390: an encoder calls one of these, with the sample's statsEpoch, for
  * each AIN sample / DIO element whose bytes it has COMMITTED to the packet
  * being built -- after its pop succeeded and its bytes were kept, never on a
@@ -1562,7 +1575,11 @@ typedef struct {
      * has to test this counter directly rather than infer it. */
     uint32_t encoderDroppedSamples;
     uint32_t encoderDroppedSamplesSteady;
-    uint32_t dioDroppedSamples;     // DIO queue full — PushBack returned false (#296)
+    /* #296: DIO queue full. #1570 retired that queue: a tick's digital
+     * sample rides in its set and is lost or delivered with it, so nothing
+     * books these any more. Kept, reading 0, because STATS? prints them and
+     * clients parse the field. */
+    uint32_t dioDroppedSamples;
     uint32_t dioDroppedSamplesSteady;
     uint32_t queueDroppedSamplesSteady;  // post-grace subset of queueDroppedSamples
     uint32_t eosOverruns;      // EOS notifications coalesced (>1 per wake) (#295)
@@ -1733,9 +1750,6 @@ void Streaming_ClearStats(void);
 // #388 profile counter accumulator hooks are declared in
 // streaming_profile.h, included near the top of this file.
 
-// Increment DIO dropped sample counter (called from DIO_StreamingTrigger).
-// 32-bit increment on PIC32MZ — single writer (deferred ISR task, pri 9).
-void Streaming_IncrDioDropped(void);
 
 // Increment EOS coalesce counter (called from MC12bADC_EosInterruptTask).
 // @param missed Number of coalesced notifications (notifCount - 1).

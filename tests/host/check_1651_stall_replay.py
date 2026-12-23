@@ -12,17 +12,19 @@ task's `while (1)` loop out of it verbatim and runs it, once per simulated
 tick, against stubs: one AD7609 channel whose conversion completes before the
 next tick and whose value is the tick number that started it, a pool that
 returns NULL for a stretch of ticks, and recorders for the queue, the encoder
-wake and the digital trigger. The loop body is placed inside a one-pass `for`,
+wake and the digital port. The loop body is placed inside a one-pass `for`,
 so a `continue` in it compiles and behaves as it would in the real loop.
 
 Checked, for a stall of several ticks in the middle of a session:
   - every published sample carries the conversion started exactly one tick
     earlier (never one from before the stall);
   - every tick, dropped or not, starts a conversion;
-  - each dropped tick is counted once and wakes no encoder, each delivered
-    tick wakes it once;
-  - a dropped tick passes stamp 0 to the digital trigger, a delivered one its
-    own stamp;
+  - each dropped tick is counted once; every tick, dropped or delivered,
+    wakes the encoder once (#1570 audit: an encoder that left a set queued
+    must still be woken while every slot is queued);
+  - every tick drives and reads the digital port exactly once, and with the
+    port carried in the set (#1570) each delivered set holds its own tick's
+    digital sample;
   - with a test pattern on, the pattern counter advances once per tick.
 
 Usage:  check_1651_stall_replay.py <streaming.c>
@@ -71,7 +73,8 @@ typedef struct {
     struct { size_t Size; AInModule Data[4]; } AInModules;
 } tBoardConfig;
 typedef struct { size_t Size; } AInModRuntimeArray;
-typedef struct { int DIOLatest; int DIOSamples; } tBoardData;
+typedef struct { uint32_t Timestamp; uint16_t Mask; uint32_t Values; } DIOSample;
+typedef struct { DIOSample DIOLatest; } tBoardData;
 typedef struct { bool IsEnabled; uint32_t ChannelScanFreqDiv; bool OnboardDiagEnabled; bool Running; } StreamingRuntimeConfig;
 static struct {
     uint32_t catchUpSamples, queueDroppedSamples, poolExhaustedSamples,
@@ -86,8 +89,9 @@ static int stallFrom, stallTo;          /* AllocateFromPool fails in [from, to] 
 static int convPending = -1;            /* tick that started the in-flight conversion */
 static int triggers[64];                /* conversions started per tick */
 static int notifies[64];                /* encoder wakes per tick */
-static uint32_t dioStamp[64];           /* stamp handed to the digital trigger */
-static int dioCalls[64];
+static int dioCalls[64];                /* digital port drives+reads per tick */
+static uint32_t dioSlot[64];            /* digital slot of the set queued at tick */
+static bool dioInSet;                   /* Streaming_DioInSet() for this run */
 static int published[64];               /* value published at tick, -1 none */
 static AInSample latest;                /* the AD7609 channel's latest value */
 static AInPublicSampleList_t slot;
@@ -122,6 +126,7 @@ static AInPublicSampleList_t *AInSampleList_AllocateFromPool(void) {
 static void AInSampleList_FreeToPool(AInPublicSampleList_t *p) { (void)p; }
 static bool AInSampleList_PushBack(AInPublicSampleList_t *p) {
     published[tick] = (p->validMask & 1u) ? (int)p->Values[0] : -1;
+    dioSlot[tick] = p->Values[p->channelCount];
     return true;
 }
 static void *BoardData_Get(int what, uint8_t idx) { (void)what; (void)idx; return &latest; }
@@ -131,8 +136,15 @@ static bool ADC_TriggerConversion(const AInModule *m, MC12b_adcType_t t) {
     if (m->Type == AIn_AD7609) { convPending = tick; triggers[tick]++; }
     return true;
 }
-static void DIO_StreamingTrigger(int *latestDio, int *samples, uint32_t stamp) {
-    (void)latestDio; (void)samples; dioStamp[tick] = stamp; dioCalls[tick]++;
+static bool Streaming_DioInSet(void) { return dioInSet; }
+static void DIO_StreamingSample(DIOSample *latest) {
+    latest->Mask = 0x00FFu; latest->Values = (uint32_t)tick; dioCalls[tick]++;
+}
+static uint32_t AInSample_PackDio(uint16_t mask, uint32_t values) {
+    return ((uint32_t)mask << 16) | (values & 0xFFFFu);
+}
+static uint32_t *AInSample_DioSlot(AInPublicSampleList_t *set) {
+    return &set->Values[set->channelCount];
 }
 
 /* the deferred task's locals, hoisted so one iteration can be replayed */
@@ -154,14 +166,14 @@ MAIN = r'''
     }
 }
 
-static int run(int ticks, int from, int to, uint32_t pattern) {
+static int run(int ticks, int from, int to, uint32_t pattern, bool inSet) {
     int bad = 0;
-    tick = 0; stallFrom = from; stallTo = to; convPending = -1;
+    tick = 0; stallFrom = from; stallTo = to; convPending = -1; dioInSet = inSet;
     latest = (AInSample){0};
     gStreamStats.poolExhaustedSamples = 0; gStreamTickIndex = 0;
     gTestPattern = pattern; gTestPatternSampleCount = 0;
     for (int k = 0; k < 64; k++) {
-        triggers[k] = notifies[k] = dioCalls[k] = 0; dioStamp[k] = 0; published[k] = -2;
+        triggers[k] = notifies[k] = dioCalls[k] = 0; dioSlot[k] = 0; published[k] = -2;
     }
     for (tick = 1; tick <= ticks; tick++) {
         /* the conversion started last tick has completed: the ISR stored it */
@@ -174,15 +186,18 @@ static int run(int ticks, int from, int to, uint32_t pattern) {
             printf("tick %d (%s): %d conversion(s) started, want 1\n",
                    tick, dropped ? "dropped" : "delivered", triggers[tick]); bad = 1;
         }
-        if (notifies[tick] != (dropped ? 0 : 1)) {
-            printf("tick %d (%s): %d encoder wake(s)\n",
+        if (notifies[tick] != 1) {
+            printf("tick %d (%s): %d encoder wake(s), want 1\n",
                    tick, dropped ? "dropped" : "delivered", notifies[tick]); bad = 1;
         }
         if (dioCalls[tick] != 1) {
-            printf("tick %d: digital trigger ran %d time(s), want 1\n", tick, dioCalls[tick]); bad = 1;
-        } else if (dropped ? dioStamp[tick] != 0u : dioStamp[tick] == 0u) {
-            printf("tick %d (%s): digital stamp %u\n",
-                   tick, dropped ? "dropped" : "delivered", dioStamp[tick]); bad = 1;
+            printf("tick %d (%s): digital port read %d time(s), want 1\n",
+                   tick, dropped ? "dropped" : "delivered", dioCalls[tick]); bad = 1;
+        }
+        if (inSet && !dropped &&
+                dioSlot[tick] != AInSample_PackDio(0x00FFu, (uint32_t)tick)) {
+            printf("tick %d: its set carries digital slot 0x%08x, want tick %d's\n",
+                   tick, dioSlot[tick], tick); bad = 1;
         }
         if (dropped && published[tick] != -2) {
             printf("tick %d: dropped but published\n", tick); bad = 1;
@@ -210,9 +225,11 @@ int main(void) {
     streamConf = (StreamingRuntimeConfig){ true, 1u, false, true };
     gChannelMapping.count = 1; gChannelMapping.configIndices[0] = 0;
     int bad = 0;
-    bad |= run(20, 6, 12, 0u);      /* a seven-tick stall mid-session */
-    bad |= run(20, 0, -1, 0u);      /* control: no stall */
-    bad |= run(20, 6, 12, 1u);      /* test pattern on through a stall */
+    for (int inSet = 0; inSet < 2; inSet++) {   /* digital port off / in the set */
+        bad |= run(20, 6, 12, 0u, inSet);       /* a seven-tick stall mid-session */
+        bad |= run(20, 0, -1, 0u, inSet);       /* control: no stall */
+        bad |= run(20, 6, 12, 1u, inSet);       /* test pattern on through a stall */
+    }
     return bad;
 }
 '''
@@ -238,25 +255,34 @@ def check(src):
     return why if prog is None else run_c(prog)
 
 
-NULL_TAIL = '                tickDropped = true;\n                goto pool_done;\n            }\n'
-
+NULL_HEAD = '                 * used to have room for one more set. */\n'
+NULL_TAIL = NULL_HEAD + '                goto pool_done;\n            }\n'
+WAKE = '        xTaskNotifyGive(gStreamingTaskHandle);\n'
+FALLBACK = '                if (!dioSampled) {\n'
 MUTANTS = (
     ('the old early continue', NULL_TAIL,
-     '                tickDropped = true;\n'
+     NULL_HEAD +
      '                __asm__ __volatile__ ("" ::: "memory");\n'
      '                gDeferredTaskInCritical = 0;\n'
      '                continue;\n            }\n'),
     ('the trigger is gated on the drop',
      'if (gBenchmarkMode != BENCHMARK_PIPELINE) {',
-     'if (gBenchmarkMode != BENCHMARK_PIPELINE && !tickDropped) {'),
-    ('a dropped tick wakes the encoder',
-     '        if (!tickDropped) {\n            xTaskNotifyGive(gStreamingTaskHandle);\n        }',
-     '        xTaskNotifyGive(gStreamingTaskHandle);'),
-    ('the drop is never marked', NULL_TAIL, '                goto pool_done;\n            }\n'),
+     'if (gBenchmarkMode != BENCHMARK_PIPELINE && pPublicSampleList != NULL) {'),
+    ('a dropped tick wakes no encoder (fw#1667 before the merge)', WAKE,
+     '        if (pPublicSampleList != NULL) {\n    ' + WAKE + '        }\n'),
+    ('a dropped tick wakes the encoder twice', NULL_TAIL,
+     NULL_HEAD + '                xTaskNotifyGive(gStreamingTaskHandle);\n'
+     '                goto pool_done;\n            }\n'),
     ('the branch counts the test pattern too', NULL_TAIL,
-     '                gTestPatternSampleCount++;\n' + NULL_TAIL),
-    ('a dropped tick hands the digital trigger its stamp', NULL_TAIL,
-     '                tickStamp = trigStamp;\n' + NULL_TAIL),
+     NULL_HEAD + '                gTestPatternSampleCount++;\n'
+     '                goto pool_done;\n            }\n'),
+    ('a dropped tick skips the digital fallback', FALLBACK,
+     '                if (!dioSampled && pPublicSampleList != NULL) {\n'),
+    ('a tick that sampled into its set samples again', FALLBACK,
+     '                if (true) {\n'),
+    ('the set is queued without its digital slot',
+     '                *AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(',
+     '                (void)AInSample_PackDio('),
 )
 
 if __name__ == '__main__':
