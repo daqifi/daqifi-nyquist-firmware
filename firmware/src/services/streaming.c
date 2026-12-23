@@ -1165,8 +1165,8 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
         /* #574: SD-PB writer-vs-scan cap. The SD writer task loses CPU to the
          * scan's data-ready/EOS ISRs, so scan-armed configs sustain a lower
          * zero-loss SD rate. SD interface, and since #1628 any USB or USB+SD
-         * session that logs to SD. Here on purpose: a DIO-only session arms no
-         * scan, so no SD term applies to it (unmeasured, #1653). */
+         * session that logs to SD. Not applied with no analog channel: a known,
+         * unmeasured gap (OBDiag still arms the scan there), tracked in #1653. */
         if (Streaming_SdAdditiveApplies(iface, sdLogging)) {
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,

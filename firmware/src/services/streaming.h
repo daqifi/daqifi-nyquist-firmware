@@ -498,10 +498,11 @@ static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2us
  * SD interface and, since #1628, to any USB or USB+SD session that also writes
  * the SD log (Streaming_SdAdditiveApplies). That extension is never-over by
  * argument, not by measurement: the same writer task loses the same CPU, plus
- * a USB stream's. Only scan-armed sessions (at least one analog channel): the
- * caller applies it in the NQ1 additive branch, so a DIO-only session, which
- * arms no scan, gets no SD term on any interface (#1653: its SD rate is
- * unmeasured; this fit was never made at zero channels).
+ * a USB stream's. The caller applies it only in the NQ1 additive branch (at
+ * least one analog channel), so a session with no analog channel gets no SD
+ * term on any interface. That is a known gap, not a sound exemption: with
+ * OBDiag on (the default) such a session still arms the scan, and this fit was
+ * never made at zero user channels (#1653).
  */
 static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
                                                    uint32_t nMon, uint32_t isProtoBuf) {
@@ -912,8 +913,9 @@ static inline uint32_t Streaming_TransportMaxFreq(StreamingInterface interface,
 /**
  * Will this START write an SD log alongside its interface? (#1628)
  *
- * THE one definition, used by START (to open the log) and by the cap (to
- * bound the rate the log has to keep up with). They used to be separate: START
+ * The one definition START (to open the log) and the cap (to bound the rate
+ * the log has to keep up with) share; the auto-buffer partition still keeps its
+ * own equivalent copy. They used to be separate: START
  * logged on any non-WiFi interface, while the cap added SD terms only for the
  * SD interface, so a USB stream with logging on was admitted at the USB cap
  * and the log lost about three quarters of its data. One predicate means the
@@ -929,11 +931,11 @@ static inline bool Streaming_SdLoggingFor(StreamingInterface iface,
 /**
  * Does the NQ1 SD writer-vs-scan term (#574) bound this session? (#1628)
  *
- * Whenever a scan-armed session writes the SD log: the SD interface always
- * does, and USB or UsbAndSd do when Streaming_SdLoggingFor says so. The caller
- * consults this only in the NQ1 additive branch (at least one analog channel);
- * a DIO-only session arms no scan, so the writer-vs-scan mechanism is absent
- * and no SD term applies to it on any interface (#1653). The term is a
+ * Whenever the session writes the SD log: the SD interface always does, and
+ * USB or UsbAndSd do when Streaming_SdLoggingFor says so. The caller consults
+ * this only in the NQ1 additive branch (at least one analog channel), so a
+ * session with no analog channel gets no SD term: a known, unmeasured gap
+ * (#1653), not a sound exemption, since OBDiag still arms the scan there. The term is a
  * ceiling on the SD writer task, which loses CPU to the scan's ISRs; the same
  * task does the same writes in all three, and a USB stream on top only adds
  * load, so a ceiling measured on SD alone is never over for the others. It
@@ -1019,10 +1021,11 @@ typedef struct {
      *  EOS/event terms). */
     uint32_t scanBoundHz;
     /** SD writer-vs-scan term (Streaming_SdAdditiveCap_NQ1, #574). Non-zero
-     *  only on NQ1, only for a scan-armed session (at least one analog
-     *  channel), and only when it writes the SD log: the SD interface, or
-     *  USB / UsbAndSd with SD logging on (Streaming_SdAdditiveApplies,
-     *  #1628). 0 everywhere else, including DIO-only sessions (#1653). */
+     *  only on NQ1, only for a session with at least one analog channel,
+     *  and only when it writes the SD log: the SD interface, or USB /
+     *  UsbAndSd with SD logging on (Streaming_SdAdditiveApplies, #1628).
+     *  0 everywhere else, including a session with no analog channel (#1653,
+     *  a known gap). */
     uint32_t sdAdditiveHz;
     /** Enabled public channel count THIS computation used.
      *
