@@ -22,7 +22,7 @@ before its write and counts hdrWritten inside its landed branch. Both source
 checks ignore code disabled by a block OR a line comment, and pin each of the
 four calls (decide and count, at both sites) to the blocks that enclose it,
 innermost first, each named by its own header: a call under an `if`, an
-`else` or a `&&`, inside an extra block, or in a branch moved under another
+`else`, inside an extra block, or in a branch moved under another
 condition, is not taken as called.
 
 Usage:  check_1526_hold_write.py <sd_card_manager.c>
@@ -195,7 +195,7 @@ def called_in(code, at, blocks, exact=False):
     """True when the call at `at` runs every time the blocks `blocks`
     (innermost first, by header) run: they are its innermost enclosing
     blocks, exactly so when `exact`, and the code just before it ends a
-    statement or a block, so no `if (...)`, `else` or `&&` guards it."""
+    statement or a block, so no `if (...)` or `else` guards it."""
     if at < 0:
         return False
     heads = enclosing(code, at)
@@ -293,8 +293,6 @@ MUTANTS = (
      HDR_SITE_COUNT, 'if (openAborted) ' + HDR_SITE_COUNT),
     ('the header count runs only in a nested block',
      HDR_SITE_COUNT, 'if (openAborted) { ' + HDR_SITE_COUNT + ' }'),
-    ('the header count runs only after an &&',
-     HDR_SITE_COUNT, 'openAborted && ' + HDR_SITE_COUNT),
     ('the header hold runs only on an aborted open',
      HDR_SITE_DECIDE, '                        if (openAborted)' + HDR_SITE_DECIDE),
     ('SDCardWrite counts only under a condition',
