@@ -2714,11 +2714,16 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceUsb = 0;
             }
         } else {
-            if (gTransportDownSinceUsb == 0) {
-                // Use 1 as "armed" sentinel to disambiguate from 0=healthy.
-                gTransportDownSinceUsb = (now == 0) ? 1 : now;
+            /* #1648: read the tracker ONCE. Streaming_ClearStats() zeroes it from
+             * the SCPI task, and a second read after that clear measured
+             * now - 0, the whole uptime, so a transport down for a second read
+             * as dead. 1 is the "armed" sentinel, 0 = healthy. */
+            TickType_t since = gTransportDownSinceUsb;
+            if (since == 0) {
+                since = (now == 0) ? 1 : now;
+                gTransportDownSinceUsb = since;
             }
-            usbDead = ((now - gTransportDownSinceUsb) >= graceTicks);
+            usbDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceUsb = 0;
@@ -2739,10 +2744,12 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceWifi = 0;
             }
         } else {
-            if (gTransportDownSinceWifi == 0) {
-                gTransportDownSinceWifi = (now == 0) ? 1 : now;
+            TickType_t since = gTransportDownSinceWifi;   /* once: #1648 */
+            if (since == 0) {
+                since = (now == 0) ? 1 : now;
+                gTransportDownSinceWifi = since;
             }
-            wifiDead = ((now - gTransportDownSinceWifi) >= graceTicks);
+            wifiDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceWifi = 0;
@@ -2755,10 +2762,12 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceSd = 0;
             }
         } else {
-            if (gTransportDownSinceSd == 0) {
-                gTransportDownSinceSd = (now == 0) ? 1 : now;
+            TickType_t since = gTransportDownSinceSd;   /* once: #1648 */
+            if (since == 0) {
+                since = (now == 0) ? 1 : now;
+                gTransportDownSinceSd = since;
             }
-            sdDead = ((now - gTransportDownSinceSd) >= graceTicks);
+            sdDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceSd = 0;
