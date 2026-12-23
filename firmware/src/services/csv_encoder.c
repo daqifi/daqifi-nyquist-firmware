@@ -319,10 +319,17 @@ static size_t tryWriteRow(
             *hadAIN = AInSampleList_PeekFront(&ainPeek);  // its set landed meanwhile?
         }
         if (*hadAIN && ainPeek != NULL && dioPeek.Timestamp != ainPeek->Timestamp) {
-            // That set's digital sample was dropped: this row carries the set
-            // with blank digital fields, and the digital sample stays queued
-            // for the set it belongs to.
-            *hadDIO = false;
+            if ((int32_t)(dioPeek.Timestamp - ainPeek->Timestamp) < 0) {
+                // The digital sample is OLDER than the front set, so its own
+                // set is not queued: it gets a row of its own now, rather than
+                // blanking every later set until the analog queue empties.
+                *hadAIN = false;
+            } else {
+                // The front set's digital sample was dropped: this row carries
+                // the set with blank digital fields, and the digital sample
+                // stays queued for the set it belongs to.
+                *hadDIO = false;
+            }
         }
     }
 

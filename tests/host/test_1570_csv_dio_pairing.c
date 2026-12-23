@@ -443,6 +443,11 @@ TEST(split_tick_orphan_is_never_paired_with_a_later_set)
     ASSERT_EQ(v.badValue, 0u);
     ASSERT_EQ(notOnce(v.setsSeen, gNSets), 0u);
     ASSERT_EQ(notOnce(v.dioSeen, gNDio), 0u);
+    /* The orphan gets its own row at once, so the five ticks behind it stay
+     * paired; it must not blank their digital fields until the analog queue
+     * empties. */
+    ASSERT_EQ(v.dioOnlyRows, 1u);
+    ASSERT_EQ(v.bothRows, 5u);
 }
 
 /* A digital-only session queues an EMPTY set every tick: each row is that
