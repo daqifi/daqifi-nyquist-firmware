@@ -731,6 +731,25 @@ static volatile uint32_t gStreamingTaskInCritical = 0;
  * bare read is atomic. */
 static volatile uint8_t gStatsEpoch = 0u;
 
+/* #1570: this session's sets carry a digital slot (Streaming_DioInSet). */
+static volatile bool gDioInSet = false;
+
+bool Streaming_SessionWantsDio(void) {
+    /* The PIPELINE benchmark never samples the digital port (the deferred
+     * task skips the whole trigger block), so its sets carry no slot. Both
+     * inputs are refused while a stream runs, so this is fixed per session. */
+    const bool* pEn = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
+    return pEn != NULL && *pEn && gBenchmarkMode != BENCHMARK_PIPELINE;
+}
+
+void Streaming_SetDioInSet(bool on) {
+    gDioInSet = on;
+}
+
+bool Streaming_DioInSet(void) {
+    return gDioInSet;
+}
+
 /* #1390 (audit r2): the byte epoch can wrap onto a stamp a retained sample
  * still carries -- a blocked host write keeps the queue full while SCPI stays
  * responsive, so 256 clears can land before the samples are freed. Every
@@ -1343,6 +1362,10 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * tick is booked once, in queueDroppedSamples. Declared ahead of the
              * goto below, which jumps past trigStamp's initialiser. */
             uint32_t tickStamp = 0u;
+            /* #1570: set once this tick's digital port has been driven and
+             * read into its set, so the trigger block below does not do it
+             * a second time. */
+            bool dioSampled = false;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
             }
@@ -1784,6 +1807,21 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 gPrimingPending = false;
             }
 
+            /* #1570: the tick's digital sample goes INTO its set, before the
+             * set is queued, so the two are delivered whole or lost whole and
+             * no encoder has to pair them. This replaces the separate digital
+             * queue, whose 256 entries overflowed while the sets stayed queued
+             * and then paired a set with a later tick's digital value (CSV) or
+             * dropped it (PB). The port is driven and read here rather than
+             * after the ADC triggers below, so it is sampled a few
+             * microseconds earlier in the tick than before. */
+            if (Streaming_DioInSet()) {
+                DIO_StreamingSample(&pBoardData->DIOLatest);
+                dioSampled = true;
+                *AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(
+                        pBoardData->DIOLatest.Mask, pBoardData->DIOLatest.Values);
+            }
+
             if(!AInSampleList_PushBack(pPublicSampleList)){//failed pushing to Q
                 // #499: split counter — this path = FreeRTOS queue full,
                 // i.e. streaming_Task can't drain fast enough. Distinct from
@@ -1924,8 +1962,13 @@ pool_done:
                         ChannelScanFreqDivCount++;
                     }
                 }
-                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,
-                                     tickStamp);
+                /* Drive and read the port on ticks that did not already do it
+                 * for their set (#1570): no digital slot this session, or a
+                 * tick that never reached the queue (priming, STOP racing in).
+                 * Queues nothing. */
+                if (!dioSampled) {
+                    DIO_StreamingSample(&pBoardData->DIOLatest);
+                }
                 DioProbe_PulseEnd(4);
             }
 

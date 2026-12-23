@@ -3252,10 +3252,12 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
          * SCPI_StartStreamingClaimed). */
         mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
-        uint8_t ec = (chMap != NULL && chMap->count > 0) ? chMap->count : 1;
+        uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
+        const bool dioInSet = Streaming_SessionWantsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
+        Streaming_SetDioInSet(dioInSet);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
-                                     AInSampleList_ElementSize(ec),
+                                     AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
             Streaming_TestModeRestore(&savedTestMode);
             StreamFreq_Set(pStreamCfg, savedFrequency);     // no-op here (poke is later), kept for consistency
@@ -4596,10 +4598,12 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
          * mapping's count. */
         basis.mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
-        uint8_t ec = (chMap != NULL && chMap->count > 0) ? chMap->count : 1;
+        uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
+        const bool dioInSet = Streaming_SessionWantsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
+        Streaming_SetDioInSet(dioInSet);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
-                                     AInSampleList_ElementSize(ec),
+                                     AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
             Streaming_TestModeRestore(&savedTestMode);
             RestoreSdMode(savedSdMode);
@@ -6999,10 +7003,12 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
     // timeout, #486) before the destructive re-partition.
     {
         const AInChannelMapping* chMapping = Streaming_GetChannelMapping();
-        uint8_t enabledChannels = (chMapping->count > 0) ? chMapping->count : 1;
+        uint8_t enabledChannels = chMapping->count;
+        const bool dioInSet = Streaming_SessionWantsDio();   /* #1570 */
         MemoryConfig* mc = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
+        Streaming_SetDioInSet(dioInSet);
         if (!PrepareStreamingBuffers(mc->samplePoolCount,
-                                     AInSampleList_ElementSize(enabledChannels),
+                                     AInSampleList_StreamElementSize(enabledChannels, dioInSet),
                                      false)) {
             /* An SD file can still be open here -- PrepareStreamingBuffers can
              * fail BEFORE the quiesce that tears it down (its USB-DMA wait

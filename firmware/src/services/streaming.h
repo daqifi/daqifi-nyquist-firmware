@@ -1477,6 +1477,19 @@ void Streaming_ReportEncoderSampleLoss(uint32_t samples);
 uint8_t Streaming_StatsEpoch(void);
 
 /**
+ * #1570: whether this session's sets carry the tick's digital sample in a
+ * slot after the analog values (AInSample_DioSlot). Set at stream start, with
+ * the pool stride, from the digital port's global enable, which cannot change
+ * while a stream runs (Streaming_BeginConfigChange refuses it). Every reader
+ * of the digital sample -- the producer and all three encoders -- reads this,
+ * never the live enable, so a set is always read with the layout it was
+ * allocated with.
+ */
+bool Streaming_SessionWantsDio(void);
+void Streaming_SetDioInSet(bool on);
+bool Streaming_DioInSet(void);
+
+/**
  * #1390: an encoder calls one of these, with the sample's statsEpoch, for
  * each AIN sample / DIO element whose bytes it has COMMITTED to the packet
  * being built -- after its pop succeeded and its bytes were kept, never on a
