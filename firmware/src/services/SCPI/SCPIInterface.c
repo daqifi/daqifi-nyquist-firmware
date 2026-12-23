@@ -6683,9 +6683,12 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * no longer using; both the publish and the arm refuse on a mismatch. It
      * is a local rather than a read of the runtime config because the
      * auto-detect no longer stores into it -- see its declaration. */
-    bool sdLoggingRequested = (ifaceForStart != StreamingInterface_WiFi) &&
-                              pSDCardSettings != NULL && pSDCardSettings->enable &&
-                              pSDCardSettings->file[0] != '\0';
+    /* #1628: the predicate the cap uses too, so START cannot admit a rate
+     * computed for a session without the log it is about to open. */
+    bool sdLoggingRequested = Streaming_SdLoggingFor(
+            ifaceForStart,
+            pSDCardSettings != NULL && pSDCardSettings->enable,
+            pSDCardSettings != NULL && pSDCardSettings->file[0] != '\0');
 
     /* ifaceForStart, not a fresh read: every setup-phase decision must be made
      * against the SAME interface value, or two of them can disagree. A live

@@ -38,7 +38,10 @@ FN_RE = r'^static inline uint32_t Streaming_TransportMaxFreq\(.*?^\}\n'
 DEF_RE = r'^#define (STREAMING_JSON_1T1_PERIOD_NS|STREAMING_JSON_DIO_1CH_FIT_PCT)\s+\S+.*\n'
 # The call site: the last argument must be the flag read from the runtime
 # config, and that flag must be read from the DIO global-enable slot.
-CALL_RE = (r'Streaming_TransportMaxFreq\(\s*iface, enc, total,\s*'
+# #1628: the call goes through Streaming_SessionTransportMaxFreq (the SD-log
+# composite), which forwards the flag to every Streaming_TransportMaxFreq it
+# takes the min of; check_1628_sd_logging_cap.py pins that forwarding.
+CALL_RE = (r'Streaming_SessionTransportMaxFreq\(\s*iface, sdLogging, enc, total,\s*'
            r'\(bc != NULL && bc->BoardVariant == 1u\) \? 1u : 0u, dioOn\);')
 READ_RE = (r'const bool\* pDio = BoardRunTimeConfig_Get\(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE\);\n'
            r'\s*uint32_t dioOn = \(pDio != NULL && \*pDio\) \? 1u : 0u;')
