@@ -1,8 +1,8 @@
 # DAQiFi Nyquist Firmware v3.10.0
 
 **Release date:** not yet released.
-**Status:** Candidate, re-cut to add PR #1627 and PR #1635. The release gate is being re-run on the new image (see "Validation"); not yet tagged or published.
-**Baseline:** v3.9.1. **170 commits** on `main` since `v3.9.1`, besides the release commits: 119 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
+**Status:** Candidate, re-cut to add PR #1627 and PR #1635, and validated on the re-cut image (see "Validation"); not yet tagged or published.
+**Baseline:** v3.9.1. **171 commits** on `main` since `v3.9.1`, besides the release commits: 119 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
 
 3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in six places:
 
@@ -299,14 +299,41 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Validation
 
-> **Re-run pending.** Everything in this section was measured on the earlier candidate, commit `0ca684b0`. This candidate adds PR #1627 and PR #1635; the release gate is being re-run on its image, and this section will be replaced with those results before release.
+All runs below are on this release's sources, commit `d3ab1a87`, on bench boards.
 
-All runs below are on the earlier candidate's sources, commit `0ca684b0`, on bench boards.
+- **The release gate** ran on the standalone build of those sources (firmware CRC `D8D4403C`, read back from the board).
+- **The published `.hex`** is the bootloader-linked build of the same sources (sha256 `ea2792d8b5b8e3542486781311d525ee85cc56f8499033e12285cfa2cc292097`, CRC `EE48D2C5` computed from the `.hex`).
 
-- **The release gate** ran on the standalone build of those sources (firmware CRC `81BF09CC`, read back from the board).
-- **The published `.hex`** is the bootloader-linked build of the same sources (sha256 `4cd86afbff65f0a630691c8a13573ba9c5f11b6c8fe4e31f0f2695f86d5c4736`). It was flashed through the bootloader, and the CRC read back from the board, `CF57A068`, matched the CRC computed from the `.hex` before flashing.
+The firmware changes since the earlier candidate (`0ca684b0`, whose results follow below as history) are PR #1627 (the DIO terminal buffers stay disabled from start-up) and PR #1635 (`SYSInfoPB?` and `ECHO` answered while a session is live). Neither touches the ADC or measurement paths.
 
-### 1. Full release gate: 235 of 242 PASS
+### 1. Full release gate: 233 of 243 PASS
+
+`release_gate.py` from `daqifi-python-test-suite` (commit `c3ffa92c`).
+
+4 tests were skipped because the bench cannot run them: #1060 (needs a WiFi peer), #1148 and #1152 (need a factory calibration), and #1158 (NQ3 only).
+
+6 tests did not pass. Each was re-run, and none showed a regression in this release:
+
+- **#541 (ADC value liveness) and #1443: the gate's board has no 2 V reference rig,** which both tests need. On a board with the rig, this image passed #541 on all 9 legs and passed #1443.
+- **#857: state left behind by earlier tests in the gate.** Run alone on this image, it passed (26 PASS).
+- **#1217: stale manifest files on the card,** left there by the test itself. After a reboot the firmware refuses that file name, which is the intended behaviour of #1124; the test is being fixed in the test suite. On a clean card this image passed 9 of 9, as did the earlier candidate.
+- **#1532: the SD card stall under "Known issues" (#1526).** It fails the same way on the earlier candidate.
+- **#1395: expected,** because the run was not given WiFi credentials.
+
+### 2. Focused runs, same image
+
+- **#1602 (a WiFi module whose start-up fails is reset and retried):** PASS, run alone.
+
+### 3. The published image, through the bootloader
+
+- **In-app update path (#909):** 12 of 12 checks PASS. Afterwards the board reported revision 3.10.0 and CRC `EE48D2C5`, the CRC computed from the `.hex`.
+- **USB and SD smoke checks** on that image: clean.
+
+### Earlier candidate, commit `0ca684b0`
+
+Measured before PRs #1627 and #1635. The release gate ran on the standalone build (firmware CRC `81BF09CC`, read back from the board). Its bootloader-linked build (sha256 `4cd86afbff65f0a630691c8a13573ba9c5f11b6c8fe4e31f0f2695f86d5c4736`) was flashed through the bootloader, and the CRC read back from the board, `CF57A068`, matched the CRC computed from that `.hex` before flashing.
+
+#### 1. Full release gate: 235 of 242 PASS
 
 `release_gate.py` from `daqifi-python-test-suite` (commit `9d0fec44`). Record: `release_gate_20261221_220817.csv`, sha256 `af95cb6e4138c80a525a5f43f1b86b945cd05a65c110f4b7150edc765ff76b1e`.
 
@@ -318,12 +345,12 @@ All runs below are on the earlier candidate's sources, commit `0ca684b0`, on ben
 - **#860 (SD release test): skipped its check because a TCP connection did not complete.** That fits the immediate-reconnect issue (#1407, #1615) under "Known issues". Run alone, it passed 3 of 3.
 - **#164 (JSON encoder no-loss test): one framing break at 2.5 times the rate cap, in 1 of 7 runs.** Run alone, it passed 6 of 6. The break is thought to come from the host PC's reader losing whole USB packets rather than from the firmware, but that is not proven, and a longer run is planned.
 
-### 2. Soaks and focused runs, same image
+#### 2. Soaks and focused runs, same image
 
 - **#1532 soak:** 5 of 5 PASS.
 - **#1602 (a WiFi module whose start-up fails is reset and retried):** 11 of 11 PASS.
 
-### 3. The published image, through the bootloader
+#### 3. The published image, through the bootloader
 
 - **Bootloader flash:** the `.hex` was programmed through the bootloader (v2.0, whose sources are unchanged since `3895ab32`), with every one of its 63,613 records (1,256,972 bytes) acknowledged. The board then booted this release, answered `*IDN?` and streamed: 14 of 14 checks PASS.
 - **In-app update path (#909):** a board running 3.9.1 (CRC `EF508207`) was sent `SYSTem:FORceBoot` and updated to this image through the bootloader's USB HID protocol: 12 of 12 checks PASS, CRC `CF57A068` read back afterwards. A first attempt stopped on a test-tool fault before anything was written to the board; the fault is tracked in the test suite.
