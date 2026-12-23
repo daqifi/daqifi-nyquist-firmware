@@ -21,8 +21,12 @@
  * digital sample only when their stamps are EQUAL, the rule the PB encoder
  * uses:
  *   - equal stamps: one row carrying both;
- *   - different stamps: that set's digital sample was dropped, so the set's
- *     row has blank digital fields and the digital sample stays queued;
+ *   - the digital sample NEWER than the set: that set's digital sample was
+ *     dropped, so the set's row has blank digital fields and the digital
+ *     sample stays queued for its own set;
+ *   - the digital sample OLDER than the set: its own set is not queued, so
+ *     it gets a row of its own at once, rather than blanking every later
+ *     set until the analog queue empties (wrap-safe signed difference);
  *   - no set: the digital sample gets a row of its own, blank analog fields,
  *     its own stamp (a set that landed between the two peeks is re-peeked).
  * Every one of those shapes already existed on main; only which rows get
@@ -42,8 +46,9 @@
  *   - a set's digital fields are blank only when its digital sample was
  *     dropped (or arrives separately, in the split case below).
  *
- * On fw#1571's head (position pairing) the interleaved-backlog and split
- * cases FAIL; the controls pass on both.
+ * On main before this fix (position pairing) the two backlog cases and the
+ * split case FAIL; the controls pass on both. Without the older-sample
+ * branch the split case FAILs on its paired-row count.
  * ========================================================================== */
 
 #define _POSIX_C_SOURCE 200809L
