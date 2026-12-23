@@ -5008,12 +5008,6 @@ $(BIN970): check_ci_path_filters.py ../../.github/workflows/host-tests.yml \
 	       echo "       This is the #970 entry point encoders use to book a loss they"; \
 	       echo "       caused -- test_970_encoder_consume_accounting.c models it directly."; \
 	       exit 1; }
-	@grep -qF 'if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {' $(JSON_ENC_SRC) \
-	  || { echo "ERROR: $(JSON_ENC_SRC)'s DIO loop no longer gates the commit on"; \
-	       echo "       DIOSampleList_PopFront's return (the #970 fix, mirroring #164's"; \
-	       echo "       ADC-loop treatment). Update the guard or re-derive the DIO half of"; \
-	       echo "       test_970_encoder_consume_accounting.c."; \
-	       exit 1; }
 	@set -- "$(JSON_ENC_SRC)" 1 "$(NANOPB_ENC_SRC)" 2 "$(CSV_ENC_SRC)" 1; \
 	 while [ $$# -gt 0 ]; do \
 	   f=$$1; want=$$2; shift 2; \
@@ -10840,18 +10834,19 @@ check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
 	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants >/dev/null \
 	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants; exit 1; }
 
-# #1569: a JSON client gets every sample set, also after a backlog. The REAL
-# Json_Encode and its helpers are taken verbatim (only the switch cases for
-# fields streaming never asks for are cut, and the check verifies both halves
-# of that), driven by streaming.c's own batch-loop constants, and the output is
-# parsed as a stream of JSON objects with every repeated key reported. The
-# self-test's first mutant is main's behaviour (every queued sample set into
-# one object), so the check is known to fail on it.
+# #1569/#1570: a JSON client gets every sample set, also after a backlog, and
+# each tick's digital value in its own set's object. The REAL Json_Encode and
+# its helpers are taken verbatim (only the switch cases for fields streaming
+# never asks for are cut, and the check verifies both halves of that), with
+# AInSample.h's slot accessors, driven by streaming.c's own batch-loop
+# constants, and the output is parsed as a stream of JSON objects with every
+# repeated key reported. The self-test's first mutant is #1569's main
+# behaviour (every queued sample set into one object).
 .PHONY: check-1569-json-backlog
 check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c \
                          ../../firmware/src/services/streaming.c \
                          ../../firmware/src/Util/StreamingBufferPool.h \
-                         ../../firmware/src/state/board/DIOConfig.h $(RECIPES)
+                         ../../firmware/src/state/data/AInSample.h $(RECIPES)
 	@python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c >/dev/null \
 	  || { python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c; exit 1; }
 	@python3 check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c

@@ -13,8 +13,8 @@ streaming.c:
       it with `gChannelMappingDio = *<that pointer>;`, and nothing else in the
       file assigns gChannelMappingDio. Every mapping build runs under the
       session-start claim, which (#977), like a running session, refuses
-      DIO:PORt:ENAble, so the frozen value is the one DIO_StreamingTrigger
-      reads for the whole session.
+      DIO:PORt:ENAble, so the frozen value is the one the session's set
+      layout (Streaming_SessionLogsDio, #1570) uses for the whole session.
   (b) Streaming_GetChannelMappingDio returns gChannelMappingDio.
   (c) Streaming_BuildSdFileHeader sets `.digitalPortLogged =
       Streaming_SessionLogsDio()` exactly once, passes that session to
