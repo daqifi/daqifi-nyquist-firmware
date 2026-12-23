@@ -18,7 +18,13 @@ auto-stop call it. This check:
     disabled card, a non-WRITE mode or a second caller are left alone;
   * reads the auto-stop branch of streaming.c: it requests the teardown after
     Streaming_Stop() and before it leaves the branch;
-  * reads SCPIInterface.c: the STOP body requests it through the same function.
+  * reads SCPIInterface.c: the STOP body requests it through the same function,
+    and waits for the close whoever claimed it -- its own claim OR one the
+    auto-stop made first (sd_card_manager_StreamingLogClosePending, audit r1):
+    a STOP that skipped the wait returned at once and the next SD command
+    answered busy;
+  * drives that pending flag: set by a claim and only by a claim, false once the
+    manager is idle, and reset by the next arm of any operation.
 
 Usage:  check_1650_autostop_sd_teardown.py <firmware/src/services>
         check_1650_autostop_sd_teardown.py --self-test <firmware/src/services>
@@ -37,6 +43,14 @@ FUNCS = re.compile(r'^static inline bool sd_StreamingLogArmedUnlocked\(.*?'
                    re.M | re.S)
 AUTOSTOP = re.compile(r'if \(Streaming_AllConfiguredTransportsDead\(pRunTimeStreamConf\)\) \{'
                       r'(.*?)goto iter_done;', re.S)
+PENDING = re.compile(r'^bool sd_card_manager_StreamingLogClosePending\(void\) \{.*?^\}\n',
+                     re.M | re.S)
+ARM_RESET = re.compile(r'if \(pSettings->mode != SD_CARD_MANAGER_MODE_NONE\) \{\s*'
+                       r'gStreamingLogClosePending = false;\s*\}')
+STOP_WAIT = re.compile(r'const bool claimedHere = ownedSdLoggingSession &&\s*'
+                       r'sd_card_manager_RequestStreamingLogTeardown\(pSDCardRuntimeConfig\);\s*'
+                       r'if \(claimedHere \|\| sd_card_manager_StreamingLogClosePending\(\)\) \{\s*'
+                       r'\{\s*int idleWait = 0;\s*while \(!sd_card_manager_IsIdle\(\)')
 COMMENT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
 
 PRE = r'''
@@ -46,6 +60,9 @@ typedef enum { SD_CARD_MANAGER_MODE_NONE, SD_CARD_MANAGER_MODE_READ,
                SD_CARD_MANAGER_MODE_WRITE } sd_card_manager_mode_t;
 typedef struct { bool enable; sd_card_manager_mode_t mode; } sd_card_manager_settings_t;
 static volatile bool gWriteSessionIsStreamingLog;
+static volatile bool gStreamingLogClosePending;
+static bool idle;
+static bool sd_card_manager_IsIdle(void) { return idle; }
 static int nest, updates, critAtUpdate;
 static sd_card_manager_mode_t modeAtUpdate;
 #define taskENTER_CRITICAL() (nest++)
@@ -72,7 +89,13 @@ int main(void) {
     expect(modeAtUpdate == SD_CARD_MANAGER_MODE_NONE, "the close was requested with a live mode");
     expect(critAtUpdate == 0, "the close was requested inside the critical section");
     expect(nest == 0, "critical sections unbalanced");
+    expect(gStreamingLogClosePending, "a claim did not mark the close pending");
+    expect(sd_card_manager_StreamingLogClosePending(), "a running claimed close does not read as pending");
+    idle = true;
+    expect(!sd_card_manager_StreamingLogClosePending(), "a finished close still reads as pending");
+    idle = false;
     expect(!req(&s) && updates == 0, "a second caller claimed it again");
+    gStreamingLogClosePending = false;
     expect(!sd_card_manager_StreamingLogArmed(&s), "a claimed log still reads as armed");
 
     s.mode = SD_CARD_MANAGER_MODE_WRITE; gWriteSessionIsStreamingLog = false;
@@ -85,6 +108,7 @@ int main(void) {
     expect(!req(&s) && updates == 0 && s.mode == SD_CARD_MANAGER_MODE_READ,
            "a non-WRITE mode was torn down");
     expect(!req(NULL) && updates == 0, "NULL was not refused");
+    expect(!gStreamingLogClosePending, "a refused claim marked a close pending");
     expect(!sd_card_manager_StreamingLogArmed(NULL), "NULL reads as armed");
     expect(nest == 0, "critical sections unbalanced");
     return bad;
@@ -113,7 +137,10 @@ def check(src):
     funcs = FUNCS.findall(f[FILES[0]])
     if len(funcs) != 1:
         return 'the predicate and teardown found %d times, not once' % len(funcs)
-    why = run_c(PRE + funcs[0] + MAIN)
+    pending = PENDING.findall(f[FILES[0]])
+    if len(pending) != 1:
+        return 'the close-pending query found %d times, not once' % len(pending)
+    why = run_c(PRE + funcs[0] + pending[0] + MAIN)
     if why:
         return why
     branches = AUTOSTOP.findall(f['streaming.c'])
@@ -134,6 +161,11 @@ def check(src):
     if len(re.findall(r'\bsd_card_manager_RequestStreamingLogTeardown\(', scpi)) != 1:
         return wrong('the STOP body does not request the teardown through the '
                      'shared function, exactly once')
+    if len(STOP_WAIT.findall(scpi)) != 1:
+        return wrong('the STOP body does not wait for a close the auto-stop claimed '
+                     '(claimedHere || sd_card_manager_StreamingLogClosePending())')
+    if len(ARM_RESET.findall(COMMENT.sub('', f[FILES[0]]))) != 1:
+        return wrong('arming an operation does not end the pending close')
     return ''
 
 
@@ -142,14 +174,24 @@ MUTANTS = (
      '(void)sd_card_manager_RequestStreamingLogTeardown(\n'
      '                    BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS));', ';'),
     ('STOP claims on its own again',
-     'sd_card_manager_RequestStreamingLogTeardown(pSDCardRuntimeConfig)) {',
-     'sd_card_manager_StreamingLogArmed(pSDCardRuntimeConfig)) {'),
+     'sd_card_manager_RequestStreamingLogTeardown(pSDCardRuntimeConfig);',
+     'sd_card_manager_StreamingLogArmed(pSDCardRuntimeConfig);'),
+    ('STOP waits only for its own claim (audit r1)',
+     'if (claimedHere || sd_card_manager_StreamingLogClosePending()) {',
+     'if (claimedHere) {'),
+    ('a claim does not mark the close pending',
+     '        gStreamingLogClosePending = true;\n', ''),
+    ('a finished close still reads as pending',
+     'return gStreamingLogClosePending && !sd_card_manager_IsIdle();',
+     'return gStreamingLogClosePending;'),
+    ('arming an operation leaves the close pending',
+     '            gStreamingLogClosePending = false;\n        }\n', '        }\n'),
     ('a benchmark write counts as the log',
      '(sd->mode == SD_CARD_MANAGER_MODE_WRITE) &&\n           gWriteSessionIsStreamingLog;',
      '(sd->mode == SD_CARD_MANAGER_MODE_WRITE);'),
     ('a disabled card counts', 'return (sd != NULL) && sd->enable &&', 'return (sd != NULL) &&'),
-    ('no claim store', '        sd->mode = SD_CARD_MANAGER_MODE_NONE;\n    }\n    taskEXIT_CRITICAL();\n    if (mine) {',
-     '    }\n    taskEXIT_CRITICAL();\n    if (mine) {'),
+    ('no claim store', '        sd->mode = SD_CARD_MANAGER_MODE_NONE;\n        gStreamingLogClosePending = true;',
+     '        gStreamingLogClosePending = true;'),
     ('close requested for anyone', 'if (mine) {\n        /* Outside', 'if (1) {\n        /* Outside'),
     ('claim reported for anyone', '        (void)sd_card_manager_UpdateSettings(sd);\n    }\n    return mine;',
      '        (void)sd_card_manager_UpdateSettings(sd);\n    }\n    return true;'),

@@ -8291,10 +8291,15 @@ static void SCPI_PerformStreamingStop(void) {
      * companion test's part 2 is the guard on that direction: it asserts
      * SYST:STOR:SD:SPACe? answers straight after `START 0` on a logging
      * session, which can only happen if this block still fires. */
-    if (ownedSdLoggingSession &&
-        sd_card_manager_RequestStreamingLogTeardown(pSDCardRuntimeConfig)) {
+    /* #1650: wait for the close whoever claimed it. The #397 auto-stop can
+     * claim the log first (it does not wait: it runs on the encoder task);
+     * a STOP arriving while that close runs must still wait for it, or it
+     * returns at once and the client's next SD command answers busy. */
+    const bool claimedHere = ownedSdLoggingSession &&
+            sd_card_manager_RequestStreamingLogTeardown(pSDCardRuntimeConfig);
+    if (claimedHere || sd_card_manager_StreamingLogClosePending()) {
         // Claimed (mode = NONE) and the close requested (DEINIT -> UNMOUNT ->
-        // close) in one call, shared with the #397 auto-stop (#1650).
+        // close), here or by the auto-stop, through one shared call.
         // Wait for SD card manager to drain buffer, close file, and go idle
         {
             int idleWait = 0;

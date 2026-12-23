@@ -825,6 +825,13 @@ bool sd_card_manager_StreamingLogArmed(const sd_card_manager_settings_t *sd);
  * tear the log down, so they cannot drift apart. */
 bool sd_card_manager_RequestStreamingLogTeardown(sd_card_manager_settings_t *sd);
 
+/* #1650: is a streaming log's close, claimed by EITHER stop path, still
+ * running? True from a successful RequestStreamingLogTeardown until the
+ * manager is idle (or the next operation is armed). SYST:STR:STOP waits on
+ * this as well as on its own claim, so a STOP arriving after the #397
+ * auto-stop still returns only once the close is done, as STOP always has. */
+bool sd_card_manager_StreamingLogClosePending(void);
+
     /**
      * @brief #703: is the SD read scratch buffer large enough for SD:GET?
      *
