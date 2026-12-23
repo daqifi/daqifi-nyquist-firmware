@@ -2512,10 +2512,11 @@ $(UNDELIV1021_BIN): test_1021_undeliverable_batch.c test_framework.h splice_c_fu
 	  && tr -d '\r' < $(UNDELIV1021_CFG) | sed -n '/typedef enum eStreamingInterface/,/} StreamingInterface;/p' \
 	       >> gen_1021_defs.h \
 	  && grep -q '} StreamingInterface;' gen_1021_defs.h \
-	  || { echo "ERROR: #1021: StreamWriteFn or StreamingInterface not found" >&2; \
+	  && tr -d '\r' < $(UNDELIV1021_SRC) | grep '^typedef bool (\*StreamMayWaitFn)(void);$$' >> gen_1021_defs.h \
+	  || { echo "ERROR: #1021: StreamWriteFn, StreamMayWaitFn or StreamingInterface not found" >&2; \
 	       rm -f gen_1021_defs.h; exit 1; }
 	$(PYTHON) splice_c_funcs.py $(UNDELIV1021_SRC) gen_1021_funcs.h \
-	  Streaming_RingCapacity Streaming_WriteWithRetry Streaming_UsbMayWait
+	  Streaming_RingCapacity Streaming_WaitIsOver Streaming_WriteWithRetry Streaming_UsbMayWait
 	@# From the sizing of the batch up to the label after its last write. Both
 	@# ends must be there exactly once, and the write sites in between.
 	@tr -d '\r' < $(UNDELIV1021_SRC) \
@@ -2570,6 +2571,35 @@ check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.
 	@python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1425_unplug_keeps_sd.py ../../firmware/src/services/streaming.c
+
+# #1526: a session that records to SD alone waits for the card instead of
+# throwing packets away. Compiles the deciding functions out of streaming.c.
+.PHONY: check-1526-sd-only-waits
+check-1526-sd-only-waits: check_1526_sd_only_waits.py check_1425_usb_never_blocks_sd.py \
+                          check_1526_hold_write.py \
+                          ../../firmware/src/services/streaming.c \
+                          ../../firmware/src/services/sd_card_services/sd_card_manager.c $(RECIPES)
+	@python3 check_1526_sd_only_waits.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1526_sd_only_waits.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1526_sd_only_waits.py ../../firmware/src/services/streaming.c
+	@# #1526 r7: FAILNext 5 holds the first write after 64 KiB LANDED.
+	@python3 check_1526_hold_write.py --self-test ../../firmware/src/services/sd_card_services/sd_card_manager.c >/dev/null \
+	  || { python3 check_1526_hold_write.py --self-test ../../firmware/src/services/sd_card_services/sd_card_manager.c; exit 1; }
+	@python3 check_1526_hold_write.py ../../firmware/src/services/sd_card_services/sd_card_manager.c
+
+# #1526: the encodings an SD-only session waits with (CSV, and protobuf with
+# the digital port off) encode a wait's backlog sample by sample. The REAL
+# csv_Encode/tryWriteRow and Nanopb_EncodeStreamingFast (with its message
+# writer) are taken verbatim, linked with the real nanopb and the generated
+# DaqifiOutMessage.pb.c, and driven by streaming.c's own batch-loop constants.
+# Protobuf WITH the digital port is the control and must fail (#1567).
+.PHONY: check-1526-backlog-encoders
+check-1526-backlog-encoders: check_1526_backlog_encoders.py ../../firmware/src/services/csv_encoder.c \
+                             ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c \
+                             ../../firmware/src/services/streaming.c $(RECIPES)
+	@python3 check_1526_backlog_encoders.py --self-test ../../firmware/src/services/csv_encoder.c ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c >/dev/null \
+	  || { python3 check_1526_backlog_encoders.py --self-test ../../firmware/src/services/csv_encoder.c ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c; exit 1; }
+	@python3 check_1526_backlog_encoders.py ../../firmware/src/services/csv_encoder.c ../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c
 
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
@@ -9869,7 +9899,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1526-sd-only-waits check-1526-backlog-encoders $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)

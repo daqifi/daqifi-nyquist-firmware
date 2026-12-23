@@ -736,6 +736,21 @@ static volatile bool gFailNextHoldRotationOpen = false;
 #define SD_FAILNEXT_ROTATION_HOLD_MS  10000U
 #define SD_FAILNEXT_ROTATION_POLL_MS  10U
 
+/* #1526: SYST:STOR:SD:FAILNext 5[,<ms>] -- hold one write of a live session
+ * for this long, as a stalling card does. 0 = not armed. The write is the
+ * first one after the session has written SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES,
+ * and it is issued normally once the hold is over, so nothing fails.
+ *
+ * Unlike arm 4 it does not end early on a STOP: a stalled card would not
+ * either. The caller limits it to SD_FAILNEXT_HOLD_WRITE_MAX_MS. As with arm
+ * 4 no SD request is in flight, so the SPI bus stays free for the WINC.
+ * Same rails as the other arms. */
+#define SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES  (64U * 1024U)
+static volatile uint32_t gFailNextHoldWriteMs = 0U;
+static uint32_t gHoldWriteBytesSeen = 0U;  /* under the same critical section;
+                                            * zeroed by the setter and at each
+                                            * deliberate session teardown */
+
 /* #824: what a sd_UpdateSettingsImpl() caller is doing. See the three public
  * wrappers in sd_card_manager.h for why this is a parameter and not something
  * inferred from the manager's state. */
@@ -1502,6 +1517,39 @@ size_t __attribute__((weak)) sd_card_manager_DataReadyCB(sd_card_manager_mode_t 
     return 0u;
 }
 
+/* #1526: FAILNext 5's consume, called by SDCardWrite before every write.
+ * It only decides; the bytes are counted after the write, by what landed
+ * (sd_FailNextHoldWriteCount), so a short write near a full card does not
+ * count bytes that never reached it (r7). */
+static void sd_FailNextHoldWrite(void) {
+    uint32_t holdMs = 0U;
+    taskENTER_CRITICAL();
+    if ((gFailNextHoldWriteMs != 0U) && (gSDCardData.currentProcessState ==
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE) &&
+            (gHoldWriteBytesSeen >= SD_FAILNEXT_HOLD_WRITE_AFTER_BYTES)) {
+        holdMs = gFailNextHoldWriteMs;
+        gFailNextHoldWriteMs = 0U;
+    }
+    taskEXIT_CRITICAL();
+    if (holdMs != 0U) {
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 5 consumed - write held "
+              "for %u ms. NOT a card fault.", (unsigned)holdMs);
+        vTaskDelay(pdMS_TO_TICKS(holdMs));
+    }
+}
+
+/* #1526: FAILNext 5's count, called by SDCardWrite after a write with the
+ * bytes that landed. Live session writes only, as the consume above. */
+static void sd_FailNextHoldWriteCount(uint32_t written) {
+    taskENTER_CRITICAL();
+    if ((gFailNextHoldWriteMs != 0U) && (gSDCardData.currentProcessState ==
+            SD_CARD_MANAGER_PROCESS_STATE_WRITE_TO_FILE)) {
+        uint32_t seen = gHoldWriteBytesSeen + written;
+        gHoldWriteBytesSeen = (seen < gHoldWriteBytesSeen) ? UINT32_MAX : seen;
+    }
+    taskEXIT_CRITICAL();
+}
+
 /* #1422: SYST:STOR:SD:FAILNext 3's consume, called by SDCardWrite after every
  * successful write. Counts only a live session's writes (WRITE_TO_FILE) and
  * fires once, at SD_FAILNEXT_CARD_DROP_AFTER_BYTES. Kept out of SDCardWrite so
@@ -1804,6 +1852,8 @@ static int SDCardWrite() {
         goto __exit;
     }
 
+    sd_FailNextHoldWrite();  /* #1526 */
+
     const uint8_t* src = gSDCardData.writeBuffer
                        + gSDCardData.sdCardWriteBufferOffset;
     TickType_t startTick = xTaskGetTickCount();
@@ -1877,6 +1927,7 @@ static int SDCardWrite() {
         gSDCardData.fileCrcRunning =
                 CRC32_Update(gSDCardData.fileCrcRunning, src, folded);
         sd_NoteStreamWrite((uint32_t)folded);                /* #1445 */
+        sd_FailNextHoldWriteCount((uint32_t)folded);         /* #1526 */
         sd_FailNextCardDropAfterWrite((uint32_t)writeLen);   /* #1422 */
     }
 __exit:
@@ -2596,6 +2647,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
     gFailNextCardDrop = false;      /* #1422: same #409 scrub */
     gCardDropBytesSeen = 0U;
     gFailNextHoldRotationOpen = false;  /* #1437: same #409 scrub */
+    gFailNextHoldWriteMs = 0U;          /* #1526: same #409 scrub */
 
     static bool isInitDone = false;
     if (!isInitDone) {
@@ -8737,6 +8789,11 @@ void sd_card_manager_ProcessState() {
             gSDCardData.resumingAfterError = false;
             gSDCardData.partOpenedByRecovery = false;
             gSDCardData.sessionWriteIssued = false;
+            /* #1526: FAILNext 5 counts THIS session's bytes; a count left
+             * at the threshold must not hold the next session's first write. */
+            taskENTER_CRITICAL();
+            gHoldWriteBytesSeen = 0U;
+            taskEXIT_CRITICAL();
             gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK;
             break;
         case SD_CARD_MANAGER_PROCESS_STATE_ERROR:
@@ -9708,6 +9765,17 @@ void sd_card_manager_SetFailNextCardDrop(bool arm) {
 
 bool sd_card_manager_FailNextCardDropArmed(void) {
     return gFailNextCardDrop;
+}
+
+void sd_card_manager_SetFailNextHoldWrite(uint32_t holdMs) {
+    taskENTER_CRITICAL();
+    gHoldWriteBytesSeen = 0U;
+    gFailNextHoldWriteMs = holdMs;
+    taskEXIT_CRITICAL();
+}
+
+bool sd_card_manager_FailNextHoldWriteArmed(void) {
+    return gFailNextHoldWriteMs != 0U;
 }
 
 void sd_card_manager_InvalidateCrcResult(void) {

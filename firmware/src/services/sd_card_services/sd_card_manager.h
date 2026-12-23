@@ -720,6 +720,16 @@ extern "C" {
      *         outstanding. */
     bool sd_card_manager_FailNextHoldRotationOpenArmed(void);
 
+    /** @brief #1526: arm the one-shot that holds one write of a live session
+     *         for holdMs, as a stalling card does (SYST:STOR:SD:FAILNext 5);
+     *         0 disarms it. Bench/test only; same rails. */
+#define SD_FAILNEXT_HOLD_WRITE_DEFAULT_MS  400U
+#define SD_FAILNEXT_HOLD_WRITE_MAX_MS      3000U
+    void sd_card_manager_SetFailNextHoldWrite(uint32_t holdMs);
+
+    /** @brief #1526: true while a SetFailNextHoldWrite arm is outstanding. */
+    bool sd_card_manager_FailNextHoldWriteArmed(void);
+
     /**
      * @brief Checks if the SD card manager is busy with an active operation.
      *

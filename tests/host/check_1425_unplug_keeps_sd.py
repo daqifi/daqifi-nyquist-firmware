@@ -20,6 +20,8 @@ from check_1425_usb_never_blocks_sd import run_c, run_main
 
 FUNC = re.compile(r'^static bool Streaming_AllConfiguredTransportsDead\(.*?^\}\n',
                   re.M | re.S)
+# #1526 r7: the down-time helper the function uses.
+DOWN = re.compile(r'^static TickType_t Streaming_DownTicks\(.*?^\}\n', re.M | re.S)
 
 PRE = r'''
 #include <stdbool.h>
@@ -66,10 +68,37 @@ static void one(int itf, bool logs, bool usb, bool wifi, bool sd, bool blip) {
         }
     }
 }
+/* #1526 r7: an output first seen down at tick 0 (0 is the "up" value of the
+ * trackers) is down for 0 ticks, not ~49 days; and a down time that runs
+ * across the tick wrap is still measured right. */
+static void at_wrap(int itf, TickType_t start) {
+    StreamingRuntimeConfig cfg = { (StreamingInterface)itf };
+    gTransportDownSinceUsb = gTransportDownSinceWifi = gTransportDownSinceSd = 0;
+    gSdExpectedThisSession = false;
+    usbUp = wifiUp = sdUp = false;
+    for (TickType_t t = 0; t <= 130000; t += 1000) {
+        now_ = start + t;
+        /* marked at tick 0 the tracker holds 1, so the grace ends one tick
+         * late; skip that one boundary step rather than pin it */
+        if (start == 0 && t == 60000) continue;
+        bool want = t >= 60000;
+        bool got = Streaming_AllConfiguredTransportsDead(&cfg);
+        if (got != want) {
+            printf("interface %d, all down from tick %u, at +%u ms: stop %d, "
+                   "expected %d\n", itf, (unsigned)start, (unsigned)t, got, want);
+            bad = 1;
+            return;
+        }
+    }
+}
 int main(void) {
     for (int itf = 0; itf < 4; itf++)
         for (int m = 0; m < 32; m++)
             one(itf, m & 1, m & 2, m & 4, m & 8, m & 16);
+    for (int itf = 0; itf < 4; itf++) {
+        at_wrap(itf, 0);
+        at_wrap(itf, (TickType_t)0 - 30000u);
+    }
     return bad;
 }
 '''
@@ -81,6 +110,17 @@ MUTANTS = (
     ('USB alone never stops', SD_TOO, '(cfg->ActiveInterface == StreamingInterface_USB)'),
     ('SD logging counted for WiFi', SD_TOO, 'gSdExpectedThisSession'),
     ('a dead card is ignored', 'if (wantSd)   allDead = allDead && sdDead;', ';'),
+    ('down from tick 0 reads as ~49 days',
+     '((since == 1U) && (now == 0U)) ? 0U : ', ''),
+    ('the SD down time is not wrap-safe',
+     'sdDead = (Streaming_DownTicks(gTransportDownSinceSd, now) >= graceTicks);',
+     'sdDead = ((now - gTransportDownSinceSd) >= graceTicks);'),
+    ('the USB down time is not wrap-safe',
+     'usbDead = (Streaming_DownTicks(gTransportDownSinceUsb, now) >= graceTicks);',
+     'usbDead = ((now - gTransportDownSinceUsb) >= graceTicks);'),
+    ('the WiFi down time is not wrap-safe',
+     'wifiDead = (Streaming_DownTicks(gTransportDownSinceWifi, now) >= graceTicks);',
+     'wifiDead = ((now - gTransportDownSinceWifi) >= graceTicks);'),
     ('an output that came back still counts as down',
      'gTransportDownSinceSd = 0;\n            }\n        } else', '}\n        } else'),
 )
@@ -88,10 +128,14 @@ MUTANTS = (
 
 def check(src):
     """'' when every state behaves, else what went wrong."""
-    funcs = FUNC.findall(src.replace('\r\n', '\n'))
+    src = src.replace('\r\n', '\n')
+    funcs = FUNC.findall(src)
     if len(funcs) != 1:
         return 'Streaming_AllConfiguredTransportsDead() found %d times, not once' % len(funcs)
-    return run_c(PRE + funcs[0] + MAIN)
+    down = DOWN.findall(src)
+    if len(down) != 1:
+        return 'Streaming_DownTicks() found %d times, not once' % len(down)
+    return run_c(PRE + down[0] + funcs[0] + MAIN)
 
 
 if __name__ == '__main__':

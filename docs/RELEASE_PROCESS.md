@@ -124,7 +124,7 @@ the USB link, or to what is wired to the board.
 | `POWer:BQ:DPDM` | harmful | Can drop USB until the cable is replugged. |
 | `POWer:BQ:ILIM` | harmful (inferred) | A low limit may brown out the board, and it stops the automatic input-current limit until a reboot. |
 | `WIFI:IPERF:*` | harmless | Loads the radio. Stopping a run resets the WiFi module. |
-| `STORage:SD:FAILNext` | harmful by design, gated | Injects an SD fault: USB only, one-shot, cleared at boot, logged. |
+| `STORage:SD:FAILNext` | harmful by design, gated | Injects an SD fault or a pause: USB only, one-shot, cleared at boot, logged. |
 | `DIAGnostic:WINC:FAULT` | harmful by design, gated | Injects WiFi-module faults. Kinds 1 and 2 hit the TX-buffer handshake (#1592): kind 2 leaks buffers until the zero-grant backstop resets the module, so WiFi is down ~20 s. Kind 3 fails the next n module inits (#1602), so WiFi is down until the firmware's reset-and-retry brings it back, at most ~62 s of backoff from a fresh episode (a re-arm while one is still open continues its backoff, up to 60 s per failure). USB only (refused over TCP), at most 1000 injections per arm (5 for kind 3), and logged on every arm and disarm. Kinds 1 and 2 end at any WiFi-module re-initialisation; kind 3 is used up by re-initialisations, one per init. A reboot ends all three. |
 | `STORage:SD:BENCHmark` | harmless | Writes its own scratch file; overwrites no user file. |
 | `STReam:THRoughput` | harmless | Bounded synthetic run; restores the settings it changes. Clears the previous session's statistics. |

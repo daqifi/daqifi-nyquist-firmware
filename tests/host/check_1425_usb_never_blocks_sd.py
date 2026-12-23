@@ -68,8 +68,9 @@ static size_t sd_card_manager_WriteToBuffer(const char *b, size_t n) {
     if (sdFull) return 0u;
     sdHasIt = true; return n; }
 typedef size_t (*WriteFn)(const char *, size_t);
-static size_t Streaming_WriteWithRetry(WriteFn f, const uint8_t *b, size_t n, size_t cap) {
-    (void)cap;
+static size_t Streaming_WriteWithRetry(WriteFn f, const uint8_t *b, size_t n, size_t cap,
+                                       bool (*mayWait)(void)) {
+    (void)cap; (void)mayWait;
     if (f == Streaming_UsbWrite) waits++;
     if (f((const char *)b, n) == n) return n;
     return conf.IsEnabled ? STREAM_WRITE_RETURN_TIMEOUT : STREAM_WRITE_RETURN_STOPPED; }
@@ -77,6 +78,11 @@ static void Streaming_CountSdDrop(size_t n) {
     gStreamStats.sdDroppedBytes += n; gQuesBits |= QUES_BIT_SD_OVERFLOW; }
 static bool Streaming_WriteSdFirstFileHeader(size_t a, size_t b) { (void)a; (void)b; return true; }
 static void Streaming_SdFirstDataWritten(size_t a, size_t b) { (void)a; (void)b; }
+/* SD alone waits for the card (#1526); check_1526_sd_only_waits.py covers it. */
+typedef uint32_t TickType_t;
+static TickType_t xTaskGetTickCount(void) { return 0; }
+static bool Streaming_SdMayWait(void) { return true; }
+static void Streaming_NoteSdWait(TickType_t t) { (void)t; }
 static void Streaming_BookAbandonedPacket(void) { gStreamStats.stopDiscardedSamples += 7u; }
 '''
 
@@ -90,6 +96,9 @@ static void one(StreamingInterface itf, bool sdExpected, bool full, int sd, int 
     const size_t packetSize = 64, usbCap = 4096, wifiCap = 4096, sdCap = 4096, sdSize = 4096;
     uint8_t pktFate = PKT_FATE_NONE;
     bool hasSD = sd != 2;
+    /* The SD-only write asks Streaming_SdMayWait only when the session waits
+     * (#1526); that rule is check_1526_sd_only_waits.py's. Here it waits. */
+    const bool sdWaits = true;
     memset(&gStreamStats, 0, sizeof gStreamStats);
     gQuesBits = 0; waits = tries = 0; sdHasIt = false;
     gSdExpectedThisSession = sdExpected; usbFull = full; sdFull = sd == 1; stopAt = stop;
@@ -101,7 +110,12 @@ static void one(StreamingInterface itf, bool sdExpected, bool full, int sd, int 
     bool stoppedForSd = stop == BEFORE || stop == AFTER_USB || (stop == IN_SD && hasSD);
     Stats want = { 0 };
     uint32_t ques = 0;
-    if (two) {
+    if (itf == StreamingInterface_SD) {
+        /* A refused packet is a loss on SD, whatever ended the wait (#1526:
+         * the digital queue too), unless it was the STOP. */
+        if (sd != 0 && stoppedForSd) want.stopDiscardedSamples = 7u;
+        else if (sd != 0) want.sdDroppedBytes = 64u;
+    } else if (two) {
         bool sdCounted = sd != 0 && !stoppedForSd;
         if (sdCounted) want.sdDroppedBytes = 64u;
         if (full && (sd == 0 || sdCounted)) want.usbDroppedBytes = want.usbDroppedBytesSteady = 64u;
@@ -112,7 +126,7 @@ static void one(StreamingInterface itf, bool sdExpected, bool full, int sd, int 
     }
     if (want.usbDroppedBytes) ques |= QUES_BIT_USB_OVERFLOW;
     if (want.sdDroppedBytes) ques |= QUES_BIT_SD_OVERFLOW;
-    if (waits != (two ? 0 : 1) || tries != 1 || memcmp(&want, &gStreamStats, sizeof want)
+    if (waits != (two ? 0 : 1) || tries != (itf == StreamingInterface_SD ? 0 : 1) || memcmp(&want, &gStreamStats, sizeof want)
         || gQuesBits != ques || sdHasIt != (sd == 0)) {
         printf("interface %%d, SD expected %%d, USB full %%d, SD %%d, stop %%d: waits %%d tries %%d "
                "usb %%u/%%u sd %%u/%%u discarded %%u/%%u ques %%x/%%x (got/want)\n", (int)itf,
@@ -130,6 +144,8 @@ int main(void) {
             for (int sd = 0; sd < 3; sd++) {
                 one(StreamingInterface_USB, true, full, sd, stop);
                 one(StreamingInterface_UsbAndSd, true, full, sd, stop);
+                /* SD alone: USB is never tried, so no stop after it. */
+                if (stop != AFTER_USB) one(StreamingInterface_SD, true, full, sd, stop);
             }
             /* USB alone: SD is never tried. */
             one(StreamingInterface_USB, false, full, 2, stop);
@@ -195,6 +211,9 @@ MUTANTS = (
     ('untried SD write not remembered',
      'sdDropCounted = true;\n                        Streaming_CountSdDrop',
      '\n                        Streaming_CountSdDrop'),
+    ('SD alone: a given-up packet is not counted',
+     'pktFate = PKT_FATE_DROPPED;\n                        Streaming_CountSdDrop(packetSize);',
+     'pktFate = PKT_FATE_DROPPED;'),
 )
 
 

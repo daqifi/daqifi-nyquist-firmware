@@ -925,7 +925,10 @@ scpi_result_t SCPI_StorageSDEnableGet(scpi_t * context){
     return SCPI_RES_OK;
 }
 
-/* #981: SYSTem:STORage:SD:FAILNext <0|1|2|4> -- BENCH/TEST-ONLY fault injection.
+/* #981: SYSTem:STORage:SD:FAILNext <0..5>[,<ms>] -- BENCH/TEST-ONLY fault injection.
+ *   0 disarms all; 1 fails a write of the next teardown; 2 fails a write of a
+ *   live session; 3 drops the card for 1.5 s; 4 holds the next file change;
+ *   5 holds one write for <ms> (1..3000, default 400).
  * (1: a teardown-drain write fails, #981. 2: a live-session write fails,
  * #1031. 4: the next rotation open is held so a teardown lands inside it,
  * #1437. 0 disarms all.)
@@ -1028,9 +1031,18 @@ scpi_result_t SCPI_StorageSDFailNextSet(scpi_t * context) {
     /* Range-checked rather than the usual "non-zero means true", because a
      * typo in a test script that silently armed a write failure is a worse
      * outcome here than an error the script can see. */
-    /* #1437: 4 holds the next rotation open (gFailNextHoldRotationOpen in
-     * sd_card_manager.c); #1422: 3 drops the card in the next live session. */
-    if (param1 < 0 || param1 > 4) {
+    if (param1 < 0 || param1 > 5) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    /* #1526: the hold time belongs to 5 alone. */
+    int32_t holdMs = (int32_t)SD_FAILNEXT_HOLD_WRITE_DEFAULT_MS;
+    const SCPI_OptionalParam holdOpt = SCPI_OptionalParamInt32(context, &holdMs);
+    if (holdOpt == SCPI_OPT_BAD) {
+        return SCPI_RES_ERR;
+    }
+    if (holdOpt == SCPI_OPT_PRESENT && (param1 != 5 || holdMs < 1 ||
+            holdMs > (int32_t)SD_FAILNEXT_HOLD_WRITE_MAX_MS)) {
         SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
         return SCPI_RES_ERR;
     }
@@ -1040,12 +1052,17 @@ scpi_result_t SCPI_StorageSDFailNextSet(scpi_t * context) {
     sd_card_manager_SetFailNextSessionWrite(param1 == 2);
     sd_card_manager_SetFailNextCardDrop(param1 == 3);
     sd_card_manager_SetFailNextHoldRotationOpen(param1 == 4);
+    sd_card_manager_SetFailNextHoldWrite((param1 == 5) ? (uint32_t)holdMs : 0U);
     /* Log BOTH edges. Logging only the arm would leave an arm-then-disarm
      * sequence reading, in SYST:LOG?, as a device that is still armed -- which
      * is the scarier half of the truth and the half a support engineer would
      * act on. LOG_E (not LOG_E_ONCE/LOG_E_SESSION) on purpose: this appearing
      * in a field log at all is the signal, and must never be deduplicated. */
-    if (param1 == 4) {
+    if (param1 == 5) {
+        LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 5 ARMED - one session "
+              "write will be held for %u ms. Bench use only.",
+              (unsigned)holdMs);
+    } else if (param1 == 4) {
         LOG_E("[SD] TEST HOOK SYST:STOR:SD:FAILNext 4 ARMED - the next "
               "rotation open will be held. Bench use only.");
     } else if (param1 == 3) {
@@ -1074,8 +1091,10 @@ scpi_result_t SCPI_StorageSDFailNextSet(scpi_t * context) {
  * fired instead of inferring it from downstream counters. */
 scpi_result_t SCPI_StorageSDFailNextGet(scpi_t * context) {
     /* #1031: reports WHICH arm is outstanding, 2 = live-session write;
-     * #1422: 3 = card drop; #1437: 4 = rotation-open hold. */
+     * #1422: 3 = card drop; #1437: 4 = rotation-open hold;
+     * #1526: 5 = held write. */
     SCPI_ResultInt32(context,
+                     sd_card_manager_FailNextHoldWriteArmed() ? 5 :
                      sd_card_manager_FailNextHoldRotationOpenArmed() ? 4 :
                      sd_card_manager_FailNextCardDropArmed() ? 3 :
                      sd_card_manager_FailNextSessionWriteArmed() ? 2 :

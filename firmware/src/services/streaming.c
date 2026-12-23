@@ -452,7 +452,7 @@ static void Streaming_UpdateFlowWindow(bool dropped);
 #define QUES_BIT_DATA_LOSS    (1 << 4)   // Bit 4: windowed sample loss >= 5%
 #define QUES_BIT_USB_OVERFLOW (1 << 8)   // Bit 8: USB buffer overflow
 #define QUES_BIT_WIFI_OVERFLOW (1 << 9)  // Bit 9: WiFi buffer overflow
-#define QUES_BIT_SD_OVERFLOW  (1 << 10)  // Bit 10: SD write failure
+#define QUES_BIT_SD_OVERFLOW  (1 << 10)  // Bit 10: SD could not keep up or write failure
 #define QUES_BIT_ENCODER_FAIL (1 << 11)  // Bit 11: Encoder failure
 #define QUES_BIT_TRANSPORT_DOWN (1 << 12) // Bit 12: all configured transports down >grace (auto-stop fired)
 #define QUES_BIT_SPI_BUS_FAULT STREAMING_QUES_SPI_BUS_FAULT // Bit 13: shared SPI4 bus jammed (#589 — suspect SD card); set/cleared externally, survives session clears
@@ -2103,6 +2103,76 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
     return (active == StreamingInterface_USB) && !sdExpected;
 }
 
+/* #1526: does this session wait for room in the SD ring instead of dropping a
+ * packet once under 128 bytes are free? Only when SD is the one output (with
+ * USB as well, SD must not hold up USB, #534), and only where the backlog a
+ * wait builds in the sample queue is encoded correctly afterwards. The rest
+ * keep the old rule:
+ * - JSON: Json_Encode writes every queued sample's "ts"/"ai" pair into ONE
+ *   object, and a JSON parser keeps only the last (#1569);
+ * - any encoding with the digital port on. Protobuf takes one digital sample
+ *   per call, however many analog samples it drains, so after a backlog the
+ *   digital values go out with later timestamps (#1567). CSV pairs the two
+ *   queues by order, so a sample one queue loses and the other keeps, which a
+ *   backlog makes routine, shifts every later pair (#1570);
+ * - an SD ring that cannot take a full encoder buffer on top of the tail the
+ *   SD task leaves in it: the first encode of a batch may fill the whole
+ *   encoder buffer from the backlog (#1568), and the SD task drains whole
+ *   512-byte sectors only (sd_card_manager.c's steady-state write loop rounds
+ *   maxExtract down to a sector), so up to 511 bytes stay in the ring while the
+ *   encoder waits. Such a packet would wait the full 10 s on a healthy card.
+ * Encodings are listed, not excluded, so one added later does not wait until
+ * someone checks its encoder. */
+#define STREAM_SD_RING_TAIL_MAX 511U
+static inline bool Streaming_SdWaits(StreamingInterface active,
+                                     StreamingEncoding encoding,
+                                     bool dioLogged, size_t sdCap,
+                                     size_t encoderBuffer) {
+    const bool backlogSafe = !dioLogged &&
+            (Streaming_EncodingIsCsv(encoding) ||
+             (encoding == Streaming_ProtoBuffer));
+    return (active == StreamingInterface_SD) && backlogSafe &&
+           (sdCap >= encoderBuffer + STREAM_SD_RING_TAIL_MAX);
+}
+
+/* #1526: does SD get this packet? In a session that waits, yes whenever the SD
+ * side accepts data, however full its ring is: the write below then waits for
+ * room. Otherwise only when there is room. */
+static inline bool Streaming_SdTakesPacket(bool waits, bool accepting,
+                                           size_t freeBytes) {
+    return accepting && (waits || (freeBytes >= 128u));
+}
+
+/* #1526: may the encoder keep waiting for room in the SD ring?
+ *
+ * Not once SD stops accepting: card gone, file not opened, session ended. A
+ * file change does accept (IsWriteReady would be false there).
+ *
+ * And not once the digital queue is nearly full. Streaming_SdWaits keeps
+ * every session with the digital port on out of the wait, and the queue stays
+ * empty while the port is off, so this is a backstop for a session that
+ * reaches here otherwise: the queue holds 256 samples, and losing digital
+ * samples alone would put wrong pairs in a CSV file. The 64 left are the
+ * ticks that can arrive between two checks, 1 ms apart, plus one encode:
+ * 10 ms at 6227 Hz. */
+#define STREAM_SD_WAIT_DIO_LIMIT  (MAX_DIO_SAMPLE_COUNT - 64)
+static bool gSdWriteWaited = false;  /* streaming task only */
+static void Streaming_NoteSdWaitLossLive(void);
+static bool Streaming_SdWaitTransportDead(void);
+static bool Streaming_SdMayWait(void) {
+    gSdWriteWaited = true;  /* asked only once the quick attempts have failed */
+    /* Samples lost while the encoder waits are SD's loss: show it now, not
+     * only once the write returns (STAT:QUES read during a stall). */
+    Streaming_NoteSdWaitLossLive();
+    /* The wait must not hide a dead transport from the #397 auto-stop: a file
+     * change still accepts data, but one that never finishes is a dead card. */
+    if (Streaming_SdWaitTransportDead()) {
+        return false;
+    }
+    return sd_card_manager_IsBufferAccepting() &&
+           (DIOSampleList_Size(NULL) < (size_t)STREAM_SD_WAIT_DIO_LIMIT);
+}
+
 /* #486 — distinguish "shutdown-initiated abort" from "true 10 s output
  * timeout" in the caller.  Pass-3 used `==0` for both and disambiguated
  * with an IsEnabled re-read at the call site; pass-5 Qodo /improve
@@ -2113,7 +2183,8 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
  *                     failure that bumps drop counters.  #1021 widened the
  *                     causes it covers from "the interface did not drain in
  *                     10 s" to that OR "the packet is larger than the ring,
- *                     so no drain could ever help"; both mean "give up and
+ *                     so no drain could ever help", and #1526 added "mayWait
+ *                     said no"; all mean "give up and
  *                     count the drop", which is all any caller does with it.)
  *   STOPPED = SIZE_MAX  (impossible-to-write count — explicit
  *                     stop-abort, no counter bumps, no log)
@@ -2143,9 +2214,28 @@ static size_t Streaming_RingCapacity(uint32_t poolSize, size_t observedFree) {
     return (observedFree > (size_t)poolSize) ? observedFree : (size_t)poolSize;
 }
 
+/* #1526: asked before every further wait; NULL = wait up to the full 10 s. */
+typedef bool (*StreamMayWaitFn)(void);
+
+/* Is the wait over? Sets *result when it is. mayWait is asked BEFORE IsEnabled
+ * is read: a STOP clears IsEnabled first and ends the SD session after it, so
+ * in this order the stop is never reported as a lost packet. */
+static bool Streaming_WaitIsOver(const StreamingRuntimeConfig *cfg,
+                                 StreamMayWaitFn mayWait, size_t *result) {
+    const bool refused = (mayWait != NULL) && !mayWait();
+    if (cfg && !cfg->IsEnabled) {
+        *result = STREAM_WRITE_RETURN_STOPPED;
+        return true;
+    }
+    *result = STREAM_WRITE_RETURN_TIMEOUT;
+    return refused;
+}
+
 static size_t Streaming_WriteWithRetry(StreamWriteFn writeFn,
                                         const uint8_t* buf, size_t len,
-                                        size_t ringCapacity) {
+                                        size_t ringCapacity,
+                                        StreamMayWaitFn mayWait) {
+    size_t result = STREAM_WRITE_RETURN_TIMEOUT;
     /* Cache the runtime config pointer locally so all phases use a
      * consistent NULL-checked view (Qodo pass-3 /improve). */
     StreamingRuntimeConfig *cfg = gpRuntimeConfigStream;
@@ -2198,7 +2288,7 @@ static size_t Streaming_WriteWithRetry(StreamWriteFn writeFn,
      * would succeed safely.  Lost output bytes are correct semantics
      * here — the user asked to stop, those bytes are stale by the
      * time the next stream starts. */
-    if (cfg && !cfg->IsEnabled) return STREAM_WRITE_RETURN_STOPPED;
+    if (Streaming_WaitIsOver(cfg, mayWait, &result)) return result;
 
     // Phase 2: short sleeps — let lower-priority output tasks drain.
     // taskYIELD() only reschedules within the same priority; encoder at 6
@@ -2207,17 +2297,20 @@ static size_t Streaming_WriteWithRetry(StreamWriteFn writeFn,
     for (int i = 0; i < 50; i++) {
         vTaskDelay(1);
         if (writeFn((const char*)buf, len) == len) return len;
-        if (cfg && !cfg->IsEnabled) return STREAM_WRITE_RETURN_STOPPED;
+        if (Streaming_WaitIsOver(cfg, mayWait, &result)) return result;
     }
 
     // Phase 3: tick-based backoff — 1ms sleeps, up to 10s timeout.
     // If we reach here, the output is overwhelmed. Block the encoder
     // so backpressure propagates to sample drops (the only acceptable loss).
-    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(STREAM_WRITE_TIMEOUT_MS);
-    while (xTaskGetTickCount() < deadline) {
+    /* Elapsed-time form: `now < start + timeout` fails at once when the sum
+     * wraps (TickType_t is 32-bit, ~49.7 days at 1 kHz). */
+    const TickType_t phase3Start = xTaskGetTickCount();
+    while ((TickType_t)(xTaskGetTickCount() - phase3Start) <
+           pdMS_TO_TICKS(STREAM_WRITE_TIMEOUT_MS)) {
         vTaskDelay(1);
         if (writeFn((const char*)buf, len) == len) return len;
-        if (cfg && !cfg->IsEnabled) return STREAM_WRITE_RETURN_STOPPED;
+        if (Streaming_WaitIsOver(cfg, mayWait, &result)) return result;
     }
 
     LOG_E("Output write timeout (%u ms, %u bytes) - interface dead",
@@ -2685,6 +2778,14 @@ static void Streaming_Start(void) {
     }
 }
 
+/* #1526 r7: how long a transport has been down. The trackers use 0 for
+ * "up", so one marked down at tick 0 stores 1, one tick ahead of now; plain
+ * now - since then reads that first tick as ~49 days and ends the session at
+ * once. Count it as 0 instead. Every other tick is exact or one tick short. */
+static TickType_t Streaming_DownTicks(TickType_t since, TickType_t now) {
+    return ((since == 1U) && (now == 0U)) ? 0U : (TickType_t)(now - since);
+}
+
 /*!
  * #397 Self-heal: check the health of every transport selected by
  * ActiveInterface.  Returns true if every configured transport has been
@@ -2718,7 +2819,7 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 // Use 1 as "armed" sentinel to disambiguate from 0=healthy.
                 gTransportDownSinceUsb = (now == 0) ? 1 : now;
             }
-            usbDead = ((now - gTransportDownSinceUsb) >= graceTicks);
+            usbDead = (Streaming_DownTicks(gTransportDownSinceUsb, now) >= graceTicks);
         }
     } else {
         gTransportDownSinceUsb = 0;
@@ -2742,7 +2843,7 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
             if (gTransportDownSinceWifi == 0) {
                 gTransportDownSinceWifi = (now == 0) ? 1 : now;
             }
-            wifiDead = ((now - gTransportDownSinceWifi) >= graceTicks);
+            wifiDead = (Streaming_DownTicks(gTransportDownSinceWifi, now) >= graceTicks);
         }
     } else {
         gTransportDownSinceWifi = 0;
@@ -2758,7 +2859,7 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
             if (gTransportDownSinceSd == 0) {
                 gTransportDownSinceSd = (now == 0) ? 1 : now;
             }
-            sdDead = ((now - gTransportDownSinceSd) >= graceTicks);
+            sdDead = (Streaming_DownTicks(gTransportDownSinceSd, now) >= graceTicks);
         }
     } else {
         gTransportDownSinceSd = 0;
@@ -2840,6 +2941,76 @@ static void Streaming_CountSdDrop(size_t packetSize) {
     }
     gQuesBits |= QUES_BIT_SD_OVERFLOW;
     taskEXIT_CRITICAL();
+}
+
+/* #1526: what Streaming_NoteSdWait remembers from the previous SD write:
+ * queueDroppedSamples then, and whether and how long that write waited.
+ * Written only under a critical section, by Streaming_NoteSdWait and by
+ * Streaming_ClearStats (which zeroes it with the counter), and zeroed at boot. */
+static struct {
+    uint32_t lostSeen;
+    bool waitedBefore;
+    TickType_t ticksBefore;
+} gSdWaitNote = {0U, false, 0U};
+
+/**
+ * #1526: called after every write of a session that records to SD alone, with
+ * how long the write waited. While the encoder waits for the card the samples
+ * pile up behind it, so a stall longer than the queue shows up as queue loss
+ * and not in SdDroppedBytes. Give it SD's QUES bit and a log line too.
+ *
+ * Counts from the previous write, not from the start of this wait: the queue
+ * is still full just after a wait, so the loss can land between two writes.
+ * Hence also the previous write's wait. gSdWaitNote is zeroed with the
+ * counter, in Streaming_ClearStats' critical section, and read and updated
+ * here under the same lock, so a clear between two writes is never mistaken
+ * for "nothing lost".
+ */
+static void Streaming_NoteSdWait(TickType_t ticks) {
+    const bool waited = gSdWriteWaited;
+    bool blamed;
+    uint32_t lost;
+    TickType_t longest;
+    taskENTER_CRITICAL();
+    blamed = waited || gSdWaitNote.waitedBefore;
+    lost = gStreamStats.queueDroppedSamples - gSdWaitNote.lostSeen;
+    longest = (ticks > gSdWaitNote.ticksBefore) ? ticks : gSdWaitNote.ticksBefore;
+    gSdWaitNote.lostSeen = gStreamStats.queueDroppedSamples;
+    gSdWaitNote.waitedBefore = waited;
+    gSdWaitNote.ticksBefore = ticks;
+    /* The bit is set under the SAME lock as the snapshot: a STATS:CLEar
+     * between two critical sections would otherwise be followed by a bit
+     * for loss the clear had already erased. */
+    if ((lost != 0U) && blamed) {
+        gQuesBits |= QUES_BIT_SD_OVERFLOW;
+    }
+    taskEXIT_CRITICAL();
+    gSdWriteWaited = false;
+    if ((lost == 0U) || !blamed) {
+        return;
+    }
+    LOG_E_SESSION(LOG_SESSION_SD_WAIT_LOSS,
+        "Streaming: SD card too slow (write waited %u ms), sample queue full, %u samples lost so far",
+        (unsigned)pdTICKS_TO_MS(longest), (unsigned)lost);
+}
+
+/* #1526: during a wait, any sample lost since the last write is SD's loss;
+ * set its QUES bit at once. Same lock and same snapshot as
+ * Streaming_NoteSdWait, which a clear zeroes with the counter. */
+static void Streaming_NoteSdWaitLossLive(void) {
+    taskENTER_CRITICAL();
+    if (gStreamStats.queueDroppedSamples != gSdWaitNote.lostSeen) {
+        gQuesBits |= QUES_BIT_SD_OVERFLOW;
+    }
+    taskEXIT_CRITICAL();
+}
+
+/* #1526: the #397 check, run from inside an SD wait. True once every
+ * configured transport has been down past the grace window; the loop's own
+ * check then auto-stops the session on its next pass. */
+static bool Streaming_SdWaitTransportDead(void) {
+    StreamingRuntimeConfig *cfg = gpRuntimeConfigStream;
+    return (cfg != NULL) && Streaming_AllConfiguredTransportsDead(cfg);
 }
 
 /**
@@ -3515,6 +3686,7 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gSdHeaderValid = false;
     gSdFirstFileHeaderPending = false;
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
+    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));  // #1526: zeroed with the counter
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018
@@ -3972,6 +4144,7 @@ void Streaming_ClearStats(void) {
     // for the duration of the clear.
     taskENTER_CRITICAL();
     memset((void*)&gStreamStats, 0, sizeof(gStreamStats));
+    memset(&gSdWaitNote, 0, sizeof(gSdWaitNote));  // #1526: zeroed with the counter
     Streaming_EpochHorizonResetIfIdle();  // #1390: idle clears never alias
     gStatsEpoch++;  // #1390: samples queued before this belong to the cleared stats
     if (gStatsEpoch == gOldestLiveEpoch) {
@@ -4347,9 +4520,17 @@ void streaming_Task(void) {
          * open, not pushed through this buffer, so the rotation no longer
          * resets the buffer at all and whatever is still in it simply becomes
          * the new file's first data. */
-        sdSize = sd_card_manager_IsBufferAccepting()
-               ? sd_card_manager_GetWriteBuffFreeSize()
-               : 0;
+        const bool sdAccepting = sd_card_manager_IsBufferAccepting();
+        sdSize = sdAccepting ? sd_card_manager_GetWriteBuffFreeSize() : 0;
+        /* #1526: the session's encoding and digital port do not change while
+         * it runs (both are refused during a session), nor do the ring sizes
+         * (SYSTem:MEMory:* is refused while streaming). */
+        const bool sdWaits = Streaming_SdWaits(
+                pRunTimeStreamConf->ActiveInterface,
+                pRunTimeStreamConf->Encoding, gChannelMappingDio,
+                Streaming_RingCapacity(StreamingBufferPool_SdCircularSize(),
+                                       sdSize),
+                (size_t)bufferSize);
 
         /* #824: the per-file SD header no longer travels through the SD
          * circular buffer. The SD task now writes it straight into each new
@@ -4405,7 +4586,7 @@ void streaming_Task(void) {
         switch (pRunTimeStreamConf->ActiveInterface) {
             case StreamingInterface_SD:
             case StreamingInterface_UsbAndSd:
-                hasSD = (sdSize >= 128);
+                hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);
                 break;
             default:
                 hasSD = false;
@@ -4414,13 +4595,15 @@ void streaming_Task(void) {
 
         // Override: If SD card logging is explicitly enabled, automatically enable SD output
         // Only allow USB+SD (not WiFi+SD, as they share the SPI bus)
-        sd_card_manager_settings_t* pSDCardSettings =
+        /* Read only. Const also keeps cppcheck's constVariablePointer from
+         * depending on how much else this function holds (#1526 r6). */
+        const sd_card_manager_settings_t* pSDCardSettings =
             BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
         if (pSDCardSettings && pSDCardSettings->enable &&
             pSDCardSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
             // Only enable SD if we're not streaming to WiFi (SPI bus conflict)
             if (pRunTimeStreamConf->ActiveInterface != StreamingInterface_WiFi) {
-                hasSD = (sdSize >= 128);
+                hasSD = Streaming_SdTakesPacket(sdWaits, sdAccepting, sdSize);
             }
         }
 
@@ -4841,7 +5024,7 @@ void streaming_Task(void) {
                 // With SD recording too (UsbAndSd, or USB with SD logging on,
                 // #1425) USB takes the per-output no-retry drop below.
                 size_t usbWr = Streaming_WriteWithRetry(
-                    Streaming_UsbWrite, buffer, packetSize, usbCap);
+                    Streaming_UsbWrite, buffer, packetSize, usbCap, NULL);
                 if (usbWr == STREAM_WRITE_RETURN_TIMEOUT) {
                     pktFate = PKT_FATE_DROPPED;
                     bool pastGrace = Streaming_PastStartupGrace();
@@ -4901,7 +5084,8 @@ void streaming_Task(void) {
                 // streaming was stopped mid-retry, so STR:START quiescence isn't
                 // blocked.
                 size_t wifiWr = Streaming_WriteWithRetry(
-                    wifi_manager_WriteToBuffer, buffer, packetSize, wifiCap);
+                    wifi_manager_WriteToBuffer, buffer, packetSize, wifiCap,
+                    NULL);
                 if (wifiWr == STREAM_WRITE_RETURN_TIMEOUT) {
                     pktFate = PKT_FATE_DROPPED;
                     bool pastGrace = Streaming_PastStartupGrace();
@@ -4934,7 +5118,7 @@ void streaming_Task(void) {
                      * USB+SD writes without the UsbAndSd enum value (Qodo
                      * pass-1 catch on PR #536).
                      * Saturation is already shed by the per-iteration
-                     * hasSD = (sdSize >= 128) gate above (HW-verified: USB
+                     * Streaming_SdTakesPacket gate above (HW-verified: USB
                      * holds 100% of target at 2x SD over-rate while SD
                      * drops).  The remaining hazard is a HARD-STALLED card
                      * with the circular buffer stuck at partial fill —
@@ -4963,16 +5147,18 @@ void streaming_Task(void) {
                         }
                     }
                 } else {
+                    const TickType_t waitStart = xTaskGetTickCount();
                     size_t wr = Streaming_WriteWithRetry(
                         sd_card_manager_WriteToBuffer, buffer, packetSize,
-                        sdCap);
+                        sdCap, sdWaits ? Streaming_SdMayWait : NULL);
+                    Streaming_NoteSdWait(xTaskGetTickCount() - waitStart);
                     if (wr == STREAM_WRITE_RETURN_TIMEOUT) {
-                        /* True 10 s interface-dead timeout (pass-5 Qodo
-                         * refinement): bump drop counters + QUES bit + log. */
+                        /* Gave up (pass-5 Qodo refinement): bump drop counters
+                         * + QUES bit + log. */
                         pktFate = PKT_FATE_DROPPED;
                         Streaming_CountSdDrop(packetSize);
                         LOG_E_SESSION(LOG_SESSION_SD_DROP,
-                            "Streaming: SD write gave up - interface dead (10 s) or packet larger than the SD ring (#1021)");
+                            "Streaming: SD packet dropped - SD not accepting, digital queue nearly full, 10 s up, or packet > SD ring");
                     }
                     else if (wr == packetSize) {
                         pktFate = PKT_FATE_WRITTEN;
@@ -4988,7 +5174,8 @@ void streaming_Task(void) {
             // (preventing queueOverflowSamples from rising further), but
             // when an output buffer is too full (< 128 bytes free), the
             // encoded packet is silently discarded.  Count these drops so
-            // SYST:STR:STATS? is accurate.
+            // SYST:STR:STATS? is accurate. Recording to SD alone gets here
+            // only when SD is not accepting data (#1526).
             {
                 /* #691: the override term is the session LATCH, not the SD
                  * manager's live mode. Reading the live mode made this
