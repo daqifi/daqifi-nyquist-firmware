@@ -38,7 +38,7 @@
 typedef uint32_t TickType_t;
 typedef struct { bool IsEnabled; StreamingInterface ActiveInterface; int Encoding; }
         StreamingRuntimeConfig;
-typedef struct { int DIOSamples; } tBoardData;
+typedef struct { int unused; } tBoardData;
 typedef struct { uint32_t Size; uint32_t Data[8]; } NanopbFlagsArray;
 enum { Streaming_ProtoBuffer, Streaming_Json };
 enum { DaqifiOutMessage_msg_time_stamp_tag, DaqifiOutMessage_analog_in_data_tag,
@@ -118,7 +118,9 @@ static bool     gStopInEncoder;
 static uint32_t gPackSize, gPackLeft;
 static size_t   gMaxRoom;
 static bool AInSampleList_IsEmpty(void)        { return gNext >= gMsgs && gPackLeft == 0; }
-static bool DIOSampleList_IsEmpty(int *unused) { (void)unused; return true; }
+/* #1570: the digital sample rides in the set; the tag choice is all this
+ * loop does with the flag, and the batching under test does not depend on it. */
+static bool Streaming_DioInSet(void)           { return false; }
 static size_t encode(uint8_t *out, size_t room)
 {
     if (room > gMaxRoom) gMaxRoom = room;

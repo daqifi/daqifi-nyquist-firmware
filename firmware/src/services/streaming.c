@@ -734,14 +734,6 @@ static volatile uint8_t gStatsEpoch = 0u;
 /* #1570: this session's sets carry a digital slot (Streaming_DioInSet). */
 static volatile bool gDioInSet = false;
 
-bool Streaming_SessionWantsDio(void) {
-    /* The PIPELINE benchmark never samples the digital port (the deferred
-     * task skips the whole trigger block), so its sets carry no slot. Both
-     * inputs are refused while a stream runs, so this is fixed per session. */
-    const bool* pEn = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
-    return pEn != NULL && *pEn && gBenchmarkMode != BENCHMARK_PIPELINE;
-}
-
 void Streaming_SetDioInSet(bool on) {
     gDioInSet = on;
 }
@@ -1053,7 +1045,7 @@ bool Streaming_GetChannelMappingDio(void) {
  * mode read here is the one the session runs in. It is NOT frozen at the
  * mapping build: that setter takes no start claim, so it can still change in
  * START's pre-arm window, and a value taken at build time could be stale. */
-static bool Streaming_SessionLogsDio(void) {
+bool Streaming_SessionLogsDio(void) {
     return Streaming_GetChannelMappingDio() &&
            (gBenchmarkMode != BENCHMARK_PIPELINE);
 }
@@ -4282,7 +4274,6 @@ void streaming_Task(void) {
      * write block below. */
     bool hasSD = false;
     bool AINDataAvailable;
-    bool DIODataAvailable;
     size_t packetSize=0;    
     tBoardData * pBoardData = BoardData_Get(
             BOARDDATA_ALL_DATA,
@@ -4365,11 +4356,11 @@ void streaming_Task(void) {
             goto iter_done;
         }
 
+        /* #1570: a digital sample is only ever inside a queued set, so the
+         * analog queue is the only one there is to look at. */
         AINDataAvailable = !AInSampleList_IsEmpty();
-        /* #1570: a digital sample is only ever inside a queued set. */
-        DIODataAvailable = AINDataAvailable && Streaming_DioInSet();
 
-        if (!AINDataAvailable && !DIODataAvailable) {
+        if (!AINDataAvailable) {
             goto iter_done;
         }
 
@@ -4612,9 +4603,7 @@ void streaming_Task(void) {
          * abandoned it: see the booking just before DioProbe_PulseEnd(9). */
         uint8_t pktFate = PKT_FATE_NONE;
         for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
-            bool ainNow = !AInSampleList_IsEmpty();
-            bool dioNow = ainNow && Streaming_DioInSet();   /* #1570 */
-            if (!ainNow && !dioNow) {
+            if (AInSampleList_IsEmpty()) {
                 break;                       // queue drained — normal batch end
             }
             uint8_t *encPtr = (uint8_t *) buffer + packetSize;
@@ -4723,11 +4712,12 @@ void streaming_Task(void) {
                 }
             }
 
+            /* #1570: each set carries its tick's digital sample when the
+             * session has the port on. */
+            const bool dioNow = Streaming_DioInSet();
             nanopbFlag.Size = 0;
             nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_msg_time_stamp_tag;
-            if (ainNow) {
-                nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_analog_in_data_tag;
-            }
+            nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_analog_in_data_tag;
             if (dioNow) {
                 nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_digital_data_tag;
                 nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_digital_port_dir_tag;

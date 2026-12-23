@@ -1477,15 +1477,14 @@ void Streaming_ReportEncoderSampleLoss(uint32_t samples);
 uint8_t Streaming_StatsEpoch(void);
 
 /**
- * #1570: whether this session's sets carry the tick's digital sample in a
- * slot after the analog values (AInSample_DioSlot). Set at stream start, with
- * the pool stride, from the digital port's global enable, which cannot change
- * while a stream runs (Streaming_BeginConfigChange refuses it). Every reader
- * of the digital sample -- the producer and all three encoders -- reads this,
- * never the live enable, so a set is always read with the layout it was
- * allocated with.
+ * #1377/#1570: whether this session logs the digital port: the enable frozen
+ * by the last Streaming_BuildChannelMapping, and not a PIPELINE benchmark
+ * (that mode never samples the port). The SD header's digital_port_logged and
+ * the stream-start choice of set layout (Streaming_SetDioInSet) both come from
+ * here, so a file says the port is logged exactly when its sets carry it.
+ * Every start path builds the mapping before it sizes the pool.
  */
-bool Streaming_SessionWantsDio(void);
+bool Streaming_SessionLogsDio(void);
 void Streaming_SetDioInSet(bool on);
 bool Streaming_DioInSet(void);
 

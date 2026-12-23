@@ -9851,7 +9851,7 @@ check-1547-pwm-off-mutants: check_1547_mutants.py gen_1547_pwm_off.py test_1547_
 	@CC="$(CC)" python3 check_1547_mutants.py
 
 .PHONY: check-1377-dio-wiring
-check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
+check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c ../../firmware/src/services/SCPI/SCPIInterface.c $(DIO1377_ENC) $(RECIPES)
 	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
 	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
 	@python3 check_1377_dio_wiring.py

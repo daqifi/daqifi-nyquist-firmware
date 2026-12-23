@@ -24,11 +24,14 @@ streaming.c:
       `Streaming_GetChannelMappingDio() && (gBenchmarkMode != BENCHMARK_PIPELINE)`
       -- the frozen enable, and not a PIPELINE benchmark (audit r1: that mode
       never samples DIO) -- and reads no live DIO config.
-  (g) The coupling (f) depends on: DIO_StreamingTrigger is called exactly
-      once in the file, and that call is inside the block of
-      `if (gBenchmarkMode != BENCHMARK_PIPELINE) {`. Move the trigger out of
-      that block, or change the block's condition, and (f) no longer
-      describes what is logged, so this goes red.
+  (g) The coupling (f) depends on (#1570): the port is sampled INTO the set
+      only under `if (Streaming_DioInSet()) {` (that block calls
+      DIO_StreamingSample and writes AInSample_DioSlot, and nothing else in the
+      file writes the slot); the only other DIO_StreamingSample call is inside
+      the block of `if (gBenchmarkMode != BENCHMARK_PIPELINE) {`; and in
+      SCPIInterface.c every Streaming_SetDioInSet call passes a variable that
+      was assigned `Streaming_SessionLogsDio()`. So the header's flag and the
+      set layout come from one predicate.
   (d) fields_sd_metadata lists DaqifiOutMessage_digital_port_logged_tag, and
       its .Size equals the number of tags it lists (a tag past .Size is never
       encoded).
@@ -48,6 +51,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 STREAMING = os.path.join(HERE, '../../firmware/src/services/streaming.c')
 ENCODER = os.path.join(HERE, '../../firmware/src/services/DaqifiPB/NanoPB_Encoder.c')
+SCPI = os.path.join(HERE, '../../firmware/src/services/SCPI/SCPIInterface.c')
 
 
 def strip_comments(text):
@@ -123,7 +127,7 @@ def check_streaming(src):
             fails.append('(c) Streaming_BuildSdFileHeader does not pass '
                          '&fields_sd_metadata and &session to Nanopb_EncodeSdHeader')
 
-    logs = body_of(src, r'\bstatic\s+bool\s+Streaming_SessionLogsDio\s*\(\s*void\s*\)')
+    logs = body_of(src, r'\b(?:static\s+)?bool\s+Streaming_SessionLogsDio\s*\(\s*void\s*\)')
     if logs is None:
         fails.append('(f) Streaming_SessionLogsDio definition not found '
                      '(NOT EVALUATED)')
@@ -135,26 +139,48 @@ def check_streaming(src):
                      'BENCHMARK_PIPELINE);` -- a PIPELINE session never samples '
                      'DIO, so the header must say false there')
 
-    trig = [mm.start() for mm in re.finditer(r'\bDIO_StreamingTrigger\s*\(', src)]
+    def block_end(src, opened):
+        depth, i = 1, opened
+        while i < len(src) and depth:
+            depth += {'{': 1, '}': -1}.get(src[i], 0)
+            i += 1
+        return i
+
+    calls = [mm.start() for mm in re.finditer(r'\bDIO_StreamingSample\s*\(', src)]
+    slots = [mm.start() for mm in re.finditer(r'\*\s*AInSample_DioSlot\s*\([^;]*\)\s*=(?!=)', src)]
+    inset = [mm for mm in re.finditer(r'if\s*\(\s*Streaming_DioInSet\s*\(\s*\)\s*\)\s*\{', src)]
     gate = re.search(r'if\s*\(\s*gBenchmarkMode\s*!=\s*BENCHMARK_PIPELINE\s*\)\s*\{',
                      src)
-    if len(trig) != 1:
-        fails.append(f'(g) DIO_StreamingTrigger is called {len(trig)}x in '
-                     'streaming.c, expected 1')
+    def inside(pos, mm):
+        return mm.end() <= pos < block_end(src, mm.end())
+    if len(calls) != 2:
+        fails.append(f'(g) DIO_StreamingSample is called {len(calls)}x in '
+                     'streaming.c, expected 2 (into the set, and the fallback)')
+    elif len(slots) != 1:
+        fails.append(f'(g) the set\'s digital slot is written {len(slots)}x, '
+                     'expected 1')
     elif not gate:
         fails.append('(g) the `if (gBenchmarkMode != BENCHMARK_PIPELINE) {` '
                      'block is gone -- Streaming_SessionLogsDio no longer '
                      'mirrors when DIO is sampled')
     else:
-        depth, i = 1, gate.end()
-        while i < len(src) and depth:
-            depth += {'{': 1, '}': -1}.get(src[i], 0)
-            i += 1
-        if not gate.end() <= trig[0] < i:
-            fails.append('(g) DIO_StreamingTrigger is outside the `if '
-                         '(gBenchmarkMode != BENCHMARK_PIPELINE)` block -- '
-                         'Streaming_SessionLogsDio would say false for a '
-                         'PIPELINE session that DOES log DIO')
+        setblk = [mm for mm in inset if inside(slots[0], mm)]
+        if not setblk:
+            fails.append('(g) the digital slot is written outside an `if '
+                         '(Streaming_DioInSet()) {` block -- a set without '
+                         'the slot would be written past its values')
+        else:
+            first = [c for c in calls if inside(c, setblk[0])]
+            rest = [c for c in calls if not inside(c, setblk[0])]
+            if len(first) != 1 or len(rest) != 1:
+                fails.append('(g) exactly one DIO_StreamingSample must be in '
+                             'the Streaming_DioInSet() block that writes the '
+                             f'slot (found {len(first)})')
+            elif not inside(rest[0], gate):
+                fails.append('(g) the fallback DIO_StreamingSample is outside '
+                             'the `if (gBenchmarkMode != BENCHMARK_PIPELINE)` '
+                             'block -- Streaming_SessionLogsDio would say false '
+                             'for a PIPELINE session that DOES sample DIO')
 
     m = re.search(r'NanopbFlagsArray\s+fields_sd_metadata\s*=\s*\{\s*'
                   r'\.Size\s*=\s*(\d+)\s*,\s*\.Data\s*=\s*\{([^}]*)\}', src)
@@ -188,9 +214,25 @@ def check_encoder(src):
     return []
 
 
-def checks(stream_raw, enc_raw):
+def check_scpi(src):
+    sets = re.findall(r'\bStreaming_SetDioInSet\s*\(\s*(\w+)\s*\)\s*;', src)
+    if not sets:
+        return ['(g) no Streaming_SetDioInSet call in SCPIInterface.c '
+                '(NOT EVALUATED)']
+    fails = []
+    for v in set(sets):
+        srcs = re.findall(r'\b' + v + r'\s*=\s*([^;]+);', src)
+        if not srcs or any(x.strip() != 'Streaming_SessionLogsDio()' for x in srcs):
+            fails.append(f'(g) Streaming_SetDioInSet({v}) takes a value '
+                         f'assigned from {[x.strip() for x in srcs]}, expected '
+                         "only ['Streaming_SessionLogsDio()']")
+    return fails
+
+
+def checks(stream_raw, enc_raw, scpi_raw):
     return (check_streaming(strip_comments(stream_raw))
-            + check_encoder(strip_comments(enc_raw)))
+            + check_encoder(strip_comments(enc_raw))
+            + check_scpi(strip_comments(scpi_raw)))
 
 
 S_MUTANTS = [
@@ -211,13 +253,26 @@ S_MUTANTS = [
     ('the PIPELINE term is inverted',
      '           (gBenchmarkMode != BENCHMARK_PIPELINE);\n',
      '           (gBenchmarkMode == BENCHMARK_PIPELINE);\n'),
-    ('DIO_StreamingTrigger moves out of the PIPELINE skip block',
-     '                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,\n'
-     '                                     tickStamp);\n'
+    ('the fallback DIO_StreamingSample leaves the PIPELINE skip block',
+     '                if (!dioSampled) {\n'
+     '                    DIO_StreamingSample(&pBoardData->DIOLatest);\n'
+     '                }\n'
      '                DioProbe_PulseEnd(4);\n            }\n',
      '                DioProbe_PulseEnd(4);\n            }\n'
-     '            DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,\n'
-     '                                 tickStamp);\n'),
+     '            if (!dioSampled) {\n'
+     '                DIO_StreamingSample(&pBoardData->DIOLatest);\n'
+     '            }\n'),
+    ('the slot is written whatever the session layout',
+     '            if (Streaming_DioInSet()) {\n'
+     '                DIO_StreamingSample(&pBoardData->DIOLatest);\n'
+     '                dioSampled = true;\n'
+     '                *AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(\n'
+     '                        pBoardData->DIOLatest.Mask, pBoardData->DIOLatest.Values);\n'
+     '            }\n',
+     '            DIO_StreamingSample(&pBoardData->DIOLatest);\n'
+     '            dioSampled = true;\n'
+     '            *AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(\n'
+     '                    pBoardData->DIOLatest.Mask, pBoardData->DIOLatest.Values);\n'),
     ('the mapping build never freezes the flag',
      '    gChannelMappingDio = *pDioGlobalEnable;\n', ''),
     ('the mapping build freezes a constant',
@@ -229,6 +284,17 @@ S_MUTANTS = [
      '        DaqifiOutMessage_digital_port_logged_tag,\n', ''),
     ('.Size is not bumped, so tag 77 is never encoded',
      '    .Size = 8,\n', '    .Size = 7,\n'),
+]
+C_MUTANTS = [
+    ('a start path sizes the sets from the live enable',
+     '        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */\n'
+     '        MemoryConfig* mc = ',
+     '        const bool dioInSet = *(bool*)BoardRunTimeConfig_Get(\n'
+     '                BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);\n'
+     '        MemoryConfig* mc = '),
+    ('a start path sets the flag from a constant',
+     '        Streaming_SetDioInSet(dioInSet);\n\n',
+     '        Streaming_SetDioInSet(true);\n\n'),
 ]
 E_MUTANTS = [
     ('the encoder case is dropped',
@@ -247,16 +313,17 @@ def read(path):
 
 
 def main():
-    s_raw, e_raw = read(STREAMING), read(ENCODER)
+    s_raw, e_raw, c_raw = read(STREAMING), read(ENCODER), read(SCPI)
     if sys.argv[1:] == ['--self-test']:
-        base = checks(s_raw, e_raw)
+        base = checks(s_raw, e_raw, c_raw)
         if base:
             print('SELF-TEST: the unmutated source already fails:', *base,
                   sep='\n  ')
             return 1
         bad = 0
-        for which, muts in (('s', S_MUTANTS), ('e', E_MUTANTS)):
-            raw = s_raw if which == 's' else e_raw
+        for which, muts in (('s', S_MUTANTS), ('e', E_MUTANTS),
+                            ('c', C_MUTANTS)):
+            raw = {'s': s_raw, 'e': e_raw, 'c': c_raw}[which]
             for name, old, new in muts:
                 if raw.count(old) != 1:
                     print(f'SELF-TEST: mutant "{name}": anchor found '
@@ -264,23 +331,23 @@ def main():
                     bad += 1
                     continue
                 mut = raw.replace(old, new)
-                got = (checks(mut, e_raw) if which == 's'
-                       else checks(s_raw, mut))
+                got = checks(*(mut if w == which else r for w, r in
+                               (('s', s_raw), ('e', e_raw), ('c', c_raw))))
                 if not got:
                     print(f'SELF-TEST: mutant "{name}" SURVIVED')
                     bad += 1
-        total = len(S_MUTANTS) + len(E_MUTANTS)
+        total = len(S_MUTANTS) + len(E_MUTANTS) + len(C_MUTANTS)
         print(f'check_1377_dio_wiring self-test: {total - bad}/{total} '
               'mutants killed')
         return 1 if bad else 0
     if sys.argv[1:]:
         print(__doc__)
         return 2
-    fails = checks(s_raw, e_raw)
+    fails = checks(s_raw, e_raw, c_raw)
     for f in fails:
         print('ERROR: #1377 --', f)
     if not fails:
-        print('check_1377_dio_wiring: OK (7 wiring checks)')
+        print('check_1377_dio_wiring: OK (8 wiring checks)')
     return 1 if fails else 0
 
 

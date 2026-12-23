@@ -3253,9 +3253,8 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
         uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
-        const bool dioInSet = Streaming_SessionWantsDio();   /* #1570 */
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
-        Streaming_SetDioInSet(dioInSet);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
@@ -3267,6 +3266,9 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
             SCPI_ExecutionError(context, "SYST:STR:THR: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
     }
 
     // Set frequency and start
@@ -4599,9 +4601,8 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         basis.mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
         uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
-        const bool dioInSet = Streaming_SessionWantsDio();   /* #1570 */
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
-        Streaming_SetDioInSet(dioInSet);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
@@ -4610,6 +4611,9 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
     }
 
     /* #1492: from here to the restore below no stream byte reaches any client
@@ -7004,9 +7008,8 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
     {
         const AInChannelMapping* chMapping = Streaming_GetChannelMapping();
         uint8_t enabledChannels = chMapping->count;
-        const bool dioInSet = Streaming_SessionWantsDio();   /* #1570 */
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mc = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
-        Streaming_SetDioInSet(dioInSet);
         if (!PrepareStreamingBuffers(mc->samplePoolCount,
                                      AInSampleList_StreamElementSize(enabledChannels, dioInSet),
                                      false)) {
@@ -7033,6 +7036,9 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
              * SCPI_StartFailedAfterStop() at r4, with its twelve siblings. */
             return SCPI_StartFailedAfterStop();
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
 
         /* #851: THE SD arm. Singular now -- START used to arm once before the
          * stop and again here, and the first of those is what let the outgoing
