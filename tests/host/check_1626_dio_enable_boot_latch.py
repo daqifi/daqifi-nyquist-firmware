@@ -66,9 +66,10 @@ def read(key):
 SPLICE = re.compile(r'\\[ \t\f\v]*\n')
 C_SOURCES = ('pins', 'table', 'plib_c', 'plib_h', 'btl')
 COMMENT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
-# A trigraph `??/` is a backslash in a standard-conforming -std mode; the
-# project builds in GCC's GNU default, where it is not. Either way the reading
-# would depend on a build flag, so GPIO_Initialize may not contain one.
+# Trigraphs (`??/` is a backslash, `??=` a #) are replaced only in a
+# standard-conforming -std mode; the project builds in GCC's GNU default, where
+# they are not. Either way the reading would depend on a build flag, so no C
+# source the check reads may contain one. None does.
 TRIGRAPH = re.compile(r"\?\?[=/'()!<>-]")
 
 HEX = r'0x[0-9a-fA-F]+U'
@@ -103,9 +104,6 @@ def statements(plib_c):
     init = re.search(r'void GPIO_Initialize\s*\(\s*void\s*\)\s*\{(.*?)^\}', plib_c, re.S | re.M)
     if not init:
         return [], ['plib_gpio.c: GPIO_Initialize() not found']
-    if TRIGRAPH.search(init.group(1)):
-        return [], ['plib_gpio.c GPIO_Initialize: contains a trigraph, whose reading depends on -std; '
-                    'check it by hand']
     body = COMMENT.sub(' ', init.group(1))
     body = LOOP.sub('@CALLBACK_TABLE_LOOP@;', body)
     out, errs = [], []
@@ -177,14 +175,30 @@ def simulate(stmts, start, watch):
     return (tris, lat, known, odc), errs
 
 
+# A YAML key line may end in a comment (`BSP_PIN_135_OD: # RE0`).
+YAML_EOL = r'[ \t]*(?:#[^\n]*)?\n'
+UNREADABLE = '<present but unreadable>'
+
+
+def core_value(core, key):
+    """The value of core.yml setting `key`: '' when the key appears nowhere,
+    UNREADABLE when it appears but its value cannot be read (so it never
+    counts as absent), else the value text."""
+    if not re.search(r'\b%s\b' % key, core):
+        return ''
+    m = re.search(r'^[ \t]*%s:%s(?:.*\n){0,6}?\s+value: (.*)\n' % (key, YAML_EOL), core, re.M)
+    return m.group(1).strip() if m else UNREADABLE
+
+
 def macro_values(text, name_rx, body_rx, label):
     """({name: body match}, errors) for every `#define <name_rx> ...` in
-    `text` (already spliced). The WHOLE body, comments removed, must match
+    `text` (already spliced; `%:` is the digraph for #). The WHOLE body,
+    comments removed, must match
     `body_rx`; anything else (an expression, a cast, a function-like macro) is
     an error, as is a name defined twice, because then the compiled value is
     not the one a partial read would see."""
     out, errs = {}, []
-    for m in re.finditer(r'^[ \t]*#[ \t]*define[ \t]+(?P<name>%s)\b(?P<body>.*)$' % name_rx,
+    for m in re.finditer(r'^[ \t\f\v]*(?:#|%%:)[ \t\f\v]*define[ \t\f\v]+(?P<name>%s)\b(?P<body>.*)$' % name_rx,
                          COMMENT.sub(' ', text), re.M):
         name, body = m.group('name'), m.group('body')
         b = re.fullmatch(r'\s*(?:%s)\s*' % body_rx, body)
@@ -199,11 +213,14 @@ def macro_values(text, name_rx, body_rx, label):
 
 def check(src):
     """Return a list of failure strings (empty = pass)."""
+    for k in C_SOURCES:
+        if TRIGRAPH.search(src[k]):
+            return ['%s: contains a trigraph, whose reading depends on -std; check it by hand' % P[k]]
     src = {k: SPLICE.sub('', v) if k in C_SOURCES else v for k, v in src.items()}
     defs, errs = macro_values(src['pins'], r'DIO_EN_\d+_PORT', r'GPIO_PORT_(?P<p>[A-K])', P['pins'])
     en_port = {int(n.split('_')[2]): b.group('p') for n, b in defs.items()}
     rows = re.findall(r'\{\s*DIO_(\d+)_PORT,\s*PORTS_BIT_POS_\d+,\s*DIO_EN_(\d+)_PORT,\s*PORTS_BIT_POS_(\d+),\s*(true|false),',
-                      src['table'])
+                      COMMENT.sub(' ', src['table']))
     if sorted(int(r[0]) for r in rows) != list(range(N_DIO)):
         return ['DIO table: expected rows for DIO 0..%d, parsed %s' % (N_DIO - 1, [r[0] for r in rows])]
 
@@ -211,11 +228,10 @@ def check(src):
     errs += e
     pin_of = {int(n.split('_')[2]): (b.group('p'), int(b.group('b'))) for n, b in defs.items()}
     core_lat, core_od = {}, {}
-    for pin, name in re.findall(r'BSP_PIN_(\d+)_FUNCTION_NAME:\n(?:.*\n){0,6}?\s+value: (DIO_EN_\d+)\n', src['core']):
-        m = re.search(r'BSP_PIN_%s_LAT:\n(?:.*\n){0,6}?\s+value: (.*)\n' % pin, src['core'])
-        core_lat[int(name.split('_')[-1])] = (m.group(1).strip() if m else '')
-        m = re.search(r'BSP_PIN_%s_OD:\n(?:.*\n){0,6}?\s+value: (.*)\n' % pin, src['core'])
-        core_od[int(name.split('_')[-1])] = (m.group(1).strip() if m else '')
+    for pin, name in re.findall(r'BSP_PIN_(\d+)_FUNCTION_NAME:%s(?:.*\n){0,6}?\s+value: (DIO_EN_\d+)\n' % YAML_EOL,
+                                src['core']):
+        core_lat[int(name.split('_')[-1])] = core_value(src['core'], 'BSP_PIN_%s_LAT' % pin)
+        core_od[int(name.split('_')[-1])] = core_value(src['core'], 'BSP_PIN_%s_OD' % pin)
     defs, e = macro_values(src['btl'], r'SYS_PORT_[A-K]_(?:TRIS|LAT|ODC)', r'0x(?P<v>[0-9A-Fa-f]+)[uUlL]*', P['btl'])
     errs += e
     btl = {n[len('SYS_PORT_'):]: int(b.group('v'), 16) for n, b in defs.items()}
@@ -262,10 +278,10 @@ def check(src):
             elif off and (odc.get(port, 0) >> bit) & 1:
                 errs.append('%s: %s: %s when GPIO_Initialize returns' % (label, name, OPEN_DRAIN))
         want = 'High' if off else ''
-        if core_lat.get(dio) != want:
+        if core_lat.get(dio, UNREADABLE) != want:
             errs.append('%s: core.yml BSP_PIN LAT is %r, expected %r (a regeneration would revert plib_gpio.c)'
                         % (name, core_lat.get(dio), want))
-        if off and core_od.get(dio) not in ('', "''"):
+        if off and core_od.get(dio, UNREADABLE) not in ('', "''"):
             errs.append('%s: core.yml BSP_PIN OD is %r (a regeneration would make it open-drain)' % (name, core_od.get(dio)))
         bt, bl = btl.get(port + '_TRIS'), btl.get(port + '_LAT')
         if bt is None or bl is None or (bt >> bit) & 1 or ((bl >> bit) & 1) != off:
@@ -362,6 +378,26 @@ MUTANTS = [
      _swap('#define SYS_PORT_E_LAT          0x0005', '#define SYS_PORT_E_LAT          0x0005 & ~0x1U'), NOT_LITERAL),
     ('bootloader latch defined twice', 'btl',
      _after('#define SYS_PORT_E_LAT          0x0005', '\n#define SYS_PORT_E_LAT          0x0004'), 'defined more than once'),
+    ('bootloader latch redefined with %:define', 'btl',
+     _after('#define SYS_PORT_E_LAT          0x0005', '\n#undef SYS_PORT_E_LAT\n%:define SYS_PORT_E_LAT 0x0004'),
+     'defined more than once'),
+    ('bootloader latch redefined after a form feed', 'btl',
+     _after('#define SYS_PORT_E_LAT          0x0005', '\n#undef SYS_PORT_E_LAT\n\f#define SYS_PORT_E_LAT 0x0004'),
+     'defined more than once'),
+    ('trigraph # in the bootloader header', 'btl', _after('#define SYS_PORT_E_LAT          0x0005', '\n??=define X 1'),
+     'trigraph'),
+    ('stale table row in a comment, live row with a comment', 'table',
+     _swap('            { DIO_12_PORT, PORTS_BIT_POS_3, DIO_EN_12_PORT, PORTS_BIT_POS_2, true, false, 0xFF}, \\\n',
+           '/* { DIO_12_PORT, PORTS_BIT_POS_3, DIO_EN_12_PORT, \\\n PORTS_BIT_POS_2, true, false, 0xFF}, */ \\\n'
+           '            { DIO_12_PORT, PORTS_BIT_POS_3, DIO_EN_12_PORT, PORTS_BIT_POS_2, /* polarity */ false, false, 0xFF}, \\\n'),
+     ENABLED),
+    ('core.yml OD key with a YAML comment', 'core',
+     _swap('    BSP_PIN_135_MODE:\n',
+           "    BSP_PIN_135_OD: # RE0\n      attributes:\n        id: BSP_PIN_135_OD\n      children:\n      - children:\n"
+           "        - attributes:\n            value: 'True'\n          type: User\n        type: Values\n"
+           "      type: String\n    BSP_PIN_135_MODE:\n"), 'core.yml BSP_PIN OD'),
+    ('core.yml OD present but unreadable', 'core',
+     _swap('    BSP_PIN_135_MODE:\n', "    BSP_PIN_135_OD: {value: 'True'}\n    BSP_PIN_135_MODE:\n"), 'core.yml BSP_PIN OD'),
     ('enable port as an expression', 'pins', _swap('#define DIO_EN_9_PORT GPIO_PORT_E', '#define DIO_EN_9_PORT GPIO_PORT_E + 1'),
      NOT_LITERAL),
     ('enable pin as an expression', 'plib_h',
@@ -374,7 +410,7 @@ CONTROLS = [
     ('open-drain on an active-high enable (drives low)', 'plib_c', _after('ANSELECLR = 0xf0U;', '\n    ODCESET = 0x80U;')),
     ('a statement split by a line splice', 'plib_c', _swap('    LATD = 0x2080U;', '    LATD = \\\n        0x2080U;')),
     ('bootloader latch with a suffix and a comment', 'btl',
-     _swap('#define SYS_PORT_E_LAT          0x0005', '#define SYS_PORT_E_LAT          0x0005U /* RE0, RE2 high */')),
+     lambda t: re.sub(r'^(#define SYS_PORT_E_LAT\s+0x[0-9A-Fa-f]+)[uUlL]*', r'\1U /* RE0, RE2 high */', t, flags=re.M)),
 ]
 
 
