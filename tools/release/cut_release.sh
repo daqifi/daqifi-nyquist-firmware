@@ -67,6 +67,9 @@ fi
 say "Building release for FIRMWARE_REVISION $VER"
 
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+# The commit the hex is cut from: the tag must go HERE, not on a main that has
+# moved on since, or the tagged source will not rebuild to the attached hex.
+SRC_SHA="$(git rev-parse HEAD)"
 [ "$BRANCH" = "main" ] || echo "WARNING: not on main (on '$BRANCH') — releases are normally cut from main."
 [ -z "$(git status --porcelain --untracked-files=no)" ] || echo "WARNING: working tree has tracked changes; configurations.xml will be restored to its pre-run state at the end."
 
@@ -337,8 +340,9 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
   2. Publish (irreversible — review first). PICK ONE; they are not
      interchangeable, and the flags are what decide who gets this build:
 
-     (a) FULL release — the in-app updater WILL offer it to customers:
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target main \\
+     (a) FULL release — the in-app updater WILL offer it to customers
+         (--target is the commit this hex was cut from, never a moved main):
+       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
          --title "v${VER} — <headline>" \\
          --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md --latest \\
          "${ASSET_HEX}" "${ASSET_ZIP}"

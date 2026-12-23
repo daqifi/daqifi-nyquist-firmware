@@ -61,10 +61,11 @@ Example: `daqifi-nyquist-firmware-3.5.0.zip`.
 ### 4. Publish with both assets
 
 ```bash
-gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target main \
+gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target <RELEASE_COMMIT> \
   --title "..." --notes-file docs/release-notes/RELEASE_NOTES_v<VERSION>.md --latest \
   "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
 ```
+`<RELEASE_COMMIT>` is the full SHA of the commit the `.hex` was cut from (`cut_release.sh` prints it). Do **not** pass `--target main` once `main` has moved past the cut: the tag would then sit on source that does not rebuild to the attached `.hex`.
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`
