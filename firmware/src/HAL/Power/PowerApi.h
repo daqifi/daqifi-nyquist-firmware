@@ -229,6 +229,15 @@ bool Power_IsVbusPresentFresh( void );
  * completion). Compare two reads for inequality only; it wraps. */
 uint32_t Power_DownCount( void );
 
+/* #1618: is the battery low enough that, on battery, the board sheds its
+ * external rails (POWERED_UP -> POWERED_UP_EXT_DOWN)? The charger's VSYS_STAT
+ * bit, or a VALID charge reading below the conservation threshold (15%).
+ * This is the demote's own predicate, and the low-battery LED uses the same
+ * call, so the warning shows from that point down to the 5% shutdown. It reads
+ * cached status only (no I2C) and does not look at external power: callers
+ * that care whether the board is on battery check that themselves. */
+bool Power_BatteryIsLow( void );
+
 /*!
  * #1485: a fresh reading of the monitoring channels while in STANDBY.
  * Standby turns the ADC reference off, so no monitor converts there and the

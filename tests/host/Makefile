@@ -421,6 +421,19 @@ POWERSET1481_BIN := run_1481_power_set_gate
 POWERSET1481_HDR := ../../firmware/src/HAL/Power/PowerSetGate.h \
                     ../../firmware/src/HAL/Power/PowerStates.h
 
+# #1618: the status LEDs show low battery and charging-in-standby.
+# LedPattern.h's selection is compiled directly and checked over all 32
+# inputs; LED_Tasks() and the COMMON_UI_CONFIG tables are spliced VERBATIM by
+# gen_1618_led_tasks.py and driven pass by pass. A piece the splicer cannot
+# find exactly once fails the build.
+LED1618_BIN := run_1618_led_pattern
+LED1618_DEFS := gen_1618_led_defs.h
+LED1618_TASKS := gen_1618_led_tasks.h
+LED1618_SRC := ../../firmware/src/HAL/UI/LedPattern.h \
+               ../../firmware/src/HAL/UI/UI.c \
+               ../../firmware/src/HAL/UI/UI.h \
+               ../../firmware/src/state/board/CommonBoardConfig.h
+
 # #1480: Util/LogChunk.h, the word-split that sd_card_manager_LogWriteRefusal()
 # uses to log a refusal reason longer than Logger's 125-byte ceiling. Pure
 # header, compiled directly; no UUT copy, no stubs.
@@ -2462,6 +2475,11 @@ $(EVICT996_BIN): test_996_csv_eviction_permanence.c test_framework.h \
 	@python3 check_996_eviction_permanence.py >/dev/null \
 	  || { python3 check_996_eviction_permanence.py; exit 1; }
 	$(CC) $(CFLAGS) -o $(EVICT996_BIN) test_996_csv_eviction_permanence.c
+
+$(LED1618_BIN): test_1618_led_pattern.c test_framework.h gen_1618_led_tasks.py \
+                $(LED1618_SRC) $(RECIPES)
+	python3 gen_1618_led_tasks.py ../../firmware/src $(LED1618_DEFS) $(LED1618_TASKS)
+	$(CC) $(CFLAGS) -I../../firmware/src -o $(LED1618_BIN) test_1618_led_pattern.c
 
 $(POWERSET1481_BIN): test_1481_power_set_gate.c test_framework.h \
                      $(POWERSET1481_HDR) $(RECIPES)
@@ -9869,7 +9887,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) $(LED1618_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
@@ -9878,6 +9896,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
 	./$(SESSION1492_BIN)
 	./$(UNDELIV1021_BIN)
 	./$(POWERSET1481_BIN)
+	./$(LED1618_BIN)
 	./$(HIF881_BIN)
 	./$(HIF881SPI_BIN)
 	./$(HIF1592_BIN)
@@ -10594,6 +10613,7 @@ clean:
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
+	rm -f $(LED1618_BIN) $(LED1618_DEFS) $(LED1618_TASKS)
 	rm -f $(IFACE1536_BIN)
 	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)

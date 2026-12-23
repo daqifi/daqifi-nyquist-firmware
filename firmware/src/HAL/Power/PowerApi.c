@@ -821,6 +821,11 @@ uint32_t Power_DownCount(void) {
     return sPowerDownCount;
 }
 
+bool Power_BatteryIsLow(void) {
+    return pData->BQ24297Data.status.vsysStat ||
+           (pData->battVoltageValid && pData->chargePct < BATT_EXT_DOWN_TH);
+}
+
 /*
  * Update power status from GPIO and ADC (no I2C)
  *
@@ -1171,8 +1176,7 @@ static void Power_HandlePoweredUpState(void) {
          *   - a VALID chargePct below the conservation threshold. #564: only act
          *     on chargePct once the ADC reading is valid — at cold boot it reads
          *     a stale 0% that must not force a spurious demote/shutdown. */
-        if (pData->BQ24297Data.status.vsysStat ||
-            (pData->battVoltageValid && pData->chargePct < BATT_EXT_DOWN_TH)) {
+        if (Power_BatteryIsLow()) {
             LOG_D("Power_UpdateState: Battery low (vsysStat=%u, %d%%), transitioning to POWERED_UP_EXT_DOWN",
                   pData->BQ24297Data.status.vsysStat, pData->chargePct);
             pWriteVariables->EN_5_10V_Val = false;

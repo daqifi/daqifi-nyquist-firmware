@@ -25,7 +25,8 @@ import sys
 import tempfile
 
 NAMES = ('Power_UpdateStatusIfNeeded', 'Power_FinishStreamingBeforeRailsOff',
-         'Power_BatteryRecovered', 'Power_HandlePoweredUpState',
+         'Power_BatteryRecovered', 'Power_BatteryIsLow',
+         'Power_HandlePoweredUpState',
          'Power_HandlePoweredUpExtDownState')
 
 PRE = r'''
@@ -150,7 +151,7 @@ def check(src):
     src, code = src.replace('\r\n', '\n'), []
     code += re.findall(r'^#define BATT_\w+ .*$', src, re.M)
     for name in NAMES:
-        funcs = re.findall(r'^static \w+ %s\([^)]*\) \{.*?^\}\n' % name, src, re.M | re.S)
+        funcs = re.findall(r'^(?:static )?\w+ %s\([^)]*\) \{.*?^\}\n' % name, src, re.M | re.S)
         if len(funcs) != 1:
             return '%s() found %d times, not once' % (name, len(funcs))
         code += funcs
