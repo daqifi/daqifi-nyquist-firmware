@@ -323,10 +323,11 @@ to need user input.
 Do not tag or zip by hand. Cut the release with `tools/release/cut_release.sh`
 from a clean tree (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
 builds the bootloader-linked `.hex`, verifies its layout, packages
-`daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints the publish
-command. That command tags the commit the `.hex` was cut from (`--target
-<full SHA>`), never `HEAD` or `main` after either has moved, and the script
-prints none at all for a tree with tracked changes. Never attach the hex in
+`daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints a publish
+command to start from. Publish with `--target <full SHA of the commit the .hex
+was cut from>`, passed explicitly: never `HEAD`, `main` or a branch name, which
+can move. The printed command still names a branch, so replace its
+`--target`. Never attach the hex in
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 

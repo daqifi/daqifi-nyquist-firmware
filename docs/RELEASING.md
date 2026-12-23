@@ -61,7 +61,7 @@ This:
    build).
 
 ### 5. Publish (irreversible)
-`cut_release.sh` prints the exact command, with `--target` set to the full SHA of the commit the `.hex` was cut from (it refuses to print one if that tree had tracked changes). Never `--target main`: once `main` moves past the cut, the tag would sit on source that does not rebuild to the attached `.hex`. It attaches **both** a raw `.hex`
+`cut_release.sh` prints a publish command to start from. `--target` must be the **full SHA** of the commit the `.hex` was cut from, passed explicitly. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The publish command `cut_release.sh` prints still names a branch, so do not paste it unedited; replace its `--target` with the SHA. The command attaches **both** a raw `.hex`
 (REQUIRED — the desktop in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):

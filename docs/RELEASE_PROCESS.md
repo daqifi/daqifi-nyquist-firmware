@@ -44,19 +44,18 @@ firmware updater (zip is only consumed for the *WiFi* firmware path,
 `wifi-firmware-<tag>.zip`). The manual flash dialog likewise filters `*.hex`.
 
 So every full release that should be flashable in-app MUST attach a raw `.hex`
-(any name ending `.hex`; the proven shape is v3.4.4's `DAQiFi_Nyquist.hex`):
+(any name ending `.hex`; the proven shape is v3.4.4's `DAQiFi_Nyquist.hex`).
 
-```bash
-cp firmware/daqifi.X/dist/default/production/daqifi.X.production.hex \
-   "daqifi-nyquist-firmware-<VERSION>.hex"
-```
+Attach the `daqifi-nyquist-firmware-<VERSION>.hex` that `tools/release/cut_release.sh`
+writes at the repo root: the bootloader-linked build it has just verified, and the one
+step 1's bootloader proof must use. **Never attach or copy the hex in
+`firmware/daqifi.X/dist/`**: it is whatever was built last, usually the standalone bench
+layout, which must never ship.
 
 ### 3. Also zip it (archival / manual distribution)
 
-```bash
-zip -j "daqifi-nyquist-firmware-<VERSION>.zip" firmware/daqifi.X/dist/default/production/daqifi.X.production.hex
-```
-Example: `daqifi-nyquist-firmware-3.5.0.zip`.
+`cut_release.sh` writes `daqifi-nyquist-firmware-<VERSION>.zip` beside the `.hex`, holding
+that same `.hex`. Example: `daqifi-nyquist-firmware-3.5.0.zip`. Do not zip by hand.
 
 ### 4. Publish with both assets
 
@@ -65,7 +64,7 @@ gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target <REL
   --title "..." --notes-file docs/release-notes/RELEASE_NOTES_v<VERSION>.md --latest \
   "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
 ```
-`<RELEASE_COMMIT>` is the full SHA of the commit the `.hex` was cut from (`cut_release.sh` prints it). Do **not** pass `--target main` once `main` has moved past the cut: the tag would then sit on source that does not rebuild to the attached `.hex`.
+`<RELEASE_COMMIT>`: `--target` must be the **full SHA** of the commit the `.hex` was cut from, passed explicitly. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The publish command `cut_release.sh` prints still names a branch, so do not paste it unedited; replace its `--target` with the SHA.
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`

@@ -67,12 +67,6 @@ fi
 say "Building release for FIRMWARE_REVISION $VER"
 
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-# The commit the hex is cut from: the tag must go HERE, not on a main that has
-# moved on since, or the tagged source will not rebuild to the attached hex.
-SRC_SHA="$(git rev-parse HEAD)"
-# ...and only if the tree is clean: a hex built from tracked changes is not
-# reproducible from SRC_SHA, so the hand-off below refuses to name it.
-SRC_DIRTY="$(git status --porcelain --untracked-files=no)"
 [ "$BRANCH" = "main" ] || echo "WARNING: not on main (on '$BRANCH') — releases are normally cut from main."
 [ -z "$(git status --porcelain --untracked-files=no)" ] || echo "WARNING: working tree has tracked changes; configurations.xml will be restored to its pre-run state at the end."
 
@@ -323,22 +317,6 @@ sys.exit(0 if ok else 1)
 PY
 
 # --- 5. package assets ---
-# A dirty cut is refused BEFORE the release-named assets are written, so it
-# can never replace a validated cut's .hex/.zip under the same names.
-if [ -n "$SRC_DIRTY" ]; then
-    cat <<EOF
-
-================================================================================
-NOT PUBLISHABLE: the tree had tracked changes when this hex was cut, so no
-commit rebuilds to it and there is no commit to tag. The release-named
-.hex/.zip were NOT written (any earlier ones are untouched); the build is
-only in ${HEX}. Commit or discard the changes, then cut again from a clean
-tree. Changes at cut time:
-${SRC_DIRTY}
-================================================================================
-EOF
-    exit 1
-fi
 say "Packaging assets"
 ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
 ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
@@ -359,15 +337,14 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
   2. Publish (irreversible — review first). PICK ONE; they are not
      interchangeable, and the flags are what decide who gets this build:
 
-     (a) FULL release — the in-app updater WILL offer it to customers
-         (--target is the commit this hex was cut from, never a moved main):
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
+     (a) FULL release — the in-app updater WILL offer it to customers:
+       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target main \\
          --title "v${VER} — <headline>" \\
          --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md --latest \\
          "${ASSET_HEX}" "${ASSET_ZIP}"
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
+       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target release/v${VER} \\
          --prerelease \\
          --title "v${VER} (pre-release) — <headline>" \\
          --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md \\
@@ -375,10 +352,9 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
      Note --prerelease and --latest are mutually exclusive in intent: the
      updater picks the newest non-draft, NON-prerelease release carrying a
-     .hex, so omitting --prerelease on a soak build silently ships it. Both
-     forms target ${SRC_SHA}, the commit this hex was cut from, never a
-     branch name: main or release/v${VER} can move, and a tag on a later
-     commit would not rebuild to the attached .hex (see #906).
+     .hex, so omitting --prerelease on a soak build silently ships it. Form
+     (a) also targets main, which requires the version bump to have merged
+     there; a soak tag usually targets its release branch (see #906).
 
   3. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
      release that HAS a .hex asset):
