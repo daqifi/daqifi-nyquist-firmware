@@ -65,7 +65,14 @@ def read(key):
 # a warning (GCC CPP manual, "Initial processing"). core.yml is YAML, not C.
 SPLICE = re.compile(r'\\[ \t\f\v]*\n')
 C_SOURCES = ('pins', 'table', 'plib_c', 'plib_h', 'btl')
-COMMENT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
+# Comments, removed the way the compiler does it: one left-to-right scan in
+# which a string or character literal is matched first and kept, so a "/*"
+# inside a string opens no comment. Only the comment alternative is replaced.
+_LEX = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|(/\*.*?\*/|//[^\n]*)', re.S)
+
+
+def strip_comments(text):
+    return _LEX.sub(lambda m: ' ' if m.group(1) else m.group(0), text)
 # Trigraphs (`??/` is a backslash, `??=` a #) are replaced only in a
 # standard-conforming -std mode; the project builds in GCC's GNU default, where
 # they are not. Either way the reading would depend on a build flag, so no C
@@ -104,7 +111,7 @@ def statements(plib_c):
     init = re.search(r'void GPIO_Initialize\s*\(\s*void\s*\)\s*\{(.*?)^\}', plib_c, re.S | re.M)
     if not init:
         return [], ['plib_gpio.c: GPIO_Initialize() not found']
-    body = COMMENT.sub(' ', init.group(1))
+    body = strip_comments(init.group(1))
     body = LOOP.sub('@CALLBACK_TABLE_LOOP@;', body)
     out, errs = [], []
     for raw in body.split(';'):
@@ -180,14 +187,23 @@ YAML_EOL = r'[ \t]*(?:#[^\n]*)?\n'
 UNREADABLE = '<present but unreadable>'
 
 
+# A value core_value will read: one complete single-line scalar, quoted or a
+# plain word. Anything else (empty, so continued on the next line; a block
+# scalar; a flow collection; an anchor or alias; a trailing comment) is
+# UNREADABLE rather than guessed at.
+YAML_SCALAR = r"''|\"\"|'[^'\n]*'|\"[^\"\n]*\"|[A-Za-z0-9_.-]+"
+
+
 def core_value(core, key):
     """The value of core.yml setting `key`: '' when the key appears nowhere,
-    UNREADABLE when it appears but its value cannot be read (so it never
-    counts as absent), else the value text."""
+    UNREADABLE when it appears but its value is not one YAML_SCALAR (so it
+    never counts as absent), else the value text."""
     if not re.search(r'\b%s\b' % key, core):
         return ''
-    m = re.search(r'^[ \t]*%s:%s(?:.*\n){0,6}?\s+value: (.*)\n' % (key, YAML_EOL), core, re.M)
-    return m.group(1).strip() if m else UNREADABLE
+    m = re.search(r'^[ \t]*%s:%s(?:.*\n){0,6}?[ \t]+value:(.*)\n' % (key, YAML_EOL), core, re.M)
+    if not m or not re.fullmatch(r'[ \t]+(?:%s)[ \t]*' % YAML_SCALAR, m.group(1)):
+        return UNREADABLE
+    return m.group(1).strip()
 
 
 def macro_values(text, name_rx, body_rx, label):
@@ -199,7 +215,7 @@ def macro_values(text, name_rx, body_rx, label):
     not the one a partial read would see."""
     out, errs = {}, []
     for m in re.finditer(r'^[ \t\f\v]*(?:#|%%:)[ \t\f\v]*define[ \t\f\v]+(?P<name>%s)\b(?P<body>.*)$' % name_rx,
-                         COMMENT.sub(' ', text), re.M):
+                         strip_comments(text), re.M):
         name, body = m.group('name'), m.group('body')
         b = re.fullmatch(r'\s*(?:%s)\s*' % body_rx, body)
         if not b:
@@ -220,7 +236,7 @@ def check(src):
     defs, errs = macro_values(src['pins'], r'DIO_EN_\d+_PORT', r'GPIO_PORT_(?P<p>[A-K])', P['pins'])
     en_port = {int(n.split('_')[2]): b.group('p') for n, b in defs.items()}
     rows = re.findall(r'\{\s*DIO_(\d+)_PORT,\s*PORTS_BIT_POS_\d+,\s*DIO_EN_(\d+)_PORT,\s*PORTS_BIT_POS_(\d+),\s*(true|false),',
-                      COMMENT.sub(' ', src['table']))
+                      strip_comments(src['table']))
     if sorted(int(r[0]) for r in rows) != list(range(N_DIO)):
         return ['DIO table: expected rows for DIO 0..%d, parsed %s' % (N_DIO - 1, [r[0] for r in rows])]
 
@@ -398,6 +414,15 @@ MUTANTS = [
            "      type: String\n    BSP_PIN_135_MODE:\n"), 'core.yml BSP_PIN OD'),
     ('core.yml OD present but unreadable', 'core',
      _swap('    BSP_PIN_135_MODE:\n', "    BSP_PIN_135_OD: {value: 'True'}\n    BSP_PIN_135_MODE:\n"), 'core.yml BSP_PIN OD'),
+    ('core.yml OD value continued on the next line', 'core',
+     _swap('    BSP_PIN_116_MODE:\n',
+           "    BSP_PIN_116_OD:\n      attributes:\n        id: BSP_PIN_116_OD\n      children:\n      - children:\n"
+           "        - attributes:\n            value: \n              'True'\n          type: User\n        type: Values\n"
+           "      type: String\n    BSP_PIN_116_MODE:\n"), 'core.yml BSP_PIN OD'),
+    ('a "/*" in a string hides a bootloader redefinition', 'btl',
+     _after('#define SYS_PORT_J_ODC          0x0000',
+            '\n#define START_COMMENT "/*"\n#undef SYS_PORT_J_ODC\n#define SYS_PORT_J_ODC 0x0004\n/* end of overrides */'),
+     'defined more than once'),
     ('enable port as an expression', 'pins', _swap('#define DIO_EN_9_PORT GPIO_PORT_E', '#define DIO_EN_9_PORT GPIO_PORT_E + 1'),
      NOT_LITERAL),
     ('enable pin as an expression', 'plib_h',
@@ -409,6 +434,8 @@ MUTANTS = [
 CONTROLS = [
     ('open-drain on an active-high enable (drives low)', 'plib_c', _after('ANSELECLR = 0xf0U;', '\n    ODCESET = 0x80U;')),
     ('a statement split by a line splice', 'plib_c', _swap('    LATD = 0x2080U;', '    LATD = \\\n        0x2080U;')),
+    ('comment delimiters inside string literals', 'btl',
+     _after('#define SYS_PORT_J_ODC          0x0000', '\n#define NOTE_A "/*"\n#define NOTE_B \'/\'\n#define NOTE_C "//*/"')),
     ('bootloader latch with a suffix and a comment', 'btl',
      lambda t: re.sub(r'^(#define SYS_PORT_E_LAT\s+0x[0-9A-Fa-f]+)[uUlL]*', r'\1U /* RE0, RE2 high */', t, flags=re.M)),
 ]
