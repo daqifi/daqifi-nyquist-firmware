@@ -4316,6 +4316,23 @@ void streaming_Task(void) {
                   (unsigned)gTransportGraceSec);
             pRunTimeStreamConf->IsEnabled = false;
             Streaming_Stop();
+            /* #1650: end the SD recording the way SYST:STR:STOP does. Without
+             * this the manager stayed in WRITE with its file open (no producer
+             * behind it): the sub-sector tail of the ring was never written,
+             * the manifest never finished, and SD commands answered busy until
+             * a STOP -- from a client who, by the definition of this branch,
+             * may not be there. The same claim-checked request STOP makes,
+             * shared so the two cannot drift; it touches nothing unless the
+             * armed WRITE is this session's streaming log (not a benchmark,
+             * not a USB-only session). It does NOT wait for the close: this is
+             * the encoder task, and STOP's idle wait belongs to the SCPI task.
+             * Non-blocking, so it is safe inside this quiescence window. The
+             * #1055 summary hold then sees the manager go idle and emits a
+             * complete summary; before, it never did, and every auto-stopped
+             * SD session's summary came out after the 5 s bound labelled
+             * incomplete. */
+            (void)sd_card_manager_RequestStreamingLogTeardown(
+                    BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS));
             /* ⛔ #1055 r6/r7: THERE IS NO EMIT CALL ON THIS PATH ANY MORE, and the
              * paragraph that used to be here described one.
              *
