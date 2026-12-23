@@ -82,6 +82,9 @@ TRIGRAPH = re.compile(r"\?\?[=/'()!<>-]")
 HEX = r'0x[0-9a-fA-F]+U'
 DEC = r'(?:0|[1-9][0-9]*)'     # no leading zero: that would be octal
 WRITE = 'latch, direction or open-drain write'
+CHAN = r'(?:0|[1-9][0-9]*)'      # a channel number as the macros spell it; 012 is not 12
+# Every register name GPIO_Initialize's statement shapes can write or read.
+REGISTER = r'(?:(?:LAT|TRIS|ODC|ANSEL|CNPU|CNPD|CNEN|CNCON)[A-K](?:SET|CLR|INV)?|PORT[A-K]|IEC\d(?:SET|CLR|INV)?|SYSKEY|CFGCON)'
 OPEN_DRAIN = 'open-drain at its disabled level 1 (released, not driven high)'
 NOT_LITERAL = 'literal or name'
 # The statement shapes GPIO_Initialize() is generated with. Each is matched
@@ -233,17 +236,21 @@ def check(src):
         if TRIGRAPH.search(src[k]):
             return ['%s: contains a trigraph, whose reading depends on -std; check it by hand' % P[k]]
     src = {k: SPLICE.sub('', v) if k in C_SOURCES else v for k, v in src.items()}
-    defs, errs = macro_values(src['pins'], r'DIO_EN_\d+_PORT', r'GPIO_PORT_(?P<p>[A-K])', P['pins'])
+    defs, errs = macro_values(src['pins'], r'DIO_EN_%s_PORT' % CHAN, r'GPIO_PORT_(?P<p>[A-K])', P['pins'])
     en_port = {int(n.split('_')[2]): b.group('p') for n, b in defs.items()}
     rows = re.findall(r'\{\s*DIO_(\d+)_PORT,\s*PORTS_BIT_POS_\d+,\s*DIO_EN_(\d+)_PORT,\s*PORTS_BIT_POS_(\d+),\s*(true|false),',
                       strip_comments(src['table']))
     if sorted(int(r[0]) for r in rows) != list(range(N_DIO)):
         return ['DIO table: expected rows for DIO 0..%d, parsed %s' % (N_DIO - 1, [r[0] for r in rows])]
 
-    defs, e = macro_values(src['plib_h'], r'DIO_EN_\d+_PIN', r'GPIO_PIN_R(?P<p>[A-K])(?P<b>\d+)', P['plib_h'])
+    defs, e = macro_values(src['plib_h'], r'DIO_EN_%s_PIN' % CHAN, r'GPIO_PIN_R(?P<p>[A-K])(?P<b>\d+)', P['plib_h'])
     errs += e
     pin_of = {int(n.split('_')[2]): (b.group('p'), int(b.group('b'))) for n, b in defs.items()}
     core_lat, core_od = {}, {}
+    if re.search(r'^[ \t-]*<<[ \t]*:|(?:^|[ \t:\[{,-])[&*][A-Za-z0-9_]', src['core'], re.M):
+        # A merge key, anchor or alias can change what a setting resolves to
+        # without changing the text core_value reads; MCC emits none.
+        errs.append('core.yml: uses a YAML merge key, anchor or alias; check it by hand')
     for pin, name in re.findall(r'BSP_PIN_(\d+)_FUNCTION_NAME:%s(?:.*\n){0,6}?\s+value: (DIO_EN_\d+)\n' % YAML_EOL,
                                 src['core']):
         core_lat[int(name.split('_')[-1])] = core_value(src['core'], 'BSP_PIN_%s_LAT' % pin)
@@ -263,6 +270,16 @@ def check(src):
         return errs + ['%s: no usable DIO_EN_%d_PORT definition' % (P['pins'], n) for n in unknown]
     watch = [(name, port, bit, off) for _, name, port, bit, off, _ in enables]
 
+    for m in re.finditer(r'^[ \t\f\v]*(?:#|%:)[ \t\f\v]*(\w*)(.*)$', strip_comments(src['plib_c']), re.M):
+        if m.group(1) != 'include':
+            # A conditional can hide the compiled GPIO_Initialize, and a macro can
+            # rename a register (`#define ODCAINV ODCEINV`); the generator emits
+            # only #include here.
+            errs.append('plib_gpio.c: preprocessor directive #%s%s; the check reads the file as written, '
+                        'so only #include is allowed' % (m.group(1), m.group(2).rstrip()))
+    for m in re.finditer(r'^[ \t\f\v]*(?:#|%%:)[ \t\f\v]*(?:define|undef)[ \t\f\v]+(%s)\b' % REGISTER,
+                         strip_comments(src['plib_h']), re.M):
+        errs.append('plib_gpio.h: redefines register %s, which GPIO_Initialize writes by name' % m.group(1))
     stmts, shape_errs = statements(src['plib_c'])
     if shape_errs:
         return errs + shape_errs                     # the simulation would not be sound
@@ -423,6 +440,17 @@ MUTANTS = [
      _after('#define SYS_PORT_J_ODC          0x0000',
             '\n#define START_COMMENT "/*"\n#undef SYS_PORT_J_ODC\n#define SYS_PORT_J_ODC 0x0004\n/* end of overrides */'),
      'defined more than once'),
+    ('a leading-zero macro collides with channel 12', 'pins',
+     _swap('#define DIO_EN_12_PORT GPIO_PORT_E', '#define DIO_EN_12_PORT GPIO_PORT_D\n# define DIO_EN_012_PORT GPIO_PORT_E'),
+     ENABLED),
+    ('a macro renames an open-drain register', 'plib_c',
+     _after('#include "interrupts.h"', '\n#undef ODCAINV\n#define ODCAINV ODCEINV'), 'preprocessor directive'),
+    ('the header renames an open-drain register', 'plib_h',
+     _after('#define DIO_EN_9_PIN                  GPIO_PIN_RE0', '\n#define ODCAINV ODCEINV'), 'redefines register'),
+    ('GPIO_Initialize inside #if 0', 'plib_c',
+     _swap('void GPIO_Initialize ( void )\n{', '#if 0\nvoid GPIO_Initialize ( void )\n{'), 'preprocessor directive'),
+    ('core.yml YAML merge key', 'core',
+     _swap('    BSP_PIN_135_MODE:\n', '    BSP_PIN_135_EXTRA:\n      <<: {value: x}\n    BSP_PIN_135_MODE:\n'), 'merge key'),
     ('enable port as an expression', 'pins', _swap('#define DIO_EN_9_PORT GPIO_PORT_E', '#define DIO_EN_9_PORT GPIO_PORT_E + 1'),
      NOT_LITERAL),
     ('enable pin as an expression', 'plib_h',
