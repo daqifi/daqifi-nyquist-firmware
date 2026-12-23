@@ -1570,10 +1570,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             // finish, not 3 s (fw#1605 re-gate 2): a failing init ends in
             // nm_drv_init_start()'s error path, whose nm_spi_deinit() deletes
             // the SPI mutex, and the bridge must not be running when it does.
-            // Its waits are up to TIMEOUT (0x2000) x 1 ms for the boot ROM and
-            // x 2 ms for firmware start (nmasic.c), ~24.6 s, so the budget is
-            // 30 s from the last re-init. Only this state takes it; the base's
-            // 3 s for an init already in flight is unchanged.
+            // Its BOUNDED waits are up to TIMEOUT (0x2000) x 1 ms for the boot
+            // ROM and x 2 ms for firmware start (nmasic.c), ~24.6 s, so the
+            // budget is 30 s from the last re-init. Only this state takes it;
+            // the base's 3 s for an init already in flight is unchanged.
+            // The budget does NOT bound the whole init: wait_for_bootrom()
+            // first polls 0x1014 for efuse-load-done in a while(1) with no
+            // timeout, and nm_read_reg() discards a failed read's error, so a
+            // dead SPI bus can keep it spinning too (#1611; upstream
+            // Microchip-MPLAB-Harmony/wireless_wifi#10). If that never
+            // finishes, READY logs "still BUSY after 30 s" below and arms the
+            // bridge while the driver task is still inside nm_drv_init_start().
             static TickType_t sFwUpdReadySince = 0;
             static bool sFwUpdReadyWaiting = false;
             static bool sFwUpdReadyReinit = false;
