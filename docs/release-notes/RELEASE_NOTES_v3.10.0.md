@@ -1,8 +1,8 @@
 # DAQiFi Nyquist Firmware v3.10.0
 
 **Release date:** not yet released.
-**Status:** Candidate. Validated on this release's sources (see "Validation"); not yet tagged or published.
-**Baseline:** v3.9.1. **168 commits** on `main` since `v3.9.1`, besides the release commits: 117 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
+**Status:** Candidate, re-cut to add PR #1627 and PR #1635. The release gate is being re-run on the new image (see "Validation"); not yet tagged or published.
+**Baseline:** v3.9.1. **170 commits** on `main` since `v3.9.1`, besides the release commits: 119 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
 
 3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in six places:
 
@@ -125,7 +125,8 @@ Each of these used to be accepted, partly applied, or answered with stale data.
     - bus-free queries;
     - the output writes (DIO, PWM, DAC);
     - the live-measurement clears;
-    - `SYSTem:POWer:STATe 0`, which ends the session.
+    - `SYSTem:POWer:STATe 0`, which ends the session;
+    - `SYSTem:SYSInfoPB?` and the `SYSTem:ECHO -1` setting (PR #1635), so a client can still discover and connect to a board that is recording or streaming. Desktop 3.3.0 sends `SYSTem:ECHO -1` then `SYSTem:SYSInfoPB?` when it looks for a board on USB, and `SYSTem:ECHO -1` before `SYSTem:STReam:STOP` when it connects; with both refused, a board still recording to its SD card did not appear in its device list, and connecting to it failed. `SYSTem:ECHO -1` changes only the issuing connection's echo, never acquisition state; any other `ECHO` value is still refused with `-221` mid-session, because echo and the prompt would be written into the stream. `SYSInfoPB?` is refused on the transport that carries the stream, where its reply would land inside the data: query it over the other transport, or from an SD-only session.
   - `SCPI_RejectCfgClaim` now answers `-221` (it was `-200`).
   - **Quiet in-band errors:** while USB carries the stream, a USB-side error no longer writes an `**ERROR:` line into the data stream, and likewise for TCP when the stream goes over WiFi. The error queue and `SYST:ERR?` are unchanged.
 - **A parameter too many is refused before the command runs** (#1401, PR #1442). Before, libscpi ran the callback, which applied its first value, and only then raised `-108`.
@@ -269,6 +270,7 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 - **PWM off drives an output pin low at once** (#1547, PR #1565).
 - **`GPIO_PortWrite` touches only the pins in its mask** (#1561, PR #1562). Before, a concurrent change to another pin of the same port could be undone.
 - **AUTO power setters write their field in place** (#1494, PR #1496).
+- **The DIO terminal buffers stay disabled through boot** (#1626, PR #1627). The firmware's pin set-up used to switch on the output buffers of DIO 1, 2, 4, 6, 9, 11, 12 and 14 before it configured them, so after a restart from the powered-up state (`SYSTem:REboot`, a watchdog or a crash reset) those terminals could be driven briefly to an undefined level. It now keeps them disabled, matching the bootloader. DIO 9 and 11 are the SDA lines of the user I2C terminal. The fix is checked against the source by a host test; the brief drive was found by reading the source and was never measured.
 
 ## Logging, boot and crash records
 
@@ -296,7 +298,9 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Validation
 
-All runs below are on this release's sources, commit `0ca684b0`, on bench boards.
+> **Re-run pending.** Everything in this section was measured on the earlier candidate, commit `0ca684b0`. This candidate adds PR #1627 and PR #1635; the release gate is being re-run on its image, and this section will be replaced with those results before release.
+
+All runs below are on the earlier candidate's sources, commit `0ca684b0`, on bench boards.
 
 - **The release gate** ran on the standalone build of those sources (firmware CRC `81BF09CC`, read back from the board).
 - **The published `.hex`** is the bootloader-linked build of the same sources (sha256 `4cd86afbff65f0a630691c8a13573ba9c5f11b6c8fe4e31f0f2695f86d5c4736`). It was flashed through the bootloader, and the CRC read back from the board, `CF57A068`, matched the CRC computed from the `.hex` before flashing.
@@ -377,8 +381,8 @@ These issues are open at the time of writing.
 - **#1621: SD logging can lose data intermittently, in CSV and Protobuf, at and below the rate caps.** In 120 s recordings at 4 decimal places on this release's image, on one board and one card, mostly three runs per setting: CSV with 5 channels lost data in 1 of 3 runs even at 1,425 Hz, two thirds of its 2,117 Hz cap; CSV with 16 channels lost data in 1 of 3 runs at its 1,285 Hz cap; CSV with 10 channels lost data in 2 of 2 runs at its 1,636 Hz cap; and Protobuf at the caps lost data in some runs with 5 and 16 channels, and in one run with 1 channel. CSV with 1 channel at its cap, CSV with 10 channels at 1,425 Hz, and Protobuf with 10 channels at its cap were clean in 3 of 3 runs, but no SD rate is guaranteed loss-free. Every loss coincided with an SD write pause of more than about 0.15 s (`SdWriteMaxLatencyMs` in `SYSTem:STReam:STATS?`); not every long pause caused loss. SD write speed varies by card. The loss is not new in this release: on the same board and card, with Protobuf, 5 channels and 5,081 Hz, 3.9.1 lost data in 2 of 13 runs and this release in 3 of 13. The loss shows only in `SdDroppedBytes` in `SYSTem:STReam:STATS?`; `SampleLossPercent` stays at 0, because it counts only samples dropped before encoding. Workarounds: check `SdDroppedBytes` after every recording. Before an SD-only recording, send `SYSTem:MEMory:SD:BUFfer 65536` and `SYSTem:MEMory:ENCoder:BUFfer 16384`, which doubles the SD buffer. Tested only at 5 channels, with Protobuf at 5,081 Hz on one board and card, 17 runs each way: the default layout lost data in all 4 runs that had a long write pause, and the larger buffer rode out all 3 that had one. These settings are not saved, so send them again after every restart. They also take every memory setting out of automatic sizing for all later streams, so send `SYSTem:MEMory:RESet` before streaming over USB or WiFi. Where loss is not acceptable, stream over USB with SD logging off (for USB with SD logging on, see #1628 below). A firmware fix is planned in #1631.
 - **#1628: a USB stream with SD logging on is limited only by the USB rate cap, so the SD copy can lose most of its data.** With `SYSTem:STReam:INTerface 0` and `SYSTem:STORage:SD:ENAble 1`, the stream is also written to SD, but the rate check at START applies only the USB limit. Measured on this release's image with 5 channels of CSV at 4 decimal places, one 120 s run per rate: at the accepted 5,978 Hz, USB lost nothing and the SD log dropped about three quarters of its data. The SD loss fell as the rate came down and was zero at 3,475 Hz. Protobuf and other channel counts were not tested. 3.9.1 applies the same USB-only limit. Workaround: with SD logging on during a USB stream, keep the rate well below the USB cap, and judge the SD log by `SdDroppedBytes` in `SYSTem:STReam:STATS?`, not by `SampleLossPercent`, which stays at 0.
 - **#1629: `SYSTem:STORage:SD:FILE` sent straight after `SYSTem:STORage:SD:ENAble 1` is refused, and the recording then uses another name.** The card is still being mounted, so `SD:FILE` answers -200 and the name is not set. `START` still succeeds and records under the earlier name, or `default.bin`. Nothing reports it until a download of the requested name returns nothing and `SYSTem:ERRor?` reports -256; the data is on the card under the other name. Workarounds, both measured on this release's image: send `SD:FILE` before `SD:ENAble 1`, or read `SYSTem:ERRor?` after `SD:ENAble 1` and after `SD:FILE`, and send `SD:FILE` again if it was refused with -200.
-- **#1626: after a restart from the powered-up state, DIO 1, 2, 4, 6, 9, 11, 12 and 14 may be driven briefly to an undefined level.** This applies to `SYSTem:REboot`, a watchdog reset or a crash reset while the board is powered up (`SYSTem:POWer:STATe 1`): the firmware turns on those pins' output buffers before it configures them, while the 5 V supply that feeds the buffers may still hold charge. A normal power-up, or a restart from standby, should not drive them. Found by reading the source, not measured. DIO 9 and 11 are the SDA lines of the user I2C terminal. Before a commanded restart, disconnect from these pins anything that cannot tolerate 5 V. A fix is in progress for the next release.
 - **Calibration was not tested.** The calibration tests (#1148, #1152) need a board with a factory calibration, and no bench board has one.
+- **`SYSTem:LOG?` may show `Sample queue resize skipped: need N, heap free F, largest L` at the start of a stream,** once per channel setup. It is benign: no samples are lost, and the sample pool is limited to the queue it already has (see `SamplePoolClampedSlots` in `SYSTem:MEMory:FREE?`).
 
 **Open from earlier:**
 
