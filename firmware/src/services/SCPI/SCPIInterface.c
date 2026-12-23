@@ -6210,11 +6210,6 @@ static void SCPI_ClearStreamingOperBits(StreamingRuntimeConfig *cfg) {
     }
 }
 
-/* #860's discriminator: "is the armed SD WRITE a STREAMING LOG, right now?".
- * Forward-declared because SCPI_StartStreamingClaimed's #861 refusal asks it
- * far above the definition -- see that branch for why the question has to be
- * asked there at all. */
-static bool SCPI_SdWriteIsStreamingLog(const sd_card_manager_settings_t *sd);
 
 static void SCPI_ReleaseSdLoggingArm(sd_card_manager_settings_t *sd) {
     if (sd == NULL) {
@@ -7626,7 +7621,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * own plain WRITE in the window. Releasing on `sdLoggingRequested`
          * alone would then close the BENCHMARK's file: it sets mode = NONE and
          * the benchmark stalls to its 10 s drain timeout reporting a truncated
-         * result. `SCPI_SdWriteIsStreamingLog` is the discriminator the stop
+         * result. `sd_card_manager_StreamingLogArmed` is the discriminator the stop
          * body already uses for exactly this question -- is the armed WRITE
          * OURS -- and it answers false for a benchmark's plain write.
          *
@@ -7635,7 +7630,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * window this closes does not exist for them. Their shared exposure is
          * the shared-struct-with-no-owner shape of #871 and is not changed
          * here in either direction. */
-        if (sdLoggingRequested && SCPI_SdWriteIsStreamingLog(pSDCardSettings)) {
+        if (sdLoggingRequested && sd_card_manager_StreamingLogArmed(pSDCardSettings)) {
             SCPI_ReleaseSdLoggingArm(pSDCardSettings);
         }
         SCPI_ClearStreamingOperBits(pRunTimeStreamConfig);
@@ -7983,65 +7978,12 @@ static scpi_result_t SCPI_StartStreaming(scpi_t * context) {
     return result;
 }
 
-/* #860: "is the SD card's armed WRITE a STREAMING LOG, right now?"
- *
- * ONE body, read atomically, called at both points that need the answer --
- * deliberately, in a PR whose entire subject is two copies of one question
- * drifting apart. `enable && mode == WRITE` alone does not say WHOSE write it
- * is: exactly two sites arm WRITE -- SCPI_StartStreamingClaimed()'s SD arm
- * and SYST:STOR:SD:BENCHmark (SCPI_StorageSDBenchmark) -- and BOTH now hold
- * the #829 claim only across the arm itself (#836 / #925), releasing it for
- * the run, so the claim cannot tell them apart either. The #851 latch is what
- * separates them.
- *
- * The critical section makes the composite a snapshot rather than three
- * independent reads; the latch is written under one in the SD manager
- * (sd_UpdateSettingsImpl), and SCPI_StorageSDLoggingSet reads the benchmark's
- * ownership flag the same way. Nothing in here can block.
- *
- * The predicate lives in ONE place and gets two wrappers -- a plain read and a
- * check-and-claim -- rather than being written out at each site. Writing it
- * twice is what this whole ticket is about. */
-static inline bool SdWriteIsStreamingLogUnlocked(
-        const sd_card_manager_settings_t *sd) {
-    return (sd != NULL) && sd->enable &&
-           (sd->mode == SD_CARD_MANAGER_MODE_WRITE) &&
-           sd_card_manager_WriteIsStreamingLog();
-}
-
-static bool SCPI_SdWriteIsStreamingLog(const sd_card_manager_settings_t *sd) {
-    bool armed;
-    taskENTER_CRITICAL();
-    armed = SdWriteIsStreamingLogUnlocked(sd);
-    taskEXIT_CRITICAL();
-    return armed;
-}
-
-/* Check AND take, atomically: if the armed WRITE is still a streaming log,
- * claim it by setting mode = NONE in the same critical section.
- *
- * Two of them, not one, because the store IS the claim -- mode = NONE is what
- * takes the write away from whoever holds it. Testing and storing separately
- * leaves a window in which a benchmark arms between the two and has its brand
- * new session cancelled by a decision made before it existed: the same defect
- * as the audit's, just narrower, and narrower is not closed. Same reasoning
- * and the same idiom as SCPI_StorageSDLoggingSet, which checks the benchmark's
- * ownership flag and writes the filename under one critical section for
- * exactly this reason.
- *
- * `sd_card_manager_UpdateSettings()` is deliberately left OUTSIDE -- it is not
- * O(1) and takes its own locks, and the claim is already made by the time it
- * runs. */
-static bool SCPI_SdClaimStreamingLogTeardown(sd_card_manager_settings_t *sd) {
-    bool mine;
-    taskENTER_CRITICAL();
-    mine = SdWriteIsStreamingLogUnlocked(sd);
-    if (mine) {
-        sd->mode = SD_CARD_MANAGER_MODE_NONE;
-    }
-    taskEXIT_CRITICAL();
-    return mine;
-}
+/* #860 / #1650: "is the SD card's armed WRITE a STREAMING LOG, right now?"
+ * and its check-and-claim teardown now live ONCE in the SD manager --
+ * sd_card_manager_StreamingLogArmed() and
+ * sd_card_manager_RequestStreamingLogTeardown(), see sd_card_manager.h -- so
+ * the #397 transport auto-stop in streaming.c tears the log down through the
+ * same body as both spellings of stop below, rather than a copy. */
 
 /* #860: the complete streaming teardown, shared by BOTH spellings of stop.
  *
@@ -8207,7 +8149,7 @@ static void SCPI_PerformStreamingStop(void) {
      * SCPI_StorageSDLoggingSet reads the benchmark's ownership flag the same
      * way for the same reason. O(1) loads, no call that can block. */
     const bool ownedSdLoggingSession =
-            SCPI_SdWriteIsStreamingLog(pSDCardRuntimeConfig);
+            sd_card_manager_StreamingLogArmed(pSDCardRuntimeConfig);
 
     /* ⛔ #1055 r2 ADDED AN OWNERSHIP TOKEN HERE AND r2's AUDIT REFUTED IT.
      *
@@ -8351,10 +8293,9 @@ static void SCPI_PerformStreamingStop(void) {
      * SYST:STOR:SD:SPACe? answers straight after `START 0` on a logging
      * session, which can only happen if this block still fires. */
     if (ownedSdLoggingSession &&
-        SCPI_SdClaimStreamingLogTeardown(pSDCardRuntimeConfig)) {
-        // mode is already NONE -- the claim above set it. Update to trigger
-        // the file close (DEINIT → UNMOUNT → close).
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+        sd_card_manager_RequestStreamingLogTeardown(pSDCardRuntimeConfig)) {
+        // Claimed (mode = NONE) and the close requested (DEINIT -> UNMOUNT ->
+        // close) in one call, shared with the #397 auto-stop (#1650).
         // Wait for SD card manager to drain buffer, close file, and go idle
         {
             int idleWait = 0;
@@ -8535,13 +8476,15 @@ bool SCPI_StopStreamingForPowerDown(void) {
     gStreamStopGen++;
     taskEXIT_CRITICAL();
     /* Stop on SD-log ownership too, not just IsEnabled (#1226 audit r6): a
-     * transport-loss auto-stop clears IsEnabled and stops sampling but leaves
-     * the streaming log's SD session in WRITE with its file open, and the
-     * sub-sector tail is only written by the close this teardown requests. */
+     * session whose IsEnabled is already false can still have its streaming
+     * log open in WRITE, and the sub-sector tail is only written by the close
+     * this teardown requests. The #397 transport auto-stop was the known way
+     * there until #1650 made it request that close itself; this keeps any
+     * other route covered. */
     const sd_card_manager_settings_t* pSdCfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_SD_CARD_SETTINGS);
     const bool streamingLogOpen = (pSdCfg != NULL) &&
-            SCPI_SdWriteIsStreamingLog(pSdCfg);
+            sd_card_manager_StreamingLogArmed(pSdCfg);
     if ((pRunTimeStreamConfig != NULL && pRunTimeStreamConfig->IsEnabled) ||
         streamingLogOpen) {
         LOG_I("[POWER] stopping stream and closing SD log before power-down");

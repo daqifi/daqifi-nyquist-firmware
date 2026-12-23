@@ -9185,6 +9185,41 @@ bool sd_card_manager_WriteIsStreamingLog(void) {
     return gWriteSessionIsStreamingLog;      /* #851 -- see the header */
 }
 
+/* #860 / #1650 -- see the header. The predicate lives once, here; the read
+ * and the claim are its only two callers. */
+static inline bool sd_StreamingLogArmedUnlocked(
+        const sd_card_manager_settings_t *sd) {
+    return (sd != NULL) && sd->enable &&
+           (sd->mode == SD_CARD_MANAGER_MODE_WRITE) &&
+           gWriteSessionIsStreamingLog;
+}
+
+bool sd_card_manager_StreamingLogArmed(const sd_card_manager_settings_t *sd) {
+    bool armed;
+    taskENTER_CRITICAL();
+    armed = sd_StreamingLogArmedUnlocked(sd);
+    taskEXIT_CRITICAL();
+    return armed;
+}
+
+bool sd_card_manager_RequestStreamingLogTeardown(sd_card_manager_settings_t *sd) {
+    bool mine;
+    taskENTER_CRITICAL();
+    mine = sd_StreamingLogArmedUnlocked(sd);
+    if (mine) {
+        sd->mode = SD_CARD_MANAGER_MODE_NONE;
+    }
+    taskEXIT_CRITICAL();
+    if (mine) {
+        /* Outside the critical section: not O(1), and the claim is already
+         * made. Its result is not checked because a teardown is never
+         * refused -- sd_UpdateSettingsImpl's #589/#1439 refusal applies only
+         * to mode != NONE, and this passes NONE. */
+        (void)sd_card_manager_UpdateSettings(sd);
+    }
+    return mine;
+}
+
 bool sd_card_manager_IsIdle() {
     return (gSDCardData.currentProcessState == SD_CARD_MANAGER_PROCESS_STATE_IDLE ||
             gSDCardData.currentProcessState == SD_CARD_MANAGER_PROCESS_STATE_INIT);
