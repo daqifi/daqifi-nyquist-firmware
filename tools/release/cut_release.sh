@@ -161,9 +161,12 @@ require_no_release() {
 # duplicated header never passes; echoes that line.
 notes_line() {
   local file="$1" name="$2" lines n
-  # Any line containing the token counts, whatever precedes it (indent, a list
-  # marker, a blockquote, a non-breaking space), so no spelling of a second
-  # header can hide beside the one that is read.
+  # Counts every line containing the exact token **Name:**, whatever precedes
+  # it (indent, list marker, blockquote, non-breaking space), and refuses a
+  # matched line holding "<!--". Only that exact spelling is detected: another
+  # Markdown form of a duplicate header, or a header in a multi-line comment or
+  # code fence, is not. That limits only the prose: the tag and the assets are
+  # bound by the exact HEAD, cut-record and digest checks, not by this guard.
   lines="$(grep -F "**${name}:**" "$file" || true)"
   n="$(printf '%s' "$lines" | grep -c '' || true)"
   [ "$n" = "1" ] || die "main's notes have ${n} lines containing '**${name}:**'; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
