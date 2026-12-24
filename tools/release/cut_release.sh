@@ -104,8 +104,10 @@ set +e
 gh_out="$(gh release view "v${VER}" --repo daqifi/daqifi-nyquist-firmware --json isDraft --jq .isDraft 2>&1)"
 rc=$?
 set -e
-if [ $rc -eq 0 ]; then
-  die "a v${VER} release already exists (draft: ${gh_out}). Delete the draft deliberately if this cut is to replace it, or bump FIRMWARE_REVISION."
+if [ $rc -eq 0 ] && [ "$gh_out" = "true" ]; then
+  die "a DRAFT v${VER} release already exists, holding an earlier cut. Delete the draft deliberately if this cut is to replace it."
+elif [ $rc -eq 0 ]; then
+  die "a published v${VER} release already exists. Bump FIRMWARE_REVISION (via PR) before cutting."
 elif ! printf '%s' "$gh_out" | grep -q 'release not found'; then
   die "could not ask GitHub whether a v${VER} release exists (gh: ${gh_out}); refusing rather than guessing."
 fi
