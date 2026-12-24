@@ -365,7 +365,7 @@ inline static void microrl_delete(microrl_t * pThis)
             
             --pThis->cmdlen;
             memmove(pThis->cmdline + pThis->dataCursor,
-                    pThis->cmdline + pThis->cmdlen,
+                    pThis->cmdline + pThis->dataCursor + 1,
                     pThis->cmdlen - pThis->dataCursor);
             pThis->cmdline[pThis->cmdlen] = '\0'; // Make sure its remains null terminated
             
@@ -778,7 +778,11 @@ void microrl_insert_char (microrl_t * pThis, int ch)
                 // when the cursor was at the end.
                 {
                     int wasAtEnd = (pThis->dataCursor == pThis->cmdlen);
-                    if (buffer_insert_text (pThis, (char*)&ch, 1))
+                    // DAQiFi modification: keep room for the terminator that
+                    // new_line_handler appends. Without it libscpi holds the
+                    // line, reports nothing, and refuses the NEXT command.
+                    if ((pThis->cmdlen + 1 + (int)strlen(ENDL) < _COMMAND_LINE_LEN)
+                        && buffer_insert_text (pThis, (char*)&ch, 1))
                     {
                         if (pThis->terminalPos == 0 || !wasAtEnd)
                         {

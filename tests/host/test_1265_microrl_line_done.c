@@ -16,6 +16,9 @@
  *     (CRLF, LF, empty line);
  *   - nothing is printed after line_done.
  *
+ * Also here, on the same harness: Backspace in the middle of a line removes
+ * one character and keeps the rest.
+ *
  * `check_1265_microrl.py` compiles this against microrl.c and then against each
  * MUTANT of it and requires the named case to go red.
  * ========================================================================== */
@@ -216,6 +219,31 @@ TEST(clearing_the_history_leaves_the_echo_byte_identical) {
     ASSERT_TRUE(strcmp(with, "*E") == 0);
 }
 
+/* Backspace removes the character before the cursor, wherever the cursor is;
+ * what stands after it moves up by one. */
+static void expect_line(const char *keys, const char *line) {
+    start(1, 0);
+    feed(keys);
+    feed("\r");
+    if (strcmp(gLastExec, line) != 0) {
+        printf("    executed \"%s\", expected \"%s\"\n", gLastExec, line);
+    }
+    ASSERT_TRUE(strcmp(gLastExec, line) == 0);
+}
+#define LEFT "\x1b[D"
+TEST(backspace_in_the_middle_of_a_line_keeps_the_rest) {
+    expect_line("abcdef" LEFT LEFT LEFT "\b", "abdef");
+    expect_line("abcdef" LEFT LEFT LEFT "\x7f" "\x7f", "adef");
+    expect_line("abcdef" LEFT LEFT LEFT LEFT LEFT "\b", "bcdef");
+    expect_line("SYST:STR:STARTT 1000" LEFT LEFT LEFT LEFT LEFT "\b", "SYST:STR:START 1000");
+    expect_line("abXdef" LEFT LEFT LEFT "\b" "c", "abcdef");
+}
+TEST(backspace_at_the_ends_of_a_line) {
+    expect_line("abc\b", "ab");
+    expect_line("abc" LEFT "\b", "ac");
+    expect_line("abc" LEFT LEFT LEFT "\b", "abc");
+}
+
 int main(void) {
     RUN(line_done_runs_after_execute_and_after_the_prompt_usb_console);
     RUN(line_done_runs_after_execute_and_after_the_prompt_tcp_console);
@@ -227,5 +255,7 @@ int main(void) {
     RUN(up_arrow_recalls_the_previous_line);
     RUN(a_cleared_history_recalls_nothing);
     RUN(clearing_the_history_leaves_the_echo_byte_identical);
+    RUN(backspace_in_the_middle_of_a_line_keeps_the_rest);
+    RUN(backspace_at_the_ends_of_a_line);
     return TEST_SUMMARY();
 }
