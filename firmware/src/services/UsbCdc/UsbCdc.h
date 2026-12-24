@@ -234,6 +234,11 @@ extern "C" {
      */
     size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len);
 
+    /* #1641: UsbCdc_WriteToBuffer to the default client, for the STREAM only:
+     * the one USB write measured into UsbRingMinFreeBytes, so replies after
+     * STOP cannot move a finished session's low-water mark. */
+    size_t UsbCdc_WriteStreamToBuffer(const char* data, size_t len);
+
     /** fw#1361: UsbCdc_WriteToBuffer for the default client, except that
      *  nothing is queued (returns 0) if refuse() is true when checked under the
      *  write mutex. The reopen recovery marks an SD reply abandoned before it
@@ -242,7 +247,7 @@ extern "C" {
     size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void));
 
     /* #1641: the USB write ring's low-water mark since the last reset (the
-     * least free space a producer saw, including an add refused for space),
+     * least free space a stream write saw, including an add refused for space),
      * or -1 if no write has reached the ring since. Reset by STR:STATS:CLEar
      * and at each session arm (START, THR, WIFI:FINd); the reset never blocks,
      * so it is safe mid-stream. */

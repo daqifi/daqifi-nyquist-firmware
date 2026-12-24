@@ -1327,14 +1327,17 @@ size_t UsbCdc_WriteBuffFreeSize(UsbCdcData_t* client) {
 }
 
 /* #1641 (via #1621): the USB write ring's low-water mark -- the least free
- * space any producer saw, under wMutex, after an add or on an add refused for
- * space (the ring at its fullest). UINT32_MAX = no write has reached the ring
- * since the last reset. A try-lock refusal is not recorded: it says the mutex
- * was busy, not that the ring was full. Only the default client is measured
- * (the one STR:STATS? reports). SCPI replies on USB share this ring, so a
- * session that never filled it reads close to the ring size, less whatever
- * the replies queued. Written in a critical section, only for a new minimum;
- * read as one aligned 32-bit load.
+ * space a STREAM write saw, under wMutex, after its add or on an add refused
+ * for space (the ring at its fullest). UINT32_MAX = no stream write has reached
+ * the ring since the last reset. Only the stream producer
+ * (UsbCdc_WriteStreamToBuffer) is measured (fw#1643 r2): SCPI replies, echo
+ * and SD:GET chunks share the ring, so they still show as space a later stream
+ * write did not find, but a reply after STOP -- or into the idle-sized ring an
+ * SD:GET re-partitions to -- cannot move the finished session's mark. So the
+ * value freezes when the stream stops, like every other STR:STATS? field. A
+ * try-lock refusal is not recorded: it says the mutex was busy, not that the
+ * ring was full. Written in a critical section, only for a new minimum; read
+ * as one aligned 32-bit load.
  *
  * The reset takes no mutex (STATS:CLEar runs mid-stream, fw#1643 r1): it bumps
  * gUsbRingEpoch in the same critical section. Each producer reads the epoch
@@ -1375,7 +1378,9 @@ void UsbCdc_ResetRingMetrics(void) {
     taskEXIT_CRITICAL();
 }
 
-size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) {
+/* The one add-to-ring body. `measure` is true only for the stream producer
+ * (UsbCdc_WriteStreamToBuffer): see gUsbRingMinFree. */
+static size_t UsbCdc_AddToRing(UsbCdcData_t* client, const char* data, size_t len, bool measure) {
 #if PB_PROFILE_COUNTERS
     uint32_t wbStart = _CP0_GET_COUNT();
 #endif
@@ -1398,13 +1403,17 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     // Streaming_WriteWithRetry — no data loss.
     size_t currentFree = CircularBuf_NumBytesFree(&client->wCirbuf);
     if (currentFree < len) {
-        UsbCdc_NoteRingFree(client, currentFree, ringEpoch);   /* #1641: refused for space */
+        if (measure) {
+            UsbCdc_NoteRingFree(client, currentFree, ringEpoch);   /* #1641: refused for space */
+        }
         xSemaphoreGive(client->wMutex);
         return 0;
     }
 
     size_t bytesAdded = CircularBuf_AddBytes(&client->wCirbuf, (uint8_t*) data, len);
-    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf), ringEpoch);   /* #1641 */
+    if (measure) {
+        UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf), ringEpoch);   /* #1641 */
+    }
     xSemaphoreGive(client->wMutex);
 
 #if PB_PROFILE_COUNTERS
@@ -1418,6 +1427,14 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     return bytesAdded;
 }
 
+size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) {
+    return UsbCdc_AddToRing(client, data, len, false);
+}
+
+size_t UsbCdc_WriteStreamToBuffer(const char* data, size_t len) {
+    return UsbCdc_AddToRing(&gRunTimeUsbSttings, data, len, true);
+}
+
 size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void)) {
     UsbCdcData_t* client = &gRunTimeUsbSttings;
     if ((len == 0) || (refuse == NULL)) return 0;
@@ -1425,14 +1442,8 @@ size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(v
         return 0;
     }
     size_t bytesAdded = 0;
-    const uint32_t ringEpoch = gUsbRingEpoch;   /* #1641: before any free-space reading */
-    if (!refuse()) {
-        size_t freeNow = CircularBuf_NumBytesFree(&client->wCirbuf);
-        if (freeNow >= len) {
-            bytesAdded = CircularBuf_AddBytes(&client->wCirbuf, (uint8_t*) data, len);
-            freeNow = CircularBuf_NumBytesFree(&client->wCirbuf);
-        }
-        UsbCdc_NoteRingFree(client, freeNow, ringEpoch);   /* #1641: after the add, or refused for space */
+    if (!refuse() && (CircularBuf_NumBytesFree(&client->wCirbuf) >= len)) {
+        bytesAdded = CircularBuf_AddBytes(&client->wCirbuf, (uint8_t*) data, len);
     }
     xSemaphoreGive(client->wMutex);
     return bytesAdded;

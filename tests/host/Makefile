@@ -1398,9 +1398,11 @@ $(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC)
 
 # #1641 (in #1643): the USB write ring's low-water mark (UsbRingMinFreeBytes).
 #
-# The sentinel and epoch variables, UsbCdc_NoteRingFree, UsbCdc_GetRingMinFreeBytes and
-# UsbCdc_ResetRingMetrics are spliced VERBATIM out of UsbCdc.c and run against
-# stub locks. check_1621_ring_wiring.py pins their call sites (both producers,
+# The sentinel and epoch variables, UsbCdc_NoteRingFree, UsbCdc_GetRingMinFreeBytes,
+# UsbCdc_ResetRingMetrics, the producers (UsbCdc_AddToRing and its three entry
+# points) and the ring swap UsbCdc_SetWriteBuffer are spliced VERBATIM out of
+# UsbCdc.c and run against a stub ring and stub locks (fw#1643 r2: only the
+# stream is measured, and a swap leaves a finished session's mark alone). check_1621_ring_wiring.py pins their call sites (both producers,
 # inside wMutex; the START and STATS:CLEar resets; the reply line last).
 USBLOW1641_BIN := run_1641_usb_ring_lowwater_tests
 USBLOW1641_GEN := gen_1641_usb_ring.h
@@ -1418,7 +1420,9 @@ $(USBLOW1641_BIN): test_1641_usb_ring_lowwater.c test_framework.h $(USBLOW1641_S
 	   echo "ERROR: #1641 -- expected gUsbRingMinFree and gUsbRingEpoch at column 0, got $$n line(s)."; \
 	   rm -f $(USBLOW1641_GEN); exit 1; \
 	 fi; \
-	 for fn in "static void UsbCdc_NoteRingFree" "int32_t UsbCdc_GetRingMinFreeBytes" "void UsbCdc_ResetRingMetrics"; do \
+	 for fn in "static void UsbCdc_NoteRingFree" "int32_t UsbCdc_GetRingMinFreeBytes" "void UsbCdc_ResetRingMetrics" \
+	           "static size_t UsbCdc_AddToRing" "size_t UsbCdc_WriteToBuffer" "size_t UsbCdc_WriteStreamToBuffer" \
+	           "size_t UsbCdc_WriteToBufferUnless" "void UsbCdc_SetWriteBuffer"; do \
 	   n=`grep -c "^$$fn(" $(USBLOW1641_SRC)`; \
 	   if [ "$$n" -ne 1 ]; then \
 	     echo "ERROR: #1641 -- '$$fn' must appear once at column 0 in"; \
@@ -1428,7 +1432,7 @@ $(USBLOW1641_BIN): test_1641_usb_ring_lowwater.c test_framework.h $(USBLOW1641_S
 	   sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(USBLOW1641_SRC) | tr -d '\r' > $(USBLOW1641_GEN).tmp; \
 	   lines=`wc -l < $(USBLOW1641_GEN).tmp | tr -d ' '`; \
 	   last=`tail -1 $(USBLOW1641_GEN).tmp | tr -d '[:space:]'`; \
-	   if [ "$$lines" -lt 3 ] || [ "$$lines" -gt 40 ] || [ "$$last" != "}" ]; then \
+	   if [ "$$lines" -lt 3 ] || [ "$$lines" -gt 70 ] || [ "$$last" != "}" ]; then \
 	     echo "ERROR: #1641 -- could not splice '$$fn': $$lines line(s) ending in '$$last'."; \
 	     rm -f $(USBLOW1641_GEN) $(USBLOW1641_GEN).tmp; exit 1; \
 	   fi; \

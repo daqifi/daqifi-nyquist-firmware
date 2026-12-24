@@ -193,9 +193,6 @@ static void xSemaphoreGive(int m) {
     if (gSdOnGive) { gSdOnGive = 0; gSdLanded = UsbCdc_WriteToBufferUnless("SD", 2, sd_reply_abandoned); }
 }
 static uint32_t CircularBuf_NumBytesFree(CircularBuf_t *b) { return RING_CAP - b->n; }
-/* #1641: the USB ring low-water note -- its own test is run_1641_usb_ring_lowwater_tests. */
-static volatile uint32_t gUsbRingEpoch;   /* read by the spliced producers (fw#1643 r1) */
-static void UsbCdc_NoteRingFree(const void *c, size_t f, uint32_t e) { (void)c; (void)f; (void)e; }
 static size_t CircularBuf_AddBytes(CircularBuf_t *b, uint8_t *d, size_t len) {
     memcpy(b->b + b->n, d, len); b->n += (uint32_t)len; return len;
 }
