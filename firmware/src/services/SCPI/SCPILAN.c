@@ -1592,7 +1592,14 @@ scpi_result_t SCPI_I2cScan(scpi_t * context) {
     if (buf == NULL) { return SCPI_RES_ERR; }
     uint8_t *alist = buf;                          /* [0..127]    */
     char    *out   = (char *)(buf + 128);          /* [128..2047] */
-    uint8_t n = UserI2c_Scan(alist, USER_I2C_MAX_SCAN_DEVICES);
+    const char* err = NULL;
+    uint8_t n = UserI2c_Scan(alist, USER_I2C_MAX_SCAN_DEVICES, &err);
+    if (err != NULL) {
+        /* A short list would read as "nothing else on the bus". */
+        SCPI_ResponseBuf_Give();
+        SCPI_ExecutionError(context, err);
+        return SCPI_RES_ERR;
+    }
     int off = 0;
     out[0] = '\0';
     for (uint8_t i = 0; i < n; ++i) {

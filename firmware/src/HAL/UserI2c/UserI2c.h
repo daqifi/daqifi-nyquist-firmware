@@ -112,9 +112,11 @@ uint32_t UserI2c_GetActualFrequency(void);
 /**
  * 7-bit address sweep (0x08..0x77). Writes each address (R/W=0) and records the
  * ones that ACK into @p addrs (up to @p maxAddrs). @return the number found, or
- * 0 if not enabled. Diagnostic only -- issue this off the streaming path.
+ * 0 if not enabled. A bus timeout ends the sweep early: @p err then says so and
+ * the list is incomplete. @p err is left alone otherwise. Diagnostic only --
+ * issue this off the streaming path.
  */
-uint8_t UserI2c_Scan(uint8_t* addrs, uint8_t maxAddrs);
+uint8_t UserI2c_Scan(uint8_t* addrs, uint8_t maxAddrs, const char** err);
 
 /**
  * Combined transfer to a 7-bit @p addr7: write @p wlen bytes, then (if

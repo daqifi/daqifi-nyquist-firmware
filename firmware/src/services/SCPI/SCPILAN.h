@@ -260,7 +260,8 @@ scpi_result_t SCPI_I2cSegmentGet(scpi_t * context);
 scpi_result_t SCPI_I2cFreqSet(scpi_t * context);
 /*! SCPI: SYST:COMM:I2C:FREQuency? -> JSON {Freq,ActualFreq}. */
 scpi_result_t SCPI_I2cFreqGet(scpi_t * context);
-/*! SCPI: SYST:COMM:I2C:SCAN? -> comma list of ACKing 7-bit addresses. */
+/*! SCPI: SYST:COMM:I2C:SCAN? -> comma list of ACKing 7-bit addresses, or -200
+ *  if the bus timed out during the sweep. */
 scpi_result_t SCPI_I2cScan(scpi_t * context);
 /*! SCPI: SYST:COMM:I2C:TRANsfer? <addr>,<hexWrite>,<nRead> -> read bytes as hex. */
 scpi_result_t SCPI_I2cTransfer(scpi_t * context);

@@ -490,7 +490,7 @@ uint32_t UserI2c_GetActualFrequency(void) {
     return gActualFreqHz;
 }
 
-uint8_t UserI2c_Scan(uint8_t* addrs, uint8_t maxAddrs) {
+uint8_t UserI2c_Scan(uint8_t* addrs, uint8_t maxAddrs, const char** err) {
     if (addrs == NULL || maxAddrs == 0u) { return 0u; }
     xSemaphoreTake(i2c_Mutex(), portMAX_DELAY);
     uint8_t found = 0u;
@@ -501,6 +501,7 @@ uint8_t UserI2c_Scan(uint8_t* addrs, uint8_t maxAddrs) {
                 addrs[found++] = a;
             } else if (r == I2C_XFER_TIMEOUT) {
                 i2c_BusRecover();   /* hung bus: recover once and stop the sweep */
+                if (err) { *err = "I2C: scan stopped by a bus timeout (bus recovered)"; }
                 break;
             }
             /* NACK = address absent -> keep scanning */

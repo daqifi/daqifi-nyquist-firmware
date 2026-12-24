@@ -2642,6 +2642,15 @@ check-1485-standby-health: check_1485_standby_health_wiring.py \
 	  || { python3 check_1485_standby_health_wiring.py --self-test; exit 1; }
 	@python3 check_1485_standby_health_wiring.py
 
+# A bus timeout during I2C:SCAN? is an error, not a short list. Runs
+# UserI2c_Scan() and SCPI_I2cScan() against a stubbed bus.
+I2CSCAN_SRCS := ../../firmware/src/HAL/UserI2c/UserI2c.c ../../firmware/src/services/SCPI/SCPILAN.c
+.PHONY: check-i2c-scan-bus-timeout
+check-i2c-scan-bus-timeout: check_i2c_scan_bus_timeout.py $(I2CSCAN_SRCS) $(RECIPES)
+	@python3 check_i2c_scan_bus_timeout.py --self-test $(I2CSCAN_SRCS) >/dev/null \
+	  || { python3 check_i2c_scan_bus_timeout.py --self-test $(I2CSCAN_SRCS); exit 1; }
+	@python3 check_i2c_scan_bus_timeout.py $(I2CSCAN_SRCS)
+
 # #1556: a low battery ends a recording with its file closed, also when OBDiag 0
 # keeps an old battery percentage. Runs PowerApi.c's two state handlers.
 .PHONY: check-1556-low-battery
@@ -9896,7 +9905,7 @@ check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_fram
 check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml ../../bootloader/firmware/src/system_config/usbdevice_pic32mz_ef_sk/system_config.h $(RECIPES)
 	@python3 check_1626_dio_enable_boot_latch.py
 
-run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-i2c-scan-bus-timeout check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
