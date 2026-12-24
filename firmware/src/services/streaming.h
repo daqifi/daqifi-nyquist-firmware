@@ -495,7 +495,14 @@ static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2us
  * their existing terms still bind (1ch=9000, 5ch=7500, 10ch, 16ch unchanged).
  * cMon fit to 0 — monitoring load is captured by `armed`. CSV is byte-bound
  * (the transport term binds it below this), so this is PB-only. Applied for the
- * SD interface only; UsbAndSd is uncharacterized (separate follow-up).
+ * SD interface and, since #1628, to any USB or USB+SD session that also writes
+ * the SD log (Streaming_SdAdditiveApplies). That extension is never-over by
+ * argument, not by measurement: the same writer task loses the same CPU, plus
+ * a USB stream's. The caller applies it only in the NQ1 additive branch (at
+ * least one analog channel), so a session with no analog channel gets no SD
+ * term on any interface. That is a known gap, not a sound exemption: with
+ * OBDiag on (the default) such a session still arms the scan, and this fit was
+ * never made at zero user channels (#1653).
  */
 static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
                                                    uint32_t nMon, uint32_t isProtoBuf) {
@@ -904,6 +911,75 @@ static inline uint32_t Streaming_TransportMaxFreq(StreamingInterface interface,
 }
 
 /**
+ * Will this START write an SD log alongside its interface? (#1628)
+ *
+ * The one definition START (to open the log) and the cap (to bound the rate
+ * the log has to keep up with) share; the auto-buffer partition still keeps its
+ * own equivalent copy. They used to be separate: START
+ * logged on any non-WiFi interface, while the cap added SD terms only for the
+ * SD interface, so a USB stream with logging on was admitted at the USB cap
+ * and the log lost about three quarters of its data. One predicate means the
+ * cap cannot be computed for a different session than the one START sets up.
+ *
+ * WiFi never logs: SD and WiFi share one SPI bus (#1529 refuses that START).
+ */
+static inline bool Streaming_SdLoggingFor(StreamingInterface iface,
+                                          bool sdEnabled, bool fileNamed) {
+    return (iface != StreamingInterface_WiFi) && sdEnabled && fileNamed;
+}
+
+/**
+ * Does the NQ1 SD writer-vs-scan term (#574) bound this session? (#1628)
+ *
+ * Whenever the session writes the SD log: the SD interface always does, and
+ * USB or UsbAndSd do when Streaming_SdLoggingFor says so. The caller consults
+ * this only in the NQ1 additive branch (at least one analog channel), so a
+ * session with no analog channel gets no SD term: a known, unmeasured gap
+ * (#1653), not a sound exemption, since OBDiag still arms the scan there. The term is a
+ * ceiling on the SD writer task, which loses CPU to the scan's ISRs; the same
+ * task does the same writes in all three, and a USB stream on top only adds
+ * load, so a ceiling measured on SD alone is never over for the others. It
+ * used to apply to the SD interface only, so a USB session that logged, with
+ * either spelling, could be admitted above the rate its own log sustains.
+ */
+static inline bool Streaming_SdAdditiveApplies(StreamingInterface iface,
+                                               bool sdLogging) {
+    return (iface == StreamingInterface_SD) ||
+           ((iface == StreamingInterface_USB ||
+             iface == StreamingInterface_UsbAndSd) && sdLogging);
+}
+
+/**
+ * The transport term for a session, including the SD log it writes (#1628).
+ *
+ * Without SD logging this is Streaming_TransportMaxFreq(iface, ...), unchanged.
+ * A USB session that also logs to SD IS the UsbAndSd workload: the same
+ * buffer partition, the same no-wait USB branch in the encoder, the same SD
+ * writes. So it takes UsbAndSd's curve, the one transport curve measured on
+ * this workload (#719, walk-down validated with the SD side counted), and the
+ * two spellings of one session get one cap. That curve is at or below USB's
+ * in every cell (pinned by tests/host/check_1628_sd_logging_cap.py).
+ *
+ * Not the SD interface's curve: its CSV and JSON fits were pulled down by
+ * many-channel SD-only soaks (the CSV A 42000->36000 note above), so at low
+ * channel counts they sit far under rates measured clean on this workload
+ * (CSV 2 ch: 2571 Hz against 7500 Hz validated, #719). The SD writer's own
+ * ceiling is applied separately, as the #574 term (Streaming_SdAdditiveApplies).
+ */
+static inline uint32_t Streaming_SessionTransportMaxFreq(StreamingInterface iface,
+                                                         bool sdLogging,
+                                                         StreamingEncoding encoding,
+                                                         uint32_t totalChannels,
+                                                         uint32_t isNQ1,
+                                                         uint32_t dioOn) {
+    if (iface == StreamingInterface_USB && sdLogging) {
+        iface = StreamingInterface_UsbAndSd;
+    }
+    return Streaming_TransportMaxFreq(iface, encoding, totalChannels,
+                                      isNQ1, dioOn);
+}
+
+/**
  * The individual terms the streaming cap is the min() of (#921).
  *
  * The enforced cap is a min() over several independently-derived bounds, but
@@ -934,8 +1010,10 @@ typedef struct {
      *  still use the legacy envelope, it carries Streaming_ComputeMaxFreq
      *  instead -- the same POSITION in the min(), a different law. Never 0. */
     uint32_t adcAdditiveHz;
-    /** Per-interface, per-format transport term (Streaming_TransportMaxFreq).
-     *  Always applicable, so never 0. */
+    /** Per-interface, per-format transport term. Streaming_TransportMaxFreq
+     *  for the interface, or, for a USB session that also logs to SD, the
+     *  USB+SD curve (Streaming_SessionTransportMaxFreq, #1628). Always
+     *  applicable, so never 0. */
     uint32_t transportHz;
     /** Scan-retrigger bound, 0 when no MODULE7 scan is armed. NQ1:
      *  MC12b_HardwareScanMaxFreq (the FRM-documented #539 limit). NQ2/NQ3:
@@ -943,8 +1021,11 @@ typedef struct {
      *  EOS/event terms). */
     uint32_t scanBoundHz;
     /** SD writer-vs-scan term (Streaming_SdAdditiveCap_NQ1, #574). Non-zero
-     *  only on NQ1 with ActiveInterface == SD; 0 everywhere else, including
-     *  UsbAndSd, which is uncharacterized and deliberately not bounded here. */
+     *  only on NQ1, only for a session with at least one analog channel,
+     *  and only when it writes the SD log: the SD interface, or USB /
+     *  UsbAndSd with SD logging on (Streaming_SdAdditiveApplies, #1628).
+     *  0 everywhere else, including a session with no analog channel (#1653,
+     *  a known gap). */
     uint32_t sdAdditiveHz;
     /** Enabled public channel count THIS computation used.
      *
@@ -1396,6 +1477,19 @@ void Streaming_ReportEncoderSampleLoss(uint32_t samples);
 uint8_t Streaming_StatsEpoch(void);
 
 /**
+ * #1377/#1570: whether this session logs the digital port: the enable frozen
+ * by the last Streaming_BuildChannelMapping, and not a PIPELINE benchmark
+ * (that mode never samples the port). The SD header's digital_port_logged and
+ * the stream-start choice of set layout (Streaming_SetDioInSet) both come from
+ * here, so a file says the port is logged exactly when its sets carry it.
+ * Every start path builds the mapping before it sizes the pool.
+ */
+bool Streaming_SessionLogsDio(void);
+void Streaming_SetDioInSet(bool on);
+bool Streaming_DioInSet(void);
+bool Streaming_DioLayoutMoved(void);
+
+/**
  * #1390: an encoder calls one of these, with the sample's statsEpoch, for
  * each AIN sample / DIO element whose bytes it has COMMITTED to the packet
  * being built -- after its pop succeeded and its bytes were kept, never on a
@@ -1481,7 +1575,11 @@ typedef struct {
      * has to test this counter directly rather than infer it. */
     uint32_t encoderDroppedSamples;
     uint32_t encoderDroppedSamplesSteady;
-    uint32_t dioDroppedSamples;     // DIO queue full — PushBack returned false (#296)
+    /* #296: DIO queue full. #1570 retired that queue: a tick's digital
+     * sample rides in its set and is lost or delivered with it, so nothing
+     * books these any more. Kept, reading 0, because STATS? prints them and
+     * clients parse the field. */
+    uint32_t dioDroppedSamples;
     uint32_t dioDroppedSamplesSteady;
     uint32_t queueDroppedSamplesSteady;  // post-grace subset of queueDroppedSamples
     uint32_t eosOverruns;      // EOS notifications coalesced (>1 per wake) (#295)
@@ -1652,9 +1750,6 @@ void Streaming_ClearStats(void);
 // #388 profile counter accumulator hooks are declared in
 // streaming_profile.h, included near the top of this file.
 
-// Increment DIO dropped sample counter (called from DIO_StreamingTrigger).
-// 32-bit increment on PIC32MZ — single writer (deferred ISR task, pri 9).
-void Streaming_IncrDioDropped(void);
 
 // Increment EOS coalesce counter (called from MC12bADC_EosInterruptTask).
 // @param missed Number of coalesced notifications (notifCount - 1).

@@ -60,7 +60,7 @@ bool DIO_WriteStateSingle( uint8_t dataIndex );
  *          config is not updated, so DIO_WriteStateSingle on the next
  *          streaming tick would re-apply the user's config and stomp
  *          this override. Use DIO_ProbeReleasePair when done, and/or
- *          arrange for DIO_StreamingTrigger to skip the channel (e.g.
+ *          arrange for DIO_StreamingSample to skip the channel (e.g.
  *          via DioProbe_IsChannelOwned).
  *
  * @param[in] channel  DIO channel index (0..15)
@@ -78,7 +78,7 @@ bool DIO_ProbeActivatePair(uint8_t channel);
  *
  * @warning Pair only with DIO_ProbeActivatePair. Calling this on a
  *          channel under normal user control will transiently break
- *          its driver state until the next DIO_StreamingTrigger tick
+ *          its driver state until the next DIO_StreamingSample tick
  *          re-applies the runtime config.
  *
  * @param[in] channel  DIO channel index (0..15)
@@ -103,17 +103,14 @@ bool DIO_ReadSampleByMask(DIOSample* sample, uint32_t mask);
 bool DIO_ReadChannelLevel(uint8_t channel, bool* level);
 
 /*!
- * Performs periodic tasks for DIO
+ * One streaming tick of the digital port: drive the output pins, then read
+ * every pin into `latest` (mask = the pins that are DIO, not probe- or
+ * peripheral-owned). Queues nothing (#1570): in a session whose sets carry a
+ * digital slot, the caller packs `latest` into the tick's analog set before
+ * queueing it, so the two are delivered whole or lost whole.
  * @param latest Storage for the latest values
- * @param streamingSamples Storage for the latest streaming values
- * @param tickStamp The tick's trigStamp. The queued streaming sample carries it,
- *        so an encoder can match the sample to the analog set of the same tick
- *        (#1567); `latest` keeps the time the pins were read. 0 = this tick's
- *        analog set was not queued: no streaming sample is queued either, so a
- *        tick is queued whole or not at all. `latest` is updated regardless.
  */
-void DIO_StreamingTrigger( DIOSample* latest, DIOSampleList* streamingSamples,
-                           uint32_t tickStamp );
+void DIO_StreamingSample( DIOSample* latest );
 
 /*!
  * Enable PWM on a single PWM channel

@@ -1076,6 +1076,21 @@ bool DRV_SPI_ClientHasPending(DRV_HANDLE h)
     return gQueueCount > 0U;
 }
 
+/* #1657: the detect-poll handover capture is diagnostics only; this model does
+ * not drive it, so a poll reads as uncaptured. */
+void DRV_SPI_HandoverArm(DRV_HANDLE h)
+{
+    (void) h;
+}
+
+bool DRV_SPI_HandoverGet(DRV_HANDLE h, bool* prevOther, uint8_t* prevLastTx)
+{
+    (void) h;
+    (void) prevOther;
+    (void) prevLastTx;
+    return false;
+}
+
 void DRV_SPI_ChipSelectHold(DRV_HANDLE h, bool hold)
 {
     (void) h;
@@ -2589,6 +2604,7 @@ TEST(abort_cause_is_named_in_the_resend_log)
     gFault.exceptResync = true;
     ASSERT_EQ(writeBlocks(30U, data, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
     ASSERT_TRUE(logged("re-sending blk=30", "cause=spi-add"));
+    ASSERT_TRUE(logged("re-sending blk=30", "R1=0x00)"));   /* #1657: not an R1 cause */
     ASSERT_FALSE(logged("write failed", NULL));
 }
 
@@ -2604,6 +2620,15 @@ TEST(abort_cause_is_named_in_the_failure_log)
     ASSERT_EQ(writeBlocks(30U, data, 1U), DRV_SDSPI_EVENT_COMMAND_ERROR);
     ASSERT_TRUE(logged("re-sending blk=30", "cause=r1"));
     ASSERT_TRUE(logged("write failed blk=30", "tries=3 cause=r1"));
+    /* #1657: the refused write's R1 reaches the re-send line and the ring. */
+    ASSERT_TRUE(logged("re-sending blk=30", "R1=0x20)"));
+    {
+        DRV_SDSPI_DETECT_STATS ds;
+        DRV_SDSPI_GetDetectStats(0, &ds);
+        ASSERT_EQ(ds.wrR1Count, 3U);
+        ASSERT_EQ(ds.wrR1[0], 0x20U);
+        ASSERT_EQ(ds.wrR1[2], 0x20U);
+    }
     assertCardHealthy(31U);
 }
 

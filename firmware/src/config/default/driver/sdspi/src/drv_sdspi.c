@@ -788,6 +788,7 @@ static void lDRV_SDSPI_WriteResyncEnd(DRV_SDSPI_OBJ* dObj, bool resolved)
          * it instead of holding the bus through more attempts. The next
          * request starts with a fresh budget and resyncs first. */
         dObj->writeInDoubtRetries = DRV_SDSPI_WRITE_IN_DOUBT_RETRIES;
+        dObj->cmdResyncFail = true;     /* #1657 */
         /* Raises CS and releases the lock taken in RESYNC_START. */
         dObj->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;
     }
@@ -1054,6 +1055,103 @@ static void lDRV_SDSPI_WriteResyncTasks(DRV_SDSPI_OBJ* dObj)
     }
 }
 
+/* #1657: count one attached-card detect poll at its outcome (kind 0 = the CID
+ * matched; 'R', 'F', 'T', 'X', 'W', 'C' = the failures DRV_SDSPI_DETECT_STATS
+ * documents), split by what its first transfer followed on the bus. Every
+ * update is in one critical section, so DRV_SDSPI_GetDetectStats never sees a
+ * poll half counted. The ring keeps this command's R1 for 'R', 'F', 'T' and
+ * 'C', and 0x00 for 'X', 'W' and 'A' ('A' is a poll abandoned mid-command,
+ * whose R1, if any, the command never got to judge). Diagnostics only: every
+ * caller takes the same branch it took before. SD task only (DRV_SDSPI_
+ * ReleaseBus, which also counts a poll, is called from the SD task too). */
+static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
+{
+    bool other = false;
+    uint8_t lastTx = 0xFFU;
+    /* A record with no submit accepted since the arm is not this poll's: see
+     * detXferAccepted in drv_sdspi_local.h. */
+    const bool captured = dObj->detXferAccepted &&
+                          DRV_SPI_HandoverGet(dObj->spiDrvHandle, &other, &lastTx);
+    const bool afterOther = captured && other;
+    const bool bit0 = captured && ((lastTx & 0x01U) == 0U);
+    const uint8_t r1 = ((kind == (uint8_t)'X') || (kind == (uint8_t)'W') ||
+                        (kind == (uint8_t)'A'))
+                       ? 0x00U : dObj->cmdResponse.response1.byte;
+    OSAL_CRITSECT_DATA_TYPE crit;
+    uint32_t idx;
+
+    crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+    dObj->detPolls++;
+    if (!captured)
+    {
+        dObj->detPollsUncaptured++;
+    }
+    if (afterOther)
+    {
+        dObj->detPollsAfterOther++;
+    }
+    if (bit0)
+    {
+        dObj->detPollsLastBit0++;
+    }
+    if (kind != 0U)
+    {
+        dObj->detFails++;
+        switch (kind)
+        {
+            case (uint8_t)'R': dObj->detFailR1++;      break;
+            case (uint8_t)'F': dObj->detFailNoReply++; break;
+            case (uint8_t)'C': dObj->detFailCid++;     break;
+            case (uint8_t)'A': dObj->detFailReleased++; break;
+            default:           dObj->detFailCmd++;     break;   /* 'T', 'X', 'W' */
+        }
+        if (afterOther)
+        {
+            dObj->detFailsAfterOther++;
+        }
+        if (bit0)
+        {
+            dObj->detFailsLastBit0++;
+        }
+        idx = dObj->detRingSeq % DRV_SDSPI_DETECT_RING_LEN;
+        dObj->detRingKind[idx] = kind;
+        dObj->detRingR1[idx] = r1;
+        dObj->detRingSeq++;
+    }
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
+}
+
+/* #1657: kind of a failed CMD10 (DRV_SDSPI_CMD_EXEC_ERROR), from the flags
+ * DRV_SDSPI_CMD_FRAME_PACKET clears: 'W' a resync of a write in doubt ran in
+ * its place and failed; 'F' it ran out of NCR tries (every R1 byte was 0xFF:
+ * the card never answered); 'T' its R1 arrived but a later transfer (the 8
+ * trailing clocks) failed or was refused; 'X' it failed before any R1 (a
+ * refused or failed command transfer, an aborted transfer pending, or a
+ * resync whose timer could not start). Not
+ * response1.byte, which nothing resets per command. */
+static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ* const dObj)
+{
+    uint8_t kind = (uint8_t)'X';
+
+    if (dObj->cmdResyncFail)
+    {
+        kind = (uint8_t)'W';
+    }
+    else if (dObj->cmdNoReply)
+    {
+        kind = (uint8_t)'F';
+    }
+    else if (dObj->cmdR1Read)
+    {
+        kind = (uint8_t)'T';
+    }
+    else
+    {
+        /* 'X' */
+    }
+    return kind;
+}
+
 static void lDRV_SDSPI_CommandSend
 (
     SYS_MODULE_OBJ object,
@@ -1118,6 +1216,11 @@ static void lDRV_SDSPI_CommandSend
     switch (dObj->cmdState)
     {
         case DRV_SDSPI_CMD_FRAME_PACKET:
+
+            /* #1657: a new attempt at this command; see drv_sdspi_local.h. */
+            dObj->cmdNoReply = false;
+            dObj->cmdR1Read = false;
+            dObj->cmdResyncFail = false;
 
             /* #1337: the frame is built here and sent from SEND_PACKET, maybe
              * passes later. Built while an aborted transfer is pending, it
@@ -1274,6 +1377,7 @@ static void lDRV_SDSPI_CommandSend
                     if (dObj->ncrTries == 0U)
                     {
                         /* Abort the command operation. */
+                        dObj->cmdNoReply = true;    /* #1657 */
                         dObj->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;
                     }
                     else
@@ -1284,6 +1388,7 @@ static void lDRV_SDSPI_CommandSend
                 }
 
                 /* Received the response */
+                dObj->cmdR1Read = true;     /* #1657 */
 
                 switch (gDrvSDSPICmdTable[command].responseType)
                 {
@@ -1718,6 +1823,14 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
                 cardStatus = DRV_SDSPI_IS_ATTACHED;
                 if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)
                 {
+                    /* #1657: record what the poll's first transfer follows,
+                     * and start it with no command's flags, whatever ran
+                     * last. */
+                    dObj->cmdNoReply = false;
+                    dObj->cmdR1Read = false;
+                    dObj->cmdResyncFail = false;
+                    dObj->detXferAccepted = false;
+                    DRV_SPI_HandoverArm(dObj->spiDrvHandle);
                     dObj->sdState = TASK_STATE_CARD_STATUS;
                     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND;
                 }
@@ -1741,6 +1854,7 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
                 }
                 else
                 {
+                    lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'R');
                     dObj->sdState = TASK_STATE_IDLE;
                     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CARD;
                     cardStatus = DRV_SDSPI_IS_DETACHED;
@@ -1748,6 +1862,7 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
             }
             else if (dObj->cmdState == DRV_SDSPI_CMD_EXEC_ERROR)
             {
+                lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));
                 dObj->sdState = TASK_STATE_IDLE;
                 dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CARD;
                 cardStatus = DRV_SDSPI_IS_DETACHED;
@@ -1773,6 +1888,7 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
             }
             else
             {
+                lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');
                 dObj->sdState = TASK_STATE_IDLE;
                 dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CARD;
                 cardStatus = DRV_SDSPI_IS_DETACHED;
@@ -1789,16 +1905,19 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
                 dObj->sdState = TASK_STATE_IDLE;
                 if (memcmp(dObj->pCidData, &gDrvSDSPITempCidData[object], DRV_SDSPI_CID_READ_SIZE - 1) == 0)
                 {
+                    lDRV_SDSPI_DetectPollDone(dObj, 0U);
                     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_DETCH;
                 }
                 else
                 {
+                    lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');
                     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CARD;
                     cardStatus = DRV_SDSPI_IS_DETACHED;
                 }
             }
             else if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
+                lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');
                 dObj->sdState = TASK_STATE_IDLE;
                 dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CARD;
                 cardStatus = DRV_SDSPI_IS_DETACHED;
@@ -3047,6 +3166,12 @@ static void lDRV_SDSPI_BufferIOTasks
                 }
                 else
                 {
+                    /* #1657: keep the R1 for the re-send log and the ring. */
+                    dObj->ioAbortR1 = dObj->cmdResponse.response1.byte;
+                    OSAL_CRITSECT_DATA_TYPE wrCrit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+                    dObj->wrR1Ring[dObj->wrR1Seq % DRV_SDSPI_DETECT_RING_LEN] = dObj->ioAbortR1;
+                    dObj->wrR1Seq++;
+                    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, wrCrit);
                     lDRV_SDSPI_IoAbort(dObj, DRV_SDSPI_ABORT_R1);
                 }
             }
@@ -3420,11 +3545,13 @@ static void lDRV_SDSPI_BufferIOTasks
                             ((dObj->sdCardType == DRV_SDSPI_MODE_NORMAL) ? DRV_SDSPI_MEDIA_BLOCK_SIZE : 1U);
                     dObj->cmd25BlocksDone = 0U;
                 }
-                LOG_E("SD: write in doubt, re-sending blk=%lu n=%lu (try %u, cause=%.12s)",
+                /* #1657: R1 is the refused command's reply for cause R1, else 0. */
+                LOG_E("SD: write in doubt, re-sending blk=%lu n=%lu (try %u, cause=%.12s, R1=0x%02X)",
                         (unsigned long)currentBufObj->blockStart,
                         (unsigned long)currentBufObj->nBlocks,
                         (unsigned)dObj->writeInDoubtRetries,
-                        lDRV_SDSPI_AbortName(dObj->ioAbortCause));
+                        lDRV_SDSPI_AbortName(dObj->ioAbortCause),
+                        (unsigned)((dObj->ioAbortCause == DRV_SDSPI_ABORT_R1) ? dObj->ioAbortR1 : 0U));
                 dObj->taskBufferIOState = DRV_SDSPI_TASK_PROCESS_WRITE;
                 break;
             }
@@ -3558,6 +3685,26 @@ SYS_MODULE_OBJ DRV_SDSPI_Initialize
     dObj->refuseThroughSeq      = 0U;
     dObj->refuseArmed           = false;
     dObj->abortLandings         = 0U;
+    /* #1657 */
+    dObj->detPolls              = 0U;
+    dObj->detFails              = 0U;
+    dObj->detFailR1             = 0U;
+    dObj->detFailNoReply        = 0U;
+    dObj->detFailCmd            = 0U;
+    dObj->detFailCid            = 0U;
+    dObj->detFailReleased       = 0U;
+    dObj->detPollsAfterOther    = 0U;
+    dObj->detFailsAfterOther    = 0U;
+    dObj->detPollsLastBit0      = 0U;
+    dObj->detFailsLastBit0      = 0U;
+    dObj->detPollsUncaptured    = 0U;
+    dObj->detRingSeq            = 0U;
+    dObj->wrR1Seq               = 0U;
+    dObj->ioAbortR1             = 0U;
+    dObj->cmdNoReply            = false;
+    dObj->cmdR1Read             = false;
+    dObj->cmdResyncFail         = false;
+    dObj->detXferAccepted       = false;
     dObj->abortDrainStart       = 0U;
     dObj->abortDraining         = false;
     dObj->abortSuspect          = false;
@@ -3844,6 +3991,19 @@ void DRV_SDSPI_ReleaseBus(SYS_MODULE_OBJ object)
      * it, whatever it holds by then, before the next resync transfer reuses it. */
     DRV_SDSPI_AbortedXferRecord(dObj);
     dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
+
+    /* #1657: a detect poll in flight is abandoned here, and detection restarts
+     * from START_INIT, which reports the card removed. That is a poll ending
+     * in a removal like any other, so it is counted, as 'A': the release is
+     * the cause. Its command's own outcome is not judged: a transfer may have
+     * finished that the state machine has not consumed yet, and guessing what
+     * it would have made of it is how a healthy poll gets a failure kind. */
+    if ((dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND) ||
+        (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT) ||
+        (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT))
+    {
+        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'A');
+    }
 
     /* Restart detection from scratch when polling resumes. */
     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;
@@ -4380,6 +4540,57 @@ void DRV_SDSPI_GetCrcStats(SYS_MODULE_OBJ object, bool* crcEnabled, uint32_t* re
 uint32_t DRV_SDSPI_GetResyncFillerCount(SYS_MODULE_OBJ object)
 {
     return (object < DRV_SDSPI_INSTANCES_NUMBER) ? gDrvSDSPIObj[object].resyncFillerCount : 0U;
+}
+
+/* #1657: see drv_sdspi.h. Copied in one critical section, the one the SD
+   task counts a poll in, so a snapshot is never half a poll. */
+void DRV_SDSPI_GetDetectStats(SYS_MODULE_OBJ object, DRV_SDSPI_DETECT_STATS* stats)
+{
+    const DRV_SDSPI_OBJ* dObj;
+    OSAL_CRITSECT_DATA_TYPE crit;
+    uint32_t n, first, i, k;
+
+    if (stats == NULL)
+    {
+        return;
+    }
+    (void) memset(stats, 0, sizeof(*stats));
+    if (object >= DRV_SDSPI_INSTANCES_NUMBER)
+    {
+        return;
+    }
+    dObj = &gDrvSDSPIObj[object];
+    crit = OSAL_CRIT_Enter(OSAL_CRIT_TYPE_HIGH);
+    stats->polls = dObj->detPolls;
+    stats->fails = dObj->detFails;
+    stats->failR1 = dObj->detFailR1;
+    stats->failNoReply = dObj->detFailNoReply;
+    stats->failCmd = dObj->detFailCmd;
+    stats->failCid = dObj->detFailCid;
+    stats->failReleased = dObj->detFailReleased;
+    stats->pollsAfterOther = dObj->detPollsAfterOther;
+    stats->failsAfterOther = dObj->detFailsAfterOther;
+    stats->pollsLastBit0 = dObj->detPollsLastBit0;
+    stats->failsLastBit0 = dObj->detFailsLastBit0;
+    stats->pollsUncaptured = dObj->detPollsUncaptured;
+    stats->csTrailTimeouts = dObj->csTrailTimeouts;
+    n = (dObj->detRingSeq < DRV_SDSPI_DETECT_RING_LEN) ? dObj->detRingSeq : DRV_SDSPI_DETECT_RING_LEN;
+    first = dObj->detRingSeq - n;           /* sequence number of the oldest kept */
+    for (i = 0U; i < n; i++)
+    {
+        k = (first + i) % DRV_SDSPI_DETECT_RING_LEN;
+        stats->ringKind[i] = dObj->detRingKind[k];
+        stats->ringR1[i] = dObj->detRingR1[k];
+    }
+    stats->ringCount = n;
+    n = (dObj->wrR1Seq < DRV_SDSPI_DETECT_RING_LEN) ? dObj->wrR1Seq : DRV_SDSPI_DETECT_RING_LEN;
+    first = dObj->wrR1Seq - n;
+    for (i = 0U; i < n; i++)
+    {
+        stats->wrR1[i] = dObj->wrR1Ring[(first + i) % DRV_SDSPI_DETECT_RING_LEN];
+    }
+    stats->wrR1Count = n;
+    OSAL_CRIT_Leave(OSAL_CRIT_TYPE_HIGH, crit);
 }
 
 /* #1337: since-boot counters of aborted transfers. Aligned words, each written

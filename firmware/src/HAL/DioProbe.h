@@ -3,7 +3,7 @@
  * Lightweight DIO debug probe framework for pipeline timing analysis.
  *
  * When a DIO channel is assigned to a probe, the normal DIO write path
- * (DIO_WriteStateSingle, DIO_WriteStateAll, DIO_StreamingTrigger loop,
+ * (DIO_WriteStateSingle, DIO_WriteStateAll, DIO_StreamingSample loop,
  * DIO_ReadSampleByMask, PWM functions, SCPI user-DIO commands) is
  * completely blocked for that channel. The probe owns both the data
  * pin TRIS/LAT and the enable pin. This isolation is PARAMOUNT — a

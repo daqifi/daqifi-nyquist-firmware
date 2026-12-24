@@ -1,8 +1,9 @@
 # DAQiFi Nyquist Firmware v3.10.0
 
-**Release date:** not yet released.
-**Status:** Candidate. Validated on this release's sources (see "Validation"); not yet tagged or published.
-**Baseline:** v3.9.1. **168 commits** on `main` since `v3.9.1`, besides the release commits: 117 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
+**Release date:** 2026-12-23 (UTC).
+**Status:** Released: re-cut to add PR #1627 and PR #1635, and validated on the re-cut image (see "Validation").
+**Release commit:** `d3ab1a87`, the source of the attached `.hex`. The `v3.10.0` tag goes on that commit, not on the tip of `main`: `main` has since taken PR #1654, PR #1639, PR #1662, PR #1667 and PR #1665, which ship in the next release.
+**Baseline:** v3.9.1. **174 commits** on `main` from `v3.9.1` to `d3ab1a87`: 4 release commits (PR #1261, PR #1589, PR #1600 and PR #1652, which mark releases or carry notes and version bumps) and **170** others: 119 fixes, 22 features, 1 performance change, and the rest docs, tests, CI, lint and build.
 
 3.10.0 is a **correctness release with client-visible changes**. Most of its weight is in six places:
 
@@ -125,7 +126,8 @@ Each of these used to be accepted, partly applied, or answered with stale data.
     - bus-free queries;
     - the output writes (DIO, PWM, DAC);
     - the live-measurement clears;
-    - `SYSTem:POWer:STATe 0`, which ends the session.
+    - `SYSTem:POWer:STATe 0`, which ends the session;
+    - `SYSTem:SYSInfoPB?` and the `SYSTem:ECHO -1` setting (PR #1635), so a client can still discover and connect to a board that is recording or streaming. Desktop 3.3.0 sends `SYSTem:ECHO -1` then `SYSTem:SYSInfoPB?` when it looks for a board on USB, and `SYSTem:ECHO -1` before `SYSTem:STReam:STOP` when it connects; with both refused, a board still recording to its SD card did not appear in its device list, and connecting to it failed. `SYSTem:ECHO -1` changes only the issuing connection's echo, never acquisition state; any other `ECHO` value is still refused with `-221` mid-session, because echo and the prompt would be written into the stream. `SYSInfoPB?` is refused on the transport that carries the stream, where its reply would land inside the data: query it over the other transport, or from an SD-only session.
   - `SCPI_RejectCfgClaim` now answers `-221` (it was `-200`).
   - **Quiet in-band errors:** while USB carries the stream, a USB-side error no longer writes an `**ERROR:` line into the data stream, and likewise for TCP when the stream goes over WiFi. The error queue and `SYST:ERR?` are unchanged.
 - **A parameter too many is refused before the command runs** (#1401, PR #1442). Before, libscpi ran the callback, which applied its first value, and only then raised `-108`.
@@ -164,6 +166,7 @@ Each of these used to be accepted, partly applied, or answered with stale data.
 
 ### SD file naming
 
+- **A stream no longer overwrites an existing SD recording** (#1614, fixed by PR #1124). In 3.9.1, a stream start with SD enabled and a file name set opened that file with a truncate, so a later live USB stream with `SYSTem:STORage:SD:ENAble` left at 1 wiped the previous recording with no error. Now START is refused with `-200` and the file is left unchanged, unless `SD:FILE "<name>",1` granted the overwrite, which covers one recording only; `SYSTem:LOG?` gives the reason. A USB stream (interface 0) still records to SD while SD is enabled, as documented: send `SYSTem:STORage:SD:ENAble 0` before a live USB stream, or use interface 3 to stream to USB and record at the same time.
 - **A default-name session takes the next free name** (#1366, PR #1373). While a session is still on the boot default, START logs to the first free name in `default.bin`, `default_001.bin`, … `default_063.bin`. Since #924 a session will not truncate an existing file unless `SD:FILE "<name>",1` grants it, which on the default name had refused every session after the first.
 - **A part-name collision renames the session** unless `,1` was given (#1367, PR #1376). This replaces #1124's whole-card foreign-manifest scan with a bounded, name-only pass at a session's first open.
 - **The per-session manifest** (#924, PR #1124): every SD streaming session writes `<file>.mfst` (for example `exp.csv.mfst`), one `<name>,<bytes>,0x<CRC32>` line per stream file, appended as each file is closed.
@@ -269,6 +272,7 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 - **PWM off drives an output pin low at once** (#1547, PR #1565).
 - **`GPIO_PortWrite` touches only the pins in its mask** (#1561, PR #1562). Before, a concurrent change to another pin of the same port could be undone.
 - **AUTO power setters write their field in place** (#1494, PR #1496).
+- **The DIO terminal buffers stay disabled through boot** (#1626, PR #1627). The firmware's pin set-up used to switch on the output buffers of DIO 1, 2, 4, 6, 9, 11, 12 and 14 before it configured them, so after a restart from the powered-up state (`SYSTem:REboot`, a watchdog or a crash reset) those terminals could be driven briefly to an undefined level. It now keeps them disabled, matching the bootloader. DIO 9 and 11 are the SDA lines of the user I2C terminal. The fix is checked against the source by a host test; the brief drive was found by reading the source and was never measured.
 
 ## Logging, boot and crash records
 
@@ -296,12 +300,41 @@ Issue #1425 is fixed in full by three PRs: #1552 and #1555 (below) and #1414 (ST
 
 ## Validation
 
-All runs below are on this release's sources, commit `0ca684b0`, on bench boards.
+All runs below are on this release's sources, commit `d3ab1a87`, on bench boards.
 
-- **The release gate** ran on the standalone build of those sources (firmware CRC `81BF09CC`, read back from the board).
-- **The published `.hex`** is the bootloader-linked build of the same sources (sha256 `4cd86afbff65f0a630691c8a13573ba9c5f11b6c8fe4e31f0f2695f86d5c4736`). It was flashed through the bootloader, and the CRC read back from the board, `CF57A068`, matched the CRC computed from the `.hex` before flashing.
+- **The release gate** ran on the standalone build of those sources (firmware CRC `D8D4403C`, read back from the board).
+- **The published `.hex`** is the bootloader-linked build of the same sources (sha256 `ea2792d8b5b8e3542486781311d525ee85cc56f8499033e12285cfa2cc292097`, CRC `EE48D2C5` computed from the `.hex`).
 
-### 1. Full release gate: 235 of 242 PASS
+The firmware changes since the earlier candidate (`0ca684b0`, whose results follow below as history) are PR #1627 (the DIO terminal buffers stay disabled from start-up) and PR #1635 (`SYSInfoPB?` and `ECHO` answered while a session is live). Neither touches the ADC or measurement paths.
+
+### 1. Full release gate: 233 of 243 PASS
+
+`release_gate.py` from `daqifi-python-test-suite` (commit `c3ffa92c`).
+
+4 tests were skipped because the bench cannot run them: #1060 (needs a WiFi peer), #1148 and #1152 (need a factory calibration), and #1158 (NQ3 only).
+
+6 tests did not pass. Each was re-run, and none showed a regression in this release:
+
+- **#541 (ADC value liveness) and #1443: the gate's board has no 2 V reference rig,** which both tests need. On a board with the rig, this image passed #541 on all 9 legs and passed #1443.
+- **#857: state left behind by earlier tests in the gate.** Run alone on this image, it passed (26 PASS).
+- **#1217: stale manifest files on the card,** left there by the test itself. After a reboot the firmware refuses that file name, which is the intended behaviour of #1124; the test is being fixed in the test suite. On a clean card this image passed 9 of 9, as did the earlier candidate.
+- **#1532: the SD card stall under "Known issues" (#1526).** It fails the same way on the earlier candidate.
+- **#1395: expected,** because the run was not given WiFi credentials.
+
+### 2. Focused runs, same image
+
+- **#1602 (a WiFi module whose start-up fails is reset and retried):** PASS, run alone.
+
+### 3. The published image, through the bootloader
+
+- **In-app update path (#909):** 12 of 12 checks PASS. Afterwards the board reported revision 3.10.0 and CRC `EE48D2C5`, the CRC computed from the `.hex`.
+- **USB and SD smoke checks** on that image: clean.
+
+### Earlier candidate, commit `0ca684b0`
+
+Measured before PRs #1627 and #1635. The release gate ran on the standalone build (firmware CRC `81BF09CC`, read back from the board). Its bootloader-linked build (sha256 `4cd86afbff65f0a630691c8a13573ba9c5f11b6c8fe4e31f0f2695f86d5c4736`) was flashed through the bootloader, and the CRC read back from the board, `CF57A068`, matched the CRC computed from that `.hex` before flashing.
+
+#### 1. Full release gate: 235 of 242 PASS
 
 `release_gate.py` from `daqifi-python-test-suite` (commit `9d0fec44`). Record: `release_gate_20261221_220817.csv`, sha256 `af95cb6e4138c80a525a5f43f1b86b945cd05a65c110f4b7150edc765ff76b1e`.
 
@@ -313,12 +346,12 @@ All runs below are on this release's sources, commit `0ca684b0`, on bench boards
 - **#860 (SD release test): skipped its check because a TCP connection did not complete.** That fits the immediate-reconnect issue (#1407, #1615) under "Known issues". Run alone, it passed 3 of 3.
 - **#164 (JSON encoder no-loss test): one framing break at 2.5 times the rate cap, in 1 of 7 runs.** Run alone, it passed 6 of 6. The break is thought to come from the host PC's reader losing whole USB packets rather than from the firmware, but that is not proven, and a longer run is planned.
 
-### 2. Soaks and focused runs, same image
+#### 2. Soaks and focused runs, same image
 
 - **#1532 soak:** 5 of 5 PASS.
 - **#1602 (a WiFi module whose start-up fails is reset and retried):** 11 of 11 PASS.
 
-### 3. The published image, through the bootloader
+#### 3. The published image, through the bootloader
 
 - **Bootloader flash:** the `.hex` was programmed through the bootloader (v2.0, whose sources are unchanged since `3895ab32`), with every one of its 63,613 records (1,256,972 bytes) acknowledged. The board then booted this release, answered `*IDN?` and streamed: 14 of 14 checks PASS.
 - **In-app update path (#909):** a board running 3.9.1 (CRC `EF508207`) was sent `SYSTem:FORceBoot` and updated to this image through the bootloader's USB HID protocol: 12 of 12 checks PASS, CRC `CF57A068` read back afterwards. A first attempt stopped on a test-tool fault before anything was written to the board; the fault is tracked in the test suite.
@@ -374,18 +407,25 @@ These issues are open at the time of writing.
 - **#1591: `TotalBytesStreamed` can count one packet that never left** when a stream is stopped while that packet is held back, and no drop is booked. Over USB this shows as the device reporting one packet (17 bytes in the test) more than the host received. 3.9.1 counts the same packet and sends it zero-filled (#1227), so this release is better here: no corrupt data, only the over-count.
 - **#1609: an `APPLY` that enables WiFi does not recover a module start-up that failed while WiFi was disabled.** `LAN:POWer 0` and then `1`, standby and back, `LAN:HRESet` or a reboot do (see "WiFi").
 - **#1610: a WiFi-module firmware update requested while the board is retrying a failed module start-up can go wrong.** The update can start before its `APPLY`, switching USB to the update bridge, or the bridge's bus transfers can fail. Found by reading the source, not reproduced; a reboot recovers. Request a module firmware update only while `LAN:CONnected?` reads neither `INITFAULT` nor `INIT`.
-- **#1621: SD logging can lose data intermittently, in CSV and Protobuf, at and below the rate caps.** In 120 s recordings at 4 decimal places on this release's image, on one board and one card, mostly three runs per setting: CSV with 5 channels lost data in 1 of 3 runs even at 1,425 Hz, two thirds of its 2,117 Hz cap; CSV with 16 channels lost data in 1 of 3 runs at its 1,285 Hz cap; CSV with 10 channels lost data in 2 of 2 runs at its 1,636 Hz cap; and Protobuf at the caps lost data in some runs with 5 and 16 channels, and in one run with 1 channel. CSV with 1 channel at its cap, CSV with 10 channels at 1,425 Hz, and Protobuf with 10 channels at its cap were clean in 3 of 3 runs, but no SD rate is guaranteed loss-free. Every loss coincided with an SD write pause of more than about 0.15 s (`SdWriteMaxLatencyMs` in `SYSTem:STReam:STATS?`); not every long pause caused loss. SD write speed varies by card. The loss is not new in this release: on the same board and card, with Protobuf, 5 channels and 5,081 Hz, 3.9.1 lost data in 2 of 13 runs and this release in 3 of 13. The loss shows only in `SdDroppedBytes` in `SYSTem:STReam:STATS?`; `SampleLossPercent` stays at 0, because it counts only samples dropped before encoding. Workarounds: check `SdDroppedBytes` after every recording. Before an SD-only recording, send `SYSTem:MEMory:SD:BUFfer 65536` and `SYSTem:MEMory:ENCoder:BUFfer 16384`, which doubles the SD buffer. Tested only at 5 channels, with Protobuf at 5,081 Hz on one board and card, 17 runs each way: the default layout lost data in all 4 runs that had a long write pause, and the larger buffer rode out all 3 that had one. These settings are not saved, so send them again after every restart. They also take every memory setting out of automatic sizing for all later streams, so send `SYSTem:MEMory:RESet` before streaming over USB or WiFi. Where loss is not acceptable, stream over USB with SD logging off (for USB with SD logging on, see #1628 below). A firmware fix is planned in #1631.
-- **#1628: a USB stream with SD logging on is limited only by the USB rate cap, so the SD copy can lose most of its data.** With `SYSTem:STReam:INTerface 0` and `SYSTem:STORage:SD:ENAble 1`, the stream is also written to SD, but the rate check at START applies only the USB limit. Measured on this release's image with 5 channels of CSV at 4 decimal places, one 120 s run per rate: at the accepted 5,978 Hz, USB lost nothing and the SD log dropped about three quarters of its data. The SD loss fell as the rate came down and was zero at 3,475 Hz. Protobuf and other channel counts were not tested. 3.9.1 applies the same USB-only limit. Workaround: with SD logging on during a USB stream, keep the rate well below the USB cap, and judge the SD log by `SdDroppedBytes` in `SYSTem:STReam:STATS?`, not by `SampleLossPercent`, which stays at 0.
-- **#1629: `SYSTem:STORage:SD:FILE` sent straight after `SYSTem:STORage:SD:ENAble 1` is refused, and the recording then uses another name.** The card is still being mounted, so `SD:FILE` answers -200 and the name is not set. `START` still succeeds and records under the earlier name, or `default.bin`. Nothing reports it until a download of the requested name returns nothing and `SYSTem:ERRor?` reports -256; the data is on the card under the other name. Workarounds, both measured on this release's image: send `SD:FILE` before `SD:ENAble 1`, or read `SYSTem:ERRor?` after `SD:ENAble 1` and after `SD:FILE`, and send `SD:FILE` again if it was refused with -200.
-- **#1626: after a restart from the powered-up state, DIO 1, 2, 4, 6, 9, 11, 12 and 14 may be driven briefly to an undefined level.** This applies to `SYSTem:REboot`, a watchdog reset or a crash reset while the board is powered up (`SYSTem:POWer:STATe 1`): the firmware turns on those pins' output buffers before it configures them, while the 5 V supply that feeds the buffers may still hold charge. A normal power-up, or a restart from standby, should not drive them. Found by reading the source, not measured. DIO 9 and 11 are the SDA lines of the user I2C terminal. Before a commanded restart, disconnect from these pins anything that cannot tolerate 5 V. A fix is in progress for the next release.
+- **#1621: SD logging can lose data intermittently, in CSV and Protobuf, at and below the rate caps.** In 120 s recordings at 4 decimal places, measured on the earlier 3.10.0 candidate 0ca684b0 (the SD paths are untouched by #1627/#1635; not re-run), on one board and one card, mostly three runs per setting: CSV with 5 channels lost data in 1 of 3 runs even at 1,425 Hz, two thirds of its 2,117 Hz cap; CSV with 16 channels lost data in 1 of 3 runs at its 1,285 Hz cap; CSV with 10 channels lost data in 2 of 2 runs at its 1,636 Hz cap; and Protobuf at the caps lost data in some runs with 5 and 16 channels, and in one run with 1 channel. CSV with 1 channel at its cap, CSV with 10 channels at 1,425 Hz, and Protobuf with 10 channels at its cap were clean in 3 of 3 runs, but no SD rate is guaranteed loss-free. Every loss coincided with an SD write pause of more than about 0.15 s (`SdWriteMaxLatencyMs` in `SYSTem:STReam:STATS?`); not every long pause caused loss. SD write speed varies by card. The loss is not new in this release: on the same board and card, with Protobuf, 5 channels and 5,081 Hz, 3.9.1 lost data in 2 of 13 runs and the earlier 3.10.0 candidate in 3 of 13. The loss shows only in `SdDroppedBytes` in `SYSTem:STReam:STATS?`; `SampleLossPercent` stays at 0, because it counts only samples dropped before encoding. Workarounds: check `SdDroppedBytes` after every recording. Before an SD-only recording, send `SYSTem:MEMory:SD:BUFfer 65536` and `SYSTem:MEMory:ENCoder:BUFfer 16384`, which doubles the SD buffer. Tested only at 5 channels, with Protobuf at 5,081 Hz on one board and card, 17 runs each way: the default layout lost data in all 4 runs that had a long write pause, and the larger buffer rode out all 3 that had one. These settings are not saved, so send them again after every restart. They also take every memory setting out of automatic sizing for all later streams, so send `SYSTem:MEMory:RESet` before streaming over USB or WiFi. Where loss is not acceptable, stream over USB with SD logging off (for USB with SD logging on, see #1628 below). A firmware fix is planned in #1631.
+- **#1526: an SD card write stall can drop data in the middle of a recording.** The loss is counted in `SdDroppedBytes` (`SYSTem:STReam:STATS?`) and is never silent. The #1532 test hits it intermittently. In the gate re-runs, on one board, it lost up to 48,382 bytes in the middle of a file on this release's image (and nothing in two runs), and 52,110 bytes on the earlier 3.10.0 candidate, which had passed a 5-run #1532 soak (see "Validation"). So PR #1627 and PR #1635 did not introduce it; whether 3.9.1 has it was not measured.
+- **#1628: a USB stream with SD logging on is limited only by the USB rate cap, so the SD copy can lose most of its data.** With `SYSTem:STReam:INTerface 0` and `SYSTem:STORage:SD:ENAble 1`, the stream is also written to SD, but the rate check at START applies only the USB limit. Measured on the earlier 3.10.0 candidate 0ca684b0 (the SD paths are untouched by #1627/#1635; not re-run) with 5 channels of CSV at 4 decimal places, one 120 s run per rate: at the accepted 5,978 Hz, USB lost nothing and the SD log dropped about three quarters of its data. The SD loss fell as the rate came down and was zero at 3,475 Hz. Protobuf and other channel counts were not tested. 3.9.1 applies the same USB-only limit. Workaround: with SD logging on during a USB stream, keep the rate well below the USB cap, and judge the SD log by `SdDroppedBytes` in `SYSTem:STReam:STATS?`, not by `SampleLossPercent`, which stays at 0. Fixed on `main` after this release by PR #1639, which caps such a stream for the SD log as well; that fix is not in 3.10.0.
+- **#1629: `SYSTem:STORage:SD:FILE` sent straight after `SYSTem:STORage:SD:ENAble 1` is refused, and the recording then uses another name.** The card is still being mounted, so `SD:FILE` answers -200 and the name is not set. `START` still succeeds and records under the earlier name, or `default.bin`. Nothing reports it until a download of the requested name returns nothing and `SYSTem:ERRor?` reports -256; the data is on the card under the other name. Workarounds, both measured on the earlier 3.10.0 candidate 0ca684b0 (the SD paths are untouched by #1627/#1635; not re-run): send `SD:FILE` before `SD:ENAble 1`, or read `SYSTem:ERRor?` after `SD:ENAble 1` and after `SD:FILE`, and send `SD:FILE` again if it was refused with -200.
 - **Calibration was not tested.** The calibration tests (#1148, #1152) need a board with a factory calibration, and no bench board has one.
+- **`SYSTem:LOG?` may show `Sample queue resize skipped: need N, heap free F, largest L` at the start of a stream,** once per channel setup. It is benign: no samples are lost, and the sample pool is limited to the queue it already has (see `SamplePoolClampedSlots` in `SYSTem:MEMory:FREE?`).
 
 **Open from earlier:**
 
 - **#1581: during a long WiFi outage, every failed reconnect attempt writes its own error line,** and those lines can fill the 64-entry `SYSTem:LOG?` ring and push out older entries. Read the log soon after an outage if the earlier lines matter.
 - **#1568 (SD part): a paired protobuf backlog in an SD session whose SD ring was set by hand smaller than the encoder buffer** (for example a 4,096 B ring with an 8,192 B encoder) produces a batch larger than the ring, and the batch is rejected whole. This needs a manual memory configuration; auto mode never sets a ring smaller than the encoder buffer. It was accepted as a residual of PR #1571.
 - **#1586: once the sample pool fills, the encoder task can stop being woken** and the stream stalls until it is restarted.
-- **#1570: CSV still pairs analog and digital values by position,** so after a drop a row can pair one tick's analog values with another tick's digital value. JSON (#1569) and protobuf (#1567) are fixed in this release; CSV is not.
+- **#1570: in a CSV stream with the digital port on, a dropped digital sample can leave later rows pairing their digital value with the analog values of an earlier tick.**
+  - **When it happens.** CSV pairs the two by position, not by timestamp. The stream's only output (USB, WiFi or SD) has to stall long enough for more than 256 digital samples to queue up, about 0.14 s at 1,800 Hz. A host that stops reading or an SD card that pauses can each cause that. USB with SD logging on does not, because it never waits for either output.
+  - **What you see.** Until that backlog has been written out, rows can pair a digital value with the analog values of an earlier tick. How far apart depends on how fast the backlog drains: in one SD stall the digital values were 266 ticks newer for 662 rows, and in a 7 s USB host stall 30 rows were about 5,800 ticks apart. Rows written after the backlog drains are paired correctly. The drop is counted in `DioDroppedSamples` in `SYSTem:STReam:STATS?`, and each digital value still carries its own correct timestamp in its `dio_ts` column. The SD case was seen in 1 of 18 SD-stall runs on a development build; the USB case was reproduced on a board, by a host that stopped reading for 7 s at 1,000 Hz, on `main` at `ad3fda4e`. That commit's firmware differs from this release's only in the rate cap for a USB stream that also logs to SD (#1628) and in how the stream tracks an output that has gone down (#1648); the CSV encoder and the digital queue are unchanged between the two.
+  - **Versions.** 3.9.1 has the same behaviour. This release removes one other way the columns got out of step: a digital sample kept for a tick whose analog values were dropped (#1567).
+  - **Not affected.** Protobuf pairs by timestamp in this release (#1567), and JSON writes each digital sample with its own timestamp (#1569).
+  - **Workarounds.** Stream digital and analog together as protobuf or JSON. Or take each digital value's time from `dio_ts` rather than treating a CSV row as one instant, and check `DioDroppedSamples` after a CSV recording.
+  - Fixed on `main` after this release by PR #1665, which carries each tick's digital value in its own sample set; not in 3.10.0.
 - **#1234: a WiFi TCP control session stalls, and is reset, while SD is logging.** It is much worse with `SD:PROTect 1`.
 - **#1407: an immediate WiFi reconnect is sometimes accepted but never answered.** PR #1535 roughly halves how often it happens.
 - **#1433: a chip-side remainder of the socket-number adoption** (#1428): a re-arm the WINC task services before it learns of the reused number still carries the old session.

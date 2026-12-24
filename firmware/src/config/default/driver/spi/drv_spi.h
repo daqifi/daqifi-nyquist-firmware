@@ -1318,6 +1318,25 @@ bool DRV_SPI_TransferCancelQueued( const DRV_HANDLE handle, const DRV_SPI_TRANSF
 void DRV_SPI_WriteTransferAddNoCs( const DRV_HANDLE handle, void* pTransmitData,
                                    size_t txSize, DRV_SPI_TRANSFER_HANDLE* const transferHandle );
 
+/* DAQiFi addition (#1657): what this client's next transfer follows on the bus.
+ * Diagnostics only; nothing in the driver acts on it.
+ *
+ * DRV_SPI_HandoverArm clears the previous record and arms a capture. The next
+ * transfer of this client to START (whenever it leaves the queue) then records
+ * whether the transfer started just before it belonged to another client, and
+ * the last byte that transfer clocked out on MOSI -- the level MOSI was left
+ * at. The byte is the last transmit byte when the transmit buffer is at least
+ * as long as the receive length, else 0xFF (the driver's and the PLIB's dummy
+ * fill). It assumes 8-bit transfers, which is what every client of this bus
+ * uses. Before any transfer has started the previous client is unknown and
+ * counts as another client, with a last byte of 0xFF.
+ *
+ * DRV_SPI_HandoverGet returns false until that transfer has started; then true,
+ * with the two values. Task context only, for both. */
+void DRV_SPI_HandoverArm( const DRV_HANDLE handle );
+bool DRV_SPI_HandoverGet( const DRV_HANDLE handle, bool* const prevOther,
+                          uint8_t* const prevLastTx );
+
 /* DAQiFi addition (#1234): timing of the shared bus's exclusive lock (instance
  * 0; the SD driver is its only user). Recorded only at the two edges, free ->
  * held and held -> free, in DRV_SPI_ExclusiveUse (and the release a

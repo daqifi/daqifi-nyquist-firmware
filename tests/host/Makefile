@@ -343,6 +343,10 @@ BOIF1337_BIN := run_1337_buffer_op_in_flight
 # number at 10 digits, both rings full) and requires it to be exactly
 # SPIBUS_STATS_MAX_LEN - 1 characters, so the budget cannot go stale.
 SPIBUS1337_BIN := run_1337_spibus_stats_budget
+# #1657: the SD card-detect poll counters (real functions spliced from drv_sdspi.c)
+DETECT1657_BIN := run_1657_detect_stats
+# #1657: DRV_SPI's handover capture (real functions spliced from drv_spi.c)
+HANDOVER1657_BIN := run_1657_spi_handover
 SCPI_IFACE_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
 # #985: SD_SuspendReasonText() itself -- the function the cascade above calls.
 # Third target on SCPIStorageSD.c and, for the same reason as the two above,
@@ -2618,6 +2622,43 @@ check-1425-usb-sd: check_1425_usb_never_blocks_sd.py check_1425_unplug_keeps_sd.
 	  || { python3 check_1425_unplug_keeps_sd.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1425_unplug_keeps_sd.py ../../firmware/src/services/streaming.c
 
+# #1648: a STATS:CLEar between the two reads of a transport's down-since
+# tracker made it read as dead (elapsed measured from 0) and auto-stopped the
+# session; the tracker is now read once.
+.PHONY: check-1648-grace-single-read
+check-1648-grace-single-read: check_1648_grace_single_read.py check_1425_usb_never_blocks_sd.py \
+                              ../../firmware/src/services/streaming.c $(RECIPES)
+	@python3 check_1648_grace_single_read.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1648_grace_single_read.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1648_grace_single_read.py ../../firmware/src/services/streaming.c
+
+# #1651: a pool-exhausted tick used to `continue` past the trigger block, so
+# no software-triggered module converted during a stall and the first sample
+# after it was the pre-stall reading under a fresh stamp; it now goes through
+# pool_done like every other path.
+.PHONY: check-1651-dropped-tick-triggers
+check-1651-dropped-tick-triggers: check_1651_dropped_tick_triggers.py check_1651_stall_replay.py \
+                                  check_1425_usb_never_blocks_sd.py \
+                                  ../../firmware/src/services/streaming.c $(RECIPES)
+	@python3 check_1651_dropped_tick_triggers.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1651_dropped_tick_triggers.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1651_dropped_tick_triggers.py ../../firmware/src/services/streaming.c
+	@python3 check_1651_stall_replay.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1651_stall_replay.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1651_stall_replay.py ../../firmware/src/services/streaming.c
+
+# #1650: the #397 transport auto-stop ended the stream but left the SD
+# recording open; it now requests the same claim-checked teardown as STOP,
+# through the one shared function in the SD manager.
+S1650 = ../../firmware/src/services
+.PHONY: check-1650-autostop-sd-teardown
+check-1650-autostop-sd-teardown: check_1650_autostop_sd_teardown.py check_1425_usb_never_blocks_sd.py \
+                                 $(S1650)/streaming.c $(S1650)/SCPI/SCPIInterface.c \
+                                 $(S1650)/sd_card_services/sd_card_manager.c $(RECIPES)
+	@python3 check_1650_autostop_sd_teardown.py --self-test $(S1650) >/dev/null \
+	  || { python3 check_1650_autostop_sd_teardown.py --self-test $(S1650); exit 1; }
+	@python3 check_1650_autostop_sd_teardown.py $(S1650)
+
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
 # stops confirming, and no
@@ -2659,6 +2700,17 @@ check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/H
 	@python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c >/dev/null \
 	  || { python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
 	@python3 check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
+
+.PHONY: check-1657-detect-wiring
+# #1657: every attached-card detect poll path counts its outcome, and DRV_SPI
+# records the handover before its bookkeeping moves on. The counting itself is
+# driven for real by $(DETECT1657_BIN).
+check-1657-detect-wiring: check_1657_detect_wiring.py $(SDSPI_DRV_SRC) \
+                          ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi_driver_interface.c \
+                          ../../firmware/src/config/default/driver/spi/src/drv_spi.c
+	@python3 check_1657_detect_wiring.py --self-test >/dev/null \
+	  || { python3 check_1657_detect_wiring.py --self-test; exit 1; }
+	@python3 check_1657_detect_wiring.py
 
 .PHONY: check-1602-init-fault-wiring
 # #1602: MainState's INIT case calls the failed-init escalation before it
@@ -5045,12 +5097,6 @@ $(BIN970): check_ci_path_filters.py ../../.github/workflows/host-tests.yml \
 	       echo "       This is the #970 entry point encoders use to book a loss they"; \
 	       echo "       caused -- test_970_encoder_consume_accounting.c models it directly."; \
 	       exit 1; }
-	@grep -qF 'if (!DIOSampleList_PopFront(&state->DIOSamples, &data)) {' $(JSON_ENC_SRC) \
-	  || { echo "ERROR: $(JSON_ENC_SRC)'s DIO loop no longer gates the commit on"; \
-	       echo "       DIOSampleList_PopFront's return (the #970 fix, mirroring #164's"; \
-	       echo "       ADC-loop treatment). Update the guard or re-derive the DIO half of"; \
-	       echo "       test_970_encoder_consume_accounting.c."; \
-	       exit 1; }
 	@set -- "$(JSON_ENC_SRC)" 1 "$(NANOPB_ENC_SRC)" 2 "$(CSV_ENC_SRC)" 1; \
 	 while [ $$# -gt 0 ]; do \
 	   f=$$1; want=$$2; shift 2; \
@@ -6104,26 +6150,86 @@ $(INSP1368_BIN): test_1368_inspector_real.c test_framework.h $(INSP1368_GEN) \
 # re-triggers this; the head/tail files are prerequisites so an edit to the
 # assertions does too.
 $(SPIBUS1337_BIN): test_1337_spibus_stats_budget.head.c test_1337_spibus_stats_budget.tail.c \
+                  ../../firmware/src/services/SCPI/ScpiBoundedWrite.h \
                    test_framework.h $(SCPI_IFACE_SRC) $(RECIPES) \
                    ../../firmware/src/config/default/driver/spi/drv_spi.h \
-                   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h
-	@grep -h '^#define \(WDRV_WINC_SPI_EXH_RING_LEN\|DRV_SPI_LONG_HOLD_RING_LEN\) ' \
+                   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h \
+                   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
+	@grep -h '^#define \(WDRV_WINC_SPI_EXH_RING_LEN\|DRV_SPI_LONG_HOLD_RING_LEN\|DRV_SDSPI_DETECT_RING_LEN\) ' \
 	   ../../firmware/src/config/default/driver/spi/drv_spi.h \
-	   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h > $@.rings; \
-	 test `wc -l < $@.rings` -eq 2 \
-	  || { echo "ERROR: expected the two ring-length #defines in the driver headers"; \
+	   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h \
+	   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h > $@.rings; \
+	 test `wc -l < $@.rings` -eq 3 \
+	  || { echo "ERROR: expected the three ring-length #defines in the driver headers"; \
 	       rm -f $@.rings; exit 1; }; \
-	 sed -n '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' $(SCPI_IFACE_SRC) > $@.body; \
+	 sed -n -e '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' \
+	        -e '/^static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t \* context)/,/^}/p' \
+	        $(SCPI_IFACE_SRC) > $@.body; \
 	 lines=`wc -l < $@.body | tr -d ' '`; \
 	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
-	 grep -q '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body && \
-	 test "$$lines" -ge 60 && test "$$lines" -le 250 && test "$$last" = "}" \
-	  || { echo "ERROR: could not extract the SPIBus:STATs? budget block and handler"; \
+	 grep -q '^static scpi_result_t SpiBusSdDetectStatsGet' $@.body && \
+	 test `grep -c '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body` -eq 1 && \
+	 test "$$lines" -ge 120 && test "$$lines" -le 330 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract the SPIBus:STATs? budget blocks, the #1657"; \
+	       echo "       SD view (SpiBusSdDetectStatsGet) and the handler"; \
 	       echo "       from $(SCPI_IFACE_SRC): got $$lines lines ending in '$$last'."; \
 	       rm -f $@.rings $@.body; exit 1; }; \
 	 cat $@.rings test_1337_spibus_stats_budget.head.c $@.body test_1337_spibus_stats_budget.tail.c > $@.gen.c; \
 	 rm -f $@.rings $@.body; \
 	 $(CC) $(CFLAGS) -Wno-unused-function -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
+$(HANDOVER1657_BIN): test_1657_spi_handover.head.c test_1657_spi_handover.tail.c \
+                    test_framework.h ../../firmware/src/config/default/driver/spi/src/drv_spi.c $(RECIPES)
+	@# #1657: the capture helper and the arm/get pair, each from its signature
+	@# through the next column-0 '}'.
+	@sed -n -e '/^static void lDRV_SPI_HandoverNote(DRV_SPI_OBJ\* const dObj,/,/^}/p' \
+	        -e '/^void DRV_SPI_HandoverArm(const DRV_HANDLE handle)[[:space:]]*$$/,/^}/p' \
+	        -e '/^bool DRV_SPI_HandoverGet(const DRV_HANDLE handle, bool\* const prevOther,/,/^}/p' \
+	        ../../firmware/src/config/default/driver/spi/src/drv_spi.c > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 grep -q '^static void lDRV_SPI_HandoverNote' $@.body && \
+	 grep -q '^void DRV_SPI_HandoverArm' $@.body && \
+	 grep -q '^bool DRV_SPI_HandoverGet' $@.body && \
+	 test "$$lines" -ge 30 && test "$$lines" -le 120 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract lDRV_SPI_HandoverNote(), DRV_SPI_HandoverArm()"; \
+	       echo "       and DRV_SPI_HandoverGet() from drv_spi.c: got $$lines lines"; \
+	       echo "       ending in '$$last'. Each range is its signature through the"; \
+	       echo "       next column-0 '}'."; \
+	       rm -f $@.body; exit 1; }; \
+	 cat test_1657_spi_handover.head.c $@.body test_1657_spi_handover.tail.c > $@.gen.c; \
+	 rm -f $@.body; \
+	 $(CC) $(CFLAGS) -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
+$(DETECT1657_BIN): test_1657_detect_stats.head.c test_1657_detect_stats.tail.c \
+                  test_framework.h $(SDSPI_DRV_SRC) $(RECIPES) \
+                  ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
+	@# #1657: the two poll helpers and the getter, each from its signature
+	@# through the next column-0 '}', plus the real ring-length #define.
+	@grep -h '^#define DRV_SDSPI_DETECT_RING_LEN ' \
+	   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h > $@.ring; \
+	 sed -n -e '/^static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ\* const dObj, uint8_t kind)[[:space:]]*$$/,/^}/p' \
+	        -e '/^static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ\* const dObj)[[:space:]]*$$/,/^}/p' \
+	        -e '/^void DRV_SDSPI_GetDetectStats(SYS_MODULE_OBJ object, DRV_SDSPI_DETECT_STATS\* stats)[[:space:]]*$$/,/^}/p' \
+	        $(SDSPI_DRV_SRC) > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 test `wc -l < $@.ring` -eq 1 && \
+	 grep -q '^static void lDRV_SDSPI_DetectPollDone' $@.body && \
+	 grep -q '^static uint8_t lDRV_SDSPI_DetectCmdErrorKind' $@.body && \
+	 grep -q '^void DRV_SDSPI_GetDetectStats' $@.body && \
+	 test "$$lines" -ge 60 && test "$$lines" -le 200 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract lDRV_SDSPI_DetectPollDone(),"; \
+	       echo "       lDRV_SDSPI_DetectCmdErrorKind() and DRV_SDSPI_GetDetectStats()"; \
+	       echo "       (or DRV_SDSPI_DETECT_RING_LEN) from the SD driver: got $$lines"; \
+	       echo "       lines ending in '$$last'. Each range is its signature through"; \
+	       echo "       the next column-0 '}'."; \
+	       rm -f $@.ring $@.body; exit 1; }; \
+	 cat $@.ring test_1657_detect_stats.head.c $@.body test_1657_detect_stats.tail.c > $@.gen.c; \
+	 rm -f $@.ring $@.body; \
+	 $(CC) $(CFLAGS) -I. -o $@ $@.gen.c; \
 	 status=$$?; rm -f $@.gen.c; exit $$status
 
 $(BOIF1337_BIN): test_1337_buffer_op_in_flight.head.c test_1337_buffer_op_in_flight.tail.c \
@@ -9734,28 +9840,34 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 # leaving the test checking a pairing the firmware no longer makes.
 PB1567_BIN := run_1567_tests
 PB1567_STREAMING := ../../firmware/src/services/streaming.c
-PB1567_DIO := ../../firmware/src/HAL/DIO.c
+PB1567_AINSAMPLE := ../../firmware/src/state/data/AInSample.h
 PB1567_DEFS := gen_1567_defs.h
 PB1567_FNS := gen_1567_fns.h
 
 $(PB1567_BIN): test_1567_pb_dio_pairing.c test_framework.h $(PBMASK62_SRC) \
                $(PBMASK62_PB) ../../firmware/src/services/DaqifiPB/DaqifiOutMessage.pb.h \
                $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c \
-               $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_DIO) $(RECIPES)
-	@grep -qF 'pPublicSampleList->Timestamp = trigStamp;' $(PB1567_STREAMING) \
-	  && grep -qF 'tickStamp = trigStamp;   /* #1567: the set is queued */' $(PB1567_STREAMING) \
-	  && [ "`tr -d '\r' < $(PB1567_STREAMING) | grep -c 'tickStamp = trigStamp'`" = 1 ] \
-	  && tr -d '\r' < $(PB1567_STREAMING) | grep -B1 -F 'tickStamp = trigStamp;   /* #1567: the set is queued */' | grep -qF '} else {' \
-	  && grep -qF 'streamingSample.Timestamp = tickStamp;' $(PB1567_DIO) \
-	  && grep -qF 'tickStamp != 0u) {' $(PB1567_DIO) \
-	  || { echo "ERROR: #1567 -- the analog set and the digital sample of a tick are no"; \
-	       echo "       longer both stamped with that tick's trigStamp (streaming.c:"; \
-	       echo "       'pPublicSampleList->Timestamp = trigStamp;' and 'tickStamp ="; \
-	       echo "       trigStamp;' once, in the queued-set branch; DIO.c:"; \
-	       echo "       'streamingSample.Timestamp = tickStamp;' and no push on 0)."; \
-	       echo "       test_1567_pb_dio_pairing.c models exactly that, and the PB"; \
-	       echo "       encoder pairs the two by it. Re-derive the test first."; \
+               $(PBMASK62_NANOPB)/pb_common.c $(PB1567_STREAMING) $(PB1567_AINSAMPLE) $(RECIPES)
+	@# #1570: the producer side this test models -- the set is stamped with the
+	@# tick's stamp, and the tick's digital sample is written into the set's
+	@# slot BEFORE the set is pushed (one write, one push, in that order).
+	@src=`tr -d '\r' < $(PB1567_STREAMING)`; \
+	 n_ts=`printf '%s\n' "$$src" | grep -cF 'pPublicSampleList->Timestamp = trigStamp;'`; \
+	 slot=`printf '%s\n' "$$src" | grep -nF '*AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(' | cut -d: -f1`; \
+	 push=`printf '%s\n' "$$src" | grep -nF 'if(!AInSampleList_PushBack(pPublicSampleList)){' | cut -d: -f1`; \
+	 [ "$$n_ts" = 1 ] && [ `echo "$$slot" | wc -w` = 1 ] && [ `echo "$$push" | wc -w` = 1 ] \
+	   && [ "$$slot" -lt "$$push" ] \
+	  || { echo "ERROR: #1570 -- streaming.c no longer stamps the set with trigStamp and"; \
+	       echo "       writes the tick's digital sample into its slot BEFORE pushing it"; \
+	       echo "       (ts=$$n_ts slot=$$slot push=$$push). test_1567_pb_dio_pairing.c"; \
+	       echo "       models exactly that. Re-derive the test first."; \
 	       exit 1; }
+	@tr -d '\r' < $(PB1567_AINSAMPLE) \
+	  | awk '/static inline uint32_t AInSample_PackDio\(/ {p=1} p {print} p && /return &set->Values\[set->channelCount\];/ {q=1; next} q && /^    }$$/ {exit}' \
+	  > gen_1567_slot.h; \
+	 n=`grep -c 'static inline' gen_1567_slot.h`; \
+	 [ "$$n" = 4 ] && [ "`tail -1 gen_1567_slot.h | tr -d '[:space:]'`" = "}" ] \
+	  || { echo "ERROR: #1570 -- could not splice the 4 slot accessors out of $(PB1567_AINSAMPLE) (got $$n)."; rm -f gen_1567_slot.h; exit 1; }
 	@sed -n '/^#define PB_VARINT32_MAX/,/^)/p' $(PBMASK62_SRC) | tr -d '\r' > $(PB1567_DEFS)
 	@: > $(PB1567_FNS); \
 	 for f in 'static bool encode_streaming_fields(' 'static size_t encode_streaming_msg_delimited(' 'static bool encode_dio_standalone(' 'size_t Nanopb_EncodeStreamingFast('; do \
@@ -9888,7 +10000,7 @@ check-1547-pwm-off-mutants: check_1547_mutants.py gen_1547_pwm_off.py test_1547_
 	@CC="$(CC)" python3 check_1547_mutants.py
 
 .PHONY: check-1377-dio-wiring
-check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c $(DIO1377_ENC) $(RECIPES)
+check-1377-dio-wiring: check_1377_dio_wiring.py ../../firmware/src/services/streaming.c ../../firmware/src/services/SCPI/SCPIInterface.c $(DIO1377_ENC) $(RECIPES)
 	@python3 check_1377_dio_wiring.py --self-test >/dev/null \
 	  || { python3 check_1377_dio_wiring.py --self-test; exit 1; }
 	@python3 check_1377_dio_wiring.py
@@ -9903,20 +10015,20 @@ check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_fram
 # Reads the DIO table, plib_gpio.c, the MCC core.yml and the bootloader's
 # port setup, then requires its mutants to fail.
 .PHONY: check-1626-dio-enable-latch
-check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml $(RECIPES)
+check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml ../../bootloader/firmware/src/system_config/usbdevice_pic32mz_ef_sk/system_config.h $(RECIPES)
 	@python3 check_1626_dio_enable_boot_latch.py
 
 run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap \
-     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
@@ -9937,6 +10049,8 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
 	./$(SDWRITE_BIN)
 	./$(BOIF1337_BIN)
 	./$(SPIBUS1337_BIN)
+	./$(DETECT1657_BIN)
+	./$(HANDOVER1657_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
 	./$(SDGETFRAME_BIN)
@@ -10649,7 +10763,7 @@ clean:
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN) $(WIFI881_DEFS)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
-	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN)
+	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)
@@ -10873,18 +10987,19 @@ check-1266-suffix-flag: check_1266_default_suffix_flag.py $(WIFI_MGR_SRC) \
 	@python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants >/dev/null \
 	  || { python3 check_1266_default_suffix_flag.py $(CHECK1266_SRCS) --mutants; exit 1; }
 
-# #1569: a JSON client gets every sample set, also after a backlog. The REAL
-# Json_Encode and its helpers are taken verbatim (only the switch cases for
-# fields streaming never asks for are cut, and the check verifies both halves
-# of that), driven by streaming.c's own batch-loop constants, and the output is
-# parsed as a stream of JSON objects with every repeated key reported. The
-# self-test's first mutant is main's behaviour (every queued sample set into
-# one object), so the check is known to fail on it.
+# #1569/#1570: a JSON client gets every sample set, also after a backlog, and
+# each tick's digital value in its own set's object. The REAL Json_Encode and
+# its helpers are taken verbatim (only the switch cases for fields streaming
+# never asks for are cut, and the check verifies both halves of that), with
+# AInSample.h's slot accessors, driven by streaming.c's own batch-loop
+# constants, and the output is parsed as a stream of JSON objects with every
+# repeated key reported. The self-test's first mutant is #1569's main
+# behaviour (every queued sample set into one object).
 .PHONY: check-1569-json-backlog
 check-1569-json-backlog: check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c \
                          ../../firmware/src/services/streaming.c \
                          ../../firmware/src/Util/StreamingBufferPool.h \
-                         ../../firmware/src/state/board/DIOConfig.h $(RECIPES)
+                         ../../firmware/src/state/data/AInSample.h $(RECIPES)
 	@python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c >/dev/null \
 	  || { python3 check_1569_json_backlog.py --self-test ../../firmware/src/services/JSON_Encoder.c; exit 1; }
 	@python3 check_1569_json_backlog.py ../../firmware/src/services/JSON_Encoder.c
@@ -10900,6 +11015,17 @@ check-1569-dio-json-cap: check_1569_dio_json_cap.py ../../firmware/src/services/
                          ../../firmware/src/services/streaming.c \
                          ../../firmware/src/Util/StreamingBufferPool.h $(RECIPES)
 	@CC="$(CC)" python3 check_1569_dio_json_cap.py
+
+# #1628: a USB stream that also logs to SD is capped for the SD log too: the
+# cap and START share one SD-logging predicate, and USB + log is bounded by the
+# min of the USB, SD and USB+SD transport curves plus the NQ1 SD writer term.
+.PHONY: check-1628-sd-logging-cap
+check-1628-sd-logging-cap: check_1628_sd_logging_cap.py ../../firmware/src/services/streaming.h \
+                           ../../firmware/src/services/streaming.c \
+                           ../../firmware/src/services/SCPI/SCPIInterface.c $(RECIPES)
+	@CC="$(CC)" python3 check_1628_sd_logging_cap.py --self-test >/dev/null \
+	  || { CC="$(CC)" python3 check_1628_sd_logging_cap.py --self-test; exit 1; }
+	@CC="$(CC)" python3 check_1628_sd_logging_cap.py
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \

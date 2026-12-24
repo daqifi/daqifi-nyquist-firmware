@@ -20,8 +20,8 @@ two captures with overlapping windows.
 | 0 | TOGGLE | `Streaming_TimerHandler` ISR entry — true hardware timer rate | tens of ns |
 | 1 | TOGGLE | `ADC_EOSInterruptCB` ISR entry — ADC end-of-scan ISR rate | tens of ns |
 | 2 | TOGGLE | Deferred ISR task wake (`ulTaskNotifyTake` returns) | 100–200 ns |
-| 3 | PULSE | Deferred task: pool alloc + channel loop + queue push | ~10 µs |
-| 4 | PULSE | Deferred task: ADC trigger + DIO trigger | ~25 µs |
+| 3 | PULSE | Deferred task: pool alloc + channel loop + queue push (+ the DIO drive+read since #1570, when the session carries the port in its sets) | ~10 µs before #1570 |
+| 4 | PULSE | Deferred task: ADC trigger (+ the DIO drive+read only on ticks that did not sample it into their set) | ~25 µs before #1570, mostly DIO |
 | 5 | TOGGLE | EOS task wake | tens of ns |
 | 6 | PULSE | EOS task: MC12b read result loop (skip + read across 16 ch) | varies |
 | 7 | TOGGLE | Encoder task (`streaming_Task`) wake | ~1 µs |

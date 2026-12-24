@@ -1825,6 +1825,45 @@ typedef struct
     volatile uint32_t                               refuseThroughSeq;
     volatile bool                                   refuseArmed;
     volatile uint32_t                               abortLandings;
+
+    /* #1657: detect-poll diagnostics (DRV_SDSPI_GetDetectStats). Written by the
+     * SD task only; the two rings and their sequence numbers are updated and
+     * read inside a critical section so a reader never pairs a kind with
+     * another entry's R1. */
+    uint32_t                                        detPolls;
+    uint32_t                                        detFails;
+    uint32_t                                        detFailR1;
+    uint32_t                                        detFailNoReply;
+    uint32_t                                        detFailCmd;
+    uint32_t                                        detFailCid;
+    uint32_t                                        detFailReleased;
+    uint32_t                                        detPollsAfterOther;
+    uint32_t                                        detFailsAfterOther;
+    uint32_t                                        detPollsLastBit0;
+    uint32_t                                        detFailsLastBit0;
+    uint32_t                                        detPollsUncaptured;
+    uint32_t                                        detRingSeq;
+    uint8_t                                         detRingKind[DRV_SDSPI_DETECT_RING_LEN];
+    uint8_t                                         detRingR1[DRV_SDSPI_DETECT_RING_LEN];
+    uint32_t                                        wrR1Seq;
+    uint8_t                                         wrR1Ring[DRV_SDSPI_DETECT_RING_LEN];
+    /* #1657: R1 of the command behind the last ABORT_R1, for the re-send log. */
+    uint8_t                                         ioAbortR1;
+    /* #1657: how the current command ended, for the detect-poll kinds. All
+       three are cleared on entry to DRV_SDSPI_CMD_FRAME_PACKET, before its
+       early exits; cmdNoReply: it ran out of NCR tries (every R1 byte was
+       0xFF); cmdR1Read: its R1 arrived; cmdResyncFail: a resync of a write in
+       doubt, run in its place, failed. Diagnostics only. */
+    bool                                            cmdNoReply;
+    bool                                            cmdR1Read;
+    bool                                            cmdResyncFail;
+    /* #1657: an SD transfer was accepted for submission since the detect poll
+       armed its handover record (set by DRV_SDSPI_SPIWrite/SPIRead/
+       SPIWriteRead, cleared where the poll arms). A poll whose every submit
+       was refused never started a transfer, so whatever record DRV_SPI holds
+       belongs to something else (the CS-release clock, which is submitted
+       directly) and the poll counts as uncaptured. */
+    bool                                            detXferAccepted;
     uint64_t                                        abortDrainStart;
     bool                                            abortDraining;
     bool                                            abortSuspect;

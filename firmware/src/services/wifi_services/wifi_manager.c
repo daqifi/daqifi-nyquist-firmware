@@ -1570,10 +1570,10 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             // finish, not 3 s (fw#1605 re-gate 2): a failing init ends in
             // nm_drv_init_start()'s error path, whose nm_spi_deinit() deletes
             // the SPI mutex, and the bridge must not be running when it does.
-            // Its waits are up to TIMEOUT (0x2000) x 1 ms for the boot ROM and
-            // x 2 ms for firmware start (nmasic.c), ~24.6 s, so the budget is
-            // 30 s from the last re-init. Only this state takes it; the base's
-            // 3 s for an init already in flight is unchanged.
+            // Its bounded waits are up to TIMEOUT (0x2000) x 1 ms for the boot ROM and
+            // x 2 ms for firmware start (nmasic.c), ~24.6 s, so the budget is 30 s from
+            // the last re-init; the efuse wait before them has no bound (#1611). Only
+            // this state takes it; the base's 3 s for an init already in flight is unchanged.
             static TickType_t sFwUpdReadySince = 0;
             static bool sFwUpdReadyWaiting = false;
             static bool sFwUpdReadyReinit = false;

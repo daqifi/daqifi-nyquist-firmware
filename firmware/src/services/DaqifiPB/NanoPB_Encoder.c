@@ -516,16 +516,12 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                 break;
             case DaqifiOutMessage_digital_data_tag:
             {
-                DIOSample DIOdata;
-
-                if (DIOSampleList_PopFront(&state->DIOSamples, &DIOdata)) {
-                    memcpy(
-                            message.digital_data.bytes,
-                            &DIOdata.Values,
-                            sizeof (message.digital_data.bytes));
-                    message.digital_data.size =
-                            sizeof (message.digital_data.bytes);
-                }
+                /* #1570: no streaming caller asks this encoder for a digital
+                 * sample (they ride in the sets, Nanopb_EncodeStreamingFast);
+                 * a request here reports the port's latest reading. */
+                memcpy(message.digital_data.bytes, &state->DIOLatest.Values,
+                       sizeof (message.digital_data.bytes));
+                message.digital_data.size = sizeof (message.digital_data.bytes);
                 break;
             }
             case DaqifiOutMessage_digital_data_ts_tag:
@@ -1420,8 +1416,9 @@ void int2PBByteArray(const size_t integer,
  * THREAD SAFETY:
  * --------------
  * Nanopb_EncodeStreamingFast() is called only from streaming_Task
- * (priority 2). It pops samples from the lock-free sample queue and
- * DIO queue. No shared mutable state beyond the queues themselves.
+ * (priority 2). It pops sample sets from the lock-free sample queue; each
+ * set carries its tick's digital sample (#1570). No shared mutable state
+ * beyond the queue itself.
  *
  * PERFORMANCE (PIC32MZ@200MHz, measured):
  * ----------------------------------------
@@ -1695,15 +1692,12 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
     /* Encode one PB message per sample set (ISR trigger).
      * Each sample set has its own timestamp that must be preserved.
      *
-     * #1567: a set carries the digital sample of ITS OWN tick, matched by
-     * stamp. A tick is queued whole or not at all: its analog set first, then
-     * its digital sample, in one run of the producer, and a tick whose set is
-     * not queued queues no digital sample either (streaming.c, tickStamp).
-     * So a queued digital sample's set is queued AHEAD of it, and the order
-     * of the two queues never has to be worked out from stamps (a 32-bit
-     * stamp cannot order samples more than half its range apart: audit
-     * round 1). The front set either has its digital sample at the front of
-     * the digital queue, same stamp, or that sample was dropped.
+     * #1570: a set carries the digital sample of ITS OWN tick in its own
+     * slot (AInSample_DioSlot), written by the producer before the set was
+     * queued, so a tick is delivered whole or lost whole. There is no second
+     * queue to pair against: #1567 paired a separate digital queue by stamp,
+     * and that queue's 256 entries overflowed during a backlog while the
+     * sets stayed queued, so the digital samples were dropped.
      *
      * This used to pop ONE digital sample per call and put it in the call's
      * first message, so after a backlog each digital value rode in a later
@@ -1722,29 +1716,6 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
             LOG_I("[PB] Buffer full at %u/%u bytes, %u samples deferred",
                   (unsigned)bufferOffset, (unsigned)buffSize, (unsigned)queueSize);
             break;  /* Leave remaining samples queued for next call */
-        }
-
-        /* The set first, then the digital sample: a tick that lands between
-         * the two peeks then shows its set to the next look, never its
-         * digital sample alone to this one. */
-        AInPublicSampleList_t *pFront = NULL;
-        bool haveSet = AInSampleList_PeekFront(&pFront) && pFront != NULL;
-        DIOSample dioSample = {0};
-        bool haveDio = DIOSampleList_PeekFront(&state->DIOSamples, &dioSample);
-        if (!haveSet) {
-            if (!haveDio) {
-                break;                          /* both queues empty */
-            }
-            if (AInSampleList_PeekFront(&pFront) && pFront != NULL) {
-                continue;                       /* its set landed meanwhile */
-            }
-            /* No set will claim it (STOP flushed the analog queue): it goes
-             * out alone, and ends the call, like a digital-only tick below. */
-            if (DIOSampleList_PopFront(&state->DIOSamples, &dioSample)) {
-                (void)encode_dio_standalone(pBuffer, buffSize, &bufferOffset,
-                        &dioSample, dioDir, dioDirSize);
-            }
-            break;
         }
 
         if (!AInSampleList_PopFront(&pPublicSampleList)) break;
@@ -1790,17 +1761,22 @@ size_t Nanopb_EncodeStreamingFast(tBoardData* state,
          * sample's message is actually written below. */
         const uint8_t ainStatsEpoch = pPublicSampleList->statsEpoch;
 
-        AInSampleList_FreeToPool(pPublicSampleList);
-
-        /* #1567: this tick's own digital sample, at the front of its queue
-         * with the same stamp, or absent: it was dropped (queue full). */
+        /* #1570: this tick's digital sample rides in the set itself, so it
+         * is captured before the set returns to the pool. */
+        DIOSample dioSample = {0};
         uint8_t dioValues[2] = {0};
         size_t dioS = 0;
-        if (haveDio && dioSample.Timestamp == timestamp &&
-                DIOSampleList_PopFront(&state->DIOSamples, &dioSample)) {
+        if (Streaming_DioInSet()) {
+            const uint32_t slot = *AInSample_DioSlot(pPublicSampleList);
+            dioSample.Timestamp = timestamp;
+            dioSample.Mask = AInSample_DioMask(slot);
+            dioSample.statsEpoch = ainStatsEpoch;
+            dioSample.Values = AInSample_DioValues(slot);
             memcpy(dioValues, &dioSample.Values, sizeof(dioValues));
             dioS = sizeof(dioValues);
         }
+
+        AInSampleList_FreeToPool(pPublicSampleList);
 
         if (count > 0) {
             const uint8_t* dioV = (dioS > 0) ? dioValues : NULL;

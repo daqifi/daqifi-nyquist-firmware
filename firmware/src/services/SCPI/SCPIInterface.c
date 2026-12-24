@@ -776,18 +776,56 @@ void SCPI_ResponseBuf_Give(void) {
     }
 }
 
+/* fw#1635: the #1353 gate's refusal, for the two STREAM_OK callbacks that gate
+ * part of their own input (SCPI_SysInfoGet, SCPI_SetEcho): the same -221, the
+ * same MidStreamRefusals count and the same one-shot log line as
+ * SCPI_DispatchEnter's, so the client sees no difference. DispatchEnter keeps
+ * its own copy because the host tests compile it extracted on its own.
+ * Pushing the error sets cmd_error, so processCommand adds no -108. */
+static void SCPI_RefuseMidStream(scpi_t * context) {
+    Streaming_NoteMidStreamRefusal();
+    LOG_E_SESSION(LOG_SESSION_MIDSTREAM_REFUSED,
+                  "%.40s refused: not allowed mid-stream (stop first)",
+                  context->param_list.cmd->pattern);
+    SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+}
+
 static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
     int param1;
     tBoardData * pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, 0);
+    bool counted = false;
+
+    /* fw#1635: STREAM_OK so a client can discover a board that is recording,
+     * over a transport that does NOT carry the stream. On the one that does,
+     * the binary reply would be followed by libscpi's CRLF (the #1403 framing
+     * gate lets it through after a payload), and a protobuf reader there would
+     * take 0x0D as the next frame's length. So it is refused there exactly as
+     * an untagged row is -- and also while another task is starting a session
+     * whose interface is not settled yet (the error-echo predicate's rule).
+     * When it does pass, the write is counted in flight when the predicate
+     * says so, so a START cannot arm this transport underneath it. */
+    const bool mayWrite = (SCPI_GetInterface(context) == StreamingInterface_WiFi)
+            ? Streaming_BeginWifiErrorEcho(&counted)
+            : Streaming_BeginUsbErrorEcho(&counted);
+    if (!mayWrite) {
+        SCPI_RefuseMidStream(context);
+        return SCPI_RES_ERR;
+    }
 
     // #876: an unparseable argument rejects; absent means the default (0).
     param1 = 0;
     if (SCPI_OptionalParamInt32(context, &param1) == SCPI_OPT_BAD) {
+        if (counted) {
+            Streaming_ExitGatedCommand();
+        }
         return SCPI_RES_ERR;
     }
 
     uint8_t* buf = SCPI_ResponseBuf_Take();
     if (buf == NULL) {
+        if (counted) {
+            Streaming_ExitGatedCommand();
+        }
         return SCPI_RES_ERR;
     }
 
@@ -804,6 +842,9 @@ static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
     }
 
     SCPI_ResponseBuf_Give();
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
     return result;
 }
 
@@ -3211,10 +3252,11 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
          * SCPI_StartStreamingClaimed). */
         mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
-        uint8_t ec = (chMap != NULL && chMap->count > 0) ? chMap->count : 1;
+        uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
-                                     AInSampleList_ElementSize(ec),
+                                     AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
             Streaming_TestModeRestore(&savedTestMode);
             StreamFreq_Set(pStreamCfg, savedFrequency);     // no-op here (poke is later), kept for consistency
@@ -3224,6 +3266,9 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
             SCPI_ExecutionError(context, "SYST:STR:THR: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
     }
 
     // Set frequency and start
@@ -3312,9 +3357,10 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
          * token here would be new reply syntax on a command nothing asked to
          * change -- again a deliberate behaviour change belonging at its own
          * front door, not inherited by symmetry. */
+        /* #1570 audit: a BENCH change in the window moves the DIO layout. */
         mappingMoved = (Streaming_ComputeChannelSelection(
                                 pBoardConfig, (const AInRuntimeArray*)pRtAin)
-                        != mappingSelAtBuild);
+                        != mappingSelAtBuild) || Streaming_DioLayoutMoved();
     }
     if (!cfgBusy && !mappingMoved && !stopRequested) {
         pStreamCfg->ClockPeriod = periodCycles - 1;
@@ -3986,7 +4032,9 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
          * the basis of a measurement already in progress. */
         const uint64_t selNow = Streaming_ComputeChannelSelection(
                 basis->pBoardConfig, basis->pRuntimeChannels);
-        mappingMoved = (selNow != basis->mappingSelAtBuild);
+        /* #1570 audit: a BENCH change in the window moves the DIO layout. */
+        mappingMoved = (selNow != basis->mappingSelAtBuild) ||
+                       Streaming_DioLayoutMoved();
         /* #891: the same mask is also the command's OTHER admission test, and
          * that one the comparison above cannot stand in for.  The front door
          * refused the sweep when no public ADC channel was enabled, but the
@@ -4555,16 +4603,20 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
          * mapping's count. */
         basis.mappingSelAtBuild = Streaming_GetChannelMappingSelection();
         const AInChannelMapping* chMap = Streaming_GetChannelMapping();
-        uint8_t ec = (chMap != NULL && chMap->count > 0) ? chMap->count : 1;
+        uint8_t ec = (chMap != NULL) ? chMap->count : 0u;
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
-                                     AInSampleList_ElementSize(ec),
+                                     AInSampleList_StreamElementSize(ec, dioInSet),
                                      false)) {
             Streaming_TestModeRestore(&savedTestMode);
             RestoreSdMode(savedSdMode);
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
             return SCPI_RES_ERR;
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
     }
 
     /* #1492: from here to the restore below no stream byte reaches any client
@@ -6183,12 +6235,6 @@ static void SCPI_ClearStreamingOperBits(StreamingRuntimeConfig *cfg) {
     }
 }
 
-/* #860's discriminator: "is the armed SD WRITE a STREAMING LOG, right now?".
- * Forward-declared because SCPI_StartStreamingClaimed's #861 refusal asks it
- * far above the definition -- see that branch for why the question has to be
- * asked there at all. */
-static bool SCPI_SdWriteIsStreamingLog(const sd_card_manager_settings_t *sd);
-
 static void SCPI_ReleaseSdLoggingArm(sd_card_manager_settings_t *sd) {
     if (sd == NULL) {
         return;
@@ -6656,9 +6702,12 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * no longer using; both the publish and the arm refuse on a mismatch. It
      * is a local rather than a read of the runtime config because the
      * auto-detect no longer stores into it -- see its declaration. */
-    bool sdLoggingRequested = (ifaceForStart != StreamingInterface_WiFi) &&
-                              pSDCardSettings != NULL && pSDCardSettings->enable &&
-                              pSDCardSettings->file[0] != '\0';
+    /* #1628: the predicate the cap uses too, so START cannot admit a rate
+     * computed for a session without the log it is about to open. */
+    bool sdLoggingRequested = Streaming_SdLoggingFor(
+            ifaceForStart,
+            pSDCardSettings != NULL && pSDCardSettings->enable,
+            pSDCardSettings != NULL && pSDCardSettings->file[0] != '\0');
 
     /* ifaceForStart, not a fresh read: every setup-phase decision must be made
      * against the SAME interface value, or two of them can disagree. A live
@@ -6969,10 +7018,11 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
     // timeout, #486) before the destructive re-partition.
     {
         const AInChannelMapping* chMapping = Streaming_GetChannelMapping();
-        uint8_t enabledChannels = (chMapping->count > 0) ? chMapping->count : 1;
+        uint8_t enabledChannels = chMapping->count;
+        const bool dioInSet = Streaming_SessionLogsDio();   /* #1570 */
         MemoryConfig* mc = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mc->samplePoolCount,
-                                     AInSampleList_ElementSize(enabledChannels),
+                                     AInSampleList_StreamElementSize(enabledChannels, dioInSet),
                                      false)) {
             /* An SD file can still be open here -- PrepareStreamingBuffers can
              * fail BEFORE the quiesce that tears it down (its USB-DMA wait
@@ -6997,6 +7047,9 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
              * SCPI_StartFailedAfterStop() at r4, with its twelve siblings. */
             return SCPI_StartFailedAfterStop();
         }
+        /* #1570: after the quiesce above, so no set of an earlier session
+         * is ever read with this session's layout. */
+        Streaming_SetDioInSet(dioInSet);
 
         /* #1621: the SD ring metrics start with THIS session. The write
          * metrics were zeroed far above, before the previous session was
@@ -7540,8 +7593,13 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * than its 96 KB one, or SD on the 4 KB inactive circular buffer, at a
          * rate the cap admitted for the real partition. */
         ifaceMoved = true;
-    } else if (mappingSelNow != mappingSelAtBuild) {
+    } else if (mappingSelNow != mappingSelAtBuild ||
+               Streaming_DioLayoutMoved()) {
         /* #846: the enabled-channel set moved after the mapping was built.
+         * #1570 audit: or the digital slot did -- a SYST:STR:BENCH change into
+         * or out of PIPELINE since the layout was frozen above, which would
+         * otherwise run a DIO-enabled session with no digital values and no
+         * error (see Streaming_DioLayoutMoved).
          * Tested BEFORE the rate below because it is the stronger statement:
          * the cap comparison only sees changes that move the NUMBER of
          * channels, and the corruption this catches is worst precisely when
@@ -7603,7 +7661,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * own plain WRITE in the window. Releasing on `sdLoggingRequested`
          * alone would then close the BENCHMARK's file: it sets mode = NONE and
          * the benchmark stalls to its 10 s drain timeout reporting a truncated
-         * result. `SCPI_SdWriteIsStreamingLog` is the discriminator the stop
+         * result. `sd_card_manager_StreamingLogArmed` is the discriminator the stop
          * body already uses for exactly this question -- is the armed WRITE
          * OURS -- and it answers false for a benchmark's plain write.
          *
@@ -7612,7 +7670,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * window this closes does not exist for them. Their shared exposure is
          * the shared-struct-with-no-owner shape of #871 and is not changed
          * here in either direction. */
-        if (sdLoggingRequested && SCPI_SdWriteIsStreamingLog(pSDCardSettings)) {
+        if (sdLoggingRequested && sd_card_manager_StreamingLogArmed(pSDCardSettings)) {
             SCPI_ReleaseSdLoggingArm(pSDCardSettings);
         }
         SCPI_ClearStreamingOperBits(pRunTimeStreamConfig);
@@ -7710,8 +7768,8 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * the #861 refusal was corrected in this branch's previous commit and
          * this twin was missed -- exactly the pattern that commit set out to
          * end. The logger truncates past the ceiling silently. */
-        LOG_E("STR:START refused (#846): the enabled-channel set changed during "
-              "start; the mapping and sample pool are stale. Retry.");
+        LOG_E("STR:START refused (#846/#1570): channel set or DIO layout "
+              "changed during start; mapping and pool are stale. Retry.");
         SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
         return SCPI_StartFailedAfterStop();
     }
@@ -7960,65 +8018,12 @@ static scpi_result_t SCPI_StartStreaming(scpi_t * context) {
     return result;
 }
 
-/* #860: "is the SD card's armed WRITE a STREAMING LOG, right now?"
- *
- * ONE body, read atomically, called at both points that need the answer --
- * deliberately, in a PR whose entire subject is two copies of one question
- * drifting apart. `enable && mode == WRITE` alone does not say WHOSE write it
- * is: exactly two sites arm WRITE -- SCPI_StartStreamingClaimed()'s SD arm
- * and SYST:STOR:SD:BENCHmark (SCPI_StorageSDBenchmark) -- and BOTH now hold
- * the #829 claim only across the arm itself (#836 / #925), releasing it for
- * the run, so the claim cannot tell them apart either. The #851 latch is what
- * separates them.
- *
- * The critical section makes the composite a snapshot rather than three
- * independent reads; the latch is written under one in the SD manager
- * (sd_UpdateSettingsImpl), and SCPI_StorageSDLoggingSet reads the benchmark's
- * ownership flag the same way. Nothing in here can block.
- *
- * The predicate lives in ONE place and gets two wrappers -- a plain read and a
- * check-and-claim -- rather than being written out at each site. Writing it
- * twice is what this whole ticket is about. */
-static inline bool SdWriteIsStreamingLogUnlocked(
-        const sd_card_manager_settings_t *sd) {
-    return (sd != NULL) && sd->enable &&
-           (sd->mode == SD_CARD_MANAGER_MODE_WRITE) &&
-           sd_card_manager_WriteIsStreamingLog();
-}
-
-static bool SCPI_SdWriteIsStreamingLog(const sd_card_manager_settings_t *sd) {
-    bool armed;
-    taskENTER_CRITICAL();
-    armed = SdWriteIsStreamingLogUnlocked(sd);
-    taskEXIT_CRITICAL();
-    return armed;
-}
-
-/* Check AND take, atomically: if the armed WRITE is still a streaming log,
- * claim it by setting mode = NONE in the same critical section.
- *
- * Two of them, not one, because the store IS the claim -- mode = NONE is what
- * takes the write away from whoever holds it. Testing and storing separately
- * leaves a window in which a benchmark arms between the two and has its brand
- * new session cancelled by a decision made before it existed: the same defect
- * as the audit's, just narrower, and narrower is not closed. Same reasoning
- * and the same idiom as SCPI_StorageSDLoggingSet, which checks the benchmark's
- * ownership flag and writes the filename under one critical section for
- * exactly this reason.
- *
- * `sd_card_manager_UpdateSettings()` is deliberately left OUTSIDE -- it is not
- * O(1) and takes its own locks, and the claim is already made by the time it
- * runs. */
-static bool SCPI_SdClaimStreamingLogTeardown(sd_card_manager_settings_t *sd) {
-    bool mine;
-    taskENTER_CRITICAL();
-    mine = SdWriteIsStreamingLogUnlocked(sd);
-    if (mine) {
-        sd->mode = SD_CARD_MANAGER_MODE_NONE;
-    }
-    taskEXIT_CRITICAL();
-    return mine;
-}
+/* #860 / #1650: "is the SD card's armed WRITE a STREAMING LOG, right now?"
+ * and its check-and-claim teardown now live ONCE in the SD manager --
+ * sd_card_manager_StreamingLogArmed() and
+ * sd_card_manager_RequestStreamingLogTeardown(), see sd_card_manager.h -- so
+ * the #397 transport auto-stop in streaming.c tears the log down through the
+ * same body as both spellings of stop below, rather than a copy. */
 
 /* #860: the complete streaming teardown, shared by BOTH spellings of stop.
  *
@@ -8184,7 +8189,7 @@ static void SCPI_PerformStreamingStop(void) {
      * SCPI_StorageSDLoggingSet reads the benchmark's ownership flag the same
      * way for the same reason. O(1) loads, no call that can block. */
     const bool ownedSdLoggingSession =
-            SCPI_SdWriteIsStreamingLog(pSDCardRuntimeConfig);
+            sd_card_manager_StreamingLogArmed(pSDCardRuntimeConfig);
 
     /* ⛔ #1055 r2 ADDED AN OWNERSHIP TOKEN HERE AND r2's AUDIT REFUTED IT.
      *
@@ -8327,11 +8332,15 @@ static void SCPI_PerformStreamingStop(void) {
      * companion test's part 2 is the guard on that direction: it asserts
      * SYST:STOR:SD:SPACe? answers straight after `START 0` on a logging
      * session, which can only happen if this block still fires. */
-    if (ownedSdLoggingSession &&
-        SCPI_SdClaimStreamingLogTeardown(pSDCardRuntimeConfig)) {
-        // mode is already NONE -- the claim above set it. Update to trigger
-        // the file close (DEINIT → UNMOUNT → close).
-        sd_card_manager_UpdateSettings(pSDCardRuntimeConfig);
+    /* #1650: wait for the close whoever claimed it. The #397 auto-stop can
+     * claim the log first (it does not wait: it runs on the encoder task);
+     * a STOP arriving while that close runs must still wait for it, or it
+     * returns at once and the client's next SD command answers busy. */
+    const bool claimedHere = ownedSdLoggingSession &&
+            sd_card_manager_RequestStreamingLogTeardown(pSDCardRuntimeConfig);
+    if (claimedHere || sd_card_manager_StreamingLogClosePending()) {
+        // Claimed (mode = NONE) and the close requested (DEINIT -> UNMOUNT ->
+        // close), here or by the auto-stop, through one shared call.
         // Wait for SD card manager to drain buffer, close file, and go idle
         {
             int idleWait = 0;
@@ -8512,13 +8521,15 @@ bool SCPI_StopStreamingForPowerDown(void) {
     gStreamStopGen++;
     taskEXIT_CRITICAL();
     /* Stop on SD-log ownership too, not just IsEnabled (#1226 audit r6): a
-     * transport-loss auto-stop clears IsEnabled and stops sampling but leaves
-     * the streaming log's SD session in WRITE with its file open, and the
-     * sub-sector tail is only written by the close this teardown requests. */
+     * session whose IsEnabled is already false can still have its streaming
+     * log open in WRITE, and the sub-sector tail is only written by the close
+     * this teardown requests. The #397 transport auto-stop was the known way
+     * there until #1650 made it request that close itself; this keeps any
+     * other route covered. */
     const sd_card_manager_settings_t* pSdCfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_SD_CARD_SETTINGS);
     const bool streamingLogOpen = (pSdCfg != NULL) &&
-            SCPI_SdWriteIsStreamingLog(pSdCfg);
+            sd_card_manager_StreamingLogArmed(pSdCfg);
     if ((pRunTimeStreamConfig != NULL && pRunTimeStreamConfig->IsEnabled) ||
         streamingLogOpen) {
         LOG_I("[POWER] stopping stream and closing SD log before power-down");
@@ -9037,20 +9048,46 @@ static scpi_result_t SCPI_GetIdentify(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+/* fw#1635: the row is STREAM_OK so a client can send `SYSTem:ECHO -1` to a
+ * board that is still recording, but only -1 (echo and prompt off) is safe
+ * mid-session. With 0 or 1, microrl writes the "DAQIFI> " prompt and every
+ * echoed keystroke straight into the transport's ring (terminal_print_line ->
+ * microrl_echo -> UsbCdc_WriteToBuffer), past the #1403 framing gate, so on the
+ * transport carrying a stream they land inside it. Every other value is
+ * therefore gated here exactly as an untagged row is in SCPI_DispatchEnter:
+ * refused with -221 while a session is live, otherwise counted in flight until
+ * it returns, so a START cannot arm underneath it. */
 static scpi_result_t SCPI_SetEcho(scpi_t * context) {
     int param1;
-    microrl_t* console;
-    if (!SCPI_ParamInt32(context, &param1, TRUE)) {
-        return SCPI_RES_ERR;
+    bool counted = false;
+    scpi_result_t result = SCPI_RES_ERR;
+    const lex_state_t * const lex = &context->param_list.lex_state;
+    const size_t len = (lex->len > 0) ? (size_t)lex->len : 0u;
+
+    /* Decided on the program data as sent, BEFORE it is parsed, exactly like
+     * the gate's POW:STAT 0 exemption (SCPI_GateProgramDataIsMinusOne,
+     * SCPIGateValue.h): anything but a plain -1 -- another value, an
+     * out-of-range one, a bad or missing parameter -- meets the gate, so
+     * mid-session it gets -221 as the untagged row did, never -200. */
+    if (!SCPI_GateProgramDataIsMinusOne(lex->buffer, len)) {
+        if (!Streaming_TryEnterGatedCommand()) {
+            SCPI_RefuseMidStream(context);
+            return SCPI_RES_ERR;
+        }
+        counted = true;
     }
-    if (param1<-1 || param1 > 1) {
-        return SCPI_RES_ERR;
+    if (SCPI_ParamInt32(context, &param1, TRUE) &&
+            (param1 >= -1) && (param1 <= 1)) {
+        microrl_t * const console = SCPI_GetMicroRLClient(context);
+        if (console != NULL) {
+            microrl_set_echo(console, param1);
+            result = SCPI_RES_OK;
+        }
     }
-    console = SCPI_GetMicroRLClient(context);
-    if (console == NULL)
-        return SCPI_RES_ERR;
-    microrl_set_echo(console, param1);
-    return SCPI_RES_OK;
+    if (counted) {
+        Streaming_ExitGatedCommand();
+    }
+    return result;
 }
 //
 //static scpi_result_t SCPI_NVMRead(scpi_t * context)
@@ -11533,8 +11570,123 @@ _Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
 _Static_assert((SPIBUS_STATS_SNAP_OFFSET % 8U) == 0U,
                "SPIBus:STATs? snapshots must start 8-byte aligned (the buffer is)");
 
+/* #1657: SYSTem:DIAGnostic:SPIBus:STATs? 1 -- the SD card-detect poll counters
+ * alone. A damaged command on the shared bus turns the once-a-second CMD10
+ * poll into a false "card removed"; these say whether that happens and what
+ * the bus did just before (DRV_SDSPI_DETECT_STATS documents every field).
+ * They are a view of their own, not appended to the default reply: appended
+ * there they took its worst case to 1549 B, more than the smallest WiFi write
+ * ring (STREAMING_WIFI_MIN, 1400 B) can ever hold, and each TCP write is all
+ * or nothing. Longest reply, every number at its widest (10 digits):
+ *   SdDetPolls= 21  ,SdDetFails= 22  ,SdDetFailR1= 23
+ *   ,SdDetFailNoReply= 28  ,SdDetFailCmd= 24  ,SdDetFailCid= 24
+ *   ,SdDetFailReleased= 29
+ *   ,SdDetPollsAfterOther= 32  ,SdDetFailsAfterOther= 32
+ *   ,SdDetPollsLastBit0= 30  ,SdDetFailsLastBit0= 30
+ *   ,SdDetPollsUncaptured= 32  ,SdCsTrailTimeouts= 29              356
+ *   ,SdDetLast= 11 + 8 x "K/HH" (4) + 7 ';'                         50
+ *   ,SdWrAbortR1= 13 + 8 x "HH" (2) + 7 ';'                         36
+ *   NUL                                                              1
+ * = 443. Recompute this if a field is added;
+ * tests/host/test_1337_spibus_stats_budget renders the worst case and requires
+ * exactly this length. Built in the shared response buffer like the default
+ * reply, with the snapshot at SPIBUS_STATS_SNAP_OFFSET. */
+#define SPIBUS_SDDET_MAX_LEN      443U
+_Static_assert(SPIBUS_SDDET_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
+               "SPIBus:STATs? 1 reply overlaps its snapshot");
+_Static_assert(SPIBUS_STATS_SNAP_OFFSET + sizeof(DRV_SDSPI_DETECT_STATS)
+               <= SCPI_RESPONSE_BUF_SIZE,
+               "SPIBus:STATs? 1 snapshot does not fit the shared buffer");
+
+static scpi_result_t SpiBusSdDetectStatsGet(scpi_t * context)
+{
+    uint8_t* buf = SCPI_ResponseBuf_Take();
+    if (buf == NULL) {
+        return SCPI_RES_ERR;
+    }
+    char* out = (char*)buf;
+    DRV_SDSPI_DETECT_STATS* ds =
+            (DRV_SDSPI_DETECT_STATS*)(void*)(buf + SPIBUS_STATS_SNAP_OFFSET);
+    DRV_SDSPI_GetDetectStats(DRV_SDSPI_INDEX_0, ds);
+
+    /* Each append is bounded by the space left, and an over-length reply is an
+     * error, never a cut-off one. */
+    const size_t cap = SPIBUS_STATS_SNAP_OFFSET;
+    size_t len;
+    uint32_t i;
+    int n = snprintf(out, cap,
+                     "SdDetPolls=%lu,SdDetFails=%lu,SdDetFailR1=%lu,SdDetFailNoReply=%lu,"
+                     "SdDetFailCmd=%lu,SdDetFailCid=%lu,SdDetFailReleased=%lu,"
+                     "SdDetPollsAfterOther=%lu,"
+                     "SdDetFailsAfterOther=%lu,SdDetPollsLastBit0=%lu,"
+                     "SdDetFailsLastBit0=%lu,SdDetPollsUncaptured=%lu,"
+                     "SdCsTrailTimeouts=%lu,SdDetLast=",
+                     (unsigned long)ds->polls, (unsigned long)ds->fails,
+                     (unsigned long)ds->failR1, (unsigned long)ds->failNoReply,
+                     (unsigned long)ds->failCmd, (unsigned long)ds->failCid,
+                     (unsigned long)ds->failReleased,
+                     (unsigned long)ds->pollsAfterOther,
+                     (unsigned long)ds->failsAfterOther,
+                     (unsigned long)ds->pollsLastBit0,
+                     (unsigned long)ds->failsLastBit0,
+                     (unsigned long)ds->pollsUncaptured,
+                     (unsigned long)ds->csTrailTimeouts);
+    len = (n < 0) ? cap : (size_t)n;
+    for (i = 0; (i < ds->ringCount) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%c/%02X" : ";%c/%02X",
+                     (char)ds->ringKind[i], (unsigned)ds->ringR1[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len < cap) {
+        n = snprintf(out + len, cap - len, ",SdWrAbortR1=");
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    for (i = 0; (i < ds->wrR1Count) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%02X" : ";%02X",
+                     (unsigned)ds->wrR1[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len >= cap) {
+        SCPI_ResponseBuf_Give();
+        LOG_E("SPIBus:STATs? 1 reply over %u B; SPIBUS_SDDET_MAX_LEN is stale",
+              (unsigned)cap);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    /* A reply is several transport writes (the ',' delimiter, each quote, the
+     * body; libscpi writes the line ending after this returns), and over TCP
+     * each is all or nothing: behind a full ring one can be refused whole, so
+     * the client may read "" or an unterminated value (#1689). A short write
+     * is logged. It is not pushed as an SCPI error: over TCP an error is
+     * echoed as a line of its own, which after a part-written reply would be
+     * read as the reply to the next query. */
+    const size_t want = strlen(out) + 2U + ((context->output_count > 0) ? 1U : 0U);
+    const size_t got = SCPI_ResultText(context, out);
+    SCPI_ResponseBuf_Give();
+    if (ScpiBoundedWrite_IsShort(got, want)) {
+        LOG_E("SPIBus:STATs? 1 reply cut short: %u of %u B written (#1689)",
+              (unsigned)got, (unsigned)want);
+    }
+    return SCPI_RES_OK;
+}
+
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {
+    /* #1657: an optional view. Absent or 0 is the default reply below, as it
+     * always was; 1 is the SD card-detect poll counters alone. The contract
+     * for an optional integer is at SCPI_OptionalParamInt32 (SCPIInterface.h). */
+    int32_t view = 0;
+    if (SCPI_OptionalParamInt32(context, &view) == SCPI_OPT_BAD) {
+        return SCPI_RES_ERR;
+    }
+    if (view == 1) {
+        return SpiBusSdDetectStatsGet(context);
+    }
+    if (view != 0) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+
     extern void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
                                           uint32_t *lockFail, uint32_t *queueFull);
     extern uint32_t nm_spi_rsp_state_errors(void);   /* nmspi.h; #1262 */
@@ -11759,7 +11911,12 @@ static const scpi_command_t scpi_commands[] = {
     //    // System
     {.pattern = "SYSTem:REboot", .callback = SCPI_Reset, .tag = SCPI_MAXP(0),},
     {.pattern = "HELP", .callback = SCPI_Help, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_MAXP(1),},
+    /* Allowed mid-session: a client discovering or connecting to a board that
+     * is still recording sends ECHO -1 then SYSInfoPB? (desktop 3.3.0).
+     * SYSInfoPB? reads RAM only (tools/lint/scpi_stream_gate.py walks it) and
+     * refuses on the transport carrying the stream; SCPI_SetEcho gates every
+     * value but -1 itself (fw#1635). */
+    {.pattern = "SYSTem:SYSInfoPB?", .callback = SCPI_SysInfoGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     {.pattern = "SYSTem:INFo?", .callback = SCPI_SysInfoTextGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:LOG?", .callback = SCPI_SysLogGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:LOG:TEST", .callback = SCPI_SysLogTest, .tag = SCPI_MAXP(1),},
@@ -11768,7 +11925,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:LOG:LEVel?", .callback = SCPI_SysLogLevelGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:LOG:LEVel:ALL", .callback = SCPI_SysLogLevelAllSet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:LOG:CMDHistory?", .callback = SCPI_GetCommandHistory, .tag = SCPI_MAXP(0),},
-    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho, .tag = SCPI_MAXP(1),},
+    {.pattern = "SYSTem:ECHO", .callback = SCPI_SetEcho, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(1),},
     {.pattern = "SYSTem:ECHO?", .callback = SCPI_GetEcho, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
     {.pattern = "SYSTem:IDENtify", .callback = SCPI_SetIdentify, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:IDENtify?", .callback = SCPI_GetIdentify, .tag = SCPI_MAXP(0),},
@@ -12119,7 +12276,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:CRC", .callback = SCPI_StorageSDCrcStart, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:STORage:SD:CRC?", .callback = SCPI_StorageSDCrcGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STORage:SD:LISt?", .callback = SCPI_StorageSDListDir, .tag = SCPI_MAXP(1),},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:MISOFight?", .callback = SCPI_DiagSpiBusMisoFightGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
