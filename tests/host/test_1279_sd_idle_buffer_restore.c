@@ -316,7 +316,7 @@ TEST(sd_only_ring_with_the_digital_port_keeps_every_queue_slot) {
     ASSERT_TRUE(slots_left(bigger, ELEM_16CH_DIO) < DEFAULT_AIN_SAMPLE_COUNT);
 }
 
-/* ---- #1631: the pause each SD-only cap rides out, against the design pause ----
+/* ---- #1631: the ring's pause capacity at each SD-only cap, against the design pause ----
  *
  * Model (#1621 design note, 2026-12-23): during a card write new data lands
  * only in the ring. The data in the SD DMA write buffer is the write that is
@@ -328,9 +328,19 @@ TEST(sd_only_ring_with_the_digital_port_keeps_every_queue_slot) {
  * when its iteration starts with at least 128 B of ring free; an iteration
  * that starts with less sheds its batch (streaming.c's hasSD gate, "SD output
  * skipped"), and that loses data with the queue nowhere near full. So the
- * table counts the ring alone, a LOWER bound on the pause ridden out:
+ * table counts the ring alone:
  *
- *     pause ridden out >= min(ring, sdDma rounded down to 512) / byte rate
+ *     ring pause capacity = min(ring, sdDma rounded down to 512) / byte rate
+ *
+ * That is a DESIGN-CAPACITY figure, neither a guarantee nor a bound (pin3 r3):
+ * it is the ring's free space at its emptiest instant, just after an
+ * extraction. Two things make the room a real pause meets smaller: the
+ * extraction rounds down to whole sectors, so up to 511 B can stay in the
+ * ring, and a pause can begin partway through a write, after the ring has
+ * already started to refill (a 46 ms normal write at CSV 16 ch costs ~45 ms of
+ * the 215). The conditional queue room above can make it larger. The design
+ * rule is that this capacity reaches STREAMING_SD_DESIGN_PAUSE_MS, with the
+ * margin that leaves covering those losses; the bench decides what is enough.
  *
  * BYTE RATES ARE MEASURED, NOT MODELLED: the tree's caps are Hz curves with no
  * bytes-per-row term, so there is no in-tree model to reuse. Each rate is
@@ -360,14 +370,15 @@ static const SdCapCell kSdOnlyCaps[] = {
 };
 
 /* The one cell the pool cannot bring to the design pause: 16-channel CSV at
- * its cap. Recorded EXACTLY, so a change either way fails here and has to be
- * looked at. Kept as a known limit, not answered by cutting the cap: the
+ * its cap. Its computed capacity figure is pinned to the byte and the ms (a
+ * drift detector, not a guaranteed minimum: see the model above), so a change
+ * either way fails here and has to be looked at. Kept as a known limit, not answered by cutting the cap: the
  * measured card pauses top out near 107 ms (fw#1636), and the bench decides. */
 #define CSV16_KNOWN_STALL_BUF   88576u
 #define CSV16_KNOWN_PAUSE_MS    215u
 
-TEST(every_sd_only_cap_rides_out_the_design_pause) {
-    printf("    cell   ring    sdDma   stallBuf  B/s     pause_ms  (design %u ms)\n",
+TEST(every_sd_only_cap_ring_reaches_the_design_pause) {
+    printf("    cell   ring    sdDma   stallBuf  B/s     ring_ms   (design %u ms)\n",
            (unsigned)STREAMING_SD_DESIGN_PAUSE_MS);
     for (size_t i = 0; i < sizeof(kSdOnlyCaps) / sizeof(kSdOnlyCaps[0]); i++) {
         const SdCapCell* c = &kSdOnlyCaps[i];
@@ -415,7 +426,7 @@ int main(void) {
     RUN(unknown_element_size_sizes_for_16_channels);
     RUN(usb_plus_sd_keeps_the_fixed_ring);
     RUN(sd_only_ring_with_the_digital_port_keeps_every_queue_slot);
-    RUN(every_sd_only_cap_rides_out_the_design_pause);
+    RUN(every_sd_only_cap_ring_reaches_the_design_pause);
     RUN(ring_size_rounds_to_sectors_and_clamps);
     return TEST_SUMMARY();
 }
