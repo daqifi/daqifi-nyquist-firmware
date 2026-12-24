@@ -1154,6 +1154,30 @@ static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ* const dObj)
     return kind;
 }
 
+/* #1657: the kind of a poll DRV_SDSPI_ReleaseBus abandons while CMD10 is its
+ * command. A CMD10 that already completed, its R1 read (cmdR1Read: cleared
+ * when the poll arms, so not the last command's) and its state CONFIRM_COMPLETE
+ * or EXEC_IS_COMPLETE, is classified as the detect state machine would have:
+ * 'R' for a nonzero R1, else 'C', its CID read being due. Anything else was
+ * cut short: lDRV_SDSPI_DetectCmdErrorKind. */
+static uint8_t lDRV_SDSPI_ReleasedCmdKind(const DRV_SDSPI_OBJ* const dObj)
+{
+    uint8_t kind;
+    const bool completed = dObj->cmdR1Read &&
+                           ((dObj->cmdState == DRV_SDSPI_CMD_CONFIRM_COMPLETE) ||
+                            (dObj->cmdState == DRV_SDSPI_CMD_EXEC_IS_COMPLETE));
+
+    if (completed)
+    {
+        kind = (dObj->cmdResponse.response1.byte != 0x00U) ? (uint8_t)'R' : (uint8_t)'C';
+    }
+    else
+    {
+        kind = lDRV_SDSPI_DetectCmdErrorKind(dObj);
+    }
+    return kind;
+}
+
 static void lDRV_SDSPI_CommandSend
 (
     SYS_MODULE_OBJ object,
@@ -3999,7 +4023,7 @@ void DRV_SDSPI_ReleaseBus(SYS_MODULE_OBJ object)
      * while CMD10 runs, as 'C' once its CID read was due. */
     if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)
     {
-        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));
+        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_ReleasedCmdKind(dObj));
     }
     else if ((dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT) ||
              (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT))

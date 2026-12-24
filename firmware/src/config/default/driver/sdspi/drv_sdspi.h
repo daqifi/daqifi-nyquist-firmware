@@ -1008,7 +1008,8 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    back (the SD task's hold watchdog, or a suspend) is counted too, because
    detection then restarts and reports the card removed: as its command's kind
    while CMD10 runs ('X' if its frame was never sent; 'W' if a resync was
-   running), as 'C' once the CID read was due.
+   running; 'R' or 'C', as the detect path would, if CMD10 had already
+   completed), as 'C' once the CID read was due.
    fails = failR1 + failNoReply + failCmd + failCid.
      failR1      'R'  CMD10 completed with a nonzero R1.
      failNoReply 'F'  CMD10 ran out of response tries: every R1 byte read was

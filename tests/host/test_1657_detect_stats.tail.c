@@ -155,6 +155,39 @@ TEST(a_resync_still_running_is_w_and_nothing_else_is)
     ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
 }
 
+/* DRV_SDSPI_ReleaseBus with CMD10 as the poll's command: a CMD10 that
+ * completed is what the detect path would have made of it, R for a nonzero
+ * R1 and C (its CID read due) for 0x00, never T; one cut short keeps the
+ * flag-based kind; and a completed state left by the LAST command (flags
+ * cleared at arm, so no R1 read) is not this poll's completion. */
+TEST(a_released_cmd10_is_classified_as_the_detect_path_would)
+{
+    static const DRV_SDSPI_CMD_STATE_STUB done[] = {
+        DRV_SDSPI_CMD_CONFIRM_COMPLETE, DRV_SDSPI_CMD_EXEC_IS_COMPLETE };
+    DRV_SDSPI_OBJ* d = fresh();
+    for (unsigned i = 0U; i < 2U; i++)
+    {
+        d->cmdState = done[i];
+        d->cmdR1Read = true;
+        d->cmdResponse.response1.byte = 0x04U;
+        ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'R');
+        d->cmdResponse.response1.byte = 0x00U;
+        ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'C');
+        d->cmdR1Read = false;                   /* the last command's state */
+        d->cmdResponse.response1.byte = 0x04U;  /* and its stale R1 */
+        ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'X');
+    }
+    d->cmdState = DRV_SDSPI_CMD_FRAME_PACKET;   /* R1 in, trailing clocks cut */
+    d->cmdR1Read = true;
+    ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'T');
+    d->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;
+    d->cmdR1Read = false; d->cmdNoReply = true;
+    ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'F');
+    d->cmdNoReply = false;
+    d->cmdState = DRV_SDSPI_CMD_RESYNC_BUSY_CHECK;
+    ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'W');
+}
+
 TEST(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1)
 {
     DRV_SDSPI_OBJ* d = fresh();
@@ -242,6 +275,7 @@ int main(void)
     RUN(a_record_with_no_accepted_submit_is_not_the_polls);
     RUN(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1);
     RUN(a_resync_still_running_is_w_and_nothing_else_is);
+    RUN(a_released_cmd10_is_classified_as_the_detect_path_would);
     RUN(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1);
     RUN(a_poll_is_counted_inside_one_critical_section);
     RUN(the_rings_keep_the_newest_entries_oldest_first);

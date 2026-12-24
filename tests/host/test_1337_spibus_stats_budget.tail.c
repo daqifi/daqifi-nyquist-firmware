@@ -8,12 +8,12 @@
 static void ask(SCPI_OptionalParam opt, int32_t value)
 {
     gOpt = opt; gOptValue = value;
-    gReplies = 0; gErrors = 0; gLogE = 0; gReply[0] = '\0';
+    gReplies = 0; gErrors = 0; gLogE = 0; gReply[0] = '\0'; gBodyRefused = 0;
 }
 
 TEST(default_reply_worst_case_is_exactly_its_budget)
 {
-    scpi_t ctx;
+    scpi_t ctx = { 0 };
     ask(SCPI_OPT_ABSENT, 0);
     ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_OK);
     ASSERT_EQ(gReplies, 1);
@@ -30,7 +30,7 @@ TEST(default_reply_still_ends_with_the_five_abort_counters)
     const char* want = ",SdAbortDrains=4294967295,SdAbortDrainTimeouts=4294967295,"
                        "SdAbortDequeued=4294967295,SdAbortRefused=4294967295,"
                        "SdAbortLateLandings=4294967295";
-    scpi_t ctx;
+    scpi_t ctx = { 0 };
     ask(SCPI_OPT_ABSENT, 0);
     ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_OK);
     const size_t n = strlen(gReply), w = strlen(want);
@@ -41,7 +41,7 @@ TEST(default_reply_still_ends_with_the_five_abort_counters)
 
 TEST(an_explicit_0_is_the_default_reply)
 {
-    scpi_t ctx;
+    scpi_t ctx = { 0 };
     ask(SCPI_OPT_PRESENT, 0);
     ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_OK);
     ASSERT_EQ(gReplies, 1);
@@ -58,7 +58,7 @@ TEST(view_1_is_the_1657_block_alone_at_exactly_its_budget)
                        "SdDetPollsUncaptured=4294967295,SdCsTrailTimeouts=4294967295,"
                        "SdDetLast=R/FF;R/FF;R/FF;R/FF;R/FF;R/FF;R/FF;R/FF,"
                        "SdWrAbortR1=04;04;04;04;04;04;04;04";
-    scpi_t ctx;
+    scpi_t ctx = { 0 };
     ask(SCPI_OPT_PRESENT, 1);
     ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_OK);
     ASSERT_EQ(gReplies, 1);
@@ -67,6 +67,32 @@ TEST(view_1_is_the_1657_block_alone_at_exactly_its_budget)
     ASSERT_EQ(gTaken, 0);
     ASSERT_TRUE(strcmp(gReply, want) == 0);
     ASSERT_EQ(strlen(gReply) + 1U, (size_t)SPIBUS_SDDET_MAX_LEN);
+}
+
+/* Behind a full TCP ring the body is refused whole while the quotes fit: the
+ * client would read "". The view reports that instead of returning OK. */
+TEST(view_1_with_its_body_refused_is_an_error_not_an_empty_ok)
+{
+    scpi_t ctx = { 0 };
+    ask(SCPI_OPT_PRESENT, 1);
+    gBodyRefused = 1;
+    ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_ERR);
+    ASSERT_EQ(gReplies, 1);
+    ASSERT_EQ(gErrors, 1);
+    ASSERT_EQ(gLogE, 1);
+    ASSERT_EQ(gTaken, 0);
+}
+
+/* A ',' before the reply (an earlier result in the same message) is part of
+ * what was written, not a sign of a short write. */
+TEST(view_1_after_an_earlier_result_is_not_a_short_write)
+{
+    scpi_t ctx = { 1 };
+    ask(SCPI_OPT_PRESENT, 1);
+    ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_OK);
+    ASSERT_EQ(gErrors, 0);
+    ASSERT_EQ(gLogE, 0);
+    ASSERT_EQ(gTaken, 0);
 }
 
 TEST(both_replies_fit_the_smallest_wifi_ring)
@@ -80,7 +106,7 @@ TEST(another_view_is_refused_with_no_reply)
     static const int32_t bad[] = { 2, -1, 99 };
     for (unsigned k = 0U; k < sizeof bad / sizeof bad[0]; k++)
     {
-        scpi_t ctx;
+        scpi_t ctx = { 0 };
         ask(SCPI_OPT_PRESENT, bad[k]);
         ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_ERR);
         ASSERT_EQ(gReplies, 0);
@@ -92,7 +118,7 @@ TEST(another_view_is_refused_with_no_reply)
 TEST(an_unparseable_view_is_refused_with_no_reply)
 {
     /* SCPI_OptionalParamInt32 queues the error itself on SCPI_OPT_BAD. */
-    scpi_t ctx;
+    scpi_t ctx = { 0 };
     ask(SCPI_OPT_BAD, 0);
     ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_ERR);
     ASSERT_EQ(gReplies, 0);
@@ -106,6 +132,8 @@ int main(void)
     RUN(default_reply_still_ends_with_the_five_abort_counters);
     RUN(an_explicit_0_is_the_default_reply);
     RUN(view_1_is_the_1657_block_alone_at_exactly_its_budget);
+    RUN(view_1_with_its_body_refused_is_an_error_not_an_empty_ok);
+    RUN(view_1_after_an_earlier_result_is_not_a_short_write);
     RUN(both_replies_fit_the_smallest_wifi_ring);
     RUN(another_view_is_refused_with_no_reply);
     RUN(an_unparseable_view_is_refused_with_no_reply);

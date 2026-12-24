@@ -57,10 +57,12 @@ typedef struct
 } DRV_SDSPI_DETECT_STATS;
 
 typedef struct { struct { uint8_t byte; } response1; } RESP;
-/* The command states lDRV_SDSPI_DetectCmdErrorKind names, and two it does not. */
+/* The command states the kind helpers name, and two they do not. */
 typedef enum
 {
     DRV_SDSPI_CMD_FRAME_PACKET = 0,
+    DRV_SDSPI_CMD_CONFIRM_COMPLETE,
+    DRV_SDSPI_CMD_EXEC_IS_COMPLETE,
     DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR,
     DRV_SDSPI_CMD_RESYNC_START,
     DRV_SDSPI_CMD_RESYNC_FLUSH,

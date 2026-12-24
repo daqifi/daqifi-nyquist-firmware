@@ -11629,8 +11629,18 @@ static scpi_result_t SpiBusSdDetectStatsGet(scpi_t * context)
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
     }
-    SCPI_ResultText(context, out);
+    /* Over TCP a write is all or nothing: behind a full ring the whole body is
+     * refused while the quotes still fit, and the client reads "" (#1689).
+     * Report that as an error rather than return OK with nothing delivered. */
+    const size_t want = strlen(out) + 2U + ((context->output_count > 0) ? 1U : 0U);
+    const size_t got = SCPI_ResultText(context, out);
     SCPI_ResponseBuf_Give();
+    if (ScpiBoundedWrite_IsShort(got, want)) {
+        LOG_E("SPIBus:STATs? 1 reply cut short: %u of %u B written (#1689)",
+              (unsigned)got, (unsigned)want);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
     return SCPI_RES_OK;
 }
 

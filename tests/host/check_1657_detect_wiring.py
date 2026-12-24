@@ -51,7 +51,7 @@ comments stripped:
       CMD10 ever reaches FRAME_PACKET, and must not read the last command's.
   D8  DRV_SDSPI_ReleaseBus, which abandons a poll in flight and restarts
       detection from START_INIT (which reports the card removed), counts that
-      poll BEFORE the reset: lDRV_SDSPI_DetectCmdErrorKind(dObj) while
+      poll BEFORE the reset: lDRV_SDSPI_ReleasedCmdKind(dObj) while
       cmdDetectState is CHK_FOR_CMD_SEND, 'C' while it is either CID state.
   D9  A poll is captured only if an SD submit was accepted since it armed:
       CHK_FOR_DETCH clears dObj->detXferAccepted before DRV_SPI_HandoverArm,
@@ -64,6 +64,12 @@ comments stripped:
       (cmdState RESYNC_START, _FLUSH, _BUSY_CHECK or _STOP) as well as for
       cmdResyncFail: a resync ReleaseBus cuts short never reaches
       lDRV_SDSPI_WriteResyncEnd, the only place that sets the flag.
+  D11 lDRV_SDSPI_ReleasedCmdKind treats CMD10 as completed only when its R1
+      was read (cmdR1Read, cleared at arm) AND cmdState is CONFIRM_COMPLETE or
+      EXEC_IS_COMPLETE (the last command leaves EXEC_IS_COMPLETE behind until
+      the next CommandSend pass), then reports 'R' for a nonzero R1 and 'C'
+      for 0x00 as the detect path would; otherwise it defers to
+      lDRV_SDSPI_DetectCmdErrorKind. Without it a completed CMD10 reads 'T'.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies. Each mutant names the pin it targets, and
@@ -304,6 +310,20 @@ def problems(sd, spi):
     if not wb10:
         out.append("D10: a running resync does not report 'W'")
 
+    # D11
+    rk = s.find('static uint8_t lDRV_SDSPI_ReleasedCmdKind(')
+    rkf = s[slice(*block(s, rk))] if rk >= 0 else ''
+    cm = re.search(r'const\s+bool\s+completed\s*=\s*dObj->cmdR1Read\s*&&(.*?);', rkf, flags=re.S)
+    cst = sorted(re.findall(r'dObj->cmdState\s*==\s*(DRV_SDSPI_CMD_\w+)', cm.group(1))) if cm else []
+    if cst != ['DRV_SDSPI_CMD_CONFIRM_COMPLETE', 'DRV_SDSPI_CMD_EXEC_IS_COMPLETE']:
+        out.append('D11: a completed CMD10 must need cmdR1Read and CONFIRM_COMPLETE or '
+                   'EXEC_IS_COMPLETE (got %s)' % cst)
+    if not re.search(r"if\s*\(\s*completed\s*\)\s*\{\s*kind\s*=\s*\(\s*dObj->cmdResponse\.response1\.byte"
+                     r"\s*!=\s*0x00U\s*\)\s*\?\s*\(uint8_t\)'R'\s*:\s*\(uint8_t\)'C'\s*;", rkf):
+        out.append("D11: a completed CMD10 must read 'R' for a nonzero R1, else 'C'")
+    if not re.search(r'else\s*\{\s*kind\s*=\s*lDRV_SDSPI_DetectCmdErrorKind\(\s*dObj\s*\)\s*;', rkf):
+        out.append('D11: a CMD10 cut short must defer to lDRV_SDSPI_DetectCmdErrorKind')
+
     # D8
     if not rblk:
         out.append('D8: cannot find DRV_SDSPI_ReleaseBus')
@@ -311,7 +331,7 @@ def problems(sd, spi):
         f = s[rblk[0]:rblk[1]]
         kinds = [re.sub(r'\s+', ' ', g).strip() for g in
                  re.findall(r'lDRV_SDSPI_DetectPollDone\(\s*dObj\s*,\s*(.*?)\)\s*;', f)]
-        if kinds != ['lDRV_SDSPI_DetectCmdErrorKind(dObj)', "(uint8_t)'C'"]:
+        if kinds != ['lDRV_SDSPI_ReleasedCmdKind(dObj)', "(uint8_t)'C'"]:
             out.append('D8: ReleaseBus counts kinds %s, want the command kind then C'
                        % kinds)
         reset = f.find('dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;')
@@ -323,7 +343,7 @@ def problems(sd, spi):
                        r'DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT\s*\)\s*\)', f)
         b1 = f[slice(*block(f, g1.end()))] if g1 else ''
         b2 = f[slice(*block(f, g2.end()))] if g2 else ''
-        if 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));' not in b1:
+        if 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_ReleasedCmdKind(dObj));' not in b1:
             out.append('D8: ReleaseBus does not count the command kind while CMD10 runs')
         if "lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" not in b2:
             out.append('D8: ReleaseBus does not count C while the CID read is due')
@@ -381,8 +401,9 @@ def mutants(sd, spi):
     nl = '\n'
     q = "(uint8_t)'"
     cmd_kind = 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));'
+    rel_kind = 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_ReleasedCmdKind(dObj));'
     rel_cmd = ('    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)' + nl +
-               '    {' + nl + '        ' + cmd_kind + nl)
+               '    {' + nl + '        ' + rel_kind + nl)
     rel_cmd_head = ('    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)' + nl +
                     '    {' + nl)
     rel_reset = ('    /* Restart detection from scratch when polling resumes. */' + nl +
@@ -469,6 +490,18 @@ def mutants(sd, spi):
         m('abandoned CMD10 counted as C at release', 'D8', rel_cmd,
           rel_cmd_head + "        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" + nl),
         move('release count after the reset', 'D8', rel_reset, rel_comment),
+        m('release counts the flag kind, ignoring a completed CMD10', 'D8', rel_cmd,
+          rel_cmd_head + '        ' + cmd_kind + nl),
+        # D11
+        m('a stale completed state counts as this CMD10', 'D11',
+          'const bool completed = dObj->cmdR1Read &&', 'const bool completed = true &&'),
+        m('only EXEC_IS_COMPLETE counts as completed', 'D11',
+          '((dObj->cmdState == DRV_SDSPI_CMD_CONFIRM_COMPLETE) ||', '((false) ||'),
+        m('a completed CMD10 with R1 0x00 reads R', 'D11',
+          "!= 0x00U) ? (uint8_t)'R' : (uint8_t)'C';", "!= 0x00U) ? (uint8_t)'R' : (uint8_t)'R';"),
+        m('a cut-short CMD10 reads a constant X', 'D11',
+          nl + '        kind = lDRV_SDSPI_DetectCmdErrorKind(dObj);' + nl,
+          nl + "        kind = (uint8_t)'X';" + nl),
         # D9
         m('accepted flag not cleared at arm', 'D9',
           nl + '                    dObj->detXferAccepted = false;' + nl, nl),
@@ -558,7 +591,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1657_detect_wiring: D1-D10 OK (with D1k)')
+        print('check_1657_detect_wiring: D1-D11 OK (with D1k)')
     return 1 if out else 0
 
 

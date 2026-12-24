@@ -28,7 +28,8 @@
 
 #define U32MAX 0xFFFFFFFFUL
 
-typedef struct { int unused; } scpi_t;
+typedef struct { size_t output_count; } scpi_t;
+#include "../../firmware/src/services/SCPI/ScpiBoundedWrite.h"   /* the real decision */
 typedef enum { SCPI_RES_ERR = -1, SCPI_RES_OK = 1 } scpi_result_t;
 #define SCPI_ERROR_EXECUTION_ERROR (-200)
 #define SCPI_ERROR_ILLEGAL_PARAMETER_VALUE (-224)
@@ -58,12 +59,19 @@ static void SCPI_ResponseBuf_Give(void) { gTaken--; }
 
 static char gReply[4096];
 static int gReplies;
+/* What libscpi's SCPI_ResultText returns: the bytes the transport accepted,
+ * a ',' delimiter first when an earlier result is in this message, then the
+ * quoted text (no quote inside these replies). gBodyRefused models an all or
+ * nothing TCP write refusing the body while the quotes still fit (#1689). */
+static int gBodyRefused;
 static size_t SCPI_ResultText(scpi_t* c, const char* s)
 {
-    (void)c;
+    size_t n = (c->output_count > 0U) ? 1U : 0U;
     gReplies++;
-    snprintf(gReply, sizeof gReply, "%s", s);
-    return strlen(s);
+    snprintf(gReply, sizeof gReply, "%s", gBodyRefused ? "" : s);
+    n += 2U + (gBodyRefused ? 0U : strlen(s));
+    c->output_count++;
+    return n;
 }
 static int gErrors;
 static void SCPI_ErrorPush(scpi_t* c, int e) { (void)c; (void)e; gErrors++; }
