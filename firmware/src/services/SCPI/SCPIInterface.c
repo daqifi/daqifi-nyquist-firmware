@@ -12519,6 +12519,18 @@ size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
     return written;
 }
 
+/* The separator SCPI_FlushPendingDelimiter() would write now, as a length:
+ * 0 (none owed), 1 (";"), or SCPI_LINE_ENDING ";" (#1400, below). One
+ * decision, read by both that function and SCPI_TransportWrite(), which
+ * needs the length to tell a short separator write (#1689) from a full one. */
+static size_t SCPI_PendingDelimiterLen(const scpi_t * context) {
+    if (!context->pending_delimiter) {
+        return 0u;
+    }
+    return (context->line_open && context->line_multiline)
+            ? (sizeof(SCPI_LINE_ENDING ";") - 1u) : 1u;
+}
+
 size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn,
                                    size_t nextWriteLen) {
     /* #1115: nextWriteLen is no longer gating this. The original guard
@@ -12536,15 +12548,15 @@ size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn
      * same final bytes on the wire either way -- the ';' just lands ahead
      * of the probe instead of ahead of the real write, with nothing else
      * written to the wire in between to tell the two apart. */
-    if (context->pending_delimiter) {
+    const size_t sepLen = SCPI_PendingDelimiterLen(context);
+    if (sepLen > 0u) {
         context->pending_delimiter = FALSE;
         /* #1400: after a multi-line reply whose last line is still open
          * (line_multiline, types.h), the separator starts a line of its own,
          * the shape every self-terminating multi-line writer already gives.
          * The caller's SCPI_TrackLineOpen() clears line_multiline after. */
-        if (context->line_open && context->line_multiline) {
-            return SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING ";",
-                                       sizeof(SCPI_LINE_ENDING ";") - 1u);
+        if (sepLen > 1u) {
+            return SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING ";", sepLen);
         }
         return SCPI_WriteWithRetry(writeFn, ";", 1);
     }
@@ -12608,9 +12620,63 @@ const char * SCPI_ErrorLineLead(const scpi_t * context) {
     return context->line_open ? SCPI_LINE_ENDING : "";
 }
 
+/* #1689: a reply write came back short. SCPI_WriteWithRetry() has no resend
+ * path, so the bytes it could not place are already lost and the reply is
+ * cut. Before this, the loss was silent for every caller that does not check
+ * the count -- scpi_printf() and libscpi's own result writers discard it --
+ * so a STR:STATS? could lose lines and still answer OK, and each later line
+ * spent a fresh ~1 s retry budget on the same stalled transport (one STATS?
+ * is 114 writes).
+ *
+ * -400 "Query error" is the generic code of SCPI-99's query-error class
+ * (section 21.8.12, p. 21-26), whose definition covers the case where "Data
+ * in the output queue has been lost." No narrower code fits: -410 is a
+ * DAB/GET mid-response, -420 talking to an unfinished message, -430 a
+ * deadlock with the input buffer full too. It is pushed ONCE per message;
+ * the latch is set FIRST, so the
+ * error callback's own echo of it (SCPI_USB_Error / SCPI_TCP_Error write
+ * through this funnel) is dropped by the latch rather than spending another
+ * budget on the stalled transport. The error stays on the queue for
+ * SYSTem:ERRor?, and both callbacks also LOG_E it.
+ *
+ * Later units of the same message still EXECUTE (libscpi dispatches them as
+ * usual); only their replies are dropped. A write refused and then accepted
+ * on a retry is not short, so a slow but draining link never trips this.
+ *
+ * Not for a TCP issuer that has LEFT: the TCP context and its error queue are
+ * shared by every connection, so a -400 queued after the issuing client
+ * disconnected -- or after another client took the slot -- would answer the
+ * NEXT client's SYSTem:ERRor? for a command it never sent. So the push is
+ * conditional on the issuing connection, by generation, still being the live
+ * one (SCPI_ReplyIssuerLive). The reply is still cut (nothing more of it can
+ * reach anyone), and the loss is logged instead. Checked here, after the
+ * retry budget: the connection can change during any of its sleeps, the last
+ * one included. Between this check and the push nothing blocks, and the
+ * accept and close that change the generation run on the WINC task (priority
+ * DRV_WIFI_WINC_RTOS_TASK_PRIORITY, 1), below the WifiTask that runs TCP
+ * commands (2, app_freertos.c), so they cannot land in between. */
+static bool SCPI_ReplyIssuerLive(const scpi_t * context) {
+    return !wifi_tcp_server_ContextIsTcp(context)
+           || wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());
+}
+
+static void SCPI_ReplyCut(scpi_t * context) {
+    context->reply_cut = TRUE;
+    if (!SCPI_ReplyIssuerLive(context)) {
+        LOG_E("SCPI: reply cut after the TCP client left; no error queued");
+        return;
+    }
+    SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
+}
+
 size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                            ScpiFramingGateFn mayFrame,
                            const char * data, size_t len) {
+    /* #1689: the message's reply is already cut -- consumed, never queued
+     * (the #1385 swallow's convention), so no caller spends more time on it. */
+    if (context->reply_cut) {
+        return len;
+    }
     const scpi_bool_t framing = context->framing_write || (len == 0u);
     bool counted = false;
     if (framing && !context->msg_payload && !mayFrame(&counted)) {
@@ -12637,14 +12703,24 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
         return len;
     }
     size_t delimiterWritten = 0u;
+    size_t delimiterWanted = 0u;   /* #1689: what the separators should have placed */
     while (context->owed_delimiters > 0u) {
         context->owed_delimiters--;
+        delimiterWanted += 1u;
         delimiterWritten += SCPI_WriteWithRetry(writeFn, ";", 1);
     }
+    delimiterWanted += SCPI_PendingDelimiterLen(context);   /* before it clears */
     delimiterWritten += SCPI_FlushPendingDelimiter(context, writeFn, len);
-    size_t written = SCPI_WriteWithRetry(writeFn, data, len);
+    /* #1689: a separator that did not get through means the transport is
+     * stalled: cut here rather than spend a second budget on the payload. */
+    size_t written = (delimiterWritten < delimiterWanted)
+            ? 0u : SCPI_WriteWithRetry(writeFn, data, len);
     if (counted) {
         Streaming_ExitGatedCommand();
+    }
+    if ((delimiterWritten < delimiterWanted) || (written < len)) {
+        SCPI_ReplyCut(context);
+        return len;
     }
     /* A separator that reached the wire has started this message's line as
      * surely as payload has, so it too obliges the message to close it: in

@@ -137,8 +137,8 @@ MUTANTS = (
      "    if (0) {\n",
      "a_delivery_waiting_at_service_time_is_not_armed_over"),
     ("b_exec_write_ungated",
-     "    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
-     "    return wifi_tcp_server_WriteBuffer(data, len);",
+     "    size_t n = wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
+     "    size_t n = wifi_tcp_server_WriteBuffer(data, len);",
      "no_reply_or_echo_reaches_the_successor_of_a_closed_issuer"),
     ("b_write_enters_retry_for_a_gone_issuer",
      "    // Skip the retry loop when the executing client is gone — no progress possible\n"

@@ -6729,8 +6729,10 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	          exit 1; }; \
 	 done
 	@: > gen_1003_track_line_open.h.tmp; \
-	 for fn in 'size_t SCPI_WriteWithRetry' 'size_t SCPI_FlushPendingDelimiter' \
+	 for fn in 'size_t SCPI_WriteWithRetry' 'static size_t SCPI_PendingDelimiterLen' \
+	           'size_t SCPI_FlushPendingDelimiter' \
 	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
+	           'static bool SCPI_ReplyIssuerLive' 'static void SCPI_ReplyCut' \
 	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming' \
 	           'size_t SCPI_WriteBinary'; do \
 	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
@@ -9775,17 +9777,41 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
 # #1689: HELP's chunks are capped at SCPI_HELP_CHUNK_MAX so each one fits the
-# smallest ring of either transport. The REAL defines, asserts, ScpiHelpWrite,
-# scpi_help_append and SCPI_Help are spliced out of SCPIInterface.c and run
-# against an all-or-nothing ring model; the ring floors come from the REAL
-# StreamingBufferPool.h. See test_1689_help_chunk_cap.c. HELP1689_SRC is
-# overridable so a mutant run can point it at a broken copy.
+# smallest ring of either transport, and the REAL ExecWrite (wifi_tcp_server.c)
+# starts a send on a refused write (drain-on-refusal). The REAL defines,
+# asserts, ScpiHelpWrite, scpi_help_append and SCPI_Help are spliced out of
+# SCPIInterface.c, and ExecWrite out of wifi_tcp_server.c, and run against a
+# model of each transport's drain rule; the ring floors come from the REAL
+# StreamingBufferPool.h, the WiFi sizes from the REAL wifi_tcp_server.h. See
+# test_1689_help_chunk_cap.c. HELP1689_SRC / HELP1689_WSRC are overridable so
+# a mutant run can point them at a broken copy.
 HELP1689_BIN := run_1689_help_chunk_cap_tests
 HELP1689_SRC ?= ../../firmware/src/services/SCPI/SCPIInterface.c
 HELP1689_HDR := ../../firmware/src/services/SCPI/SCPIInterface.h
+HELP1689_WSRC ?= ../../firmware/src/services/wifi_services/wifi_tcp_server.c
+HELP1689_WHDR := ../../firmware/src/services/wifi_services/wifi_tcp_server.h
+HELP1689_SOCK := ../../firmware/src/config/default/driver/winc/include/drv/socket/socket.h
 $(HELP1689_BIN): test_1689_help_chunk_cap.c test_framework.h $(HELP1689_SRC) $(HELP1689_HDR) \
+                 $(HELP1689_WSRC) $(HELP1689_WHDR) $(HELP1689_SOCK) \
                  $(FW_UTIL)/StreamingBufferPool.h ../../firmware/src/services/SCPI/ScpiBoundedWrite.h \
                  $(RECIPES)
+	@{ tr -d '\r' < $(HELP1689_SOCK) | grep -E '^#define SOCKET_BUFFER_MAX_LENGTH[[:space:]]'; \
+	   tr -d '\r' < $(HELP1689_WHDR) | grep -E '^#define (WIFI_WBUFFER_SIZE|WIFI_TCP_MAX_IN_FLIGHT) '; \
+	 } > gen_1689_wifi.h; \
+	 [ "`wc -l < gen_1689_wifi.h | tr -d ' '`" = 3 ] \
+	  || { echo "ERROR: #1689 -- expected one each of SOCKET_BUFFER_MAX_LENGTH ($(HELP1689_SOCK)),"; \
+	       echo "       WIFI_WBUFFER_SIZE and WIFI_TCP_MAX_IN_FLIGHT ($(HELP1689_WHDR))."; \
+	       rm -f gen_1689_wifi.h; exit 1; }; \
+	 [ "`tr -d '\r' < $(HELP1689_WSRC) | grep -cF 'bool shouldFlush = (bytesInBuffer > (WIFI_WBUFFER_SIZE * 3 / 10));'`" = 1 ] \
+	  || { echo "ERROR: #1689 -- WriteBufferChecked no longer flushes at WIFI_WBUFFER_SIZE*3/10, the"; \
+	       echo "       threshold test_1689_help_chunk_cap.c models ($(HELP1689_WSRC))."; \
+	       rm -f gen_1689_wifi.h; exit 1; }; \
+	 tr -d '\r' < $(HELP1689_WSRC) \
+	   | awk 'index($$0, "static size_t ExecWrite(") == 1 { p = 1 } p { print } p && /^}/ { exit }' \
+	   > gen_1689_execwrite.h; \
+	 [ "`grep -c 'static size_t ExecWrite(' gen_1689_execwrite.h`" = 1 ] && [ "`tail -1 gen_1689_execwrite.h`" = "}" ] \
+	  || { echo "ERROR: #1689 -- could not splice ExecWrite() out of $(HELP1689_WSRC)."; \
+	       rm -f gen_1689_execwrite.h; exit 1; }
 	@tr -d '\r' < $(HELP1689_HDR) | grep -E '^[[:space:]]*#define SCPI_RESPONSE_BUF_SIZE ' > gen_1689_bufsize.h; \
 	 [ "`wc -l < gen_1689_bufsize.h | tr -d ' '`" = 1 ] \
 	  || { echo "ERROR: #1689 -- SCPI_RESPONSE_BUF_SIZE is not defined exactly once in $(HELP1689_HDR)."; \
@@ -10747,7 +10773,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
-	rm -f $(HELP1689_BIN) gen_1689_bufsize.h gen_1689_help.h gen_1689_help.part
+	rm -f $(HELP1689_BIN) gen_1689_bufsize.h gen_1689_help.h gen_1689_help.part gen_1689_wifi.h gen_1689_execwrite.h
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)

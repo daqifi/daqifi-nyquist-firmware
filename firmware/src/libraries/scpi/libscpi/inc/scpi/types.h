@@ -508,6 +508,13 @@ extern "C" {
          * write that reaches the wire. If none does, they are dropped with
          * the message. Reset with msg_payload. */
         unsigned int owed_delimiters;
+        /* #1689: TRUE once a write in the CURRENT message came back short --
+         * the transport's retry budget ran out with bytes still unaccepted,
+         * so the reply is already cut. SCPI_TransportWrite() (SCPIInterface.c)
+         * sets it, pushes ONE -400, and from then on drops the message's
+         * remaining writes at once instead of spending a fresh budget on each.
+         * Reset with msg_payload. */
+        scpi_bool_t reply_cut;
         scpi_fifo_t error_queue;
 #if USE_DEVICE_DEPENDENT_ERROR_INFORMATION && !USE_MEMORY_ALLOCATION_FREE
         scpi_error_info_heap_t error_info_heap;

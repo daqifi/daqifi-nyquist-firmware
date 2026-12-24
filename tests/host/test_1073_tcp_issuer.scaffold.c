@@ -77,6 +77,7 @@ typedef struct scpi_t {
     scpi_bool_t msg_payload;
     scpi_bool_t pending_delimiter;
     unsigned owed_delimiters;
+    scpi_bool_t reply_cut;        /* #1689 */
 } scpi_t;
 typedef size_t (*ScpiTransportWriteFn)(const char *data, size_t len);
 typedef bool (*ScpiFramingGateFn)(bool *pCounted);
@@ -262,6 +263,19 @@ STUB size_t SCPI_FlushPendingDelimiter(scpi_t *c,
     gPendingDelim = false;
     return fn(";", 1);
 }
+/* #1689: the funnel asks how long the owed separator is, to tell a short
+ * separator write from a full one; modelled from the same flag as above. */
+STUB size_t SCPI_PendingDelimiterLen(const scpi_t *c) {
+    (void) c;
+    return gPendingDelim ? 1u : 0u;
+}
+/* #1689: a short write cuts the reply. Nothing here writes short (the ring
+ * accepts everything), so a call is a scaffold failure worth seeing. */
+static int gReplyCuts;
+STUB void SCPI_ReplyCut(scpi_t *c) {
+    c->reply_cut = TRUE;
+    gReplyCuts++;
+}
 STUB void SCPI_TrackLineOpen(scpi_t *c, const char *data, size_t len,
                              scpi_bool_t delimiterFlushed) {
     (void) c; (void) data; (void) len; (void) delimiterFlushed;
@@ -388,6 +402,8 @@ static void reset(void) {
     gTcpCtx.framing_write = gTcpCtx.msg_payload = FALSE;
     gTcpCtx.pending_delimiter = FALSE;
     gTcpCtx.owed_delimiters = 0;
+    gTcpCtx.reply_cut = FALSE;       /* #1689: SCPI_Parse resets it per message */
+    gReplyCuts = 0;
     gServer.client.clientSocket = 1;
     gServer.client.connGeneration = 7;
     gConsoleGeneration = 7;          /* the console already serves generation 7 */

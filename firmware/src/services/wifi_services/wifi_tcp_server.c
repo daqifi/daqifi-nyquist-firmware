@@ -424,7 +424,24 @@ uint32_t wifi_tcp_server_GetIssuerGeneration(void) {
 }
 
 static size_t ExecWrite(const char* data, size_t len) {
-    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
+    size_t n = wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
+    /* #1689 drain-on-refusal, the WiFi twin of UsbCdc_ScpiWrite's #572 pump.
+     * A refused write starts no send (WriteBufferChecked returns before its
+     * flush), and while a command runs the WifiTask -- whose ProcessState
+     * loop is the ring's other regular sender -- is inside it. Bytes left in
+     * the ring with no send in flight then wait the whole ~1 s retry budget:
+     * an unsent residue of up to WIFI_WBUFFER_SIZE*3/10, or a send that
+     * failed (TcpServerFlush on SOCK_ERR_BUFFER_FULL leaves its bytes queued
+     * and tcpInFlight unchanged). So start one here, before the retry
+     * sleeps. TransmitBufferedData() itself refuses at
+     * WIFI_TCP_MAX_IN_FLIGHT -- then completions are owed and will chain the
+     * next send -- and does nothing on an empty ring. The reply path only:
+     * the stream (wifi_tcp_server_WriteStream) and the SD replies do not
+     * come through here, and nothing about write atomicity changes. */
+    if ((n == 0u) && (len > 0u)) {
+        (void) wifi_tcp_server_TransmitBufferedData();
+    }
+    return n;
 }
 
 static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
