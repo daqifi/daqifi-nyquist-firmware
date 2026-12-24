@@ -3284,6 +3284,10 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+        /* #1621/#1641 (fw#1643 r1): the ring metrics cover THIS session, as
+         * at START -- after the re-partition, before the first arm. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();
     }
 
     // Set frequency and start
@@ -4632,6 +4636,10 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+        /* #1621/#1641 (fw#1643 r1): the ring metrics cover THIS session, as
+         * at START -- after the re-partition, before the first arm. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();
     }
 
     /* #1492: from here to the restore below no stream byte reaches any client
@@ -5280,6 +5288,8 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
     wifi_manager_ClearWincInitFaultResets();  // #1602: likewise
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
+    sd_card_manager_ResetRingMetrics();   /* #1621: and the drain-gap stamp */
+    UsbCdc_ResetRingMetrics();            /* #1641: the USB ring low-water */
     AInSampleList_PoolResetMaxUsed();
     SCPI_SyncQuesBits();
     return SCPI_RES_OK;
@@ -5739,6 +5749,19 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "SdWriteErrors=%u\r\n", (unsigned)sdm.writeErrors);
         scpi_printf(context, "SdWriteMaxLatencyMs=%u\r\n", (unsigned)sdm.writeMaxLatencyMs);
         scpi_printf(context, "SdWriteAlignedCopies=%u\r\n", (unsigned)sdm.writeAlignedCopies);
+        /* #1621: the SD circular ring's high-water mark (SdRingMinFreeBytes=-1
+         * until a write reached it), and the longest gap between drains while
+         * a full sector was buffered -- the whole no-drain window (f_write +
+         * f_sync, a split's close and open, scheduling), where
+         * SdWriteMaxLatencyMs is one disk_write. A long card stall the ring
+         * rode out shows here with SdDroppedBytes=0; one that overflowed it
+         * shows SdRingMinFreeBytes near 0. NOT covered: a failed write's
+         * remount discards the ring (a reset, not a drain), so that loss
+         * shows only in SdDroppedBytes. */
+        scpi_printf(context, "SdRingFillMaxBytes=%u\r\n", (unsigned)sdm.ringFillMaxBytes);
+        scpi_printf(context, "SdRingMinFreeBytes=%ld\r\n",
+                    (sdm.ringFillMaxBytes == 0u) ? -1L : (long)sdm.ringMinFreeBytes);
+        scpi_printf(context, "SdRingDrainWaitMaxMs=%u\r\n", (unsigned)sdm.ringDrainWaitMaxMs);
     }
     {
         /* #1167: the card's free space during (and after) an SD session, and
@@ -5874,6 +5897,11 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
     scpi_printf(context, "WindowLossPercent=%u\r\n", (unsigned)s.windowLossPercent);
     // #1353: commands refused by the mid-stream gate since START / STATS:CLEar.
     scpi_printf(context, "MidStreamRefusals=%u\r\n", (unsigned)Streaming_GetMidStreamRefusals());
+    /* #1641: the USB write ring's least free space since START / STATS:CLEar
+     * (-1 until a write reached it). Last, so no existing line moves. It is
+     * headroom, not loss: a host read pause the ring rode out shows as a low
+     * value with UsbDroppedBytes=0. SCPI replies on USB share the ring. */
+    scpi_printf(context, "UsbRingMinFreeBytes=%ld\r\n", (long)UsbCdc_GetRingMinFreeBytes());
 
     // Sync QUES bits from streaming engine to SCPI registers on each stats query
     SCPI_SyncQuesBits();
@@ -7051,6 +7079,14 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+
+        /* #1621: the SD ring metrics start with THIS session. The write
+         * metrics were zeroed far above, before the previous session was
+         * stopped, so its producer and its final drain could still land in
+         * them; here it is stopped and the ring re-partitioned, and nothing
+         * can write until IsEnabled is published below. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();   /* #1641: likewise the USB ring low-water */
 
         /* #851: THE SD arm. Singular now -- START used to arm once before the
          * stop and again here, and the first of those is what let the outgoing
@@ -9354,7 +9390,7 @@ static scpi_result_t SCPI_GetCommandHistory(scpi_t * context) {
 // reset on reboot to safe defaults).
 //
 // Bounds:
-//   SD buffer:     4096 - 65536 bytes, must be multiple of 512 (sector alignment)
+//   SD buffer:     4096 - 131072 bytes (STREAMING_SD_CIRCULAR_MAX, #1631), multiple of 512
 //   WiFi buffer:   1400 - 65536 bytes (min = SOCKET_BUFFER_MAX_LENGTH)
 //   USB buffer:    4096 - 65536 bytes (min = USBCDC_WBUFFER_SIZE)
 //   Sample pool:   0 (auto = DEFAULT_AIN_SAMPLE_COUNT), or 100 - MAX_AIN_SAMPLE_COUNT (10000)
@@ -9458,8 +9494,10 @@ static scpi_result_t SCPI_SetMemSdBufClaimed(scpi_t * context) {
      * SCPI_MemRunClaimed wrapper below, not here. */
     int32_t val;
     if (!SCPI_ParamInt32(context, &val, TRUE)) return SCPI_RES_ERR;
-    // Must be 4096-65536 and a multiple of 512 (SD sector alignment)
-    if (val < 4096 || val > 65536 || (val % 512) != 0) {
+    // Must be 4096..STREAMING_SD_CIRCULAR_MAX (128 KB, #1631; was 64 KB) and a
+    // multiple of 512 (SD sector alignment)
+    if (val < STREAMING_SD_CIRCULAR_MIN || val > (int32_t)STREAMING_SD_CIRCULAR_MAX
+            || (val % 512) != 0) {
         SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
         return SCPI_RES_ERR;
     }
@@ -9731,8 +9769,13 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * SYSTem:MEMory:* config it is the user's sizes, honoured as they are for
      * a stream. */
     if (isAutoMode && !idleLayout) {
+        uint32_t autoPoolCount = 0u;
         Streaming_ComputeAutoBuffers(&usbSize, &wifiSize, &sdCircSize,
-                                     &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize);
+                                     &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize,
+                                     sampleElemSize, &autoPoolCount);
+        if (autoPoolCount != 0u) {
+            poolCount = autoPoolCount;   /* #1631: SD-only carves exactly the queue */
+        }
     } else {
         usbSize   = mc->usbCircularBufSize ? mc->usbCircularBufSize : USBCDC_CIRCULAR_BUFF_SIZE;
         wifiSize  = mc->wifiCircularBufSize ? mc->wifiCircularBufSize : WIFI_CIRCULAR_BUFF_SIZE;
@@ -11259,7 +11302,8 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
        accept 0 as an auto sentinel — outside the emitted min/max by design,
        documented as a convention in the wiki schema + docs/MEMORY_ARCHITECTURE.md.) wifi/sd
        mins and the 65536 caps are literals in their setters too — keep them
-       literal here to match. */
+       literal here to match. The SD cap is STREAMING_SD_CIRCULAR_MAX, the
+       macro its setter validates against (#1631). */
     scpi_printf(context,
         "\"buffer_ranges_bytes\":{"
         "\"usb\":{\"min\":%u,\"max\":65536,\"default\":16384},"
@@ -11267,9 +11311,10 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         (unsigned)USBCDC_WBUFFER_SIZE);
 
     scpi_printf(context,
-        "\"sd\":{\"min\":4096,\"max\":65536,\"default\":32768},"
+        "\"sd\":{\"min\":4096,\"max\":%u,\"default\":32768},"
         "\"encoder\":{\"min\":%u,\"max\":65536,\"default\":8192},"
         "\"sample_pool\":{\"min\":%u,\"max\":%u,\"default\":1100}},",
+        (unsigned)STREAMING_SD_CIRCULAR_MAX,
         (unsigned)ENCODER_BUFFER_MIN, (unsigned)MIN_AIN_SAMPLE_COUNT,
         (unsigned)MAX_AIN_SAMPLE_COUNT);
 

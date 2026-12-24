@@ -2719,6 +2719,12 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
         goto __exit_point;
     }
     ownsBenchFlag = true;
+    /* fw#1643: the benchmark fills and drains the SD ring like a stream, but
+     * STR:STATS?'s SD ring fields describe the last SESSION: stop recording
+     * them. Deliberately never resumed here -- the SD task can still be
+     * draining bench data after this callback returns (idle-wait timeout,
+     * stall exit) -- so the next session arm or STATS:CLEar resumes it. */
+    sd_card_manager_PauseRingMetrics();
 
     /* #1279: measure the CARD, not the previous stream's partition. A WiFi or
      * USB stream leaves the SD circular at 4 KB and the SD DMA write buffer at

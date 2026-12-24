@@ -1294,13 +1294,18 @@ SDIDLE1279_DEFS := gen_1279_defs.h
 SDIDLE1279_SD_HDR := ../../firmware/src/services/sd_card_services/sd_card_manager.h
 SDIDLE1279_USB_HDR := ../../firmware/src/services/UsbCdc/UsbCdc.h
 SDIDLE1279_STREAM_HDR := ../../firmware/src/services/streaming.h
+# #1631: the SD-only ring sizing is spliced too, with the two real constants
+# it is checked against (the pool size and the boot sample-queue depth).
+SDIDLE1279_RING := gen_1631_ring.h
+SDIDLE1279_POOL_SRC := $(FW_UTIL)/StreamingBufferPool.c
+SDIDLE1279_AIN_HDR := ../../firmware/src/state/data/AInSample.h
 
 $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
                    check_1279_sd_idle_restore.py $(STREAMING_SRC) \
                    $(SCPISD_START_SRC) $(SD_BENCH_SRC) $(SDIDLE1279_SD_HDR) \
                    $(SDIDLE1279_USB_HDR) $(SDIDLE1279_STREAM_HDR) \
                    $(FW_UTIL)/StreamingBufferPool.h $(FW_UTIL)/CoherentPool.h \
-                   $(RECIPES)
+                   $(SDIDLE1279_POOL_SRC) $(SDIDLE1279_AIN_HDR) $(RECIPES)
 	@splice() { \
 	   sed -n "/^$$2(/,/^}/p" "$$1" | tr -d '\r' > "$$3"; \
 	   lines=`wc -l < "$$3" | tr -d ' '`; \
@@ -1312,15 +1317,18 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 	        echo "       without the #1279 fix SdIdleRestoreDue does not exist."; \
 	        rm -f "$$3"; return 1; }; \
 	 }; \
+	 splice $(STREAMING_SRC) "uint32_t Streaming_SdOnlyRingSize" $(SDIDLE1279_RING) || exit 1; \
 	 splice $(STREAMING_SRC) "void Streaming_ComputeAutoBuffers" $(SDIDLE1279_AUTOBUF) || exit 1; \
 	 splice $(SCPISD_START_SRC) "static bool SdIdleRestoreDue" $(SDIDLE1279_DUE) || exit 1
 	@{ grep -hE '^#define (SD_CARD_MANAGER_CONF_WBUFFER_SIZE|SD_CARD_MANAGER_MIN_WBUFFER_SIZE|SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE)[[:space:]]' $(SDIDLE1279_SD_HDR); \
 	   grep -hE '^#define USBCDC_DMA_WBUFFER_MIN[[:space:]]' $(SDIDLE1279_USB_HDR); \
-	   grep -hE '^#define WIFI_DMA_MIN[[:space:]]' $(SDIDLE1279_STREAM_HDR); } \
+	   grep -hE '^#define WIFI_DMA_MIN[[:space:]]' $(SDIDLE1279_STREAM_HDR); \
+	   grep -hE '^#define STATIC_POOL_SIZE[[:space:]]' $(SDIDLE1279_POOL_SRC); \
+	   grep -hE '^#define DEFAULT_AIN_SAMPLE_COUNT[[:space:]]' $(SDIDLE1279_AIN_HDR); } \
 	   | tr -d '\r' | sed 's://.*$$::' > $(SDIDLE1279_DEFS)
 	@n=`grep -c '^#define' $(SDIDLE1279_DEFS)`; \
-	 if [ "$$n" -ne 5 ]; then \
-	   echo "ERROR: #1279 -- expected 5 #defines in $(SDIDLE1279_DEFS), got $$n."; \
+	 if [ "$$n" -ne 7 ]; then \
+	   echo "ERROR: #1279 -- expected 7 #defines in $(SDIDLE1279_DEFS), got $$n."; \
 	   rm -f $(SDIDLE1279_DEFS); exit 1; \
 	 fi
 	@python3 check_1279_sd_idle_restore.py --self-test >/dev/null \
@@ -1328,6 +1336,125 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 	@python3 check_1279_sd_idle_restore.py >/dev/null \
 	  || { python3 check_1279_sd_idle_restore.py; exit 1; }
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1279_sd_idle_buffer_restore.c
+
+# #1621: the SD ring's high-water and longest-drain-wait metrics.
+#
+# sd_NoteRingLevel and sd_NoteRingDrained are spliced VERBATIM out of
+# sd_card_manager.c and run against a fake tick and a fake ring level, with
+# the real SD_SECTOR_SIZE_BYTES. On a tree without the metrics the splice
+# finds neither function and the build fails. check_1621_ring_wiring.py pins
+# their CALL SITES (every drain, reset and swap of the ring, both producer
+# notes inside wMutex, the START and STATS:CLEar resets), which running the
+# helpers cannot see.
+RINGMET1621_BIN := run_1621_ring_metrics_tests
+RINGMET1621_NOTE := gen_1621_note.h
+RINGMET1621_DEFS := gen_1621_defs.h
+RINGMET1621_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
+RINGMET1621_SCPI := ../../firmware/src/services/SCPI/SCPIInterface.c
+# Every file check_1621_ring_wiring.py reads (fw#1643 r3): both rules that run
+# it depend on all of them, so an edit to any re-runs the check on an
+# incremental make, not only on a clean one.
+RINGMET1621_CHECKED := $(RINGMET1621_SRC) $(RINGMET1621_SCPI) \
+                       ../../firmware/src/services/UsbCdc/UsbCdc.c \
+                       ../../firmware/src/services/streaming.c \
+                       ../../firmware/src/services/SCPI/SCPIStorageSD.c
+
+$(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC) \
+                    check_1621_ring_wiring.py $(RINGMET1621_CHECKED) $(RECIPES)
+	@python3 check_1621_ring_wiring.py --self-test >/dev/null \
+	  || { python3 check_1621_ring_wiring.py --self-test; exit 1; }
+	@python3 check_1621_ring_wiring.py >/dev/null \
+	  || { python3 check_1621_ring_wiring.py; exit 1; }
+	@rm -f $(RINGMET1621_NOTE); \
+	 grep -E '^static (volatile uint32_t gSdRingEpoch|TickType_t gSdRingResetTick|uint32_t gSdRingSeenEpoch|volatile bool gSdRingPaused) ' \
+	   $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE); \
+	 n=`wc -l < $(RINGMET1621_NOTE) | tr -d ' '`; \
+	 if [ "$$n" -ne 4 ]; then \
+	   echo "ERROR: #1621 -- expected the 4 reset-epoch and pause variables at column 0, got $$n."; \
+	   rm -f $(RINGMET1621_NOTE); exit 1; \
+	 fi; \
+	 for fn in "static uint32_t sd_RingSyncEpoch" "static void sd_NoteRingLevel" "static void sd_NoteRingDrained"; do \
+	   n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \
+	   if [ "$$n" -ne 2 ]; then \
+	     echo "ERROR: #1621 -- '$$fn' must appear twice at column 0 in"; \
+	     echo "       $(RINGMET1621_SRC) (its declaration and its definition), got $$n."; \
+	     rm -f $(RINGMET1621_NOTE); exit 1; \
+	   fi; \
+	   sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE).tmp; \
+	   lines=`wc -l < $(RINGMET1621_NOTE).tmp | tr -d ' '`; \
+	   last=`tail -1 $(RINGMET1621_NOTE).tmp | tr -d '[:space:]'`; \
+	   if [ "$$lines" -lt 4 ] || [ "$$lines" -gt 60 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1621 -- could not splice '$$fn': $$lines line(s) ending in '$$last'."; \
+	     rm -f $(RINGMET1621_NOTE) $(RINGMET1621_NOTE).tmp; exit 1; \
+	   fi; \
+	   cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); \
+	 done; rm -f $(RINGMET1621_NOTE).tmp; \
+	 for fn in "void sd_card_manager_ResetRingMetrics" "void sd_card_manager_PauseRingMetrics"; do \
+	   n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \
+	   if [ "$$n" -ne 1 ]; then \
+	     echo "ERROR: #1621 -- '$$fn' must appear once at column 0 in $(RINGMET1621_SRC), got $$n."; \
+	     rm -f $(RINGMET1621_NOTE); exit 1; \
+	   fi; \
+	   sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE).tmp; \
+	   lines=`wc -l < $(RINGMET1621_NOTE).tmp | tr -d ' '`; \
+	   if [ "$$lines" -lt 4 ] || [ "$$lines" -gt 30 ]; then \
+	     echo "ERROR: #1621 -- could not splice '$$fn': $$lines line(s)."; \
+	     rm -f $(RINGMET1621_NOTE) $(RINGMET1621_NOTE).tmp; exit 1; \
+	   fi; \
+	   cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); \
+	 done; rm -f $(RINGMET1621_NOTE).tmp
+	@grep -hE '^#define SD_SECTOR_SIZE_BYTES[[:space:]]' $(RINGMET1621_SRC) \
+	   | tr -d '\r' | sed 's://.*$$::' > $(RINGMET1621_DEFS); \
+	 n=`grep -c '^#define' $(RINGMET1621_DEFS)`; \
+	 if [ "$$n" -ne 1 ]; then \
+	   echo "ERROR: #1621 -- expected 1 SD_SECTOR_SIZE_BYTES, got $$n."; \
+	   rm -f $(RINGMET1621_DEFS); exit 1; \
+	 fi
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1621_ring_metrics.c
+
+# #1641 (in #1643): the USB write ring's low-water mark (UsbRingMinFreeBytes).
+#
+# The sentinel and epoch variables, UsbCdc_NoteRingFree, UsbCdc_GetRingMinFreeBytes,
+# UsbCdc_ResetRingMetrics, the producers (UsbCdc_AddToRing and its three entry
+# points) and the ring swap UsbCdc_SetWriteBuffer are spliced VERBATIM out of
+# UsbCdc.c and run against a stub ring and stub locks (fw#1643 r2: only the
+# stream is measured, and a swap leaves a finished session's mark alone). check_1621_ring_wiring.py pins their call sites (both producers,
+# inside wMutex; the START and STATS:CLEar resets; the reply line last).
+USBLOW1641_BIN := run_1641_usb_ring_lowwater_tests
+USBLOW1641_GEN := gen_1641_usb_ring.h
+USBLOW1641_SRC := ../../firmware/src/services/UsbCdc/UsbCdc.c
+
+$(USBLOW1641_BIN): test_1641_usb_ring_lowwater.c test_framework.h $(USBLOW1641_SRC) \
+                   check_1621_ring_wiring.py $(RINGMET1621_CHECKED) $(RECIPES)
+	@python3 check_1621_ring_wiring.py >/dev/null \
+	  || { python3 check_1621_ring_wiring.py; exit 1; }
+	@rm -f $(USBLOW1641_GEN); \
+	 grep -E '^static (uint32_t gUsbRingMinFree = UINT32_MAX|volatile uint32_t gUsbRingEpoch = 0u);' \
+	   $(USBLOW1641_SRC) | tr -d '\r' > $(USBLOW1641_GEN); \
+	 n=`wc -l < $(USBLOW1641_GEN) | tr -d ' '`; \
+	 if [ "$$n" -ne 2 ]; then \
+	   echo "ERROR: #1641 -- expected gUsbRingMinFree and gUsbRingEpoch at column 0, got $$n line(s)."; \
+	   rm -f $(USBLOW1641_GEN); exit 1; \
+	 fi; \
+	 for fn in "static void UsbCdc_NoteRingFree" "int32_t UsbCdc_GetRingMinFreeBytes" "void UsbCdc_ResetRingMetrics" \
+	           "static size_t UsbCdc_AddToRing" "size_t UsbCdc_WriteToBuffer" "size_t UsbCdc_WriteStreamToBuffer" \
+	           "size_t UsbCdc_WriteToBufferUnless" "void UsbCdc_SetWriteBuffer"; do \
+	   n=`grep -c "^$$fn(" $(USBLOW1641_SRC)`; \
+	   if [ "$$n" -ne 1 ]; then \
+	     echo "ERROR: #1641 -- '$$fn' must appear once at column 0 in"; \
+	     echo "       $(USBLOW1641_SRC) (its definition), got $$n."; \
+	     rm -f $(USBLOW1641_GEN); exit 1; \
+	   fi; \
+	   sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(USBLOW1641_SRC) | tr -d '\r' > $(USBLOW1641_GEN).tmp; \
+	   lines=`wc -l < $(USBLOW1641_GEN).tmp | tr -d ' '`; \
+	   last=`tail -1 $(USBLOW1641_GEN).tmp | tr -d '[:space:]'`; \
+	   if [ "$$lines" -lt 3 ] || [ "$$lines" -gt 70 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1641 -- could not splice '$$fn': $$lines line(s) ending in '$$last'."; \
+	     rm -f $(USBLOW1641_GEN) $(USBLOW1641_GEN).tmp; exit 1; \
+	   fi; \
+	   cat $(USBLOW1641_GEN).tmp >> $(USBLOW1641_GEN); \
+	 done; rm -f $(USBLOW1641_GEN).tmp
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1641_usb_ring_lowwater.c
 
 # #1279 (audit finding 1): the idle restore must not discard queued output.
 #
@@ -10066,7 +10193,7 @@ check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/
 
 run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -10192,6 +10319,8 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(STANDBY1353_BIN)
 	./$(IFACE1536_BIN)
 	./$(SDIDLE1279_BIN)
+	./$(RINGMET1621_BIN)
+	./$(USBLOW1641_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
 	./$(CAP1202_BIN)
@@ -10799,6 +10928,8 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 clean:
 	rm -f $(HELP1689_BIN) gen_1689_bufsize.h gen_1689_help.h gen_1689_help.part gen_1689_wifi.h gen_1689_execwrite.h
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
+	rm -f $(RINGMET1621_BIN) $(RINGMET1621_NOTE) $(RINGMET1621_DEFS)
+	rm -f $(USBLOW1641_BIN) $(USBLOW1641_GEN)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
