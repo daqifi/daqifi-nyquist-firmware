@@ -135,6 +135,8 @@ SYST:STOR:SD:MAXSize 0              # Use filesystem maximum (3.9GB default)
 SYST:STOR:SD:MAXSize?               # Query current setting
 ```
 
+A value above the default (4190109695) is accepted, and the query returns it, but a file still ends at the default. A file always passes its limit by a little, and FAT32 cannot hold more than 4294967295 bytes.
+
 **File Naming:**
 - First file: Uses original name (e.g., `experiment.csv`)
 - Split files: Sequential numbering, **not** zero-padded (e.g., `experiment-1.csv`, `experiment-2.csv`) — `generateFilename` formats `"%s/%s-%u%s"` (`sd_card_manager.c`)
