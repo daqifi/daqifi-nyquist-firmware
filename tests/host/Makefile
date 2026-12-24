@@ -9468,6 +9468,20 @@ $(ADMIT1410_BIN): check_1410_same_number_accept.py test_1410_same_number_accept.
 # fw#1410: test_1410_accept_recv_pending (the real socket.c) is defined below the
 # #881 SPI rules, after HIF881_DIR/HIF881_INC exist.
 
+# The UDP 30303 discovery socket recovers when the WINC refuses its next
+# receive, or ends one without data. Runs the REAL socket.c, the REAL bind and
+# receive arms of SocketEventCallback and the REAL recovery against a fake chip.
+.PHONY: check-udp-discovery-rearm
+check-udp-discovery-rearm: check_udp_discovery_rearm.py \
+                           check_1427_mask_width_wiring.py \
+                           check_1474_mount_failure_reported.py $(WIFI_MGR_SRC) \
+                           ../../firmware/src/config/default/driver/winc/drv/socket/socket.c \
+                           stubs/hif_881/osal/osal.h stubs/hif_881/Util/Logger.h \
+                           stubs/hif_881/definitions.h $(RECIPES)
+	@python3 check_udp_discovery_rearm.py --self-test >/dev/null \
+	  || { python3 check_udp_discovery_rearm.py --self-test; exit 1; }
+	@python3 check_udp_discovery_rearm.py
+
 # #1401: a program unit with more parameters than its row's SCPI_MAXP(n) is
 # refused BEFORE its callback runs. The REAL SCPI_DispatchUncounted / Enter /
 # Exit (extracted verbatim from SCPIInterface.c) and the whole of
@@ -9902,7 +9916,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
-     $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
+     $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) check-udp-discovery-rearm \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
