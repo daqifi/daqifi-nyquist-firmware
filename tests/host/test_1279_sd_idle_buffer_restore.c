@@ -319,15 +319,18 @@ TEST(sd_only_ring_with_the_digital_port_keeps_every_queue_slot) {
 /* ---- #1631: the pause each SD-only cap rides out, against the design pause ----
  *
  * Model (#1621 design note, 2026-12-23): during a card write new data lands
- * only in the ring; the session's encoder discards a packet when the ring is
- * full (streaming.c, "SD output skipped") rather than leaving samples queued,
- * so neither the sample queue nor the encoder buffer holds a pause. The data
- * in the SD DMA write buffer is the write that is stalling, so it is not
- * extra room either. What a pause can fill is the ring's free space when it
- * starts, and one extraction frees at most min(ring, SD DMA buffer), whole
- * sectors (sd_card_manager.c's write loop). So:
+ * only in the ring. The data in the SD DMA write buffer is the write that is
+ * stalling, so it is not extra room. One extraction frees at most
+ * min(ring, SD DMA buffer), whole sectors (sd_card_manager.c's write loop).
  *
- *     pause ridden out = min(ring, sdDma rounded down to 512) / byte rate
+ * The sample queue can add room, but only CONDITIONALLY (pin3 r2): solo SD
+ * blocks in Streaming_WriteWithRetry, letting samples wait in the queue, only
+ * when its iteration starts with at least 128 B of ring free; an iteration
+ * that starts with less sheds its batch (streaming.c's hasSD gate, "SD output
+ * skipped"), and that loses data with the queue nowhere near full. So the
+ * table counts the ring alone, a LOWER bound on the pause ridden out:
+ *
+ *     pause ridden out >= min(ring, sdDma rounded down to 512) / byte rate
  *
  * BYTE RATES ARE MEASURED, NOT MODELLED: the tree's caps are Hz curves with no
  * bytes-per-row term, so there is no in-tree model to reuse. Each rate is

@@ -2458,13 +2458,13 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
      * long stalls, a 64 KB ring rode out 3/3. USB+SD keeps 32 KB: USB is
      * primary there and the pool tradeoff was not measured.
      *
-     * The reserve is the BOOT depth, not the live queue capacity (pin3 r1,
-     * finding 0): a queue an earlier session grew stays grown, and sizing
-     * from it would shrink this ring for the rest of the boot. Carving fewer
-     * slots than a grown queue holds is safe: AInSampleList_InitializeExternal
-     * never shrinks or re-creates the queue for that, it only sets the pool
-     * capacity, and an SD-only session never relies on queue depth to ride
-     * out a stall (the encoder sheds on a full ring). */
+     * The reserve is the BOOT depth, not the live queue capacity (pin3 r1/r2):
+     * sizing from a grown queue would shrink this ring for the rest of the boot.
+     * Carving fewer slots does not shrink the queue (InitializeExternal only
+     * sets the pool capacity) but caps how many samples can wait: a trade. Ring
+     * wins because its pause room is unconditional; queue depth helps solo SD
+     * only while a packet blocks in WriteWithRetry, and an iteration starting
+     * under 128 B free sheds (hasSD). Same choice while the queue is at boot. */
     if (hasSd && !hasUsb && !hasWifi) {
         if (sampleElemSize == 0u) {
             sampleElemSize = AInSampleList_ElementSize(MAX_AIN_PUBLIC_CHANNELS);
