@@ -9428,6 +9428,17 @@ LANCRED1395_HDRS := ../../firmware/src/config/default/driver/winc/include/wdrv_w
 $(LANCRED1395_BIN): check_1395_lan_cred.py test_1395_lan_cred.scaffold.c test_framework.h hash_function.py $(CDEF) $(LANCRED1395_SRC) $(LANCRED1395_HDRS) $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(RECIPES) $(SCPI_DISPATCH_STUB)
 	python3 check_1395_lan_cred.py --out $(LANCRED1395_BIN)
 
+# LAN:ADDRess, LAN:MASK and LAN:GATEway refuse text that is no IPv4 address and
+# keep the old value. The REAL setters and the WINC's inet_addr() behind the
+# REAL libscpi; the check passes only after every mutant is killed.
+.PHONY: check-lan-addr-invalid-text
+check-lan-addr-invalid-text: check_lan_addr_invalid_text.py check_1401_param_bound.py \
+                             test_1401_param_bound.scaffold.c hash_function.py $(CDEF) test_framework.h \
+                             $(LANCRED1395_SRC) ../../firmware/src/Util/StringFormatters.h \
+                             ../../firmware/src/config/default/driver/winc/drv/socket/inet_addr.c \
+                             $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_DISPATCH_STUB) $(RECIPES)
+	@CC="$(CC)" python3 check_lan_addr_invalid_text.py
+
 # fw#1073 (PR #1406): the four guards for a TCP client closed while its chunk
 # still runs -- the backlog drop, the issuer-gated writes, the partial-line
 # reset and SCPI_DispatchEnter's refusal -- run as their REAL text against host
@@ -9900,7 +9911,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-lan-addr-invalid-text check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
