@@ -76,6 +76,11 @@ SRC_DIRTY="$(git status --porcelain --untracked-files=no)"
 [ "$BRANCH" = "main" ] || echo "WARNING: not on main (on '$BRANCH') — releases are normally cut from main."
 ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
 ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
+# Every lookup goes to the repository the release is published to, never to
+# `origin`: a checkout whose origin is a fork would otherwise check one repo
+# and publish to another.
+REPO_SLUG="daqifi/daqifi-nyquist-firmware"
+CANON_URL="https://github.com/${REPO_SLUG}.git"
 
 # --- preflight refusals, all BEFORE the linker flip and the build ---
 # Each one fails closed: a cut that could replace a validated hex, tag the
@@ -88,20 +93,26 @@ done
 # A published v<VER> has a tag; cutting again for it would attach a different
 # hex to a version customers may already have.
 set +e
-git ls-remote --exit-code --tags origin "refs/tags/v${VER}" >/dev/null 2>&1
+git ls-remote --exit-code --tags "$CANON_URL" "refs/tags/v${VER}" >/dev/null 2>&1
 rc=$?
 set -e
 case $rc in
-  0) die "tag v${VER} already exists on origin: that version is released. Bump FIRMWARE_REVISION (via PR) before cutting." ;;
+  0) die "tag v${VER} already exists in ${REPO_SLUG}: that version is released. Bump FIRMWARE_REVISION (via PR) before cutting." ;;
   2) ;;   # no such tag
-  *) die "could not ask origin whether tag v${VER} exists (git ls-remote exit $rc); refusing rather than guessing." ;;
+  *) die "could not ask ${REPO_SLUG} whether tag v${VER} exists (git ls-remote exit $rc); refusing rather than guessing." ;;
 esac
 # A DRAFT release has no tag yet, but its assets are a cut someone made; the
 # create command this script prints would fail against it, and replacing its
 # assets is a decision, not a side effect of re-running the cut.
 command -v gh >/dev/null 2>&1 || die "gh is not installed, so whether a v${VER} release (or draft) exists cannot be checked."
+# GitHub shows draft releases only to accounts with push access, so without it
+# "release not found" is not evidence that no draft exists.
 set +e
-gh_out="$(gh release view "v${VER}" --repo daqifi/daqifi-nyquist-firmware --json isDraft --jq .isDraft 2>&1)"
+push="$(gh api "repos/${REPO_SLUG}" --jq .permissions.push 2>&1)"
+set -e
+[ "$push" = "true" ] || die "the gh account has no push access to ${REPO_SLUG} (got: ${push}), so it cannot see draft releases and cannot publish. Authenticate gh as a maintainer."
+set +e
+gh_out="$(gh release view "v${VER}" --repo "$REPO_SLUG" --json isDraft --jq .isDraft 2>&1)"
 rc=$?
 set -e
 if [ $rc -eq 0 ] && [ "$gh_out" = "true" ]; then
@@ -360,8 +371,20 @@ PY
 
 # --- 5. package assets ---
 say "Packaging assets"
-cp "$HEX" "$ASSET_HEX"
-rm -f "$ASSET_ZIP"; zip -j "$ASSET_ZIP" "$ASSET_HEX" >/dev/null
+# The source must still be SRC_SHA: a pull or checkout during the build would
+# make the hex come from a commit other than the one the printed command tags.
+# configurations.xml is excluded because this script flipped it.
+[ "$(git rev-parse HEAD)" = "$SRC_SHA" ] || die "HEAD moved during the cut (was ${SRC_SHA}, now $(git rev-parse HEAD)); the build does not match the commit it would be tagged on. Cut again."
+NOW_DIRTY="$(git status --porcelain --untracked-files=no -- . ":(exclude)${CFG}")"
+[ -z "$NOW_DIRTY" ] || die "tracked files changed during the cut, so no commit rebuilds to this hex. Cut again from a clean tree:
+${NOW_DIRTY}"
+# Exclusive create (noclobber is O_EXCL): an asset that appeared during the
+# build stops the cut instead of being replaced.
+ZIP_TMP="$(mktemp -d -t cut_release_zip.XXXXXX)"
+( set -C; cat "$HEX" > "$ASSET_HEX" ) 2>/dev/null || die "$ASSET_HEX appeared during the cut; it was not replaced. Move it aside and cut again."
+zip -j -q "$ZIP_TMP/$ASSET_ZIP" "$ASSET_HEX"
+( set -C; cat "$ZIP_TMP/$ASSET_ZIP" > "$ASSET_ZIP" ) 2>/dev/null || die "$ASSET_ZIP appeared during the cut; it was not replaced (the new $ASSET_HEX is in place). Move it aside and cut again."
+rm -rf "$ZIP_TMP"
 echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
 echo "  $ASSET_ZIP  ($(stat -c%s "$ASSET_ZIP") bytes)"
 
@@ -371,27 +394,32 @@ cat <<EOF
 ================================================================================
 Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
-  1. Write out MAIN's copy of the notes, the final merged text (the copy in
-     this checkout of ${SRC_SHA} is an earlier draft), and confirm the hex is
-     the validated one: its sha256 must equal the "Published hex sha256" line
-     in those notes. If it does not, stop.
-       git fetch origin main
-       git show origin/main:docs/release-notes/RELEASE_NOTES_v${VER}.md > ../notes-v${VER}.md
-       grep -i 'published hex sha256' ../notes-v${VER}.md
-       sha256sum "${ASSET_HEX}"
+  1. IMMEDIATELY before publishing, write out MAIN's copy of the notes (the
+     final merged text; the copy in this checkout is an earlier draft) and run
+     the check. Publish only if it prints OK. It confirms that the notes'
+     Release commit line names ${SRC_SHA}, that their Published hex sha256
+     line matches this hex, and that no v${VER} tag has appeared since the cut
+     (GitHub ignores --target for a tag that already exists).
+       git fetch ${CANON_URL} main
+       git show FETCH_HEAD:docs/release-notes/RELEASE_NOTES_v${VER}.md > ../notes-v${VER}.md
+       grep -iE '^[*][*]Release commit:[*][*]' ../notes-v${VER}.md | grep -qF ${SRC_SHA} \\
+         && grep -iE '^[*][*]Published hex sha256:[*][*]' ../notes-v${VER}.md \\
+              | grep -qF "\$(sha256sum ${ASSET_HEX} | cut -c1-64)" \\
+         && { git ls-remote --exit-code --tags ${CANON_URL} refs/tags/v${VER} >/dev/null; [ \$? -eq 2 ]; } \\
+         && echo OK || echo STOP
 
   2. Publish (irreversible — review first). PICK ONE; they are not
      interchangeable, and the flags are what decide who gets this build:
 
      (a) FULL release — the in-app updater WILL offer it to customers
          (--target is the commit this hex was cut from, never a moved main):
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
+       gh release create v${VER} --repo ${REPO_SLUG} --target ${SRC_SHA} \\
          --title "v${VER} — <headline>" \\
          --notes-file ../notes-v${VER}.md --latest \\
          "${ASSET_HEX}" "${ASSET_ZIP}"
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
+       gh release create v${VER} --repo ${REPO_SLUG} --target ${SRC_SHA} \\
          --prerelease \\
          --title "v${VER} (pre-release) — <headline>" \\
          --notes-file ../notes-v${VER}.md \\
@@ -406,7 +434,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
   3. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
      release that HAS a .hex asset):
-       gh api repos/daqifi/daqifi-nyquist-firmware/releases \\
+       gh api repos/${REPO_SLUG}/releases \\
          --jq '.[] | select(.draft==false and .prerelease==false) |
                "\\(.tag_name) hex=\\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -3
 

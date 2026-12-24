@@ -338,7 +338,7 @@ builds the bootloader-linked `.hex`, verifies its layout, packages
 command. That command targets the full SHA of the commit the `.hex` was cut
 from, never `HEAD`, `main` or a branch name, which can move, and passes
 `main`'s copy of the notes as `--notes-file`, written out by the step it prints
-before it (`git show origin/main:docs/release-notes/RELEASE_NOTES_v<version>.md > ../notes-v<version>.md`). Never attach the hex in
+before it (`git fetch https://github.com/daqifi/daqifi-nyquist-firmware.git main && git show FETCH_HEAD:docs/release-notes/RELEASE_NOTES_v<version>.md > ../notes-v<version>.md`). Never attach the hex in
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 

@@ -47,8 +47,11 @@ From the repo root of a **clean checkout of the release commit**: the tip of
 commit.** `version.h` still carries the version, so the script's version check
 passes, and the build is an image no gate ran on. Before it builds, the script
 refuses a tree with tracked changes, release-named `.hex`/`.zip` already at the
-repo root, a `v<VERSION>` tag on origin, and an existing `v<VERSION>` release,
-draft included. It cannot tell that a clean checkout is the wrong commit. If
+repo root, a `v<VERSION>` tag in the published repository, an existing
+`v<VERSION>` release, draft included, and a `gh` account without push access
+(which cannot see drafts). After the build it refuses again if `HEAD` moved or
+a tracked file changed, and it never overwrites an asset that appeared during
+the build. It cannot tell that a clean checkout is the wrong commit. If
 those assets already exist, compare `sha256sum daqifi-nyquist-firmware-<VERSION>.hex`
 with the **Published hex sha256** line in `main`'s copy of the notes; if it matches, you already have
 the validated asset and there is nothing to cut.
@@ -73,7 +76,7 @@ This:
    build).
 
 ### 5. Publish (irreversible)
-`cut_release.sh` prints the publish command. Its `--target` is the **full SHA** of the commit the `.hex` was cut from, never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. Its `--notes-file` is `../notes-v<VERSION>.md`, `main`'s copy of the notes, the final merged text, written out by the step the script prints just before it (`git show origin/main:docs/release-notes/RELEASE_NOTES_v<VERSION>.md > ../notes-v<VERSION>.md`): a checkout of the release commit carries an earlier draft. Before publishing, confirm that `sha256sum daqifi-nyquist-firmware-<VERSION>.hex` equals the **Published hex sha256** line in `main`'s copy of the notes. If it does not, or the line is missing, the asset is not known to be the validated one: stop. The command attaches **both** a raw `.hex`
+`cut_release.sh` prints the publish command. Its `--target` is the **full SHA** of the commit the `.hex` was cut from, never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. Its `--notes-file` is `../notes-v<VERSION>.md`, `main`'s copy of the notes, the final merged text, written out by the step the script prints just before it (`git fetch https://github.com/daqifi/daqifi-nyquist-firmware.git main && git show FETCH_HEAD:docs/release-notes/RELEASE_NOTES_v<VERSION>.md > ../notes-v<VERSION>.md`, from the published repository rather than `origin`, which may be a fork): a checkout of the release commit carries an earlier draft. Immediately before publishing, run the check the script prints and publish only if it prints `OK`. It confirms that the notes' **Release commit** line names the cut's SHA, that their **Published hex sha256** line matches the `.hex`, and that no `v<VERSION>` tag has appeared since the cut (GitHub ignores `--target` for a tag that already exists). If it prints `STOP`, the asset is not known to be the validated one: stop. The command attaches **both** a raw `.hex`
 (REQUIRED — the desktop in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):
