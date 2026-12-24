@@ -82,8 +82,7 @@ void GPIO_Initialize ( void )
     CNPUBSET = 0x8U; /* Pull-Up Enable */
 
     /* Change Notice Enable */
-    CNCONBSET = _CNCONB_ON_MASK;
-    PORTB;
+    CNCONBSET = _CNCONB_EDGEDETECT_MASK | _CNCONB_ON_MASK;
     IEC3SET = _IEC3_CNBIE_MASK;
     /* PORTC Initialization */
     LATC = 0x8000U; /* Initial Latch Value */
@@ -522,10 +521,9 @@ void __attribute__((used)) CHANGE_NOTICE_B_InterruptHandler(void)
     GPIO_PIN pin;
     uintptr_t context;
 
-    status  = CNSTATB;
-    status &= CNENB;
+    status  = CNFB;
+    CNFB = 0U;
 
-    PORTB;
     IFS3CLR = _IFS3_CNBIF_MASK;
 
     /* Check pending events and call callback if registered */

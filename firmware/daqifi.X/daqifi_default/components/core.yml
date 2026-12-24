@@ -9865,6 +9865,16 @@ data:
           type: Dynamic
         type: Values
       type: Hex
+    SYS_PORT_B_CN_STYLE:
+      attributes:
+        id: SYS_PORT_B_CN_STYLE
+      children:
+      - children:
+        - attributes:
+            value: 'true'
+          type: User
+        type: Values
+      type: Boolean
     SYS_PORT_B_CN_USED:
       attributes:
         id: SYS_PORT_B_CN_USED
