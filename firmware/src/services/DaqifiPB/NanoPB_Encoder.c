@@ -799,6 +799,11 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                  * This tag stores the input voltage ranges for each public analog input channel in
                  * `analog_in_port_range`. Channels from the `AIn_MC12bADC` module are checked for
                  * public status, while channels from other module types are automatically considered public.
+                 *
+                 * The field is the volt SPAN that belongs to analog_in_res (DaqifiOutMessage.proto):
+                 * 0 to range for the MC12b, -(range/2) to +(range/2) for the bipolar AD7609. The
+                 * AD7609's module Range is the +/- full scale, half of that span, so it is sent
+                 * doubled: 20 for +/-10 V.
                  */
                 uint32_t chan = 0;
                 const uint32_t max_range_count = sizeof (message.analog_in_port_range) / sizeof (message.analog_in_port_range[0]);
@@ -815,7 +820,7 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                         } else if (pBoardConfig->AInChannels.Data[x].Type == AIn_AD7609) {
                             taskENTER_CRITICAL();
                             message.analog_in_port_range[chan++] =
-                                    (float) pRuntimeAInModules->Data[AIn_AD7609].Range;
+                                    (float) (2.0 * pRuntimeAInModules->Data[AIn_AD7609].Range);
                             taskEXIT_CRITICAL();
                         }
                     }
@@ -831,7 +836,8 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                  * @brief Encodes the current range settings for private analog input channels.
                  *
                  * This tag stores the actual, active range configuration for each private analog input channel,
-                 * indicating the voltage range currently being used by private channels.
+                 * indicating the voltage range currently being used by private channels. As in the public
+                 * case, an AD7609 channel sends its span, twice the module Range.
                  */
                 uint32_t chan = 0;
                 const uint32_t max_range_count = sizeof (message.analog_in_port_range_priv) / sizeof (message.analog_in_port_range_priv[0]);
@@ -848,7 +854,7 @@ static size_t Nanopb_EncodeImpl(tBoardData* state,
                         } else if (pBoardConfig->AInChannels.Data[x].Type == AIn_AD7609) {
                             taskENTER_CRITICAL();
                             message.analog_in_port_range_priv[chan++] =
-                                    (float) pRuntimeAInModules->Data[AIn_AD7609].Range;
+                                    (float) (2.0 * pRuntimeAInModules->Data[AIn_AD7609].Range);
                             taskEXIT_CRITICAL();
                         }
                     }

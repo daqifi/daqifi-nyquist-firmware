@@ -10463,7 +10463,7 @@ static void CapJsonDouble(char* out, size_t outLen, double v) {
 static void EmitAinChannelJson(scpi_t* context,
                                const AInChannel* ch,
                                const AInRuntimeConfig* rt,
-                               double moduleRangeSpan,
+                               double moduleRange,
                                uint32_t scanOffsetTicks) {
     uint8_t id = ch->DaqifiAdcChannelId;
     bool    isTemperature     = false;
@@ -10482,17 +10482,17 @@ static void EmitAinChannelJson(scpi_t* context,
     }
 
     /* Terminal range depends on ADC type:
-     *   - MC12b (NQ1): single-ended unipolar input, 0..span
-     *   - AD7609 (NQ2/NQ3): true-differential bipolar input, ±(span/2)
+     *   - MC12b (NQ1): single-ended unipolar input, 0..Range
+     *   - AD7609 (NQ2/NQ3): true-differential bipolar input, ±Range
      * Clients that need exact raw→volts use calibration.slope +
      * calibration.intercept regardless. */
     double rangeMin, rangeMax;
     if (ch->Type == AIn_MC12bADC) {
         rangeMin = 0.0;
-        rangeMax = moduleRangeSpan;
+        rangeMax = moduleRange;
     } else {
-        rangeMin = -moduleRangeSpan / 2.0;
-        rangeMax =  moduleRangeSpan / 2.0;
+        rangeMin = -moduleRange;
+        rangeMax =  moduleRange;
     }
 
     scpi_printf(context,
