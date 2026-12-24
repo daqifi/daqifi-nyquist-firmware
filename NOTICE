@@ -103,7 +103,7 @@ carries Microchip's own terms in its header; none carries an Apache-2.0
 notice. Most read: "Subject to your compliance with these terms, you may use
 Microchip software and any derivatives exclusively with Microchip products."
 The WINC1500 driver (listed above) and the cache peripheral library
-(peripheral/cache/) carry older Microchip wordings. See each file's header
+(peripheral/cache/) carry different Microchip wordings. See each file's header
 for its exact terms.
 
 Not covered by this entry, although under the same directory: FatFs (listed
