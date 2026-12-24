@@ -21,8 +21,6 @@ modules:
     - {name: "usb", version: "v3.16.0"}
     - {name: "FreeRTOS-Kernel", version: "V11.2.0"}
     - {name: "littlefs", version: "v2.11.2"}
-    - {name: "wolfssl", version: "v5.4.0"}
-    - {name: "crypto", version: "v3.8.2"}
 
 packs:
     - {name: "PIC32MZ-EF_DFP", version: "1.4.168"}

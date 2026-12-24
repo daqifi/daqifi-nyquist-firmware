@@ -71,7 +71,8 @@ INERT_OPT = STANDALONE + '''
         <C32CPP><property key="optimization-level" value="-O1"/></C32CPP>
       </item>'''
 
-# An explicit value is a legitimate override (tfm.c really does need one).
+# An explicit value is a legitimate override (wolfSSL's tfm.c had one until
+# #1672 removed wolfSSL; the path here is only fixture text).
 EXPLICIT_OPT = STANDALONE + '''
       <item path="../src/third_party/wolfssl/wolfcrypt/src/tfm.c"
             ex="false" overriding="true">

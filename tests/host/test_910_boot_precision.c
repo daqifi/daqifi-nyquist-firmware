@@ -24,7 +24,7 @@
 #define FRIENDLY_DEVICE_NAME_SIZE 32
 #define HARDWARE_REVISION "hw"
 #define FIRMWARE_REVISION "fw"
-#define CRYPT_MD5_DIGEST_SIZE 16
+#define MD5_DIGEST_SIZE 16
 #define WDRV_WINC_MAX_SSID_LEN 32
 #define WDRV_WINC_PSK_LEN 64
 #define DEFAULT_WIFI_AP_SSID "ap"
@@ -114,10 +114,7 @@ static uint32_t CRC32_Compute(const void* p, uint32_t n) {
     return ~c;
 }
 /* No page in this test carries a legacy MD5 record: the digest never matches. */
-typedef int CRYPT_MD5_CTX;
-static void CRYPT_MD5_Initialize(CRYPT_MD5_CTX* c) { *c = 0; }
-static void CRYPT_MD5_DataAdd(CRYPT_MD5_CTX* c, const uint8_t* d, uint32_t n) { (void)c; (void)d; (void)n; }
-static void CRYPT_MD5_Finalize(CRYPT_MD5_CTX* c, uint8_t* h) { (void)c; memset(h, 0xA5, 16); }
+static void MD5_Compute(const void* d, size_t n, uint8_t* h) { (void)d; (void)n; memset(h, 0xA5, 16); }
 
 /* The runtime defaults hold 4 on every board (checked by the Makefile). */
 static void InitBoardRuntimeConfig(int variant) { (void)variant; gRuntime.VoltagePrecision = 4; }

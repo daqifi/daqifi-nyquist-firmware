@@ -23,8 +23,6 @@ modules:
 - drv_spi_2
 - drv_usbhs_v1
 - i2c5
-- lib_crypto
-- lib_wolfcrypt
 - lib_zlib
 - nvm
 - ocmp1

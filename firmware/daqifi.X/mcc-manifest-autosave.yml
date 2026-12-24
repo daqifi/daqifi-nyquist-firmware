@@ -25,5 +25,3 @@ modules:
 - {name: usb, type: HARMONY, version: v3.16.0}
 - {name: FreeRTOS-Kernel, type: HARMONY, version: V11.2.0}
 - {name: littlefs, type: HARMONY, version: v2.11.2}
-- {name: wolfssl, type: HARMONY, version: v5.4.0}
-- {name: crypto, type: HARMONY, version: v3.8.2}

@@ -2,7 +2,7 @@
 
 The firmware builds with GCC `-O3` optimization (XC32 v4.60 for PIC32MZ2048EFM144). This enables aggressive inlining and loop unrolling that improves streaming throughput but triggers false positives in third-party code and one edge case in our own code.
 
-Four patches are required for a clean `-O3 -Werror` build. **Three of these are workarounds for compiler/library issues and should be reevaluated after upgrades.**
+Three patches are required for a clean `-O3 -Werror` build. **Two of these are workarounds for compiler/library issues and should be reevaluated after upgrades.** (A fourth, for wolfSSL's `tfm.c`, was retired with wolfSSL in #1672.)
 
 ## Patches
 
@@ -68,22 +68,9 @@ size_t __attribute__((noinline)) wifi_serial_bridge_interface_UARTReadGetBuffer(
 
 ---
 
-### 4. wolfSSL tfm.c: Per-File Warning Suppression
+### 4. (Retired) wolfSSL tfm.c: Per-File Warning Suppression
 
-**File:** MPLAB X project properties → per-file override for `firmware/src/third_party/wolfssl/wolfssl/wolfcrypt/src/tfm.c`
-
-**Change:** Added `-Wno-error=array-bounds` as an additional compiler option for this single file.
-
-**How to apply in MPLAB X:**
-1. In the Projects panel, expand `Source Files > third_party > wolfssl > wolfcrypt > src`
-2. Right-click `tfm.c` → Properties
-3. Under `xc32-gcc` → `Additional options`, add: `-Wno-error=array-bounds`
-
-**Why:** wolfSSL's big-number math (`fp_mul_comba`, `fp_sqr_comba`) uses deeply nested loops with computed indices. At `-O3`, GCC aggressively unrolls and inlines these loops, then loses track of the loop variable's range and flags false `-Warray-bounds` errors. This is a known issue with wolfSSL + GCC optimization — [similar reports exist](https://github.com/wolfSSL/wolfssl/issues) for other embedded platforms.
-
-**Permanent?** No — reevaluate after:
-- Upgrading wolfSSL (currently pinned to v5.4.0 due to [Microchip build breakage in v5.7.0](https://forum.microchip.com/s/topic/a5CV4000000249BMAQ/t397847))
-- Upgrading XC32/GCC (improved static analysis may eliminate the false positive)
+Retired in #1672. wolfSSL's big-number code (`tfm.c`) needed `-Wno-error=array-bounds` at `-O3`. The firmware's only use of wolfSSL was the legacy MD5 settings checksum, now `firmware/src/Util/MD5.c`, so wolfSSL, its per-file override and its MCC components were removed from the project.
 
 ## Verification
 
