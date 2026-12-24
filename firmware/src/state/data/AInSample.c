@@ -696,10 +696,6 @@ size_t AInSampleList_PoolCapacity(void) {
     return poolCapacity;
 }
 
-uint32_t AInSampleList_QueueCapacity(void) {
-    return queueSize;   /* aligned 32-bit read */
-}
-
 size_t AInSampleList_PoolElementSize(void) {
     return poolElementStride;
 }

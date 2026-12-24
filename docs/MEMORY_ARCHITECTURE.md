@@ -121,10 +121,11 @@ SYSTem:MEMory:AUTO                    # Auto-balance for enabled interfaces
 the SD circular ring the pool memory the sample queue cannot use, instead of a
 fixed 32 KB: pool − (USB + WiFi + encoder rings) − (queue depth × slot size),
 rounded down to whole sectors and clamped to 32–128 KB
-(`Streaming_SdOnlyRingSize`). The queue depth is the live FreeRTOS queue
-capacity (1100 at boot), and the partition is asked for exactly that many slots
-rather than "maximize", so no usable sample slot is given up and no queue grow
-is ever attempted at START. At 1 and 5 channels the ring is the 128 KB ceiling;
+(`Streaming_SdOnlyRingSize`). The queue depth is the queue's boot depth
+(`DEFAULT_AIN_SAMPLE_COUNT`, 1100), not its live capacity, so a queue an earlier
+session grew cannot shrink the ring. The partition is asked for exactly that
+many slots rather than "maximize", so no slot of the boot-size queue is given up
+and no queue grow is ever attempted at START. At 1 and 5 channels the ring is the 128 KB ceiling;
 at 10 channels 112 KB; at 16 channels 86.5 KB, or 82 KB with the digital port on
 (the #1570 digital slot costs 4 B a set). The ring is what rides out a card
 write stall (#1621). The design target is `STREAMING_SD_DESIGN_PAUSE_MS`

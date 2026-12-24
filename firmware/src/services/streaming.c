@@ -2452,26 +2452,30 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
     *outUsbSize  = hasUsb  ? STREAMING_USB_DEFAULT    : STREAMING_USB_MIN;
 
     /* #1631: with SD the ONLY output, the SD ring is what rides out a card
-     * stall, and the pool slots carved beyond the sample queue's depth are
-     * never used (the queue only grows when the heap allows, which it
-     * normally does not). Give the ring that idle remainder, keeping every
-     * slot the queue can hold. Bench (#1621): a 32 KB ring lost data on 4/4
+     * stall, and the pool slots carved beyond the sample queue's boot depth
+     * are never used. Give the ring that idle remainder, keeping every slot
+     * of the boot-size queue. Bench (#1621): a 32 KB ring lost data on 4/4
      * long stalls, a 64 KB ring rode out 3/3. USB+SD keeps 32 KB: USB is
-     * primary there and the pool tradeoff was not measured. */
+     * primary there and the pool tradeoff was not measured.
+     *
+     * The reserve is the BOOT depth, not the live queue capacity (pin3 r1,
+     * finding 0): a queue an earlier session grew stays grown, and sizing
+     * from it would shrink this ring for the rest of the boot. Carving fewer
+     * slots than a grown queue holds is safe: AInSampleList_InitializeExternal
+     * never shrinks or re-creates the queue for that, it only sets the pool
+     * capacity, and an SD-only session never relies on queue depth to ride
+     * out a stall (the encoder sheds on a full ring). */
     if (hasSd && !hasUsb && !hasWifi) {
         if (sampleElemSize == 0u) {
             sampleElemSize = AInSampleList_ElementSize(MAX_AIN_PUBLIC_CHANNELS);
         }
-        uint32_t reserveSlots = AInSampleList_QueueCapacity();
-        if (reserveSlots < DEFAULT_AIN_SAMPLE_COUNT) {
-            reserveSlots = DEFAULT_AIN_SAMPLE_COUNT;
-        }
+        const uint32_t reserveSlots = DEFAULT_AIN_SAMPLE_COUNT;
         *outSdSize = Streaming_SdOnlyRingSize(
             StreamingBufferPool_TotalSize(),
             *outUsbSize + *outWifiSize + *outEncoderSize,
             (uint32_t)(sampleElemSize + sizeof(int16_t)),   /* = Partition's slot cost */
             reserveSlots);
-        /* Carve exactly the slots the queue holds. Left to maximize, the
+        /* Carve exactly the boot queue's slots. Left to maximize, the
          * partition would carve the sub-sector remainder (or, at the 128 KB
          * ceiling, a few hundred slots) beyond the queue, and every SD-only
          * START would then try to GROW the queue at runtime -- the

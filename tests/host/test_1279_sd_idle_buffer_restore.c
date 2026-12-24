@@ -77,12 +77,10 @@ static void* BoardRunTimeConfig_Get(int which) {
 
 uint32_t CoherentPool_TotalSize(void) { return COHERENT_POOL_DEFAULT_SIZE; }
 
-/* #1631: the two runtime inputs the SD-only ring sizing reads. The pool size
- * is the REAL STATIC_POOL_SIZE (extracted from StreamingBufferPool.c); the
- * queue depth is settable, defaulting to the real boot depth. */
-static uint32_t g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+/* #1631: the runtime input the SD-only ring sizing reads: the REAL
+ * STATIC_POOL_SIZE (extracted from StreamingBufferPool.c). The reserve is
+ * the real DEFAULT_AIN_SAMPLE_COUNT; no live queue state is read. */
 uint32_t StreamingBufferPool_TotalSize(void) { return STATIC_POOL_SIZE; }
-uint32_t AInSampleList_QueueCapacity(void) { return g_queueCap; }
 /* AInSample.h is not host-includable. Only the sampleElemSize == 0 fallback
  * reaches this; the tests below pass the element size explicitly. */
 #define MAX_AIN_PUBLIC_CHANNELS 16
@@ -230,7 +228,6 @@ static uint32_t slots_left(AutoLayout l, size_t elem) {
 }
 
 TEST(sd_only_ring_takes_the_idle_pool_at_5_channels) {
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_5CH);
     /* ~104 KB idle at 5 channels: the ring reaches its ceiling. */
     ASSERT_EQ(l.sdCirc, STREAMING_SD_CIRCULAR_MAX);
@@ -238,7 +235,6 @@ TEST(sd_only_ring_takes_the_idle_pool_at_5_channels) {
 }
 
 TEST(sd_only_ring_keeps_every_queue_slot_at_16_channels) {
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
     ASSERT_TRUE(l.sdCirc > SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
     ASSERT_TRUE(l.sdCirc < STREAMING_SD_CIRCULAR_MAX);
@@ -250,21 +246,24 @@ TEST(sd_only_ring_keeps_every_queue_slot_at_16_channels) {
     ASSERT_TRUE(slots_left(bigger, ELEM_16CH) < DEFAULT_AIN_SAMPLE_COUNT);
 }
 
-TEST(sd_only_ring_respects_a_grown_queue) {
-    /* If the heap ever let the queue grow, those slots are usable and kept. */
-    g_queueCap = 1300u;
+TEST(sd_only_ring_does_not_depend_on_the_live_queue) {
+    /* pin3 r1 finding 0: the ring is sized from the BOOT queue depth, so a
+     * queue an earlier session grew cannot shrink it. The sizing reads no
+     * live queue state at all (this binary provides none), and the carve is
+     * the boot depth whatever the queue holds now. */
     AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
-    ASSERT_TRUE(l.sdCirc > SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
-    ASSERT_TRUE(slots_left(l, ELEM_16CH) >= 1300u);
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    ASSERT_EQ(l.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_EQ(l.sdCirc, Streaming_SdOnlyRingSize(STATIC_POOL_SIZE,
+              l.usb + l.wifi + l.enc, ELEM_16CH + 2u, DEFAULT_AIN_SAMPLE_COUNT));
 }
 
+/* An element so wide that 1100 slots fill the pool: nothing is idle. */
+#define ELEM_POOL_FILLING 160u
+
 TEST(sd_only_ring_never_below_the_old_fixed_size) {
-    /* A queue so deep nothing is idle: the ring stays at the pre-#1631 32 KB. */
-    g_queueCap = 10000u;
-    AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    /* Nothing idle: the ring stays at the pre-#1631 32 KB. */
+    AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_POOL_FILLING);
     ASSERT_EQ(l.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     ASSERT_EQ(Streaming_SdOnlyRingSize(1000u, 2000u, 74u, 1100u),
               SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
 }
@@ -272,7 +271,6 @@ TEST(sd_only_ring_never_below_the_old_fixed_size) {
 TEST(sd_only_carves_exactly_the_queue) {
     /* Maximizing would carve slots beyond the queue and make every SD-only
      * START try to grow the queue at runtime (#1349's open window). */
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     AutoLayout a = auto_layout(StreamingInterface_SD, ELEM_5CH);
     AutoLayout b = auto_layout(StreamingInterface_SD, ELEM_16CH);
     ASSERT_EQ(a.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
@@ -281,10 +279,8 @@ TEST(sd_only_carves_exactly_the_queue) {
     ASSERT_TRUE(slots_left(a, ELEM_5CH) >= a.poolCount);
     ASSERT_TRUE(slots_left(b, ELEM_16CH) >= b.poolCount);
     /* At the floor nothing is idle: keep the old maximize. */
-    g_queueCap = 10000u;
-    AutoLayout c = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    AutoLayout c = auto_layout(StreamingInterface_SD, ELEM_POOL_FILLING);
     ASSERT_EQ(c.poolCount, 0u);
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     /* Other interfaces maximize, as before. */
     ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, ELEM_5CH).poolCount, 0u);
     ASSERT_EQ(auto_layout(StreamingInterface_USB, ELEM_5CH).poolCount, 0u);
@@ -294,7 +290,6 @@ TEST(sd_only_carves_exactly_the_queue) {
 TEST(unknown_element_size_sizes_for_16_channels) {
     /* SYSTem:MEMory:AUTO passes 0, and the partition then charges the
      * 16-channel slot; the ring must be sized for that, not a smaller one. */
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     AutoLayout z = auto_layout(StreamingInterface_SD, 0u);
     AutoLayout m = auto_layout(StreamingInterface_SD, ELEM_16CH);
     ASSERT_EQ(z.sdCirc, m.sdCirc);
@@ -311,7 +306,6 @@ TEST(sd_only_ring_with_the_digital_port_keeps_every_queue_slot) {
     /* #1570 (fw#1665): with the digital port on, each set carries one more
      * 4-byte slot (AInSampleList_StreamElementSize), so 16 channels cost 76 B
      * a set. The ring must shrink to keep all 1100 slots, not take them. */
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     AutoLayout d = auto_layout(StreamingInterface_SD, ELEM_16CH_DIO);
     AutoLayout m = auto_layout(StreamingInterface_SD, ELEM_16CH);
     ASSERT_TRUE(d.sdCirc < m.sdCirc);
@@ -370,7 +364,6 @@ static const SdCapCell kSdOnlyCaps[] = {
 #define CSV16_KNOWN_PAUSE_MS    215u
 
 TEST(every_sd_only_cap_rides_out_the_design_pause) {
-    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
     printf("    cell   ring    sdDma   stallBuf  B/s     pause_ms  (design %u ms)\n",
            (unsigned)STREAMING_SD_DESIGN_PAUSE_MS);
     for (size_t i = 0; i < sizeof(kSdOnlyCaps) / sizeof(kSdOnlyCaps[0]); i++) {
@@ -413,7 +406,7 @@ int main(void) {
     RUN(each_buffer_alone_triggers);
     RUN(sd_only_ring_takes_the_idle_pool_at_5_channels);
     RUN(sd_only_ring_keeps_every_queue_slot_at_16_channels);
-    RUN(sd_only_ring_respects_a_grown_queue);
+    RUN(sd_only_ring_does_not_depend_on_the_live_queue);
     RUN(sd_only_ring_never_below_the_old_fixed_size);
     RUN(sd_only_carves_exactly_the_queue);
     RUN(unknown_element_size_sizes_for_16_channels);
