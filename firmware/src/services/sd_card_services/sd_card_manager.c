@@ -7757,6 +7757,12 @@ void sd_card_manager_ProcessState() {
             taskENTER_CRITICAL();
             splitLimit = gpSDCardSettings->maxFileSizeBytes;
             taskEXIT_CRITICAL();
+            /* A part passes its limit by some chunks and the drain below, and
+             * FatFs cuts a write at 4 GiB - 1 to 0 bytes, which is handled as a
+             * card error. So a larger SD:MAXSize ends the part here. */
+            if (splitLimit > SD_CARD_MANAGER_FAT32_SAFE_MAX_FILE_SIZE) {
+                splitLimit = SD_CARD_MANAGER_FAT32_SAFE_MAX_FILE_SIZE;
+            }
 
             // Check if file size limit reached and rotation is needed
             if (gSDCardData.fileSplittingEnabled &&
