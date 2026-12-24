@@ -1236,6 +1236,19 @@ static void sd_OpSignalTornDown(void) {
     }
 }
 
+/* The FORmat? twin of sd_OpSignalTornDown: FORmat has no ticket, its result is
+ * gFormatStatus. "In progress" with the mode no longer FORMAT is a format that
+ * ended before the FORMAT state could write its result: the mount or the drive
+ * select gave up, or a teardown cleared the mode. Without this FORmat? answered
+ * 1 until a reboot. A mode still FORMAT is a retry on its way to INIT. */
+static void sd_FormatSignalTornDown(void) {
+    taskENTER_CRITICAL();
+    if (gFormatStatus == 1 && gpSDCardSettings->mode != SD_CARD_MANAGER_MODE_FORMAT) {
+        gFormatStatus = -1;  // Failed
+    }
+    taskEXIT_CRITICAL();
+}
+
 /* #914: file-scope so the open-failure path (below) and the READ_FROM_FILE
  * paths (further down) send the identical literal instead of each carrying its
  * own copy. Flash-resident string literals; safe to hand out from either site
@@ -5298,12 +5311,17 @@ void sd_card_manager_ProcessState() {
                     }
                 } else {
                     gSDCardData.remountWaiting = false;   /* #1422 */
-                    /* Mount was successful. Validate filesystem type. */
+                    /* Mount was successful. Validate filesystem type.
+                     * Not for FORMAT: it replaces whatever is on the card, and
+                     * a card without a FAT volume (exFAT, blank) is the one that
+                     * needs it. SYS_FS_Mount reports such a card as mounted for
+                     * this purpose. */
                     FATFS *fs = NULL;
                     uint32_t freeClusters = 0;
-                    if (FATFS_getfree(SD_CARD_MANAGER_DISK_MOUNT_NAME, &freeClusters, &fs) == 0
-                        && fs != NULL
-                        && (fs->fs_type == FS_FAT16 || fs->fs_type == FS_FAT32)) {
+                    if (gpSDCardSettings->mode == SD_CARD_MANAGER_MODE_FORMAT
+                        || (FATFS_getfree(SD_CARD_MANAGER_DISK_MOUNT_NAME, &freeClusters, &fs) == 0
+                            && fs != NULL
+                            && (fs->fs_type == FS_FAT16 || fs->fs_type == FS_FAT32))) {
                         gSDCardData.currentProcessState = SD_CARD_MANAGER_PROCESS_STATE_CURRENT_DRIVE;
                         gSDCardData.discMounted = true;
                     } else {
@@ -5796,6 +5814,7 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.fileSplittingEnabled = false;
                 LOG_D("[SD] File splitting state reset for next session\r\n");
 
+                sd_FormatSignalTornDown();
                 sd_OpSignalTornDown();   /* #1474 */
                 // Always go back to INIT after unmounting
                 // INIT will decide whether to mount based on enable flag and mode
