@@ -340,9 +340,10 @@ static StreamingInterface SCPI_GetInterface(scpi_t* context) {
  * Streaming_GetQuesBits() for this file to poll.
  *
  * Held region: register accesses, plus the SD/streaming state reads inside
- * SCPI_SyncOperSdBitLocked(). None of those takes this mutex or blocks, so
- * there is no lock cycle and no unbounded hold. The QUES side evaluates its
- * inputs before taking the lock (SCPI_ComputeQuesBits).
+ * SCPI_SyncOperSdBitLocked() and SCPI_SyncOperMeasuringLocked(). None of
+ * those takes this mutex or blocks, so there is no lock cycle and no
+ * unbounded hold. The QUES side evaluates its inputs before taking the lock
+ * (SCPI_ComputeQuesBits).
  *
  * NOT covered, deliberately (#866). libscpi's own writers that the command
  * table reaches DIRECTLY still RMW their own context's registers without this
@@ -5379,7 +5380,7 @@ static scpi_result_t SCPI_GetLossGrace(scpi_t * context) {
  * silently stopped growing.
  *
  * Recomputed from live SD state before an OPER query instead. Only the SD
- * bit is touched: OPER_MEASURING is owned by the start/stop path.
+ * bit is touched: OPER_MEASURING has SCPI_SyncOperMeasuringLocked() below.
  *
  * CLIENTS MUST POLL STATus:OPERation:CONDition? FOR THIS, NOT THE EVENt
  * REGISTER. libscpi latches only POSITIVE transitions into the event register
@@ -5457,6 +5458,26 @@ static void SCPI_SyncOperSdBitLocked(void) {
     }
 }
 
+/* The #397 transport auto-stop ends a session from streaming_Task, which must
+ * not touch the SCPI registers (see gScpiStatusMutex), so no stop command
+ * clears OPER_MEASURING and COND? kept answering 16 with nothing running.
+ * Clear it here, on the CONDition query, once no session is live.
+ *
+ * Clear only, never set: THRoughput and WIFI:FINd? also run with IsEnabled
+ * true and do not report measuring. A START that arms after the read below
+ * sets the bit under the status lock the caller holds, so this cannot undo it. */
+static void SCPI_SyncOperMeasuringLocked(void) {
+    const StreamingRuntimeConfig *cfg = BoardRunTimeConfig_Get(
+            BOARDRUNTIME_STREAMING_CONFIGURATION);
+    bool live;
+    taskENTER_CRITICAL();
+    live = cfg->IsEnabled || cfg->Running;
+    taskEXIT_CRITICAL();
+    if (!live) {
+        SCPI_ClearOperBitsLocked(OPER_MEASURING);
+    }
+}
+
 /* #852: the four STATus query wrappers below hold the status lock across the
  * sync AND the register access, then format the reply outside it.
  *
@@ -5483,6 +5504,7 @@ static scpi_result_t SCPI_OperConditionQ(scpi_t * context) {
     scpi_reg_val_t val;
     const bool held = SCPI_StatusLock_Take();
     SCPI_SyncOperSdBitLocked();
+    SCPI_SyncOperMeasuringLocked();
     val = SCPI_RegGet(context, SCPI_REG_OPERC);
     SCPI_StatusLock_Give(held);
     SCPI_ResultInt32(context, (int32_t)val);
@@ -6849,6 +6871,11 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
                                   sd_card_manager_WriteIsStreamingLog();
         pRunTimeStreamConfig->IsEnabled = false;
         Streaming_UpdateState();  // Stop timer + streaming task
+    } else {
+        /* The last session may have ended in the #397 auto-stop, which leaves
+         * its OPER bits set until COND? is read. Clear them, or the sets below
+         * make no 0->1 change and this session's events are not latched. */
+        SCPI_ClearStreamingOperBits(pRunTimeStreamConfig);
     }
 
     /* #848: the point of no return -- publish the interface this start was set
