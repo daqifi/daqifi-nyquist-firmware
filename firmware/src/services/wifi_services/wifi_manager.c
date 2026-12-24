@@ -4408,6 +4408,58 @@ static void MaybeReconcileStaConnected(void) {
                                  RssiEventCallback);
 }
 
+// #1407: after the WINC leaves power save, unicast traffic to it stays held
+// until the board itself transmits (measured on #1717: an explicit PSave 0 was
+// followed by ~10 s with no ping answered in 17 of 20 switches, and a reconnect
+// that drove the switch went unanswered for ~10 s in 8 of 60).  Our inference is
+// that the AP keeps buffering for a station it still believes is dozing; the
+// driver offers no null-frame or wake API.  One small datagram of our own ends
+// it: 0 of 20 and 0 of 60 with this in place.
+//
+// The frame: 1 byte from the discovery UDP socket (owned by this task, already
+// used for sendto by the discovery reply) to the limited broadcast, port 9
+// (discard).  Not 30303: other DAQiFi boards answer any datagram there.
+//
+// Failure is harmless -- the outcome is only the pre-#1407 behaviour:
+//   - socket not open (udpServerSocket < 0): nothing is sent, no retry;
+//   - no IP address yet: nothing is sent, no retry (DHCP will transmit anyway);
+//   - sendto() refused (e.g. SOCK_ERR_BUFFER_FULL): one retry on the next pass
+//     of this ~5 ms loop, then give up with a single LOG_E for the streak.
+static bool gPsWakeRetry = false;
+
+static bool PowerSaveWakeFrameSend(const stateMachineInst_t * const pInstance) {
+    static const uint8_t wakeByte = 0;
+    struct sockaddr_in addr;
+
+    addr.sin_family = AF_INET;
+    addr.sin_port = _htons(9);
+    addr.sin_addr.s_addr = 0xFFFFFFFFu;  // 255.255.255.255
+    return sendto(pInstance->udpServerSocket, (void *)&wakeByte, 1, 0,
+                  (struct sockaddr *)&addr, sizeof (struct sockaddr_in)) == SOCK_ERR_NO_ERROR;
+}
+
+// Called once per change from a saving mode to OFF (first == true), and once
+// more on the next pass if that send was refused (first == false).
+static void PowerSaveWakeFrame(const stateMachineInst_t * const pInstance, bool first) {
+    static bool wakeFailLogged = false;
+
+    gPsWakeRetry = false;
+    if (pInstance->udpServerSocket < 0 ||
+        !WDRV_WINC_IPLinkActive(pInstance->wdrvHandle)) {
+        return;
+    }
+    if (PowerSaveWakeFrameSend(pInstance)) {
+        wakeFailLogged = false;
+        return;
+    }
+    if (first) {
+        gPsWakeRetry = true;          // one bounded retry, next pass
+    } else if (!wakeFailLogged) {
+        wakeFailLogged = true;
+        LOG_E("WiFi power-save wake frame not sent (#1407)");
+    }
+}
+
 // Internal worker for both ProcessState entry points.  drainTcpRx=true
 // is the normal WifiTask path (drains deferred TCP rx and re-arms recv).
 // drainTcpRx=false is the SCPI active-pump path: it drives WiFi
@@ -4442,6 +4494,17 @@ static void ApplyPowerSavePolicy(stateMachineInst_t * const pInstance) {
 
     if (pInstance == NULL || pInstance->wdrvHandle == DRV_HANDLE_INVALID) {
         return;
+    }
+
+    // #1407: the one bounded retry of a refused wake frame.  Dropped if power
+    // save has re-engaged since, or a WiFi stream or iperf has started.
+    if (gPsWakeRetry) {
+        if (gAppliedPsMode == WDRV_WINC_PS_MODE_OFF &&
+            !Streaming_IsActiveOnWifiInterface() && !Iperf2_IsActive()) {
+            PowerSaveWakeFrame(pInstance, false);
+        } else {
+            gPsWakeRetry = false;
+        }
     }
 
     WDRV_WINC_PS_MODE desired = WDRV_WINC_PS_MODE_OFF;
@@ -4492,7 +4555,17 @@ static void ApplyPowerSavePolicy(stateMachineInst_t * const pInstance) {
 
     if (WDRV_WINC_STATUS_OK ==
             WDRV_WINC_PowerSaveSetMode(pInstance->wdrvHandle, desired)) {
+        bool leftPowerSave = (gAppliedPsMode != WDRV_WINC_PS_MODE_OFF) &&
+                             (desired == WDRV_WINC_PS_MODE_OFF);
         gAppliedPsMode = desired;
+        // #1407: STA only (an AP beacons, and its clients reach it anyway), and
+        // not when a WiFi stream or iperf is the reason for full power -- both
+        // transmit on their own at once, and the frame must not land in an
+        // iperf measurement.
+        if (leftPowerSave && staConnected && !apStarted &&
+            !Streaming_IsActiveOnWifiInterface() && !Iperf2_IsActive()) {
+            PowerSaveWakeFrame(pInstance, true);
+        }
         psSetFailedLogged = false;
         LOG_I("WiFi power-save mode -> %d", (int)desired);
     } else if (!psSetFailedLogged) {
