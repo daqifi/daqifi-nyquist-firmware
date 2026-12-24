@@ -335,7 +335,7 @@ from a clean checkout of the release commit, never a `main` that has moved past
 it, and run `cut_release.sh --verify-publish <SHA>` immediately before publishing (see `docs/RELEASING.md` step 5): it
 builds the bootloader-linked `.hex`, verifies its layout, packages
 `daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints the publish
-steps: the verify, a tag push on the full SHA of the commit the `.hex` was cut
+steps: the verify, creating the tag on the full SHA of the commit the `.hex` was cut
 from (never `HEAD`, `main` or a branch name, which can move), and a
 `gh release create --verify-tag` that passes `main`'s copy of the notes,
 which the verify writes out. Never attach the hex in

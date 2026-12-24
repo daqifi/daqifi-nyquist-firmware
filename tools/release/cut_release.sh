@@ -47,6 +47,7 @@ PRJGEN_WIN='C:\Program Files\Microchip\MPLABX\v6.30\mplab_platform\bin\prjMakefi
 KEEP_BL_MK=0
 WANT_VER=""
 VERIFY_SHA=""
+VERIFY_MODE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --version)
@@ -55,7 +56,7 @@ while [ $# -gt 0 ]; do
     --keep-bootloader-makefiles) KEEP_BL_MK=1; shift ;;
     --verify-publish)
       [ $# -ge 2 ] || { echo "FATAL: --verify-publish requires the full SHA of the cut" >&2; exit 2; }
-      VERIFY_SHA="$2"; shift 2 ;;
+      VERIFY_MODE=1; VERIFY_SHA="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -81,29 +82,29 @@ fi
 ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
 ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
 NOTES_PATH="docs/release-notes/RELEASE_NOTES_v${VER}.md"
-# Every lookup goes to the repository the release is published to, never to
-# `origin` (which may be a fork), and gh is pinned to github.com, so a GH_HOST
-# or default-host setting cannot point it at a different server than git.
+# Every remote operation goes through gh, pinned to github.com, against the
+# repository the release is published to. Not through git: `origin` may be a
+# fork, and git's url.<x>.insteadOf can silently rewrite even a literal URL,
+# so a git lookup could check one repository while gh publishes to another.
 REPO_SLUG="daqifi/daqifi-nyquist-firmware"
 GH_REPO="github.com/${REPO_SLUG}"
-CANON_URL="https://github.com/${REPO_SLUG}.git"
+gh_api() { gh api --hostname github.com "$@"; }
 
 # Echoes the commit tag v<VER> points to in the published repository, or
 # nothing when there is no such tag. Dies when the answer is unknown, or when
 # the tag is annotated (this process never creates one, so it is foreign).
+# matching-refs is a prefix match (v1.0 also lists v1.0.1), hence the select.
 remote_tag_commit() {
-  local out rc
-  set +e
-  out="$(git ls-remote --exit-code --tags "$CANON_URL" "refs/tags/v${VER}" "refs/tags/v${VER}^{}" 2>&1)"
-  rc=$?
-  set -e
-  case $rc in
-    2) return 0 ;;
-    0) ;;
-    *) die "could not ask ${REPO_SLUG} whether tag v${VER} exists (git ls-remote exit $rc); refusing rather than guessing." ;;
+  local out
+  out="$(gh_api "repos/${REPO_SLUG}/git/matching-refs/tags/v${VER}" \
+           --jq ".[] | select(.ref == \"refs/tags/v${VER}\") | .object.type + \" \" + .object.sha" 2>&1)" \
+    || die "could not ask ${REPO_SLUG} whether tag v${VER} exists (${out}); refusing rather than guessing."
+  case "$out" in
+    "") return 0 ;;
+    "commit "*) printf '%s\n' "${out#commit }" ;;
+    "tag "*) die "tag v${VER} in ${REPO_SLUG} is an annotated tag, which this process never creates; resolve it by hand." ;;
+    *) die "unexpected answer for tag v${VER} in ${REPO_SLUG}: ${out}" ;;
   esac
-  printf '%s\n' "$out" | grep -q '\^{}$' && die "tag v${VER} in ${REPO_SLUG} is an annotated tag, which this process never creates; resolve it by hand."
-  printf '%s\n' "$out" | awk 'NR==1{print $1}'
 }
 
 # GitHub shows draft releases only to accounts with push access, so without it
@@ -112,7 +113,7 @@ require_push_access() {
   local push
   command -v gh >/dev/null 2>&1 || die "gh is not installed, so whether a v${VER} release (or draft) exists cannot be checked."
   set +e
-  push="$(gh api --hostname github.com "repos/${REPO_SLUG}" --jq .permissions.push 2>&1)"
+  push="$(gh_api "repos/${REPO_SLUG}" --jq .permissions.push 2>&1)"
   set -e
   [ "$push" = "true" ] || die "the gh account has no push access to ${REPO_SLUG} (got: ${push}), so it cannot see draft releases and cannot publish. Authenticate gh as a maintainer."
 }
@@ -134,18 +135,21 @@ require_no_release() {
   fi
 }
 
-# The value of a notes header line: the first `...` span on the one line that
-# starts with **<name>:**. Dies unless exactly one such line exists, so a
-# duplicated header or a superseded value kept beside the new one never passes.
+# The value of a notes header line: the `...` span on the one line that starts
+# with **<name>:**. Dies unless exactly one such line exists and it holds
+# exactly one span, so neither a duplicated header nor a superseded value kept
+# beside the new one ("`A` (superseded by `B`)") can pass.
 notes_header() {
-  local file="$1" name="$2" lines n
+  local file="$1" name="$2" lines n ticks
   lines="$(grep -E "^[*][*]${name}:[*][*]" "$file" || true)"
   n="$(printf '%s' "$lines" | grep -c '' || true)"
   [ "$n" = "1" ] || die "main's notes have ${n} '**${name}:**' lines; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
+  ticks="$(printf '%s' "$lines" | tr -cd '`' | wc -c)"
+  [ "$ticks" -eq 2 ] || die "main's '**${name}:**' line must hold exactly one \`...\` value; it has $((ticks / 2)): ${lines}"
   printf '%s\n' "$lines" | sed -n 's/^[^`]*`\([^`]*\)`.*$/\1/p'
 }
 
-if [ -n "$VERIFY_SHA" ]; then
+if [ "$VERIFY_MODE" -eq 1 ]; then
   say "Verifying v${VER} for publication from ${VERIFY_SHA}"
   printf '%s' "$VERIFY_SHA" | grep -qE '^[0-9a-f]{40}$' || die "--verify-publish needs the FULL 40-character SHA of the cut, got '${VERIFY_SHA}'."
   for a in "$ASSET_HEX" "$ASSET_ZIP"; do
@@ -156,9 +160,14 @@ if [ -n "$VERIFY_SHA" ]; then
   [ "$(unzip -Z1 "$ASSET_ZIP" 2>/dev/null)" = "$ASSET_HEX" ] || die "$ASSET_ZIP does not hold exactly one entry, $ASSET_HEX."
   ZIP_HEX_SHA="$(unzip -p "$ASSET_ZIP" "$ASSET_HEX" | sha256sum | cut -c1-64)"
   [ "$ZIP_HEX_SHA" = "$HEX_SHA" ] || die "the $ASSET_HEX inside $ASSET_ZIP differs from the one beside it (zip: ${ZIP_HEX_SHA}, hex: ${HEX_SHA})."
-  git fetch -q "$CANON_URL" main || die "could not fetch main from ${REPO_SLUG}."
+  # Read main's notes at one pinned commit, by SHA: an object, unlike a branch
+  # or FETCH_HEAD, cannot change between the lookup and the read.
+  MAIN_SHA="$(gh_api "repos/${REPO_SLUG}/commits/main" --jq .sha 2>&1)" \
+    || die "could not read main's commit in ${REPO_SLUG} (${MAIN_SHA})."
+  printf '%s' "$MAIN_SHA" | grep -qE '^[0-9a-f]{40}$' || die "unexpected answer for main's commit in ${REPO_SLUG}: ${MAIN_SHA}"
   NOTES_OUT="$(cd .. && pwd)/notes-v${VER}.md"
-  git show "FETCH_HEAD:${NOTES_PATH}" >| "$NOTES_OUT" || die "main in ${REPO_SLUG} has no ${NOTES_PATH}."
+  gh_api -H "Accept: application/vnd.github.raw" "repos/${REPO_SLUG}/contents/${NOTES_PATH}?ref=${MAIN_SHA}" >| "$NOTES_OUT" \
+    || die "could not read ${NOTES_PATH} at main (${MAIN_SHA}) in ${REPO_SLUG}."
   notes_header "$NOTES_OUT" "Release date" >/dev/null
   notes_header "$NOTES_OUT" "Status" >/dev/null
   N_SHA="$(notes_header "$NOTES_OUT" "Release commit")"
@@ -169,7 +178,8 @@ if [ -n "$VERIFY_SHA" ]; then
   require_no_release
   T="$(remote_tag_commit)"
   [ -z "$T" ] || [ "$T" = "$VERIFY_SHA" ] || die "tag v${VER} already exists in ${REPO_SLUG} on ${T}, not ${VERIFY_SHA}; GitHub would attach this hex to that commit."
-  echo "OK: v${VER} from ${VERIFY_SHA}, hex ${HEX_SHA}, notes written to ${NOTES_OUT}"
+  echo "OK: v${VER} from ${VERIFY_SHA}, hex ${HEX_SHA}, notes (main ${MAIN_SHA}) written to ${NOTES_OUT}"
+  [ -z "$T" ] || echo "NOTE: tag v${VER} already points at ${VERIFY_SHA}; skip the tag step and publish."
   exit 0
 fi
 
@@ -186,14 +196,18 @@ SRC_DIRTY="$(git status --porcelain --untracked-files=no)"
 # Untracked files are ignored by the dirty check, but one under firmware/ can
 # still be compiled in: a stray services/version.h shadows the real one for a
 # quoted include. Gitignored build output does not show here.
-SRC_UNTRACKED="$(git status --porcelain --untracked-files=all -- firmware/ | grep '^??' || true)"
+# Ignored files count too under firmware/src (an .git/info/exclude entry hides
+# a file from the plain check but not from the compiler); build output lives
+# under firmware/daqifi.X, outside that path.
+SRC_UNTRACKED="$( { git status --porcelain --untracked-files=all -- firmware/ | grep '^??'; \
+                   git status --porcelain --ignored --untracked-files=all -- firmware/src | grep '^!!'; } || true)"
 
 # --- preflight refusals, all BEFORE the linker flip and the build ---
 # Each one fails closed: a cut that could replace a validated hex, tag the
 # wrong source, or name assets for a version already released never starts.
 [ -z "$SRC_DIRTY" ] || die "the tree has tracked changes, so no commit rebuilds to this hex and there is no commit to tag. Commit or discard them, then cut from a clean tree:
 ${SRC_DIRTY}"
-[ -z "$SRC_UNTRACKED" ] || die "untracked files under firmware/ could be compiled into the hex, which a checkout of this commit would not reproduce. Remove them, then cut:
+[ -z "$SRC_UNTRACKED" ] || die "untracked or ignored files under firmware/ could be compiled into the hex, which a checkout of this commit would not reproduce. Remove them, then cut:
 ${SRC_UNTRACKED}"
 for a in "$ASSET_HEX" "$ASSET_ZIP"; do
   [ ! -e "$a" ] || die "$a already exists here. It may be a validated cut's asset, and a new cut must never replace it under the same name: move it aside first."
@@ -202,9 +216,9 @@ done
 # hex to a version customers may already have.
 # Assigned, not tested inline: only an assignment carries the subshell's die
 # out under set -e, so an unanswerable lookup can never read as "no tag".
+require_push_access
 PRE_TAG="$(remote_tag_commit)"
 [ -z "$PRE_TAG" ] || die "tag v${VER} already exists in ${REPO_SLUG}: that version is released. Bump FIRMWARE_REVISION (via PR) before cutting."
-require_push_access
 require_no_release
 
 # Unique per-run temp files (safe under concurrent runs / multiple clones).
@@ -291,6 +305,9 @@ case "$EXLINE" in
 esac
 sed -i "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$CFG"
 echo "  old_hv2_bootld.ld -> included (line $EXLN)"
+# The flipped file is what the build uses; any later edit (a macro, an option)
+# would build into the hex, so packaging re-checks this hash.
+FLIPPED_CFG_HASH="$(git hash-object "$CFG")"
 
 # --- 2. regenerate makefiles (Windows-side) ---
 say "Regenerating makefiles from the flipped config (Windows prjMakefilesGenerator)"
@@ -464,7 +481,8 @@ say "Packaging assets"
 NOW_DIRTY="$(git status --porcelain --untracked-files=no -- . ":(exclude)${CFG}")"
 [ -z "$NOW_DIRTY" ] || die "tracked files changed during the cut, so no commit rebuilds to this hex. Cut again from a clean tree:
 ${NOW_DIRTY}"
-NOW_UNTRACKED="$(git status --porcelain --untracked-files=all -- firmware/ | grep '^??' || true)"
+NOW_UNTRACKED="$( { git status --porcelain --untracked-files=all -- firmware/ | grep '^??'; \
+                   git status --porcelain --ignored --untracked-files=all -- firmware/src | grep '^!!'; } || true)"
 [ -z "$NOW_UNTRACKED" ] || die "untracked files appeared under firmware/ during the cut and could be in the hex. Remove them and cut again:
 ${NOW_UNTRACKED}"
 # configurations.xml is excluded above because this script flips it, so check
@@ -472,17 +490,24 @@ ${NOW_UNTRACKED}"
 # would build into the hex while the flip-checker still passes.
 [ "$(git hash-object --path="$CFG" "$BACKUP_CFG")" = "$(git rev-parse "${SRC_SHA}:${CFG}")" ] \
   || die "configurations.xml changed after the clean-tree check and before the cut started, so this build is not ${SRC_SHA}'s. Cut again."
-# Exclusive create (noclobber is O_EXCL): an asset that appeared during the
-# build stops the cut instead of being replaced. Each file is first created
-# empty, then filled; a failed fill removes the partial file, which is ours.
+[ "$(git hash-object "$CFG")" = "$FLIPPED_CFG_HASH" ] \
+  || die "configurations.xml changed during the cut, after the linker flip, so the build may not be ${SRC_SHA}'s. Cut again."
+# Each asset is written complete to a private temp file beside it, then
+# hard-linked into place: link() fails if the name exists, so an asset that
+# appeared during the cut is never replaced, and the name never refers to a
+# partial file. Nothing is written through the final name.
+ZIP_TMP="$(mktemp -d "$REPO/.cut_release.XXXXXX")"
 put_asset() {
-  ( set -C; : > "$2" ) 2>/dev/null || die "$2 appeared during the cut; it was not replaced. Move it aside and cut again."
-  cat "$1" >> "$2" || { rm -f "$2"; die "could not write $2; the partial file was removed."; }
+  cp "$1" "$ZIP_TMP/$2.part" || die "could not stage $2."
+  ln "$ZIP_TMP/$2.part" "$2" 2>/dev/null || die "$2 appeared during the cut; it was not replaced. Move it aside and cut again."
 }
-ZIP_TMP="$(mktemp -d -t cut_release_zip.XXXXXX)"
+HEX_SHA="$(sha256sum < "$HEX" | cut -c1-64)"
 put_asset "$HEX" "$ASSET_HEX"
-zip -j -q "$ZIP_TMP/$ASSET_ZIP" "$ASSET_HEX" || die "could not zip $ASSET_HEX."
+( cd "$ZIP_TMP" && cp "$HEX" "$ASSET_HEX" && zip -q "$ASSET_ZIP" "$ASSET_HEX" ) || die "could not zip $ASSET_HEX."
 put_asset "$ZIP_TMP/$ASSET_ZIP" "$ASSET_ZIP"
+[ "$(sha256sum < "$ASSET_HEX" | cut -c1-64)" = "$HEX_SHA" ] || die "$ASSET_HEX does not match the verified build."
+[ "$(unzip -Z1 "$ASSET_ZIP")" = "$ASSET_HEX" ] && [ "$(unzip -p "$ASSET_ZIP" "$ASSET_HEX" | sha256sum | cut -c1-64)" = "$HEX_SHA" ] \
+  || die "$ASSET_ZIP does not hold exactly the verified build."
 echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
 echo "  $ASSET_ZIP  ($(stat -c%s "$ASSET_ZIP") bytes)"
 
@@ -499,15 +524,18 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
      v${VER} release or foreign v${VER} tag exists:
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA}
 
-  2. Create the tag on the cut's commit, then publish against that tag. The
-     push is what makes this safe: it is refused if a v${VER} tag on another
-     commit appeared after step 1 (GitHub would otherwise ignore --target and
-     attach this hex to that commit), and --verify-tag stops gh from creating
-     a tag of its own.
-       git push ${CANON_URL} ${SRC_SHA}:refs/tags/v${VER}
+  2. Create the tag on the cut's commit, and publish ONLY if that succeeded
+     (skip the create if step 1 said the tag already points at this commit).
+     GitHub refuses to create a ref that already exists, so this is what stops
+     a v${VER} tag on another commit that appeared after step 1: GitHub would
+     otherwise ignore --target and attach this hex to that commit.
+     --verify-tag stops gh from creating a tag of its own.
+       gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
+         -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} \\
+         && echo TAGGED
 
-     Then PICK ONE; they are not interchangeable, and the flags are what
-     decide who gets this build:
+     If it printed TAGGED, PICK ONE; they are not interchangeable, and the
+     flags are what decide who gets this build:
 
      (a) FULL release — the in-app updater WILL offer it to customers:
        gh release create v${VER} --repo ${GH_REPO} --verify-tag \\

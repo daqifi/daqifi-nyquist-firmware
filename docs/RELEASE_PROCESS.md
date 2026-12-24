@@ -61,15 +61,16 @@ that same `.hex`. Example: `daqifi-nyquist-firmware-3.5.0.zip`. Do not zip by ha
 
 ```bash
 bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT>    # must print OK
-git push https://github.com/daqifi/daqifi-nyquist-firmware.git <RELEASE_COMMIT>:refs/tags/v<VERSION>
-gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag \
+gh api --hostname github.com -X POST repos/daqifi/daqifi-nyquist-firmware/git/refs \
+  -f ref=refs/tags/v<VERSION> -f sha=<RELEASE_COMMIT> \
+&& gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag \
   --title "v<VERSION> — <headline>" \
   --notes-file ../notes-v<VERSION>.md --latest \
   "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
 ```
 Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: never re-cut from a `main` that has moved past it). Publish only if `--verify-publish` prints `OK`. It writes `main`'s copy of the notes (the final merged text, from the published repository, not `origin`) to `../notes-v<VERSION>.md`, and checks the notes' header lines, the `.hex` and `.zip` against them, and that no `v<VERSION>` release or foreign `v<VERSION>` tag exists. See `docs/RELEASING.md` step 5.
 
-`<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, the **Release commit** line of the notes. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The tag is pushed explicitly, and the push is refused if a `v<VERSION>` tag on another commit exists; GitHub ignores `--target` for an existing tag, so `--target` alone cannot guarantee this. `cut_release.sh` prints these commands with the SHA filled in.
+`<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, the **Release commit** line of the notes. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The tag is created explicitly through GitHub's refs API, which refuses an existing ref, and the release is created only if that succeeded; GitHub ignores `--target` for an existing tag, so `--target` alone cannot guarantee this. `cut_release.sh` prints these commands with the SHA filled in.
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`
