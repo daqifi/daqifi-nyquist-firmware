@@ -4408,17 +4408,17 @@ static void MaybeReconcileStaConnected(void) {
                                  RssiEventCallback);
 }
 
-// #1407: after the WINC leaves power save, unicast traffic to it stays held
-// until the board itself transmits (measured on #1717: an explicit PSave 0 was
-// followed by ~10 s with no ping answered in 17 of 20 switches, and a reconnect
-// that drove the switch went unanswered for ~10 s in 8 of 60).  Our inference is
-// that the AP keeps buffering for a station it still believes is dozing; the
-// driver offers no null-frame or wake API.  One small datagram of our own ends
-// it: 0 of 20 and 0 of 60 with this in place.
+// #1407: after the WINC leaves power save, unicast traffic to it was held for
+// seconds until the board itself transmitted (measurements on #1407/#1717).
+// Our inference is that the AP keeps buffering for a station it still believes
+// is dozing; the driver offers no null-frame or wake call.  One small datagram
+// of our own ends it.
 //
 // The frame: 1 byte from the discovery UDP socket (owned by this task, already
 // used for sendto by the discovery reply) to the limited broadcast, port 9
-// (discard).  Not 30303: other DAQiFi boards answer any datagram there.
+// (discard).  Not 30303: other DAQiFi boards answer any datagram there.  A
+// flash-resident byte is fine: the WINC SPI layer copies the payload into its
+// own aligned buffer before any DMA (wdrv_winc_spi.c, SPISend).
 //
 // Failure is harmless -- the outcome is only the pre-#1407 behaviour:
 //   - socket not open (udpServerSocket < 0): nothing is sent, no retry;
