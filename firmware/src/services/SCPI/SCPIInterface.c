@@ -7451,8 +7451,8 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      *   - A CAP-NEUTRAL change no longer gets through: swapping AIN0 for AIN1
      *     keeps the channel count, so the recomputed cap matches and the rate
      *     check below is happy, while gChannelMapping (built ~500 lines up)
-     *     still describes the old set -- CSV columns named from the live
-     *     config, rows read through the stale mapping. That is caught by the
+     *     still describes the old set -- the session would stream the old
+     *     channels, not the ones configured now. That is caught by the
      *     separate mapping-selection comparison below (#846), which is a
      *     fingerprint test rather than a cap comparison.
      *   - The SETTER side is the same window inverted: a cap-input setter that

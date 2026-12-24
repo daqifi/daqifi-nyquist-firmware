@@ -625,9 +625,9 @@ static AInChannelMapping gChannelMapping = {0};
  * transport is accepted.  #844 re-validates the frequency cap at the publish
  * point, but a CAP-NEUTRAL swap -- AIN0 for AIN1 -- keeps the channel count
  * and therefore the cap, so it passes that check while this mapping still
- * describes the old set.  csv_encoder then names its columns from the live
- * runtime config and reads the values through this mapping, i.e. the header
- * names one channel and the rows carry another, with every loss counter
+ * describes the old set.  Every encoder, the CSV header included, then follows
+ * this mapping, i.e. the session streams the old channels while the runtime
+ * config reports the new ones, with every loss counter
  * clean.  SCPI_StartStreamingClaimed compares this against a live recompute
  * inside the same critical section that publishes IsEnabled and refuses the
  * start when they differ.

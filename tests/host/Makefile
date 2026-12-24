@@ -9906,7 +9906,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers check-csv-header-channels $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
@@ -10889,6 +10889,27 @@ check-1569-dio-json-cap: check_1569_dio_json_cap.py ../../firmware/src/services/
                          ../../firmware/src/services/streaming.c \
                          ../../firmware/src/Util/StreamingBufferPool.h $(RECIPES)
 	@CC="$(CC)" python3 check_1569_dio_json_cap.py
+
+# The CSV header names the channels the rows carry. The REAL csv_encoder.c and
+# streaming.c's channel mapping are compiled against the real NQ1 and NQ3 channel
+# tables, and each header is compared with the row under it. The header used to
+# test only the enable flag, so on NQ3 it named the seven private monitoring
+# channels in slots 8-15 that no row has. The self-test puts that flag back into
+# each layout's loop and requires NQ3 to fail.
+.PHONY: check-csv-header-channels
+check-csv-header-channels: check_csv_header_channels.py ../../firmware/src/services/csv_encoder.c \
+                           ../../firmware/src/services/streaming.c \
+                           ../../firmware/src/state/data/AInSample.h \
+                           ../../firmware/src/state/board/AInConfig.h \
+                           ../../firmware/src/state/board/CommonMonitoringChannels.h \
+                           ../../firmware/src/state/board/CommonBoardConfig.c \
+                           ../../firmware/src/state/board/NQ1BoardConfig.c \
+                           ../../firmware/src/state/board/NQ3BoardConfig.c \
+                           ../../firmware/src/state/runtime/NQ1RuntimeDefaults.c \
+                           ../../firmware/src/state/runtime/NQ3RuntimeDefaults.c $(RECIPES)
+	@CC="$(CC)" python3 check_csv_header_channels.py --self-test >/dev/null \
+	  || { CC="$(CC)" python3 check_csv_header_channels.py --self-test; exit 1; }
+	@CC="$(CC)" python3 check_csv_header_channels.py
 
 # #1628: a USB stream that also logs to SD is capped for the SD log too: the
 # cap and START share one SD-logging predicate, and USB + log is bounded by the
