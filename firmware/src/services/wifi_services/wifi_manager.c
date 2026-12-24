@@ -2718,6 +2718,10 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 }
                 
                 SetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_AP_STARTED);
+                // Reached steady state - release APPLY gate (#425), as the
+                // INIT path does.  Deadline first, flag second (see there).
+                gApplyInProgressDeadlineTick = 0;
+                gApplyInProgress = false;
                 LOG_D("AP restarted with new settings\r\n");
                 
                 // Re-register socket callback after AP restart
