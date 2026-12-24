@@ -13,8 +13,10 @@
  * its kind and in fails, and fails is the sum of the four kinds; the handover
  * split counts only captured polls (an uncaptured one counts in neither split,
  * failed or not); "last bit 0" is bit 0 of the previous transfer's last byte;
- * a failed CMD10 is 'F' only when it ran out of NCR tries, whatever the
- * stale R1 holds; and both rings
+ * a failed CMD10's kind comes from the per-command flags (resync failed 'W'
+ * over no reply 'F' over R1 read 'T' over 'X'), never from the stale R1; the
+ * ring keeps 0x00 for 'X' and 'W'; every poll is counted inside ONE critical
+ * section; and both rings
  * report the most recent DRV_SDSPI_DETECT_RING_LEN entries oldest first. */
 #include <stdbool.h>
 #include <stdint.h>
@@ -60,6 +62,8 @@ typedef struct
     DRV_HANDLE spiDrvHandle;
     RESP       cmdResponse;
     bool       cmdNoReply;
+    bool       cmdR1Read;
+    bool       cmdResyncFail;
     uint32_t   csTrailTimeouts;
     uint32_t   detPolls, detFails, detFailR1, detFailNoReply, detFailCmd, detFailCid;
     uint32_t   detPollsAfterOther, detFailsAfterOther, detPollsLastBit0, detFailsLastBit0;

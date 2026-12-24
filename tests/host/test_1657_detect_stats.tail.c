@@ -94,17 +94,47 @@ TEST(an_uncaptured_poll_counts_in_neither_split)
     ASSERT_EQ(s.failsLastBit0, 0U);
 }
 
-TEST(a_failed_cmd10_is_F_only_when_it_ran_out_of_ncr_tries)
+TEST(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1)
 {
     DRV_SDSPI_OBJ* d = fresh();
+    d->cmdResponse.response1.byte = 0xFFU;      /* stale: must not matter */
+    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
+    d->cmdR1Read = true;
+    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'T');
     d->cmdNoReply = true;
-    d->cmdResponse.response1.byte = 0xFFU;
     ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'F');
-    /* a transfer error after a command that ended floating: the R1 is stale */
-    d->cmdNoReply = false;
-    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
-    d->cmdResponse.response1.byte = 0x00U;
-    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
+    d->cmdResyncFail = true;
+    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
+    d->cmdNoReply = false; d->cmdR1Read = false;
+    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
+}
+
+TEST(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1)
+{
+    DRV_SDSPI_OBJ* d = fresh();
+    ho(true, false, 0xFFU);
+    d->cmdResponse.response1.byte = 0x00U; lDRV_SDSPI_DetectPollDone(d, (uint8_t)'T');
+    d->cmdResponse.response1.byte = 0xFFU; lDRV_SDSPI_DetectPollDone(d, (uint8_t)'X');
+    d->cmdResponse.response1.byte = 0xFFU; lDRV_SDSPI_DetectPollDone(d, (uint8_t)'W');
+    DRV_SDSPI_DETECT_STATS s = st();
+    ASSERT_EQ(s.fails, 3U);
+    ASSERT_EQ(s.failCmd, 3U);
+    ASSERT_EQ(s.failR1 + s.failNoReply + s.failCid, 0U);
+    ASSERT_EQ(s.ringKind[0], (uint8_t)'T'); ASSERT_EQ(s.ringR1[0], 0x00U);
+    ASSERT_EQ(s.ringKind[1], (uint8_t)'X'); ASSERT_EQ(s.ringR1[1], 0x00U);   /* not the stale FF */
+    ASSERT_EQ(s.ringKind[2], (uint8_t)'W'); ASSERT_EQ(s.ringR1[2], 0x00U);
+}
+
+TEST(a_poll_is_counted_inside_one_critical_section)
+{
+    DRV_SDSPI_OBJ* d = fresh();
+    ho(true, true, 0x00U);
+    lDRV_SDSPI_DetectPollDone(d, 0U);
+    ASSERT_EQ(gCritEntries, 1);
+    gCritEntries = 0;
+    lDRV_SDSPI_DetectPollDone(d, (uint8_t)'R');
+    ASSERT_EQ(gCritEntries, 1);
+    ASSERT_EQ(gCritDepth, 0);
 }
 
 TEST(the_rings_keep_the_newest_entries_oldest_first)
@@ -163,7 +193,9 @@ int main(void)
     RUN(each_failure_counts_in_its_kind_and_fails_is_their_sum);
     RUN(the_split_follows_the_previous_transfer_and_its_last_bit);
     RUN(an_uncaptured_poll_counts_in_neither_split);
-    RUN(a_failed_cmd10_is_F_only_when_it_ran_out_of_ncr_tries);
+    RUN(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1);
+    RUN(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1);
+    RUN(a_poll_is_counted_inside_one_critical_section);
     RUN(the_rings_keep_the_newest_entries_oldest_first);
     RUN(a_partly_filled_ring_reports_only_what_it_holds);
     RUN(an_out_of_range_instance_reads_all_zero);

@@ -1848,9 +1848,14 @@ typedef struct
     uint8_t                                         wrR1Ring[DRV_SDSPI_DETECT_RING_LEN];
     /* #1657: R1 of the command behind the last ABORT_R1, for the re-send log. */
     uint8_t                                         ioAbortR1;
-    /* #1657: the current command ran out of NCR tries (every R1 byte read was
-       0xFF). Cleared when a command frame is built. Diagnostics only. */
+    /* #1657: how the current command ended, for the detect-poll kinds. All
+       three are cleared on entry to DRV_SDSPI_CMD_FRAME_PACKET, before its
+       early exits; cmdNoReply: it ran out of NCR tries (every R1 byte was
+       0xFF); cmdR1Read: its R1 arrived; cmdResyncFail: a resync of a write in
+       doubt, run in its place, failed. Diagnostics only. */
     bool                                            cmdNoReply;
+    bool                                            cmdR1Read;
+    bool                                            cmdResyncFail;
     uint64_t                                        abortDrainStart;
     bool                                            abortDraining;
     bool                                            abortSuspect;

@@ -1003,28 +1003,34 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    for SYST:DIAG:SPIB:STAT?. Nothing in the driver acts on them.
 
    A poll is counted when it reaches an outcome: the CID matched (card still
-   there), or one of the four failures below, each of which reports the card
+   there), or one of the failures below, each of which reports the card
    DETACHED. fails = failR1 + failNoReply + failCmd + failCid.
-     failR1      CMD10 completed with a nonzero R1.
-     failNoReply CMD10 ran out of response tries: every R1 byte read was 0xFF,
-                 so nothing answered.
-     failCmd     CMD10 failed before an R1 was read: its command or response
-                 transfer failed (a transfer error or the bus watchdog).
-     failCid     R1 was 0x00 but the 16-byte CID read failed or did not match.
+     failR1      'R'  CMD10 completed with a nonzero R1.
+     failNoReply 'F'  CMD10 ran out of response tries: every R1 byte read was
+                      0xFF, so nothing answered.
+     failCmd     'T'  its R1 arrived, but a later transfer (the 8 trailing
+                      clocks) failed or was refused;
+                 'X'  it failed before any R1: a command transfer refused or
+                      failed, or an aborted transfer still pending;
+                 'W'  a write was in doubt, so a resync ran in its place, and
+                      the resync failed.
+     failCid     'C'  R1 was 0x00 but the 16-byte CID read failed or did not
+                      match.
 
-   The handover split (DRV_SPI_HandoverArm) says what the poll's first transfer
-   followed on the shared bus: a transfer of another client (pollsAfterOther),
-   and whether that transfer left MOSI low, i.e. its last byte ended in a 0 bit
-   (pollsLastBit0). Polls with no handover record are pollsUncaptured and are in
-   neither split. failsAfterOther and failsLastBit0 are the failed polls of
-   each split.
+   The handover split (DRV_SPI_HandoverArm) describes the first SD transfer
+   after the poll took the bus (the CMD10 frame, or the resync's first read
+   when a write is in doubt): whether it followed a transfer of another client
+   (pollsAfterOther), and whether that transfer's last byte ended in a 0 bit
+   (pollsLastBit0). Polls with no handover record, because they failed before
+   any transfer started, are pollsUncaptured and are in neither split.
+   failsAfterOther and failsLastBit0 are the failed polls of each split.
 
    ring[] holds the last DRV_SDSPI_DETECT_RING_LEN failed polls, oldest first:
-   ringKind 'R', 'F', 'X' or 'C' (the four failures above) and ringR1, the last
-   R1 byte read (meaningful for 'R' and 'F'; 0x00 for 'C'; for 'X' it is left
-   over from an earlier command).
-   wrR1[] holds the R1 of the last writes (CMD24/CMD25) refused with a nonzero
-   R1, oldest first. csTrailTimeouts: clocks after CS rise that timed out. */
+   ringKind as above and ringR1, this command's R1 ('F' 0xFF, 'C' 0x00) or
+   0x00 for 'X' and 'W', which read none. wrR1[] holds the R1 of the last
+   writes (CMD24/CMD25) refused with a nonzero R1, oldest first.
+   csTrailTimeouts: clocks after CS rise that timed out. A snapshot is taken in
+   the critical section a poll is counted in, so it is never half a poll. */
 #define DRV_SDSPI_DETECT_RING_LEN 8U
 typedef struct
 {

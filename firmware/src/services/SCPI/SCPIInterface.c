@@ -11542,8 +11542,8 @@ static scpi_result_t SCPI_DiagWincFaultSet(scpi_t * context)
  * = 1549. Recompute this if a field is added;
  * tests/host/test_1337_spibus_stats_budget renders the worst case and requires
  * exactly this length. The reply is built below SPIBUS_STATS_SNAP_OFFSET and
- * the two snapshots above it (moved up from 1024 for #1337 and from 1136 for
- * #1657; ~230 B of snapshots still end below SCPI_RESPONSE_BUF_SIZE, which the
+ * the three snapshots above it (moved up from 1024 for #1337 and from 1136 for
+ * #1657; ~312 B of snapshots still end below SCPI_RESPONSE_BUF_SIZE, which the
  * _Static_assert below checks). */
 #define SPIBUS_STATS_MAX_LEN      1549U
 #define SPIBUS_STATS_SNAP_OFFSET  1552U
@@ -11598,9 +11598,9 @@ static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
      * so it is built in the shared response buffer. That buffer is guarded by
      * gScpiRespMutex (SCPI_ResponseBuf_Take/Give), so the USB and TCP SCPI
      * tasks cannot build into it at the same time; it is held across
-     * SCPI_ResultText, which writes the text out before returning. The two
+     * SCPI_ResultText, which writes the text out before returning. The three
      * snapshots sit in the buffer's upper half, past the longest reply, to
-     * keep ~230 B of structs off the same stack. */
+     * keep ~312 B of structs off the same stack. */
     uint8_t* buf = SCPI_ResponseBuf_Take();
     if (buf == NULL) {
         return SCPI_RES_ERR;

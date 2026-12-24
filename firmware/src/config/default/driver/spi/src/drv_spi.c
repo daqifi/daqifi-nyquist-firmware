@@ -859,23 +859,18 @@ static void lDRV_SPI_StartDMATransfer(DRV_SPI_TRANSFER_OBJ* transferObj)
 }
 /* MISRAC 2012 deviation block end */
 
-static void lDRV_SPI_UpdateTransferSetupAndAssertCS(
-    DRV_SPI_TRANSFER_OBJ* transferObj
-)
+/* DAQiFi addition (#1657): at the start of transferObj, record what it follows
+ * on the bus if its client armed a capture (DRV_SPI_HandoverArm), then make it
+ * the transfer the next one follows. Called before lastClientHandle moves on to
+ * this transfer, so lastClientHandle still names the previous transfer's
+ * client. lastTxByte is the transfer's last transmit byte when its transmit
+ * buffer is at least as long as its receive length, else 0xFF, the dummy byte
+ * the driver and the PLIB clock out. Task or ISR context, wherever a transfer
+ * starts. */
+static void lDRV_SPI_HandoverNote(DRV_SPI_OBJ* const dObj,
+                                  DRV_SPI_CLIENT_OBJ* const clientObj,
+                                  const DRV_SPI_TRANSFER_OBJ* const transferObj)
 {
-    DRV_SPI_OBJ* dObj;
-    DRV_SPI_CLIENT_OBJ* clientObj;
-    DRV_SPI_TRANSFER_SETUP setupRemap;
-
-    /* Get the client object that owns this buffer */
-    clientObj = &((DRV_SPI_CLIENT_OBJ *)gDrvSPIObj[((transferObj->clientHandle & DRV_SPI_INSTANCE_MASK) >> 8)].clientObjPool)
-    [transferObj->clientHandle & DRV_SPI_INDEX_MASK];
-
-    dObj = (DRV_SPI_OBJ*)&gDrvSPIObj[clientObj->drvIndex];
-
-    /* DAQiFi addition (#1657): record what this transfer follows on the bus,
-     * if its client armed a capture, BEFORE lastClientHandle and lastTxByte
-     * move on to this transfer. See DRV_SPI_HandoverArm. */
     if (clientObj->handoverArm)
     {
         clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);
@@ -892,6 +887,24 @@ static void lDRV_SPI_UpdateTransferSetupAndAssertCS(
     {
         dObj->lastTxByte = 0xFFU;
     }
+}
+
+static void lDRV_SPI_UpdateTransferSetupAndAssertCS(
+    DRV_SPI_TRANSFER_OBJ* transferObj
+)
+{
+    DRV_SPI_OBJ* dObj;
+    DRV_SPI_CLIENT_OBJ* clientObj;
+    DRV_SPI_TRANSFER_SETUP setupRemap;
+
+    /* Get the client object that owns this buffer */
+    clientObj = &((DRV_SPI_CLIENT_OBJ *)gDrvSPIObj[((transferObj->clientHandle & DRV_SPI_INSTANCE_MASK) >> 8)].clientObjPool)
+    [transferObj->clientHandle & DRV_SPI_INDEX_MASK];
+
+    dObj = (DRV_SPI_OBJ*)&gDrvSPIObj[clientObj->drvIndex];
+
+    /* DAQiFi addition (#1657): BEFORE lastClientHandle moves on. */
+    lDRV_SPI_HandoverNote(dObj, clientObj, transferObj);
 
     /* Update the PLIB Setup if current request is from a different client or
      * setup has been changed dynamically for the client */

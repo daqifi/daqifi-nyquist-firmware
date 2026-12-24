@@ -345,6 +345,8 @@ BOIF1337_BIN := run_1337_buffer_op_in_flight
 SPIBUS1337_BIN := run_1337_spibus_stats_budget
 # #1657: the SD card-detect poll counters (real functions spliced from drv_sdspi.c)
 DETECT1657_BIN := run_1657_detect_stats
+# #1657: DRV_SPI's handover capture (real functions spliced from drv_spi.c)
+HANDOVER1657_BIN := run_1657_spi_handover
 SCPI_IFACE_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
 # #985: SD_SuspendReasonText() itself -- the function the cascade above calls.
 # Third target on SCPIStorageSD.c and, for the same reason as the two above,
@@ -6124,6 +6126,30 @@ $(SPIBUS1337_BIN): test_1337_spibus_stats_budget.head.c test_1337_spibus_stats_b
 	 $(CC) $(CFLAGS) -Wno-unused-function -I. -o $@ $@.gen.c; \
 	 status=$$?; rm -f $@.gen.c; exit $$status
 
+$(HANDOVER1657_BIN): test_1657_spi_handover.head.c test_1657_spi_handover.tail.c \
+                    test_framework.h ../../firmware/src/config/default/driver/spi/src/drv_spi.c $(RECIPES)
+	@# #1657: the capture helper and the arm/get pair, each from its signature
+	@# through the next column-0 '}'.
+	@sed -n -e '/^static void lDRV_SPI_HandoverNote(DRV_SPI_OBJ\* const dObj,/,/^}/p' \
+	        -e '/^void DRV_SPI_HandoverArm(const DRV_HANDLE handle)[[:space:]]*$$/,/^}/p' \
+	        -e '/^bool DRV_SPI_HandoverGet(const DRV_HANDLE handle, bool\* const prevOther,/,/^}/p' \
+	        ../../firmware/src/config/default/driver/spi/src/drv_spi.c > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 grep -q '^static void lDRV_SPI_HandoverNote' $@.body && \
+	 grep -q '^void DRV_SPI_HandoverArm' $@.body && \
+	 grep -q '^bool DRV_SPI_HandoverGet' $@.body && \
+	 test "$$lines" -ge 30 && test "$$lines" -le 120 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract lDRV_SPI_HandoverNote(), DRV_SPI_HandoverArm()"; \
+	       echo "       and DRV_SPI_HandoverGet() from drv_spi.c: got $$lines lines"; \
+	       echo "       ending in '$$last'. Each range is its signature through the"; \
+	       echo "       next column-0 '}'."; \
+	       rm -f $@.body; exit 1; }; \
+	 cat test_1657_spi_handover.head.c $@.body test_1657_spi_handover.tail.c > $@.gen.c; \
+	 rm -f $@.body; \
+	 $(CC) $(CFLAGS) -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
 $(DETECT1657_BIN): test_1657_detect_stats.head.c test_1657_detect_stats.tail.c \
                   test_framework.h $(SDSPI_DRV_SRC) $(RECIPES) \
                   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
@@ -9944,7 +9970,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
-     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
@@ -9971,6 +9997,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
 	./$(BOIF1337_BIN)
 	./$(SPIBUS1337_BIN)
 	./$(DETECT1657_BIN)
+	./$(HANDOVER1657_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
 	./$(SDGETFRAME_BIN)
@@ -10681,7 +10708,7 @@ clean:
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN) $(WIFI881_DEFS)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
-	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN)
+	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)

@@ -23,16 +23,25 @@ comments stripped:
       DRV_SPI_HandoverArm(dObj->spiDrvHandle), inside the block where its
       exclusive-access request succeeded: before the poll's first transfer,
       and only for a poll that will run.
-  D5  DRV_SPI's lDRV_SPI_UpdateTransferSetupAndAssertCS records the handover
-      (`if (clientObj->handoverArm)`) BEFORE it moves lastTxByte and
-      lastClientHandle on to the transfer being started; recorded after, every
-      poll would read as following itself.
-  D6  The capture sets handoverValid only after both values, and
+  D1k The kinds, site by site: the calls in the poll span pass, in source
+      order, 'R' (R1 nonzero), lDRV_SDSPI_DetectCmdErrorKind(dObj) (CMD10
+      error), 'C' (CID read not started), 0U (CID match), 'C' (mismatch),
+      'C' (CID transfer error). A swapped kind is a wrong diagnosis.
+  D5  DRV_SPI's lDRV_SPI_UpdateTransferSetupAndAssertCS calls
+      lDRV_SPI_HandoverNote(dObj, clientObj, transferObj) BEFORE it moves
+      lastClientHandle on to the transfer being started (recorded after,
+      every poll would read as following itself), and lastTxByte is written
+      only in that helper and at init. test_1657_spi_handover runs the helper.
+  D6  The helper's capture sets handoverValid only after both values, and
       DRV_SPI_HandoverArm clears handoverValid before it sets handoverArm.
-  D7  The 'F' (no reply) kind rests on cmdNoReply, which is cleared right
-      after ncrTries is reloaded for a new frame and set only where ncrTries
-      runs out, before the error state; exactly one of each. Otherwise a
-      transfer error would inherit the previous command's verdict.
+  D7  The kinds rest on three per-command flags. All three are cleared at the
+      top of DRV_SDSPI_CMD_FRAME_PACKET, before its early exits (the aborted
+      transfer refusal and the write-in-doubt resync), so no exit inherits an
+      earlier command's flags; cmdNoReply is set only where ncrTries runs out,
+      before the error state; cmdR1Read only where the response arrives
+      (right before the response-type switch);
+      cmdResyncFail only in lDRV_SDSPI_WriteResyncEnd's failure branch, before
+      its error state. Exactly one set of each.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -107,6 +116,14 @@ def problems(sd, spi):
             out.append('D1: detach at line %d has no %s earlier in its block'
                        % (line, DONE.rstrip('(')))
 
+    # D1k
+    want = ["(uint8_t)'R'", 'lDRV_SDSPI_DetectCmdErrorKind(dObj)', "(uint8_t)'C'",
+            '0U', "(uint8_t)'C'", "(uint8_t)'C'"]
+    got = [re.sub(r'\s+', ' ', g).strip() for g in
+           re.findall(r'lDRV_SDSPI_DetectPollDone\(\s*dObj\s*,\s*(.*?)\)\s*;', span)]
+    if got != want:
+        out.append('D1k: kinds in the poll span are %s, want %s' % (got, want))
+
     # D2
     m = re.search(r'memcmp\s*\([^;]*?\)\s*==\s*0\s*\)', span)
     if not m:
@@ -146,30 +163,45 @@ def problems(sd, spi):
     # D5
     sig = 'static void lDRV_SPI_UpdateTransferSetupAndAssertCS('
     i = p.find(sig)
+    note = 'lDRV_SPI_HandoverNote(dObj, clientObj, transferObj);'
+    hsig = 'static void lDRV_SPI_HandoverNote('
     if i < 0:
         out.append('D5: cannot find %s' % sig)
     else:
         blk = block(p, i)
         f = p[blk[0]:blk[1]]
-        h = f.find('if (clientObj->handoverArm)')
-        t = f.find('dObj->lastTxByte =')
+        h = f.find(note)
         lc = f.find('dObj->lastClientHandle = transferObj->clientHandle;')
-        if h < 0:
-            out.append('D5: the transfer start does not record the handover')
-        elif t < 0 or lc < 0 or not (h < t and h < lc):
-            out.append('D5: the handover must be recorded before lastTxByte and '
-                       'lastClientHandle move on (record %d, lastTxByte %d, '
-                       'lastClientHandle %d)' % (h, t, lc))
-        if h >= 0:
-            hb = block(f, h)
-            cap = f[hb[0]:hb[1]] if hb else ''
-            v = cap.find('clientObj->handoverValid = true;')
-            o1 = cap.find('clientObj->handoverPrevOther =')
-            o2 = cap.find('clientObj->handoverPrevLastTx =')
-            if v < 0 or o1 < 0 or o2 < 0 or not (o1 < v and o2 < v):
-                out.append('D6: handoverValid must be set after both recorded values')
+        if h < 0 or lc < 0 or h > lc or f.count(note) != 1:
+            out.append('D5: the transfer start must call %s once, before '
+                       'lastClientHandle moves on (call %d, lastClientHandle %d)'
+                       % (note, h, lc))
+    k = p.find(hsig)
+    helper = ''
+    if k < 0:
+        out.append('D5: cannot find %s' % hsig)
+    else:
+        hb = block(p, k)
+        helper = p[hb[0]:hb[1]]
+        writes = [mm.start() for mm in re.finditer(r'dObj->lastTxByte\s*=', p)]
+        inside = [w for w in writes if hb[0] <= w < hb[1]]
+        if len(inside) != 2 or len(writes) != 3:
+            out.append('D5: lastTxByte must be written only in the helper (twice) '
+                       'and at init (%d writes, %d in the helper)'
+                       % (len(writes), len(inside)))
 
-    # D6 (arm side)
+    # D6
+    h = helper.find('if (clientObj->handoverArm)')
+    if h < 0:
+        out.append('D6: the helper does not record the handover')
+    else:
+        cb = block(helper, h)
+        cap = helper[cb[0]:cb[1]] if cb else ''
+        v = cap.find('clientObj->handoverValid = true;')
+        o1 = cap.find('clientObj->handoverPrevOther =')
+        o2 = cap.find('clientObj->handoverPrevLastTx =')
+        if v < 0 or o1 < 0 or o2 < 0 or not (o1 < v and o2 < v):
+            out.append('D6: handoverValid must be set after both recorded values')
     j = p.find('void DRV_SPI_HandoverArm(const DRV_HANDLE handle)')
     if j < 0:
         out.append('D6: cannot find DRV_SPI_HandoverArm')
@@ -181,23 +213,41 @@ def problems(sd, spi):
         if cv < 0 or sa < 0 or cv > sa:
             out.append('D6: DRV_SPI_HandoverArm must clear handoverValid before '
                        'setting handoverArm')
+
     # D7
-    clr = 'dObj->ncrTries = DRV_SDSPI_COMMAND_RESPONSE_TRIES;'
-    i = s.find(clr)
-    if i < 0 or not re.match(r'\s*dObj->cmdNoReply\s*=\s*false\s*;', s[i + len(clr):]):
-        out.append('D7: cmdNoReply is not cleared right after ncrTries is reloaded')
+    fp = s.find('case DRV_SDSPI_CMD_FRAME_PACKET:')
+    ab = s.find('DRV_SDSPI_AbortedXferPending(dObj)', fp)
+    top = s[fp:ab] if (fp >= 0 and ab > fp) else ''
+    for flag in ('cmdNoReply', 'cmdR1Read', 'cmdResyncFail'):
+        if not re.search(r'dObj->%s\s*=\s*false\s*;' % flag, top):
+            out.append('D7: %s is not cleared at the top of FRAME_PACKET, before '
+                       'its early exits' % flag)
+        if len(re.findall(r'dObj->%s\s*=\s*true\s*;' % flag, s)) != 1:
+            out.append('D7: %s must be set to true in exactly one place' % flag)
     m7 = re.search(r'if\s*\(\s*dObj->ncrTries\s*==\s*0U\s*\)', s)
-    if not m7:
-        out.append('D7: cannot find the NCR-exhausted branch')
+    br = s[slice(*block(s, m7.end()))] if m7 else ''
+    st = br.find('dObj->cmdNoReply = true;')
+    er = br.find('dObj->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;')
+    if st < 0 or er < 0 or st > er:
+        out.append('D7: the NCR-exhausted branch does not set cmdNoReply before '
+                   'the error state')
+    if not re.search(r'dObj->cmdR1Read\s*=\s*true\s*;\s*'
+                     r'switch\s*\(\s*gDrvSDSPICmdTable\[command\]\.responseType\s*\)', s):
+        out.append('D7: cmdR1Read is not set where the response arrives (right '
+                   'before the response-type switch)')
+    we = s.find('static void lDRV_SDSPI_WriteResyncEnd(')
+    if we < 0:
+        out.append('D7: cannot find lDRV_SDSPI_WriteResyncEnd')
     else:
-        blk = block(s, m7.end())
-        br = s[blk[0]:blk[1]] if blk else ''
-        st = br.find('dObj->cmdNoReply = true;')
-        er = br.find('dObj->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;')
+        wb = block(s, we)
+        w = s[wb[0]:wb[1]]
+        el = re.search(r'\belse\b', w)
+        eb = w[slice(*block(w, el.end()))] if el else ''
+        st = eb.find('dObj->cmdResyncFail = true;')
+        er = eb.find('dObj->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;')
         if st < 0 or er < 0 or st > er:
-            out.append('D7: the NCR-exhausted branch does not set cmdNoReply before the error state')
-    if len(re.findall(r'dObj->cmdNoReply\s*=\s*true\s*;', s)) != 1:
-        out.append('D7: cmdNoReply must be set to true in exactly one place')
+            out.append('D7: the resync failure branch does not set cmdResyncFail '
+                       'before its error state')
     return out
 
 
@@ -210,6 +260,7 @@ def mutants(sd, spi):
         return (name, mut if which == 'sd' else sd, mut if which == 'spi' else spi)
 
     nl = '\n'
+    q = "(uint8_t)'"
     out = [
         m('R1 failure not counted',
           "                    lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'R');" + nl, ''),
@@ -220,61 +271,80 @@ def mutants(sd, spi):
         m('good poll counted as a failure',
           '                    lDRV_SDSPI_DetectPollDone(dObj, 0U);',
           "                    lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');"),
+        m('R1 site records C', "lDRV_SDSPI_DetectPollDone(dObj, " + q + "R');",
+          "lDRV_SDSPI_DetectPollDone(dObj, " + q + "C');"),
+        m('CMD10 error recorded as a constant X',
+          'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));',
+          "lDRV_SDSPI_DetectPollDone(dObj, " + q + "X');"),
         m('arm before the lock is granted',
           '                if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)' + nl +
           '                {' + nl +
-          '                    /* #1657: record what the poll\'s first transfer follows. */' + nl +
+          "                    /* #1657: record what the poll's first transfer follows. */" + nl +
           '                    DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl,
           '                DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl +
           '                if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)' + nl +
           '                {' + nl),
         m('arm removed',
           '                    DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl, ''),
+        m('extra caller outside the span',
+          '        case DRV_SDSPI_CMD_DETECT_IDLE_STATE:' + nl,
+          '        case DRV_SDSPI_CMD_DETECT_IDLE_STATE:' + nl +
+          '            lDRV_SDSPI_DetectPollDone(dObj, 0U);' + nl),
+        # drv_spi
+        m('note called after lastClientHandle moves on',
+          '    lDRV_SPI_HandoverNote(dObj, clientObj, transferObj);' + nl, '', which='spi'),
+        m('handover record removed', '    if (clientObj->handoverArm)' + nl,
+          '    if (false)' + nl, which='spi'),
+        m('valid set before the values',
+          '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl,
+          '        clientObj->handoverValid = true;' + nl +
+          '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl,
+          which='spi'),
+        m('arm sets before it clears',
+          '    clientObj->handoverValid = false;' + nl +
+          '    clientObj->handoverArm = true;' + nl,
+          '    clientObj->handoverArm = true;' + nl +
+          '    clientObj->handoverValid = false;' + nl, which='spi'),
+        m('lastTxByte also written outside the helper',
+          '    dObj->lastClientHandle          = DRV_HANDLE_INVALID;' + nl,
+          '    dObj->lastClientHandle          = DRV_HANDLE_INVALID;' + nl +
+          '    dObj->lastTxByte = 0U;' + nl, which='spi'),
+        # flags
+        m('no-reply flag not cleared at frame start',
+          '            dObj->cmdNoReply = false;' + nl, ''),
+        m('R1-read flag not cleared at frame start',
+          '            dObj->cmdR1Read = false;' + nl, ''),
+        m('resync flag not cleared at frame start',
+          '            dObj->cmdResyncFail = false;' + nl, ''),
+        m('no-reply flag never set',
+          '                        dObj->cmdNoReply = true;    /* #1657 */' + nl, ''),
+        m('no-reply flag set on every R1 byte',
+          '                    dObj->ncrTries--;' + nl,
+          '                    dObj->ncrTries--;' + nl +
+          '                    dObj->cmdNoReply = true;' + nl),
+        m('R1-read flag never set',
+          '                dObj->cmdR1Read = true;     /* #1657 */' + nl, ''),
+        m('resync flag never set',
+          '        dObj->cmdResyncFail = true;     /* #1657 */' + nl, ''),
     ]
-    # each CID-path call (there are three 'C' sites); dropping any one must fail
+    # clears moved below the early exits (after the write-in-doubt branch)
+    clears = ('            /* #1657: a new attempt at this command; see drv_sdspi_local.h. */' + nl +
+              '            dObj->cmdNoReply = false;' + nl +
+              '            dObj->cmdR1Read = false;' + nl +
+              '            dObj->cmdResyncFail = false;' + nl + nl)
+    assert sd.count(clears) == 1, 'mutant anchor: clears'
+    moved = sd.replace(clears, '')
+    anchor = nl + '            dObj->cmdRespTmrFlag = false;' + nl
+    assert moved.count(anchor) == 1
+    out.append(('flags cleared after the early exits',
+                moved.replace(anchor, nl + clears + anchor[1:]), spi))
+    # each CID-path call (three 'C' sites); dropping any one must fail
     c_call = "lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');"
     start = sd.find(SPAN_START)
     idx = [mm.start() for mm in re.finditer(re.escape(c_call), sd) if mm.start() > start]
     for k, pos in enumerate(idx):
         out.append(('CID failure %d not counted' % (k + 1),
                     sd[:pos] + sd[pos + len(c_call):], spi))
-    # an extra caller outside the span
-    out.append(m('extra caller outside the span',
-                 '        case DRV_SDSPI_CMD_DETECT_IDLE_STATE:' + nl,
-                 '        case DRV_SDSPI_CMD_DETECT_IDLE_STATE:' + nl +
-                 '            lDRV_SDSPI_DetectPollDone(dObj, 0U);' + nl))
-    # drv_spi: record moved after the bookkeeping
-    rec = ('    if (clientObj->handoverArm)' + nl + '    {' + nl +
-           '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl +
-           '        clientObj->handoverPrevLastTx = dObj->lastTxByte;' + nl +
-           '        clientObj->handoverArm = false;' + nl +
-           '        clientObj->handoverValid = true;' + nl + '    }' + nl)
-    i = spi.find(rec)
-    assert i >= 0, 'mutant anchor: handover record block'
-    moved = spi[:i] + spi[i + len(rec):]
-    anchor = '    /* Assert chip select if configured (#1255: never for a no-CS transfer) */'
-    assert moved.count(anchor) == 1
-    moved = moved.replace(anchor, rec + anchor)
-    out.append(('handover recorded after lastClientHandle moves on', sd, moved))
-    out.append(m('handover record removed', rec, '', which='spi'))
-    out.append(m('valid set before the values',
-                 '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl,
-                 '        clientObj->handoverValid = true;' + nl +
-                 '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl,
-                 which='spi'))
-    out.append(m('arm sets before it clears',
-                 '    clientObj->handoverValid = false;' + nl +
-                 '    clientObj->handoverArm = true;' + nl,
-                 '    clientObj->handoverArm = true;' + nl +
-                 '    clientObj->handoverValid = false;' + nl, which='spi'))
-    out.append(m('no-reply flag never cleared',
-                 '            dObj->cmdNoReply = false;   /* #1657 */' + nl, ''))
-    out.append(m('no-reply flag never set',
-                 '                        dObj->cmdNoReply = true;    /* #1657 */' + nl, ''))
-    out.append(m('no-reply flag set on every R1 byte',
-                 '                    dObj->ncrTries--;' + nl,
-                 '                    dObj->ncrTries--;' + nl +
-                 '                    dObj->cmdNoReply = true;' + nl))
     return out
 
 
@@ -304,7 +374,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1657_detect_wiring: D1-D7 OK')
+        print('check_1657_detect_wiring: D1-D7 OK (with D1k)')
     return 1 if out else 0
 
 
