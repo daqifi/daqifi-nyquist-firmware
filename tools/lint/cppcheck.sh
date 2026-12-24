@@ -4,7 +4,8 @@
 # and by CI to gate PRs against new findings.
 #
 # Excludes third-party trees that we don't own:
-#   - firmware/src/third_party (FreeRTOS, zlib, Ryu)
+#   - firmware/src/third_party (FreeRTOS, zlib, Ryu, and wolfSSL's sources,
+#     which are no longer built since #1672)
 #   - firmware/src/libraries (scpi, microrl)
 #   - firmware/src/config -- MOSTLY Harmony-generated, but it also holds
 #     hand-edited sub-trees; those outside ANALYSED_CONFIG below are

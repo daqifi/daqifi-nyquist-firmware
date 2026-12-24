@@ -85,7 +85,7 @@ The build must complete with **zero warnings** (`-Werror` promotes all warnings 
 
 ## After Upgrading Compilers or Libraries
 
-1. Remove patches #1, #3, and #4
+1. Remove patches #1 and #3 (#4 is already retired)
 2. Attempt a clean `-O3 -Werror` build
 3. If it passes, delete this document's entries for the resolved patches
 4. If new warnings appear, investigate whether they are true bugs or new false positives, and apply targeted fixes following the same pattern (minimal, documented, with "reevaluate after upgrade" notes)

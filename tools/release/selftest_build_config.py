@@ -161,7 +161,7 @@ CASES = [
     (1, 'inert-opt', INERT_OPT,
      '#791: overriding=true with an EMPTY C32 value -> file builds at -O0'),
     (0, 'explicit-opt', EXPLICIT_OPT,
-     'an override with a real value (-O3, as tfm.c has) is legitimate'),
+     'an override with a real value (-O3, as tfm.c had) is legitimate'),
     (0, 'inactive-opt', INACTIVE_OPT,
      'overriding=false emits nothing -> must not fire on ordinary items'),
     (0, 'cpp-only-empty', CPP_ONLY_EMPTY,
