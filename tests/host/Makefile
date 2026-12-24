@@ -343,6 +343,10 @@ BOIF1337_BIN := run_1337_buffer_op_in_flight
 # number at 10 digits, both rings full) and requires it to be exactly
 # SPIBUS_STATS_MAX_LEN - 1 characters, so the budget cannot go stale.
 SPIBUS1337_BIN := run_1337_spibus_stats_budget
+# #1657: the SD card-detect poll counters (real functions spliced from drv_sdspi.c)
+DETECT1657_BIN := run_1657_detect_stats
+# #1657: DRV_SPI's handover capture (real functions spliced from drv_spi.c)
+HANDOVER1657_BIN := run_1657_spi_handover
 SCPI_IFACE_SRC := ../../firmware/src/services/SCPI/SCPIInterface.c
 # #985: SD_SuspendReasonText() itself -- the function the cascade above calls.
 # Third target on SCPIStorageSD.c and, for the same reason as the two above,
@@ -2649,6 +2653,17 @@ check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/H
 	@python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c >/dev/null \
 	  || { python3 check_1556_low_battery_closes_sd.py --self-test ../../firmware/src/HAL/Power/PowerApi.c; exit 1; }
 	@python3 check_1556_low_battery_closes_sd.py ../../firmware/src/HAL/Power/PowerApi.c
+
+.PHONY: check-1657-detect-wiring
+# #1657: every attached-card detect poll path counts its outcome, and DRV_SPI
+# records the handover before its bookkeeping moves on. The counting itself is
+# driven for real by $(DETECT1657_BIN).
+check-1657-detect-wiring: check_1657_detect_wiring.py $(SDSPI_DRV_SRC) \
+                          ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi_driver_interface.c \
+                          ../../firmware/src/config/default/driver/spi/src/drv_spi.c
+	@python3 check_1657_detect_wiring.py --self-test >/dev/null \
+	  || { python3 check_1657_detect_wiring.py --self-test; exit 1; }
+	@python3 check_1657_detect_wiring.py
 
 .PHONY: check-1602-init-fault-wiring
 # #1602: MainState's INIT case calls the failed-init escalation before it
@@ -6088,26 +6103,86 @@ $(INSP1368_BIN): test_1368_inspector_real.c test_framework.h $(INSP1368_GEN) \
 # re-triggers this; the head/tail files are prerequisites so an edit to the
 # assertions does too.
 $(SPIBUS1337_BIN): test_1337_spibus_stats_budget.head.c test_1337_spibus_stats_budget.tail.c \
+                  ../../firmware/src/services/SCPI/ScpiBoundedWrite.h \
                    test_framework.h $(SCPI_IFACE_SRC) $(RECIPES) \
                    ../../firmware/src/config/default/driver/spi/drv_spi.h \
-                   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h
-	@grep -h '^#define \(WDRV_WINC_SPI_EXH_RING_LEN\|DRV_SPI_LONG_HOLD_RING_LEN\) ' \
+                   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h \
+                   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
+	@grep -h '^#define \(WDRV_WINC_SPI_EXH_RING_LEN\|DRV_SPI_LONG_HOLD_RING_LEN\|DRV_SDSPI_DETECT_RING_LEN\) ' \
 	   ../../firmware/src/config/default/driver/spi/drv_spi.h \
-	   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h > $@.rings; \
-	 test `wc -l < $@.rings` -eq 2 \
-	  || { echo "ERROR: expected the two ring-length #defines in the driver headers"; \
+	   ../../firmware/src/config/default/driver/winc/include/dev/wdrv_winc_spi.h \
+	   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h > $@.rings; \
+	 test `wc -l < $@.rings` -eq 3 \
+	  || { echo "ERROR: expected the three ring-length #defines in the driver headers"; \
 	       rm -f $@.rings; exit 1; }; \
-	 sed -n '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' $(SCPI_IFACE_SRC) > $@.body; \
+	 sed -n -e '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' \
+	        -e '/^static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t \* context)/,/^}/p' \
+	        $(SCPI_IFACE_SRC) > $@.body; \
 	 lines=`wc -l < $@.body | tr -d ' '`; \
 	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
-	 grep -q '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body && \
-	 test "$$lines" -ge 60 && test "$$lines" -le 250 && test "$$last" = "}" \
-	  || { echo "ERROR: could not extract the SPIBus:STATs? budget block and handler"; \
+	 grep -q '^static scpi_result_t SpiBusSdDetectStatsGet' $@.body && \
+	 test `grep -c '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body` -eq 1 && \
+	 test "$$lines" -ge 120 && test "$$lines" -le 330 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract the SPIBus:STATs? budget blocks, the #1657"; \
+	       echo "       SD view (SpiBusSdDetectStatsGet) and the handler"; \
 	       echo "       from $(SCPI_IFACE_SRC): got $$lines lines ending in '$$last'."; \
 	       rm -f $@.rings $@.body; exit 1; }; \
 	 cat $@.rings test_1337_spibus_stats_budget.head.c $@.body test_1337_spibus_stats_budget.tail.c > $@.gen.c; \
 	 rm -f $@.rings $@.body; \
 	 $(CC) $(CFLAGS) -Wno-unused-function -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
+$(HANDOVER1657_BIN): test_1657_spi_handover.head.c test_1657_spi_handover.tail.c \
+                    test_framework.h ../../firmware/src/config/default/driver/spi/src/drv_spi.c $(RECIPES)
+	@# #1657: the capture helper and the arm/get pair, each from its signature
+	@# through the next column-0 '}'.
+	@sed -n -e '/^static void lDRV_SPI_HandoverNote(DRV_SPI_OBJ\* const dObj,/,/^}/p' \
+	        -e '/^void DRV_SPI_HandoverArm(const DRV_HANDLE handle)[[:space:]]*$$/,/^}/p' \
+	        -e '/^bool DRV_SPI_HandoverGet(const DRV_HANDLE handle, bool\* const prevOther,/,/^}/p' \
+	        ../../firmware/src/config/default/driver/spi/src/drv_spi.c > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 grep -q '^static void lDRV_SPI_HandoverNote' $@.body && \
+	 grep -q '^void DRV_SPI_HandoverArm' $@.body && \
+	 grep -q '^bool DRV_SPI_HandoverGet' $@.body && \
+	 test "$$lines" -ge 30 && test "$$lines" -le 120 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract lDRV_SPI_HandoverNote(), DRV_SPI_HandoverArm()"; \
+	       echo "       and DRV_SPI_HandoverGet() from drv_spi.c: got $$lines lines"; \
+	       echo "       ending in '$$last'. Each range is its signature through the"; \
+	       echo "       next column-0 '}'."; \
+	       rm -f $@.body; exit 1; }; \
+	 cat test_1657_spi_handover.head.c $@.body test_1657_spi_handover.tail.c > $@.gen.c; \
+	 rm -f $@.body; \
+	 $(CC) $(CFLAGS) -I. -o $@ $@.gen.c; \
+	 status=$$?; rm -f $@.gen.c; exit $$status
+
+$(DETECT1657_BIN): test_1657_detect_stats.head.c test_1657_detect_stats.tail.c \
+                  test_framework.h $(SDSPI_DRV_SRC) $(RECIPES) \
+                  ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
+	@# #1657: the two poll helpers and the getter, each from its signature
+	@# through the next column-0 '}', plus the real ring-length #define.
+	@grep -h '^#define DRV_SDSPI_DETECT_RING_LEN ' \
+	   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h > $@.ring; \
+	 sed -n -e '/^static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ\* const dObj, uint8_t kind)[[:space:]]*$$/,/^}/p' \
+	        -e '/^static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ\* const dObj)[[:space:]]*$$/,/^}/p' \
+	        -e '/^void DRV_SDSPI_GetDetectStats(SYS_MODULE_OBJ object, DRV_SDSPI_DETECT_STATS\* stats)[[:space:]]*$$/,/^}/p' \
+	        $(SDSPI_DRV_SRC) > $@.body; \
+	 lines=`wc -l < $@.body | tr -d ' '`; \
+	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
+	 test `wc -l < $@.ring` -eq 1 && \
+	 grep -q '^static void lDRV_SDSPI_DetectPollDone' $@.body && \
+	 grep -q '^static uint8_t lDRV_SDSPI_DetectCmdErrorKind' $@.body && \
+	 grep -q '^void DRV_SDSPI_GetDetectStats' $@.body && \
+	 test "$$lines" -ge 60 && test "$$lines" -le 200 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract lDRV_SDSPI_DetectPollDone(),"; \
+	       echo "       lDRV_SDSPI_DetectCmdErrorKind() and DRV_SDSPI_GetDetectStats()"; \
+	       echo "       (or DRV_SDSPI_DETECT_RING_LEN) from the SD driver: got $$lines"; \
+	       echo "       lines ending in '$$last'. Each range is its signature through"; \
+	       echo "       the next column-0 '}'."; \
+	       rm -f $@.ring $@.body; exit 1; }; \
+	 cat $@.ring test_1657_detect_stats.head.c $@.body test_1657_detect_stats.tail.c > $@.gen.c; \
+	 rm -f $@.ring $@.body; \
+	 $(CC) $(CFLAGS) -I. -o $@ $@.gen.c; \
 	 status=$$?; rm -f $@.gen.c; exit $$status
 
 $(BOIF1337_BIN): test_1337_buffer_op_in_flight.head.c test_1337_buffer_op_in_flight.tail.c \
@@ -9901,7 +9976,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
-     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
@@ -9927,6 +10002,8 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
 	./$(SDWRITE_BIN)
 	./$(BOIF1337_BIN)
 	./$(SPIBUS1337_BIN)
+	./$(DETECT1657_BIN)
+	./$(HANDOVER1657_BIN)
 	./$(ARMREFUSE_BIN)
 	./$(ARMEXIT_BIN)
 	./$(SDGETFRAME_BIN)
@@ -10637,7 +10714,7 @@ clean:
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN) $(WIFI881_DEFS)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
-	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN)
+	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)

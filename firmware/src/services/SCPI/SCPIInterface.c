@@ -11549,8 +11549,123 @@ _Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
 _Static_assert((SPIBUS_STATS_SNAP_OFFSET % 8U) == 0U,
                "SPIBus:STATs? snapshots must start 8-byte aligned (the buffer is)");
 
+/* #1657: SYSTem:DIAGnostic:SPIBus:STATs? 1 -- the SD card-detect poll counters
+ * alone. A damaged command on the shared bus turns the once-a-second CMD10
+ * poll into a false "card removed"; these say whether that happens and what
+ * the bus did just before (DRV_SDSPI_DETECT_STATS documents every field).
+ * They are a view of their own, not appended to the default reply: appended
+ * there they took its worst case to 1549 B, more than the smallest WiFi write
+ * ring (STREAMING_WIFI_MIN, 1400 B) can ever hold, and each TCP write is all
+ * or nothing. Longest reply, every number at its widest (10 digits):
+ *   SdDetPolls= 21  ,SdDetFails= 22  ,SdDetFailR1= 23
+ *   ,SdDetFailNoReply= 28  ,SdDetFailCmd= 24  ,SdDetFailCid= 24
+ *   ,SdDetFailReleased= 29
+ *   ,SdDetPollsAfterOther= 32  ,SdDetFailsAfterOther= 32
+ *   ,SdDetPollsLastBit0= 30  ,SdDetFailsLastBit0= 30
+ *   ,SdDetPollsUncaptured= 32  ,SdCsTrailTimeouts= 29              356
+ *   ,SdDetLast= 11 + 8 x "K/HH" (4) + 7 ';'                         50
+ *   ,SdWrAbortR1= 13 + 8 x "HH" (2) + 7 ';'                         36
+ *   NUL                                                              1
+ * = 443. Recompute this if a field is added;
+ * tests/host/test_1337_spibus_stats_budget renders the worst case and requires
+ * exactly this length. Built in the shared response buffer like the default
+ * reply, with the snapshot at SPIBUS_STATS_SNAP_OFFSET. */
+#define SPIBUS_SDDET_MAX_LEN      443U
+_Static_assert(SPIBUS_SDDET_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
+               "SPIBus:STATs? 1 reply overlaps its snapshot");
+_Static_assert(SPIBUS_STATS_SNAP_OFFSET + sizeof(DRV_SDSPI_DETECT_STATS)
+               <= SCPI_RESPONSE_BUF_SIZE,
+               "SPIBus:STATs? 1 snapshot does not fit the shared buffer");
+
+static scpi_result_t SpiBusSdDetectStatsGet(scpi_t * context)
+{
+    uint8_t* buf = SCPI_ResponseBuf_Take();
+    if (buf == NULL) {
+        return SCPI_RES_ERR;
+    }
+    char* out = (char*)buf;
+    DRV_SDSPI_DETECT_STATS* ds =
+            (DRV_SDSPI_DETECT_STATS*)(void*)(buf + SPIBUS_STATS_SNAP_OFFSET);
+    DRV_SDSPI_GetDetectStats(DRV_SDSPI_INDEX_0, ds);
+
+    /* Each append is bounded by the space left, and an over-length reply is an
+     * error, never a cut-off one. */
+    const size_t cap = SPIBUS_STATS_SNAP_OFFSET;
+    size_t len;
+    uint32_t i;
+    int n = snprintf(out, cap,
+                     "SdDetPolls=%lu,SdDetFails=%lu,SdDetFailR1=%lu,SdDetFailNoReply=%lu,"
+                     "SdDetFailCmd=%lu,SdDetFailCid=%lu,SdDetFailReleased=%lu,"
+                     "SdDetPollsAfterOther=%lu,"
+                     "SdDetFailsAfterOther=%lu,SdDetPollsLastBit0=%lu,"
+                     "SdDetFailsLastBit0=%lu,SdDetPollsUncaptured=%lu,"
+                     "SdCsTrailTimeouts=%lu,SdDetLast=",
+                     (unsigned long)ds->polls, (unsigned long)ds->fails,
+                     (unsigned long)ds->failR1, (unsigned long)ds->failNoReply,
+                     (unsigned long)ds->failCmd, (unsigned long)ds->failCid,
+                     (unsigned long)ds->failReleased,
+                     (unsigned long)ds->pollsAfterOther,
+                     (unsigned long)ds->failsAfterOther,
+                     (unsigned long)ds->pollsLastBit0,
+                     (unsigned long)ds->failsLastBit0,
+                     (unsigned long)ds->pollsUncaptured,
+                     (unsigned long)ds->csTrailTimeouts);
+    len = (n < 0) ? cap : (size_t)n;
+    for (i = 0; (i < ds->ringCount) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%c/%02X" : ";%c/%02X",
+                     (char)ds->ringKind[i], (unsigned)ds->ringR1[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len < cap) {
+        n = snprintf(out + len, cap - len, ",SdWrAbortR1=");
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    for (i = 0; (i < ds->wrR1Count) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%02X" : ";%02X",
+                     (unsigned)ds->wrR1[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len >= cap) {
+        SCPI_ResponseBuf_Give();
+        LOG_E("SPIBus:STATs? 1 reply over %u B; SPIBUS_SDDET_MAX_LEN is stale",
+              (unsigned)cap);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    /* A reply is several transport writes (the ',' delimiter, each quote, the
+     * body; libscpi writes the line ending after this returns), and over TCP
+     * each is all or nothing: behind a full ring one can be refused whole, so
+     * the client may read "" or an unterminated value (#1689). A short write
+     * is logged. It is not pushed as an SCPI error: over TCP an error is
+     * echoed as a line of its own, which after a part-written reply would be
+     * read as the reply to the next query. */
+    const size_t want = strlen(out) + 2U + ((context->output_count > 0) ? 1U : 0U);
+    const size_t got = SCPI_ResultText(context, out);
+    SCPI_ResponseBuf_Give();
+    if (ScpiBoundedWrite_IsShort(got, want)) {
+        LOG_E("SPIBus:STATs? 1 reply cut short: %u of %u B written (#1689)",
+              (unsigned)got, (unsigned)want);
+    }
+    return SCPI_RES_OK;
+}
+
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {
+    /* #1657: an optional view. Absent or 0 is the default reply below, as it
+     * always was; 1 is the SD card-detect poll counters alone. The contract
+     * for an optional integer is at SCPI_OptionalParamInt32 (SCPIInterface.h). */
+    int32_t view = 0;
+    if (SCPI_OptionalParamInt32(context, &view) == SCPI_OPT_BAD) {
+        return SCPI_RES_ERR;
+    }
+    if (view == 1) {
+        return SpiBusSdDetectStatsGet(context);
+    }
+    if (view != 0) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+
     extern void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
                                           uint32_t *lockFail, uint32_t *queueFull);
     extern uint32_t nm_spi_rsp_state_errors(void);   /* nmspi.h; #1262 */
@@ -12140,7 +12255,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:CRC", .callback = SCPI_StorageSDCrcStart, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:STORage:SD:CRC?", .callback = SCPI_StorageSDCrcGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STORage:SD:LISt?", .callback = SCPI_StorageSDListDir, .tag = SCPI_MAXP(1),},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:MISOFight?", .callback = SCPI_DiagSpiBusMisoFightGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
