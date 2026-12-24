@@ -67,8 +67,48 @@ fi
 say "Building release for FIRMWARE_REVISION $VER"
 
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+# The commit the hex is cut from: the tag must go HERE, not on a main that has
+# moved on since, or the tagged source will not rebuild to the attached hex.
+SRC_SHA="$(git rev-parse HEAD)"
+# ...and only if the tree is clean: a hex built from tracked changes is not
+# reproducible from SRC_SHA, so there would be no commit to tag.
+SRC_DIRTY="$(git status --porcelain --untracked-files=no)"
 [ "$BRANCH" = "main" ] || echo "WARNING: not on main (on '$BRANCH') — releases are normally cut from main."
-[ -z "$(git status --porcelain --untracked-files=no)" ] || echo "WARNING: working tree has tracked changes; configurations.xml will be restored to its pre-run state at the end."
+ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
+ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
+
+# --- preflight refusals, all BEFORE the linker flip and the build ---
+# Each one fails closed: a cut that could replace a validated hex, tag the
+# wrong source, or name assets for a version already released never starts.
+[ -z "$SRC_DIRTY" ] || die "the tree has tracked changes, so no commit rebuilds to this hex and there is no commit to tag. Commit or discard them, then cut from a clean tree:
+${SRC_DIRTY}"
+for a in "$ASSET_HEX" "$ASSET_ZIP"; do
+  [ ! -e "$a" ] || die "$a already exists here. It may be a validated cut's asset, and a new cut must never replace it under the same name: move it aside first."
+done
+# A published v<VER> has a tag; cutting again for it would attach a different
+# hex to a version customers may already have.
+set +e
+git ls-remote --exit-code --tags origin "refs/tags/v${VER}" >/dev/null 2>&1
+rc=$?
+set -e
+case $rc in
+  0) die "tag v${VER} already exists on origin: that version is released. Bump FIRMWARE_REVISION (via PR) before cutting." ;;
+  2) ;;   # no such tag
+  *) die "could not ask origin whether tag v${VER} exists (git ls-remote exit $rc); refusing rather than guessing." ;;
+esac
+# A DRAFT release has no tag yet, but its assets are a cut someone made; the
+# create command this script prints would fail against it, and replacing its
+# assets is a decision, not a side effect of re-running the cut.
+command -v gh >/dev/null 2>&1 || die "gh is not installed, so whether a v${VER} release (or draft) exists cannot be checked."
+set +e
+gh_out="$(gh release view "v${VER}" --repo daqifi/daqifi-nyquist-firmware --json isDraft --jq .isDraft 2>&1)"
+rc=$?
+set -e
+if [ $rc -eq 0 ]; then
+  die "a v${VER} release already exists (draft: ${gh_out}). Delete the draft deliberately if this cut is to replace it, or bump FIRMWARE_REVISION."
+elif ! printf '%s' "$gh_out" | grep -q 'release not found'; then
+  die "could not ask GitHub whether a v${VER} release exists (gh: ${gh_out}); refusing rather than guessing."
+fi
 
 # Unique per-run temp files (safe under concurrent runs / multiple clones).
 BACKUP_CFG="$(mktemp -t cut_release_cfg.XXXXXX)"
@@ -318,8 +358,6 @@ PY
 
 # --- 5. package assets ---
 say "Packaging assets"
-ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
-ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
 cp "$HEX" "$ASSET_HEX"
 rm -f "$ASSET_ZIP"; zip -j "$ASSET_ZIP" "$ASSET_HEX" >/dev/null
 echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
@@ -337,14 +375,15 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
   2. Publish (irreversible — review first). PICK ONE; they are not
      interchangeable, and the flags are what decide who gets this build:
 
-     (a) FULL release — the in-app updater WILL offer it to customers:
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target main \\
+     (a) FULL release — the in-app updater WILL offer it to customers
+         (--target is the commit this hex was cut from, never a moved main):
+       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
          --title "v${VER} — <headline>" \\
          --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md --latest \\
          "${ASSET_HEX}" "${ASSET_ZIP}"
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
-       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target release/v${VER} \\
+       gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
          --prerelease \\
          --title "v${VER} (pre-release) — <headline>" \\
          --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md \\
@@ -352,9 +391,10 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
      Note --prerelease and --latest are mutually exclusive in intent: the
      updater picks the newest non-draft, NON-prerelease release carrying a
-     .hex, so omitting --prerelease on a soak build silently ships it. Form
-     (a) also targets main, which requires the version bump to have merged
-     there; a soak tag usually targets its release branch (see #906).
+     .hex, so omitting --prerelease on a soak build silently ships it. Both
+     forms target ${SRC_SHA}, the commit this hex was cut from, never a
+     branch name: main or release/v${VER} can move, and a tag on a later
+     commit would not rebuild to the attached .hex (see #906).
 
   3. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
      release that HAS a .hex asset):
