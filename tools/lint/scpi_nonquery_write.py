@@ -30,7 +30,7 @@ END in `?` (libscpi's rule, utils.c:522; fixed in round 8, so an optional
 `[?]` suffix is a non-query), it follows the registered callback through a textual call graph over our
 sources AND libscpi's, and reports a callback that reaches a response-stream
 write -- `scpi_printf`, `SCPI_Result*`, `SCPI_Write*`, `UsbCdc_WriteToBuffer`
-(the USB response queue; called, OR named without
+or `UsbCdc_WriteStreamToBuffer` (the USB response queue; called, OR named without
 a call, since a sink whose address is taken is a sink that will be called), or
 a `->write(...)` transport call. Where it meets an indirection it does not
 recognise, it tries to refuse rather than skip (best effort, see below).
@@ -299,7 +299,9 @@ _ONE_LITERAL = re.compile(r'"([^"]*)"')
 # `fp = SCPI_ResultInt32; fp(context, 7);` and `Runner(context,
 # SCPI_ResultText)` name the sink without a `(` after it, and a sink whose
 # address is taken is a sink that will be called (round 3).
-_SINK_NAMES = r"(?:SCPI_Result\w*|SCPI_Write\w*|scpi_printf|UsbCdc_WriteToBuffer)"
+# UsbCdc_WriteStreamToBuffer (fw#1643): the stream's own entry to the same
+# USB queue, split out of UsbCdc_WriteToBuffer so only it is measured.
+_SINK_NAMES = r"(?:SCPI_Result\w*|SCPI_Write\w*|scpi_printf|UsbCdc_WriteToBuffer|UsbCdc_WriteStreamToBuffer)"
 _SINK = re.compile(r"\b" + _SINK_NAMES + r"\b|(?:->|\.)\s*write\s*\(")
 _SINK_NAME = re.compile(_SINK_NAMES + r"\Z")
 

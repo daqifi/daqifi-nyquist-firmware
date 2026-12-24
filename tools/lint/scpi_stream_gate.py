@@ -151,6 +151,11 @@ EXEMPT = {
     # section and ages it with the tick count. No SD/SPI access.
     "sd_card_manager_GetSessionFree":
         "services/sd_card_services/sd_card_manager.c",
+    # #1621 (fw#1643 r1): zeroes the ring metrics and bumps a reset epoch in
+    # one critical section, stamping the tick. No mutex: the SD task adopts
+    # the epoch under its own wMutex at its next add or drain.
+    "sd_card_manager_ResetRingMetrics":
+        "services/sd_card_services/sd_card_manager.c",
 }
 # xTaskGetTickCount (#1167): a read of the RTOS tick, no I/O and no blocking.
 EXEMPT_BODY_CALLS = frozenset(("taskENTER_CRITICAL", "taskEXIT_CRITICAL",
