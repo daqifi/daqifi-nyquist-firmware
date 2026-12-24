@@ -2164,7 +2164,9 @@ typedef size_t (*StreamWriteFn)(const char* buf, size_t len);
 #define STREAM_WRITE_TIMEOUT_MS 10000  // 10s — assume interface dead
 
 static size_t Streaming_UsbWrite(const char* buf, size_t len) {
-    return UsbCdc_WriteToBuffer(NULL, buf, len);
+    /* #1641: the stream's own entry point, the only USB write that feeds
+     * UsbRingMinFreeBytes. Same all-or-nothing, non-blocking contract. */
+    return UsbCdc_WriteStreamToBuffer(buf, len);
 }
 
 /* #1425: may the encoder wait for room in the USB ring? Only when USB is the

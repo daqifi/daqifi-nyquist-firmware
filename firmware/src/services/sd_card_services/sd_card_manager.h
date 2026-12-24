@@ -1050,6 +1050,13 @@ bool sd_card_manager_StreamingLogClosePending(void);
         uint32_t writeErrors;         /**< disk_write returned error */
         uint32_t writeMaxLatencyMs;   /**< Worst-case single write latency */
         uint32_t writeAlignedCopies;  /**< Writes needing aligned buffer copy */
+        /* #1621: the SD circular ring, measured where it fills and drains, so
+         * "did a card stall outlast the ring" is read, not inferred. */
+        uint32_t ringFillMaxBytes;    /**< Most bytes the ring held (producer side, incl. a refused add) */
+        uint32_t ringMinFreeBytes;    /**< Ring free space at that high-water mark */
+        uint32_t ringDrainWaitMaxMs;  /**< Longest gap between drains while a full sector was
+                                           buffered: spans f_write + f_sync + a split's close/open +
+                                           scheduling, unlike writeMaxLatencyMs (one disk_write) */
     } sd_card_write_metrics_t;
 
     /**
@@ -1071,6 +1078,26 @@ bool sd_card_manager_StreamingLogClosePending(void);
      * @brief Reset SD write metrics (for session start / ClearStats).
      */
     void sd_card_manager_ResetWriteMetrics(void);
+
+    /**
+     * @brief Zero the three SD ring metrics and restart the drain-gap stamp
+     *        (#1621). A critical section only, no mutex: STATS:CLEar calls it
+     *        mid-stream. The SD task adopts the reset under wMutex at its next
+     *        add or drain. Also called at each session arm (START, THR,
+     *        WIFI:FINd) after the re-partition, once the previous session has
+     *        stopped.
+     */
+    void sd_card_manager_ResetRingMetrics(void);
+
+    /**
+     * @brief Stop recording the SD ring metrics until the next
+     *        sd_card_manager_ResetRingMetrics (a session arm or STATS:CLEar)
+     *        (fw#1643). SD:BENCHmark calls it, so a benchmark after STOP, and
+     *        the drain of its data after it returns, leave the finished
+     *        session's values alone. Critical section only. Does not clear
+     *        the values.
+     */
+    void sd_card_manager_PauseRingMetrics(void);
 
     /**
      * @brief #1167: the card's free space as last read during an SD session,
