@@ -51,8 +51,9 @@ release-named `.hex`/`.zip` already at the repo root, a `v<VERSION>` tag in the
 published repository, an existing `v<VERSION>` release, draft included, and a
 `gh` account without push access (which cannot see drafts). After the build it
 refuses again if `HEAD` moved, a tracked file changed, an untracked file
-appeared under `firmware/`, or `configurations.xml` was edited at any point
-other than the script's own linker flip, and it never overwrites an asset that appeared during the build. It cannot tell that a clean checkout is the wrong commit. If
+appeared under `firmware/`, or `configurations.xml` was edited after the linker
+flip (the flip itself is written from the checked, committed copy, so an earlier
+edit is overwritten rather than built in), and it never overwrites an asset that appeared during the build. It cannot tell that a clean checkout is the wrong commit. If
 those assets already exist, compare `sha256sum daqifi-nyquist-firmware-<VERSION>.hex`
 with the **Published hex sha256** line in `main`'s copy of the notes; if it matches, you already have
 the validated asset and there is nothing to cut.
@@ -77,11 +78,11 @@ This:
    build).
 
 ### 5. Publish (irreversible)
-`cut_release.sh` prints three steps; run them from the checkout the cut was made in.
+`cut_release.sh` prints the publish as ONE command chain; run it from the checkout the cut was made in. Each step runs only if the one before it succeeded, so a failed check can never be followed by a tag or a release.
 
-1. **Verify, immediately before publishing:** `cut_release.sh --verify-publish <RELEASE_COMMIT>`. Publish only if it prints `OK`. It writes `main`'s copy of the notes, the final merged text, to `../notes-v<VERSION>.md`, read from the published repository at one pinned commit; a checkout of the release commit carries an earlier draft. Every remote lookup goes through `gh` pinned to `github.com`, never through git, whose `origin` may be a fork and whose `url.<x>.insteadOf` can rewrite even a literal URL. It checks that the four header lines are each present exactly once, that **Release commit** is the cut's SHA and **Published hex sha256** is the `.hex`'s, that the `.zip` holds exactly that `.hex`, and that no `v<VERSION>` release (draft included) or `v<VERSION>` tag on another commit exists. Anything else stops it: the asset is not known to be the validated one.
-2. **Create the tag on the cut's commit** through GitHub's refs API. `<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. GitHub refuses to create a ref that already exists, so a `v<VERSION>` tag on another commit that appeared after step 1 stops here; `--target` cannot protect against it, because GitHub ignores `--target` for an existing tag. If step 1 reported that the tag already points at this commit, skip this step.
-3. **Publish against that tag, only if step 2 succeeded** (the `&&` below), with `--verify-tag`, so `gh` never creates a tag of its own.
+1. **Verify, immediately before publishing:** `cut_release.sh --verify-publish <RELEASE_COMMIT>`. Publish only if it prints `OK`. It refuses unless the checkout's `HEAD` is `<RELEASE_COMMIT>`, since the assets beside it were cut from that `HEAD`. It writes `main`'s copy of the notes, the final merged text, to `.cut_release-notes-v<VERSION>.md` inside the checkout (so a sibling worktree cannot overwrite it), read from the published repository at one pinned commit; a checkout of the release commit carries an earlier draft. Every remote lookup goes through `gh` pinned to `github.com`, never through git, whose `origin` may be a fork and whose `url.<x>.insteadOf` can rewrite even a literal URL. It checks that the four header lines are each present exactly once, that **Release commit** holds exactly one 40-digit value and it is the cut's SHA, that **Published hex sha256** holds exactly one 64-digit value and it is the `.hex`'s, that the `.zip` holds exactly that `.hex`, and that no `v<VERSION>` release (draft included) or `v<VERSION>` tag on another commit exists. Anything else stops it: the asset is not known to be the validated one.
+2. **Create the tag on the cut's commit** through GitHub's refs API. `<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. GitHub refuses to create a ref that already exists, so a `v<VERSION>` tag on another commit that appeared after step 1 stops here; `--target` cannot protect against it, because GitHub ignores `--target` for an existing tag. If step 1 reported that the tag already points at this commit (a re-run after a failed create), drop the `gh api` line from the chain.
+3. **Publish against that tag** with `--verify-tag`, so `gh` never creates a tag of its own.
 
 The release attaches **both** a raw `.hex`
 (REQUIRED — the desktop in-app updater selects the main-firmware asset by
@@ -89,13 +90,13 @@ The release attaches **both** a raw `.hex`
 (archival; also the shape the WiFi-firmware path expects):
 
 ```bash
-bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT>    # must print OK
-gh api --hostname github.com -X POST repos/daqifi/daqifi-nyquist-firmware/git/refs \
-  -f ref=refs/tags/v<VERSION> -f sha=<RELEASE_COMMIT> \
+bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
+&& gh api --hostname github.com -X POST repos/daqifi/daqifi-nyquist-firmware/git/refs \
+     -f ref=refs/tags/v<VERSION> -f sha=<RELEASE_COMMIT> >/dev/null \
 && gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag \
-  --title "v<VERSION> — <headline>" \
-  --notes-file ../notes-v<VERSION>.md --latest \
-  "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
+     --title "v<VERSION> — <headline>" \
+     --notes-file .cut_release-notes-v<VERSION>.md --latest \
+     "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
 ```
 
 ### 6. Verify the updater will pick it up

@@ -27,7 +27,7 @@
 #   --verify-publish SHA
 #                     Build nothing. Run IMMEDIATELY before publishing, from the
 #                     checkout the cut was made in. Writes main's copy of the
-#                     notes to ../notes-v<VER>.md and checks that its four header
+#                     notes to .cut_release-notes-v<VER>.md and checks that its four header
 #                     lines are present once each, that its Release commit is SHA
 #                     and its Published hex sha256 is the hex's, that the .zip
 #                     holds exactly that .hex, and that neither a v<VER> release
@@ -82,6 +82,7 @@ fi
 ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
 ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
 NOTES_PATH="docs/release-notes/RELEASE_NOTES_v${VER}.md"
+NOTES_LOCAL=".cut_release-notes-v${VER}.md"
 # Every remote operation goes through gh, pinned to github.com, against the
 # repository the release is published to. Not through git: `origin` may be a
 # fork, and git's url.<x>.insteadOf can silently rewrite even a literal URL,
@@ -135,23 +136,34 @@ require_no_release() {
   fi
 }
 
-# The value of a notes header line: the `...` span on the one line that starts
-# with **<name>:**. Dies unless exactly one such line exists and it holds
-# exactly one span, so neither a duplicated header nor a superseded value kept
-# beside the new one ("`A` (superseded by `B`)") can pass.
-notes_header() {
-  local file="$1" name="$2" lines n ticks
+# Requires exactly one line starting with **<name>:** in the notes, so a
+# duplicated header never passes; echoes that line.
+notes_line() {
+  local file="$1" name="$2" lines n
   lines="$(grep -E "^[*][*]${name}:[*][*]" "$file" || true)"
   n="$(printf '%s' "$lines" | grep -c '' || true)"
   [ "$n" = "1" ] || die "main's notes have ${n} '**${name}:**' lines; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
-  ticks="$(printf '%s' "$lines" | tr -cd '`' | wc -c)"
-  [ "$ticks" -eq 2 ] || die "main's '**${name}:**' line must hold exactly one \`...\` value; it has $((ticks / 2)): ${lines}"
-  printf '%s\n' "$lines" | sed -n 's/^[^`]*`\([^`]*\)`.*$/\1/p'
+  printf '%s\n' "$lines"
+}
+# The value of a header that names a hash: the one `...` span on its line that
+# is a hash of the given length (40 for a commit, 64 for a sha256). Other code
+# spans (`.hex`, `main`) are prose; but two hash-shaped spans, such as a
+# superseded value kept beside its replacement, are refused.
+notes_hash() {
+  local line vals n
+  line="$(notes_line "$1" "$2")"
+  vals="$(printf '%s\n' "$line" | grep -oE "\`[0-9a-f]{$3}\`" | tr -d '\`' || true)"
+  n="$(printf '%s' "$vals" | grep -c '' || true)"
+  [ "$n" = "1" ] || die "main's '**$2:**' line must hold exactly one \`...\` value of $3 hex digits; it has ${n}: ${line}"
+  printf '%s\n' "$vals"
 }
 
 if [ "$VERIFY_MODE" -eq 1 ]; then
   say "Verifying v${VER} for publication from ${VERIFY_SHA}"
   printf '%s' "$VERIFY_SHA" | grep -qE '^[0-9a-f]{40}$' || die "--verify-publish needs the FULL 40-character SHA of the cut, got '${VERIFY_SHA}'."
+  # The assets here were cut from this checkout's HEAD; a different SHA would
+  # tag a commit whose build was never these assets.
+  [ "$(git rev-parse HEAD)" = "$VERIFY_SHA" ] || die "this checkout is at $(git rev-parse HEAD), not ${VERIFY_SHA}: run --verify-publish from the checkout the cut was made in, with the SHA it was cut from."
   for a in "$ASSET_HEX" "$ASSET_ZIP"; do
     [ -f "$a" ] && [ -r "$a" ] || die "$a is missing or unreadable here; run this from the checkout the cut was made in."
   done
@@ -165,13 +177,15 @@ if [ "$VERIFY_MODE" -eq 1 ]; then
   MAIN_SHA="$(gh_api "repos/${REPO_SLUG}/commits/main" --jq .sha 2>&1)" \
     || die "could not read main's commit in ${REPO_SLUG} (${MAIN_SHA})."
   printf '%s' "$MAIN_SHA" | grep -qE '^[0-9a-f]{40}$' || die "unexpected answer for main's commit in ${REPO_SLUG}: ${MAIN_SHA}"
-  NOTES_OUT="$(cd .. && pwd)/notes-v${VER}.md"
+  # Inside this checkout, so a verification in a sibling worktree can never
+  # overwrite the copy this one checked.
+  NOTES_OUT="${REPO}/${NOTES_LOCAL}"
   gh_api -H "Accept: application/vnd.github.raw" "repos/${REPO_SLUG}/contents/${NOTES_PATH}?ref=${MAIN_SHA}" >| "$NOTES_OUT" \
     || die "could not read ${NOTES_PATH} at main (${MAIN_SHA}) in ${REPO_SLUG}."
-  notes_header "$NOTES_OUT" "Release date" >/dev/null
-  notes_header "$NOTES_OUT" "Status" >/dev/null
-  N_SHA="$(notes_header "$NOTES_OUT" "Release commit")"
-  N_HEX="$(notes_header "$NOTES_OUT" "Published hex sha256")"
+  notes_line "$NOTES_OUT" "Release date" >/dev/null
+  notes_line "$NOTES_OUT" "Status" >/dev/null
+  N_SHA="$(notes_hash "$NOTES_OUT" "Release commit" 40)"
+  N_HEX="$(notes_hash "$NOTES_OUT" "Published hex sha256" 64)"
   [ "$N_SHA" = "$VERIFY_SHA" ] || die "main's notes name Release commit '${N_SHA}', not ${VERIFY_SHA}: this is not the cut they release."
   [ "$N_HEX" = "$HEX_SHA" ] || die "main's notes give Published hex sha256 '${N_HEX}', but ${ASSET_HEX} hashes to ${HEX_SHA}: this is not the validated hex."
   require_push_access
@@ -292,9 +306,9 @@ EXLN="$(awk '
   indef && found && NR > found + 4 {exit}
   indef && /old_hv2_bootld\.ld"/ {found=NR; if ($0 ~ /ex="/) {print NR; exit} next}
   indef && found && /ex="/ {print NR; exit}
-' "$CFG")"
+' "$BACKUP_CFG")"
 [ -n "$EXLN" ] || die "could not locate the default-conf old_hv2_bootld.ld ex= attribute in $CFG"
-EXLINE="$(sed -n "${EXLN}p" "$CFG")"
+EXLINE="$(sed -n "${EXLN}p" "$BACKUP_CFG")"
 # Plain expansion rather than `grep -q ... <(sed ...)`: process substitution
 # needs /dev/fd, which is not guaranteed in every environment this might run in,
 # and reading the line once means the check and the error message cannot
@@ -303,7 +317,11 @@ case "$EXLINE" in
   *'ex="true"'*) : ;;
   *) die "expected ex=\"true\" at line $EXLN (got: $EXLINE)" ;;
 esac
-sed -i "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$CFG"
+# Written FROM THE BACKUP, which must be the committed file: an edit made to
+# the live file after the backup is overwritten here, not built in.
+[ "$(git hash-object --path="$CFG" "$BACKUP_CFG")" = "$(git rev-parse "${SRC_SHA}:${CFG}")" ] \
+  || die "configurations.xml changed after the clean-tree check and before the cut started, so this build would not be ${SRC_SHA}'s. Cut again."
+sed "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$BACKUP_CFG" > "$CFG"
 echo "  old_hv2_bootld.ld -> included (line $EXLN)"
 # The flipped file is what the build uses; any later edit (a macro, an option)
 # would build into the hex, so packaging re-checks this hash.
@@ -325,6 +343,14 @@ echo "  built: $HEX"
 
 # --- 4. HARD-VERIFY the bootloader-linked layout (the whole point of this script) ---
 say "Verifying bootloader-linked layout"
+# Every check below and the packaging read ONE private snapshot of the build,
+# by absolute path: dist/ is ignored and writable by anything, so a hex
+# swapped there after verification must not be what gets packaged. The
+# directory sits in the repo root so the assets can be hard-linked from it.
+ZIP_TMP="$(mktemp -d "$REPO/.cut_release.XXXXXX")"
+cp "$HEX" "$ZIP_TMP/verified.hex" || die "could not snapshot $HEX."
+HEX="$ZIP_TMP/verified.hex"
+HEX_SHA="$(sha256sum < "$HEX" | cut -c1-64)"
 grep -qiE 'kseg0_program_mem[[:space:]]+0x0*9d000480' "$MAP" \
   || die "kseg0_program_mem origin is NOT 0x9d000480 — this is a STANDALONE build, DO NOT SHIP. (.map: $(grep -i 'kseg0_program_mem 0x' "$MAP" | head -1))"
 echo "  .map kseg0_program_mem origin = 0x9d000480 OK"
@@ -496,12 +522,11 @@ ${NOW_UNTRACKED}"
 # hard-linked into place: link() fails if the name exists, so an asset that
 # appeared during the cut is never replaced, and the name never refers to a
 # partial file. Nothing is written through the final name.
-ZIP_TMP="$(mktemp -d "$REPO/.cut_release.XXXXXX")"
 put_asset() {
   cp "$1" "$ZIP_TMP/$2.part" || die "could not stage $2."
   ln "$ZIP_TMP/$2.part" "$2" 2>/dev/null || die "$2 appeared during the cut; it was not replaced. Move it aside and cut again."
 }
-HEX_SHA="$(sha256sum < "$HEX" | cut -c1-64)"
+[ "$(sha256sum < "$HEX" | cut -c1-64)" = "$HEX_SHA" ] || die "the verified snapshot of the build changed; refusing to package it."
 put_asset "$HEX" "$ASSET_HEX"
 ( cd "$ZIP_TMP" && cp "$HEX" "$ASSET_HEX" && zip -q "$ASSET_ZIP" "$ASSET_HEX" ) || die "could not zip $ASSET_HEX."
 put_asset "$ZIP_TMP/$ASSET_ZIP" "$ASSET_ZIP"
@@ -517,38 +542,38 @@ cat <<EOF
 ================================================================================
 Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
-  1. IMMEDIATELY before publishing, in this checkout, verify. Publish only if
-     it prints OK. It writes MAIN's copy of the notes (the final merged text;
-     the copy in this checkout is an earlier draft) to ../notes-v${VER}.md, and
-     checks the notes' header lines, the hex and zip against them, and that no
-     v${VER} release or foreign v${VER} tag exists:
-       bash tools/release/cut_release.sh --verify-publish ${SRC_SHA}
-
-  2. Create the tag on the cut's commit, and publish ONLY if that succeeded
-     (skip the create if step 1 said the tag already points at this commit).
-     GitHub refuses to create a ref that already exists, so this is what stops
-     a v${VER} tag on another commit that appeared after step 1: GitHub would
-     otherwise ignore --target and attach this hex to that commit.
-     --verify-tag stops gh from creating a tag of its own.
-       gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
-         -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} \\
-         && echo TAGGED
-
-     If it printed TAGGED, PICK ONE; they are not interchangeable, and the
-     flags are what decide who gets this build:
+  1. Publish IMMEDIATELY after verifying, from this checkout, as ONE chain:
+     each step runs only if the one before it succeeded. --verify-publish
+     writes MAIN's copy of the notes (the final merged text; the copy in this
+     checkout is an earlier draft) to ${NOTES_LOCAL} and checks the header
+     lines, the hex and zip against them, and that no v${VER} release or
+     foreign v${VER} tag exists. The refs API then creates the tag on the
+     cut's commit and refuses if a v${VER} tag already exists, which is what
+     stops a tag that appeared after the check: GitHub would otherwise ignore
+     --target and attach this hex to that commit. --verify-tag stops gh from
+     creating a tag of its own. PICK ONE; the flags decide who gets the build.
 
      (a) FULL release — the in-app updater WILL offer it to customers:
-       gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
-         --title "v${VER} — <headline>" \\
-         --notes-file ../notes-v${VER}.md --latest \\
-         "${ASSET_HEX}" "${ASSET_ZIP}"
+       bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
+       && gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
+            -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} >/dev/null \\
+       && gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
+            --title "v${VER} — <headline>" \\
+            --notes-file ${NOTES_LOCAL} --latest \\
+            "${ASSET_HEX}" "${ASSET_ZIP}"
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
-       gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
-         --prerelease \\
-         --title "v${VER} (pre-release) — <headline>" \\
-         --notes-file ../notes-v${VER}.md \\
-         "${ASSET_HEX}" "${ASSET_ZIP}"
+       bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
+       && gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
+            -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} >/dev/null \\
+       && gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
+            --prerelease \\
+            --title "v${VER} (pre-release) — <headline>" \\
+            --notes-file ${NOTES_LOCAL} \\
+            "${ASSET_HEX}" "${ASSET_ZIP}"
+
+     If --verify-publish reports that the tag already points at this commit
+     (a re-run after a failed create), drop the gh api line from the chain.
 
      Note --prerelease and --latest are mutually exclusive in intent: the
      updater picks the newest non-draft, NON-prerelease release carrying a
@@ -557,7 +582,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
      main or release/v${VER} can move, and a tag on a later commit would not
      rebuild to the attached .hex (see #906).
 
-  3. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
+  2. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
      release that HAS a .hex asset):
        gh api --hostname github.com repos/${REPO_SLUG}/releases \\
          --jq '.[] | select(.draft==false and .prerelease==false) |
