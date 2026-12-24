@@ -4117,7 +4117,8 @@ __exit_point:
  *
  * Usage: SYST:STOR:SD:FORmat
  *
- * WARNING: This will erase ALL files on the SD card!
+ * WARNING: This will erase ALL files on the SD card! That includes a card the
+ * firmware cannot read (exFAT, for example): it gets a new FAT volume.
  */
 scpi_result_t SCPI_StorageSDFormat(scpi_t * context) {
     scpi_result_t result = SCPI_RES_ERR;
@@ -4161,8 +4162,12 @@ scpi_result_t SCPI_StorageSDFormat(scpi_t * context) {
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
+    /* One critical section: the SD task reads "pending, but the mode is not
+     * FORMAT" as a format that ended early (sd_FormatSignalTornDown). */
+    taskENTER_CRITICAL();
     sd_card_manager_SetFormatPending();  // Immediately visible to FORmat? queries
     pSDCardRuntimeConfig->mode = SD_CARD_MANAGER_MODE_FORMAT;  /* #829: LAST write */
+    taskEXIT_CRITICAL();
     /* This one reported SUCCESS on a refused arm -- it returns OK without
      * waiting, so the client believed a format had started when nothing had
      * been queued at all. That is the worst of the three shapes. */
