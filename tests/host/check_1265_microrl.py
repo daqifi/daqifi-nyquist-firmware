@@ -82,6 +82,9 @@ MUTANTS = (
        "void microrl_insert_char (microrl_t * pThis, int ch)\n{\n"
        "\tif (pThis->line_done != NULL && ch == '?') { pThis->line_done(pThis); }\n")],
      "no_line_done_before_the_line_is_complete"),
+    ("backspace_copies_from_the_line_end",
+     [("pThis->cmdline + pThis->dataCursor + 1,", "pThis->cmdline + pThis->cmdlen,")],
+     "backspace_in_the_middle_of_a_line_keeps_the_rest"),
 )
 
 
