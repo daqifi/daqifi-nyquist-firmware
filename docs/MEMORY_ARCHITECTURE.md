@@ -121,7 +121,7 @@ SYSTem:MEMory:AUTO                    # Auto-balance for enabled interfaces
 the SD circular ring the pool memory the sample queue cannot use, instead of a
 fixed 32 KB: pool − (USB + WiFi + encoder rings) − (queue depth × slot size),
 rounded down to whole sectors and clamped to 32–128 KB
-(`Streaming_SdOnlyRingSize`). The queue depth is the queue's boot depth
+(`Streaming_RemainderRingSize`). The queue depth is the queue's boot depth
 (`DEFAULT_AIN_SAMPLE_COUNT`, 1100), not its live capacity, so a queue an earlier
 session grew cannot shrink the ring. The partition is asked for exactly that
 many slots rather than "maximize", so no slot of the boot-size queue is given up
@@ -136,9 +136,33 @@ That capacity is the ring at its emptiest, not a guaranteed pause: sector
 rounding and a pause that starts mid-write reduce it, and the sample queue can
 add to it only while a write is blocked. 16-channel CSV at its cap is the one
 recorded shortfall (capacity about 215 ms).
-USB+SD logging keeps the fixed 32 KB. This changes the SD-only column in the
-capacity figures below: its `SamplePoolPartitioned` is now the queue depth
-(1100 at boot), not ~1,855.
+This changes the SD-only column in the capacity figures below: its
+`SamplePoolPartitioned` is now the queue depth (1100 at boot), not ~1,855.
+
+**USB+SD and WiFi-only auto layouts (#1641 (i), #1714).** The same rule gives
+the idle pool to the ring that rides out its output's pauses: the SD ring when
+USB streams and SD logs (USB keeps its 64 KB ring; same 32–128 KB clamp and
+sectors), and the WiFi ring in a WiFi-only stream (a TCP retransmission takes
+1–3 s; the ring keeps 96 KB as its floor and is bounded only by the pool, in
+4 B steps). Where the ring rises above its floor the partition carves exactly
+the 1100 boot-depth slots, as for SD-only. Those slots were not used before:
+a queue grow that does not fit the heap clamps the pool to the queue's depth,
+and one that does fit stays grown, and costs the heap, for the rest of the
+boot. Ring sizes (digital port off / on):
+
+| channels | USB+SD: SD ring | WiFi-only: WiFi ring |
+|--:|--:|--:|
+| 1 | 91,136 / 86,528 | 160,212 / 155,812 |
+| 5 | 73,216 / 69,120 | 142,612 / 138,212 |
+| 10 | 51,200 / 47,104 | 120,612 / 116,212 |
+| 14 | 33,792 / 32,768 | 103,012 / 98,612 |
+| 15 | 32,768 / 32,768 | 98,612 / 98,304 |
+| 16 | 32,768 / 32,768 | 98,304 / 98,304 |
+
+At the floor (USB+SD at 15–16 channels, or 14 with the digital port; WiFi-only
+at 16) nothing is idle, and the layout is the one before the rule. USB-only is
+unchanged. A larger WiFi ring also holds more data ahead of a SCPI reply while
+the link is paused, so a reply sent then waits longer.
 
 A static `SYSTem:MEMory:SD:BUFfer 131072` leaves room only for small other
 rings: with the default USB (16,384) and WiFi (14,000) rings it carves about
@@ -176,7 +200,7 @@ All USB, WiFi, **SD**, encoder, and sample pool memory comes from the unified St
 | `SampleNextFreeBytes` | Free-list array memory (count × 2) |
 | `SampleQueueBytes` | FreeRTOS queue overhead estimate |
 
-**Auto-balance** (`Streaming_ComputeAutoBuffers()`): active interfaces get compile-time circular-buffer defaults (USB=64KB, WiFi=96KB — `STREAMING_WIFI_WIFI_ONLY`, #497 — SD=32KB), inactive get minimums; encoder is 16KB when SD is active (larger writes reduce SPI overhead), 8KB otherwise; the three coherent-pool DMA buffers (SD write, USB write, WiFi SPI staging) split the 124KB coherent pool by weighted shares (SD=5, USB=3, WiFi=2 — single-active gets everything); the sample pool gets whatever stream-pool space remains. When all `MemoryConfig` fields are zero (boot default), this runs automatically at each `StartStreamData`; setting any field non-zero disables auto mode for all fields. The `SYST:MEM:AUTO` response reports the computed `SdDma=`, `UsbDma=`, `WifiDma=`, `Encoder=` sizes.
+**Auto-balance** (`Streaming_ComputeAutoBuffers()`): active interfaces get compile-time circular-buffer defaults (USB=64KB, WiFi=96KB — `STREAMING_WIFI_WIFI_ONLY`, #497 — SD=32KB), inactive get minimums, except that the SD ring (SD-only, USB+SD) and the WiFi ring (WiFi-only) take the pool left after exactly the boot queue's slots, with those defaults as floors (#1631, #1641 (i), #1714; see above); encoder is 16KB when SD is active (larger writes reduce SPI overhead), 8KB otherwise; the three coherent-pool DMA buffers (SD write, USB write, WiFi SPI staging) split the 124KB coherent pool by weighted shares (SD=5, USB=3, WiFi=2 — single-active gets everything); the sample pool gets whatever stream-pool space remains. When all `MemoryConfig` fields are zero (boot default), this runs automatically at each `StartStreamData`; setting any field non-zero disables auto mode for all fields. The `SYST:MEM:AUTO` response reports the computed `SdDma=`, `UsbDma=`, `WifiDma=`, `Encoder=` sizes.
 
 **Auto-Balance Buffer Sizing by Active Interface:**
 

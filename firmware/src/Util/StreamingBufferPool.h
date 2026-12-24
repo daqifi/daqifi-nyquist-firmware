@@ -58,7 +58,10 @@ extern "C" {
 
 /** Active-interface defaults used by Streaming_ComputeAutoBuffers */
 #define STREAMING_USB_DEFAULT       (64U * 1024U)  /* USB circular when active */
-/* WiFi circular when WiFi is the active interface.  WiFi is always
+/* WiFi circular when WiFi is the active interface, and since #1714 its FLOOR:
+ * auto-balance gives the ring whatever the pool has left after the other rings
+ * and the queue's boot-depth slots (Streaming_RemainderRingSize), and this size
+ * only when nothing is left over (15-16 channels).  WiFi is always
  * single-interface — the StreamingInterface enum has no USB+WiFi or
  * WiFi+SD value, and the SCPIInterface.c runtime guard refuses WiFi
  * while SD logging is active due to the SPI bus conflict.  So

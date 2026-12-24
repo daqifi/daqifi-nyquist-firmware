@@ -6009,7 +6009,7 @@ static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
  * it alongside ActiveInterface so its arm-time check catches an A->B->A
  * sequence: comparing the VALUE alone passes if the interface is put back,
  * even though the buffer partition in between was carved for B (WiFi would
- * then stream through the 1400-byte inactive ring instead of its 96 KB one).
+ * then stream through the 1400-byte inactive ring instead of its 96 KB-plus one).
  * Written only inside the setter's critical section, so the RMW is safe;
  * 32-bit reads are atomic on PIC32MZ. Wrap is harmless -- it would take 2^32
  * interface changes inside one START. */
@@ -7605,7 +7605,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * of that -- PrepareStreamingBuffers reads ActiveInterface to size the
          * rings -- would be the one for B. The session would then stream over
          * A through B's buffers: WiFi on the 1400-byte inactive ring rather
-         * than its 96 KB one, or SD on the 4 KB inactive circular buffer, at a
+         * than its 96 KB-plus one, or SD on the 4 KB inactive circular buffer, at a
          * rate the cap admitted for the real partition. */
         ifaceMoved = true;
     } else if (mappingSelNow != mappingSelAtBuild ||

@@ -2311,9 +2311,10 @@ static size_t Streaming_WriteWithRetry(StreamWriteFn writeFn,
  * Strategy: give active interfaces their compile-time defaults (proven sufficient),
  * minimize inactive interfaces. All remaining pool space goes to sample depth.
  */
-uint32_t Streaming_SdOnlyRingSize(uint32_t poolSize, uint32_t otherBufs,
-                                  uint32_t sampleBytes, uint32_t reserveSlots) {
-    const uint32_t floorSize = SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE;
+uint32_t Streaming_RemainderRingSize(uint32_t poolSize, uint32_t otherBufs,
+                                     uint32_t sampleBytes, uint32_t reserveSlots,
+                                     uint32_t floorSize, uint32_t maxSize,
+                                     uint32_t granule) {
     /* 64-bit: reserveSlots x sampleBytes is bounded today (10000 x 74) but the
      * inputs are not typed to say so. +3 covers the partition's 4-byte
      * alignment of the sample region. */
@@ -2322,10 +2323,12 @@ uint32_t Streaming_SdOnlyRingSize(uint32_t poolSize, uint32_t otherBufs,
         return floorSize;
     }
     uint64_t ring = (uint64_t)poolSize - used;
-    if (ring > STREAMING_SD_CIRCULAR_MAX) {
-        ring = STREAMING_SD_CIRCULAR_MAX;
+    if (ring > maxSize) {
+        ring = maxSize;
     }
-    ring &= ~(uint64_t)511u;              /* whole sectors, as SD:BUFfer requires */
+    if (granule > 1u) {
+        ring -= ring % granule;           /* e.g. whole sectors for the SD ring */
+    }
     return (ring < floorSize) ? floorSize : (uint32_t)ring;
 }
 
@@ -2457,8 +2460,19 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
      * stall, and the pool slots carved beyond the sample queue's boot depth
      * are never used. Give the ring that idle remainder, keeping every slot
      * of the boot-size queue. Bench (#1621): a 32 KB ring lost data on 4/4
-     * long stalls, a 64 KB ring rode out 3/3. USB+SD keeps 32 KB: USB is
-     * primary there and the pool tradeoff was not measured.
+     * long stalls, a 64 KB ring rode out 3/3.
+     *
+     * #1641 (i): USB+SD takes the same rule for its SD ring. USB keeps its
+     * 64 KB; only slots the queue cannot use move to the SD ring, so at 15-16
+     * channels (14 with the digital port), where no slot is idle, nothing
+     * changes.
+     *
+     * #1714: WiFi-only gives its remainder to the WiFi ring, which rides out a
+     * delivery pause (a TCP retransmission takes 1-3 s). The extra slots were
+     * not used there either: a queue grow that does not fit the heap clamps
+     * the pool to the boot depth (AInSampleList_InitializeExternal), and one
+     * that fits (12-15 channels, at the heap observed) costs the heap for the
+     * rest of the boot. The 96 KB ring stays the floor.
      *
      * The reserve is the BOOT depth, not the live queue capacity (pin3 r1/r2):
      * sizing from a grown queue would shrink this ring for the rest of the boot.
@@ -2467,16 +2481,33 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
      * wins because its pause room is unconditional; queue depth helps solo SD
      * only while a packet blocks in WriteWithRetry, and an iteration starting
      * under 128 B free sheds (hasSD). Same choice while the queue is at boot. */
-    if (hasSd && !hasUsb && !hasWifi) {
+    uint32_t* remainderRing = NULL;
+    uint32_t floorSize = 0u;
+    uint32_t maxSize = 0u;
+    uint32_t granule = 1u;
+    if (hasSd) {                 /* SD-only (#1631), USB+SD (#1641 i) */
+        remainderRing = outSdSize;
+        floorSize = SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE;
+        maxSize = STREAMING_SD_CIRCULAR_MAX;
+        granule = 512u;          /* whole sectors, as SD:BUFfer requires */
+    } else if (hasWifi) {        /* WiFi-only (#1714): only the pool bounds it */
+        remainderRing = outWifiSize;
+        floorSize = STREAMING_WIFI_WIFI_ONLY;
+        maxSize = StreamingBufferPool_TotalSize();
+        granule = 4u;
+    }
+    if (remainderRing != NULL) {
         if (sampleElemSize == 0u) {
             sampleElemSize = AInSampleList_ElementSize(MAX_AIN_PUBLIC_CHANNELS);
         }
         const uint32_t reserveSlots = DEFAULT_AIN_SAMPLE_COUNT;
-        *outSdSize = Streaming_SdOnlyRingSize(
+        const uint32_t ringsTotal = *outUsbSize + *outWifiSize + *outSdSize
+                                    + *outEncoderSize;
+        *remainderRing = Streaming_RemainderRingSize(
             StreamingBufferPool_TotalSize(),
-            *outUsbSize + *outWifiSize + *outEncoderSize,
+            ringsTotal - *remainderRing,                    /* the other rings */
             (uint32_t)(sampleElemSize + sizeof(int16_t)),   /* = Partition's slot cost */
-            reserveSlots);
+            reserveSlots, floorSize, maxSize, granule);
         /* Carve exactly the boot queue's slots. Left to maximize, the
          * partition would carve the sub-sector remainder (or, at the 128 KB
          * ceiling, a few hundred slots) beyond the queue, and every SD-only
@@ -2484,7 +2515,7 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
          * delete/create window #1349 leaves open, a permanent heap cost, and
          * a ring size that depends on the previous session. Only when the
          * ring is at its floor (nothing idle) is the old maximize kept. */
-        if (*outSdSize > SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE) {
+        if (*remainderRing > floorSize) {
             *outSampleCount = reserveSlots;
         }
     }

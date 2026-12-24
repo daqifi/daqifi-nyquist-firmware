@@ -87,6 +87,10 @@ uint32_t StreamingBufferPool_TotalSize(void) { return STATIC_POOL_SIZE; }
 static size_t AInSampleList_ElementSize(uint8_t ch) { return 8u + 4u * ch; }
 
 /* ---- The REAL functions under test, spliced verbatim ---- */
+/* The SD ring's arguments to the remainder rule, as ComputeAutoBuffers passes them. */
+#define SD_RING(pool, other, slot, reserve) \
+    Streaming_RemainderRingSize((pool), (other), (slot), (reserve), \
+        SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE, STREAMING_SD_CIRCULAR_MAX, 512u)
 #include "gen_1631_ring.h"
 #include "gen_1279_autobuf.h"
 #include "gen_1279_due.h"
@@ -220,6 +224,18 @@ static AutoLayout auto_layout(StreamingInterface iface, size_t elem) {
     return l;
 }
 
+/* The same, with SD logging off (USB-only, or SD with no file). */
+static AutoLayout auto_layout_nolog(StreamingInterface iface, size_t elem) {
+    uint32_t usbDma, wifiDma;
+    AutoLayout l;
+    g_sc.ActiveInterface = iface;
+    g_sd.enable = false;
+    g_sd.file[0] = '\0';
+    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &l.sdDma, &usbDma,
+                                 &wifiDma, &l.enc, elem, &l.poolCount);
+    return l;
+}
+
 /* The slots the partition carves from what the rings leave (its own formula:
  * 4-byte-aligned buffer total, then whole slots). */
 static uint32_t slots_left(AutoLayout l, size_t elem) {
@@ -253,7 +269,7 @@ TEST(sd_only_ring_does_not_depend_on_the_live_queue) {
      * the boot depth whatever the queue holds now. */
     AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
     ASSERT_EQ(l.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
-    ASSERT_EQ(l.sdCirc, Streaming_SdOnlyRingSize(STATIC_POOL_SIZE,
+    ASSERT_EQ(l.sdCirc, SD_RING(STATIC_POOL_SIZE,
               l.usb + l.wifi + l.enc, ELEM_16CH + 2u, DEFAULT_AIN_SAMPLE_COUNT));
 }
 
@@ -264,7 +280,7 @@ TEST(sd_only_ring_never_below_the_old_fixed_size) {
     /* Nothing idle: the ring stays at the pre-#1631 32 KB. */
     AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_POOL_FILLING);
     ASSERT_EQ(l.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
-    ASSERT_EQ(Streaming_SdOnlyRingSize(1000u, 2000u, 74u, 1100u),
+    ASSERT_EQ(SD_RING(1000u, 2000u, 74u, 1100u),
               SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
 }
 
@@ -281,10 +297,10 @@ TEST(sd_only_carves_exactly_the_queue) {
     /* At the floor nothing is idle: keep the old maximize. */
     AutoLayout c = auto_layout(StreamingInterface_SD, ELEM_POOL_FILLING);
     ASSERT_EQ(c.poolCount, 0u);
-    /* Other interfaces maximize, as before. */
-    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, ELEM_5CH).poolCount, 0u);
-    ASSERT_EQ(auto_layout(StreamingInterface_USB, ELEM_5CH).poolCount, 0u);
-    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, ELEM_5CH).poolCount, 0u);
+    /* auto_layout() logs to SD, so its USB case is USB+SD: that and WiFi-only
+     * take the rule too (#1641 (i), #1714), pinned below with USB-only. */
+    ASSERT_EQ(auto_layout(StreamingInterface_USB, ELEM_5CH).poolCount,
+              DEFAULT_AIN_SAMPLE_COUNT);
 }
 
 TEST(unknown_element_size_sizes_for_16_channels) {
@@ -296,10 +312,107 @@ TEST(unknown_element_size_sizes_for_16_channels) {
     ASSERT_TRUE(slots_left(z, ELEM_16CH) >= DEFAULT_AIN_SAMPLE_COUNT);
 }
 
-TEST(usb_plus_sd_keeps_the_fixed_ring) {
-    /* USB is primary there; only SD-only changes. */
+/* ---- #1641 (i), #1714: the remainder rule in the USB+SD and WiFi-only layouts ----
+ *
+ * The ring that rides out its output's pauses (SD in USB+SD, WiFi in WiFi-only)
+ * takes what the pool has left after the other rings and exactly the queue's
+ * boot-depth slots. The values are pinned to the byte: they are the numbers
+ * #1641's design and #1714 published, so a drift fails here. */
+
+TEST(usb_plus_sd_ring_takes_the_idle_pool) {
     AutoLayout l = auto_layout(StreamingInterface_UsbAndSd, ELEM_5CH);
-    ASSERT_EQ(l.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    ASSERT_EQ(l.usb, STREAMING_USB_DEFAULT);          /* USB keeps its 64 KB */
+    ASSERT_EQ(l.sdCirc, 73216u);                      /* #1641's table, 5 ch */
+    ASSERT_EQ(l.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_TRUE(slots_left(l, ELEM_5CH) >= DEFAULT_AIN_SAMPLE_COUNT);
+    AutoLayout bigger = l;
+    bigger.sdCirc += 512u;
+    ASSERT_TRUE(slots_left(bigger, ELEM_5CH) < DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 1u).sdCirc, 91136u);
+    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 10u).sdCirc, 51200u);
+}
+
+TEST(usb_plus_sd_without_idle_slots_is_unchanged) {
+    /* 15-16 channels (14 with the digital port): no slot is idle, so the
+     * ring stays 32 KB and the partition still maximizes, as before. */
+    AutoLayout a = auto_layout(StreamingInterface_UsbAndSd, ELEM_16CH);
+    AutoLayout b = auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 15u);
+    AutoLayout c = auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 14u + 4u);
+    ASSERT_EQ(a.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    ASSERT_EQ(b.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    ASSERT_EQ(c.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    ASSERT_EQ(a.poolCount, 0u);
+    ASSERT_EQ(b.poolCount, 0u);
+    ASSERT_EQ(c.poolCount, 0u);
+}
+
+TEST(wifi_only_ring_takes_the_idle_pool) {
+    AutoLayout l = auto_layout(StreamingInterface_WiFi, ELEM_5CH);
+    ASSERT_EQ(l.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_TRUE(l.wifi > STREAMING_WIFI_WIFI_ONLY);
+    ASSERT_EQ(l.wifi % 4u, 0u);
+    ASSERT_TRUE(slots_left(l, ELEM_5CH) >= DEFAULT_AIN_SAMPLE_COUNT);
+    /* Within 8 B of the most it could take: the 4 B granule plus the 3 B the
+     * helper keeps for the sample region's alignment. */
+    AutoLayout bigger = l;
+    bigger.wifi += 8u;
+    ASSERT_TRUE(slots_left(bigger, ELEM_5CH) < DEFAULT_AIN_SAMPLE_COUNT);
+    /* #1714's figures: 156 KB at 1 ch, 139 KB at 5, 118 KB at 10. */
+    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, 8u + 4u * 1u).wifi, 160212u);
+    ASSERT_EQ(l.wifi, 142612u);
+    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, 8u + 4u * 10u).wifi, 120612u);
+    /* The other rings are as before. */
+    ASSERT_EQ(l.usb, STREAMING_USB_MIN);
+    ASSERT_EQ(l.sdCirc, STREAMING_SD_CIRCULAR_MIN);
+}
+
+TEST(wifi_only_without_idle_slots_is_unchanged) {
+    AutoLayout a = auto_layout(StreamingInterface_WiFi, ELEM_16CH);
+    ASSERT_EQ(a.wifi, STREAMING_WIFI_WIFI_ONLY);
+    ASSERT_EQ(a.poolCount, 0u);
+    /* SYSTem:MEMory:AUTO passes 0: sized for 16 channels, so unchanged. */
+    AutoLayout z = auto_layout(StreamingInterface_WiFi, 0u);
+    ASSERT_EQ(z.wifi, STREAMING_WIFI_WIFI_ONLY);
+}
+
+TEST(usb_only_is_unchanged) {
+    /* USB with SD logging off: the USB ring keeps 64 KB, the partition still
+     * maximizes: USB-only is outside #1641 (i). */
+    AutoLayout l = auto_layout_nolog(StreamingInterface_USB, ELEM_5CH);
+    ASSERT_EQ(l.usb, STREAMING_USB_DEFAULT);
+    ASSERT_EQ(l.wifi, STREAMING_WIFI_MIN);
+    ASSERT_EQ(l.poolCount, 0u);
+}
+
+TEST(no_layout_loses_a_usable_slot_or_ring_byte) {
+    /* At every channel count, digital port off and on: the rule never makes
+     * the ring smaller than its old fixed size, and never carves fewer slots
+     * than the old maximize could have used (it was clamped to the boot
+     * queue whenever the queue did not grow). */
+    static const StreamingInterface kIfaces[] = {
+        StreamingInterface_SD, StreamingInterface_UsbAndSd, StreamingInterface_WiFi };
+    for (size_t k = 0; k < 3; k++) {
+        for (uint32_t ch = 1u; ch <= 16u; ch++) {
+            for (uint32_t dio = 0u; dio <= 4u; dio += 4u) {
+                size_t elem = 8u + 4u * ch + dio;
+                AutoLayout l = auto_layout(kIfaces[k], elem);
+                bool wifi = (kIfaces[k] == StreamingInterface_WiFi);
+                uint32_t ring = wifi ? l.wifi : l.sdCirc;
+                uint32_t oldRing = wifi ? STREAMING_WIFI_WIFI_ONLY
+                                        : SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE;
+                AutoLayout old = l;
+                if (wifi) old.wifi = oldRing; else old.sdCirc = oldRing;
+                uint32_t oldSlots = slots_left(old, elem);
+                uint32_t usable = (oldSlots < DEFAULT_AIN_SAMPLE_COUNT)
+                                  ? oldSlots : DEFAULT_AIN_SAMPLE_COUNT;
+                uint32_t carved = (l.poolCount != 0u) ? l.poolCount
+                                                      : slots_left(l, elem);
+                ASSERT_TRUE(ring >= oldRing);
+                ASSERT_TRUE(carved >= usable);
+                ASSERT_TRUE(slots_left(l, elem) >= carved);
+            }
+        }
+    }
 }
 
 TEST(sd_only_ring_with_the_digital_port_keeps_every_queue_slot) {
@@ -403,9 +516,14 @@ TEST(every_sd_only_cap_ring_reaches_the_design_pause) {
 
 TEST(ring_size_rounds_to_sectors_and_clamps) {
     /* 50,000 B idle -> 49,664 (97 sectors). */
-    ASSERT_EQ(Streaming_SdOnlyRingSize(100003u, 50000u, 0u, 0u), 49664u);
+    ASSERT_EQ(SD_RING(100003u, 50000u, 0u, 0u), 49664u);
     /* Plenty idle -> the ceiling. */
-    ASSERT_EQ(Streaming_SdOnlyRingSize(1000000u, 0u, 1u, 1u), STREAMING_SD_CIRCULAR_MAX);
+    ASSERT_EQ(SD_RING(1000000u, 0u, 1u, 1u), STREAMING_SD_CIRCULAR_MAX);
+    /* Granule 1 (no rounding) and 4, and a floor above what is idle. */
+    ASSERT_EQ(Streaming_RemainderRingSize(100003u, 50000u, 0u, 0u, 0u, 1000000u, 1u), 50000u);
+    ASSERT_EQ(Streaming_RemainderRingSize(100003u, 50000u, 0u, 0u, 0u, 1000000u, 4u), 50000u);
+    ASSERT_EQ(Streaming_RemainderRingSize(100002u, 50000u, 0u, 0u, 0u, 1000000u, 4u), 49996u);
+    ASSERT_EQ(Streaming_RemainderRingSize(100003u, 50000u, 0u, 0u, 98304u, 1000000u, 4u), 98304u);
 }
 
 int main(void) {
@@ -424,7 +542,12 @@ int main(void) {
     RUN(sd_only_ring_never_below_the_old_fixed_size);
     RUN(sd_only_carves_exactly_the_queue);
     RUN(unknown_element_size_sizes_for_16_channels);
-    RUN(usb_plus_sd_keeps_the_fixed_ring);
+    RUN(usb_plus_sd_ring_takes_the_idle_pool);
+    RUN(usb_plus_sd_without_idle_slots_is_unchanged);
+    RUN(wifi_only_ring_takes_the_idle_pool);
+    RUN(wifi_only_without_idle_slots_is_unchanged);
+    RUN(usb_only_is_unchanged);
+    RUN(no_layout_loses_a_usable_slot_or_ring_byte);
     RUN(sd_only_ring_with_the_digital_port_keeps_every_queue_slot);
     RUN(every_sd_only_cap_ring_reaches_the_design_pause);
     RUN(ring_size_rounds_to_sectors_and_clamps);
