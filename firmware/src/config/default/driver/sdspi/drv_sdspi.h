@@ -1006,9 +1006,10 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    there), or one of the four failures below, each of which reports the card
    DETACHED. fails = failR1 + failNoReply + failCmd + failCid.
      failR1      CMD10 completed with a nonzero R1.
-     failNoReply CMD10 failed and the last R1 read was 0xFF: nothing answered.
-     failCmd     CMD10 failed otherwise: a transfer error or the bus watchdog,
-                 so no R1 was read for it.
+     failNoReply CMD10 ran out of response tries: every R1 byte read was 0xFF,
+                 so nothing answered.
+     failCmd     CMD10 failed before an R1 was read: its command or response
+                 transfer failed (a transfer error or the bus watchdog).
      failCid     R1 was 0x00 but the 16-byte CID read failed or did not match.
 
    The handover split (DRV_SPI_HandoverArm) says what the poll's first transfer
@@ -1020,7 +1021,8 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
 
    ring[] holds the last DRV_SDSPI_DETECT_RING_LEN failed polls, oldest first:
    ringKind 'R', 'F', 'X' or 'C' (the four failures above) and ringR1, the last
-   R1 byte read (meaningful for 'R' and 'F'; 0x00 for 'C').
+   R1 byte read (meaningful for 'R' and 'F'; 0x00 for 'C'; for 'X' it is left
+   over from an earlier command).
    wrR1[] holds the R1 of the last writes (CMD24/CMD25) refused with a nonzero
    R1, oldest first. csTrailTimeouts: clocks after CS rise that timed out. */
 #define DRV_SDSPI_DETECT_RING_LEN 8U
