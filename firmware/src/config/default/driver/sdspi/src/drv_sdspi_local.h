@@ -1836,6 +1836,7 @@ typedef struct
     uint32_t                                        detFailNoReply;
     uint32_t                                        detFailCmd;
     uint32_t                                        detFailCid;
+    uint32_t                                        detFailReleased;
     uint32_t                                        detPollsAfterOther;
     uint32_t                                        detFailsAfterOther;
     uint32_t                                        detPollsLastBit0;

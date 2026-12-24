@@ -17,8 +17,8 @@ comments stripped:
       counters never see.
   D2  The CID-match branch (memcmp(...) == 0) counts the poll as good:
       lDRV_SDSPI_DetectPollDone(dObj, 0U). Without it there is no denominator.
-  D3  lDRV_SDSPI_DetectPollDone has exactly eight callers: six in that span
-      and two in DRV_SDSPI_ReleaseBus (D8). A new caller is a new path that
+  D3  lDRV_SDSPI_DetectPollDone has exactly seven callers: six in that span
+      and one in DRV_SDSPI_ReleaseBus (D8). A new caller is a new path that
       needs its own review.
   D4  DRV_SDSPI_CMD_DETECT_CHK_FOR_DETCH arms the capture,
       DRV_SPI_HandoverArm(dObj->spiDrvHandle), inside the block where its
@@ -47,12 +47,13 @@ comments stripped:
       (right before the response-type switch);
       cmdResyncFail only in lDRV_SDSPI_WriteResyncEnd's failure branch, before
       its error state. Exactly one set of each. All three are ALSO cleared in
-      CHK_FOR_DETCH before the arm: ReleaseBus can count a poll before its
-      CMD10 ever reaches FRAME_PACKET, and must not read the last command's.
+      CHK_FOR_DETCH before the arm, so a poll never starts with the last
+      command's.
   D8  DRV_SDSPI_ReleaseBus, which abandons a poll in flight and restarts
       detection from START_INIT (which reports the card removed), counts that
-      poll BEFORE the reset: lDRV_SDSPI_ReleasedCmdKind(dObj) while
-      cmdDetectState is CHK_FOR_CMD_SEND, 'C' while it is either CID state.
+      poll BEFORE the reset, as 'A' and nothing else, while cmdDetectState is
+      CHK_FOR_CMD_SEND or either CID state. Its command is not judged: a
+      transfer the state machine has not consumed yet may have finished.
   D9  A poll is captured only if an SD submit was accepted since it armed:
       CHK_FOR_DETCH clears dObj->detXferAccepted before DRV_SPI_HandoverArm,
       lDRV_SDSPI_DetectPollDone requires it before DRV_SPI_HandoverGet, and
@@ -60,16 +61,8 @@ comments stripped:
       SPIRead and SPIWriteRead (drv_sdspi_driver_interface.c), three sets in
       all. Otherwise a refused poll's record is the CS-release clock's, which
       DRV_SDSPI_SPIExclusiveAccess submits directly.
-  D10 lDRV_SDSPI_DetectCmdErrorKind reports 'W' for a resync still running
-      (cmdState RESYNC_START, _FLUSH, _BUSY_CHECK or _STOP) as well as for
-      cmdResyncFail: a resync ReleaseBus cuts short never reaches
-      lDRV_SDSPI_WriteResyncEnd, the only place that sets the flag.
-  D11 lDRV_SDSPI_ReleasedCmdKind treats CMD10 as completed only when its R1
-      was read (cmdR1Read, cleared at arm) AND cmdState is CONFIRM_COMPLETE or
-      EXEC_IS_COMPLETE (the last command leaves EXEC_IS_COMPLETE behind until
-      the next CommandSend pass), then reports 'R' for a nonzero R1 and 'C'
-      for 0x00 as the detect path would; otherwise it defers to
-      lDRV_SDSPI_DetectCmdErrorKind. Without it a completed CMD10 reads 'T'.
+  D10 lDRV_SDSPI_DetectPollDone counts 'A' in detFailReleased, not in
+      detFailCmd, and records R1 0x00 for it, as for 'X' and 'W'.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies. Each mutant names the pin it targets, and
@@ -175,9 +168,9 @@ def problems(sd, spi):
     rb = s.find('void DRV_SDSPI_ReleaseBus(SYS_MODULE_OBJ object)')
     rblk = block(s, rb) if rb >= 0 else None
     inrel = [c for c in calls if rblk and rblk[0] <= c < rblk[1]]
-    if len(calls) != 8 or len(inside) != 6 or len(inrel) != 2:
+    if len(calls) != 7 or len(inside) != 6 or len(inrel) != 1:
         out.append('D3: %d callers of %s (%d in the poll span, %d in ReleaseBus), '
-                   'want exactly 8: 6 and 2' % (len(calls), DONE.rstrip('('),
+                   'want exactly 7: 6 and 1' % (len(calls), DONE.rstrip('('),
                                                len(inside), len(inrel)))
 
     # D4
@@ -296,33 +289,14 @@ def problems(sd, spi):
                 out.append('D7: CHK_FOR_DETCH must clear %s before it arms' % flag)
 
     # D10
-    ke = s.find('static uint8_t lDRV_SDSPI_DetectCmdErrorKind(')
-    kf = s[slice(*block(s, ke))] if ke >= 0 else ''
-    rr = re.search(r'const\s+bool\s+resyncRunning\s*=(.*?);', kf, flags=re.S)
-    states = sorted(re.findall(r'dObj->cmdState\s*==\s*(DRV_SDSPI_CMD_RESYNC_\w+)',
-                               rr.group(1))) if rr else []
-    want10 = sorted('DRV_SDSPI_CMD_RESYNC_' + x
-                    for x in ('START', 'FLUSH', 'BUSY_CHECK', 'STOP'))
-    if states != want10:
-        out.append('D10: resyncRunning names %s, want %s' % (states, want10))
-    wb10 = re.search(r'if\s*\(\s*dObj->cmdResyncFail\s*\|\|\s*resyncRunning\s*\)'
-                     r'\s*\{\s*kind\s*=\s*\(uint8_t\)\'W\'\s*;', kf)
-    if not wb10:
-        out.append("D10: a running resync does not report 'W'")
-
-    # D11
-    rk = s.find('static uint8_t lDRV_SDSPI_ReleasedCmdKind(')
-    rkf = s[slice(*block(s, rk))] if rk >= 0 else ''
-    cm = re.search(r'const\s+bool\s+completed\s*=\s*dObj->cmdR1Read\s*&&(.*?);', rkf, flags=re.S)
-    cst = sorted(re.findall(r'dObj->cmdState\s*==\s*(DRV_SDSPI_CMD_\w+)', cm.group(1))) if cm else []
-    if cst != ['DRV_SDSPI_CMD_CONFIRM_COMPLETE', 'DRV_SDSPI_CMD_EXEC_IS_COMPLETE']:
-        out.append('D11: a completed CMD10 must need cmdR1Read and CONFIRM_COMPLETE or '
-                   'EXEC_IS_COMPLETE (got %s)' % cst)
-    if not re.search(r"if\s*\(\s*completed\s*\)\s*\{\s*kind\s*=\s*\(\s*dObj->cmdResponse\.response1\.byte"
-                     r"\s*!=\s*0x00U\s*\)\s*\?\s*\(uint8_t\)'R'\s*:\s*\(uint8_t\)'C'\s*;", rkf):
-        out.append("D11: a completed CMD10 must read 'R' for a nonzero R1, else 'C'")
-    if not re.search(r'else\s*\{\s*kind\s*=\s*lDRV_SDSPI_DetectCmdErrorKind\(\s*dObj\s*\)\s*;', rkf):
-        out.append('D11: a CMD10 cut short must defer to lDRV_SDSPI_DetectCmdErrorKind')
+    pdi = s.find('static void lDRV_SDSPI_DetectPollDone(')
+    pd10 = s[slice(*block(s, pdi))] if pdi >= 0 else ''
+    if not re.search(r"case\s*\(uint8_t\)'A'\s*:\s*dObj->detFailReleased\+\+\s*;\s*break\s*;", pd10):
+        out.append("D10: 'A' must count in detFailReleased")
+    r1t = re.search(r'const\s+uint8_t\s+r1\s*=(.*?)\?', pd10, flags=re.S)
+    r1k = sorted(re.findall(r"kind\s*==\s*\(uint8_t\)'(\w)'", r1t.group(1))) if r1t else []
+    if r1k != ['A', 'W', 'X']:
+        out.append("D10: R1 0x00 is recorded for %s, want A, W and X" % r1k)
 
     # D8
     if not rblk:
@@ -331,24 +305,21 @@ def problems(sd, spi):
         f = s[rblk[0]:rblk[1]]
         kinds = [re.sub(r'\s+', ' ', g).strip() for g in
                  re.findall(r'lDRV_SDSPI_DetectPollDone\(\s*dObj\s*,\s*(.*?)\)\s*;', f)]
-        if kinds != ['lDRV_SDSPI_ReleasedCmdKind(dObj)', "(uint8_t)'C'"]:
-            out.append('D8: ReleaseBus counts kinds %s, want the command kind then C'
-                       % kinds)
+        if kinds != ["(uint8_t)'A'"]:
+            out.append("D8: ReleaseBus counts kinds %s, want A alone" % kinds)
         reset = f.find('dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;')
-        g1 = re.search(r'if\s*\(\s*dObj->cmdDetectState\s*==\s*'
-                       r'DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND\s*\)', f)
-        g2 = re.search(r'else\s+if\s*\(\s*\(\s*dObj->cmdDetectState\s*==\s*'
-                       r'DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT\s*\)\s*\|\|\s*'
-                       r'\(\s*dObj->cmdDetectState\s*==\s*'
-                       r'DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT\s*\)\s*\)', f)
-        b1 = f[slice(*block(f, g1.end()))] if g1 else ''
-        b2 = f[slice(*block(f, g2.end()))] if g2 else ''
-        if 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_ReleasedCmdKind(dObj));' not in b1:
-            out.append('D8: ReleaseBus does not count the command kind while CMD10 runs')
-        if "lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" not in b2:
-            out.append('D8: ReleaseBus does not count C while the CID read is due')
+        g = re.search(r'if\s*\(((?:\s*\(\s*dObj->cmdDetectState\s*==\s*\w+\s*\)\s*(?:\|\|)?)+)\)', f)
+        gst = sorted(re.findall(r'DRV_SDSPI_CMD_DETECT_\w+', g.group(1))) if g else []
+        want8 = sorted('DRV_SDSPI_CMD_DETECT_' + x for x in
+                       ('CHK_FOR_CMD_SEND', 'CHK_FR_DETACH_RD_CID_DAT',
+                        'CHK_FOR_DETACH_PRCS_CID_DAT'))
+        if gst != want8:
+            out.append('D8: ReleaseBus counts a poll in %s, want %s' % (gst, want8))
+        b1 = f[slice(*block(f, g.end()))] if g else ''
+        if "lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'A');" not in b1:
+            out.append("D8: ReleaseBus does not count A for a poll in flight")
         last = max(f.find(DONE), f.rfind(DONE))
-        if reset < 0 or not g1 or g1.start() > reset or last > reset:
+        if reset < 0 or not g or g.start() > reset or last > reset:
             out.append('D8: ReleaseBus must count the poll before it resets the '
                        'detect state to START_INIT')
 
@@ -401,11 +372,8 @@ def mutants(sd, spi):
     nl = '\n'
     q = "(uint8_t)'"
     cmd_kind = 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));'
-    rel_kind = 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_ReleasedCmdKind(dObj));'
-    rel_cmd = ('    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)' + nl +
-               '    {' + nl + '        ' + rel_kind + nl)
-    rel_cmd_head = ('    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)' + nl +
-                    '    {' + nl)
+    rel_a = "        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'A');" + nl
+    rel_cid = ('        (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT) ||' + nl)
     rel_reset = ('    /* Restart detection from scratch when polling resumes. */' + nl +
                  '    dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;' + nl)
     rel_comment = ('    /* #1657: a detect poll in flight is abandoned here, and detection restarts' + nl)
@@ -486,22 +454,13 @@ def mutants(sd, spi):
         m('resync flag never set', 'D7',
           '        dObj->cmdResyncFail = true;     /* #1657 */' + nl, ''),
         # D8: ReleaseBus (anchored on its own block, not an earlier call)
-        m('abandoned CMD10 not counted at release', 'D8', rel_cmd, rel_cmd_head),
-        m('abandoned CMD10 counted as C at release', 'D8', rel_cmd,
-          rel_cmd_head + "        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" + nl),
+        m('abandoned poll not counted at release', 'D8', rel_a, ''),
+        m('abandoned poll counted as C at release', 'D8', rel_a,
+          "        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" + nl),
+        m('abandoned poll counted with its command kind at release', 'D8', rel_a,
+          '        ' + cmd_kind + nl),
         move('release count after the reset', 'D8', rel_reset, rel_comment),
-        m('release counts the flag kind, ignoring a completed CMD10', 'D8', rel_cmd,
-          rel_cmd_head + '        ' + cmd_kind + nl),
-        # D11
-        m('a stale completed state counts as this CMD10', 'D11',
-          'const bool completed = dObj->cmdR1Read &&', 'const bool completed = true &&'),
-        m('only EXEC_IS_COMPLETE counts as completed', 'D11',
-          '((dObj->cmdState == DRV_SDSPI_CMD_CONFIRM_COMPLETE) ||', '((false) ||'),
-        m('a completed CMD10 with R1 0x00 reads R', 'D11',
-          "!= 0x00U) ? (uint8_t)'R' : (uint8_t)'C';", "!= 0x00U) ? (uint8_t)'R' : (uint8_t)'R';"),
-        m('a cut-short CMD10 reads a constant X', 'D11',
-          nl + '        kind = lDRV_SDSPI_DetectCmdErrorKind(dObj);' + nl,
-          nl + "        kind = (uint8_t)'X';" + nl),
+        m('a CID state not counted at release', 'D8', rel_cid, ''),
         # D9
         m('accepted flag not cleared at arm', 'D9',
           nl + '                    dObj->detXferAccepted = false;' + nl, nl),
@@ -512,11 +471,10 @@ def mutants(sd, spi):
         m('capture not gated on an accepted submit', 'D9',
           'const bool captured = dObj->detXferAccepted &&', 'const bool captured = true &&'),
         # D10
-        m('a running resync reads as its flags', 'D10',
-          'if (dObj->cmdResyncFail || resyncRunning)', 'if (dObj->cmdResyncFail)'),
-        m('one resync state missing', 'D10',
-          '                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_BUSY_CHECK) ||' + nl,
-          ''),
+        m('A counted as a command failure', 'D10',
+          "            case (uint8_t)'A': dObj->detFailReleased++; break;" + nl, ''),
+        m('A records the stale R1', 'D10',
+          " ||" + nl + "                        (kind == (uint8_t)'A'))", ")"),
     ]
     # a fourth set, in the CS-disabled write (not a poll submit)
     cs = sd.find('bool DRV_SDSPI_SPIWriteWithChipSelectDisabled(')
@@ -591,7 +549,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1657_detect_wiring: D1-D11 OK (with D1k)')
+        print('check_1657_detect_wiring: D1-D10 OK (with D1k)')
     return 1 if out else 0
 
 

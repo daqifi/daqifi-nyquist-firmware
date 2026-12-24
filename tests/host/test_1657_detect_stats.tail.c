@@ -54,7 +54,8 @@ TEST(each_failure_counts_in_its_kind_and_fails_is_their_sum)
     ASSERT_EQ(s.failNoReply, 1U);
     ASSERT_EQ(s.failCmd, 1U);
     ASSERT_EQ(s.failCid, 1U);
-    ASSERT_EQ(s.fails, s.failR1 + s.failNoReply + s.failCmd + s.failCid);
+    ASSERT_EQ(s.failReleased, 0U);
+    ASSERT_EQ(s.fails, s.failR1 + s.failNoReply + s.failCmd + s.failCid + s.failReleased);
     /* the SD driver's own previous transfer, ending 0xFF: in neither split */
     ASSERT_EQ(s.pollsAfterOther, 0U);
     ASSERT_EQ(s.pollsLastBit0, 0U);
@@ -131,61 +132,22 @@ TEST(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1)
     ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
 }
 
-/* DRV_SDSPI_ReleaseBus counts a poll it cuts short mid-resync: that resync
- * never reached lDRV_SDSPI_WriteResyncEnd, so no flag says so. */
-TEST(a_resync_still_running_is_w_and_nothing_else_is)
+/* DRV_SDSPI_ReleaseBus counts a poll it abandons as 'A', in a counter of its
+ * own: the release is the cause, so it is not a command failure, and the R1
+ * the command never got to judge is not kept. */
+TEST(a_released_poll_counts_as_a_in_its_own_counter)
 {
-    static const DRV_SDSPI_CMD_STATE_STUB resync[] = {
-        DRV_SDSPI_CMD_RESYNC_START, DRV_SDSPI_CMD_RESYNC_FLUSH,
-        DRV_SDSPI_CMD_RESYNC_BUSY_CHECK, DRV_SDSPI_CMD_RESYNC_STOP };
     DRV_SDSPI_OBJ* d = fresh();
-    for (unsigned i = 0U; i < 4U; i++)
-    {
-        d->cmdState = resync[i];
-        ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
-        d->cmdR1Read = true;                    /* still W: the resync is the cause */
-        ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
-        d->cmdR1Read = false;
-    }
-    d->cmdState = DRV_SDSPI_CMD_FRAME_PACKET;
-    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
-    d->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;
-    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
-    d->cmdState = DRV_SDSPI_CMD_EXEC_ERROR;
-    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
-}
-
-/* DRV_SDSPI_ReleaseBus with CMD10 as the poll's command: a CMD10 that
- * completed is what the detect path would have made of it, R for a nonzero
- * R1 and C (its CID read due) for 0x00, never T; one cut short keeps the
- * flag-based kind; and a completed state left by the LAST command (flags
- * cleared at arm, so no R1 read) is not this poll's completion. */
-TEST(a_released_cmd10_is_classified_as_the_detect_path_would)
-{
-    static const DRV_SDSPI_CMD_STATE_STUB done[] = {
-        DRV_SDSPI_CMD_CONFIRM_COMPLETE, DRV_SDSPI_CMD_EXEC_IS_COMPLETE };
-    DRV_SDSPI_OBJ* d = fresh();
-    for (unsigned i = 0U; i < 2U; i++)
-    {
-        d->cmdState = done[i];
-        d->cmdR1Read = true;
-        d->cmdResponse.response1.byte = 0x04U;
-        ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'R');
-        d->cmdResponse.response1.byte = 0x00U;
-        ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'C');
-        d->cmdR1Read = false;                   /* the last command's state */
-        d->cmdResponse.response1.byte = 0x04U;  /* and its stale R1 */
-        ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'X');
-    }
-    d->cmdState = DRV_SDSPI_CMD_FRAME_PACKET;   /* R1 in, trailing clocks cut */
+    ho(true, false, 0xFFU);
     d->cmdR1Read = true;
-    ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'T');
-    d->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;
-    d->cmdR1Read = false; d->cmdNoReply = true;
-    ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'F');
-    d->cmdNoReply = false;
-    d->cmdState = DRV_SDSPI_CMD_RESYNC_BUSY_CHECK;
-    ASSERT_EQ(lDRV_SDSPI_ReleasedCmdKind(d), (uint8_t)'W');
+    d->cmdResponse.response1.byte = 0x04U; lDRV_SDSPI_DetectPollDone(d, (uint8_t)'A');
+    DRV_SDSPI_DETECT_STATS s = st();
+    ASSERT_EQ(s.polls, 1U);
+    ASSERT_EQ(s.fails, 1U);
+    ASSERT_EQ(s.failReleased, 1U);
+    ASSERT_EQ(s.failR1 + s.failNoReply + s.failCmd + s.failCid, 0U);
+    ASSERT_EQ(s.ringCount, 1U);
+    ASSERT_EQ(s.ringKind[0], (uint8_t)'A'); ASSERT_EQ(s.ringR1[0], 0x00U);
 }
 
 TEST(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1)
@@ -274,8 +236,7 @@ int main(void)
     RUN(an_uncaptured_poll_counts_in_neither_split);
     RUN(a_record_with_no_accepted_submit_is_not_the_polls);
     RUN(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1);
-    RUN(a_resync_still_running_is_w_and_nothing_else_is);
-    RUN(a_released_cmd10_is_classified_as_the_detect_path_would);
+    RUN(a_released_poll_counts_as_a_in_its_own_counter);
     RUN(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1);
     RUN(a_poll_is_counted_inside_one_critical_section);
     RUN(the_rings_keep_the_newest_entries_oldest_first);

@@ -43,6 +43,7 @@ typedef struct
     uint32_t failNoReply;
     uint32_t failCmd;
     uint32_t failCid;
+    uint32_t failReleased;
     uint32_t pollsAfterOther;
     uint32_t failsAfterOther;
     uint32_t pollsLastBit0;
@@ -57,23 +58,9 @@ typedef struct
 } DRV_SDSPI_DETECT_STATS;
 
 typedef struct { struct { uint8_t byte; } response1; } RESP;
-/* The command states the kind helpers name, and two they do not. */
-typedef enum
-{
-    DRV_SDSPI_CMD_FRAME_PACKET = 0,
-    DRV_SDSPI_CMD_CONFIRM_COMPLETE,
-    DRV_SDSPI_CMD_EXEC_IS_COMPLETE,
-    DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR,
-    DRV_SDSPI_CMD_RESYNC_START,
-    DRV_SDSPI_CMD_RESYNC_FLUSH,
-    DRV_SDSPI_CMD_RESYNC_BUSY_CHECK,
-    DRV_SDSPI_CMD_RESYNC_STOP,
-    DRV_SDSPI_CMD_EXEC_ERROR
-} DRV_SDSPI_CMD_STATE_STUB;
 typedef struct
 {
     DRV_HANDLE spiDrvHandle;
-    DRV_SDSPI_CMD_STATE_STUB cmdState;
     RESP       cmdResponse;
     bool       cmdNoReply;
     bool       cmdR1Read;
@@ -81,6 +68,7 @@ typedef struct
     bool       detXferAccepted;
     uint32_t   csTrailTimeouts;
     uint32_t   detPolls, detFails, detFailR1, detFailNoReply, detFailCmd, detFailCid;
+    uint32_t   detFailReleased;
     uint32_t   detPollsAfterOther, detFailsAfterOther, detPollsLastBit0, detFailsLastBit0;
     uint32_t   detPollsUncaptured, detRingSeq;
     uint8_t    detRingKind[DRV_SDSPI_DETECT_RING_LEN];

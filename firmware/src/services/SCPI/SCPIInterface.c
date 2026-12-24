@@ -11555,21 +11555,22 @@ _Static_assert((SPIBUS_STATS_SNAP_OFFSET % 8U) == 0U,
  * the bus did just before (DRV_SDSPI_DETECT_STATS documents every field).
  * They are a view of their own, not appended to the default reply: appended
  * there they took its worst case to 1549 B, more than the smallest WiFi write
- * ring (STREAMING_WIFI_MIN, 1400 B) can ever hold, and a TCP write is all or
- * nothing. Longest reply, every number at its widest (10 digits):
+ * ring (STREAMING_WIFI_MIN, 1400 B) can ever hold, and each TCP write is all
+ * or nothing. Longest reply, every number at its widest (10 digits):
  *   SdDetPolls= 21  ,SdDetFails= 22  ,SdDetFailR1= 23
  *   ,SdDetFailNoReply= 28  ,SdDetFailCmd= 24  ,SdDetFailCid= 24
+ *   ,SdDetFailReleased= 29
  *   ,SdDetPollsAfterOther= 32  ,SdDetFailsAfterOther= 32
  *   ,SdDetPollsLastBit0= 30  ,SdDetFailsLastBit0= 30
- *   ,SdDetPollsUncaptured= 32  ,SdCsTrailTimeouts= 29              327
+ *   ,SdDetPollsUncaptured= 32  ,SdCsTrailTimeouts= 29              356
  *   ,SdDetLast= 11 + 8 x "K/HH" (4) + 7 ';'                         50
  *   ,SdWrAbortR1= 13 + 8 x "HH" (2) + 7 ';'                         36
  *   NUL                                                              1
- * = 414. Recompute this if a field is added;
+ * = 443. Recompute this if a field is added;
  * tests/host/test_1337_spibus_stats_budget renders the worst case and requires
  * exactly this length. Built in the shared response buffer like the default
  * reply, with the snapshot at SPIBUS_STATS_SNAP_OFFSET. */
-#define SPIBUS_SDDET_MAX_LEN      414U
+#define SPIBUS_SDDET_MAX_LEN      443U
 _Static_assert(SPIBUS_SDDET_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
                "SPIBus:STATs? 1 reply overlaps its snapshot");
 _Static_assert(SPIBUS_STATS_SNAP_OFFSET + sizeof(DRV_SDSPI_DETECT_STATS)
@@ -11594,13 +11595,15 @@ static scpi_result_t SpiBusSdDetectStatsGet(scpi_t * context)
     uint32_t i;
     int n = snprintf(out, cap,
                      "SdDetPolls=%lu,SdDetFails=%lu,SdDetFailR1=%lu,SdDetFailNoReply=%lu,"
-                     "SdDetFailCmd=%lu,SdDetFailCid=%lu,SdDetPollsAfterOther=%lu,"
+                     "SdDetFailCmd=%lu,SdDetFailCid=%lu,SdDetFailReleased=%lu,"
+                     "SdDetPollsAfterOther=%lu,"
                      "SdDetFailsAfterOther=%lu,SdDetPollsLastBit0=%lu,"
                      "SdDetFailsLastBit0=%lu,SdDetPollsUncaptured=%lu,"
                      "SdCsTrailTimeouts=%lu,SdDetLast=",
                      (unsigned long)ds->polls, (unsigned long)ds->fails,
                      (unsigned long)ds->failR1, (unsigned long)ds->failNoReply,
                      (unsigned long)ds->failCmd, (unsigned long)ds->failCid,
+                     (unsigned long)ds->failReleased,
                      (unsigned long)ds->pollsAfterOther,
                      (unsigned long)ds->failsAfterOther,
                      (unsigned long)ds->pollsLastBit0,
@@ -11629,17 +11632,19 @@ static scpi_result_t SpiBusSdDetectStatsGet(scpi_t * context)
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
     }
-    /* Over TCP a write is all or nothing: behind a full ring the whole body is
-     * refused while the quotes still fit, and the client reads "" (#1689).
-     * Report that as an error rather than return OK with nothing delivered. */
+    /* A reply is several transport writes (the ',' delimiter, each quote, the
+     * body; libscpi writes the line ending after this returns), and over TCP
+     * each is all or nothing: behind a full ring one can be refused whole, so
+     * the client may read "" or an unterminated value (#1689). A short write
+     * is logged. It is not pushed as an SCPI error: over TCP an error is
+     * echoed as a line of its own, which after a part-written reply would be
+     * read as the reply to the next query. */
     const size_t want = strlen(out) + 2U + ((context->output_count > 0) ? 1U : 0U);
     const size_t got = SCPI_ResultText(context, out);
     SCPI_ResponseBuf_Give();
     if (ScpiBoundedWrite_IsShort(got, want)) {
         LOG_E("SPIBus:STATs? 1 reply cut short: %u of %u B written (#1689)",
               (unsigned)got, (unsigned)want);
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-        return SCPI_RES_ERR;
     }
     return SCPI_RES_OK;
 }

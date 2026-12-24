@@ -1005,12 +1005,10 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    A poll is counted when it reaches an outcome: the CID matched (card still
    there), or one of the failures below, each of which reports the card
    DETACHED. A poll still in flight when DRV_SDSPI_ReleaseBus takes the bus
-   back (the SD task's hold watchdog, or a suspend) is counted too, because
-   detection then restarts and reports the card removed: as its command's kind
-   while CMD10 runs ('X' if its frame was never sent; 'W' if a resync was
-   running; 'R' or 'C', as the detect path would, if CMD10 had already
-   completed), as 'C' once the CID read was due.
-   fails = failR1 + failNoReply + failCmd + failCid.
+   back (the SD task's hold watchdog, or a suspend) is counted too, as 'A',
+   because detection then restarts and reports the card removed; the release,
+   not its command, is the cause.
+   fails = failR1 + failNoReply + failCmd + failCid + failReleased.
      failR1      'R'  CMD10 completed with a nonzero R1.
      failNoReply 'F'  CMD10 ran out of response tries: every R1 byte read was
                       0xFF, so nothing answered.
@@ -1020,9 +1018,10 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
                       failed, an aborted transfer still pending, or (rare) a
                       write-in-doubt resync that could not start its timer;
                  'W'  a write was in doubt, so a resync ran in its place, and
-                      the resync failed, or was cut short by ReleaseBus.
+                      the resync failed.
      failCid     'C'  R1 was 0x00 but the 16-byte CID read failed or did not
                       match.
+     failReleased 'A' DRV_SDSPI_ReleaseBus abandoned the poll mid-command.
 
    The handover split (DRV_SPI_HandoverArm) describes the first SD transfer
    after the poll took the bus (the CMD10 frame, or the resync's first read
@@ -1037,7 +1036,7 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
 
    ring[] holds the last DRV_SDSPI_DETECT_RING_LEN failed polls, oldest first:
    ringKind as above and ringR1, this command's R1 ('F' 0xFF, 'C' 0x00) or
-   0x00 for 'X' and 'W', which read none. wrR1[] holds the R1 of the last
+   0x00 for 'X', 'W' and 'A'. wrR1[] holds the R1 of the last
    writes (CMD24/CMD25) refused with a nonzero R1, oldest first.
    csTrailTimeouts: clocks after CS rise that timed out. A snapshot is taken in
    the critical section a poll is counted in, so it is never half a poll. */
@@ -1050,6 +1049,7 @@ typedef struct
     uint32_t failNoReply;
     uint32_t failCmd;
     uint32_t failCid;
+    uint32_t failReleased;
     uint32_t pollsAfterOther;
     uint32_t failsAfterOther;
     uint32_t pollsLastBit0;

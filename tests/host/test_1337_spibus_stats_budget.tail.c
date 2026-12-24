@@ -8,7 +8,7 @@
 static void ask(SCPI_OptionalParam opt, int32_t value)
 {
     gOpt = opt; gOptValue = value;
-    gReplies = 0; gErrors = 0; gLogE = 0; gReply[0] = '\0'; gBodyRefused = 0;
+    gReplies = 0; gErrors = 0; gLogE = 0; gReply[0] = '\0'; gRefused = REFUSE_NONE;
 }
 
 TEST(default_reply_worst_case_is_exactly_its_budget)
@@ -53,6 +53,7 @@ TEST(view_1_is_the_1657_block_alone_at_exactly_its_budget)
     const char* want = "SdDetPolls=4294967295,SdDetFails=4294967295,"
                        "SdDetFailR1=4294967295,SdDetFailNoReply=4294967295,"
                        "SdDetFailCmd=4294967295,SdDetFailCid=4294967295,"
+                       "SdDetFailReleased=4294967295,"
                        "SdDetPollsAfterOther=4294967295,SdDetFailsAfterOther=4294967295,"
                        "SdDetPollsLastBit0=4294967295,SdDetFailsLastBit0=4294967295,"
                        "SdDetPollsUncaptured=4294967295,SdCsTrailTimeouts=4294967295,"
@@ -69,18 +70,24 @@ TEST(view_1_is_the_1657_block_alone_at_exactly_its_budget)
     ASSERT_EQ(strlen(gReply) + 1U, (size_t)SPIBUS_SDDET_MAX_LEN);
 }
 
-/* Behind a full TCP ring the body is refused whole while the quotes fit: the
- * client would read "". The view reports that instead of returning OK. */
-TEST(view_1_with_its_body_refused_is_an_error_not_an_empty_ok)
+/* Behind a full TCP ring a piece of the reply is refused whole: the body
+ * (the client reads "") or the closing quote. Either is logged, and neither
+ * is pushed as an SCPI error, which over TCP would be a line of its own
+ * after the part-written reply. */
+TEST(a_refused_piece_of_view_1_is_logged_and_adds_no_error_line)
 {
-    scpi_t ctx = { 0 };
-    ask(SCPI_OPT_PRESENT, 1);
-    gBodyRefused = 1;
-    ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_ERR);
-    ASSERT_EQ(gReplies, 1);
-    ASSERT_EQ(gErrors, 1);
-    ASSERT_EQ(gLogE, 1);
-    ASSERT_EQ(gTaken, 0);
+    static const int refused[] = { REFUSE_BODY, REFUSE_CLOSE };
+    for (unsigned i = 0U; i < 2U; i++)
+    {
+        scpi_t ctx = { 0 };
+        ask(SCPI_OPT_PRESENT, 1);
+        gRefused = refused[i];
+        ASSERT_EQ(SCPI_DiagSpiBusStatsGet(&ctx), SCPI_RES_OK);
+        ASSERT_EQ(gReplies, 1);
+        ASSERT_EQ(gErrors, 0);
+        ASSERT_EQ(gLogE, 1);
+        ASSERT_EQ(gTaken, 0);
+    }
 }
 
 /* A ',' before the reply (an earlier result in the same message) is part of
@@ -132,7 +139,7 @@ int main(void)
     RUN(default_reply_still_ends_with_the_five_abort_counters);
     RUN(an_explicit_0_is_the_default_reply);
     RUN(view_1_is_the_1657_block_alone_at_exactly_its_budget);
-    RUN(view_1_with_its_body_refused_is_an_error_not_an_empty_ok);
+    RUN(a_refused_piece_of_view_1_is_logged_and_adds_no_error_line);
     RUN(view_1_after_an_earlier_result_is_not_a_short_write);
     RUN(both_replies_fit_the_smallest_wifi_ring);
     RUN(another_view_is_refused_with_no_reply);

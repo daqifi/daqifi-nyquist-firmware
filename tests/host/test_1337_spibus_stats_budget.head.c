@@ -61,15 +61,20 @@ static char gReply[4096];
 static int gReplies;
 /* What libscpi's SCPI_ResultText returns: the bytes the transport accepted,
  * a ',' delimiter first when an earlier result is in this message, then the
- * quoted text (no quote inside these replies). gBodyRefused models an all or
- * nothing TCP write refusing the body while the quotes still fit (#1689). */
-static int gBodyRefused;
+ * quoted text (no quote inside these replies), each a write of its own.
+ * gRefused models an all or nothing TCP write refusing one of them whole
+ * (#1689): REFUSE_BODY with both quotes taken, REFUSE_CLOSE with only the
+ * closing quote refused. */
+enum { REFUSE_NONE = 0, REFUSE_BODY, REFUSE_CLOSE };
+static int gRefused;
 static size_t SCPI_ResultText(scpi_t* c, const char* s)
 {
     size_t n = (c->output_count > 0U) ? 1U : 0U;
     gReplies++;
-    snprintf(gReply, sizeof gReply, "%s", gBodyRefused ? "" : s);
-    n += 2U + (gBodyRefused ? 0U : strlen(s));
+    snprintf(gReply, sizeof gReply, "%s", (gRefused == REFUSE_BODY) ? "" : s);
+    n += 1U;                                        /* opening quote */
+    n += (gRefused == REFUSE_BODY) ? 0U : strlen(s);
+    n += (gRefused == REFUSE_CLOSE) ? 0U : 1U;      /* closing quote */
     c->output_count++;
     return n;
 }
@@ -129,7 +134,7 @@ static void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ o, DRV_SDSPI_ABORT_STATS* s)
  * and each R1 two hex digits, so any kind/R1 gives the same length. */
 typedef struct
 {
-    uint32_t polls, fails, failR1, failNoReply, failCmd, failCid;
+    uint32_t polls, fails, failR1, failNoReply, failCmd, failCid, failReleased;
     uint32_t pollsAfterOther, failsAfterOther, pollsLastBit0, failsLastBit0;
     uint32_t pollsUncaptured, csTrailTimeouts, ringCount;
     uint8_t  ringKind[DRV_SDSPI_DETECT_RING_LEN];
@@ -141,6 +146,7 @@ static void DRV_SDSPI_GetDetectStats(SYS_MODULE_OBJ o, DRV_SDSPI_DETECT_STATS* s
 {
     (void)o;
     s->polls = s->fails = s->failR1 = s->failNoReply = s->failCmd = s->failCid = U32MAX;
+    s->failReleased = U32MAX;
     s->pollsAfterOther = s->failsAfterOther = s->pollsLastBit0 = s->failsLastBit0 = U32MAX;
     s->pollsUncaptured = s->csTrailTimeouts = U32MAX;
     s->ringCount = DRV_SDSPI_DETECT_RING_LEN;

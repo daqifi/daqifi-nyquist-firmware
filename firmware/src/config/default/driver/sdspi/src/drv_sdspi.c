@@ -1060,7 +1060,8 @@ static void lDRV_SDSPI_WriteResyncTasks(DRV_SDSPI_OBJ* dObj)
  * documents), split by what its first transfer followed on the bus. Every
  * update is in one critical section, so DRV_SDSPI_GetDetectStats never sees a
  * poll half counted. The ring keeps this command's R1 for 'R', 'F', 'T' and
- * 'C', and 0x00 for 'X' and 'W', which read none. Diagnostics only: every
+ * 'C', and 0x00 for 'X', 'W' and 'A' ('A' is a poll abandoned mid-command,
+ * whose R1, if any, the command never got to judge). Diagnostics only: every
  * caller takes the same branch it took before. SD task only (DRV_SDSPI_
  * ReleaseBus, which also counts a poll, is called from the SD task too). */
 static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
@@ -1073,7 +1074,8 @@ static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
                           DRV_SPI_HandoverGet(dObj->spiDrvHandle, &other, &lastTx);
     const bool afterOther = captured && other;
     const bool bit0 = captured && ((lastTx & 0x01U) == 0U);
-    const uint8_t r1 = ((kind == (uint8_t)'X') || (kind == (uint8_t)'W'))
+    const uint8_t r1 = ((kind == (uint8_t)'X') || (kind == (uint8_t)'W') ||
+                        (kind == (uint8_t)'A'))
                        ? 0x00U : dObj->cmdResponse.response1.byte;
     OSAL_CRITSECT_DATA_TYPE crit;
     uint32_t idx;
@@ -1100,6 +1102,7 @@ static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
             case (uint8_t)'R': dObj->detFailR1++;      break;
             case (uint8_t)'F': dObj->detFailNoReply++; break;
             case (uint8_t)'C': dObj->detFailCid++;     break;
+            case (uint8_t)'A': dObj->detFailReleased++; break;
             default:           dObj->detFailCmd++;     break;   /* 'T', 'X', 'W' */
         }
         if (afterOther)
@@ -1124,18 +1127,13 @@ static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
  * the card never answered); 'T' its R1 arrived but a later transfer (the 8
  * trailing clocks) failed or was refused; 'X' it failed before any R1 (a
  * refused or failed command transfer, an aborted transfer pending, or a
- * resync whose timer could not start). A resync still running counts as 'W'
- * too: only DRV_SDSPI_ReleaseBus, which cuts it short, sees one. Not
+ * resync whose timer could not start). Not
  * response1.byte, which nothing resets per command. */
 static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ* const dObj)
 {
     uint8_t kind = (uint8_t)'X';
-    const bool resyncRunning = (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_START) ||
-                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_FLUSH) ||
-                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_BUSY_CHECK) ||
-                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_STOP);
 
-    if (dObj->cmdResyncFail || resyncRunning)
+    if (dObj->cmdResyncFail)
     {
         kind = (uint8_t)'W';
     }
@@ -1150,30 +1148,6 @@ static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ* const dObj)
     else
     {
         /* 'X' */
-    }
-    return kind;
-}
-
-/* #1657: the kind of a poll DRV_SDSPI_ReleaseBus abandons while CMD10 is its
- * command. A CMD10 that already completed, its R1 read (cmdR1Read: cleared
- * when the poll arms, so not the last command's) and its state CONFIRM_COMPLETE
- * or EXEC_IS_COMPLETE, is classified as the detect state machine would have:
- * 'R' for a nonzero R1, else 'C', its CID read being due. Anything else was
- * cut short: lDRV_SDSPI_DetectCmdErrorKind. */
-static uint8_t lDRV_SDSPI_ReleasedCmdKind(const DRV_SDSPI_OBJ* const dObj)
-{
-    uint8_t kind;
-    const bool completed = dObj->cmdR1Read &&
-                           ((dObj->cmdState == DRV_SDSPI_CMD_CONFIRM_COMPLETE) ||
-                            (dObj->cmdState == DRV_SDSPI_CMD_EXEC_IS_COMPLETE));
-
-    if (completed)
-    {
-        kind = (dObj->cmdResponse.response1.byte != 0x00U) ? (uint8_t)'R' : (uint8_t)'C';
-    }
-    else
-    {
-        kind = lDRV_SDSPI_DetectCmdErrorKind(dObj);
     }
     return kind;
 }
@@ -1850,8 +1824,8 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
                 if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)
                 {
                     /* #1657: record what the poll's first transfer follows,
-                     * and start it with no command's flags: ReleaseBus can
-                     * count it before its CMD10 reaches FRAME_PACKET. */
+                     * and start it with no command's flags, whatever ran
+                     * last. */
                     dObj->cmdNoReply = false;
                     dObj->cmdR1Read = false;
                     dObj->cmdResyncFail = false;
@@ -3718,6 +3692,7 @@ SYS_MODULE_OBJ DRV_SDSPI_Initialize
     dObj->detFailNoReply        = 0U;
     dObj->detFailCmd            = 0U;
     dObj->detFailCid            = 0U;
+    dObj->detFailReleased       = 0U;
     dObj->detPollsAfterOther    = 0U;
     dObj->detFailsAfterOther    = 0U;
     dObj->detPollsLastBit0      = 0U;
@@ -4019,20 +3994,15 @@ void DRV_SDSPI_ReleaseBus(SYS_MODULE_OBJ object)
 
     /* #1657: a detect poll in flight is abandoned here, and detection restarts
      * from START_INIT, which reports the card removed. That is a poll ending
-     * in a removal like any other, so it is counted: as its command's kind
-     * while CMD10 runs, as 'C' once its CID read was due. */
-    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)
+     * in a removal like any other, so it is counted, as 'A': the release is
+     * the cause. Its command's own outcome is not judged: a transfer may have
+     * finished that the state machine has not consumed yet, and guessing what
+     * it would have made of it is how a healthy poll gets a failure kind. */
+    if ((dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND) ||
+        (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT) ||
+        (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT))
     {
-        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_ReleasedCmdKind(dObj));
-    }
-    else if ((dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT) ||
-             (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT))
-    {
-        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');
-    }
-    else
-    {
-        /* No poll in flight. */
+        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'A');
     }
 
     /* Restart detection from scratch when polling resumes. */
@@ -4597,6 +4567,7 @@ void DRV_SDSPI_GetDetectStats(SYS_MODULE_OBJ object, DRV_SDSPI_DETECT_STATS* sta
     stats->failNoReply = dObj->detFailNoReply;
     stats->failCmd = dObj->detFailCmd;
     stats->failCid = dObj->detFailCid;
+    stats->failReleased = dObj->detFailReleased;
     stats->pollsAfterOther = dObj->detPollsAfterOther;
     stats->failsAfterOther = dObj->detFailsAfterOther;
     stats->pollsLastBit0 = dObj->detPollsLastBit0;

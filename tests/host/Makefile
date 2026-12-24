@@ -6159,13 +6159,12 @@ $(HANDOVER1657_BIN): test_1657_spi_handover.head.c test_1657_spi_handover.tail.c
 $(DETECT1657_BIN): test_1657_detect_stats.head.c test_1657_detect_stats.tail.c \
                   test_framework.h $(SDSPI_DRV_SRC) $(RECIPES) \
                   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h
-	@# #1657: the three poll helpers and the getter, each from its signature
+	@# #1657: the two poll helpers and the getter, each from its signature
 	@# through the next column-0 '}', plus the real ring-length #define.
 	@grep -h '^#define DRV_SDSPI_DETECT_RING_LEN ' \
 	   ../../firmware/src/config/default/driver/sdspi/drv_sdspi.h > $@.ring; \
 	 sed -n -e '/^static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ\* const dObj, uint8_t kind)[[:space:]]*$$/,/^}/p' \
 	        -e '/^static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ\* const dObj)[[:space:]]*$$/,/^}/p' \
-	        -e '/^static uint8_t lDRV_SDSPI_ReleasedCmdKind(const DRV_SDSPI_OBJ\* const dObj)[[:space:]]*$$/,/^}/p' \
 	        -e '/^void DRV_SDSPI_GetDetectStats(SYS_MODULE_OBJ object, DRV_SDSPI_DETECT_STATS\* stats)[[:space:]]*$$/,/^}/p' \
 	        $(SDSPI_DRV_SRC) > $@.body; \
 	 lines=`wc -l < $@.body | tr -d ' '`; \
@@ -6173,12 +6172,10 @@ $(DETECT1657_BIN): test_1657_detect_stats.head.c test_1657_detect_stats.tail.c \
 	 test `wc -l < $@.ring` -eq 1 && \
 	 grep -q '^static void lDRV_SDSPI_DetectPollDone' $@.body && \
 	 grep -q '^static uint8_t lDRV_SDSPI_DetectCmdErrorKind' $@.body && \
-	 grep -q '^static uint8_t lDRV_SDSPI_ReleasedCmdKind' $@.body && \
 	 grep -q '^void DRV_SDSPI_GetDetectStats' $@.body && \
 	 test "$$lines" -ge 60 && test "$$lines" -le 200 && test "$$last" = "}" \
 	  || { echo "ERROR: could not extract lDRV_SDSPI_DetectPollDone(),"; \
-	       echo "       lDRV_SDSPI_DetectCmdErrorKind(), lDRV_SDSPI_ReleasedCmdKind()"; \
-	       echo "       and DRV_SDSPI_GetDetectStats()"; \
+	       echo "       lDRV_SDSPI_DetectCmdErrorKind() and DRV_SDSPI_GetDetectStats()"; \
 	       echo "       (or DRV_SDSPI_DETECT_RING_LEN) from the SD driver: got $$lines"; \
 	       echo "       lines ending in '$$last'. Each range is its signature through"; \
 	       echo "       the next column-0 '}'."; \
