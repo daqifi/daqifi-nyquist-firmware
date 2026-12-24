@@ -956,6 +956,16 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
 }
 
 #define UDP_BUFFER_SIZE 1460
+// Shortest time between two attempts to re-open a deaf discovery socket.
+#define UDP_DISCOVERY_REOPEN_MS 1000u
+
+// The discovery socket is open, but no receive is outstanding on it and none
+// will come: only a completed receive requests the next one, so a request the
+// WINC refused (no buffer free), or one that ended without data, stops
+// discovery until the link restarts.  Set where that happens (WINC driver
+// task), cleared by OpenUdpSocket, acted on by ServiceUdpDiscoverySocket.
+// The mDNS socket has the same recovery (#58).
+static volatile bool gUdpDiscoveryDeaf = false;
 
 static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessage) {
     static uint8_t udpBuffer[UDP_BUFFER_SIZE];
@@ -984,7 +994,9 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
             if ((NULL != pBindMessage) && (0 == pBindMessage->status)) {
                 if (socket == gStateMachineContext.udpServerSocket) {
                     LOG_D("UDP socket bind successful (socket=%d), starting recvfrom on port %d\r\n", socket, WIFI_MANAGER_UDP_LISTEN_PORT);
-                    recvfrom(socket, udpBuffer, UDP_BUFFER_SIZE, 0);
+                    if (recvfrom(socket, udpBuffer, UDP_BUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {
+                        gUdpDiscoveryDeaf = true;
+                    }
                     SendEvent(WIFI_MANAGER_EVENT_UDP_SOCKET_CONNECTED);
                 } else if (gStateMachineContext.pTcpServerContext != NULL &&
                            socket == gStateMachineContext.pTcpServerContext->serverSocket) {
@@ -1156,9 +1168,15 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 LOG_D("UDP Discovery: Sending response to %s:%d (packet size: %d, socket=%d)\r\n", s, _htons(addr.sin_port), announcePacktLen, socket);
                 // Use the socket parameter, not gStateMachineContext.udpServerSocket
                 sendto(socket, udpBuffer, announcePacktLen, 0, (struct sockaddr*) &addr, sizeof (struct sockaddr_in));
-                recvfrom(socket, udpBuffer, UDP_BUFFER_SIZE, 0);
+                if (recvfrom(socket, udpBuffer, UDP_BUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {
+                    gUdpDiscoveryDeaf = true;
+                }
             } else if (pstrRx->s16BufferSize > 0) {
                 LOG_D("UDP packet received on unexpected socket %d (expected %d)\r\n", socket, gStateMachineContext.udpServerSocket);
+            } else if (socket == gStateMachineContext.udpServerSocket) {
+                // Ended without data. socket.h: the application must close
+                // the socket, so re-open it instead of asking again.
+                gUdpDiscoveryDeaf = true;
             }
         }
             break;
@@ -1284,6 +1302,7 @@ static bool CloseUdpSocket(SOCKET *pSocket) {
 
 static bool OpenUdpSocket(SOCKET *pSocket) {
     bool returnStatus = false;
+    gUdpDiscoveryDeaf = false;
     *pSocket = socket(AF_INET, SOCK_DGRAM, 0);
     if (*pSocket >= 0) {
         LOG_D("UDP socket created successfully (socket=%d)\r\n", *pSocket);
@@ -1292,13 +1311,36 @@ static bool OpenUdpSocket(SOCKET *pSocket) {
         addr.sin_port = _htons(WIFI_MANAGER_UDP_LISTEN_PORT);
         addr.sin_addr.s_addr = 0;  // Listen on all interfaces (same as INADDR_ANY)
         int bindResult = bind(*pSocket, (struct sockaddr*) &addr, sizeof (struct sockaddr_in));
-        (void)bindResult;  // May be unused when LOG_D is disabled
         LOG_D("UDP socket bind result: %d\r\n", bindResult);
+        if (bindResult != SOCK_ERR_NO_ERROR) {
+            gUdpDiscoveryDeaf = true;  // no SOCKET_MSG_BIND will come to arm it
+        }
         returnStatus = true;
     } else {
+        gUdpDiscoveryDeaf = true;
         LOG_E("Failed to create UDP socket\r\n");
     }
     return returnStatus;
+}
+
+// Re-open the discovery socket when it went deaf (see gUdpDiscoveryDeaf).  Not
+// a plain recvfrom(): after a refused request the driver still counts it as
+// pending, and sends nothing for the next one.  Runs on WifiTask, the task that
+// opens and closes this socket everywhere else.
+static void ServiceUdpDiscoverySocket(stateMachineInst_t * const pInstance) {
+    static TickType_t lastAttemptTick = 0;
+    if (!gUdpDiscoveryDeaf ||
+        !GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_UDP_SOCKET_OPEN)) {
+        return;
+    }
+    TickType_t now = xTaskGetTickCount();
+    if ((TickType_t)(now - lastAttemptTick) < pdMS_TO_TICKS(UDP_DISCOVERY_REOPEN_MS)) {
+        return;
+    }
+    lastAttemptTick = now;
+    LOG_I("UDP discovery socket has no receive outstanding - re-opening it");
+    CloseUdpSocket(&pInstance->udpServerSocket);
+    OpenUdpSocket(&pInstance->udpServerSocket);  // failed: deaf again, next attempt
 }
 
 /**
@@ -4722,6 +4764,7 @@ static void wifi_manager_ProcessStateImpl(bool drainTcpRx) {
         ApplyPowerSavePolicy(&gStateMachineContext);
         wifi_manager_ServiceConsoleIdleTimeout();  // #663: connect-and-never-send guard
         mdns_responder_ServiceHealth();            // #58: re-open a deaf mDNS socket
+        ServiceUdpDiscoverySocket(&gStateMachineContext);  // the same for the discovery socket
     }
 
     if (gProcessStateMutex != NULL) {
