@@ -1825,6 +1825,32 @@ typedef struct
     volatile uint32_t                               refuseThroughSeq;
     volatile bool                                   refuseArmed;
     volatile uint32_t                               abortLandings;
+
+    /* #1657: detect-poll diagnostics (DRV_SDSPI_GetDetectStats). Written by the
+     * SD task only; the two rings and their sequence numbers are updated and
+     * read inside a critical section so a reader never pairs a kind with
+     * another entry's R1. */
+    uint32_t                                        detPolls;
+    uint32_t                                        detFails;
+    uint32_t                                        detFailR1;
+    uint32_t                                        detFailNoReply;
+    uint32_t                                        detFailCmd;
+    uint32_t                                        detFailCid;
+    uint32_t                                        detPollsAfterOther;
+    uint32_t                                        detFailsAfterOther;
+    uint32_t                                        detPollsLastBit0;
+    uint32_t                                        detFailsLastBit0;
+    uint32_t                                        detPollsUncaptured;
+    uint32_t                                        detRingSeq;
+    uint8_t                                         detRingKind[DRV_SDSPI_DETECT_RING_LEN];
+    uint8_t                                         detRingR1[DRV_SDSPI_DETECT_RING_LEN];
+    uint32_t                                        wrR1Seq;
+    uint8_t                                         wrR1Ring[DRV_SDSPI_DETECT_RING_LEN];
+    /* #1657: R1 of the command behind the last ABORT_R1, for the re-send log. */
+    uint8_t                                         ioAbortR1;
+    /* #1657: the current command ran out of NCR tries (every R1 byte read was
+       0xFF). Cleared when a command frame is built. Diagnostics only. */
+    bool                                            cmdNoReply;
     uint64_t                                        abortDrainStart;
     bool                                            abortDraining;
     bool                                            abortSuspect;

@@ -367,6 +367,35 @@ bool DRV_SPI_ClientHasPending(const DRV_HANDLE handle)
     return false;
 }
 
+/* DAQiFi addition (#1657): see drv_spi.h. Clearing handoverValid before
+ * setting handoverArm means a Get never pairs the new arm with an old record. */
+void DRV_SPI_HandoverArm(const DRV_HANDLE handle)
+{
+    DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+
+    if (clientObj == NULL)
+    {
+        return;
+    }
+    clientObj->handoverValid = false;
+    clientObj->handoverArm = true;
+}
+
+bool DRV_SPI_HandoverGet(const DRV_HANDLE handle, bool* const prevOther,
+                         uint8_t* const prevLastTx)
+{
+    const DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+
+    if ((clientObj == NULL) || (prevOther == NULL) || (prevLastTx == NULL)
+            || !clientObj->handoverValid)
+    {
+        return false;
+    }
+    *prevOther = clientObj->handoverPrevOther;
+    *prevLastTx = clientObj->handoverPrevLastTx;
+    return true;
+}
+
 /* DAQiFi addition (#1255): see drv_spi.h. */
 void DRV_SPI_ChipSelectHold(const DRV_HANDLE handle, bool hold)
 {
@@ -844,6 +873,26 @@ static void lDRV_SPI_UpdateTransferSetupAndAssertCS(
 
     dObj = (DRV_SPI_OBJ*)&gDrvSPIObj[clientObj->drvIndex];
 
+    /* DAQiFi addition (#1657): record what this transfer follows on the bus,
+     * if its client armed a capture, BEFORE lastClientHandle and lastTxByte
+     * move on to this transfer. See DRV_SPI_HandoverArm. */
+    if (clientObj->handoverArm)
+    {
+        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);
+        clientObj->handoverPrevLastTx = dObj->lastTxByte;
+        clientObj->handoverArm = false;
+        clientObj->handoverValid = true;
+    }
+    if ((transferObj->pTransmitData != NULL) && (transferObj->txSize > 0U)
+            && (transferObj->txSize >= transferObj->rxSize))
+    {
+        dObj->lastTxByte = ((const uint8_t*)transferObj->pTransmitData)[transferObj->txSize - 1U];
+    }
+    else
+    {
+        dObj->lastTxByte = 0xFFU;
+    }
+
     /* Update the PLIB Setup if current request is from a different client or
      * setup has been changed dynamically for the client */
     if((transferObj->clientHandle != dObj->lastClientHandle) || (clientObj->setupChanged == true))
@@ -1238,6 +1287,7 @@ SYS_MODULE_OBJ DRV_SPI_Initialize (
     dObj->nClients                  = 0;
     dObj->spiTokenCount             = 1;
     dObj->lastClientHandle          = DRV_HANDLE_INVALID;
+    dObj->lastTxByte                = 0xFFU;
     dObj->interruptNestingCount     = 0;
     dObj->isExclusive               = false;
     dObj->txDMAChannel              = spiInit->dmaChannelTransmit;
@@ -1369,6 +1419,8 @@ DRV_HANDLE DRV_SPI_Open(
             clientObj->setup.chipSelect     = SYS_PORT_PIN_NONE;
             clientObj->setupChanged         = false;
             clientObj->holdCs               = false;
+            clientObj->handoverArm          = false;
+            clientObj->handoverValid        = false;
             clientObj->drvIndex             = drvIndex;
 
             return clientObj->clientHandle;

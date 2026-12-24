@@ -4,7 +4,7 @@
  * -- from the "#1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply" comment
  * through SCPI_DiagSpiBusStatsGet's closing brace, so SPIBUS_STATS_MAX_LEN,
  * SPIBUS_STATS_SNAP_OFFSET, their _Static_asserts and every snprintf are the
- * shipped ones -- between this head and the tail. It also prepends the two
+ * shipped ones -- between this head and the tail. It also prepends the three
  * ring-length #defines read from the real driver headers.
  *
  * Every counter below answers 4294967295 (10 digits), the lock holder
@@ -97,6 +97,34 @@ static void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ o, DRV_SDSPI_ABORT_STATS* s)
 {
     (void)o;
     s->drains = s->drainTimeouts = s->dequeued = s->refused = s->lateLandings = U32MAX;
+}
+
+/* #1657: every counter at 10 digits, both rings full; a kind is one character
+ * and each R1 two hex digits, so any kind/R1 gives the same length. */
+typedef struct
+{
+    uint32_t polls, fails, failR1, failNoReply, failCmd, failCid;
+    uint32_t pollsAfterOther, failsAfterOther, pollsLastBit0, failsLastBit0;
+    uint32_t pollsUncaptured, csTrailTimeouts, ringCount;
+    uint8_t  ringKind[DRV_SDSPI_DETECT_RING_LEN];
+    uint8_t  ringR1[DRV_SDSPI_DETECT_RING_LEN];
+    uint32_t wrR1Count;
+    uint8_t  wrR1[DRV_SDSPI_DETECT_RING_LEN];
+} DRV_SDSPI_DETECT_STATS;
+static void DRV_SDSPI_GetDetectStats(SYS_MODULE_OBJ o, DRV_SDSPI_DETECT_STATS* s)
+{
+    (void)o;
+    s->polls = s->fails = s->failR1 = s->failNoReply = s->failCmd = s->failCid = U32MAX;
+    s->pollsAfterOther = s->failsAfterOther = s->pollsLastBit0 = s->failsLastBit0 = U32MAX;
+    s->pollsUncaptured = s->csTrailTimeouts = U32MAX;
+    s->ringCount = DRV_SDSPI_DETECT_RING_LEN;
+    s->wrR1Count = DRV_SDSPI_DETECT_RING_LEN;
+    for (unsigned i = 0U; i < DRV_SDSPI_DETECT_RING_LEN; i++)
+    {
+        s->ringKind[i] = (uint8_t)'R';
+        s->ringR1[i] = 0xFFU;
+        s->wrR1[i] = 0x04U;
+    }
 }
 
 /* ---- the real budget block and handler follow (spliced by the Makefile) ---- */

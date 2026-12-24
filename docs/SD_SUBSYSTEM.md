@@ -77,7 +77,7 @@ In both modes, **CS goes high on every abort**, before the exclusive lock is rel
 **What you will see:**
 
 - `SD: card rejected CRC enable (CMD59); not mounted, cannot protect it (#1217)` (`PROTect 1` only): the card refused CRC and is deliberately not mounted, so SD commands report no usable card. `PROTect 0` mounts it. Logged once until `SYST:LOG?` or `SYST:LOG:CLEar` re-arms it.
-- `SD: write in doubt, re-sending blk=N n=B (try T, cause=C)`: a write was abandoned or rejected and is being sent again. `blk` is the address the re-sent command carries (the LBA on an SDHC card, a byte address on a standard-capacity one) and `n` the blocks still to write (for a CMD25, always the whole request). `cause` is what abandoned the attempt: `xfer` (DRV_SPI reported a transfer error), `xfer-timeout` (the #567 watchdog: a completion never came), `spi-add` (DRV_SPI refused to queue a transfer), `timer`, `r1` (the card answered the write command with an error), `cmd` (the command did not complete: no R1, a bus error, or a failed resync), `token` (no valid data-response token came back), `reject` (the card rejected the block: a CRC error or write error token), `busy` (busy past 250 ms) or `release` (`DRV_SDSPI_ReleaseBus`).
+- `SD: write in doubt, re-sending blk=N n=B (try T, cause=C, R1=0xHH)`: a write was abandoned or rejected and is being sent again. `blk` is the address the re-sent command carries (the LBA on an SDHC card, a byte address on a standard-capacity one) and `n` the blocks still to write (for a CMD25, always the whole request). `cause` is what abandoned the attempt: `xfer` (DRV_SPI reported a transfer error), `xfer-timeout` (the #567 watchdog: a completion never came), `spi-add` (DRV_SPI refused to queue a transfer), `timer`, `r1` (the card answered the write command with an error), `cmd` (the command did not complete: no R1, a bus error, or a failed resync), `token` (no valid data-response token came back), `reject` (the card rejected the block: a CRC error or write error token), `busy` (busy past 250 ms) or `release` (`DRV_SDSPI_ReleaseBus`). `R1` is the card's answer to the write command when `cause` is `r1`, and `0x00` for every other cause (#1657).
 - `SD: write failed blk=N n=B tries=T cause=C`: every try failed and the write is reported failed. One line per failed request, naming the last attempt's cause. This and the line above are how a field log says what abandons writes.
 - `SD: bus released with a request in flight (state=S)`: see `DRV_SDSPI_ReleaseBus` above. For a write it means the reasoning there no longer holds.
 - `SD: write in doubt resynced (type=1 token=0x..)`: the bus was resynced after a write in doubt. With CRC on, a token with low bits `0x0B` proves the card really was waiting. With CRC off, low bits `0x05` (accepted) mean it was waiting and programmed the `0xFF` block. `0xFF` means it was not waiting. Type 1 is CMD24, type 2 CMD25.
@@ -101,6 +101,31 @@ DRV_SPI hands out the same handle value again after one token/index cycle: 759.2
 Now a handle is recorded only while DRV_SPI still holds its transfer (`DRV_SPI_TransferIsPending`). The check and the store share one `OSAL_CRIT_TYPE_HIGH` section, which masks the IPL-2 DMA completion interrupt. Every SD submit first prunes the entries whose transfer DRV_SPI has freed.
 
 Host coverage: three tests in `tests/host/test_1217_abandoned_write.c`. Bench regression: `test_1217_stale_abort_ring.py` in the test suite (a 22-minute soak, outside the release gate).
+
+### Card-detect poll counters (#1657)
+
+While a card is mounted, the SD driver checks once a second that it is still there: it sends CMD10 (read CID) and compares the answer with the CID read at mount. Any failure reports the card removed, so a command damaged on the shared SPI bus looks exactly like a pulled card: the volume is dropped and remounted (`Resyncs` in `SYST:STOR:SD:INFO?`). #1657 is a field unit whose SD logging faults only while the WiFi module is powered. These counters say whether false removals happen, and which bus state they follow. They change no behaviour.
+
+`SYSTem:DIAGnostic:SPIBus:STATs?` appends, all counted since boot:
+
+| Field | Meaning |
+|---|---|
+| `SdDetPolls` | Attached-card polls that reached an outcome (a poll that could not take the bus is not counted). |
+| `SdDetFails` | Polls that reported the card removed. Always the sum of the four below. |
+| `SdDetFailR1` | CMD10 answered with a nonzero R1. |
+| `SdDetFailNoReply` | CMD10 ran out of response tries: every R1 byte read was `0xFF`, so the card never answered. |
+| `SdDetFailCmd` | CMD10 failed before an R1 was read: its command or response transfer failed. |
+| `SdDetFailCid` | The CID read could not start, its transfer failed, or it did not match. |
+| `SdDetPollsAfterOther`, `SdDetFailsAfterOther` | Polls (and failed polls) whose first transfer followed another SPI client's transfer, in practice the WiFi module's. |
+| `SdDetPollsLastBit0`, `SdDetFailsLastBit0` | Polls (and failed polls) whose first transfer followed a transfer that ended with MOSI low (bit 0 of its last transmitted byte is 0). A dummy read clocks `0xFF`, so MOSI stays high. |
+| `SdDetPollsUncaptured` | Polls whose first transfer was not seen at its start, so they count in neither split. Expected to stay 0. |
+| `SdCsTrailTimeouts` | The CS-release clock after an unlock timed out (#1262's counter, now visible). |
+| `SdDetLast` | The last 8 failed polls, oldest first, as `kind/R1` joined by `;`: `R` (R1), `F` (no reply), `X` (command) or `C` (CID) as above, with the last R1 the driver read in hex. For `X` that R1 is left over from an earlier command. Empty when none failed. |
+| `SdWrAbortR1` | The R1 of the last 8 writes the card refused with a nonzero R1 (`cause=r1`), oldest first, in hex joined by `;`. |
+
+How to read them: on a healthy unit `SdDetFails` is 0 and `SdDetPolls` grows by about one a second while a card is mounted and idle. Failed polls that cluster in the `AfterOther` and `LastBit0` splits, out of proportion to those splits' share of all polls, point at the bus handover rather than at the card. The split is recorded at the transfer start in `DRV_SPI` (`DRV_SPI_HandoverArm` and `DRV_SPI_HandoverGet`), before the driver moves its last-client and last-byte bookkeeping on, so it describes what the bus did immediately before the poll's first byte.
+
+Host coverage: `tests/host/test_1657_detect_stats` runs the real counting and getter; `check_1657_detect_wiring.py` pins that every removal path in the poll counts its outcome and that the handover is recorded before the bookkeeping moves on; `test_1337_spibus_stats_budget` pins the reply's worst-case length (1549 bytes).
 
 ### The card after STANDBY (#756)
 
