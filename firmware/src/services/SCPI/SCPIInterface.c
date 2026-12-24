@@ -5266,6 +5266,7 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
     sd_card_manager_ResetRingMetrics();   /* #1621: and the drain-gap stamp */
+    UsbCdc_ResetRingMetrics();            /* #1641: the USB ring low-water */
     AInSampleList_PoolResetMaxUsed();
     SCPI_SyncQuesBits();
     return SCPI_RES_OK;
@@ -5873,6 +5874,11 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
     scpi_printf(context, "WindowLossPercent=%u\r\n", (unsigned)s.windowLossPercent);
     // #1353: commands refused by the mid-stream gate since START / STATS:CLEar.
     scpi_printf(context, "MidStreamRefusals=%u\r\n", (unsigned)Streaming_GetMidStreamRefusals());
+    /* #1641: the USB write ring's least free space since START / STATS:CLEar
+     * (-1 until a write reached it). Last, so no existing line moves. It is
+     * headroom, not loss: a host read pause the ring rode out shows as a low
+     * value with UsbDroppedBytes=0. SCPI replies on USB share the ring. */
+    scpi_printf(context, "UsbRingMinFreeBytes=%ld\r\n", (long)UsbCdc_GetRingMinFreeBytes());
 
     // Sync QUES bits from streaming engine to SCPI registers on each stats query
     SCPI_SyncQuesBits();
@@ -7057,6 +7063,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * them; here it is stopped and the ring re-partitioned, and nothing
          * can write until IsEnabled is published below. */
         sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();   /* #1641: likewise the USB ring low-water */
 
         /* #851: THE SD arm. Singular now -- START used to arm once before the
          * stop and again here, and the first of those is what let the outgoing

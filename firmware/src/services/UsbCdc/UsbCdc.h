@@ -241,6 +241,13 @@ extern "C" {
      *  after the reset. Same all-or-nothing, non-blocking contract. */
     size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void));
 
+    /* #1641: the USB write ring's low-water mark since the last reset (the
+     * least free space a producer saw, including an add refused for space),
+     * or -1 if no write has reached the ring since. Reset by STR:STATS:CLEar
+     * and at START. */
+    int32_t UsbCdc_GetRingMinFreeBytes(void);
+    void UsbCdc_ResetRingMetrics(void);
+
     /**
      * Writes to the default (only) client
      * @param data The data to write

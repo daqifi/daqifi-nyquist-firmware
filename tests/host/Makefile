@@ -1376,6 +1376,45 @@ $(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC)
 	 fi
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1621_ring_metrics.c
 
+# #1641 (in #1643): the USB write ring's low-water mark (UsbRingMinFreeBytes).
+#
+# The sentinel variable, UsbCdc_NoteRingFree, UsbCdc_GetRingMinFreeBytes and
+# UsbCdc_ResetRingMetrics are spliced VERBATIM out of UsbCdc.c and run against
+# stub locks. check_1621_ring_wiring.py pins their call sites (both producers,
+# inside wMutex; the START and STATS:CLEar resets; the reply line last).
+USBLOW1641_BIN := run_1641_usb_ring_lowwater_tests
+USBLOW1641_GEN := gen_1641_usb_ring.h
+USBLOW1641_SRC := ../../firmware/src/services/UsbCdc/UsbCdc.c
+
+$(USBLOW1641_BIN): test_1641_usb_ring_lowwater.c test_framework.h $(USBLOW1641_SRC) \
+                   check_1621_ring_wiring.py $(RINGMET1621_SCPI) $(RECIPES)
+	@python3 check_1621_ring_wiring.py >/dev/null \
+	  || { python3 check_1621_ring_wiring.py; exit 1; }
+	@rm -f $(USBLOW1641_GEN); \
+	 n=`grep -c '^static uint32_t gUsbRingMinFree = UINT32_MAX;' $(USBLOW1641_SRC)`; \
+	 if [ "$$n" -ne 1 ]; then \
+	   echo "ERROR: #1641 -- expected one 'static uint32_t gUsbRingMinFree = UINT32_MAX;', got $$n."; \
+	   exit 1; \
+	 fi; \
+	 grep '^static uint32_t gUsbRingMinFree = UINT32_MAX;' $(USBLOW1641_SRC) | tr -d '\r' > $(USBLOW1641_GEN); \
+	 for fn in "static void UsbCdc_NoteRingFree" "int32_t UsbCdc_GetRingMinFreeBytes" "void UsbCdc_ResetRingMetrics"; do \
+	   n=`grep -c "^$$fn(" $(USBLOW1641_SRC)`; \
+	   if [ "$$n" -ne 1 ]; then \
+	     echo "ERROR: #1641 -- '$$fn' must appear once at column 0 in"; \
+	     echo "       $(USBLOW1641_SRC) (its definition), got $$n."; \
+	     rm -f $(USBLOW1641_GEN); exit 1; \
+	   fi; \
+	   sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(USBLOW1641_SRC) | tr -d '\r' > $(USBLOW1641_GEN).tmp; \
+	   lines=`wc -l < $(USBLOW1641_GEN).tmp | tr -d ' '`; \
+	   last=`tail -1 $(USBLOW1641_GEN).tmp | tr -d '[:space:]'`; \
+	   if [ "$$lines" -lt 3 ] || [ "$$lines" -gt 40 ] || [ "$$last" != "}" ]; then \
+	     echo "ERROR: #1641 -- could not splice '$$fn': $$lines line(s) ending in '$$last'."; \
+	     rm -f $(USBLOW1641_GEN) $(USBLOW1641_GEN).tmp; exit 1; \
+	   fi; \
+	   cat $(USBLOW1641_GEN).tmp >> $(USBLOW1641_GEN); \
+	 done; rm -f $(USBLOW1641_GEN).tmp
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ test_1641_usb_ring_lowwater.c
+
 # #1279 (audit finding 1): the idle restore must not discard queued output.
 #
 # The re-partition resets the USB and TCP output rings, and an SD command's
@@ -10020,7 +10059,7 @@ check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/
 
 run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -10146,6 +10185,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
 	./$(IFACE1536_BIN)
 	./$(SDIDLE1279_BIN)
 	./$(RINGMET1621_BIN)
+	./$(USBLOW1641_BIN)
 	./$(OUT1279_BIN)
 	./$(WINCSWAP1279_BIN)
 	./$(CAP1202_BIN)
@@ -10753,6 +10793,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 clean:
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(RINGMET1621_BIN) $(RINGMET1621_NOTE) $(RINGMET1621_DEFS)
+	rm -f $(USBLOW1641_BIN) $(USBLOW1641_GEN)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
