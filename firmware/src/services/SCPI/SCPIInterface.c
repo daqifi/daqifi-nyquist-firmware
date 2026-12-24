@@ -12334,8 +12334,9 @@ _Static_assert(SCPI_HELP_CHUNK_MAX <= SCPI_RESPONSE_BUF_SIZE,
 
 /* #1004: self-gating transport write for SCPI_Help.
  *
- * SCPI_Help emits its reply as up to 1 + (2 x number of 2048-byte-buffer
- * fills) separate context->interface->write() calls while holding
+ * SCPI_Help emits its reply as one context->interface->write() call per
+ * SCPI_HELP_CHUNK_MAX-byte chunk (#1689; whole 2048-byte buffer fills before
+ * that), all while holding
  * gScpiRespMutex: it formats the command table into the shared response
  * buffer and cannot let go of the buffer between formatting a chunk and
  * writing it (a peer callback granted the mutex in that window would
