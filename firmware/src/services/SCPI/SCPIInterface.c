@@ -12315,6 +12315,23 @@ static const scpi_command_t scpi_commands[] = {
  * USB / 14 KB WiFi circular buffer), tight enough to bound a stalled one. */
 #define SCPI_HELP_WRITE_BUDGET_MS  2000U
 
+/* #1689: the largest single write SCPI_Help makes. Each transport's write is
+ * all-or-nothing against its ring (WiFi: WriteBufferChecked refuses unless the
+ * whole length fits), so a chunk larger than the ring can NEVER be accepted:
+ * HELP used to flush whole 2048-byte response-buffer fills, which a WiFi ring
+ * at its STREAMING_WIFI_MIN (1400) refused 200 times and then cut, every time.
+ * 1024 fits the smallest ring of either transport with room for bytes already
+ * queued; the retry covers a partly full ring, because the WINC driver task's
+ * send-completion callback keeps draining it while this callback waits. The
+ * asserts keep the cap and the ring floors from drifting past each other. */
+#define SCPI_HELP_CHUNK_MAX  1024U
+_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_WIFI_MIN,
+               "a HELP chunk must fit the smallest WiFi ring (#1689)");
+_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_USB_MIN,
+               "a HELP chunk must fit the smallest USB ring (#1689)");
+_Static_assert(SCPI_HELP_CHUNK_MAX <= SCPI_RESPONSE_BUF_SIZE,
+               "a HELP chunk is formatted in the shared response buffer");
+
 /* #1004: self-gating transport write for SCPI_Help.
  *
  * SCPI_Help emits its reply as up to 1 + (2 x number of 2048-byte-buffer
@@ -12407,14 +12424,15 @@ static void ScpiHelpWrite(scpi_t * context, bool * ok, TickType_t startTick,
 }
 
 // Append formatted text to `buffer` at offset `count`, flushing via
-// ScpiHelpWrite (bounded, self-gating) when the next chunk would overflow.
+// ScpiHelpWrite (bounded, self-gating) when the chunk would reach
+// SCPI_HELP_CHUNK_MAX (#1689), so no single write exceeds it.
 // Returns the updated count. snprintf negative returns (encoding errors) are
 // treated as empty append — safer than storing -1 into size_t.
 static size_t scpi_help_append(scpi_t* context, char* buffer, size_t count,
                                const char* pattern, bool* ok,
                                TickType_t startTick) {
     size_t cmdSize = strlen(pattern) + 5;  // "  " + pattern + "\r\n"
-    if (count + cmdSize >= SCPI_RESPONSE_BUF_SIZE) {
+    if (count + cmdSize >= SCPI_HELP_CHUNK_MAX) {
         buffer[count] = '\0';
         ScpiHelpWrite(context, ok, startTick, buffer, count);
         count = 0;

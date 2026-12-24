@@ -9774,6 +9774,49 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
+# #1689: HELP's chunks are capped at SCPI_HELP_CHUNK_MAX so each one fits the
+# smallest ring of either transport. The REAL defines, asserts, ScpiHelpWrite,
+# scpi_help_append and SCPI_Help are spliced out of SCPIInterface.c and run
+# against an all-or-nothing ring model; the ring floors come from the REAL
+# StreamingBufferPool.h. See test_1689_help_chunk_cap.c. HELP1689_SRC is
+# overridable so a mutant run can point it at a broken copy.
+HELP1689_BIN := run_1689_help_chunk_cap_tests
+HELP1689_SRC ?= ../../firmware/src/services/SCPI/SCPIInterface.c
+HELP1689_HDR := ../../firmware/src/services/SCPI/SCPIInterface.h
+$(HELP1689_BIN): test_1689_help_chunk_cap.c test_framework.h $(HELP1689_SRC) $(HELP1689_HDR) \
+                 $(FW_UTIL)/StreamingBufferPool.h ../../firmware/src/services/SCPI/ScpiBoundedWrite.h \
+                 $(RECIPES)
+	@tr -d '\r' < $(HELP1689_HDR) | grep -E '^[[:space:]]*#define SCPI_RESPONSE_BUF_SIZE ' > gen_1689_bufsize.h; \
+	 [ "`wc -l < gen_1689_bufsize.h | tr -d ' '`" = 1 ] \
+	  || { echo "ERROR: #1689 -- SCPI_RESPONSE_BUF_SIZE is not defined exactly once in $(HELP1689_HDR)."; \
+	       rm -f gen_1689_bufsize.h; exit 1; }
+	@tr -d '\r' < $(HELP1689_SRC) \
+	  | awk '/^#define SCPI_HELP_WRITE_BUDGET_MS / {p=1} /^\/\* #1004: self-gating transport write/ {exit} p {print}' \
+	  > gen_1689_help.h; \
+	 a=`grep -c '^_Static_assert(SCPI_HELP_CHUNK_MAX <= ' gen_1689_help.h`; \
+	 w=`grep -c '^_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_WIFI_MIN,' gen_1689_help.h`; \
+	 u=`grep -c '^_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_USB_MIN,' gen_1689_help.h`; \
+	 d=`grep -c '^#define SCPI_HELP_CHUNK_MAX ' gen_1689_help.h`; \
+	 [ "$$a" = 3 ] && [ "$$w" = 1 ] && [ "$$u" = 1 ] && [ "$$d" = 1 ] \
+	  || { echo "ERROR: #1689 -- SCPIInterface.c must define SCPI_HELP_CHUNK_MAX once, right after"; \
+	       echo "       SCPI_HELP_WRITE_BUDGET_MS, with three asserts under it: STREAMING_WIFI_MIN,"; \
+	       echo "       STREAMING_USB_MIN and SCPI_RESPONSE_BUF_SIZE (define=$$d asserts=$$a wifi=$$w usb=$$u)."; \
+	       rm -f gen_1689_help.h; exit 1; }; \
+	 for f in 'static void ScpiHelpWrite(' 'static size_t scpi_help_append(' 'scpi_result_t SCPI_Help(scpi_t* context) {'; do \
+	   tr -d '\r' < $(HELP1689_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > gen_1689_help.part; \
+	   n=`grep -cF -- "$$f" gen_1689_help.part`; last=`tail -1 gen_1689_help.part | tr -d '[:space:]'`; \
+	   [ "$$n" = 1 ] && [ "$$last" = "}" ] \
+	    || { echo "ERROR: #1689 -- could not splice '$$f' out of $(HELP1689_SRC)."; \
+	         rm -f gen_1689_help.h gen_1689_help.part; exit 1; }; \
+	   cat gen_1689_help.part >> gen_1689_help.h; \
+	 done; rm -f gen_1689_help.part; \
+	 [ "`grep -c 'count + cmdSize >= SCPI_HELP_CHUNK_MAX' gen_1689_help.h`" = 1 ] \
+	  || { echo "ERROR: #1689 -- scpi_help_append no longer flushes at SCPI_HELP_CHUNK_MAX."; \
+	       rm -f gen_1689_help.h; exit 1; }
+	$(CC) $(CFLAGS) -I. -I$(FW_UTIL) -I../../firmware/src/services/SCPI \
+	    -o $@ test_1689_help_chunk_cap.c
+
 # #1567: PB streaming pairs each digital value with its own tick's analog
 # message, also after a backlog. The REAL Nanopb_EncodeStreamingFast and its
 # helpers (encode_streaming_fields, encode_streaming_msg_delimited,
@@ -9971,7 +10014,7 @@ check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_fram
 check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml ../../bootloader/firmware/src/system_config/usbdevice_pic32mz_ef_sk/system_config.h $(RECIPES)
 	@python3 check_1626_dio_enable_boot_latch.py
 
-run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -9982,6 +10025,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+	./$(HELP1689_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
@@ -10703,6 +10747,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(HELP1689_BIN) gen_1689_bufsize.h gen_1689_help.h gen_1689_help.part
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(JSONFMT1550_BIN) $(JSONFMT1550_GEN)
 	rm -f $(PWM1544_BIN) $(PWM1544_GEN) $(PWMOFF1547_BIN) $(PWMOFF1547_GEN)
