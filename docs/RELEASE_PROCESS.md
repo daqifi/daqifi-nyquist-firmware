@@ -60,13 +60,16 @@ that same `.hex`. Example: `daqifi-nyquist-firmware-3.5.0.zip`. Do not zip by ha
 ### 4. Publish with both assets
 
 ```bash
-gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target <RELEASE_COMMIT> \
-  --title "..." --notes-file ../notes-v<VERSION>.md --latest \
+bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT>    # must print OK
+git push https://github.com/daqifi/daqifi-nyquist-firmware.git <RELEASE_COMMIT>:refs/tags/v<VERSION>
+gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag \
+  --title "v<VERSION> — <headline>" \
+  --notes-file ../notes-v<VERSION>.md --latest \
   "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
 ```
-Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: never re-cut from a `main` that has moved past it). Immediately before publishing, run the check `cut_release.sh` prints and publish only if it prints `OK`: the notes' **Release commit** line names the cut's SHA, their **Published hex sha256** line matches the `.hex`, and no `v<VERSION>` tag has appeared since the cut. Otherwise the asset is not known to be the validated one: stop. `--notes-file` must be `main`'s copy of the notes, the final merged text: a checkout of the release commit carries an earlier draft. Write it out first, for example `git fetch https://github.com/daqifi/daqifi-nyquist-firmware.git main && git show FETCH_HEAD:docs/release-notes/RELEASE_NOTES_v<VERSION>.md > ../notes-v<VERSION>.md` (the published repository, not `origin`, which may be a fork), and pass that path.
+Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: never re-cut from a `main` that has moved past it). Publish only if `--verify-publish` prints `OK`. It writes `main`'s copy of the notes (the final merged text, from the published repository, not `origin`) to `../notes-v<VERSION>.md`, and checks the notes' header lines, the `.hex` and `.zip` against them, and that no `v<VERSION>` release or foreign `v<VERSION>` tag exists. See `docs/RELEASING.md` step 5.
 
-`<RELEASE_COMMIT>`: `--target` must be the **full SHA** of the commit the `.hex` was cut from, the **Release commit** line of the notes. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The publish command `cut_release.sh` prints already targets that SHA and passes `main`'s copy of the notes.
+`<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, the **Release commit** line of the notes. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The tag is pushed explicitly, and the push is refused if a `v<VERSION>` tag on another commit exists; GitHub ignores `--target` for an existing tag, so `--target` alone cannot guarantee this. `cut_release.sh` prints these commands with the SHA filled in.
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`

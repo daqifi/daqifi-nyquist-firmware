@@ -14,6 +14,7 @@
 #
 # Usage:
 #   bash tools/release/cut_release.sh [--version X.Y.Z] [--keep-bootloader-makefiles]
+#   bash tools/release/cut_release.sh --verify-publish <full SHA of the cut>
 #
 #   --version X.Y.Z   Expected FIRMWARE_REVISION (asserts version.h matches;
 #                     does NOT edit version.h — bump + merge that via PR first).
@@ -23,6 +24,15 @@
 #                     makefiles bootloader-linked). Default restores standalone so
 #                     a subsequent bench `make` / flash isn't accidentally a
 #                     ship-layout build.
+#   --verify-publish SHA
+#                     Build nothing. Run IMMEDIATELY before publishing, from the
+#                     checkout the cut was made in. Writes main's copy of the
+#                     notes to ../notes-v<VER>.md and checks that its four header
+#                     lines are present once each, that its Release commit is SHA
+#                     and its Published hex sha256 is the hex's, that the .zip
+#                     holds exactly that .hex, and that neither a v<VER> release
+#                     nor a v<VER> tag on another commit exists. Prints OK or
+#                     stops with FATAL.
 #
 # Run from the repo root. Requires: MPLAB X v6.30, XC32 v4.60, WSL (wslpath),
 # powershell.exe (for the Windows-side makefile regen — the Linux-side
@@ -36,12 +46,16 @@ PRJGEN_WIN='C:\Program Files\Microchip\MPLABX\v6.30\mplab_platform\bin\prjMakefi
 
 KEEP_BL_MK=0
 WANT_VER=""
+VERIFY_SHA=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --version)
       [ $# -ge 2 ] || { echo "FATAL: --version requires an argument (X.Y.Z)" >&2; exit 2; }
       WANT_VER="$2"; shift 2 ;;
     --keep-bootloader-makefiles) KEEP_BL_MK=1; shift ;;
+    --verify-publish)
+      [ $# -ge 2 ] || { echo "FATAL: --verify-publish requires the full SHA of the cut" >&2; exit 2; }
+      VERIFY_SHA="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -64,6 +78,101 @@ VER="$(grep -oE 'FIRMWARE_REVISION[[:space:]]+"[^"]+"' "$VERSION_H" | grep -oE '
 if [ -n "$WANT_VER" ] && [ "$WANT_VER" != "$VER" ]; then
   die "version.h says '$VER' but --version was '$WANT_VER'. Bump version.h (via PR) first."
 fi
+ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
+ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
+NOTES_PATH="docs/release-notes/RELEASE_NOTES_v${VER}.md"
+# Every lookup goes to the repository the release is published to, never to
+# `origin` (which may be a fork), and gh is pinned to github.com, so a GH_HOST
+# or default-host setting cannot point it at a different server than git.
+REPO_SLUG="daqifi/daqifi-nyquist-firmware"
+GH_REPO="github.com/${REPO_SLUG}"
+CANON_URL="https://github.com/${REPO_SLUG}.git"
+
+# Echoes the commit tag v<VER> points to in the published repository, or
+# nothing when there is no such tag. Dies when the answer is unknown, or when
+# the tag is annotated (this process never creates one, so it is foreign).
+remote_tag_commit() {
+  local out rc
+  set +e
+  out="$(git ls-remote --exit-code --tags "$CANON_URL" "refs/tags/v${VER}" "refs/tags/v${VER}^{}" 2>&1)"
+  rc=$?
+  set -e
+  case $rc in
+    2) return 0 ;;
+    0) ;;
+    *) die "could not ask ${REPO_SLUG} whether tag v${VER} exists (git ls-remote exit $rc); refusing rather than guessing." ;;
+  esac
+  printf '%s\n' "$out" | grep -q '\^{}$' && die "tag v${VER} in ${REPO_SLUG} is an annotated tag, which this process never creates; resolve it by hand."
+  printf '%s\n' "$out" | awk 'NR==1{print $1}'
+}
+
+# GitHub shows draft releases only to accounts with push access, so without it
+# "release not found" is not evidence that no draft exists.
+require_push_access() {
+  local push
+  command -v gh >/dev/null 2>&1 || die "gh is not installed, so whether a v${VER} release (or draft) exists cannot be checked."
+  set +e
+  push="$(gh api --hostname github.com "repos/${REPO_SLUG}" --jq .permissions.push 2>&1)"
+  set -e
+  [ "$push" = "true" ] || die "the gh account has no push access to ${REPO_SLUG} (got: ${push}), so it cannot see draft releases and cannot publish. Authenticate gh as a maintainer."
+}
+
+# A DRAFT release has no tag yet, but its assets are a cut someone made;
+# replacing them is a decision, not a side effect of re-running the cut.
+require_no_release() {
+  local out rc
+  set +e
+  out="$(gh release view "v${VER}" --repo "$GH_REPO" --json isDraft --jq .isDraft 2>&1)"
+  rc=$?
+  set -e
+  if [ $rc -eq 0 ] && [ "$out" = "true" ]; then
+    die "a DRAFT v${VER} release already exists, holding an earlier cut. Delete the draft deliberately if this cut is to replace it."
+  elif [ $rc -eq 0 ]; then
+    die "a published v${VER} release already exists. Bump FIRMWARE_REVISION (via PR) before cutting."
+  elif ! printf '%s' "$out" | grep -q 'release not found'; then
+    die "could not ask GitHub whether a v${VER} release exists (gh: ${out}); refusing rather than guessing."
+  fi
+}
+
+# The value of a notes header line: the first `...` span on the one line that
+# starts with **<name>:**. Dies unless exactly one such line exists, so a
+# duplicated header or a superseded value kept beside the new one never passes.
+notes_header() {
+  local file="$1" name="$2" lines n
+  lines="$(grep -E "^[*][*]${name}:[*][*]" "$file" || true)"
+  n="$(printf '%s' "$lines" | grep -c '' || true)"
+  [ "$n" = "1" ] || die "main's notes have ${n} '**${name}:**' lines; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
+  printf '%s\n' "$lines" | sed -n 's/^[^`]*`\([^`]*\)`.*$/\1/p'
+}
+
+if [ -n "$VERIFY_SHA" ]; then
+  say "Verifying v${VER} for publication from ${VERIFY_SHA}"
+  printf '%s' "$VERIFY_SHA" | grep -qE '^[0-9a-f]{40}$' || die "--verify-publish needs the FULL 40-character SHA of the cut, got '${VERIFY_SHA}'."
+  for a in "$ASSET_HEX" "$ASSET_ZIP"; do
+    [ -f "$a" ] && [ -r "$a" ] || die "$a is missing or unreadable here; run this from the checkout the cut was made in."
+  done
+  HEX_SHA="$(sha256sum < "$ASSET_HEX" | cut -c1-64)"
+  printf '%s' "$HEX_SHA" | grep -qE '^[0-9a-f]{64}$' || die "could not hash $ASSET_HEX."
+  [ "$(unzip -Z1 "$ASSET_ZIP" 2>/dev/null)" = "$ASSET_HEX" ] || die "$ASSET_ZIP does not hold exactly one entry, $ASSET_HEX."
+  ZIP_HEX_SHA="$(unzip -p "$ASSET_ZIP" "$ASSET_HEX" | sha256sum | cut -c1-64)"
+  [ "$ZIP_HEX_SHA" = "$HEX_SHA" ] || die "the $ASSET_HEX inside $ASSET_ZIP differs from the one beside it (zip: ${ZIP_HEX_SHA}, hex: ${HEX_SHA})."
+  git fetch -q "$CANON_URL" main || die "could not fetch main from ${REPO_SLUG}."
+  NOTES_OUT="$(cd .. && pwd)/notes-v${VER}.md"
+  git show "FETCH_HEAD:${NOTES_PATH}" >| "$NOTES_OUT" || die "main in ${REPO_SLUG} has no ${NOTES_PATH}."
+  notes_header "$NOTES_OUT" "Release date" >/dev/null
+  notes_header "$NOTES_OUT" "Status" >/dev/null
+  N_SHA="$(notes_header "$NOTES_OUT" "Release commit")"
+  N_HEX="$(notes_header "$NOTES_OUT" "Published hex sha256")"
+  [ "$N_SHA" = "$VERIFY_SHA" ] || die "main's notes name Release commit '${N_SHA}', not ${VERIFY_SHA}: this is not the cut they release."
+  [ "$N_HEX" = "$HEX_SHA" ] || die "main's notes give Published hex sha256 '${N_HEX}', but ${ASSET_HEX} hashes to ${HEX_SHA}: this is not the validated hex."
+  require_push_access
+  require_no_release
+  T="$(remote_tag_commit)"
+  [ -z "$T" ] || [ "$T" = "$VERIFY_SHA" ] || die "tag v${VER} already exists in ${REPO_SLUG} on ${T}, not ${VERIFY_SHA}; GitHub would attach this hex to that commit."
+  echo "OK: v${VER} from ${VERIFY_SHA}, hex ${HEX_SHA}, notes written to ${NOTES_OUT}"
+  exit 0
+fi
+
 say "Building release for FIRMWARE_REVISION $VER"
 
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
@@ -74,58 +183,34 @@ SRC_SHA="$(git rev-parse HEAD)"
 # reproducible from SRC_SHA, so there would be no commit to tag.
 SRC_DIRTY="$(git status --porcelain --untracked-files=no)"
 [ "$BRANCH" = "main" ] || echo "WARNING: not on main (on '$BRANCH') — releases are normally cut from main."
-ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
-ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
-# Every lookup goes to the repository the release is published to, never to
-# `origin`: a checkout whose origin is a fork would otherwise check one repo
-# and publish to another.
-REPO_SLUG="daqifi/daqifi-nyquist-firmware"
-CANON_URL="https://github.com/${REPO_SLUG}.git"
+# Untracked files are ignored by the dirty check, but one under firmware/ can
+# still be compiled in: a stray services/version.h shadows the real one for a
+# quoted include. Gitignored build output does not show here.
+SRC_UNTRACKED="$(git status --porcelain --untracked-files=all -- firmware/ | grep '^??' || true)"
 
 # --- preflight refusals, all BEFORE the linker flip and the build ---
 # Each one fails closed: a cut that could replace a validated hex, tag the
 # wrong source, or name assets for a version already released never starts.
 [ -z "$SRC_DIRTY" ] || die "the tree has tracked changes, so no commit rebuilds to this hex and there is no commit to tag. Commit or discard them, then cut from a clean tree:
 ${SRC_DIRTY}"
+[ -z "$SRC_UNTRACKED" ] || die "untracked files under firmware/ could be compiled into the hex, which a checkout of this commit would not reproduce. Remove them, then cut:
+${SRC_UNTRACKED}"
 for a in "$ASSET_HEX" "$ASSET_ZIP"; do
   [ ! -e "$a" ] || die "$a already exists here. It may be a validated cut's asset, and a new cut must never replace it under the same name: move it aside first."
 done
 # A published v<VER> has a tag; cutting again for it would attach a different
 # hex to a version customers may already have.
-set +e
-git ls-remote --exit-code --tags "$CANON_URL" "refs/tags/v${VER}" >/dev/null 2>&1
-rc=$?
-set -e
-case $rc in
-  0) die "tag v${VER} already exists in ${REPO_SLUG}: that version is released. Bump FIRMWARE_REVISION (via PR) before cutting." ;;
-  2) ;;   # no such tag
-  *) die "could not ask ${REPO_SLUG} whether tag v${VER} exists (git ls-remote exit $rc); refusing rather than guessing." ;;
-esac
-# A DRAFT release has no tag yet, but its assets are a cut someone made; the
-# create command this script prints would fail against it, and replacing its
-# assets is a decision, not a side effect of re-running the cut.
-command -v gh >/dev/null 2>&1 || die "gh is not installed, so whether a v${VER} release (or draft) exists cannot be checked."
-# GitHub shows draft releases only to accounts with push access, so without it
-# "release not found" is not evidence that no draft exists.
-set +e
-push="$(gh api "repos/${REPO_SLUG}" --jq .permissions.push 2>&1)"
-set -e
-[ "$push" = "true" ] || die "the gh account has no push access to ${REPO_SLUG} (got: ${push}), so it cannot see draft releases and cannot publish. Authenticate gh as a maintainer."
-set +e
-gh_out="$(gh release view "v${VER}" --repo "$REPO_SLUG" --json isDraft --jq .isDraft 2>&1)"
-rc=$?
-set -e
-if [ $rc -eq 0 ] && [ "$gh_out" = "true" ]; then
-  die "a DRAFT v${VER} release already exists, holding an earlier cut. Delete the draft deliberately if this cut is to replace it."
-elif [ $rc -eq 0 ]; then
-  die "a published v${VER} release already exists. Bump FIRMWARE_REVISION (via PR) before cutting."
-elif ! printf '%s' "$gh_out" | grep -q 'release not found'; then
-  die "could not ask GitHub whether a v${VER} release exists (gh: ${gh_out}); refusing rather than guessing."
-fi
+# Assigned, not tested inline: only an assignment carries the subshell's die
+# out under set -e, so an unanswerable lookup can never read as "no tag".
+PRE_TAG="$(remote_tag_commit)"
+[ -z "$PRE_TAG" ] || die "tag v${VER} already exists in ${REPO_SLUG}: that version is released. Bump FIRMWARE_REVISION (via PR) before cutting."
+require_push_access
+require_no_release
 
 # Unique per-run temp files (safe under concurrent runs / multiple clones).
 BACKUP_CFG="$(mktemp -t cut_release_cfg.XXXXXX)"
 BUILD_LOG="$(mktemp -t cut_release_build.XXXXXX.log)"
+ZIP_TMP=""
 
 # --- 1. flip the default conf to bootloader-linked (include old_hv2_bootld.ld, keep p32MZ excluded) ---
 say "Flipping default config to bootloader-linked (old_hv2_bootld.ld included)"
@@ -155,6 +240,7 @@ cleanup() {
     echo "  --keep-bootloader-makefiles: on-disk makefiles remain bootloader-linked (regen before bench flashing)"
   fi
   rm -f "$BACKUP_CFG"
+  [ -z "$ZIP_TMP" ] || rm -rf "$ZIP_TMP"
   [ "$rc" -eq 0 ] && rm -f "$BUILD_LOG"   # keep the build log only when something failed
 }
 trap cleanup EXIT
@@ -378,13 +464,25 @@ say "Packaging assets"
 NOW_DIRTY="$(git status --porcelain --untracked-files=no -- . ":(exclude)${CFG}")"
 [ -z "$NOW_DIRTY" ] || die "tracked files changed during the cut, so no commit rebuilds to this hex. Cut again from a clean tree:
 ${NOW_DIRTY}"
+NOW_UNTRACKED="$(git status --porcelain --untracked-files=all -- firmware/ | grep '^??' || true)"
+[ -z "$NOW_UNTRACKED" ] || die "untracked files appeared under firmware/ during the cut and could be in the hex. Remove them and cut again:
+${NOW_UNTRACKED}"
+# configurations.xml is excluded above because this script flips it, so check
+# the copy it started from: an edit made before the backup (a macro, an option)
+# would build into the hex while the flip-checker still passes.
+[ "$(git hash-object --path="$CFG" "$BACKUP_CFG")" = "$(git rev-parse "${SRC_SHA}:${CFG}")" ] \
+  || die "configurations.xml changed after the clean-tree check and before the cut started, so this build is not ${SRC_SHA}'s. Cut again."
 # Exclusive create (noclobber is O_EXCL): an asset that appeared during the
-# build stops the cut instead of being replaced.
+# build stops the cut instead of being replaced. Each file is first created
+# empty, then filled; a failed fill removes the partial file, which is ours.
+put_asset() {
+  ( set -C; : > "$2" ) 2>/dev/null || die "$2 appeared during the cut; it was not replaced. Move it aside and cut again."
+  cat "$1" >> "$2" || { rm -f "$2"; die "could not write $2; the partial file was removed."; }
+}
 ZIP_TMP="$(mktemp -d -t cut_release_zip.XXXXXX)"
-( set -C; cat "$HEX" > "$ASSET_HEX" ) 2>/dev/null || die "$ASSET_HEX appeared during the cut; it was not replaced. Move it aside and cut again."
-zip -j -q "$ZIP_TMP/$ASSET_ZIP" "$ASSET_HEX"
-( set -C; cat "$ZIP_TMP/$ASSET_ZIP" > "$ASSET_ZIP" ) 2>/dev/null || die "$ASSET_ZIP appeared during the cut; it was not replaced (the new $ASSET_HEX is in place). Move it aside and cut again."
-rm -rf "$ZIP_TMP"
+put_asset "$HEX" "$ASSET_HEX"
+zip -j -q "$ZIP_TMP/$ASSET_ZIP" "$ASSET_HEX" || die "could not zip $ASSET_HEX."
+put_asset "$ZIP_TMP/$ASSET_ZIP" "$ASSET_ZIP"
 echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
 echo "  $ASSET_ZIP  ($(stat -c%s "$ASSET_ZIP") bytes)"
 
@@ -394,32 +492,31 @@ cat <<EOF
 ================================================================================
 Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
-  1. IMMEDIATELY before publishing, write out MAIN's copy of the notes (the
-     final merged text; the copy in this checkout is an earlier draft) and run
-     the check. Publish only if it prints OK. It confirms that the notes'
-     Release commit line names ${SRC_SHA}, that their Published hex sha256
-     line matches this hex, and that no v${VER} tag has appeared since the cut
-     (GitHub ignores --target for a tag that already exists).
-       git fetch ${CANON_URL} main
-       git show FETCH_HEAD:docs/release-notes/RELEASE_NOTES_v${VER}.md > ../notes-v${VER}.md
-       grep -iE '^[*][*]Release commit:[*][*]' ../notes-v${VER}.md | grep -qF ${SRC_SHA} \\
-         && grep -iE '^[*][*]Published hex sha256:[*][*]' ../notes-v${VER}.md \\
-              | grep -qF "\$(sha256sum ${ASSET_HEX} | cut -c1-64)" \\
-         && { git ls-remote --exit-code --tags ${CANON_URL} refs/tags/v${VER} >/dev/null; [ \$? -eq 2 ]; } \\
-         && echo OK || echo STOP
+  1. IMMEDIATELY before publishing, in this checkout, verify. Publish only if
+     it prints OK. It writes MAIN's copy of the notes (the final merged text;
+     the copy in this checkout is an earlier draft) to ../notes-v${VER}.md, and
+     checks the notes' header lines, the hex and zip against them, and that no
+     v${VER} release or foreign v${VER} tag exists:
+       bash tools/release/cut_release.sh --verify-publish ${SRC_SHA}
 
-  2. Publish (irreversible — review first). PICK ONE; they are not
-     interchangeable, and the flags are what decide who gets this build:
+  2. Create the tag on the cut's commit, then publish against that tag. The
+     push is what makes this safe: it is refused if a v${VER} tag on another
+     commit appeared after step 1 (GitHub would otherwise ignore --target and
+     attach this hex to that commit), and --verify-tag stops gh from creating
+     a tag of its own.
+       git push ${CANON_URL} ${SRC_SHA}:refs/tags/v${VER}
 
-     (a) FULL release — the in-app updater WILL offer it to customers
-         (--target is the commit this hex was cut from, never a moved main):
-       gh release create v${VER} --repo ${REPO_SLUG} --target ${SRC_SHA} \\
+     Then PICK ONE; they are not interchangeable, and the flags are what
+     decide who gets this build:
+
+     (a) FULL release — the in-app updater WILL offer it to customers:
+       gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
          --title "v${VER} — <headline>" \\
          --notes-file ../notes-v${VER}.md --latest \\
          "${ASSET_HEX}" "${ASSET_ZIP}"
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
-       gh release create v${VER} --repo ${REPO_SLUG} --target ${SRC_SHA} \\
+       gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
          --prerelease \\
          --title "v${VER} (pre-release) — <headline>" \\
          --notes-file ../notes-v${VER}.md \\
@@ -427,14 +524,14 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
      Note --prerelease and --latest are mutually exclusive in intent: the
      updater picks the newest non-draft, NON-prerelease release carrying a
-     .hex, so omitting --prerelease on a soak build silently ships it. Both
-     forms target ${SRC_SHA}, the commit this hex was cut from, never a
-     branch name: main or release/v${VER} can move, and a tag on a later
-     commit would not rebuild to the attached .hex (see #906).
+     .hex, so omitting --prerelease on a soak build silently ships it. The tag
+     is ${SRC_SHA}, the commit this hex was cut from, never a branch name:
+     main or release/v${VER} can move, and a tag on a later commit would not
+     rebuild to the attached .hex (see #906).
 
   3. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
      release that HAS a .hex asset):
-       gh api repos/${REPO_SLUG}/releases \\
+       gh api --hostname github.com repos/${REPO_SLUG}/releases \\
          --jq '.[] | select(.draft==false and .prerelease==false) |
                "\\(.tag_name) hex=\\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -3
 

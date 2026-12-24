@@ -332,13 +332,13 @@ to need user input.
 
 Do not tag or zip by hand. Cut the release with `tools/release/cut_release.sh`
 from a clean checkout of the release commit, never a `main` that has moved past
-it, and check the `.hex` sha256 against the **Published hex sha256** line in `main`'s copy of the notes before publishing (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
+it, and run `cut_release.sh --verify-publish <SHA>` immediately before publishing (see `docs/RELEASING.md` step 5): it
 builds the bootloader-linked `.hex`, verifies its layout, packages
-`daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints a publish
-command. That command targets the full SHA of the commit the `.hex` was cut
-from, never `HEAD`, `main` or a branch name, which can move, and passes
-`main`'s copy of the notes as `--notes-file`, written out by the step it prints
-before it (`git fetch https://github.com/daqifi/daqifi-nyquist-firmware.git main && git show FETCH_HEAD:docs/release-notes/RELEASE_NOTES_v<version>.md > ../notes-v<version>.md`). Never attach the hex in
+`daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints the publish
+steps: the verify, a tag push on the full SHA of the commit the `.hex` was cut
+from (never `HEAD`, `main` or a branch name, which can move), and a
+`gh release create --verify-tag` that passes `main`'s copy of the notes,
+which the verify writes out. Never attach the hex in
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 
