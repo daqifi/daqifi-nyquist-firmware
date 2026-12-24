@@ -15,6 +15,17 @@
  *     draining);
  *   - less than a sector is never "waiting" (low-rate idle time is excluded);
  *   - the span survives a tick-counter wrap.
+ *
+ * fw#1643 r1: sd_card_manager_ResetRingMetrics, sd_RingSyncEpoch and the
+ * reset-epoch variables are spliced too. The reset takes no mutex, so:
+ *   - it zeroes the metrics, and a sector already waiting at the reset waits
+ *     from the reset tick, not from its first arrival;
+ *   - a reading begun before a reset is not stored after it. The fake tick's
+ *     hook fires the REAL reset inside a note, between its reading and its
+ *     store -- the window a concurrent STATS:CLEar can hit;
+ *   - adopting a reset keeps the waiting flag (the consumer adopts it after
+ *     its extraction, so re-deriving it from the level would lose the wait),
+ *     and keeps a stamp a racing note set after the reset.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,7 +42,13 @@ typedef uint32_t TickType_t;
 static TickType_t g_now;
 static uint32_t g_avail;     /* what the ring holds after the call */
 static int g_critical;       /* nesting: every enter must be matched */
-static TickType_t xTaskGetTickCount(void) { return g_now; }
+static void (*g_tick_hook)(void);   /* one-shot: cleared before it runs */
+static TickType_t xTaskGetTickCount(void) {
+    void (*h)(void) = g_tick_hook;
+    g_tick_hook = 0;
+    if (h) { h(); }
+    return g_now;
+}
 #define taskENTER_CRITICAL() (g_critical++)
 #define taskEXIT_CRITICAL()  (g_critical--)
 
@@ -56,6 +73,10 @@ static void reset(TickType_t now) {
     gSdWriteMetrics = (sd_card_write_metrics_t){0};
     gSdRingSectorWaiting = false;
     gSdRingSectorSince = 0;
+    gSdRingEpoch = 0u;
+    gSdRingSeenEpoch = 0u;
+    gSdRingResetTick = 0;
+    g_tick_hook = 0;
     g_now = now;
     g_avail = 0;
     g_critical = 0;
@@ -151,6 +172,68 @@ TEST(the_span_survives_a_tick_wrap) {
     ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 32u);
 }
 
+TEST(a_reset_zeroes_and_times_a_waiting_sector_from_the_reset) {
+    reset(0);
+    add_to(4096, 10);                      /* a sector waits from 10 */
+    drain_to(2048, 40);                    /* 30 ms recorded; a sector left */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 30u);
+    g_now = 500;
+    sd_card_manager_ResetRingMetrics();    /* STATS:CLEar, mid-stream */
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 0u);
+    ASSERT_EQ(gSdWriteMetrics.ringMinFreeBytes, 0u);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 0u);
+    drain_to(0, 525);                      /* waited since 40, counted from 500 */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 25u);
+    add_to(700, 530);
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 700u);
+    ASSERT_EQ(g_critical, 0);
+}
+
+static void reset_now(void) { sd_card_manager_ResetRingMetrics(); }
+
+TEST(a_drain_wait_measured_before_a_reset_is_not_stored_after_it) {
+    reset(0);
+    add_to(4096, 10);
+    g_now = 900;
+    g_avail = 0;
+    g_tick_hook = reset_now;               /* the reset lands mid-note */
+    sd_NoteRingDrained(true);              /* 890 ms, measured pre-reset */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 0u);
+    ASSERT_EQ(g_critical, 0);
+}
+
+TEST(a_fill_measured_before_a_reset_is_not_stored_after_it) {
+    reset(0);
+    g_now = 20;
+    g_avail = 9000;
+    g_tick_hook = reset_now;               /* the wait-start tick read */
+    sd_NoteRingLevel(9000, RING);
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 0u);
+    add_to(9100, 30);                      /* the next reading is recorded */
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 9100u);
+    ASSERT_EQ(g_critical, 0);
+}
+
+/* The reset lands at tick 15 inside a producer note, which then stamps its
+ * new wait at 20: that stamp is after the reset and must be kept, not pulled
+ * back to the reset tick. */
+static void reset_at_15_then_20(void) {
+    g_now = 15;
+    sd_card_manager_ResetRingMetrics();
+    g_now = 20;
+}
+
+TEST(a_wait_stamped_after_a_racing_reset_keeps_its_stamp) {
+    reset(0);
+    g_avail = 4096;
+    g_tick_hook = reset_at_15_then_20;     /* fires at the wait-start tick read */
+    sd_NoteRingLevel(4096, RING);          /* epoch 0 sync, then the reset */
+    ASSERT_EQ(gSdRingSectorSince, 20u);
+    drain_to(0, 50);                       /* adopts epoch 1: 30 ms, not 35 */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 30u);
+    ASSERT_EQ(g_critical, 0);
+}
+
 int main(void) {
     printf("test_1621_ring_metrics\n");
     RUN(high_water_and_its_free_space);
@@ -160,5 +243,9 @@ int main(void) {
     RUN(exactly_a_sector_left_still_waits);
     RUN(less_than_a_sector_never_waits);
     RUN(the_span_survives_a_tick_wrap);
+    RUN(a_reset_zeroes_and_times_a_waiting_sector_from_the_reset);
+    RUN(a_drain_wait_measured_before_a_reset_is_not_stored_after_it);
+    RUN(a_fill_measured_before_a_reset_is_not_stored_after_it);
+    RUN(a_wait_stamped_after_a_racing_reset_keeps_its_stamp);
     return TEST_SUMMARY();
 }

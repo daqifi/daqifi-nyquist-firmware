@@ -364,6 +364,7 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
 /* #1621: ring high-water and drain-wait instrumentation (defined with the write metrics). */
 static void sd_NoteRingLevel(uint32_t used, uint32_t size);
 static void sd_NoteRingDrained(bool record);
+static uint32_t sd_RingSyncEpoch(void);
 #define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
 #define SD_DEBUG_MUTEX_TIMEOUT_MS   30000U  // 30 seconds - mutex acquisition
@@ -10167,12 +10168,48 @@ size_t sd_card_manager_GetWriteBuffFreeSize() {
 static sd_card_write_metrics_t gSdWriteMetrics = {0};
 
 /* #1621: when the ring first held a full sector with no drain since. Written
- * only under wMutex (producer add, consumer extract, reset, swap). */
+ * only under wMutex (producer add, consumer extract, swap, and the adoption of
+ * a metrics reset in sd_RingSyncEpoch). */
 static bool gSdRingSectorWaiting = false;
 static TickType_t gSdRingSectorSince = 0;
 
+/* #1621 (fw#1643 r1): the metrics reset takes no mutex, because STATS:CLEar
+ * runs mid-stream and the #1353 gate forbids it to block there. It bumps
+ * gSdRingEpoch and stamps gSdRingResetTick together, in one critical section.
+ * The note functions still run under wMutex: each first adopts a new epoch
+ * (sd_RingSyncEpoch restarts the stamp from the reset), and stores a new max
+ * only if the epoch is still the one its reading began in. So nothing
+ * measured before a reset is recorded after it. volatile: read outside a
+ * critical section, and the compiler must not move that read. */
+static volatile uint32_t gSdRingEpoch = 0u;
+static TickType_t gSdRingResetTick = 0;
+static uint32_t gSdRingSeenEpoch = 0u;   /* under wMutex */
+
+/* Under wMutex: adopt a reset made since this side last looked. A reset does
+ * not change the ring, so gSdRingSectorWaiting stays as the last add or drain
+ * left it -- it must NOT be re-derived from the level here, because the
+ * consumer calls this after its extraction and would see the drained level.
+ * Only the stamp moves: a sector waiting since before the reset waits from
+ * the reset. A stamp already after the reset (a note that raced it) is kept.
+ * Returns the epoch the caller's reading belongs to. */
+static uint32_t sd_RingSyncEpoch(void) {
+    taskENTER_CRITICAL();
+    uint32_t epoch = gSdRingEpoch;
+    TickType_t resetTick = gSdRingResetTick;
+    taskEXIT_CRITICAL();
+    if (epoch != gSdRingSeenEpoch) {
+        gSdRingSeenEpoch = epoch;
+        /* Wrap-safe "stamp is before the reset". */
+        if (gSdRingSectorWaiting && ((int32_t)(gSdRingSectorSince - resetTick) < 0)) {
+            gSdRingSectorSince = resetTick;
+        }
+    }
+    return epoch;
+}
+
 /* Producer, under wMutex: the ring now holds `used` of `size` bytes. */
 static void sd_NoteRingLevel(uint32_t used, uint32_t size) {
+    const uint32_t epoch = sd_RingSyncEpoch();
     if (!gSdRingSectorWaiting && used >= SD_SECTOR_SIZE_BYTES) {
         gSdRingSectorWaiting = true;
         gSdRingSectorSince = xTaskGetTickCount();
@@ -10180,7 +10217,7 @@ static void sd_NoteRingLevel(uint32_t used, uint32_t size) {
     /* Aligned 32-bit read; the critical section is taken only for a new max. */
     if (used > gSdWriteMetrics.ringFillMaxBytes) {
         taskENTER_CRITICAL();
-        if (used > gSdWriteMetrics.ringFillMaxBytes) {
+        if ((epoch == gSdRingEpoch) && (used > gSdWriteMetrics.ringFillMaxBytes)) {
             gSdWriteMetrics.ringFillMaxBytes = used;
             gSdWriteMetrics.ringMinFreeBytes = (size > used) ? (size - used) : 0u;
         }
@@ -10195,12 +10232,14 @@ static void sd_NoteRingLevel(uint32_t used, uint32_t size) {
  * backlog larger than one extraction is reported as its longest single gap,
  * not as the total time its newest bytes waited. */
 static void sd_NoteRingDrained(bool record) {
+    const uint32_t epoch = sd_RingSyncEpoch();
+    /* After the sync, so `now` is never before the reset tick it adopted. */
     TickType_t now = xTaskGetTickCount();
     if (record && gSdRingSectorWaiting) {
         uint32_t waitedMs = (uint32_t)pdTICKS_TO_MS(now - gSdRingSectorSince);
         if (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs) {
             taskENTER_CRITICAL();
-            if (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs) {
+            if ((epoch == gSdRingEpoch) && (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs)) {
                 gSdWriteMetrics.ringDrainWaitMaxMs = waitedMs;
             }
             taskEXIT_CRITICAL();
@@ -10242,21 +10281,17 @@ void sd_card_manager_ResetWriteMetrics(void) {
 }
 
 void sd_card_manager_ResetRingMetrics(void) {
-    /* #1621: under wMutex, so no producer add or consumer drain can land
-     * between the zeroing and the stamp restart. The stamp restarts from the
-     * ring as it is now: a gap in progress counts only from here. */
-    bool locked = (gSDCardData.wMutex != NULL);
-    if (locked) {
-        SD_TakeMutexDebug(gSDCardData.wMutex, "reset_ring_metrics");
-    }
+    /* #1621 (fw#1643 r1): a critical section only, no mutex -- STATS:CLEar
+     * calls this mid-stream (tools/lint/scpi_stream_gate.py EXEMPT re-checks
+     * the body). The stamp restarts lazily: the next producer add or consumer
+     * drain adopts the new epoch under wMutex and counts a gap in progress
+     * from gSdRingResetTick (sd_RingSyncEpoch). */
     taskENTER_CRITICAL();
     gSdWriteMetrics.ringFillMaxBytes = 0u;
     gSdWriteMetrics.ringMinFreeBytes = 0u;
     gSdWriteMetrics.ringDrainWaitMaxMs = 0u;
+    gSdRingResetTick = xTaskGetTickCount();
+    gSdRingEpoch++;
     taskEXIT_CRITICAL();
-    if (locked) {
-        sd_NoteRingDrained(false);
-        xSemaphoreGive(gSDCardData.wMutex);
-    }
 }
 

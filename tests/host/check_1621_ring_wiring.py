@@ -19,8 +19,12 @@ note deleted. This pins, in sd_card_manager.c (comments stripped):
      and with that path's give still ahead of it (before its return);
   M  wCirbuf is changed through no CircularBuf_ call other than those above
      and AddBytes (Init, Deinit, Resize would bypass the stamp);
-  S  SCPIInterface.c calls sd_card_manager_ResetRingMetrics() exactly twice
-     (STATS:CLEar and stream start).
+  S  SCPIInterface.c calls sd_card_manager_ResetRingMetrics() exactly four
+     times: once in STATS:CLEar, and once in each session arm -- START,
+     THRoughput and WIFI:FINd -- after that arm's PrepareStreamingBuffers
+     (fw#1643 r1: THR and FINd used to keep the previous session's values).
+     The reset's body (critical section only, no mutex) is re-checked by
+     tools/lint/scpi_stream_gate.py's EXEMPT, since STATS:CLEar runs mid-stream.
 
 #1641's USB write-ring low-water (UsbRingMinFreeBytes), in UsbCdc.c:
 
@@ -30,8 +34,13 @@ note deleted. This pins, in sd_card_manager.c (comments stripped):
   UU UsbCdc_WriteToBufferUnless calls it exactly once, inside take/give;
   UA every CircularBuf_AddBytes on a USB wCirbuf is inside one of those two
      (another producer would fill the ring unmeasured);
-  US SCPIInterface.c calls UsbCdc_ResetRingMetrics() exactly twice, each
-     right after one of the two sd_card_manager_ResetRingMetrics() calls;
+  US SCPIInterface.c calls UsbCdc_ResetRingMetrics() exactly four times, each
+     right after one of the four sd_card_manager_ResetRingMetrics() calls;
+  UR UsbCdc_ResetRingMetrics takes no mutex (it runs mid-stream; the gate's
+     forbidden classes do not cover UsbCdc_, so this pin does);
+  UE each USB producer reads gUsbRingEpoch inside its wMutex take, before its
+     first free-space reading, and every note passes that ringEpoch (a reading
+     from before a reset must not be stored after it);
   UL UsbRingMinFreeBytes is the LAST line SCPI_GetStreamStats prints, so no
      existing line moved.
 
@@ -48,6 +57,10 @@ USB = HERE / '../../firmware/src/services/UsbCdc/UsbCdc.c'
 USB_TAKE = 'xSemaphoreTake(client->wMutex'
 USB_GIVE = 'xSemaphoreGive(client->wMutex)'
 
+CLEAR_FN = 'scpi_result_t SCPI_ClearStreamStats(scpi_t'
+ARM_FNS = ('scpi_result_t SCPI_StartStreamingClaimed(',
+           'scpi_result_t SCPI_RunThroughputBenchClaimed(',
+           'scpi_result_t SCPI_WifiFindRateClaimed(')
 GIVE = 'xSemaphoreGive(gSDCardData.wMutex)'
 TAKE = 'SD_TakeMutexDebug(gSDCardData.wMutex'
 BOOT = 'gSDCardData.wMutex = xSemaphoreCreateMutex();'
@@ -116,9 +129,30 @@ def check_usb(usb, s):
     sd_resets = [x.end() for x in re.finditer(
         r'sd_card_manager_ResetRingMetrics\(\);', s)]
     usb_resets = [x.start() for x in re.finditer(r'UsbCdc_ResetRingMetrics\(\);', s)]
-    if len(usb_resets) != 2:
+    if len(usb_resets) != 4:
         errs.append(f'US: SCPIInterface.c calls UsbCdc_ResetRingMetrics() '
-                    f'{len(usb_resets)} time(s), expected 2 (STATS:CLEar, stream start)')
+                    f'{len(usb_resets)} time(s), expected 4 (STATS:CLEar, START, THR, FINd)')
+    rfn = body(u, 'void UsbCdc_ResetRingMetrics(')
+    if rfn is None:
+        errs.append('UR: UsbCdc_ResetRingMetrics not found')
+    elif 'xSemaphoreTake' in rfn or 'wMutex' in rfn:
+        errs.append('UR: UsbCdc_ResetRingMetrics takes the wMutex; STATS:CLEar '
+                    'runs it mid-stream, where it must not block')
+    for sig in ('size_t UsbCdc_WriteToBuffer(UsbCdcData_t', 'size_t UsbCdc_WriteToBufferUnless('):
+        fn = body(u, sig)
+        if fn is None:
+            continue
+        name = sig.split('(')[0].split()[-1]
+        take = fn.find(USB_TAKE)
+        ep = fn.find('= gUsbRingEpoch;')
+        free = fn.find('CircularBuf_NumBytesFree(')
+        if not (0 <= take < ep and (free < 0 or ep < free)):
+            errs.append(f'UE: {name} does not read gUsbRingEpoch after its take '
+                        f'and before its first free-space reading')
+        for x in re.finditer(r'UsbCdc_NoteRingFree\(([^;]*)\);', fn):
+            if not re.search(r',\s*ringEpoch\s*$', x.group(1)):
+                errs.append(f'UE: a UsbCdc_NoteRingFree call in {name} does not '
+                            f'pass ringEpoch')
     for at in usb_resets:
         if not any(0 <= at - e and s[e:at].strip() == '' for e in sd_resets):
             line = s.count('\n', 0, at) + 1
@@ -192,9 +226,24 @@ def check(mgr, scpi, usb=None):
         errs.append(f'M: wCirbuf is changed through {other}, which no ring '
                     f'note follows')
     n = s.count('sd_card_manager_ResetRingMetrics();')
-    if n != 2:
+    if n != 4:
         errs.append(f'S: SCPIInterface.c calls sd_card_manager_ResetRingMetrics() '
-                    f'{n} time(s), expected 2 (STATS:CLEar, stream start)')
+                    f'{n} time(s), expected 4 (STATS:CLEar, START, THR, FINd)')
+    for sig, arm in ((CLEAR_FN, False),) + tuple((a, True) for a in ARM_FNS):
+        fn = body(s, sig)
+        name = sig.split('(')[0].split()[-1]
+        if fn is None:
+            errs.append(f'S: {name} not found')
+            continue
+        k = fn.count('sd_card_manager_ResetRingMetrics();')
+        if k != 1:
+            errs.append(f'S: {name} calls sd_card_manager_ResetRingMetrics() '
+                        f'{k} time(s), expected 1')
+        elif arm:
+            prep = fn.find('PrepareStreamingBuffers(')
+            if prep < 0 or fn.find('sd_card_manager_ResetRingMetrics();') < prep:
+                errs.append(f'S: in {name} the ring reset is not after the '
+                            f'session\'s PrepareStreamingBuffers')
     if usb is not None:
         errs += check_usb(usb, s)
     return errs
@@ -230,34 +279,68 @@ def self_test(mgr, scpi, usb):
          lambda t: t + '\nvoid y(void) { CircularBuf_InitExternal(&gSDCardData.wCirbuf,'
                        ' 0, 0, 0);\n gSDCardData.wMutex = xSemaphoreCreateMutex(); }\n'),
         ('the START reset dropped', 'scpi',
-         lambda t: _nth_sub(t, 'sd_card_manager_ResetRingMetrics();', '', 1)),
+         lambda t: _in_fn(t, ARM_FNS[0], 'sd_card_manager_ResetRingMetrics();', '')),
         ('the CLEar reset dropped', 'scpi',
-         lambda t: _nth_sub(t, 'sd_card_manager_ResetRingMetrics();', '', 0)),
+         lambda t: _in_fn(t, CLEAR_FN, 'sd_card_manager_ResetRingMetrics();', '')),
+        ('S1 the THR reset dropped', 'scpi',
+         lambda t: _in_fn(t, ARM_FNS[1], 'sd_card_manager_ResetRingMetrics();', '')),
+        ('S2 the FINd reset dropped', 'scpi',
+         lambda t: _in_fn(t, ARM_FNS[2], 'sd_card_manager_ResetRingMetrics();', '')),
+        ('S3 the THR reset moved before its partition', 'scpi',
+         lambda t: _in_fn(_in_fn(t, ARM_FNS[1], 'sd_card_manager_ResetRingMetrics();', ''),
+                          ARM_FNS[1], 'if (!PrepareStreamingBuffers(',
+                          'sd_card_manager_ResetRingMetrics(); if (!PrepareStreamingBuffers(')),
+        ('S4 two resets in START, none in FINd', 'scpi',
+         lambda t: _in_fn(_in_fn(t, ARM_FNS[2], 'sd_card_manager_ResetRingMetrics();', ''),
+                          ARM_FNS[0], 'sd_card_manager_ResetRingMetrics();',
+                          'sd_card_manager_ResetRingMetrics(); sd_card_manager_ResetRingMetrics();')),
         ('a note only in a comment', 'mgr',
          lambda t: _nth_sub(t, 'sd_NoteRingDrained(true);',
                             '/* sd_NoteRingDrained(true); */', 0)),
         ('U1 the USB refused-for-space note deleted', 'usb',
-         lambda t: t.replace('        UsbCdc_NoteRingFree(client, currentFree);', '', 1)),
+         lambda t: t.replace('        UsbCdc_NoteRingFree(client, currentFree, ringEpoch);', '', 1)),
         ('U2 the USB accepted-add note deleted', 'usb',
          lambda t: t.replace('    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree'
-                             '(&client->wCirbuf));', '', 1)),
+                             '(&client->wCirbuf), ringEpoch);', '', 1)),
         ('U3 the USB note moved past the give', 'usb',
          lambda t: t.replace(
-             '    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf));'
+             '    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf), ringEpoch);'
              '   /* #1641 */\n    xSemaphoreGive(client->wMutex);\n',
              '    xSemaphoreGive(client->wMutex);\n'
-             '    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf));\n', 1)),
+             '    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf), ringEpoch);\n', 1)),
         ('U4 the Unless note deleted', 'usb',
-         lambda t: t.replace('        UsbCdc_NoteRingFree(client, freeNow);', '', 1)),
+         lambda t: t.replace('        UsbCdc_NoteRingFree(client, freeNow, ringEpoch);', '', 1)),
         ('U5 an unmeasured USB producer', 'usb',
          lambda t: t + '\nvoid z(void) { CircularBuf_AddBytes(&gRunTimeUsbSttings.wCirbuf, 0, 1); }\n'),
         ('U6 the USB note only in a comment', 'usb',
-         lambda t: t.replace('        UsbCdc_NoteRingFree(client, freeNow);',
-                             '        /* UsbCdc_NoteRingFree(client, freeNow); */', 1)),
+         lambda t: t.replace('        UsbCdc_NoteRingFree(client, freeNow, ringEpoch);',
+                             '        /* UsbCdc_NoteRingFree(client, freeNow, ringEpoch); */', 1)),
         ('U7 the USB START reset dropped', 'scpi',
-         lambda t: _nth_sub(t, 'UsbCdc_ResetRingMetrics();', '', 1)),
+         lambda t: _in_fn(t, ARM_FNS[0], 'UsbCdc_ResetRingMetrics();', '')),
         ('U8 the USB CLEar reset dropped', 'scpi',
-         lambda t: _nth_sub(t, 'UsbCdc_ResetRingMetrics();', '', 0)),
+         lambda t: _in_fn(t, CLEAR_FN, 'UsbCdc_ResetRingMetrics();', '')),
+        ('U11 the USB THR reset dropped', 'scpi',
+         lambda t: _in_fn(t, ARM_FNS[1], 'UsbCdc_ResetRingMetrics();', '')),
+        ('UR1 the USB reset takes the mutex again', 'usb',
+         lambda t: t.replace('void UsbCdc_ResetRingMetrics(void) {\n',
+                             'void UsbCdc_ResetRingMetrics(void) {\n'
+                             '    xSemaphoreTake(gRunTimeUsbSttings.wMutex, portMAX_DELAY);\n', 1)),
+        ('UE1 the epoch read after the free-space reading', 'usb',
+         lambda t: t.replace(
+             '    const uint32_t ringEpoch = gUsbRingEpoch;   /* #1641: before any free-space reading */\n'
+             '\n    // All-or-nothing', '\n    // All-or-nothing', 1).replace(
+             '    if (currentFree < len) {\n',
+             '    const uint32_t ringEpoch = gUsbRingEpoch;\n    if (currentFree < len) {\n', 1)),
+        ('UE2 a note passes a fresh epoch read', 'usb',
+         lambda t: t.replace('        UsbCdc_NoteRingFree(client, freeNow, ringEpoch);',
+                             '        UsbCdc_NoteRingFree(client, freeNow, gUsbRingEpoch);', 1)),
+        ('UE3 the Unless epoch read before the take', 'usb',
+         lambda t: t.replace(
+             '    const uint32_t ringEpoch = gUsbRingEpoch;   /* #1641: before any free-space reading */\n'
+             '    if (!refuse()) {', '    if (!refuse()) {', 1).replace(
+             '    if ((len == 0) || (refuse == NULL)) return 0;\n',
+             '    if ((len == 0) || (refuse == NULL)) return 0;\n'
+             '    const uint32_t ringEpoch = gUsbRingEpoch;\n', 1)),
         ('U9 the USB reset moved away from the SD reset', 'scpi',
          lambda t: _nth_sub(t, 'UsbCdc_ResetRingMetrics();', '', 0)
              + '\nvoid w(void) { UsbCdc_ResetRingMetrics(); }\n'),
@@ -284,6 +367,15 @@ def self_test(mgr, scpi, usb):
     print(f'self-test: {len(mutants)} mutants, '
           + ('all killed' if not bad else 'SURVIVORS'))
     return 1 if bad else 0
+
+
+def _in_fn(text, sig, old, new):
+    """Replace the first `old` inside the body of the function `sig`."""
+    fn = body(text, sig)
+    if fn is None or old not in fn:
+        return text
+    at = text.find(fn)
+    return text[:at] + fn.replace(old, new, 1) + text[at + len(fn):]
 
 
 def _nth_sub(text, old, new, n):

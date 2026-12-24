@@ -3269,6 +3269,10 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+        /* #1621/#1641 (fw#1643 r1): the ring metrics cover THIS session, as
+         * at START -- after the re-partition, before the first arm. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();
     }
 
     // Set frequency and start
@@ -4617,6 +4621,10 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+        /* #1621/#1641 (fw#1643 r1): the ring metrics cover THIS session, as
+         * at START -- after the re-partition, before the first arm. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();
     }
 
     /* #1492: from here to the restore below no stream byte reaches any client

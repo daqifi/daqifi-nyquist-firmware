@@ -1351,7 +1351,14 @@ $(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC)
 	@python3 check_1621_ring_wiring.py >/dev/null \
 	  || { python3 check_1621_ring_wiring.py; exit 1; }
 	@rm -f $(RINGMET1621_NOTE); \
-	 for fn in "static void sd_NoteRingLevel" "static void sd_NoteRingDrained"; do \
+	 grep -E '^static (volatile uint32_t gSdRingEpoch|TickType_t gSdRingResetTick|uint32_t gSdRingSeenEpoch) ' \
+	   $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE); \
+	 n=`wc -l < $(RINGMET1621_NOTE) | tr -d ' '`; \
+	 if [ "$$n" -ne 3 ]; then \
+	   echo "ERROR: #1621 -- expected the 3 reset-epoch variables at column 0, got $$n."; \
+	   rm -f $(RINGMET1621_NOTE); exit 1; \
+	 fi; \
+	 for fn in "static uint32_t sd_RingSyncEpoch" "static void sd_NoteRingLevel" "static void sd_NoteRingDrained"; do \
 	   n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \
 	   if [ "$$n" -ne 2 ]; then \
 	     echo "ERROR: #1621 -- '$$fn' must appear twice at column 0 in"; \
@@ -1366,7 +1373,20 @@ $(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC)
 	     rm -f $(RINGMET1621_NOTE) $(RINGMET1621_NOTE).tmp; exit 1; \
 	   fi; \
 	   cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); \
-	 done; rm -f $(RINGMET1621_NOTE).tmp
+	 done; rm -f $(RINGMET1621_NOTE).tmp; \
+	 fn="void sd_card_manager_ResetRingMetrics"; \
+	 n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \
+	 if [ "$$n" -ne 1 ]; then \
+	   echo "ERROR: #1621 -- '$$fn' must appear once at column 0 in $(RINGMET1621_SRC), got $$n."; \
+	   rm -f $(RINGMET1621_NOTE); exit 1; \
+	 fi; \
+	 sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE).tmp; \
+	 lines=`wc -l < $(RINGMET1621_NOTE).tmp | tr -d ' '`; \
+	 if [ "$$lines" -lt 4 ] || [ "$$lines" -gt 30 ]; then \
+	   echo "ERROR: #1621 -- could not splice '$$fn': $$lines line(s)."; \
+	   rm -f $(RINGMET1621_NOTE) $(RINGMET1621_NOTE).tmp; exit 1; \
+	 fi; \
+	 cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); rm -f $(RINGMET1621_NOTE).tmp
 	@grep -hE '^#define SD_SECTOR_SIZE_BYTES[[:space:]]' $(RINGMET1621_SRC) \
 	   | tr -d '\r' | sed 's://.*$$::' > $(RINGMET1621_DEFS); \
 	 n=`grep -c '^#define' $(RINGMET1621_DEFS)`; \
@@ -1378,7 +1398,7 @@ $(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC)
 
 # #1641 (in #1643): the USB write ring's low-water mark (UsbRingMinFreeBytes).
 #
-# The sentinel variable, UsbCdc_NoteRingFree, UsbCdc_GetRingMinFreeBytes and
+# The sentinel and epoch variables, UsbCdc_NoteRingFree, UsbCdc_GetRingMinFreeBytes and
 # UsbCdc_ResetRingMetrics are spliced VERBATIM out of UsbCdc.c and run against
 # stub locks. check_1621_ring_wiring.py pins their call sites (both producers,
 # inside wMutex; the START and STATS:CLEar resets; the reply line last).
@@ -1391,12 +1411,13 @@ $(USBLOW1641_BIN): test_1641_usb_ring_lowwater.c test_framework.h $(USBLOW1641_S
 	@python3 check_1621_ring_wiring.py >/dev/null \
 	  || { python3 check_1621_ring_wiring.py; exit 1; }
 	@rm -f $(USBLOW1641_GEN); \
-	 n=`grep -c '^static uint32_t gUsbRingMinFree = UINT32_MAX;' $(USBLOW1641_SRC)`; \
-	 if [ "$$n" -ne 1 ]; then \
-	   echo "ERROR: #1641 -- expected one 'static uint32_t gUsbRingMinFree = UINT32_MAX;', got $$n."; \
-	   exit 1; \
+	 grep -E '^static (uint32_t gUsbRingMinFree = UINT32_MAX|volatile uint32_t gUsbRingEpoch = 0u);' \
+	   $(USBLOW1641_SRC) | tr -d '\r' > $(USBLOW1641_GEN); \
+	 n=`wc -l < $(USBLOW1641_GEN) | tr -d ' '`; \
+	 if [ "$$n" -ne 2 ]; then \
+	   echo "ERROR: #1641 -- expected gUsbRingMinFree and gUsbRingEpoch at column 0, got $$n line(s)."; \
+	   rm -f $(USBLOW1641_GEN); exit 1; \
 	 fi; \
-	 grep '^static uint32_t gUsbRingMinFree = UINT32_MAX;' $(USBLOW1641_SRC) | tr -d '\r' > $(USBLOW1641_GEN); \
 	 for fn in "static void UsbCdc_NoteRingFree" "int32_t UsbCdc_GetRingMinFreeBytes" "void UsbCdc_ResetRingMetrics"; do \
 	   n=`grep -c "^$$fn(" $(USBLOW1641_SRC)`; \
 	   if [ "$$n" -ne 1 ]; then \

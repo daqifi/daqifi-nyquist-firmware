@@ -244,7 +244,8 @@ extern "C" {
     /* #1641: the USB write ring's low-water mark since the last reset (the
      * least free space a producer saw, including an add refused for space),
      * or -1 if no write has reached the ring since. Reset by STR:STATS:CLEar
-     * and at START. */
+     * and at each session arm (START, THR, WIFI:FINd); the reset never blocks,
+     * so it is safe mid-stream. */
     int32_t UsbCdc_GetRingMinFreeBytes(void);
     void UsbCdc_ResetRingMetrics(void);
 

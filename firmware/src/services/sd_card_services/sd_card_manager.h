@@ -1080,9 +1080,12 @@ bool sd_card_manager_StreamingLogClosePending(void);
     void sd_card_manager_ResetWriteMetrics(void);
 
     /**
-     * @brief Zero the three SD ring metrics and restart the drain-gap stamp,
-     *        under wMutex (#1621). Called at STATS:CLEar and at stream start
-     *        after the re-partition, once the previous session has stopped.
+     * @brief Zero the three SD ring metrics and restart the drain-gap stamp
+     *        (#1621). A critical section only, no mutex: STATS:CLEar calls it
+     *        mid-stream. The SD task adopts the reset under wMutex at its next
+     *        add or drain. Also called at each session arm (START, THR,
+     *        WIFI:FINd) after the re-partition, once the previous session has
+     *        stopped.
      */
     void sd_card_manager_ResetRingMetrics(void);
 

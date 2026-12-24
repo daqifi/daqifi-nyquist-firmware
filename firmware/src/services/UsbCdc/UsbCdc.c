@@ -1334,10 +1334,18 @@ size_t UsbCdc_WriteBuffFreeSize(UsbCdcData_t* client) {
  * (the one STR:STATS? reports). SCPI replies on USB share this ring, so a
  * session that never filled it reads close to the ring size, less whatever
  * the replies queued. Written in a critical section, only for a new minimum;
- * read as one aligned 32-bit load. */
+ * read as one aligned 32-bit load.
+ *
+ * The reset takes no mutex (STATS:CLEar runs mid-stream, fw#1643 r1): it bumps
+ * gUsbRingEpoch in the same critical section. Each producer reads the epoch
+ * right after its wMutex take, before any free-space reading, and the note
+ * stores only if the epoch is unchanged -- so a reading taken before a reset
+ * is never recorded after it. volatile: read outside a critical section, and
+ * the compiler must not move that read past the free-space call. */
 static uint32_t gUsbRingMinFree = UINT32_MAX;
+static volatile uint32_t gUsbRingEpoch = 0u;
 
-static void UsbCdc_NoteRingFree(const UsbCdcData_t* client, size_t freeBytes) {
+static void UsbCdc_NoteRingFree(const UsbCdcData_t* client, size_t freeBytes, uint32_t epoch) {
     if (client != &gRunTimeUsbSttings) {
         return;
     }
@@ -1347,7 +1355,7 @@ static void UsbCdc_NoteRingFree(const UsbCdcData_t* client, size_t freeBytes) {
                      ? (uint32_t)INT32_MAX : (uint32_t)freeBytes;
     if (f < gUsbRingMinFree) {
         taskENTER_CRITICAL();
-        if (f < gUsbRingMinFree) {
+        if ((epoch == gUsbRingEpoch) && (f < gUsbRingMinFree)) {
             gUsbRingMinFree = f;
         }
         taskEXIT_CRITICAL();
@@ -1360,18 +1368,11 @@ int32_t UsbCdc_GetRingMinFreeBytes(void) {
 }
 
 void UsbCdc_ResetRingMetrics(void) {
-    /* Under wMutex when it exists, so no producer's reading from before the
-     * reset can land after it (the same rule as the SD ring's reset). */
-    bool locked = (gRunTimeUsbSttings.wMutex != NULL);
-    if (locked) {
-        xSemaphoreTake(gRunTimeUsbSttings.wMutex, portMAX_DELAY);
-    }
+    /* A critical section only: never blocks, so it is safe mid-stream. */
     taskENTER_CRITICAL();
     gUsbRingMinFree = UINT32_MAX;
+    gUsbRingEpoch++;
     taskEXIT_CRITICAL();
-    if (locked) {
-        xSemaphoreGive(gRunTimeUsbSttings.wMutex);
-    }
 }
 
 size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) {
@@ -1390,19 +1391,20 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     if (xSemaphoreTake(client->wMutex, 0) != pdTRUE) {
         return 0;  // Mutex busy, can't write now
     }
+    const uint32_t ringEpoch = gUsbRingEpoch;   /* #1641: before any free-space reading */
 
     // All-or-nothing: only write if full packet fits. Prevents convoy effect
     // where tiny partial writes burn CPU on mutex cycles. Callers retry via
     // Streaming_WriteWithRetry — no data loss.
     size_t currentFree = CircularBuf_NumBytesFree(&client->wCirbuf);
     if (currentFree < len) {
-        UsbCdc_NoteRingFree(client, currentFree);   /* #1641: refused for space */
+        UsbCdc_NoteRingFree(client, currentFree, ringEpoch);   /* #1641: refused for space */
         xSemaphoreGive(client->wMutex);
         return 0;
     }
 
     size_t bytesAdded = CircularBuf_AddBytes(&client->wCirbuf, (uint8_t*) data, len);
-    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf));   /* #1641 */
+    UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf), ringEpoch);   /* #1641 */
     xSemaphoreGive(client->wMutex);
 
 #if PB_PROFILE_COUNTERS
@@ -1423,13 +1425,14 @@ size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(v
         return 0;
     }
     size_t bytesAdded = 0;
+    const uint32_t ringEpoch = gUsbRingEpoch;   /* #1641: before any free-space reading */
     if (!refuse()) {
         size_t freeNow = CircularBuf_NumBytesFree(&client->wCirbuf);
         if (freeNow >= len) {
             bytesAdded = CircularBuf_AddBytes(&client->wCirbuf, (uint8_t*) data, len);
             freeNow = CircularBuf_NumBytesFree(&client->wCirbuf);
         }
-        UsbCdc_NoteRingFree(client, freeNow);   /* #1641: after the add, or refused for space */
+        UsbCdc_NoteRingFree(client, freeNow, ringEpoch);   /* #1641: after the add, or refused for space */
     }
     xSemaphoreGive(client->wMutex);
     return bytesAdded;
