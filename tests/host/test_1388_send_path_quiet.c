@@ -44,6 +44,10 @@
  * counters: bytes WriteBuffer accepted, minus bytes the WINC completed, minus
  * bytes a teardown discarded.
  *
+ * ALSO HERE, because the harness is the same: a command reply longer than the
+ * ring (HELP writes about 2 KB, and the ring is 1400 bytes after a USB or SD
+ * stream) goes out whole, through the REAL ExecWrite and SCPI_WriteWithRetry.
+ *
  * Mutants that restore each old shape go RED: pin1388_mutate.sh.
  * ========================================================================== */
 #include <stdbool.h>
@@ -130,17 +134,21 @@ static bool gSendBusy;          /* send() answers SOCK_ERR_BUFFER_FULL */
 static uint64_t gAccepted;      /* bytes WriteBuffer accepted */
 static uint64_t gWincDone;      /* bytes of sends the WINC completed */
 static uint64_t gDiscarded;     /* bytes a teardown threw away */
+static uint8_t gWire[8600];     /* what send() took, in order */
+static size_t gWireLen;
 
 /* #1492: the flush sends through the session-checked call; this model has one
  * connection at a time, so the session always matches. */
 static int16_t socketDaqifiSendOnSession(SOCKET s, void* buf, uint16_t len, uint16_t flags,
                                          uint16_t expected) {
-    (void)s; (void)buf; (void)flags; (void)expected;
+    (void)s; (void)flags; (void)expected;
     preempt("in-send");
     if (gSendBusy) return SOCK_ERR_BUFFER_FULL;
     if (gWqCount == WQ_MAX) { printf("    MODEL: WINC queue overflow\n"); gViolations++; return SOCK_ERR_BUFFER_FULL; }
     gWq[(gWqHead + gWqCount) % WQ_MAX] = len;
     gWqCount++;
+    if (gWireLen + len <= sizeof gWire) memcpy(gWire + gWireLen, buf, len);
+    gWireLen += len;
     return SOCK_ERR_NO_ERROR;
 }
 
@@ -166,11 +174,14 @@ static struct fake_mutex gMutex;
 static uint32_t gSwapStagedLen = 0;
 static uint32_t gSwapDroppedBytes = 0;
 static uint32_t gSwapConnGeneration = 0;
+static uint32_t gExecGeneration = 1;   /* the fixture's connection is executing */
 
 bool wifi_tcp_server_TransmitBufferedData(void);
 void wifi_tcp_server_BeginWriteBufferSwap(void);
 void wifi_tcp_server_SetWriteBuffer(uint8_t* buf, uint32_t size);
 size_t wifi_tcp_server_WriteBuffer(const char* data, size_t len);
+size_t wifi_tcp_server_WriteBufferFor(uint32_t generation, const char* data, size_t len);
+size_t wifi_tcp_server_GetWriteBuffFreeSize(void);
 void wifi_tcp_server_CloseClientSocket(void);
 void wifi_tcp_server_SendCompleted(int16_t sentBytes);
 void wifi_tcp_server_GetStats(wifi_tcp_server_stats_t* out);
@@ -203,6 +214,8 @@ static void vTaskDelay(TickType_t t) {
 volatile uint32_t gu32DaqifiRecvSessionDiscards;
 
 #include "gen_1388_funcs.h"
+typedef size_t (*ScpiTransportWriteFn)(const char* data, size_t len);
+#include "gen_1388_retry.h"     /* the REAL SCPI_WriteWithRetry */
 
 /* ---- the observer (the STATS? task) ---- */
 static bool gObserverOn;
@@ -258,6 +271,7 @@ static void fixture(bool checkLoss) {
     CircularBuf_InitExternal(&gCtx.client.wCirbuf, CircularBufferToTcpWrite, gRingA, sizeof gRingA);
     gSwapStagedLen = gSwapDroppedBytes = gSwapConnGeneration = 0;
     gWqHead = gWqCount = 0;
+    gWireLen = 0;
     gSendBusy = false;
     gAccepted = gWincDone = gDiscarded = 0;
     gCur = T_SUBJ;
@@ -444,6 +458,56 @@ TEST(a_deferred_close_is_applied_by_the_snapshot) {
     ASSERT_EQ(gViolations, 0);
 }
 
+/* ---- a reply longer than the ring ---- */
+static uint8_t gRingMin[STREAMING_WIFI_MIN];   /* the ring a USB or SD stream leaves */
+
+static size_t counted_exec_write(const char* data, size_t n) {
+    size_t w = ExecWrite(data, n);
+    gAccepted += w;
+    return w;
+}
+static size_t write_reply(const char* data, size_t n) {
+    return SCPI_WriteWithRetry(counted_exec_write, data, n);
+}
+
+/* HELP's five writes, by size, with `before` bytes of an earlier reply still
+ * queued: under the flush mark, so only the reply itself can move them. */
+static void help_over_the_smallest_ring(size_t before) {
+    static const size_t chunk[] = { 2019, 2026, 2018, 1693, 480 };
+    static char text[8600];
+    fixture(true);
+    CircularBuf_InitExternal(&gCtx.client.wCirbuf, CircularBufferToTcpWrite, gRingMin, sizeof gRingMin);
+    for (size_t i = 0; i < sizeof text; i++) text[i] = (char)('A' + (i % 53u));
+    size_t at = 0;
+    if (before > 0) { ASSERT_EQ(write_reply(text, before), before); at = before; }
+    for (size_t i = 0; i < sizeof chunk / sizeof chunk[0]; i++) {
+        ASSERT_EQ(write_reply(text + at, chunk[i]), chunk[i]);
+        at += chunk[i];
+    }
+    drain_all();
+    ASSERT_EQ(gWireLen, at);
+    ASSERT_EQ(memcmp(gWire, text, at), 0);
+    ASSERT_EQ(gObsBad, 0);
+    ASSERT_EQ(gViolations, 0);
+}
+TEST(a_reply_longer_than_the_ring_goes_out_whole) { help_over_the_smallest_ring(0); }
+TEST(a_long_reply_moves_the_bytes_queued_before_it) { help_over_the_smallest_ring(300); }
+
+/* A reply the ring can hold is still queued whole or not at all. */
+TEST(a_reply_that_fits_the_ring_is_never_split) {
+    static char text[1400];
+    fixture(true);
+    CircularBuf_InitExternal(&gCtx.client.wCirbuf, CircularBufferToTcpWrite, gRingMin, sizeof gRingMin);
+    gSendBusy = true;
+    write_bytes(1000);                   /* stays queued: the WINC is busy */
+    ASSERT_EQ(ExecWrite(text, 401), 0);
+    ASSERT_EQ(ExecWrite(text, 1400), 0);
+    ASSERT_EQ(CircularBuf_NumBytesAvailable(&gCtx.client.wCirbuf), 1000);
+    ASSERT_EQ(counted_exec_write(text, 400), 400);
+    ASSERT_EQ(ExecWrite(text, 1401), 0); /* full: nothing to offer */
+    ASSERT_EQ(gViolations, 0);
+}
+
 int main(void) {
     RUN(completion_never_reads_drained_before_it_is_confirmed);
     RUN(swap_never_reads_drained_while_bytes_are_staged);
@@ -452,5 +516,8 @@ int main(void) {
     RUN(a_short_send_reads_drained_with_the_shortfall_unconfirmed);
     RUN(a_teardown_strands_its_outstanding_send_as_unconfirmed);
     RUN(a_deferred_close_is_applied_by_the_snapshot);
+    RUN(a_reply_longer_than_the_ring_goes_out_whole);
+    RUN(a_long_reply_moves_the_bytes_queued_before_it);
+    RUN(a_reply_that_fits_the_ring_is_never_split);
     return TEST_SUMMARY();
 }

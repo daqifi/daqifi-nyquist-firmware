@@ -24,14 +24,18 @@ wr("m1", sub(src, "    bool locked = (gpServerData->client.wMutex != NULL);\n",
 # m2: the completion decrements tcpInFlight, re-arms, THEN updates Confirmed
 #     in a second critical section (main's SOCKET_MSG_SEND order)
 wr("m2", sub(src,
-    "            (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;\n    }\n    if (sentBytes >= 0) {\n",
+    "            (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;\n    }\n    if (sentBytes > 0) {\n",
     "            (client->inflightTail + 1) % WIFI_TCP_MAX_IN_FLIGHT;\n    }\n"
     "    taskEXIT_CRITICAL();\n    wifi_tcp_server_TransmitBufferedData();\n    taskENTER_CRITICAL();\n"
-    "    if (sentBytes >= 0) {\n"))
+    "    if (sentBytes > 0) {\n"))
 # m3: the snapshot does not apply a deferred close's reset
 wr("m3", sub(src,
     "        xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);\n        DrainPendingBufferReset();\n    }\n\n    // 64-bit",
     "        xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);\n    }\n\n    // 64-bit"))
+# m4: a reply longer than the ring is offered whole, so it is never accepted
+wr("m4", sub(src, "    if (len > gpServerData->client.wCirbuf.buf_size) {\n", "    if (0) {\n"))
+# m5: every reply is cut to the room left, so one that fits the ring is split
+wr("m5", sub(src, "    if (len > gpServerData->client.wCirbuf.buf_size) {\n", "    if (1) {\n"))
 PYEOF
 [ $? -eq 0 ] || { echo "could not build the mutants"; exit 1; }
 bad=0
@@ -48,5 +52,7 @@ run() {
 run m1   # snapshot without wMutex: staged bytes read as drained mid-swap
 run m2   # split completion: drained-looking reading with Sent > Confirmed
 run m3   # no deferred-reset drain: a dead connection's bytes read as pending
-rm -f run_1388_send_path_tests gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
+run m4   # HELP over a 1400 B ring: nothing goes out
+run m5   # a reply that fits is split when the ring is partly full
+rm -f run_1388_send_path_tests gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h gen_1388_retry.h CircularBuffer_1388_uut.c
 exit $bad

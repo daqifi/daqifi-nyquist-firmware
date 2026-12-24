@@ -101,7 +101,7 @@ typedef int SemaphoreHandle_t;
 typedef int BaseType_t;
 #define pdTRUE 1
 #define portMAX_DELAY 0xFFFFFFFFu
-typedef struct { int unused; } CircularBuf_t;
+typedef struct { size_t buf_size; } CircularBuf_t;
 
 #define WIFI_RBUFFER_SIZE 699
 #define WIFI_WBUFFER_SIZE 1400
@@ -228,6 +228,8 @@ STUB BaseType_t xSemaphoreTake(SemaphoreHandle_t m, uint32_t t) {
 }
 STUB BaseType_t xSemaphoreGive(SemaphoreHandle_t m) { (void) m; gMutexHeld = false; return pdTRUE; }
 STUB size_t CircularBuf_NumBytesFree(CircularBuf_t *b) { (void) b; return gRingCap - gRingLen; }
+/* ExecWrite asks this only for a write longer than the ring; none here is. */
+STUB size_t wifi_tcp_server_GetWriteBuffFreeSize(void) { return gRingCap - gRingLen; }
 STUB size_t CircularBuf_NumBytesAvailable(CircularBuf_t *b) { (void) b; return gRingLen; }
 STUB void CircularBuf_Reset(CircularBuf_t *b) { (void) b; ring_reset(); }
 STUB size_t CircularBuf_AddBytes(CircularBuf_t *b, const uint8_t *d, size_t n) {
@@ -398,6 +400,7 @@ static void reset(void) {
     gRearmGeneration = 0;
     gRingLen = 0;
     gRingCap = 4096;
+    gServer.client.wCirbuf.buf_size = gRingCap;
     gPendingDelim = false;
     gLineTracks = 0;
     gMutexHeld = false;

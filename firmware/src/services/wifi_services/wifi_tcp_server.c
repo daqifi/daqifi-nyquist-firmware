@@ -424,6 +424,18 @@ uint32_t wifi_tcp_server_GetIssuerGeneration(void) {
 }
 
 static size_t ExecWrite(const char* data, size_t len) {
+    // A ring takes a write whole or not at all, so one longer than the ring
+    // would be refused on every retry: HELP writes about 2 KB at a time, and
+    // the ring is 1400 bytes (STREAMING_WIFI_MIN) after a USB or SD stream.
+    // Offer what fits now; SCPI_WriteWithRetry comes back for the rest. A
+    // write the ring can hold still goes in whole. The size is a plain aligned
+    // read: if a partition swap changes it, the next try sees the new one.
+    if (len > gpServerData->client.wCirbuf.buf_size) {
+        const size_t room = wifi_tcp_server_GetWriteBuffFreeSize();
+        if (len > room) {
+            len = room;
+        }
+    }
     return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
 }
 

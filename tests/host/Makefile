@@ -1543,12 +1543,16 @@ SENDPATH1388_FUNCS := ResetInflightRing DrainPendingBufferReset TcpServerFlush \
   wifi_tcp_server_ConnIsCurrent WriteBufferChecked \
   wifi_tcp_server_WriteBuffer wifi_tcp_server_TransmitBufferedData \
   wifi_tcp_server_SendCompleted wifi_tcp_server_GetStats \
-  wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer
+  wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer \
+  wifi_tcp_server_GetWriteBuffFreeSize wifi_tcp_server_WriteBufferFor ExecWrite
 $(SENDPATH1388_BIN): test_1388_send_path_quiet.c test_framework.h splice_c_funcs.py \
                      $(WIFI_TCP_1388_SRC) $(WIFI_TCP_1388_H) $(WINC_SOCKET_H) \
                      $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
+                     $(SCPI_IFACE_SRC) $(FW_UTIL)/StreamingBufferPool.h \
                      stubs/Logger.h stubs/osal/osal.h $(RECIPES)
-	@for d in SOCKET_BUFFER_MAX_LENGTH:$(WINC_SOCKET_H) WIFI_RBUFFER_SIZE:$(WIFI_TCP_1388_H) \
+	@for d in SCPI_WRITE_MAX_RETRIES:$(SCPI_IFACE_SRC) SCPI_WRITE_RETRY_DELAY_MS:$(SCPI_IFACE_SRC) \
+	          STREAMING_WIFI_MIN:$(FW_UTIL)/StreamingBufferPool.h \
+	          SOCKET_BUFFER_MAX_LENGTH:$(WINC_SOCKET_H) WIFI_RBUFFER_SIZE:$(WIFI_TCP_1388_H) \
 	          WIFI_WBUFFER_SIZE:$(WIFI_TCP_1388_H) WIFI_TCP_MAX_IN_FLIGHT:$(WIFI_TCP_1388_H); do \
 	   n=$${d%%:*}; f=$${d#*:}; \
 	   test "`tr -d '\r' < $$f | grep -c "^#define $$n "`" = 1 \
@@ -1559,6 +1563,7 @@ $(SENDPATH1388_BIN): test_1388_send_path_quiet.c test_framework.h splice_c_funcs
 	  typedef:wifi_tcp_server_clientContext_t typedef:wifi_tcp_server_context_t \
 	  typedef:wifi_tcp_server_stats_t
 	python3 splice_c_funcs.py $(WIFI_TCP_1388_SRC) gen_1388_funcs.h $(SENDPATH1388_FUNCS)
+	python3 splice_c_funcs.py $(SCPI_IFACE_SRC) gen_1388_retry.h SCPI_WriteWithRetry
 	cp $(FW_UTIL)/CircularBuffer.c CircularBuffer_1388_uut.c
 	$(CC) $(CFLAGS) -Wno-sign-compare $(INCLUDES) -o $@ test_1388_send_path_quiet.c CircularBuffer_1388_uut.c
 
@@ -10832,7 +10837,7 @@ clean:
 	rm -f $(REALSCAN1124_BIN) $(REALSCAN1124_GEN)
 	rm -f $(POWERSET1481_BIN)
 	rm -f $(IFACE1536_BIN)
-	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h CircularBuffer_1388_uut.c
+	rm -f $(SENDPATH1388_BIN) gen_1388_defs.h gen_1388_types.h gen_1388_funcs.h gen_1388_retry.h CircularBuffer_1388_uut.c
 	rm -f $(INSP1368_BIN) $(INSP1368_GEN)
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN) $(WIFI881_DEFS)
