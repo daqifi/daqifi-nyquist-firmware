@@ -111,7 +111,7 @@ While a card is mounted, the SD driver checks once a second that it is still the
 | Field | Meaning |
 |---|---|
 | `SdDetPolls` | Attached-card polls that reached an outcome (a poll that could not take the bus is not counted). A poll still in flight when the bus is taken back from the SD driver (`DRV_SDSPI_ReleaseBus`: the SD task's hold watchdog, or a suspend) counts as failed, as `A` (`SdDetFailReleased`), because detection then restarts and reports the card removed. |
-| `SdDetFails` | Polls that reported the card removed. Always the sum of the four below. |
+| `SdDetFails` | Polls that reported the card removed. Always the sum of the five below. |
 | `SdDetFailR1` | `R`: CMD10 answered with a nonzero R1. |
 | `SdDetFailNoReply` | `F`: CMD10 ran out of response tries: every R1 byte read was `0xFF`, so the card never answered. |
 | `SdDetFailCmd` | CMD10 did not complete. `X`: it failed before any R1 (a command transfer refused or failed, an aborted transfer still pending, or, rarely, a write-in-doubt resync that could not start its timer). `T`: its R1 arrived, then a later transfer failed. `W`: a write was in doubt, so a resync ran in its place, and the resync failed. |
@@ -128,7 +128,7 @@ How to read them: on a healthy unit `SdDetFails` is 0 and `SdDetPolls` grows by 
 
 The counters and both rings are updated, and copied for the reply, in one critical section, so a reply never shows half a poll.
 
-Host coverage: `tests/host/test_1657_detect_stats` runs the real counting, kind classification and getter; `test_1657_spi_handover` runs the real `DRV_SPI` capture; `check_1657_detect_wiring.py` pins that every removal path in the poll counts its outcome with the right kind (including a poll abandoned by `DRV_SDSPI_ReleaseBus`), that the per-command flags are cleared before every exit, that a capture needs an accepted submit, and that the handover is recorded before the bookkeeping moves on; `test_1337_spibus_stats_budget` pins both replies' worst-case lengths (default 1135 bytes, unchanged; `STATs? 1` 414 bytes) and that both fit the smallest WiFi write ring.
+Host coverage: `tests/host/test_1657_detect_stats` runs the real counting, kind classification and getter; `test_1657_spi_handover` runs the real `DRV_SPI` capture; `check_1657_detect_wiring.py` pins that every removal path in the poll counts its outcome with the right kind (including a poll abandoned by `DRV_SDSPI_ReleaseBus`), that the per-command flags are cleared before every exit, that a capture needs an accepted submit, and that the handover is recorded before the bookkeeping moves on; `test_1337_spibus_stats_budget` pins both replies' worst-case lengths (default 1135 bytes, unchanged; `STATs? 1` 443 bytes) and that both fit the smallest WiFi write ring.
 
 ### The card after STANDBY (#756)
 

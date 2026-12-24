@@ -10,7 +10,7 @@
  * DRV_SPI_HandoverGet and the OSAL critical section.
  *
  * What it pins: each poll is counted once at its outcome; a failure counts in
- * its kind and in fails, and fails is the sum of the four kinds; the handover
+ * its kind and in fails, and fails is the sum of the five kinds; the handover
  * split counts only captured polls (an uncaptured one counts in neither split,
  * failed or not); "last bit 0" is bit 0 of the previous transfer's last byte;
  * a failed CMD10's kind comes from the per-command flags (resync failed 'W'
