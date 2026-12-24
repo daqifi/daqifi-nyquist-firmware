@@ -647,6 +647,11 @@ void Power_Write(void) {
             // Disable: HiZ. Pulldown drops the line if no other source
             // (USB / button / MCU) is asserting it. Never drive low.
             PWR_3_3V_EN_InputEnable();
+            /* Keep the latch 0 for the next enable: the check above compares
+             * with it, and a latch left at 1 read as "already on", so a
+             * power-up after a standby never took the hold again. After the
+             * line above, so that the pin is never driven low. */
+            PWR_3_3V_EN_Clear();
         }
 
     }
