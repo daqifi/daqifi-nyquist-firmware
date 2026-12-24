@@ -40,6 +40,7 @@ typedef struct
     void* pTransmitData;
     size_t txSize;
     size_t rxSize;
+    bool noCs;
 } DRV_SPI_TRANSFER_OBJ;
 
 static DRV_SPI_CLIENT_OBJ gClients[2];

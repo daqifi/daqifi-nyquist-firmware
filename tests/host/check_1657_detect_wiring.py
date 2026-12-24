@@ -35,6 +35,10 @@ comments stripped:
       only in that helper and at init. test_1657_spi_handover runs the helper.
   D6  The helper's capture sets handoverValid only after both values, and
       DRV_SPI_HandoverArm clears handoverValid before it sets handoverArm.
+      The capture is skipped for a transfer queued without chip select
+      (`!transferObj->noCs`): the SD driver's CS-release clock is never the
+      armed command, and taking the capture would credit a command that
+      never reached the bus.
   D7  The kinds rest on three per-command flags. All three are cleared at the
       top of DRV_SDSPI_CMD_FRAME_PACKET, before its early exits (the aborted
       transfer refusal and the write-in-doubt resync), so no exit inherits an
@@ -42,7 +46,9 @@ comments stripped:
       before the error state; cmdR1Read only where the response arrives
       (right before the response-type switch);
       cmdResyncFail only in lDRV_SDSPI_WriteResyncEnd's failure branch, before
-      its error state. Exactly one set of each.
+      its error state. Exactly one set of each. All three are ALSO cleared in
+      CHK_FOR_DETCH before the arm: ReleaseBus can count a poll before its
+      CMD10 ever reaches FRAME_PACKET, and must not read the last command's.
   D8  DRV_SDSPI_ReleaseBus, which abandons a poll in flight and restarts
       detection from START_INIT (which reports the card removed), counts that
       poll BEFORE the reset: lDRV_SDSPI_DetectCmdErrorKind(dObj) while
@@ -54,9 +60,17 @@ comments stripped:
       SPIRead and SPIWriteRead (drv_sdspi_driver_interface.c), three sets in
       all. Otherwise a refused poll's record is the CS-release clock's, which
       DRV_SDSPI_SPIExclusiveAccess submits directly.
+  D10 lDRV_SDSPI_DetectCmdErrorKind reports 'W' for a resync still running
+      (cmdState RESYNC_START, _FLUSH, _BUSY_CHECK or _STOP) as well as for
+      cmdResyncFail: a resync ReleaseBus cuts short never reaches
+      lDRV_SDSPI_WriteResyncEnd, the only place that sets the flag.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
-every pin against mutated copies, each of which must fail.
+every pin against mutated copies. Each mutant names the pin it targets, and
+must fail THAT pin: a mutant killed only by some other pin proves nothing
+about its own (a deletion meant to test an ordering is caught by a
+presence check instead, and the ordering check could then be removed with
+every mutant still killed).
 """
 import re
 import sys
@@ -208,9 +222,10 @@ def problems(sd, spi):
                        % (len(writes), len(inside)))
 
     # D6
-    h = helper.find('if (clientObj->handoverArm)')
+    h = helper.find('if (clientObj->handoverArm && !transferObj->noCs)')
     if h < 0:
-        out.append('D6: the helper does not record the handover')
+        out.append('D6: the helper does not record the handover, or records it '
+                   'for a transfer without chip select')
     else:
         cb = block(helper, h)
         cap = helper[cb[0]:cb[1]] if cb else ''
@@ -265,6 +280,29 @@ def problems(sd, spi):
         if st < 0 or er < 0 or st > er:
             out.append('D7: the resync failure branch does not set cmdResyncFail '
                        'before its error state')
+
+    if c >= 0 and e >= 0:
+        case7 = s[c:e]
+        am7 = case7.find(arm)
+        for flag in ('cmdNoReply', 'cmdR1Read', 'cmdResyncFail'):
+            cl7 = re.search(r'dObj->%s\s*=\s*false\s*;' % flag, case7)
+            if not cl7 or am7 < 0 or cl7.start() > am7:
+                out.append('D7: CHK_FOR_DETCH must clear %s before it arms' % flag)
+
+    # D10
+    ke = s.find('static uint8_t lDRV_SDSPI_DetectCmdErrorKind(')
+    kf = s[slice(*block(s, ke))] if ke >= 0 else ''
+    rr = re.search(r'const\s+bool\s+resyncRunning\s*=(.*?);', kf, flags=re.S)
+    states = sorted(re.findall(r'dObj->cmdState\s*==\s*(DRV_SDSPI_CMD_RESYNC_\w+)',
+                               rr.group(1))) if rr else []
+    want10 = sorted('DRV_SDSPI_CMD_RESYNC_' + x
+                    for x in ('START', 'FLUSH', 'BUSY_CHECK', 'STOP'))
+    if states != want10:
+        out.append('D10: resyncRunning names %s, want %s' % (states, want10))
+    wb10 = re.search(r'if\s*\(\s*dObj->cmdResyncFail\s*\|\|\s*resyncRunning\s*\)'
+                     r'\s*\{\s*kind\s*=\s*\(uint8_t\)\'W\'\s*;', kf)
+    if not wb10:
+        out.append("D10: a running resync does not report 'W'")
 
     # D8
     if not rblk:
@@ -324,117 +362,149 @@ def problems(sd, spi):
 
 
 def mutants(sd, spi):
-    """(name, sd, spi) -- each must produce at least one problem."""
-    def m(name, old, new, which='sd', count=1):
+    """(name, pin, sd, spi) -- each must make `pin` report a problem."""
+    def m(name, pin, old, new, which='sd'):
         src = sd if which == 'sd' else spi
-        assert src.count(old) >= 1, 'mutant %s: anchor missing' % name
-        mut = src.replace(old, new, count)
-        return (name, mut if which == 'sd' else sd, mut if which == 'spi' else spi)
+        assert src.count(old) == 1, 'mutant %s: anchor found %d times' % (name, src.count(old))
+        mut = src.replace(old, new)
+        return (name, pin, mut if which == 'sd' else sd, mut if which == 'spi' else spi)
+
+    def move(name, pin, line, before, which='sd'):
+        """Move `line` (unique) to just before `before` (unique after removal)."""
+        src = sd if which == 'sd' else spi
+        assert src.count(line) == 1, 'mutant %s: line found %d times' % (name, src.count(line))
+        cut = src.replace(line, '')
+        assert cut.count(before) == 1, 'mutant %s: target found %d times' % (name, cut.count(before))
+        mut = cut.replace(before, line + before)
+        return (name, pin, mut if which == 'sd' else sd, mut if which == 'spi' else spi)
 
     nl = '\n'
     q = "(uint8_t)'"
+    cmd_kind = 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));'
+    rel_cmd = ('    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)' + nl +
+               '    {' + nl + '        ' + cmd_kind + nl)
+    rel_cmd_head = ('    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)' + nl +
+                    '    {' + nl)
+    rel_reset = ('    /* Restart detection from scratch when polling resumes. */' + nl +
+                 '    dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;' + nl)
+    rel_comment = ('    /* #1657: a detect poll in flight is abandoned here, and detection restarts' + nl)
+    arm_head = ('                if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)' + nl +
+                '                {' + nl)
+    arm_line = '                    DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl
     out = [
-        m('R1 failure not counted',
-          "                    lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'R');" + nl, ''),
-        m('CMD10 error not counted',
-          '                lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));' + nl, ''),
-        m('good poll not counted',
-          '                    lDRV_SDSPI_DetectPollDone(dObj, 0U);' + nl, ''),
-        m('good poll counted as a failure',
+        # D1 / D1k / D2 / D3 / D4
+        m('R1 failure not counted', 'D1',
+          nl + "                    lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'R');" + nl, nl),
+        m('CMD10 error not counted', 'D1',
+          nl + '                ' + cmd_kind + nl, nl),
+        m('good poll not counted', 'D2',
+          nl + '                    lDRV_SDSPI_DetectPollDone(dObj, 0U);' + nl, nl),
+        m('good poll counted as a failure', 'D2',
           '                    lDRV_SDSPI_DetectPollDone(dObj, 0U);',
           "                    lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');"),
-        m('R1 site records C', "lDRV_SDSPI_DetectPollDone(dObj, " + q + "R');",
+        m('R1 site records C', 'D1k', "lDRV_SDSPI_DetectPollDone(dObj, " + q + "R');",
           "lDRV_SDSPI_DetectPollDone(dObj, " + q + "C');"),
-        m('CMD10 error recorded as a constant X',
-          'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));',
-          "lDRV_SDSPI_DetectPollDone(dObj, " + q + "X');"),
-        m('arm before the lock is granted',
-          '                if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)' + nl +
-          '                {' + nl +
-          "                    /* #1657: record what the poll's first transfer follows. */" + nl +
-          '                    dObj->detXferAccepted = false;' + nl +
-          '                    DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl,
-          '                dObj->detXferAccepted = false;' + nl +
-          '                DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl +
-          '                if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)' + nl +
-          '                {' + nl),
-        m('arm removed',
-          '                    DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl, ''),
-        m('extra caller outside the span',
+        m('CMD10 error recorded as a constant X', 'D1k',
+          nl + '                ' + cmd_kind,
+          nl + "                lDRV_SDSPI_DetectPollDone(dObj, " + q + "X');"),
+        m('arm before the lock is granted', 'D4',
+          arm_head + "                    /* #1657: record what the poll's first transfer follows," + nl,
+          arm_line.replace('    DRV', 'DRV', 1) + arm_head +
+          "                    /* #1657: record what the poll's first transfer follows," + nl),
+        m('arm removed', 'D4', arm_line, ''),
+        m('extra caller outside the span', 'D3',
           '        case DRV_SDSPI_CMD_DETECT_IDLE_STATE:' + nl,
           '        case DRV_SDSPI_CMD_DETECT_IDLE_STATE:' + nl +
           '            lDRV_SDSPI_DetectPollDone(dObj, 0U);' + nl),
-        # drv_spi
-        m('note called after lastClientHandle moves on',
-          '    lDRV_SPI_HandoverNote(dObj, clientObj, transferObj);' + nl, '', which='spi'),
-        m('handover record removed', '    if (clientObj->handoverArm)' + nl,
+        # D5 / D6 (drv_spi)
+        move('note called after lastClientHandle moves on', 'D5',
+             '    lDRV_SPI_HandoverNote(dObj, clientObj, transferObj);' + nl,
+             '        clientObj->setupChanged = false;' + nl + '    }' + nl, which='spi'),
+        m('handover record removed', 'D6',
+          '    if (clientObj->handoverArm && !transferObj->noCs)' + nl,
           '    if (false)' + nl, which='spi'),
-        m('valid set before the values',
-          '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl,
-          '        clientObj->handoverValid = true;' + nl +
-          '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl,
-          which='spi'),
-        m('arm sets before it clears',
-          '    clientObj->handoverValid = false;' + nl +
-          '    clientObj->handoverArm = true;' + nl,
-          '    clientObj->handoverArm = true;' + nl +
-          '    clientObj->handoverValid = false;' + nl, which='spi'),
-        m('lastTxByte also written outside the helper',
+        m('capture taken for a transfer without chip select', 'D6',
+          '    if (clientObj->handoverArm && !transferObj->noCs)' + nl,
+          '    if (clientObj->handoverArm)' + nl, which='spi'),
+        move('valid set before the values', 'D6',
+             '        clientObj->handoverValid = true;' + nl,
+             '        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);' + nl,
+             which='spi'),
+        move('arm sets before it clears', 'D6',
+             '    clientObj->handoverArm = true;' + nl,
+             '    clientObj->handoverValid = false;' + nl, which='spi'),
+        m('lastTxByte also written outside the helper', 'D5',
           '    dObj->lastClientHandle          = DRV_HANDLE_INVALID;' + nl,
           '    dObj->lastClientHandle          = DRV_HANDLE_INVALID;' + nl +
           '    dObj->lastTxByte = 0U;' + nl, which='spi'),
-        # flags
-        m('no-reply flag not cleared at frame start',
-          '            dObj->cmdNoReply = false;' + nl, ''),
-        m('R1-read flag not cleared at frame start',
-          '            dObj->cmdR1Read = false;' + nl, ''),
-        m('resync flag not cleared at frame start',
-          '            dObj->cmdResyncFail = false;' + nl, ''),
-        m('no-reply flag never set',
+        # D7: per-command flags
+        m('no-reply flag not cleared at frame start', 'D7',
+          nl + '            dObj->cmdNoReply = false;' + nl, nl),
+        m('R1-read flag not cleared at frame start', 'D7',
+          nl + '            dObj->cmdR1Read = false;' + nl, nl),
+        m('resync flag not cleared at frame start', 'D7',
+          nl + '            dObj->cmdResyncFail = false;' + nl, nl),
+        m('no-reply flag not cleared at arm', 'D7',
+          nl + '                    dObj->cmdNoReply = false;' + nl, nl),
+        m('R1-read flag not cleared at arm', 'D7',
+          nl + '                    dObj->cmdR1Read = false;' + nl, nl),
+        m('resync flag not cleared at arm', 'D7',
+          nl + '                    dObj->cmdResyncFail = false;' + nl, nl),
+        move('flags cleared at arm after the arm', 'D7',
+             '                    dObj->cmdR1Read = false;' + nl,
+             '                    dObj->sdState = TASK_STATE_CARD_STATUS;' + nl
+             + '                    dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND;' + nl),
+        m('no-reply flag never set', 'D7',
           '                        dObj->cmdNoReply = true;    /* #1657 */' + nl, ''),
-        m('no-reply flag set on every R1 byte',
+        m('no-reply flag set on every R1 byte', 'D7',
           '                    dObj->ncrTries--;' + nl,
           '                    dObj->ncrTries--;' + nl +
           '                    dObj->cmdNoReply = true;' + nl),
-        m('R1-read flag never set',
+        m('R1-read flag never set', 'D7',
           '                dObj->cmdR1Read = true;     /* #1657 */' + nl, ''),
-        m('resync flag never set',
+        m('resync flag never set', 'D7',
           '        dObj->cmdResyncFail = true;     /* #1657 */' + nl, ''),
-        # D8
-        m('abandoned CMD10 not counted at release',
-          '        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));' + nl, ''),
-        m('abandoned CMD10 counted as C at release',
-          '        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));' + nl,
-          "        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" + nl),
-        m('release count after the reset',
-          '    /* Restart detection from scratch when polling resumes. */' + nl +
-          '    dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;' + nl,
-          '    /* Restart detection from scratch when polling resumes. */' + nl),
+        # D8: ReleaseBus (anchored on its own block, not an earlier call)
+        m('abandoned CMD10 not counted at release', 'D8', rel_cmd, rel_cmd_head),
+        m('abandoned CMD10 counted as C at release', 'D8', rel_cmd,
+          rel_cmd_head + "        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" + nl),
+        move('release count after the reset', 'D8', rel_reset, rel_comment),
         # D9
-        m('accepted flag not cleared at arm',
-          '                    dObj->detXferAccepted = false;' + nl, ''),
-        m('capture not gated on an accepted submit',
+        m('accepted flag not cleared at arm', 'D9',
+          nl + '                    dObj->detXferAccepted = false;' + nl, nl),
+        move('accepted flag cleared after the arm', 'D9',
+             '                    dObj->detXferAccepted = false;' + nl,
+             '                    dObj->sdState = TASK_STATE_CARD_STATUS;' + nl
+             + '                    dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND;' + nl),
+        m('capture not gated on an accepted submit', 'D9',
           'const bool captured = dObj->detXferAccepted &&', 'const bool captured = true &&'),
+        # D10
+        m('a running resync reads as its flags', 'D10',
+          'if (dObj->cmdResyncFail || resyncRunning)', 'if (dObj->cmdResyncFail)'),
+        m('one resync state missing', 'D10',
+          '                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_BUSY_CHECK) ||' + nl,
+          ''),
     ]
     # a fourth set, in the CS-disabled write (not a poll submit)
     cs = sd.find('bool DRV_SDSPI_SPIWriteWithChipSelectDisabled(')
     ok = sd.find('        isSuccess = true;' + nl, cs)
     assert cs >= 0 and ok > cs, 'mutant anchor: CS-disabled write'
     ok += len('        isSuccess = true;' + nl)
-    out.append(('flag set on the CS-disabled write too',
+    out.append(('flag set on the CS-disabled write too', 'D9',
                 sd[:ok] + '        dObj->detXferAccepted = true;' + nl + sd[ok:], spi))
     # each wrapper's set removed must fail
     acc = '        dObj->detXferAccepted = true;   /* #1657: see drv_sdspi_local.h */' + nl
     pos = [mm.start() for mm in re.finditer(re.escape(acc), sd)]
     assert len(pos) == 3, 'mutant anchor: accepted sets'
     for k, ps in enumerate(pos):
-        out.append(('wrapper %d does not set the accepted flag' % (k + 1),
+        out.append(('wrapper %d does not set the accepted flag' % (k + 1), 'D9',
                     sd[:ps] + sd[ps + len(acc):], spi))
     # an extra set outside the wrappers
-    out.append(('accepted flag also set at init',
-                sd.replace('    dObj->detXferAccepted       = false;' + nl,
-                           '    dObj->detXferAccepted       = true;' + nl, 1), spi))
-    # clears moved below the early exits (after the write-in-doubt branch)
+    init = '    dObj->detXferAccepted       = false;' + nl
+    assert sd.count(init) == 1, 'mutant anchor: init'
+    out.append(('accepted flag also set at init', 'D9',
+                sd.replace(init, '    dObj->detXferAccepted       = true;' + nl), spi))
+    # frame-start clears moved below the early exits (after the write-in-doubt branch)
     clears = ('            /* #1657: a new attempt at this command; see drv_sdspi_local.h. */' + nl +
               '            dObj->cmdNoReply = false;' + nl +
               '            dObj->cmdR1Read = false;' + nl +
@@ -443,14 +513,16 @@ def mutants(sd, spi):
     moved = sd.replace(clears, '')
     anchor = nl + '            dObj->cmdRespTmrFlag = false;' + nl
     assert moved.count(anchor) == 1
-    out.append(('flags cleared after the early exits',
+    out.append(('flags cleared after the early exits', 'D7',
                 moved.replace(anchor, nl + clears + anchor[1:]), spi))
     # each CID-path call (three 'C' sites); dropping any one must fail
     c_call = "lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');"
     start = sd.find(SPAN_START)
-    idx = [mm.start() for mm in re.finditer(re.escape(c_call), sd) if mm.start() > start]
+    end = sd.find(SPAN_END, start)
+    idx = [mm.start() for mm in re.finditer(re.escape(c_call), sd) if start < mm.start() < end]
+    assert len(idx) == 3, 'mutant anchor: CID calls %d' % len(idx)
     for k, pos in enumerate(idx):
-        out.append(('CID failure %d not counted' % (k + 1),
+        out.append(('CID failure %d not counted' % (k + 1), 'D1',
                     sd[:pos] + sd[pos + len(c_call):], spi))
     return out
 
@@ -467,13 +539,18 @@ def main():
             return 1
         bad = 0
         ms = mutants(sd, spi)
-        for name, msd, mspi in ms:
+        for name, want, msd, mspi in ms:
             if msd == sd and mspi == spi:
                 print('MUTANT INERT (no change): ' + name)
                 bad += 1
                 continue
-            if not problems(msd, mspi):
+            got = problems(msd, mspi)
+            if not got:
                 print('MUTANT SURVIVED: ' + name)
+                bad += 1
+            elif not any(g.startswith(want + ':') for g in got):
+                print('MUTANT MISSED ITS PIN %s (killed only by %s): %s'
+                      % (want, sorted({g.split(':')[0] for g in got}), name))
                 bad += 1
         print('self-test: control passes, %d/%d mutants killed' % (len(ms) - bad, len(ms)))
         return 1 if bad else 0
@@ -481,7 +558,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1657_detect_wiring: D1-D9 OK (with D1k)')
+        print('check_1657_detect_wiring: D1-D10 OK (with D1k)')
     return 1 if out else 0
 
 

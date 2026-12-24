@@ -1007,7 +1007,8 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    DETACHED. A poll still in flight when DRV_SDSPI_ReleaseBus takes the bus
    back (the SD task's hold watchdog, or a suspend) is counted too, because
    detection then restarts and reports the card removed: as its command's kind
-   while CMD10 runs, as 'C' once the CID read was due.
+   while CMD10 runs ('X' if its frame was never sent; 'W' if a resync was
+   running), as 'C' once the CID read was due.
    fails = failR1 + failNoReply + failCmd + failCid.
      failR1      'R'  CMD10 completed with a nonzero R1.
      failNoReply 'F'  CMD10 ran out of response tries: every R1 byte read was
@@ -1018,7 +1019,7 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
                       failed, an aborted transfer still pending, or (rare) a
                       write-in-doubt resync that could not start its timer;
                  'W'  a write was in doubt, so a resync ran in its place, and
-                      the resync failed.
+                      the resync failed, or was cut short by ReleaseBus.
      failCid     'C'  R1 was 0x00 but the 16-byte CID read failed or did not
                       match.
 
@@ -1028,8 +1029,9 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    (pollsAfterOther), and whether that transfer's last byte ended in a 0 bit
    (pollsLastBit0). Polls that never started a transfer of their own, because
    every submit was refused ('X', or a 'W' whose first resync read was
-   refused), are pollsUncaptured and are in neither split; any record DRV_SPI
-   holds for them belongs to the CS-release clock.
+   refused), are pollsUncaptured and are in neither split. The CS-release
+   clock (queued without chip select) never takes the record, so a poll whose
+   command was accepted but never started is uncaptured too.
    failsAfterOther and failsLastBit0 are the failed polls of each split.
 
    ring[] holds the last DRV_SDSPI_DETECT_RING_LEN failed polls, oldest first:

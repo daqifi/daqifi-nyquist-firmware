@@ -131,6 +131,30 @@ TEST(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1)
     ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
 }
 
+/* DRV_SDSPI_ReleaseBus counts a poll it cuts short mid-resync: that resync
+ * never reached lDRV_SDSPI_WriteResyncEnd, so no flag says so. */
+TEST(a_resync_still_running_is_w_and_nothing_else_is)
+{
+    static const DRV_SDSPI_CMD_STATE_STUB resync[] = {
+        DRV_SDSPI_CMD_RESYNC_START, DRV_SDSPI_CMD_RESYNC_FLUSH,
+        DRV_SDSPI_CMD_RESYNC_BUSY_CHECK, DRV_SDSPI_CMD_RESYNC_STOP };
+    DRV_SDSPI_OBJ* d = fresh();
+    for (unsigned i = 0U; i < 4U; i++)
+    {
+        d->cmdState = resync[i];
+        ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
+        d->cmdR1Read = true;                    /* still W: the resync is the cause */
+        ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'W');
+        d->cmdR1Read = false;
+    }
+    d->cmdState = DRV_SDSPI_CMD_FRAME_PACKET;
+    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
+    d->cmdState = DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR;
+    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
+    d->cmdState = DRV_SDSPI_CMD_EXEC_ERROR;
+    ASSERT_EQ(lDRV_SDSPI_DetectCmdErrorKind(d), (uint8_t)'X');
+}
+
 TEST(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1)
 {
     DRV_SDSPI_OBJ* d = fresh();
@@ -217,6 +241,7 @@ int main(void)
     RUN(an_uncaptured_poll_counts_in_neither_split);
     RUN(a_record_with_no_accepted_submit_is_not_the_polls);
     RUN(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1);
+    RUN(a_resync_still_running_is_w_and_nothing_else_is);
     RUN(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1);
     RUN(a_poll_is_counted_inside_one_critical_section);
     RUN(the_rings_keep_the_newest_entries_oldest_first);

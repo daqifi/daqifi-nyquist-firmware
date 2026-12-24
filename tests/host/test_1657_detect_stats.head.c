@@ -57,9 +57,21 @@ typedef struct
 } DRV_SDSPI_DETECT_STATS;
 
 typedef struct { struct { uint8_t byte; } response1; } RESP;
+/* The command states lDRV_SDSPI_DetectCmdErrorKind names, and two it does not. */
+typedef enum
+{
+    DRV_SDSPI_CMD_FRAME_PACKET = 0,
+    DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR,
+    DRV_SDSPI_CMD_RESYNC_START,
+    DRV_SDSPI_CMD_RESYNC_FLUSH,
+    DRV_SDSPI_CMD_RESYNC_BUSY_CHECK,
+    DRV_SDSPI_CMD_RESYNC_STOP,
+    DRV_SDSPI_CMD_EXEC_ERROR
+} DRV_SDSPI_CMD_STATE_STUB;
 typedef struct
 {
     DRV_HANDLE spiDrvHandle;
+    DRV_SDSPI_CMD_STATE_STUB cmdState;
     RESP       cmdResponse;
     bool       cmdNoReply;
     bool       cmdR1Read;

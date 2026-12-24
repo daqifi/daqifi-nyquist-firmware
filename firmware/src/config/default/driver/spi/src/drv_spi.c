@@ -865,13 +865,16 @@ static void lDRV_SPI_StartDMATransfer(DRV_SPI_TRANSFER_OBJ* transferObj)
  * this transfer, so lastClientHandle still names the previous transfer's
  * client. lastTxByte is the transfer's last transmit byte when its transmit
  * buffer is at least as long as its receive length, else 0xFF, the dummy byte
- * the driver and the PLIB clock out. Task or ISR context, wherever a transfer
- * starts. */
+ * the driver and the PLIB clock out. A transfer queued without chip select
+ * (DRV_SPI_WriteTransferAddNoCs, the SD driver's CS-release clock) still sets
+ * what the next one follows but never takes the capture: it is not the armed
+ * command, and taking it would hide a command that never reached the bus.
+ * Task or ISR context, wherever a transfer starts. */
 static void lDRV_SPI_HandoverNote(DRV_SPI_OBJ* const dObj,
                                   DRV_SPI_CLIENT_OBJ* const clientObj,
                                   const DRV_SPI_TRANSFER_OBJ* const transferObj)
 {
-    if (clientObj->handoverArm)
+    if (clientObj->handoverArm && !transferObj->noCs)
     {
         clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);
         clientObj->handoverPrevLastTx = dObj->lastTxByte;

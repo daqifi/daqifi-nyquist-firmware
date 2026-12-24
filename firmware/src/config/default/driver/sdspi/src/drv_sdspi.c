@@ -1124,13 +1124,18 @@ static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
  * the card never answered); 'T' its R1 arrived but a later transfer (the 8
  * trailing clocks) failed or was refused; 'X' it failed before any R1 (a
  * refused or failed command transfer, an aborted transfer pending, or a
- * resync whose timer could not start). Not
+ * resync whose timer could not start). A resync still running counts as 'W'
+ * too: only DRV_SDSPI_ReleaseBus, which cuts it short, sees one. Not
  * response1.byte, which nothing resets per command. */
 static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ* const dObj)
 {
     uint8_t kind = (uint8_t)'X';
+    const bool resyncRunning = (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_START) ||
+                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_FLUSH) ||
+                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_BUSY_CHECK) ||
+                               (dObj->cmdState == DRV_SDSPI_CMD_RESYNC_STOP);
 
-    if (dObj->cmdResyncFail)
+    if (dObj->cmdResyncFail || resyncRunning)
     {
         kind = (uint8_t)'W';
     }
@@ -1820,7 +1825,12 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
                 cardStatus = DRV_SDSPI_IS_ATTACHED;
                 if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)
                 {
-                    /* #1657: record what the poll's first transfer follows. */
+                    /* #1657: record what the poll's first transfer follows,
+                     * and start it with no command's flags: ReleaseBus can
+                     * count it before its CMD10 reaches FRAME_PACKET. */
+                    dObj->cmdNoReply = false;
+                    dObj->cmdR1Read = false;
+                    dObj->cmdResyncFail = false;
                     dObj->detXferAccepted = false;
                     DRV_SPI_HandoverArm(dObj->spiDrvHandle);
                     dObj->sdState = TASK_STATE_CARD_STATUS;

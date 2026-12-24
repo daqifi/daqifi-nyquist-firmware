@@ -16,11 +16,17 @@ static void reset(void)
 }
 
 /* One transfer starts: the note, then the driver's own bookkeeping. */
-static void start(DRV_HANDLE who, const uint8_t* tx, size_t ntx, size_t nrx)
+static void start_cs(DRV_HANDLE who, const uint8_t* tx, size_t ntx, size_t nrx,
+                     bool noCs)
 {
-    DRV_SPI_TRANSFER_OBJ t = { who, (void*)tx, ntx, nrx };
+    DRV_SPI_TRANSFER_OBJ t = { who, (void*)tx, ntx, nrx, noCs };
     lDRV_SPI_HandoverNote(&gObj, lDRV_SPI_DriverHandleValidate(who), &t);
     gObj.lastClientHandle = who;
+}
+
+static void start(DRV_HANDLE who, const uint8_t* tx, size_t ntx, size_t nrx)
+{
+    start_cs(who, tx, ntx, nrx, false);
 }
 
 static bool get(bool* other, uint8_t* last)
@@ -155,6 +161,25 @@ TEST(bad_handles_and_null_outputs_are_refused)
     ASSERT_TRUE(DRV_SPI_HandoverGet(SD, &o, &l));
 }
 
+/* The CS-release clock (queued without chip select) is not the armed command:
+ * it leaves the capture for the command, and still sets what that follows. */
+TEST(a_transfer_without_chip_select_does_not_take_the_capture)
+{
+    static const uint8_t ones[] = { 0xFF, 0xFF };
+    static const uint8_t lo[] = { 0x00 };
+    static const uint8_t cmd[] = { 0x4A };
+    bool o = true; uint8_t l = 0U;
+    reset();
+    start(WINC, lo, 1U, 0U);
+    DRV_SPI_HandoverArm(SD);
+    start_cs(SD, ones, 2U, 0U, true);   /* the release clock: no capture */
+    ASSERT_FALSE(get(&o, &l));
+    start(SD, cmd, 1U, 0U);             /* the command takes it */
+    ASSERT_TRUE(get(&o, &l));
+    ASSERT_EQ(o, false);                /* it follows the clock, the SD's own */
+    ASSERT_EQ(l, 0xFFU);
+}
+
 int main(void)
 {
     RUN(nothing_is_recorded_without_an_arm);
@@ -165,5 +190,6 @@ int main(void)
     RUN(the_record_is_taken_once_and_a_new_arm_drops_it);
     RUN(the_first_transfer_ever_follows_an_unknown_other_client);
     RUN(bad_handles_and_null_outputs_are_refused);
+    RUN(a_transfer_without_chip_select_does_not_take_the_capture);
     return TEST_SUMMARY();
 }
