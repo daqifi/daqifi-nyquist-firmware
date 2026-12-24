@@ -1856,6 +1856,13 @@ typedef struct
     bool                                            cmdNoReply;
     bool                                            cmdR1Read;
     bool                                            cmdResyncFail;
+    /* #1657: an SD transfer was accepted for submission since the detect poll
+       armed its handover record (set by DRV_SDSPI_SPIWrite/SPIRead/
+       SPIWriteRead, cleared where the poll arms). A poll whose every submit
+       was refused never started a transfer, so whatever record DRV_SPI holds
+       belongs to something else (the CS-release clock, which is submitted
+       directly) and the poll counts as uncaptured. */
+    bool                                            detXferAccepted;
     uint64_t                                        abortDrainStart;
     bool                                            abortDraining;
     bool                                            abortSuspect;

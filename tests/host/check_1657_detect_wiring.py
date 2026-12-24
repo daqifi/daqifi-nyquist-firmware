@@ -17,8 +17,9 @@ comments stripped:
       counters never see.
   D2  The CID-match branch (memcmp(...) == 0) counts the poll as good:
       lDRV_SDSPI_DetectPollDone(dObj, 0U). Without it there is no denominator.
-  D3  lDRV_SDSPI_DetectPollDone has exactly six callers, all in that span: a
-      new caller is a new path that needs its own review.
+  D3  lDRV_SDSPI_DetectPollDone has exactly eight callers: six in that span
+      and two in DRV_SDSPI_ReleaseBus (D8). A new caller is a new path that
+      needs its own review.
   D4  DRV_SDSPI_CMD_DETECT_CHK_FOR_DETCH arms the capture,
       DRV_SPI_HandoverArm(dObj->spiDrvHandle), inside the block where its
       exclusive-access request succeeded: before the poll's first transfer,
@@ -42,6 +43,17 @@ comments stripped:
       (right before the response-type switch);
       cmdResyncFail only in lDRV_SDSPI_WriteResyncEnd's failure branch, before
       its error state. Exactly one set of each.
+  D8  DRV_SDSPI_ReleaseBus, which abandons a poll in flight and restarts
+      detection from START_INIT (which reports the card removed), counts that
+      poll BEFORE the reset: lDRV_SDSPI_DetectCmdErrorKind(dObj) while
+      cmdDetectState is CHK_FOR_CMD_SEND, 'C' while it is either CID state.
+  D9  A poll is captured only if an SD submit was accepted since it armed:
+      CHK_FOR_DETCH clears dObj->detXferAccepted before DRV_SPI_HandoverArm,
+      lDRV_SDSPI_DetectPollDone requires it before DRV_SPI_HandoverGet, and
+      it is set to true only in the success branch of DRV_SDSPI_SPIWrite,
+      SPIRead and SPIWriteRead (drv_sdspi_driver_interface.c), three sets in
+      all. Otherwise a refused poll's record is the CS-release clock's, which
+      DRV_SDSPI_SPIExclusiveAccess submits directly.
 
 --self-test first checks the UNMUTATED source passes (the control), then runs
 every pin against mutated copies, each of which must fail.
@@ -53,6 +65,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SD = REPO / 'firmware/src/config/default/driver/sdspi/src/drv_sdspi.c'
 SPI = REPO / 'firmware/src/config/default/driver/spi/src/drv_spi.c'
+IFACE = REPO / 'firmware/src/config/default/driver/sdspi/src/drv_sdspi_driver_interface.c'
 
 DONE = 'lDRV_SDSPI_DetectPollDone('
 DETACH = 'cardStatus = DRV_SDSPI_IS_DETACHED;'
@@ -139,9 +152,13 @@ def problems(sd, spi):
     calls = [m.start() for m in re.finditer(re.escape(DONE), s)
              if not s[max(0, m.start() - 12):m.start()].rstrip().endswith('void')]
     inside = [c for c in calls if a <= c < b]
-    if len(calls) != 6 or len(inside) != 6:
-        out.append('D3: %d callers of %s (%d in the poll span), want exactly 6, '
-                   'all in the span' % (len(calls), DONE.rstrip('('), len(inside)))
+    rb = s.find('void DRV_SDSPI_ReleaseBus(SYS_MODULE_OBJ object)')
+    rblk = block(s, rb) if rb >= 0 else None
+    inrel = [c for c in calls if rblk and rblk[0] <= c < rblk[1]]
+    if len(calls) != 8 or len(inside) != 6 or len(inrel) != 2:
+        out.append('D3: %d callers of %s (%d in the poll span, %d in ReleaseBus), '
+                   'want exactly 8: 6 and 2' % (len(calls), DONE.rstrip('('),
+                                               len(inside), len(inrel)))
 
     # D4
     c = s.find('case DRV_SDSPI_CMD_DETECT_CHK_FOR_DETCH:')
@@ -248,6 +265,61 @@ def problems(sd, spi):
         if st < 0 or er < 0 or st > er:
             out.append('D7: the resync failure branch does not set cmdResyncFail '
                        'before its error state')
+
+    # D8
+    if not rblk:
+        out.append('D8: cannot find DRV_SDSPI_ReleaseBus')
+    else:
+        f = s[rblk[0]:rblk[1]]
+        kinds = [re.sub(r'\s+', ' ', g).strip() for g in
+                 re.findall(r'lDRV_SDSPI_DetectPollDone\(\s*dObj\s*,\s*(.*?)\)\s*;', f)]
+        if kinds != ['lDRV_SDSPI_DetectCmdErrorKind(dObj)', "(uint8_t)'C'"]:
+            out.append('D8: ReleaseBus counts kinds %s, want the command kind then C'
+                       % kinds)
+        reset = f.find('dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;')
+        g1 = re.search(r'if\s*\(\s*dObj->cmdDetectState\s*==\s*'
+                       r'DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND\s*\)', f)
+        g2 = re.search(r'else\s+if\s*\(\s*\(\s*dObj->cmdDetectState\s*==\s*'
+                       r'DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT\s*\)\s*\|\|\s*'
+                       r'\(\s*dObj->cmdDetectState\s*==\s*'
+                       r'DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT\s*\)\s*\)', f)
+        b1 = f[slice(*block(f, g1.end()))] if g1 else ''
+        b2 = f[slice(*block(f, g2.end()))] if g2 else ''
+        if 'lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));' not in b1:
+            out.append('D8: ReleaseBus does not count the command kind while CMD10 runs')
+        if "lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" not in b2:
+            out.append('D8: ReleaseBus does not count C while the CID read is due')
+        last = max(f.find(DONE), f.rfind(DONE))
+        if reset < 0 or not g1 or g1.start() > reset or last > reset:
+            out.append('D8: ReleaseBus must count the poll before it resets the '
+                       'detect state to START_INIT')
+
+    # D9
+    acc_set = r'dObj->detXferAccepted\s*=\s*true\s*;'
+    if c >= 0 and e >= 0:
+        case = s[c:e]
+        cl = re.search(r'dObj->detXferAccepted\s*=\s*false\s*;', case)
+        am = case.find(arm)
+        if not cl or am < 0 or cl.start() > am:
+            out.append('D9: CHK_FOR_DETCH must clear detXferAccepted before it arms')
+    pd = s.find('static void lDRV_SDSPI_DetectPollDone(')
+    pdf = s[slice(*block(s, pd))] if pd >= 0 else ''
+    if not re.search(r'captured\s*=\s*dObj->detXferAccepted\s*&&\s*'
+                     r'DRV_SPI_HandoverGet\s*\(', pdf):
+        out.append('D9: DetectPollDone does not require detXferAccepted for a capture')
+    for fn in ('bool DRV_SDSPI_SPIWrite(', 'bool DRV_SDSPI_SPIRead(',
+               'bool DRV_SDSPI_SPIWriteRead('):
+        fi = s.find(fn)
+        ff = s[slice(*block(s, fi))] if fi >= 0 else ''
+        ok = re.search(r'if\s*\(\s*\w+TransferHandle\s*!=\s*'
+                       r'DRV_SPI_TRANSFER_HANDLE_INVALID\s*\)', ff)
+        okb = ff[slice(*block(ff, ok.end()))] if ok else ''
+        if not re.search(acc_set, okb):
+            out.append('D9: %s) does not set detXferAccepted in its success branch'
+                       % fn.rstrip('('))
+    if len(re.findall(acc_set, s)) != 3:
+        out.append('D9: detXferAccepted must be set to true in exactly three places '
+                   '(%d)' % len(re.findall(acc_set, s)))
     return out
 
 
@@ -280,7 +352,9 @@ def mutants(sd, spi):
           '                if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)' + nl +
           '                {' + nl +
           "                    /* #1657: record what the poll's first transfer follows. */" + nl +
+          '                    dObj->detXferAccepted = false;' + nl +
           '                    DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl,
+          '                dObj->detXferAccepted = false;' + nl +
           '                DRV_SPI_HandoverArm(dObj->spiDrvHandle);' + nl +
           '                if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)' + nl +
           '                {' + nl),
@@ -326,7 +400,40 @@ def mutants(sd, spi):
           '                dObj->cmdR1Read = true;     /* #1657 */' + nl, ''),
         m('resync flag never set',
           '        dObj->cmdResyncFail = true;     /* #1657 */' + nl, ''),
+        # D8
+        m('abandoned CMD10 not counted at release',
+          '        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));' + nl, ''),
+        m('abandoned CMD10 counted as C at release',
+          '        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));' + nl,
+          "        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');" + nl),
+        m('release count after the reset',
+          '    /* Restart detection from scratch when polling resumes. */' + nl +
+          '    dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;' + nl,
+          '    /* Restart detection from scratch when polling resumes. */' + nl),
+        # D9
+        m('accepted flag not cleared at arm',
+          '                    dObj->detXferAccepted = false;' + nl, ''),
+        m('capture not gated on an accepted submit',
+          'const bool captured = dObj->detXferAccepted &&', 'const bool captured = true &&'),
     ]
+    # a fourth set, in the CS-disabled write (not a poll submit)
+    cs = sd.find('bool DRV_SDSPI_SPIWriteWithChipSelectDisabled(')
+    ok = sd.find('        isSuccess = true;' + nl, cs)
+    assert cs >= 0 and ok > cs, 'mutant anchor: CS-disabled write'
+    ok += len('        isSuccess = true;' + nl)
+    out.append(('flag set on the CS-disabled write too',
+                sd[:ok] + '        dObj->detXferAccepted = true;' + nl + sd[ok:], spi))
+    # each wrapper's set removed must fail
+    acc = '        dObj->detXferAccepted = true;   /* #1657: see drv_sdspi_local.h */' + nl
+    pos = [mm.start() for mm in re.finditer(re.escape(acc), sd)]
+    assert len(pos) == 3, 'mutant anchor: accepted sets'
+    for k, ps in enumerate(pos):
+        out.append(('wrapper %d does not set the accepted flag' % (k + 1),
+                    sd[:ps] + sd[ps + len(acc):], spi))
+    # an extra set outside the wrappers
+    out.append(('accepted flag also set at init',
+                sd.replace('    dObj->detXferAccepted       = false;' + nl,
+                           '    dObj->detXferAccepted       = true;' + nl, 1), spi))
     # clears moved below the early exits (after the write-in-doubt branch)
     clears = ('            /* #1657: a new attempt at this command; see drv_sdspi_local.h. */' + nl +
               '            dObj->cmdNoReply = false;' + nl +
@@ -349,7 +456,7 @@ def mutants(sd, spi):
 
 
 def main():
-    sd = SD.read_text(encoding='utf-8')
+    sd = SD.read_text(encoding='utf-8') + '\n' + IFACE.read_text(encoding='utf-8')
     spi = SPI.read_text(encoding='utf-8')
     if '--self-test' in sys.argv:
         base = problems(sd, spi)
@@ -374,7 +481,7 @@ def main():
     for p in out:
         print('FAIL ' + p)
     if not out:
-        print('check_1657_detect_wiring: D1-D7 OK (with D1k)')
+        print('check_1657_detect_wiring: D1-D9 OK (with D1k)')
     return 1 if out else 0
 
 

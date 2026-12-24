@@ -64,6 +64,7 @@ typedef struct
     bool       cmdNoReply;
     bool       cmdR1Read;
     bool       cmdResyncFail;
+    bool       detXferAccepted;
     uint32_t   csTrailTimeouts;
     uint32_t   detPolls, detFails, detFailR1, detFailNoReply, detFailCmd, detFailCid;
     uint32_t   detPollsAfterOther, detFailsAfterOther, detPollsLastBit0, detFailsLastBit0;

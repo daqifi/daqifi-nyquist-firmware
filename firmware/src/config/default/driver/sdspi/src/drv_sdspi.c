@@ -1061,12 +1061,16 @@ static void lDRV_SDSPI_WriteResyncTasks(DRV_SDSPI_OBJ* dObj)
  * update is in one critical section, so DRV_SDSPI_GetDetectStats never sees a
  * poll half counted. The ring keeps this command's R1 for 'R', 'F', 'T' and
  * 'C', and 0x00 for 'X' and 'W', which read none. Diagnostics only: every
- * caller takes the same branch it took before. SD task only. */
+ * caller takes the same branch it took before. SD task only (DRV_SDSPI_
+ * ReleaseBus, which also counts a poll, is called from the SD task too). */
 static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
 {
     bool other = false;
     uint8_t lastTx = 0xFFU;
-    const bool captured = DRV_SPI_HandoverGet(dObj->spiDrvHandle, &other, &lastTx);
+    /* A record with no submit accepted since the arm is not this poll's: see
+     * detXferAccepted in drv_sdspi_local.h. */
+    const bool captured = dObj->detXferAccepted &&
+                          DRV_SPI_HandoverGet(dObj->spiDrvHandle, &other, &lastTx);
     const bool afterOther = captured && other;
     const bool bit0 = captured && ((lastTx & 0x01U) == 0U);
     const uint8_t r1 = ((kind == (uint8_t)'X') || (kind == (uint8_t)'W'))
@@ -1817,6 +1821,7 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
                 if (DRV_SDSPI_SPIExclusiveAccess(dObj, true) == true)
                 {
                     /* #1657: record what the poll's first transfer follows. */
+                    dObj->detXferAccepted = false;
                     DRV_SPI_HandoverArm(dObj->spiDrvHandle);
                     dObj->sdState = TASK_STATE_CARD_STATUS;
                     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND;
@@ -3690,6 +3695,7 @@ SYS_MODULE_OBJ DRV_SDSPI_Initialize
     dObj->cmdNoReply            = false;
     dObj->cmdR1Read             = false;
     dObj->cmdResyncFail         = false;
+    dObj->detXferAccepted       = false;
     dObj->abortDrainStart       = 0U;
     dObj->abortDraining         = false;
     dObj->abortSuspect          = false;
@@ -3976,6 +3982,24 @@ void DRV_SDSPI_ReleaseBus(SYS_MODULE_OBJ object)
      * it, whatever it holds by then, before the next resync transfer reuses it. */
     DRV_SDSPI_AbortedXferRecord(dObj);
     dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
+
+    /* #1657: a detect poll in flight is abandoned here, and detection restarts
+     * from START_INIT, which reports the card removed. That is a poll ending
+     * in a removal like any other, so it is counted: as its command's kind
+     * while CMD10 runs, as 'C' once its CID read was due. */
+    if (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_CMD_SEND)
+    {
+        lDRV_SDSPI_DetectPollDone(dObj, lDRV_SDSPI_DetectCmdErrorKind(dObj));
+    }
+    else if ((dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FR_DETACH_RD_CID_DAT) ||
+             (dObj->cmdDetectState == DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT))
+    {
+        lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');
+    }
+    else
+    {
+        /* No poll in flight. */
+    }
 
     /* Restart detection from scratch when polling resumes. */
     dObj->cmdDetectState = DRV_SDSPI_CMD_DETECT_START_INIT;

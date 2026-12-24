@@ -106,11 +106,11 @@ Host coverage: three tests in `tests/host/test_1217_abandoned_write.c`. Bench re
 
 While a card is mounted, the SD driver checks once a second that it is still there: it sends CMD10 (read CID) and compares the answer with the CID read at mount. Any failure reports the card removed, so a command damaged on the shared SPI bus looks exactly like a pulled card, and the volume is dropped and mounted again. #1657 is a field unit whose SD logging faults only while the WiFi module is powered. These counters say whether false removals happen, and which bus state they follow. They change no behaviour.
 
-`SYSTem:DIAGnostic:SPIBus:STATs?` appends, all counted since boot:
+`SYSTem:DIAGnostic:SPIBus:STATs? 1` reports them, all counted since boot. They are a view of their own rather than more fields in the default `STATs?` reply: appended there they took its worst case to 1549 bytes, more than the smallest WiFi write ring (1400 bytes, `STREAMING_WIFI_MIN`) can ever hold, and a TCP reply is written all or nothing. The default reply is unchanged.
 
 | Field | Meaning |
 |---|---|
-| `SdDetPolls` | Attached-card polls that reached an outcome (a poll that could not take the bus is not counted). |
+| `SdDetPolls` | Attached-card polls that reached an outcome (a poll that could not take the bus is not counted). A poll still in flight when the bus is taken back from the SD driver (`DRV_SDSPI_ReleaseBus`: the SD task's hold watchdog, or a suspend) counts as failed, with its command's kind while CMD10 runs and `C` once the CID read was due, because detection then restarts and reports the card removed. |
 | `SdDetFails` | Polls that reported the card removed. Always the sum of the four below. |
 | `SdDetFailR1` | `R`: CMD10 answered with a nonzero R1. |
 | `SdDetFailNoReply` | `F`: CMD10 ran out of response tries: every R1 byte read was `0xFF`, so the card never answered. |
@@ -118,7 +118,7 @@ While a card is mounted, the SD driver checks once a second that it is still the
 | `SdDetFailCid` | `C`: the CID read could not start, its transfer failed, or it did not match. |
 | `SdDetPollsAfterOther`, `SdDetFailsAfterOther` | Polls (and failed polls) whose first SD transfer followed another SPI client's transfer, in practice the WiFi module's. |
 | `SdDetPollsLastBit0`, `SdDetFailsLastBit0` | Polls (and failed polls) whose first SD transfer followed a transfer whose last byte ended in a 0 bit. A dummy read clocks `0xFF`. |
-| `SdDetPollsUncaptured` | Polls that failed before any transfer started, so they count in neither split (an `X` after a refused submit or with an aborted transfer pending, or a `W` whose first resync read was refused). 0 on a healthy unit. |
+| `SdDetPollsUncaptured` | Polls that never started a transfer of their own, because every submit was refused, so they count in neither split (an `X` after a refused submit or with an aborted transfer pending, or a `W` whose first resync read was refused). 0 on a healthy unit. A poll is captured only if an SD submit was accepted after it armed the record (`detXferAccepted`); otherwise the record belongs to the CS-release clock, which is submitted directly. |
 | `SdCsTrailTimeouts` | The CS-release clock after an unlock timed out (#1262's counter, now visible). |
 | `SdDetLast` | The last 8 failed polls, oldest first, as `kind/R1` joined by `;`, with the kinds above. R1 is that command's own (`FF` for `F`, `00` for `C`), and `00` for `X` and `W`, which read none. Empty when none failed. |
 | `SdWrAbortR1` | The R1 of the last 8 writes the card refused with a nonzero R1 (`cause=r1`), oldest first, in hex joined by `;`. |
@@ -127,7 +127,7 @@ How to read them: on a healthy unit `SdDetFails` is 0 and `SdDetPolls` grows by 
 
 The counters and both rings are updated, and copied for the reply, in one critical section, so a reply never shows half a poll.
 
-Host coverage: `tests/host/test_1657_detect_stats` runs the real counting, kind classification and getter; `test_1657_spi_handover` runs the real `DRV_SPI` capture; `check_1657_detect_wiring.py` pins that every removal path in the poll counts its outcome with the right kind, that the per-command flags are cleared before every exit, and that the handover is recorded before the bookkeeping moves on; `test_1337_spibus_stats_budget` pins the reply's worst-case length (1549 bytes).
+Host coverage: `tests/host/test_1657_detect_stats` runs the real counting, kind classification and getter; `test_1657_spi_handover` runs the real `DRV_SPI` capture; `check_1657_detect_wiring.py` pins that every removal path in the poll counts its outcome with the right kind (including a poll abandoned by `DRV_SDSPI_ReleaseBus`), that the per-command flags are cleared before every exit, that a capture needs an accepted submit, and that the handover is recorded before the bookkeeping moves on; `test_1337_spibus_stats_budget` pins both replies' worst-case lengths (default 1135 bytes, unchanged; `STATs? 1` 414 bytes) and that both fit the smallest WiFi write ring.
 
 ### The card after STANDBY (#756)
 

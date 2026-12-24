@@ -2659,6 +2659,7 @@ check-1556-low-battery: check_1556_low_battery_closes_sd.py ../../firmware/src/H
 # records the handover before its bookkeeping moves on. The counting itself is
 # driven for real by $(DETECT1657_BIN).
 check-1657-detect-wiring: check_1657_detect_wiring.py $(SDSPI_DRV_SRC) \
+                          ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi_driver_interface.c \
                           ../../firmware/src/config/default/driver/spi/src/drv_spi.c
 	@python3 check_1657_detect_wiring.py --self-test >/dev/null \
 	  || { python3 check_1657_detect_wiring.py --self-test; exit 1; }
@@ -6113,12 +6114,16 @@ $(SPIBUS1337_BIN): test_1337_spibus_stats_budget.head.c test_1337_spibus_stats_b
 	 test `wc -l < $@.rings` -eq 3 \
 	  || { echo "ERROR: expected the three ring-length #defines in the driver headers"; \
 	       rm -f $@.rings; exit 1; }; \
-	 sed -n '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' $(SCPI_IFACE_SRC) > $@.body; \
+	 sed -n -e '/^\/\* #1234: longest SYSTem:DIAGnostic:SPIBus:STATs? reply/,/^}/p' \
+	        -e '/^static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t \* context)/,/^}/p' \
+	        $(SCPI_IFACE_SRC) > $@.body; \
 	 lines=`wc -l < $@.body | tr -d ' '`; \
 	 last=`tail -1 $@.body | tr -d '[:space:]'`; \
-	 grep -q '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body && \
-	 test "$$lines" -ge 60 && test "$$lines" -le 250 && test "$$last" = "}" \
-	  || { echo "ERROR: could not extract the SPIBus:STATs? budget block and handler"; \
+	 grep -q '^static scpi_result_t SpiBusSdDetectStatsGet' $@.body && \
+	 test `grep -c '^static scpi_result_t SCPI_DiagSpiBusStatsGet' $@.body` -eq 1 && \
+	 test "$$lines" -ge 120 && test "$$lines" -le 330 && test "$$last" = "}" \
+	  || { echo "ERROR: could not extract the SPIBus:STATs? budget blocks, the #1657"; \
+	       echo "       SD view (SpiBusSdDetectStatsGet) and the handler"; \
 	       echo "       from $(SCPI_IFACE_SRC): got $$lines lines ending in '$$last'."; \
 	       rm -f $@.rings $@.body; exit 1; }; \
 	 cat $@.rings test_1337_spibus_stats_budget.head.c $@.body test_1337_spibus_stats_budget.tail.c > $@.gen.c; \

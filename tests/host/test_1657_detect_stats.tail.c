@@ -8,9 +8,12 @@ static DRV_SDSPI_OBJ* fresh(void)
     gCritDepth = gCritEntries = 0;
     return &gDrvSDSPIObj[0];
 }
+/* A captured poll is one whose submit was accepted AND whose record DRV_SPI
+ * holds; ho() sets both, as a real poll that started its transfer would. */
 static void ho(bool valid, bool other, uint8_t lastTx)
 {
     gHoValid = valid; gHoOther = other; gHoLastTx = lastTx;
+    gDrvSDSPIObj[0].detXferAccepted = valid;
 }
 static DRV_SDSPI_DETECT_STATS st(void)
 {
@@ -88,6 +91,25 @@ TEST(an_uncaptured_poll_counts_in_neither_split)
     ASSERT_EQ(s.polls, 2U);
     ASSERT_EQ(s.fails, 1U);
     ASSERT_EQ(s.pollsUncaptured, 2U);
+    ASSERT_EQ(s.pollsAfterOther, 0U);
+    ASSERT_EQ(s.failsAfterOther, 0U);
+    ASSERT_EQ(s.pollsLastBit0, 0U);
+    ASSERT_EQ(s.failsLastBit0, 0U);
+}
+
+TEST(a_record_with_no_accepted_submit_is_not_the_polls)
+{
+    /* #1687 audit: a poll whose every submit was refused started no transfer;
+     * the record DRV_SPI holds was taken by the CS-release clock, which is
+     * submitted directly. It must count as uncaptured, in neither split. */
+    DRV_SDSPI_OBJ* d = fresh();
+    ho(true, true, 0x00U);
+    d->detXferAccepted = false;
+    lDRV_SDSPI_DetectPollDone(d, (uint8_t)'X');
+    DRV_SDSPI_DETECT_STATS s = st();
+    ASSERT_EQ(s.polls, 1U);
+    ASSERT_EQ(s.failCmd, 1U);
+    ASSERT_EQ(s.pollsUncaptured, 1U);
     ASSERT_EQ(s.pollsAfterOther, 0U);
     ASSERT_EQ(s.failsAfterOther, 0U);
     ASSERT_EQ(s.pollsLastBit0, 0U);
@@ -193,6 +215,7 @@ int main(void)
     RUN(each_failure_counts_in_its_kind_and_fails_is_their_sum);
     RUN(the_split_follows_the_previous_transfer_and_its_last_bit);
     RUN(an_uncaptured_poll_counts_in_neither_split);
+    RUN(a_record_with_no_accepted_submit_is_not_the_polls);
     RUN(a_failed_cmd10s_kind_comes_from_the_flags_not_the_stale_r1);
     RUN(t_x_and_w_count_as_command_failures_and_x_w_keep_no_r1);
     RUN(a_poll_is_counted_inside_one_critical_section);

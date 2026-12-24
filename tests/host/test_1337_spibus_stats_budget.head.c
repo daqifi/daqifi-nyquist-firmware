@@ -8,11 +8,17 @@
  * ring-length #defines read from the real driver headers.
  *
  * Every counter below answers 4294967295 (10 digits), the lock holder
- * 0xFFFFFFFF, and both rings are full. The tail requires the reply to be
- * EXACTLY SPIBUS_STATS_MAX_LEN - 1 characters: a field added without
- * recomputing the budget fails here (longer than budgeted is refused by the
+ * 0xFFFFFFFF, and every ring is full. The tail requires each reply to be
+ * EXACTLY its budget - 1 characters: the default view SPIBUS_STATS_MAX_LEN,
+ * and #1657's SD view (STATs? 1) SPIBUS_SDDET_MAX_LEN. A field added without
+ * recomputing a budget fails here (longer than budgeted is refused by the
  * handler with an error, so the tail sees no reply at all), and a budget left
- * larger than the reply fails too. */
+ * larger than the reply fails too.
+ *
+ * #1657 (audit on #1687): the SD view is its own reply because appended to the
+ * default one it reached 1549 B, past the smallest WiFi write ring (1400 B),
+ * and a TCP write is all or nothing. The tail pins that the default reply is
+ * unchanged in length and ends where it always did. */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -25,6 +31,18 @@
 typedef struct { int unused; } scpi_t;
 typedef enum { SCPI_RES_ERR = -1, SCPI_RES_OK = 1 } scpi_result_t;
 #define SCPI_ERROR_EXECUTION_ERROR (-200)
+#define SCPI_ERROR_ILLEGAL_PARAMETER_VALUE (-224)
+/* SCPI_OptionalParamInt32 stand-in (SCPIInterface.h): each test sets what the
+ * query's optional view parameter looked like. */
+typedef enum { SCPI_OPT_ABSENT = 0, SCPI_OPT_PRESENT, SCPI_OPT_BAD } SCPI_OptionalParam;
+static SCPI_OptionalParam gOpt = SCPI_OPT_ABSENT;
+static int32_t gOptValue;
+static SCPI_OptionalParam SCPI_OptionalParamInt32(scpi_t* c, int32_t* v)
+{
+    (void)c;
+    if (gOpt == SCPI_OPT_PRESENT) { *v = gOptValue; }
+    return gOpt;
+}
 #define SCPI_RESPONSE_BUF_SIZE 2048U
 #define portTICK_PERIOD_MS 1U
 #define DRV_SDSPI_INDEX_0 0

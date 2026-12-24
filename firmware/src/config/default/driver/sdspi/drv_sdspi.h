@@ -1000,11 +1000,15 @@ typedef struct
 void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats);
 
 /* #1657: since-boot diagnostics of the once-per-second CMD10 card-detect poll,
-   for SYST:DIAG:SPIB:STAT?. Nothing in the driver acts on them.
+   for SYSTem:DIAGnostic:SPIBus:STATs? 1. Nothing in the driver acts on them.
 
    A poll is counted when it reaches an outcome: the CID matched (card still
    there), or one of the failures below, each of which reports the card
-   DETACHED. fails = failR1 + failNoReply + failCmd + failCid.
+   DETACHED. A poll still in flight when DRV_SDSPI_ReleaseBus takes the bus
+   back (the SD task's hold watchdog, or a suspend) is counted too, because
+   detection then restarts and reports the card removed: as its command's kind
+   while CMD10 runs, as 'C' once the CID read was due.
+   fails = failR1 + failNoReply + failCmd + failCid.
      failR1      'R'  CMD10 completed with a nonzero R1.
      failNoReply 'F'  CMD10 ran out of response tries: every R1 byte read was
                       0xFF, so nothing answered.
@@ -1022,9 +1026,10 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    after the poll took the bus (the CMD10 frame, or the resync's first read
    when a write is in doubt): whether it followed a transfer of another client
    (pollsAfterOther), and whether that transfer's last byte ended in a 0 bit
-   (pollsLastBit0). Polls with no handover record, because they failed before
-   any transfer started ('X', or a 'W' whose first resync read was refused),
-   are pollsUncaptured and are in neither split.
+   (pollsLastBit0). Polls that never started a transfer of their own, because
+   every submit was refused ('X', or a 'W' whose first resync read was
+   refused), are pollsUncaptured and are in neither split; any record DRV_SPI
+   holds for them belongs to the CS-release clock.
    failsAfterOther and failsLastBit0 are the failed polls of each split.
 
    ring[] holds the last DRV_SDSPI_DETECT_RING_LEN failed polls, oldest first:
