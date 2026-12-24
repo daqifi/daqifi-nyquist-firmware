@@ -124,8 +124,13 @@ rounded down to whole sectors and clamped to 32–128 KB
 (`Streaming_SdOnlyRingSize`). The queue depth is the live FreeRTOS queue
 capacity (1100 at boot), and the partition is asked for exactly that many slots
 rather than "maximize", so no usable sample slot is given up and no queue grow
-is ever attempted at START. At 5 channels the ring is the 128 KB ceiling; at 16
-channels about 86.5 KB. The ring is what rides out a card write stall (#1621).
+is ever attempted at START. At 1 and 5 channels the ring is the 128 KB ceiling;
+at 10 channels 112 KB; at 16 channels 86.5 KB, or 82 KB with the digital port on
+(the #1570 digital slot costs 4 B a set). The ring is what rides out a card
+write stall (#1621). The design target is `STREAMING_SD_DESIGN_PAUSE_MS`
+(250 ms) at every SD-only cap; `tests/host/test_1279_sd_idle_buffer_restore.c`
+checks each measured cap against it. 16-channel CSV at its cap is the one
+recorded shortfall (about 215 ms).
 USB+SD logging keeps the fixed 32 KB. This changes the SD-only column in the
 capacity figures below: its `SamplePoolPartitioned` is now the queue depth
 (1100 at boot), not ~1,855.
