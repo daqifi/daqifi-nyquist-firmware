@@ -26,10 +26,12 @@
  *   - adopting a reset keeps the waiting flag (the consumer adopts it after
  *     its extraction, so re-deriving it from the level would lose the wait),
  *     and keeps a stamp a racing note set after the reset;
- *   - while paused (SD:BENCHmark, fw#1643 r3) adds and drains store nothing,
- *     so the last session's values survive; a reading begun before the
- *     resume is discarded, and a sector still waiting at the resume is timed
- *     from the resume. The real sd_card_manager_PauseRingMetrics is spliced.
+ *   - while paused (SD:BENCHmark, fw#1643) adds and drains store nothing,
+ *     including the drain of bench data AFTER the bench returns (r4: its
+ *     idle wait timed out or it stalled), so the last session's values
+ *     survive until a reset; the reset (session arm or STATS:CLEar) ends the
+ *     pause and recording resumes, timed from the reset. The real
+ *     sd_card_manager_PauseRingMetrics is spliced.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -244,7 +246,7 @@ TEST(a_bench_while_paused_leaves_the_session_values) {
     add_to(3000, 10);                      /* the session: fill 3000 */
     drain_to(0, 40);                       /* a 30 ms gap */
     g_now = 100;
-    sd_card_manager_PauseRingMetrics(true);    /* SD:BENCHmark claims */
+    sd_card_manager_PauseRingMetrics();        /* SD:BENCHmark claims */
     add_to(RING, 110);                     /* the bench fills the ring */
     drain_to(1024, 900);                   /* a long bench gap; a sector left */
     drain_to(0, 1500);
@@ -254,28 +256,45 @@ TEST(a_bench_while_paused_leaves_the_session_values) {
     ASSERT_EQ(g_critical, 0);
 }
 
-static void resume_at_50(void) { g_now = 50; sd_card_manager_PauseRingMetrics(false); }
-
-TEST(a_reading_straddling_the_resume_is_discarded) {
+TEST(bench_data_drained_after_the_bench_returns_is_not_stored) {
+    /* the r4 sequence: the bench returns (idle-wait timeout or stall) while
+     * the SD task still holds its data, which drains seconds later */
     reset(0);
-    sd_card_manager_PauseRingMetrics(true);
-    add_to(4096, 10);                      /* bench data: a sector waits */
-    g_now = 900;
-    g_avail = 0;
-    g_tick_hook = resume_at_50;            /* the resume lands mid-note */
-    sd_NoteRingDrained(true);              /* begun while paused */
-    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 0u);
-    ASSERT_EQ(g_critical, 0);
+    add_to(3000, 10);
+    drain_to(0, 40);                       /* the session: a 30 ms gap */
+    g_now = 100;
+    sd_card_manager_PauseRingMetrics();
+    add_to(RING, 110);
+    drain_to(1024, 900);                   /* a sector still waiting */
+    g_now = 6000;                          /* the bench has returned */
+    drain_to(0, 9000);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 30u);
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 3000u);
 }
 
-TEST(a_sector_waiting_at_the_resume_waits_from_the_resume) {
+TEST(a_session_arm_after_a_bench_records_again_from_the_arm) {
     reset(0);
-    sd_card_manager_PauseRingMetrics(true);
+    sd_card_manager_PauseRingMetrics();
     add_to(4096, 10);                      /* bench data waits from 10 */
     g_now = 400;
-    sd_card_manager_PauseRingMetrics(false);
-    drain_to(0, 420);                      /* 20 ms after the resume, not 410 */
+    sd_card_manager_ResetRingMetrics();    /* the next START */
+    drain_to(0, 420);                      /* 20 ms after the arm, not 410 */
     ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 20u);
+    add_to(2000, 430);
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 2000u);
+}
+
+static void pause_now(void) { sd_card_manager_PauseRingMetrics(); }
+
+TEST(a_reading_straddling_the_pause_is_discarded) {
+    reset(0);
+    add_to(4096, 10);
+    g_now = 900;
+    g_avail = 0;
+    g_tick_hook = pause_now;               /* the bench claims mid-note */
+    sd_NoteRingDrained(true);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 0u);
+    ASSERT_EQ(g_critical, 0);
 }
 
 int main(void) {
@@ -292,7 +311,8 @@ int main(void) {
     RUN(a_fill_measured_before_a_reset_is_not_stored_after_it);
     RUN(a_wait_stamped_after_a_racing_reset_keeps_its_stamp);
     RUN(a_bench_while_paused_leaves_the_session_values);
-    RUN(a_reading_straddling_the_resume_is_discarded);
-    RUN(a_sector_waiting_at_the_resume_waits_from_the_resume);
+    RUN(bench_data_drained_after_the_bench_returns_is_not_stored);
+    RUN(a_session_arm_after_a_bench_records_again_from_the_arm);
+    RUN(a_reading_straddling_the_pause_is_discarded);
     return TEST_SUMMARY();
 }

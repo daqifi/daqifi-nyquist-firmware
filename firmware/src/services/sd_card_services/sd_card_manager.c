@@ -10184,12 +10184,13 @@ static TickType_t gSdRingSectorSince = 0;
 static volatile uint32_t gSdRingEpoch = 0u;
 static TickType_t gSdRingResetTick = 0;
 static uint32_t gSdRingSeenEpoch = 0u;   /* under wMutex */
-/* fw#1643 r3: true while SD:BENCHmark runs. The bench writes and drains this
- * ring like a stream but is not one, so its adds and drains must not move the
- * finished session's metrics: nothing is stored while paused. Changed only
- * with an epoch bump in the same critical section
- * (sd_card_manager_PauseRingMetrics), so a reading that began before a pause
- * or a resume is discarded too. */
+/* fw#1643: set by SD:BENCHmark, cleared only by the next reset (a session arm
+ * or STATS:CLEar). The bench writes and drains this ring like a stream but is
+ * not one, and the SD task can still be draining bench data after the bench
+ * returns (its 5 s idle wait timed out, or it stalled), so no time-bracketed
+ * resume is safe: nothing is stored until something that IS a session resets.
+ * Changed only with an epoch bump in the same critical section, so a reading
+ * that began before the change is discarded too. */
 static volatile bool gSdRingPaused = false;
 
 /* Under wMutex: adopt a reset made since this side last looked. A reset does
@@ -10300,18 +10301,17 @@ void sd_card_manager_ResetRingMetrics(void) {
     gSdWriteMetrics.ringMinFreeBytes = 0u;
     gSdWriteMetrics.ringDrainWaitMaxMs = 0u;
     gSdRingResetTick = xTaskGetTickCount();
+    gSdRingPaused = false;   /* fw#1643: a reset ends a benchmark's pause */
     gSdRingEpoch++;
     taskEXIT_CRITICAL();
 }
 
-void sd_card_manager_PauseRingMetrics(bool pause) {
-    /* fw#1643 r3: SD:BENCHmark brackets its run with this. A critical section
-     * only. The epoch bump discards a reading that straddles the pause or the
-     * resume; the stamp moves to now, so a sector still waiting at the resume
-     * is timed from the resume, never from bench data. */
+void sd_card_manager_PauseRingMetrics(void) {
+    /* fw#1643: SD:BENCHmark calls this once it owns the run, and nothing in
+     * the benchmark undoes it (see gSdRingPaused). A critical section only;
+     * the epoch bump discards a reading begun before the pause. */
     taskENTER_CRITICAL();
-    gSdRingPaused = pause;
-    gSdRingResetTick = xTaskGetTickCount();
+    gSdRingPaused = true;
     gSdRingEpoch++;
     taskEXIT_CRITICAL();
 }

@@ -1090,12 +1090,14 @@ bool sd_card_manager_StreamingLogClosePending(void);
     void sd_card_manager_ResetRingMetrics(void);
 
     /**
-     * @brief Pause (true) or resume (false) recording the SD ring metrics
-     *        (fw#1643). SD:BENCHmark pauses for its whole run, so a benchmark
-     *        after STOP leaves the finished session's values alone. Critical
-     *        section only. Does not clear the values.
+     * @brief Stop recording the SD ring metrics until the next
+     *        sd_card_manager_ResetRingMetrics (a session arm or STATS:CLEar)
+     *        (fw#1643). SD:BENCHmark calls it, so a benchmark after STOP, and
+     *        the drain of its data after it returns, leave the finished
+     *        session's values alone. Critical section only. Does not clear
+     *        the values.
      */
-    void sd_card_manager_PauseRingMetrics(bool pause);
+    void sd_card_manager_PauseRingMetrics(void);
 
     /**
      * @brief #1167: the card's free space as last read during an SD session,
