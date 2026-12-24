@@ -12656,9 +12656,12 @@ const char * SCPI_ErrorLineLead(const scpi_t * context) {
  * budget on the stalled transport. The error stays on the queue for
  * SYSTem:ERRor?, and both callbacks also LOG_E it.
  *
- * Later units of the same message still EXECUTE (libscpi dispatches them as
- * usual); only their replies are dropped. A write refused and then accepted
- * on a retry is not short, so a slow but draining link never trips this.
+ * Later SETTERS of the same message still run; later QUERIES are not run at
+ * all (processCommand, parser.c), since their replies could not be delivered
+ * and several consume what they report (PR #1715 audit r2). If the cut left
+ * the wire line open, the message's own line end is sent once at its end
+ * (SCPI_Parse, cut_eol). A write refused and then accepted on a retry is not
+ * short, so a slow but draining link never trips this.
  *
  * Not for a TCP issuer that has LEFT: the TCP context and its error queue are
  * shared by every connection, so a -400 queued after the issuing client
@@ -12677,29 +12680,11 @@ static bool SCPI_ReplyIssuerLive(const scpi_t * context) {
            || wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());
 }
 
-/* #1689: who the client is, for cut_line_conn (types.h): the TCP connection
- * generation of the issuer, or 0 on USB, which has one host at a time (a new
- * host opening the port calls SCPI_ForgetCutLine). */
-static unsigned int SCPI_ReplyClientId(const scpi_t * context) {
-    return wifi_tcp_server_ContextIsTcp(context)
-           ? (unsigned int) wifi_tcp_server_GetIssuerGeneration() : 0u;
-}
-
-/* #1689: whether the client a cut left an open line for is the one this write
- * would reach: on TCP, the same connection, by generation, still current. */
-static bool SCPI_CutLineSameClient(const scpi_t * context) {
-    return !wifi_tcp_server_ContextIsTcp(context)
-           || ((SCPI_ReplyClientId(context) == context->cut_line_conn)
-               && wifi_tcp_server_ConnIsCurrent(context->cut_line_conn));
-}
-
-void SCPI_ForgetCutLine(scpi_t * context) {
-    context->cut_line_open = FALSE;
-}
-
 /* `lineOpen`: the wire line is left open by the bytes that did go out (PR
- * #1715 audit r1, finding 1). Recorded only for a live issuer: a line left by a
- * client that has gone is nobody's to close. */
+ * #1715 audit r1, finding 1); SCPI_Parse then ends it at the message's end.
+ * Recorded only for a live issuer: a line left by a client that has gone is
+ * nobody's to close. Set after the push, so the -400's own error echo (which
+ * the latch drops) cannot be mistaken for that line end. */
 static void SCPI_ReplyCut(scpi_t * context, bool lineOpen) {
     context->reply_cut = TRUE;
     context->cut_line_open = FALSE;
@@ -12707,9 +12692,8 @@ static void SCPI_ReplyCut(scpi_t * context, bool lineOpen) {
         LOG_E("SCPI: reply cut after the TCP client left; no error queued");
         return;
     }
-    context->cut_line_open = lineOpen ? TRUE : FALSE;
-    context->cut_line_conn = SCPI_ReplyClientId(context);
     SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
+    context->cut_line_open = lineOpen ? TRUE : FALSE;
 }
 
 size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
@@ -12722,7 +12706,26 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
      * Callers that turn a short write into an error skip it for a cut, which
      * has queued its own (SCPI_ShortReplyResult). */
     if (context->reply_cut) {
-        return 0u;
+        /* PR #1715 audit r2 (option C): the one exception is the message's
+         * own line end after a cut that left the line open (SCPI_Parse sets
+         * cut_eol). It gets its own retry budget, and the checks any framing
+         * write gets: not to a TCP issuer that has left, and not into a stream
+         * armed on this transport unless this message put payload on the
+         * wire -- the rule the message's terminator follows uncut, so it adds
+         * a line end only where main would have one. Refused: given up,
+         * nothing owed, no second error. At most two budgets per message. */
+        if (!context->cut_eol || !SCPI_ReplyIssuerLive(context)) {
+            return 0u;
+        }
+        bool eolCounted = false;
+        if (!context->msg_payload && !mayFrame(&eolCounted)) {
+            return 0u;
+        }
+        const size_t eolWritten = SCPI_WriteWithRetry(writeFn, data, len);
+        if (eolCounted) {
+            Streaming_ExitGatedCommand();
+        }
+        return eolWritten;
     }
     const scpi_bool_t framing = context->framing_write || (len == 0u);
     bool counted = false;
@@ -12747,34 +12750,13 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
             context->owed_delimiters++;
         }
         SCPI_TrackLineOpen(context, data, len, owedNow);
-        /* #1689: a stream is armed on this transport, so samples follow on the
-         * wire; a terminator for a line cut before them would land after them
-         * as a stray line end, so it is not owed any more. */
-        context->cut_line_open = FALSE;
         return len;
     }
-    /* #1689 (PR #1715 audit r1, finding 1): an earlier message's cut left
-     * this client's line open. Close it ahead of this message's first byte, or
-     * this reply is glued onto the fragment -- but only for the same client,
-     * and only when this write is about to put something on the wire. It is
-     * not counted as this message's output: it ends the old line. */
-    size_t catchUpWanted = 0u;
-    size_t catchUpWritten = 0u;
-    if (context->cut_line_open
-            && ((len > 0u) || (context->owed_delimiters > 0u)
-                || (SCPI_PendingDelimiterLen(context) > 0u))) {
-        context->cut_line_open = FALSE;
-        if (SCPI_CutLineSameClient(context)) {
-            catchUpWanted = sizeof(SCPI_LINE_ENDING) - 1u;
-            catchUpWritten = SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING,
-                                                 catchUpWanted);
-        }
-    }
     /* #1689: stop at the first write that does not get through, so a stalled
-     * link costs the message ONE retry budget however many separators it owes
+     * link costs the cut ONE retry budget however many separators it owes
      * (PR #1715 audit r1, finding 2). A separator that did not get through
      * also cuts before the payload is offered. */
-    bool stalled = (catchUpWritten < catchUpWanted);
+    bool stalled = false;
     char wireTail = '\0';           /* last separator byte that went out */
     size_t delimiterWritten = 0u;
     while (!stalled && (context->owed_delimiters > 0u)) {
@@ -12804,20 +12786,24 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
     }
     if (stalled || (written < len)) {
         /* Is the wire line left open? By the last byte that went out: this
-         * write's payload, else its last separator, else the catch-up (short
-         * = still open), else nothing of this write went out and the line is
-         * as the message left it. */
-        bool lineOpen;
+         * write's payload, else its last separator, else nothing of this
+         * write went out and the line is as the message left it. */
+        char lastOut = '\0';
         if (written > 0u) {
-            lineOpen = (data[written - 1u] != '\n');
+            lastOut = data[written - 1u];
         } else if (wireTail != '\0') {
-            lineOpen = (wireTail != '\n');
-        } else if (catchUpWanted > 0u) {
-            lineOpen = (catchUpWritten < catchUpWanted);
-        } else {
-            lineOpen = (context->line_open != FALSE);
+            lastOut = wireTail;
+        }
+        const bool lineOpen = (lastOut != '\0') ? (lastOut != '\n')
+                                                : (context->line_open != FALSE);
+        /* Bytes of this message that reached the wire count as its payload,
+         * as in the uncut path below: mid-stream, that is what lets its line
+         * end through the framing gate, as main's terminator would be. */
+        if ((!framing && (written > 0u)) || (delimiterWritten > 0u)) {
+            context->msg_payload = TRUE;
         }
         SCPI_ReplyCut(context, lineOpen);
+        context->cut_after_cr = (context->cut_line_open && (lastOut == '\r'));
         return written;
     }
     /* A separator that reached the wire has started this message's line as

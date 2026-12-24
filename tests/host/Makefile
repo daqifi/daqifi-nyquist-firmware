@@ -6585,18 +6585,6 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
                 $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB) \
                 ../../firmware/src/Util/Logger.c $(LOGGER_HDR) $(FW_UTIL)/LogRing.h
-	@# #1689 (PR #1715 audit r1): a new USB host must not get the catch-up
-	@# terminator for a line the previous host's cut left open. The forget is
-	@# in UsbCdc.c, which this test does not compile, so pin that both
-	@# host-change paths call it: a DTR open edge and a new enumeration.
-	@for fn in 'static void UsbCdc_ServiceReopenEdge' 'static void UsbCdc_ServiceSessionReset'; do \
-	   sed -n "/^$$fn(/,/^}/p" $(USBCDC_SRC) | tr -d '\r' | sed 's://.*$$::' \
-	     | grep -q 'SCPI_ForgetCutLine(&client->scpiContext)' \
-	     || { echo "ERROR: $$fn() in $(USBCDC_SRC) no longer calls"; \
-	          echo "       SCPI_ForgetCutLine(&client->scpiContext): a new USB host would"; \
-	          echo "       get a line end for the last host's cut reply (#1689)."; \
-	          exit 1; }; \
-	 done
 	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
 	  || { echo "ERROR: scpi_t no longer has a pending_delimiter field in"; \
 	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's fix been"; \
@@ -6746,8 +6734,7 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	           'size_t SCPI_FlushPendingDelimiter' \
 	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
 	           'static scpi_result_t SCPI_ShortReplyResult' \
-	           'static bool SCPI_ReplyIssuerLive' 'static unsigned int SCPI_ReplyClientId' \
-	           'static bool SCPI_CutLineSameClient' 'void SCPI_ForgetCutLine' \
+	           'static bool SCPI_ReplyIssuerLive' \
 	           'static void SCPI_ReplyCut' \
 	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming' \
 	           'size_t SCPI_WriteBinary'; do \

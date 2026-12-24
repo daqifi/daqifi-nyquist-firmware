@@ -515,16 +515,16 @@ extern "C" {
          * remaining writes at once instead of spending a fresh budget on each.
          * Reset with msg_payload. */
         scpi_bool_t reply_cut;
-        /* #1689 (PR #1715 audit r1): TRUE when a cut left the wire line OPEN
-         * -- the bytes that did go out did not end in a line feed -- so the
-         * client's next reply would be glued onto the fragment.
-         * SCPI_TransportWrite() writes SCPI_LINE_ENDING ahead of the next
-         * message's first byte and clears it, but only to the same client:
-         * cut_line_conn is the TCP connection generation at the cut, and
-         * SCPI_ForgetCutLine() clears it when a new USB host opens the port.
-         * NOT reset per message -- it exists to outlive the cut message. */
+        /* #1689 (PR #1715 audits r1/r2): TRUE when this message's cut left
+         * the wire line OPEN -- the bytes that did go out did not end in a
+         * line feed. SCPI_Parse() then writes the message's own line end once,
+         * at the message's end, with cut_eol set so SCPI_TransportWrite() lets
+         * that one write through the cut. cut_after_cr: the last byte out was
+         * a CR, so only the LF is sent. All reset with msg_payload: nothing
+         * outlives the message. */
         scpi_bool_t cut_line_open;
-        unsigned int cut_line_conn;
+        scpi_bool_t cut_after_cr;
+        scpi_bool_t cut_eol;
         scpi_fifo_t error_queue;
 #if USE_DEVICE_DEPENDENT_ERROR_INFORMATION && !USE_MEMORY_ALLOCATION_FREE
         scpi_error_info_heap_t error_info_heap;

@@ -645,6 +645,9 @@ static scpi_result_t TestSplitCrlfQuery(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+static scpi_result_t TestLeaveSet(scpi_t * context);   /* #1689 */
+static scpi_result_t TestFramingQuery(scpi_t * context);   /* #1689 */
+static scpi_result_t TestTwoWritesQuery(scpi_t * context); /* #1689 */
 static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:TWOLINE?", .callback = TestTwoLineQuery},
     {.pattern = "TEST:LFJSON?", .callback = TestLfJsonQuery},
@@ -667,6 +670,11 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:BINARY?", .callback = TestBinaryQuery},
     {.pattern = "TEST:ARM", .callback = TestArmSet},
     {.pattern = "TEST:COUNT", .callback = TestCountSet},
+    {.pattern = "TEST:LEAVE", .callback = TestLeaveSet},
+    {.pattern = "TEST:FRAMING?", .callback = TestFramingQuery},
+    {.pattern = "TEST:TWOWRITES?", .callback = TestTwoWritesQuery},
+    {.pattern = "SYSTem:ERRor[:NEXT]?", .callback = SCPI_SystemErrorNextQ},
+    {.pattern = "*ESR?", .callback = SCPI_CoreEsrQ},
     {.pattern = "TEST:LOG?", .callback = SCPI_SysLogGet},   /* #1689: the shipped one */
     SCPI_CMD_LIST_END,
 };
@@ -1743,7 +1751,7 @@ TEST(short_write_tracks_the_bytes_written_not_requested) {
     gStallFrom = 5;
     gStallBudget = SCPI_WRITE_MAX_RETRIES;
     FeedLine(&ctx, "TEST:SELFTERM?;:NOSUCH:HEADER?");
-    ASSERT_CAPTURE_EQ("LINE\r");
+    ASSERT_CAPTURE_EQ("LINE\r\n");      /* the cut after the CR gets only the LF */
     ASSERT_EQ(PopErr(&ctx), -400);
     ASSERT_EQ(PopErr(&ctx), -113);
     ASSERT_EQ(PopErr(&ctx), 0);
@@ -1840,7 +1848,8 @@ TEST(a_separator_that_cannot_be_written_cuts_before_the_payload) {
     gStallBudget = SCPI_WRITE_MAX_RETRIES + 1000;
     FeedLine(&ctx, "*OK?;*OK?");
     ASSERT_CAPTURE_EQ("OK");
-    ASSERT_EQ(gTransportCalls, 1 + SCPI_WRITE_MAX_RETRIES);
+    /* the cut's budget, then the message's own line end's (option C) */
+    ASSERT_EQ(gTransportCalls, 1 + 2 * SCPI_WRITE_MAX_RETRIES);
     ASSERT_EQ(PopErr(&ctx), -400);
     ASSERT_EQ(PopErr(&ctx), 0);
 }
@@ -1916,6 +1925,12 @@ static void Unstall(void) {
     gStallFrom = SIZE_MAX;
     gStallBudget = 0;
 }
+/* A stall that lasts exactly one retry budget: the cut spends it, so the
+ * message's own line end (option C, its own budget) gets through. */
+static void StallOneBudgetFrom(size_t at) {
+    gStallFrom = at;
+    gStallBudget = SCPI_WRITE_MAX_RETRIES;
+}
 static void LogPushIds(int from, int to) {
     for (int i = from; i < to; i++) {
         char m[16];
@@ -1945,7 +1960,7 @@ static int LogTailId(void) {
 TEST(a_cut_log_dump_keeps_every_record_it_did_not_send_whole) {
     NEW_TEST_CONTEXT(ctx);
     LogPushIds(0, 50);
-    StallFrom(42);                        /* r0..r9 (40 B), then "r1" of r10 */
+    StallOneBudgetFrom(42);               /* r0..r9 (40 B), then "r1" of r10 */
     FeedLine(&ctx, "TEST:LOG?");
     ASSERT_EQ(logBuffer.ring.count, 40);  /* r10..r49 */
     ASSERT_EQ(LogTailId(), 10);
@@ -1957,7 +1972,7 @@ TEST(a_cut_log_dump_keeps_every_record_it_did_not_send_whole) {
     FeedLine(&ctx, "TEST:LOG?");
     char want[CAPTURE_SIZE];
     size_t at = AppendIds(want, 0, 0, 10);
-    at += (size_t) sprintf(want + at, "r1\r\n");   /* finding 1: line closed */
+    at += (size_t) sprintf(want + at, "r1\r\n");   /* its own line end (C) */
     AppendIds(want, at, 10, 50);
     ASSERT_CAPTURE_EQ(want);
     ASSERT_EQ(logBuffer.ring.count, 0);
@@ -1965,8 +1980,8 @@ TEST(a_cut_log_dump_keeps_every_record_it_did_not_send_whole) {
     ASSERT_EQ(PopErr(&ctx), 0);
 }
 
-/* A unit after the cut in the same message: its dump sends nothing, keeps
- * everything, and adds no error of its own. */
+/* A query after the cut in the same message is not run (PR #1715 r2,
+ * finding 0): its dump sends nothing, keeps everything, and adds no error. */
 TEST(a_log_dump_after_a_cut_unit_keeps_everything_quietly) {
     NEW_TEST_CONTEXT(ctx);
     LogPushIds(0, 5);
@@ -1978,15 +1993,16 @@ TEST(a_log_dump_after_a_cut_unit_keeps_everything_quietly) {
     ASSERT_EQ(PopErr(&ctx), 0);
 }
 
-/* Finding 1, coordinator's conditions: the catch-up never appears when the cut
- * landed exactly on a line end -- between writes ... */
+/* PR #1715 r2, option C: a cut that falls on a line end sends nothing --
+ * between writes ... (the stall lasts one budget, so a line end sent here
+ * would land and show) */
 TEST(a_cut_on_a_line_end_between_writes_adds_no_terminator) {
     NEW_TEST_CONTEXT(ctx);
     LogPushIds(0, 50);
-    StallFrom(40);                        /* r10 gets no byte at all */
+    StallOneBudgetFrom(40);               /* r10 gets no byte at all */
     FeedLine(&ctx, "TEST:LOG?");
     ASSERT_EQ(logBuffer.ring.count, 40);
-    Unstall();
+    ASSERT_EQ(gTransportCalls, 10 + SCPI_WRITE_MAX_RETRIES);
     FeedLine(&ctx, "TEST:LOG?");
     char want[CAPTURE_SIZE];
     AppendIds(want, 0, 0, 50);
@@ -1999,79 +2015,185 @@ TEST(a_cut_on_a_line_end_between_writes_adds_no_terminator) {
 TEST(a_cut_on_a_line_end_inside_a_write_adds_no_terminator) {
     NEW_TEST_CONTEXT(ctx);
     LogRing_Push(&logBuffer.ring, "a\r\nb\r\n", 6);
-    StallFrom(3);
+    StallOneBudgetFrom(3);
     FeedLine(&ctx, "TEST:LOG?");
-    Unstall();
     FeedLine(&ctx, "*OK?");
     ASSERT_CAPTURE_EQ("a\r\nOK\r\n");
 }
 
-/* The audit's repro: before the fix "1,OK\r\n"; here the fragment is ended
- * ahead of the next reply, on USB and to the same TCP client. */
-TEST(a_cut_line_is_ended_before_the_same_clients_next_reply) {
+/* The audit's repro (r1 finding 1): before, "1,OK\r\n" -- the next reply
+ * glued to the fragment. The cut message now ends its own line, before the
+ * next message, on its own retry budget. */
+TEST(a_cut_mid_line_ends_its_line_at_the_messages_end) {
     NEW_TEST_CONTEXT(ctx);
-    StallFrom(2);
+    StallOneBudgetFrom(2);
     FeedLine(&ctx, "*OK?;*OK?");
-    Unstall();
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(gTransportCalls, 1 + SCPI_WRITE_MAX_RETRIES + 1);
     FeedLine(&ctx, "*OK?");
     ASSERT_CAPTURE_EQ("OK\r\nOK\r\n");
-    FeedLine(&ctx, "*OK?");               /* once only */
-    ASSERT_CAPTURE_EQ("OK\r\nOK\r\nOK\r\n");
-}
-
-TEST(a_tcp_cut_line_is_ended_for_the_same_connection) {
-    NEW_TEST_CONTEXT(ctx);
-    gCtxIsTcp = true;
-    StallFrom(2);
-    FeedLine(&ctx, "*OK?;*OK?");
-    Unstall();
-    FeedLine(&ctx, "*OK?");
-    ASSERT_CAPTURE_EQ("OK\r\nOK\r\n");
-}
-
-/* The catch-up never reaches a different client: a new TCP connection ... */
-TEST(a_tcp_cut_line_is_not_ended_for_the_next_connection) {
-    NEW_TEST_CONTEXT(ctx);
-    gCtxIsTcp = true;
-    StallFrom(2);
-    FeedLine(&ctx, "*OK?;*OK?");
-    Unstall();
-    CloseIssuerAndAcceptAnother();
-    gIssuerGen = gConnGen;                /* the new client sends */
-    FeedLine(&ctx, "*OK?");
-    ASSERT_CAPTURE_EQ("OKOK\r\n");
-    gConnGen = gIssuerGen = 7;            /* nor later, even to the old id */
-    FeedLine(&ctx, "*OK?");
-    ASSERT_CAPTURE_EQ("OKOK\r\nOK\r\n");
-}
-
-/* ... or a new USB host (UsbCdc.c calls this on a DTR open edge and on a new
- * enumeration; the Makefile pins both calls). */
-TEST(a_forgotten_cut_line_is_not_ended) {
-    NEW_TEST_CONTEXT(ctx);
-    StallFrom(2);
-    FeedLine(&ctx, "*OK?;*OK?");
-    Unstall();
-    SCPI_ForgetCutLine(&ctx);
-    FeedLine(&ctx, "*OK?");
-    ASSERT_CAPTURE_EQ("OKOK\r\n");
-}
-
-/* A catch-up the link will not take is itself a cut: one budget, one -400,
- * and the line is still owed its end. */
-TEST(a_catch_up_that_cannot_be_written_cuts_and_stays_owed) {
-    NEW_TEST_CONTEXT(ctx);
-    StallFrom(2);
-    FeedLine(&ctx, "*OK?;*OK?");
-    gTransportCalls = 0;
-    FeedLine(&ctx, "*OK?");               /* still stalled */
-    ASSERT_EQ(gTransportCalls, SCPI_WRITE_MAX_RETRIES);
-    Unstall();
-    FeedLine(&ctx, "*OK?");
-    ASSERT_CAPTURE_EQ("OK\r\nOK\r\n");
-    ASSERT_EQ(PopErr(&ctx), -400);
     ASSERT_EQ(PopErr(&ctx), -400);
     ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+TEST(a_tcp_cut_mid_line_ends_its_line_for_its_issuer) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+}
+
+/* A line end the link also refuses is given up: at most two budgets, no
+ * second error, nothing owed -- the next reply starts on the fragment's
+ * line, exactly as on v3.10.0. */
+TEST(a_refused_line_end_is_given_up_quietly) {
+    NEW_TEST_CONTEXT(ctx);
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    ASSERT_EQ(gTransportCalls, 1 + 2 * SCPI_WRITE_MAX_RETRIES);
+    Unstall();
+    gTransportCalls = 0;
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OKOK\r\n");
+    ASSERT_EQ(gTransportCalls, 2);        /* "OK", "\r\n": no catch-up */
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OKOK\r\nOK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A TCP issuer that leaves after the cut, before the message ends, gets no
+ * line end: it is not its connection any more. */
+static scpi_result_t TestLeaveSet(scpi_t * context) {
+    (void) context;
+    CloseIssuerAndAcceptAnother();
+    return SCPI_RES_OK;
+}
+TEST(a_line_end_is_not_sent_once_the_issuer_has_left) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?;:TEST:LEAVE");
+    ASSERT_CAPTURE_EQ("OK");
+    ASSERT_EQ(gTransportCalls, 1 + SCPI_WRITE_MAX_RETRIES);
+    ASSERT_EQ(PopErr(&ctx), -400);        /* queued while it was the issuer */
+}
+
+/* Mid-stream the line end follows the rule the uncut terminator follows: a
+ * message that put payload on the wire ends its line (main does) ... */
+TEST(a_mid_stream_cut_after_payload_ends_its_line) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+/* The cut write's own bytes count as payload: a cut inside the message's
+ * first reply ends its line mid-stream too. */
+TEST(a_mid_stream_cut_inside_the_first_reply_ends_its_line) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallOneBudgetFrom(1);
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("O\r\n");
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+/* ... and a cut where nothing went out adds none among the samples. */
+TEST(a_mid_stream_cut_with_nothing_out_adds_no_line_end) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallOneBudgetFrom(0);
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("");
+    ASSERT_EQ(gTransportCalls, SCPI_WRITE_MAX_RETRIES);
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+/* A framing write (an error lead) is not payload. Cut mid-line off-stream,
+ * its line end goes through the framing gate like any framing write, and
+ * the gate's count is released ... */
+static scpi_result_t TestFramingQuery(scpi_t * context) {
+    (void) SCPI_WriteFraming(context, "**ERROR", 7);
+    return SCPI_RES_OK;
+}
+TEST(a_cut_framing_line_is_ended_through_the_gate) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(3);
+    FeedLine(&ctx, "TEST:FRAMING?");
+    ASSERT_CAPTURE_EQ("**E\r\n");
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+/* ... and mid-stream the gate keeps framing off the wire, so there is no
+ * cut and no line end among the samples. */
+TEST(a_mid_stream_framing_write_makes_no_cut_and_no_line_end) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallOneBudgetFrom(3);
+    FeedLine(&ctx, "TEST:FRAMING?");
+    ASSERT_CAPTURE_EQ("");
+    ASSERT_EQ(gTransportCalls, 0);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A cut log dump whose TCP issuer left during the retries queues nothing:
+ * not the -400 (nobody to read it) and not the -200 a non-OK result would
+ * make libscpi push for the next client. */
+TEST(a_cut_log_dump_for_a_departed_issuer_queues_nothing) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    LogPushIds(0, 5);
+    StallFrom(0);
+    gOnDelayAt = SCPI_WRITE_MAX_RETRIES;
+    gOnDelay = CloseIssuerAndAcceptAnother;
+    FeedLine(&ctx, "TEST:LOG?");
+    ASSERT_EQ(logBuffer.ring.count, 5);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A writer that carries on after its own cut gets true counts (0), so it
+ * cannot take an unsent record as sent. */
+static size_t gSecondWrite;
+static scpi_result_t TestTwoWritesQuery(scpi_t * context) {
+    (void) context->interface->write(context, "AB", 2);
+    gSecondWrite = context->interface->write(context, "CD", 2);
+    return SCPI_RES_OK;
+}
+TEST(a_write_after_the_cut_reports_nothing_written) {
+    NEW_TEST_CONTEXT(ctx);
+    gSecondWrite = 99;
+    StallOneBudgetFrom(1);
+    FeedLine(&ctx, "TEST:TWOWRITES?");
+    ASSERT_EQ(gSecondWrite, 0);
+    ASSERT_CAPTURE_EQ("A\r\n");
+}
+
+/* PR #1715 r2 finding 0: queries after a cut are not run, so a destructive
+ * read is not consumed into a reply nobody gets. The -400 stays queued for
+ * the next message ... */
+TEST(an_error_query_after_a_cut_keeps_the_error_queued) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(0);
+    FeedLine(&ctx, "*OK?;:SYST:ERR?");
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 1);
+    FeedLine(&ctx, "SYST:ERR?");
+    ASSERT_TRUE(strstr(gCapture.data, "-400") != NULL);
+    ASSERT_EQ(SCPI_ErrorCount(&ctx), 0);
+}
+
+/* ... and an event register is not read and cleared: *ESR? keeps the query
+ * error bit the cut's -400 set. */
+TEST(an_event_register_query_after_a_cut_is_not_cleared) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(0);
+    FeedLine(&ctx, "*OK?;*ESR?");
+    ASSERT_TRUE((SCPI_RegGet(&ctx, SCPI_REG_ESR) & ESR_QER) != 0);
+    FeedLine(&ctx, "*ESR?");
+    ASSERT_CAPTURE_EQ("4\r\n");
 }
 
 /* Finding 2: owed separators on a stalled link cost ONE budget, not one each
@@ -2311,11 +2433,19 @@ int main(void) {
     RUN(a_log_dump_after_a_cut_unit_keeps_everything_quietly);
     RUN(a_cut_on_a_line_end_between_writes_adds_no_terminator);
     RUN(a_cut_on_a_line_end_inside_a_write_adds_no_terminator);
-    RUN(a_cut_line_is_ended_before_the_same_clients_next_reply);
-    RUN(a_tcp_cut_line_is_ended_for_the_same_connection);
-    RUN(a_tcp_cut_line_is_not_ended_for_the_next_connection);
-    RUN(a_forgotten_cut_line_is_not_ended);
-    RUN(a_catch_up_that_cannot_be_written_cuts_and_stays_owed);
+    RUN(a_cut_mid_line_ends_its_line_at_the_messages_end);
+    RUN(a_tcp_cut_mid_line_ends_its_line_for_its_issuer);
+    RUN(a_refused_line_end_is_given_up_quietly);
+    RUN(a_line_end_is_not_sent_once_the_issuer_has_left);
+    RUN(a_mid_stream_cut_after_payload_ends_its_line);
+    RUN(a_mid_stream_cut_inside_the_first_reply_ends_its_line);
+    RUN(a_mid_stream_cut_with_nothing_out_adds_no_line_end);
+    RUN(a_cut_framing_line_is_ended_through_the_gate);
+    RUN(a_mid_stream_framing_write_makes_no_cut_and_no_line_end);
+    RUN(a_cut_log_dump_for_a_departed_issuer_queues_nothing);
+    RUN(a_write_after_the_cut_reports_nothing_written);
+    RUN(an_error_query_after_a_cut_keeps_the_error_queued);
+    RUN(an_event_register_query_after_a_cut_is_not_cleared);
     RUN(owed_separators_on_a_stalled_link_cost_one_budget);
     RUN(binary_reply_ending_in_lf_alone_keeps_one_terminator);
     RUN(binary_reply_ending_in_lf_then_query_keeps_its_separator);

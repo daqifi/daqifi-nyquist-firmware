@@ -208,6 +208,15 @@ static scpi_bool_t processCommand(scpi_t * context) {
     scpi_bool_t result = TRUE;
     scpi_bool_t is_query = context->param_list.cmd_raw.data[context->param_list.cmd_raw.length - 1] == '?';
 
+    /* #1689 (PR #1715 audit r2, finding 0): once this message's reply is cut,
+     * nothing more of it reaches the host, so a later QUERY is not run at
+     * all: SYSTem:ERRor?, *ESR?, the STATus event registers, DIO:EVENt:NEXT?
+     * and UART:READ? consume what they report, and would destroy it unseen
+     * (`X?;:SYST:ERR?` popped the cut's own -400). Setters still run. */
+    if (context->reply_cut && is_query) {
+        return TRUE;
+    }
+
     /* #1115 round 3 (finding 0/2, "Empty SYST:LOG? still loses its compound
      * response slot"): flush a still-armed pending_delimiter left over from
      * the PREVIOUS unit before the assignment below overwrites -- not
@@ -430,6 +439,9 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->msg_payload = FALSE;   /* #1403 */
     context->owed_delimiters = 0u;  /* #1403 */
     context->reply_cut = FALSE;     /* #1689 */
+    context->cut_line_open = FALSE; /* #1689 */
+    context->cut_after_cr = FALSE;  /* #1689 */
+    context->cut_eol = FALSE;       /* #1689 */
 
     while (1) {
         r = scpiParser_detectProgramMessageUnit(state, data, len);
@@ -477,9 +489,31 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
 
     /* conditionally write new line */
     writeNewLine(context);
+    /* #1689 (PR #1715 audit r2): a cut that left the line open would leave
+     * the next reply glued onto the fragment. End the line with the message's
+     * own line end, once: SCPI_TransportWrite() gives this one write its own
+     * retry budget and the usual stream and issuer checks, and if it is
+     * refused too nothing is owed and no further error is queued. A cut
+     * between the CR and the LF of a line end gets only the LF. */
+    if (context->reply_cut && context->cut_line_open) {
+        const char * eol = SCPI_LINE_ENDING;
+        size_t eolLen = strlen(SCPI_LINE_ENDING);
+        if (context->cut_after_cr && (eol[0] == '\r')) {
+            eol++;
+            eolLen--;
+        }
+        context->cut_eol = TRUE;
+        context->framing_write = TRUE;
+        (void) writeData(context, eol, eolLen);
+        context->framing_write = FALSE;
+        context->cut_eol = FALSE;
+        flushData(context);
+    }
     context->msg_payload = FALSE;   /* #1403: the message is over */
     context->owed_delimiters = 0u;  /* #1403: and owes nothing more */
     context->reply_cut = FALSE;     /* #1689: and a cut ends with it */
+    context->cut_line_open = FALSE;
+    context->cut_after_cr = FALSE;
 
     return result;
 }
