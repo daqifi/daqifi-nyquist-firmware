@@ -74,6 +74,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO"
 # Inherited git location variables would make every git query describe some
 # other repository or worktree while the compiler reads this one's files.
+export GIT_NO_REPLACE_OBJECTS=1   # a local `git replace` must not stand in another tree for HEAD
 for v in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES; do
   [ -z "${!v:-}" ] || { echo "FATAL: $v is set in the environment, so git would describe another checkout than the one being built. Unset it and run again." >&2; exit 1; }
 done
@@ -159,7 +160,7 @@ require_no_release() {
 # duplicated header never passes; echoes that line.
 notes_line() {
   local file="$1" name="$2" lines n
-  lines="$(grep -E "^[*][*]${name}:[*][*]" "$file" || true)"
+  lines="$(grep -E "^[[:space:]]*[*][*]${name}:[*][*]" "$file" || true)"
   n="$(printf '%s' "$lines" | grep -c '' || true)"
   [ "$n" = "1" ] || die "main's notes have ${n} '**${name}:**' lines; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
   printf '%s\n' "$lines"
@@ -171,9 +172,9 @@ notes_line() {
 notes_hash() {
   local line vals n
   line="$(notes_line "$1" "$2")"
-  vals="$(printf '%s\n' "$line" | grep -oiE '[0-9a-f]+' | awk -v n="$3" 'length($0) == n' | tr 'A-F' 'a-f' || true)"
+  vals="$(printf '%s\n' "$line" | grep -oiE '[0-9a-f]+' | awk 'length($0) >= 7' | tr 'A-F' 'a-f' || true)"
   n="$(printf '%s' "$vals" | grep -c '' || true)"
-  [ "$n" = "1" ] || die "main's '**$2:**' line must hold exactly one value of $3 hex digits; it has ${n}: ${line}"
+  [ "$n" = "1" ] && [ "${#vals}" -eq "$3" ] || die "main's '**$2:**' line must hold exactly one value of $3 hex digits; it has ${n}: ${line}"
   printf '%s\n' "$vals"
 }
 
@@ -602,7 +603,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
             "${ASSET_HEX}" "${ASSET_ZIP}" \\
        && t="\$(gh api --hostname github.com repos/${REPO_SLUG}/git/ref/tags/v${VER} --jq .object.sha)" \\
        && { [ "\$t" = ${SRC_SHA} ] && echo "PUBLISHED v${VER} on ${SRC_SHA}" \\
-            || echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; }
+            || { echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; false; }; }
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
@@ -615,7 +616,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
             "${ASSET_HEX}" "${ASSET_ZIP}" \\
        && t="\$(gh api --hostname github.com repos/${REPO_SLUG}/git/ref/tags/v${VER} --jq .object.sha)" \\
        && { [ "\$t" = ${SRC_SHA} ] && echo "PUBLISHED v${VER} on ${SRC_SHA}" \\
-            || echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; }
+            || { echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; false; }; }
 
      The last step re-reads the tag: GitHub ignores --target for a tag that
      exists, so if a maintainer moved the tag between its creation and the

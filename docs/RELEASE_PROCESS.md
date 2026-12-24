@@ -68,7 +68,7 @@ bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
      --notes-file .cut_release-notes-v<VERSION>.md --latest \
      "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip" \
 && t="$(gh api --hostname github.com repos/daqifi/daqifi-nyquist-firmware/git/ref/tags/v<VERSION> --jq .object.sha)" \
-&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || echo "STOP: the tag was moved to $t; turn the release into a draft at once"; }
+&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || { echo "STOP: the tag was moved to $t; turn the release into a draft at once"; false; }; }
 ```
 Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: never re-cut from a `main` that has moved past it). Publish only if `--verify-publish` prints `OK`. It writes `main`'s copy of the notes (the final merged text, from the published repository, not `origin`) to `.cut_release-notes-v<VERSION>.md` in the checkout, and checks the notes' header lines, the `.hex` and `.zip` against them, and that no `v<VERSION>` release or foreign `v<VERSION>` tag exists. See `docs/RELEASING.md` step 5.
 

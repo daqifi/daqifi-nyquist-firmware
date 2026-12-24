@@ -105,7 +105,7 @@ bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
      --notes-file .cut_release-notes-v<VERSION>.md --latest \
      "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip" \
 && t="$(gh api --hostname github.com repos/daqifi/daqifi-nyquist-firmware/git/ref/tags/v<VERSION> --jq .object.sha)" \
-&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || echo "STOP: the tag was moved to $t; turn the release into a draft at once"; }
+&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || { echo "STOP: the tag was moved to $t; turn the release into a draft at once"; false; }; }
 ```
 
 ### 6. Verify the updater will pick it up
