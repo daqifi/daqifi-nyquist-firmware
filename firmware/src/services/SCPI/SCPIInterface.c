@@ -12460,7 +12460,9 @@ scpi_result_t SCPI_Help(scpi_t* context) {
 
     // #1004: every write below goes through ScpiHelpWrite, which latches
     // this false on the first incomplete or over-budget write and turns the
-    // rest into no-ops. startTick is sampled HERE, after the take, so the
+    // rest into no-ops. (#1689: through SCPI_TransportWrite a cut write is
+    // reported there as -400 and returns its full length, so here only the
+    // time budget trips.) startTick is sampled HERE, after the take, so the
     // budget covers only the writes -- time spent blocked on the mutex is
     // not this call's to spend.
     bool writeOk = true;
