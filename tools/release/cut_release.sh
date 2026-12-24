@@ -72,6 +72,13 @@ done
 # --- locate repo root (script lives in tools/release/) ---
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO"
+# Inherited git location variables would make every git query describe some
+# other repository or worktree while the compiler reads this one's files.
+for v in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES; do
+  [ -z "${!v:-}" ] || { echo "FATAL: $v is set in the environment, so git would describe another checkout than the one being built. Unset it and run again." >&2; exit 1; }
+done
+[ "$(cd "$(git rev-parse --show-toplevel)" && pwd -P)" = "$(pwd -P)" ] \
+  || { echo "FATAL: git's top level is not this script's checkout ($(pwd -P)); refusing." >&2; exit 1; }
 PRJ="firmware/daqifi.X"
 CFG="$PRJ/nbproject/configurations.xml"
 HEX="$PRJ/dist/default/production/daqifi.X.production.hex"
@@ -91,6 +98,10 @@ ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
 ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
 NOTES_PATH="docs/release-notes/RELEASE_NOTES_v${VER}.md"
 NOTES_LOCAL=".cut_release-notes-v${VER}.md"
+# Written beside the assets at packaging, never uploaded: the commit and hex
+# digest of the cut that produced them, so an asset can never be credited to
+# a commit it was not built from (assets survive a checkout of another commit).
+ASSET_CUT="daqifi-nyquist-firmware-${VER}.cut"
 # Every remote operation goes through gh, pinned to github.com, against the
 # repository the release is published to. Not through git: `origin` may be a
 # fork, and git's url.<x>.insteadOf can silently rewrite even a literal URL,
@@ -153,18 +164,16 @@ notes_line() {
   [ "$n" = "1" ] || die "main's notes have ${n} '**${name}:**' lines; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
   printf '%s\n' "$lines"
 }
-# The value of a header that names a hash: the one `...` span on its line that
-# is a hash of the given length (40 for a commit, 64 for a sha256). Other code
-# spans (`.hex`, `main`) are prose; but two hash-shaped spans, such as a
-# superseded value kept beside its replacement, are refused.
+# The value of a header that names a hash: the one run of exactly N hex digits
+# on its line (40 for a commit, 64 for a sha256), quoted or not, either case.
+# Every such run counts, so a superseded value kept beside its replacement is
+# refused however either is written; shorter runs ("ea" in "Release") are prose.
 notes_hash() {
   local line vals n
   line="$(notes_line "$1" "$2")"
-  # Case-insensitive: an uppercase digest is still a digest, and must count
-  # toward the "exactly one" rule rather than hide beside a lowercase one.
-  vals="$(printf '%s\n' "$line" | grep -oiE "\`[0-9a-f]{$3}\`" | tr -d '\`' | tr 'A-F' 'a-f' || true)"
+  vals="$(printf '%s\n' "$line" | grep -oiE '[0-9a-f]+' | awk -v n="$3" 'length($0) == n' | tr 'A-F' 'a-f' || true)"
   n="$(printf '%s' "$vals" | grep -c '' || true)"
-  [ "$n" = "1" ] || die "main's '**$2:**' line must hold exactly one \`...\` value of $3 hex digits; it has ${n}: ${line}"
+  [ "$n" = "1" ] || die "main's '**$2:**' line must hold exactly one value of $3 hex digits; it has ${n}: ${line}"
   printf '%s\n' "$vals"
 }
 
@@ -174,12 +183,16 @@ if [ "$VERIFY_MODE" -eq 1 ]; then
   # The assets here were cut from this checkout's HEAD; a different SHA would
   # tag a commit whose build was never these assets.
   [ "$(git rev-parse HEAD)" = "$VERIFY_SHA" ] || die "this checkout is at $(git rev-parse HEAD), not ${VERIFY_SHA}: run --verify-publish from the checkout the cut was made in, with the SHA it was cut from."
-  for a in "$ASSET_HEX" "$ASSET_ZIP"; do
+  for a in "$ASSET_HEX" "$ASSET_ZIP" "$ASSET_CUT"; do
     [ -f "$a" ] && [ -r "$a" ] || die "$a is missing or unreadable here; run this from the checkout the cut was made in."
   done
   HEX_SHA="$(sha256sum < "$ASSET_HEX" | cut -c1-64)"
   printf '%s' "$HEX_SHA" | grep -qE '^[0-9a-f]{64}$' || die "could not hash $ASSET_HEX."
   [ "$(unzip -Z1 "$ASSET_ZIP" 2>/dev/null)" = "$ASSET_HEX" ] || die "$ASSET_ZIP does not hold exactly one entry, $ASSET_HEX."
+  # The cut record binds these assets to the commit they were built from; HEAD
+  # alone does not, because untracked assets survive a checkout.
+  [ "$(cat "$ASSET_CUT")" = "$(printf 'commit %s\nhex %s' "$VERIFY_SHA" "$HEX_SHA")" ] \
+    || die "$ASSET_CUT does not record a cut of ${VERIFY_SHA} producing this hex (it says: $(tr '\n' ' ' < "$ASSET_CUT")). These assets were not built from ${VERIFY_SHA}."
   ZIP_HEX_SHA="$(unzip -p "$ASSET_ZIP" "$ASSET_HEX" | sha256sum | cut -c1-64)"
   [ "$ZIP_HEX_SHA" = "$HEX_SHA" ] || die "the $ASSET_HEX inside $ASSET_ZIP differs from the one beside it (zip: ${ZIP_HEX_SHA}, hex: ${HEX_SHA})."
   # Read main's notes at one pinned commit, by SHA: an object, unlike a branch
@@ -239,7 +252,7 @@ ${SRC_FLAGGED}"
 ${SRC_DIRTY}"
 [ -z "$SRC_UNTRACKED" ] || die "untracked or ignored files under firmware/ could be compiled into the hex, which a checkout of this commit would not reproduce. Remove them, then cut:
 ${SRC_UNTRACKED}"
-for a in "$ASSET_HEX" "$ASSET_ZIP"; do
+for a in "$ASSET_HEX" "$ASSET_ZIP" "$ASSET_CUT"; do
   [ ! -e "$a" ] || die "$a already exists here. It may be a validated cut's asset, and a new cut must never replace it under the same name: move it aside first."
 done
 # A published v<VER> has a tag; cutting again for it would attach a different
@@ -554,6 +567,8 @@ put_asset "$ZIP_TMP/$ASSET_ZIP" "$ASSET_ZIP"
 [ "$(sha256sum < "$ASSET_HEX" | cut -c1-64)" = "$HEX_SHA" ] || die "$ASSET_HEX does not match the verified build."
 [ "$(unzip -Z1 "$ASSET_ZIP")" = "$ASSET_HEX" ] && [ "$(unzip -p "$ASSET_ZIP" "$ASSET_HEX" | sha256sum | cut -c1-64)" = "$HEX_SHA" ] \
   || die "$ASSET_ZIP does not hold exactly the verified build."
+printf 'commit %s\nhex %s\n' "$SRC_SHA" "$HEX_SHA" > "$ZIP_TMP/cut.record"
+put_asset "$ZIP_TMP/cut.record" "$ASSET_CUT"
 echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
 echo "  $ASSET_ZIP  ($(stat -c%s "$ASSET_ZIP") bytes)"
 
@@ -584,7 +599,10 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
        && gh release create v${VER} --repo ${GH_REPO} --verify-tag --target ${SRC_SHA} \\
             --title "v${VER} — <headline>" \\
             --notes-file ${NOTES_LOCAL} --latest \\
-            "${ASSET_HEX}" "${ASSET_ZIP}"
+            "${ASSET_HEX}" "${ASSET_ZIP}" \\
+       && t="\$(gh api --hostname github.com repos/${REPO_SLUG}/git/ref/tags/v${VER} --jq .object.sha)" \\
+       && { [ "\$t" = ${SRC_SHA} ] && echo "PUBLISHED v${VER} on ${SRC_SHA}" \\
+            || echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; }
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
@@ -594,7 +612,15 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
             --prerelease \\
             --title "v${VER} (pre-release) — <headline>" \\
             --notes-file ${NOTES_LOCAL} \\
-            "${ASSET_HEX}" "${ASSET_ZIP}"
+            "${ASSET_HEX}" "${ASSET_ZIP}" \\
+       && t="\$(gh api --hostname github.com repos/${REPO_SLUG}/git/ref/tags/v${VER} --jq .object.sha)" \\
+       && { [ "\$t" = ${SRC_SHA} ] && echo "PUBLISHED v${VER} on ${SRC_SHA}" \\
+            || echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; }
+
+     The last step re-reads the tag: GitHub ignores --target for a tag that
+     exists, so if a maintainer moved the tag between its creation and the
+     release, the release would sit on that commit. That cannot be prevented
+     from here, only caught at once; a STOP means retract the release.
 
      If --verify-publish reports that the tag already points at this commit
      (a re-run after a failed create), drop the gh api line from the chain.
@@ -613,7 +639,8 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
                "\\(.tag_name) hex=\\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -3
 
 The working tree (configurations.xml + makefiles) is restored on exit.
-The two asset files are left in the repo root — delete them after publishing
+The two asset files and ${ASSET_CUT} (the cut record --verify-publish reads;
+never uploaded) are left in the repo root — delete them after publishing
 (they are build artifacts, not tracked).
 ================================================================================
 EOF

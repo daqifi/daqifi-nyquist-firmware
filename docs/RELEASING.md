@@ -59,8 +59,11 @@ cut or the publish runs (a file swapped between a check and its use cannot be
 caught from inside the same checkout): cut and publish from a checkout nothing
 else is using. If
 those assets already exist, compare `sha256sum daqifi-nyquist-firmware-<VERSION>.hex`
-with the **Published hex sha256** line in `main`'s copy of the notes; if it matches, you already have
-the validated asset and there is nothing to cut.
+with the **Published hex sha256** line in `main`'s copy of the notes, and check that
+`daqifi-nyquist-firmware-<VERSION>.cut` (the cut record written beside the assets, never
+uploaded) names the release commit; if both match, you already have the validated asset
+and there is nothing to cut. Assets survive a checkout of another commit, so the
+record, not `HEAD`, says which commit they came from.
 
 ```bash
 bash tools/release/cut_release.sh --version <VERSION>
@@ -84,9 +87,9 @@ This:
 ### 5. Publish (irreversible)
 `cut_release.sh` prints the publish as ONE command chain; run it from the checkout the cut was made in. Each step runs only if the one before it succeeded, so a failed check can never be followed by a tag or a release.
 
-1. **Verify, immediately before publishing:** `cut_release.sh --verify-publish <RELEASE_COMMIT>`. Publish only if it prints `OK`. It refuses unless the checkout's `HEAD` is `<RELEASE_COMMIT>`, since the assets beside it were cut from that `HEAD`. It writes `main`'s copy of the notes, the final merged text, to `.cut_release-notes-v<VERSION>.md` inside the checkout (so a sibling worktree cannot overwrite it), read from the published repository at one pinned commit; a checkout of the release commit carries an earlier draft. Every remote lookup goes through `gh` pinned to `github.com`, never through git, whose `origin` may be a fork and whose `url.<x>.insteadOf` can rewrite even a literal URL. It checks that the four header lines are each present exactly once, that **Release commit** holds exactly one 40-digit value and it is the cut's SHA, that **Published hex sha256** holds exactly one 64-digit value and it is the `.hex`'s, that the `.zip` holds exactly that `.hex`, and that no `v<VERSION>` release (draft included) or `v<VERSION>` tag on another commit exists. Anything else stops it: the asset is not known to be the validated one.
+1. **Verify, immediately before publishing:** `cut_release.sh --verify-publish <RELEASE_COMMIT>`. Publish only if it prints `OK`. It refuses unless the checkout's `HEAD` is `<RELEASE_COMMIT>` and the cut record beside the assets names `<RELEASE_COMMIT>` and the `.hex`'s digest: assets survive a checkout of another commit, so `HEAD` alone does not prove where they came from. It writes `main`'s copy of the notes, the final merged text, to `.cut_release-notes-v<VERSION>.md` inside the checkout (so a sibling worktree cannot overwrite it), read from the published repository at one pinned commit; a checkout of the release commit carries an earlier draft. Every remote lookup goes through `gh` pinned to `github.com`, never through git, whose `origin` may be a fork and whose `url.<x>.insteadOf` can rewrite even a literal URL. It checks that the four header lines are each present exactly once, that **Release commit** holds exactly one 40-digit hex value (quoted or not) and it is the cut's SHA, that **Published hex sha256** holds exactly one 64-digit hex value and it is the `.hex`'s, that the `.zip` holds exactly that `.hex`, and that no `v<VERSION>` release (draft included) or `v<VERSION>` tag on another commit exists. Anything else stops it: the asset is not known to be the validated one.
 2. **Create the tag on the cut's commit** through GitHub's refs API. `<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. GitHub refuses to create a ref that already exists, so a `v<VERSION>` tag on another commit that appeared after step 1 stops here; `--target` cannot protect against it, because GitHub ignores `--target` for an existing tag. If step 1 reported that the tag already points at this commit (a re-run after a failed create), drop the `gh api` line from the chain.
-3. **Publish against that tag** with `--verify-tag`, so `gh` never creates a tag of its own, and `--target <RELEASE_COMMIT>`, so that if the tag were deleted after `gh`'s own check, GitHub would recreate it on the cut's commit rather than on `main`.
+3. **Publish against that tag**, then re-read the tag. Publish with `--verify-tag`, so `gh` never creates a tag of its own, and `--target <RELEASE_COMMIT>`, so that if the tag were deleted after `gh`'s own check, GitHub would recreate it on the cut's commit rather than on `main`. The re-read catches the one case nothing here can prevent: a maintainer moving the tag between its creation and the release, after which GitHub (which ignores `--target` for an existing tag) attaches the release to the moved tag. A `STOP` means retract the release at once.
 
 The release attaches **both** a raw `.hex`
 (REQUIRED — the desktop in-app updater selects the main-firmware asset by
@@ -100,7 +103,9 @@ bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
 && gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag --target <RELEASE_COMMIT> \
      --title "v<VERSION> — <headline>" \
      --notes-file .cut_release-notes-v<VERSION>.md --latest \
-     "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
+     "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip" \
+&& t="$(gh api --hostname github.com repos/daqifi/daqifi-nyquist-firmware/git/ref/tags/v<VERSION> --jq .object.sha)" \
+&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || echo "STOP: the tag was moved to $t; turn the release into a draft at once"; }
 ```
 
 ### 6. Verify the updater will pick it up
