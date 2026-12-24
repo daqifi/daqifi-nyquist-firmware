@@ -164,7 +164,11 @@ typedef struct {
     volatile bool dtrFell;             /* fw#1490 */
     volatile bool writeInProgress;
     uint8_t dmaWriteBuffer[64];
+    int scpiContext;                   /* #1689: only its address is taken */
 } UsbCdcData_t;
+/* #1689: the reopen edge drops a pending cut-line terminator. That is SCPI
+ * state, outside this model; the Makefile pins the call itself. */
+static void SCPI_ForgetCutLine(int *context) { (void)context; }
 static UsbCdcData_t gRunTimeUsbSttings;
 static volatile uint64_t gUsbWriteDropBytes;
 static volatile uint32_t gUsbReopenAborts;

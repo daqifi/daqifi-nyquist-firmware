@@ -2030,6 +2030,9 @@ static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
     if (client->dtrOpenEdge) {
         client->dtrOpenEdge = false;
         UsbCdc_ReopenRecover(client);
+        /* #1689: a new host, so a line the last one's cut left open is not
+         * this host's to close (SCPI_TransportWrite's catch-up). */
+        SCPI_ForgetCutLine(&client->scpiContext);
     }
 }
 
@@ -2046,6 +2049,7 @@ static void UsbCdc_ServiceReopenEdge(UsbCdcData_t* client) {
 static void UsbCdc_ServiceSessionReset(UsbCdcData_t* client) {
     if (client->sessionReset) {
         client->sessionReset = false;
+        SCPI_ForgetCutLine(&client->scpiContext);   /* #1689: a new enumeration */
         taskENTER_CRITICAL();
         if (client->readEpoch != client->sessionEpoch) {
             client->readBufferLength = 0;

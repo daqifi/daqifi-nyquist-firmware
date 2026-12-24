@@ -345,6 +345,11 @@ extern "C" {
      * it counts the write in flight it is released here, after the write.
      * @return bytes written; a dropped write reports `len` (it was handled)
      */
+    /* #1689: a new client on this context: drop a pending catch-up
+     * terminator for a line an earlier client's cut left open (types.h,
+     * cut_line_open). */
+    void SCPI_ForgetCutLine(scpi_t * context);
+
     size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                                ScpiFramingGateFn mayFrame,
                                const char * data, size_t len);

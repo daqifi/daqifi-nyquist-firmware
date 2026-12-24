@@ -78,7 +78,11 @@ typedef struct scpi_t {
     scpi_bool_t pending_delimiter;
     unsigned owed_delimiters;
     scpi_bool_t reply_cut;        /* #1689 */
+    scpi_bool_t line_open;        /* #1689 (PR #1715 r1): read at a cut */
+    scpi_bool_t cut_line_open;    /* #1689 (PR #1715 r1): the catch-up */
+    unsigned cut_line_conn;
 } scpi_t;
+#define SCPI_LINE_ENDING "\r\n"
 typedef size_t (*ScpiTransportWriteFn)(const char *data, size_t len);
 typedef bool (*ScpiFramingGateFn)(bool *pCounted);
 /* spliced from SCPIInterface.c below; declared here as its header does */
@@ -272,10 +276,14 @@ STUB size_t SCPI_PendingDelimiterLen(const scpi_t *c) {
 /* #1689: a short write cuts the reply. Nothing here writes short (the ring
  * accepts everything), so a call is a scaffold failure worth seeing. */
 static int gReplyCuts;
-STUB void SCPI_ReplyCut(scpi_t *c) {
+STUB void SCPI_ReplyCut(scpi_t *c, bool lineOpen) {
+    (void) lineOpen;
     c->reply_cut = TRUE;
     gReplyCuts++;
 }
+/* #1689 (PR #1715 r1): nothing here is cut, so no catch-up is ever pending;
+ * test_1003 pins the same-client rule against the real helper. */
+STUB bool SCPI_CutLineSameClient(const scpi_t *c) { (void) c; return true; }
 STUB void SCPI_TrackLineOpen(scpi_t *c, const char *data, size_t len,
                              scpi_bool_t delimiterFlushed) {
     (void) c; (void) data; (void) len; (void) delimiterFlushed;

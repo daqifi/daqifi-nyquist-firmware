@@ -6583,7 +6583,20 @@ SCPI1003_BIN := run_1003_tests
 
 $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../firmware/src/Util/SdReplyFraming.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
-                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB)
+                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB) \
+                ../../firmware/src/Util/Logger.c $(LOGGER_HDR) $(FW_UTIL)/LogRing.h
+	@# #1689 (PR #1715 audit r1): a new USB host must not get the catch-up
+	@# terminator for a line the previous host's cut left open. The forget is
+	@# in UsbCdc.c, which this test does not compile, so pin that both
+	@# host-change paths call it: a DTR open edge and a new enumeration.
+	@for fn in 'static void UsbCdc_ServiceReopenEdge' 'static void UsbCdc_ServiceSessionReset'; do \
+	   sed -n "/^$$fn(/,/^}/p" $(USBCDC_SRC) | tr -d '\r' | sed 's://.*$$::' \
+	     | grep -q 'SCPI_ForgetCutLine(&client->scpiContext)' \
+	     || { echo "ERROR: $$fn() in $(USBCDC_SRC) no longer calls"; \
+	          echo "       SCPI_ForgetCutLine(&client->scpiContext): a new USB host would"; \
+	          echo "       get a line end for the last host's cut reply (#1689)."; \
+	          exit 1; }; \
+	 done
 	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
 	  || { echo "ERROR: scpi_t no longer has a pending_delimiter field in"; \
 	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's fix been"; \
@@ -6732,7 +6745,10 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	 for fn in 'size_t SCPI_WriteWithRetry' 'static size_t SCPI_PendingDelimiterLen' \
 	           'size_t SCPI_FlushPendingDelimiter' \
 	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
-	           'static bool SCPI_ReplyIssuerLive' 'static void SCPI_ReplyCut' \
+	           'static scpi_result_t SCPI_ShortReplyResult' \
+	           'static bool SCPI_ReplyIssuerLive' 'static unsigned int SCPI_ReplyClientId' \
+	           'static bool SCPI_CutLineSameClient' 'void SCPI_ForgetCutLine' \
+	           'static void SCPI_ReplyCut' \
 	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming' \
 	           'size_t SCPI_WriteBinary'; do \
 	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
@@ -6745,9 +6761,29 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	   cat gen_1003_one.tmp >> gen_1003_track_line_open.h.tmp; \
 	 done; \
 	 mv gen_1003_track_line_open.h.tmp gen_1003_track_line_open.h
+	@# #1689 (PR #1715 audit r1, finding 0): SYST:LOG? end to end through the
+	@# real funnel -- the shipped SCPI_SysLogGet and LogMessageDump, spliced.
+	@: > gen_1003_log_get.h.tmp; \
+	 for pair in 'static scpi_result_t SCPI_SysLogGet|$(SCPI_INTERFACE_C)' \
+	             'bool LogMessageDump|$(LOGGER_SRC)'; do \
+	   fn=$${pair%%|*}; src=$${pair#*|}; \
+	   sed -n "/^$$fn(/,/^}/p" $$src | tr -d '\r' > gen_1003_one.tmp; \
+	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
+	   last=`tail -n 1 gen_1003_one.tmp`; \
+	   [ "$$n" = "1" ] && [ "$$last" = "}" ] \
+	     || { echo "ERROR: could not extract exactly one closed $$fn()"; \
+	          echo "       from $$src (found $$n, last line '$$last')."; \
+	          exit 1; }; \
+	   cat gen_1003_one.tmp >> gen_1003_log_get.h.tmp; \
+	 done; \
+	 mv gen_1003_log_get.h.tmp gen_1003_log_get.h
+	@test -n '$(LOG_MAX_ENTRIES)' && test -n '$(LOG_MSG_SIZE)' \
+	  || { echo "ERROR: could not read LOG_MAX_ENTRY_COUNT / LOG_MESSAGE_SIZE"; \
+	       echo "       out of Logger.h for test_1003's SYST:LOG? ring."; exit 1; }
 	@# #1403: -Wno-unused-parameter for the extracted SCPI_FlushPendingDelimiter(),
 	@# whose nextWriteLen is unused in production too (kept for its callers).
 	$(CC) $(CFLAGS) -Wno-unused-parameter -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
+	    -I$(FW_UTIL) -DLOG_MAX_ENTRY_COUNT=$(LOG_MAX_ENTRIES) -DLOG_MESSAGE_SIZE=$(LOG_MSG_SIZE) \
 	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \
 	    $(SCPI_DISPATCH_STUB) -lm
 
@@ -9828,7 +9864,8 @@ $(HELP1689_BIN): test_1689_help_chunk_cap.c test_framework.h $(HELP1689_SRC) $(H
 	       echo "       SCPI_HELP_WRITE_BUDGET_MS, with three asserts under it: STREAMING_WIFI_MIN,"; \
 	       echo "       STREAMING_USB_MIN and SCPI_RESPONSE_BUF_SIZE (define=$$d asserts=$$a wifi=$$w usb=$$u)."; \
 	       rm -f gen_1689_help.h; exit 1; }; \
-	 for f in 'static void ScpiHelpWrite(' 'static size_t scpi_help_append(' 'scpi_result_t SCPI_Help(scpi_t* context) {'; do \
+	 for f in 'static scpi_result_t SCPI_ShortReplyResult(' 'static void ScpiHelpWrite(' \
+	          'static size_t scpi_help_append(' 'scpi_result_t SCPI_Help(scpi_t* context) {'; do \
 	   tr -d '\r' < $(HELP1689_SRC) \
 	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > gen_1689_help.part; \
 	   n=`grep -cF -- "$$f" gen_1689_help.part`; last=`tail -1 gen_1689_help.part | tr -d '[:space:]'`; \
@@ -10794,7 +10831,7 @@ clean:
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
 	rm -f $(TEAR904_BIN)
-	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
+	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp gen_1003_log_get.h gen_1003_log_get.h.tmp
 	rm -f $(CRASH1190_BIN)
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \

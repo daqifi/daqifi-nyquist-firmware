@@ -197,6 +197,36 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
 size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 size_t SCPI_WriteBinary(scpi_t * context, const void * data, size_t len);
 #include "gen_1003_track_line_open.h"
+
+/* #1689 (PR #1715 audit r1, finding 0): SYST:LOG? end to end. The shipped
+ * SCPI_SysLogGet and LogMessageDump are spliced in (gen_1003_log_get.h) over
+ * the real LogRing, sized from Logger.h by the Makefile; one task here, so the
+ * mutex is a stub, and there is no crash record. */
+#define LOG_RING_CAPACITY LOG_MAX_ENTRY_COUNT
+#define LOG_RING_MSG_SIZE LOG_MESSAGE_SIZE
+#include "LogRing.h"
+typedef void * SemaphoreHandle_t;
+#define portMAX_DELAY 0xFFFFFFFFu
+#define pdTRUE 1
+static int xSemaphoreTake(SemaphoreHandle_t m, uint32_t t) { (void) m; (void) t; return pdTRUE; }
+static int xSemaphoreGive(SemaphoreHandle_t m) { (void) m; return pdTRUE; }
+static struct {
+    LogRing ring;
+    SemaphoreHandle_t mutex;
+} logBuffer = { .mutex = (SemaphoreHandle_t) 1 };
+static int gResetOneShots;
+static void Logger_ResetOneShots(void) { gResetOneShots++; }
+typedef struct { int unused; } CrashRecordView;
+#define CRASH_LINE_MAX 160
+static bool CrashRecord_Read(CrashRecordView * v) { (void) v; return false; }
+static size_t CrashRecord_Format(char * out, size_t cap, const CrashRecordView * v) {
+    (void) out; (void) cap; (void) v;
+    return 0;
+}
+static bool LogMessageDumpBegin(void) { return false; }
+static void LogMessageDumpEnd(void) { }
+bool LogMessageDump(scpi_t * context);
+#include "gen_1003_log_get.h"
 /* #1399: the listing-timeout reconcile the device runs, compiled as is. */
 #include "../../firmware/src/Util/SdReplyFraming.h"
 
@@ -637,6 +667,7 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:BINARY?", .callback = TestBinaryQuery},
     {.pattern = "TEST:ARM", .callback = TestArmSet},
     {.pattern = "TEST:COUNT", .callback = TestCountSet},
+    {.pattern = "TEST:LOG?", .callback = SCPI_SysLogGet},   /* #1689: the shipped one */
     SCPI_CMD_LIST_END,
 };
 
@@ -682,6 +713,7 @@ static void InitTestContext(scpi_t * context, char * inputBuffer, size_t inputBu
     gTransportCalls = 0; gCountRuns = 0; \
     gDelays = 0; gOnDelayAt = 0; gOnDelay = NULL; gLogE = 0; \
     gCtxIsTcp = false; gSocket = 3; gConnGen = gIssuerGen = 7; \
+    LogRing_Init(&logBuffer.ring); gResetOneShots = 0; \
     InitTestContext(&ctxVar, ctxVar##_inputBuffer, sizeof(ctxVar##_inputBuffer), \
                      ctxVar##_errorQueue, 17)
 
@@ -1748,13 +1780,16 @@ TEST(short_binary_write_ending_in_lf_still_leaves_the_line_open) {
 
 TEST(binary_write_that_writes_nothing_leaves_the_line_as_it_was) {
     NEW_TEST_CONTEXT(ctx);
-    /* Nothing reached the wire: the write is cut (#1689) and reported as
-     * consumed, -400 is queued, and the next message starts clean. */
+    /* Nothing reached the wire, so nothing opened a line (#1403 T4): the
+     * write is cut (#1689) and reports what it sent -- nothing (PR #1715
+     * audit r1, finding 0) -- -400 is queued, and the next message starts
+     * clean, with no catch-up line end for a line that was never open. */
     ctx.line_open = FALSE;
     gStallFrom = 0;
     gStallBudget = SCPI_WRITE_MAX_RETRIES;
     ASSERT_EQ(SCPI_WriteBinary(&ctx, TEST_BINARY_REPLY,
-                               strlen(TEST_BINARY_REPLY)), strlen(TEST_BINARY_REPLY));
+                               strlen(TEST_BINARY_REPLY)), 0u);
+    ASSERT_EQ(ctx.cut_line_open, FALSE);
     ASSERT_CAPTURE_EQ("");
     ASSERT_EQ(PopErr(&ctx), -400);
     FeedLine(&ctx, "*OK?");
@@ -1869,6 +1904,187 @@ TEST(a_usb_cut_queues_its_error_whatever_the_tcp_slot_holds) {
     gStallBudget = SCPI_WRITE_MAX_RETRIES + 1000;
     FeedLine(&ctx, "*OK?");
     ASSERT_EQ(PopErr(&ctx), -400);
+}
+
+/* ---- #1689, PR #1715 audit r1 ------------------------------------------ */
+
+static void StallFrom(size_t at) {
+    gStallFrom = at;
+    gStallBudget = SCPI_WRITE_MAX_RETRIES + 1000;
+}
+static void Unstall(void) {
+    gStallFrom = SIZE_MAX;
+    gStallBudget = 0;
+}
+static void LogPushIds(int from, int to) {
+    for (int i = from; i < to; i++) {
+        char m[16];
+        int n = snprintf(m, sizeof m, "r%d\r\n", i);
+        LogRing_Push(&logBuffer.ring, m, (size_t) n);
+    }
+}
+static size_t AppendIds(char * out, size_t at, int from, int to) {
+    for (int i = from; i < to; i++) {
+        at += (size_t) sprintf(out + at, "r%d\r\n", i);
+    }
+    return at;
+}
+static int LogTailId(void) {
+    char buf[LOG_MESSAGE_SIZE];
+    uint32_t seq;
+    int id = -1;
+    if (LogRing_Peek(&logBuffer.ring, buf, sizeof buf, &seq)) {
+        sscanf(buf, "r%d", &id);
+    }
+    return id;
+}
+
+/* Finding 0: the cut write and every write after it report what they really
+ * sent, so LogMessageDump keeps each record that did not go out whole. Before
+ * the fix every write "succeeded" and the dump popped all 50. */
+TEST(a_cut_log_dump_keeps_every_record_it_did_not_send_whole) {
+    NEW_TEST_CONTEXT(ctx);
+    LogPushIds(0, 50);
+    StallFrom(42);                        /* r0..r9 (40 B), then "r1" of r10 */
+    FeedLine(&ctx, "TEST:LOG?");
+    ASSERT_EQ(logBuffer.ring.count, 40);  /* r10..r49 */
+    ASSERT_EQ(LogTailId(), 10);
+    ASSERT_EQ(gResetOneShots, 0);         /* an incomplete dump re-arms nothing */
+    ASSERT_EQ(PopErr(&ctx), -400);        /* the cut's one error, no -200 */
+    ASSERT_EQ(PopErr(&ctx), 0);
+
+    Unstall();
+    FeedLine(&ctx, "TEST:LOG?");
+    char want[CAPTURE_SIZE];
+    size_t at = AppendIds(want, 0, 0, 10);
+    at += (size_t) sprintf(want + at, "r1\r\n");   /* finding 1: line closed */
+    AppendIds(want, at, 10, 50);
+    ASSERT_CAPTURE_EQ(want);
+    ASSERT_EQ(logBuffer.ring.count, 0);
+    ASSERT_EQ(gResetOneShots, 1);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A unit after the cut in the same message: its dump sends nothing, keeps
+ * everything, and adds no error of its own. */
+TEST(a_log_dump_after_a_cut_unit_keeps_everything_quietly) {
+    NEW_TEST_CONTEXT(ctx);
+    LogPushIds(0, 5);
+    StallFrom(0);
+    FeedLine(&ctx, "*OK?;:TEST:LOG?");
+    ASSERT_EQ(logBuffer.ring.count, 5);
+    ASSERT_EQ(gTransportCalls, SCPI_WRITE_MAX_RETRIES);
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* Finding 1, coordinator's conditions: the catch-up never appears when the cut
+ * landed exactly on a line end -- between writes ... */
+TEST(a_cut_on_a_line_end_between_writes_adds_no_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    LogPushIds(0, 50);
+    StallFrom(40);                        /* r10 gets no byte at all */
+    FeedLine(&ctx, "TEST:LOG?");
+    ASSERT_EQ(logBuffer.ring.count, 40);
+    Unstall();
+    FeedLine(&ctx, "TEST:LOG?");
+    char want[CAPTURE_SIZE];
+    AppendIds(want, 0, 0, 50);
+    ASSERT_CAPTURE_EQ(want);
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... or inside one write, right after a line feed. */
+TEST(a_cut_on_a_line_end_inside_a_write_adds_no_terminator) {
+    NEW_TEST_CONTEXT(ctx);
+    LogRing_Push(&logBuffer.ring, "a\r\nb\r\n", 6);
+    StallFrom(3);
+    FeedLine(&ctx, "TEST:LOG?");
+    Unstall();
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("a\r\nOK\r\n");
+}
+
+/* The audit's repro: before the fix "1,OK\r\n"; here the fragment is ended
+ * ahead of the next reply, on USB and to the same TCP client. */
+TEST(a_cut_line_is_ended_before_the_same_clients_next_reply) {
+    NEW_TEST_CONTEXT(ctx);
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    Unstall();
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\nOK\r\n");
+    FeedLine(&ctx, "*OK?");               /* once only */
+    ASSERT_CAPTURE_EQ("OK\r\nOK\r\nOK\r\n");
+}
+
+TEST(a_tcp_cut_line_is_ended_for_the_same_connection) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    Unstall();
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\nOK\r\n");
+}
+
+/* The catch-up never reaches a different client: a new TCP connection ... */
+TEST(a_tcp_cut_line_is_not_ended_for_the_next_connection) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    Unstall();
+    CloseIssuerAndAcceptAnother();
+    gIssuerGen = gConnGen;                /* the new client sends */
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OKOK\r\n");
+    gConnGen = gIssuerGen = 7;            /* nor later, even to the old id */
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OKOK\r\nOK\r\n");
+}
+
+/* ... or a new USB host (UsbCdc.c calls this on a DTR open edge and on a new
+ * enumeration; the Makefile pins both calls). */
+TEST(a_forgotten_cut_line_is_not_ended) {
+    NEW_TEST_CONTEXT(ctx);
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    Unstall();
+    SCPI_ForgetCutLine(&ctx);
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OKOK\r\n");
+}
+
+/* A catch-up the link will not take is itself a cut: one budget, one -400,
+ * and the line is still owed its end. */
+TEST(a_catch_up_that_cannot_be_written_cuts_and_stays_owed) {
+    NEW_TEST_CONTEXT(ctx);
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?;*OK?");
+    gTransportCalls = 0;
+    FeedLine(&ctx, "*OK?");               /* still stalled */
+    ASSERT_EQ(gTransportCalls, SCPI_WRITE_MAX_RETRIES);
+    Unstall();
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\nOK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* Finding 2: owed separators on a stalled link cost ONE budget, not one each
+ * (three here, so three budgets before the fix). */
+TEST(owed_separators_on_a_stalled_link_cost_one_budget) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallFrom(0);
+    FeedLine(&ctx, "TEST:NOWRITE?;:TEST:NOWRITE?;:TEST:EMPTY?;*OK?");
+    ASSERT_CAPTURE_EQ("");
+    ASSERT_EQ(gTransportCalls, SCPI_WRITE_MAX_RETRIES);
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
 }
 
 /* Without an error the wire is unchanged: the end-of-message terminator and
@@ -2091,6 +2307,16 @@ int main(void) {
     RUN(an_issuer_that_disconnects_during_the_retries_leaves_no_error);
     RUN(a_new_client_accepted_during_the_retries_inherits_no_error);
     RUN(a_usb_cut_queues_its_error_whatever_the_tcp_slot_holds);
+    RUN(a_cut_log_dump_keeps_every_record_it_did_not_send_whole);
+    RUN(a_log_dump_after_a_cut_unit_keeps_everything_quietly);
+    RUN(a_cut_on_a_line_end_between_writes_adds_no_terminator);
+    RUN(a_cut_on_a_line_end_inside_a_write_adds_no_terminator);
+    RUN(a_cut_line_is_ended_before_the_same_clients_next_reply);
+    RUN(a_tcp_cut_line_is_ended_for_the_same_connection);
+    RUN(a_tcp_cut_line_is_not_ended_for_the_next_connection);
+    RUN(a_forgotten_cut_line_is_not_ended);
+    RUN(a_catch_up_that_cannot_be_written_cuts_and_stays_owed);
+    RUN(owed_separators_on_a_stalled_link_cost_one_budget);
     RUN(binary_reply_ending_in_lf_alone_keeps_one_terminator);
     RUN(binary_reply_ending_in_lf_then_query_keeps_its_separator);
     RUN(self_terminated_reply_alone_gets_one_line_ending);

@@ -66,7 +66,8 @@ typedef struct scpi_t scpi_t;
 typedef struct {
     size_t (*write)(scpi_t *context, const char *data, size_t len);
 } scpi_interface_t;
-struct scpi_t { scpi_interface_t *interface; };
+/* reply_cut: read by the spliced SCPI_ShortReplyResult (#1689); never set here. */
+struct scpi_t { scpi_interface_t *interface; bool reply_cut; };
 typedef scpi_result_t (*scpi_command_callback_t)(scpi_t *);
 typedef struct {
     const char *pattern;
@@ -173,7 +174,7 @@ static size_t model_write(scpi_t *context, const char *data, size_t len) {
 }
 
 static scpi_interface_t g_iface = { model_write };
-static scpi_t g_ctx = { &g_iface };
+static scpi_t g_ctx = { &g_iface, false };
 
 #include "gen_1689_help.h"   /* the real defines, asserts and three functions */
 

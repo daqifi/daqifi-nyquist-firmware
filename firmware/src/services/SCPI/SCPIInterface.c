@@ -849,6 +849,17 @@ static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
 }
 
 
+/* #1689 (PR #1715 audit r1, finding 0): what a callback returns when its
+ * reply may have come back short. A short reply is an error (SCPI_RES_ERR, and
+ * libscpi queues -200) -- unless it is the #1689 cut, which has already queued
+ * its one -400 for the message, or, for a TCP client that has left, has
+ * deliberately queued nothing (SCPI_ReplyCut). Used by every callback that
+ * turns a short write into an error: SYST:LOG?, SYSTem:INFo? text, HELP,
+ * SYST:LOG:CMDH? and both SYST:LOG:LEV writers. */
+static scpi_result_t SCPI_ShortReplyResult(const scpi_t * context, bool complete) {
+    return (complete || context->reply_cut) ? SCPI_RES_OK : SCPI_RES_ERR;
+}
+
 /* #947: total budget SCPI_SysInfoTextGet may spend INSIDE its hold of the
  * shared SCPI response buffer. See SysInfoText_Write below for the derivation
  * and for why a budget exists at all on top of the short-write check. */
@@ -1467,9 +1478,11 @@ static scpi_result_t SCPI_SysInfoTextGet(scpi_t * context) {
      * the hold it costs only this task's own time. */
 __stalled_exit:
     SCPI_ResponseBuf_Give();
-    SCPI_ExecutionError(context,
-            "SYSTem:INFo?: transport write stalled, reply truncated");
-    return SCPI_RES_ERR;
+    if (!context->reply_cut) {     /* #1689: a cut has reported itself */
+        SCPI_ExecutionError(context,
+                "SYSTem:INFo?: transport write stalled, reply truncated");
+    }
+    return SCPI_ShortReplyResult(context, false);
 }
 
 #undef SYSINFO_WRITE_OR_ABORT
@@ -1514,13 +1527,15 @@ static scpi_result_t SCPI_SysLogGet(scpi_t * context) {
     if (complete) {
         complete = LogMessageDump(context);
     }
-    if (!complete) {
+    /* #1689: a cut has queued its own -400 (or, for a departed TCP client,
+     * nothing); the records it did not send are still in the ring. */
+    if (!complete && !context->reply_cut) {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     }
     if (bracketed) {
         LogMessageDumpEnd();
     }
-    return complete ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, complete);
 }
 
 /**
@@ -1809,7 +1824,7 @@ static scpi_result_t SCPI_SysLogLevelGet(scpi_t * context) {
             /* Give FIRST, then report: libscpi pushes
              * SCPI_ERROR_EXECUTION_ERROR for a SCPI_RES_ERR return after the
              * callback returns, i.e. outside the hold. */
-            return SCPI_RES_ERR;
+            return SCPI_ShortReplyResult(context, false);
         }
     }
     return SCPI_RES_OK;
@@ -1862,7 +1877,7 @@ static scpi_result_t SCPI_SysLogLevelAllSet(scpi_t * context) {
         }
     }
     SCPI_ResponseBuf_Give();
-    return ok ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, ok);
 }
 
 /**
@@ -9328,7 +9343,7 @@ static scpi_result_t SCPI_GetCommandHistory(scpi_t * context) {
     }
 
     SCPI_ResponseBuf_Give();
-    return writeOk ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, writeOk);
 }
 
 // =============================================================================
@@ -12501,7 +12516,7 @@ scpi_result_t SCPI_Help(scpi_t* context) {
     }
 
     SCPI_ResponseBuf_Give();
-    return writeOk ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, writeOk);
 }
 
 #define SCPI_WRITE_MAX_RETRIES      200
@@ -12662,22 +12677,52 @@ static bool SCPI_ReplyIssuerLive(const scpi_t * context) {
            || wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());
 }
 
-static void SCPI_ReplyCut(scpi_t * context) {
+/* #1689: who the client is, for cut_line_conn (types.h): the TCP connection
+ * generation of the issuer, or 0 on USB, which has one host at a time (a new
+ * host opening the port calls SCPI_ForgetCutLine). */
+static unsigned int SCPI_ReplyClientId(const scpi_t * context) {
+    return wifi_tcp_server_ContextIsTcp(context)
+           ? (unsigned int) wifi_tcp_server_GetIssuerGeneration() : 0u;
+}
+
+/* #1689: whether the client a cut left an open line for is the one this write
+ * would reach: on TCP, the same connection, by generation, still current. */
+static bool SCPI_CutLineSameClient(const scpi_t * context) {
+    return !wifi_tcp_server_ContextIsTcp(context)
+           || ((SCPI_ReplyClientId(context) == context->cut_line_conn)
+               && wifi_tcp_server_ConnIsCurrent(context->cut_line_conn));
+}
+
+void SCPI_ForgetCutLine(scpi_t * context) {
+    context->cut_line_open = FALSE;
+}
+
+/* `lineOpen`: the wire line is left open by the bytes that did go out (PR
+ * #1715 audit r1, finding 1). Recorded only for a live issuer: a line left by a
+ * client that has gone is nobody's to close. */
+static void SCPI_ReplyCut(scpi_t * context, bool lineOpen) {
     context->reply_cut = TRUE;
+    context->cut_line_open = FALSE;
     if (!SCPI_ReplyIssuerLive(context)) {
         LOG_E("SCPI: reply cut after the TCP client left; no error queued");
         return;
     }
+    context->cut_line_open = lineOpen ? TRUE : FALSE;
+    context->cut_line_conn = SCPI_ReplyClientId(context);
     SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
 }
 
 size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                            ScpiFramingGateFn mayFrame,
                            const char * data, size_t len) {
-    /* #1689: the message's reply is already cut -- consumed, never queued
-     * (the #1385 swallow's convention), so no caller spends more time on it. */
+    /* #1689: the message's reply is already cut, so nothing more of it is
+     * sent -- and the write says so, 0 bytes, so a caller that acts on a short
+     * write keeps what it did not send (LogMessageDump leaves the record in
+     * the ring) rather than being told it went (PR #1715 audit r1, finding 0).
+     * Callers that turn a short write into an error skip it for a cut, which
+     * has queued its own (SCPI_ShortReplyResult). */
     if (context->reply_cut) {
-        return len;
+        return 0u;
     }
     const scpi_bool_t framing = context->framing_write || (len == 0u);
     bool counted = false;
@@ -12702,27 +12747,78 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
             context->owed_delimiters++;
         }
         SCPI_TrackLineOpen(context, data, len, owedNow);
+        /* #1689: a stream is armed on this transport, so samples follow on the
+         * wire; a terminator for a line cut before them would land after them
+         * as a stray line end, so it is not owed any more. */
+        context->cut_line_open = FALSE;
         return len;
     }
-    size_t delimiterWritten = 0u;
-    size_t delimiterWanted = 0u;   /* #1689: what the separators should have placed */
-    while (context->owed_delimiters > 0u) {
-        context->owed_delimiters--;
-        delimiterWanted += 1u;
-        delimiterWritten += SCPI_WriteWithRetry(writeFn, ";", 1);
+    /* #1689 (PR #1715 audit r1, finding 1): an earlier message's cut left
+     * this client's line open. Close it ahead of this message's first byte, or
+     * this reply is glued onto the fragment -- but only for the same client,
+     * and only when this write is about to put something on the wire. It is
+     * not counted as this message's output: it ends the old line. */
+    size_t catchUpWanted = 0u;
+    size_t catchUpWritten = 0u;
+    if (context->cut_line_open
+            && ((len > 0u) || (context->owed_delimiters > 0u)
+                || (SCPI_PendingDelimiterLen(context) > 0u))) {
+        context->cut_line_open = FALSE;
+        if (SCPI_CutLineSameClient(context)) {
+            catchUpWanted = sizeof(SCPI_LINE_ENDING) - 1u;
+            catchUpWritten = SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING,
+                                                 catchUpWanted);
+        }
     }
-    delimiterWanted += SCPI_PendingDelimiterLen(context);   /* before it clears */
-    delimiterWritten += SCPI_FlushPendingDelimiter(context, writeFn, len);
-    /* #1689: a separator that did not get through means the transport is
-     * stalled: cut here rather than spend a second budget on the payload. */
-    size_t written = (delimiterWritten < delimiterWanted)
-            ? 0u : SCPI_WriteWithRetry(writeFn, data, len);
+    /* #1689: stop at the first write that does not get through, so a stalled
+     * link costs the message ONE retry budget however many separators it owes
+     * (PR #1715 audit r1, finding 2). A separator that did not get through
+     * also cuts before the payload is offered. */
+    bool stalled = (catchUpWritten < catchUpWanted);
+    char wireTail = '\0';           /* last separator byte that went out */
+    size_t delimiterWritten = 0u;
+    while (!stalled && (context->owed_delimiters > 0u)) {
+        context->owed_delimiters--;
+        const size_t n = SCPI_WriteWithRetry(writeFn, ";", 1);
+        delimiterWritten += n;
+        if (n > 0u) {
+            wireTail = ';';
+        } else {
+            stalled = true;
+        }
+    }
+    if (!stalled) {
+        const size_t sepWanted = SCPI_PendingDelimiterLen(context);   /* before it clears */
+        const size_t sepWritten = SCPI_FlushPendingDelimiter(context, writeFn, len);
+        delimiterWritten += sepWritten;
+        if (sepWritten > 0u) {
+            /* SCPI_FlushPendingDelimiter writes ";" or SCPI_LINE_ENDING ";". */
+            wireTail = (sepWanted > 1u)
+                    ? (SCPI_LINE_ENDING ";")[sepWritten - 1u] : ';';
+        }
+        stalled = (sepWritten < sepWanted);
+    }
+    size_t written = stalled ? 0u : SCPI_WriteWithRetry(writeFn, data, len);
     if (counted) {
         Streaming_ExitGatedCommand();
     }
-    if ((delimiterWritten < delimiterWanted) || (written < len)) {
-        SCPI_ReplyCut(context);
-        return len;
+    if (stalled || (written < len)) {
+        /* Is the wire line left open? By the last byte that went out: this
+         * write's payload, else its last separator, else the catch-up (short
+         * = still open), else nothing of this write went out and the line is
+         * as the message left it. */
+        bool lineOpen;
+        if (written > 0u) {
+            lineOpen = (data[written - 1u] != '\n');
+        } else if (wireTail != '\0') {
+            lineOpen = (wireTail != '\n');
+        } else if (catchUpWanted > 0u) {
+            lineOpen = (catchUpWritten < catchUpWanted);
+        } else {
+            lineOpen = (context->line_open != FALSE);
+        }
+        SCPI_ReplyCut(context, lineOpen);
+        return written;
     }
     /* A separator that reached the wire has started this message's line as
      * surely as payload has, so it too obliges the message to close it: in
