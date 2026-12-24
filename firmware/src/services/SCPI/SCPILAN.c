@@ -111,7 +111,14 @@ static scpi_result_t SCPI_LANAddrSetImpl(scpi_t * context, wifi_manager_ipv4Addr
         return SCPI_RES_ERR;
     }
 
-    pIpAddress->Val = inet_addr(buffer);
+    /* The WINC inet_addr() answers 0 for text that is not an IPv4 address, and
+     * for "0.0.0.0", which stays legal. */
+    const uint32_t addr = inet_addr(buffer);
+    if (addr == 0 && strcmp(buffer, "0.0.0.0") != 0) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+    pIpAddress->Val = addr;
 
     return SCPI_RES_OK;
 }
