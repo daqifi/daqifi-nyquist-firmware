@@ -1294,13 +1294,18 @@ SDIDLE1279_DEFS := gen_1279_defs.h
 SDIDLE1279_SD_HDR := ../../firmware/src/services/sd_card_services/sd_card_manager.h
 SDIDLE1279_USB_HDR := ../../firmware/src/services/UsbCdc/UsbCdc.h
 SDIDLE1279_STREAM_HDR := ../../firmware/src/services/streaming.h
+# #1631: the SD-only ring sizing is spliced too, with the two real constants
+# it is checked against (the pool size and the boot sample-queue depth).
+SDIDLE1279_RING := gen_1631_ring.h
+SDIDLE1279_POOL_SRC := $(FW_UTIL)/StreamingBufferPool.c
+SDIDLE1279_AIN_HDR := ../../firmware/src/state/data/AInSample.h
 
 $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
                    check_1279_sd_idle_restore.py $(STREAMING_SRC) \
                    $(SCPISD_START_SRC) $(SD_BENCH_SRC) $(SDIDLE1279_SD_HDR) \
                    $(SDIDLE1279_USB_HDR) $(SDIDLE1279_STREAM_HDR) \
                    $(FW_UTIL)/StreamingBufferPool.h $(FW_UTIL)/CoherentPool.h \
-                   $(RECIPES)
+                   $(SDIDLE1279_POOL_SRC) $(SDIDLE1279_AIN_HDR) $(RECIPES)
 	@splice() { \
 	   sed -n "/^$$2(/,/^}/p" "$$1" | tr -d '\r' > "$$3"; \
 	   lines=`wc -l < "$$3" | tr -d ' '`; \
@@ -1312,15 +1317,18 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 	        echo "       without the #1279 fix SdIdleRestoreDue does not exist."; \
 	        rm -f "$$3"; return 1; }; \
 	 }; \
+	 splice $(STREAMING_SRC) "uint32_t Streaming_SdOnlyRingSize" $(SDIDLE1279_RING) || exit 1; \
 	 splice $(STREAMING_SRC) "void Streaming_ComputeAutoBuffers" $(SDIDLE1279_AUTOBUF) || exit 1; \
 	 splice $(SCPISD_START_SRC) "static bool SdIdleRestoreDue" $(SDIDLE1279_DUE) || exit 1
 	@{ grep -hE '^#define (SD_CARD_MANAGER_CONF_WBUFFER_SIZE|SD_CARD_MANAGER_MIN_WBUFFER_SIZE|SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE)[[:space:]]' $(SDIDLE1279_SD_HDR); \
 	   grep -hE '^#define USBCDC_DMA_WBUFFER_MIN[[:space:]]' $(SDIDLE1279_USB_HDR); \
-	   grep -hE '^#define WIFI_DMA_MIN[[:space:]]' $(SDIDLE1279_STREAM_HDR); } \
+	   grep -hE '^#define WIFI_DMA_MIN[[:space:]]' $(SDIDLE1279_STREAM_HDR); \
+	   grep -hE '^#define STATIC_POOL_SIZE[[:space:]]' $(SDIDLE1279_POOL_SRC); \
+	   grep -hE '^#define DEFAULT_AIN_SAMPLE_COUNT[[:space:]]' $(SDIDLE1279_AIN_HDR); } \
 	   | tr -d '\r' | sed 's://.*$$::' > $(SDIDLE1279_DEFS)
 	@n=`grep -c '^#define' $(SDIDLE1279_DEFS)`; \
-	 if [ "$$n" -ne 5 ]; then \
-	   echo "ERROR: #1279 -- expected 5 #defines in $(SDIDLE1279_DEFS), got $$n."; \
+	 if [ "$$n" -ne 7 ]; then \
+	   echo "ERROR: #1279 -- expected 7 #defines in $(SDIDLE1279_DEFS), got $$n."; \
 	   rm -f $(SDIDLE1279_DEFS); exit 1; \
 	 fi
 	@python3 check_1279_sd_idle_restore.py --self-test >/dev/null \
