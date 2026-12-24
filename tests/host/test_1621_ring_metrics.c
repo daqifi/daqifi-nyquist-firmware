@@ -25,7 +25,11 @@
  *     store -- the window a concurrent STATS:CLEar can hit;
  *   - adopting a reset keeps the waiting flag (the consumer adopts it after
  *     its extraction, so re-deriving it from the level would lose the wait),
- *     and keeps a stamp a racing note set after the reset.
+ *     and keeps a stamp a racing note set after the reset;
+ *   - while paused (SD:BENCHmark, fw#1643 r3) adds and drains store nothing,
+ *     so the last session's values survive; a reading begun before the
+ *     resume is discarded, and a sector still waiting at the resume is timed
+ *     from the resume. The real sd_card_manager_PauseRingMetrics is spliced.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -76,6 +80,7 @@ static void reset(TickType_t now) {
     gSdRingEpoch = 0u;
     gSdRingSeenEpoch = 0u;
     gSdRingResetTick = 0;
+    gSdRingPaused = false;
     g_tick_hook = 0;
     g_now = now;
     g_avail = 0;
@@ -234,6 +239,45 @@ TEST(a_wait_stamped_after_a_racing_reset_keeps_its_stamp) {
     ASSERT_EQ(g_critical, 0);
 }
 
+TEST(a_bench_while_paused_leaves_the_session_values) {
+    reset(0);
+    add_to(3000, 10);                      /* the session: fill 3000 */
+    drain_to(0, 40);                       /* a 30 ms gap */
+    g_now = 100;
+    sd_card_manager_PauseRingMetrics(true);    /* SD:BENCHmark claims */
+    add_to(RING, 110);                     /* the bench fills the ring */
+    drain_to(1024, 900);                   /* a long bench gap; a sector left */
+    drain_to(0, 1500);
+    ASSERT_EQ(gSdWriteMetrics.ringFillMaxBytes, 3000u);
+    ASSERT_EQ(gSdWriteMetrics.ringMinFreeBytes, RING - 3000u);
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 30u);
+    ASSERT_EQ(g_critical, 0);
+}
+
+static void resume_at_50(void) { g_now = 50; sd_card_manager_PauseRingMetrics(false); }
+
+TEST(a_reading_straddling_the_resume_is_discarded) {
+    reset(0);
+    sd_card_manager_PauseRingMetrics(true);
+    add_to(4096, 10);                      /* bench data: a sector waits */
+    g_now = 900;
+    g_avail = 0;
+    g_tick_hook = resume_at_50;            /* the resume lands mid-note */
+    sd_NoteRingDrained(true);              /* begun while paused */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 0u);
+    ASSERT_EQ(g_critical, 0);
+}
+
+TEST(a_sector_waiting_at_the_resume_waits_from_the_resume) {
+    reset(0);
+    sd_card_manager_PauseRingMetrics(true);
+    add_to(4096, 10);                      /* bench data waits from 10 */
+    g_now = 400;
+    sd_card_manager_PauseRingMetrics(false);
+    drain_to(0, 420);                      /* 20 ms after the resume, not 410 */
+    ASSERT_EQ(gSdWriteMetrics.ringDrainWaitMaxMs, 20u);
+}
+
 int main(void) {
     printf("test_1621_ring_metrics\n");
     RUN(high_water_and_its_free_space);
@@ -247,5 +291,8 @@ int main(void) {
     RUN(a_drain_wait_measured_before_a_reset_is_not_stored_after_it);
     RUN(a_fill_measured_before_a_reset_is_not_stored_after_it);
     RUN(a_wait_stamped_after_a_racing_reset_keeps_its_stamp);
+    RUN(a_bench_while_paused_leaves_the_session_values);
+    RUN(a_reading_straddling_the_resume_is_discarded);
+    RUN(a_sector_waiting_at_the_resume_waits_from_the_resume);
     return TEST_SUMMARY();
 }

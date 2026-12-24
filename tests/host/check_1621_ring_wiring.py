@@ -26,6 +26,14 @@ note deleted. This pins, in sd_card_manager.c (comments stripped):
      The reset's body (critical section only, no mutex) is re-checked by
      tools/lint/scpi_stream_gate.py's EXEMPT, since STATS:CLEar runs mid-stream.
 
+  B  SD:BENCHmark (SCPIStorageSD.c) is not a session, so it must not move the
+     last session's SD ring metrics (fw#1643 r3): exactly one
+     sd_card_manager_PauseRingMetrics(true), directly after its
+     `ownsBenchFlag = true;` claim, and exactly one (false), after
+     `__exit_point:` and inside `if (ownsBenchFlag)`, so every path out of an
+     owning call resumes and no non-owning call touches it;
+  SP both SD ring stores (fill high-water, drain gap) require !gSdRingPaused.
+
 #1641's USB write-ring low-water (UsbRingMinFreeBytes), in UsbCdc.c:
 
   UP the shared add body UsbCdc_AddToRing calls UsbCdc_NoteRingFree exactly
@@ -64,6 +72,8 @@ MGR = HERE / '../../firmware/src/services/sd_card_services/sd_card_manager.c'
 SCPI = HERE / '../../firmware/src/services/SCPI/SCPIInterface.c'
 USB = HERE / '../../firmware/src/services/UsbCdc/UsbCdc.c'
 STRM = HERE / '../../firmware/src/services/streaming.c'
+BENCH = HERE / '../../firmware/src/services/SCPI/SCPIStorageSD.c'
+BENCH_SIG = 'scpi_result_t SCPI_StorageSDBenchmark(scpi_t'
 ADD_SIG = 'static size_t UsbCdc_AddToRing('
 USB_TAKE = 'xSemaphoreTake(client->wMutex'
 USB_GIVE = 'xSemaphoreGive(client->wMutex)'
@@ -204,7 +214,41 @@ def check_usb(usb, s, strm=None):
     return errs
 
 
-def check(mgr, scpi, usb=None, strm=None):
+def check_bench(mgr, bench):
+    errs = []
+    m, b = strip_comments(mgr), strip_comments(bench)
+    # The DEFINITIONS (ending in `{`): the bare names also match the forward
+    # declarations, and body() would then read the next function.
+    for sig, cond in (('static void sd_NoteRingLevel(uint32_t used, uint32_t size) {',
+                       'ringFillMaxBytes'),
+                      ('static void sd_NoteRingDrained(bool record) {',
+                       'ringDrainWaitMaxMs')):
+        fn = body(m, sig) or ''
+        # The guard of the STORE: the last `if (...) {` before the assignment
+        # (the unlocked `if (x > max)` pre-check ahead of it needs neither).
+        at = fn.find('gSdWriteMetrics.' + cond + ' =')
+        guards = re.findall(r'if\s*\(([^{]*)\)\s*\{', fn[:at]) if at >= 0 else []
+        g = guards[-1] if guards else ''
+        if not ('!gSdRingPaused' in g and 'epoch == gSdRingEpoch' in g):
+            errs.append(f'SP: a {cond} store in {sig.split("(")[0].split()[-1]} '
+                        f'does not require the epoch and !gSdRingPaused')
+    fn = body(b, BENCH_SIG)
+    if fn is None:
+        return errs + ['B: SCPI_StorageSDBenchmark not found']
+    on = [x.start() for x in re.finditer(r'sd_card_manager_PauseRingMetrics\(\s*true\s*\);', fn)]
+    off = [x.start() for x in re.finditer(r'sd_card_manager_PauseRingMetrics\(\s*false\s*\);', fn)]
+    if len(on) != 1 or not re.search(r'ownsBenchFlag\s*=\s*true;\s*$', fn[:on[0]]):
+        errs.append('B: the bench must pause the SD ring metrics exactly once, '
+                    'directly after its ownsBenchFlag = true claim')
+    exit_at = fn.find('__exit_point:')
+    if len(off) != 1 or exit_at < 0 or off[0] < exit_at or \
+            not re.search(r'if\s*\(\s*ownsBenchFlag\s*\)\s*\{\s*$', fn[:off[0]]):
+        errs.append('B: the bench must resume the SD ring metrics exactly once, '
+                    'after __exit_point: and directly inside if (ownsBenchFlag)')
+    return errs
+
+
+def check(mgr, scpi, usb=None, strm=None, bench=None):
     errs = []
     m, s = strip_comments(mgr), strip_comments(scpi)
     drains = [x.start() for x in re.finditer(
@@ -278,11 +322,13 @@ def check(mgr, scpi, usb=None, strm=None):
                             f'session\'s PrepareStreamingBuffers')
     if usb is not None:
         errs += check_usb(usb, s, strm)
+    if bench is not None:
+        errs += check_bench(mgr, bench)
     return errs
 
 
-def self_test(mgr, scpi, usb, strm):
-    base = check(mgr, scpi, usb, strm)
+def self_test(mgr, scpi, usb, strm, bench):
+    base = check(mgr, scpi, usb, strm, bench)
     if base:
         print('self-test: the real tree does not pass:', base)
         return 1
@@ -359,6 +405,31 @@ def self_test(mgr, scpi, usb, strm):
                              'return UsbCdc_WriteToBuffer(NULL, buf, len);', 1)),
         ('UV2 a second, unmeasured stream path', 'strm',
          lambda t: t + '\nstatic size_t q(const char* b, size_t n) { return UsbCdc_WriteToBuffer(NULL, b, n); }\n'),
+        ('B1 the bench pause dropped', 'bench',
+         lambda t: _in_fn(t, BENCH_SIG, '    sd_card_manager_PauseRingMetrics(true);\n', '')),
+        ('B2 the bench resume dropped', 'bench',
+         lambda t: _in_fn(t, BENCH_SIG, '        sd_card_manager_PauseRingMetrics(false);', '')),
+        ('B3 the resume run by every call, owner or not', 'bench',
+         lambda t: _in_fn(_in_fn(t, BENCH_SIG, '        sd_card_manager_PauseRingMetrics(false);', ''),
+                          BENCH_SIG, '    if (ownsBenchFlag) {\n',
+                          '    sd_card_manager_PauseRingMetrics(false);\n    if (ownsBenchFlag) {\n')),
+        ('B4 the pause before the claim', 'bench',
+         lambda t: _in_fn(_in_fn(t, BENCH_SIG, '    sd_card_manager_PauseRingMetrics(true);\n', ''),
+                          BENCH_SIG, '    bool ownsBenchFlag = false;',
+                          '    sd_card_manager_PauseRingMetrics(true);\n    bool ownsBenchFlag = false;')),
+        ('B5 the resume before __exit_point (skipped by every goto)', 'bench',
+         lambda t: _in_fn(_in_fn(t, BENCH_SIG, '        sd_card_manager_PauseRingMetrics(false);', ''),
+                          BENCH_SIG, '__exit_point:',
+                          'if (ownsBenchFlag) { sd_card_manager_PauseRingMetrics(false); }\n__exit_point:')),
+        ('SP1 the fill store ignores the pause', 'mgr',
+         lambda t: t.replace('(epoch == gSdRingEpoch) && !gSdRingPaused\n'
+                             '                && (used > gSdWriteMetrics.ringFillMaxBytes)',
+                             '(epoch == gSdRingEpoch)\n'
+                             '                && (used > gSdWriteMetrics.ringFillMaxBytes)', 1)),
+        ('SP2 the drain-gap store ignores the pause', 'mgr',
+         lambda t: t.replace('(epoch == gSdRingEpoch) && !gSdRingPaused\n'
+                             '                    && (waitedMs', '(epoch == gSdRingEpoch)\n'
+                             '                    && (waitedMs', 1)),
         ('U7 the USB START reset dropped', 'scpi',
          lambda t: _in_fn(t, ARM_FNS[0], 'UsbCdc_ResetRingMetrics();', '')),
         ('U8 the USB CLEar reset dropped', 'scpi',
@@ -396,9 +467,10 @@ def self_test(mgr, scpi, usb, strm):
         s2 = mut(scpi) if which == 'scpi' else scpi
         u2 = mut(usb) if which == 'usb' else usb
         t2 = mut(strm) if which == 'strm' else strm
-        if (m2, s2, u2, t2) == (mgr, scpi, usb, strm):
+        b2 = mut(bench) if which == 'bench' else bench
+        if (m2, s2, u2, t2, b2) == (mgr, scpi, usb, strm, bench):
             bad.append(f'{name}: anchor not found')
-        elif not check(m2, s2, u2, t2):
+        elif not check(m2, s2, u2, t2, b2):
             bad.append(f'{name}: SURVIVED')
     for b in bad:
         print('  FAIL', b)
@@ -430,9 +502,10 @@ def main():
     scpi = SCPI.read_text(errors='replace').replace('\r\n', '\n')
     usb = USB.read_text(errors='replace').replace('\r\n', '\n')
     strm = STRM.read_text(errors='replace').replace('\r\n', '\n')
+    bench = BENCH.read_text(errors='replace').replace('\r\n', '\n')
     if '--self-test' in sys.argv[1:]:
-        sys.exit(self_test(mgr, scpi, usb, strm))
-    errs = check(mgr, scpi, usb, strm)
+        sys.exit(self_test(mgr, scpi, usb, strm, bench))
+    errs = check(mgr, scpi, usb, strm, bench)
     for e in errs:
         print('FAIL', e)
     if errs:

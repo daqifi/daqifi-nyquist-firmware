@@ -1343,19 +1343,26 @@ RINGMET1621_NOTE := gen_1621_note.h
 RINGMET1621_DEFS := gen_1621_defs.h
 RINGMET1621_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 RINGMET1621_SCPI := ../../firmware/src/services/SCPI/SCPIInterface.c
+# Every file check_1621_ring_wiring.py reads (fw#1643 r3): both rules that run
+# it depend on all of them, so an edit to any re-runs the check on an
+# incremental make, not only on a clean one.
+RINGMET1621_CHECKED := $(RINGMET1621_SRC) $(RINGMET1621_SCPI) \
+                       ../../firmware/src/services/UsbCdc/UsbCdc.c \
+                       ../../firmware/src/services/streaming.c \
+                       ../../firmware/src/services/SCPI/SCPIStorageSD.c
 
 $(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC) \
-                    check_1621_ring_wiring.py $(RINGMET1621_SCPI) $(RECIPES)
+                    check_1621_ring_wiring.py $(RINGMET1621_CHECKED) $(RECIPES)
 	@python3 check_1621_ring_wiring.py --self-test >/dev/null \
 	  || { python3 check_1621_ring_wiring.py --self-test; exit 1; }
 	@python3 check_1621_ring_wiring.py >/dev/null \
 	  || { python3 check_1621_ring_wiring.py; exit 1; }
 	@rm -f $(RINGMET1621_NOTE); \
-	 grep -E '^static (volatile uint32_t gSdRingEpoch|TickType_t gSdRingResetTick|uint32_t gSdRingSeenEpoch) ' \
+	 grep -E '^static (volatile uint32_t gSdRingEpoch|TickType_t gSdRingResetTick|uint32_t gSdRingSeenEpoch|volatile bool gSdRingPaused) ' \
 	   $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE); \
 	 n=`wc -l < $(RINGMET1621_NOTE) | tr -d ' '`; \
-	 if [ "$$n" -ne 3 ]; then \
-	   echo "ERROR: #1621 -- expected the 3 reset-epoch variables at column 0, got $$n."; \
+	 if [ "$$n" -ne 4 ]; then \
+	   echo "ERROR: #1621 -- expected the 4 reset-epoch and pause variables at column 0, got $$n."; \
 	   rm -f $(RINGMET1621_NOTE); exit 1; \
 	 fi; \
 	 for fn in "static uint32_t sd_RingSyncEpoch" "static void sd_NoteRingLevel" "static void sd_NoteRingDrained"; do \
@@ -1374,19 +1381,20 @@ $(RINGMET1621_BIN): test_1621_ring_metrics.c test_framework.h $(RINGMET1621_SRC)
 	   fi; \
 	   cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); \
 	 done; rm -f $(RINGMET1621_NOTE).tmp; \
-	 fn="void sd_card_manager_ResetRingMetrics"; \
-	 n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \
-	 if [ "$$n" -ne 1 ]; then \
-	   echo "ERROR: #1621 -- '$$fn' must appear once at column 0 in $(RINGMET1621_SRC), got $$n."; \
-	   rm -f $(RINGMET1621_NOTE); exit 1; \
-	 fi; \
-	 sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE).tmp; \
-	 lines=`wc -l < $(RINGMET1621_NOTE).tmp | tr -d ' '`; \
-	 if [ "$$lines" -lt 4 ] || [ "$$lines" -gt 30 ]; then \
-	   echo "ERROR: #1621 -- could not splice '$$fn': $$lines line(s)."; \
-	   rm -f $(RINGMET1621_NOTE) $(RINGMET1621_NOTE).tmp; exit 1; \
-	 fi; \
-	 cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); rm -f $(RINGMET1621_NOTE).tmp
+	 for fn in "void sd_card_manager_ResetRingMetrics" "void sd_card_manager_PauseRingMetrics"; do \
+	   n=`grep -c "^$$fn(" $(RINGMET1621_SRC)`; \
+	   if [ "$$n" -ne 1 ]; then \
+	     echo "ERROR: #1621 -- '$$fn' must appear once at column 0 in $(RINGMET1621_SRC), got $$n."; \
+	     rm -f $(RINGMET1621_NOTE); exit 1; \
+	   fi; \
+	   sed -n "/^$$fn(.*{\r*$$/,/^}/p" $(RINGMET1621_SRC) | tr -d '\r' > $(RINGMET1621_NOTE).tmp; \
+	   lines=`wc -l < $(RINGMET1621_NOTE).tmp | tr -d ' '`; \
+	   if [ "$$lines" -lt 4 ] || [ "$$lines" -gt 30 ]; then \
+	     echo "ERROR: #1621 -- could not splice '$$fn': $$lines line(s)."; \
+	     rm -f $(RINGMET1621_NOTE) $(RINGMET1621_NOTE).tmp; exit 1; \
+	   fi; \
+	   cat $(RINGMET1621_NOTE).tmp >> $(RINGMET1621_NOTE); \
+	 done; rm -f $(RINGMET1621_NOTE).tmp
 	@grep -hE '^#define SD_SECTOR_SIZE_BYTES[[:space:]]' $(RINGMET1621_SRC) \
 	   | tr -d '\r' | sed 's://.*$$::' > $(RINGMET1621_DEFS); \
 	 n=`grep -c '^#define' $(RINGMET1621_DEFS)`; \
@@ -1409,7 +1417,7 @@ USBLOW1641_GEN := gen_1641_usb_ring.h
 USBLOW1641_SRC := ../../firmware/src/services/UsbCdc/UsbCdc.c
 
 $(USBLOW1641_BIN): test_1641_usb_ring_lowwater.c test_framework.h $(USBLOW1641_SRC) \
-                   check_1621_ring_wiring.py $(RINGMET1621_SCPI) $(RECIPES)
+                   check_1621_ring_wiring.py $(RINGMET1621_CHECKED) $(RECIPES)
 	@python3 check_1621_ring_wiring.py >/dev/null \
 	  || { python3 check_1621_ring_wiring.py; exit 1; }
 	@rm -f $(USBLOW1641_GEN); \

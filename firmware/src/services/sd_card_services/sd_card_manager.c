@@ -10184,6 +10184,13 @@ static TickType_t gSdRingSectorSince = 0;
 static volatile uint32_t gSdRingEpoch = 0u;
 static TickType_t gSdRingResetTick = 0;
 static uint32_t gSdRingSeenEpoch = 0u;   /* under wMutex */
+/* fw#1643 r3: true while SD:BENCHmark runs. The bench writes and drains this
+ * ring like a stream but is not one, so its adds and drains must not move the
+ * finished session's metrics: nothing is stored while paused. Changed only
+ * with an epoch bump in the same critical section
+ * (sd_card_manager_PauseRingMetrics), so a reading that began before a pause
+ * or a resume is discarded too. */
+static volatile bool gSdRingPaused = false;
 
 /* Under wMutex: adopt a reset made since this side last looked. A reset does
  * not change the ring, so gSdRingSectorWaiting stays as the last add or drain
@@ -10217,7 +10224,8 @@ static void sd_NoteRingLevel(uint32_t used, uint32_t size) {
     /* Aligned 32-bit read; the critical section is taken only for a new max. */
     if (used > gSdWriteMetrics.ringFillMaxBytes) {
         taskENTER_CRITICAL();
-        if ((epoch == gSdRingEpoch) && (used > gSdWriteMetrics.ringFillMaxBytes)) {
+        if ((epoch == gSdRingEpoch) && !gSdRingPaused
+                && (used > gSdWriteMetrics.ringFillMaxBytes)) {
             gSdWriteMetrics.ringFillMaxBytes = used;
             gSdWriteMetrics.ringMinFreeBytes = (size > used) ? (size - used) : 0u;
         }
@@ -10239,7 +10247,8 @@ static void sd_NoteRingDrained(bool record) {
         uint32_t waitedMs = (uint32_t)pdTICKS_TO_MS(now - gSdRingSectorSince);
         if (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs) {
             taskENTER_CRITICAL();
-            if ((epoch == gSdRingEpoch) && (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs)) {
+            if ((epoch == gSdRingEpoch) && !gSdRingPaused
+                    && (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs)) {
                 gSdWriteMetrics.ringDrainWaitMaxMs = waitedMs;
             }
             taskEXIT_CRITICAL();
@@ -10290,6 +10299,18 @@ void sd_card_manager_ResetRingMetrics(void) {
     gSdWriteMetrics.ringFillMaxBytes = 0u;
     gSdWriteMetrics.ringMinFreeBytes = 0u;
     gSdWriteMetrics.ringDrainWaitMaxMs = 0u;
+    gSdRingResetTick = xTaskGetTickCount();
+    gSdRingEpoch++;
+    taskEXIT_CRITICAL();
+}
+
+void sd_card_manager_PauseRingMetrics(bool pause) {
+    /* fw#1643 r3: SD:BENCHmark brackets its run with this. A critical section
+     * only. The epoch bump discards a reading that straddles the pause or the
+     * resume; the stamp moves to now, so a sector still waiting at the resume
+     * is timed from the resume, never from bench data. */
+    taskENTER_CRITICAL();
+    gSdRingPaused = pause;
     gSdRingResetTick = xTaskGetTickCount();
     gSdRingEpoch++;
     taskEXIT_CRITICAL();

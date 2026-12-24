@@ -2719,6 +2719,10 @@ scpi_result_t SCPI_StorageSDBenchmark(scpi_t * context) {
         goto __exit_point;
     }
     ownsBenchFlag = true;
+    /* fw#1643 r3: the benchmark fills and drains the SD ring like a stream,
+     * but STR:STATS?'s SD ring fields describe the last SESSION: stop
+     * recording them until __exit_point resumes, on every path. */
+    sd_card_manager_PauseRingMetrics(true);
 
     /* #1279: measure the CARD, not the previous stream's partition. A WiFi or
      * USB stream leaves the SD circular at 4 KB and the SD DMA write buffer at
@@ -3922,6 +3926,7 @@ __exit_point:
      * unconditional clear would wipe the OTHER benchmark's in-progress flag —
      * turning the re-entrancy guard into a way to defeat itself. */
     if (ownsBenchFlag) {
+        sd_card_manager_PauseRingMetrics(false);   /* fw#1643 r3: paused at the claim */
         gSDBenchmarkResults.testInProgress = false;
     }
     return result;
