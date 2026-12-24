@@ -371,8 +371,14 @@ cat <<EOF
 ================================================================================
 Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
 
-  1. Ensure the release notes exist:
-       docs/release-notes/RELEASE_NOTES_v${VER}.md
+  1. Write out MAIN's copy of the notes, the final merged text (the copy in
+     this checkout of ${SRC_SHA} is an earlier draft), and confirm the hex is
+     the validated one: its sha256 must equal the "Published hex sha256" line
+     in those notes. If it does not, stop.
+       git fetch origin main
+       git show origin/main:docs/release-notes/RELEASE_NOTES_v${VER}.md > ../notes-v${VER}.md
+       grep -i 'published hex sha256' ../notes-v${VER}.md
+       sha256sum "${ASSET_HEX}"
 
   2. Publish (irreversible — review first). PICK ONE; they are not
      interchangeable, and the flags are what decide who gets this build:
@@ -381,14 +387,14 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
          (--target is the commit this hex was cut from, never a moved main):
        gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
          --title "v${VER} — <headline>" \\
-         --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md --latest \\
+         --notes-file ../notes-v${VER}.md --latest \\
          "${ASSET_HEX}" "${ASSET_ZIP}"
 
      (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
        gh release create v${VER} --repo daqifi/daqifi-nyquist-firmware --target ${SRC_SHA} \\
          --prerelease \\
          --title "v${VER} (pre-release) — <headline>" \\
-         --notes-file docs/release-notes/RELEASE_NOTES_v${VER}.md \\
+         --notes-file ../notes-v${VER}.md \\
          "${ASSET_HEX}" "${ASSET_ZIP}"
 
      Note --prerelease and --latest are mutually exclusive in intent: the

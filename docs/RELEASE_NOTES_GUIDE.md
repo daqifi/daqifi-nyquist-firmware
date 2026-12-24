@@ -40,8 +40,19 @@ record.
 
 ## The template
 
+The four header lines are required. The publish steps read **Release commit**
+and **Published hex sha256** by name: the first is where the tag goes, the
+second is the one hash the published `.hex` is checked against (the
+Validation section may hold several, for builds that were not published). A
+missing line stops the publish rather than letting it guess.
+
 ```markdown
 # vX.Y.Z - <SHORT THEME>
+
+**Release date:** not yet released.
+**Status:** Candidate; not yet tagged or published.
+**Release commit:** `<full SHA>`, the source of the attached `.hex`. The tag goes on this commit, not on the tip of `main`.
+**Published hex sha256:** `<sha256 of daqifi-nyquist-firmware-X.Y.Z.hex>`, the bootloader-linked build that is attached.
 
 ## Highlights
 
@@ -321,14 +332,13 @@ to need user input.
 
 Do not tag or zip by hand. Cut the release with `tools/release/cut_release.sh`
 from a clean checkout of the release commit, never a `main` that has moved past
-it, and check the `.hex` sha256 against `main`'s copy of the notes before publishing (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
+it, and check the `.hex` sha256 against the **Published hex sha256** line in `main`'s copy of the notes before publishing (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
 builds the bootloader-linked `.hex`, verifies its layout, packages
 `daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints a publish
-command to start from. Publish with `--target <full SHA of the commit the .hex
-was cut from>`, passed explicitly: never `HEAD`, `main` or a branch name, which
-can move. The printed command still names a branch and the in-tree draft of the
-notes, so replace its `--target` with the SHA and its `--notes-file` with
-`main`'s copy, written out first (`git show origin/main:docs/release-notes/RELEASE_NOTES_v<version>.md > ../notes-v<version>.md`). Never attach the hex in
+command. That command targets the full SHA of the commit the `.hex` was cut
+from, never `HEAD`, `main` or a branch name, which can move, and passes
+`main`'s copy of the notes as `--notes-file`, written out by the step it prints
+before it (`git show origin/main:docs/release-notes/RELEASE_NOTES_v<version>.md > ../notes-v<version>.md`). Never attach the hex in
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 
