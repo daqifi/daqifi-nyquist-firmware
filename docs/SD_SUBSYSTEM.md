@@ -114,11 +114,11 @@ While a card is mounted, the SD driver checks once a second that it is still the
 | `SdDetFails` | Polls that reported the card removed. Always the sum of the four below. |
 | `SdDetFailR1` | `R`: CMD10 answered with a nonzero R1. |
 | `SdDetFailNoReply` | `F`: CMD10 ran out of response tries: every R1 byte read was `0xFF`, so the card never answered. |
-| `SdDetFailCmd` | CMD10 did not complete. `X`: it failed before any R1 (a command transfer refused or failed, or an aborted transfer still pending). `T`: its R1 arrived, then a later transfer failed. `W`: a write was in doubt, so a resync ran in its place, and the resync failed. |
+| `SdDetFailCmd` | CMD10 did not complete. `X`: it failed before any R1 (a command transfer refused or failed, an aborted transfer still pending, or, rarely, a write-in-doubt resync that could not start its timer). `T`: its R1 arrived, then a later transfer failed. `W`: a write was in doubt, so a resync ran in its place, and the resync failed. |
 | `SdDetFailCid` | `C`: the CID read could not start, its transfer failed, or it did not match. |
 | `SdDetPollsAfterOther`, `SdDetFailsAfterOther` | Polls (and failed polls) whose first SD transfer followed another SPI client's transfer, in practice the WiFi module's. |
 | `SdDetPollsLastBit0`, `SdDetFailsLastBit0` | Polls (and failed polls) whose first SD transfer followed a transfer whose last byte ended in a 0 bit. A dummy read clocks `0xFF`. |
-| `SdDetPollsUncaptured` | Polls that failed before any transfer started, so they count in neither split (`X` after a refused submit or with an aborted transfer pending). 0 on a healthy unit. |
+| `SdDetPollsUncaptured` | Polls that failed before any transfer started, so they count in neither split (an `X` after a refused submit or with an aborted transfer pending, or a `W` whose first resync read was refused). 0 on a healthy unit. |
 | `SdCsTrailTimeouts` | The CS-release clock after an unlock timed out (#1262's counter, now visible). |
 | `SdDetLast` | The last 8 failed polls, oldest first, as `kind/R1` joined by `;`, with the kinds above. R1 is that command's own (`FF` for `F`, `00` for `C`), and `00` for `X` and `W`, which read none. Empty when none failed. |
 | `SdWrAbortR1` | The R1 of the last 8 writes the card refused with a nonzero R1 (`cause=r1`), oldest first, in hex joined by `;`. |

@@ -1011,7 +1011,8 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
      failCmd     'T'  its R1 arrived, but a later transfer (the 8 trailing
                       clocks) failed or was refused;
                  'X'  it failed before any R1: a command transfer refused or
-                      failed, or an aborted transfer still pending;
+                      failed, an aborted transfer still pending, or (rare) a
+                      write-in-doubt resync that could not start its timer;
                  'W'  a write was in doubt, so a resync ran in its place, and
                       the resync failed.
      failCid     'C'  R1 was 0x00 but the 16-byte CID read failed or did not
@@ -1022,7 +1023,8 @@ void DRV_SDSPI_GetAbortStats(SYS_MODULE_OBJ object, DRV_SDSPI_ABORT_STATS* stats
    when a write is in doubt): whether it followed a transfer of another client
    (pollsAfterOther), and whether that transfer's last byte ended in a 0 bit
    (pollsLastBit0). Polls with no handover record, because they failed before
-   any transfer started, are pollsUncaptured and are in neither split.
+   any transfer started ('X', or a 'W' whose first resync read was refused),
+   are pollsUncaptured and are in neither split.
    failsAfterOther and failsLastBit0 are the failed polls of each split.
 
    ring[] holds the last DRV_SDSPI_DETECT_RING_LEN failed polls, oldest first:

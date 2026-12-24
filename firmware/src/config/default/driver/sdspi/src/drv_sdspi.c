@@ -1119,7 +1119,8 @@ static void lDRV_SDSPI_DetectPollDone(DRV_SDSPI_OBJ* const dObj, uint8_t kind)
  * its place and failed; 'F' it ran out of NCR tries (every R1 byte was 0xFF:
  * the card never answered); 'T' its R1 arrived but a later transfer (the 8
  * trailing clocks) failed or was refused; 'X' it failed before any R1 (a
- * refused or failed command transfer, or an aborted transfer pending). Not
+ * refused or failed command transfer, an aborted transfer pending, or a
+ * resync whose timer could not start). Not
  * response1.byte, which nothing resets per command. */
 static uint8_t lDRV_SDSPI_DetectCmdErrorKind(const DRV_SDSPI_OBJ* const dObj)
 {
