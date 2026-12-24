@@ -99,6 +99,7 @@ ASSET_HEX="daqifi-nyquist-firmware-${VER}.hex"
 ASSET_ZIP="daqifi-nyquist-firmware-${VER}.zip"
 NOTES_PATH="docs/release-notes/RELEASE_NOTES_v${VER}.md"
 NOTES_LOCAL=".cut_release-notes-v${VER}.md"
+TITLE_LOCAL=".cut_release-title-v${VER}.txt"   # the release title, from the notes' first "# " heading
 # Written beside the assets at packaging, never uploaded: the commit and hex
 # digest of the cut that produced them, so an asset can never be credited to
 # a commit it was not built from (assets survive a checkout of another commit).
@@ -160,21 +161,27 @@ require_no_release() {
 # duplicated header never passes; echoes that line.
 notes_line() {
   local file="$1" name="$2" lines n
-  lines="$(grep -E "^[[:space:]]*[*][*]${name}:[*][*]" "$file" || true)"
+  # Any line containing the token counts, whatever precedes it (indent, a list
+  # marker, a blockquote, a non-breaking space), so no spelling of a second
+  # header can hide beside the one that is read.
+  lines="$(grep -F "**${name}:**" "$file" || true)"
   n="$(printf '%s' "$lines" | grep -c '' || true)"
-  [ "$n" = "1" ] || die "main's notes have ${n} '**${name}:**' lines; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
+  [ "$n" = "1" ] || die "main's notes have ${n} lines containing '**${name}:**'; exactly one is required (see docs/RELEASE_NOTES_GUIDE.md)."
+  case "$lines" in *'<!--'*) die "main's '**${name}:**' line is inside an HTML comment, so it would not be shown." ;; esac
   printf '%s\n' "$lines"
 }
-# The value of a header that names a hash: the one run of exactly N hex digits
-# on its line (40 for a commit, 64 for a sha256), quoted or not, either case.
-# Every such run counts, so a superseded value kept beside its replacement is
-# refused however either is written; shorter runs ("ea" in "Release") are prose.
+# The value of a header that names a hash: after the label, the line may hold
+# exactly one run of 4+ hex digits, quoted or not, either case, and it must be
+# the full N (40 for a commit, 64 for a sha256). So a superseded value beside
+# its replacement is refused however either is written or abbreviated; shorter
+# runs ("ed" in "attached") are prose.
 notes_hash() {
   local line vals n
   line="$(notes_line "$1" "$2")"
-  vals="$(printf '%s\n' "$line" | grep -oiE '[0-9a-f]+' | awk 'length($0) >= 7' | tr 'A-F' 'a-f' || true)"
+  line="${line#*"**$2:**"}"
+  vals="$(printf '%s\n' "$line" | grep -oiE '[0-9a-f]+' | awk 'length($0) >= 4' | tr 'A-F' 'a-f' || true)"
   n="$(printf '%s' "$vals" | grep -c '' || true)"
-  [ "$n" = "1" ] && [ "${#vals}" -eq "$3" ] || die "main's '**$2:**' line must hold exactly one value of $3 hex digits; it has ${n}: ${line}"
+  [ "$n" = "1" ] && [ "${#vals}" -eq "$3" ] || die "main's '**$2:**' line must hold exactly one hex value, of $3 digits, and no other run of 4+ hex digits; it has ${n}:${line}"
   printf '%s\n' "$vals"
 }
 
@@ -206,8 +213,22 @@ if [ "$VERIFY_MODE" -eq 1 ]; then
   NOTES_OUT="${REPO}/${NOTES_LOCAL}"
   gh_api -H "Accept: application/vnd.github.raw" "repos/${REPO_SLUG}/contents/${NOTES_PATH}?ref=${MAIN_SHA}" >| "$NOTES_OUT" \
     || die "could not read ${NOTES_PATH} at main (${MAIN_SHA}) in ${REPO_SLUG}."
-  notes_line "$NOTES_OUT" "Release date" >/dev/null
-  notes_line "$NOTES_OUT" "Status" >/dev/null
+  # The notes are published verbatim, so the template's candidate wording on
+  # these two lines would become the public release's own description.
+  # Assigned first, so a missing or duplicate line stops here: a die inside a
+  # pipeline would only end that pipeline's subshell.
+  N_DATE="$(notes_line "$NOTES_OUT" "Release date")"
+  N_STATUS="$(notes_line "$NOTES_OUT" "Status")"
+  printf '%s\n' "$N_DATE" | grep -qi 'not yet' \
+    && die "main's '**Release date:**' line still says the release is not out (the template's text). Set the date in the post-cut notes PR before publishing."
+  printf '%s\n' "$N_STATUS" | grep -qiE 'not yet|Candidate;' \
+    && die "main's '**Status:**' line still holds the template's candidate text. Set the published status in the post-cut notes PR before publishing."
+  # The release title is the notes' first "# " heading, never a placeholder.
+  TITLE="$(grep -m1 '^# ' "$NOTES_OUT" | sed 's/^# *//; s/[[:space:]]*$//' || true)"
+  [ -n "$TITLE" ] || die "main's notes have no '# ' heading to take the release title from."
+  case "$TITLE" in *'<'*'>'*) die "main's notes heading still holds a template placeholder: ${TITLE}" ;; esac
+  case "$TITLE" in *"v${VER}"*) ;; *) die "main's notes heading does not name v${VER}: ${TITLE}" ;; esac
+  printf '%s' "$TITLE" >| "${REPO}/${TITLE_LOCAL}" || die "could not write ${TITLE_LOCAL}."
   N_SHA="$(notes_hash "$NOTES_OUT" "Release commit" 40)"
   N_HEX="$(notes_hash "$NOTES_OUT" "Published hex sha256" 64)"
   [ "$N_SHA" = "$VERIFY_SHA" ] || die "main's notes name Release commit '${N_SHA}', not ${VERIFY_SHA}: this is not the cut they release."
@@ -598,7 +619,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
        && gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
             -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} >/dev/null \\
        && gh release create v${VER} --repo ${GH_REPO} --verify-tag --target ${SRC_SHA} \\
-            --title "v${VER} — <headline>" \\
+            --title "\$(cat ${TITLE_LOCAL})" \\
             --notes-file ${NOTES_LOCAL} --latest \\
             "${ASSET_HEX}" "${ASSET_ZIP}" \\
        && t="\$(gh api --hostname github.com repos/${REPO_SLUG}/git/ref/tags/v${VER} --jq .object.sha)" \\
@@ -611,7 +632,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
             -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} >/dev/null \\
        && gh release create v${VER} --repo ${GH_REPO} --verify-tag --target ${SRC_SHA} \\
             --prerelease \\
-            --title "v${VER} (pre-release) — <headline>" \\
+            --title "\$(cat ${TITLE_LOCAL})" \\
             --notes-file ${NOTES_LOCAL} \\
             "${ASSET_HEX}" "${ASSET_ZIP}" \\
        && t="\$(gh api --hostname github.com repos/${REPO_SLUG}/git/ref/tags/v${VER} --jq .object.sha)" \\

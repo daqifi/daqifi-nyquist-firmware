@@ -46,6 +46,20 @@ second is the one hash the published `.hex` is checked against (the
 Validation section may hold several, for builds that were not published). A
 missing line stops the publish rather than letting it guess.
 
+The notes on `main` are published verbatim, and their first `# ` heading
+becomes the release title. So the post-cut notes PR, the one that fills in
+**Release commit** and **Published hex sha256** after the cut, also sets
+**Release date** to the publish date and **Status** to the published state,
+and makes sure the heading names the version with no `<...>` placeholder left.
+`--verify-publish` refuses the template's text on those two lines and a
+placeholder in the heading.
+
+Each header name must appear on exactly one line: any line containing
+`**Name:**` counts, wherever it sits. After its label, a hash line holds one
+hex value and no other run of four or more hex digits, so do not keep a
+superseded SHA or digest on the same line, not even abbreviated; record
+history in the Validation section instead.
+
 ```markdown
 # vX.Y.Z - <SHORT THEME>
 
