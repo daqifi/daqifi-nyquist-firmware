@@ -49,6 +49,12 @@ extern "C" {
  * (which gives the ring the pool memory the sample queue cannot use) and for
  * SYSTem:MEMory:SD:BUFfer. 128 KB rides out ~0.9 s of card stall at 144 KB/s. */
 #define STREAMING_SD_CIRCULAR_MAX   (128U * 1024U)
+/* #1631/#113: the card pause, in ms, that the SD-only auto ring is designed
+ * to ride out at every SD cap. Not read by the firmware: it is the stated
+ * target that tests/host/test_1279_sd_idle_buffer_restore.c checks every
+ * SD-only cap against (16-channel CSV is a recorded shortfall there), and the
+ * bound #113 designs to. One constant, so the two cannot drift apart. */
+#define STREAMING_SD_DESIGN_PAUSE_MS 250U
 
 /** Active-interface defaults used by Streaming_ComputeAutoBuffers */
 #define STREAMING_USB_DEFAULT       (64U * 1024U)  /* USB circular when active */

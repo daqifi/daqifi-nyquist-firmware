@@ -207,16 +207,17 @@ TEST(each_buffer_alone_triggers) {
  * Element sizes from the device (#1631): 28 B at 5 channels, 72 B at 16. */
 #define ELEM_5CH  28u
 #define ELEM_16CH 72u
+#define ELEM_16CH_DIO 76u   /* 16 channels + the #1570 digital slot */
 
-typedef struct { uint32_t usb, wifi, sdCirc, enc, poolCount; } AutoLayout;
+typedef struct { uint32_t usb, wifi, sdCirc, sdDma, enc, poolCount; } AutoLayout;
 
 static AutoLayout auto_layout(StreamingInterface iface, size_t elem) {
-    uint32_t sdDma, usbDma, wifiDma;
+    uint32_t usbDma, wifiDma;
     AutoLayout l;
     g_sc.ActiveInterface = iface;
     g_sd.enable = true;
     strcpy(g_sd.file, "log.bin");
-    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &sdDma, &usbDma,
+    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &l.sdDma, &usbDma,
                                  &wifiDma, &l.enc, elem, &l.poolCount);
     return l;
 }
@@ -306,6 +307,93 @@ TEST(usb_plus_sd_keeps_the_fixed_ring) {
     ASSERT_EQ(l.sdCirc, SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
 }
 
+TEST(sd_only_ring_with_the_digital_port_keeps_every_queue_slot) {
+    /* #1570 (fw#1665): with the digital port on, each set carries one more
+     * 4-byte slot (AInSampleList_StreamElementSize), so 16 channels cost 76 B
+     * a set. The ring must shrink to keep all 1100 slots, not take them. */
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    AutoLayout d = auto_layout(StreamingInterface_SD, ELEM_16CH_DIO);
+    AutoLayout m = auto_layout(StreamingInterface_SD, ELEM_16CH);
+    ASSERT_TRUE(d.sdCirc < m.sdCirc);
+    ASSERT_TRUE(d.sdCirc > SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE);
+    ASSERT_TRUE(slots_left(d, ELEM_16CH_DIO) >= DEFAULT_AIN_SAMPLE_COUNT);
+    AutoLayout bigger = d;
+    bigger.sdCirc += 512u;
+    ASSERT_TRUE(slots_left(bigger, ELEM_16CH_DIO) < DEFAULT_AIN_SAMPLE_COUNT);
+}
+
+/* ---- #1631: the pause each SD-only cap rides out, against the design pause ----
+ *
+ * Model (#1621 design note, 2026-12-23): during a card write new data lands
+ * only in the ring; the session's encoder discards a packet when the ring is
+ * full (streaming.c, "SD output skipped") rather than leaving samples queued,
+ * so neither the sample queue nor the encoder buffer holds a pause. The data
+ * in the SD DMA write buffer is the write that is stalling, so it is not
+ * extra room either. What a pause can fill is the ring's free space when it
+ * starts, and one extraction frees at most min(ring, SD DMA buffer), whole
+ * sectors (sd_card_manager.c's write loop). So:
+ *
+ *     pause ridden out = min(ring, sdDma rounded down to 512) / byte rate
+ *
+ * BYTE RATES ARE MEASURED, NOT MODELLED: the tree's caps are Hz curves with no
+ * bytes-per-row term, so there is no in-tree model to reuse. Each rate is
+ * SdBytesWritten / 120 s at the v3.10.0 SD-only cap, 120 s trials, precision
+ * 4, OBD on, real ADC, one board and one 256 GB card (2026-12-24, in
+ * fw#1636). SdBytesWritten counts SECTORS x 512, partial sectors rewritten
+ * included, so it is at or above the real ring fill rate: the times below err
+ * short. Not covered: JSON (no SD-only cap measurement), sessions with the
+ * digital port on, NQ2/NQ3, and a later cap change: a raised cap leaves this
+ * table stale until it is re-measured. */
+typedef struct {
+    const char* cell;
+    size_t elem;          /* AInSampleList_StreamElementSize(ch, false) */
+    uint32_t capHz;       /* the v3.10.0 cap the rate was measured at */
+    uint32_t bytesPerSec; /* measured, see above */
+} SdCapCell;
+
+static const SdCapCell kSdOnlyCaps[] = {
+    { "pb1",   8u + 4u * 1u,  6061u,  78628u },
+    { "pb5",   8u + 4u * 5u,  5081u, 114115u },
+    { "pb10",  8u + 4u * 10u, 4547u, 153050u },
+    { "pb16",  8u + 4u * 16u, 3518u, 167153u },
+    { "csv1",  8u + 4u * 1u,  6919u, 141279u },
+    { "csv5",  8u + 4u * 5u,  2117u, 222414u },
+    { "csv10", 8u + 4u * 10u, 1636u, 333603u },
+    { "csv16", 8u + 4u * 16u, 1285u, 410080u },
+};
+
+/* The one cell the pool cannot bring to the design pause: 16-channel CSV at
+ * its cap. Recorded EXACTLY, so a change either way fails here and has to be
+ * looked at. Kept as a known limit, not answered by cutting the cap: the
+ * measured card pauses top out near 107 ms (fw#1636), and the bench decides. */
+#define CSV16_KNOWN_STALL_BUF   88576u
+#define CSV16_KNOWN_PAUSE_MS    215u
+
+TEST(every_sd_only_cap_rides_out_the_design_pause) {
+    g_queueCap = DEFAULT_AIN_SAMPLE_COUNT;
+    printf("    cell   ring    sdDma   stallBuf  B/s     pause_ms  (design %u ms)\n",
+           (unsigned)STREAMING_SD_DESIGN_PAUSE_MS);
+    for (size_t i = 0; i < sizeof(kSdOnlyCaps) / sizeof(kSdOnlyCaps[0]); i++) {
+        const SdCapCell* c = &kSdOnlyCaps[i];
+        AutoLayout l = auto_layout(StreamingInterface_SD, c->elem);
+        uint32_t dmaSectors = l.sdDma & ~511u;
+        uint32_t stallBuf = (l.sdCirc < dmaSectors) ? l.sdCirc : dmaSectors;
+        uint32_t pauseMs = (uint32_t)(((uint64_t)stallBuf * 1000u) / c->bytesPerSec);
+        bool known = (strcmp(c->cell, "csv16") == 0);
+        printf("    %-6s %-7u %-7u %-9u %-7u %-9u%s\n", c->cell,
+               (unsigned)l.sdCirc, (unsigned)l.sdDma, (unsigned)stallBuf,
+               (unsigned)c->bytesPerSec, (unsigned)pauseMs,
+               known ? "  KNOWN LIMIT: short of the design pause" : "");
+        if (known) {
+            ASSERT_EQ(stallBuf, CSV16_KNOWN_STALL_BUF);
+            ASSERT_EQ(pauseMs, CSV16_KNOWN_PAUSE_MS);
+            ASSERT_TRUE(pauseMs < STREAMING_SD_DESIGN_PAUSE_MS);
+        } else {
+            ASSERT_TRUE(pauseMs >= STREAMING_SD_DESIGN_PAUSE_MS);
+        }
+    }
+}
+
 TEST(ring_size_rounds_to_sectors_and_clamps) {
     /* 50,000 B idle -> 49,664 (97 sectors). */
     ASSERT_EQ(Streaming_SdOnlyRingSize(100003u, 50000u, 0u, 0u), 49664u);
@@ -330,6 +418,8 @@ int main(void) {
     RUN(sd_only_carves_exactly_the_queue);
     RUN(unknown_element_size_sizes_for_16_channels);
     RUN(usb_plus_sd_keeps_the_fixed_ring);
+    RUN(sd_only_ring_with_the_digital_port_keeps_every_queue_slot);
+    RUN(every_sd_only_cap_rides_out_the_design_pause);
     RUN(ring_size_rounds_to_sectors_and_clamps);
     return TEST_SUMMARY();
 }
