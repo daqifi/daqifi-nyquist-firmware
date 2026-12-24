@@ -297,7 +297,7 @@ STATus:PRESet                    # Reset enable masks to default
 | 4   | 16    | Measuring | Streaming/measuring is active |
 | 10  | 1024  | SD Logging | SD card logging is active |
 
-Set on `StartStreamData`, cleared on `StopStreamData`.
+Set on `StartStreamData`, cleared on `StopStreamData`. When the firmware ends the stream itself (QUES bit 12), `STATus:OPERation:CONDition?` reads them as cleared too.
 
 **QUEStionable Condition Register Bits:**
 | Bit | Value | Name | Description |

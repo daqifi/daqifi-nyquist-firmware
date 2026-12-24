@@ -2731,6 +2731,17 @@ check-1650-autostop-sd-teardown: check_1650_autostop_sd_teardown.py check_1425_u
 	  || { python3 check_1650_autostop_sd_teardown.py --self-test $(S1650); exit 1; }
 	@python3 check_1650_autostop_sd_teardown.py $(S1650)
 
+# The same auto-stop left STATus:OPERation bit 4 (measuring) set until a STOP.
+OPERMEAS_SRC = ../../firmware/src
+.PHONY: check-autostop-oper-measuring
+check-autostop-oper-measuring: check_autostop_oper_measuring.py check_1425_usb_never_blocks_sd.py \
+                               $(OPERMEAS_SRC)/services/streaming.c \
+                               $(OPERMEAS_SRC)/services/SCPI/SCPIInterface.c \
+                               $(OPERMEAS_SRC)/libraries/scpi/libscpi/src/ieee488.c $(RECIPES)
+	@CC="$(CC)" python3 check_autostop_oper_measuring.py --self-test $(OPERMEAS_SRC) >/dev/null \
+	  || { CC="$(CC)" python3 check_autostop_oper_measuring.py --self-test $(OPERMEAS_SRC); exit 1; }
+	@CC="$(CC)" python3 check_autostop_oper_measuring.py $(OPERMEAS_SRC)
+
 # #1492: a FINd? sweep issued over TCP stays its issuer's -- the stream is
 # bound to the issuer's connection, the sweep ends once it leaves or its link
 # stops confirming, and no
@@ -10100,7 +10111,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-autostop-oper-measuring check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
