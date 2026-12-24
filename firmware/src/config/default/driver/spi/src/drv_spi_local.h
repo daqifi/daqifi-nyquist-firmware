@@ -245,6 +245,11 @@ typedef struct
      * decide whether or not to update the client specific SPI parameters. */
     DRV_HANDLE                      lastClientHandle;
 
+    /* DAQiFi addition (#1657): the last byte the most recently started transfer
+     * clocks out on MOSI (0xFF for the driver's dummy fill). Written where a
+     * transfer starts, which can be the completion ISR. */
+    volatile uint8_t                lastTxByte;
+
     /* Transmit DMA Channel */
     SYS_DMA_CHANNEL                 txDMAChannel;
 
@@ -341,6 +346,16 @@ typedef struct DRV_SPI_CLIENT_OBJ_T
     /* #1255: while true, a completed transfer of this client leaves its chip
      * select asserted; DRV_SPI_ChipSelectHold(false) raises it. */
     volatile bool                   holdCs;   /* read by the completion ISR */
+
+    /* DAQiFi addition (#1657): DRV_SPI_HandoverArm/Get. While handoverArm is
+     * set, the next transfer of this client to START records who started the
+     * transfer before it (handoverPrevOther) and that transfer's last MOSI
+     * byte (handoverPrevLastTx), then sets handoverValid. Written at transfer
+     * start, which can be the completion ISR; read in task context. */
+    volatile bool                   handoverArm;
+    volatile bool                   handoverValid;
+    volatile bool                   handoverPrevOther;
+    volatile uint8_t                handoverPrevLastTx;
 
     /* Client handle assigned to this client object when it was opened */
     DRV_HANDLE                      clientHandle;

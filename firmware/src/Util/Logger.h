@@ -255,7 +255,7 @@ extern "C" {
         LOG_SESSION_STREAM_STARTED,        /**< streaming.c: "Streaming started" info */
         LOG_SESSION_AD7609_BUSY,           /**< AD7609.c: conversion busy, skipping */
         LOG_SESSION_NANOPB_FAIL,           /**< NanoPB_Encoder.c: streaming encode failure */
-        LOG_SESSION_DIO_DROP,              /**< DIO.c: DIO queue full (#296) */
+        LOG_SESSION_DIO_DROP,              /**< retired by #1570 (no DIO queue left to fill, was #296); kept so the bits after it keep their numbers */
         LOG_SESSION_EOS_OVERRUN,           /**< ADC.c: EOS result register overrun (#295) */
         LOG_SESSION_ENCODER_SAMPLE_LOSS,   /**< streaming.c: samples an encoder consumed and destroyed (#970, was #297) */
         LOG_SESSION_VALUES_AT_ENCODE,      /**< NanoPB_Encoder.c: Values[0] at encoder read */

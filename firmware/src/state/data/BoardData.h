@@ -69,8 +69,6 @@ extern "C" {
         int InISR;
         //! The latest DIO sample
         DIOSample DIOLatest;
-        //! Collected DIO samples
-        DIOSampleList DIOSamples;
         //! The current state of the module
         AInModDataArray AInState;
         //! The latest AIn samples

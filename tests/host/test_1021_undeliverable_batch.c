@@ -38,7 +38,7 @@
 typedef uint32_t TickType_t;
 typedef struct { bool IsEnabled; StreamingInterface ActiveInterface; int Encoding; }
         StreamingRuntimeConfig;
-typedef struct { int DIOSamples; } tBoardData;
+typedef struct { int unused; } tBoardData;
 typedef struct { uint32_t Size; uint32_t Data[8]; } NanopbFlagsArray;
 enum { Streaming_ProtoBuffer, Streaming_Json };
 enum { DaqifiOutMessage_msg_time_stamp_tag, DaqifiOutMessage_analog_in_data_tag,
@@ -118,7 +118,14 @@ static bool     gStopInEncoder;
 static uint32_t gPackSize, gPackLeft;
 static size_t   gMaxRoom;
 static bool AInSampleList_IsEmpty(void)        { return gNext >= gMsgs && gPackLeft == 0; }
-static bool DIOSampleList_IsEmpty(int *unused) { (void)unused; return true; }
+/* #1570: the digital sample rides in the set; the tag choice is all this
+ * loop does with the flag, and the batching under test does not depend on it. */
+/* streaming.c: does this session stream the digital port (frozen at START).
+ * Streaming_DioInSet is the session's frozen set layout (#1570), which in the
+ * firmware is set from this same frozen enable, so the stub reads it: a test
+ * that turns the port on must actually reach the code under the flag. */
+static bool gChannelMappingDio;
+static bool Streaming_DioInSet(void)           { return gChannelMappingDio; }
 static size_t encode(uint8_t *out, size_t room)
 {
     if (room > gMaxRoom) gMaxRoom = room;
@@ -142,8 +149,6 @@ static size_t encode(uint8_t *out, size_t room)
 #define Nanopb_EncodeStreamingFast(d, f, out, room) encode(out, room)
 static bool gCsv;
 static bool Streaming_EncodingIsCsv(int e)     { (void)e; return gCsv; }
-/* streaming.c: does this session stream the digital port (frozen at START) */
-static bool gChannelMappingDio;
 
 /* ---- the rest ------------------------------------------------------------- */
 static uint32_t gLogged[LOG_BITS], gTimeoutLogs;
@@ -527,11 +532,12 @@ TEST(json_and_csv_are_not_bounded_and_stay_open_on_1568)
     }
 }
 
-/* #1567: the fast path pairs each digital sample by stamp, so a session
- * streaming the digital port is bounded like any other (fw#1573 excluded it
- * while pairing was positional). This is fw#1571 audit r2's case: an 80-tick
- * paired backlog of 1,520 B on a 1,400 B WiFi ring, once refused whole. */
-TEST(a_session_streaming_the_digital_port_is_bounded_once_pairing_is_by_stamp)
+/* #1570: each tick's digital value rides in its set, so a session streaming
+ * the digital port is bounded like any other: a backlog split over several
+ * calls splits between whole sets (fw#1573 excluded such sessions while
+ * pairing was positional). This is fw#1571 audit r2's case: an 80-tick
+ * backlog of 1,520 B on a 1,400 B WiFi ring, once refused whole. */
+TEST(a_session_streaming_the_digital_port_is_bounded)
 {
     size_t first, second;
     arrange(StreamingInterface_WiFi);
@@ -658,7 +664,7 @@ int main(void)
     printf("\n== #1568: the protobuf encode is bounded by the smallest ring ==\n");
     RUN(a_protobuf_backlog_larger_than_the_ring_is_bounded_not_dropped);
     RUN(json_and_csv_are_not_bounded_and_stay_open_on_1568);
-    RUN(a_session_streaming_the_digital_port_is_bounded_once_pairing_is_by_stamp);
+    RUN(a_session_streaming_the_digital_port_is_bounded);
     RUN(a_ring_below_the_1024_floor_is_not_used_as_the_bound);
     RUN(a_ring_larger_than_the_encoder_buffer_never_widens_the_room);
     RUN(a_session_writing_sd_is_not_bounded_and_keeps_main_behaviour);

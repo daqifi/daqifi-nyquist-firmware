@@ -303,10 +303,18 @@ static size_t tryWriteRow(
     AInPublicSampleList_t *ainPeek = NULL;
     *hadAIN = AInSampleList_PeekFront(&ainPeek);
 
+    /* #1570: the tick's digital sample rides in its set (the producer wrote
+     * it there before queueing the set), so a row always carries its own
+     * tick's digital value and there is nothing to pair or to drop. */
     DIOSample dioPeek = {0};
-    *hadDIO = DIOSampleList_PeekFront(&state->DIOSamples, &dioPeek);
+    *hadDIO = *hadAIN && ainPeek != NULL && dioEnabled && Streaming_DioInSet();
+    if (*hadDIO) {
+        const uint32_t slot = *AInSample_DioSlot(ainPeek);
+        dioPeek.Timestamp = ainPeek->Timestamp;
+        dioPeek.Values = AInSample_DioValues(slot);   /* the row prints no mask */
+    }
 
-    if (!*hadAIN && !*hadDIO) {
+    if (!*hadAIN) {
         return 0;
     }
 
@@ -726,12 +734,8 @@ size_t csv_Encode(
                         evictedSamples++;
                     }
                 }
-                if (hadDIO) {
-                    DIOSample evictedDio;
-                    if (DIOSampleList_PopFront(&state->DIOSamples,
-                                               &evictedDio)) {
-                        evictedSamples++;
-                    }
+                if (hadDIO && evictedSamples > 0u) {
+                    evictedSamples++;    /* #1570: its digital sample, in it */
                 }
                 /* #970 / PR #991 (audit round 1, both legs): BOOK THE LOSS
                  * HERE. This is the call the comment above asked for -- it
@@ -784,21 +788,10 @@ size_t csv_Encode(
                 break;
             }
             Streaming_NoteAinEncoded(tmp->statsEpoch);  // #1390: the row is committed
-            AInSampleList_FreeToPool(tmp);  // Use object pool instead of vPortFree
-        }
-        if (hadDIO) {
-            DIOSample tmpD;
-            /* #970: deliberately NOT a rollback, and the asymmetry with the AIN
-             * pop above is the reason. By here the AIN sample has already been
-             * consumed and cannot be put back, so discarding the row would
-             * destroy it -- a worse outcome than the one this guards. A false
-             * return from the 0-tick receive means the DIO element is already
-             * gone from the queue, so committing the row ships it once and
-             * loses nothing. The return is read only to tell #1390 that the
-             * element went into this row; a false return still commits it. */
-            if (DIOSampleList_PopFront(&state->DIOSamples, &tmpD)) {
-                Streaming_NoteDioEncoded(tmpD.statsEpoch);  // #1390: the row is committed
+            if (hadDIO) {
+                Streaming_NoteDioEncoded(tmp->statsEpoch);  // #1570: it rode in the set
             }
+            AInSampleList_FreeToPool(tmp);  // Use object pool instead of vPortFree
         }
 
     

@@ -39,7 +39,31 @@ shape: headline, Highlights (per issue), "All changes since v<prev>", and a
 Commit it (it can ride in the same PR as the version bump, or its own).
 
 ### 4. Build + verify + package the bootloader-linked hex
-From the repo root, on `main`:
+From the repo root of a **clean checkout of the release commit**: the tip of
+`main` once the version bump has merged, for a first cut; the commit that
+`main`'s copy of the notes names on its **Release commit** line, for anything after that.
+
+⚠ **Never re-cut a version from a `main` that has moved past its release
+commit.** `version.h` still carries the version, so the script's version check
+passes, and the build is an image no gate ran on. Before it builds, the script
+refuses a tree with tracked changes, index entries marked assume-unchanged or skip-worktree (which hide changes from `git status`), untracked files under `firmware/`, or ignored files under `firmware/src`,
+release-named `.hex`/`.zip` already at the repo root, a `v<VERSION>` tag in the
+published repository, an existing `v<VERSION>` release, draft included, and a
+`gh` account without push access (which cannot see drafts). After the build it
+refuses again if `HEAD` moved, a tracked file changed, an untracked file
+appeared under `firmware/`, or `configurations.xml` was edited after the linker
+flip (the flip itself is written from the checked, committed copy, so an earlier
+edit is overwritten rather than built in), and it never overwrites an asset that appeared during the build. It cannot tell that a clean checkout is the wrong commit, and it
+does not defend against another process writing into the checkout while the
+cut or the publish runs (a file swapped between a check and its use cannot be
+caught from inside the same checkout): cut and publish from a checkout nothing
+else is using. If
+those assets already exist, compare `sha256sum daqifi-nyquist-firmware-<VERSION>.hex`
+with the **Published hex sha256** line in `main`'s copy of the notes, and check that
+`daqifi-nyquist-firmware-<VERSION>.cut` (the cut record written beside the assets, never
+uploaded) names the release commit; if both match, you already have the validated asset
+and there is nothing to cut. Assets survive a checkout of another commit, so the
+record, not `HEAD`, says which commit they came from.
 
 ```bash
 bash tools/release/cut_release.sh --version <VERSION>
@@ -61,16 +85,27 @@ This:
    build).
 
 ### 5. Publish (irreversible)
-`cut_release.sh` prints the exact command. It attaches **both** a raw `.hex`
+`cut_release.sh` prints the publish as ONE command chain; run it from the checkout the cut was made in. Each step runs only if the one before it succeeded, so a failed check can never be followed by a tag or a release.
+
+1. **Verify, immediately before publishing:** `cut_release.sh --verify-publish <RELEASE_COMMIT>`. Publish only if it prints `OK`. It refuses unless the checkout's `HEAD` is `<RELEASE_COMMIT>` and the cut record beside the assets names `<RELEASE_COMMIT>` and the `.hex`'s digest: assets survive a checkout of another commit, so `HEAD` alone does not prove where they came from. It writes `main`'s copy of the notes, the final merged text, to `.cut_release-notes-v<VERSION>.md` inside the checkout (so a sibling worktree cannot overwrite it), read from the published repository at one pinned commit; a checkout of the release commit carries an earlier draft. Every remote lookup goes through `gh` pinned to `github.com`, never through git, whose `origin` may be a fork and whose `url.<x>.insteadOf` can rewrite even a literal URL. It checks that each of the four header names appears on exactly one line (every line containing the exact token `**Name:**` counts, whatever precedes it, and a matched line holding `<!--` is refused; only that exact spelling is detected, so another Markdown form of a duplicate header, or one inside a multi-line comment or code fence, is not; that limits only the prose, since the tag and assets are bound by the exact equality checks below); that **Release date** and **Status** no longer hold the template's candidate text, because the notes are published verbatim; that **Release commit**, after its label, holds exactly one run of 4+ hex digits, a full 40-digit SHA, and it is the cut's; that **Published hex sha256** likewise holds exactly one, a full 64-digit digest, and it is the `.hex`'s; that the notes' first `# ` heading names `v<VERSION>` and holds no `<...>` placeholder (it becomes the release title, written to `.cut_release-title-v<VERSION>.txt`); that the `.zip` holds exactly that `.hex`, and that no `v<VERSION>` release (draft included) or `v<VERSION>` tag on another commit exists. Anything else stops it: the asset is not known to be the validated one.
+2. **Create the tag on the cut's commit** through GitHub's refs API. `<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. GitHub refuses to create a ref that already exists, so a `v<VERSION>` tag on another commit that appeared after step 1 stops here; `--target` cannot protect against it, because GitHub ignores `--target` for an existing tag. If step 1 reported that the tag already points at this commit (a re-run after a failed create), drop the `gh api` line from the chain.
+3. **Publish against that tag**, then re-read the tag. Publish with `--verify-tag`, so `gh` never creates a tag of its own, and `--target <RELEASE_COMMIT>`, so that if the tag were deleted after `gh`'s own check, GitHub would recreate it on the cut's commit rather than on `main`. The re-read catches the one case nothing here can prevent: a maintainer moving the tag between its creation and the release, after which GitHub (which ignores `--target` for an existing tag) attaches the release to the moved tag. A `STOP` means retract the release at once.
+
+The release attaches **both** a raw `.hex`
 (REQUIRED — the desktop in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):
 
 ```bash
-gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target main \
-  --title "v<VERSION> — <headline>" \
-  --notes-file docs/release-notes/RELEASE_NOTES_v<VERSION>.md --latest \
-  "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
+bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
+&& gh api --hostname github.com -X POST repos/daqifi/daqifi-nyquist-firmware/git/refs \
+     -f ref=refs/tags/v<VERSION> -f sha=<RELEASE_COMMIT> >/dev/null \
+&& gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag --target <RELEASE_COMMIT> \
+     --title "$(cat .cut_release-title-v<VERSION>.txt)" \
+     --notes-file .cut_release-notes-v<VERSION>.md --latest \
+     "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip" \
+&& t="$(gh api --hostname github.com repos/daqifi/daqifi-nyquist-firmware/git/ref/tags/v<VERSION> --jq .object.sha)" \
+&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || { echo "STOP: the tag was moved to $t; turn the release into a draft at once"; false; }; }
 ```
 
 ### 6. Verify the updater will pick it up

@@ -516,11 +516,12 @@ DioPwmResult_t DIO_PWMFrequencySet(uint32_t hz, uint8_t* channel) {
     return result;
 }
 
-void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples,
-                          uint32_t tickStamp) {
-    //    // For debugging streaming frequency only!
-    //    runtimeConfig->Data[0].Value = !runtimeConfig->Data[0].Value;
+/* #1570: a tick's digital sample travels in its analog set, one 32-bit slot
+ * holding the 16-bit valid mask and up to 16 pin values. */
+_Static_assert(MAX_DIO_CHANNEL <= 16,
+               "#1570: the set's digital slot holds at most 16 pins");
 
+void DIO_StreamingSample(DIOSample* latest) {
     DIORuntimeArray* DIOChruntimeConfig;
     DIOChruntimeConfig = &gpRuntimeBoardConfig->DIOChannels;
 
@@ -537,37 +538,12 @@ void DIO_StreamingTrigger(DIOSample* latest, DIOSampleList* streamingSamples,
         DIO_WriteStateSingle(i);
     }
 
-    // Read DIO values
-    if (DIO_ReadSampleByMask(latest, 0xFFFF)) {
-        // If streaming and the DIO is globally enabled, push the values onto the list
-        /* #1567: and only when this tick's analog set was queued (a
-         * non-zero stamp; streaming.c clamps real stamps to >= 1), so a
-         * tick is queued whole or not at all. */
-        if (gpRuntimeBoardConfig->DIOGlobalEnable &&
-                gpRuntimeBoardConfig->StreamingConfig.IsEnabled &&
-                tickStamp != 0u) {
-            DIOSample streamingSample;
-            /* Use the mask DIO_ReadSampleByMask actually populated, not a
-             * hardcoded 0xFFFF: it has probe- and peripheral-owned (SPI/#665)
-             * channels stripped, so a JSON consumer sees those bus pins as
-             * NOT-valid rather than as a genuine logic-0 DIO reading (their
-             * Values bit is left 0). With nothing owned this equals 0xFFFF, so
-             * normal DIO streaming is unchanged. */
-            streamingSample.Mask = latest->Mask;
-            streamingSample.Values = latest->Values;
-            /* #1567: the tick's stamp, not the time of the pin read, which
-             * trails it and under deferred-task lag can pass the NEXT tick's
-             * stamp. The PB encoder pairs this sample with its tick's analog
-             * set by this value (CSV still pairs by position: #1570). */
-            streamingSample.Timestamp = tickStamp;
-            streamingSample.statsEpoch = Streaming_StatsEpoch();  // #1390
-            if (!DIOSampleList_PushBack(
-                    streamingSamples,
-                    (const DIOSample*) &streamingSample)) {
-                Streaming_IncrDioDropped();
-                LOG_E_SESSION(LOG_SESSION_DIO_DROP, "DIO: sample queue full");
-            }
-        }
-    }
-
+    /* Read DIO values. `latest->Mask` is the mask DIO_ReadSampleByMask
+     * actually populated: probe- and peripheral-owned (SPI/#665) channels are
+     * stripped, so a JSON consumer sees those bus pins as NOT-valid rather
+     * than as a genuine logic-0 reading. With nothing owned it is 0xFFFF.
+     * The caller (streaming.c) writes the result into the tick's analog set
+     * BEFORE queueing it (#1570), so a tick is delivered whole or not at all;
+     * there is no separate digital queue to overflow or to pair. */
+    (void)DIO_ReadSampleByMask(latest, 0xFFFF);
 }

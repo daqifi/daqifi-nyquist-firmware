@@ -532,6 +532,15 @@ static volatile bool gWriteSessionIsStreamingLog = false; /* latched at arm */
  * `latch || this`, inside the #782 critical section. Same rails as the latch:
  * plain aligned bool, #409-scrubbed at init. */
 static volatile bool gStreamingLogAtTeardown = false;
+/* #1650 (audit r1): a streaming log's teardown was CLAIMED and its close may
+ * still be running. Set in the claim's critical section
+ * (sd_card_manager_RequestStreamingLogTeardown), cleared by the next arm of any
+ * operation (mode != NONE: a new operation means the close it waited behind
+ * is over), and read only together with !IsIdle(). It lets SYST:STR:STOP wait
+ * for a close the #397 auto-stop claimed first -- without it STOP saw no
+ * streaming log to claim, returned at once, and the next SD command answered
+ * busy. Same rails as the latch: plain aligned bool, #409-scrubbed at init. */
+static volatile bool gStreamingLogClosePending = false;
 /* #981: TEST/BENCH HOOK -- force the NEXT real SD write to fail, once.
  *
  * WHY THIS EXISTS. Every accounting path in this file that runs when a write
@@ -2548,6 +2557,7 @@ bool sd_card_manager_Init(sd_card_manager_settings_t *pSettings) {
      * section needed. */
     gWriteSessionIsStreamingLog = false;
     gStreamingLogAtTeardown = false;  /* #1437: same #409 scrub */
+    gStreamingLogClosePending = false; /* #1650: same #409 scrub */
     gSdRotating = false;
     /* #924: same #409 reasoning, and OUTSIDE the isInitDone guard for the same
      * reason the two above are. gSDCardData lands in its own .bss.gSDCardData
@@ -9069,6 +9079,10 @@ static bool sd_UpdateSettingsImpl(sd_card_manager_settings_t *pSettings,
         if (pSettings->mode == SD_CARD_MANAGER_MODE_WRITE) {
             gStreamingLogAtTeardown = false;
         }
+        /* #1650: any new operation means the claimed close is over. */
+        if (pSettings->mode != SD_CARD_MANAGER_MODE_NONE) {
+            gStreamingLogClosePending = false;
+        }
         /* ⛔ #1124 / RULING V=A: CONSUME THE OVERWRITE AUTHORISATION HERE.
          *
          * One atomic transition: the session takes the staged flag and the
@@ -9186,6 +9200,46 @@ bool sd_card_manager_UpdateSettingsForPlainWrite(
 
 bool sd_card_manager_WriteIsStreamingLog(void) {
     return gWriteSessionIsStreamingLog;      /* #851 -- see the header */
+}
+
+/* #860 / #1650 -- see the header. The predicate lives once, here; the read
+ * and the claim are its only two callers. */
+static inline bool sd_StreamingLogArmedUnlocked(
+        const sd_card_manager_settings_t *sd) {
+    return (sd != NULL) && sd->enable &&
+           (sd->mode == SD_CARD_MANAGER_MODE_WRITE) &&
+           gWriteSessionIsStreamingLog;
+}
+
+bool sd_card_manager_StreamingLogArmed(const sd_card_manager_settings_t *sd) {
+    bool armed;
+    taskENTER_CRITICAL();
+    armed = sd_StreamingLogArmedUnlocked(sd);
+    taskEXIT_CRITICAL();
+    return armed;
+}
+
+bool sd_card_manager_RequestStreamingLogTeardown(sd_card_manager_settings_t *sd) {
+    bool mine;
+    taskENTER_CRITICAL();
+    mine = sd_StreamingLogArmedUnlocked(sd);
+    if (mine) {
+        sd->mode = SD_CARD_MANAGER_MODE_NONE;
+        gStreamingLogClosePending = true;
+    }
+    taskEXIT_CRITICAL();
+    if (mine) {
+        /* Outside the critical section: not O(1), and the claim is already
+         * made. Its result is not checked because a teardown is never
+         * refused -- sd_UpdateSettingsImpl's #589/#1439 refusal applies only
+         * to mode != NONE, and this passes NONE. */
+        (void)sd_card_manager_UpdateSettings(sd);
+    }
+    return mine;
+}
+
+bool sd_card_manager_StreamingLogClosePending(void) {
+    return gStreamingLogClosePending && !sd_card_manager_IsIdle();
 }
 
 bool sd_card_manager_IsIdle() {

@@ -800,6 +800,38 @@ bool sd_card_manager_UpdateSettingsForPlainWrite(
  * reader of these two fields has. */
 bool sd_card_manager_WriteIsStreamingLog(void);
 
+/* #860 / #1650: is `sd`'s armed WRITE a STREAMING LOG, right now?
+ *
+ * enable && mode == WRITE alone does not say WHOSE write it is: exactly two
+ * sites arm WRITE, SCPI_StartStreamingClaimed()'s SD arm and
+ * SYST:STOR:SD:BENCHmark, and the #851 latch above is what separates them.
+ * One critical section, so the composite is a snapshot (the latch is written
+ * under one in sd_UpdateSettingsImpl). O(1), never blocks. */
+bool sd_card_manager_StreamingLogArmed(const sd_card_manager_settings_t *sd);
+
+/* #860 / #1650: if `sd`'s armed WRITE is still a streaming log, CLAIM it
+ * (mode = NONE, in the same critical section as the test -- the store is the
+ * claim, so testing and storing separately would let a benchmark arm between
+ * them and lose its session) and request the close: DEINIT -> UNMOUNT ->
+ * close, which drains the ring and finishes the file and its manifest.
+ * Returns whether this caller claimed it; false means it was not a streaming
+ * log or another caller already claimed it.
+ *
+ * Does NOT wait for the close: SYST:STR:STOP waits for sd_card_manager_IsIdle
+ * itself, and the #397 transport auto-stop must not, since it runs on the
+ * encoder task. Never blocks: sd_UpdateSettingsImpl takes no mutex, only short
+ * critical sections and a zero-timeout semaphore take, so it is safe from
+ * streaming_Task. The one place both stop paths
+ * tear the log down, so they cannot drift apart. */
+bool sd_card_manager_RequestStreamingLogTeardown(sd_card_manager_settings_t *sd);
+
+/* #1650: is a streaming log's close, claimed by EITHER stop path, still
+ * running? True from a successful RequestStreamingLogTeardown until the
+ * manager is idle (or the next operation is armed). SYST:STR:STOP waits on
+ * this as well as on its own claim, so a STOP arriving after the #397
+ * auto-stop still returns only once the close is done, as STOP always has. */
+bool sd_card_manager_StreamingLogClosePending(void);
+
     /**
      * @brief #703: is the SD read scratch buffer large enough for SD:GET?
      *

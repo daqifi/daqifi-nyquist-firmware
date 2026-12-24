@@ -1041,7 +1041,6 @@
         <logicalFolder name="data" displayName="data" projectFiles="true">
           <itemPath>../src/state/data/AInSample.c</itemPath>
           <itemPath>../src/state/data/BoardData.c</itemPath>
-          <itemPath>../src/state/data/DIOSample.c</itemPath>
         </logicalFolder>
         <logicalFolder name="runtime" displayName="runtime" projectFiles="true">
           <itemPath>../src/state/runtime/BoardRuntimeConfig.c</itemPath>
@@ -2030,22 +2029,6 @@
         </C32Global>
       </item>
       <item path="../src/state/data/BoardData.h" ex="false" overriding="false">
-        <C32>
-        </C32>
-        <C32-AR>
-        </C32-AR>
-        <C32-AS>
-        </C32-AS>
-        <C32-CO>
-        </C32-CO>
-        <C32-LD>
-        </C32-LD>
-        <C32CPP>
-        </C32CPP>
-        <C32Global>
-        </C32Global>
-      </item>
-      <item path="../src/state/data/DIOSample.c" ex="false" overriding="false">
         <C32>
         </C32>
         <C32-AR>
@@ -4638,22 +4621,6 @@
         </C32Global>
       </item>
       <item path="../src/state/data/BoardData.h" ex="false" overriding="false">
-        <C32>
-        </C32>
-        <C32-AR>
-        </C32-AR>
-        <C32-AS>
-        </C32-AS>
-        <C32-CO>
-        </C32-CO>
-        <C32-LD>
-        </C32-LD>
-        <C32CPP>
-        </C32CPP>
-        <C32Global>
-        </C32Global>
-      </item>
-      <item path="../src/state/data/DIOSample.c" ex="false" overriding="false">
         <C32>
         </C32>
         <C32-AR>

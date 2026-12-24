@@ -17,8 +17,8 @@ measurements remain comparable over time.
    SYST:DIOP:MODE 0,TOGGLE   ; streaming timer ISR entry
    SYST:DIOP:MODE 1,TOGGLE   ; ADC EOS ISR entry
    SYST:DIOP:MODE 2,TOGGLE   ; deferred task wake
-   SYST:DIOP:MODE 3,PULSE    ; deferred: alloc + channel loop + queue push
-   SYST:DIOP:MODE 4,PULSE    ; deferred: ADC trigger + DIO trigger
+   SYST:DIOP:MODE 3,PULSE    ; deferred: alloc + channel loop (+ DIO, #1570) + queue push
+   SYST:DIOP:MODE 4,PULSE    ; deferred: ADC trigger (+ DIO when not in the set)
    SYST:DIOP:MODE 5,TOGGLE   ; EOS task wake
    SYST:DIOP:MODE 6,PULSE    ; EOS task: result read loop
    SYST:DIOP:MODE 7,TOGGLE   ; encoder task wake
@@ -41,13 +41,20 @@ measurements remain comparable over time.
 | 0 | 0 | TOGGLE | `Streaming_TimerHandler` entry — true hardware timer rate |
 | 1 | 1 | TOGGLE | `ADC_EOSInterruptCB` entry — ADC end-of-scan ISR rate |
 | 2 | 2 | TOGGLE | `_Streaming_Deferred_Interrupt_Task` wake after `ulTaskNotifyTake` |
-| 3 | 3 | PULSE | Deferred task: sample pool alloc + channel loop + queue push |
-| 4 | 4 | PULSE | Deferred task: `ADC_TriggerConversion` + `DIO_StreamingTrigger` |
+| 3 | 3 | PULSE | Deferred task: sample pool alloc + channel loop + queue push; since #1570 also `DIO_StreamingSample` when the session carries the digital port in its sets |
+| 4 | 4 | PULSE | Deferred task: `ADC_TriggerConversion`, plus `DIO_StreamingSample` only on ticks that did not sample the port into their set (no digital slot this session, or a tick that never reached the queue) |
 | 5 | 5 | TOGGLE | `MC12bADC_EosInterruptTask` wake |
 | 6 | 6 | PULSE | EOS task: MC12b_ReadResult loop (skips + reads across 16 channels) |
 | 7 | 7 | TOGGLE | `streaming_Task` wake (encoder task) |
 | 8 | 8 | PULSE | `streaming_Task`: encoder call (CSV/PB/JSON) |
 | 9 | 9 | PULSE | `streaming_Task`: USB/WiFi/SD output write |
+
+**#1570 moved the DIO drive+read from probe 4 into probe 3** for sessions with
+`DIO:PORt:ENAble 1`: the port is sampled into the tick's set before the set is
+queued. Every measurement table below predates that move: where it says "P4 is
+mostly DIO", that DIO cost now appears in P3 for a DIO-enabled session, and P4
+is the ADC trigger alone. A DIO-disabled session still pays the port drive in
+P4. Compare P3/P4 across #1570 only with that in mind.
 
 ## Jitter model
 

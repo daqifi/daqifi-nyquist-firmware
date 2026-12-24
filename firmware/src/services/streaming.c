@@ -667,8 +667,8 @@ static uint64_t gChannelMappingSelection = 0;
  * the session that was started. It cannot disagree with the file: DIO:PORt:
  * ENAble is a claimed config setter, refused for the length of a session start
  * (#977) and for as long as IsEnabled || Running, and every build runs under
- * that start claim, so DIO_StreamingTrigger reads this same value for the whole
- * session. Written with the selection, under the same critical section. */
+ * that start claim, so the session's set layout (Streaming_SetDioInSet, #1570)
+ * is frozen from this same value. Written with the selection, under the same critical section. */
 static bool gChannelMappingDio = false;
 
 // Encoder buffer — allocated from StreamingBufferPool, runtime-adjustable.
@@ -730,6 +730,17 @@ static volatile uint32_t gStreamingTaskInCritical = 0;
  * STATS:CLEar belongs to the cleared stats. uint8_t: one aligned byte, so a
  * bare read is atomic. */
 static volatile uint8_t gStatsEpoch = 0u;
+
+/* #1570: this session's sets carry a digital slot (Streaming_DioInSet). */
+static volatile bool gDioInSet = false;
+
+void Streaming_SetDioInSet(bool on) {
+    gDioInSet = on;
+}
+
+bool Streaming_DioInSet(void) {
+    return gDioInSet;
+}
 
 /* #1390 (audit r2): the byte epoch can wrap onto a stamp a retained sample
  * still carries -- a blocked host write keeps the queue full while SCPI stays
@@ -809,9 +820,9 @@ void Streaming_NoteDioEncoded(uint8_t sampleStatsEpoch) {
  * clear cannot land between the emptiness check and the reset. The emptiness
  * checks are 0-tick queue peeks and never block. */
 static void Streaming_EpochHorizonResetIfIdle(void) {
-    tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
-    if (!gEncoderPacketOpen && gDrainActive == 0u && AInSampleList_IsEmpty() &&
-            (pBd == NULL || DIOSampleList_IsEmpty(&pBd->DIOSamples))) {
+    /* #1570: digital samples ride in the sets, so the analog queue is all
+     * there is to check. */
+    if (!gEncoderPacketOpen && gDrainActive == 0u && AInSampleList_IsEmpty()) {
         gOldestLiveEpoch = gStatsEpoch;
         gEpochAliased = false;
     }
@@ -1023,20 +1034,35 @@ bool Streaming_GetChannelMappingDio(void) {
     return gChannelMappingDio;     /* one byte: a single aligned load */
 }
 
-/* #1377: does THIS session log the digital port -- the SD header's
- * digital_port_logged. Two conditions, the same two the deferred task applies
- * each tick:
+/* #1377 / #1570: does a session started NOW carry the digital port? Two
+ * conditions:
  *  - DIO enabled, as frozen with the channel mapping (see gChannelMappingDio);
- *  - not a PIPELINE benchmark: that mode skips the whole trigger block,
- *    DIO_StreamingTrigger included, so no DIO sample is ever taken (audit r1).
- * Called only by Streaming_BuildSdFileHeader, on the streaming task while the
- * session runs. SYST:STR:BENCH is refused while IsEnabled || Running, so the
- * mode read here is the one the session runs in. It is NOT frozen at the
- * mapping build: that setter takes no start claim, so it can still change in
- * START's pre-arm window, and a value taken at build time could be stale. */
-static bool Streaming_SessionLogsDio(void) {
+ *  - not a PIPELINE benchmark: that mode skips the ADC trigger block, and a
+ *    session started in it takes no digital sample (#1377 audit r1).
+ * Called once by each start path, after the quiesce, and frozen there with
+ * Streaming_SetDioInSet: that flag sizes the sample pool's stride (the digital
+ * slot) and tells the producer and every encoder whether a set carries one.
+ * The SD header's digital_port_logged reads THAT flag (Streaming_DioInSet),
+ * not this function, so the header and the set layout cannot disagree:
+ * SYST:STR:BENCH takes no start claim, so it can still change in a start
+ * path's pre-arm window, and recomputing this later could give a different
+ * answer than the layout the session was sized with. Each start path
+ * therefore re-checks it at arm (Streaming_DioLayoutMoved) and refuses. */
+bool Streaming_SessionLogsDio(void) {
     return Streaming_GetChannelMappingDio() &&
            (gBenchmarkMode != BENCHMARK_PIPELINE);
+}
+
+/* #1570 audit: true when a session armed NOW would not match the layout
+ * frozen by Streaming_SetDioInSet -- a SYST:STR:BENCH change into or out of
+ * PIPELINE inside the pre-arm window. Read at arm, inside the same critical
+ * section as the publish; the BENCH setter tests and stores inside one too, so
+ * no change can land between this test and the publish. Arming anyway would
+ * run a DIO-enabled session with no digital slot (or the reverse), with no
+ * error and no counter, so the caller refuses as it does for a moved channel
+ * set. */
+bool Streaming_DioLayoutMoved(void) {
+    return Streaming_SessionLogsDio() != gDioInSet;
 }
 
 void Streaming_CountActiveChannels(uint16_t* out_type1Count,
@@ -1114,6 +1140,17 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * this computation (#844/#847). */
     const bool* pDio = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
     uint32_t dioOn = (pDio != NULL && *pDio) ? 1u : 0u;
+    /* #1628: will this session also write an SD log? The SAME predicate START
+     * uses to open the log, so the cap is computed for the session START sets
+     * up. Read once, like Encoding: every term below sees one answer. SD:ENAble
+     * and the file name cannot move under a START that holds its claim (the
+     * mid-stream gate, #1353), and the arm re-validates this computation
+     * (#844), so the admitted cap stays true of the session that runs. */
+    const sd_card_manager_settings_t* pSd =
+        BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS);
+    bool sdLogging = Streaming_SdLoggingFor(iface,
+                                            pSd != NULL && pSd->enable,
+                                            pSd != NULL && pSd->file[0] != '\0');
 
     /* #921: each term is ALSO recorded so the capability document can publish
      * which one binds. They are recorded where they are already computed --
@@ -1153,9 +1190,10 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
         }
         /* #574: SD-PB writer-vs-scan cap. The SD writer task loses CPU to the
          * scan's data-ready/EOS ISRs, so scan-armed configs sustain a lower
-         * zero-loss SD rate than the ADC/transport terms predict. SD interface
-         * only — UsbAndSd is uncharacterized (separate follow-up). */
-        if (iface == StreamingInterface_SD) {
+         * zero-loss SD rate. SD interface, and since #1628 any USB or USB+SD
+         * session that logs to SD. Not applied with no analog channel: a known,
+         * unmeasured gap (OBDiag still arms the scan there), tracked in #1653. */
+        if (Streaming_SdAdditiveApplies(iface, sdLogging)) {
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
                     (enc == Streaming_ProtoBuffer) ? 1u : 0u);
@@ -1183,8 +1221,10 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * shared state (#524 Qodo). The isNQ1 flag selects the 252 MHz PB refit
      * (#595 — NQ1-only basis) vs the conservative pre-#595 PB caps for NQ2/NQ3
      * (their wider ADC samples push more PB bytes/sample per Hz). */
-    uint32_t transportMax = Streaming_TransportMaxFreq(
-            iface, enc, total,
+    /* #1628: a USB session with an SD log takes the USB+SD curve, the one
+     * measured on that workload (see Streaming_SessionTransportMaxFreq). */
+    uint32_t transportMax = Streaming_SessionTransportMaxFreq(
+            iface, sdLogging, enc, total,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
     termTransport = transportMax;   /* #921 */
     if (transportMax < maxFreq) maxFreq = transportMax;
@@ -1318,17 +1358,13 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * SFRs, none of which re-partition tears down. */
             gDeferredTaskInCritical = 1;
             __asm__ __volatile__ ("" ::: "memory");
-            /* #1567: this tick's stamp for its digital sample, set only once
-             * the tick's analog set is QUEUED. A tick is queued whole or not at
-             * all: while this stays 0 (streaming off, pool exhausted, priming
-             * suppressed, or the push refused) DIO_StreamingTrigger queues no
-             * digital sample, so every queued digital sample has its set queued
-             * ahead of it and the PB encoder pairs the two by stamp without
-             * ever ordering them by stamp (NanoPB_Encoder.c). The pool-exhausted
-             * path already skipped DIO_StreamingTrigger altogether; the dropped
-             * tick is booked once, in queueDroppedSamples. Declared ahead of the
-             * goto below, which jumps past trigStamp's initialiser. */
-            uint32_t tickStamp = 0u;
+            /* #1570: set once this tick's digital port has been driven and
+             * read into its set, so the trigger block below does not do it
+             * a second time. A pool-exhausted tick (#1651) reaches the
+             * trigger block with this still false, so the fallback there
+             * drives and reads the port for it. Declared ahead of the gotos
+             * below, which jump past its initialiser. */
+            bool dioSampled = false;
             if (!pRunTimeStreamConf->IsEnabled) {
                 goto pool_done;
             }
@@ -1443,25 +1479,36 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 taskEXIT_CRITICAL();
                 LOG_E_SESSION(LOG_SESSION_POOL_EXHAUST, "Streaming: Sample pool exhausted");
                 Streaming_UpdateFlowWindow(true);
-                // Still increment test pattern counter to stay in sync
-                if (gTestPattern != 0) {
-                    taskENTER_CRITICAL();
-                    gTestPatternSampleCount++;
-                    taskEXIT_CRITICAL();
-                }
                 DioProbe_PulseEnd(3);
-                /* Pool exhausted: skip ADC trigger AND xTaskNotifyGive
-                 * by continuing to next loop iteration.  Goto-cleanup
-                 * is NOT used here because the pool_done label lands
-                 * before the ADC trigger code which the pool-exhausted
-                 * path MUST skip (preserves pre-PR behavior; the
-                 * original `continue` skipped both ADC trigger and
-                 * encoder-task notification).  Exit barrier
-                 * (pass-4 Qodo importance-9) pairs with the entry
-                 * barrier — see pool_done label below. */
-                __asm__ __volatile__ ("" ::: "memory");
-                gDeferredTaskInCritical = 0;
-                continue;
+                /* #1651: a dropped tick STILL starts its conversion. It used
+                 * to `continue` past the trigger block below, so no
+                 * software-triggered module (the AD7609 on NQ2/NQ3, a
+                 * divided-rate shared scan on NQ1) converted during the
+                 * stall. The first tick after it then read the latest value
+                 * from before the stall -- seconds old after a long SD or USB
+                 * stall -- under a fresh timestamp, and nothing counted it.
+                 * Going through pool_done keeps the next delivered sample one
+                 * period old, the normal lag, and keeps the divided shared
+                 * scan's count in step with the timer through a stall.
+                 *
+                 * The trigger block touches no pool or queue state, which is
+                 * why it already runs outside the quiescence window. It also
+                 * advances the test pattern counter once per tick, so this
+                 * branch no longer does. dioSampled stays false, so the
+                 * trigger block's fallback drives and reads the digital port
+                 * (#1570); with no set, nothing is kept.
+                 *
+                 * The tick also WAKES THE ENCODER at the bottom of the loop,
+                 * like every tick (#1570 audit). The encoder may have left a
+                 * set queued and gone back to waiting for a notification (a
+                 * JSON call that could fit only the metadata header returns
+                 * with its one set still queued). If every slot is then in
+                 * the queue, no later tick can allocate, so a wake that only
+                 * delivered ticks give would never come again and the session
+                 * would stall with no data and no error. The wider
+                 * digital-slot stride made that reachable with a pool that
+                 * used to have room for one more set. */
+                goto pool_done;
             }
 
             // Fill packed sample using channel mapping (#177).
@@ -1770,6 +1817,21 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 gPrimingPending = false;
             }
 
+            /* #1570: the tick's digital sample goes INTO its set, before the
+             * set is queued, so the two are delivered whole or lost whole and
+             * no encoder has to pair them. This replaces the separate digital
+             * queue, whose 256 entries overflowed while the sets stayed queued
+             * and then paired a set with a later tick's digital value (CSV) or
+             * dropped it (PB). The port is driven and read here rather than
+             * after the ADC triggers below, so it is sampled a few
+             * microseconds earlier in the tick than before. */
+            if (Streaming_DioInSet()) {
+                DIO_StreamingSample(&pBoardData->DIOLatest);
+                dioSampled = true;
+                *AInSample_DioSlot(pPublicSampleList) = AInSample_PackDio(
+                        pBoardData->DIOLatest.Mask, pBoardData->DIOLatest.Values);
+            }
+
             if(!AInSampleList_PushBack(pPublicSampleList)){//failed pushing to Q
                 // #499: split counter — this path = FreeRTOS queue full,
                 // i.e. streaming_Task can't drain fast enough. Distinct from
@@ -1812,7 +1874,6 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                 AInSampleList_FreeToPool(pPublicSampleList);  // Use pool!
                 Streaming_UpdateFlowWindow(true);
             } else {
-                tickStamp = trigStamp;   /* #1567: the set is queued */
                 taskENTER_CRITICAL();
                 gStreamStats.totalSamplesStreamed++;
                 /* #814: publish the rail state for THIS delivered sample.
@@ -1841,7 +1902,10 @@ pool_done:
              * outside the quiescence window.  The IsEnabled-false
              * re-check `goto`s here to clear the flag without skipping
              * the ADC trigger — at this point streaming is being
-             * stopped, but the ADC trigger is idempotent.
+             * stopped, but the ADC trigger is idempotent.  The
+             * pool-exhausted path comes here too, and must not skip the
+             * trigger either (#1651): no path from the top of the loop
+             * may bypass this label.
              *
              * Exit barrier (pass-4 Qodo importance-9): pairs with the
              * entry barrier at line 476.  Without it, the compiler at
@@ -1857,7 +1921,9 @@ pool_done:
             // devices (AD7609, DIO) and divided-rate shared scans need software
             // triggers here.
             if (gBenchmarkMode != BENCHMARK_PIPELINE) {
-                DioProbe_PulseStart(4);  /* probe 4: ADC trigger duration */
+                DioProbe_PulseStart(4);  /* probe 4: ADC trigger, plus the DIO
+                                          * fallback below; a DIO-in-set tick
+                                          * sampled the port in probe 3 (#1570) */
                 bool hwDed = MC12b_IsHwTriggerDedicated();
                 bool hwShd = MC12b_IsHwTriggerShared();
                 // #537: the shared (MODULE7) scan carries BOTH the OBDiag
@@ -1910,8 +1976,13 @@ pool_done:
                         ChannelScanFreqDivCount++;
                     }
                 }
-                DIO_StreamingTrigger(&pBoardData->DIOLatest, &pBoardData->DIOSamples,
-                                     tickStamp);
+                /* Drive and read the port on ticks that did not already do it
+                 * for their set (#1570): no digital slot this session, or a
+                 * tick that never reached the queue (pool exhausted (#1651),
+                 * priming, STOP racing in). Queues nothing. */
+                if (!dioSampled) {
+                    DIO_StreamingSample(&pBoardData->DIOLatest);
+                }
                 DioProbe_PulseEnd(4);
             }
 
@@ -1928,6 +1999,8 @@ pool_done:
             }
         }
 
+        /* Every tick wakes the encoder, a dropped one included (#1570
+         * audit; see the pool-exhausted branch). */
         xTaskNotifyGive(gStreamingTaskHandle);
 
     }
@@ -2766,11 +2839,19 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceUsb = 0;
             }
         } else {
-            if (gTransportDownSinceUsb == 0) {
-                // Use 1 as "armed" sentinel to disambiguate from 0=healthy.
-                gTransportDownSinceUsb = (now == 0) ? 1 : now;
+            /* #1648: read the tracker ONCE. Streaming_ClearStats() zeroes it from
+             * the SCPI task, and a second read after that clear measured
+             * now - 0, the whole uptime, so a transport down for a second read
+             * as dead. 0 = healthy; arming stores now. At tick 0 it stores the tick
+             * BEFORE (all ones), never 1: a tracker ahead of now makes now - since
+             * wrap to ~2^32 and read as dead on any later pass in that tick. One
+             * tick behind, it reads dead at most 1 ms early (the grace is >= 5 s). */
+            TickType_t since = gTransportDownSinceUsb;
+            if (since == 0) {
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceUsb = since;
             }
-            usbDead = ((now - gTransportDownSinceUsb) >= graceTicks);
+            usbDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceUsb = 0;
@@ -2791,10 +2872,12 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceWifi = 0;
             }
         } else {
-            if (gTransportDownSinceWifi == 0) {
-                gTransportDownSinceWifi = (now == 0) ? 1 : now;
+            TickType_t since = gTransportDownSinceWifi;   /* once: #1648 */
+            if (since == 0) {
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceWifi = since;
             }
-            wifiDead = ((now - gTransportDownSinceWifi) >= graceTicks);
+            wifiDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceWifi = 0;
@@ -2807,10 +2890,12 @@ static bool Streaming_AllConfiguredTransportsDead(StreamingRuntimeConfig *cfg) {
                 gTransportDownSinceSd = 0;
             }
         } else {
-            if (gTransportDownSinceSd == 0) {
-                gTransportDownSinceSd = (now == 0) ? 1 : now;
+            TickType_t since = gTransportDownSinceSd;   /* once: #1648 */
+            if (since == 0) {
+                since = (now == 0) ? (TickType_t)-1 : now;
+                gTransportDownSinceSd = since;
             }
-            sdDead = ((now - gTransportDownSinceSd) >= graceTicks);
+            sdDead = ((now - since) >= graceTicks);
         }
     } else {
         gTransportDownSinceSd = 0;
@@ -2999,18 +3084,16 @@ static void Streaming_DrainSessionSampleQueues(void) {
     gDrainActive++;
     taskEXIT_CRITICAL();
     AInPublicSampleList_t* pStaleAin;
+    /* #1570: a set from a session with the digital port on carries its
+     * tick's digital sample, discarded with it and booked as one. */
+    const bool staleDio = Streaming_DioInSet();
     while (AInSampleList_PopFront(&pStaleAin)) {
         if (pStaleAin != NULL) {
             Streaming_BookStopDiscard(pStaleAin->statsEpoch, false);
+            if (staleDio) {
+                Streaming_BookStopDiscard(pStaleAin->statsEpoch, true);
+            }
             AInSampleList_FreeToPool(pStaleAin);
-        }
-    }
-    tBoardData* pBd = BoardData_Get(BOARDDATA_ALL_DATA, 0);
-    if (pBd != NULL) {
-        DIOSample staleDio;
-        while (DIOSampleList_PopFront(&pBd->DIOSamples, &staleDio)) {
-            // discard — belongs to the previous session
-            Streaming_BookStopDiscard(staleDio.statsEpoch, true);
         }
     }
     taskENTER_CRITICAL();
@@ -3765,7 +3848,9 @@ static void Streaming_BuildSdFileHeader(StreamingEncoding encoding) {
         } else {
             const NanopbSdSession session = {
                 .ainEnabledMask = (uint32_t)sel,
-                .digitalPortLogged = Streaming_SessionLogsDio(),
+                /* #1570: the session's frozen layout, not a recomputation
+                 * (see Streaming_SessionLogsDio). */
+                .digitalPortLogged = Streaming_DioInSet(),
             };
             tBoardData* pBoardData = BoardData_Get(BOARDDATA_ALL_DATA, true);
             len = Nanopb_EncodeSdHeader(pBoardData, &fields_sd_metadata,
@@ -4155,16 +4240,6 @@ uint32_t Streaming_GetQuesBits(void) {
     return gQuesBits;  // 32-bit read is atomic on PIC32MZ
 }
 
-void Streaming_IncrDioDropped(void) {
-    bool pastGrace = Streaming_PastStartupGrace();
-    taskENTER_CRITICAL();
-    gStreamStats.dioDroppedSamples++;  // Single writer (deferred ISR task, pri 9)
-    if (pastGrace) {
-        gStreamStats.dioDroppedSamplesSteady++;
-    }
-    taskEXIT_CRITICAL();
-}
-
 void Streaming_IncrEosOverruns(uint32_t missed) {
     gStreamStats.eosOverruns += missed;  // Single writer (EOS task, pri 9)
 }
@@ -4288,7 +4363,6 @@ void streaming_Task(void) {
      * write block below. */
     bool hasSD = false;
     bool AINDataAvailable;
-    bool DIODataAvailable;
     size_t packetSize=0;    
     tBoardData * pBoardData = BoardData_Get(
             BOARDDATA_ALL_DATA,
@@ -4342,6 +4416,23 @@ void streaming_Task(void) {
                   (unsigned)gTransportGraceSec);
             pRunTimeStreamConf->IsEnabled = false;
             Streaming_Stop();
+            /* #1650: end the SD recording the way SYST:STR:STOP does. Without
+             * this the manager stayed in WRITE with its file open (no producer
+             * behind it): the sub-sector tail of the ring was never written,
+             * the manifest never finished, and SD commands answered busy until
+             * a STOP -- from a client who, by the definition of this branch,
+             * may not be there. The same claim-checked request STOP makes,
+             * shared so the two cannot drift; it touches nothing unless the
+             * armed WRITE is this session's streaming log (not a benchmark,
+             * not a USB-only session). It does NOT wait for the close: this is
+             * the encoder task, and STOP's idle wait belongs to the SCPI task.
+             * Non-blocking, so it is safe inside this quiescence window. The
+             * #1055 summary hold then sees the manager go idle and emits a
+             * complete summary; before, it never did, and every auto-stopped
+             * SD session's summary came out after the 5 s bound labelled
+             * incomplete. */
+            (void)sd_card_manager_RequestStreamingLogTeardown(
+                    BoardRunTimeConfig_Get(BOARDRUNTIME_SD_CARD_SETTINGS));
             /* ⛔ #1055 r6/r7: THERE IS NO EMIT CALL ON THIS PATH ANY MORE, and the
              * paragraph that used to be here described one.
              *
@@ -4371,10 +4462,11 @@ void streaming_Task(void) {
             goto iter_done;
         }
 
+        /* #1570: a digital sample is only ever inside a queued set, so the
+         * analog queue is the only one there is to look at. */
         AINDataAvailable = !AInSampleList_IsEmpty();
-        DIODataAvailable = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
 
-        if (!AINDataAvailable && !DIODataAvailable) {
+        if (!AINDataAvailable) {
             goto iter_done;
         }
 
@@ -4617,9 +4709,7 @@ void streaming_Task(void) {
          * abandoned it: see the booking just before DioProbe_PulseEnd(9). */
         uint8_t pktFate = PKT_FATE_NONE;
         for (uint32_t batchIdx = 0; batchIdx < STREAMING_BATCH_MAX; batchIdx++) {
-            bool ainNow = !AInSampleList_IsEmpty();
-            bool dioNow = !DIOSampleList_IsEmpty(&pBoardData->DIOSamples);
-            if (!ainNow && !dioNow) {
+            if (AInSampleList_IsEmpty()) {
                 break;                       // queue drained — normal batch end
             }
             uint8_t *encPtr = (uint8_t *) buffer + packetSize;
@@ -4696,12 +4786,12 @@ void streaming_Task(void) {
              * there the ringRoom cap below is cap - packetSize, never above
              * this one.
              *
-             * A session streaming the digital port is bounded too: the fast
-             * path pairs each digital sample with the analog set carrying its
-             * stamp (#1567), so a backlog split over several calls keeps every
-             * pair. (fw#1573 excluded such sessions while the fast path still
-             * attached one digital sample per call to that call's first
-             * message; #1567 lifted that condition.)
+             * A session streaming the digital port is bounded too: each
+             * tick's digital value rides in its set (#1570), so a backlog split
+             * over several calls splits between whole sets. (fw#1573 excluded
+             * such sessions while the fast path still attached one digital
+             * sample per call to that call's first message; #1567 lifted that
+             * condition, and #1570 retired the separate digital queue.)
              *
              * And only when the session does not write the SD ring
              * (sdSession above): there #1568 stays open, as for CSV and
@@ -4728,11 +4818,12 @@ void streaming_Task(void) {
                 }
             }
 
+            /* #1570: each set carries its tick's digital sample when the
+             * session has the port on. */
+            const bool dioNow = Streaming_DioInSet();
             nanopbFlag.Size = 0;
             nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_msg_time_stamp_tag;
-            if (ainNow) {
-                nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_analog_in_data_tag;
-            }
+            nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_analog_in_data_tag;
             if (dioNow) {
                 nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_digital_data_tag;
                 nanopbFlag.Data[nanopbFlag.Size++] = DaqifiOutMessage_digital_port_dir_tag;

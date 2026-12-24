@@ -30,6 +30,8 @@ bulk of code from `0x1D000480`. This matches every shipped release (v3.4.4 / v3.
 v3.5.0 are all identical in shape — only the top address grows with code size). The
 `kseg0_program_mem` origin in the `.map` must read `0x9d000480`.
 
+Then prove the hex through the bootloader, the route a customer's update takes. Program the bootloader built by `tools/release/build_bootloader.sh` (`bootloader/out/usb_bootloader-<sha>.hex`, v2.0), **not** the hex tracked under `usb_bootloader.X/dist/`, which is a stale v1.4 build (#1391; see `docs/BUILD_AND_TOOLCHAIN.md`). Confirm that the proof log reads `bootloader version = 2.0`.
+
 ### 2. Attach a raw **`.hex`** asset — REQUIRED for the Windows in-app updater
 
 The desktop app's in-app firmware update (`daqifi-core`
@@ -42,27 +44,35 @@ firmware updater (zip is only consumed for the *WiFi* firmware path,
 `wifi-firmware-<tag>.zip`). The manual flash dialog likewise filters `*.hex`.
 
 So every full release that should be flashable in-app MUST attach a raw `.hex`
-(any name ending `.hex`; the proven shape is v3.4.4's `DAQiFi_Nyquist.hex`):
+(any name ending `.hex`; the proven shape is v3.4.4's `DAQiFi_Nyquist.hex`).
 
-```bash
-cp firmware/daqifi.X/dist/default/production/daqifi.X.production.hex \
-   "daqifi-nyquist-firmware-<VERSION>.hex"
-```
+Attach the `daqifi-nyquist-firmware-<VERSION>.hex` that `tools/release/cut_release.sh`
+writes at the repo root: the bootloader-linked build it has just verified, and the one
+step 1's bootloader proof must use. **Never attach or copy the hex in
+`firmware/daqifi.X/dist/`**: it is whatever was built last, usually the standalone bench
+layout, which must never ship.
 
 ### 3. Also zip it (archival / manual distribution)
 
-```bash
-zip -j "daqifi-nyquist-firmware-<VERSION>.zip" firmware/daqifi.X/dist/default/production/daqifi.X.production.hex
-```
-Example: `daqifi-nyquist-firmware-3.5.0.zip`.
+`cut_release.sh` writes `daqifi-nyquist-firmware-<VERSION>.zip` beside the `.hex`, holding
+that same `.hex`. Example: `daqifi-nyquist-firmware-3.5.0.zip`. Do not zip by hand.
 
 ### 4. Publish with both assets
 
 ```bash
-gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target main \
-  --title "..." --notes-file docs/release-notes/RELEASE_NOTES_v<VERSION>.md --latest \
-  "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
+bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
+&& gh api --hostname github.com -X POST repos/daqifi/daqifi-nyquist-firmware/git/refs \
+     -f ref=refs/tags/v<VERSION> -f sha=<RELEASE_COMMIT> >/dev/null \
+&& gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag --target <RELEASE_COMMIT> \
+     --title "$(cat .cut_release-title-v<VERSION>.txt)" \
+     --notes-file .cut_release-notes-v<VERSION>.md --latest \
+     "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip" \
+&& t="$(gh api --hostname github.com repos/daqifi/daqifi-nyquist-firmware/git/ref/tags/v<VERSION> --jq .object.sha)" \
+&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || { echo "STOP: the tag was moved to $t; turn the release into a draft at once"; false; }; }
 ```
+Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: never re-cut from a `main` that has moved past it). Publish only if `--verify-publish` prints `OK`. It writes `main`'s copy of the notes (the final merged text, from the published repository, not `origin`) to `.cut_release-notes-v<VERSION>.md` in the checkout, writes the release title (the notes' first `# ` heading) to `.cut_release-title-v<VERSION>.txt`, and checks the notes' header lines (no template text left on **Release date** or **Status**), the `.hex` and `.zip` against them, and that no `v<VERSION>` release or foreign `v<VERSION>` tag exists. See `docs/RELEASING.md` step 5.
+
+`<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, the **Release commit** line of the notes. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The tag is created explicitly through GitHub's refs API, which refuses an existing ref, and the release is created only if that succeeded; GitHub ignores `--target` for an existing tag, so `--target` alone cannot guarantee this. `cut_release.sh` prints these commands with the SHA filled in.
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`

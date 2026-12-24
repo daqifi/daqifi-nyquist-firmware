@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "Util/ArrayWrapper.h"
 #include "../board/AInConfig.h"
@@ -98,7 +99,10 @@ extern "C" {
          *  half of what was a uint16_t channelCount, so the header stays
          *  8 bytes and no pool element grows. */
         uint8_t  statsEpoch;
-        uint32_t Values[];         /**< Packed channel values [0..channelCount-1] */
+        /** Packed channel values [0..channelCount-1]. In a session with the
+         *  digital port enabled, Values[channelCount] is one more slot: the
+         *  tick's digital sample (#1570, AInSample_DioSlot). */
+        uint32_t Values[];
     } AInPublicSampleList_t;
 
     /* #1390: the 8-byte header is assumed by the pool stride
@@ -114,6 +118,42 @@ extern "C" {
      */
     static inline size_t AInSampleList_ElementSize(uint8_t channelCount) {
         return sizeof(AInPublicSampleList_t) + (size_t)channelCount * sizeof(uint32_t);
+    }
+
+    /**
+     * #1570: the pool stride for a streaming session. A session with the
+     * digital port enabled carries each tick's digital sample INSIDE the
+     * tick's set, in one slot after the analog values, so the two can never be
+     * paired wrongly or lost separately. At least one slot, as before: a
+     * digital-only session (no analog channels) uses the slot it already had.
+     */
+    static inline size_t AInSampleList_StreamElementSize(uint8_t channelCount,
+                                                         bool dioInSet) {
+        unsigned slots = (unsigned)channelCount + (dioInSet ? 1u : 0u);
+        if (slots == 0u) {
+            slots = 1u;
+        }
+        return sizeof(AInPublicSampleList_t) + (size_t)slots * sizeof(uint32_t);
+    }
+
+    /* #1570: the digital sample in its set's slot: pin values in the low 16
+     * bits, the valid-pin mask in the high 16 (DIOSample's Mask). The port
+     * has 16 pins, so both fit. */
+    _Static_assert(MAX_AIN_PUBLIC_CHANNELS + 1u <= 255u,
+                   "#1570: the digital slot index must fit channelCount's type");
+    static inline uint32_t AInSample_PackDio(uint16_t mask, uint32_t values) {
+        return ((uint32_t)mask << 16) | (values & 0xFFFFu);
+    }
+    static inline uint16_t AInSample_DioMask(uint32_t slot) {
+        return (uint16_t)(slot >> 16);
+    }
+    static inline uint32_t AInSample_DioValues(uint32_t slot) {
+        return slot & 0xFFFFu;
+    }
+    /** The digital slot of a set from a session with the digital port on
+     *  (only then is the slot allocated: AInSampleList_StreamElementSize). */
+    static inline uint32_t* AInSample_DioSlot(AInPublicSampleList_t* set) {
+        return &set->Values[set->channelCount];
     }
 
     // Define a storage class for analog input channels

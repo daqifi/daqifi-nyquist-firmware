@@ -367,6 +367,35 @@ bool DRV_SPI_ClientHasPending(const DRV_HANDLE handle)
     return false;
 }
 
+/* DAQiFi addition (#1657): see drv_spi.h. Clearing handoverValid before
+ * setting handoverArm means a Get never pairs the new arm with an old record. */
+void DRV_SPI_HandoverArm(const DRV_HANDLE handle)
+{
+    DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+
+    if (clientObj == NULL)
+    {
+        return;
+    }
+    clientObj->handoverValid = false;
+    clientObj->handoverArm = true;
+}
+
+bool DRV_SPI_HandoverGet(const DRV_HANDLE handle, bool* const prevOther,
+                         uint8_t* const prevLastTx)
+{
+    const DRV_SPI_CLIENT_OBJ* clientObj = lDRV_SPI_DriverHandleValidate(handle);
+
+    if ((clientObj == NULL) || (prevOther == NULL) || (prevLastTx == NULL)
+            || !clientObj->handoverValid)
+    {
+        return false;
+    }
+    *prevOther = clientObj->handoverPrevOther;
+    *prevLastTx = clientObj->handoverPrevLastTx;
+    return true;
+}
+
 /* DAQiFi addition (#1255): see drv_spi.h. */
 void DRV_SPI_ChipSelectHold(const DRV_HANDLE handle, bool hold)
 {
@@ -830,6 +859,39 @@ static void lDRV_SPI_StartDMATransfer(DRV_SPI_TRANSFER_OBJ* transferObj)
 }
 /* MISRAC 2012 deviation block end */
 
+/* DAQiFi addition (#1657): at the start of transferObj, record what it follows
+ * on the bus if its client armed a capture (DRV_SPI_HandoverArm), then make it
+ * the transfer the next one follows. Called before lastClientHandle moves on to
+ * this transfer, so lastClientHandle still names the previous transfer's
+ * client. lastTxByte is the transfer's last transmit byte when its transmit
+ * buffer is at least as long as its receive length, else 0xFF, the dummy byte
+ * the driver and the PLIB clock out. A transfer queued without chip select
+ * (DRV_SPI_WriteTransferAddNoCs, the SD driver's CS-release clock) still sets
+ * what the next one follows but never takes the capture: it is not the armed
+ * command, and taking it would hide a command that never reached the bus.
+ * Task or ISR context, wherever a transfer starts. */
+static void lDRV_SPI_HandoverNote(DRV_SPI_OBJ* const dObj,
+                                  DRV_SPI_CLIENT_OBJ* const clientObj,
+                                  const DRV_SPI_TRANSFER_OBJ* const transferObj)
+{
+    if (clientObj->handoverArm && !transferObj->noCs)
+    {
+        clientObj->handoverPrevOther = (transferObj->clientHandle != dObj->lastClientHandle);
+        clientObj->handoverPrevLastTx = dObj->lastTxByte;
+        clientObj->handoverArm = false;
+        clientObj->handoverValid = true;
+    }
+    if ((transferObj->pTransmitData != NULL) && (transferObj->txSize > 0U)
+            && (transferObj->txSize >= transferObj->rxSize))
+    {
+        dObj->lastTxByte = ((const uint8_t*)transferObj->pTransmitData)[transferObj->txSize - 1U];
+    }
+    else
+    {
+        dObj->lastTxByte = 0xFFU;
+    }
+}
+
 static void lDRV_SPI_UpdateTransferSetupAndAssertCS(
     DRV_SPI_TRANSFER_OBJ* transferObj
 )
@@ -843,6 +905,9 @@ static void lDRV_SPI_UpdateTransferSetupAndAssertCS(
     [transferObj->clientHandle & DRV_SPI_INDEX_MASK];
 
     dObj = (DRV_SPI_OBJ*)&gDrvSPIObj[clientObj->drvIndex];
+
+    /* DAQiFi addition (#1657): BEFORE lastClientHandle moves on. */
+    lDRV_SPI_HandoverNote(dObj, clientObj, transferObj);
 
     /* Update the PLIB Setup if current request is from a different client or
      * setup has been changed dynamically for the client */
@@ -1238,6 +1303,7 @@ SYS_MODULE_OBJ DRV_SPI_Initialize (
     dObj->nClients                  = 0;
     dObj->spiTokenCount             = 1;
     dObj->lastClientHandle          = DRV_HANDLE_INVALID;
+    dObj->lastTxByte                = 0xFFU;
     dObj->interruptNestingCount     = 0;
     dObj->isExclusive               = false;
     dObj->txDMAChannel              = spiInit->dmaChannelTransmit;
@@ -1369,6 +1435,8 @@ DRV_HANDLE DRV_SPI_Open(
             clientObj->setup.chipSelect     = SYS_PORT_PIN_NONE;
             clientObj->setupChanged         = false;
             clientObj->holdCs               = false;
+            clientObj->handoverArm          = false;
+            clientObj->handoverValid        = false;
             clientObj->drvIndex             = drvIndex;
 
             return clientObj->clientHandle;

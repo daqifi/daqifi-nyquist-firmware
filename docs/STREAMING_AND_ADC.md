@@ -198,6 +198,7 @@ SYSTem:STReam:STATS:CLEar  # Reset all counters
 - `TimerISRCalls < freq × duration` → timer is rate-limited (PIC32MZ ~90 kHz hardware ceiling)
 - `TimerISRCalls == TotalSamples + QueueDropped` → every ISR is accounted for; nothing lost between ISR and deferred task (should always hold)
 - `QueueDroppedSamples > 0` → sample pool exhausted (encoder/output too slow for the rate the timer is firing)
+  - A dropped tick still starts that tick's conversions (#1651), so the first sample delivered after a stall is one period old, the normal cached-path lag. Before #1651 a dropped tick skipped the trigger, and on a software-triggered module (the AD7609 on NQ2/NQ3) the first sample after a stall carried the last conversion from before it under a fresh timestamp.
 - `UsbDroppedBytes / SdDroppedBytes > 0` → encoder is fine but transport can't keep up
 
 **One byte-drop cause is NOT back-pressure (#1021).** A `*DroppedBytes` rise
@@ -228,12 +229,15 @@ rest stays queued for the next wake rather than being dropped whole. The
 full-buffer first encode is kept for **CSV and JSON**, whose "this row fits no
 buffer" test needs it; for them the paragraph above still applies, and #1568
 stays open on them. A session that **streams the digital port** is bounded
-like any other: the fast path pairs each digital sample by stamp (#1567), so a
-backlog cut over several calls keeps every pair. The full buffer is kept for a
+like any other: each tick's digital sample rides in its own sample set (#1570),
+so a backlog cut over several calls cannot separate a set from its digital
+value. The full buffer is kept for a
 session that **writes the SD ring** (SD, USB+SD, or SD logging beside USB): the SD manager drains whole
 512 B sectors only, and an iteration that finds under 128 B free in the SD ring
 sheds its batch, so splitting a backlog that one write used to hold could strand
 a sub-sector tail or shed the remainder. #1568 stays open there too.
+
+**The digital port rides in the sample set (#1570).** When a session starts with `DIO:PORt:ENAble 1` (and is not a PIPELINE benchmark), each analog sample set carries one more `uint32` after its analog values: the tick's digital sample, valid-pin mask in the high 16 bits and pin values in the low 16 (`AInSample_DioSlot`, `AInSample_PackDio`). The deferred task drives and reads the port and writes that slot **before** the set is queued, so a tick is delivered whole or lost whole. The flag (`Streaming_DioInSet`) is frozen by each start path after the quiesce, from `Streaming_SessionLogsDio`; it sizes the pool's stride (`AInSampleList_StreamElementSize`), and the SD header's `digital_port_logged` reads it too, so the header and the layout cannot disagree. All three encoders read the digital value out of the set they are encoding: PB puts it in the set's message, CSV in the set's row, and JSON in the set's object (`"di"`, aged 0). When a set has no valid analog channel, PB sends the digital sample as a message of its own and JSON as an object of its own, each stamped with the set's stamp. There is no digital queue any more. Before #1570 a separate 256-entry digital queue overflowed under backpressure while the 1100-entry set queue did not, and the CSV encoder, which paired the two queues by position, then wrote rows whose digital value belonged to another tick. An encoder that drops a set books it as **two** samples in `EncoderDroppedSamples` when the set carried a digital value. `DioDroppedSamples` and `DioDroppedSamplesSteady` stay in `SYSTem:STReam:STATS?` for clients that read them, and always read 0.
 
 **Thread safety:** `TotalSamplesStreamed`, `TotalBytesStreamed`, and `TimerISRCalls` are 64-bit counters (safe for million-year sessions). The first two are protected by `taskENTER_CRITICAL`/`taskEXIT_CRITICAL` on each increment and during snapshot reads. Drop counters remain 32-bit (atomic on PIC32MZ). `TimerISRCalls` lives in a separate `static volatile uint64_t gTimerISRCalls` global, incremented in true ISR context (TIMER_5 — the 32-bit TMR4/5 streaming-timer pair's vector, priority 3, ≤ max-syscall 4) by a single writer (no critical section needed because same-source can't preempt itself); the snapshot read uses `taskENTER_CRITICAL` which raises the syscall priority above the kernel-managed ISR threshold and blocks the timer, making the non-atomic 64-bit read coherent.
 
@@ -337,6 +341,8 @@ The firmware computes a maximum safe streaming frequency as a `min()` of an **AD
 
 **Effective limit (NQ1):** `min(Streaming_AdcAdditiveCap_NQ1(nT1, nT2user, nMon, isPB, isJson, voltagePrecision), MC12b_HardwareScanMaxFreq(scanCount) [only when a scan is armed], TransportMax(interface, encoding, n))`
 
+**A USB stream that also logs to SD is capped for the log too (#1628).** START logs to SD on any non-WiFi interface when `SD:ENAble 1` and a file name is set (`Streaming_SdLoggingFor`, the one predicate START and the cap share). `INTerface 0` with the log on is the USB+SD workload (same buffer partition, same encoder path, same SD writes), so it takes the USB+SD transport curve (`Streaming_SessionTransportMaxFreq`), the one curve measured on that workload (#719), and `INTerface 0` + log and `INTerface 3` get one cap. On NQ1 the SD writer-vs-scan term `Streaming_SdAdditiveCap_NQ1` (#574) now applies to every session with at least one analog channel that writes the log: SD, and USB or USB+SD with logging on (`Streaming_SdAdditiveApplies`). A session with no analog channel (digital port only) gets no SD term on any interface, as the SD interface already did. That is a known gap, not a sound exemption: with OBDiag on (the default) such a session still arms the scan, the term was never fitted at zero user channels, and its SD rate is unmeasured (#1653). For `INTerface 3` that lowers some scan-armed ProtoBuf cells to the SD writer's measured ceiling; it is never-over by argument (the same writer task, plus a USB stream's load), not by a USB+SD measurement. The SD interface's own CSV/JSON curves are not used for USB + log: they were pulled down by many-channel SD-only soaks and sit far under rates measured clean on USB+SD at low channel counts (CSV 2 ch: 2,571 Hz against 7,500 Hz validated). Before #1628 only the USB terms applied to `INTerface 0` + log: at 5 channels of CSV it was admitted at 5,978 Hz and the log dropped about three quarters of its data while the USB side stayed clean. The cap there is now 3,000 Hz (`15000/5`), under the 3,475 Hz measured clean. SD-only and WiFi caps are unchanged.
+
 The last two additive arguments are **#832** and both exist to keep a raise
 inside the conditions it was measured under. `isJson` excludes JSON from the
 pure-T1 CSV refit — it shares that branch and is *additive-bound* at USB 1ch,
@@ -368,9 +374,12 @@ config) still keeps the #563 law via the shared `else`, unmeasured at
 precision 4 and tracked as follow-ups; so is JSON at precisions 5–10, and
 JSON on NQ2/NQ3.
 **The digital port is a cap input for exactly one cell (#1569).** With
-`DIO:PORt:ENAble 1`, JSON writes each digital sample as an object of its own
-beside each sample set's, so a steady stream carries two objects per tick, and a
-single NQ1 channel over USB is capped at 70 % of 8602 Hz. On the shipped encoder
+`DIO:PORt:ENAble 1`, JSON writes each tick's digital sample into its set's
+object as a one-element `"di"` aged 0 (#1570; under #1569 it was an object of
+its own beside each set's, two objects per tick), and a single NQ1 channel over
+USB is capped at 70 % of 8602 Hz. The cap was fitted to the two-object encoding;
+the one-object encoding writes fewer bytes and fewer objects per tick, so the
+cap is kept as an upper bound by argument, not by a new measurement. On the shipped encoder
 6021 Hz fits and so did 6451 Hz (characterisation only; 80 % was not tried).
 70 % was set on an earlier encoder version that failed at 6451 Hz, and the
 operator kept it after the re-fit.
