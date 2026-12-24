@@ -64,13 +64,17 @@ extern const char* const COMMON_CSV_CHANNEL_HEADERS_SUBSEQUENT[16];
 // Common PowerConfig, UIConfig (NQ1 LED patterns), StreamingConfig
 // =============================================================================
 
-#define COMMON_POWER_CONFIG { \
+/* #1616: curSelDriven = whether this variant drives the 5.5 V rail's
+ * current-limit select (PWR_5V_CUR_SEL_PIN). True only where the variant's
+ * schematic has been checked: NQ1 (v2.0.0). */
+#define COMMON_POWER_CONFIG(curSelDriven) { \
     .EN_Vref_Ch = PWR_VREF_EN_PORT, .EN_Vref_Bit = PORTS_BIT_POS_15, \
     .EN_3_3V_Ch = PWR_3_3V_EN_PORT, .EN_3_3V_Bit = PORTS_BIT_POS_12, \
     .EN_5_10V_Ch = PWR_5V_EN_PORT, .EN_5_10V_Bit = PORTS_BIT_POS_0, \
     .EN_12V_Ch = PWR_12V_EN_PORT, .EN_12V_Bit = PORTS_BIT_POS_15, \
     .USB_Dp_Ch = USB_DP_MON_PORT, .USB_Dp_Bit = PORTS_BIT_POS_9, \
     .USB_Dn_Ch = USB_DN_MON_PORT, .USB_Dn_Bit = PORTS_BIT_POS_10, \
+    .CUR_SEL_Driven = (curSelDriven), .CUR_SEL_Pin = PWR_5V_CUR_SEL_PIN, \
     .BQ24297Config = { \
         .INT_Ch = BATT_MAN_INT_PORT, .INT_Bit = PORTS_BIT_POS_4, \
         .OTG_Ch = BATT_MAN_OTG_PORT, .OTG_Bit = PORTS_BIT_POS_5, \

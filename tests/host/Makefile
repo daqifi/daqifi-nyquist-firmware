@@ -9971,7 +9971,18 @@ check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_fram
 check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml ../../bootloader/firmware/src/system_config/usbdevice_pic32mz_ef_sk/system_config.h $(RECIPES)
 	@python3 check_1626_dio_enable_boot_latch.py
 
-run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+# #1616: the 5.5 V rail's current-limit select (RK6) is released at init,
+# driven LOW only while the 5 V rail is on, never high, and on NQ1 only.
+# Reads GPIO_Initialize, the bootloader's port setup, PowerApi.c, the board
+# configs, all of firmware/src (outside vendor and generated GPIO trees) and
+# the MCC core.yml, then requires its mutants to fail.
+.PHONY: check-1616-cur-sel
+check-1616-cur-sel: check_1616_cur_sel.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../bootloader/firmware/src/system_config/usbdevice_pic32mz_ef_sk/system_config.h ../../firmware/src/HAL/Power/PowerApi.c ../../firmware/src/HAL/Power/PowerApi.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/NQ1BoardConfig.c ../../firmware/src/state/board/NQ2BoardConfig.c ../../firmware/src/state/board/NQ3BoardConfig.c ../../firmware/daqifi.X/daqifi_default/components/core.yml $(RECIPES)
+	@python3 check_1616_cur_sel.py --self-test >/dev/null \
+	  || { python3 check_1616_cur_sel.py --self-test; exit 1; }
+	@python3 check_1616_cur_sel.py
+
+run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1616-cur-sel check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \

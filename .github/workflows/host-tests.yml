@@ -367,6 +367,12 @@ name: host-tests
 #     setup (bootloader/.../usbdevice_pic32mz_ef_sk/**), all already covered,
 #     AND the MCC project file firmware/daqifi.X/daqifi_default/components/
 #     core.yml, which is outside firmware/src and gets its own entry.
+#   - check_1616_cur_sel.py (#1616): reads plib_gpio.c (config/default/**),
+#     PowerApi.c/.h (HAL/**), the board configs (state/**), every other
+#     firmware/src source (covered by the entries below) and the bootloader's
+#     port setup (bootloader/.../usbdevice_pic32mz_ef_sk/**), AND the MCC
+#     project file firmware/daqifi.X/daqifi_default/components/core.yml, which
+#     is outside firmware/src and gets its own entry.
 
 on:
   pull_request:
@@ -583,8 +589,9 @@ on:
       # #881: test_881_wifi_reset.c splices Iperf2_Stop()/MaybeAutoReset() out
       # of this file (iperf2's auto-reset is one of the hard-reset callers).
       - 'firmware/src/services/wifi_services/iperf2/iperf2.c'
-      # #1626: check_1626_dio_enable_boot_latch.py reads the MCC project file the
-      # GPIO PLIB is generated from, so an MCC-only change must run it.
+      # #1626 (check_1626_dio_enable_boot_latch.py) and #1616
+      # (check_1616_cur_sel.py) read the MCC project file the GPIO PLIB is
+      # generated from, so an MCC-only change must run them.
       - 'firmware/daqifi.X/daqifi_default/components/core.yml'
   push:
     branches: [main]
@@ -767,8 +774,9 @@ on:
       # #881: test_881_wifi_reset.c splices Iperf2_Stop()/MaybeAutoReset() out
       # of this file (iperf2's auto-reset is one of the hard-reset callers).
       - 'firmware/src/services/wifi_services/iperf2/iperf2.c'
-      # #1626: check_1626_dio_enable_boot_latch.py reads the MCC project file the
-      # GPIO PLIB is generated from, so an MCC-only change must run it.
+      # #1626 (check_1626_dio_enable_boot_latch.py) and #1616
+      # (check_1616_cur_sel.py) read the MCC project file the GPIO PLIB is
+      # generated from, so an MCC-only change must run them.
       - 'firmware/daqifi.X/daqifi_default/components/core.yml'
 
 permissions:

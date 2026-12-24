@@ -356,6 +356,27 @@ bool ReadGpioPinStateLatched(GPIO_PORT port, uint32_t mask) {
     return GPIO_PortLatchRead(port)& (1 << mask);
 }
 
+/* #1616: select the protected 5.5 V rail's current limit (AP2553 U15 on NQ1).
+ * high: CUR_SEL driven LOW, R_LIM = 39 kOhm, ~0.61-0.73 A.
+ * low:  CUR_SEL released (input), R_LIM = 239 kOhm, ~0.11-0.14 A.
+ * The pin is NEVER driven high (out of the AP2553's specified range): the latch
+ * is cleared BEFORE the pin is made an output, so it goes input -> output-low
+ * with no high step. No-op on a variant whose PowerConfig does not set
+ * CUR_SEL_Driven. Only Power_Init() and Power_Write() call this, so the high
+ * limit is selected exactly while the 5 V rail is on. */
+static void Power_SelectRailCurrentLimit(bool high) {
+    if (!pConfig->CUR_SEL_Driven) {
+        return;
+    }
+    if (high) {
+        GPIO_PinClear(pConfig->CUR_SEL_Pin);         /* latch 0 first (no pin change while input) */
+        GPIO_PinOutputEnable(pConfig->CUR_SEL_Pin);  /* input -> output-low */
+    } else {
+        GPIO_PinInputEnable(pConfig->CUR_SEL_Pin);   /* release: low limit */
+        GPIO_PinClear(pConfig->CUR_SEL_Pin);         /* keep the latch 0 for the next enable */
+    }
+}
+
 void Power_Init(
         tPowerConfig *pInitConfig,
         tPowerData *pInitData,
@@ -363,6 +384,16 @@ void Power_Init(
     pConfig = pInitConfig;
     pData = pInitData;
     pWriteVariables = pInitVars;
+
+    /* #1616: release CUR_SEL first, before anything here or later can turn
+     * the 5 V rail on. The bootloader's SYS_PORTS_Initialize makes RK6 an
+     * output at latch 0 and GPIO_Initialize never changes its direction, so
+     * after a bootloader handoff RK6 is driven low from reset until this line
+     * (CRC, settings load, scheduler start). That window is harmless: the
+     * rail is off throughout (GPIO_Initialize latches PWR_5V_EN low and only
+     * Power_Write turns it on), and the AP2553's limit only matters while it
+     * conducts. Without this release RK6 would stay driven for the whole run. */
+    Power_SelectRailCurrentLimit(false);
 
     /* Defensive zero-init for retained-RAM safety (#409). tPowerData and
      * tPowerWriteVars live in COHERENTBSS / kseg0 best-fit .bss.* — neither
@@ -418,10 +449,6 @@ void Power_Init(
     PWR_3_3V_EN_Set();           // LATH bit 12 = 1 (no pin change yet — still input)
     PWR_3_3V_EN_OutputEnable();  // TRIS bit 12 = 0 (output, drives high)
     pWriteVariables->EN_3_3V_Val = true;
-    
-    // Initialize other power pins to their default states
-    // Note: These would need their own macros if they exist
-    // For now, keeping the basic initialization
 }
 
 /* #1485: the power task's half of Power_StandbyHealthSample. The rails have
@@ -617,7 +644,6 @@ void Power_Write(void) {
     bool EN_Vref_Val_Current;
 
     EN_3_3V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_3_3V_Ch, pConfig->EN_3_3V_Bit);
-    EN_5_10V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_5_10V_Ch, pConfig->EN_5_10V_Bit);
     EN_12V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_12V_Ch, pConfig->EN_12V_Bit);
     EN_Vref_Val_Current = ReadGpioPinStateLatched(pConfig->EN_Vref_Ch, pConfig->EN_Vref_Bit);
 
@@ -652,15 +678,27 @@ void Power_Write(void) {
     }
 
     // Check to see if we are changing the state of these power pins
+    // #1616: the high current limit is selected only while the rail is on:
+    // after PWR_5V_EN goes high, and released before it goes low. The read,
+    // the compare and both writes sit in one critical section because
+    // Power_Write also runs on the SCPI transports (SYSTem:FORce5V5POWer):
+    // a rail-off preempting between PWR_5V_EN_Set() and the select would
+    // otherwise leave CUR_SEL driven low with the rail off. Single SFR
+    // stores only.
+    taskENTER_CRITICAL();
+    EN_5_10V_Val_Current = ReadGpioPinStateLatched(pConfig->EN_5_10V_Ch, pConfig->EN_5_10V_Bit);
     if (EN_5_10V_Val_Current != pWriteVariables->EN_5_10V_Val) {
         // PWR_5V_EN uses Port D, bit 0
         if (pWriteVariables->EN_5_10V_Val) {
             PWR_5V_EN_OutputEnable();
             PWR_5V_EN_Set();
+            Power_SelectRailCurrentLimit(true);
         } else {
+            Power_SelectRailCurrentLimit(false);
             PWR_5V_EN_Clear();
         }
     }
+    taskEXIT_CRITICAL();
     
     if (EN_12V_Val_Current != pWriteVariables->EN_12V_Val) {
         // PWR_12V_EN uses Port H, bit 15

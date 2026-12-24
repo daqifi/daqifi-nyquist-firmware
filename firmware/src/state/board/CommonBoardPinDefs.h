@@ -61,6 +61,12 @@ extern "C" {
 #define PWR_VREF_EN_PORT GPIO_PORT_J
 #define PWR_5V_EN_PORT GPIO_PORT_D
 #define PWR_12V_EN_PORT GPIO_PORT_H
+/* #1616: RK6 = net +5.5V_CUR_SEL on NQ1 (schematic v2.0.0): it sets the
+ * AP2553 current limit of the protected 5.5 V rail. Driven LOW it shorts R24,
+ * R_LIM = 39 kOhm (~0.61-0.73 A); released (input) R_LIM = R22 + R24 = 239 kOhm
+ * (~0.11-0.14 A). Never driven high. Only variants whose PowerConfig sets
+ * CUR_SEL_Driven touch it. */
+#define PWR_5V_CUR_SEL_PIN GPIO_PIN_RK6
 #define USB_DP_MON_PORT GPIO_PORT_H
 #define USB_DN_MON_PORT GPIO_PORT_H
 #define BATT_MAN_INT_PORT GPIO_PORT_A

@@ -171,7 +171,7 @@ const tBoardConfig NQ1BoardConfig = {
         },
         .Size = 24
     },
-    .PowerConfig = COMMON_POWER_CONFIG,
+    .PowerConfig = COMMON_POWER_CONFIG(true),
     .UIConfig = COMMON_UI_CONFIG,
     .StreamingConfig = COMMON_STREAMING_CONFIG,
     .csvChannelHeadersFirst = COMMON_CSV_CHANNEL_HEADERS_FIRST,

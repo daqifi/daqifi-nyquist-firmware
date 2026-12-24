@@ -57,6 +57,14 @@ typedef struct sPowerConfig{
     GPIO_PORT USB_Dn_Ch; 
     GPIO_PIN USB_Dn_Bit;
 
+    /* #1616: the 5.5 V rail's current-limit select (see PWR_5V_CUR_SEL_PIN).
+     * When CUR_SEL_Driven is true, Power_Write() drives CUR_SEL_Pin LOW (high
+     * limit) only while the 5 V rail is on, and releases it (low limit)
+     * otherwise. When false the pin is never touched: set it only on a
+     * variant whose schematic shows that net on that pin. */
+    bool CUR_SEL_Driven;
+    GPIO_PIN CUR_SEL_Pin;
+
    tBQ24297Config BQ24297Config;
 
 } tPowerConfig;
