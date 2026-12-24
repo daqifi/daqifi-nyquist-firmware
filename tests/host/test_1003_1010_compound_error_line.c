@@ -2063,6 +2063,84 @@ TEST(a_refused_line_end_is_given_up_quietly) {
     ASSERT_EQ(PopErr(&ctx), 0);
 }
 
+/* PR #1715 audit r3 (finding 2): a cut on the message's terminator alone
+ * has lost no reply byte once the line end that follows gets through, so it
+ * queues no -400 ... */
+TEST(a_cut_on_the_terminator_alone_queues_no_error_once_the_line_end_gets_through) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(gTransportCalls, 1 + SCPI_WRITE_MAX_RETRIES + 1);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... nor between its CR and its LF, once the LF gets through ... */
+TEST(a_cut_inside_the_terminator_queues_no_error_once_its_lf_gets_through) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(3);
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... and when that line end is refused too, the -400 it owed is queued,
+ * once, with no error line written through the cut and no third budget. */
+TEST(a_cut_terminator_whose_line_end_is_refused_queues_its_error) {
+    NEW_TEST_CONTEXT(ctx);
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?");
+    ASSERT_EQ(gTransportCalls, 1 + 2 * SCPI_WRITE_MAX_RETRIES);
+    Unstall();
+    ASSERT_CAPTURE_EQ("OK");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A reply ending in a bare LF still gets the terminator (#1452), and no line
+ * end follows a closed line: that terminator, cut, is lost for good, so its
+ * -400 is queued at once. (An empty reply is not this case: its empty field
+ * leaves the line open, so its line end is re-sent and it arrives whole.) */
+TEST(a_cut_terminator_after_a_closed_line_queues_its_error) {
+    NEW_TEST_CONTEXT(ctx);
+    LogRing_Push(&logBuffer.ring, "a\n", 2);
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "TEST:LOG?");
+    ASSERT_CAPTURE_EQ("a\n");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A separator the terminator write flushes is reply data: lost to the
+ * stall, the -400 is queued even though the line end then gets through ... */
+TEST(a_separator_lost_with_the_terminator_still_queues_its_error) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;TEST:NOWRITE?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... but once it is out, only the terminator was refused. */
+TEST(a_separator_out_and_the_terminator_cut_queues_no_error) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(3);
+    FeedLine(&ctx, "*OK?;TEST:NOWRITE?");
+    ASSERT_CAPTURE_EQ("OK;\r\n");
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A terminator cut for a TCP issuer that has already left owes nothing. */
+TEST(a_cut_terminator_for_a_departed_issuer_queues_nothing) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    StallFrom(2);
+    FeedLine(&ctx, "TEST:LEAVE;*OK?");
+    Unstall();
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
 /* A TCP issuer that leaves after the cut, before the message ends, gets no
  * line end: it is not its connection any more. */
 static scpi_result_t TestLeaveSet(scpi_t * context) {
@@ -2436,6 +2514,13 @@ int main(void) {
     RUN(a_cut_mid_line_ends_its_line_at_the_messages_end);
     RUN(a_tcp_cut_mid_line_ends_its_line_for_its_issuer);
     RUN(a_refused_line_end_is_given_up_quietly);
+    RUN(a_cut_on_the_terminator_alone_queues_no_error_once_the_line_end_gets_through);
+    RUN(a_cut_inside_the_terminator_queues_no_error_once_its_lf_gets_through);
+    RUN(a_cut_terminator_whose_line_end_is_refused_queues_its_error);
+    RUN(a_cut_terminator_for_a_departed_issuer_queues_nothing);
+    RUN(a_cut_terminator_after_a_closed_line_queues_its_error);
+    RUN(a_separator_lost_with_the_terminator_still_queues_its_error);
+    RUN(a_separator_out_and_the_terminator_cut_queues_no_error);
     RUN(a_line_end_is_not_sent_once_the_issuer_has_left);
     RUN(a_mid_stream_cut_after_payload_ends_its_line);
     RUN(a_mid_stream_cut_inside_the_first_reply_ends_its_line);

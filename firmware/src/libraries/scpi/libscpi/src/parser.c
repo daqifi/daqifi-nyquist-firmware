@@ -148,7 +148,9 @@ static size_t writeNewLine(scpi_t * context) {
              * (SCPIInterface.c) drops mid-stream when the message wrote no
              * payload. */
             context->framing_write = TRUE;
+            context->eom_write = TRUE;      /* PR #1715 audit r3 */
             len = writeData(context, SCPI_LINE_ENDING, strlen(SCPI_LINE_ENDING));
+            context->eom_write = FALSE;
             context->framing_write = FALSE;
         }
         flushData(context);
@@ -442,6 +444,8 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->cut_line_open = FALSE; /* #1689 */
     context->cut_after_cr = FALSE;  /* #1689 */
     context->cut_eol = FALSE;       /* #1689 */
+    context->eom_write = FALSE;     /* PR #1715 audit r3 */
+    context->cut_error_owed = FALSE;
 
     while (1) {
         r = scpiParser_detectProgramMessageUnit(state, data, len);
@@ -494,7 +498,9 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
      * own line end, once: SCPI_TransportWrite() gives this one write its own
      * retry budget and the usual stream and issuer checks, and if it is
      * refused too nothing is owed and no further error is queued. A cut
-     * between the CR and the LF of a line end gets only the LF. */
+     * between the CR and the LF of a line end gets only the LF. A cut on the
+     * terminator alone queued no -400 yet: this write decides it (PR #1715
+     * audit r3, see SCPI_TransportWrite()). */
     if (context->reply_cut && context->cut_line_open) {
         const char * eol = SCPI_LINE_ENDING;
         size_t eolLen = strlen(SCPI_LINE_ENDING);
@@ -514,6 +520,7 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->reply_cut = FALSE;     /* #1689: and a cut ends with it */
     context->cut_line_open = FALSE;
     context->cut_after_cr = FALSE;
+    context->cut_error_owed = FALSE;
 
     return result;
 }

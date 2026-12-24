@@ -1199,6 +1199,16 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
             microrl_set_echo(&gpServerData->client.console, echoOn);
         }
         microrl_clear_history(&gpServerData->client.console);
+        // #1713: nor the SCPI error queue, which belongs to the one TCP context
+        // every connection shares. What a departed client left there (a cut
+        // reply's -400, the -200 of a reply whose issuer had gone) is nobody's
+        // to read. Cleared here, before this chunk's first command runs, so an
+        // error that command raises is kept. The queue only: the status and
+        // event registers stay as they are (SCPI_ErrorClear also drops the
+        // status byte's queue-not-empty bit, which only mirrors the queue, and
+        // its error callback, SCPI_TCP_Error, does nothing for 0). Same task
+        // as every push into this queue. USB has its own context, untouched.
+        SCPI_ErrorClear(&gpServerData->client.scpiContext);
         gConsoleGeneration = generation;
     }
 

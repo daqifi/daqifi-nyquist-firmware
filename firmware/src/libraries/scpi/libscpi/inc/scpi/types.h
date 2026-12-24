@@ -525,6 +525,13 @@ extern "C" {
         scpi_bool_t cut_line_open;
         scpi_bool_t cut_after_cr;
         scpi_bool_t cut_eol;
+        /* PR #1715 audit r3 (finding 2): eom_write marks writeNewLine()'s
+         * end-of-message terminator. A cut on that write alone has lost no
+         * reply byte if the line end that follows gets through, so its -400
+         * is owed (cut_error_owed) and queued only if that line end is
+         * refused too. Both reset with the message. */
+        scpi_bool_t eom_write;
+        scpi_bool_t cut_error_owed;
         scpi_fifo_t error_queue;
 #if USE_DEVICE_DEPENDENT_ERROR_INFORMATION && !USE_MEMORY_ALLOCATION_FREE
         scpi_error_info_heap_t error_info_heap;

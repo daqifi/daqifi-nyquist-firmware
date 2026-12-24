@@ -167,6 +167,21 @@ MUTANTS = (
      "        microrl_clear_history(&gpServerData->client.console);\n",
      "",
      "a_clean_line_boundary_still_forgets_the_closed_clients_history"),
+    ("e_queue_not_cleared",
+     "        SCPI_ErrorClear(&gpServerData->client.scpiContext);\n",
+     "",
+     "a_new_connection_starts_with_an_empty_error_queue"),
+    ("e_queue_cleared_after_the_chunk",
+     "        microrl_insert_char(&gpServerData->client.console, gRxProcessBuffer[j]);\n    }\n",
+     "        microrl_insert_char(&gpServerData->client.console, gRxProcessBuffer[j]);\n    }\n"
+     "    SCPI_ErrorClear(&gpServerData->client.scpiContext);\n",
+     "the_clear_runs_before_the_new_clients_first_command"),
+    ("e_queue_cleared_on_every_chunk",
+     "        SCPI_ErrorClear(&gpServerData->client.scpiContext);\n"
+     "        gConsoleGeneration = generation;\n    }\n",
+     "        gConsoleGeneration = generation;\n    }\n"
+     "    SCPI_ErrorClear(&gpServerData->client.scpiContext);\n",
+     "a_live_client_keeps_its_error_queue"),
     ("c_full_reset_at_a_clean_boundary",
      "        if (partial) {",
      "        if (1) {",

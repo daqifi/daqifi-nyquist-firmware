@@ -1416,9 +1416,11 @@ static void sd_get_read_tagged(TaskHandle_t task, UBaseType_t prio,
  * for (#599's replyGeneration; 0 and meaningless for USB). A client that
  * disconnects before its next command leaves its slot loaded, and disconnect
  * clears nothing that would help: wifi_tcp_server_CloseClientSocket() resets
- * buffers only -- it does not bump the generation, does not reset
- * client->scpiContext, and does not clear the SCPI error queue (microrl_init /
- * CreateSCPIContext run once, behind isInitDone). So without the generation
+ * buffers only -- it does not bump the generation and does not reset
+ * client->scpiContext (microrl_init / CreateSCPIContext run once, behind
+ * isInitDone). The SCPI error queue is cleared when the next connection's
+ * first chunk arrives (#1713), but this slot is not in that queue, and the
+ * drain runs at that chunk's first command, after the clear. So without the generation
  * the NEXT client to take the single TCP slot drains the previous client's
  * error on its first command. This is the same invariant, by the same
  * mechanism, that sd_card_manager_DataReadyCB already applies to the streamed

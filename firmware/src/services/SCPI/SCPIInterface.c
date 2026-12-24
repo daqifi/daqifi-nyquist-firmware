@@ -12685,15 +12685,22 @@ static bool SCPI_ReplyIssuerLive(const scpi_t * context) {
  * Recorded only for a live issuer: a line left by a client that has gone is
  * nobody's to close. Set after the push, so the -400's own error echo (which
  * the latch drops) cannot be mistaken for that line end. */
-static void SCPI_ReplyCut(scpi_t * context, bool lineOpen) {
+static void SCPI_ReplyCut(scpi_t * context, bool lineOpen, bool atTerminator) {
     context->reply_cut = TRUE;
     context->cut_line_open = FALSE;
     if (!SCPI_ReplyIssuerLive(context)) {
         LOG_E("SCPI: reply cut after the TCP client left; no error queued");
         return;
     }
-    SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
     context->cut_line_open = lineOpen ? TRUE : FALSE;
+    if (atTerminator && lineOpen) {
+        /* PR #1715 audit r3 (finding 2): only the message's terminator was
+         * refused, and SCPI_Parse() now sends its line end. If that gets
+         * through, the host has the whole reply, so the -400 waits on it. */
+        context->cut_error_owed = TRUE;
+        return;
+    }
+    SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
 }
 
 size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
@@ -12718,13 +12725,22 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
             return 0u;
         }
         bool eolCounted = false;
-        if (!context->msg_payload && !mayFrame(&eolCounted)) {
-            return 0u;
+        size_t eolWritten = 0u;
+        if (context->msg_payload || mayFrame(&eolCounted)) {
+            eolWritten = SCPI_WriteWithRetry(writeFn, data, len);
+            if (eolCounted) {
+                Streaming_ExitGatedCommand();
+            }
         }
-        const size_t eolWritten = SCPI_WriteWithRetry(writeFn, data, len);
-        if (eolCounted) {
-            Streaming_ExitGatedCommand();
+        /* PR #1715 audit r3 (finding 2): a cut on the terminator alone queued
+         * nothing yet. Delivered: the reply is whole, no error. Not: the
+         * -400 it owed. cut_eol is cleared first, so the transport's error
+         * echo meets a plain cut and writes nothing (no third budget). */
+        context->cut_eol = FALSE;
+        if (context->cut_error_owed && (eolWritten < len)) {
+            SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
         }
+        context->cut_error_owed = FALSE;
         return eolWritten;
     }
     const scpi_bool_t framing = context->framing_write || (len == 0u);
@@ -12802,7 +12818,7 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
         if ((!framing && (written > 0u)) || (delimiterWritten > 0u)) {
             context->msg_payload = TRUE;
         }
-        SCPI_ReplyCut(context, lineOpen);
+        SCPI_ReplyCut(context, lineOpen, context->eom_write && !stalled);
         context->cut_after_cr = (context->cut_line_open && (lastOut == '\r'));
         return written;
     }
