@@ -132,7 +132,7 @@ void csv_ResetEncoder(void) {
  * Uses pre-computed strings from flash to minimize file rotation latency.
  * Critical for maintaining data continuity at high sample rates (15kHz+).
  */
-static size_t generateHeader(char *out, size_t rem, AInRuntimeArray* channelConfig,
+static size_t generateHeader(char *out, size_t rem,
                              bool dioEnabled, bool compact) {
     char *q = out;
 
@@ -210,6 +210,11 @@ static size_t generateHeader(char *out, size_t rem, AInRuntimeArray* channelConf
         return 0;  // Safety check - arrays must be initialized
     }
 
+    /* Name the channels the rows carry: the set the channel mapping was built
+     * from (enabled AND public), not the enable flag alone. On NQ3 the private
+     * monitoring channels are slots 8-15 and always enabled, so the flag alone
+     * names seven columns that no row has. */
+    const uint64_t selection = Streaming_GetChannelMappingSelection();
     bool firstCol = true;
     if (compact) {
         /* #619: one leading timestamp column, then value-only names. The
@@ -221,7 +226,7 @@ static size_t generateHeader(char *out, size_t rem, AInRuntimeArray* channelConf
         q = fast_strcpy_bounded(q, &rem, CSV_COMPACT_TS_HEADER);
         firstCol = false;
         for (int i = 0; i < MAX_AIN_PUBLIC_CHANNELS; i++) {
-            if (channelConfig->Data[i].IsEnabled) {
+            if ((selection & ((uint64_t)1u << i)) != 0u) {
                 const char* valName = strrchr(headerFirst[i], ',');
                 if (valName == NULL) {
                     LOG_E("[CSV] Malformed channel header at %d", i);
@@ -233,7 +238,7 @@ static size_t generateHeader(char *out, size_t rem, AInRuntimeArray* channelConf
         }
     } else {
         for (int i = 0; i < MAX_AIN_PUBLIC_CHANNELS; i++) {
-            if (channelConfig->Data[i].IsEnabled) {
+            if ((selection & ((uint64_t)1u << i)) != 0u) {
                 const char* header = firstCol ? headerFirst[i] : headerSubsequent[i];
                 q = fast_strcpy_bounded(q, &rem, header);
                 firstCol = false;
@@ -259,14 +264,12 @@ bool csv_IsHeaderSent(void) {
 
 size_t csv_GenerateHeaderToBuffer(char* buffer, size_t size) {
     if (!buffer || size < 2) return 0;
-    AInRuntimeArray* channelConfig = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_AIN_CHANNELS);
-    if (!channelConfig) return 0;
     bool* pDioEnable = (bool*)BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
     bool dioEnabled = (pDioEnable && *pDioEnable);
     StreamingRuntimeConfig *pHdrCfg = BoardRunTimeConfig_Get(
             BOARDRUNTIME_STREAMING_CONFIGURATION);
     bool compact = (pHdrCfg != NULL) && (pHdrCfg->Encoding == Streaming_CsvCompact);
-    size_t len = generateHeader(buffer, size - 1, channelConfig, dioEnabled, compact);
+    size_t len = generateHeader(buffer, size - 1, dioEnabled, compact);
     if (len > 0 && len < size) buffer[len] = '\0';
     return len;
 }
@@ -592,7 +595,7 @@ size_t csv_Encode(
 
     // Generate header on first call
     if (!csvHeaderSent) {
-        size_t headerLen = generateHeader(p, rem, channelConfig, dioEnabled, compact);
+        size_t headerLen = generateHeader(p, rem, dioEnabled, compact);
         if (headerLen == 0) {
             // Not enough space to write header; don't emit partial data
             *p = '\0';
