@@ -2988,6 +2988,20 @@ static scpi_result_t SCPI_RefuseSessionStartBusy(scpi_t * context,
  * Every session, not only a WiFi one, so the pair is symmetric:
  * Iperf2_RefuseIfStreaming refuses whatever the interface, and an SD session
  * shares SPI4 with the WINC as well. */
+/* #1712: a stream arm while SD:BENCHmark runs would tear down the
+ * benchmark's SD write (the start's teardown acts on mode == WRITE alone) and,
+ * with SD logging armed, write benchmark chunks into the session's file.
+ * -221: the settings conflict, as the other mid-session refusals. The same
+ * claim is read again inside each arm's publish section (SD_BenchmarkInProgress). */
+static bool SCPI_RefuseSessionStartIfSdBench(scpi_t * context, const char *what) {
+    if (!SD_BenchmarkInProgress()) {
+        return false;
+    }
+    LOG_E("%.40s refused (#1712): SD benchmark in progress", what);
+    SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
+    return true;
+}
+
 static bool SCPI_RefuseSessionStartIfIperf(scpi_t * context, const char *what) {
     if (!Iperf2_IsActive()) {
         return false;
@@ -3123,7 +3137,8 @@ static scpi_result_t SCPI_RunSessionStartClaimed(scpi_t * context,
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, what);
     }
-    if (SCPI_RefuseSessionStartIfIperf(context, what)) {
+    if (SCPI_RefuseSessionStartIfIperf(context, what) ||
+        SCPI_RefuseSessionStartIfSdBench(context, what)) {
         Streaming_EndSessionStart();
         return SCPI_RES_ERR;
     }
@@ -3305,7 +3320,10 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
     bool mappingMoved = false;
     bool stopInFlight = false;
     bool stopRequested = false;
+    bool sdBenchBusy;
     taskENTER_CRITICAL();
+    /* #1712: a benchmark that claimed after the front door's check. */
+    sdBenchBusy = SD_BenchmarkInProgress();
     /* #1201/#1226: computed FIRST, ahead of cfgBusy, matching the ordering
      * both other arms use -- so a stop or power-off that landed anywhere in
      * this command's window is reported as itself rather than folded into
@@ -3366,7 +3384,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
                                 pBoardConfig, (const AInRuntimeArray*)pRtAin)
                         != mappingSelAtBuild) || Streaming_DioLayoutMoved();
     }
-    if (!cfgBusy && !mappingMoved && !stopRequested) {
+    if (!cfgBusy && !mappingMoved && !stopRequested && !sdBenchBusy) {
         pStreamCfg->ClockPeriod = periodCycles - 1;
         pStreamCfg->Frequency = (uint64_t)freq;
         pStreamCfg->IsEnabled = true;
@@ -3377,7 +3395,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
      * above -- so every "did WE arm it?" test below is this, not cfgBusy
      * alone.  Getting that wrong would disarm a concurrent session's
      * IsEnabled on the mapping-moved path. */
-    const bool armRefused = cfgBusy || mappingMoved || stopRequested;
+    const bool armRefused = cfgBusy || mappingMoved || stopRequested || sdBenchBusy;
 
     /* Only pump the state machine if we actually armed. On the refused path
      * Streaming_UpdateState() would call Streaming_Stop(), and if a concurrent
@@ -3412,6 +3430,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
                       : cfgBusy ? "refused, a streaming config change is in flight (#847)"
                       : mappingMoved
                       ? "refused, the enabled-channel set moved after the mapping was built (#868)"
+                      : sdBenchBusy ? "refused (#1712): SD benchmark in progress"
                       : "streaming failed to start");
         if (!armRefused) {
             /* Disarm only what THIS call armed. On either refused path
@@ -3428,7 +3447,11 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
          * back. Every exit from this function restores the same four things. */
         Streaming_RestoreRateConfigured(savedRateConfigured);
         RestoreSdMode(savedSdMode);
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        /* #1712: the benchmark refusal is the front door's -221, whichever
+         * side of the front door the benchmark claimed on. */
+        SCPI_ErrorPush(context, (sdBenchBusy && !stopRequested && !cfgBusy && !mappingMoved)
+                                ? SCPI_ERROR_SETTINGS_CONFLICT
+                                : SCPI_ERROR_EXECUTION_ERROR);
         return SCPI_RES_ERR;
     }
 
@@ -4002,9 +4025,12 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     bool stopInFlight = false;
     bool stopRequested = false;
     bool issuerLeft = false;
+    bool sdBenchBusy;
     taskENTER_CRITICAL();
     /* #1492: the issuing TCP client is gone -- nothing to arm for. */
     issuerLeft = FindIssuerGone(basis);
+    /* #1712: a benchmark that claimed after the front door's check. */
+    sdBenchBusy = SD_BenchmarkInProgress();
     /* #938: same three-way split SCPI_StartStreamingClaimed uses -- see
      * gStreamStopsActive's declaration below for why all three terms are
      * each needed. The two PINNED terms are the SWEEP's, not this step's:
@@ -4070,7 +4096,7 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
         inputsGone = (selNow == 0u);
     }
     if (!cfgBusy && !mappingMoved && !inputsGone && !stopRequested &&
-        !issuerLeft) {
+        !issuerLeft && !sdBenchBusy) {
         cfg->ClockPeriod = periodCycles - 1;
         cfg->Frequency = (uint64_t)freq;
         cfg->IsEnabled = true;
@@ -4079,7 +4105,7 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
     /* #868/#891/#938: this step armed nothing on any of the four refusals, so
      * every "did WE arm it?" test below is this rather than cfgBusy alone. */
     const bool armRefused = cfgBusy || mappingMoved || inputsGone || stopRequested ||
-                            issuerLeft;
+                            issuerLeft || sdBenchBusy;
     /* Only pump the state machine if we actually armed -- on the refused path
      * Streaming_UpdateState() would Streaming_Stop() a concurrent session. */
     if (!armRefused) {
@@ -4118,6 +4144,7 @@ static bool FindMeasureStep(StreamingRuntimeConfig* cfg,
                       : cfgBusy ? "a streaming config change is in flight (#847)"
                       : inputsGone
                       ? "no ADC channels are enabled (#891)"
+                      : sdBenchBusy ? "an SD benchmark is in progress (#1712)"
                       : "the enabled-channel set moved after the mapping was built (#868)");
         } else {
             /* #938: the OTHER *outStartFailed producer, and until this line it
@@ -7513,7 +7540,10 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * command set -- which is precisely the wrong thing to hand someone
      * debugging this refusal (Qodo). */
     StreamingInterface ifaceObserved = ifaceForStart;
+    bool sdBenchBusy;
     taskENTER_CRITICAL();
+    /* #1712: a benchmark that claimed after the front door's check. */
+    sdBenchBusy = SD_BenchmarkInProgress();
     /* #861: did a stop land since this START began? Read INSIDE this section,
      * because the section is what makes the answer usable: a stop cannot slip
      * between the test and the publish below, since the publish happens with
@@ -7641,7 +7671,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
         capRevoked = ((uint32_t)freq > revalidatedMax);
     }
     if (!capRevoked && !ifaceMoved && !inputsGone && !cfgChanging &&
-        !mappingMoved && !stopRequested) {
+        !mappingMoved && !stopRequested && !sdBenchBusy) {
         /* #848: the rate becomes visible HERE, in the same section that
          * publishes IsEnabled, so no refusal path can leave a rejected rate
          * behind and no reader can see a rate the session is not running at.
@@ -7724,6 +7754,24 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
         LOG_E("STR:START refused (#847): a config change is in flight on the "
               "other SCPI transport. Retry.");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_StartFailedAfterStop();
+    }
+
+    if (sdBenchBusy) {
+        /* #1712: a benchmark claimed after the front door's check. Same
+         * unwind as cfgChanging: this START published the interface, so it
+         * puts it back. Its SD arm above already ran over the benchmark's
+         * write (#871: mode == WRITE carries no owner); refusing here keeps
+         * the benchmark's chunks out of a session recording. */
+        if (sdLoggingRequested) {
+            SCPI_ReleaseSdLoggingArm(pSDCardSettings);
+        }
+        SCPI_ClearStreamingOperBits(pRunTimeStreamConfig);
+        SCPI_UnpublishStartInterface(pRunTimeStreamConfig, ifaceForStart,
+                                     ifaceAtDetect, ifaceGenPinned,
+                                     ifaceSetsPinned);
+        LOG_E("STR:START refused (#1712): SD benchmark in progress");
+        SCPI_ErrorPush(context, SCPI_ERROR_SETTINGS_CONFLICT);
         return SCPI_StartFailedAfterStop();
     }
 
@@ -8021,7 +8069,8 @@ static scpi_result_t SCPI_StartStreaming(scpi_t * context) {
     if (Streaming_BeginSessionStart() != STREAM_START_CLAIM_OK) {
         return SCPI_RefuseSessionStartBusy(context, "SYSTem:STReam:START");
     }
-    if (SCPI_RefuseSessionStartIfIperf(context, "SYSTem:STReam:START")) {
+    if (SCPI_RefuseSessionStartIfIperf(context, "SYSTem:STReam:START") ||
+        SCPI_RefuseSessionStartIfSdBench(context, "SYSTem:STReam:START")) {
         Streaming_EndSessionStart();
         return SCPI_RES_ERR;
     }

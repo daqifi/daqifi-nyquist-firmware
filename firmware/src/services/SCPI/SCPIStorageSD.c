@@ -1103,6 +1103,10 @@ typedef struct {
  * the claim still takes a critical section (#736). */
 static volatile SDBenchmarkResults_t gSDBenchmarkResults = {0};
 
+bool SD_BenchmarkInProgress(void) {
+    return gSDBenchmarkResults.testInProgress;   /* #1712, see the header */
+}
+
 /* #1336: the file the last completed benchmark wrote, as SD:LISt? spells it,
  * and how many files the run produced. "" and 0 whenever the firmware cannot
  * vouch for them (Util/SdBenchReport.h lists the cases). Not volatile and not

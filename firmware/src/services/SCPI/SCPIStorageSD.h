@@ -95,6 +95,16 @@ scpi_result_t SCPI_StorageSDInfo(scpi_t * context);
  */
 const char *SD_SuspendReasonText(void);
 
+/**
+ * #1712: TRUE while SYSTem:STORage:SD:BENCHmark holds its testInProgress
+ * claim. A stream arm (START, THRoughput, WIFI:FINd?) refuses on it, at its
+ * front door and again inside the critical section that publishes IsEnabled,
+ * so a benchmark claiming in between is still caught. The benchmark makes the
+ * mirror check, SD_StreamingIsLive(), inside its own claim section (#854).
+ * One aligned bool load: atomic, and safe inside a critical section.
+ */
+bool SD_BenchmarkInProgress(void);
+
     /* Provide C++ Compatibility */
 #ifdef __cplusplus
 }

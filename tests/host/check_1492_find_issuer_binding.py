@@ -135,11 +135,13 @@ def problems(scpi_raw, tcp_raw, mgr_raw):
         out.append('W3: FindIssuerGone is not read first inside the arm\'s '
                    'critical section')
     elif not re.search(r'if \(!cfgBusy && !mappingMoved && !inputsGone && '
-                       r'!stopRequested && !issuerLeft\) \{ cfg->ClockPeriod',
-                       crit.group(1)):
+                       r'!stopRequested && !issuerLeft(?: && ![A-Za-z]+)*\) '
+                       r'\{ cfg->ClockPeriod',
+                       crit.group(1)):   # #1712 appends !sdBenchBusy
         out.append('W3: issuerLeft does not block the IsEnabled publish')
     if not re.search(r'const bool armRefused = cfgBusy \|\| mappingMoved \|\| '
-                     r'inputsGone \|\| stopRequested \|\| issuerLeft;', s):
+                     r'inputsGone \|\| stopRequested \|\| issuerLeft'
+                     r'(?: \|\| [A-Za-z]+)*;', s):   # #1712 appends sdBenchBusy
         out.append('W3: issuerLeft is not an arm refusal')
 
     # W4
@@ -260,8 +262,8 @@ def self_test():
          '? wifi_tcp_server_GetIssuerGeneration() : 0u,',
          '? 0u : 0u,'),
         ('W3 publish ignores issuerLeft', 'scpi',
-         '!stopRequested &&\n        !issuerLeft) {',
-         '!stopRequested) {'),
+         '!stopRequested &&\n        !issuerLeft && !sdBenchBusy) {',
+         '!stopRequested && !sdBenchBusy) {'),
         ('W4 issuer queues the stop error', 'scpi',
          '*outStopRequested = stopRequested && !issuerLeft;',
          '*outStopRequested = stopRequested;'),

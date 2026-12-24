@@ -2743,6 +2743,16 @@ check-1492-find-issuer-binding: check_1492_find_issuer_binding.py \
 	@python3 check_1492_find_issuer_binding.py --self-test >/dev/null \
 	  || { python3 check_1492_find_issuer_binding.py --self-test; exit 1; }
 	@python3 check_1492_find_issuer_binding.py
+# #1712: START, THRoughput and WIFI:FINd? refuse with -221 while SD:BENCHmark
+# runs -- at the front door and again inside each arm's IsEnabled publish
+# section. See check_1712_bench_arm_refusal.py.
+.PHONY: check-1712-bench-arm-refusal
+check-1712-bench-arm-refusal: check_1712_bench_arm_refusal.py \
+                              ../../firmware/src/services/SCPI/SCPIInterface.c \
+                              ../../firmware/src/services/SCPI/SCPIStorageSD.c $(RECIPES)
+	@python3 check_1712_bench_arm_refusal.py --self-test >/dev/null \
+	  || { python3 check_1712_bench_arm_refusal.py --self-test; exit 1; }
+	@python3 check_1712_bench_arm_refusal.py
 # #1494: nothing calls BoardData_Set(BOARDDATA_POWER_DATA, ...): every caller
 # copied the stored power struct onto itself, which a preempting power-task
 # write can lose. Scans firmware/src, comments stripped.
@@ -10100,7 +10110,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1712-bench-arm-refusal check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
