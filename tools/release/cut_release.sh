@@ -12,6 +12,14 @@
 # It does NOT run `gh release create` (that step is irreversible and needs the
 # release notes) — it prints the exact command to run.
 #
+# Scope of the checks: they stop mistakes (a dirty or flagged tree, stale or
+# existing assets, the wrong commit or notes, a tag or release someone else
+# created on GitHub) and refuse whenever they cannot get an answer. They do
+# NOT defend against another process writing into this checkout WHILE the
+# script or the publish chain runs: a file swapped between a check and its
+# use cannot be caught from inside the same checkout. Run the cut and the
+# publish from a checkout nothing else is using.
+#
 # Usage:
 #   bash tools/release/cut_release.sh [--version X.Y.Z] [--keep-bootloader-makefiles]
 #   bash tools/release/cut_release.sh --verify-publish <full SHA of the cut>
@@ -152,7 +160,9 @@ notes_line() {
 notes_hash() {
   local line vals n
   line="$(notes_line "$1" "$2")"
-  vals="$(printf '%s\n' "$line" | grep -oE "\`[0-9a-f]{$3}\`" | tr -d '\`' || true)"
+  # Case-insensitive: an uppercase digest is still a digest, and must count
+  # toward the "exactly one" rule rather than hide beside a lowercase one.
+  vals="$(printf '%s\n' "$line" | grep -oiE "\`[0-9a-f]{$3}\`" | tr -d '\`' | tr 'A-F' 'a-f' || true)"
   n="$(printf '%s' "$vals" | grep -c '' || true)"
   [ "$n" = "1" ] || die "main's '**$2:**' line must hold exactly one \`...\` value of $3 hex digits; it has ${n}: ${line}"
   printf '%s\n' "$vals"
@@ -219,6 +229,12 @@ SRC_UNTRACKED="$( { git status --porcelain --untracked-files=all -- firmware/ | 
 # --- preflight refusals, all BEFORE the linker flip and the build ---
 # Each one fails closed: a cut that could replace a validated hex, tag the
 # wrong source, or name assets for a version already released never starts.
+# assume-unchanged (lowercase tag) and skip-worktree (S) entries are hidden
+# from git status, so a file carrying either flag could differ from the commit
+# while every status check reads clean.
+SRC_FLAGGED="$(git ls-files -v | grep -E '^([a-z]|S) ' || true)"
+[ -z "$SRC_FLAGGED" ] || die "these index entries are marked assume-unchanged or skip-worktree, which hides their changes from the clean-tree checks. Clear the flags (git update-index --no-assume-unchanged / --no-skip-worktree), then cut:
+${SRC_FLAGGED}"
 [ -z "$SRC_DIRTY" ] || die "the tree has tracked changes, so no commit rebuilds to this hex and there is no commit to tag. Commit or discard them, then cut from a clean tree:
 ${SRC_DIRTY}"
 [ -z "$SRC_UNTRACKED" ] || die "untracked or ignored files under firmware/ could be compiled into the hex, which a checkout of this commit would not reproduce. Remove them, then cut:
@@ -321,11 +337,16 @@ esac
 # the live file after the backup is overwritten here, not built in.
 [ "$(git hash-object --path="$CFG" "$BACKUP_CFG")" = "$(git rev-parse "${SRC_SHA}:${CFG}")" ] \
   || die "configurations.xml changed after the clean-tree check and before the cut started, so this build would not be ${SRC_SHA}'s. Cut again."
-sed "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$BACKUP_CFG" > "$CFG"
+FLIPPED_CFG="$(mktemp -t cut_release_flipped.XXXXXX)"
+sed "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$BACKUP_CFG" > "$FLIPPED_CFG"
+# Hashed from the content written, not re-read from the live file, so the
+# baseline cannot absorb an edit made to the live file in between.
+FLIPPED_CFG_HASH="$(git hash-object "$FLIPPED_CFG")"
+cp "$FLIPPED_CFG" "$CFG"
+rm -f "$FLIPPED_CFG"
 echo "  old_hv2_bootld.ld -> included (line $EXLN)"
 # The flipped file is what the build uses; any later edit (a macro, an option)
 # would build into the hex, so packaging re-checks this hash.
-FLIPPED_CFG_HASH="$(git hash-object "$CFG")"
 
 # --- 2. regenerate makefiles (Windows-side) ---
 say "Regenerating makefiles from the flipped config (Windows prjMakefilesGenerator)"
@@ -551,13 +572,16 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
      cut's commit and refuses if a v${VER} tag already exists, which is what
      stops a tag that appeared after the check: GitHub would otherwise ignore
      --target and attach this hex to that commit. --verify-tag stops gh from
-     creating a tag of its own. PICK ONE; the flags decide who gets the build.
+     creating a tag of its own, and --target ${SRC_SHA} covers the moment
+     after gh's own check: if the tag were deleted then, GitHub would create
+     it again on ${SRC_SHA} instead of on main. PICK ONE; the flags decide who
+     gets the build.
 
      (a) FULL release — the in-app updater WILL offer it to customers:
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
        && gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
             -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} >/dev/null \\
-       && gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
+       && gh release create v${VER} --repo ${GH_REPO} --verify-tag --target ${SRC_SHA} \\
             --title "v${VER} — <headline>" \\
             --notes-file ${NOTES_LOCAL} --latest \\
             "${ASSET_HEX}" "${ASSET_ZIP}"
@@ -566,7 +590,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
        && gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
             -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} >/dev/null \\
-       && gh release create v${VER} --repo ${GH_REPO} --verify-tag \\
+       && gh release create v${VER} --repo ${GH_REPO} --verify-tag --target ${SRC_SHA} \\
             --prerelease \\
             --title "v${VER} (pre-release) — <headline>" \\
             --notes-file ${NOTES_LOCAL} \\

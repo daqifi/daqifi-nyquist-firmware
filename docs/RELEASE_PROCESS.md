@@ -63,7 +63,7 @@ that same `.hex`. Example: `daqifi-nyquist-firmware-3.5.0.zip`. Do not zip by ha
 bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
 && gh api --hostname github.com -X POST repos/daqifi/daqifi-nyquist-firmware/git/refs \
      -f ref=refs/tags/v<VERSION> -f sha=<RELEASE_COMMIT> >/dev/null \
-&& gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag \
+&& gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag --target <RELEASE_COMMIT> \
      --title "v<VERSION> — <headline>" \
      --notes-file .cut_release-notes-v<VERSION>.md --latest \
      "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
