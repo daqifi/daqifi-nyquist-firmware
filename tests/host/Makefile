@@ -2665,6 +2665,18 @@ check-1602-init-fault-wiring: check_1602_init_fault_wiring.py \
 	  || { python3 check_1602_init_fault_wiring.py --self-test; exit 1; }
 	@python3 check_1602_init_fault_wiring.py
 
+# Both places that start the soft AP (INIT, and the restart in REINIT) release
+# the APPLY gate. Behavioural: runs the REAL block around each start against
+# stand-ins for the WINC driver.
+.PHONY: check-ap-start-apply-gate
+check-ap-start-apply-gate: check_ap_start_releases_apply_gate.py \
+                           check_1427_mask_width_wiring.py \
+                           check_1474_mount_failure_reported.py \
+                           $(WIFI_MGR_SRC) $(RECIPES)
+	@python3 check_ap_start_releases_apply_gate.py --self-test >/dev/null \
+	  || { python3 check_ap_start_releases_apply_gate.py --self-test; exit 1; }
+	@python3 check_ap_start_releases_apply_gate.py
+
 .PHONY: check-1481-power-set-wiring
 check-1481-power-set-wiring: check_1481_power_set_wiring.py \
                              ../../firmware/src/services/SCPI/SCPIInterface.c \
@@ -9906,7 +9918,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-ap-start-apply-gate check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
