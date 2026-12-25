@@ -2718,8 +2718,9 @@ check-1648-grace-single-read: check_1648_grace_single_read.py check_1425_usb_nev
 	@python3 check_1648_grace_single_read.py ../../firmware/src/services/streaming.c
 
 # #1656: a listen socket opened at tick 0 stored anchor 1, one tick ahead of
-# now, so WifiListenUptimeSec read in that tick wrapped to ~4.29e6 s; the
-# anchor is now the tick before, (TickType_t)-1.
+# now, so WifiListenUptimeSec read in that tick wrapped to ~4.29e6 s; the APPLY
+# teardown window had the same anchor and disarmed itself. Both anchors are now
+# the tick before, (TickType_t)-1.
 .PHONY: check-1656-listen-uptime-sentinel
 check-1656-listen-uptime-sentinel: check_1656_listen_uptime_sentinel.py check_1425_usb_never_blocks_sd.py \
                                    ../../firmware/src/services/wifi_services/wifi_manager.c $(RECIPES)

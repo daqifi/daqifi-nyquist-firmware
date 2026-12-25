@@ -561,8 +561,12 @@ static bool StaLinkEpisodeClose(uint32_t genAtDecision, uint32_t *attempts, uint
 // Round-4: store the *start* tick and compare elapsed `(now - start)`
 // against the window.  Unsigned subtraction handles FreeRTOS tick wrap
 // (TickType_t rolls over after ~50 days at 1 kHz), which `now < deadline`
-// would silently mis-classify.  Sentinel 0 = disarmed; bumped to 1 if
-// the captured start lands on 0.
+// would silently mis-classify.  Sentinel 0 = disarmed.  A start that lands
+// on tick 0 is stored as the tick BEFORE it, (TickType_t)-1, never as 1:
+// #1656's sibling -- an anchor of 1 is one tick ahead of now, so a check in
+// that same tick computed 0 - 1 = 0xFFFFFFFF, read the window as expired
+// and disarmed it for the rest of the teardown.  With -1 the window closes
+// at most one tick early.
 #define WIFI_APPLY_TEARDOWN_WINDOW_MS 2000u
 static volatile TickType_t gApplyTeardownStartTick = 0;
 
@@ -572,7 +576,7 @@ static inline void ArmApplyTeardownDeadline(void) {
     if (gApplyInProgress) {
         TickType_t start = xTaskGetTickCount();
         if (start == 0) {
-            start = 1;  // keep 0 reserved as the disarmed sentinel
+            start = (TickType_t)-1;  // 0 is the disarmed sentinel; never ahead of now (#1656)
         }
         gApplyTeardownStartTick = start;
         StaLinkEpisodeAbandon();  // #1580: new settings, not a recovery
