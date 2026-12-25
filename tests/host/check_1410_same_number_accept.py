@@ -39,6 +39,26 @@ SIGS = ("void wifi_tcp_server_PublishAccepted(",
         "void wifi_tcp_server_ClientGone(")                # #1407
 SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
 
+# The SOCKET_MSG_ACCEPT case of wifi_manager.c's socket callback, run for real
+# (accept_case in the scaffold), and its mutants: a receive arm that fails
+# must close the client, and one that succeeds must not.
+ACCEPT_LABEL = "        case SOCKET_MSG_ACCEPT:\n"
+ACCEPT_CHECK = ("                if (recv(gStateMachineContext.pTcpServerContext->client.clientSocket, "
+                "gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0) "
+                "!= SOCK_ERR_NO_ERROR) {\n")
+ACCEPT_MUTANTS = (
+    ("accept_arm_unchecked",
+     ACCEPT_CHECK,
+     "                recv(gStateMachineContext.pTcpServerContext->client.clientSocket, "
+     "gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0);\n"
+     "                if (0) {\n",
+     "an_accept_whose_receive_arm_fails_closes_the_client"),
+    ("accept_arm_closes_on_success",
+     ACCEPT_CHECK,
+     ACCEPT_CHECK.replace("!= SOCK_ERR_NO_ERROR", "== SOCK_ERR_NO_ERROR"),
+     "an_accept_whose_receive_arm_succeeds_keeps_the_client"),
+)
+
 DECIDE = "    adopt = (held >= 0 && held == sock);\n"
 # #1428 (a): the adoption takes and zeroes the received-byte count inside the
 # same section; TAKE is those two lines, kept as one constant so the SECTION
@@ -332,13 +352,38 @@ def instrument(body):
     return head + "\n".join(out)
 
 
-def render(body):
+def accept_case_text():
+    """The SOCKET_MSG_ACCEPT case block, verbatim: from its label through the
+    brace that closes its `{`, matched on comment- and string-masked text so a
+    brace in either cannot end it early."""
+    src = read(MANAGER)
+    if src.count(ACCEPT_LABEL) != 1:
+        raise Refused("wifi_manager.c: %r found %d times, need 1"
+                      % (ACCEPT_LABEL.strip(), src.count(ACCEPT_LABEL)))
+    start = src.index(ACCEPT_LABEL)
+    masked = hf.mask(src)
+    open_at = masked.index("{", start + len(ACCEPT_LABEL))
+    if masked[start + len(ACCEPT_LABEL):open_at].strip():
+        raise Refused("wifi_manager.c: the accept case no longer opens with a block")
+    depth = 0
+    for i in range(open_at, len(masked)):
+        if masked[i] == "{":
+            depth += 1
+        elif masked[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[start:i + 1] + "\n"
+    raise Refused("wifi_manager.c: the accept case's block never closes")
+
+
+def render(body, accept):
     body = instrument(body)
     text = read(SCAFFOLD)
-    ph = "/*@@FUNCS@@*/"
-    if text.count(ph) != 1:
-        raise Refused("scaffold placeholder not found exactly once")
-    return text.replace(ph, body)
+    for ph, part in (("/*@@FUNCS@@*/", body), ("/*@@ACCEPT@@*/", accept)):
+        if text.count(ph) != 1:
+            raise Refused("scaffold placeholder %s not found exactly once" % ph)
+        text = text.replace(ph, part)
+    return text
 
 
 def compile_run(text, workdir, tag):
@@ -368,8 +413,9 @@ def main(argv):
     for p in problems:
         print("PIN FAILED: %s" % p)
     body = funcs_text()
+    accept = accept_case_text()
     with tempfile.TemporaryDirectory(prefix="t1410_") as wd:
-        rc, out, base_exe = compile_run(render(body), wd, "base")
+        rc, out, base_exe = compile_run(render(body, accept), wd, "base")
         sys.stdout.write(out if rc != 0 else "")
         print("baseline: %s" % (out.strip().splitlines() or ["(no output)"])[-1])
         if rc != 0:
@@ -380,7 +426,18 @@ def main(argv):
             if body.count(old) != 1:
                 raise Refused("mutant %s: text found %d times, need 1" %
                               (name, body.count(old)))
-            rc, out, _ = compile_run(render(body.replace(old, new)), wd, "m")
+            rc, out, _ = compile_run(render(body.replace(old, new), accept), wd, "m")
+            killed = rc != 0 and ("[FAIL] %s" % case) in out
+            print("  mutant %-40s -> %s%s" % (
+                name, "killed" if killed else "SURVIVED",
+                " (%s)" % case if killed else ""))
+            if not killed:
+                survived.append(name)
+        for name, old, new, case in ACCEPT_MUTANTS:
+            if accept.count(old) != 1:
+                raise Refused("mutant %s: text found %d times, need 1" %
+                              (name, accept.count(old)))
+            rc, out, _ = compile_run(render(body, accept.replace(old, new)), wd, "m")
             killed = rc != 0 and ("[FAIL] %s" % case) in out
             print("  mutant %-40s -> %s%s" % (
                 name, "killed" if killed else "SURVIVED",
@@ -401,7 +458,8 @@ def main(argv):
             finally:
                 if os.path.lexists(stage):
                     os.remove(stage)
-    print("OK: %d mutants, all killed; accept-handler pins hold" % len(MUTANTS))
+    print("OK: %d mutants, all killed; accept-handler pins hold"
+          % (len(MUTANTS) + len(ACCEPT_MUTANTS)))
     return 0
 
 

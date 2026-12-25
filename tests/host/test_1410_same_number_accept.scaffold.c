@@ -51,6 +51,7 @@ typedef struct {
     TickType_t lastActivityTick;
     volatile uint32_t connGeneration;
     volatile uint16_t sessionId;   /* #1492 */
+    uint8_t readBuffer[8];         /* the accept case's recv() target */
 } client_t;
 
 typedef struct {
@@ -58,6 +59,7 @@ typedef struct {
     uint32_t acceptRefused;
     uint32_t acceptAdopted;   /* #1428 */
     uint32_t adoptLatchedAbortSkips;   /* #1418 */
+    uint32_t acceptFails;              /* the accept case's NULL-message count */
 } server_t;
 
 static server_t gServer;
@@ -146,6 +148,39 @@ static void PREEMPT(void) {
 }
 
 /*@@FUNCS@@*/
+
+/* ---- the REAL SOCKET_MSG_ACCEPT case of wifi_manager.c's socket callback --
+ * The checker splices the case block, verbatim, at the placeholder below.
+ * recv() is the driver's, reduced to its return code (gRecvRc) and what it
+ * was asked; SendEvent and the log are no-ops. */
+#define SOCKET_MSG_ACCEPT 2
+#define SOCK_ERR_BUFFER_FULL (-14)
+#define WIFI_RBUFFER_SIZE 8
+#define AF_INET 2
+#define LOG_D(...) ((void) 0)
+#define WIFI_MANAGER_EVENT_LINK_ERROR 1
+typedef struct { struct { uint32_t s_addr; } sin_addr; uint16_t sin_port; } sockaddr_in_t;
+typedef struct { SOCKET sock; sockaddr_in_t strAddr; } tstrSocketAcceptMsg;
+static struct { server_t *pTcpServerContext; } gStateMachineContext = { &gServer };
+static volatile bool gTcpRxPending;
+static int gRecvCalls;
+static SOCKET gRecvSock;
+static int16_t gRecvRc;
+static int16_t recv(SOCKET s, void *buf, uint16_t len, uint32_t timeout) {
+    (void) buf; (void) len; (void) timeout;
+    gRecvCalls++;
+    gRecvSock = s;
+    return gRecvRc;
+}
+static void SendEvent(int e) { (void) e; }
+static void accept_case(SOCKET socket, uint8_t u8Msg, void *pMessage) {
+    (void) socket;
+    switch (u8Msg) {
+/*@@ACCEPT@@*/
+        default:
+            break;
+    }
+}
 
 /* ---- cases ------------------------------------------------------------- */
 static void hold(SOCKET s, uint32_t gen) {
@@ -445,6 +480,38 @@ TEST(a_watchdog_preempting_the_release_never_sends_the_close) {
     ASSERT_TRUE(after >= 2);
 }
 
+/* (accept arm) The real accept case into an empty slot. A refused receive
+ * arm leaves the driver's pending flag set, so the client could never
+ * receive: it must be closed (shutdown) and the slot freed, not published
+ * deaf. A successful arm keeps it. */
+static void accept_into_empty_slot(int16_t recvRc) {
+    hold(-1, 5);
+    gRecvCalls = 0;
+    gRecvSock = -1;
+    gRecvRc = recvRc;
+    gTcpRxPending = true;
+    tstrSocketAcceptMsg msg = { .sock = 3 };
+    accept_case(0, SOCKET_MSG_ACCEPT, &msg);
+}
+
+TEST(an_accept_whose_receive_arm_fails_closes_the_client) {
+    accept_into_empty_slot(SOCK_ERR_BUFFER_FULL);
+    ASSERT_EQ(gRecvCalls, 1);
+    ASSERT_EQ(gRecvSock, 3);
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_EQ(gShutdownSock, 3);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+}
+
+TEST(an_accept_whose_receive_arm_succeeds_keeps_the_client) {
+    accept_into_empty_slot(SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gRecvCalls, 1);
+    ASSERT_EQ(gRecvSock, 3);
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gServer.client.clientSocket, 3);
+    ASSERT_TRUE(!gTcpRxPending);
+}
+
 int main(void) {
     RUN(a_client_the_module_reported_gone_frees_the_slot_with_no_close);
     RUN(a_gone_client_under_a_busy_write_mutex_defers_the_reset);
@@ -472,5 +539,7 @@ int main(void) {
     RUN(the_skip_is_only_for_the_held_number);
     RUN(an_accept_into_an_empty_slot_inherits_nothing);
     RUN(a_refusal_leaves_the_held_clients_arming_alone);
+    RUN(an_accept_whose_receive_arm_fails_closes_the_client);
+    RUN(an_accept_whose_receive_arm_succeeds_keeps_the_client);
     return TEST_SUMMARY();
 }
