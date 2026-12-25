@@ -4416,8 +4416,11 @@ static void MaybeReconcileStaConnected(void) {
 //
 // The frame: 1 byte from the discovery UDP socket (owned by this task, already
 // used for sendto by the discovery reply) to the limited broadcast, port 9
-// (discard).  Not 30303: other DAQiFi boards answer any datagram there.  A
-// flash-resident byte is fine: the WINC SPI layer copies the payload into its
+// (discard).  Not 30303: other DAQiFi boards answer any datagram there.  The
+// payload is a 2-byte array sent with length 1: the WINC write path widens a
+// 1-byte block write to 2 bytes (nmspi.c, nm_spi_write_block, "single byte
+// transfers" workaround), so a 1-byte object would be read one byte past its
+// end.  Flash residency is fine: the WINC SPI layer copies the payload into its
 // own aligned buffer before any DMA (wdrv_winc_spi.c, SPISend).
 //
 // Failure is harmless -- the outcome is only the pre-#1407 behaviour:
@@ -4428,13 +4431,13 @@ static void MaybeReconcileStaConnected(void) {
 static bool gPsWakeRetry = false;
 
 static bool PowerSaveWakeFrameSend(const stateMachineInst_t * const pInstance) {
-    static const uint8_t wakeByte = 0;
+    static const uint8_t wakePayload[2] = {0, 0};  // 2 bytes, sent as 1: see above
     struct sockaddr_in addr;
 
     addr.sin_family = AF_INET;
     addr.sin_port = _htons(9);
     addr.sin_addr.s_addr = 0xFFFFFFFFu;  // 255.255.255.255
-    return sendto(pInstance->udpServerSocket, (void *)&wakeByte, 1, 0,
+    return sendto(pInstance->udpServerSocket, (void *)wakePayload, 1, 0,
                   (struct sockaddr *)&addr, sizeof (struct sockaddr_in)) == SOCK_ERR_NO_ERROR;
 }
 
