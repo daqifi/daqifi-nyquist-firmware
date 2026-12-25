@@ -196,6 +196,7 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                            ScpiFramingGateFn mayFrame, const char * data, size_t len);
 size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 size_t SCPI_WriteBinary(scpi_t * context, const void * data, size_t len);
+void SCPI_ReplyCutLoss(scpi_t * context);  /* SCPIInterface.h; defined below */
 #include "gen_1003_track_line_open.h"
 
 /* #1689 (PR #1715 audit r1, finding 0): SYST:LOG? end to end. The shipped
@@ -670,6 +671,7 @@ static scpi_result_t TestLeaveSet(scpi_t * context);   /* #1689 */
 static scpi_result_t TestFramingQuery(scpi_t * context);   /* #1689 */
 static scpi_result_t TestTwoWritesQuery(scpi_t * context); /* #1689 */
 static scpi_result_t TestCrlfLastQuery(scpi_t * context);  /* PR #1715 r4 */
+static scpi_result_t TestInfoShapeQuery(scpi_t * context); /* PR #1715 r5 */
 static scpi_result_t TestCrlfThenQuery(scpi_t * context);  /* PR #1715 r4 */
 static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:TWOLINE?", .callback = TestTwoLineQuery},
@@ -697,6 +699,7 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:FRAMING?", .callback = TestFramingQuery},
     {.pattern = "TEST:TWOWRITES?", .callback = TestTwoWritesQuery},
     {.pattern = "TEST:CRLFLAST?", .callback = TestCrlfLastQuery},
+    {.pattern = "TEST:INFOSHAPE?", .callback = TestInfoShapeQuery},
     {.pattern = "TEST:CRLFTHEN?", .callback = TestCrlfThenQuery},
     {.pattern = "SYSTem:ERRor[:NEXT]?", .callback = SCPI_SystemErrorNextQ},
     {.pattern = "*ESR?", .callback = SCPI_CoreEsrQ},
@@ -2263,6 +2266,37 @@ TEST(a_writers_own_line_end_cut_last_queues_no_error_once_the_line_end_gets_thro
     ASSERT_EQ(PopErr(&ctx), 0);
 }
 
+/* PR #1715 audit r5: SYSTem:INFo?'s shape -- a line built from pieces, closed
+ * by a bare "\r\n", and a callback that stops at its first short write and
+ * returns through SCPI_ShortReplyResult. A cut on that bare line end leaves
+ * the rest of the reply unsent with nothing later offered, so the callback's
+ * incomplete result must make the owed -400 fall due. */
+static scpi_result_t TestInfoShapeQuery(scpi_t * context) {
+    static const char * const parts[] = { "  DIO state: ", "1", "\r\n",
+                                          "  Battery: 80\r\n" };
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        size_t n = strlen(parts[i]);
+        if (context->interface->write(context, parts[i], n) < n) {
+            return SCPI_ShortReplyResult(context, false);
+        }
+    }
+    return SCPI_ShortReplyResult(context, true);
+}
+TEST(a_reply_abandoned_after_a_cut_bare_line_end_queues_its_error) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(14);                  /* the bare "\r\n" after "1" */
+    FeedLine(&ctx, "TEST:INFOSHAPE?");
+    ASSERT_CAPTURE_EQ("  DIO state: 1\r\n"); /* the line end still went out */
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+TEST(a_whole_info_shaped_reply_queues_nothing) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:INFOSHAPE?");
+    ASSERT_CAPTURE_EQ("  DIO state: 1\r\n  Battery: 80\r\n");
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
 /* A payload write ending in a line end is still payload: a cut that loses
  * only its "\r\n" queues the -400 at once (a LOG? record keeps itself on a
  * short write, so treating it as owed could deliver it twice). */
@@ -2706,6 +2740,8 @@ int main(void) {
     RUN(an_owed_error_falls_due_when_a_later_query_is_not_run);
     RUN(an_owed_error_falls_due_when_a_later_write_is_dropped);
     RUN(a_writers_own_line_end_cut_last_queues_no_error_once_the_line_end_gets_through);
+    RUN(a_reply_abandoned_after_a_cut_bare_line_end_queues_its_error);
+    RUN(a_whole_info_shaped_reply_queues_nothing);
     RUN(a_payload_write_that_loses_only_its_line_end_queues_its_error);
     RUN(an_owed_error_is_dropped_when_the_issuer_leaves_before_it_settles);
     RUN(an_owed_error_falling_due_after_the_issuer_left_is_dropped);

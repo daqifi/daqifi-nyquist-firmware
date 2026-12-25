@@ -20,3 +20,11 @@ scpi_bool_t SCPI_DispatchEnter(scpi_t * context) {
 void SCPI_DispatchExit(const scpi_t * context) {
     (void) context;
 }
+
+/* DAQiFi #1689: parser.c reports a cut reply's loss here. Only the
+ * firmware's transport write sets reply_cut, so these tests never reach it. */
+void SCPI_ReplyCutLoss(scpi_t * context);
+
+void SCPI_ReplyCutLoss(scpi_t * context) {
+    (void) context;
+}

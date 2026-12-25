@@ -176,6 +176,10 @@ static size_t model_write(scpi_t *context, const char *data, size_t len) {
 static scpi_interface_t g_iface = { model_write };
 static scpi_t g_ctx = { &g_iface, false };
 
+/* #1689 (PR #1715 r5): the spliced SCPI_ShortReplyResult reports a cut
+ * reply's abandoned remainder here; the cut accounting itself is test_1003's. */
+static void SCPI_ReplyCutLoss(scpi_t *context) { (void)context; }
+
 #include "gen_1689_help.h"   /* the real defines, asserts and three functions */
 
 /* What HELP sends when nothing is refused, from the same table and format. */

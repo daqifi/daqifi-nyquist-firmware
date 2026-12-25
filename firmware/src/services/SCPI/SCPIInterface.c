@@ -855,8 +855,19 @@ static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
  * its one -400 for the message, or, for a TCP client that has left, has
  * deliberately queued nothing (SCPI_ReplyCut). Used by every callback that
  * turns a short write into an error: SYST:LOG?, SYSTem:INFo? text, HELP,
- * SYST:LOG:CMDH? and both SYST:LOG:LEV writers. */
-static scpi_result_t SCPI_ShortReplyResult(const scpi_t * context, bool complete) {
+ * SYST:LOG:CMDH? and both SYST:LOG:LEV writers.
+ *
+ * PR #1715 audit r5: an incomplete reply after a cut is a LOSS. The callback
+ * abandons the rest of its reply, so a -400 still only owed (the cut write
+ * was a bare line end, SYSTem:INFo?'s "\r\n" after an open line) falls due
+ * here: nothing later in the message would ever be offered to show the
+ * loss, and the message's own line end would otherwise settle it as whole.
+ * A callback whose cut bare line end was in fact its last write also
+ * reports a -400 -- the loud side of an ambiguity it cannot resolve. */
+static scpi_result_t SCPI_ShortReplyResult(scpi_t * context, bool complete) {
+    if (!complete && context->reply_cut) {
+        SCPI_ReplyCutLoss(context);
+    }
     return (complete || context->reply_cut) ? SCPI_RES_OK : SCPI_RES_ERR;
 }
 
