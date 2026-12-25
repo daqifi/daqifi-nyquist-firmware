@@ -77,7 +77,15 @@ typedef struct scpi_t {
     scpi_bool_t msg_payload;
     scpi_bool_t pending_delimiter;
     unsigned owed_delimiters;
+    scpi_bool_t reply_cut;        /* #1689 */
+    scpi_bool_t line_open;        /* #1689 (PR #1715 r1): read at a cut */
+    scpi_bool_t cut_line_open;    /* #1689 (PR #1715): message-scoped */
+    scpi_bool_t cut_after_cr;
+    scpi_bool_t cut_eol;
+    scpi_bool_t cut_error_owed;
 } scpi_t;
+#define SCPI_LINE_ENDING "\r\n"
+#define SCPI_ERROR_QUERY_ERROR (-400)
 typedef size_t (*ScpiTransportWriteFn)(const char *data, size_t len);
 typedef bool (*ScpiFramingGateFn)(bool *pCounted);
 /* spliced from SCPIInterface.c below; declared here as its header does */
@@ -115,6 +123,7 @@ typedef struct {
     size_t readBufferLength;
     uint8_t readBuffer[WIFI_RBUFFER_SIZE + 1];
     microrl_t console;
+    scpi_t scpiContext;            /* #1713: its error queue is cleared */
     SemaphoreHandle_t wMutex;
     CircularBuf_t wCirbuf;
     bool pendingBufferReset;
@@ -262,6 +271,26 @@ STUB size_t SCPI_FlushPendingDelimiter(scpi_t *c,
     gPendingDelim = false;
     return fn(";", 1);
 }
+/* #1689: the funnel asks how long the owed separator is, to tell a short
+ * separator write from a full one; modelled from the same flag as above. */
+STUB size_t SCPI_PendingDelimiterLen(const scpi_t *c) {
+    (void) c;
+    return gPendingDelim ? 1u : 0u;
+}
+/* #1689: a short write cuts the reply. Nothing here writes short (the ring
+ * accepts everything), so a call is a scaffold failure worth seeing. */
+/* #1689 (PR #1715 option C): the line-end branch asks this; nothing here
+ * sets cut_eol, so it is never reached (test_1003 pins it). */
+STUB bool SCPI_ReplyIssuerLive(const scpi_t *c) { (void) c; return true; }
+static int gReplyCuts;
+STUB bool SCPI_IsLineEndOnly(const char *d, size_t n) { (void) d; (void) n; return false; }
+STUB void SCPI_ReplyCutLoss(scpi_t *c) { (void) c; }
+STUB void SCPI_ReplyCut(scpi_t *c, bool lineOpen, bool lineEndOnly) {
+    (void) lineOpen;
+    (void) lineEndOnly;
+    c->reply_cut = TRUE;
+    gReplyCuts++;
+}
 STUB void SCPI_TrackLineOpen(scpi_t *c, const char *data, size_t len,
                              scpi_bool_t delimiterFlushed) {
     (void) c; (void) data; (void) len; (void) delimiterFlushed;
@@ -343,7 +372,18 @@ STUB bool SCPI_DispatchUncounted(const scpi_t *context) {
 }
 STUB bool Streaming_TryEnterGatedCommand(void) { gGatedCalls++; return true; }
 STUB void Streaming_NoteMidStreamRefusal(void) { }
-STUB void SCPI_ErrorPush(scpi_t *context, int err) { (void) context; (void) err; gErrorPushes++; }
+/* #1713: the TCP context's error queue, reduced to its length. */
+static int gQueueLen;
+static int gClears;
+static const scpi_t *gClearedCtx;
+static size_t gClearAtInserted;
+STUB void SCPI_ErrorPush(scpi_t *context, int err) { (void) context; (void) err; gErrorPushes++; gQueueLen++; }
+STUB void SCPI_ErrorClear(scpi_t *c) {
+    gClears++;
+    gClearedCtx = c;
+    gClearAtInserted = gInsertedLen;   /* how much input had reached the console */
+    gQueueLen = 0;
+}
 
 /* SD reply (app_freertos.c) stand-ins */
 typedef enum { SD_CARD_MANAGER_MODE_READ = 2, SD_CARD_MANAGER_MODE_LIST_DIRECTORY = 4 } sd_card_manager_mode_t;
@@ -388,6 +428,8 @@ static void reset(void) {
     gTcpCtx.framing_write = gTcpCtx.msg_payload = FALSE;
     gTcpCtx.pending_delimiter = FALSE;
     gTcpCtx.owed_delimiters = 0;
+    gTcpCtx.reply_cut = FALSE;       /* #1689: SCPI_Parse resets it per message */
+    gReplyCuts = 0;
     gServer.client.clientSocket = 1;
     gServer.client.connGeneration = 7;
     gConsoleGeneration = 7;          /* the console already serves generation 7 */
@@ -411,6 +453,9 @@ static void reset(void) {
     gSdReplyFraming = 3u << SD_REPLY_FRAMING_GEN_SHIFT;   /* listing gen 3 */
     gSdReplyFramingClosed = 0u;
     gUncountedCalls = gGatedCalls = gErrorPushes = 0;
+    gQueueLen = gClears = 0;
+    gClearedCtx = NULL;
+    gClearAtInserted = SIZE_MAX;
     gUncountedAnswer = false;
     gOnLine = NULL;
     gTcpCtx.user_context = &gServer.client;
@@ -635,6 +680,46 @@ TEST(a_clean_line_boundary_still_forgets_the_closed_clients_history) {
     ASSERT_EQ(gConsoleInits, 0);
 }
 
+/* (e, #1713) a new connection starts with an empty SCPI error queue: what
+ * the closed client left there is nobody's to read. The TCP context's own
+ * queue -- USB has its own and this path never touches it. */
+TEST(a_new_connection_starts_with_an_empty_error_queue) {
+    reset();
+    receive("*ESE 1\r");                    /* generation 7 */
+    gQueueLen = 1;                           /* ...left an error queued */
+    close_and_accept_successor();            /* generation 8 */
+    receive("*ESE?\r");
+    ASSERT_EQ(gClears, 1);
+    ASSERT_TRUE(gClearedCtx == &gServer.client.scpiContext);
+    ASSERT_EQ(gQueueLen, 0);
+}
+
+/* ...cleared before the new client's first command runs, so an error that
+ * command raises is kept. */
+static void push_a_command_error(void) {
+    SCPI_ErrorPush(&gServer.client.scpiContext, -113);
+}
+TEST(the_clear_runs_before_the_new_clients_first_command) {
+    reset();
+    receive("*ESE 1\r");
+    const size_t before = gInsertedLen;
+    gQueueLen = 1;
+    close_and_accept_successor();
+    gOnLine = push_a_command_error;          /* B's first command fails */
+    receive("NOSUCH\r");
+    ASSERT_EQ(gClearAtInserted, before);     /* none of B's bytes yet */
+    ASSERT_EQ(gQueueLen, 1);                 /* B's own error survives */
+}
+
+TEST(a_live_client_keeps_its_error_queue) {
+    reset();
+    receive("*ESE 1\r");
+    gQueueLen = 1;
+    receive("*ESE?\r");                     /* same connection */
+    ASSERT_EQ(gClears, 0);
+    ASSERT_EQ(gQueueLen, 1);
+}
+
 TEST(a_live_client_keeps_its_own_history) {
     reset();
     receive("*ESE 1\r");
@@ -856,6 +941,9 @@ int main(void) {
     RUN(a_live_issuer_gets_its_reply);
     RUN(a_partial_line_from_a_closed_client_is_discarded_for_the_next);
     RUN(a_clean_line_boundary_still_forgets_the_closed_clients_history);
+    RUN(a_new_connection_starts_with_an_empty_error_queue);
+    RUN(the_clear_runs_before_the_new_clients_first_command);
+    RUN(a_live_client_keeps_its_error_queue);
     RUN(a_live_client_keeps_its_own_history);
     RUN(a_tcp_command_whose_issuer_is_gone_runs_as_on_main);
     RUN(a_tcp_command_from_a_live_issuer_is_dispatched);
