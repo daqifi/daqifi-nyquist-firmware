@@ -2035,28 +2035,63 @@ static void TSTimerCB(uintptr_t context, uint32_t alarmCount) {
  */
 /* #1723: one timer ISR entry's lost-tick count, from the TMR6 reading `raw`
  * taken at entry. *nextDue is the TMR6 time of the period match this entry
- * should be serving. An entry LATE by L >= one period had floor(L / period)
- * further matches land while its flag was pending, and those got no ISR: count
- * them and move the schedule past them. An entry slightly early (late wraps
- * past 2^31) is on time. TMR6 is a free-running 32-bit counter (PR6 is always
- * 0xFFFFFFFF) and `period` is the exact TMR6 length of one sample period, so
- * the unsigned difference is exact across a wrap and the schedule does not
- * drift. Pure, for tests/host/check_1723_timer_ticks_lost.py. */
-static inline uint32_t TimerLostTicksStep(uint32_t raw, uint32_t period,
+ * should be serving. An entry LATE by L >= one period saw floor(L / period)
+ * further matches; those that landed while its flag was pending got no ISR:
+ * count them and move the schedule past them. An entry slightly early (late
+ * wraps past 2^31) is on time. TMR6 is a free-running 32-bit counter (PR6 is
+ * always 0xFFFFFFFF) and `period` is the exact TMR6 length of one sample
+ * period, so the unsigned difference is exact across a wrap and the schedule
+ * does not drift.
+ *
+ * `pendingAgain` is the timer's interrupt flag, read right after `raw`. The
+ * plib clears the flag BEFORE it calls this ISR's callback (plib_tmr4.c), so
+ * the newest of the matches counted above may have landed after that clear:
+ * it set the flag again and gets an ISR of its own, so it is not lost and the
+ * schedule must wait for it. That is the case exactly when the flag is set and
+ * the newest counted match is under half a period before `raw`. From the clear
+ * to the flag read is a few instructions: nothing outranks the timer's
+ * priority 3 (plib_evic.c), so nothing can stretch it. So at most one match
+ * fits in that stretch, and a match that set the flag AFTER `raw` was read
+ * (not counted) sits almost a full period after the newest counted one.
+ * Pure, for tests/host/check_1723_timer_ticks_lost.py. */
+static inline uint32_t TimerLostTicksStep(uint32_t raw, uint32_t period, bool pendingAgain,
                                           volatile uint32_t* nextDue) {
     const uint32_t late = raw - *nextDue;
     uint32_t lost = 0u;
     if (late >= period && late < 0x80000000u) {
-        lost = late / period;   /* only when a tick was lost */
+        lost = late / period;   /* only when an entry is a period late */
+        if (pendingAgain && (late - lost * period) < period / 2u) {
+            lost--;             /* the newest one has its own ISR coming */
+        }
         *nextDue += lost * period;
     }
     *nextDue += period;
     return lost;
 }
 
+/* #1723: tick 0's schedule, from `raw` (TMR6) and `sinceTs` (the streaming
+ * timer's count since its newest match, in TMR6 ticks), read back to back with
+ * `pendingAgain` read last. raw - sinceTs is that newest match. If it landed
+ * after the plib cleared the flag, it set the flag again and its own ISR comes
+ * next, so the schedule waits for it; otherwise this entry served it and the
+ * schedule waits for the one after. A flag set by a match after the count was
+ * read leaves sinceTs almost a full period, so the half-period test tells the
+ * two apart. Pure, for the host check. */
+static inline uint32_t TimerAnchorNextDue(uint32_t raw, uint32_t sinceTs, uint32_t period,
+                                          bool pendingAgain) {
+    const uint32_t match = raw - sinceTs;
+    return (pendingAgain && sinceTs < period / 2u) ? match : match + period;
+}
+
 static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
     DioProbe_Toggle(0);  /* probe 0: true timer ISR rate */
     const uint32_t rawTMR = TimerApi_CounterGet(gpStreamingConfig->TSTimerIndex);
+    /* #1723: read back to back with rawTMR, in this order (TimerLostTicksStep,
+     * TimerAnchorNextDue): the streaming timer's count only on tick 0, then
+     * the flag. */
+    const uint32_t sinceMatch = gStreamTSSeeded ? 0u
+                              : TimerApi_CounterGet(gpStreamingConfig->TimerIndex);
+    const bool tickPendingAgain = TimerApi_InterruptPending(gpStreamingConfig->TimerIndex);
     uint32_t valueTMR = rawTMR;
     // #533: Timestamp==0 is reserved as the "LATEST slot invalid" sentinel
     // (Streaming_Start zeroes the per-channel snapshots so a prior session's
@@ -2155,18 +2190,18 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
              * match instant. */
             gStreamBaseTS = valueTMR;
             gStreamTSSeeded = 1u;
-            /* #1723: anchor the lost-tick schedule on this tick's exact period
-             * match: the streaming timer has counted `since` of its cycles
-             * since the match, so subtract that many TMR6 ticks (once per
-             * session, so the divide is affordable). The two reads are a few
-             * cycles apart, which only moves the anchor a few TMR6 ticks
-             * early -- far below one period. */
-            const uint32_t since = TimerApi_CounterGet(gpStreamingConfig->TimerIndex);
+            /* #1723: anchor the lost-tick schedule on an exact period match:
+             * the streaming timer had counted `sinceMatch` of its cycles since
+             * its newest match when it was read, right after rawTMR, so
+             * subtract that many TMR6 ticks (once per session, so the divide
+             * is affordable). The reads are a few instructions apart, which
+             * moves the anchor only a few TMR6 ticks early. */
             const uint32_t cycles = gpRuntimeConfigStream->ClockPeriod + 1u;
-            const uint32_t sinceTs = (uint32_t)(((uint64_t)since * gStreamPeriodTicks) / cycles);
-            gTimerNextDue = rawTMR - sinceTs + gStreamPeriodTicks;
+            const uint32_t sinceTs = (uint32_t)(((uint64_t)sinceMatch * gStreamPeriodTicks) / cycles);
+            gTimerNextDue = TimerAnchorNextDue(rawTMR, sinceTs, gStreamPeriodTicks, tickPendingAgain);
         } else {
-            const uint32_t lost = TimerLostTicksStep(rawTMR, gStreamPeriodTicks, &gTimerNextDue);
+            const uint32_t lost = TimerLostTicksStep(rawTMR, gStreamPeriodTicks, tickPendingAgain,
+                                                     &gTimerNextDue);
             if (lost != 0u) {
                 gTimerTicksLost += lost;
             }

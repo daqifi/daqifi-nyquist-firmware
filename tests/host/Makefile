@@ -2733,7 +2733,8 @@ check-1723-usb-copy-unmasked: check_1723_usb_copy_unmasked.py check_1425_usb_nev
 .PHONY: check-1723-timer-ticks-lost
 check-1723-timer-ticks-lost: check_1723_timer_ticks_lost.py check_1425_usb_never_blocks_sd.py \
                              ../../firmware/src/services/streaming.c \
-                             ../../firmware/src/services/SCPI/SCPIInterface.c $(RECIPES)
+                             ../../firmware/src/services/SCPI/SCPIInterface.c \
+                             ../../firmware/src/HAL/TimerApi/TimerApi.c $(RECIPES)
 	@python3 check_1723_timer_ticks_lost.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
 	  || { python3 check_1723_timer_ticks_lost.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1723_timer_ticks_lost.py ../../firmware/src/services/streaming.c
