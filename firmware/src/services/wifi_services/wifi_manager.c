@@ -191,16 +191,16 @@ static volatile TickType_t gListenSocketOpenTick = 0;
         gListenSocketOpenTick = 0;                                          \
     } while (0)
 
-// #475 step 3 — anchor the tick to xTaskGetTickCount(), coercing 0 → 1
-// so the "closed" sentinel doesn't collide on the rare wrap event.
-// At 1 kHz tick rate the 32-bit counter wraps every ~50 days; if a
-// listen socket opens exactly when the tick is 0, returning "closed" is
-// a false negative.  Same coercion pattern used elsewhere in the file
-// for other tick sentinels.
+// #475 step 3 — anchor the tick to xTaskGetTickCount(). 0 means "closed",
+// so a socket that opens at tick 0 (the 32-bit counter wraps every ~50 days
+// at 1 kHz) stores the tick BEFORE it, (TickType_t)-1, never the one after.
+// #1656: storing 1 put the anchor ahead of now, so an uptime read in that
+// same tick computed 0 - 1, which wraps to ~4,294,967 s. With -1 the
+// reading is at most one tick high. Same fix as #1654's down-since trackers.
 #define ANCHOR_LISTEN_SOCKET_OPEN_TICK()                                    \
     do {                                                                    \
         TickType_t _t = xTaskGetTickCount();                                \
-        gListenSocketOpenTick = (_t == 0) ? 1 : _t;                         \
+        gListenSocketOpenTick = (_t == 0) ? (TickType_t)-1 : _t;            \
     } while (0)
 
 // #353 Option 2: decouple SCPI dispatch from WINC callback context.
