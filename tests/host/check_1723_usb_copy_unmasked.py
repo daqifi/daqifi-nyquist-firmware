@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """#1723: the USB staging copy must not run with interrupts masked.
 
-UsbCdc_Wrapper_Write copied up to dmaWriteBufferSize (16 KB) into the uncached
-USB staging buffer inside taskENTER_CRITICAL. Measured on the bench at about
-22 ns per byte (86 us for 3870 B), a full buffer masked interrupts for about
-360 us: long enough for the streaming timer, the EOS task or the ADC scan to
-miss a period (CatchUpSamples, EosOverruns, ScanStaleDropped). The critical
+UsbCdc_Wrapper_Write copied up to dmaWriteBufferSize bytes into the uncached
+USB staging buffer inside taskENTER_CRITICAL, at about 22 ns per byte. In a
+USB-only auto layout that buffer is nearly the whole coherent pool, and after a
+host read pause one copy took 57 KB and 1.27 ms on the bench: the streaming
+timer lost ticks outright and the EOS task and ADC scan missed periods. The critical
 section only has to cover the claim decision, which the USB interrupt also
 touches; the buffer itself is owned by wMutex, which every caller holds.
 

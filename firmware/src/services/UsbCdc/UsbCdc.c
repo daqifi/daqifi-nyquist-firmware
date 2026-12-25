@@ -794,10 +794,12 @@ int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len) {
 
     taskEXIT_CRITICAL();
 
-    /* #1723: the copy runs OUTSIDE the critical section. Inside it, a full
-     * dmaWriteBufferSize copy into this uncached buffer masked interrupts for
-     * about 360 us (measured ~22 ns per byte: 86 us for 3870 B), long enough
-     * for the streaming timer, the EOS task or the scan to miss a period.
+    /* #1723: the copy runs OUTSIDE the critical section. Inside it, the copy
+     * into this uncached buffer masked interrupts for ~22 ns per byte, and in a
+     * USB-only auto layout the buffer is nearly the whole coherent pool, so
+     * after a host read pause one copy took 57 KB and 1.27 ms (measured): over
+     * ten sample periods at 8533 Hz. The streaming timer then lost ticks
+     * outright (one flag, one ISR) and the EOS task and scan missed periods.
      *
      * The critical section only has to cover the claim decision (dtrOpenEdge,
      * the handle and writeInProgress above), which the USB interrupt also
