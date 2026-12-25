@@ -2923,8 +2923,13 @@ static scpi_result_t SCPI_GetBenchmarkMode(scpi_t * context) {
 // Shared streaming-buffer setup (partition + DMA pool + sample pool).  Defined
 // near SCPI_MemAutoBalance; forward-declared here for the throughput bench, the
 // WiFi finder, and SCPI_StartStreaming, which all route through it.
+typedef enum {
+    PREP_LAYOUT_STREAM = 0,   /* a stream: START, SYST:MEM:AUTO */
+    PREP_LAYOUT_IDLE,         /* no stream being set up (#1279) */
+    PREP_LAYOUT_MEASURE       /* a link measurement: THRoughput, WIFI:FIND (#1714) */
+} PrepLayout;
 static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
-                                    bool idleLayout);
+                                    PrepLayout layout);
 
 // #520/Qodo: PrepareStreamingBuffers() quiesces SD by forcing WRITE->NONE so
 // f_write can't be mid-DMA during the coherent-pool reset (see
@@ -3283,7 +3288,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_StreamElementSize(ec, dioInSet),
-                                     false)) {
+                                     PREP_LAYOUT_MEASURE)) {
             Streaming_TestModeRestore(&savedTestMode);
             StreamFreq_Set(pStreamCfg, savedFrequency);     // no-op here (poke is later), kept for consistency
             pStreamCfg->ClockPeriod = savedClockPeriod;
@@ -4638,7 +4643,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_StreamElementSize(ec, dioInSet),
-                                     false)) {
+                                     PREP_LAYOUT_MEASURE)) {
             Streaming_TestModeRestore(&savedTestMode);
             RestoreSdMode(savedSdMode);
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
@@ -4684,7 +4689,9 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
 
     // WiFi ring capacity — informational only (logged alongside the pool gauge).
     // The trip is on the sample-pool high-water mark (see FindMeasureStep header),
-    // not the ring, so the ring size doesn't gate the result.
+    // which a backlog reaches only once the ring is full, so the ring size DOES
+    // gate the result over a fixed dwell: PREP_LAYOUT_MEASURE above keeps it at
+    // the pre-#1714 96 KB (#1714).
     uint8_t* wRingBuf = NULL; uint32_t wRingCap = 0;
     StreamingBufferPool_GetWifi(&wRingBuf, &wRingCap);
 
@@ -7063,7 +7070,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
         MemoryConfig* mc = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mc->samplePoolCount,
                                      AInSampleList_StreamElementSize(enabledChannels, dioInSet),
-                                     false)) {
+                                     PREP_LAYOUT_STREAM)) {
             /* An SD file can still be open here -- PrepareStreamingBuffers can
              * fail BEFORE the quiesce that tears it down (its USB-DMA wait
              * times out first). Every sibling abort releases it; this one did
@@ -9730,10 +9737,13 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
 // 16ch default; or the real values after Streaming_BuildChannelMapping.
 // Returns false on partition/quiesce failure (caller pushes the SCPI error).
 // NOTE: duplicates SCPI_MemAutoBalance's body for now — DRY once verified.
-// idleLayout (#1279): carve the layout the device has when NO stream is being
-// set up -- see SCPI_RestoreIdleSdBuffers. false for every streaming caller.
+// layout: PREP_LAYOUT_IDLE (#1279) carves the layout the device has when NO
+// stream is being set up -- see SCPI_RestoreIdleSdBuffers. PREP_LAYOUT_MEASURE
+// (#1714) is a stream's layout except the WiFi-only ring, kept at its pre-#1714
+// size: see the comment where it is applied.
 static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
-                                    bool idleLayout) {
+                                    PrepLayout layout) {
+    const bool idleLayout = (layout == PREP_LAYOUT_IDLE);
     uint32_t usbSize, wifiSize, sdCircSize;
     uint32_t sdDmaSize, usbDmaSize, wifiDmaSize, encSize;
 
@@ -9786,6 +9796,19 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
                                      sampleElemSize, &autoPoolCount);
         if (autoPoolCount != 0u) {
             poolCount = autoPoolCount;   /* #1631: SD-only carves exactly the queue */
+        }
+        /* #1714 (fw#1722 pin3 r1): a link measurement keeps the WiFi-only ring
+         * at its pre-#1714 96 KB, and the pool maximized as it was then. The
+         * finder's and THRoughput's verdicts see a backlog only once the ring
+         * is full (pool high-water, queue drops), so the larger ring would
+         * hide up to ~61 KB of it over a fixed dwell and score an over-rate
+         * step clean. The rate they report is a property of the link; a rate
+         * the 96 KB ring sustains, the larger ring a real stream gets also
+         * sustains. Only the WiFi-only remainder rule makes the ring exceed
+         * the floor. */
+        if (layout == PREP_LAYOUT_MEASURE && wifiSize > STREAMING_WIFI_WIFI_ONLY) {
+            wifiSize = STREAMING_WIFI_WIFI_ONLY;
+            poolCount = 0u;              /* auto mode: maximize, as before #1714 */
         }
     } else {
         usbSize   = mc->usbCircularBufSize ? mc->usbCircularBufSize : USBCDC_CIRCULAR_BUFF_SIZE;
@@ -10141,7 +10164,7 @@ bool SCPI_RestoreIdleSdBuffers(void) {
              PrepareStreamingBuffers(mc->samplePoolCount
                                          ? mc->samplePoolCount
                                          : DEFAULT_AIN_SAMPLE_COUNT,
-                                     0, true);
+                                     0, PREP_LAYOUT_IDLE);
         /* A true return from the re-partition means the allocations and
          * sample slots succeeded, NOT that the SD buffers got their idle
          * size: an oversubscribed static SYSTem:MEMory:* config (e.g. SD, USB
@@ -10171,7 +10194,7 @@ static scpi_result_t SCPI_MemAutoBalanceClaimed(scpi_t * context) {
     // StartStreamData stays in auto mode.  poolCount/elemSize 0/0 = generic
     // 16ch default (actual channel count isn't known until StartStreamData).
     memset(mc, 0, sizeof(MemoryConfig));
-    if (!PrepareStreamingBuffers(0, 0, false)) {
+    if (!PrepareStreamingBuffers(0, 0, PREP_LAYOUT_STREAM)) {
         SCPI_ExecutionError(context, "SYST:MEM:AUTO: buffer partition failed");
         return SCPI_RES_ERR;
     }
