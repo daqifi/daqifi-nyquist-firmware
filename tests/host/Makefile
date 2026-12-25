@@ -6711,7 +6711,8 @@ SCPI1003_BIN := run_1003_tests
 
 $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../firmware/src/Util/SdReplyFraming.h \
                 $(LIBSCPI_SRCS) $(LIBSCPI_HDRS) $(SCPI_INTERFACE_H) $(SCPI_INTERFACE_C) \
-                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB)
+                $(USBCDC_SRC) $(WIFI_TCP_SRC) $(RECIPES) $(SCPI_DISPATCH_STUB) \
+                ../../firmware/src/Util/Logger.c $(LOGGER_HDR) $(FW_UTIL)/LogRing.h
 	@grep -qE 'pending_delimiter' $(LIBSCPI_DIR)/inc/scpi/types.h \
 	  || { echo "ERROR: scpi_t no longer has a pending_delimiter field in"; \
 	       echo "       $(LIBSCPI_DIR)/inc/scpi/types.h -- has #1003/#1010's fix been"; \
@@ -6857,8 +6858,13 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	          exit 1; }; \
 	 done
 	@: > gen_1003_track_line_open.h.tmp; \
-	 for fn in 'size_t SCPI_WriteWithRetry' 'size_t SCPI_FlushPendingDelimiter' \
+	 for fn in 'size_t SCPI_WriteWithRetry' 'static size_t SCPI_PendingDelimiterLen' \
+	           'size_t SCPI_FlushPendingDelimiter' \
 	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
+	           'static scpi_result_t SCPI_ShortReplyResult' \
+	           'static bool SCPI_ReplyIssuerLive' \
+	           'static void SCPI_ReplyCutPush' 'static bool SCPI_IsLineEndOnly' \
+	           'static void SCPI_ReplyCut' 'void SCPI_ReplyCutLoss' \
 	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming' \
 	           'size_t SCPI_WriteBinary'; do \
 	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \
@@ -6871,9 +6877,29 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	   cat gen_1003_one.tmp >> gen_1003_track_line_open.h.tmp; \
 	 done; \
 	 mv gen_1003_track_line_open.h.tmp gen_1003_track_line_open.h
+	@# #1689 (PR #1715 audit r1, finding 0): SYST:LOG? end to end through the
+	@# real funnel -- the shipped SCPI_SysLogGet and LogMessageDump, spliced.
+	@: > gen_1003_log_get.h.tmp; \
+	 for pair in 'static scpi_result_t SCPI_SysLogGet|$(SCPI_INTERFACE_C)' \
+	             'bool LogMessageDump|$(LOGGER_SRC)'; do \
+	   fn=$${pair%%|*}; src=$${pair#*|}; \
+	   sed -n "/^$$fn(/,/^}/p" $$src | tr -d '\r' > gen_1003_one.tmp; \
+	   n=`grep -c "^$$fn(" gen_1003_one.tmp`; \
+	   last=`tail -n 1 gen_1003_one.tmp`; \
+	   [ "$$n" = "1" ] && [ "$$last" = "}" ] \
+	     || { echo "ERROR: could not extract exactly one closed $$fn()"; \
+	          echo "       from $$src (found $$n, last line '$$last')."; \
+	          exit 1; }; \
+	   cat gen_1003_one.tmp >> gen_1003_log_get.h.tmp; \
+	 done; \
+	 mv gen_1003_log_get.h.tmp gen_1003_log_get.h
+	@test -n '$(LOG_MAX_ENTRIES)' && test -n '$(LOG_MSG_SIZE)' \
+	  || { echo "ERROR: could not read LOG_MAX_ENTRY_COUNT / LOG_MESSAGE_SIZE"; \
+	       echo "       out of Logger.h for test_1003's SYST:LOG? ring."; exit 1; }
 	@# #1403: -Wno-unused-parameter for the extracted SCPI_FlushPendingDelimiter(),
 	@# whose nextWriteLen is unused in production too (kept for its callers).
 	$(CC) $(CFLAGS) -Wno-unused-parameter -DUSE_DEVICE_DEPENDENT_ERROR_INFORMATION=0 -I$(LIBSCPI_DIR)/inc \
+	    -I$(FW_UTIL) -DLOG_MAX_ENTRY_COUNT=$(LOG_MAX_ENTRIES) -DLOG_MESSAGE_SIZE=$(LOG_MSG_SIZE) \
 	    -o $(SCPI1003_BIN) test_1003_1010_compound_error_line.c $(LIBSCPI_SRCS) \
 	    $(SCPI_DISPATCH_STUB) -lm
 
@@ -9902,6 +9928,74 @@ $(PBMASK62_BIN): test_62_pb_analog_in_data_mask.c test_framework.h $(PBMASK62_SR
 	  test_62_pb_analog_in_data_mask.c $(PBMASK62_PB) \
 	  $(PBMASK62_NANOPB)/pb_encode.c $(PBMASK62_NANOPB)/pb_decode.c $(PBMASK62_NANOPB)/pb_common.c
 
+# #1689: HELP's chunks are capped at SCPI_HELP_CHUNK_MAX so each one fits the
+# smallest ring of either transport, and the REAL ExecWrite (wifi_tcp_server.c)
+# starts a send on a refused write (drain-on-refusal). The REAL defines,
+# asserts, ScpiHelpWrite, scpi_help_append and SCPI_Help are spliced out of
+# SCPIInterface.c, and ExecWrite out of wifi_tcp_server.c, and run against a
+# model of each transport's drain rule; the ring floors come from the REAL
+# StreamingBufferPool.h, the WiFi sizes from the REAL wifi_tcp_server.h. See
+# test_1689_help_chunk_cap.c. HELP1689_SRC / HELP1689_WSRC are overridable so
+# a mutant run can point them at a broken copy.
+HELP1689_BIN := run_1689_help_chunk_cap_tests
+HELP1689_SRC ?= ../../firmware/src/services/SCPI/SCPIInterface.c
+HELP1689_HDR := ../../firmware/src/services/SCPI/SCPIInterface.h
+HELP1689_WSRC ?= ../../firmware/src/services/wifi_services/wifi_tcp_server.c
+HELP1689_WHDR := ../../firmware/src/services/wifi_services/wifi_tcp_server.h
+HELP1689_SOCK := ../../firmware/src/config/default/driver/winc/include/drv/socket/socket.h
+$(HELP1689_BIN): test_1689_help_chunk_cap.c test_framework.h $(HELP1689_SRC) $(HELP1689_HDR) \
+                 $(HELP1689_WSRC) $(HELP1689_WHDR) $(HELP1689_SOCK) \
+                 $(FW_UTIL)/StreamingBufferPool.h ../../firmware/src/services/SCPI/ScpiBoundedWrite.h \
+                 $(RECIPES)
+	@{ tr -d '\r' < $(HELP1689_SOCK) | grep -E '^#define SOCKET_BUFFER_MAX_LENGTH[[:space:]]'; \
+	   tr -d '\r' < $(HELP1689_WHDR) | grep -E '^#define (WIFI_WBUFFER_SIZE|WIFI_TCP_MAX_IN_FLIGHT) '; \
+	 } > gen_1689_wifi.h; \
+	 [ "`wc -l < gen_1689_wifi.h | tr -d ' '`" = 3 ] \
+	  || { echo "ERROR: #1689 -- expected one each of SOCKET_BUFFER_MAX_LENGTH ($(HELP1689_SOCK)),"; \
+	       echo "       WIFI_WBUFFER_SIZE and WIFI_TCP_MAX_IN_FLIGHT ($(HELP1689_WHDR))."; \
+	       rm -f gen_1689_wifi.h; exit 1; }; \
+	 [ "`tr -d '\r' < $(HELP1689_WSRC) | grep -cF 'bool shouldFlush = (bytesInBuffer > (WIFI_WBUFFER_SIZE * 3 / 10));'`" = 1 ] \
+	  || { echo "ERROR: #1689 -- WriteBufferChecked no longer flushes at WIFI_WBUFFER_SIZE*3/10, the"; \
+	       echo "       threshold test_1689_help_chunk_cap.c models ($(HELP1689_WSRC))."; \
+	       rm -f gen_1689_wifi.h; exit 1; }; \
+	 tr -d '\r' < $(HELP1689_WSRC) \
+	   | awk 'index($$0, "static size_t ExecWrite(") == 1 { p = 1 } p { print } p && /^}/ { exit }' \
+	   > gen_1689_execwrite.h; \
+	 [ "`grep -c 'static size_t ExecWrite(' gen_1689_execwrite.h`" = 1 ] && [ "`tail -1 gen_1689_execwrite.h`" = "}" ] \
+	  || { echo "ERROR: #1689 -- could not splice ExecWrite() out of $(HELP1689_WSRC)."; \
+	       rm -f gen_1689_execwrite.h; exit 1; }
+	@tr -d '\r' < $(HELP1689_HDR) | grep -E '^[[:space:]]*#define SCPI_RESPONSE_BUF_SIZE ' > gen_1689_bufsize.h; \
+	 [ "`wc -l < gen_1689_bufsize.h | tr -d ' '`" = 1 ] \
+	  || { echo "ERROR: #1689 -- SCPI_RESPONSE_BUF_SIZE is not defined exactly once in $(HELP1689_HDR)."; \
+	       rm -f gen_1689_bufsize.h; exit 1; }
+	@tr -d '\r' < $(HELP1689_SRC) \
+	  | awk '/^#define SCPI_HELP_WRITE_BUDGET_MS / {p=1} /^\/\* #1004: self-gating transport write/ {exit} p {print}' \
+	  > gen_1689_help.h; \
+	 a=`grep -c '^_Static_assert(SCPI_HELP_CHUNK_MAX <= ' gen_1689_help.h`; \
+	 w=`grep -c '^_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_WIFI_MIN,' gen_1689_help.h`; \
+	 u=`grep -c '^_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_USB_MIN,' gen_1689_help.h`; \
+	 d=`grep -c '^#define SCPI_HELP_CHUNK_MAX ' gen_1689_help.h`; \
+	 [ "$$a" = 3 ] && [ "$$w" = 1 ] && [ "$$u" = 1 ] && [ "$$d" = 1 ] \
+	  || { echo "ERROR: #1689 -- SCPIInterface.c must define SCPI_HELP_CHUNK_MAX once, right after"; \
+	       echo "       SCPI_HELP_WRITE_BUDGET_MS, with three asserts under it: STREAMING_WIFI_MIN,"; \
+	       echo "       STREAMING_USB_MIN and SCPI_RESPONSE_BUF_SIZE (define=$$d asserts=$$a wifi=$$w usb=$$u)."; \
+	       rm -f gen_1689_help.h; exit 1; }; \
+	 for f in 'static scpi_result_t SCPI_ShortReplyResult(' 'static void ScpiHelpWrite(' \
+	          'static size_t scpi_help_append(' 'scpi_result_t SCPI_Help(scpi_t* context) {'; do \
+	   tr -d '\r' < $(HELP1689_SRC) \
+	     | awk -v f="$$f" 'index($$0, f) == 1 { p = 1 } p { print } p && /^}/ { exit }' > gen_1689_help.part; \
+	   n=`grep -cF -- "$$f" gen_1689_help.part`; last=`tail -1 gen_1689_help.part | tr -d '[:space:]'`; \
+	   [ "$$n" = 1 ] && [ "$$last" = "}" ] \
+	    || { echo "ERROR: #1689 -- could not splice '$$f' out of $(HELP1689_SRC)."; \
+	         rm -f gen_1689_help.h gen_1689_help.part; exit 1; }; \
+	   cat gen_1689_help.part >> gen_1689_help.h; \
+	 done; rm -f gen_1689_help.part; \
+	 [ "`grep -c 'count + cmdSize >= SCPI_HELP_CHUNK_MAX' gen_1689_help.h`" = 1 ] \
+	  || { echo "ERROR: #1689 -- scpi_help_append no longer flushes at SCPI_HELP_CHUNK_MAX."; \
+	       rm -f gen_1689_help.h; exit 1; }
+	$(CC) $(CFLAGS) -I. -I$(FW_UTIL) -I../../firmware/src/services/SCPI \
+	    -o $@ test_1689_help_chunk_cap.c
+
 # #1567: PB streaming pairs each digital value with its own tick's analog
 # message, also after a backlog. The REAL Nanopb_EncodeStreamingFast and its
 # helpers (encode_streaming_fields, encode_streaming_msg_delimited,
@@ -10099,7 +10193,7 @@ check-1561-port-write: check_1561_port_write.py test_1561_port_write.c test_fram
 check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/src/config/default/peripheral/gpio/plib_gpio.c ../../firmware/src/config/default/peripheral/gpio/plib_gpio.h ../../firmware/src/state/board/CommonBoardConfig.h ../../firmware/src/state/board/CommonBoardPinDefs.h ../../firmware/daqifi.X/daqifi_default/components/core.yml ../../bootloader/firmware/src/system_config/usbdevice_pic32mz_ef_sk/system_config.h $(RECIPES)
 	@python3 check_1626_dio_enable_boot_latch.py
 
-run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
+run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
@@ -10110,6 +10204,7 @@ run: $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enabl
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+	./$(HELP1689_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
 	./$(PWM1544_BIN)
@@ -10833,6 +10928,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f $(HELP1689_BIN) gen_1689_bufsize.h gen_1689_help.h gen_1689_help.part gen_1689_wifi.h gen_1689_execwrite.h
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(RINGMET1621_BIN) $(RINGMET1621_NOTE) $(RINGMET1621_DEFS)
 	rm -f $(USBLOW1641_BIN) $(USBLOW1641_GEN)
@@ -10855,7 +10951,7 @@ clean:
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
 	rm -f $(TEAR904_BIN)
-	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp
+	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp gen_1003_log_get.h gen_1003_log_get.h.tmp
 	rm -f $(CRASH1190_BIN)
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \

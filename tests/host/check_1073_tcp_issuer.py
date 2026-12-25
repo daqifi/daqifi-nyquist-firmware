@@ -137,8 +137,8 @@ MUTANTS = (
      "    if (0) {\n",
      "a_delivery_waiting_at_service_time_is_not_armed_over"),
     ("b_exec_write_ungated",
-     "    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
-     "    return wifi_tcp_server_WriteBuffer(data, len);",
+     "    size_t n = wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
+     "    size_t n = wifi_tcp_server_WriteBuffer(data, len);",
      "no_reply_or_echo_reaches_the_successor_of_a_closed_issuer"),
     ("b_write_enters_retry_for_a_gone_issuer",
      "    // Skip the retry loop when the executing client is gone — no progress possible\n"
@@ -167,6 +167,21 @@ MUTANTS = (
      "        microrl_clear_history(&gpServerData->client.console);\n",
      "",
      "a_clean_line_boundary_still_forgets_the_closed_clients_history"),
+    ("e_queue_not_cleared",
+     "        SCPI_ErrorClear(&gpServerData->client.scpiContext);\n",
+     "",
+     "a_new_connection_starts_with_an_empty_error_queue"),
+    ("e_queue_cleared_after_the_chunk",
+     "        microrl_insert_char(&gpServerData->client.console, gRxProcessBuffer[j]);\n    }\n",
+     "        microrl_insert_char(&gpServerData->client.console, gRxProcessBuffer[j]);\n    }\n"
+     "    SCPI_ErrorClear(&gpServerData->client.scpiContext);\n",
+     "the_clear_runs_before_the_new_clients_first_command"),
+    ("e_queue_cleared_on_every_chunk",
+     "        SCPI_ErrorClear(&gpServerData->client.scpiContext);\n"
+     "        gConsoleGeneration = generation;\n    }\n",
+     "        gConsoleGeneration = generation;\n    }\n"
+     "    SCPI_ErrorClear(&gpServerData->client.scpiContext);\n",
+     "a_live_client_keeps_its_error_queue"),
     ("c_full_reset_at_a_clean_boundary",
      "        if (partial) {",
      "        if (1) {",

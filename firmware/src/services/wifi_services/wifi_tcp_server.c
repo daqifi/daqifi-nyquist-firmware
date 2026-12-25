@@ -424,7 +424,24 @@ uint32_t wifi_tcp_server_GetIssuerGeneration(void) {
 }
 
 static size_t ExecWrite(const char* data, size_t len) {
-    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
+    size_t n = wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
+    /* #1689 drain-on-refusal, the WiFi twin of UsbCdc_ScpiWrite's #572 pump.
+     * A refused write starts no send (WriteBufferChecked returns before its
+     * flush), and while a command runs the WifiTask -- whose ProcessState
+     * loop is the ring's other regular sender -- is inside it. Bytes left in
+     * the ring with no send in flight then wait the whole ~1 s retry budget:
+     * an unsent residue of up to WIFI_WBUFFER_SIZE*3/10, or a send that
+     * failed (TcpServerFlush on SOCK_ERR_BUFFER_FULL leaves its bytes queued
+     * and tcpInFlight unchanged). So start one here, before the retry
+     * sleeps. TransmitBufferedData() itself refuses at
+     * WIFI_TCP_MAX_IN_FLIGHT -- then completions are owed and will chain the
+     * next send -- and does nothing on an empty ring. The reply path only:
+     * the stream (wifi_tcp_server_WriteStream) and the SD replies do not
+     * come through here, and nothing about write atomicity changes. */
+    if ((n == 0u) && (len > 0u)) {
+        (void) wifi_tcp_server_TransmitBufferedData();
+    }
+    return n;
 }
 
 static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
@@ -1182,6 +1199,16 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
             microrl_set_echo(&gpServerData->client.console, echoOn);
         }
         microrl_clear_history(&gpServerData->client.console);
+        // #1713: nor the SCPI error queue, which belongs to the one TCP context
+        // every connection shares. What a departed client left there (a cut
+        // reply's -400, the -200 of a reply whose issuer had gone) is nobody's
+        // to read. Cleared here, before this chunk's first command runs, so an
+        // error that command raises is kept. The queue only: the status and
+        // event registers stay as they are (SCPI_ErrorClear also drops the
+        // status byte's queue-not-empty bit, which only mirrors the queue, and
+        // its error callback, SCPI_TCP_Error, does nothing for 0). Same task
+        // as every push into this queue. USB has its own context, untouched.
+        SCPI_ErrorClear(&gpServerData->client.scpiContext);
         gConsoleGeneration = generation;
     }
 

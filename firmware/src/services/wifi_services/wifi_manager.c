@@ -4408,6 +4408,70 @@ static void MaybeReconcileStaConnected(void) {
                                  RssiEventCallback);
 }
 
+// #1407: after the WINC leaves power save, unicast traffic to it was held for
+// seconds until the board itself transmitted (measurements on #1407/#1717).
+// Our inference is that the AP keeps buffering for a station it still believes
+// is dozing; the driver offers no null-frame or wake call.  One small datagram
+// of our own ends it.
+//
+// When: every change from a saving mode to OFF, in STA mode.  Whatever caused
+// the change -- a TCP client, a WiFi stream starting, an iperf run starting --
+// is NOT taken as proof that the board will transmit soon: a stream with no
+// client sends nothing, and the iperf server and TX-blast roles only listen
+// (#1721).  The change only ever happens at the START of one of those, so the
+// frame can never land inside a live stream or a running measurement.
+//
+// The frame: 1 byte from the discovery UDP socket (owned by this task, already
+// used for sendto by the discovery reply) to the limited broadcast, port 9
+// (discard).  Not 30303: other DAQiFi boards answer any datagram there.  The
+// payload is a 2-byte array sent with length 1: the WINC write path widens a
+// 1-byte block write to 2 bytes (nmspi.c, nm_spi_write_block, "single byte
+// transfers" workaround), so a 1-byte object would be read one byte past its
+// end.  Flash residency is fine: the WINC SPI layer copies the payload into its
+// own aligned buffer before any DMA (wdrv_winc_spi.c, SPISend).
+//
+// Failure is harmless -- the outcome is only the pre-#1407 behaviour:
+//   - socket not open (udpServerSocket < 0): nothing is sent, no retry;
+//   - no IP address yet: nothing is sent, no retry (DHCP will transmit anyway);
+//   - sendto() refused (e.g. SOCK_ERR_BUFFER_FULL, which an iperf client that
+//     is already sending can cause): one retry on the next pass of this ~5 ms
+//     loop, then give up with one LOG_I for the streak.  LOG_I, not LOG_E:
+//     the board is about to transmit in that case anyway, so nothing is wrong.
+static bool gPsWakeRetry = false;
+
+static bool PowerSaveWakeFrameSend(const stateMachineInst_t * const pInstance) {
+    static const uint8_t wakePayload[2] = {0, 0};  // 2 bytes, sent as 1: see above
+    struct sockaddr_in addr;
+
+    addr.sin_family = AF_INET;
+    addr.sin_port = _htons(9);
+    addr.sin_addr.s_addr = 0xFFFFFFFFu;  // 255.255.255.255
+    return sendto(pInstance->udpServerSocket, (void *)wakePayload, 1, 0,
+                  (struct sockaddr *)&addr, sizeof (struct sockaddr_in)) == SOCK_ERR_NO_ERROR;
+}
+
+// Called once per change from a saving mode to OFF (first == true), and once
+// more on the next pass if that send was refused (first == false).
+static void PowerSaveWakeFrame(const stateMachineInst_t * const pInstance, bool first) {
+    static bool wakeFailLogged = false;
+
+    gPsWakeRetry = false;
+    if (pInstance->udpServerSocket < 0 ||
+        !WDRV_WINC_IPLinkActive(pInstance->wdrvHandle)) {
+        return;
+    }
+    if (PowerSaveWakeFrameSend(pInstance)) {
+        wakeFailLogged = false;
+        return;
+    }
+    if (first) {
+        gPsWakeRetry = true;          // one bounded retry, next pass
+    } else if (!wakeFailLogged) {
+        wakeFailLogged = true;
+        LOG_I("WiFi power-save wake frame not sent, socket busy (harmless, #1407)");
+    }
+}
+
 // Internal worker for both ProcessState entry points.  drainTcpRx=true
 // is the normal WifiTask path (drains deferred TCP rx and re-arms recv).
 // drainTcpRx=false is the SCPI active-pump path: it drives WiFi
@@ -4442,6 +4506,16 @@ static void ApplyPowerSavePolicy(stateMachineInst_t * const pInstance) {
 
     if (pInstance == NULL || pInstance->wdrvHandle == DRV_HANDLE_INVALID) {
         return;
+    }
+
+    // #1407: the one bounded retry of a refused wake frame.  Dropped if power
+    // save has re-engaged since.
+    if (gPsWakeRetry) {
+        if (gAppliedPsMode == WDRV_WINC_PS_MODE_OFF) {
+            PowerSaveWakeFrame(pInstance, false);
+        } else {
+            gPsWakeRetry = false;
+        }
     }
 
     WDRV_WINC_PS_MODE desired = WDRV_WINC_PS_MODE_OFF;
@@ -4492,7 +4566,14 @@ static void ApplyPowerSavePolicy(stateMachineInst_t * const pInstance) {
 
     if (WDRV_WINC_STATUS_OK ==
             WDRV_WINC_PowerSaveSetMode(pInstance->wdrvHandle, desired)) {
+        bool leftPowerSave = (gAppliedPsMode != WDRV_WINC_PS_MODE_OFF) &&
+                             (desired == WDRV_WINC_PS_MODE_OFF);
         gAppliedPsMode = desired;
+        // #1407: STA only (an AP beacons, and its clients reach it anyway),
+        // whatever the reason for full power -- see PowerSaveWakeFrame.
+        if (leftPowerSave && staConnected && !apStarted) {
+            PowerSaveWakeFrame(pInstance, true);
+        }
         psSetFailedLogged = false;
         LOG_I("WiFi power-save mode -> %d", (int)desired);
     } else if (!psSetFailedLogged) {
