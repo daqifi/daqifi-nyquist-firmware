@@ -161,6 +161,8 @@ def check(scpi_text, mgr_text):
     wtb = body(m, 'size_t sd_card_manager_WriteToBuffer(')
     if not re.search(r'size_t bytesAdded = CircularBuf_AddBytes\(&gSDCardData\.wCirbuf, \(uint8_t\*\)pData, len\);\s*'
                      r'gSdAcceptedBytes \+= \(uint32_t\)bytesAdded;[^\n]*\n\s*'
+                     # #1621: the ring high-water note, still under wMutex
+                     r'(?:sd_NoteRingLevel\([^;]*\);\s*)?'
                      r'xSemaphoreGive\(gSDCardData\.wMutex\);', wtb or ''):
         errs.append('M: WriteToBuffer does not count the bytes it accepted, under wMutex')
     if len(re.findall(r'(?<!uint32_t )\bgSdAcceptedBytes\s*(\+\+|[+\-]?=(?!=))', m)) != 1:
@@ -207,8 +209,9 @@ def self_test():
          '(uint32_t)(sd_card_manager_GetAcceptedBytes());'),
         ('M r4 not counted', 'mgr', '    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n', ''),
         ('M r4 counted outside the mutex', 'mgr',
-         '    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n    xSemaphoreGive(gSDCardData.wMutex);\n',
-         '    xSemaphoreGive(gSDCardData.wMutex);\n    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n'),
+         # (#1621: the ring note sits between the count and the give)
+         '    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n    sd_NoteRingLevel((uint32_t)CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf),\n                     gSDCardData.wCirbuf.buf_size);   /* #1621 */\n    xSemaphoreGive(gSDCardData.wMutex);\n',
+         '    sd_NoteRingLevel((uint32_t)CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf),\n                     gSDCardData.wCirbuf.buf_size);   /* #1621 */\n    xSemaphoreGive(gSDCardData.wMutex);\n    gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */\n'),
         ('M r4 second writer', 'mgr', 'uint32_t sd_card_manager_GetAcceptedBytes(void) {\n',
          'uint32_t sd_card_manager_GetAcceptedBytes(void) {\n    gSdAcceptedBytes = 0U;\n'),
         ('M latch moved', 'mgr', '                gSdSessionEndGen++;\n', ''),

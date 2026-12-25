@@ -1834,11 +1834,32 @@ bool Streaming_TasksAreQuiescent(void);
  * @param[out] outUsbDmaSize   Optimal USB DMA write buffer size (bytes, coherent pool)
  * @param[out] outWifiDmaSize  Optimal WiFi SPI staging buffer size (bytes, coherent pool)
  * @param[out] outEncoderSize  Optimal encoder buffer size (bytes)
+ * @param[in]  sampleElemSize  Per-sample element size the partition will use
+ *                             (0 = the 16-channel size, as the partition does)
+ * @param[out] outSampleCount  Sample slots to carve: 0 = maximize (the partition's
+ *                             default); a layout whose ring takes the idle pool
+ *                             (SD-only, USB+SD, WiFi-only) asks for exactly the
+ *                             queue's boot depth so no queue grow is attempted
+ *                             (#1631, #1714)
  */
 void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
                                    uint32_t* outSdSize, uint32_t* outSdDmaSize,
                                    uint32_t* outUsbDmaSize, uint32_t* outWifiDmaSize,
-                                   uint32_t* outEncoderSize);
+                                   uint32_t* outEncoderSize, size_t sampleElemSize,
+                                   uint32_t* outSampleCount);
+
+/**
+ * #1631/#1714: size of the ring that takes an auto layout's idle pool: the
+ * streaming pool left after the other rings and the sample slots the queue can
+ * actually use (reserveSlots x sampleBytes), clamped to maxSize, rounded down
+ * to a multiple of granule, and never below floorSize (the layout's fixed size
+ * before the rule). The SD ring uses 512 B sectors and STREAMING_SD_CIRCULAR_MAX;
+ * the WiFi-only ring is bounded only by the pool. Pure; host-tested.
+ */
+uint32_t Streaming_RemainderRingSize(uint32_t poolSize, uint32_t otherBufs,
+                                     uint32_t sampleBytes, uint32_t reserveSlots,
+                                     uint32_t floorSize, uint32_t maxSize,
+                                     uint32_t granule);
 
 /**
  * Set the encoder buffer to pool-managed memory.

@@ -13,10 +13,13 @@ string-stripped, function by function, and checks:
      ReadBufferReady() pre-check and before it claims the SD manager.
   3. SCPI_RestoreIdleSdBuffers takes the config-change claim, re-asks the
      predicate, refuses while the SD manager is busy, re-partitions with the
-     idle layout (`PrepareStreamingBuffers(..., true)`), and releases.
+     idle layout (`PrepareStreamingBuffers(..., PREP_LAYOUT_IDLE)`), and
+     releases.
   4. PrepareStreamingBuffers only auto-balances when NOT asked for the idle
-     layout, and every other caller still passes `false` -- so no streaming
-     path changed.
+     layout. START and SYST:MEM:AUTO pass PREP_LAYOUT_STREAM -- so no
+     streaming path changed -- and the two link measurements (THRoughput,
+     WIFI:FIND) pass PREP_LAYOUT_MEASURE, which keeps the WiFi-only ring at
+     its pre-#1714 size (fw#1722 pin3 r1).
   5. Queued output survives the restore: the helper pumps the USB and TCP
      output rings between the busy refusal and the re-partition (the drain's
      behaviour is run, spliced, by test_1279_restore_keeps_queued_output.c),
@@ -161,9 +164,9 @@ def check(sd_src, iface_src, usb_src=None, wifi_src=None):
                              "waited out), found %d" % len(busys))
     busy = busys[0]
     prep = once(h, r"\bPrepareStreamingBuffers\(", "helper: re-partition")
-    if not re.search(r"\bPrepareStreamingBuffers\([^;]*,true\);", h):
+    if not re.search(r"\bPrepareStreamingBuffers\([^;]*,PREP_LAYOUT_IDLE\);", h):
         raise AssertionError("helper: re-partition must request the idle "
-                             "layout (last argument `true`)")
+                             "layout (last argument `PREP_LAYOUT_IDLE`)")
     end = once(h, r"\bStreaming_EndConfigChange\(\);", "helper: release")
     raise_ = once(h, r"\bScpiCmdGate_Raise\(", "helper: gate raise")
     lower = once(h, r"\bScpiCmdGate_Lower\(", "helper: gate lower")
@@ -191,8 +194,21 @@ def check(sd_src, iface_src, usb_src=None, wifi_src=None):
 
     # 4. PrepareStreamingBuffers and its other callers
     p = ws(body(iface, "PrepareStreamingBuffers"))
+    once(p, r"const bool idleLayout=\(layout==PREP_LAYOUT_IDLE\);",
+         "prepare: idleLayout derived from the layout argument")
     once(p, r"if\(isAutoMode&&!idleLayout\)",
          "prepare: auto-balance gated on !idleLayout")
+    # #1714 (fw#1722 pin3 r1): a link measurement keeps the WiFi-only ring at
+    # the pre-#1714 floor and maximizes the pool, inside the auto branch.
+    clamp = once(p, r"if\(layout==PREP_LAYOUT_MEASURE&&wifiSize>"
+                    r"STREAMING_WIFI_WIFI_ONLY\)\{wifiSize="
+                    r"STREAMING_WIFI_WIFI_ONLY;poolCount=0u;\}",
+                 "prepare: measurement keeps the 96 KB WiFi-only ring")
+    auto = once(p, r"if\(isAutoMode&&!idleLayout\)\{", "prepare: auto branch")
+    other = once(p, r"\}else\{usbSize=", "prepare: fixed branch")
+    if not auto < clamp < other:
+        raise AssertionError("prepare: the measurement clamp must sit inside "
+                             "the auto branch")
     once(p, r"sdCircSize=mc->sdCircularBufSize\?mc->sdCircularBufSize:"
             r"SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE;",
          "prepare: idle SD circular size")
@@ -202,9 +218,17 @@ def check(sd_src, iface_src, usb_src=None, wifi_src=None):
                        ws(iface))
     lasts = [c.rsplit(",", 1)[-1].strip(")") for c in calls
              if "uint32_t" not in c]
-    if sorted(lasts) != ["false"] * 4 + ["true"]:
-        raise AssertionError("prepare callers: expected four `false` and one "
-                             "`true` (the helper), got %r" % lasts)
+    want = (["PREP_LAYOUT_IDLE"] + ["PREP_LAYOUT_MEASURE"] * 2
+            + ["PREP_LAYOUT_STREAM"] * 2)
+    if sorted(lasts) != want:
+        raise AssertionError("prepare callers: expected one IDLE (the helper), "
+                             "two MEASURE, two STREAM, got %r" % lasts)
+    for fn, lay in (("SCPI_RunThroughputBenchClaimed", "PREP_LAYOUT_MEASURE"),
+                    ("SCPI_WifiFindRateClaimed", "PREP_LAYOUT_MEASURE"),
+                    ("SCPI_StartStreamingClaimed", "PREP_LAYOUT_STREAM")):
+        once(ws(body(iface, fn)),
+             r"\bPrepareStreamingBuffers\([^;]*," + lay + r"\)",
+             "%s: PrepareStreamingBuffers(..., %s)" % (fn, lay))
 
     # 5. Queued output is sent, or the idle re-partition refuses
     idle = once(h, r"\bScpiCmdGate_OthersIdle\(\)", "helper: others idle?")
@@ -354,10 +378,21 @@ def self_test():
         "GET call deleted": (sd.replace(
             "(void)SCPI_RestoreIdleSdBuffers();", ";", 1), iface),
         "helper asks for the auto layout": (sd, iface.replace(
-            "                                     0, true);",
-            "                                     0, false);", 1)),
+            "                                     0, PREP_LAYOUT_IDLE);",
+            "                                     0, PREP_LAYOUT_STREAM);", 1)),
         "prepare ignores idleLayout": (sd, iface.replace(
             "if (isAutoMode && !idleLayout) {", "if (isAutoMode) {", 1)),
+        "finder measures with the stream layout": (sd, iface.replace(
+            "PREP_LAYOUT_MEASURE)) {\n            Streaming_TestModeRestore("
+            "&savedTestMode);\n            RestoreSdMode(savedSdMode);",
+            "PREP_LAYOUT_STREAM)) {\n            Streaming_TestModeRestore("
+            "&savedTestMode);\n            RestoreSdMode(savedSdMode);", 1)),
+        "measurement keeps the enlarged WiFi ring": (sd, iface.replace(
+            "            wifiSize = STREAMING_WIFI_WIFI_ONLY;\n"
+            "            poolCount = 0u;", "            poolCount = 0u;", 1)),
+        "measurement keeps the exact pool count": (sd, iface.replace(
+            "            poolCount = 0u;              /* auto mode: maximize, "
+            "as before #1714 */\n", "", 1)),
         "helper drops the busy refusal": (sd, iface.replace(
             "ok = !sd_card_manager_IsBusy();", "ok = true;", 1)),
         "helper drops the second busy check": (sd, iface.replace(

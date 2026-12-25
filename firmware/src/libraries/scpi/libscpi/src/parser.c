@@ -198,6 +198,11 @@ static size_t writeSemicolon(scpi_t * context) {
 scpi_bool_t SCPI_DispatchEnter(scpi_t * context);
 void SCPI_DispatchExit(const scpi_t * context);
 
+/* DAQiFi #1689 (PR #1715 audit r4): more of a cut reply is lost -- a query
+ * not run, a write dropped. An owed -400 (see cut_error_owed in types.h)
+ * falls due. Defined in SCPIInterface.c; a no-op when nothing is owed. */
+void SCPI_ReplyCutLoss(scpi_t * context);
+
 /**
  * Process command
  * @param context
@@ -239,6 +244,21 @@ static scpi_bool_t processCommand(scpi_t * context) {
      * lets a callback with truly nothing to send still get its one chance
      * to flush and consume the flag. */
     flushStaleDelimiter(context);
+
+    /* #1689 (PR #1715 audits r2/r4, finding 0): once this message's reply is
+     * cut, nothing more of it reaches the host, so a QUERY is not run at all:
+     * SYSTem:ERRor?, *ESR?, the STATus event registers, DIO:EVENt:NEXT? and
+     * UART:READ? consume what they report, and would destroy it unseen
+     * (`X?;:SYST:ERR?` popped the cut's own -400). Tested HERE, after the
+     * flush above, because that flush is itself a write and can be the one
+     * that cuts (r4: `*IDN?;:SYST:LOG?;:SYST:ERR?` on an empty log). It is
+     * the last write before the callback; DispatchEnter's refusals never run
+     * it. The query's field is lost, so an owed -400 falls due. Setters
+     * still run. */
+    if (context->reply_cut && is_query) {
+        SCPI_ReplyCutLoss(context);
+        return TRUE;
+    }
 
     /* #1003/#1010: ARM the compound separator rather than writing it here.
      * Writing it unconditionally, ahead of a callback that might fail,
@@ -429,6 +449,12 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
     context->framing_write = FALSE;
     context->msg_payload = FALSE;   /* #1403 */
     context->owed_delimiters = 0u;  /* #1403 */
+    context->reply_cut = FALSE;     /* #1689 */
+    context->cut_line_open = FALSE; /* #1689 */
+    context->cut_after_cr = FALSE;  /* #1689 */
+    context->cut_eol = FALSE;       /* #1689 */
+    context->cut_error_owed = FALSE;   /* PR #1715 audit r3 */
+    context->cut_lost = FALSE;         /* PR #1715 audit r4 */
 
     while (1) {
         r = scpiParser_detectProgramMessageUnit(state, data, len);
@@ -476,8 +502,38 @@ scpi_bool_t SCPI_Parse(scpi_t * context, char * data, int len) {
 
     /* conditionally write new line */
     writeNewLine(context);
+    /* #1689 (PR #1715 audit r2): a cut that left the line open would leave
+     * the next reply glued onto the fragment. End the line with the message's
+     * own line end, once: SCPI_TransportWrite() gives this one write its own
+     * retry budget and the usual stream and issuer checks, and if it is
+     * refused too nothing is owed and no further error is queued. A cut
+     * between the CR and the LF of a line end gets only the LF. A cut on the
+     * write of line-end bytes alone (the terminator, an error's lead) queued
+     * no -400 yet: this write decides it (PR #1715 audits r3/r4, see
+     * SCPI_TransportWrite()). */
+    if (context->reply_cut && context->cut_line_open) {
+        const char * eol = SCPI_LINE_ENDING;
+        size_t eolLen = strlen(SCPI_LINE_ENDING);
+        if (context->cut_after_cr && (eol[0] == '\r')) {
+            eol++;
+            eolLen--;
+        }
+        context->cut_eol = TRUE;
+        context->framing_write = TRUE;
+        (void) writeData(context, eol, eolLen);
+        context->framing_write = FALSE;
+        context->cut_eol = FALSE;
+        flushData(context);
+    }
     context->msg_payload = FALSE;   /* #1403: the message is over */
     context->owed_delimiters = 0u;  /* #1403: and owes nothing more */
+    context->reply_cut = FALSE;     /* #1689: and a cut ends with it */
+    context->cut_line_open = FALSE;
+    context->cut_after_cr = FALSE;
+    /* PR #1715 audit r4: an owed -400 never outlives its message. The line
+     * end above settles it for a live issuer (SCPI_TransportWrite); one left
+     * owed here belongs to an issuer that has gone, and is dropped. */
+    context->cut_error_owed = FALSE;
 
     return result;
 }

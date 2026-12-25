@@ -358,6 +358,15 @@ extern "C" {
     size_t SCPI_WriteFraming(scpi_t * context, const char * data, size_t len);
 
     /**
+     * #1689 (PR #1715 audit r4): more of this message's cut reply is lost
+     * (a query not run, a dropped write, an SD transfer not started), so a
+     * -400 owed by a cut on line-end bytes alone falls due now. A no-op when
+     * the reply is not cut or nothing is owed. Never queues for a TCP issuer
+     * that has left.
+     */
+    void SCPI_ReplyCutLoss(scpi_t * context);
+
+    /**
      * #1413: write a BINARY reply (bytes, not a text line) through
      * interface->write(), and leave the line open whenever any of it was
      * written. SCPI_TrackLineOpen() decides from the last byte, which is
