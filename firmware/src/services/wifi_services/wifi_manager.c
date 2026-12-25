@@ -4414,6 +4414,13 @@ static void MaybeReconcileStaConnected(void) {
 // is dozing; the driver offers no null-frame or wake call.  One small datagram
 // of our own ends it.
 //
+// When: every change from a saving mode to OFF, in STA mode.  Whatever caused
+// the change -- a TCP client, a WiFi stream starting, an iperf run starting --
+// is NOT taken as proof that the board will transmit soon: a stream with no
+// client sends nothing, and the iperf server and TX-blast roles only listen
+// (#1721).  The change only ever happens at the START of one of those, so the
+// frame can never land inside a live stream or a running measurement.
+//
 // The frame: 1 byte from the discovery UDP socket (owned by this task, already
 // used for sendto by the discovery reply) to the limited broadcast, port 9
 // (discard).  Not 30303: other DAQiFi boards answer any datagram there.  The
@@ -4426,8 +4433,10 @@ static void MaybeReconcileStaConnected(void) {
 // Failure is harmless -- the outcome is only the pre-#1407 behaviour:
 //   - socket not open (udpServerSocket < 0): nothing is sent, no retry;
 //   - no IP address yet: nothing is sent, no retry (DHCP will transmit anyway);
-//   - sendto() refused (e.g. SOCK_ERR_BUFFER_FULL): one retry on the next pass
-//     of this ~5 ms loop, then give up with a single LOG_E for the streak.
+//   - sendto() refused (e.g. SOCK_ERR_BUFFER_FULL, which an iperf client that
+//     is already sending can cause): one retry on the next pass of this ~5 ms
+//     loop, then give up with one LOG_I for the streak.  LOG_I, not LOG_E:
+//     the board is about to transmit in that case anyway, so nothing is wrong.
 static bool gPsWakeRetry = false;
 
 static bool PowerSaveWakeFrameSend(const stateMachineInst_t * const pInstance) {
@@ -4459,7 +4468,7 @@ static void PowerSaveWakeFrame(const stateMachineInst_t * const pInstance, bool 
         gPsWakeRetry = true;          // one bounded retry, next pass
     } else if (!wakeFailLogged) {
         wakeFailLogged = true;
-        LOG_E("WiFi power-save wake frame not sent (#1407)");
+        LOG_I("WiFi power-save wake frame not sent, socket busy (harmless, #1407)");
     }
 }
 
@@ -4500,10 +4509,9 @@ static void ApplyPowerSavePolicy(stateMachineInst_t * const pInstance) {
     }
 
     // #1407: the one bounded retry of a refused wake frame.  Dropped if power
-    // save has re-engaged since, or a WiFi stream or iperf has started.
+    // save has re-engaged since.
     if (gPsWakeRetry) {
-        if (gAppliedPsMode == WDRV_WINC_PS_MODE_OFF &&
-            !Streaming_IsActiveOnWifiInterface() && !Iperf2_IsActive()) {
+        if (gAppliedPsMode == WDRV_WINC_PS_MODE_OFF) {
             PowerSaveWakeFrame(pInstance, false);
         } else {
             gPsWakeRetry = false;
@@ -4561,12 +4569,9 @@ static void ApplyPowerSavePolicy(stateMachineInst_t * const pInstance) {
         bool leftPowerSave = (gAppliedPsMode != WDRV_WINC_PS_MODE_OFF) &&
                              (desired == WDRV_WINC_PS_MODE_OFF);
         gAppliedPsMode = desired;
-        // #1407: STA only (an AP beacons, and its clients reach it anyway), and
-        // not when a WiFi stream or iperf is the reason for full power -- both
-        // transmit on their own at once, and the frame must not land in an
-        // iperf measurement.
-        if (leftPowerSave && staConnected && !apStarted &&
-            !Streaming_IsActiveOnWifiInterface() && !Iperf2_IsActive()) {
+        // #1407: STA only (an AP beacons, and its clients reach it anyway),
+        // whatever the reason for full power -- see PowerSaveWakeFrame.
+        if (leftPowerSave && staConnected && !apStarted) {
             PowerSaveWakeFrame(pInstance, true);
         }
         psSetFailedLogged = false;
