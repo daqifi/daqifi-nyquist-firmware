@@ -248,8 +248,22 @@ STUB size_t CircularBuf_AddBytes(CircularBuf_t *b, const uint8_t *d, size_t n) {
     return n;
 }
 STUB void ResetInflightRing(void) { }
-STUB void wifi_tcp_server_TransmitBufferedData(void) { }   /* sends nothing: the
-                                                            * ring keeps it */
+/* Sends nothing by default: the ring keeps it, so a case can read what a
+ * successor would be served. #1718: with gTxSends set, a call with a send slot
+ * free sends up to one WIFI_WBUFFER_SIZE and the host reads it at once (the
+ * completion frees the slot again). gTransmits counts the calls. */
+static bool gTxSends;
+static int gTransmits;
+static size_t gSentBytes;
+STUB void wifi_tcp_server_TransmitBufferedData(void) {
+    gTransmits++;
+    if (gTxSends && gServer.client.tcpInFlight < WIFI_TCP_MAX_IN_FLIGHT) {
+        size_t n = (gRingLen < WIFI_WBUFFER_SIZE) ? gRingLen : WIFI_WBUFFER_SIZE;
+        memmove(gRing, gRing + n, gRingLen - n);
+        gRingLen -= n;
+        gSentBytes += n;
+    }
+}
 STUB size_t SCPI_WriteWithRetry(size_t (*fn)(const char *, size_t),
                                 const char *data, size_t len) {
     gRetryEntries++;
@@ -440,6 +454,9 @@ static void reset(void) {
     gRearmGeneration = 0;
     gRingLen = 0;
     gRingCap = 4096;
+    gTxSends = false;
+    gTransmits = 0;
+    gSentBytes = 0;
     gPendingDelim = false;
     gLineTracks = 0;
     gMutexHeld = false;
@@ -824,6 +841,50 @@ TEST(an_sd_reply_to_a_live_connection_is_sent_whole) {
     ASSERT_EQ(served_to_successor(), sizeof gFile);
 }
 
+/* (#1718) drain-on-refusal in the SD reply writer. The ring is at its floor
+ * (WIFI_WBUFFER_SIZE) and holds 400 B that no send took: below the flush
+ * threshold (WIFI_WBUFFER_SIZE*3/10 = 420), so the write that queued them
+ * started none, and the WifiTask that would send them is parked for the
+ * listing. A 1024 B chunk does not fit the 1000 B left. Nothing in the model
+ * drains during the retry delay, as nothing does on the device. */
+TEST(an_sd_listing_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    gRingCap = WIFI_WBUFFER_SIZE;
+    memset(gRing, 'R', 400);
+    gRingLen = 400;
+    gTxSends = true;
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_LIST_DIRECTORY,
+                                          gFile, sizeof gFile), sizeof gFile);
+    ASSERT_EQ(gAborts, 0);
+    ASSERT_TRUE(gDelays <= 3);                  /* not the 10 s retry budget */
+    ASSERT_EQ(gSentBytes + gRingLen, 400u + sizeof gFile);
+}
+
+/* The same for a file read, which shares the writer. */
+TEST(an_sd_read_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    gRingCap = WIFI_WBUFFER_SIZE;
+    memset(gRing, 'R', 400);
+    gRingLen = 400;
+    gTxSends = true;
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ, gFile, sizeof gFile),
+              sizeof gFile);
+    ASSERT_EQ(gAborts, 0);
+    ASSERT_TRUE(gDelays <= 3);
+}
+
+/* A chunk that fits starts no send of its own: the only calls are the real
+ * WriteBufferChecked's threshold flushes, one per accepted 1024 B chunk. */
+TEST(an_sd_chunk_that_fits_starts_no_extra_send) {
+    reset();
+    memset(gFile, 'A', sizeof gFile);
+    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ, gFile, sizeof gFile),
+              sizeof gFile);
+    ASSERT_EQ(gTransmits, 3);
+}
+
 /* (#1399) the REAL DataReadyCB's listing record and the timeout's close.
  * A closed listing writes nothing more and aborts; a listing still open
  * publishes what its transport accepted; a GET never touches the record. */
@@ -955,6 +1016,9 @@ int main(void) {
     RUN(an_sd_reply_ends_at_once_when_its_connection_closes_during_a_retry);
     RUN(an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor);
     RUN(an_sd_reply_to_a_live_connection_is_sent_whole);
+    RUN(an_sd_listing_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole);
+    RUN(an_sd_read_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole);
+    RUN(an_sd_chunk_that_fits_starts_no_extra_send);
     RUN(a_reader_between_accepts_two_stores_never_sees_the_old_connection_current);
     RUN(a_reader_preempted_between_its_two_loads_never_sees_the_old_connection_current);
     RUN(an_unfinished_escape_from_a_closed_client_does_not_eat_the_next_clients_input);

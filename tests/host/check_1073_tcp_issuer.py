@@ -230,9 +230,25 @@ MUTANTS = (
      "        if (0) {\n"
      "            sd_card_manager_AbortTransfer();\n",
      "an_sd_reply_ends_at_once_when_its_connection_closes_during_a_retry"),
+    # #1718: drain-on-refusal in the SD reply writer.
+    ("sd_no_drain_on_refusal",
+     "     * attempt that flushes. */\n"
+     "    if ((n == 0u) && (len > 0u)) {\n"
+     "        (void) wifi_tcp_server_TransmitBufferedData();\n"
+     "    }\n",
+     "     * attempt that flushes. */\n",
+     "an_sd_listing_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole"),
+    ("sd_drain_on_every_write",
+     "     * attempt that flushes. */\n"
+     "    if ((n == 0u) && (len > 0u)) {\n"
+     "        (void) wifi_tcp_server_TransmitBufferedData();\n",
+     "     * attempt that flushes. */\n"
+     "    if (len > 0u) {\n"
+     "        (void) wifi_tcp_server_TransmitBufferedData();\n",
+     "an_sd_chunk_that_fits_starts_no_extra_send"),
     ("sd_reply_unbound",
-     "    return wifi_tcp_server_WriteBufferFor(generation, data, len);",
-     "    return wifi_tcp_server_WriteBuffer(data, len);",
+     "    const size_t n = wifi_tcp_server_WriteBufferFor(generation, data, len);",
+     "    const size_t n = wifi_tcp_server_WriteBuffer(data, len);",
      "an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor"),
     ("pub_socket_before_generation",
      "    gpServerData->client.connGeneration++;\n"
