@@ -4770,6 +4770,117 @@ TEST(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending)
     ASSERT_TRUE(gRefusedWhilePending[1] > 0U);
 }
 
+/* #1706: a lost completion in a data wait outside the command executor ends
+ * at the #567 watchdog (500 ms; one pass is 1 ms) through that state's own
+ * error path. Before, these waits had no timer, and the driver stopped for
+ * good. Each case checks the wait is still running just before the watchdog
+ * period ends and has ended just after it. */
+static void loseUntilTaken(void)
+{
+    for (unsigned i = 0U; (i < 20000U) && (gFault.action != FAULT_NONE); i++)
+    {
+        pass();
+    }
+    ASSERT_EQ(gFault.action, FAULT_NONE);
+}
+
+/* The once-per-second detect poll, with a request queued behind it. */
+TEST(lost_detect_cid_read_times_out_and_fails_the_queued_request)
+{
+    uint8_t data[BLOCK];
+    DRV_SDSPI_DETECT_STATS before;
+    DRV_SDSPI_DETECT_STATS after;
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    unsigned seen;
+
+    bootCard();
+    fill(data, sizeof(data), 0x41U);
+    DRV_SDSPI_GetDetectStats(0, &before);
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 20;          /* the CID data read, not CMD10's R1 */
+    gFault.afterCmd = 10;
+    gLastFrameCmd = -1;
+    loseUntilTaken();
+    ASSERT_FALSE(gCsHigh);    /* the premise: the poll is stuck holding the bus */
+    ASSERT_TRUE(gLockDepth > 0U);
+    seen = gEventsSeen;
+    DRV_SDSPI_AsyncWrite(gHandle, &h, (void*)data, 61U, 1U);
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    passes(450U);
+    ASSERT_EQ(gEventsSeen, seen);
+    ASSERT_FALSE(gCsHigh);
+    ASSERT_FALSE(logged("bus-completion timeout", NULL));
+    passes(100U);
+    ASSERT_TRUE(logged("bus-completion timeout", "detect CID read"));
+    ASSERT_TRUE(gCsHigh);
+    ASSERT_EQ(gLockDepth, 0U);
+    /* Counted as the failed CID read it is (#1657's kind 'C'). */
+    DRV_SDSPI_GetDetectStats(0, &after);
+    ASSERT_EQ(after.failCid, before.failCid + 1U);
+    /* The queued request fails instead of waiting forever. */
+    for (unsigned i = 0U; (i < 3000U) && (gEventsSeen == seen); i++)
+    {
+        pass();
+    }
+    ASSERT_TRUE(gEventsSeen != seen);
+    ASSERT_EQ(gLastEvent, DRV_SDSPI_EVENT_COMMAND_ERROR);
+    spiLateCompletion();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    assertRefusedAfterLanding(13U);   /* #1337: the first request after a landing */
+    assertCardHealthy(14U);
+}
+
+/* Media init: lose the completion of the given transfer, then expect the
+ * timeout, CS high, the bus free, and a clean attach once it lands. */
+static void initWaitLost(int isRead, int len, int afterCmd, unsigned skip, const char* where, bool holdsBus)
+{
+    resetAll();
+    startDriver();
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = isRead;
+    gFault.len = len;
+    gFault.afterCmd = afterCmd;
+    gFault.skip = skip;
+    loseUntilTaken();
+    ASSERT_FALSE(DRV_SDSPI_IsAttached(gHandle));
+    if (holdsBus)
+    {
+        ASSERT_TRUE(gLockDepth > 0U);
+    }
+    passes(450U);
+    ASSERT_FALSE(logged("bus-completion timeout", NULL));
+    passes(100U);
+    ASSERT_TRUE(logged("bus-completion timeout", where));
+    ASSERT_TRUE(gCsHigh);
+    ASSERT_EQ(gLockDepth, 0U);
+    spiLateCompletion();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    assertRefusedAfterLanding(15U);   /* #1337: the first request after a landing */
+    assertCardHealthy(16U);
+}
+
+TEST(lost_init_ramp_write_times_out)
+{
+    /* skip 1: the detect poll's own clock ramp, which has its timer, comes first. */
+    initWaitLost(0, 10, -1, 1U, "init ramp", false);
+}
+
+TEST(lost_init_speed_change_read_times_out)
+{
+    initWaitLost(1, 10, 58, 0U, "init speed", true);
+}
+
+TEST(lost_init_csd_read_times_out_and_frees_the_bus)
+{
+    initWaitLost(1, 20, 9, 0U, "init CSD read", true);
+}
+
+TEST(lost_init_cid_read_times_out_and_frees_the_bus)
+{
+    initWaitLost(1, 20, 10, 0U, "init CID read", true);
+}
+
 int main(void)
 {
     if (test1337_DrainMs() != DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST)
@@ -4880,6 +4991,11 @@ int main(void)
     RUN(aborted_transfer_landing_inside_the_drain_window_lets_the_write_retry_and_land);
     RUN(write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten);
     RUN(healthy_session_moves_no_abort_counter);
+    RUN(lost_detect_cid_read_times_out_and_fails_the_queued_request);
+    RUN(lost_init_ramp_write_times_out);
+    RUN(lost_init_speed_change_read_times_out);
+    RUN(lost_init_csd_read_times_out_and_frees_the_bus);
+    RUN(lost_init_cid_read_times_out_and_frees_the_bus);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }

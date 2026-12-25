@@ -45,6 +45,8 @@ void test1217_DriverReset(void)
          * through the buffers. */
         (void) memset(gDrvSDSPICmdResponseBuffer[i], 0, sizeof(gDrvSDSPICmdResponseBuffer[i]));
     }
+    /* #1706: its log cap is per boot, and each case is a boot. */
+    gDrvSDSPIDataTimeoutLogs = 0U;
 }
 
 bool test1217_InResync(void)

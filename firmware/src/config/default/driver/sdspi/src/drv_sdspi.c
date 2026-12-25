@@ -1654,6 +1654,68 @@ static void lDRV_SDSPI_CommandSend
     }
 }
 
+/* #1706: the bus-completion watchdog for the data waits outside the command
+ * executor, which polled spiTransferStatus with no timer: the detect poll's
+ * CID read (DRV_SDSPI_CMD_DETECT_CHK_FOR_DETACH_PRCS_CID_DAT) and media init's
+ * clock-ramp write, speed-change read, CSD read and CID read. A lost DMA
+ * completion there stopped the FSM for good: all SD I/O queues behind it, and
+ * four of the five hold the shared SPI bus exclusive. On expiry (or if the
+ * timer will not start) it takes the #567 path: record the stuck transfer,
+ * raise CS as DRV_SDSPI_CMD_CONFIRM_EXEC_ERROR does, and report ERROR, which
+ * each caller already handles. The status is read once and returned, so a
+ * completion that lands between this check and the caller's test cannot leave
+ * the timer armed into the next wait. Logged at most four times per boot. */
+static uint8_t gDrvSDSPIDataTimeoutLogs = 0U;
+
+static DRV_SDSPI_SPI_TRANSFER_STATUS lDRV_SDSPI_DataWaitStatus(DRV_SDSPI_OBJ* const dObj, const char* const where)
+{
+    const DRV_SDSPI_SPI_TRANSFER_STATUS status = dObj->spiTransferStatus;
+    bool expired = false;
+
+    if (status != DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS)
+    {
+        if (dObj->spiXferTimerFlag == true)
+        {
+            (void) DRV_SDSPI_SpiXferTimerStop(dObj);
+            dObj->spiXferTimerFlag = false;
+        }
+        return status;
+    }
+    if (dObj->spiXferTimerFlag == false)
+    {
+        if (DRV_SDSPI_SpiXferTimerStart(dObj, DRV_SDSPI_SPI_XFER_TIMEOUT_IN_MS) == true)
+        {
+            dObj->spiXferTimerFlag = true;
+        }
+        else
+        {
+            expired = true;
+        }
+    }
+    else if (dObj->spiXferTimerExpired == true)
+    {
+        dObj->spiXferTimerFlag = false;
+        expired = true;
+    }
+    else
+    {
+        /* Timer armed and still counting. */
+    }
+    if (expired == false)
+    {
+        return DRV_SDSPI_SPI_TRANSFER_STATUS_IN_PROGRESS;
+    }
+    if (gDrvSDSPIDataTimeoutLogs < 4U)
+    {
+        gDrvSDSPIDataTimeoutLogs++;
+        LOG_E("SD: %s bus-completion timeout - forcing error path", where);
+    }
+    DRV_SDSPI_AbortedXferRecord(dObj);
+    SYS_PORT_PinSet(dObj->chipSelectPin);
+    dObj->spiTransferStatus = DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
+    return DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR;
+}
+
 static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
 (
     SYS_MODULE_OBJ object
@@ -1661,6 +1723,7 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
 {
     DRV_SDSPI_ATTACH cardStatus = DRV_SDSPI_IS_DETACHED;
     DRV_SDSPI_OBJ* dObj = (DRV_SDSPI_OBJ*)&gDrvSDSPIObj[object];
+    DRV_SDSPI_SPI_TRANSFER_STATUS xferStatus;
 
     switch (dObj->cmdDetectState)
     {
@@ -1900,7 +1963,8 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
             /* Here the default state of the card is attached */
             cardStatus = DRV_SDSPI_IS_ATTACHED;
 
-            if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
+            xferStatus = lDRV_SDSPI_DataWaitStatus(dObj, "detect CID read");
+            if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
             {
                 dObj->sdState = TASK_STATE_IDLE;
                 if (memcmp(dObj->pCidData, &gDrvSDSPITempCidData[object], DRV_SDSPI_CID_READ_SIZE - 1) == 0)
@@ -1915,7 +1979,7 @@ static DRV_SDSPI_ATTACH lDRV_SDSPI_MediaCommandDetect
                     cardStatus = DRV_SDSPI_IS_DETACHED;
                 }
             }
-            else if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
+            else if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
                 lDRV_SDSPI_DetectPollDone(dObj, (uint8_t)'C');
                 dObj->sdState = TASK_STATE_IDLE;
@@ -1943,6 +2007,7 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
 {
     /* Get the driver object */
     DRV_SDSPI_OBJ *dObj = ( DRV_SDSPI_OBJ* )&gDrvSDSPIObj[object];
+    DRV_SDSPI_SPI_TRANSFER_STATUS xferStatus;
 
     /* Check what state we are in, to decide what to do */
     switch (dObj->mediaInitState)
@@ -1977,7 +2042,8 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
             break;
 
         case DRV_SDSPI_INIT_CHIP_SELECT:
-            if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
+            xferStatus = lDRV_SDSPI_DataWaitStatus(dObj, "init ramp");
+            if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
             {
                 /* Re-enable Chip Select */
                 (void) DRV_SDSPI_SPISpeedSetup(dObj, DRV_SDSPI_SPI_INITIAL_SPEED, dObj->chipSelectPin);
@@ -1987,7 +2053,7 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
                  */
                 dObj->mediaInitState = DRV_SDSPI_INIT_RESET_SDCARD;
             }
-            else if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
+            else if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
                 /* Re-enable Chip Select */
                 (void) DRV_SDSPI_SPISpeedSetup(dObj, DRV_SDSPI_SPI_INITIAL_SPEED, dObj->chipSelectPin);
@@ -2249,12 +2315,13 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
 
         case DRV_SDSPI_INIT_INCR_CLK_SPD_STAT:
 
-            if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
+            xferStatus = lDRV_SDSPI_DataWaitStatus(dObj, "init speed");
+            if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
             {
                 /* The bus is already held (INIT_INCR_CLK_SPD, #1262). */
                 dObj->mediaInitState = DRV_SDSPI_INIT_READ_CSD;
             }
-            else if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
+            else if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
                 /* #1262: give back the lock INIT_INCR_CLK_SPD took. The
                  * DRV_SDSPI_INIT_ERROR case below does not run now:
@@ -2319,13 +2386,18 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
 
         case DRV_SDSPI_INIT_PROCESS_CSD:
 
-            if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
+            xferStatus = lDRV_SDSPI_DataWaitStatus(dObj, "init CSD read");
+            if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
             {
                 dObj->discCapacity = lDRV_SDSPI_ProcessCSD(dObj->pCsdData);
                 dObj->mediaInitState = DRV_SDSPI_INIT_READ_CID;
             }
-            else if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
+            else if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
+                /* #1706: give back the lock INIT_INCR_CLK_SPD took, as
+                 * INIT_INCR_CLK_SPD_STAT does (#1262): INIT_ERROR's release
+                 * runs only with the next init attempt. */
+                (void) DRV_SDSPI_SPIExclusiveAccess(dObj, false);
                 dObj->mediaInitState = DRV_SDSPI_INIT_ERROR;
             }
             else
@@ -2382,13 +2454,18 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
 
         case DRV_SDSPI_INIT_PROCESS_CID:
 
-            if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
+            xferStatus = lDRV_SDSPI_DataWaitStatus(dObj, "init CID read");
+            if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_COMPLETE)
             {
                  (void) DRV_SDSPI_SPIExclusiveAccess(dObj, false);
                 dObj->mediaInitState = DRV_SDSPI_INIT_TURN_ON_CRC;
             }
-            else if (dObj->spiTransferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
+            else if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
+                /* #1706: give back the lock INIT_INCR_CLK_SPD took, as
+                 * INIT_INCR_CLK_SPD_STAT does (#1262): INIT_ERROR's release
+                 * runs only with the next init attempt. */
+                (void) DRV_SDSPI_SPIExclusiveAccess(dObj, false);
                 dObj->mediaInitState = DRV_SDSPI_INIT_ERROR;
             }
             else
@@ -3897,7 +3974,10 @@ void DRV_SDSPI_Tasks
  * minutes is not necessarily a #567 regression to escalate; it may be one of
  * those, which the #925 dwell recovers from by design. (This sentence is the
  * TWIN of the one #925's round-1 audit corrected in app_freertos.c; round 2
- * found it still standing here.) */
+ * found it still standing here.) #1706 has since armed all three with the
+ * #567 watchdog (lDRV_SDSPI_DataWaitStatus), so a lost completion there now
+ * ends within DRV_SDSPI_SPI_XFER_TIMEOUT_IN_MS; the #925 dwell stays the
+ * backstop for any hold nothing else ends. */
 bool DRV_SDSPI_HoldsBus(SYS_MODULE_OBJ object)
 {
     const DRV_SDSPI_OBJ* dObj;
