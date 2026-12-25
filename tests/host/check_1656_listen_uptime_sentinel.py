@@ -13,9 +13,10 @@ down-since trackers, so the reading is at most one tick high.
 wifi_manager.c is not host-compilable, so this takes the macro and the getter
 out of it verbatim and compiles them with a settable tick. It checks:
   - opened at tick 0: the socket reads as open (not 0 = closed), and the
-    uptime read in tick 0, at 0.999 s and at 1.999 s is within one tick of the
-    true value;
+    uptime read at ticks 0, 1, 999, 1000, 1999 and 61000 is within one tick
+    of the true value;
   - control: opened at an ordinary tick, the uptime is exact;
+  - control: opened 1 s before the counter wraps and read 1 s after, 2 s;
   - control: closed (anchor 0) reads 0.
 
 Usage:  check_1656_listen_uptime_sentinel.py <wifi_manager.c>
