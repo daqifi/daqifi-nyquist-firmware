@@ -48,7 +48,7 @@ from check_1425_usb_never_blocks_sd import run_c, run_main
 
 STEP = re.compile(r'^static inline uint32_t TimerLostTicksStep\(.*?^\}\n', re.M | re.S)
 SINCE = re.compile(r'^static inline uint32_t TimerSinceMatchTs\(.*?^\}\n', re.M | re.S)
-SEED = re.compile(r'^\s*gTimerLastMatch = (rawTMR - TimerSinceMatchTs\(sinceMatch\)[^;]*);\n', re.M)
+SEED = re.compile(r'^static inline uint32_t TimerSeedMatch\(.*?^\}\n', re.M | re.S)
 
 M32 = 0xFFFFFFFF
 R = 4            # TMR6 ticks per streaming-timer cycle (1:2 against 1:8)
@@ -118,8 +118,9 @@ static struct { uint32_t ClockPeriod; } runtime, *gpRuntimeConfigStream = &runti
 '''
 
 RUN = r'''
-static uint32_t seed(uint32_t rawTMR, uint32_t sinceMatch) {
-    return %s;
+static uint32_t seed(uint32_t rawTMR, uint32_t sinceMatch, bool pendingAgain) {
+    const uint32_t sinceTs = TimerSinceMatchTs(sinceMatch);
+    return TimerSeedMatch(rawTMR - sinceTs, sinceTs, gStreamPeriodTicks, pendingAgain);
 }
 static int run(const char *name, uint32_t period, const uint32_t *raw, const bool *pend,
                const uint32_t *since, const uint32_t *want, int n) {
@@ -134,7 +135,7 @@ static int run(const char *name, uint32_t period, const uint32_t *raw, const boo
     for (int i = 0; i < n; i++) {
         const uint32_t sinceTs = TimerSinceMatchTs(since[i]);
         if (i == 0) {
-            gTimerLastMatch = seed(raw[0], since[0]);
+            gTimerLastMatch = seed(raw[0], since[0], pend[0]);
         }
         lost += TimerLostTicksStep(raw[i] - sinceTs, sinceTs, period, pend[i], &gTimerLastMatch);
         if (lost != want[i]) {
@@ -203,6 +204,10 @@ def scenarios():
                         ('the count read and the flag read', p - D - G1 - 4)):
         out.append(('tick 0: match 1 between %s, then a real loss' % where, p,
                     *simulate(p, 200, late_loss, first_lat=lat0)))
+        # ...and the loss on the very next entry: match 1's ISR is held past
+        # match 2 (pin3 round 3 on #1725)
+        out.append(('tick 0: match 1 between %s, then match 2 lost at once' % where, p,
+                    *simulate(p, 100, [(p + 10, p + 10 + 15 * p // 10)], first_lat=lat0)))
     q = 4 * 15820                                 # a slow rate, longer period
     out.append(('a slow rate, a window of 2.5 periods', q, *simulate(q, 120, [(30 * q + 3, 30 * q + 3 + 5 * q // 2)])))
     # fuzz: random masked windows, ending anywhere inside a period, and random
@@ -262,7 +267,7 @@ def check(src):
     if len(sinces) != 1:
         return 'TimerSinceMatchTs() found %d times, not once' % len(sinces)
     if len(seeds) != 1:
-        return "tick 0's starting point found %d times, not once" % len(seeds)
+        return 'TimerSeedMatch() found %d times, not once' % len(seeds)
     for fn, needles in WIRING:
         b = body(src, fn)
         if b is None:
@@ -271,9 +276,16 @@ def check(src):
             if nd not in b:
                 return 'wrong behaviour:\n%s() lacks: %s' % (fn, nd)
     h = body(src, 'Streaming_TimerHandler')
-    seed_at = h.find('gTimerLastMatch = rawTMR - TimerSinceMatchTs(sinceMatch)')
+    seed_at = h.find('gTimerLastMatch = TimerSeedMatch(newest, sinceTs, gStreamPeriodTicks,\n'
+                     '                                             tickPendingAgain);')
     if not (h.index('gStreamTSSeeded = 1u;') < seed_at < h.index('TimerLostTicksStep(')):
         return "wrong behaviour:\ntick 0's starting point is not set in the seed block, before the step"
+    newest_at = h.find('const uint32_t sinceTs = TimerSinceMatchTs(sinceMatch);\n'
+                       '        const uint32_t newest = rawTMR - sinceTs;\n')
+    if (h.count('TimerSinceMatchTs(') != 1 or not 0 <= newest_at < h.index('if (!gStreamTSSeeded)')
+            or 'TimerLostTicksStep(newest, sinceTs, gStreamPeriodTicks,' not in h):
+        return ("wrong behaviour:\nthe seed and the step do not share one newest match, "
+                "computed once before the seed block")
     # the three reads, back to back and in order: TMR6, the count, the flag
     reads = re.search(r'const uint32_t rawTMR = TimerApi_CounterGet\(gpStreamingConfig->TSTimerIndex\);\n'
                       r'(?:\s*/\*.*?\*/\n)?'
@@ -298,7 +310,7 @@ def check(src):
         if '"TimerTicksLost=%u\\r\\n", (unsigned)s.timerTicksLost' not in f.read():
             return 'wrong behaviour:\nSYSTem:STReam:STATS? does not print TimerTicksLost'
     cases = ''.join(case(n, p, e, cum) for n, p, e, cum in scenarios())
-    return run_c(PRE + sinces[0] + steps[0] + RUN % (seeds[0], cases))
+    return run_c(PRE + sinces[0] + seeds[0] + steps[0] + RUN % cases)
 
 
 MUTANTS = (
@@ -314,8 +326,10 @@ MUTANTS = (
     ('the divide path ignoring the period', '(uint32_t)(((uint64_t)since * gStreamPeriodTicks)',
      '(uint32_t)(((uint64_t)since * 1u)'),
     ('tick 0 starts the reckoning a period late',
-     'gTimerLastMatch = rawTMR - TimerSinceMatchTs(sinceMatch);',
-     'gTimerLastMatch = rawTMR - TimerSinceMatchTs(sinceMatch) + gStreamPeriodTicks;'),
+     '? newest - period : newest;', '? newest - period : newest + period;'),
+    ('tick 0 starts on a match that has its own ISR coming (the round-3 shape)',
+     'return (pendingAgain && sinceTs < period / 2u) ? newest - period : newest;',
+     'return newest;'),
     ('the count read on tick 0 only (the round-1 shape)',
      'const uint32_t sinceMatch = TimerApi_CounterGet(gpStreamingConfig->TimerIndex);',
      'const uint32_t sinceMatch = gStreamTSSeeded ? 0u : TimerApi_CounterGet(gpStreamingConfig->TimerIndex);'),

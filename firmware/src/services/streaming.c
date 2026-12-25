@@ -2050,6 +2050,18 @@ static inline uint32_t TimerSinceMatchTs(uint32_t since) {
                       / (gpRuntimeConfigStream->ClockPeriod + 1u));
 }
 
+/* #1723: the match tick 0's entry serves, where the lost-tick reckoning
+ * starts. Normally `newest`; but when the next match landed between the flag
+ * clear and the count read, `newest` is THAT match, which has its own ISR
+ * coming (the rule TimerLostTicksStep applies mid-session), so the reckoning
+ * starts one period back. Starting on it would make that ISR's entry see no
+ * new match, and a tick lost straight after would go uncounted. Pure, for
+ * tests/host/check_1723_timer_ticks_lost.py. */
+static inline uint32_t TimerSeedMatch(uint32_t newest, uint32_t sinceTs, uint32_t period,
+                                      bool pendingAgain) {
+    return (pendingAgain && sinceTs < period / 2u) ? newest - period : newest;
+}
+
 /* #1723: one timer ISR entry's lost-tick count. Every entry reads TMR6, then
  * the streaming timer's count, then the timer's interrupt flag, back to back.
  * The count resets at each period match, so `newest` = TMR6 minus the count
@@ -2184,6 +2196,9 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
         // offset baseTS by K periods and desync #667 correlation). Single writer
         // (same-source ISR can't preempt itself); Streaming_Start clears
         // gStreamTSSeeded while the timer is stopped, so no concurrent write.
+        /* #1723: this entry's newest period match (see TimerLostTicksStep). */
+        const uint32_t sinceTs = TimerSinceMatchTs(sinceMatch);
+        const uint32_t newest = rawTMR - sinceTs;
         if (!gStreamTSSeeded) {
             /* NOTE (#734 audit): this is a SOFTWARE read, not a hardware
              * capture — nothing latches TMR6 at the TMR4/5 compare. baseTS is
@@ -2198,14 +2213,13 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
             gStreamBaseTS = valueTMR;
             gStreamTSSeeded = 1u;
             /* #1723: tick 0 has no earlier match to measure from, so the
-             * lost-tick reckoning starts at its newest match: the step then
-             * sees no new match and counts nothing for it. */
-            gTimerLastMatch = rawTMR - TimerSinceMatchTs(sinceMatch);
+             * lost-tick reckoning starts at the match this entry serves: the
+             * step then sees no new match and counts nothing for it. */
+            gTimerLastMatch = TimerSeedMatch(newest, sinceTs, gStreamPeriodTicks,
+                                             tickPendingAgain);
         }
         {
             /* #1723: count the period matches that got no ISR. */
-            const uint32_t sinceTs = TimerSinceMatchTs(sinceMatch);
-            const uint32_t newest = rawTMR - sinceTs;
             const uint32_t lost = TimerLostTicksStep(newest, sinceTs, gStreamPeriodTicks,
                                                      tickPendingAgain, &gTimerLastMatch);
             if (lost != 0u) {
