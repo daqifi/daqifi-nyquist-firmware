@@ -64,6 +64,9 @@ struct scpi_t {
     /* #1689 (PR #1715 audit r4): this line's reply was cut and its -400
      * queued (libscpi types.h); the line-end arm reads it. */
     bool cut_lost;
+    /* PR #1715 audit r6: an earlier command in this message cut the reply
+     * (types.h); the handler reads it before it claims. */
+    bool reply_cut;
 };
 typedef struct { const char *ptr; int len; int type; } scpi_parameter_t;
 
@@ -142,6 +145,8 @@ STUB int SCPI_ErrorCount(scpi_t *c) { (void)c; return gErrorPushes; }  /* a muta
 static bool gClaimExclusive;
 static bool gClaimHeld;
 STUB void sd_card_manager_ReleaseClaim(void) { gReleases++; gClaimHeld = false; }
+static int gCutLosses;       /* SCPI_ReplyCutLoss (PR #1715 r6) */
+STUB void SCPI_ReplyCutLoss(scpi_t *c) { (void)c; gCutLosses++; }
 STUB bool sd_card_manager_IsBusy(void) { return false; }
 STUB bool sd_card_manager_ReadBufferReady(void) { return true; }
 STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return gOverTcp; }
@@ -248,6 +253,8 @@ static void reset(void) {
     gClaimExclusive = false;
     gClaimHeld = false;
     gCtx.cut_lost = false;
+    gCtx.reply_cut = false;
+    gCutLosses = 0;
     gArmAccepts = true;
     gStreamLive = false;
     gUsbConfigured = true;
@@ -608,6 +615,53 @@ TEST(a_tagged_get_whose_reply_was_cut_starts_nothing_and_frees_the_claim) {
     ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
 }
 
+/* PR #1715 audit r6: an earlier command in the message cut the reply. The
+ * file is part of that reply, so an untagged GET starts nothing: no claim
+ * taken (so none to release), no operands, the loss reported, no second
+ * error -- and the next message's GET is claimed and armed. */
+TEST(an_untagged_get_in_a_cut_message_starts_nothing) {
+    reset();
+    gClaimExclusive = true;
+    gCtx.reply_cut = true;
+    ASSERT_EQ(SCPI_StorageSDGetData(&gCtx), SCPI_RES_OK);
+    ASSERT_EQ(gClaims, 0);
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    ASSERT_EQ(gCutLosses, 1);
+    ASSERT_EQ(gErrorPushes, 0);
+    gCtx.reply_cut = false;                     /* the next message */
+    ASSERT_EQ(SCPI_StorageSDGetData(&gCtx), SCPI_RES_OK);
+    ASSERT_EQ(gClaims, 1);
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+}
+
+/* ... and a tagged GET takes the same early exit: nothing pending, so its
+ * line end starts nothing; the next line's tagged GET arms as normal. */
+TEST(a_tagged_get_in_a_cut_message_leaves_nothing_pending) {
+    reset();
+    gClaimExclusive = true;
+    gCtx.reply_cut = true;
+    ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
+    ASSERT_EQ(gClaims, 0);
+    ASSERT_TRUE(gSdGetPending.owner == NULL);
+    ASSERT_TRUE(!gCfg.opGetTagValid);
+    line_ends();
+    ASSERT_EQ(gArms, 0);
+    ASSERT_EQ(gReleases, 0);
+    ASSERT_EQ(gCutLosses, 1);
+    ASSERT_EQ(gErrorPushes, 0);
+    gCtx.reply_cut = false;                     /* the next message */
+    gParamCalls = 0;                            /* a new command */
+    ASSERT_EQ(get_with_tag("8"), SCPI_RES_OK);
+    ASSERT_EQ(gClaims, 1);
+    ASSERT_TRUE(gSdGetPending.owner == &gCtx);
+    ASSERT_EQ(gCfg.opGetTag, 8);
+    line_ends();
+    ASSERT_EQ(gArms, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_READ);
+}
+
 TEST(an_arm_refused_at_the_line_end_leaves_nothing_pending) {
     reset();
     ASSERT_EQ(get_with_tag("7"), SCPI_RES_OK);
@@ -641,6 +695,8 @@ int main(void) {
     RUN(an_untagged_get_is_armed_at_once_and_the_line_end_is_a_no_op);
     RUN(a_later_command_that_errors_does_not_stop_the_transfer_starting);
     RUN(a_tagged_get_whose_reply_was_cut_starts_nothing_and_frees_the_claim);
+    RUN(an_untagged_get_in_a_cut_message_starts_nothing);
+    RUN(a_tagged_get_in_a_cut_message_leaves_nothing_pending);
     RUN(usb_no_longer_configured_resolves_the_pending_get_with_an_error);
     RUN(a_tcp_connection_that_changed_resolves_the_pending_get_with_an_error);
     RUN(a_get_from_a_client_that_lost_the_slot_is_never_sent_to_its_successor);

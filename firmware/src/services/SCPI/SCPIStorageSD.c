@@ -2064,6 +2064,21 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         goto __exit_point;
     }
 
+    /* #1689 (PR #1715 audit r6): the file is part of this message's reply, and
+     * a reply already cut has nowhere to go -- the -400 is queued, and the SD
+     * task's bytes would bypass the cut latch onto the link that just stalled.
+     * This handler writes nothing before it arms, so only an EARLIER command in
+     * the message can have cut the reply by here: start nothing, and leave the
+     * claim and the operands untouched (neither is taken yet). Covers the
+     * untagged and the tagged form; a cut LATER in the line is the tagged
+     * form's line-end check (SCPI_StorageSDGetLineEnd). */
+    if (context->reply_cut) {
+        LOG_E("[SD] GET not started: the reply was cut");
+        SCPI_ReplyCutLoss(context);
+        result = SCPI_RES_OK;
+        goto __exit_point;
+    }
+
     /* #829: claim before the operand and replyTarget writes below. replyTarget
      * decides which interface this file is delivered to, so a lost race here
      * sends a client's file to the OTHER transport. The two validation paths
