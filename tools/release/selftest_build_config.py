@@ -71,7 +71,8 @@ INERT_OPT = STANDALONE + '''
         <C32CPP><property key="optimization-level" value="-O1"/></C32CPP>
       </item>'''
 
-# An explicit value is a legitimate override (tfm.c really does need one).
+# An explicit value is a legitimate override (wolfSSL's tfm.c had one until
+# #1672 removed wolfSSL; the path here is only fixture text).
 EXPLICIT_OPT = STANDALONE + '''
       <item path="../src/third_party/wolfssl/wolfcrypt/src/tfm.c"
             ex="false" overriding="true">
@@ -160,7 +161,7 @@ CASES = [
     (1, 'inert-opt', INERT_OPT,
      '#791: overriding=true with an EMPTY C32 value -> file builds at -O0'),
     (0, 'explicit-opt', EXPLICIT_OPT,
-     'an override with a real value (-O3, as tfm.c has) is legitimate'),
+     'an override with a real value (-O3, as tfm.c had) is legitimate'),
     (0, 'inactive-opt', INACTIVE_OPT,
      'overriding=false emits nothing -> must not fire on ordinary items'),
     (0, 'cpp-only-empty', CPP_ONLY_EMPTY,

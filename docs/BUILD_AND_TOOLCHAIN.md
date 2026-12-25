@@ -18,9 +18,7 @@ The project builds with **-O3** globally, with per-file overrides where needed. 
 
 ### Per-File Optimization Overrides
 
-| File | Optimization | Reason | Permanent? |
-|------|-------------|--------|-----------|
-| `third_party/wolfssl/wolfcrypt/src/tfm.c` | -O3 with `-Wno-error=array-bounds` | GCC loses track of loop variable range after inlining in wolfSSL big-number math. Known third-party issue. | No — reevaluate after wolfSSL upgrade (currently pinned to v5.4.0) |
+None. The last one, `-Wno-error=array-bounds` on wolfSSL's `tfm.c`, went with wolfSSL itself (#1672): nothing in the firmware uses wolfSSL any more, so it is no longer built.
 
 The previous `FreeRTOS_tasks.c -O1` override was replaced (issue #426) by defining `configLIST_VOLATILE volatile` in `FreeRTOSConfig.h` — the upstream-blessed back door for compilers that hoist/reorder stores in `listINSERT_END` at -O2+.
 

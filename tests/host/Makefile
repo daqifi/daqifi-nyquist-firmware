@@ -142,6 +142,10 @@ ARM_BIN := run_971_tests
 FORCEGATE_BIN := run_756_tests
 SDSPI_DRV_SRC := ../../firmware/src/config/default/driver/sdspi/src/drv_sdspi.c
 
+# #1672: Util/MD5.c, which the settings load path uses to read pre-#306
+# records now that wolfSSL is out of the build. Standalone, no stubs.
+MD5_1672_BIN := run_1672_md5_tests
+
 # #1217: an abandoned CMD24/CMD25 left the card storing bus traffic over FAT
 # sectors. Two binaries:
 #  - SDCRC_BIN: the CRCs against published vectors. drv_sdspi_crc.h is
@@ -5298,6 +5302,9 @@ $(FORCEGATE_BIN): test_756_detect_force_rate_limit.c test_framework.h $(SDSPI_DR
 $(SDCRC_BIN): test_1217_sd_crc.c test_framework.h $(SDSPI_CRC_HDR) $(RECIPES)
 	$(CC) $(CFLAGS) -I$(SDSPI_SRC_DIR) -o $(SDCRC_BIN) test_1217_sd_crc.c
 
+$(MD5_1672_BIN): test_1672_md5.c test_framework.h $(FW_UTIL)/MD5.h $(FW_UTIL)/MD5.c $(RECIPES)
+	$(CC) $(CFLAGS) -I$(FW_UTIL) -o $(MD5_1672_BIN) test_1672_md5.c $(FW_UTIL)/MD5.c
+
 # #1217 audit (PR #1228 round 2): no SD mount may start while an SD:PROTect
 # change is pending. The exclusion lives in three SCPI handlers that are not
 # host-compilable, so check_1217_mount_gate.py reads the REAL source and fails
@@ -8409,7 +8416,7 @@ $(USECALTYPE_BIN): test_1152_usecal_type_trust.c test_framework.h \
 	  || { echo "ERROR: daqifi_settings_SaveToNvm's CRC32 in $(DAQIFI_SETTINGS_SRC)"; \
 	       echo "       no longer spans '.settings' exactly -- see the message above."; \
 	       exit 1; }
-	@grep -qF 'CRYPT_MD5_DataAdd(&md5Ctx, (const uint8_t*) &(tmpSettings.settings), dataSize);' $(DAQIFI_SETTINGS_SRC) \
+	@grep -qF 'MD5_Compute(&(tmpSettings.settings), dataSize, hash);' $(DAQIFI_SETTINGS_SRC) \
 	  || { echo "ERROR: the legacy MD5 fallback in $(DAQIFI_SETTINGS_SRC) no longer"; \
 	       echo "       spans '.settings' exactly. It is the SECOND validator on the"; \
 	       echo "       load path, so it has to exclude 'type' for the same reason the"; \
@@ -10198,7 +10205,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
-     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
+     $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
@@ -10222,6 +10229,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(CRASH1190_BIN)
 	./$(LOGRING1248_BIN)
 	./$(SDCRC_BIN)
+	./$(MD5_1672_BIN)
 	./$(SDWRITE_BIN)
 	./$(BOIF1337_BIN)
 	./$(SPIBUS1337_BIN)
@@ -10942,7 +10950,7 @@ clean:
 	rm -rf $(DIO1377_BIN) $(DIO1377_MUT_BIN) $(DIO1377_SESSION) $(DIO1377_FUNC) mut1377
 	rm -f $(HIF881_BIN) $(HIF881SPI_BIN) $(HIF1592_BIN) $(HIF1592_BIN)_nohook $(WIFI881_BIN) $(WIFI881_GEN) $(WIFI881_DEFS)
 	rm -f $(LOGRING1248_BIN) $(LOGRING1248_GEN)
-	rm -f $(SDCRC_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN)
+	rm -f $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(SDWRITE_UUT_OBJ) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN)
 	rm -f $(NVM1153_BIN) $(NVM1206_BIN)
 	rm -f $(BTL1198_BIN) $(BTL1198_UUT_OBJ) $(BTL1198_MUT_BIN) $(BTL1198_MUT_OBJ)
 	rm -rf $(BTL1198_MUT_DIR)

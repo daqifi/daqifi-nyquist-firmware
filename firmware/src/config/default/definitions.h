@@ -49,7 +49,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "clock_config.h"   /* #487: single 200/252 MHz toggle */
-#include "crypto/crypto.h"
 #include "peripheral/ocmp/plib_ocmp8.h"
 #include "peripheral/ocmp/plib_ocmp6.h"
 #include "peripheral/ocmp/plib_ocmp7.h"
@@ -87,7 +86,6 @@
 #include "peripheral/cache/plib_cache.h"
 #include "peripheral/evic/plib_evic.h"
 #include "peripheral/dmac/plib_dmac.h"
-#include "wolfssl/wolfcrypt/port/pic32/crypt_wolfcryptcb.h"
 #include "driver/usb/usbhs/drv_usbhs.h"
 #include "peripheral/power/plib_power.h"
 #include "peripheral/i2c/master/plib_i2c5_master.h"

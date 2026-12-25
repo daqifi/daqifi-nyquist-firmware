@@ -19,6 +19,7 @@
 #include "../../state/runtime/AInRuntimeConfig.h"
 #include "socket.h"
 #include "wifi_services/wifi_manager.h"
+#include "Util/MD5.h"   /* #1672: legacy MD5 checksum size + fallback */
 
 
 
@@ -144,16 +145,19 @@ extern "C" {
 
     /**
      * Size of the NVM integrity checksum field. #306: this used to hold a
-     * 16-byte MD5 (wolfSSL); it now holds a 4-byte CRC32 (Util/CRC32) in the
-     * first 4 bytes, with the remaining bytes zero. The field is kept at the
-     * MD5 digest size so the on-NVM struct layout is byte-identical to pre-#306
+     * 16-byte MD5; it now holds a 4-byte CRC32 (Util/CRC32) in the first 4
+     * bytes, with the remaining bytes zero. The field is kept at the MD5
+     * digest size so the on-NVM struct layout is byte-identical to pre-#306
      * releases — a device upgrading from MD5 firmware still reads its stored
      * settings via the CRC32-fails -> MD5-fallback path in daqifi_settings.c
-     * (see daqifi_settings_LoadFromNvm). Decoupling this from wolfSSL entirely
-     * (and dropping the MD5 fallback) is #306 phase 2, once all fielded devices
-     * have re-saved with CRC32.
+     * (see daqifi_settings_LoadFromNvm). #1672: that fallback now uses
+     * Util/MD5 instead of wolfSSL, which is no longer built. Dropping the
+     * fallback is #306 phase 2, once all fielded devices have re-saved with
+     * CRC32.
      */
-#define DAQIFI_SETTINGS_CHECKSUM_SIZE CRYPT_MD5_DIGEST_SIZE
+#define DAQIFI_SETTINGS_CHECKSUM_SIZE MD5_DIGEST_SIZE
+    _Static_assert(DAQIFI_SETTINGS_CHECKSUM_SIZE == 16u,
+                   "the stored settings layout depends on a 16-byte checksum field");
 
     /**
      * The wrapper for all Daqifi NVM settings

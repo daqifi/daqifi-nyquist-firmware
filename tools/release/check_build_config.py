@@ -86,8 +86,9 @@ def inert_optimization_overrides(conf_el):
     nothing -- reading it is how #426's leftover "-O1" was mistaken for the
     effective setting in the first place.
 
-    A NON-empty override is left alone: tfm.c legitimately overrides (it needs
-    -Wno-error=array-bounds) and states "-O3" explicitly.
+    A NON-empty override is left alone: one that states its level explicitly
+    is legitimate (wolfSSL's tfm.c did, with -Wno-error=array-bounds, until
+    #1672 took wolfSSL out of the build).
     """
     out = []
     for item in conf_el.iter('item'):
