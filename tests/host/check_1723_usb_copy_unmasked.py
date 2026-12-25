@@ -17,6 +17,10 @@ memcpy that records the depth it ran at. It checks:
   - the claim decision still refuses, without copying, when a reopen is
     latched, a transfer handle is live, or writeInProgress is already set;
   - a refused driver call releases the claim;
+  - the window the fix widens: a teardown (what DECONFIGURED/RESET/ERROR or
+    the USB task's teardown do, without wMutex) landing mid-copy, then the
+    driver refusing, leaves no claim, length or handle set, and the next
+    write goes through;
   - length and buffer validation still refuse without copying.
 
 Usage:  check_1723_usb_copy_unmasked.py <UsbCdc.c>
@@ -66,15 +70,18 @@ static void taskEXIT_CRITICAL(void) {
 /* memcpy records the depth it ran at, and how many bytes it copied. */
 static int copies, copyDepth = -1;
 static size_t copied;
+static void (*duringCopy)(void);  /* runs mid-copy: an interrupt or task landing */
 static void *rec_memcpy(void *d, const void *s, size_t n) {
     copies++; copyDepth = depth; copied = n;
+    if (duringCopy) duringCopy();
     unsigned char *dd = d; const unsigned char *ss = s;
     for (size_t i = 0; i < n; i++) dd[i] = ss[i];
     return d;
 }
 #define memcpy(d, s, n) rec_memcpy((d), (s), (n))
 /* The driver: records what it was handed, returns `driverRc`. */
-static int driverRc, driverCalls;
+static int driverRc;
+static int driverCalls;
 static uint8_t driverSaw[64];
 static uint32_t driverLen;
 static USB_DEVICE_CDC_RESULT USB_DEVICE_CDC_Write(int idx, USB_DEVICE_CDC_TRANSFER_HANDLE *h,
@@ -91,6 +98,14 @@ static USB_DEVICE_CDC_RESULT USB_DEVICE_CDC_Write(int idx, USB_DEVICE_CDC_TRANSF
 
 MAIN = r'''
 static uint8_t stage[64];
+/* what DECONFIGURED/RESET/ERROR (USB interrupt) or the USB task's teardown
+ * funnel does, none of them holding wMutex: drop the claim and the handle and
+ * leave PROCESS. The driver then refuses the now-unconfigured instance. */
+static void teardown(void) {
+    gRunTimeUsbSttings.writeInProgress = false;
+    gRunTimeUsbSttings.writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
+    driverRc = 5;
+}
 static void reset(void) {
     memset(&gRunTimeUsbSttings, 0, sizeof gRunTimeUsbSttings);
     gRunTimeUsbSttings.state = USB_CDC_STATE_PROCESS;
@@ -99,7 +114,7 @@ static void reset(void) {
     gRunTimeUsbSttings.dmaWriteBufferSize = sizeof stage;
     memset(stage, 0, sizeof stage);
     depth = 0; exits = 0; claimAtFirstExit = false;
-    copies = 0; copyDepth = -1; copied = 0;
+    copies = 0; copyDepth = -1; copied = 0; duringCopy = NULL;
     driverRc = USB_DEVICE_CDC_RESULT_OK; driverCalls = 0; driverLen = 0;
 }
 static int refused(const char *why, int rc) {
@@ -162,6 +177,22 @@ int main(void) {
         printf("driver refusal left the claim, length or handle set\n"); bad = 1;
     }
     if (depth != 0) { printf("driver refusal left a critical section open\n"); bad = 1; }
+
+    /* the window the fix widens: a teardown lands mid-copy, the driver then
+     * refuses, and the claim must not stay stuck -- the next write works */
+    reset(); duringCopy = teardown;
+    rc = UsbCdc_Wrapper_Write(data, sizeof data);
+    if (rc >= 0) { printf("teardown mid-copy: returned %d, not a refusal\n", rc); bad = 1; }
+    if (gRunTimeUsbSttings.writeInProgress || gRunTimeUsbSttings.writeBufferLength != 0
+        || gRunTimeUsbSttings.writeTransferHandle != USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID) {
+        printf("teardown mid-copy left the claim, length or handle set\n"); bad = 1;
+    }
+    if (depth != 0) { printf("teardown mid-copy left a critical section open\n"); bad = 1; }
+    duringCopy = NULL; driverRc = USB_DEVICE_CDC_RESULT_OK; driverCalls = 0; copies = 0;
+    rc = UsbCdc_Wrapper_Write(data, 8);
+    if (rc != 8 || copies != 1 || driverCalls != 1 || !gRunTimeUsbSttings.writeInProgress) {
+        printf("after a teardown mid-copy the next write did not go through (rc %d)\n", rc); bad = 1;
+    }
     return bad;
 }
 '''
@@ -187,6 +218,10 @@ MUTANTS = (
      '        gRunTimeUsbSttings.writeInProgress) {\n        taskEXIT_CRITICAL();',
      '        0) {\n        taskEXIT_CRITICAL();'),
     ('writeBufferLength not set', '    gRunTimeUsbSttings.writeBufferLength = len;\n', ''),
+    ('bails after a claim lost mid-copy, leaving the length set',
+     '    gRunTimeUsbSttings.writeBufferLength = len;\n',
+     '    gRunTimeUsbSttings.writeBufferLength = len;\n'
+     '    if (!gRunTimeUsbSttings.writeInProgress) return -1;\n'),
     ('a driver refusal keeps the claim',
      '        gRunTimeUsbSttings.writeInProgress = false;   /* #127: release claim */',
      '        ;'),
