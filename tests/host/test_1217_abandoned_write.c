@@ -4831,6 +4831,41 @@ TEST(lost_detect_cid_read_times_out_and_fails_the_queued_request)
     assertCardHealthy(14U);
 }
 
+/* A completion that is only slow is taken normally, and the timer it armed is
+ * stopped at once rather than left to expire into a later wait. */
+extern bool test1706_XferTimerArmed(void);
+
+TEST(slow_detect_cid_read_inside_the_watchdog_period_is_taken_and_disarmed)
+{
+    DRV_SDSPI_DETECT_STATS before;
+    DRV_SDSPI_DETECT_STATS after;
+
+    bootCard();
+    DRV_SDSPI_GetDetectStats(0, &before);
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 20;
+    gFault.afterCmd = 10;
+    gLastFrameCmd = -1;
+    loseUntilTaken();
+    passes(200U);
+    ASSERT_TRUE(test1706_XferTimerArmed());  /* the premise: this wait is timed */
+    spiLateCompletion();                      /* lands at 200 ms: slow, not lost */
+    passes(5U);
+    ASSERT_FALSE(test1706_XferTimerArmed());
+    ASSERT_TRUE(gCsHigh);
+    ASSERT_EQ(gLockDepth, 0U);
+    DRV_SDSPI_GetDetectStats(0, &after);
+    ASSERT_EQ(after.polls, before.polls + 1U);
+    ASSERT_EQ(after.fails, before.fails);
+    passes(3000U);                            /* three more polls */
+    ASSERT_FALSE(logged("bus-completion timeout", NULL));
+    ASSERT_TRUE(DRV_SDSPI_IsAttached(gHandle));
+    DRV_SDSPI_GetDetectStats(0, &after);
+    ASSERT_EQ(after.fails, before.fails);
+    assertCardHealthy(17U);
+}
+
 /* Media init: lose the completion of the given transfer, then expect the
  * timeout, CS high, the bus free, and a clean attach once it lands. */
 static void initWaitLost(int isRead, int len, int afterCmd, unsigned skip, const char* where, bool holdsBus)
@@ -4992,6 +5027,7 @@ int main(void)
     RUN(write_whose_r1_read_outlives_the_drain_is_not_retried_and_no_frame_is_overwritten);
     RUN(healthy_session_moves_no_abort_counter);
     RUN(lost_detect_cid_read_times_out_and_fails_the_queued_request);
+    RUN(slow_detect_cid_read_inside_the_watchdog_period_is_taken_and_disarmed);
     RUN(lost_init_ramp_write_times_out);
     RUN(lost_init_speed_change_read_times_out);
     RUN(lost_init_csd_read_times_out_and_frees_the_bus);

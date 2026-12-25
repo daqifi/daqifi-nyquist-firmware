@@ -35,6 +35,12 @@ unsigned test1337_DrainMs(void)
     return (unsigned)DRV_SDSPI_ABORT_DRAIN_MS;
 }
 
+/* #1706: the bus-completion timer is armed (a wait is being timed). */
+bool test1706_XferTimerArmed(void)
+{
+    return gDrvSDSPIObj[0].spiXferTimerFlag;
+}
+
 void test1217_DriverReset(void)
 {
     (void) memset(gDrvSDSPIObj, 0, sizeof(gDrvSDSPIObj));
