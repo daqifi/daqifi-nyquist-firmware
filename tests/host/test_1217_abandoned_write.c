@@ -88,6 +88,7 @@ static struct {
      * CMD24/25 take a BYTE address. */
     bool standardCapacity;
     bool rejectCmd59;
+    uint8_t rejectRegisterCmd; /* #1706: 9 or 10 answers R1 0x04 (illegal), no register */
     /* #1217, measured on the bench SanDisk SP32G: a CRC-rejected block inside
      * a CMD25 left the card answering nothing, CMD0 included, until its power
      * was cut, whatever ended the write (flush + stop token, stop token with
@@ -268,6 +269,11 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
         case 9U:
         {
             uint8_t csd[16] = { 0x40U };
+            if (card.rejectRegisterCmd == 9U)
+            {
+                cardR1(0x04U);
+                break;
+            }
             csd[8] = 0x10U; /* C_SIZE: comfortably more than SECTORS */
             if (card.standardCapacity)
             {
@@ -281,6 +287,11 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
             break;
         }
         case 10U:
+            if (card.rejectRegisterCmd == 10U)
+            {
+                cardR1(0x04U);
+                break;
+            }
             cardR1(0x00U);
             cardRegister(kCid);
             break;
@@ -4916,6 +4927,94 @@ TEST(lost_init_cid_read_times_out_and_frees_the_bus)
     initWaitLost(1, 20, 10, 0U, "init CID read", true);
 }
 
+/* #1706 round 1: every media-init failure after DRV_SDSPI_INIT_INCR_CLK_SPD
+ * took the bus lock gives it back, not only the data waits'. Before, a failed
+ * CMD9/CMD10 or a refused register read held it until the next init attempt,
+ * which a pending aborted transfer or a missing card can postpone for good,
+ * and every WiFi transfer is refused meanwhile. */
+static void initCommandReplyLost(int afterCmd)
+{
+    resetAll();
+    startDriver();
+    gFault.action = FAULT_LOSE;
+    gFault.isRead = 1;
+    gFault.len = 1;            /* the command's R1 read */
+    gFault.afterCmd = afterCmd;
+    loseUntilTaken();
+    ASSERT_TRUE(gLockDepth > 0U);
+    passes(550U);              /* the command watchdog, and the error exit */
+    ASSERT_EQ(gLockDepth, 0U);
+    ASSERT_FALSE(DRV_SDSPI_IsAttached(gHandle));
+    spiLateCompletion();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    assertRefusedAfterLanding(18U);
+    assertCardHealthy(19U);
+}
+
+TEST(lost_init_csd_command_reply_frees_the_bus)
+{
+    initCommandReplyLost(9);
+}
+
+TEST(lost_init_cid_command_reply_frees_the_bus)
+{
+    initCommandReplyLost(10);
+}
+
+/* Passes, of n, that end with the bus lock held. */
+static unsigned heldPasses(unsigned n)
+{
+    unsigned held = 0U;
+    for (unsigned i = 0U; i < n; i++)
+    {
+        pass();
+        if (gLockDepth > 0U)
+        {
+            held++;
+        }
+    }
+    return held;
+}
+
+/* A card that fails every attempt at the same exit holds the bus only while
+ * each attempt runs. Before the fix it held it about 90% of the time; a
+ * healthy boot holds it about 1.5% (both measured on this model). */
+#define INIT_FAIL_HELD_MAX 1000U   /* of 5000 passes */
+
+TEST(init_register_command_rejected_every_attempt_does_not_hold_the_bus)
+{
+    for (uint8_t cmd = 9U; cmd <= 10U; cmd++)
+    {
+        resetAll();
+        card.rejectRegisterCmd = cmd;
+        startDriver();
+        ASSERT_TRUE(heldPasses(5000U) < INIT_FAIL_HELD_MAX);
+        ASSERT_FALSE(DRV_SDSPI_IsAttached(gHandle));
+        card.rejectRegisterCmd = 0U;
+        ASSERT_TRUE(runUntilAttached(20000U));
+        assertCardHealthy(20U);
+    }
+}
+
+TEST(init_register_read_refused_every_attempt_does_not_hold_the_bus)
+{
+    for (int cmd = 9; cmd <= 10; cmd++)
+    {
+        resetAll();
+        startDriver();
+        gFault.action = FAULT_REJECT;
+        gFault.isRead = 1;
+        gFault.len = 20;        /* the CSD or CID data read */
+        gFault.afterCmd = cmd;
+        gFault.times = 100000U;
+        ASSERT_TRUE(heldPasses(5000U) < INIT_FAIL_HELD_MAX);
+        ASSERT_FALSE(DRV_SDSPI_IsAttached(gHandle));
+        gFault.action = FAULT_NONE;
+        ASSERT_TRUE(runUntilAttached(20000U));
+        assertCardHealthy(21U);
+    }
+}
+
 int main(void)
 {
     if (test1337_DrainMs() != DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST)
@@ -5032,6 +5131,10 @@ int main(void)
     RUN(lost_init_speed_change_read_times_out);
     RUN(lost_init_csd_read_times_out_and_frees_the_bus);
     RUN(lost_init_cid_read_times_out_and_frees_the_bus);
+    RUN(lost_init_csd_command_reply_frees_the_bus);
+    RUN(lost_init_cid_command_reply_frees_the_bus);
+    RUN(init_register_command_rejected_every_attempt_does_not_hold_the_bus);
+    RUN(init_register_read_refused_every_attempt_does_not_hold_the_bus);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }

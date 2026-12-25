@@ -2394,10 +2394,6 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
             }
             else if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
-                /* #1706: give back the lock INIT_INCR_CLK_SPD took, as
-                 * INIT_INCR_CLK_SPD_STAT does (#1262): INIT_ERROR's release
-                 * runs only with the next init attempt. */
-                (void) DRV_SDSPI_SPIExclusiveAccess(dObj, false);
                 dObj->mediaInitState = DRV_SDSPI_INIT_ERROR;
             }
             else
@@ -2462,10 +2458,6 @@ static void lDRV_SDSPI_MediaInitialize ( SYS_MODULE_OBJ object )
             }
             else if (xferStatus == DRV_SDSPI_SPI_TRANSFER_STATUS_ERROR)
             {
-                /* #1706: give back the lock INIT_INCR_CLK_SPD took, as
-                 * INIT_INCR_CLK_SPD_STAT does (#1262): INIT_ERROR's release
-                 * runs only with the next init attempt. */
-                (void) DRV_SDSPI_SPIExclusiveAccess(dObj, false);
                 dObj->mediaInitState = DRV_SDSPI_INIT_ERROR;
             }
             else
@@ -2822,6 +2814,14 @@ static void lDRV_SDSPI_AttachDetachTasks
             }
             else if (dObj->mediaInitState == DRV_SDSPI_INIT_ERROR)
             {
+                /* #1706: give back the bus lock DRV_SDSPI_INIT_INCR_CLK_SPD
+                 * took, whichever state failed. DRV_SDSPI_INIT_ERROR's own
+                 * release runs only with the next init attempt, and while an
+                 * aborted transfer is pending, or with no card, there may be
+                 * none: every WiFi transfer is refused until then. A failure
+                 * before the lock was taken, or after a state that already
+                 * released it (#1262), finds it free, as INIT_ERROR does. */
+                (void) DRV_SDSPI_SPIExclusiveAccess(dObj, false);
                 /* The SD card is probably removed. Go back and check for card insertion. */
                 dObj->isAttachedLastStatus = DRV_SDSPI_IS_DETACHED;
                 dObj->isAttached = DRV_SDSPI_IS_DETACHED;
