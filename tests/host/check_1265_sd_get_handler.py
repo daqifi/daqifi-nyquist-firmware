@@ -145,6 +145,15 @@ MUTANTS = (
      "getOverTcp ? (wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration()) ? "
      "wifi_tcp_server_GetIssuerGeneration() : wifi_tcp_server_GetIssuerGeneration() + 1u) : 0u;",
      "a_get_from_a_client_that_lost_the_slot_is_never_sent_to_its_successor"),
+    # PR #1715 audit r4: a line whose reply was cut starts no transfer.
+    ("line_end_cut_check_removed",
+     "    if (context->cut_lost) {\n        pSDCardRuntimeConfig->opGetTagValid = false;",
+     "    if (0) {\n        pSDCardRuntimeConfig->opGetTagValid = false;",
+     "a_tagged_get_whose_reply_was_cut_starts_nothing_and_frees_the_claim"),
+    ("line_end_cut_refusal_keeps_the_claim",
+     "        sd_card_manager_ReleaseClaim();\n        LOG_E(\"[SD] tagged GET dropped at end of line: its reply was cut\");",
+     "        LOG_E(\"[SD] tagged GET dropped at end of line: its reply was cut\");",
+     "a_tagged_get_whose_reply_was_cut_starts_nothing_and_frees_the_claim"),
     ("line_end_transport_refusal_silent",
      "SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);\n        return;",
      "return;",

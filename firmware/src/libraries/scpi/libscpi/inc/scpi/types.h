@@ -525,13 +525,19 @@ extern "C" {
         scpi_bool_t cut_line_open;
         scpi_bool_t cut_after_cr;
         scpi_bool_t cut_eol;
-        /* PR #1715 audit r3 (finding 2): eom_write marks writeNewLine()'s
-         * end-of-message terminator. A cut on that write alone has lost no
-         * reply byte if the line end that follows gets through, so its -400
-         * is owed (cut_error_owed) and queued only if that line end is
-         * refused too. Both reset with the message. */
-        scpi_bool_t eom_write;
+        /* PR #1715 audits r3/r4: a cut on a write made only of line-end
+         * bytes (the terminator, an error's lead) on an open line has lost
+         * no reply byte if the message's own line end then gets through, so
+         * its -400 is OWED (cut_error_owed), not queued. It falls due at the
+         * next loss of anything else in the message, or when that line end is
+         * refused (SCPI_ReplyCutLoss, SCPIInterface.c); it never outlives the
+         * message. Reset with the message. */
         scpi_bool_t cut_error_owed;
+        /* PR #1715 audit r4: TRUE once this message's cut queued its -400.
+         * Reset at the START of the next message only, so the tagged SD:GET
+         * armed at line end (SCPI_StorageSDGetLineEnd) can read it after
+         * SCPI_Parse() returns: a reply that was cut starts no transfer. */
+        scpi_bool_t cut_lost;
         scpi_fifo_t error_queue;
 #if USE_DEVICE_DEPENDENT_ERROR_INFORMATION && !USE_MEMORY_ALLOCATION_FREE
         scpi_error_info_heap_t error_info_heap;

@@ -6862,7 +6862,8 @@ $(SCPI1003_BIN): test_1003_1010_compound_error_line.c test_framework.h ../../fir
 	           'void SCPI_TrackLineOpen' 'const char \* SCPI_ErrorLineLead' \
 	           'static scpi_result_t SCPI_ShortReplyResult' \
 	           'static bool SCPI_ReplyIssuerLive' \
-	           'static void SCPI_ReplyCut' \
+	           'static void SCPI_ReplyCutPush' 'static bool SCPI_IsLineEndOnly' \
+	           'static void SCPI_ReplyCut' 'void SCPI_ReplyCutLoss' \
 	           'size_t SCPI_TransportWrite' 'size_t SCPI_WriteFraming' \
 	           'size_t SCPI_WriteBinary'; do \
 	   sed -n "/^$$fn(/,/^}/p" $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1003_one.tmp; \

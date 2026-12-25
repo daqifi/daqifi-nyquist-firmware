@@ -12730,7 +12730,44 @@ static bool SCPI_ReplyIssuerLive(const scpi_t * context) {
  * Recorded only for a live issuer: a line left by a client that has gone is
  * nobody's to close. Set after the push, so the -400's own error echo (which
  * the latch drops) cannot be mistaken for that line end. */
-static void SCPI_ReplyCut(scpi_t * context, bool lineOpen, bool atTerminator) {
+/* PR #1715 audit r4: the ONE place a cut's -400 is queued. Never for a TCP
+ * issuer that has left, checked at the moment of the push: an owed -400 can
+ * fall due after a retry budget's sleeps, during which the client may go. */
+static void SCPI_ReplyCutPush(scpi_t * context) {
+    if (!SCPI_ReplyIssuerLive(context)) {
+        LOG_E("SCPI: reply cut after the TCP client left; no error queued");
+        return;
+    }
+    context->cut_lost = TRUE;
+    SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
+}
+
+/* Every byte of the write is a line end: the terminator, an error's lead, or
+ * a writer's bare "\r\n". Losing only these loses no reply byte if the
+ * message's own line end then gets through. */
+static bool SCPI_IsLineEndOnly(const char * data, size_t len) {
+    if (len == 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        if ((data[i] != '\r') && (data[i] != '\n')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* `lineOpen`: the wire line is left open by the bytes that did go out (PR
+ * #1715 audit r1, finding 1); SCPI_Parse then ends it at the message's end.
+ * Recorded only for a live issuer: a line left by a client that has gone is
+ * nobody's to close.
+ *
+ * `lineEndOnly`: the refused write was made of line-end bytes only and no
+ * separator was lost with it (PR #1715 audits r3/r4: the terminator, and an
+ * error's mid-stream lead). On an open line its -400 is OWED, not queued:
+ * SCPI_Parse() sends the message's line end, and if that gets through and
+ * nothing else of the message is lost, the host has the whole reply. */
+static void SCPI_ReplyCut(scpi_t * context, bool lineOpen, bool lineEndOnly) {
     context->reply_cut = TRUE;
     context->cut_line_open = FALSE;
     if (!SCPI_ReplyIssuerLive(context)) {
@@ -12738,14 +12775,24 @@ static void SCPI_ReplyCut(scpi_t * context, bool lineOpen, bool atTerminator) {
         return;
     }
     context->cut_line_open = lineOpen ? TRUE : FALSE;
-    if (atTerminator && lineOpen) {
-        /* PR #1715 audit r3 (finding 2): only the message's terminator was
-         * refused, and SCPI_Parse() now sends its line end. If that gets
-         * through, the host has the whole reply, so the -400 waits on it. */
+    if (lineEndOnly && lineOpen) {
         context->cut_error_owed = TRUE;
         return;
     }
-    SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
+    SCPI_ReplyCutPush(context);
+}
+
+/* PR #1715 audit r4: more of a cut reply is lost -- a query processCommand
+ * does not run, a write the latch drops that carried a reply byte or a
+ * separator, an SD transfer not started, or the message's own line end
+ * refused. An owed -400 falls due. The flag is cleared first, so the -400's
+ * own error echo (dropped by the latch) cannot re-enter. A no-op otherwise. */
+void SCPI_ReplyCutLoss(scpi_t * context) {
+    if (!context->reply_cut || !context->cut_error_owed) {
+        return;
+    }
+    context->cut_error_owed = FALSE;
+    SCPI_ReplyCutPush(context);
 }
 
 size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
@@ -12766,7 +12813,20 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
          * wire -- the rule the message's terminator follows uncut, so it adds
          * a line end only where main would have one. Refused: given up,
          * nothing owed, no second error. At most two budgets per message. */
-        if (!context->cut_eol || !SCPI_ReplyIssuerLive(context)) {
+        if (!context->cut_eol) {
+            /* PR #1715 audit r4: a dropped write that carried a reply byte
+             * or a separator loses more of the message; line-end bytes alone
+             * are what the message's own line end replaces. */
+            const bool lost = (len > 0u)
+                    ? !SCPI_IsLineEndOnly(data, len)
+                    : (context->pending_delimiter
+                       || (context->owed_delimiters > 0u));
+            if (lost) {
+                SCPI_ReplyCutLoss(context);
+            }
+            return 0u;
+        }
+        if (!SCPI_ReplyIssuerLive(context)) {
             return 0u;
         }
         bool eolCounted = false;
@@ -12777,13 +12837,15 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                 Streaming_ExitGatedCommand();
             }
         }
-        /* PR #1715 audit r3 (finding 2): a cut on the terminator alone queued
+        /* PR #1715 audits r3/r4: a cut on line-end bytes alone queued
          * nothing yet. Delivered: the reply is whole, no error. Not: the
-         * -400 it owed. cut_eol is cleared first, so the transport's error
-         * echo meets a plain cut and writes nothing (no third budget). */
+         * -400 it owed, through the one decision (which rechecks the issuer
+         * after this write's sleeps). cut_eol is cleared first, so the
+         * transport's error echo meets a plain cut and writes nothing (no
+         * third budget). */
         context->cut_eol = FALSE;
-        if (context->cut_error_owed && (eolWritten < len)) {
-            SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
+        if (eolWritten < len) {
+            SCPI_ReplyCutLoss(context);
         }
         context->cut_error_owed = FALSE;
         return eolWritten;
@@ -12863,7 +12925,8 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
         if ((!framing && (written > 0u)) || (delimiterWritten > 0u)) {
             context->msg_payload = TRUE;
         }
-        SCPI_ReplyCut(context, lineOpen, context->eom_write && !stalled);
+        SCPI_ReplyCut(context, lineOpen,
+                      !stalled && SCPI_IsLineEndOnly(data, len));
         context->cut_after_cr = (context->cut_line_open && (lastOut == '\r'));
         return written;
     }

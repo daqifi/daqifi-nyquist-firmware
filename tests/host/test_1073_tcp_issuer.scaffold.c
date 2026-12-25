@@ -82,7 +82,6 @@ typedef struct scpi_t {
     scpi_bool_t cut_line_open;    /* #1689 (PR #1715): message-scoped */
     scpi_bool_t cut_after_cr;
     scpi_bool_t cut_eol;
-    scpi_bool_t eom_write;
     scpi_bool_t cut_error_owed;
 } scpi_t;
 #define SCPI_LINE_ENDING "\r\n"
@@ -284,9 +283,11 @@ STUB size_t SCPI_PendingDelimiterLen(const scpi_t *c) {
  * sets cut_eol, so it is never reached (test_1003 pins it). */
 STUB bool SCPI_ReplyIssuerLive(const scpi_t *c) { (void) c; return true; }
 static int gReplyCuts;
-STUB void SCPI_ReplyCut(scpi_t *c, bool lineOpen, bool atTerminator) {
+STUB bool SCPI_IsLineEndOnly(const char *d, size_t n) { (void) d; (void) n; return false; }
+STUB void SCPI_ReplyCutLoss(scpi_t *c) { (void) c; }
+STUB void SCPI_ReplyCut(scpi_t *c, bool lineOpen, bool lineEndOnly) {
     (void) lineOpen;
-    (void) atTerminator;
+    (void) lineEndOnly;
     c->reply_cut = TRUE;
     gReplyCuts++;
 }

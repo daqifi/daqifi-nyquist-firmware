@@ -472,6 +472,13 @@ static scpi_result_t TestBypassQuery(scpi_t * context) {
      * SD_LIST_END_OK/INCOMPLETE/FAILED markers end in SCPI_LINE_ENDING,
      * exactly like TEST_BYPASS_PAYLOAD below). */
     context->interface->write(context, "", 0);
+    /* PR #1715 audit r4 (finding 2), as SCPI_StorageSDListDir: that flush
+     * can be the write that cuts. The listing bypasses the latch, so it is
+     * not started at all. */
+    if (context->reply_cut) {
+        SCPI_ReplyCutLoss(context);
+        return SCPI_RES_OK;
+    }
     WriteCapture * cap = (WriteCapture *) context->user_context;
     if (cap != NULL) {
         size_t n = strlen(TEST_BYPASS_PAYLOAD);
@@ -536,6 +543,13 @@ static scpi_result_t TestBypassTimeoutQuery(scpi_t * context) {
      * unconditionally, fabricating "the wire is open" and making the
      * SCPI_ErrorPush() below prepend a spurious blank CRLF. */
     context->interface->write(context, "", 0);
+    /* PR #1715 audit r4 (finding 2), as SCPI_StorageSDListDir: that flush
+     * can be the write that cuts. The listing bypasses the latch, so it is
+     * not started at all. */
+    if (context->reply_cut) {
+        SCPI_ReplyCutLoss(context);
+        return SCPI_RES_OK;
+    }
     /* #1399: the real timeout branch now reconciles through the shared
      * helper; with no byte accepted the word is 0 and it changes nothing. */
     SdReplyFraming_ReconcileTimeout(0u, &context->line_open,
@@ -555,6 +569,13 @@ static scpi_result_t TestBypassTimeoutQuery(scpi_t * context) {
 
 static scpi_result_t TestBypassStall(scpi_t * context, const char * bytes) {
     context->interface->write(context, "", 0);
+    /* PR #1715 audit r4 (finding 2), as SCPI_StorageSDListDir: that flush
+     * can be the write that cuts. The listing bypasses the latch, so it is
+     * not started at all. */
+    if (context->reply_cut) {
+        SCPI_ReplyCutLoss(context);
+        return SCPI_RES_OK;
+    }
     WriteCapture * cap = (WriteCapture *) context->user_context;
     size_t n = strlen(bytes);
     if (cap != NULL) {
@@ -648,6 +669,8 @@ static scpi_result_t TestSplitCrlfQuery(scpi_t * context) {
 static scpi_result_t TestLeaveSet(scpi_t * context);   /* #1689 */
 static scpi_result_t TestFramingQuery(scpi_t * context);   /* #1689 */
 static scpi_result_t TestTwoWritesQuery(scpi_t * context); /* #1689 */
+static scpi_result_t TestCrlfLastQuery(scpi_t * context);  /* PR #1715 r4 */
+static scpi_result_t TestCrlfThenQuery(scpi_t * context);  /* PR #1715 r4 */
 static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:TWOLINE?", .callback = TestTwoLineQuery},
     {.pattern = "TEST:LFJSON?", .callback = TestLfJsonQuery},
@@ -673,6 +696,8 @@ static const scpi_command_t gTestCommands[] = {
     {.pattern = "TEST:LEAVE", .callback = TestLeaveSet},
     {.pattern = "TEST:FRAMING?", .callback = TestFramingQuery},
     {.pattern = "TEST:TWOWRITES?", .callback = TestTwoWritesQuery},
+    {.pattern = "TEST:CRLFLAST?", .callback = TestCrlfLastQuery},
+    {.pattern = "TEST:CRLFTHEN?", .callback = TestCrlfThenQuery},
     {.pattern = "SYSTem:ERRor[:NEXT]?", .callback = SCPI_SystemErrorNextQ},
     {.pattern = "*ESR?", .callback = SCPI_CoreEsrQ},
     {.pattern = "TEST:LOG?", .callback = SCPI_SysLogGet},   /* #1689: the shipped one */
@@ -2141,6 +2166,162 @@ TEST(a_cut_terminator_for_a_departed_issuer_queues_nothing) {
     ASSERT_EQ(PopErr(&ctx), 0);
 }
 
+/* ---- PR #1715 audit r4: one cut rule for every write site ------------------
+ * [0] processCommand's own stale-separator flush is a write, and can be the
+ * one that cuts: the query it precedes must not run. SYSTem:ERRor? would pop
+ * the cut's -400 into a dropped reply, and the host would see neither. */
+TEST(a_query_is_not_run_when_the_separator_flush_before_it_cuts) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;:TEST:LOG?;:SYST:ERR?");   /* the log is empty */
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -400);       /* still queued: ERR? never ran */
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... and an older error is not destroyed either, when the earlier units
+ * wrote nothing and the link is stalled from the start. */
+TEST(an_older_error_survives_a_cut_on_the_flush_before_syst_err) {
+    NEW_TEST_CONTEXT(ctx);
+    FeedLine(&ctx, "TEST:FAILSET");      /* queues -200 */
+    StallFrom(gCapture.len);
+    FeedLine(&ctx, "TEST:LOG?;:TEST:LOG?;:SYST:ERR?");
+    Unstall();
+    ASSERT_EQ(PopErr(&ctx), -200);
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* [1] An error's mid-stream lead is line-end bytes alone, like the
+ * terminator: cut, it owes the -400, and the message's line end settles it.
+ * Delivered, the host has the whole reply: only the setter's own error. */
+TEST(a_cut_mid_stream_error_lead_queues_no_error_once_the_line_end_gets_through) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;:TEST:FAILSET");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -200);
+    ASSERT_EQ(PopErr(&ctx), 0);
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+/* ... refused too, the owed -400 is queued. */
+TEST(a_cut_mid_stream_error_lead_whose_line_end_is_refused_queues_its_error) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallFrom(2);
+    FeedLine(&ctx, "*OK?;:TEST:FAILSET");
+    Unstall();
+    ASSERT_CAPTURE_EQ("OK");
+    ASSERT_EQ(PopErr(&ctx), -200);
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+    ASSERT_EQ(gGateOutstanding, 0);
+}
+
+/* An owed -400 falls due at the next loss: a query the cut stops ... */
+TEST(an_owed_error_falls_due_when_a_later_query_is_not_run) {
+    NEW_TEST_CONTEXT(ctx);
+    gStreamOnMe = true;
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;:TEST:FAILSET;*OK?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -200);
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... or a later write carrying a reply byte ("B"), which the latch drops. */
+static scpi_result_t TestCrlfThenQuery(scpi_t * context) {
+    context->interface->write(context, "A", 1);
+    context->interface->write(context, "\r\n", 2);
+    context->interface->write(context, "B", 1);
+    return SCPI_RES_OK;
+}
+TEST(an_owed_error_falls_due_when_a_later_write_is_dropped) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(1);
+    FeedLine(&ctx, "TEST:CRLFTHEN?");
+    ASSERT_CAPTURE_EQ("A\r\n");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A writer's own bare "\r\n" as its last write (SD:INFO's shape) is
+ * line-end bytes alone: cut, the line end replaces it, nothing is lost. */
+static scpi_result_t TestCrlfLastQuery(scpi_t * context) {
+    context->interface->write(context, "A", 1);
+    context->interface->write(context, "\r\n", 2);
+    return SCPI_RES_OK;
+}
+TEST(a_writers_own_line_end_cut_last_queues_no_error_once_the_line_end_gets_through) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(1);
+    FeedLine(&ctx, "TEST:CRLFLAST?");
+    ASSERT_CAPTURE_EQ("A\r\n");
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* A payload write ending in a line end is still payload: a cut that loses
+ * only its "\r\n" queues the -400 at once (a LOG? record keeps itself on a
+ * short write, so treating it as owed could deliver it twice). */
+TEST(a_payload_write_that_loses_only_its_line_end_queues_its_error) {
+    NEW_TEST_CONTEXT(ctx);
+    LogRing_Push(&logBuffer.ring, "rec\r\n", 5);
+    StallOneBudgetFrom(3);
+    FeedLine(&ctx, "TEST:LOG?");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* An owed -400 never outlives its message: when its TCP issuer leaves before
+ * it is settled, it is dropped, not left for the next client ... */
+TEST(an_owed_error_is_dropped_when_the_issuer_leaves_before_it_settles) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    gStreamOnMe = true;
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;:TEST:FAILSET;:TEST:LEAVE");
+    ASSERT_CAPTURE_EQ("OK");             /* no line end: not its connection */
+    ASSERT_EQ(PopErr(&ctx), -200);       /* queued while it was the issuer */
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... including when a later loss makes it fall due after the issuer left. */
+TEST(an_owed_error_falling_due_after_the_issuer_left_is_dropped) {
+    NEW_TEST_CONTEXT(ctx);
+    gCtxIsTcp = true;
+    gStreamOnMe = true;
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;:TEST:FAILSET;:TEST:LEAVE;*OK?");
+    ASSERT_EQ(PopErr(&ctx), -200);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* [2] SD:LISt?'s entry flush is a write: when it cuts, the listing (which
+ * bypasses the latch) is not started. */
+TEST(a_listing_is_not_started_when_its_entry_flush_cuts) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(2);
+    FeedLine(&ctx, "*OK?;:TEST:BYPASS?");
+    ASSERT_CAPTURE_EQ("OK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
+/* ... and after a self-terminated reply the next reply is not glued onto an
+ * unterminated end marker (the r4 reproduction). */
+TEST(a_listing_cut_at_its_entry_after_a_closed_line_leaves_the_next_reply_clean) {
+    NEW_TEST_CONTEXT(ctx);
+    StallOneBudgetFrom(9);
+    FeedLine(&ctx, "*OK?;:TEST:SELFTERM?;:TEST:BYPASS?");
+    FeedLine(&ctx, "*OK?");
+    ASSERT_CAPTURE_EQ("OK;" TEST_SELFTERM_REPLY "OK\r\n");
+    ASSERT_EQ(PopErr(&ctx), -400);
+    ASSERT_EQ(PopErr(&ctx), 0);
+}
+
 /* A TCP issuer that leaves after the cut, before the message ends, gets no
  * line end: it is not its connection any more. */
 static scpi_result_t TestLeaveSet(scpi_t * context) {
@@ -2518,6 +2699,18 @@ int main(void) {
     RUN(a_cut_inside_the_terminator_queues_no_error_once_its_lf_gets_through);
     RUN(a_cut_terminator_whose_line_end_is_refused_queues_its_error);
     RUN(a_cut_terminator_for_a_departed_issuer_queues_nothing);
+    RUN(a_query_is_not_run_when_the_separator_flush_before_it_cuts);
+    RUN(an_older_error_survives_a_cut_on_the_flush_before_syst_err);
+    RUN(a_cut_mid_stream_error_lead_queues_no_error_once_the_line_end_gets_through);
+    RUN(a_cut_mid_stream_error_lead_whose_line_end_is_refused_queues_its_error);
+    RUN(an_owed_error_falls_due_when_a_later_query_is_not_run);
+    RUN(an_owed_error_falls_due_when_a_later_write_is_dropped);
+    RUN(a_writers_own_line_end_cut_last_queues_no_error_once_the_line_end_gets_through);
+    RUN(a_payload_write_that_loses_only_its_line_end_queues_its_error);
+    RUN(an_owed_error_is_dropped_when_the_issuer_leaves_before_it_settles);
+    RUN(an_owed_error_falling_due_after_the_issuer_left_is_dropped);
+    RUN(a_listing_is_not_started_when_its_entry_flush_cuts);
+    RUN(a_listing_cut_at_its_entry_after_a_closed_line_leaves_the_next_reply_clean);
     RUN(a_cut_terminator_after_a_closed_line_queues_its_error);
     RUN(a_separator_lost_with_the_terminator_still_queues_its_error);
     RUN(a_separator_out_and_the_terminator_cut_queues_no_error);

@@ -68,6 +68,9 @@ struct scpi_t {
     /* #1400: and marks the open line as the listing's last line (types.h
      * line_multiline). */
     bool line_multiline;
+    /* #1689 (PR #1715 audit r4): the message's reply is cut (types.h);
+     * LISt? reads it after its entry flush. */
+    bool reply_cut;
 };
 
 #define SD_CARD_MANAGER_CONF_FILE_NAME_LEN_MAX 63
@@ -131,14 +134,29 @@ static int gClearFormat;     /* onRefused callback                            */
 static bool gArmAccepts;
 
 static sd_card_manager_settings_t gCfg;
-static size_t gWriteStub(scpi_t *c, const char *d, size_t l) { (void)c; (void)d; return l; }
+/* PR #1715 r4: a write that cuts, as SCPI_TransportWrite does when a retry
+ * budget runs out; and an opt-in model of the claim's exclusivity, so a case
+ * can show a refused arm really released it. Both off by default. */
+static bool gWriteCuts;
+static int gCutLosses;       /* SCPI_ReplyCutLoss                             */
+static bool gClaimExclusive;
+static bool gClaimHeld;
+static size_t gWriteStub(scpi_t *c, const char *d, size_t l) {
+    (void)d;
+    if (gWriteCuts) {
+        c->reply_cut = true;
+        return 0;
+    }
+    return l;
+}
 static struct scpi_interface_t gIface = { gWriteStub };
 static scpi_t gCtx = { &gIface };
 
 STUB void *BoardRunTimeConfig_Get(int which) { (void)which; return &gCfg; }
 STUB void SCPI_ErrorPush(scpi_t *c, int e) { (void)c; (void)e; gErrorPushes++; }
 STUB void SCPI_ExecutionError(scpi_t *c, const char *m) { (void)c; (void)m; gErrorPushes++; }
-STUB void sd_card_manager_ReleaseClaim(void) { gReleaseCalls++; }
+STUB void sd_card_manager_ReleaseClaim(void) { gReleaseCalls++; gClaimHeld = false; }
+STUB void SCPI_ReplyCutLoss(scpi_t *c) { (void)c; gCutLosses++; }
 STUB bool sd_card_manager_TryClaim(void) { return true; }
 STUB bool sd_card_manager_IsBusy(void) { return false; }
 STUB void sd_card_manager_InvalidateCrcResult(void) {}
@@ -215,7 +233,14 @@ STUB int SCPI_Parameter(scpi_t *c, scpi_parameter_t *p, int mandatory) {
 }
 STUB int SCPI_ParamIsNumber(scpi_parameter_t *p, int suffix) { (void)p; (void)suffix; return 1; }
 STUB bool SD_StreamingIsLive(void) { return false; }
-STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return true; }
+STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) {
+    (void)c; (void)cmd;
+    if (gClaimExclusive && gClaimHeld) {
+        return false;
+    }
+    gClaimHeld = true;
+    return true;
+}
 STUB sd_card_manager_reply_target_t SD_WaiterOf(const scpi_t *c) { (void)c; return SD_CARD_REPLY_USB; }   /* #1479 */
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
@@ -299,6 +324,11 @@ static void reset(bool accepts) {
     gTicketsOpen = 0;
     gFellThrough = gClearFormat = 0;
     gArmAccepts = accepts;
+    gWriteCuts = false;
+    gCutLosses = 0;
+    gClaimExclusive = false;
+    gClaimHeld = false;
+    gCtx.reply_cut = false;
     memset(&gCfg, 0, sizeof gCfg);
     gCfg.enable = true;
 }
@@ -362,6 +392,31 @@ TEST(Format_refusal_retracts_via_the_callback) {
     ASSERT_EQ(gClearFormat, 1);
 }
 
+/* PR #1715 audit r4 (finding 2): LISt?'s entry flush cuts the reply. The
+ * listing bypasses the cut latch, so nothing is armed: no ticket, no wait,
+ * no `mode`. The claim is really released (the next listing is accepted,
+ * not refused as busy), the lost listing is reported as a cut loss, and no
+ * second error is pushed. */
+TEST(ListDir_cut_at_its_entry_flush_arms_nothing_and_frees_the_claim) {
+    reset(true);
+    gClaimExclusive = true;
+    gWriteCuts = true;
+    scpi_result_t r = SCPI_StorageSDListDir(&gCtx);
+    ASSERT_EQ(r, SCPI_RES_OK);
+    ASSERT_EQ(gArmCalls, 0);
+    ASSERT_EQ(gWaitCalls, 0);
+    ASSERT_EQ(gTicketsOpen, 0);
+    ASSERT_EQ(gReleaseCalls, 1);
+    ASSERT_EQ(gErrorPushes, 0);
+    ASSERT_EQ(gCutLosses, 1);
+    ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    gWriteCuts = false;                 /* the next message */
+    gCtx.reply_cut = false;
+    r = SCPI_StorageSDListDir(&gCtx);
+    ASSERT_EQ(r, SCPI_RES_OK);
+    ASSERT_EQ(gArmCalls, 1);
+}
+
 int main(void) {
     RUN(CrcStart_control);   RUN(CrcStart_refusal_exits);
     RUN(GetData_control);    RUN(GetData_refusal_exits);
@@ -372,5 +427,6 @@ int main(void) {
     RUN(Benchmark_control);  RUN(Benchmark_refusal_exits);
     RUN(Streaming_control);  RUN(Streaming_refusal_exits);
     RUN(Format_refusal_retracts_via_the_callback);
+    RUN(ListDir_cut_at_its_entry_flush_arms_nothing_and_frees_the_claim);
     return TEST_SUMMARY();
 }
