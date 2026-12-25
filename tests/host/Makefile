@@ -1294,8 +1294,9 @@ SDIDLE1279_DEFS := gen_1279_defs.h
 SDIDLE1279_SD_HDR := ../../firmware/src/services/sd_card_services/sd_card_manager.h
 SDIDLE1279_USB_HDR := ../../firmware/src/services/UsbCdc/UsbCdc.h
 SDIDLE1279_STREAM_HDR := ../../firmware/src/services/streaming.h
-# #1631: the SD-only ring sizing is spliced too, with the two real constants
-# it is checked against (the pool size and the boot sample-queue depth).
+# #1631: the remainder-ring sizing (SD-only, USB+SD #1641 (i), WiFi-only
+# #1714) is spliced too, with the two real constants it is checked against
+# (the pool size and the boot sample-queue depth).
 SDIDLE1279_RING := gen_1631_ring.h
 SDIDLE1279_POOL_SRC := $(FW_UTIL)/StreamingBufferPool.c
 SDIDLE1279_AIN_HDR := ../../firmware/src/state/data/AInSample.h
@@ -1317,7 +1318,7 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 	        echo "       without the #1279 fix SdIdleRestoreDue does not exist."; \
 	        rm -f "$$3"; return 1; }; \
 	 }; \
-	 splice $(STREAMING_SRC) "uint32_t Streaming_SdOnlyRingSize" $(SDIDLE1279_RING) || exit 1; \
+	 splice $(STREAMING_SRC) "uint32_t Streaming_RemainderRingSize" $(SDIDLE1279_RING) || exit 1; \
 	 splice $(STREAMING_SRC) "void Streaming_ComputeAutoBuffers" $(SDIDLE1279_AUTOBUF) || exit 1; \
 	 splice $(SCPISD_START_SRC) "static bool SdIdleRestoreDue" $(SDIDLE1279_DUE) || exit 1
 	@{ grep -hE '^#define (SD_CARD_MANAGER_CONF_WBUFFER_SIZE|SD_CARD_MANAGER_MIN_WBUFFER_SIZE|SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE)[[:space:]]' $(SDIDLE1279_SD_HDR); \

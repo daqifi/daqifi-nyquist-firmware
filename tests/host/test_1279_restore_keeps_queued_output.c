@@ -160,12 +160,17 @@ void vTaskDelay(TickType_t t) {
     }
 }
 
-/* What the real re-partition does to the rings: resets them. */
+/* What the real re-partition does to the rings: resets them. The layout
+ * enum mirrors SCPIInterface.c's (#1714); check_1279 pins the helper's
+ * argument. */
+typedef enum {
+    PREP_LAYOUT_STREAM = 0, PREP_LAYOUT_IDLE, PREP_LAYOUT_MEASURE
+} PrepLayout;
 static bool PrepareStreamingBuffers(uint32_t poolCount, size_t elemSize,
-                                    bool idleLayout) {
+                                    PrepLayout layout) {
     (void)poolCount; (void)elemSize;
     w.prepareCalls++;
-    if (!idleLayout || !w.prepareOk) return false;
+    if (layout != PREP_LAYOUT_IDLE || !w.prepareOk) return false;
     /* The waits at the top of the real function (USB DMA, task quiescence,
      * SD buffer lock) yield; then the guard refuses on a
      * queued reply (the gate term of the real guard is pinned by
