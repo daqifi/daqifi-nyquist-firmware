@@ -2729,7 +2729,8 @@ check-1723-usb-copy-unmasked: check_1723_usb_copy_unmasked.py check_1425_usb_nev
 
 # #1723: a period match that lands on the still-pending timer flag gets no
 # ISR -- a sample never taken, every later stamp one period early. The timer
-# ISR counts it (TimerTicksLost) against TMR6 on an exactly anchored schedule.
+# ISR counts it (TimerTicksLost): TMR6 minus the streaming timer's count is
+# the newest match, rounded against the last one accounted for.
 .PHONY: check-1723-timer-ticks-lost
 check-1723-timer-ticks-lost: check_1723_timer_ticks_lost.py check_1425_usb_never_blocks_sd.py \
                              ../../firmware/src/services/streaming.c \
