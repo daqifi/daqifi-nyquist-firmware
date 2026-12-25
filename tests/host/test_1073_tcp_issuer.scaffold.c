@@ -846,7 +846,9 @@ TEST(an_sd_reply_to_a_live_connection_is_sent_whole) {
  * threshold (WIFI_WBUFFER_SIZE*3/10 = 420), so the write that queued them
  * started none, and the WifiTask that would send them is parked for the
  * listing. A 1024 B chunk does not fit the 1000 B left. Nothing in the model
- * drains during the retry delay, as nothing does on the device. */
+ * drains during the retry delay, as nothing does on the device during a
+ * LIST. (Not modelled for a GET: there the WifiTask is not parked and its own
+ * pass sends the residue, so a GET never had the stall.) */
 TEST(an_sd_listing_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole) {
     reset();
     memset(gFile, 'A', sizeof gFile);
@@ -859,20 +861,6 @@ TEST(an_sd_listing_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole) {
     ASSERT_EQ(gAborts, 0);
     ASSERT_TRUE(gDelays <= 3);                  /* not the 10 s retry budget */
     ASSERT_EQ(gSentBytes + gRingLen, 400u + sizeof gFile);
-}
-
-/* The same for a file read, which shares the writer. */
-TEST(an_sd_read_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole) {
-    reset();
-    memset(gFile, 'A', sizeof gFile);
-    gRingCap = WIFI_WBUFFER_SIZE;
-    memset(gRing, 'R', 400);
-    gRingLen = 400;
-    gTxSends = true;
-    ASSERT_EQ(sd_card_manager_DataReadyCB(SD_CARD_MANAGER_MODE_READ, gFile, sizeof gFile),
-              sizeof gFile);
-    ASSERT_EQ(gAborts, 0);
-    ASSERT_TRUE(gDelays <= 3);
 }
 
 /* A chunk that fits starts no send of its own: the only calls are the real
@@ -1017,7 +1005,6 @@ int main(void) {
     RUN(an_sd_chunk_written_as_its_connection_closes_is_not_queued_for_the_successor);
     RUN(an_sd_reply_to_a_live_connection_is_sent_whole);
     RUN(an_sd_listing_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole);
-    RUN(an_sd_read_behind_an_unsent_residue_drains_the_ring_and_is_sent_whole);
     RUN(an_sd_chunk_that_fits_starts_no_extra_send);
     RUN(a_reader_between_accepts_two_stores_never_sees_the_old_connection_current);
     RUN(a_reader_preempted_between_its_two_loads_never_sees_the_old_connection_current);

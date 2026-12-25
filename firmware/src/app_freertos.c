@@ -230,10 +230,12 @@ static size_t sd_reply_write_tcp(uint32_t generation, const char* data, size_t l
     const size_t n = wifi_tcp_server_WriteBufferFor(generation, data, len);
     /* #1718: drain-on-refusal, as ExecWrite does for a command reply (#1689).
      * A refused write starts no send (WriteBufferChecked returns before its
-     * flush), and while a GET or LIST runs, the WifiTask -- the ring's other
-     * regular sender -- is parked in sd_card_manager_WaitForCompletionPumped,
-     * which pumps USB only. Bytes already in the ring with no send in flight
-     * then stay there for the whole 10 s retry budget: an unsent residue of
+     * flush), and while a LIST runs, the WifiTask -- the ring's other regular
+     * sender -- is parked in sd_card_manager_WaitForCompletionPumped, which
+     * pumps USB only. (A GET arms the read and returns, so the WifiTask keeps
+     * sending on its own pass; the drain only gets there sooner.) Bytes
+     * already in the ring with no send in flight then stay there, during a
+     * LIST, for the whole 10 s retry budget: an unsent residue of
      * up to WIFI_WBUFFER_SIZE*3/10 that leaves less room than this chunk, or
      * a send that failed (TcpServerFlush on SOCK_ERR_BUFFER_FULL leaves its
      * bytes queued and tcpInFlight unchanged). So start one here, before the
