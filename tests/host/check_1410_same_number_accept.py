@@ -73,7 +73,19 @@ COUNT = "        gpServerData->acceptAdopted++;\n"
 SECTION = TAKE + COUNT + SECTION_END
 RESET = ("              (int) sock, (unsigned) discarded);\n"
          "        wifi_tcp_server_CloseClientSocket();\n")
+# #1734: a close whose request fails is reported, and the slot still freed.
+CLOSE_RC = ("        const int8_t rc = shutdown(sock);\n"
+            "        gpServerData->client.clientSocket = -1;\n")
 MUTANTS = (
+    ("close_failure_unreported",
+     CLOSE_RC + "        if (rc != SOCK_ERR_NO_ERROR) {\n",
+     CLOSE_RC + "        if (0) {\n",
+     "an_accept_whose_arm_and_close_both_fail_reports_it_and_frees_the_slot"),
+    ("close_failure_keeps_the_slot",
+     CLOSE_RC,
+     "        const int8_t rc = shutdown(sock);\n"
+     "        if (rc == SOCK_ERR_NO_ERROR) gpServerData->client.clientSocket = -1;\n",
+     "an_accept_whose_arm_and_close_both_fail_reports_it_and_frees_the_slot"),
     ("same_number_refused_as_before",
      DECIDE, "    adopt = 0;\n",
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),

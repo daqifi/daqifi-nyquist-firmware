@@ -36,7 +36,10 @@ typedef void* SemaphoreHandle_t;
 /* #1428 (a): the last LOG_I, formatted, so a case can read the count. */
 static char gLastLogI[192];
 #define LOG_I(...) ((void) snprintf(gLastLogI, sizeof gLastLogI, __VA_ARGS__))
-#define LOG_E(...) ((void) 0)
+/* Recorded, so a case can see a failure was reported: count + last text. */
+static int gLogE;
+static char gLastLogE[192];
+#define LOG_E(...) (gLogE++, (void) snprintf(gLastLogE, sizeof gLastLogE, __VA_ARGS__))
 
 typedef struct { int dummy; } CircularBuf_t;
 
@@ -196,6 +199,8 @@ static void hold(SOCKET s, uint32_t gen) {
     gForgets = 0;                    /* #1407 */
     gForgotSock = -1;
     gShutdownRc = SOCK_ERR_NO_ERROR;
+    gLogE = 0;
+    gLastLogE[0] = '\0';
     gMutexFree = 1;
     gCirbufResets = 0;
     gCritDepth = gPreemptN = gPreemptAt = 0;
@@ -484,14 +489,19 @@ TEST(a_watchdog_preempting_the_release_never_sends_the_close) {
  * arm leaves the driver's pending flag set, so the client could never
  * receive: it must be closed (shutdown) and the slot freed, not published
  * deaf. A successful arm keeps it. */
-static void accept_into_empty_slot(int16_t recvRc) {
+static void accept_into_empty_slot_closing(int16_t recvRc, int8_t closeRc) {
     hold(-1, 5);
+    gShutdownRc = closeRc;           /* after hold(), which resets it */
     gRecvCalls = 0;
     gRecvSock = -1;
     gRecvRc = recvRc;
     gTcpRxPending = true;
     tstrSocketAcceptMsg msg = { .sock = 3 };
     accept_case(0, SOCKET_MSG_ACCEPT, &msg);
+}
+
+static void accept_into_empty_slot(int16_t recvRc) {
+    accept_into_empty_slot_closing(recvRc, SOCK_ERR_NO_ERROR);
 }
 
 TEST(an_accept_whose_receive_arm_fails_closes_the_client) {
@@ -501,6 +511,21 @@ TEST(an_accept_whose_receive_arm_fails_closes_the_client) {
     ASSERT_EQ(gShutdowns, 1);
     ASSERT_EQ(gShutdownSock, 3);
     ASSERT_EQ(gServer.client.clientSocket, -1);
+    ASSERT_EQ(gLogE, 1);                     /* the arm failure; the close worked */
+}
+
+/* (#1734) The close after a failed arm goes through the same request path
+ * and can fail too. The driver has then forgotten the socket, so nothing can
+ * retry it: the failure must be reported, and the slot still freed. */
+TEST(an_accept_whose_arm_and_close_both_fail_reports_it_and_frees_the_slot) {
+    /* -9 = SOCK_ERR_INVALID, shutdown()'s answer to a refused request. */
+    accept_into_empty_slot_closing(SOCK_ERR_BUFFER_FULL, -9);
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_EQ(gShutdownSock, 3);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+    ASSERT_EQ(gLogE, 2);                     /* the arm, then the close */
+    ASSERT_TRUE(strstr(gLastLogE, "close") != NULL);
+    ASSERT_TRUE(strstr(gLastLogE, "sock=3") != NULL);
 }
 
 TEST(an_accept_whose_receive_arm_succeeds_keeps_the_client) {
@@ -510,6 +535,7 @@ TEST(an_accept_whose_receive_arm_succeeds_keeps_the_client) {
     ASSERT_EQ(gShutdowns, 0);
     ASSERT_EQ(gServer.client.clientSocket, 3);
     ASSERT_TRUE(!gTcpRxPending);
+    ASSERT_EQ(gLogE, 0);
 }
 
 int main(void) {
@@ -540,6 +566,7 @@ int main(void) {
     RUN(an_accept_into_an_empty_slot_inherits_nothing);
     RUN(a_refusal_leaves_the_held_clients_arming_alone);
     RUN(an_accept_whose_receive_arm_fails_closes_the_client);
+    RUN(an_accept_whose_arm_and_close_both_fail_reports_it_and_frees_the_slot);
     RUN(an_accept_whose_receive_arm_succeeds_keeps_the_client);
     return TEST_SUMMARY();
 }
