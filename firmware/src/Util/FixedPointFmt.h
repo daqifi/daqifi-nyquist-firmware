@@ -26,8 +26,9 @@
  * half-to-even, because it is the IEEE 754 default, it is what a PC prints,
  * it has no bias toward zero, and it needs no special case. Exact ties are
  * formatted here, so the wire differs from XC32's snprintf by one step in the
- * last digit on exactly those values: up to 8 of 4096 NQ1 codes at precision
- * 4 uncalibrated (256 at 9, 512 at 10), rarely on a calibrated board. Every
+ * last digit on exactly those values. Uncalibrated NQ1, of 4096 codes: 8 at
+ * precision 4, 256 at 9 and 512 at 10 on a 5 V full scale; 16 / 512 /
+ * 1024 on 10 V; 64 / 0 / 0 on 24 V. Rarely on a calibrated board. Every
  * other value matched XC32's snprintf across 285,871 on-target comparisons
  * (NQ1 and NQ3 ranges, uncalibrated and calibrated, precision 1-10).
  *
