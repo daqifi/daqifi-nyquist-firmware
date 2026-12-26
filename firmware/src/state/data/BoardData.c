@@ -47,11 +47,12 @@ void InitializeBoardData(tBoardData* boardData) {
     {
         void* poolMem = NULL;
         int16_t* freeMem = NULL;
+        uint16_t* queueMem = NULL;
         uint32_t count = 0;
         size_t elemSize = 0;
-        StreamingBufferPool_GetSamplePool(&poolMem, &freeMem, &count, &elemSize);
+        StreamingBufferPool_GetSamplePool(&poolMem, &freeMem, &queueMem, &count, &elemSize);
         if (poolMem != NULL && count > 0 && elemSize > 0) {
-            AInSampleList_InitializeExternal(poolMem, freeMem, count, elemSize);
+            AInSampleList_InitializeExternal(poolMem, freeMem, queueMem, count, elemSize);
         } else {
             // Fallback to heap allocation if pool not available
             AInSampleList_Initialize(DEFAULT_AIN_SAMPLE_COUNT, false);
