@@ -27,8 +27,19 @@ TEST(row_bytes_match_the_measured_row) {
      * timestamps averaging ~9.75 digits; the longest row is 16 x 18. */
     ASSERT_EQ(StreamingPrec_RowBytes(STREAMING_ROW_CSV, 16u, 4u), 288u);
     ASSERT_EQ(StreamingPrec_RowBytes(STREAMING_ROW_CSV, 16u, 10u), 384u);
-    ASSERT_EQ(StreamingPrec_RowBytes(STREAMING_ROW_CSV_COMPACT, 16u, 4u), 122u);
-    ASSERT_EQ(StreamingPrec_RowBytes(STREAMING_ROW_JSON, 16u, 4u), 431u);
+    /* compact: 10-digit timestamp + 16 x ("," + 6) + newline. */
+    ASSERT_EQ(StreamingPrec_RowBytes(STREAMING_ROW_CSV_COMPACT, 16u, 4u), 123u);
+    /* JSON: "{\n" 2 + "\"ts\":" 5 + T 10 + ",\n\"ai\":[\n" 9 + 16 x 25
+     * - 2 (last ",\n") + "\n]" 2 + "\n}\n" 3. */
+    ASSERT_EQ(StreamingPrec_RowBytes(STREAMING_ROW_JSON, 16u, 4u), 429u);
+}
+
+TEST(one_channel_compact_row_is_the_csv_row) {
+    /* With one channel the two encodings write the same bytes, "T,V\n"
+     * (fw#1755 audit r2: the compact model was one byte short of this). */
+    for (uint32_t p = 0u; p <= 10u; p++)
+        ASSERT_EQ(StreamingPrec_RowBytes(STREAMING_ROW_CSV_COMPACT, 1u, p),
+                  StreamingPrec_RowBytes(STREAMING_ROW_CSV, 1u, p));
 }
 
 TEST(unchanged_at_or_below_the_reference) {
@@ -46,18 +57,24 @@ TEST(worked_values_from_the_issue) {
     ASSERT_EQ(StreamingPrec_ScaleByteTerm(1285u, STREAMING_ROW_CSV, 16u, 10u, 4u), 963u);
     /* USB CSV transport term 5,294 Hz: 5294 x 288 / 384. */
     ASSERT_EQ(StreamingPrec_ScaleByteTerm(5294u, STREAMING_ROW_CSV, 16u, 10u, 4u), 3970u);
-    /* USB JSON 1,777 Hz: 1777 x 431 / 527. */
-    ASSERT_EQ(StreamingPrec_ScaleByteTerm(1777u, STREAMING_ROW_JSON, 16u, 10u, 4u), 1453u);
+    /* USB JSON 1,777 Hz: 1777 x 429 / 525. */
+    ASSERT_EQ(StreamingPrec_ScaleByteTerm(1777u, STREAMING_ROW_JSON, 16u, 10u, 4u), 1452u);
 }
 
 TEST(compact_is_scaled_against_the_full_csv_row) {
-    /* 16 channels: a compact row at 10 (218 B) is still shorter than the full
+    /* 16 channels: a compact row at 10 (219 B) is still shorter than the full
      * CSV row the term was fitted on (288 B), so nothing changes. */
     ASSERT_EQ(StreamingPrec_ScaleByteTerm(1285u, STREAMING_ROW_CSV_COMPACT, 16u, 10u, 4u),
               1285u);
-    /* 1 channel: 23 B against 18 B, so it is scaled: 7500 x 18 / 23. */
+    /* 1 channel: 24 B against 18 B, so it is scaled: 7500 x 18 / 24, the
+     * same as full CSV, because the bytes are the same. */
     ASSERT_EQ(StreamingPrec_ScaleByteTerm(7500u, STREAMING_ROW_CSV_COMPACT, 1u, 10u, 4u),
-              5869u);
+              5625u);
+    ASSERT_EQ(StreamingPrec_ScaleByteTerm(7500u, STREAMING_ROW_CSV, 1u, 10u, 4u), 5625u);
+    /* 2 channels: 37 B against 36 B, so it IS scaled (7500 x 36 / 37). One
+     * byte short, the model said 36 and left the term unscaled. */
+    ASSERT_EQ(StreamingPrec_ScaleByteTerm(7500u, STREAMING_ROW_CSV_COMPACT, 2u, 10u, 4u),
+              7297u);
 }
 
 TEST(never_over_and_never_rising_with_precision) {
@@ -93,6 +110,7 @@ int main(void) {
     RUN(row_bytes_match_the_measured_row);
     RUN(unchanged_at_or_below_the_reference);
     RUN(worked_values_from_the_issue);
+    RUN(one_channel_compact_row_is_the_csv_row);
     RUN(compact_is_scaled_against_the_full_csv_row);
     RUN(never_over_and_never_rising_with_precision);
     RUN(degenerate_inputs);

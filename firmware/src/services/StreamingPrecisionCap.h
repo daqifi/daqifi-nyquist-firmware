@@ -21,10 +21,19 @@
  * csv_encoder.c and JSON_Encoder.c:
  *   value     precision 0: integer millivolts, at most 4 characters;
  *             precision p >= 1: volts as "d." plus p digits, p + 2 characters
- *   CSV       n x (timestamp "," value ",")          = n x (12 + v)
- *   compact   timestamp, then n x ("," value)         = 10 + n x (1 + v)
- *   JSON      object, "ts", "ai" array, n channels    = 31 + n x (19 + v)
- *             (per channel: {"ch":NN, "val":V},\n)
+ *   CSV       n x (timestamp "," value ","), the last "," a newline
+ *                                                     = n x (12 + v)
+ *   compact   timestamp, n x ("," value), newline     = 11 + n x (1 + v)
+ *             (so a 1-channel compact row is the 1-channel CSV row)
+ *   JSON      "{\n" "\"ts\":" T ",\n\"ai\":[\n" (26 with T), n channels
+ *             of {"ch":NN, "val":V},\n (19 + v), the last ",\n" stripped,
+ *             then "\n]" and "\n}\n" (JSON_Encoder.c: json_WriteAinHead,
+ *             json_WriteVolts, JSON_AI_CLOSE, JSON_OBJ_CLOSE)
+ *                                                     = 29 + n x (19 + v)
+ *   Each counts every byte the encoder writes for the row, newline included
+ *   (fw#1755 audit r2: compact had left out its newline, and JSON's fixed
+ *   part was 2 over). An over-count of a fixed part is not conservative: it
+ *   moves the ratio toward 1 and so admits a little MORE.
  * The ratio is an estimate, not a bound, in both directions:
  *   - a wider integer part (NQ1's 24 V scale "23.99...", NQ3's sign) makes the
  *     real ratio HIGHER, so the scaled cap is a little low there;
@@ -60,8 +69,8 @@ static inline uint32_t StreamingPrec_RowBytes(StreamingRowKind kind, uint32_t n,
                                               uint32_t precision) {
     uint32_t v = StreamingPrec_ValueChars(precision);
     switch (kind) {
-        case STREAMING_ROW_CSV_COMPACT: return 10u + n * (1u + v);
-        case STREAMING_ROW_JSON:        return 31u + n * (19u + v);
+        case STREAMING_ROW_CSV_COMPACT: return 11u + n * (1u + v);
+        case STREAMING_ROW_JSON:        return 29u + n * (19u + v);
         case STREAMING_ROW_CSV:
         default:                        return n * (12u + v);
     }
