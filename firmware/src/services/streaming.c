@@ -2309,10 +2309,12 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
  * bookkeeping figure and a free-space reading taken from the ring itself.
  *
  * `poolSize` is authoritative in principle -- every one of the three rings is
- * bound to its StreamingBufferPool partition and nothing else (UsbCdc.c
- * `UsbCdc_SetWriteBuffer`, wifi_tcp_server.c `wifi_tcp_server_SetWriteBuffer`,
- * sd_card_manager.c `sd_card_manager_SetCircularBuffer`, all driven from the
- * one partition site in SCPIInterface.c).  But a "never fits" verdict DELETES
+ * bound to one region and nothing else (UsbCdc.c `UsbCdc_SetWriteBuffer`,
+ * wifi_tcp_server.c `wifi_tcp_server_SetWriteBuffer`, sd_card_manager.c
+ * `sd_card_manager_SetCircularBuffer`, all driven from the one partition site
+ * in SCPIInterface.c). That region is the ring's StreamingBufferPool slice,
+ * except the WiFi ring in the WiFi-only text layout, which lives in the
+ * coherent pool (#1727); its caller passes the ring's own size.  But a "never fits" verdict DELETES
  * data, so it must not rest on that correspondence alone: `observedFree` is a
  * reading of the live ring, and free can never exceed capacity, so taking the
  * larger of the two makes a stale or wrong partition figure unable to condemn a
@@ -2440,8 +2442,11 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
                                    uint32_t* outSdSize, uint32_t* outSdDmaSize,
                                    uint32_t* outUsbDmaSize, uint32_t* outWifiDmaSize,
                                    uint32_t* outEncoderSize, size_t sampleElemSize,
-                                   uint32_t* outSampleCount) {
+                                   uint32_t* outSampleCount, uint32_t* outWifiCohRing) {
     *outSampleCount = 0u;   /* maximize, unless the SD-only layout says otherwise */
+    if (outWifiCohRing != NULL) {
+        *outWifiCohRing = 0u;
+    }
     StreamingRuntimeConfig* sc = BoardRunTimeConfig_Get(
         BOARDRUNTIME_STREAMING_CONFIGURATION);
     sd_card_manager_settings_t* sd = BoardRunTimeConfig_Get(
@@ -2458,6 +2463,13 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
      * reserving SD space during USB-only streaming when SD is dormant. */
     bool hasSd = (sc->ActiveInterface != StreamingInterface_WiFi) &&
                  sd->enable && sd->file[0] != '\0';
+    /* #1727: the WiFi-only text layout puts the ring in the coherent pool.
+     * Text encodings are the ones whose encoded sample (CSV, JSON) outweighs
+     * its sample slot, so ring bytes buy less time than slots; PB is the
+     * opposite (PB16 24.9 B encoded against a 74 B slot) and keeps the
+     * streaming-pool ring of #1714. */
+    bool wifiCohRing = hasWifi && (outWifiCohRing != NULL) &&
+                       (sc->Encoding != Streaming_ProtoBuffer);
 
     // SD circular now lives in streaming pool (CPU-only, no DMA).
     // Active: full default size. Inactive: minimum (pool needs valid pointer).
@@ -2480,7 +2492,22 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
         *outWifiDmaSize = wifiMin;
 
         uint32_t totalMin = sdMin + usbMin + wifiMin + overhead;
-        if (pool > totalMin) {
+        if (wifiCohRing) {
+            /* #1727: SD and USB stay at their minimums (neither is a
+             * consumer), the WINC staging gets the largest single transfer,
+             * and the ring takes every remaining byte. One more allocation,
+             * so one more alignment's worth of overhead. The sizes are all
+             * multiples of COHERENT_POOL_ALIGNMENT, so the ring is too. */
+            _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN
+                           + WIFI_DMA_COHERENT_RING + 4u * COHERENT_POOL_ALIGNMENT
+                           + STREAMING_WIFI_WIFI_ONLY <= COHERENT_POOL_DEFAULT_SIZE,
+                           "#1727: the coherent ring must beat the pool ring's floor");
+            *outWifiDmaSize = WIFI_DMA_COHERENT_RING;
+            *outWifiCohRing = (pool - sdMin - usbMin - WIFI_DMA_COHERENT_RING
+                               - 4u * COHERENT_POOL_ALIGNMENT)
+                              & ~(COHERENT_POOL_ALIGNMENT - 1u);
+        }
+        if (!wifiCohRing && pool > totalMin) {
             uint32_t avail = pool - totalMin;
 
             // Weighted distribution across active interfaces — weights only
@@ -2557,7 +2584,8 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
     // (≤16 across all probed rates per #497 evidence), so even the
     // post-shrink sample pool has 100× burst-absorption headroom for
     // streaming use.
-    *outWifiSize = hasWifi ? STREAMING_WIFI_WIFI_ONLY : STREAMING_WIFI_MIN;
+    *outWifiSize = (hasWifi && !wifiCohRing) ? STREAMING_WIFI_WIFI_ONLY
+                                             : STREAMING_WIFI_MIN;
     *outUsbSize  = hasUsb  ? STREAMING_USB_DEFAULT    : STREAMING_USB_MIN;
 
     /* #1631: with SD the ONLY output, the SD ring is what rides out a card
@@ -2594,7 +2622,7 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
         floorSize = SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE;
         maxSize = STREAMING_SD_CIRCULAR_MAX;
         granule = 512u;          /* whole sectors, as SD:BUFfer requires */
-    } else if (hasWifi) {        /* WiFi-only (#1714): only the pool bounds it */
+    } else if (hasWifi && !wifiCohRing) {   /* WiFi-only PB (#1714): only the pool bounds it */
         remainderRing = outWifiSize;
         floorSize = STREAMING_WIFI_WIFI_ONLY;
         maxSize = StreamingBufferPool_TotalSize();
@@ -4791,8 +4819,10 @@ void streaming_Task(void) {
          * per site invites the two drifting apart on a later edit. */
         size_t usbCap = Streaming_RingCapacity(
                 StreamingBufferPool_UsbSize(), usbSize);
+        /* #1727: the WiFi ring's real size, which is not its pool slice in
+         * the WiFi-only text layout (coherent ring, 1,400 B slice). */
         size_t wifiCap = Streaming_RingCapacity(
-                StreamingBufferPool_WifiSize(), wifiSize);
+                wifi_tcp_server_WriteBufferSize(), wifiSize);
         size_t sdCap = Streaming_RingCapacity(
                 StreamingBufferPool_SdCircularSize(), sdSize);
         /* The same min taken over ring CAPACITY, which is what decides

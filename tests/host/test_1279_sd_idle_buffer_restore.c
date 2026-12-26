@@ -62,7 +62,17 @@ typedef enum {
     StreamingInterface_UsbAndSd = 3,
 } StreamingInterface;
 
-typedef struct { StreamingInterface ActiveInterface; } StreamingRuntimeConfig;
+typedef enum {                      /* the real values, StreamingRuntimeConfig.h */
+    Streaming_ProtoBuffer = 0,
+    Streaming_Json = 1,
+    Streaming_Csv = 2,
+    Streaming_CsvCompact = 3,
+} StreamingEncoding;
+
+typedef struct {
+    StreamingInterface ActiveInterface;
+    StreamingEncoding Encoding;       /* #1727: the WiFi ring's home keys on it */
+} StreamingRuntimeConfig;
 typedef struct { bool enable; char file[41]; } sd_card_manager_settings_t;
 
 enum { BOARDRUNTIME_STREAMING_CONFIGURATION, BOARDRUNTIME_SD_CARD_SETTINGS };
@@ -112,14 +122,14 @@ static uint32_t prepare_sd_dma(uint32_t sdDmaSize) {
 
 static SdLayout after_stream(StreamingInterface iface, bool sdEnable,
                              const char *file) {
-    uint32_t usb, wifi, sdCirc, sdDma, usbDma, wifiDma, enc;
+    uint32_t usb, wifi, sdCirc, sdDma, usbDma, wifiDma, enc, coh;
     g_sc.ActiveInterface = iface;
     g_sd.enable = sdEnable;
     strncpy(g_sd.file, file, sizeof(g_sd.file) - 1);
     g_sd.file[sizeof(g_sd.file) - 1] = '\0';
     uint32_t poolCount;
     Streaming_ComputeAutoBuffers(&usb, &wifi, &sdCirc, &sdDma, &usbDma,
-                                 &wifiDma, &enc, 0u, &poolCount);
+                                 &wifiDma, &enc, 0u, &poolCount, &coh);
     /* StreamingBufferPool_Partition clamps the SD circular to its floor. */
     if (sdCirc < STREAMING_SD_CIRCULAR_MIN) sdCirc = STREAMING_SD_CIRCULAR_MIN;
     SdLayout l = { sdCirc, prepare_sd_dma(sdDma) };
@@ -213,28 +223,43 @@ TEST(each_buffer_alone_triggers) {
 #define ELEM_16CH 72u
 #define ELEM_16CH_DIO 76u   /* 16 channels + the #1570 digital slot */
 
-typedef struct { uint32_t usb, wifi, sdCirc, sdDma, enc, poolCount; } AutoLayout;
+typedef struct {
+    uint32_t usb, wifi, sdCirc, sdDma, enc, poolCount;
+    uint32_t usbDma, wifiDma, coh;   /* #1727: coh = the coherent WiFi ring */
+} AutoLayout;
 
+/* A stream's layout, as PrepareStreamingBuffers asks for it: the coherent
+ * WiFi ring is allowed (a non-NULL last argument). */
 static AutoLayout auto_layout(StreamingInterface iface, size_t elem) {
-    uint32_t usbDma, wifiDma;
     AutoLayout l;
     g_sc.ActiveInterface = iface;
     g_sd.enable = true;
     strcpy(g_sd.file, "log.bin");
-    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &l.sdDma, &usbDma,
-                                 &wifiDma, &l.enc, elem, &l.poolCount);
+    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &l.sdDma, &l.usbDma,
+                                 &l.wifiDma, &l.enc, elem, &l.poolCount, &l.coh);
     return l;
 }
 
 /* The same, with SD logging off (USB-only, or SD with no file). */
 static AutoLayout auto_layout_nolog(StreamingInterface iface, size_t elem) {
-    uint32_t usbDma, wifiDma;
     AutoLayout l;
     g_sc.ActiveInterface = iface;
     g_sd.enable = false;
     g_sd.file[0] = '\0';
-    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &l.sdDma, &usbDma,
-                                 &wifiDma, &l.enc, elem, &l.poolCount);
+    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &l.sdDma, &l.usbDma,
+                                 &l.wifiDma, &l.enc, elem, &l.poolCount, &l.coh);
+    return l;
+}
+
+/* A link measurement's layout: the coherent WiFi ring is not wanted (NULL). */
+static AutoLayout auto_layout_measure(StreamingInterface iface, size_t elem) {
+    AutoLayout l;
+    g_sc.ActiveInterface = iface;
+    g_sd.enable = true;
+    strcpy(g_sd.file, "log.bin");
+    l.coh = 0u;
+    Streaming_ComputeAutoBuffers(&l.usb, &l.wifi, &l.sdCirc, &l.sdDma, &l.usbDma,
+                                 &l.wifiDma, &l.enc, elem, &l.poolCount, NULL);
     return l;
 }
 
@@ -379,6 +404,82 @@ TEST(wifi_only_without_idle_slots_is_unchanged) {
     /* SYSTem:MEMory:AUTO passes 0: sized for 16 channels, so unchanged. */
     AutoLayout z = auto_layout(StreamingInterface_WiFi, 0u);
     ASSERT_EQ(z.wifi, STREAMING_WIFI_WIFI_ONLY);
+}
+
+/* ---- #1727: the WiFi-only text layout keeps its ring in the coherent pool ---- */
+
+/* The coherent ring takes every byte the three DMA buffers leave: SD and USB
+ * at their minimums, the WINC staging at its largest single transfer, one
+ * alignment per allocation. 126,976 - 512 - 512 - 8,192 - 64 = 117,696, the
+ * figure #1727's design measured on the device. */
+#define COH_RING_BYTES 117696u
+
+TEST(wifi_text_ring_moves_to_the_coherent_pool) {
+    static const StreamingEncoding text[] = {
+        Streaming_Json, Streaming_Csv, Streaming_CsvCompact };
+    static const size_t elems[] = { 8u + 4u * 1u, ELEM_5CH, ELEM_16CH_DIO, 0u };
+    for (size_t i = 0; i < sizeof text / sizeof text[0]; i++) {
+        for (size_t j = 0; j < sizeof elems / sizeof elems[0]; j++) {
+            g_sc.Encoding = text[i];
+            AutoLayout l = auto_layout(StreamingInterface_WiFi, elems[j]);
+            ASSERT_EQ(l.coh, COH_RING_BYTES);
+            ASSERT_EQ(l.wifi, STREAMING_WIFI_MIN);     /* the idle pool slice */
+            ASSERT_EQ(l.wifiDma, WIFI_DMA_COHERENT_RING);
+            ASSERT_EQ(l.sdDma, SD_CARD_MANAGER_MIN_WBUFFER_SIZE);
+            ASSERT_EQ(l.usbDma, USBCDC_DMA_WBUFFER_MIN);
+            ASSERT_EQ(l.poolCount, 0u);                /* slots maximized */
+            /* the four allocations fill the coherent pool exactly */
+            ASSERT_EQ(l.sdDma + l.usbDma + l.wifiDma + l.coh
+                      + 4u * COHERENT_POOL_ALIGNMENT, COHERENT_POOL_DEFAULT_SIZE);
+            ASSERT_EQ(l.coh % COHERENT_POOL_ALIGNMENT, 0u);
+            ASSERT_TRUE(l.coh > STREAMING_WIFI_WIFI_ONLY);
+        }
+    }
+    g_sc.Encoding = Streaming_ProtoBuffer;
+}
+
+TEST(wifi_pb_keeps_the_pool_ring) {
+    g_sc.Encoding = Streaming_ProtoBuffer;
+    AutoLayout l = auto_layout(StreamingInterface_WiFi, ELEM_5CH);
+    ASSERT_EQ(l.coh, 0u);
+    ASSERT_EQ(l.wifi, 144812u);                       /* #1714's ring, as above */
+    ASSERT_EQ(l.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
+    /* the old three-way coherent split, WiFi taking all of it */
+    ASSERT_EQ(l.sdDma + l.usbDma + l.wifiDma + 3u * COHERENT_POOL_ALIGNMENT,
+              COHERENT_POOL_DEFAULT_SIZE);
+}
+
+TEST(a_link_measurement_keeps_the_pool_ring_for_text_too) {
+    /* NULL last argument (PREP_LAYOUT_MEASURE): #1714's layout, whatever the
+     * encoding, so the finder and THRoughput measure what they did before. */
+    g_sc.Encoding = Streaming_Csv;
+    AutoLayout m = auto_layout_measure(StreamingInterface_WiFi, ELEM_5CH);
+    g_sc.Encoding = Streaming_ProtoBuffer;
+    AutoLayout p = auto_layout(StreamingInterface_WiFi, ELEM_5CH);
+    ASSERT_EQ(m.coh, 0u);
+    ASSERT_EQ(m.wifi, p.wifi);
+    ASSERT_EQ(m.wifiDma, p.wifiDma);
+    ASSERT_EQ(m.poolCount, p.poolCount);
+}
+
+TEST(text_encoding_changes_no_other_layout) {
+    static const StreamingInterface ifaces[] = {
+        StreamingInterface_USB, StreamingInterface_SD, StreamingInterface_UsbAndSd };
+    for (size_t i = 0; i < sizeof ifaces / sizeof ifaces[0]; i++) {
+        g_sc.Encoding = Streaming_ProtoBuffer;
+        AutoLayout p = auto_layout(ifaces[i], ELEM_5CH);
+        g_sc.Encoding = Streaming_Csv;
+        AutoLayout c = auto_layout(ifaces[i], ELEM_5CH);
+        ASSERT_EQ(c.coh, 0u);
+        ASSERT_EQ(c.usb, p.usb);
+        ASSERT_EQ(c.wifi, p.wifi);
+        ASSERT_EQ(c.sdCirc, p.sdCirc);
+        ASSERT_EQ(c.sdDma, p.sdDma);
+        ASSERT_EQ(c.usbDma, p.usbDma);
+        ASSERT_EQ(c.wifiDma, p.wifiDma);
+        ASSERT_EQ(c.poolCount, p.poolCount);
+    }
+    g_sc.Encoding = Streaming_ProtoBuffer;
 }
 
 TEST(usb_only_is_unchanged) {
@@ -535,6 +636,10 @@ TEST(ring_size_rounds_to_sectors_and_clamps) {
 int main(void) {
     printf("test_1279_sd_idle_buffer_restore\n");
     RUN(boot_layout_needs_no_restore);
+    RUN(wifi_text_ring_moves_to_the_coherent_pool);
+    RUN(wifi_pb_keeps_the_pool_ring);
+    RUN(a_link_measurement_keeps_the_pool_ring_for_text_too);
+    RUN(text_encoding_changes_no_other_layout);
     RUN(wifi_stream_leaves_small_sd_buffers_and_restore_is_due);
     RUN(usb_only_stream_leaves_small_sd_buffers_and_restore_is_due);
     RUN(sd_interface_with_sd_disabled_is_due);

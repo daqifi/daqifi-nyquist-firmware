@@ -919,6 +919,13 @@ uint32_t wifi_tcp_server_PendingWriteBytes(void) {
     return n;
 }
 
+uint32_t wifi_tcp_server_WriteBufferSize(void) {
+    /* Lock-free: an aligned 32-bit load (atomic on PIC32MZ). The size changes
+     * only in wifi_tcp_server_SetWriteBuffer, which runs under the stream
+     * config claim, so no stream reads it mid-change. */
+    return (gpServerData != NULL) ? gpServerData->client.wCirbuf.buf_size : 0u;
+}
+
 const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize) {
     if (gpServerData == NULL || gpServerData->client.wMutex == NULL) {
         if (pSize != NULL) *pSize = 0u;

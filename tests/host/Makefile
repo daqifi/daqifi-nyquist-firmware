@@ -1248,11 +1248,12 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
                    $(SDIDLE1279_USB_HDR) $(SDIDLE1279_STREAM_HDR) \
                    $(FW_UTIL)/StreamingBufferPool.h $(FW_UTIL)/CoherentPool.h \
                    $(SDIDLE1279_POOL_SRC) $(SDIDLE1279_AIN_HDR) $(RECIPES)
+	@# #1727: 300, not 200 -- Streaming_ComputeAutoBuffers is 214 lines with the coherent WiFi ring.
 	@splice() { \
 	   sed -n "/^$$2(/,/^}/p" "$$1" | tr -d '\r' > "$$3"; \
 	   lines=`wc -l < "$$3" | tr -d ' '`; \
 	   last=`tail -1 "$$3" | tr -d '[:space:]'`; \
-	   test "$$lines" -ge 4 && test "$$lines" -le 200 && test "$$last" = "}" \
+	   test "$$lines" -ge 4 && test "$$lines" -le 300 && test "$$last" = "}" \
 	   || { echo "ERROR: #1279 -- could not splice '$$2' out of $$1:"; \
 	        echo "       got $$lines line(s) ending in '$$last'. 0 lines means it"; \
 	        echo "       is absent or its signature left column 0 -- on a tree"; \
@@ -1264,7 +1265,7 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 	 splice $(SCPISD_START_SRC) "static bool SdIdleRestoreDue" $(SDIDLE1279_DUE) || exit 1
 	@{ grep -hE '^#define (SD_CARD_MANAGER_CONF_WBUFFER_SIZE|SD_CARD_MANAGER_MIN_WBUFFER_SIZE|SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE)[[:space:]]' $(SDIDLE1279_SD_HDR); \
 	   grep -hE '^#define USBCDC_DMA_WBUFFER_MIN[[:space:]]' $(SDIDLE1279_USB_HDR); \
-	   grep -hE '^#define WIFI_DMA_MIN[[:space:]]' $(SDIDLE1279_STREAM_HDR); \
+	   grep -hE '^#define (WIFI_DMA_MIN|WIFI_DMA_COHERENT_RING)[[:space:]]' $(SDIDLE1279_STREAM_HDR); \
 	   grep -hE '^#define STATIC_POOL_SIZE[[:space:]]' $(SDIDLE1279_POOL_SRC); \
 	   grep -hE '^#define DEFAULT_AIN_SAMPLE_COUNT[[:space:]]' $(SDIDLE1279_AIN_HDR); } \
 	   | tr -d '\r' | sed 's://.*$$::' > $(SDIDLE1279_DEFS)
@@ -1275,8 +1276,8 @@ $(SDIDLE1279_BIN): test_1279_sd_idle_buffer_restore.c test_framework.h \
 	 test "$$n" = 2 || { echo "ERROR: #1727 -- spliced $$n of 2 pieces into gen_1279_slot.h."; \
 	                    rm -f gen_1279_slot.h; exit 1; }
 	@n=`grep -c '^#define' $(SDIDLE1279_DEFS)`; \
-	 if [ "$$n" -ne 7 ]; then \
-	   echo "ERROR: #1279 -- expected 7 #defines in $(SDIDLE1279_DEFS), got $$n."; \
+	 if [ "$$n" -ne 8 ]; then \
+	   echo "ERROR: #1279 -- expected 8 #defines in $(SDIDLE1279_DEFS), got $$n."; \
 	   rm -f $(SDIDLE1279_DEFS); exit 1; \
 	 fi
 	@python3 check_1279_sd_idle_restore.py --self-test >/dev/null \

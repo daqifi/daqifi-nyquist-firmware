@@ -36,6 +36,11 @@ extern "C" {
 // WiFi SPI DMA staging buffer limits
 #define WIFI_DMA_MAX  (32U * 1024U)  // 32KB max (benchmarked: fixes CSV 8ch/16ch drops)
 #define WIFI_DMA_MIN  (2U * 1024U)   // 2KB min (enough for WINC1500 control plane)
+/* #1727: the WINC SPI staging size in the WiFi-only text layout, whose ring
+ * takes the rest of the coherent pool. Every bulk WINC transfer is chunked at
+ * DATA_PKT_SZ (DATA_PKT_SZ_8K, nmspi.c spi_data_read/spi_data_write), so no
+ * single SPI transfer is larger. */
+#define WIFI_DMA_COHERENT_RING  (8U * 1024U)
 
 // Benchmark mode levels (extensible — add new values for future modes)
 #define BENCHMARK_OFF      0   // Normal: freq cap active, real ADC
@@ -1845,12 +1850,23 @@ bool Streaming_TasksAreQuiescent(void);
  *                             (SD-only, USB+SD, WiFi-only) asks for exactly the
  *                             queue's boot depth so no queue grow is attempted
  *                             (#1631, #1714)
+ * @param[out] outWifiCohRing  #1727: bytes of the coherent pool the WiFi ring
+ *                             takes, 0 = the ring stays in the streaming pool.
+ *                             Non-zero only in the WiFi-only layout with a text
+ *                             encoding (JSON, CSV, CsvCompact), where each
+ *                             encoded sample outweighs its sample slot: the
+ *                             WINC staging shrinks to WIFI_DMA_COHERENT_RING,
+ *                             the ring takes the rest of the coherent pool, its
+ *                             streaming-pool slice drops to STREAMING_WIFI_MIN
+ *                             and the pool becomes sample slots (maximized).
+ *                             NULL = that layout is not wanted (a link
+ *                             measurement keeps #1714's pool ring).
  */
 void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
                                    uint32_t* outSdSize, uint32_t* outSdDmaSize,
                                    uint32_t* outUsbDmaSize, uint32_t* outWifiDmaSize,
                                    uint32_t* outEncoderSize, size_t sampleElemSize,
-                                   uint32_t* outSampleCount);
+                                   uint32_t* outSampleCount, uint32_t* outWifiCohRing);
 
 /**
  * #1631/#1714: size of the ring that takes an auto layout's idle pool: the

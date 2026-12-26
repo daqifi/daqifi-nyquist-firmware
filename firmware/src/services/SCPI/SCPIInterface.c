@@ -6017,6 +6017,10 @@ _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_
  *   SD_write   sd_card_manager_DmaSwapAcquire (state IDLE/INIT, mode NONE,
  *                                              no task mid-copy)
  *   WiFi_SPI   WDRV_WINC_SPI_IdleForSwap      (busy flags, r3)
+ *   WiFi_ring  no DMA owner: a CPU-only ring (#1727), carved here when
+ *              wifiRingSize != 0 and installed by the caller; a ring left
+ *              from the last session was moved out before this runs
+ *              (SCPI_EvacuateWifiRingFromCoherent)
  * Each Acquire's header comment carries its proof that nothing can START a
  * transfer from the old region once the scheduler is suspended.
  *
@@ -6032,10 +6036,13 @@ _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_
  * with NOTHING changed if an owner stays busy for 1 s or the layout does not
  * fit. */
 static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
-                                        uint32_t wifiDmaSize, bool keepQueuedOutput) {
+                                        uint32_t wifiDmaSize, uint32_t wifiRingSize,
+                                        uint8_t** pWifiRing, bool keepQueuedOutput) {
     enum { BUSY_USB = 1u, BUSY_SD = 2u, BUSY_WINC = 4u };
-    if ((uint64_t)sdDmaSize + usbDmaSize + wifiDmaSize + 3u * COHERENT_POOL_ALIGNMENT
-            > CoherentPool_TotalSize()) {
+    *pWifiRing = NULL;
+    uint32_t allocs = (wifiRingSize != 0u) ? 4u : 3u;   /* one alignment each */
+    if ((uint64_t)sdDmaSize + usbDmaSize + wifiDmaSize + wifiRingSize
+            + allocs * COHERENT_POOL_ALIGNMENT > CoherentPool_TotalSize()) {
         return false;
     }
     uint32_t discarded = 0u;
@@ -6052,6 +6059,12 @@ static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
             uint8_t *sdDmaBuf   = CoherentPool_Alloc("SD_write", sdDmaSize);
             uint8_t *usbDmaBuf  = CoherentPool_Alloc("USB_write", usbDmaSize);
             uint8_t *wifiDmaBuf = CoherentPool_Alloc("WiFi_SPI", wifiDmaSize);
+            /* #1727: CPU-only, so no owner to acquire. The ring is installed
+             * by the caller after the re-carve, and the old one was moved
+             * out of this pool before the reset (SCPI_EvacuateWifiRingFromCoherent). */
+            if (wifiRingSize != 0u) {
+                *pWifiRing = CoherentPool_Alloc("WiFi_ring", wifiRingSize);
+            }
             sd_card_manager_DmaSwapCommitAndRelease(sdDmaBuf, sdDmaSize);
             UsbCdc_DmaSwapCommitAndRelease(usbDmaBuf, usbDmaSize);
             WDRV_WINC_SPI_SetBuffer(wifiDmaBuf, wifiDmaSize);
@@ -9606,8 +9619,10 @@ static scpi_result_t SCPI_SetMemWifiBuf(scpi_t * context) {
 }
 
 static scpi_result_t SCPI_GetMemWifiBuf(scpi_t * context) {
-    // #494: see SCPI_GetMemSdBuf.
-    SCPI_ResultInt32(context, (int32_t)StreamingBufferPool_WifiSize());
+    // #494: see SCPI_GetMemSdBuf. #1727: the ring's real size. In the
+    // WiFi-only text layout the ring is in the coherent pool and the pool's
+    // WiFi slice (StreamingBufferPool_WifiSize) is an idle 1,400 B.
+    SCPI_ResultInt32(context, (int32_t)wifi_tcp_server_WriteBufferSize());
     return SCPI_RES_OK;
 }
 
@@ -9769,6 +9784,14 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
      * #828 convention: existing keys keep their name, value and order. */
     scpi_printf(context, "StreamingPoolTotal=%u\r\n",
                 (unsigned)StreamingBufferPool_TotalSize());
+    /* #1727: where the WiFi TCP write ring lives and how big it is. The
+     * WiFi-only text layout puts it in the coherent pool (1), every other
+     * layout in the streaming pool (0). Appended per the #828 convention. */
+    uint32_t wifiRingBytes = 0u;
+    const uint8_t* wifiRing = wifi_tcp_server_WriteBufferRegion(&wifiRingBytes);
+    scpi_printf(context, "WifiRingBytes=%u\r\n", (unsigned)wifiRingBytes);
+    scpi_printf(context, "WifiRingCoherent=%u\r\n",
+                CoherentPool_Contains(wifiRing, wifiRingBytes) ? 1u : 0u);
     return SCPI_RES_OK;
 }
 
@@ -9791,6 +9814,7 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     const bool idleLayout = (layout == PREP_LAYOUT_IDLE);
     uint32_t usbSize, wifiSize, sdCircSize;
     uint32_t sdDmaSize, usbDmaSize, wifiDmaSize, encSize;
+    uint32_t wifiCohRing = 0u;   /* #1727: 0 = the WiFi ring stays in the streaming pool */
 
     /* #703: this function re-partitions the streaming pool and pointer-swaps the
      * SD circular buffer. An in-flight async SD read/CRC/LIST op streams into
@@ -9836,9 +9860,12 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * a stream. */
     if (isAutoMode && !idleLayout) {
         uint32_t autoPoolCount = 0u;
+        /* #1727: only a stream gets the coherent WiFi ring; a link
+         * measurement keeps #1714's pool ring (the clamp below). */
         Streaming_ComputeAutoBuffers(&usbSize, &wifiSize, &sdCircSize,
                                      &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize,
-                                     sampleElemSize, &autoPoolCount);
+                                     sampleElemSize, &autoPoolCount,
+                                     (layout == PREP_LAYOUT_STREAM) ? &wifiCohRing : NULL);
         if (autoPoolCount != 0u) {
             poolCount = autoPoolCount;   /* #1631: SD-only carves exactly the queue */
         }
@@ -9970,20 +9997,27 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     if (sdDmaSize   < SD_CARD_MANAGER_MIN_WBUFFER_SIZE) sdDmaSize   = SD_CARD_MANAGER_MIN_WBUFFER_SIZE;
     if (usbDmaSize  < USBCDC_DMA_WBUFFER_MIN)           usbDmaSize  = USBCDC_DMA_WBUFFER_MIN;
     if (wifiDmaSize < WIFI_DMA_MIN)                     wifiDmaSize = WIFI_DMA_MIN;
-    uint32_t totalDma = sdDmaSize + usbDmaSize + wifiDmaSize + 3 * COHERENT_POOL_ALIGNMENT;
+    uint32_t totalDma = sdDmaSize + usbDmaSize + wifiDmaSize + wifiCohRing
+                        + ((wifiCohRing != 0u) ? 4u : 3u) * COHERENT_POOL_ALIGNMENT;
     if (totalDma > CoherentPool_TotalSize()) {
         sdDmaSize = SD_CARD_MANAGER_MIN_WBUFFER_SIZE;
         usbDmaSize = USBCDC_DMA_WBUFFER_MIN;
         wifiDmaSize = WIFI_DMA_MIN;
+        if (wifiCohRing != 0u) {          /* #1727: back to the pool ring */
+            wifiCohRing = 0u;
+            wifiSize = STREAMING_WIFI_WIFI_ONLY;
+        }
     }
     /* #1279 r3: swap the coherent DMA buffers BEFORE the re-carve, so every
      * refusal up to and including this one leaves the device as it was --
      * except the WiFi ring, which #1727 must move out of the coherent pool
      * first (SCPI_EvacuateWifiRingFromCoherent: an idle 1,400 B ring at
      * worst). */
+    uint8_t* wifiCohBuf = NULL;
     if (!SCPI_EvacuateWifiRingFromCoherent() ||
         !SCPI_QuiesceSdForDmaResize() ||
-        !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize, idleLayout)) {
+        !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize,
+                                     wifiCohRing, &wifiCohBuf, idleLayout)) {
         sd_card_manager_UnlockBuffer();
         return false;
     }
@@ -10012,9 +10046,17 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     // until the WiFi swap re-queues it. No return may come between the two.
     // No abort path needs undoing: every one is above, before anything in the
     // rings moved.
+    //
+    // #1727: in the WiFi-only text layout the ring is the coherent WiFi_ring
+    // just carved, and the pool's WiFi slice (STREAMING_WIFI_MIN) is idle --
+    // it is where the next prepare moves the ring before its reset.
     wifi_tcp_server_BeginWriteBufferSwap();
     UsbCdc_SetWriteBuffer(usbBuf, usbLen);
-    wifi_tcp_server_SetWriteBuffer(wifiBuf, wifiLen);
+    if (wifiCohBuf != NULL) {
+        wifi_tcp_server_SetWriteBuffer(wifiCohBuf, wifiCohRing);
+    } else {
+        wifi_tcp_server_SetWriteBuffer(wifiBuf, wifiLen);
+    }
     Streaming_SetEncoderBuffer(encBuf, encLen);
     sd_card_manager_SetCircularBuffer(sdCircBuf, sdCircLen);
     /* #703: swap complete — release the SD buffer lock. Any SD op that armed

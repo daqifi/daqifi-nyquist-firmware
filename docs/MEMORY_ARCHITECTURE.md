@@ -169,6 +169,27 @@ at 16) nothing is idle, and the layout is the one before the rule. USB-only is
 unchanged. A larger WiFi ring also holds more data ahead of a SCPI reply while
 the link is paused, so a reply sent then waits longer.
 
+The WiFi-only column applies to **protobuf** since #1727. **WiFi-only with a
+text encoding (JSON, CSV, CsvCompact) keeps its ring in the coherent pool.**
+Those are the encodings whose encoded sample outweighs its sample slot, so
+pool bytes buy more time as slots than as ring. In that layout:
+- the WINC SPI staging drops to 8,192 B (`WIFI_DMA_COHERENT_RING`, the
+  `DATA_PKT_SZ` ceiling of every bulk WINC transfer);
+- SD and USB DMA stay at 512 B each;
+- the ring, the coherent `WiFi_ring` partition, takes the rest: 117,696 B;
+- the streaming pool's WiFi slice drops to an idle 1,400 B
+  (`STREAMING_WIFI_MIN`);
+- the pool is maximized as sample slots (up to `MAX_AIN_SAMPLE_COUNT`).
+
+The ring is uncached (KSEG1) and CPU-only. Every prepare first moves a
+coherent ring back to its 1,400 B pool slice before it resets the coherent
+pool (`SCPI_EvacuateWifiRingFromCoherent`). A refused START can therefore
+leave an idle 1,400 B ring, the size it has during any USB stream.
+Link measurements (`SYST:STR:THRoughput`, the WiFi rate finder) and static
+`SYSTem:MEMory:*` layouts keep the pool ring. `SYSTem:MEMory:FREE?` reports
+`WifiRingBytes` and `WifiRingCoherent`, and `SYSTem:MEMory:WIFI:BUFfer?`
+reports the live ring's size wherever it lives.
+
 A static `SYSTem:MEMory:SD:BUFfer 131072` leaves room only for small other
 rings: with the default USB (16,384) and WiFi (14,000) rings it carves about
 274 slots at 16 channels, and with a USB ring above about 36 KB (or a WiFi ring above about 34 KB) the total
@@ -204,6 +225,8 @@ All USB, WiFi, **SD**, encoder, and sample pool memory comes from the unified St
 | `SamplePoolBytes` | Sample pool data memory (count × per-channel-count stride) |
 | `SampleNextFreeBytes` | Free-list array memory (count × 2) |
 | `SampleQueueBytes` | Sample queue item storage in the Streaming Buffer Pool: count × 2 (#1727). Before #1727 it was a heap estimate, count × 4 + 80 |
+| `WifiRingBytes` | The WiFi TCP write ring's size, wherever it lives (#1727) |
+| `WifiRingCoherent` | `1` when that ring is in the coherent pool (the WiFi-only text layout), `0` when it is in the Streaming Buffer Pool (#1727) |
 
 **Auto-balance** (`Streaming_ComputeAutoBuffers()`): active interfaces get compile-time circular-buffer defaults (USB=64KB, WiFi=96KB — `STREAMING_WIFI_WIFI_ONLY`, #497 — SD=32KB), inactive get minimums, except that the SD ring (SD-only, USB+SD) and the WiFi ring (WiFi-only) take the pool left after exactly the boot queue's slots, with those defaults as floors (#1631, #1641 (i), #1714; see above); encoder is 16KB when SD is active (larger writes reduce SPI overhead), 8KB otherwise; the three coherent-pool DMA buffers (SD write, USB write, WiFi SPI staging) split the 124KB coherent pool by weighted shares (SD=5, USB=3, WiFi=2 — single-active gets everything); the sample pool gets whatever stream-pool space remains. When all `MemoryConfig` fields are zero (boot default), this runs automatically at each `StartStreamData`; setting any field non-zero disables auto mode for all fields. The `SYST:MEM:AUTO` response reports the computed `SdDma=`, `UsbDma=`, `WifiDma=`, `Encoder=` sizes.
 

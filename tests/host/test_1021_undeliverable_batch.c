@@ -106,7 +106,7 @@ static size_t Streaming_UsbWrite(const char *b, size_t n)          { return put(
 static size_t wifi_manager_WriteToBuffer(const char *b, size_t n)  { return put(&gWifi, b, n); }
 static size_t sd_card_manager_WriteToBuffer(const char *b, size_t n) { return put(&gSd, b, n); }
 static uint32_t StreamingBufferPool_UsbSize(void)        { return gUsb.pool; }
-static uint32_t StreamingBufferPool_WifiSize(void)       { return gWifi.pool; }
+static uint32_t wifi_tcp_server_WriteBufferSize(void)    { return gWifi.pool; }  /* #1727: the live ring's size */
 static uint32_t StreamingBufferPool_SdCircularSize(void) { return gSd.pool; }
 
 /* ---- the encoders: the next message, cut to the room it is offered -------- */

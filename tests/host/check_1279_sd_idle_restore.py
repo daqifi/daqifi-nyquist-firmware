@@ -265,7 +265,8 @@ def check(sd_src, iface_src, usb_src=None, wifi_src=None):
     # may remain in PrepareStreamingBuffers: a check-then-act across the
     # wifi_tcp_server_SetWriteBuffer yield is the defect.
     swap = once(p, r"\bSCPI_SwapCoherentDmaBuffers\(sdDmaSize,usbDmaSize,"
-                   r"wifiDmaSize,idleLayout\)", "prepare: the one-step DMA swap")
+                   r"wifiDmaSize,wifiCohRing,&wifiCohBuf,idleLayout\)",
+                "prepare: the one-step DMA swap")
     if not lock < swap < carve:
         raise AssertionError("prepare: the DMA swap must follow the SD buffer "
                              "lock and precede the re-carve")
@@ -436,9 +437,10 @@ def self_test():
             "                                     sd_card_manager_GetWriteBufferSize(),\n"
             "                                     mc->sdCircularBufSize);\n", "", 1)),
         "prepare installs the DMA buffers itself": (sd, iface.replace(
-            "!SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize, idleLayout)",
+            "!SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize,\n"
+            "                                     wifiCohRing, &wifiCohBuf, idleLayout)",
             "!(CoherentPool_Reset(), SCPI_SwapCoherentDmaBuffers(sdDmaSize, "
-            "usbDmaSize, wifiDmaSize, idleLayout))", 1)),
+            "usbDmaSize, wifiDmaSize, wifiCohRing, &wifiCohBuf, idleLayout))", 1)),
         "swap never checks the USB owner": (sd, iface.replace(
             "        bool usbHeld = UsbCdc_DmaSwapAcquire(keepQueuedOutput, &discarded);",
             "        bool usbHeld = true; (void)discarded;", 1)),
