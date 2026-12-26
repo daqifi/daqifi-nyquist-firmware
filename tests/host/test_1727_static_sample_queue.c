@@ -53,6 +53,9 @@ static uint32_t poolCapacity = 0;
 static size_t poolElementStride = 0;
 #include "gen_1727_idx.h"
 
+/* The REAL link-measurement depth cap and its layout enum (fw#1741 r1). */
+#include "gen_1727_measure.h"
+
 typedef struct { uintptr_t lo, hi; const char* name; } Region;
 
 static int check_partition(uint32_t usb, uint32_t wifi, uint32_t enc, uint32_t sd,
@@ -165,10 +168,41 @@ TEST(the_moved_heap_bytes_are_in_the_pool)
               AInSampleList_ElementSize(5) + 4u);
 }
 
+TEST(a_link_measurement_keeps_the_boot_queue_depth)
+{
+    /* fw#1741 r1: before the static queue, a measurement's maximized carve was
+     * clamped to the 1100-slot boot queue (the heap could not grow it), and
+     * the finder's 95%-of-capacity trip is calibrated to that depth. */
+    ASSERT_EQ(PrepMeasurePoolCount(PREP_LAYOUT_MEASURE, 0u), DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_EQ(PrepMeasurePoolCount(PREP_LAYOUT_MEASURE, 5000u), DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_EQ(PrepMeasurePoolCount(PREP_LAYOUT_MEASURE, DEFAULT_AIN_SAMPLE_COUNT),
+              DEFAULT_AIN_SAMPLE_COUNT);
+    ASSERT_EQ(PrepMeasurePoolCount(PREP_LAYOUT_MEASURE, 800u), 800u);
+    /* Streams and the idle layout are untouched. */
+    ASSERT_EQ(PrepMeasurePoolCount(PREP_LAYOUT_STREAM, 0u), 0u);
+    ASSERT_EQ(PrepMeasurePoolCount(PREP_LAYOUT_STREAM, 5000u), 5000u);
+    ASSERT_EQ(PrepMeasurePoolCount(PREP_LAYOUT_IDLE, 0u), 0u);
+
+    /* The cap matters: a 1-channel WiFi-only measurement layout's remainder
+     * holds several times 1100 slots when maximized ... */
+    StreamingBufferPool_Init(STREAMING_USB_DEFAULT, STREAMING_WIFI_MIN,
+                             ENCODER_BUFFER_DEFAULT, STREAMING_SD_CIRCULAR_MIN,
+                             DEFAULT_AIN_SAMPLE_COUNT);
+    check_partition(STREAMING_USB_MIN, STREAMING_WIFI_WIFI_ONLY, ENCODER_BUFFER_DEFAULT,
+                    STREAMING_SD_CIRCULAR_MIN, 0u, 1, true);
+    ASSERT_TRUE(StreamingBufferPool_SampleCount() > 4u * DEFAULT_AIN_SAMPLE_COUNT);
+    /* ... and carves exactly the boot depth with the cap. */
+    check_partition(STREAMING_USB_MIN, STREAMING_WIFI_WIFI_ONLY, ENCODER_BUFFER_DEFAULT,
+                    STREAMING_SD_CIRCULAR_MIN,
+                    PrepMeasurePoolCount(PREP_LAYOUT_MEASURE, 0u), 1, false);
+    ASSERT_EQ(StreamingBufferPool_SampleCount(), DEFAULT_AIN_SAMPLE_COUNT);
+}
+
 int main(void)
 {
     RUN(boot_partition_carves_the_queue);
     RUN(repartitions_keep_every_region_disjoint);
     RUN(the_moved_heap_bytes_are_in_the_pool);
+    RUN(a_link_measurement_keeps_the_boot_queue_depth);
     return TEST_SUMMARY();
 }

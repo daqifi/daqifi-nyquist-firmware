@@ -186,7 +186,10 @@ coherent ring back to its 1,400 B pool slice before it resets the coherent
 pool (`SCPI_EvacuateWifiRingFromCoherent`). A refused START can therefore
 leave an idle 1,400 B ring, the size it has during any USB stream.
 Link measurements (`SYST:STR:THRoughput`, the WiFi rate finder) and static
-`SYSTem:MEMory:*` layouts keep the pool ring. `SYSTem:MEMory:FREE?` reports
+`SYSTem:MEMory:*` layouts keep the pool ring. A link measurement also keeps at
+most `DEFAULT_AIN_SAMPLE_COUNT` (1,100) sample slots (`PrepMeasurePoolCount`).
+That is the depth its 95%-of-capacity trip was calibrated against: before the
+static queue, the heap could never grow the boot queue past it. `SYSTem:MEMory:FREE?` reports
 `WifiRingBytes` and `WifiRingCoherent`, and `SYSTem:MEMory:WIFI:BUFfer?`
 reports the live ring's size wherever it lives.
 

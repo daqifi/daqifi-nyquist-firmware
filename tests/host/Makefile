@@ -1158,10 +1158,11 @@ STATICQ1727_BIN := run_1727_static_queue_tests
 STATICQ1727_POOL := ../../firmware/src/Util/StreamingBufferPool.c
 STATICQ1727_AINH := ../../firmware/src/state/data/AInSample.h
 STATICQ1727_AINC := ../../firmware/src/state/data/AInSample.c
+STATICQ1727_SCPI := ../../firmware/src/services/SCPI/SCPIInterface.c
 
 $(STATICQ1727_BIN): test_1727_static_sample_queue.c test_framework.h \
                     $(STATICQ1727_POOL) $(FW_UTIL)/StreamingBufferPool.h \
-                    $(STATICQ1727_AINH) $(STATICQ1727_AINC) $(RECIPES)
+                    $(STATICQ1727_AINH) $(STATICQ1727_AINC) $(STATICQ1727_SCPI) $(RECIPES)
 	@tr -d '\r' < $(STATICQ1727_POOL) \
 	   | grep -vE '^#include "(Logger\.h|state/data/AInSample\.h)"' > gen_1727_pool.c
 	@n=`tr -d '\r' < $(STATICQ1727_POOL) | grep -cE '^#include "(Logger\.h|state/data/AInSample\.h)"'`; \
@@ -1178,6 +1179,14 @@ $(STATICQ1727_BIN): test_1727_static_sample_queue.c test_framework.h \
 	@n=`grep -c '^}' gen_1727_idx.h`; \
 	 test "$$n" = 2 || { echo "ERROR: #1727 -- spliced $$n of 2 index conversions from $(STATICQ1727_AINC)."; \
 	                    rm -f gen_1727_idx.h; exit 1; }
+	@# fw#1741 r1: the link-measurement queue-depth cap and the layout enum it
+	@# reads, spliced from SCPIInterface.c.
+	@{ echo 'typedef enum {'; \
+	   tr -d '\r' < $(STATICQ1727_SCPI) | sed -n '/^[[:space:]]*PREP_LAYOUT_STREAM = 0,/,/^} PrepLayout;/p'; \
+	   tr -d '\r' < $(STATICQ1727_SCPI) | sed -n '/^static uint32_t PrepMeasurePoolCount(/,/^}/p'; } > gen_1727_measure.h
+	@n=`grep -cE '^} PrepLayout;|^}$$' gen_1727_measure.h`; \
+	 test "$$n" = 2 || { echo "ERROR: #1727 -- spliced $$n of 2 pieces (PrepLayout, PrepMeasurePoolCount) from $(STATICQ1727_SCPI)."; \
+	                    rm -f gen_1727_measure.h; exit 1; }
 	$(CC) $(CFLAGS) -I../../firmware/src/Util -o $(STATICQ1727_BIN) test_1727_static_sample_queue.c
 
 # #1353: SYSTem:POWer:STATe passes the mid-stream gate only with the value 0.

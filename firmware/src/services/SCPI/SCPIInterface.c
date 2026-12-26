@@ -9795,6 +9795,23 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
     return SCPI_RES_OK;
 }
 
+/* #1727 (fw#1741 r1): a link measurement keeps the queue depth it had before
+ * the static queue. The finder and THRoughput trip at 95% of
+ * AInSampleList_PoolCapacity(), so their verdict is calibrated to the depth.
+ * Before #1727 a larger carve was clamped to the boot queue
+ * (DEFAULT_AIN_SAMPLE_COUNT) whenever the heap could not grow it, which a
+ * maximized measurement carve never could. Every carved slot is usable now, so
+ * without this cap a 1-channel run is ~4.6x deeper and an over-rate step would
+ * score clean -- the #1714 ring pin, for slots. Both modes: a manual count
+ * above the boot queue was clamped too. 0 means "as many as fit". */
+static uint32_t PrepMeasurePoolCount(PrepLayout layout, uint32_t poolCount) {
+    if (layout == PREP_LAYOUT_MEASURE &&
+        (poolCount == 0u || poolCount > DEFAULT_AIN_SAMPLE_COUNT)) {
+        return DEFAULT_AIN_SAMPLE_COUNT;
+    }
+    return poolCount;
+}
+
 // #520: shared streaming-buffer prepare — auto-balance partition of the
 // unified pool + DMA coherent-pool re-alloc + sample-pool init.  Mirrors the
 // setup SCPI_StartStreaming/SCPI_MemAutoBalance do; factored out so the WiFi
@@ -9891,6 +9908,8 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
         wifiDmaSize = WIFI_DMA_MAX;
         encSize    = mc->encoderBufSize ? mc->encoderBufSize : ENCODER_BUFFER_DEFAULT;
     }
+
+    poolCount = PrepMeasurePoolCount(layout, poolCount);   /* #1727 (fw#1741 r1) */
 
     // Wait for any in-flight USB DMA write before swapping buffers; ABORT on
     // timeout rather than proceeding (#486) — swapping the write buffer while
