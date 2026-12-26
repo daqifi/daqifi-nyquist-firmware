@@ -74,6 +74,8 @@ Include `old_hv2_bootld.ld` linker script in Project Properties, then flash boot
 
 Zero-leak ceilings measured with FastReader (1ms host polling), fullscale test pattern:
 
+> **WiFi and SD figures: do not quote ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)).** The WiFi CSV and JSON figures lost samples in longer runs: on released v3.10.0, even CSV with 1 channel at the cap lost samples in 120 s runs. Do not quote them; see #1640. The table's WiFi CSV 1 ch figure (5 kHz) is also above today's cap of 4,675 Hz, so `SYSTem:STReam:START` refuses it. The SD figures were read without confirming that the file had finished closing ([daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231)).
+
 > **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
 
 | Config | USB | SD | WiFi |
