@@ -29,6 +29,7 @@
 #include <stddef.h>
 #include <math.h>
 #include <float.h>
+#include <string.h>
 
 /* Highest precision this formatter is allowed to handle.
  *
@@ -84,6 +85,41 @@ _Static_assert(FIXEDFMT_MAX_PRECISION >= 1u,
                "precision 0 is the caller's integer fast path; the table and "
                "the divisor index (precision - 1) assume at least 1");
 
+/* #1748: largest odd significand m for which m * 5^p < 2^53, i.e.
+ * floor(2^53 / 5^p). Indexed by precision, sized by the initializer like
+ * kFixedFmtPow10 and pinned against it below; tests/host checks each entry. */
+static const uint64_t kFixedFmtExactOddMax[] = {
+    9007199254740992ull, 1801439850948198ull, 360287970189639ull,
+    72057594037927ull, 14411518807585ull, 2882303761517ull,
+    576460752303ull, 115292150460ull, 23058430092ull, 4611686018ull,
+    922337203ull
+};
+_Static_assert(sizeof(kFixedFmtExactOddMax) == sizeof(kFixedFmtPow10),
+               "kFixedFmtExactOddMax needs one entry per kFixedFmtPow10 entry");
+
+/**
+ * @brief True if v * 10^precision is EXACT in double arithmetic (#1748).
+ *
+ * v = m * 2^e with m odd, so v * 10^p = (m * 5^p) * 2^(e + p): exact when
+ * m * 5^p fits the 53-bit significand. Then the rounded product IS the true
+ * scaled value, and an exact tie in it is a true tie, which nearbyint rounds
+ * half-to-even exactly as a correctly rounded printf does. No division: one
+ * count of trailing zero bits and one compare against a table.
+ */
+static inline bool fixedfmt_product_is_exact(double v, unsigned precision) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    uint64_t m = bits & ((1ull << 52) - 1u);
+    if (((bits >> 52) & 0x7FFu) != 0u) {
+        m |= (1ull << 52);              /* normal: implicit leading 1 */
+    }
+    if (m == 0u) {
+        return true;                    /* +/-0 */
+    }
+    m >>= __builtin_ctzll(m);           /* odd part of the significand */
+    return m <= kFixedFmtExactOddMax[precision];
+}
+
 static inline bool fixedfmt_can_format(double v, unsigned precision) {
     if (precision == 0u || precision > FIXEDFMT_MAX_PRECISION) {
         return false;
@@ -109,11 +145,16 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
      * So the envelope is defined by decidability, not by precision alone. If
      * the product's fractional part lies within a few ULP of 0.5, the true
      * value's side of that boundary is unknowable from the product and we
-     * defer. Anything further away is provably on the side the product shows.
+     * defer -- unless the product is EXACT (#1748), in which case there is no
+     * rounding error to be unsure about and an exact tie is a true tie.
+     * Anything further from 0.5 is provably on the side the product shows.
      *
-     * Costs one extra multiply per value and defers well under 0.1% of real
-     * ADC output, so the hot path keeps its win -- and it is what makes the
-     * byte-identity claim provable rather than merely well-tested. */
+     * That exception matters on an UNCALIBRATED NQ1, whose values are exact
+     * dyadics (k * 5 / 4096) and land on true ties often: deferring them sent
+     * 16/4096 values to snprintf at precision 4, 512/4096 at 9 and 1024/4096
+     * at 10 (measured on target, #1748), at about 13x the fast path's cost
+     * per value. It is what makes the byte-identity claim provable rather
+     * than merely well-tested. */
     /* Same signed-then-magnitude form as fixedfmt_to_str below, deliberately:
      * if these two computed the scaled value differently, can_format could
      * accept a value that to_str then renders from a different number. One
@@ -143,7 +184,10 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
      * or different codegen might place a hair differently. It defers ~0.004%
      * of additional values, which costs nothing measurable. */
     const double margin = scaled * (DBL_EPSILON * 4.0) + DBL_MIN;
-    return (fabs(frac - 0.5) > margin);
+    if (fabs(frac - 0.5) > margin) {
+        return true;
+    }
+    return fixedfmt_product_is_exact(v, precision);   /* #1748 */
 }
 
 /**

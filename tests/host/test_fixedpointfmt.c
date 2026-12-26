@@ -265,6 +265,59 @@ static int p10_named(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * 2c. Exact ties take the fast path (#1748). An uncalibrated NQ1 value is an
+ * exact dyadic, so v * 10^p is exact and a tie in it is a TRUE tie: printf
+ * rounds it half-to-even and so does the fast path. Each case must be
+ * ACCEPTED (a deferral would pass the literal vacuously through snprintf) and
+ * print exactly the literal; both parities, both signs. The last case is a
+ * near-tie whose product is NOT exact (0.28359374999999998 * 10^7 rounds onto
+ * ...37.5): it must still be deferred.
+ * ------------------------------------------------------------------------- */
+static int exact_ties(void)
+{
+    static const struct { double v; unsigned p; const char *want; } kTies[] = {
+        { 0.15625,         4u,  "0.1562" },        /* raw 128 at 5 V/4096, even  */
+        { 0.46875,         4u,  "0.4688" },        /* raw 384, odd -> up         */
+        { -0.15625,        4u,  "-0.1562" },
+        { 0.00244140625,   10u, "0.0024414062" },  /* 10 V/4096 code 1, even     */
+        { 0.00732421875,   10u, "0.0073242188" },  /* code 3, odd -> up          */
+        { -0.00732421875,  10u, "-0.0073242188" },
+        { 23.994140625,    8u,  "23.99414062" },   /* 24 V/4096 code 4095, p=8   */
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(kTies) / sizeof(kTies[0]); i++) {
+        char buf[64];
+        if (!fixedfmt_can_format(kTies[i].v, kTies[i].p)) {
+            printf("  FAIL exact tie %.17g p=%u deferred\n", kTies[i].v, kTies[i].p);
+            bad++;
+            continue;
+        }
+        char *end = fixedfmt_to_str(kTies[i].v, kTies[i].p, buf, sizeof(buf) - 1u);
+        if (end == NULL) { printf("  FAIL exact tie %.17g NULL\n", kTies[i].v); bad++; continue; }
+        *end = '\0';
+        if (strcmp(buf, kTies[i].want) != 0) {
+            printf("  FAIL exact tie %.17g p=%u -> \"%s\", want \"%s\"\n",
+                   kTies[i].v, kTies[i].p, buf, kTies[i].want);
+            bad++;
+        }
+    }
+    if (fixedfmt_can_format(0.28359374999999998, 7u)) {
+        printf("  FAIL inexact near-tie 0.28359374999999998 p=7 accepted\n");
+        bad++;
+    }
+    /* The exactness table: entry p is floor(2^53 / 5^p). */
+    for (unsigned p = 0u; p <= FIXEDFMT_MAX_PRECISION; p++) {
+        uint64_t five = 1u;
+        for (unsigned k = 0u; k < p; k++) five *= 5u;
+        if (kFixedFmtExactOddMax[p] != (1ull << 53) / five) {
+            printf("  FAIL kFixedFmtExactOddMax[%u]\n", p);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* ---------------------------------------------------------------------------
  * 3. Guard behaviour — the caller depends on these to know when to fall back.
  * ------------------------------------------------------------------------- */
 static int guards(void)
@@ -324,6 +377,9 @@ int main(void)
 
     printf("  precision 10 by name (#1748)...\n");
     failures += p10_named();
+
+    printf("  exact ties on the fast path (#1748)...\n");
+    failures += exact_ties();
 
     printf("  exhaustive NQ1 (4096 codes x 4 scales x %u precisions)...\n",
            FIXEDFMT_MAX_PRECISION);
