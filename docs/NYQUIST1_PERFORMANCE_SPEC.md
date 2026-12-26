@@ -4,6 +4,7 @@
 at v3.6.0 (#541 read‑path / scan‑bound release) and are **unchanged through v3.6.1
 and v3.6.2** — neither touched the cap math.
 **Last updated:** 2026‑06‑29.
+**Note (2026‑12‑26):** every figure here comes from v3.6.2‑era measurements (June 2026); measurements on current firmware replace them with the next release.
 **Maintainer note:** this doc is the canonical source the web agent uses to update
 <https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced,
 zero‑loss cap** — the rate a customer can actually set via `SYST:STR:START` and
@@ -34,6 +35,8 @@ Config per cell: 1 ch = 1×T1 · 5 ch = 5×T1 · 10 ch = 5T1+5T2 · 16 ch = 5T1+
 Aggregate = channels × per‑channel rate.
 
 > **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
+>
+> Since [#1748](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1748) (2026‑12‑26), the firmware lowers the CSV and JSON caps above 4 decimals, in proportion to the longer rows. At the default of 4 the caps are unchanged.
 
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
@@ -65,6 +68,15 @@ good‑link headroom). The 16‑ch PB cell (3,021 Hz) supersedes the inflated v3
 because the firmware SD cap is over‑set there** (10 ch PB enforced 5,198 → zero‑loss
 4,550; the prior 6,000/5,000 dropped samples) — the table publishes the **zero‑loss
 rate**, not the over‑set cap. The cap derate is tracked in **#574**.
+
+**SD close not confirmed (noted 2026‑12‑26):** the MicroSD and USB + SD runs behind this table read the loss counters after `SYSTem:STReam:STOP` without confirming that the SD file had finished closing. STOP waits at most 5 s; a longer close counts the bytes it could not write only when it ends, so a loss there could go uncounted. The test harness fix is tracked in [daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231).
+
+> **WiFi CSV, 2026‑12‑26 ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)):** the WiFi CSV row's "validated" rests on 60 s runs and is not confirmed over 30 minutes. On current firmware (precision 4, OBDiag on, one bench board, one run per cell):
+> - CSV 16 ch at 1,111 Hz lost samples in both of two 30‑minute runs;
+> - CSV 10 ch at 1,666 Hz lost samples in its run;
+> - CSV 1 ch at 4,675 Hz and JSON 5 ch at 1,428 Hz ran clean.
+>
+> The losses come from 10–15 s stretches in which the link carried less than these cells produce. **Do not quote the WiFi CSV 10 ch and 16 ch figures** until #1640 is resolved.
 
 ---
 
@@ -155,3 +167,6 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 - `daqifi-python-test-suite/benchmarks/541_adc_read_path/SILICON_ANCHORS.md`
 - `daqifi-python-test-suite/benchmarks/524_streaming_characterization/SPEC_TABLES.md`
 - `docs/STREAMING_AND_ADC.md` → "Streaming Frequency Capping" (fit basis) + "ADC Architecture › Characterization results" (Session‑24 soaks)
+- Caveats on these sources (noted 2026‑12‑26):
+  - `atcap_20260629_181627.csv` (MicroSD) and the USB + SD basis did not confirm the SD file close before reading the loss counters ([daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231)).
+  - The WiFi CSV cells of `atcap_20260629_192641.csv` are 60 s runs; the 30‑minute re‑runs are on [#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640).
