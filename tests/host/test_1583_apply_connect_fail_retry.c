@@ -79,7 +79,6 @@ typedef enum {
     WIFI_MANAGER_NETWORK_MODE_AP = 4
 } wifi_manager_networkMode_t;
 typedef struct {
-    bool isEnabled;   /* #945 r1: a CONNECTED dropped while disabled is disconnected */
     wifi_manager_networkMode_t networkMode;
     union { uint32_t Val; } ipAddr;
     uint8_t rssi_percent;
@@ -165,35 +164,13 @@ static volatile bool gApplyInProgress;
 static volatile TickType_t gApplyTeardownStartTick;
 #include "gen_1583_window_ms.h"
 
-/* #945 r1: StaEventCallback disconnects an association that completes after
- * a disable. The stub records each call, and whether the teardown window was
- * armed when it was made (the window must demote the disconnect it causes). */
-typedef enum {
-    WDRV_WINC_STATUS_OK = 0,
-    WDRV_WINC_STATUS_REQUEST_ERROR,
-    WDRV_WINC_STATUS_NOT_OPEN
-} WDRV_WINC_STATUS;
-static int g_bss_disc_calls;
-static bool g_bss_disc_window_armed;
-static WDRV_WINC_STATUS g_bss_disc_ret;
-static WDRV_WINC_STATUS WDRV_WINC_BSSDisconnect(DRV_HANDLE h) {
-    (void)h;
-    g_bss_disc_calls++;
-    g_bss_disc_window_armed = (gApplyTeardownStartTick != 0);
-    return g_bss_disc_ret;
-}
-
 #include "gen_1583_fns.h"
 
 static void reset(bool staStarted) {
     memset(&gStateMachineContext, 0, sizeof(gStateMachineContext));
     memset(&g_settings, 0, sizeof(g_settings));
     g_settings.networkMode = WIFI_MANAGER_NETWORK_MODE_STA;
-    g_settings.isEnabled = true;
     gStateMachineContext.pWifiSettings = &g_settings;
-    g_bss_disc_calls = 0;
-    g_bss_disc_window_armed = false;
-    g_bss_disc_ret = WDRV_WINC_STATUS_OK;
     if (staStarted) {
         gStateMachineContext.eventFlags.value = WIFI_MANAGER_STATE_FLAG_STA_STARTED;
     }

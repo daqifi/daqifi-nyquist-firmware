@@ -2,14 +2,22 @@
  * #945: SYST:COMM:LAN:ENAbled 0 + APPLY must STOP a running radio, and a
  * WiFi setting staged in standby must reach the first power-up.
  *
- * PART 1 -- wifi_manager_UpdateNetworkSettings (spliced verbatim out of
- * wifi_manager.c as gen_945_update.h). A powered disable of a radio whose
- * APPLIED copy was enabled queues one REINIT (its !isEnabled branch stops the
- * AP or STA) without claiming the APPLY gate; a disable in standby, or of a
- * radio already disabled, queues nothing; a failed enqueue rolls the settings
- * back and returns false; a disable still cancels an armed deferred INIT; a
- * WiFi module update's entering and leaving APPLY (FW_UPDATE_REQUESTED set)
- * stay the single gated REINIT with ENAbled 0 (case 11).
+ * PART 1 -- wifi_manager_UpdateNetworkSettings and wifi_manager_Deinit
+ * (spliced verbatim out of wifi_manager.c as gen_945_update.h). A powered
+ * disable of a radio whose APPLIED copy was enabled takes the deinit path --
+ * standby's and LAN:POWer 0's: one DEINIT, no REINIT, the gate released; a
+ * disable in standby, or of a radio already disabled, queues nothing; a
+ * failed enqueue rolls the settings back and returns false; a disable still
+ * cancels an armed deferred INIT; a WiFi module update's entering and leaving
+ * APPLY (FW_UPDATE_REQUESTED set) stay the single gated REINIT (case 11).
+ *
+ * ORDER -- what the WifiTask then does with the queue is MODELLED (run_queue),
+ * not spliced: MainState is not host-compilable. The Makefile pins each rule
+ * the model uses against the firmware text: DEINIT and the REINIT fresh-init
+ * fallback transition to MainState; a transition runs EXIT, which resets the
+ * queue, then ENTRY, which queues INIT iff isEnabled; REINIT's !isEnabled
+ * branch stops the radio and leaves the gate alone; the steady state an INIT
+ * or a reconfigure reaches (AP_STARTED / STA_CONNECTED) releases the gate.
  *
  * PART 2 -- ColdInitAdoptRuntimeSettings (spliced as gen_945_cold.h). The
  * first power-up adopts the WHOLE runtime copy, MAC excepted, before MainState
@@ -17,8 +25,6 @@
  * and ENAbled 1 beside a new name/security/password never brings up the old
  * ones.
  *
- * Not reachable here: the REINIT handler's disable branch itself (its
- * open-handle guard has only the source check check_945_disable_guard.py).
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -84,12 +90,18 @@ static struct {
 static volatile bool gApplyInProgress;
 static volatile TickType_t gApplyInProgressDeadlineTick;
 
-typedef enum { WIFI_MANAGER_EVENT_REINIT = 7 } wifi_manager_event_t;
+typedef enum {
+    WIFI_MANAGER_EVENT_REINIT = 7, WIFI_MANAGER_EVENT_DEINIT, WIFI_MANAGER_EVENT_INIT
+} wifi_manager_event_t;
 static bool g_queue_full;
-static int g_reinits;
+static int g_reinits, g_deinits;
+static wifi_manager_event_t g_q[32];
+static int g_qn;
 static bool SendEvent(wifi_manager_event_t e) {
-    if (g_queue_full) return false;
+    if (g_queue_full || g_qn == 32) return false;
     if (e == WIFI_MANAGER_EVENT_REINIT) g_reinits++;
+    if (e == WIFI_MANAGER_EVENT_DEINIT) g_deinits++;
+    g_q[g_qn++] = e;
     return true;
 }
 
@@ -97,8 +109,60 @@ static volatile TickType_t gWifiReinitDeadlineTick;
 static int g_episode_ends;
 static void WincInitFaultEpisodeEndLocked(void) { g_episode_ends++; }
 
+/* wifi_manager_Deinit's other dependencies */
+static int g_iperf_stops, g_link_invalidations, g_send_reasons_taken;
+static uint32_t gRxResetHandled, g_hif_rx_requests;
+static void Iperf2_Stop(void) { g_iperf_stops++; }
+static uint32_t hif_rx_reset_requests(void) { return g_hif_rx_requests; }
+static const char *hif_take_send_reset_reason(void) { g_send_reasons_taken++; return NULL; }
+static void InvalidateStaLinkState(void) { g_link_invalidations++; }
+
 #include "gen_945_update.h"
 #include "gen_945_cold.h"
+
+/* ---- the WifiTask model (rules pinned by the Makefile) ---- */
+static bool g_radio_on;
+static char g_radio_ssid[33];
+static int g_radio_on_with_f;  /* times a radio came up named "F" */
+static void radio_up(void) {
+    g_radio_on = true;
+    strcpy(g_radio_ssid, g_live.ssid);
+    if (strcmp(g_live.ssid, "F") == 0) g_radio_on_with_f++;
+    gApplyInProgressDeadlineTick = 0;   /* AP_STARTED / STA_CONNECTED */
+    gApplyInProgress = false;
+}
+static void transition(void) {          /* EXIT resets the queue, then ENTRY */
+    g_qn = 0;
+    if (g_live.isEnabled) SendEvent(WIFI_MANAGER_EVENT_INIT);
+}
+static void run_queue(void) {
+    while (g_qn > 0) {
+        wifi_manager_event_t e = g_q[0];
+        memmove(g_q, g_q + 1, (size_t)(--g_qn) * sizeof(g_q[0]));
+        if (e == WIFI_MANAGER_EVENT_DEINIT) {
+            g_radio_on = false;
+            transition();
+        } else if (e == WIFI_MANAGER_EVENT_INIT) {
+            if (g_live.isEnabled) radio_up();   /* #1602: not if disabled meanwhile */
+        } else if (!g_live.isEnabled) {
+            g_radio_on = false;                 /* REINIT !isEnabled branch */
+        } else if (g_radio_on) {
+            radio_up();                         /* REINIT reconfigure */
+        } else {
+            transition();                       /* REINIT fresh-init fallback */
+        }
+    }
+}
+/* DEINIT re-queued behind the events after it (driver BUSY) */
+static void deinit_requeued_behind(void) {
+    for (int i = 0; i < g_qn; i++) {
+        if (g_q[i] == WIFI_MANAGER_EVENT_DEINIT) {
+            memmove(g_q + i, g_q + i + 1, (size_t)(g_qn - i - 1) * sizeof(g_q[0]));
+            g_q[g_qn - 1] = WIFI_MANAGER_EVENT_DEINIT;
+            return;
+        }
+    }
+}
 
 static void open_episode(void) {
     memset(&gStaLink, 0, sizeof(gStaLink));
@@ -118,6 +182,14 @@ static void fresh(bool appliedEnabled) {
     gApplyInProgressDeadlineTick = 0;
     g_queue_full = false;
     g_reinits = 0;
+    g_deinits = 0;
+    g_qn = 0;
+    g_iperf_stops = g_link_invalidations = g_send_reasons_taken = 0;
+    g_hif_rx_requests = 7u;
+    gRxResetHandled = 0;
+    g_radio_on = appliedEnabled;
+    strcpy(g_radio_ssid, appliedEnabled ? "OLD" : "");
+    g_radio_on_with_f = 0;
     g_log_e = 0;
     g_power.powerState = POWERED_UP;
     gWifiReinitDeadlineTick = 0;
@@ -137,22 +209,38 @@ static wifi_manager_settings_t disabled_settings(void) {
 
 /* ---- PART 1: the disable APPLY ---- */
 
-TEST(powered_disable_of_an_enabled_radio_queues_one_stop_and_leaves_the_gate_free) {
+static wifi_manager_settings_t enabled_settings(const char *ssid) {
+    wifi_manager_settings_t s = disabled_settings();
+    s.isEnabled = true;
+    strcpy(s.ssid, ssid);
+    return s;
+}
+
+TEST(powered_disable_of_an_enabled_radio_takes_the_deinit_path) {
     fresh(true);
+    gApplyInProgress = false;
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
-    ASSERT_EQ(g_reinits, 1);
+    ASSERT_EQ(g_deinits, 1);
+    ASSERT_EQ(g_reinits, 0);
+    ASSERT_EQ(g_iperf_stops, 1);              /* Deinit's teardown, whole */
+    ASSERT_EQ(g_link_invalidations, 1);
+    ASSERT_EQ(gRxResetHandled, 7u);           /* #881 requests cleared */
+    ASSERT_EQ(g_send_reasons_taken, 1);
     ASSERT_FALSE(gApplyInProgress);
-    ASSERT_EQ(gApplyInProgressDeadlineTick, 0);
     ASSERT_FALSE(g_live.isEnabled);
     ASSERT_EQ(g_log_e, 0);
+    ASSERT_EQ(g_crit_depth, 0);
     ASSERT_FALSE(gStaLink.episodeOpen);       /* #1580: applied, so abandoned */
+    run_queue();
+    ASSERT_FALSE(g_radio_on);                 /* ENTRY queued no INIT */
+    ASSERT_EQ(g_qn, 0);
     /* battery-only power counts as powered too */
     fresh(true);
     g_power.powerState = POWERED_UP_EXT_DOWN;
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
-    ASSERT_EQ(g_reinits, 1);
-    ASSERT_FALSE(gApplyInProgress);
+    ASSERT_EQ(g_deinits, 1);
+    ASSERT_EQ(g_reinits, 0);
 }
 
 TEST(disable_in_standby_queues_nothing) {
@@ -160,7 +248,8 @@ TEST(disable_in_standby_queues_nothing) {
     g_power.powerState = STANDBY;
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
-    ASSERT_EQ(g_reinits, 0);
+    ASSERT_EQ(g_qn, 0);
+    ASSERT_EQ(g_iperf_stops, 0);
     ASSERT_FALSE(gApplyInProgress);
     ASSERT_FALSE(g_live.isEnabled);
 }
@@ -169,35 +258,34 @@ TEST(disable_of_a_radio_already_disabled_queues_nothing) {
     fresh(false);
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
-    ASSERT_EQ(g_reinits, 0);
-    ASSERT_FALSE(gApplyInProgress);
+    ASSERT_EQ(g_qn, 0);
+    ASSERT_EQ(g_iperf_stops, 0);
     ASSERT_TRUE(strcmp(g_live.ssid, "NEW") == 0);          /* the settings still apply */
 }
 
 TEST(enabled_apply_is_unchanged_it_claims_the_gate_and_queues_one_reinit) {
     fresh(false);
-    wifi_manager_settings_t s = disabled_settings();
-    s.isEnabled = true;
+    wifi_manager_settings_t s = enabled_settings("NEW");
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
     ASSERT_EQ(g_reinits, 1);
+    ASSERT_EQ(g_deinits, 0);
     ASSERT_TRUE(gApplyInProgress);
     ASSERT_EQ(gApplyInProgressDeadlineTick, 1000u + WIFI_APPLY_GATE_TIMEOUT_MS);
     ASSERT_TRUE(g_live.isEnabled);
 }
 
+/* "false means no state changed" for the settings: the radio runs on, so the
+ * applied copy goes back to what it runs with. */
 TEST(a_stop_that_cannot_be_queued_rolls_the_settings_back_and_returns_false) {
     fresh(true);
     g_queue_full = true;
-    gWifiReinitDeadlineTick = 5000u;
     const uint32_t gen = gStaLink.gen;
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_FALSE(wifi_manager_UpdateNetworkSettings(&s));
     ASSERT_TRUE(g_live.isEnabled);              /* still running, still says so */
     ASSERT_TRUE(strcmp(g_live.ssid, "OLD") == 0);
     ASSERT_EQ(g_log_e, 1);
-    ASSERT_FALSE(gApplyInProgress);             /* never claimed */
-    ASSERT_EQ(gWifiReinitDeadlineTick, 5000);   /* nothing changed */
-    ASSERT_EQ(g_episode_ends, 0);
+    ASSERT_FALSE(gApplyInProgress);
     ASSERT_TRUE(gStaLink.episodeOpen);
     ASSERT_EQ(gStaLink.gen, gen);
 }
@@ -214,28 +302,117 @@ TEST(disable_apply_while_a_deferred_init_is_armed_leaves_wifi_off) {
     ASSERT_EQ(gWifiReinitDeadlineTick, 0);
     ASSERT_EQ(g_episode_ends, 1);
     ASSERT_FALSE(g_live.isEnabled);
-    ASSERT_EQ(g_reinits, 0);   /* its DEINIT is already tearing the radio down */
+    ASSERT_EQ(g_qn, 0);        /* its DEINIT is already tearing the radio down */
     ASSERT_FALSE(gApplyInProgress);
 }
 
-/* r1 [1]: this case used to end at "leaves the gate alone", which stranded
- * the gate for 30 s -- the earlier APPLY's AP_STARTED / STA_CONNECTED cannot
- * arrive once the radio is stopped, so the next APPLY got -200. The gate is
- * now released by the REINIT's disable branch once the radio is down (as
- * wifi_manager_Deinit does), pinned by check_945_disable_guard.py [1]; that
- * handler is not host-compilable. At ENQUEUE it is still held, deliberately:
- * the earlier APPLY's REINIT is still queued, and freeing the gate here
- * would let a third APPLY stack behind it. */
-TEST(disable_while_another_apply_holds_the_gate_queues_the_stop_that_releases_it) {
+/* Gate: another client's enabled APPLY ("F") holds it, its REINIT queued.
+ * The disable is accepted and frees that claim -- the claimed APPLY is
+ * superseded (its isEnabled is overwritten with 0), so its radio never
+ * comes up, and the gate is not stranded: the next APPLY is accepted. */
+TEST(disable_during_another_apply_neither_strands_the_gate_nor_lets_that_apply_run) {
     fresh(true);
+    wifi_manager_settings_t f = enabled_settings("F");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&f));
+    ASSERT_TRUE(gApplyInProgress);
+    wifi_manager_settings_t s = disabled_settings();
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
+    ASSERT_FALSE(gApplyInProgress);           /* released by Deinit, not stranded */
+    ASSERT_EQ(gApplyInProgressDeadlineTick, 0);
+    run_queue();
+    ASSERT_FALSE(g_radio_on);
+    ASSERT_EQ(g_radio_on_with_f, 0);          /* the superseded APPLY never ran */
+    wifi_manager_settings_t n = enabled_settings("N");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&n));   /* no -200 */
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(strcmp(g_radio_ssid, "N") == 0);
+    ASSERT_FALSE(gApplyInProgress);
+}
+
+/* A disable that stops nothing touches no claim. */
+TEST(a_disable_that_stops_nothing_leaves_another_claim_alone) {
+    fresh(false);
     gApplyInProgress = true;
     gApplyInProgressDeadlineTick = 4242u;
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
-    ASSERT_EQ(g_reinits, 1);          /* the stop, whose REINIT releases the gate */
-    ASSERT_TRUE(gApplyInProgress);    /* not yet: the earlier REINIT is queued */
+    ASSERT_TRUE(gApplyInProgress);
     ASSERT_EQ(gApplyInProgressDeadlineTick, 4242);
-    ASSERT_FALSE(g_live.isEnabled);   /* what the queued REINITs will read */
+    fresh(true);
+    g_power.powerState = STANDBY;
+    gApplyInProgress = true;
+    gApplyInProgressDeadlineTick = 4242u;
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
+    ASSERT_TRUE(gApplyInProgress);
+    ASSERT_EQ(gApplyInProgressDeadlineTick, 4242);
+}
+
+/* ORDER (3a): ENAbled 0 + APPLY, then ENAbled 1 + APPLY with new settings
+ * while the DEINIT is still queued: [DEINIT, REINIT]. DEINIT's transition
+ * flushes the REINIT, and ENTRY reads isEnabled 1 -> INIT -> ON, new. */
+TEST(off_then_on_while_the_deinit_is_queued_ends_on_with_the_new_settings) {
+    fresh(true);
+    wifi_manager_settings_t off = disabled_settings(), on = enabled_settings("NEW2");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&on));
+    ASSERT_EQ(g_qn, 2);
+    ASSERT_EQ(g_q[0], WIFI_MANAGER_EVENT_DEINIT);
+    ASSERT_EQ(g_q[1], WIFI_MANAGER_EVENT_REINIT);
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(strcmp(g_radio_ssid, "NEW2") == 0);
+    ASSERT_FALSE(gApplyInProgress);
+}
+
+/* ...while the DEINIT runs: driver BUSY re-queues it behind the REINIT,
+ * [REINIT, DEINIT]. The REINIT reconfigures, DEINIT tears down, ENTRY reads
+ * isEnabled 1 -> INIT -> ON, new. */
+TEST(off_then_on_while_the_deinit_runs_ends_on_with_the_new_settings) {
+    fresh(true);
+    wifi_manager_settings_t off = disabled_settings(), on = enabled_settings("NEW2");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&on));
+    deinit_requeued_behind();
+    ASSERT_EQ(g_q[0], WIFI_MANAGER_EVENT_REINIT);
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(strcmp(g_radio_ssid, "NEW2") == 0);
+    ASSERT_FALSE(gApplyInProgress);
+}
+
+/* ...after it ran: [REINIT] on a closed driver takes the fresh-INIT path. */
+TEST(off_then_on_after_the_deinit_ran_takes_the_fresh_init_path) {
+    fresh(true);
+    wifi_manager_settings_t off = disabled_settings(), on = enabled_settings("NEW2");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    run_queue();
+    ASSERT_FALSE(g_radio_on);
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&on));
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(strcmp(g_radio_ssid, "NEW2") == 0);
+}
+
+/* ORDER (3b): on, off, on, off before the WifiTask runs, from ON and from
+ * OFF. Each off releases the gate the on before it claimed, so every command
+ * is accepted: [REINIT, DEINIT, REINIT, DEINIT]. The first REINIT reads
+ * isEnabled 0 and stops; the first DEINIT's transition flushes the rest and
+ * ENTRY reads isEnabled 0. Ends OFF, gate free. */
+TEST(on_off_on_off_in_quick_succession_ends_off) {
+    for (int start = 0; start < 2; start++) {
+        fresh(start == 1);
+        wifi_manager_settings_t on = enabled_settings("NEW2"), off = disabled_settings();
+        ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&on));
+        ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+        ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&on));
+        ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+        ASSERT_EQ(g_deinits, 2);
+        run_queue();
+        ASSERT_FALSE(g_radio_on);
+        ASSERT_FALSE(gApplyInProgress);
+        ASSERT_EQ(g_qn, 0);
+    }
 }
 
 TEST(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path) {
@@ -244,6 +421,7 @@ TEST(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path) {
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
     ASSERT_EQ(g_reinits, 1);
+    ASSERT_EQ(g_deinits, 0);
     ASSERT_TRUE(gApplyInProgress);
 }
 
@@ -263,6 +441,7 @@ TEST(wifi_module_update_enter_and_leave_with_enabled_0_take_the_gated_path_and_q
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
     ASSERT_EQ(g_reinits, 1);
+    ASSERT_EQ(g_deinits, 0);
     ASSERT_TRUE(gApplyInProgress);
     /* entering, radio already off */
     fresh(false);
@@ -278,6 +457,7 @@ TEST(wifi_module_update_enter_and_leave_with_enabled_0_take_the_gated_path_and_q
     ASSERT_EQ(g_reinits, 1);
     ASSERT_TRUE(gApplyInProgress);
     ASSERT_FALSE(g_live.isEnabled);
+    ASSERT_EQ(g_deinits, 0);
     /* leaving with an applied copy of 1 (entered with ENAbled 1) */
     fresh(true);
     gStateMachineContext.eventFlags.value = WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED |
@@ -352,13 +532,18 @@ TEST(cold_init_never_brings_up_the_old_name_or_security) {
 
 int main(void) {
     printf("#945 a disable APPLY stops the radio; the first power-up adopts standby settings\n");
-    RUN(powered_disable_of_an_enabled_radio_queues_one_stop_and_leaves_the_gate_free);
+    RUN(powered_disable_of_an_enabled_radio_takes_the_deinit_path);
     RUN(disable_in_standby_queues_nothing);
     RUN(disable_of_a_radio_already_disabled_queues_nothing);
     RUN(enabled_apply_is_unchanged_it_claims_the_gate_and_queues_one_reinit);
     RUN(a_stop_that_cannot_be_queued_rolls_the_settings_back_and_returns_false);
     RUN(disable_apply_while_a_deferred_init_is_armed_leaves_wifi_off);
-    RUN(disable_while_another_apply_holds_the_gate_queues_the_stop_that_releases_it);
+    RUN(disable_during_another_apply_neither_strands_the_gate_nor_lets_that_apply_run);
+    RUN(a_disable_that_stops_nothing_leaves_another_claim_alone);
+    RUN(off_then_on_while_the_deinit_is_queued_ends_on_with_the_new_settings);
+    RUN(off_then_on_while_the_deinit_runs_ends_on_with_the_new_settings);
+    RUN(off_then_on_after_the_deinit_ran_takes_the_fresh_init_path);
+    RUN(on_off_on_off_in_quick_succession_ends_off);
     RUN(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path);
     RUN(wifi_module_update_enter_and_leave_with_enabled_0_take_the_gated_path_and_queue_no_stop);
     RUN(cold_init_adopts_a_standby_disable);

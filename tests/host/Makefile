@@ -2426,7 +2426,6 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	   && [ "`tail -1 $(APPLY1583_FNS)`" = "}" ] \
 	   || { echo "ERROR: #1580 -- could not splice the STA link-episode block out of $(WIFI_MGR_SRC)"; exit 1; }; \
 	 for f in 'static uint8_t __attribute__((unused)) GetEventFlagStatus(wifi_manager_stateFlag_t eventFlagState, uint16_t flag) {' \
-	          'static inline void ArmTeardownWindow(void) {' \
 	          'static inline void ArmApplyTeardownDeadline(void) {' \
 	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
 	          'static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {' \
@@ -2513,11 +2512,13 @@ $(UPDATE1580_BIN): test_1580_update_rollback.c test_framework.h $(WIFI_MGR_SRC) 
 	$(CC) $(CFLAGS) -I. -o $@ test_1580_update_rollback.c
 
 # #945: a powered ENAbled 0 + APPLY of a radio whose applied copy was enabled
-# queues one ungated stop REINIT (rolled back on enqueue failure), and the
-# first power-up adopts the whole runtime WiFi copy (MAC kept). The real
-# wifi_manager_UpdateNetworkSettings and ColdInitAdoptRuntimeSettings are
-# spliced verbatim; the episode block comes from the #1580 clear rule's header,
-# so that rule runs first. Each must be found exactly once and end in '}'.
+# takes the deinit path (wifi_manager_Deinit: one DEINIT, gate released,
+# rolled back on enqueue failure), and the first power-up adopts the whole
+# runtime WiFi copy (MAC kept). The real wifi_manager_UpdateNetworkSettings,
+# wifi_manager_Deinit and ColdInitAdoptRuntimeSettings are spliced verbatim;
+# the episode block comes from the #1580 clear rule's header, so that rule
+# runs first. Each must be found exactly once and end in '}'. The order cases
+# MODEL the WifiTask; the pins below hold each rule the model uses.
 DISABLE945_BIN := run_945_disable_apply_tests
 DISABLE945_UPD := gen_945_update.h
 DISABLE945_COLD := gen_945_cold.h
@@ -2526,9 +2527,31 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	   | awk 'index($$0, "bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
 	   > $(DISABLE945_UPD) \
 	   && grep -q 'bool willStop = ' $(DISABLE945_UPD) \
+	   && grep -q '} else if (willStop && !wifi_manager_Deinit()) {' $(DISABLE945_UPD) \
+	   && tr -d '\r' < $(WIFI_MGR_SRC) \
+	   | awk 'index($$0, "bool wifi_manager_Deinit() {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	   > $(DISABLE945_UPD).deinit \
+	   && [ "`tail -1 $(DISABLE945_UPD).deinit`" = "}" ] \
+	   && cat $(DISABLE945_UPD).deinit > $(DISABLE945_UPD).tmp && cat $(DISABLE945_UPD) >> $(DISABLE945_UPD).tmp \
+	   && mv $(DISABLE945_UPD).tmp $(DISABLE945_UPD) && rm -f $(DISABLE945_UPD).deinit \
 	   && [ "`tail -1 $(DISABLE945_UPD)`" = "}" ] \
-	   || { echo "ERROR: #945 -- could not splice wifi_manager_UpdateNetworkSettings (with willStop) out of $(WIFI_MGR_SRC)"; \
-	        rm -f $(DISABLE945_UPD); exit 1; }
+	   || { echo "ERROR: #945 -- could not splice wifi_manager_Deinit and wifi_manager_UpdateNetworkSettings"; \
+	        echo "       (whose stop is willStop && wifi_manager_Deinit()) out of $(WIFI_MGR_SRC)"; \
+	        rm -f $(DISABLE945_UPD) $(DISABLE945_UPD).deinit $(DISABLE945_UPD).tmp; exit 1; }
+	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
+	 printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_EXIT: xQueueReset(gEventQH);' \
+	 && printf '%s' "$$pp" | grep -qF 'if (ret == WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_TRAN) { gStateMachineContext.active(&gStateMachineContext, WIFI_MANAGER_EVENT_EXIT); if (gStateMachineContext.nextState != NULL) { gStateMachineContext.active = gStateMachineContext.nextState; gStateMachineContext.active(&gStateMachineContext, WIFI_MANAGER_EVENT_ENTRY);' \
+	 && printf '%s' "$$pp" | grep -qF 'else if (pInstance->pWifiSettings->isEnabled) { SendEvent(WIFI_MANAGER_EVENT_INIT); }' \
+	 && printf '%s' "$$pp" | grep -qF 'returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_TRAN; pInstance->nextState = MainState; mdns_responder_Stop();' \
+	 && printf '%s' "$$pp" | grep -qF 'sysObj.drvWifiWinc = SYS_MODULE_OBJ_INVALID; returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_TRAN; pInstance->nextState = MainState; } break;' \
+	 && printf '%s' "$$pp" | grep -qF 'if (!pInstance->pWifiSettings->isEnabled) { LOG_I("WiFi: disabled during its init - radio not started"); break; }' \
+	 && test "`printf '%s' "$$pp" | grep -oF 'gApplyInProgress = false;' | wc -l`" = 9 \
+	 && test "`tr -d '\r' < $(WIFI_MGR_SRC) | awk '/case WIFI_MANAGER_EVENT_REINIT:/ { r = 1 } r && $$0 == "            if (!pInstance->pWifiSettings->isEnabled) {" { p = 1; r = 0 } p { print } p && $$0 == "            }" { exit }' | grep -c 'gApplyInProgress'`" = 0 \
+	 || { echo "ERROR: #945 -- a MainState rule the order model uses changed: EXIT resets the"; \
+	      echo "       queue; a transition runs EXIT then ENTRY; ENTRY queues INIT iff isEnabled;"; \
+	      echo "       DEINIT and the REINIT fresh-init fallback transition to MainState; INIT"; \
+	      echo "       starts nothing when disabled; REINIT's !isEnabled branch leaves the gate;"; \
+	      echo "       "= false" appears 9 times (8 releases). Re-derive run_queue() first."; exit 1; }
 	@tr -d '\r' < $(WIFI_MGR_SRC) \
 	   | awk 'index($$0, "static void ColdInitAdoptRuntimeSettings(wifi_manager_settings_t *pLive) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
 	   > $(DISABLE945_COLD) \
@@ -2540,24 +2563,6 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	   rm -f $(DISABLE945_UPD) $(DISABLE945_COLD); exit 1; }
 	$(CC) $(CFLAGS) -I. -o $@ test_945_disable_apply.c
 
-# #945 r1: an association completing after a disable (the connect was in
-# flight, which BSSDisconnect cannot cancel) is disconnected by the REAL
-# StaEventCallback inside the teardown window, and the ungated
-# ArmTeardownWindow demotes a stop's own disconnect. Reuses the #1583 test's
-# stubs and splices, as the #1580 link test does.
-INFLIGHT945_BIN := run_945_inflight_connect_tests
-$(INFLIGHT945_BIN): test_945_inflight_connect.c test_1583_apply_connect_fail_retry.c test_framework.h $(APPLY1583_BIN)
-	$(CC) $(CFLAGS) -I. -o $@ test_945_inflight_connect.c
-
-# #945: the REINIT handler's disable branch calls BSSDisconnect only on an
-# open driver handle. A SOURCE check (the handler is not host-includable), so
-# weaker than a behavioural test: it pins the guard's shape, not its effect.
-.PHONY: check-945-disable-guard
-check-945-disable-guard: check_945_disable_guard.py $(WIFI_MGR_SRC) $(RECIPES)
-	@python3 check_945_disable_guard.py --self-test >/dev/null \
-	  || { python3 check_945_disable_guard.py --self-test; exit 1; }
-	@python3 check_945_disable_guard.py $(WIFI_MGR_SRC) >/dev/null \
-	  || { python3 check_945_disable_guard.py $(WIFI_MGR_SRC); exit 1; }
 
 $(BIN): test_circularbuffer.c test_framework.h stubs/Logger.h stubs/osal/osal.h $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h $(RECIPES)
 	cp $(FW_UTIL)/CircularBuffer.c $(UUT)
@@ -10262,7 +10267,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STATICQ1727_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(INFLIGHT945_BIN) check-945-disable-guard $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -10317,7 +10322,6 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(LINK1580_BIN)
 	./$(UPDATE1580_BIN)
 	./$(DISABLE945_BIN)
-	./$(INFLIGHT945_BIN)
 	./$(SUFFIX1585_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
@@ -11029,7 +11033,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(CLEAR1580_BIN) $(CLEAR1580_FNS) $(LINK1580_BIN) $(UPDATE1580_BIN) $(UPDATE1580_FN) $(DISABLE945_BIN) $(DISABLE945_UPD) $(DISABLE945_COLD) $(INFLIGHT945_BIN) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(CLEAR1580_BIN) $(CLEAR1580_FNS) $(LINK1580_BIN) $(UPDATE1580_BIN) $(UPDATE1580_FN) $(DISABLE945_BIN) $(DISABLE945_UPD) $(DISABLE945_COLD) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders
