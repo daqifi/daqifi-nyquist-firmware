@@ -33,6 +33,8 @@ Config per cell: 1 ch = 1×T1 · 5 ch = 5×T1 · 10 ch = 5T1+5T2 · 16 ch = 5T1+
 (OBDiag OFF). T1 = dedicated simultaneous‑conversion ADC; T2 = shared‑scan ADC.
 Aggregate = channels × per‑channel rate.
 
+> **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
+
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
 | **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **5,000 (80,000 S/s)** | ✅ validated |
@@ -70,7 +72,7 @@ rate**, not the over‑set cap. The cap derate is tracked in **#574**.
 
 - **Per channel:** **up to 15 kHz/channel** (USB, 1 channel, zero‑loss).
 - **Aggregate:** **up to 80,000 samples/s** (USB, Protocol Buffers, 16 channels @ 5 kHz).
-- **Wire rate:** **≈0.5 MB/s** CSV straight off USB (16 ch @ 2 kHz, `pc_kbps` ≈ 494).
+- **Wire rate:** **≈0.5 MB/s** CSV straight off USB (16 ch @ 2 kHz, `pc_kbps` ≈ 494). Its voltage precision was not recorded; see the note above the caps table ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).
 
 ### Headline copy options (use only these — all V)
 - "Stream **15 kHz on a single channel** or **80,000 samples/s across all 16** — USB, with **guaranteed zero data loss**."
@@ -91,7 +93,8 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 > read path — every cell PASS, zero bytes lost). "Per‑channel rate" is
 > samples/second/channel (Hz); "aggregate" = channels × per‑channel rate. Each figure
 > is specific to the stated **interface**, **encoding** (Protocol Buffers vs CSV —
-> CSV is larger on the wire, so its cap is lower), and **channel count/type**.
+> CSV is larger on the wire, so its cap is lower), **channel count/type**, and,
+> for CSV, the **voltage precision** (not recorded for these CSV rows).
 > Exceeding a cap is rejected by the device, never silently degraded. **WiFi figures
 > are worst‑night‑observed** (link capacity varies ~1.5× night‑to‑night). Full
 > characterization: `daqifi-python-test-suite/benchmarks/`.
@@ -120,7 +123,7 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 "16 digital I/O", "802.11n WiFi (AP + Station)", "USB 2.0", "4000 mAh".
 
 **Add:** a zero‑loss‑guarantee statement; CSV‑vs‑ProtoBuf as a user choice (CSV ≈0.5 MB/s
-USB wire rate); the firmware‑version basis (v3.6.2) for auditability.
+USB wire rate, precision not recorded: [#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)); the firmware‑version basis (v3.6.2) for auditability.
 
 **Fix:** the linked datasheet PDF (`Nyquist_1.pdf`, 2023 link) is an **image‑only 2021
 photo** with no extractable spec text — regenerate it as a real text/spec sheet.
