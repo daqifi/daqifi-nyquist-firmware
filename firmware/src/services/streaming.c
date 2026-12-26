@@ -31,6 +31,7 @@
 #include "HAL/DioProbe.h"
 #include "JSON_Encoder.h"
 #include "csv_encoder.h"
+#include "StreamingPrecisionCap.h"
 #include "DaqifiPB/DaqifiOutMessage.pb.h"
 #include "DaqifiPB/NanoPB_Encoder.h"
 #include "Util/Logger.h"
@@ -1193,6 +1194,31 @@ void Streaming_CountActiveChannels(uint16_t* out_type1Count,
     if (out_hasAD7609   != NULL) *out_hasAD7609   = has7609;
 }
 
+/* #1748: scale the byte-bound transport term for the voltage precision, which
+ * lengthens CSV/JSON rows, from the board default. NQ1's curves were fitted at
+ * its default; NQ2/NQ3 reuse them, so there it under-corrects (#1759). Left alone: protobuf (no
+ * formatted text) and raw output mode (CONF:ADC:USECal 2 prints integer codes,
+ * so precision does not change the row; USECal is claim-guarded mid-stream like
+ * precision, so it is a stable cap input). See StreamingPrecisionCap.h for the
+ * row lengths and why the SD-writer term is not scaled. */
+static uint32_t Streaming_PrecisionScaledByteTerm(uint32_t hz, StreamingEncoding enc,
+                                                  uint32_t nChannels,
+                                                  uint32_t precision,
+                                                  uint32_t refPrecision,
+                                                  bool rawOutput) {
+    StreamingRowKind kind;
+    switch (enc) {
+        case Streaming_Csv:        kind = STREAMING_ROW_CSV;         break;
+        case Streaming_CsvCompact: kind = STREAMING_ROW_CSV_COMPACT; break;
+        case Streaming_Json:       kind = STREAMING_ROW_JSON;        break;
+        default:                   return hz;
+    }
+    if (rawOutput) {
+        return hz;
+    }
+    return StreamingPrec_ScaleByteTerm(hz, kind, nChannels, precision, refPrecision);
+}
+
 uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
                                                      StreamingCapTerms* outTerms) {
     uint16_t type1 = 0, total = 0;
@@ -1241,6 +1267,14 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     bool sdLogging = Streaming_SdLoggingFor(iface,
                                             pSd != NULL && pSd->enable,
                                             pSd != NULL && pSd->file[0] != '\0');
+    /* #1748: the voltage precision and raw output mode are cap inputs too (the
+     * NQ1 additive term and the transport term), read ONCE for the same reason
+     * as Encoding: both terms must see the same precision (fw#1755 audit r3).
+     * Both are claim-guarded mid-stream, and the arm re-validates (#844). */
+    const uint32_t precision = (uint32_t)sc->VoltagePrecision;
+    const bool rawOutput = sc->RawOutputMode;
+    const uint32_t refPrecision = (bc != NULL)
+            ? (uint32_t)bc->DefaultVoltagePrecision : precision;
 
     /* #921: each term is ALSO recorded so the capability document can publish
      * which one binds. They are recorded where they are already computed --
@@ -1266,7 +1300,7 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
                 type1, userT2, nMon,
                 (enc == Streaming_ProtoBuffer) ? 1u : 0u,
                 (enc == Streaming_Json) ? 1u : 0u,
-                (uint32_t)sc->VoltagePrecision);
+                precision);
         termAdc = maxFreq;   /* #921: the term, captured before any min() */
         /* #563: the additive model was fit at the default SAMC. It replaces the
          * EOS-rate/event-rate caps, but the SAMC/divider-dependent scan-busy
@@ -1287,6 +1321,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
                     (enc == Streaming_ProtoBuffer) ? 1u : 0u);
+            /* #1748: NOT precision-scaled. For CSV/JSON this is the ISR-ceiling
+             * placeholder (the transport term, which IS scaled, binds); only
+             * protobuf gets a fitted value, and protobuf has no formatted text. */
             termSd = sdMax;   /* #921 */
             if (sdMax < maxFreq) maxFreq = sdMax;
         }
@@ -1316,6 +1353,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     uint32_t transportMax = Streaming_SessionTransportMaxFreq(
             iface, sdLogging, enc, total,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
+    transportMax = Streaming_PrecisionScaledByteTerm(transportMax, enc, total,
+                                                     precision, refPrecision,
+                                                     rawOutput);  /* #1748 */
     termTransport = transportMax;   /* #921 */
     if (transportMax < maxFreq) maxFreq = transportMax;
 

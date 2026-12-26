@@ -12,10 +12,25 @@
  * 0% -> 54%. Full method and figures on issue #250.
  *
  * Header-only and dependency-free ON PURPOSE. The correctness bar here is
- * byte-identity with snprintf, which is only credible if it can be checked
- * exhaustively on a host; keeping this out of csv_encoder.c (which pulls in
- * the board config, ADC and FreeRTOS) lets tests/host include it directly with
- * no stubs. See tests/host/test_fixedpointfmt.c.
+ * byte-identity with a CORRECTLY ROUNDED snprintf (glibc's, which is also what
+ * a PC prints), which is only credible if it can be checked exhaustively on a
+ * host; keeping this out of csv_encoder.c (which pulls in the board config, ADC
+ * and FreeRTOS) lets tests/host include it directly with no stubs. See
+ * tests/host/test_fixedpointfmt.c.
+ *
+ * ONE KNOWN DIFFERENCE FROM THE DEVICE'S OWN snprintf (#1748). XC32's snprintf
+ * is not correctly rounded: at an EXACT tie it rounds toward zero (0.46875 at
+ * precision 4 gives "0.4687"; its own %.17g prints 0.75 as
+ * 0.74999999999999996). At an exact tie both candidates are equally far from
+ * the true value, so neither digit is wrong; this formatter takes
+ * half-to-even, because it is the IEEE 754 default, it is what a PC prints,
+ * it has no bias toward zero, and it needs no special case. Exact ties are
+ * formatted here, so the wire differs from XC32's snprintf by one step in the
+ * last digit on exactly those values. Uncalibrated NQ1, of 4096 codes: 8 at
+ * precision 4, 256 at 9 and 512 at 10 on a 5 V full scale; 16 / 512 /
+ * 1024 on 10 V; 64 / 0 / 0 on 24 V. Rarely on a calibrated board. Every
+ * other value matched XC32's snprintf across 285,871 on-target comparisons
+ * (NQ1 and NQ3 ranges, uncalibrated and calibrated, precision 1-10).
  *
  * SCOPE: this is NOT a general printf replacement. It handles finite values at
  * a precision the caller has already validated; the caller keeps snprintf for
@@ -29,6 +44,7 @@
 #include <stddef.h>
 #include <math.h>
 #include <float.h>
+#include <string.h>
 
 /* Highest precision this formatter is allowed to handle.
  *
@@ -40,9 +56,11 @@
  *
  * The value here is set from the exhaustive host differential in
  * tests/host/test_fixedpointfmt.c -- raise it only if that test still passes.
- * Above this the caller falls back to snprintf, which costs nothing in
- * practice: the shipped defaults are NQ1 4, NQ3 6, NQ2 7. */
-#define FIXEDFMT_MAX_PRECISION 9u
+ * 10 is the highest precision the setter accepts, so nothing a user can
+ * choose falls back to snprintf for precision alone (#1748: at 10 the
+ * fallback was the #250 slow path, under a cap that did not allow for it).
+ * The shipped defaults are NQ1 4, NQ3 6, NQ2 7. */
+#define FIXEDFMT_MAX_PRECISION 10u
 
 /* Largest magnitude accepted. Beyond this the scaled value risks exceeding
  * the uint64 intermediate at high precision, and the integer part stops being
@@ -66,7 +84,7 @@
  * entry must break the build.) */
 static const uint64_t kFixedFmtPow10[] = {
     1ull, 10ull, 100ull, 1000ull, 10000ull, 100000ull,
-    1000000ull, 10000000ull, 100000000ull, 1000000000ull
+    1000000ull, 10000000ull, 100000000ull, 1000000000ull, 10000000000ull
 };
 
 /* Raising FIXEDFMT_MAX_PRECISION without extending the table above would
@@ -81,6 +99,41 @@ _Static_assert(sizeof(kFixedFmtPow10) / sizeof(kFixedFmtPow10[0])
 _Static_assert(FIXEDFMT_MAX_PRECISION >= 1u,
                "precision 0 is the caller's integer fast path; the table and "
                "the divisor index (precision - 1) assume at least 1");
+
+/* #1748: largest odd significand m for which m * 5^p < 2^53, i.e.
+ * floor(2^53 / 5^p). Indexed by precision, sized by the initializer like
+ * kFixedFmtPow10 and pinned against it below; tests/host checks each entry. */
+static const uint64_t kFixedFmtExactOddMax[] = {
+    9007199254740992ull, 1801439850948198ull, 360287970189639ull,
+    72057594037927ull, 14411518807585ull, 2882303761517ull,
+    576460752303ull, 115292150460ull, 23058430092ull, 4611686018ull,
+    922337203ull
+};
+_Static_assert(sizeof(kFixedFmtExactOddMax) == sizeof(kFixedFmtPow10),
+               "kFixedFmtExactOddMax needs one entry per kFixedFmtPow10 entry");
+
+/**
+ * @brief True if v * 10^precision is EXACT in double arithmetic (#1748).
+ *
+ * v = m * 2^e with m odd, so v * 10^p = (m * 5^p) * 2^(e + p): exact when
+ * m * 5^p fits the 53-bit significand. Then the rounded product IS the true
+ * scaled value, and an exact tie in it is a true tie, which nearbyint rounds
+ * half-to-even exactly as a correctly rounded printf does. No division: one
+ * count of trailing zero bits and one compare against a table.
+ */
+static inline bool fixedfmt_product_is_exact(double v, unsigned precision) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    uint64_t m = bits & ((1ull << 52) - 1u);
+    if (((bits >> 52) & 0x7FFu) != 0u) {
+        m |= (1ull << 52);              /* normal: implicit leading 1 */
+    }
+    if (m == 0u) {
+        return true;                    /* +/-0 */
+    }
+    m >>= __builtin_ctzll(m);           /* odd part of the significand */
+    return m <= kFixedFmtExactOddMax[precision];
+}
 
 static inline bool fixedfmt_can_format(double v, unsigned precision) {
     if (precision == 0u || precision > FIXEDFMT_MAX_PRECISION) {
@@ -107,11 +160,16 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
      * So the envelope is defined by decidability, not by precision alone. If
      * the product's fractional part lies within a few ULP of 0.5, the true
      * value's side of that boundary is unknowable from the product and we
-     * defer. Anything further away is provably on the side the product shows.
+     * defer -- unless the product is EXACT (#1748), in which case there is no
+     * rounding error to be unsure about and an exact tie is a true tie.
+     * Anything further from 0.5 is provably on the side the product shows.
      *
-     * Costs one extra multiply per value and defers well under 0.1% of real
-     * ADC output, so the hot path keeps its win -- and it is what makes the
-     * byte-identity claim provable rather than merely well-tested. */
+     * That exception matters on an UNCALIBRATED NQ1, whose values are exact
+     * dyadics (k * 5 / 4096) and land on true ties often: deferring them sent
+     * 16/4096 values to snprintf at precision 4, 512/4096 at 9 and 1024/4096
+     * at 10 (measured on target, #1748), at about 13x the fast path's cost
+     * per value. Taking them here is also where the output departs from
+     * XC32's snprintf, by design -- see the header note. */
     /* Same signed-then-magnitude form as fixedfmt_to_str below, deliberately:
      * if these two computed the scaled value differently, can_format could
      * accept a value that to_str then renders from a different number. One
@@ -141,7 +199,10 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
      * or different codegen might place a hair differently. It defers ~0.004%
      * of additional values, which costs nothing measurable. */
     const double margin = scaled * (DBL_EPSILON * 4.0) + DBL_MIN;
-    return (fabs(frac - 0.5) > margin);
+    if (fabs(frac - 0.5) > margin) {
+        return true;
+    }
+    return fixedfmt_product_is_exact(v, precision);   /* #1748 */
 }
 
 /**
@@ -152,7 +213,8 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
  * contract as uint32_to_str/int_to_str in IntFmt.h.
  *
  * Rounding is half-to-EVEN on the scaled value (nearbyint under the default
- * FE_TONEAREST), which is what printf does. Exact ties are the only place the
+ * FE_TONEAREST), which is what a correctly rounded printf does (XC32's does
+ * not, at exact ties -- see the header note). Exact ties are the only place the
  * two rounding rules can differ, and the ADC generates them routinely because
  * its conversion divides by a power of two -- so this is not a corner case,
  * it is ordinary traffic. See the note at the nearbyint() call.
@@ -215,8 +277,9 @@ static inline char* fixedfmt_to_str(double v, unsigned precision,
      *
      * The narrowing is only sound while both parts fit in 32 bits.
      * fixedfmt_can_format() bounds |v| < FIXEDFMT_MAX_ABS (1e9), which bounds
-     * `whole`; and `frac < scale <= 1e9` by construction, so the fraction needs
-     * no check. `whole` DOES get one: this function is reachable directly, and
+     * `whole`. The fraction is below `scale`, which is at most 1e9 up to
+     * precision 9; at precision 10 it is split below before narrowing (#1748).
+     * `whole` DOES get a check: this function is reachable directly, and
      * an unchecked cast would turn a precondition violation into a silently
      * truncated number instead of a clean failure. Failing closed sends the
      * caller to snprintf, which is exactly the fallback contract. */
@@ -258,14 +321,30 @@ static inline char* fixedfmt_to_str(double v, unsigned precision,
     /* Fractional digits, most significant first, zero-padded to `precision`
      * -- emitted by repeated division so a leading-zero fraction such as
      * 0.0004 keeps its zeros instead of printing as "4". */
-    uint32_t f32 = (uint32_t)frac;
-    /* kFixedFmtPow10[precision - 1] rather than `scale / 10`: precision >= 1
-     * guaranteed above, so the index is in range, and it removes one more
+    /* At precision 10 the fraction can reach 10^10, past 32 bits (#1748: the
+     * plain narrowing printed -2.5 as "-2.0705032704"). Split off its last
+     * digit with one 64-bit division, at precision 10 only, and render the
+     * leading nine through the 32-bit loop as before. Precisions 1 to 9 take
+     * exactly the old path. */
+    uint64_t fr = frac;
+    unsigned head = precision;
+    int last = -1;
+    if (precision > 9u) {
+        last = (int)(fr % 10ull);
+        fr /= 10ull;
+        head = precision - 1u;
+    }
+    uint32_t f32 = (uint32_t)fr;
+    /* kFixedFmtPow10[head - 1] rather than `scale / 10`: head >= 1 since
+     * precision >= 1, so the index is in range, and it removes one more
      * 64-bit division from the hot path. */
-    uint32_t divisor = (uint32_t)kFixedFmtPow10[precision - 1u];
-    for (unsigned i = 0u; i < precision; i++) {
+    uint32_t divisor = (uint32_t)kFixedFmtPow10[head - 1u];
+    for (unsigned i = 0u; i < head; i++) {
         *buf++ = (char)('0' + (int)((f32 / divisor) % 10u));
         divisor /= 10u;
+    }
+    if (last >= 0) {
+        *buf++ = (char)('0' + last);
     }
 
     return buf;

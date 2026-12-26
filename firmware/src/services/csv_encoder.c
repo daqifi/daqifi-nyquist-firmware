@@ -422,10 +422,13 @@ static size_t tryWriteRow(
                 // cause: the fast arm pushed the MOST bytes/s, and B/sample
                 // rose only ~17% across the range while loss went 0% -> 54%.
                 //
-                // fixedfmt_to_str is byte-identical to snprintf over the whole
-                // achievable domain -- tests/host/test_fixedpointfmt.c compares
-                // the two exhaustively across every NQ1 code and stepped NQ3,
-                // 821,880 comparisons, zero mismatches. snprintf remains the
+                // fixedfmt_to_str is byte-identical to a correctly rounded
+                // snprintf (the host's) over the whole achievable domain --
+                // tests/host/test_fixedpointfmt.c compares the two
+                // exhaustively across every NQ1 code and stepped NQ3, zero
+                // mismatches. It differs from XC32's own snprintf by one
+                // last-digit step on exact ties only (#1748, see the
+                // FixedPointFmt.h header note). snprintf remains the
                 // fallback for anything outside that proven envelope (precision
                 // above FIXEDFMT_MAX_PRECISION, out-of-range), so behaviour is
                 // unchanged there rather than approximated.

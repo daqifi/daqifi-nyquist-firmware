@@ -187,8 +187,6 @@ firmware/src/services/streaming.c:3283:16: style: Condition 'buffer==NULL' is al
 firmware/src/services/streaming.c:4111:37: style: Variable 'pSDCardSettings' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/streaming.c:4914:29: style: Variable 'pStreamCfg' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/streaming.c:5189:47: style: Condition 'periodCycles==0u' is always false [knownConditionTrueFalse]
-firmware/src/services/streaming.c:922:29: style: Variable 'sc' can be declared as pointer to const [constVariablePointer]
-firmware/src/services/streaming.c:924:19: style: Variable 'bc' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/wifi_services/mdns_responder.c:588:28: style: Variable 'pBind' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/wifi_services/mdns_responder.c:612:28: style: Variable 'pRx' can be declared as pointer to const [constVariablePointer]
 firmware/src/services/wifi_services/wifi_manager.c:1101:14: style: Variable 'mac' can be declared as pointer to const [constVariablePointer]
