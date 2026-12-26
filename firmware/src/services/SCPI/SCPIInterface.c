@@ -5963,6 +5963,43 @@ static bool SCPI_QuiesceSdForDmaResize(void) {
     return true;
 }
 
+/* #1727: move the WiFi TCP write ring out of the coherent pool before
+ * SCPI_SwapCoherentDmaBuffers resets that pool and hands it to the DMA
+ * buffers. The WiFi-only text layout puts the ring there, and the reset
+ * would otherwise leave a live ring, holding queued output and still taking
+ * writes, inside the new SD, USB and WINC DMA buffers.
+ *
+ * The ring goes to its slice of the CURRENT streaming-pool partition. That
+ * slice is carved for it, is disjoint from every other region, and stays
+ * valid until the re-carve, which runs after the swap. In the layout that put
+ * the ring in the coherent pool it is STREAMING_WIFI_MIN (1,400 B), which
+ * holds the #1223 pair's whole stage (WIFI_WBUFFER_SIZE), so the pair
+ * re-queues everything it staged. A no-op when the ring is in the streaming
+ * pool already, so every other layout is unchanged.
+ *
+ * A refusal after this point leaves an idle 1,400 B ring, the size the ring
+ * has during any USB stream; the next successful prepare sizes it again.
+ * Refuses (false) only if there is no pool slice to move to: a ring reaches
+ * the coherent pool only through a prepare whose partition succeeded, so the
+ * slice exists (inferred from the install order below, not driven). */
+static bool SCPI_EvacuateWifiRingFromCoherent(void) {
+    uint32_t ringSize = 0u;
+    const uint8_t* ring = wifi_tcp_server_WriteBufferRegion(&ringSize);
+    if (!CoherentPool_Contains(ring, ringSize)) {
+        return true;
+    }
+    uint8_t* slice = NULL;
+    uint32_t sliceLen = 0u;
+    StreamingBufferPool_GetWifi(&slice, &sliceLen);
+    if (slice == NULL || sliceLen == 0u || CoherentPool_Contains(slice, sliceLen)) {
+        LOG_E("WiFi ring in the coherent pool, no pool slice to move it to (#1727)");
+        return false;
+    }
+    wifi_tcp_server_BeginWriteBufferSwap();
+    wifi_tcp_server_SetWriteBuffer(slice, sliceLen);
+    return true;
+}
+
 _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_DMA_MIN
                + 3u * COHERENT_POOL_ALIGNMENT <= COHERENT_POOL_DEFAULT_SIZE,
                "the minimum DMA layout must fit the coherent pool");
@@ -9940,8 +9977,12 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
         wifiDmaSize = WIFI_DMA_MIN;
     }
     /* #1279 r3: swap the coherent DMA buffers BEFORE the re-carve, so every
-     * refusal up to and including this one leaves the device as it was. */
-    if (!SCPI_QuiesceSdForDmaResize() ||
+     * refusal up to and including this one leaves the device as it was --
+     * except the WiFi ring, which #1727 must move out of the coherent pool
+     * first (SCPI_EvacuateWifiRingFromCoherent: an idle 1,400 B ring at
+     * worst). */
+    if (!SCPI_EvacuateWifiRingFromCoherent() ||
+        !SCPI_QuiesceSdForDmaResize() ||
         !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize, idleLayout)) {
         sd_card_manager_UnlockBuffer();
         return false;

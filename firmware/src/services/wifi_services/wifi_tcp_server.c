@@ -919,6 +919,20 @@ uint32_t wifi_tcp_server_PendingWriteBytes(void) {
     return n;
 }
 
+const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize) {
+    if (gpServerData == NULL || gpServerData->client.wMutex == NULL) {
+        if (pSize != NULL) *pSize = 0u;
+        return NULL;
+    }
+    /* Under wMutex, so the pointer and the size come from one install. */
+    xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
+    const uint8_t* base = gpServerData->client.wCirbuf.buf_ptr;
+    uint32_t size = gpServerData->client.wCirbuf.buf_size;
+    xSemaphoreGive(gpServerData->client.wMutex);
+    if (pSize != NULL) *pSize = size;
+    return base;
+}
+
 size_t wifi_tcp_server_GetWriteBuffFreeSize() {
     if (gpServerData->client.clientSocket < 0) {
         return 0;
