@@ -2,8 +2,11 @@
  * @file StreamingPrecisionCap.h
  * @brief Scale a byte-bound streaming cap term for the voltage precision (#1748).
  *
- * The transport cap term was fitted at one precision (the
- * board's default: NQ1 4, NQ3 6, NQ2 7) and carries no precision input. A higher
+ * The transport cap term carries no precision input. On NQ1 it was fitted at
+ * the board's default precision, 4. NQ2 and NQ3 reuse NQ1's CSV/JSON curves,
+ * unmeasured on those boards, and are scaled here from their own default (NQ3
+ * 6, NQ2 7), so at high precision they are under-corrected (#1759; the
+ * over-admission there predates #1748, which only lowers caps). A higher
  * precision makes every CSV or JSON row longer, so the same sample rate puts
  * more bytes on the path than the term was fitted for. NQ1 16-channel CSV to SD
  * at precision 10 writes rows about 33% longer than at precision 4 under the

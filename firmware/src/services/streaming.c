@@ -1194,9 +1194,9 @@ void Streaming_CountActiveChannels(uint16_t* out_type1Count,
     if (out_hasAD7609   != NULL) *out_hasAD7609   = has7609;
 }
 
-/* #1748: scale the byte-bound transport term for the voltage precision. It was
- * fitted at the board's default precision and has no precision input, while a
- * higher precision makes every CSV/JSON row longer. Left alone: protobuf (no
+/* #1748: scale the byte-bound transport term for the voltage precision, which
+ * lengthens CSV/JSON rows, from the board default. NQ1's curves were fitted at
+ * its default; NQ2/NQ3 reuse them, so there it under-corrects (#1759). Left alone: protobuf (no
  * formatted text) and raw output mode (CONF:ADC:USECal 2 prints integer codes,
  * so precision does not change the row; USECal is claim-guarded mid-stream like
  * precision, so it is a stable cap input). See StreamingPrecisionCap.h for the

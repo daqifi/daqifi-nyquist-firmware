@@ -140,8 +140,8 @@ choice and is kept; a stored value above 10 is not valid and gives the board
 default, in memory only.
 
 **Precision above the board default lowers the CSV, CSV-compact and JSON caps
-(#1748).** The transport term was fitted at the board default, and each extra
-decimal lengthens every row. So `Streaming_ComputeMaxFreqTermsForConfigIface`
+(#1748).** On NQ1 the transport term was fitted at the board default (4), and
+each extra decimal lengthens every row. So `Streaming_ComputeMaxFreqTermsForConfigIface`
 scales that term by row(default) / row(precision), rounding down, never to 0
 (`StreamingPrecisionCap.h`, which gives the row lengths byte for byte). Only the
 transport term is scaled. ProtoBuffer has no formatted text, raw output mode
@@ -149,7 +149,9 @@ transport term is scaled. ProtoBuffer has no formatted text, raw output mode
 is the ISR-ceiling placeholder. CSV-compact is scaled against the full-CSV row
 the term was fitted on, so at 16 channels it is unchanged. NQ1, 16-channel CSV
 over SD: 1,285 Hz at precision 4, 1,005 at 9, 963 at 10. A precision at or
-below the default changes nothing. `CONF:CAP:JSON?` publishes the scaled term
+below the default changes nothing. NQ2 and NQ3 reuse NQ1's CSV/JSON transport
+curves, unmeasured on those boards, and are scaled from their own default (NQ3
+6, NQ2 7), so at high precision they are under-corrected (#1759). `CONF:CAP:JSON?` publishes the scaled term
 in `streaming.cap_terms.transport_hz`.
 
 **Exact ties round half-to-even in stream text (#1748).** CSV and JSON format
