@@ -227,6 +227,7 @@ OSAL_RESULT test1279_sem_pend(OSAL_SEM_HANDLE_TYPE *s) {
 static uint8_t gOutBuf[64];
 static bool gOutOk;
 static bool gSwapResult;
+static uint8_t *gSwapRing;      /* #1727: the coherent WiFi ring the swap carved, if asked */
 static bool gKeep = true;       /* keepQueuedOutput: the idle restore */
 
 static void reset_world(void) {
@@ -262,7 +263,7 @@ static void do_receive(void) {
     gOutOk = WDRV_WINC_SPIReceive(gOutBuf, N);
 }
 static void do_swap(void) {
-    gSwapResult = SCPI_SwapCoherentDmaBuffers(NEW_SD, NEW_USB, NEW_WIFI, gKeep);
+    gSwapResult = SCPI_SwapCoherentDmaBuffers(NEW_SD, NEW_USB, NEW_WIFI, 0u, &gSwapRing, gKeep);
 }
 static bool payload_intact(void) {
     return memcmp(gOutBuf, gSpi.rxPayload, N) == 0;
@@ -355,11 +356,46 @@ TEST(test_swap_installs_each_consumer_once) {
     ASSERT_EQ(3, (int)i.partitionCount);
 }
 
+/* #1727: a ring size carves a fourth partition, "WiFi_ring", inside the same
+ * suspended swap, and hands it back; no ring is carved without one. A layout
+ * whose ring does not fit (the fourth alignment included) is refused with
+ * nothing changed. */
+TEST(test_swap_carves_the_wifi_ring_when_asked) {
+    reset_world();
+    do_swap();
+    ASSERT_TRUE(gSwapResult);
+    ASSERT_TRUE(gSwapRing == NULL);                    /* not asked: none carved */
+    reset_world();
+    uint32_t ringSize = CoherentPool_TotalSize() - NEW_SD - NEW_USB - NEW_WIFI
+                        - 4u * COHERENT_POOL_ALIGNMENT;
+    ringSize &= ~(COHERENT_POOL_ALIGNMENT - 1u);
+    uint8_t *ring = NULL;
+    ASSERT_TRUE(SCPI_SwapCoherentDmaBuffers(NEW_SD, NEW_USB, NEW_WIFI, ringSize, &ring, true));
+    ASSERT_TRUE(in_partition("WiFi_ring", ring, (int)ringSize));
+    ASSERT_TRUE(in_partition("SD_write", gSDCardData.writeBuffer, NEW_SD));
+    ASSERT_TRUE(in_partition("USB_write", gRunTimeUsbSttings.dmaWriteBuffer, NEW_USB));
+    CoherentPoolInfo i; snapshot(&i);
+    ASSERT_EQ(4, (int)i.partitionCount);
+    ASSERT_EQ(0, gSuspendDepth);
+    /* one byte more than fits: refused, pool untouched, no ring handed back */
+    reset_world();
+    CoherentPoolInfo before, after; snapshot(&before);
+    ring = (uint8_t *)1;
+    ASSERT_FALSE(SCPI_SwapCoherentDmaBuffers(NEW_SD, NEW_USB, NEW_WIFI,
+                                             ringSize + COHERENT_POOL_ALIGNMENT, &ring, true));
+    snapshot(&after);
+    ASSERT_TRUE(ring == NULL);
+    ASSERT_TRUE(same_pool(&before, &after));
+    ASSERT_EQ(0, gSuspendDepth);
+}
+
 /* T5: a layout that does not fit is refused with nothing changed. */
 TEST(test_oversize_layout_refused_untouched) {
     reset_world();
     CoherentPoolInfo before, after; snapshot(&before);
-    bool r = SCPI_SwapCoherentDmaBuffers(CoherentPool_TotalSize(), NEW_USB, NEW_WIFI, true);
+    uint8_t *ring = (uint8_t *)1;
+    bool r = SCPI_SwapCoherentDmaBuffers(CoherentPool_TotalSize(), NEW_USB, NEW_WIFI,
+                                         0u, &ring, true);
     snapshot(&after);
     ASSERT_FALSE(r);
     ASSERT_TRUE(same_pool(&before, &after));
@@ -585,6 +621,7 @@ int main(void) {
     RUN(test_receive_started_at_resume_uses_new_buffer);
     RUN(test_swap_installs_each_consumer_once);
     RUN(test_oversize_layout_refused_untouched);
+    RUN(test_swap_carves_the_wifi_ring_when_asked);
     RUN(test_usb_transfer_started_in_retry_yield_blocks_the_reset);
     RUN(test_usb_transfer_that_never_ends_refuses_untouched);
     RUN(test_usb_claim_alone_refuses_until_released);
