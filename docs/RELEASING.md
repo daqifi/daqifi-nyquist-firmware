@@ -93,7 +93,7 @@ This:
 
 `cut_release.sh` prints two chains: (a) the full release, with the `.hex` and `.zip`, and (b) a pre-release. By default (b) attaches **only the `.zip`**, so the in-app updater never offers it. Testers flash the `.hex` inside the zip by hand. A pre-release with no `.hex` hides nothing either: the updater skips it and keeps offering the highest release that has a `.hex`. To publish a pre-release that **customers will be offered**, cut with `--prerelease-offered-to-customers`; (b) then attaches the `.hex` too (#1742).
 
-The release attaches **both** a raw `.hex`
+A full release, and a pre-release cut with the option, attaches **both** a raw `.hex`
 (REQUIRED — the DAQiFi app's in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):
@@ -121,7 +121,7 @@ gh api repos/daqifi/daqifi-nyquist-firmware/releases \
         "\(.tag_name) prerelease=\(.prerelease) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -5
 ```
 
-The top line should be your new tag with `prerelease=false hex=true`.
+After a full release (a), the top line should be your new tag with `prerelease=false hex=true`. After a default pre-release (b), your new tag shows `prerelease=true hex=false`, and the highest version with `hex=true` should still be the current full release.
 
 ### 7. Clean up
 Delete the two asset files from the repo root (they're build artifacts, not
