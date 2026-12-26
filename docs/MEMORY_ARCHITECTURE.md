@@ -148,16 +148,21 @@ sectors), and the WiFi ring in a WiFi-only stream (a TCP retransmission takes
 the 1100 boot-depth slots, as for SD-only. Those slots were not used before:
 a queue grow that does not fit the heap clamps the pool to the queue's depth,
 and one that does fit stays grown, and costs the heap, for the rest of the
-boot. Ring sizes (digital port off / on):
+boot (until #1727, which made the queue static). Ring sizes since #1727
+(digital port off / on; the pool's +4,400 B less 2 B more per reserved slot,
+computed by the real `Streaming_ComputeAutoBuffers` in host test 1279):
 
 | channels | USB+SD: SD ring | WiFi-only: WiFi ring |
 |--:|--:|--:|
-| 1 | 91,136 / 86,528 | 160,212 / 155,812 |
-| 5 | 73,216 / 69,120 | 142,612 / 138,212 |
-| 10 | 51,200 / 47,104 | 120,612 / 116,212 |
-| 14 | 33,792 / 32,768 | 103,012 / 98,612 |
-| 15 | 32,768 / 32,768 | 98,612 / 98,304 |
+| 1 | 93,184 / 88,576 | 162,412 / 158,012 |
+| 5 | 75,776 / 71,168 | 144,812 / 140,412 |
+| 10 | 53,760 / 49,152 | 122,812 / 118,412 |
+| 14 | 35,840 / 32,768 | 105,212 / 100,812 |
+| 15 | 32,768 / 32,768 | 100,812 / 98,304 |
 | 16 | 32,768 / 32,768 | 98,304 / 98,304 |
+
+Before #1727 they were 91,136 / 73,216 / 51,200 (USB+SD) and 160,212 /
+142,612 / 120,612 (WiFi-only) at 1 / 5 / 10 channels with the port off.
 
 At the floor (USB+SD at 15–16 channels, or 14 with the digital port; WiFi-only
 at 16) nothing is idle, and the layout is the one before the rule. USB-only is

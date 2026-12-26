@@ -85,6 +85,8 @@ uint32_t StreamingBufferPool_TotalSize(void) { return STATIC_POOL_SIZE; }
  * reaches this; the tests below pass the element size explicitly. */
 #define MAX_AIN_PUBLIC_CHANNELS 16
 static size_t AInSampleList_ElementSize(uint8_t ch) { return 8u + 4u * ch; }
+/* #1727: the REAL slot cost (element + free-list index + queue item). */
+#include "gen_1279_slot.h"
 
 /* ---- The REAL functions under test, spliced verbatim ---- */
 /* The SD ring's arguments to the remainder rule, as ComputeAutoBuffers passes them. */
@@ -240,7 +242,7 @@ static AutoLayout auto_layout_nolog(StreamingInterface iface, size_t elem) {
  * 4-byte-aligned buffer total, then whole slots). */
 static uint32_t slots_left(AutoLayout l, size_t elem) {
     uint32_t bufs = (l.usb + l.wifi + l.enc + l.sdCirc + 3u) & ~3u;
-    return (STATIC_POOL_SIZE - bufs) / (uint32_t)(elem + sizeof(int16_t));
+    return (STATIC_POOL_SIZE - bufs) / (uint32_t)AInSampleList_SlotBytes(elem);
 }
 
 TEST(sd_only_ring_takes_the_idle_pool_at_5_channels) {
@@ -270,7 +272,8 @@ TEST(sd_only_ring_does_not_depend_on_the_live_queue) {
     AutoLayout l = auto_layout(StreamingInterface_SD, ELEM_16CH);
     ASSERT_EQ(l.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
     ASSERT_EQ(l.sdCirc, SD_RING(STATIC_POOL_SIZE,
-              l.usb + l.wifi + l.enc, ELEM_16CH + 2u, DEFAULT_AIN_SAMPLE_COUNT));
+              l.usb + l.wifi + l.enc, (uint32_t)AInSampleList_SlotBytes(ELEM_16CH),
+              DEFAULT_AIN_SAMPLE_COUNT));
 }
 
 /* An element so wide that 1100 slots fill the pool: nothing is idle. */
@@ -322,14 +325,16 @@ TEST(unknown_element_size_sizes_for_16_channels) {
 TEST(usb_plus_sd_ring_takes_the_idle_pool) {
     AutoLayout l = auto_layout(StreamingInterface_UsbAndSd, ELEM_5CH);
     ASSERT_EQ(l.usb, STREAMING_USB_DEFAULT);          /* USB keeps its 64 KB */
-    ASSERT_EQ(l.sdCirc, 73216u);                      /* #1641's table, 5 ch */
+    /* #1727: each SD ring +2,560 B (the pool gained 4,400 B and the 1,100
+     * reserved slots cost 2 B more each), whole sectors. #1727's check 1. */
+    ASSERT_EQ(l.sdCirc, 75776u);                      /* #1641's table 73216, 5 ch */
     ASSERT_EQ(l.poolCount, DEFAULT_AIN_SAMPLE_COUNT);
     ASSERT_TRUE(slots_left(l, ELEM_5CH) >= DEFAULT_AIN_SAMPLE_COUNT);
     AutoLayout bigger = l;
     bigger.sdCirc += 512u;
     ASSERT_TRUE(slots_left(bigger, ELEM_5CH) < DEFAULT_AIN_SAMPLE_COUNT);
-    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 1u).sdCirc, 91136u);
-    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 10u).sdCirc, 51200u);
+    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 1u).sdCirc, 93184u);  /* was 91136 */
+    ASSERT_EQ(auto_layout(StreamingInterface_UsbAndSd, 8u + 4u * 10u).sdCirc, 53760u); /* was 51200 */
 }
 
 TEST(usb_plus_sd_without_idle_slots_is_unchanged) {
@@ -357,10 +362,11 @@ TEST(wifi_only_ring_takes_the_idle_pool) {
     AutoLayout bigger = l;
     bigger.wifi += 8u;
     ASSERT_TRUE(slots_left(bigger, ELEM_5CH) < DEFAULT_AIN_SAMPLE_COUNT);
-    /* #1714's figures: 156 KB at 1 ch, 139 KB at 5, 118 KB at 10. */
-    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, 8u + 4u * 1u).wifi, 160212u);
-    ASSERT_EQ(l.wifi, 142612u);
-    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, 8u + 4u * 10u).wifi, 120612u);
+    /* #1714's figures (156 KB at 1 ch, 139 KB at 5, 118 KB at 10), each
+     * +2,200 B since #1727: the pool's 4,400 B less 2 B more per reserved slot. */
+    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, 8u + 4u * 1u).wifi, 162412u);  /* was 160212 */
+    ASSERT_EQ(l.wifi, 144812u);                                                   /* was 142612 */
+    ASSERT_EQ(auto_layout(StreamingInterface_WiFi, 8u + 4u * 10u).wifi, 122812u); /* was 120612 */
     /* The other rings are as before. */
     ASSERT_EQ(l.usb, STREAMING_USB_MIN);
     ASSERT_EQ(l.sdCirc, STREAMING_SD_CIRCULAR_MIN);
@@ -487,8 +493,8 @@ static const SdCapCell kSdOnlyCaps[] = {
  * drift detector, not a guaranteed minimum: see the model above), so a change
  * either way fails here and has to be looked at. Kept as a known limit, not answered by cutting the cap: the
  * measured card pauses top out near 107 ms (fw#1636), and the bench decides. */
-#define CSV16_KNOWN_STALL_BUF   88576u
-#define CSV16_KNOWN_PAUSE_MS    215u
+#define CSV16_KNOWN_STALL_BUF   90624u   /* #1727: was 88576 (+2,048, whole sectors) */
+#define CSV16_KNOWN_PAUSE_MS    220u     /* #1727: was 215 */
 
 TEST(every_sd_only_cap_ring_reaches_the_design_pause) {
     printf("    cell   ring    sdDma   stallBuf  B/s     ring_ms   (design %u ms)\n",
