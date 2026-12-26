@@ -40,9 +40,11 @@
  *
  * The value here is set from the exhaustive host differential in
  * tests/host/test_fixedpointfmt.c -- raise it only if that test still passes.
- * Above this the caller falls back to snprintf, which costs nothing in
- * practice: the shipped defaults are NQ1 4, NQ3 6, NQ2 7. */
-#define FIXEDFMT_MAX_PRECISION 9u
+ * 10 is the highest precision the setter accepts, so nothing a user can
+ * choose falls back to snprintf for precision alone (#1748: at 10 the
+ * fallback was the #250 slow path, under a cap that did not allow for it).
+ * The shipped defaults are NQ1 4, NQ3 6, NQ2 7. */
+#define FIXEDFMT_MAX_PRECISION 10u
 
 /* Largest magnitude accepted. Beyond this the scaled value risks exceeding
  * the uint64 intermediate at high precision, and the integer part stops being
@@ -66,7 +68,7 @@
  * entry must break the build.) */
 static const uint64_t kFixedFmtPow10[] = {
     1ull, 10ull, 100ull, 1000ull, 10000ull, 100000ull,
-    1000000ull, 10000000ull, 100000000ull, 1000000000ull
+    1000000ull, 10000000ull, 100000000ull, 1000000000ull, 10000000000ull
 };
 
 /* Raising FIXEDFMT_MAX_PRECISION without extending the table above would
@@ -215,8 +217,9 @@ static inline char* fixedfmt_to_str(double v, unsigned precision,
      *
      * The narrowing is only sound while both parts fit in 32 bits.
      * fixedfmt_can_format() bounds |v| < FIXEDFMT_MAX_ABS (1e9), which bounds
-     * `whole`; and `frac < scale <= 1e9` by construction, so the fraction needs
-     * no check. `whole` DOES get one: this function is reachable directly, and
+     * `whole`. The fraction is below `scale`, which is at most 1e9 up to
+     * precision 9; at precision 10 it is split below before narrowing (#1748).
+     * `whole` DOES get a check: this function is reachable directly, and
      * an unchecked cast would turn a precondition violation into a silently
      * truncated number instead of a clean failure. Failing closed sends the
      * caller to snprintf, which is exactly the fallback contract. */
@@ -258,14 +261,30 @@ static inline char* fixedfmt_to_str(double v, unsigned precision,
     /* Fractional digits, most significant first, zero-padded to `precision`
      * -- emitted by repeated division so a leading-zero fraction such as
      * 0.0004 keeps its zeros instead of printing as "4". */
-    uint32_t f32 = (uint32_t)frac;
-    /* kFixedFmtPow10[precision - 1] rather than `scale / 10`: precision >= 1
-     * guaranteed above, so the index is in range, and it removes one more
+    /* At precision 10 the fraction can reach 10^10, past 32 bits (#1748: the
+     * plain narrowing printed -2.5 as "-2.0705032704"). Split off its last
+     * digit with one 64-bit division, at precision 10 only, and render the
+     * leading nine through the 32-bit loop as before. Precisions 1 to 9 take
+     * exactly the old path. */
+    uint64_t fr = frac;
+    unsigned head = precision;
+    int last = -1;
+    if (precision > 9u) {
+        last = (int)(fr % 10ull);
+        fr /= 10ull;
+        head = precision - 1u;
+    }
+    uint32_t f32 = (uint32_t)fr;
+    /* kFixedFmtPow10[head - 1] rather than `scale / 10`: head >= 1 since
+     * precision >= 1, so the index is in range, and it removes one more
      * 64-bit division from the hot path. */
-    uint32_t divisor = (uint32_t)kFixedFmtPow10[precision - 1u];
-    for (unsigned i = 0u; i < precision; i++) {
+    uint32_t divisor = (uint32_t)kFixedFmtPow10[head - 1u];
+    for (unsigned i = 0u; i < head; i++) {
         *buf++ = (char)('0' + (int)((f32 / divisor) % 10u));
         divisor /= 10u;
+    }
+    if (last >= 0) {
+        *buf++ = (char)('0' + last);
     }
 
     return buf;

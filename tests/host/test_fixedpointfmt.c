@@ -225,6 +225,46 @@ static int edges(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * 2b. Precision 10 by name (#1748). At p=10 the fraction reaches 10^10, past
+ * 32 bits; rendering it through the 32-bit loop printed -2.5 as
+ * "-2.0705032704". Each value below must take the FAST path (so a fallback
+ * cannot pass it vacuously) and print exactly the literal. The rest are the
+ * largest magnitudes a board prints: NQ1's widest scale at code 4095, and
+ * NQ3's 24 V span at both ends of the 18-bit range.
+ * ------------------------------------------------------------------------- */
+static int p10_named(void)
+{
+    static const struct { double v; const char *want; } kCases[] = {
+        { -2.5,                 "-2.5000000000" },
+        { 4095.0 * 24.0 / 4096.0,   "23.9941406250" },
+        { -131072.0 * 24.0 / 262144.0, "-12.0000000000" },
+        { 131071.0 * 24.0 / 262144.0,  "11.9999084473" },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+        char buf[64];
+        if (!fixedfmt_can_format(kCases[i].v, 10u)) {
+            printf("  FAIL p=10 %.17g not on the fast path\n", kCases[i].v);
+            bad++;
+            continue;
+        }
+        char *end = fixedfmt_to_str(kCases[i].v, 10u, buf, sizeof(buf) - 1u);
+        if (end == NULL) {
+            printf("  FAIL p=10 %.17g returned NULL\n", kCases[i].v);
+            bad++;
+            continue;
+        }
+        *end = '\0';
+        if (strcmp(buf, kCases[i].want) != 0) {
+            printf("  FAIL p=10 %.17g -> \"%s\", want \"%s\"\n",
+                   kCases[i].v, buf, kCases[i].want);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* ---------------------------------------------------------------------------
  * 3. Guard behaviour — the caller depends on these to know when to fall back.
  * ------------------------------------------------------------------------- */
 static int guards(void)
@@ -243,6 +283,15 @@ static int guards(void)
     if (fixedfmt_can_format(INFINITY, 4u)) { printf("  FAIL inf accepted\n"); bad++; }
     if (fixedfmt_can_format(FIXEDFMT_MAX_ABS * 2.0, 4u)) {
         printf("  FAIL huge accepted\n"); bad++;
+    }
+    /* #1748: a value too large for the integer path is REFUSED at every
+     * precision, p=10 included, so the encoder falls back to snprintf for it
+     * rather than truncating. */
+    if (fixedfmt_can_format(FIXEDFMT_MAX_ABS, 10u)) {
+        printf("  FAIL MAX_ABS accepted at p=10\n"); bad++;
+    }
+    if (fixedfmt_can_format(-FIXEDFMT_MAX_ABS * 2.0, 10u)) {
+        printf("  FAIL -huge accepted at p=10\n"); bad++;
     }
 
     /* Too-small buffer must fail cleanly rather than writing a partial row.
@@ -272,6 +321,9 @@ int main(void)
 
     printf("  adversarial edges...\n");
     failures += edges();
+
+    printf("  precision 10 by name (#1748)...\n");
+    failures += p10_named();
 
     printf("  exhaustive NQ1 (4096 codes x 4 scales x %u precisions)...\n",
            FIXEDFMT_MAX_PRECISION);

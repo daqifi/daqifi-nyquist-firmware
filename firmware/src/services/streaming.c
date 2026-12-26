@@ -31,6 +31,7 @@
 #include "HAL/DioProbe.h"
 #include "JSON_Encoder.h"
 #include "csv_encoder.h"
+#include "StreamingPrecisionCap.h"
 #include "DaqifiPB/DaqifiOutMessage.pb.h"
 #include "DaqifiPB/NanoPB_Encoder.h"
 #include "Util/Logger.h"
@@ -1118,6 +1119,30 @@ void Streaming_CountActiveChannels(uint16_t* out_type1Count,
     if (out_hasAD7609   != NULL) *out_hasAD7609   = has7609;
 }
 
+/* #1748: scale a byte-bound cap term (transport, SD writer) for the voltage
+ * precision. Those terms were fitted at the board's default precision and have
+ * no precision input, while a higher precision makes every CSV/JSON row longer.
+ * Protobuf carries no formatted text, so it is left alone. See
+ * StreamingPrecisionCap.h for the row lengths. */
+static uint32_t Streaming_PrecisionScaledByteTerm(uint32_t hz, StreamingEncoding enc,
+                                                  uint32_t nChannels,
+                                                  const StreamingRuntimeConfig* sc,
+                                                  const tBoardConfig* bc) {
+    StreamingRowKind kind;
+    switch (enc) {
+        case Streaming_Csv:        kind = STREAMING_ROW_CSV;         break;
+        case Streaming_CsvCompact: kind = STREAMING_ROW_CSV_COMPACT; break;
+        case Streaming_Json:       kind = STREAMING_ROW_JSON;        break;
+        default:                   return hz;
+    }
+    if (sc == NULL || bc == NULL) {
+        return hz;
+    }
+    return StreamingPrec_ScaleByteTerm(hz, kind, nChannels,
+                                       (uint32_t)sc->VoltagePrecision,
+                                       (uint32_t)bc->DefaultVoltagePrecision);
+}
+
 uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
                                                      StreamingCapTerms* outTerms) {
     uint16_t type1 = 0, total = 0;
@@ -1212,6 +1237,7 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
                     (enc == Streaming_ProtoBuffer) ? 1u : 0u);
+            sdMax = Streaming_PrecisionScaledByteTerm(sdMax, enc, total, sc, bc);  /* #1748 */
             termSd = sdMax;   /* #921 */
             if (sdMax < maxFreq) maxFreq = sdMax;
         }
@@ -1241,6 +1267,7 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     uint32_t transportMax = Streaming_SessionTransportMaxFreq(
             iface, sdLogging, enc, total,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
+    transportMax = Streaming_PrecisionScaledByteTerm(transportMax, enc, total, sc, bc);  /* #1748 */
     termTransport = transportMax;   /* #921 */
     if (transportMax < maxFreq) maxFreq = transportMax;
 
