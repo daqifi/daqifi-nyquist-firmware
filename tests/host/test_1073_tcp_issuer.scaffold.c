@@ -115,6 +115,7 @@ typedef struct { int unused; } CircularBuf_t;
 #define WIFI_WBUFFER_SIZE 1400
 #define WIFI_TCP_MAX_IN_FLIGHT 2
 #define SOCK_ERR_NO_ERROR 0
+#define SOCK_ERR_BUFFER_FULL (-14)   /* socket.h: what a failed recv() request returns */
 typedef struct {
     volatile SOCKET clientSocket;
     volatile uint32_t connGeneration;
@@ -181,6 +182,9 @@ static bool gMutexHeld;
 static int gDelays, gAborts;
 static int gRetryEntries;            /* SCPI_WriteWithRetry entered */
 static int gRecvArms;
+static void (*gOnRecv)(void);        /* #1733: runs inside recv() */
+static int16_t gRecvRc;              /* #1733: what the next recv() returns */
+static int gCloses;                  /* #1733: wifi_tcp_server_CloseClientSocket calls */
 /* #1428 r4: the re-arm mailbox's state (file statics in wifi_tcp_server.c,
  * declared here because only the functions are extracted). */
 static volatile bool gRearmPending = false;
@@ -303,7 +307,14 @@ STUB void Streaming_ExitGatedCommand(void) { }
 STUB int16_t recv(int8_t sock, void *buf, uint16_t len, uint32_t timeout) {
     (void) sock; (void) buf; (void) len; (void) timeout;
     gRecvArms++;
-    return SOCK_ERR_NO_ERROR;
+    fire(&gOnRecv);
+    return gRecvRc;
+}
+/* #1733: the close a failed re-arm makes. Production's CloseClientSocket
+ * shuts the socket and clears the slot and buffers; modelled by close_client. */
+STUB void wifi_tcp_server_CloseClientSocket(void) {
+    gCloses++;
+    close_client();
 }
 STUB void microrl_set_echo(microrl_t *c, int echoOn) { c->echoOn = echoOn; }
 static char gLine[64];               /* the line the console is building */
@@ -436,6 +447,9 @@ static void reset(void) {
     gExecGeneration = 0;
     gInsertedLen = 0; gInserted[0] = '\0';
     gConsoleInits = gWrites = gRetryEntries = gRecvArms = 0;
+    gRecvRc = SOCK_ERR_NO_ERROR;
+    gCloses = 0;
+    gOnRecv = NULL;
     gRearmPending = false;
     gRearmGeneration = 0;
     gRingLen = 0;
@@ -566,6 +580,43 @@ TEST(a_delivery_waiting_at_service_time_is_not_armed_over) {
     ASSERT_TRUE(wifi_tcp_server_RearmPending());
     wifi_tcp_server_ServiceRearm();
     ASSERT_EQ(gRecvArms, 1);
+}
+
+/* #1733: the driver leaves the receive pending flag set when a recv() request
+ * fails, so nothing is ever reported for this client again, and during a WiFi
+ * stream the idle watchdog does not run. The service closes the client, so it
+ * sees the connection end and can reconnect (and send STOP). */
+TEST(a_failed_rearm_closes_its_client) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 1);
+    ASSERT_TRUE(!wifi_tcp_server_ConnIsCurrent(7u));
+}
+
+/* ...and only a failure closes: a re-arm that succeeds keeps its client. */
+TEST(a_successful_rearm_keeps_its_client) {
+    reset();
+    receive("*ESE 1\r");
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 0);
+    ASSERT_TRUE(wifi_tcp_server_ConnIsCurrent(7u));
+}
+
+/* A recv() refused because the connection was closed meanwhile (socket -1)
+ * closes nothing more: the slot is not this request's any longer. */
+static void close_on_recv(void) { close_client(); }
+TEST(a_rearm_refused_after_its_client_closed_closes_nothing_more) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    gOnRecv = close_on_recv;
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 0);
 }
 
 /* No request, no arm: the service is not a second, unconditional re-arm. */
@@ -932,6 +983,9 @@ int main(void) {
     RUN(a_request_for_a_closed_connection_arms_nothing);
     RUN(no_request_no_arm);
     RUN(a_delivery_waiting_at_service_time_is_not_armed_over);
+    RUN(a_failed_rearm_closes_its_client);
+    RUN(a_successful_rearm_keeps_its_client);
+    RUN(a_rearm_refused_after_its_client_closed_closes_nothing_more);
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
     RUN(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody);
     RUN(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody);

@@ -1138,9 +1138,19 @@ void wifi_tcp_server_ServiceRearm(void) {
         return;
     }
     if (wifi_tcp_server_ConnIsCurrent(generation)) {
-        // Nothing is pending, so neither more data nor a reset will be
-        // reported for this client; only the idle watchdog frees it.
-        LOG_E("TCP: recv re-arm failed rc=%d", (int)rc);
+        // #1733: close the client, as the accept arm and the #1418 re-arm do.
+        // The driver leaves the socket's receive-pending flag set when the
+        // request fails (recv() in socket.c), so neither data nor a reset is
+        // ever reported for this client again. A retry cannot fix that: the
+        // next recv() sees the flag, sends nothing and returns success. Kept,
+        // the client could only be freed by the idle watchdog, which does not
+        // run during a WiFi stream, so a streaming client could not even send
+        // STOP. Closed, it sees its connection end and can reconnect: a
+        // device-wide stream rides the transport grace, and a sweep bound to
+        // this connection (#1492) ends. Only this task accepts, so the slot
+        // holds `generation` or -1 here, never a successor.
+        LOG_E("TCP: recv re-arm failed rc=%d; closing the client", (int)rc);
+        wifi_tcp_server_CloseClientSocket();
     }
 }
 

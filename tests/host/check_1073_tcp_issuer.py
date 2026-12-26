@@ -136,6 +136,26 @@ MUTANTS = (
      "    if (gpServerData->client.readBufferLength != 0U) {\n",
      "    if (0) {\n",
      "a_delivery_waiting_at_service_time_is_not_armed_over"),
+    # #1733: a failed re-arm closes its client, only on failure, and only
+    # while that client is still the current one.
+    ("rearm_failure_keeps_the_client",
+     "        wifi_tcp_server_CloseClientSocket();\n",
+     "",
+     "a_failed_rearm_closes_its_client"),
+    ("rearm_closes_on_success",
+     "    if (rc == SOCK_ERR_NO_ERROR) {\n"
+     "        return;\n"
+     "    }\n",
+     "",
+     "a_successful_rearm_keeps_its_client"),
+    ("rearm_close_unchecked",
+     "        wifi_tcp_server_CloseClientSocket();\n"
+     "    }\n"
+     "}\n",
+     "    }\n"
+     "    wifi_tcp_server_CloseClientSocket();\n"
+     "}\n",
+     "a_rearm_refused_after_its_client_closed_closes_nothing_more"),
     ("b_exec_write_ungated",
      "    size_t n = wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
      "    size_t n = wifi_tcp_server_WriteBuffer(data, len);",
