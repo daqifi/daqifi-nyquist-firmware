@@ -67,6 +67,16 @@ uint32_t CoherentPool_FreeBytes(void) {
     return COHERENT_POOL_DEFAULT_SIZE - aligned;
 }
 
+bool CoherentPool_Contains(const void* p, uint32_t len) {
+    if (p == NULL || len == 0u) {
+        return false;
+    }
+    uintptr_t lo = (uintptr_t)gCoherentPool;
+    uintptr_t hi = lo + COHERENT_POOL_DEFAULT_SIZE;
+    uintptr_t a = (uintptr_t)p;
+    return (a < hi) && (a + len > lo);
+}
+
 uint32_t CoherentPool_TotalSize(void) {
     return COHERENT_POOL_DEFAULT_SIZE;
 }

@@ -265,10 +265,39 @@ def check(sd_src, iface_src, usb_src=None, wifi_src=None):
     # may remain in PrepareStreamingBuffers: a check-then-act across the
     # wifi_tcp_server_SetWriteBuffer yield is the defect.
     swap = once(p, r"\bSCPI_SwapCoherentDmaBuffers\(sdDmaSize,usbDmaSize,"
-                   r"wifiDmaSize,idleLayout\)", "prepare: the one-step DMA swap")
+                   r"wifiDmaSize,wifiCohRing,&wifiCohBuf,idleLayout\)",
+                "prepare: the one-step DMA swap")
     if not lock < swap < carve:
         raise AssertionError("prepare: the DMA swap must follow the SD buffer "
                              "lock and precede the re-carve")
+    # 5a'. (fw#1741 r2) A ring the WiFi-only text layout put in the coherent
+    # pool is moved out BEFORE the swap resets that pool, or the live ring
+    # would sit inside the new SD/USB/WINC DMA buffers. The move runs AFTER
+    # the SD quiesce, so that refusal discards no queued TCP output. All three
+    # are one short-circuit chain, so a refusal skips the rest.
+    chain = once(p, r"if\(!SCPI_QuiesceSdForDmaResize\(\)\|\|"
+                    r"!SCPI_EvacuateWifiRingFromCoherent\(\)\|\|"
+                    r"!SCPI_SwapCoherentDmaBuffers\(",
+                 "prepare: SD quiesce, then ring evacuation, then DMA swap, "
+                 "in one chain")
+    once(p, r"\bSCPI_EvacuateWifiRingFromCoherent\(", "prepare: one evacuation")
+    if not lock < chain < swap:
+        raise AssertionError("prepare: the evacuation chain must follow the SD "
+                             "buffer lock and lead into the DMA swap")
+    # 5a''. (fw#1741 r1/r2) A link measurement keeps the boot queue's depth:
+    # the cap is applied to the count the re-carve uses, and nothing
+    # reassigns it in between.
+    cap = once(p, r"\bpoolCount=PrepMeasurePoolCount\(layout,poolCount\);",
+               "prepare: the measurement queue-depth cap")
+    if not cap < carve:
+        raise AssertionError("prepare: the measurement cap must precede the "
+                             "re-carve")
+    if re.search(r"\bpoolCount=", p[cap + 1:carve].split(";", 1)[1]):
+        raise AssertionError("prepare: poolCount is reassigned between the "
+                             "measurement cap and the re-carve")
+    if not re.search(r"StreamingBufferPool_Partition\(usbSize,wifiSize,encSize,"
+                     r"sdCircSize,poolCount,", p):
+        raise AssertionError("prepare: the re-carve must take poolCount")
     for bad in ("CoherentPool_Reset(", "CoherentPool_Alloc(",
                 "WDRV_WINC_SPI_SetBuffer(", "UsbCdc_SetDmaWriteBuffer(",
                 "sd_card_manager_SetWriteBuffer(", "WDRV_WINC_SPI_WaitIdle(",
@@ -436,9 +465,10 @@ def self_test():
             "                                     sd_card_manager_GetWriteBufferSize(),\n"
             "                                     mc->sdCircularBufSize);\n", "", 1)),
         "prepare installs the DMA buffers itself": (sd, iface.replace(
-            "!SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize, idleLayout)",
+            "!SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize,\n"
+            "                                     wifiCohRing, &wifiCohBuf, idleLayout)",
             "!(CoherentPool_Reset(), SCPI_SwapCoherentDmaBuffers(sdDmaSize, "
-            "usbDmaSize, wifiDmaSize, idleLayout))", 1)),
+            "usbDmaSize, wifiDmaSize, wifiCohRing, &wifiCohBuf, idleLayout))", 1)),
         "swap never checks the USB owner": (sd, iface.replace(
             "        bool usbHeld = UsbCdc_DmaSwapAcquire(keepQueuedOutput, &discarded);",
             "        bool usbHeld = true; (void)discarded;", 1)),
@@ -458,6 +488,30 @@ def self_test():
             "            swapped = true;\n        } else {\n"
             "            (void)xTaskResumeAll();\n"
             "        WDRV_WINC_SPI_SetBuffer(wifiDmaBuf, wifiDmaSize);", 1)),
+        "evacuation call deleted": (sd, iface.replace(
+            "        !SCPI_EvacuateWifiRingFromCoherent() ||\n", "", 1)),
+        "evacuation before the SD quiesce": (sd, iface.replace(
+            "    if (!SCPI_QuiesceSdForDmaResize() ||\n"
+            "        !SCPI_EvacuateWifiRingFromCoherent() ||\n",
+            "    if (!SCPI_EvacuateWifiRingFromCoherent() ||\n"
+            "        !SCPI_QuiesceSdForDmaResize() ||\n", 1)),
+        "evacuation result ignored": (sd, iface.replace(
+            "    if (!SCPI_QuiesceSdForDmaResize() ||\n"
+            "        !SCPI_EvacuateWifiRingFromCoherent() ||\n",
+            "    (void)SCPI_EvacuateWifiRingFromCoherent();\n"
+            "    if (!SCPI_QuiesceSdForDmaResize() ||\n", 1)),
+        "measurement cap call deleted": (sd, iface.replace(
+            "    poolCount = PrepMeasurePoolCount(layout, poolCount);", "", 1)),
+        "measurement cap after the re-carve": (sd, iface.replace(
+            "    poolCount = PrepMeasurePoolCount(layout, poolCount);", "", 1).replace(
+            "    StreamingBufferPool_Partition(usbSize, wifiSize, encSize,\n",
+            "    StreamingBufferPool_Partition(usbSize, wifiSize, encSize,\n", 1).replace(
+            "    uint8_t *usbBuf, *wifiBuf, *encBuf, *sdCircBuf;\n",
+            "    poolCount = PrepMeasurePoolCount(layout, poolCount);\n"
+            "    uint8_t *usbBuf, *wifiBuf, *encBuf, *sdCircBuf;\n", 1)),
+        "poolCount overwritten after the cap": (sd, iface.replace(
+            "    uint8_t* wifiCohBuf = NULL;\n",
+            "    poolCount = 0u;\n    uint8_t* wifiCohBuf = NULL;\n", 1)),
         "helper pumps TCP from the USB task": (sd, iface.replace(
             "if (wifiQueued && !UsbCdc_CallerIsUsbTask()) {",
             "if (wifiQueued) {", 1)),

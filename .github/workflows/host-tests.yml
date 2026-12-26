@@ -554,11 +554,12 @@ on:
       # tests/host/Makefile) for the Timestamp field the fix adds; no entry
       # above matches firmware/src/state/data/.
       - 'firmware/src/state/data/AOutSample.h'
-      # #1231: test_1231_clamp_report_latch.c's Makefile target SPLICES
-      # ClampReportDue() out of this file and grep-guards that the resize-skip
-      # LOG_E is still behind it. Without this entry a change to the predicate
-      # or its call site would not trigger this job, and the gate guarding them
-      # would never run -- "a green gate constrains only what the gate runs".
+      # #1390: test_1390_queue_swap.c's Makefile target SPLICES Publish,
+      # Detach, Size and IsEmpty out of this file and grep-guards the queue's
+      # replace path (#1727: static). Without this entry a change to them would
+      # not trigger this job, and the gate guarding them would never run --
+      # "a green gate constrains only what the gate runs". (It used to name
+      # #1231's clamp latch, removed with the heap queue in #1727.)
       - 'firmware/src/state/data/AInSample.c'
       # #1443(b): run_1443b_tests' recipe (check_1443b_meas_slot_wiring.py)
       # pins that BoardData_Set sets the MEAS "converted" flag inside its
@@ -742,7 +743,7 @@ on:
       - 'firmware/src/Util/CRC32.h'
       # #1034: see the matching entry under pull_request above.
       - 'firmware/src/state/data/AOutSample.h'
-      # #1231: see the matching entry under pull_request above.
+      # #1390: see the matching entry under pull_request above.
       - 'firmware/src/state/data/AInSample.c'
       # #1443(b): run_1443b_tests' recipe (check_1443b_meas_slot_wiring.py)
       # pins that BoardData_Set sets the MEAS "converted" flag inside its

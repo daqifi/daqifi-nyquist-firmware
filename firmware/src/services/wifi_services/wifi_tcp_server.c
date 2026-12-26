@@ -647,13 +647,32 @@ static int CircularBufferToTcpWrite(uint8_t* buf, uint32_t len) {
         LOG_E("TCP: write length %lu exceeds buffer", (unsigned long)len);
         return -1;  // Error
     }
-    memcpy(gpServerData->client.writeBuffer, buf, len);
-    gpServerData->client.writeBufferLength = len;
+    /* #1727: copy once per send. A refused send (the in-flight cap, a full
+     * WINC buffer, a replaced session) keeps its bytes staged here with
+     * writeBufferLength set, and the ring consumes nothing, so this call is
+     * offered the same head again. Re-send the staged copy rather than copy
+     * it out of the ring again: in the WiFi-only text layout the ring is
+     * uncached coherent memory, and a stalled link retries many times.
+     *
+     * A non-zero writeBufferLength always describes the ring's current head:
+     * every path that drains or resets the ring outside this callback also
+     * zeroes it (wifi_tcp_server_Initialize, the two close paths,
+     * DrainPendingBufferReset, and the #1223 swap's Begin and Set). More may
+     * have been queued since; only the staged prefix is consumed now and the
+     * rest goes on the next call. A staged length longer than this offer
+     * cannot happen (the head and its chunk boundary are unchanged), but if it
+     * did the copy is simply taken again. */
+    uint32_t staged = gpServerData->client.writeBufferLength;
+    if (staged == 0u || staged > len) {
+        memcpy(gpServerData->client.writeBuffer, buf, len);
+        gpServerData->client.writeBufferLength = len;
+        staged = len;
+    }
 
     // Return number of bytes written on success, negative on error
     // Circular buffer expects this API: return >= 0 (bytes written) or < 0 (error)
     bool flushResult = TcpServerFlush();
-    return flushResult ? (int)len : -1;
+    return flushResult ? (int)staged : -1;
 }
 //==========================External Apis==========================
 
@@ -926,6 +945,27 @@ uint32_t wifi_tcp_server_PendingWriteBytes(void) {
             ? CircularBuf_NumBytesAvailable(&gpServerData->client.wCirbuf) : 0u;
     xSemaphoreGive(gpServerData->client.wMutex);
     return n;
+}
+
+uint32_t wifi_tcp_server_WriteBufferSize(void) {
+    /* Lock-free: an aligned 32-bit load (atomic on PIC32MZ). The size changes
+     * only in wifi_tcp_server_SetWriteBuffer, which runs under the stream
+     * config claim, so no stream reads it mid-change. */
+    return (gpServerData != NULL) ? gpServerData->client.wCirbuf.buf_size : 0u;
+}
+
+const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize) {
+    if (gpServerData == NULL || gpServerData->client.wMutex == NULL) {
+        if (pSize != NULL) *pSize = 0u;
+        return NULL;
+    }
+    /* Under wMutex, so the pointer and the size come from one install. */
+    xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
+    const uint8_t* base = gpServerData->client.wCirbuf.buf_ptr;
+    uint32_t size = gpServerData->client.wCirbuf.buf_size;
+    xSemaphoreGive(gpServerData->client.wMutex);
+    if (pSize != NULL) *pSize = size;
+    return base;
 }
 
 size_t wifi_tcp_server_GetWriteBuffFreeSize() {
@@ -1436,9 +1476,10 @@ bool wifi_tcp_server_ResizeWriteBuffer(uint32_t newSize) {
  *
  * client.writeBuffer is free to borrow while wMutex is held: its only reader
  * and writer is CircularBufferToTcpWrite -> TcpServerFlush, which runs only as
- * the ring's process callback inside TransmitBufferedData's wMutex region, and
- * it refills the buffer from the ring on every call, so nothing in it survives
- * between calls.  send() does not keep the pointer -- hif_send copies the
+ * the ring's process callback inside TransmitBufferedData's wMutex region.
+ * Since #1727 a refused send's copy does survive between calls, as the ring's
+ * unconsumed head, and Begin's zeroing of writeBufferLength is what discards
+ * it: the stage takes that head from the ring again.  send() does not keep the pointer -- hif_send copies the
  * payload to the WINC before returning (m2m_hif.c, nm_write_block).  It also
  * lives in gTcpServerContext, not in the pool, so no slice can overlap it.
  *

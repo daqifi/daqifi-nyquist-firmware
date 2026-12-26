@@ -5963,6 +5963,46 @@ static bool SCPI_QuiesceSdForDmaResize(void) {
     return true;
 }
 
+/* #1727: move the WiFi TCP write ring out of the coherent pool before
+ * SCPI_SwapCoherentDmaBuffers resets that pool and hands it to the DMA
+ * buffers. The WiFi-only text layout puts the ring there, and the reset
+ * would otherwise leave a live ring, holding queued output and still taking
+ * writes, inside the new SD, USB and WINC DMA buffers.
+ *
+ * The ring goes to its slice of the CURRENT streaming-pool partition. That
+ * slice is carved for it, is disjoint from every other region, and stays
+ * valid until the re-carve, which runs after the swap. In the layout that put
+ * the ring in the coherent pool it is STREAMING_WIFI_MIN (1,400 B), which
+ * holds the #1223 pair's whole stage (WIFI_WBUFFER_SIZE), so the pair
+ * re-queues everything it staged. A no-op when the ring is in the streaming
+ * pool already, so every other layout is unchanged.
+ *
+ * Queued output beyond that 1,400 B stage is dropped and logged (#1223), as
+ * any re-partition drops it. The caller runs this after every refusal it can
+ * make first (the SD quiesce), so only the swap's owner-busy refusal can
+ * follow it. That leaves an idle 1,400 B ring, the size the ring has during
+ * any USB stream; the next successful prepare sizes it again.
+ * Refuses (false) only if there is no pool slice to move to: a ring reaches
+ * the coherent pool only through a prepare whose partition succeeded, so the
+ * slice exists (inferred from the install order below, not driven). */
+static bool SCPI_EvacuateWifiRingFromCoherent(void) {
+    uint32_t ringSize = 0u;
+    const uint8_t* ring = wifi_tcp_server_WriteBufferRegion(&ringSize);
+    if (!CoherentPool_Contains(ring, ringSize)) {
+        return true;
+    }
+    uint8_t* slice = NULL;
+    uint32_t sliceLen = 0u;
+    StreamingBufferPool_GetWifi(&slice, &sliceLen);
+    if (slice == NULL || sliceLen == 0u || CoherentPool_Contains(slice, sliceLen)) {
+        LOG_E("WiFi ring in the coherent pool, no pool slice to move it to (#1727)");
+        return false;
+    }
+    wifi_tcp_server_BeginWriteBufferSwap();
+    wifi_tcp_server_SetWriteBuffer(slice, sliceLen);
+    return true;
+}
+
 _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_DMA_MIN
                + 3u * COHERENT_POOL_ALIGNMENT <= COHERENT_POOL_DEFAULT_SIZE,
                "the minimum DMA layout must fit the coherent pool");
@@ -5980,6 +6020,10 @@ _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_
  *   SD_write   sd_card_manager_DmaSwapAcquire (state IDLE/INIT, mode NONE,
  *                                              no task mid-copy)
  *   WiFi_SPI   WDRV_WINC_SPI_IdleForSwap      (busy flags, r3)
+ *   WiFi_ring  no DMA owner: a CPU-only ring (#1727), carved here when
+ *              wifiRingSize != 0 and installed by the caller; a ring left
+ *              from the last session was moved out before this runs
+ *              (SCPI_EvacuateWifiRingFromCoherent)
  * Each Acquire's header comment carries its proof that nothing can START a
  * transfer from the old region once the scheduler is suspended.
  *
@@ -5995,10 +6039,13 @@ _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_
  * with NOTHING changed if an owner stays busy for 1 s or the layout does not
  * fit. */
 static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
-                                        uint32_t wifiDmaSize, bool keepQueuedOutput) {
+                                        uint32_t wifiDmaSize, uint32_t wifiRingSize,
+                                        uint8_t** pWifiRing, bool keepQueuedOutput) {
     enum { BUSY_USB = 1u, BUSY_SD = 2u, BUSY_WINC = 4u };
-    if ((uint64_t)sdDmaSize + usbDmaSize + wifiDmaSize + 3u * COHERENT_POOL_ALIGNMENT
-            > CoherentPool_TotalSize()) {
+    *pWifiRing = NULL;
+    uint32_t allocs = (wifiRingSize != 0u) ? 4u : 3u;   /* one alignment each */
+    if ((uint64_t)sdDmaSize + usbDmaSize + wifiDmaSize + wifiRingSize
+            + allocs * COHERENT_POOL_ALIGNMENT > CoherentPool_TotalSize()) {
         return false;
     }
     uint32_t discarded = 0u;
@@ -6015,6 +6062,12 @@ static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
             uint8_t *sdDmaBuf   = CoherentPool_Alloc("SD_write", sdDmaSize);
             uint8_t *usbDmaBuf  = CoherentPool_Alloc("USB_write", usbDmaSize);
             uint8_t *wifiDmaBuf = CoherentPool_Alloc("WiFi_SPI", wifiDmaSize);
+            /* #1727: CPU-only, so no owner to acquire. The ring is installed
+             * by the caller after the re-carve, and the old one was moved
+             * out of this pool before the reset (SCPI_EvacuateWifiRingFromCoherent). */
+            if (wifiRingSize != 0u) {
+                *pWifiRing = CoherentPool_Alloc("WiFi_ring", wifiRingSize);
+            }
             sd_card_manager_DmaSwapCommitAndRelease(sdDmaBuf, sdDmaSize);
             UsbCdc_DmaSwapCommitAndRelease(usbDmaBuf, usbDmaSize);
             WDRV_WINC_SPI_SetBuffer(wifiDmaBuf, wifiDmaSize);
@@ -9569,8 +9622,10 @@ static scpi_result_t SCPI_SetMemWifiBuf(scpi_t * context) {
 }
 
 static scpi_result_t SCPI_GetMemWifiBuf(scpi_t * context) {
-    // #494: see SCPI_GetMemSdBuf.
-    SCPI_ResultInt32(context, (int32_t)StreamingBufferPool_WifiSize());
+    // #494: see SCPI_GetMemSdBuf. #1727: the ring's real size. In the
+    // WiFi-only text layout the ring is in the coherent pool and the pool's
+    // WiFi slice (StreamingBufferPool_WifiSize) is an idle 1,400 B.
+    SCPI_ResultInt32(context, (int32_t)wifi_tcp_server_WriteBufferSize());
     return SCPI_RES_OK;
 }
 
@@ -9715,8 +9770,10 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
                 (unsigned)(samplePoolCap * elemSize));
     scpi_printf(context, "SampleNextFreeBytes=%u\r\n",
                 (unsigned)(samplePoolCap * sizeof(int16_t)));
+    /* #1727: the queue's items are 2-byte slot indices carved in the
+     * streaming pool; its control block is static. No heap. */
     scpi_printf(context, "SampleQueueBytes=%u\r\n",
-                (unsigned)(samplePoolCap * sizeof(void*) + 80));
+                (unsigned)(samplePoolCap * sizeof(AInSampleQueueItem_t)));
     scpi_printf(context, "SamplePoolInUse=%u\r\n",
                 (unsigned)AInSampleList_PoolInUse());
     scpi_printf(context, "SamplePoolMaxUsed=%u\r\n",
@@ -9730,7 +9787,32 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
      * #828 convention: existing keys keep their name, value and order. */
     scpi_printf(context, "StreamingPoolTotal=%u\r\n",
                 (unsigned)StreamingBufferPool_TotalSize());
+    /* #1727: where the WiFi TCP write ring lives and how big it is. The
+     * WiFi-only text layout puts it in the coherent pool (1), every other
+     * layout in the streaming pool (0). Appended per the #828 convention. */
+    uint32_t wifiRingBytes = 0u;
+    const uint8_t* wifiRing = wifi_tcp_server_WriteBufferRegion(&wifiRingBytes);
+    scpi_printf(context, "WifiRingBytes=%u\r\n", (unsigned)wifiRingBytes);
+    scpi_printf(context, "WifiRingCoherent=%u\r\n",
+                CoherentPool_Contains(wifiRing, wifiRingBytes) ? 1u : 0u);
     return SCPI_RES_OK;
+}
+
+/* #1727 (fw#1741 r1): a link measurement keeps the queue depth it had before
+ * the static queue. The finder and THRoughput trip at 95% of
+ * AInSampleList_PoolCapacity(), so their verdict is calibrated to the depth.
+ * Before #1727 a larger carve was clamped to the boot queue
+ * (DEFAULT_AIN_SAMPLE_COUNT) whenever the heap could not grow it, which a
+ * maximized measurement carve never could. Every carved slot is usable now, so
+ * without this cap a 1-channel run is ~4.6x deeper and an over-rate step would
+ * score clean -- the #1714 ring pin, for slots. Both modes: a manual count
+ * above the boot queue was clamped too. 0 means "as many as fit". */
+static uint32_t PrepMeasurePoolCount(PrepLayout layout, uint32_t poolCount) {
+    if (layout == PREP_LAYOUT_MEASURE &&
+        (poolCount == 0u || poolCount > DEFAULT_AIN_SAMPLE_COUNT)) {
+        return DEFAULT_AIN_SAMPLE_COUNT;
+    }
+    return poolCount;
 }
 
 // #520: shared streaming-buffer prepare — auto-balance partition of the
@@ -9752,6 +9834,7 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     const bool idleLayout = (layout == PREP_LAYOUT_IDLE);
     uint32_t usbSize, wifiSize, sdCircSize;
     uint32_t sdDmaSize, usbDmaSize, wifiDmaSize, encSize;
+    uint32_t wifiCohRing = 0u;   /* #1727: 0 = the WiFi ring stays in the streaming pool */
 
     /* #703: this function re-partitions the streaming pool and pointer-swaps the
      * SD circular buffer. An in-flight async SD read/CRC/LIST op streams into
@@ -9797,9 +9880,12 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * a stream. */
     if (isAutoMode && !idleLayout) {
         uint32_t autoPoolCount = 0u;
+        /* #1727: only a stream gets the coherent WiFi ring; a link
+         * measurement keeps #1714's pool ring (the clamp below). */
         Streaming_ComputeAutoBuffers(&usbSize, &wifiSize, &sdCircSize,
                                      &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize,
-                                     sampleElemSize, &autoPoolCount);
+                                     sampleElemSize, &autoPoolCount,
+                                     (layout == PREP_LAYOUT_STREAM) ? &wifiCohRing : NULL);
         if (autoPoolCount != 0u) {
             poolCount = autoPoolCount;   /* #1631: SD-only carves exactly the queue */
         }
@@ -9825,6 +9911,8 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
         wifiDmaSize = WIFI_DMA_MAX;
         encSize    = mc->encoderBufSize ? mc->encoderBufSize : ENCODER_BUFFER_DEFAULT;
     }
+
+    poolCount = PrepMeasurePoolCount(layout, poolCount);   /* #1727 (fw#1741 r1) */
 
     // Wait for any in-flight USB DMA write before swapping buffers; ABORT on
     // timeout rather than proceeding (#486) — swapping the write buffer while
@@ -9931,16 +10019,36 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     if (sdDmaSize   < SD_CARD_MANAGER_MIN_WBUFFER_SIZE) sdDmaSize   = SD_CARD_MANAGER_MIN_WBUFFER_SIZE;
     if (usbDmaSize  < USBCDC_DMA_WBUFFER_MIN)           usbDmaSize  = USBCDC_DMA_WBUFFER_MIN;
     if (wifiDmaSize < WIFI_DMA_MIN)                     wifiDmaSize = WIFI_DMA_MIN;
-    uint32_t totalDma = sdDmaSize + usbDmaSize + wifiDmaSize + 3 * COHERENT_POOL_ALIGNMENT;
+    uint32_t totalDma = sdDmaSize + usbDmaSize + wifiDmaSize + wifiCohRing
+                        + ((wifiCohRing != 0u) ? 4u : 3u) * COHERENT_POOL_ALIGNMENT;
     if (totalDma > CoherentPool_TotalSize()) {
         sdDmaSize = SD_CARD_MANAGER_MIN_WBUFFER_SIZE;
         usbDmaSize = USBCDC_DMA_WBUFFER_MIN;
         wifiDmaSize = WIFI_DMA_MIN;
+        if (wifiCohRing != 0u) {          /* #1727: back to the pool ring */
+            wifiCohRing = 0u;
+            wifiSize = STREAMING_WIFI_WIFI_ONLY;
+        }
     }
     /* #1279 r3: swap the coherent DMA buffers BEFORE the re-carve, so every
-     * refusal up to and including this one leaves the device as it was. */
+     * refusal up to and including this one leaves the device as it was --
+     * except the WiFi ring, which #1727 must move out of the coherent pool
+     * before the reset (SCPI_EvacuateWifiRingFromCoherent).
+     *
+     * fw#1741 r2: the evacuation runs AFTER the SD quiesce, so that refusal
+     * discards nothing. It cannot run after the swap's owner checks: those
+     * are made with the scheduler suspended, and the evacuation takes wMutex
+     * and waits on tcpInFlight. So a swap refused after it (an owner busy for
+     * 1 s) leaves an idle 1,400 B ring, and any queued TCP output beyond the
+     * 1,400 B the #1223 stage keeps is dropped, logged by
+     * wifi_tcp_server_SetWriteBuffer ("WiFi buffer swap: dropped N of M").
+     * Those are the same bytes a successful prepare drops (#1223; uncounted,
+     * #1743). */
+    uint8_t* wifiCohBuf = NULL;
     if (!SCPI_QuiesceSdForDmaResize() ||
-        !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize, idleLayout)) {
+        !SCPI_EvacuateWifiRingFromCoherent() ||
+        !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize,
+                                     wifiCohRing, &wifiCohBuf, idleLayout)) {
         sd_card_manager_UnlockBuffer();
         return false;
     }
@@ -9969,9 +10077,17 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     // until the WiFi swap re-queues it. No return may come between the two.
     // No abort path needs undoing: every one is above, before anything in the
     // rings moved.
+    //
+    // #1727: in the WiFi-only text layout the ring is the coherent WiFi_ring
+    // just carved, and the pool's WiFi slice (STREAMING_WIFI_MIN) is idle --
+    // it is where the next prepare moves the ring before its reset.
     wifi_tcp_server_BeginWriteBufferSwap();
     UsbCdc_SetWriteBuffer(usbBuf, usbLen);
-    wifi_tcp_server_SetWriteBuffer(wifiBuf, wifiLen);
+    if (wifiCohBuf != NULL) {
+        wifi_tcp_server_SetWriteBuffer(wifiCohBuf, wifiCohRing);
+    } else {
+        wifi_tcp_server_SetWriteBuffer(wifiBuf, wifiLen);
+    }
     Streaming_SetEncoderBuffer(encBuf, encLen);
     sd_card_manager_SetCircularBuffer(sdCircBuf, sdCircLen);
     /* #703: swap complete — release the SD buffer lock. Any SD op that armed
@@ -10014,10 +10130,11 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * with these arguments it takes its own bail-out, which is where the
      * invalidation lives, so there is one implementation rather than two kept
      * in step. */
-    void* sPoolMem; int16_t* sFreeMem; uint32_t sCount; size_t sElemSz;
-    StreamingBufferPool_GetSamplePool(&sPoolMem, &sFreeMem, &sCount, &sElemSz);
-    AInSampleList_InitializeExternal(sPoolMem, sFreeMem, sCount, sElemSz);
-    if (sPoolMem == NULL || sFreeMem == NULL || sCount == 0 || sElemSz == 0) {
+    void* sPoolMem; int16_t* sFreeMem; uint16_t* sQueueMem; uint32_t sCount; size_t sElemSz;
+    StreamingBufferPool_GetSamplePool(&sPoolMem, &sFreeMem, &sQueueMem, &sCount, &sElemSz);
+    AInSampleList_InitializeExternal(sPoolMem, sFreeMem, sQueueMem, sCount, sElemSz);
+    if (sPoolMem == NULL || sFreeMem == NULL || sQueueMem == NULL ||
+        sCount == 0 || sElemSz == 0) {
         /* #1000 class: 153 bytes of fixed text plus four substitutions, so
           * the whole remedy was cut -- an operator saw the refusal and never
           * saw SYST:MEM:AUTO. The two %p were dropped rather than the remedy:

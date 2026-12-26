@@ -554,6 +554,20 @@ void wifi_tcp_server_BeginWriteBufferSwap(void);
 void wifi_tcp_server_SetWriteBuffer(uint8_t* buf, uint32_t size);
 
 /**
+ * #1727: the TCP write ring's current region (base, and its size in *pSize),
+ * for the evacuation before the coherent pool is reset and for
+ * SYSTem:MEMory:FREE?.  NULL, size 0, before the server is initialized.
+ */
+const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize);
+
+/**
+ * #1727: the TCP write ring's capacity in bytes, lock-free, for the streaming
+ * hot path. Not the streaming pool's WiFi slice: the WiFi-only text layout
+ * keeps the ring in the coherent pool and leaves that slice at 1,400 B.
+ */
+uint32_t wifi_tcp_server_WriteBufferSize(void);
+
+/**
  * True when a TCP client is currently connected (socket open).
  * Used by the WINC idle-gate (#331) to skip pacing when the control
  * plane is in use.

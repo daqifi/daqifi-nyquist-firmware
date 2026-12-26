@@ -156,16 +156,31 @@ extern "C" {
         return &set->Values[set->channelCount];
     }
 
+    /**
+     * #1727: a sample queue item is the slot's INDEX in the pool, not a
+     * pointer, and the queue's storage is carved in the streaming pool next to
+     * the slots and their free list (StreamingBufferPool_GetSamplePool). So a
+     * slot costs its element, its free-list index and its queue item, and no
+     * heap. MAX_AIN_SAMPLE_COUNT must stay below the item type's range.
+     */
+    typedef uint16_t AInSampleQueueItem_t;
+
+    /** #1727: the pool bytes one sample slot costs, for every layout calculation. */
+    static inline size_t AInSampleList_SlotBytes(size_t elementSize) {
+        return elementSize + sizeof(int16_t) + sizeof(AInSampleQueueItem_t);
+    }
+
     // Define a storage class for analog input channels
 
     /**
      * Default sample pool depth.
      * Used when no runtime override is configured (MemoryConfig.samplePoolCount = 0).
      *
-     * Memory per sample depends on enabled channel count:
-     *   1ch: 14 bytes (12 data + 2 nextFree)
-     *   8ch: 42 bytes (40 data + 2 nextFree)
-     *  16ch: 74 bytes (72 data + 2 nextFree)
+     * Memory per sample depends on enabled channel count
+     * (AInSampleList_SlotBytes; #1727 added the 2-byte queue item):
+     *   1ch: 16 bytes (12 data + 2 nextFree + 2 queue item)
+     *   8ch: 44 bytes (40 data + 2 nextFree + 2 queue item)
+     *  16ch: 76 bytes (72 data + 2 nextFree + 2 queue item)
      *
      * Default 1100 @ 16ch = ~81 KB (was 231 KB before compact pool).
      * At 1ch, same 194KB pool yields ~14,000 samples.
@@ -173,6 +188,8 @@ extern "C" {
 #define DEFAULT_AIN_SAMPLE_COUNT 1100
 #define MIN_AIN_SAMPLE_COUNT     100
 #define MAX_AIN_SAMPLE_COUNT     10000
+    _Static_assert(MAX_AIN_SAMPLE_COUNT <= 32767,
+                   "#1727: slot indices are int16_t in the free list and uint16_t in the queue");
     ARRAYWRAPPERDEF(AInSampleArray, AInSample, MAX_AIN_CHANNEL);
 
     /**
@@ -188,15 +205,18 @@ extern "C" {
      * @brief Initializes using externally-provided pool memory.
      *
      * Like AInSampleList_Initialize but uses caller-provided memory for
-     * the sample pool and free-list arrays (e.g., from StreamingBufferPool).
-     * The FreeRTOS queue is still heap-allocated.
+     * the sample pool, the free list AND the queue's storage (#1727), all from
+     * StreamingBufferPool. The queue is (re)created statically over queueMem,
+     * so this path uses no heap.
      *
      * @param poolMem       Pre-allocated byte array for sample pool
      * @param freeMem       Pre-allocated array of int16_t[maxSize]
+     * @param queueMem      Pre-allocated array of AInSampleQueueItem_t[maxSize]
      * @param maxSize       Number of samples the arrays can hold
      * @param elementSize   Bytes per sample element (from AInSampleList_ElementSize)
      */
     void AInSampleList_InitializeExternal(void* poolMem, int16_t* freeMem,
+                                           AInSampleQueueItem_t* queueMem,
                                            size_t maxSize, size_t elementSize);
 
     /**
