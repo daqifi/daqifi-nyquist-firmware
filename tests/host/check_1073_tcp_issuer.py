@@ -121,21 +121,76 @@ MUTANTS = (
      "two_requests_across_a_reconnect_arm_once_on_the_current_generation"),
     ("rearm_generation_unchecked",
      "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n"
+     "        gRearmFailures = 0U;\n"
      "        return;\n"
-     "    }\n",
-     "",
+     "    }\n"
+     "    if (gpServerData->client.readBufferLength != 0U) {\n",
+     "    if (gpServerData->client.readBufferLength != 0U) {\n",
      "a_request_for_a_replaced_connection_arms_nothing"),
     ("rearm_without_a_request",
-     "    if (!pending) {\n"
+     "    } else {\n"
      "        return;\n"
-     "    }\n",
-     "    generation = gServer.client.connGeneration;\n",
+     "    }\n"
+     "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n",
+     "    } else {\n"
+     "        generation = gServer.client.connGeneration;\n"
+     "    }\n"
+     "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n",
      "no_request_no_arm"),
     # #1428 r5: the service arms over a delivery WifiTask has not consumed.
     ("rearm_over_an_unconsumed_delivery",
      "    if (gpServerData->client.readBufferLength != 0U) {\n",
      "    if (0) {\n",
      "a_delivery_waiting_at_service_time_is_not_armed_over"),
+    # #1733: a refused re-arm is retried, spaced, bounded, reset by a success,
+    # and the client closed at the bound -- only while it is still current.
+    ("rearm_never_retried",
+     "    if (++gRearmFailures < REARM_MAX_TRIES) {",
+     "    if (++gRearmFailures < 1U) {",
+     "a_refused_rearm_is_retried_and_its_client_kept"),
+    ("rearm_retry_unspaced",
+     "pdMS_TO_TICKS(REARM_RETRY_MS)",
+     "pdMS_TO_TICKS(0U)",
+     "a_retry_waits_its_spacing"),
+    ("rearm_spacing_too_short_for_the_backstop",
+     "#define REARM_RETRY_MS  100U",
+     "#define REARM_RETRY_MS   60U",
+     "the_retries_alone_never_reach_the_zero_grant_backstop"),
+    ("rearm_non_refusal_retried_like_a_refusal",
+     "    if (rc != SOCK_ERR_BUFFER_FULL) {\n        // #1733: not a refusal.",
+     "    if (0) {\n        // #1733: not a refusal.",
+     "a_rearm_failure_that_is_not_a_refusal_closes_the_client_at_once"),
+    ("rearm_bound_never_closes",
+     "    wifi_tcp_server_CloseClientSocket();\n}\n",
+     "}\n",
+     "refusals_up_to_the_bound_close_the_client"),
+    ("rearm_success_keeps_the_count",
+     "        gRearmFailures = 0U;    // separate brief refusals never add up\n",
+     "",
+     "a_success_resets_the_refusal_count"),
+    ("rearm_close_unchecked",
+     "        return;\n"
+     "    }\n"
+     "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n"
+     "        gRearmFailures = 0U;\n"
+     "        return;\n"
+     "    }\n"
+     "    if (rc != SOCK_ERR_BUFFER_FULL) {",
+     "        return;\n"
+     "    }\n"
+     "    if (rc != SOCK_ERR_BUFFER_FULL) {",
+     "a_rearm_refused_after_its_client_closed_closes_nothing_more"),
+    ("rearm_retry_outlives_a_gone_connection",
+     "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n"
+     "        gRearmFailures = 0U;\n"
+     "        return;\n"
+     "    }\n"
+     "    if (gpServerData->client.readBufferLength != 0U) {\n",
+     "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n"
+     "        return;\n"
+     "    }\n"
+     "    if (gpServerData->client.readBufferLength != 0U) {\n",
+     "a_retry_for_a_gone_connection_arms_and_closes_nothing"),
     ("b_exec_write_ungated",
      "    size_t n = wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);",
      "    size_t n = wifi_tcp_server_WriteBuffer(data, len);",
@@ -307,11 +362,59 @@ def _extract(src, sig):
         hf.require_accounted = real
 
 
+# #1733: the re-arm retry's constants and state, taken verbatim from
+# wifi_tcp_server.c so the cases run the spacing and the bound the firmware
+# has, not a copy. Each pattern must match exactly one line.
+DECLS = (
+    r"#define REARM_RETRY_MS\s+\S+",
+    r"#define REARM_MAX_TRIES\s+\S+",
+    r"static volatile uint32_t gRearmFailures = 0;",
+    r"static uint32_t gRearmRetryGeneration = 0;",
+    r"static TickType_t gRearmFailedAt = 0;",
+)
+
+
+# #1733: the zero-grant backstop's constants, taken verbatim from
+# wifi_manager.c so the backstop pin measures against the window and the
+# threshold the firmware has, not a copy.
+WM_DECLS = (
+    r"#define WINC_ZERO_GRANT_WINDOW_MS\s+\S+",
+    r"#define WINC_ZERO_GRANT_SLOT_MS\s+\S+",
+    r"#define WINC_ZERO_GRANT_MIN\s+\S+",
+)
+WIFI_MANAGER = os.path.join(FW, "wifi_services", "wifi_manager.c")
+
+
+def wm_decls_text():
+    with open(WIFI_MANAGER, "r", encoding="utf-8", errors="strict") as fh:
+        src = fh.read()
+    out = []
+    for pat in WM_DECLS:
+        hits = re.findall(r"(?m)^" + pat, src)
+        if len(hits) != 1:
+            raise Refused("%d lines match %r in wifi_manager.c" % (len(hits), pat))
+        out.append(hits[0])
+    return "\n".join(out)
+
+
+def decls_text(src):
+    out = []
+    for pat in DECLS:
+        hits = re.findall(r"(?m)^" + pat, src)
+        if len(hits) != 1:
+            raise Refused("%d lines match %r in wifi_tcp_server.c" % (len(hits), pat))
+        out.append(hits[0])
+    return "\n".join(out)
+
+
 def funcs_text():
     parts = []
     for path, sigs in SOURCES:
         with open(path, "r", encoding="utf-8", errors="strict") as fh:
             src = fh.read()
+        if path.endswith("wifi_tcp_server.c"):
+            parts.append(decls_text(src))
+            parts.append(wm_decls_text())
         for sig in sigs:
             body = _extract(src, sig)
             if body is None:

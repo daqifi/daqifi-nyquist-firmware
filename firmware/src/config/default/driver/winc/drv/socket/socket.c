@@ -1027,7 +1027,35 @@ int16_t recv(SOCKET sock, void *pvRecvBuf, uint16_t u16BufLen, uint32_t u32Timeo
             s16Ret = SOCKET_REQUEST(u8Cmd, (uint8_t*)&strRecv, sizeof(tstrRecvCmd), NULL , 0, 0);
             if(s16Ret != SOCK_ERR_NO_ERROR)
             {
-                s16Ret = SOCK_ERR_BUFFER_FULL;
+                /* DAQiFi #1733: a request the module refused leaves nothing
+                 * pending, so say so. Left set, the next recv() would send
+                 * nothing and return success, and no receive could ever be
+                 * armed again on this socket (upstream wireless_wifi#9).
+                 * Only M2M_ERR_MEM_ALLOC says that: hif_send() returns it
+                 * from its no-buffer branch alone, before anything is
+                 * written (m2m_hif.c; setsockopt() above resends on it for
+                 * the same reason). Any other failure may come after the
+                 * request reached the module -- hif_send()'s chip_sleep()
+                 * tail returns a bus error after the hand-back, with no
+                 * reset -- so the flag stays set as the vendor left it:
+                 * clearing it there would let the next recv() arm a second
+                 * receive. Other failures never reached the module (a failed
+                 * wake, a CTRL_2 write that did not land), and they cannot be
+                 * told from the sleep tail: all return a bus error. So only a
+                 * refusal returns SOCK_ERR_BUFFER_FULL, which means "nothing
+                 * is pending, ask again". Every other failure returns
+                 * SOCK_ERR_INVALID with the flag left set: the request's fate
+                 * is unknown, the caller must not retry on this socket, and
+                 * shutdown() clears the entry. */
+                if(s16Ret == M2M_ERR_MEM_ALLOC)
+                {
+                    gastrSockets[sock].bIsRecvPending = 0;
+                    s16Ret = SOCK_ERR_BUFFER_FULL;
+                }
+                else
+                {
+                    s16Ret = SOCK_ERR_INVALID;
+                }
             }
         }
     }
