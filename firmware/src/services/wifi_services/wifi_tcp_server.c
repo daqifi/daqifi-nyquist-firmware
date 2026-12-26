@@ -1197,10 +1197,13 @@ void wifi_tcp_server_ServiceRearm(void) {
     // Still refused after about 1 s: close the client, as the #1418 re-arm
     // does (the accept arm's close is #1732). Kept, it could only be freed by
     // the idle watchdog, which does not run during a WiFi stream, so a
-    // streaming client could not even send STOP. Closed, it sees its connection end and can
-    // reconnect: a device-wide stream rides the transport grace, and a sweep
-    // bound to this connection (#1492) ends. Only this task accepts, so the
-    // slot holds `generation` or -1 here, never a successor.
+    // streaming client could not even send STOP. The close frees the slot for
+    // a new connection, a sweep bound to this one (#1492) ends, and a
+    // device-wide stream rides the transport grace. Telling the client is best
+    // effort: the close request needs the same TX buffers and can be refused
+    // too, and then the module keeps the connection until the client gives up
+    // or the next WINC reset (CloseClientSocket, #1734). Only this task
+    // accepts, so the slot holds `generation` or -1 here, never a successor.
     gRearmFailures = 0U;
     LOG_E("TCP: recv re-arm refused %u times, last rc=%d; closing the client",
           (unsigned)REARM_MAX_TRIES, (int)rc);
