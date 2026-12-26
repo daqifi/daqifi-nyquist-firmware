@@ -60,6 +60,12 @@ void CoherentPool_Reset(void);
 uint8_t* CoherentPool_Alloc(const char* name, uint32_t size);
 
 /**
+ * @brief True when any byte of [p, p + len) lies inside the pool (#1727).
+ *        Used to find a buffer that must leave before CoherentPool_Reset.
+ */
+bool CoherentPool_Contains(const void* p, uint32_t len);
+
+/**
  * @brief Query remaining free bytes in the pool.
  */
 uint32_t CoherentPool_FreeBytes(void);

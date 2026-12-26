@@ -125,8 +125,10 @@ void StreamingBufferPool_GetEncoder(uint8_t** buf, uint32_t* size);
 /** Get current SD circular buffer region */
 void StreamingBufferPool_GetSdCircular(uint8_t** buf, uint32_t* size);
 
-/** Get current sample pool region, count, and per-element size */
+/** Get current sample pool region, its free list and queue storage (#1727),
+ *  count, and per-element size */
 void StreamingBufferPool_GetSamplePool(void** poolBuf, int16_t** nextFreeBuf,
+                                        uint16_t** queueBuf, /* AInSampleQueueItem_t */
                                         uint32_t* count, size_t* elementSize);
 
 /** Query total pool size */

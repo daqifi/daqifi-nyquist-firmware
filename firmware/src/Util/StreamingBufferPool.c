@@ -206,8 +206,16 @@
  * same quantum #824/#925/#958/#956/#914 used; the link, not that arithmetic,
  * showed it suffices. Cost on this file's rule: 512/74 = ~7 slots at 16
  * channels, USABLE slots in the two pool-bound columns. */
-#define STATIC_POOL_SIZE ((194U * 1024U) - 1024U - 512U - 512U - 512U - 2048U - 512U - 512U - 2560U - 512U)
+/* #1727: + 4400 B from the FreeRTOS heap. The sample queue's item storage
+ * moved from the heap into this pool (AInSampleList_SlotBytes), so
+ * configTOTAL_HEAP_SIZE gave up the boot queue's block (1100 slots x 4 B
+ * pointer items + its 80 B struct = 4480 B) and the pool takes the 4400 B of
+ * storage back here; the StaticQueue_t (~80 B) is in AInSample.c's BSS. */
+#define STATIC_POOL_SIZE ((194U * 1024U) - 1024U - 512U - 512U - 512U - 2048U - 512U - 512U - 2560U - 512U + 4400U)
 static uint8_t gPoolStorage[STATIC_POOL_SIZE];
+
+_Static_assert(sizeof(AInSampleQueueItem_t) == sizeof(uint16_t),
+               "#1727: the pool header hands out the queue storage as uint16_t");
 
 /* The overcommit fallback below carves these four minimums and expects the
  * remainder to host the sample pool — so the minimums must comfortably fit.
@@ -255,8 +263,8 @@ void StreamingBufferPool_Partition(uint32_t usbSize, uint32_t wifiSize,
         sampleElementSize = AInSampleList_ElementSize(MAX_AIN_PUBLIC_CHANNELS);
     }
 
-    /* Per-sample memory cost: data element + free-list index */
-    size_t sampleBytes = sampleElementSize + sizeof(int16_t);
+    /* Per-sample memory cost: data element + free-list index + queue item */
+    size_t sampleBytes = AInSampleList_SlotBytes(sampleElementSize);
 
     /* Clamp buffer minimums */
     if (usbSize < STREAMING_USB_MIN) usbSize = STREAMING_USB_MIN;
@@ -339,15 +347,18 @@ void StreamingBufferPool_GetWifi(uint8_t** buf, uint32_t* size) {
 }
 
 void StreamingBufferPool_GetSamplePool(void** poolBuf, int16_t** nextFreeBuf,
+                                        uint16_t** queueBuf,
                                         uint32_t* count, size_t* elementSize) {
     if (gPool == NULL || gSampleCount == 0 || gSampleElementSize == 0) {
         *poolBuf = NULL;
         *nextFreeBuf = NULL;
+        *queueBuf = NULL;
         *count = 0;
         *elementSize = 0;
         return;
     }
-    /* Layout: [USB | WiFi | encoder | SD_circular | <align> | samplePool[count] | nextFree[count]] */
+    /* Layout: [USB | WiFi | encoder | SD_circular | <align> | samplePool[count]
+     *          | <align> | nextFree[count] | queue[count]]  (#1727: queue) */
     uintptr_t base = (uintptr_t)gPool;
     uintptr_t off = (uintptr_t)(gUsbSize + gWifiSize + gEncoderSize + gSdCircularSize);
 
@@ -358,15 +369,21 @@ void StreamingBufferPool_GetSamplePool(void** poolBuf, int16_t** nextFreeBuf,
     /* int16_t needs 2-byte alignment */
     nextFreeOff = (nextFreeOff + 1U) & ~1U;
 
+    /* #1727: the queue's items follow the free list; both are 2-byte, so it
+     * stays 2-aligned. */
+    uintptr_t queueOff = nextFreeOff + gSampleCount * sizeof(int16_t);
+
     /* Bounds check (all values are offsets from pool start, not addresses) */
-    uintptr_t end = nextFreeOff + gSampleCount * sizeof(int16_t);
+    uintptr_t end = queueOff + gSampleCount * sizeof(uint16_t);
     if (end > gPoolSize) {
-        *poolBuf = NULL; *nextFreeBuf = NULL; *count = 0; *elementSize = 0;
+        *poolBuf = NULL; *nextFreeBuf = NULL; *queueBuf = NULL;
+        *count = 0; *elementSize = 0;
         return;
     }
 
     *poolBuf = (void*)(base + off);
     *nextFreeBuf = (int16_t*)(base + nextFreeOff);
+    *queueBuf = (uint16_t*)(base + queueOff);
     *count = gSampleCount;
     *elementSize = gSampleElementSize;
 }
