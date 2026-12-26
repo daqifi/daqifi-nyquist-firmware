@@ -413,7 +413,7 @@ start-window race, which every cap-input guard shares.
 
 **The four encodings** (`eStreamingEncoding`, `StreamingRuntimeConfig.h`; `SYST:STR:FORmat <n>`). Bytes/sample measured on the bench 2026-08-19, USB, pattern 3, well below any ceiling so the figures are honest per-sample sizes. Ratios are computed from the figures shown, so they recompute:
 
-> **Voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The run behind these sizes did not record its voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals each Json, Csv and CsvCompact sample is longer than shown, so their sizes and ratios here may be understated. Sizes measured at 4 decimals will replace them with the next release. ProtoBuffer sizes are binary and not affected.
+> **Voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The run behind these sizes did not record its voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals each Json, Csv and CsvCompact sample can be longer than shown, so their sizes and ratios here may be understated. Sizes measured at 4 decimals will replace them with the next release. ProtoBuffer sizes are binary and not affected.
 
 | n | encoding | 1ch | 5ch | 16ch | vs CSV @1ch / @16ch | cap treatment |
 |--:|---|--:|--:|--:|---|---|
