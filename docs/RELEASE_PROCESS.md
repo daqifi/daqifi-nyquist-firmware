@@ -32,13 +32,15 @@ v3.5.0 are all identical in shape — only the top address grows with code size)
 
 Then prove the hex through the bootloader, the route a customer's update takes. Program the bootloader built by `tools/release/build_bootloader.sh` (`bootloader/out/usb_bootloader-<sha>.hex`, v2.0), **not** the hex tracked under `usb_bootloader.X/dist/`, which is a stale v1.4 build (#1391; see `docs/BUILD_AND_TOOLCHAIN.md`). Confirm that the proof log reads `bootloader version = 2.0`.
 
-### 2. Attach a raw **`.hex`** asset — REQUIRED for the Windows in-app updater
+### 2. Attach a raw **`.hex`** asset — REQUIRED for the in-app updater
 
-The desktop app's in-app firmware update (`daqifi-core`
+The DAQiFi app's (`daqifi-app`) in-app firmware update (`daqifi-core`
 `Firmware/GitHubFirmwareDownloadService.cs`) queries
-`api.github.com/repos/daqifi/daqifi-nyquist-firmware/releases`, takes the newest
-**non-draft, non-prerelease** release, and selects the main-firmware asset by
-**`name.EndsWith(".hex")`**. A release with **no `.hex` asset is skipped entirely** —
+`api.github.com/repos/daqifi/daqifi-nyquist-firmware/releases`, takes the
+**highest version** that is not a draft, and selects the main-firmware asset by
+**`name.EndsWith(".hex")`**. **A prerelease counts too:** `daqifi-app` asks for the latest
+release with `includePreRelease: true`, so a prerelease with a `.hex` is offered to customers.
+To keep a build away from them, leave it a draft or attach no `.hex`. A release with **no `.hex` asset is skipped entirely** —
 the app keeps offering the previous release. The `.zip` is **ignored** by the main-
 firmware updater (zip is only consumed for the *WiFi* firmware path,
 `wifi-firmware-<tag>.zip`). The manual flash dialog likewise filters `*.hex`.
@@ -76,7 +78,7 @@ Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: 
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`
-→ confirm the new tag is the newest **non-draft, non-prerelease** release that **has a `.hex` asset**.
+→ confirm the new tag is the highest version among the non-draft releases (prereleases included) that **have a `.hex` asset**.
 Otherwise the in-app updater will silently keep offering the prior version.
 
 ### Test and diagnostic hooks: what a release contains (#1486)

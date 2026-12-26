@@ -52,7 +52,7 @@ cd firmware/daqifi.X
 
 ### Building for Bootloader
 
-Include `old_hv2_bootld.ld` linker script in Project Properties, then flash bootloader first (`bootloader/firmware/usb_bootloader.X`), followed by firmware via the Windows DAQiFi application.
+Include `old_hv2_bootld.ld` linker script in Project Properties, then flash bootloader first (`bootloader/firmware/usb_bootloader.X`), followed by firmware via the DAQiFi app (`daqifi-app`) on a computer.
 
 ## Programming
 
@@ -137,7 +137,7 @@ bootloader/              # USB bootloader project
 | [daqifi-python-core](https://github.com/daqifi/daqifi-python-core) | Python API library |
 | [daqifi-python-test-suite](https://github.com/daqifi/daqifi-python-test-suite) | Test scripts and benchmarks |
 | [daqifi-core](https://github.com/daqifi/daqifi-core) | .NET library |
-| [daqifi-desktop](https://github.com/daqifi/daqifi-desktop) | Windows desktop application |
+| [daqifi-app](https://github.com/daqifi/daqifi-app) | The DAQiFi app for Windows, macOS, Linux, Android and iOS |
 
 ## Documentation
 

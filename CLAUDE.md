@@ -41,7 +41,7 @@ Toolchain on this station: **MPLAB X v6.30** (`C:\Program Files\Microchip\MPLABX
 
 ### In MPLAB X
 - **Standalone (bench) build**: exclude all linker files in Project Properties; links app at `0x9D000000`. PICkit-flash only — **never ship** (clobbers the bootloader on customer devices).
-- **Bootloader-compatible (release) build**: include `old_hv2_bootld.ld`, exclude `p32MZ2048EFM144.ld`; links app at `0x9D000480`. Flash the bootloader first (`bootloader/firmware/usb_bootloader.X`), then load firmware via the Windows DAQiFi app or the bootloader project's Loading menu.
+- **Bootloader-compatible (release) build**: include `old_hv2_bootld.ld`, exclude `p32MZ2048EFM144.ld`; links app at `0x9D000480`. Flash the bootloader first (`bootloader/firmware/usb_bootloader.X`), then load firmware via the DAQiFi app (`daqifi-app`) on a computer or the bootloader project's Loading menu.
 
 ### From the command line (WSL)
 ```bash
@@ -654,8 +654,10 @@ Companion repos at https://github.com/daqifi:
 |---|---|
 | **daqifi-python-core** | Python API (`NyquistDevice`, streaming, discovery; pyserial ≥3.5) |
 | **daqifi-python-test-suite** | The firmware test suite — `test_harness.py` primitives, `comprehensive_test.py`, characterization/regression scripts, `benchmarks/` data |
-| **daqifi-core** / **daqifi-desktop** | .NET library (SCPI/Protobuf/Serial+TCP) / Windows WPF app (in-app firmware updater) |
+| **daqifi-core** / **daqifi-app** | .NET library (SCPI/Protobuf/Serial+TCP) / the DAQiFi app for Windows, macOS, Linux, Android and iOS (in-app firmware updater; was `daqifi-avalonia`) |
 | daqifi-java-api · daqifi-node · daqifi-labview · daqifi_nyquist_arduino · daqifi-core-example-app | Other client bindings/examples |
+
+**Client compatibility means `daqifi-app`** (operator, 2026-12-25). When a firmware change could affect a client, check it against `daqifi-app` and the `Daqifi.Core` version it pins. `daqifi-desktop`, the old Windows WPF app, is retired: don't hold a firmware change for it, and don't file issues there.
 
 **Key validation scripts** (clone both Python repos to `/tmp`, `pip install -e ./daqifi-python-core`):
 
