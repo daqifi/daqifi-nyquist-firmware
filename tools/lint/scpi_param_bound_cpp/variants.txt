@@ -239,6 +239,11 @@ never __clang__
 # nanopb's byte-order and byte-type tests (pb.h).
 system UINT8_MAX
 
+# nanopb's byte-type test (pb.h, `CHAR_BIT == 8`); <limits.h>'s own, and the
+# stub header has XC32's value. Accounted for only by wolfSSL's settings.h
+# until #1672 deleted that tree.
+system CHAR_BIT
+
 # nanopb's byte-order and byte-type tests (pb.h).
 system __BYTE_ORDER
 
