@@ -218,16 +218,24 @@ TEST(disable_apply_while_a_deferred_init_is_armed_leaves_wifi_off) {
     ASSERT_FALSE(gApplyInProgress);
 }
 
-TEST(disable_while_another_apply_holds_the_gate_is_accepted_and_leaves_the_gate_alone) {
+/* r1 [1]: this case used to end at "leaves the gate alone", which stranded
+ * the gate for 30 s -- the earlier APPLY's AP_STARTED / STA_CONNECTED cannot
+ * arrive once the radio is stopped, so the next APPLY got -200. The gate is
+ * now released by the REINIT's disable branch once the radio is down (as
+ * wifi_manager_Deinit does), pinned by check_945_disable_guard.py [1]; that
+ * handler is not host-compilable. At ENQUEUE it is still held, deliberately:
+ * the earlier APPLY's REINIT is still queued, and freeing the gate here
+ * would let a third APPLY stack behind it. */
+TEST(disable_while_another_apply_holds_the_gate_queues_the_stop_that_releases_it) {
     fresh(true);
     gApplyInProgress = true;
     gApplyInProgressDeadlineTick = 4242u;
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&s));
-    ASSERT_EQ(g_reinits, 1);
-    ASSERT_TRUE(gApplyInProgress);
+    ASSERT_EQ(g_reinits, 1);          /* the stop, whose REINIT releases the gate */
+    ASSERT_TRUE(gApplyInProgress);    /* not yet: the earlier REINIT is queued */
     ASSERT_EQ(gApplyInProgressDeadlineTick, 4242);
-    ASSERT_FALSE(g_live.isEnabled);
+    ASSERT_FALSE(g_live.isEnabled);   /* what the queued REINITs will read */
 }
 
 TEST(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path) {
@@ -350,7 +358,7 @@ int main(void) {
     RUN(enabled_apply_is_unchanged_it_claims_the_gate_and_queues_one_reinit);
     RUN(a_stop_that_cannot_be_queued_rolls_the_settings_back_and_returns_false);
     RUN(disable_apply_while_a_deferred_init_is_armed_leaves_wifi_off);
-    RUN(disable_while_another_apply_holds_the_gate_is_accepted_and_leaves_the_gate_alone);
+    RUN(disable_while_another_apply_holds_the_gate_queues_the_stop_that_releases_it);
     RUN(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path);
     RUN(wifi_module_update_enter_and_leave_with_enabled_0_take_the_gated_path_and_queue_no_stop);
     RUN(cold_init_adopts_a_standby_disable);

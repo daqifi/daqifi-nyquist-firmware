@@ -2426,6 +2426,7 @@ $(APPLY1583_BIN): test_1583_apply_connect_fail_retry.c test_framework.h $(WIFI_M
 	   && [ "`tail -1 $(APPLY1583_FNS)`" = "}" ] \
 	   || { echo "ERROR: #1580 -- could not splice the STA link-episode block out of $(WIFI_MGR_SRC)"; exit 1; }; \
 	 for f in 'static uint8_t __attribute__((unused)) GetEventFlagStatus(wifi_manager_stateFlag_t eventFlagState, uint16_t flag) {' \
+	          'static inline void ArmTeardownWindow(void) {' \
 	          'static inline void ArmApplyTeardownDeadline(void) {' \
 	          'static inline bool IsWithinApplyTeardownWindow(void) {' \
 	          'static void EndApplyTeardownWindowIfUnchanged(TickType_t seen) {' \
@@ -2538,6 +2539,15 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	 test "$$n" = 1 || { echo "ERROR: #945 -- wifi_manager_Init must call ColdInitAdoptRuntimeSettings(pSettings) exactly once (found $$n)"; \
 	   rm -f $(DISABLE945_UPD) $(DISABLE945_COLD); exit 1; }
 	$(CC) $(CFLAGS) -I. -o $@ test_945_disable_apply.c
+
+# #945 r1: an association completing after a disable (the connect was in
+# flight, which BSSDisconnect cannot cancel) is disconnected by the REAL
+# StaEventCallback inside the teardown window, and the ungated
+# ArmTeardownWindow demotes a stop's own disconnect. Reuses the #1583 test's
+# stubs and splices, as the #1580 link test does.
+INFLIGHT945_BIN := run_945_inflight_connect_tests
+$(INFLIGHT945_BIN): test_945_inflight_connect.c test_1583_apply_connect_fail_retry.c test_framework.h $(APPLY1583_BIN)
+	$(CC) $(CFLAGS) -I. -o $@ test_945_inflight_connect.c
 
 # #945: the REINIT handler's disable branch calls BSSDisconnect only on an
 # open driver handle. A SOURCE check (the handler is not host-includable), so
@@ -10252,7 +10262,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STATICQ1727_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) check-945-disable-guard $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(INFLIGHT945_BIN) check-945-disable-guard $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -10307,6 +10317,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(LINK1580_BIN)
 	./$(UPDATE1580_BIN)
 	./$(DISABLE945_BIN)
+	./$(INFLIGHT945_BIN)
 	./$(SUFFIX1585_BIN)
 	./$(BUTTONLATCH_BIN)
 	./$(TEAR904_BIN)
@@ -11018,7 +11029,7 @@ clean:
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
 	      $(USECALTYPE_BIN) $(NAME_BIN) $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(ARM_BIN) $(SCPIDAC_RAILGATE_BIN) \
-	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(CLEAR1580_BIN) $(CLEAR1580_FNS) $(LINK1580_BIN) $(UPDATE1580_BIN) $(UPDATE1580_FN) $(DISABLE945_BIN) $(DISABLE945_UPD) $(DISABLE945_COLD) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
+	      $(FORCEGATE_BIN) $(LOG1039_BIN) $(LOG1039_GEN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(EVTFLAG1182_HELPERS) $(EVTFLAG1182_FLAGS) $(APPLY1583_BIN) $(APPLY1583_FNS) $(APPLY1583_FLAGS) $(APPLY1583_WIN) $(CLEAR1580_BIN) $(CLEAR1580_FNS) $(LINK1580_BIN) $(UPDATE1580_BIN) $(UPDATE1580_FN) $(DISABLE945_BIN) $(DISABLE945_UPD) $(DISABLE945_COLD) $(INFLIGHT945_BIN) $(SUFFIX1585_BIN) $(SUFFIX1585_FN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) $(DIGITS1375_BIN).tmp $(ARMREFUSE_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN)
 
 # #1200: the three encoders must book the same loss for the same discard.
 # A source-derived check rather than a mock, because a model of the encoders

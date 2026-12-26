@@ -22,7 +22,8 @@ out of it verbatim and compiles them with a settable tick. It checks:
   - control: opened 1 s before the counter wraps and read 1 s after, 2 s;
   - control: closed (anchor 0) reads 0.
 
-The teardown window: ArmApplyTeardownDeadline() stored 1 for an arm at tick
+The teardown window: ArmApplyTeardownDeadline() (since #945 r1, through
+ArmTeardownWindow()) stored 1 for an arm at tick
 0, so IsWithinApplyTeardownWindow() in that same tick computed 0 - 1, read
 the 2 s window as expired and disarmed it, and the teardown's own disconnect
 was then logged and counted as a real link loss. It checks:
@@ -41,6 +42,8 @@ from check_1425_usb_never_blocks_sd import run_c, run_main
 
 MACRO = re.compile(r'^#define ANCHOR_LISTEN_SOCKET_OPEN_TICK\(\)(?:[^\n]*\\\n)*[^\n]*\n',
                    re.M)
+ARMTW = re.compile(r'^static inline void ArmTeardownWindow\(void\) \{.*?^\}\n',
+                   re.M | re.S)
 ARM = re.compile(r'^static inline void ArmApplyTeardownDeadline\(void\) \{.*?^\}\n',
                  re.M | re.S)
 WINDOW = re.compile(r'^static inline bool IsWithinApplyTeardownWindow\(void\) \{.*?^\}\n',
@@ -175,7 +178,7 @@ MUTANTS = (
     ('teardown window never self-disarms',
      'gApplyTeardownStartTick = 0;  // disarm; prevents', ';  // disarm; prevents'),
     ('teardown arms without an APPLY in flight',
-     '    if (gApplyInProgress) {\n        TickType_t start', '    if (1) {\n        TickType_t start'),
+     '    if (gApplyInProgress) {\n        ArmTeardownWindow();', '    if (1) {\n        ArmTeardownWindow();'),
 )
 
 
@@ -185,6 +188,7 @@ def check(src):
     parts = []
     for name, rx in (('ANCHOR_LISTEN_SOCKET_OPEN_TICK()', MACRO),
                      ('wifi_manager_GetListenSocketUptimeSec()', GETTER),
+                     ('ArmTeardownWindow()', ARMTW),
                      ('ArmApplyTeardownDeadline()', ARM),
                      ('IsWithinApplyTeardownWindow()', WINDOW)):
         found = rx.findall(src)

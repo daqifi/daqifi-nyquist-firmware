@@ -571,16 +571,28 @@ static bool StaLinkEpisodeClose(uint32_t genAtDecision, uint32_t *attempts, uint
 #define WIFI_APPLY_TEARDOWN_WINDOW_MS 2000u
 static volatile TickType_t gApplyTeardownStartTick = 0;
 
+// Arm the teardown-demotion window unconditionally.  #945 r1: the disable
+// branch's stop is queued WITHOUT the APPLY gate, so the gated arm below did
+// nothing for it, and its own disconnect then logged LOG_E and started the
+// reconnect backoff for a radio the user turned off.  An ENAbled 1 + APPLY
+// inside the window is the same case as an APPLY reconfigure's: its connect
+// failing with a nonzero code, or connecting, ends the window early (#1583,
+// StaEventCallback), so only the teardown's own code-0 disconnect is demoted.
+// Aligned 32-bit store: also safe from the WINC callback (task context).
+static inline void ArmTeardownWindow(void) {
+    TickType_t start = xTaskGetTickCount();
+    if (start == 0) {
+        start = (TickType_t)-1;  // 0 is the disarmed sentinel; never ahead of now (#1656)
+    }
+    gApplyTeardownStartTick = start;
+    StaLinkEpisodeAbandon();  // #1580: new settings, not a recovery
+}
+
 // Arm the teardown-demotion window iff an APPLY is in flight; called
 // immediately before any BSSDisconnect / HardReset on an APPLY path.
 static inline void ArmApplyTeardownDeadline(void) {
     if (gApplyInProgress) {
-        TickType_t start = xTaskGetTickCount();
-        if (start == 0) {
-            start = (TickType_t)-1;  // 0 is the disarmed sentinel; never ahead of now (#1656)
-        }
-        gApplyTeardownStartTick = start;
-        StaLinkEpisodeAbandon();  // #1580: new settings, not a recovery
+        ArmTeardownWindow();
     }
 }
 
@@ -871,6 +883,26 @@ static void StaEventCallback(DRV_HANDLE handle, WDRV_WINC_ASSOC_HANDLE assocHand
         const TickType_t windowAtEntry = gApplyTeardownStartTick;
         // Validate we're in STA mode before accepting connection
         if (!GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED)) {
+            /* #945 r1: a connect that was still in flight when WiFi was
+             * disabled. The disable's BSSDisconnect could not cancel it: the
+             * driver refuses it while isConnected is false
+             * (wdrv_winc_sta.c, REQUEST_ERROR), and the m2m layer documents a
+             * disconnect outside the connected state as having no effect
+             * (m2m_wifi.h, m2m_wifi_disconnect @pre). So the chip associates
+             * now, after the disable; drop it here. The driver set
+             * isConnected before this callback (wdrv_winc.c,
+             * M2M_WIFI_RESP_CON_STATE_CHANGED), and m2m_hif.c releases the
+             * HIF semaphore before it dispatches callbacks, so the request can
+             * be issued from here. The window demotes the code-0 disconnect
+             * it causes. Only while disabled: a mode switch or reconfigure
+             * that clears STA_STARTED issues its own disconnect or connect. */
+            if ((NULL != gStateMachineContext.pWifiSettings) &&
+                !gStateMachineContext.pWifiSettings->isEnabled) {
+                ArmTeardownWindow();
+                if (WDRV_WINC_STATUS_OK == WDRV_WINC_BSSDisconnect(handle)) {
+                    LOG_I("WiFi: dropped an association completed after disable (#945)");
+                }
+            }
             return;  // Ignore callbacks when not in STA mode (e.g., during mode switching)
         }
         LOG_D("STA mode: Station connected\r\n");
@@ -2255,6 +2287,9 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             // Settings have been updated - check if we need to stop WiFi operations
             // If WiFi is disabled, we should stop operations but still accept the settings update
             if (!pInstance->pWifiSettings->isEnabled) {
+                // #945 r1: which APPLY claim (if any) holds the gate as this
+                // teardown starts; released below only if still that one.
+                const TickType_t gateAtEntry = gApplyInProgressDeadlineTick;
                 LOG_D("WiFi disabled - stopping active operations but keeping settings\r\n");
                 
                 // Reset reconnect counter when WiFi is disabled
@@ -2296,9 +2331,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 // the event (#467 pass 3).
                 LOG_I_ONCE(LOG_ONCE_WIFI_DISCONNECT_DISABLE,
                            "WiFi: forcing BSS disconnect on disable");
+                /* #945 r1: a STA that was started but not yet connected has a
+                 * connect in flight, which the disconnect below cannot cancel
+                 * (REQUEST_ERROR) -- see StaEventCallback. */
+                const bool staConnectWasStarted =
+                        GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED) &&
+                        !GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
-                ArmApplyTeardownDeadline();  // #423: demote the impending async disconnect callback
+                // #423 window, armed WITHOUT the gate (#945 r1): the #945 stop
+                // and #1602's re-check reach here ungated.
+                ArmTeardownWindow();
                 {
                     // Log unexpected return values (Qodo /improve pass 5
                     // importance 6).  REQUEST_ERROR is the harmless
@@ -2344,8 +2387,17 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                         const bool reachedChip =
                             ((WDRV_WINC_STATUS_OK == discStatus) ||
                              (WDRV_WINC_STATUS_REQUEST_ERROR == discStatus));
+                        /* #945 r1: REQUEST_ERROR with a connect in flight did
+                         * NOT reach the chip -- nothing was sent, and the chip
+                         * may still associate. Keep the teardown outstanding,
+                         * so the next REINIT (a re-enable) retries the
+                         * disconnect before it re-initialises. No LOG_E: this
+                         * is expected, not a fault. */
+                        const bool connectInFlight =
+                            staConnectWasStarted &&
+                            (WDRV_WINC_STATUS_REQUEST_ERROR == discStatus);
                         taskENTER_CRITICAL();
-                        if (reachedChip) {
+                        if (reachedChip && !connectInFlight) {
                             ResetEventFlag(&pInstance->eventFlags,
                                            WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
                         } else {
@@ -2373,6 +2425,21 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 }
                 
                 LOG_D("WiFi operations stopped, settings updated\r\n");
+                // #945 r1: the radio is down -- a steady state, like
+                // wifi_manager_Deinit's. Release the APPLY gate here: a stop
+                // that lands while an earlier APPLY holds it would otherwise
+                // strand it (that APPLY's AP_STARTED / STA_CONNECTED can no
+                // longer arrive) and refuse the next APPLY with -200 for up
+                // to 30 s. Reverse store order, as at AP_STARTED. Only the
+                // claim seen at entry: an ENAbled 1 + APPLY from the
+                // higher-priority SCPI task may claim it during this
+                // teardown, and its REINIT is still queued.
+                taskENTER_CRITICAL();
+                if (gApplyInProgressDeadlineTick == gateAtEntry) {
+                    gApplyInProgressDeadlineTick = 0;
+                    gApplyInProgress = false;
+                }
+                taskEXIT_CRITICAL();
                 // Settings have been updated even though WiFi is disabled
                 // This allows the desktop app to configure WiFi while it's off
                 break;
@@ -3986,11 +4053,12 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
     // disable of a radio that was already disabled queues nothing.
     //
     // UNGATED, like #1602's re-check: the APPLY gate is released only by a
-    // steady state (AP up, STA connected, FW update ready) or its 30 s
-    // deadline, and a disable reaches none of them, so claiming it would lock
-    // APPLY out for 30 s. A disable may therefore land while another APPLY
-    // holds the gate; its REINIT runs after that APPLY's, and reads isEnabled
-    // when it runs.
+    // steady state (AP up, STA connected, FW update ready, and since #945 r1
+    // the REINIT's disable branch) or its 30 s deadline; claiming it here
+    // would refuse the next APPLY until the stop ran. A disable may therefore
+    // land while another APPLY holds the gate; its REINIT runs after that
+    // APPLY's, reads isEnabled when it runs, and releases the gate once the
+    // radio is down.
     //
     // A WiFi module update is excluded by !willReinit: LAN:FWUpdate sets
     // FW_UPDATE_REQUESTED before its reply, and only the REINIT's READY

@@ -15,6 +15,22 @@ branch sits inside an `if (DRV_HANDLE_INVALID != pInstance->wdrvHandle) {`
 block, and the failure LOG_E is inside it too. It does not prove the effect;
 it is weaker than a behavioural test.
 
+r1 (review round 1 on PR #1762) adds three more pins on the same branch,
+for the same reason (no host seam reaches it):
+  [0] it arms the teardown window with the UNGATED ArmTeardownWindow(), never
+      the gated ArmApplyTeardownDeadline(), which arms nothing for the
+      ungated stop (that difference is shown behaviourally by
+      test_945_inflight_connect.c);
+  [3] it samples "connect in flight" (STA_STARTED set, STA_CONNECTED clear)
+      BEFORE it clears STA_STARTED, and does not count REQUEST_ERROR as
+      reaching the chip when a connect was in flight: TEARDOWN_PENDING stays
+      set, so the next REINIT retries the disconnect;
+  [1] it releases the APPLY gate (deadline first, then the flag, in one
+      critical section) OUTSIDE the open-handle guard, before its break, so
+      a stop that lands while an earlier APPLY holds the gate frees it --
+      and only if the claim is still the one sampled at the branch entry, so
+      an ENAbled 1 + APPLY that claims it mid-teardown keeps it.
+
   check_945_disable_guard.py WIFI_MANAGER_C   check the file
   check_945_disable_guard.py --self-test      the check rejects its mutants
 """
@@ -25,6 +41,57 @@ CASE = 'case WIFI_MANAGER_EVENT_REINIT:'
 GUARD = 'if (DRV_HANDLE_INVALID != pInstance->wdrvHandle) {'
 CALL = 'WDRV_WINC_BSSDisconnect('
 LOGE = 'LOG_E("WiFi: BSS disconnect failed on disable'
+ARM_UNGATED = 'ArmTeardownWindow();'
+ARM_GATED = 'ArmApplyTeardownDeadline();'
+SAMPLE_INFLIGHT = ('const bool staConnectWasStarted = '
+                   'GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED) && '
+                   '!GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);')
+CLEAR_STARTED = 'ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);'
+IN_FLIGHT = ('const bool connectInFlight = staConnectWasStarted && '
+             '(WDRV_WINC_STATUS_REQUEST_ERROR == discStatus);')
+CLEAR_COND = 'if (reachedChip && !connectInFlight) {'
+GATE_SNAP = 'const TickType_t gateAtEntry = gApplyInProgressDeadlineTick;'
+RELEASE = ('taskENTER_CRITICAL(); if (gApplyInProgressDeadlineTick == gateAtEntry) { '
+           'gApplyInProgressDeadlineTick = 0; gApplyInProgress = false; } taskEXIT_CRITICAL();')
+
+
+def squash(text):
+    """Comments dropped and whitespace runs collapsed, for multi-line pins."""
+    import re
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+    text = re.sub(r'//[^\n]*', ' ', text)
+    return ' '.join(text.split())
+
+
+def check_r1(branch, g, g_end):
+    out = []
+    if branch.count(ARM_UNGATED) != 1:
+        out.append('[0] the disable branch calls ArmTeardownWindow() %d times, need exactly 1'
+                   % branch.count(ARM_UNGATED))
+    if ARM_GATED in branch:
+        out.append('[0] the disable branch uses the gated ArmApplyTeardownDeadline(), '
+                   'which arms nothing for the ungated stop')
+    flat = squash(branch)
+    if flat.count(SAMPLE_INFLIGHT) != 1:
+        out.append('[3] the connect-in-flight sample (STA_STARTED && !STA_CONNECTED) is missing')
+    elif flat.count(CLEAR_STARTED) != 1 or flat.index(SAMPLE_INFLIGHT) > flat.index(CLEAR_STARTED):
+        out.append('[3] the connect-in-flight sample is not taken before STA_STARTED is cleared')
+    guard_flat = squash(branch[g:g_end])
+    if guard_flat.count(IN_FLIGHT) != 1:
+        out.append('[3] connectInFlight (in flight && REQUEST_ERROR) is not computed inside the guard')
+    if guard_flat.count(CLEAR_COND) != 1:
+        out.append('[3] TEARDOWN_PENDING is cleared without excluding a connect in flight')
+    head, tail = squash(branch[:g]), squash(branch[g_end:])
+    if RELEASE in head or RELEASE in squash(branch[g:g_end]):
+        out.append('[1] the gate release sits before or inside the open-handle guard')
+    if head.count(GATE_SNAP) != 1:
+        out.append('[1] the gate claim is not sampled at the branch entry (gateAtEntry)')
+    if tail.count(RELEASE) != 1:
+        out.append('[1] the APPLY gate is not released (only the claim seen at entry; '
+                   'deadline, then flag, in one critical section) after the guard')
+    elif tail.index(RELEASE) > tail.rfind('break;'):
+        out.append('[1] the gate release is after the branch\'s break')
+    return out
 
 
 def block_end(text, open_brace):
@@ -72,21 +139,41 @@ def check(src):
                    % branch.count(LOGE))
     elif not (g < le < g_end):
         out.append('the disable-failure LOG_E is outside the open-handle guard')
+    out.extend(check_r1(branch, g, g_end))
     return out
 
 
 SAMPLE = '''        case WIFI_MANAGER_EVENT_REINIT:
             x();
+            ArmApplyTeardownDeadline();
             if (!pInstance->pWifiSettings->isEnabled) {
+                const TickType_t gateAtEntry = gApplyInProgressDeadlineTick;
                 a();
+                const bool staConnectWasStarted =
+                        GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED) &&
+                        !GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
+                ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
+                ArmTeardownWindow();
                 {
                     if (DRV_HANDLE_INVALID != pInstance->wdrvHandle) {
                         const WDRV_WINC_STATUS discStatus = WDRV_WINC_BSSDisconnect(pInstance->wdrvHandle);
+                        const bool connectInFlight =
+                            staConnectWasStarted &&
+                            (WDRV_WINC_STATUS_REQUEST_ERROR == discStatus);
+                        if (reachedChip && !connectInFlight) {
+                            clear();
+                        }
                         if (!ok) {
                             LOG_E("WiFi: BSS disconnect failed on disable (status=%d)", (int)discStatus);
                         }
                     }
                 }
+                taskENTER_CRITICAL();
+                if (gApplyInProgressDeadlineTick == gateAtEntry) {
+                    gApplyInProgressDeadlineTick = 0;
+                    gApplyInProgress = false;
+                }
+                taskEXIT_CRITICAL();
                 break;
             }
             y = WDRV_WINC_BSSDisconnect(h);
@@ -100,11 +187,33 @@ MUTANTS = [
      '                    (void)WDRV_WINC_BSSDisconnect(pInstance->wdrvHandle);\n'
      '                    if (DRV_HANDLE_INVALID'),
     ('LOG_E moved out of the guard',
-     '                    }\n                }\n                break;',
+     '                    }\n                }\n                taskENTER_CRITICAL();',
      '                    }\n                    LOG_E("WiFi: BSS disconnect failed on disable");\n'
-     '                }\n                break;'),
+     '                }\n                taskENTER_CRITICAL();'),
     ('disconnect deleted',
      'WDRV_WINC_BSSDisconnect(pInstance->wdrvHandle);', '0;'),
+    ('[0] gated arm in the branch',
+     '                ArmTeardownWindow();', '                ArmApplyTeardownDeadline();'),
+    ('[0] arm deleted', '                ArmTeardownWindow();\n', ''),
+    ('[3] in-flight sample taken after STA_STARTED is cleared',
+     '                ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);\n                ArmTeardownWindow();',
+     '                ArmTeardownWindow();'),
+    ('[3] REQUEST_ERROR counted as reaching the chip again',
+     'if (reachedChip && !connectInFlight) {', 'if (reachedChip) {'),
+    ('[3] in-flight sample drops !STA_CONNECTED',
+     ' &&\n                        !GetEventFlagStatus(pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);',
+     ';'),
+    ('[1] gate release deleted', '                    gApplyInProgress = false;\n', ''),
+    ('[1] gate release order reversed',
+     '                    gApplyInProgressDeadlineTick = 0;\n                    gApplyInProgress = false;',
+     '                    gApplyInProgress = false;\n                    gApplyInProgressDeadlineTick = 0;'),
+    ('[1] gate released unconditionally (drops a mid-teardown claim)',
+     'if (gApplyInProgressDeadlineTick == gateAtEntry) {', 'if (1) {'),
+    ('[1] entry sample deleted',
+     '                const TickType_t gateAtEntry = gApplyInProgressDeadlineTick;\n', ''),
+    ('[1] gate release moved inside the guard',
+     '                    }\n                }\n                taskENTER_CRITICAL();\n                if (gApplyInProgressDeadlineTick == gateAtEntry) {\n                    gApplyInProgressDeadlineTick = 0;\n                    gApplyInProgress = false;\n                }\n                taskEXIT_CRITICAL();',
+     '                        taskENTER_CRITICAL(); if (gApplyInProgressDeadlineTick == gateAtEntry) { gApplyInProgressDeadlineTick = 0; gApplyInProgress = false; } taskEXIT_CRITICAL();\n                    }\n                }'),
 ]
 
 
