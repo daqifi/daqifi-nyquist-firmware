@@ -1148,6 +1148,38 @@ $(SWAP1390_BIN): test_1390_queue_swap.c test_framework.h $(SWAP1390_SRC) $(RECIP
 	       rm -f $(SWAP1390_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(SWAP1390_BIN) test_1390_queue_swap.c
 
+# #1727: the sample queue's storage is carved in the streaming pool.
+# Compiles the REAL StreamingBufferPool.c (its Logger.h and AInSample.h
+# includes stripped, exactly two lines), the REAL queue item type,
+# AInSampleList_SlotBytes and slot-count limits from AInSample.h, and the
+# REAL index conversions from AInSample.c; then re-partitions several times
+# and checks every region is inside the pool and disjoint from the others.
+STATICQ1727_BIN := run_1727_static_queue_tests
+STATICQ1727_POOL := ../../firmware/src/Util/StreamingBufferPool.c
+STATICQ1727_AINH := ../../firmware/src/state/data/AInSample.h
+STATICQ1727_AINC := ../../firmware/src/state/data/AInSample.c
+
+$(STATICQ1727_BIN): test_1727_static_sample_queue.c test_framework.h \
+                    $(STATICQ1727_POOL) $(FW_UTIL)/StreamingBufferPool.h \
+                    $(STATICQ1727_AINH) $(STATICQ1727_AINC) $(RECIPES)
+	@tr -d '\r' < $(STATICQ1727_POOL) \
+	   | grep -vE '^#include "(Logger\.h|state/data/AInSample\.h)"' > gen_1727_pool.c
+	@n=`tr -d '\r' < $(STATICQ1727_POOL) | grep -cE '^#include "(Logger\.h|state/data/AInSample\.h)"'`; \
+	 test "$$n" = 2 || { echo "ERROR: #1727 -- expected to strip 2 includes from $(STATICQ1727_POOL), got $$n."; \
+	                    rm -f gen_1727_pool.c; exit 1; }
+	@{ tr -d '\r' < $(STATICQ1727_AINH) | grep -E '^[[:space:]]*typedef uint16_t AInSampleQueueItem_t;'; \
+	   tr -d '\r' < $(STATICQ1727_AINH) | sed -n '/static inline size_t AInSampleList_SlotBytes(/,/^[[:space:]]*}/p'; \
+	   tr -d '\r' < $(STATICQ1727_AINH) | grep -E '^#define (DEFAULT|MIN|MAX)_AIN_SAMPLE_COUNT[[:space:]]'; } > gen_1727_slot.h
+	@n=`grep -cE 'AInSampleQueueItem_t;|AInSampleList_SlotBytes\(|_AIN_SAMPLE_COUNT' gen_1727_slot.h`; \
+	 test "$$n" = 5 || { echo "ERROR: #1727 -- spliced $$n of 5 pieces from $(STATICQ1727_AINH)."; \
+	                    rm -f gen_1727_slot.h; exit 1; }
+	@{ tr -d '\r' < $(STATICQ1727_AINC) | sed -n '/^static bool AInSampleList_SlotToIndex(/,/^}/p'; \
+	   tr -d '\r' < $(STATICQ1727_AINC) | sed -n '/^static AInPublicSampleList_t\* AInSampleList_IndexToSlot(/,/^}/p'; } > gen_1727_idx.h
+	@n=`grep -c '^}' gen_1727_idx.h`; \
+	 test "$$n" = 2 || { echo "ERROR: #1727 -- spliced $$n of 2 index conversions from $(STATICQ1727_AINC)."; \
+	                    rm -f gen_1727_idx.h; exit 1; }
+	$(CC) $(CFLAGS) -I../../firmware/src/Util -o $(STATICQ1727_BIN) test_1727_static_sample_queue.c
+
 # #1353: SYSTem:POWer:STATe passes the mid-stream gate only with the value 0.
 # Compiles the REAL decision (SCPIGateValue.h, included as-is) and drives it
 # with 0, 1, 2 and the spellings that must not slip through.
@@ -10141,7 +10173,7 @@ check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/
 
 run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STATICQ1727_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -10263,6 +10295,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(PARTSCAN1367_BIN)
 	./$(FOLDERS1532_BIN)
 	./$(SWAP1390_BIN)
+	./$(STATICQ1727_BIN)
 	./$(STANDBY1353_BIN)
 	./$(IFACE1536_BIN)
 	./$(SDIDLE1279_BIN)
@@ -10901,7 +10934,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STATICQ1727_BIN) gen_1727_pool.c gen_1727_slot.h gen_1727_idx.h $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
