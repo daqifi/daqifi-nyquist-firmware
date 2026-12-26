@@ -52,7 +52,7 @@ cd firmware/daqifi.X
 
 ### Building for Bootloader
 
-Include `old_hv2_bootld.ld` linker script in Project Properties, then flash bootloader first (`bootloader/firmware/usb_bootloader.X`), followed by firmware via the Windows DAQiFi application.
+Include `old_hv2_bootld.ld` linker script in Project Properties, then flash bootloader first (`bootloader/firmware/usb_bootloader.X`), followed by firmware via the DAQiFi app (`daqifi-app`) on a computer.
 
 ## Programming
 
@@ -73,6 +73,8 @@ Include `old_hv2_bootld.ld` linker script in Project Properties, then flash boot
 ## Streaming Throughput
 
 Zero-leak ceilings measured with FastReader (1ms host polling), fullscale test pattern:
+
+> **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
 
 | Config | USB | SD | WiFi |
 |--------|----:|----:|----:|
@@ -137,7 +139,7 @@ bootloader/              # USB bootloader project
 | [daqifi-python-core](https://github.com/daqifi/daqifi-python-core) | Python API library |
 | [daqifi-python-test-suite](https://github.com/daqifi/daqifi-python-test-suite) | Test scripts and benchmarks |
 | [daqifi-core](https://github.com/daqifi/daqifi-core) | .NET library |
-| [daqifi-desktop](https://github.com/daqifi/daqifi-desktop) | Windows desktop application |
+| [daqifi-app](https://github.com/daqifi/daqifi-app) | The DAQiFi app for Windows, macOS, Linux, Android and iOS |
 
 ## Documentation
 

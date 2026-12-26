@@ -492,6 +492,17 @@ byte balance for an SD-only CSV session is `TotalBytesStreamed + header x
 (parts - 1) = bytes on the card + SdDroppedBytes`, plus any packet STOP
 abandoned.
 
+A **protobuf** session differs at the first file: its `sd_metadata` header
+(#1177) goes into the SD buffer through `Streaming_WriteSdFirstFileHeader`,
+which does not add to `TotalBytesStreamed`, so file 1 is larger than the
+streamed count by that header's length. Measured on NQ1 (`main` `900e4801`,
+30-minute SD-only recordings at 16, 10, 5 and 1 channels): **+47 B** in each.
+A CSV session's first-file header is written inline by the encoder and is
+counted. With later parts starting with the header as above, the protobuf
+balance is `TotalBytesStreamed + header x parts = bytes on the card +
+SdDroppedBytes`. A verifier comparing file size with `TotalBytesStreamed` must
+allow for it rather than read it as extra data.
+
 **A verifier should therefore** read `min(bytes, filesize)` bytes of a marked
 file, CRC them, and expect a match only when `filesize >= bytes`. An *unmarked*
 line is the strong claim: `filesize == bytes` and the CRC covers all of it.

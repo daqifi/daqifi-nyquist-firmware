@@ -28,7 +28,7 @@ Merge every PR that belongs in the release. Don't cut from a feature branch.
 
 ### 2. Bump the version (via PR)
 `FIRMWARE_REVISION` in `firmware/src/version.h` is the single source of truth
-(it's what `*IDN?` reports and what the desktop updater compares). Bump it on a
+(it's what `*IDN?` reports and what the app's updater compares). Bump it on a
 branch, open a PR, merge it. Direct pushes to `main` are blocked by branch
 protection by design.
 
@@ -92,7 +92,7 @@ This:
 3. **Publish against that tag**, then re-read the tag. Publish with `--verify-tag`, so `gh` never creates a tag of its own, and `--target <RELEASE_COMMIT>`, so that if the tag were deleted after `gh`'s own check, GitHub would recreate it on the cut's commit rather than on `main`. The re-read catches the one case nothing here can prevent: a maintainer moving the tag between its creation and the release, after which GitHub (which ignores `--target` for an existing tag) attaches the release to the moved tag. A `STOP` means retract the release at once.
 
 The release attaches **both** a raw `.hex`
-(REQUIRED — the desktop in-app updater selects the main-firmware asset by
+(REQUIRED — the DAQiFi app's in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):
 
@@ -109,16 +109,17 @@ bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
 ```
 
 ### 6. Verify the updater will pick it up
-The desktop app takes the **newest non-draft, non-prerelease** release that
-**has a `.hex` asset**. Confirm the new tag qualifies:
+The DAQiFi app (`daqifi-app`) takes the **highest version** among the non-draft releases that
+**have a `.hex` asset**. **Prereleases count too**, so a prerelease with a `.hex` reaches
+customers. Confirm that the new tag qualifies and that no higher version is listed:
 
 ```bash
 gh api repos/daqifi/daqifi-nyquist-firmware/releases \
-  --jq '.[] | select(.draft==false and .prerelease==false) |
-        "\(.tag_name) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -3
+  --jq '.[] | select(.draft==false) |
+        "\(.tag_name) prerelease=\(.prerelease) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -5
 ```
 
-The top line should be your new tag with `hex=true`.
+The top line should be your new tag with `prerelease=false hex=true`.
 
 ### 7. Clean up
 Delete the two asset files from the repo root (they're build artifacts, not
