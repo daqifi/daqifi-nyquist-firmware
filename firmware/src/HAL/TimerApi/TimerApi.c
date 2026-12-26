@@ -345,6 +345,21 @@ void TimerApi_InterruptDisable(uint8_t index) {
     }
 }
 
+bool TimerApi_InterruptPending(uint8_t index) {
+    switch (index) {
+        case 2:
+            return EVIC_SourceStatusGet(INT_SOURCE_TIMER_2);
+        case 3:
+            return EVIC_SourceStatusGet(INT_SOURCE_TIMER_3);
+        case 4:
+            return EVIC_SourceStatusGet(INT_SOURCE_TIMER_5);
+        case 6:
+            return EVIC_SourceStatusGet(INT_SOURCE_TIMER_7);
+        default:
+            return false;
+    }
+}
+
 void TimerApi_CallbackRegister(uint8_t index, TMR_CALLBACK callback_fn, uintptr_t context) {
     switch (index) {
         case 2:
