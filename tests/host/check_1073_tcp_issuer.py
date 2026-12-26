@@ -153,8 +153,8 @@ MUTANTS = (
      "pdMS_TO_TICKS(0U)",
      "a_retry_waits_its_spacing"),
     ("rearm_spacing_too_short_for_the_backstop",
+     "#define REARM_RETRY_MS  100U",
      "#define REARM_RETRY_MS   60U",
-     "#define REARM_RETRY_MS   20U",
      "the_retries_alone_never_reach_the_zero_grant_backstop"),
     ("rearm_bound_never_closes",
      "    wifi_tcp_server_CloseClientSocket();\n}\n",
@@ -370,6 +370,29 @@ DECLS = (
 )
 
 
+# #1733: the zero-grant backstop's constants, taken verbatim from
+# wifi_manager.c so the backstop pin measures against the window and the
+# threshold the firmware has, not a copy.
+WM_DECLS = (
+    r"#define WINC_ZERO_GRANT_WINDOW_MS\s+\S+",
+    r"#define WINC_ZERO_GRANT_SLOT_MS\s+\S+",
+    r"#define WINC_ZERO_GRANT_MIN\s+\S+",
+)
+WIFI_MANAGER = os.path.join(FW, "wifi_services", "wifi_manager.c")
+
+
+def wm_decls_text():
+    with open(WIFI_MANAGER, "r", encoding="utf-8", errors="strict") as fh:
+        src = fh.read()
+    out = []
+    for pat in WM_DECLS:
+        hits = re.findall(r"(?m)^" + pat, src)
+        if len(hits) != 1:
+            raise Refused("%d lines match %r in wifi_manager.c" % (len(hits), pat))
+        out.append(hits[0])
+    return "\n".join(out)
+
+
 def decls_text(src):
     out = []
     for pat in DECLS:
@@ -387,6 +410,7 @@ def funcs_text():
             src = fh.read()
         if path.endswith("wifi_tcp_server.c"):
             parts.append(decls_text(src))
+            parts.append(wm_decls_text())
         for sig in sigs:
             body = _extract(src, sig)
             if body is None:

@@ -1111,12 +1111,22 @@ static volatile uint32_t gRearmGeneration = 0;
 // 110-228 zero grants per 120 s stream at 8 sends in flight). Closing on the
 // first one would end a recording client's connection over a brief stall.
 // The spacing keeps the retries clear of the zero-grant backstop
-// (wifi_manager.c MaybeResetWincForZeroGrants: a WINC reset at 100 or more
-// zero grants, 95 % of all grants, in 5 s), because a reset is worse than the
-// close: 17 tries at least 60 ms apart is about 1 s per client, and even with
-// clients failing back to back that is at most 5000 / 60 = 83 tries in any
-// 5 s window. Only the WINC task writes these; RearmPending reads the count.
-#define REARM_RETRY_MS   60U
+// (wifi_manager.c MaybeResetWincForZeroGrants: a WINC reset at
+// WINC_ZERO_GRANT_MIN (100) zero grants, 95 % of all grants, measured against
+// snapshots 500 ms apart, so over up to 5.5 s), because a reset is worse than
+// the close. Each client costs 17 tries plus its close (the close needs the
+// same TX buffers, so it can be one more zero grant): 18 in at least 16 x
+// 100 ms = 1.6 s. The server holds one client at a time (WIFI_MAX_CLIENT, one
+// slot), so failing clients can only follow one another; with each successor
+// accepted at once, a 5.5 s window holds at most four clients' worth, 72. The
+// host pin (the_retries_alone_never_reach_the_zero_grant_backstop) runs 12
+// such clients back to back against the backstop's own constants: worst 63;
+// at the earlier 60 ms it was 104. More than one client slot would multiply
+// this, hence the assert. Only the WINC task writes these; RearmPending reads
+// the count.
+_Static_assert(WIFI_MAX_CLIENT == 1,
+               "#1733: re-derive REARM_RETRY_MS against the zero-grant backstop for concurrent clients");
+#define REARM_RETRY_MS  100U
 #define REARM_MAX_TRIES  17U
 static volatile uint32_t gRearmFailures = 0;    // refusals in a row; 0 = none
 static uint32_t gRearmRetryGeneration = 0;
@@ -1194,7 +1204,7 @@ void wifi_tcp_server_ServiceRearm(void) {
         gRearmFailedAt = xTaskGetTickCount();
         return;
     }
-    // Still refused after about 1 s: close the client, as the #1418 re-arm
+    // Still refused after about 1.6 s: close the client, as the #1418 re-arm
     // does (the accept arm's close is #1732). Kept, it could only be freed by
     // the idle watchdog, which does not run during a WiFi stream, so a
     // streaming client could not even send STOP. The close frees the slot for

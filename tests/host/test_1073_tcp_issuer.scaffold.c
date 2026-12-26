@@ -317,8 +317,10 @@ STUB int16_t recv(int8_t sock, void *buf, uint16_t len, uint32_t timeout) {
 }
 /* #1733: the close a failed re-arm makes. Production's CloseClientSocket
  * shuts the socket and clears the slot and buffers; modelled by close_client. */
+static void (*gOnClose)(void);        /* #1733: at each close, before it */
 STUB void wifi_tcp_server_CloseClientSocket(void) {
     gCloses++;
+    fire(&gOnClose);
     close_client();
 }
 STUB void microrl_set_echo(microrl_t *c, int echoOn) { c->echoOn = echoOn; }
@@ -457,6 +459,7 @@ static void reset(void) {
     gCloses = 0;
     gOnRecv = NULL;
     gOnRecvEvery = NULL;
+    gOnClose = NULL;
     gNow = 1234u;
     gRearmFailures = 0;
     gRearmRetryGeneration = 0;
@@ -671,18 +674,23 @@ TEST(a_success_resets_the_refusal_count) {
     ASSERT_TRUE(wifi_tcp_server_ConnIsCurrent(7u));
 }
 
-/* The retries alone never reach the zero-grant backstop (wifi_manager.c: a WINC
- * reset at 100 or more zero grants in 5 s). Every try is refused, for client
- * after client accepted back to back, and no 5 s window holds 100 tries. */
-#define BACKSTOP_MIN_ZERO_GRANTS 100
+/* The retries alone never reach the zero-grant backstop (wifi_manager.c
+ * MaybeResetWincForZeroGrants: a WINC reset at WINC_ZERO_GRANT_MIN zero grants,
+ * measured against the oldest of snapshots WINC_ZERO_GRANT_SLOT_MS apart, so
+ * over a window of up to WINDOW + SLOT). Every try is refused, for client after
+ * client accepted back to back, and each client's close at the bound counts as
+ * one more zero grant (its shutdown() needs the same TX buffers). No window of
+ * WINDOW + SLOT holds WINC_ZERO_GRANT_MIN of them. */
 static TickType_t gTryAt[512];
 static int gTries;
 static void note_try(void) { if (gTries < 512) gTryAt[gTries++] = gNow; }
+static void note_close(void) { note_try(); gOnClose = note_close; }
 TEST(the_retries_alone_never_reach_the_zero_grant_backstop) {
     reset();
     gTries = 0;
     gRecvRc = SOCK_ERR_BUFFER_FULL;
     gOnRecvEvery = note_try;
+    gOnClose = note_close;
     for (int client = 0; client < 12; ++client) {
         if (client > 0) {
             close_and_accept_successor();      /* the next client, at once */
@@ -695,14 +703,20 @@ TEST(the_retries_alone_never_reach_the_zero_grant_backstop) {
         }
     }
     gOnRecvEvery = NULL;
+    gOnClose = NULL;
     ASSERT_EQ(gCloses, 12);
+    ASSERT_EQ(gTries, 12 * ((int)REARM_MAX_TRIES + 1));
     int worst = 0;
     for (int a = 0; a < gTries; ++a) {
         int n = 0;
-        for (int b = a; b < gTries && gTryAt[b] - gTryAt[a] < 5000u; ++b) n++;
+        for (int b = a; b < gTries &&
+             gTryAt[b] - gTryAt[a] < WINC_ZERO_GRANT_WINDOW_MS + WINC_ZERO_GRANT_SLOT_MS; ++b) n++;
         if (n > worst) worst = n;
     }
-    ASSERT_TRUE(worst < BACKSTOP_MIN_ZERO_GRANTS);
+    printf("  backstop pin: worst %d zero grants in any %u ms (reset at %u)\n",
+           worst, (unsigned)(WINC_ZERO_GRANT_WINDOW_MS + WINC_ZERO_GRANT_SLOT_MS),
+           (unsigned)WINC_ZERO_GRANT_MIN);
+    ASSERT_TRUE(worst < (int)WINC_ZERO_GRANT_MIN);
 }
 
 /* A retry whose connection was closed meanwhile arms nothing and closes
