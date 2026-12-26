@@ -10184,7 +10184,8 @@ check-1377-dio-mutant: $(DIO1377_MUT_BIN)
 	   echo "ERROR: #1377 -- the always-true mutant PASSED test_1377_sd_header_digital_port.c"; exit 1; \
 	 else echo "#1377 always-true mutant: killed"; fi
 
-# #1550: the JSON stream's number writing is byte-identical to snprintf. The
+# #1550: the JSON stream's number writing is byte-identical to the host's
+# snprintf (not XC32's at exact ties, #1748). The
 # real functions, cut out of JSON_Encoder.c.
 JSONFMT1550_BIN := run_1550_json_fmt_tests
 JSONFMT1550_GEN := gen_1550_json_fmt.h

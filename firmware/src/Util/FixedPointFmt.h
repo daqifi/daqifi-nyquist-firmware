@@ -12,10 +12,24 @@
  * 0% -> 54%. Full method and figures on issue #250.
  *
  * Header-only and dependency-free ON PURPOSE. The correctness bar here is
- * byte-identity with snprintf, which is only credible if it can be checked
- * exhaustively on a host; keeping this out of csv_encoder.c (which pulls in
- * the board config, ADC and FreeRTOS) lets tests/host include it directly with
- * no stubs. See tests/host/test_fixedpointfmt.c.
+ * byte-identity with a CORRECTLY ROUNDED snprintf (glibc's, which is also what
+ * a PC prints), which is only credible if it can be checked exhaustively on a
+ * host; keeping this out of csv_encoder.c (which pulls in the board config, ADC
+ * and FreeRTOS) lets tests/host include it directly with no stubs. See
+ * tests/host/test_fixedpointfmt.c.
+ *
+ * ONE KNOWN DIFFERENCE FROM THE DEVICE'S OWN snprintf (#1748). XC32's snprintf
+ * is not correctly rounded: at an EXACT tie it rounds toward zero (0.46875 at
+ * precision 4 gives "0.4687"; its own %.17g prints 0.75 as
+ * 0.74999999999999996). At an exact tie both candidates are equally far from
+ * the true value, so neither digit is wrong; this formatter takes
+ * half-to-even, because it is the IEEE 754 default, it is what a PC prints,
+ * it has no bias toward zero, and it needs no special case. Exact ties are
+ * formatted here, so the wire differs from XC32's snprintf by one step in the
+ * last digit on exactly those values: up to 8 of 4096 NQ1 codes at precision
+ * 4 uncalibrated (256 at 9, 512 at 10), rarely on a calibrated board. Every
+ * other value matched XC32's snprintf across 285,871 on-target comparisons
+ * (NQ1 and NQ3 ranges, uncalibrated and calibrated, precision 1-10).
  *
  * SCOPE: this is NOT a general printf replacement. It handles finite values at
  * a precision the caller has already validated; the caller keeps snprintf for
@@ -153,8 +167,8 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
      * dyadics (k * 5 / 4096) and land on true ties often: deferring them sent
      * 16/4096 values to snprintf at precision 4, 512/4096 at 9 and 1024/4096
      * at 10 (measured on target, #1748), at about 13x the fast path's cost
-     * per value. It is what makes the byte-identity claim provable rather
-     * than merely well-tested. */
+     * per value. Taking them here is also where the output departs from
+     * XC32's snprintf, by design -- see the header note. */
     /* Same signed-then-magnitude form as fixedfmt_to_str below, deliberately:
      * if these two computed the scaled value differently, can_format could
      * accept a value that to_str then renders from a different number. One
@@ -198,7 +212,8 @@ static inline bool fixedfmt_can_format(double v, unsigned precision) {
  * contract as uint32_to_str/int_to_str in IntFmt.h.
  *
  * Rounding is half-to-EVEN on the scaled value (nearbyint under the default
- * FE_TONEAREST), which is what printf does. Exact ties are the only place the
+ * FE_TONEAREST), which is what a correctly rounded printf does (XC32's does
+ * not, at exact ties -- see the header note). Exact ties are the only place the
  * two rounding rules can differ, and the ADC generates them routinely because
  * its conversion divides by a power of two -- so this is not a corner case,
  * it is ordinary traffic. See the note at the nearbyint() call.

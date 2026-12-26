@@ -2,8 +2,10 @@
  * test_fixedpointfmt.c — host differential test for Util/FixedPointFmt.h (#250)
  *
  * The formatter replaces snprintf("%.*f") on the CSV streaming hot path, so
- * the ONLY acceptable standard is byte-identical output. This test therefore
- * compares against snprintf itself rather than against hand-written expected
+ * the ONLY acceptable standard is byte-identical output against a correctly
+ * rounded snprintf -- the HOST's (glibc). XC32's snprintf rounds exact ties
+ * toward zero and is deliberately not matched there (#1748, FixedPointFmt.h
+ * header note). This test therefore compares against snprintf itself rather than against hand-written expected
  * strings: an expectation table would encode my belief about printf, which is
  * exactly the thing in question.
  *
