@@ -1027,6 +1027,14 @@ int16_t recv(SOCKET sock, void *pvRecvBuf, uint16_t u16BufLen, uint32_t u32Timeo
             s16Ret = SOCKET_REQUEST(u8Cmd, (uint8_t*)&strRecv, sizeof(tstrRecvCmd), NULL , 0, 0);
             if(s16Ret != SOCK_ERR_NO_ERROR)
             {
+                /* DAQiFi #1733: nothing is pending at the module, so say so.
+                 * Left set, the next recv() would send nothing and return
+                 * success, and no receive could ever be armed again on this
+                 * socket (upstream wireless_wifi#9). Every hif_send() failure
+                 * after which the request may still have reached the module
+                 * also requests a WINC hard reset (#1592), which ends the
+                 * socket anyway. */
+                gastrSockets[sock].bIsRecvPending = 0;
                 s16Ret = SOCK_ERR_BUFFER_FULL;
             }
         }

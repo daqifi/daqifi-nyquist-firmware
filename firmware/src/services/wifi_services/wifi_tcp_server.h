@@ -504,7 +504,9 @@ bool wifi_tcp_server_RearmPending(void);
  * if `generation` is still current. Called ONLY from the WINC task loop
  * (lWDRV_WINC_Tasks, after WDRV_WINC_Tasks) -- with the accept-path arm in
  * SocketEventCallback, the only callers of recv() on the client socket.
- * A recv() that fails for a still-current client closes it (#1733).
+ * #1733: a refused recv() is tried again every REARM_RETRY_MS while the
+ * client is current; REARM_MAX_TRIES refusals in a row close it, and any
+ * success or fresh request resets the count.
  */
 void wifi_tcp_server_ServiceRearm(void);
 

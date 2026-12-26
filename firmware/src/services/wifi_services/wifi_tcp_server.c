@@ -1095,6 +1095,24 @@ static uint32_t gConsoleGeneration = 0;
 static volatile bool gRearmPending = false;
 static volatile uint32_t gRearmGeneration = 0;
 
+// #1733: a re-arm the WiFi module refuses is tried again, and only after
+// REARM_MAX_TRIES refusals in a row is the client closed. The usual refusal is
+// a zero grant -- the module has no free TX buffer at that moment, and the
+// request never reached it -- which a busy link produces in bursts (E, #1640:
+// 110-228 zero grants per 120 s stream at 8 sends in flight). Closing on the
+// first one would end a recording client's connection over a brief stall.
+// The spacing keeps the retries clear of the zero-grant backstop
+// (wifi_manager.c MaybeResetWincForZeroGrants: a WINC reset at 100 or more
+// zero grants, 95 % of all grants, in 5 s), because a reset is worse than the
+// close: 17 tries at least 60 ms apart is about 1 s per client, and even with
+// clients failing back to back that is at most 5000 / 60 = 83 tries in any
+// 5 s window. Only the WINC task writes these; RearmPending reads the count.
+#define REARM_RETRY_MS   60U
+#define REARM_MAX_TRIES  17U
+static volatile uint32_t gRearmFailures = 0;    // refusals in a row; 0 = none
+static uint32_t gRearmRetryGeneration = 0;
+static TickType_t gRearmFailedAt = 0;
+
 void wifi_tcp_server_RequestRearm(uint32_t generation) {
     taskENTER_CRITICAL();
     gRearmGeneration = generation;
@@ -1103,7 +1121,7 @@ void wifi_tcp_server_RequestRearm(uint32_t generation) {
 }
 
 bool wifi_tcp_server_RearmPending(void) {
-    return gRearmPending;
+    return gRearmPending || (gRearmFailures != 0U);
 }
 
 void wifi_tcp_server_ServiceRearm(void) {
@@ -1114,10 +1132,20 @@ void wifi_tcp_server_ServiceRearm(void) {
     generation = gRearmGeneration;
     gRearmPending = false;
     taskEXIT_CRITICAL();
-    if (!pending) {
+    if (pending) {
+        // #1733: a fresh request supersedes a retry. WifiTask posts one only
+        // after consuming a delivery, which needs an armed receive, or for a
+        // new connection.
+        gRearmFailures = 0U;
+    } else if ((gRearmFailures != 0U) &&
+               ((TickType_t)(xTaskGetTickCount() - gRearmFailedAt) >=
+                pdMS_TO_TICKS(REARM_RETRY_MS))) {
+        generation = gRearmRetryGeneration;
+    } else {
         return;
     }
     if (!wifi_tcp_server_ConnIsCurrent(generation)) {
+        gRearmFailures = 0U;
         return;
     }
     if (gpServerData->client.readBufferLength != 0U) {
@@ -1135,23 +1163,39 @@ void wifi_tcp_server_ServiceRearm(void) {
     int16_t rc = recv(gpServerData->client.clientSocket,
                       gpServerData->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
     if (rc == SOCK_ERR_NO_ERROR) {
+        if (gRearmFailures != 0U) {
+            LOG_I("TCP: recv re-arm armed after %u refusals (#1733)",
+                  (unsigned)gRearmFailures);
+        }
+        gRearmFailures = 0U;    // separate brief refusals never add up
         return;
     }
-    if (wifi_tcp_server_ConnIsCurrent(generation)) {
-        // #1733: close the client, as the accept arm and the #1418 re-arm do.
-        // The driver leaves the socket's receive-pending flag set when the
-        // request fails (recv() in socket.c), so neither data nor a reset is
-        // ever reported for this client again. A retry cannot fix that: the
-        // next recv() sees the flag, sends nothing and returns success. Kept,
-        // the client could only be freed by the idle watchdog, which does not
-        // run during a WiFi stream, so a streaming client could not even send
-        // STOP. Closed, it sees its connection end and can reconnect: a
-        // device-wide stream rides the transport grace, and a sweep bound to
-        // this connection (#1492) ends. Only this task accepts, so the slot
-        // holds `generation` or -1 here, never a successor.
-        LOG_E("TCP: recv re-arm failed rc=%d; closing the client", (int)rc);
-        wifi_tcp_server_CloseClientSocket();
+    if (!wifi_tcp_server_ConnIsCurrent(generation)) {
+        gRearmFailures = 0U;
+        return;
     }
+    // #1733: refused. The patched recv() cleared the socket's pending flag
+    // (socket.c, upstream wireless_wifi#9), so the next try sends a request.
+    if (++gRearmFailures < REARM_MAX_TRIES) {
+        if (gRearmFailures == 1U) {
+            LOG_I("TCP: recv re-arm refused rc=%d; retrying every %u ms (#1733)",
+                  (int)rc, (unsigned)REARM_RETRY_MS);
+        }
+        gRearmRetryGeneration = generation;
+        gRearmFailedAt = xTaskGetTickCount();
+        return;
+    }
+    // Still refused after about 1 s: close the client, as the accept arm and
+    // the #1418 re-arm do. Kept, it could only be freed by the idle watchdog,
+    // which does not run during a WiFi stream, so a streaming client could
+    // not even send STOP. Closed, it sees its connection end and can
+    // reconnect: a device-wide stream rides the transport grace, and a sweep
+    // bound to this connection (#1492) ends. Only this task accepts, so the
+    // slot holds `generation` or -1 here, never a successor.
+    gRearmFailures = 0U;
+    LOG_E("TCP: recv re-arm refused %u times, last rc=%d; closing the client",
+          (unsigned)REARM_MAX_TRIES, (int)rc);
+    wifi_tcp_server_CloseClientSocket();
 }
 
 void wifi_tcp_server_ClearRecvSessionDiscards(void) {
