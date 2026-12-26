@@ -52,7 +52,7 @@ cd firmware/daqifi.X
 
 ### Building for Bootloader
 
-Include `old_hv2_bootld.ld` linker script in Project Properties, then flash bootloader first (`bootloader/firmware/usb_bootloader.X`), followed by firmware via the Windows DAQiFi application.
+Include `old_hv2_bootld.ld` linker script in Project Properties, then flash bootloader first (`bootloader/firmware/usb_bootloader.X`), followed by firmware via the DAQiFi app (`daqifi-app`) on a computer.
 
 ## Programming
 

@@ -41,7 +41,7 @@ Toolchain on this station: **MPLAB X v6.30** (`C:\Program Files\Microchip\MPLABX
 
 ### In MPLAB X
 - **Standalone (bench) build**: exclude all linker files in Project Properties; links app at `0x9D000000`. PICkit-flash only — **never ship** (clobbers the bootloader on customer devices).
-- **Bootloader-compatible (release) build**: include `old_hv2_bootld.ld`, exclude `p32MZ2048EFM144.ld`; links app at `0x9D000480`. Flash the bootloader first (`bootloader/firmware/usb_bootloader.X`), then load firmware via the Windows DAQiFi app or the bootloader project's Loading menu.
+- **Bootloader-compatible (release) build**: include `old_hv2_bootld.ld`, exclude `p32MZ2048EFM144.ld`; links app at `0x9D000480`. Flash the bootloader first (`bootloader/firmware/usb_bootloader.X`), then load firmware via the DAQiFi app (`daqifi-app`) on a computer or the bootloader project's Loading menu.
 
 ### From the command line (WSL)
 ```bash
