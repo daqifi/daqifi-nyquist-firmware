@@ -93,7 +93,8 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 > read path — every cell PASS, zero bytes lost). "Per‑channel rate" is
 > samples/second/channel (Hz); "aggregate" = channels × per‑channel rate. Each figure
 > is specific to the stated **interface**, **encoding** (Protocol Buffers vs CSV —
-> CSV is larger on the wire, so its cap is lower), and **channel count/type**.
+> CSV is larger on the wire, so its cap is lower), **channel count/type**, and,
+> for CSV, the **voltage precision** (not recorded for these CSV rows).
 > Exceeding a cap is rejected by the device, never silently degraded. **WiFi figures
 > are worst‑night‑observed** (link capacity varies ~1.5× night‑to‑night). Full
 > characterization: `daqifi-python-test-suite/benchmarks/`.
