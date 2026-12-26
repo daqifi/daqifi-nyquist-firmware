@@ -5,10 +5,10 @@ at v3.6.0 (#541 read‑path / scan‑bound release) and are **unchanged through 
 and v3.6.2** — neither touched the cap math.
 **Last updated:** 2026‑06‑29.
 
-**Note (2026‑12‑26): do not quote the WiFi, MicroSD or USB + SD figures.** This note overrides any "validated" or "zero‑loss" wording elsewhere in this document; nothing it covers is an instruction to publish. Measurements on current firmware will replace these figures.
+**Note (2026‑12‑26): do not quote the WiFi, MicroSD or USB + SD figures.** This note overrides any "validated" or "zero‑loss" wording elsewhere in this document; nothing it covers is an instruction to publish. Measurements on current firmware will replace these figures. Until this note is lifted, every zero‑loss statement in this document, including the headline, the differentiator and the methodology footnote, applies to USB only.
 - **WiFi ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)):** the figures did not hold up in longer runs. On released v3.10.0, Protocol Buffers 16 ch at 3,021 Hz lost 1,608 samples in a 30‑minute run; CSV and JSON cells also lost samples on unreleased firmware.
 - **MicroSD:** the 2026‑06‑29 walk‑down read its loss counters during the stream, about 3 s before `SYSTem:STReam:STOP`, so a loss in the last seconds or while the file closed would not be counted ([daqifi-python-test-suite#1109](https://github.com/daqifi/daqifi-python-test-suite/issues/1109); the harness is fixed by [daqifi-python-test-suite#1214](https://github.com/daqifi/daqifi-python-test-suite/pull/1214)). To be re‑measured with the fixed harness.
-- **USB + SD:** these two rows come from an earlier sweep (2026‑06‑03 to 06‑05, #524, on a development build before v3.5.0). Its harness read the loss counters shortly after STOP without confirming that the SD file had finished closing, so whether a loss went uncounted is not known.
+- **USB + SD:** these two rows come from an earlier sweep (2026‑06‑03 to 06‑05, #524, on a development build before v3.5.0). Its harness read the loss counters shortly after STOP without confirming that the SD file had finished closing, so whether a loss went uncounted is not known. Re‑measuring it needs [daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231), which adds the close check on the USB + SD path.
 
 **Maintainer note:** this doc is the canonical source the web agent uses to update
 <https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced,
@@ -98,8 +98,7 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 
 > Rates are firmware‑*enforced* zero‑loss caps on Nyquist‑1 firmware **v3.6.2**,
 > measured at‑cap (USB cells validated 2026‑06‑12 with 120 s+ soaks on the v3.6.0
-> read path — every cell PASS, zero bytes lost; the MicroSD cells rest on 60 s
-> walk‑downs). "Per‑channel rate" is
+> read path — every cell PASS, zero bytes lost). "Per‑channel rate" is
 > samples/second/channel (Hz); "aggregate" = channels × per‑channel rate. Each figure
 > is specific to the stated **interface**, **encoding** (Protocol Buffers vs CSV —
 > CSV is larger on the wire, so its cap is lower), **channel count/type**, and,
