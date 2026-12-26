@@ -549,8 +549,8 @@ static bool app_SDCard_GracefulShutdown(uint32_t timeoutMs, const char* reason) 
  * (each command is more transfers than the response reads alone). Every
  * revision was wrong in the same direction and each invited the next
  * recalculation. The reason it kept being wrong is structural, not arithmetic,
- * and it is the next paragraph: part of that span is NOT BOUNDED AT ALL, so
- * there is no finite worst case for a number to be. A margin quoted against an
+ * and it is the next paragraph: part of that span was NOT BOUNDED AT ALL
+ * (until #1706, below), so there was no finite worst case for a number to be. A margin quoted against an
  * unbounded quantity is meaningless however carefully it is computed, and a
  * maintainer who re-derives one from this comment will be misled by whatever
  * figure sits here. So: none does.
@@ -560,7 +560,7 @@ static bool app_SDCard_GracefulShutdown(uint32_t timeoutMs, const char* reason) 
  * DRV_SDSPI_INIT_PROCESS_CID releases). Its watchdog-covered parts are each
  * capped at DRV_SDSPI_SPI_XFER_TIMEOUT_IN_MS (500 ms) with at most
  * DRV_SDSPI_COMMAND_RESPONSE_TRIES (10) retries per command, so they are
- * finite; its payload reads are not covered at all. 15 s is set above what the
+ * finite; its payload reads were not covered at all until #1706 (below). 15 s is set above what the
  * covered parts can take on a card that is responding, and firing on the
  * uncovered parts is the intended behaviour, not an error -- see below. If you
  * are considering LOWERING it, measure, do not calculate.
@@ -583,6 +583,13 @@ static bool app_SDCard_GracefulShutdown(uint32_t timeoutMs, const char* reason) 
  * Arming those three states with the #567 watchdog would be the better fix and
  * belongs to that issue, not this one: it changes vendor-driver timing and
  * needs its own bench validation.
+ *
+ * #1706 has since armed those three states with that watchdog, and two more
+ * media-init waits of the same shape (the clock-ramp write and the
+ * speed-change read; lDRV_SDSPI_DataWaitStatus in drv_sdspi.c). A lost
+ * completion there now ends in the state's error path within
+ * DRV_SDSPI_SPI_XFER_TIMEOUT_IN_MS. This threshold is unchanged: it remains
+ * the backstop for any hold nothing else ends, and it still errs long.
  *
  * Erring long is nearly free either way: a leaked lock is held forever, so the
  * threshold sets recovery LATENCY, whereas erring short would abort real

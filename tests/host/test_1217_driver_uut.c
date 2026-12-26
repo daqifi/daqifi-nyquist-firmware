@@ -35,6 +35,12 @@ unsigned test1337_DrainMs(void)
     return (unsigned)DRV_SDSPI_ABORT_DRAIN_MS;
 }
 
+/* #1706: the bus-completion timer is armed (a wait is being timed). */
+bool test1706_XferTimerArmed(void)
+{
+    return gDrvSDSPIObj[0].spiXferTimerFlag;
+}
+
 void test1217_DriverReset(void)
 {
     (void) memset(gDrvSDSPIObj, 0, sizeof(gDrvSDSPIObj));
@@ -45,6 +51,8 @@ void test1217_DriverReset(void)
          * through the buffers. */
         (void) memset(gDrvSDSPICmdResponseBuffer[i], 0, sizeof(gDrvSDSPICmdResponseBuffer[i]));
     }
+    /* #1706: its log cap is per boot, and each case is a boot. */
+    gDrvSDSPIDataTimeoutLogs = 0U;
 }
 
 bool test1217_InResync(void)
