@@ -1185,10 +1185,10 @@ void wifi_tcp_server_ServiceRearm(void) {
         gRearmFailedAt = xTaskGetTickCount();
         return;
     }
-    // Still refused after about 1 s: close the client, as the accept arm and
-    // the #1418 re-arm do. Kept, it could only be freed by the idle watchdog,
-    // which does not run during a WiFi stream, so a streaming client could
-    // not even send STOP. Closed, it sees its connection end and can
+    // Still refused after about 1 s: close the client, as the #1418 re-arm
+    // does (the accept arm's close is #1732). Kept, it could only be freed by
+    // the idle watchdog, which does not run during a WiFi stream, so a
+    // streaming client could not even send STOP. Closed, it sees its connection end and can
     // reconnect: a device-wide stream rides the transport grace, and a sweep
     // bound to this connection (#1492) ends. Only this task accepts, so the
     // slot holds `generation` or -1 here, never a successor.
