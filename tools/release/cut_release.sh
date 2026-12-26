@@ -22,6 +22,7 @@
 #
 # Usage:
 #   bash tools/release/cut_release.sh [--version X.Y.Z] [--keep-bootloader-makefiles]
+#                                     [--prerelease-offered-to-customers]
 #   bash tools/release/cut_release.sh --verify-publish <full SHA of the cut>
 #
 #   --version X.Y.Z   Expected FIRMWARE_REVISION (asserts version.h matches;
@@ -32,6 +33,14 @@
 #                     makefiles bootloader-linked). Default restores standalone so
 #                     a subsequent bench `make` / flash isn't accidentally a
 #                     ship-layout build.
+#   --prerelease-offered-to-customers
+#                     Only for a pre-release that CUSTOMERS WILL BE OFFERED. By
+#                     default the printed pre-release command (b) attaches the
+#                     .zip only, and no .hex, so the in-app updater never offers
+#                     it (#1742). With this option, (b) attaches the .hex too,
+#                     and the in-app updater offers that firmware to every
+#                     customer while it is the highest version. Refused with
+#                     --verify-publish.
 #   --verify-publish SHA
 #                     Build nothing. Run IMMEDIATELY before publishing, from the
 #                     checkout the cut was made in. Writes main's copy of the
@@ -56,18 +65,27 @@ KEEP_BL_MK=0
 WANT_VER=""
 VERIFY_SHA=""
 VERIFY_MODE=0
+PRE_HEX=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --version)
       [ $# -ge 2 ] || { echo "FATAL: --version requires an argument (X.Y.Z)" >&2; exit 2; }
       WANT_VER="$2"; shift 2 ;;
     --keep-bootloader-makefiles) KEEP_BL_MK=1; shift ;;
+    --prerelease-offered-to-customers) PRE_HEX=1; shift ;;
     --verify-publish)
       [ $# -ge 2 ] || { echo "FATAL: --verify-publish requires the full SHA of the cut" >&2; exit 2; }
       VERIFY_MODE=1; VERIFY_SHA="$2"; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+# The option decides what the PRINTED publish command attaches, so it belongs
+# to the cut that prints it. --verify-publish prints no command; accepting it
+# there would let someone believe it changed what gets published.
+if [ "$VERIFY_MODE" -eq 1 ] && [ "$PRE_HEX" -eq 1 ]; then
+  echo "FATAL: --prerelease-offered-to-customers applies to the cut, which prints the publish commands; --verify-publish publishes nothing and takes no such option." >&2
+  exit 2
+fi
 
 # --- locate repo root (script lives in tools/release/) ---
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -598,6 +616,33 @@ echo "  $ASSET_HEX  ($(stat -c%s "$ASSET_HEX") bytes)"
 echo "  $ASSET_ZIP  ($(stat -c%s "$ASSET_ZIP") bytes)"
 
 # --- 6. hand off the irreversible step ---
+# >>>BEGIN #1742 publish hand-off
+# Prints the publish commands; runs nothing (selftest_cut_release_prerelease.py
+# runs this block with a gh that fails if called).
+#
+# Who is offered a build is decided by the .hex, not by --prerelease (#1742):
+# daqifi-app asks for prereleases (GetLatestReleaseAsync(includePreRelease:
+# true), FirmwareUpdateCoordinator.cs and FirmwareDialogViewModel.cs), and
+# Daqifi.Core 2.4.0's FindLatestRelease (GitHubFirmwareDownloadService.cs)
+# drops any release without an asset ending ".hex" BEFORE it compares
+# versions, then takes the highest version. So a pre-release with no .hex is
+# never offered and hides nothing; one with a .hex is offered to everyone
+# while it is the highest version.
+if [ "$PRE_HEX" -eq 1 ]; then
+  PRE_ASSETS="\"${ASSET_HEX}\" \"${ASSET_ZIP}\""
+  PRE_HEADING="(b) PRE-RELEASE WITH .hex (--prerelease-offered-to-customers):
+         CUSTOMERS WILL BE OFFERED THIS FIRMWARE. The in-app updater offers the
+         highest-versioned release that has a .hex, pre-releases included, so
+         every customer whose app checks for updates is offered v${VER} for as
+         long as it is the highest version:"
+else
+  PRE_ASSETS="\"${ASSET_ZIP}\""
+  PRE_HEADING="(b) PRE-RELEASE / soak tier, NO .hex attached, so the in-app updater does
+         NOT offer it, even if it is later turned into a full release on
+         GitHub (the .zip holds the hex for testers who flash by hand).
+         To offer a pre-release to customers, bump the version and cut it
+         with --prerelease-offered-to-customers. Publish (b) with:"
+fi
 cat <<EOF
 
 ================================================================================
@@ -614,8 +659,8 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
      --target and attach this hex to that commit. --verify-tag stops gh from
      creating a tag of its own, and --target ${SRC_SHA} covers the moment
      after gh's own check: if the tag were deleted then, GitHub would create
-     it again on ${SRC_SHA} instead of on main. PICK ONE; the flags decide who
-     gets the build.
+     it again on ${SRC_SHA} instead of on main. PICK ONE; the attached .hex,
+     not the flags, decides who gets the build.
 
      (a) FULL release — the in-app updater WILL offer it to customers:
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
@@ -629,7 +674,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
        && { [ "\$t" = ${SRC_SHA} ] && echo "PUBLISHED v${VER} on ${SRC_SHA}" \\
             || { echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; false; }; }
 
-     (b) PRE-RELEASE / soak tier — kept OUT of the customer update path:
+     ${PRE_HEADING}
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
        && gh api --hostname github.com -X POST repos/${REPO_SLUG}/git/refs \\
             -f ref=refs/tags/v${VER} -f sha=${SRC_SHA} >/dev/null \\
@@ -637,7 +682,7 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
             --prerelease \\
             --title "\$(cat ${TITLE_LOCAL})" \\
             --notes-file ${NOTES_LOCAL} \\
-            "${ASSET_HEX}" "${ASSET_ZIP}" \\
+            ${PRE_ASSETS} \\
        && t="\$(gh api --hostname github.com repos/${REPO_SLUG}/git/ref/tags/v${VER} --jq .object.sha)" \\
        && { [ "\$t" = ${SRC_SHA} ] && echo "PUBLISHED v${VER} on ${SRC_SHA}" \\
             || { echo "STOP: tag v${VER} now points at \$t, not ${SRC_SHA}: someone moved it. Turn the release into a draft at once."; false; }; }
@@ -650,18 +695,26 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
      If --verify-publish reports that the tag already points at this commit
      (a re-run after a failed create), drop the gh api line from the chain.
 
-     Note --prerelease and --latest are mutually exclusive in intent: the
-     updater picks the newest non-draft, NON-prerelease release carrying a
-     .hex, so omitting --prerelease on a soak build silently ships it. The tag
+     Note: the in-app updater (daqifi-app, Daqifi.Core 2.4.0) takes the
+     HIGHEST VERSION among the non-draft releases that have a .hex asset,
+     PRE-RELEASES INCLUDED. A .hex attached to any release, pre-release or
+     not, offers that build to customers while it is the highest version;
+     --prerelease does not hold it back. Only (a), and (b) cut with
+     --prerelease-offered-to-customers, reach customers. The tag
      is ${SRC_SHA}, the commit this hex was cut from, never a branch name:
      main or release/v${VER} can move, and a tag on a later commit would not
      rebuild to the attached .hex (see #906).
 
-  2. Verify the in-app updater will pick it up (newest non-draft/non-prerelease
-     release that HAS a .hex asset):
+  2. Verify what the in-app updater will offer: the HIGHEST VERSION among
+     the non-draft releases with hex=true, pre-releases included. This lists
+     every non-draft release, newest first, not highest first, so read the
+     versions:
        gh api --hostname github.com repos/${REPO_SLUG}/releases \\
-         --jq '.[] | select(.draft==false and .prerelease==false) |
-               "\\(.tag_name) hex=\\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -3
+         --jq '.[] | select(.draft==false) |
+               "\\(.tag_name) prerelease=\\(.prerelease) hex=\\([.assets[].name]|map(select(endswith(".hex")))|length>0)"'
+     After (a), v${VER} must show prerelease=false hex=true and be the highest
+     hex=true version. After (b) without the option it shows hex=false, and the
+     highest hex=true version is still the current full release.
 
 The working tree (configurations.xml + makefiles) is restored on exit.
 The two asset files and ${ASSET_CUT} (the cut record --verify-publish reads;
@@ -669,3 +722,4 @@ never uploaded) are left in the repo root — delete them after publishing
 (they are build artifacts, not tracked).
 ================================================================================
 EOF
+# <<<END #1742 publish hand-off

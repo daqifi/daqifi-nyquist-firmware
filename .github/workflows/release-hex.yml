@@ -61,3 +61,12 @@ jobs:
           python3 -m py_compile tools/release/selftest_release_map_size.py
           python3 tools/release/selftest_release_hex_layout.py
           python3 tools/release/selftest_release_map_size.py
+
+      # The pre-release publish command (#1742): a pre-release attaches no
+      # .hex unless the cut says customers will be offered it. Runs the real
+      # hand-off block with a gh that fails if called; needs no toolchain.
+      - name: cut_release pre-release command (#1742)
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/release/selftest_cut_release_prerelease.py
+          python3 tools/release/selftest_cut_release_prerelease.py

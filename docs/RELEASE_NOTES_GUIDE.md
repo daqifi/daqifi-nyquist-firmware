@@ -65,8 +65,8 @@ history in the Validation section instead.
 
 **Release date:** not yet released.
 **Status:** Candidate; not yet tagged or published.
-**Release commit:** `<full SHA>`, the source of the attached `.hex`. The tag goes on this commit, not on the tip of `main`.
-**Published hex sha256:** `<sha256 of daqifi-nyquist-firmware-X.Y.Z.hex>`, the bootloader-linked build that is attached.
+**Release commit:** `<full SHA>`, the source of the published `.hex`. The tag goes on this commit, not on the tip of `main`.
+**Published hex sha256:** `<sha256 of daqifi-nyquist-firmware-X.Y.Z.hex>`, the bootloader-linked build that is published (the `.hex` on a full release; inside the `.zip` on a pre-release made without the option).
 
 ## Highlights
 
@@ -356,7 +356,7 @@ which the verify writes out. Never attach the hex in
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 
-For `b1`/`b2` prereleases, use the script's printed form (b), which carries `--prerelease`.
+For `b1`/`b2` prereleases, use the script's printed form (b), which carries `--prerelease`. By default it attaches only the `.zip`, so the in-app updater does not offer it; a cut made with `--prerelease-offered-to-customers` attaches the `.hex` too, and customers are offered it (#1742).
 
 ### 8. Update wiki SCPI page
 

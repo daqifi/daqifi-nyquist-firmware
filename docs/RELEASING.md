@@ -91,7 +91,9 @@ This:
 2. **Create the tag on the cut's commit** through GitHub's refs API. `<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. GitHub refuses to create a ref that already exists, so a `v<VERSION>` tag on another commit that appeared after step 1 stops here; `--target` cannot protect against it, because GitHub ignores `--target` for an existing tag. If step 1 reported that the tag already points at this commit (a re-run after a failed create), drop the `gh api` line from the chain.
 3. **Publish against that tag**, then re-read the tag. Publish with `--verify-tag`, so `gh` never creates a tag of its own, and `--target <RELEASE_COMMIT>`, so that if the tag were deleted after `gh`'s own check, GitHub would recreate it on the cut's commit rather than on `main`. The re-read catches the one case nothing here can prevent: a maintainer moving the tag between its creation and the release, after which GitHub (which ignores `--target` for an existing tag) attaches the release to the moved tag. A `STOP` means retract the release at once.
 
-The release attaches **both** a raw `.hex`
+`cut_release.sh` prints two chains: (a) the full release, with the `.hex` and `.zip`, and (b) a pre-release. By default (b) attaches **only the `.zip`**, so the in-app updater never offers it. Testers flash the `.hex` inside the zip by hand. A pre-release with no `.hex` hides nothing either: the updater skips it and keeps offering the highest release that has a `.hex`. To publish a pre-release that **customers will be offered**, cut with `--prerelease-offered-to-customers`; (b) then attaches the `.hex` too (#1742).
+
+A full release, and a pre-release cut with the option, attaches **both** a raw `.hex`
 (REQUIRED — the DAQiFi app's in-app updater selects the main-firmware asset by
 `name.EndsWith(".hex")`; a release with no `.hex` is skipped) and a `.zip`
 (archival; also the shape the WiFi-firmware path expects):
@@ -116,10 +118,10 @@ customers. Confirm that the new tag qualifies and that no higher version is list
 ```bash
 gh api repos/daqifi/daqifi-nyquist-firmware/releases \
   --jq '.[] | select(.draft==false) |
-        "\(.tag_name) prerelease=\(.prerelease) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -5
+        "\(.tag_name) prerelease=\(.prerelease) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"'
 ```
 
-The top line should be your new tag with `prerelease=false hex=true`.
+After a full release (a), the top line should be your new tag with `prerelease=false hex=true`. After a default pre-release (b), your new tag shows `prerelease=true hex=false`, and the highest version with `hex=true` should still be the current full release.
 
 ### 7. Clean up
 Delete the two asset files from the repo root (they're build artifacts, not
