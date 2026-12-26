@@ -130,6 +130,8 @@ static bool gSendBusy;          /* send() answers SOCK_ERR_BUFFER_FULL */
 static uint64_t gAccepted;      /* bytes WriteBuffer accepted */
 static uint64_t gWincDone;      /* bytes of sends the WINC completed */
 static uint64_t gDiscarded;     /* bytes a teardown threw away */
+static uint8_t gSentLog[8192];  /* #1727: every accepted send's bytes, in order */
+static size_t gSentLen;
 
 /* #1492: the flush sends through the session-checked call; this model has one
  * connection at a time, so the session always matches. */
@@ -141,6 +143,10 @@ static int16_t socketDaqifiSendOnSession(SOCKET s, void* buf, uint16_t len, uint
     if (gWqCount == WQ_MAX) { printf("    MODEL: WINC queue overflow\n"); gViolations++; return SOCK_ERR_BUFFER_FULL; }
     gWq[(gWqHead + gWqCount) % WQ_MAX] = len;
     gWqCount++;
+    if (gSentLen + len <= sizeof gSentLog) {
+        memcpy(gSentLog + gSentLen, buf, len);
+    }
+    gSentLen += len;
     return SOCK_ERR_NO_ERROR;
 }
 
@@ -260,6 +266,7 @@ static void fixture(bool checkLoss) {
     gWqHead = gWqCount = 0;
     gSendBusy = false;
     gAccepted = gWincDone = gDiscarded = 0;
+    gSentLen = 0;
     gCur = T_SUBJ;
     gCrit = 0;
     gViolations = 0;
@@ -300,7 +307,42 @@ static wifi_tcp_server_stats_t final_snapshot(void) {
     return ws;
 }
 
+/* #1727: a numbered byte stream, so the bytes sent can be checked in order. */
+static uint8_t gPatNext;
+static void write_pattern(size_t n) {
+    static char chunk[1400];
+    for (size_t i = 0; i < n; i++) chunk[i] = (char)gPatNext++;
+    gAccepted += wifi_tcp_server_WriteBuffer(chunk, n);
+}
+
 /* ---- scenarios ---- */
+
+/* #1727: copy once per send. A refused send leaves its bytes staged and the
+ * ring unconsumed; the retry re-sends that staged copy instead of copying the
+ * ring head again, even after more bytes have been queued behind it. */
+TEST(a_refused_send_is_retried_from_its_staged_copy) {
+    fixture(false);
+    gPatNext = 0;
+    gSendBusy = true;
+    write_pattern(600);                  /* flushed at once, refused: staged */
+    ASSERT_EQ(gWqCount, 0);
+    ASSERT_EQ(gCtx.client.writeBufferLength, 600);
+    write_pattern(600);                  /* queued behind it; another refused try */
+    ASSERT_EQ(gWqCount, 0);
+    ASSERT_EQ(gCtx.client.writeBufferLength, 600);   /* still the first copy */
+    ASSERT_EQ(CircularBuf_NumBytesAvailable(&gCtx.client.wCirbuf), 1200);
+    gSendBusy = false;
+    (void)wifi_tcp_server_TransmitBufferedData();
+    ASSERT_EQ(gWqCount, 1);
+    ASSERT_EQ(gWq[gWqHead], 600);        /* the staged copy, not a fresh 1,200 */
+    ASSERT_EQ(gCtx.client.writeBufferLength, 0);
+    drain_all();
+    ASSERT_EQ(gSentLen, 1200);           /* every byte once, in order */
+    for (size_t i = 0; i < 1200; i++) {
+        if (gSentLog[i] != (uint8_t)i) { ASSERT_EQ(gSentLog[i], (uint8_t)i); break; }
+    }
+    ASSERT_EQ(gViolations, 0);
+}
 
 /* Window 2: one send in flight, ring empty, its completion arrives. */
 TEST(completion_never_reads_drained_before_it_is_confirmed) {
@@ -445,6 +487,7 @@ TEST(a_deferred_close_is_applied_by_the_snapshot) {
 }
 
 int main(void) {
+    RUN(a_refused_send_is_retried_from_its_staged_copy);
     RUN(completion_never_reads_drained_before_it_is_confirmed);
     RUN(swap_never_reads_drained_while_bytes_are_staged);
     RUN(swap_after_an_in_flight_send_never_reads_drained_early);
