@@ -5977,8 +5977,11 @@ static bool SCPI_QuiesceSdForDmaResize(void) {
  * re-queues everything it staged. A no-op when the ring is in the streaming
  * pool already, so every other layout is unchanged.
  *
- * A refusal after this point leaves an idle 1,400 B ring, the size the ring
- * has during any USB stream; the next successful prepare sizes it again.
+ * Queued output beyond that 1,400 B stage is dropped and logged (#1223), as
+ * any re-partition drops it. The caller runs this after every refusal it can
+ * make first (the SD quiesce), so only the swap's owner-busy refusal can
+ * follow it. That leaves an idle 1,400 B ring, the size the ring has during
+ * any USB stream; the next successful prepare sizes it again.
  * Refuses (false) only if there is no pool slice to move to: a ring reaches
  * the coherent pool only through a prepare whose partition succeeded, so the
  * slice exists (inferred from the install order below, not driven). */
@@ -10030,11 +10033,20 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     /* #1279 r3: swap the coherent DMA buffers BEFORE the re-carve, so every
      * refusal up to and including this one leaves the device as it was --
      * except the WiFi ring, which #1727 must move out of the coherent pool
-     * first (SCPI_EvacuateWifiRingFromCoherent: an idle 1,400 B ring at
-     * worst). */
+     * before the reset (SCPI_EvacuateWifiRingFromCoherent).
+     *
+     * fw#1741 r2: the evacuation runs AFTER the SD quiesce, so that refusal
+     * discards nothing. It cannot run after the swap's owner checks: those
+     * are made with the scheduler suspended, and the evacuation takes wMutex
+     * and waits on tcpInFlight. So a swap refused after it (an owner busy for
+     * 1 s) leaves an idle 1,400 B ring, and any queued TCP output beyond the
+     * 1,400 B the #1223 stage keeps is dropped, logged by
+     * wifi_tcp_server_SetWriteBuffer ("WiFi buffer swap: dropped N of M").
+     * Those are the same bytes a successful prepare drops (#1223; uncounted,
+     * #1743). */
     uint8_t* wifiCohBuf = NULL;
-    if (!SCPI_EvacuateWifiRingFromCoherent() ||
-        !SCPI_QuiesceSdForDmaResize() ||
+    if (!SCPI_QuiesceSdForDmaResize() ||
+        !SCPI_EvacuateWifiRingFromCoherent() ||
         !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize,
                                      wifiCohRing, &wifiCohBuf, idleLayout)) {
         sd_card_manager_UnlockBuffer();
