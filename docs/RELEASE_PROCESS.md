@@ -40,7 +40,7 @@ The DAQiFi app's (`daqifi-app`) in-app firmware update (`daqifi-core`
 **highest version** that is not a draft, and selects the main-firmware asset by
 **`name.EndsWith(".hex")`**. **A prerelease counts too:** `daqifi-app` asks for the latest
 release with `includePreRelease: true`, so a prerelease with a `.hex` is offered to customers.
-To keep a build away from them, leave it a draft or attach no `.hex`. A release with **no `.hex` asset is skipped entirely** —
+To keep a build away from them, leave it a draft or attach no `.hex`; `cut_release.sh`'s pre-release command attaches no `.hex` unless the cut is run with `--prerelease-offered-to-customers` (#1742). A release with **no `.hex` asset is skipped entirely** —
 the app keeps offering the previous release. The `.zip` is **ignored** by the main-
 firmware updater (zip is only consumed for the *WiFi* firmware path,
 `wifi-firmware-<tag>.zip`). The manual flash dialog likewise filters `*.hex`.
