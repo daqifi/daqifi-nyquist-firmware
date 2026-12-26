@@ -33,6 +33,8 @@ Config per cell: 1 ch = 1×T1 · 5 ch = 5×T1 · 10 ch = 5T1+5T2 · 16 ch = 5T1+
 (OBDiag OFF). T1 = dedicated simultaneous‑conversion ADC; T2 = shared‑scan ADC.
 Aggregate = channels × per‑channel rate.
 
+> **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals each CSV row is longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
+
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
 | **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **5,000 (80,000 S/s)** | ✅ validated |
