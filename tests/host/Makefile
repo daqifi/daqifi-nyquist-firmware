@@ -2694,6 +2694,16 @@ check-1723-timer-ticks-lost: check_1723_timer_ticks_lost.py check_1425_usb_never
 	  || { python3 check_1723_timer_ticks_lost.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1723_timer_ticks_lost.py ../../firmware/src/services/streaming.c
 
+# #1726: the ISR places each loss (dispatch after the gap, ticks lost) in a
+# ring before it notifies the task; the task adds it to the stamp offset at
+# that dispatch, so the gap shows and every later stamp stays on schedule.
+.PHONY: check-1726-stamps-after-lost-tick
+check-1726-stamps-after-lost-tick: check_1726_stamps_after_lost_tick.py check_1425_usb_never_blocks_sd.py \
+                                   ../../firmware/src/services/streaming.c $(RECIPES)
+	@python3 check_1726_stamps_after_lost_tick.py --self-test ../../firmware/src/services/streaming.c >/dev/null \
+	  || { python3 check_1726_stamps_after_lost_tick.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
+	@python3 check_1726_stamps_after_lost_tick.py ../../firmware/src/services/streaming.c
+
 # #1656: a listen socket opened at tick 0 stored anchor 1, one tick ahead of
 # now, so WifiListenUptimeSec read in that tick wrapped to ~4.29e6 s; the APPLY
 # teardown window had the same anchor and disarmed itself. Both anchors are now
@@ -10198,7 +10208,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(HELP1689_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)

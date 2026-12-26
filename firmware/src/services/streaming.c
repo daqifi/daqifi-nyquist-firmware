@@ -232,8 +232,9 @@ static volatile uint32_t gScanStaleDropped = 0;  // ticks scan armed but no new 
 /* #1723: timer ticks that got no ISR of their own. The streaming timer's
  * interrupt is one flag, so while interrupts stay masked for longer than a
  * sample period a second period match lands on the still-pending flag and the
- * two get ONE ISR: that sample is never taken, and since stamps are
- * base + tickIndex * period, every later stamp is one period early. No other
+ * two get ONE ISR: that sample is never taken. Stamps were
+ * base + tickIndex * period, so every later stamp used to be one period early;
+ * #1726 now places the loss in the stamps (StreamGapPush, below). No other
  * counter sees it (TimerISRCalls == Total + QueueDropped by construction).
  * Counted against the free-running timestamp timer (TMR6) by
  * TimerLostTicksStep. Single writer (the timer ISR); folded into the snapshot
@@ -244,6 +245,80 @@ static volatile uint32_t gScanStaleDropped = 0;  // ticks scan armed but no new 
 static volatile uint32_t gTimerTicksLost = 0;
 static volatile uint32_t gTimerLastMatch = 0;
 static volatile uint32_t gStreamTsPerCycle = 0;
+
+/* #1726: keep the stamps true after a lost tick. The timer ISR knows how many
+ * ticks it lost (#1723) at the entry that serves the match AFTER the gap, but
+ * the deferred task stamps that dispatch later. So the ISR records
+ * {dispatch, lost} here, and the task, on reaching that dispatch, adds `lost`
+ * to the stamp offset: stamp = base + (tickIndex + offset) * period. The
+ * stream then shows one step of lost+1 periods where the loss happened, and
+ * every later stamp sits on the true schedule again.
+ *
+ * Which data the first sample after a gap holds depends on the channel's
+ * trigger path. From the second sample after the gap on, every path is on
+ * the schedule these stamps follow. The FIRST sample after a gap can carry
+ * values that are older by up to the length of the gap: data that reaches the
+ * task one dispatch behind (software-triggered modules, the type-2 scan via
+ * the LATEST slot) was converted before the gap. A type-1 channel's result is
+ * the newest match's conversion only if the ADC overwrites an unread result;
+ * the FRM does not say, so that part is inference.
+ *
+ * Single producer (the timer ISR), single consumer (the priority-9 deferred
+ * task). Only the ISR writes gStreamGapTail and the slots; only the task
+ * writes gStreamGapHead. Both are free-running; index & mask picks the slot.
+ * An event is published before the ISR notifies the task, so it is visible
+ * when the task reaches its dispatch. Only a loss event touches the ring; on
+ * a normal tick the ISR pays the dispatch counter's increment and the task
+ * one compare (head != tail). All of it is reset at Streaming_Start, while
+ * the timer is stopped and the task is blocked. */
+#define STREAM_GAP_RING_SIZE 8u                  /* a power of two */
+typedef struct {
+    uint32_t dispatch;   /* the session dispatch that follows the gap */
+    uint32_t lost;       /* ticks lost just before it */
+} StreamGapEvent;
+static StreamGapEvent gStreamGapRing[STREAM_GAP_RING_SIZE];
+static volatile uint32_t gStreamGapHead = 0;     /* written by the task */
+static volatile uint32_t gStreamGapTail = 0;     /* written by the ISR */
+static volatile uint32_t gStreamDispatchIdx = 0; /* ISR: dispatches this session */
+static uint32_t gStreamStampOffset = 0;          /* task: lost ticks placed so far */
+
+/* #1726: record a loss of `lost` ticks before `dispatch` (timer ISR). A full
+ * ring adds the loss to the newest entry instead: those ticks then show a few
+ * dispatches early (at that entry's dispatch, not their own), and every stamp
+ * from the dispatch they belong to on is true again. The newest entry
+ * is never the one the task is consuming, because the ring is full (8 apart),
+ * and the task cannot run while this ISR does. Pure, for
+ * tests/host/check_1726_stamps_after_lost_tick.py. */
+static inline void StreamGapPush(StreamGapEvent* ring, volatile uint32_t* tail,
+                                 uint32_t head, uint32_t dispatch, uint32_t lost) {
+    const uint32_t t = *tail;
+    if ((t - head) >= STREAM_GAP_RING_SIZE) {
+        ring[(t - 1u) & (STREAM_GAP_RING_SIZE - 1u)].lost += lost;
+        return;
+    }
+    ring[t & (STREAM_GAP_RING_SIZE - 1u)].dispatch = dispatch;
+    ring[t & (STREAM_GAP_RING_SIZE - 1u)].lost = lost;
+    __asm__ __volatile__ ("" ::: "memory");   /* slot before publish */
+    *tail = t + 1u;
+}
+
+/* #1726: the lost ticks to add before stamping `tickIndex` (deferred task).
+ * Takes every entry at or before this dispatch, so an entry is never left
+ * behind if a dispatch was ever skipped (the signed difference is exact
+ * across a 2^32 wrap). Pure, for the same host test. */
+static inline uint32_t StreamGapTake(const StreamGapEvent* ring, volatile uint32_t* head,
+                                     uint32_t tail, uint32_t tickIndex) {
+    uint32_t h = *head;
+    uint32_t add = 0u;
+    __asm__ __volatile__ ("" ::: "memory");   /* tail read before slots */
+    while (h != tail &&
+           (int32_t)(ring[h & (STREAM_GAP_RING_SIZE - 1u)].dispatch - tickIndex) <= 0) {
+        add += ring[h & (STREAM_GAP_RING_SIZE - 1u)].lost;
+        h++;
+    }
+    *head = h;
+    return add;
+}
 
 /* #1018: post-grace subset of gScanStaleDropped, so the session-end summary's
  * "(all post-grace)" total is actually all post-grace. Same storage pattern as
@@ -1409,7 +1484,18 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * stamps baseTS + N*periodTicks. The iterations<->notifications<->ISR
              * mapping is guaranteed by the portMAX_DELAY block + pdFALSE take +
              * IsEnabled gate (same invariant as TimerISRCalls == Total+Dropped). */
-            uint32_t trigStamp = gStreamBaseTS + gStreamTickIndex * gStreamPeriodTicks;
+            /* #1726: ...plus the ticks lost so far this session, placed at
+             * the dispatch that follows each gap (see StreamGapPush). Only
+             * this task reads or writes gStreamStampOffset. */
+            {
+                const uint32_t gapTail = gStreamGapTail;
+                if (gapTail != gStreamGapHead) {
+                    gStreamStampOffset += StreamGapTake(gStreamGapRing, &gStreamGapHead,
+                                                        gapTail, gStreamTickIndex);
+                }
+            }
+            uint32_t trigStamp = gStreamBaseTS
+                    + (gStreamTickIndex + gStreamStampOffset) * gStreamPeriodTicks;
             if (trigStamp == 0u) trigStamp = 1u;
             /* gStreamTickIndex is also written (=0) by Streaming_Start on the
              * SCPI task (pri<=7). The pri-9 deferred task can't be preempted
@@ -2222,8 +2308,14 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
             /* #1723: count the period matches that got no ISR. */
             const uint32_t lost = TimerLostTicksStep(newest, sinceTs, gStreamPeriodTicks,
                                                      tickPendingAgain, &gTimerLastMatch);
+            /* #1726: this dispatch's session index; the deferred task stamps
+             * it as gStreamTickIndex == d. */
+            const uint32_t d = gStreamDispatchIdx;
+            gStreamDispatchIdx = d + 1u;
             if (lost != 0u) {
                 gTimerTicksLost += lost;
+                /* #1726: before the notify below, so the task sees it. */
+                StreamGapPush(gStreamGapRing, &gStreamGapTail, gStreamGapHead, d, lost);
             }
         }
         Streaming_Defer_Interrupt();
@@ -2766,6 +2858,11 @@ static void Streaming_Start(void) {
             // baseTS + 0. periodTicks is computed just below.
             gStreamTSSeeded = 0u;
             gStreamTickIndex = 0;
+            /* #1726: the lost-tick placement starts afresh with the stamps. */
+            gStreamDispatchIdx = 0u;
+            gStreamGapHead = 0u;
+            gStreamGapTail = 0u;
+            gStreamStampOffset = 0u;
             taskEXIT_CRITICAL();
             // #717: periodTicks is config-derived (not timing), so compute it
             // here once — the EXACT TMR6-tick count of one streaming period:
@@ -3812,6 +3909,10 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gTestPatternForced = 0;    // #1504: boot never inherits a forced pattern
     gTestPatternSampleCount = 0;
     gStreamTickIndex = 0;      // #717 deterministic-ts state (retained-RAM safety)
+    gStreamDispatchIdx = 0u;   // #1726, same reason
+    gStreamGapHead = 0u;
+    gStreamGapTail = 0u;
+    gStreamStampOffset = 0u;
     gStreamBaseTS = 0;
     gStreamPeriodTicks = 0;
     gStreamTSSeeded = 0u;
