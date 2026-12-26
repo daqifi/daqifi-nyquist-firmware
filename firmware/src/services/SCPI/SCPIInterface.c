@@ -9792,6 +9792,11 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
      * layout in the streaming pool (0). Appended per the #828 convention. */
     uint32_t wifiRingBytes = 0u;
     const uint8_t* wifiRing = wifi_tcp_server_WriteBufferRegion(&wifiRingBytes);
+    if (wifiRing == NULL) {
+        /* Not initialized yet (STANDBY since boot): the ring it will get, as
+         * SYSTem:MEMory:WIFI:BUFfer? reports, not a 0 that reads as a fault. */
+        wifiRingBytes = wifi_tcp_server_WriteBufferSize();
+    }
     scpi_printf(context, "WifiRingBytes=%u\r\n", (unsigned)wifiRingBytes);
     scpi_printf(context, "WifiRingCoherent=%u\r\n",
                 CoherentPool_Contains(wifiRing, wifiRingBytes) ? 1u : 0u);

@@ -208,6 +208,12 @@ static void vTaskDelay(TickType_t t) {
  * the vendored socket.c, which this test does not compile). */
 volatile uint32_t gu32DaqifiRecvSessionDiscards;
 
+/* fw#1741 final gate: the pool's WiFi slice, which the real
+ * wifi_tcp_server_WriteBufferSize reports before the server is initialized. */
+static uint32_t gFakeWifiSlice = 14000u;
+uint32_t StreamingBufferPool_WifiSize(void) { return gFakeWifiSlice; }
+uint32_t wifi_tcp_server_WriteBufferSize(void);
+
 #include "gen_1388_funcs.h"
 
 /* ---- the observer (the STATS? task) ---- */
@@ -486,6 +492,26 @@ TEST(a_deferred_close_is_applied_by_the_snapshot) {
     ASSERT_EQ(gViolations, 0);
 }
 
+/* fw#1741 final gate: before wifi_tcp_server_Initialize (a board in STANDBY
+ * since boot) SYSTem:MEMory:WIFI:BUFfer? and MEM:FREE? WifiRingBytes read
+ * this. It must be the ring Initialize will install, the pool's WiFi slice,
+ * never 0, which reads as a partition failure (#494). Once a ring is
+ * installed, its own size, not the slice (the coherent layout's ring is
+ * larger than its 1,400 B slice). */
+TEST(the_ring_size_before_initialization_is_the_slice_it_will_get) {
+    gpServerData = NULL;
+    gFakeWifiSlice = 14000u;
+    uint32_t before = wifi_tcp_server_WriteBufferSize();
+    gFakeWifiSlice = 1400u;
+    uint32_t small = wifi_tcp_server_WriteBufferSize();
+    gpServerData = &gCtx;
+    ASSERT_EQ((int)before, 14000);
+    ASSERT_EQ((int)small, 1400);
+    fixture(false);
+    gCtx.client.wCirbuf.buf_size = 117696u;
+    ASSERT_EQ((int)wifi_tcp_server_WriteBufferSize(), 117696);
+}
+
 int main(void) {
     RUN(a_refused_send_is_retried_from_its_staged_copy);
     RUN(completion_never_reads_drained_before_it_is_confirmed);
@@ -495,5 +521,6 @@ int main(void) {
     RUN(a_short_send_reads_drained_with_the_shortfall_unconfirmed);
     RUN(a_teardown_strands_its_outstanding_send_as_unconfirmed);
     RUN(a_deferred_close_is_applied_by_the_snapshot);
+    RUN(the_ring_size_before_initialization_is_the_slice_it_will_get);
     return TEST_SUMMARY();
 }

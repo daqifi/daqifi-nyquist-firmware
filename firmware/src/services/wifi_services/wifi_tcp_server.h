@@ -568,6 +568,8 @@ const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize);
  * #1727: the TCP write ring's capacity in bytes, lock-free, for the streaming
  * hot path. Not the streaming pool's WiFi slice: the WiFi-only text layout
  * keeps the ring in the coherent pool and leaves that slice at 1,400 B.
+ * Before the server is initialized it is that slice, the ring Initialize
+ * will install, never 0.
  */
 uint32_t wifi_tcp_server_WriteBufferSize(void);
 

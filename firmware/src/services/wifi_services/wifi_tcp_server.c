@@ -950,8 +950,14 @@ uint32_t wifi_tcp_server_PendingWriteBytes(void) {
 uint32_t wifi_tcp_server_WriteBufferSize(void) {
     /* Lock-free: an aligned 32-bit load (atomic on PIC32MZ). The size changes
      * only in wifi_tcp_server_SetWriteBuffer, which runs under the stream
-     * config claim, so no stream reads it mid-change. */
-    return (gpServerData != NULL) ? gpServerData->client.wCirbuf.buf_size : 0u;
+     * config claim, so no stream reads it mid-change.
+     * Before the server is initialized (a board still in STANDBY since boot)
+     * there is no ring yet: report the pool's WiFi slice, the ring that
+     * wifi_tcp_server_Initialize will install. 0 would read as a partition
+     * failure (SCPI_GetMemSdBuf, #494) on every freshly booted board
+     * (fw#1741 final-gate finding). */
+    return (gpServerData != NULL) ? gpServerData->client.wCirbuf.buf_size
+                                  : StreamingBufferPool_WifiSize();
 }
 
 const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize) {

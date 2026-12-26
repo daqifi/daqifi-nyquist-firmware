@@ -1509,7 +1509,8 @@ SENDPATH1388_FUNCS := ResetInflightRing DrainPendingBufferReset TcpServerFlush \
   wifi_tcp_server_ConnIsCurrent WriteBufferChecked \
   wifi_tcp_server_WriteBuffer wifi_tcp_server_TransmitBufferedData \
   wifi_tcp_server_SendCompleted wifi_tcp_server_GetStats \
-  wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer
+  wifi_tcp_server_BeginWriteBufferSwap wifi_tcp_server_SetWriteBuffer \
+  wifi_tcp_server_WriteBufferSize
 $(SENDPATH1388_BIN): test_1388_send_path_quiet.c test_framework.h splice_c_funcs.py \
                      $(WIFI_TCP_1388_SRC) $(WIFI_TCP_1388_H) $(WINC_SOCKET_H) \
                      $(FW_UTIL)/CircularBuffer.c $(FW_UTIL)/CircularBuffer.h \
