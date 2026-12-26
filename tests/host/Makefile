@@ -1641,7 +1641,7 @@ EMIT1199_BIN := run_1199_tests
 # #1748: services/StreamingPrecisionCap.h (scale the byte-bound cap terms for
 # the voltage precision) is header-only, so no stubs and NOT $(INCLUDES). The
 # wiring check runs inside the recipe: the arithmetic being right and the cap
-# function USING it on both byte terms are two halves of one claim.
+# function USING it on the transport term are two halves of one claim.
 PREC1748_BIN := run_1748_tests
 
 # #1347: Util/WifiSettingsStage.h (the LAN:LOAD 1 / FACRESET 1 runtime-staging

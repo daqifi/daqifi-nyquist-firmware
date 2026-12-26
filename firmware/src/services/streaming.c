@@ -1119,11 +1119,13 @@ void Streaming_CountActiveChannels(uint16_t* out_type1Count,
     if (out_hasAD7609   != NULL) *out_hasAD7609   = has7609;
 }
 
-/* #1748: scale a byte-bound cap term (transport, SD writer) for the voltage
- * precision. Those terms were fitted at the board's default precision and have
- * no precision input, while a higher precision makes every CSV/JSON row longer.
- * Protobuf carries no formatted text, so it is left alone. See
- * StreamingPrecisionCap.h for the row lengths. */
+/* #1748: scale the byte-bound transport term for the voltage precision. It was
+ * fitted at the board's default precision and has no precision input, while a
+ * higher precision makes every CSV/JSON row longer. Left alone: protobuf (no
+ * formatted text) and raw output mode (CONF:ADC:USECal 2 prints integer codes,
+ * so precision does not change the row; USECal is claim-guarded mid-stream like
+ * precision, so it is a stable cap input). See StreamingPrecisionCap.h for the
+ * row lengths and why the SD-writer term is not scaled. */
 static uint32_t Streaming_PrecisionScaledByteTerm(uint32_t hz, StreamingEncoding enc,
                                                   uint32_t nChannels,
                                                   const StreamingRuntimeConfig* sc,
@@ -1135,7 +1137,7 @@ static uint32_t Streaming_PrecisionScaledByteTerm(uint32_t hz, StreamingEncoding
         case Streaming_Json:       kind = STREAMING_ROW_JSON;        break;
         default:                   return hz;
     }
-    if (sc == NULL || bc == NULL) {
+    if (sc == NULL || bc == NULL || sc->RawOutputMode) {
         return hz;
     }
     return StreamingPrec_ScaleByteTerm(hz, kind, nChannels,
@@ -1237,7 +1239,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
                     (enc == Streaming_ProtoBuffer) ? 1u : 0u);
-            sdMax = Streaming_PrecisionScaledByteTerm(sdMax, enc, total, sc, bc);  /* #1748 */
+            /* #1748: NOT precision-scaled. For CSV/JSON this is the ISR-ceiling
+             * placeholder (the transport term, which IS scaled, binds); only
+             * protobuf gets a fitted value, and protobuf has no formatted text. */
             termSd = sdMax;   /* #921 */
             if (sdMax < maxFreq) maxFreq = sdMax;
         }

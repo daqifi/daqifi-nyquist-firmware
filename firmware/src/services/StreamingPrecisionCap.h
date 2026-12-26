@@ -2,17 +2,20 @@
  * @file StreamingPrecisionCap.h
  * @brief Scale a byte-bound streaming cap term for the voltage precision (#1748).
  *
- * The transport and SD-writer cap terms were fitted at one precision (the
- * board's default: NQ1 4, NQ3 6, NQ2 7) and carry no precision input. A higher
+ * The transport cap term was fitted at one precision (the
+ * board's default: NQ1 4, NQ3 6, NQ2 7) and carries no precision input. A higher
  * precision makes every CSV or JSON row longer, so the same sample rate puts
  * more bytes on the path than the term was fitted for. NQ1 16-channel CSV to SD
  * at precision 10 writes rows about 33% longer than at precision 4 under the
  * same 1,285 Hz cap (#1748).
  *
- * These helpers scale ONLY the terms that stand for bytes on a path. The ADC
+ * These helpers scale ONLY the term that stands for bytes on a path. The ADC
  * and scan terms do not depend on row length, so where one of them binds the
- * cap is left as high as it was. At or below the reference precision nothing
- * changes.
+ * cap is left as high as it was. The SD-writer term is not scaled either: it is
+ * fitted only for protobuf, which carries no formatted text, and for CSV/JSON
+ * it is the ISR ceiling, a placeholder the transport term always binds under.
+ * At or below the reference precision nothing changes, and in raw output mode
+ * (CONF:ADC:USECal 2, integer codes) precision does not change the row at all.
  *
  * Row lengths assume 10-digit timestamps and a one-digit integer part, from
  * csv_encoder.c and JSON_Encoder.c:

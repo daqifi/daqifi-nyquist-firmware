@@ -1,8 +1,7 @@
 /*
  * test_1748_precision_cap.c -- StreamingPrecisionCap.h (#1748).
  *
- * The transport and SD-writer cap terms were fitted at the board's default
- * precision. These cases pin how a byte-bound term is scaled above it:
+ * The transport cap term was fitted at the board's default precision. These cases pin how a byte-bound term is scaled above it:
  * unchanged at or below the reference, never over, and the worked values the
  * issue quotes (NQ1 16-channel CSV to SD: 1,285 Hz -> 1,005 at 9, 963 at 10).
  */
