@@ -36,9 +36,11 @@ Then prove the hex through the bootloader, the route a customer's update takes. 
 
 The DAQiFi app's (`daqifi-app`) in-app firmware update (`daqifi-core`
 `Firmware/GitHubFirmwareDownloadService.cs`) queries
-`api.github.com/repos/daqifi/daqifi-nyquist-firmware/releases`, takes the newest
-**non-draft, non-prerelease** release, and selects the main-firmware asset by
-**`name.EndsWith(".hex")`**. A release with **no `.hex` asset is skipped entirely** —
+`api.github.com/repos/daqifi/daqifi-nyquist-firmware/releases`, takes the
+**highest version** that is not a draft, and selects the main-firmware asset by
+**`name.EndsWith(".hex")`**. **A prerelease counts too:** `daqifi-app` asks for the latest
+release with `includePreRelease: true`, so a prerelease with a `.hex` is offered to customers.
+To keep a build away from them, leave it a draft or attach no `.hex`. A release with **no `.hex` asset is skipped entirely** —
 the app keeps offering the previous release. The `.zip` is **ignored** by the main-
 firmware updater (zip is only consumed for the *WiFi* firmware path,
 `wifi-firmware-<tag>.zip`). The manual flash dialog likewise filters `*.hex`.
@@ -76,7 +78,7 @@ Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: 
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`
-→ confirm the new tag is the newest **non-draft, non-prerelease** release that **has a `.hex` asset**.
+→ confirm the new tag is the highest version among the non-draft releases (prereleases included) that **have a `.hex` asset**.
 Otherwise the in-app updater will silently keep offering the prior version.
 
 ### Test and diagnostic hooks: what a release contains (#1486)

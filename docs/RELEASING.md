@@ -109,16 +109,17 @@ bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
 ```
 
 ### 6. Verify the updater will pick it up
-The DAQiFi app (`daqifi-app`) takes the **newest non-draft, non-prerelease** release that
-**has a `.hex` asset**. Confirm the new tag qualifies:
+The DAQiFi app (`daqifi-app`) takes the **highest version** among the non-draft releases that
+**have a `.hex` asset**. **Prereleases count too**, so a prerelease with a `.hex` reaches
+customers. Confirm that the new tag qualifies and that no higher version is listed:
 
 ```bash
 gh api repos/daqifi/daqifi-nyquist-firmware/releases \
-  --jq '.[] | select(.draft==false and .prerelease==false) |
-        "\(.tag_name) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -3
+  --jq '.[] | select(.draft==false) |
+        "\(.tag_name) prerelease=\(.prerelease) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -5
 ```
 
-The top line should be your new tag with `hex=true`.
+The top line should be your new tag with `prerelease=false hex=true`.
 
 ### 7. Clean up
 Delete the two asset files from the repo root (they're build artifacts, not
