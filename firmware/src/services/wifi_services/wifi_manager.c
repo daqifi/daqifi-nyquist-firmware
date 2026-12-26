@@ -191,16 +191,16 @@ static volatile TickType_t gListenSocketOpenTick = 0;
         gListenSocketOpenTick = 0;                                          \
     } while (0)
 
-// #475 step 3 — anchor the tick to xTaskGetTickCount(), coercing 0 → 1
-// so the "closed" sentinel doesn't collide on the rare wrap event.
-// At 1 kHz tick rate the 32-bit counter wraps every ~50 days; if a
-// listen socket opens exactly when the tick is 0, returning "closed" is
-// a false negative.  Same coercion pattern used elsewhere in the file
-// for other tick sentinels.
+// #475 step 3 — anchor the tick to xTaskGetTickCount(). 0 means "closed",
+// so a socket that opens at tick 0 (the 32-bit counter wraps every ~50 days
+// at 1 kHz) stores the tick BEFORE it, (TickType_t)-1, never the one after.
+// #1656: storing 1 put the anchor ahead of now, so an uptime read in that
+// same tick computed 0 - 1, which wraps to ~4,294,967 s. With -1 the
+// reading is at most one tick high. Same fix as #1654's down-since trackers.
 #define ANCHOR_LISTEN_SOCKET_OPEN_TICK()                                    \
     do {                                                                    \
         TickType_t _t = xTaskGetTickCount();                                \
-        gListenSocketOpenTick = (_t == 0) ? 1 : _t;                         \
+        gListenSocketOpenTick = (_t == 0) ? (TickType_t)-1 : _t;            \
     } while (0)
 
 // #353 Option 2: decouple SCPI dispatch from WINC callback context.
@@ -561,8 +561,12 @@ static bool StaLinkEpisodeClose(uint32_t genAtDecision, uint32_t *attempts, uint
 // Round-4: store the *start* tick and compare elapsed `(now - start)`
 // against the window.  Unsigned subtraction handles FreeRTOS tick wrap
 // (TickType_t rolls over after ~50 days at 1 kHz), which `now < deadline`
-// would silently mis-classify.  Sentinel 0 = disarmed; bumped to 1 if
-// the captured start lands on 0.
+// would silently mis-classify.  Sentinel 0 = disarmed.  A start that lands
+// on tick 0 is stored as the tick BEFORE it, (TickType_t)-1, never as 1:
+// #1656's sibling -- an anchor of 1 is one tick ahead of now, so a check in
+// that same tick computed 0 - 1 = 0xFFFFFFFF, read the window as expired
+// and disarmed it for the rest of the teardown.  With -1 the window closes
+// at most one tick early.
 #define WIFI_APPLY_TEARDOWN_WINDOW_MS 2000u
 static volatile TickType_t gApplyTeardownStartTick = 0;
 
@@ -572,7 +576,7 @@ static inline void ArmApplyTeardownDeadline(void) {
     if (gApplyInProgress) {
         TickType_t start = xTaskGetTickCount();
         if (start == 0) {
-            start = 1;  // keep 0 reserved as the disarmed sentinel
+            start = (TickType_t)-1;  // 0 is the disarmed sentinel; never ahead of now (#1656)
         }
         gApplyTeardownStartTick = start;
         StaLinkEpisodeAbandon();  // #1580: new settings, not a recovery
