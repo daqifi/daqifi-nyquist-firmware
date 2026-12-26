@@ -289,7 +289,7 @@ Filter `mergedAt` by the previous release date.
 
 Bench characterization numbers come from **`docs/STREAMING_AND_ADC.md`** — search for
 `Session 22`, `Session 23`, `Session 24` tables and quote conservatively.
-Do not quote the WiFi CSV/JSON, SD or USB+SD figures until
+Do not quote the WiFi, SD or USB+SD figures until
 [#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640) and
 daqifi-python-test-suite#1231 are resolved (see footnote ² in that file).
 Never invent numbers. If the PR body has a measurement, cite it (e.g.

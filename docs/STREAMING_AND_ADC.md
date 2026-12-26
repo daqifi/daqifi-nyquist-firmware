@@ -509,7 +509,7 @@ reading aid.
 |---|--:|--:|--:|--:|
 | USB PB | 15000 | 12000 | 9000 | 7000 |
 | USB CSV | 15000 | 6000 | 6000 | 2000 |
-| WiFi PB¹ | 5175 | 4000 | ~3600 | — |
+| WiFi PB¹ ² | 5175 | 4000 | ~3600 | — |
 | WiFi CSV¹ ² | 4675 | 2857 | 2000 | 1250 |
 | SD PB² | 9000 | 7500 | 6000 | 5000 |
 | SD CSV² | 7500 | 2500 | 3000 | 1500 |
@@ -518,7 +518,7 @@ reading aid.
 
 ¹ WiFi basis = the 2026-06-11 honest-scan walk-down soaks (#540), **not** the original #524 sweep — every earlier WiFi basis was inflated ~1.5× by the #537 scan-skip bug (device did less work per tick) and, before #371, by silent uncounted drops. WiFi caps are worst-night-observed by policy (link varies ~1.5× night-to-night); AIMD (#523, parked) is the long-term answer. All WiFi/USB caps re-validated 120 s at-cap on the v3.6.0 read path (46/46 cells, zero loss), and ceiling probes (2026-06-12) measured the remaining transport-fit headroom: USB T1-only +13–29%, WiFi +25–35% (good-night), SD +6–20% — see `benchmarks/541_adc_read_path/SILICON_ANCHORS.md`.
 
-² **Do not quote the WiFi CSV/JSON, SD or USB+SD rows (2026-12-26).** WiFi CSV and JSON lost samples in longer runs: on firmware 0ca684b0 (v3.10.0 line), even CSV with 1 channel at the cap lost samples in 120 s runs ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)). The SD and USB+SD figures were read without confirming that the file had finished closing ([daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231)).
+² **Do not quote the WiFi, SD or USB+SD rows (2026-12-26).** WiFi lost samples in longer runs: on firmware 0ca684b0 (v3.10.0 line), even CSV with 1 channel at the cap lost samples in 120 s runs, and on released v3.10.0 Protocol Buffers with 16 channels at 3,021 Hz lost samples in a 30-minute run ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)). The SD and USB+SD figures were read without confirming that the file had finished closing ([daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231)).
 
 **ADC cost (synthetic PAT3 fullscale vs real PAT0), representative:** USB PB 1ch 25000→15000 (−40%), 16ch 10000→7000 (−30%); SD PB 1ch 12000→9000 (−25%). Below the transport ceiling the ADC is ~free; above it, ADC ISR/EOS load (pri-9 EOS-task wakeups preempting the pri-6 encoder) competes with the encoder.
 
