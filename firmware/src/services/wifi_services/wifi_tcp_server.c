@@ -1193,6 +1193,18 @@ void wifi_tcp_server_ServiceRearm(void) {
         gRearmFailures = 0U;
         return;
     }
+    if (rc != SOCK_ERR_BUFFER_FULL) {
+        // #1733: not a refusal. The patched recv() returns SOCK_ERR_BUFFER_FULL
+        // only when the module refused the request (a zero grant). Anything
+        // else left the request's fate unknown, with the socket's pending flag
+        // still set, so a retry would send nothing, report success, and leave
+        // the client deaf. Close it now; shutdown() clears the entry.
+        gRearmFailures = 0U;
+        LOG_E("TCP: recv re-arm failed rc=%d, not a refusal; closing the client",
+              (int)rc);
+        wifi_tcp_server_CloseClientSocket();
+        return;
+    }
     // #1733: refused. The patched recv() cleared the socket's pending flag
     // (socket.c, upstream wireless_wifi#9), so the next try sends a request.
     if (++gRearmFailures < REARM_MAX_TRIES) {

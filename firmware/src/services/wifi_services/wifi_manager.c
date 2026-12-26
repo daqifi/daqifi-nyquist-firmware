@@ -1072,7 +1072,7 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 // never answered -- until the idle watchdog frees the slot.
                 // (The vendored recv() also used to leave its pending flag set
                 // on a refusal, making every later recv() a silent no-op; the
-                // #1733 patch clears it.) Closed, the slot is free for the next
+                // #1733 patch clears it on a refusal.) Closed, the slot is free for the next
                 // accept, and the host sees the end unless the close request
                 // is refused as well.
                 if (recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {

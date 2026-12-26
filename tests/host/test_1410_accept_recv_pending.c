@@ -181,6 +181,23 @@ TEST(a_refused_recv_leaves_nothing_pending_and_the_next_one_is_sent) {
     ASSERT_EQ(gastrSockets[2].bIsRecvPending, 1);
 }
 
+/* #1733 r4 audit: any other hif_send() failure may come after the request
+ * reached the module (its chip_sleep() tail returns a bus error after the
+ * hand-back, with no reset), so the flag stays set and the next recv() sends
+ * nothing: one receive outstanding, never two. Clearing on every failure armed
+ * a second RECV here. */
+TEST(a_failure_after_delivery_keeps_the_receive_pending_and_sends_no_second) {
+    fresh();
+    winc_accepts(2);
+    gHifRet = M2M_ERR_BUS_FAIL;
+    ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_INVALID);   /* not a refusal */
+    ASSERT_EQ(gastrSockets[2].bIsRecvPending, 1);
+    gHifRet = M2M_SUCCESS;
+    ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gRecvCmds, 1u);
+    ASSERT_EQ(gastrSockets[2].bIsRecvPending, 1);
+}
+
 /* #1428: a RECV reply whose session does not match the entry's is
  * discarded by the vendor code -- and now counted, so a bench run can tell
  * "the chip answered a stale session" from "the chip never answered". */
@@ -335,5 +352,6 @@ int main(void) {
     RUN(a_send_for_the_old_client_in_the_accept_gap_is_refused);
     RUN(send_without_an_expectation_is_the_vendors);
     RUN(a_refused_recv_leaves_nothing_pending_and_the_next_one_is_sent);
+    RUN(a_failure_after_delivery_keeps_the_receive_pending_and_sends_no_second);
     return TEST_SUMMARY();
 }

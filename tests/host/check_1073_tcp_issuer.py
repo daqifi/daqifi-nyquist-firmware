@@ -156,6 +156,10 @@ MUTANTS = (
      "#define REARM_RETRY_MS  100U",
      "#define REARM_RETRY_MS   60U",
      "the_retries_alone_never_reach_the_zero_grant_backstop"),
+    ("rearm_non_refusal_retried_like_a_refusal",
+     "    if (rc != SOCK_ERR_BUFFER_FULL) {\n        // #1733: not a refusal.",
+     "    if (0) {\n        // #1733: not a refusal.",
+     "a_rearm_failure_that_is_not_a_refusal_closes_the_client_at_once"),
     ("rearm_bound_never_closes",
      "    wifi_tcp_server_CloseClientSocket();\n}\n",
      "}\n",
@@ -171,10 +175,10 @@ MUTANTS = (
      "        gRearmFailures = 0U;\n"
      "        return;\n"
      "    }\n"
-     "    // #1733: refused.",
+     "    if (rc != SOCK_ERR_BUFFER_FULL) {",
      "        return;\n"
      "    }\n"
-     "    // #1733: refused.",
+     "    if (rc != SOCK_ERR_BUFFER_FULL) {",
      "a_rearm_refused_after_its_client_closed_closes_nothing_more"),
     ("rearm_retry_outlives_a_gone_connection",
      "    if (!wifi_tcp_server_ConnIsCurrent(generation)) {\n"

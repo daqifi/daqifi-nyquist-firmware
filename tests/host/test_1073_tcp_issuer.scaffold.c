@@ -626,6 +626,24 @@ TEST(a_refused_rearm_is_retried_and_its_client_kept) {
     ASSERT_EQ(gRecvArms, 2);                       /* armed: nothing more */
 }
 
+/* #1733 r4: any other recv() failure (SOCK_ERR_INVALID from the patched
+ * recv(): the request may or may not have reached the module, and the
+ * socket's pending flag is still set) is not retried -- a retry would send
+ * nothing and report success, leaving the client deaf. It closes at once. */
+TEST(a_rearm_failure_that_is_not_a_refusal_closes_the_client_at_once) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = -9;                                  /* SOCK_ERR_INVALID */
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 1);
+    ASSERT_TRUE(!wifi_tcp_server_ConnIsCurrent(7u));
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+    gRecvRc = SOCK_ERR_NO_ERROR;
+    winc_task_runs(1000u);
+    ASSERT_EQ(gRecvArms, 1);                       /* never retried */
+}
+
 /* ...and not before the spacing has run. */
 TEST(a_retry_waits_its_spacing) {
     reset();
@@ -1129,6 +1147,7 @@ int main(void) {
     RUN(a_refused_rearm_is_retried_and_its_client_kept);
     RUN(a_retry_waits_its_spacing);
     RUN(refusals_up_to_the_bound_close_the_client);
+    RUN(a_rearm_failure_that_is_not_a_refusal_closes_the_client_at_once);
     RUN(a_success_resets_the_refusal_count);
     RUN(the_retries_alone_never_reach_the_zero_grant_backstop);
     RUN(a_retry_for_a_gone_connection_arms_and_closes_nothing);
