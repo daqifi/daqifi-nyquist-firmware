@@ -1203,8 +1203,9 @@ void Streaming_CountActiveChannels(uint16_t* out_type1Count,
  * row lengths and why the SD-writer term is not scaled. */
 static uint32_t Streaming_PrecisionScaledByteTerm(uint32_t hz, StreamingEncoding enc,
                                                   uint32_t nChannels,
-                                                  const StreamingRuntimeConfig* sc,
-                                                  const tBoardConfig* bc) {
+                                                  uint32_t precision,
+                                                  uint32_t refPrecision,
+                                                  bool rawOutput) {
     StreamingRowKind kind;
     switch (enc) {
         case Streaming_Csv:        kind = STREAMING_ROW_CSV;         break;
@@ -1212,12 +1213,10 @@ static uint32_t Streaming_PrecisionScaledByteTerm(uint32_t hz, StreamingEncoding
         case Streaming_Json:       kind = STREAMING_ROW_JSON;        break;
         default:                   return hz;
     }
-    if (sc == NULL || bc == NULL || sc->RawOutputMode) {
+    if (rawOutput) {
         return hz;
     }
-    return StreamingPrec_ScaleByteTerm(hz, kind, nChannels,
-                                       (uint32_t)sc->VoltagePrecision,
-                                       (uint32_t)bc->DefaultVoltagePrecision);
+    return StreamingPrec_ScaleByteTerm(hz, kind, nChannels, precision, refPrecision);
 }
 
 uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
@@ -1268,6 +1267,14 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     bool sdLogging = Streaming_SdLoggingFor(iface,
                                             pSd != NULL && pSd->enable,
                                             pSd != NULL && pSd->file[0] != '\0');
+    /* #1748: the voltage precision and raw output mode are cap inputs too (the
+     * NQ1 additive term and the transport term), read ONCE for the same reason
+     * as Encoding: both terms must see the same precision (fw#1755 audit r3).
+     * Both are claim-guarded mid-stream, and the arm re-validates (#844). */
+    const uint32_t precision = (uint32_t)sc->VoltagePrecision;
+    const bool rawOutput = sc->RawOutputMode;
+    const uint32_t refPrecision = (bc != NULL)
+            ? (uint32_t)bc->DefaultVoltagePrecision : precision;
 
     /* #921: each term is ALSO recorded so the capability document can publish
      * which one binds. They are recorded where they are already computed --
@@ -1293,7 +1300,7 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
                 type1, userT2, nMon,
                 (enc == Streaming_ProtoBuffer) ? 1u : 0u,
                 (enc == Streaming_Json) ? 1u : 0u,
-                (uint32_t)sc->VoltagePrecision);
+                precision);
         termAdc = maxFreq;   /* #921: the term, captured before any min() */
         /* #563: the additive model was fit at the default SAMC. It replaces the
          * EOS-rate/event-rate caps, but the SAMC/divider-dependent scan-busy
@@ -1346,7 +1353,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     uint32_t transportMax = Streaming_SessionTransportMaxFreq(
             iface, sdLogging, enc, total,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
-    transportMax = Streaming_PrecisionScaledByteTerm(transportMax, enc, total, sc, bc);  /* #1748 */
+    transportMax = Streaming_PrecisionScaledByteTerm(transportMax, enc, total,
+                                                     precision, refPrecision,
+                                                     rawOutput);  /* #1748 */
     termTransport = transportMax;   /* #921 */
     if (transportMax < maxFreq) maxFreq = transportMax;
 

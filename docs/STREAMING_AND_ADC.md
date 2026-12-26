@@ -139,6 +139,25 @@ default into the runtime config before the first save, because
 choice and is kept; a stored value above 10 is not valid and gives the board
 default, in memory only.
 
+**Precision above the board default lowers the CSV, CSV-compact and JSON caps
+(#1748).** The transport term was fitted at the board default, and each extra
+decimal lengthens every row. So `Streaming_ComputeMaxFreqTermsForConfigIface`
+scales that term by row(default) / row(precision), rounding down, never to 0
+(`StreamingPrecisionCap.h`, which gives the row lengths byte for byte). Only the
+transport term is scaled. ProtoBuffer has no formatted text, raw output mode
+(`CONF:ADC:USECal 2`) prints integer codes, and the SD-writer term for CSV/JSON
+is the ISR-ceiling placeholder. CSV-compact is scaled against the full-CSV row
+the term was fitted on, so at 16 channels it is unchanged. NQ1, 16-channel CSV
+over SD: 1,285 Hz at precision 4, 1,005 at 9, 963 at 10. A precision at or
+below the default changes nothing. `CONF:CAP:JSON?` publishes the scaled term
+in `streaming.cap_terms.transport_hz`.
+
+**Exact ties round half-to-even in stream text (#1748).** CSV and JSON format
+values with `Util/FixedPointFmt.h`, which rounds a value exactly halfway between
+two outputs to the even digit. `MEAS:VOLT:DC?` and `SOUR:VOLT:LEV?` still use
+XC32 `snprintf`, which rounds such ties toward zero, so at a tie the query and
+the stream can differ in the last digit (#1756).
+
 ⚠️ **Firmware up to and including v3.9.1 stored 0 when the page was missing or
 damaged**: the first save ran before the runtime config existed. Two
 consequences remain:
@@ -348,7 +367,7 @@ The firmware computes a maximum safe streaming frequency as a `min()` of an **AD
 - **NQ1** (v3.6.2+): a fitted **freeze-aware additive model** `Streaming_AdcAdditiveCap_NQ1(nT1, nT2user, nMon, isPB, isJson, voltagePrecision)` (streaming.h), min()'d **only** with the SAMC-dependent **scan-busy** bound `MC12b_HardwareScanMaxFreq()` (the real FRM-documented **#539** limit). This **replaced** the old EOS-rate (10,400 Hz) / event-rate (60,000 ev/s) / tick-budget / `MC12b_ScanMaxFreq` terms: those old sweeps were **drop-blind** (counted frozen scanned data as clean → inflated T2 ceilings). The additive model was fitted to the 2026-06-22 freeze-aware sweep (the first to count `ScanStaleDropped` as loss) with a safe never-over margin (PB ×0.88, CSV ×0.80) and revalidated at-cap (see `validate_557_additive_cap.py` + `benchmarks/557_additive_cap/`). The former "USB-fatal" rationale for the EOS/event caps was the **#525** EOS-task `vsnprintf` overflow, re-tested **gone** on v3.6.1 (#557) — never a silicon limit.
 - **NQ2/NQ3** (AD7609 — no MODULE7 scan): the legacy `min(ISR_MAX 16000, 55000/type1Count, 110000/(6+totalEnabled), MC12b_ScanMaxFreq)` formula, which still carries the (conservative, placeholder) EOS/event terms pending a per-variant headroom review.
 
-**Effective limit (NQ1):** `min(Streaming_AdcAdditiveCap_NQ1(nT1, nT2user, nMon, isPB, isJson, voltagePrecision), MC12b_HardwareScanMaxFreq(scanCount) [only when a scan is armed], TransportMax(interface, encoding, n))`
+**Effective limit (NQ1):** `min(Streaming_AdcAdditiveCap_NQ1(nT1, nT2user, nMon, isPB, isJson, voltagePrecision), MC12b_HardwareScanMaxFreq(scanCount) [only when a scan is armed], TransportMax(interface, encoding, n) [scaled for precision, #1748])`
 
 **A USB stream that also logs to SD is capped for the log too (#1628).** START logs to SD on any non-WiFi interface when `SD:ENAble 1` and a file name is set (`Streaming_SdLoggingFor`, the one predicate START and the cap share). `INTerface 0` with the log on is the USB+SD workload (same buffer partition, same encoder path, same SD writes), so it takes the USB+SD transport curve (`Streaming_SessionTransportMaxFreq`), the one curve measured on that workload (#719), and `INTerface 0` + log and `INTerface 3` get one cap. On NQ1 the SD writer-vs-scan term `Streaming_SdAdditiveCap_NQ1` (#574) now applies to every session with at least one analog channel that writes the log: SD, and USB or USB+SD with logging on (`Streaming_SdAdditiveApplies`). A session with no analog channel (digital port only) gets no SD term on any interface, as the SD interface already did. That is a known gap, not a sound exemption: with OBDiag on (the default) such a session still arms the scan, the term was never fitted at zero user channels, and its SD rate is unmeasured (#1653). For `INTerface 3` that lowers some scan-armed ProtoBuf cells to the SD writer's measured ceiling; it is never-over by argument (the same writer task, plus a USB stream's load), not by a USB+SD measurement. The SD interface's own CSV/JSON curves are not used for USB + log: they were pulled down by many-channel SD-only soaks and sit far under rates measured clean on USB+SD at low channel counts (CSV 2 ch: 2,571 Hz against 7,500 Hz validated). Before #1628 only the USB terms applied to `INTerface 0` + log: at 5 channels of CSV it was admitted at 5,978 Hz and the log dropped about three quarters of its data while the USB side stayed clean. The cap there is now 3,000 Hz (`15000/5`), under the 3,475 Hz measured clean. SD-only and WiFi caps are unchanged.
 
@@ -409,7 +428,7 @@ start-window race, which every cap-input guard shares.
 
 **Effective limit (NQ2/NQ3):** `min(ISR_MAX 16000, 55000/type1Count, 110000/(6+totalEnabled), TransportMax(interface, encoding, n), ScanBounds(scan list, SAMC))`
 
-**Transport term** (`Streaming_TransportMaxFreq`, streaming.h — #524): single-channel special-cased + `A/(B+n)` for n≥2 ("F3"), fitted ≤ the measured zero-loss ceilings (tightness 86–100%).
+**Transport term** (`Streaming_TransportMaxFreq`, streaming.h — #524): single-channel special-cased + `A/(B+n)` for n≥2 ("F3"), fitted ≤ the measured zero-loss ceilings (tightness 86–100%). For CSV, CSV-compact and JSON it is then scaled down for a voltage precision above the board default (#1748, see "Voltage Output Precision").
 
 **The four encodings** (`eStreamingEncoding`, `StreamingRuntimeConfig.h`; `SYST:STR:FORmat <n>`). Bytes/sample measured on the bench 2026-08-19, USB, pattern 3, well below any ceiling so the figures are honest per-sample sizes. Ratios are computed from the figures shown, so they recompute:
 

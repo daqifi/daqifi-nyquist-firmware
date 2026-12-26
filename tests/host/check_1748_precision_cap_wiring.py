@@ -7,9 +7,15 @@ on the transport term, BEFORE it is published to the #921 terms and folded into
 the cap, and on none of the others: the ADC and scan terms do not depend on row
 length, and the SD-writer term is the ISR-ceiling placeholder for CSV/JSON
 (scaling it only invented a published number, fw#1755 audit r1). It also pins
-the helper's inputs: the runtime precision against the board's default
-precision, and raw output mode returning the term unchanged (integer codes do
-not lengthen with precision, fw#1755 audit r1).
+the helper's inputs, exactly (fw#1755 audit r3 showed a looser check passing
+with the raw-mode test inverted and with the two precisions swapped):
+  - the cap function reads VoltagePrecision, DefaultVoltagePrecision and
+    RawOutputMode ONCE each, into `precision`, `refPrecision` and `rawOutput`,
+    and the NQ1 additive term and the helper both use those locals;
+  - the helper's parameters, its call to StreamingPrec_ScaleByteTerm and the
+    cap function's call to it pass them in order, runtime precision first;
+  - the helper returns the term unchanged when, and only when, rawOutput is set
+    (integer codes do not lengthen with precision, fw#1755 audit r1).
 
 Exit 0 = wired, 1 = not (each failure printed).
 """
@@ -42,6 +48,29 @@ def body_of(text, signature_re):
     return None
 
 
+def args_of(text, callee):
+    """Argument list of every call to `callee`, whitespace removed."""
+    out = []
+    for m in re.finditer(r'\b' + callee + r'\s*\(', text):
+        depth, j = 1, m.end()
+        while depth and j < len(text):
+            depth += {'(': 1, ')': -1}.get(text[j], 0)
+            j += 1
+        out.append(re.sub(r'\s+', '', text[m.end():j - 1]))
+    return out
+
+
+HELPER_PARAMS = ['uint32_thz', 'StreamingEncodingenc', 'uint32_tnChannels',
+                 'uint32_tprecision', 'uint32_trefPrecision', 'boolrawOutput']
+SCALE_ARGS = 'hz,kind,nChannels,precision,refPrecision'
+CALL_ARGS = 'transportMax,enc,total,precision,refPrecision,rawOutput'
+READS = (  # field read once in the cap function, and the local it goes into
+    ('VoltagePrecision', r'const\s+uint32_t\s+precision\s*=\s*\(\s*uint32_t\s*\)\s*sc\s*->\s*VoltagePrecision\s*;'),
+    ('DefaultVoltagePrecision', r'const\s+uint32_t\s+refPrecision\s*=\s*\(\s*bc\s*!=\s*NULL\s*\)\s*\?\s*\(\s*uint32_t\s*\)\s*bc\s*->\s*DefaultVoltagePrecision\s*:\s*precision\s*;'),
+    ('RawOutputMode', r'const\s+bool\s+rawOutput\s*=\s*sc\s*->\s*RawOutputMode\s*;'),
+)
+
+
 def main():
     fails = []
     src = strip_comments(SRC.read_text(encoding='utf-8', errors='replace'))
@@ -49,18 +78,22 @@ def main():
     if '#include "StreamingPrecisionCap.h"' not in src:
         fails.append('streaming.c does not include StreamingPrecisionCap.h')
 
+    sig = re.search(r'static\s+uint32_t\s+' + HELPER + r'\s*\(([^)]*)\)\s*\{', src)
     helper = body_of(src, r'static\s+uint32_t\s+' + HELPER + r'\s*\([^)]*\)\s*\{')
-    if helper is None:
+    if helper is None or sig is None:
         fails.append(f'{HELPER} is not defined')
     else:
-        if not re.search(r'StreamingPrec_ScaleByteTerm\s*\(', helper):
-            fails.append(f'{HELPER} does not call StreamingPrec_ScaleByteTerm')
-        if not re.search(r'->\s*VoltagePrecision', helper):
-            fails.append(f'{HELPER} does not read the runtime VoltagePrecision')
-        if not re.search(r'->\s*DefaultVoltagePrecision', helper):
-            fails.append(f'{HELPER} does not read the board DefaultVoltagePrecision')
-        if not re.search(r'if\s*\([^)]*->\s*RawOutputMode[^)]*\)\s*\{\s*return\s+hz\s*;', helper):
-            fails.append(f'{HELPER} does not return the term unchanged in raw output mode')
+        params = [re.sub(r'\s+', '', x) for x in sig.group(1).split(',')]
+        if params != HELPER_PARAMS:
+            fails.append(f'{HELPER} parameters are {params}, expected {HELPER_PARAMS}')
+        if args_of(helper, 'StreamingPrec_ScaleByteTerm') != [SCALE_ARGS]:
+            fails.append(f'{HELPER} must call StreamingPrec_ScaleByteTerm({SCALE_ARGS}) once')
+        if not re.search(r'if\s*\(\s*rawOutput\s*\)\s*\{\s*return\s+hz\s*;\s*\}', helper):
+            fails.append(f'{HELPER} does not return the term unchanged when rawOutput is set')
+        if len(re.findall(r'\brawOutput\b', helper)) != 1:
+            fails.append(f'{HELPER} uses rawOutput other than in its one early return')
+        if re.search(r'->', helper):
+            fails.append(f'{HELPER} reads a config field itself; it must take plain values')
         for enc in ('Streaming_Csv', 'Streaming_CsvCompact', 'Streaming_Json'):
             if not re.search(r'case\s+' + enc + r'\s*:', helper):
                 fails.append(f'{HELPER} has no case for {enc}')
@@ -82,9 +115,17 @@ def main():
         for var in ('termAdc', 'termScan', 'scanMax', 'sdMax', 'termSd'):
             if re.search(r'\b' + var + r'\s*=\s*' + HELPER, cap):
                 fails.append(f'{var} is scaled, but only the transport term stands for bytes')
-        n = len(re.findall(HELPER + r'\s*\(', cap))
-        if n != 1:
-            fails.append(f'{HELPER} is called {n} times in the cap function, expected 1')
+        calls = args_of(cap, HELPER)
+        if calls != [CALL_ARGS]:
+            fails.append(f'{HELPER} must be called once as ({CALL_ARGS}); found {calls}')
+        for field, decl in READS:
+            n = len(re.findall(r'->\s*' + field + r'\b', cap))
+            if n != 1 or not re.search(decl, cap):
+                fails.append(f'{field} must be read exactly once in the cap function, into '
+                             f'its local (found {n} reads)')
+        add = args_of(cap, 'Streaming_AdcAdditiveCap_NQ1')
+        if len(add) != 1 or not add[0].endswith(',precision'):
+            fails.append('the NQ1 additive term does not take the once-read precision')
 
     for f in fails:
         print('FAIL:', f)
