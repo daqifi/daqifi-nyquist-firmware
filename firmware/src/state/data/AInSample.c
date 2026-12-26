@@ -8,7 +8,9 @@
  * Two initialization paths:
  * - AInSampleList_InitializeExternal(): Pool memory from StreamingBufferPool
  *   (static BSS, zero fragmentation). Used at boot and re-partitioned at each
- *   stream start. FreeRTOS queue is reused across sessions.
+ *   stream start. The queue is re-created STATICALLY over storage carved in the
+ *   same pool at every re-partition (#1727), so its length always equals the
+ *   slot count and it uses no heap. Its items are slot indices, not pointers.
  * - AInSampleList_Initialize(): Legacy heap allocation path (fallback only).
  *
  * Performance characteristics:
@@ -55,79 +57,14 @@ static int16_t* nextFree = NULL;
 
 static SemaphoreHandle_t poolMutex = NULL;
 
-/* #1231: the `needed` of the last REPORTED resize-skip, so the LOG_E marks the
- * transition rather than firing on every stream start. 0 means "no clamp
- * currently reported". Guarded by poolMutex like the rest of this state.
- *
- * ⭐ WHERE IT IS RESET, stated because a reader should not have to derive it:
- *   - at BOOT, by this static initializer -- so the FIRST clamp after a reset
- *     always reports;
- *   - whenever a grow SUCCEEDS (ClampReportDue with clamped=false), so a clamp
- *     that stops and later returns reports again as a fresh event;
- *   - NOT when no grow is ATTEMPTED (maxSize <= queueSize). That case is not
- *     evidence the heap recovered -- nothing was asked of it -- so clearing
- *     there would re-report an unchanged clamp after any session that happened
- *     not to grow. Deliberate, and the host test pins it.
- * There is no other writer: the pool can be re-partitioned many times without
- * a reboot, and that is exactly the repetition this latch exists to quieten. */
-static size_t sLastClampNeeded = 0u;
+/* #1727: the queue's control block. The queue is re-created over it at every
+ * re-partition (xQueueCreateStatic, after the old queue is detached and
+ * deleted), with its item storage carved in the streaming pool, so a re-carve
+ * can never leave a queue longer than its pool or storage owned by a ring.
+ * Replaces the heap queue whose grow (#1231 clamp report, #1349 contiguous
+ * fit) could be refused and then kept a queue shorter than the pool. */
+static StaticQueue_t sSampleQueueStruct;
 
-/* #1231: should THIS clamp be reported? Updates *pLastReported.
- *
- * Extracted rather than left inline for one reason: the property is a
- * SEQUENCE over calls -- report once, re-report when the request changes,
- * re-report after the clamp lifts -- and a sequence inline in a 120-line
- * FreeRTOS-dependent function is reachable only from a bench run. As six
- * lines over one caller-owned size_t with no includes of its own it is
- * host-testable AS ITSELF, so tests/host splices it verbatim instead of
- * modelling it. (Same arrangement as #1201's StopRequestedSince.)
- *
- *   clamped == false            the heap stretched, so forget any clamp
- *   needed  == *pLastReported   the same clamp we already reported: quiet
- *   otherwise                   a new or changed clamp: report it once
- */
-static inline bool ClampReportDue(size_t needed, bool clamped,
-                                  size_t *pLastReported) {
-    if (!clamped) {
-        *pLastReported = 0u;
-        return false;
-    }
-    if (needed == *pLastReported) {
-        return false;
-    }
-    *pLastReported = needed;
-    return true;
-}
-/* #1349: can the sample queue be grown to `slots` entries without reaching
- * vApplicationMallocFailedHook?
- *
- * The grow below deletes the old queue and then creates the larger one. A
- * failed xQueueCreate calls pvPortMalloc, and configUSE_MALLOC_FAILED_HOOK is
- * 1: the hook disables interrupts and loops forever, so the configASSERT after
- * the create is never reached and the board stops until reset. TOTAL free heap
- * (xPortGetFreeHeapSize) says nothing about the largest CONTIGUOUS block, so a
- * heap split into pieces that are each too small passes the total check and
- * still halts. Hence this takes the largest free block as well, and the caller
- * decides BEFORE any delete or allocation.
- *
- * The queue is one heap block: the queue struct (80 bytes, the same constant
- * as `needed` below), the item storage, and the 8-byte heap_4 block header,
- * rounded up to the 8-byte heap alignment. Both inputs are measured before the
- * old queue is freed, which is conservative: freeing it may merge it with a
- * neighbour. A refusal is the existing clamp arm, not a stop.
- *
- * Not closed: the check and the create are separate, and another task that
- * allocates from the heap does not take poolMutex, so an allocation can still
- * land between them. This narrows the window; it does not remove it.
- *
- * Kept as a pure function over its four inputs, with no includes of its own, so
- * tests/host splices it verbatim instead of modelling it (as ClampReportDue). */
-static inline bool QueueGrowFits(size_t slots, size_t slotBytes,
-                                 size_t freeHeap, size_t largestFreeBlock) {
-    size_t needed = slots * slotBytes + 80u;
-    size_t block = (needed + 8u + 7u) & ~(size_t)7u;
-    return (freeHeap >= needed + 1024u) && (largestFreeBlock >= block);
-}
 static volatile bool poolActive = false;
 static bool poolOwnsMemory = false;  // false = external (StreamingBufferPool)
 
@@ -153,6 +90,38 @@ static QueueHandle_t AInSampleList_Detach(void) {
     queueSize = 0;
     taskEXIT_CRITICAL();
     return q;
+}
+
+/* #1727: a queued sample travels as its slot index. Both conversions check
+ * the index against the CURRENT pool, so an index that does not address a
+ * slot of it is refused rather than turned into an address. The pool is only
+ * re-carved with no stream running and the queue drained (see
+ * AInSampleList_InitializeExternal), so pool state is stable while these run. */
+static bool AInSampleList_SlotToIndex(const AInPublicSampleList_t* pData,
+                                      AInSampleQueueItem_t* pIdx) {
+    const uint8_t* base = samplePoolBase;
+    size_t stride = poolElementStride;
+    if (base == NULL || stride == 0u) {
+        return false;
+    }
+    ptrdiff_t byteOff = (const uint8_t*)pData - base;
+    if (byteOff < 0 || byteOff % (ptrdiff_t)stride != 0) {
+        return false;
+    }
+    size_t idx = (size_t)byteOff / stride;
+    if (idx >= poolCapacity) {
+        return false;
+    }
+    *pIdx = (AInSampleQueueItem_t)idx;
+    return true;
+}
+
+static AInPublicSampleList_t* AInSampleList_IndexToSlot(AInSampleQueueItem_t idx) {
+    uint8_t* base = samplePoolBase;
+    if (base == NULL || (uint32_t)idx >= poolCapacity) {
+        return NULL;
+    }
+    return (AInPublicSampleList_t*)(base + (size_t)idx * poolElementStride);
 }
 
 void AInSampleList_Initialize(size_t maxSize, bool dropOnOverflow){
@@ -186,7 +155,7 @@ void AInSampleList_Initialize(size_t maxSize, bool dropOnOverflow){
     }
 
     {
-        QueueHandle_t created = xQueueCreate(maxSize, sizeof(AInPublicSampleList_t *));
+        QueueHandle_t created = xQueueCreate(maxSize, sizeof(AInSampleQueueItem_t));
         configASSERT(created != NULL);
         AInSampleList_Publish(created, maxSize);
     }
@@ -237,8 +206,10 @@ void AInSampleList_Initialize(size_t maxSize, bool dropOnOverflow){
 }
 
 void AInSampleList_InitializeExternal(void* poolMem, int16_t* freeMem,
+                                       AInSampleQueueItem_t* queueMem,
                                        size_t maxSize, size_t elementSize) {
-    if (poolMem == NULL || freeMem == NULL || maxSize == 0 || elementSize == 0) {
+    if (poolMem == NULL || freeMem == NULL || queueMem == NULL ||
+        maxSize == 0 || elementSize == 0) {
         LOG_E("Sample pool external init: NULL or zero (0x%08X, 0x%08X, %u, %u)",
               (unsigned)(uintptr_t)poolMem, (unsigned)(uintptr_t)freeMem,
               (unsigned)maxSize, (unsigned)elementSize);
@@ -288,6 +259,16 @@ void AInSampleList_InitializeExternal(void* poolMem, int16_t* freeMem,
             return;
         }
         poolActive = false;
+        /* #1727: the queue's storage is in the re-carved pool too, so detach
+         * it as well: a send would otherwise write into a transport ring.
+         * Deleting a static queue frees nothing, and the next successful init
+         * re-creates it. */
+        {
+            QueueHandle_t stale = AInSampleList_Detach();
+            if (stale != NULL) {
+                vQueueDelete(stale);
+            }
+        }
         if (poolMutex != NULL) {
             xSemaphoreTake(poolMutex, portMAX_DELAY);
         }
@@ -347,102 +328,22 @@ void AInSampleList_InitializeExternal(void* poolMem, int16_t* freeMem,
     xSemaphoreTake(poolMutex, portMAX_DELAY);
     poolActive = false;
 
-    // Drain existing queue if present (reuse it to avoid runtime malloc)
-    if (analogInputsQueue != NULL) {
-        AInPublicSampleList_t* pStale;
-        while (xQueueReceive(analogInputsQueue, &pStale, 0) == pdTRUE) {
-            // Drain — old pool memory is being replaced
+    /* #1727: detach and delete the old queue (heap or static), then re-create
+     * it statically over this partition's storage, at exactly this pool's
+     * length. The old one is drained by the delete: its items are indices into
+     * the pool being replaced. Nothing here allocates, so it cannot be refused
+     * and cannot reach the malloc-failed hook. */
+    {
+        QueueHandle_t old = AInSampleList_Detach();
+        if (old != NULL) {
+            vQueueDelete(old);
         }
-
-        /* Reuse the existing queue when the new size fits (avoids a runtime
-         * malloc); only recreate it when the new size exceeds the current
-         * capacity.
-         *
-         * ⛔ #1231: THIS COMMENT USED TO SAY the grow "can only happen via
-         * explicit SYST:MEM:SAMP:POOL > boot default", AND THAT WAS FALSE.
-         * StreamingBufferPool_Partition carves as many slots as the pool fits
-         * (samplePoolCount == 0 means MAXIMIZE) and then calls us, so EVERY
-         * STREAM START reaches this branch with no SCPI command involved --
-         * which is what SCPIInterface.c's own #828 comment at the MEM:FREE?
-         * reporting site has always said. Measured on an NQ1 that had just
-         * been flashed and rebooted, driving only SYST:STR:THRoughput: the
-         * skip below fired on every run, with neither SYST:MEM:SAMP:POOL nor
-         * MEM:AUTO issued at any point.
-         *
-         * The two comments had drifted apart, and the wrong one was the one
-         * sitting AT the branch -- so a reader who trusted it concluded the
-         * log line meant somebody had set a pool size, and went looking for a
-         * command that was never sent. */
-        if (maxSize > queueSize) {
-            size_t needed = maxSize * sizeof(AInPublicSampleList_t*) + 80;
-            size_t freeHeap = xPortGetFreeHeapSize();
-            /* #1349: the largest CONTIGUOUS block, not just the total, decides
-             * whether the create below can succeed; see QueueGrowFits. */
-            HeapStats_t heapStats;
-            vPortGetHeapStats(&heapStats);
-            if (!QueueGrowFits(maxSize, sizeof(AInPublicSampleList_t*), freeHeap,
-                               heapStats.xSizeOfLargestFreeBlockInBytes)) {
-                /* ⛔ #1231: EMITTED ONLY WHEN THE CLAMP CHANGES.
-                 *
-                 * This used to fire on EVERY stream start on a healthy device
-                 * -- the partition asks to maximize, the heap will not stretch
-                 * that far, and the pool is clamped to the queue it already
-                 * has. Measured: present on every SYST:STR:THRoughput run
-                 * across two firmware images, while the same runs reported
-                 * QueueDropped=0 and the full sample count. Nothing was denied
-                 * that anybody asked for.
-                 *
-                 * An error that fires on every healthy run is saturated: it
-                 * says nothing on the day capacity really IS denied, which is
-                 * the same objection #1164 raises about SamplePoolClampedSlots.
-                 * And per this project's stated principle the operator reads
-                 * SYSTem:LOG? to learn what went wrong, so an unconditional
-                 * entry there is actively misleading.
-                 *
-                 * ⚠ DEMOTING TO LOG_I WOULD HAVE DELETED IT, which is why the
-                 * fix is this and not that. This file sets
-                 *     #define LOG_LVL LOG_LEVEL_ERROR
-                 * at the top, deliberately -- "LOG_D/LOG_I stripped from the
-                 * binary (per-sample hot path)" -- so LOG_I here compiles to
-                 * NOTHING and no runtime SYSTem:LOG:LEVel could bring it back.
-                 * The transition is the actionable event anyway: that the
-                 * clamp exists is already queryable through #828's
-                 * SamplePoolPartitioned/SamplePoolClampedSlots in
-                 * SYSTem:MEMory:FREE?, whereas a CHANGE in it is not.
-                 *
-                 * `needed` is the key because it is what the partition asked
-                 * for: constant while the channel configuration is, so a
-                 * steady setup reports once and then stays quiet, and a
-                 * reconfiguration that clamps differently reports again. The
-                 * else-arm below clears it so a clamp that stops and later
-                 * returns is reported as a fresh event rather than swallowed.
-                 *
-                 * The static is written under poolMutex, taken above before
-                 * this block, so it needs no critical section of its own. */
-                if (ClampReportDue(needed, true, &sLastClampNeeded)) {
-                    LOG_E("Sample queue resize skipped: need %u, heap free %u, largest %u",
-                          (unsigned)needed, (unsigned)freeHeap,
-                          (unsigned)heapStats.xSizeOfLargestFreeBlockInBytes);
-                }
-                maxSize = queueSize;  // Keep old queue, clamp pool to fit
-            } else {
-                /* #1231: the grow SUCCEEDED, so forget any reported clamp -- one
-                 * that returns later is a new event and must report again. */
-                (void)ClampReportDue(0u, false, &sLastClampNeeded);
-                LOG_I("Sample queue resize: %u -> %u slots (heap free %u)",
-                      (unsigned)queueSize, (unsigned)maxSize, (unsigned)freeHeap);
-                /* #1390 r7: detach before delete, publish together. */
-                vQueueDelete(AInSampleList_Detach());
-                QueueHandle_t grown = xQueueCreate(maxSize, sizeof(AInPublicSampleList_t*));
-                configASSERT(grown != NULL);
-                AInSampleList_Publish(grown, maxSize);
-            }
-        }
-    } else {
-        // First init — must create queue (boot-time malloc, heap is fresh)
-        QueueHandle_t first = xQueueCreate(maxSize, sizeof(AInPublicSampleList_t *));
-        configASSERT(first != NULL);
-        AInSampleList_Publish(first, maxSize);
+        QueueHandle_t q = xQueueCreateStatic((UBaseType_t)maxSize,
+                                             sizeof(AInSampleQueueItem_t),
+                                             (uint8_t*)queueMem,
+                                             &sSampleQueueStruct);
+        configASSERT(q != NULL);
+        AInSampleList_Publish(q, (uint32_t)maxSize);
     }
 
     // Swap to externally provided memory (from StreamingBufferPool)
@@ -496,8 +397,8 @@ void AInSampleList_Destroy()
 
     // Step 3 & 4: Drain queue and delete (using captured handle)
     if (q != NULL) {
-        AInPublicSampleList_t* pData;
-        while (xQueueReceive(q, &pData, 0) == pdTRUE) {
+        AInSampleQueueItem_t idx;
+        while (xQueueReceive(q, &idx, 0) == pdTRUE) {
             // Just drain — we're about to free the whole pool
         }
         vQueueDelete(q);
@@ -541,7 +442,11 @@ bool AInSampleList_PushBack(const AInPublicSampleList_t* pData){
         return false;
     }
 
-    BaseType_t queueResult = xQueueSend(q, &pData, AINSAMPLE_QUEUE_TICKS_TO_WAIT);
+    AInSampleQueueItem_t idx;
+    if (!AInSampleList_SlotToIndex(pData, &idx)) {
+        return false;
+    }
+    BaseType_t queueResult = xQueueSend(q, &idx, AINSAMPLE_QUEUE_TICKS_TO_WAIT);
     return queueResult == pdTRUE;
 }
 bool AInSampleList_PopFront( AInPublicSampleList_t** ppData)
@@ -559,8 +464,17 @@ bool AInSampleList_PopFront( AInPublicSampleList_t** ppData)
         return false;
     }
 
-    BaseType_t queueResult = xQueueReceive(q, ppData, AINSAMPLE_QUEUE_TICKS_TO_WAIT);
-    return queueResult == pdTRUE;
+    AInSampleQueueItem_t idx;
+    if (xQueueReceive(q, &idx, AINSAMPLE_QUEUE_TICKS_TO_WAIT) != pdTRUE) {
+        return false;
+    }
+    /* An index outside the current pool is dropped, not dereferenced. */
+    AInPublicSampleList_t* p = AInSampleList_IndexToSlot(idx);
+    if (p == NULL) {
+        return false;
+    }
+    *ppData = p;
+    return true;
 }
 
 bool AInSampleList_PeekFront(AInPublicSampleList_t** ppData)
@@ -578,8 +492,20 @@ bool AInSampleList_PeekFront(AInPublicSampleList_t** ppData)
         return false;
     }
 
-    BaseType_t queueResult = xQueuePeek(q, ppData, AINSAMPLE_QUEUE_TICKS_TO_WAIT);
-    return queueResult == pdTRUE;
+    AInSampleQueueItem_t idx;
+    if (xQueuePeek(q, &idx, AINSAMPLE_QUEUE_TICKS_TO_WAIT) != pdTRUE) {
+        return false;
+    }
+    AInPublicSampleList_t* p = AInSampleList_IndexToSlot(idx);
+    if (p == NULL) {
+        /* Discard it, so a bad head cannot stall the consumers, which peek
+         * and only pop what they encoded. Peek and pop run on the same
+         * consumer, so this removes the item just peeked. */
+        (void)xQueueReceive(q, &idx, 0);
+        return false;
+    }
+    *ppData = p;
+    return true;
 }
 
 size_t AInSampleList_Size()

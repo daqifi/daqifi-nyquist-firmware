@@ -2610,15 +2610,15 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
         *remainderRing = Streaming_RemainderRingSize(
             StreamingBufferPool_TotalSize(),
             ringsTotal - *remainderRing,                    /* the other rings */
-            (uint32_t)(sampleElemSize + sizeof(int16_t)),   /* = Partition's slot cost */
+            (uint32_t)AInSampleList_SlotBytes(sampleElemSize), /* = Partition's slot cost */
             reserveSlots, floorSize, maxSize, granule);
-        /* Carve exactly the boot queue's slots. Left to maximize, the
-         * partition would carve the sub-sector remainder (or, at the 128 KB
-         * ceiling, a few hundred slots) beyond the queue, and every SD-only
-         * START would then try to GROW the queue at runtime -- the
-         * delete/create window #1349 leaves open, a permanent heap cost, and
-         * a ring size that depends on the previous session. Only when the
-         * ring is at its floor (nothing idle) is the old maximize kept. */
+        /* Carve exactly the reserve's slots: the remainder was given to the
+         * ring above, and left to maximize the partition would turn its
+         * sub-sector leftover (or, at the 128 KB ceiling, a few hundred
+         * slots) into extra slots instead. (Before #1727 this also avoided a
+         * runtime heap grow of the queue; the queue is now static and sized
+         * by the partition, so that reason is gone.) Only when the ring is at
+         * its floor (nothing idle) is the old maximize kept. */
         if (*remainderRing > floorSize) {
             *outSampleCount = reserveSlots;
         }

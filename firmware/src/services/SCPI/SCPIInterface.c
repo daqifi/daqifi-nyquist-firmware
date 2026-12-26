@@ -9715,8 +9715,10 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
                 (unsigned)(samplePoolCap * elemSize));
     scpi_printf(context, "SampleNextFreeBytes=%u\r\n",
                 (unsigned)(samplePoolCap * sizeof(int16_t)));
+    /* #1727: the queue's items are 2-byte slot indices carved in the
+     * streaming pool; its control block is static. No heap. */
     scpi_printf(context, "SampleQueueBytes=%u\r\n",
-                (unsigned)(samplePoolCap * sizeof(void*) + 80));
+                (unsigned)(samplePoolCap * sizeof(AInSampleQueueItem_t)));
     scpi_printf(context, "SamplePoolInUse=%u\r\n",
                 (unsigned)AInSampleList_PoolInUse());
     scpi_printf(context, "SamplePoolMaxUsed=%u\r\n",
@@ -10014,10 +10016,11 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * with these arguments it takes its own bail-out, which is where the
      * invalidation lives, so there is one implementation rather than two kept
      * in step. */
-    void* sPoolMem; int16_t* sFreeMem; uint32_t sCount; size_t sElemSz;
-    StreamingBufferPool_GetSamplePool(&sPoolMem, &sFreeMem, &sCount, &sElemSz);
-    AInSampleList_InitializeExternal(sPoolMem, sFreeMem, sCount, sElemSz);
-    if (sPoolMem == NULL || sFreeMem == NULL || sCount == 0 || sElemSz == 0) {
+    void* sPoolMem; int16_t* sFreeMem; uint16_t* sQueueMem; uint32_t sCount; size_t sElemSz;
+    StreamingBufferPool_GetSamplePool(&sPoolMem, &sFreeMem, &sQueueMem, &sCount, &sElemSz);
+    AInSampleList_InitializeExternal(sPoolMem, sFreeMem, sQueueMem, sCount, sElemSz);
+    if (sPoolMem == NULL || sFreeMem == NULL || sQueueMem == NULL ||
+        sCount == 0 || sElemSz == 0) {
         /* #1000 class: 153 bytes of fixed text plus four substitutions, so
           * the whole remedy was cut -- an operator saw the refusal and never
           * saw SYST:MEM:AUTO. The two %p were dropped rather than the remedy:

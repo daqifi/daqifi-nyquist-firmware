@@ -31,10 +31,10 @@ The firmware uses four distinct memory regions, each with different properties:
    - Contains: SD DMA write buffer + USB DMA write buffer + WiFi SPI staging buffer. All three auto-balanced at stream start.
    - Query: `SYST:MEM:FREE?` → `CoherentPoolTotal`, `CoherentPoolFree`
 
-3. **FreeRTOS Heap** (74KB, cached, `configTOTAL_HEAP_SIZE` in `FreeRTOSConfig.h` — 75000 was cut to 74000 in #667, because #666 + #667 co-resident overflowed the linker stack region by 208 B and the heap is BSS)
+3. **FreeRTOS Heap** (69,520 B, cached, `configTOTAL_HEAP_SIZE` in `FreeRTOSConfig.h` — 75000 was cut to 74000 in #667, because #666 + #667 co-resident overflowed the linker stack region by 208 B and the heap is BSS; 74000 → 69520 in #1727, when the sample queue's 4,480 B boot block left the heap: its item storage is now carved in the Streaming Buffer Pool, which grew by 4,400 B, and its control block is static)
    - heap_4 (best-fit with coalescence), allocated from `.bss`
-   - Contains: task stacks, FreeRTOS TCBs/queues/mutexes, sample FreeRTOS queue
-   - Streaming buffers and sample pool are NOT in heap (moved to Streaming Buffer Pool)
+   - Contains: task stacks, FreeRTOS TCBs/queues/mutexes
+   - Streaming buffers, the sample pool and the sample queue are NOT in heap (Streaming Buffer Pool)
    - Query: `SYST:MEM:FREE?` → `HeapTotal`, `HeapFree`, `HeapMinEverFree`
 
 4. **USB Coherent Struct** (~2KB static, `gRunTimeUsbSttings __attribute__((coherent))`)
@@ -62,17 +62,17 @@ The firmware uses four distinct memory regions, each with different properties:
 > #999 moves that by −1,502 B net (−2,048 pool, +546 storage), #958 by a further −508 B net (−512 pool, +4 for `gBenchNameSeq`), #956 by a further −504 B net (−512 pool, +8 for the two `gTcpServerContext` counters), #914 by a further −496 B net (−512 pool, +16 for `gSdAsyncError[]`), and #1094 by **+17 B** (no pool trim; see the row above). Do not "fix" the
 > column to sum; re-derive it from a real link if you need an exact number.
 
-### Heap Allocation Map (74KB total, ~62KB used at boot)
+### Heap Allocation Map (69.5 KB total, ~57.5 KB used at boot)
 
 | Consumer | Bytes | Source |
 |----------|------:|--------|
 | Task stacks (per Task Priority Map + idle/timer daemon) | ~37,500 | `xTaskCreate` (profiled) |
 | FreeRTOS TCBs, mutexes, kernel | ~5,000 | Kernel internals |
-| Sample FreeRTOS queue | ~4,500 | `xQueueCreate` in `AInSample.c` |
+| Sample FreeRTOS queue | 0 since #1727 (was ~4,500) | static: `xQueueCreateStatic` in `AInSample.c`, storage in the Streaming Buffer Pool |
 | DIO sample queue | ~3,200 | `xQueueCreate` in `DIOSample.c` |
 | WiFi event queue | ~480 | `xQueueCreate` in `wifi_manager.c` |
 | Other queues/mutexes | ~3,000 | Various modules |
-| **Total used** | **~62,000** | |
+| **Total used** | **~57,500** | |
 | **Free after boot** | **~13,000** | `xPortGetFreeHeapSize()` |
 
 **Note**: Sample pool and circular buffers are in the Streaming Buffer Pool, NOT heap. `HeapMinEverFree` should stay above 0. Monitor via `SYST:MEM:FREE?`. Task stack health via `SYST:MEM:STACk?`.
@@ -83,10 +83,10 @@ The sample pool lives inside the Streaming Buffer Pool (static BSS). It is re-pa
 
 - **Default size**: 1100 samples (`DEFAULT_AIN_SAMPLE_COUNT` in `AInSample.h`)
 - **Range**: 100–10000 samples (`MIN_AIN_SAMPLE_COUNT`–`MAX_AIN_SAMPLE_COUNT`)
-- **Memory per sample**: depends on enabled channels (compact pool): 1ch=14 bytes, 4ch=26 bytes, 8ch=42 bytes, 16ch=74 bytes (element + 2-byte free-list entry). Stride computed at stream start from `AInSampleList_ElementSize(channelCount)`.
-- **Resize**: `StreamingBufferPool_Partition()` re-carves the pool, then `AInSampleList_InitializeExternal()` swaps the memory pointers. FreeRTOS queue is reused (not reallocated) across sessions.
+- **Memory per sample**: depends on enabled channels (compact pool): 1ch=16 bytes, 4ch=28 bytes, 8ch=44 bytes, 16ch=76 bytes (element + 2-byte free-list entry + 2-byte queue item, `AInSampleList_SlotBytes`; #1727 added the queue item). Stride computed at stream start from `AInSampleList_ElementSize(channelCount)`.
+- **Resize**: `StreamingBufferPool_Partition()` re-carves the pool, then `AInSampleList_InitializeExternal()` swaps the memory pointers and re-creates the sample queue statically (`xQueueCreateStatic`) over storage carved in the same pool, at exactly the partition's slot count (#1727). Queue items are 2-byte slot indices, range-checked against the current pool on both sides. Nothing on this path allocates, so the depth can no longer be clamped by the heap.
 - **When resized**: At each `StartStreamData` via `SCPI_StartStreaming`
-- **Typical values**: **1100 usable**, and the reason is not what you would guess. Measured 2026-08-21, 16ch USB-only, straight from the device's own log:
+- **Typical values, before #1727** (kept as history; since #1727 the usable depth equals the partitioned count): **1100 usable**, and the reason is not what you would guess. Measured 2026-08-21, 16ch USB-only, straight from the device's own log:
   ```
   Pool partition: USB=65536 WiFi=1400 enc=8192 sdCirc=4096 samples=1600x72 (of 1600 max, 197632 pool)
   Sample queue resize skipped: need 6480, heap free 6536
@@ -186,7 +186,7 @@ All USB, WiFi, **SD**, encoder, and sample pool memory comes from the unified St
 
 | Field | Description |
 |-------|-------------|
-| `HeapTotal` | Total FreeRTOS heap (74000) |
+| `HeapTotal` | Total FreeRTOS heap (69520 since #1727; 74000 before) |
 | `HeapFree` | Currently free heap bytes |
 | `HeapUsed` | Currently used heap bytes |
 | `HeapMinEverFree` | Lowest heap free since boot (high-water mark) |
@@ -195,10 +195,10 @@ All USB, WiFi, **SD**, encoder, and sample pool memory comes from the unified St
 | `SdCircularSize` | Current SD circular buffer partition size |
 | `SamplePoolCount` | Current **usable** sample pool depth — what the free-list and the FreeRTOS queue actually hold. May be lower than `SamplePoolPartitioned`; see below. |
 | `SamplePoolPartitioned` | Slots the partition carved (#828). In auto mode (`samplePoolCount == 0` = *maximize to fit*) this is what fits in the leftover pool space, and it is the number the `Pool partition: … samples=<n>x<sz>` log line reports. **`0` is a fault indicator, not a pre-stream state** — the pool is partitioned at boot (`StreamingBufferPool_Init` in `app_freertos.c` calls `Partition` with `DEFAULT_AIN_SAMPLE_COUNT`), so a healthy device reports a non-zero value before it has ever streamed, equal to `SamplePoolCount` with `ClampedSlots` 0. The only path leaving it at 0 is the `Pool too small` bail-out, which also zeroes the buffer sizes. |
-| `SamplePoolClampedSlots` | `Partitioned − Count`, i.e. slots carved but unusable (#828). Can be non-zero because `AInSampleList_InitializeExternal` declined to **grow** the FreeRTOS sample queue (or simply was never asked to; see below) — it requires `freeHeap >= needed + 1024` **and** (#1349) a largest contiguous free block that holds the new queue's whole block, and on refusal keeps the previous queue size. Before #828 this shortfall appeared only as a `Sample queue resize skipped` LOG_E line. It is heap-state dependent, not a constant: a queue that did grow stays grown. **A non-zero value is NOT by itself a fault (#1164).** In auto mode the partition MAXIMIZES to the pool, so `Partitioned` exceeds the queue's depth on a healthy device whenever nothing has asked the queue to grow (measured on a bench board with ample heap: `ClampedSlots` 4678 on 1 channel as booted, 444 on 16 channels after `SYST:MEM:AUTO`). The same number is also what a refused grow produces, so the field alone cannot tell surplus from denial. The unambiguous check is the REQUEST against the result: `SYST:MEM:SAMP:POOL?` (the requested depth; `0` = auto, which reads as the default) versus `SamplePoolCount`. A `Sample queue resize skipped` entry in `SYST:LOG?` is reported once per change of the clamp, not once per stream start (#1231). |
+| `SamplePoolClampedSlots` | `Partitioned − Count`, i.e. slots carved but unusable (#828). **Since #1727 it is 0**: the queue is re-created at the partition's length with no heap involved. The rest of this cell describes earlier firmware. Could be non-zero because `AInSampleList_InitializeExternal` declined to **grow** the FreeRTOS sample queue (or simply was never asked to; see below) — it requires `freeHeap >= needed + 1024` **and** (#1349) a largest contiguous free block that holds the new queue's whole block, and on refusal keeps the previous queue size. Before #828 this shortfall appeared only as a `Sample queue resize skipped` LOG_E line. It is heap-state dependent, not a constant: a queue that did grow stays grown. **A non-zero value is NOT by itself a fault (#1164).** In auto mode the partition MAXIMIZES to the pool, so `Partitioned` exceeds the queue's depth on a healthy device whenever nothing has asked the queue to grow (measured on a bench board with ample heap: `ClampedSlots` 4678 on 1 channel as booted, 444 on 16 channels after `SYST:MEM:AUTO`). The same number is also what a refused grow produces, so the field alone cannot tell surplus from denial. The unambiguous check is the REQUEST against the result: `SYST:MEM:SAMP:POOL?` (the requested depth; `0` = auto, which reads as the default) versus `SamplePoolCount`. A `Sample queue resize skipped` entry in `SYST:LOG?` is reported once per change of the clamp, not once per stream start (#1231). |
 | `SamplePoolBytes` | Sample pool data memory (count × per-channel-count stride) |
 | `SampleNextFreeBytes` | Free-list array memory (count × 2) |
-| `SampleQueueBytes` | FreeRTOS queue overhead estimate |
+| `SampleQueueBytes` | Sample queue item storage in the Streaming Buffer Pool: count × 2 (#1727). Before #1727 it was a heap estimate, count × 4 + 80 |
 
 **Auto-balance** (`Streaming_ComputeAutoBuffers()`): active interfaces get compile-time circular-buffer defaults (USB=64KB, WiFi=96KB — `STREAMING_WIFI_WIFI_ONLY`, #497 — SD=32KB), inactive get minimums, except that the SD ring (SD-only, USB+SD) and the WiFi ring (WiFi-only) take the pool left after exactly the boot queue's slots, with those defaults as floors (#1631, #1641 (i), #1714; see above); encoder is 16KB when SD is active (larger writes reduce SPI overhead), 8KB otherwise; the three coherent-pool DMA buffers (SD write, USB write, WiFi SPI staging) split the 124KB coherent pool by weighted shares (SD=5, USB=3, WiFi=2 — single-active gets everything); the sample pool gets whatever stream-pool space remains. When all `MemoryConfig` fields are zero (boot default), this runs automatically at each `StartStreamData`; setting any field non-zero disables auto mode for all fields. The `SYST:MEM:AUTO` response reports the computed `SdDma=`, `UsbDma=`, `WifiDma=`, `Encoder=` sizes.
 

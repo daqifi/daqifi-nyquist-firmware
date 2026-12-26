@@ -825,26 +825,6 @@ SD_MANAGER_SRC := ../../firmware/src/services/sd_card_services/sd_card_manager.c
 # Caught by tools/lint/make_prereq_audit.py in CI, not by anything local --
 # the rule looked correct and the suite passed.
 # =====================================================================
-# #1231: the clamp-report latch.
-#
-# The sample-queue clamp used to LOG_E on every stream start on a healthy
-# device; it now reports only when the clamp CHANGES. The property is a
-# SEQUENCE over calls -- report once, re-report when the request changes,
-# re-report after the clamp lifts -- so it is not visible to a check that
-# looks at one call.
-#
-# ⭐ THE REAL PREDICATE IS SPLICED, NOT MODELLED. AInSample.c is not
-# host-includable (FreeRTOS queues, semaphores, the board graph), which is why
-# almost everything else in this directory has to model its subject. But
-# ClampReportDue() is six lines over one caller-owned size_t with no includes
-# of its own, so it escapes that and is tested AS ITSELF -- the same
-# arrangement #1201 used for StopRequestedSince().
-#
-# The range is the signature line through the next line starting in column 0
-# with '}'. The bound is deliberately LOOSE: a tight line count would fail the
-# BUILD on exactly the source changes this binary exists to catch by RUNNING
-# the code, turning a behavioural verdict back into a text-shape one (the #981
-# lesson, which cost two review rounds there).
 # #1366: the default-name walk. Compiles the REAL Util/SdDefaultName.h, the
 # header sd_card_manager.c's open path calls; only the four filesystem
 # questions are faked. Header-only, so no generated extract.
@@ -1126,89 +1106,14 @@ $(FOLDERS1532_BIN): test_1532_name_folders.c check_1532_wiring.py test_framework
 	$(CC) -std=gnu11 -O1 -w $(FOLDERS1532_INC) -o $(FOLDERS1532_BIN) test_1532_name_folders.c \
 	      $(FOLDERS1532_FAT)/file_system/ff.c $(FOLDERS1532_FAT)/file_system/ffunicode.c
 
-CLAMP1231_BIN := run_1231_tests
-CLAMP1231_GEN := gen_1231_clamp_latch.h
-CLAMP1231_SRC := ../../firmware/src/state/data/AInSample.c
-
-$(CLAMP1231_BIN): test_1231_clamp_report_latch.c test_framework.h \
-                  $(CLAMP1231_SRC) $(RECIPES)
-	@sed -n '/^static inline bool ClampReportDue(size_t needed, bool clamped,/,/^}/p' \
-	     $(CLAMP1231_SRC) | tr -d '\r' > $(CLAMP1231_GEN)
-	@lines=`wc -l < $(CLAMP1231_GEN) | tr -d ' '`; \
-	 last=`tail -1 $(CLAMP1231_GEN) | tr -d '[:space:]'`; \
-	 test "$$lines" -ge 4 && test "$$lines" -le 40 && test "$$last" = "}" \
-	  || { echo "ERROR: could not splice ClampReportDue() out of"; \
-	       echo "       $(CLAMP1231_SRC): got $$lines line(s) ending in '$$last'."; \
-	       echo "       0 lines means the signature was reworded or is no"; \
-	       echo "       longer at column 0; a run to EOF means its closing"; \
-	       echo "       brace left column 0. Either way"; \
-	       echo "       test_1231_clamp_report_latch.c would compile against"; \
-	       echo "       nothing, and a test that tests nothing must not pass."; \
-	       rm -f $(CLAMP1231_GEN); exit 1; }
-	@# The latch is only a fix if the LOG_E is actually behind it. The splice
-	@# above proves the predicate exists; this proves the call site uses it,
-	@# which no host test can see. Comment-stripped via the compiler, because
-	@# the prose around this fix names the identifier repeatedly.
-	@gated=`$(CC) -fpreprocessed -E $(CLAMP1231_SRC) 2>/dev/null \
-	   | tr '\n' ' ' \
-	   | grep -coE 'if \( *ClampReportDue *\(' || true`; \
-	if [ "$$gated" -lt 1 ]; then \
-	   echo "FAIL: #1231 -- AInSample.c no longer GATES its resize-skip LOG_E"; \
-	   echo "      on ClampReportDue(). The predicate can be perfectly correct"; \
-	   echo "      while the log line fires unconditionally beside it, and the"; \
-	   echo "      host test cannot see the call site. Found $$gated gated"; \
-	   echo "      call(s), expected at least 1."; \
-	   exit 1; \
-	fi
-	$(CC) $(CFLAGS) -o $(CLAMP1231_BIN) test_1231_clamp_report_latch.c
-
-# #1349: the sample-queue grow needs a contiguous fit, decided before the delete.
-#
-# QueueGrowFits() is spliced verbatim out of AInSample.c. The second half
-# proves the call site: the decision must be MADE with the largest free block
-# and must come BEFORE vQueueDelete, which no host test can see.
-GROW1349_BIN := run_1349_tests
-GROW1349_GEN := gen_1349_queue_grow.h
-GROW1349_SRC := ../../firmware/src/state/data/AInSample.c
-
-$(GROW1349_BIN): test_1349_queue_grow_contiguous.c test_framework.h \
-                 $(GROW1349_SRC) $(RECIPES)
-	@sed -n '/^static inline bool QueueGrowFits(size_t slots, size_t slotBytes,/,/^}/p' \
-	     $(GROW1349_SRC) | tr -d '\r' > $(GROW1349_GEN)
-	@lines=`wc -l < $(GROW1349_GEN) | tr -d ' '`; \
-	 last=`tail -1 $(GROW1349_GEN) | tr -d '[:space:]'`; \
-	 test "$$lines" -ge 4 && test "$$lines" -le 20 && test "$$last" = "}" \
-	  || { echo "ERROR: could not splice QueueGrowFits() out of"; \
-	       echo "       $(GROW1349_SRC): got $$lines line(s) ending in '$$last'."; \
-	       rm -f $(GROW1349_GEN); exit 1; }
-	@# Call-site pin, comment-stripped via the compiler. Scoped to the body of
-	@# AInSampleList_InitializeExternal (another function also deletes a queue),
-	@# whitespace and line breaks tolerated. In that body: the ARGUMENTS of
-	@# QueueGrowFits (3rd freeHeap, 4th the largest free block), a
-	@# vPortGetHeapStats(&heapStats) BEFORE the guard, and the ONE
-	@# vQueueDelete AFTER it -- of the DETACHED queue since #1390 r7
-	@# (vQueueDelete(AInSampleList_Detach()), see test_1390_queue_swap.c).
-	@body=`$(CC) -fpreprocessed -E $(GROW1349_SRC) 2>/dev/null | tr -d '\r' \
-	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' \
-	   | tr -s '[:space:]' ' '`; \
-	 deletes=`echo "$$body" | grep -o 'vQueueDelete' | wc -l | tr -d ' '`; \
-	 test "$$deletes" = 1 \
-	  && echo "$$body" | grep -qE 'vPortGetHeapStats *\( *& *heapStats *\) *;.*if *\( *! *QueueGrowFits *\( *maxSize *, *sizeof *\( *AInPublicSampleList_t *\* *\) *, *freeHeap *, *heapStats\.xSizeOfLargestFreeBlockInBytes *\) *\) *\{.*vQueueDelete *\( *AInSampleList_Detach *\( *\) *\)' \
-	  || { echo "FAIL: #1349 -- AInSampleList_InitializeExternal no longer decides on"; \
-	       echo "      QueueGrowFits(maxSize, .., freeHeap, heapStats.xSizeOfLargestFreeBlockInBytes)"; \
-	       echo "      after vPortGetHeapStats(&heapStats) and before its single vQueueDelete"; \
-	       echo "      (vQueueDelete count in the function: $$deletes)."; \
-	       rm -f $(GROW1349_GEN); exit 1; }
-	$(CC) $(CFLAGS) -o $(GROW1349_BIN) test_1349_queue_grow_contiguous.c
-
 # #1390 r7 (PR #1414 audit r6): no reader can reach a freed AIn queue.
 #
 # Publish, Detach, Size and IsEmpty are spliced verbatim out of AInSample.c.
 # Two pins, comment-stripped via the compiler:
 #   1. nothing outside Publish/Detach writes analogInputsQueue or queueSize
 #      (declarations excepted), so the pair is always published together;
-#   2. AInSampleList_InitializeExternal's grow path is
-#      vQueueDelete(AInSampleList_Detach()) -> xQueueCreate -> AInSampleList_Publish,
+#   2. AInSampleList_InitializeExternal's replace path (#1727: static) is
+#      AInSampleList_Detach() -> vQueueDelete -> xQueueCreateStatic -> AInSampleList_Publish,
 #      the order writer_replace() in the test runs.
 SWAP1390_BIN := run_1390_queue_swap_tests
 SWAP1390_GEN := gen_1390_queue_swap.h
@@ -1236,10 +1141,10 @@ $(SWAP1390_BIN): test_1390_queue_swap.c test_framework.h $(SWAP1390_SRC) $(RECIP
 	       rm -f $(SWAP1390_GEN); exit 1; }
 	@body=`$(CC) -fpreprocessed -E $(SWAP1390_SRC) 2>/dev/null | tr -d '\r' \
 	   | sed -n '/^void AInSampleList_InitializeExternal(/,/^}/p' | tr '\n' ' ' | tr -s '[:space:]' ' '`; \
-	 echo "$$body" | grep -qE 'vQueueDelete *\( *AInSampleList_Detach *\( *\) *\) *; *QueueHandle_t *grown *= *xQueueCreate *\( *maxSize *,[^;]*\) *; *configASSERT *\( *grown *!= *NULL *\) *; *AInSampleList_Publish *\( *grown *, *maxSize *\) *;' \
-	  || { echo "FAIL: #1390 r7 -- AInSampleList_InitializeExternal's grow path is no longer"; \
-	       echo "      vQueueDelete(AInSampleList_Detach()); grown = xQueueCreate(maxSize, ..);"; \
-	       echo "      configASSERT(grown != NULL); AInSampleList_Publish(grown, maxSize);"; \
+	 echo "$$body" | grep -qE 'QueueHandle_t *old *= *AInSampleList_Detach *\( *\) *; *if *\( *old *!= *NULL *\) *\{ *vQueueDelete *\( *old *\) *; *\} *QueueHandle_t *q *= *xQueueCreateStatic *\([^;]*\) *; *configASSERT *\( *q *!= *NULL *\) *; *AInSampleList_Publish *\( *q *, *\( *uint32_t *\) *maxSize *\) *;' \
+	  || { echo "FAIL: #1390 r7 -- AInSampleList_InitializeExternal's replace path is no longer"; \
+	       echo "      old = AInSampleList_Detach(); if (old) vQueueDelete(old);"; \
+	       echo "      q = xQueueCreateStatic(..); configASSERT(q != NULL); AInSampleList_Publish(q, maxSize);"; \
 	       rm -f $(SWAP1390_GEN); exit 1; }
 	$(CC) $(CFLAGS) -o $(SWAP1390_BIN) test_1390_queue_swap.c
 
@@ -10236,7 +10141,7 @@ check-1626-dio-enable-latch: check_1626_dio_enable_boot_latch.py ../../firmware/
 
 run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write check-1626-dio-enable-latch check-1547-pwm-off-mutants $(PWMOFF1547_BIN) $(PWM1544_BIN) $(SEQ908_BIN) $(TEAR904_BIN) $(BIN) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) \
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
-     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(CLAMP1231_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+     $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
@@ -10341,7 +10246,6 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(FRAMEGATE1403_BIN)
 	./$(STOP1201_BIN)
 	./$(BENCH1504_BIN)
-	./$(CLAMP1231_BIN)
 	./$(DEFNAME1366_BIN)
 	./$(BENCHREP1336_BIN)
 	./$(OPERAND1386_BIN)
@@ -10358,7 +10262,6 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(SDFREE1167_BIN)
 	./$(PARTSCAN1367_BIN)
 	./$(FOLDERS1532_BIN)
-	./$(GROW1349_BIN)
 	./$(SWAP1390_BIN)
 	./$(STANDBY1353_BIN)
 	./$(IFACE1536_BIN)
@@ -10998,7 +10901,7 @@ clean:
 	rm -f $(SDLEAF1187_BIN) $(SDLEAF1187_GEN) $(BIN) $(UUT) $(FMT_BIN) $(AD7609_BIN) $(BENCH_BIN) $(JSONESC_BIN) $(LOGCHUNK1480_BIN) $(BOOTPREC910_BIN) $(SYSINFO_BIN) $(SUSPEND_BIN) $(DAC980_BIN) $(HELP_BIN) \
 	      $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(GEN_1000) $(LOGCEIL_BIN) \
 	      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(LOGONCE_BIN) $(GEN_1125) $(FRAMEGATE1403_BIN) $(GEN_1403G) $(CAP1202_BIN) $(GEN_1202) $(ISRLOG1197_BIN) $(GEN_1197) \
-	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(CLAMP1231_BIN) $(CLAMP1231_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(GROW1349_BIN) $(GROW1349_GEN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
+	      $(STOP1201_BIN) $(STOP1201_GEN) $(STALL1492_BIN) $(STALL1492_GEN) $(SESSION1492_BIN) $(SESSION1492_GEN) $(UNDELIV1021_BIN) $(UNDELIV1021_GEN) $(BENCH1504_BIN) $(BENCH1504_GEN) $(DEFNAME1366_BIN) $(BENCHREP1336_BIN) $(OPERAND1386_BIN) $(OPERAND1386_GEN) $(OPERAND1386_DGEN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(SDFREE1167_GEN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(SWAP1390_GEN) $(STANDBY1353_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
 	      $(SDIDLE1279_BIN) $(SDIDLE1279_AUTOBUF) $(SDIDLE1279_DUE) $(SDIDLE1279_DEFS) \
 	      $(WINCSWAP1279_BIN) $(WINCSWAP1279_GEN) $(OUT1279_BIN) $(OUT1279_DUE) $(OUT1279_RESTORE) $(OUT1279_DEFS) \
 	      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(SDLOG1029_GEN) $(SDLOG1029_GEN).tmp \
