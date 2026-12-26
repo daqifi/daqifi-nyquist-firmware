@@ -11,7 +11,9 @@ attached the .hex while calling it "kept OUT of the customer update path".
 What this checks, with no build and no network:
 
   1. By default the printed pre-release command (b) attaches the .zip and NOT
-     the .hex, and says the updater does not offer it.
+     the .hex, and says the updater does not offer it. Its remedy, for a cut
+     that should be offered after all, is an upload of the verified hex: a
+     second cut is refused while this cut's assets exist.
   2. With --prerelease-offered-to-customers, (b) attaches the .hex too, and its
      heading says in plain words that customers will be offered the firmware.
   3. The full-release command (a) is unchanged: .hex + .zip, --latest.
@@ -152,6 +154,12 @@ def main():
         check("NO .hex" in b and "does\n         NOT offer it" in b,
               "default: (b)'s heading says no .hex, not offered")
         check(OPTION in b, "default: (b) names the option that would offer it")
+        # The remedy must be one that works on THIS cut: a second cut is
+        # refused while the assets exist, so the heading offers an upload of
+        # the verified hex instead of "cut again" (final-gate finding).
+        check("gh release upload v%s" % VER in b and ASSET_HEX in b.split("gh release create")[0]
+              and "cut again" not in b,
+              "default: (b) offers a remedy that works on this cut (upload the hex), not 'cut again'")
         ca = release_create(a)
         check(ASSET_HEX in ca and ASSET_ZIP in ca and "--latest" in ca
               and "--prerelease" not in ca,

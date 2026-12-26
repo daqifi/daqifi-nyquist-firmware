@@ -638,9 +638,13 @@ if [ "$PRE_HEX" -eq 1 ]; then
 else
   PRE_ASSETS="\"${ASSET_ZIP}\""
   PRE_HEADING="(b) PRE-RELEASE / soak tier, NO .hex attached, so the in-app updater does
-         NOT offer it (the .zip holds the hex for testers who flash by hand).
-         To offer a pre-release to customers, cut again with
-         --prerelease-offered-to-customers:"
+         NOT offer it, even if it is later turned into a full release on
+         GitHub (the .zip holds the hex for testers who flash by hand). To
+         offer this cut to customers after all, publish (b), then upload the
+         hex this cut verified, before deleting the assets:
+           gh release upload v${VER} --repo ${GH_REPO} \"${ASSET_HEX}\"
+         --prerelease-offered-to-customers only applies to a NEW cut, which
+         refuses to start while this cut's assets are here. Publish (b) with:"
 fi
 cat <<EOF
 
