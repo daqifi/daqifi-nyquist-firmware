@@ -86,7 +86,7 @@ Best wire rate observed: **USB CSV 5T1+11T2 OBD=OFF @ 7 kHz → 1,798 KB/s**.
 
 **SD** (400 s endurance soak, interface=2, post-format clean card):
 
-> **SD close not confirmed (noted 2026-12-26).** Whether these runs confirmed that the SD file had finished closing before reading the loss counters is not recorded. The 2026-06-29 SD walk-down did not ([daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231)), so treat these as unconfirmed zero-loss rates and do not quote them.
+> WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 
 > **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
 
@@ -109,7 +109,7 @@ Best wire rate observed: **USB CSV 5T1+11T2 OBD=OFF @ 7 kHz → 1,798 KB/s**.
 
 **Why Session 24's USB cells read lower than Session 22's:** methodology, not regression — 400 s endurance + iterative haircut converges several kHz below a 10 s burst ceiling. Earlier session-by-session deltas (Sessions 18–23: jitter elimination via the #335 idle-gate, T1/T2 parity #313, SD PB recovery #312/#314, per-PR throughput-safety checks for #354/#356) are recorded in `daqifi-python-test-suite` `benchmarks/CHANGELOG.md` and the project memory files — consult those for history rather than this document.
 
-> **⚠️ Caveat post-#541 (v3.6.0):** the T1 rows in these tables (and any pre-#541 measurement) were captured while T1 *values* froze above ~4.6 kHz — throughput numbers stand, but the streams carried stale data. The enforced caps were re-validated at-cap on the new read path (2026-06-12: USB 28/28, WiFi 18/18 cells, 120 s soaks, zero loss).
+> **⚠️ Caveat post-#541 (v3.6.0):** the T1 rows in these tables (and any pre-#541 measurement) were captured while T1 *values* froze above ~4.6 kHz — throughput numbers stand, but the streams carried stale data. The enforced caps were re-validated at-cap on the new read path (2026-06-12: USB 28/28, WiFi 18/18 cells, 120 s soaks, zero loss). WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 
 ### Voltage Output Precision
 
@@ -516,9 +516,9 @@ reading aid.
 | USB+SD PB² | 8000 | 6000 | 5250 | 3000 |
 | USB+SD CSV² | 8000 | 3000 | 1500 | 1000 |
 
-¹ WiFi basis = the 2026-06-11 honest-scan walk-down soaks (#540), **not** the original #524 sweep — every earlier WiFi basis was inflated ~1.5× by the #537 scan-skip bug (device did less work per tick) and, before #371, by silent uncounted drops. WiFi caps are worst-night-observed by policy (link varies ~1.5× night-to-night); AIMD (#523, parked) is the long-term answer. All WiFi/USB caps re-validated 120 s at-cap on the v3.6.0 read path (46/46 cells, zero loss), and ceiling probes (2026-06-12) measured the remaining transport-fit headroom: USB T1-only +13–29%, WiFi +25–35% (good-night), SD +6–20% — see `benchmarks/541_adc_read_path/SILICON_ANCHORS.md`.
+¹ WiFi basis = the 2026-06-11 honest-scan walk-down soaks (#540), **not** the original #524 sweep — every earlier WiFi basis was inflated ~1.5× by the #537 scan-skip bug (device did less work per tick) and, before #371, by silent uncounted drops. WiFi caps are worst-night-observed by policy (link varies ~1.5× night-to-night); AIMD (#523, parked) is the long-term answer. All WiFi/USB caps re-validated 120 s at-cap on the v3.6.0 read path (46/46 cells, zero loss), and ceiling probes (2026-06-12) measured the remaining transport-fit headroom: USB T1-only +13–29%, WiFi +25–35% (good-night), SD +6–20% — see `benchmarks/541_adc_read_path/SILICON_ANCHORS.md`. WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 
-² **Do not quote the WiFi, SD or USB+SD rows (2026-12-26).** WiFi lost samples in longer runs: on firmware 0ca684b0 (v3.10.0 line), even CSV with 1 channel at the cap lost samples in 120 s runs, and on released v3.10.0 Protocol Buffers with 16 channels at 3,021 Hz lost samples in a 30-minute run ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)). The SD and USB+SD figures were read without confirming that the file had finished closing ([daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231)).
+² WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 
 **ADC cost (synthetic PAT3 fullscale vs real PAT0), representative:** USB PB 1ch 25000→15000 (−40%), 16ch 10000→7000 (−30%); SD PB 1ch 12000→9000 (−25%). Below the transport ceiling the ADC is ~free; above it, ADC ISR/EOS load (pri-9 EOS-task wakeups preempting the pri-6 encoder) competes with the encoder.
 
