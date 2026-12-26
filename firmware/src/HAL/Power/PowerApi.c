@@ -1298,6 +1298,10 @@ static void Power_HandlePoweredUpExtDownState(void) {
         pWriteVariables->EN_5_10V_Val = false;
         pWriteVariables->EN_12V_Val = true;     /* Inverted logic - true = off */
         pWriteVariables->EN_Vref_Val = false;
+        /* Release the 3.3 V hold as well, as Power_Down() does: STANDBY on
+         * battery is off. Nothing releases it later on this path, so the MCU
+         * would stay awake and go on draining the empty battery. */
+        pWriteVariables->EN_3_3V_Val = false;
         Power_Write();
 
         pData->shutdownNotified = false;
