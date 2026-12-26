@@ -820,8 +820,17 @@ void wifi_tcp_server_CloseSocket() {
 
 void wifi_tcp_server_CloseClientSocket() {
     if (gpServerData->client.clientSocket != -1) {
-        shutdown(gpServerData->client.clientSocket);
+        const SOCKET sock = gpServerData->client.clientSocket;
+        const int8_t rc = shutdown(sock);
         gpServerData->client.clientSocket = -1;
+        if (rc != SOCK_ERR_NO_ERROR) {
+            // #1734: the WINC driver's shutdown() clears its own entry for the
+            // socket even when the close request fails, so the close cannot be
+            // retried; the module keeps the connection until its next reset.
+            // Same as the refused-second-client close above. Say so, and still
+            // free the slot, so the next client is not refused.
+            LOG_E("TCP: close of client sock=%d failed rc=%d", (int) sock, (int) rc);
+        }
     }
     gpServerData->client.readBufferLength = 0;
     // #437: deferred-reset pattern — never block the WINC driver task
