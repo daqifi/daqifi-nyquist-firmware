@@ -1065,14 +1065,16 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 // so it is never mid-consume when this task runs.
                 gTcpRxPending = false;
                 LOG_D("Connection from %s:%d\r\n", inet_ntop(AF_INET, &pAcceptMessage->strAddr.sin_addr.s_addr, s, sizeof (s)), pAcceptMessage->strAddr.sin_port);
-                // A failed arm must close, as the #1418 re-arm below does:
-                // the driver's recv() sets the socket's receive-pending flag
-                // before it sends the request and leaves it set when the
-                // request fails (SOCK_ERR_BUFFER_FULL), so every later recv()
-                // on this socket is a silent no-op. Kept open, the client is
-                // published but deaf -- connected, never answered -- until the
-                // idle watchdog frees the slot. Closed, the host sees the end
-                // at once and the next accept starts clean.
+                // A failed arm must close, as the #1418 re-arm below does: a
+                // refused request (SOCK_ERR_BUFFER_FULL) leaves nothing
+                // pending at the module, and this handler does not retry, so
+                // kept open the client is published but deaf -- connected,
+                // never answered -- until the idle watchdog frees the slot.
+                // (The vendored recv() also used to leave its pending flag set
+                // on a refusal, making every later recv() a silent no-op; the
+                // #1733 patch clears it on a refusal.) Closed, the slot is free for the next
+                // accept, and the host sees the end unless the close request
+                // is refused as well.
                 if (recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {
                     LOG_E("TCP: accept recv arm failed sock=%d; closing the client",
                           (int)pAcceptMessage->sock);
