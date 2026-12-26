@@ -4,7 +4,7 @@
 at v3.6.0 (#541 read‑path / scan‑bound release) and are **unchanged through v3.6.1
 and v3.6.2** — neither touched the cap math.
 **Last updated:** 2026‑06‑29.
-**Note (2026‑12‑26):** every figure here comes from v3.6.2‑era measurements (June 2026); measurements on current firmware replace them with the next release.
+**Note (2026‑12‑26):** the table's figures are from June 2026 measurements on v3.6.x, except the two USB + SD rows, which are older (v3.5.x‑era, 2026‑05‑28; see ⏳ below). Only the WiFi CSV note further down reports later runs. Measurements on current firmware replace them with the next release.
 **Maintainer note:** this doc is the canonical source the web agent uses to update
 <https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced,
 zero‑loss cap** — the rate a customer can actually set via `SYST:STR:START` and
@@ -36,7 +36,7 @@ Aggregate = channels × per‑channel rate.
 
 > **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
 >
-> Since [#1748](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1748) (2026‑12‑26), the firmware lowers the CSV and JSON caps above 4 decimals, in proportion to the longer rows. At the default of 4 the caps are unchanged.
+> Since [#1748](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1748) (2026‑12‑26), above 4 decimals the firmware lowers the transport term of the CSV and JSON caps, in proportion to the longer rows. The cap drops only where that term is the one that binds (WiFi, SD and USB + SD); most USB CSV cells are bound by the ADC term and do not change. Raw output mode (`CONF:ADC:USECal 2`) prints integer codes and is not affected. At the default of 4 nothing changes.
 
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
@@ -71,12 +71,14 @@ rate**, not the over‑set cap. The cap derate is tracked in **#574**.
 
 **SD close not confirmed (noted 2026‑12‑26):** the MicroSD and USB + SD runs behind this table read the loss counters after `SYSTem:STReam:STOP` without confirming that the SD file had finished closing. STOP waits at most 5 s; a longer close counts the bytes it could not write only when it ends, so a loss there could go uncounted. The test harness fix is tracked in [daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231).
 
-> **WiFi CSV, 2026‑12‑26 ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)):** the WiFi CSV row's "validated" rests on 60 s runs and is not confirmed over 30 minutes. On current firmware (precision 4, OBDiag on, one bench board, one run per cell):
-> - CSV 16 ch at 1,111 Hz lost samples in both of two 30‑minute runs;
-> - CSV 10 ch at 1,666 Hz lost samples in its run;
-> - CSV 1 ch at 4,675 Hz and JSON 5 ch at 1,428 Hz ran clean.
+> **WiFi CSV and JSON, 2026‑12‑26 ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)):** the WiFi CSV row's "validated" rests on 60 s runs and has not held up in longer runs.
+> - **Released firmware (v3.10.0 line), 120 s runs, three per cell:** CSV 1 ch at 4,675 Hz lost samples in 1 of 3, CSV 5 ch at 2,857 Hz in 2 of 3, and JSON 5 ch at 1,428 Hz in 2 of 3.
+> - **Unreleased main with the Wi‑Fi buffer fix ([#1741](https://github.com/daqifi/daqifi-nyquist-firmware/pull/1741)), 30‑minute runs, one bench board, precision 4, OBDiag on:**
+>   - CSV 16 ch at 1,111 Hz lost samples in both of its two runs. One of the two also had a 17 s delivery stall, which accounts for most of that run's loss.
+>   - CSV 10 ch at 1,666 Hz lost samples in its one run.
+>   - CSV 1 ch at 4,675 Hz and JSON 5 ch at 1,428 Hz ran clean, one run each. No release contains this fix yet.
 >
-> The losses come from 10–15 s stretches in which the link carried less than these cells produce. **Do not quote the WiFi CSV 10 ch and 16 ch figures** until #1640 is resolved.
+> Observed: the losses fell in 10–15 s stretches in which the PC received less than these cells produce. Whether the cause is the access point, the board or the PC's reader is not yet known (#1640). **Do not quote any WiFi CSV or JSON figure** until #1640 is resolved and a release that contains #1741 has been measured.
 
 ---
 
