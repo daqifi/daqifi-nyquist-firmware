@@ -1065,7 +1065,19 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
                 // so it is never mid-consume when this task runs.
                 gTcpRxPending = false;
                 LOG_D("Connection from %s:%d\r\n", inet_ntop(AF_INET, &pAcceptMessage->strAddr.sin_addr.s_addr, s, sizeof (s)), pAcceptMessage->strAddr.sin_port);
-                recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
+                // A failed arm must close, as the #1418 re-arm below does:
+                // the driver's recv() sets the socket's receive-pending flag
+                // before it sends the request and leaves it set when the
+                // request fails (SOCK_ERR_BUFFER_FULL), so every later recv()
+                // on this socket is a silent no-op. Kept open, the client is
+                // published but deaf -- connected, never answered -- until the
+                // idle watchdog frees the slot. Closed, the host sees the end
+                // at once and the next accept starts clean.
+                if (recv(gStateMachineContext.pTcpServerContext->client.clientSocket, gStateMachineContext.pTcpServerContext->client.readBuffer, WIFI_RBUFFER_SIZE, 0) != SOCK_ERR_NO_ERROR) {
+                    LOG_E("TCP: accept recv arm failed sock=%d; closing the client",
+                          (int)pAcceptMessage->sock);
+                    wifi_tcp_server_CloseClientSocket();
+                }
 
             } else {
                 // #475: accept() arriving with a NULL message indicates a
