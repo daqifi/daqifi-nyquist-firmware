@@ -184,12 +184,48 @@ def main():
               "the 'kept OUT of the customer update path' claim is gone")
         check("NON-prerelease" not in text,
               "the 'newest non-draft, NON-prerelease' rule is gone")
+        check("flags decide" not in text,
+              "the 'flags decide who gets the build' claim is gone")
         step2 = section(out, "2. Verify what the in-app updater will offer",
                         "The working tree")
         check("select(.draft==false)" in step2
               and ".prerelease==false" not in step2
               and "prerelease=" in step2,
               "step 2 lists pre-releases too, with their prerelease flag")
+        check("head" not in step2.split("--jq")[1].split("After (a)")[0],
+              "step 2 lists every release: no head truncates the hex=true line")
+
+        # The block above is fed PRE_HEX by hand, so prove the script's own
+        # value reaches it: (i) the real argument parser leaves PRE_HEX 0 by
+        # default (other options too) and sets 1 only for the option; (ii) the
+        # name appears on exactly the four known lines, so nothing between the
+        # parser and the block can change it.
+        parser = text[text.index("KEEP_BL_MK=0\n"):
+                      text.index("# --- locate repo root")]
+        def parsed(args):
+            r = subprocess.run(["bash", "-c", parser + 'echo "PRE_HEX=$PRE_HEX"',
+                                "x"] + args, capture_output=True, text=True,
+                               timeout=30)
+            return r.stdout.strip().splitlines()[-1:] or [r.stderr]
+        check(parsed([]) == ["PRE_HEX=0"]
+              and parsed(["--keep-bootloader-makefiles", "--version", "1.2.3"])
+              == ["PRE_HEX=0"]
+              and parsed([OPTION]) == ["PRE_HEX=1"],
+              "the real parser: PRE_HEX is 0 by default and with other "
+              "options, 1 only with %s" % OPTION)
+        uses = sorted(l.strip() for l in text.splitlines()
+                      if re.search(r"\bPRE_HEX\b", l))
+        check(uses == sorted([
+            'PRE_HEX=0',
+            '--prerelease-offered-to-customers) PRE_HEX=1; shift ;;',
+            'if [ "$VERIFY_MODE" -eq 1 ] && [ "$PRE_HEX" -eq 1 ]; then',
+            'if [ "$PRE_HEX" -eq 1 ]; then']),
+              "PRE_HEX is set only by its default and the option, and read "
+              "only by the refusal and the hand-off (got %r). If a CORRECT "
+              "change added a line, do not just accept it: first check that "
+              "PRE_HEX still cannot become 1 without %s (the parser leg above "
+              "covers the parser only, not a later assignment), then add that "
+              "exact line to this list" % (uses, OPTION))
 
         # 5. Option parsing against the real script.
         r, log = run_cut(["--verify-publish", SHA, OPTION], tmp, "vp1")

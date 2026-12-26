@@ -659,8 +659,8 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
      --target and attach this hex to that commit. --verify-tag stops gh from
      creating a tag of its own, and --target ${SRC_SHA} covers the moment
      after gh's own check: if the tag were deleted then, GitHub would create
-     it again on ${SRC_SHA} instead of on main. PICK ONE; the flags decide who
-     gets the build.
+     it again on ${SRC_SHA} instead of on main. PICK ONE; the attached .hex,
+     not the flags, decides who gets the build.
 
      (a) FULL release — the in-app updater WILL offer it to customers:
        bash tools/release/cut_release.sh --verify-publish ${SRC_SHA} \\
@@ -706,11 +706,12 @@ Bootloader-linked v${VER} hex built, VERIFIED, and packaged. Next (manual):
      rebuild to the attached .hex (see #906).
 
   2. Verify what the in-app updater will offer: the HIGHEST VERSION among
-     the non-draft releases with hex=true, pre-releases included. The list is
-     newest first, not highest first, so read the versions:
+     the non-draft releases with hex=true, pre-releases included. This lists
+     every non-draft release, newest first, not highest first, so read the
+     versions:
        gh api --hostname github.com repos/${REPO_SLUG}/releases \\
          --jq '.[] | select(.draft==false) |
-               "\\(.tag_name) prerelease=\\(.prerelease) hex=\\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -5
+               "\\(.tag_name) prerelease=\\(.prerelease) hex=\\([.assets[].name]|map(select(endswith(".hex")))|length>0)"'
      After (a), v${VER} must show prerelease=false hex=true and be the highest
      hex=true version. After (b) without the option it shows hex=false, and the
      highest hex=true version is still the current full release.

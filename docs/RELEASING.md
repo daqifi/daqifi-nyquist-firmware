@@ -118,7 +118,7 @@ customers. Confirm that the new tag qualifies and that no higher version is list
 ```bash
 gh api repos/daqifi/daqifi-nyquist-firmware/releases \
   --jq '.[] | select(.draft==false) |
-        "\(.tag_name) prerelease=\(.prerelease) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"' | head -5
+        "\(.tag_name) prerelease=\(.prerelease) hex=\([.assets[].name]|map(select(endswith(".hex")))|length>0)"'
 ```
 
 After a full release (a), the top line should be your new tag with `prerelease=false hex=true`. After a default pre-release (b), your new tag shows `prerelease=true hex=false`, and the highest version with `hex=true` should still be the current full release.
