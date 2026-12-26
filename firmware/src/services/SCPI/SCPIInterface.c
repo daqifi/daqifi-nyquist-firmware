@@ -5806,6 +5806,12 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
      * loss total, like EosOverruns. Reported so a client doing absolute phase
      * alignment can tell that the stamp-to-value offset is not fixed. */
     scpi_printf(context, "CatchUpSamples=%u\r\n", (unsigned)s.catchUpSamples);
+    // #1723: period matches that got no timer ISR (interrupts masked for longer
+    // than a period). Each is a sample that was never taken, and every later
+    // stamp is one period early. Not in SampleLossPercent (that total counts
+    // samples the firmware knew about); a client judging a session as lossless
+    // must check this field too.
+    scpi_printf(context, "TimerTicksLost=%u\r\n", (unsigned)s.timerTicksLost);
     // #557/#563: ticks where the shared scan was armed but its EOS hadn't fired
     // by the next HW trigger (scan-busy / frozen data). Reported as its OWN
     // staleness metric — NOT folded into SampleLossPercent (the stale sample was

@@ -229,6 +229,21 @@ static volatile uint64_t gTimerISRCalls = 0;
 static volatile uint32_t gScanEosSeq      = 1u;  // bumped per completed scan (EOS ISR); primed 1 ahead of "seen"
 static volatile uint32_t gScanEosSeqSeen  = 0u;  // last seq the timer ISR observed
 static volatile uint32_t gScanStaleDropped = 0;  // ticks scan armed but no new EOS
+/* #1723: timer ticks that got no ISR of their own. The streaming timer's
+ * interrupt is one flag, so while interrupts stay masked for longer than a
+ * sample period a second period match lands on the still-pending flag and the
+ * two get ONE ISR: that sample is never taken, and since stamps are
+ * base + tickIndex * period, every later stamp is one period early. No other
+ * counter sees it (TimerISRCalls == Total + QueueDropped by construction).
+ * Counted against the free-running timestamp timer (TMR6) by
+ * TimerLostTicksStep. Single writer (the timer ISR); folded into the snapshot
+ * and cleared under taskENTER_CRITICAL like gScanStaleDropped. gTimerLastMatch
+ * is ISR-private: the TMR6 time of the newest period match already accounted
+ * for. gStreamTsPerCycle is TMR6 ticks per streaming-timer cycle, set at Start
+ * when that ratio is an exact integer (0 = use the 64-bit divide). */
+static volatile uint32_t gTimerTicksLost = 0;
+static volatile uint32_t gTimerLastMatch = 0;
+static volatile uint32_t gStreamTsPerCycle = 0;
 
 /* #1018: post-grace subset of gScanStaleDropped, so the session-end summary's
  * "(all post-grace)" total is actually all post-grace. Same storage pattern as
@@ -2021,9 +2036,82 @@ static void TSTimerCB(uintptr_t context, uint32_t alarmCount) {
  * @param[in] context    unused
  * @param[in] alarmCount unused
  */
+/* #1723: the streaming timer's count since its newest period match, in TMR6
+ * ticks. Exact while the TMR6:streaming-timer prescale ratio is an integer (it
+ * is 4: 1:2 against 1:8 on the same peripheral clock); otherwise the divide.
+ * TimerLostTicksStep rounds to whole periods, so an error under half a period
+ * here would not change its count. */
+static inline uint32_t TimerSinceMatchTs(uint32_t since) {
+    const uint32_t perCycle = gStreamTsPerCycle;
+    if (perCycle != 0u) {
+        return since * perCycle;
+    }
+    return (uint32_t)(((uint64_t)since * gStreamPeriodTicks)
+                      / (gpRuntimeConfigStream->ClockPeriod + 1u));
+}
+
+/* #1723: the match tick 0's entry serves, where the lost-tick reckoning
+ * starts. Normally `newest`; but when the next match landed between the flag
+ * clear and the count read, `newest` is THAT match, which has its own ISR
+ * coming (the rule TimerLostTicksStep applies mid-session), so the reckoning
+ * starts one period back. Starting on it would make that ISR's entry see no
+ * new match, and a tick lost straight after would go uncounted. Pure, for
+ * tests/host/check_1723_timer_ticks_lost.py. */
+static inline uint32_t TimerSeedMatch(uint32_t newest, uint32_t sinceTs, uint32_t period,
+                                      bool pendingAgain) {
+    return (pendingAgain && sinceTs < period / 2u) ? newest - period : newest;
+}
+
+/* #1723: one timer ISR entry's lost-tick count. Every entry reads TMR6, then
+ * the streaming timer's count, then the timer's interrupt flag, back to back.
+ * The count resets at each period match, so `newest` = TMR6 minus the count
+ * (as TMR6 ticks, `sinceTs`) is the newest match, as of the count read. It is
+ * offset from the true match by the TMR6-to-count read gap, but that gap is a
+ * few instructions on every entry, so rounding the distance from the last
+ * match accounted for (*lastMatch) to whole periods cancels it exactly, with
+ * no schedule to carry and so no anchor error to accumulate.
+ *
+ * Every match up to the plib's flag clear shared this ISR: one served, the
+ * rest lost. A match after the clear set the flag again and gets an ISR of its
+ * own. Nothing outranks the timer's priority 3 (plib_evic.c), so from the clear
+ * to the flag read is a few instructions and holds at most one match. If it
+ * came before the count read it IS `newest`, and the count is tiny; if after,
+ * it is not in `newest`, and the count is almost a full period. So "the flag
+ * is set and the count is under half a period" says `newest` has its own ISR
+ * coming: this entry does not count it, and leaves it for that ISR.
+ * TMR6 is free-running 32-bit (PR6 is always 0xFFFFFFFF), so the unsigned
+ * difference is exact across a wrap. Pure, for
+ * tests/host/check_1723_timer_ticks_lost.py. */
+static inline uint32_t TimerLostTicksStep(uint32_t newest, uint32_t sinceTs, uint32_t period,
+                                          bool pendingAgain, volatile uint32_t* lastMatch) {
+    const uint32_t half = period / 2u;
+    const uint32_t diff = newest - *lastMatch;
+    uint32_t n;                         /* matches since *lastMatch, newest included */
+    if (diff >= 0x80000000u) {
+        n = 0u;                         /* behind the last match: a stray entry */
+    } else if (diff - half < period) {
+        n = 1u;                         /* the usual case, no divide */
+    } else {
+        n = (diff + half) / period;     /* only when a match was skipped */
+    }
+    if (n != 0u && pendingAgain && sinceTs < half) {
+        n--;                            /* newest has its own ISR coming */
+        newest -= period;
+    }
+    if (n != 0u) {
+        *lastMatch = newest;
+    }
+    return (n > 1u) ? n - 1u : 0u;
+}
+
 static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
     DioProbe_Toggle(0);  /* probe 0: true timer ISR rate */
-    uint32_t valueTMR = TimerApi_CounterGet(gpStreamingConfig->TSTimerIndex);
+    const uint32_t rawTMR = TimerApi_CounterGet(gpStreamingConfig->TSTimerIndex);
+    /* #1723: read back to back with rawTMR, in this order (TimerLostTicksStep):
+     * the streaming timer's count since its match, then its interrupt flag. */
+    const uint32_t sinceMatch = TimerApi_CounterGet(gpStreamingConfig->TimerIndex);
+    const bool tickPendingAgain = TimerApi_InterruptPending(gpStreamingConfig->TimerIndex);
+    uint32_t valueTMR = rawTMR;
     // #533: Timestamp==0 is reserved as the "LATEST slot invalid" sentinel
     // (Streaming_Start zeroes the per-channel snapshots so a prior session's
     // final conversion can't be re-emitted).  Clamp a genuine counter
@@ -2108,6 +2196,9 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
         // offset baseTS by K periods and desync #667 correlation). Single writer
         // (same-source ISR can't preempt itself); Streaming_Start clears
         // gStreamTSSeeded while the timer is stopped, so no concurrent write.
+        /* #1723: this entry's newest period match (see TimerLostTicksStep). */
+        const uint32_t sinceTs = TimerSinceMatchTs(sinceMatch);
+        const uint32_t newest = rawTMR - sinceTs;
         if (!gStreamTSSeeded) {
             /* NOTE (#734 audit): this is a SOFTWARE read, not a hardware
              * capture — nothing latches TMR6 at the TMR4/5 compare. baseTS is
@@ -2121,6 +2212,19 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
              * match instant. */
             gStreamBaseTS = valueTMR;
             gStreamTSSeeded = 1u;
+            /* #1723: tick 0 has no earlier match to measure from, so the
+             * lost-tick reckoning starts at the match this entry serves: the
+             * step then sees no new match and counts nothing for it. */
+            gTimerLastMatch = TimerSeedMatch(newest, sinceTs, gStreamPeriodTicks,
+                                             tickPendingAgain);
+        }
+        {
+            /* #1723: count the period matches that got no ISR. */
+            const uint32_t lost = TimerLostTicksStep(newest, sinceTs, gStreamPeriodTicks,
+                                                     tickPendingAgain, &gTimerLastMatch);
+            if (lost != 0u) {
+                gTimerTicksLost += lost;
+            }
         }
         Streaming_Defer_Interrupt();
     }
@@ -2651,6 +2755,13 @@ static void Streaming_Start(void) {
             // truncate here and reintroduce per-tick drift.
             gStreamPeriodTicks = Streaming_TimestampTicksPerSample(
                     gpRuntimeConfigStream->ClockPeriod);
+            {
+                /* #1723: TMR6 ticks per streaming-timer cycle, for
+                 * TimerSinceMatchTs; 0 if not an exact integer. */
+                const uint32_t cycles = gpRuntimeConfigStream->ClockPeriod + 1u;
+                gStreamTsPerCycle = ((gStreamPeriodTicks % cycles) == 0u)
+                                  ? (gStreamPeriodTicks / cycles) : 0u;
+            }
             /* #730: by the time a session starts, ClockPeriod describes a real
              * rate whoever set it — including the benchmark/finder paths, which
              * poke it directly instead of going through the SCPI setters. Those
@@ -3690,6 +3801,9 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018
+    gTimerTicksLost = 0;          // #1723
+    gTimerLastMatch = 0;
+    gStreamTsPerCycle = 0;
     /* #982/#1055 r3 (.bss.* isn't zeroed on MCLR/IPE-flash — #409): clear the
      * pending flag AND the record it guards, so a boot cannot inherit either. */
     gSessionRecordPending = false;
@@ -4076,6 +4190,7 @@ void Streaming_GetStats(StreamingStats* out) {
     }
     out->scanStaleDropped = gScanStaleDropped;  // #557 (separate volatile, like timerISRCalls)
     out->scanStaleDroppedSteady = gScanStaleDroppedSteady;  // #1018
+    out->timerTicksLost = gTimerTicksLost;  // #1723
     taskEXIT_CRITICAL();
 }
 
@@ -4154,6 +4269,7 @@ void Streaming_ClearStats(void) {
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018 — same critical section as its raw twin
+    gTimerTicksLost = 0;          // #1723: gTimerLastMatch keeps running
     /* #814: gClipLiveMask is deliberately NOT cleared here. This function also
      * serves SYST:STR:STATS:CLEar, which a client may issue MID-SESSION, and
      * the live mask is not a session statistic -- zeroing it there would report

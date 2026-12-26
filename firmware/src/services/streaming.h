@@ -1647,6 +1647,10 @@ typedef struct {
     // the task wakes several us later).  Non-zero values mean T1 samples
     // were emitted with their validMask bit clear for those ticks.
     uint32_t t1ArdyMisses;
+    // #1723: timer ticks that got no ISR because interrupts stayed masked for
+    // longer than a sample period -- samples never taken, every later stamp
+    // one period early. Counted against TMR6; see gTimerTicksLost.
+    uint32_t timerTicksLost;
 #if READ_LOOP_PROFILE
     /* #251: wall time of the per-channel loop in
      * _Streaming_Deferred_Interrupt_Task, one measurement per tick that reached

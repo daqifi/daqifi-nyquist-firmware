@@ -107,6 +107,11 @@ void TimerApi_InterruptEnable(uint8_t index);
 
 void TimerApi_InterruptDisable(uint8_t index);
 
+/* #1723: is the timer's interrupt flag set right now? For the 32-bit pairs the
+ * upper-half timer holds the interrupt (index 4 -> T5IF, 6 -> T7IF). Reads
+ * only; false for an unknown index. */
+bool TimerApi_InterruptPending(uint8_t index);
+
 void TimerApi_CallbackRegister( uint8_t index,TMR_CALLBACK callback_fn, uintptr_t context );
 
     /* Provide C++ Compatibility */

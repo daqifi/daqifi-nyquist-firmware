@@ -790,13 +790,33 @@ int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len) {
         return -1;  // Previous write still in progress
     }
     gRunTimeUsbSttings.writeInProgress = true;
-
-    // Prepare buffer while in atomic section to prevent another task from corrupting it
-    memcpy(gRunTimeUsbSttings.dmaWriteBuffer, buf, (size_t)len);
-    gRunTimeUsbSttings.writeBufferLength = len;
     gRunTimeUsbSttings.writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
 
     taskEXIT_CRITICAL();
+
+    /* #1723: the copy runs OUTSIDE the critical section. Inside it, the copy
+     * into this uncached buffer masked interrupts for ~22 ns per byte, and in a
+     * USB-only auto layout the buffer is nearly the whole coherent pool, so
+     * after a host read pause one copy took 57 KB and 1.27 ms (measured): over
+     * ten sample periods at 8533 Hz. The streaming timer then lost ticks
+     * outright (one flag, one ISR) and the EOS task and scan missed periods.
+     *
+     * The critical section only has to cover the claim decision (dtrOpenEdge,
+     * the handle and writeInProgress above), which the USB interrupt also
+     * touches. The buffer, its size and the ring this copy reads from are
+     * owned by wMutex, which every caller holds here: this function is
+     * reached only as wCirbuf's callback from UsbCdc_BeginWrite's
+     * CircularBuf_ProcessBytes, under wMutex. Everything else that changes
+     * them takes wMutex too: UsbCdc_DmaSwapAcquire/Commit (pointer and size),
+     * UsbCdc_SetWriteBuffer, UsbCdc_AddToRing, UsbCdc_WriteToBufferUnless and
+     * UsbCdc_ReopenDropWrites (the ring). What can run during the copy
+     * without wMutex -- the DECONFIGURED/RESET/ERROR events, the USB task's
+     * teardown, the DTR latch, a late WRITE_COMPLETE (ignored unless its
+     * handle matches, and ours is INVALID until the driver call) -- changes
+     * only flags and handles, never the buffer, and could already land
+     * between the critical section and the driver call below. */
+    memcpy(gRunTimeUsbSttings.dmaWriteBuffer, buf, (size_t)len);
+    gRunTimeUsbSttings.writeBufferLength = len;
 
     // Call USB driver outside critical section (may block/take time)
     USB_DEVICE_CDC_RESULT writeResult = USB_DEVICE_CDC_Write(USB_DEVICE_CDC_INDEX_0,
