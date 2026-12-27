@@ -18,9 +18,10 @@ since v3.6.0: v3.6.2 introduced the freeze‑aware NQ1 caps (#563), and later re
 - MicroSD, WiFi and USB + SD stay under the 2026‑12‑26 note above until the measurements on the next release.
 
 **Maintainer note:** this doc is the canonical source the web agent uses to update
-<https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced,
-zero‑loss cap** — the rate a customer can actually set via `SYST:STR:START` and
-receive *complete* data. Burst / NOCAP / soak‑ceiling numbers are deliberately
+<https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced
+cap** — the rate a customer can actually set via `SYST:STR:START`. It is a proven
+zero‑loss rate only where its row is marked ✅; a ⏳ cell is not proven yet and is not
+to be published as zero‑loss (footnotes ⁵ and ⁶). Burst / NOCAP / soak‑ceiling numbers are deliberately
 excluded (the device **rejects** them with SCPI `‑222`).
 
 ---
@@ -32,11 +33,11 @@ The live page headlines rates the firmware does **not** allow:
 | Live page claim | Firmware‑enforced reality (current firmware, checked 2026‑12‑27) |
 |---|---|
 | "Up to 20 kHz × 1 ch" | **15 kHz × 1 ch** |
-| "9 kHz × 16 ch = 144 ksps" / "USB streaming: 144 ksps" | **4,921 Hz × 16 ch = 78,736 S/s** |
+| "9 kHz × 16 ch = 144 ksps" / "USB streaming: 144 ksps" | **4,921 Hz × 16 ch** (78,736 S/s; enforced, not yet quotable as zero‑loss — footnote ⁵) |
 
 A customer cannot set 20 kHz (1 ch) or 9 kHz (16 ch) and get complete data — the
 device caps and rejects. Publishing those is a failed‑bench‑test risk. Use the
-verified numbers below.
+verified (✅) numbers below.
 
 ---
 
@@ -52,7 +53,7 @@ Aggregate = channels × per‑channel rate.
 
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
-| **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **4,921 (78,736 S/s)** ⁵ | ✅ validated at 1/5/10 ch ⁶; ⏳ 16 ch not re‑validated ⁵ |
+| **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **4,921 (78,736 S/s)** ⁵ | ⏳ real‑ADC runs clean at 1/5/10/16 ch; test‑pattern‑3 runs pending ⁵ ⁶ |
 | **USB** | CSV | 15,000 | 5,666 | 3,090 | 2,000 (≈494 KB/s wire) | ✅ validated |
 | **MicroSD** | Protocol Buffers | **9,000** | 7,500 | 4,500 | **3,750 (60,000 S/s)** | ⚠️ do not quote ³ |
 | **MicroSD** | CSV | 7,500 | 2,470 | 1,900 | 1,500 | ⚠️ do not quote ³ |
@@ -88,7 +89,7 @@ rate**, not the over‑set cap. The cap derate is tracked in **#574**.
 
 ## Headline numbers (defensible today — USB, validated)
 
-- **Per channel:** **up to 15 kHz/channel** (USB, 1 channel, zero‑loss).
+- **Per channel:** **up to 15 kHz/channel** (USB, 1 channel, CSV; zero‑loss).
 - **Aggregate:** ⏳ **not quotable yet.** Today's enforced cap is 78,736 samples/s (USB, Protocol Buffers, 16 channels @ 4,921 Hz), and only half of its zero‑loss proof exists: the real‑ADC run, not the test‑pattern‑3 run (footnote ⁵).
 - **Wire rate:** **≈0.5 MB/s** CSV straight off USB (16 ch @ 2 kHz, `pc_kbps` ≈ 494). Its voltage precision was not recorded; see the note above the caps table ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).
 
@@ -108,9 +109,11 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 
 ## Methodology footnote (the skeptic's version — include near the spec table)
 
-> Rates are firmware‑*enforced* zero‑loss caps on Nyquist‑1 firmware **v3.6.2**,
-> measured at‑cap (USB cells validated 2026‑06‑12 with 120 s+ soaks on the v3.6.0
-> read path — every cell PASS, zero bytes lost). "Per‑channel rate" is
+> Rates are firmware‑*enforced* caps on Nyquist‑1 firmware (main after v3.10.0; see
+> "Firmware basis" at the top), measured at‑cap. USB CSV cells were validated
+> 2026‑06‑12 with 120 s+ soaks on the v3.6.0 read path (every cell PASS, zero bytes
+> lost); USB Protocol Buffers cells have their real‑ADC runs but not yet their
+> test‑pattern‑3 runs (footnotes ⁵ and ⁶). "Per‑channel rate" is
 > samples/second/channel (Hz); "aggregate" = channels × per‑channel rate. Each figure
 > is specific to the stated **interface**, **encoding** (Protocol Buffers vs CSV —
 > CSV is larger on the wire, so its cap is lower), **channel count/type**, and,
@@ -143,7 +146,7 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 "16 digital I/O", "802.11n WiFi (AP + Station)", "USB 2.0", "4000 mAh".
 
 **Add:** a zero‑loss‑guarantee statement; CSV‑vs‑ProtoBuf as a user choice (CSV ≈0.5 MB/s
-USB wire rate, precision not recorded: [#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)); the firmware‑version basis (v3.6.2) for auditability.
+USB wire rate, precision not recorded: [#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)); the firmware basis ("Firmware basis" at the top) for auditability.
 
 **Fix:** the linked datasheet PDF (`Nyquist_1.pdf`, 2023 link) is an **image‑only 2021
 photo** with no extractable spec text — regenerate it as a real text/spec sheet.
@@ -165,7 +168,8 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 
 ## Validation status & pending work
 
-- **USB CSV (all channel counts) and USB Protocol Buffers at 1/5/10 channels:** ✅ validated — `benchmarks/541_adc_read_path/atcap_20260612_085210.csv` (v3.6.0, zero‑loss, unchanged v3.6.2). The Protocol Buffers runs recorded no input level (footnote ⁶).
+- **USB CSV (all channel counts):** ✅ validated — `benchmarks/541_adc_read_path/atcap_20260612_085210.csv` (v3.6.0, zero‑loss, unchanged v3.6.2).
+- **USB Protocol Buffers at 1/5/10 channels:** ⏳ real‑ADC runs clean (the same 2026‑06‑12 file, no input level recorded; and 30 minutes on v3.10.0, December 2026); test‑pattern‑3 runs pending (footnote ⁶).
 - **USB Protocol Buffers, 16 channels:** ⏳ today's 4,921 Hz cap: real‑ADC run clean (30 min, v3.10.0); test‑pattern‑3 run missing (footnote ⁵).
 - **MicroSD:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_181627.csv` (v3.6.2 + #573, 60 s steps). 10 ch / 16 ch PB had come in **below** the provisional (SD cap over‑set there; derate tracked in #574).
 - **WiFi:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_192641.csv` (v3.6.2 + #573, 60 s walk‑down).
