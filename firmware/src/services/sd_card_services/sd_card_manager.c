@@ -9928,6 +9928,45 @@ void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
     }
 }
 
+/* #1629: may SD:FILE stage a name now? Pure, so the host check compiles it.
+ *
+ * SD:ENAble (either value) passes the manager through DEINIT and UNMOUNT_DISK
+ * on its way back to INIT, and IsBusy() counts both as busy. So an SD:FILE
+ * sent straight after SD:ENAble 1 was refused, and the recording went to the
+ * name staged before. Staging a name only rewrites the settings' `file`, which
+ * nothing reads while no mode is set and no file of a session is open. Those
+ * two settling states are accepted on exactly those terms; a recording that is
+ * still closing (its file or manifest open) and every other busy state are
+ * still refused, as before. */
+static bool sd_NameStageBusy(sd_card_manager_mode_t mode,
+                             sd_card_manager_processState_t state,
+                             bool sessionFileOpen) {
+    if (mode != SD_CARD_MANAGER_MODE_NONE || sessionFileOpen) {
+        return true;
+    }
+    switch (state) {
+        case SD_CARD_MANAGER_PROCESS_STATE_IDLE:
+        case SD_CARD_MANAGER_PROCESS_STATE_INIT:
+        case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+        case SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool sd_card_manager_NameStageBusy(void) {
+    bool busy;
+    taskENTER_CRITICAL();
+    busy = gSdScpiClaim || (gpSDCardSettings == NULL) ||
+           sd_NameStageBusy(gpSDCardSettings->mode,
+                            gSDCardData.currentProcessState,
+                            gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID ||
+                            gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID);
+    taskEXIT_CRITICAL();
+    return busy;
+}
+
 bool sd_card_manager_IsBusy(void) {
     if (gSdScpiClaim) {
         return true;          /* #829: reserved by a SCPI handler, not yet armed */

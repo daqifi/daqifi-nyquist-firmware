@@ -736,6 +736,11 @@ extern "C" {
      */
     bool sd_card_manager_IsBusy(void);
 
+    /* #1629: IsBusy() for SD:FILE, which only stages a name: also false while
+     * the manager settles through DEINIT/UNMOUNT with no mode set and no file
+     * of a session open (the window right after SD:ENAble). */
+    bool sd_card_manager_NameStageBusy(void);
+
     /* #1426: how many names of the default sequence (default.bin,
      * default_001.bin, ...) START's walk may commit. SD:FILE's restore of the
      * default mode accepts exactly these (SdFile_DefaultRestorable), so the

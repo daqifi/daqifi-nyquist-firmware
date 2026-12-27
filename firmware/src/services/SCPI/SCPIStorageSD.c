@@ -1161,9 +1161,11 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
     /* NOT gated on the #589 suspension: this command only STAGES the logging
      * target name. It sets no mode and calls no sd_card_manager_UpdateSettings,
      * so it needs nothing from the suspended SD task, and refusing it would
-     * stop a client preparing the next session while WiFi streams. */
+     * stop a client preparing the next session while WiFi streams.
+     * #1629: nor on the settling right after SD:ENAble (see
+     * sd_card_manager_NameStageBusy). */
 
-    if (sd_card_manager_IsBusy()) {
+    if (sd_card_manager_NameStageBusy()) {
         LOG_SD_BUSY("FILE");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
