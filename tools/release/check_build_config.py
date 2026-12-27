@@ -239,9 +239,10 @@ def main():
     # #1767: DAQIFI_BUILD_KIND=1 makes the image report identity.build
     # "release". Only cut_release.sh may add it, to its temporary flipped copy;
     # committed, it would make every bench and CI build claim to be a release.
-    marked = [p.get('value') for p in root.iter('property')
-              if p.get('key') == 'preprocessor-macros'
-              and 'DAQIFI_BUILD_KIND' in (p.get('value') or '')]
+    # Any element's value, not only preprocessor-macros: MPLAB stores the
+    # "Additional options" field as <appendMe value="-D..."/>.
+    marked = [e.get('value') for e in root.iter()
+              if 'DAQIFI_BUILD_KIND' in (e.get('value') or '')]
     if marked:
         print(f'checking {path}\n\nCOMMITTED DAQIFI_BUILD_KIND in {marked!r}.\n'
               'Only tools/release/cut_release.sh sets it, at cut time (#1767). '

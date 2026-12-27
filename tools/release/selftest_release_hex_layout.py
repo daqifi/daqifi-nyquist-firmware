@@ -76,6 +76,7 @@ def run(validator, chunks):
 
 
 # #1767: the text a cut build's image holds (SCPIInterface.c emits it as one literal).
+# The split cases below cut it at byte 30, inside "build":"release", (bytes 25-42).
 BUILD_TEXT = b'"firmware_crc32":"%08lX","build":"release",'
 GOOD = [(0x1D000000, 408), (0x1D000480, 256), (0x1D000580, BUILD_TEXT)]
 DEV = GOOD[:2] + [(0x1D000580, BUILD_TEXT.replace(b'release', b'development'))]
@@ -93,6 +94,14 @@ CASES = [
     ("fills lower panel exactly (#909)",     GOOD + [(0x1D0FFFF0, 16)],              0),
     # #1767: a build without DAQIFI_BUILD_KIND=1 says "development" -> refused.
     ("bench build, no release marker",       DEV,                                    1),
+    ("neither build text",                   GOOD[:2],                               1),
+    ("both build texts",                     GOOD + [(0x1D000600, DEV[2][1])],       1),
+    # The text split by a 4-byte address gap must not match across it ...
+    ("build text split by an address gap",   GOOD[:2] + [(0x1D000580, BUILD_TEXT[:30]),
+                                              (0x1D0005A2, BUILD_TEXT[30:])],         1),
+    # ... and contiguous records written out of order must still match.
+    ("build text in out-of-order records",   GOOD[:2] + [(0x1D00059E, BUILD_TEXT[30:]),
+                                              (0x1D000580, BUILD_TEXT[:30])],         0),
 ]
 
 def main():

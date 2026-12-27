@@ -20,8 +20,9 @@ extern "C" {
 
 /* #1767: which tool built this image, reported as identity.build in
  * CONF:CAP:JSON?. tools/release/cut_release.sh adds DAQIFI_BUILD_KIND=1 to
- * its build and nothing else defines it, so a build that skipped the tool
- * can never claim "release". "release" means built and verified by the
+ * its build. Nothing committed may define it: check_build_config.py refuses it
+ * in the project file and tests/host check-1767-build-kind refuses a #define
+ * in firmware/src, so a build that skipped the tool says "development". "release" means built and verified by the
  * release tool, not that it was published. */
 #if !defined(DAQIFI_BUILD_KIND)
 #define DAQIFI_BUILD_KIND_STR "development"

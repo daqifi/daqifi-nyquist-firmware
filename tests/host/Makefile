@@ -2782,7 +2782,10 @@ check-1767-build-kind: ../../firmware/src/version.h $(RECIPES)
 	@$(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -o run_1767_build_kind && test "$$(./run_1767_build_kind)" = development
 	@$(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=1 -o run_1767_build_kind && test "$$(./run_1767_build_kind)" = release
 	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=2 -o run_1767_build_kind 2>/dev/null
-	@echo "check-1767-build-kind: absent -> development, 1 -> release, 2 -> refused: OK"
+	@! grep -rEn --include='*.[ch]' '^[[:space:]]*#[[:space:]]*define[[:space:]]+DAQIFI_BUILD_KIND([[:space:](]|$$)' ../../firmware/src
+	@grep -qF '"\"build\":\"" DAQIFI_BUILD_KIND_STR' ../../firmware/src/services/SCPI/SCPIInterface.c
+	@! grep -qE 'build\\":\\"(release|development)' ../../firmware/src/services/SCPI/SCPIInterface.c
+	@echo "check-1767-build-kind: absent -> development, 1 -> release, 2 -> refused; no other define; emitter wired: OK"
 
 # #1485: the standby health read -- reference on from the power task only,
 # a 20 ms settle, one SHARED scan, reference off; user results not stored in

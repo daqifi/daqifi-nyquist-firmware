@@ -331,6 +331,11 @@ cleanup() {
   else
     git checkout -- "$CFG" 2>/dev/null || true
   fi
+  # #1767: objects compiled with DAQIFI_BUILD_KIND=1 must not reach the next
+  # incremental bench build. MPLAB keeps an object whose flag file predates it,
+  # and the regen does not rewrite an unchanged flag file. The assets are in
+  # the repo root by now, so build/ and dist/ hold nothing to keep.
+  ( cd "$REPO/$PRJ" && rm -rf build dist )
   if [ "$KEEP_BL_MK" -eq 0 ]; then
     echo "  regenerating makefiles back to standalone (bench default)…"
     ( powershell.exe -Command "cd \"$(wslpath -w "$REPO/$PRJ")\"; & '$PRJGEN_WIN' -v ." ) >/dev/null 2>&1 \
@@ -339,6 +344,8 @@ cleanup() {
   else
     echo "  --keep-bootloader-makefiles: on-disk makefiles remain bootloader-linked (regen before bench flashing)"
   fi
+  ! grep -q "DAQIFI_BUILD_KIND=1" "$REPO/$PRJ/nbproject/Makefile-default.mk" 2>/dev/null \
+    || echo "  WARNING (#1767): Makefile-default.mk still defines DAQIFI_BUILD_KIND=1, so every build from it says \"release\". Regenerate before any bench build."
   rm -f "$BACKUP_CFG"
   [ -z "$ZIP_TMP" ] || rm -rf "$ZIP_TMP"
   [ "$rc" -eq 0 ] && rm -f "$BUILD_LOG"   # keep the build log only when something failed
@@ -403,7 +410,8 @@ MCLN="$(awk '/<conf name="default"/{d=1} d && /<\/conf>/{d=0} d && /FORCE_BOOTLO
 FLIPPED_CFG="$(mktemp -t cut_release_flipped.XXXXXX)"
 sed -e "${EXLN}s/ex=\"true\"/ex=\"false\"/" \
     -e "${MCLN}s/&quot;\"\/>/\&quot;;DAQIFI_BUILD_KIND=1\"\/>/" "$BACKUP_CFG" > "$FLIPPED_CFG"
-[ "$(grep -c 'DAQIFI_BUILD_KIND=1' "$FLIPPED_CFG")" -eq 1 ] || die "the DAQIFI_BUILD_KIND=1 macro did not land on line $MCLN (#1767)"
+[ "$(grep -c 'DAQIFI_BUILD_KIND=1' "$FLIPPED_CFG")" -eq 1 ] \
+  || { rm -f "$FLIPPED_CFG"; die "the DAQIFI_BUILD_KIND=1 macro did not land on line $MCLN (#1767)"; }
 # Hashed from the content written, not re-read from the live file, so the
 # baseline cannot absorb an edit made to the live file in between.
 FLIPPED_CFG_HASH="$(git hash-object "$FLIPPED_CFG")"
