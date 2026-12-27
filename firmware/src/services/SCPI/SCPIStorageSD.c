@@ -1524,14 +1524,20 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
          * mirroring the benchmark's own claim (#736 audit round 7). */
         bool benchOwnsTarget;
         bool dirMoved;
+        bool nameBusy;
         taskENTER_CRITICAL();
         benchOwnsTarget = gSDBenchmarkResults.testInProgress;
+        /* #1629 review: the busy test above ran in its own critical section;
+         * re-take it here, under the one that commits, so a session arm or an
+         * OPEN_FILE pass that began in between cannot see the new name.
+         * Critical sections nest. */
+        nameBusy = sd_card_manager_NameStageBusy();
         /* #1124 r21 (:972): the operand was resolved against a directory that
          * must still be the current one, re-checked HERE, under the same
          * critical section that commits the name and the grant. Outside it the
          * check would be another stale fast path, which is the defect. */
         dirMoved = (gSdDirGeneration != dirGenAtStrip);
-        if (!benchOwnsTarget && !dirMoved) {
+        if (!benchOwnsTarget && !dirMoved && !nameBusy) {
             memcpy(pSDCardRuntimeConfig->file, pBuff, fileLen);
             pSDCardRuntimeConfig->file[fileLen] = '\0';
             /* #1366: a committed name is a chosen name -- including an
@@ -1548,6 +1554,12 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
             pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
         }
         taskEXIT_CRITICAL();
+        if (nameBusy) {
+            LOG_SD_BUSY("FILE");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         if (dirMoved) {
             /* log_budget: max=40 */
             LOG_E("[SD1124] scope dir moved during validation");
@@ -1571,9 +1583,20 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         /* #1124: no name given, so the authorisation still updates -- a bare
          * SD:FILE withdraws it (overwriteAsked is false unless this call
          * passed 1). Same critical section discipline as above. */
+        bool nameBusy;
         taskENTER_CRITICAL();
-        pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
+        /* #1629 review: re-checked under the committing section, as above. */
+        nameBusy = sd_card_manager_NameStageBusy();
+        if (!nameBusy) {
+            pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
+        }
         taskEXIT_CRITICAL();
+        if (nameBusy) {
+            LOG_SD_BUSY("FILE");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         LOG_D("SD:FILE - No filename provided, using existing: '%s'\r\n", pSDCardRuntimeConfig->file);
     }
 

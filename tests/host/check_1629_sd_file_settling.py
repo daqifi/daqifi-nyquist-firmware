@@ -20,21 +20,37 @@ from the .c), then runs:
     manifest open): refused;
   - every mode other than NONE, in every state: refused;
   - every state outside the four settle/idle ones, with no mode set: refused.
-Each behaviour mutant must fail a named case.
+Each behaviour mutant must fail a named case. (`sessionFileOpen` also carries
+"an OPEN_FILE pass is running", so the closing-session cases cover it.)
 
 WIRING (comment-stripped source):
   W1  SCPI_StorageSDLoggingSet gates on sd_card_manager_NameStageBusy() and no
       longer calls sd_card_manager_IsBusy();
   W2  sd_card_manager_NameStageBusy() reads the claim (gSdScpiClaim), the NULL
       settings guard, the mode, the process state and BOTH handles (file and
-      manifest), inside one critical section, and calls sd_NameStageBusy;
-  W3  sd_card_manager.h declares bool sd_card_manager_NameStageBusy(void).
+      manifest) and the OPEN_FILE-pass flag (gSdOpenFilePass), inside one
+      critical section, and calls sd_NameStageBusy;
+  W3  sd_card_manager.h declares bool sd_card_manager_NameStageBusy(void);
+  W4  (#1629 review) sd_card_manager_ProcessState() clears gSdOpenFilePass
+      before it dispatches, and the OPEN_FILE case sets it (inside a critical
+      section) before its first statement that builds a path;
+  W5  (#1629 review) the handler re-takes sd_card_manager_NameStageBusy()
+      inside the critical section that commits the name, and gates the commit
+      on it.
 --self-test also runs the wiring check on mutated sources, one per W item.
 
-What this does NOT prove: that nothing reads the staged name during the
-settle. That is argued in sd_NameStageBusy's comment (the manager reads
-`file` only on the WRITE path, and a closing session keeps its file open
-until UNMOUNT has finished with it). The board leg is daqifi-python-test-suite.
+Why W4: a teardown (STR:STOP, START's own timeout, an auto-stop, SD:ENAble
+mid-session) writes DEINIT from the SCPI task, which preempts the SD task. If
+that lands while an OPEN_FILE pass is still building its name -- a session's
+first open, or a rotation, so no file is open yet -- DEINIT with no mode and
+nothing open looks exactly like the SD:ENAble settle. Without the flag SD:FILE
+was accepted there and the preempted pass opened the NEW name.
+
+What this does NOT prove: that nothing else reads the staged name during the
+settle. That is argued in sd_NameStageBusy's comment: the SD task reads
+`file`, `fileIsDefault` and `overwriteExisting` in OPEN_FILE and through a
+session's open file, and both are refused. The board leg is
+daqifi-python-test-suite.
 
 Usage: check_1629_sd_file_settling.py | --self-test
 """
@@ -161,7 +177,8 @@ def wiring(scpi, mgr, hdr):
     need = ("gSdScpiClaim", "gpSDCardSettings == NULL", "gpSDCardSettings->mode",
             "gSDCardData.currentProcessState",
             "gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID",
-            "gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID", PURE + "(")
+            "gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID",
+            "gSdOpenFilePass", PURE + "(")
     if enter < 0 or leave < enter:
         bad.append("W2: %s has no critical section" % WRAP)
     else:
@@ -172,6 +189,27 @@ def wiring(scpi, mgr, hdr):
                            % (WRAP, n))
     if not re.search(r"\bbool\s+%s\s*\(\s*void\s*\)\s*;" % WRAP, strip_comments(hdr)):
         bad.append("W3: sd_card_manager.h does not declare %s(void)" % WRAP)
+    try:
+        ps = body_of(strip_comments(mgr), "sd_card_manager_ProcessState", SDMGR)
+    except Refused:
+        ps = ""
+    sw = ps.find("switch (gSDCardData.currentProcessState)")
+    clr = ps.find("gSdOpenFilePass = false;")
+    if sw < 0 or clr < 0 or clr > sw:
+        bad.append("W4: ProcessState does not clear gSdOpenFilePass before it dispatches")
+    case = ps.find("case SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE:")
+    first = ps.find("memset(gSDCardData.filePath", case) if case >= 0 else -1
+    seg = ps[case:first] if 0 <= case < first else ""
+    e2, x2 = seg.find("taskENTER_CRITICAL()"), seg.find("taskEXIT_CRITICAL()")
+    if not (0 <= e2 < x2 and "gSdOpenFilePass =" in seg[e2:x2]):
+        bad.append("W4: the OPEN_FILE case does not set gSdOpenFilePass in a "
+                   "critical section before it builds a path")
+    commit = h.find("memcpy(pSDCardRuntimeConfig->file")
+    e3 = h.rfind("taskENTER_CRITICAL()", 0, commit) if commit >= 0 else -1
+    seg3 = h[e3:commit] if e3 >= 0 else ""
+    if not (WRAP + "()" in seg3 and re.search(r"if\s*\([^)]*!\s*nameBusy", seg3)):
+        bad.append("W5: the name commit does not re-check %s() in its own "
+                   "critical section" % WRAP)
     return bad
 
 
@@ -182,6 +220,16 @@ WIRING_MUTANTS = (
      " ||\n                            gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID", "", "W2"),
     ("claim_not_read", "mgr", "busy = gSdScpiClaim || ", "busy = ", "W2"),
     ("not_declared", "hdr", "    bool sd_card_manager_NameStageBusy(void);\n", "", "W3"),
+    ("pass_flag_not_read", "mgr",
+     " ||\n                            gSdOpenFilePass);", ");", "W2"),
+    ("pass_flag_never_cleared", "mgr",
+     "    gSdOpenFilePass = false;\n    /* #800", "    /* #800", "W4"),
+    ("pass_flag_never_set", "mgr",
+     "            gSdOpenFilePass = (gSDCardData.currentProcessState ==\n"
+     "                               SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE);\n", "", "W4"),
+    ("commit_not_rechecked", "scpi",
+     "        nameBusy = sd_card_manager_NameStageBusy();\n        /* #1124 r21",
+     "        nameBusy = false;\n        /* #1124 r21", "W5"),
 )
 
 
