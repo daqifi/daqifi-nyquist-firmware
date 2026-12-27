@@ -32,8 +32,9 @@ WIRING (comment-stripped source):
       critical section, and calls sd_NameStageBusy;
   W3  sd_card_manager.h declares bool sd_card_manager_NameStageBusy(void);
   W4  (#1629 review) sd_card_manager_ProcessState() clears gSdOpenFilePass
-      before it dispatches, and the OPEN_FILE case sets it (inside a critical
-      section) before its first statement that builds a path;
+      as its last statement and has no return that could skip it, and the
+      OPEN_FILE case sets it (inside a critical section) before its first
+      statement that builds a path;
   W5  (#1629 review) the handler re-takes sd_card_manager_NameStageBusy()
       inside the critical section that commits the name, and gates the commit
       on it.
@@ -194,9 +195,12 @@ def wiring(scpi, mgr, hdr):
     except Refused:
         ps = ""
     sw = ps.find("switch (gSDCardData.currentProcessState)")
-    clr = ps.find("gSdOpenFilePass = false;")
-    if sw < 0 or clr < 0 or clr > sw:
-        bad.append("W4: ProcessState does not clear gSdOpenFilePass before it dispatches")
+    last = ps.rstrip()[:-1].rstrip()   # the body without its closing brace
+    if sw < 0 or not last.endswith("gSdOpenFilePass = false;"):
+        bad.append("W4: ProcessState does not clear gSdOpenFilePass as its last "
+                   "statement (a park after an OPEN_FILE exit would keep it set)")
+    if re.search(r"\breturn\b", ps):
+        bad.append("W4: ProcessState has a return, which can skip the clear")
     case = ps.find("case SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE:")
     first = ps.find("memset(gSDCardData.filePath", case) if case >= 0 else -1
     seg = ps[case:first] if 0 <= case < first else ""
@@ -223,7 +227,12 @@ WIRING_MUTANTS = (
     ("pass_flag_not_read", "mgr",
      " ||\n                            gSdOpenFilePass);", ");", "W2"),
     ("pass_flag_never_cleared", "mgr",
-     "    gSdOpenFilePass = false;\n    /* #800", "    /* #800", "W4"),
+     "    gSdOpenFilePass = false;\n}\n", "}\n", "W4"),
+    ("pass_clear_not_last", "mgr",
+     "    gSdOpenFilePass = false;\n}\n", "    gSdOpenFilePass = false;\n    gSdRotating = gSdRotating;\n}\n", "W4"),
+    ("pass_returns_early", "mgr",
+     "        default:\n            break;\n    }\n    /* #1629 review: the pass",
+     "        default:\n            return;\n    }\n    /* #1629 review: the pass", "W4"),
     ("pass_flag_never_set", "mgr",
      "            gSdOpenFilePass = (gSDCardData.currentProcessState ==\n"
      "                               SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE);\n", "", "W4"),

@@ -456,10 +456,12 @@ static volatile bool gSdRotating = false;
  * very state SD:FILE accepts as "settling". So SD:FILE also refuses while
  * this is set. Set at the case's entry, under a critical section that
  * re-checks the state (a DEINIT written between the dispatch and the set
- * ends the pass instead); cleared at the start of the next pass, so however
- * this pass leaves, the flag stays up until the SD task runs again -- the
- * window a preempting teardown lands in. Single writer (the SD task); read inside
- * sd_card_manager_NameStageBusy's critical section. */
+ * ends the pass instead); cleared as ProcessState returns -- the switch is its
+ * last statement and no case returns, so every exit of the pass drops it, and
+ * nothing after that reads the name. The flag is up for exactly the stretch a
+ * preempting teardown can land in, and never across a park (SUSPENDED or
+ * WAIT_POWER_UP) that skips ProcessState. Single writer (the SD task); read
+ * inside sd_card_manager_NameStageBusy's critical section. */
 static volatile bool gSdOpenFilePass = false;
 
 /* #1336: how the most recent SESSION ended, for SD:BENCHmark? to report how
@@ -5145,8 +5147,6 @@ void sd_card_manager_GetSessionFree(int64_t *freeBytes, int64_t *ageMs) {
 }
 
 void sd_card_manager_ProcessState() {
-    /* #1629 review: the previous pass has returned. */
-    gSdOpenFilePass = false;
     /* #800: honour a teardown that raced a state store, before dispatching. */
     if (gSdTeardownRequested) {
         gSdTeardownRequested = false;
@@ -8801,6 +8801,11 @@ void sd_card_manager_ProcessState() {
         default:
             break;
     }
+    /* #1629 review: the pass is over, so nothing reads the staged name now.
+     * Cleared here, not at the next pass's start: an OPEN_FILE exit to IDLE
+     * followed by a park would otherwise hold SD:FILE refused until resume.
+     * Keep this the last statement -- a return added above would skip it. */
+    gSdOpenFilePass = false;
 }
 
 void sd_card_manager_SetWriteBuffer(uint8_t* buf, uint32_t size) {
