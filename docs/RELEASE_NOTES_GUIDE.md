@@ -289,6 +289,7 @@ Filter `mergedAt` by the previous release date.
 
 Bench characterization numbers come from **`docs/STREAMING_AND_ADC.md`** — search for
 `Session 22`, `Session 23`, `Session 24` tables and quote conservatively.
+WiFi and SD figures in those tables: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 Never invent numbers. If the PR body has a measurement, cite it (e.g.
 "PR #335: USB CSV 16ch CV at 10 kHz: 9.44% → 0.5%, p-p 326 µs → 8.8
 µs"). If no measurement is documented, write "see PR #N for details" and

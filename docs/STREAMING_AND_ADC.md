@@ -86,6 +86,8 @@ Best wire rate observed: **USB CSV 5T1+11T2 OBD=OFF @ 7 kHz → 1,798 KB/s**.
 
 **SD** (400 s endurance soak, interface=2, post-format clean card):
 
+> WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
+
 > **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
 
 | Config | PB Hz | CSV Hz |
@@ -107,7 +109,7 @@ Best wire rate observed: **USB CSV 5T1+11T2 OBD=OFF @ 7 kHz → 1,798 KB/s**.
 
 **Why Session 24's USB cells read lower than Session 22's:** methodology, not regression — 400 s endurance + iterative haircut converges several kHz below a 10 s burst ceiling. Earlier session-by-session deltas (Sessions 18–23: jitter elimination via the #335 idle-gate, T1/T2 parity #313, SD PB recovery #312/#314, per-PR throughput-safety checks for #354/#356) are recorded in `daqifi-python-test-suite` `benchmarks/CHANGELOG.md` and the project memory files — consult those for history rather than this document.
 
-> **⚠️ Caveat post-#541 (v3.6.0):** the T1 rows in these tables (and any pre-#541 measurement) were captured while T1 *values* froze above ~4.6 kHz — throughput numbers stand, but the streams carried stale data. The enforced caps were re-validated at-cap on the new read path (2026-06-12: USB 28/28, WiFi 18/18 cells, 120 s soaks, zero loss).
+> **⚠️ Caveat post-#541 (v3.6.0):** the T1 rows in these tables (and any pre-#541 measurement) were captured while T1 *values* froze above ~4.6 kHz — throughput numbers stand, but the streams carried stale data. The enforced caps were re-validated at-cap on the new read path (2026-06-12: USB 28/28, WiFi 18/18 cells, 120 s soaks, zero loss). WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 
 ### Voltage Output Precision
 
@@ -507,14 +509,16 @@ reading aid.
 |---|--:|--:|--:|--:|
 | USB PB | 15000 | 12000 | 9000 | 7000 |
 | USB CSV | 15000 | 6000 | 6000 | 2000 |
-| WiFi PB¹ | 5175 | 4000 | ~3600 | — |
-| WiFi CSV¹ | 4675 | 2857 | 2000 | 1250 |
-| SD PB | 9000 | 7500 | 6000 | 5000 |
-| SD CSV | 7500 | 2500 | 3000 | 1500 |
-| USB+SD PB | 8000 | 6000 | 5250 | 3000 |
-| USB+SD CSV | 8000 | 3000 | 1500 | 1000 |
+| WiFi PB¹ ² | 5175 | 4000 | ~3600 | — |
+| WiFi CSV¹ ² | 4675 | 2857 | 2000 | 1250 |
+| SD PB² | 9000 | 7500 | 6000 | 5000 |
+| SD CSV² | 7500 | 2500 | 3000 | 1500 |
+| USB+SD PB² | 8000 | 6000 | 5250 | 3000 |
+| USB+SD CSV² | 8000 | 3000 | 1500 | 1000 |
 
-¹ WiFi basis = the 2026-06-11 honest-scan walk-down soaks (#540), **not** the original #524 sweep — every earlier WiFi basis was inflated ~1.5× by the #537 scan-skip bug (device did less work per tick) and, before #371, by silent uncounted drops. WiFi caps are worst-night-observed by policy (link varies ~1.5× night-to-night); AIMD (#523, parked) is the long-term answer. All WiFi/USB caps re-validated 120 s at-cap on the v3.6.0 read path (46/46 cells, zero loss), and ceiling probes (2026-06-12) measured the remaining transport-fit headroom: USB T1-only +13–29%, WiFi +25–35% (good-night), SD +6–20% — see `benchmarks/541_adc_read_path/SILICON_ANCHORS.md`.
+¹ WiFi basis = the 2026-06-11 honest-scan walk-down soaks (#540), **not** the original #524 sweep — every earlier WiFi basis was inflated ~1.5× by the #537 scan-skip bug (device did less work per tick) and, before #371, by silent uncounted drops. WiFi caps are worst-night-observed by policy (link varies ~1.5× night-to-night); AIMD (#523, parked) is the long-term answer. All WiFi/USB caps re-validated 120 s at-cap on the v3.6.0 read path (46/46 cells, zero loss), and ceiling probes (2026-06-12) measured the remaining transport-fit headroom: USB T1-only +13–29%, WiFi +25–35% (good-night), SD +6–20% — see `benchmarks/541_adc_read_path/SILICON_ANCHORS.md`. WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
+
+² WiFi and SD figures in this table: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 
 **ADC cost (synthetic PAT3 fullscale vs real PAT0), representative:** USB PB 1ch 25000→15000 (−40%), 16ch 10000→7000 (−30%); SD PB 1ch 12000→9000 (−25%). Below the transport ceiling the ADC is ~free; above it, ADC ISR/EOS load (pri-9 EOS-task wakeups preempting the pri-6 encoder) competes with the encoder.
 
@@ -606,7 +610,7 @@ SYSTem:STORage:SD:BENCHmark <size_kb>,<pattern>  # Run (e.g., 1024,0)
 SYSTem:STORage:SD:BENCHmark?                      # Query results: bytes,ms,bps
 ```
 
-For current measured ceilings, use the **fit-basis table** in "Streaming Frequency Capping" above (the normative zero-loss subset the enforced caps derive from) and the Session-24 soak tables in "ADC Architecture" — older synthetic-pattern snapshots have been retired from this file.
+For measured ceilings, see the **fit-basis table** in "Streaming Frequency Capping" above (the subset the enforced caps derive from) and the Session-24 soak tables in "ADC Architecture"; mind footnote ² there and the SD note above the Session-24 SD table, which say which rows not to quote — older synthetic-pattern snapshots have been retired from this file.
 
 **WiFi characterization — lessons that survive (the Session-23 table itself was retracted):**
 

@@ -4,6 +4,12 @@
 at v3.6.0 (#541 read‑path / scan‑bound release) and are **unchanged through v3.6.1
 and v3.6.2** — neither touched the cap math.
 **Last updated:** 2026‑06‑29.
+
+**Note (2026‑12‑26): do not quote the WiFi, MicroSD or USB + SD figures.** This note overrides any "validated" or "zero‑loss" wording elsewhere in this document; nothing it covers is an instruction to publish. Measurements on current firmware will replace these figures. Until this note is lifted, every zero‑loss statement in this document, including the headline, the differentiator and the methodology footnote, applies to USB only.
+- **WiFi ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)):** the figures did not hold up in longer runs. On released v3.10.0, Protocol Buffers 16 ch at 3,021 Hz lost 1,608 samples in a 30‑minute run; CSV and JSON cells also lost samples on unreleased firmware.
+- **MicroSD:** the 2026‑06‑29 walk‑down read its loss counters during the stream, about 3 s before `SYSTem:STReam:STOP`, so a loss in the last seconds or while the file closed would not be counted ([daqifi-python-test-suite#1109](https://github.com/daqifi/daqifi-python-test-suite/issues/1109); the harness is fixed by [daqifi-python-test-suite#1214](https://github.com/daqifi/daqifi-python-test-suite/pull/1214)). To be re‑measured with the fixed harness.
+- **USB + SD:** these two rows come from an earlier sweep (2026‑06‑03 to 06‑05, #524, on a development build before v3.5.0). Its harness read the loss counters shortly after STOP without confirming that the SD file had finished closing, so whether a loss went uncounted is not known. Re‑measuring it needs [daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231), which adds the close check on the USB + SD path.
+
 **Maintainer note:** this doc is the canonical source the web agent uses to update
 <https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced,
 zero‑loss cap** — the rate a customer can actually set via `SYST:STR:START` and
@@ -34,15 +40,17 @@ Config per cell: 1 ch = 1×T1 · 5 ch = 5×T1 · 10 ch = 5T1+5T2 · 16 ch = 5T1+
 Aggregate = channels × per‑channel rate.
 
 > **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. Numbers measured at 4 decimals will replace them with the next release. The Protocol Buffers rows are binary and not affected.
+>
+> Since [#1748](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1748) (2026‑12‑26), above 4 decimals the firmware lowers the transport term of the CSV and JSON caps, in proportion to the longer rows, so the cap drops wherever the transport term binds. `CONF:CAP:JSON?` lists the terms the cap is the minimum of (`streaming.cap_terms`), which shows the one that binds for the current configuration. At the default of 4 nothing changes.
 
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
 | **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **5,000 (80,000 S/s)** | ✅ validated |
 | **USB** | CSV | 15,000 | 5,666 | 3,090 | 2,000 (≈494 KB/s wire) | ✅ validated |
-| **MicroSD** | Protocol Buffers | **9,000** | 7,500 | 4,500 | **3,750 (60,000 S/s)** | ✅ validated ³ |
-| **MicroSD** | CSV | 7,500 | 2,470 | 1,900 | 1,500 | ✅ validated ³ |
-| **WiFi** (typical AP)¹ | Protocol Buffers | 5,175 | 3,971 | 3,475 | 3,021 (48,336 S/s) | ✅ validated ⁴ |
-| **WiFi** (typical AP)¹ | CSV | 4,675 | 2,857 | 1,666 | 1,111 | ✅ validated ⁴ |
+| **MicroSD** | Protocol Buffers | **9,000** | 7,500 | 4,500 | **3,750 (60,000 S/s)** | ⚠️ do not quote ³ |
+| **MicroSD** | CSV | 7,500 | 2,470 | 1,900 | 1,500 | ⚠️ do not quote ³ |
+| **WiFi** (typical AP)¹ | Protocol Buffers | 5,175 | 3,971 | 3,475 | 3,021 (48,336 S/s) | ⚠️ do not quote ⁴ |
+| **WiFi** (typical AP)¹ | CSV | 4,675 | 2,857 | 1,666 | 1,111 | ⚠️ do not quote ⁴ |
 | **USB + SD** | Protocol Buffers | 8,000 | 6,000 | 5,250 | 3,000 | ⏳ provisional |
 | **USB + SD** | CSV | 8,000 | 3,000 | 1,500 | 1,000 | ⏳ provisional |
 
@@ -89,7 +97,7 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 ## Methodology footnote (the skeptic's version — include near the spec table)
 
 > Rates are firmware‑*enforced* zero‑loss caps on Nyquist‑1 firmware **v3.6.2**,
-> measured at‑cap with 120 s+ soaks (USB cells validated 2026‑06‑12 on the v3.6.0
+> measured at‑cap (USB cells validated 2026‑06‑12 with 120 s+ soaks on the v3.6.0
 > read path — every cell PASS, zero bytes lost). "Per‑channel rate" is
 > samples/second/channel (Hz); "aggregate" = channels × per‑channel rate. Each figure
 > is specific to the stated **interface**, **encoding** (Protocol Buffers vs CSV —
@@ -111,13 +119,13 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 - Before: "USB streaming: 144ksps · PB 16ch @ 9 kHz (5T1+11T2)"
 - After: **"USB streaming: up to 80 kS/s — Protocol Buffers, 16 ch @ 5 kHz (5T1+11T2), zero‑loss enforced cap."**
 
-**MicroSD logging line** — *validated, correct down:*
+**MicroSD logging line** — *on hold:*
 - Before: "MicroSD logging: 64ksps · PB 16ch @ 4 kHz (5T1+11T2)"
-- After (validated): **"MicroSD logging: up to 60 kS/s — Protocol Buffers, 16 ch @ 3.75 kHz, zero‑loss."** (v3.6.2 walk‑down‑validated 2026‑06‑29; the prior 4 kHz/64 kS/s was above the zero‑loss rate. SD cap derate tracked in #574.)
+- After: **on hold (2026‑12‑26)** — do not publish a MicroSD figure; see the dated note at the top. The current 64 kS/s line is above even the June walk‑down and should come down.
 
-**WiFi streaming line** — *validated, add qualifier:*
+**WiFi streaming line** — *on hold:*
 - Before: "WiFi streaming: 22ksps · PB 11×T2 @ 2 kHz"
-- After: **"WiFi streaming: up to ~48 kS/s — Protocol Buffers, 16 ch @ 3 kHz (5T1+11T2); typical 2.4 GHz AP, link‑dependent."** (v3.6.2 good‑night‑validated 2026‑06‑29; 1 ch reaches 5.2 kHz. WiFi rates vary ~1.5× night‑to‑night — always publish with the link‑dependent qualifier.)
+- After: **on hold (2026‑12‑26)** — do not publish a new WiFi figure; see the dated note at the top.
 
 **No change (all verify):** "12‑bit · 4,096 levels", "16 analog inputs (0–5 V)",
 "16 digital I/O", "802.11n WiFi (AP + Station)", "USB 2.0", "4000 mAh".
@@ -145,8 +153,8 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 ## Validation status & pending work
 
 - **USB (PB + CSV, all channel counts):** ✅ validated — `benchmarks/541_adc_read_path/atcap_20260612_085210.csv` (v3.6.0, zero‑loss, unchanged v3.6.2).
-- **MicroSD:** ✅ validated 2026‑06‑29 — `benchmarks/atcap_20260629_181627.csv` (v3.6.2 + #573, full‑matrix 60 s walk‑down zero‑loss soak, no wedge). 10 ch / 16 ch PB corrected **down** from the provisional (firmware SD cap over‑set there — zero‑loss rate published; derate tracked in #574).
-- **WiFi:** ✅ validated 2026‑06‑29 — `benchmarks/atcap_20260629_192641.csv` (v3.6.2 + #573, fresh‑device full‑matrix 60 s walk‑down, **all headline cells PASS at the enforced cap, zero WiFi drops**; good‑night link — keep the link‑dependent qualifier). The first attempt failed on a heap‑degraded post‑SD‑soak device (#576); a reboot to clean state fixed it.
+- **MicroSD:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_181627.csv` (v3.6.2 + #573, 60 s steps). 10 ch / 16 ch PB had come in **below** the provisional (SD cap over‑set there; derate tracked in #574).
+- **WiFi:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_192641.csv` (v3.6.2 + #573, 60 s walk‑down).
 - **USB+SD:** ⏳ provisional — not yet re‑validated on v3.6.2 (lower priority unless headlined).
 - The real path to **higher** published numbers: the #557 cap‑headroom review (the conservative #541 event/EOS‑rate caps were retained pending review; the #525 bug they guarded is fixed in v3.6.1 — the 16‑ch USB hardware sustained 11 kHz in soak vs the 5 kHz enforced cap). Re‑validate at‑cap, then raise the caps, then market the higher figures. Tracked separately from this spec.
 
@@ -155,3 +163,4 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 - `daqifi-python-test-suite/benchmarks/541_adc_read_path/SILICON_ANCHORS.md`
 - `daqifi-python-test-suite/benchmarks/524_streaming_characterization/SPEC_TABLES.md`
 - `docs/STREAMING_AND_ADC.md` → "Streaming Frequency Capping" (fit basis) + "ADC Architecture › Characterization results" (Session‑24 soaks)
+- Caveats on these sources: see the dated note at the top.
