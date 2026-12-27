@@ -1,8 +1,9 @@
 # DAQiFi Nyquist‑1 — Streaming Throughput Spec (source of truth for marketing)
 
-**Firmware basis:** v3.6.2 (current shipping). The enforced streaming caps were set
-at v3.6.0 (#541 read‑path / scan‑bound release) and are **unchanged through v3.6.1
-and v3.6.2** — neither touched the cap math. ⚠️ **Not so:** v3.6.2 introduced the freeze‑aware NQ1 caps (#563), and later releases moved the caps again ([#1617](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1617)). See the 2026‑12‑27 note below.
+**Firmware basis:** the caps in this spec are the ones the firmware source enforces on main as of 2026‑12‑27
+(after v3.10.0, the current release); each validation run names its own firmware version. The caps have moved
+since v3.6.0: v3.6.2 introduced the freeze‑aware NQ1 caps (#563), and later releases moved them again
+([#1617](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1617)). See the 2026‑12‑27 note below.
 **Last updated:** 2026‑12‑27 (USB caps checked against the firmware source).
 
 **Note (2026‑12‑26): do not quote the WiFi, MicroSD or USB + SD figures.** This note overrides any "validated" or "zero‑loss" wording elsewhere in this document; nothing it covers is an instruction to publish. Measurements on current firmware will replace these figures. Until this note is lifted, every zero‑loss statement in this document, including the headline, the differentiator and the methodology footnote, applies to USB only.
@@ -79,16 +80,16 @@ good‑link headroom). The 16‑ch PB cell (3,021 Hz) supersedes the inflated v3
 because the firmware SD cap is over‑set there** (10 ch PB enforced 5,198 → zero‑loss
 4,550; the prior 6,000/5,000 dropped samples) — the table publishes the **zero‑loss
 rate**, not the over‑set cap. The cap derate is tracked in **#574**.
-⁵ **Today's enforced cap, not the validated rate.** 5,000 Hz (validated 2026‑06‑12 on v3.6.0) has been refused since v3.6.2; see the 2026‑12‑27 note at the top. 4,921 Hz has not been re‑validated at cap. That claim needs either one run with every input above about 77 mV, or two runs: one with real ADC values and one with test pattern 3 (see the note at the top). Do not quote 78,736 S/s as zero‑loss until it exists.
+⁵ **Today's enforced cap, not the validated rate.** 5,000 Hz (validated 2026‑06‑12 on v3.6.0) has been refused since v3.6.2; see the 2026‑12‑27 note at the top. For 4,921 Hz the real‑ADC run exists: 30 minutes on v3.10.0, December 2026, zero loss (8,858,088 sets at 24.94 B each, so every input read near zero). The test‑pattern‑3 run at 4,921 Hz is still missing, and so is the alternative, one run with every input above about 77 mV (see the note at the top). Do not quote 78,736 S/s as zero‑loss until one of them exists.
 
-⁶ The 2026‑06‑12 Protocol Buffers runs recorded no input level, so they count as the real‑ADC run of the two‑run form at those rates; the test‑pattern‑3 run is still pending. CSV at precision 4 does not depend on the value, so the CSV cells and the 15 kHz single‑channel figure stand on their own.
+⁶ The 2026‑06‑12 Protocol Buffers runs recorded no input level, so they count as the real‑ADC run of the two‑run form at those rates; the test‑pattern‑3 run is still pending. 30‑minute real‑ADC runs on v3.10.0 (December 2026, zero loss, inputs near zero) also passed at 15,798, 12,998 and 7,407 Hz for 1, 5 and 10 channels, above the rates in the table; they have no test‑pattern‑3 run either. CSV at precision 4 does not depend on the value, so the CSV cells and the 15 kHz single‑channel figure stand on their own.
 
 ---
 
 ## Headline numbers (defensible today — USB, validated)
 
 - **Per channel:** **up to 15 kHz/channel** (USB, 1 channel, zero‑loss).
-- **Aggregate:** ⏳ **not quotable yet.** Today's enforced cap is 78,736 samples/s (USB, Protocol Buffers, 16 channels @ 4,921 Hz), but it has not been re‑validated at cap (footnote ⁵).
+- **Aggregate:** ⏳ **not quotable yet.** Today's enforced cap is 78,736 samples/s (USB, Protocol Buffers, 16 channels @ 4,921 Hz), and only half of its zero‑loss proof exists: the real‑ADC run, not the test‑pattern‑3 run (footnote ⁵).
 - **Wire rate:** **≈0.5 MB/s** CSV straight off USB (16 ch @ 2 kHz, `pc_kbps` ≈ 494). Its voltage precision was not recorded; see the note above the caps table ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).
 
 ### Headline copy options (use only these — all V)
@@ -165,7 +166,7 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 ## Validation status & pending work
 
 - **USB CSV (all channel counts) and USB Protocol Buffers at 1/5/10 channels:** ✅ validated — `benchmarks/541_adc_read_path/atcap_20260612_085210.csv` (v3.6.0, zero‑loss, unchanged v3.6.2). The Protocol Buffers runs recorded no input level (footnote ⁶).
-- **USB Protocol Buffers, 16 channels:** ⏳ today's 4,921 Hz cap not re‑validated (footnote ⁵).
+- **USB Protocol Buffers, 16 channels:** ⏳ today's 4,921 Hz cap: real‑ADC run clean (30 min, v3.10.0); test‑pattern‑3 run missing (footnote ⁵).
 - **MicroSD:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_181627.csv` (v3.6.2 + #573, 60 s steps). 10 ch / 16 ch PB had come in **below** the provisional (SD cap over‑set there; derate tracked in #574).
 - **WiFi:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_192641.csv` (v3.6.2 + #573, 60 s walk‑down).
 - **USB+SD:** ⏳ provisional — not yet re‑validated on v3.6.2 (lower priority unless headlined).
