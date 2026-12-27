@@ -217,8 +217,9 @@ scpi_result_t SCPI_LANPowerGet(scpi_t * context) {
  * SYST:COMM:LAN:POWer 1  -> bring the WINC back up (re-init).
  *
  * Distinct from SYST:POWer:STATe, which standbys the *whole* device.
- * Distinct from SYST:COMM:LAN:ENAbled, which only toggles the runtime
- * enable flag and leaves the chip powered/idle.
+ * Distinct from SYST:COMM:LAN:ENAbled 0 + APPLY, which stops a running AP
+ * or STA (#945) but leaves the chip powered and idle; ENAbled alone only
+ * stages the runtime flag, which the next APPLY or the first power-up uses.
  *
  * The deep-power-down teardown is queued via wifi_manager_PowerOff and
  * completed by app_WifiTask; PowerOn re-inits asynchronously (~1-2 s).
