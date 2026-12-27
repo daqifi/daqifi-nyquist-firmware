@@ -19,8 +19,8 @@ since v3.6.0: v3.6.2 introduced the freeze‑aware NQ1 caps (#563), and later re
 
 **Maintainer note:** this doc is the canonical source the web agent uses to update
 <https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced
-cap** — the rate a customer can actually set via `SYST:STR:START`. It is a proven
-zero‑loss rate only where its row is marked ✅; a ⏳ cell is not proven yet and is not
+cap** — the rate a customer can actually set via `SYST:STR:START`. It may be quoted
+only where its row is marked ✅ (the legend under the table says what ✅ checked); a ⏳ cell is not proven yet and is not
 to be published as zero‑loss (footnotes ⁵ and ⁶). Burst / NOCAP / soak‑ceiling numbers are deliberately
 excluded (the device **rejects** them with SCPI `‑222`).
 
