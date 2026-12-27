@@ -338,6 +338,7 @@ static volatile uint32_t gWincInitFaultResets;  // since boot / STATS:CLEar
 static bool MaybeResetWincForInitFault(void);
 static void WincInitFaultEpisodeEndLocked(void);
 static bool StandbyReinitRequestLocked(bool userEnabled);
+static void ColdInitAdoptRuntimeSettings(wifi_manager_settings_t *pLive);
 
 // #881: outcome of arming a hard reset; see HardResetImpl().
 typedef enum {
@@ -1484,6 +1485,30 @@ static bool SendEvent(wifi_manager_event_t event) {
     return false;
 }
 
+// The REINIT !isEnabled branch's forced disconnect and its #1060 record,
+// lifted so a host test runs it. #945: since a disable stop closes the driver
+// (DEINIT), a later burst can run this branch on DRV_HANDLE_INVALID: no
+// association, so nothing to disconnect, nothing outstanding, no LOG_E.
+static void DisableBssDisconnect(stateMachineInst_t * const pInstance) {
+    const WDRV_WINC_STATUS discStatus = (DRV_HANDLE_INVALID == pInstance->wdrvHandle)
+            ? WDRV_WINC_STATUS_OK : WDRV_WINC_BSSDisconnect(pInstance->wdrvHandle);
+    const bool reachedChip =
+        ((WDRV_WINC_STATUS_OK == discStatus) ||
+         (WDRV_WINC_STATUS_REQUEST_ERROR == discStatus));
+    taskENTER_CRITICAL();
+    if (reachedChip) {
+        ResetEventFlag(&pInstance->eventFlags,
+                       WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    } else {
+        SetEventFlag(&pInstance->eventFlags,
+                     WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    }
+    taskEXIT_CRITICAL();
+    if (!reachedChip) {
+        LOG_E("WiFi: BSS disconnect failed on disable (status=%d)", (int)discStatus);
+    }
+}
+
 static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * const pInstance, uint16_t event) {
     wifi_manager_stateMachineReturnStatus_t returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
     switch (event) {
@@ -1790,8 +1815,8 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 }
             }
             // #1602 (fw#1605 final gate): WiFi was disabled while this init
-            // ran -- ENAbled 0 + APPLY, which queues no REINIT, or a reset
-            // armed meanwhile. Starting the AP or STA now would bring the radio
+            // ran -- ENAbled 0 + APPLY (its #945 DEINIT runs after this), or a
+            // reset armed meanwhile. Starting the AP or STA now would bring the radio
             // up against that request, and nothing would stop it. Leave the
             // driver initialised and the radio unstarted; the next INIT (a
             // deferred one, PowerOn(), or an enabled APPLY's REINIT) starts it.
@@ -1984,11 +2009,11 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
             }
             // #1602 (fw#1605 re-gate): the check above runs before the start,
             // and an ENAbled 0 + APPLY can land while the start runs (the AP
-            // path sleeps 100 ms before APStart). That APPLY queues no REINIT,
-            // so nothing would stop the radio. Re-check now that it is
-            // started and queue the REINIT the disable did not: its
-            // !isEnabled branch stops the AP or the STA. A disable after this
-            // check meets a running radio, the same as on the base.
+            // path sleeps 100 ms before APStart). Re-check now that it is
+            // started and queue a REINIT: its !isEnabled branch stops the AP
+            // or the STA. Since #945 that APPLY also queues a DEINIT (ahead of
+            // this REINIT, whose transition then flushes it), so this is a
+            // second witness, as is the DEINIT for a disable after this check.
             if (!pInstance->pWifiSettings->isEnabled) {
                 LOG_I("WiFi: disabled while it started - stopping it");
                 SendEvent(WIFI_MANAGER_EVENT_REINIT);
@@ -2297,7 +2322,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
                 ArmApplyTeardownDeadline();  // #423: demote the impending async disconnect callback
-                {
+                {   // the disconnect itself: DisableBssDisconnect (#945 lift)
                     // Log unexpected return values (Qodo /improve pass 5
                     // importance 6).  REQUEST_ERROR is the harmless
                     // "isConnected already false" case; OK is success.
@@ -2327,22 +2352,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                      * same reason and in the same shape -- see the
                      * TEARDOWN_PENDING consumer for why the fresh-init arm
                      * cannot clear a stuck isConnected by itself. */
-                    const WDRV_WINC_STATUS discStatus = WDRV_WINC_BSSDisconnect(pInstance->wdrvHandle);
-                    const bool reachedChip =
-                        ((WDRV_WINC_STATUS_OK == discStatus) ||
-                         (WDRV_WINC_STATUS_REQUEST_ERROR == discStatus));
-                    taskENTER_CRITICAL();
-                    if (reachedChip) {
-                        ResetEventFlag(&pInstance->eventFlags,
-                                       WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
-                    } else {
-                        SetEventFlag(&pInstance->eventFlags,
-                                     WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
-                    }
-                    taskEXIT_CRITICAL();
-                    if (!reachedChip) {
-                        LOG_E("WiFi: BSS disconnect failed on disable (status=%d)", (int)discStatus);
-                    }
+                    DisableBssDisconnect(pInstance);
                 }
                 // #517: invalidate synchronously here, not just via the async
                 // StaEventCallback — BSSDisconnect's disconnect callback can
@@ -3230,6 +3240,23 @@ void wifi_manager_BootInit(void) {
     memset((void *) gLastBssid, 0, sizeof(gLastBssid));
 }
 
+// #656/#1764: the standby->powered re-init, lifted out of wifi_manager_Init.
+// Adopts the whole runtime copy (MAC kept) and takes the bring-up request in
+// ONE critical section: adopted first, a preempting ProcessState pump could
+// see isEnabled 1 before StandbyReinitRequestLocked cancels the deferred INIT
+// and clears the deep-power-down latch. -> true: the caller queues INIT.
+static bool StandbyReinitAdoptAndRequest(void) {
+    wifi_manager_settings_t *pRtWifi =
+            BoardRunTimeConfig_Get(BOARDRUNTIME_WIFI_SETTINGS);
+    bool userEnabled = (pRtWifi != NULL && pRtWifi->isEnabled);
+    bool bringUp;
+    taskENTER_CRITICAL();   // ColdInitAdoptRuntimeSettings' nests inside
+    ColdInitAdoptRuntimeSettings(gStateMachineContext.pWifiSettings);
+    bringUp = StandbyReinitRequestLocked(userEnabled);
+    taskEXIT_CRITICAL();
+    return bringUp;
+}
+
 bool wifi_manager_Init(wifi_manager_settings_t * pSettings) {
 
     // Init order matters: mutex first (so ProcessState calls before queue
@@ -3263,23 +3290,27 @@ bool wifi_manager_Init(wifi_manager_settings_t * pSettings) {
          * "user wants WiFi" bit is the runtime-config copy — written by the
          * ENAbled setter / NVM boot-load, untouched by Deinit.  Only re-arm and
          * drive the FSM back through INIT when WiFi is actually enabled; a
-         * user-disabled device then stays quiet across the power cycle, matching
-         * the cold-boot ENTRY gate (line ~1018).  Cancel any pending
-         * deferred-INIT regardless (matches the existing teardown semantics). */
-        wifi_manager_settings_t *pRtWifi =
-                BoardRunTimeConfig_Get(BOARDRUNTIME_WIFI_SETTINGS);
-        bool userEnabled = (pRtWifi != NULL && pRtWifi->isEnabled);
-        // #29: no power-save seed here either — the policy reads the runtime
-        // copy directly, so a standby->powered re-init already preserves it.
-        bool bringUp;
-        taskENTER_CRITICAL();
-        bringUp = StandbyReinitRequestLocked(userEnabled);
-        taskEXIT_CRITICAL();
-        if (bringUp) {
+         * user-disabled device then stays quiet across the power cycle.  Cancel
+         * any pending deferred-INIT regardless (matches the existing teardown
+         * semantics).
+         * #1764: this re-init now adopts the WHOLE runtime copy, as the cold
+         * path below does, not only the enable bit: a SECurity/PASs/SSID/
+         * NETType staged in standby is what comes up, never the old applied
+         * values (an open AP where WPA was set). The MAC is kept; INIT
+         * re-derives the default-name suffix from it. An earlier revision of
+         * this note said the cold path matched "the cold-boot ENTRY gate",
+         * but that gate read the state-machine copy, which an ENAbled 0 +
+         * SAVE in standby never reaches, and the first power-up started WiFi
+         * anyway (bench, #945). See ColdInitAdoptRuntimeSettings.
+         * #29: no power-save seed here either -- the policy reads the runtime
+         * copy directly, so a standby->powered re-init already preserves it. */
+        if (StandbyReinitAdoptAndRequest()) {
             SendEvent(WIFI_MANAGER_EVENT_INIT);
         }
         return true;
     }
+    // #945: before ENTRY decides from this copy whether to queue INIT.
+    ColdInitAdoptRuntimeSettings(pSettings);
     if (pSettings != NULL) {
         gStateMachineContext.pWifiSettings = pSettings;
     }
@@ -3729,19 +3760,15 @@ int wifi_manager_GetPowerSaveMode(void) {
     return (int)gAppliedPsMode;
 }
 
-bool wifi_manager_Deinit() {
-    if (gStateMachineContext.pWifiSettings == NULL) return false;
-    // Tear down iperf2 sockets before the WINC GPIO toggle — otherwise
-    // the dedicated Iperf2 task could call send() against an
-    // already-deinitialized chip and wedge the HIF queue.
-    Iperf2_Stop();
+// Deinit's state changes, less iperf2 and isEnabled. #945: the disable stop
+// calls this once its DEINIT is queued, so nothing in it may block.
+static void DeinitCommit(void) {
     // Cancel any pending deferred-INIT and clear isEnabled atomically —
     // without the critical section, a higher-priority caller of Deinit
     // could race ProcessState's deferred-INIT branch and end up with
     // isEnabled=1 even though the user requested Deinit.
     taskENTER_CRITICAL();
     gWifiReinitDeadlineTick = 0;
-    gStateMachineContext.pWifiSettings->isEnabled = 0;
     // #881: a pending HIF reset request must not re-power the WINC after this.
     gRxResetHandled = hif_rx_reset_requests();
     // #1592: and its send-side reason goes with it, or a later, unrelated
@@ -3760,6 +3787,18 @@ bool wifi_manager_Deinit() {
     // STA_STARTED/assocHandle leaves BSSID?/RSSI/ADDR? reporting the dead
     // link.  Doing it here makes the query gates trip the moment Deinit runs.
     InvalidateStaLinkState();
+}
+
+bool wifi_manager_Deinit() {
+    if (gStateMachineContext.pWifiSettings == NULL) return false;
+    // Tear down iperf2 sockets before the WINC GPIO toggle — otherwise
+    // the dedicated Iperf2 task could call send() against an
+    // already-deinitialized chip and wedge the HIF queue.
+    Iperf2_Stop();
+    taskENTER_CRITICAL();   // nests DeinitCommit's, so isEnabled clears with it
+    gStateMachineContext.pWifiSettings->isEnabled = 0;
+    DeinitCommit();
+    taskEXIT_CRITICAL();
     return SendEvent(WIFI_MANAGER_EVENT_DEINIT);
 }
 
@@ -3946,6 +3985,29 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
                       pPowerState->powerState == POWERED_UP_EXT_DOWN));
     bool wifiFwUpdateRequested = GetEventFlagStatus(gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED);
     bool willReinit = (pSettings->isEnabled || wifiFwUpdateRequested) && isPowered;
+    // #945: a powered disable of a radio whose APPLIED copy was enabled must
+    // stop it; it used to only copy isEnabled=0, so the getters said disabled
+    // while the AP or STA ran on (bench, #945). The stop is
+    // wifi_manager_Deinit, the path standby and LAN:POWer 0 use: DEINIT closes
+    // the driver, and MainState ENTRY then queues no INIT (isEnabled 0), so
+    // the chip stays powered and idle. A re-enable's REINIT takes the fresh
+    // INIT path. Keyed on the applied copy, not the radio flags, which are
+    // clear while a radio is still coming up. A WiFi module update is
+    // excluded by !willReinit: both its APPLYs stay the gated REINIT.
+    //
+    // ORDER: every later APPLY copies its settings before its event is
+    // queued, and DEINIT's transition to MainState flushes the queue (EXIT)
+    // before ENTRY reads isEnabled, so the last APPLY decides: an
+    // ENAbled 1 + APPLY behind the DEINIT ends ON with its settings.
+    //
+    // GATE: ungated, and Deinit releases the gate. A claim still held belongs
+    // to an APPLY whose isEnabled that same critical section overwrites with
+    // 0, so it is superseded: its REINIT runs the !isEnabled branch, or is
+    // flushed. Left held it would strand the gate for 30 s.
+    //
+    // LIMIT: a disable sent over the WiFi session it stops loses its reply.
+    bool willStop = isPowered && !willReinit &&
+                    gStateMachineContext.pWifiSettings->isEnabled;
 
     if (willReinit) {
         TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(WIFI_APPLY_GATE_TIMEOUT_MS);
@@ -3972,10 +4034,10 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
     memcpy(&savedMacAddr, &gStateMachineContext.pWifiSettings->macAddr, sizeof(WDRV_WINC_MAC_ADDR));
 
     // Snapshot prior settings so we can roll back on REINIT enqueue failure
-    // (#425 round 3 / Qodo).  When willReinit is false we don't need this —
+    // (#425 round 3 / Qodo), or the #945 stop's DEINIT.  Otherwise we don't need this —
     // there's no failure path that mutates between this point and return.
     wifi_manager_settings_t prevSettings;
-    if (willReinit) {
+    if (willReinit || willStop) {
         memcpy(&prevSettings, gStateMachineContext.pWifiSettings, sizeof(prevSettings));
     }
 
@@ -4002,6 +4064,21 @@ bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {
             LOG_E("WiFi REINIT enqueue failed; settings + APPLY gate rolled back");
             return false;
         }
+    } else if (willStop) {
+        // #945: iperf2 off before the chip (as Deinit), then DEINIT before
+        // any other state, so a full queue leaves only the settings to
+        // restore. The copy above already made isEnabled 0, the one input
+        // the DEINIT and its ENTRY read; DeinitCommit does not rewrite it.
+        Iperf2_Stop();
+        if (!SendEvent(WIFI_MANAGER_EVENT_DEINIT)) {
+            memcpy(gStateMachineContext.pWifiSettings, &prevSettings, sizeof(prevSettings));
+            BoardData_Set(BOARDDATA_WIFI_SETTINGS, 0, gStateMachineContext.pWifiSettings);
+            LOG_E("WiFi disable: DEINIT enqueue failed; settings rolled back (#945)");
+            return false;
+        }
+        // Last settings copy wins: an APPLY that copies after ours (a TCP one
+        // preempted after its gate claim, or a USB one preempting us) ends ON.
+        DeinitCommit();
     }
     // #1602: the update is applied, so it supersedes a hard reset still
     // waiting for its deferred INIT. A reset for a failed init waits up to
@@ -4242,6 +4319,47 @@ static bool StandbyReinitRequestLocked(bool userEnabled) {
     gStateMachineContext.pWifiSettings->isEnabled = 1;
     gWincDeepPowerOff = false;
     return true;
+}
+
+// #945: the FIRST power-up (wifi_manager_Init's cold path) adopts the WHOLE
+// runtime WiFi copy into the state-machine copy, before MainState ENTRY reads
+// its isEnabled to decide whether to queue INIT. Boot seeds both copies from
+// NVM (app_SystemInit); the LAN: setters write only the runtime copy, and an
+// APPLY in standby before this point is refused (the state-machine pointer is
+// still NULL), so ENAbled 0 + SAVE in standby left the state-machine copy
+// enabled and the first power-up started the AP anyway (bench, #945).
+//
+// WHOLE, not just isEnabled: an enable bit alone would bring up the radio
+// that ENAbled 1 asked for with the name, security and password NVM held
+// rather than the ones set beside it -- possibly an open AP where the user
+// set WPA. Clean because before this call nothing but boot has written the
+// state-machine copy: every other writer goes through
+// gStateMachineContext.pWifiSettings, which is NULL until the caller sets
+// it. So no field exists only there, and the copy holds no live status yet.
+// The MAC is kept, as wifi_manager_UpdateNetworkSettings keeps it; INIT then
+// reads the WINC's own MAC into it.
+//
+// #1764: also the warm (standby->powered) re-init's adopt, through
+// StandbyReinitAdoptAndRequest. Clean there too: the MAC is the only field
+// that must survive; the default-name suffix is re-derived from it at INIT,
+// the RSSI and STA lease were cleared by the standby Deinit, and an APPLY in
+// standby already makes this same copy.
+//
+// One critical section holds the copy and nothing else (no log, no call),
+// like WifiSettingsStage_Snapshot: whole against the other whole-struct
+// copies of the runtime struct, not against a single LAN: setter.
+static void ColdInitAdoptRuntimeSettings(wifi_manager_settings_t *pLive) {
+    const wifi_manager_settings_t *pRt =
+            BoardRunTimeConfig_Get(BOARDRUNTIME_WIFI_SETTINGS);
+    WDRV_WINC_MAC_ADDR liveMac;
+    if (pLive == NULL || pRt == NULL || pRt == pLive) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    memcpy(&liveMac, &pLive->macAddr, sizeof(liveMac));
+    memcpy(pLive, pRt, sizeof(*pLive));
+    memcpy(&pLive->macAddr, &liveMac, sizeof(liveMac));
+    taskEXIT_CRITICAL();
 }
 
 // #1602: called by MainState's INIT case while the driver is not READY. If the
