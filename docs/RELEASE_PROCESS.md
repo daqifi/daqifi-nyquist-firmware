@@ -76,6 +76,7 @@ Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: 
 
 `<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, the **Release commit** line of the notes. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The tag is created explicitly through GitHub's refs API, which refuses an existing ref, and the release is created only if that succeeded; GitHub ignores `--target` for an existing tag, so `--target` alone cannot guarantee this. `cut_release.sh` prints these commands with the SHA filled in.
 `cut_release.sh` builds with `DAQIFI_BUILD_KIND=1`, so its image reports `identity.build` `"release"` in `CONF:CAP:JSON?` (#1767). A rebuild of the tag without that macro, in MPLAB X or with `make`, says `"development"`, so its `.hex` and `firmware_crc32` differ from the release asset's.
+Once a cut has compiled, it clears `firmware/daqifi.X/build/` on every exit (and `dist/` too on success), so no object built with that macro reaches the next bench build.
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`
