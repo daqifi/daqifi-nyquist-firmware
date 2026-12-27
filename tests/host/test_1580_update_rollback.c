@@ -74,6 +74,10 @@ static bool SendEvent(wifi_manager_event_t e) {
     return true;
 }
 
+/* #945: the disable stop. Not reached here: fresh() zeroes the applied copy,
+ * so no update stops a running radio (test_945_disable_apply.c covers it). */
+static bool wifi_manager_Deinit(void) { return true; }
+
 /* #1602 */
 static volatile TickType_t gWifiReinitDeadlineTick;
 static int g_episode_ends;

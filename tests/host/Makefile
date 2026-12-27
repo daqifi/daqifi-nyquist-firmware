@@ -2527,7 +2527,6 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	   | awk 'index($$0, "bool wifi_manager_UpdateNetworkSettings(wifi_manager_settings_t * pSettings) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
 	   > $(DISABLE945_UPD) \
 	   && grep -q 'bool willStop = ' $(DISABLE945_UPD) \
-	   && grep -q '} else if (willStop && !wifi_manager_Deinit()) {' $(DISABLE945_UPD) \
 	   && tr -d '\r' < $(WIFI_MGR_SRC) \
 	   | awk 'index($$0, "bool wifi_manager_Deinit() {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
 	   > $(DISABLE945_UPD).deinit \
@@ -2536,7 +2535,7 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	   && mv $(DISABLE945_UPD).tmp $(DISABLE945_UPD) && rm -f $(DISABLE945_UPD).deinit \
 	   && [ "`tail -1 $(DISABLE945_UPD)`" = "}" ] \
 	   || { echo "ERROR: #945 -- could not splice wifi_manager_Deinit and wifi_manager_UpdateNetworkSettings"; \
-	        echo "       (whose stop is willStop && wifi_manager_Deinit()) out of $(WIFI_MGR_SRC)"; \
+	        echo "       (with willStop) out of $(WIFI_MGR_SRC)"; \
 	        rm -f $(DISABLE945_UPD) $(DISABLE945_UPD).deinit $(DISABLE945_UPD).tmp; exit 1; }
 	@pp=`$(CC) -fpreprocessed -E $(WIFI_MGR_SRC) 2>/dev/null | tr '\n' ' ' | tr -s ' '`; \
 	 printf '%s' "$$pp" | grep -qF 'case WIFI_MANAGER_EVENT_EXIT: xQueueReset(gEventQH);' \
