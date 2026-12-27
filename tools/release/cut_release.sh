@@ -335,13 +335,20 @@ cleanup() {
   # #1767: objects compiled with DAQIFI_BUILD_KIND=1 must not reach the next
   # incremental bench build. MPLAB keeps an object whose flag file predates it,
   # and the regen does not rewrite an unchanged flag file. Only once this cut
-  # has compiled, and only in this tree. build/ goes on every such exit: it
-  # holds only objects, and keeping them is the hazard. dist/ goes only on
-  # success (assets verified in the repo root) and is kept for diagnosis on a
-  # failure; it cannot leak, because with build/ gone the next make relinks it.
+  # has started compiling, and only in this tree. build/ goes on every such
+  # exit: it holds only objects, and keeping them is the hazard. dist/ goes
+  # only on success (assets verified in the repo root) and is kept for
+  # diagnosis on a failure; with build/ gone, the next make relinks it.
+  # Each delete WARNS instead of failing: this trap runs under set -e, so a
+  # failed rm (a Windows process holding a file on /mnt/c) would otherwise end
+  # it here and skip the regen-back and the DAQIFI_BUILD_KIND warning below.
   if [ "$BUILD_STARTED" -eq 1 ]; then
-    rm -rf "$REPO/$PRJ/build"
-    if [ "$rc" -eq 0 ]; then rm -rf "$REPO/$PRJ/dist"; fi
+    rm -rf "$REPO/$PRJ/build" \
+      || echo "  WARNING (#1767): could not remove firmware/daqifi.X/build/ — delete it before the next bench build, or that build can link objects that say \"release\"."
+    if [ "$rc" -eq 0 ]; then
+      rm -rf "$REPO/$PRJ/dist" \
+        || echo "  WARNING: could not remove firmware/daqifi.X/dist/ (the release assets are already in the repo root)."
+    fi
   fi
   if [ "$KEEP_BL_MK" -eq 0 ]; then
     echo "  regenerating makefiles back to standalone (bench default)…"
