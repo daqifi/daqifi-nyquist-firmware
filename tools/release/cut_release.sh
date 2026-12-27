@@ -393,14 +393,24 @@ esac
 # the live file after the backup is overwritten here, not built in.
 [ "$(git hash-object --path="$CFG" "$BACKUP_CFG")" = "$(git rev-parse "${SRC_SHA}:${CFG}")" ] \
   || die "configurations.xml changed after the clean-tree check and before the cut started, so this build would not be ${SRC_SHA}'s. Cut again."
+# #1767: mark the build as the release tool's. DAQIFI_BUILD_KIND=1 goes on the
+# default conf's own XC32 macro list (the line holding FORCE_BOOTLOADER_FLAG_VALUE),
+# so the image reports identity.build "release"; version.h maps its absence to
+# "development". Pinned by FLIPPED_CFG_HASH with the linker flip, restored with it.
+MCLN="$(awk '/<conf name="default"/{d=1} d && /<\/conf>/{d=0} d && /FORCE_BOOTLOADER_FLAG_VALUE=/{print NR}' "$BACKUP_CFG")"
+[ -n "$MCLN" ] && [ "$(printf '%s\n' "$MCLN" | wc -l)" -eq 1 ] \
+  || die "expected one default-conf macro line holding FORCE_BOOTLOADER_FLAG_VALUE (#1767), found: ${MCLN:-none}"
 FLIPPED_CFG="$(mktemp -t cut_release_flipped.XXXXXX)"
-sed "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$BACKUP_CFG" > "$FLIPPED_CFG"
+sed -e "${EXLN}s/ex=\"true\"/ex=\"false\"/" \
+    -e "${MCLN}s/&quot;\"\/>/\&quot;;DAQIFI_BUILD_KIND=1\"\/>/" "$BACKUP_CFG" > "$FLIPPED_CFG"
+[ "$(grep -c 'DAQIFI_BUILD_KIND=1' "$FLIPPED_CFG")" -eq 1 ] || die "the DAQIFI_BUILD_KIND=1 macro did not land on line $MCLN (#1767)"
 # Hashed from the content written, not re-read from the live file, so the
 # baseline cannot absorb an edit made to the live file in between.
 FLIPPED_CFG_HASH="$(git hash-object "$FLIPPED_CFG")"
 cp "$FLIPPED_CFG" "$CFG"
 rm -f "$FLIPPED_CFG"
 echo "  old_hv2_bootld.ld -> included (line $EXLN)"
+echo "  DAQIFI_BUILD_KIND=1 -> added (line $MCLN)"
 # The flipped file is what the build uses; any later edit (a macro, an option)
 # would build into the hex, so packaging re-checks this hash.
 
@@ -409,6 +419,8 @@ say "Regenerating makefiles from the flipped config (Windows prjMakefilesGenerat
 powershell.exe -Command "cd \"$(wslpath -w "$REPO/$PRJ")\"; & '$PRJGEN_WIN' -v ." 2>&1 | tail -2
 grep -q "old_hv2_bootld" "$PRJ/nbproject/Makefile-default.mk" \
   || die "Makefile-default.mk does not reference old_hv2_bootld.ld after regen — the flip didn't take"
+grep -q "DAQIFI_BUILD_KIND=1" "$PRJ/nbproject/Makefile-default.mk" \
+  || die "Makefile-default.mk does not carry DAQIFI_BUILD_KIND=1 after regen (#1767)"
 
 # --- 3. clean build ---
 say "Clean-building the bootloader-linked hex"
@@ -492,6 +504,7 @@ printf '  .map kseg0_program_mem used = %s (%d B) of %d available below the uppe
 python3 - "$HEX" <<'PY' || die "hex layout verification failed — DO NOT SHIP"
 import sys
 spans=[]; base=0; saw_eof=False   # spans: (start, end_exclusive)
+mem={}                             # #1767: start -> data bytes
 with open(sys.argv[1]) as f:
     for raw in f:
         line=raw.strip()
@@ -505,6 +518,7 @@ with open(sys.argv[1]) as f:
             base=int(line[9:13],16)<<4
         elif rt==0x00:    # Data
             start=base+off; spans.append((start, start+ln))
+            mem[start]=bytes.fromhex(line[9:9+2*ln])
 ok=True
 def chk(cond,msg):
     global ok
@@ -572,6 +586,15 @@ if upper_records:
     upper_msg += ' -- found %d span(s), %d byte(s), first offending addr 0x%08X' % (
         len(upper_records), upper_bytes, max(upper_records[0][0], UPPER_PANEL_LO))
 chk(not upper_records, upper_msg)
+# #1767: the image must report identity.build "release". SCPIInterface.c emits
+# the field as ONE literal, so the bytes appear contiguously; a NUL marks each
+# address gap so text cannot match across two separate records.
+blob=bytearray(); end=None
+for a in sorted(mem):
+    if end is not None and a!=end: blob+=b"\0"
+    blob+=mem[a]; end=a+len(mem[a])
+chk(b'"build":"release",' in blob and b'"build":"development",' not in blob,
+    'image reports identity.build "release" (DAQIFI_BUILD_KIND=1 reached the build -- #1767)')
 sys.exit(0 if ok else 1)
 PY
 

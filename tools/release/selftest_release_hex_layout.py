@@ -14,6 +14,8 @@ Cases, all synthetic Intel-HEX:
   4 a truncated reset vector (407 bytes)                  -> fail
   5 a record at 0x1D100000, i.e. the UPPER panel          -> FAIL (#909)
   6 a record ending exactly at 0x1D100000                 -> pass (#909 boundary)
+  7 a bench build: "build":"development", no release text -> fail (#1767)
+Every image except 7 carries the "build":"release", text a cut build holds.
 
 Usage: python3 tools/release/selftest_release_hex_layout.py
 """
@@ -32,10 +34,13 @@ def extract_validator():
 
 
 def hex_records(chunks):
-    """chunks: list of (addr, nbytes). Emits minimal Intel-HEX."""
+    """chunks: list of (addr, nbytes) zero-filled, or (addr, bytes) for real
+    data (#1767). Emits minimal Intel-HEX."""
     out = []
     cur_base = None
     for addr, n in chunks:
+        payload_bytes = n if isinstance(n, bytes) else bytes(n)
+        n = len(payload_bytes)
         base = addr >> 16
         if base != cur_base:
             payload = "%04X" % base
@@ -45,8 +50,9 @@ def hex_records(chunks):
         off = addr & 0xFFFF
         while n > 0:
             take = min(n, 16)
-            data = "00" * take
-            s = take + ((off >> 8) & 0xFF) + (off & 0xFF) + 0 + 0
+            chunk = payload_bytes[len(payload_bytes) - n:][:take]
+            data = chunk.hex().upper()
+            s = take + ((off >> 8) & 0xFF) + (off & 0xFF) + 0 + 0 + sum(chunk)
             out.append(":%02X%04X00%s%02X" % (take, off, data, ((~s + 1) & 0xFF)))
             off += take
             n -= take
@@ -69,12 +75,15 @@ def run(validator, chunks):
         os.unlink(path)
 
 
-GOOD = [(0x1D000000, 408), (0x1D000480, 256)]
+# #1767: the text a cut build's image holds (SCPIInterface.c emits it as one literal).
+BUILD_TEXT = b'"firmware_crc32":"%08lX","build":"release",'
+GOOD = [(0x1D000000, 408), (0x1D000480, 256), (0x1D000580, BUILD_TEXT)]
+DEV = GOOD[:2] + [(0x1D000580, BUILD_TEXT.replace(b'release', b'development'))]
 CASES = [
     ("bootloader-linked image",              GOOD,                                   0),
     ("boot-flash record present (#764)",     GOOD + [(0x1FC00000, 16)],              1),
-    ("standalone image (bulk at base)",      [(0x1D000000, 256)],                    1),
-    ("truncated reset vector (407 B)",       [(0x1D000000, 407), (0x1D000480, 256)], 1),
+    ("standalone image (bulk at base)",      [(0x1D000000, 256)] + GOOD[2:],         1),
+    ("truncated reset vector (407 B)",       [(0x1D000000, 407)] + GOOD[1:],         1),
     # #909: the bootloader erases only the LOWER panel (0x1D000000-0x1D0FFFFF),
     # so anything at/above 0x1D100000 would be programmed into unerased flash.
     ("spills into upper panel (#909)",       GOOD + [(0x1D100000, 16)],              1),
@@ -82,6 +91,8 @@ CASES = [
     # is 0x1D0FFFFF ends exactly at 0x1D100000 and is entirely in the lower
     # panel. An off-by-one here would reject every maximally-packed image.
     ("fills lower panel exactly (#909)",     GOOD + [(0x1D0FFFF0, 16)],              0),
+    # #1767: a build without DAQIFI_BUILD_KIND=1 says "development" -> refused.
+    ("bench build, no release marker",       DEV,                                    1),
 ]
 
 def main():
@@ -91,6 +102,9 @@ def main():
         return 1
     if "UPPER_PANEL_LO" not in validator:
         print("FAIL: the extracted validator has no lower-panel containment check (#909)")
+        return 1
+    if '"build":"release",' not in validator:
+        print("FAIL: the extracted validator has no build-marker check (#1767)")
         return 1
     failures = 0
     for name, chunks, want in CASES:
