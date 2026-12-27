@@ -2,13 +2,19 @@
 
 **Firmware basis:** v3.6.2 (current shipping). The enforced streaming caps were set
 at v3.6.0 (#541 read‑path / scan‑bound release) and are **unchanged through v3.6.1
-and v3.6.2** — neither touched the cap math.
-**Last updated:** 2026‑06‑29.
+and v3.6.2** — neither touched the cap math. ⚠️ **Not so:** v3.6.2 introduced the freeze‑aware NQ1 caps (#563), and later releases moved the caps again ([#1617](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1617)). See the 2026‑12‑27 note below.
+**Last updated:** 2026‑12‑27 (USB caps checked against the firmware source).
 
 **Note (2026‑12‑26): do not quote the WiFi, MicroSD or USB + SD figures.** This note overrides any "validated" or "zero‑loss" wording elsewhere in this document; nothing it covers is an instruction to publish. Measurements on current firmware will replace these figures. Until this note is lifted, every zero‑loss statement in this document, including the headline, the differentiator and the methodology footnote, applies to USB only.
 - **WiFi ([#1640](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1640)):** the figures did not hold up in longer runs. On released v3.10.0, Protocol Buffers 16 ch at 3,021 Hz lost 1,608 samples in a 30‑minute run; CSV and JSON cells also lost samples on unreleased firmware.
 - **MicroSD:** the 2026‑06‑29 walk‑down read its loss counters during the stream, about 3 s before `SYSTem:STReam:STOP`, so a loss in the last seconds or while the file closed would not be counted ([daqifi-python-test-suite#1109](https://github.com/daqifi/daqifi-python-test-suite/issues/1109); the harness is fixed by [daqifi-python-test-suite#1214](https://github.com/daqifi/daqifi-python-test-suite/pull/1214)). To be re‑measured with the fixed harness.
 - **USB + SD:** these two rows come from an earlier sweep (2026‑06‑03 to 06‑05, #524, on a development build before v3.5.0). Its harness read the loss counters shortly after STOP without confirming that the SD file had finished closing, so whether a loss went uncounted is not known. Re‑measuring it needs [daqifi-python-test-suite#1231](https://github.com/daqifi/daqifi-python-test-suite/issues/1231), which adds the close check on the USB + SD path.
+
+**Note (2026‑12‑27): USB caps checked against current firmware ([#1617](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1617)).** The enforced cap is the minimum of the ADC additive term, the scan‑busy bound and the transport term (`Streaming_ComputeMaxFreqTermsForConfigIface`). Computed from the source for the configurations below (NQ1, OBDiag off, default precision 4, no SD log, boot ADC clock):
+- **USB Protocol Buffers, 16 channels: 5,000 Hz is refused (`‑222`).** It has been since v3.6.2, whose freeze‑aware additive term put this cell at 3,756 Hz (#563). v3.7.0 raised it to **4,921 Hz** (#596/#600), still below 5,000, and that is today's cap: **78,736 S/s**. The additive term binds (scan‑busy bound 5,713 Hz, transport 7,058 Hz). This document now quotes 4,921 Hz wherever it quoted 5 kHz / 80 kS/s. The 2026‑06‑12 validation ran 5,000 Hz on v3.6.0, before both changes; 4,921 Hz has not been re‑validated at cap on current firmware.
+- **Every other USB cell is still accepted.** Today's caps, against the table: Protocol Buffers 1 / 5 / 10 ch = 15,798 / 12,998 / 7,407 Hz (table 15,000 / 10,000 / 6,260); CSV 1 / 5 / 10 / 16 ch = 15,263 / 8,533 / 4,188 / 2,835 Hz (table 15,000 / 5,666 / 3,090 / 2,000). The table keeps the validated rates, not the higher caps: a cap above a validated rate is not evidence of zero loss at that cap.
+- **A Protocol Buffers set's size depends on the input codes.** Each channel's value is a raw ADC code sent as a zigzag varint (packed `sint32`, `analog_in_data`): **1 byte for codes 0–63** (below about 77 mV on NQ1's 0–5 V range) and **2 bytes for 64–4095**. A set is about 8.94 + n bytes near zero input (measured on the bench, 2026‑12‑27) and about 8.94 + 2n bytes once every code is 64 or more (calculated from the encoding), so 16 channels above about 77 mV send about 64 % more bytes than 16 channels near zero. **A zero‑loss claim for a Protocol Buffers cell needs a run with every channel's input above about 77 mV**, where every value takes its 2‑byte worst case. CSV and JSON at precision 4 write calibrated volts with a fixed number of digits, so their size does not depend on the value, apart from one byte for a minus sign (a negative calibration offset near zero).
+- MicroSD, WiFi and USB + SD stay under the 2026‑12‑26 note above until the measurements on the next release.
 
 **Maintainer note:** this doc is the canonical source the web agent uses to update
 <https://daqifi.com/products/nyquist-1/>. Every number here is a **firmware‑enforced,
@@ -22,10 +28,10 @@ excluded (the device **rejects** them with SCPI `‑222`).
 
 The live page headlines rates the firmware does **not** allow:
 
-| Live page claim | Firmware‑enforced reality (v3.6.2) |
+| Live page claim | Firmware‑enforced reality (current firmware, checked 2026‑12‑27) |
 |---|---|
 | "Up to 20 kHz × 1 ch" | **15 kHz × 1 ch** |
-| "9 kHz × 16 ch = 144 ksps" / "USB streaming: 144 ksps" | **5 kHz × 16 ch = 80 kS/s** |
+| "9 kHz × 16 ch = 144 ksps" / "USB streaming: 144 ksps" | **4,921 Hz × 16 ch = 78,736 S/s** |
 
 A customer cannot set 20 kHz (1 ch) or 9 kHz (16 ch) and get complete data — the
 device caps and rejects. Publishing those is a failed‑bench‑test risk. Use the
@@ -45,7 +51,7 @@ Aggregate = channels × per‑channel rate.
 
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
-| **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **5,000 (80,000 S/s)** | ✅ validated |
+| **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **4,921 (78,736 S/s)** ⁵ | ✅ validated |
 | **USB** | CSV | 15,000 | 5,666 | 3,090 | 2,000 (≈494 KB/s wire) | ✅ validated |
 | **MicroSD** | Protocol Buffers | **9,000** | 7,500 | 4,500 | **3,750 (60,000 S/s)** | ⚠️ do not quote ³ |
 | **MicroSD** | CSV | 7,500 | 2,470 | 1,900 | 1,500 | ⚠️ do not quote ³ |
@@ -73,19 +79,20 @@ good‑link headroom). The 16‑ch PB cell (3,021 Hz) supersedes the inflated v3
 because the firmware SD cap is over‑set there** (10 ch PB enforced 5,198 → zero‑loss
 4,550; the prior 6,000/5,000 dropped samples) — the table publishes the **zero‑loss
 rate**, not the over‑set cap. The cap derate is tracked in **#574**.
+⁵ **Today's enforced cap, not the validated rate.** 5,000 Hz (validated 2026‑06‑12 on v3.6.0) has been refused since v3.6.2; see the 2026‑12‑27 note at the top. 4,921 Hz has not been re‑validated at cap, and that run needs every channel's input above about 77 mV.
 
 ---
 
 ## Headline numbers (defensible today — USB, validated)
 
 - **Per channel:** **up to 15 kHz/channel** (USB, 1 channel, zero‑loss).
-- **Aggregate:** **up to 80,000 samples/s** (USB, Protocol Buffers, 16 channels @ 5 kHz).
+- **Aggregate:** **up to 78,736 samples/s** (USB, Protocol Buffers, 16 channels @ 4,921 Hz).
 - **Wire rate:** **≈0.5 MB/s** CSV straight off USB (16 ch @ 2 kHz, `pc_kbps` ≈ 494). Its voltage precision was not recorded; see the note above the caps table ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).
 
 ### Headline copy options (use only these — all V)
-- "Stream **15 kHz on a single channel** or **80,000 samples/s across all 16** — USB, with **guaranteed zero data loss**."
+- "Stream **15 kHz on a single channel** or **78,736 samples/s across all 16** — USB, with **guaranteed zero data loss**."
 - "Up to **15 kHz per channel**, zero data loss."
-- "Up to **80 kS/s aggregate** (16 channels), guaranteed complete."
+- "Up to **78.7 kS/s aggregate** (16 channels), guaranteed complete."
 
 ### The differentiator to lead with
 **Guaranteed zero‑loss streaming:** rates above the safe cap are *rejected*, never
@@ -113,11 +120,11 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 
 **Hero / headline** — *overstated, correct down:*
 - Before: "Up to 20kHz×1ch, or 9kHz×16ch = 144ksps aggregate"
-- After: **"Up to 15 kHz per channel, or 80,000 samples/s aggregate across 16 channels — USB, with guaranteed zero data loss."**
+- After: **"Up to 15 kHz per channel, or 78,736 samples/s aggregate across 16 channels — USB, with guaranteed zero data loss."**
 
 **USB streaming line** — *overstated, correct down:*
 - Before: "USB streaming: 144ksps · PB 16ch @ 9 kHz (5T1+11T2)"
-- After: **"USB streaming: up to 80 kS/s — Protocol Buffers, 16 ch @ 5 kHz (5T1+11T2), zero‑loss enforced cap."**
+- After: **"USB streaming: up to 78.7 kS/s — Protocol Buffers, 16 ch @ 4,921 Hz (5T1+11T2), zero‑loss enforced cap."**
 
 **MicroSD logging line** — *on hold:*
 - Before: "MicroSD logging: 64ksps · PB 16ch @ 4 kHz (5T1+11T2)"
@@ -142,8 +149,9 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 
 | Number | Why it's wrong for marketing |
 |---|---|
-| 20 kHz × 1 ch | NOCAP/burst; enforced cap is 15 kHz |
-| 9 kHz × 16 ch / 144 ksps | exceeds enforced 5 kHz/80 kS/s; rejected `‑222` |
+| 20 kHz × 1 ch | NOCAP/burst; today's enforced 1‑channel cap is 15,798 Hz (Protocol Buffers) / 15,263 Hz (CSV), and 15 kHz is the validated rate |
+| 9 kHz × 16 ch / 144 ksps | exceeds enforced 4,921 Hz / 78,736 S/s; rejected `‑222` |
+| 5 kHz × 16 ch / 80 kS/s | above today's 4,921 Hz cap; rejected `‑222` since v3.6.2 |
 | USB CSV 16 ch @ 7 kHz → 1,798 KB/s | Session‑24 soak ceiling, above enforced cap |
 | USB 10 ch CSV @ 6,000 Hz → 1,142 KB/s | pre‑#541 SPEC_TABLES measured ceiling |
 | Any single‑trial figure | policy: cite soak/zero‑loss‑validated only |
@@ -156,7 +164,7 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 - **MicroSD:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_181627.csv` (v3.6.2 + #573, 60 s steps). 10 ch / 16 ch PB had come in **below** the provisional (SD cap over‑set there; derate tracked in #574).
 - **WiFi:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_192641.csv` (v3.6.2 + #573, 60 s walk‑down).
 - **USB+SD:** ⏳ provisional — not yet re‑validated on v3.6.2 (lower priority unless headlined).
-- The real path to **higher** published numbers: the #557 cap‑headroom review (the conservative #541 event/EOS‑rate caps were retained pending review; the #525 bug they guarded is fixed in v3.6.1 — the 16‑ch USB hardware sustained 11 kHz in soak vs the 5 kHz enforced cap). Re‑validate at‑cap, then raise the caps, then market the higher figures. Tracked separately from this spec.
+- The real path to **higher** published numbers: the #557 cap‑headroom review (the conservative #541 event/EOS‑rate caps were retained pending review; the #525 bug they guarded is fixed in v3.6.1 — the 16‑ch USB hardware sustained 11 kHz in soak vs the 5 kHz cap of the time). Re‑validate at‑cap, then raise the caps, then market the higher figures. Tracked separately from this spec.
 
 ### Source data
 - `daqifi-python-test-suite/benchmarks/541_adc_read_path/atcap_20260612_085210.csv` (USB, v3.6.0)
