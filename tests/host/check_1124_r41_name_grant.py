@@ -81,9 +81,12 @@ MUTANTS = [
     ('exit restore drops its clear',
      '            /* #1124 r41: the restored name carries no grant (see the swap). */\n'
      '            pSDCardRuntimeConfig->overwriteExisting = false;\n', ''),
+    # The named form's grant (the bare form also writes overwriteAsked, so the
+    # anchor carries the comment line above the named form's write; #1629).
     ('SD:FILE stops setting the grant with the name',
+     'must be one write. */\n'
      '            pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;\n        }\n',
-     '        }\n'),
+     'must be one write. */\n        }\n'),
     ('a comparison is not an assignment',
      '    pSDCardRuntimeConfig->overwriteExisting = false;\n    taskEXIT_CRITICAL();\n'
      '    logFileClobbered = true;',

@@ -3784,7 +3784,7 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	 for probe in \
 	   "const uint32_t dirGenAtStrip = gSdDirGeneration;" \
 	   "pSDCardRuntimeConfig->directory[pathLen] = '\\0'; gSdDirGeneration++;" \
-	   "dirMoved = (gSdDirGeneration != dirGenAtStrip); if (!benchOwnsTarget && !dirMoved) {" \
+	   "dirMoved = (gSdDirGeneration != dirGenAtStrip); if (!benchOwnsTarget && !dirMoved && !nameBusy) {" \
 	 ; do \
 	   case "$$pp" in \
 	     *"$$probe"*) ;; \
