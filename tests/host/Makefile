@@ -7679,21 +7679,22 @@ FW_CAP_DIR   := ../../firmware/src/services
 FW_SCPI_IF_C := ../../firmware/src/services/SCPI/SCPIInterface.c
 
 $(CAP1202_BIN): test_1202_cap_json_streaming_input.c test_framework.h $(FW_CAP_C) $(FW_CAP_DIR)/Capabilities.h $(FW_SCPI_IF_C) $(RECIPES)
-	@pred=`sed -n '/^bool Capabilities_HasStreamingInput(uint16_t analogCount) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
+	@pred=`sed -n '/^bool Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
 	 summ=`sed -n '/^void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary\* out) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
 	 test -n "$$pred" && test -n "$$summ" \
-	   || { echo "ERROR: Capabilities_HasStreamingInput(uint16_t analogCount) or"; \
+	   || { echo "ERROR: Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn) or"; \
 	        echo "       Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out)"; \
 	        echo "       was not found at column 0 in $(FW_CAP_C) -- a test that"; \
 	        echo "       extracted nothing must fail rather than pass vacuously."; \
 	        exit 1; }; \
 	 json=`sed -n '/^static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t \* context) {/,/^}/p' $(FW_SCPI_IF_C) | tr -d '\r'`; \
 	 test -n "$$json" || { echo "ERROR: SCPI_CapabilitiesJsonGet not found in $(FW_SCPI_IF_C)"; exit 1; }; \
-	 n_pred=`printf '%s\n' "$$json" | grep -cF 'Capabilities_HasStreamingInput(terms.totalChannels)'`; \
+	 n_pred=`printf '%s\n' "$$json" | grep -cF 'Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)'`; \
 	 n_own=`printf '%s\n' "$$json" | grep -cE 'totalChannels[[:space:]]*(>|!=)[[:space:]]*0'`; \
 	 if [ "$$n_pred" != "1" ] || [ "$$n_own" != "0" ]; then \
 	   echo "ERROR: SCPI_CapabilitiesJsonGet's recompute gate must be exactly one"; \
-	   echo "       Capabilities_HasStreamingInput(terms.totalChannels) call and no"; \
+	   echo "       Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)"; \
+	   echo "       call (the DIO value the recompute read, #1653) and no"; \
 	   echo "       count test of its own (found predicate=$$n_pred own=$$n_own) --"; \
 	   echo "       an analog-only test there zeroes the DIO-only rate (#1202)."; \
 	   exit 1; \

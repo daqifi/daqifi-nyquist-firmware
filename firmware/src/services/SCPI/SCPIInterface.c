@@ -7646,8 +7646,8 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * DIO-only session is the reachable case, since SCPI_GPIOEnableSet has no
      * stream-state guard and IsEnabled is still false. The cap recompute below
      * cannot catch it: with zero analog channels Streaming_ComputeMaxFreqForConfig
-     * returns a perfectly healthy max whatever the port's state (the port is
-     * a cap input for one analog cell only, #1569), so the
+     * returns a perfectly healthy max whatever the port's state (port on: the
+     * one-channel cap, #1653; port off: the zero-channel cap, never 0), so the
      * session would arm and then emit nothing at all -- the same "START says
      * OK, nothing comes out" failure as the interface case (merge-gate audit).
      *
@@ -10969,7 +10969,7 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
          * and non-zero terms, for a device with no inputs. "Inputs" includes
          * DIO alone, which START accepts (#1202) -- the same predicate as
          * Capabilities_GetStreamingSummary, so the two gates cannot disagree. */
-        if (Capabilities_HasStreamingInput(terms.totalChannels)) {
+        if (Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)) {
             st.maxFreqHz        = ifaceMaxHz;
             st.capAdcAdditiveHz = terms.adcAdditiveHz;
             st.capTransportHz   = terms.transportHz;

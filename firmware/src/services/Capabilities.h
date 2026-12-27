@@ -148,12 +148,14 @@ void Capabilities_GetAoutSummary     (CapabilitiesAoutSummary*      out);
 void Capabilities_GetDioSummary      (CapabilitiesDioSummary*       out);
 void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out);
 
-/* True when START would accept the current input set: at least one enabled
- * public analog channel (analogCount, taken from the cap computation being
- * published) OR the DIO port enabled for streaming (#1202). Every gate that
+/* True when START would accept the input set the cap computation saw: at
+ * least one enabled public analog channel OR the DIO port enabled for
+ * streaming (#1202). Pass both from the computation being published
+ * (StreamingCapTerms.totalChannels and .dioOn), never a fresh read (#1653:
+ * the DIO flag is a cap input at zero analog channels). Every gate that
  * decides whether to publish a streaming rate must use this, so the
  * capability document and START cannot disagree about what is streamable. */
-bool Capabilities_HasStreamingInput(uint16_t analogCount);
+bool Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn);
 void Capabilities_GetStorageSummary  (CapabilitiesStorageSummary*   out);
 void Capabilities_GetPowerSummary    (CapabilitiesPowerSummary*     out);
 void Capabilities_GetTransportsSummary(CapabilitiesTransportsSummary* out);

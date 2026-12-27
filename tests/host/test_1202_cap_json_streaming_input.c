@@ -49,11 +49,15 @@ typedef struct {
     uint32_t scanBoundHz;
     uint32_t sdAdditiveHz;
     uint16_t totalChannels;
+    uint8_t  dioOn;
 } StreamingCapTerms;
 
 static tBoardConfig g_cfg = { 1u };
 static bool  g_dio_enable;
 static bool *g_dio_ptr = &g_dio_enable;   /* NULL models an unavailable slot */
+/* #1653 review: the other SCPI transport flips the DIO port AFTER the cap
+ * computation read it and BEFORE the publish gate. */
+static bool  g_flip_after_compute;
 
 /* What the mocked cap computation reports. Distinct non-zero terms so a test
  * can tell "published the computation" from "published something else". */
@@ -65,17 +69,17 @@ static const void *BoardConfig_Get(int which, int idx) {
     return &g_cfg;
 }
 
-static void *BoardRunTimeConfig_Get(int which) {
-    (void)which;
-    return g_dio_ptr;
-}
-
 static uint32_t Streaming_ComputeMaxFreqTermsForConfig(StreamingCapTerms *t) {
     t->adcAdditiveHz = 11111u;
     t->transportHz   = 4321u;
     t->scanBoundHz   = 33333u;
     t->sdAdditiveHz  = 0u;
     t->totalChannels = g_analog;
+    /* The real computation reads the flag once (NULL slot = off). */
+    t->dioOn = (g_dio_ptr != NULL && *g_dio_ptr) ? 1u : 0u;
+    if (g_flip_after_compute && g_dio_ptr != NULL) {
+        *g_dio_ptr = !*g_dio_ptr;
+    }
     return g_composite;
 }
 
@@ -86,6 +90,7 @@ static void set(uint16_t analog, bool dio) {
     g_analog = analog;
     g_dio_enable = dio;
     g_dio_ptr = &g_dio_enable;
+    g_flip_after_compute = false;
 }
 
 TEST(no_input_publishes_no_rate) {
@@ -125,11 +130,31 @@ TEST(analog_and_dio_publishes_the_computed_cap) {
     ASSERT_EQ(s.maxFreqHz, g_composite);
 }
 
+/* Pure since #1653: both inputs come from the computation being published. */
 TEST(predicate_truth_table) {
-    set(0, false); ASSERT_FALSE(Capabilities_HasStreamingInput(0));
-    set(0, true);  ASSERT_TRUE(Capabilities_HasStreamingInput(0));
-    set(0, false); ASSERT_TRUE(Capabilities_HasStreamingInput(1));
-    set(0, true);  ASSERT_TRUE(Capabilities_HasStreamingInput(24));
+    ASSERT_FALSE(Capabilities_HasStreamingInput(0, false));
+    ASSERT_TRUE(Capabilities_HasStreamingInput(0, true));
+    ASSERT_TRUE(Capabilities_HasStreamingInput(1, false));
+    ASSERT_TRUE(Capabilities_HasStreamingInput(24, true));
+}
+
+/* #1653 review: the DIO flag is a cap input at zero analog channels, so the
+ * gate must use the value the computation read. Port off at the computation
+ * (zero-channel terms), on by the gate: publish nothing, not those terms as
+ * if they were the digital-only cap. And the reverse: terms computed for a
+ * digital-only session are published even if the port went off after. */
+TEST(gate_uses_the_dio_value_the_computation_read) {
+    CapabilitiesStreamingSummary s;
+    set(0, false);
+    g_flip_after_compute = true;
+    Capabilities_GetStreamingSummary(&s);
+    ASSERT_EQ(s.maxFreqHz, 0);
+    ASSERT_EQ(s.capTransportHz, 0);
+    set(0, true);
+    g_flip_after_compute = true;
+    Capabilities_GetStreamingSummary(&s);
+    ASSERT_EQ(s.maxFreqHz, g_composite);
+    ASSERT_EQ(s.capTransportHz, 4321u);
 }
 
 /* An unavailable DIO slot is not an input: the permissive answer would
@@ -137,7 +162,6 @@ TEST(predicate_truth_table) {
 TEST(missing_dio_slot_is_not_an_input) {
     set(0, true);
     g_dio_ptr = NULL;
-    ASSERT_FALSE(Capabilities_HasStreamingInput(0));
     CapabilitiesStreamingSummary s;
     Capabilities_GetStreamingSummary(&s);
     ASSERT_EQ(s.maxFreqHz, 0);
@@ -150,6 +174,7 @@ int main(void) {
     RUN(analog_only_publishes_the_computed_cap);
     RUN(analog_and_dio_publishes_the_computed_cap);
     RUN(predicate_truth_table);
+    RUN(gate_uses_the_dio_value_the_computation_read);
     RUN(missing_dio_slot_is_not_an_input);
     return test_summary();
 }

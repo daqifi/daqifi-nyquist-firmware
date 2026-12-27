@@ -1387,6 +1387,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
          * zero-channel case does not have to take a second one that can
          * disagree with it. */
         outTerms->totalChannels = total;
+        /* ...and the DIO enable it used, a cap input at zero analog channels
+         * since #1653, for the same reason. */
+        outTerms->dioOn = (uint8_t)dioOn;
     }
     return maxFreq;
 }

@@ -583,7 +583,9 @@ static inline uint32_t Streaming_CapChannelCount(uint32_t totalAnalog, uint32_t 
  *
  * @param interface      StreamingInterface (USB / WiFi / SD / UsbAndSd)
  * @param encoding       StreamingEncoding (PB vs CSV/JSON)
- * @param totalChannels  Total enabled public ADC channels
+ * @param totalChannels  Channels to cap for: the enabled public ADC channels,
+ *                       or 1 for a digital-only session (Streaming_CapChannelCount,
+ *                       #1653)
  * @param isNQ1          1 for NQ1 (12-bit MC12b) — use the 2026-07-05 252 MHz PB
  *                       transport refit (#595). 0 for NQ2/NQ3 (24-bit AD7173 /
  *                       18-bit AD7609), which keep the pre-#595 (200 MHz)
@@ -1062,6 +1064,13 @@ typedef struct {
      *  Not emitted in the capability JSON — it describes the computation, not
      *  the device's advertised capability. */
     uint16_t totalChannels;
+    /** The DIO-port enable THIS computation read (1 = on). Since #1653 it is a
+     *  cap input whenever totalChannels is 0 (a digital-only session takes the
+     *  one-channel cap), so a gate deciding whether to publish these terms
+     *  must use this value, not read the flag again: the other SCPI transport
+     *  can flip the port in between, and the terms would then describe a
+     *  configuration the gate did not see (#1653 review). Not emitted. */
+    uint8_t dioOn;
 } StreamingCapTerms;
 
 /**
