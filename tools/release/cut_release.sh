@@ -311,6 +311,7 @@ require_no_release
 BACKUP_CFG="$(mktemp -t cut_release_cfg.XXXXXX)"
 BUILD_LOG="$(mktemp -t cut_release_build.XXXXXX.log)"
 ZIP_TMP=""
+BUILD_STARTED=0   # #1767: set just before step 3 compiles with DAQIFI_BUILD_KIND=1
 
 # --- 1. flip the default conf to bootloader-linked (include old_hv2_bootld.ld, keep p32MZ excluded) ---
 say "Flipping default config to bootloader-linked (old_hv2_bootld.ld included)"
@@ -333,9 +334,15 @@ cleanup() {
   fi
   # #1767: objects compiled with DAQIFI_BUILD_KIND=1 must not reach the next
   # incremental bench build. MPLAB keeps an object whose flag file predates it,
-  # and the regen does not rewrite an unchanged flag file. The assets are in
-  # the repo root by now, so build/ and dist/ hold nothing to keep.
-  ( cd "$REPO/$PRJ" && rm -rf build dist )
+  # and the regen does not rewrite an unchanged flag file. Only once this cut
+  # has compiled, and only in this tree. build/ goes on every such exit: it
+  # holds only objects, and keeping them is the hazard. dist/ goes only on
+  # success (assets verified in the repo root) and is kept for diagnosis on a
+  # failure; it cannot leak, because with build/ gone the next make relinks it.
+  if [ "$BUILD_STARTED" -eq 1 ]; then
+    rm -rf "$REPO/$PRJ/build"
+    if [ "$rc" -eq 0 ]; then rm -rf "$REPO/$PRJ/dist"; fi
+  fi
   if [ "$KEEP_BL_MK" -eq 0 ]; then
     echo "  regenerating makefiles back to standalone (bench default)…"
     ( powershell.exe -Command "cd \"$(wslpath -w "$REPO/$PRJ")\"; & '$PRJGEN_WIN' -v ." ) >/dev/null 2>&1 \
@@ -432,6 +439,7 @@ grep -q "DAQIFI_BUILD_KIND=1" "$PRJ/nbproject/Makefile-default.mk" \
 
 # --- 3. clean build ---
 say "Clean-building the bootloader-linked hex"
+BUILD_STARTED=1
 ( cd "$PRJ" && rm -rf build dist && "$MAKE" -f nbproject/Makefile-default.mk CONF=default build -j"$(nproc)" ) \
   >"$BUILD_LOG" 2>&1 \
   || { tail -20 "$BUILD_LOG"; die "build failed (see $BUILD_LOG)"; }
