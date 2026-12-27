@@ -13,7 +13,7 @@ and v3.6.2** — neither touched the cap math. ⚠️ **Not so:** v3.6.2 introdu
 **Note (2026‑12‑27): USB caps checked against current firmware ([#1617](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1617)).** The enforced cap is the minimum of the ADC additive term, the scan‑busy bound and the transport term (`Streaming_ComputeMaxFreqTermsForConfigIface`). Computed from the source for the configurations below (NQ1, OBDiag off, default precision 4, no SD log, boot ADC clock):
 - **USB Protocol Buffers, 16 channels: 5,000 Hz is refused (`‑222`).** It has been since v3.6.2, whose freeze‑aware additive term put this cell at 3,756 Hz (#563). v3.7.0 raised it to **4,921 Hz** (#596/#600), still below 5,000, and that is today's cap: **78,736 S/s**. The additive term binds (scan‑busy bound 5,713 Hz, transport 7,058 Hz). This document now quotes 4,921 Hz wherever it quoted 5 kHz / 80 kS/s. The 2026‑06‑12 validation ran 5,000 Hz on v3.6.0, before both changes; 4,921 Hz has not been re‑validated at cap on current firmware.
 - **Every other USB cell is still accepted.** Today's caps, against the table: Protocol Buffers 1 / 5 / 10 ch = 15,798 / 12,998 / 7,407 Hz (table 15,000 / 10,000 / 6,260); CSV 1 / 5 / 10 / 16 ch = 15,263 / 8,533 / 4,188 / 2,835 Hz (table 15,000 / 5,666 / 3,090 / 2,000). The table keeps the validated rates, not the higher caps: a cap above a validated rate is not evidence of zero loss at that cap.
-- **A Protocol Buffers set's size depends on the input codes.** Each channel's value is a raw ADC code sent as a zigzag varint (packed `sint32`, `analog_in_data`): **1 byte for codes 0–63** (below about 77 mV on NQ1's 0–5 V range) and **2 bytes for 64–4095**. So a set of n channels carries its fixed framing and timestamp bytes plus n bytes of values near zero input, and plus 2n bytes once every code is 64 or more (calculated from the encoding): 16 channels above about 77 mV send 16 more bytes per set than 16 channels near zero. Measured on one board (protobuf, precision 4, 30‑minute microSD runs on the development firmware, December 2026, total bytes streamed per set): 9.94, 13.94 and 24.94 bytes per set at 1, 5 and 16 channels with the inputs near zero (8.94 + n), and 40.94 bytes per set at 16 channels with test pattern 3 (8.94 + 2n). Test pattern 3 (`SYSTem:STReam:TEST:PATtern 3`) is the firmware's test pattern that sends each channel's full‑scale code (4095) in place of the ADC value, so every value takes 2 bytes; it measures the bytes, not the ADC read path. **A zero‑loss claim for a Protocol Buffers cell needs a run with every channel's input above about 77 mV**, where every value takes its 2‑byte worst case. CSV and JSON at precision 4 write calibrated volts with a fixed number of digits, so their size does not depend on the value, apart from one byte for a minus sign (a negative calibration offset near zero).
+- **A Protocol Buffers set's size depends on the input codes.** Each channel's value is a raw ADC code sent as a zigzag varint (packed `sint32`, `analog_in_data`): **1 byte for codes 0–63** (below about 77 mV on NQ1's 0–5 V range) and **2 bytes for 64–4095**. So a set of n channels carries its fixed framing and timestamp bytes plus n bytes of values near zero input, and plus 2n bytes once every code is 64 or more (calculated from the encoding): 16 channels above about 77 mV send 16 more bytes per set than 16 channels near zero. Measured on one board (protobuf, precision 4, 30‑minute microSD runs on the development firmware, December 2026, total bytes streamed per set): 9.94, 13.94 and 24.94 bytes per set at 1, 5 and 16 channels with the inputs near zero (8.94 + n), and 40.94 bytes per set at 16 channels with test pattern 3 (8.94 + 2n). Test pattern 3 (`SYSTem:STReam:TEST:PATtern 3`) is the firmware's test pattern that sends each channel's full‑scale code (4095) in place of the ADC value, so every value takes 2 bytes; it measures the bytes, not the ADC read path. **A zero‑loss claim at a rate needs either one run with every input above about 77 mV, or two runs: one with real ADC values and one with test pattern 3.** The two‑run form doesn't test the ADC read and the largest set in the same run. CSV and JSON at precision 4 write calibrated volts with a fixed number of digits, so their size does not depend on the value, apart from one byte for a minus sign (a negative calibration offset near zero).
 - MicroSD, WiFi and USB + SD stay under the 2026‑12‑26 note above until the measurements on the next release.
 
 **Maintainer note:** this doc is the canonical source the web agent uses to update
@@ -51,7 +51,7 @@ Aggregate = channels × per‑channel rate.
 
 | Interface | Encoding | 1 ch | 5 ch | 10 ch | 16 ch (aggregate) | Status |
 |---|---|--:|--:|--:|--:|:--:|
-| **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **4,921 (78,736 S/s)** ⁵ | ✅ validated |
+| **USB** | Protocol Buffers | **15,000** | 10,000 | 6,260 | **4,921 (78,736 S/s)** ⁵ | ✅ validated at 1/5/10 ch ⁶; ⏳ 16 ch not re‑validated ⁵ |
 | **USB** | CSV | 15,000 | 5,666 | 3,090 | 2,000 (≈494 KB/s wire) | ✅ validated |
 | **MicroSD** | Protocol Buffers | **9,000** | 7,500 | 4,500 | **3,750 (60,000 S/s)** | ⚠️ do not quote ³ |
 | **MicroSD** | CSV | 7,500 | 2,470 | 1,900 | 1,500 | ⚠️ do not quote ³ |
@@ -79,19 +79,23 @@ good‑link headroom). The 16‑ch PB cell (3,021 Hz) supersedes the inflated v3
 because the firmware SD cap is over‑set there** (10 ch PB enforced 5,198 → zero‑loss
 4,550; the prior 6,000/5,000 dropped samples) — the table publishes the **zero‑loss
 rate**, not the over‑set cap. The cap derate is tracked in **#574**.
-⁵ **Today's enforced cap, not the validated rate.** 5,000 Hz (validated 2026‑06‑12 on v3.6.0) has been refused since v3.6.2; see the 2026‑12‑27 note at the top. 4,921 Hz has not been re‑validated at cap, and that run needs every channel's input above about 77 mV.
+⁵ **Today's enforced cap, not the validated rate.** 5,000 Hz (validated 2026‑06‑12 on v3.6.0) has been refused since v3.6.2; see the 2026‑12‑27 note at the top. 4,921 Hz has not been re‑validated at cap. That claim needs either one run with every input above about 77 mV, or two runs: one with real ADC values and one with test pattern 3 (see the note at the top). Do not quote 78,736 S/s as zero‑loss until it exists.
+
+⁶ The 2026‑06‑12 Protocol Buffers runs recorded no input level, so they count as the real‑ADC run of the two‑run form at those rates; the test‑pattern‑3 run is still pending. CSV at precision 4 does not depend on the value, so the CSV cells and the 15 kHz single‑channel figure stand on their own.
 
 ---
 
 ## Headline numbers (defensible today — USB, validated)
 
 - **Per channel:** **up to 15 kHz/channel** (USB, 1 channel, zero‑loss).
-- **Aggregate:** **up to 78,736 samples/s** (USB, Protocol Buffers, 16 channels @ 4,921 Hz).
+- **Aggregate:** ⏳ **not quotable yet.** Today's enforced cap is 78,736 samples/s (USB, Protocol Buffers, 16 channels @ 4,921 Hz), but it has not been re‑validated at cap (footnote ⁵).
 - **Wire rate:** **≈0.5 MB/s** CSV straight off USB (16 ch @ 2 kHz, `pc_kbps` ≈ 494). Its voltage precision was not recorded; see the note above the caps table ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).
 
 ### Headline copy options (use only these — all V)
-- "Stream **15 kHz on a single channel** or **78,736 samples/s across all 16** — USB, with **guaranteed zero data loss**."
 - "Up to **15 kHz per channel**, zero data loss."
+
+⏳ **Do not publish until 4,921 Hz is re‑validated (footnote ⁵):**
+- "Stream **15 kHz on a single channel** or **78,736 samples/s across all 16** — USB, with **guaranteed zero data loss**."
 - "Up to **78.7 kS/s aggregate** (16 channels), guaranteed complete."
 
 ### The differentiator to lead with
@@ -120,11 +124,11 @@ caps format‑aware so a quoted rate is one you actually receive intact.)
 
 **Hero / headline** — *overstated, correct down:*
 - Before: "Up to 20kHz×1ch, or 9kHz×16ch = 144ksps aggregate"
-- After: **"Up to 15 kHz per channel, or 78,736 samples/s aggregate across 16 channels — USB, with guaranteed zero data loss."**
+- After: **"Up to 15 kHz per channel — USB, with guaranteed zero data loss."** Add "or 78,736 samples/s aggregate across 16 channels" only once 4,921 Hz is re‑validated (footnote ⁵); until then quote no aggregate figure.
 
 **USB streaming line** — *overstated, correct down:*
 - Before: "USB streaming: 144ksps · PB 16ch @ 9 kHz (5T1+11T2)"
-- After: **"USB streaming: up to 78.7 kS/s — Protocol Buffers, 16 ch @ 4,921 Hz (5T1+11T2), zero‑loss enforced cap."**
+- After, *once 4,921 Hz is re‑validated (footnote ⁵)*: **"USB streaming: up to 78.7 kS/s — Protocol Buffers, 16 ch @ 4,921 Hz (5T1+11T2), zero‑loss enforced cap."** Until then, remove the 144 ksps line rather than replace it.
 
 **MicroSD logging line** — *on hold:*
 - Before: "MicroSD logging: 64ksps · PB 16ch @ 4 kHz (5T1+11T2)"
@@ -160,7 +164,8 @@ photo** with no extractable spec text — regenerate it as a real text/spec shee
 
 ## Validation status & pending work
 
-- **USB (PB + CSV, all channel counts):** ✅ validated — `benchmarks/541_adc_read_path/atcap_20260612_085210.csv` (v3.6.0, zero‑loss, unchanged v3.6.2).
+- **USB CSV (all channel counts) and USB Protocol Buffers at 1/5/10 channels:** ✅ validated — `benchmarks/541_adc_read_path/atcap_20260612_085210.csv` (v3.6.0, zero‑loss, unchanged v3.6.2). The Protocol Buffers runs recorded no input level (footnote ⁶).
+- **USB Protocol Buffers, 16 channels:** ⏳ today's 4,921 Hz cap not re‑validated (footnote ⁵).
 - **MicroSD:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_181627.csv` (v3.6.2 + #573, 60 s steps). 10 ch / 16 ch PB had come in **below** the provisional (SD cap over‑set there; derate tracked in #574).
 - **WiFi:** ⚠️ do not quote (2026‑12‑26) — see the dated note at the top. Basis: `benchmarks/atcap_20260629_192641.csv` (v3.6.2 + #573, 60 s walk‑down).
 - **USB+SD:** ⏳ provisional — not yet re‑validated on v3.6.2 (lower priority unless headlined).
