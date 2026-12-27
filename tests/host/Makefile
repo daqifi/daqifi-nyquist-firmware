@@ -2529,7 +2529,7 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	   > $(DISABLE945_UPD) \
 	   && grep -q 'bool willStop = ' $(DISABLE945_UPD) \
 	   && tr -d '\r' < $(WIFI_MGR_SRC) \
-	   | awk 'index($$0, "static void DeinitCommit(void) {") == 1 || index($$0, "bool wifi_manager_Deinit() {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 2) exit 3 }' \
+	   | awk 'index($$0, "static void DisableBssDisconnect(stateMachineInst_t * const pInstance) {") == 1 || index($$0, "static void DeinitCommit(void) {") == 1 || index($$0, "bool wifi_manager_Deinit() {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 3) exit 3 }' \
 	   > $(DISABLE945_UPD).deinit \
 	   && [ "`tail -1 $(DISABLE945_UPD).deinit`" = "}" ] \
 	   && cat $(DISABLE945_UPD).deinit > $(DISABLE945_UPD).tmp && cat $(DISABLE945_UPD) >> $(DISABLE945_UPD).tmp \
@@ -2545,12 +2545,16 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	 && printf '%s' "$$pp" | grep -qF 'returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_TRAN; pInstance->nextState = MainState; mdns_responder_Stop();' \
 	 && printf '%s' "$$pp" | grep -qF 'sysObj.drvWifiWinc = SYS_MODULE_OBJ_INVALID; returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_TRAN; pInstance->nextState = MainState; } break;' \
 	 && printf '%s' "$$pp" | grep -qF 'if (!pInstance->pWifiSettings->isEnabled) { LOG_I("WiFi: disabled during its init - radio not started"); break; }' \
+	 && printf '%s' "$$pp" | grep -qF 'if (event == WIFI_MANAGER_EVENT_DEINIT || event == WIFI_MANAGER_EVENT_INIT || event == WIFI_MANAGER_EVENT_REINIT) { LOG_E("WiFi SendEvent: queue full, draining for lifecycle event=%u", (unsigned)event); wifi_manager_event_t drop; while (xQueueReceive(gEventQH, &drop, 0) == pdPASS) { } if (xQueueSend(gEventQH, &event, 0) == pdPASS) { return true; } }' \
 	 && test "`printf '%s' "$$pp" | grep -oF 'gApplyInProgress = false;' | wc -l`" = 9 \
 	 && test "`tr -d '\r' < $(WIFI_MGR_SRC) | awk '/case WIFI_MANAGER_EVENT_REINIT:/ { r = 1 } r && $$0 == "            if (!pInstance->pWifiSettings->isEnabled) {" { p = 1; r = 0 } p { print } p && $$0 == "            }" { exit }' | grep -c 'gApplyInProgress'`" = 0 \
+	 && test "`tr -d '\r' < $(WIFI_MGR_SRC) | awk '/case WIFI_MANAGER_EVENT_REINIT:/ { r = 1 } r && $$0 == "            if (!pInstance->pWifiSettings->isEnabled) {" { p = 1; r = 0 } p { print } p && $$0 == "            }" { exit }' | grep -c 'DisableBssDisconnect(pInstance);'`" = 1 \
 	 || { echo "ERROR: #945 -- a MainState rule the order model uses changed: EXIT resets the"; \
 	      echo "       queue; a transition runs EXIT then ENTRY; ENTRY queues INIT iff isEnabled;"; \
 	      echo "       DEINIT and the REINIT fresh-init fallback transition to MainState; INIT"; \
-	      echo "       starts nothing when disabled; REINIT's !isEnabled branch leaves the gate;"; \
+	      echo "       starts nothing when disabled; REINIT's !isEnabled branch leaves the gate"; \
+	      echo "       and calls DisableBssDisconnect(pInstance) once; a full queue drops its"; \
+	      echo "       stale events to force a lifecycle event in (g_queue_stalled);"; \
 	      echo "       "= false" appears 9 times (8 releases). Re-derive run_queue() first."; exit 1; }
 	@tr -d '\r' < $(WIFI_MGR_SRC) \
 	   | awk 'index($$0, "static void ColdInitAdoptRuntimeSettings(wifi_manager_settings_t *pLive) {") == 1 || index($$0, "static bool StandbyReinitAdoptAndRequest(void) {") == 1 || index($$0, "static bool StandbyReinitRequestLocked(bool userEnabled) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 3) exit 3 }' \

@@ -97,10 +97,30 @@ typedef struct { uint16_t value; } wifi_manager_stateFlag_t;
 static uint8_t GetEventFlagStatus(wifi_manager_stateFlag_t f, uint16_t flag) { return (f.value & flag) != 0; }
 
 static wifi_manager_settings_t g_live;
-static struct {
+typedef int DRV_HANDLE;
+#define DRV_HANDLE_INVALID (-1)
+typedef struct {
     wifi_manager_stateFlag_t eventFlags;
     wifi_manager_settings_t *pWifiSettings;
-} gStateMachineContext = { { 0 }, &g_live };
+    DRV_HANDLE wdrvHandle;
+} stateMachineInst_t;
+static stateMachineInst_t gStateMachineContext = { { 0 }, &g_live, DRV_HANDLE_INVALID };
+
+/* DisableBssDisconnect's dependencies (the REINIT !isEnabled disconnect) */
+#define WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING (1u << 10)
+static void SetEventFlag(wifi_manager_stateFlag_t *f, uint16_t flag) { f->value |= flag; }
+static void ResetEventFlag(wifi_manager_stateFlag_t *f, uint16_t flag) { f->value &= (uint16_t)~flag; }
+typedef enum {
+    WDRV_WINC_STATUS_OK, WDRV_WINC_STATUS_REQUEST_ERROR,
+    WDRV_WINC_STATUS_INVALID_ARG, WDRV_WINC_STATUS_DISCONNECT_FAIL
+} WDRV_WINC_STATUS;
+static int g_disc_calls;
+static WDRV_WINC_STATUS g_disc_status;  /* what an OPEN handle's disconnect returns */
+static WDRV_WINC_STATUS WDRV_WINC_BSSDisconnect(DRV_HANDLE h) {
+    g_disc_calls++;
+    return h == DRV_HANDLE_INVALID ? WDRV_WINC_STATUS_INVALID_ARG   /* wdrv_winc_sta.c:489 */
+                                   : g_disc_status;
+}
 
 #define WIFI_APPLY_GATE_TIMEOUT_MS 30000u
 static volatile bool gApplyInProgress;
@@ -113,8 +133,15 @@ static bool g_queue_full;
 static int g_reinits, g_deinits;
 static wifi_manager_event_t g_q[32];
 static int g_qn;
+/* g_queue_full: the enqueue fails outright (the real SendEvent's forced
+ * re-send failed too). g_queue_stalled: the WifiTask is not draining, so the
+ * queue stays full; the real SendEvent then drops the stale events and forces
+ * a lifecycle event in (pinned by the Makefile). */
+static bool g_queue_stalled;
 static bool SendEvent(wifi_manager_event_t e) {
-    if (g_queue_full || g_qn == 32) return false;
+    if (g_queue_full) return false;
+    if (g_queue_stalled) { g_qn = 0; g_queue_stalled = false; }
+    if (g_qn == 32) return false;
     if (e == WIFI_MANAGER_EVENT_REINIT) g_reinits++;
     if (e == WIFI_MANAGER_EVENT_DEINIT) g_deinits++;
     g_q[g_qn++] = e;
@@ -147,6 +174,7 @@ static char g_radio_ssid[33];
 static int g_radio_on_with_f;  /* times a radio came up named "F" */
 static void radio_up(void) {
     g_radio_on = true;
+    gStateMachineContext.wdrvHandle = 1;        /* INIT opened the driver */
     strcpy(g_radio_ssid, g_live.ssid);
     if (strcmp(g_live.ssid, "F") == 0) g_radio_on_with_f++;
     gApplyInProgressDeadlineTick = 0;   /* AP_STARTED / STA_CONNECTED */
@@ -154,6 +182,7 @@ static void radio_up(void) {
 }
 static void transition(void) {          /* EXIT resets the queue, then ENTRY */
     g_qn = 0;
+    gStateMachineContext.wdrvHandle = DRV_HANDLE_INVALID;  /* DEINIT/ENTRY; flags kept */
     if (g_live.isEnabled) SendEvent(WIFI_MANAGER_EVENT_INIT);
 }
 static void run_queue(void) {
@@ -166,6 +195,7 @@ static void run_queue(void) {
         } else if (e == WIFI_MANAGER_EVENT_INIT) {
             if (g_live.isEnabled) radio_up();   /* #1602: not if disabled meanwhile */
         } else if (!g_live.isEnabled) {
+            DisableBssDisconnect(&gStateMachineContext);  /* the real code */
             g_radio_on = false;                 /* REINIT !isEnabled branch */
         } else if (g_radio_on) {
             radio_up();                         /* REINIT reconfigure */
@@ -199,9 +229,14 @@ static void fresh(bool appliedEnabled) {
     g_live.isEnabled = appliedEnabled;
     strcpy(g_live.ssid, "OLD");
     gStateMachineContext.eventFlags.value = 0;
+    /* open if the radio is up; OFF means a #945 disable's DEINIT closed it */
+    gStateMachineContext.wdrvHandle = appliedEnabled ? 1 : DRV_HANDLE_INVALID;
+    g_disc_calls = 0;
+    g_disc_status = WDRV_WINC_STATUS_OK;
     gApplyInProgress = false;
     gApplyInProgressDeadlineTick = 0;
     g_queue_full = false;
+    g_queue_stalled = false;
     g_reinits = 0;
     g_deinits = 0;
     g_qn = 0;
@@ -525,6 +560,91 @@ TEST(an_enable_that_runs_while_a_disable_waits_in_iperf2_stop_ends_on) {
     ASSERT_TRUE(strcmp(g_radio_ssid, "T") == 0);
 }
 
+/* fw1762 r4: after a #945 disable (driver closed), ENAbled 1 + APPLY +
+ * ENAbled 0 + APPLY in one USB write queues [REINIT, DEINIT] with isEnabled 0.
+ * The REINIT's disable branch must not disconnect a closed handle: no
+ * TEARDOWN_PENDING (a stale one is cleared) and no LOG_E. */
+TEST(an_on_off_burst_after_a_disable_disconnects_nothing_and_logs_nothing) {
+    fresh(true);
+    wifi_manager_settings_t off = disabled_settings();
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    run_queue();
+    ASSERT_EQ(gStateMachineContext.wdrvHandle, DRV_HANDLE_INVALID);
+    SetEventFlag(&gStateMachineContext.eventFlags, WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    g_disc_calls = 0;
+    g_log_e = 0;
+    wifi_manager_settings_t on = enabled_settings("B");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&on));
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    ASSERT_EQ(g_qn, 2);
+    ASSERT_EQ(g_q[0], WIFI_MANAGER_EVENT_REINIT);
+    ASSERT_EQ(g_q[1], WIFI_MANAGER_EVENT_DEINIT);
+    run_queue();
+    ASSERT_FALSE(g_radio_on);
+    ASSERT_EQ(g_disc_calls, 0);
+    ASSERT_FALSE(gStateMachineContext.eventFlags.value & WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    ASSERT_EQ(g_log_e, 0);
+}
+
+/* Control for the case above: on an OPEN handle the same branch still records
+ * a failed disconnect (TEARDOWN_PENDING + LOG_E) and clears on success. */
+TEST(the_disable_disconnect_on_an_open_handle_keeps_its_1060_record) {
+    fresh(true);
+    g_disc_status = WDRV_WINC_STATUS_DISCONNECT_FAIL;
+    DisableBssDisconnect(&gStateMachineContext);
+    ASSERT_EQ(g_disc_calls, 1);
+    ASSERT_TRUE(gStateMachineContext.eventFlags.value & WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    ASSERT_EQ(g_log_e, 1);
+    g_disc_status = WDRV_WINC_STATUS_REQUEST_ERROR;
+    DisableBssDisconnect(&gStateMachineContext);
+    ASSERT_FALSE(gStateMachineContext.eventFlags.value & WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    ASSERT_EQ(g_log_e, 1);
+    ASSERT_EQ(g_crit_depth, 0);
+}
+
+/* A WifiTask that does not drain for SECONDS (bench, main: an INIT retry loop
+ * under SPI contention) does not refuse the stop: SendEvent waits 20 ms,
+ * drops the stale events and forces the DEINIT in, so the APPLY is accepted,
+ * the state commits only now, and the radio goes off when the task resumes.
+ * Nothing retries, so a one-shot g_queue_full is the whole refused case. */
+TEST(a_disable_while_the_wifi_task_stalls_is_accepted_and_ends_off) {
+    fresh(true);
+    for (int i = 0; i < 20; i++) g_q[g_qn++] = WIFI_MANAGER_EVENT_INIT;
+    g_queue_stalled = true;
+    gApplyInProgress = true;                    /* another APPLY's claim */
+    gApplyInProgressDeadlineTick = 4242u;
+    wifi_manager_settings_t off = disabled_settings();
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    ASSERT_EQ(g_qn, 1);
+    ASSERT_EQ(g_q[0], WIFI_MANAGER_EVENT_DEINIT);
+    ASSERT_FALSE(g_live.isEnabled);
+    ASSERT_FALSE(gApplyInProgress);
+    ASSERT_TRUE(g_radio_on);                    /* until the task resumes */
+    run_queue();
+    ASSERT_FALSE(g_radio_on);
+    ASSERT_EQ(g_qn, 0);
+    ASSERT_EQ(g_log_e, 0);
+}
+
+/* Refused (the forced re-send failed too): old settings, false (-200), and
+ * nothing pending, so a later drain leaves the radio on and a retry after it
+ * is accepted -- no dependence on a later drain. */
+TEST(a_refused_disable_leaves_nothing_pending_and_a_retry_is_accepted) {
+    fresh(true);
+    g_queue_full = true;
+    wifi_manager_settings_t off = disabled_settings();
+    ASSERT_FALSE(wifi_manager_UpdateNetworkSettings(&off));
+    ASSERT_TRUE(g_live.isEnabled);
+    ASSERT_TRUE(strcmp(g_live.ssid, "OLD") == 0);
+    g_queue_full = false;
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(g_live.isEnabled);
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    run_queue();
+    ASSERT_FALSE(g_radio_on);
+}
+
 TEST(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path) {
     fresh(true);
     gStateMachineContext.eventFlags.value = WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED;
@@ -792,6 +912,10 @@ int main(void) {
     RUN(a_tcp_apply_preempted_after_its_copy_by_a_usb_disable_ends_off);
     RUN(a_usb_enable_preempting_a_disable_after_its_deinit_is_queued_ends_on);
     RUN(an_enable_that_runs_while_a_disable_waits_in_iperf2_stop_ends_on);
+    RUN(an_on_off_burst_after_a_disable_disconnects_nothing_and_logs_nothing);
+    RUN(the_disable_disconnect_on_an_open_handle_keeps_its_1060_record);
+    RUN(a_disable_while_the_wifi_task_stalls_is_accepted_and_ends_off);
+    RUN(a_refused_disable_leaves_nothing_pending_and_a_retry_is_accepted);
     RUN(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path);
     RUN(wifi_module_update_enter_and_leave_with_enabled_0_take_the_gated_path_and_queue_no_stop);
     RUN(warm_reinit_adopts_wpa_staged_in_standby);

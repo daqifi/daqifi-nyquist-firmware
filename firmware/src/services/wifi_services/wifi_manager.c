@@ -1485,6 +1485,30 @@ static bool SendEvent(wifi_manager_event_t event) {
     return false;
 }
 
+// The REINIT !isEnabled branch's forced disconnect and its #1060 record,
+// lifted so a host test runs it. #945: since a disable stop closes the driver
+// (DEINIT), a later burst can run this branch on DRV_HANDLE_INVALID: no
+// association, so nothing to disconnect, nothing outstanding, no LOG_E.
+static void DisableBssDisconnect(stateMachineInst_t * const pInstance) {
+    const WDRV_WINC_STATUS discStatus = (DRV_HANDLE_INVALID == pInstance->wdrvHandle)
+            ? WDRV_WINC_STATUS_OK : WDRV_WINC_BSSDisconnect(pInstance->wdrvHandle);
+    const bool reachedChip =
+        ((WDRV_WINC_STATUS_OK == discStatus) ||
+         (WDRV_WINC_STATUS_REQUEST_ERROR == discStatus));
+    taskENTER_CRITICAL();
+    if (reachedChip) {
+        ResetEventFlag(&pInstance->eventFlags,
+                       WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    } else {
+        SetEventFlag(&pInstance->eventFlags,
+                     WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
+    }
+    taskEXIT_CRITICAL();
+    if (!reachedChip) {
+        LOG_E("WiFi: BSS disconnect failed on disable (status=%d)", (int)discStatus);
+    }
+}
+
 static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * const pInstance, uint16_t event) {
     wifi_manager_stateMachineReturnStatus_t returnStatus = WIFI_MANAGER_STATE_MACHINE_RETURN_STATUS_HANDLED;
     switch (event) {
@@ -2298,7 +2322,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_CONNECTED);
                 ResetEventFlag(&pInstance->eventFlags, WIFI_MANAGER_STATE_FLAG_STA_STARTED);
                 ArmApplyTeardownDeadline();  // #423: demote the impending async disconnect callback
-                {
+                {   // the disconnect itself: DisableBssDisconnect (#945 lift)
                     // Log unexpected return values (Qodo /improve pass 5
                     // importance 6).  REQUEST_ERROR is the harmless
                     // "isConnected already false" case; OK is success.
@@ -2328,22 +2352,7 @@ static wifi_manager_stateMachineReturnStatus_t MainState(stateMachineInst_t * co
                      * same reason and in the same shape -- see the
                      * TEARDOWN_PENDING consumer for why the fresh-init arm
                      * cannot clear a stuck isConnected by itself. */
-                    const WDRV_WINC_STATUS discStatus = WDRV_WINC_BSSDisconnect(pInstance->wdrvHandle);
-                    const bool reachedChip =
-                        ((WDRV_WINC_STATUS_OK == discStatus) ||
-                         (WDRV_WINC_STATUS_REQUEST_ERROR == discStatus));
-                    taskENTER_CRITICAL();
-                    if (reachedChip) {
-                        ResetEventFlag(&pInstance->eventFlags,
-                                       WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
-                    } else {
-                        SetEventFlag(&pInstance->eventFlags,
-                                     WIFI_MANAGER_STATE_FLAG_TEARDOWN_PENDING);
-                    }
-                    taskEXIT_CRITICAL();
-                    if (!reachedChip) {
-                        LOG_E("WiFi: BSS disconnect failed on disable (status=%d)", (int)discStatus);
-                    }
+                    DisableBssDisconnect(pInstance);
                 }
                 // #517: invalidate synchronously here, not just via the async
                 // StaEventCallback — BSSDisconnect's disconnect callback can
