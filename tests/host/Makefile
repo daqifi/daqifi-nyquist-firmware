@@ -2514,8 +2514,9 @@ $(UPDATE1580_BIN): test_1580_update_rollback.c test_framework.h $(WIFI_MGR_SRC) 
 # #945: a powered ENAbled 0 + APPLY of a radio whose applied copy was enabled
 # takes the deinit path (wifi_manager_Deinit: one DEINIT, gate released,
 # rolled back on enqueue failure), and the first power-up adopts the whole
-# runtime WiFi copy (MAC kept). The real wifi_manager_UpdateNetworkSettings,
-# wifi_manager_Deinit and ColdInitAdoptRuntimeSettings are spliced verbatim;
+# runtime WiFi copy (MAC kept), as the warm standby->powered re-init does
+# (#1764, StandbyReinitAdoptAndRequest, spliced with StandbyReinitRequestLocked). The real wifi_manager_UpdateNetworkSettings,
+# wifi_manager_Deinit (with DeinitCommit) and ColdInitAdoptRuntimeSettings are spliced verbatim;
 # the episode block comes from the #1580 clear rule's header, so that rule
 # runs first. Each must be found exactly once and end in '}'. The order cases
 # MODEL the WifiTask; the pins below hold each rule the model uses.
@@ -2528,7 +2529,7 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	   > $(DISABLE945_UPD) \
 	   && grep -q 'bool willStop = ' $(DISABLE945_UPD) \
 	   && tr -d '\r' < $(WIFI_MGR_SRC) \
-	   | awk 'index($$0, "bool wifi_manager_Deinit() {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	   | awk 'index($$0, "static void DeinitCommit(void) {") == 1 || index($$0, "bool wifi_manager_Deinit() {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 2) exit 3 }' \
 	   > $(DISABLE945_UPD).deinit \
 	   && [ "`tail -1 $(DISABLE945_UPD).deinit`" = "}" ] \
 	   && cat $(DISABLE945_UPD).deinit > $(DISABLE945_UPD).tmp && cat $(DISABLE945_UPD) >> $(DISABLE945_UPD).tmp \
@@ -2552,13 +2553,16 @@ $(DISABLE945_BIN): test_945_disable_apply.c test_framework.h $(WIFI_MGR_SRC) $(C
 	      echo "       starts nothing when disabled; REINIT's !isEnabled branch leaves the gate;"; \
 	      echo "       "= false" appears 9 times (8 releases). Re-derive run_queue() first."; exit 1; }
 	@tr -d '\r' < $(WIFI_MGR_SRC) \
-	   | awk 'index($$0, "static void ColdInitAdoptRuntimeSettings(wifi_manager_settings_t *pLive) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 1) exit 3 }' \
+	   | awk 'index($$0, "static void ColdInitAdoptRuntimeSettings(wifi_manager_settings_t *pLive) {") == 1 || index($$0, "static bool StandbyReinitAdoptAndRequest(void) {") == 1 || index($$0, "static bool StandbyReinitRequestLocked(bool userEnabled) {") == 1 { n++; p = 1 } p { print } p && /^}/ { p = 0 } END { if (n != 3) exit 3 }' \
 	   > $(DISABLE945_COLD) \
 	   && [ "`tail -1 $(DISABLE945_COLD)`" = "}" ] \
-	   || { echo "ERROR: #945 -- could not splice ColdInitAdoptRuntimeSettings out of $(WIFI_MGR_SRC)"; \
+	   || { echo "ERROR: #945 -- could not splice ColdInitAdoptRuntimeSettings, StandbyReinitAdoptAndRequest"; \
+	        echo "       and StandbyReinitRequestLocked (once each) out of $(WIFI_MGR_SRC)"; \
 	        rm -f $(DISABLE945_COLD); exit 1; }
 	@n=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -c '^    ColdInitAdoptRuntimeSettings(pSettings);$$'`; \
-	 test "$$n" = 1 || { echo "ERROR: #945 -- wifi_manager_Init must call ColdInitAdoptRuntimeSettings(pSettings) exactly once (found $$n)"; \
+	 w=`tr -d '\r' < $(WIFI_MGR_SRC) | grep -c '^        if (StandbyReinitAdoptAndRequest()) {$$'`; \
+	 test "$$n" = 1 -a "$$w" = 1 || { echo "ERROR: #945 -- wifi_manager_Init must call ColdInitAdoptRuntimeSettings(pSettings) (cold)"; \
+	   echo "       and StandbyReinitAdoptAndRequest() (#1764, warm) exactly once each (found $$n, $$w)"; \
 	   rm -f $(DISABLE945_UPD) $(DISABLE945_COLD); exit 1; }
 	$(CC) $(CFLAGS) -I. -o $@ test_945_disable_apply.c
 
@@ -9886,6 +9890,7 @@ WIFI881_FNS := 'static bool ArmHardResetForLocked(uint32_t delayMs) {' \
                'static bool MaybeResetWincForInitFault(void) {' \
                'static bool StandbyReinitRequestLocked(bool userEnabled) {' \
                'static hard_reset_result_t HardResetImpl(void) {' \
+               'static void DeinitCommit(void) {' \
                'bool wifi_manager_Deinit() {' 'bool wifi_manager_PowerOff(void) {' \
                'bool wifi_manager_HardReset(void) {' 'static void MaybeResetWincForRxDone(void) {' \
                'static void ZeroGrantWindowRestart(void) {' \

@@ -65,7 +65,7 @@ static struct {
 static volatile bool gApplyInProgress;
 static volatile TickType_t gApplyInProgressDeadlineTick;
 
-typedef enum { WIFI_MANAGER_EVENT_REINIT = 7 } wifi_manager_event_t;
+typedef enum { WIFI_MANAGER_EVENT_REINIT = 7, WIFI_MANAGER_EVENT_DEINIT = 8 } wifi_manager_event_t;
 static bool g_queue_full;
 static int g_reinits;
 static bool SendEvent(wifi_manager_event_t e) {
@@ -76,7 +76,8 @@ static bool SendEvent(wifi_manager_event_t e) {
 
 /* #945: the disable stop. Not reached here: fresh() zeroes the applied copy,
  * so no update stops a running radio (test_945_disable_apply.c covers it). */
-static bool wifi_manager_Deinit(void) { return true; }
+static void Iperf2_Stop(void) { }
+static void DeinitCommit(void) { }
 
 /* #1602 */
 static volatile TickType_t gWifiReinitDeadlineTick;

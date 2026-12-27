@@ -25,6 +25,11 @@
  * and ENAbled 1 beside a new name/security/password never brings up the old
  * ones.
  *
+ * PART 3 (#1764) -- StandbyReinitAdoptAndRequest (spliced into gen_945_cold.h
+ * with StandbyReinitRequestLocked): the warm standby->powered re-init adopts
+ * the same whole copy, MAC kept, inside the critical section that takes the
+ * bring-up request. These cases RUN the real code.
+ *
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -37,8 +42,18 @@ static TickType_t g_tick = 1000u;
 static TickType_t xTaskGetTickCount(void) { return g_tick; }
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 static int g_crit_depth;
+/* Preemption: another task's whole command runs at one chosen point, once --
+ * leaving the first outermost critical section (HOOK_CRIT), inside
+ * BoardData_Set i.e. after an update's settings copy (HOOK_COPIED), right
+ * after a DEINIT is queued (HOOK_QUEUED), or while Iperf2_Stop blocks. */
+enum { HOOK_NONE, HOOK_CRIT, HOOK_COPIED, HOOK_QUEUED, HOOK_IPERF };
+static int g_hook_at;
+static void (*g_hook)(void);
+static void fire(int at) {
+    if (g_hook_at == at && g_hook != NULL) { void (*f)(void) = g_hook; g_hook = NULL; f(); }
+}
 #define taskENTER_CRITICAL() (g_crit_depth++)
-#define taskEXIT_CRITICAL() (g_crit_depth--)
+#define taskEXIT_CRITICAL() do { if (--g_crit_depth == 0) fire(HOOK_CRIT); } while (0)
 
 #include "gen_1580_fns.h"
 
@@ -70,7 +85,8 @@ enum { BOARDDATA_POWER_DATA, BOARDDATA_WIFI_SETTINGS };
 enum { BOARDRUNTIME_WIFI_SETTINGS };
 static tPowerData g_power = { POWERED_UP };
 static void *BoardData_Get(int what, int i) { (void)i; return what == BOARDDATA_POWER_DATA ? &g_power : NULL; }
-static void BoardData_Set(int what, int i, void *p) { (void)what; (void)i; (void)p; }
+static void fire(int at);
+static void BoardData_Set(int what, int i, void *p) { (void)what; (void)i; (void)p; fire(HOOK_COPIED); }
 static wifi_manager_settings_t g_rt;
 static bool g_rt_null;
 static void *BoardRunTimeConfig_Get(int what) { (void)what; return g_rt_null ? NULL : &g_rt; }
@@ -102,6 +118,7 @@ static bool SendEvent(wifi_manager_event_t e) {
     if (e == WIFI_MANAGER_EVENT_REINIT) g_reinits++;
     if (e == WIFI_MANAGER_EVENT_DEINIT) g_deinits++;
     g_q[g_qn++] = e;
+    if (e == WIFI_MANAGER_EVENT_DEINIT) fire(HOOK_QUEUED);
     return true;
 }
 
@@ -112,10 +129,14 @@ static void WincInitFaultEpisodeEndLocked(void) { g_episode_ends++; }
 /* wifi_manager_Deinit's other dependencies */
 static int g_iperf_stops, g_link_invalidations, g_send_reasons_taken;
 static uint32_t gRxResetHandled, g_hif_rx_requests;
-static void Iperf2_Stop(void) { g_iperf_stops++; }
+static void Iperf2_Stop(void) { g_iperf_stops++; fire(HOOK_IPERF); }
 static uint32_t hif_rx_reset_requests(void) { return g_hif_rx_requests; }
 static const char *hif_take_send_reset_reason(void) { g_send_reasons_taken++; return NULL; }
 static void InvalidateStaLinkState(void) { g_link_invalidations++; }
+
+static volatile bool gWincDeepPowerOff;
+static bool StandbyReinitRequestLocked(bool userEnabled);
+static void ColdInitAdoptRuntimeSettings(wifi_manager_settings_t *pLive);
 
 #include "gen_945_update.h"
 #include "gen_945_cold.h"
@@ -190,6 +211,8 @@ static void fresh(bool appliedEnabled) {
     g_radio_on = appliedEnabled;
     strcpy(g_radio_ssid, appliedEnabled ? "OLD" : "");
     g_radio_on_with_f = 0;
+    g_hook_at = HOOK_NONE;
+    g_hook = NULL;
     g_log_e = 0;
     g_power.powerState = POWERED_UP;
     gWifiReinitDeadlineTick = 0;
@@ -279,13 +302,19 @@ TEST(enabled_apply_is_unchanged_it_claims_the_gate_and_queues_one_reinit) {
 TEST(a_stop_that_cannot_be_queued_rolls_the_settings_back_and_returns_false) {
     fresh(true);
     g_queue_full = true;
+    gApplyInProgress = true;                    /* another APPLY's claim */
+    gApplyInProgressDeadlineTick = 4242u;
     const uint32_t gen = gStaLink.gen;
     wifi_manager_settings_t s = disabled_settings();
     ASSERT_FALSE(wifi_manager_UpdateNetworkSettings(&s));
     ASSERT_TRUE(g_live.isEnabled);              /* still running, still says so */
     ASSERT_TRUE(strcmp(g_live.ssid, "OLD") == 0);
     ASSERT_EQ(g_log_e, 1);
-    ASSERT_FALSE(gApplyInProgress);
+    ASSERT_TRUE(gApplyInProgress);              /* r3: DEINIT is queued first, */
+    ASSERT_EQ(gApplyInProgressDeadlineTick, 4242);  /* so nothing else changed */
+    ASSERT_EQ(g_iperf_stops, 1);    /* except iperf2, stopped before the chip */
+    ASSERT_EQ(g_link_invalidations, 0);
+    ASSERT_EQ(gRxResetHandled, 0);
     ASSERT_TRUE(gStaLink.episodeOpen);
     ASSERT_EQ(gStaLink.gen, gen);
 }
@@ -415,6 +444,87 @@ TEST(on_off_on_off_in_quick_succession_ends_off) {
     }
 }
 
+/* LAST WRITER WINS. A TCP enabled APPLY ("T", WifiTask, priority 2) claims
+ * the gate; a USB disable (priority 7) preempts it before its settings copy
+ * and runs whole (DEINIT, the claim released). The TCP APPLY resumes, copies
+ * isEnabled 1 and queues its REINIT: [DEINIT, REINIT] -> ON, "T". */
+static void usb_disable(void) {
+    wifi_manager_settings_t off = disabled_settings();
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+}
+TEST(a_tcp_apply_preempted_before_its_copy_by_a_usb_disable_ends_on) {
+    fresh(true);
+    g_hook_at = HOOK_CRIT;
+    g_hook = usb_disable;
+    wifi_manager_settings_t t = enabled_settings("T");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&t));
+    ASSERT_TRUE(g_hook == NULL);              /* the disable did run inside */
+    ASSERT_EQ(g_deinits, 1);
+    ASSERT_EQ(g_q[0], WIFI_MANAGER_EVENT_DEINIT);
+    ASSERT_EQ(g_q[1], WIFI_MANAGER_EVENT_REINIT);
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(strcmp(g_radio_ssid, "T") == 0);
+    ASSERT_FALSE(gApplyInProgress);
+}
+
+/* The same race one step later: preempted AFTER its copy, before its REINIT
+ * is queued. The disable's copy is now the last write, so it ends OFF even
+ * though the TCP APPLY returns last: the final state is the last settings
+ * copy's, not the last reply's. */
+TEST(a_tcp_apply_preempted_after_its_copy_by_a_usb_disable_ends_off) {
+    fresh(true);
+    g_hook_at = HOOK_COPIED;
+    g_hook = usb_disable;
+    wifi_manager_settings_t t = enabled_settings("T");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&t));
+    ASSERT_TRUE(g_hook == NULL);
+    run_queue();
+    ASSERT_FALSE(g_radio_on);
+    ASSERT_FALSE(gApplyInProgress);
+}
+
+/* A USB enable ("U") preempts a TCP disable after its DEINIT is queued and
+ * before DeinitCommit: the enable copied last, so it must end ON. (If
+ * DeinitCommit rewrote isEnabled 0 it would end OFF.) */
+static void usb_enable(void) {
+    wifi_manager_settings_t u = enabled_settings("U");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&u));
+}
+TEST(a_usb_enable_preempting_a_disable_after_its_deinit_is_queued_ends_on) {
+    fresh(true);
+    g_hook_at = HOOK_QUEUED;
+    g_hook = usb_enable;
+    wifi_manager_settings_t off = disabled_settings();
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    ASSERT_TRUE(g_hook == NULL);
+    ASSERT_EQ(g_q[0], WIFI_MANAGER_EVENT_DEINIT);
+    ASSERT_EQ(g_q[1], WIFI_MANAGER_EVENT_REINIT);
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(strcmp(g_radio_ssid, "U") == 0);
+}
+
+/* A TCP enable that runs whole while a USB disable waits in Iperf2_Stop
+ * (after the disable's copy, before its DEINIT): it copied last -> ON. */
+static void tcp_enable(void) {
+    wifi_manager_settings_t t = enabled_settings("T");
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&t));
+}
+TEST(an_enable_that_runs_while_a_disable_waits_in_iperf2_stop_ends_on) {
+    fresh(true);
+    g_hook_at = HOOK_IPERF;
+    g_hook = tcp_enable;
+    wifi_manager_settings_t off = disabled_settings();
+    ASSERT_TRUE(wifi_manager_UpdateNetworkSettings(&off));
+    ASSERT_TRUE(g_hook == NULL);
+    ASSERT_EQ(g_q[0], WIFI_MANAGER_EVENT_REINIT);
+    ASSERT_EQ(g_q[1], WIFI_MANAGER_EVENT_DEINIT);
+    run_queue();
+    ASSERT_TRUE(g_radio_on);
+    ASSERT_TRUE(strcmp(g_radio_ssid, "T") == 0);
+}
+
 TEST(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path) {
     fresh(true);
     gStateMachineContext.eventFlags.value = WIFI_MANAGER_STATE_FLAG_WIFI_FW_UPDATE_REQUESTED;
@@ -530,6 +640,140 @@ TEST(cold_init_never_brings_up_the_old_name_or_security) {
     ASSERT_EQ(g_crit_depth, 0);
 }
 
+/* ---- PART 3 (#1764): the warm standby->powered re-init ---- */
+
+/* The state-machine copy as the standby Deinit leaves it: isEnabled 0, the
+ * applied open AP with the MAC-suffixed default name, the chip's MAC, a
+ * deep-power-down latch and a pending deferred INIT to cancel. The runtime
+ * copy starts equal to what was applied (enabled), with a factory-zero MAC. */
+static void warm_standby(void) {
+    memset(&g_live, 0, sizeof(g_live));
+    g_live.networkMode = MODE_AP;
+    strcpy(g_live.ssid, "DAQiFi-95A7");
+    strcpy(g_live.hostName, "DAQiFi-95A7");
+    g_live.securityMode = SEC_OPEN;
+    g_live.ipAddr = 0xC0A80101u;
+    g_live.tcpPort = 9760;
+    memcpy(g_live.macAddr.addr, "\xAA\xBB\xCC\xDD\x95\xA7", 6);
+    memcpy(&g_rt, &g_live, sizeof(g_rt));
+    g_rt.isEnabled = true;
+    memset(&g_rt.macAddr, 0, sizeof(g_rt.macAddr));
+    g_live.isEnabled = false;               /* Deinit zeroed it */
+    g_rt_null = false;
+    g_crit_depth = 0;
+    gWincDeepPowerOff = true;
+    gWifiReinitDeadlineTick = 1234u;
+    gStateMachineContext.pWifiSettings = &g_live;
+    g_hook_at = HOOK_NONE;
+    g_hook = NULL;
+}
+static void assert_mac_kept(void) {
+    ASSERT_TRUE(memcmp(g_live.macAddr.addr, "\xAA\xBB\xCC\xDD\x95\xA7", 6) == 0);
+}
+
+/* The #1764 sequence: SECurity 3 + PASs + ENAbled 1 staged in standby, no
+ * APPLY, then POW 1. The radio must come up WPA, never open. */
+TEST(warm_reinit_adopts_wpa_staged_in_standby) {
+    warm_standby();
+    g_rt.securityMode = SEC_WPA;
+    memcpy(g_rt.passKey, "s3cretpass", 10);
+    g_rt.passKeyLength = 10;
+    ASSERT_TRUE(StandbyReinitAdoptAndRequest());
+    ASSERT_FALSE(g_live.isEnabled && g_live.securityMode == SEC_OPEN);
+    ASSERT_TRUE(g_live.isEnabled);
+    ASSERT_EQ(g_live.securityMode, SEC_WPA);
+    ASSERT_EQ(g_live.passKeyLength, 10);
+    ASSERT_TRUE(memcmp(g_live.passKey, "s3cretpass", 10) == 0);
+    assert_mac_kept();
+}
+
+TEST(warm_reinit_adopts_a_new_network_name) {
+    warm_standby();
+    strcpy(g_rt.ssid, "NEWNET");
+    strcpy(g_rt.hostName, "NEWHOST");
+    ASSERT_TRUE(StandbyReinitAdoptAndRequest());
+    ASSERT_TRUE(strcmp(g_live.ssid, "NEWNET") == 0);
+    ASSERT_TRUE(strcmp(g_live.hostName, "NEWHOST") == 0);
+}
+
+TEST(warm_reinit_adopts_a_mode_change_both_ways) {
+    warm_standby();
+    g_rt.networkMode = MODE_STA;            /* AP -> STA */
+    ASSERT_TRUE(StandbyReinitAdoptAndRequest());
+    ASSERT_EQ(g_live.networkMode, MODE_STA);
+    warm_standby();
+    g_live.networkMode = MODE_STA;          /* STA -> AP */
+    g_rt.networkMode = MODE_AP;
+    ASSERT_TRUE(StandbyReinitAdoptAndRequest());
+    ASSERT_EQ(g_live.networkMode, MODE_AP);
+}
+
+TEST(warm_reinit_keeps_unchanged_settings_and_the_mac) {
+    warm_standby();
+    ASSERT_TRUE(StandbyReinitAdoptAndRequest());
+    ASSERT_EQ(g_live.networkMode, MODE_AP);
+    ASSERT_TRUE(strcmp(g_live.ssid, "DAQiFi-95A7") == 0);
+    ASSERT_TRUE(strcmp(g_live.hostName, "DAQiFi-95A7") == 0);
+    ASSERT_EQ(g_live.securityMode, SEC_OPEN);
+    ASSERT_EQ(g_live.ipAddr, 0xC0A80101u);
+    ASSERT_EQ(g_live.tcpPort, 9760);
+    assert_mac_kept();                      /* not the runtime copy's zero */
+    ASSERT_TRUE(g_live.isEnabled);
+    ASSERT_FALSE(gWincDeepPowerOff);
+    ASSERT_EQ(gWifiReinitDeadlineTick, 0);
+}
+
+TEST(warm_reinit_disabled_stays_off_but_still_adopts) {
+    warm_standby();
+    g_rt.isEnabled = false;
+    g_rt.securityMode = SEC_WPA;
+    strcpy(g_rt.ssid, "NEWNET");
+    ASSERT_FALSE(StandbyReinitAdoptAndRequest());
+    ASSERT_FALSE(g_live.isEnabled);
+    ASSERT_EQ(g_live.securityMode, SEC_WPA);
+    ASSERT_TRUE(strcmp(g_live.ssid, "NEWNET") == 0);
+    assert_mac_kept();
+    ASSERT_EQ(gWifiReinitDeadlineTick, 0);  /* cancelled regardless */
+}
+
+/* A preempting task can run only where the critical-section depth returns to
+ * 0. There must be exactly one such point, after both the adopt and the
+ * request: never isEnabled 1 with the latch still set or the deferred INIT
+ * still armed. */
+static int g_zero_exits;
+static bool g_saw_enabled_before_request;
+static void at_zero_exit(void) {
+    g_zero_exits++;
+    if (g_live.isEnabled && (gWincDeepPowerOff || gWifiReinitDeadlineTick != 0)) {
+        g_saw_enabled_before_request = true;
+    }
+    if (g_zero_exits < 4) { g_hook = at_zero_exit; }   /* re-arm: count them */
+}
+TEST(warm_reinit_copy_and_request_share_one_balanced_critical_section) {
+    warm_standby();
+    g_zero_exits = 0;
+    g_saw_enabled_before_request = false;
+    g_hook_at = HOOK_CRIT;
+    g_hook = at_zero_exit;
+    ASSERT_TRUE(StandbyReinitAdoptAndRequest());
+    ASSERT_EQ(g_crit_depth, 0);
+    ASSERT_EQ(g_zero_exits, 1);
+    ASSERT_FALSE(g_saw_enabled_before_request);
+    ASSERT_TRUE(g_live.isEnabled);
+}
+
+TEST(warm_reinit_without_a_runtime_copy_changes_nothing) {
+    warm_standby();
+    g_rt_null = true;
+    ASSERT_FALSE(StandbyReinitAdoptAndRequest());
+    ASSERT_FALSE(g_live.isEnabled);
+    ASSERT_TRUE(strcmp(g_live.ssid, "DAQiFi-95A7") == 0);
+    ASSERT_EQ(g_live.securityMode, SEC_OPEN);
+    assert_mac_kept();
+    ASSERT_EQ(gWifiReinitDeadlineTick, 0);
+    ASSERT_EQ(g_crit_depth, 0);
+}
+
 int main(void) {
     printf("#945 a disable APPLY stops the radio; the first power-up adopts standby settings\n");
     RUN(powered_disable_of_an_enabled_radio_takes_the_deinit_path);
@@ -544,8 +788,19 @@ int main(void) {
     RUN(off_then_on_while_the_deinit_runs_ends_on_with_the_new_settings);
     RUN(off_then_on_after_the_deinit_ran_takes_the_fresh_init_path);
     RUN(on_off_on_off_in_quick_succession_ends_off);
+    RUN(a_tcp_apply_preempted_before_its_copy_by_a_usb_disable_ends_on);
+    RUN(a_tcp_apply_preempted_after_its_copy_by_a_usb_disable_ends_off);
+    RUN(a_usb_enable_preempting_a_disable_after_its_deinit_is_queued_ends_on);
+    RUN(an_enable_that_runs_while_a_disable_waits_in_iperf2_stop_ends_on);
     RUN(disable_with_a_wifi_fw_update_requested_keeps_the_gated_reinit_path);
     RUN(wifi_module_update_enter_and_leave_with_enabled_0_take_the_gated_path_and_queue_no_stop);
+    RUN(warm_reinit_adopts_wpa_staged_in_standby);
+    RUN(warm_reinit_adopts_a_new_network_name);
+    RUN(warm_reinit_adopts_a_mode_change_both_ways);
+    RUN(warm_reinit_keeps_unchanged_settings_and_the_mac);
+    RUN(warm_reinit_disabled_stays_off_but_still_adopts);
+    RUN(warm_reinit_copy_and_request_share_one_balanced_critical_section);
+    RUN(warm_reinit_without_a_runtime_copy_changes_nothing);
     RUN(cold_init_adopts_a_standby_disable);
     RUN(cold_init_without_a_runtime_copy_changes_nothing);
     RUN(cold_init_never_brings_up_the_old_name_or_security);
