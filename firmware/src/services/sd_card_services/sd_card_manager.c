@@ -9930,8 +9930,9 @@ void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
 
 /* #1629: may SD:FILE stage a name now? Pure, so the host check compiles it.
  *
- * SD:ENAble (either value) passes the manager through DEINIT and UNMOUNT_DISK
- * on its way back to INIT, and IsBusy() counts both as busy. So an SD:FILE
+ * On a powered board SD:ENAble (either value) passes the manager through
+ * DEINIT and UNMOUNT_DISK on its way back to INIT (sd_ArmNeedsDeinit), and
+ * IsBusy() counts both as busy. So an SD:FILE
  * sent straight after SD:ENAble 1 was refused, and the recording went to the
  * name staged before. Staging a name only rewrites the settings' `file`, which
  * nothing reads while no mode is set and no file of a session is open. Those
