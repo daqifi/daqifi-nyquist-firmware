@@ -26,10 +26,16 @@ extern "C" {
  * release tool, not that it was published. */
 #if !defined(DAQIFI_BUILD_KIND)
 #define DAQIFI_BUILD_KIND_STR "development"
-#elif DAQIFI_BUILD_KIND == 1
+#elif (DAQIFI_BUILD_KIND) == 1
 #define DAQIFI_BUILD_KIND_STR "release"
+/* An #if compares values, so `0||1` or `(1)` would also pass it. The spelling
+ * of the value must be the single character 1: its string is 2 bytes. */
+#define DAQIFI_BUILD_KIND_TEXT_(x) #x
+#define DAQIFI_BUILD_KIND_TEXT(x) DAQIFI_BUILD_KIND_TEXT_(x)
+_Static_assert(sizeof(DAQIFI_BUILD_KIND_TEXT(DAQIFI_BUILD_KIND)) == 2u,
+               "DAQIFI_BUILD_KIND must be absent (development) or exactly 1 (release)");
 #else
-#error "DAQIFI_BUILD_KIND must be absent (development) or 1 (release)"
+#error "DAQIFI_BUILD_KIND must be absent (development) or exactly 1 (release)"
 #endif
 
 #ifdef __cplusplus

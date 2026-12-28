@@ -400,6 +400,11 @@ on:
       - 'firmware/src/*.c'
       - 'firmware/src/*.h'
       - 'firmware/src/config/default/**'
+      # #1767: check-1767-build-kind greps ALL of firmware/src for a #define
+      # of DAQIFI_BUILD_KIND, vendor trees included, so a PR touching only
+      # these two must re-run it too.
+      - 'firmware/src/libraries/**'
+      - 'firmware/src/third_party/**'
       # #1000: the generated log-budget fixture reads the ceiling out of both
       # of these -- the constant from the .h, the two reservations that make
       # it effective from the .c.
@@ -618,6 +623,11 @@ on:
       - 'firmware/src/*.c'
       - 'firmware/src/*.h'
       - 'firmware/src/config/default/**'
+      # #1767: check-1767-build-kind greps ALL of firmware/src for a #define
+      # of DAQIFI_BUILD_KIND, vendor trees included, so a PR touching only
+      # these two must re-run it too.
+      - 'firmware/src/libraries/**'
+      - 'firmware/src/third_party/**'
       # #1000: the generated log-budget fixture reads the ceiling out of both
       # of these -- the constant from the .h, the two reservations that make
       # it effective from the .c.

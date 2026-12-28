@@ -15,6 +15,7 @@ Cases, all synthetic Intel-HEX:
   5 a record at 0x1D100000, i.e. the UPPER panel          -> FAIL (#909)
   6 a record ending exactly at 0x1D100000                 -> pass (#909 boundary)
   7 a bench build: "build":"development", no release text -> fail (#1767)
+  8 a duplicate or overlapping data record                -> fail (#1767)
 Every image except 7 carries the "build":"release", text a cut build holds.
 
 Usage: python3 tools/release/selftest_release_hex_layout.py
@@ -102,6 +103,14 @@ CASES = [
     # ... and contiguous records written out of order must still match.
     ("build text in out-of-order records",   GOOD[:2] + [(0x1D00059E, BUILD_TEXT[30:]),
                                               (0x1D000580, BUILD_TEXT[:30])],         0),
+    # #1767 r2: a later, shorter record at the same address used to replace the
+    # development text in what verification read, so this image passed. The
+    # fixture writes 16-byte records; "build":"development", starts at byte 26
+    # of the text, in the record at 0x1D000610, so the duplicate goes there.
+    ("development text under a duplicate",   GOOD + [(0x1D000600, DEV[2][1]),
+                                              (0x1D000610, DEV[2][1][16:20])],        1),
+    ("record overlapping the one before",    GOOD + [(0x1D000600, 16), (0x1D000608, 16)], 1),
+    ("records that only touch",              GOOD + [(0x1D000600, 16), (0x1D000610, 16)], 0),
 ]
 
 def main():

@@ -70,3 +70,12 @@ jobs:
           set -euo pipefail
           python3 -m py_compile tools/release/selftest_cut_release_prerelease.py
           python3 tools/release/selftest_cut_release_prerelease.py
+
+      # #1767: the build-kind helpers -- the macro lands whatever the macro list
+      # ends in, no makefile leaves still saying release, and a failed cut's
+      # images are moved out of reach. Runs the real helper block under bash.
+      - name: cut_release build-kind helpers (#1767)
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/release/selftest_cut_release_build_kind.py
+          python3 tools/release/selftest_cut_release_build_kind.py
