@@ -137,6 +137,13 @@ NO_VALUE_ATTR = STANDALONE + '''
       </item>'''
 
 
+# #1767: a committed build-kind macro would make every build claim "release".
+BUILD_KIND = STANDALONE + '''
+      <C32><property key="preprocessor-macros" value="A=1;DAQIFI_BUILD_KIND=1"/></C32>'''
+BUILD_KIND_APPEND = STANDALONE + '''
+      <C32><appendMe value="-DDAQIFI_BUILD_KIND=1"/></C32>'''
+
+
 CASES = [
     (0, 'standalone', STANDALONE,
      'both excluded -> bench default (what main has)'),
@@ -174,6 +181,10 @@ CASES = [
      'unusable input (2) must win over the inert override (1)'),
     (1, 'no-value-attr', NO_VALUE_ATTR,
      'property present with no value= -> still emits no -O flag'),
+    (1, 'build-kind', BUILD_KIND,
+     '#1767: DAQIFI_BUILD_KIND committed -> every build would say "release"'),
+    (1, 'build-kind-append', BUILD_KIND_APPEND,
+     '#1767: the same, in MPLAB\'s "Additional options" (appendMe)'),
 ]
 
 

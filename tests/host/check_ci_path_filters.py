@@ -30,7 +30,6 @@ WHAT IT DOES NOT CHECK: that the filters contain nothing superfluous (a stale
 entry is harmless), that a referenced file exists, or anything about the push
 and pull_request filters agreeing with each other beyond covering this set.
 """
-import fnmatch
 import os
 import re
 import sys
@@ -43,11 +42,38 @@ WORKFLOW = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # whether through a variable definition or inline in a recipe. Both forms are
 # the same evidence: the Makefile text mentions the path.
 REF = re.compile(r"\.\./\.\./(firmware/src/[A-Za-z0-9_./-]+\.(?:c|h))")
+# #1767: a DIRECTORY reference (an -I root, or the tree a `grep -r` scans) reads
+# every source file under it, so each of those must be covered too. A recursive
+# grep over firmware/src was missed exactly this way: third_party/ and
+# libraries/ were in neither filter, so a PR touching only them skipped it.
+DIR_REF = re.compile(r"\.\./\.\./(firmware/src(?:/[A-Za-z0-9_.-]+)*)/?(?=[\s'\")]|$)",
+                     re.M)
+REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 ENTRY = re.compile(r"^\s*-\s*'([^']+)'", re.M)
 
 
-def referenced(makefile_text):
-    return sorted(set(REF.findall(makefile_text)))
+def _sources_under(rel_dir):
+    out = []
+    for dirpath, _dirs, names in os.walk(os.path.join(REPO, rel_dir)):
+        for n in names:
+            if n.endswith((".c", ".h")):
+                out.append(os.path.relpath(os.path.join(dirpath, n),
+                                           REPO).replace(os.sep, "/"))
+    return out
+
+
+def referenced(makefile_text, lister=_sources_under):
+    """Every firmware .c/.h the Makefile reads: those it names, and every one
+    under a directory it names (`lister` enumerates a directory; injectable for
+    the self-test)."""
+    found = set(REF.findall(makefile_text))
+    for d in set(DIR_REF.findall(makefile_text)):
+        if not d.endswith((".c", ".h")):
+            found.update(lister(d))
+            # ...and the files a later PR adds there, in a new subdirectory too:
+            # covering only today's files let a new directory skip the job.
+            found.add(d + "/new_subdirectory/new.h")
+    return sorted(found)
 
 
 def filters(workflow_text):
@@ -59,9 +85,30 @@ def filters(workflow_text):
             ENTRY.findall(workflow_text[push_at:]))
 
 
+def _glob_re(pat):
+    """A path-filter pattern as GitHub reads it: `*` stops at a `/`,
+    `**` crosses it. (No entry uses `?`, which GitHub reads differently.)
+    #1767: fnmatch lets `*` cross `/`, so the entry
+    'firmware/src/*.c' was taken to cover firmware/src/third_party/zlib/*.c,
+    which GitHub does not, and the gap could not be seen."""
+    out, i = [], 0
+    while i < len(pat):
+        if pat.startswith("**/", i):
+            out.append("(?:.*/)?"); i += 3
+        elif pat.startswith("**", i):
+            out.append(".*"); i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*"); i += 1
+        elif pat[i] == "?":
+            out.append("[^/]"); i += 1
+        else:
+            out.append(re.escape(pat[i])); i += 1
+    return re.compile("".join(out) + r"\Z")
+
+
 def uncovered(paths, patterns):
-    return [p for p in paths
-            if not any(fnmatch.fnmatch(p, pat) for pat in patterns)]
+    rx = [_glob_re(pat) for pat in patterns]
+    return [p for p in paths if not any(r.match(p) for r in rx)]
 
 
 def self_test():
@@ -97,6 +144,41 @@ def self_test():
     ck("a glob entry covers matching paths",
        uncovered(["firmware/src/services/a.h"], ["firmware/src/services/*.h"]),
        [])
+    # #1767: GitHub's `*` does not cross `/`; `**` does.
+    ck("a single star does not reach into a subdirectory",
+       uncovered(["firmware/src/third_party/z/a.c"], ["firmware/src/*.c"]),
+       ["firmware/src/third_party/z/a.c"])
+    ck("...a double star does",
+       uncovered(["firmware/src/third_party/z/a.c"],
+                 ["firmware/src/third_party/**"]), [])
+    # #1767: a directory the Makefile scans reads every file under it.
+    tree = {"firmware/src": ["firmware/src/main.c",
+                             "firmware/src/third_party/x/y.h"]}
+    mkd = "\t@! grep -rEn --include='*.[ch]' 'pat' ../../firmware/src\n"
+    ck("a directory reference reads every source file under it",
+       referenced(mkd, lister=lambda d: tree.get(d, [])),
+       ["firmware/src/main.c", "firmware/src/new_subdirectory/new.h",
+        "firmware/src/third_party/x/y.h"])
+    ck("...so a vendor file under it that no filter covers is reported",
+       uncovered(referenced(mkd, lister=lambda d: tree.get(d, [])),
+                 ["firmware/src/*.c"]),
+       ["firmware/src/new_subdirectory/new.h", "firmware/src/third_party/x/y.h"])
+    ck("...and a filter listing only today's subdirectories misses a new one (#1767)",
+       uncovered(referenced(mkd, lister=lambda d: tree.get(d, [])),
+                 ["firmware/src/*.c", "firmware/src/third_party/**"]),
+       ["firmware/src/new_subdirectory/new.h"])
+    ck("...which firmware/src/** covers",
+       uncovered(referenced(mkd, lister=lambda d: tree.get(d, [])),
+                 ["firmware/src/**"]), [])
+    ck("...an -I root and a trailing slash are directory references too",
+       referenced("CFLAGS += -I../../firmware/src/HAL/ -I../../firmware/src\n",
+                  lister=lambda d: [d + "/k.h"]),
+       ["firmware/src/HAL/k.h", "firmware/src/HAL/new_subdirectory/new.h",
+        "firmware/src/k.h", "firmware/src/new_subdirectory/new.h"])
+    ck("...and a file reference is not mistaken for a directory",
+       referenced("SRC := ../../firmware/src/Util/CRC32.c\n",
+                  lister=lambda d: [d + "/WRONG.h"]),
+       ["firmware/src/Util/CRC32.c"])
     print("  self-test: %d/%d checks passed" % (checks, checks))
 
 

@@ -2834,6 +2834,28 @@ check-1494-no-power-self-copy: check_1494_no_power_self_copy.py $(RECIPES)
 	  || { python3 check_1494_no_power_self_copy.py --self-test; exit 1; }
 	@python3 check_1494_no_power_self_copy.py
 
+# #1767: version.h maps DAQIFI_BUILD_KIND -- absent -> "development" (every build
+# but cut_release.sh's), 1 -> "release", anything else must not compile.
+BUILDKIND1767_SRC = printf '\#include "version.h"\n\#include <stdio.h>\nint main(void){puts(DAQIFI_BUILD_KIND_STR);return 0;}\n'
+# Under DIR, only DIR/version.h may name the macro. A whole-word match, so any
+# spelling of a #define (or an #undef, or a use) elsewhere is refused, not only
+# the spellings a pattern thought of; DAQIFI_BUILD_KIND_STR is another word.
+# fixture_1767_shadow/ holds one that the old #define pattern missed.
+BUILDKIND1767_ONLY_VERSION_H = test "$$(grep -rlw --include='*.[ch]' DAQIFI_BUILD_KIND $(1))" = "$(1)/version.h"
+.PHONY: check-1767-build-kind
+check-1767-build-kind: ../../firmware/src/version.h $(RECIPES)
+	@$(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -o run_1767_build_kind && test "$$(./run_1767_build_kind)" = development
+	@$(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=1 -o run_1767_build_kind && test "$$(./run_1767_build_kind)" = release
+	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=2 -o run_1767_build_kind 2>/dev/null
+	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=0 -o run_1767_build_kind 2>/dev/null
+	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND= -o run_1767_build_kind 2>/dev/null
+	@$(call BUILDKIND1767_ONLY_VERSION_H,../../firmware/src)
+	@test -f fixture_1767_shadow/version.h && test -f fixture_1767_shadow/x/shadow.h
+	@! $(call BUILDKIND1767_ONLY_VERSION_H,fixture_1767_shadow)
+	@grep -qF '"\"build\":\"" DAQIFI_BUILD_KIND_STR' ../../firmware/src/services/SCPI/SCPIInterface.c
+	@! grep -qE 'build\\":\\"(release|development)' ../../firmware/src/services/SCPI/SCPIInterface.c
+	@echo "check-1767-build-kind: absent -> development, 1 -> release, 0/2/empty -> refused; only version.h names it; emitter wired: OK"
+
 # #1485: the standby health read -- reference on from the power task only,
 # a 20 ms settle, one SHARED scan, reference off; user results not stored in
 # standby; BAT:LEVel?/DIAG:ADC?/MEAS/SYST:INFo? answer fresh or refuse.
@@ -10282,7 +10304,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1767-build-kind check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(HELP1689_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
@@ -11009,6 +11031,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f run_1767_build_kind
 	rm -f $(HELP1689_BIN) gen_1689_bufsize.h gen_1689_help.h gen_1689_help.part gen_1689_wifi.h gen_1689_execwrite.h
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(RINGMET1621_BIN) $(RINGMET1621_NOTE) $(RINGMET1621_DEFS)

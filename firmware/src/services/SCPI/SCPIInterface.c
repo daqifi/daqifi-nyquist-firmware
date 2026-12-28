@@ -35,6 +35,7 @@
 #include "Util/CrashRecord.h"
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
+#include "version.h"   /* #1767: DAQIFI_BUILD_KIND_STR */
 #include "services/daqifi_settings.h"
 #include "Util/CRC32.h"
 #include "Util/DoubleFmt.h"   /* #1364: CapJsonDouble renders through it */
@@ -11019,8 +11020,11 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         "\"variant\":\"%s\",",
         variantName);
 
+    /* #1767: "build" is ONE literal so the image holds the contiguous text
+     * "build":"release", which cut_release.sh's hex check looks for. */
     scpi_printf(context,
-        "\"firmware_crc32\":\"%08lX\",",
+        "\"firmware_crc32\":\"%08lX\","
+        "\"build\":\"" DAQIFI_BUILD_KIND_STR "\",",
         (unsigned long)SCPI_FirmwareImageCrc32());
 
     scpi_printf(context,

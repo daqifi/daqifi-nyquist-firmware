@@ -30,6 +30,10 @@ variant dio-timing = DIO_TIMING_TEST=1
 # is on by default, and the code behind it is gone with this.
 variant hooks-off = DAQIFI_TEST_HOOKS=0
 
+# #1767 release images: tools/release/cut_release.sh compiles with
+# DAQIFI_BUILD_KIND=1, which version.h tests to pick the build kind string.
+variant release = DAQIFI_BUILD_KIND=1
+
 # C++ guards in shared headers; this firmware is C only.
 never __cplusplus
 
