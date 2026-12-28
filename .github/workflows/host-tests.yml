@@ -510,6 +510,8 @@ on:
       # compiled/linked in); neither was matched above, so a change confined
       # to one transport queued no job.
       - 'firmware/src/services/UsbCdc/UsbCdc.c'
+      - 'firmware/src/services/wifi_services/DialOut.*'
+      - 'firmware/src/Util/Sha256.*'
       - 'firmware/src/services/wifi_services/wifi_tcp_server.c'
       # #1279: run_1279_tests reads USBCDC_DMA_WBUFFER_MIN out of this header
       # (the spliced Streaming_ComputeAutoBuffers floors USB DMA with it).
@@ -724,6 +726,8 @@ on:
       - 'firmware/src/config/default/FreeRTOSConfig.h'
       # #1118: see the matching entries under pull_request above.
       - 'firmware/src/services/UsbCdc/UsbCdc.c'
+      - 'firmware/src/services/wifi_services/DialOut.*'
+      - 'firmware/src/Util/Sha256.*'
       - 'firmware/src/services/wifi_services/wifi_tcp_server.c'
       # #1279: see the matching entry under pull_request above.
       - 'firmware/src/services/UsbCdc/UsbCdc.h'
