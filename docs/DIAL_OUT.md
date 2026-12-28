@@ -6,8 +6,7 @@ this continues.
 
 A person who leaves a board at a far machine needs a computer beside it today, because the board only answers and never
 connects. Behind a home or company router, nothing on the internet can reach it. With this change the board opens the
-connection itself. [DAQiFi Monitor](https://github.com/daqifi/daqifi-monitor) takes it on a server and collects the
-recordings of the SD card as before.
+connection itself. A program on the server takes it, sends the usual commands and collects the recordings of the SD card.
 
 Letters after a claim say how we know it, as `CLAUDE.md` asks: **V** read in the source, **E** measured, **I** inferred.
 
@@ -91,7 +90,7 @@ real cause of #383 first.
 | End of the link | `wifi_tcp_server_CloseClientSocket`, `wifi_tcp_server_ClientGone` | Call `DialOut_Closed`. |
 | Reset | `wifi_manager_HardReset` | It exists. |
 
-The console closes a client that is silent for 300 s. The Monitor asks once a minute, so the link stays, and so do the
+The console closes a client that is silent for 300 s. The server should ask once a minute, so the link stays, and so do the
 entries in most routers (I).
 
 A `DialOut_t` needs less than 1 KB of RAM. There is no heap and no new task.
@@ -99,10 +98,10 @@ A `DialOut_t` needs less than 1 KB of RAM. There is no heap and no new task.
 ## Tests
 
 - `tests/host/test_dial_out.c`: 17 tests of the real source, with published vectors for SHA-256 and HMAC.
-- `tests/host/dial_out_client.c` is the same source on the sockets of a computer. With it, the server part of DAQiFi Monitor
+- `tests/host/dial_out_client.c` is the same source on the sockets of a computer. With it, a test server
   recorded on a simulated board and copied the file byte for byte, and the link came back after a break. It also worked
   through nginx with TLS 1.2 and `DHE-RSA-AES128-GCM-SHA256`, where another program did the TLS (E, 2026-12-28).
-- Two proofs with fixed values are in the tests of both repositories, so the two programs can't drift apart unseen.
+- Two proofs with fixed values are in the tests. A server should test the same two, so that both sides stay alike.
 
 On a board, in this order: the four TLS questions; 50 failed connections in a row; a link of 24 hours while the SD card
 records; the server away for a day; a second program in the same network.

@@ -3,8 +3,8 @@
  *
  * Vectors: FIPS 180-4 "abc" and the empty text, RFC 4231 cases 1, 2 and 6,
  * and runs of 'a' at every padding boundary and the two proofs from Python's
- * hashlib and hmac. The proofs are also a test of DAQiFi Monitor, so the two
- * programs can't drift apart unseen. */
+ * hashlib and hmac. A server should test the same two
+ * proofs, so that both sides stay alike. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
