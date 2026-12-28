@@ -1161,9 +1161,11 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
     /* NOT gated on the #589 suspension: this command only STAGES the logging
      * target name. It sets no mode and calls no sd_card_manager_UpdateSettings,
      * so it needs nothing from the suspended SD task, and refusing it would
-     * stop a client preparing the next session while WiFi streams. */
+     * stop a client preparing the next session while WiFi streams.
+     * #1629: nor on the settling right after SD:ENAble (see
+     * sd_card_manager_NameStageBusy). */
 
-    if (sd_card_manager_IsBusy()) {
+    if (sd_card_manager_NameStageBusy()) {
         LOG_SD_BUSY("FILE");
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
         result = SCPI_RES_ERR;
@@ -1522,14 +1524,20 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
          * mirroring the benchmark's own claim (#736 audit round 7). */
         bool benchOwnsTarget;
         bool dirMoved;
+        bool nameBusy;
         taskENTER_CRITICAL();
         benchOwnsTarget = gSDBenchmarkResults.testInProgress;
+        /* #1629 review: the busy test above ran in its own critical section;
+         * re-take it here, under the one that commits, so a session arm or an
+         * OPEN_FILE pass that began in between cannot see the new name.
+         * Critical sections nest. */
+        nameBusy = sd_card_manager_NameStageBusy();
         /* #1124 r21 (:972): the operand was resolved against a directory that
          * must still be the current one, re-checked HERE, under the same
          * critical section that commits the name and the grant. Outside it the
          * check would be another stale fast path, which is the defect. */
         dirMoved = (gSdDirGeneration != dirGenAtStrip);
-        if (!benchOwnsTarget && !dirMoved) {
+        if (!benchOwnsTarget && !dirMoved && !nameBusy) {
             memcpy(pSDCardRuntimeConfig->file, pBuff, fileLen);
             pSDCardRuntimeConfig->file[fileLen] = '\0';
             /* #1366: a committed name is a chosen name -- including an
@@ -1546,6 +1554,12 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
             pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
         }
         taskEXIT_CRITICAL();
+        if (nameBusy) {
+            LOG_SD_BUSY("FILE");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         if (dirMoved) {
             /* log_budget: max=40 */
             LOG_E("[SD1124] scope dir moved during validation");
@@ -1569,9 +1583,20 @@ scpi_result_t SCPI_StorageSDLoggingSet(scpi_t * context) {
         /* #1124: no name given, so the authorisation still updates -- a bare
          * SD:FILE withdraws it (overwriteAsked is false unless this call
          * passed 1). Same critical section discipline as above. */
+        bool nameBusy;
         taskENTER_CRITICAL();
-        pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
+        /* #1629 review: re-checked under the committing section, as above. */
+        nameBusy = sd_card_manager_NameStageBusy();
+        if (!nameBusy) {
+            pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;
+        }
         taskEXIT_CRITICAL();
+        if (nameBusy) {
+            LOG_SD_BUSY("FILE");
+            SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+            result = SCPI_RES_ERR;
+            goto __exit_point;
+        }
         LOG_D("SD:FILE - No filename provided, using existing: '%s'\r\n", pSDCardRuntimeConfig->file);
     }
 
@@ -4461,7 +4486,19 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
      */
 
     /* Refuse while an SD operation owns the card -- which includes an active
-     * logging session, since IsBusy() is true for any mode != NONE.
+     * logging session, since NameStageBusy() is true for any mode != NONE.
+     *
+     * #1629 review: the SAME test as SD:FILE, not IsBusy(). SD:FILE accepts
+     * the DEINIT/UNMOUNT_DISK settle after SD:ENAble; with SD:DIR still on
+     * IsBusy() a batched `SD:ENAble 1`, `SD:DIR "b"`, `SD:FILE "x",1` refused
+     * the directory and accepted the name, so the overwrite grant landed on
+     * the OLD directory's file. The SD task reads `directory` only in
+     * CREATE_DIRECTORY, OPEN_FILE and LIST_DIR, and in INIT only with a mode
+     * set. NameStageBusy refuses all of them by the state word, but a
+     * teardown from the other transport rewrites that word while such a pass
+     * may still be running: OPEN_FILE is covered by gSdOpenFilePass, and
+     * CREATE_DIRECTORY and LIST_DIR copy the directory under a critical
+     * section before their first filesystem call.
      *
      * The directory is re-read at every file OPEN, not just the first, so
      * retargeting it mid-session would land the next rotated part
@@ -4469,8 +4506,7 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
      * before it. That splits one logical capture across two directories,
      * where the tooling that reassembles a split set groups by name WITHIN a
      * directory. Rejecting costs the caller nothing -- set the directory
-     * before starting -- and is the same guard the other SD entry points in
-     * this file already apply. */
+     * before starting -- and is the same guard SD:FILE applies. */
 
 
     /* Config-only write, deliberately NOT followed by
@@ -4497,11 +4533,12 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
     /* The busy test and the write share ONE critical section. Checked
      * separately, an SD operation could arm in between and the write would
      * land in a session that had just started -- the exact case the check
-     * exists to prevent. IsBusy() only reads mode and currentProcessState,
-     * so it is safe here; the log stays outside. */
+     * exists to prevent. NameStageBusy() only reads flags, handles and
+     * currentProcessState under its own (nested) critical section, so it is
+     * safe here; the log stays outside. */
     bool busy;
     taskENTER_CRITICAL();
-    busy = sd_card_manager_IsBusy();
+    busy = sd_card_manager_NameStageBusy();
     if (!busy) {
         memcpy(pSDCardRuntimeConfig->directory, pBuff, pathLen);
         pSDCardRuntimeConfig->directory[pathLen] = '\0';

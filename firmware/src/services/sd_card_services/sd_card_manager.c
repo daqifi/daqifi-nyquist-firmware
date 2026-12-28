@@ -449,6 +449,21 @@ static volatile bool gUsbReplyAbandoned = false;
  * read-modify-write safety. */
 static volatile bool gSdRotating = false;
 
+/* #1629 review: an OPEN_FILE pass is running on the SD task. That pass reads
+ * the settings' name, fileIsDefault and overwriteExisting while it builds and
+ * opens the file, and it can be preempted by a teardown (USB SCPI, pri 7,
+ * over the SD task, pri 5) that writes DEINIT with no file open yet -- the
+ * very state SD:FILE accepts as "settling". So SD:FILE also refuses while
+ * this is set. Set at the case's entry, under a critical section that
+ * re-checks the state (a DEINIT written between the dispatch and the set
+ * ends the pass instead); cleared as ProcessState returns -- the switch is its
+ * last statement and no case returns, so every exit of the pass drops it, and
+ * nothing after that reads the name. The flag is up for exactly the stretch a
+ * preempting teardown can land in, and never across a park (SUSPENDED or
+ * WAIT_POWER_UP) that skips ProcessState. Single writer (the SD task); read
+ * inside sd_card_manager_NameStageBusy's critical section. */
+static volatile bool gSdOpenFilePass = false;
+
 /* #1336: how the most recent SESSION ended, for SD:BENCHmark? to report how
  * many files its run produced. gSdSessionEndCounter is the part counter the
  * session ended with (0 for an unsplit file); gSdSessionEndGen counts session
@@ -6047,6 +6062,16 @@ void sd_card_manager_ProcessState() {
             break;
 
         case SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE:
+            /* #1629 review: mark the pass, unless a teardown already moved the
+             * state on since the dispatch above (then the next pass handles
+             * it, as if it had landed before the dispatch). */
+            taskENTER_CRITICAL();
+            gSdOpenFilePass = (gSDCardData.currentProcessState ==
+                               SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE);
+            taskEXIT_CRITICAL();
+            if (!gSdOpenFilePass) {
+                break;
+            }
             memset(gSDCardData.filePath, 0, sizeof (gSDCardData.filePath));
             LOG_D("[SD] Opening file, mode=%d\r\n", gpSDCardSettings->mode);
             /* ⛔ #1124 r9: REFUSE A NAME THAT IS NOT A FILE NAME, AT USE.
@@ -8407,8 +8432,21 @@ void sd_card_manager_ProcessState() {
 
             /* #799: the operand directory when one was given, else the working
              * directory. The operand is NOT copied into the working directory
-             * -- see sd_ListDirTarget(). */
-            const char* listTarget = sd_ListDirTarget(gpSDCardSettings);
+             * -- see sd_ListDirTarget().
+             *
+             * #1629 final gate r2: COPIED here, under a critical section, as
+             * CREATE_DIRECTORY does, and the copy is what FatFs and the walk
+             * see. sd_ListDirTarget() points INTO the live settings, and
+             * SD:DIRectory is accepted once a teardown (SD:ENAble from the
+             * other transport) has written DEINIT -- which can land while this
+             * pass is inside SYS_FS_DirOpen, so the walk root would be built
+             * from the new name after opening the old one. */
+            char listTarget[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1];
+            taskENTER_CRITICAL();
+            (void)strncpy(listTarget, sd_ListDirTarget(gpSDCardSettings),
+                          sizeof(listTarget) - 1u);
+            listTarget[sizeof(listTarget) - 1u] = '\0';
+            taskEXIT_CRITICAL();
             LOG_D("[SD] Listing directory: '%s'\r\n", listTarget);
 
             // List files in chunks using static callback
@@ -8776,6 +8814,11 @@ void sd_card_manager_ProcessState() {
         default:
             break;
     }
+    /* #1629 review: the pass is over, so nothing reads the staged name now.
+     * Cleared here, not at the next pass's start: an OPEN_FILE exit to IDLE
+     * followed by a park would otherwise hold SD:FILE refused until resume.
+     * Keep this the last statement -- a return added above would skip it. */
+    gSdOpenFilePass = false;
 }
 
 void sd_card_manager_SetWriteBuffer(uint8_t* buf, uint32_t size) {
@@ -9926,6 +9969,51 @@ void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
     if (ours) {
         sd_card_manager_ReleaseClaim();
     }
+}
+
+/* #1629: may SD:FILE (or SD:DIRectory) stage the logging target now? Pure, so
+ * the host check compiles it.
+ *
+ * On a powered board SD:ENAble (either value) passes the manager through
+ * DEINIT and UNMOUNT_DISK on its way back to INIT (sd_ArmNeedsDeinit), and
+ * IsBusy() counts both as busy. So an SD:FILE
+ * sent straight after SD:ENAble 1 was refused, and the recording went to the
+ * name staged before. Staging a name rewrites the settings' `file`,
+ * `fileIsDefault` and `overwriteExisting`, which the SD task reads in OPEN_FILE
+ * and through a session's open file. So those two settling states are
+ * accepted only with no mode set, no file of a session open, and no OPEN_FILE
+ * pass running (`sessionFileOpen` carries the last two): a teardown can write
+ * DEINIT while a preempted OPEN_FILE pass is still building its name (#1629
+ * review). A recording that is still closing and every other busy state are
+ * still refused, as before. */
+static bool sd_NameStageBusy(sd_card_manager_mode_t mode,
+                             sd_card_manager_processState_t state,
+                             bool sessionFileOpen) {
+    if (mode != SD_CARD_MANAGER_MODE_NONE || sessionFileOpen) {
+        return true;
+    }
+    switch (state) {
+        case SD_CARD_MANAGER_PROCESS_STATE_IDLE:
+        case SD_CARD_MANAGER_PROCESS_STATE_INIT:
+        case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+        case SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool sd_card_manager_NameStageBusy(void) {
+    bool busy;
+    taskENTER_CRITICAL();
+    busy = gSdScpiClaim || (gpSDCardSettings == NULL) ||
+           sd_NameStageBusy(gpSDCardSettings->mode,
+                            gSDCardData.currentProcessState,
+                            gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID ||
+                            gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID ||
+                            gSdOpenFilePass);
+    taskEXIT_CRITICAL();
+    return busy;
 }
 
 bool sd_card_manager_IsBusy(void) {

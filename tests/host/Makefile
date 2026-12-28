@@ -2801,6 +2801,20 @@ check-1651-dropped-tick-triggers: check_1651_dropped_tick_triggers.py check_1651
 	  || { python3 check_1651_stall_replay.py --self-test ../../firmware/src/services/streaming.c; exit 1; }
 	@python3 check_1651_stall_replay.py ../../firmware/src/services/streaming.c
 
+# #1629: SD:FILE straight after SD:ENAble 1 was refused (-200) because the
+# enable passes the SD manager through DEINIT/UNMOUNT, which IsBusy() counts as
+# busy, and the recording went to the name staged before. SD:FILE now gates on
+# sd_card_manager_NameStageBusy(), which accepts that settle while no mode is
+# set and no session file is open.
+.PHONY: check-1629-sd-file-settling
+check-1629-sd-file-settling: check_1629_sd_file_settling.py check_1362_standby_deinit.py \
+                             check_1427_mask_width_wiring.py hash_function.py ../../tools/lint/cdef.py \
+                             $(SD_MANAGER_SRC) $(FW_SVC)/sd_card_services/sd_card_manager.h \
+                             $(FW_SVC)/SCPI/SCPIStorageSD.c $(RECIPES)
+	@python3 check_1629_sd_file_settling.py --self-test >/dev/null \
+	  || { python3 check_1629_sd_file_settling.py --self-test; exit 1; }
+	@python3 check_1629_sd_file_settling.py
+
 # #1650: the #397 transport auto-stop ended the stream but left the SD
 # recording open; it now requests the same claim-checked teardown as STOP,
 # through the one shared function in the SD manager.
@@ -3792,7 +3806,7 @@ $(GATE1124_BIN): test_1124_overwrite_gate.c test_framework.h \
 	 for probe in \
 	   "const uint32_t dirGenAtStrip = gSdDirGeneration;" \
 	   "pSDCardRuntimeConfig->directory[pathLen] = '\\0'; gSdDirGeneration++;" \
-	   "dirMoved = (gSdDirGeneration != dirGenAtStrip); if (!benchOwnsTarget && !dirMoved) {" \
+	   "dirMoved = (gSdDirGeneration != dirGenAtStrip); if (!benchOwnsTarget && !dirMoved && !nameBusy) {" \
 	 ; do \
 	   case "$$pp" in \
 	     *"$$probe"*) ;; \
@@ -10304,7 +10318,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1767-build-kind check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1767-build-kind check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers check-1629-sd-file-settling $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(HELP1689_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
