@@ -21,6 +21,7 @@ here rather than re-adding the text to `CLAUDE.md`.
 | [PERIPHERALS.md](PERIPHERALS.md) | DAC7718 (NQ3), BQ24297 IINLIM state machine |
 | [LOGGING.md](LOGGING.md) | Compile-time ceilings vs runtime levels, ISR-safe logging, one-shot suppression |
 | [RELEASE_PROCESS.md](RELEASE_PROCESS.md) | Bootloader-linked hex, the `.hex` asset the in-app updater requires, publishing |
+| [DIAL_OUT.md](DIAL_OUT.md) | Draft, not in the image: the board opens the connection to a server itself |
 | [BOARD_VARIANTS.md](BOARD_VARIANTS.md) | NQ1/NQ2/NQ3 differences, switching build configurations |
 
 What stayed in `CLAUDE.md` is what a task needs regardless of area: build and
