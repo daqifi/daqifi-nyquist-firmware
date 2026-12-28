@@ -408,9 +408,10 @@ cp "$CFG" "$BACKUP_CFG"
 cleanup() {
   rc=$?   # capture the script's exit status FIRST, before anything resets $?
   # #1767: nothing may end this trap -- not a failed step, not a closed
-  # stdout (SIGPIPE) -- before it has put the tree back.
+  # stdout (SIGPIPE), not a second TERM/HUP/INT (whose `exit` trap would end
+  # cleanup half-way) -- before it has put the tree back.
   set +e
-  trap '' PIPE
+  trap '' PIPE TERM HUP INT
   # #1767: success is CUT_COMPLETE, never inferred from rc: a signal can reach
   # here with rc 0. Set by any step below that cannot put the tree back;
   # every step still runs, and a cut that otherwise completed exits 3.

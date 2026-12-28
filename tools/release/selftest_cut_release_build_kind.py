@@ -186,7 +186,8 @@ def main():
 
         # ---- cleanup() run for real (the function verbatim, Windows-only tools stubbed) ----
         fn = re.search(r"\ncleanup\(\) \{\n.*?\n\}\n", src, re.S)
-        def run_cleanup(name, complete, pre="", pipe_closed=False, lock_dist=False):
+        sig = re.search(r"\ntrap cleanup EXIT\n(?:#[^\n]*\n)*(trap 'exit 143' TERM;[^\n]*)\n", src)
+        def run_cleanup(name, complete, pre="", pipe_closed=False, lock_dist=False, term_in_cleanup=False):
             r = os.path.join(tmp, "c_" + name)
             prod = os.path.join(r, "repo", "prj", "dist", "default", "production")
             write(os.path.join(prod, "daqifi.X.production.hex"), ":00000001FF\n")
@@ -201,7 +202,7 @@ def main():
                 "set -euo pipefail",
                 block,
                 "say() { printf '\\n=== %s ===\\n' \"$*\"; }",
-                "powershell.exe() { return 0; }",
+                "powershell.exe() { %sreturn 0; }" % ("sleep 2; " if term_in_cleanup else ""),
                 "wslpath() { echo x; }",
                 'REPO="%s/repo" PRJ=prj CFG="%s/repo/prj/nbproject/configurations.xml"' % (r, r),
                 'BACKUP_CFG="%s/backup.xml" BUILD_LOG="%s/build.log" FAILED_DIR="%s/build.FAILED"' % (r, r, r),
@@ -209,12 +210,21 @@ def main():
                 "CUT_COMPLETE=%d" % (1 if complete else 0),
                 fn.group(0) if fn else "cleanup() { :; }",
                 "trap cleanup EXIT",
+                (sig.group(1) if sig else "true") if term_in_cleanup else "true",
                 pre or "true", ""])
             path = os.path.join(r, "run.sh")
             write(path, script)
             cmd = ["bash", "-c", 'bash "$0" | head -c0; exit "${PIPESTATUS[0]}"', path] if pipe_closed \
                 else ["bash", path]
-            p = subprocess.run(cmd, capture_output=True, text=True)
+            if term_in_cleanup:   # TERM lands while cleanup is regenerating (the slow stub)
+                import signal, time
+                pp = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                time.sleep(0.8)
+                pp.send_signal(signal.SIGTERM)
+                o, _ = pp.communicate()
+                p = subprocess.CompletedProcess(cmd, pp.returncode, o, "")
+            else:
+                p = subprocess.run(cmd, capture_output=True, text=True)
             if lock_dist:
                 os.chmod(prod, 0o755)
             q = os.path.join(r, "build.FAILED")
@@ -243,7 +253,6 @@ def main():
            rc != 0 and moved == want_q and cfg == "original\n" and not hexleft and not assetleft,
            "rc=%d %r %r" % (rc, moved, cfg))
         # ---- a signal mid-build (#1767 r5): cleanup must wait for the foreground step ----
-        sig = re.search(r"\ntrap cleanup EXIT\n(?:#[^\n]*\n)*(trap 'exit 143' TERM;[^\n]*)\n", src)
         ck("the TERM/HUP/INT traps are set right after the EXIT trap", sig is not None)
         import signal, time
         for name, signum, want_rc in (("TERM", signal.SIGTERM, 143), ("HUP", signal.SIGHUP, 129)):
@@ -263,6 +272,11 @@ def main():
             seen = read(os.path.join(d, "seen")).strip() if os.path.exists(os.path.join(d, "seen")) else "none"
             ck("SIG%s during the build: cleanup runs after the build ends, exit %d" % (name, want_rc),
                rc == want_rc and seen == "after", "rc=%d seen=%s" % (rc, seen))
+        rc, moved, cfg, hexleft, assetleft, out = run_cleanup("term_in_cleanup", False, term_in_cleanup=True)
+        mk = read(os.path.join(tmp, "c_term_in_cleanup", "repo", "prj", "nbproject", "Makefile-default.mk"))
+        ck("a TERM that arrives while cleanup runs does not end it: the makefile strip after the regen still ran",
+           rc != 0 and "DAQIFI_BUILD_KIND" not in mk and cfg == "original\n" and moved == want_q,
+           "rc=%d mk=%r %s" % (rc, mk, out[-300:]))
         ck("put_asset records each asset it placed",
            re.search(r'put_asset\(\) \{[^}]*ASSETS_MADE\+=\("\$PWD/\$2"\)', src) is not None)
         ck("the flip uses add_build_kind_macro",
