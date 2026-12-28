@@ -2850,6 +2850,7 @@ check-1767-build-kind: ../../firmware/src/version.h $(RECIPES)
 	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=0 -o run_1767_build_kind 2>/dev/null
 	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND= -o run_1767_build_kind 2>/dev/null
 	@$(call BUILDKIND1767_ONLY_VERSION_H,../../firmware/src)
+	@test -f fixture_1767_shadow/version.h && test -f fixture_1767_shadow/x/shadow.h
 	@! $(call BUILDKIND1767_ONLY_VERSION_H,fixture_1767_shadow)
 	@grep -qF '"\"build\":\"" DAQIFI_BUILD_KIND_STR' ../../firmware/src/services/SCPI/SCPIInterface.c
 	@! grep -qE 'build\\":\\"(release|development)' ../../firmware/src/services/SCPI/SCPIInterface.c

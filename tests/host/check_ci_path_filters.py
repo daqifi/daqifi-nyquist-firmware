@@ -30,7 +30,6 @@ WHAT IT DOES NOT CHECK: that the filters contain nothing superfluous (a stale
 entry is harmless), that a referenced file exists, or anything about the push
 and pull_request filters agreeing with each other beyond covering this set.
 """
-import fnmatch
 import os
 import re
 import sys
@@ -87,8 +86,9 @@ def filters(workflow_text):
 
 
 def _glob_re(pat):
-    """A path-filter pattern as GitHub reads it: `*` and `?` stop at a `/`,
-    `**` crosses it. #1767: fnmatch lets `*` cross `/`, so the entry
+    """A path-filter pattern as GitHub reads it: `*` stops at a `/`,
+    `**` crosses it. (No entry uses `?`, which GitHub reads differently.)
+    #1767: fnmatch lets `*` cross `/`, so the entry
     'firmware/src/*.c' was taken to cover firmware/src/third_party/zlib/*.c,
     which GitHub does not, and the gap could not be seen."""
     out, i = [], 0

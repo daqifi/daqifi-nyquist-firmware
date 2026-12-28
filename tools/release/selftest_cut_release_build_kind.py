@@ -142,6 +142,15 @@ def main():
             rc, out = sh(block, "strip_build_kind_makefiles nb", tmp)
             os.chmod(os.path.join(nb, "Makefile-default.mk"), 0o644)
             ck("strip FAILS when a makefile cannot be read", rc != 0, out)
+            hidden = os.path.join(tmp, "repo", "dist4", "sub")
+            write(os.path.join(hidden, "y.hex"), ":00000001FF\n")
+            os.chmod(hidden, 0)
+            rc, out = sh(block, "quarantine_failed q4 repo/dist4", tmp)
+            for d in (hidden, os.path.join(tmp, "q4", "dist4", "sub")):
+                if os.path.isdir(d):
+                    os.chmod(d, 0o755)
+            ck("a .hex the final search cannot reach: an ERROR, not silence",
+               rc != 0 and "could not search" in out, out)
         rc, out = sh(block, "quarantine_failed q2 repo/nothing", tmp)
         ck("nothing to move: success, and no directory made",
            rc == 0 and not os.path.exists(os.path.join(tmp, "q2")), out)
@@ -153,8 +162,9 @@ def main():
         ck("cleanup() strips the makefiles outside the --keep-bootloader-makefiles branch",
            "strip_build_kind_makefiles" in body and keep is not None
            and "strip_build_kind_makefiles" not in keep.group(0))
-        # Under set -e a bare failing rm ends the trap before the FATAL / exit 3
-        # block; each must carry its own handler (`|| ...` or `if ... ! rm`).
+        # cleanup() runs with set +e, so a bare failing rm would go unreported
+        # (and nothing would set RESTORE_FAILED); each must carry its own handler
+        # (`|| ...` or `if ... ! rm`).
         bare_rm = []
         for ln in body.split("\n"):
             t = ln.strip()
@@ -225,10 +235,34 @@ def main():
             rc, moved, cfg, hexleft, assetleft, out = run_cleanup("dist_locked", True, lock_dist=True)
             ck("a completed cut whose dist/ cannot be removed exits 3", rc == 3,
                "rc=%d %s" % (rc, out[-300:]))
-        rc, moved, cfg, hexleft, assetleft, out = run_cleanup("sigpipe", False, pipe_closed=True)
+        # The sleep lets head exit before the trap's first write, so the write
+        # really meets a closed pipe.
+        rc, moved, cfg, hexleft, assetleft, out = run_cleanup("sigpipe", False, pre="sleep 0.5",
+                                                              pipe_closed=True)
         ck("stdout closed (SIGPIPE): the trap still restores and moves everything",
            rc != 0 and moved == want_q and cfg == "original\n" and not hexleft and not assetleft,
            "rc=%d %r %r" % (rc, moved, cfg))
+        # ---- a signal mid-build (#1767 r5): cleanup must wait for the foreground step ----
+        sig = re.search(r"\ntrap cleanup EXIT\n(?:#[^\n]*\n)*(trap 'exit 143' TERM;[^\n]*)\n", src)
+        ck("the TERM/HUP/INT traps are set right after the EXIT trap", sig is not None)
+        import signal, time
+        for name, signum, want_rc in (("TERM", signal.SIGTERM, 143), ("HUP", signal.SIGHUP, 129)):
+            d = os.path.join(tmp, "sig_" + name)
+            os.makedirs(d)
+            write(os.path.join(d, "s.sh"), "\n".join([
+                'D="%s"' % d,
+                'cleanup() { if [ -e "$D/late" ]; then echo after > "$D/seen"; else echo BEFORE > "$D/seen"; fi; }',
+                "trap cleanup EXIT",
+                sig.group(1) if sig else "true",
+                '( sleep 2; touch "$D/late" )', ""]))
+            p = subprocess.Popen(["bash", os.path.join(d, "s.sh")])
+            time.sleep(0.7)
+            p.send_signal(signum)
+            rc = p.wait()
+            time.sleep(2.5)   # let an orphaned "build" finish, so a too-early cleanup is visible
+            seen = read(os.path.join(d, "seen")).strip() if os.path.exists(os.path.join(d, "seen")) else "none"
+            ck("SIG%s during the build: cleanup runs after the build ends, exit %d" % (name, want_rc),
+               rc == want_rc and seen == "after", "rc=%d seen=%s" % (rc, seen))
         ck("put_asset records each asset it placed",
            re.search(r'put_asset\(\) \{[^}]*ASSETS_MADE\+=\("\$PWD/\$2"\)', src) is not None)
         ck("the flip uses add_build_kind_macro",

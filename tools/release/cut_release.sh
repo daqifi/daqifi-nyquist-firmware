@@ -367,8 +367,9 @@ strip_build_kind_makefiles() {
 
 # quarantine_failed DEST PATH...: move each PATH that exists into DEST, rename
 # every .hex there *.FAILED-unverified.hex, and confirm no other .hex is left.
-# The image of a failed cut says "release" without having passed verification;
-# it is kept as evidence, under a name and in a place nothing flashes from.
+# The image of a failed cut says "release" and is not trusted, whether or not it
+# had passed verification before the failure; it is kept as evidence, under a
+# name and in a place nothing flashes from.
 quarantine_failed() {
   local dest="$1" f h bad=0; shift
   for f in "$@"; do   # every path is tried, even after one fails
@@ -381,8 +382,14 @@ quarantine_failed() {
   find "$dest" -type f -name '*.hex' ! -name '*.FAILED-unverified.hex' | while IFS= read -r h; do
     mv "$h" "${h%.hex}.FAILED-unverified.hex"
   done
-  if find "$dest" -type f -name '*.hex' ! -name '*.FAILED-unverified.hex' | grep -q .; then
-    echo "ERROR (#1767): a .hex in $dest could not be renamed FAILED." >&2
+  # The search's own failure is an error too: a find that cannot read part of
+  # $dest may still have missed a .hex (no pipe, so pipefail cannot hide it).
+  local left
+  left="$(find "$dest" -type f -name '*.hex' ! -name '*.FAILED-unverified.hex')" || {
+    echo "ERROR (#1767): could not search all of $dest for a .hex left unrenamed." >&2
+    bad=1; }
+  if [ -n "$left" ]; then
+    echo "ERROR (#1767): a .hex in $dest could not be renamed FAILED:" $left >&2
     bad=1
   fi
   return "$bad"
@@ -472,6 +479,11 @@ cleanup() {
   [ "$RESTORE_FAILED" -eq 0 ] || exit 3
 }
 trap cleanup EXIT
+# #1767: an untrapped TERM/HUP/INT ends bash at once and runs cleanup while the
+# foreground step (the build) keeps going, so it can re-create build/ and dist/
+# after cleanup. A trapped signal waits for that step to end first (bash defers
+# the trap until the foreground command completes), then exits into cleanup.
+trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
 
 # Assert the starting state with the SAME checker CI uses (#767, #769).
 #
