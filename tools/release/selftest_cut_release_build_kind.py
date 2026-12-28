@@ -139,6 +139,17 @@ def main():
         ck("cleanup() strips the makefiles outside the --keep-bootloader-makefiles branch",
            "strip_build_kind_makefiles" in body and keep is not None
            and "strip_build_kind_makefiles" not in keep.group(0))
+        # Under set -e a bare failing rm ends the trap before the FATAL / exit 3
+        # block; each must carry its own handler (`|| ...` or `if ... ! rm`).
+        bare_rm = []
+        for ln in body.split("\n"):
+            t = ln.strip()
+            if t.startswith("#") or not re.search(r'(^|[\s;|&])rm -', t):
+                continue
+            if "! rm -" in t or (re.search(r'rm -[^|]*\|\|', t + " ") is not None) or t.endswith("\\"):
+                continue
+            bare_rm.append(t)
+        ck("every rm in cleanup() has its own failure handler", bool(body) and not bare_rm, repr(bare_rm))
         ck("...unconditionally: the call is the whole if-condition, at the trap's top level",
            re.search(r'\n  if strip_build_kind_makefiles "\$REPO/\$PRJ/nbproject"; then\n', body) is not None)
         ck("cleanup() quarantines dist/ and the placed assets on a failed exit",

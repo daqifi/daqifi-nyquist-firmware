@@ -442,9 +442,15 @@ cleanup() {
   else
     RESTORE_FAILED=1
   fi
-  [ "$RESTORE_FAILED" -eq 1 ] || rm -f "$BACKUP_CFG"
-  [ -z "$ZIP_TMP" ] || rm -rf "$ZIP_TMP"
-  [ "$rc" -eq 0 ] && rm -f "$BUILD_LOG"   # keep the build log only when something failed
+  [ "$RESTORE_FAILED" -eq 1 ] || rm -f "$BACKUP_CFG" \
+    || echo "  WARNING: could not remove $BACKUP_CFG"
+  if [ -n "$ZIP_TMP" ] && ! rm -rf "$ZIP_TMP"; then
+    echo "  ERROR (#1767): could not remove $ZIP_TMP, which holds a release-named hex. Delete it."
+    RESTORE_FAILED=1
+  fi
+  if [ "$rc" -eq 0 ]; then   # keep the build log only when something failed
+    rm -f "$BUILD_LOG" || echo "  WARNING: could not remove $BUILD_LOG"
+  fi
   if [ "$RESTORE_FAILED" -eq 1 ]; then
     printf '\nFATAL (#1767): the tree was NOT fully restored (see the ERROR lines above). Fix it before any other build.\n' >&2
     [ "$rc" -ne 0 ] || exit 3
