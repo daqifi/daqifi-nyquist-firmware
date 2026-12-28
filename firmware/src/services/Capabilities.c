@@ -107,15 +107,16 @@ void Capabilities_GetDioSummary(CapabilitiesDioSummary* out) {
     }
 }
 
-bool Capabilities_HasStreamingInput(uint16_t analogCount) {
-    if (analogCount > 0) return true;
+bool Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn) {
     /* #1202: START accepts DIO alone (SCPI_StartStreamingClaimed's
-     * hasEnabledChannels), and the cap it applies is the cap computation's
-     * zero-analog branch. One aligned bool read, so it cannot tear; the flag
-     * is not an input to the cap computation, so reading it separately
-     * cannot desync published terms from the published composite. */
-    const bool* pDioEnable = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
-    return (pDioEnable != NULL && *pDioEnable);
+     * hasEnabledChannels). Both values come from the cap computation being
+     * published (StreamingCapTerms.totalChannels / .dioOn), never from a
+     * second read: since #1653 the DIO flag is a cap input at zero analog
+     * channels (digital-only takes the one-channel cap), so a flag read here
+     * could disagree with the terms it gates -- terms computed with the port
+     * off (16000 Hz) published as a digital-only cap (3750 on SD JSON), or
+     * the reverse. */
+    return (analogCount > 0u) || dioOn;
 }
 
 void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out) {
@@ -144,8 +145,9 @@ void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out) {
      * callee's zero-channel branch deliberately returns ISR_MAX rather than 0.
      * The published document would then advertise a healthy rate, and non-zero
      * cap terms, for a device with no inputs at all. One count now decides both
-     * WHETHER to publish (with the DIO flag, via Capabilities_HasStreamingInput)
-     * and WHAT to publish, so the two cannot disagree.
+     * WHETHER to publish (with the DIO flag the same computation read, via
+     * Capabilities_HasStreamingInput) and WHAT to publish, so the two cannot
+     * disagree.
      *
      * memset above already left maxFreqHz and every term 0, which is exactly
      * the report the no-input case needs -- no valid rate, so no binding
@@ -153,7 +155,7 @@ void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out) {
     StreamingCapTerms terms;
     memset(&terms, 0, sizeof(terms));
     uint32_t maxFreqHz = Streaming_ComputeMaxFreqTermsForConfig(&terms);
-    if (Capabilities_HasStreamingInput(terms.totalChannels)) {
+    if (Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)) {
         out->maxFreqHz        = maxFreqHz;
         out->capAdcAdditiveHz = terms.adcAdditiveHz;
         out->capTransportHz   = terms.transportHz;

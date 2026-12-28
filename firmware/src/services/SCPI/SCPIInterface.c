@@ -35,6 +35,7 @@
 #include "Util/CrashRecord.h"
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
+#include "version.h"   /* #1767: DAQIFI_BUILD_KIND_STR */
 #include "services/daqifi_settings.h"
 #include "Util/CRC32.h"
 #include "Util/DoubleFmt.h"   /* #1364: CapJsonDouble renders through it */
@@ -7643,11 +7644,11 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * on a session that emits nothing at all. */
     /* The other admission check START made up front: at least one input. It
      * can be taken away inside the window too -- DIO:PORT:ENABLE 0 on a
-     * DIO-only session is the reachable case, since SCPI_GPIOEnableSet has no
-     * stream-state guard and IsEnabled is still false. The cap recompute below
+     * DIO-only session is the reachable case: SCPI_GPIOEnableSet's claim refuses
+     * only while IsEnabled || Running, and IsEnabled is still false. The cap recompute below
      * cannot catch it: with zero analog channels Streaming_ComputeMaxFreqForConfig
-     * returns a perfectly healthy max whatever the port's state (the port is
-     * a cap input for one analog cell only, #1569), so the
+     * returns a perfectly healthy max whatever the port's state (port on: the
+     * one-channel cap, #1653; port off: the zero-channel cap, never 0), so the
      * session would arm and then emit nothing at all -- the same "START says
      * OK, nothing comes out" failure as the interface case (merge-gate audit).
      *
@@ -10969,7 +10970,7 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
          * and non-zero terms, for a device with no inputs. "Inputs" includes
          * DIO alone, which START accepts (#1202) -- the same predicate as
          * Capabilities_GetStreamingSummary, so the two gates cannot disagree. */
-        if (Capabilities_HasStreamingInput(terms.totalChannels)) {
+        if (Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)) {
             st.maxFreqHz        = ifaceMaxHz;
             st.capAdcAdditiveHz = terms.adcAdditiveHz;
             st.capTransportHz   = terms.transportHz;
@@ -11019,8 +11020,11 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         "\"variant\":\"%s\",",
         variantName);
 
+    /* #1767: "build" is ONE literal so the image holds the contiguous text
+     * "build":"release", which cut_release.sh's hex check looks for. */
     scpi_printf(context,
-        "\"firmware_crc32\":\"%08lX\",",
+        "\"firmware_crc32\":\"%08lX\","
+        "\"build\":\"" DAQIFI_BUILD_KIND_STR "\",",
         (unsigned long)SCPI_FirmwareImageCrc32());
 
     scpi_printf(context,

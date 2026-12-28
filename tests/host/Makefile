@@ -2848,6 +2848,28 @@ check-1494-no-power-self-copy: check_1494_no_power_self_copy.py $(RECIPES)
 	  || { python3 check_1494_no_power_self_copy.py --self-test; exit 1; }
 	@python3 check_1494_no_power_self_copy.py
 
+# #1767: version.h maps DAQIFI_BUILD_KIND -- absent -> "development" (every build
+# but cut_release.sh's), 1 -> "release", anything else must not compile.
+BUILDKIND1767_SRC = printf '\#include "version.h"\n\#include <stdio.h>\nint main(void){puts(DAQIFI_BUILD_KIND_STR);return 0;}\n'
+# Under DIR, only DIR/version.h may name the macro. A whole-word match, so any
+# spelling of a #define (or an #undef, or a use) elsewhere is refused, not only
+# the spellings a pattern thought of; DAQIFI_BUILD_KIND_STR is another word.
+# fixture_1767_shadow/ holds one that the old #define pattern missed.
+BUILDKIND1767_ONLY_VERSION_H = test "$$(grep -rlw --include='*.[ch]' DAQIFI_BUILD_KIND $(1))" = "$(1)/version.h"
+.PHONY: check-1767-build-kind
+check-1767-build-kind: ../../firmware/src/version.h $(RECIPES)
+	@$(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -o run_1767_build_kind && test "$$(./run_1767_build_kind)" = development
+	@$(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=1 -o run_1767_build_kind && test "$$(./run_1767_build_kind)" = release
+	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=2 -o run_1767_build_kind 2>/dev/null
+	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=0 -o run_1767_build_kind 2>/dev/null
+	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND= -o run_1767_build_kind 2>/dev/null
+	@$(call BUILDKIND1767_ONLY_VERSION_H,../../firmware/src)
+	@test -f fixture_1767_shadow/version.h && test -f fixture_1767_shadow/x/shadow.h
+	@! $(call BUILDKIND1767_ONLY_VERSION_H,fixture_1767_shadow)
+	@grep -qF '"\"build\":\"" DAQIFI_BUILD_KIND_STR' ../../firmware/src/services/SCPI/SCPIInterface.c
+	@! grep -qE 'build\\":\\"(release|development)' ../../firmware/src/services/SCPI/SCPIInterface.c
+	@echo "check-1767-build-kind: absent -> development, 1 -> release, 0/2/empty -> refused; only version.h names it; emitter wired: OK"
+
 # #1485: the standby health read -- reference on from the power task only,
 # a 20 ms settle, one SHARED scan, reference off; user results not stored in
 # standby; BAT:LEVel?/DIAG:ADC?/MEAS/SYST:INFo? answer fresh or refuse.
@@ -7753,21 +7775,22 @@ FW_CAP_DIR   := ../../firmware/src/services
 FW_SCPI_IF_C := ../../firmware/src/services/SCPI/SCPIInterface.c
 
 $(CAP1202_BIN): test_1202_cap_json_streaming_input.c test_framework.h $(FW_CAP_C) $(FW_CAP_DIR)/Capabilities.h $(FW_SCPI_IF_C) $(RECIPES)
-	@pred=`sed -n '/^bool Capabilities_HasStreamingInput(uint16_t analogCount) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
+	@pred=`sed -n '/^bool Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
 	 summ=`sed -n '/^void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary\* out) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
 	 test -n "$$pred" && test -n "$$summ" \
-	   || { echo "ERROR: Capabilities_HasStreamingInput(uint16_t analogCount) or"; \
+	   || { echo "ERROR: Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn) or"; \
 	        echo "       Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out)"; \
 	        echo "       was not found at column 0 in $(FW_CAP_C) -- a test that"; \
 	        echo "       extracted nothing must fail rather than pass vacuously."; \
 	        exit 1; }; \
 	 json=`sed -n '/^static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t \* context) {/,/^}/p' $(FW_SCPI_IF_C) | tr -d '\r'`; \
 	 test -n "$$json" || { echo "ERROR: SCPI_CapabilitiesJsonGet not found in $(FW_SCPI_IF_C)"; exit 1; }; \
-	 n_pred=`printf '%s\n' "$$json" | grep -cF 'Capabilities_HasStreamingInput(terms.totalChannels)'`; \
+	 n_pred=`printf '%s\n' "$$json" | grep -cF 'Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)'`; \
 	 n_own=`printf '%s\n' "$$json" | grep -cE 'totalChannels[[:space:]]*(>|!=)[[:space:]]*0'`; \
 	 if [ "$$n_pred" != "1" ] || [ "$$n_own" != "0" ]; then \
 	   echo "ERROR: SCPI_CapabilitiesJsonGet's recompute gate must be exactly one"; \
-	   echo "       Capabilities_HasStreamingInput(terms.totalChannels) call and no"; \
+	   echo "       Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)"; \
+	   echo "       call (the DIO value the recompute read, #1653) and no"; \
 	   echo "       count test of its own (found predicate=$$n_pred own=$$n_own) --"; \
 	   echo "       an analog-only test there zeroes the DIO-only rate (#1202)."; \
 	   exit 1; \
@@ -10289,13 +10312,13 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STATICQ1727_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap check-1653-digital-only-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
-     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers check-1629-sd-file-settling $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
+     $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1767-build-kind check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers check-1629-sd-file-settling $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
 	./$(HELP1689_BIN)
 	./$(PB1567_BIN)
 	./$(JSONFMT1550_BIN)
@@ -11022,6 +11045,7 @@ $(NVM1206_BIN): test_1206_nvm_bounded_waits.c test_framework.h $(NVM1206_SRC) \
 	  -o $@ test_1206_nvm_bounded_waits.c $(NVM1206_SRC)
 
 clean:
+	rm -f run_1767_build_kind
 	rm -f $(HELP1689_BIN) gen_1689_bufsize.h gen_1689_help.h gen_1689_help.part gen_1689_wifi.h gen_1689_execwrite.h
 	rm -f $(PB1567_BIN) $(PB1567_DEFS) $(PB1567_FNS)
 	rm -f $(RINGMET1621_BIN) $(RINGMET1621_NOTE) $(RINGMET1621_DEFS)
@@ -11299,6 +11323,15 @@ check-1628-sd-logging-cap: check_1628_sd_logging_cap.py ../../firmware/src/servi
 	@CC="$(CC)" python3 check_1628_sd_logging_cap.py --self-test >/dev/null \
 	  || { CC="$(CC)" python3 check_1628_sd_logging_cap.py --self-test; exit 1; }
 	@CC="$(CC)" python3 check_1628_sd_logging_cap.py
+
+# #1653: a digital-only session is capped as one channel by the transport and
+# SD writer terms.
+.PHONY: check-1653-digital-only-cap
+check-1653-digital-only-cap: check_1653_digital_only_cap.py ../../firmware/src/services/streaming.h \
+                             ../../firmware/src/services/streaming.c $(RECIPES)
+	@CC="$(CC)" python3 check_1653_digital_only_cap.py --self-test >/dev/null \
+	  || { CC="$(CC)" python3 check_1653_digital_only_cap.py --self-test; exit 1; }
+	@CC="$(CC)" python3 check_1653_digital_only_cap.py
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \

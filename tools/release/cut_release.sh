@@ -32,7 +32,9 @@
 #                     Skip the final regen-back-to-standalone (leaves the on-disk
 #                     makefiles bootloader-linked). Default restores standalone so
 #                     a subsequent bench `make` / flash isn't accidentally a
-#                     ship-layout build.
+#                     ship-layout build. Either way DAQIFI_BUILD_KIND=1 is removed
+#                     from the makefiles on exit (#1767), so a later build from
+#                     them reports "development"; if it cannot be, the cut fails.
 #   --prerelease-offered-to-customers
 #                     Only for a pre-release that CUSTOMERS WILL BE OFFERED. By
 #                     default the printed pre-release command (b) attaches the
@@ -311,6 +313,88 @@ require_no_release
 BACKUP_CFG="$(mktemp -t cut_release_cfg.XXXXXX)"
 BUILD_LOG="$(mktemp -t cut_release_build.XXXXXX.log)"
 ZIP_TMP=""
+BUILD_STARTED=0   # #1767: set just before step 3 compiles with DAQIFI_BUILD_KIND=1
+ASSETS_MADE=()    # #1767: release assets this run placed, quarantined if it then fails
+CUT_COMPLETE=0    # #1767: set by the script's LAST line only; any other exit is a failed cut
+# A failed cut's images go here, beside the build log it keeps, never into dist/
+# or the repo root, where flash.sh or a publish step could pick them up.
+FAILED_DIR="${BUILD_LOG%.log}.FAILED"
+
+# >>>BEGIN #1767 build-kind helpers
+# Extracted verbatim and run by tools/release/selftest_cut_release_build_kind.py.
+# None calls die: each prints its own ERROR and returns nonzero, so the cleanup
+# trap can use them and still finish restoring everything else.
+
+# add_build_kind_macro IN OUT LINE: OUT is IN with ;DAQIFI_BUILD_KIND=1 appended
+# inside the value="..." attribute on LINE, whatever the macro list ends in (a
+# list ending in DAQIFI_TEST_HOOKS=0, as docs/RELEASE_PROCESS.md allows, used to
+# defeat a sed that expected it to end in &quot;).
+add_build_kind_macro() {
+  if grep -q 'DAQIFI_BUILD_KIND' "$1"; then
+    echo "ERROR (#1767): $1 already names DAQIFI_BUILD_KIND" >&2; return 1
+  fi
+  sed -e "${3}s/\(value=\"[^\"]*\)\"/\1;DAQIFI_BUILD_KIND=1\"/" "$1" > "$2" || return 1
+  if [ "$(grep -c 'DAQIFI_BUILD_KIND=1' "$2")" -ne 1 ] \
+     || ! sed -n "${3}p" "$2" | grep -q ';DAQIFI_BUILD_KIND=1"'; then
+    echo "ERROR (#1767): the DAQIFI_BUILD_KIND=1 macro did not land on line $3" >&2
+    return 1
+  fi
+}
+
+# strip_build_kind_makefiles DIR: remove -DDAQIFI_BUILD_KIND=1 from every
+# generated DIR/Makefile-*.mk, then confirm none names DAQIFI_BUILD_KIND at all.
+# A makefile that kept it would make every later build say "release".
+strip_build_kind_makefiles() {
+  local f left r
+  for f in "$1"/Makefile-*.mk; do
+    [ -f "$f" ] || continue
+    # grep: 0 = named, 1 = not named, anything else = could not read it.
+    r=0; grep -q 'DAQIFI_BUILD_KIND' "$f" || r=$?
+    [ "$r" -eq 1 ] && continue
+    [ "$r" -eq 0 ] || { echo "ERROR (#1767): could not read $f" >&2; return 1; }
+    sed -i -e 's/[[:space:]]*-DDAQIFI_BUILD_KIND=1\([[:space:]]\|$\)/\1/g' "$f" || return 1
+  done
+  r=0; left="$(grep -l 'DAQIFI_BUILD_KIND' "$1"/Makefile-*.mk 2>/dev/null)" || r=$?
+  if [ "$r" -gt 1 ]; then
+    echo "ERROR (#1767): could not read every makefile in $1 to confirm DAQIFI_BUILD_KIND is gone" >&2
+    return 1
+  fi
+  if [ -n "$left" ]; then
+    echo "ERROR (#1767): DAQIFI_BUILD_KIND is still in:" $left >&2
+    return 1
+  fi
+}
+
+# quarantine_failed DEST PATH...: move each PATH that exists into DEST, rename
+# every .hex there *.FAILED-unverified.hex, and confirm no other .hex is left.
+# The image of a failed cut says "release" and is not trusted, whether or not it
+# had passed verification before the failure; it is kept as evidence, under a
+# name and in a place nothing flashes from.
+quarantine_failed() {
+  local dest="$1" f h bad=0; shift
+  for f in "$@"; do   # every path is tried, even after one fails
+    [ -e "$f" ] || continue
+    { mkdir -p "$dest" && mv "$f" "$dest/"; } || {
+      echo "ERROR (#1767): could not move $f out of the way. Delete it: it is not a verified release." >&2
+      bad=1; }
+  done
+  [ -d "$dest" ] || return "$bad"
+  find "$dest" -type f -name '*.hex' ! -name '*.FAILED-unverified.hex' | while IFS= read -r h; do
+    mv "$h" "${h%.hex}.FAILED-unverified.hex"
+  done
+  # The search's own failure is an error too: a find that cannot read part of
+  # $dest may still have missed a .hex (no pipe, so pipefail cannot hide it).
+  local left
+  left="$(find "$dest" -type f -name '*.hex' ! -name '*.FAILED-unverified.hex')" || {
+    echo "ERROR (#1767): could not search all of $dest for a .hex left unrenamed." >&2
+    bad=1; }
+  if [ -n "$left" ]; then
+    echo "ERROR (#1767): a .hex in $dest could not be renamed FAILED:" $left >&2
+    bad=1
+  fi
+  return "$bad"
+}
+# <<<END #1767 build-kind helpers
 
 # --- 1. flip the default conf to bootloader-linked (include old_hv2_bootld.ld, keep p32MZ excluded) ---
 say "Flipping default config to bootloader-linked (old_hv2_bootld.ld included)"
@@ -323,27 +407,90 @@ cp "$CFG" "$BACKUP_CFG"
 # bootloader-linked config on disk.
 cleanup() {
   rc=$?   # capture the script's exit status FIRST, before anything resets $?
+  # #1767: nothing may end this trap -- not a failed step, not a closed
+  # stdout (SIGPIPE), not a second TERM/HUP/INT (whose `exit` trap would end
+  # cleanup half-way) -- before it has put the tree back.
+  set +e
+  trap '' PIPE TERM HUP INT
+  # #1767: success is CUT_COMPLETE, never inferred from rc: a signal can reach
+  # here with rc 0. Set by any step below that cannot put the tree back;
+  # every step still runs, and a cut that otherwise completed exits 3.
+  RESTORE_FAILED=0
   say "Restoring configurations.xml (standalone default)"
   # Restore the EXACT pre-run file from our backup (preserves any uncommitted
   # local edits the user had); fall back to git only if the backup is missing.
   if [ -s "$BACKUP_CFG" ]; then
-    cp "$BACKUP_CFG" "$CFG"
+    cp "$BACKUP_CFG" "$CFG" \
+      || { echo "  ERROR: could not restore $CFG; the pre-run copy is kept at $BACKUP_CFG"; RESTORE_FAILED=1; }
   else
     git checkout -- "$CFG" 2>/dev/null || true
+  fi
+  # #1767: objects compiled with DAQIFI_BUILD_KIND=1 must not reach the next
+  # incremental bench build. MPLAB keeps an object whose flag file predates it,
+  # and the regen does not rewrite an unchanged flag file. Only once this cut
+  # has started compiling, and only in this tree. build/ goes on every such
+  # exit: it holds only objects, and keeping them is the hazard. When the cut
+  # completed, dist/ goes (the verified assets are in the repo root). Otherwise
+  # dist/ and every asset this run placed are moved to $FAILED_DIR with each
+  # .hex renamed FAILED: they say "release" without having passed verification,
+  # so they are kept as evidence but out of reach of flash.sh and a publish step.
+  # Placed by this run = recorded by put_asset AND the same file as its staged
+  # .part (both still exist here: $ZIP_TMP is removed further down).
+  local a placed=()
+  for a in ${ASSETS_MADE[@]+"${ASSETS_MADE[@]}"}; do
+    if [ -n "$ZIP_TMP" ] && [ "$a" -ef "$ZIP_TMP/${a##*/}.part" ]; then placed+=("$a"); fi
+  done
+  if [ "$BUILD_STARTED" -eq 1 ]; then
+    rm -rf "$REPO/$PRJ/build" \
+      || { echo "  ERROR (#1767): could not remove firmware/daqifi.X/build/ — delete it before the next bench build, or that build can link objects that say \"release\"."; RESTORE_FAILED=1; }
+    if [ "$CUT_COMPLETE" -eq 1 ]; then
+      rm -rf "$REPO/$PRJ/dist" \
+        || { echo "  ERROR (#1767): could not remove firmware/daqifi.X/dist/, which holds a release image at the bench flash path. Delete it."; RESTORE_FAILED=1; }
+    elif quarantine_failed "$FAILED_DIR" "$REPO/$PRJ/dist" ${placed[@]+"${placed[@]}"}; then
+      [ ! -d "$FAILED_DIR" ] || echo "  the failed cut's images are in $FAILED_DIR, renamed *.FAILED-unverified.hex"
+    else
+      RESTORE_FAILED=1
+    fi
   fi
   if [ "$KEEP_BL_MK" -eq 0 ]; then
     echo "  regenerating makefiles back to standalone (bench default)…"
     ( powershell.exe -Command "cd \"$(wslpath -w "$REPO/$PRJ")\"; & '$PRJGEN_WIN' -v ." ) >/dev/null 2>&1 \
       && echo "  standalone makefiles restored" \
-      || echo "  WARNING: regen-back failed — run the regen manually before the next bench build"
+      || { echo "  ERROR: regen-back failed — run the regen manually before the next bench build"; RESTORE_FAILED=1; }
   else
     echo "  --keep-bootloader-makefiles: on-disk makefiles remain bootloader-linked (regen before bench flashing)"
   fi
-  rm -f "$BACKUP_CFG"
-  [ -z "$ZIP_TMP" ] || rm -rf "$ZIP_TMP"
-  [ "$rc" -eq 0 ] && rm -f "$BUILD_LOG"   # keep the build log only when something failed
+  # Whatever the regen did, and with --keep-bootloader-makefiles: no makefile
+  # may leave here still saying release.
+  if strip_build_kind_makefiles "$REPO/$PRJ/nbproject"; then
+    echo "  DAQIFI_BUILD_KIND=1: not in any makefile"
+  else
+    RESTORE_FAILED=1
+  fi
+  [ "$RESTORE_FAILED" -eq 1 ] || rm -f "$BACKUP_CFG" \
+    || echo "  WARNING: could not remove $BACKUP_CFG"
+  if [ -n "$ZIP_TMP" ] && ! rm -rf "$ZIP_TMP"; then
+    echo "  ERROR (#1767): could not remove $ZIP_TMP, which holds a release-named hex. Delete it."
+    RESTORE_FAILED=1
+  fi
+  if [ "$CUT_COMPLETE" -eq 1 ]; then   # keep the build log only when the cut failed
+    rm -f "$BUILD_LOG" || echo "  WARNING: could not remove $BUILD_LOG"
+  fi
+  if [ "$RESTORE_FAILED" -eq 1 ]; then
+    printf '\nFATAL (#1767): the tree was NOT fully restored (see the ERROR lines above). Fix it before any other build.\n' >&2
+  fi
+  if [ "$CUT_COMPLETE" -ne 1 ]; then
+    [ "$rc" -ne 0 ] || rc=1   # an exit before the last line is a failure, whatever $? said
+    exit "$rc"
+  fi
+  [ "$RESTORE_FAILED" -eq 0 ] || exit 3
 }
 trap cleanup EXIT
+# #1767: an untrapped TERM/HUP/INT ends bash at once and runs cleanup while the
+# foreground step (the build) keeps going, so it can re-create build/ and dist/
+# after cleanup. A trapped signal waits for that step to end first (bash defers
+# the trap until the foreground command completes), then exits into cleanup.
+trap 'exit 143' TERM; trap 'exit 129' HUP; trap 'exit 130' INT
 
 # Assert the starting state with the SAME checker CI uses (#767, #769).
 #
@@ -393,14 +540,26 @@ esac
 # the live file after the backup is overwritten here, not built in.
 [ "$(git hash-object --path="$CFG" "$BACKUP_CFG")" = "$(git rev-parse "${SRC_SHA}:${CFG}")" ] \
   || die "configurations.xml changed after the clean-tree check and before the cut started, so this build would not be ${SRC_SHA}'s. Cut again."
+# #1767: mark the build as the release tool's. DAQIFI_BUILD_KIND=1 goes on the
+# default conf's own XC32 macro list (the line holding FORCE_BOOTLOADER_FLAG_VALUE),
+# so the image reports identity.build "release"; version.h maps its absence to
+# "development". Pinned by FLIPPED_CFG_HASH with the linker flip, restored with it.
+MCLN="$(awk '/<conf name="default"/{d=1} d && /<\/conf>/{d=0} d && /FORCE_BOOTLOADER_FLAG_VALUE=/{print NR}' "$BACKUP_CFG")"
+[ -n "$MCLN" ] && [ "$(printf '%s\n' "$MCLN" | wc -l)" -eq 1 ] \
+  || die "expected one default-conf macro line holding FORCE_BOOTLOADER_FLAG_VALUE (#1767), found: ${MCLN:-none}"
 FLIPPED_CFG="$(mktemp -t cut_release_flipped.XXXXXX)"
-sed "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$BACKUP_CFG" > "$FLIPPED_CFG"
+FLIPPED_EX="$(mktemp -t cut_release_flipped_ex.XXXXXX)"
+sed -e "${EXLN}s/ex=\"true\"/ex=\"false\"/" "$BACKUP_CFG" > "$FLIPPED_EX"
+add_build_kind_macro "$FLIPPED_EX" "$FLIPPED_CFG" "$MCLN" \
+  || { rm -f "$FLIPPED_CFG" "$FLIPPED_EX"; die "could not add DAQIFI_BUILD_KIND=1 to the macro list on line $MCLN (#1767)"; }
+rm -f "$FLIPPED_EX"
 # Hashed from the content written, not re-read from the live file, so the
 # baseline cannot absorb an edit made to the live file in between.
 FLIPPED_CFG_HASH="$(git hash-object "$FLIPPED_CFG")"
 cp "$FLIPPED_CFG" "$CFG"
 rm -f "$FLIPPED_CFG"
 echo "  old_hv2_bootld.ld -> included (line $EXLN)"
+echo "  DAQIFI_BUILD_KIND=1 -> added (line $MCLN)"
 # The flipped file is what the build uses; any later edit (a macro, an option)
 # would build into the hex, so packaging re-checks this hash.
 
@@ -409,9 +568,12 @@ say "Regenerating makefiles from the flipped config (Windows prjMakefilesGenerat
 powershell.exe -Command "cd \"$(wslpath -w "$REPO/$PRJ")\"; & '$PRJGEN_WIN' -v ." 2>&1 | tail -2
 grep -q "old_hv2_bootld" "$PRJ/nbproject/Makefile-default.mk" \
   || die "Makefile-default.mk does not reference old_hv2_bootld.ld after regen — the flip didn't take"
+grep -q "DAQIFI_BUILD_KIND=1" "$PRJ/nbproject/Makefile-default.mk" \
+  || die "Makefile-default.mk does not carry DAQIFI_BUILD_KIND=1 after regen (#1767)"
 
 # --- 3. clean build ---
 say "Clean-building the bootloader-linked hex"
+BUILD_STARTED=1
 ( cd "$PRJ" && rm -rf build dist && "$MAKE" -f nbproject/Makefile-default.mk CONF=default build -j"$(nproc)" ) \
   >"$BUILD_LOG" 2>&1 \
   || { tail -20 "$BUILD_LOG"; die "build failed (see $BUILD_LOG)"; }
@@ -492,6 +654,7 @@ printf '  .map kseg0_program_mem used = %s (%d B) of %d available below the uppe
 python3 - "$HEX" <<'PY' || die "hex layout verification failed — DO NOT SHIP"
 import sys
 spans=[]; base=0; saw_eof=False   # spans: (start, end_exclusive)
+mem={}                             # #1767: start -> data bytes
 with open(sys.argv[1]) as f:
     for raw in f:
         line=raw.strip()
@@ -505,6 +668,7 @@ with open(sys.argv[1]) as f:
             base=int(line[9:13],16)<<4
         elif rt==0x00:    # Data
             start=base+off; spans.append((start, start+ln))
+            mem[start]=bytes.fromhex(line[9:9+2*ln])
 ok=True
 def chk(cond,msg):
     global ok
@@ -514,6 +678,14 @@ if not spans:
     chk(False, "no data records found in hex"); sys.exit(1)
 spans.sort()
 lo=spans[0][0]
+# #1767: no byte may be written twice. The checks below read `mem` keyed by
+# record start, so a later record at an address already written would replace
+# what verification sees (a short duplicate could hide the development marker)
+# while the bootloader programs both. XC32 never emits one; refuse any.
+chk(all(e > s for s,e in spans), 'no zero-length data record (one would replace the bytes at its address in what is checked here, and program nothing)')
+overlaps=[(a,b,c) for (a,b),(c,_d) in zip(spans, spans[1:]) if c < b]
+chk(not overlaps, 'no two data records overlap' + (
+    '' if not overlaps else ' -- %d overlap(s), first at 0x%08X' % (len(overlaps), overlaps[0][2])))
 RESET_LO=0x1D000000; RESET_HI=0x1D000480
 reset_bytes=0
 for s,e in spans:
@@ -572,6 +744,15 @@ if upper_records:
     upper_msg += ' -- found %d span(s), %d byte(s), first offending addr 0x%08X' % (
         len(upper_records), upper_bytes, max(upper_records[0][0], UPPER_PANEL_LO))
 chk(not upper_records, upper_msg)
+# #1767: the image must report identity.build "release". SCPIInterface.c emits
+# the field as ONE literal, so the bytes appear contiguously; a NUL marks each
+# address gap so text cannot match across two separate records.
+blob=bytearray(); end=None
+for a in sorted(mem):
+    if end is not None and a!=end: blob+=b"\0"
+    blob+=mem[a]; end=a+len(mem[a])
+chk(b'"build":"release",' in blob and b'"build":"development",' not in blob,
+    'image reports identity.build "release" (DAQIFI_BUILD_KIND=1 reached the build -- #1767)')
 sys.exit(0 if ok else 1)
 PY
 
@@ -601,6 +782,11 @@ ${NOW_UNTRACKED}"
 # partial file. Nothing is written through the final name.
 put_asset() {
   cp "$1" "$ZIP_TMP/$2.part" || die "could not stage $2."
+  # #1767: recorded BEFORE the link. A TERM/HUP/INT that lands during ln runs
+  # its trap before the next command, so a record made after ln could be
+  # missed. cleanup() counts a recorded name as placed only if it is this
+  # .part, so a name that existed before (which ln refuses) is never moved.
+  ASSETS_MADE+=("$PWD/$2")
   ln "$ZIP_TMP/$2.part" "$2" 2>/dev/null || die "$2 appeared during the cut; it was not replaced. Move it aside and cut again."
 }
 [ "$(sha256sum < "$HEX" | cut -c1-64)" = "$HEX_SHA" ] || die "the verified snapshot of the build changed; refusing to package it."
@@ -723,3 +909,4 @@ never uploaded) are left in the repo root — delete them after publishing
 ================================================================================
 EOF
 # <<<END #1742 publish hand-off
+CUT_COMPLETE=1   # #1767: keep this the LAST line; cleanup treats any exit before it as a failed cut
