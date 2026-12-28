@@ -7643,8 +7643,8 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * on a session that emits nothing at all. */
     /* The other admission check START made up front: at least one input. It
      * can be taken away inside the window too -- DIO:PORT:ENABLE 0 on a
-     * DIO-only session is the reachable case, since SCPI_GPIOEnableSet has no
-     * stream-state guard and IsEnabled is still false. The cap recompute below
+     * DIO-only session is the reachable case: SCPI_GPIOEnableSet's claim refuses
+     * only while IsEnabled || Running, and IsEnabled is still false. The cap recompute below
      * cannot catch it: with zero analog channels Streaming_ComputeMaxFreqForConfig
      * returns a perfectly healthy max whatever the port's state (port on: the
      * one-channel cap, #1653; port off: the zero-channel cap, never 0), so the

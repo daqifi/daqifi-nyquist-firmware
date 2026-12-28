@@ -105,12 +105,16 @@ int main(void) {
         /* The change bites where the loss was: off plain USB (WiFi, or any
          * session writing SD) the digital-only transport term is strictly
          * below the old n=0 term, which is the 22 kHz ISR bound (no limit).
-         * Plain USB PB/CSV keep a one-channel term at or above 16000, so
-         * their composite is unchanged. */
+         * Plain USB PB/CSV on NQ1 keep a one-channel term at or above 16000,
+         * so their composite is unchanged; on NQ2/NQ3 that term is 15000, so
+         * a digital-only session there drops from the legacy 16000 to 15000. */
         if (i != StreamingInterface_USB || lg)
             CHECK(was == STREAMING_ISR_MAX_HZ && now < was,
                   "iface %d enc %d nq1 %u log %d: n=0 term %u, digital-only %u",
                   i, e, nq1, lg, was, now);
+        else if (e != Streaming_Json)
+            CHECK(nq1 ? now >= 16000u : now == 15000u,
+                  "plain USB enc %d nq1 %u: digital-only term %u", e, nq1, now);
     }
     /* NQ1, [iface][enc][obd]; a session on SD or USB+SD writes the log. */
     static const uint32_t want[4][4][2] = {

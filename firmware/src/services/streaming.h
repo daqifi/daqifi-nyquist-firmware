@@ -594,9 +594,9 @@ static inline uint32_t Streaming_CapChannelCount(uint32_t totalAnalog, uint32_t 
  *                       the same Hz pushes more transport bytes — the NQ1-raised Hz
  *                       cap would over-cap them and risk silent transport overflow.
  * @param dioOn          1 when the digital port streams (DIO:PORt:ENAble 1).
- *                       Moves exactly one value: 1-channel JSON on USB/NQ1
- *                       (#1569). Every other cell ignores it -- no other cap
- *                       accounts for the port (#1577).
+ *                       Here it moves one value, 1-channel JSON on USB/NQ1 (#1569);
+ *                       it also decides totalChannels for a digital-only session
+ *                       (#1653). No other cap accounts for the port (#1577).
  * @return transport-limited max frequency in Hz
  */
 /* #619: both CSV encodings share the CSV encoder, the CSV header and the CSV

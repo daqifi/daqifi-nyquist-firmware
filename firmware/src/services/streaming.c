@@ -1250,10 +1250,10 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * this one keeps a single computation self-consistent, #844 keeps the
      * admitted computation true of the session that actually starts. */
     StreamingEncoding enc = sc->Encoding;
-    /* #1569: the digital port is a cap input too (the JSON transport term),
-     * read ONCE for the same reason as Encoding. DIO:PORt:ENAble takes the
-     * config-change claim, so it cannot move under an arm that re-validates
-     * this computation (#844/#847). */
+    /* #1569/#1653: the digital port is a cap input too (the JSON transport term
+     * and a digital-only session's channel count), read ONCE for the same reason
+     * as Encoding. DIO:PORt:ENAble takes the config-change claim, so it cannot
+     * move under an arm that re-validates this computation (#844/#847). */
     const bool* pDio = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
     uint32_t dioOn = (pDio != NULL && *pDio) ? 1u : 0u;
     /* #1628: will this session also write an SD log? The SAME predicate START

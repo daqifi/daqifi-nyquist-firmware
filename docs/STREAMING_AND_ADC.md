@@ -407,7 +407,7 @@ replaces. Every other JSON config (2–5 pure-T1 channels, any OBDiag-on
 config) still keeps the #563 law via the shared `else`, unmeasured at
 precision 4 and tracked as follow-ups; so is JSON at precisions 5–10, and
 JSON on NQ2/NQ3.
-**The digital port is a cap input for exactly one cell (#1569).** With
+**With an analog channel on, the digital port moves exactly one cell (#1569).** With
 `DIO:PORt:ENAble 1`, JSON writes each tick's digital sample into its set's
 object as a one-element `"di"` aged 0 (#1570; under #1569 it was an object of
 its own beside each set's, two objects per tick), and a single NQ1 channel over
@@ -420,9 +420,11 @@ operator kept it after the re-fit.
 `TransportMax` therefore takes the port's flag, and the USB/NQ1 JSON single
 becomes `800e6 / (93001 × 100 / 70)` = **6021 Hz** while the port is on —
 derived from the same period as the 8602 branch, so the two cannot drift.
-Every other cell ignores the port: 16 channels were measured to fit at their
-unchanged cap, 2–15 channels and every other interface are unmeasured with the
-port on, and #1577 tracks that no other cap accounts for it.
+With an analog channel on, every other cell ignores the port: 16 channels were
+measured to fit at their unchanged cap, 2–15 channels and every other interface
+are unmeasured with the port on, and #1577 tracks that no other cap accounts for
+it. With no analog channel the port is the session's only input, and it sets the
+channel count of every cell (#1653, above).
 `voltagePrecision` gates the **CSV** refit to `<= 4`: 0 is `int_to_str` and
 1..4 emit fewer or equal characters than the precision-4 basis, while 5..10
 emit **more** and were never measured, so they fall through to the #563 law.
