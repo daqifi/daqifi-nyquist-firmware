@@ -71,6 +71,9 @@ def referenced(makefile_text, lister=_sources_under):
     for d in set(DIR_REF.findall(makefile_text)):
         if not d.endswith((".c", ".h")):
             found.update(lister(d))
+            # ...and the files a later PR adds there, in a new subdirectory too:
+            # covering only today's files let a new directory skip the job.
+            found.add(d + "/new_subdirectory/new.h")
     return sorted(found)
 
 
@@ -154,15 +157,24 @@ def self_test():
     mkd = "\t@! grep -rEn --include='*.[ch]' 'pat' ../../firmware/src\n"
     ck("a directory reference reads every source file under it",
        referenced(mkd, lister=lambda d: tree.get(d, [])),
-       ["firmware/src/main.c", "firmware/src/third_party/x/y.h"])
+       ["firmware/src/main.c", "firmware/src/new_subdirectory/new.h",
+        "firmware/src/third_party/x/y.h"])
     ck("...so a vendor file under it that no filter covers is reported",
        uncovered(referenced(mkd, lister=lambda d: tree.get(d, [])),
                  ["firmware/src/*.c"]),
-       ["firmware/src/third_party/x/y.h"])
+       ["firmware/src/new_subdirectory/new.h", "firmware/src/third_party/x/y.h"])
+    ck("...and a filter listing only today's subdirectories misses a new one (#1767)",
+       uncovered(referenced(mkd, lister=lambda d: tree.get(d, [])),
+                 ["firmware/src/*.c", "firmware/src/third_party/**"]),
+       ["firmware/src/new_subdirectory/new.h"])
+    ck("...which firmware/src/** covers",
+       uncovered(referenced(mkd, lister=lambda d: tree.get(d, [])),
+                 ["firmware/src/**"]), [])
     ck("...an -I root and a trailing slash are directory references too",
        referenced("CFLAGS += -I../../firmware/src/HAL/ -I../../firmware/src\n",
                   lister=lambda d: [d + "/k.h"]),
-       ["firmware/src/HAL/k.h", "firmware/src/k.h"])
+       ["firmware/src/HAL/k.h", "firmware/src/HAL/new_subdirectory/new.h",
+        "firmware/src/k.h", "firmware/src/new_subdirectory/new.h"])
     ck("...and a file reference is not mistaken for a directory",
        referenced("SRC := ../../firmware/src/Util/CRC32.c\n",
                   lister=lambda d: [d + "/WRONG.h"]),

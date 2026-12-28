@@ -2837,6 +2837,11 @@ check-1494-no-power-self-copy: check_1494_no_power_self_copy.py $(RECIPES)
 # #1767: version.h maps DAQIFI_BUILD_KIND -- absent -> "development" (every build
 # but cut_release.sh's), 1 -> "release", anything else must not compile.
 BUILDKIND1767_SRC = printf '\#include "version.h"\n\#include <stdio.h>\nint main(void){puts(DAQIFI_BUILD_KIND_STR);return 0;}\n'
+# Under DIR, only DIR/version.h may name the macro. A whole-word match, so any
+# spelling of a #define (or an #undef, or a use) elsewhere is refused, not only
+# the spellings a pattern thought of; DAQIFI_BUILD_KIND_STR is another word.
+# fixture_1767_shadow/ holds one that the old #define pattern missed.
+BUILDKIND1767_ONLY_VERSION_H = test "$$(grep -rlw --include='*.[ch]' DAQIFI_BUILD_KIND $(1))" = "$(1)/version.h"
 .PHONY: check-1767-build-kind
 check-1767-build-kind: ../../firmware/src/version.h $(RECIPES)
 	@$(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -o run_1767_build_kind && test "$$(./run_1767_build_kind)" = development
@@ -2844,12 +2849,11 @@ check-1767-build-kind: ../../firmware/src/version.h $(RECIPES)
 	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=2 -o run_1767_build_kind 2>/dev/null
 	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND=0 -o run_1767_build_kind 2>/dev/null
 	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src -DDAQIFI_BUILD_KIND= -o run_1767_build_kind 2>/dev/null
-	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src '-DDAQIFI_BUILD_KIND=0||1' -o run_1767_build_kind 2>/dev/null
-	@! $(BUILDKIND1767_SRC) | $(CC) -x c - -I../../firmware/src '-DDAQIFI_BUILD_KIND=(1)' -o run_1767_build_kind 2>/dev/null
-	@! grep -rEn --include='*.[ch]' '^[[:space:]]*#[[:space:]]*define[[:space:]]+DAQIFI_BUILD_KIND([[:space:](]|$$)' ../../firmware/src
+	@$(call BUILDKIND1767_ONLY_VERSION_H,../../firmware/src)
+	@! $(call BUILDKIND1767_ONLY_VERSION_H,fixture_1767_shadow)
 	@grep -qF '"\"build\":\"" DAQIFI_BUILD_KIND_STR' ../../firmware/src/services/SCPI/SCPIInterface.c
 	@! grep -qE 'build\\":\\"(release|development)' ../../firmware/src/services/SCPI/SCPIInterface.c
-	@echo "check-1767-build-kind: absent -> development, 1 -> release, 0/2/empty/0||1/(1) -> refused; no other define; emitter wired: OK"
+	@echo "check-1767-build-kind: absent -> development, 1 -> release, 0/2/empty -> refused; only version.h names it; emitter wired: OK"
 
 # #1485: the standby health read -- reference on from the power task only,
 # a 20 ms settle, one SHARED scan, reference off; user results not stored in

@@ -315,6 +315,7 @@ BUILD_LOG="$(mktemp -t cut_release_build.XXXXXX.log)"
 ZIP_TMP=""
 BUILD_STARTED=0   # #1767: set just before step 3 compiles with DAQIFI_BUILD_KIND=1
 ASSETS_MADE=()    # #1767: release assets this run placed, quarantined if it then fails
+CUT_COMPLETE=0    # #1767: set by the script's LAST line only; any other exit is a failed cut
 # A failed cut's images go here, beside the build log it keeps, never into dist/
 # or the repo root, where flash.sh or a publish step could pick them up.
 FAILED_DIR="${BUILD_LOG%.log}.FAILED"
@@ -344,13 +345,20 @@ add_build_kind_macro() {
 # generated DIR/Makefile-*.mk, then confirm none names DAQIFI_BUILD_KIND at all.
 # A makefile that kept it would make every later build say "release".
 strip_build_kind_makefiles() {
-  local f left
+  local f left r
   for f in "$1"/Makefile-*.mk; do
     [ -f "$f" ] || continue
-    grep -q 'DAQIFI_BUILD_KIND' "$f" || continue
+    # grep: 0 = named, 1 = not named, anything else = could not read it.
+    r=0; grep -q 'DAQIFI_BUILD_KIND' "$f" || r=$?
+    [ "$r" -eq 1 ] && continue
+    [ "$r" -eq 0 ] || { echo "ERROR (#1767): could not read $f" >&2; return 1; }
     sed -i -e 's/[[:space:]]*-DDAQIFI_BUILD_KIND=1\([[:space:]]\|$\)/\1/g' "$f" || return 1
   done
-  left="$(grep -l 'DAQIFI_BUILD_KIND' "$1"/Makefile-*.mk 2>/dev/null || true)"
+  r=0; left="$(grep -l 'DAQIFI_BUILD_KIND' "$1"/Makefile-*.mk 2>/dev/null)" || r=$?
+  if [ "$r" -gt 1 ]; then
+    echo "ERROR (#1767): could not read every makefile in $1 to confirm DAQIFI_BUILD_KIND is gone" >&2
+    return 1
+  fi
   if [ -n "$left" ]; then
     echo "ERROR (#1767): DAQIFI_BUILD_KIND is still in:" $left >&2
     return 1
@@ -362,21 +370,22 @@ strip_build_kind_makefiles() {
 # The image of a failed cut says "release" without having passed verification;
 # it is kept as evidence, under a name and in a place nothing flashes from.
 quarantine_failed() {
-  local dest="$1" f h; shift
-  for f in "$@"; do
+  local dest="$1" f h bad=0; shift
+  for f in "$@"; do   # every path is tried, even after one fails
     [ -e "$f" ] || continue
     { mkdir -p "$dest" && mv "$f" "$dest/"; } || {
       echo "ERROR (#1767): could not move $f out of the way. Delete it: it is not a verified release." >&2
-      return 1; }
+      bad=1; }
   done
-  [ -d "$dest" ] || return 0
+  [ -d "$dest" ] || return "$bad"
   find "$dest" -type f -name '*.hex' ! -name '*.FAILED-unverified.hex' | while IFS= read -r h; do
     mv "$h" "${h%.hex}.FAILED-unverified.hex"
   done
   if find "$dest" -type f -name '*.hex' ! -name '*.FAILED-unverified.hex' | grep -q .; then
     echo "ERROR (#1767): a .hex in $dest could not be renamed FAILED." >&2
-    return 1
+    bad=1
   fi
+  return "$bad"
 }
 # <<<END #1767 build-kind helpers
 
@@ -391,9 +400,13 @@ cp "$CFG" "$BACKUP_CFG"
 # bootloader-linked config on disk.
 cleanup() {
   rc=$?   # capture the script's exit status FIRST, before anything resets $?
-  # #1767: set by any step below that cannot put the tree back. Every step
-  # still runs; at the end a cut that otherwise succeeded exits 3, because its
-  # tree is left in a state a later build would get wrong.
+  # #1767: nothing may end this trap -- not a failed step, not a closed
+  # stdout (SIGPIPE) -- before it has put the tree back.
+  set +e
+  trap '' PIPE
+  # #1767: success is CUT_COMPLETE, never inferred from rc: a signal can reach
+  # here with rc 0. Set by any step below that cannot put the tree back;
+  # every step still runs, and a cut that otherwise completed exits 3.
   RESTORE_FAILED=0
   say "Restoring configurations.xml (standalone default)"
   # Restore the EXACT pre-run file from our backup (preserves any uncommitted
@@ -408,19 +421,17 @@ cleanup() {
   # incremental bench build. MPLAB keeps an object whose flag file predates it,
   # and the regen does not rewrite an unchanged flag file. Only once this cut
   # has started compiling, and only in this tree. build/ goes on every such
-  # exit: it holds only objects, and keeping them is the hazard. On success
-  # dist/ goes (the verified assets are in the repo root). On a failure dist/
-  # and any asset this run placed are moved to $FAILED_DIR with every .hex
-  # renamed FAILED: they say "release" without having passed verification, so
-  # they are kept as evidence but out of reach of flash.sh and a publish step.
-  # No step here may end the trap (it runs under set -e): each failure sets
-  # RESTORE_FAILED and the rest still runs.
+  # exit: it holds only objects, and keeping them is the hazard. When the cut
+  # completed, dist/ goes (the verified assets are in the repo root). Otherwise
+  # dist/ and every asset this run placed are moved to $FAILED_DIR with each
+  # .hex renamed FAILED: they say "release" without having passed verification,
+  # so they are kept as evidence but out of reach of flash.sh and a publish step.
   if [ "$BUILD_STARTED" -eq 1 ]; then
     rm -rf "$REPO/$PRJ/build" \
       || { echo "  ERROR (#1767): could not remove firmware/daqifi.X/build/ — delete it before the next bench build, or that build can link objects that say \"release\"."; RESTORE_FAILED=1; }
-    if [ "$rc" -eq 0 ]; then
+    if [ "$CUT_COMPLETE" -eq 1 ]; then
       rm -rf "$REPO/$PRJ/dist" \
-        || echo "  WARNING: could not remove firmware/daqifi.X/dist/ (the release assets are already in the repo root)."
+        || { echo "  ERROR (#1767): could not remove firmware/daqifi.X/dist/, which holds a release image at the bench flash path. Delete it."; RESTORE_FAILED=1; }
     elif quarantine_failed "$FAILED_DIR" "$REPO/$PRJ/dist" ${ASSETS_MADE[@]+"${ASSETS_MADE[@]}"}; then
       [ ! -d "$FAILED_DIR" ] || echo "  the failed cut's images are in $FAILED_DIR, renamed *.FAILED-unverified.hex"
     else
@@ -448,13 +459,17 @@ cleanup() {
     echo "  ERROR (#1767): could not remove $ZIP_TMP, which holds a release-named hex. Delete it."
     RESTORE_FAILED=1
   fi
-  if [ "$rc" -eq 0 ]; then   # keep the build log only when something failed
+  if [ "$CUT_COMPLETE" -eq 1 ]; then   # keep the build log only when the cut failed
     rm -f "$BUILD_LOG" || echo "  WARNING: could not remove $BUILD_LOG"
   fi
   if [ "$RESTORE_FAILED" -eq 1 ]; then
     printf '\nFATAL (#1767): the tree was NOT fully restored (see the ERROR lines above). Fix it before any other build.\n' >&2
-    [ "$rc" -ne 0 ] || exit 3
   fi
+  if [ "$CUT_COMPLETE" -ne 1 ]; then
+    [ "$rc" -ne 0 ] || rc=1   # an exit before the last line is a failure, whatever $? said
+    exit "$rc"
+  fi
+  [ "$RESTORE_FAILED" -eq 0 ] || exit 3
 }
 trap cleanup EXIT
 
@@ -648,6 +663,7 @@ lo=spans[0][0]
 # record start, so a later record at an address already written would replace
 # what verification sees (a short duplicate could hide the development marker)
 # while the bootloader programs both. XC32 never emits one; refuse any.
+chk(all(e > s for s,e in spans), 'no zero-length data record (one would replace the bytes at its address in what is checked here, and program nothing)')
 overlaps=[(a,b,c) for (a,b),(c,_d) in zip(spans, spans[1:]) if c < b]
 chk(not overlaps, 'no two data records overlap' + (
     '' if not overlaps else ' -- %d overlap(s), first at 0x%08X' % (len(overlaps), overlaps[0][2])))
@@ -870,3 +886,4 @@ never uploaded) are left in the repo root — delete them after publishing
 ================================================================================
 EOF
 # <<<END #1742 publish hand-off
+CUT_COMPLETE=1   # #1767: keep this the LAST line; cleanup treats any exit before it as a failed cut

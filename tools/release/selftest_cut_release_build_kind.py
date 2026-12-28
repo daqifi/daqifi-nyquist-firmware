@@ -128,6 +128,20 @@ def main():
                          "dist/default/production/daqifi.X.production.FAILED-unverified.hex"]
            and os.path.isfile(os.path.join(q, "dist", "default", "production", "daqifi.X.production.map")),
            out + repr(hexes))
+        if os.geteuid() != 0:   # root ignores the mode, so nothing could be locked
+            locked = os.path.join(tmp, "repo", "locked")
+            write(os.path.join(locked, "dist", "x.hex"), ":00000001FF\n")
+            write(os.path.join(tmp, "repo", "daqifi-nyquist-firmware-9.9.8.hex"), ":00000001FF\n")
+            os.chmod(locked, 0o555)
+            rc, out = sh(block, "quarantine_failed q3 repo/locked/dist repo/daqifi-nyquist-firmware-9.9.8.hex", tmp)
+            os.chmod(locked, 0o755)
+            ck("a path that cannot be moved: the rest are still moved, and it fails",
+               rc != 0 and os.path.isfile(os.path.join(tmp, "q3", "daqifi-nyquist-firmware-9.9.8.FAILED-unverified.hex")), out)
+            write(os.path.join(nb, "Makefile-default.mk"), "\t${MP_CC} -DDAQIFI_BUILD_KIND=1 x.c\n")
+            os.chmod(os.path.join(nb, "Makefile-default.mk"), 0)
+            rc, out = sh(block, "strip_build_kind_makefiles nb", tmp)
+            os.chmod(os.path.join(nb, "Makefile-default.mk"), 0o644)
+            ck("strip FAILS when a makefile cannot be read", rc != 0, out)
         rc, out = sh(block, "quarantine_failed q2 repo/nothing", tmp)
         ck("nothing to move: success, and no directory made",
            rc == 0 and not os.path.exists(os.path.join(tmp, "q2")), out)
@@ -155,8 +169,66 @@ def main():
         ck("cleanup() quarantines dist/ and the placed assets on a failed exit",
            re.search(r'elif quarantine_failed "\$FAILED_DIR" "\$REPO/\$PRJ/dist" '
                      r'\$\{ASSETS_MADE\[@\]\+"\$\{ASSETS_MADE\[@\]\}"\}', body) is not None)
-        ck("cleanup() exits nonzero when the tree could not be restored",
-           re.search(r'\[ "\$rc" -ne 0 \] \|\| exit 3', body) is not None)
+        ck("cleanup() never infers success from the exit status",
+           bool(body) and '"$rc" -eq 0' not in body and "CUT_COMPLETE" in body)
+        last = [ln for ln in src.split("\n") if ln.strip()][-1]
+        ck("CUT_COMPLETE=1 is the script's last line", last.startswith("CUT_COMPLETE=1"), last)
+
+        # ---- cleanup() run for real (the function verbatim, Windows-only tools stubbed) ----
+        fn = re.search(r"\ncleanup\(\) \{\n.*?\n\}\n", src, re.S)
+        def run_cleanup(name, complete, pre="", pipe_closed=False, lock_dist=False):
+            r = os.path.join(tmp, "c_" + name)
+            prod = os.path.join(r, "repo", "prj", "dist", "default", "production")
+            write(os.path.join(prod, "daqifi.X.production.hex"), ":00000001FF\n")
+            write(os.path.join(r, "repo", "prj", "nbproject", "configurations.xml"), "flipped\n")
+            write(os.path.join(r, "repo", "prj", "nbproject", "Makefile-default.mk"), "\tcc -DDAQIFI_BUILD_KIND=1 x.c\n")
+            write(os.path.join(r, "backup.xml"), "original\n")
+            write(os.path.join(r, "build.log"), "log\n")
+            write(os.path.join(r, "repo", "asset.hex"), ":00000001FF\n")
+            if lock_dist:
+                os.chmod(prod, 0o555)
+            script = "\n".join([
+                "set -euo pipefail",
+                block,
+                "say() { printf '\\n=== %s ===\\n' \"$*\"; }",
+                "powershell.exe() { return 0; }",
+                "wslpath() { echo x; }",
+                'REPO="%s/repo" PRJ=prj CFG="%s/repo/prj/nbproject/configurations.xml"' % (r, r),
+                'BACKUP_CFG="%s/backup.xml" BUILD_LOG="%s/build.log" FAILED_DIR="%s/build.FAILED"' % (r, r, r),
+                'BUILD_STARTED=1 KEEP_BL_MK=0 ZIP_TMP="" PRJGEN_WIN=x ASSETS_MADE=("%s/repo/asset.hex")' % r,
+                "CUT_COMPLETE=%d" % (1 if complete else 0),
+                fn.group(0) if fn else "cleanup() { :; }",
+                "trap cleanup EXIT",
+                pre or "true", ""])
+            path = os.path.join(r, "run.sh")
+            write(path, script)
+            cmd = ["bash", "-c", 'bash "$0" | head -c0; exit "${PIPESTATUS[0]}"', path] if pipe_closed \
+                else ["bash", path]
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            if lock_dist:
+                os.chmod(prod, 0o755)
+            q = os.path.join(r, "build.FAILED")
+            moved = sorted(n for _r, _d, ns in os.walk(q) for n in ns) if os.path.isdir(q) else []
+            return (p.returncode, moved, read(os.path.join(r, "repo", "prj", "nbproject", "configurations.xml")),
+                    os.path.exists(os.path.join(prod, "daqifi.X.production.hex")),
+                    os.path.exists(os.path.join(r, "repo", "asset.hex")), p.stdout + p.stderr)
+        want_q = ["asset.FAILED-unverified.hex", "daqifi.X.production.FAILED-unverified.hex"]
+        rc, moved, cfg, hexleft, assetleft, out = run_cleanup("sigterm_rc0", False)
+        ck("an exit before the last line with status 0 (as a SIGTERM gives): nonzero, all moved, cfg restored",
+           rc != 0 and moved == want_q and cfg == "original\n" and not hexleft and not assetleft,
+           "rc=%d %r %r %s" % (rc, moved, cfg, out[-300:]))
+        rc, moved, cfg, hexleft, assetleft, out = run_cleanup("complete", True)
+        ck("a completed cut: exit 0, dist/ gone, assets kept, cfg restored",
+           rc == 0 and moved == [] and not hexleft and assetleft and cfg == "original\n",
+           "rc=%d %r %s" % (rc, moved, out[-300:]))
+        if os.geteuid() != 0:   # root ignores the mode, so dist/ could not be locked
+            rc, moved, cfg, hexleft, assetleft, out = run_cleanup("dist_locked", True, lock_dist=True)
+            ck("a completed cut whose dist/ cannot be removed exits 3", rc == 3,
+               "rc=%d %s" % (rc, out[-300:]))
+        rc, moved, cfg, hexleft, assetleft, out = run_cleanup("sigpipe", False, pipe_closed=True)
+        ck("stdout closed (SIGPIPE): the trap still restores and moves everything",
+           rc != 0 and moved == want_q and cfg == "original\n" and not hexleft and not assetleft,
+           "rc=%d %r %r" % (rc, moved, cfg))
         ck("put_asset records each asset it placed",
            re.search(r'put_asset\(\) \{[^}]*ASSETS_MADE\+=\("\$PWD/\$2"\)', src) is not None)
         ck("the flip uses add_build_kind_macro",

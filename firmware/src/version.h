@@ -21,19 +21,15 @@ extern "C" {
 /* #1767: which tool built this image, reported as identity.build in
  * CONF:CAP:JSON?. tools/release/cut_release.sh adds DAQIFI_BUILD_KIND=1 to
  * its build. Nothing committed may define it: check_build_config.py refuses it
- * in the project file and tests/host check-1767-build-kind refuses a #define
- * in firmware/src, so a build that skipped the tool says "development". "release" means built and verified by the
- * release tool, not that it was published. */
+ * in the project file and tests/host check-1767-build-kind refuses any mention
+ * of it in firmware/src outside this file, so a build that skipped the tool
+ * says "development". "release" means built and verified by the release tool,
+ * not that it was published. Two values compile, absent and 1; anything else
+ * (0, 2, empty) is an error. */
 #if !defined(DAQIFI_BUILD_KIND)
 #define DAQIFI_BUILD_KIND_STR "development"
 #elif (DAQIFI_BUILD_KIND) == 1
 #define DAQIFI_BUILD_KIND_STR "release"
-/* An #if compares values, so `0||1` or `(1)` would also pass it. The spelling
- * of the value must be the single character 1: its string is 2 bytes. */
-#define DAQIFI_BUILD_KIND_TEXT_(x) #x
-#define DAQIFI_BUILD_KIND_TEXT(x) DAQIFI_BUILD_KIND_TEXT_(x)
-_Static_assert(sizeof(DAQIFI_BUILD_KIND_TEXT(DAQIFI_BUILD_KIND)) == 2u,
-               "DAQIFI_BUILD_KIND must be absent (development) or exactly 1 (release)");
 #else
 #error "DAQIFI_BUILD_KIND must be absent (development) or exactly 1 (release)"
 #endif

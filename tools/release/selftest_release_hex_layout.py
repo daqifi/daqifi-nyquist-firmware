@@ -15,7 +15,7 @@ Cases, all synthetic Intel-HEX:
   5 a record at 0x1D100000, i.e. the UPPER panel          -> FAIL (#909)
   6 a record ending exactly at 0x1D100000                 -> pass (#909 boundary)
   7 a bench build: "build":"development", no release text -> fail (#1767)
-  8 a duplicate or overlapping data record                -> fail (#1767)
+  8 a duplicate, overlapping or zero-length data record   -> fail (#1767)
 Every image except 7 carries the "build":"release", text a cut build holds.
 
 Usage: python3 tools/release/selftest_release_hex_layout.py
@@ -49,6 +49,8 @@ def hex_records(chunks):
             out.append(":02000004%s%02X" % (payload, ((~b + 1) & 0xFF)))
             cur_base = base
         off = addr & 0xFFFF
+        if n == 0:   # b"": one zero-length data record (#1767)
+            out.append(":00%04X00%02X" % (off, (~(((off >> 8) & 0xFF) + (off & 0xFF)) + 1) & 0xFF))
         while n > 0:
             take = min(n, 16)
             chunk = payload_bytes[len(payload_bytes) - n:][:take]
@@ -111,6 +113,9 @@ CASES = [
                                               (0x1D000610, DEV[2][1][16:20])],        1),
     ("record overlapping the one before",    GOOD + [(0x1D000600, 16), (0x1D000608, 16)], 1),
     ("records that only touch",              GOOD + [(0x1D000600, 16), (0x1D000610, 16)], 0),
+    # An empty record at 0x1D000610 used to replace the development text's
+    # bytes there in what verification read, while programming nothing.
+    ("development text under an empty record", GOOD + [(0x1D000600, DEV[2][1]), (0x1D000610, b"")], 1),
 ]
 
 def main():
