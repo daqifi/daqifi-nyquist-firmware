@@ -33,9 +33,9 @@ digital-port flag:
 Then it checks the wiring: the cap computation derives `sdLogging` from that
 predicate with the SD settings' enable flag and file name, passes it to both
 helpers, calls no bare Streaming_TransportMaxFreq, and applies the SD writer
-term only inside the NQ1 additive branch, which needs an analog channel (a
-session with no analog channel gets no SD term: a known, unmeasured gap,
-#1653); START derives
+term inside the NQ1 additive branch, which needs an analog channel (the
+digital-only case has its own term at nT1 = 1, pinned by check_1653); START
+derives
 `sdLoggingRequested` from the same predicate. Finally it requires every mutant
 to fail, the first ones being main's code.
 
@@ -164,25 +164,22 @@ def wiring_ok(csrc, ssrc):
             r'bool sdLogging = Streaming_SdLoggingFor\(iface,\s*pSd != NULL && pSd->enable,'
             r"\s*pSd != NULL && pSd->file\[0\] != '\\0'\);"),
         'SD term gated by the helper': r'if \(Streaming_SdAdditiveApplies\(iface, sdLogging\)\) \{',
-        'session transport': (r'Streaming_SessionTransportMaxFreq\(\s*iface, sdLogging, enc, total,'
+        'session transport': (r'Streaming_SessionTransportMaxFreq\(\s*iface, sdLogging, enc, capChannels,'
                               r'\s*\(bc != NULL && bc->BoardVariant == 1u\) \? 1u : 0u, dioOn\);'),
     }
     for what, pat in need.items():
         if len(re.findall(pat, fn)) != 1:
             return 'streaming.c cap computation: %s not found exactly once' % what
-    # #1653: the SD writer term sits only in the NQ1 additive branch, which runs
-    # only with at least one analog channel, so a session with no analog channel
-    # gets no SD term. That is a known, unmeasured gap (with OBDiag on such a
-    # session still arms the scan), not a sound exemption. This pins today's
-    # placement so that closing the gap is a deliberate change that updates this
-    # check and the docs together, with a measured term.
+    # The analog session's SD writer term sits in the NQ1 additive branch, which
+    # runs only with at least one analog channel. A digital-only session gets its
+    # own term at nT1 = 1 in the other branch (#1653, check_1653_digital_only_cap).
     branch = re.search(r'if \(bc != NULL && bc->BoardVariant == 1u && total > 0u\) \{\n(.*?)\n    \} else \{',
                        fn, re.S)
     if branch is None:
         return 'streaming.c cap computation: the NQ1 additive branch guarded by total > 0u not found'
     if 'Streaming_SdAdditiveApplies(iface, sdLogging)' not in branch.group(1):
         return ('streaming.c cap computation: the SD writer term moved outside the NQ1 additive '
-                'branch; closing #1653 needs a measured term and updated docs')
+                'branch')
     if re.search(r'\bStreaming_TransportMaxFreq\(', fn):
         return 'streaming.c cap computation: a bare Streaming_TransportMaxFreq call bypasses the log'
     if re.search(r'iface == StreamingInterface_SD\)', fn):
@@ -255,8 +252,8 @@ def _move_sd_gate(c):
 
 C_MUTANTS = (
     ("main: the bare transport call",
-     lambda c, s: (sub(c, 'Streaming_SessionTransportMaxFreq(\n            iface, sdLogging, enc, total,',
-                       'Streaming_TransportMaxFreq(\n            iface, enc, total,'), s)),
+     lambda c, s: (sub(c, 'Streaming_SessionTransportMaxFreq(\n            iface, sdLogging, enc, capChannels,',
+                       'Streaming_TransportMaxFreq(\n            iface, enc, capChannels,'), s)),
     ("main: SD-interface-only gate",
      lambda c, s: (sub(c, 'if (Streaming_SdAdditiveApplies(iface, sdLogging)) {',
                        'if (iface == StreamingInterface_SD) {'), s)),
