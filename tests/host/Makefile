@@ -7739,21 +7739,22 @@ FW_CAP_DIR   := ../../firmware/src/services
 FW_SCPI_IF_C := ../../firmware/src/services/SCPI/SCPIInterface.c
 
 $(CAP1202_BIN): test_1202_cap_json_streaming_input.c test_framework.h $(FW_CAP_C) $(FW_CAP_DIR)/Capabilities.h $(FW_SCPI_IF_C) $(RECIPES)
-	@pred=`sed -n '/^bool Capabilities_HasStreamingInput(uint16_t analogCount) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
+	@pred=`sed -n '/^bool Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
 	 summ=`sed -n '/^void Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary\* out) {/,/^}/p' $(FW_CAP_C) | tr -d '\r'`; \
 	 test -n "$$pred" && test -n "$$summ" \
-	   || { echo "ERROR: Capabilities_HasStreamingInput(uint16_t analogCount) or"; \
+	   || { echo "ERROR: Capabilities_HasStreamingInput(uint16_t analogCount, bool dioOn) or"; \
 	        echo "       Capabilities_GetStreamingSummary(CapabilitiesStreamingSummary* out)"; \
 	        echo "       was not found at column 0 in $(FW_CAP_C) -- a test that"; \
 	        echo "       extracted nothing must fail rather than pass vacuously."; \
 	        exit 1; }; \
 	 json=`sed -n '/^static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t \* context) {/,/^}/p' $(FW_SCPI_IF_C) | tr -d '\r'`; \
 	 test -n "$$json" || { echo "ERROR: SCPI_CapabilitiesJsonGet not found in $(FW_SCPI_IF_C)"; exit 1; }; \
-	 n_pred=`printf '%s\n' "$$json" | grep -cF 'Capabilities_HasStreamingInput(terms.totalChannels)'`; \
+	 n_pred=`printf '%s\n' "$$json" | grep -cF 'Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)'`; \
 	 n_own=`printf '%s\n' "$$json" | grep -cE 'totalChannels[[:space:]]*(>|!=)[[:space:]]*0'`; \
 	 if [ "$$n_pred" != "1" ] || [ "$$n_own" != "0" ]; then \
 	   echo "ERROR: SCPI_CapabilitiesJsonGet's recompute gate must be exactly one"; \
-	   echo "       Capabilities_HasStreamingInput(terms.totalChannels) call and no"; \
+	   echo "       Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)"; \
+	   echo "       call (the DIO value the recompute read, #1653) and no"; \
 	   echo "       count test of its own (found predicate=$$n_pred own=$$n_own) --"; \
 	   echo "       an analog-only test there zeroes the DIO-only rate (#1202)."; \
 	   exit 1; \
@@ -10275,7 +10276,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(HELP_BIN) $(WAITLOOP_BIN) $(SDLOG_BIN) $(SCPI999_BIN) $(SUSPENDREASON_BIN) $(LOGCEIL_BIN) \
      $(SCAN1112_BIN) $(STARTARM_BIN) $(START_BIN) $(REPLYBUF_BIN) $(HEXWIN_BIN) $(BTL1198_BIN) $(BTLRVL_BIN) $(LOGONCE_BIN) $(FRAMEGATE1403_BIN) $(CAP1202_BIN) $(ISRLOG1197_BIN) $(STOP1201_BIN) $(BENCH1504_BIN) $(DEFNAME1366_BIN) $(OPERAND1386_BIN) $(MASK1427_BIN) $(REMOUNT1422_BIN) $(MANIFEST1422_BIN) $(TAIL1445_BIN) $(IDLE1443_BIN) $(MEAS1443B_BIN) $(STALE1485_BIN) $(SINGLE1434_BIN) $(SDFREE1167_BIN) $(PARTSCAN1367_BIN) $(FOLDERS1532_BIN) $(SWAP1390_BIN) $(STATICQ1727_BIN) $(STANDBY1353_BIN) $(SDIDLE1279_BIN) $(RINGMET1621_BIN) $(USBLOW1641_BIN) $(OUT1279_BIN) $(WINCSWAP1279_BIN) $(SENDPATH1388_BIN) $(BENCHREP1336_BIN) $(STANDBY1362_BIN) $(STANDBY1439_BIN) \
      $(DACREINIT_BIN) $(CALFINITE_BIN) $(SDLOG1029_BIN) $(USECALTYPE_BIN) $(ARM_BIN) $(NAME_BIN) \
-     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap \
+     $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap check-1653-digital-only-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
      $(CMDHIST_BIN) $(PBMASK62_BIN) \
@@ -11285,6 +11286,15 @@ check-1628-sd-logging-cap: check_1628_sd_logging_cap.py ../../firmware/src/servi
 	@CC="$(CC)" python3 check_1628_sd_logging_cap.py --self-test >/dev/null \
 	  || { CC="$(CC)" python3 check_1628_sd_logging_cap.py --self-test; exit 1; }
 	@CC="$(CC)" python3 check_1628_sd_logging_cap.py
+
+# #1653: a digital-only session is capped as one channel by the transport and
+# SD writer terms.
+.PHONY: check-1653-digital-only-cap
+check-1653-digital-only-cap: check_1653_digital_only_cap.py ../../firmware/src/services/streaming.h \
+                             ../../firmware/src/services/streaming.c $(RECIPES)
+	@CC="$(CC)" python3 check_1653_digital_only_cap.py --self-test >/dev/null \
+	  || { CC="$(CC)" python3 check_1653_digital_only_cap.py --self-test; exit 1; }
+	@CC="$(CC)" python3 check_1653_digital_only_cap.py
 
 .PHONY: check-1200-parity
 check-1200-parity: check_1200_eviction_loss_parity.py \

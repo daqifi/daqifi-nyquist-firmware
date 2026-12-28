@@ -503,11 +503,10 @@ static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2us
  * SD interface and, since #1628, to any USB or USB+SD session that also writes
  * the SD log (Streaming_SdAdditiveApplies). That extension is never-over by
  * argument, not by measurement: the same writer task loses the same CPU, plus
- * a USB stream's. The caller applies it only in the NQ1 additive branch (at
- * least one analog channel), so a session with no analog channel gets no SD
- * term on any interface. That is a known gap, not a sound exemption: with
- * OBDiag on (the default) such a session still arms the scan, and this fit was
- * never made at zero user channels (#1653).
+ * a USB stream's. The caller applies it in the NQ1 additive branch and, since
+ * #1653, to a digital-only NQ1 session at nT1 = 1 (Streaming_CapChannelCount):
+ * with OBDiag on (the default) such a session still arms the scan, and the
+ * port costs the writer about one Type-1 channel per set.
  */
 static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
                                                    uint32_t nMon, uint32_t isProtoBuf) {
@@ -543,6 +542,22 @@ static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2use
 }
 
 /**
+ * #1653: the channel count the TRANSPORT and SD-writer terms are taken at. A
+ * digital-only session (no analog channel, digital port on) counts as ONE
+ * channel: its set is about one analog set in bytes (PB about 17 B, CSV about
+ * 15 B, JSON about 58 B against the 1-channel rows), so the interface's
+ * measured 1-channel cell is its nearest measured basis. Before this the count
+ * was 0, which the transport term reads as "no bound" (STREAMING_ISR_MAX_HZ),
+ * and a digital-only SD protobuf session at 16000 Hz lost 26.5 MB in 120 s.
+ * Not used for the ADC slot (a digital set does no ADC work; the legacy and
+ * scan bounds stay) nor for the precision scaling (a digital set has no
+ * voltage text).
+ */
+static inline uint32_t Streaming_CapChannelCount(uint32_t totalAnalog, uint32_t dioOn) {
+    return (totalAnalog == 0u && dioOn != 0u) ? 1u : totalAnalog;
+}
+
+/**
  * Per-interface, per-format TRANSPORT wire-rate cap (Hz) — generalizes the
  * WiFi-only term (#520) to USB / SD / USB+SD (#524).  Fitted to the 3-run
  * real-ADC zero-loss characterization (matrix_524 run-1/2/3 + WiFi-v2,
@@ -568,7 +583,9 @@ static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2use
  *
  * @param interface      StreamingInterface (USB / WiFi / SD / UsbAndSd)
  * @param encoding       StreamingEncoding (PB vs CSV/JSON)
- * @param totalChannels  Total enabled public ADC channels
+ * @param totalChannels  Channels to cap for: the enabled public ADC channels,
+ *                       or 1 for a digital-only session (Streaming_CapChannelCount,
+ *                       #1653)
  * @param isNQ1          1 for NQ1 (12-bit MC12b) — use the 2026-07-05 252 MHz PB
  *                       transport refit (#595). 0 for NQ2/NQ3 (24-bit AD7173 /
  *                       18-bit AD7609), which keep the pre-#595 (200 MHz)
@@ -577,9 +594,9 @@ static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2use
  *                       the same Hz pushes more transport bytes — the NQ1-raised Hz
  *                       cap would over-cap them and risk silent transport overflow.
  * @param dioOn          1 when the digital port streams (DIO:PORt:ENAble 1).
- *                       Moves exactly one value: 1-channel JSON on USB/NQ1
- *                       (#1569). Every other cell ignores it -- no other cap
- *                       accounts for the port (#1577).
+ *                       Here it moves one value, 1-channel JSON on USB/NQ1 (#1569);
+ *                       it also decides totalChannels for a digital-only session
+ *                       (#1653). No other cap accounts for the port (#1577).
  * @return transport-limited max frequency in Hz
  */
 /* #619: both CSV encodings share the CSV encoder, the CSV header and the CSV
@@ -938,9 +955,8 @@ static inline bool Streaming_SdLoggingFor(StreamingInterface iface,
  *
  * Whenever the session writes the SD log: the SD interface always does, and
  * USB or UsbAndSd do when Streaming_SdLoggingFor says so. The caller consults
- * this only in the NQ1 additive branch (at least one analog channel), so a
- * session with no analog channel gets no SD term: a known, unmeasured gap
- * (#1653), not a sound exemption, since OBDiag still arms the scan there. The term is a
+ * this in the NQ1 additive branch (at least one analog channel) and, for a
+ * digital-only session, at nT1 = 1 in the zero-analog branch (#1653). The term is a
  * ceiling on the SD writer task, which loses CPU to the scan's ISRs; the same
  * task does the same writes in all three, and a USB stream on top only adds
  * load, so a ceiling measured on SD alone is never over for the others. It
@@ -1026,11 +1042,11 @@ typedef struct {
      *  EOS/event terms). */
     uint32_t scanBoundHz;
     /** SD writer-vs-scan term (Streaming_SdAdditiveCap_NQ1, #574). Non-zero
-     *  only on NQ1, only for a session with at least one analog channel,
-     *  and only when it writes the SD log: the SD interface, or USB /
-     *  UsbAndSd with SD logging on (Streaming_SdAdditiveApplies, #1628).
-     *  0 everywhere else, including a session with no analog channel (#1653,
-     *  a known gap). */
+     *  only on NQ1, only for a session with an analog channel or the
+     *  digital port (#1653: digital-only is taken at nT1 = 1), and only
+     *  when it writes the SD log: the SD interface, or USB / UsbAndSd with
+     *  SD logging on (Streaming_SdAdditiveApplies, #1628). 0 everywhere
+     *  else. */
     uint32_t sdAdditiveHz;
     /** Enabled public channel count THIS computation used.
      *
@@ -1048,6 +1064,13 @@ typedef struct {
      *  Not emitted in the capability JSON — it describes the computation, not
      *  the device's advertised capability. */
     uint16_t totalChannels;
+    /** The DIO-port enable THIS computation read (1 = on). Since #1653 it is a
+     *  cap input whenever totalChannels is 0 (a digital-only session takes the
+     *  one-channel cap), so a gate deciding whether to publish these terms
+     *  must use this value, not read the flag again: the other SCPI transport
+     *  can flip the port in between, and the terms would then describe a
+     *  configuration the gate did not see (#1653 review). Not emitted. */
+    uint8_t dioOn;
 } StreamingCapTerms;
 
 /**

@@ -1250,10 +1250,10 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * this one keeps a single computation self-consistent, #844 keeps the
      * admitted computation true of the session that actually starts. */
     StreamingEncoding enc = sc->Encoding;
-    /* #1569: the digital port is a cap input too (the JSON transport term),
-     * read ONCE for the same reason as Encoding. DIO:PORt:ENAble takes the
-     * config-change claim, so it cannot move under an arm that re-validates
-     * this computation (#844/#847). */
+    /* #1569/#1653: the digital port is a cap input too (the JSON transport term
+     * and a digital-only session's channel count), read ONCE for the same reason
+     * as Encoding. DIO:PORt:ENAble takes the config-change claim, so it cannot
+     * move under an arm that re-validates this computation (#844/#847). */
     const bool* pDio = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
     uint32_t dioOn = (pDio != NULL && *pDio) ? 1u : 0u;
     /* #1628: will this session also write an SD log? The SAME predicate START
@@ -1275,6 +1275,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     const bool rawOutput = sc->RawOutputMode;
     const uint32_t refPrecision = (bc != NULL)
             ? (uint32_t)bc->DefaultVoltagePrecision : precision;
+    /* #1653: a digital-only session is capped as one channel by the transport
+     * and SD-writer terms (see Streaming_CapChannelCount). */
+    const uint32_t capChannels = Streaming_CapChannelCount(total, dioOn);
 
     /* #921: each term is ALSO recorded so the capability document can publish
      * which one binds. They are recorded where they are already computed --
@@ -1315,8 +1318,8 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
         /* #574: SD-PB writer-vs-scan cap. The SD writer task loses CPU to the
          * scan's data-ready/EOS ISRs, so scan-armed configs sustain a lower
          * zero-loss SD rate. SD interface, and since #1628 any USB or USB+SD
-         * session that logs to SD. Not applied with no analog channel: a known,
-         * unmeasured gap (OBDiag still arms the scan there), tracked in #1653. */
+         * session that logs to SD. A digital-only session gets it in the other
+         * branch (#1653). */
         if (Streaming_SdAdditiveApplies(iface, sdLogging)) {
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
@@ -1340,6 +1343,18 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
             termScan = scanMax;   /* #921 */
             if (scanMax < maxFreq) maxFreq = scanMax;
         }
+        /* #1653: a digital-only NQ1 session gets the SD writer term at
+         * nT1 = 1 when it writes SD. OBDiag still arms the scan, so with it on
+         * this is the armed 1xT1 cell. */
+        if (bc != NULL && bc->BoardVariant == 1u && capChannels > total
+                && Streaming_SdAdditiveApplies(iface, sdLogging)) {
+            uint32_t nMon = (scanCount > userT2) ? (scanCount - userT2) : 0u;
+            uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
+                    capChannels, 0u, nMon,
+                    (enc == Streaming_ProtoBuffer) ? 1u : 0u);
+            termSd = sdMax;   /* #921 */
+            if (sdMax < maxFreq) maxFreq = sdMax;
+        }
     }
 
     /* Per-interface, per-format TRANSPORT cap (#524) applies to ALL variants;
@@ -1351,7 +1366,7 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     /* #1628: a USB session with an SD log takes the USB+SD curve, the one
      * measured on that workload (see Streaming_SessionTransportMaxFreq). */
     uint32_t transportMax = Streaming_SessionTransportMaxFreq(
-            iface, sdLogging, enc, total,
+            iface, sdLogging, enc, capChannels,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
     transportMax = Streaming_PrecisionScaledByteTerm(transportMax, enc, total,
                                                      precision, refPrecision,
@@ -1372,6 +1387,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
          * zero-channel case does not have to take a second one that can
          * disagree with it. */
         outTerms->totalChannels = total;
+        /* ...and the DIO enable it used, a cap input at zero analog channels
+         * since #1653, for the same reason. */
+        outTerms->dioOn = (uint8_t)dioOn;
     }
     return maxFreq;
 }
