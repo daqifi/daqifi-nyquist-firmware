@@ -178,7 +178,8 @@ def main():
            re.search(r'\n  if strip_build_kind_makefiles "\$REPO/\$PRJ/nbproject"; then\n', body) is not None)
         ck("cleanup() quarantines dist/ and the placed assets on a failed exit",
            re.search(r'elif quarantine_failed "\$FAILED_DIR" "\$REPO/\$PRJ/dist" '
-                     r'\$\{ASSETS_MADE\[@\]\+"\$\{ASSETS_MADE\[@\]\}"\}', body) is not None)
+                     r'\$\{placed\[@\]\+"\$\{placed\[@\]\}"\}', body) is not None
+           and re.search(r'\[ "\$a" -ef "\$ZIP_TMP/\$\{a##\*/\}\.part" \]', body) is not None)
         ck("cleanup() never infers success from the exit status",
            bool(body) and '"$rc" -eq 0' not in body and "CUT_COMPLETE" in body)
         last = [ln for ln in src.split("\n") if ln.strip()][-1]
@@ -187,7 +188,8 @@ def main():
         # ---- cleanup() run for real (the function verbatim, Windows-only tools stubbed) ----
         fn = re.search(r"\ncleanup\(\) \{\n.*?\n\}\n", src, re.S)
         sig = re.search(r"\ntrap cleanup EXIT\n(?:#[^\n]*\n)*(trap 'exit 143' TERM;[^\n]*)\n", src)
-        def run_cleanup(name, complete, pre="", pipe_closed=False, lock_dist=False, term_in_cleanup=False):
+        def run_cleanup(name, complete, pre="", pipe_closed=False, lock_dist=False, term_in_cleanup=False,
+                        foreign_asset=False):
             r = os.path.join(tmp, "c_" + name)
             prod = os.path.join(r, "repo", "prj", "dist", "default", "production")
             write(os.path.join(prod, "daqifi.X.production.hex"), ":00000001FF\n")
@@ -195,7 +197,12 @@ def main():
             write(os.path.join(r, "repo", "prj", "nbproject", "Makefile-default.mk"), "\tcc -DDAQIFI_BUILD_KIND=1 x.c\n")
             write(os.path.join(r, "backup.xml"), "original\n")
             write(os.path.join(r, "build.log"), "log\n")
-            write(os.path.join(r, "repo", "asset.hex"), ":00000001FF\n")
+            zt = os.path.join(r, "repo", ".cut_release.T")
+            write(os.path.join(zt, "asset.hex.part"), ":00000001FF\n")
+            if foreign_asset:   # recorded, but not this run's file: a name ln refused
+                write(os.path.join(r, "repo", "asset.hex"), "someone else's\n")
+            else:
+                os.link(os.path.join(zt, "asset.hex.part"), os.path.join(r, "repo", "asset.hex"))
             if lock_dist:
                 os.chmod(prod, 0o555)
             script = "\n".join([
@@ -206,7 +213,7 @@ def main():
                 "wslpath() { echo x; }",
                 'REPO="%s/repo" PRJ=prj CFG="%s/repo/prj/nbproject/configurations.xml"' % (r, r),
                 'BACKUP_CFG="%s/backup.xml" BUILD_LOG="%s/build.log" FAILED_DIR="%s/build.FAILED"' % (r, r, r),
-                'BUILD_STARTED=1 KEEP_BL_MK=0 ZIP_TMP="" PRJGEN_WIN=x ASSETS_MADE=("%s/repo/asset.hex")' % r,
+                'BUILD_STARTED=1 KEEP_BL_MK=0 ZIP_TMP="%s" PRJGEN_WIN=x ASSETS_MADE=("%s/repo/asset.hex")' % (zt, r),
                 "CUT_COMPLETE=%d" % (1 if complete else 0),
                 fn.group(0) if fn else "cleanup() { :; }",
                 "trap cleanup EXIT",
@@ -277,8 +284,57 @@ def main():
         ck("a TERM that arrives while cleanup runs does not end it: the makefile strip after the regen still ran",
            rc != 0 and "DAQIFI_BUILD_KIND" not in mk and cfg == "original\n" and moved == want_q,
            "rc=%d mk=%r %s" % (rc, mk, out[-300:]))
-        ck("put_asset records each asset it placed",
-           re.search(r'put_asset\(\) \{[^}]*ASSETS_MADE\+=\("\$PWD/\$2"\)', src) is not None)
+        rc, moved, cfg, hexleft, assetleft, out = run_cleanup("foreign", False, foreign_asset=True)
+        ck("a recorded name that is not this run's .part (ln refused it) is left in place, not quarantined",
+           rc != 0 and moved == ["daqifi.X.production.FAILED-unverified.hex"] and assetleft
+           and read(os.path.join(tmp, "c_foreign", "repo", "asset.hex")) == "someone else's\n", out[-300:])
+        ck("put_asset records the name BEFORE linking it",
+           re.search(r'put_asset\(\) \{[^}]*\n  ASSETS_MADE\+=\("\$PWD/\$2"\)\n  ln "\$ZIP_TMP/\$2\.part" "\$2"', src)
+           is not None)
+        # ---- put_asset + cleanup verbatim, with an ln that TERMs its parent while it links ----
+        pa = re.search(r"\nput_asset\(\) \{\n.*?\n\}\n", src, re.S)
+        def run_put(name, foreign):
+            r = os.path.join(tmp, "p_" + name)
+            prod = os.path.join(r, "repo", "prj", "dist", "default", "production")
+            write(os.path.join(prod, "daqifi.X.production.hex"), ":00000001FF\n")
+            write(os.path.join(r, "repo", "prj", "nbproject", "configurations.xml"), "flipped\n")
+            write(os.path.join(r, "repo", "prj", "nbproject", "Makefile-default.mk"), "x\n")
+            write(os.path.join(r, "backup.xml"), "original\n")
+            write(os.path.join(r, "build.log"), "log\n")
+            write(os.path.join(r, "src.hex"), ":00000001FF\n")
+            os.makedirs(os.path.join(r, "repo", ".cut_release.T"))
+            if foreign:
+                write(os.path.join(r, "repo", "asset.hex"), "someone else's\n")
+            write(os.path.join(r, "bin", "ln"), '#!/bin/bash\nkill -TERM "$PPID"; sleep 0.3; exec /bin/ln "$@"\n')
+            os.chmod(os.path.join(r, "bin", "ln"), 0o755)
+            script = "\n".join([
+                "set -euo pipefail", block,
+                "say() { printf '\\n=== %s ===\\n' \"$*\"; }",
+                "powershell.exe() { return 0; }", "wslpath() { echo x; }",
+                "die() { echo \"FATAL: $*\" >&2; exit 1; }",
+                'REPO="%s/repo" PRJ=prj CFG="%s/repo/prj/nbproject/configurations.xml"' % (r, r),
+                'BACKUP_CFG="%s/backup.xml" BUILD_LOG="%s/build.log" FAILED_DIR="%s/build.FAILED"' % (r, r, r),
+                'BUILD_STARTED=1 KEEP_BL_MK=0 ZIP_TMP="%s/repo/.cut_release.T" PRJGEN_WIN=x ASSETS_MADE=()' % r,
+                "CUT_COMPLETE=0",
+                fn.group(0) if fn else "cleanup() { :; }",
+                "trap cleanup EXIT", sig.group(1) if sig else "true",
+                pa.group(0) if pa else "put_asset() { :; }",
+                'cd "%s/repo"; PATH="%s/bin:$PATH"' % (r, r),
+                'put_asset "%s/src.hex" asset.hex' % r,
+                "echo NOT-REACHED", ""])
+            write(os.path.join(r, "run.sh"), script)
+            p = subprocess.run(["bash", os.path.join(r, "run.sh")], capture_output=True, text=True)
+            q = os.path.join(r, "build.FAILED")
+            moved = sorted(n for _r, _d, ns in os.walk(q) for n in ns) if os.path.isdir(q) else []
+            a = os.path.join(r, "repo", "asset.hex")
+            return p.returncode, moved, (read(a) if os.path.exists(a) else None), p.stdout + p.stderr
+        rc, moved, asset, out = run_put("term_during_ln", False)
+        ck("a TERM that lands while put_asset links: exit 143, the placed asset is quarantined, none left in the root",
+           rc == 143 and moved == want_q and asset is None and "NOT-REACHED" not in out, "rc=%d moved=%r %s" % (rc, moved, out[-300:]))
+        rc, moved, asset, out = run_put("term_during_refused_ln", True)
+        ck("a TERM while ln refuses a name that already existed: that file is left untouched",
+           rc == 143 and moved == ["daqifi.X.production.FAILED-unverified.hex"] and asset == "someone else's\n",
+           "rc=%d moved=%r asset=%r %s" % (rc, moved, asset, out[-300:]))
         ck("the flip uses add_build_kind_macro",
            re.search(r'add_build_kind_macro "\$FLIPPED_EX" "\$FLIPPED_CFG" "\$MCLN"', src) is not None)
     finally:

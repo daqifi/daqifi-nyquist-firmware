@@ -434,13 +434,19 @@ cleanup() {
   # dist/ and every asset this run placed are moved to $FAILED_DIR with each
   # .hex renamed FAILED: they say "release" without having passed verification,
   # so they are kept as evidence but out of reach of flash.sh and a publish step.
+  # Placed by this run = recorded by put_asset AND the same file as its staged
+  # .part (both still exist here: $ZIP_TMP is removed further down).
+  local a placed=()
+  for a in ${ASSETS_MADE[@]+"${ASSETS_MADE[@]}"}; do
+    if [ -n "$ZIP_TMP" ] && [ "$a" -ef "$ZIP_TMP/${a##*/}.part" ]; then placed+=("$a"); fi
+  done
   if [ "$BUILD_STARTED" -eq 1 ]; then
     rm -rf "$REPO/$PRJ/build" \
       || { echo "  ERROR (#1767): could not remove firmware/daqifi.X/build/ — delete it before the next bench build, or that build can link objects that say \"release\"."; RESTORE_FAILED=1; }
     if [ "$CUT_COMPLETE" -eq 1 ]; then
       rm -rf "$REPO/$PRJ/dist" \
         || { echo "  ERROR (#1767): could not remove firmware/daqifi.X/dist/, which holds a release image at the bench flash path. Delete it."; RESTORE_FAILED=1; }
-    elif quarantine_failed "$FAILED_DIR" "$REPO/$PRJ/dist" ${ASSETS_MADE[@]+"${ASSETS_MADE[@]}"}; then
+    elif quarantine_failed "$FAILED_DIR" "$REPO/$PRJ/dist" ${placed[@]+"${placed[@]}"}; then
       [ ! -d "$FAILED_DIR" ] || echo "  the failed cut's images are in $FAILED_DIR, renamed *.FAILED-unverified.hex"
     else
       RESTORE_FAILED=1
@@ -776,8 +782,12 @@ ${NOW_UNTRACKED}"
 # partial file. Nothing is written through the final name.
 put_asset() {
   cp "$1" "$ZIP_TMP/$2.part" || die "could not stage $2."
+  # #1767: recorded BEFORE the link. A TERM/HUP/INT that lands during ln runs
+  # its trap before the next command, so a record made after ln could be
+  # missed. cleanup() counts a recorded name as placed only if it is this
+  # .part, so a name that existed before (which ln refuses) is never moved.
+  ASSETS_MADE+=("$PWD/$2")
   ln "$ZIP_TMP/$2.part" "$2" 2>/dev/null || die "$2 appeared during the cut; it was not replaced. Move it aside and cut again."
-  ASSETS_MADE+=("$PWD/$2")   # #1767: quarantined if a later step fails
 }
 [ "$(sha256sum < "$HEX" | cut -c1-64)" = "$HEX_SHA" ] || die "the verified snapshot of the build changed; refusing to package it."
 put_asset "$HEX" "$ASSET_HEX"
