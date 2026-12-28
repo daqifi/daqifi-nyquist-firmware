@@ -8432,8 +8432,21 @@ void sd_card_manager_ProcessState() {
 
             /* #799: the operand directory when one was given, else the working
              * directory. The operand is NOT copied into the working directory
-             * -- see sd_ListDirTarget(). */
-            const char* listTarget = sd_ListDirTarget(gpSDCardSettings);
+             * -- see sd_ListDirTarget().
+             *
+             * #1629 final gate r2: COPIED here, under a critical section, as
+             * CREATE_DIRECTORY does, and the copy is what FatFs and the walk
+             * see. sd_ListDirTarget() points INTO the live settings, and
+             * SD:DIRectory is accepted once a teardown (SD:ENAble from the
+             * other transport) has written DEINIT -- which can land while this
+             * pass is inside SYS_FS_DirOpen, so the walk root would be built
+             * from the new name after opening the old one. */
+            char listTarget[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1];
+            taskENTER_CRITICAL();
+            (void)strncpy(listTarget, sd_ListDirTarget(gpSDCardSettings),
+                          sizeof(listTarget) - 1u);
+            listTarget[sizeof(listTarget) - 1u] = '\0';
+            taskEXIT_CRITICAL();
             LOG_D("[SD] Listing directory: '%s'\r\n", listTarget);
 
             // List files in chunks using static callback

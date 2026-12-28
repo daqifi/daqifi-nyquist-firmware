@@ -44,7 +44,13 @@ WIRING (comment-stripped source):
       predicate, inside the critical section that writes the directory, and no
       longer calls IsBusy(). With SD:DIR on IsBusy() a batched `SD:ENAble 1`,
       `SD:DIR "b"`, `SD:FILE "x",1` refused the directory and accepted the
-      name, so the overwrite grant landed on the OLD directory's file.
+      name, so the overwrite grant landed on the OLD directory's file;
+  W7  (#1629 final gate r2) the LIST_DIR case hands ListFilesInDirectoryChunked
+      a LOCAL copy of sd_ListDirTarget(), taken inside a critical section
+      before the call. SD:DIRectory is now accepted after a teardown from the
+      other transport writes DEINIT, which can land while the listing is
+      inside SYS_FS_DirOpen; a pointer into the live settings would then build
+      the walk root from the new name after opening the old one.
 --self-test also runs the wiring check on mutated sources, one per W item.
 
 Why W4: a teardown (STR:STOP, START's own timeout, an auto-stop, SD:ENAble
@@ -260,6 +266,18 @@ def wiring(scpi, mgr, hdr):
             h, "pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;", "nameBusy"):
         bad.append("W5: the bare form's overwrite commit does not re-check %s() "
                    "in its own critical section" % WRAP)
+    lc = ps.find("case SD_CARD_MANAGER_PROCESS_STATE_LIST_DIR:")
+    call = ps.find("ListFilesInDirectoryChunked(", lc) if lc >= 0 else -1
+    seg7 = ps[lc:call] if 0 <= lc < call else ""
+    e7, x7 = seg7.find("taskENTER_CRITICAL()"), seg7.find("taskEXIT_CRITICAL()")
+    args7 = call_args(ps[call:], "ListFilesInDirectoryChunked") if call >= 0 else ""
+    if not (re.search(r"\bchar\s+listTarget\s*\[", seg7)
+            and 0 <= e7 < x7
+            and re.search(r"strncpy\s*\(\s*listTarget\s*,\s*sd_ListDirTarget\s*\(",
+                          seg7[e7:x7])
+            and args7.split(",")[0].strip() == "listTarget"):
+        bad.append("W7: the LIST_DIR case does not list a local copy of "
+                   "sd_ListDirTarget() taken in a critical section")
     d = body_of(strip_comments(scpi), DIR_HANDLER, SCPI_SD)
     if "sd_card_manager_IsBusy(" in d:
         bad.append("W6: %s still calls sd_card_manager_IsBusy()" % DIR_HANDLER)
@@ -306,6 +324,20 @@ WIRING_MUTANTS = (
      "        memcpy(pSDCardRuntimeConfig->directory",
      "    busy = sd_card_manager_IsBusy();\n    if (!busy) {\n"
      "        memcpy(pSDCardRuntimeConfig->directory", "W6"),
+    ("list_uses_live_pointer", "mgr",
+     "            char listTarget[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1];\n"
+     "            taskENTER_CRITICAL();\n"
+     "            (void)strncpy(listTarget, sd_ListDirTarget(gpSDCardSettings),\n"
+     "                          sizeof(listTarget) - 1u);\n"
+     "            listTarget[sizeof(listTarget) - 1u] = '\\0';\n"
+     "            taskEXIT_CRITICAL();\n",
+     "            const char* listTarget = sd_ListDirTarget(gpSDCardSettings);\n",
+     "W7"),
+    ("list_copy_unlocked", "mgr",
+     "            taskENTER_CRITICAL();\n"
+     "            (void)strncpy(listTarget, sd_ListDirTarget(gpSDCardSettings),",
+     "            (void)strncpy(listTarget, sd_ListDirTarget(gpSDCardSettings),",
+     "W7"),
     ("dir_not_gated", "scpi",
      "    busy = sd_card_manager_NameStageBusy();\n    if (!busy) {\n"
      "        memcpy(pSDCardRuntimeConfig->directory",

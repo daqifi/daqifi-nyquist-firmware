@@ -4494,7 +4494,11 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
      * the directory and accepted the name, so the overwrite grant landed on
      * the OLD directory's file. The SD task reads `directory` only in
      * CREATE_DIRECTORY, OPEN_FILE and LIST_DIR, and in INIT only with a mode
-     * set, all of which NameStageBusy refuses.
+     * set. NameStageBusy refuses all of them by the state word, but a
+     * teardown from the other transport rewrites that word while such a pass
+     * may still be running: OPEN_FILE is covered by gSdOpenFilePass, and
+     * CREATE_DIRECTORY and LIST_DIR copy the directory under a critical
+     * section before their first filesystem call.
      *
      * The directory is re-read at every file OPEN, not just the first, so
      * retargeting it mid-session would land the next rotated part
