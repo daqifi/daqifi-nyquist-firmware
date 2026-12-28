@@ -736,7 +736,8 @@ extern "C" {
      */
     bool sd_card_manager_IsBusy(void);
 
-    /* #1629: IsBusy() for SD:FILE, which only stages a name: also false while
+    /* #1629: IsBusy() for SD:FILE and SD:DIRectory, which only stage the
+     * logging target: also false while
      * the manager settles through DEINIT/UNMOUNT with no mode set, no file
      * of a session open and no OPEN_FILE pass running (the window right after
      * SD:ENAble). */

@@ -4486,7 +4486,15 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
      */
 
     /* Refuse while an SD operation owns the card -- which includes an active
-     * logging session, since IsBusy() is true for any mode != NONE.
+     * logging session, since NameStageBusy() is true for any mode != NONE.
+     *
+     * #1629 review: the SAME test as SD:FILE, not IsBusy(). SD:FILE accepts
+     * the DEINIT/UNMOUNT_DISK settle after SD:ENAble; with SD:DIR still on
+     * IsBusy() a batched `SD:ENAble 1`, `SD:DIR "b"`, `SD:FILE "x",1` refused
+     * the directory and accepted the name, so the overwrite grant landed on
+     * the OLD directory's file. The SD task reads `directory` only in
+     * CREATE_DIRECTORY, OPEN_FILE and LIST_DIR, and in INIT only with a mode
+     * set, all of which NameStageBusy refuses.
      *
      * The directory is re-read at every file OPEN, not just the first, so
      * retargeting it mid-session would land the next rotated part
@@ -4494,8 +4502,7 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
      * before it. That splits one logical capture across two directories,
      * where the tooling that reassembles a split set groups by name WITHIN a
      * directory. Rejecting costs the caller nothing -- set the directory
-     * before starting -- and is the same guard the other SD entry points in
-     * this file already apply. */
+     * before starting -- and is the same guard SD:FILE applies. */
 
 
     /* Config-only write, deliberately NOT followed by
@@ -4522,11 +4529,12 @@ scpi_result_t SCPI_StorageSDDirectorySet(scpi_t * context) {
     /* The busy test and the write share ONE critical section. Checked
      * separately, an SD operation could arm in between and the write would
      * land in a session that had just started -- the exact case the check
-     * exists to prevent. IsBusy() only reads mode and currentProcessState,
-     * so it is safe here; the log stays outside. */
+     * exists to prevent. NameStageBusy() only reads flags, handles and
+     * currentProcessState under its own (nested) critical section, so it is
+     * safe here; the log stays outside. */
     bool busy;
     taskENTER_CRITICAL();
-    busy = sd_card_manager_IsBusy();
+    busy = sd_card_manager_NameStageBusy();
     if (!busy) {
         memcpy(pSDCardRuntimeConfig->directory, pBuff, pathLen);
         pSDCardRuntimeConfig->directory[pathLen] = '\0';

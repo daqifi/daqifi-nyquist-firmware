@@ -9958,7 +9958,8 @@ void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
     }
 }
 
-/* #1629: may SD:FILE stage a name now? Pure, so the host check compiles it.
+/* #1629: may SD:FILE (or SD:DIRectory) stage the logging target now? Pure, so
+ * the host check compiles it.
  *
  * On a powered board SD:ENAble (either value) passes the manager through
  * DEINIT and UNMOUNT_DISK on its way back to INIT (sd_ArmNeedsDeinit), and

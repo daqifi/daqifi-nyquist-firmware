@@ -29,7 +29,9 @@ WIRING (comment-stripped source):
   W2  sd_card_manager_NameStageBusy() reads the claim (gSdScpiClaim), the NULL
       settings guard, the mode, the process state and BOTH handles (file and
       manifest) and the OPEN_FILE-pass flag (gSdOpenFilePass), inside one
-      critical section, and calls sd_NameStageBusy;
+      critical section, and passes the mode, the state and the
+      handles-or-flag expression AS THE ARGUMENTS of sd_NameStageBusy (read
+      but not passed would pin nothing);
   W3  sd_card_manager.h declares bool sd_card_manager_NameStageBusy(void);
   W4  (#1629 review) sd_card_manager_ProcessState() clears gSdOpenFilePass
       as its last statement and has no return that could skip it, and the
@@ -37,7 +39,12 @@ WIRING (comment-stripped source):
       statement that builds a path;
   W5  (#1629 review) the handler re-takes sd_card_manager_NameStageBusy()
       inside the critical section that commits the name, and gates the commit
-      on it.
+      on it; the same for the bare form's commit of the overwrite flag;
+  W6  (#1629 final gate) SCPI_StorageSDDirectorySet gates on the SAME
+      predicate, inside the critical section that writes the directory, and no
+      longer calls IsBusy(). With SD:DIR on IsBusy() a batched `SD:ENAble 1`,
+      `SD:DIR "b"`, `SD:FILE "x",1` refused the directory and accepted the
+      name, so the overwrite grant landed on the OLD directory's file.
 --self-test also runs the wiring check on mutated sources, one per W item.
 
 Why W4: a teardown (STR:STOP, START's own timeout, an auto-stop, SD:ENAble
@@ -75,6 +82,7 @@ SCPI_SD = os.path.join(SRC, "services", "SCPI", "SCPIStorageSD.c")
 PURE = "sd_NameStageBusy"
 WRAP = "sd_card_manager_NameStageBusy"
 HANDLER = "SCPI_StorageSDLoggingSet"
+DIR_HANDLER = "SCPI_StorageSDDirectorySet"
 SETTLE = ("SD_CARD_MANAGER_PROCESS_STATE_IDLE", "SD_CARD_MANAGER_PROCESS_STATE_INIT",
           "SD_CARD_MANAGER_PROCESS_STATE_DEINIT",
           "SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK")
@@ -161,6 +169,38 @@ def body_of(code, name, path):
     return code[m.start():m.start() + span[1] + 1]
 
 
+def call_args(code, name):
+    """The text between the parentheses of the first call to `name`."""
+    i = code.find(name + "(")
+    if i < 0:
+        return ""
+    i += len(name) + 1
+    depth = 1
+    for j in range(i, len(code)):
+        if code[j] == "(":
+            depth += 1
+        elif code[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return code[i:j]
+    return ""
+
+
+def committed_under_recheck(body, write, gate):
+    """Is EVERY occurrence of `write` preceded, in its own critical section, by
+    a re-take of the predicate and an `if (... !<gate> ...)` that guards it?
+    (Every one: the named and the bare SD:FILE forms write the same field.)"""
+    starts = [m.start() for m in re.finditer(re.escape(write), body)]
+    if not starts:
+        return False
+    for at in starts:
+        e = body.rfind("taskENTER_CRITICAL()", 0, at)
+        seg = body[e:at] if e >= 0 else ""
+        if not (WRAP + "()" in seg and re.search(r"if\s*\([^)]*!\s*%s" % gate, seg)):
+            return False
+    return True
+
+
 def wiring(scpi, mgr, hdr):
     """Problems with W1-W3, as a list of strings (empty = pinned)."""
     bad = []
@@ -188,6 +228,11 @@ def wiring(scpi, mgr, hdr):
             if n not in inside:
                 bad.append("W2: %s does not read %s inside its critical section"
                            % (WRAP, n))
+        args = call_args(inside, PURE)
+        for n in need[2:-1]:
+            if n not in args:
+                bad.append("W2: %s does not pass %s as an argument of %s"
+                           % (WRAP, n, PURE))
     if not re.search(r"\bbool\s+%s\s*\(\s*void\s*\)\s*;" % WRAP, strip_comments(hdr)):
         bad.append("W3: sd_card_manager.h does not declare %s(void)" % WRAP)
     try:
@@ -208,12 +253,19 @@ def wiring(scpi, mgr, hdr):
     if not (0 <= e2 < x2 and "gSdOpenFilePass =" in seg[e2:x2]):
         bad.append("W4: the OPEN_FILE case does not set gSdOpenFilePass in a "
                    "critical section before it builds a path")
-    commit = h.find("memcpy(pSDCardRuntimeConfig->file")
-    e3 = h.rfind("taskENTER_CRITICAL()", 0, commit) if commit >= 0 else -1
-    seg3 = h[e3:commit] if e3 >= 0 else ""
-    if not (WRAP + "()" in seg3 and re.search(r"if\s*\([^)]*!\s*nameBusy", seg3)):
+    if not committed_under_recheck(h, "memcpy(pSDCardRuntimeConfig->file", "nameBusy"):
         bad.append("W5: the name commit does not re-check %s() in its own "
                    "critical section" % WRAP)
+    if not committed_under_recheck(
+            h, "pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;", "nameBusy"):
+        bad.append("W5: the bare form's overwrite commit does not re-check %s() "
+                   "in its own critical section" % WRAP)
+    d = body_of(strip_comments(scpi), DIR_HANDLER, SCPI_SD)
+    if "sd_card_manager_IsBusy(" in d:
+        bad.append("W6: %s still calls sd_card_manager_IsBusy()" % DIR_HANDLER)
+    if not committed_under_recheck(d, "memcpy(pSDCardRuntimeConfig->directory", "busy"):
+        bad.append("W6: %s does not gate the directory write on %s() in the "
+                   "same critical section" % (DIR_HANDLER, WRAP))
     return bad
 
 
@@ -239,6 +291,26 @@ WIRING_MUTANTS = (
     ("commit_not_rechecked", "scpi",
      "        nameBusy = sd_card_manager_NameStageBusy();\n        /* #1124 r21",
      "        nameBusy = false;\n        /* #1124 r21", "W5"),
+    ("bare_commit_not_rechecked", "scpi",
+     "        nameBusy = sd_card_manager_NameStageBusy();\n        if (!nameBusy) {\n"
+     "            pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;",
+     "        nameBusy = false;\n        if (!nameBusy) {\n"
+     "            pSDCardRuntimeConfig->overwriteExisting = overwriteAsked;", "W5"),
+    ("args_not_passed", "mgr",
+     "                            gSDCardData.currentProcessState,\n"
+     "                            gSDCardData.fileHandle",
+     "                            gSDCardData.currentProcessState,\n"
+     "                            false) && (gSDCardData.fileHandle", "W2"),
+    ("dir_uses_isbusy", "scpi",
+     "    busy = sd_card_manager_NameStageBusy();\n    if (!busy) {\n"
+     "        memcpy(pSDCardRuntimeConfig->directory",
+     "    busy = sd_card_manager_IsBusy();\n    if (!busy) {\n"
+     "        memcpy(pSDCardRuntimeConfig->directory", "W6"),
+    ("dir_not_gated", "scpi",
+     "    busy = sd_card_manager_NameStageBusy();\n    if (!busy) {\n"
+     "        memcpy(pSDCardRuntimeConfig->directory",
+     "    busy = false;\n    if (!busy) {\n"
+     "        memcpy(pSDCardRuntimeConfig->directory", "W6"),
 )
 
 
