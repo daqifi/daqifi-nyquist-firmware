@@ -771,9 +771,27 @@ uint8_t* SCPI_ResponseBuf_TakeTimeout(uint32_t timeoutMs) {
     return gScpiRespBuf;
 }
 
+/* #1787: the give alone does not hand the buffer to a task waiting for it.
+ * A waiter raises the holder to its own priority (inheritance), and FreeRTOS
+ * lowers the holder again only once it holds NO mutex
+ * (FreeRTOS_tasks.c xTaskPriorityDisinherit: "Only disinherit if no other
+ * mutexes are held"). WifiTask runs every TCP command inside
+ * gProcessStateMutex (wifi_manager.c wifi_manager_ProcessStateImpl, taken
+ * before wifi_tcp_server_ProcessReceivedBuff and given after it), so after a
+ * USB wait it stays at USB's priority 7 through the give. The woken USB task
+ * is then only EQUAL, not higher, so the give does not switch to it, and the
+ * next queued TCP command takes the buffer again in the same tick. On
+ * hardware that starved a USB query for 30.7 s while ~31 queued TCP commands
+ * of ~1 s each took the buffer one after another.
+ *
+ * taskYIELD() lets a ready task of equal priority run first; it runs before
+ * the yielding task resumes and takes the buffer. With no waiter it returns
+ * at once. Never called from a critical section or an ISR (SCPI callbacks
+ * only, on the USB and WiFi tasks). */
 void SCPI_ResponseBuf_Give(void) {
     if (gScpiRespMutex != NULL) {
         xSemaphoreGive(gScpiRespMutex);
+        taskYIELD();
     }
 }
 

@@ -44,6 +44,9 @@ gen_1000_log_budget.h
 gen_1029_log_budget.h
 gen_1029_log_budget.h.tmp
 gen_1003_track_line_open.h
+# #1787: spliced from SCPIInterface.c at build time
+gen_1787_give.h
+run_1787_give_tests
 gen_1003_track_line_open.h.tmp
 gen_1003_log_get.h
 gen_1003_log_get.h.tmp
