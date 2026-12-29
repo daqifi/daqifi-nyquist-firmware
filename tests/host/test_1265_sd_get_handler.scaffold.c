@@ -184,6 +184,16 @@ STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) {
     gClaims++;
     return true;
 }
+/* fw#1777: the handlers snapshot gSdDirGeneration before resolving the operand
+ * and call SD_RefuseIfDirMoved right after the claim. Nothing in this file
+ * moves the directory, so it never refuses here;
+ * check_1777_operand_dir_race.py runs the REAL helper. */
+__attribute__((unused)) static volatile uint32_t gSdDirGeneration;
+STUB bool SD_RefuseIfDirMoved(scpi_t *c, const char *cmd, uint32_t gen, bool rooted,
+                              bool invalidateCrc) {
+    (void)c; (void)cmd; (void)gen; (void)rooted; (void)invalidateCrc;
+    return false;
+}
 STUB bool SD_ArmOrRefuse(scpi_t *c, const char *cmd, sd_card_manager_settings_t *cfg) {
     (void)c; (void)cmd;
     gArms++;
