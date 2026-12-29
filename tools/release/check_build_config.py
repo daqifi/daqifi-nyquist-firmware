@@ -86,8 +86,9 @@ def inert_optimization_overrides(conf_el):
     nothing -- reading it is how #426's leftover "-O1" was mistaken for the
     effective setting in the first place.
 
-    A NON-empty override is left alone: tfm.c legitimately overrides (it needs
-    -Wno-error=array-bounds) and states "-O3" explicitly.
+    A NON-empty override is left alone: one that states its level explicitly
+    is legitimate (wolfSSL's tfm.c did, with -Wno-error=array-bounds, until
+    #1672 took wolfSSL out of the build).
     """
     out = []
     for item in conf_el.iter('item'):
@@ -233,6 +234,19 @@ def main():
               'Fix: delete the <item> so the file inherits the conf-level '
               'optimization,\nor give the override an explicit value if it '
               'genuinely needs a different one.')
+        return 1
+
+    # #1767: DAQIFI_BUILD_KIND=1 makes the image report identity.build
+    # "release". Only cut_release.sh may add it, to its temporary flipped copy;
+    # committed, it would make every bench and CI build claim to be a release.
+    # Any element's value, not only preprocessor-macros: MPLAB stores the
+    # "Additional options" field as <appendMe value="-D..."/>.
+    marked = [e.get('value') for e in root.iter()
+              if 'DAQIFI_BUILD_KIND' in (e.get('value') or '')]
+    if marked:
+        print(f'checking {path}\n\nCOMMITTED DAQIFI_BUILD_KIND in {marked!r}.\n'
+              'Only tools/release/cut_release.sh sets it, at cut time (#1767). '
+              'Remove it from the project file.')
         return 1
 
     included = [n for n, v in state.items() if v]

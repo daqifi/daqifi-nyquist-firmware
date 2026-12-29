@@ -31,6 +31,7 @@
 #include "HAL/DioProbe.h"
 #include "JSON_Encoder.h"
 #include "csv_encoder.h"
+#include "StreamingPrecisionCap.h"
 #include "DaqifiPB/DaqifiOutMessage.pb.h"
 #include "DaqifiPB/NanoPB_Encoder.h"
 #include "Util/Logger.h"
@@ -229,6 +230,96 @@ static volatile uint64_t gTimerISRCalls = 0;
 static volatile uint32_t gScanEosSeq      = 1u;  // bumped per completed scan (EOS ISR); primed 1 ahead of "seen"
 static volatile uint32_t gScanEosSeqSeen  = 0u;  // last seq the timer ISR observed
 static volatile uint32_t gScanStaleDropped = 0;  // ticks scan armed but no new EOS
+/* #1723: timer ticks that got no ISR of their own. The streaming timer's
+ * interrupt is one flag, so while interrupts stay masked for longer than a
+ * sample period a second period match lands on the still-pending flag and the
+ * two get ONE ISR: that sample is never taken. Stamps were
+ * base + tickIndex * period, so every later stamp used to be one period early;
+ * #1726 now places the loss in the stamps (StreamGapPush, below). No other
+ * counter sees it (TimerISRCalls == Total + QueueDropped by construction).
+ * Counted against the free-running timestamp timer (TMR6) by
+ * TimerLostTicksStep. Single writer (the timer ISR); folded into the snapshot
+ * and cleared under taskENTER_CRITICAL like gScanStaleDropped. gTimerLastMatch
+ * is ISR-private: the TMR6 time of the newest period match already accounted
+ * for. gStreamTsPerCycle is TMR6 ticks per streaming-timer cycle, set at Start
+ * when that ratio is an exact integer (0 = use the 64-bit divide). */
+static volatile uint32_t gTimerTicksLost = 0;
+static volatile uint32_t gTimerLastMatch = 0;
+static volatile uint32_t gStreamTsPerCycle = 0;
+
+/* #1726: keep the stamps true after a lost tick. The timer ISR knows how many
+ * ticks it lost (#1723) at the entry that serves the match AFTER the gap, but
+ * the deferred task stamps that dispatch later. So the ISR records
+ * {dispatch, lost} here, and the task, on reaching that dispatch, adds `lost`
+ * to the stamp offset: stamp = base + (tickIndex + offset) * period. The
+ * stream then shows one step of lost+1 periods where the loss happened, and
+ * every later stamp sits on the true schedule again.
+ *
+ * Which data the first sample after a gap holds depends on the channel's
+ * trigger path. From the second sample after the gap on, every path is on
+ * the schedule these stamps follow. The FIRST sample after a gap can carry
+ * values that are older by up to the length of the gap: data that reaches the
+ * task one dispatch behind (software-triggered modules, the type-2 scan via
+ * the LATEST slot) was converted before the gap. A type-1 channel's result is
+ * the newest match's conversion only if the ADC overwrites an unread result;
+ * the FRM does not say, so that part is inference.
+ *
+ * Single producer (the timer ISR), single consumer (the priority-9 deferred
+ * task). Only the ISR writes gStreamGapTail and the slots; only the task
+ * writes gStreamGapHead. Both are free-running; index & mask picks the slot.
+ * An event is published before the ISR notifies the task, so it is visible
+ * when the task reaches its dispatch. Only a loss event touches the ring; on
+ * a normal tick the ISR pays the dispatch counter's increment and the task
+ * one compare (head != tail). All of it is reset at Streaming_Start, while
+ * the timer is stopped and the task is blocked. */
+#define STREAM_GAP_RING_SIZE 8u                  /* a power of two */
+typedef struct {
+    uint32_t dispatch;   /* the session dispatch that follows the gap */
+    uint32_t lost;       /* ticks lost just before it */
+} StreamGapEvent;
+static StreamGapEvent gStreamGapRing[STREAM_GAP_RING_SIZE];
+static volatile uint32_t gStreamGapHead = 0;     /* written by the task */
+static volatile uint32_t gStreamGapTail = 0;     /* written by the ISR */
+static volatile uint32_t gStreamDispatchIdx = 0; /* ISR: dispatches this session */
+static uint32_t gStreamStampOffset = 0;          /* task: lost ticks placed so far */
+
+/* #1726: record a loss of `lost` ticks before `dispatch` (timer ISR). A full
+ * ring adds the loss to the newest entry instead: those ticks then show a few
+ * dispatches early (at that entry's dispatch, not their own), and every stamp
+ * from the dispatch they belong to on is true again. The newest entry
+ * is never the one the task is consuming, because the ring is full (8 apart),
+ * and the task cannot run while this ISR does. Pure, for
+ * tests/host/check_1726_stamps_after_lost_tick.py. */
+static inline void StreamGapPush(StreamGapEvent* ring, volatile uint32_t* tail,
+                                 uint32_t head, uint32_t dispatch, uint32_t lost) {
+    const uint32_t t = *tail;
+    if ((t - head) >= STREAM_GAP_RING_SIZE) {
+        ring[(t - 1u) & (STREAM_GAP_RING_SIZE - 1u)].lost += lost;
+        return;
+    }
+    ring[t & (STREAM_GAP_RING_SIZE - 1u)].dispatch = dispatch;
+    ring[t & (STREAM_GAP_RING_SIZE - 1u)].lost = lost;
+    __asm__ __volatile__ ("" ::: "memory");   /* slot before publish */
+    *tail = t + 1u;
+}
+
+/* #1726: the lost ticks to add before stamping `tickIndex` (deferred task).
+ * Takes every entry at or before this dispatch, so an entry is never left
+ * behind if a dispatch was ever skipped (the signed difference is exact
+ * across a 2^32 wrap). Pure, for the same host test. */
+static inline uint32_t StreamGapTake(const StreamGapEvent* ring, volatile uint32_t* head,
+                                     uint32_t tail, uint32_t tickIndex) {
+    uint32_t h = *head;
+    uint32_t add = 0u;
+    __asm__ __volatile__ ("" ::: "memory");   /* tail read before slots */
+    while (h != tail &&
+           (int32_t)(ring[h & (STREAM_GAP_RING_SIZE - 1u)].dispatch - tickIndex) <= 0) {
+        add += ring[h & (STREAM_GAP_RING_SIZE - 1u)].lost;
+        h++;
+    }
+    *head = h;
+    return add;
+}
 
 /* #1018: post-grace subset of gScanStaleDropped, so the session-end summary's
  * "(all post-grace)" total is actually all post-grace. Same storage pattern as
@@ -1103,6 +1194,31 @@ void Streaming_CountActiveChannels(uint16_t* out_type1Count,
     if (out_hasAD7609   != NULL) *out_hasAD7609   = has7609;
 }
 
+/* #1748: scale the byte-bound transport term for the voltage precision, which
+ * lengthens CSV/JSON rows, from the board default. NQ1's curves were fitted at
+ * its default; NQ2/NQ3 reuse them, so there it under-corrects (#1759). Left alone: protobuf (no
+ * formatted text) and raw output mode (CONF:ADC:USECal 2 prints integer codes,
+ * so precision does not change the row; USECal is claim-guarded mid-stream like
+ * precision, so it is a stable cap input). See StreamingPrecisionCap.h for the
+ * row lengths and why the SD-writer term is not scaled. */
+static uint32_t Streaming_PrecisionScaledByteTerm(uint32_t hz, StreamingEncoding enc,
+                                                  uint32_t nChannels,
+                                                  uint32_t precision,
+                                                  uint32_t refPrecision,
+                                                  bool rawOutput) {
+    StreamingRowKind kind;
+    switch (enc) {
+        case Streaming_Csv:        kind = STREAMING_ROW_CSV;         break;
+        case Streaming_CsvCompact: kind = STREAMING_ROW_CSV_COMPACT; break;
+        case Streaming_Json:       kind = STREAMING_ROW_JSON;        break;
+        default:                   return hz;
+    }
+    if (rawOutput) {
+        return hz;
+    }
+    return StreamingPrec_ScaleByteTerm(hz, kind, nChannels, precision, refPrecision);
+}
+
 uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
                                                      StreamingCapTerms* outTerms) {
     uint16_t type1 = 0, total = 0;
@@ -1134,10 +1250,10 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
      * this one keeps a single computation self-consistent, #844 keeps the
      * admitted computation true of the session that actually starts. */
     StreamingEncoding enc = sc->Encoding;
-    /* #1569: the digital port is a cap input too (the JSON transport term),
-     * read ONCE for the same reason as Encoding. DIO:PORt:ENAble takes the
-     * config-change claim, so it cannot move under an arm that re-validates
-     * this computation (#844/#847). */
+    /* #1569/#1653: the digital port is a cap input too (the JSON transport term
+     * and a digital-only session's channel count), read ONCE for the same reason
+     * as Encoding. DIO:PORt:ENAble takes the config-change claim, so it cannot
+     * move under an arm that re-validates this computation (#844/#847). */
     const bool* pDio = BoardRunTimeConfig_Get(BOARDRUNTIMECONFIG_DIO_GLOBAL_ENABLE);
     uint32_t dioOn = (pDio != NULL && *pDio) ? 1u : 0u;
     /* #1628: will this session also write an SD log? The SAME predicate START
@@ -1151,6 +1267,17 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     bool sdLogging = Streaming_SdLoggingFor(iface,
                                             pSd != NULL && pSd->enable,
                                             pSd != NULL && pSd->file[0] != '\0');
+    /* #1748: the voltage precision and raw output mode are cap inputs too (the
+     * NQ1 additive term and the transport term), read ONCE for the same reason
+     * as Encoding: both terms must see the same precision (fw#1755 audit r3).
+     * Both are claim-guarded mid-stream, and the arm re-validates (#844). */
+    const uint32_t precision = (uint32_t)sc->VoltagePrecision;
+    const bool rawOutput = sc->RawOutputMode;
+    const uint32_t refPrecision = (bc != NULL)
+            ? (uint32_t)bc->DefaultVoltagePrecision : precision;
+    /* #1653: a digital-only session is capped as one channel by the transport
+     * and SD-writer terms (see Streaming_CapChannelCount). */
+    const uint32_t capChannels = Streaming_CapChannelCount(total, dioOn);
 
     /* #921: each term is ALSO recorded so the capability document can publish
      * which one binds. They are recorded where they are already computed --
@@ -1176,7 +1303,7 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
                 type1, userT2, nMon,
                 (enc == Streaming_ProtoBuffer) ? 1u : 0u,
                 (enc == Streaming_Json) ? 1u : 0u,
-                (uint32_t)sc->VoltagePrecision);
+                precision);
         termAdc = maxFreq;   /* #921: the term, captured before any min() */
         /* #563: the additive model was fit at the default SAMC. It replaces the
          * EOS-rate/event-rate caps, but the SAMC/divider-dependent scan-busy
@@ -1191,12 +1318,15 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
         /* #574: SD-PB writer-vs-scan cap. The SD writer task loses CPU to the
          * scan's data-ready/EOS ISRs, so scan-armed configs sustain a lower
          * zero-loss SD rate. SD interface, and since #1628 any USB or USB+SD
-         * session that logs to SD. Not applied with no analog channel: a known,
-         * unmeasured gap (OBDiag still arms the scan there), tracked in #1653. */
+         * session that logs to SD. A digital-only session gets it in the other
+         * branch (#1653). */
         if (Streaming_SdAdditiveApplies(iface, sdLogging)) {
             uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
                     type1, userT2, nMon,
                     (enc == Streaming_ProtoBuffer) ? 1u : 0u);
+            /* #1748: NOT precision-scaled. For CSV/JSON this is the ISR-ceiling
+             * placeholder (the transport term, which IS scaled, binds); only
+             * protobuf gets a fitted value, and protobuf has no formatted text. */
             termSd = sdMax;   /* #921 */
             if (sdMax < maxFreq) maxFreq = sdMax;
         }
@@ -1213,6 +1343,18 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
             termScan = scanMax;   /* #921 */
             if (scanMax < maxFreq) maxFreq = scanMax;
         }
+        /* #1653: a digital-only NQ1 session gets the SD writer term at
+         * nT1 = 1 when it writes SD. OBDiag still arms the scan, so with it on
+         * this is the armed 1xT1 cell. */
+        if (bc != NULL && bc->BoardVariant == 1u && capChannels > total
+                && Streaming_SdAdditiveApplies(iface, sdLogging)) {
+            uint32_t nMon = (scanCount > userT2) ? (scanCount - userT2) : 0u;
+            uint32_t sdMax = Streaming_SdAdditiveCap_NQ1(
+                    capChannels, 0u, nMon,
+                    (enc == Streaming_ProtoBuffer) ? 1u : 0u);
+            termSd = sdMax;   /* #921 */
+            if (sdMax < maxFreq) maxFreq = sdMax;
+        }
     }
 
     /* Per-interface, per-format TRANSPORT cap (#524) applies to ALL variants;
@@ -1224,8 +1366,11 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
     /* #1628: a USB session with an SD log takes the USB+SD curve, the one
      * measured on that workload (see Streaming_SessionTransportMaxFreq). */
     uint32_t transportMax = Streaming_SessionTransportMaxFreq(
-            iface, sdLogging, enc, total,
+            iface, sdLogging, enc, capChannels,
             (bc != NULL && bc->BoardVariant == 1u) ? 1u : 0u, dioOn);
+    transportMax = Streaming_PrecisionScaledByteTerm(transportMax, enc, total,
+                                                     precision, refPrecision,
+                                                     rawOutput);  /* #1748 */
     termTransport = transportMax;   /* #921 */
     if (transportMax < maxFreq) maxFreq = transportMax;
 
@@ -1242,6 +1387,9 @@ uint32_t Streaming_ComputeMaxFreqTermsForConfigIface(StreamingInterface iface,
          * zero-channel case does not have to take a second one that can
          * disagree with it. */
         outTerms->totalChannels = total;
+        /* ...and the DIO enable it used, a cap input at zero analog channels
+         * since #1653, for the same reason. */
+        outTerms->dioOn = (uint8_t)dioOn;
     }
     return maxFreq;
 }
@@ -1394,7 +1542,18 @@ void _Streaming_Deferred_Interrupt_Task(void) {
              * stamps baseTS + N*periodTicks. The iterations<->notifications<->ISR
              * mapping is guaranteed by the portMAX_DELAY block + pdFALSE take +
              * IsEnabled gate (same invariant as TimerISRCalls == Total+Dropped). */
-            uint32_t trigStamp = gStreamBaseTS + gStreamTickIndex * gStreamPeriodTicks;
+            /* #1726: ...plus the ticks lost so far this session, placed at
+             * the dispatch that follows each gap (see StreamGapPush). Only
+             * this task reads or writes gStreamStampOffset. */
+            {
+                const uint32_t gapTail = gStreamGapTail;
+                if (gapTail != gStreamGapHead) {
+                    gStreamStampOffset += StreamGapTake(gStreamGapRing, &gStreamGapHead,
+                                                        gapTail, gStreamTickIndex);
+                }
+            }
+            uint32_t trigStamp = gStreamBaseTS
+                    + (gStreamTickIndex + gStreamStampOffset) * gStreamPeriodTicks;
             if (trigStamp == 0u) trigStamp = 1u;
             /* gStreamTickIndex is also written (=0) by Streaming_Start on the
              * SCPI task (pri<=7). The pri-9 deferred task can't be preempted
@@ -2021,9 +2180,82 @@ static void TSTimerCB(uintptr_t context, uint32_t alarmCount) {
  * @param[in] context    unused
  * @param[in] alarmCount unused
  */
+/* #1723: the streaming timer's count since its newest period match, in TMR6
+ * ticks. Exact while the TMR6:streaming-timer prescale ratio is an integer (it
+ * is 4: 1:2 against 1:8 on the same peripheral clock); otherwise the divide.
+ * TimerLostTicksStep rounds to whole periods, so an error under half a period
+ * here would not change its count. */
+static inline uint32_t TimerSinceMatchTs(uint32_t since) {
+    const uint32_t perCycle = gStreamTsPerCycle;
+    if (perCycle != 0u) {
+        return since * perCycle;
+    }
+    return (uint32_t)(((uint64_t)since * gStreamPeriodTicks)
+                      / (gpRuntimeConfigStream->ClockPeriod + 1u));
+}
+
+/* #1723: the match tick 0's entry serves, where the lost-tick reckoning
+ * starts. Normally `newest`; but when the next match landed between the flag
+ * clear and the count read, `newest` is THAT match, which has its own ISR
+ * coming (the rule TimerLostTicksStep applies mid-session), so the reckoning
+ * starts one period back. Starting on it would make that ISR's entry see no
+ * new match, and a tick lost straight after would go uncounted. Pure, for
+ * tests/host/check_1723_timer_ticks_lost.py. */
+static inline uint32_t TimerSeedMatch(uint32_t newest, uint32_t sinceTs, uint32_t period,
+                                      bool pendingAgain) {
+    return (pendingAgain && sinceTs < period / 2u) ? newest - period : newest;
+}
+
+/* #1723: one timer ISR entry's lost-tick count. Every entry reads TMR6, then
+ * the streaming timer's count, then the timer's interrupt flag, back to back.
+ * The count resets at each period match, so `newest` = TMR6 minus the count
+ * (as TMR6 ticks, `sinceTs`) is the newest match, as of the count read. It is
+ * offset from the true match by the TMR6-to-count read gap, but that gap is a
+ * few instructions on every entry, so rounding the distance from the last
+ * match accounted for (*lastMatch) to whole periods cancels it exactly, with
+ * no schedule to carry and so no anchor error to accumulate.
+ *
+ * Every match up to the plib's flag clear shared this ISR: one served, the
+ * rest lost. A match after the clear set the flag again and gets an ISR of its
+ * own. Nothing outranks the timer's priority 3 (plib_evic.c), so from the clear
+ * to the flag read is a few instructions and holds at most one match. If it
+ * came before the count read it IS `newest`, and the count is tiny; if after,
+ * it is not in `newest`, and the count is almost a full period. So "the flag
+ * is set and the count is under half a period" says `newest` has its own ISR
+ * coming: this entry does not count it, and leaves it for that ISR.
+ * TMR6 is free-running 32-bit (PR6 is always 0xFFFFFFFF), so the unsigned
+ * difference is exact across a wrap. Pure, for
+ * tests/host/check_1723_timer_ticks_lost.py. */
+static inline uint32_t TimerLostTicksStep(uint32_t newest, uint32_t sinceTs, uint32_t period,
+                                          bool pendingAgain, volatile uint32_t* lastMatch) {
+    const uint32_t half = period / 2u;
+    const uint32_t diff = newest - *lastMatch;
+    uint32_t n;                         /* matches since *lastMatch, newest included */
+    if (diff >= 0x80000000u) {
+        n = 0u;                         /* behind the last match: a stray entry */
+    } else if (diff - half < period) {
+        n = 1u;                         /* the usual case, no divide */
+    } else {
+        n = (diff + half) / period;     /* only when a match was skipped */
+    }
+    if (n != 0u && pendingAgain && sinceTs < half) {
+        n--;                            /* newest has its own ISR coming */
+        newest -= period;
+    }
+    if (n != 0u) {
+        *lastMatch = newest;
+    }
+    return (n > 1u) ? n - 1u : 0u;
+}
+
 static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
     DioProbe_Toggle(0);  /* probe 0: true timer ISR rate */
-    uint32_t valueTMR = TimerApi_CounterGet(gpStreamingConfig->TSTimerIndex);
+    const uint32_t rawTMR = TimerApi_CounterGet(gpStreamingConfig->TSTimerIndex);
+    /* #1723: read back to back with rawTMR, in this order (TimerLostTicksStep):
+     * the streaming timer's count since its match, then its interrupt flag. */
+    const uint32_t sinceMatch = TimerApi_CounterGet(gpStreamingConfig->TimerIndex);
+    const bool tickPendingAgain = TimerApi_InterruptPending(gpStreamingConfig->TimerIndex);
+    uint32_t valueTMR = rawTMR;
     // #533: Timestamp==0 is reserved as the "LATEST slot invalid" sentinel
     // (Streaming_Start zeroes the per-channel snapshots so a prior session's
     // final conversion can't be re-emitted).  Clamp a genuine counter
@@ -2108,6 +2340,9 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
         // offset baseTS by K periods and desync #667 correlation). Single writer
         // (same-source ISR can't preempt itself); Streaming_Start clears
         // gStreamTSSeeded while the timer is stopped, so no concurrent write.
+        /* #1723: this entry's newest period match (see TimerLostTicksStep). */
+        const uint32_t sinceTs = TimerSinceMatchTs(sinceMatch);
+        const uint32_t newest = rawTMR - sinceTs;
         if (!gStreamTSSeeded) {
             /* NOTE (#734 audit): this is a SOFTWARE read, not a hardware
              * capture — nothing latches TMR6 at the TMR4/5 compare. baseTS is
@@ -2121,6 +2356,25 @@ static void Streaming_TimerHandler(uintptr_t context, uint32_t alarmCount) {
              * match instant. */
             gStreamBaseTS = valueTMR;
             gStreamTSSeeded = 1u;
+            /* #1723: tick 0 has no earlier match to measure from, so the
+             * lost-tick reckoning starts at the match this entry serves: the
+             * step then sees no new match and counts nothing for it. */
+            gTimerLastMatch = TimerSeedMatch(newest, sinceTs, gStreamPeriodTicks,
+                                             tickPendingAgain);
+        }
+        {
+            /* #1723: count the period matches that got no ISR. */
+            const uint32_t lost = TimerLostTicksStep(newest, sinceTs, gStreamPeriodTicks,
+                                                     tickPendingAgain, &gTimerLastMatch);
+            /* #1726: this dispatch's session index; the deferred task stamps
+             * it as gStreamTickIndex == d. */
+            const uint32_t d = gStreamDispatchIdx;
+            gStreamDispatchIdx = d + 1u;
+            if (lost != 0u) {
+                gTimerTicksLost += lost;
+                /* #1726: before the notify below, so the task sees it. */
+                StreamGapPush(gStreamGapRing, &gStreamGapTail, gStreamGapHead, d, lost);
+            }
         }
         Streaming_Defer_Interrupt();
     }
@@ -2164,7 +2418,9 @@ typedef size_t (*StreamWriteFn)(const char* buf, size_t len);
 #define STREAM_WRITE_TIMEOUT_MS 10000  // 10s — assume interface dead
 
 static size_t Streaming_UsbWrite(const char* buf, size_t len) {
-    return UsbCdc_WriteToBuffer(NULL, buf, len);
+    /* #1641: the stream's own entry point, the only USB write that feeds
+     * UsbRingMinFreeBytes. Same all-or-nothing, non-blocking contract. */
+    return UsbCdc_WriteStreamToBuffer(buf, len);
 }
 
 /* #1425: may the encoder wait for room in the USB ring? Only when USB is the
@@ -2203,10 +2459,12 @@ static inline bool Streaming_UsbMayWait(StreamingInterface active, bool sdExpect
  * bookkeeping figure and a free-space reading taken from the ring itself.
  *
  * `poolSize` is authoritative in principle -- every one of the three rings is
- * bound to its StreamingBufferPool partition and nothing else (UsbCdc.c
- * `UsbCdc_SetWriteBuffer`, wifi_tcp_server.c `wifi_tcp_server_SetWriteBuffer`,
- * sd_card_manager.c `sd_card_manager_SetCircularBuffer`, all driven from the
- * one partition site in SCPIInterface.c).  But a "never fits" verdict DELETES
+ * bound to one region and nothing else (UsbCdc.c `UsbCdc_SetWriteBuffer`,
+ * wifi_tcp_server.c `wifi_tcp_server_SetWriteBuffer`, sd_card_manager.c
+ * `sd_card_manager_SetCircularBuffer`, all driven from the one partition site
+ * in SCPIInterface.c). That region is the ring's StreamingBufferPool slice,
+ * except the WiFi ring in the WiFi-only text layout, which lives in the
+ * coherent pool (#1727); its caller passes the ring's own size.  But a "never fits" verdict DELETES
  * data, so it must not rest on that correspondence alone: `observedFree` is a
  * reading of the live ring, and free can never exceed capacity, so taking the
  * larger of the two makes a stale or wrong partition figure unable to condemn a
@@ -2309,10 +2567,36 @@ static size_t Streaming_WriteWithRetry(StreamWriteFn writeFn,
  * Strategy: give active interfaces their compile-time defaults (proven sufficient),
  * minimize inactive interfaces. All remaining pool space goes to sample depth.
  */
+uint32_t Streaming_RemainderRingSize(uint32_t poolSize, uint32_t otherBufs,
+                                     uint32_t sampleBytes, uint32_t reserveSlots,
+                                     uint32_t floorSize, uint32_t maxSize,
+                                     uint32_t granule) {
+    /* 64-bit: reserveSlots x sampleBytes is bounded today (10000 x 74) but the
+     * inputs are not typed to say so. +3 covers the partition's 4-byte
+     * alignment of the sample region. */
+    uint64_t used = (uint64_t)otherBufs + (uint64_t)reserveSlots * sampleBytes + 3u;
+    if (used >= poolSize) {
+        return floorSize;
+    }
+    uint64_t ring = (uint64_t)poolSize - used;
+    if (ring > maxSize) {
+        ring = maxSize;
+    }
+    if (granule > 1u) {
+        ring -= ring % granule;           /* e.g. whole sectors for the SD ring */
+    }
+    return (ring < floorSize) ? floorSize : (uint32_t)ring;
+}
+
 void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
                                    uint32_t* outSdSize, uint32_t* outSdDmaSize,
                                    uint32_t* outUsbDmaSize, uint32_t* outWifiDmaSize,
-                                   uint32_t* outEncoderSize) {
+                                   uint32_t* outEncoderSize, size_t sampleElemSize,
+                                   uint32_t* outSampleCount, uint32_t* outWifiCohRing) {
+    *outSampleCount = 0u;   /* maximize, unless the SD-only layout says otherwise */
+    if (outWifiCohRing != NULL) {
+        *outWifiCohRing = 0u;
+    }
     StreamingRuntimeConfig* sc = BoardRunTimeConfig_Get(
         BOARDRUNTIME_STREAMING_CONFIGURATION);
     sd_card_manager_settings_t* sd = BoardRunTimeConfig_Get(
@@ -2329,6 +2613,13 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
      * reserving SD space during USB-only streaming when SD is dormant. */
     bool hasSd = (sc->ActiveInterface != StreamingInterface_WiFi) &&
                  sd->enable && sd->file[0] != '\0';
+    /* #1727: the WiFi-only text layout puts the ring in the coherent pool.
+     * Text encodings are the ones whose encoded sample (CSV, JSON) outweighs
+     * its sample slot, so ring bytes buy less time than slots; PB is the
+     * opposite (PB16 24.9 B encoded against a 74 B slot) and keeps the
+     * streaming-pool ring of #1714. */
+    bool wifiCohRing = hasWifi && (outWifiCohRing != NULL) &&
+                       (sc->Encoding != Streaming_ProtoBuffer);
 
     // SD circular now lives in streaming pool (CPU-only, no DMA).
     // Active: full default size. Inactive: minimum (pool needs valid pointer).
@@ -2351,7 +2642,22 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
         *outWifiDmaSize = wifiMin;
 
         uint32_t totalMin = sdMin + usbMin + wifiMin + overhead;
-        if (pool > totalMin) {
+        if (wifiCohRing) {
+            /* #1727: SD and USB stay at their minimums (neither is a
+             * consumer), the WINC staging gets the largest single transfer,
+             * and the ring takes every remaining byte. One more allocation,
+             * so one more alignment's worth of overhead. The sizes are all
+             * multiples of COHERENT_POOL_ALIGNMENT, so the ring is too. */
+            _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN
+                           + WIFI_DMA_COHERENT_RING + 4u * COHERENT_POOL_ALIGNMENT
+                           + STREAMING_WIFI_WIFI_ONLY <= COHERENT_POOL_DEFAULT_SIZE,
+                           "#1727: the coherent ring must beat the pool ring's floor");
+            *outWifiDmaSize = WIFI_DMA_COHERENT_RING;
+            *outWifiCohRing = (pool - sdMin - usbMin - WIFI_DMA_COHERENT_RING
+                               - 4u * COHERENT_POOL_ALIGNMENT)
+                              & ~(COHERENT_POOL_ALIGNMENT - 1u);
+        }
+        if (!wifiCohRing && pool > totalMin) {
             uint32_t avail = pool - totalMin;
 
             // Weighted distribution across active interfaces — weights only
@@ -2428,8 +2734,73 @@ void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
     // (≤16 across all probed rates per #497 evidence), so even the
     // post-shrink sample pool has 100× burst-absorption headroom for
     // streaming use.
-    *outWifiSize = hasWifi ? STREAMING_WIFI_WIFI_ONLY : STREAMING_WIFI_MIN;
+    *outWifiSize = (hasWifi && !wifiCohRing) ? STREAMING_WIFI_WIFI_ONLY
+                                             : STREAMING_WIFI_MIN;
     *outUsbSize  = hasUsb  ? STREAMING_USB_DEFAULT    : STREAMING_USB_MIN;
+
+    /* #1631: with SD the ONLY output, the SD ring is what rides out a card
+     * stall, and the pool slots carved beyond the sample queue's boot depth
+     * are never used. Give the ring that idle remainder, keeping every slot
+     * of the boot-size queue. Bench (#1621): a 32 KB ring lost data on 4/4
+     * long stalls, a 64 KB ring rode out 3/3.
+     *
+     * #1641 (i): USB+SD takes the same rule for its SD ring. USB keeps its
+     * 64 KB; only slots the queue cannot use move to the SD ring, so at 15-16
+     * channels (14 with the digital port), where no slot is idle, nothing
+     * changes.
+     *
+     * #1714: WiFi-only gives its remainder to the WiFi ring, which rides out a
+     * delivery pause (a TCP retransmission takes 1-3 s). The extra slots were
+     * not used there either: a queue grow that does not fit the heap clamps
+     * the pool to the boot depth (AInSampleList_InitializeExternal), and one
+     * that fits (12-15 channels, at the heap observed) costs the heap for the
+     * rest of the boot. The 96 KB ring stays the floor.
+     *
+     * The reserve is the BOOT depth, not the live queue capacity (pin3 r1/r2):
+     * sizing from a grown queue would shrink this ring for the rest of the boot.
+     * Carving fewer slots does not shrink the queue (InitializeExternal only
+     * sets the pool capacity) but caps how many samples can wait: a trade. Ring
+     * wins because its pause room is unconditional; queue depth helps solo SD
+     * only while a packet blocks in WriteWithRetry, and an iteration starting
+     * under 128 B free sheds (hasSD). Same choice while the queue is at boot. */
+    uint32_t* remainderRing = NULL;
+    uint32_t floorSize = 0u;
+    uint32_t maxSize = 0u;
+    uint32_t granule = 1u;
+    if (hasSd) {                 /* SD-only (#1631), USB+SD (#1641 i) */
+        remainderRing = outSdSize;
+        floorSize = SD_CARD_MANAGER_DEFAULT_CIRCULAR_SIZE;
+        maxSize = STREAMING_SD_CIRCULAR_MAX;
+        granule = 512u;          /* whole sectors, as SD:BUFfer requires */
+    } else if (hasWifi && !wifiCohRing) {   /* WiFi-only PB (#1714): only the pool bounds it */
+        remainderRing = outWifiSize;
+        floorSize = STREAMING_WIFI_WIFI_ONLY;
+        maxSize = StreamingBufferPool_TotalSize();
+        granule = 4u;
+    }
+    if (remainderRing != NULL) {
+        if (sampleElemSize == 0u) {
+            sampleElemSize = AInSampleList_ElementSize(MAX_AIN_PUBLIC_CHANNELS);
+        }
+        const uint32_t reserveSlots = DEFAULT_AIN_SAMPLE_COUNT;
+        const uint32_t ringsTotal = *outUsbSize + *outWifiSize + *outSdSize
+                                    + *outEncoderSize;
+        *remainderRing = Streaming_RemainderRingSize(
+            StreamingBufferPool_TotalSize(),
+            ringsTotal - *remainderRing,                    /* the other rings */
+            (uint32_t)AInSampleList_SlotBytes(sampleElemSize), /* = Partition's slot cost */
+            reserveSlots, floorSize, maxSize, granule);
+        /* Carve exactly the reserve's slots: the remainder was given to the
+         * ring above, and left to maximize the partition would turn its
+         * sub-sector leftover (or, at the 128 KB ceiling, a few hundred
+         * slots) into extra slots instead. (Before #1727 this also avoided a
+         * runtime heap grow of the queue; the queue is now static and sized
+         * by the partition, so that reason is gone.) Only when the ring is at
+         * its floor (nothing idle) is the old maximize kept. */
+        if (*remainderRing > floorSize) {
+            *outSampleCount = reserveSlots;
+        }
+    }
 }
 
 /*!
@@ -2545,6 +2916,11 @@ static void Streaming_Start(void) {
             // baseTS + 0. periodTicks is computed just below.
             gStreamTSSeeded = 0u;
             gStreamTickIndex = 0;
+            /* #1726: the lost-tick placement starts afresh with the stamps. */
+            gStreamDispatchIdx = 0u;
+            gStreamGapHead = 0u;
+            gStreamGapTail = 0u;
+            gStreamStampOffset = 0u;
             taskEXIT_CRITICAL();
             // #717: periodTicks is config-derived (not timing), so compute it
             // here once — the EXACT TMR6-tick count of one streaming period:
@@ -2562,6 +2938,13 @@ static void Streaming_Start(void) {
             // truncate here and reintroduce per-tick drift.
             gStreamPeriodTicks = Streaming_TimestampTicksPerSample(
                     gpRuntimeConfigStream->ClockPeriod);
+            {
+                /* #1723: TMR6 ticks per streaming-timer cycle, for
+                 * TimerSinceMatchTs; 0 if not an exact integer. */
+                const uint32_t cycles = gpRuntimeConfigStream->ClockPeriod + 1u;
+                gStreamTsPerCycle = ((gStreamPeriodTicks % cycles) == 0u)
+                                  ? (gStreamPeriodTicks / cycles) : 0u;
+            }
             /* #730: by the time a session starts, ClockPeriod describes a real
              * rate whoever set it — including the benchmark/finder paths, which
              * poke it directly instead of going through the SCPI setters. Those
@@ -3584,6 +3967,10 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gTestPatternForced = 0;    // #1504: boot never inherits a forced pattern
     gTestPatternSampleCount = 0;
     gStreamTickIndex = 0;      // #717 deterministic-ts state (retained-RAM safety)
+    gStreamDispatchIdx = 0u;   // #1726, same reason
+    gStreamGapHead = 0u;
+    gStreamGapTail = 0u;
+    gStreamStampOffset = 0u;
     gStreamBaseTS = 0;
     gStreamPeriodTicks = 0;
     gStreamTSSeeded = 0u;
@@ -3601,6 +3988,9 @@ void Streaming_Init(tStreamingConfig* pStreamingConfigInit,
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018
+    gTimerTicksLost = 0;          // #1723
+    gTimerLastMatch = 0;
+    gStreamTsPerCycle = 0;
     /* #982/#1055 r3 (.bss.* isn't zeroed on MCLR/IPE-flash — #409): clear the
      * pending flag AND the record it guards, so a boot cannot inherit either. */
     gSessionRecordPending = false;
@@ -3763,7 +4153,7 @@ void Streaming_SdInterfaceReleased(void) {
  * Called from the encoder loop on the streaming task, once per session -- see
  * the call site for why that placement, and not an earlier one, is the correct
  * one. It must NOT move to the SD task: the encoder's stack frame is 1,792
- * bytes and app_SDCardTask has 4,096 with 1,872 peak-used, and the
+ * bytes and app_SDCardTask has 5,120 with 3,336 peak-used (#1780), and the
  * DaqifiOutMessage it builds has float members while that task is on
  * docs/MCU_REFERENCE.md's pure-integer list -- the #369 corruption pattern.
  *
@@ -3987,6 +4377,7 @@ void Streaming_GetStats(StreamingStats* out) {
     }
     out->scanStaleDropped = gScanStaleDropped;  // #557 (separate volatile, like timerISRCalls)
     out->scanStaleDroppedSteady = gScanStaleDroppedSteady;  // #1018
+    out->timerTicksLost = gTimerTicksLost;  // #1723
     taskEXIT_CRITICAL();
 }
 
@@ -4065,6 +4456,7 @@ void Streaming_ClearStats(void) {
     gTimerISRCalls = 0;
     gScanStaleDropped = 0;
     gScanStaleDroppedSteady = 0;  // #1018 — same critical section as its raw twin
+    gTimerTicksLost = 0;          // #1723: gTimerLastMatch keeps running
     /* #814: gClipLiveMask is deliberately NOT cleared here. This function also
      * serves SYST:STR:STATS:CLEar, which a client may issue MID-SESSION, and
      * the live mask is not a session statistic -- zeroing it there would report
@@ -4461,7 +4853,7 @@ void streaming_Task(void) {
          * the encoder's frame measures 1,792 bytes (xc32-objdump: `addiu
          * sp,sp,-1768` in Nanopb_EncodeImpl.part.1 plus 24 in its
          * Nanopb_EncodeSdHeader wrapper; 1,744 before #1377) against
-         * that task's 4,096-byte stack with 1,872 already
+         * that task's 5,120-byte stack (#1780) with 3,336 already
          * peak-used, and the DaqifiOutMessage it builds there carries float
          * members while the task is on docs/MCU_REFERENCE.md's pure-integer list -- the
          * #369 pattern. The SCPI task calling Streaming_Start() could afford
@@ -4586,8 +4978,10 @@ void streaming_Task(void) {
          * per site invites the two drifting apart on a later edit. */
         size_t usbCap = Streaming_RingCapacity(
                 StreamingBufferPool_UsbSize(), usbSize);
+        /* #1727: the WiFi ring's real size, which is not its pool slice in
+         * the WiFi-only text layout (coherent ring, 1,400 B slice). */
         size_t wifiCap = Streaming_RingCapacity(
-                StreamingBufferPool_WifiSize(), wifiSize);
+                wifi_tcp_server_WriteBufferSize(), wifiSize);
         size_t sdCap = Streaming_RingCapacity(
                 StreamingBufferPool_SdCircularSize(), sdSize);
         /* The same min taken over ring CAPACITY, which is what decides

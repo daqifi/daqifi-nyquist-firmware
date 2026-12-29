@@ -14,7 +14,8 @@ end the episode. This reads the real source, comments stripped:
   W2  the same case, past that branch (an init that reached READY), ends the
       episode: WincInitFaultEpisodeEndLocked() inside one
       taskENTER_CRITICAL/taskEXIT_CRITICAL pair.
-  W3  wifi_manager_Deinit() ends the episode inside its critical section.
+  W3  wifi_manager_Deinit() ends the episode inside its critical section
+      (in DeinitCommit(), its state changes, since #945).
   W4  WincInitFaultEpisodeEndLocked() has exactly four callers (W2, W3,
       wifi_manager_UpdateNetworkSettings and the FW-update request, W18) and MaybeResetWincForInitFault()
       exactly one (W1): a new caller is a new path that needs its own review.
@@ -33,9 +34,10 @@ end the episode. This reads the real source, comments stripped:
       same exit (ret = M2M_ERR_BUS_FAIL; goto ERR1), so nothing a real failure
       would have set up is skipped or torn down differently.
   W8  the setter accepts kind 3, with n bounded by WINC_FAULT_INIT_MAX_N (5).
-  W9  the standby power-up's re-init (wifi_manager_Init, queue already made)
-      takes its bring-up request through StandbyReinitRequestLocked() inside
-      one critical section, and queues INIT only on its result; the helper
+  W9  the standby power-up's re-init (wifi_manager_Init, queue already made,
+      via StandbyReinitAdoptAndRequest() since #1764) takes its bring-up
+      request through StandbyReinitRequestLocked() inside one critical
+      section, and queues INIT only on its result; the helper
       clears the deep-power-down latch when it re-arms isEnabled (fw#1605
       audit round 2: left set, a failed init after a standby was never reset).
   W10 FW_UPDATE_READY re-initialises an UNINITIALIZED descriptor (invalidating
@@ -149,9 +151,11 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
     init = body(wm, 'bool wifi_manager_Init(wifi_manager_settings_t * pSettings) {')
     if init is None:
         out.append('W9: wifi_manager_Init not found')
-    elif not re.search(r'taskENTER_CRITICAL\(\);\s*bringUp = StandbyReinitRequestLocked\(userEnabled\);'
-                       r'\s*taskEXIT_CRITICAL\(\);\s*if \(bringUp\) \{\s*SendEvent\(WIFI_MANAGER_EVENT_INIT\);',
-                       init):
+    elif not re.search(r'if \(StandbyReinitAdoptAndRequest\(\)\) \{\s*SendEvent\(WIFI_MANAGER_EVENT_INIT\);', init) \
+            or not re.search(r'taskENTER_CRITICAL\(\);[^\n]*\s*ColdInitAdoptRuntimeSettings\([^;]*\);'
+                             r'\s*bringUp = StandbyReinitRequestLocked\(userEnabled\);'
+                             r'\s*taskEXIT_CRITICAL\(\);\s*return bringUp;',
+                             body(wm, 'static bool StandbyReinitAdoptAndRequest(void) {') or ''):
         out.append('W9: wifi_manager_Init does not request the standby bring-up through '
                    'StandbyReinitRequestLocked() in one critical section, INIT on its result')
     helper = body(wm, 'static bool StandbyReinitRequestLocked(bool userEnabled) {')
@@ -202,9 +206,9 @@ def problems(wm_raw, si_raw, sl_raw, nd_raw):
                        'inside a critical section')
 
     # W3 -- Deinit
-    deinit = body(wm, 'bool wifi_manager_Deinit() {')
-    if deinit is None:
-        out.append('W3: wifi_manager_Deinit not found')
+    deinit = body(wm, 'static void DeinitCommit(void) {')
+    if deinit is None or 'DeinitCommit();' not in (body(wm, 'bool wifi_manager_Deinit() {') or ''):
+        out.append('W3: wifi_manager_Deinit / DeinitCommit not found')
     elif not crit_holds(deinit, END):
         out.append('W3: wifi_manager_Deinit does not end the episode inside its '
                    'critical section')
@@ -454,11 +458,10 @@ def mutants(wm, si, sl, nd):
           '    ret = nm_spi_init();' + nl,
           '', 'nd'),
         m('W9 the request outside the lock',
-          '        taskENTER_CRITICAL();' + nl + '        bringUp = StandbyReinitRequestLocked(userEnabled);' + nl +
-          '        taskEXIT_CRITICAL();',
-          '        bringUp = StandbyReinitRequestLocked(userEnabled);'),
-        m('W9 INIT whatever the result', '        if (bringUp) {' + nl + '            SendEvent(WIFI_MANAGER_EVENT_INIT);',
-          '        if (userEnabled) {' + nl + '            SendEvent(WIFI_MANAGER_EVENT_INIT);'),
+          '    bringUp = StandbyReinitRequestLocked(userEnabled);' + nl + '    taskEXIT_CRITICAL();',
+          '    taskEXIT_CRITICAL();' + nl + '    bringUp = StandbyReinitRequestLocked(userEnabled);'),
+        m('W9 INIT whatever the result', '        if (StandbyReinitAdoptAndRequest()) {' + nl,
+          '        (void)StandbyReinitAdoptAndRequest();' + nl + '        if (1) {' + nl),
         m('W9 the latch left set', '    gStateMachineContext.pWifiSettings->isEnabled = 1;' + nl +
           '    gWincDeepPowerOff = false;' + nl + '    return true;',
           '    gStateMachineContext.pWifiSettings->isEnabled = 1;' + nl + '    return true;'),

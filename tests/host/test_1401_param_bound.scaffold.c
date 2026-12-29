@@ -39,6 +39,9 @@ bool Streaming_TryEnterGatedCommand(void) {
 }
 void Streaming_ExitGatedCommand(void) { gExits++; }
 void Streaming_NoteMidStreamRefusal(void) { gRefusalNotes++; }
+/* #1689 (PR #1715): parser.c reports a cut reply's loss to SCPIInterface.c;
+ * this harness has no transport write, so nothing sets reply_cut. */
+void SCPI_ReplyCutLoss(scpi_t *context) { (void)context; }
 
 /* ======================= REAL TEXT, extracted verbatim ===================== */
 /*@@FUNCS@@*/

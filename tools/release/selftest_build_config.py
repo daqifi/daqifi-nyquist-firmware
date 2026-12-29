@@ -71,7 +71,8 @@ INERT_OPT = STANDALONE + '''
         <C32CPP><property key="optimization-level" value="-O1"/></C32CPP>
       </item>'''
 
-# An explicit value is a legitimate override (tfm.c really does need one).
+# An explicit value is a legitimate override (wolfSSL's tfm.c had one until
+# #1672 removed wolfSSL; the path here is only fixture text).
 EXPLICIT_OPT = STANDALONE + '''
       <item path="../src/third_party/wolfssl/wolfcrypt/src/tfm.c"
             ex="false" overriding="true">
@@ -136,6 +137,13 @@ NO_VALUE_ATTR = STANDALONE + '''
       </item>'''
 
 
+# #1767: a committed build-kind macro would make every build claim "release".
+BUILD_KIND = STANDALONE + '''
+      <C32><property key="preprocessor-macros" value="A=1;DAQIFI_BUILD_KIND=1"/></C32>'''
+BUILD_KIND_APPEND = STANDALONE + '''
+      <C32><appendMe value="-DDAQIFI_BUILD_KIND=1"/></C32>'''
+
+
 CASES = [
     (0, 'standalone', STANDALONE,
      'both excluded -> bench default (what main has)'),
@@ -160,7 +168,7 @@ CASES = [
     (1, 'inert-opt', INERT_OPT,
      '#791: overriding=true with an EMPTY C32 value -> file builds at -O0'),
     (0, 'explicit-opt', EXPLICIT_OPT,
-     'an override with a real value (-O3, as tfm.c has) is legitimate'),
+     'an override with a real value (-O3, as tfm.c had) is legitimate'),
     (0, 'inactive-opt', INACTIVE_OPT,
      'overriding=false emits nothing -> must not fire on ordinary items'),
     (0, 'cpp-only-empty', CPP_ONLY_EMPTY,
@@ -173,6 +181,10 @@ CASES = [
      'unusable input (2) must win over the inert override (1)'),
     (1, 'no-value-attr', NO_VALUE_ATTR,
      'property present with no value= -> still emits no -O flag'),
+    (1, 'build-kind', BUILD_KIND,
+     '#1767: DAQIFI_BUILD_KIND committed -> every build would say "release"'),
+    (1, 'build-kind-append', BUILD_KIND_APPEND,
+     '#1767: the same, in MPLAB\'s "Additional options" (appendMe)'),
 ]
 
 

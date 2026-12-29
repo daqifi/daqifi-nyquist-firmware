@@ -18,3 +18,12 @@ void SCPI_DispatchExit(const scpi_t *context)
 {
     (void)context;
 }
+
+/* #1689 (PR #1715): parser.c reports a cut reply's loss here. Only
+ * SCPIInterface.c's transport write sets reply_cut, so a harness without it
+ * never cuts and never reaches this. Weak, because test_1003 links this
+ * file AND the real one spliced from SCPIInterface.c: the real one wins. */
+__attribute__((weak)) void SCPI_ReplyCutLoss(scpi_t *context)
+{
+    (void)context;
+}

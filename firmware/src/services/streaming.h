@@ -36,6 +36,11 @@ extern "C" {
 // WiFi SPI DMA staging buffer limits
 #define WIFI_DMA_MAX  (32U * 1024U)  // 32KB max (benchmarked: fixes CSV 8ch/16ch drops)
 #define WIFI_DMA_MIN  (2U * 1024U)   // 2KB min (enough for WINC1500 control plane)
+/* #1727: the WINC SPI staging size in the WiFi-only text layout, whose ring
+ * takes the rest of the coherent pool. Every bulk WINC transfer is chunked at
+ * DATA_PKT_SZ (DATA_PKT_SZ_8K, nmspi.c spi_data_read/spi_data_write), so no
+ * single SPI transfer is larger. */
+#define WIFI_DMA_COHERENT_RING  (8U * 1024U)
 
 // Benchmark mode levels (extensible — add new values for future modes)
 #define BENCHMARK_OFF      0   // Normal: freq cap active, real ADC
@@ -498,11 +503,10 @@ static inline uint32_t Streaming_AdcAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2us
  * SD interface and, since #1628, to any USB or USB+SD session that also writes
  * the SD log (Streaming_SdAdditiveApplies). That extension is never-over by
  * argument, not by measurement: the same writer task loses the same CPU, plus
- * a USB stream's. The caller applies it only in the NQ1 additive branch (at
- * least one analog channel), so a session with no analog channel gets no SD
- * term on any interface. That is a known gap, not a sound exemption: with
- * OBDiag on (the default) such a session still arms the scan, and this fit was
- * never made at zero user channels (#1653).
+ * a USB stream's. The caller applies it in the NQ1 additive branch and, since
+ * #1653, to a digital-only NQ1 session at nT1 = 1 (Streaming_CapChannelCount):
+ * with OBDiag on (the default) such a session still arms the scan, and the
+ * port costs the writer about one Type-1 channel per set.
  */
 static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2user,
                                                    uint32_t nMon, uint32_t isProtoBuf) {
@@ -538,6 +542,22 @@ static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2use
 }
 
 /**
+ * #1653: the channel count the TRANSPORT and SD-writer terms are taken at. A
+ * digital-only session (no analog channel, digital port on) counts as ONE
+ * channel: its set is about one analog set in bytes (PB about 17 B, CSV about
+ * 15 B, JSON about 58 B against the 1-channel rows), so the interface's
+ * measured 1-channel cell is its nearest measured basis. Before this the count
+ * was 0, which the transport term reads as "no bound" (STREAMING_ISR_MAX_HZ),
+ * and a digital-only SD protobuf session at 16000 Hz lost 26.5 MB in 120 s.
+ * Not used for the ADC slot (a digital set does no ADC work; the legacy and
+ * scan bounds stay) nor for the precision scaling (a digital set has no
+ * voltage text).
+ */
+static inline uint32_t Streaming_CapChannelCount(uint32_t totalAnalog, uint32_t dioOn) {
+    return (totalAnalog == 0u && dioOn != 0u) ? 1u : totalAnalog;
+}
+
+/**
  * Per-interface, per-format TRANSPORT wire-rate cap (Hz) — generalizes the
  * WiFi-only term (#520) to USB / SD / USB+SD (#524).  Fitted to the 3-run
  * real-ADC zero-loss characterization (matrix_524 run-1/2/3 + WiFi-v2,
@@ -563,7 +583,9 @@ static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2use
  *
  * @param interface      StreamingInterface (USB / WiFi / SD / UsbAndSd)
  * @param encoding       StreamingEncoding (PB vs CSV/JSON)
- * @param totalChannels  Total enabled public ADC channels
+ * @param totalChannels  Channels to cap for: the enabled public ADC channels,
+ *                       or 1 for a digital-only session (Streaming_CapChannelCount,
+ *                       #1653)
  * @param isNQ1          1 for NQ1 (12-bit MC12b) — use the 2026-07-05 252 MHz PB
  *                       transport refit (#595). 0 for NQ2/NQ3 (24-bit AD7173 /
  *                       18-bit AD7609), which keep the pre-#595 (200 MHz)
@@ -572,9 +594,9 @@ static inline uint32_t Streaming_SdAdditiveCap_NQ1(uint32_t nT1, uint32_t nT2use
  *                       the same Hz pushes more transport bytes — the NQ1-raised Hz
  *                       cap would over-cap them and risk silent transport overflow.
  * @param dioOn          1 when the digital port streams (DIO:PORt:ENAble 1).
- *                       Moves exactly one value: 1-channel JSON on USB/NQ1
- *                       (#1569). Every other cell ignores it -- no other cap
- *                       accounts for the port (#1577).
+ *                       Here it moves one value, 1-channel JSON on USB/NQ1 (#1569);
+ *                       it also decides totalChannels for a digital-only session
+ *                       (#1653). No other cap accounts for the port (#1577).
  * @return transport-limited max frequency in Hz
  */
 /* #619: both CSV encodings share the CSV encoder, the CSV header and the CSV
@@ -933,9 +955,8 @@ static inline bool Streaming_SdLoggingFor(StreamingInterface iface,
  *
  * Whenever the session writes the SD log: the SD interface always does, and
  * USB or UsbAndSd do when Streaming_SdLoggingFor says so. The caller consults
- * this only in the NQ1 additive branch (at least one analog channel), so a
- * session with no analog channel gets no SD term: a known, unmeasured gap
- * (#1653), not a sound exemption, since OBDiag still arms the scan there. The term is a
+ * this in the NQ1 additive branch (at least one analog channel) and, for a
+ * digital-only session, at nT1 = 1 in the zero-analog branch (#1653). The term is a
  * ceiling on the SD writer task, which loses CPU to the scan's ISRs; the same
  * task does the same writes in all three, and a USB stream on top only adds
  * load, so a ceiling measured on SD alone is never over for the others. It
@@ -1021,11 +1042,11 @@ typedef struct {
      *  EOS/event terms). */
     uint32_t scanBoundHz;
     /** SD writer-vs-scan term (Streaming_SdAdditiveCap_NQ1, #574). Non-zero
-     *  only on NQ1, only for a session with at least one analog channel,
-     *  and only when it writes the SD log: the SD interface, or USB /
-     *  UsbAndSd with SD logging on (Streaming_SdAdditiveApplies, #1628).
-     *  0 everywhere else, including a session with no analog channel (#1653,
-     *  a known gap). */
+     *  only on NQ1, only for a session with an analog channel or the
+     *  digital port (#1653: digital-only is taken at nT1 = 1), and only
+     *  when it writes the SD log: the SD interface, or USB / UsbAndSd with
+     *  SD logging on (Streaming_SdAdditiveApplies, #1628). 0 everywhere
+     *  else. */
     uint32_t sdAdditiveHz;
     /** Enabled public channel count THIS computation used.
      *
@@ -1043,6 +1064,13 @@ typedef struct {
      *  Not emitted in the capability JSON — it describes the computation, not
      *  the device's advertised capability. */
     uint16_t totalChannels;
+    /** The DIO-port enable THIS computation read (1 = on). Since #1653 it is a
+     *  cap input whenever totalChannels is 0 (a digital-only session takes the
+     *  one-channel cap), so a gate deciding whether to publish these terms
+     *  must use this value, not read the flag again: the other SCPI transport
+     *  can flip the port in between, and the terms would then describe a
+     *  configuration the gate did not see (#1653 review). Not emitted. */
+    uint8_t dioOn;
 } StreamingCapTerms;
 
 /**
@@ -1647,6 +1675,10 @@ typedef struct {
     // the task wakes several us later).  Non-zero values mean T1 samples
     // were emitted with their validMask bit clear for those ticks.
     uint32_t t1ArdyMisses;
+    // #1723: timer ticks that got no ISR because interrupts stayed masked for
+    // longer than a sample period -- samples never taken, every later stamp
+    // one period early. Counted against TMR6; see gTimerTicksLost.
+    uint32_t timerTicksLost;
 #if READ_LOOP_PROFILE
     /* #251: wall time of the per-channel loop in
      * _Streaming_Deferred_Interrupt_Task, one measurement per tick that reached
@@ -1834,11 +1866,43 @@ bool Streaming_TasksAreQuiescent(void);
  * @param[out] outUsbDmaSize   Optimal USB DMA write buffer size (bytes, coherent pool)
  * @param[out] outWifiDmaSize  Optimal WiFi SPI staging buffer size (bytes, coherent pool)
  * @param[out] outEncoderSize  Optimal encoder buffer size (bytes)
+ * @param[in]  sampleElemSize  Per-sample element size the partition will use
+ *                             (0 = the 16-channel size, as the partition does)
+ * @param[out] outSampleCount  Sample slots to carve: 0 = maximize (the partition's
+ *                             default); a layout whose ring takes the idle pool
+ *                             (SD-only, USB+SD, WiFi-only) asks for exactly the
+ *                             queue's boot depth so no queue grow is attempted
+ *                             (#1631, #1714)
+ * @param[out] outWifiCohRing  #1727: bytes of the coherent pool the WiFi ring
+ *                             takes, 0 = the ring stays in the streaming pool.
+ *                             Non-zero only in the WiFi-only layout with a text
+ *                             encoding (JSON, CSV, CsvCompact), where each
+ *                             encoded sample outweighs its sample slot: the
+ *                             WINC staging shrinks to WIFI_DMA_COHERENT_RING,
+ *                             the ring takes the rest of the coherent pool, its
+ *                             streaming-pool slice drops to STREAMING_WIFI_MIN
+ *                             and the pool becomes sample slots (maximized).
+ *                             NULL = that layout is not wanted (a link
+ *                             measurement keeps #1714's pool ring).
  */
 void Streaming_ComputeAutoBuffers(uint32_t* outUsbSize, uint32_t* outWifiSize,
                                    uint32_t* outSdSize, uint32_t* outSdDmaSize,
                                    uint32_t* outUsbDmaSize, uint32_t* outWifiDmaSize,
-                                   uint32_t* outEncoderSize);
+                                   uint32_t* outEncoderSize, size_t sampleElemSize,
+                                   uint32_t* outSampleCount, uint32_t* outWifiCohRing);
+
+/**
+ * #1631/#1714: size of the ring that takes an auto layout's idle pool: the
+ * streaming pool left after the other rings and the sample slots the queue can
+ * actually use (reserveSlots x sampleBytes), clamped to maxSize, rounded down
+ * to a multiple of granule, and never below floorSize (the layout's fixed size
+ * before the rule). The SD ring uses 512 B sectors and STREAMING_SD_CIRCULAR_MAX;
+ * the WiFi-only ring is bounded only by the pool. Pure; host-tested.
+ */
+uint32_t Streaming_RemainderRingSize(uint32_t poolSize, uint32_t otherBufs,
+                                     uint32_t sampleBytes, uint32_t reserveSlots,
+                                     uint32_t floorSize, uint32_t maxSize,
+                                     uint32_t granule);
 
 /**
  * Set the encoder buffer to pool-managed memory.

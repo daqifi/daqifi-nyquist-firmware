@@ -317,6 +317,7 @@ bool DRV_SDSPI_SPIWrite(
     if (wrTransferHandle != DRV_SPI_TRANSFER_HANDLE_INVALID)
     {
         isSuccess = true;
+        dObj->detXferAccepted = true;   /* #1657: see drv_sdspi_local.h */
     }
     else
     {
@@ -365,6 +366,7 @@ bool DRV_SDSPI_SPIRead(
     if (rdTransferHandle != DRV_SPI_TRANSFER_HANDLE_INVALID)
     {
         isSuccess = true;
+        dObj->detXferAccepted = true;   /* #1657: see drv_sdspi_local.h */
     }
     else
     {
@@ -408,6 +410,7 @@ bool DRV_SDSPI_SPIWriteRead(
     if (wrTransferHandle != DRV_SPI_TRANSFER_HANDLE_INVALID)
     {
         isSuccess = true;
+        dObj->detXferAccepted = true;   /* #1657: see drv_sdspi_local.h */
     }
     else
     {

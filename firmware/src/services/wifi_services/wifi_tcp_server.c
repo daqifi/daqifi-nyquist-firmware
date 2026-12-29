@@ -424,7 +424,24 @@ uint32_t wifi_tcp_server_GetIssuerGeneration(void) {
 }
 
 static size_t ExecWrite(const char* data, size_t len) {
-    return wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
+    size_t n = wifi_tcp_server_WriteBufferFor(gExecGeneration, data, len);
+    /* #1689 drain-on-refusal, the WiFi twin of UsbCdc_ScpiWrite's #572 pump.
+     * A refused write starts no send (WriteBufferChecked returns before its
+     * flush), and while a command runs the WifiTask -- whose ProcessState
+     * loop is the ring's other regular sender -- is inside it. Bytes left in
+     * the ring with no send in flight then wait the whole ~1 s retry budget:
+     * an unsent residue of up to WIFI_WBUFFER_SIZE*3/10, or a send that
+     * failed (TcpServerFlush on SOCK_ERR_BUFFER_FULL leaves its bytes queued
+     * and tcpInFlight unchanged). So start one here, before the retry
+     * sleeps. TransmitBufferedData() itself refuses at
+     * WIFI_TCP_MAX_IN_FLIGHT -- then completions are owed and will chain the
+     * next send -- and does nothing on an empty ring. The reply path only:
+     * the stream (wifi_tcp_server_WriteStream) and the SD replies do not
+     * come through here, and nothing about write atomicity changes. */
+    if ((n == 0u) && (len > 0u)) {
+        (void) wifi_tcp_server_TransmitBufferedData();
+    }
+    return n;
 }
 
 static size_t SCPI_TCP_Write(scpi_t * context, const char* data, size_t len) {
@@ -630,13 +647,32 @@ static int CircularBufferToTcpWrite(uint8_t* buf, uint32_t len) {
         LOG_E("TCP: write length %lu exceeds buffer", (unsigned long)len);
         return -1;  // Error
     }
-    memcpy(gpServerData->client.writeBuffer, buf, len);
-    gpServerData->client.writeBufferLength = len;
+    /* #1727: copy once per send. A refused send (the in-flight cap, a full
+     * WINC buffer, a replaced session) keeps its bytes staged here with
+     * writeBufferLength set, and the ring consumes nothing, so this call is
+     * offered the same head again. Re-send the staged copy rather than copy
+     * it out of the ring again: in the WiFi-only text layout the ring is
+     * uncached coherent memory, and a stalled link retries many times.
+     *
+     * A non-zero writeBufferLength always describes the ring's current head:
+     * every path that drains or resets the ring outside this callback also
+     * zeroes it (wifi_tcp_server_Initialize, the two close paths,
+     * DrainPendingBufferReset, and the #1223 swap's Begin and Set). More may
+     * have been queued since; only the staged prefix is consumed now and the
+     * rest goes on the next call. A staged length longer than this offer
+     * cannot happen (the head and its chunk boundary are unchanged), but if it
+     * did the copy is simply taken again. */
+    uint32_t staged = gpServerData->client.writeBufferLength;
+    if (staged == 0u || staged > len) {
+        memcpy(gpServerData->client.writeBuffer, buf, len);
+        gpServerData->client.writeBufferLength = len;
+        staged = len;
+    }
 
     // Return number of bytes written on success, negative on error
     // Circular buffer expects this API: return >= 0 (bytes written) or < 0 (error)
     bool flushResult = TcpServerFlush();
-    return flushResult ? (int)len : -1;
+    return flushResult ? (int)staged : -1;
 }
 //==========================External Apis==========================
 
@@ -803,8 +839,17 @@ void wifi_tcp_server_CloseSocket() {
 
 void wifi_tcp_server_CloseClientSocket() {
     if (gpServerData->client.clientSocket != -1) {
-        shutdown(gpServerData->client.clientSocket);
+        const SOCKET sock = gpServerData->client.clientSocket;
+        const int8_t rc = shutdown(sock);
         gpServerData->client.clientSocket = -1;
+        if (rc != SOCK_ERR_NO_ERROR) {
+            // #1734: the WINC driver's shutdown() clears its own entry for the
+            // socket even when the close request fails, so the close cannot be
+            // retried; the module keeps the connection until its next reset.
+            // Same as the refused-second-client close above. Say so, and still
+            // free the slot, so the next client is not refused.
+            LOG_E("TCP: close of client sock=%d failed rc=%d", (int) sock, (int) rc);
+        }
     }
     gpServerData->client.readBufferLength = 0;
     // #437: deferred-reset pattern — never block the WINC driver task
@@ -900,6 +945,33 @@ uint32_t wifi_tcp_server_PendingWriteBytes(void) {
             ? CircularBuf_NumBytesAvailable(&gpServerData->client.wCirbuf) : 0u;
     xSemaphoreGive(gpServerData->client.wMutex);
     return n;
+}
+
+uint32_t wifi_tcp_server_WriteBufferSize(void) {
+    /* Lock-free: an aligned 32-bit load (atomic on PIC32MZ). The size changes
+     * only in wifi_tcp_server_SetWriteBuffer, which runs under the stream
+     * config claim, so no stream reads it mid-change.
+     * Before the server is initialized (a board still in STANDBY since boot)
+     * there is no ring yet: report the pool's WiFi slice, the ring that
+     * wifi_tcp_server_Initialize will install. 0 would read as a partition
+     * failure (SCPI_GetMemSdBuf, #494) on every freshly booted board
+     * (fw#1741 final-gate finding). */
+    return (gpServerData != NULL) ? gpServerData->client.wCirbuf.buf_size
+                                  : StreamingBufferPool_WifiSize();
+}
+
+const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize) {
+    if (gpServerData == NULL || gpServerData->client.wMutex == NULL) {
+        if (pSize != NULL) *pSize = 0u;
+        return NULL;
+    }
+    /* Under wMutex, so the pointer and the size come from one install. */
+    xSemaphoreTake(gpServerData->client.wMutex, portMAX_DELAY);
+    const uint8_t* base = gpServerData->client.wCirbuf.buf_ptr;
+    uint32_t size = gpServerData->client.wCirbuf.buf_size;
+    xSemaphoreGive(gpServerData->client.wMutex);
+    if (pSize != NULL) *pSize = size;
+    return base;
 }
 
 size_t wifi_tcp_server_GetWriteBuffFreeSize() {
@@ -1078,6 +1150,34 @@ static uint32_t gConsoleGeneration = 0;
 static volatile bool gRearmPending = false;
 static volatile uint32_t gRearmGeneration = 0;
 
+// #1733: a re-arm the WiFi module refuses is tried again, and only after
+// REARM_MAX_TRIES refusals in a row is the client closed. The usual refusal is
+// a zero grant -- the module has no free TX buffer at that moment, and the
+// request never reached it -- which a busy link produces in bursts (E, #1640:
+// 110-228 zero grants per 120 s stream at 8 sends in flight). Closing on the
+// first one would end a recording client's connection over a brief stall.
+// The spacing keeps the retries clear of the zero-grant backstop
+// (wifi_manager.c MaybeResetWincForZeroGrants: a WINC reset at
+// WINC_ZERO_GRANT_MIN (100) zero grants, 95 % of all grants, measured against
+// snapshots 500 ms apart, so over up to 5.5 s), because a reset is worse than
+// the close. Each client costs 17 tries plus its close (the close needs the
+// same TX buffers, so it can be one more zero grant): 18 in at least 16 x
+// 100 ms = 1.6 s. The server holds one client at a time (WIFI_MAX_CLIENT, one
+// slot), so failing clients can only follow one another; with each successor
+// accepted at once, a 5.5 s window holds at most four clients' worth, 72. The
+// host pin (the_retries_alone_never_reach_the_zero_grant_backstop) runs 12
+// such clients back to back against the backstop's own constants: worst 63;
+// at the earlier 60 ms it was 104. More than one client slot would multiply
+// this, hence the assert. Only the WINC task writes these; RearmPending reads
+// the count.
+_Static_assert(WIFI_MAX_CLIENT == 1,
+               "#1733: re-derive REARM_RETRY_MS against the zero-grant backstop for concurrent clients");
+#define REARM_RETRY_MS  100U
+#define REARM_MAX_TRIES  17U
+static volatile uint32_t gRearmFailures = 0;    // refusals in a row; 0 = none
+static uint32_t gRearmRetryGeneration = 0;
+static TickType_t gRearmFailedAt = 0;
+
 void wifi_tcp_server_RequestRearm(uint32_t generation) {
     taskENTER_CRITICAL();
     gRearmGeneration = generation;
@@ -1086,7 +1186,7 @@ void wifi_tcp_server_RequestRearm(uint32_t generation) {
 }
 
 bool wifi_tcp_server_RearmPending(void) {
-    return gRearmPending;
+    return gRearmPending || (gRearmFailures != 0U);
 }
 
 void wifi_tcp_server_ServiceRearm(void) {
@@ -1097,10 +1197,20 @@ void wifi_tcp_server_ServiceRearm(void) {
     generation = gRearmGeneration;
     gRearmPending = false;
     taskEXIT_CRITICAL();
-    if (!pending) {
+    if (pending) {
+        // #1733: a fresh request supersedes a retry. WifiTask posts one only
+        // after consuming a delivery, which needs an armed receive, or for a
+        // new connection.
+        gRearmFailures = 0U;
+    } else if ((gRearmFailures != 0U) &&
+               ((TickType_t)(xTaskGetTickCount() - gRearmFailedAt) >=
+                pdMS_TO_TICKS(REARM_RETRY_MS))) {
+        generation = gRearmRetryGeneration;
+    } else {
         return;
     }
     if (!wifi_tcp_server_ConnIsCurrent(generation)) {
+        gRearmFailures = 0U;
         return;
     }
     if (gpServerData->client.readBufferLength != 0U) {
@@ -1118,13 +1228,54 @@ void wifi_tcp_server_ServiceRearm(void) {
     int16_t rc = recv(gpServerData->client.clientSocket,
                       gpServerData->client.readBuffer, WIFI_RBUFFER_SIZE, 0);
     if (rc == SOCK_ERR_NO_ERROR) {
+        if (gRearmFailures != 0U) {
+            LOG_I("TCP: recv re-arm armed after %u refusals (#1733)",
+                  (unsigned)gRearmFailures);
+        }
+        gRearmFailures = 0U;    // separate brief refusals never add up
         return;
     }
-    if (wifi_tcp_server_ConnIsCurrent(generation)) {
-        // Nothing is pending, so neither more data nor a reset will be
-        // reported for this client; only the idle watchdog frees it.
-        LOG_E("TCP: recv re-arm failed rc=%d", (int)rc);
+    if (!wifi_tcp_server_ConnIsCurrent(generation)) {
+        gRearmFailures = 0U;
+        return;
     }
+    if (rc != SOCK_ERR_BUFFER_FULL) {
+        // #1733: not a refusal. The patched recv() returns SOCK_ERR_BUFFER_FULL
+        // only when the module refused the request (a zero grant). Anything
+        // else left the request's fate unknown, with the socket's pending flag
+        // still set, so a retry would send nothing, report success, and leave
+        // the client deaf. Close it now; shutdown() clears the entry.
+        gRearmFailures = 0U;
+        LOG_E("TCP: recv re-arm failed rc=%d, not a refusal; closing the client",
+              (int)rc);
+        wifi_tcp_server_CloseClientSocket();
+        return;
+    }
+    // #1733: refused. The patched recv() cleared the socket's pending flag
+    // (socket.c, upstream wireless_wifi#9), so the next try sends a request.
+    if (++gRearmFailures < REARM_MAX_TRIES) {
+        if (gRearmFailures == 1U) {
+            LOG_I("TCP: recv re-arm refused rc=%d; retrying every %u ms (#1733)",
+                  (int)rc, (unsigned)REARM_RETRY_MS);
+        }
+        gRearmRetryGeneration = generation;
+        gRearmFailedAt = xTaskGetTickCount();
+        return;
+    }
+    // Still refused after about 1.6 s: close the client, as the #1418 re-arm
+    // does (the accept arm's close is #1732). Kept, it could only be freed by
+    // the idle watchdog, which does not run during a WiFi stream, so a
+    // streaming client could not even send STOP. The close frees the slot for
+    // a new connection, a sweep bound to this one (#1492) ends, and a
+    // device-wide stream rides the transport grace. Telling the client is best
+    // effort: the close request needs the same TX buffers and can be refused
+    // too, and then the module keeps the connection until the client gives up
+    // or the next WINC reset (CloseClientSocket, #1734). Only this task
+    // accepts, so the slot holds `generation` or -1 here, never a successor.
+    gRearmFailures = 0U;
+    LOG_E("TCP: recv re-arm refused %u times, last rc=%d; closing the client",
+          (unsigned)REARM_MAX_TRIES, (int)rc);
+    wifi_tcp_server_CloseClientSocket();
 }
 
 void wifi_tcp_server_ClearRecvSessionDiscards(void) {
@@ -1182,6 +1333,16 @@ bool wifi_tcp_server_ProcessReceivedBuff() {
             microrl_set_echo(&gpServerData->client.console, echoOn);
         }
         microrl_clear_history(&gpServerData->client.console);
+        // #1713: nor the SCPI error queue, which belongs to the one TCP context
+        // every connection shares. What a departed client left there (a cut
+        // reply's -400, the -200 of a reply whose issuer had gone) is nobody's
+        // to read. Cleared here, before this chunk's first command runs, so an
+        // error that command raises is kept. The queue only: the status and
+        // event registers stay as they are (SCPI_ErrorClear also drops the
+        // status byte's queue-not-empty bit, which only mirrors the queue, and
+        // its error callback, SCPI_TCP_Error, does nothing for 0). Same task
+        // as every push into this queue. USB has its own context, untouched.
+        SCPI_ErrorClear(&gpServerData->client.scpiContext);
         gConsoleGeneration = generation;
     }
 
@@ -1400,9 +1561,10 @@ bool wifi_tcp_server_ResizeWriteBuffer(uint32_t newSize) {
  *
  * client.writeBuffer is free to borrow while wMutex is held: its only reader
  * and writer is CircularBufferToTcpWrite -> TcpServerFlush, which runs only as
- * the ring's process callback inside TransmitBufferedData's wMutex region, and
- * it refills the buffer from the ring on every call, so nothing in it survives
- * between calls.  send() does not keep the pointer -- hif_send copies the
+ * the ring's process callback inside TransmitBufferedData's wMutex region.
+ * Since #1727 a refused send's copy does survive between calls, as the ring's
+ * unconsumed head, and Begin's zeroing of writeBufferLength is what discards
+ * it: the stage takes that head from the ring again.  send() does not keep the pointer -- hif_send copies the
  * payload to the WINC before returning (m2m_hif.c, nm_write_block).  It also
  * lives in gTcpServerContext, not in the pool, so no slice can overlap it.
  *

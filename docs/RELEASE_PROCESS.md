@@ -32,13 +32,15 @@ v3.5.0 are all identical in shape — only the top address grows with code size)
 
 Then prove the hex through the bootloader, the route a customer's update takes. Program the bootloader built by `tools/release/build_bootloader.sh` (`bootloader/out/usb_bootloader-<sha>.hex`, v2.0), **not** the hex tracked under `usb_bootloader.X/dist/`, which is a stale v1.4 build (#1391; see `docs/BUILD_AND_TOOLCHAIN.md`). Confirm that the proof log reads `bootloader version = 2.0`.
 
-### 2. Attach a raw **`.hex`** asset — REQUIRED for the Windows in-app updater
+### 2. Attach a raw **`.hex`** asset — REQUIRED for the in-app updater
 
-The desktop app's in-app firmware update (`daqifi-core`
+The DAQiFi app's (`daqifi-app`) in-app firmware update (`daqifi-core`
 `Firmware/GitHubFirmwareDownloadService.cs`) queries
-`api.github.com/repos/daqifi/daqifi-nyquist-firmware/releases`, takes the newest
-**non-draft, non-prerelease** release, and selects the main-firmware asset by
-**`name.EndsWith(".hex")`**. A release with **no `.hex` asset is skipped entirely** —
+`api.github.com/repos/daqifi/daqifi-nyquist-firmware/releases`, takes the
+**highest version** that is not a draft, and selects the main-firmware asset by
+**`name.EndsWith(".hex")`**. **A prerelease counts too:** `daqifi-app` asks for the latest
+release with `includePreRelease: true`, so a prerelease with a `.hex` is offered to customers.
+To keep a build away from them, leave it a draft or attach no `.hex`; `cut_release.sh`'s pre-release command attaches no `.hex` unless the cut is run with `--prerelease-offered-to-customers` (#1742). A release with **no `.hex` asset is skipped entirely** —
 the app keeps offering the previous release. The `.zip` is **ignored** by the main-
 firmware updater (zip is only consumed for the *WiFi* firmware path,
 `wifi-firmware-<tag>.zip`). The manual flash dialog likewise filters `*.hex`.
@@ -60,17 +62,26 @@ that same `.hex`. Example: `daqifi-nyquist-firmware-3.5.0.zip`. Do not zip by ha
 ### 4. Publish with both assets
 
 ```bash
-gh release create v<VERSION> --repo daqifi/daqifi-nyquist-firmware --target <RELEASE_COMMIT> \
-  --title "..." --notes-file ../notes-v<VERSION>.md --latest \
-  "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip"
+bash tools/release/cut_release.sh --verify-publish <RELEASE_COMMIT> \
+&& gh api --hostname github.com -X POST repos/daqifi/daqifi-nyquist-firmware/git/refs \
+     -f ref=refs/tags/v<VERSION> -f sha=<RELEASE_COMMIT> >/dev/null \
+&& gh release create v<VERSION> --repo github.com/daqifi/daqifi-nyquist-firmware --verify-tag --target <RELEASE_COMMIT> \
+     --title "$(cat .cut_release-title-v<VERSION>.txt)" \
+     --notes-file .cut_release-notes-v<VERSION>.md --latest \
+     "daqifi-nyquist-firmware-<VERSION>.hex" "daqifi-nyquist-firmware-<VERSION>.zip" \
+&& t="$(gh api --hostname github.com repos/daqifi/daqifi-nyquist-firmware/git/ref/tags/v<VERSION> --jq .object.sha)" \
+&& { [ "$t" = <RELEASE_COMMIT> ] && echo "PUBLISHED" || { echo "STOP: the tag was moved to $t; turn the release into a draft at once"; false; }; }
 ```
-Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: never re-cut from a `main` that has moved past it). Before publishing, confirm that `sha256sum daqifi-nyquist-firmware-<VERSION>.hex` equals the sha256 that `main`'s copy of the notes records in its Validation section for the published hex. If it does not, the asset is not the validated one: stop. `--notes-file` must be `main`'s copy of the notes, the final merged text: a checkout of the release commit carries an earlier draft. Write it out first, for example `git show origin/main:docs/release-notes/RELEASE_NOTES_v<VERSION>.md > ../notes-v<VERSION>.md`, and pass that path.
+Run it from a clean checkout of the release commit (`docs/RELEASING.md` step 4: never re-cut from a `main` that has moved past it). Publish only if `--verify-publish` prints `OK`. It writes `main`'s copy of the notes (the final merged text, from the published repository, not `origin`) to `.cut_release-notes-v<VERSION>.md` in the checkout, writes the release title (the notes' first `# ` heading) to `.cut_release-title-v<VERSION>.txt`, and checks the notes' header lines (no template text left on **Release date** or **Status**), the `.hex` and `.zip` against them, and that no `v<VERSION>` release or foreign `v<VERSION>` tag exists. See `docs/RELEASING.md` step 5.
 
-`<RELEASE_COMMIT>`: `--target` must be the **full SHA** of the commit the `.hex` was cut from, passed explicitly. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The publish command `cut_release.sh` prints still names a branch, so do not paste it unedited: replace its `--target` with the SHA, and its `--notes-file` (the in-tree draft) with `main`'s copy, as the paragraph above describes.
+`<RELEASE_COMMIT>` is the **full SHA** of the commit the `.hex` was cut from, the **Release commit** line of the notes. Never a branch name: `main` (or a release branch) moves, and a tag on a later commit sits on source that does not rebuild to the attached `.hex`. The tag is created explicitly through GitHub's refs API, which refuses an existing ref, and the release is created only if that succeeded; GitHub ignores `--target` for an existing tag, so `--target` alone cannot guarantee this. `cut_release.sh` prints these commands with the SHA filled in.
+`cut_release.sh` builds with `DAQIFI_BUILD_KIND=1`, so its image reports `identity.build` `"release"` in `CONF:CAP:JSON?` (#1767). A rebuild of the tag without that macro, in MPLAB X or with `make`, says `"development"`, so its `.hex` and `firmware_crc32` differ from the release asset's.
+Once a cut has started compiling, it clears `firmware/daqifi.X/build/` on every exit (and `dist/` too on success), so no object built with that macro reaches the next bench build. On every exit it also removes `DAQIFI_BUILD_KIND=1` from the generated makefiles, with `--keep-bootloader-makefiles` too, so a later build from them says `"development"`. A cut counts as complete only when its last line has run; any other exit (an error, a SIGTERM or SIGHUP, a closed output pipe) is a failed cut, whatever its exit status. On a SIGTERM, SIGHUP or SIGINT the cut first waits for the step running at that moment (the build, say) to end, so cleanup never races a compiler that is still writing `build/` or `dist/`. Once cleanup has started, a further SIGTERM, SIGHUP or SIGINT is ignored until it has finished. (A `kill -9` runs no cleanup at all, and leaves a running build orphaned.) When a cut fails after compiling, `dist/` and any asset it had already placed in the repo root (even one placed in the instant the signal arrived; a file of the same name that was there before the cut is never touched) are moved to a `.FAILED` folder beside the kept build log (the cut prints its path), with each `.hex` renamed `*.FAILED-unverified.hex`: that image says `"release"` and is not trusted, whether or not it had passed verification before the failure, so it is kept as evidence but out of reach of `flash.sh` and a publish step. If any of this cannot be done (a Windows process holding a file), the cut prints an ERROR naming what is left and exits nonzero (3 if the cut itself had completed); fix what it names before the next bench build.
+After a cut, `Makefile-default.mk` and `Makefile-Nq3.mk` can hash differently from before it, even though `configurations.xml` is unchanged. That is MPLAB's generator, not the cut: in a tree that has been built it adds a dependency-checking block and renames the `.generated_files/flags` stamps. Every compile command stays the same, and a bench build after a trial cut was byte-identical to one from a tree that was never cut (2026-12-28).
 The updater deterministically picks the `.hex`; the `.zip` stays for archival/manual use.
 
 **Verify before declaring the release done:** `gh api repos/daqifi/daqifi-nyquist-firmware/releases`
-→ confirm the new tag is the newest **non-draft, non-prerelease** release that **has a `.hex` asset**.
+→ confirm the new tag is the highest version among the non-draft releases (prereleases included) that **have a `.hex` asset**.
 Otherwise the in-app updater will silently keep offering the prior version.
 
 ### Test and diagnostic hooks: what a release contains (#1486)

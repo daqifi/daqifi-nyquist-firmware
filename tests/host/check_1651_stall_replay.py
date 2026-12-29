@@ -235,9 +235,44 @@ int main(void) {
 '''
 
 
+# fw#1726: the loop body stamps through the lost-tick ring (StreamGapTake and
+# the stamp offset), so the lifted body needs the ring's declarations. They are
+# lifted from streaming.c too, never copied, so a change to them is compiled
+# here as well; the ring stays empty in every run below (no tick is lost), so
+# the stamps and everything this check judges are as before #1726.
+GAP_LIFTS = (
+    ('STREAM_GAP_RING_SIZE', re.compile(r'^#define STREAM_GAP_RING_SIZE .*\n', re.M)),
+    ('StreamGapEvent', re.compile(r'^typedef struct \{\n    uint32_t dispatch;.*?^\} StreamGapEvent;\n',
+                                  re.M | re.S)),
+    ('StreamGapTake', re.compile(r'^static inline uint32_t StreamGapTake\(.*?^\}\n', re.M | re.S)),
+)
+GAP_ANCHOR = ('static volatile uint32_t gStreamBaseTS = 1000u, gStreamPeriodTicks = 100u, '
+              'gStreamTickIndex;\n')
+GAP_STATE = ('static StreamGapEvent gStreamGapRing[STREAM_GAP_RING_SIZE];\n'
+             'static volatile uint32_t gStreamGapHead, gStreamGapTail;\n'
+             'static uint32_t gStreamStampOffset;\n')
+
+
+def gap_ring(raw):
+    """(C text declaring the fw#1726 ring, '') lifted from streaming.c, or (None, why)."""
+    parts = []
+    for name, rx in GAP_LIFTS:
+        found = rx.findall(raw)
+        if len(found) != 1:
+            return None, 'fw#1726 ring: %s found %d times in streaming.c, not once' % (name, len(found))
+        parts.append(found[0])
+    return ''.join(parts) + GAP_STATE, ''
+
+
 def build(src):
     """(C program, '') from streaming.c's text, or (None, why)."""
     raw = src.replace('\r\n', '\n')
+    ring, why = gap_ring(raw)
+    if ring is None:
+        return None, why
+    if PRE.count(GAP_ANCHOR) != 1:
+        return None, 'the harness has no single stamp-globals line to declare the ring after'
+    pre = PRE.replace(GAP_ANCHOR, GAP_ANCHOR + ring)
     s = strip_c(raw)
     if s.count(FUNC_START) != 1:
         return None, 'the deferred task found %d times, not once' % s.count(FUNC_START)
@@ -247,7 +282,7 @@ def build(src):
     if not w:
         return None, 'the deferred task has no while (1) loop'
     lend = match_brace(s, w.end() - 1)
-    return PRE + raw[w.end():lend] + MAIN, ''
+    return pre + raw[w.end():lend] + MAIN, ''
 
 
 def check(src):

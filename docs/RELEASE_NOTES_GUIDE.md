@@ -40,8 +40,33 @@ record.
 
 ## The template
 
+The four header lines are required. The publish steps read **Release commit**
+and **Published hex sha256** by name: the first is where the tag goes, the
+second is the one hash the published `.hex` is checked against (the
+Validation section may hold several, for builds that were not published). A
+missing line stops the publish rather than letting it guess.
+
+The notes on `main` are published verbatim, and their first `# ` heading
+becomes the release title. So the post-cut notes PR, the one that fills in
+**Release commit** and **Published hex sha256** after the cut, also sets
+**Release date** to the publish date and **Status** to the published state,
+and makes sure the heading names the version with no `<...>` placeholder left.
+`--verify-publish` refuses the template's text on those two lines and a
+placeholder in the heading.
+
+Each header name must appear on exactly one line: any line containing
+`**Name:**` counts, wherever it sits. After its label, a hash line holds one
+hex value and no other run of four or more hex digits, so do not keep a
+superseded SHA or digest on the same line, not even abbreviated; record
+history in the Validation section instead.
+
 ```markdown
 # vX.Y.Z - <SHORT THEME>
+
+**Release date:** not yet released.
+**Status:** Candidate; not yet tagged or published.
+**Release commit:** `<full SHA>`, the source of the published `.hex`. The tag goes on this commit, not on the tip of `main`.
+**Published hex sha256:** `<sha256 of daqifi-nyquist-firmware-X.Y.Z.hex>`, the bootloader-linked build that is published (the `.hex` on a full release; inside the `.zip` on a pre-release made without the option).
 
 ## Highlights
 
@@ -264,6 +289,7 @@ Filter `mergedAt` by the previous release date.
 
 Bench characterization numbers come from **`docs/STREAMING_AND_ADC.md`** — search for
 `Session 22`, `Session 23`, `Session 24` tables and quote conservatively.
+WiFi and SD figures in those tables: do not quote, see the dated note in [NYQUIST1_PERFORMANCE_SPEC.md](NYQUIST1_PERFORMANCE_SPEC.md).
 Never invent numbers. If the PR body has a measurement, cite it (e.g.
 "PR #335: USB CSV 16ch CV at 10 kHz: 9.44% → 0.5%, p-p 326 µs → 8.8
 µs"). If no measurement is documented, write "see PR #N for details" and
@@ -321,18 +347,17 @@ to need user input.
 
 Do not tag or zip by hand. Cut the release with `tools/release/cut_release.sh`
 from a clean checkout of the release commit, never a `main` that has moved past
-it, and check the `.hex` sha256 against `main`'s copy of the notes before publishing (see `docs/RELEASING.md` and `docs/RELEASE_PROCESS.md`): it
+it, and run `cut_release.sh --verify-publish <SHA>` immediately before publishing (see `docs/RELEASING.md` step 5): it
 builds the bootloader-linked `.hex`, verifies its layout, packages
-`daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints a publish
-command to start from. Publish with `--target <full SHA of the commit the .hex
-was cut from>`, passed explicitly: never `HEAD`, `main` or a branch name, which
-can move. The printed command still names a branch and the in-tree draft of the
-notes, so replace its `--target` with the SHA and its `--notes-file` with
-`main`'s copy, written out first (`git show origin/main:docs/release-notes/RELEASE_NOTES_v<version>.md > ../notes-v<version>.md`). Never attach the hex in
+`daqifi-nyquist-firmware-<version>.hex` and `.zip`, and prints the publish
+steps: the verify, creating the tag on the full SHA of the commit the `.hex` was cut
+from (never `HEAD`, `main` or a branch name, which can move), and a
+`gh release create --verify-tag` that passes `main`'s copy of the notes,
+which the verify writes out. Never attach the hex in
 `firmware/daqifi.X/dist/`: it is whatever was built last, usually the
 standalone bench layout, which must never ship.
 
-For `b1`/`b2` prereleases, use the script's printed form (b), which carries `--prerelease`.
+For `b1`/`b2` prereleases, use the script's printed form (b), which carries `--prerelease`. By default it attaches only the `.zip`, so the in-app updater does not offer it; a cut made with `--prerelease-offered-to-customers` attaches the `.hex` too, and customers are offered it (#1742).
 
 ### 8. Update wiki SCPI page
 

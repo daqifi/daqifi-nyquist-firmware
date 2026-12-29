@@ -182,7 +182,7 @@
  * The stored record -- DaqifiSettings, modelled
  * ========================================================================== */
 
-/* DAQIFI_SETTINGS_CHECKSUM_SIZE (== CRYPT_MD5_DIGEST_SIZE). A valid CRC32
+/* DAQIFI_SETTINGS_CHECKSUM_SIZE (== MD5_DIGEST_SIZE, 16). A valid CRC32
  * record is [crc(4) | zero(12)]; the load path requires the zero padding too,
  * so a legacy 16-byte MD5 cannot alias a CRC32 match on its first 4 bytes. */
 #define MODEL_CHECKSUM_SIZE 16u

@@ -77,7 +77,15 @@ typedef struct scpi_t {
     scpi_bool_t msg_payload;
     scpi_bool_t pending_delimiter;
     unsigned owed_delimiters;
+    scpi_bool_t reply_cut;        /* #1689 */
+    scpi_bool_t line_open;        /* #1689 (PR #1715 r1): read at a cut */
+    scpi_bool_t cut_line_open;    /* #1689 (PR #1715): message-scoped */
+    scpi_bool_t cut_after_cr;
+    scpi_bool_t cut_eol;
+    scpi_bool_t cut_error_owed;
 } scpi_t;
+#define SCPI_LINE_ENDING "\r\n"
+#define SCPI_ERROR_QUERY_ERROR (-400)
 typedef size_t (*ScpiTransportWriteFn)(const char *data, size_t len);
 typedef bool (*ScpiFramingGateFn)(bool *pCounted);
 /* spliced from SCPIInterface.c below; declared here as its header does */
@@ -99,6 +107,8 @@ typedef int8_t SOCKET;
  * what is in it when the successor is served is what the successor receives. */
 typedef int SemaphoreHandle_t;
 typedef int BaseType_t;
+typedef uint32_t TickType_t;
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))   /* 1 kHz tick, as configTICK_RATE_HZ */
 #define pdTRUE 1
 #define portMAX_DELAY 0xFFFFFFFFu
 typedef struct { int unused; } CircularBuf_t;
@@ -107,6 +117,7 @@ typedef struct { int unused; } CircularBuf_t;
 #define WIFI_WBUFFER_SIZE 1400
 #define WIFI_TCP_MAX_IN_FLIGHT 2
 #define SOCK_ERR_NO_ERROR 0
+#define SOCK_ERR_BUFFER_FULL (-14)   /* socket.h: what a failed recv() request returns */
 typedef struct {
     volatile SOCKET clientSocket;
     volatile uint32_t connGeneration;
@@ -115,6 +126,7 @@ typedef struct {
     size_t readBufferLength;
     uint8_t readBuffer[WIFI_RBUFFER_SIZE + 1];
     microrl_t console;
+    scpi_t scpiContext;            /* #1713: its error queue is cleared */
     SemaphoreHandle_t wMutex;
     CircularBuf_t wCirbuf;
     bool pendingBufferReset;
@@ -152,6 +164,7 @@ static void arm_preempt(int nth, void (*hook)(void)) {
 #define gpServerData (srv())
 
 #define LOG_E(...) ((void) 0)
+#define LOG_I(...) ((void) 0)
 /* One host thread: a critical section is a no-op here; preemption is modelled
  * by the explicit hooks below, never by interleaving inside one. */
 #define taskENTER_CRITICAL() ((void) 0)
@@ -172,6 +185,10 @@ static bool gMutexHeld;
 static int gDelays, gAborts;
 static int gRetryEntries;            /* SCPI_WriteWithRetry entered */
 static int gRecvArms;
+static void (*gOnRecv)(void);        /* #1733: runs inside the next recv() */
+static void (*gOnRecvEvery)(void);   /* #1733: runs inside every recv() */
+static int16_t gRecvRc;              /* #1733: what the next recv() returns */
+static int gCloses;                  /* #1733: wifi_tcp_server_CloseClientSocket calls */
 /* #1428 r4: the re-arm mailbox's state (file statics in wifi_tcp_server.c,
  * declared here because only the functions are extracted). */
 static volatile bool gRearmPending = false;
@@ -262,6 +279,26 @@ STUB size_t SCPI_FlushPendingDelimiter(scpi_t *c,
     gPendingDelim = false;
     return fn(";", 1);
 }
+/* #1689: the funnel asks how long the owed separator is, to tell a short
+ * separator write from a full one; modelled from the same flag as above. */
+STUB size_t SCPI_PendingDelimiterLen(const scpi_t *c) {
+    (void) c;
+    return gPendingDelim ? 1u : 0u;
+}
+/* #1689: a short write cuts the reply. Nothing here writes short (the ring
+ * accepts everything), so a call is a scaffold failure worth seeing. */
+/* #1689 (PR #1715 option C): the line-end branch asks this; nothing here
+ * sets cut_eol, so it is never reached (test_1003 pins it). */
+STUB bool SCPI_ReplyIssuerLive(const scpi_t *c) { (void) c; return true; }
+static int gReplyCuts;
+STUB bool SCPI_IsLineEndOnly(const char *d, size_t n) { (void) d; (void) n; return false; }
+STUB void SCPI_ReplyCutLoss(scpi_t *c) { (void) c; }
+STUB void SCPI_ReplyCut(scpi_t *c, bool lineOpen, bool lineEndOnly) {
+    (void) lineOpen;
+    (void) lineEndOnly;
+    c->reply_cut = TRUE;
+    gReplyCuts++;
+}
 STUB void SCPI_TrackLineOpen(scpi_t *c, const char *data, size_t len,
                              scpi_bool_t delimiterFlushed) {
     (void) c; (void) data; (void) len; (void) delimiterFlushed;
@@ -274,7 +311,17 @@ STUB void Streaming_ExitGatedCommand(void) { }
 STUB int16_t recv(int8_t sock, void *buf, uint16_t len, uint32_t timeout) {
     (void) sock; (void) buf; (void) len; (void) timeout;
     gRecvArms++;
-    return SOCK_ERR_NO_ERROR;
+    fire(&gOnRecv);
+    if (gOnRecvEvery) gOnRecvEvery();
+    return gRecvRc;
+}
+/* #1733: the close a failed re-arm makes. Production's CloseClientSocket
+ * shuts the socket and clears the slot and buffers; modelled by close_client. */
+static void (*gOnClose)(void);        /* #1733: at each close, before it */
+STUB void wifi_tcp_server_CloseClientSocket(void) {
+    gCloses++;
+    fire(&gOnClose);
+    close_client();
 }
 STUB void microrl_set_echo(microrl_t *c, int echoOn) { c->echoOn = echoOn; }
 static char gLine[64];               /* the line the console is building */
@@ -343,7 +390,18 @@ STUB bool SCPI_DispatchUncounted(const scpi_t *context) {
 }
 STUB bool Streaming_TryEnterGatedCommand(void) { gGatedCalls++; return true; }
 STUB void Streaming_NoteMidStreamRefusal(void) { }
-STUB void SCPI_ErrorPush(scpi_t *context, int err) { (void) context; (void) err; gErrorPushes++; }
+/* #1713: the TCP context's error queue, reduced to its length. */
+static int gQueueLen;
+static int gClears;
+static const scpi_t *gClearedCtx;
+static size_t gClearAtInserted;
+STUB void SCPI_ErrorPush(scpi_t *context, int err) { (void) context; (void) err; gErrorPushes++; gQueueLen++; }
+STUB void SCPI_ErrorClear(scpi_t *c) {
+    gClears++;
+    gClearedCtx = c;
+    gClearAtInserted = gInsertedLen;   /* how much input had reached the console */
+    gQueueLen = 0;
+}
 
 /* SD reply (app_freertos.c) stand-ins */
 typedef enum { SD_CARD_MANAGER_MODE_READ = 2, SD_CARD_MANAGER_MODE_LIST_DIRECTORY = 4 } sd_card_manager_mode_t;
@@ -363,7 +421,8 @@ STUB size_t UsbCdc_WriteToBufferUnless(const char *d, size_t n, bool (*f)(void))
     (void) d; (void) f; return n;
 }
 STUB void vTaskDelay(uint32_t ticks) { (void) ticks; gDelays++; fire(&gOnDelay); }
-STUB uint32_t xTaskGetTickCount(void) { return 1234u; }
+static TickType_t gNow = 1234u;     /* #1733: the cases move the clock */
+STUB uint32_t xTaskGetTickCount(void) { return gNow; }
 
 /* the statics the extracted functions share (wifi_tcp_server.c) */
 static uint32_t gExecGeneration = 0;
@@ -388,12 +447,23 @@ static void reset(void) {
     gTcpCtx.framing_write = gTcpCtx.msg_payload = FALSE;
     gTcpCtx.pending_delimiter = FALSE;
     gTcpCtx.owed_delimiters = 0;
+    gTcpCtx.reply_cut = FALSE;       /* #1689: SCPI_Parse resets it per message */
+    gReplyCuts = 0;
     gServer.client.clientSocket = 1;
     gServer.client.connGeneration = 7;
     gConsoleGeneration = 7;          /* the console already serves generation 7 */
     gExecGeneration = 0;
     gInsertedLen = 0; gInserted[0] = '\0';
     gConsoleInits = gWrites = gRetryEntries = gRecvArms = 0;
+    gRecvRc = SOCK_ERR_NO_ERROR;
+    gCloses = 0;
+    gOnRecv = NULL;
+    gOnRecvEvery = NULL;
+    gOnClose = NULL;
+    gNow = 1234u;
+    gRearmFailures = 0;
+    gRearmRetryGeneration = 0;
+    gRearmFailedAt = 0;
     gRearmPending = false;
     gRearmGeneration = 0;
     gRingLen = 0;
@@ -411,6 +481,9 @@ static void reset(void) {
     gSdReplyFraming = 3u << SD_REPLY_FRAMING_GEN_SHIFT;   /* listing gen 3 */
     gSdReplyFramingClosed = 0u;
     gUncountedCalls = gGatedCalls = gErrorPushes = 0;
+    gQueueLen = gClears = 0;
+    gClearedCtx = NULL;
+    gClearAtInserted = SIZE_MAX;
     gUncountedAnswer = false;
     gOnLine = NULL;
     gTcpCtx.user_context = &gServer.client;
@@ -523,6 +596,190 @@ TEST(a_delivery_waiting_at_service_time_is_not_armed_over) {
     ASSERT_EQ(gRecvArms, 1);
 }
 
+/* #1733: the WINC task's loop, for `ms` milliseconds: it comes back at least
+ * every DAQIFI_WINC_READY_PEND_MS (10 ms) and calls the service each pass. */
+static void winc_task_runs(unsigned ms) {
+    for (unsigned t = 0; t < ms; t += 10u) {
+        gNow += 10u;
+        wifi_tcp_server_ServiceRearm();
+    }
+}
+
+/* #1733: the WiFi module refused the re-arm (a zero grant: no TX buffer at that
+ * moment). The patched recv() cleared the pending flag, so the service tries
+ * again REARM_RETRY_MS later, and keeps the client when that try succeeds. */
+TEST(a_refused_rearm_is_retried_and_its_client_kept) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 0);
+    ASSERT_TRUE(wifi_tcp_server_RearmPending());   /* the idle gate must not pace */
+    gRecvRc = SOCK_ERR_NO_ERROR;
+    winc_task_runs(REARM_RETRY_MS + 10u);
+    ASSERT_EQ(gRecvArms, 2);
+    ASSERT_EQ(gCloses, 0);
+    ASSERT_TRUE(wifi_tcp_server_ConnIsCurrent(7u));
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+    winc_task_runs(1000u);
+    ASSERT_EQ(gRecvArms, 2);                       /* armed: nothing more */
+}
+
+/* #1733 r4: any other recv() failure (SOCK_ERR_INVALID from the patched
+ * recv(): the request may or may not have reached the module, and the
+ * socket's pending flag is still set) is not retried -- a retry would send
+ * nothing and report success, leaving the client deaf. It closes at once. */
+TEST(a_rearm_failure_that_is_not_a_refusal_closes_the_client_at_once) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = -9;                                  /* SOCK_ERR_INVALID */
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 1);
+    ASSERT_TRUE(!wifi_tcp_server_ConnIsCurrent(7u));
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+    gRecvRc = SOCK_ERR_NO_ERROR;
+    winc_task_runs(1000u);
+    ASSERT_EQ(gRecvArms, 1);                       /* never retried */
+}
+
+/* ...and not before the spacing has run. */
+TEST(a_retry_waits_its_spacing) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    wifi_tcp_server_ServiceRearm();
+    winc_task_runs(REARM_RETRY_MS - 10u);
+    ASSERT_EQ(gRecvArms, 1);
+    winc_task_runs(20u);
+    ASSERT_EQ(gRecvArms, 2);
+}
+
+/* REARM_MAX_TRIES refusals in a row close the client, once: it then sees its
+ * connection end and can reconnect (and send STOP). */
+TEST(refusals_up_to_the_bound_close_the_client) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    wifi_tcp_server_ServiceRearm();
+    winc_task_runs(5000u);
+    ASSERT_EQ(gRecvArms, (int)REARM_MAX_TRIES);
+    ASSERT_EQ(gCloses, 1);
+    ASSERT_TRUE(!wifi_tcp_server_ConnIsCurrent(7u));
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+}
+
+/* A success resets the count, so separate brief refusals never add up to a
+ * close. Two runs of REARM_MAX_TRIES - 1 refusals, a success between them. */
+static int gFailRun;
+static void fail_then_succeed(void) {
+    if (--gFailRun == 0) gRecvRc = SOCK_ERR_NO_ERROR;
+}
+TEST(a_success_resets_the_refusal_count) {
+    reset();
+    for (int round = 0; round < 2; ++round) {
+        receive("*ESE 1\r");
+        gRecvRc = SOCK_ERR_BUFFER_FULL;
+        gFailRun = (int)REARM_MAX_TRIES;       /* tries 1..MAX-1 refused, MAX succeeds */
+        gOnRecvEvery = fail_then_succeed;
+        wifi_tcp_server_ServiceRearm();
+        winc_task_runs(3000u);
+        gOnRecvEvery = NULL;
+        ASSERT_EQ(gCloses, 0);
+    }
+    ASSERT_EQ(gRecvArms, 2 * (int)REARM_MAX_TRIES);
+    ASSERT_TRUE(wifi_tcp_server_ConnIsCurrent(7u));
+}
+
+/* The retries alone never reach the zero-grant backstop (wifi_manager.c
+ * MaybeResetWincForZeroGrants: a WINC reset at WINC_ZERO_GRANT_MIN zero grants,
+ * measured against the oldest of snapshots WINC_ZERO_GRANT_SLOT_MS apart, so
+ * over a window of up to WINDOW + SLOT). Every try is refused, for client after
+ * client accepted back to back, and each client's close at the bound counts as
+ * one more zero grant (its shutdown() needs the same TX buffers). No window of
+ * WINDOW + SLOT holds WINC_ZERO_GRANT_MIN of them. */
+static TickType_t gTryAt[512];
+static int gTries;
+static void note_try(void) { if (gTries < 512) gTryAt[gTries++] = gNow; }
+static void note_close(void) { note_try(); gOnClose = note_close; }
+TEST(the_retries_alone_never_reach_the_zero_grant_backstop) {
+    reset();
+    gTries = 0;
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    gOnRecvEvery = note_try;
+    gOnClose = note_close;
+    for (int client = 0; client < 12; ++client) {
+        if (client > 0) {
+            close_and_accept_successor();      /* the next client, at once */
+        }
+        receive("*ESE 1\r");
+        wifi_tcp_server_ServiceRearm();
+        for (int t = 0; t < 1000 && gCloses == client; ++t) {   /* <= 10 s each */
+            gNow += 10u;
+            wifi_tcp_server_ServiceRearm();
+        }
+    }
+    gOnRecvEvery = NULL;
+    gOnClose = NULL;
+    ASSERT_EQ(gCloses, 12);
+    ASSERT_EQ(gTries, 12 * ((int)REARM_MAX_TRIES + 1));
+    int worst = 0;
+    for (int a = 0; a < gTries; ++a) {
+        int n = 0;
+        for (int b = a; b < gTries &&
+             gTryAt[b] - gTryAt[a] < WINC_ZERO_GRANT_WINDOW_MS + WINC_ZERO_GRANT_SLOT_MS; ++b) n++;
+        if (n > worst) worst = n;
+    }
+    printf("  backstop pin: worst %d zero grants in any %u ms (reset at %u)\n",
+           worst, (unsigned)(WINC_ZERO_GRANT_WINDOW_MS + WINC_ZERO_GRANT_SLOT_MS),
+           (unsigned)WINC_ZERO_GRANT_MIN);
+    ASSERT_TRUE(worst < (int)WINC_ZERO_GRANT_MIN);
+}
+
+/* A retry whose connection was closed meanwhile arms nothing and closes
+ * nothing; nor does one for a connection replaced by a new client. */
+TEST(a_retry_for_a_gone_connection_arms_and_closes_nothing) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    wifi_tcp_server_ServiceRearm();
+    close_and_accept_successor();              /* B, which has not asked */
+    winc_task_runs(1000u);
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 0);
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+}
+
+/* A recv() refused because the connection was closed during it (socket -1)
+ * closes nothing more -- not even when it is the try that reaches the bound. */
+static void close_at_the_last_try(void) {
+    if (--gFailRun == 0) close_client();
+}
+TEST(a_rearm_refused_after_its_client_closed_closes_nothing_more) {
+    reset();
+    receive("*ESE 1\r");
+    gRecvRc = SOCK_ERR_BUFFER_FULL;
+    gFailRun = (int)REARM_MAX_TRIES;
+    gOnRecvEvery = close_at_the_last_try;
+    wifi_tcp_server_ServiceRearm();
+    winc_task_runs(3000u);
+    gOnRecvEvery = NULL;
+    ASSERT_EQ(gRecvArms, (int)REARM_MAX_TRIES);
+    ASSERT_EQ(gCloses, 0);
+    ASSERT_TRUE(!wifi_tcp_server_RearmPending());
+}
+
+/* ...and a successful re-arm keeps its client. */
+TEST(a_successful_rearm_keeps_its_client) {
+    reset();
+    receive("*ESE 1\r");
+    wifi_tcp_server_ServiceRearm();
+    ASSERT_EQ(gRecvArms, 1);
+    ASSERT_EQ(gCloses, 0);
+    ASSERT_TRUE(wifi_tcp_server_ConnIsCurrent(7u));
+}
+
 /* No request, no arm: the service is not a second, unconditional re-arm. */
 TEST(no_request_no_arm) {
     reset();
@@ -633,6 +890,46 @@ TEST(a_clean_line_boundary_still_forgets_the_closed_clients_history) {
     ASSERT_EQ(gServer.client.console.echoOn, -1);   /* the setting survives */
     /* ...and ONLY the history: no full reset, so B's echo is byte-identical */
     ASSERT_EQ(gConsoleInits, 0);
+}
+
+/* (e, #1713) a new connection starts with an empty SCPI error queue: what
+ * the closed client left there is nobody's to read. The TCP context's own
+ * queue -- USB has its own and this path never touches it. */
+TEST(a_new_connection_starts_with_an_empty_error_queue) {
+    reset();
+    receive("*ESE 1\r");                    /* generation 7 */
+    gQueueLen = 1;                           /* ...left an error queued */
+    close_and_accept_successor();            /* generation 8 */
+    receive("*ESE?\r");
+    ASSERT_EQ(gClears, 1);
+    ASSERT_TRUE(gClearedCtx == &gServer.client.scpiContext);
+    ASSERT_EQ(gQueueLen, 0);
+}
+
+/* ...cleared before the new client's first command runs, so an error that
+ * command raises is kept. */
+static void push_a_command_error(void) {
+    SCPI_ErrorPush(&gServer.client.scpiContext, -113);
+}
+TEST(the_clear_runs_before_the_new_clients_first_command) {
+    reset();
+    receive("*ESE 1\r");
+    const size_t before = gInsertedLen;
+    gQueueLen = 1;
+    close_and_accept_successor();
+    gOnLine = push_a_command_error;          /* B's first command fails */
+    receive("NOSUCH\r");
+    ASSERT_EQ(gClearAtInserted, before);     /* none of B's bytes yet */
+    ASSERT_EQ(gQueueLen, 1);                 /* B's own error survives */
+}
+
+TEST(a_live_client_keeps_its_error_queue) {
+    reset();
+    receive("*ESE 1\r");
+    gQueueLen = 1;
+    receive("*ESE?\r");                     /* same connection */
+    ASSERT_EQ(gClears, 0);
+    ASSERT_EQ(gQueueLen, 1);
 }
 
 TEST(a_live_client_keeps_its_own_history) {
@@ -847,6 +1144,15 @@ int main(void) {
     RUN(a_request_for_a_closed_connection_arms_nothing);
     RUN(no_request_no_arm);
     RUN(a_delivery_waiting_at_service_time_is_not_armed_over);
+    RUN(a_refused_rearm_is_retried_and_its_client_kept);
+    RUN(a_retry_waits_its_spacing);
+    RUN(refusals_up_to_the_bound_close_the_client);
+    RUN(a_rearm_failure_that_is_not_a_refusal_closes_the_client_at_once);
+    RUN(a_success_resets_the_refusal_count);
+    RUN(the_retries_alone_never_reach_the_zero_grant_backstop);
+    RUN(a_retry_for_a_gone_connection_arms_and_closes_nothing);
+    RUN(a_rearm_refused_after_its_client_closed_closes_nothing_more);
+    RUN(a_successful_rearm_keeps_its_client);
     RUN(no_reply_or_echo_reaches_the_successor_of_a_closed_issuer);
     RUN(a_reply_whose_issuer_closes_inside_the_write_reaches_nobody);
     RUN(a_pending_delimiter_whose_issuer_closes_inside_the_flush_reaches_nobody);
@@ -856,6 +1162,9 @@ int main(void) {
     RUN(a_live_issuer_gets_its_reply);
     RUN(a_partial_line_from_a_closed_client_is_discarded_for_the_next);
     RUN(a_clean_line_boundary_still_forgets_the_closed_clients_history);
+    RUN(a_new_connection_starts_with_an_empty_error_queue);
+    RUN(the_clear_runs_before_the_new_clients_first_command);
+    RUN(a_live_client_keeps_its_error_queue);
     RUN(a_live_client_keeps_its_own_history);
     RUN(a_tcp_command_whose_issuer_is_gone_runs_as_on_main);
     RUN(a_tcp_command_from_a_live_issuer_is_dispatched);

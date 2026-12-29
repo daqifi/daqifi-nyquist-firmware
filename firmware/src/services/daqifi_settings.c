@@ -484,12 +484,9 @@ bool daqifi_settings_LoadFromNvm(DaqifiSettingsType type, DaqifiSettings* settin
     bool valid = padZero && (storedCrc == crc);
 
     if (!valid) {
-        uint8_t hash[CRYPT_MD5_DIGEST_SIZE];
-        CRYPT_MD5_CTX md5Ctx;
-        CRYPT_MD5_Initialize(&md5Ctx);
-        CRYPT_MD5_DataAdd(&md5Ctx, (const uint8_t*) &(tmpSettings.settings), dataSize);
-        CRYPT_MD5_Finalize(&md5Ctx, hash);
-        valid = (memcmp(hash, tmpSettings.checksum, CRYPT_MD5_DIGEST_SIZE) == 0);
+        uint8_t hash[MD5_DIGEST_SIZE];
+        MD5_Compute(&(tmpSettings.settings), dataSize, hash);
+        valid = (memcmp(hash, tmpSettings.checksum, MD5_DIGEST_SIZE) == 0);
     }
 
     if (!valid) {

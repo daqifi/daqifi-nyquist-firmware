@@ -361,6 +361,10 @@ _Static_assert(STREAMING_SD_CIRCULAR_MIN >= SD_READ_ALIGNMENT_SIZE,
  * cycles plus an init. */
 #define SD_REMOUNT_AFTER_ERROR_WAIT_MS  3000U
 #define SD_SECTOR_SIZE_BYTES        512U    // FAT sector size (must match ffconf.h FF_MIN_SS/FF_MAX_SS)
+/* #1621: ring high-water and drain-wait instrumentation (defined with the write metrics). */
+static void sd_NoteRingLevel(uint32_t used, uint32_t size);
+static void sd_NoteRingDrained(bool record);
+static uint32_t sd_RingSyncEpoch(void);
 #define SD_FORMAT_ALIGN_MIN_BYTES   (1024ULL * 1024ULL * 1024ULL)  // #1359: 4 MiB data alignment only on cards >= 1 GiB
 #define SD_DEBUG_TIMEOUT_MS         60000U  // 60 seconds - filesystem operations
 #define SD_DEBUG_MUTEX_TIMEOUT_MS   30000U  // 30 seconds - mutex acquisition
@@ -444,6 +448,21 @@ static volatile bool gUsbReplyAbandoned = false;
  * PIC32MZ; volatile is here because the two contexts differ, not to imply
  * read-modify-write safety. */
 static volatile bool gSdRotating = false;
+
+/* #1629 review: an OPEN_FILE pass is running on the SD task. That pass reads
+ * the settings' name, fileIsDefault and overwriteExisting while it builds and
+ * opens the file, and it can be preempted by a teardown (USB SCPI, pri 7,
+ * over the SD task, pri 5) that writes DEINIT with no file open yet -- the
+ * very state SD:FILE accepts as "settling". So SD:FILE also refuses while
+ * this is set. Set at the case's entry, under a critical section that
+ * re-checks the state (a DEINIT written between the dispatch and the set
+ * ends the pass instead); cleared as ProcessState returns -- the switch is its
+ * last statement and no case returns, so every exit of the pass drops it, and
+ * nothing after that reads the name. The flag is up for exactly the stretch a
+ * preempting teardown can land in, and never across a park (SUSPENDED or
+ * WAIT_POWER_UP) that skips ProcessState. Single writer (the SD task); read
+ * inside sd_card_manager_NameStageBusy's critical section. */
+static volatile bool gSdOpenFilePass = false;
 
 /* #1336: how the most recent SESSION ended, for SD:BENCHmark? to report how
  * many files its run produced. gSdSessionEndCounter is the part counter the
@@ -824,7 +843,10 @@ typedef struct {
     SYS_FS_HANDLE fileHandle;
 
     bool sdCardWritePending;
-    uint16_t sdCardWriteBufferOffset;
+    /* #1631: 32-bit. The write buffer it indexes is up to ~124 KB in the
+     * SD-only auto layout, so a partial write past 64 KB would wrap a 16-bit
+     * offset and re-send from the wrong place. */
+    uint32_t sdCardWriteBufferOffset;
     uint32_t totalBytesFlushPending;
     uint64_t lastFlushMillis;
     bool discMounted;
@@ -1416,9 +1438,11 @@ static void sd_get_read_tagged(TaskHandle_t task, UBaseType_t prio,
  * for (#599's replyGeneration; 0 and meaningless for USB). A client that
  * disconnects before its next command leaves its slot loaded, and disconnect
  * clears nothing that would help: wifi_tcp_server_CloseClientSocket() resets
- * buffers only -- it does not bump the generation, does not reset
- * client->scpiContext, and does not clear the SCPI error queue (microrl_init /
- * CreateSCPIContext run once, behind isInitDone). So without the generation
+ * buffers only -- it does not bump the generation and does not reset
+ * client->scpiContext (microrl_init / CreateSCPIContext run once, behind
+ * isInitDone). The SCPI error queue is cleared when the next connection's
+ * first chunk arrives (#1713), but this slot is not in that queue, and the
+ * drain runs at that chunk's first command, after the clear. So without the generation
  * the NEXT client to take the single TCP slot drains the previous client's
  * error on its first command. This is the same invariant, by the same
  * mechanism, that sd_card_manager_DataReadyCB already applies to the streamed
@@ -3047,6 +3071,7 @@ static void sd_AbandonRotationWindow(const char* why) {
     gSdRotating = false;
     size_t buffered = CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf);
     CircularBuf_Reset(&gSDCardData.wCirbuf);
+    sd_NoteRingDrained(false);   /* #1621 */
     xSemaphoreGive(gSDCardData.wMutex);
     if (buffered > 0u) {
         Streaming_ReportSdDiscard(buffered);
@@ -5396,6 +5421,7 @@ void sd_card_manager_ProcessState() {
                              * loses the tail of the file outright. */
                             CircularBuf_ProcessBytes(&gSDCardData.wCirbuf, NULL,
                                 gSDCardData.writeBufferSize, &writeLen);
+                            sd_NoteRingDrained(true);   /* #1621 */
                             gSDCardData.totalBytesFlushPending += gSDCardData.writeBufferLength;
                             xSemaphoreGive(gSDCardData.wMutex);
 
@@ -5469,6 +5495,7 @@ void sd_card_manager_ProcessState() {
                     SD_TakeMutexDebug(gSDCardData.wMutex, "unmount_strand");
                     size_t unmountStranded = CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf);
                     CircularBuf_Reset(&gSDCardData.wCirbuf);
+                    sd_NoteRingDrained(false);   /* #1621 */
                     /* #915: THE PENDING CHUNK COUNTS TOO, and the count above
                      * cannot see it -- CircularBuf_ProcessBytes already handed
                      * that chunk out, so the ring no longer holds it. The two
@@ -6035,6 +6062,16 @@ void sd_card_manager_ProcessState() {
             break;
 
         case SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE:
+            /* #1629 review: mark the pass, unless a teardown already moved the
+             * state on since the dispatch above (then the next pass handles
+             * it, as if it had landed before the dispatch). */
+            taskENTER_CRITICAL();
+            gSdOpenFilePass = (gSDCardData.currentProcessState ==
+                               SD_CARD_MANAGER_PROCESS_STATE_OPEN_FILE);
+            taskEXIT_CRITICAL();
+            if (!gSdOpenFilePass) {
+                break;
+            }
             memset(gSDCardData.filePath, 0, sizeof (gSDCardData.filePath));
             LOG_D("[SD] Opening file, mode=%d\r\n", gpSDCardSettings->mode);
             /* ⛔ #1124 r9: REFUSE A NAME THAT IS NOT A FILE NAME, AT USE.
@@ -6918,6 +6955,7 @@ void sd_card_manager_ProcessState() {
                      * state the streaming task reads. */
                     SD_TakeMutexDebug(gSDCardData.wMutex, "open_file_clear_buffer");
                     CircularBuf_Reset(&gSDCardData.wCirbuf);
+                    sd_NoteRingDrained(false);   /* #1621 */
                     xSemaphoreGive(gSDCardData.wMutex);
                 }
 
@@ -7689,6 +7727,7 @@ void sd_card_manager_ProcessState() {
                     }
                     gSDCardData.sdCardWritePending = 1;
                     CircularBuf_ProcessBytes(&gSDCardData.wCirbuf, NULL, maxExtract, &writeLen);
+                    sd_NoteRingDrained(true);   /* #1621 */
                     gSDCardData.totalBytesFlushPending += gSDCardData.writeBufferLength;
                     xSemaphoreGive(gSDCardData.wMutex);
                     chunksProcessed++;
@@ -7877,6 +7916,7 @@ void sd_card_manager_ProcessState() {
                                     : gSDCardData.writeBufferSize;
                             CircularBuf_ProcessBytes(&gSDCardData.wCirbuf, NULL,
                                 extractLen, &writeLen);
+                            sd_NoteRingDrained(true);   /* #1621 */
                             gSDCardData.totalBytesFlushPending += gSDCardData.writeBufferLength;
                             /* Advance by what was actually EXTRACTED, not by
                              * what the write below reports -- a partial write is
@@ -8094,6 +8134,7 @@ void sd_card_manager_ProcessState() {
                     SD_TakeMutexDebug(gSDCardData.wMutex, "split_limit_strand");
                     size_t splitStranded = CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf);
                     CircularBuf_Reset(&gSDCardData.wCirbuf);
+                    sd_NoteRingDrained(false);   /* #1621 */
                     xSemaphoreGive(gSDCardData.wMutex);
                     if (splitStranded > 0u) {
                         Streaming_ReportSdDiscard(splitStranded);
@@ -8391,8 +8432,21 @@ void sd_card_manager_ProcessState() {
 
             /* #799: the operand directory when one was given, else the working
              * directory. The operand is NOT copied into the working directory
-             * -- see sd_ListDirTarget(). */
-            const char* listTarget = sd_ListDirTarget(gpSDCardSettings);
+             * -- see sd_ListDirTarget().
+             *
+             * #1629 final gate r2: COPIED here, under a critical section, as
+             * CREATE_DIRECTORY does, and the copy is what FatFs and the walk
+             * see. sd_ListDirTarget() points INTO the live settings, and
+             * SD:DIRectory is accepted once a teardown (SD:ENAble from the
+             * other transport) has written DEINIT -- which can land while this
+             * pass is inside SYS_FS_DirOpen, so the walk root would be built
+             * from the new name after opening the old one. */
+            char listTarget[SD_CARD_MANAGER_CONF_DIR_NAME_LEN_MAX + 1];
+            taskENTER_CRITICAL();
+            (void)strncpy(listTarget, sd_ListDirTarget(gpSDCardSettings),
+                          sizeof(listTarget) - 1u);
+            listTarget[sizeof(listTarget) - 1u] = '\0';
+            taskEXIT_CRITICAL();
             LOG_D("[SD] Listing directory: '%s'\r\n", listTarget);
 
             // List files in chunks using static callback
@@ -8760,6 +8814,11 @@ void sd_card_manager_ProcessState() {
         default:
             break;
     }
+    /* #1629 review: the pass is over, so nothing reads the staged name now.
+     * Cleared here, not at the next pass's start: an OPEN_FILE exit to IDLE
+     * followed by a park would otherwise hold SD:FILE refused until resume.
+     * Keep this the last statement -- a return added above would skip it. */
+    gSdOpenFilePass = false;
 }
 
 void sd_card_manager_SetWriteBuffer(uint8_t* buf, uint32_t size) {
@@ -8819,6 +8878,7 @@ void sd_card_manager_SetCircularBuffer(uint8_t* buf, uint32_t size) {
     gSdSharedBufferSize = size;
     CircularBuf_InitExternal(&gSDCardData.wCirbuf, CircularBufferToSDWrite,
                              gSdSharedBuffer, gSdSharedBufferSize);
+    sd_NoteRingDrained(false);   /* #1621: a new, empty ring */
     xSemaphoreGive(gSDCardData.wMutex);
 }
 
@@ -8872,11 +8932,16 @@ size_t sd_card_manager_WriteToBuffer(const char* pData, size_t len) {
         return 0;
     }
     if (CircularBuf_NumBytesFree(&gSDCardData.wCirbuf) < len) {
+        /* #1621: a refused add is the ring at its fullest. */
+        sd_NoteRingLevel((uint32_t)CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf),
+                         gSDCardData.wCirbuf.buf_size);
         xSemaphoreGive(gSDCardData.wMutex);
         return 0;
     }
     size_t bytesAdded = CircularBuf_AddBytes(&gSDCardData.wCirbuf, (uint8_t*)pData, len);
     gSdAcceptedBytes += (uint32_t)bytesAdded;   /* #1336: under wMutex */
+    sd_NoteRingLevel((uint32_t)CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf),
+                     gSDCardData.wCirbuf.buf_size);   /* #1621 */
     xSemaphoreGive(gSDCardData.wMutex);
     return bytesAdded;
 }
@@ -9906,6 +9971,51 @@ void sd_card_manager_OpTicketCancel(sd_card_manager_op_ticket_t ticket,
     }
 }
 
+/* #1629: may SD:FILE (or SD:DIRectory) stage the logging target now? Pure, so
+ * the host check compiles it.
+ *
+ * On a powered board SD:ENAble (either value) passes the manager through
+ * DEINIT and UNMOUNT_DISK on its way back to INIT (sd_ArmNeedsDeinit), and
+ * IsBusy() counts both as busy. So an SD:FILE
+ * sent straight after SD:ENAble 1 was refused, and the recording went to the
+ * name staged before. Staging a name rewrites the settings' `file`,
+ * `fileIsDefault` and `overwriteExisting`, which the SD task reads in OPEN_FILE
+ * and through a session's open file. So those two settling states are
+ * accepted only with no mode set, no file of a session open, and no OPEN_FILE
+ * pass running (`sessionFileOpen` carries the last two): a teardown can write
+ * DEINIT while a preempted OPEN_FILE pass is still building its name (#1629
+ * review). A recording that is still closing and every other busy state are
+ * still refused, as before. */
+static bool sd_NameStageBusy(sd_card_manager_mode_t mode,
+                             sd_card_manager_processState_t state,
+                             bool sessionFileOpen) {
+    if (mode != SD_CARD_MANAGER_MODE_NONE || sessionFileOpen) {
+        return true;
+    }
+    switch (state) {
+        case SD_CARD_MANAGER_PROCESS_STATE_IDLE:
+        case SD_CARD_MANAGER_PROCESS_STATE_INIT:
+        case SD_CARD_MANAGER_PROCESS_STATE_DEINIT:
+        case SD_CARD_MANAGER_PROCESS_STATE_UNMOUNT_DISK:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool sd_card_manager_NameStageBusy(void) {
+    bool busy;
+    taskENTER_CRITICAL();
+    busy = gSdScpiClaim || (gpSDCardSettings == NULL) ||
+           sd_NameStageBusy(gpSDCardSettings->mode,
+                            gSDCardData.currentProcessState,
+                            gSDCardData.fileHandle != SYS_FS_HANDLE_INVALID ||
+                            gSDCardData.manifestHandle != SYS_FS_HANDLE_INVALID ||
+                            gSdOpenFilePass);
+    taskEXIT_CRITICAL();
+    return busy;
+}
+
 bool sd_card_manager_IsBusy(void) {
     if (gSdScpiClaim) {
         return true;          /* #829: reserved by a SCPI handler, not yet armed */
@@ -10150,6 +10260,100 @@ size_t sd_card_manager_GetWriteBuffFreeSize() {
 // --- SD Write Metrics ---
 static sd_card_write_metrics_t gSdWriteMetrics = {0};
 
+/* #1621: when the ring first held a full sector with no drain since. Written
+ * only under wMutex (producer add, consumer extract, swap, and the adoption of
+ * a metrics reset in sd_RingSyncEpoch). */
+static bool gSdRingSectorWaiting = false;
+static TickType_t gSdRingSectorSince = 0;
+
+/* #1621 (fw#1643 r1): the metrics reset takes no mutex, because STATS:CLEar
+ * runs mid-stream and the #1353 gate forbids it to block there. It bumps
+ * gSdRingEpoch and stamps gSdRingResetTick together, in one critical section.
+ * The note functions still run under wMutex: each first adopts a new epoch
+ * (sd_RingSyncEpoch restarts the stamp from the reset), and stores a new max
+ * only if the epoch is still the one its reading began in. So nothing
+ * measured before a reset is recorded after it. volatile: read outside a
+ * critical section, and the compiler must not move that read. */
+static volatile uint32_t gSdRingEpoch = 0u;
+static TickType_t gSdRingResetTick = 0;
+static uint32_t gSdRingSeenEpoch = 0u;   /* under wMutex */
+/* fw#1643: set by SD:BENCHmark, cleared only by the next reset (a session arm
+ * or STATS:CLEar). The bench writes and drains this ring like a stream but is
+ * not one, and the SD task can still be draining bench data after the bench
+ * returns (its 5 s idle wait timed out, or it stalled), so no time-bracketed
+ * resume is safe: nothing is stored until something that IS a session resets.
+ * Changed only with an epoch bump in the same critical section, so a reading
+ * that began before the change is discarded too. */
+static volatile bool gSdRingPaused = false;
+
+/* Under wMutex: adopt a reset made since this side last looked. A reset does
+ * not change the ring, so gSdRingSectorWaiting stays as the last add or drain
+ * left it -- it must NOT be re-derived from the level here, because the
+ * consumer calls this after its extraction and would see the drained level.
+ * Only the stamp moves: a sector waiting since before the reset waits from
+ * the reset. A stamp already after the reset (a note that raced it) is kept.
+ * Returns the epoch the caller's reading belongs to. */
+static uint32_t sd_RingSyncEpoch(void) {
+    taskENTER_CRITICAL();
+    uint32_t epoch = gSdRingEpoch;
+    TickType_t resetTick = gSdRingResetTick;
+    taskEXIT_CRITICAL();
+    if (epoch != gSdRingSeenEpoch) {
+        gSdRingSeenEpoch = epoch;
+        /* Wrap-safe "stamp is before the reset". */
+        if (gSdRingSectorWaiting && ((int32_t)(gSdRingSectorSince - resetTick) < 0)) {
+            gSdRingSectorSince = resetTick;
+        }
+    }
+    return epoch;
+}
+
+/* Producer, under wMutex: the ring now holds `used` of `size` bytes. */
+static void sd_NoteRingLevel(uint32_t used, uint32_t size) {
+    const uint32_t epoch = sd_RingSyncEpoch();
+    if (!gSdRingSectorWaiting && used >= SD_SECTOR_SIZE_BYTES) {
+        gSdRingSectorWaiting = true;
+        gSdRingSectorSince = xTaskGetTickCount();
+    }
+    /* Aligned 32-bit read; the critical section is taken only for a new max. */
+    if (used > gSdWriteMetrics.ringFillMaxBytes) {
+        taskENTER_CRITICAL();
+        if ((epoch == gSdRingEpoch) && !gSdRingPaused
+                && (used > gSdWriteMetrics.ringFillMaxBytes)) {
+            gSdWriteMetrics.ringFillMaxBytes = used;
+            gSdWriteMetrics.ringMinFreeBytes = (size > used) ? (size - used) : 0u;
+        }
+        taskEXIT_CRITICAL();
+    }
+}
+
+/* Consumer, under wMutex, after an extraction (record=true) or a reset/swap
+ * (record=false: discarding is not draining, so it ends the wait unmeasured).
+ * What it records is the longest GAP BETWEEN DRAINS while at least a sector
+ * was buffered: after each drain the stamp restarts for what is left, so a
+ * backlog larger than one extraction is reported as its longest single gap,
+ * not as the total time its newest bytes waited. */
+static void sd_NoteRingDrained(bool record) {
+    const uint32_t epoch = sd_RingSyncEpoch();
+    /* After the sync, so `now` is never before the reset tick it adopted. */
+    TickType_t now = xTaskGetTickCount();
+    if (record && gSdRingSectorWaiting) {
+        uint32_t waitedMs = (uint32_t)pdTICKS_TO_MS(now - gSdRingSectorSince);
+        if (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs) {
+            taskENTER_CRITICAL();
+            if ((epoch == gSdRingEpoch) && !gSdRingPaused
+                    && (waitedMs > gSdWriteMetrics.ringDrainWaitMaxMs)) {
+                gSdWriteMetrics.ringDrainWaitMaxMs = waitedMs;
+            }
+            taskEXIT_CRITICAL();
+        }
+    }
+    /* What is left waits from now. */
+    gSdRingSectorWaiting =
+        (CircularBuf_NumBytesAvailable(&gSDCardData.wCirbuf) >= SD_SECTOR_SIZE_BYTES);
+    gSdRingSectorSince = now;
+}
+
 void sd_card_manager_TrackWrite(uint32_t sectors, bool success, uint32_t elapsedMs, bool alignedCopy) {
     taskENTER_CRITICAL();
     gSdWriteMetrics.writeCallCount++;
@@ -10176,6 +10380,32 @@ void sd_card_manager_GetWriteMetricsSnapshot(sd_card_write_metrics_t* out) {
 void sd_card_manager_ResetWriteMetrics(void) {
     taskENTER_CRITICAL();
     memset(&gSdWriteMetrics, 0, sizeof(gSdWriteMetrics));
+    taskEXIT_CRITICAL();
+}
+
+void sd_card_manager_ResetRingMetrics(void) {
+    /* #1621 (fw#1643 r1): a critical section only, no mutex -- STATS:CLEar
+     * calls this mid-stream (tools/lint/scpi_stream_gate.py EXEMPT re-checks
+     * the body). The stamp restarts lazily: the next producer add or consumer
+     * drain adopts the new epoch under wMutex and counts a gap in progress
+     * from gSdRingResetTick (sd_RingSyncEpoch). */
+    taskENTER_CRITICAL();
+    gSdWriteMetrics.ringFillMaxBytes = 0u;
+    gSdWriteMetrics.ringMinFreeBytes = 0u;
+    gSdWriteMetrics.ringDrainWaitMaxMs = 0u;
+    gSdRingResetTick = xTaskGetTickCount();
+    gSdRingPaused = false;   /* fw#1643: a reset ends a benchmark's pause */
+    gSdRingEpoch++;
+    taskEXIT_CRITICAL();
+}
+
+void sd_card_manager_PauseRingMetrics(void) {
+    /* fw#1643: SD:BENCHmark calls this once it owns the run, and nothing in
+     * the benchmark undoes it (see gSdRingPaused). A critical section only;
+     * the epoch bump discards a reading begun before the pause. */
+    taskENTER_CRITICAL();
+    gSdRingPaused = true;
+    gSdRingEpoch++;
     taskEXIT_CRITICAL();
 }
 

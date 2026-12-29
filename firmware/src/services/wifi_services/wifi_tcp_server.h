@@ -504,6 +504,10 @@ bool wifi_tcp_server_RearmPending(void);
  * if `generation` is still current. Called ONLY from the WINC task loop
  * (lWDRV_WINC_Tasks, after WDRV_WINC_Tasks) -- with the accept-path arm in
  * SocketEventCallback, the only callers of recv() on the client socket.
+ * #1733: a refused recv() (SOCK_ERR_BUFFER_FULL) is tried again every
+ * REARM_RETRY_MS while the client is current; REARM_MAX_TRIES refusals in a
+ * row close it, and any success or fresh request resets the count. Any other
+ * failure closes the client at once.
  */
 void wifi_tcp_server_ServiceRearm(void);
 
@@ -552,6 +556,22 @@ void wifi_tcp_server_BeginWriteBufferSwap(void);
  * @param size Buffer size in bytes
  */
 void wifi_tcp_server_SetWriteBuffer(uint8_t* buf, uint32_t size);
+
+/**
+ * #1727: the TCP write ring's current region (base, and its size in *pSize),
+ * for the evacuation before the coherent pool is reset and for
+ * SYSTem:MEMory:FREE?.  NULL, size 0, before the server is initialized.
+ */
+const uint8_t* wifi_tcp_server_WriteBufferRegion(uint32_t* pSize);
+
+/**
+ * #1727: the TCP write ring's capacity in bytes, lock-free, for the streaming
+ * hot path. Not the streaming pool's WiFi slice: the WiFi-only text layout
+ * keeps the ring in the coherent pool and leaves that slice at 1,400 B.
+ * Before the server is initialized it is that slice, the ring Initialize
+ * will install, never 0.
+ */
+uint32_t wifi_tcp_server_WriteBufferSize(void);
 
 /**
  * True when a TCP client is currently connected (socket open).

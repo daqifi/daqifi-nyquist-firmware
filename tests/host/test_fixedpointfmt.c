@@ -2,8 +2,10 @@
  * test_fixedpointfmt.c — host differential test for Util/FixedPointFmt.h (#250)
  *
  * The formatter replaces snprintf("%.*f") on the CSV streaming hot path, so
- * the ONLY acceptable standard is byte-identical output. This test therefore
- * compares against snprintf itself rather than against hand-written expected
+ * the ONLY acceptable standard is byte-identical output against a correctly
+ * rounded snprintf -- the HOST's (glibc). XC32's snprintf rounds exact ties
+ * toward zero and is deliberately not matched there (#1748, FixedPointFmt.h
+ * header note). This test therefore compares against snprintf itself rather than against hand-written expected
  * strings: an expectation table would encode my belief about printf, which is
  * exactly the thing in question.
  *
@@ -225,6 +227,99 @@ static int edges(void)
 }
 
 /* ---------------------------------------------------------------------------
+ * 2b. Precision 10 by name (#1748). At p=10 the fraction reaches 10^10, past
+ * 32 bits; rendering it through the 32-bit loop printed -2.5 as
+ * "-2.0705032704". Each value below must take the FAST path (so a fallback
+ * cannot pass it vacuously) and print exactly the literal. The rest are the
+ * largest magnitudes a board prints: NQ1's widest scale at code 4095, and
+ * NQ3's 24 V span at both ends of the 18-bit range.
+ * ------------------------------------------------------------------------- */
+static int p10_named(void)
+{
+    static const struct { double v; const char *want; } kCases[] = {
+        { -2.5,                 "-2.5000000000" },
+        { 4095.0 * 24.0 / 4096.0,   "23.9941406250" },
+        { -131072.0 * 24.0 / 262144.0, "-12.0000000000" },
+        { 131071.0 * 24.0 / 262144.0,  "11.9999084473" },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+        char buf[64];
+        if (!fixedfmt_can_format(kCases[i].v, 10u)) {
+            printf("  FAIL p=10 %.17g not on the fast path\n", kCases[i].v);
+            bad++;
+            continue;
+        }
+        char *end = fixedfmt_to_str(kCases[i].v, 10u, buf, sizeof(buf) - 1u);
+        if (end == NULL) {
+            printf("  FAIL p=10 %.17g returned NULL\n", kCases[i].v);
+            bad++;
+            continue;
+        }
+        *end = '\0';
+        if (strcmp(buf, kCases[i].want) != 0) {
+            printf("  FAIL p=10 %.17g -> \"%s\", want \"%s\"\n",
+                   kCases[i].v, buf, kCases[i].want);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* ---------------------------------------------------------------------------
+ * 2c. Exact ties take the fast path (#1748). An uncalibrated NQ1 value is an
+ * exact dyadic, so v * 10^p is exact and a tie in it is a TRUE tie: printf
+ * rounds it half-to-even and so does the fast path. Each case must be
+ * ACCEPTED (a deferral would pass the literal vacuously through snprintf) and
+ * print exactly the literal; both parities, both signs. The last case is a
+ * near-tie whose product is NOT exact (0.28359374999999998 * 10^7 rounds onto
+ * ...37.5): it must still be deferred.
+ * ------------------------------------------------------------------------- */
+static int exact_ties(void)
+{
+    static const struct { double v; unsigned p; const char *want; } kTies[] = {
+        { 0.15625,         4u,  "0.1562" },        /* raw 128 at 5 V/4096, even  */
+        { 0.46875,         4u,  "0.4688" },        /* raw 384, odd -> up         */
+        { -0.15625,        4u,  "-0.1562" },
+        { 0.00244140625,   10u, "0.0024414062" },  /* 10 V/4096 code 1, even     */
+        { 0.00732421875,   10u, "0.0073242188" },  /* code 3, odd -> up          */
+        { -0.00732421875,  10u, "-0.0073242188" },
+        { 23.994140625,    8u,  "23.99414062" },   /* 24 V/4096 code 4095, p=8   */
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(kTies) / sizeof(kTies[0]); i++) {
+        char buf[64];
+        if (!fixedfmt_can_format(kTies[i].v, kTies[i].p)) {
+            printf("  FAIL exact tie %.17g p=%u deferred\n", kTies[i].v, kTies[i].p);
+            bad++;
+            continue;
+        }
+        char *end = fixedfmt_to_str(kTies[i].v, kTies[i].p, buf, sizeof(buf) - 1u);
+        if (end == NULL) { printf("  FAIL exact tie %.17g NULL\n", kTies[i].v); bad++; continue; }
+        *end = '\0';
+        if (strcmp(buf, kTies[i].want) != 0) {
+            printf("  FAIL exact tie %.17g p=%u -> \"%s\", want \"%s\"\n",
+                   kTies[i].v, kTies[i].p, buf, kTies[i].want);
+            bad++;
+        }
+    }
+    if (fixedfmt_can_format(0.28359374999999998, 7u)) {
+        printf("  FAIL inexact near-tie 0.28359374999999998 p=7 accepted\n");
+        bad++;
+    }
+    /* The exactness table: entry p is floor(2^53 / 5^p). */
+    for (unsigned p = 0u; p <= FIXEDFMT_MAX_PRECISION; p++) {
+        uint64_t five = 1u;
+        for (unsigned k = 0u; k < p; k++) five *= 5u;
+        if (kFixedFmtExactOddMax[p] != (1ull << 53) / five) {
+            printf("  FAIL kFixedFmtExactOddMax[%u]\n", p);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* ---------------------------------------------------------------------------
  * 3. Guard behaviour — the caller depends on these to know when to fall back.
  * ------------------------------------------------------------------------- */
 static int guards(void)
@@ -243,6 +338,15 @@ static int guards(void)
     if (fixedfmt_can_format(INFINITY, 4u)) { printf("  FAIL inf accepted\n"); bad++; }
     if (fixedfmt_can_format(FIXEDFMT_MAX_ABS * 2.0, 4u)) {
         printf("  FAIL huge accepted\n"); bad++;
+    }
+    /* #1748: a value too large for the integer path is REFUSED at every
+     * precision, p=10 included, so the encoder falls back to snprintf for it
+     * rather than truncating. */
+    if (fixedfmt_can_format(FIXEDFMT_MAX_ABS, 10u)) {
+        printf("  FAIL MAX_ABS accepted at p=10\n"); bad++;
+    }
+    if (fixedfmt_can_format(-FIXEDFMT_MAX_ABS * 2.0, 10u)) {
+        printf("  FAIL -huge accepted at p=10\n"); bad++;
     }
 
     /* Too-small buffer must fail cleanly rather than writing a partial row.
@@ -272,6 +376,12 @@ int main(void)
 
     printf("  adversarial edges...\n");
     failures += edges();
+
+    printf("  precision 10 by name (#1748)...\n");
+    failures += p10_named();
+
+    printf("  exact ties on the fast path (#1748)...\n");
+    failures += exact_ties();
 
     printf("  exhaustive NQ1 (4096 codes x 4 scales x %u precisions)...\n",
            FIXEDFMT_MAX_PRECISION);

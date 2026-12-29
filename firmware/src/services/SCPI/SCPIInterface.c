@@ -35,6 +35,7 @@
 #include "Util/CrashRecord.h"
 #include "state/data/BoardData.h"
 #include "state/board/BoardConfig.h"
+#include "version.h"   /* #1767: DAQIFI_BUILD_KIND_STR */
 #include "services/daqifi_settings.h"
 #include "Util/CRC32.h"
 #include "Util/DoubleFmt.h"   /* #1364: CapJsonDouble renders through it */
@@ -849,6 +850,28 @@ static scpi_result_t SCPI_SysInfoGet(scpi_t * context) {
 }
 
 
+/* #1689 (PR #1715 audit r1, finding 0): what a callback returns when its
+ * reply may have come back short. A short reply is an error (SCPI_RES_ERR, and
+ * libscpi queues -200) -- unless it is the #1689 cut, which has already queued
+ * its one -400 for the message, or, for a TCP client that has left, has
+ * deliberately queued nothing (SCPI_ReplyCut). Used by every callback that
+ * turns a short write into an error: SYST:LOG?, SYSTem:INFo? text, HELP,
+ * SYST:LOG:CMDH? and both SYST:LOG:LEV writers.
+ *
+ * PR #1715 audit r5: an incomplete reply after a cut is a LOSS. The callback
+ * abandons the rest of its reply, so a -400 still only owed (the cut write
+ * was a bare line end, SYSTem:INFo?'s "\r\n" after an open line) falls due
+ * here: nothing later in the message would ever be offered to show the
+ * loss, and the message's own line end would otherwise settle it as whole.
+ * A callback whose cut bare line end was in fact its last write also
+ * reports a -400 -- the loud side of an ambiguity it cannot resolve. */
+static scpi_result_t SCPI_ShortReplyResult(scpi_t * context, bool complete) {
+    if (!complete && context->reply_cut) {
+        SCPI_ReplyCutLoss(context);
+    }
+    return (complete || context->reply_cut) ? SCPI_RES_OK : SCPI_RES_ERR;
+}
+
 /* #947: total budget SCPI_SysInfoTextGet may spend INSIDE its hold of the
  * shared SCPI response buffer. See SysInfoText_Write below for the derivation
  * and for why a budget exists at all on top of the short-write check. */
@@ -1467,9 +1490,11 @@ static scpi_result_t SCPI_SysInfoTextGet(scpi_t * context) {
      * the hold it costs only this task's own time. */
 __stalled_exit:
     SCPI_ResponseBuf_Give();
-    SCPI_ExecutionError(context,
-            "SYSTem:INFo?: transport write stalled, reply truncated");
-    return SCPI_RES_ERR;
+    if (!context->reply_cut) {     /* #1689: a cut has reported itself */
+        SCPI_ExecutionError(context,
+                "SYSTem:INFo?: transport write stalled, reply truncated");
+    }
+    return SCPI_ShortReplyResult(context, false);
 }
 
 #undef SYSINFO_WRITE_OR_ABORT
@@ -1514,13 +1539,15 @@ static scpi_result_t SCPI_SysLogGet(scpi_t * context) {
     if (complete) {
         complete = LogMessageDump(context);
     }
-    if (!complete) {
+    /* #1689: a cut has queued its own -400 (or, for a departed TCP client,
+     * nothing); the records it did not send are still in the ring. */
+    if (!complete && !context->reply_cut) {
         SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     }
     if (bracketed) {
         LogMessageDumpEnd();
     }
-    return complete ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, complete);
 }
 
 /**
@@ -1809,7 +1836,7 @@ static scpi_result_t SCPI_SysLogLevelGet(scpi_t * context) {
             /* Give FIRST, then report: libscpi pushes
              * SCPI_ERROR_EXECUTION_ERROR for a SCPI_RES_ERR return after the
              * callback returns, i.e. outside the hold. */
-            return SCPI_RES_ERR;
+            return SCPI_ShortReplyResult(context, false);
         }
     }
     return SCPI_RES_OK;
@@ -1862,7 +1889,7 @@ static scpi_result_t SCPI_SysLogLevelAllSet(scpi_t * context) {
         }
     }
     SCPI_ResponseBuf_Give();
-    return ok ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, ok);
 }
 
 /**
@@ -2897,8 +2924,13 @@ static scpi_result_t SCPI_GetBenchmarkMode(scpi_t * context) {
 // Shared streaming-buffer setup (partition + DMA pool + sample pool).  Defined
 // near SCPI_MemAutoBalance; forward-declared here for the throughput bench, the
 // WiFi finder, and SCPI_StartStreaming, which all route through it.
+typedef enum {
+    PREP_LAYOUT_STREAM = 0,   /* a stream: START, SYST:MEM:AUTO */
+    PREP_LAYOUT_IDLE,         /* no stream being set up (#1279) */
+    PREP_LAYOUT_MEASURE       /* a link measurement: THRoughput, WIFI:FIND (#1714) */
+} PrepLayout;
 static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
-                                    bool idleLayout);
+                                    PrepLayout layout);
 
 // #520/Qodo: PrepareStreamingBuffers() quiesces SD by forcing WRITE->NONE so
 // f_write can't be mid-DMA during the coherent-pool reset (see
@@ -3257,7 +3289,7 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_StreamElementSize(ec, dioInSet),
-                                     false)) {
+                                     PREP_LAYOUT_MEASURE)) {
             Streaming_TestModeRestore(&savedTestMode);
             StreamFreq_Set(pStreamCfg, savedFrequency);     // no-op here (poke is later), kept for consistency
             pStreamCfg->ClockPeriod = savedClockPeriod;
@@ -3269,6 +3301,10 @@ static scpi_result_t SCPI_RunThroughputBenchClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+        /* #1621/#1641 (fw#1643 r1): the ring metrics cover THIS session, as
+         * at START -- after the re-partition, before the first arm. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();
     }
 
     // Set frequency and start
@@ -4608,7 +4644,7 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         MemoryConfig* mcfg = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mcfg->samplePoolCount,
                                      AInSampleList_StreamElementSize(ec, dioInSet),
-                                     false)) {
+                                     PREP_LAYOUT_MEASURE)) {
             Streaming_TestModeRestore(&savedTestMode);
             RestoreSdMode(savedSdMode);
             SCPI_ExecutionError(context, "SYST:STR:WIFI:FIND: buffer prepare failed");
@@ -4617,6 +4653,10 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+        /* #1621/#1641 (fw#1643 r1): the ring metrics cover THIS session, as
+         * at START -- after the re-partition, before the first arm. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();
     }
 
     /* #1492: from here to the restore below no stream byte reaches any client
@@ -4650,7 +4690,9 @@ static scpi_result_t SCPI_WifiFindRateClaimed(scpi_t * context,
 
     // WiFi ring capacity — informational only (logged alongside the pool gauge).
     // The trip is on the sample-pool high-water mark (see FindMeasureStep header),
-    // not the ring, so the ring size doesn't gate the result.
+    // which a backlog reaches only once the ring is full, so the ring size DOES
+    // gate the result over a fixed dwell: PREP_LAYOUT_MEASURE above keeps it at
+    // the pre-#1714 96 KB (#1714).
     uint8_t* wRingBuf = NULL; uint32_t wRingCap = 0;
     StreamingBufferPool_GetWifi(&wRingBuf, &wRingCap);
 
@@ -5265,6 +5307,8 @@ static scpi_result_t SCPI_ClearStreamStats(scpi_t * context) {
     wifi_manager_ClearWincInitFaultResets();  // #1602: likewise
     // Reset SD write metrics
     sd_card_manager_ResetWriteMetrics();
+    sd_card_manager_ResetRingMetrics();   /* #1621: and the drain-gap stamp */
+    UsbCdc_ResetRingMetrics();            /* #1641: the USB ring low-water */
     AInSampleList_PoolResetMaxUsed();
     SCPI_SyncQuesBits();
     return SCPI_RES_OK;
@@ -5724,6 +5768,19 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
         scpi_printf(context, "SdWriteErrors=%u\r\n", (unsigned)sdm.writeErrors);
         scpi_printf(context, "SdWriteMaxLatencyMs=%u\r\n", (unsigned)sdm.writeMaxLatencyMs);
         scpi_printf(context, "SdWriteAlignedCopies=%u\r\n", (unsigned)sdm.writeAlignedCopies);
+        /* #1621: the SD circular ring's high-water mark (SdRingMinFreeBytes=-1
+         * until a write reached it), and the longest gap between drains while
+         * a full sector was buffered -- the whole no-drain window (f_write +
+         * f_sync, a split's close and open, scheduling), where
+         * SdWriteMaxLatencyMs is one disk_write. A long card stall the ring
+         * rode out shows here with SdDroppedBytes=0; one that overflowed it
+         * shows SdRingMinFreeBytes near 0. NOT covered: a failed write's
+         * remount discards the ring (a reset, not a drain), so that loss
+         * shows only in SdDroppedBytes. */
+        scpi_printf(context, "SdRingFillMaxBytes=%u\r\n", (unsigned)sdm.ringFillMaxBytes);
+        scpi_printf(context, "SdRingMinFreeBytes=%ld\r\n",
+                    (sdm.ringFillMaxBytes == 0u) ? -1L : (long)sdm.ringMinFreeBytes);
+        scpi_printf(context, "SdRingDrainWaitMaxMs=%u\r\n", (unsigned)sdm.ringDrainWaitMaxMs);
     }
     {
         /* #1167: the card's free space during (and after) an SD session, and
@@ -5750,6 +5807,12 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
      * loss total, like EosOverruns. Reported so a client doing absolute phase
      * alignment can tell that the stamp-to-value offset is not fixed. */
     scpi_printf(context, "CatchUpSamples=%u\r\n", (unsigned)s.catchUpSamples);
+    // #1723: period matches that got no timer ISR (interrupts masked for longer
+    // than a period). Each is a sample that was never taken, and every later
+    // stamp is one period early. Not in SampleLossPercent (that total counts
+    // samples the firmware knew about); a client judging a session as lossless
+    // must check this field too.
+    scpi_printf(context, "TimerTicksLost=%u\r\n", (unsigned)s.timerTicksLost);
     // #557/#563: ticks where the shared scan was armed but its EOS hadn't fired
     // by the next HW trigger (scan-busy / frozen data). Reported as its OWN
     // staleness metric — NOT folded into SampleLossPercent (the stale sample was
@@ -5859,6 +5922,11 @@ scpi_result_t SCPI_GetStreamStats(scpi_t * context) {
     scpi_printf(context, "WindowLossPercent=%u\r\n", (unsigned)s.windowLossPercent);
     // #1353: commands refused by the mid-stream gate since START / STATS:CLEar.
     scpi_printf(context, "MidStreamRefusals=%u\r\n", (unsigned)Streaming_GetMidStreamRefusals());
+    /* #1641: the USB write ring's least free space since START / STATS:CLEar
+     * (-1 until a write reached it). Last, so no existing line moves. It is
+     * headroom, not loss: a host read pause the ring rode out shows as a low
+     * value with UsbDroppedBytes=0. SCPI replies on USB share the ring. */
+    scpi_printf(context, "UsbRingMinFreeBytes=%ld\r\n", (long)UsbCdc_GetRingMinFreeBytes());
 
     // Sync QUES bits from streaming engine to SCPI registers on each stats query
     SCPI_SyncQuesBits();
@@ -5896,6 +5964,46 @@ static bool SCPI_QuiesceSdForDmaResize(void) {
     return true;
 }
 
+/* #1727: move the WiFi TCP write ring out of the coherent pool before
+ * SCPI_SwapCoherentDmaBuffers resets that pool and hands it to the DMA
+ * buffers. The WiFi-only text layout puts the ring there, and the reset
+ * would otherwise leave a live ring, holding queued output and still taking
+ * writes, inside the new SD, USB and WINC DMA buffers.
+ *
+ * The ring goes to its slice of the CURRENT streaming-pool partition. That
+ * slice is carved for it, is disjoint from every other region, and stays
+ * valid until the re-carve, which runs after the swap. In the layout that put
+ * the ring in the coherent pool it is STREAMING_WIFI_MIN (1,400 B), which
+ * holds the #1223 pair's whole stage (WIFI_WBUFFER_SIZE), so the pair
+ * re-queues everything it staged. A no-op when the ring is in the streaming
+ * pool already, so every other layout is unchanged.
+ *
+ * Queued output beyond that 1,400 B stage is dropped and logged (#1223), as
+ * any re-partition drops it. The caller runs this after every refusal it can
+ * make first (the SD quiesce), so only the swap's owner-busy refusal can
+ * follow it. That leaves an idle 1,400 B ring, the size the ring has during
+ * any USB stream; the next successful prepare sizes it again.
+ * Refuses (false) only if there is no pool slice to move to: a ring reaches
+ * the coherent pool only through a prepare whose partition succeeded, so the
+ * slice exists (inferred from the install order below, not driven). */
+static bool SCPI_EvacuateWifiRingFromCoherent(void) {
+    uint32_t ringSize = 0u;
+    const uint8_t* ring = wifi_tcp_server_WriteBufferRegion(&ringSize);
+    if (!CoherentPool_Contains(ring, ringSize)) {
+        return true;
+    }
+    uint8_t* slice = NULL;
+    uint32_t sliceLen = 0u;
+    StreamingBufferPool_GetWifi(&slice, &sliceLen);
+    if (slice == NULL || sliceLen == 0u || CoherentPool_Contains(slice, sliceLen)) {
+        LOG_E("WiFi ring in the coherent pool, no pool slice to move it to (#1727)");
+        return false;
+    }
+    wifi_tcp_server_BeginWriteBufferSwap();
+    wifi_tcp_server_SetWriteBuffer(slice, sliceLen);
+    return true;
+}
+
 _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_DMA_MIN
                + 3u * COHERENT_POOL_ALIGNMENT <= COHERENT_POOL_DEFAULT_SIZE,
                "the minimum DMA layout must fit the coherent pool");
@@ -5913,6 +6021,10 @@ _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_
  *   SD_write   sd_card_manager_DmaSwapAcquire (state IDLE/INIT, mode NONE,
  *                                              no task mid-copy)
  *   WiFi_SPI   WDRV_WINC_SPI_IdleForSwap      (busy flags, r3)
+ *   WiFi_ring  no DMA owner: a CPU-only ring (#1727), carved here when
+ *              wifiRingSize != 0 and installed by the caller; a ring left
+ *              from the last session was moved out before this runs
+ *              (SCPI_EvacuateWifiRingFromCoherent)
  * Each Acquire's header comment carries its proof that nothing can START a
  * transfer from the old region once the scheduler is suspended.
  *
@@ -5928,10 +6040,13 @@ _Static_assert(SD_CARD_MANAGER_MIN_WBUFFER_SIZE + USBCDC_DMA_WBUFFER_MIN + WIFI_
  * with NOTHING changed if an owner stays busy for 1 s or the layout does not
  * fit. */
 static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
-                                        uint32_t wifiDmaSize, bool keepQueuedOutput) {
+                                        uint32_t wifiDmaSize, uint32_t wifiRingSize,
+                                        uint8_t** pWifiRing, bool keepQueuedOutput) {
     enum { BUSY_USB = 1u, BUSY_SD = 2u, BUSY_WINC = 4u };
-    if ((uint64_t)sdDmaSize + usbDmaSize + wifiDmaSize + 3u * COHERENT_POOL_ALIGNMENT
-            > CoherentPool_TotalSize()) {
+    *pWifiRing = NULL;
+    uint32_t allocs = (wifiRingSize != 0u) ? 4u : 3u;   /* one alignment each */
+    if ((uint64_t)sdDmaSize + usbDmaSize + wifiDmaSize + wifiRingSize
+            + allocs * COHERENT_POOL_ALIGNMENT > CoherentPool_TotalSize()) {
         return false;
     }
     uint32_t discarded = 0u;
@@ -5948,6 +6063,12 @@ static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
             uint8_t *sdDmaBuf   = CoherentPool_Alloc("SD_write", sdDmaSize);
             uint8_t *usbDmaBuf  = CoherentPool_Alloc("USB_write", usbDmaSize);
             uint8_t *wifiDmaBuf = CoherentPool_Alloc("WiFi_SPI", wifiDmaSize);
+            /* #1727: CPU-only, so no owner to acquire. The ring is installed
+             * by the caller after the re-carve, and the old one was moved
+             * out of this pool before the reset (SCPI_EvacuateWifiRingFromCoherent). */
+            if (wifiRingSize != 0u) {
+                *pWifiRing = CoherentPool_Alloc("WiFi_ring", wifiRingSize);
+            }
             sd_card_manager_DmaSwapCommitAndRelease(sdDmaBuf, sdDmaSize);
             UsbCdc_DmaSwapCommitAndRelease(usbDmaBuf, usbDmaSize);
             WDRV_WINC_SPI_SetBuffer(wifiDmaBuf, wifiDmaSize);
@@ -5981,7 +6102,7 @@ static bool SCPI_SwapCoherentDmaBuffers(uint32_t sdDmaSize, uint32_t usbDmaSize,
  * it alongside ActiveInterface so its arm-time check catches an A->B->A
  * sequence: comparing the VALUE alone passes if the interface is put back,
  * even though the buffer partition in between was carved for B (WiFi would
- * then stream through the 1400-byte inactive ring instead of its 96 KB one).
+ * then stream through the 1400-byte inactive ring instead of its 96 KB-plus one).
  * Written only inside the setter's critical section, so the RMW is safe;
  * 32-bit reads are atomic on PIC32MZ. Wrap is harmless -- it would take 2^32
  * interface changes inside one START. */
@@ -7009,7 +7130,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
         MemoryConfig* mc = BoardRunTimeConfig_Get(BOARDRUNTIME_MEMORY_CONFIG);
         if (!PrepareStreamingBuffers(mc->samplePoolCount,
                                      AInSampleList_StreamElementSize(enabledChannels, dioInSet),
-                                     false)) {
+                                     PREP_LAYOUT_STREAM)) {
             /* An SD file can still be open here -- PrepareStreamingBuffers can
              * fail BEFORE the quiesce that tears it down (its USB-DMA wait
              * times out first). Every sibling abort releases it; this one did
@@ -7036,6 +7157,14 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
         /* #1570: after the quiesce above, so no set of an earlier session
          * is ever read with this session's layout. */
         Streaming_SetDioInSet(dioInSet);
+
+        /* #1621: the SD ring metrics start with THIS session. The write
+         * metrics were zeroed far above, before the previous session was
+         * stopped, so its producer and its final drain could still land in
+         * them; here it is stopped and the ring re-partitioned, and nothing
+         * can write until IsEnabled is published below. */
+        sd_card_manager_ResetRingMetrics();
+        UsbCdc_ResetRingMetrics();   /* #1641: likewise the USB ring low-water */
 
         /* #851: THE SD arm. Singular now -- START used to arm once before the
          * stop and again here, and the first of those is what let the outgoing
@@ -7515,11 +7644,11 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
      * on a session that emits nothing at all. */
     /* The other admission check START made up front: at least one input. It
      * can be taken away inside the window too -- DIO:PORT:ENABLE 0 on a
-     * DIO-only session is the reachable case, since SCPI_GPIOEnableSet has no
-     * stream-state guard and IsEnabled is still false. The cap recompute below
+     * DIO-only session is the reachable case: SCPI_GPIOEnableSet's claim refuses
+     * only while IsEnabled || Running, and IsEnabled is still false. The cap recompute below
      * cannot catch it: with zero analog channels Streaming_ComputeMaxFreqForConfig
-     * returns a perfectly healthy max whatever the port's state (the port is
-     * a cap input for one analog cell only, #1569), so the
+     * returns a perfectly healthy max whatever the port's state (port on: the
+     * one-channel cap, #1653; port off: the zero-channel cap, never 0), so the
      * session would arm and then emit nothing at all -- the same "START says
      * OK, nothing comes out" failure as the interface case (merge-gate audit).
      *
@@ -7569,7 +7698,7 @@ static scpi_result_t SCPI_StartStreamingClaimed(scpi_t * context,
          * of that -- PrepareStreamingBuffers reads ActiveInterface to size the
          * rings -- would be the one for B. The session would then stream over
          * A through B's buffers: WiFi on the 1400-byte inactive ring rather
-         * than its 96 KB one, or SD on the 4 KB inactive circular buffer, at a
+         * than its 96 KB-plus one, or SD on the 4 KB inactive circular buffer, at a
          * rate the cap admitted for the real partition. */
         ifaceMoved = true;
     } else if (mappingSelNow != mappingSelAtBuild ||
@@ -9328,7 +9457,7 @@ static scpi_result_t SCPI_GetCommandHistory(scpi_t * context) {
     }
 
     SCPI_ResponseBuf_Give();
-    return writeOk ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, writeOk);
 }
 
 // =============================================================================
@@ -9339,7 +9468,7 @@ static scpi_result_t SCPI_GetCommandHistory(scpi_t * context) {
 // reset on reboot to safe defaults).
 //
 // Bounds:
-//   SD buffer:     4096 - 65536 bytes, must be multiple of 512 (sector alignment)
+//   SD buffer:     4096 - 131072 bytes (STREAMING_SD_CIRCULAR_MAX, #1631), multiple of 512
 //   WiFi buffer:   1400 - 65536 bytes (min = SOCKET_BUFFER_MAX_LENGTH)
 //   USB buffer:    4096 - 65536 bytes (min = USBCDC_WBUFFER_SIZE)
 //   Sample pool:   0 (auto = DEFAULT_AIN_SAMPLE_COUNT), or 100 - MAX_AIN_SAMPLE_COUNT (10000)
@@ -9443,8 +9572,10 @@ static scpi_result_t SCPI_SetMemSdBufClaimed(scpi_t * context) {
      * SCPI_MemRunClaimed wrapper below, not here. */
     int32_t val;
     if (!SCPI_ParamInt32(context, &val, TRUE)) return SCPI_RES_ERR;
-    // Must be 4096-65536 and a multiple of 512 (SD sector alignment)
-    if (val < 4096 || val > 65536 || (val % 512) != 0) {
+    // Must be 4096..STREAMING_SD_CIRCULAR_MAX (128 KB, #1631; was 64 KB) and a
+    // multiple of 512 (SD sector alignment)
+    if (val < STREAMING_SD_CIRCULAR_MIN || val > (int32_t)STREAMING_SD_CIRCULAR_MAX
+            || (val % 512) != 0) {
         SCPI_ErrorPush(context, SCPI_ERROR_DATA_OUT_OF_RANGE);
         return SCPI_RES_ERR;
     }
@@ -9492,8 +9623,10 @@ static scpi_result_t SCPI_SetMemWifiBuf(scpi_t * context) {
 }
 
 static scpi_result_t SCPI_GetMemWifiBuf(scpi_t * context) {
-    // #494: see SCPI_GetMemSdBuf.
-    SCPI_ResultInt32(context, (int32_t)StreamingBufferPool_WifiSize());
+    // #494: see SCPI_GetMemSdBuf. #1727: the ring's real size. In the
+    // WiFi-only text layout the ring is in the coherent pool and the pool's
+    // WiFi slice (StreamingBufferPool_WifiSize) is an idle 1,400 B.
+    SCPI_ResultInt32(context, (int32_t)wifi_tcp_server_WriteBufferSize());
     return SCPI_RES_OK;
 }
 
@@ -9638,8 +9771,10 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
                 (unsigned)(samplePoolCap * elemSize));
     scpi_printf(context, "SampleNextFreeBytes=%u\r\n",
                 (unsigned)(samplePoolCap * sizeof(int16_t)));
+    /* #1727: the queue's items are 2-byte slot indices carved in the
+     * streaming pool; its control block is static. No heap. */
     scpi_printf(context, "SampleQueueBytes=%u\r\n",
-                (unsigned)(samplePoolCap * sizeof(void*) + 80));
+                (unsigned)(samplePoolCap * sizeof(AInSampleQueueItem_t)));
     scpi_printf(context, "SamplePoolInUse=%u\r\n",
                 (unsigned)AInSampleList_PoolInUse());
     scpi_printf(context, "SamplePoolMaxUsed=%u\r\n",
@@ -9653,7 +9788,37 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
      * #828 convention: existing keys keep their name, value and order. */
     scpi_printf(context, "StreamingPoolTotal=%u\r\n",
                 (unsigned)StreamingBufferPool_TotalSize());
+    /* #1727: where the WiFi TCP write ring lives and how big it is. The
+     * WiFi-only text layout puts it in the coherent pool (1), every other
+     * layout in the streaming pool (0). Appended per the #828 convention. */
+    uint32_t wifiRingBytes = 0u;
+    const uint8_t* wifiRing = wifi_tcp_server_WriteBufferRegion(&wifiRingBytes);
+    if (wifiRing == NULL) {
+        /* Not initialized yet (STANDBY since boot): the ring it will get, as
+         * SYSTem:MEMory:WIFI:BUFfer? reports, not a 0 that reads as a fault. */
+        wifiRingBytes = wifi_tcp_server_WriteBufferSize();
+    }
+    scpi_printf(context, "WifiRingBytes=%u\r\n", (unsigned)wifiRingBytes);
+    scpi_printf(context, "WifiRingCoherent=%u\r\n",
+                CoherentPool_Contains(wifiRing, wifiRingBytes) ? 1u : 0u);
     return SCPI_RES_OK;
+}
+
+/* #1727 (fw#1741 r1): a link measurement keeps the queue depth it had before
+ * the static queue. The finder and THRoughput trip at 95% of
+ * AInSampleList_PoolCapacity(), so their verdict is calibrated to the depth.
+ * Before #1727 a larger carve was clamped to the boot queue
+ * (DEFAULT_AIN_SAMPLE_COUNT) whenever the heap could not grow it, which a
+ * maximized measurement carve never could. Every carved slot is usable now, so
+ * without this cap a 1-channel run is ~4.6x deeper and an over-rate step would
+ * score clean -- the #1714 ring pin, for slots. Both modes: a manual count
+ * above the boot queue was clamped too. 0 means "as many as fit". */
+static uint32_t PrepMeasurePoolCount(PrepLayout layout, uint32_t poolCount) {
+    if (layout == PREP_LAYOUT_MEASURE &&
+        (poolCount == 0u || poolCount > DEFAULT_AIN_SAMPLE_COUNT)) {
+        return DEFAULT_AIN_SAMPLE_COUNT;
+    }
+    return poolCount;
 }
 
 // #520: shared streaming-buffer prepare — auto-balance partition of the
@@ -9666,12 +9831,16 @@ static scpi_result_t SCPI_GetMemFree(scpi_t * context) {
 // 16ch default; or the real values after Streaming_BuildChannelMapping.
 // Returns false on partition/quiesce failure (caller pushes the SCPI error).
 // NOTE: duplicates SCPI_MemAutoBalance's body for now — DRY once verified.
-// idleLayout (#1279): carve the layout the device has when NO stream is being
-// set up -- see SCPI_RestoreIdleSdBuffers. false for every streaming caller.
+// layout: PREP_LAYOUT_IDLE (#1279) carves the layout the device has when NO
+// stream is being set up -- see SCPI_RestoreIdleSdBuffers. PREP_LAYOUT_MEASURE
+// (#1714) is a stream's layout except the WiFi-only ring, kept at its pre-#1714
+// size: see the comment where it is applied.
 static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
-                                    bool idleLayout) {
+                                    PrepLayout layout) {
+    const bool idleLayout = (layout == PREP_LAYOUT_IDLE);
     uint32_t usbSize, wifiSize, sdCircSize;
     uint32_t sdDmaSize, usbDmaSize, wifiDmaSize, encSize;
+    uint32_t wifiCohRing = 0u;   /* #1727: 0 = the WiFi ring stays in the streaming pool */
 
     /* #703: this function re-partitions the streaming pool and pointer-swaps the
      * SD circular buffer. An in-flight async SD read/CRC/LIST op streams into
@@ -9716,8 +9885,29 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * SYSTem:MEMory:* config it is the user's sizes, honoured as they are for
      * a stream. */
     if (isAutoMode && !idleLayout) {
+        uint32_t autoPoolCount = 0u;
+        /* #1727: only a stream gets the coherent WiFi ring; a link
+         * measurement keeps #1714's pool ring (the clamp below). */
         Streaming_ComputeAutoBuffers(&usbSize, &wifiSize, &sdCircSize,
-                                     &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize);
+                                     &sdDmaSize, &usbDmaSize, &wifiDmaSize, &encSize,
+                                     sampleElemSize, &autoPoolCount,
+                                     (layout == PREP_LAYOUT_STREAM) ? &wifiCohRing : NULL);
+        if (autoPoolCount != 0u) {
+            poolCount = autoPoolCount;   /* #1631: SD-only carves exactly the queue */
+        }
+        /* #1714 (fw#1722 pin3 r1): a link measurement keeps the WiFi-only ring
+         * at its pre-#1714 96 KB, and the pool maximized as it was then. The
+         * finder's and THRoughput's verdicts see a backlog only once the ring
+         * is full (pool high-water, queue drops), so the larger ring would
+         * hide up to ~61 KB of it over a fixed dwell and score an over-rate
+         * step clean. The rate they report is a property of the link; a rate
+         * the 96 KB ring sustains, the larger ring a real stream gets also
+         * sustains. Only the WiFi-only remainder rule makes the ring exceed
+         * the floor. */
+        if (layout == PREP_LAYOUT_MEASURE && wifiSize > STREAMING_WIFI_WIFI_ONLY) {
+            wifiSize = STREAMING_WIFI_WIFI_ONLY;
+            poolCount = 0u;              /* auto mode: maximize, as before #1714 */
+        }
     } else {
         usbSize   = mc->usbCircularBufSize ? mc->usbCircularBufSize : USBCDC_CIRCULAR_BUFF_SIZE;
         wifiSize  = mc->wifiCircularBufSize ? mc->wifiCircularBufSize : WIFI_CIRCULAR_BUFF_SIZE;
@@ -9727,6 +9917,8 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
         wifiDmaSize = WIFI_DMA_MAX;
         encSize    = mc->encoderBufSize ? mc->encoderBufSize : ENCODER_BUFFER_DEFAULT;
     }
+
+    poolCount = PrepMeasurePoolCount(layout, poolCount);   /* #1727 (fw#1741 r1) */
 
     // Wait for any in-flight USB DMA write before swapping buffers; ABORT on
     // timeout rather than proceeding (#486) — swapping the write buffer while
@@ -9833,16 +10025,36 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     if (sdDmaSize   < SD_CARD_MANAGER_MIN_WBUFFER_SIZE) sdDmaSize   = SD_CARD_MANAGER_MIN_WBUFFER_SIZE;
     if (usbDmaSize  < USBCDC_DMA_WBUFFER_MIN)           usbDmaSize  = USBCDC_DMA_WBUFFER_MIN;
     if (wifiDmaSize < WIFI_DMA_MIN)                     wifiDmaSize = WIFI_DMA_MIN;
-    uint32_t totalDma = sdDmaSize + usbDmaSize + wifiDmaSize + 3 * COHERENT_POOL_ALIGNMENT;
+    uint32_t totalDma = sdDmaSize + usbDmaSize + wifiDmaSize + wifiCohRing
+                        + ((wifiCohRing != 0u) ? 4u : 3u) * COHERENT_POOL_ALIGNMENT;
     if (totalDma > CoherentPool_TotalSize()) {
         sdDmaSize = SD_CARD_MANAGER_MIN_WBUFFER_SIZE;
         usbDmaSize = USBCDC_DMA_WBUFFER_MIN;
         wifiDmaSize = WIFI_DMA_MIN;
+        if (wifiCohRing != 0u) {          /* #1727: back to the pool ring */
+            wifiCohRing = 0u;
+            wifiSize = STREAMING_WIFI_WIFI_ONLY;
+        }
     }
     /* #1279 r3: swap the coherent DMA buffers BEFORE the re-carve, so every
-     * refusal up to and including this one leaves the device as it was. */
+     * refusal up to and including this one leaves the device as it was --
+     * except the WiFi ring, which #1727 must move out of the coherent pool
+     * before the reset (SCPI_EvacuateWifiRingFromCoherent).
+     *
+     * fw#1741 r2: the evacuation runs AFTER the SD quiesce, so that refusal
+     * discards nothing. It cannot run after the swap's owner checks: those
+     * are made with the scheduler suspended, and the evacuation takes wMutex
+     * and waits on tcpInFlight. So a swap refused after it (an owner busy for
+     * 1 s) leaves an idle 1,400 B ring, and any queued TCP output beyond the
+     * 1,400 B the #1223 stage keeps is dropped, logged by
+     * wifi_tcp_server_SetWriteBuffer ("WiFi buffer swap: dropped N of M").
+     * Those are the same bytes a successful prepare drops (#1223; uncounted,
+     * #1743). */
+    uint8_t* wifiCohBuf = NULL;
     if (!SCPI_QuiesceSdForDmaResize() ||
-        !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize, idleLayout)) {
+        !SCPI_EvacuateWifiRingFromCoherent() ||
+        !SCPI_SwapCoherentDmaBuffers(sdDmaSize, usbDmaSize, wifiDmaSize,
+                                     wifiCohRing, &wifiCohBuf, idleLayout)) {
         sd_card_manager_UnlockBuffer();
         return false;
     }
@@ -9871,9 +10083,17 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
     // until the WiFi swap re-queues it. No return may come between the two.
     // No abort path needs undoing: every one is above, before anything in the
     // rings moved.
+    //
+    // #1727: in the WiFi-only text layout the ring is the coherent WiFi_ring
+    // just carved, and the pool's WiFi slice (STREAMING_WIFI_MIN) is idle --
+    // it is where the next prepare moves the ring before its reset.
     wifi_tcp_server_BeginWriteBufferSwap();
     UsbCdc_SetWriteBuffer(usbBuf, usbLen);
-    wifi_tcp_server_SetWriteBuffer(wifiBuf, wifiLen);
+    if (wifiCohBuf != NULL) {
+        wifi_tcp_server_SetWriteBuffer(wifiCohBuf, wifiCohRing);
+    } else {
+        wifi_tcp_server_SetWriteBuffer(wifiBuf, wifiLen);
+    }
     Streaming_SetEncoderBuffer(encBuf, encLen);
     sd_card_manager_SetCircularBuffer(sdCircBuf, sdCircLen);
     /* #703: swap complete — release the SD buffer lock. Any SD op that armed
@@ -9916,10 +10136,11 @@ static bool PrepareStreamingBuffers(uint32_t poolCount, size_t sampleElemSize,
      * with these arguments it takes its own bail-out, which is where the
      * invalidation lives, so there is one implementation rather than two kept
      * in step. */
-    void* sPoolMem; int16_t* sFreeMem; uint32_t sCount; size_t sElemSz;
-    StreamingBufferPool_GetSamplePool(&sPoolMem, &sFreeMem, &sCount, &sElemSz);
-    AInSampleList_InitializeExternal(sPoolMem, sFreeMem, sCount, sElemSz);
-    if (sPoolMem == NULL || sFreeMem == NULL || sCount == 0 || sElemSz == 0) {
+    void* sPoolMem; int16_t* sFreeMem; uint16_t* sQueueMem; uint32_t sCount; size_t sElemSz;
+    StreamingBufferPool_GetSamplePool(&sPoolMem, &sFreeMem, &sQueueMem, &sCount, &sElemSz);
+    AInSampleList_InitializeExternal(sPoolMem, sFreeMem, sQueueMem, sCount, sElemSz);
+    if (sPoolMem == NULL || sFreeMem == NULL || sQueueMem == NULL ||
+        sCount == 0 || sElemSz == 0) {
         /* #1000 class: 153 bytes of fixed text plus four substitutions, so
           * the whole remedy was cut -- an operator saw the refusal and never
           * saw SYST:MEM:AUTO. The two %p were dropped rather than the remedy:
@@ -10072,7 +10293,7 @@ bool SCPI_RestoreIdleSdBuffers(void) {
              PrepareStreamingBuffers(mc->samplePoolCount
                                          ? mc->samplePoolCount
                                          : DEFAULT_AIN_SAMPLE_COUNT,
-                                     0, true);
+                                     0, PREP_LAYOUT_IDLE);
         /* A true return from the re-partition means the allocations and
          * sample slots succeeded, NOT that the SD buffers got their idle
          * size: an oversubscribed static SYSTem:MEMory:* config (e.g. SD, USB
@@ -10102,7 +10323,7 @@ static scpi_result_t SCPI_MemAutoBalanceClaimed(scpi_t * context) {
     // StartStreamData stays in auto mode.  poolCount/elemSize 0/0 = generic
     // 16ch default (actual channel count isn't known until StartStreamData).
     memset(mc, 0, sizeof(MemoryConfig));
-    if (!PrepareStreamingBuffers(0, 0, false)) {
+    if (!PrepareStreamingBuffers(0, 0, PREP_LAYOUT_STREAM)) {
         SCPI_ExecutionError(context, "SYST:MEM:AUTO: buffer partition failed");
         return SCPI_RES_ERR;
     }
@@ -10749,7 +10970,7 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
          * and non-zero terms, for a device with no inputs. "Inputs" includes
          * DIO alone, which START accepts (#1202) -- the same predicate as
          * Capabilities_GetStreamingSummary, so the two gates cannot disagree. */
-        if (Capabilities_HasStreamingInput(terms.totalChannels)) {
+        if (Capabilities_HasStreamingInput(terms.totalChannels, terms.dioOn != 0u)) {
             st.maxFreqHz        = ifaceMaxHz;
             st.capAdcAdditiveHz = terms.adcAdditiveHz;
             st.capTransportHz   = terms.transportHz;
@@ -10799,8 +11020,11 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         "\"variant\":\"%s\",",
         variantName);
 
+    /* #1767: "build" is ONE literal so the image holds the contiguous text
+     * "build":"release", which cut_release.sh's hex check looks for. */
     scpi_printf(context,
-        "\"firmware_crc32\":\"%08lX\",",
+        "\"firmware_crc32\":\"%08lX\","
+        "\"build\":\"" DAQIFI_BUILD_KIND_STR "\",",
         (unsigned long)SCPI_FirmwareImageCrc32());
 
     scpi_printf(context,
@@ -11244,7 +11468,8 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
        accept 0 as an auto sentinel — outside the emitted min/max by design,
        documented as a convention in the wiki schema + docs/MEMORY_ARCHITECTURE.md.) wifi/sd
        mins and the 65536 caps are literals in their setters too — keep them
-       literal here to match. */
+       literal here to match. The SD cap is STREAMING_SD_CIRCULAR_MAX, the
+       macro its setter validates against (#1631). */
     scpi_printf(context,
         "\"buffer_ranges_bytes\":{"
         "\"usb\":{\"min\":%u,\"max\":65536,\"default\":16384},"
@@ -11252,9 +11477,10 @@ static scpi_result_t SCPI_CapabilitiesJsonGet(scpi_t * context) {
         (unsigned)USBCDC_WBUFFER_SIZE);
 
     scpi_printf(context,
-        "\"sd\":{\"min\":4096,\"max\":65536,\"default\":32768},"
+        "\"sd\":{\"min\":4096,\"max\":%u,\"default\":32768},"
         "\"encoder\":{\"min\":%u,\"max\":65536,\"default\":8192},"
         "\"sample_pool\":{\"min\":%u,\"max\":%u,\"default\":1100}},",
+        (unsigned)STREAMING_SD_CIRCULAR_MAX,
         (unsigned)ENCODER_BUFFER_MIN, (unsigned)MIN_AIN_SAMPLE_COUNT,
         (unsigned)MAX_AIN_SAMPLE_COUNT);
 
@@ -11549,8 +11775,123 @@ _Static_assert(SPIBUS_STATS_SNAP_OFFSET + SPIBUS_STATS_EXH_SLOT +
 _Static_assert((SPIBUS_STATS_SNAP_OFFSET % 8U) == 0U,
                "SPIBus:STATs? snapshots must start 8-byte aligned (the buffer is)");
 
+/* #1657: SYSTem:DIAGnostic:SPIBus:STATs? 1 -- the SD card-detect poll counters
+ * alone. A damaged command on the shared bus turns the once-a-second CMD10
+ * poll into a false "card removed"; these say whether that happens and what
+ * the bus did just before (DRV_SDSPI_DETECT_STATS documents every field).
+ * They are a view of their own, not appended to the default reply: appended
+ * there they took its worst case to 1549 B, more than the smallest WiFi write
+ * ring (STREAMING_WIFI_MIN, 1400 B) can ever hold, and each TCP write is all
+ * or nothing. Longest reply, every number at its widest (10 digits):
+ *   SdDetPolls= 21  ,SdDetFails= 22  ,SdDetFailR1= 23
+ *   ,SdDetFailNoReply= 28  ,SdDetFailCmd= 24  ,SdDetFailCid= 24
+ *   ,SdDetFailReleased= 29
+ *   ,SdDetPollsAfterOther= 32  ,SdDetFailsAfterOther= 32
+ *   ,SdDetPollsLastBit0= 30  ,SdDetFailsLastBit0= 30
+ *   ,SdDetPollsUncaptured= 32  ,SdCsTrailTimeouts= 29              356
+ *   ,SdDetLast= 11 + 8 x "K/HH" (4) + 7 ';'                         50
+ *   ,SdWrAbortR1= 13 + 8 x "HH" (2) + 7 ';'                         36
+ *   NUL                                                              1
+ * = 443. Recompute this if a field is added;
+ * tests/host/test_1337_spibus_stats_budget renders the worst case and requires
+ * exactly this length. Built in the shared response buffer like the default
+ * reply, with the snapshot at SPIBUS_STATS_SNAP_OFFSET. */
+#define SPIBUS_SDDET_MAX_LEN      443U
+_Static_assert(SPIBUS_SDDET_MAX_LEN <= SPIBUS_STATS_SNAP_OFFSET,
+               "SPIBus:STATs? 1 reply overlaps its snapshot");
+_Static_assert(SPIBUS_STATS_SNAP_OFFSET + sizeof(DRV_SDSPI_DETECT_STATS)
+               <= SCPI_RESPONSE_BUF_SIZE,
+               "SPIBus:STATs? 1 snapshot does not fit the shared buffer");
+
+static scpi_result_t SpiBusSdDetectStatsGet(scpi_t * context)
+{
+    uint8_t* buf = SCPI_ResponseBuf_Take();
+    if (buf == NULL) {
+        return SCPI_RES_ERR;
+    }
+    char* out = (char*)buf;
+    DRV_SDSPI_DETECT_STATS* ds =
+            (DRV_SDSPI_DETECT_STATS*)(void*)(buf + SPIBUS_STATS_SNAP_OFFSET);
+    DRV_SDSPI_GetDetectStats(DRV_SDSPI_INDEX_0, ds);
+
+    /* Each append is bounded by the space left, and an over-length reply is an
+     * error, never a cut-off one. */
+    const size_t cap = SPIBUS_STATS_SNAP_OFFSET;
+    size_t len;
+    uint32_t i;
+    int n = snprintf(out, cap,
+                     "SdDetPolls=%lu,SdDetFails=%lu,SdDetFailR1=%lu,SdDetFailNoReply=%lu,"
+                     "SdDetFailCmd=%lu,SdDetFailCid=%lu,SdDetFailReleased=%lu,"
+                     "SdDetPollsAfterOther=%lu,"
+                     "SdDetFailsAfterOther=%lu,SdDetPollsLastBit0=%lu,"
+                     "SdDetFailsLastBit0=%lu,SdDetPollsUncaptured=%lu,"
+                     "SdCsTrailTimeouts=%lu,SdDetLast=",
+                     (unsigned long)ds->polls, (unsigned long)ds->fails,
+                     (unsigned long)ds->failR1, (unsigned long)ds->failNoReply,
+                     (unsigned long)ds->failCmd, (unsigned long)ds->failCid,
+                     (unsigned long)ds->failReleased,
+                     (unsigned long)ds->pollsAfterOther,
+                     (unsigned long)ds->failsAfterOther,
+                     (unsigned long)ds->pollsLastBit0,
+                     (unsigned long)ds->failsLastBit0,
+                     (unsigned long)ds->pollsUncaptured,
+                     (unsigned long)ds->csTrailTimeouts);
+    len = (n < 0) ? cap : (size_t)n;
+    for (i = 0; (i < ds->ringCount) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%c/%02X" : ";%c/%02X",
+                     (char)ds->ringKind[i], (unsigned)ds->ringR1[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len < cap) {
+        n = snprintf(out + len, cap - len, ",SdWrAbortR1=");
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    for (i = 0; (i < ds->wrR1Count) && (len < cap); i++) {
+        n = snprintf(out + len, cap - len, (i == 0U) ? "%02X" : ";%02X",
+                     (unsigned)ds->wrR1[i]);
+        len = (n < 0) ? cap : len + (size_t)n;
+    }
+    if (len >= cap) {
+        SCPI_ResponseBuf_Give();
+        LOG_E("SPIBus:STATs? 1 reply over %u B; SPIBUS_SDDET_MAX_LEN is stale",
+              (unsigned)cap);
+        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
+        return SCPI_RES_ERR;
+    }
+    /* A reply is several transport writes (the ',' delimiter, each quote, the
+     * body; libscpi writes the line ending after this returns), and over TCP
+     * each is all or nothing: behind a full ring one can be refused whole, so
+     * the client may read "" or an unterminated value (#1689). A short write
+     * is logged. It is not pushed as an SCPI error: over TCP an error is
+     * echoed as a line of its own, which after a part-written reply would be
+     * read as the reply to the next query. */
+    const size_t want = strlen(out) + 2U + ((context->output_count > 0) ? 1U : 0U);
+    const size_t got = SCPI_ResultText(context, out);
+    SCPI_ResponseBuf_Give();
+    if (ScpiBoundedWrite_IsShort(got, want)) {
+        LOG_E("SPIBus:STATs? 1 reply cut short: %u of %u B written (#1689)",
+              (unsigned)got, (unsigned)want);
+    }
+    return SCPI_RES_OK;
+}
+
 static scpi_result_t SCPI_DiagSpiBusStatsGet(scpi_t * context)
 {
+    /* #1657: an optional view. Absent or 0 is the default reply below, as it
+     * always was; 1 is the SD card-detect poll counters alone. The contract
+     * for an optional integer is at SCPI_OptionalParamInt32 (SCPIInterface.h). */
+    int32_t view = 0;
+    if (SCPI_OptionalParamInt32(context, &view) == SCPI_OPT_BAD) {
+        return SCPI_RES_ERR;
+    }
+    if (view == 1) {
+        return SpiBusSdDetectStatsGet(context);
+    }
+    if (view != 0) {
+        SCPI_ErrorPush(context, SCPI_ERROR_ILLEGAL_PARAMETER_VALUE);
+        return SCPI_RES_ERR;
+    }
+
     extern void DRV_SPI_GetRejectCounters(uint32_t *stale, uint32_t *exclusive,
                                           uint32_t *lockFail, uint32_t *queueFull);
     extern uint32_t nm_spi_rsp_state_errors(void);   /* nmspi.h; #1262 */
@@ -12140,7 +12481,7 @@ static const scpi_command_t scpi_commands[] = {
     {.pattern = "SYSTem:STORage:SD:CRC", .callback = SCPI_StorageSDCrcStart, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:STORage:SD:CRC?", .callback = SCPI_StorageSDCrcGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:STORage:SD:LISt?", .callback = SCPI_StorageSDListDir, .tag = SCPI_MAXP(1),},
-    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet, .tag = SCPI_MAXP(0),},
+    {.pattern = "SYSTem:DIAGnostic:SPIBus:STATs?", .callback = SCPI_DiagSpiBusStatsGet, .tag = SCPI_MAXP(1),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:MISOFight?", .callback = SCPI_DiagSpiBusMisoFightGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus:CROSScs?", .callback = SCPI_DiagSpiBusCrossCsGet, .tag = SCPI_MAXP(0),},
     {.pattern = "SYSTem:DIAGnostic:SPIBus?", .callback = SCPI_DiagSpiBusGet, .tag = SCPI_TAG_STREAM_OK | SCPI_MAXP(0),},
@@ -12200,10 +12541,28 @@ static const scpi_command_t scpi_commands[] = {
  * USB / 14 KB WiFi circular buffer), tight enough to bound a stalled one. */
 #define SCPI_HELP_WRITE_BUDGET_MS  2000U
 
+/* #1689: the largest single write SCPI_Help makes. Each transport's write is
+ * all-or-nothing against its ring (WiFi: WriteBufferChecked refuses unless the
+ * whole length fits), so a chunk larger than the ring can NEVER be accepted:
+ * HELP used to flush whole 2048-byte response-buffer fills, which a WiFi ring
+ * at its STREAMING_WIFI_MIN (1400) refused 200 times and then cut, every time.
+ * 1024 fits the smallest ring of either transport with room for bytes already
+ * queued; the retry covers a partly full ring, because the WINC driver task's
+ * send-completion callback keeps draining it while this callback waits. The
+ * asserts keep the cap and the ring floors from drifting past each other. */
+#define SCPI_HELP_CHUNK_MAX  1024U
+_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_WIFI_MIN,
+               "a HELP chunk must fit the smallest WiFi ring (#1689)");
+_Static_assert(SCPI_HELP_CHUNK_MAX <= STREAMING_USB_MIN,
+               "a HELP chunk must fit the smallest USB ring (#1689)");
+_Static_assert(SCPI_HELP_CHUNK_MAX <= SCPI_RESPONSE_BUF_SIZE,
+               "a HELP chunk is formatted in the shared response buffer");
+
 /* #1004: self-gating transport write for SCPI_Help.
  *
- * SCPI_Help emits its reply as up to 1 + (2 x number of 2048-byte-buffer
- * fills) separate context->interface->write() calls while holding
+ * SCPI_Help emits its reply as one context->interface->write() call per
+ * SCPI_HELP_CHUNK_MAX-byte chunk (#1689; whole 2048-byte buffer fills before
+ * that), all while holding
  * gScpiRespMutex: it formats the command table into the shared response
  * buffer and cannot let go of the buffer between formatting a chunk and
  * writing it (a peer callback granted the mutex in that window would
@@ -12292,14 +12651,15 @@ static void ScpiHelpWrite(scpi_t * context, bool * ok, TickType_t startTick,
 }
 
 // Append formatted text to `buffer` at offset `count`, flushing via
-// ScpiHelpWrite (bounded, self-gating) when the next chunk would overflow.
+// ScpiHelpWrite (bounded, self-gating) when the chunk would reach
+// SCPI_HELP_CHUNK_MAX (#1689), so no single write exceeds it.
 // Returns the updated count. snprintf negative returns (encoding errors) are
 // treated as empty append — safer than storing -1 into size_t.
 static size_t scpi_help_append(scpi_t* context, char* buffer, size_t count,
                                const char* pattern, bool* ok,
                                TickType_t startTick) {
     size_t cmdSize = strlen(pattern) + 5;  // "  " + pattern + "\r\n"
-    if (count + cmdSize >= SCPI_RESPONSE_BUF_SIZE) {
+    if (count + cmdSize >= SCPI_HELP_CHUNK_MAX) {
         buffer[count] = '\0';
         ScpiHelpWrite(context, ok, startTick, buffer, count);
         count = 0;
@@ -12326,7 +12686,9 @@ scpi_result_t SCPI_Help(scpi_t* context) {
 
     // #1004: every write below goes through ScpiHelpWrite, which latches
     // this false on the first incomplete or over-budget write and turns the
-    // rest into no-ops. startTick is sampled HERE, after the take, so the
+    // rest into no-ops. (#1689: through SCPI_TransportWrite a cut write is
+    // reported there as -400 and returns its full length, so here only the
+    // time budget trips.) startTick is sampled HERE, after the take, so the
     // budget covers only the writes -- time spent blocked on the mutex is
     // not this call's to spend.
     bool writeOk = true;
@@ -12365,7 +12727,7 @@ scpi_result_t SCPI_Help(scpi_t* context) {
     }
 
     SCPI_ResponseBuf_Give();
-    return writeOk ? SCPI_RES_OK : SCPI_RES_ERR;
+    return SCPI_ShortReplyResult(context, writeOk);
 }
 
 #define SCPI_WRITE_MAX_RETRIES      200
@@ -12385,6 +12747,18 @@ size_t SCPI_WriteWithRetry(ScpiTransportWriteFn writeFn,
     return written;
 }
 
+/* The separator SCPI_FlushPendingDelimiter() would write now, as a length:
+ * 0 (none owed), 1 (";"), or SCPI_LINE_ENDING ";" (#1400, below). One
+ * decision, read by both that function and SCPI_TransportWrite(), which
+ * needs the length to tell a short separator write (#1689) from a full one. */
+static size_t SCPI_PendingDelimiterLen(const scpi_t * context) {
+    if (!context->pending_delimiter) {
+        return 0u;
+    }
+    return (context->line_open && context->line_multiline)
+            ? (sizeof(SCPI_LINE_ENDING ";") - 1u) : 1u;
+}
+
 size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn,
                                    size_t nextWriteLen) {
     /* #1115: nextWriteLen is no longer gating this. The original guard
@@ -12402,15 +12776,15 @@ size_t SCPI_FlushPendingDelimiter(scpi_t * context, ScpiTransportWriteFn writeFn
      * same final bytes on the wire either way -- the ';' just lands ahead
      * of the probe instead of ahead of the real write, with nothing else
      * written to the wire in between to tell the two apart. */
-    if (context->pending_delimiter) {
+    const size_t sepLen = SCPI_PendingDelimiterLen(context);
+    if (sepLen > 0u) {
         context->pending_delimiter = FALSE;
         /* #1400: after a multi-line reply whose last line is still open
          * (line_multiline, types.h), the separator starts a line of its own,
          * the shape every self-terminating multi-line writer already gives.
          * The caller's SCPI_TrackLineOpen() clears line_multiline after. */
-        if (context->line_open && context->line_multiline) {
-            return SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING ";",
-                                       sizeof(SCPI_LINE_ENDING ";") - 1u);
+        if (sepLen > 1u) {
+            return SCPI_WriteWithRetry(writeFn, SCPI_LINE_ENDING ";", sepLen);
         }
         return SCPI_WriteWithRetry(writeFn, ";", 1);
     }
@@ -12474,9 +12848,174 @@ const char * SCPI_ErrorLineLead(const scpi_t * context) {
     return context->line_open ? SCPI_LINE_ENDING : "";
 }
 
+/* #1689: a reply write came back short. SCPI_WriteWithRetry() has no resend
+ * path, so the bytes it could not place are already lost and the reply is
+ * cut. Before this, the loss was silent for every caller that does not check
+ * the count -- scpi_printf() and libscpi's own result writers discard it --
+ * so a STR:STATS? could lose lines and still answer OK, and each later line
+ * spent a fresh ~1 s retry budget on the same stalled transport (one STATS?
+ * is 114 writes).
+ *
+ * -400 "Query error" is the generic code of SCPI-99's query-error class
+ * (section 21.8.12, p. 21-26), whose definition covers the case where "Data
+ * in the output queue has been lost." No narrower code fits: -410 is a
+ * DAB/GET mid-response, -420 talking to an unfinished message, -430 a
+ * deadlock with the input buffer full too. It is pushed ONCE per message;
+ * the latch is set FIRST, so the
+ * error callback's own echo of it (SCPI_USB_Error / SCPI_TCP_Error write
+ * through this funnel) is dropped by the latch rather than spending another
+ * budget on the stalled transport. The error stays on the queue for
+ * SYSTem:ERRor?, and both callbacks also LOG_E it.
+ *
+ * Later SETTERS of the same message still run; later QUERIES are not run at
+ * all (processCommand, parser.c), since their replies could not be delivered
+ * and several consume what they report (PR #1715 audit r2). If the cut left
+ * the wire line open, the message's own line end is sent once at its end
+ * (SCPI_Parse, cut_eol). A write refused and then accepted on a retry is not
+ * short, so a slow but draining link never trips this.
+ *
+ * Not for a TCP issuer that has LEFT: the TCP context and its error queue are
+ * shared by every connection, so a -400 queued after the issuing client
+ * disconnected -- or after another client took the slot -- would answer the
+ * NEXT client's SYSTem:ERRor? for a command it never sent. So the push is
+ * conditional on the issuing connection, by generation, still being the live
+ * one (SCPI_ReplyIssuerLive). The reply is still cut (nothing more of it can
+ * reach anyone), and the loss is logged instead. Checked here, after the
+ * retry budget: the connection can change during any of its sleeps, the last
+ * one included. Between this check and the push nothing blocks, and the
+ * accept and close that change the generation run on the WINC task (priority
+ * DRV_WIFI_WINC_RTOS_TASK_PRIORITY, 1), below the WifiTask that runs TCP
+ * commands (2, app_freertos.c), so they cannot land in between. */
+static bool SCPI_ReplyIssuerLive(const scpi_t * context) {
+    return !wifi_tcp_server_ContextIsTcp(context)
+           || wifi_tcp_server_ConnIsCurrent(wifi_tcp_server_GetIssuerGeneration());
+}
+
+/* `lineOpen`: the wire line is left open by the bytes that did go out (PR
+ * #1715 audit r1, finding 1); SCPI_Parse then ends it at the message's end.
+ * Recorded only for a live issuer: a line left by a client that has gone is
+ * nobody's to close. Set after the push, so the -400's own error echo (which
+ * the latch drops) cannot be mistaken for that line end. */
+/* PR #1715 audit r4: the ONE place a cut's -400 is queued. Never for a TCP
+ * issuer that has left, checked at the moment of the push: an owed -400 can
+ * fall due after a retry budget's sleeps, during which the client may go. */
+static void SCPI_ReplyCutPush(scpi_t * context) {
+    if (!SCPI_ReplyIssuerLive(context)) {
+        LOG_E("SCPI: reply cut after the TCP client left; no error queued");
+        return;
+    }
+    context->cut_lost = TRUE;
+    SCPI_ErrorPush(context, SCPI_ERROR_QUERY_ERROR);
+}
+
+/* Every byte of the write is a line end: the terminator, an error's lead, or
+ * a writer's bare "\r\n". Losing only these loses no reply byte if the
+ * message's own line end then gets through. */
+static bool SCPI_IsLineEndOnly(const char * data, size_t len) {
+    if (len == 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        if ((data[i] != '\r') && (data[i] != '\n')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* `lineOpen`: the wire line is left open by the bytes that did go out (PR
+ * #1715 audit r1, finding 1); SCPI_Parse then ends it at the message's end.
+ * Recorded only for a live issuer: a line left by a client that has gone is
+ * nobody's to close.
+ *
+ * `lineEndOnly`: the refused write was made of line-end bytes only and no
+ * separator was lost with it (PR #1715 audits r3/r4: the terminator, and an
+ * error's mid-stream lead). On an open line its -400 is OWED, not queued:
+ * SCPI_Parse() sends the message's line end, and if that gets through and
+ * nothing else of the message is lost, the host has the whole reply. */
+static void SCPI_ReplyCut(scpi_t * context, bool lineOpen, bool lineEndOnly) {
+    context->reply_cut = TRUE;
+    context->cut_line_open = FALSE;
+    if (!SCPI_ReplyIssuerLive(context)) {
+        LOG_E("SCPI: reply cut after the TCP client left; no error queued");
+        return;
+    }
+    context->cut_line_open = lineOpen ? TRUE : FALSE;
+    if (lineEndOnly && lineOpen) {
+        context->cut_error_owed = TRUE;
+        return;
+    }
+    SCPI_ReplyCutPush(context);
+}
+
+/* PR #1715 audit r4: more of a cut reply is lost -- a query processCommand
+ * does not run, a write the latch drops that carried a reply byte or a
+ * separator, an SD transfer not started, or the message's own line end
+ * refused. An owed -400 falls due. The flag is cleared first, so the -400's
+ * own error echo (dropped by the latch) cannot re-enter. A no-op otherwise. */
+void SCPI_ReplyCutLoss(scpi_t * context) {
+    if (!context->reply_cut || !context->cut_error_owed) {
+        return;
+    }
+    context->cut_error_owed = FALSE;
+    SCPI_ReplyCutPush(context);
+}
+
 size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
                            ScpiFramingGateFn mayFrame,
                            const char * data, size_t len) {
+    /* #1689: the message's reply is already cut, so nothing more of it is
+     * sent -- and the write says so, 0 bytes, so a caller that acts on a short
+     * write keeps what it did not send (LogMessageDump leaves the record in
+     * the ring) rather than being told it went (PR #1715 audit r1, finding 0).
+     * Callers that turn a short write into an error skip it for a cut, which
+     * has queued its own (SCPI_ShortReplyResult). */
+    if (context->reply_cut) {
+        /* PR #1715 audit r2 (option C): the one exception is the message's
+         * own line end after a cut that left the line open (SCPI_Parse sets
+         * cut_eol). It gets its own retry budget, and the checks any framing
+         * write gets: not to a TCP issuer that has left, and not into a stream
+         * armed on this transport unless this message put payload on the
+         * wire -- the rule the message's terminator follows uncut, so it adds
+         * a line end only where main would have one. Refused: given up,
+         * nothing owed, no second error. At most two budgets per message. */
+        if (!context->cut_eol) {
+            /* PR #1715 audit r4: a dropped write that carried a reply byte
+             * or a separator loses more of the message; line-end bytes alone
+             * are what the message's own line end replaces. */
+            const bool lost = (len > 0u)
+                    ? !SCPI_IsLineEndOnly(data, len)
+                    : (context->pending_delimiter
+                       || (context->owed_delimiters > 0u));
+            if (lost) {
+                SCPI_ReplyCutLoss(context);
+            }
+            return 0u;
+        }
+        if (!SCPI_ReplyIssuerLive(context)) {
+            return 0u;
+        }
+        bool eolCounted = false;
+        size_t eolWritten = 0u;
+        if (context->msg_payload || mayFrame(&eolCounted)) {
+            eolWritten = SCPI_WriteWithRetry(writeFn, data, len);
+            if (eolCounted) {
+                Streaming_ExitGatedCommand();
+            }
+        }
+        /* PR #1715 audits r3/r4: a cut on line-end bytes alone queued
+         * nothing yet. Delivered: the reply is whole, no error. Not: the
+         * -400 it owed, through the one decision (which rechecks the issuer
+         * after this write's sleeps). cut_eol is cleared first, so the
+         * transport's error echo meets a plain cut and writes nothing (no
+         * third budget). */
+        context->cut_eol = FALSE;
+        if (eolWritten < len) {
+            SCPI_ReplyCutLoss(context);
+        }
+        context->cut_error_owed = FALSE;
+        return eolWritten;
+    }
     const scpi_bool_t framing = context->framing_write || (len == 0u);
     bool counted = false;
     if (framing && !context->msg_payload && !mayFrame(&counted)) {
@@ -12502,15 +13041,60 @@ size_t SCPI_TransportWrite(scpi_t * context, ScpiTransportWriteFn writeFn,
         SCPI_TrackLineOpen(context, data, len, owedNow);
         return len;
     }
+    /* #1689: stop at the first write that does not get through, so a stalled
+     * link costs the cut ONE retry budget however many separators it owes
+     * (PR #1715 audit r1, finding 2). A separator that did not get through
+     * also cuts before the payload is offered. */
+    bool stalled = false;
+    char wireTail = '\0';           /* last separator byte that went out */
     size_t delimiterWritten = 0u;
-    while (context->owed_delimiters > 0u) {
+    while (!stalled && (context->owed_delimiters > 0u)) {
         context->owed_delimiters--;
-        delimiterWritten += SCPI_WriteWithRetry(writeFn, ";", 1);
+        const size_t n = SCPI_WriteWithRetry(writeFn, ";", 1);
+        delimiterWritten += n;
+        if (n > 0u) {
+            wireTail = ';';
+        } else {
+            stalled = true;
+        }
     }
-    delimiterWritten += SCPI_FlushPendingDelimiter(context, writeFn, len);
-    size_t written = SCPI_WriteWithRetry(writeFn, data, len);
+    if (!stalled) {
+        const size_t sepWanted = SCPI_PendingDelimiterLen(context);   /* before it clears */
+        const size_t sepWritten = SCPI_FlushPendingDelimiter(context, writeFn, len);
+        delimiterWritten += sepWritten;
+        if (sepWritten > 0u) {
+            /* SCPI_FlushPendingDelimiter writes ";" or SCPI_LINE_ENDING ";". */
+            wireTail = (sepWanted > 1u)
+                    ? (SCPI_LINE_ENDING ";")[sepWritten - 1u] : ';';
+        }
+        stalled = (sepWritten < sepWanted);
+    }
+    size_t written = stalled ? 0u : SCPI_WriteWithRetry(writeFn, data, len);
     if (counted) {
         Streaming_ExitGatedCommand();
+    }
+    if (stalled || (written < len)) {
+        /* Is the wire line left open? By the last byte that went out: this
+         * write's payload, else its last separator, else nothing of this
+         * write went out and the line is as the message left it. */
+        char lastOut = '\0';
+        if (written > 0u) {
+            lastOut = data[written - 1u];
+        } else if (wireTail != '\0') {
+            lastOut = wireTail;
+        }
+        const bool lineOpen = (lastOut != '\0') ? (lastOut != '\n')
+                                                : (context->line_open != FALSE);
+        /* Bytes of this message that reached the wire count as its payload,
+         * as in the uncut path below: mid-stream, that is what lets its line
+         * end through the framing gate, as main's terminator would be. */
+        if ((!framing && (written > 0u)) || (delimiterWritten > 0u)) {
+            context->msg_payload = TRUE;
+        }
+        SCPI_ReplyCut(context, lineOpen,
+                      !stalled && SCPI_IsLineEndOnly(data, len));
+        context->cut_after_cr = (context->cut_line_open && (lastOut == '\r'));
+        return written;
     }
     /* A separator that reached the wire has started this message's line as
      * surely as payload has, so it too obliges the message to close it: in

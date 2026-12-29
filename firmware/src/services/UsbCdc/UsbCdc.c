@@ -790,13 +790,33 @@ int UsbCdc_Wrapper_Write(uint8_t* buf, uint32_t len) {
         return -1;  // Previous write still in progress
     }
     gRunTimeUsbSttings.writeInProgress = true;
-
-    // Prepare buffer while in atomic section to prevent another task from corrupting it
-    memcpy(gRunTimeUsbSttings.dmaWriteBuffer, buf, (size_t)len);
-    gRunTimeUsbSttings.writeBufferLength = len;
     gRunTimeUsbSttings.writeTransferHandle = USB_DEVICE_CDC_TRANSFER_HANDLE_INVALID;
 
     taskEXIT_CRITICAL();
+
+    /* #1723: the copy runs OUTSIDE the critical section. Inside it, the copy
+     * into this uncached buffer masked interrupts for ~22 ns per byte, and in a
+     * USB-only auto layout the buffer is nearly the whole coherent pool, so
+     * after a host read pause one copy took 57 KB and 1.27 ms (measured): over
+     * ten sample periods at 8533 Hz. The streaming timer then lost ticks
+     * outright (one flag, one ISR) and the EOS task and scan missed periods.
+     *
+     * The critical section only has to cover the claim decision (dtrOpenEdge,
+     * the handle and writeInProgress above), which the USB interrupt also
+     * touches. The buffer, its size and the ring this copy reads from are
+     * owned by wMutex, which every caller holds here: this function is
+     * reached only as wCirbuf's callback from UsbCdc_BeginWrite's
+     * CircularBuf_ProcessBytes, under wMutex. Everything else that changes
+     * them takes wMutex too: UsbCdc_DmaSwapAcquire/Commit (pointer and size),
+     * UsbCdc_SetWriteBuffer, UsbCdc_AddToRing, UsbCdc_WriteToBufferUnless and
+     * UsbCdc_ReopenDropWrites (the ring). What can run during the copy
+     * without wMutex -- the DECONFIGURED/RESET/ERROR events, the USB task's
+     * teardown, the DTR latch, a late WRITE_COMPLETE (ignored unless its
+     * handle matches, and ours is INVALID until the driver call) -- changes
+     * only flags and handles, never the buffer, and could already land
+     * between the critical section and the driver call below. */
+    memcpy(gRunTimeUsbSttings.dmaWriteBuffer, buf, (size_t)len);
+    gRunTimeUsbSttings.writeBufferLength = len;
 
     // Call USB driver outside critical section (may block/take time)
     USB_DEVICE_CDC_RESULT writeResult = USB_DEVICE_CDC_Write(USB_DEVICE_CDC_INDEX_0,
@@ -1326,7 +1346,61 @@ size_t UsbCdc_WriteBuffFreeSize(UsbCdcData_t* client) {
     return freeSize;
 }
 
-size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) {
+/* #1641 (via #1621): the USB write ring's low-water mark -- the least free
+ * space a STREAM write saw, under wMutex, after its add or on an add refused
+ * for space (the ring at its fullest). UINT32_MAX = no stream write has reached
+ * the ring since the last reset. Only the stream producer
+ * (UsbCdc_WriteStreamToBuffer) is measured (fw#1643 r2): SCPI replies, echo
+ * and SD:GET chunks share the ring, so they still show as space a later stream
+ * write did not find, but a reply after STOP -- or into the idle-sized ring an
+ * SD:GET re-partitions to -- cannot move the finished session's mark. So the
+ * value freezes when the stream stops, like every other STR:STATS? field. A
+ * try-lock refusal is not recorded: it says the mutex was busy, not that the
+ * ring was full. Written in a critical section, only for a new minimum; read
+ * as one aligned 32-bit load.
+ *
+ * The reset takes no mutex (STATS:CLEar runs mid-stream, fw#1643 r1): it bumps
+ * gUsbRingEpoch in the same critical section. Each producer reads the epoch
+ * right after its wMutex take, before any free-space reading, and the note
+ * stores only if the epoch is unchanged -- so a reading taken before a reset
+ * is never recorded after it. volatile: read outside a critical section, and
+ * the compiler must not move that read past the free-space call. */
+static uint32_t gUsbRingMinFree = UINT32_MAX;
+static volatile uint32_t gUsbRingEpoch = 0u;
+
+static void UsbCdc_NoteRingFree(const UsbCdcData_t* client, size_t freeBytes, uint32_t epoch) {
+    if (client != &gRunTimeUsbSttings) {
+        return;
+    }
+    /* Clamped to INT32_MAX: the getter returns it as int32_t, and the
+     * sentinel UINT32_MAX can never be a reading. Rings are <= 128 KB. */
+    uint32_t f = (freeBytes > (size_t)INT32_MAX)
+                     ? (uint32_t)INT32_MAX : (uint32_t)freeBytes;
+    if (f < gUsbRingMinFree) {
+        taskENTER_CRITICAL();
+        if ((epoch == gUsbRingEpoch) && (f < gUsbRingMinFree)) {
+            gUsbRingMinFree = f;
+        }
+        taskEXIT_CRITICAL();
+    }
+}
+
+int32_t UsbCdc_GetRingMinFreeBytes(void) {
+    uint32_t f = gUsbRingMinFree;
+    return (f == UINT32_MAX) ? -1 : (int32_t)f;
+}
+
+void UsbCdc_ResetRingMetrics(void) {
+    /* A critical section only: never blocks, so it is safe mid-stream. */
+    taskENTER_CRITICAL();
+    gUsbRingMinFree = UINT32_MAX;
+    gUsbRingEpoch++;
+    taskEXIT_CRITICAL();
+}
+
+/* The one add-to-ring body. `measure` is true only for the stream producer
+ * (UsbCdc_WriteStreamToBuffer): see gUsbRingMinFree. */
+static size_t UsbCdc_AddToRing(UsbCdcData_t* client, const char* data, size_t len, bool measure) {
 #if PB_PROFILE_COUNTERS
     uint32_t wbStart = _CP0_GET_COUNT();
 #endif
@@ -1342,17 +1416,24 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     if (xSemaphoreTake(client->wMutex, 0) != pdTRUE) {
         return 0;  // Mutex busy, can't write now
     }
+    const uint32_t ringEpoch = gUsbRingEpoch;   /* #1641: before any free-space reading */
 
     // All-or-nothing: only write if full packet fits. Prevents convoy effect
     // where tiny partial writes burn CPU on mutex cycles. Callers retry via
     // Streaming_WriteWithRetry — no data loss.
     size_t currentFree = CircularBuf_NumBytesFree(&client->wCirbuf);
     if (currentFree < len) {
+        if (measure) {
+            UsbCdc_NoteRingFree(client, currentFree, ringEpoch);   /* #1641: refused for space */
+        }
         xSemaphoreGive(client->wMutex);
         return 0;
     }
 
     size_t bytesAdded = CircularBuf_AddBytes(&client->wCirbuf, (uint8_t*) data, len);
+    if (measure) {
+        UsbCdc_NoteRingFree(client, CircularBuf_NumBytesFree(&client->wCirbuf), ringEpoch);   /* #1641 */
+    }
     xSemaphoreGive(client->wMutex);
 
 #if PB_PROFILE_COUNTERS
@@ -1364,6 +1445,14 @@ size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) 
     }
 #endif
     return bytesAdded;
+}
+
+size_t UsbCdc_WriteToBuffer(UsbCdcData_t* client, const char* data, size_t len) {
+    return UsbCdc_AddToRing(client, data, len, false);
+}
+
+size_t UsbCdc_WriteStreamToBuffer(const char* data, size_t len) {
+    return UsbCdc_AddToRing(&gRunTimeUsbSttings, data, len, true);
 }
 
 size_t UsbCdc_WriteToBufferUnless(const char* data, size_t len, bool (*refuse)(void)) {

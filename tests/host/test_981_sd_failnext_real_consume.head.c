@@ -199,7 +199,7 @@ static struct {
     sd_card_manager_processState_t currentProcessState;
     SYS_FS_HANDLE fileHandle;
     uint8_t *writeBuffer;
-    uint16_t sdCardWriteBufferOffset;
+    uint32_t sdCardWriteBufferOffset;   /* #1631: widened, as the real field */
     size_t writeBufferLength;
     /* #924: folded in SDCardWrite() after a successful write. uint32_t to
      * match sd_card_manager.c's real field exactly. */

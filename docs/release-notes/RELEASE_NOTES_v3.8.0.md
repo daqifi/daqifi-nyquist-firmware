@@ -5,6 +5,12 @@
 newest non-draft, *non-prerelease* release carrying a `.hex`, so tagging this a
 pre-release deliberately keeps it out of the customer update path while it
 soaks. Devices on the updater continue to receive **v3.7.2**.
+**Correction (2026-12-26, #1758):** the sentence above is wrong. An app that
+asks for pre-releases, as `daqifi-app` does (Daqifi.Core 2.4.0), offers the
+highest-versioned non-draft release that has a `.hex`, pre-releases included,
+so this pre-release, which carries a `.hex`, could be offered to customers
+while it was the highest version. Later full releases are higher, so it is not
+offered now. See #1742.
 **Baseline:** v3.7.2 (last full release). Supersedes the **v3.7.3 pre-release**,
 whose 15 cherry-picked SD/cap fixes are all included here.
 

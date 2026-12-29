@@ -1049,7 +1049,9 @@ Per-channel CSV is **~7× PB**; fixed overhead **~3.4× PB**.
    rates — USB CSV reaches 17,000 Hz at one channel, above PB's
    16,500 — but CSV's ceiling falls below PB's as channels are added
    (16 ch OBDiag=OFF: PB 11,000 vs CSV 7,000), because CSV/JSON are
-   FPU-bound per channel per sample.
+   FPU-bound per channel per sample. Those CSV figures did not record
+   their voltage precision; see the note above the Session 24 tables
+   ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).
 
 #### Implication for jitter
 
@@ -1234,6 +1236,8 @@ Phase 2: 120-second endurance at each ceiling. Total runtime: 7h 45min.
 
 #### Zero-loss ceilings (post-intervention) vs docs/STREAMING_AND_ADC.md (pre-intervention)
 
+> **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this session's four tables did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. The Protocol Buffers rows are binary and not affected.
+
 USB PB:
 
 | Config | Pre | Post | Δ |
@@ -1286,6 +1290,8 @@ their Phase 1 ceiling was 1 step too high for sustained operation.
 All were multi-channel SD/CSV configs where drop growth is slow
 enough to be invisible in a 15s ceiling probe but accumulates over
 120s:
+
+> **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown.
 
 | Config | Phase 1 ceiling | True sustained |
 |---|---:|---:|
@@ -1402,6 +1408,8 @@ NoCap benchmark mode, fullscale test pattern. Results CSV:
 **Elapsed**: 6h0m.
 
 **New high-water marks**:
+
+> **CSV voltage precision not recorded ([#1750](https://github.com/daqifi/daqifi-nyquist-firmware/issues/1750)).** The CSV runs behind this table did not record their voltage precision (`CONFigure:VOLTage:PRECision`). At the default of 4 decimals the CSV encoder formats each value as a decimal, which costs encoder CPU and makes each row longer, so sustained CSV rates can be lower than shown. The Protocol Buffers rows are binary and not affected.
 
 | Mode | Config | Rate | KB/s | Prior best |
 |---|---|---:|---:|---:|

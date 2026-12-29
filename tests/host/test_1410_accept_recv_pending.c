@@ -42,6 +42,7 @@ static uint8_t gReply[64];    /* the canned reply hif_receive hands back */
 static unsigned gAccepts;
 static uint8_t gBuf[64];
 static SOCKET gAcceptedSock;
+static int8_t gHifRet = M2M_SUCCESS;  /* #1733: what hif_send returns */
 
 int8_t hif_send(uint8_t u8Gid, uint8_t u8Opcode, uint8_t *pu8CtrlBuf, uint16_t u16CtrlBufSize,
                 uint8_t *pu8DataBuf, uint16_t u16DataSize, uint16_t u16DataOffset)
@@ -58,7 +59,7 @@ int8_t hif_send(uint8_t u8Gid, uint8_t u8Opcode, uint8_t *pu8CtrlBuf, uint16_t u
         gLastSendSession = ((tstrSendCmd *) pu8CtrlBuf)->u16SessionID;
     }
     if (op == SOCKET_CMD_CLOSE) gCloseCmds++;
-    return M2M_SUCCESS;
+    return gHifRet;
 }
 
 int8_t hif_receive(uint32_t u32Addr, uint8_t *pu8Buf, uint16_t u16Sz, uint8_t isDone)
@@ -123,6 +124,7 @@ static void fresh(void)
     gAcceptedSock = -1;
     gLastRecvSession = 0;
     gu32DaqifiRecvSessionDiscards = 0;
+    gHifRet = M2M_SUCCESS;
 }
 
 TEST(an_adopted_reused_number_arms_a_receive) {
@@ -160,6 +162,40 @@ TEST(a_second_recv_while_one_is_outstanding_still_sends_nothing) {
     ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
     ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
     ASSERT_EQ(gRecvCmds, 1u);
+}
+
+/* #1733: a receive request the module refuses (hif_send fails -- a zero grant,
+ * M2M_ERR_MEM_ALLOC) leaves nothing pending, so the patched recv() clears the
+ * flag and the next recv() sends a request. The vendor file kept the flag set:
+ * the second recv() sent nothing, returned success, and the socket could never
+ * be armed again (upstream wireless_wifi#9). */
+TEST(a_refused_recv_leaves_nothing_pending_and_the_next_one_is_sent) {
+    fresh();
+    winc_accepts(2);
+    gHifRet = M2M_ERR_MEM_ALLOC;
+    ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_BUFFER_FULL);
+    ASSERT_EQ(gastrSockets[2].bIsRecvPending, 0);
+    gHifRet = M2M_SUCCESS;
+    ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gRecvCmds, 2u);
+    ASSERT_EQ(gastrSockets[2].bIsRecvPending, 1);
+}
+
+/* #1733 r4 audit: any other hif_send() failure may come after the request
+ * reached the module (its chip_sleep() tail returns a bus error after the
+ * hand-back, with no reset), so the flag stays set and the next recv() sends
+ * nothing: one receive outstanding, never two. Clearing on every failure armed
+ * a second RECV here. */
+TEST(a_failure_after_delivery_keeps_the_receive_pending_and_sends_no_second) {
+    fresh();
+    winc_accepts(2);
+    gHifRet = M2M_ERR_BUS_FAIL;
+    ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_INVALID);   /* not a refusal */
+    ASSERT_EQ(gastrSockets[2].bIsRecvPending, 1);
+    gHifRet = M2M_SUCCESS;
+    ASSERT_EQ(recv(2, gBuf, sizeof gBuf, 0), SOCK_ERR_NO_ERROR);
+    ASSERT_EQ(gRecvCmds, 1u);
+    ASSERT_EQ(gastrSockets[2].bIsRecvPending, 1);
 }
 
 /* #1428: a RECV reply whose session does not match the entry's is
@@ -315,5 +351,7 @@ int main(void) {
     RUN(residual_a_recv_before_the_handler_still_carries_the_old_session);
     RUN(a_send_for_the_old_client_in_the_accept_gap_is_refused);
     RUN(send_without_an_expectation_is_the_vendors);
+    RUN(a_refused_recv_leaves_nothing_pending_and_the_next_one_is_sent);
+    RUN(a_failure_after_delivery_keeps_the_receive_pending_and_sends_no_second);
     return TEST_SUMMARY();
 }
