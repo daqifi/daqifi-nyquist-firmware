@@ -373,15 +373,18 @@ typedef struct s_tcpServerContext
      *    SocketEventCallback (single task) — plain ++ is safe; the 32-bit read
      *    is atomic and the SCPI reader's critical section keeps the snapshot
      *    coherent.
-     *  - clientForceClosed / listenReopens / listenHardResets: self-heal action
-     *    counts, single-writer (0 until Opt 1/2/3 land). */
+     *  - clientForceClosed: #1790 closes of an adopted connection, written
+     *    from SocketEventCallback inside a critical section (STATS:CLEar
+     *    zeroes it from the SCPI task).
+     *  - listenReopens / listenHardResets: self-heal action counts,
+     *    single-writer (0 until Opt 2/3 land). */
     uint32_t socketOpenFails;   /* socket()/bind() HIF-send failure in OpenSocket — nonzero = WINC TCP-table exhaustion (the H2 smoking gun). CROSS-TASK: guard with taskENTER_CRITICAL */
     uint32_t listenFails;       /* SOCKET_MSG_LISTEN reported status != 0 (single-writer: SocketEventCallback) */
     uint32_t acceptFails;       /* SOCKET_MSG_ACCEPT arrived with a NULL message (single-writer: SocketEventCallback) */
     uint32_t acceptRefused;     /* one-client policy refused a 2nd connect — climbing = PATH-2 zombie churn (single-writer: SocketEventCallback) */
     uint32_t acceptAdopted;     /* #1428: accept reused the held number and adopted it (#1410) (single-writer: SocketEventCallback) */
     uint32_t adoptLatchedAbortSkips; /* #1418: an adopted client's first CONN_ABORTED skipped as its predecessor's (writer: SocketEventCallback, critical section) */
-    uint32_t clientForceClosed; /* self-heal: dead client force-closed (0 until Opt 1) */
+    uint32_t clientForceClosed; /* #1790: an adopted connection closed -- the old client's data came first, or a receive was pending at the accept (writer: SocketEventCallback, critical section) */
     uint32_t listenReopens;     /* self-heal: host re-listen count (0 until Opt 2) */
     uint32_t listenHardResets;  /* self-heal: WINC HardReset escalations (0 until Opt 3) */
 } wifi_tcp_server_context_t;
@@ -473,7 +476,8 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock);
 /**
  * #1410: the one-client admission decision for a socket the WINC just
  * accepted. Returns true when `sock` now owns the slot (published), false
- * when it was refused (shut down, counted in acceptRefused).
+ * when it was refused (shut down, counted in acceptRefused) or, after an
+ * adoption, closed by #1790 (shut down, counted in clientForceClosed).
  *
  *  - slot empty: publish `sock`.
  *  - slot held by a DIFFERENT number: refuse `sock`, as before (#452).
@@ -483,6 +487,8 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock);
  *    WINC, and memset the entry we are about to use -- reset the client
  *    buffers, and publish `sock`. Refusing here held the slot, with no live
  *    client, until the idle watchdog (#1410: 6/6 holds, 0/11 otherwise).
+ *    #1790: if a receive was still outstanding at the module for the old
+ *    connection, close `sock` instead of publishing it (see the .c).
  *
  * Called only from SocketEventCallback (the accept handler), which is the
  * single writer of acceptRefused and connGeneration.
@@ -530,6 +536,13 @@ void wifi_tcp_server_ClientGone(SOCKET sock);
 /** #1418: the client delivered data; any later error is its own.
  *  WINC task only (SocketEventCallback). */
 void wifi_tcp_server_NoteRecvData(void);
+
+/** #1790: true, at most once per adoption, when an adopted client's first
+ *  receive reply is data while the #1418 skip is armed: the old client's
+ *  unread commands. The client has then been closed (counted in
+ *  clientForceClosed), and the caller must drop the data unprocessed.
+ *  WINC task only (SocketEventCallback). */
+bool wifi_tcp_server_TakeAdoptedLeftoverData(SOCKET sock);
 
 /** #1428: STATS:CLEar's reset of the WINC driver's session-discard count. */
 void wifi_tcp_server_ClearRecvSessionDiscards(void);
@@ -643,7 +656,7 @@ typedef struct {
     uint32_t acceptAdopted;        /* #1428 */
     uint32_t adoptLatchedAbortSkips;  /* #1418 */
     uint32_t recvSessionDiscards;  /* #1428: RECV replies the WINC driver discarded on a session mismatch */
-    uint32_t clientForceClosed;
+    uint32_t clientForceClosed;    /* #1790: adopted connections closed */
     uint32_t listenReopens;
     uint32_t listenHardResets;
     uint32_t listenState;        /* 0 = closed, 1 = open */

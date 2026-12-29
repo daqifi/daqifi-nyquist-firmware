@@ -7,10 +7,15 @@
  *
  * The scenario is the one the #1410 fix makes reachable: the held client's
  * recv() is outstanding (bIsRecvPending = 1) when the WINC accepts a NEW
- * connection under that same number. wifi_tcp_server_AdmitAccepted adopts it
- * without shutdown(), so nothing memsets the entry; the accept handler itself
- * has to clear the flag, or recv() on the adopted connection is a silent
- * no-op (returns 0, sends nothing) and the client is never served.
+ * connection under that same number. wifi_tcp_server_AdmitAccepted adopted
+ * it without shutdown(), so nothing memset the entry; the accept handler
+ * itself has to clear the flag, or recv() on the adopted connection is a
+ * silent no-op (returns 0, sends nothing) and the client is never served.
+ * Since #1790 the application closes such an adoption at the accept (the
+ * flag's old value, kept for socketDaqifiRecvPendingAtAccept, says a receive
+ * was outstanding), and that shutdown() memsets the entry. The clear stays:
+ * a freshly accepted connection has no receive outstanding at the module,
+ * whatever the application does next.
  *
  * Fails on the vendor file: the upstream accept handler sets bIsUsed, the SSL
  * flags, the data offset and the session ID, and nothing else.

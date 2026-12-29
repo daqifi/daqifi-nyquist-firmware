@@ -321,6 +321,38 @@ void wifi_tcp_server_NoteRecvData(void) {
     gLatchedAbortExpected = false;   // aligned store: atomic
 }
 
+/* #1790: an adopted connection whose FIRST receive reply is data while the
+ * #1418 skip is still armed. With no receive outstanding at the accept, the
+ * module reports what it still holds for the old connection first: its end
+ * (-12) in the everyday case, which the #1418 skip takes, or -- when the old
+ * client stopped reading and its commands stayed queued at the module -- those
+ * commands. Data before the old end is therefore the old client's, and running
+ * it would answer the new client with another client's replies and leave every
+ * later client one connection behind. Take it: count it, and close the client
+ * through the ordinary close (CloseClientSocket logs a refused close, #1734).
+ * The caller discards the data, so none of it reaches the console.
+ * One chance only, as the #1418 skip: any reply clears the flag.
+ * Residual, the #1407 class: the close names only the number. If this client
+ * ended and the number was reused before the close reaches the module, the
+ * close would end that next client. Not reproduced.
+ * WINC task only (SocketEventCallback), like the arming in AdmitAccepted. */
+bool wifi_tcp_server_TakeAdoptedLeftoverData(SOCKET sock) {
+    bool take;
+    taskENTER_CRITICAL();
+    take = gLatchedAbortExpected && (sock == gpServerData->client.clientSocket);
+    gLatchedAbortExpected = false;
+    if (take) {
+        gpServerData->clientForceClosed++;   // STATS:CLEar zeroes it from SCPI
+    }
+    taskEXIT_CRITICAL();
+    if (take) {
+        LOG_I("TCP: adopted sock=%d: first receive was the old client's data; "
+              "dropped, client closed (#1790)", (int) sock);
+        wifi_tcp_server_CloseClientSocket();
+    }
+    return take;
+}
+
 void wifi_tcp_server_PublishAccepted(SOCKET sock) {
     // #676: stamp the idle clock BEFORE publishing the socket.  The watchdog
     // gates on HasActiveClient (clientSocket >= 0); a live socket must always
@@ -359,6 +391,7 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
     // the length without blocking, and this task cannot run in the middle
     // of it, so a byte is either consumed there or counted here, never both.
     size_t discarded = 0;
+    bool closeAdopted = false;   // #1790
     // #1428 r9 audit: the adoption is COUNTED inside this section too.
     // STATS:CLEar zeroes acceptAdopted from the higher-priority SCPI task, so
     // a plain ++ outside it could be preempted between its load and store and
@@ -372,6 +405,17 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
         discarded = gpServerData->client.readBufferLength;
         gpServerData->client.readBufferLength = 0;
         gpServerData->acceptAdopted++;
+        // #1790: a receive was outstanding at the module for the old
+        // connection. The module answers it with an old event that the driver
+        // drops on the session check, and the host cannot tell which event it
+        // was. If it was not the old end, that end arrives later, unskipped,
+        // and every later client is one connection behind (E: RC2, a pending
+        // reply of the old client's data, then -12). Close the new connection
+        // at the accept; the client reconnects onto an empty slot.
+        closeAdopted = (socketDaqifiRecvPendingAtAccept(sock) != 0U);
+        if (closeAdopted) {
+            gpServerData->clientForceClosed++;   // STATS:CLEar zeroes it from SCPI
+        }
     }
     taskEXIT_CRITICAL();
     if (adopt) {
@@ -383,6 +427,20 @@ bool wifi_tcp_server_AdmitAccepted(SOCKET sock) {
               "%u rx bytes discarded (#1410)",
               (int) sock, (unsigned) discarded);
         wifi_tcp_server_CloseClientSocket();
+        if (closeAdopted) {
+            // The slot is empty and nothing was published, so this number has
+            // no state on our side: its synchronous shutdown is safe, as for
+            // a refused second client below.
+            LOG_I("TCP: adopted sock=%d had a receive pending at the module: "
+                  "closed at the accept (#1790)", (int) sock);
+            gLatchedAbortExpected = false;
+            int8_t rc = shutdown(sock);
+            if (rc != SOCK_ERR_NO_ERROR) {
+                LOG_E("TCP: shutdown(adopted sock=%d) failed rc=%d",
+                      (int) sock, (int) rc);
+            }
+            return false;
+        }
     } else if (held >= 0) {
         // One client per port: refuse the just-accepted socket, NOT the
         // active client's. Shutting down the streaming socket from this

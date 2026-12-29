@@ -9830,9 +9830,11 @@ $(TCPISSUER1073_BIN): check_1073_tcp_issuer.py test_1073_tcp_issuer.scaffold.c .
 
 # fw#1410: a socket the WINC accepts under the number the server still holds
 # means the held connection is gone at the chip, so it is adopted without
-# shutdown() instead of refused. check_1410 runs the REAL admission decision
-# (wifi_tcp_server_AdmitAccepted) against stand-ins with 10 mutants and pins
-# the accept handler's call. test_1410 drives the REAL socket.c accept
+# shutdown() instead of refused; since #1790 an adoption is closed when a
+# receive was still outstanding at the accept, or when its first reply is the
+# old client's data. check_1410 runs the REAL admission decision
+# (wifi_tcp_server_AdmitAccepted) against stand-ins with its mutants and pins
+# the accept and receive handlers' calls. test_1410 drives the REAL socket.c accept
 # handler: a reused entry whose recv() was outstanding must still arm one
 # (fails on the vendor file, which never clears bIsRecvPending on accept).
 ADMIT1410_BIN := run_1410_admit_tests
