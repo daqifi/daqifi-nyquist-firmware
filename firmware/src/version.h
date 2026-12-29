@@ -16,7 +16,7 @@ extern "C" {
 #define HARDWARE_REVISION "2.0.0"
 
 //! Firmware revision string
-#define FIRMWARE_REVISION "3.10.0"
+#define FIRMWARE_REVISION "3.11.0"
 
 /* #1767: which tool built this image, reported as identity.build in
  * CONF:CAP:JSON?. tools/release/cut_release.sh adds DAQIFI_BUILD_KIND=1 to
