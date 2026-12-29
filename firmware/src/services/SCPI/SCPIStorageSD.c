@@ -771,32 +771,33 @@ static const char* SD_ResolveOperand(const char *p, size_t *pLen,
     return SD_StripConfiguredDir(p, pLen, directory);
 }
 
-/* #1777: claim for SD:GET, SD:CRC or SD:DELete, then refuse if SD:DIRectory
- * moved since the operand was resolved. SD_ResolveOperand strips "<dir>/"
- * against the LIVE directory before the claim, and the SD task joins opFile
- * to the directory it reads at OPEN_FILE (sd_OperandPath). A USB
- * SD:DIRectory (priority 7) can preempt a TCP handler (priority 2) between
- * the strip and the claim, and the command would then act on the same name in
- * the NEW directory -- a DELete deleting a file nobody named, answered OK.
- * Under the claim the setter is refused (sd_card_manager_NameStageBusy), so
- * the directory cannot move after this compare: the same snapshot-and-recheck
- * SD:FILE makes with dirGenAtStrip. `dirGenAtResolve` is gSdDirGeneration
- * read BEFORE SD_ResolveOperand, which also catches an unlocked read of the
- * directory torn by that preemption. A rooted operand ("/<path>") never reads
- * the directory, so it is exempt. On refusal the claim is released here. */
-static bool SD_ClaimOperandOrRefuse(scpi_t *context, const char *cmd,
-                                    uint32_t dirGenAtResolve, bool rooted)
+/* #1777: called right AFTER SD_ClaimOrRefuse succeeded in SD:GET, SD:CRC and
+ * SD:DELete. Returns TRUE when it HAS REFUSED, like SD_RefuseIfSuspended, and
+ * then the claim is already released here.
+ *
+ * SD_ResolveOperand strips "<dir>/" against the LIVE directory before the
+ * claim, and the SD task joins opFile to the directory it reads at OPEN_FILE
+ * (sd_OperandPath). A USB SD:DIRectory (priority 7) can preempt a TCP handler
+ * (priority 2) between the strip and the claim, and the command would then act
+ * on the same name in the NEW directory -- a DELete deleting a file nobody
+ * named, answered OK. Under the claim the setter is refused
+ * (sd_card_manager_NameStageBusy, checked in the same critical section as its
+ * write and its gSdDirGeneration bump), so the directory cannot move after
+ * this compare: the same snapshot-and-recheck SD:FILE makes with
+ * dirGenAtStrip. `dirGenAtResolve` is gSdDirGeneration read BEFORE
+ * SD_ResolveOperand, which also catches an unlocked read of the directory torn
+ * by that preemption. A rooted operand ("/<path>") never reads the directory,
+ * so it is exempt. */
+static bool SD_RefuseIfDirMoved(scpi_t *context, const char *cmd,
+                                uint32_t dirGenAtResolve, bool rooted)
 {
-    if (!SD_ClaimOrRefuse(context, cmd)) {
+    if (rooted || gSdDirGeneration == dirGenAtResolve) {
         return false;
     }
-    if (!rooted && gSdDirGeneration != dirGenAtResolve) {
-        sd_card_manager_ReleaseClaim();
-        /* log_budget: max=6 */
-        LOG_E("SD:%s refused: SD:DIRectory changed while the operand was resolved; resend", cmd);
-        SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
-        return false;
-    }
+    sd_card_manager_ReleaseClaim();
+    /* log_budget: max=6 */
+    LOG_E("SD:%s refused: SD:DIRectory changed while the operand was resolved; resend", cmd);
+    SCPI_ErrorPush(context, SCPI_ERROR_EXECUTION_ERROR);
     return true;
 }
 
@@ -1804,7 +1805,10 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
      * reads the SCPI context, so it stays ahead of the claim -- which also
      * preserves the #610 behaviour that a MALFORMED request is rejected
      * without disturbing a cached CRC. */
-    if (!SD_ClaimOperandOrRefuse(context, "CRC", dirGen, rooted)) {
+    if (!SD_ClaimOrRefuse(context, "CRC")) {
+        return SCPI_RES_ERR;
+    }
+    if (SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted)) {   /* #1777 */
         return SCPI_RES_ERR;
     }
     /* #724: transient operand, not the logging target `file`. */
@@ -2139,7 +2143,11 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
      * decides which interface this file is delivered to, so a lost race here
      * sends a client's file to the OTHER transport. The two validation paths
      * inside the block release the claim before bailing. */
-    if (!SD_ClaimOperandOrRefuse(context, "GET", dirGen, rooted)) {
+    if (!SD_ClaimOrRefuse(context, "GET")) {
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+    if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted)) {   /* #1777 */
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
@@ -4174,7 +4182,11 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
     /* #829: claim before writing the shared operand -- otherwise a second
      * caller could overwrite opFile between this write and the mode
      * assignment, and the winner would delete the LOSER's filename. */
-    if (!SD_ClaimOperandOrRefuse(context, "DELete", dirGen, rooted)) {
+    if (!SD_ClaimOrRefuse(context, "DELete")) {
+        result = SCPI_RES_ERR;
+        goto __exit_point;
+    }
+    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {   /* #1777 */
         result = SCPI_RES_ERR;
         goto __exit_point;
     }

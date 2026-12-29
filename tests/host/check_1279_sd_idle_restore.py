@@ -143,7 +143,7 @@ def check(sd_src, iface_src, usb_src=None, wifi_src=None):
     call = once(g, r"\bSCPI_RestoreIdleSdBuffers\(", "GET: restore call")
     ready = first(g, r"\bsd_card_manager_ReadBufferReady\(",
                   "GET: ReadBufferReady")
-    claim = first(g, r"\bSD_Claim(?:Operand)?OrRefuse\(", "GET: SD claim")  # fw#1777 helper
+    claim = first(g, r"\bSD_ClaimOrRefuse\(", "GET: SD claim")
     if not call < ready < claim:
         raise AssertionError("GET: restore must precede ReadBufferReady() and "
                              "the SD claim (call=%d ready=%d claim=%d)"

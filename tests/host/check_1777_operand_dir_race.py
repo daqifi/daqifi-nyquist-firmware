@@ -4,7 +4,7 @@ between the operand's resolution and the claim. Runs the REAL handler text.
 
 Extracts, VERBATIM (`hash_function.py`'s extractor, as check_1160/1265 do):
   SCPIStorageSD.c    SD_StripConfiguredDir, SD_ResolveOperand, SD_ClaimOrRefuse,
-                     SD_ClaimOperandOrRefuse, SCPI_StorageSDCrcStart,
+                     SD_RefuseIfDirMoved, SCPI_StorageSDCrcStart,
                      SCPI_StorageSDGetData, SCPI_StorageSDDelete
   sd_card_manager.c  sd_OperandPath (the join the SD task opens)
 splices them into `test_1777_operand_dir_race.scaffold.c`, compiles and RUNS
@@ -12,6 +12,11 @@ it, then does the same for each MUTANT and requires the NAMED case to go red.
 The scaffold's TryClaim stand-in performs the other transport's SD:DIRectory
 write just before it grants the claim, so the race is deterministic; see its
 header for what that does and does not establish.
+
+It also pins the REVERSE direction (a TCP SD:DIRectory preempted by a USB
+GET/CRC/DELete) on the setter's text: the NameStageBusy check, the directory
+write and the gSdDirGeneration bump in that order inside ONE critical section,
+with two mutants of that order that must be caught. A pin of text, not a run.
 
   python3 check_1777_operand_dir_race.py               # baseline + mutants
   python3 check_1777_operand_dir_race.py --out BIN     # publish the binary
@@ -42,10 +47,10 @@ SCAFFOLD = os.path.join(HERE, "test_1777_operand_dir_race.scaffold.c")
 
 # In definition order: each may call only those before it (or a stand-in).
 SD_FUNCS = ("SD_StripConfiguredDir", "SD_ResolveOperand", "SD_ClaimOrRefuse",
-            "SD_ClaimOperandOrRefuse", "SCPI_StorageSDCrcStart",
+            "SD_RefuseIfDirMoved", "SCPI_StorageSDCrcStart",
             "SCPI_StorageSDGetData", "SCPI_StorageSDDelete")
 # Absent before #1777; the handlers there do not call it.
-OPTIONAL = ("SD_ClaimOperandOrRefuse",)
+OPTIONAL = ("SD_RefuseIfDirMoved",)
 MGR_FUNC = "sd_OperandPath"
 
 RACE = ("CRC_race_prefixed", "GET_race_prefixed", "DEL_race_prefixed")
@@ -54,39 +59,76 @@ CONTROLS = ("CRC_control", "GET_control", "DEL_control")
 # (name, function, old text, new text, cases of which at least one must go red).
 # Each `old` must occur exactly once in that function's text.
 MUTANTS = (
-    ("recheck_dropped", "SD_ClaimOperandOrRefuse",
-     "if (!rooted && gSdDirGeneration != dirGenAtResolve) {",
-     "if (0) {",
+    ("recheck_dropped", "SD_RefuseIfDirMoved",
+     "if (rooted || gSdDirGeneration == dirGenAtResolve) {",
+     "if (1) {",
      RACE),
-    ("recheck_before_the_claim", "SD_ClaimOperandOrRefuse",
-     "    if (!SD_ClaimOrRefuse(context, cmd)) {\n        return false;\n    }\n"
-     "    if (!rooted && gSdDirGeneration != dirGenAtResolve) {",
-     "    if (!rooted && gSdDirGeneration != dirGenAtResolve) {\n"
-     "        return false;\n    }\n"
-     "    if (!SD_ClaimOrRefuse(context, cmd)) {\n        return false;\n    }\n"
-     "    if (0) {",
-     RACE),
-    ("claim_not_released_on_refusal", "SD_ClaimOperandOrRefuse",
-     "        sd_card_manager_ReleaseClaim();\n",
+    ("claim_not_released_on_refusal", "SD_RefuseIfDirMoved",
+     "    sd_card_manager_ReleaseClaim();\n",
      "",
      RACE),
-    ("rooted_not_exempt", "SD_ClaimOperandOrRefuse",
-     "if (!rooted && gSdDirGeneration != dirGenAtResolve) {",
-     "if (gSdDirGeneration != dirGenAtResolve) {",
+    ("rooted_not_exempt", "SD_RefuseIfDirMoved",
+     "if (rooted || gSdDirGeneration == dirGenAtResolve) {",
+     "if (gSdDirGeneration == dirGenAtResolve) {",
      ("CRC_race_rooted", "GET_race_rooted", "DEL_race_rooted")),
-    ("crc_claims_without_the_recheck", "SCPI_StorageSDCrcStart",
-     'SD_ClaimOperandOrRefuse(context, "CRC", dirGen, rooted)',
-     'SD_ClaimOrRefuse(context, "CRC")',
+    ("del_recheck_before_the_claim", "SCPI_StorageSDDelete",
+     '    if (!SD_ClaimOrRefuse(context, "DELete")) {\n'
+     '        result = SCPI_RES_ERR;\n        goto __exit_point;\n    }\n'
+     '    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {',
+     '    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {\n'
+     '        result = SCPI_RES_ERR;\n        goto __exit_point;\n    }\n'
+     '    if (!SD_ClaimOrRefuse(context, "DELete")) {',
+     ("DEL_race_prefixed",)),
+    ("crc_skips_the_recheck", "SCPI_StorageSDCrcStart",
+     'if (SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted)) {',
+     'if (0) {',
      ("CRC_race_prefixed",)),
-    ("get_claims_without_the_recheck", "SCPI_StorageSDGetData",
-     'SD_ClaimOperandOrRefuse(context, "GET", dirGen, rooted)',
-     'SD_ClaimOrRefuse(context, "GET")',
+    ("get_skips_the_recheck", "SCPI_StorageSDGetData",
+     'if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted)) {',
+     'if (0) {',
      ("GET_race_prefixed",)),
-    ("del_claims_without_the_recheck", "SCPI_StorageSDDelete",
-     'SD_ClaimOperandOrRefuse(context, "DELete", dirGen, rooted)',
-     'SD_ClaimOrRefuse(context, "DELete")',
+    ("del_skips_the_recheck", "SCPI_StorageSDDelete",
+     'if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {',
+     'if (0) {',
      ("DEL_race_prefixed",)),
 )
+
+
+# The reverse direction: a TCP SD:DIRectory preempted by a USB GET/CRC/DELete.
+# It is closed only because the setter checks NameStageBusy, writes the
+# directory and bumps the generation inside ONE critical section, so a claim
+# taken in between is impossible and a claim taken before is seen. Pinned in
+# order on the setter's comment-stripped text (hash_function.hashed_code).
+SETTER = "SCPI_StorageSDDirectorySet"
+SETTER_ORDER = ("taskENTER_CRITICAL();",
+                "busy = sd_card_manager_NameStageBusy();",
+                "memcpy(pSDCardRuntimeConfig->directory, pBuff, pathLen);",
+                "gSdDirGeneration++;",
+                "taskEXIT_CRITICAL();")
+SETTER_MUTANTS = (
+    ("bump_after_the_critical_section",
+     "gSdDirGeneration++;", "", "taskEXIT_CRITICAL();",
+     "taskEXIT_CRITICAL(); gSdDirGeneration++;"),
+    ("busy_check_before_the_critical_section",
+     "taskENTER_CRITICAL(); busy = sd_card_manager_NameStageBusy();",
+     "busy = sd_card_manager_NameStageBusy(); taskENTER_CRITICAL();",
+     None, None),
+)
+
+
+def setter_problem(code):
+    """None when SETTER_ORDER occurs in order with no critical-section exit
+    before the bump, else why not. `code` is hashed_code(setter)."""
+    pos, at = 0, []
+    for tok in SETTER_ORDER:
+        i = code.find(tok, pos)
+        if i < 0:
+            return "%r not found after the previous step" % tok
+        at.append(i)
+        pos = i + len(tok)
+    if "taskEXIT_CRITICAL();" in code[at[0]:at[3]]:
+        return "the critical section closes before the generation bump"
+    return None
 
 
 class Refused(Exception):
@@ -164,8 +206,8 @@ def verdicts(out):
 
 def must_fail_on(rev):
     funcs, op = units(rev)
-    if "SD_ClaimOperandOrRefuse" in funcs:
-        print("note: %s already has SD_ClaimOperandOrRefuse" % rev)
+    if "SD_RefuseIfDirMoved" in funcs:
+        print("note: %s already has SD_RefuseIfDirMoved" % rev)
     with tempfile.TemporaryDirectory(prefix="t1777_") as wd:
         rc, out, _ = compile_run(render(funcs, op), wd, "rev")
     sys.stdout.write(out)
@@ -193,8 +235,29 @@ def main(argv):
         if os.path.lexists(out_exe):
             os.remove(out_exe)
     funcs, op = units()
-    if "SD_ClaimOperandOrRefuse" not in funcs:
-        raise Refused("no definition of SD_ClaimOperandOrRefuse")
+    if "SD_RefuseIfDirMoved" not in funcs:
+        raise Refused("no definition of SD_RefuseIfDirMoved")
+    setter = hf.extract(read_live(SD_REL), "x %s(" % SETTER)
+    if setter is None:
+        raise Refused("no definition of %s" % SETTER)
+    code = hf.hashed_code(setter)
+    why = setter_problem(code)
+    if why:
+        print("SETTER: %s: %s" % (SETTER, why))
+        return 1
+    for name, a, b, c, d in SETTER_MUTANTS:
+        if code.count(a) != 1 or (c is not None and code.count(c) != 1):
+            raise Refused("setter mutant %s: text not found exactly once" % name)
+        m = code.replace(a, b)
+        if c is not None:
+            m = m.replace(c, d)
+        caught = setter_problem(m) is not None
+        print("  setter mutant %-36s -> %s" % (name, "killed" if caught
+                                                else "SURVIVED"))
+        if not caught:
+            print("SURVIVING SETTER MUTANT: %s" % name)
+            return 1
+    print("setter: check, write and generation bump in one critical section")
     with tempfile.TemporaryDirectory(prefix="t1777_") as wd:
         rc, out, base_exe = compile_run(render(funcs, op), wd, "base")
         sys.stdout.write(out if rc != 0 else "")
