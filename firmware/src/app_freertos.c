@@ -978,8 +978,8 @@ static void app_SDCardTask(void* p_arg) {
                              * watchdog was first written against. */
                             if (sd_card_manager_IsIdle() &&
                                 app_SDCard_HoldsSpiBus()) {
-                                /* Static string: this task has 1024 words of
-                                 * stack and a profiled 468-word peak, and a
+                                /* Static string: this task has 1280 words of
+                                 * stack and a measured 834-word peak (#1780), and a
                                  * format-arg LOG_* runs vsnprintf on it.
                                  * ReleaseBus logs the unwind depth itself,
                                  * which is the number worth having. */
@@ -1582,7 +1582,13 @@ static void app_TasksCreate() {
 
     errStatus = xTaskCreate((TaskFunction_t) app_SDCardTask,
             "SDCardTask",
-            1024,  // Profiled: 468 words peak. 2x+ margin. (was 5240)
+            1280,  // #1780: measured peak 834 words (2026-12-28, SD:FILE/SD:DIR
+                   // while the card settles + a recording + a listing). Static
+                   // worst case ~1000 words of frames (a session-name directory
+                   // scan that flushes a FAT window, SPI refusal LOG_E at the
+                   // bottom) + 40 words of interrupt context: ~1040 > the old
+                   // 1024. 1280 leaves ~19 % static / ~35 % measured spare.
+                   // (was 1024 "468 peak", 5240 before that)
             NULL,
             5,  // Pri 5: above background (2), below encoder (6). Prevents
                 // encoder from starving SD writer when USB+SD both active.

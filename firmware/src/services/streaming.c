@@ -4153,7 +4153,7 @@ void Streaming_SdInterfaceReleased(void) {
  * Called from the encoder loop on the streaming task, once per session -- see
  * the call site for why that placement, and not an earlier one, is the correct
  * one. It must NOT move to the SD task: the encoder's stack frame is 1,792
- * bytes and app_SDCardTask has 4,096 with 1,872 peak-used, and the
+ * bytes and app_SDCardTask has 5,120 with 3,336 peak-used (#1780), and the
  * DaqifiOutMessage it builds has float members while that task is on
  * docs/MCU_REFERENCE.md's pure-integer list -- the #369 corruption pattern.
  *
@@ -4853,7 +4853,7 @@ void streaming_Task(void) {
          * the encoder's frame measures 1,792 bytes (xc32-objdump: `addiu
          * sp,sp,-1768` in Nanopb_EncodeImpl.part.1 plus 24 in its
          * Nanopb_EncodeSdHeader wrapper; 1,744 before #1377) against
-         * that task's 4,096-byte stack with 1,872 already
+         * that task's 5,120-byte stack (#1780) with 3,336 already
          * peak-used, and the DaqifiOutMessage it builds there carries float
          * members while the task is on docs/MCU_REFERENCE.md's pure-integer list -- the
          * #369 pattern. The SCPI task calling Streaming_Start() could afford
