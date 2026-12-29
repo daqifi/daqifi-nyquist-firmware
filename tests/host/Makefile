@@ -9293,6 +9293,19 @@ $(CMDHIST_BIN): test_995_cmdhistory_write_abort.c test_framework.h $(SCPI_IFACE_
 	       exit 1; }
 	$(CC) $(CFLAGS) -o $(CMDHIST_BIN) test_995_cmdhistory_write_abort.c
 
+# #1787: SCPI_ResponseBuf_Give must yield after the give. Splices the SHIPPED
+# function out of SCPIInterface.c and records the order of give and yield.
+GIVEYIELD1787_BIN := run_1787_give_tests
+$(GIVEYIELD1787_BIN): test_1787_give_yields.c test_framework.h $(SCPI_INTERFACE_C) $(RECIPES)
+	@sed -n '/^void SCPI_ResponseBuf_Give(void)/,/^}/p' $(SCPI_INTERFACE_C) | tr -d '\r' > gen_1787_give.h.tmp; \
+	 n=`grep -c '^void SCPI_ResponseBuf_Give(void)' gen_1787_give.h.tmp`; \
+	 last=`tail -n 1 gen_1787_give.h.tmp`; \
+	 [ "$$n" = "1" ] && [ "$$last" = "}" ] \
+	   || { echo "ERROR: could not extract exactly one closed SCPI_ResponseBuf_Give()"; \
+	        echo "       from $(SCPI_INTERFACE_C) (found $$n, last line '$$last')."; exit 1; }; \
+	 mv gen_1787_give.h.tmp gen_1787_give.h
+	$(CC) $(CFLAGS) -o $(GIVEYIELD1787_BIN) test_1787_give_yields.c
+
 # ⛔⛔ #1084 / #1092: A BUTTON POWER-OFF MUST STICK.
 # test_1092_button_poweroff_latch.c models Power_UpdateState /
 # Power_HandleStandbyState / the button arm and runs every fixture through the
@@ -10336,7 +10349,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
      $(FAILNEXT_BIN) $(FAILNEXT_REAL_BIN) $(SCPI1003_BIN) $(SCPIDAC_RAILGATE_BIN) $(FORCEGATE_BIN) $(LOG1039_BIN) $(MANIFEST_BIN) $(GATE1124_BIN) $(BIN970) $(SUMBUDGET_BIN) $(BUTTONLATCH_BIN) $(APSTA1060_BIN) $(EVTFLAG1182_BIN) $(APPLY1583_BIN) $(CLEAR1580_BIN) $(LINK1580_BIN) $(UPDATE1580_BIN) $(DISABLE945_BIN) $(SUFFIX1585_BIN) $(EMIT1199_BIN) $(PREC1748_BIN) $(STAGE1347_BIN) $(EVICT996_BIN) $(FMT1156_BIN) $(TEXT1364_BIN) $(DIGITS1375_BIN) check-1200-parity check-885-savecal-claim check-1266-suffix-flag check-1399-list-timeout-framing check-1474-mount-failure-reported check-1478-drive-select-bound check-1479-op-completion-bound check-1124-r40-ownership check-1124-r41-name-grant check-1124-r42-empty-part check-1365-recovery-ceiling check-1455-rx-halt-clear check-1449-usb-rx-diag check-1385-list-reopen check-1490-dtr-wait-cancel check-1569-json-backlog check-1569-dio-json-cap check-1628-sd-logging-cap check-1653-digital-only-cap \
      $(NVM1153_BIN) $(NVM1206_BIN) $(ARMREFUSE_BIN) $(SDCRC_BIN) $(MD5_1672_BIN) $(SDWRITE_BIN) $(BOIF1337_BIN) $(SPIBUS1337_BIN) $(DETECT1657_BIN) $(HANDOVER1657_BIN) check-1657-detect-wiring $(LOGRING1248_BIN) $(HIF881_BIN) \
      $(HIF881SPI_BIN) $(HIF1592_BIN) $(WIFI881_BIN) $(ARMEXIT_BIN) $(SDGETFRAME_BIN) $(SDGETHANDLER_BIN) $(SDGETPARSE_BIN) $(OPDIR1777_BIN) $(MICRORL1265_BIN) $(LANCRED1395_BIN) $(TCPISSUER1073_BIN) $(PARAMBOUND1401_BIN) $(ADMIT1410_BIN) $(RECVPEND1410_BIN) \
-     $(CMDHIST_BIN) $(PBMASK62_BIN) check-power-hold-retaken \
+     $(CMDHIST_BIN) $(GIVEYIELD1787_BIN) $(PBMASK62_BIN) check-power-hold-retaken \
      $(SDLEAF1187_BIN) $(CRASH1190_BIN) $(REALSCAN1124_BIN) $(INSP1368_BIN) check-1368-inspector-visible \
      $(DIO1377_BIN) check-1377-dio-mutant check-1377-dio-wiring \
      $(POWERSET1481_BIN) check-1481-power-set-wiring check-1602-init-fault-wiring check-1494-no-power-self-copy check-1767-build-kind check-1556-low-battery check-1485-standby-health check-1492-find-issuer-binding check-1425-usb-sd check-1648-grace-single-read check-1656-listen-uptime-sentinel check-1723-usb-copy-unmasked check-1723-timer-ticks-lost check-1726-stamps-after-lost-tick check-1650-autostop-sd-teardown check-1651-dropped-tick-triggers check-1629-sd-file-settling $(IFACE1536_BIN) check-1536-stream-iface-wiring $(STALL1492_BIN) $(SESSION1492_BIN) $(UNDELIV1021_BIN)
@@ -10380,6 +10393,7 @@ run: $(HELP1689_BIN) $(PB1567_BIN) $(JSONFMT1550_BIN) check-1561-port-write chec
 	./$(NVM1206_BIN)
 	./$(SEQ908_BIN)
 	./$(CMDHIST_BIN)
+	./$(GIVEYIELD1787_BIN)
 	./$(PBMASK62_BIN)
 	./$(DIO1377_BIN)
 	./$(APSTA1060_BIN)
@@ -11090,6 +11104,7 @@ clean:
 	rm -rf run_btl_rvl_mutant
 	rm -f $(SEQ908_BIN) \
 	      $(CMDHIST_BIN) $(PBMASK62_BIN) $(PBMASK62_DEFS) $(PBMASK62_FIELDS)
+	rm -f $(GIVEYIELD1787_BIN) gen_1787_give.h gen_1787_give.h.tmp
 	rm -f $(TEAR904_BIN)
 	rm -f $(SCPI1003_BIN) gen_1003_track_line_open.h gen_1003_track_line_open.h.tmp gen_1003_log_get.h gen_1003_log_get.h.tmp
 	rm -f $(CRASH1190_BIN)
