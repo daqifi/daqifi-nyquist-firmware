@@ -116,6 +116,8 @@ static int gArmCalls;
 static int gReleaseCalls;
 static int gErrorPushes;
 static int gLastError;
+static int gInvalidateCalls;     /* sd_card_manager_InvalidateCrcResult   */
+static bool gInvalidatedHeld;    /* ... and the claim was still held then */
 static bool gClaimHeld;
 static bool gClaimBusy;          /* another holder: TryClaim refuses          */
 static bool gRaceAtClaim;        /* the other transport's SD:DIRectory lands  */
@@ -162,7 +164,10 @@ STUB bool sd_card_manager_TryClaim(void) {
 STUB const char *sd_card_manager_GetStateName(void) { return "IDLE"; }
 STUB const char *sd_card_manager_GetModeName(void) { return "NONE"; }
 STUB bool sd_card_manager_IsBusy(void) { return false; }
-STUB void sd_card_manager_InvalidateCrcResult(void) {}
+STUB void sd_card_manager_InvalidateCrcResult(void) {
+    gInvalidateCalls++;
+    gInvalidatedHeld = gClaimHeld;
+}
 STUB bool sd_card_manager_ReadBufferReady(void) { return true; }
 STUB bool SCPI_RestoreIdleSdBuffers(void) { return true; }
 STUB bool wifi_tcp_server_ContextIsTcp(scpi_t *c) { (void)c; return true; }
@@ -236,6 +241,8 @@ static void reset(const char *operand, bool race) {
     gSdDirGeneration = 7u;
     gArmCalls = gReleaseCalls = gErrorPushes = 0;
     gLastError = 0;
+    gInvalidateCalls = 0;
+    gInvalidatedHeld = false;
     gClaimHeld = false;
     gClaimBusy = false;
     gRaceAtClaim = race;
@@ -257,6 +264,18 @@ static void control(const site_t *s) {
     ASSERT_FALSE(gClaimHeld);
 }
 
+/* A refused CRC request drops the cached result, while the claim is still held
+ * (so it cannot erase a result armed by another transport after the release).
+ * A refused GET or DELete must leave a good cached CRC alone. */
+static void crc_invalidation(const site_t *s) {
+    if (s->mode == SD_CARD_MANAGER_MODE_COMPUTE_CRC) {
+        ASSERT_EQ(gInvalidateCalls, 1);
+        ASSERT_TRUE(gInvalidatedHeld);
+    } else {
+        ASSERT_EQ(gInvalidateCalls, 0);
+    }
+}
+
 /* THE MUST-FAIL. The directory moves to "other" just before the claim. The
  * handler must refuse with -200 and release its claim, arming nothing. On the
  * code before #1777 it arms, and the SD task opens "other/x.csv". */
@@ -273,6 +292,7 @@ static void race_prefixed(const site_t *s) {
     ASSERT_EQ(gReleaseCalls, 1);
     ASSERT_FALSE(gClaimHeld);
     ASSERT_EQ(gCfg.mode, SD_CARD_MANAGER_MODE_NONE);
+    crc_invalidation(s);
 }
 
 /* A rooted operand never reads the directory, so a move does not affect it:
@@ -295,6 +315,7 @@ static void race_bare(const site_t *s) {
     ASSERT_EQ(r, SCPI_RES_ERR);
     ASSERT_EQ(gLastError, SCPI_ERROR_EXECUTION_ERROR);
     ASSERT_FALSE(gClaimHeld);
+    crc_invalidation(s);
 }
 
 /* A busy refusal must not release a claim this handler never took. */

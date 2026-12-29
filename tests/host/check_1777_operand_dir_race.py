@@ -74,21 +74,35 @@ MUTANTS = (
     ("del_recheck_before_the_claim", "SCPI_StorageSDDelete",
      '    if (!SD_ClaimOrRefuse(context, "DELete")) {\n'
      '        result = SCPI_RES_ERR;\n        goto __exit_point;\n    }\n'
-     '    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {',
-     '    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {\n'
+     '    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted, false)) {',
+     '    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted, false)) {\n'
      '        result = SCPI_RES_ERR;\n        goto __exit_point;\n    }\n'
      '    if (!SD_ClaimOrRefuse(context, "DELete")) {',
      ("DEL_race_prefixed",)),
+    ("crc_refusal_keeps_the_stale_crc", "SCPI_StorageSDCrcStart",
+     'SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted, true)',
+     'SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted, false)',
+     ("CRC_race_prefixed", "CRC_race_bare")),
+    ("invalidate_after_the_release", "SD_RefuseIfDirMoved",
+     "    if (invalidateCrc) {\n        sd_card_manager_InvalidateCrcResult();\n    }\n"
+     "    sd_card_manager_ReleaseClaim();\n",
+     "    sd_card_manager_ReleaseClaim();\n"
+     "    if (invalidateCrc) {\n        sd_card_manager_InvalidateCrcResult();\n    }\n",
+     ("CRC_race_prefixed", "CRC_race_bare")),
+    ("get_refusal_drops_a_good_crc", "SCPI_StorageSDGetData",
+     'SD_RefuseIfDirMoved(context, "GET", dirGen, rooted, false)',
+     'SD_RefuseIfDirMoved(context, "GET", dirGen, rooted, true)',
+     ("GET_race_prefixed", "GET_race_bare")),
     ("crc_skips_the_recheck", "SCPI_StorageSDCrcStart",
-     'if (SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted)) {',
+     'if (SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted, true)) {',
      'if (0) {',
      ("CRC_race_prefixed",)),
     ("get_skips_the_recheck", "SCPI_StorageSDGetData",
-     'if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted)) {',
+     'if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted, false)) {',
      'if (0) {',
      ("GET_race_prefixed",)),
     ("del_skips_the_recheck", "SCPI_StorageSDDelete",
-     'if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {',
+     'if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted, false)) {',
      'if (0) {',
      ("DEL_race_prefixed",)),
 )

@@ -165,8 +165,9 @@ STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) {
  * moves the directory, so it never refuses here;
  * check_1777_operand_dir_race.py runs the REAL helper. */
 __attribute__((unused)) static volatile uint32_t gSdDirGeneration;
-STUB bool SD_RefuseIfDirMoved(scpi_t *c, const char *cmd, uint32_t gen, bool rooted) {
-    (void)c; (void)cmd; (void)gen; (void)rooted;
+STUB bool SD_RefuseIfDirMoved(scpi_t *c, const char *cmd, uint32_t gen, bool rooted,
+                              bool invalidateCrc) {
+    (void)c; (void)cmd; (void)gen; (void)rooted; (void)invalidateCrc;
     return false;
 }
 /* the real one releases the claim on success too (the claim hands over to `mode`) */

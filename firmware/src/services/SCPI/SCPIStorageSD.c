@@ -787,12 +787,22 @@ static const char* SD_ResolveOperand(const char *p, size_t *pLen,
  * dirGenAtStrip. `dirGenAtResolve` is gSdDirGeneration read BEFORE
  * SD_ResolveOperand, which also catches an unlocked read of the directory torn
  * by that preemption. A rooted operand ("/<path>") never reads the directory,
- * so it is exempt. */
+ * so it is exempt.
+ *
+ * `invalidateCrc` is true for SD:CRC only: a refused CRC request must drop the
+ * cached result (sd_card_manager_InvalidateCrcResult's contract), or CRC?
+ * would hand back the previous file's checksum. It runs BEFORE the release, so
+ * it cannot erase a result another transport arms and completes after it. A
+ * refused GET or DELete leaves a good cached CRC alone. */
 static bool SD_RefuseIfDirMoved(scpi_t *context, const char *cmd,
-                                uint32_t dirGenAtResolve, bool rooted)
+                                uint32_t dirGenAtResolve, bool rooted,
+                                bool invalidateCrc)
 {
     if (rooted || gSdDirGeneration == dirGenAtResolve) {
         return false;
+    }
+    if (invalidateCrc) {
+        sd_card_manager_InvalidateCrcResult();
     }
     sd_card_manager_ReleaseClaim();
     /* log_budget: max=6 */
@@ -1808,7 +1818,7 @@ scpi_result_t SCPI_StorageSDCrcStart(scpi_t * context) {
     if (!SD_ClaimOrRefuse(context, "CRC")) {
         return SCPI_RES_ERR;
     }
-    if (SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted)) {   /* #1777 */
+    if (SD_RefuseIfDirMoved(context, "CRC", dirGen, rooted, true)) {   /* #1777 */
         return SCPI_RES_ERR;
     }
     /* #724: transient operand, not the logging target `file`. */
@@ -2147,7 +2157,7 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
-    if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted)) {   /* #1777 */
+    if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted, false)) {   /* #1777 */
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
@@ -4186,7 +4196,7 @@ scpi_result_t SCPI_StorageSDDelete(scpi_t * context) {
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
-    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted)) {   /* #1777 */
+    if (SD_RefuseIfDirMoved(context, "DELete", dirGen, rooted, false)) {   /* #1777 */
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
