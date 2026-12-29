@@ -785,9 +785,11 @@ static const char* SD_ResolveOperand(const char *p, size_t *pLen,
  * write and its gSdDirGeneration bump), so the directory cannot move after
  * this compare: the same snapshot-and-recheck SD:FILE makes with
  * dirGenAtStrip. `dirGenAtResolve` is gSdDirGeneration read BEFORE
- * SD_ResolveOperand, which also catches an unlocked read of the directory torn
- * by that preemption. A rooted operand ("/<path>") never reads the directory,
- * so it is exempt.
+ * SD_ResolveOperand, so any directory write between that read and the claim
+ * is seen. `exempt` is true when the operand did not depend on the directory:
+ * a rooted operand ("/<path>"), or SD:GET with no operand at all, which reads
+ * the logging file in whatever directory is configured when the SD task opens
+ * it.
  *
  * `invalidateCrc` is true for SD:CRC only: a refused CRC request must drop the
  * cached result (sd_card_manager_InvalidateCrcResult's contract), or CRC?
@@ -795,10 +797,10 @@ static const char* SD_ResolveOperand(const char *p, size_t *pLen,
  * it cannot erase a result another transport arms and completes after it. A
  * refused GET or DELete leaves a good cached CRC alone. */
 static bool SD_RefuseIfDirMoved(scpi_t *context, const char *cmd,
-                                uint32_t dirGenAtResolve, bool rooted,
+                                uint32_t dirGenAtResolve, bool exempt,
                                 bool invalidateCrc)
 {
-    if (rooted || gSdDirGeneration == dirGenAtResolve) {
+    if (exempt || gSdDirGeneration == dirGenAtResolve) {
         return false;
     }
     if (invalidateCrc) {
@@ -2044,6 +2046,11 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
      * prefix the device itself emitted. #1387: or a "/<path>" from the card
      * root. */
     bool rooted;
+    /* #1777: no operand reads the logging file, so a directory move does not
+     * make it act on a name the client did not mean. Taken from the INPUT, not
+     * from fileLen after the resolve (which the #747 strip never empties
+     * anyway, see SD_StripConfiguredDir), so "<dir>/" can never qualify. */
+    const bool noOperand = (fileLen == 0u);
     const uint32_t dirGen = gSdDirGeneration;   /* #1777: re-checked under the claim */
     pBuff = SD_ResolveOperand(pBuff, &fileLen, pSDCardRuntimeConfig->directory, &rooted);
     /* #1387: a bare "/" names no file. Refuse it here: an empty operand is
@@ -2157,7 +2164,7 @@ scpi_result_t SCPI_StorageSDGetData(scpi_t * context) {
         result = SCPI_RES_ERR;
         goto __exit_point;
     }
-    if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted, false)) {   /* #1777 */
+    if (SD_RefuseIfDirMoved(context, "GET", dirGen, rooted || noOperand, false)) {   /* #1777 */
         result = SCPI_RES_ERR;
         goto __exit_point;
     }

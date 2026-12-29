@@ -318,6 +318,21 @@ static void race_bare(const site_t *s) {
     crc_invalidation(s);
 }
 
+/* SD:GET with NO operand reads the logging file in the directory configured
+ * when the SD task opens it, so a directory move does not refuse it: it is
+ * served, on the moved directory's logging file. (GET "<dir>/<name>" under the
+ * same move is still refused: GET_race_prefixed.) */
+TEST(GET_no_operand_race) {
+    reset("", true);
+    scpi_result_t r = SCPI_StorageSDGetData(&gCtx);
+    ASSERT_EQ(r, SCPI_RES_OK);
+    ASSERT_EQ(gArmCalls, 1);
+    ASSERT_EQ(gErrorPushes, 0);
+    ASSERT_FALSE(gClaimHeld);
+    ASSERT_TRUE(strcmp(gArmedPath, "other/log.csv") == 0);
+    ASSERT_EQ(gInvalidateCalls, 0);
+}
+
 /* A busy refusal must not release a claim this handler never took. */
 static void busy_releases_nothing(const site_t *s) {
     reset("DAQiFi/x.csv", false);
@@ -344,6 +359,7 @@ int main(void) {
     RUN(CRC_race_bare); RUN(CRC_busy_releases_nothing);
     RUN(GET_control); RUN(GET_race_prefixed); RUN(GET_race_rooted);
     RUN(GET_race_bare); RUN(GET_busy_releases_nothing);
+    RUN(GET_no_operand_race);
     RUN(DEL_control); RUN(DEL_race_prefixed); RUN(DEL_race_rooted);
     RUN(DEL_race_bare); RUN(DEL_busy_releases_nothing);
     return TEST_SUMMARY();
