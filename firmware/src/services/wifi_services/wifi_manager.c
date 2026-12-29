@@ -1102,7 +1102,11 @@ static void SocketEventCallback(SOCKET socket, uint8_t messageType, void *pMessa
         {
             tstrSocketRecvMsg *pRecvMessage = (tstrSocketRecvMsg*) pMessage;
 
-            if ((NULL != pRecvMessage) && (pRecvMessage->s16BufferSize > 0)) {
+            if ((NULL != pRecvMessage) && (pRecvMessage->s16BufferSize > 0) &&
+                wifi_tcp_server_TakeAdoptedLeftoverData(socket)) {
+                // #1790: the old client's unread commands, not this client's.
+                // The client has been closed; the data is dropped unprocessed.
+            } else if ((NULL != pRecvMessage) && (pRecvMessage->s16BufferSize > 0)) {
                 // #353 Option 2: defer ProcessReceivedBuff + recv re-arm to
                 // WifiTask context. See gTcpRxPending comment above. The
                 // WINC driver buffers subsequent TCP data internally until

@@ -62,6 +62,7 @@ typedef struct {
     uint32_t acceptRefused;
     uint32_t acceptAdopted;   /* #1428 */
     uint32_t adoptLatchedAbortSkips;   /* #1418 */
+    uint32_t clientForceClosed;        /* #1790 */
     uint32_t acceptFails;              /* the accept case's NULL-message count */
 } server_t;
 
@@ -103,6 +104,7 @@ void wifi_tcp_server_PublishAccepted(SOCKET sock);
 void wifi_tcp_server_CloseClientSocket(void);
 bool wifi_tcp_server_AdmitAccepted(SOCKET sock);
 void wifi_tcp_server_ClientGone(SOCKET sock);
+bool wifi_tcp_server_TakeAdoptedLeftoverData(SOCKET sock);
 
 /* ---- #1428 r2 audit: preemption by WifiTask's idle watchdog ------------
  * The checker inserts PREEMPT() after each statement of AdmitAccepted that
@@ -118,13 +120,18 @@ static int gAdoptedRoseInside;
 /* #1418: the same record for the latched-abort skip counter. */
 static uint32_t gSkipsAtEnter;
 static int gSkipsRoseInside;
+/* #1790: and for the forced-close counter. */
+static uint32_t gForcedAtEnter;
+static int gForcedRoseInside;
 __attribute__((unused)) static void taskENTER_CRITICAL(void)
 { if (gCritDepth++ == 0) { gAdoptedAtEnter = gServer.acceptAdopted;
-                           gSkipsAtEnter = gServer.adoptLatchedAbortSkips; } }
+                           gSkipsAtEnter = gServer.adoptLatchedAbortSkips;
+                           gForcedAtEnter = gServer.clientForceClosed; } }
 __attribute__((unused)) static void taskEXIT_CRITICAL(void)
 { if (--gCritDepth == 0) {
       if (gServer.acceptAdopted != gAdoptedAtEnter) gAdoptedRoseInside++;
-      if (gServer.adoptLatchedAbortSkips != gSkipsAtEnter) gSkipsRoseInside++; } }
+      if (gServer.adoptLatchedAbortSkips != gSkipsAtEnter) gSkipsRoseInside++;
+      if (gServer.clientForceClosed != gForcedAtEnter) gForcedRoseInside++; } }
 #define STALE_TICK 7u   /* the old client's expired activity stamp */
 /* wifi_manager_ServiceConsoleIdleTimeout, reduced to its decision: a held
  * client whose stamp is still the expired one is closed. */
@@ -210,6 +217,7 @@ static void hold(SOCKET s, uint32_t gen) {
     gRecvPendingAtAccept = 0;        /* #1418 */
     gLatchedAbortExpected = false;
     gSkipsRoseInside = 0;
+    gForcedRoseInside = 0;           /* #1790 */
 }
 
 /* The count the adopt LOG_I reported, or UINT32_MAX if it reported none. */
@@ -377,12 +385,134 @@ TEST(the_skip_is_counted_inside_the_critical_section) {
     ASSERT_EQ(gSkipsRoseInside, 1);
 }
 
-TEST(an_adoption_whose_predecessor_had_a_receive_outstanding_arms_nothing) {
+/* #1790 (ii): a receive was pending at the module for the old connection, so
+ * the event that answers it is dropped by the driver unseen, and the old end
+ * may still be coming. The new connection is closed at the accept: shut down,
+ * counted, never published, and nothing armed. */
+TEST(an_adoption_with_a_receive_pending_is_closed_at_the_accept) {
     hold(1, 5);
     gRecvPendingAtAccept = 1;
+    gLatchedAbortExpected = true;            /* left armed by an earlier adoption */
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_EQ(gShutdownSock, 1);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+    ASSERT_EQ(gServer.client.connGeneration, 5u);   /* nothing published */
+    ASSERT_EQ(gServer.acceptAdopted, 1u);
+    ASSERT_EQ(gServer.clientForceClosed, 1u);
+    ASSERT_EQ(gServer.acceptRefused, 0u);
+    ASSERT_EQ(gServer.client.writeBufferLength, 0u); /* the old buffers reset */
+    ASSERT_TRUE(!gLatchedAbortExpected);
+    ASSERT_EQ(gLogE, 0);
+    ASSERT_TRUE(strstr(gLastLogI, "closed at the accept") != NULL);
+}
+
+TEST(an_adoption_with_no_receive_pending_is_kept) {
+    hold(1, 5);
+    gRecvPendingAtAccept = 0;
     ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gServer.clientForceClosed, 0u);
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
+TEST(a_pending_adoption_whose_close_fails_reports_it) {
+    hold(1, 5);
+    gRecvPendingAtAccept = 1;
+    gShutdownRc = -9;                         /* SOCK_ERR_INVALID */
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gLogE, 1);
+    ASSERT_TRUE(strstr(gLastLogE, "shutdown(adopted sock=1) failed rc=-9") != NULL);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+}
+
+TEST(a_close_at_the_accept_is_counted_inside_the_critical_section) {
+    hold(1, 5);
+    gRecvPendingAtAccept = 1;
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.clientForceClosed, 1u);
+    ASSERT_EQ(gForcedRoseInside, 1);
+}
+
+TEST(the_next_accept_after_a_close_at_the_accept_is_published) {
+    hold(1, 5);
+    gRecvPendingAtAccept = 1;
+    ASSERT_FALSE(wifi_tcp_server_AdmitAccepted(1));
+    gRecvPendingAtAccept = 0;                 /* the driver entry was cleared */
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+    ASSERT_EQ(gServer.client.connGeneration, 6u);
+    ASSERT_EQ(gServer.acceptAdopted, 1u);     /* an empty slot, not an adoption */
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLeftoverData(1));   /* nothing armed */
+}
+
+/* #1790 (i): no receive was pending, so the module reports what it still
+ * holds for the old connection first. Data before the old end is the old
+ * client's: dropped (the caller), the client closed, counted. */
+TEST(data_first_on_an_armed_adoption_is_dropped_and_the_client_closed) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLeftoverData(1));
+    ASSERT_EQ(gShutdowns, 1);
+    ASSERT_EQ(gShutdownSock, 1);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+    ASSERT_EQ(gServer.clientForceClosed, 1u);
+    ASSERT_TRUE(strstr(gLastLogI, "old client's data") != NULL);
+    /* the skip is spent: a later -12 is not taken as the old reset */
     ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
-    ASSERT_EQ(gServer.adoptLatchedAbortSkips, 0u);
+}
+
+TEST(a_leftover_close_is_counted_inside_the_critical_section) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    gForcedRoseInside = 0;
+    ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLeftoverData(1));
+    ASSERT_EQ(gForcedRoseInside, 1);
+}
+
+TEST(a_leftover_close_whose_shutdown_fails_reports_it) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    gShutdownRc = -9;
+    ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLeftoverData(1));
+    ASSERT_EQ(gLogE, 1);
+    ASSERT_EQ(gServer.client.clientSocket, -1);
+}
+
+TEST(data_after_the_skip_took_the_old_reset_is_served) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_TRUE(wifi_tcp_server_TakeAdoptedLatchedAbort(1, SOCK_ERR_CONN_ABORTED));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLeftoverData(1));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gServer.clientForceClosed, 0u);
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
+TEST(data_on_a_fresh_accept_is_served) {
+    hold(-1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(2));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLeftoverData(2));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gServer.client.clientSocket, 2);
+}
+
+TEST(leftover_data_is_only_taken_for_the_held_number) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLeftoverData(3));
+    ASSERT_EQ(gShutdowns, 0);
+    ASSERT_EQ(gServer.client.clientSocket, 1);
+}
+
+/* One chance, as the #1418 skip: any data reply clears the arming, taken or not. */
+TEST(the_leftover_check_uses_the_one_chance) {
+    hold(1, 5);
+    ASSERT_TRUE(wifi_tcp_server_AdmitAccepted(1));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLeftoverData(3));
+    ASSERT_TRUE(!wifi_tcp_server_TakeAdoptedLeftoverData(1));
+    ASSERT_EQ(gServer.clientForceClosed, 0u);
 }
 
 TEST(only_conn_aborted_is_skipped_and_any_other_reply_disarms) {
@@ -559,7 +689,18 @@ int main(void) {
     RUN(a_refusal_keeps_the_held_clients_received_bytes);
     RUN(an_adoption_with_no_receive_outstanding_arms_one_skip);
     RUN(the_skip_is_counted_inside_the_critical_section);
-    RUN(an_adoption_whose_predecessor_had_a_receive_outstanding_arms_nothing);
+    RUN(an_adoption_with_a_receive_pending_is_closed_at_the_accept);
+    RUN(an_adoption_with_no_receive_pending_is_kept);
+    RUN(a_pending_adoption_whose_close_fails_reports_it);
+    RUN(a_close_at_the_accept_is_counted_inside_the_critical_section);
+    RUN(the_next_accept_after_a_close_at_the_accept_is_published);
+    RUN(data_first_on_an_armed_adoption_is_dropped_and_the_client_closed);
+    RUN(a_leftover_close_is_counted_inside_the_critical_section);
+    RUN(a_leftover_close_whose_shutdown_fails_reports_it);
+    RUN(data_after_the_skip_took_the_old_reset_is_served);
+    RUN(data_on_a_fresh_accept_is_served);
+    RUN(leftover_data_is_only_taken_for_the_held_number);
+    RUN(the_leftover_check_uses_the_one_chance);
     RUN(only_conn_aborted_is_skipped_and_any_other_reply_disarms);
     RUN(data_first_disarms_the_skip);
     RUN(the_skip_is_only_for_the_held_number);

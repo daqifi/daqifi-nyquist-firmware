@@ -7,7 +7,11 @@ wifi_tcp_server.c: wifi_tcp_server_PublishAccepted, wifi_tcp_server_CloseClientS
 and wifi_tcp_server_AdmitAccepted, and splices them into
 `test_1410_same_number_accept.scaffold.c`. It also pins, by text, that the
 SOCKET_MSG_ACCEPT handler in wifi_manager.c routes every accept through
-AdmitAccepted and keeps no refusal of its own.
+AdmitAccepted and keeps no refusal of its own. #1790: an adoption with a
+receive pending at the accept is closed there, and an adopted client whose
+first reply is data while the #1418 skip is armed is closed with that data
+dropped (wifi_tcp_server_TakeAdoptedLeftoverData; the receive handler's call
+order is pinned by text).
 
 The driver half of the fix (socket.c clears bIsRecvPending on accept) is
 driven through the real socket.c by test_1410_accept_recv_pending.c.
@@ -36,6 +40,7 @@ SIGS = ("void wifi_tcp_server_PublishAccepted(",
         "bool wifi_tcp_server_AdmitAccepted(",
         "bool wifi_tcp_server_TakeAdoptedLatchedAbort(",   # #1418
         "void wifi_tcp_server_NoteRecvData(",              # #1418
+        "bool wifi_tcp_server_TakeAdoptedLeftoverData(",   # #1790
         "void wifi_tcp_server_ClientGone(")                # #1407
 SCAFFOLD = os.path.join(HERE, "test_1410_same_number_accept.scaffold.c")
 
@@ -70,7 +75,41 @@ SECTION_END = ("    }\n"
 # #1428 r9 audit: the adoption is counted inside the same section, so a
 # STATS:CLEar on the higher-priority SCPI task cannot be undone by it.
 COUNT = "        gpServerData->acceptAdopted++;\n"
-SECTION = TAKE + COUNT + SECTION_END
+# #1790 (ii): inside the same section, a receive pending at the accept marks
+# the adoption for a close and counts it.
+PENDING_DECIDE = "        closeAdopted = (socketDaqifiRecvPendingAtAccept(sock) != 0U);\n"
+PENDING_COUNT = ("        if (closeAdopted) {\n"
+                 "            gpServerData->clientForceClosed++;   // STATS:CLEar zeroes it from SCPI\n"
+                 "        }\n")
+PENDING_NOTE = (
+    "        // #1790: a receive was outstanding at the module for the old\n"
+    "        // connection. The module answers it with an old event that the driver\n"
+    "        // drops on the session check, and the host cannot tell which event it\n"
+    "        // was. If it was not the old end, that end arrives later, unskipped,\n"
+    "        // and every later client is one connection behind (E: RC2, a pending\n"
+    "        // reply of the old client's data, then -12). Close the new connection\n"
+    "        // at the accept; the client reconnects onto an empty slot.\n")
+PENDING = PENDING_NOTE + PENDING_DECIDE + PENDING_COUNT
+SECTION = TAKE + COUNT + PENDING + SECTION_END
+# #1790 (ii): the close at the accept.
+PENDING_CLOSE = ("            gLatchedAbortExpected = false;\n"
+                 "            int8_t rc = shutdown(sock);\n"
+                 "            if (rc != SOCK_ERR_NO_ERROR) {\n")
+PENDING_RETURN = ("                      (int) sock, (int) rc);\n"
+                  "            }\n"
+                  "            return false;\n")
+# #1790 (i): TakeAdoptedLeftoverData.
+LEFT_TAKE = "    take = gLatchedAbortExpected && (sock == gpServerData->client.clientSocket);\n"
+LEFT_DISARM = "    gLatchedAbortExpected = false;\n    if (take) {\n        gpServerData->clientForceClosed++;"
+LEFT_COUNT = ("    if (take) {\n"
+              "        gpServerData->clientForceClosed++;   // STATS:CLEar zeroes it from SCPI\n"
+              "    }\n"
+              "    taskEXIT_CRITICAL();\n")
+LEFT_CLOSE = "        wifi_tcp_server_CloseClientSocket();\n    }\n    return take;\n"
+# Anchors shared with the #1790 (ii) close, made unique by their indentation.
+REFUSE_CLOSE = ("        gpServerData->acceptRefused++;  // #560 Opt 0: climbing = PATH-2 zombie churn\n"
+                "        int8_t rc = shutdown(sock);")
+REFUSE_RETURN = "                  (int) sock, (int) rc);\n        }\n        return false;"
 RESET = ("              (int) sock, (unsigned) discarded);\n"
          "        wifi_tcp_server_CloseClientSocket();\n")
 # #1734: a close whose request fails is reported, and the slot still freed.
@@ -103,8 +142,8 @@ MUTANTS = (
      "    gpServerData->client.clientSocket = sock;\n    return true;",
      "a_same_number_accept_adopts_the_new_connection_without_shutdown"),
     ("refusal_shuts_down_the_held_client",
-     "        int8_t rc = shutdown(sock);",
-     "        int8_t rc = shutdown(held);",
+     REFUSE_CLOSE,
+     REFUSE_CLOSE.replace("shutdown(sock)", "shutdown(held)"),
      "a_different_number_accept_is_refused_as_before"),
     # #1428: WifiAcceptAdopted counts adoptions, and only adoptions.
     ("adopt_not_counted",
@@ -125,8 +164,8 @@ MUTANTS = (
      "",
      "a_different_number_accept_is_refused_as_before"),
     ("refusal_reports_admitted",
-     "        return false;",
-     "        return true;",
+     REFUSE_RETURN,
+     REFUSE_RETURN.replace("return false;", "return true;"),
      "a_different_number_accept_is_refused_as_before"),
     ("different_number_adopted_too",
      DECIDE, "    adopt = (held >= 0);\n",
@@ -144,7 +183,7 @@ MUTANTS = (
      "a_watchdog_close_after_the_read_never_leaves_a_dead_number_published"),
     ("clear_outside_the_section",
      "        gpServerData->client.clientSocket = -1;\n" + SECTION,
-     TAKE + COUNT + SECTION_END +
+     TAKE + COUNT + PENDING + SECTION_END +
      "    if (adopt) {\n"
      "        gpServerData->client.clientSocket = -1;\n"
      "    }\n",
@@ -157,25 +196,65 @@ MUTANTS = (
      "an_adoption_logs_how_many_received_bytes_it_discarded"),
     ("discard_count_taken_after_the_section",
      SECTION,
-     COUNT + SECTION_END + "    discarded = gpServerData->client.readBufferLength;\n",
+     COUNT + PENDING + SECTION_END + "    discarded = gpServerData->client.readBufferLength;\n",
      "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
     ("discard_count_not_zeroed_in_the_section",
      SECTION,
-     "        discarded = gpServerData->client.readBufferLength;\n" + COUNT + SECTION_END,
+     "        discarded = gpServerData->client.readBufferLength;\n" + COUNT + PENDING + SECTION_END,
      "a_drain_preempting_the_adoption_never_counts_a_byte_twice"),
     ("adoption_counted_outside_the_section",
      SECTION,
-     TAKE + SECTION_END + "    if (adopt) gpServerData->acceptAdopted++;\n",
+     TAKE + PENDING + SECTION_END + "    if (adopt) gpServerData->acceptAdopted++;\n",
      "an_adoption_is_counted_inside_the_critical_section"),
     # #1418: the latched-abort skip's arming and its one chance.
     ("skip_armed_on_a_fresh_accept_too",
      "    gLatchedAbortExpected = adopt && (socketDaqifiRecvPendingAtAccept(sock) == 0U);",
      "    gLatchedAbortExpected = (socketDaqifiRecvPendingAtAccept(sock) == 0U);",
      "an_accept_into_an_empty_slot_inherits_nothing"),
-    ("skip_armed_when_a_receive_was_outstanding",
-     "(socketDaqifiRecvPendingAtAccept(sock) == 0U)",
-     "(socketDaqifiRecvPendingAtAccept(sock) != 2U)",
-     "an_adoption_whose_predecessor_had_a_receive_outstanding_arms_nothing"),
+    # #1790 (ii): an adoption with a receive pending at the accept is closed
+    # there, counted, and never published.
+    ("pending_adoption_kept",
+     PENDING_DECIDE, "        closeAdopted = false;\n",
+     "an_adoption_with_a_receive_pending_is_closed_at_the_accept"),
+    ("pending_adoption_closed_on_no_pending_too",
+     PENDING_DECIDE, PENDING_DECIDE.replace("!= 0U", "!= 2U"),
+     "an_adoption_with_no_receive_pending_is_kept"),
+    ("pending_close_publishes_the_number",
+     PENDING_RETURN, PENDING_RETURN.replace("            return false;\n", ""),
+     "an_adoption_with_a_receive_pending_is_closed_at_the_accept"),
+    ("pending_close_not_shut_down",
+     PENDING_CLOSE, PENDING_CLOSE.replace("shutdown(sock)", "SOCK_ERR_NO_ERROR"),
+     "an_adoption_with_a_receive_pending_is_closed_at_the_accept"),
+    ("pending_close_failure_unreported",
+     PENDING_CLOSE, PENDING_CLOSE.replace("if (rc != SOCK_ERR_NO_ERROR) {", "if (0) {"),
+     "a_pending_adoption_whose_close_fails_reports_it"),
+    ("pending_close_not_counted",
+     PENDING_COUNT, "",
+     "an_adoption_with_a_receive_pending_is_closed_at_the_accept"),
+    ("pending_close_counted_outside_the_section",
+     PENDING + SECTION_END,
+     PENDING_DECIDE + SECTION_END +
+     "    if (closeAdopted) {\n        gpServerData->clientForceClosed++;\n    }\n",
+     "a_close_at_the_accept_is_counted_inside_the_critical_section"),
+    # #1790 (i): data first while the #1418 skip is armed is the old client's.
+    ("leftover_never_taken",
+     LEFT_TAKE, "    take = false;\n",
+     "data_first_on_an_armed_adoption_is_dropped_and_the_client_closed"),
+    ("leftover_taken_for_any_socket",
+     LEFT_TAKE, LEFT_TAKE.replace("(sock == gpServerData->client.clientSocket)", "(sock >= 0)"),
+     "leftover_data_is_only_taken_for_the_held_number"),
+    ("leftover_check_keeps_the_chance",
+     LEFT_DISARM, LEFT_DISARM.replace("    gLatchedAbortExpected = false;\n", "", 1),
+     "the_leftover_check_uses_the_one_chance"),
+    ("leftover_not_counted",
+     LEFT_COUNT, "    taskEXIT_CRITICAL();\n",
+     "data_first_on_an_armed_adoption_is_dropped_and_the_client_closed"),
+    ("leftover_counted_outside_the_section",
+     LEFT_COUNT, "    taskEXIT_CRITICAL();\n    if (take) {\n        gpServerData->clientForceClosed++;\n    }\n",
+     "a_leftover_close_is_counted_inside_the_critical_section"),
+    ("leftover_not_closed",
+     LEFT_CLOSE, "    }\n    return take;\n",
+     "data_first_on_an_armed_adoption_is_dropped_and_the_client_closed"),
     ("skip_any_error_status",
      "(status == SOCK_ERR_CONN_ABORTED) &&",
      "(status <= 0) &&",
@@ -285,6 +364,47 @@ def gone_problems(src):
     return []
 
 
+# #1790 (i): in the receive handler, the leftover check is the FIRST test of
+# a data reply, and its branch is empty: taken data is never processed.
+LEFTOVER_RE = (r"case SOCKET_MSG_RECV:\s*\{\s*tstrSocketRecvMsg \*pRecvMessage = "
+               r"\(tstrSocketRecvMsg\*\) pMessage;\s*"
+               r"if \(\(NULL != pRecvMessage\) && \(pRecvMessage->s16BufferSize > 0\) &&\s*"
+               r"wifi_tcp_server_TakeAdoptedLeftoverData\(socket\)\) \{\s*\} "
+               r"else if \(\(NULL != pRecvMessage\) && \(pRecvMessage->s16BufferSize > 0\)\) \{")
+
+
+def leftover_problems(src):
+    code = re.sub(r"/\*.*?\*/|//[^\n]*", " ", src, flags=re.S)
+    if (len(re.findall(LEFTOVER_RE, code)) != 1
+            or code.count("TakeAdoptedLeftoverData(") != 1):
+        return ["wifi_manager.c: a data reply must first go to "
+                "wifi_tcp_server_TakeAdoptedLeftoverData, whose branch drops "
+                "it unprocessed (#1790)"]
+    return []
+
+
+def leftover_self_test():
+    good = ("        case SOCKET_MSG_RECV:\n        {\n"
+            "            tstrSocketRecvMsg *pRecvMessage = (tstrSocketRecvMsg*) pMessage;\n\n"
+            "            if ((NULL != pRecvMessage) && (pRecvMessage->s16BufferSize > 0) &&\n"
+            "                wifi_tcp_server_TakeAdoptedLeftoverData(socket)) {\n"
+            "                // why\n"
+            "            } else if ((NULL != pRecvMessage) && (pRecvMessage->s16BufferSize > 0)) {\n"
+            "                gTcpRxPending = true;\n")
+    cases = (("expected shape", good, True),
+             ("check removed",
+              good.replace(" &&\n                wifi_tcp_server_TakeAdoptedLeftoverData(socket)", ""), False),
+             ("taken data processed",
+              good.replace("                // why\n", "                gTcpRxPending = true;\n"), False),
+             ("check after the data branch",
+              good.replace("wifi_tcp_server_TakeAdoptedLeftoverData(socket)", "0")
+              + "wifi_tcp_server_TakeAdoptedLeftoverData(socket);\n", False),
+             ("only in a comment",
+              good.replace("wifi_tcp_server_TakeAdoptedLeftoverData(socket)",
+                           "/* wifi_tcp_server_TakeAdoptedLeftoverData(socket) */ 1"), False))
+    return [label for label, text, ok in cases if (not leftover_problems(text)) != ok]
+
+
 def gone_self_test():
     good = ("if (pRecvMessage->s16BufferSize == SOCK_ERR_CONN_ABORTED) {\n"
             "    wifi_tcp_server_ClientGone(socket);   // why\n} else {\n"
@@ -323,6 +443,10 @@ def check_manager():
     if bad:
         raise Refused("#1407 pin failed its own self-test: %s" % bad)
     problems += gone_problems(src)
+    bad = leftover_self_test()
+    if bad:
+        raise Refused("#1790 pin failed its own self-test: %s" % bad)
+    problems += leftover_problems(src)
     for text in MANAGER_REQUIRED:
         if src.count(text) != 1:
             problems.append("wifi_manager.c: %r found %d times, need 1"
