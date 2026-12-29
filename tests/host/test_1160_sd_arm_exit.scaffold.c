@@ -241,6 +241,15 @@ STUB bool SD_ClaimOrRefuse(scpi_t *c, const char *cmd) {
     gClaimHeld = true;
     return true;
 }
+/* fw#1777: the handlers snapshot gSdDirGeneration before resolving the operand
+ * and claim through SD_ClaimOperandOrRefuse. Nothing in this file moves the
+ * directory, so the re-check cannot refuse and the helper reduces to the claim
+ * above; check_1777_operand_dir_race.py runs the REAL helper. */
+__attribute__((unused)) static volatile uint32_t gSdDirGeneration;
+STUB bool SD_ClaimOperandOrRefuse(scpi_t *c, const char *cmd, uint32_t gen, bool rooted) {
+    (void)gen; (void)rooted;
+    return SD_ClaimOrRefuse(c, cmd);
+}
 STUB sd_card_manager_reply_target_t SD_WaiterOf(const scpi_t *c) { (void)c; return SD_CARD_REPLY_USB; }   /* #1479 */
 STUB bool SD_RefuseIfSuspended(scpi_t *c, const char *cmd) { (void)c; (void)cmd; return false; }
 STUB bool SCPI_CheckSDCardPresent(scpi_t *c) { (void)c; return true; }
