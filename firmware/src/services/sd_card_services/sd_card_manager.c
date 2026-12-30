@@ -8666,10 +8666,10 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.spaceResultValid = true;
                 taskEXIT_CRITICAL();
                 gSDCardData.lastOperationSuccess = true;
-                /* #1801: a scan's count lives only in RAM and the unmount
-                 * drops it, so every later SPACe? would scan again. Write it
-                 * to FSInfo (nothing is written when the count was already
-                 * valid). The answer above stands whatever this returns. */
+                /* #1801: write a scan's count to FSInfo, or the unmount drops
+                 * it and every SPACe? scans again (no write if it was valid).
+                 * The answer above stands whatever this returns, but the write
+                 * runs before the waiter is signalled, so it delays the reply. */
                 if (f_syncvol(0U) != FR_OK) {
                     LOG_E("[SD] SPACe: free count not saved to the card");
                 }

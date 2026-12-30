@@ -4,8 +4,10 @@
 test_1801_space_writeback.c proves what f_syncvol writes, on the real ff.c.
 This pins what that test cannot see, in sd_card_manager.c's GET_SPACE case:
   1. f_syncvol(0U) is called exactly once, on the success path only, AFTER the
-     answer is published (spaceResultValid = true), so a write-back can never
-     change or delay what this query reports;
+     answer is stored (spaceResultValid = true), so a write-back can never
+     change what this query reports. It does run before the waiter is
+     signalled (sd_OpSignalComplete), so it delays the reply by one sector
+     write; the count is saved either way;
   2. its result goes only into a LOG_E condition, never into the answer or
      lastOperationSuccess.
 Comments are stripped first, so a commented-out call does not count.
