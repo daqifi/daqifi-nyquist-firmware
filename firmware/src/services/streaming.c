@@ -1511,8 +1511,8 @@ void _Streaming_Deferred_Interrupt_Task(void) {
             /* #1570: set once this tick's digital port has been driven and
              * read into its set, so the trigger block below does not do it
              * a second time. A pool-exhausted tick (#1651) reaches the
-             * trigger block with this still false, so the fallback there
-             * drives and reads the port for it. Declared ahead of the gotos
+             * trigger block with this still false, but its fallback skips
+             * a dropped tick (tickDropped). Declared ahead of the gotos
              * below, which jump past its initialiser. */
             bool dioSampled = false;
             if (!pRunTimeStreamConf->IsEnabled) {
