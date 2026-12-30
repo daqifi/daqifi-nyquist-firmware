@@ -5117,6 +5117,8 @@ static TickType_t gSdFreePollTick;   /* SD task only: last refresh attempt */
  * fails at LINK rather than losing the reading silently. Deliberately no
  * weak symbol and no fallback. */
 extern bool FATFS_getfree_cached(uint8_t vol, uint32_t *tot_sec, uint32_t *free_sec);
+/* #1801: same arrangement, a patch to the vendored ff.c. */
+extern FRESULT f_syncvol(BYTE vol);
 _Static_assert(SYS_FS_VOLUME_NUMBER == 1U,
                "#1167: the SD card is FatFs volume 0, the only volume");
 
@@ -8664,6 +8666,13 @@ void sd_card_manager_ProcessState() {
                 gSDCardData.spaceResultValid = true;
                 taskEXIT_CRITICAL();
                 gSDCardData.lastOperationSuccess = true;
+                /* #1801: a scan's count lives only in RAM and the unmount
+                 * drops it, so every later SPACe? would scan again. Write it
+                 * to FSInfo (nothing is written when the count was already
+                 * valid). The answer above stands whatever this returns. */
+                if (f_syncvol(0U) != FR_OK) {
+                    LOG_E("[SD] SPACe: free count not saved to the card");
+                }
             } else {
                 LOG_E("[SD] Failed to query drive space");
                 /* spaceResultValid stays false from the pre-query

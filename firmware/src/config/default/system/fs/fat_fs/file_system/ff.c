@@ -4905,6 +4905,22 @@ FRESULT f_getfree (
 }
 
 
+/*-----------------------------------------------------------------------*/
+/* DAQiFi patch (#1801), NOT upstream FatFs -- see BUILD_AND_TOOLCHAIN.md */
+/* Write back what a mounted volume holds only in RAM, as f_sync does for */
+/* a file. After an f_getfree() scan that is the FAT32 FSInfo free count: */
+/* sync_fs writes it only when fsi_flag == 1, so a valid count, FAT16 or  */
+/* a volume without FSInfo writes nothing.                                */
+/*-----------------------------------------------------------------------*/
+FRESULT f_syncvol (BYTE vol)
+{
+	FATFS *fs = (vol < FF_VOLUMES) ? FatFs[vol] : 0;
+
+	if (!fs || !fs->fs_type) return FR_NOT_ENABLED;
+	return sync_fs(fs);
+}
+
+
 
 
 /*-----------------------------------------------------------------------*/
