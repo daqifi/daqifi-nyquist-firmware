@@ -1469,6 +1469,8 @@ void _Streaming_Deferred_Interrupt_Task(void) {
          * phase alignment. */
         uint32_t pendingTicks = ulTaskNotifyTake(pdFALSE, xBlockTime);
         DioProbe_Toggle(2);  /* probe 2: deferred task wake rate */
+        /* True only for a tick the pool-exhausted branch dropped. */
+        bool tickDropped = false;
 
         if (pRunTimeStreamConf->IsEnabled) {
             if (pendingTicks > 1u) {
@@ -1654,8 +1656,10 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                  * why it already runs outside the quiescence window. It also
                  * advances the test pattern counter once per tick, so this
                  * branch no longer does. dioSampled stays false, so the
-                 * trigger block's fallback drives and reads the digital port
-                 * (#1570); with no set, nothing is kept.
+                 * trigger block does NOT drive and read the digital port for
+                 * it: with no set there is nothing to keep the reading in, and
+                 * the walk cost a dropped tick about as much priority-9 time as
+                 * a delivered one (see the fallback below).
                  *
                  * The tick also WAKES THE ENCODER at the bottom of the loop,
                  * like every tick (#1570 audit). The encoder may have left a
@@ -1667,6 +1671,7 @@ void _Streaming_Deferred_Interrupt_Task(void) {
                  * would stall with no data and no error. The wider
                  * digital-slot stride made that reachable with a pool that
                  * used to have room for one more set. */
+                tickDropped = true;
                 goto pool_done;
             }
 
@@ -2137,9 +2142,22 @@ pool_done:
                 }
                 /* Drive and read the port on ticks that did not already do it
                  * for their set (#1570): no digital slot this session, or a
-                 * tick that never reached the queue (pool exhausted (#1651),
-                 * priming, STOP racing in). Queues nothing. */
-                if (!dioSampled) {
+                 * tick that never reached the queue (priming, STOP racing in).
+                 * Queues nothing.
+                 *
+                 * NOT on a tick the pool-exhausted branch dropped. The walk
+                 * (every channel's enable, data and direction, then the whole
+                 * port) made a dropped tick cost about as much priority-9 time
+                 * as a delivered one, so an exhausted pool no longer freed the
+                 * CPU the encoder needed to drain it. With a shared-scan input
+                 * at a high no-cap rate the board then stopped answering USB
+                 * and WiFi until the stream stopped. 3.10.0 did not walk the
+                 * port on a dropped tick either. Nothing is lost by skipping
+                 * it: an output written over SCPI reaches the pin from the
+                 * SCPI handler itself, and the reading would be kept nowhere --
+                 * a streamed digital sample travels in its own set, and the
+                 * next delivered tick reads the port for its set. */
+                if (!dioSampled && !tickDropped) {
                     DIO_StreamingSample(&pBoardData->DIOLatest);
                 }
                 DioProbe_PulseEnd(4);
