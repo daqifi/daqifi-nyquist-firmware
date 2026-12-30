@@ -332,7 +332,7 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
                 card.readMulti = (cmd == 18U);
                 card.readGapBytes = card.readTokenAfter;
                 card.readPos = 0U;
-                card.readLba = arg;
+                card.readLba = card.standardCapacity ? (arg / BLOCK) : arg;
                 break;
             }
             cardR1(0x00U);
@@ -5182,6 +5182,26 @@ TEST(multi_block_read_token_straight_after_r1_returns_the_right_blocks)
     ASSERT_EQ(card.readStops, 1U);   /* the stop ended the read, not rejected */
 }
 
+/* A standard-capacity card takes a byte address; the model reads the block. */
+TEST(read_on_a_byte_addressed_card_returns_the_addressed_blocks)
+{
+    static uint8_t buf[2U * BLOCK];
+    resetAll();
+    card.standardCapacity = true;
+    startDriver();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    card.readModel = true;
+    tokSector(20U);
+    tokSector(21U);
+    card.sector[21][0] = 0x44U;   /* 'D' */
+    card.readTokenAfter = 0U;
+    ASSERT_EQ(readN(20U, buf, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(buf, card.sector[20], BLOCK);
+    ASSERT_EQ(readN(20U, buf, 2U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(buf, card.sector[20], BLOCK);
+    ASSERT_BYTES(buf + BLOCK, card.sector[21], BLOCK);
+}
+
 int main(void)
 {
     if (test1337_DrainMs() != DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST)
@@ -5307,6 +5327,7 @@ int main(void)
     RUN(read_token_two_bytes_after_r1_returns_the_right_block);
     RUN(read_stale_start_token_in_the_response_buffer_is_not_taken);
     RUN(multi_block_read_token_straight_after_r1_returns_the_right_blocks);
+    RUN(read_on_a_byte_addressed_card_returns_the_addressed_blocks);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }
