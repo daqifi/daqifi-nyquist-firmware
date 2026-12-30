@@ -202,9 +202,11 @@ def check(src):
     return ''
 
 
-NULL_TAIL = ('                 * used to have room for one more set. */\n'
-             '                goto pool_done;\n            }\n')
-NULL_HEAD = '                 * used to have room for one more set. */\n'
+# The branch marks its tick dropped (#1808) right before the goto; the
+# mutants swap only the goto.
+NULL_HEAD = ('                 * used to have room for one more set. */\n'
+             '                tickDropped = true;\n')
+NULL_TAIL = NULL_HEAD + '                goto pool_done;\n            }\n'
 WAKE = '        ' + NOTIFY + '\n'
 
 MUTANTS = (

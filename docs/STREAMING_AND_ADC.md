@@ -231,6 +231,7 @@ SYSTem:STReam:STATS:CLEar  # Reset all counters
 - `TimerISRCalls == TotalSamples + QueueDropped` → every ISR is accounted for; nothing lost between ISR and deferred task (should always hold)
 - `QueueDroppedSamples > 0` → sample pool exhausted (encoder/output too slow for the rate the timer is firing)
   - A dropped tick still starts that tick's conversions (#1651), so the first sample delivered after a stall is one period old, the normal cached-path lag. Before #1651 a dropped tick skipped the trigger, and on a software-triggered module (the AD7609 on NQ2/NQ3) the first sample after a stall carried the last conversion from before it under a fresh timestamp.
+  - A dropped tick does **not** drive and read the digital port. It has no set to keep the reading in, and the walk over every channel made a dropped tick cost about as much priority-9 time as a delivered one. An exhausted pool then stopped freeing the CPU the encoder needed to drain it: with a shared-scan input at a high no-cap rate the board streamed almost nothing and stopped answering USB and WiFi until the stream stopped (3.11.0 candidates). An output written over SCPI still reaches the pin at once, from its SCPI handler, and the next delivered tick reads the port for its own set.
 - `UsbDroppedBytes / SdDroppedBytes > 0` → encoder is fine but transport can't keep up
 
 **One byte-drop cause is NOT back-pressure (#1021).** A `*DroppedBytes` rise
