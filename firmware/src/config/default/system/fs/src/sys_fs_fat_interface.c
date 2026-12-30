@@ -731,20 +731,6 @@ int FATFS_getfree (
 }
 
 /*-----------------------------------------------------------------------*/
-/* DAQiFi patch (#1167), NOT MCC output -- see docs/BUILD_AND_TOOLCHAIN.md */
-/* "Behavioural Patches to Vendored Third-Party Sources".                */
-/*                                                                       */
-/* The free space FatFs already holds in RAM, or false. Read-only and    */
-/* lock-free: it reads fs->free_clst, which f_getfree() returns without   */
-/* a FAT scan when it is valid (free_clst <= n_fatent - 2, ff.c          */
-/* f_getfree), and which create_chain()/remove_chain() keep current.     */
-/* When it is NOT valid this returns false and calls nothing, where      */
-/* f_getfree() would scan the whole FAT. No disk access of any kind.     */
-/* FF_FS_REENTRANT is 0, so FatFs takes no lock of its own either; the   */
-/* caller must be the task that does the volume's file I/O.              */
-/*-----------------------------------------------------------------------*/
-
-/*-----------------------------------------------------------------------*/
 /* DAQiFi patch (#1797), NOT MCC output -- see docs/BUILD_AND_TOOLCHAIN.md */
 /* "Behavioural Patches to Vendored Third-Party Sources".                */
 /*                                                                       */
@@ -768,6 +754,20 @@ uint8_t FATFS_fs_type (
     }
     return FATFSVolume[vol].volObj.fs_type;
 }
+
+/*-----------------------------------------------------------------------*/
+/* DAQiFi patch (#1167), NOT MCC output -- see docs/BUILD_AND_TOOLCHAIN.md */
+/* "Behavioural Patches to Vendored Third-Party Sources".                */
+/*                                                                       */
+/* The free space FatFs already holds in RAM, or false. Read-only and    */
+/* lock-free: it reads fs->free_clst, which f_getfree() returns without   */
+/* a FAT scan when it is valid (free_clst <= n_fatent - 2, ff.c          */
+/* f_getfree), and which create_chain()/remove_chain() keep current.     */
+/* When it is NOT valid this returns false and calls nothing, where      */
+/* f_getfree() would scan the whole FAT. No disk access of any kind.     */
+/* FF_FS_REENTRANT is 0, so FatFs takes no lock of its own either; the   */
+/* caller must be the task that does the volume's file I/O.              */
+/*-----------------------------------------------------------------------*/
 
 bool FATFS_getfree_cached (
     uint8_t vol,            /* Volume index, as FATFS_mount() takes it */
