@@ -119,6 +119,20 @@ static struct {
     unsigned cmd12Busy;
     unsigned multiIndex;
 
+    /* #1799: when set, CMD17/CMD18 stream the addressed sectors as a card
+     * does: R1, readTokenAfter idle bytes, 0xFE, 512 data bytes, CRC16; for
+     * CMD18 the next block one idle byte later, until CMD12.
+     * Covers only reads inside the sector array, ended by their block or by CMD12 (no stuff byte or busy after it). */
+    bool readModel;
+    unsigned readTokenAfter;    /* idle bytes between R1 and the token */
+    bool readActive;            /* a block is being sent */
+    bool readMulti;             /* CMD18 */
+    unsigned readGapBytes;      /* idle bytes still to go before the token */
+    unsigned readPos;           /* 0 = the token, 1..512 data, 513..514 CRC */
+    uint32_t readLba;
+    unsigned readCmds;
+    unsigned readStops;         /* CMD12s that ended a CMD18 (answered R1 0) */
+
     int events[EVENT_LOG];
     unsigned eventCount;
 } card;
@@ -309,7 +323,19 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
                 cardR1(0x00U);
             }
             break;
+        case 18U:
         case 17U:
+            if (card.readModel)
+            {
+                card.readCmds++;
+                cardR1(0x00U);
+                card.readActive = true;
+                card.readMulti = (cmd == 18U);
+                card.readGapBytes = card.readTokenAfter;
+                card.readPos = 0U;
+                card.readLba = card.standardCapacity ? (arg / BLOCK) : arg;
+                break;
+            }
             cardR1(0x00U);
             cardOut(0xFFU);
             cardOut(0xFFU);
@@ -344,6 +370,10 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
             card.state = card.isMulti ? CARD_WAIT_MULTI : CARD_WAIT_SINGLE;
             break;
         case 12U:
+        {
+            /* #1799: a CMD12 that ends a CMD18 is a legal stop, answered R1 0. */
+            const bool endsRead = card.readActive && card.readMulti;
+            card.readActive = false;
             if (card.state == CARD_MULTI_ERROR)
             {
                 card.state = CARD_READY;
@@ -354,11 +384,17 @@ static void cardCommand(uint8_t cmd, uint32_t arg, uint8_t crcField)
                 cardR1(0x00U);
                 card.busyLeft = (card.cmd12Busy > 0U) ? card.cmd12Busy : card.programBusy;
             }
+            else if (endsRead)
+            {
+                card.readStops++;
+                cardR1(0x00U);
+            }
             else
             {
                 cardR1((uint8_t)(0x04U | idleBit));
             }
             break;
+        }
         default:
             cardR1((uint8_t)(0x04U | idleBit));
             break;
@@ -517,6 +553,28 @@ static void cardBit(unsigned bit)
     }
 }
 
+/* #1799: the next byte of the block being read. */
+static uint8_t cardReadByte(void)
+{
+    if (card.readGapBytes > 0U)
+    {
+        card.readGapBytes--;
+        return 0xFFU;
+    }
+    const uint8_t* s = card.sector[card.readLba % SECTORS];
+    const uint16_t crc = modelCrc16(s, BLOCK);
+    const unsigned pos = card.readPos++;
+    if (card.readPos > (BLOCK + 2U))
+    {
+        card.readActive = card.readMulti;   /* CMD18: the next block, one byte later */
+        card.readPos = 0U;
+        card.readLba++;
+        card.readGapBytes = 1U;
+    }
+    return (pos == 0U) ? 0xFEU : (pos <= BLOCK) ? s[pos - 1U] :
+           (pos == (BLOCK + 1U)) ? (uint8_t)(crc >> 8) : (uint8_t)crc;
+}
+
 static uint8_t cardClock(uint8_t mosi)
 {
     uint8_t miso = 0xFFU;
@@ -539,6 +597,10 @@ static uint8_t cardClock(uint8_t mosi)
     {
         miso = 0x00U;
         card.busyLeft--;
+    }
+    else if (card.readActive)
+    {
+        miso = cardReadByte();
     }
     else
     {
@@ -5015,6 +5077,132 @@ TEST(init_register_read_refused_every_attempt_does_not_hold_the_bus)
     }
 }
 
+/* ---- #1799: the start token may come straight after R1 --------------------
+ *
+ * The command FSM clocks one byte after R1 and used to drop it. A card that
+ * sends its 0xFE right there lost the token; the token wait then took the first
+ * 0xFE inside the data (or CRC) for it and returned a shifted block as good, or
+ * timed out. card.readModel streams a real block; readTokenAfter sets how many
+ * bytes after R1 the token comes. */
+void test1217_PlantResponseByte(unsigned index, uint8_t value);
+
+static void bootTok(void)
+{
+    bootCard();
+    card.readModel = true;
+    card.readCmds = 0U;
+}
+
+/* A sector whose data holds a 0xFE early, as directory and FAT sectors do. */
+static void tokSector(uint32_t lba)
+{
+    for (unsigned i = 0U; i < BLOCK; i++)
+    {
+        card.sector[lba][i] = (uint8_t)(0x30U + (i % 64U));
+    }
+    card.sector[lba][0] = 0x2EU;     /* a "." directory entry */
+    card.sector[lba][11] = 0xFEU;
+}
+
+static int readN(uint32_t lba, uint8_t* buf, uint32_t n)
+{
+    DRV_SDSPI_COMMAND_HANDLE h = DRV_SDSPI_COMMAND_HANDLE_INVALID;
+    const unsigned seen = gEventsSeen;
+    DRV_SDSPI_AsyncRead(gHandle, &h, buf, lba, n);
+    ASSERT_TRUE(h != DRV_SDSPI_COMMAND_HANDLE_INVALID);
+    for (unsigned i = 0U; (i < 20000U) && (gEventsSeen == seen); i++)
+    {
+        pass();
+    }
+    ASSERT_TRUE(gEventsSeen != seen);
+    return gLastEvent;
+}
+
+static void tokenAt(int distance)
+{
+    static uint8_t buf[BLOCK];
+    bootTok();
+    tokSector(20U);
+    memset(buf, 0x55, sizeof(buf));
+    card.readTokenAfter = (unsigned)distance;
+    ASSERT_EQ(readN(20U, buf, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(buf, card.sector[20], BLOCK);
+    ASSERT_EQ(card.readCmds, 1U);
+}
+
+/* Distance 0 is the case the old code got wrong: there it returns the data
+ * from byte 12 on (after the 0xFE at byte 11) plus CRC and idle bytes, and
+ * reports COMPLETE. That is the silent shift. */
+TEST(read_token_straight_after_r1_returns_the_right_block)
+{
+    tokenAt(0);
+}
+
+TEST(read_token_one_byte_after_r1_returns_the_right_block)
+{
+    tokenAt(1);
+}
+
+TEST(read_token_two_bytes_after_r1_returns_the_right_block)
+{
+    tokenAt(2);
+}
+
+/* The byte after R1 is read fresh for every command: a 0xFE left in the
+ * response buffer by anything earlier is overwritten before it is looked at,
+ * so it cannot pass for this read's token. */
+TEST(read_stale_start_token_in_the_response_buffer_is_not_taken)
+{
+    static uint8_t buf[BLOCK];
+    bootTok();
+    tokSector(21U);
+    card.readTokenAfter = 2U;
+    for (unsigned i = 0U; i < 16U; i++)
+    {
+        test1217_PlantResponseByte(i, 0xFEU);
+    }
+    ASSERT_EQ(readN(21U, buf, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(buf, card.sector[21], BLOCK);
+}
+
+/* CMD18: the first block's token straight after R1; the second block follows
+ * one byte after the first one's CRC. */
+TEST(multi_block_read_token_straight_after_r1_returns_the_right_blocks)
+{
+    static uint8_t buf[2U * BLOCK];
+    bootTok();
+    tokSector(22U);
+    tokSector(23U);
+    card.sector[23][0] = 0x44U;   /* 'D' */
+    card.readTokenAfter = 0U;
+    ASSERT_EQ(readN(22U, buf, 2U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(buf, card.sector[22], BLOCK);
+    ASSERT_BYTES(buf + BLOCK, card.sector[23], BLOCK);
+    ASSERT_EQ(cmdCount(18), 1U);
+    ASSERT_EQ(cmdCount(12), 1U);
+    ASSERT_EQ(card.readStops, 1U);   /* the stop ended the read, not rejected */
+}
+
+/* A standard-capacity card takes a byte address; the model reads the block. */
+TEST(read_on_a_byte_addressed_card_returns_the_addressed_blocks)
+{
+    static uint8_t buf[2U * BLOCK];
+    resetAll();
+    card.standardCapacity = true;
+    startDriver();
+    ASSERT_TRUE(runUntilAttached(20000U));
+    card.readModel = true;
+    tokSector(20U);
+    tokSector(21U);
+    card.sector[21][0] = 0x44U;   /* 'D' */
+    card.readTokenAfter = 0U;
+    ASSERT_EQ(readN(20U, buf, 1U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(buf, card.sector[20], BLOCK);
+    ASSERT_EQ(readN(20U, buf, 2U), DRV_SDSPI_EVENT_COMMAND_COMPLETE);
+    ASSERT_BYTES(buf, card.sector[20], BLOCK);
+    ASSERT_BYTES(buf + BLOCK, card.sector[21], BLOCK);
+}
+
 int main(void)
 {
     if (test1337_DrainMs() != DRV_SDSPI_ABORT_DRAIN_MS_FOR_TEST)
@@ -5135,6 +5323,12 @@ int main(void)
     RUN(lost_init_cid_command_reply_frees_the_bus);
     RUN(init_register_command_rejected_every_attempt_does_not_hold_the_bus);
     RUN(init_register_read_refused_every_attempt_does_not_hold_the_bus);
+    RUN(read_token_straight_after_r1_returns_the_right_block);
+    RUN(read_token_one_byte_after_r1_returns_the_right_block);
+    RUN(read_token_two_bytes_after_r1_returns_the_right_block);
+    RUN(read_stale_start_token_in_the_response_buffer_is_not_taken);
+    RUN(multi_block_read_token_straight_after_r1_returns_the_right_blocks);
+    RUN(read_on_a_byte_addressed_card_returns_the_addressed_blocks);
     RUN(no_buffer_submit_is_reached_while_an_aborted_transfer_is_pending); /* last */
     return TEST_SUMMARY();
 }
